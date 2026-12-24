@@ -71,6 +71,9 @@ type appAvailabilityCheck struct {
 	done  chan struct{}
 	err   error
 	asked time.Time
+	// hurried and taken are guarded by appAvailabilityCache.mu: somebody waits for
+	// it, and a worker has begun it.
+	hurried, taken bool
 }
 
 type appAvailability struct {
@@ -92,8 +95,11 @@ type appAvailabilityCache struct {
 	// queue holds checks for the worker, in the order requests found them
 	// due. It never refuses one: each entry has at most one check, and the
 	// entries are capped at appAvailabilityLimit, so it stays that small.
-	queue []func()
-	wake  chan struct{} // capacity 1: the worker has queued checks
+	// awaited holds those that somebody with a page open waits for. They go
+	// first, and a second worker takes them beside a check already running.
+	queue, awaited []func()
+	wake           chan struct{} // capacity 1: the worker has queued checks
+	wakeAwaited    chan struct{} // capacity 2: either worker has awaited ones
 	// active counts checks queued or running, for AppAvailabilityIdle.
 	active lifecycle.Activity
 	// guidesWarmed counts published guide snapshots: the event a selection
@@ -177,12 +183,16 @@ func (s *Service) homeAvailability(ctx context.Context, u *core.User) (appAvaila
 // again, or is another than the one with revision already.
 func (s *Service) selectionPending(ctx context.Context, u *core.User, revision string) bool {
 	key := availabilityAudience(ctx, u)
-	if now, check, err := s.readAppAvailability(ctx, u, key); err != nil || check != nil || now.liveRowsRevision != revision {
-		return err == nil
-	}
+	now, check, err := s.readAppAvailability(ctx, u, key)
 	cache := &s.appAvailability
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
+	if check != nil {
+		s.hurryLocked(ctx, appAvailabilityWork{key, cache.entries[key], check, *u})
+	}
+	if err != nil || check != nil || now.liveRowsRevision != revision {
+		return err == nil
+	}
 	entry := cache.entries[key]
 	return entry != nil && entry.guideWait
 }
@@ -234,10 +244,14 @@ func (s *Service) WaitForAppAvailability(ctx context.Context, u *core.User) erro
 // warming is ready.
 const homePrepareRetry = time.Second
 
+// preparedAheadKey marks a question that nobody with a page open asks.
+type preparedAheadKey struct{}
+
 // PrepareHome works out which channels u gets on the Home of the app of ctx, so
 // that the first page after a start finds them: it does not wait for them, and
 // the app shows it without its live rows until Home is opened again.
 func (s *Service) PrepareHome(ctx context.Context, u *core.User) error {
+	ctx = context.WithValue(ctx, preparedAheadKey{}, true)
 	for {
 		if err := s.WaitForAppAvailability(ctx, u); err != nil {
 			return err
@@ -276,9 +290,28 @@ func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key app
 		}
 		return pendingAvailability(u, last), nil, err
 	}
-	return s.readAppAvailabilityLocked(u, key, inputs.revision, last, func(work appAvailabilityWork) {
+	value, check, err := s.readAppAvailabilityLocked(u, key, inputs.revision, last, func(work appAvailabilityWork) {
 		cache.enqueueLocked(func() { s.runAvailabilityCheck(ctx, work, nil) })
 	})
+	if ahead := ctx.Value(preparedAheadKey{}) != nil; check != nil && !ahead && value.homePending() {
+		s.hurryLocked(ctx, appAvailabilityWork{key, cache.entries[key], check, *u})
+	}
+	return value, check, err
+}
+
+// hurryLocked puts a check that somebody waits for before those that nobody does, unless
+// it has begun. The caller holds the availability lock.
+func (s *Service) hurryLocked(ctx context.Context, work appAvailabilityWork) {
+	if work.check.hurried || work.check.taken {
+		return
+	}
+	work.check.hurried = true
+	cache := &s.appAvailability
+	cache.awaited = append(cache.awaited, func() { s.runAvailabilityCheck(ctx, work, nil) })
+	select {
+	case cache.wakeAwaited <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Service) appAvailabilityInputs(ctx context.Context) (appAvailabilityInputs, error) {
@@ -362,6 +395,14 @@ func (s *Service) readAppAvailabilityLocked(u *core.User, key appAudience, revis
 
 func (s *Service) runAvailabilityCheck(requester context.Context, work appAvailabilityWork, batch *appAvailabilityBatch) {
 	cache := &s.appAvailability
+	cache.mu.Lock()
+	// A hurried check is in line twice.
+	taken := work.check.taken
+	work.check.taken = true
+	cache.mu.Unlock()
+	if taken {
+		return
+	}
 	defer cache.active.Done()
 	if err := s.appAvailabilityContext.Err(); err != nil {
 		cache.mu.Lock()
@@ -389,18 +430,23 @@ func (c *appAvailabilityCache) enqueue(work func()) {
 	c.enqueueLocked(work)
 }
 
-// next takes the oldest queued check, or nil when none is queued.
-func (c *appAvailabilityCache) next() func() {
+// next takes the oldest awaited check, else, unless only those are wanted, the oldest
+// queued one. It returns nil when there is none.
+func (c *appAvailabilityCache) next(onlyAwaited bool) func() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.queue) == 0 {
+	queue := &c.awaited
+	if len(*queue) == 0 && !onlyAwaited {
+		queue = &c.queue
+	}
+	if len(*queue) == 0 {
 		return nil
 	}
-	work := c.queue[0]
-	c.queue[0] = nil
-	c.queue = c.queue[1:]
-	if len(c.queue) == 0 {
-		c.queue = nil
+	work := (*queue)[0]
+	(*queue)[0] = nil
+	*queue = (*queue)[1:]
+	if len(*queue) == 0 {
+		*queue = nil
 	}
 	return work
 }
@@ -453,7 +499,7 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 		// Ranking warms cold virtual guides too. Rows ranked without them
 		// are as incomplete as an On Now selection still waiting on a guide.
 		liveCtx := core.WithHomeWorkPending(ctx, func() { livePartial.Store(true) })
-		liveRows, liveHistory, _ = s.rankLiveHome(liveCtx, u, channels, s.availabilityNow(ctx))
+		liveRows, liveHistory, _ = s.rankLiveHome(liveCtx, u, channels, s.availabilityNow(ctx), stage)
 		if len(liveRows) > 0 && !livePartial.Load() {
 			hash := sha256.New()
 			fmt.Fprintln(hash, liveHistory)
@@ -564,16 +610,28 @@ func (s *Service) ExpireAppAvailability() {
 
 func (s *Service) runAppAvailability() {
 	defer close(s.appAvailabilityDone)
+	var beside sync.WaitGroup
+	beside.Go(func() { s.runAppAvailabilityChecks(true) })
+	s.runAppAvailabilityChecks(false)
+	beside.Wait()
+}
+
+func (s *Service) runAppAvailabilityChecks(onlyAwaited bool) {
+	wake := s.appAvailability.wake
+	if onlyAwaited {
+		wake = nil
+	}
 	for {
 		stopping := false
 		select {
 		case <-s.appAvailabilityContext.Done():
 			stopping = true
-		case <-s.appAvailability.wake:
+		case <-wake:
+		case <-s.appAvailability.wakeAwaited:
 		}
 		// Even if cancellation wins the select, each queued check must
 		// signal its waiters and balance its activity count before exit.
-		for work := s.appAvailability.next(); work != nil; work = s.appAvailability.next() {
+		for work := s.appAvailability.next(onlyAwaited); work != nil; work = s.appAvailability.next(onlyAwaited) {
 			work()
 		}
 		if stopping {

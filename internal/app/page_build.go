@@ -2,10 +2,11 @@ package app
 
 import (
 	"context"
+	"slices"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // beginPageBuild counts a page that Ether is building as a waiting client: the
@@ -46,7 +47,7 @@ func (a *App) loadHomesAhead(ctx context.Context) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, aheadLimit)
 	defer cancel()
-	viewers := a.users.RecentViewers(time.Now().Add(-aheadSeen), aheadViewers)
+	viewers := a.homesAhead(ctx)
 	start := time.Now()
 	err := a.personalize.LoadModels(ctx, viewers, func(ctx context.Context) (func(), error) {
 		if err := awaitIdle(ctx, a.sqliteReadGate.ClientBusy); err != nil {
@@ -71,13 +72,15 @@ func awaitIdle(ctx context.Context, busy func() bool) error {
 	return ctx.Err()
 }
 
-// frontendServed reports whether app is on. A server nobody has set apps up on has none
-// in its configuration, and serves Plex and Vela.
-func frontendServed(cfg config.Config, app string) bool {
-	if frontend, ok := cfg.Frontends[app]; ok {
-		return frontend.Enabled
+// homesAhead is whose pages are prepared after a start: the viewers seen last, and the
+// owner in any case.
+func (a *App) homesAhead(ctx context.Context) []int64 {
+	viewers := a.users.RecentViewers(time.Now().Add(-aheadSeen), aheadViewers)
+	owner, err := a.users.Owner(ctx)
+	if err != nil || slices.Contains(viewers, owner.ID) {
+		return viewers
 	}
-	return app == "vela" || app == "plex" && cfg.Frontends == nil
+	return append(viewers[:min(len(viewers), aheadViewers-1)], owner.ID)
 }
 
 // prepareLiveHomes works out the live rows of the viewers seen last, for the apps
@@ -94,9 +97,9 @@ func (a *App) prepareLiveHomes(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, aheadLimit)
 	defer cancel()
 	start := time.Now()
-	viewers := a.users.RecentViewers(start.Add(-aheadSeen), aheadViewers)
+	viewers := a.homesAhead(ctx)
 	for _, app := range []string{"plex", "vela", "jellyfin", "emby"} {
-		if !frontendServed(cfg, app) {
+		if !frontendDesired(cfg, frontend.Protocol(app)) {
 			continue
 		}
 		for _, id := range viewers {

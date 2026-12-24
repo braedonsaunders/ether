@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // An ordinary server has no apps in its configuration. Their pages are prepared all the
@@ -19,7 +20,7 @@ func TestAppsThatAreOnByThemselves(t *testing.T) {
 	} {
 		served := ""
 		for _, app := range []string{"plex", "vela", "jellyfin", "emby"} {
-			if frontendServed(config.Config{Frontends: tc.frontends}, app) {
+			if frontendDesired(config.Config{Frontends: tc.frontends}, frontend.Protocol(app)) {
 				served += app + " "
 			}
 		}

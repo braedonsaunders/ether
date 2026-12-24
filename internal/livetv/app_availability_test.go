@@ -43,7 +43,7 @@ func TestPlexHomeUsesAvailabilityPublishedDuringBuild(t *testing.T) {
 			unblock := make(chan struct{})
 			release := sync.OnceFunc(func() { close(unblock) })
 			defer release()
-			s.appAvailability.enqueue(func() { <-unblock })
+			holdAppAvailability(s, unblock)
 
 			request := reqmemo.With(ctx)
 			s.LiveHomeRevision(request, owner)
@@ -97,7 +97,7 @@ func TestPlexHomeUsesAvailabilityPublishedDuringBuild(t *testing.T) {
 
 		unblock := make(chan struct{})
 		defer close(unblock)
-		s.appAvailability.enqueue(func() { <-unblock })
+		holdAppAvailability(s, unblock)
 		viewer := &core.User{ID: owner.ID, MaxContentRating: "G"}
 		pending := false
 		value, err := s.homeAvailability(core.WithHomeWorkPending(request, func() { pending = true }), viewer)
@@ -175,7 +175,7 @@ func TestAppAvailabilityOffersLiveTVUntilViewerCheckCompletes(t *testing.T) {
 	unblock := make(chan struct{})
 	release := sync.OnceFunc(func() { close(unblock) })
 	defer release()
-	s.appAvailability.enqueue(func() { <-unblock })
+	holdAppAvailability(s, unblock)
 	if visible, archiveDays := s.AppAvailability(ctx, viewer); !visible || archiveDays != 0 {
 		t.Fatalf("cold availability = %v, %d archive days", visible, archiveDays)
 	}
@@ -189,6 +189,93 @@ func TestAppAvailabilityOffersLiveTVUntilViewerCheckCompletes(t *testing.T) {
 	}
 }
 
+// holdAppAvailability keeps both workers from their next check until unblock is closed.
+func holdAppAvailability(s *Service, unblock <-chan struct{}) {
+	c := &s.appAvailability
+	var held sync.WaitGroup
+	held.Add(2)
+	c.mu.Lock()
+	for range 2 {
+		c.awaited = append(c.awaited, func() { held.Done(); <-unblock })
+		c.wakeAwaited <- struct{}{}
+	}
+	c.mu.Unlock()
+	held.Wait()
+}
+
+// After a start the rows of several viewers are worked out ahead. Whoever opens Home
+// meanwhile doesn't wait for them, also where their own rows are in that line.
+func TestAnOpenHomeGoesBeforeRowsPreparedAhead(t *testing.T) {
+	for _, inLine := range []bool{false, true} {
+		now := time.Date(2026, 2, 19, 12, 0, 0, 0, time.UTC)
+		s := testService(t, Options{Now: func() time.Time { return now }})
+		ctx := core.WithLiveApp(t.Context(), "plex")
+		channel, err := s.SaveChannel(ctx, Channel{ID: "news", Name: "News", Number: "1", Kind: "iptv", Enabled: true,
+			GuideID: "news-guide", GuideSourceID: "guide", StreamURL: "https://example.invalid/news"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		insertRatedCatchUpProgramme(t, s, channel, "Current news", "PG", now.Add(-time.Hour), 2*time.Hour)
+		owner := &core.User{ID: 7, IsOwner: true}
+		// The first of those prepared ahead hangs on its disk.
+		begun, disk := make(chan struct{}), make(chan struct{})
+		s.appAvailability.enqueue(func() { close(begun); <-disk })
+		<-begun
+		ahead := make(chan error, 3)
+		others := []*core.User{{ID: 8}, {ID: 9}}
+		if inLine {
+			others = append(others, owner)
+		}
+		for i, u := range others {
+			go func() { ahead <- s.PrepareHome(ctx, u) }()
+			for deadline := t.Context(); ; {
+				s.appAvailability.mu.Lock()
+				n := len(s.appAvailability.queue)
+				s.appAvailability.mu.Unlock()
+				if n == i+1 {
+					break
+				}
+				if deadline.Err() != nil {
+					t.Fatal("not in line")
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		pending := false
+		look := func() bool {
+			pending = false
+			value, err := s.homeAvailability(core.WithHomeWorkPending(reqmemo.With(ctx), func() { pending = true }), owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return value.homeReady
+		}
+		look()
+		if err := s.WaitForAppAvailability(ctx, owner); err != nil {
+			t.Fatal(err)
+		}
+		if ready := look(); !ready || pending {
+			t.Errorf("own rows in line %t: ready %t, pending %t while others are prepared", inLine, ready, pending)
+		}
+		s.appAvailability.mu.Lock()
+		for _, u := range others[:2] {
+			if s.appAvailability.entries[availabilityAudience(ctx, u)].check == nil {
+				t.Errorf("own rows in line %t: viewer %d was served before", inLine, u.ID)
+			}
+		}
+		s.appAvailability.mu.Unlock()
+		close(disk)
+		for range others {
+			if err := <-ahead; err != nil {
+				t.Error(err)
+			}
+		}
+		for idle := s.AppAvailabilityIdle(); idle != nil; idle = s.AppAvailabilityIdle() {
+			<-idle
+		}
+	}
+}
+
 func TestAppAvailabilityShutdownReleasesQueuedChecks(t *testing.T) {
 	// Queue single and batched reads before starting the worker so shutdown always
 	// races outstanding work, independent of scheduler timing.
@@ -196,6 +283,7 @@ func TestAppAvailabilityShutdownReleasesQueuedChecks(t *testing.T) {
 	s.hasChannels.Store(true)
 	s.appAvailability.entries = make(map[appAudience]*appAvailabilityEntry)
 	s.appAvailability.wake = make(chan struct{}, 1)
+	s.appAvailability.wakeAwaited = make(chan struct{}, 2)
 	s.appAvailabilityDone = make(chan struct{})
 	s.appAvailabilityContext, s.appAvailabilityCancel = context.WithCancel(t.Context())
 	defer s.appAvailabilityCancel()
@@ -269,16 +357,13 @@ func TestManagedAvailabilityBatchPreparesViewerHome(t *testing.T) {
 	unblock := make(chan struct{})
 	release := sync.OnceFunc(func() { close(unblock) })
 	defer release()
-	s.appAvailability.enqueue(func() { <-unblock })
+	holdAppAvailability(s, unblock)
 	listCtx, stats := store.WithQueryStats(ctx)
 	stats.TrackAllStatements()
 	before := s.policyReads.Load()
 	viewers := []*core.User{allowed, ratingBlocked, disabled, noHistory}
 	if visible := s.AppAvailabilityMany(listCtx, viewers); visible[allowed.ID] || visible[ratingBlocked.ID] || !visible[disabled.ID] || visible[noHistory.ID] {
 		t.Fatalf("list did not return the cold availability flags: %v", visible)
-	}
-	if rev := s.HomeOnNowRevision(ctx, allowed); rev != "" {
-		t.Fatalf("Home published a revision before its list check finished: %q", rev)
 	}
 	idle := s.AppAvailabilityIdle()
 	if idle == nil {
@@ -363,10 +448,9 @@ func TestHomeOnNowUsesPreparedSelection(t *testing.T) {
 	now := s.o.Now()
 	prepare := func() {
 		t.Helper()
-		s.HomeOnNowRevision(ctx, viewer)
-		checked := make(chan struct{})
-		s.appAvailability.enqueue(func() { close(checked) })
-		<-checked
+		if err := s.WaitForAppAvailability(ctx, viewer); err != nil {
+			t.Fatal(err)
+		}
 	}
 	read := func() []Channel {
 		t.Helper()
@@ -388,7 +472,7 @@ func TestHomeOnNowUsesPreparedSelection(t *testing.T) {
 	}
 	// A title changed somewhere, and the new check has to wait. Nothing is pending.
 	unblock := make(chan struct{})
-	s.appAvailability.enqueue(func() { <-unblock })
+	holdAppAvailability(s, unblock)
 	if _, err := s.o.DB.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
@@ -451,7 +535,7 @@ func TestLiveRowsArePendingOnceTheirProgrammeIsOver(t *testing.T) {
 			settle()
 			check("at first", 1, false)
 			unblock := make(chan struct{})
-			s.appAvailability.enqueue(func() { <-unblock })
+			holdAppAvailability(s, unblock)
 			passed.Store(int64(later))
 			s.ExpireAppAvailability()
 			if changed {

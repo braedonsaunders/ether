@@ -273,7 +273,7 @@ func New(o Options) (*Service, error) {
 	s.broadcasts.onAcquire = s.wakeMaintenance
 	s.broadcasts.reclaimViewers = s.reclaimAbandonedBroadcastViewers
 	s.virtualGuide.wake = make(chan struct{}, 1)
-	s.appAvailability = appAvailabilityCache{entries: make(map[appAudience]*appAvailabilityEntry), wake: make(chan struct{}, 1)}
+	s.appAvailability = appAvailabilityCache{entries: make(map[appAudience]*appAvailabilityEntry), wake: make(chan struct{}, 1), wakeAwaited: make(chan struct{}, 2)}
 	s.appAvailabilityContext, s.appAvailabilityCancel = context.WithCancel(context.Background())
 	s.appAvailabilityDone = make(chan struct{})
 	go s.runAppAvailability()

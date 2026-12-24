@@ -66,7 +66,7 @@ func TestLiveHomeRankingBatchesGuideAndTitles(t *testing.T) {
 
 		measured, stats := store.WithQueryStats(ctx)
 		stats.TrackAllStatements()
-		rows, _, err := s.rankLiveHome(measured, &core.User{ID: 7}, channels, now)
+		rows, _, err := s.rankLiveHome(measured, &core.User{ID: 7}, channels, now, func(string) {})
 		if err != nil {
 			t.Fatal(err)
 		}

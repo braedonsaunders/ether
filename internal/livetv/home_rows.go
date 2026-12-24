@@ -144,8 +144,9 @@ func (s *Service) favoriteHomeIDs(ctx context.Context, u *core.User) ([]string, 
 
 // Live home ranking runs on the availability worker. It uses only the current
 // programme from each channel and local, already matched metadata.
-func (s *Service) rankLiveHome(ctx context.Context, u *core.User, channels []Channel, now time.Time) (map[string][]homeAiring, bool, error) {
+func (s *Service) rankLiveHome(ctx context.Context, u *core.User, channels []Channel, now time.Time, stage func(string)) (map[string][]homeAiring, bool, error) {
 	personal, genres, trending := s.liveHomeScores(ctx, u.ID, now)
+	stage("watched")
 	active := s.activeWatchedChannels()
 	rows := make(map[string][]homeAiring)
 	add := func(kind string, p Programme, score float64) {
@@ -174,7 +175,9 @@ func (s *Service) rankLiveHome(ctx context.Context, u *core.User, channels []Cha
 			delete(programmes, i)
 		}
 	}
+	stage("airings")
 	metadata := s.liveHomeMetadata(ctx, programmes, len(channels))
+	stage("titles")
 	for index, c := range channels {
 		p, ok := programmes[index]
 		if !ok {

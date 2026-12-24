@@ -63,7 +63,7 @@ func TestLiveTVIsOfferedToAChildWithoutComingAndGoing(t *testing.T) {
 		s.ExpireAppAvailability()
 		// Hold the worker so that the first answer comes before its check.
 		hold := make(chan struct{})
-		s.appAvailability.enqueue(func() { <-hold })
+		holdAppAvailability(s, hold)
 		first, _ := s.AppAvailability(ctx, u)
 		many := s.AppAvailabilityMany(ctx, []*core.User{u})[u.ID]
 		close(hold)

@@ -76,7 +76,8 @@ livetv.Service.searchDone outside No live stream, guide or VOD work in torrent m
 livetv.Service.sourceWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.vodDetailFetch outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.vodWake outside No live stream, guide or VOD work in torrent matching.
-livetv.appAvailabilityCache.wake outside Request handlers queue a viewer check and signal without blocking. Only the Live TV availability worker waits on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
+livetv.appAvailabilityCache.wake outside Request handlers queue a viewer check and signal without blocking. Only the first Live TV availability worker waits on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
+livetv.appAvailabilityCache.wakeAwaited outside Requests signal without blocking that a page waits for a check. Only the two Live TV availability workers wait on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
 livetv.appAvailabilityCheck.done outside Explicit availability waiters select on check completion, their own cancellation and worker exit. Ordinary app and Home reads use cached availability while a check is pending. The separate idle signal can remain open if shutdown leaves queued checks behind.
 livetv.authCache.loads outside Concurrent Live TV callers share one database read per source and cache generation. Each caller can cancel its wait. The read uses the initiating caller's context, and a caller whose context is still live retries a canceled read itself. Torrent matching never reads these settings.
 livetv.broadcast.retryRequests outside No live stream, guide or VOD work in torrent matching.
