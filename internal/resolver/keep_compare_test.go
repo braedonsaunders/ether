@@ -398,6 +398,7 @@ func TestKeptCutoffQuality(t *testing.T) {
 		{"below it", with(order, core.ProfileUpgrade{UntilQuality: "webdl-1080"}), at(1, 720), false},
 		{"upgrades off", with(order, core.ProfileUpgrade{Allowed: new(false)}), at(0, 0), true},
 		{"a target that fits nothing", with(order, core.ProfileUpgrade{UntilQuality: "Raw-HD"}), at(2, 1080), false},
+		{"not listed, whatever its height", with(order, core.ProfileUpgrade{UntilQuality: "webdl-1080"}), at(0, 2160), false},
 		{"a target that fits nothing, the best", with(order, core.ProfileUpgrade{UntilQuality: "Raw-HD"}), at(3, 2160), true},
 	} {
 		if got := keptCutoffQuality(tc.c, tc.p); got != tc.want {

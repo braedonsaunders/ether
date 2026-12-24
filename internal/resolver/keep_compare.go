@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
@@ -390,6 +391,23 @@ func (s *Service) KeepTargetFor(t *core.Title, profile, release string) (core.Ke
 		return core.KeepTarget{}, err
 	}
 	return k.target(st), nil
+}
+
+// keptGoodEnough reports whether the kept copy c can play without a search, as far
+// as its quality goes: by the profile the title is kept with and what that says of
+// upgrades, and by the height this play is limited to. More than that would be
+// found for nobody.
+func (s *Service) keptGoodEnough(c candidate, playing core.QualityProfile, held keep.Held) bool {
+	s.cfgMu.RLock()
+	p, ok := s.keepProfile(held.Profile)
+	s.cfgMu.RUnlock()
+	if !ok {
+		return vaultCutoffQuality(c, playing)
+	}
+	if most := playing.MaxHeight; most > 0 && (p.MaxHeight == 0 || p.MaxHeight > most) {
+		p.MaxHeight = most
+	}
+	return keptCutoffQuality(c, p)
 }
 
 // keptCutoffQuality is the quality line for playing a kept copy without a

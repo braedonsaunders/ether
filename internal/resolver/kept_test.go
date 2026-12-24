@@ -403,6 +403,26 @@ func belowCutoff(s *keptSetup) {
 	s.files = []vault.TorrentFile{{Path: s.path, Size: s.size}}
 }
 
+// upgradesTo is a film kept in 720p, with these settings for its upgrades and this
+// quality order, "" for none.
+func upgradesTo(u *core.ProfileUpgrade, order ...string) func(*keptSetup) {
+	return func(s *keptSetup) {
+		belowCutoff(s)
+		s.cfg = func(c *config.Config) {
+			for i := range c.Quality.Profiles {
+				p := &c.Quality.Profiles[i]
+				if p.Upgrade = u; order[0] == "" {
+					continue
+				}
+				p.QualityOrder = nil
+				for _, q := range order {
+					p.QualityOrder = append(p.QualityOrder, core.QualityItem{Name: q, Qualities: []string{q}})
+				}
+			}
+		}
+	}
+}
+
 // keptDiscName names the kept film's torrent as a disc backup.
 const keptDiscName = "The.Signal.1999.1080p.COMPLETE.BLURAY.AVC.DD5.1-TOP"
 
@@ -486,14 +506,16 @@ func keptRows() []keptRow {
 		{name: "hand pick below cutoff", setup: func(s *keptSetup) { belowCutoff(s); s.boundBy = keep.BoundByPick }, hit: true},
 
 		{name: "automatic below cutoff", setup: belowCutoff, fell: "cutoff"},
-		{name: "automatic below cutoff, upgrades off", setup: func(s *keptSetup) {
+		// The kept title's own profile says when a copy is good enough. Only this
+		// play goes by that: without a kept copy each of these searches.
+		{name: "automatic below cutoff, upgrades off", setup: upgradesTo(&core.ProfileUpgrade{Allowed: new(false)}, ""), hit: true},
+		{name: "automatic, at the quality its upgrades stop at", setup: upgradesTo(&core.ProfileUpgrade{UntilQuality: "webdl-720"}, "webdl-1080", "webdl-720"), hit: true},
+		{name: "automatic, below the quality its upgrades stop at", setup: upgradesTo(&core.ProfileUpgrade{UntilQuality: "webdl-1080"}, "webdl-1080", "webdl-720"), fell: "cutoff"},
+		{name: "automatic, upgrades to the best of the order", setup: upgradesTo(nil, "webdl-1080", "webdl-720"), fell: "cutoff"},
+		{name: "automatic, all that a rule lets this viewer have", setup: func(s *keptSetup) {
 			belowCutoff(s)
-			s.cfg = func(c *config.Config) {
-				for i := range c.Quality.Profiles {
-					c.Quality.Profiles[i].Upgrade = upgradeSettings()
-				}
-			}
-		}, fell: "cutoff"},
+			s.cfg = func(c *config.Config) { c.Quality.Rules = []config.QualityRule{{ID: "low", MaxHeight: 720}} }
+		}, hit: true},
 		{name: "hand pick the device cannot play", setup: func(s *keptSetup) {
 			s.name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.x265-TOP"
 			s.path = s.name + ".mkv"

@@ -238,7 +238,7 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 		return nil, keptGateFail
 	}
 	if !viewerCutoffWishes(req, profile)(c) || !vaultCutoffEligible(c) ||
-		held.BoundBy != keep.BoundByPick && !vaultCutoffQuality(c, profile) {
+		held.BoundBy != keep.BoundByPick && !s.keptGoodEnough(c, profile, held) {
 		return nil, keptCutoff
 	}
 	var payload []byte
