@@ -12,6 +12,7 @@ import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter"
 import { getLocale, t, tn } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
 import { useAsync, useInterval } from "../../lib/hooks";
+import { ArrKeep } from "./ArrKeep";
 import { usePublicUrlEnvironment } from "../apps/AwayFromHome";
 
 type ArrKind = "radarr" | "sonarr";
@@ -590,6 +591,9 @@ function ArrConnectionEditor({
       </h3>
       {fields}
       {footer}
+      {connection && !connection.disabled ? (
+        <ArrKeep connection={connection.id} app={brand} />
+      ) : null}
     </section>
   );
 }

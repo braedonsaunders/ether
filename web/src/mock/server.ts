@@ -3540,6 +3540,44 @@ export function createFakeServer(opts: FakeOptions = {}) {
     } as Record<string, unknown>,
   };
   const mockArrTitles = new Set<string>();
+  /** How far Keep is with the titles of a connection; each question brings it on. */
+  const mockArrKeep = new Map<string, "reading" | "ready" | "running">();
+  function arrKeep(row: { id: string; kind: string }, method: string, to?: string) {
+    const { config } = state;
+    const was = mockArrKeep.get(row.id);
+    if (method === "DELETE") mockArrKeep.delete(row.id);
+    else if (method === "POST") mockArrKeep.set(row.id, to === "confirm" ? "running" : "reading");
+    else if (was === "reading") mockArrKeep.set(row.id, "ready");
+    else if (was === "running") mockArrKeep.delete(row.id);
+    const step = (method === "GET" && was) || mockArrKeep.get(row.id) || "none";
+    const show = row.kind === "sonarr";
+    const answer = { state: step, titles: 0, read: 0, films: 0, shows: 0, episodes: 0, files: 0 };
+    const rest = { disk: 0, unwanted: 0, kept: 0, unknown: 0 };
+    if (step === "none") return { ...answer, ...rest };
+    if (step !== "ready") return { ...answer, ...rest, titles: 420, read: 180 };
+    return {
+      ...answer,
+      titles: 420,
+      read: 420,
+      ...(show ? { shows: 96, episodes: 4210 } : { films: 398 }),
+      files: 371,
+      disk: 6,
+      unwanted: 9,
+      kept: 12,
+      profiles: [
+        { id: 1, name: "HD-1080p", titles: 300, profile: "1080p" },
+        { id: 2, name: "Ultra-HD", titles: 98 },
+      ],
+      choices: (config.quality.profiles ?? []).map((p) => p.name),
+      unknown: 1,
+      leftOut: [
+        show
+          ? { name: "Harbour Lights", year: 2019, why: "unknown", episodes: ["S01E09"] }
+          : { name: "Glass Harbour", year: 2019, why: "unknown" },
+      ],
+      cut: ["Offcloud"],
+    };
+  }
   const arrDemoTitle = opts.arrDemo ? catalog.find((title) => title.type === "movie") : undefined;
   const mockArr: {
     id: string;
@@ -4527,6 +4565,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (seg[0] === "arr-integrations") {
       const id = seg[1];
       const stored = mockArr.find((row) => row.id === id);
+      if (stored && seg[2] === "keep") return json(arrKeep(stored, method, seg[3]));
       if (method === "GET") return json(mockArr);
       if (method === "POST" && id === "options") {
         return json({
