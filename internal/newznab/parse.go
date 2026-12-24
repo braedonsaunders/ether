@@ -229,18 +229,19 @@ func (r rawItem) toRelease(indexer string) core.Release {
 // parseFeed parses an RSS/XML or JSON search response, translating
 // Newznab error documents into typed errors.
 func parseFeed(body []byte, indexer string) ([]core.Release, error) {
+	return parseFeedWith(body, indexer, nil)
+}
+
+// parseFeedWith also gives arrived the items as they are read.
+func parseFeedWith(body []byte, indexer string, arrived func([]core.Release)) ([]core.Release, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, fmt.Errorf("newznab: empty response")
 	}
 	if trimmed[0] == '{' || trimmed[0] == '[' {
-		return parseJSONFeed(trimmed, indexer)
+		return parseJSONStream(bytes.NewReader(trimmed), indexer, arrived)
 	}
-	return parseXMLFeed(trimmed, indexer)
-}
-
-func parseXMLFeed(body []byte, indexer string) ([]core.Release, error) {
-	return parseXMLStream(bytes.NewReader(body), indexer, nil)
+	return parseXMLStream(bytes.NewReader(trimmed), indexer, arrived)
 }
 
 func parseXMLStream(reader io.Reader, indexer string, arrived func([]core.Release)) ([]core.Release, error) {
@@ -506,10 +507,6 @@ var cachedOnKinds = map[string]string{
 }
 
 // --- JSON ---
-
-func parseJSONFeed(body []byte, indexer string) ([]core.Release, error) {
-	return parseJSONStream(bytes.NewReader(body), indexer, nil)
-}
 
 func decodeJSONItem(it map[string]any, indexer string) core.Release {
 	r := rawItem{

@@ -31,6 +31,7 @@ const (
 	SiteOnDemandRenew                 // add-on on-demand link renewal
 	SiteListWarm                      // search-time account list warm
 	SiteSeasonPack                    // extra season-pack search
+	SiteKeepSeason                    // Keep's season search
 	SiteHintsPlay                     // cache-hint plugins at Play
 	SiteHintsSearch                   // cache-hint plugins after a search
 	SiteShare                         // newznab speculative shares
@@ -49,7 +50,7 @@ var siteNames = [numSites]string{
 	"debrid.acquire.readd", "debrid.ad.acquire", "debrid.rd.findother", "debrid.rd.find",
 	"debrid.rd.findsince", "debrid.ad.find", "debrid.find.background", "debrid.queue",
 	"debrid.acquire.cachedonly", "debrid.entry.acquire", "debrid.reserve", "debrid.remembered",
-	"debrid.ondemand.open", "debrid.ondemand.renew", "debrid.listwarm", "debrid.seasonpack",
+	"debrid.ondemand.open", "debrid.ondemand.renew", "debrid.listwarm", "debrid.seasonpack", "debrid.keepseason",
 	"debrid.hints.play", "debrid.hints.search", "newznab.share", "newznab.ceiling", "newznab.pace",
 	"newznab.cacheonly", "newznab.rescue.client", "newznab.rescue.manager", "newznab.grab",
 	"cardigann.burst",
@@ -62,7 +63,7 @@ var siteChecks = [numSites]string{
 	"mayTrialAdd", "!lowPriority || mayTrialAdd", "!lowPriority || mayTrialAdd", "!lowPriority",
 	"IsBackgroundCheck", "!IsBackgroundCheck", "!IsBackgroundCheck", "lowPriority", "lowPriority",
 	"lowPriority", "OnDemandStreamsAllowed || OnDemandWarmGranted", "OnDemandStreamsAllowed",
-	"!IsUnattendedSearch && purpose tag", "!SpeculativeIndexerWork", "explicitPlay",
+	"!IsUnattendedSearch && purpose tag", "!SpeculativeIndexerWork", "KeptBackground && purpose tag", "explicitPlay",
 	"CacheHintSearchPurpose", "usagePurpose", "backgroundSearch (caps override)", "backgroundSearch",
 	"cacheOnlySearch", "!(SpeculativeIndexerWork || IsBackgroundCheck)", "!SpeculativeIndexerWork",
 	"!backgroundSearch || SpeculativeGrabsAllowed", "!IsUnattendedSearch && !IsBackgroundCheck",

@@ -2222,6 +2222,13 @@ func (s *Service) HomeMember(id int64) bool {
 	return r != nil && r.Active && r.Home
 }
 
+// HomePin reports whether Plex said that this member of the home has a PIN.
+func (s *Service) HomePin(ctx context.Context, id int64) (bool, error) {
+	var pin sql.NullBool // null while Plex did not say
+	err := s.db.QueryRowContext(ctx, `SELECT plex_home_pin FROM auth_users WHERE id=?`, id).Scan(&pin)
+	return pin.Bool, err
+}
+
 // AllUsers lists every known user including those who lost access.
 func (s *Service) AllUsers(ctx context.Context) ([]UserInfo, error) {
 	s.mu.RLock()

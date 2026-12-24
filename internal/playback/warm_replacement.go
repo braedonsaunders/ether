@@ -24,7 +24,7 @@ func (m *Manager) ReplaceWarmSource(ctx context.Context, user *core.User, key co
 	m.rememberOpenFailure(&session{ident: id}, old, failure)
 	var mismatch *runtimeMismatchError
 	if !errors.As(failure, &mismatch) {
-		if err := m.deps.Resolver.MarkBad(ctx, old.ID, failure.Error()); err != nil {
+		if err := m.markUnreadable(ctx, old, nil, failure.Error()); err != nil {
 			return err
 		}
 	}
@@ -78,7 +78,7 @@ func (m *Manager) ReplaceWarmSource(ctx context.Context, user *core.User, key co
 	if err := m.deps.Engine.Prefetch(ctx, res.Release.ID, res.NZB, start, length); err != nil {
 		m.rememberOpenFailure(s, res.Release, err)
 		if permanentSourceFailure(err) {
-			m.markBad(res.Release.ID, err.Error())
+			m.markBad(res.Release, res.NZB, err.Error())
 		}
 		return err
 	}

@@ -476,7 +476,11 @@ func (a *App) onCatalogMetadataError(ev catalog.MetadataErrorEvent) {
 }
 
 func (a *App) onCollectionRebuilt(ev collections.RebuildEvent) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	a.keptCollectionBuilt(ev)
+	if a.eventBus == nil {
 		return
 	}
 	sourceKind := ev.SourceKind
@@ -554,6 +558,7 @@ func (a *App) onWatchlistSynced(ev watchlist.SyncEvent) {
 	if a == nil {
 		return
 	}
+	a.lookAtKeptList(keptListSource(keptWatchlist, ev.ViewerID))
 	if (ev.Added > 0 || ev.Removed > 0) && a.personalize != nil {
 		a.personalize.InvalidateViewerOwnerRows(ev.ViewerID)
 	}

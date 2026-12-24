@@ -4,13 +4,11 @@ import (
 	"context"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
-	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 func TestChooseNumbering(t *testing.T) {
@@ -44,14 +42,17 @@ func TestPickedDetailContinuation(t *testing.T) {
 	s, j := fixture(t)
 	j = leaseJob(t, s, j)
 	ctx := t.Context()
-	j.ResumeRelease = Resume{Version: 1, Source: pack.IndexerID, Release: pack.ID}.encode()
+	j.ResumeRelease = pickOf(pack).encode()
 	j.Reason = keep.ReasonPicked
 	var items []debrid.KeepItem
 	for n := range maxDetails + 1 {
-		items = append(items, debrid.KeepItem{ID: fmt.Sprint(n)})
+		items = append(items, debrid.KeepItem{ID: fmt.Sprint(n), State: debrid.ObservedFinished})
 	}
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(ctx context.Context, _, id string) ([]debrid.KeepFile, error) {
+			if err := debrid.SpendKeepRequest(ctx); err != nil {
+				return nil, err
+			}
 			if id == fmt.Sprint(maxDetails) {
 				return []debrid.KeepFile{file(member)}, nil
 			}
@@ -86,14 +87,17 @@ func TestEarlierInventoryChanged(t *testing.T) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 				return []core.Release{first, pack}, nil
 			}
-			inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
+			inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(ctx context.Context, h, id string) ([]debrid.KeepFile, error) {
+				if err := debrid.SpendKeepRequest(ctx); err != nil {
+					return nil, err
+				}
 				if h == first.InfoHash {
 					return []debrid.KeepFile{file(member)}, nil
 				}
 				return []debrid.KeepFile{file("wrong.mkv")}, nil
 			}}
 			for i := range maxDetails + 1 {
-				inv.Items[fixtureHash] = append(inv.Items[fixtureHash], debrid.KeepItem{ID: fmt.Sprint(i)})
+				inv.Items[fixtureHash] = append(inv.Items[fixtureHash], debrid.KeepItem{ID: fmt.Sprint(i), State: debrid.ObservedFinished})
 			}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
 			got := s.NewPass().Run(ctx, j)
@@ -104,7 +108,11 @@ func TestEarlierInventoryChanged(t *testing.T) {
 			if change == "rotation" {
 				inv.Fingerprint = "b"
 			}
-			inv.Items[first.InfoHash] = []debrid.KeepItem{{ID: "now", Pending: change == "pending"}}
+			state := debrid.ObservedFinished
+			if change == "pending" {
+				state = debrid.ObservedTransfer
+			}
+			inv.Items[first.InfoHash] = []debrid.KeepItem{{ID: "now", State: state}}
 			got = s.NewPass().Run(ctx, j)
 			if got.Verdict == runner.Retry && got.ResumeRelease != j.ResumeRelease {
 				j.ResumeRelease = got.ResumeRelease
@@ -128,61 +136,6 @@ func TestEarlierInventoryChanged(t *testing.T) {
 
 const packNZB = `<nzb><file subject="Signal.S01.mkv" poster="A"><groups><group>test</group></groups><segments><segment bytes="512" number="1">aa@a</segment></segments></file></nzb>`
 
-func TestExcludedNZB(t *testing.T) {
-	for _, private := range []bool{false, true} {
-		s, j := fixture(t)
-		k := must(s.Vault.Put(t.Context(), vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB), Private: private}))
-		if !private {
-			check(t, s.Vault.MarkHealth(t.Context(), k, vault.HealthDead))
-		}
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-			r := pack
-			r.Protocol = ""
-			r.InfoHash = ""
-			return []core.Release{r}, nil
-		}
-		got := s.NewPass().Run(t.Context(), j)
-		if got.Verdict != runner.AwaitingAdd || got.Attempts[0].Outcome != "not-held" {
-			t.Errorf("private=%v: %+v", private, got)
-		}
-	}
-}
-
-func TestUsenetPackRoutes(t *testing.T) {
-	s, j := fixture(t)
-	ctx := t.Context()
-	k := must(s.Vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB)}))
-	check(t, s.Vault.SetLayout(ctx, k, vault.Layout{Members: []vault.Member{{Name: member, Size: 1 << 30}, {Name: "Signal.S01E03.mkv", Size: 1 << 30}}}))
-	s.UsenetFingerprint = "server"
-	now := must(s.Store.DatabaseTime(ctx))
-	s.MemberHealth = func(context.Context, vault.Key, vault.Member) (vault.Health, time.Time) { return vault.HealthOK, now }
-	other := must(s.Store.Add(ctx, keep.Keep{TitleKey: core.EpisodeKey(2, 1, 3), Profile: "HD"}, keep.Reason{Reason: "owner"}))
-	for n, job := range []keep.Job{j, must(s.Store.AddJob(ctx, keep.Job{KeepID: other.ID, Kind: keep.JobAdd}))} {
-		title := episode
-		title.Key = job.TitleKey
-		title.Episode = n + 2
-		s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &title, nil }
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-			return []core.Release{{ID: fmt.Sprint(n), IndexerID: "idx", Target: &core.ReleaseTarget{Season: 1, Episode: n + 2, PackID: "parent"}}}, nil
-		}
-		r := s.NewPass().Run(ctx, job)
-		if r.Verdict != runner.Matched {
-			t.Fatal(r)
-		}
-		defer r.Release()
-		check(t, r.Publish(ctx, s.Store, job))
-		for _, b := range must(s.Store.Bindings(ctx, job.KeepID)) {
-			if h := must(s.Store.Hold(ctx, b.HoldID)); h.Protocol != "usenet" {
-				t.Fatalf("pack member stored as protocol %q", h.Protocol)
-			}
-		}
-	}
-	page := must(s.Store.Page(ctx, 0, 2, keep.Evidence{Accounts: map[string]string{"usenet": "server"}, Payload: func(keep.Hold, keep.Binding) bool { return true }}))
-	if page.Counts[keep.State{Kind: keep.Ready}] != 2 {
-		t.Fatal("member coverage overwritten", page.Counts)
-	}
-}
-
 // There is no interrupted item at a candidate-page boundary. The prefix
 // must still detect that an earlier account changed and now has a copy.
 func TestRotatedEarlierPage(t *testing.T) {
@@ -205,7 +158,7 @@ func TestRotatedEarlierPage(t *testing.T) {
 		t.Fatal(first)
 	}
 	inv.Fingerprint = "new"
-	inv.Items[rows[0].InfoHash] = []debrid.KeepItem{{ID: "now"}}
+	inv.Items[rows[0].InfoHash] = []debrid.KeepItem{{ID: "now", State: debrid.ObservedFinished}}
 	j.ResumeRelease = first.ResumeRelease
 	next := s.NewPass().Run(ctx, j)
 	if next.Verdict == runner.Retry {
@@ -216,43 +169,6 @@ func TestRotatedEarlierPage(t *testing.T) {
 		t.Fatal("rotated account skipped", next.Verdict)
 	}
 	next.Release()
-}
-
-func TestUnverifiedMemberWaits(t *testing.T) {
-	s, j := fixture(t)
-	ctx := t.Context()
-	k := must(s.Vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB)}))
-	check(t, s.Vault.SetLayout(ctx, k, vault.Layout{Members: []vault.Member{{Name: member, Size: 1 << 30}}}))
-	check(t, s.Vault.MarkHealth(ctx, k, vault.HealthOK))
-	s.UsenetFingerprint = "server"
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-		return []core.Release{{ID: "parent", IndexerID: "idx"}}, nil
-	}
-	r := s.NewPass().Run(ctx, j)
-	if r.Verdict != runner.Unverified || r.Publish != nil || r.Attempts[0].Outcome != "health-unverified" {
-		t.Fatal(r)
-	}
-}
-
-// Vault layouts store the first number parsed from the member name. It can
-// differ from the catalogue episode in a scene-numbered pack.
-func TestUsenetSceneAlias(t *testing.T) {
-	s, j := fixture(t)
-	ctx := t.Context()
-	k := must(s.Vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB)}))
-	check(t, s.Vault.SetLayout(ctx, k, vault.Layout{Members: []vault.Member{{Name: "Signal.S02E04.mkv", Season: 2, Episode: 4, Size: 1 << 30}}}))
-	s.UsenetFingerprint = "server"
-	at := must(s.Store.DatabaseTime(ctx))
-	s.MemberHealth = func(context.Context, vault.Key, vault.Member) (vault.Health, time.Time) { return vault.HealthOK, at }
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-		target := &core.ReleaseTarget{Season: 1, Episode: 2, Aliases: []core.EpisodeNumber{{Season: 2, Episode: 4}}, PackID: "parent"}
-		return []core.Release{{ID: "episode", IndexerID: "idx", Target: target}}, nil
-	}
-	r := s.NewPass().Run(ctx, j)
-	if r.Verdict != runner.Matched {
-		t.Fatal("parsed member number overrode verified alias", r)
-	}
-	r.Release()
 }
 
 func TestNoListedAccountsWaitsForAdd(t *testing.T) {

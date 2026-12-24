@@ -503,7 +503,7 @@ func TestProwlarrSyncKeepsOwnerOverrides(t *testing.T) {
 		for i := range c.Indexers {
 			if c.Indexers[i].ID == prefix+"4" {
 				c.Indexers[i].MovieCategories, c.Indexers[i].TVCategories = []int{5070}, []int{5070}
-				c.Indexers[i].DailyLimit, c.Indexers[i].DailyGrabs, c.Indexers[i].Priority, c.Indexers[i].Enabled, c.Indexers[i].TimeoutSeconds = 50, 5, 1, false, 90
+				c.Indexers[i].DailyLimit, c.Indexers[i].DailyGrabs, c.Indexers[i].Priority, c.Indexers[i].Enabled, c.Indexers[i].TimeoutSeconds, c.Indexers[i].KeepDailyGrabs = 50, 5, 1, false, 90, 20
 			}
 		}
 		return nil
@@ -520,7 +520,7 @@ func TestProwlarrSyncKeepsOwnerOverrides(t *testing.T) {
 	for _, ix := range store.Get().Indexers {
 		got[ix.ID] = ix
 	}
-	if ix := got[prefix+"4"]; ix.DailyLimit != 50 || ix.DailyGrabs != 5 || ix.Priority != 1 || ix.Enabled || ix.TimeoutSeconds != 90 ||
+	if ix := got[prefix+"4"]; ix.DailyLimit != 50 || ix.DailyGrabs != 5 || ix.Priority != 1 || ix.Enabled || ix.TimeoutSeconds != 90 || ix.KeepDailyGrabs != 20 ||
 		!slices.Equal(ix.MovieCategories, []int{5070}) || !slices.Equal(ix.TVCategories, []int{5070}) {
 		t.Fatalf("owner edits lost on sync: %+v", ix)
 	}

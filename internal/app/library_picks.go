@@ -57,7 +57,7 @@ func (a *App) addLibraryPicks(ctx context.Context, lib core.Library, keys []core
 		}
 		a.collections.TitleMatchesChanged([]int64{id})
 		a.background.Start(func(work context.Context) {
-			work, cancel := context.WithTimeout(work, 2*time.Minute)
+			work, cancel := context.WithTimeout(work, 5*time.Minute) // longer than any build
 			defer cancel()
 			if _, err := a.collections.Rebuild(work, strconv.FormatInt(id, 10)); err != nil {
 				a.log.DebugContext(work, "library pick: collection rebuild", "collection", id, "error", err)

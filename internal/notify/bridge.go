@@ -39,6 +39,7 @@ var canonicalToLegacy = map[string]string{
 	"system.backup.failed":       "backup.failed",
 	"system.problem.opened":      "problem.opened",
 	"system.problem.resolved":    "problem.resolved",
+	"system.kept.attention":      "kept.attention",
 	"viewer.account.joined":      "user.joined",
 	"viewer.release.reported":    "viewer.reported",
 	"library.title.available":    "title.available",
