@@ -293,9 +293,9 @@ func resolve(j keep.Job, e event) keep.Job {
 		// A transient wait can resume where the last search stopped.
 		record := j.ResumeRelease
 		switch {
-		case r.Verdict == Unreleased || r.Verdict == NoRelease:
+		case r.Verdict == Unreleased:
 			j.ResumeRelease = ""
-		case r.Verdict == AwaitingAdd || r.ResumeRelease != "":
+		case r.Verdict == AwaitingAdd || r.Verdict == NoRelease || r.ResumeRelease != "":
 			j.ResumeRelease = r.ResumeRelease
 		}
 		j.ResumeRelease = keep.KeepAnswer(record, j.ResumeRelease)

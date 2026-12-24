@@ -2,8 +2,12 @@ package match
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -183,7 +187,7 @@ func TestNoListedAccountsWaitsForAdd(t *testing.T) {
 		return rows, nil
 	}
 	r := s.NewPass().Run(t.Context(), j)
-	best := Resume{Version: 1, Source: pack.IndexerID, Release: "0"}
+	best := Resume{Version: 1, Source: pack.IndexerID, Release: "0", Content: fmt.Sprintf("%040x", 1)}
 	if r.Verdict != runner.AwaitingAdd || r.ResumeRelease != best.encode() {
 		t.Fatalf("got %v with resume %q", r.Verdict, r.ResumeRelease)
 	}
@@ -208,5 +212,136 @@ func TestBareEpisodeProof(t *testing.T) {
 		if ok != tc.want {
 			t.Errorf("%s / %s: got %v want %v", tc.release, tc.path, ok, tc.want)
 		}
+	}
+}
+
+// Whatever a pass ends with, the record that the job keeps names the torrents that are on
+// an account and that a later pass may bind. An account clean-up goes by that.
+func TestRecordNamesWhatWaits(t *testing.T) {
+	hash := func(i int) string { return fmt.Sprintf("%040x", 0xabc000+i) }
+	rows := func(n int) (out []core.Release) {
+		for i := range n {
+			r := pack
+			r.ID, r.InfoHash = fmt.Sprint(i), hash(i)
+			out = append(out, r)
+		}
+		return out
+	}
+	items := func(n int, state debrid.ObservedState) (out []debrid.KeepItem) {
+		for i := range n {
+			out = append(out, debrid.KeepItem{ID: fmt.Sprint(i), State: state})
+		}
+		return out
+	}
+	done, moving := debrid.ObservedFinished, debrid.ObservedTransfer
+	gap := &core.KeepGapError{Until: time.Now().Add(time.Hour), Err: core.ErrSourceUnavailable}
+	for _, tc := range []struct {
+		name    string
+		rows    int
+		items   map[int][]debrid.KeepItem
+		files   error // of every finished item; nil: another title's
+		search  error
+		before  string // the record of an earlier pass
+		old     bool   // the first pass is from before Waits
+		verdict runner.Verdict
+		want    []int
+	}{
+		{name: "nothing there", rows: 3, verdict: runner.AwaitingAdd, want: []int{0}},
+		{name: "another title's", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done)}, verdict: runner.AwaitingAdd, want: []int{0}},
+		{name: "somebody's download", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, moving), 2: items(1, moving)}, verdict: runner.Downloading, want: []int{0, 1, 2}},
+		{name: "finished, its files not listed", rows: 3, items: map[int][]debrid.KeepItem{2: items(1, done)}, files: debrid.ErrFilesIncomplete, verdict: runner.AwaitingAdd, want: []int{0, 2}},
+		{name: "cannot be read", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done), 2: items(1, done)}, files: debrid.ErrListIncomplete, verdict: runner.AccountUnreadable, want: []int{1, 2}},
+		{name: "half-way through its items", rows: 4, items: map[int][]debrid.KeepItem{0: items(1, moving), 1: items(maxDetails+1, done), 3: items(1, done)}, verdict: runner.Retry, want: []int{0, 1, 3}},
+		{name: "half-way, by an older record", rows: 4, items: map[int][]debrid.KeepItem{0: items(1, moving), 1: items(maxDetails+1, done)}, old: true, verdict: runner.Retry, want: []int{0, 1}},
+		{name: "more releases than one pass takes", rows: maxCandidates + 3, items: map[int][]debrid.KeepItem{1: items(1, moving), maxCandidates + 1: items(1, done)}, verdict: runner.Retry, want: []int{0, 1, maxCandidates + 1}},
+		{name: "a source is missing", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: gap, verdict: runner.Retry, want: []int{1}},
+		{name: "a source is missing again", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: gap, before: Resume{Version: 1, Source: "s", Release: "r", Waits: hash(7)}.encode(), verdict: runner.Retry, want: []int{1, 7}},
+		{name: "a source is missing, and the cursor is of another list", rows: 3, items: map[int][]debrid.KeepItem{2: items(1, moving)}, search: gap, before: Resume{Version: 1, Source: "s", Release: "r", Offset: 1, Prefix: "x", Waits: hash(7)}.encode(), verdict: runner.Retry, want: []int{2, 7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, j := fixture(t)
+			j.ResumeRelease = tc.before
+			j = leaseJob(t, s, j)
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows(tc.rows), tc.search }
+			inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(ctx context.Context, _, _ string) ([]debrid.KeepFile, error) {
+				if err := debrid.SpendKeepRequest(ctx); err != nil {
+					return nil, err
+				}
+				return []debrid.KeepFile{file("wrong.mkv")}, tc.files
+			}}
+			for i, items := range tc.items {
+				inv.Items[hash(i)] = items
+			}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
+			var asked, want []string
+			for i := range maxCandidates + 3 {
+				asked = append(asked, hash(i))
+			}
+			for _, i := range tc.want {
+				want = append(want, hash(i))
+			}
+			// A pass that goes on from the record of the last one forgets none.
+			for pass := range 2 {
+				got := s.NewPass().Run(t.Context(), j)
+				if got.Verdict != tc.verdict && got.Verdict != runner.Downloading {
+					t.Fatalf("verdict %v, %v", got.Verdict, got.Err)
+				}
+				if got.ResumeRelease != "" {
+					j.ResumeRelease = got.ResumeRelease
+				}
+				if tc.old && pass == 0 {
+					var r Resume
+					check(t, json.Unmarshal([]byte(j.ResumeRelease), &r))
+					r.Waits = ""
+					j.ResumeRelease = r.encode()
+					continue
+				}
+				j = must(s.Store.UpdateJob(t.Context(), j))
+				named := must(s.Store.WantedTorrents(t.Context(), asked))
+				for _, hash := range want {
+					if !named[hash] {
+						t.Errorf("%s is not named by %s", hash, j.ResumeRelease)
+					}
+				}
+				if len(named) > len(want) {
+					t.Errorf("named %v, want %v", slices.Sorted(maps.Keys(named)), want)
+				}
+			}
+		})
+	}
+}
+
+// The step that then looks for a release to add keeps those names, also when it goes on
+// with another release or finds none.
+func TestAddKeepsWhatWaits(t *testing.T) {
+	for _, refused := range []int{0, 1, 3} { // so many of the three releases were
+		t.Run(fmt.Sprint(refused), func(t *testing.T) {
+			s, j := execution(t)
+			for _, r := range rankedRows(refused) {
+				j.Attempts = append(j.Attempts, keep.Attempt{ReleaseID: r.ID, Outcome: "refused", Content: r.InfoHash})
+			}
+			j = must(s.Store.UpdateJob(t.Context(), j))
+			inv := s.Inventories(t.Context())[0]
+			inv.Items = map[string][]debrid.KeepItem{rankedHash(2): {{ID: "item", State: debrid.ObservedFinished}}}
+			inv.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				return nil, debrid.ErrFilesIncomplete
+			}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
+			s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
+			}
+			r := s.NewPass().Run(t.Context(), j)
+			var record Resume
+			if err := json.Unmarshal([]byte(r.ResumeRelease), &record); err != nil {
+				t.Fatalf("%v: %q", r.Verdict, r.ResumeRelease)
+			}
+			content := rankedHash(refused)
+			if refused == 3 {
+				content = ""
+			}
+			if record.Waits != rankedHash(2) || record.Content != content {
+				t.Errorf("%v: %q", r.Verdict, r.ResumeRelease)
+			}
+		})
 	}
 }

@@ -1,8 +1,10 @@
 package keep
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"regexp"
 	"slices"
 	"strings"
@@ -37,35 +39,91 @@ var reTorrent = regexp.MustCompile(`(?i)\b[0-9a-f]{40}\b`)
 
 // wantedSQL are the records that name a torrent some title is to have: those of the open
 // jobs, a pick that failed, which stays the title's until a person clears it, and those of
-// the titles that an import keeps once there is room (ImportMissing).
-const wantedSQL = `SELECT record FROM (
- SELECT resume_release AS record FROM keep_jobs WHERE status IN ('queued','running','waiting') AND resume_release<>''
- UNION ALL SELECT resume_release FROM keep_jobs j WHERE status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)
- UNION ALL SELECT detail FROM keep_imports WHERE step=4) r`
+// the titles of an import, however far it is: one goes on between two questions.
+//
+// A pass of a job writes down which torrents on an account it may still bind ("waits",
+// match.Resume). A record without that is from before it was written, or of a pass that
+// found none: it says nothing of them, so what the job noted of its releases (notes) counts.
+const wantedSQL = `SELECT resume_release,attempts FROM keep_jobs WHERE status IN ('queued','running','waiting')
+ UNION ALL SELECT resume_release,'' FROM keep_jobs j WHERE status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)
+ UNION ALL SELECT detail,'' FROM keep_imports`
+
+// mayWait are the torrents that a job whose record says nothing of them (wantedSQL) could
+// wait for: those it last saw as unfinished, or could not read. While it goes through an
+// account in parts, a release that it did not get to is noted as not held.
+func mayWait(record, notes []byte) (out []string) {
+	if len(notes) == 0 || bytes.Contains(record, []byte(`"waits"`)) {
+		return nil
+	}
+	var attempts []Attempt
+	if json.Unmarshal(notes, &attempts) != nil {
+		return reTorrent.FindAllString(string(notes), -1)
+	}
+	last := map[string]string{}
+	for _, a := range attempts {
+		last[a.Content] = a.Outcome
+	}
+	for hash, outcome := range last {
+		switch outcome {
+		case "pending", "missing", "unreadable":
+			out = append(out, hash)
+		case "not-held":
+			if bytes.Contains(record, []byte(`"prefix"`)) {
+				out = append(out, hash)
+			}
+		}
+	}
+	return out
+}
 
 // WantedTorrents are those of hashes that wantedSQL names. Nothing finds a record by its
-// torrent, so the database looks through them for one, and only for many are they read.
+// torrent: all are gone through, and for one torrent only those that name it are read. The
+// database would take longer to look through them.
 func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string]bool, error) {
 	asked := make(map[string]bool, len(hashes))
 	for _, hash := range hashes {
 		asked[hash] = true
 	}
-	query, args := wantedSQL, []any(nil)
-	if len(hashes) == 1 {
-		// Only a Sonarr or Radarr writes one in capitals.
-		query, args = query+` WHERE record LIKE ? OR record LIKE ?`, []any{"%" + hashes[0] + "%", "%" + strings.ToUpper(hashes[0]) + "%"}
+	var lower []byte
+	names := func(text []byte) bool {
+		if len(hashes) != 1 {
+			return true
+		}
+		lower = lower[:0]
+		for _, c := range text { // a Sonarr or Radarr writes one in capitals
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			lower = append(lower, c)
+		}
+		return bytes.Contains(lower, []byte(hashes[0]))
 	}
 	out := map[string]bool{}
-	return out, s.each(ctx, query, func(rows *sql.Rows) error {
-		var record string
-		err := rows.Scan(&record)
-		for _, hash := range reTorrent.FindAllString(record, -1) {
+	return out, s.each(ctx, wantedSQL, func(rows *sql.Rows) error {
+		var record, notes sql.RawBytes
+		if err := rows.Scan(&record, &notes); err != nil {
+			return err
+		}
+		var found []string
+		if names(record) {
+			found = reTorrent.FindAllString(string(record), -1)
+		}
+		if names(notes) {
+			found = append(found, mayWait(record, notes)...)
+		}
+		for _, hash := range found {
 			if hash = strings.ToLower(hash); asked[hash] {
 				out[hash] = true
 			}
 		}
-		return err
-	}, args...)
+		return nil
+	})
+}
+
+func leftSQL(n int) string {
+	in := `content_key IN (` + store.Placeholders(n) + `)`
+	return `SELECT content_key FROM keep_holds h WHERE protocol='torrent' AND ` + in + ` AND NOT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.hold_id=h.id)
+ UNION SELECT content_key FROM keep_replaced WHERE protocol='torrent' AND ` + in
 }
 
 // LeftTorrents are those of hashes that a title held once and none holds now: a hold that
@@ -74,9 +132,7 @@ func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string
 func (s *Store) LeftTorrents(ctx context.Context, hashes []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for part := range slices.Chunk(hashes, 200) {
-		in := `content_key IN (` + store.Placeholders(len(part)) + `)`
-		if err := s.each(ctx, `SELECT content_key FROM keep_holds h WHERE protocol='torrent' AND `+in+` AND NOT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.hold_id=h.id)
- UNION SELECT content_key FROM keep_replaced WHERE protocol='torrent' AND `+in, func(rows *sql.Rows) error {
+		if err := s.each(ctx, leftSQL(len(part)), func(rows *sql.Rows) error {
 			var hash string
 			err := rows.Scan(&hash)
 			out[hash] = true

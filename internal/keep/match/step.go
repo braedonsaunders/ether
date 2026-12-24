@@ -154,7 +154,7 @@ type pass struct {
 // ordered detail probes when a large account needs multiple bounded reads.
 // A picked job's record, a season's and a repair's also carries the rest of its keep.Pick
 // (protocol, content, target, name, size, private, season) under the same JSON
-// names; automatic records leave them empty.
+// names. An automatic record has the content beside the source and the release.
 type Resume struct {
 	Version  int    `json:"v"`
 	Protocol string `json:"protocol,omitempty"`
@@ -182,6 +182,12 @@ type Resume struct {
 	Prefix    string       `json:"prefix,omitempty"`
 	Pending   bool         `json:"pending,omitempty"`
 	Uncertain bool         `json:"uncertain,omitempty"`
+	// Waits are the torrents, with spaces between, that an account has and a later
+	// pass may bind: not finished, not read, or not come to yet. The record is what
+	// tells others that the title waits for them (keep.Store.WantedTorrents). A record
+	// without it does not say that there are none: it can be from before the field, and
+	// then an account clean-up leaves what the job noted alone until its next pass.
+	Waits string `json:"waits,omitempty"`
 	// ShareWaits counts consecutive passes that waited for a spent Keep
 	// share; a complete search resets it.
 	ShareWaits int `json:"share_waits,omitempty"`
@@ -193,6 +199,14 @@ func (r Resume) encode() string {
 	}
 	b, _ := json.Marshal(r)
 	return string(b)
+}
+
+// waitsFor is r with one more torrent in Waits.
+func (r Resume) waitsFor(hash string) Resume {
+	if !strings.Contains(r.Waits, hash) {
+		r.Version, r.Waits = 1, strings.TrimSpace(r.Waits+" "+hash)
+	}
+	return r
 }
 
 type decision struct {
@@ -797,7 +811,7 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		best = prior.pick()
 	case len(rows) != 0:
 		chose(rows[0], keep.ChoseBest)
-		best = Resume{Version: 1, Source: rows[0].IndexerID, Release: rows[0].ID}
+		best = Resume{Version: 1, Source: rows[0].IndexerID, Release: rows[0].ID, Content: rows[0].TorrentInfoHash()}
 	}
 	var attempts []keep.Attempt
 	var issue error
@@ -816,8 +830,31 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		budget.want = prior.Prefix
 		pending = prior.Pending
 		missing = prior.Uncertain
+		if !one {
+			best.Waits = prior.Waits
+		}
 	}
-	reset := func() decision {
+	// waits says of rows that the title may still get them from an account that has
+	// them. A picked release, a season's and a repair's is named by its record anyway.
+	waiting := false
+	waits := func(rows ...core.Release) {
+		for _, r := range rows {
+			if hash := r.TorrentInfoHash(); !one && torrentHash(hash) && p.onAccount(hash) {
+				best, prior, waiting = best.waitsFor(hash), prior.waitsFor(hash), true
+			}
+		}
+	}
+	// unfinished is the record there was, with what it waits for by now. A complete
+	// search ends the count of share waits here too.
+	unfinished := func() string {
+		r := prior
+		if searchErr == nil {
+			r.ShareWaits = 0
+		}
+		return r.encode()
+	}
+	reset := func(left []core.Release) decision {
+		waits(left...)
 		// Only a complete search can invalidate a previous cursor.
 		r := runner.Result{Err: searchErr}
 		if searchErr == nil {
@@ -827,6 +864,8 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 			waited := prior
 			waited.ShareWaits++
 			r.ResumeRelease = waited.encode()
+		} else if waiting {
+			r.ResumeRelease = unfinished()
 		}
 		return decision{result: r}
 	}
@@ -872,15 +911,19 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 				return decision{result: runner.Result{Err: err}}
 			}
 			ready = true
+			if (pending || missing) && prior.Waits == "" { // its cursor is from before Waits
+				waits(rows[:start+1]...)
+			}
 		}
 		budget.candidate(r, p)
 		if i < start {
 			continue
 		}
 		if i == start && budget.skip == 0 && budget.want != "" && budget.digest() != budget.want {
-			return reset()
+			return reset(rows[i:])
 		}
 		if i >= start+maxCandidates {
+			waits(rows[i:]...)
 			best.Offset, best.Prefix = i, budget.digest()
 			budget.exhausted = true
 			break
@@ -893,6 +936,9 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 			return matched(d, r)
 		}
 		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome, Content: r.TorrentInfoHash()})
+		if outcome == "pending" || outcome == "missing" || outcome == "unreadable" || p.isUnlisted(r.TorrentInfoHash()) {
+			waits(r)
+		}
 		if outcome == "pending" {
 			pending = true
 		}
@@ -901,26 +947,35 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		}
 		if err != nil {
 			if outcome == "missing" {
-				return decision{result: runner.Result{Attempts: attempts, Err: errors.Join(searchErr, issue, err)}}
+				failed := runner.Result{Attempts: attempts, Err: errors.Join(searchErr, issue, err)}
+				if waits(rows[i:]...); waiting {
+					failed.ResumeRelease = unfinished()
+				}
+				return decision{result: failed}
 			}
 			issue = errors.Join(issue, err)
 			// What was known of an account that cannot be read now still
 			// counts: its items are read by their ids. An unread detail could
 			// itself be the higher ranked match.
 			if budget.detailFailed {
+				waits(rows[i:]...)
 				break
 			}
 		}
 		if budget.invalid || budget.skip > 0 {
-			return reset()
+			return reset(rows[i:])
 		}
 		if budget.exhausted {
+			waits(rows[i:]...)
 			best.Offset, best.Next, best.Prefix = i, budget.position, budget.digest()
 			break
 		}
 	}
 	result := runner.Result{Attempts: attempts}
 	if issue != nil || searchErr != nil {
+		if waiting {
+			result.ResumeRelease = unfinished()
+		}
 		result.Err = errors.Join(issue, searchErr)
 		if issue != nil && !errors.Is(result.Err, core.ErrWaitingForSlot) {
 			result.Verdict = runner.AccountUnreadable
@@ -939,7 +994,7 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		best.Pending = pending
 		best.Uncertain = missing
 	}
-	if budget.exhausted || prior.Prefix != "" {
+	if budget.exhausted || prior.Prefix != "" || waiting {
 		result.ResumeRelease = best.encode()
 	}
 	switch {
@@ -1084,6 +1139,19 @@ func (p *pass) items(a debrid.KeepInventory, hash string) []debrid.KeepItem {
 		}
 	}
 	return out
+}
+
+// onAccount reports that an account has an item of the torrent, as far as this run
+// knows, or one whose state it does not say.
+func (p *pass) onAccount(hash string) bool {
+	return slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool { return a.Uncertain[hash] || len(p.items(a, hash)) > 0 })
+}
+
+// isUnlisted reports that an account has the torrent finished, without its files yet.
+func (p *pass) isUnlisted(hash string) bool {
+	return slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool {
+		return p.unlisted[keep.OpenContent{ContentKey: hash, AccountFP: a.Fingerprint}]
+	})
 }
 
 // stands reports that a has an unfinished item of the torrent, a queue entry

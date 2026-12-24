@@ -610,3 +610,16 @@ func TestTransitionFed(t *testing.T) {
 		}
 	}
 }
+
+// A title without a release starts its next search anew, but stays named for the torrents
+// that an account has for it.
+func TestNoReleaseKeepsWhatWaits(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	for _, record := range []string{"", "waits"} {
+		j := keep.Job{Kind: keep.JobAdd, Status: keep.JobRunning, OwnerNode: "n", LeaseUntil: now.Add(time.Minute), ResumeRelease: "before"}
+		next, ok := transition(j, event{action: finish, node: "n", now: now, current: true, result: Result{Verdict: NoRelease, ResumeRelease: record}})
+		if !ok || next.ResumeRelease != record {
+			t.Errorf("%q, want %q", next.ResumeRelease, record)
+		}
+	}
+}

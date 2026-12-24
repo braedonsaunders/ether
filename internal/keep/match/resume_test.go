@@ -75,7 +75,7 @@ func TestRankedResume(t *testing.T) {
 			if high.Release != nil {
 				high.Release()
 			}
-			if high.Verdict != runner.AccountUnreadable || high.ResumeRelease != "" || high.Publish != nil {
+			if high.Verdict != runner.AccountUnreadable || high.ResumeRelease != onlyWaits(high.ResumeRelease) || waitsOf(high.ResumeRelease) == "" || high.Publish != nil {
 				t.Errorf("passed failure: %v cursor %s", high.Verdict, high.ResumeRelease)
 			}
 			j.ResumeRelease = high.ResumeRelease

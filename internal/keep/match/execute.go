@@ -188,7 +188,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		return p.waitFor(r, behind, again), false
 	}
 	if i < 0 {
-		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
+		r.Verdict, r.ResumeRelease = runner.NoRelease, onlyWaits(r.ResumeRelease)
 		if eligible || j.AddsSpent() {
 			r.Verdict = runner.Exhausted
 		}
@@ -210,7 +210,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	}
 	refusal := keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.InfoHash}
 	if i != 0 {
-		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID, Content: rel.TorrentInfoHash()}.encode()
+		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID, Content: rel.TorrentInfoHash(), Waits: waitsOf(r.ResumeRelease)}.encode()
 	}
 	if usenet {
 		delete(w.learned, i)
@@ -499,9 +499,24 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	return r, false
 }
 
+// waitsOf are the torrents a record waits for (Resume.Waits).
+func waitsOf(record string) string {
+	var r Resume
+	_ = json.Unmarshal([]byte(record), &r)
+	return r.Waits
+}
+
+// onlyWaits is record without what the search found: "" if it waits for nothing.
+func onlyWaits(record string) string {
+	if w := waitsOf(record); w != "" {
+		return Resume{Version: 1, Waits: w}.encode()
+	}
+	return ""
+}
+
 // waitFor ends a step in which the job waits for the NZB rel until then.
 func (p *pass) waitFor(r runner.Result, rel *core.Release, until time.Time) runner.Result {
-	r.Verdict, r.Found, r.FoundContent, r.ResumeRelease = runner.Retry, rel.ID, "", ""
+	r.Verdict, r.Found, r.FoundContent, r.ResumeRelease = runner.Retry, rel.ID, "", onlyWaits(r.ResumeRelease)
 	r.Err = &core.SourceCooldownError{Until: until, Cause: core.ErrSourceUnavailable}
 	return r
 }

@@ -86,10 +86,29 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 	job(JobQueued, JobUpgrade, answer("", pick(9)))
 	job(JobQueued, JobAdd, must(fedOffer{Picks: []Pick{pick(10)}, Was: answer(pick(11).Encode(), pick(12))}.encode()))
 	job(JobParked, JobAdd, `{"unknown":["`+hash(13)+`"`) // cut
+	mixed := []byte(hash(16))
+	for i := range mixed[:38] {
+		if i%2 == 0 {
+			mixed[i] = strings.ToUpper(string(mixed[i]))[0]
+		}
+	}
+	job(JobQueued, JobAdd, `{"v":1,"source":"s","release":"r","content":"`+string(mixed)+`","waits":"`+hash(90)+` `+hash(17)+`"}`)
+	// Before "waits" only the notes of a job say what it may wait for: the last of each.
+	noted := func(record string, notes ...Attempt) {
+		job(JobParked, JobAdd, record)
+		must(db.ExecContext(ctx, `UPDATE keep_jobs SET attempts=? WHERE keep_id=?`, string(must(json.Marshal(notes))), n))
+	}
+	note := func(i int, outcome string) Attempt {
+		return Attempt{ReleaseID: fmt.Sprint(i), Outcome: outcome, Content: hash(i)}
+	}
+	noted("", note(18, "pending"), note(35, "pending"), note(36, "not-held"), note(35, "not-held"), note(37, "refused"))
+	noted(`{"v":1,"source":"s","release":"r"}`, note(19, "unreadable"))
+	noted(`{"v":1,"source":"s","release":"r","next":3,"prefix":"x"}`, note(25, "not-held"), note(38, WrongFile))
+	noted(`{"v":1,"source":"s","release":"r","waits":"`+hash(26)+`"}`, note(39, "pending"))
 	job(JobFailed, JobRetry, pick(20).Encode())
 	job(JobDone, JobRetry, pick(21).Encode())
 	job(JobCancelled, JobRetry, pick(22).Encode())
-	// An import's title that waits for room names its torrents, in the server's spelling.
+	// An import's title names its torrents, in the server's spelling.
 	must(db.ExecContext(ctx, `INSERT INTO keep_imports(source,item,by_id,step,detail,created_at) VALUES('s',1,1,?,?,0),('s',2,1,?,?,0)`,
 		ImportMissing, string(must(json.Marshal(ImportTitle{Copies: []ImportCopy{{Hash: strings.ToUpper(hash(15))}}}))), ImportConfirmed, string(must(json.Marshal(ImportTitle{Copies: []ImportCopy{{Hash: hash(24)}}})))))
 	// A pick that failed is the title's until a person clears it or another job follows.
@@ -125,9 +144,12 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		read func() (map[string]bool, error)
 		want []string
 	}{
-		{"wanted", func() (map[string]bool, error) { return s.WantedTorrents(ctx, asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)},
+		{"wanted", func() (map[string]bool, error) { return s.WantedTorrents(ctx, asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 24, 25, 26)},
 		{"wanted, of one", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(12)) }, named(12)},
 		{"wanted, of one in capitals", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(15)) }, named(15)},
+		{"wanted, of one in both", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(16)) }, named(16)},
+		{"wanted, of one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(18)) }, named(18)},
+		{"wanted, not the one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(35)) }, nil},
 		{"wanted, not the one", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(20)) }, nil},
 		{"left", func() (map[string]bool, error) { return s.LeftTorrents(ctx, asked) }, named(31, 33)},
 		{"left, of none", func() (map[string]bool, error) { return s.LeftTorrents(ctx, nil) }, nil},
@@ -144,6 +166,29 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 	}
 	if got, err := s.LeftTorrents(ctx, append(many, hash(31))); err != nil || len(got) != 1 {
 		t.Errorf("of many: %v %v", got, err)
+	}
+}
+
+// The questions about one torrent go by the indexes that were made for them, however many
+// records there are.
+func TestCleanupIndexes(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx := t.Context()
+	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
+	many := `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000) `
+	must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,reason,created_at,updated_at) `+many+`SELECT ?,?,1,1,'add','done','',0,0 FROM n`, k.ID, int64(k.TitleKey)))
+	must(db.ExecContext(ctx, `INSERT INTO keep_replaced(keep_id,protocol,content_key,why,at) `+many+`SELECT ?,CASE WHEN i%2=0 THEN 'torrent' ELSE 'usenet' END,'key ' || i,'resolution',1 FROM n`, k.ID))
+	must(db.ExecContext(ctx, `ANALYZE keep_jobs`))
+	must(db.ExecContext(ctx, `ANALYZE keep_replaced`))
+	plan := explain(t, db, wantedSQL, nil)
+	for _, index := range []string{"keep_jobs_active", "keep_jobs_failed_pick"} {
+		if !strings.Contains(plan, index) {
+			t.Errorf("%s not used:\n%s", index, plan)
+		}
+	}
+	plan = explain(t, db, leftSQL(1), []any{"key 2", "key 2"})
+	if !strings.Contains(plan, "keep_replaced_content") {
+		t.Errorf("keep_replaced_content not used:\n%s", plan)
 	}
 }
 
