@@ -193,3 +193,20 @@ func (s *Service) KeepAnimeNames(t *core.Title) (names []string, known bool) {
 	}
 	return names, loaded != 0
 }
+
+// KnownForKeep is rel, a torrent that somebody else says is t's, as a row for t: with
+// t's own target, by which its file is chosen, unless its name is another season's. The profile has no say in it: nobody
+// chooses it, it is there. ok is false if a block or a strict pin keeps it from the
+// title now (KeepBars). It asks nobody.
+func (s *Service) KnownForKeep(ctx context.Context, t *core.Title, rel core.Release) (_ core.Release, ok bool) {
+	if t == nil || core.ExplicitPlay(ctx) || rel.TorrentInfoHash() == "" {
+		return core.Release{}, false
+	}
+	rel = askedAsPack(rel)
+	rows := normalizedRows(s.numberedRequest(ctx, s.searchRequest(ctx, t), true), []core.Release{rel})
+	if len(rows) != 1 || s.KeepBars(t.Key, rows[0]) {
+		return core.Release{}, false
+	}
+	rows[0].InfoHash = rel.TorrentInfoHash()
+	return rows[0], true
+}

@@ -107,7 +107,7 @@ func (s *Store) BindHeld(ctx context.Context, show int64, seen SeasonSeen, conte
 		return nil, errTooMany
 	}
 	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
-		bound, err = s.WithTx(tx).bindPage(ctx, show, seen, content, fills, check)
+		bound, err = s.WithTx(tx).bindPage(ctx, show, seen, Hold{Protocol: core.ProtocolTorrent, ContentKey: content}, nil, fills, check)
 		return err
 	})
 	if err != nil {
@@ -120,20 +120,27 @@ var errTooMany = fmt.Errorf("keep: more than %d titles to bind at once", BindMos
 
 // bindPage locks the show, so that no edit and no stop of it comes in between,
 // and then as Publish does. No title of the page has a job to lock: one that got
-// one since is no vacancy, and none can come while the titles are locked.
-func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, content string, page []Fill, check func() error) ([]int64, error) {
+// one since is no vacancy, and none can come while the titles are locked. With
+// routes the torrent w was found there, and Keep may not hold it yet: it does from
+// then on. Without a show the page is a film that is kept by itself.
+func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hold, routes []Route, page []Fill, check func() error) ([]int64, error) {
 	page = slices.Clone(page)
 	slices.SortFunc(page, func(a, b Fill) int { return cmp.Compare(a.KeepID, b.KeepID) })
 	var ids []int64
 	for _, f := range page {
 		ids = append(ids, f.KeepID)
 	}
-	sh, err := s.lockShow(ctx, `id=?`, show)
-	if errors.Is(err, ErrNotFound) || len(ids) == 0 {
+	if len(ids) == 0 {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
+	var sh showRow
+	if show != 0 {
+		var err error
+		if sh, err = s.lockShow(ctx, `id=?`, show); errors.Is(err, ErrNotFound) {
+			return nil, nil
+		} else if err != nil {
+			return nil, err
+		}
 	}
 	if err := s.lockKeeps(ctx, ids); err != nil {
 		return nil, err
@@ -143,7 +150,11 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 			return nil, err
 		}
 	}
-	h, err := scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, core.ProtocolTorrent, content))
+	h, err := scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, core.ProtocolTorrent, w.ContentKey))
+	if len(routes) > 0 && (err == nil || errors.Is(err, ErrNotFound)) {
+		w.ID, h, err = h.ID, w, nil
+		h.ID = w.ID
+	}
 	if errors.Is(err, ErrNotFound) {
 		return nil, ErrStale
 	}
@@ -177,7 +188,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 	if err := s.lockHoldRoutes(ctx, append(holds, h.ID)...); err != nil {
 		return nil, err
 	}
-	if err := s.lockLosses(ctx, content, ids...); err != nil { // before the season's row (locks.go)
+	if err := s.lockLosses(ctx, w.ContentKey, ids...); err != nil { // before the season's row (locks.go)
 		return nil, err
 	}
 	if seen.Season != 0 {
@@ -186,9 +197,11 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 		}
 	}
 	// Whatever could be waited for is locked: what is asked now stays so.
-	its, err := s.filledBy(ctx, sh, ids)
-	if err != nil {
-		return nil, err
+	its := ids
+	if show != 0 {
+		if its, err = s.filledBy(ctx, sh, ids); err != nil {
+			return nil, err
+		}
 	}
 	vacant, err := s.Vacancies(ctx, ids)
 	if err != nil {
@@ -198,7 +211,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 	if err != nil {
 		return nil, err
 	}
-	over, err := s.replacedBy(ctx, content, page)
+	over, err := s.replacedBy(ctx, w.ContentKey, page)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +224,12 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 	if err := check(); err != nil {
 		return nil, err
 	}
-	if err := s.seenAgain(ctx, show, h.ID, page); err != nil {
+	if len(routes) > 0 {
+		h, err = s.found(ctx, w, routes)
+	} else {
+		err = s.seenAgain(ctx, show, h.ID, page)
+	}
+	if err != nil {
 		return nil, err
 	}
 	at, err := s.DatabaseTime(ctx)
@@ -241,7 +259,11 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, conte
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	if err := s.evidence(ctx, s.db, EvidenceShow(show)); err != nil {
+	told := EvidenceShow(show)
+	if show == 0 {
+		told = EvidenceKeep(ids[0])
+	}
+	if err := s.evidence(ctx, s.db, told); err != nil {
 		return nil, err
 	}
 	if len(holds) > 0 { // as rebound
@@ -297,6 +319,25 @@ func (s *Store) replacedBy(ctx context.Context, content string, page []Fill) (ma
 		out[c.KeepID] = !left[content]
 	}
 	return out, nil
+}
+
+// found has Keep hold the torrent h, which is on these accounts and was added by
+// somebody else. Its descriptor is locked.
+func (s *Store) found(ctx context.Context, h Hold, routes []Route) (Hold, error) {
+	h, err := s.putHold(ctx, h, 0)
+	if err != nil {
+		return Hold{}, err
+	}
+	if err := s.lockHoldRoutes(ctx, h.ID); err != nil {
+		return Hold{}, err
+	}
+	for _, r := range routes {
+		r.HoldID, r.Origin, r.Status = h.ID, OriginMatched, RoutePresent
+		if err := s.putRoute(ctx, r, nil); err != nil {
+			return Hold{}, err
+		}
+	}
+	return h, nil
 }
 
 // seenAgain stores the readings the page goes by, each item once, on the route

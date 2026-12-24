@@ -139,6 +139,8 @@ type pass struct {
 	repairs  bool       // it puts a lost copy back (keep.Job.Repairs),
 	repair   Resume     // this one
 	up       *upgrading // of an upgrade, nil for any other job
+	imports  bool       // it has no job: an import looks for the copy a server knows (Finder),
+	size     int64      // of this size, if only a name leads to it
 	anyLost  *bool      // whether any title has a loss, once the job has asked (somethingLost)
 	lost     Resume     // what the title has lost, for a search of its own beside that (lostFirst)
 	excluded map[keep.OpenContent]keep.Exclusion

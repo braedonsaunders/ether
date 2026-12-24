@@ -175,6 +175,52 @@ func TestRankHeldForKeep(t *testing.T) {
 }
 
 // Two episodes judge the same row and each gets its own target.
+// What somebody else says is an episode's or a film's is taken at any quality and under any
+// name, with the title's own target. Only a block or a strict pin of the title keeps it out.
+func TestKnownForKeep(t *testing.T) {
+	low := heldPack("low", "Something.Else.S01.480p.DVDRip-GRP", "ab")
+	other := heldPack("other", "Boundary.Bay.S01.1080p.BluRay.x264-GRP", "cd")
+	pin := func(t *testing.T, s *Service, title *core.Title, r core.Release, preferred bool) {
+		if _, err := s.PinWithFallback(t.Context(), title.Key, title.Title, r, "", preferred); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, s *Service, title *core.Title)
+		out   bool
+	}{
+		{name: "below every profile"},
+		{name: "blocked by name", out: true, setup: func(t *testing.T, s *Service, title *core.Title) { block(t, s, title, "another", low.Name) }},
+		{name: "blocked for another episode", setup: func(t *testing.T, s *Service, _ *core.Title) { block(t, s, heldEpisode(9), low.ID, low.Name) }},
+		{name: "a strict pin on another torrent", out: true, setup: func(t *testing.T, s *Service, title *core.Title) { pin(t, s, title, other, false) }},
+		{name: "a pin that prefers another torrent", setup: func(t *testing.T, s *Service, title *core.Title) { pin(t, s, title, other, true) }},
+		{name: "a strict pin on it", setup: func(t *testing.T, s *Service, title *core.Title) {
+			pin(t, s, title, s.normalizeSearchResults(searchRequestFor(title), []core.Release{low})[0], false)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			title, s := heldEpisode(4), heldService(t, nil, nil)
+			if tc.setup != nil {
+				tc.setup(t, s, title)
+			}
+			r, ok := s.KnownForKeep(t.Context(), title, low)
+			if ok == tc.out || ok && (r.InfoHash != low.InfoHash || r.Target == nil || r.Target.Season != 1 || r.Target.Episode != 4) {
+				t.Errorf("%t, %+v", ok, r)
+			}
+		})
+	}
+	// One that is named as another season has no target: its file's own name decides.
+	odd := heldPack("odd", "Boundary.Bay.S09.480p.DVDRip-GRP", "ef")
+	if r, ok := heldService(t, nil, nil).KnownForKeep(t.Context(), heldEpisode(4), odd); !ok || r.Target != nil {
+		t.Errorf("another season's name: %t, %+v", ok, r.Target)
+	}
+	film, s := &core.Title{Key: core.MovieKey(7), Type: core.TypeMovie, Title: "A Film", Year: 2020}, heldService(t, nil, nil)
+	if r, ok := s.KnownForKeep(t.Context(), film, low); !ok || r.InfoHash != low.InfoHash || r.Target != nil && r.Target.Episode != 0 {
+		t.Errorf("a film: %t, %+v", ok, r)
+	}
+}
+
 func TestRankHeldForKeepOwnTarget(t *testing.T) {
 	s := heldService(t, nil, nil)
 	pack := heldPack("pack", "Boundary.Bay.S01.720p.BluRay.x264-GRP", "aa")

@@ -64,6 +64,8 @@ type Runner struct {
 	// Lists makes, for each term, what has the lists keep their titles, with the
 	// leader's store. Nil: they keep nothing.
 	Lists func(*keep.Store) *keep.Lists
+	// Imports, when set, has the leader bring in what a Sonarr or Radarr has. Nil: never.
+	Imports *Imports
 
 	seams *seams // tests only
 }
@@ -253,6 +255,7 @@ func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGen
 	w.ended = newSignal()
 	defer r.leadSeasons(ctx, w.store, wake, w.ended)()
 	defer r.leadChecks(ctx, w.store, wake)()
+	defer r.leadImports(ctx, w, wake)()
 	if r.Lists != nil {
 		w.lists = r.Lists(w.store)
 	}

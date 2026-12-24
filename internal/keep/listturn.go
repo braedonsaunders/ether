@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -31,7 +32,7 @@ type Lists struct {
 	// nothing is done.
 	Known func(context.Context) (bool, error)
 
-	filling bool // the work before was mostly done, and more is added up to listAhead
+	filling filling
 	quiet   bool // Quiet
 }
 
@@ -238,16 +239,20 @@ func (l *Lists) room(ctx context.Context, now time.Time) (bool, error) {
 		return false, nil
 	}
 	work, err := l.Store.listWork(ctx, now)
-	if err != nil {
-		return false, err
-	}
+	return err == nil && l.filling.room(work), err
+}
+
+// filling reports that the work before was mostly done: more is added up to listAhead.
+type filling bool
+
+func (f *filling) room(work int) bool {
 	switch {
 	case work >= listAhead:
-		l.filling = false
+		*f = false
 	case work < listMostlyDone:
-		l.filling = true
+		*f = true
 	}
-	return l.filling, nil
+	return bool(*f)
 }
 
 // The work that is under way for lists, each count up to a limit: jobs that are
@@ -280,11 +285,20 @@ func listJobsFullSQL(d store.Dialect) string {
 }
 
 func (s *Store) listWork(ctx context.Context, now time.Time) (work int, err error) {
+	return s.openWork(ctx, now, func(count string) string { return count })
+}
+
+// allWork is listWork for whoever wants the titles.
+func (s *Store) allWork(ctx context.Context, now time.Time) (int, error) {
+	return s.openWork(ctx, now, strings.NewReplacer(`rank=1 AND `, ``, ` AND rank=1`, ``, ` AND `+seasonRankSQL+`=1`, ``).Replace)
+}
+
+func (s *Store) openWork(ctx context.Context, now time.Time, of func(count string) string) (work int, err error) {
 	var due, full, shows int
-	if err := s.db.QueryRowContext(ctx, listJobsDueSQL, ms(now.Add(time.Hour)), ms(now), listAhead).Scan(&due); err != nil {
+	if err := s.db.QueryRowContext(ctx, of(listJobsDueSQL), ms(now.Add(time.Hour)), ms(now), listAhead).Scan(&due); err != nil {
 		return 0, err
 	}
-	if err := s.db.QueryRowContext(ctx, listJobsFullSQL(store.DialectOf(s.pool)), ms(now.Add(time.Hour)), listAhead).Scan(&full); err != nil {
+	if err := s.db.QueryRowContext(ctx, of(listJobsFullSQL(store.DialectOf(s.pool))), ms(now.Add(time.Hour)), listAhead).Scan(&full); err != nil {
 		return 0, err
 	}
 	if err := s.db.QueryRowContext(ctx, listShowsDueSQL, ms(now), listAhead).Scan(&shows); err != nil {
@@ -297,7 +311,7 @@ func (s *Store) listWork(ctx context.Context, now time.Time) (work int, err erro
 			args = []any{ms(now), listAhead}
 		}
 		var seasons int
-		if err := s.db.QueryRowContext(ctx, count, args...).Scan(&seasons); err != nil {
+		if err := s.db.QueryRowContext(ctx, of(count), args...).Scan(&seasons); err != nil {
 			return 0, err
 		}
 		work += seasons

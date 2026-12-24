@@ -25,17 +25,24 @@ import (
 // does not tell of: from the torrent of a season's job, or of one that tries what the
 // feeds brought of an episode, one named as something else, and for a film of the
 // feeds one named as a cinema's. Every other job goes by the choice alone.
-// A repair takes the file that was lost, which its record names, or none.
+// A repair takes the file that was lost, which its record names, or none. An import takes
+// the one that a server knows, by its size if only a name leads to it (Finder).
 func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
 	_, fed := p.job.Fed()
-	if p.job.Kind != keep.JobSeason && !p.repairs && !fed && !p.job.Automatic() {
+	if p.job.Kind != keep.JobSeason && !p.repairs && !fed && !p.imports && !p.job.Automatic() {
 		return false
 	}
 	f, _, ok := choose(t, r, files)
 	if p.repairs {
 		return ok && p.repair.FileSize > 0 && f.Size != p.repair.FileSize
 	}
+	if ok && p.size > 0 && f.Size != p.size {
+		return true
+	}
 	if ok && t.Type == core.TypeMovie {
+		if p.imports {
+			return false
+		}
 		name := path.Base(f.Path)
 		return fromCinema(t, core.Release{Name: strings.TrimSuffix(name, path.Ext(name))})
 	}

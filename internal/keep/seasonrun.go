@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -60,6 +61,8 @@ type Seasons struct {
 	upgrades upgradeTurn
 	packs    packTurns
 	leaving  bool // titles are to be let go that have left their lists, as choose saw it
+
+	importing map[core.RatingKey]bool // as choose found them (Store.importing)
 }
 
 const (
@@ -201,7 +204,8 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 //
 // While titles are to be let go that have left their lists (Departures) the shows and
 // titles that only lists want are passed over, for they can be among them. The turn of
-// the jobs sees to those titles, and has the seasons asked again.
+// the jobs sees to those titles, and has the seasons asked again. So is a show that an
+// import has just kept, until its copies are looked up (importing).
 func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey, may string, next time.Time, err error) {
 	s := t.Store
 	leaving, err := s.Departures(ctx)
@@ -209,6 +213,10 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		return nil, "", next, err
 	}
 	t.leaving = leaving
+	t.importing, err = s.importing(ctx)
+	if err != nil {
+		return nil, "", next, err
+	}
 	leads, ofLists, ended, err := s.leading(ctx, now, leaving)
 	if err != nil || ended != nil {
 		return ended, "", next, err
@@ -219,7 +227,12 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	if leaving {
 		due += ` AND ` + seasonRankSQL + `=0`
 	}
-	err = s.db.QueryRowContext(ctx, due+` ORDER BY look_at,show_key,season LIMIT 1`).Scan(&at, &first.show, &first.season)
+	var not []any
+	if len(t.importing) > 0 {
+		not = anys(slices.Sorted(maps.Keys(t.importing)))
+		due += ` AND show_key NOT IN (` + marks(len(not)) + `)`
+	}
+	err = s.db.QueryRowContext(ctx, due+` ORDER BY look_at,show_key,season LIMIT 1`, not...).Scan(&at, &first.show, &first.season)
 	switch next = fromMS(at.Int64); {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -273,6 +286,9 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		if at = earliest(at, again); !room.IsZero() {
 			hinted, at = nil, room
 		}
+		if hinted != nil && t.importing[hinted.show] {
+			hinted = nil
+		}
 		if hinted != nil && (season == nil || ofLists[season.show] && !ofLists[hinted.show] || ofLists[season.show] == ofLists[hinted.show] && !t.hints.turn) {
 			t.hints.turn = true
 			return hinted, mayHint, next, nil
@@ -325,7 +341,7 @@ func (t *Seasons) inLine(ctx context.Context, lineSQL string, now time.Time, peo
 		var newest int64
 		err := rows.Scan(&newest, &w.show, &w.season, &w.rank)
 		w.newest = fromMS(newest)
-		if w.rank == 0 || !people {
+		if (w.rank == 0 || !people) && !t.importing[w.show] {
 			line = append(line, w)
 		}
 		return err
