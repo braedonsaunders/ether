@@ -54,7 +54,7 @@ var headerText = map[string]map[string]string{
 		textScoredBy:   "Muzyka: {value}",
 		textWith:       "W obsadzie: {value}",
 		textPartOf:     "Z serii: {value}",
-		textWatched:    "Ponieważ oglądałeś „{value}”",
+		textWatched:    "Po obejrzeniu „{value}”",
 		textDecade:     "Z lat {value}., które lubisz",
 	},
 }
