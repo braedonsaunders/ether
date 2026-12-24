@@ -6400,6 +6400,7 @@
   "m_0cefd9634619b1": "Zutreffen",
   "m_0cf03a57a8213b": "Speicherplatz für bereits geöffnete Trailer. 0 verwendet 512 MiB.",
   "m_0cf0e0d3d29d03": "Ton nur in Sprachen, die das Profil nicht aufführt.",
+  "m_0cf18b791c5819": "Nicht beobachtet, nur behalten, wenn gefunden",
   "m_0cf436d37201aa": "Jeder Flow",
   "m_0cf44fb1197cc5": "Name des Transkriptionsmodells auf dem Server, etwa whisper-1. Untertitel aus Tonspuren funktionieren nur, wenn dieser Name und die Serveradresse gesetzt sind.",
   "m_0cf4c31fca62dc": "Letzte Quellenabfragen",
@@ -6747,6 +6748,7 @@
     "other": "{count} erfordern Aufmerksamkeit"
   },
   "m_0d9658913b7a60": "Quellen für {title}",
+  "m_0d968356fa7c54": "{app} hat nicht seinen ganzen Verlauf geliefert. Manche Kopien sind ohne ihn nicht zu finden. Brich ab und lies die Titel später erneut, um nach ihnen zu suchen.",
   "m_0d97717d09c883": "Den Code findest du in setup-code.txt im Ether-Datenverzeichnis.",
   "m_0d97d19f85357e": "Als Guide-Tabs hinzufügen",
   "m_0d9806f7d5a2a7": "Gelöst",
@@ -8317,6 +8319,7 @@
     "one": "{count} abgesicherte Anfrage, {won} gewonnen",
     "other": "{count} abgesicherte Anfragen, {won} gewonnen"
   },
+  "m_10badc24721c18": "Nicht beobachtet, nichts zu suchen",
   "m_10bb2e735a1ae1": "Feiertage…",
   "m_10bb309f1fd724": "Dieser Zuschauer",
   "m_10bb905b2395b6": "Für {viewer} ausgeblendet",
@@ -9887,6 +9890,7 @@
   "m_13ce36c4301771": "Folgt Als Nächstes und erscheint erst ab 18:00 Uhr.",
   "m_13cea0cacaba13": "Die Seite konnte nicht gelesen werden. Versuche es mit einem anderen öffentlichen Link.",
   "m_13cec3c52ebe74": "Zuletzt geprüft: {date}",
+  "m_13cf9c6b460ed9": "Es wird gelesen, woher die Dateien kamen",
   "m_13d1e2f29b39dd": "Zeigt den letzten Abgleich einer Plugin-Mediathek an und lässt Sie erneut abgleichen. Würde der Abgleich Titel entfernen, fragt Ether, ob diese Titel behalten oder gelöscht werden sollen.",
   "m_13d21668b9c814": "Importierte Einträge: {count}",
   "m_13d28c9663d76c": "{library} nach vorne",
@@ -15032,6 +15036,7 @@
   "m_1e2f26001918cd": "Ineinanderkopieren",
   "m_1e3107405e00ca": "Nur dieses Bild verwenden",
   "m_1e316da2a439f7": "MDBList wurde nicht aktualisiert",
+  "m_1e31798ea3a5dd": "Nicht erkannt",
   "m_1e3192bb6c077b": "Kompatibel mit SABnzbd",
   "m_1e31ec8fff9bd7": "Behält: {items}",
   "m_1e32a3598acaac": "{line}; dein Limit erlaubt {count}",
@@ -15890,6 +15895,7 @@
   "m_1fdf0f17cfb393": "Gespeicherte Protokollzeilen",
   "m_1fdfbd97401e6a": "Episodenvorschau konnte nicht geladen werden",
   "m_1fe1110a304fa8": "{field} ist keines von {value}",
+  "m_1fe1687c8904aa": "Bei der Wiedergabe gilt das Profil der Bibliothek, egal was du hier wählst. Wo eine behaltene Kopie dafür nicht gut genug ist, sucht Ether, wenn du den Titel abspielst.",
   "m_1fe18dbcc8783b": {
     "one": "{name} hat Anfragen abgelehnt, weil zu viele zu schnell kamen, daher konnte {count} Wiedergabe nicht starten.",
     "other": "{name} hat Anfragen abgelehnt, weil zu viele zu schnell kamen, daher konnten {count} Wiedergaben nicht starten."

@@ -6537,6 +6537,7 @@
   "m_0cefd9634619b1": "Correspondance",
   "m_0cf03a57a8213b": "Espace disque maximal pour garder les bandes-annonces déjà ouvertes. 0 utilise 512 MiB.",
   "m_0cf0e0d3d29d03": "Audio uniquement dans des langues que le profil ne liste pas.",
+  "m_0cf18b791c5819": "Non surveillés, conservés seulement s’ils sont trouvés",
   "m_0cf436d37201aa": "Tous les Flows",
   "m_0cf44fb1197cc5": "Nom du modèle de transcription sur le serveur, par exemple whisper-1. La création de sous-titres à partir de l’audio exige ce nom et l’adresse du serveur de transcription.",
   "m_0cf4c31fca62dc": "Recherches récentes de sources",
@@ -6895,6 +6896,7 @@
     "other": "{count} demandent votre attention"
   },
   "m_0d9658913b7a60": "Sources pour {title}",
+  "m_0d968356fa7c54": "{app} n’a pas fourni tout son historique. Certaines copies sont introuvables sans lui. Annulez et relisez les titres plus tard pour les rechercher.",
   "m_0d97717d09c883": "Vous trouverez le code dans le fichier setup-code.txt du dossier de données d’Ether.",
   "m_0d97d19f85357e": "Ajouter comme onglets du guide",
   "m_0d9806f7d5a2a7": "Résolus",
@@ -8498,6 +8500,7 @@
     "one": "{count} requête doublée, {won} gagnée",
     "other": "{count} requêtes doublées, {won} gagnées"
   },
+  "m_10badc24721c18": "Non surveillés, rien à rechercher",
   "m_10bb2e735a1ae1": "Fêtes…",
   "m_10bb309f1fd724": "Ce spectateur",
   "m_10bb905b2395b6": "Masquée pour {viewer}",
@@ -10107,6 +10110,7 @@
   "m_13ce36c4301771": "Suit le réglage À suivre et s’affiche seulement à partir de 18:00.",
   "m_13cea0cacaba13": "Impossible de lire cette page. Essayez un autre lien public.",
   "m_13cec3c52ebe74": "Dernière vérification : {date}",
+  "m_13cf9c6b460ed9": "Lecture de la provenance des fichiers",
   "m_13d1e2f29b39dd": "Affiche quand la bibliothèque a été synchronisée avec son extension et permet de recommencer. Si des titres risquent de disparaître, Ether demande si vous voulez conserver les anciens titres ou supprimer ceux qui manquent.",
   "m_13d21668b9c814": "Éléments importés : {count}",
   "m_13d28c9663d76c": "Avancer {library}",
@@ -15349,6 +15353,7 @@
   "m_1e2f26001918cd": "Incrustation",
   "m_1e3107405e00ca": "Utiliser uniquement cette image",
   "m_1e316da2a439f7": "MDBList n'a pas été mis à jour",
+  "m_1e31798ea3a5dd": "Non reconnus",
   "m_1e3192bb6c077b": "Compatible avec SABnzbd",
   "m_1e31ec8fff9bd7": "Conserve : {items}",
   "m_1e32a3598acaac": "{line} ; votre limite en autorise {count}",
@@ -16228,6 +16233,7 @@
   "m_1fdf0f17cfb393": "Lignes de journal enregistrées",
   "m_1fdfbd97401e6a": "Impossible d’afficher l’aperçu des épisodes",
   "m_1fe1110a304fa8": "{field} n’est aucun de {value}",
+  "m_1fe1687c8904aa": "La lecture suit le profil de la bibliothèque, quel que soit votre choix ici. Si une copie conservée ne lui suffit pas, Ether lance une recherche quand vous lisez le titre.",
   "m_1fe18dbcc8783b": {
     "many": "{name} a refusé des requêtes arrivées trop vite : {count} lectures n’ont pas pu démarrer.",
     "one": "{name} a refusé des requêtes arrivées trop vite : {count} lecture n’a pas pu démarrer.",

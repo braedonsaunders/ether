@@ -6537,6 +6537,7 @@
   "m_0cefd9634619b1": "Coincidencia",
   "m_0cf03a57a8213b": "Espacio en disco máximo para guardar los avances después de abrirlos. 0 usa 512 MiB.",
   "m_0cf0e0d3d29d03": "Audio solo en idiomas que el perfil no incluye.",
+  "m_0cf18b791c5819": "Sin seguimiento, se guardan solo si se encuentran",
   "m_0cf436d37201aa": "Todos los Flows",
   "m_0cf44fb1197cc5": "Nombre del modelo en el servidor de transcripción, por ejemplo whisper-1. Necesitas este nombre y la dirección del servidor para crear subtítulos desde el audio.",
   "m_0cf4c31fca62dc": "Búsquedas recientes de fuentes",
@@ -6895,6 +6896,7 @@
     "other": "{count} requieren atención"
   },
   "m_0d9658913b7a60": "Fuentes de {title}",
+  "m_0d968356fa7c54": "{app} no respondió con todo su historial. Sin él no se pueden encontrar algunas copias. Cancela y vuelve a leer los títulos más tarde para buscarlas.",
   "m_0d97717d09c883": "Busca el código en setup-code.txt, en el directorio de datos de Ether.",
   "m_0d97d19f85357e": "Añadir como pestañas de la guía",
   "m_0d9806f7d5a2a7": "Resueltos",
@@ -8498,6 +8500,7 @@
     "one": "{count} solicitud redundante (hedged), {won} ganadas",
     "other": "{count} solicitudes redundantes (hedged), {won} ganadas"
   },
+  "m_10badc24721c18": "Sin seguimiento, nada que buscar",
   "m_10bb2e735a1ae1": "Festividades…",
   "m_10bb309f1fd724": "Este espectador",
   "m_10bb905b2395b6": "Oculta para {viewer}",
@@ -10107,6 +10110,7 @@
   "m_13ce36c4301771": "Sigue el ajuste A continuación y solo se muestra desde las 18:00.",
   "m_13cea0cacaba13": "No se pudo leer la página. Prueba con otro enlace público.",
   "m_13cec3c52ebe74": "Última comprobación: {date}",
+  "m_13cf9c6b460ed9": "Leyendo de dónde vinieron los archivos",
   "m_13d1e2f29b39dd": "Muestra cuándo se sincronizó por última vez la biblioteca con la extensión y permite repetirlo. Si se van a quitar títulos, Ether pregunta si quieres conservarlos o eliminar los que ya no aparecen.",
   "m_13d21668b9c814": "Elementos importados: {count}",
   "m_13d28c9663d76c": "Mover {library} antes",
@@ -15349,6 +15353,7 @@
   "m_1e2f26001918cd": "Superponer",
   "m_1e3107405e00ca": "Usar solo esta imagen",
   "m_1e316da2a439f7": "MDBList no se actualizó",
+  "m_1e31798ea3a5dd": "No reconocidos",
   "m_1e3192bb6c077b": "Compatible con SABnzbd",
   "m_1e31ec8fff9bd7": "Conserva: {items}",
   "m_1e32a3598acaac": "{line}; tu límite permite {count}",
@@ -16228,6 +16233,7 @@
   "m_1fdf0f17cfb393": "Líneas de registro guardadas",
   "m_1fdfbd97401e6a": "No se pudo obtener la vista previa de los episodios",
   "m_1fe1110a304fa8": "{field} no es ninguno de {value}",
+  "m_1fe1687c8904aa": "La reproducción sigue el perfil de la biblioteca, elijas lo que elijas aquí. Si una copia guardada no es lo bastante buena para ese perfil, Ether busca cuando reproduces el título.",
   "m_1fe18dbcc8783b": {
     "many": "{name} rechazó peticiones porque llegaron demasiadas de golpe, así que {count} reproducciones no pudieron empezar.",
     "one": "{name} rechazó peticiones porque llegaron demasiadas de golpe, así que {count} reproducción no pudo empezar.",

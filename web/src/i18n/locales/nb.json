@@ -6400,6 +6400,7 @@
   "m_0cefd9634619b1": "Samsvar",
   "m_0cf03a57a8213b": "Hvor mye diskplass åpnede trailere kan bruke. 0 bruker 512 MiB.",
   "m_0cf0e0d3d29d03": "Lyd bare på språk som profilen ikke viser.",
+  "m_0cf18b791c5819": "Uovervåkede, lagres bare hvis de finnes",
   "m_0cf436d37201aa": "Alle flows",
   "m_0cf44fb1197cc5": "Navnet på transkripsjonsmodellen på talegjenkjenningsserveren, for eksempel whisper-1. Undertekster fra lyd krever både modellnavnet og serveradressen.",
   "m_0cf4c31fca62dc": "Siste kildeoppslag",
@@ -6747,6 +6748,7 @@
     "other": "{count} trenger oppmerksomhet"
   },
   "m_0d9658913b7a60": "Kilder for {title}",
+  "m_0d968356fa7c54": "{app} svarte ikke for hele historikken sin. Noen kopier kan ikke finnes uten den. Avbryt og les titlene på nytt senere for å lete etter dem.",
   "m_0d97717d09c883": "Du finner koden i setup-code.txt i Ethers datamappe.",
   "m_0d97d19f85357e": "Legg til som guidefaner",
   "m_0d9806f7d5a2a7": "Løste",
@@ -8317,6 +8319,7 @@
     "one": "{count} sikret forespørsel, {won} vunnet",
     "other": "{count} sikrede forespørsler, {won} vunnet"
   },
+  "m_10badc24721c18": "Uovervåkede, ingenting å lete etter",
   "m_10bb2e735a1ae1": "Høytider…",
   "m_10bb309f1fd724": "Denne seeren",
   "m_10bb905b2395b6": "Skjult for {viewer}",
@@ -9887,6 +9890,7 @@
   "m_13ce36c4301771": "Følger Neste, og bare fra 18:00.",
   "m_13cea0cacaba13": "Kunne ikke lese siden. Prøv en annen offentlig lenke.",
   "m_13cec3c52ebe74": "Sist sjekket: {date}",
+  "m_13cf9c6b460ed9": "Leser hvor filene kom fra",
   "m_13d1e2f29b39dd": "Viser siste synkronisering av et bibliotek med programtillegget, og lar deg kjøre en ny. Hvis en synkronisering ville fjerne titler, spør Ether om eksisterende titler skal beholdes eller om manglende titler skal fjernes.",
   "m_13d21668b9c814": "Importerte elementer: {count}",
   "m_13d28c9663d76c": "Flytt {library} tidligere",
@@ -15032,6 +15036,7 @@
   "m_1e2f26001918cd": "Overlegg",
   "m_1e3107405e00ca": "Bruk bare dette bildet",
   "m_1e316da2a439f7": "MDBList ble ikke oppdatert",
+  "m_1e31798ea3a5dd": "Ikke gjenkjent",
   "m_1e3192bb6c077b": "Kompatibel med SABnzbd",
   "m_1e31ec8fff9bd7": "Beholder: {items}",
   "m_1e32a3598acaac": "{line}; grensen din tillater {count}",
@@ -15890,6 +15895,7 @@
   "m_1fdf0f17cfb393": "Lagrede logglinjer",
   "m_1fdfbd97401e6a": "Kunne ikke forhåndsvise episoder",
   "m_1fe1110a304fa8": "{field} er ingen av {value}",
+  "m_1fe1687c8904aa": "Avspilling følger profilen til biblioteket, uansett hva du velger her. Hvis en lagret kopi ikke er god nok for den, søker Ether når du spiller av tittelen.",
   "m_1fe18dbcc8783b": {
     "one": "{name} avviste forespørsler fordi for mange kom for raskt, så {count} avspilling kunne ikke starte.",
     "other": "{name} avviste forespørsler fordi for mange kom for raskt, så {count} avspillinger kunne ikke starte."

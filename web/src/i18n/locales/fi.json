@@ -6400,6 +6400,7 @@
   "m_0cefd9634619b1": "Täsmää",
   "m_0cf03a57a8213b": "Kuinka paljon levytilaa avatut trailerit saavat käyttää. 0 käyttää arvoa 512 MiB.",
   "m_0cf0e0d3d29d03": "Ääni vain kielillä, joita profiilissa ei ole.",
+  "m_0cf18b791c5819": "Seuraamattomat, säilytetään vain jos löytyvät",
   "m_0cf436d37201aa": "Jokainen Flow",
   "m_0cf44fb1197cc5": "Puheentunnistuspalvelimen tekstitysmallin nimi, esimerkiksi whisper-1. Tekstitys äänestä toimii vain, kun sekä malli että palvelimen osoite on asetettu.",
   "m_0cf4c31fca62dc": "Viimeaikaiset lähdehaut",
@@ -6747,6 +6748,7 @@
     "other": "{count} vaatii huomiota"
   },
   "m_0d9658913b7a60": "Lähteet kohteelle {title}",
+  "m_0d968356fa7c54": "{app} ei antanut koko historiaansa. Osaa kopioista ei löydy ilman sitä. Peruuta ja lue nimikkeet myöhemmin uudelleen, jos haluat etsiä ne.",
   "m_0d97717d09c883": "Löydät koodin Etherin tietohakemiston setup-code.txt-tiedostosta.",
   "m_0d97d19f85357e": "Lisää oppaan välilehdiksi",
   "m_0d9806f7d5a2a7": "Ratkaistut",
@@ -8317,6 +8319,7 @@
     "one": "{count} rinnakkaispyyntö, {won} voitti",
     "other": "{count} rinnakkaispyyntöä, {won} voitti"
   },
+  "m_10badc24721c18": "Seuraamattomat, ei mitään etsittävää",
   "m_10bb2e735a1ae1": "Juhlapäivät…",
   "m_10bb309f1fd724": "Tämä katsoja",
   "m_10bb905b2395b6": "Piilotettu katsojalta {viewer}",
@@ -9887,6 +9890,7 @@
   "m_13ce36c4301771": "Noudattaa Seuraavaksi-asetusta, vasta klo 18:00 alkaen.",
   "m_13cea0cacaba13": "Sivua ei voitu lukea. Kokeile toista julkista linkkiä.",
   "m_13cec3c52ebe74": "Viimeksi tarkistettu: {date}",
+  "m_13cf9c6b460ed9": "Luetaan, mistä tiedostot tulivat",
   "m_13d1e2f29b39dd": "Näyttää lisäosan kirjaston viimeisen synkronoinnin ja antaa käynnistää uuden. Jos synkronointi poistaisi nimikkeitä, Ether kysyy, säilytetäänkö vanhat vai poistetaanko nyt puuttuvat.",
   "m_13d21668b9c814": "Tuodut kohteet: {count}",
   "m_13d28c9663d76c": "Siirrä {library} aiemmaksi",
@@ -15032,6 +15036,7 @@
   "m_1e2f26001918cd": "Peittävä",
   "m_1e3107405e00ca": "Käytä vain tätä kuvaa",
   "m_1e316da2a439f7": "MDBListiä ei päivitetty",
+  "m_1e31798ea3a5dd": "Ei tunnistettu",
   "m_1e3192bb6c077b": "Yhteensopiva SABnzbd:n kanssa",
   "m_1e31ec8fff9bd7": "Säilyttää: {items}",
   "m_1e32a3598acaac": "{line}; rajasi sallii {count}",
@@ -15890,6 +15895,7 @@
   "m_1fdf0f17cfb393": "Tallennetut lokirivit",
   "m_1fdfbd97401e6a": "Jaksojen esikatselu epäonnistui",
   "m_1fe1110a304fa8": "{field} ei ole mikään näistä: {value}",
+  "m_1fe1687c8904aa": "Toisto noudattaa kirjaston profiilia riippumatta siitä, mitä valitset tässä. Jos säilytetty kopio ei riitä sille, Ether tekee haun, kun toistat nimikkeen.",
   "m_1fe18dbcc8783b": {
     "one": "{name} hylkäsi pyyntöjä, koska niitä tuli liian nopeasti, joten {count} toisto ei alkanut.",
     "other": "{name} hylkäsi pyyntöjä, koska niitä tuli liian nopeasti, joten {count} toistoa ei alkanut."

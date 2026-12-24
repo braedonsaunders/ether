@@ -6676,6 +6676,7 @@
   "m_0cefd9634619b1": "Dopasowanie",
   "m_0cf03a57a8213b": "Ile miejsca na dysku mogą zajmować otwarte zwiastuny. Wartość 0 oznacza 512 MiB.",
   "m_0cf0e0d3d29d03": "Dźwięk tylko w językach, których profil nie wymienia.",
+  "m_0cf18b791c5819": "Niemonitorowane, zachowywane tylko po znalezieniu",
   "m_0cf436d37201aa": "Każdy Flow",
   "m_0cf44fb1197cc5": "Nazwa modelu transkrypcji na serwerze mowy, np. whisper-1. Napisy z dźwięku działają tylko po ustawieniu nazwy modelu i adresu serwera.",
   "m_0cf4c31fca62dc": "Ostatnie wyszukiwania źródeł",
@@ -7045,6 +7046,7 @@
     "other": "{count} wymaga uwagi"
   },
   "m_0d9658913b7a60": "Źródła dla {title}",
+  "m_0d968356fa7c54": "{app} nie przekazał całej swojej historii. Niektórych kopii nie da się bez niej znaleźć. Aby ich poszukać, anuluj i odczytaj tytuły ponownie później.",
   "m_0d97717d09c883": "Kod znajdziesz w pliku setup-code.txt w katalogu danych Ether.",
   "m_0d97d19f85357e": "Dodaj jako karty przewodnika",
   "m_0d9806f7d5a2a7": "Rozwiązane",
@@ -8681,6 +8683,7 @@
     "one": "{count} żądanie zabezpieczające, {won} wygrało",
     "other": "{count} żądania zabezpieczającego, {won} wygrało"
   },
+  "m_10badc24721c18": "Niemonitorowane, nie ma czego szukać",
   "m_10bb2e735a1ae1": "Święta…",
   "m_10bb309f1fd724": "Ten widz",
   "m_10bb905b2395b6": "Ukryty dla {viewer}",
@@ -10329,6 +10332,7 @@
   "m_13ce36c4301771": "Zgodnie z ustawieniem zapowiedzi następnego programu i tylko od 18:00.",
   "m_13cea0cacaba13": "Nie udało się odczytać strony. Spróbuj użyć innego publicznego linku.",
   "m_13cec3c52ebe74": "Ostatnie sprawdzenie: {date}",
+  "m_13cf9c6b460ed9": "Odczytywanie, skąd pochodzą pliki",
   "m_13d1e2f29b39dd": "Pokazuje ostatnią synchronizację biblioteki z wtyczką i pozwala uruchomić kolejną. Jeśli synchronizacja miałaby usunąć tytuły, Ether zapyta, czy zachować obecne tytuły, czy usunąć te, których nie ma już w źródle.",
   "m_13d21668b9c814": "Zaimportowane pozycje: {count}",
   "m_13d28c9663d76c": "Przesuń {library} wcześniej",
@@ -15677,6 +15681,7 @@
   "m_1e2f26001918cd": "Nakładka",
   "m_1e3107405e00ca": "Użyj tylko tego obrazu",
   "m_1e316da2a439f7": "MDBList nie został zaktualizowany",
+  "m_1e31798ea3a5dd": "Nierozpoznane",
   "m_1e3192bb6c077b": "Zgodny z SABnzbd",
   "m_1e31ec8fff9bd7": "Zachowuje: {items}",
   "m_1e32a3598acaac": "{line}; Twój limit pozwala na {count}",
@@ -16580,6 +16585,7 @@
   "m_1fdf0f17cfb393": "Zapisane wiersze logu",
   "m_1fdfbd97401e6a": "Nie udało się wyświetlić podglądu odcinków",
   "m_1fe1110a304fa8": "{field}: żadne z {value}",
+  "m_1fe1687c8904aa": "Odtwarzanie korzysta z profilu biblioteki, niezależnie od wyboru tutaj. Jeśli zachowana kopia nie jest dla niego dość dobra, Ether wyszukuje przy odtwarzaniu tytułu.",
   "m_1fe18dbcc8783b": {
     "few": "{name} odrzucił żądania, bo przychodziło ich za dużo naraz, więc {count} odtworzenia nie mogły się rozpocząć.",
     "many": "{name} odrzucił żądania, bo przychodziło ich za dużo naraz, więc {count} odtworzeń nie mogło się rozpocząć.",

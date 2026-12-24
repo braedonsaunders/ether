@@ -21,22 +21,43 @@ export interface ArrKeepAnswer {
   waitsFor?: string[];
   /** No account takes adds. */
   noAdds?: boolean;
+  /** Each title is in one of these six. */
   films: number;
   shows: number;
+  unmonitored: number;
+  idle: number;
+  kept: number;
+  unrecognized: number;
   episodes: number;
   files: number;
   disk: number;
   unwanted: number;
-  kept: number;
+  /** The history of the server was not read to its end. */
+  historyCut?: boolean;
   profiles?: { id: number; name: string; titles: number; profile?: string }[];
   choices?: string[];
   unknown: number;
-  leftOut?: { name: string; year?: number; why: "unknown" | "unread"; episodes?: string[] }[];
+  leftOut?: {
+    name: string;
+    year?: number;
+    why: "unknown" | "unread";
+    episodes?: string[];
+    of?: number;
+  }[];
   cut?: string[];
 }
 
 /** Has Keep take over the titles of a connection: read, looked at, and then confirmed. */
-export function ArrKeep({ connection, app }: { connection: string; app: string }) {
+export function ArrKeep({
+  connection,
+  app,
+  disabled,
+}: {
+  connection: string;
+  app: string;
+  /** The connection is switched off: an import that is there goes on, and none begins. */
+  disabled?: boolean;
+}) {
   const path = `/arr-integrations/${encodeURIComponent(connection)}/keep`;
   const answer = useAsync((signal) => apiFetch<ArrKeepAnswer>(path, { signal }), [path]);
   const [busy, setBusy] = useState(false);
@@ -46,7 +67,7 @@ export function ArrKeep({ connection, app }: { connection: string; app: string }
     () => void answer.reload(),
     now?.state === "reading" || now?.state === "running" ? 3000 : null,
   );
-  if (!now || (now.off && now.state === "none")) return null;
+  if (!now || ((now.off || disabled) && now.state === "none")) return null;
   const send = async (method: "POST" | "DELETE", to = "", body?: unknown) => {
     setBusy(true);
     setError(undefined);
@@ -101,10 +122,12 @@ export function ArrKeep({ connection, app }: { connection: string; app: string }
       {now.state === "reading" ? (
         <>
           <p role="status">
-            {t("Reading titles: {read} of {total}", {
-              read: formatNumber(now.read),
-              total: formatNumber(now.titles),
-            })}
+            {now.read < now.titles
+              ? t("Reading titles: {read} of {total}", {
+                  read: formatNumber(now.read),
+                  total: formatNumber(now.titles),
+                })
+              : t("Reading where the files came from")}
           </p>
           {end(t("Cancel"))}
         </>
@@ -165,6 +188,20 @@ function NoAdds() {
   );
 }
 
+function Counts({ of }: { of: [string, number][] }) {
+  const some = of.filter(([, n]) => n > 0);
+  return some.length ? (
+    <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1">
+      {some.map(([label, n]) => (
+        <div key={label} className="contents">
+          <dt className="text-fg-muted">{label}</dt>
+          <dd className="text-end tabular-nums">{formatNumber(n)}</dd>
+        </div>
+      ))}
+    </dl>
+  ) : null;
+}
+
 function Summary({
   now,
   app,
@@ -186,26 +223,31 @@ function Summary({
   const counts: [string, number][] = [
     [t("Movies"), now.films],
     [t("Shows"), now.shows],
+    [t("Unmonitored, kept only if found"), now.unmonitored],
+    [t("Unmonitored, nothing to look for"), now.idle],
+    [t("Kept already, left as they are"), now.kept],
+    [t("Not recognized"), now.unrecognized],
+  ];
+  const contents: [string, number][] = [
     [t("Episodes"), now.episodes],
     [t("Files to look for on your accounts"), now.files],
     [t("Files of unmonitored titles, kept only if found"), now.unwanted],
     [t("Only on a disk"), now.disk],
-    [t("Kept already, left as they are"), now.kept],
   ];
   const leftOut = now.leftOut ?? [];
   const more = now.unknown - leftOut.length;
   return (
     <>
-      <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1">
-        {counts
-          .filter(([, n]) => n > 0)
-          .map(([label, n]) => (
-            <div key={label} className="contents">
-              <dt className="text-fg-muted">{label}</dt>
-              <dd className="text-end tabular-nums">{formatNumber(n)}</dd>
-            </div>
-          ))}
-      </dl>
+      <Counts of={counts} />
+      <Counts of={contents} />
+      {now.historyCut ? (
+        <p>
+          {t(
+            "{app} didn't answer for all of its history. Some copies can't be found without it. Cancel and read the titles again later to look for them.",
+            { app },
+          )}
+        </p>
+      ) : null}
       {now.unknown ? (
         <Disclosure
           label={t("Not recognized, or not all of it: {count}", {
@@ -217,7 +259,13 @@ function Summary({
               <li key={i} className="[overflow-wrap:anywhere]">
                 {title.year ? `${title.name} (${title.year})` : title.name}
                 {title.episodes?.length ? (
-                  <span className="text-fg-muted"> {title.episodes.join(", ")}</span>
+                  <span className="text-fg-muted">
+                    {" "}
+                    {title.episodes.join(", ")}
+                    {(title.of ?? 0) > title.episodes.length
+                      ? ` +${formatNumber((title.of ?? 0) - title.episodes.length)}`
+                      : null}
+                  </span>
                 ) : null}
                 {title.why === "unread" ? (
                   <span className="text-fg-muted"> {t("Couldn't be read")}</span>
@@ -234,7 +282,8 @@ function Summary({
           {now.profiles.map((p) => (
             <div key={p.id} className="grid items-center gap-1 sm:grid-cols-2 sm:gap-3">
               <label htmlFor={`${id}-${p.id}`} className="[overflow-wrap:anywhere]">
-                {p.name} <span className="text-fg-muted">({formatNumber(p.titles)})</span>
+                {p.name || t("Profile {profile}", { profile: p.id })}{" "}
+                <span className="text-fg-muted">({formatNumber(p.titles)})</span>
               </label>
               <Select
                 id={`${id}-${p.id}`}
@@ -251,6 +300,11 @@ function Summary({
               </Select>
             </div>
           ))}
+          <p className="text-fg-muted">
+            {t(
+              "Playing goes by the profile of the library, whatever you choose here. Where a kept copy isn't good enough for that one, Ether searches when you play the title.",
+            )}
+          </p>
         </fieldset>
       ) : null}
       {now.disk ? (

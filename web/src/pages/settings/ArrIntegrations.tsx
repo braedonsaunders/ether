@@ -591,8 +591,8 @@ function ArrConnectionEditor({
       </h3>
       {fields}
       {footer}
-      {connection && !connection.disabled ? (
-        <ArrKeep connection={connection.id} app={brand} />
+      {connection ? (
+        <ArrKeep connection={connection.id} app={brand} disabled={connection.disabled} />
       ) : null}
     </section>
   );

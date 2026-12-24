@@ -1,10 +1,12 @@
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ArrKeep, type ArrKeepAnswer } from "../pages/settings/ArrKeep";
 import { calls, renderApp } from "./harness";
 
 afterEach(cleanup);
 beforeEach(() => void vi.useFakeTimers({ shouldAdvanceTime: true }));
 afterEach(() => void vi.useRealTimers());
+afterEach(() => void vi.unstubAllGlobals());
 
 /** The page asks again after a while. */
 const later = () => act(() => vi.advanceTimersByTimeAsync(3000));
@@ -29,7 +31,16 @@ it("keeps what a connection has only after its summary was confirmed", async () 
   // What there is, what is left out, and what the person has to know of it.
   expect(row.getByText("Files to look for on your accounts").nextSibling).toHaveTextContent("371");
   expect(row.getByText(/Ether can't read the whole list of Offcloud/)).toBeVisible();
+  // Each title is in one number.
+  const count = (label: string) => Number(row.getByText(label).nextSibling?.textContent);
+  expect(
+    ["Movies", "Unmonitored, kept only if found", "Unmonitored, nothing to look for"]
+      .concat("Kept already, left as they are", "Not recognized")
+      .reduce((sum, label) => sum + count(label), 0),
+  ).toBe(420);
   expect(row.getByText(/^Switch Radarr off afterwards/)).toBeVisible();
+  const profiles = within(row.getByRole("group", { name: "Quality profiles" }));
+  expect(profiles.getByText(/^Playing goes by the profile of the library/)).toBeVisible();
   fireEvent.click(row.getByRole("button", { name: "Not recognized, or not all of it: 1" }));
   expect(row.getByText("Glass Harbour (2019)")).toBeVisible();
 
@@ -76,4 +87,61 @@ it("says before and after the confirmation that no account takes what is missing
   fireEvent.click(keep);
   await row.findByText("420 titles still to do");
   expect(row.getByText(/^No debrid account takes new torrents/)).toBeVisible();
+});
+
+/** An answer of the server in place of the mock's. */
+const answers = (over: Partial<ArrKeepAnswer>): ArrKeepAnswer => ({
+  state: "ready",
+  titles: 1,
+  read: 1,
+  films: 1,
+  shows: 0,
+  unmonitored: 0,
+  idle: 0,
+  kept: 0,
+  unrecognized: 0,
+  episodes: 0,
+  files: 1,
+  disk: 0,
+  unwanted: 0,
+  unknown: 0,
+  ...over,
+});
+
+function show(answer: ArrKeepAnswer, disabled = false) {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => Promise.resolve(Response.json(answer))),
+  );
+  render(<ArrKeep connection="films" app="Radarr" disabled={disabled} />);
+}
+
+it("says what of the server could not be read", async () => {
+  show(
+    answers({
+      historyCut: true,
+      profiles: [{ id: 4, name: "", titles: 1 }],
+      unknown: 1,
+      leftOut: [{ name: "Harbour Lights", why: "unknown", episodes: ["S01E09"], of: 3 }],
+    }),
+  );
+  expect(await screen.findByText(/^Radarr didn't answer for all of its history/)).toBeVisible();
+  expect(screen.getByText(/^Profile 4/)).toBeVisible(); // its name is not known now
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: /^Not recognized, or not all of it/ }));
+  expect(screen.getByText(/S01E09 \+2$/)).toBeVisible();
+});
+
+it("says that it reads the history once all titles are read", async () => {
+  show(answers({ state: "reading" }));
+  expect(await screen.findByText("Reading where the files came from")).toBeVisible();
+});
+
+it("can be ended while its connection is off, and does not begin then", async () => {
+  show(answers({ state: "running" }), true);
+  expect(await screen.findByRole("button", { name: "Stop" })).toBeEnabled();
+  cleanup();
+  show(answers({ state: "none" }), true);
+  await act(() => vi.advanceTimersByTimeAsync(50));
+  expect(screen.queryByRole("button")).toBeNull();
 });

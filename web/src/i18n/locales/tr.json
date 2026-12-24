@@ -6394,6 +6394,7 @@
   "m_0cefd9634619b1": "Eşleştir",
   "m_0cf03a57a8213b": "Açılan fragmanların kullanabileceği disk alanı. 0, 512 MiB kullanır.",
   "m_0cf0e0d3d29d03": "Ses yalnızca profilde listelenmeyen dillerde.",
+  "m_0cf18b791c5819": "İzlenmeyenler, yalnızca bulunursa saklanır",
   "m_0cf436d37201aa": "Tüm Flow'lar",
   "m_0cf44fb1197cc5": "Konuşma sunucusundaki çözümleme modelinin adı, örneğin whisper-1. Sesten altyazı için model adı ve konuşma sunucusunun adresi birlikte ayarlanmalıdır.",
   "m_0cf4c31fca62dc": "Son kaynak sorguları",
@@ -6738,6 +6739,7 @@
     "other": "{count} öğe dikkat gerektiriyor"
   },
   "m_0d9658913b7a60": "{title} için kaynaklar",
+  "m_0d968356fa7c54": "{app} geçmişinin tamamını vermedi. Bazı kopyalar o olmadan bulunamaz. Bunları aramak için iptal edin ve başlıkları daha sonra yeniden okuyun.",
   "m_0d97717d09c883": "Kodu Ether veri dizinindeki setup-code.txt dosyasında bulabilirsiniz.",
   "m_0d97d19f85357e": "Rehber sekmeleri olarak ekle",
   "m_0d9806f7d5a2a7": "Çözülen",
@@ -8308,6 +8310,7 @@
     "one": "{count} yedekli istek, {won} tanesi kazandı",
     "other": "{count} yedekli istek, {won} tanesi kazandı"
   },
+  "m_10badc24721c18": "İzlenmeyenler, aranacak bir şey yok",
   "m_10bb2e735a1ae1": "Bayramlar…",
   "m_10bb309f1fd724": "Bu izleyici",
   "m_10bb905b2395b6": "{viewer} için gizli",
@@ -9878,6 +9881,7 @@
   "m_13ce36c4301771": "Sıradaki program kartının ayarını izler ve yalnızca 18:00’den sonra görünür.",
   "m_13cea0cacaba13": "Bu sayfa okunamadı. Herkese açık başka bir bağlantı deneyin.",
   "m_13cec3c52ebe74": "Son kontrol: {date}",
+  "m_13cf9c6b460ed9": "Dosyaların nereden geldiği okunuyor",
   "m_13d1e2f29b39dd": "Kitaplığın eklentiyle son eşitlemesini gösterir ve yeniden eşitlemenize olanak verir. Eşitleme içerikleri kaldıracaksa Ether, mevcut içeriklerin korunmasını mı yoksa kaynakta artık bulunmayanların kaldırılmasını mı istediğinizi sorar.",
   "m_13d21668b9c814": "İçe aktarılan öğeler: {count}",
   "m_13d28c9663d76c": "{library} öğesini öne al",
@@ -15020,6 +15024,7 @@
   "m_1e2f26001918cd": "Kaplama",
   "m_1e3107405e00ca": "Yalnızca bu görseli kullan",
   "m_1e316da2a439f7": "MDBList güncellenmedi",
+  "m_1e31798ea3a5dd": "Tanınmadı",
   "m_1e3192bb6c077b": "SABnzbd ile uyumlu",
   "m_1e31ec8fff9bd7": "Korunanlar: {items}",
   "m_1e32a3598acaac": "{line}; sınırınız {count} başlığa izin veriyor",
@@ -15878,6 +15883,7 @@
   "m_1fdf0f17cfb393": "Kaydedilen günlük satırları",
   "m_1fdfbd97401e6a": "Bölümler önizlenemedi",
   "m_1fe1110a304fa8": "{field}: {value} değerlerinden hiçbiri",
+  "m_1fe1687c8904aa": "Burada ne seçerseniz seçin, oynatma kitaplığın profiline göre yapılır. Saklanan bir kopya o profil için yeterince iyi değilse Ether, başlığı oynattığınızda arama yapar.",
   "m_1fe18dbcc8783b": {
     "one": "{name}, çok fazla istek çok hızlı geldiği için istekleri reddetti, bu yüzden {count} oynatma başlayamadı.",
     "other": "{name}, çok fazla istek çok hızlı geldiği için istekleri reddetti, bu yüzden {count} oynatma başlayamadı."

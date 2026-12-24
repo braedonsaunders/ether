@@ -6400,6 +6400,7 @@
   "m_0cefd9634619b1": "Overeenkomst",
   "m_0cf03a57a8213b": "Hoeveel schijfruimte trailers na het openen mogen gebruiken. 0 gebruikt 512 MiB.",
   "m_0cf0e0d3d29d03": "Audio alleen in talen die het profiel niet noemt.",
+  "m_0cf18b791c5819": "Niet gevolgd, alleen bewaard als ze gevonden worden",
   "m_0cf436d37201aa": "Alle Flows",
   "m_0cf44fb1197cc5": "De naam van het transcriptiemodel op de spraakserver, zoals whisper-1. Ondertitels uit audio werken alleen als deze naam en het spraakserveradres zijn ingesteld.",
   "m_0cf4c31fca62dc": "Recente bronopzoekingen",
@@ -6747,6 +6748,7 @@
     "other": "{count} vereisen aandacht"
   },
   "m_0d9658913b7a60": "Bronnen voor {title}",
+  "m_0d968356fa7c54": "{app} gaf niet zijn hele geschiedenis. Sommige kopieën zijn zonder die geschiedenis niet te vinden. Annuleer en lees de titels later opnieuw om ze te zoeken.",
   "m_0d97717d09c883": "Je vindt de code in setup-code.txt in de gegevensmap van Ether.",
   "m_0d97d19f85357e": "Toevoegen als gidstabbladen",
   "m_0d9806f7d5a2a7": "Opgelost",
@@ -8317,6 +8319,7 @@
     "one": "{count} hedged verzoek, {won} gewonnen",
     "other": "{count} hedged verzoeken, {won} gewonnen"
   },
+  "m_10badc24721c18": "Niet gevolgd, niets om te zoeken",
   "m_10bb2e735a1ae1": "Feestdagen…",
   "m_10bb309f1fd724": "Deze kijker",
   "m_10bb905b2395b6": "Verborgen voor {viewer}",
@@ -9887,6 +9890,7 @@
   "m_13ce36c4301771": "Volgt Hierna, en alleen vanaf 18:00.",
   "m_13cea0cacaba13": "Deze pagina kon niet worden gelezen. Probeer een andere openbare link.",
   "m_13cec3c52ebe74": "Laatst gecontroleerd: {date}",
+  "m_13cf9c6b460ed9": "Lezen waar de bestanden vandaan komen",
   "m_13d1e2f29b39dd": "Toont wanneer een plug-inbibliotheek voor het laatst met de plug-in is gesynchroniseerd en laat je dit opnieuw doen. Als synchronisatie titels zou verwijderen, vraagt Ether of je bestaande titels wilt houden of ontbrekende wilt verwijderen.",
   "m_13d21668b9c814": "Geïmporteerde items: {count}",
   "m_13d28c9663d76c": "{library} naar voren",
@@ -15032,6 +15036,7 @@
   "m_1e2f26001918cd": "Bedekken",
   "m_1e3107405e00ca": "Alleen deze afbeelding gebruiken",
   "m_1e316da2a439f7": "MDBList is niet bijgewerkt",
+  "m_1e31798ea3a5dd": "Niet herkend",
   "m_1e3192bb6c077b": "Compatibel met SABnzbd",
   "m_1e31ec8fff9bd7": "Behoudt: {items}",
   "m_1e32a3598acaac": "{line}; je limiet staat {count} toe",
@@ -15890,6 +15895,7 @@
   "m_1fdf0f17cfb393": "Opgeslagen logregels",
   "m_1fdfbd97401e6a": "Voorbeeld van afleveringen kon niet worden geladen",
   "m_1fe1110a304fa8": "{field} is geen van {value}",
+  "m_1fe1687c8904aa": "Afspelen volgt het profiel van de bibliotheek, wat je hier ook kiest. Is een bewaarde kopie daarvoor niet goed genoeg, dan zoekt Ether wanneer je de titel afspeelt.",
   "m_1fe18dbcc8783b": {
     "one": "{name} weigerde verzoeken omdat er te veel te snel kwamen, dus {count} afspeelactie kon niet starten.",
     "other": "{name} weigerde verzoeken omdat er te veel te snel kwamen, dus {count} afspeelacties konden niet starten."

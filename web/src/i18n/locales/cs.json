@@ -6676,6 +6676,7 @@
   "m_0cefd9634619b1": "Shoda",
   "m_0cf03a57a8213b": "Kolik místa na disku mohou použít už otevřené upoutávky. 0 použije 512 MiB.",
   "m_0cf0e0d3d29d03": "Zvuk jen v jazycích, které profil neuvádí.",
+  "m_0cf18b791c5819": "Nesledované, uchovají se jen při nalezení",
   "m_0cf436d37201aa": "Všechna flows",
   "m_0cf44fb1197cc5": "Název modelu přepisu na serveru pro rozpoznávání řeči, například whisper-1. Titulky ze zvuku vyžadují nastavení modelu i adresy serveru.",
   "m_0cf4c31fca62dc": "Nedávná hledání zdrojů",
@@ -7045,6 +7046,7 @@
     "other": "{count} vyžaduje pozornost"
   },
   "m_0d9658913b7a60": "Zdroje pro {title}",
+  "m_0d968356fa7c54": "{app} neposkytl celou svou historii. Některé kopie bez ní nelze najít. Chcete-li je hledat, zrušte to a načtěte tituly později znovu.",
   "m_0d97717d09c883": "Kód najdete v souboru setup-code.txt v datovém adresáři Etheru.",
   "m_0d97d19f85357e": "Přidat jako karty průvodce",
   "m_0d9806f7d5a2a7": "Vyřešené",
@@ -8681,6 +8683,7 @@
     "one": "{count} zajištěný požadavek, {won} vyhrálo",
     "other": "{count} zajištěných požadavků, {won} vyhrálo"
   },
+  "m_10badc24721c18": "Nesledované, není co hledat",
   "m_10bb2e735a1ae1": "Svátky…",
   "m_10bb309f1fd724": "Tento divák",
   "m_10bb905b2395b6": "Výběr je skrytý pro {viewer}",
@@ -10329,6 +10332,7 @@
   "m_13ce36c4301771": "Řídí se seznamem Následuje, a to až od 18:00.",
   "m_13cea0cacaba13": "Stránku se nepodařilo načíst. Zkuste jiný veřejný odkaz.",
   "m_13cec3c52ebe74": "Poslední kontrola: {date}",
+  "m_13cf9c6b460ed9": "Načítá se, odkud soubory pocházejí",
   "m_13d1e2f29b39dd": "Ukazuje poslední synchronizaci knihovny s doplňkem a umožňuje spustit další. Pokud by synchronizace odebrala tituly, Ether se zeptá, zda stávající zachovat, nebo chybějící odebrat.",
   "m_13d21668b9c814": "Importované položky: {count}",
   "m_13d28c9663d76c": "Posunout {library} dříve",
@@ -15677,6 +15681,7 @@
   "m_1e2f26001918cd": "Překrytí",
   "m_1e3107405e00ca": "Použít pouze tento obrázek",
   "m_1e316da2a439f7": "MDBList nebyl aktualizován",
+  "m_1e31798ea3a5dd": "Nerozpoznané",
   "m_1e3192bb6c077b": "Kompatibilní se SABnzbd",
   "m_1e31ec8fff9bd7": "Ponechá: {items}",
   "m_1e32a3598acaac": "{line}; váš limit povoluje {count}",
@@ -16580,6 +16585,7 @@
   "m_1fdf0f17cfb393": "Uložené řádky protokolu",
   "m_1fdfbd97401e6a": "Náhled epizod se nepodařilo zobrazit",
   "m_1fe1110a304fa8": "{field} není žádné z: {value}",
+  "m_1fe1687c8904aa": "Přehrávání se řídí profilem knihovny, ať tu zvolíte cokoli. Když uchovaná kopie tomuto profilu nestačí, Ether při přehrání titulu vyhledává.",
   "m_1fe18dbcc8783b": {
     "few": "{name} odmítl požadavky, protože jich přišlo příliš rychle, takže {count} přehrání nemohla začít.",
     "many": "{name} odmítl požadavky, protože jich přišlo příliš rychle, takže {count} přehrání nemohlo začít.",

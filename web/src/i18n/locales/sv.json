@@ -6400,6 +6400,7 @@
   "m_0cefd9634619b1": "Matcha",
   "m_0cf03a57a8213b": "Hur mycket plats öppnade trailrar får ta upp på disken. 0 använder 512 MiB.",
   "m_0cf0e0d3d29d03": "Ljud endast på språk som profilen inte listar.",
+  "m_0cf18b791c5819": "Obevakade, sparas bara om de hittas",
   "m_0cf436d37201aa": "Varje Flow",
   "m_0cf44fb1197cc5": "Namnet på transkriberingsmodellen på talservern, exempelvis whisper-1. Undertexter från ljud kräver både modellen och serveradressen.",
   "m_0cf4c31fca62dc": "Senaste källsökningar",
@@ -6747,6 +6748,7 @@
     "other": "{count} kräver uppmärksamhet"
   },
   "m_0d9658913b7a60": "Källor för {title}",
+  "m_0d968356fa7c54": "{app} svarade inte med hela sin historik. Vissa kopior går inte att hitta utan den. Avbryt och läs titlarna igen senare för att leta efter dem.",
   "m_0d97717d09c883": "Du hittar koden i setup-code.txt i Ethers datakatalog.",
   "m_0d97d19f85357e": "Lägg till som guideflikar",
   "m_0d9806f7d5a2a7": "Lösta",
@@ -8317,6 +8319,7 @@
     "one": "{count} hedgad förfrågan, {won} vunnen",
     "other": "{count} hedgade förfrågningar, {won} vunna"
   },
+  "m_10badc24721c18": "Obevakade, inget att leta efter",
   "m_10bb2e735a1ae1": "Högtider…",
   "m_10bb309f1fd724": "Den här tittaren",
   "m_10bb905b2395b6": "Dold för {viewer}",
@@ -9887,6 +9890,7 @@
   "m_13ce36c4301771": "Följer inställningen för nästa program och visas tidigast 18:00.",
   "m_13cea0cacaba13": "Det gick inte att läsa sidan. Försök med en annan offentlig länk.",
   "m_13cec3c52ebe74": "Senast kontrollerat: {date}",
+  "m_13cf9c6b460ed9": "Läser var filerna kom ifrån",
   "m_13d1e2f29b39dd": "Visar när biblioteket senast synkroniserades med sitt insticksprogram och låter dig synkronisera igen. Om synkroniseringen skulle ta bort titlar frågar Ether om du vill behålla de befintliga titlarna eller ta bort titlarna som saknas.",
   "m_13d21668b9c814": "Importerade objekt: {count}",
   "m_13d28c9663d76c": "Flytta {library} tidigare",
@@ -15032,6 +15036,7 @@
   "m_1e2f26001918cd": "Täcka över",
   "m_1e3107405e00ca": "Använd bara den här bilden",
   "m_1e316da2a439f7": "MDBList uppdaterades inte",
+  "m_1e31798ea3a5dd": "Inte igenkända",
   "m_1e3192bb6c077b": "Kompatibel med SABnzbd",
   "m_1e31ec8fff9bd7": "Behåller: {items}",
   "m_1e32a3598acaac": "{line}; din gräns tillåter {count}",
@@ -15890,6 +15895,7 @@
   "m_1fdf0f17cfb393": "Sparade loggrader",
   "m_1fdfbd97401e6a": "Det gick inte att förhandsgranska avsnitten",
   "m_1fe1110a304fa8": "{field} är ingen av {value}",
+  "m_1fe1687c8904aa": "Uppspelning följer bibliotekets profil, vad du än väljer här. Om en sparad kopia inte är tillräckligt bra för den söker Ether när du spelar upp titeln.",
   "m_1fe18dbcc8783b": {
     "one": "{name} avvisade förfrågningar eftersom för många kom för snabbt, så {count} uppspelning kunde inte starta.",
     "other": "{name} avvisade förfrågningar eftersom för många kom för snabbt, så {count} uppspelningar kunde inte starta."

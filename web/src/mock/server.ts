@@ -3552,7 +3552,15 @@ export function createFakeServer(opts: FakeOptions = {}) {
     const step = (method === "GET" && was) || mockArrKeep.get(row.id) || "none";
     const show = row.kind === "sonarr";
     const answer = { state: step, titles: 0, read: 0, films: 0, shows: 0, episodes: 0, files: 0 };
-    const rest = { disk: 0, unwanted: 0, kept: 0, unknown: 0 };
+    const rest = {
+      disk: 0,
+      unwanted: 0,
+      kept: 0,
+      unmonitored: 0,
+      idle: 0,
+      unrecognized: 0,
+      unknown: 0,
+    };
     if (step === "none") return { ...answer, ...rest };
     const noAdds = (config.debrid?.providers ?? []).every((d) => !d.enabled);
     if (step === "running")
@@ -3570,10 +3578,13 @@ export function createFakeServer(opts: FakeOptions = {}) {
       ...answer,
       titles: 420,
       read: 420,
-      ...(show ? { shows: 96, episodes: 4210 } : { films: 398 }),
+      ...(show ? { shows: 390, episodes: 4210 } : { films: 390 }),
+      unmonitored: 8,
+      idle: 9,
+      unrecognized: 1,
       files: 371,
       disk: 6,
-      unwanted: 9,
+      unwanted: 8,
       kept: 12,
       noAdds,
       profiles: [
@@ -3584,7 +3595,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       unknown: 1,
       leftOut: [
         show
-          ? { name: "Harbour Lights", year: 2019, why: "unknown", episodes: ["S01E09"] }
+          ? { name: "Harbour Lights", year: 2019, why: "unknown", episodes: ["S01E09"], of: 3 }
           : { name: "Glass Harbour", year: 2019, why: "unknown" },
       ],
       cut: ["Offcloud"],
