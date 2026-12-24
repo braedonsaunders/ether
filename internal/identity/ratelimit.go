@@ -126,6 +126,9 @@ type LoginLimiter struct {
 	readPolls map[string]readPollBucket
 	readPrune time.Time
 
+	refundMu sync.Mutex // never held while the database is asked
+	refunds  []PasswordAttempt
+
 	// clean is set once Cleanup found no bucket left and nothing was
 	// written since (writes counts attempts): an idle server's cleanup
 	// then costs no statement. Another node's buckets are cleaned by that
@@ -248,13 +251,83 @@ WHERE namespace=? AND window_start>? AND
 // AllowWithRetry records the same attempt as Allow and reports the remaining
 // fixed-window delay when either bucket is exhausted. It never resets a bucket.
 func (l *LoginLimiter) AllowWithRetry(ctx context.Context, identity string, ip netip.Addr) (bool, time.Duration, error) {
-	return l.allowWithRetry(ctx, identity, ip, false)
+	_, allowed, retry, err := l.allowWithRetry(ctx, identity, ip, false)
+	return allowed, retry, err
 }
 
 // AllowPasswordWithRetry also slows repeated attempts against the same
 // sign-in name across networks. Other actions retain their existing budgets.
 func (l *LoginLimiter) AllowPasswordWithRetry(ctx context.Context, identity string, ip netip.Addr) (bool, time.Duration, error) {
+	_, allowed, retry, err := l.allowWithRetry(ctx, identity, ip, true)
+	return allowed, retry, err
+}
+
+// AdmitPassword is AllowPasswordWithRetry that also returns the attempt it counted.
+func (l *LoginLimiter) AdmitPassword(ctx context.Context, identity string, ip netip.Addr) (PasswordAttempt, bool, time.Duration, error) {
 	return l.allowWithRetry(ctx, identity, ip, true)
+}
+
+// PasswordAttempt is one admitted and counted attempt at a password.
+type PasswordAttempt struct {
+	limiter *LoginLimiter
+	keys    [3]string // address, name with address, name
+	at      int64
+}
+
+const (
+	maxRefunds    = 256 // the next attempt takes them all off
+	refundTimeout = 500 * time.Millisecond
+)
+
+// Refund takes the attempt off the count, once, because Ether's own database left
+// it undecided (ErrNotJudged). For any other reason it counts. The database that
+// failed may refuse this too; then the next attempt takes it off first. Until then
+// it counts, and so it does on another node or after a restart.
+func (a PasswordAttempt) Refund(ctx context.Context) {
+	l := a.limiter
+	if l == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refundTimeout)
+	defer cancel()
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err == nil {
+		defer tx.Rollback()
+		if err = l.refund(ctx, tx, []PasswordAttempt{a}); err == nil {
+			// Lost if the answer to a commit is: it must not come off twice.
+			_ = tx.Commit()
+			return
+		}
+	}
+	l.keepRefunds([]PasswordAttempt{a})
+}
+
+func (l *LoginLimiter) keepRefunds(attempts []PasswordAttempt) {
+	l.refundMu.Lock()
+	defer l.refundMu.Unlock()
+	if len(l.refunds)+len(attempts) <= maxRefunds {
+		l.refunds = append(l.refunds, attempts...)
+	}
+}
+
+func (l *LoginLimiter) takeRefunds() []PasswordAttempt {
+	l.refundMu.Lock()
+	defer l.refundMu.Unlock()
+	taken := l.refunds
+	l.refunds = nil
+	return taken
+}
+
+// refund takes attempts off their buckets, except from a window that has begun
+// after the attempt.
+func (l *LoginLimiter) refund(ctx context.Context, tx *sql.Tx, attempts []PasswordAttempt) error {
+	for _, a := range attempts {
+		if _, err := tx.ExecContext(ctx, `UPDATE identity_rate_buckets SET attempts=attempts-1 WHERE namespace=? AND bucket_key IN (?,?,?) AND attempts>0 AND window_start<=?`,
+			l.namespace, a.keys[0], a.keys[1], a.keys[2], a.at); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const (
@@ -273,9 +346,9 @@ func passwordRateIdentity(identity string) string {
 	return key
 }
 
-func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip netip.Addr, password bool) (bool, time.Duration, error) {
+func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip netip.Addr, password bool) (attempt PasswordAttempt, admitted bool, retryAfter time.Duration, failure error) {
 	if !ip.IsValid() || len(identity) > 1024 {
-		return false, 0, errors.New("identity: invalid limiter key")
+		return attempt, false, 0, errors.New("identity: invalid limiter key")
 	}
 	addr := rateAddress(ip)
 	app := rateLimitApp(ctx)
@@ -288,9 +361,20 @@ func (l *LoginLimiter) allowWithRetry(ctx context.Context, identity string, ip n
 	l.clean.Store(false)
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, 0, err
+		return attempt, false, 0, err
 	}
 	defer tx.Rollback()
+	// One statement for each attempt that a locked database left waiting.
+	waiting := l.takeRefunds()
+	committing := false
+	defer func() {
+		if failure != nil && !committing {
+			l.keepRefunds(waiting)
+		}
+	}()
+	if err := l.refund(ctx, tx, waiting); err != nil {
+		return attempt, false, 0, err
+	}
 	now := l.now().UnixMilli()
 	cutoff := now - l.window.Milliseconds()
 	update := func(key, kind, remote, label string) (int, int64, string, error) {
@@ -310,24 +394,28 @@ RETURNING attempts,window_start,app_name`, key, now, l.namespace, kind, remote, 
 	}
 	ipCount, ipStart, ipApp, err := update(rateKey(l.namespace, "ip", addr), "ip", addr, "")
 	if err != nil {
-		return false, 0, err
+		return attempt, false, 0, err
 	}
 	pairCount, pairStart, pairApp, err := update(rateKey(l.namespace, "identity-ip", rateIdentity, addr), "identity-ip", addr, idLabel)
 	if err != nil {
-		return false, 0, err
+		return attempt, false, 0, err
 	}
 	allowed := ipCount <= l.perIP && pairCount <= l.perIdentityIP
 	var delay time.Duration
 	if allowed && password && rateIdentity != "" && l.namespace == "login" {
 		count, _, _, err := update(rateKey(l.namespace, "identity", rateIdentity), "identity", "", idLabel)
 		if err != nil {
-			return false, 0, err
+			return attempt, false, 0, err
 		}
+		attempt = PasswordAttempt{limiter: l, at: now, keys: [3]string{
+			rateKey(l.namespace, "ip", addr), rateKey(l.namespace, "identity-ip", rateIdentity, addr), rateKey(l.namespace, "identity", rateIdentity),
+		}}
 		excess := min(max(0, count-passwordIdentityBurst), int(passwordIdentityMax/passwordIdentityStep))
 		delay = time.Duration(excess) * passwordIdentityStep
 	}
+	committing = true
 	if err = tx.Commit(); err != nil {
-		return false, 0, err
+		return attempt, false, 0, err
 	}
 	// App maintenance sweeps persistent polling buckets separately.
 	if l.namespace != "poll" {
@@ -383,11 +471,11 @@ RETURNING attempts,window_start,app_name`, key, now, l.namespace, kind, remote, 
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			return false, 0, ctx.Err()
+			return attempt, false, 0, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return allowed, retry, nil
+	return attempt, allowed, retry, nil
 }
 
 // ResetIdentity clears the identity+IP bucket for identity from ip after a

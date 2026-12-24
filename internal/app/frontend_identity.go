@@ -295,12 +295,18 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 	}
 	appName := s.surfaceAppName(device)
 	origUsername := username
-	if err := s.allowAttempt(ctx, s.login.AllowPasswordWithRetry, origUsername, appName); err != nil {
+	var attempt identity.PasswordAttempt
+	admit := func(ctx context.Context, name string, ip netip.Addr) (allowed bool, retry time.Duration, err error) {
+		attempt, allowed, retry, err = s.login.AdmitPassword(ctx, name, ip)
+		return allowed, retry, err
+	}
+	if err := s.allowAttempt(ctx, admit, origUsername, appName); err != nil {
 		s.app.emitLoginFailed(username, "password", "rate_limited", clientName, string(s.surface), remoteIP)
 		return "", err
 	}
 	failed := func(err error, method, reason string) error {
 		if errors.Is(err, identity.ErrNotJudged) {
+			attempt.Refund(ctx)
 			err = fmt.Errorf("%w: %w", frontend.ErrIdentityUnavailable, err)
 		}
 		if errors.Is(err, frontend.ErrIdentityUnavailable) {

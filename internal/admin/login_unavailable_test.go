@@ -14,7 +14,7 @@ import (
 )
 
 // The right password while the server can't store the sign-in: "try again later".
-// A wrong name can't be told from a wrong password meanwhile.
+// It does not count. A wrong password does, and a wrong name can't be told from it.
 func TestLoginThatCannotBeStoredIsNotAWrongPassword(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
@@ -35,6 +35,9 @@ func TestLoginThatCannotBeStoredIsNotAWrongPassword(t *testing.T) {
 	deps.IdentityGrants, _ = identity.NewGrants(away, users, time.Hour, nil)
 	_ = away.Close()
 	h := admin.NewHandler(deps)
+	here := deps
+	here.IdentityGrants = grants
+	answering := admin.NewHandler(here)
 	for _, path := range []string{"/ether/api/me/login", "/ether/api/auth/local"} {
 		login := func(name, password string, want int) string {
 			t.Helper()
@@ -44,9 +47,21 @@ func TestLoginThatCannotBeStoredIsNotAWrongPassword(t *testing.T) {
 			}
 			return res.Body.String()
 		}
-		login("owner", "owner-secret-12", http.StatusServiceUnavailable)
+		for range 12 {
+			login("owner", "owner-secret-12", http.StatusServiceUnavailable)
+		}
 		if name, password := login("nobody", "wrong-secret-12", 401), login("owner", "wrong-secret-12", 401); name != password {
 			t.Fatalf("wrong name %s, wrong password %s", name, password)
+		}
+		for range 9 {
+			login("owner", "wrong-secret-12", 401)
+		}
+		login("owner", "owner-secret-12", http.StatusTooManyRequests)
+		if _, err := limiter.ClearAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if res := serve(answering, req("POST", path, `{"username":"owner","password":"owner-secret-12"}`)); res.Code != 200 {
+			t.Fatalf("%s: %d %s", path, res.Code, res.Body)
 		}
 	}
 }

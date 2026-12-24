@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -231,5 +232,98 @@ func TestLoginLimiterResetListClearAndLogOnce(t *testing.T) {
 	}
 	if left, err := poll.ListLockouts(ctx); err != nil || len(left) != 0 {
 		t.Fatalf("poll lockouts after ClearAll: %+v %v", left, err)
+	}
+}
+
+// An attempt that the database left undecided comes off the count, once, also when
+// the database refuses that at first.
+func TestRefundedPasswordAttemptDoesNotCount(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	now := time.Unix(9000, 0)
+	l, err := NewLoginLimiter(db, 15*time.Minute, 100, 10, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := netip.MustParseAddr("198.51.100.9")
+	try := func(want bool) PasswordAttempt {
+		t.Helper()
+		attempt, ok, _, err := l.AdmitPassword(ctx, "alice", ip)
+		if err != nil || ok != want {
+			t.Fatalf("admitted %v, %v; want %v", ok, err, want)
+		}
+		return attempt
+	}
+	locked := func(refunds ...PasswordAttempt) {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `UPDATE identity_rate_buckets SET app_name='held'`); err != nil {
+			t.Fatal(err)
+		}
+		for _, attempt := range refunds {
+			attempt.Refund(ctx)
+		}
+	}
+	for range 30 {
+		try(true).Refund(ctx)
+	}
+	for range 9 {
+		try(true)
+	}
+	locked(try(true))
+	last := try(true) // the tenth that counts
+	try(false)
+	// One from the last window takes nothing off the new one.
+	now = now.Add(20 * time.Minute)
+	for range 10 {
+		try(true)
+	}
+	last.Refund(ctx)
+	locked(last)
+	try(false)
+	// One that was refused can't be taken off.
+	try(false).Refund(ctx)
+	try(false)
+}
+
+// Eight people try to sign in while the database is locked and an attempt waits to
+// come off. It still waits afterwards, once.
+func TestWaitingRefundOutlastsALockedDatabase(t *testing.T) {
+	db := store.OpenTest(t)
+	l, err := NewLoginLimiter(db, 15*time.Minute, 100, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt, _, _, err := l.AdmitPassword(t.Context(), "someone", netip.MustParseAddr("10.0.0.9"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE identity_rate_buckets SET app_name='held'`); err != nil {
+		t.Fatal(err)
+	}
+	attempt.Refund(t.Context())
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			// PostgreSQL locks rows: whoever does not take the waiting one gets in.
+			if _, ok, _, err := l.AdmitPassword(ctx, "person", netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)})); store.DialectOf(db) == store.SQLite && (err == nil || ok) {
+				t.Error("counted in a locked database")
+			}
+		})
+	}
+	wg.Wait()
+	if waiting := l.takeRefunds(); len(waiting) != 1 {
+		t.Fatalf("%d refunds wait, want 1", len(waiting))
 	}
 }

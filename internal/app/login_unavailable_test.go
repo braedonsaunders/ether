@@ -1,15 +1,18 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/plugins/signinwire"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -67,4 +70,46 @@ func TestAppSignInThatCannotBeStoredIsNotAWrongPassword(t *testing.T) {
 	f.try("wrong-password-12", core.ErrUnauthorized)
 	f.away = false
 	f.try("correct-password-12", nil)
+}
+
+// A sign-in that could not be stored is no failed try. Only that one: nine wrong
+// ones before it and one after it are ten.
+func TestAppSignInThatCannotBeStoredDoesNotCount(t *testing.T) {
+	f := newAppSignIn(t)
+	f.away = true
+	for range 12 {
+		f.try("correct-password-12", frontend.ErrIdentityUnavailable)
+	}
+	f.away = false
+	f.try("correct-password-12", nil)
+	for range 9 {
+		f.try("wrong-password-12", core.ErrUnauthorized)
+	}
+	f.away = true
+	f.try("correct-password-12", frontend.ErrIdentityUnavailable)
+	f.away = false
+	f.try("wrong-password-12", core.ErrUnauthorized)
+	f.try("correct-password-12", frontend.ErrRateLimited)
+}
+
+// awayBackend is a sign-in plugin that times out.
+type awayBackend struct{}
+
+func (awayBackend) SignInEnabled(context.Context, string) (bool, error) { return true, nil }
+func (awayBackend) VerifySignIn(context.Context, string, string, string) (signinwire.SignInIdentity, error) {
+	return signinwire.SignInIdentity{}, context.DeadlineExceeded
+}
+func (awayBackend) LookupSignIn(context.Context, string, string) (signinwire.SignInIdentity, error) {
+	return signinwire.SignInIdentity{}, context.DeadlineExceeded
+}
+
+// Somebody guesses a local password while the plugin that is asked after it is away.
+func TestGuessingCountsWhileASignInPluginIsAway(t *testing.T) {
+	f := newAppSignIn(t)
+	identity.ConnectSignInProviders(f.local, f.here, func() []config.SignInProvider { return []config.SignInProvider{{PluginID: "ldap"}} }, func() identity.SignInBackend { return awayBackend{} }, nil)
+	for range 10 {
+		f.try("wrong-password-12", context.DeadlineExceeded)
+	}
+	f.try("wrong-password-12", frontend.ErrRateLimited)
+	f.try("correct-password-12", frontend.ErrRateLimited)
 }
