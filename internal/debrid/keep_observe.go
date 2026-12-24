@@ -233,19 +233,22 @@ type keepPolicy struct {
 	// unnamed: the answer to an item's id does not name its hash. Only the
 	// list does.
 	unnamed bool
+	// partial: its listing never shows all of what it has, or not by the names that
+	// torrents have there.
+	partial bool
 }
 
 var keepPolicies = map[string]keepPolicy{
 	config.DebridRealDebrid: {lists: true, absence: true, gone: true, adds: true},
 	config.DebridAllDebrid:  {lists: true, absence: true, gone: true, adds: true, settles: true},
 	// Presence only until their walks are shown stable.
-	config.DebridTorrin: {lists: true, gone: true},
+	config.DebridTorrin: {lists: true, gone: true, partial: true},
 	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true},
 	// Its answer to an unknown id is not measured: the ids= list can answer
 	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
-	config.DebridOffcloud: {lists: true, gone: true, adds: true, unnamed: true},
+	config.DebridOffcloud: {lists: true, gone: true, adds: true, unnamed: true, partial: true},
 	// No listing by hash.
 	config.DebridPremiumize: {},
 	config.DebridDebridge:   {},

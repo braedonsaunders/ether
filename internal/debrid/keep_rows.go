@@ -59,6 +59,9 @@ func keepListedRows[T any](raw json.RawMessage, named func(*T) bool) ([]keepList
 	return out, err
 }
 
+// errKeepRow is a listing with a row that cannot be read at all.
+var errKeepRow = fmt.Errorf("debrid: a row of the list cannot be read: %w", errListOpen)
+
 // keepElements reads an array for both. odd marks a row that is named but has a
 // field of another type, which is left out of it.
 func keepElements[T any](raw json.RawMessage, named func(*T) bool) (rows []T, odd []bool, err error) {
@@ -73,7 +76,7 @@ func keepElements[T any](raw json.RawMessage, named func(*T) bool) (rows []T, od
 		uerr := json.Unmarshal(item, &row)
 		var other *json.UnmarshalTypeError
 		if bytes.Equal(item, []byte("null")) || uerr != nil && !errors.As(uerr, &other) || !named(&row) {
-			err = errListOpen
+			err = errKeepRow
 			continue
 		}
 		rows[i], odd[i] = row, uerr != nil

@@ -166,7 +166,8 @@ func TestKeepObservationEveryKind(t *testing.T) {
 		kind := kinds[i]
 		lists, absence := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind)
 		want := keepPolicy{lists: lists, absence: absence, gone: lists && kind != config.DebridDebridLink,
-			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, unnamed: kind == config.DebridOffcloud}
+			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, unnamed: kind == config.DebridOffcloud,
+			partial: kind == config.DebridOffcloud || kind == config.DebridTorrin}
 		if policy := keepPolicies[kind]; policy != want {
 			t.Errorf("%s: policy %+v, want %+v", kind, policy, want)
 		}

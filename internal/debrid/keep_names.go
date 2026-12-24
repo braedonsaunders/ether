@@ -1,13 +1,18 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 // KeepNames are the torrents of an account by the names it lists them under
@@ -19,6 +24,24 @@ type KeepNames struct {
 	Hashes           map[string][]string
 	Listed           map[string]string
 	Err              error
+}
+
+// KeepNotSetUp are the accounts of cfg that are switched on and that nobody can read,
+// because Ether could not set them up: one without a key, for example. KeepInventories
+// does not have them.
+func (s *Service) KeepNotSetUp(cfg config.Debrid) (out []KeepInventory) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i, pc := range cfg.Providers {
+		if !pc.Enabled || !keepPolicies[pc.Kind].lists || !config.DebridKindAllowed(pc.Kind) {
+			continue
+		}
+		id := cmp.Or(pc.ID, fmt.Sprintf("%s-%d", pc.Kind, i)) // as UpdateConfig names it
+		if !slices.ContainsFunc(s.entries, func(e *entry) bool { return e.config().ID == id && e.p != nil }) {
+			out = append(out, KeepInventory{ProviderID: id, Kind: pc.Kind, Err: ErrListIncomplete})
+		}
+	}
+	return out
 }
 
 // KeepNameKey is what names of one torrent agree in: Real-Debrid lists a
@@ -45,8 +68,10 @@ func (s *Service) KeepAccountNames(ctx context.Context) []KeepNames {
 		}
 		n := KeepNames{ProviderID: cfg.ID, Kind: cfg.Kind, Hashes: map[string][]string{}, Listed: map[string]string{}}
 		seen := map[[2]string]bool{}
+		echoed := false
 		n.Err = s.readForKeep(ctx, e, func() bool { return s.entryByID(cfg.ID) == e }, func(ctx context.Context) error {
 			err := listKeepNames(ctx, e.p, func(hash, name string) {
+				echoed = echoed || providerCredentialEcho(cfg.APIKey, hash) || providerCredentialEcho(cfg.APIKey, name)
 				hash, key := normalizeBareHash(hash), KeepNameKey(name)
 				if hash != "" && key != "" && !seen[[2]string{key, hash}] {
 					seen[[2]string{key, hash}] = true
@@ -54,9 +79,13 @@ func (s *Service) KeepAccountNames(ctx context.Context) []KeepNames {
 				}
 			})
 			scrubProviderError(ctx, &err, cfg.APIKey)
+			if echoed { // names are stored and shown
+				n.Hashes, n.Listed = map[string][]string{}, map[string]string{}
+				return errProviderCredentialEcho
+			}
 			return err
 		})
-		cut := IsListBudgetStop(n.Err) || errors.Is(n.Err, errListOpen) && !errors.Is(n.Err, errKeepListChanged)
+		cut := IsListBudgetStop(n.Err) || errors.Is(n.Err, errListOpen) && !errors.Is(n.Err, errKeepListChanged) && !errors.Is(n.Err, errKeepRow)
 		if cut {
 			n.Err = nil
 		}
@@ -126,24 +155,22 @@ func listKeepNames(ctx context.Context, p Provider, take func(hash, name string)
 	return nil // Torrin names no torrent
 }
 
-// eachKeepName reads the rows of a listing by themselves: one that is odd is
-// left out, and so is a field of another type.
+// eachKeepName reads the rows of a listing by themselves: a field of another type is
+// left out. One that cannot be read at all leaves the list unread (errKeepRow).
 func eachKeepName[T any](raw json.RawMessage, take func(T)) error {
 	rows, _, err := keepElements(raw, func(*T) bool { return true })
 	for _, r := range rows {
 		take(r)
 	}
-	if rows != nil && errors.Is(err, errListOpen) {
-		return nil
-	}
 	return err
 }
 
-// KeepCutLists are the accounts whose list went on after what Ether reads of one, the
-// last time this server read its items or their names: an item behind that is not known.
+// KeepCutLists are the accounts of which Ether does not see all: those of a kind that never
+// shows it (keepPolicy.partial), and those whose list went on after what Ether reads of one,
+// the last time this server read its items or their names.
 func (s *Service) KeepCutLists() (out []string) {
 	for _, e := range s.active() {
-		if last := e.keepKnown().lastReading(); e.namesCut.Load() || last != nil && len(last.reach.limit) > 0 {
+		if last := e.keepKnown().lastReading(); keepPolicies[e.config().Kind].partial || e.namesCut.Load() || last != nil && len(last.reach.limit) > 0 {
 			out = append(out, e.config().ID)
 		}
 	}

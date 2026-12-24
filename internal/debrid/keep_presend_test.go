@@ -137,6 +137,7 @@ var keepPreSendSentinels = []struct {
 	{"errKeepSelectOwner", errKeepSelectOwner, KeepPreSendAbort},
 	{"errKeepDownloadOff", errKeepDownloadOff, KeepPreSendAbort},
 	{"errKeepListChanged", errKeepListChanged, KeepPreSendAbort},
+	{"errKeepRow", errKeepRow, KeepPreSendAbort},
 	{"errKeepUnadmitted", errKeepUnadmitted, KeepPreSendAbort},
 	{"errKeepUnbound", errKeepUnbound, KeepPreSendAbort},
 	{"errKeepInHistory", errKeepInHistory, KeepPreSendAbort},
