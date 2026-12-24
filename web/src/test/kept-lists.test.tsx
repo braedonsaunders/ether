@@ -233,12 +233,18 @@ describe("a collection whose titles can be kept", () => {
     const panel = await openDrawer("Keep titles");
     const missing = await within(panel).findByRole("region", { name: "Still missing" }, WAIT);
     expect(missing).toHaveTextContent(off);
-    expect(within(missing).queryAllByRole("link")).toHaveLength(0);
+    const switched = "/releases/profiles#setting=s=keep-enabled";
+    expect(within(missing).getByRole("link", { name: off })).toHaveAttribute("href", switched);
     expect(within(panel).queryByRole("button", { name: /^Keep/ })).toBeNull();
     cleanup();
     const on = keptListsServer(listed());
     on.at.missing = ["keep", "feed"];
-    expect((await show(on)).panel).toHaveTextContent(off);
+    const shown = (await show(on)).panel;
+    expect(shown).toHaveTextContent(off);
+    expect(within(shown).getByRole("link", { name: "Switch Keep on" })).toHaveAttribute(
+      "href",
+      switched,
+    );
     cleanup();
     expect((await show(keptListsServer(listed()))).panel).not.toHaveTextContent(off);
   });

@@ -114,7 +114,8 @@ removals that are already open are still settled, except that a download which
 has reached an account waits for Keep to be switched on. What is kept stays
 listed, and its
 items stay protected from automatic removal. A list has `enabled`, true while
-Keep is on.
+Keep is on. In the console the switch is under **Releases › Profiles**, for the
+owner.
 
 ### Where releases may come from
 

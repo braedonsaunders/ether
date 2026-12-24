@@ -1105,11 +1105,17 @@ With **Only Usenet**, an add-on is asked only if it says that it lists Usenet re
 or if you choose it under **Only these**. If nobody is left to ask, the page says so
 beside the setting.
 
-### Choose where kept copies come from
+### Keep titles
 
-**Releases › Profiles › Kept titles** is for the owner. **Keep takes copies from**
-narrows, for kept titles only, what their quality profile allows. With one 4K profile
-you can keep debrid copies alone and still play from Usenet on demand.
+**Releases › Profiles › Kept titles** has the owner's switch for Keep, off at first.
+While it is on, the titles you keep get a copy before anybody plays them: Ether looks
+for one, adds it to your debrid account or saves it from Usenet, and gets it again if
+it is lost. Switching it off deletes nothing. Ether stops looking for copies and adding
+them, and plays these titles like any other.
+
+**Keep takes copies from** narrows, for kept titles only, what their quality profile
+allows. With one 4K profile you can keep debrid copies alone and still play from Usenet
+on demand.
 
 ### Let Ether handle Radarr and Sonarr downloads
 
