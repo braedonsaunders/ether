@@ -223,4 +223,15 @@ func TestKeepLater(t *testing.T) {
 			t.Errorf("%s: %q", name, got.NZBURL)
 		}
 	}
+	// The GUID can be an address too, and one of another host.
+	for guid, want := range map[string]bool{
+		"0af1": true, "a?b": true, "https://pages.example/details/a": true, "https://pages.example/details?id=a": false, "//pages.example/a?key=k": false,
+		"https://someone:k@pages.example/a": false, "https://pages.example/%zz?key=k": false, h.cfg.URL + "/details?id=a": true,
+	} {
+		r := r
+		r.GUID = guid
+		if later, ok := m.KeepLater(r); ok != want || ok && later.GUID != guid {
+			t.Errorf("GUID %q: %q, %v", guid, later.GUID, ok)
+		}
+	}
 }

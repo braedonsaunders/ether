@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,7 +34,8 @@ func (m *Manager) KeepPrivate(ctx context.Context, r core.Release) bool {
 // KeepLater is r with its GUID and link as they can be written down for a later
 // download: without what gives access to the indexer, which is added again when it
 // is asked. ok is false for a release Keep may not download, and for one at an
-// address other than the indexer's own, which could carry anything.
+// address other than the indexer's own, which could carry anything. A GUID may be
+// such an address if it has no place for a key: neither a query nor a user.
 func (m *Manager) KeepLater(r core.Release) (_ core.Release, ok bool) {
 	cl, r, ok := m.indexerUsenetRelease(r)
 	if !ok || !cl.keepGrabSource(r) || r.NZBURL == "" {
@@ -41,6 +43,10 @@ func (m *Manager) KeepLater(r core.Release) (_ core.Release, ok bool) {
 	}
 	u, err := url.Parse(r.NZBURL)
 	if err != nil || !isSameOriginLink(cl.Config(), u, r.NZBURL) {
+		return r, false
+	}
+	if id, err := url.Parse(r.GUID); err != nil && strings.Contains(r.GUID, "://") ||
+		err == nil && (id.RawQuery != "" || id.User != nil) && !isSameOriginLink(cl.Config(), id, r.GUID) {
 		return r, false
 	}
 	r.GUID, r.NZBURL = cl.StripLinkAuth(r.GUID), cl.StripLinkAuth(r.NZBURL)
