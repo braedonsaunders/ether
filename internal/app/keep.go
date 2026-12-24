@@ -1,32 +1,321 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
+	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/clusterbus"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // Build the store before debrid so even startup cleanup sees Keep's
 // references. Only a full server runs the leader loop.
 func (a *App) initKeep(installID string) {
 	store := keep.NewStore(a.db, nil)
-	a.keepRunner = runner.Runner{Store: store, Cluster: a.cluster,
+	store.IndexList(a.keptAccounts)
+	if a.keepMirror != nil {
+		// Before any writer can commit: no change goes unheard.
+		bus, tp, _ := a.keepBus()
+		a.keepMirror.Attach(store, bus, tp)
+	}
+	storedPrivates := &match.TermNote{Note: func(ctx context.Context) error { return a.debrid.NoteStoredPrivate(ctx) }} // made later
+	kept := a.keptCatalogue()
+	a.keepRunner = runner.Runner{Store: store, Catalogue: &kept, Cluster: a.cluster, Enabled: a.keepOn,
 		NewPass: func(leader *keep.Store) runner.Step {
 			return match.Sources{
-				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, Vault: a.vault,
+				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
 				Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
-				ResumeSelection: a.debrid.ResumeKeepSelection,
-				Claim:           a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
+				ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
+				Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 				InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
+				RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep,
 			}.LeaderPass(leader)
 		},
+		AddsOn: func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() },
+		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+			return a.catalog.StoredEpisodeList(ctx, show)
+		}},
 	}
+}
+
+// keepOn is the owner's switch for Keep as a whole (config keep.enabled). The
+// leader's runner, the API and Play ask it, each where its work begins. What
+// protects a held item from removal does not.
+func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
+
+// watchKeep tells the leader when Keep is switched on or off.
+func (a *App) watchKeep() {
+	var was atomic.Bool
+	was.Store(a.keepOn())
+	a.cfg.Subscribe(func(config.Config) {
+		if on := a.keepOn(); was.Swap(on) != on {
+			a.keepRunner.Store.Changed(context.Background())
+			a.keepMirror.MarkAll()
+		}
+	})
+}
+
+// keptShowsKnown reports whether every live server of the household knows kept
+// shows, by the schema versions each one's binary reports.
+func (a *App) keptShowsKnown(ctx context.Context) (bool, error) {
+	nodes, err := a.cluster.Nodes(ctx)
+	return err == nil && showsKnown(nodes), err
+}
+
+func showsKnown(nodes []cluster.Node) bool {
+	return !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live && n.Migrations["keep"] < keep.ShowStep })
+}
+
+// showEpisodes are the stored show's aired episodes, without a request.
+func (a *App) showEpisodes(ctx context.Context, show core.RatingKey) ([]core.RatingKey, error) {
+	aired, err := a.catalog.AiredShowEpisodes(ctx, []core.RatingKey{show})
+	return aired[show], err
+}
+
+// episodeNumbers has the number of each stored episode of the show in the
+// episode order the show is set to, without a request.
+func (a *App) episodeNumbers(ctx context.Context, show core.RatingKey) (map[core.RatingKey]core.EpisodeNumber, error) {
+	layout, _, err := a.catalog.CachedEpisodeLayout(ctx, show)
+	numbers := make(map[core.RatingKey]core.EpisodeNumber, len(layout.Episodes))
+	for _, e := range layout.Episodes {
+		numbers[e.Key] = core.EpisodeNumber{Season: e.Season, Episode: e.Episode}
+	}
+	return numbers, err
+}
+
+// A clustered node publishes the Ready record's keys inside each write.
+var _ keep.TxPublisher = (*cluster.Postgres)(nil)
+
+// keepBus is the bus the Ready record listens and publishes on: nil on a
+// single server. tp sends inside a transaction on a PostgreSQL cluster,
+// connected says whether its listener is up.
+func (a *App) keepBus() (bus clusterbus.Bus, tp keep.TxPublisher, connected func() bool) {
+	node := a.clusterNode()
+	if node == nil {
+		return nil, nil, nil
+	}
+	tp, _ = a.cluster.(keep.TxPublisher)
+	if c, ok := a.cluster.(interface{ BusConnected() bool }); ok {
+		connected = c.BusConnected
+	}
+	return node, tp, connected
+}
+
+// keptCopy is the kept copy Play tries first. With Keep off there is none, and
+// Play goes its ordinary way.
+func (a *App) keptCopy(k core.RatingKey) (keep.Held, bool) {
+	if !a.keepOn() {
+		return keep.Held{}, false
+	}
+	return a.keepMirror.Lookup(k, keep.AutoSlot)
+}
+
+// keptRecord returns the Ready record's loop, which listens to the cluster
+// and the database and builds the record in the background; nil where no
+// store was built. The store's hooks were attached when it was built.
+func (a *App) keptRecord() func(context.Context) {
+	m, s := a.keepMirror, a.keepRunner.Store
+	if m == nil || s == nil {
+		return nil
+	}
+	bus, _, connected := a.keepBus()
+	m.AfterRead = func(ctx context.Context) { a.keepNotes.Clocked(ctx, s) }
+	m.Settled = a.settled
+	return func(ctx context.Context) {
+		if a.dbAvail != nil {
+			// Notifications can be missed while the database is away.
+			defer a.dbAvail.Subscribe(func(up bool) {
+				if up {
+					m.MarkAll()
+				}
+			})()
+		}
+		m.Run(ctx, s, bus, connected)
+	}
+}
+
+// keptNotes returns the loop that writes the kept-open notes Play hands
+// over on this node; nil where no store was built.
+func (a *App) keptNotes() func(context.Context) {
+	n, s := a.keepNotes, a.keepRunner.Store
+	if n == nil || s == nil {
+		return nil
+	}
+	return func(ctx context.Context) { n.Run(ctx, s) }
+}
+
+// keptAccounts is what the kept list's index reads of the configuration.
+// Without the debrid service no account is known, which is not the same as
+// having none.
+func (a *App) keptAccounts() keep.ListAccounts {
+	var out keep.ListAccounts
+	if a.debrid == nil {
+		return out
+	}
+	out.Configured, out.Kinds = a.debrid.KeepCredentials(), map[string]string{"usenet": "usenet"}
+	providers := slices.Clone(a.cfg.Read().Debrid.Providers)
+	slices.SortStableFunc(providers, func(a, b config.DebridProvider) int { return cmp.Compare(a.Priority, b.Priority) })
+	for _, p := range providers {
+		info, _ := debrid.LookupKind(p.Kind)
+		out.Services = append(out.Services, keep.ListService{ProviderID: p.ID, Label: info.Label})
+		out.Kinds[p.ID] = p.Kind
+	}
+	out.Services = append(out.Services, keep.ListService{ProviderID: "usenet", Label: "Usenet"})
+	return out
+}
+
+// keptEvents returns the loop that tells open consoles, on every node, that
+// the kept list changed; nil where no store was built.
+func (a *App) keptEvents() func(context.Context) {
+	s := a.keepRunner.Store
+	if s == nil || a.streamRT == nil {
+		return nil
+	}
+	return func(ctx context.Context) {
+		announceChanges(ctx, s.OnListChange, func() { _ = a.streamRT.Publish(ctx, admin.StreamKeptChanged, nil) })
+	}
+}
+
+// keptEventEvery is the least time between two events of the kept list.
+const keptEventEvery = time.Second
+
+// announceChanges calls publish for the changes subscribe reports, never on
+// the goroutine that made one: at once for the first, then once for all
+// those of each keptEventEvery. Without a change it sets no timer.
+func announceChanges(ctx context.Context, subscribe func(func()) (remove func()), publish func()) {
+	changed := make(chan struct{}, 1)
+	defer subscribe(func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	})()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		}
+		publish()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(keptEventEvery):
+		}
+	}
+}
+
+// startKeptReaders starts, on a specialist node that serves Play, its own
+// Ready record (read-only) and the writer of the kept-open notes its Play
+// hands over. Every specialist run path calls it, explicit or
+// auto-managed: a record that is built but never run answers every kept
+// Play with a miss. A Live TV node serves no Play.
+func (a *App) startKeptReaders(ctx context.Context, background *backgroundGroup) {
+	if a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
+		return
+	}
+	for _, run := range []func(context.Context){a.keptRecord(), a.keptNotes(), a.keptEvents()} {
+		if run != nil {
+			background.start(func() { run(ctx) })
+		}
+	}
+}
+
+// keepStatus reports Keep on this node: the Ready record, the kept-copy
+// stage, notes, and where Keep adds are on with their measures.
+func (a *App) keepStatus(context.Context) any {
+	if a.keepMirror == nil {
+		return nil
+	}
+	out := map[string]any{"ready": a.keepMirror.Status()}
+	if a.resolver != nil {
+		out["play"] = a.resolver.KeptPlayStatus()
+	}
+	if a.keepNotes != nil {
+		out["notes"] = a.keepNotes.Status()
+	}
+	if s := a.keepRunner.Store; s != nil && a.debrid != nil {
+		out["adds"] = keepAddStatus{AddStatus: s.AddStatus(), Kinds: a.debrid.KeepAddKinds(), Clustered: a.clustered(), Available: a.debrid.KeepAddsAvailable()}
+	}
+	return out
+}
+
+// keepAddStatus is where Keep adds are on here, whether an account here
+// takes them now (Available: off on a cluster or for every kind, or with no
+// usable account of a kind that is on), and Keep's add measures on this
+// node since it started.
+type keepAddStatus struct {
+	keep.AddStatus
+	Kinds     []string `json:"kinds"`
+	Clustered bool     `json:"clustered"`
+	Available bool     `json:"available"`
+}
+
+// keptService serves the Kept API on the runner's own store, so its writes
+// reach the runner's change hooks. Nil where no store was built.
+func (a *App) keptService() *keep.Service {
+	if a.keepRunner.Store == nil || a.catalog == nil || a.resolver == nil {
+		return nil
+	}
+	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile,
+		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter,
+		Season: a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep}
+	s.Episodes = a.catalog.StoredEpisodeList
+	if a.vault != nil {
+		s.PackEpisodes = match.PackEpisodes(a.vault)
+	}
+	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
+		s.Tracks = ts.TracksMany
+	}
+	if a.debrid != nil {
+		s.Configured = a.debrid.KeepCredentials
+		store := a.keepRunner.Store
+		s.HeldOn = func(ctx context.Context) (map[string][]keep.Place, bool) {
+			on, proven := a.debrid.KeepHeldOn(ctx, store.DatabaseTime)
+			out := make(map[string][]keep.Place, len(on))
+			for hash, places := range on {
+				for _, p := range places {
+					out[hash] = append(out[hash], keep.Place{Account: p.ProviderID, Finished: p.Finished})
+				}
+			}
+			return out, proven
+		}
+	}
+	return s
+}
+
+// keepProfile is the library profile user id (zero: the home profile) would
+// play the catalogued title with.
+func (a *App) keepProfile(ctx context.Context, id int64, key core.RatingKey) (string, error) {
+	t, err := a.catalog.CachedTitle(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	if t == nil || t.Key != key {
+		return "", core.ErrNotFound
+	}
+	var user *core.User
+	if id != 0 && a.users != nil {
+		if user, err = a.users.User(ctx, id); errors.Is(err, core.ErrNotFound) {
+			return "", nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return a.resolver.ProfileForTitle(ctx, core.ClientCaps{}, user, t).Name, nil
 }
 
 func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool, error) {
@@ -57,11 +346,13 @@ func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool,
 
 func (a *App) keepReconcile() *runner.Reconcile {
 	s := a.debrid
-	return &runner.Reconcile{Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{
-		CanResume: func(claim debrid.KeepClaim, item string) bool {
-			return !a.cfg.Read().Debrid.CachedOnly && s.CanResumeKeepSelection(claim, item)
+	return &runner.Reconcile{Credentials: s.KeepCredentials, Observe: s.ObserveKeepAccount, RemovalStarted: s.KeepAdoptionRemovalStarted, Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{
+		ResumeStop: func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
+			return s.KeepResumeStop(claim, item, hash, known, !a.cfg.Read().Debrid.CachedOnly)
 		},
-		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccounts,
+		Download:   func() bool { return !a.cfg.Read().Debrid.CachedOnly },
+		Content:    match.Content(a.vault, s.StoredPrivate),
+		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccount, Last: s.LastKeepReading,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,
 	}.Pass}
 }

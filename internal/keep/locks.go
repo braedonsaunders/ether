@@ -13,10 +13,39 @@ import (
 //
 //	titles -> jobs -> bindings -> holds -> routes -> dispatches -> cluster_leader
 //
+// A download of an NZB locks keep_grabs, then cluster_leader, and the
+// indexer's client then the indexer's budget.
+//
 // and the rows of one table in ascending key order. Several jobs are locked
 // only through lockIDs (ascending ID), and an update of several jobs then
-// changes only the IDs it locked (byIDs). SQLite serializes writers at
-// BEGIN.
+// changes only the IDs it locked (byIDs). A writer that changes several
+// routes locks them first (lockRoutes). SQLite serializes writers at BEGIN.
+//
+// A show is locked before the films and episodes, whatever its ID: an episode
+// kept before its show has the lower one. A show has no binding and no job of
+// its own, so no writer comes to it from a hold or a job (Keep.covers). Whoever
+// has an episode locked and asks what its show wants reads the show without a
+// lock (wanted). keep_members and keep_show_choices are written under their
+// show's lock alone.
+//
+// A complete reading and the confirmation of a loss take the rows of
+// keep_account_reads (lockReadings), then keep_account_freezes, before their
+// holds and routes, and no title, job or binding. keep_copy_turns is written
+// after the routes of its account, by a reading alone.
+//
+// The rows of keep_exclusions are written after cluster_leader, and only by a
+// writer that holds it. BeginDispatch reads them and locks none.
+//
+// A season search (seasons.go) locks titles and then its own rows, the season's
+// before its episodes'; a pick writes its episode's row under the title's lock.
+// The daily walk deletes unused seasons before it takes the leadership, so a
+// writer that needs both takes the leadership last.
+//
+// After all of them comes keep_list, whose rows a transaction locks once,
+// near its end (listFlush). keep_history is never waited for, so an event can
+// be written at any point, and last of all what changed of a title's copies
+// (tellCopies). PruneHistory then locks old candidate reviews, the seasons
+// nobody uses and the leadership alone.
 func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingKey) (int64, error) {
 	var id int64
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(hold_id,0) FROM keep_bindings WHERE keep_id=? AND title_key=?`+store.ForUpdate(store.DialectOf(s.pool)), keepID, title).Scan(&id)
@@ -26,12 +55,52 @@ func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingK
 	return id, err
 }
 
-func (s *Store) lockHolds(ctx context.Context, former, next int64) error {
+func (s *Store) lockHolds(ctx context.Context, ids ...int64) error {
+	if store.DialectOf(s.pool) != store.Postgres || len(ids) == 0 {
+		return nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	_, err := s.db.ExecContext(ctx, `SELECT id FROM keep_holds WHERE id IN (`+store.Placeholders(len(ids))+`) ORDER BY id FOR UPDATE`, args...)
+	return err
+}
+
+// lockRoutes locks the routes a statement or several are about to change, in
+// key order: an UPDATE alone takes them in the order it finds them.
+func (s *Store) lockRoutes(ctx context.Context, where string, args ...any) error {
 	if store.DialectOf(s.pool) != store.Postgres {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `SELECT id FROM keep_holds WHERE id IN (?,?) ORDER BY id FOR UPDATE`, former, next)
+	_, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_routes WHERE `+where+` ORDER BY hold_id,provider_id,account_fp,item_id FOR UPDATE`, args...)
 	return err
+}
+
+// lockHoldRoutes locks the routes of the holds a writer changes, all at once:
+// a rebinding and an unkeep change those of more than one.
+func (s *Store) lockHoldRoutes(ctx context.Context, holds ...int64) error {
+	if len(holds) == 0 {
+		return nil
+	}
+	args := make([]any, len(holds))
+	for i, id := range holds {
+		args[i] = id
+	}
+	return s.lockRoutes(ctx, `hold_id IN (`+store.Placeholders(len(holds))+`)`, args...)
+}
+
+// lockRead locks every route an account's reading may change: those it
+// follows, and all of a hold it records a copy of (trackHold).
+func (s *Store) lockRead(ctx context.Context, account string, tied []Route) error {
+	where, args := `account_fp=? AND next_due>0`, []any{account}
+	for _, r := range tied {
+		args = append(args, r.HoldID)
+	}
+	if len(tied) > 0 {
+		where += ` OR hold_id IN (` + store.Placeholders(len(tied)) + `)`
+	}
+	return s.lockRoutes(ctx, where, args...)
 }
 
 // Serialize creation of the destination key too. A missing destination

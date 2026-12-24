@@ -140,7 +140,7 @@ func (v *library) migrateOne(ctx context.Context, path, id string) error {
 	}
 	if !ok || !v.sameNZB(ctx, k, want) {
 		// Keep the new frame live until the legacy copy has been verified.
-		if k, e = v.put(ctx, PutRequest{NZB: b, Source: "legacy:nzb", Release: core.Release{IndexerID: LegacyAliasIndexer, ID: id}}, false); e != nil {
+		if k, _, e = v.put(ctx, PutRequest{NZB: b, Source: "legacy:nzb", Release: core.Release{IndexerID: LegacyAliasIndexer, ID: id}}, false); e != nil {
 			if errors.Is(e, invalid) {
 				return fmt.Errorf("%w: %v", errUnreadableNZB, e)
 			}

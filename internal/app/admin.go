@@ -73,6 +73,7 @@ func (a *App) buildAdmin() http.Handler {
 		AuditLog:         a.auditLog(),
 		Problems:         a.problemsHandler(),
 		Admins:           a.adminRoles,
+		Kept:             a.keptService(),
 		HasSeasons:       a.hasSeasons,
 		Season:           a.seasonFor,
 		SeasonPrefs:      a.seasonPrefs,
@@ -365,6 +366,7 @@ func (a *App) buildAdmin() http.Handler {
 				return a.prefetch.Stats()
 			},
 			"debrid": a.debridStatus,
+			"keep":   a.keepStatus,
 			"sources": func(context.Context) any {
 				if a.resolver == nil {
 					return nil

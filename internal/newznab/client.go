@@ -103,6 +103,9 @@ type Options struct {
 	keepers     *rejectedKeepers
 	// Events receives non-blocking indexer.* domain events when set.
 	Events *events.Bus
+	// ForgetKeepGrabs deletes Keep's download receipts for releases of one
+	// indexer, in the transaction in which the vault unblocks them.
+	ForgetKeepGrabs func(ctx context.Context, tx *sql.Tx, indexerID string, releaseIDs []string) error
 }
 
 // Backend searches a site that is not a Newznab API, such as a built-in
@@ -183,6 +186,7 @@ type Client struct {
 	// validated and rewritten to the validated IP once per request,
 	// direto ou via proxy do dono (see trustedCtx for the exception).
 	guarded       *http.Client
+	keepGrabs     *http.Client // guarded, a new connection for every request
 	customHTTP    bool
 	nzbTimeout    time.Duration
 	log           *slog.Logger
@@ -266,6 +270,7 @@ type Client struct {
 // counts those still to take the result. Both are guarded by nzbFlightMu.
 type nzbFlight struct {
 	key        string
+	release    core.Release
 	done       chan struct{}
 	body       []byte
 	err        error
@@ -312,8 +317,10 @@ func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
 		c.nzbTimeout = hc.Timeout
 	}
 	c.guarded = (&safefetch.Guard{}).Client(hc)
+	c.keepGrabs = (&safefetch.Guard{}).Client(withoutReuse(hc))
 	if opts.UnguardedTransportForTests != nil {
 		c.guarded.Transport = opts.UnguardedTransportForTests
+		c.keepGrabs.Transport = opts.UnguardedTransportForTests
 	}
 	c.log = opts.Logger
 	if c.log == nil {
@@ -492,6 +499,9 @@ func averageReleaseAge(results []core.Release, now time.Time) time.Duration {
 func (c *Client) emitGrab(ctx context.Context, started time.Time, reserved bool, err error, logWarn bool) {
 	if err != nil && (errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled) {
 		return
+	}
+	if errors.Is(err, errKeepGrabHeld) {
+		return // nothing was sent, which says nothing about the indexer
 	}
 	cooldown := !core.SourceRetryAt(err).IsZero()
 	if cooldown && !reserved {
@@ -811,6 +821,9 @@ func (c *Client) send(client *http.Client, req *http.Request, id config.Identity
 		if !safefetch.SameOrigin(initialURL, next.URL.String()) {
 			redirected = true
 		}
+		if keepGrabFor(next.Context(), kind) != nil && askedAlready(next, via) {
+			return errKeepGrabAskedAgain
+		}
 		c.dropForeignIdentityHeaders(next, origin, id)
 		if inner != nil {
 			return inner(next, via)
@@ -844,9 +857,13 @@ func (c *Client) budgetedDo(hc *http.Client, req *http.Request, kind string) (*h
 	if flight != nil {
 		stageStarted = time.Now()
 	}
-	if keepFlight(ctx) && kind == "hit" {
+	keepGrab := keepGrabFor(ctx, kind)
+	switch {
+	case keepGrab != nil:
+		finish, err = c.departKeepGrab(ctx, keepGrab, req.URL.String(), hc.Timeout)
+	case keepFlight(ctx) && kind == "hit":
 		finish, err = c.keepDispatch(ctx, req.URL.String())
-	} else {
+	default:
 		finish, err = c.reserveRequest(ctx, kind, hc.Timeout)
 		if err == nil && keepFlight(ctx) {
 			if err = c.waitForPacer(ctx, c.paceKey(req.URL.String())); err != nil {
@@ -876,6 +893,9 @@ func (c *Client) budgetedDo(hc *http.Client, req *http.Request, kind string) (*h
 	}
 	if flight != nil {
 		stageStarted = time.Now()
+	}
+	if keepGrab != nil {
+		ctx = withKeepGrabConn(ctx, func() { wrote.Store(true) })
 	}
 	resp, err := hc.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace)))
 	if flight != nil {
@@ -3234,6 +3254,17 @@ func (c *Client) fetchNZBReporting(ctx context.Context, r core.Release) ([]byte,
 		}
 		return body, false, err
 	}
+	if keepFlight(ctx) {
+		ctx = keepGrabContext(ctx)
+		if !c.keepGrabSource(r) {
+			// Before the flight, which other callers may share.
+			body, err := c.keptNZB(ctx, r)
+			if body == nil && err == nil {
+				err = core.ErrForegroundOnly
+			}
+			return body, false, err
+		}
+	}
 	if err := c.activeCooldown(); err != nil {
 		if body, keptErr := c.keptNZB(ctx, r); body != nil || keptErr != nil {
 			if body != nil {
@@ -3341,7 +3372,7 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 	// when their last caller leaves.
 	pluginDocument := strings.HasPrefix(r.GUID, PluginSearchNZBRoutePrefix)
 	if keepFlight(ctx) && !pluginDocument {
-		id = "keep\x00" + id
+		id = keepFlightKey + id
 	}
 	c.nzbFlightMu.Lock()
 	defer c.nzbFlightMu.Unlock()
@@ -3366,7 +3397,7 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 		c.nzbFlights = map[string]*nzbFlight{}
 	}
 	fctx, cancel := context.WithTimeout(withEvictedRefetchNote(context.WithoutCancel(ctx)), nzbFlightTimeout)
-	f := &nzbFlight{key: id, done: make(chan struct{}), background: backgroundFlight(ctx), keep: pluginDocument || isPluginNZB(ctx), waiters: 1, readers: 1, cancel: cancel}
+	f := &nzbFlight{key: id, release: r, done: make(chan struct{}), background: backgroundFlight(ctx), keep: pluginDocument || isPluginNZB(ctx), waiters: 1, readers: 1, cancel: cancel}
 	c.nzbFlights[id] = f
 	flightHold := vault.Hold(c.vault, c.nzbHoldIDs(r)...)
 	go func() {
@@ -3400,7 +3431,11 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 		}
 		// Recheck after taking the shared lock. Another node may have
 		// saved the release while this caller waited.
-		unlock, err := c.lockNZBGrab(fctx, id)
+		var names []string
+		if !keepFlight(fctx) {
+			names = c.nzbNames(r) // for Keep on another node to find
+		}
+		unlock, err := c.lockNZBGrab(fctx, id, names...)
 		if err != nil {
 			f.err = err
 			return
@@ -3434,7 +3469,9 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 			f.cached = f.body != nil
 			if f.body == nil && f.err == nil {
 				f.err = refusal
-				c.rememberNZBRefusal(fctx, r, refusal.RetryAt)
+				if !keepFlight(fctx) {
+					c.rememberNZBRefusal(fctx, r, refusal.RetryAt)
+				}
 			}
 		}
 	}()
@@ -3449,7 +3486,16 @@ func (c *Client) recordedFetchNZB(ctx context.Context, r core.Release) ([]byte, 
 		return nil, false, err
 	}
 	rec := c.startFetchRecord(ctx, r)
-	body, reserved, err := c.fetchNZB(withFetchRecord(ctx, rec), r)
+	ctx = withFetchRecord(ctx, rec)
+	var keepGrab *keepGrabRequest
+	if keepFlight(ctx) {
+		keepGrab = &keepGrabRequest{receipt: core.KeepGrabFrom(ctx), release: r, ids: c.nzbNames(r)}
+		ctx = context.WithValue(ctx, keepGrabRequestKey{}, keepGrab)
+	}
+	body, reserved, err := c.fetchNZB(ctx, r)
+	if err != nil && keepGrab != nil && !keepGrab.departed {
+		err = fmt.Errorf("%w: %w", errKeepGrabHeld, err)
+	}
 	c.finishFetchRecord(rec, err)
 	settle(reserved, err)
 	return body, reserved, err
@@ -3481,6 +3527,9 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	}
 	ctx = withPaceGrab(ctx)
 	if cfg := c.Config(); cfg.UsesBackend() {
+		if keepFlight(ctx) {
+			return nil, false, core.ErrForegroundOnly // configured since the flight began
+		}
 		b, err := c.backend()
 		if err != nil {
 			return nil, false, err
@@ -3552,7 +3601,7 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 			return nil, false, fmt.Errorf("newznab: release %q has no NZB URL or GUID: %w", r.Name, core.ErrReleaseRejected)
 		}
 		id = c.identityFor(config.RequestNZBDownload, c.Config().URL, media)
-		guidParams = url.Values{"t": {"get"}, "id": {r.GUID}}
+		guidParams = nzbByGUID(r.GUID)
 		usedNewznab = c.newznabPath.Load()
 		u, err := c.apiURLForPath(guidParams, id, usedNewznab)
 		if err != nil {
@@ -3576,13 +3625,16 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	// Share the guarded transport and redirect policy with searches. The
 	// flight context still caps the combined time spent on any fallback.
 	hc := *c.guarded
+	if keepFlight(ctx) {
+		hc = *c.keepGrabs
+	}
 	hc.Timeout = c.nzbTimeout
 	gctx := withIdentityRequestType(hctx, RequestTypeNZBGrab)
 	body, sent, err := c.get(gctx, &hc, rawURL, c.maxNZB, id, "grab")
 	if sent {
 		fetchRecordFrom(ctx).sent()
 	}
-	if err != nil && guidParams != nil && c.canFallbackNewznabPath(err, usedNewznab) {
+	if err != nil && guidParams != nil && !keepFlight(ctx) && c.canFallbackNewznabPath(err, usedNewznab) {
 		alt, aerr := c.apiURLForPath(guidParams, id, true)
 		if aerr != nil {
 			return nil, sent, aerr
@@ -4274,6 +4326,10 @@ func (c *Client) keepNZB(ctx context.Context, r core.Release, body []byte) error
 		if errors.Is(err, core.ErrNotMediaFile) {
 			return err
 		}
+		if keepFlight(ctx) {
+			c.log.Warn("could not store indexer release in vault", "outcome", "failed")
+			return err
+		}
 		const nzbStoreFailureCap = 4096
 		until := c.now().Add(5 * time.Minute)
 		c.nzbFlightMu.Lock()
@@ -4310,7 +4366,11 @@ func (c *Client) putNZB(ctx context.Context, r core.Release, body []byte, aliase
 	key, err := c.vault.Put(ctx, req)
 	c.settleFetchRecord(ctx, key, err)
 	if plugin == "" && unplayable(err) {
-		c.keepRejected(ctx, req)
+		if keepFlight(ctx) {
+			c.keepRejectedNow(ctx, req)
+		} else {
+			c.keepRejected(ctx, req)
+		}
 	}
 	return err
 }

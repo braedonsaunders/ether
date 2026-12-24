@@ -2,6 +2,9 @@ package newznab
 
 import (
 	"context"
+	"database/sql"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -43,22 +46,16 @@ func (c *Client) forgetStoreFailures(ids map[string]bool) bool {
 // if it had never been seen (and is refused again, and recorded again, if
 // it is rejected again). Every release of that content is re-allowed: the
 // record is keyed by the upload, not by the listing. The cooldown after a
-// failed store is forgotten for every identity of those records on the
-// indexer they came from, and for releaseID itself. Indexer refusals,
-// request budgets and the download ledger stay. It reports how many
+// failed store and Keep's download receipts are forgotten for every identity
+// of those records on the indexer they came from, and for releaseID itself.
+// Indexer refusals, request budgets and the download ledger stay. It reports how many
 // records it forgot.
 func (m *Manager) ForgetRejected(ctx context.Context, releaseID string) (int, error) {
 	if releaseID == "" {
 		return 0, nil
 	}
-	var forgotten []vault.ForgottenRecord
-	if f, ok := m.opts.Vault.(vault.RejectedForget); ok {
-		var err error
-		if forgotten, err = f.ForgetRejected(ctx, releaseID); err != nil {
-			return 0, err
-		}
-	}
-	for _, c := range m.Clients() {
+	clients := m.Clients()
+	names := func(c *Client, forgotten []vault.ForgottenRecord) map[string]bool {
 		ids := map[string]bool{releaseID: true}
 		for _, r := range forgotten {
 			for _, a := range r.Aliases {
@@ -67,7 +64,28 @@ func (m *Manager) ForgetRejected(ctx context.Context, releaseID string) (int, er
 				}
 			}
 		}
-		c.forgetStoreFailures(ids)
+		return ids
+	}
+	var forgotten []vault.ForgottenRecord
+	if f, ok := m.opts.Vault.(vault.RejectedForget); ok {
+		// The receipts go with the aliases: only these name them all.
+		var err error
+		if forgotten, err = f.ForgetRejected(ctx, releaseID, func(tx *sql.Tx, forgotten []vault.ForgottenRecord) error {
+			if m.opts.ForgetKeepGrabs == nil {
+				return nil
+			}
+			for _, c := range clients {
+				if err := m.opts.ForgetKeepGrabs(ctx, tx, c.indexerID(), slices.Sorted(maps.Keys(names(c, forgotten)))); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return 0, err
+		}
+	}
+	for _, c := range clients {
+		c.forgetStoreFailures(names(c, forgotten))
 	}
 	return len(forgotten), nil
 }

@@ -39,6 +39,10 @@ const (
 	// StreamProblemsChanged says a problem opened, changed or resolved. It
 	// carries no data: the console refetches the list and the summary.
 	StreamProblemsChanged = "problems.changed"
+	// StreamKeptChanged says a title was kept, unkept or changed state. It
+	// carries no data and many changes can be one event: the console
+	// refetches what it shows.
+	StreamKeptChanged = "kept.changed"
 )
 
 // KnownStreamType reports whether typ is a console event type.
@@ -55,7 +59,8 @@ func KnownStreamType(typ string) bool {
 		StreamSessions,
 		StreamFlowsChanged,
 		StreamFlowRun,
-		StreamProblemsChanged:
+		StreamProblemsChanged,
+		StreamKeptChanged:
 		return true
 	}
 	return false

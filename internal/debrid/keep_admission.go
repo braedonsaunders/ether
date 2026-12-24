@@ -1,9 +1,11 @@
 package debrid
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lane"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -18,8 +21,7 @@ import (
 //
 // AcquireForKeep is the one way a Keep add reaches a provider account: a
 // title kept at keep time (keep-new) and a kept item put back after it was
-// lost (restore). Nothing calls it yet, and every provider class is
-// switched off, so it adds nothing.
+// lost (restore). Only the provider kinds ActivateKeep switches on add.
 //
 // The rules it holds:
 //   - A Keep refusal is Keep's alone. It never pauses Play's adds on the
@@ -70,13 +72,29 @@ var (
 	errKeepClosed = fmt.Errorf("debrid: the service is closing: %w", core.ErrNotAvailable)
 )
 
+// KeepContent is what a caller's records say of a release's content.
+type KeepContent struct {
+	Private bool // it is on a private tracker
+	Dead    bool // it does not play: nothing downloads it
+}
+
 // KeepAdd is one Keep add request.
 type KeepAdd struct {
 	Purpose string
 	Release core.Release
+	// Title is the title the add is for: the file choice of its binding
+	// (KeepChoose) needs it. Nil chooses by the release's target alone.
+	Title *core.Title
 	// Download allows an uncached add (the server's uncached setting,
 	// decided by the caller).
 	Download bool
+	// AllowDownload is Download's setting as it is now, read from memory at
+	// every last check. Nil leaves it as Download says.
+	AllowDownload func() bool
+	// Content reads what the caller's records say of the release's content.
+	// It runs before the add is built and at every last check. Nil: nothing
+	// is recorded.
+	Content func(context.Context) (KeepContent, error)
 	// Hinted is a release a cache-hint source listed as cached here.
 	Hinted bool
 	// Backup is a second copy of a title already held on another account.
@@ -112,8 +130,8 @@ func keepClass(kind string) string {
 	return kind
 }
 
-// keepSwitch holds which Keep classes may add. All are off; turning one
-// on is its own change.
+// keepSwitch holds which Keep classes may add. All are off until
+// ActivateKeep switches them as keepActivation says.
 type keepSwitch struct {
 	mu     sync.RWMutex
 	on     map[string]bool
@@ -137,11 +155,59 @@ func (k *keepSwitch) set(on bool, classes ...string) {
 	}
 }
 
+// keepActivation is the one statement of where Keep adds are on: the
+// provider kinds whose Keep adds are switched on, on a standalone server.
+// A clustered server switches every kind off until every node that can
+// delete is known to protect Keep's items. Enabling another kind is one
+// row here; every kind here needs measured numbers (keepPaceFor).
+var keepActivation = map[string]bool{
+	config.DebridRealDebrid: true,
+	config.DebridTorBox:     true,
+}
+
+// ActivateKeep switches Keep adds per provider kind as keepActivation says
+// for this server's topology: on for the kinds listed there on a
+// standalone server, off for every other kind, and off for every kind on
+// a cluster. The topology is fixed for the life of the process, so it is
+// called once, when the Service is built; account edits need no call (the
+// switch is per kind, not per account).
+func (s *Service) ActivateKeep(clustered bool) {
+	for _, kind := range config.DebridKinds {
+		// Only measured kinds have rows (TestKeepActivation), so this
+		// never fails; switching an unmeasured kind off is a no-op.
+		_ = s.SetKeepAdds(keepActivation[kind] && !clustered, kind)
+	}
+}
+
+// KeepAddsAvailable reports whether a Keep add can reach any account here
+// now: an account the service uses (active: enabled, built and allowed,
+// the accounts a send looks up) whose provider kind is switched on.
+func (s *Service) KeepAddsAvailable() bool {
+	for _, e := range s.active() {
+		if s.keepAdds.enabled(keepClass(e.config().Kind)) {
+			return true
+		}
+	}
+	return false
+}
+
+// KeepAddKinds lists the provider kinds whose Keep adds are on, in
+// config.DebridKinds order.
+func (s *Service) KeepAddKinds() []string {
+	out := []string{}
+	for _, kind := range config.DebridKinds {
+		if s.keepAdds.enabled(kind) {
+			out = append(out, kind)
+		}
+	}
+	return out
+}
+
 // SetKeepAdds switches Keep adds on or off for provider kinds. All
 // plugins are one class: "plugin" and any plugin's own kind
-// ("plugin:<name>") switch it alike. Nothing calls it yet: every kind
-// stays off until the step that turns Keep on. A kind without measured
-// numbers for Keep (keepPaceFor) cannot be switched on.
+// ("plugin:<name>") switch it alike. Production switches kinds through
+// ActivateKeep only. A kind without measured numbers for Keep
+// (keepPaceFor) cannot be switched on.
 func (s *Service) SetKeepAdds(on bool, kinds ...string) error {
 	classes := make([]string, len(kinds))
 	for i, kind := range kinds {
@@ -184,22 +250,29 @@ type keepTicket struct {
 	pacer                          *accountPacer // the account's pacer (e.api)
 	cachedOnly                     bool
 	closing                        func() bool // the Service is closing: checked after each callback
+	private                        bool        // built for private content: a bare hash, cached only
+	allow                          func() bool // the permission now; nil: it was decided once
+	content                        func(context.Context) (KeepContent, error)
+	removes                        func() bool // an uncached item of a cached-only add is removed again, now
 
 	// The mutation boundary (keep_receipt.go), under mu.
 	authorize       func(context.Context, KeepDispatch) error
 	authorizeSelect func(context.Context, KeepSelection) error
-	slot            int          // the one add: free, held or spent (keepSlot*)
-	selects         int          // selection requests on the created item
-	resumeItem      string       // exact item proved by ResumeKeepSelection, with the add slot spent
-	selectionCheck  func() error // live policy for a resumed selection
-	denied          error        // why the boundary refused a mutation (the first cause)
+	slot            int         // the one add: free, held or spent (keepSlot*)
+	selects         int         // selection requests on the created item
+	resumeItem      string      // exact item proved by ResumeKeepSelection, with the add slot spent
+	known           KeepContent // what content said last
+	denied          error       // why the boundary refused a mutation (the first cause)
 
 	// The receipt (keep_receipt.go), under mu.
-	sent   bool            // an add request left, in whatever lane
-	adds   []*claimAttempt // the claim attempts of the add requests that left, in order
-	mark   int             // adds before the attempt under way
-	noItem bool            // the provider answered the add and made nothing
-	result keepResult      // the last acquisition attempt's result
+	sent                       bool            // an add request left, in whatever lane
+	adds                       []*claimAttempt // the claim attempts of the add requests that left, in order
+	mark                       int             // adds before the attempt under way
+	noItem                     bool            // the provider answered the add and made nothing
+	result                     keepResult      // the last acquisition attempt's result
+	stoppedItem, selectionStop string          // before a selection succeeded
+	stopUntil                  time.Time       // when that refusal ends (KeepStopUntil)
+	blockedUntil               time.Time       // when the remembered block of the chosen file ends
 }
 
 // errKeepPlayWaiting is a Keep add held back at its last check because a
@@ -207,7 +280,8 @@ type keepTicket struct {
 var errKeepPlayWaiting = fmt.Errorf("debrid: a Play waits on the account: %w", core.ErrWaitingForSlot)
 
 // keepLastCheck is the last check before a Keep add request leaves, run
-// after Authorize and the sent claim write: finalCheck, memory only.
+// after Authorize and the sent claim write: what the records say of the
+// content now, then finalCheck, memory only.
 // It does not run the job's re-check again.
 func keepLastCheck(ctx context.Context) error {
 	t := keepTicketOf(ctx)
@@ -216,6 +290,9 @@ func keepLastCheck(ctx context.Context) error {
 	}
 	if t.beforeSend != nil {
 		t.beforeSend()
+	}
+	if err := t.readContent(ctx); err != nil {
+		return err
 	}
 	return t.finalCheck(ctx)
 }
@@ -259,6 +336,15 @@ func keepNoteAnswer(ctx context.Context, err error) {
 // ctx: recorded where it was answered, or a refusal as it stands.
 func keepRefusedHere(ctx context.Context, err error) bool {
 	return err != nil && keepSent(ctx) && (keepRefusal(ctx) != nil || keepRefused(err))
+}
+
+// keepTellsPlayNothing reports err as an outcome of the admitted Keep add
+// in ctx that says nothing true for a Play of the torrent: a refusal, which
+// Keep remembers on its own, or an item that ended or was taken off the
+// account as private before the provider showed whether it has the torrent
+// cached.
+func keepTellsPlayNothing(ctx context.Context, err error) bool {
+	return keepRefusedHere(ctx, err) || keepSent(ctx) && (errors.Is(err, errItemEnded) || errors.Is(err, errKeepPrivateSelect))
 }
 
 // keepRefusal reports the provider's refusal of the admitted Keep add in
@@ -407,13 +493,29 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		return rcpt, core.ErrWaitingForSlot
 	}
 	now := s.now()
+	// A pause the provider asked for, or a login it refused, stops the look
+	// at a known item too.
+	if err := e.blocked(now); err != nil {
+		return rcpt, err
+	}
 	if err := s.keepRefusalWait(ctx, e, hash, now); err != nil {
 		return rcpt, err
 	}
 	if err := ctx.Err(); err != nil {
 		return rcpt, err // nothing reserved for an add that cannot run
 	}
-	base, download := keepPayload(rel, hash, req.Download)
+	var known KeepContent
+	if req.Content != nil {
+		var err error
+		if known, err = req.Content(ctx); err != nil {
+			return rcpt, err
+		}
+	}
+	rel.Private = rel.Private || known.Private
+	base, download, err := keepPayload(rel, hash, req.Download)
+	if err != nil {
+		return rcpt, err
+	}
 	pace, _ := keepPaceFor(kind, req.Hinted)
 	if s.closing() {
 		return rcpt, errKeepClosed
@@ -425,7 +527,8 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	t := newKeepTicket(providerID, rcpt.CredentialFP, hash, e.api, !download)
 	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = class, req.Purpose, &s.keepAdds, req.Recheck, e.playWaiting, s.keepBeforeSend
 	t.authorize, t.authorizeSelect = req.Authorize, req.AuthorizeSelect
-	t.closing = s.closing
+	t.closing = s.keepEntryClosing(providerID, e)
+	t.private, t.allow, t.content, t.known = base.Private, req.AllowDownload, req.Content, known
 	parent := ctx
 	// Once admitted, the ticket decides the lane: the add is Keep work for
 	// the life of the ticket, whatever the caller's context does later (a
@@ -435,7 +538,8 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if pace.spaced {
 		ctx = context.WithValue(ctx, keepOwnPaceKey{}, true)
 	}
-	choose := func(files []File) (File, error) { return chooseKeepReleaseFile(files, rel) }
+	choose := func(files []File) (File, error) { return KeepChoose(files, rel, req.Title) }
+	memory := e.keepKnown()
 	p, err := s.acquireOn(hintedAdd(ctx, req.Hinted), e, base, choose, download, false)
 	t.mu.Lock()
 	vetoed, granted, refused, denied := t.vetoed, t.granted, t.refused, t.denied
@@ -444,6 +548,10 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		err = refused // as the provider answered
 	}
 	rcpt = t.receipt(rcpt, p, err, parent.Err() != nil)
+	memory.answered(rcpt, s.now())
+	if KeepHeld(err) {
+		memory.missed(hash)
+	}
 	// Settlement does not depend on the caller still waiting.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(parent), keepSettleTimeout)
 	defer cancel()
@@ -456,6 +564,14 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		return rcpt, errors.Join(fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed), rerr)
 	}
 	err = errors.Join(err, rerr)
+	if rcpt.Outcome == KeepRejected && errors.Is(err, ErrAuth) {
+		// The add itself, not a later request of it. As long as such an answer
+		// to Play pauses the account; Play does not see this one
+		// (keepCountsForPlay).
+		e.mu.Lock()
+		e.keepLogin = s.now().Add(authBackoff)
+		e.mu.Unlock()
+	}
 	// Only an add that was sent can reset Keep's ladder; a refusal is
 	// recorded even when nothing was sent (a remembered answer).
 	if granted || err != nil && refused != nil {
@@ -476,6 +592,16 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	return rcpt, err
 }
 
+// keepEntryClosing is a Keep mutation's closing check on the account entry
+// e it was admitted on as providerID: the Service is closing, or providerID
+// no longer names e (disabled, removed or given other credentials, as an
+// UpdateConfig rebuilds it). Read again at the last check, after the
+// mutation's database work, so an account changed while that waited sends
+// nothing. The add and the selection resume use it alike.
+func (s *Service) keepEntryClosing(providerID string, e *entry) func() bool {
+	return func() bool { return s.closing() || s.entryByID(providerID) != e }
+}
+
 // keepSettleTimeout bounds a Keep add's settlement writes.
 const keepSettleTimeout = 5 * time.Second
 
@@ -483,15 +609,77 @@ const keepSettleTimeout = 5 * time.Second
 // so by the release or by any source this process saw it from) is sent
 // unattended only as a bare info hash and only where it is already cached:
 // no tracker data is copied and nothing is downloaded.
-func keepPayload(rel core.Release, hash string, download bool) (Payload, bool) {
-	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, InfoHash: hash, Magnet: rel.TorrentMagnet(), torrentData: rel.TorrentData(), Private: rel.Private || core.PrivateHashSeen(hash), Target: rel.Target, Release: rel.Name}
+//
+// What it sends is only what it verified to be the content Keep
+// authorized. A magnet is never sent as given: Keep sends one it builds
+// from the verified hash (the only topic) and the given magnet's name and
+// trackers. A magnet that reads strictly must name hash in a v1 topic and
+// no other content in any (xt or numbered xt.N, any key case, duplicates
+// included); one that does not read strictly gives nothing but the hash.
+// A torrent file is sent as the bytes whose info dictionary was checked
+// to be hash, and only when it is one canonical bencoded dictionary
+// (keepCanonicalTorrent); any other file gives nothing but the hash. A
+// private release never sends its file. A release whose source is other content (one hash and
+// another magnet from an indexer) or cannot be read is refused for Keep,
+// before anything is reserved, authorized or sent.
+func keepPayload(rel core.Release, hash string, download bool) (Payload, bool, error) {
+	base := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, InfoHash: hash, Private: rel.Private || core.PrivateHashSeen(hash), Target: rel.Target, Release: rel.Name}
+	magnet, data := rel.TorrentMagnet(), bytes.Clone(rel.TorrentData())
 	if base.Private {
-		base.Magnet, base.torrentData, download = "", nil, false
+		magnet, data, download = "", nil, false
 	}
-	if base.Magnet == "" {
-		base.Magnet = bareMagnet(hash)
+	var ok bool
+	if base.Magnet, ok = keepMagnet(magnet, hash); ok && len(data) > 0 && !keepCanonicalTorrent(data) {
+		// Not one canonical dictionary (a second info value, data after
+		// the end): a reader may see other content. Only the hash is sent.
+		base.Magnet, data = bareMagnet(hash), nil
 	}
-	return base, download
+	if ok && len(data) > 0 {
+		meta, err := newznab.ParseTorrent(data)
+		ok = err == nil && meta.InfoHash == hash
+		base.torrentData = data
+	}
+	if !ok {
+		return Payload{}, false, fmt.Errorf("debrid: the release's torrent is not its info hash: %w", errors.Join(ErrKeepInvalid, core.ErrReleaseRejected))
+	}
+	return base, download, nil
+}
+
+// keepMagnet is the magnet Keep sends for magnet and the authorized v1
+// info hash hash, or false when magnet is other content or no magnet.
+func keepMagnet(magnet, hash string) (string, bool) {
+	if magnet == "" {
+		return bareMagnet(hash), true
+	}
+	if !newznab.IsMagnetLink(magnet) {
+		return "", false
+	}
+	query := strings.TrimPrefix(magnet[strings.IndexByte(magnet, ':')+1:], "?")
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return bareMagnet(hash), true // not read strictly: nothing in it is trusted
+	}
+	named := false
+	for key, topics := range values {
+		// Exact topics: xt, and the numbered xt.1, xt.2 of a multi-topic link.
+		if k := strings.ToLower(key); k != "xt" && !strings.HasPrefix(k, "xt.") {
+			continue
+		}
+		for _, xt := range topics {
+			v, isV1 := strings.CutPrefix(strings.ToLower(xt), "urn:btih:")
+			if !isV1 {
+				continue
+			}
+			if newznab.NormalizeInfoHash(v) != hash {
+				return "", false
+			}
+			named = true
+		}
+	}
+	if !named {
+		return "", false
+	}
+	return newznab.MagnetFor(hash, values.Get("dn"), values["tr"]), true
 }
 
 // keepBackupAllowed is the backup-copy rule (owner T91): only with the
