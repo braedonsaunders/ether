@@ -81,7 +81,9 @@ an audio transcode can't push an otherwise wanted release below it.
 **Upgrade until** (cutoff quality and cutoff score) and the minimum upgrade
 increment are about replacing a file you already keep. A stream has no
 file to upgrade, so playing ignores them. They count for titles you keep, and
-imports carry them (`upgrade` in the profile):
+imports carry them (`upgrade` in the profile, **Better copies for kept titles**
+in its editor; a sync of an imported profile sets them again, but one that
+replaces nothing stays as it is):
 
 | Setting | When it is absent |
 |---|---|

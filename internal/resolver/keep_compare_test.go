@@ -572,8 +572,24 @@ func TestImportUpgradeSettings(t *testing.T) {
 			if warned := strings.Contains(strings.Join(report.Warnings, ""), "Upgrades stop at "); warned != tc.warns {
 				t.Errorf("the sync says %q", report.Warnings)
 			}
-			// A guide that says nothing of it any more takes it away.
+			// Off stays off, and the rest with it; without that the guide has its way.
 			f.cfg.Quality.Profiles[i].Upgrade = upgradeSettings()
+			if _, err = f.syncer.Sync(t.Context()); err != nil || !sameUpgrade(f.cfg.Quality.Profiles[i].Upgrade, upgradeSettings()) {
+				t.Fatalf("switched off, after a sync %s, %v", asJSON(f.cfg.Quality.Profiles[i].Upgrade), err)
+			}
+			on := func(allowed *bool) *core.ProfileUpgrade {
+				u := upgradeSettings()
+				u.Allowed = allowed
+				return u
+			}
+			for _, allowed := range []*bool{nil, new(true)} {
+				f.cfg.Quality.Profiles[i].Upgrade = on(allowed)
+				if _, err = f.syncer.Sync(t.Context()); err != nil || !sameUpgrade(f.cfg.Quality.Profiles[i].Upgrade, tc.want) {
+					t.Fatalf("edited but on, after a sync %s, want %s, %v", asJSON(f.cfg.Quality.Profiles[i].Upgrade), asJSON(tc.want), err)
+				}
+			}
+			// A guide that says nothing of it any more takes it away.
+			f.cfg.Quality.Profiles[i].Upgrade = on(nil)
 			f.gh.mu.Lock()
 			f.gh.files[tc.app+"/quality-profiles/p.json"] = strings.Replace(raw, tc.fields, "", 1)
 			f.gh.mu.Unlock()
