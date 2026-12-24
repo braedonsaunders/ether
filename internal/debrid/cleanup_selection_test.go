@@ -2,6 +2,9 @@ package debrid
 
 import (
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,5 +37,58 @@ func TestCleanupCopyWithFewerFiles(t *testing.T) {
 				t.Errorf("the copy with all three files: %+v %v, removed %v", res, err, r.removed)
 			}
 		})
+	}
+}
+
+// What stored records say a pinned release is.
+func TestReleaseTorrents(t *testing.T) {
+	r := newCleanupRig(t, store.OpenTest(t), config.DebridTorBox, 69020)
+	hash := func(i int) string { return fmt.Sprintf("%040x", 0xabc0+i) }
+	played := func(key, hash string) {
+		r.exec(`INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES(?,?,1)`, key, string(Payload{Key: key, InfoHash: hash, Size: 1, Provider: "gone", Kind: r.kind, TorrentID: "1"}.Encode()))
+	}
+	known := func(id, key string) {
+		r.exec(`INSERT INTO vault_aliases(indexer_id,release_id,key) VALUES('source',?,?)`, id, key)
+	}
+	hexID := strings.Repeat("a9", 20)
+	played(hexID+"|s1e1", hash(1))
+	played(hexID[:39]+"a", hash(9)) // the next key
+	played("a name|s1e1", hash(2))
+	known("a name", "bt:"+hash(3))
+	known("stored only", "bt:"+hash(4))
+	known("news", "0a1b")
+	got, err := r.ReleaseTorrents(t.Context(), []string{hexID, "a name", "stored only", "news", "nobody", "", "vault-bt:" + hash(5), "vault-record:0a1b"})
+	want := map[string][]string{hexID: {hash(1)}, "a name": {hash(3), hash(2)}, "stored only": {hash(4)}, "news": {}, "vault-bt:" + hash(5): {hash(5)}, "vault-record:0a1b": {}}
+	if err != nil || !maps.EqualFunc(got, want, slices.Equal) {
+		t.Fatalf("%v %v, want %v", got, err, want)
+	}
+	// The other way round: the vault's names, and descriptors as new as asked for.
+	r.exec(`UPDATE debrid_payloads SET updated_at=100 WHERE release_key='a name|s1e1'`)
+	for since, want := range map[int64][]string{1: {"a name", "a name|s1e1", hexID + "|s1e1"}, 100: {"a name", "a name|s1e1"}, 101: {"a name"}} {
+		var got []string
+		if err := r.TorrentReleases(t.Context(), []string{hash(1), hash(2), hash(3)}, time.Unix(since, 0), func(name, of string) {
+			if of == hash(1) || of == hash(2) || of == hash(3) {
+				got = append(got, name)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Sort(got); !slices.Equal(got, want) {
+			t.Errorf("since %d: %q, want %q", since, got, want)
+		}
+	}
+	r.exec(`UPDATE debrid_payloads SET payload='{' WHERE release_key='a name|s1e1'`)
+	broken := map[string]string{}
+	if err := r.TorrentReleases(t.Context(), []string{hash(8)}, time.Unix(100, 0), func(name, of string) { broken[name] = of }); err != nil || !maps.Equal(broken, map[string]string{"a name|s1e1": hash(8)}) {
+		t.Errorf("a descriptor that cannot be read is any: %v %v", broken, err)
+	}
+	if _, err := r.ReleaseTorrents(t.Context(), []string{"a name"}); err == nil {
+		t.Error("a descriptor that cannot be read is passed over")
+	}
+	if got, err := r.ReleaseTorrents(t.Context(), []string{"stored only"}); err != nil || len(got) != 1 {
+		t.Errorf("another release's descriptor counts: %v %v", got, err)
+	}
+	if got, err := r.ReleaseTorrents(t.Context(), []string{""}); err != nil || len(got) != 0 {
+		t.Errorf("nothing asked: %v %v", got, err)
 	}
 }

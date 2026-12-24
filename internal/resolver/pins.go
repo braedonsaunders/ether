@@ -376,6 +376,77 @@ func scanPin(row interface{ Scan(...any) error }) (Pin, error) {
 	return p, nil
 }
 
+// StoredChoices reads from the database, not from memory, the releases that
+// pins name (strict and preferred), and those viewers' remembered versions
+// name. One that cannot be read is an error: nobody can tell what it names.
+// told, when not nil, is asked with the ID of each first, and a release it
+// knows is not read: 5,000 pins and 50,000 versions are quick to go through by
+// their IDs, and take most of a second to read.
+func (s *Service) StoredChoices(ctx context.Context, told func(releaseID string, pinned bool) bool, each func(rel core.Release, pinned bool)) error {
+	read := func(query string, scan func(*sql.Rows) error, args ...any) error {
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if err := scan(rows); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	}
+	for _, from := range []struct {
+		pinned    bool
+		ids, rows string
+		scan      func(*sql.Rows) (core.Release, error)
+	}{
+		{true, `SELECT DISTINCT release_id FROM resolver_pins`, `SELECT ` + pinColumns + ` FROM resolver_pins WHERE 1=1`, func(rows *sql.Rows) (core.Release, error) {
+			p, err := scanPin(rows)
+			return p.Release, err
+		}},
+		{false, `SELECT DISTINCT release_id FROM resolver_viewer_choices WHERE release_id<>''`, `SELECT ` + viewerChoiceColumns + ` FROM resolver_viewer_choices WHERE release_json<>''`, func(rows *sql.Rows) (core.Release, error) {
+			vc, err := scanViewerChoice(rows)
+			return vc.Release, err
+		}},
+	} {
+		one := func(rows *sql.Rows) error {
+			rel, err := from.scan(rows)
+			if err == nil {
+				each(rel, from.pinned)
+			}
+			return err
+		}
+		if told == nil {
+			if err := read(from.rows, one); err != nil {
+				return err
+			}
+			continue
+		}
+		var untold []string
+		if err := read(from.ids, func(rows *sql.Rows) error {
+			var id string
+			err := rows.Scan(&id)
+			if err == nil && !told(id, from.pinned) {
+				untold = append(untold, id)
+			}
+			return err
+		}); err != nil {
+			return err
+		}
+		for part := range store.Chunks(untold, 500) { // no index has the ID
+			var in []any
+			for _, id := range part {
+				in = append(in, id)
+			}
+			if err := read(from.rows+` AND release_id IN (`+store.Placeholders(len(in))+`)`, one, in...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // ReloadStoredChoices re-reads pins and viewer choices from the
 // database after an out-of-band rewrite (the 0.4 arr-file to
 // local-file release migration).

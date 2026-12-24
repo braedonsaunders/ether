@@ -1,6 +1,7 @@
 package segcache
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -796,21 +797,29 @@ func sharedPinUpsert(expiry string) string {
 func (s *sharedCache) pins() map[string][]string {
 	ctx, cancel := s.context()
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT release_id,reason FROM segcache_pins WHERE expires=0 OR expires>`+s.nowSQL()+` ORDER BY reason`)
+	out, err := s.pinsWhole(ctx)
+	s.logRows("pins", err)
+	return out
+}
+
+// pinsWhole returns what it could read also with an error.
+func (s *sharedCache) pinsWhole(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT release_id,reason FROM segcache_pins WHERE release_id<>'' AND (expires=0 OR expires>`+s.nowSQL()+`) ORDER BY reason`)
 	if err != nil {
-		s.log(err)
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	out := map[string][]string{}
+	var unread error
 	for rows.Next() {
 		var id, reason string
-		if rows.Scan(&id, &reason) == nil {
-			out[id] = append(out[id], reason)
+		if err := rows.Scan(&id, &reason); err != nil {
+			unread = err
+			continue
 		}
+		out[id] = append(out[id], reason)
 	}
-	s.logRows("pins", rows.Err())
-	return out
+	return out, cmp.Or(rows.Err(), unread)
 }
 func (s *sharedCache) usage() (int64, int64) {
 	ctx, cancel := s.context()

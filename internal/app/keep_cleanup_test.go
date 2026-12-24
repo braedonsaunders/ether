@@ -1,21 +1,24 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/segcache"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -63,7 +66,8 @@ func (f *cleanedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // On a whole server, with Keep off, an account clean-up lets nothing go that Keep has a
-// use for, by the records as Keep writes them. What only mentions a torrent keeps nothing.
+// use for, by the records as Keep writes them, or that is pinned or chosen. What only
+// mentions a torrent keeps nothing.
 func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 	box := &cleanedAccount{}
 	a := setupTestAppConfigured(t, false, Options{debridProviderOptions: debrid.ProviderOptions{HTTPClient: &http.Client{Transport: box}}}, func(c *config.Config) {
@@ -176,6 +180,49 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 			exec(`INSERT INTO keep_candidates(keep_id,title_key,keep_revision,binding_revision,profile,checked_at,candidates,choices) VALUES(?,?,1,1,'HD',1,?,?)`, title(), episode(keeps), `[{"hash":"`+hash+`"}]`, "["+pick(hash, nil)+"]")
 		}},
 	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	torrent := func(hash string) core.Release {
+		return core.Release{ID: "r-" + hash, Name: "release", Protocol: core.ProtocolTorrent, InfoHash: hash}
+	}
+	for _, tc := range []struct {
+		name string
+		want debrid.CleanupReason
+		set  func(hash string)
+	}{
+		{"a strict pin", debrid.CleanupPinned, func(hash string) {
+			_, err := a.resolver.Pin(ctx, core.MovieKey(1), "", torrent(hash), "")
+			must(err)
+		}},
+		{"a preferred pin", debrid.CleanupPinned, func(hash string) {
+			_, err := a.resolver.PinWithFallback(ctx, core.MovieKey(2), "", torrent(hash), "", true)
+			must(err)
+		}},
+		{"a pin of the disk cache", debrid.CleanupPinned, func(hash string) {
+			payload := debrid.Payload{Key: hash, InfoHash: hash, Size: 1, Provider: "gone", Kind: "torbox", TorrentID: "1"}.Encode()
+			exec(`INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES('cached|s1e1',?,?)`, string(payload), time.Now().Unix())
+			must(a.cache.Pin("cached", "owner"))
+		}},
+		{"a pin of the disk cache not played for weeks", debrid.CleanupPinned, func(hash string) {
+			exec(`INSERT INTO vault_aliases(indexer_id,release_id,key) VALUES('source','long ago',?)`, "bt:"+hash)
+			must(a.cache.Pin("long ago", "owner"))
+		}},
+		{"a version a viewer remembers", debrid.CleanupChosen, func(hash string) {
+			raw, err := json.Marshal(torrent(hash))
+			must(err)
+			exec(`INSERT INTO resolver_viewer_choices(user_id,rating_key,release_id,release_json,chosen_at) VALUES(1,1,'r',?,1)`, string(raw))
+		}},
+	} {
+		cases = append(cases, struct {
+			name string
+			want debrid.CleanupReason
+			set  func(hash, item string)
+		}{tc.name, tc.want, func(hash, _ string) { tc.set(hash) }})
+	}
 	for i, tc := range cases {
 		hash := fmt.Sprintf("%040x", 0xb00+i)
 		box.hashes = append(box.hashes, hash)
@@ -183,7 +230,6 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 	}
 
 	src := a.cleanupSources()
-	src.Choices = func(context.Context, []string) (_, _ []core.Release, _ error) { return }
 	p, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
 	if err != nil || len(uses) != len(cases) {
 		t.Fatalf("%d rows, %v", len(uses), err)
@@ -219,6 +265,52 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 	if res, err := late(func(hash string) { job("waiting", "retry", pick(hash, nil)) }); err != nil || !slices.Contains(res.Reasons, debrid.CleanupWanted) {
 		t.Errorf("picked since: %+v %v", res, err)
 	}
+	for name, set := range map[string]func(hash string){
+		"pinned": func(hash string) {
+			_, err := a.resolver.Pin(ctx, core.MovieKey(8), "", torrent(hash), "")
+			must(err)
+		},
+		"pinned in the disk cache, and stored": func(hash string) {
+			exec(`INSERT INTO vault_aliases(indexer_id,release_id,key) VALUES('source','new',?)`, "bt:"+hash)
+			must(a.cache.Pin("new", "owner"))
+		},
+		"a pinned release that is stored as this one too": func(hash string) {
+			payload := debrid.Payload{Key: hash, InfoHash: hash, Size: 1, Provider: "gone", Kind: "torbox", TorrentID: "1"}.Encode()
+			exec(`INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES('long ago|s1e2',?,?)`, string(payload), time.Now().Unix())
+		},
+	} {
+		if res, err := late(set); err != nil || !slices.Contains(res.Reasons, debrid.CleanupPinned) {
+			t.Errorf("%s since: %+v %v", name, res, err)
+		}
+	}
+	// A pin that was read already counts for an item that is on the account only since.
+	later := fmt.Sprintf("%040x", 0xc00+len(box.hashes))
+	_, err = a.resolver.Pin(ctx, core.MovieKey(9), "", torrent(later), "")
+	must(err)
+	for range 2 {
+		_, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
+		at := slices.IndexFunc(o.Rows, func(r debrid.ObservedItem) bool { return r.Hash == later })
+		if err != nil || at >= 0 && !slices.Contains(uses[at].Reasons, debrid.CleanupPinned) || (at >= 0) != slices.Contains(box.hashes, later) {
+			t.Errorf("pinned before it was there: row %d, %v", at, err)
+		}
+		if at < 0 {
+			box.hashes = append(box.hashes, later)
+		}
+	}
+	// A remembered version that names no torrent stops nothing, and does once it is pinned.
+	vague, err := json.Marshal(core.Release{ID: "vague", Name: "release", Protocol: core.ProtocolTorrent})
+	must(err)
+	exec(`INSERT INTO resolver_viewer_choices(user_id,rating_key,release_id,release_json,chosen_at) VALUES(1,10,'vague',?,1)`, string(vague))
+	for range 2 {
+		if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); err != nil {
+			t.Errorf("a remembered version without a torrent: %v", err)
+		}
+	}
+	exec(`INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(10,'vague',?,1)`, string(vague))
+	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); !errors.Is(err, debrid.ErrCleanupUnknownPin) {
+		t.Errorf("pinned since, without a torrent: %v", err)
+	}
+	exec(`DELETE FROM resolver_pins WHERE release_id='vague'`)
 	// While an import looks for its titles' copies any item can be one.
 	n := len(box.gone)
 	res, err := late(func(string) {
@@ -242,6 +334,42 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 	}
 	exec(`UPDATE keep_imports SET tries=0`)
 
+	// A pin that names no torrent could be of any item, unless it is of Usenet or of a
+	// file of this server. One that cannot be read says nothing.
+	refused := func(want error) {
+		t.Helper()
+		if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", a.cleanupSources()); err == nil || want != nil && !errors.Is(err, want) {
+			t.Errorf("%v, want %v", err, want)
+		}
+	}
+	exec(`INSERT INTO vault_aliases(indexer_id,release_id,key) VALUES('news','from usenet','0a1b')`)
+	must(a.cache.Pin("from usenet", "owner"))
+	_, err = a.resolver.Pin(ctx, core.MovieKey(3), "", core.Release{ID: "local", GUID: "local-file:1", Protocol: "direct", Size: 5, Name: "a.mkv"}, "")
+	must(err)
+	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); err != nil {
+		t.Errorf("pins of no account: %v", err)
+	}
+	must(a.cache.Pin("nobody knows", "owner"))
+	refused(debrid.ErrCleanupUnknownPin)
+	must(a.cache.Unpin("nobody knows", "owner"))
+	exec(`UPDATE debrid_payloads SET payload='{' WHERE release_key='cached|s1e1'`)
+	refused(nil)
+	exec(`DELETE FROM debrid_payloads WHERE release_key='cached|s1e1'`)
+	must(a.cache.Unpin("cached", "owner"))
+	opened := a.cache
+	dir := t.TempDir()
+	must(os.WriteFile(filepath.Join(dir, "pins.json"), []byte(`{"version":1,"pins":{"a":[`), 0o600))
+	damaged, err := segcache.Open(dir, 0, a.log)
+	must(err)
+	defer damaged.Close()
+	a.cache = damaged
+	refused(debrid.ErrCleanupPins)
+	a.cache = opened
+	a.cacheStartupIssue = &cacheStartupIssue{dir: "elsewhere", reason: io.EOF}
+	refused(debrid.ErrCleanupPins)
+	a.cacheStartupIssue = nil
+	exec(`UPDATE resolver_pins SET release_json='{' WHERE fallback=1`)
+	refused(nil)
 }
 
 // Before the tables are there nobody can tell what they would say.

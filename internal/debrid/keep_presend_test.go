@@ -169,6 +169,7 @@ var keepPreSendSentinels = []struct {
 	{"ErrCleanupImport", ErrCleanupImport, KeepPreSendAbort},
 	{"ErrCleanupNoKeep", ErrCleanupNoKeep, KeepPreSendAbort},
 	{"ErrCleanupNotReady", ErrCleanupNotReady, KeepPreSendAbort},
+	{"ErrCleanupPins", ErrCleanupPins, KeepPreSendAbort},
 	{"ErrCleanupSlow", ErrCleanupSlow, KeepPreSendAbort},
 	{"ErrCleanupUnavailable", ErrCleanupUnavailable, KeepPreSendAbort},
 	{"ErrCleanupUnknownPin", ErrCleanupUnknownPin, KeepPreSendAbort},

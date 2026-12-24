@@ -190,6 +190,8 @@ var (
 	ErrCleanupNotReady = fmt.Errorf("%w: the database upgrade is not finished", ErrCleanupUnavailable)
 	// ErrCleanupNoKeep: nothing can say what Keep holds.
 	ErrCleanupNoKeep = fmt.Errorf("%w: kept items cannot be checked", ErrCleanupUnavailable)
+	// ErrCleanupPins: the pins of the disk cache cannot all be read.
+	ErrCleanupPins = fmt.Errorf("%w: the pins of the disk cache cannot be read", ErrCleanupUnavailable)
 	// ErrCleanupSlow: the records of what is in use were not read in time. It is
 	// no wait: with as many records the next try takes as long.
 	ErrCleanupSlow = fmt.Errorf("%w: what is in use could not be read in time", ErrCleanupUnavailable)

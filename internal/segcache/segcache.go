@@ -109,6 +109,7 @@ type Cache struct {
 	policy             Policy
 	metrics            Metrics
 
+	pinsLost   error      // the pins file could not be read; set before the cache is used
 	saveMu     sync.Mutex // serialises pins.json writes
 	pinLogMu   sync.Mutex
 	lastPinLog time.Time
@@ -1890,6 +1891,17 @@ func sortedReasons(set map[string]struct{}) []string {
 	return out
 }
 
+// PinsWhole is Pins for who must not miss one: it is an error when they could
+// not all be read, now or when the cache was opened.
+func (c *Cache) PinsWhole(ctx context.Context) (map[string][]string, error) {
+	if c.shared != nil {
+		return c.shared.pinsWhole(ctx)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pinsSnapshotLocked(), c.pinsLost
+}
+
 func (c *Cache) pinsSnapshotLocked() map[string][]string {
 	out := make(map[string][]string, len(c.pins))
 	for id, set := range c.pins {
@@ -1960,7 +1972,8 @@ func (c *Cache) writePinsFile() error {
 }
 
 // loadPins reads pins.json. A
-// corrupt pins file is logged and ignored (the cache stays usable).
+// corrupt pins file is logged and ignored (the cache stays usable), and
+// PinsWhole says so.
 func (c *Cache) loadPins() error {
 	path := filepath.Join(c.dir, pinsFileName)
 	b, err := os.ReadFile(path)
@@ -1973,6 +1986,7 @@ func (c *Cache) loadPins() error {
 	var pf pinsFile
 	if err := json.Unmarshal(b, &pf); err != nil {
 		c.logger.Warn("ignoring corrupt pins file", "path", path, "err", err)
+		c.pinsLost = fmt.Errorf("segcache: the pins file was damaged when the cache was opened: %w", err)
 		return nil
 	}
 	for id, reasons := range pf.Pins {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -139,45 +141,174 @@ FROM debrid_payloads WHERE release_key>? ORDER BY release_key LIMIT ?`, after, s
 // read, of any file, viewer and age, so it is cheap enough to ask before
 // every add and file selection. False without a releaseID.
 func (s *Service) StoredPrivate(ctx context.Context, hash, releaseID string) (bool, error) {
-	if s.db == nil || hash == "" || releaseID == "" {
+	if hash == "" {
 		return false, nil
 	}
-	// payloadKey is the release ID, alone or with "|" and what was played.
-	// The keys of a hexadecimal ID lie between it and the next one, whatever
-	// place the database's collation gives the "|". Any other ID has no such
-	// range and is compared as it is.
-	where, args := `release_key=? OR substr(release_key,1,?)=?`, []any{releaseID, utf8.RuneCountInString(releaseID) + 1, releaseID + "|"}
-	if last := len(releaseID) - 1; strings.Trim(releaseID, "0123456789abcdef") == "" {
-		next := releaseID[last] + 1
-		if releaseID[last] == '9' {
-			next = 'a'
-		}
-		where, args = `release_key>=? AND release_key<?`, []any{releaseID, releaseID[:last] + string(rune(next))}
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT release_key, payload FROM debrid_payloads
-WHERE (`+where+`) AND payload LIKE '%"private":true%'`, args...)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
 	private := false
-	for rows.Next() {
-		var key, raw string
-		if err := rows.Scan(&key, &raw); err != nil {
-			return false, err
-		}
-		if key != releaseID && !strings.HasPrefix(key, releaseID+"|") {
-			continue
-		}
-		if p, err := DecodePayload([]byte(raw)); err == nil && p.Private && strings.EqualFold(p.InfoHash, hash) {
-			private = true
-		}
+	if s.db == nil || releaseID == "" {
+		return false, nil
 	}
-	if err := rows.Err(); err != nil {
+	err := s.storedDescriptors(ctx, []string{releaseID}, ` AND payload LIKE '%"private":true%'`, func(_ string, p Payload, err error) error {
+		private = private || err == nil && p.Private && strings.EqualFold(p.InfoHash, hash)
+		return nil
+	})
+	if err != nil {
 		return false, err
 	}
 	if private {
 		core.NotePrivateHashes(ctx, []string{strings.ToLower(hash)})
 	}
 	return private, nil
+}
+
+// ReleaseTorrents says which torrents releases are, by what is stored: the
+// descriptors they were played from, which stay for about a week, and the
+// vault's record of a release, which stays. A release the vault knows as
+// something else, as from Usenet, has an empty list. One that nothing names is
+// left out. A descriptor that cannot be read is an error.
+func (s *Service) ReleaseTorrents(ctx context.Context, releaseIDs []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if s.db == nil {
+		return out, nil
+	}
+	add := func(release, hash string) {
+		if hash = normalizeBareHash(hash); hash != "" && !slices.Contains(out[release], hash) {
+			out[release] = append(out[release], hash)
+		}
+	}
+	stored := func(release, key string) {
+		if hash, torrent := strings.CutPrefix(key, "bt:"); torrent {
+			add(release, hash)
+		} else if out[release] == nil {
+			out[release] = []string{}
+		}
+	}
+	// A release without an ID has no name to find it by.
+	releaseIDs = slices.DeleteFunc(slices.Clone(releaseIDs), func(id string) bool { return id == "" })
+	for chunk := range store.Chunks(releaseIDs, 1000) { // no index has the ID first
+		var args []any
+		for _, id := range chunk {
+			args = append(args, id)
+			// A release played from the vault is named after its record.
+			if key, ok := strings.CutPrefix(id, "vault-record:"); ok {
+				stored(id, key)
+			} else if key, ok := strings.CutPrefix(id, "vault-"); ok {
+				stored(id, key)
+			}
+		}
+		if err := s.readStored(ctx, func(rows *sql.Rows) error {
+			var release, key string
+			err := rows.Scan(&release, &key)
+			if err == nil {
+				stored(release, key)
+			}
+			return err
+		}, `SELECT release_id,key FROM vault_aliases WHERE release_id IN (`+store.Placeholders(len(args))+`)`, args...); err != nil {
+			return nil, err
+		}
+	}
+	for chunk := range store.Chunks(releaseIDs, 100) {
+		if err := s.storedDescriptors(ctx, chunk, "", func(release string, p Payload, err error) error {
+			add(release, p.InfoHash)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// TorrentReleases is the other way round, for what is new: the names under which
+// torrents of hashes are stored, by the vault or by descriptors written since
+// then. A name is a release ID, alone or with "|" and what was played. A
+// descriptor that cannot be read is told of for every hash.
+func (s *Service) TorrentReleases(ctx context.Context, hashes []string, since time.Time, each func(name, hash string)) error {
+	if s.db == nil {
+		return nil
+	}
+	for chunk := range store.Chunks(hashes, 100) {
+		var keys []any
+		for _, hash := range chunk {
+			for _, h := range hashSpellings(hash) {
+				keys = append(keys, "bt:"+h)
+			}
+		}
+		if err := s.readStored(ctx, func(rows *sql.Rows) error {
+			var name, key string
+			err := rows.Scan(&name, &key)
+			each(name, normalizeBareHash(strings.TrimPrefix(key, "bt:")))
+			return err
+		}, `SELECT release_id,key FROM vault_aliases WHERE key IN (`+store.Placeholders(len(keys))+`)`, keys...); err != nil {
+			return err
+		}
+	}
+	return s.readStored(ctx, func(rows *sql.Rows) error {
+		var name, raw string
+		if err := rows.Scan(&name, &raw); err != nil {
+			return err
+		}
+		p, err := DecodePayload([]byte(raw))
+		if err == nil {
+			each(name, normalizeBareHash(p.InfoHash))
+			return nil
+		}
+		for _, hash := range hashes {
+			each(name, hash)
+		}
+		return nil
+	}, `SELECT release_key,payload FROM debrid_payloads WHERE updated_at>=?`, since.Unix())
+}
+
+// storedDescriptors reads what is stored for playing releases. each gets what
+// is wrong with one that cannot be read, and decides about it.
+func (s *Service) storedDescriptors(ctx context.Context, releaseIDs []string, and string, each func(release string, p Payload, err error) error) error {
+	// payloadKey is the release ID, alone or with "|" and what was played. The
+	// keys of an ID lie in one range where the database orders by bytes, as
+	// SQLite does. Those of a hexadecimal ID lie between it and the next one
+	// whatever place a collation gives the "|". Any other ID has no such range
+	// in PostgreSQL and is compared as it is.
+	bytewise := store.DialectOf(s.db) != store.Postgres
+	var where []string
+	var args []any
+	for _, id := range releaseIDs {
+		if id == "" {
+			continue
+		}
+		if last := len(id) - 1; strings.Trim(id, "0123456789abcdef") == "" {
+			next := id[last] + 1
+			if id[last] == '9' {
+				next = 'a'
+			}
+			where, args = append(where, `release_key>=? AND release_key<?`), append(args, id, id[:last]+string(rune(next)))
+		} else if bytewise {
+			where, args = append(where, `release_key=? OR release_key>=? AND release_key<?`), append(args, id, id+"|", id+"}")
+		} else {
+			where, args = append(where, `release_key=? OR substr(release_key,1,?)=?`), append(args, id, utf8.RuneCountInString(id)+1, id+"|")
+		}
+	}
+	if len(where) == 0 {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT release_key, payload FROM debrid_payloads
+WHERE (`+strings.Join(where, " OR ")+`)`+and, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, raw string
+		if err := rows.Scan(&key, &raw); err != nil {
+			return err
+		}
+		for _, id := range releaseIDs {
+			if key != id && !strings.HasPrefix(key, id+"|") {
+				continue
+			}
+			p, err := DecodePayload([]byte(raw))
+			if err := each(id, p, err); err != nil {
+				return err
+			}
+		}
+	}
+	return rows.Err()
 }
