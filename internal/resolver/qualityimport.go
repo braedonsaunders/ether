@@ -33,6 +33,9 @@ type QualityImport struct {
 	FormatIDs map[string]string   `json:"formatIds"`
 	// formatScores holds the guide profile's own scores, keyed by format ID.
 	formatScores map[string]int
+	// refused says of a format, by ID, why Ether cannot match it, where the
+	// scorer would take it.
+	refused map[string]string
 	// TrashID is the profile's TRaSH ID, which its default format groups
 	// are keyed by.
 	TrashID string `json:"trashId,omitempty"`
@@ -96,7 +99,7 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	if f := bytes.TrimSpace(native.FormatItems); len(f) > 0 && !bytes.Equal(f, []byte("null")) {
 		if f[0] == '[' {
 			// Radarr and Sonarr's own API exports list formats by local id.
-			return QualityImport{}, fmt.Errorf("quality profile: this looks like a Radarr or Sonarr API export; use a TRaSH Guides profile instead")
+			return QualityImport{}, fmt.Errorf("quality profile: this looks like a Radarr or Sonarr API export, which lacks its custom formats; choose From Sonarr or Radarr instead")
 		}
 		if err := json.Unmarshal(f, &formatIDs); err != nil {
 			return QualityImport{}, fmt.Errorf("quality profile: formatItems must map format names to trash IDs")
@@ -485,7 +488,10 @@ func PlanQualityImport(imp QualityImport, app string, found map[string]core.Cust
 			def.ID = id
 			def.App = app
 			f.Name = cmpOr(def.Name, name)
-			if _, err := NewFormatScorer([]core.CustomFormat{def}); err != nil {
+			_, err := NewFormatScorer([]core.CustomFormat{def})
+			if why := imp.refused[id]; why != "" {
+				f.Status, f.Reason = FormatUnsupported, why
+			} else if err != nil {
 				if present {
 					// The owner's working definition stays; only the
 					// source's score is adopted below.
@@ -591,6 +597,8 @@ func unsupportedReason(def core.CustomFormat, err error) string {
 			return "Uses indexer flags, which Ether doesn't read"
 		case "ReleaseTypeSpecification":
 			return "Uses Sonarr's release type, which Ether doesn't match"
+		case "YearSpecification":
+			return "Uses the release year, which Ether doesn't match"
 		}
 	}
 	msg := err.Error()
