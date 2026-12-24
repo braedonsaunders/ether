@@ -1280,6 +1280,10 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	}
 	arrived, play := m.now(), !preroll && (!deferSupersession || playRequested)
 	recordRefusal := play || core.ExplicitPlay(ctx) || core.IsPlaybackDelivery(ctx)
+	if starts, ok := m.deps.Transcoder.(interface{ PlayStarts() func() }); ok && core.ExplicitPlay(ctx) &&
+		!core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) {
+		defer starts.PlayStarts()()
+	}
 	// A new Auto start must revisit local files after a passive preparation
 	// or a stopped session. A paused seek or resume can reuse its source.
 	recheckLocal := recordRefusal && !core.DiscNavigation(ctx) &&

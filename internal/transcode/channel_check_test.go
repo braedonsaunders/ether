@@ -398,12 +398,13 @@ func TestNeverQuietServerStopsMeasuringUHD(t *testing.T) {
 func TestChannelCheckEndsBesideViewers(t *testing.T) {
 	for name, tc := range map[string]struct {
 		uhd      float64
-		starting bool // a film starts during the first try
+		starting string // how a film starts during the first try
 		runs     int64
 	}{
-		"fast enough":         {2.2, false, 1},
-		"a film starts":       {2.2, true, 2},
-		"slow beside viewers": {1.1, false, 2},
+		"fast enough":                  {2.2, "", 1},
+		"a film starts":                {2.2, "converted", 2},
+		"a film starts as the file is": {2.2, "original", 2},
+		"slow beside viewers":          {1.1, "", 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -413,14 +414,24 @@ func TestChannelCheckEndsBesideViewers(t *testing.T) {
 				m.opts.hardwareProbeIdle = func() bool { return false }
 				fakeIdentity(m, channelIdentity{hardware: "card", check: "release 1"})
 				begin := time.Now()
+				var opening atomic.Bool
 				m.channelCheck.measure = func(ctx context.Context) (ChannelCapability, error) {
+					if opening.Load() {
+						t.Error("the check ran while a film was being opened")
+					}
 					if !besideViewers(ctx) || time.Since(begin) < quietPatience {
 						t.Errorf("the check ran beside viewers after %v without care", time.Since(begin))
 					}
 					c := storedCheck(8, "")
 					if m.channelCheck.runs.Load() == 1 {
-						if tc.starting {
-							vaapiCalibration.beginEncode()()
+						if tc.starting != "" {
+							if tc.starting == "original" {
+								opened := m.PlayStarts()
+								time.AfterFunc(time.Minute, func() { opening.Store(false); opened() })
+								opening.Store(true)
+							} else {
+								vaapiCalibration.beginEncode()()
+							}
 							if ctx.Err() == nil {
 								t.Error("a film that starts does not end the check")
 							}

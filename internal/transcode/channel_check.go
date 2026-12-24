@@ -111,6 +111,57 @@ type channelCheck struct {
 	identity func() channelIdentity
 	measure  func(context.Context) (ChannelCapability, error) // replaces the pipeline in tests
 	path     string                                           // of the stored result, set before the check starts
+	plays    startingPlays
+}
+
+// startingPlays keeps the check away from every film that is about to start,
+// also one that is not converted: opening it needs the processor, too.
+type startingPlays struct {
+	mu     sync.Mutex
+	opens  int                // plays being opened
+	opened time.Time          // when the last of them was
+	cancel context.CancelFunc // ends the turn of a check
+}
+
+// pictureAfter is how long after its film was opened a player shows a picture.
+const pictureAfter = 15 * time.Second
+
+// PlayStarts says that somebody pressed Play. A running check of the channel
+// speed ends at once, and none begins until the picture runs. Call opened when
+// the film is open or could not be opened.
+func (m *Manager) PlayStarts() (opened func()) {
+	p := &m.channelCheck.plays
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.opens++
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return sync.OnceFunc(func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.opens--
+		p.opened = time.Now()
+	})
+}
+
+// turn gives a check its context, or none while a film starts.
+func (p *startingPlays) turn(ctx context.Context) (run context.Context, finish func() (undisturbed bool)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.opens > 0 || !p.opened.IsZero() && time.Since(p.opened) < pictureAfter {
+		return nil, nil
+	}
+	run, cancel := context.WithCancel(ctx)
+	p.cancel = cancel
+	return run, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.cancel = nil
+		undisturbed := run.Err() == nil
+		cancel()
+		return undisturbed
+	}
 }
 
 // channelCheckRun is the mark of a check on disk while it runs.
@@ -418,13 +469,22 @@ func (m *Manager) measureChannels(ctx context.Context, unchanged func() bool, pa
 			besideTries++
 			m.log.Info("checking the channel speed beside viewers; the server did not become quiet")
 		}
+		var turn context.Context
+		endTurn := func() bool { return true }
+		if blocked == "" {
+			if t, end := m.channelCheck.plays.turn(run); t != nil {
+				turn, endTurn = t, end
+			} else {
+				blocked = "a film starts"
+			}
+		}
 		if blocked != "" {
 			m.log.Debug("channel check waits", "reason", blocked, "attempt", attempt+1)
 		} else {
 			attempt++
 			m.channelCheck.runs.Add(1)
 			busy := m.busyForCheck()
-			result, err = m.measureOnce(run)
+			result, err = m.measureOnce(turn)
 			// The check itself loads the server, so only what began beside it counts.
 			busy = busy || m.channelCheckBlocker() != ""
 			if err == nil && busy {
@@ -439,7 +499,8 @@ func (m *Manager) measureChannels(ctx context.Context, unchanged func() bool, pa
 				}
 			}
 		}
-		undisturbed := finish()
+		undisturbed := endTurn()
+		undisturbed = finish() && undisturbed
 		if !undisturbed && besideViewers(run) {
 			beside, besideTries = time.Now().Add(quietPatience), max(0, besideTries-1) // a film started
 		}
