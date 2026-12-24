@@ -641,8 +641,8 @@ A row of another single episode is left out. Everything else a rule refused is
 under `ruledOut` with its reason, a pack of the wrong season included.
 A token is used with `POST /ether/api/kept/{key}/pick` like any other, and a
 pick ends the tokens of both lists of its title. It takes the release for
-this one episode; what the pack has for others is offered to them by the
-other parts of Keep. The job of such a pick looks for its release by a season
+this one episode. The others do not take a pack from the pick alone: they use
+it only once one of them is bound to it by an ordinary match. The job of such a pick looks for its release by a season
 search at the source it came from, and asks no other. The pick ends as no
 longer listed when that source answers without the release, or is removed or
 switched off. While the source cannot be reached or refuses Keep, as a site
@@ -652,8 +652,9 @@ alone, and can end the pick as no longer listed; it adds nothing else in its
 place. A pick made on that server does not end the tokens of the season's
 list.
 
-There is no season search for a film, a special, or a show whose releases go
-by date. An anime is searched by its season in the catalogue, not by
+There is no season search for a film, a special, a show whose releases go
+by date, or an episode whose type the owner set by hand or that has an attached
+source. An anime is searched by its season in the catalogue, not by
 absolute numbers.
 
 | Status | Code | When |
