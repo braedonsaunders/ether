@@ -3,7 +3,6 @@ package app
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"errors"
 	"slices"
 	"strconv"
@@ -84,24 +83,19 @@ func (a *App) storedListAt(ctx context.Context, source string) (l keep.ListReadi
 		l.Name = name
 		return l, err
 	}
-	var there bool
-	if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM collections_specs WHERE id=?)`, id).Scan(&there); err != nil {
-		return l, err
+	if l, err = a.storedCollection(ctx, id); errors.Is(err, core.ErrNotFound) {
+		return keep.ListReading{}, keep.ErrListGone
 	}
-	if !there {
-		return l, keep.ErrListGone
-	}
-	return a.storedCollection(ctx, id)
+	return l, err
 }
 
 // viewerName is what a viewer is called, and whether there is one.
 func (a *App) viewerName(ctx context.Context, id int64) (name string, there bool, err error) {
-	var title string
-	err = a.db.QueryRowContext(ctx, `SELECT title,username FROM auth_users WHERE id=?`, id).Scan(&title, &name)
-	if errors.Is(err, sql.ErrNoRows) {
+	name, err = a.users.StoredName(ctx, id)
+	if errors.Is(err, core.ErrNotFound) {
 		return "", false, nil
 	}
-	return cmp.Or(title, name), err == nil, err
+	return name, err == nil, err
 }
 
 func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading, error) {

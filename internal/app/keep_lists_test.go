@@ -59,7 +59,11 @@ func TestKeptLists(t *testing.T) {
 		}
 		titles = append(titles, x)
 	}
-	a := &App{db: db, catalog: cat, log: quietLog()}
+	users, err := auth.New(ctx, db, auth.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{db: db, catalog: cat, users: users, log: quietLog()}
 	t.Cleanup(a.background.Close)
 	a.keepRunner.Store = keep.NewStore(db, nil)
 	if a.collections, err = collections.New(db, cat, quietLog(), collections.WithOnRebuilt(a.onCollectionRebuilt), collections.WithReader(a.keptListMayChange, func(_ context.Context, id int64) {
