@@ -387,6 +387,10 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 	if b.proof != nil {
 		crc = b.proof.crc
 	}
+	stories, err := s.applied(ctx, "keep", renumberStep)
+	if err != nil {
+		return err
+	}
 	set, args := ``, []any{b.HoldID, b.ReleaseID, crc, b.FilePath, b.FileSize, b.BoundBy, ms(b.BoundAt)}
 	if b.HoldID != 0 {
 		about, marked, err := s.About(ctx, b.KeepID, b.TitleKey)
@@ -404,11 +408,12 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 		if !ok {
 			return ErrStale // the file was chosen for another episode
 		}
-		if ok, err := s.applied(ctx, "keep", renumberStep); err != nil {
-			return err
-		} else if ok && b.Story != (Story{}) {
+		if stories && b.Story != (Story{}) {
 			set, args = `story=?,story_number=?,`, append(args, story.id(), story.number())
 		}
+	} else if stories {
+		// Only another copy ends the mark of a renumbered title.
+		set = `renumbered_revision=CASE WHEN renumbered_revision=revision THEN revision+1 END,`
 	}
 	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...)); err != nil {
 		return err

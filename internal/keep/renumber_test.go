@@ -144,15 +144,15 @@ func TestJudge(t *testing.T) {
 		{"right, and left over elsewhere", old, true, 0, false, show{a: old, b: tale(11, 2, 6)}, a, stays},
 		{"there twice", old, true, 0, false, show{a: new, b: tale(11, 2, 6), b + 1: tale(11, 2, 7)}, a, first},
 		{"there twice, an hour later", old, true, -(now - hour), false, show{a: new, b: tale(11, 2, 6), b + 1: tale(11, 2, 7)}, a, marked},
-		{"there twice, an hour later, no copy", old, false, -(now - hour), false, show{a: new, b: tale(11, 2, 6), b + 1: tale(11, 2, 7)}, a, -(now - hour)},
+		{"there twice, an hour later, no copy", old, false, -(now - hour), false, show{a: new, b: tale(11, 2, 6), b + 1: tale(11, 2, 7)}, a, marked},
 
 		{"nowhere", old, true, 0, false, show{a: new}, a, first},
 		{"nowhere, too soon", old, true, -(now - hour + 1), false, show{a: new}, a, -(now - hour + 1)},
 		{"nowhere, an hour later", old, true, -(now - hour), false, show{a: new}, a, marked},
+		{"nowhere, an hour later, no copy", old, false, -(now - hour), false, show{a: new}, a, marked},
 		{"nowhere, marked before", old, true, now - 3*hour, false, show{a: new}, a, now - 3*hour},
-		// These are never marked; the time says when Search may take the key.
+		// This is never marked; the time says when Search may take the key.
 		{"nowhere, an hour later, the season half written", old, true, -(now - hour), true, show{a: new}, a, -(now - hour)},
-		{"nowhere, an hour later, no copy", old, false, -(now - hour), false, show{a: new}, a, -(now - hour)},
 		{"missing", old, true, 0, false, show{b: tale(12, 2, 6)}, a, first},
 		{"missing, the season half written", old, true, -(now - hour), true, show{b: tale(12, 2, 6)}, a, stays},
 		{"no id now", old, true, -(now - hour), false, show{a: number}, a, stays},
@@ -192,7 +192,7 @@ func TestArrange(t *testing.T) {
 		return step{keptRow: k, to: ep(to), at: 1 - now, marks: true}
 	}
 	runs := func(m step) step { m.running = true; return m }
-	bare := func(m step) step { m.hold, m.marks = 0, false; return m }
+	half := func(m step) step { m.marks = false; return m }
 	for name, tc := range map[string]struct {
 		steps []step
 		want  string // where each is then, and the first in its way
@@ -201,8 +201,8 @@ func TestArrange(t *testing.T) {
 		"a ring":                       {[]step{row(1, 2), row(2, 3), row(3, 1)}, "2 3 1"},
 		"two change places, one alone": {[]step{row(1, 2), row(2, 1), row(5, 6)}, "2 1 6"},
 		"the end does not go":          {[]step{row(1, 2), row(2, 3), row(3, 4), row(4, 4), row(5, 6)}, "1<4 2<4 3<4 4 6"},
-		"the end has no copy":          {[]step{row(1, 2), row(2, 3), bare(row(3, 3))}, "1<3 2<3 3"},
-		"one without a copy waits":     {[]step{row(1, 2), bare(row(2, 3)), row(3, 3)}, "1<3 2<3 3"},
+		"the end is in half a season":  {[]step{row(1, 2), row(2, 3), half(row(3, 3))}, "1<3 2<3 3"},
+		"one of half a season waits":   {[]step{row(1, 2), half(row(2, 3)), row(3, 3)}, "1<3 2<3 3"},
 		"two for one place":            {[]step{row(1, 3), row(2, 3)}, "3 2<3"},
 		"two for a place in a ring":    {[]step{row(1, 2), row(2, 3), row(3, 2)}, "1<2 3 2"},
 		"a job runs":                   {[]step{row(1, 2), runs(row(2, 3)), row(3, 4)}, "1? 2? 4"},
@@ -468,6 +468,73 @@ func TestMarkComesAndGoes(t *testing.T) {
 	if err := w.s.Bind(t.Context(), b); !errors.Is(err, ErrStale) {
 		t.Errorf("a file of another episode is bound: %v", err)
 	}
+}
+
+// A title that has no copy yet is marked as well when its episode is gone: its
+// job, which could only wait, ends and the owner is told. It is searched for again
+// when its episode is back, where it was or elsewhere, and the owner's Search takes
+// the key for what it is now.
+func TestMarkWithoutACopy(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name string
+		ids  []int64 // of the season in the end; none: the owner searches
+		at   int
+		want string
+		says []string
+	}{
+		{"its episode is back", []int64{10, 20, 30}, 2, "2 not-held/looking", []string{"followed", "needs-you"}},
+		{"it is elsewhere", []int64{10, 99, 20}, 3, "3 not-held/looking", []string{"followed", "needs-you"}},
+		{"Search", nil, 2, "2 not-held/looking", []string{"needs-you", "searched-anew"}},
+	} {
+		w := newTellWorld(t)
+		service, _ := w.service()
+		w.season(1, 2, 10, 20, 30)
+		k := must(w.s.Add(ctx, Keep{TitleKey: ep(2), Profile: "4K"}, owner))
+		must(w.db.ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:20'`))
+		must(w.s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Status: JobParked, Outcome: JobWaiting, WaitUntil: testEpoch.Add(6 * time.Hour)}))
+		w.season(1, 2, 10, 99, 30)
+		w.check()
+		w.want(tc.name+", first look", "2 not-held/waiting")
+		w.later(SecondLook)
+		w.check()
+		w.want(tc.name+", second look", "2 needs-you/renumbered")
+		if jobs, _, err := w.s.Attention(ctx); err != nil || !jobs {
+			t.Errorf("%s: attention %v, %v", tc.name, jobs, err)
+		}
+		if n := w.count(`SELECT COUNT(*) FROM keep_jobs WHERE status IN ('queued','running','waiting')`); n != 0 {
+			t.Errorf("%s: %d jobs go on", tc.name, n)
+		}
+		if tc.ids != nil {
+			w.season(1, 2, tc.ids...)
+			w.check()
+		} else {
+			must(service.Act(ctx, Principal{ID: 1, Owner: true}, ep(2), ActionSearch))
+		}
+		w.want(tc.name, tc.want)
+		w.later(24 * time.Hour)
+		w.check()
+		w.want(tc.name+", a day later", tc.want)
+		if n := w.count(`SELECT COUNT(*) FROM keep_jobs WHERE status='queued' AND title_key=?`, int64(ep(tc.at))); n != 1 {
+			t.Errorf("%s: %d searches wait", tc.name, n)
+		}
+		if got := slices.Sorted(slices.Values(w.renumberings(ep(tc.at)))); !slices.Equal(got, tc.says) {
+			t.Errorf("%s: the history says %q", tc.name, got)
+		}
+	}
+}
+
+// A marked title that loses its copy by being unbound stays marked.
+func TestMarkedTitleUnbound(t *testing.T) {
+	w := newTellWorld(t)
+	k := w.ready(ep(5), 5, tale(50, 2, 5))
+	w.season(1, 2, 0, 0, 0, 0, 99)
+	w.twice()
+	b := must(w.s.Bindings(t.Context(), k.ID))[0]
+	check(t, w.s.Unbind(t.Context(), b))
+	w.want("unbound", "5 needs-you/renumbered")
+	w.check()
+	w.want("the next look", "5 needs-you/renumbered")
 }
 
 // A marked row does not take the file back that it was marked with, however it

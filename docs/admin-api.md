@@ -227,9 +227,10 @@ state in one word: `ready`; `problem` for every `needs-you` state, and for
 other `not-held` states. `warning` is there when the title gives the owner
 something to see to, whatever its state, with `code` (`nothing-added`,
 `account-full-or-paused`, `select-files`, `open-failed` or `renumbered`: its
-number is another episode's now, so its copy is not the right one there; the
-copy stays, Play does not take it, and the warning ends when the title is
-right again or `search` binds a copy) and `at`, since when. A
+number is another episode's now, or no episode's, so nothing is searched for it
+by itself, and a copy it has is not the right one there; the copy stays, and Play
+does not take it. The warning ends when the title is right again, when `search`
+binds another copy, or at once with `search` when the title has none) and `at`, since when. A
 `renumbered` one has `blockedBy` when the title has a place to go to and
 another kept title has it: `key` of the first one in the way, and `season` and
 `episode` when the key says them. `media` says what the file is, as far as it is known: `height`,
@@ -325,7 +326,7 @@ The `result` of `renumbered`:
 | `result` | The kept title |
 |---|---|
 | `followed` | is at its episode, with its copy or still looked for |
-| `needs-you` | kept its copy, which is not the right one for its number, and waits for the owner |
+| `needs-you` | is kept for an episode that is no longer at its number and cannot be followed; it waits for the owner, with its copy if it has one |
 | `searched-anew` | was kept for an episode that is no longer at this number; from here on another one is looked for, because the owner searched or picked. `was` and `now` are the two episodes' ids at the provider that numbers the show, such as `tvdb:4211` |
 
 A kept episode follows when the show's provider gives it another number: its
@@ -381,7 +382,7 @@ former number for a short while. Until it has moved, `PUT` for the episode that
 is at that number now, or for the kept one at its new number, answers HTTP 409
 with code `changed` and keeps nothing, rather than reporting one episode as
 kept for the other. A title that is `needs-you/renumbered` answers the same
-until Search has bound another copy.
+until Search has bound another copy, or has begun when the title has none.
 A title the catalogue does not know gets HTTP 404. `DELETE` returns
 `removed` and `stillKept`, true when another reason still keeps the title.
 It deletes nothing on any account; the keep goes when its last reason goes.

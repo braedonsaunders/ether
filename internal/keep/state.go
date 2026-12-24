@@ -37,7 +37,7 @@ const (
 	NeedRemovedRepeatedly      // lost again and again: automatic put-back stopped
 	NeedSelectFiles
 	NeedFailedOnAccount // the provider marks the chosen release's copy failed and nothing is replacing it
-	NeedRenumbered      // its episode has another number now, and the copy is not right for the one it has
+	NeedRenumbered      // its number is another episode's now, or nobody's, and its own cannot be followed
 )
 
 // State is a kept title's state: Detail is set for NotHeld, Need for

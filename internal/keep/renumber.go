@@ -3,6 +3,7 @@ package keep
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"slices"
@@ -19,9 +20,9 @@ import (
 // A kept episode follows its story, not its key. When a provider gives a
 // show's episodes other numbers, Follower moves the kept rows to where their
 // episodes are now: each by an id that is there once. Nothing is ever deleted
-// or put together. A row with a copy that is not right where it is, and cannot
-// go, is marked: it is not Ready, and Play does not take it, until a later
-// look finds it right or a search binds it anew.
+// or put together. A row that is not right where it is, and cannot go, is
+// marked, with a copy or without: it waits for the owner, and Play does not take
+// its copy, until a later look finds it right or the owner searches for it anew.
 func init() {
 	// story is the episode the row is kept for (Story.id), story_number the
 	// number that goes with it (Story.number). While the row's binding revision
@@ -180,7 +181,7 @@ type step struct {
 	now     Story
 	at      int64 // renumbered_at from now on
 	by      core.RatingKey
-	marks   bool           // a second look may mark it: it has a copy, and its season is whole
+	marks   bool           // a second look may mark it: its season is whole
 	running bool           // its job runs: nothing happens to it yet
 	waits   bool           // it, or one in its way, cannot leave yet
 	root    core.RatingKey // the first one that keeps it from going
@@ -191,6 +192,9 @@ func (r keptRow) stays() step { return step{keptRow: r, to: r.key, now: r.story,
 
 // marked reports that m sets the mark.
 func (m step) marked() bool { return m.at > 0 && m.seen <= 0 }
+
+// found reports that m takes the mark off a title that has no copy.
+func (m step) found() bool { return m.at == 0 && m.seen > 0 && m.hold == 0 }
 
 // loud reports that readers and jobs have to hear of m.
 func (m step) loud() bool { return m.to != m.key || m.at > 0 != (m.seen > 0) }
@@ -484,17 +488,18 @@ func (r keptRow) learns(at Story) step {
 
 // judge is the one rule for what a row and its show say.
 //
-// A row goes where its id is, if it is there once. It is marked if it has a
-// copy and its key is another episode, or none, at a second look, as a
-// provider's change is written in parts; also if its id is there twice, and
-// nobody can say where it goes. What cannot be told changes nothing.
+// A row goes where its id is, if it is there once. It is marked if its key is
+// another episode, or none, at a second look, as a provider's change is written
+// in parts; also if its id is there twice, and nobody can say where it goes. A
+// row without a copy as well: nothing is searched for it, and only the owner can
+// say what it is for now. What cannot be told changes nothing.
 func (r keptRow) judge(l Layout, places map[int64]place, now int64) step {
 	m := r.stays()
 	if !r.story.Known() || r.story.By != l.By {
 		return m
 	}
 	at, there := l.Episodes[r.key]
-	m.marks = r.hold != 0 && l.whole(r.key)
+	m.marks = l.whole(r.key)
 	found := places[r.story.ID]
 	switch same, _ := at.Same(r.story); {
 	case same:
@@ -531,8 +536,8 @@ type seat struct {
 }
 
 // arrange decides which steps go: nobody goes to where one stays, also not
-// at the end of a chain, and in a ring all go. What has no place stays, and
-// with a copy is marked, by the first one in the way.
+// at the end of a chain, and in a ring all go. What has no place stays and is
+// marked, by the first one in the way.
 func arrange(steps []step, now int64) {
 	at := make(map[seat]int, len(steps))
 	for i, m := range steps {
@@ -601,7 +606,7 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 		return nil
 	}
 	slices.SortFunc(steps, func(a, b step) int { return cmp.Compare(a.keep, b.keep) })
-	var moved, loud, marked []step
+	var moved, loud, marked, found []step
 	for _, m := range steps {
 		if m.to != m.key {
 			moved = append(moved, m)
@@ -611,6 +616,9 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 		}
 		if m.marked() {
 			marked = append(marked, m)
+		}
+		if m.found() {
+			found = append(found, m)
 		}
 	}
 	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
@@ -668,6 +676,11 @@ func (s *Store) apply(ctx context.Context, steps []step, clock time.Time) error 
 			}
 		}
 		if err := st.record(ctx, clock, events...); err != nil {
+			return err
+		}
+		// The last, for a job locks its season; in the order of those.
+		slices.SortFunc(found, func(a, b step) int { return cmp.Compare(a.to, b.to) })
+		if err := st.searchFound(ctx, found); err != nil {
 			return err
 		}
 		return s.notify(ctx, tx)
@@ -841,6 +854,19 @@ func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
 		}
 		return err
 	})
+}
+
+// searchFound has titles searched for whose mark is gone and that have no copy:
+// the mark ended their work.
+func (s *Store) searchFound(ctx context.Context, found []step) error {
+	in, batch := *s, rand.Text()
+	in.quiet = true // the comparison is one change
+	for _, m := range found {
+		if _, err := in.AddJob(ctx, Job{KeepID: m.keep, TitleKey: m.to, Kind: JobAdd, Batch: batch}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // A job that waits for its title's episode has no reason of its own: a server
