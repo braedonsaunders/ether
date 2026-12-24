@@ -807,6 +807,8 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 
 // StoredRootSearchPage merges ranked catalogue keys with admitted plugin
 // sources before reading display metadata for a single page.
+// It does not hide anything from a viewer by itself: the caller's check decides
+// about every stored title, also one outside the browsable catalogue.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
 	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, leading core.SearchLeadingResults, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
 	perftrace.CatalogueBranchPhase(ctx, "index_candidates")

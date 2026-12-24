@@ -138,13 +138,19 @@ func TestSearchKeepsItsOrderOnceTheFoundTitlesAreStored(t *testing.T) {
 	if want := pageTitles(again); !slices.Equal(pages, want) {
 		t.Errorf("page by page: %q\nat once: %q", pages, want)
 	}
-	// A film the owner has a file of is in the library, however little known.
-	if _, err := c.db.Exec(`INSERT INTO libraries_catalogue_members(source_id,key) VALUES('local:1',?)`, int64(core.MovieKey(5001))); err != nil {
-		t.Fatal(err)
-	}
-	owned := outsideSearchPage(t, c, core.WithColdSearch(t.Context()), "buttons")
-	if owned.Items[0].Key != core.MovieKey(5001) {
-		t.Errorf("the owner's own Buttons is not first: %q %v", pageTitles(owned)[:3], owned.Items[0].Key)
+	// A film the owner has a file of, or has put into a library by hand, is in it,
+	// however little known.
+	for _, source := range []string{"local:1", core.ManualMembershipSource(1)} {
+		if _, err := c.db.Exec(`DELETE FROM libraries_catalogue_members WHERE key=?`, int64(core.MovieKey(5001))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.db.Exec(`INSERT INTO libraries_catalogue_members(source_id,key) VALUES(?,?)`, source, int64(core.MovieKey(5001))); err != nil {
+			t.Fatal(err)
+		}
+		owned := outsideSearchPage(t, c, core.WithColdSearch(t.Context()), "buttons")
+		if owned.Items[0].Key != core.MovieKey(5001) {
+			t.Errorf("%s: the owner's Buttons is not first: %q %v", source, pageTitles(owned)[:3], owned.Items[0].Key)
+		}
 	}
 }
 
