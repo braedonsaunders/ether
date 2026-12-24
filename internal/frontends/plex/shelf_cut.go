@@ -44,9 +44,8 @@ CREATE TABLE plex_shelf_members (
 );
 CREATE INDEX plex_shelf_members_key ON plex_shelf_members(generation,rating_key,ordinal);
 `
-	// Generations written before /2 keep member_count -1 and are read from
-	// keys_json (shelfPageSource) until they expire, so nothing is copied
-	// into plex_shelf_members before the server listens.
+	// Generations written before /2 have member_count -1 and are read from
+	// keys_json (shelfPageSource). So are those of today (shelfKeysInOneRow).
 	frontend.RegisterMigration("plex_shelf_generations", 2, ordinalSchema)
 	frontend.RegisterPostgresMigration("plex_shelf_generations", 2, ordinalSchema)
 	frontend.RegisterMigration("plex_shelf_generations", 3, `
@@ -402,7 +401,7 @@ func (s *Server) recoverShelf(ctx context.Context, generation string) (shelfGene
 	return g, true
 }
 
-// shelfPageSource reads only the header for an ordinal-backed generation.
+// shelfPageSource reads only the header of a generation that has a row for each key.
 func (s *Server) shelfPageSource(ctx context.Context, generation string) (shelfGeneration, int, bool) {
 	s.shelfMu.Lock()
 	g, ok := s.shelfGenerations[generation]
@@ -422,7 +421,7 @@ func (s *Server) shelfPageSource(ctx context.Context, generation string) (shelfG
 	if err != nil || !strings.HasPrefix(g.scope, shelfScopePrefix) {
 		return shelfGeneration{}, 0, false
 	}
-	if total < 0 { // A node on the previous release wrote this generation.
+	if total < 0 {
 		g, ok = s.recoverShelf(ctx, generation)
 		total = len(g.keys)
 	} else {
