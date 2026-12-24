@@ -1,7 +1,10 @@
 package debrid
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -40,6 +43,19 @@ func TestStoredPrivatePages(t *testing.T) {
 		}
 	}
 	core.ForgetPrivateHashes()
+	// What the feeds stored counts too, and an answer that fails is one.
+	stored := &Service{opts: Options{StoredPrivates: func(_ context.Context, hashes []string) (map[string]bool, error) {
+		if len(hashes) > 2 {
+			return nil, errCleanupTest
+		}
+		return map[string]bool{hashes[1]: true}, nil
+	}}}
+	if got, err := stored.PrivateHashes(t.Context(), []string{hash(0), strings.ToUpper(hash(1))}); err != nil || len(got) != 1 || !got[hash(1)] {
+		t.Fatal(got, err)
+	}
+	if _, err := stored.PrivateHashes(t.Context(), []string{hash(0), hash(1), hash(2)}); !errors.Is(err, errCleanupTest) {
+		t.Fatal(err)
+	}
 	s := &Service{}
 	if err := s.NoteStoredPrivate(t.Context()); err != nil {
 		t.Fatal(err)

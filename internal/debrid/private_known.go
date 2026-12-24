@@ -12,10 +12,26 @@ import (
 )
 
 // PrivateHashes says which of hashes Ether knows as private: a source this
-// process saw (core.PrivateHashSeen), or the record of the content. A hash it
-// leaves out is not known to be public.
+// process saw (core.PrivateHashSeen), the record of the content, or what the
+// feeds stored (Options.StoredPrivates). A hash it leaves out is not known to
+// be public.
 func (s *Service) PrivateHashes(ctx context.Context, hashes []string) (map[string]bool, error) {
 	out := map[string]bool{}
+	if s.opts.StoredPrivates != nil {
+		asked := make([]string, len(hashes))
+		for i, hash := range hashes {
+			asked[i] = torrentKey(hash)
+		}
+		stored, err := s.opts.StoredPrivates(ctx, asked)
+		if err != nil {
+			return nil, err
+		}
+		for hash, private := range stored {
+			if private {
+				out[hash] = true
+			}
+		}
+	}
 	for chunk := range store.Chunks(hashes, 128) {
 		var args []any
 		for _, hash := range chunk {

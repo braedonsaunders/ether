@@ -92,6 +92,9 @@ type Options struct {
 	// before any automatic delete leaves (SetKeepProtected); given here it
 	// also covers the cleanup that runs at start.
 	KeepProtected KeepProtected
+	// StoredPrivates says which torrents other parts of the server have stored
+	// as private (PrivateHashes); nil for none.
+	StoredPrivates func(ctx context.Context, hashes []string) (map[string]bool, error)
 	// KeepRemovalNotifyTx publishes a removal wake with its intent's commit.
 	KeepRemovalNotifyTx func(context.Context, *sql.Tx) error
 	// ProviderLinkKey authenticates provider-issued URLs across payload storage.

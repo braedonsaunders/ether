@@ -199,7 +199,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return publisher.PublishTx(ctx, tx, debrid.TopicKeepRemoval, nil)
 		}
 	}
-	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{KeepProtected: a.keepProtected, KeepRemovalNotifyTx: removalNotify, RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, OpenPlacedProvider: a.openPlacedVOD, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
+	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{KeepProtected: a.keepProtected, StoredPrivates: a.storedPrivates, KeepRemovalNotifyTx: removalNotify, RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, OpenPlacedProvider: a.openPlacedVOD, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
 		if a.livetv == nil {
 			return nil, core.ErrSourceUnavailable
 		}

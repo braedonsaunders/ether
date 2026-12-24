@@ -108,6 +108,15 @@ func (a *App) storedPrivate(ctx context.Context, hash, releaseID string) (bool, 
 	return a.debrid.StoredPrivate(ctx, hash, releaseID)
 }
 
+// storedPrivates are those of hashes that a feed called private
+// (debrid.Options.StoredPrivates).
+func (a *App) storedPrivates(ctx context.Context, hashes []string) (map[string]bool, error) {
+	if a.availability == nil {
+		return nil, nil
+	}
+	return a.availability.StoredPrivates(ctx, hashes)
+}
+
 // behind is the context of work that gives way to what people ask the catalogue and TMDB
 // for.
 func behind(ctx context.Context) context.Context {

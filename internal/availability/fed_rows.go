@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -302,17 +303,29 @@ func (s *Service) NoteStoredPrivate(ctx context.Context) error {
 // StoredPrivate reports whether a feed called the torrent hash private, on any server
 // and however long ago. This process knows it from then on.
 func (s *Service) StoredPrivate(ctx context.Context, hash string) (bool, error) {
-	if hash = privateHash(hash); hash == "" {
-		return false, nil
+	known, err := s.StoredPrivates(ctx, []string{hash})
+	return len(known) > 0, err
+}
+
+// StoredPrivates is StoredPrivate for many: those of hashes that are.
+func (s *Service) StoredPrivates(ctx context.Context, hashes []string) (map[string]bool, error) {
+	var asked []string
+	for _, hash := range hashes {
+		if hash = privateHash(hash); hash != "" {
+			asked = append(asked, hash)
+		}
+	}
+	if len(asked) == 0 {
+		return nil, nil
 	}
 	if ok, err := store.Applied(ctx, s.db, FedRows, FedRowsStep); err != nil || !ok {
-		return false, err
+		return nil, err
 	}
-	known, err := s.privateHashes(ctx, []string{hash})
-	if known[hash] {
-		core.NotePrivateHashes(ctx, []string{hash})
+	known, err := s.privateHashes(ctx, asked)
+	if err == nil && len(known) > 0 {
+		core.NotePrivateHashes(ctx, slices.Collect(maps.Keys(known)))
 	}
-	return known[hash], err
+	return known, err
 }
 
 // RunStoredPrivate does NoteStoredPrivate at the start of a server and every hour, for

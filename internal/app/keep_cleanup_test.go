@@ -154,6 +154,9 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 		{"a copy of a title that an import keeps later", debrid.CleanupWanted, func(hash, item string) {
 			exec(`INSERT INTO keep_imports(source,item,by_id,step,detail,created_at) VALUES('s',77,1,?,?,0)`, keep.ImportMissing, `{"copies":[{"hash":"`+strings.ToUpper(hash)+`"}]}`)
 		}},
+		{"a torrent that a feed called private", debrid.CleanupPrivate, func(hash, item string) {
+			exec(`INSERT INTO availability_private_hashes(hash,seen_at) VALUES(?,1)`, hash)
+		}},
 		{"a release a feed brought", debrid.CleanupWanted, func(hash, item string) {
 			job("queued", "add", `{"fed":{"picks":[`+pick(hash, nil)+`]}}`)
 		}},
