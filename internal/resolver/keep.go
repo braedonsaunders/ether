@@ -47,7 +47,7 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 	ctx, coverage := core.WithSearchCoverage(ctx)
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
-	return s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	return s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		var rows []core.Release
 		var incomplete error
 		if s.indexer != nil {
@@ -111,10 +111,12 @@ func (s *Service) keepVerdict(coverage *core.SearchCoverage, gather *core.Search
 // request together with what the library has, and returns the rows Keep would
 // take, best first. ctx carries keepLane's marks and a coverage record of t's
 // own. normalize prepares the library's rows, normalizeSearchResults or
-// normalizedRows; nil leaves them out. ask returns rows prepared the same way and, for after the
+// normalizedRows; nil leaves them out. said has torrents that somebody offers t, with
+// what their source says beside the name, by hash: a library's row or a strict pin of
+// one is judged with that too (withSaid). ask returns rows prepared the same way and, for after the
 // library was read, the sources' verdict. It is not called while a strict pin
 // chooses t's release or while t's numbering is not known.
-func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, ask func(context.Context, core.SearchRequest) ([]core.Release, func() error)) ([]core.Release, error) {
+func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, said map[string]core.Release, ask func(context.Context, core.SearchRequest) ([]core.Release, func() error)) ([]core.Release, error) {
 	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
 	if !ok {
 		return nil, ErrUnknownProfile
@@ -149,7 +151,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		if normalize != nil {
 			library, _ := s.libraryReleases(ctx, req, search)
 			for _, r := range normalize(search, library) {
-				rows = withRelease(rows, r)
+				rows = withRelease(rows, withSaid(r, said))
 			}
 		}
 	}
@@ -159,7 +161,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		core.NotePrivate(ctx, []core.Release{pin.Release}) // a stored pin's privacy counts after a restart
 	}
 	if strict {
-		rows = []core.Release{pin.Release}
+		rows = []core.Release{withSaid(pin.Release, said)}
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -205,6 +207,29 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		s.ruledOutForKeep(review, t, p, rows, ranked, gated, trace)
 	}
 	return out, incomplete
+}
+
+// withSaid is r, another source's row or a stored one of a torrent, with what the
+// source that offers the torrent says of it beside its name: when it was posted, whose
+// it is and its languages. An owner's own match of a file says better whose it is.
+func withSaid(r core.Release, said map[string]core.Release) core.Release {
+	from, ok := said[r.TorrentInfoHash()]
+	if !ok || r.Protocol != core.ProtocolTorrent {
+		return r
+	}
+	r.Private = r.Private || from.Private
+	if from.TitleIDs != (core.IDs{}) && !r.OwnerMatch {
+		r.TitleIDs, r.TitleIDsEchoed = from.TitleIDs, from.TitleIDsEchoed
+	}
+	if !from.PubDate.IsZero() {
+		r.PubDate = from.PubDate
+	}
+	if from.SourceLanguage != "" {
+		r.SourceLanguage = from.SourceLanguage
+	}
+	r = parsedRow(r)
+	r.Info.Languages = releaseparse.MergeStatedAudio(r.Info, parsedRow(from).Info.Languages)
+	return r
 }
 
 // keepTakes reports whether Keep ranks releases of this protocol.

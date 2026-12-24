@@ -113,7 +113,7 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(con
 		if n, ok := s.KeepSeason(e); !ok || n != season {
 			return nil, core.ErrNotFound
 		}
-		return s.rankSeasonRows(ctx, e, profile, review, normalizedRows, func() ([]core.Release, error) {
+		return s.rankSeasonRows(ctx, e, profile, review, normalizedRows, nil, func() ([]core.Release, error) {
 			ask()
 			return rows, incomplete
 		})
@@ -138,12 +138,12 @@ func seasonRows(rows []core.Release) []core.Release {
 }
 
 // rankSeasonRows ranks what found gives, a season's rows (seasonRows) and why they
-// are not all, for one episode of it. normalize is as in rankForKeep.
-func (s *Service) rankSeasonRows(ctx context.Context, e *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, found func() ([]core.Release, error)) ([]core.Release, error) {
+// are not all, for one episode of it. normalize and said are as in rankForKeep.
+func (s *Service) rankSeasonRows(ctx context.Context, e *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, said map[string]core.Release, found func() ([]core.Release, error)) ([]core.Release, error) {
 	// The episode's own record: what is not known of one episode says nothing
 	// about the next.
 	ctx, own := core.WithSearchCoverage(ctx)
-	return s.rankForKeep(ctx, e, profile, review, normalize, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	return s.rankForKeep(ctx, e, profile, review, normalize, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		rows, incomplete := found()
 		return normalizedRows(search, rows), func() error {
 			return errors.Join(incomplete, s.keepVerdict(own, core.SearchGatherFrom(ctx), nil))

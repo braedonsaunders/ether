@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/animemap"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -329,5 +330,83 @@ func TestLoadAnimeNames(t *testing.T) {
 			t.Errorf("%s: its names are not loaded", name)
 		}
 		_ = s.Close()
+	}
+}
+
+// What a feed says of a torrent beside its name counts for the job that is offered it
+// as it did when the feed was read, also where the library has the torrent or a strict
+// pin chooses it: neither says any of it.
+func TestOfferIsJudgedByWhatTheFeedSaid(t *testing.T) {
+	film := *matrixTitle()
+	film.Language = "en"
+	episode := lanternEpisode(2, 1)
+	episode.Language = "en"
+	const quality = ".1080p.WEB-DL.H264-GRP"
+	kinds := map[string]struct {
+		title        *core.Title
+		named, other string // the title's own name and one that is not its
+		ids          core.IDs
+	}{
+		"film":    {&film, "The.Signal.1999", "Le.Signe.1999", core.IDs{TMDB: 603}},
+		"episode": {episode, "Paper.Lanterns.S02E01", "Lampions.S02E01", core.IDs{TVDB: 9077}},
+		"season":  {episode, "Paper.Lanterns.S02", "Lampions.S02", core.IDs{TVDB: 9077}},
+	}
+	stated := func(r *core.Release, languages ...string) {
+		r.Info = releaseparse.Parse(r.Name)
+		r.Info.Languages = releaseparse.MergeStatedAudio(r.Info, languages)
+	}
+	s, idx := seasonService(t)
+	library, _ := seasonService(t)
+	pinned, _ := seasonService(t)
+	services := map[string]*Service{"": s, "library": library, "pin": pinned}
+	for _, c := range []struct {
+		name, tag string
+		other     bool // the name alone does not say whose it is; of a film it has to
+		says      func(r *core.Release, ids core.IDs)
+		take      bool
+	}{
+		{"nothing", "", false, func(*core.Release, core.IDs) {}, true},
+		{"when it was posted", "", false, func(r *core.Release, _ core.IDs) { r.PubDate = time.Now().Truncate(time.Millisecond) }, true},
+		{"whose it is", "", true, func(r *core.Release, ids core.IDs) { r.TitleIDs = ids }, true},
+		{"that it is another's", "", false, func(r *core.Release, _ core.IDs) { r.TitleIDs = core.IDs{TMDB: 5, TVDB: 5} }, false},
+		{"a language more", ".FRENCH", false, func(r *core.Release, _ core.IDs) { stated(r, "en") }, true},
+		{"another language", "", false, func(r *core.Release, _ core.IDs) { stated(r, "de") }, false},
+		{"its source's language", ".DUAL", false, func(r *core.Release, _ core.IDs) { r.SourceLanguage = "pt-BR" }, true},
+		{"that it is private", "", false, func(r *core.Release, _ core.IDs) { r.Private = true }, true},
+	} {
+		for kind, k := range kinds {
+			for _, also := range []string{"", "library", "pin"} {
+				name, take := k.named, c.take
+				if c.other {
+					name, take = k.other, take && kind != "film"
+				}
+				row := lanternRow("one", name+c.tag+quality, 6000)
+				row.PubDate = time.Time{}
+				bare := parsedRow(row)
+				c.says(&row, k.ids)
+				s := services[also]
+				switch also {
+				case "library":
+					s.vault = &replayVault{entries: []vault.Entry{{Key: vault.TorrentKey(row.InfoHash), Kind: vault.KindTorrent, Name: row.Name, Size: row.Size, Health: vault.HealthOK}}}
+				case "pin":
+					if _, err := s.PinWithFallback(t.Context(), k.title.Key, "", bare, "", false); err != nil {
+						t.Fatal(err)
+					}
+				}
+				read := s.RankFedForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: k.title, Profile: "1080p"}}, []core.Release{row}, never)[0]
+				offer := row
+				offer.TitleIDs, offer.Target = core.IDs{}, &core.ReleaseTarget{ReportedIDs: row.TitleIDs} // as the job carries them
+				given, err := s.OfferedForKeep(t.Context(), k.title, "1080p", offer)
+				if read.Err != nil || err != nil || len(read.Eligible) > 0 != take || len(given) > 0 != take || len(idx.asked) != 0 {
+					t.Errorf("%s, %s, %q: the feed's %v %v, the job's %v %v", c.name, kind, also, names(read.Eligible), read.Err, names(given), err)
+				}
+				for _, r := range append(read.Eligible, given...) {
+					if r.TorrentInfoHash() != row.InfoHash || !r.PubDate.Equal(row.PubDate) || r.TitleIDs != row.TitleIDs || r.Private != row.Private || r.SourceLanguage != row.SourceLanguage ||
+						!slices.Equal(r.Info.Languages, parsedRow(row).Info.Languages) {
+						t.Errorf("%s, %s, %q: %+v", c.name, kind, also, r)
+					}
+				}
+			}
+		}
 	}
 }

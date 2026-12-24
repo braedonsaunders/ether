@@ -2100,14 +2100,20 @@ func (s *Service) normalizeSearchResults(req core.SearchRequest, results []core.
 	return results
 }
 
+// parsedRow is r with what its name says, unless somebody has read that already.
+func parsedRow(r core.Release) core.Release {
+	if r.Info.Title == "" && r.Info.Height == 0 && r.Info.Source == core.SourceUnknown {
+		r.Info = releaseparse.Parse(r.Name)
+	}
+	return r
+}
+
 // normalizedRows is normalizeSearchResults without a trace of the search.
 func normalizedRows(req core.SearchRequest, results []core.Release) []core.Release {
 	// Indexers can return the same result slice to concurrent searches.
 	results = slices.Clone(filterOutPlaceholders(expandReleaseFallbacks(results)))
 	for i := range results {
-		if results[i].Info.Title == "" && results[i].Info.Height == 0 && results[i].Info.Source == core.SourceUnknown {
-			results[i].Info = releaseparse.Parse(results[i].Name)
-		}
+		results[i] = parsedRow(results[i])
 		// Target torrents at the wanted episode here, once, so every
 		// consumer (ranking, pins, the console's release memory, variants)
 		// sees the same per-episode release ID.

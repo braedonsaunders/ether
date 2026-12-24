@@ -13,7 +13,7 @@ import (
 // stored profile, as SearchForKeep and a season search rank what they find: with
 // the same gates, blocks, pins and limits. The row for t is among those returned
 // if Keep would take it, by its torrent: a strict pin of the same one gives the
-// pinned row. No indexer is asked. rel can come as it was ranked for
+// pinned row, and the library can give its own, each with what rel says of it. No indexer is asked. rel can come as it was ranked for
 // an episode: it is judged as the whole torrent, with the title IDs its source
 // reported (its target has them), and gets t's own target.
 func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile string, rel core.Release) ([]core.Release, error) {
@@ -34,7 +34,8 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 	}
 	rel = askedAsPack(rel)
 	core.NotePrivate(ctx, []core.Release{rel})
-	rows, err := s.rankForKeep(ctx, t, profile, nil, normalizedRows, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	said := map[string]core.Release{rel.TorrentInfoHash(): rel}
+	rows, err := s.rankForKeep(ctx, t, profile, nil, normalizedRows, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		return normalizedRows(search, []core.Release{rel}), func() error { return nil }
 	})
 	if pinned && err == core.ErrSourceUnavailable && !core.SearchCoverageFrom(ctx).MissingEvidence() {
@@ -54,7 +55,7 @@ func (s *Service) StoredForKeep(ctx context.Context, t *core.Title, profile stri
 	ctx, _ = core.WithSearchCoverage(ctx)
 	ctx, _, _ = core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
-	return s.rankForKeep(ctx, t, profile, nil, s.normalizeSearchResults, func(context.Context, core.SearchRequest) ([]core.Release, func() error) {
+	return s.rankForKeep(ctx, t, profile, nil, s.normalizeSearchResults, nil, func(context.Context, core.SearchRequest) ([]core.Release, func() error) {
 		return nil, func() error { return nil }
 	})
 }
@@ -130,26 +131,17 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	ctx, stop := context.WithTimeout(ctx, keepSearchTime)
 	defer stop()
 	ctx, coverage := core.WithSearchCoverage(ctx)
-	ranked, err := s.rankSeasonRows(ctx, t, e.Profile, review, nil, func() ([]core.Release, error) { return rows, nil })
+	ranked, err := s.rankSeasonRows(ctx, t, e.Profile, review, nil, brought, func() ([]core.Release, error) { return rows, nil })
 	if review.Strict && err == core.ErrSourceUnavailable && !coverage.MissingEvidence() {
 		return nil, nil // the pinned one is among them, and does not fit
 	}
-	// A pin is stored without all that the feed says of the torrent, and can be
-	// another by now.
+	// The pin can be another by now.
 	ranked = slices.DeleteFunc(ranked, func(r core.Release) bool {
 		_, ok := brought[r.TorrentInfoHash()]
 		return !ok && r.Protocol == core.ProtocolTorrent
 	})
 	for i := range ranked {
-		r := &ranked[i]
-		from := brought[r.TorrentInfoHash()]
-		r.Private = r.Private || from.Private
-		if r.TitleIDs == (core.IDs{}) {
-			r.TitleIDs, r.TitleIDsEchoed = from.TitleIDs, from.TitleIDsEchoed
-		}
-		if r.PubDate.IsZero() {
-			r.PubDate = from.PubDate
-		}
+		ranked[i].Private = ranked[i].Private || brought[ranked[i].TorrentInfoHash()].Private
 	}
 	return ranked, err
 }
