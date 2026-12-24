@@ -46,7 +46,7 @@ func TestIntegrationEnvironmentLocksKeepConsoleSettings(t *testing.T) {
 		!slices.Equal(got.Plex.EffectiveCustomURLs(), []string{"http://192.168.1.5:32400"}) {
 		t.Fatalf("missing effective environment values")
 	}
-	if got := len(store.EnvironmentLocks()); got != len(integrationEnvironment)+7 {
+	if got := len(store.EnvironmentLocks()); got != len(integrationEnvironment)+8 {
 		t.Fatalf("reported %d environment locks", got)
 	}
 	err = store.Update(func(c *Config) error {
