@@ -1265,7 +1265,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 }
 
 // lostPick is what the job that puts h back for t carries: what the copy was
-// chosen as, the file by its path and size, the number the episode had then,
+// chosen as and by which name, the file by its path and size, the number the episode had then,
 // whether a person picked it, and the account it goes to.
 func (s *Store) lostPick(ctx context.Context, t lostTitle, h Hold) (Pick, error) {
 	about, _, err := s.About(ctx, t.KeepID, t.TitleKey)
@@ -1276,9 +1276,13 @@ func (s *Store) lostPick(ctx context.Context, t lostTitle, h Hold) (Pick, error)
 	if err != nil {
 		return Pick{}, err
 	}
+	was, err := s.BoundCopy(ctx, t.KeepID, t.TitleKey)
+	if err != nil {
+		return Pick{}, err
+	}
 	rel := t.release(h)
 	return Pick{Version: 1, Source: repairSource, Release: rel.ID, Content: rel.InfoHash, Target: string(target),
-		Name: h.Name, Size: h.Size, Episode: about.id(), By: cmp.Or(t.BoundBy, BoundByMatch), FileSize: t.FileSize, Account: t.loss.account}, nil
+		Name: was.Name, Size: h.Size, Episode: about.id(), By: cmp.Or(t.BoundBy, BoundByMatch), FileSize: t.FileSize, Account: t.loss.account}, nil
 }
 
 // repairSource is the source of a release that is put back: Keep's own record.

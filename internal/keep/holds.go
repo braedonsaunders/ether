@@ -155,12 +155,18 @@ VALUES(?,'usenet',?,?,?,?,?,?) ON CONFLICT(protocol,content_key) DO UPDATE SET
 			return err
 		}
 		var moved []any // bindings lockRekey locked, whose jobs lose their revision
-		err = st.each(ctx, `UPDATE keep_bindings SET hold_id=?,revision=revision+1 WHERE hold_id=? RETURNING keep_id,title_key`, func(rows *sql.Rows) error {
+		set, args := `hold_id=?,revision=revision+1`, []any{out.ID}
+		if ok, err := st.applied(ctx, "keep", upgradeStep); err != nil {
+			return err
+		} else if ok { // each keeps the name it was chosen by
+			set, args = set+`,named_hold=CASE WHEN named_hold=hold_id THEN ? ELSE named_hold END`, append(args, out.ID)
+		}
+		err = st.each(ctx, `UPDATE keep_bindings SET `+set+` WHERE hold_id=? RETURNING keep_id,title_key`, func(rows *sql.Rows) error {
 			var keep, title int64
 			err := rows.Scan(&keep, &title)
 			moved = append(moved, keep, title)
 			return err
-		}, out.ID, id)
+		}, append(args, id)...)
 		if err == nil {
 			err = st.releaseParked(ctx, parked)
 		}
@@ -460,6 +466,13 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 		} else if ok {
 			set += `ever_held=1,`
 		}
+	}
+	if ok, err := s.applied(ctx, "keep", upgradeStep); err != nil {
+		return err
+	} else if ok {
+		// What this title's choice calls it was written to the hold just before.
+		set += `release_name=COALESCE((SELECT name FROM keep_holds WHERE id=?),''),named_hold=?,`
+		args = append(args, b.HoldID, b.HoldID)
 	}
 	return changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,`+set+`revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, append(args, b.KeepID, b.TitleKey, b.Revision)...))
 }

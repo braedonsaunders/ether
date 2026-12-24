@@ -100,14 +100,18 @@ func (s Service) UpgradeTarget(ctx context.Context, k Keep, row TitleRow) (core.
 	if s.Target == nil || s.StoredTitle == nil || row.HoldID == 0 {
 		return core.KeepTarget{}, false
 	}
-	if _, hidden := ShownName(row.Hold.Name); hidden {
+	held, err := s.Store.BoundCopy(ctx, k.ID, row.TitleKey)
+	if err != nil {
+		return core.KeepTarget{}, false
+	}
+	if _, hidden := ShownName(held.Name); hidden {
 		return core.KeepTarget{State: core.KeepTargetUnknown, Why: core.KeepWhyUnknownCopy}, true
 	}
 	t, err := s.StoredTitle(ctx, row.TitleKey)
 	if err != nil || t == nil {
 		return core.KeepTarget{}, false
 	}
-	target, err := s.Target(t, k.Profile, row.Hold.Name)
+	target, err := s.Target(t, k.Profile, held.Name)
 	return target, err == nil
 }
 

@@ -231,7 +231,7 @@ var tierUntouchedTables = []string{
 	// source. Other keep metadata carries no title keys; an open dispatch
 	// names its job's title only to find it, and is removed when settled.
 	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches", "keep_candidates", "keep_list", "keep_list_reads", "keep_copy_turns", "keep_exclusions", "keep_season_searches", "keep_season_candidates", "keep_seasons", "keep_show_choices", "keep_alerts", "keep_lists", "keep_account_full",
-	"keep_losses", "keep_repairs", // A loss names a keep, a repair its torrent.
+	"keep_losses", "keep_repairs", "keep_replaced", // A loss names a keep, a repair its torrent, a replaced copy both.
 	"keep_grabs", // Download receipts name releases, not titles.
 	// Per-viewer Home generations hold no title references.
 	"state_watch_listing", "state_continue_hidden_revision", "state_playlists_revision", "watchlist_items_revision",
