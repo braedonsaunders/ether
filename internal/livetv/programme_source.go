@@ -160,6 +160,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 		ChannelReadyRelease(context.Context, *core.User, core.RatingKey, core.ClientCaps) (string, bool)
 	})
 	recovering := recoveryTried != nil
+	none := p.s.knownUnavailable(ctx, programme.Item.Key)
 	p.sourceMu.Lock()
 	first := caps
 	if !recovering && !state.smallFirst && len(state.excluded[programme.Item.Key]) == 0 {
@@ -169,7 +170,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 	skip := missing(programme.Item.Key)
 	// gone is that there is no copy of the title: no substitute takes its place.
 	movesUp := !recovering && !state.played && !outputNow().Before(programme.Start) && p.movesUpLocked(programme)
-	gone := skip && movesUp
+	gone := (skip || none) && movesUp
 	// ends is that a file of unknown length can end at this place. Before it, or
 	// while nothing says so, one that ran out only broke off: it goes on when it can,
 	// and no other title takes its place.
@@ -197,7 +198,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 		}()
 	}
 	pinned := programme.Item.BreakReleaseID != "" && len(programme.Item.BreakPointsMS) > 0
-	if !recovering && !skip && !p.s.knownUnavailable(ctx, programme.Item.Key) && p.s.allowed(ctx, &p.user, c, &programme) {
+	if !recovering && !skip && !none && p.s.allowed(ctx, &p.user, c, &programme) {
 		id := ""
 		if hasReady && !pinned {
 			p.sourceMu.Lock()
@@ -215,7 +216,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 	// Readiness is queried only from bounded local evidence. A concurrently
 	// finishing active-viewer validation may make a substitute eligible here.
 	launchReady := func() bool {
-		if broken || (pinned && !recovering) || !hasReady {
+		if broken || gone || (pinned && !recovering) || !hasReady {
 			return false
 		}
 		pending := false

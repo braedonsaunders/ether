@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 func filmChannel(id string, films int, listed time.Duration) Channel {
@@ -660,5 +661,42 @@ func TestChannelWithFixedTimesKeepsItsPlan(t *testing.T) {
 	c.lengths = newTitleLengths(map[core.RatingKey][]titleLength{c.Items[4].Key: {{now.Add(-24 * time.Hour).UnixMilli(), (time.Hour).Milliseconds(), 0}}}, nil, "")
 	if after := Schedule(c, now, now.Add(48*time.Hour)); !slices.Equal(airingsOf(after), airingsOf(before)) {
 		t.Error("lengths from before count")
+	}
+}
+
+// A deleted episode that is found missing only at its turn gives way to the next
+// one, which doesn't stand in its place as well: neither on air nor in the guide.
+func TestDeletedEpisodeIsNotReplacedByTheNextOne(t *testing.T) {
+	now := time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC)
+	c := filmChannel("short", 4, 2*time.Minute)
+	missing := c.Items[1].Key
+	pb := &eveningPlayback{titles: map[core.RatingKey]eveningTitle{}, programmeSourcePlayback: programmeSourcePlayback{ready: map[core.RatingKey]string{}}}
+	for _, item := range c.Items {
+		pb.titles[item.Key] = eveningTitle{listed: 2 * time.Minute, real: 2 * time.Minute, missing: item.Key == missing}
+		if item.Key != missing {
+			pb.ready[item.Key] = "own file"
+		}
+	}
+	var copies knownCopies
+	copies.Store(missing, true)
+	f := smallBroadcastFormat()
+	runner := &broadcastFakeRunner{decoder: func(context.Context, transcode.DecoderRequest) (transcode.Decoder, error) {
+		return &broadcastFakeDecoder{format: f, closed: make(chan struct{}), value: 90}, nil
+	}}
+	s := testService(t, Options{Playback: pb, Availability: &copies, Now: func() time.Time { return now }})
+	if _, err := s.SaveChannel(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: f, runner: runner, sourceKbps: 3000}
+	airing := Programme{ID: "missing", ChannelID: c.ID, Start: now, End: now.Add(2 * time.Minute), Item: c.Items[1]}
+	plan := p.programme(airing)
+	if d, _, err := p.openProgrammeSources(t.Context(), c, airing, plan, nil); err == nil {
+		t.Fatalf("%s is on in its place", d.(*overlayDecoder).policy.programme.Item.Title)
+	}
+	if _, card := p.tailPlan(plan.id); !card {
+		t.Error("it doesn't give way")
+	}
+	if got := s.readyProgrammes(c, []Programme{airing}); got[0].Item.Key != missing {
+		t.Errorf("the guide has %s in its place", got[0].Item.Title)
 	}
 }
