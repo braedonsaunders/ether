@@ -740,20 +740,111 @@ describe("a viewer's watchlist", () => {
       { problemsEmpty: true, ...opts },
     );
 
-  it("can be kept while it is empty", async () => {
+  const choice = () =>
+    screen.findByRole("group", { name: "What is added to this watchlist" }, WAIT);
+  const chosen = (row: HTMLElement) =>
+    within(row)
+      .getAllByRole("radio")
+      .filter((radio) => (radio as HTMLInputElement).checked)
+      .map((radio) => radio.closest("label")?.textContent);
+
+  it("has one choice, which is nothing until it is made", async () => {
     const { fake } = at(keptListsServer(), 2);
-    const row = await screen.findByRole("group", { name: "Kept titles" }, WAIT);
-    expect(row).toHaveTextContent("Off");
-    expect(within(row).getByRole("button", { name: "Keep titles" })).toBeInTheDocument();
+    const row = await choice();
+    expect(chosen(row)).toEqual(["Do nothing"]);
+    expect(within(row).getAllByRole("radio")).toHaveLength(3);
     expect(await screen.findByText("Nothing on the watchlist", {}, WAIT)).toBeInTheDocument();
     expect(reads(fake)[0]?.path).toBe("/kept-lists?source=watchlist%3A2");
+  });
+
+  it("asks for what is added, and stops after a question", async () => {
+    const { fake } = at(keptListsServer(), 2);
+    const row = await choice();
+    pick(row, "Ask me before it is kept");
+    await screen.findByText("What was on it before is not asked for.", {}, WAIT);
+    expect(chosen(row)).toEqual(["Ask me before it is kept"]);
+    expect(screen.getByRole("link", { name: "Open requests" })).toHaveAttribute(
+      "href",
+      "/releases/pinned",
+    );
+    pick(row, "Do nothing");
+    await screen.findByText("Open requests stay until you answer them.", {}, WAIT);
+    fireEvent.click(screen.getAllByRole("button", { name: "Stop asking" }).at(-1)!);
+    await waitFor(() => expect(chosen(row)).toEqual(["Do nothing"]), WAIT);
+    expect(bodies(fake, "PUT", "/kept-lists/asks")).toEqual([
+      { source: "watchlist:2", asks: true },
+      { source: "watchlist:2", asks: false },
+    ]);
+  });
+
+  it("is kept by itself only after its preview, and then does not ask", async () => {
+    const s = keptListsServer();
+    s.at.asking = [{ source: "watchlist:2", viewer: 2, waiting: 3 }];
+    const { fake } = at(s, 2);
+    const row = await choice();
+    expect(await screen.findByText("3 more wait, because ten are open.")).toBeInTheDocument();
+    pick(row, "Keep it");
+    const panel = await screen.findByRole("dialog", {}, WAIT);
+    expect(puts(fake)).toEqual([]);
+    expect(chosen(row)).toEqual(["Ask me before it is kept"]);
+    await later(panel, "Keep 344 titles");
+    press(panel, "Keep 344 titles");
+    await later(panel, "Stop keeping");
+    expect(chosen(row)).toEqual(["Keep it"]);
+  });
+
+  it("asks instead of keeping after a question", async () => {
+    at(keptListsServer(listed({ source: "watchlist:2" })), 2);
+    const row = await choice();
+    expect(chosen(row)).toEqual(["Keep it"]);
+    pick(row, "Ask me before it is kept");
+    await screen.findByText(STOPS, {}, WAIT);
+    fireEvent.click(screen.getAllByRole("button", { name: "Stop keeping" }).at(-1)!);
+    await waitFor(() => expect(chosen(row)).toEqual(["Ask me before it is kept"]), WAIT);
+  });
+
+  it("cannot be made to ask while Keep is off, and says why", async () => {
+    const s = keptListsServer();
+    s.at.missing = ["keep"];
+    at(s, 2);
+    const ask = within(await choice()).getByRole("radio", { name: "Ask me before it is kept" });
+    expect(ask).toBeDisabled();
+    expect(ask).toHaveAccessibleDescription("Keep is switched off on this server.");
+  });
+
+  it("can still end the asking while Keep is off", async () => {
+    const s = keptListsServer();
+    s.at.missing = ["keep"];
+    s.at.asking = [{ source: "watchlist:2", viewer: 2, waiting: 0, trouble: "rests" }];
+    at(s, 2);
+    const row = await choice();
+    expect(
+      await screen.findByText("This person is switched off. Nothing is asked for meanwhile."),
+    ).toBeInTheDocument();
+    pick(row, "Do nothing");
+    await screen.findByText("Open requests stay until you answer them.", {}, WAIT);
+    fireEvent.click(screen.getAllByRole("button", { name: "Stop asking" }).at(-1)!);
+    await waitFor(() => expect(chosen(row)).toEqual(["Do nothing"]), WAIT);
+  });
+
+  it("says why the choice was refused", async () => {
+    const s = keptListsServer();
+    s.at.write = () => refuse(409, "older_server");
+    at(s, 2);
+    const row = await choice();
+    pick(row, "Ask me before it is kept");
+    expect(
+      (await screen.findAllByText("Update all Ether servers first.", {}, WAIT)).length,
+    ).toBeGreaterThan(0);
+    expect(chosen(row)).toEqual(["Do nothing"]);
   });
 
   it("links to the viewers' watchlists while they are switched off", async () => {
     const s = keptListsServer();
     s.at.now = { keepable: false, why: "watchlists-off" };
     at(s, 2);
-    const panel = await openDrawer("Keep titles");
+    pick(await choice(), "Keep it");
+    const panel = await screen.findByRole("dialog", {}, WAIT);
     const link = await within(panel).findByRole("link", { name: "Turn it on in Viewers" }, WAIT);
     expect(link).toHaveAttribute("href", "/viewers/watchlists");
     expect(within(panel).queryByRole("button", { name: /^Keep/ })).toBeNull();
@@ -765,6 +856,7 @@ describe("a viewer's watchlist", () => {
       3,
       admins("sources.manage", "viewers.view", "library.view"),
     );
+    for (const radio of within(await choice()).getAllByRole("radio")) expect(radio).toBeDisabled();
     const panel = await openDrawer("Kept titles");
     await within(panel).findByText("Everything", {}, WAIT);
     expect(within(panel).queryByRole("button", { name: "Stop keeping" })).toBeNull();

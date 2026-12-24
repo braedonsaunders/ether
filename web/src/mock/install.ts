@@ -54,7 +54,7 @@ export function installMockBackend(): void {
     collectionBulkDemo: params.get("collections") === "bulk",
     collectionMemberDemo: params.get("collections") === "members",
     collectionBuildDemo: params.get("collections") === "build",
-    // `?keptLists=off|on|asks|trouble|missing|keepoff|unbuilt|unread|large` previews lists that are kept.
+    // `?keptLists=off|on|asks|trouble|missing|keepoff|unbuilt|unread|large|requests` previews lists that are kept.
     keptLists: KEPT_LIST_SCENES.find((scene) => scene === params.get("keptLists")),
     // `?keptCopy=below|picked|frozen|better|off|…` previews the copy of a kept title.
     keptCopy: KEPT_COPY_SCENES.find((scene) => scene === params.get("keptCopy")),

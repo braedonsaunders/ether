@@ -809,6 +809,34 @@ whether it can be played:
 A kept movie stands at its digital release, or at its cinema date while no other is known.
 Press **Kept** (on a phone under **Filter**) to see nothing else.
 
+### Let people ask for titles
+
+A person asks for a film or a show by adding it to their own watchlist, in whatever app
+they use. You choose for each person what happens then: open the person under **Viewers**,
+then **Lists & alerts**, and look for **What is added to this watchlist**.
+
+- **Do nothing** is what it is at first.
+- **Ask me before it is kept** brings you a request for each title that is added from then
+  on. What was on the watchlist before is not asked for.
+- **Keep it** keeps every title without a question.
+
+Requests wait under **Releases › Pinned**, and **Notifications** can tell you of new ones.
+Nothing is searched for before you say yes. With a yes you can choose another quality
+profile, or only a part of a show. With a no you can leave a word, and the title is not asked
+for again by that person until you choose **Allow again**. If you ended the asking for a
+person and began it again since, what is on their watchlist counts as there before: then
+**Allow again** brings no new request until they take the title off and add it again later.
+
+A person has at most ten open requests; the rest of their watchlist waits its turn. If they
+take a title off the watchlist before you answer, the request goes too, but only after three
+days, when Ether has read the watchlist several times without it. If you change your
+choice for a person, what they asked by then still waits for your answer, unless their
+watchlist now keeps it. While a person is switched off, nothing more is asked for. A name
+marked **cannot see it now** is of somebody who is switched off or whose restrictions leave
+the title out: you can still say yes, but they are not told. People see what became
+of their requests on their own page under **Account**, and hear once that a title is there or
+was refused if they have alerts switched on.
+
 ## Edit settings
 
 Use an **Edit** or **Create** action to open a drawer, make changes and save. Start with the settings relevant to

@@ -162,7 +162,7 @@ export function KeepListChoice({
   );
 }
 
-function Option({
+export function Option({
   name,
   checked,
   disabled,

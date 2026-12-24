@@ -104,6 +104,7 @@ import { createSitesMock } from "./sites";
 import { createTrashMock } from "./trash";
 import { createCacheMock } from "./cache";
 import { createKeptCopyMock, type KeptCopyScene } from "./keptCopy";
+import { createKeptRequestsMock } from "./keptRequests";
 import { KEPT_LIST_COLLECTION, createKeptListsMock, type KeptListScene } from "./keptLists";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
@@ -1311,6 +1312,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const preloadPreview = previewParams.get("preloadPreview");
   const keptListsMock = createKeptListsMock(opts.keptLists);
   const keptCopyMock = createKeptCopyMock(opts.keptCopy);
+  const keptRequestsMock = createKeptRequestsMock(opts.keptLists === "requests");
   const cacheMock = createCacheMock(
     opts.cacheRestart,
     (key) => byKey.get(String(key))?.title,
@@ -6623,6 +6625,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (kept) return json(kept.body, kept.status);
     const copy = keptCopyMock(method, seg, url.searchParams.has("details"));
     if (copy) return json(copy.body, copy.status);
+    const asked = keptRequestsMock(method, "/" + seg.join("/"), body, url.searchParams);
+    if (asked) return json(asked.body, asked.status);
 
     const site = sites.handle(method, seg, body, state.config);
     if (site) return json(site.body, site.status);
