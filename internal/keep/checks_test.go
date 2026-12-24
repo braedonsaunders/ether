@@ -382,6 +382,18 @@ func TestNZBRecordChanged(t *testing.T) {
 	check(t, p.s.WriteNZBCheck(ctx, c, "s", good, 1))
 	p.state(films[0], "s", "ready")
 	changed(false)
+
+	// Neither a pin on another release nor what became of the record since changes why.
+	must(p.db.ExecContext(ctx, `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'another','{}',1)`, int64(films[0].TitleKey)))
+	if r := p.row(films[0], "s"); r.PinMet || r.NZB.Why != "" || r.State.Kind == Ready || r.State.Detail == Unconfirmed {
+		t.Errorf("a strict pin on another: %s, %+v", r.State, r.NZB)
+	}
+	must(p.db.ExecContext(ctx, `DELETE FROM resolver_pins`))
+	must(p.db.ExecContext(ctx, `UPDATE keep_routes SET status='gone' WHERE item_id=?`, NZBItem("a.mkv")))
+	check(t, p.v.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{postedFile("a.mkv", 5), postedFile("b.mkv", 1<<20)}}))
+	if r := p.row(films[0], "s"); r.NZB.Why != "" || r.State.Detail == Unconfirmed {
+		t.Errorf("lost: %s, %+v", r.State, r.NZB)
+	}
 }
 
 // Among many copies each question goes by its own index, and the accounts' never

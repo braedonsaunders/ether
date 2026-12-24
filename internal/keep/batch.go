@@ -641,21 +641,23 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		row.Hold.ReleaseID = b.ReleaseID
 		pin, pinned := strict[b.TitleKey]
 		row.Pin, row.PinMet = in.Pin, pinned && b.ReleaseID != "" && b.ReleaseID == pin
+		described := payload[key{b.KeepID, b.TitleKey}] && row.Hold.VaultKey == row.Hold.vaultKey()
 		switch {
 		case pinned && (b.ReleaseID == "" || b.ReleaseID != pin):
 			// A strict pin applies to every source.
 		case e.Configured != nil:
-			in.Payload = payload[key{b.KeepID, b.TitleKey}] && row.Hold.VaultKey == row.Hold.vaultKey()
+			in.Payload = described
 		default:
 			in.Payload = row.Hold.VaultKey != "" && e.Payload != nil && e.Payload(row.Hold, b)
 		}
 		if c, ok := nzbs[b.HoldID][NZBItem(b.FilePath)]; ok {
 			// Its description in the vault counts as the article that is missing.
 			c.Moved = c.Moved && in.Payload
-			if !in.Payload && !c.unconfirmed {
+			changed := !described && !c.gone
+			if changed && !c.unconfirmed {
 				c.Why = NZBWhyChanged
 			}
-			row.NZB, in.Unconfirmed = &c, c.unconfirmed || !in.Payload
+			row.NZB, in.Unconfirmed = &c, c.unconfirmed || changed
 		}
 		for _, r := range row.Routes {
 			if row.NZB != nil && row.NZB.missed && r.Status != RouteGone && r.ItemID == NZBItem(b.FilePath) {
