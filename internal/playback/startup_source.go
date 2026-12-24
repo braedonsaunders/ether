@@ -55,9 +55,6 @@ func boundedStartup(ctx context.Context, caps core.ClientCaps) bool {
 var (
 	errStartupStalled = errors.New("playback candidate stalled")
 	errStartupCeiling = errors.New("playback candidate reached its time limit")
-	// errStartupArriving is a copy that ran out of time while it still arrived.
-	// Nothing is known against it.
-	errStartupArriving = fmt.Errorf("the copy still arrived: %w", core.ErrPlaybackSourceTimeout)
 )
 
 type startupAttemptKey struct{}
@@ -241,7 +238,7 @@ func (m *Manager) finishStartupAttempt(attempt context.Context, progress *startu
 	}
 	m.noteSlowStartupSource(attempt, s, res, timedOut)
 	if timedOut.arriving {
-		return nil, errStartupArriving
+		return nil, core.ErrPlaybackSourceArriving
 	}
 	return nil, core.ErrPlaybackSourceTimeout
 }

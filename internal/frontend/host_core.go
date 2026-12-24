@@ -155,6 +155,7 @@ var (
 	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
 	ErrPrepareSlow            = core.ErrPrepareSlow
 	ErrPlaybackSourceTimeout  = core.ErrPlaybackSourceTimeout
+	ErrPlaybackSourceArriving = core.ErrPlaybackSourceArriving
 	ErrPreparing              = core.ErrPreparing
 	ErrImageGrantSigning      = errors.New("could not sign artwork")
 	ErrVersionUnavailable     = core.ErrVersionUnavailable
@@ -171,6 +172,9 @@ var (
 
 // DownloadQueuedError wraps ErrDownloadQueued with optional provider queue context.
 type DownloadQueuedError = core.DownloadQueuedError
+
+// PickedVersionError names a picked version that failed and keeps the cause.
+type PickedVersionError = core.PickedVersionError
 
 // PreparingError carries a suggested retry delay for ErrPreparing.
 type PreparingError = core.PreparingError

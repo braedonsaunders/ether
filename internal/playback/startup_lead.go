@@ -110,7 +110,7 @@ func (m *Manager) openLead(ctx context.Context, s *session, res *core.Resolution
 		return r.g, nil, interrupted, nil
 	}
 	if race.g != nil {
-		r.err = errStartupArriving
+		r.err = core.ErrPlaybackSourceArriving
 	}
 	return nil, &race, interrupted, r.err
 }

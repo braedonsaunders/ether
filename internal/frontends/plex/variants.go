@@ -1171,7 +1171,7 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 	}
 	fellBack := func(issued string, err error) {
 		download, _ := ctx.Value(partDownloadCtxKey{}).(bool)
-		s.log.Info("plex part: issued release unavailable, falling back", "key", key, "release", issued, "err", err, "download", download)
+		s.log.Info("plex part: issued release unavailable, falling back", "key", key, "release", issued, "err", openCause(err), "download", download)
 	}
 	// A plugin music track's source is one copy of a track, not a version the
 	// viewer picked: on a byte-0 read when its issued release is gone it falls
@@ -1193,7 +1193,7 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 			if !frontend.IsAutoVersionSelector(selector) {
 				return nil, err
 			}
-			if !allowSlotDiscovery || !versionSourceUnavailable(err) || ctx.Err() != nil {
+			if !allowSlotDiscovery || !pinnedCopyFailed(err) || ctx.Err() != nil {
 				return nil, err
 			}
 		}

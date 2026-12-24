@@ -2,8 +2,11 @@ package plex
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -11,16 +14,16 @@ import (
 
 type exactRestartPlayback struct {
 	*fakeVariantPlayback
-	exactCalls   []string
-	staleRelease bool
+	exactCalls []string
+	exactErr   error
 }
 
 func (p *exactRestartPlayback) PrepareExactVariant(ctx context.Context, u *core.User, k core.RatingKey, caps core.ClientCaps, releaseID string) (*core.PlaySession, error) {
 	p.mu.Lock()
 	p.exactCalls = append(p.exactCalls, releaseID)
 	p.mu.Unlock()
-	if p.staleRelease {
-		return nil, core.ErrNotAvailable
+	if p.exactErr != nil {
+		return nil, p.exactErr
 	}
 	return p.PrepareVariant(ctx, u, k, caps, releaseID)
 }
@@ -30,22 +33,34 @@ func (p *exactRestartPlayback) PrepareExactVariant(ctx context.Context, u *core.
 // must reopen exactly the release that was playing.
 func TestTrackChangeRestartKeepsWatchedRelease(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		stale bool
-		want  string
+		name string
+		err  error  // of opening the watched release again
+		took bool   // playback has taken another copy after the track change
+		want string // empty: it is waited for
 	}{
 		{name: "watched release available", want: "rel-watched"},
-		{name: "watched release unavailable", stale: true, want: "rel-other"},
+		{name: "watched release unavailable", err: core.ErrNotAvailable, want: "rel-other"},
+		{name: "watched release fails with an error of its own", err: errors.New("payload missing"), want: "rel-other"},
+		{name: "usenet server down", err: errors.New("nntp 400 down"), want: "rel-other"},
+		{name: "nothing of the watched release arrives", err: core.ErrPlaybackSourceTimeout, want: "rel-other"},
+		{name: "nothing of the watched release arrives, told by playback", err: fmt.Errorf("%w: 1 releases failed (last: %w)", core.ErrNotAvailable, core.ErrPlaybackSourceTimeout), want: "rel-other"},
+		{name: "watched release still arrives", err: core.ErrPlaybackSourceArriving},
+		{name: "watched release still arrives, told by playback", err: fmt.Errorf("%w: 1 releases failed (last: %w)", core.ErrNotAvailable, core.ErrPlaybackSourceArriving)},
+		{name: "database busy", err: errors.New("database is locked")},
+		{name: "database busy, told by playback", err: fmt.Errorf("%w: %w", core.ErrPreparing, errors.New("database is locked"))},
+		{name: "watched release opens slowly", err: core.ErrPrepareSlow},
+		{name: "watched release is being prepared", err: core.ErrPreparing},
+		{name: "playback has left the watched release", err: errors.New("payload missing"), took: true, want: "rel-other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testTrackChangeRestart(t, tc.stale, tc.want)
+			testTrackChangeRestart(t, tc.err, tc.took, tc.want)
 		})
 	}
 }
 
-func testTrackChangeRestart(t *testing.T, stale bool, want string) {
+func testTrackChangeRestart(t *testing.T, openErr error, took bool, want string) {
 	t.Helper()
-	pb := &exactRestartPlayback{fakeVariantPlayback: &fakeVariantPlayback{fakePlayback: newFakePlayback(sampleInfo)}, staleRelease: stale}
+	pb := &exactRestartPlayback{fakeVariantPlayback: &fakeVariantPlayback{fakePlayback: newFakePlayback(sampleInfo)}, exactErr: openErr}
 	pb.resolution = &core.Resolution{Title: fightClub.Key, Release: core.Release{ID: "rel-watched"}}
 	f := newVariantFixture(t, pb)
 	decision := "/video/:/transcode/universal/decision?path=/library/metadata/" + fightClub.Key.String() + "&session=s1"
@@ -64,17 +79,38 @@ func testTrackChangeRestart(t *testing.T, stale bool, want string) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT status %d: %s", rec.Code, rec.Body.String())
 	}
-	for _, ps := range pb.Sessions() {
-		pb.Stop(ps.ID)
+	if took {
+		pb.mu.Lock()
+		for _, ps := range pb.sessions {
+			ps.Resolution, ps.Failovers = pb.resolution, 1
+		}
+		pb.mu.Unlock()
+	} else {
+		for _, ps := range pb.Sessions() {
+			pb.Stop(ps.ID)
+		}
 	}
 
-	if rec := f.get(t, decision); rec.Code != http.StatusOK {
+	rec = f.get(t, decision)
+	refused := rec.Code == http.StatusServiceUnavailable || // the app asks again
+		rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), `generalDecisionCode="2000"`) // the viewer presses again
+	if refused != (want == "") || !refused && rec.Code != http.StatusOK {
 		t.Fatalf("restart decision status %d: %s", rec.Code, rec.Body.String())
 	}
-	if len(pb.exactCalls) != 1 || pb.exactCalls[0] != "rel-watched" {
+	if took {
+		if len(pb.exactCalls) != 0 {
+			t.Fatalf("asks for the copy that playback has left: %v", pb.exactCalls)
+		}
+	} else if len(pb.exactCalls) != 1 || pb.exactCalls[0] != "rel-watched" {
 		t.Fatalf("exact opens = %v, want one attempt at rel-watched", pb.exactCalls)
 	}
 	ps, ok := pb.SessionFor(ownerUser.ID, "client-1", fightClub.Key)
+	if want == "" {
+		if ok {
+			t.Fatalf("gave up a copy that is only slow for %+v", ps)
+		}
+		return
+	}
 	if !ok || !ps.Resolution.MatchesVersion(want) {
 		t.Fatalf("restart source = %+v, want %s", ps, want)
 	}

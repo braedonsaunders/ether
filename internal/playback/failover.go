@@ -1467,9 +1467,7 @@ func (s *session) pickedVersionUnavailable(cause error, uncached bool) *core.Pic
 	if !uncached {
 		err = s.offer.Unavailable()
 	}
-	if s.offer.ExactChoice {
-		err.Cause = cause
-	}
+	err.Cause = cause
 	return err
 }
 

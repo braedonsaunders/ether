@@ -1,6 +1,8 @@
 package plex
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -195,18 +197,70 @@ func (s *Server) admittedSession(k playIdentityKey) (*frontend.PlaySession, bool
 // liveRelease is the release the playback session for this viewer, client
 // and title reads now (after any failover), or "".
 func (s *Server) liveRelease(userID int64, clientID string, key frontend.RatingKey) string {
+	if ps := s.livePlay(playIdentityKey{userID: userID, clientID: clientID, key: key}); ps != nil {
+		return ps.Resolution.Release.ID
+	}
+	return ""
+}
+
+func (s *Server) livePlay(k playIdentityKey) *frontend.PlaySession {
 	pb := s.playback()
 	if pb == nil {
-		return ""
+		return nil
 	}
-	ps, ok := s.admittedSession(playIdentityKey{userID: userID, clientID: clientID, key: key})
+	ps, ok := s.admittedSession(k)
 	if !ok {
-		ps, ok = pb.SessionFor(userID, clientID, key)
+		ps, ok = pb.SessionFor(k.userID, k.clientID, k.key)
 	}
 	if !ok || ps == nil || ps.PreparedOnly || ps.Resolution == nil {
-		return ""
+		return nil
 	}
-	return ps.Resolution.Release.ID
+	return ps
+}
+
+// tookOver ends a pin on a copy that playback has left for another one.
+func (t *trackRestarts) tookOver(k playIdentityKey, release string) {
+	if t == nil || !k.valid() {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e := t.m[k]; e != nil && e.pinned && e.release != release {
+		e.release, e.pinned = release, false
+	}
+}
+
+// openCause is why a copy can't be opened. What the viewer reads about a version
+// does not say it.
+func openCause(err error) error {
+	if picked := (*frontend.PickedVersionError)(nil); errors.As(err, &picked) && picked.Cause != nil {
+		return picked.Cause
+	}
+	return err
+}
+
+// pinnedCopyFailed reports that the pinned copy can't be opened, so that the
+// restart chooses again. That includes a copy of which nothing arrived in the
+// time a start has. One that is slow but still arrives is waited for, and an
+// error that says nothing about the copy, such as a busy database or a viewer
+// at the limit of streams, is answered as it is.
+func pinnedCopyFailed(err error) bool {
+	cause := openCause(err)
+	if errors.Is(cause, frontend.ErrSourceUnavailable) && errors.Is(cause, frontend.ErrPrepareSlow) {
+		return true // a host that did not answer in time
+	}
+	for _, other := range []error{
+		frontend.ErrPlaybackSourceArriving, frontend.ErrPreparing, frontend.ErrPrepareSlow, frontend.ErrJobsBusy,
+		frontend.ErrStreamLimit, frontend.ErrUnauthorized, frontend.ErrPolicyUnconfirmed,
+	} {
+		if errors.Is(cause, other) {
+			return false
+		}
+	}
+	if frontend.DatabaseBusy(cause) {
+		return false
+	}
+	return versionSourceUnavailable(err) || !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)
 }
 
 // restartRelease is the release a play of selection must open: the pinned
@@ -215,7 +269,14 @@ func (s *Server) restartRelease(ik playIdentityKey, selection string) (string, b
 	if s.isExpKindKey(ik.key) {
 		return selection, false
 	}
-	if rel, ok := s.trackRestarts.release(ik, selection, s.liveRelease(ik.userID, ik.clientID, ik.key), s.now()); ok {
+	live := ""
+	if ps := s.livePlay(ik); ps != nil {
+		live = ps.Resolution.Release.ID
+		if ps.Failovers > 0 {
+			s.trackRestarts.tookOver(ik, live)
+		}
+	}
+	if rel, ok := s.trackRestarts.release(ik, selection, live, s.now()); ok {
 		return rel, true
 	}
 	return selection, false

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,9 +33,15 @@ func (s breakingSource) ReadAt(p []byte, off int64) (int, error) {
 	return s.issue94Source.ReadAt(p, off)
 }
 
-type breakingEngine struct{ issue94Engine }
+type breakingEngine struct {
+	issue94Engine
+	gone *atomic.Pointer[error] // why the first copy can't be opened any more
+}
 
-func (breakingEngine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
+func (e breakingEngine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
+	if why := e.gone.Load(); id == "first" && why != nil {
+		return nil, *why
+	}
 	source := &issue94Source{bytes.NewReader(bytes.Repeat([]byte("x"), midfilmBytes)), id}
 	if id == "first" {
 		return breakingSource{source}, nil
@@ -53,7 +60,7 @@ func TestPlexGoesOnAtPictureInSameLanguageAfterCopyBreaks(t *testing.T) {
 		mde         bool // the app decides by itself whether it plays the file
 		first, then []string
 		during      string // picked while the first copy plays
-		want        int
+		want        int    // the track afterwards; 0: the app has stopped, so only the copy counts
 	}{
 		{"picked French", "fra", false, french, english, "", 2},
 		{"picked French by hand, app decides", "fra", true, english, english, "", 2},
@@ -62,15 +69,36 @@ func TestPlexGoesOnAtPictureInSameLanguageAfterCopyBreaks(t *testing.T) {
 		{"changed to English while it plays", "fra", true, english, english, "eng", 1},
 		{"changed to French while it plays", "", true, french, french, "fra", 1},
 		{"back to automatic while it plays", "fra", true, english, english, "automatic", 1},
+		{"changed while it plays, and the app stops first", "fra", true, english, english, "eng", 0},
 		{"picked in another version while it plays", "", true, french, french, "other version", 2},
 	} {
-		t.Run(c.name, func(t *testing.T) { goesOnInLanguage(t, c.picked, c.mde, c.first, c.then, c.during, c.want) })
+		t.Run(c.name, func(t *testing.T) {
+			goesOnInLanguage(t, c.picked, c.mde, c.first, c.then, c.during, c.want, errors.New("payload missing"), true, false)
+		})
+	}
+	// The track was changed, and the app stopped to start again. The copy of the
+	// change was well until then, and now it fails to open for this reason.
+	for _, c := range []struct {
+		name  string
+		why   error
+		waits bool
+	}{
+		{"nothing of it arrives", core.ErrPlaybackSourceTimeout, false},
+		{"its host does not answer", fmt.Errorf("debrid: %w: %w", core.ErrSourceUnavailable, core.ErrPrepareSlow), false},
+		{"it still arrives", core.ErrPlaybackSourceArriving, true},
+		{"the database is busy", errors.New("database is locked"), true},
+		{"playback is busy", core.ErrJobsBusy, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			goesOnInLanguage(t, "fra", true, english, english, "eng", 0, c.why, false, c.waits)
+		})
 	}
 }
 
 // goesOnInLanguage plays a copy whose tracks are first and goes on in one whose
 // tracks are second.
-func goesOnInLanguage(t *testing.T, picked string, mde bool, firstCopy, secondCopy []string, during string, want int) {
+func goesOnInLanguage(t *testing.T, picked string, mde bool, firstCopy, secondCopy []string, during string, want int, why error, breaks, waits bool) {
+	gone := &atomic.Pointer[error]{}
 	cfg := config.Defaults(t.TempDir())
 	cfg.Quality.Default, cfg.Quality.DefaultAway, cfg.Quality.Rules = "test", "", nil
 	cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MaxHeight: 1080}}
@@ -87,7 +115,7 @@ func goesOnInLanguage(t *testing.T, picked string, mde bool, firstCopy, secondCo
 	defer f.srv.Close()
 	tr := &issue94Transcoder{newFakeTranscoder(core.Decision{})}
 	const duration = 100 * time.Minute
-	mgr, err := playback.New(playback.Deps{Catalog: f.catalog, Resolver: rs, Engine: breakingEngine{}, Transcoder: tr,
+	mgr, err := playback.New(playback.Deps{Catalog: f.catalog, Resolver: rs, Engine: breakingEngine{gone: gone}, Transcoder: tr,
 		SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return rs.ProfileFor(c, u) },
 		NativeProbe: func(_ context.Context, source core.MediaSource) (*core.MediaInfo, error) {
 			languages := firstCopy
@@ -208,15 +236,36 @@ func goesOnInLanguage(t *testing.T, picked string, mde bool, firstCopy, secondCo
 			t.Fatalf("pick HTTP %d %s", code, body)
 		}
 	}
-	if _, body, err := request(http.MethodGet, file.Key, "Range", "bytes=100000-"); err == nil || len(body) < midfilmBytes*4/10 {
-		t.Fatalf("the copy did not break: %s: %d bytes, %v\n%s", file.Key, len(body), err, body[:min(len(body), 600)])
-	}
-	ps, _ = mgr.SessionFor(ownerUser.ID, "tv", fightClub.Key)
-	if ps == nil || ps.Resolution.Release.ID != "second" {
-		t.Fatalf("no replacement: %+v", ps)
+	gone.Store(&why)
+	if breaks {
+		if _, body, err := request(http.MethodGet, file.Key, "Range", "bytes=100000-"); err == nil || len(body) < midfilmBytes*4/10 {
+			t.Fatalf("the copy did not break: %s: %d bytes, %v\n%s", file.Key, len(body), err, body[:min(len(body), 600)])
+		}
+		ps, _ = mgr.SessionFor(ownerUser.ID, "tv", fightClub.Key)
+		if ps == nil || ps.Resolution.Release.ID != "second" {
+			t.Fatalf("no replacement: %+v", ps)
+		}
 	}
 
 	query.Del("audioStreamID")
+	if want == 0 {
+		mgr.Stop(ps.ID)
+		if waits {
+			code, body, _ := request(http.MethodGet, "/video/:/transcode/universal/decision?"+query.Encode())
+			if code != http.StatusServiceUnavailable && !strings.Contains(string(body), `generalDecisionCode="2000"`) {
+				t.Errorf("does not wait: %d\n%s", code, body)
+			}
+			if ps, _ = mgr.SessionFor(ownerUser.ID, "tv", fightClub.Key); ps != nil && ps.Resolution != nil && ps.Resolution.Release.ID == "second" {
+				t.Errorf("gives up a copy that nothing is known against: %+v", ps)
+			}
+			return
+		}
+		decide()
+		if ps, _ = mgr.SessionFor(ownerUser.ID, "tv", fightClub.Key); ps == nil || ps.Resolution.Release.ID != "second" {
+			t.Fatalf("asks for the dead copy: %+v", ps)
+		}
+		return
+	}
 	decide()
 	start := func() {
 		t.Helper()
@@ -226,6 +275,9 @@ func goesOnInLanguage(t *testing.T, picked string, mde bool, firstCopy, secondCo
 		}
 	}
 	start()
+	if ps, _ = mgr.SessionFor(ownerUser.ID, "tv", fightClub.Key); ps == nil || ps.Resolution.Release.ID != "second" {
+		t.Fatalf("does not go on in the second copy: %+v", ps)
+	}
 	tr.mu.Lock()
 	if len(tr.sessions) != 1 {
 		t.Fatalf("%d encoders", len(tr.sessions))

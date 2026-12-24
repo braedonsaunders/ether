@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +14,10 @@ var ErrPrepareSlow = errors.New("playback preparation is still running")
 
 // ErrPlaybackSourceTimeout means a startup deadline expired and preparation ended.
 var ErrPlaybackSourceTimeout = errors.New(CopyCheckTimeoutMessage)
+
+// ErrPlaybackSourceArriving is a copy that ran out of time while it still
+// arrived. Nothing is known against it.
+var ErrPlaybackSourceArriving = fmt.Errorf("the copy still arrived: %w", ErrPlaybackSourceTimeout)
 
 // PlayStartBudget bounds foreground source discovery and pre-open health work.
 const PlayStartBudget = 5 * time.Second
