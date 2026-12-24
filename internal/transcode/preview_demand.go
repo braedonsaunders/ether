@@ -10,11 +10,13 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -795,13 +797,40 @@ func (t *Thumbnails) mergePreviewJPEG(key string, at time.Duration, raw []byte) 
 	return t.mergePreviewFrameLocked(key, at, bytes.Clone(raw))
 }
 
+// storedPath is where another program would keep the preview of the file that
+// one playback has open.
+type storedPath struct {
+	life context.Context // ends with that playback
+	once sync.Once
+	path string
+}
+
+// storedPreviewPath asks for that place once per playback: the answer reads the
+// beginning and the end of the film. Whether a preview is there by now is looked
+// at each time, since it can still be made while the film plays.
+func (t *Thumbnails) storedPreviewPath(src core.TrickplaySource) string {
+	t.mu.Lock()
+	known := t.storedPaths[src.InputURL]
+	if known == nil || known.life != src.LocalLifetime {
+		maps.DeleteFunc(t.storedPaths, func(_ string, p *storedPath) bool { return p.life.Err() != nil })
+		if t.storedPaths == nil {
+			t.storedPaths = make(map[string]*storedPath)
+		}
+		known = &storedPath{life: src.LocalLifetime}
+		t.storedPaths[src.InputURL] = known
+	}
+	t.mu.Unlock()
+	known.once.Do(func() { known.path = t.storedPreview(src.InputURL) })
+	return known.path
+}
+
 // readStoredPreview returns the preview another program made for src. Only a
 // local file has one; a missing or damaged file means Ether makes its own.
 func (t *Thumbnails) readStoredPreview(src core.TrickplaySource) (string, *BIF) {
 	if t.storedPreview == nil || src.LocalLifetime == nil || src.LocalLifetime.Err() != nil {
 		return "", nil
 	}
-	path := t.storedPreview(src.InputURL)
+	path := t.storedPreviewPath(src)
 	if path == "" {
 		return "", nil
 	}

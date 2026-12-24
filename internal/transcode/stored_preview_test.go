@@ -127,3 +127,47 @@ func TestStoredPreviewIntervals(t *testing.T) {
 		})
 	}
 }
+
+// The film is read once per playback to find its stored preview, however many
+// sheets are asked for. A preview that is made meanwhile is still found.
+func TestStoredPreviewReadsTheFilmOnce(t *testing.T) {
+	var frame bytes.Buffer
+	if err := jpeg.Encode(&frame, image.NewRGBA(image.Rect(0, 0, 320, 180)), nil); err != nil {
+		t.Fatal(err)
+	}
+	full, err := MarshalBIF([]BIFFrame{{JPEG: frame.Bytes()}, {Time: 10 * time.Second, JPEG: frame.Bytes()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "index-sd.bif")
+	looks := 0
+	store := NewThumbnails(ThumbOptions{Runner: &previewBatchRunner{}, FFmpeg: "ffmpeg", CacheDir: t.TempDir(), OnDemand: true,
+		PreviewInput:  func(_ context.Context, input string) (string, func(), error) { return input, func() {}, nil },
+		StoredPreview: func(string) string { looks++; return path }})
+	t.Cleanup(func() { _ = store.Close() })
+	play := func() (core.TrickplaySource, context.CancelFunc) {
+		life, stop := context.WithCancel(t.Context())
+		return core.TrickplaySource{ReleaseID: "key", InputURL: "http://example.test/video", Info: core.MediaInfo{Duration: time.Hour}, LocalLifetime: life}, stop
+	}
+	src, stop := play()
+	for sheet := range 5 {
+		src.Request = &core.TrickplayRequest{Start: time.Duration(sheet) * 2 * time.Minute, Slots: 12}
+		store.RequestTrickplay(t.Context(), src)
+		store.wg.Wait()
+	}
+	if got := store.StoredTrickplayIndex(src); got != "" || looks != 1 {
+		t.Fatalf("index %q after %d reads of the film, want none after 1", got, looks)
+	}
+	if err := os.WriteFile(path, full, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.StoredTrickplayIndex(src); got != path || looks != 1 {
+		t.Fatalf("index %q after %d reads of the film, want the new one after 1", got, looks)
+	}
+	stop()
+	next, stopNext := play()
+	defer stopNext()
+	if got := store.StoredTrickplayIndex(next); got != path || looks != 2 || len(store.storedPaths) != 1 {
+		t.Fatalf("the next playback: index %q, %d reads, %d remembered", got, looks, len(store.storedPaths))
+	}
+}

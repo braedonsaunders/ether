@@ -61,6 +61,7 @@ type Thumbnails struct {
 	indexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
 	hardware            func(*core.StreamInfo) previewDecoder
 	storedPreview       func(string) string
+	storedPaths         map[string]*storedPath // by input, guarded by mu
 }
 
 var (
