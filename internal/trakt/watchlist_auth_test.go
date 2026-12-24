@@ -99,3 +99,48 @@ func TestRefreshNonInvalidGrantDoesNotRevokeTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchlistAccount(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := New(Options{Config: config.Trakt{Enabled: true, ClientID: "cid"}, DB: db})
+	read := func() (string, bool) {
+		t.Helper()
+		account, connected, err := c.WatchlistAccount(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return account, connected
+	}
+	if _, connected := read(); connected {
+		t.Fatal("connected without a login")
+	}
+	login := func() string {
+		t.Helper()
+		if err := c.saveTokens(ctx, Tokens{UserID: 1, AccessToken: "access", RefreshToken: "refresh", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		account, connected := read()
+		if !connected || account == "" {
+			t.Fatalf("after a login: %q, %v", account, connected)
+		}
+		return account
+	}
+	first := login()
+	if again, _ := read(); again != first {
+		t.Fatal("the account changed without a login")
+	}
+	if login() == first {
+		t.Fatal("another login has the same account")
+	}
+	if err := c.Disconnect(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, connected := read(); connected {
+		t.Fatal("connected after Disconnect")
+	}
+}

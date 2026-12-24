@@ -138,7 +138,10 @@ func (h *Handler) handleTitleEpisodeOrder(w http.ResponseWriter, r *http.Request
 }
 
 func writeTitleManagementError(w http.ResponseWriter, err error) {
+	var conflict interface{ Conflict() bool }
 	switch {
+	case errors.As(err, &conflict) && conflict.Conflict():
+		writeError(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, core.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", http.StatusText(http.StatusNotFound))
 	case errors.Is(err, core.ErrUnsupported):

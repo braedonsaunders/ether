@@ -80,7 +80,26 @@ an audio transcode can't push an otherwise wanted release below it.
 
 **Upgrade until** (cutoff quality and cutoff score) and the minimum upgrade
 increment are about replacing a file you already keep. A stream has no
-file to upgrade, so they don't apply and imports don't carry them.
+file to upgrade, so playing ignores them. They count for titles you keep, and
+imports carry them (`upgrade` in the profile):
+
+| Setting | When it is absent |
+|---|---|
+| `allowed`: whether a kept copy is upgraded | yes |
+| `untilQuality`: one of the profile's qualities; at it, or at one ranked equal to it, no higher quality is wanted | the best quality the profile takes, or its maximum height if it has no quality order |
+| `untilScore`: at this score no higher one is wanted, whatever the quality; counted as the minimum score is | a higher score is wanted until the quality is reached |
+| `minScoreGain`: by how much a score has to be higher | 1, and never less |
+
+A release is better than the kept copy if it is of a higher quality; or of an
+equal quality with a higher score; or of an equal quality from the same release
+group, with a higher revision and a score that is not lower. The last also counts
+once the target is reached. A quality the profile does not list is never better.
+Whatever a name does not say makes no upgrade. Viewer,
+device, plugin scores, SeaDex, age and indexer do not count, and a size only speaks
+against a release.
+
+A target that is none of the profile's qualities stops its upgrades until you
+correct it.
 
 ## Filters, gates and tie-breaks
 
@@ -306,7 +325,8 @@ snapshot; they were not caused by soft minimums.
 
 - **Quality profiles** are the same idea: an ordered list of qualities
   (with groups), custom formats with scores, a minimum score. Import yours
-  from TRaSH Guides, Profilarr, or paste the JSON.
+  from a Sonarr or Radarr you have connected, TRaSH Guides or Profilarr, or
+  paste a guide's JSON.
 - **Ordering** starts with Radarr/Sonarr's quality, custom format score,
   preferred protocol and indexer priority. Ether compares seeders, age and
   size within their source class before using previous playback and indexer reliability.
@@ -315,8 +335,9 @@ snapshot; they were not caused by soft minimums.
   accept; it grades starved encodes and upscales one resolution down; and a
   few streaming formats (audio transcode, tone mapping, …) separate
   releases your pack scores alike. Set any of them to 0.
-- **What doesn't apply:** upgrade until, cutoff score and the upgrade
-  increment (nothing is kept to upgrade), delay profiles and indexer flags.
+- **Upgrades:** upgrade until, cutoff score and the upgrade increment count
+  for the titles you keep; playing ignores them.
+- **What doesn't apply:** delay profiles and indexer flags.
 - **Propers and repacks:** a profile that scores a Repack/Proper format
   (TRaSH's do) works as "Do not prefer"; one that doesn't works as "Prefer
   and upgrade".

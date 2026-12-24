@@ -1,11 +1,13 @@
-import { getLocale, localized, t } from "../../i18n";
+import { getLocale, localized, t, tc } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 
 type EntryKind = "episode" | "premiere" | "movie";
 type ServerEntryState = "available" | "today" | "upcoming" | "unavailable";
 export type EntryState = ServerEntryState | "unknown";
 type Badge = "seriesPremiere" | "seasonPremiere" | "finale";
-type Reason = "watching" | "watchlist" | "lookahead" | "taste" | "popular";
+type Reason = "watching" | "watchlist" | "lookahead" | "taste" | "popular" | "kept";
+/** How a kept title stands, beside whether it can be played. */
+export type KeptState = "here" | "coming" | "missing" | "unreleased";
 
 export interface CalendarEntry {
   id: string;
@@ -33,6 +35,10 @@ export interface CalendarEntry {
   state: ServerEntryState;
   badges?: Badge[];
   reasons: Reason[];
+  /** Absent for what is not wanted kept. */
+  kept?: KeptState;
+  /** Which of its dates a kept movie is shown at. */
+  release?: "digital" | "cinema";
   collections?: string[];
   viewers: number[];
   watched?: number[];
@@ -52,6 +58,8 @@ interface CalendarData {
   viewers: CalendarViewer[];
   entries: CalendarEntry[];
   shows: number;
+  /** Something is kept, and this account may see what. */
+  kept?: boolean;
   truncated?: boolean;
   warming?: boolean;
   mirror?: {
@@ -71,6 +79,7 @@ export interface Filters {
   viewer: string; // "all" or a viewer id
   types: Types;
   movies: MoviePolicy;
+  kept: boolean; // only what is kept
 }
 
 export const calendarApi = {
@@ -83,6 +92,7 @@ export const calendarApi = {
     const p = new URLSearchParams({ from, to, movies: f.movies });
     if (f.viewer !== "all") p.set("viewer", f.viewer);
     if (f.types !== "all") p.set("types", f.types);
+    if (f.kept) p.set("kept", "only");
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     if (tz) p.set("tz", tz);
     // Go encodes nil slices as null, including for an empty calendar.
@@ -234,11 +244,17 @@ export function episodeCode(e: Pick<CalendarEntry, "season" | "episode">): strin
   return e.episode ? `${s}E${String(e.episode).padStart(2, "0")}` : s;
 }
 
-/** The second line of an entry: episode code and title, a season, or a movie's year. */
+/** The second line of an entry: episode code and title, a season, or which release of a movie. */
 export function entrySubtitle(e: CalendarEntry): string {
   if (e.kind === "episode") return [episodeCode(e), e.episodeTitle].filter(Boolean).join(" · ");
   if (e.kind === "premiere") return t("Season {number}", { number: e.season ?? 0 });
-  return t("Movie");
+  return [t("Movie"), releaseLabel(e)].filter(Boolean).join(" · ");
+}
+
+/** Which of its dates a kept movie is shown at. */
+export function releaseLabel(e: CalendarEntry): string {
+  if (e.release === "digital") return t("Digital");
+  return e.release === "cinema" ? t("In cinemas") : "";
 }
 
 export function groupByDay(entries: CalendarEntry[]): Map<string, CalendarEntry[]> {
@@ -304,6 +320,31 @@ export const STATE_META = localized<
   },
 }));
 
+export const KEPT_META = localized<
+  Record<KeptState, { label: string; text: string; chip: string }>
+>(() => ({
+  here: {
+    label: tc("kept titles", "Here"),
+    text: "text-success",
+    chip: "bg-success/15 text-success ring-success/30",
+  },
+  coming: {
+    label: tc("kept titles", "On its way"),
+    text: "text-info",
+    chip: "bg-info/15 text-info ring-info/30",
+  },
+  missing: {
+    label: tc("kept titles", "Missing"),
+    text: "text-danger",
+    chip: "bg-danger/15 text-danger ring-danger/30",
+  },
+  unreleased: {
+    label: t("Not out yet"),
+    text: "text-fg-muted",
+    chip: "bg-surface-hover text-fg-muted ring-border",
+  },
+}));
+
 export const BADGE_LABEL = localized<Record<Badge, string>>(() => ({
   seriesPremiere: t("Series premiere"),
   seasonPremiere: t("Season premiere"),
@@ -316,6 +357,7 @@ export const REASON_LABEL = localized<Record<Reason, string>>(() => ({
   lookahead: t("Look Ahead collection"),
   taste: t("Matches the household's taste"),
   popular: t("Popular release"),
+  kept: tc("kept titles", "Kept"),
 }));
 
 /** Stable hue per show or movie, for artwork-less fallbacks. */

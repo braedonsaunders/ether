@@ -187,8 +187,8 @@ func TestSystemPeopleSchemasPublishThroughBus(t *testing.T) {
 			count++
 		}
 	}
-	if count != 65 {
-		t.Fatalf("published %d domain events, want 65", count)
+	if count != 66 {
+		t.Fatalf("published %d domain events, want 66", count)
 	}
 	for _, d := range domains {
 		for _, s := range reg.ListByDomain(d) {

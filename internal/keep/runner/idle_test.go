@@ -131,7 +131,17 @@ type harness struct {
 	timer   chan time.Time
 	armed   *sleep
 	step    func(context.Context, keep.Job) Result
-	rec     *Reconcile // the runner's reconciliation, when set
+	off     atomic.Bool // Keep is switched off
+	rec     *Reconcile  // the runner's reconciliation, when set
+	addsOn  func() bool // the runner's AddsOn, when set
+	titles  *keep.Catalogue
+	shows   *Shows // the runner's Shows, when set
+	alerts  *Alerts
+	seasons *Seasons
+	waits   chan time.Duration // how long the loop of the seasons sleeps, when set
+	due     chan time.Time     // ends that sleep; nil: only a wake does
+	lists   func(*keep.Store) *keep.Lists
+	imports *Imports
 	visits  map[int64]int
 	onIdle  func()
 	onRead  func(n int)   // called with the count after each named call
@@ -355,7 +365,7 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, Reconcile: h.rec, NewPass: func(*keep.Store) Step {
+	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++
@@ -366,6 +376,10 @@ func (h *harness) start() {
 	}}
 	r.seams = &seams{
 		now: h.clock.now,
+		armSeasons: func(wait time.Duration) (<-chan time.Time, func() bool) {
+			h.waits <- wait
+			return h.due, func() bool { return true }
+		},
 		read: func(name string) {
 			h.mu.Lock()
 			h.reads = append(h.reads, name)
@@ -573,7 +587,7 @@ func bindAll(_ context.Context, j keep.Job) Result {
 	}}
 }
 
-const pick = `{"v":1,"source":"index","release":"wanted"}`
+const pick = `{"v":1,"source":"index","release":"wanted","content":"abababababababababababababababababababab"}`
 
 // Idle: with nothing due the loop arms no timer, runs no statement and
 // calls no step once it has settled, whatever the stored work.
@@ -831,6 +845,7 @@ func leadershipChange(t *testing.T) {
 	<-started
 	h.c.set(false)
 	<-stopped
+	synctest.Wait() // the term's loop has ended too
 	if got := must(h.view.Job(ctx, running.ID)); got.Status != keep.JobRunning || got.OwnerNode != "a" {
 		t.Fatal("lost leadership but the lease changed", got)
 	}
@@ -1625,7 +1640,7 @@ func TestIdleOverVirtualHours(t *testing.T) {
 		h.job(1, keep.Job{Status: keep.JobDone})
 		h.job(2, keep.Job{Status: keep.JobParked, WaitUntil: keep.Passive, Park: keep.ParkEvidence, Reason: keep.ReasonUnverified})
 		var ran, armed, sleeps atomic.Int32
-		r := Runner{Store: h.s, Cluster: h.c, NewPass: func(*keep.Store) Step {
+		r := Runner{Store: h.s, Cluster: h.c, Enabled: func() bool { return true }, NewPass: func(*keep.Store) Step {
 			return stepFunc(func(context.Context, keep.Job) Result { ran.Add(1); return Result{Verdict: Matched} })
 		}, seams: &seams{arm: func(_ time.Time, wait time.Duration) (<-chan time.Time, func() bool) {
 			armed.Add(1)

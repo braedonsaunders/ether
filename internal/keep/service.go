@@ -1,16 +1,26 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 var ErrForbidden = errors.New("keep: permission denied")
+
+// errNoHomeProfile: nothing can be kept, for there is no profile to choose by.
+var errNoHomeProfile = errors.New("keep: missing home profile")
 
 // Principal comes from console authentication. The zero role grants nothing.
 type Principal struct {
@@ -23,6 +33,9 @@ func (p Principal) allows(permission string) bool {
 	return p.Owner || p.ID > 0 && p.Role.Has(permission)
 }
 
+// MayView reports whether p may see what is kept.
+func (p Principal) MayView() bool { return p.allows("sources.view") }
+
 func (p Principal) reason() Reason {
 	return Reason{Reason: "owner", Source: strconv.FormatInt(p.ID, 10)}
 }
@@ -32,12 +45,92 @@ func (p Principal) reason() Reason {
 type ProfileFor func(context.Context, int64, core.RatingKey) (string, error)
 
 type Service struct {
-	Store      *Store
+	Store *Store
+	// Enabled is the owner's switch for Keep as a whole; nil is off.
+	Enabled    func() bool
 	ProfileFor ProfileFor
+	// Configured is the current credential fingerprint of each enabled
+	// debrid provider, read for each page (Evidence.Configured).
+	Configured func() map[string]string
+	// Titles names catalogued titles from the local mirror; optional.
+	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
+	// HomeWaits are those of the films, as Titles names them, that are in
+	// cinemas and not searched for before they are out at home; optional.
+	HomeWaits func(context.Context, []core.Title) (map[core.RatingKey]HomeWait, error)
+	// Tracks reads the stored probes of files (Media); optional.
+	Tracks func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error)
+	// CatalogTitle, Review and HeldOn serve a candidate review (candidates.go):
+	// the catalogued title, Keep's own search with what it ruled out, and one
+	// reading of the accounts: which have each listed info hash, and whether one
+	// missing from on is proven to be on no account (debrid.Service.KeepHeldOn).
+	// Without CatalogTitle or Review a review fails.
+	CatalogTitle func(context.Context, core.RatingKey) (*core.Title, error)
+	// StoredTitle is the title as the catalogue has it stored, also one it does
+	// not show: which episode a key is. Without it that is not known.
+	StoredTitle func(context.Context, core.RatingKey) (*core.Title, error)
+	Review      func(context.Context, *core.Title, string) (core.KeepReview, error)
+	HeldOn      func(context.Context) (on map[string][]Place, proven bool)
+	// SavedNZBs says of each release whether its NZB is stored; nil: unknown.
+	SavedNZBs func(context.Context, []core.Release) ([]bool, error)
+	// NZBsKnown reports whether every live server knows kept NZBs as this one does
+	// (NZBCheckStep); nil for yes.
+	NZBsKnown func(context.Context) (bool, error)
+	// UpgradesKnown reports that for upgrades (UpgradeStep); nil for yes. Until then
+	// none is started.
+	UpgradesKnown func(context.Context) (bool, error)
+	// ImportKnown reports that for imports (ImportStep); nil for yes. Until then none
+	// begins.
+	ImportKnown func(context.Context) (bool, error)
+	// Compare has the leader compare the show of a kept title with the
+	// catalogue at once, and does not wait for it. Nil: when it next does.
+	Compare func(core.RatingKey)
+	// Season and ReviewSeason serve a season search (seasons.go) besides those:
+	// the season an episode can be searched by, and one search ranked for each
+	// kept episode. EpisodeNumbers has the number of each stored episode in the
+	// order the show is set to, without a request, which its key need not say;
+	// without it the keys count. PackEpisodes reads a stored file list: rows are one torrent
+	// as it was ranked for each of titles; optional. Without Season or
+	// ReviewSeason a season search fails.
+	Season         func(*core.Title) (int, bool)
+	ReviewSeason   func(context.Context, []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error)
+	EpisodeNumbers func(ctx context.Context, show core.RatingKey) (map[core.RatingKey]core.EpisodeNumber, error)
+	PackEpisodes   func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error)
+	// Target is where a copy with that release name is with what its profile upgrades to; optional.
+	Target func(t *core.Title, profile string, release string) (core.KeepTarget, error)
+	// Work admits a review to the server's lifetime work: shutdown cancels
+	// it and waits for it, and admits none after it begins. Nil runs a
+	// review detached (tests).
+	Work func(context.Context) (context.Context, func(), bool)
+	// Episodes is what the catalogue has stored of a show's episodes, for a
+	// preview. It asks no provider.
+	Episodes func(context.Context, core.RatingKey) (core.EpisodeList, error)
+	// KnownProfile reports whether there is a library profile of that name; nil: any.
+	KnownProfile func(string) bool
+	// ReadSource is what a list has (Lists.Read), for its preview.
+	ReadSource func(ctx context.Context, source string) (ListReading, error)
+	// ViewerOf is the viewer whose own list a source is, 0 for none: what another
+	// viewer wants is not for everybody (sees, mayRead). Optional.
+	ViewerOf func(source string) int64
+	// MayTarget is whether somebody who is not the owner may see what is another
+	// viewer's, or change it, whatever their permissions. Without it nobody may.
+	MayTarget func(ctx context.Context, viewer int64, change bool) bool
+	// Person is what somebody is called who switched a list on, empty for one who is
+	// gone. Optional.
+	Person func(ctx context.Context, id int64) (string, error)
+	// ListNeeds is what is missing before a list can be switched on. Without it
+	// none can.
+	ListNeeds func(context.Context) ([]ListNeed, error)
 }
 
+// On reports whether Keep is switched on. The API asks before every change.
+func (s Service) On() bool { return s.Enabled != nil && s.Enabled() }
+
+// HomeWait is what a film in cinemas waits for: Date is its known home release
+// date, zero if none is, and From when it is searched for at the latest.
+type HomeWait struct{ Date, From time.Time }
+
 // Keep records the wish and, for a film or episode, its first job atomically.
-// Show expansion will enqueue episodes together after catalogue resolution.
+// A show is kept with the default policy (KeepShow).
 func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Keep, error) {
 	if !p.allows("sources.manage") {
 		return Keep{}, ErrForbidden
@@ -45,30 +138,69 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 	k := Keep{TitleKey: key, Scope: ScopeTitle, Slot: AutoSlot}
 	switch key.Kind() {
 	case core.KindShow:
-		k.Scope = ScopeShow
-		k.Monitor = []byte(`{"seasons":"all","future":true}`)
+		return s.KeepShow(ctx, p, key, nil)
 	case core.KindMovie, core.KindEpisode:
 	default:
 		return Keep{}, errors.New("keep: expected a film, episode or show")
 	}
+	// An episode that is not known now gets its id at the next comparison.
+	at, _, err := s.episodeAt(ctx, key)
+	if err != nil {
+		return Keep{}, err
+	}
+	k.story = at.Story
 	existing, err := s.Store.addExisting(ctx, k, p.reason())
 	if !errors.Is(err, ErrNotFound) {
-		return existing, err
+		if err != nil {
+			existing = Keep{}
+		}
+		return existing, s.refused(key, err)
+	}
+	if former, err := s.keptBefore(ctx, key, at); err != nil {
+		return Keep{}, err
+	} else if former != 0 {
+		return Keep{}, s.refused(former, ErrRenumbered)
 	}
 	// Resolve outside the write transaction. If another first press wins
 	// meanwhile, the upsert below preserves its settings.
+	if k.Profile, err = s.profile(ctx, p, key); err != nil {
+		return Keep{}, err
+	}
+	k, err = s.Store.add(ctx, k, p.reason(), rand.Text())
+	return k, s.refused(key, err)
+}
+
+// profile is the library profile the title is kept with for p, else the home
+// profile.
+func (s Service) profile(ctx context.Context, p Principal, key core.RatingKey) (string, error) {
 	profile, err := s.ProfileFor(ctx, p.ID, key)
 	if err == nil && profile == "" && p.ID != 0 {
 		profile, err = s.ProfileFor(ctx, 0, key)
 	}
+	if err == nil && profile == "" {
+		err = errNoHomeProfile
+	}
+	return profile, err
+}
+
+// keptBefore is the key of its show the episode is still kept under although
+// it is not there any more; 0 if there is none. That title is on its way to
+// here.
+func (s Service) keptBefore(ctx context.Context, key core.RatingKey, now CatalogueStory) (core.RatingKey, error) {
+	keys, err := s.Store.keptFor(ctx, now.Story, key)
 	if err != nil {
-		return Keep{}, err
+		return 0, err
 	}
-	if profile == "" {
-		return Keep{}, errors.New("keep: missing home profile")
+	for _, k := range keys {
+		at, linked, err := s.episodeAt(ctx, k)
+		if err != nil {
+			return 0, err
+		}
+		if same, _ := at.Same(now.Story); !same && !linked && at.Show == now.Show {
+			return k, nil
+		}
 	}
-	k.Profile = profile
-	return s.Store.add(ctx, k, p.reason(), rand.Text())
+	return 0, nil
 }
 
 // Unkeep returns true only when the last reason was removed.
@@ -77,4 +209,120 @@ func (s Service) Unkeep(ctx context.Context, p Principal, id int64) (bool, error
 		return false, ErrForbidden
 	}
 	return s.Store.RemoveReason(ctx, id, p.reason())
+}
+
+// ConfirmLoss ends the freeze of the account a provider entry uses and accepts
+// the frozen set as it was shown (FrozenAccount.Set): what is missing is gone,
+// what is listed as failed is failed, and neither counts towards another
+// freeze. When anything of the set has changed since, or the entry is switched
+// off or has another key, it changes nothing and returns ErrStale.
+func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set string) error {
+	if !p.Owner {
+		return ErrForbidden
+	}
+	// Asked before the transaction holds a lock of the database.
+	var credential string
+	if s.Configured != nil {
+		credential = s.Configured()[provider]
+	}
+	return s.confirmLoss(ctx, p, set, func(st *Store) (fp string, err error) {
+		err = st.db.QueryRowContext(ctx, `SELECT account_fp FROM keep_identities WHERE provider_id=? AND credential_fp=? AND credential_fp<>''`+store.ForUpdate(store.DialectOf(st.pool)), provider, credential).Scan(&fp)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrStale
+		}
+		return fp, err
+	})
+}
+
+// confirmLoss confirms the set of the account that account names inside the
+// transaction.
+func (s Service) confirmLoss(ctx context.Context, p Principal, set string, account func(*Store) (string, error)) error {
+	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+		st := s.Store.WithTx(tx)
+		if err := st.lockReadings(ctx); err != nil {
+			return err
+		}
+		fp, err := account(st)
+		if err != nil {
+			return err
+		}
+		var at int64
+		if err := tx.QueryRowContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=? RETURNING frozen_at`, fp).Scan(&at); errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		} else if err != nil {
+			return err
+		}
+		failures, err := st.applied(ctx, "keep", failedAtStep)
+		if err != nil {
+			return err
+		}
+		now, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		// A copy can be seen or let go beside this until its hold and route
+		// are locked, so the set is compared again after that.
+		shown, err := st.frozenSet(ctx, fp, at, now, failures)
+		if err != nil {
+			return err
+		}
+		if shown.id != set {
+			return ErrStale
+		}
+		released := HistoryEvent{Event: EventAccountReleased, Result: "confirmed", Actor: p.ID}
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(provider_id),'') FROM keep_identities WHERE account_fp=?`, fp).Scan(&released.Account); err != nil {
+			return err
+		}
+		holds := map[int64]string{}
+		for _, r := range slices.Concat(shown.missing, shown.failed) {
+			holds[r.hold] = r.provider
+			released.Account = cmp.Or(released.Account, r.provider)
+		}
+		if err := st.lockHolds(ctx, slices.Collect(maps.Keys(holds))...); err != nil {
+			return err
+		}
+		if err := st.noteCopies(ctx, holds); err != nil {
+			return err
+		}
+		if err := st.lockRoutes(ctx, evidenceRoutes(failures), fp); err != nil {
+			return err
+		}
+		if shown, err = st.frozenSet(ctx, fp, at, now, failures); err != nil {
+			return err
+		}
+		if shown.id != set {
+			return ErrStale
+		}
+		if err := st.writeRoutes(ctx, fp, now, shown.missing, markGone(failures), ms(now)); err != nil {
+			return err
+		}
+		if err := st.writeRoutes(ctx, fp, now, shown.failed, markFailed, ms(now)); err != nil {
+			return err
+		}
+		// The rest is of copies that nobody was shown.
+		if err := st.wipeEvidence(ctx, fp, failures); err != nil {
+			return err
+		}
+		if err := st.changeLosses(ctx, lossChange{holds: slices.Collect(maps.Keys(holds)), at: now, where: thawed, args: []any{fp}}); err != nil {
+			return err
+		}
+		if failures {
+			if _, err := tx.ExecContext(ctx, `UPDATE keep_account_reads SET confirmed_at=? WHERE account_fp=?`, ms(now), fp); err != nil {
+				return err
+			}
+		}
+		st.tellList()
+		if err := st.record(ctx, now, released); err != nil {
+			return err
+		}
+		if err := s.Store.evidence(ctx, tx, ""); err != nil {
+			return err
+		}
+		// The owner is told now of titles that still wait for the account, and the kept shows go on.
+		return s.Store.notify(ctx, tx)
+	})
+	if err == nil {
+		s.Store.wake(ctx)
+	}
+	return err
 }

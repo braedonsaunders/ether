@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -13,6 +13,7 @@ import {
   stateOn,
   type CalendarEntry,
 } from "../pages/calendar/model";
+import { KeptIcon } from "../pages/calendar/parts";
 import { renderAppWith } from "./routes";
 
 const WAIT = { timeout: 4000 };
@@ -343,5 +344,146 @@ describe("calendar page", () => {
     const card = within(weekSection).getByRole("button", { name: /Guarding Stars/ });
     expect(within(card).getByText("Upcoming")).toBeInTheDocument();
     expect(within(card).getByRole("img", { name: "For everyone" })).toBeInTheDocument();
+  });
+});
+
+describe("kept titles", () => {
+  const keptPage = (path: string, body: object) =>
+    renderAppWith(path, (method, p) =>
+      method === "GET" && p.startsWith("/calendar/")
+        ? { viewers: [], shows: 1, generatedAt: "", ...body }
+        : undefined,
+    );
+  const entry = (kept: CalendarEntry["kept"], n: number): CalendarEntry => ({
+    id: `e${n}`,
+    kind: "movie",
+    key: `${n}`,
+    open: `${n}`,
+    title: `Film ${n}`,
+    date: localToday(),
+    state: "today",
+    reasons: kept ? ["kept"] : ["watchlist"],
+    kept,
+    viewers: [],
+  });
+
+  it("says how each stands beside whether it can be played, and nothing for others", async () => {
+    keptPage("/calendar/agenda", {
+      kept: true,
+      entries: [
+        { ...entry("here", 1), release: "digital" },
+        { ...entry("coming", 2), release: "cinema" },
+        entry("missing", 3),
+        entry("unreleased", 4),
+        entry(undefined, 5),
+      ],
+    });
+    for (const [n, word, date] of [
+      [1, "Here", "Movie · Digital"],
+      [2, "On its way", "Movie · In cinemas"],
+      [3, "Missing", "Movie"],
+      [4, "Not out yet", "Movie"],
+    ] as const) {
+      const rows = await screen.findAllByRole(
+        "button",
+        { name: new RegExp(`Film ${n}.*Kept: ${word}`) },
+        WAIT,
+      );
+      // The other one is the card under "Up next", which has the word too.
+      expect(rows).toHaveLength(2);
+      for (const card of rows) expect(within(card).getByText(word)).toBeTruthy();
+      const row = rows.find((r) => within(r).queryByText("Airing today"))!;
+      expect(within(row).getByText(date)).toBeTruthy();
+    }
+    for (const row of screen.getAllByRole("button", { name: /Film 5/ }))
+      expect(row.getAttribute("aria-label")).not.toMatch(/Kept/);
+  });
+
+  it("leaves only kept titles by the filter, and resets it", async () => {
+    const user = userEvent.setup();
+    const { fake } = renderAppWith("/calendar/agenda", () => undefined);
+    await screen.findAllByRole("button", { name: /Golden Comet|Night Desk/ }, WAIT);
+    const toggle = screen.getByRole("button", { name: "Kept" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    await user.click(toggle);
+    await waitFor(
+      () => expect(screen.queryAllByRole("button", { name: /Night Desk/ })).toHaveLength(0),
+      WAIT,
+    );
+    expect(screen.getAllByRole("button", { name: /Kept: / }).length).toBeGreaterThan(0);
+    expect(calendarCalls(fake.state.calls).some((c) => /kept=only/.test(c.path))).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Kept" }));
+    expect(
+      (await screen.findAllByRole("button", { name: /Night Desk/ }, WAIT)).length,
+    ).toBeTruthy();
+  });
+
+  it("keeps the filter and its focus while another period or filter loads", async () => {
+    const user = userEvent.setup();
+    let release = () => {};
+    let hold = false;
+    const { fake } = renderAppWith("/calendar/week", () => undefined);
+    const answer = window.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (hold && String(input).includes("/calendar/"))
+        await new Promise<void>((done) => {
+          const before = release;
+          release = () => {
+            before();
+            done();
+          };
+        });
+      return answer(input, init);
+    });
+    const button = await screen.findByRole("button", { name: "Kept" }, WAIT);
+    for (const press of [button, screen.getByRole("button", { name: "Next" })]) {
+      const calls = calendarCalls(fake.state.calls).length;
+      hold = true;
+      await user.click(press);
+      expect(screen.getByRole("button", { name: "Kept" })).toBe(button);
+      expect(document.activeElement).toBe(press);
+      hold = false;
+      release();
+      release = () => {};
+      await waitFor(
+        () => expect(calendarCalls(fake.state.calls).length).toBeGreaterThan(calls),
+        WAIT,
+      );
+    }
+    // Pressed again it lets go, and is still there without an answer.
+    hold = true;
+    await user.click(button);
+    expect(screen.getByRole("button", { name: "Kept" })).toBe(button);
+    expect(document.activeElement).toBe(button);
+    hold = false;
+    release();
+  });
+
+  it("does not say that nothing is followed where something is kept", async () => {
+    keptPage("/calendar/month", { kept: true, shows: 0, entries: [] });
+    expect(await screen.findByRole("grid", { name: "Release calendar" }, WAIT)).toBeTruthy();
+    expect(screen.queryByText("Nothing on the calendar yet")).toBeNull();
+  });
+
+  it("lets go of the filter once nothing is kept any more", async () => {
+    const user = userEvent.setup();
+    keptPage("/calendar/agenda?kept=only", { kept: false, entries: [] });
+    const button = await screen.findByRole("button", { name: "Kept" }, WAIT);
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+    await user.click(button);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Kept" })).toBeNull(), WAIT);
+  });
+
+  it("has another sign for each of the four", () => {
+    const signs = (["here", "coming", "missing", "unreleased"] as const).map(
+      (state) => render(<KeptIcon state={state} />).container.querySelector("svg")!.innerHTML,
+    );
+    expect(new Set(signs).size).toBe(4);
+  });
+
+  it("offers no filter where nothing is kept", async () => {
+    keptPage("/calendar/agenda", { entries: [entry(undefined, 5)] });
+    await screen.findAllByRole("button", { name: /Film 5/ }, WAIT);
+    expect(screen.queryByRole("button", { name: "Kept" })).toBeNull();
   });
 });
