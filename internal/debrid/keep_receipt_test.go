@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -83,9 +85,13 @@ type rdSelectAccount struct {
 	f        *lifecycleAccount
 	listed   bool // the account list shows item 77 before any add
 	files    []rdFile
-	denyPack bool   // a selection of more than one file is refused (451)
-	after    string // the item's status once selected (default downloaded)
-	onAdd    func() // run when the add request arrives
+	denyPack bool          // a selection of more than one file is refused (451)
+	deny     bool          // every selection is refused (451)
+	after    string        // the item's status once selected (default downloaded)
+	edit     func(*rdInfo) // changes what the item's read says
+	onList   func()        // run when the account is listed
+	onAdd    func()        // run when the add request arrives
+	onSelect func()        // run when a selection request arrives
 	mu       sync.Mutex
 	chosen   []string
 	bodies   []string
@@ -110,38 +116,54 @@ func (a *rdSelectAccount) selects() []string {
 func (a *rdSelectAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if r.URL.Path == "/torrents" && a.onList != nil {
+		a.onList()
+	}
 	if r.URL.Path == "/torrents/addMagnet" && a.onAdd != nil {
 		a.onAdd()
 	}
 	switch {
+	case a.listed && r.URL.Path == "/torrents/addMagnet":
+		// A new item beside the listed one.
+		a.f.adds.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"id":"78"}`)
 	case r.URL.Path == "/torrents" && a.listed:
 		a.f.requests.Add(1)
+		w.Header().Set("X-Total-Count", "1")
 		fmt.Fprintf(w, `[{"id":"77","hash":"%s","status":"waiting_files_selection"}]`, a.f.cur())
-	case r.URL.Path == "/torrents/info/77":
+	case r.URL.Path == "/torrents/info/77" || a.listed && r.URL.Path == "/torrents/info/78":
 		a.f.requests.Add(1)
-		info := rdInfo{ID: "77", Hash: a.f.cur(), Status: "waiting_files_selection", Links: []string{}}
+		info := rdInfo{ID: path.Base(r.URL.Path), Hash: a.f.cur(), Status: "waiting_files_selection", Files: []rdFile{}, Links: []string{}}
+		other := info.ID == "77" && a.f.adds.Load() > 0 && a.listed // ours is 78
 		for _, f := range a.files {
-			if slices.Contains(a.chosen, strconv.Itoa(f.ID)) {
+			if !other && slices.Contains(a.chosen, strconv.Itoa(f.ID)) {
 				f.Selected = 1
 				info.Links = append(info.Links, "https://rd.example/"+strconv.Itoa(f.ID))
 			}
 			info.Files = append(info.Files, f)
 		}
-		if len(a.chosen) > 0 {
+		if len(a.chosen) > 0 && !other {
 			info.Status = "downloaded"
 			if a.after != "" {
 				info.Status = a.after
 				info.Links = []string{}
 			}
 		}
+		if a.edit != nil {
+			a.edit(&info)
+		}
 		b, _ := json.Marshal(info)
 		_, _ = w.Write(b)
 	case strings.HasPrefix(r.URL.Path, "/torrents/selectFiles/"):
 		a.f.requests.Add(1)
+		if a.onSelect != nil {
+			a.onSelect()
+		}
 		_ = r.ParseForm()
 		ids := r.Form.Get("files")
 		a.bodies = append(a.bodies, strings.TrimPrefix(r.URL.Path, "/torrents/selectFiles/")+":"+ids)
-		if a.denyPack && strings.Contains(ids, ",") {
+		if a.deny || a.denyPack && strings.Contains(ids, ",") {
 			w.WriteHeader(http.StatusUnavailableForLegalReasons)
 			fmt.Fprint(w, `{"error":"infringing_file","error_code":35}`)
 			return true
@@ -162,15 +184,10 @@ func TestKeepRealDebridSelection(t *testing.T) {
 	t.Run("unowned item", func(t *testing.T) {
 		a := newRDSelect(t, true, false, "/Film.mkv")
 		s := keepAll(a.f.service(store.OpenTest(t), nil))
-		before := playState(t, s, a.f.clock.now(), testHash)
 		var auth keepAuth
 		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, auth.req(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 		adds, sel := auth.counts()
-		if after := playState(t, s, a.f.clock.now(), testHash); after != before {
-			t.Errorf("Play's state changed:\n before %s\n after  %s", before, after)
-		}
-		if len(a.selects()) != 0 || a.f.adds.Load() != 0 || adds != 0 || len(sel) != 0 || r.Sent || r.Outcome != KeepUnsent ||
-			!errors.Is(err, ErrKeepDenied) || !errors.Is(err, errKeepSelectOwner) {
+		if !slices.Equal(a.selects(), []string{"78:1"}) || a.f.adds.Load() != 1 || adds != 1 || len(sel) != 1 || !r.Sent || r.Outcome != KeepReady || r.ItemID != "78" || err != nil {
 			t.Fatalf("selection on an item Keep did not create: selects %v, adds %d, Authorize %d/%v, receipt %+v, %v", a.selects(), a.f.adds.Load(), adds, sel, r, err)
 		}
 	})
@@ -232,14 +249,88 @@ func TestKeepEpisodeChooser(t *testing.T) {
 	if f, err := chooseReleaseFile(files, keepEpisode()); err != nil || f.ID != "1" {
 		t.Fatalf("Play's chooser changed: %+v %v", f, err)
 	}
-	if _, err := chooseKeepReleaseFile(files, keepEpisode()); !errors.Is(err, core.ErrWrongContent) {
+	if _, err := KeepChoose(files, keepEpisode(), nil); !errors.Is(err, core.ErrWrongContent) {
 		t.Fatalf("Keep's chooser took the unnumbered file: %v", err)
 	}
 	a := newRDSelect(t, false, false, files[0].Path)
 	s := keepAll(a.f.service(nil, nil))
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
-	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.ItemID != "77" || a.f.removes.Load() != 0 {
+	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.SelectionStop != "" || r.ItemID != "77" || a.f.removes.Load() != 0 {
 		t.Fatalf("Keep episode add: selects %v, %d removes, receipt %+v, %v", a.selects(), a.f.removes.Load(), r, err)
+	}
+}
+
+// Files Keep's chooser refuses prove the item holds other content, at the
+// add and at a selection resumed later: the add failed and there is no
+// selection to wait for. An incomplete list proves nothing: the selection waits.
+func TestKeepChoiceRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files []string
+		exact string // the file the add was made for
+		stop  string
+	}{
+		{"other files", []string{"/Show.S01E05.mkv", "/Show.S01E06.mkv"}, "", ""},
+		{"the add's own file is not in it", []string{"/Show.S01E01.mkv", "/Show.S01E02.mkv"}, "Show.S01E02.PROPER.mkv", ""},
+		{"no file listed", nil, "", "no selectable file"},
+		{"a file without a name", []string{"/Show.S01E05.mkv", ""}, "", "no selectable file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rel := keepEpisode()
+			if tc.exact != "" {
+				target := *rel.Target
+				target.ExactFile = tc.exact
+				rel.Target = &target
+			}
+			a := newRDSelect(t, false, false, tc.files...)
+			s := keepAll(a.f.service(nil, nil))
+			r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true}))
+			if err == nil || r.Outcome != KeepFailed || r.SelectionStop != tc.stop || r.ItemID != "77" {
+				t.Fatalf("at the add: %+v, %v", r, err)
+			}
+			db := store.OpenTest(t)
+			a = newRDSelect(t, true, false, tc.files...)
+			s = keepAll(a.f.service(db, nil))
+			fp := s.active()[0].accountFP()
+			insertClaim(t, db, removingClaim{id: "claim", provider: "account", kind: "realdebrid", account: fp, hash: testHash, install: claimTestInstall, itemKind: itemTorrent, item: "77"})
+			if _, err := db.ExecContext(t.Context(), `UPDATE debrid_claims SET lane='keep-add',proof='strong',origin='created' WHERE claim_id='claim'`); err != nil {
+				t.Fatal(err)
+			}
+			err = s.ResumeKeepSelection(t.Context(), "account", KeepResume{ClaimID: "claim", CredentialFP: fp, ItemID: "77", Release: rel, SelectCount: 1,
+				AllowDownload: func() bool { return true }, AuthorizeSelect: func(context.Context, KeepSelection) error { return nil }})
+			if KeepContentRefused(err) != (tc.stop == "") || KeepSelectionStop(err, false) != tc.stop || len(a.selects()) != 0 {
+				t.Fatalf("resumed: %v, stop %q, selections %v", err, KeepSelectionStop(err, false), a.selects())
+			}
+		})
+	}
+}
+
+// A file the provider blocked before, remembered, stops the selection as
+// the provider's own answer does: the item holds the right content, and the
+// file cannot be selected now. It is never read as wrong content.
+func TestKeepRememberedBlockedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rel  core.Release
+		pack []string
+	}{
+		{"film", keepFilm(), []string{"/Film.mkv"}},
+		{"episode of a pack", keepEpisode(), []string{"/Show.S01E01.mkv", "/Show.S01E02.mkv"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newRDSelect(t, false, false, tc.pack...)
+			s := keepAll(a.f.service(nil, nil))
+			chosen := a.files[len(a.files)-1]
+			key := fileAnswerKey(testHash, chosen.Path, chosen.Bytes, strconv.Itoa(chosen.ID))
+			s.active()[0].p.(*realDebrid).pace.writeAnswer(t.Context(), key, learnedAnswer{verdict: answerBlockedFile}, a.f.clock.now())
+			ends := a.f.clock.now().Add(answerBlockedTTL)
+			a.f.clock.add(2 * 24 * time.Hour)
+			r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: tc.rel, Download: true}))
+			if !errors.Is(err, ErrBlockedFile) || KeepContentRefused(err) || len(a.selects()) != 0 || !r.Sent || r.ItemID != "77" || r.SelectionStop != "file blocked by the provider" || a.f.removes.Load() != 0 ||
+				r.StopUntil.Sub(ends).Abs() > time.Second {
+				t.Fatalf("remembered block: selects %v, removes %d, receipt %+v, %v", a.selects(), a.f.removes.Load(), r, err)
+			}
+		})
 	}
 }
 
@@ -515,6 +606,8 @@ type cancellingPlugin struct {
 	err    error
 }
 
+func (p *cancellingPlugin) Kind() string { return "plugin:fixture" }
+
 func (p *cancellingPlugin) CheckCached(context.Context, []string) (map[string]bool, error) {
 	return nil, ErrUnsupported
 }
@@ -531,8 +624,8 @@ func (p *cancellingPlugin) Acquire(ctx context.Context, r AcquireRequest) (*Acqu
 // An add that succeeds and whose item is then gone: one add, and the
 // receipt names the item the add made.
 func TestKeepGoneAfterAdd(t *testing.T) {
-	// The provider says the item is gone (failed); TorBox reads a missing
-	// item right after its add as not listed yet (pending).
+	// The provider's own answer says that the item is gone (failed); TorBox
+	// reads a missing item right after its add as not listed yet (pending).
 	goneOutcome := map[string]KeepOutcome{"realdebrid": KeepFailed, "alldebrid": KeepFailed, "torbox": KeepPending, "offcloud": KeepFailed}
 	for _, kind := range keepAdding {
 		t.Run(kind, func(t *testing.T) {
@@ -811,8 +904,8 @@ func TestKeepCachedOnlyTrialRemoved(t *testing.T) {
 	}
 }
 
-// A recent TorBox item that did not become ready may belong to another
-// app. Keep the item and report it as pending.
+// A recent TorBox item that failed may belong to another app. It is kept, and
+// the add has failed.
 func TestKeepTorBoxFailedTrialRetained(t *testing.T) {
 	keepWaitForClaims(t)
 	f := newLifecycle(t, "torbox", "cleanup")
@@ -834,7 +927,7 @@ func TestKeepTorBoxFailedTrialRetained(t *testing.T) {
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
 	flushClaims(t, s.claims)
 	s.Close()
-	if f.adds.Load() != 1 || f.removes.Load() != 0 || !r.Sent || r.Outcome != KeepPending || r.ItemID != "77" || r.Proof != proofPartial || !errors.Is(err, core.ErrNotCached) {
+	if f.adds.Load() != 1 || f.removes.Load() != 0 || !r.Sent || r.Outcome != KeepFailed || r.ItemID != "77" || r.Proof != proofPartial || !errors.Is(err, errKeepItemFailed) {
 		t.Fatalf("failed cached-only trial: %d adds, %d removes, receipt %+v, %v", f.adds.Load(), f.removes.Load(), r, err)
 	}
 }
@@ -946,7 +1039,7 @@ func TestKeepReceiptOffBeforeSelection(t *testing.T) {
 	s := keepAll(a.f.service(nil, nil))
 	a.onAdd = func() { s.keepAdds.set(false, keepClass("realdebrid")) }
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
-	if a.f.adds.Load() != 1 || len(a.selects()) != 0 || !errors.Is(err, errBackgroundUndecided) || !r.Sent || r.ItemID != "77" || r.Outcome != KeepInterrupted {
+	if a.f.adds.Load() != 1 || len(a.selects()) != 0 || !errors.Is(err, errBackgroundUndecided) || !r.Sent || r.ItemID != "77" || r.Outcome != KeepInterrupted || r.SelectionStop != "adds disabled" {
 		t.Fatalf("off before the selection: %d adds, selects %v, receipt %+v, %v", a.f.adds.Load(), a.selects(), r, err)
 	}
 }

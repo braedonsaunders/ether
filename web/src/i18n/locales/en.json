@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Unpin {title}",
   "m_005a4cbef9ef73": "the video format",
   "m_005abfb90283c0": "Leave at 30 days.",
+  "m_005ae67135c635": "A kept title needs your help, or a debrid account is holding kept titles up; several titles share one alert.",
   "m_005d0b56c4fe21": "Match posters to taste",
   "m_005da0cdacdcc3": "Key rejected",
   "m_005df5f2331dc5": "Playhead",
@@ -7274,6 +7275,7 @@
     "one": "Imported {count} pre-roll",
     "other": "Imported {count} pre-rolls"
   },
+  "m_0ee2a4b8b6c82f": "Kept titles need you",
   "m_0ee3587115a1dc": "Add a Prefer rule",
   "m_0ee3a8783a308d": "Syncing… · Page {pages}",
   "m_0ee3addde9b8bb": "Restore a backup you downloaded from Ether, or pick a snapshot above. Ether checks it first, keeps your current data so you can undo, and restarts by itself.",

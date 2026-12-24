@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Odepnij: {title}",
   "m_005a4cbef9ef73": "format wideo",
   "m_005abfb90283c0": "Zostaw 30 dni.",
+  "m_005ae67135c635": "Zachowany tytuł wymaga twojej pomocy albo konto debrid wstrzymuje zachowane tytuły; kilka tytułów trafia do jednego powiadomienia.",
   "m_005d0b56c4fe21": "Dopasuj plakaty do gustu",
   "m_005da0cdacdcc3": "Klucz odrzucony",
   "m_005df5f2331dc5": "Głowica odtwarzania",
@@ -7559,6 +7560,7 @@
     "one": "Zaimportowano {count} pre-roll",
     "other": "Zaimportowano {count} pre-rolla"
   },
+  "m_0ee2a4b8b6c82f": "Zachowane tytuły wymagają ciebie",
   "m_0ee3587115a1dc": "Dodaj regułę Preferuj",
   "m_0ee3a8783a308d": "Synchronizowanie… · Strona {pages}",
   "m_0ee3addde9b8bb": "Przywróć kopię zapasową pobraną z Ether lub wybierz migawkę powyżej. Ether najpierw ją sprawdzi, zachowa bieżące dane, abyś mógł to cofnąć, i sam uruchomi się ponownie.",

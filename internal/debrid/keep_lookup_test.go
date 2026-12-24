@@ -87,8 +87,8 @@ func lookupService(t *testing.T, kind string, answers map[string]lookupAnswer) (
 // answer comes with, is exactly that answer, and the provider's own
 // classifier reads it as gone and as nothing else. Real-Debrid's 404
 // unknown_ressource and TorBox's 404 ITEM_NOT_FOUND were measured after a
-// delete; AllDebrid's 200 MAGNET_INVALID_ID and Torrin's 404 "job not found"
-// are documented. Offcloud has no confirmed absence response. Every neighbour (the same
+// delete, and so was AllDebrid's 200 MAGNET_INVALID_ID; Torrin's 404 "job not
+// found" is documented. Offcloud has no confirmed absence response. Every neighbour (the same
 // status with another code, the same code with another status, an empty,
 // HTML or cut body, an auth error, a throttle) and every answer naming
 // another id is Unknown, whatever Play makes of it.
@@ -145,6 +145,8 @@ func TestKeepLookupAnswers(t *testing.T) {
 
 		{config.DebridAllDebrid, "finished", "7", map[string]lookupAnswer{adStatus: {200, `{"status":"success","data":{"magnets":{"id":7,"hash":"` + upper + `","statusCode":4}}}`}}, KeepPresent, ObservedFinished},
 		{config.DebridAllDebrid, "one in a list", "7", map[string]lookupAnswer{adStatus: {200, `{"status":"success","data":{"magnets":[{"id":7,"hash":"` + testHash + `","statusCode":1}]}}`}}, KeepPresent, ObservedTransfer},
+		{config.DebridAllDebrid, "too large", "7", map[string]lookupAnswer{adStatus: {200, `{"status":"success","data":{"magnets":{"id":7,"hash":"` + testHash + `","statusCode":8}}}`}}, KeepPresent, ObservedTooLarge},
+		{config.DebridAllDebrid, "failed", "7", map[string]lookupAnswer{adStatus: {200, `{"status":"success","data":{"magnets":{"id":7,"hash":"` + testHash + `","statusCode":9}}}`}}, KeepPresent, ObservedFailed},
 		{config.DebridAllDebrid, "invalid id", "7", map[string]lookupAnswer{adStatus: {200, `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"Magnet ID is invalid"}}`}}, KeepGone, 0},
 		{config.DebridAllDebrid, "invalid id on a 5xx", "7", map[string]lookupAnswer{adStatus: {503, `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"x"}}`}}, KeepUnknown, 0},
 		{config.DebridAllDebrid, "empty answer", "7", map[string]lookupAnswer{adStatus: {200, `{"status":"success","data":{"magnets":[]}}`}}, KeepUnknown, 0},
@@ -162,6 +164,9 @@ func TestKeepLookupAnswers(t *testing.T) {
 		{config.DebridOffcloud, "finished", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":{"status":"downloaded","requestId":"7"}}`}, ocHistory: ocHeld}, KeepPresent, ObservedFinished},
 		{config.DebridOffcloud, "flat status", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":"downloading"}`}, ocHistory: ocHeld}, KeepPresent, ObservedTransfer},
 		{config.DebridOffcloud, "not found", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"not found"}`}}, KeepUnknown, 0},
+		{config.DebridOffcloud, "transfer not found", "7", map[string]lookupAnswer{ocStatus: noSuchItem[config.DebridOffcloud]}, KeepGone, 0},
+		{config.DebridOffcloud, "transfer not found, of another request", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"Transfer not found","requestId":"8"}`}}, KeepUnknown, 0},
+		{config.DebridOffcloud, "history in part", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":"downloaded"}`}, ocHistory: {206, ocHeld.body}}, KeepUnknown, 0},
 		{config.DebridOffcloud, "route not found", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"route not found"}`}}, KeepUnknown, 0},
 		{config.DebridOffcloud, "not found, empty body", "7", map[string]lookupAnswer{ocStatus: {404, ``}}, KeepUnknown, 0},
 		{config.DebridOffcloud, "no auth on a 404", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"NOAUTH"}`}}, KeepUnknown, 0},
@@ -240,7 +245,11 @@ func TestKeepLookupDuplicateIdentity(t *testing.T) {
 					"/cloud/status": {200, `{"status":"downloaded","requestId":"7"}`},
 				})
 				got := s.LookupKeepItem(t.Context(), "id-"+tc.kind, e.accountFP(), tc.ns, "7")
-				if got.Answer != hashes.want || hashes.want == KeepUnknown && (got.Hash != "" || !errors.Is(got.Err, errKeepLookupAnswer)) ||
+				why := errKeepLookupAnswer
+				if tc.kind == config.DebridOffcloud {
+					why = ErrListIncomplete // the history that names the hash is no list
+				}
+				if got.Answer != hashes.want || hashes.want == KeepUnknown && (got.Hash != "" || !errors.Is(got.Err, why)) ||
 					hashes.want == KeepPresent && (got.Hash != testHash || got.Err != nil) {
 					t.Fatalf("duplicate lookup = %+v, want %v", got, hashes.want)
 				}
@@ -494,15 +503,84 @@ func TestKeepLookupAccountConfigured(t *testing.T) {
 			fp := e.accountFP()
 			// Even a provider that failed to start is still configured.
 			e.err = errors.New("unavailable")
-			if !s.KeepAccountConfigured("p", kind, fp) || s.KeepAccountConfigured("missing", kind, fp) ||
+			if s.KeepCredentials()["p"] != fp || !s.KeepAccountConfigured("p", kind, fp) || s.KeepAccountConfigured("missing", kind, fp) ||
 				s.KeepAccountConfigured("p", "changed", fp) || s.KeepAccountConfigured("p", kind, "rotated") {
 				t.Fatal("wrong account identity")
 			}
 			cfg.Enabled = false
 			s.entries = []*entry{newEntry(cfg, 1)}
-			if s.KeepAccountConfigured("p", kind, fp) {
+			if len(s.KeepCredentials()) != 0 || s.KeepAccountConfigured("p", kind, fp) {
 				t.Fatal("disabled account")
 			}
 		})
 	}
+}
+
+// TestKeepLookupPhase: what an unfinished item does, in Ether's words, and its
+// progress, from what each provider says of it. A torrent that waits for its
+// turn is not one that stands still, whatever its progress. No text of a
+// provider goes further than this.
+func TestKeepLookupPhase(t *testing.T) {
+	const waits, turn, unknown = KeepPhaseWaits, KeepPhaseTransfer, KeepPhaseUnknown
+	rd := func(word, more string) string {
+		return `{"id":"7","hash":"` + testHash + `","status":"` + word + `"` + more + `}`
+	}
+	ad := func(more string) string {
+		return `{"status":"success","data":{"magnets":{"id":7,"hash":"` + testHash + `"` + more + `}}}`
+	}
+	tb := func(word string) string {
+		return `{"success":true,"data":{"id":7,"hash":"` + testHash + `","download_state":"` + word + `","progress":0.25}}`
+	}
+	dl := func(more string) string {
+		return `{"success":true,"value":[{"id":"7","hashString":"` + testHash + `"` + more + `}]}`
+	}
+	tj := func(word string) string {
+		return `{"id":"7","info_hash":"` + testHash + `","status":"` + word + `"}`
+	}
+	history := `[{"requestId":"7","originalLink":"magnet:?xt=urn:btih:` + testHash + `","status":"x"}]`
+	for _, tc := range []struct {
+		kind, name, path, body string
+		phase                  KeepPhase
+		progress               float64
+	}{
+		{config.DebridRealDebrid, "queued", "/torrents/info/7", rd("queued", `,"progress":0`), waits, 0},
+		{config.DebridRealDebrid, "magnet_conversion", "/torrents/info/7", rd("magnet_conversion", `,"progress":0`), waits, 0},
+		{config.DebridRealDebrid, "downloading", "/torrents/info/7", rd("downloading", `,"progress":25`), turn, 25},
+		{config.DebridRealDebrid, "compressing", "/torrents/info/7", rd("compressing", ""), turn, -1},
+		{config.DebridRealDebrid, "uploading", "/torrents/info/7", rd("uploading", ""), turn, -1},
+		{config.DebridAllDebrid, "0", "/v4.1/magnet/status", ad(`,"statusCode":0,"status":"In Queue","downloaded":0,"size":8`), waits, 0},
+		{config.DebridAllDebrid, "1", "/v4.1/magnet/status", ad(`,"statusCode":1,"status":"Downloading","downloaded":2,"size":8`), turn, 25},
+		{config.DebridAllDebrid, "1 without a word", "/v4.1/magnet/status", ad(`,"statusCode":1`), turn, -1},
+		{config.DebridAllDebrid, "1 with another word", "/v4.1/magnet/status", ad(`,"statusCode":1,"status":"at 14:03","downloaded":2,"size":8`), turn, 25},
+		{config.DebridAllDebrid, "3", "/v4.1/magnet/status", ad(`,"statusCode":3,"status":"Uploading"`), turn, -1},
+		{config.DebridTorBox, "queuedDL", "/torrents/mylist", tb("queuedDL"), waits, 25},
+		{config.DebridTorBox, "pausedDL", "/torrents/mylist", tb("pausedDL"), waits, 25},
+		{config.DebridTorBox, "checkingDL", "/torrents/mylist", tb("checkingDL"), waits, 25},
+		{config.DebridTorBox, "metaDL", "/torrents/mylist", tb("metaDL"), waits, 25},
+		{config.DebridTorBox, "downloading", "/torrents/mylist", tb("downloading"), turn, 25},
+		{config.DebridTorBox, "stalled (no seeds)", "/torrents/mylist", tb("stalled (no seeds)"), turn, 25},
+		{config.DebridTorBox, "stalledDL", "/torrents/mylist", tb("stalledDL"), turn, 25},
+		{config.DebridDebridLink, "no status", "/seedbox/list", dl(`,"downloadPercent":25`), unknown, 25},
+		{config.DebridDebridLink, "a number", "/seedbox/list", dl(`,"status":4,"downloadPercent":25`), unknown, 25},
+		{config.DebridOffcloud, "created", "/cloud/status", `{"status":"created"}`, waits, -1},
+		{config.DebridOffcloud, "queued", "/cloud/status", `{"status":"queued"}`, waits, -1},
+		{config.DebridOffcloud, "downloading", "/cloud/status", `{"status":"downloading"}`, turn, -1},
+		{config.DebridOffcloud, "stalled", "/cloud/status", `{"status":"stalled"}`, turn, -1},
+		{config.DebridTorrin, "pending", torrinJobsPath + "/7", tj("pending"), waits, -1},
+		{config.DebridTorrin, "queued", torrinJobsPath + "/7", tj("queued"), waits, -1},
+		{config.DebridTorrin, "processing", torrinJobsPath + "/7", tj("processing"), turn, -1},
+	} {
+		t.Run(tc.kind+"/"+tc.name, func(t *testing.T) {
+			s, e, _ := lookupService(t, tc.kind, map[string]lookupAnswer{tc.path: {200, tc.body}, "/cloud/history": {200, history}})
+			l := s.lookupKeepItem(t.Context(), e, ObservedTorrent, "7")
+			if l.Answer != KeepPresent || l.State != ObservedTransfer || l.Phase != tc.phase || l.Progress != tc.progress {
+				t.Errorf("%+v", l)
+			}
+		})
+	}
+	t.Run("a queue entry", func(t *testing.T) {
+		if got := keepPhase(tbQueued{}); got != waits {
+			t.Error(got)
+		}
+	})
 }

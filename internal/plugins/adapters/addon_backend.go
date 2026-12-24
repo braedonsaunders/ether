@@ -206,7 +206,7 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 	addonFailed := false
 	succeeded := 0
 	for _, look := range looks {
-		if len(merged) >= maxAddonResults {
+		if len(merged) >= maxAddonResults || newznab.RequestsSpent(ctx) {
 			break
 		}
 		if err := b.s.spendSearch(ctx, rec, reserve); err != nil {
