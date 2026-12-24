@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,9 +32,17 @@ type Lists struct {
 	// Known reports whether every live server knows ShowStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
+	// MaySee is Service.MaySee, for the watchlists that ask (asks).
+	MaySee func(ctx context.Context, viewer int64, key core.RatingKey) (bool, error)
+	// Active reports whether a viewer is switched on, nil for all: the watchlist of one who
+	// is not asks for nothing meanwhile.
+	Active func(ctx context.Context, viewer int64) (bool, error)
+	// ViewerOf is Service.ViewerOf.
+	ViewerOf func(source string) int64
 
 	filling filling
 	quiet   bool // Quiet
+	asked   bool // the last turn began with the watchlists that ask
 }
 
 const (
@@ -51,19 +60,34 @@ const (
 	listErrorRetry   = 10 * time.Minute
 )
 
-// Next does one piece of work, if there is any: it sees to a title that has left
-// its list, reads a list whose time has come, or keeps a title that waits. did
-// says that there may be more, also beside an error, which is told of and holds up
-// nothing else. Else wait is how long until the next piece is due, zero for a
-// change or for the end of other work.
+// Next does one piece of work, if there is any: it sees to a title that has left its
+// list, reads a list whose time has come, or keeps a title that waits, and in turns with
+// that it does the same for watchlists that ask (asks). did says that there may be more,
+// also beside an error, which is told of and holds up nothing else. Else wait is how long
+// until the next piece is due, zero for a change or for the end of other work.
 func (l *Lists) Next(ctx context.Context) (did bool, wait time.Duration, err error) {
-	return l.next(ctx, true)
+	l.quiet = false
+	turns := []func(context.Context) (bool, time.Duration, error){l.asks, func(ctx context.Context) (bool, time.Duration, error) { return l.next(ctx, true) }}
+	if l.asked = !l.asked; !l.asked {
+		slices.Reverse(turns)
+	}
+	for _, turn := range turns {
+		did, due, err := turn(ctx)
+		if did || err != nil {
+			return did, due, err
+		}
+		if wait == 0 || due > 0 && due < wait {
+			wait = due
+		}
+	}
+	return false, wait, nil
 }
 
 // Depart is Next for the titles that have left their lists alone. They come before
 // all else that is done for lists: until then nothing begins for a title that only
 // lists want (Departures).
 func (l *Lists) Depart(ctx context.Context) (did bool, wait time.Duration, err error) {
+	l.quiet = false
 	return l.next(ctx, false)
 }
 
@@ -73,7 +97,6 @@ func (l *Lists) Quiet() bool { return l.quiet }
 
 func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duration, err error) {
 	s := l.Store
-	l.quiet = false
 	if err := s.listsReady(ctx); err != nil {
 		if errors.Is(err, ErrPending) {
 			err = nil
@@ -118,7 +141,11 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 	default:
 		var profile string
 		if profile, err = (Service{ProfileFor: l.Profile}).profile(ctx, Principal{ID: piece.list.By}, piece.title); err == nil {
-			err = s.keepListed(ctx, *piece, profile)
+			var viewer int64
+			if l.ViewerOf != nil {
+				viewer = l.ViewerOf(piece.list.Source)
+			}
+			err = s.keepListed(ctx, *piece, profile, viewer)
 		}
 	}
 	switch {
@@ -352,11 +379,17 @@ func (s *Store) listTitle(ctx context.Context, p listPiece, do func(st *Store, l
 // keepListed keeps a title that waits. One that somebody wants already gets the list
 // as another reason and keeps its profile. Of a show that a person wants no more is
 // kept for it, and one that only lists want has what any of them does (together). One
-// that rested goes on as if it were new.
-func (s *Store) keepListed(ctx context.Context, p listPiece, profile string) error {
+// that rested goes on as if it were new. viewer is whose own list it is, 0 for none: what
+// they asked for has its yes with it.
+func (s *Store) keepListed(ctx context.Context, p listPiece, profile string, viewer int64) error {
 	return s.listTitle(ctx, p, func(st *Store, l List, _ titleOnList) (ListState, error) {
 		if l.Trouble == ListNoProfile {
 			if _, err := st.db.ExecContext(ctx, `UPDATE keep_lists SET trouble='' WHERE id=?`, l.ID); err != nil {
+				return "", err
+			}
+		}
+		if viewer != 0 {
+			if err := st.approveListed(ctx, viewer, l, p.title); err != nil {
 				return "", err
 			}
 		}

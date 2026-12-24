@@ -2,6 +2,7 @@ package admin_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -9,8 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // requests sends a request with a body to /api/kept-requests.
@@ -63,6 +68,13 @@ func TestKeptRequestsAPI(t *testing.T) {
 	}
 	if got["open"] != 2.0 || len(rows) != 2 {
 		t.Fatalf("open: %v", got)
+	}
+	// Whoever can answer has the profiles to choose from.
+	if profiles, _ := got["profiles"].([]any); len(profiles) == 0 || profiles[0] == "" {
+		t.Errorf("profiles: %v", got["profiles"])
+	}
+	if got := f.requests(f.read, "GET", "?state=open", "", 200); got["open"] != 2.0 || got["profiles"] != nil {
+		t.Errorf("for one who may only look: %v", got)
 	}
 	people := rows[0]["people"].([]any)
 	first := people[0].(map[string]any)
@@ -196,5 +208,118 @@ func TestKeptRequestRoutesPermissions(t *testing.T) {
 	person := rowsOf(f.requests(f.manage, "GET", "?state=open", "", 200))[0]["people"].([]any)[0].(map[string]any)
 	if person["id"] != nil || person["name"] != nil {
 		t.Errorf("without the right to see viewers: %v", person)
+	}
+}
+
+// Whether a watchlist asks is chosen beside whether it keeps, and shown there.
+func TestKeptAsksAPI(t *testing.T) {
+	f := newKeptFixture(t)
+	f.svc.ListNeeds = func(context.Context) ([]keep.ListNeed, error) { return nil, nil }
+	f.svc.ReadSource = func(context.Context, string) (keep.ListReading, error) {
+		return keep.ListReading{Titles: []core.RatingKey{f.film}, Stamp: keep.ListStamp{"a": "1"}, Settled: true}, nil
+	}
+	f.svc.ViewerOf = func(source string) (id int64) {
+		fmt.Sscanf(source, "watchlist:%d", &id)
+		return id
+	}
+	f.svc.Person = func(_ context.Context, id int64) (string, error) { return fmt.Sprint("viewer ", id), nil }
+	asking := func(query string) []any {
+		t.Helper()
+		return f.lists("owner", "GET", query, "", 200)["asking"].([]any)
+	}
+	const on, off = `{"source":"watchlist:7","asks":true}`, `{"source":"watchlist:7","asks":false}`
+	if got := asking(""); len(got) != 0 {
+		t.Fatalf("before: %v", got)
+	}
+	for _, bad := range []string{`{}`, `{"source":"watchlist:7"}`, `{"asks":true}`, `{"source":"collection:7","asks":true}`, `{"source":"watchlist:7","asks":true,"x":1}`} {
+		f.lists("owner", "PUT", "/asks", bad, 400)
+	}
+	f.off = true
+	if got := f.lists("owner", "PUT", "/asks", on, 409); keptCode(got) != "keep_off" {
+		t.Errorf("with Keep off: %v", got)
+	}
+	f.off = false
+	f.lists(f.read, "PUT", "/asks", on, 403)
+	if got := f.lists("owner", "PUT", "/asks", on, 200); got["asks"] != true {
+		t.Errorf("on: %v", got)
+	}
+	for _, query := range []string{"", "?source=watchlist:7"} {
+		got := asking(query)
+		if len(got) != 1 {
+			t.Fatalf("asking%s: %v", query, got)
+		}
+		row := got[0].(map[string]any)
+		if row["source"] != "watchlist:7" || row["viewer"] != 7.0 || row["name"] != "viewer 7" || row["gathering"] != true || row["waiting"] != 0.0 || row["trouble"] != nil {
+			t.Errorf("asking%s: %v", query, row)
+		}
+	}
+	if got := asking("?source=watchlist:8"); len(got) != 0 {
+		t.Errorf("another's: %v", got)
+	}
+	if got := f.lists(f.read, "GET", "", "", 200)["asking"].([]any); len(got) != 0 {
+		t.Errorf("without the right to see it: %v", got)
+	}
+	// Keeping by itself ends it.
+	f.lists("owner", "PUT", "", `{"source":"watchlist:7","seen":1}`, 200)
+	if got := asking(""); len(got) != 0 {
+		t.Errorf("while it keeps: %v", got)
+	}
+	f.lists("owner", "PUT", "/asks", on, 200)
+	f.off = true
+	f.lists("owner", "PUT", "/asks", off, 200)
+	if got := f.lists("owner", "GET", "", "", 200); len(got["asking"].([]any)) != 0 || got["lists"].([]any)[0].(map[string]any)["on"] != false {
+		t.Errorf("neither: %v", got)
+	}
+}
+
+// A viewer sees what became of their own requests, and of nobody else's.
+func TestOwnRequestsAPI(t *testing.T) {
+	ctx, db := t.Context(), store.OpenTest(t)
+	users, err := auth.New(ctx, db, auth.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, _ := identity.NewLocal(db)
+	id, err := local.CreateViewer(ctx, "viewer", "password-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := users.RefreshViewers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	grants, _ := identity.NewGrants(db, users, time.Hour, nil)
+	portal, _ := grants.Issue(ctx, id, nil, "viewer-portal", core.Device{})
+	h := admin.NewHandler(admin.Deps{Config: newStore(t, nil), IdentityGrants: grants, OwnRequests: func(_ context.Context, viewer int64) ([]admin.OwnRequest, error) {
+		if viewer != id {
+			t.Errorf("asked for viewer %d", viewer)
+		}
+		of := func(n int64, state keep.RequestState, here bool, word string) admin.OwnRequest {
+			return admin.OwnRequest{OwnRequest: keep.OwnRequest{Title: core.MovieKey(n), State: state, Here: here, Word: word}, Name: fmt.Sprint("Film ", n), Year: 2021}
+		}
+		return []admin.OwnRequest{of(1, keep.RequestOpen, false, ""), of(2, keep.RequestApproved, false, ""), of(3, keep.RequestApproved, true, ""), of(4, keep.RequestDeclined, false, "too long")}, nil
+	}})
+	r := req("GET", "/ether/api/me/requests", "")
+	if res := serve(h, r); res.Code != 401 {
+		t.Errorf("signed out: %d", res.Code)
+	}
+	r = req("GET", "/ether/api/me/requests", "")
+	r.Header.Set("Authorization", "Bearer "+portal)
+	res := serve(h, r)
+	var got struct {
+		Requests []struct {
+			Key, Kind, Title, State, Word string
+			Year                          int
+		}
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &got); err != nil || res.Code != 200 || len(got.Requests) != 4 {
+		t.Fatalf("%d %s", res.Code, res.Body)
+	}
+	for i, state := range []string{"open", "approved", "here", "declined"} {
+		if got.Requests[i].State != state {
+			t.Errorf("request %d is %+v, want %s", i, got.Requests[i], state)
+		}
+	}
+	if q := got.Requests[3]; q.Title != "Film 4" || q.Year != 2021 || q.Kind != "movie" || q.Word != "too long" {
+		t.Errorf("%+v", q)
 	}
 }

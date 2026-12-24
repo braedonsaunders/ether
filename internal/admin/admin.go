@@ -150,7 +150,9 @@ type IndexerTestReport struct {
 
 type Deps struct {
 	// Kept serves /api/kept; nil answers 503.
-	Kept          *keep.Service
+	Kept *keep.Service
+	// OwnRequests are the titles that a viewer asked for; nil for none.
+	OwnRequests   func(ctx context.Context, viewer int64) ([]OwnRequest, error)
 	ConsoleStream *StreamHub
 	SignInPlugins func(context.Context) ([]SignInChoice, error)
 	SQLiteHealth  func() *store.SQLiteHealth
@@ -684,6 +686,7 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/kept/confirm-loss", h.handleKept)
 	api("GET /api/kept-lists", h.handleKept)
 	api("PUT /api/kept-lists", h.handleKept)
+	api("PUT /api/kept-lists/asks", h.handleKept)
 	api("GET /api/kept-lists/{id}/titles", h.handleKept)
 	api("DELETE /api/kept-lists/{id}/stopped/{key}", h.handleKept)
 	api("POST /api/kept-lists/preview", h.handleKept)
@@ -718,6 +721,7 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("GET /api/me/reports", h.viewerReports)
 	mux.HandleFunc("POST /api/me/reports", h.viewerReports)
+	mux.HandleFunc("GET /api/me/requests", h.ownRequests)
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)

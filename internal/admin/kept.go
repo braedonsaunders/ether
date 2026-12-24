@@ -100,6 +100,8 @@ func keptWhileOff(method, path string) bool {
 		return true
 	case "/api/kept-requests/{id}/answer":
 		return true // for a no; keptAnswer refuses a yes
+	case "/api/kept-lists/asks":
+		return true // to end it; keptAsks refuses to begin
 	}
 	return method == http.MethodGet || method == http.MethodHead
 }

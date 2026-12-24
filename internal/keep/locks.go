@@ -30,7 +30,8 @@ import (
 // one key (lockImport): by a person's change of it, and by the leader for what becomes
 // of a row.
 //
-// What people ask for (keep_requests, keep_request_people) is changed under one lock
+// What people ask for (keep_requests, keep_request_people, keep_ask_lists,
+// keep_ask_titles) is changed under one lock
 // (lockRequests), after a list's and before every title: an answer keeps the title with
 // it held. The transactions that remove or merge a viewer, or give a title another key,
 // take it after their own locks, and nobody who has it waits for one of those.

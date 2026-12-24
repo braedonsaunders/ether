@@ -1,8 +1,13 @@
 package app
 
 import (
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +15,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/notify"
+	"github.com/braedonsaunders/ether/internal/watchlist"
 )
 
 // askers makes viewers with a rating limit each, "" for none, and returns their ids.
@@ -186,6 +193,11 @@ func TestRequestOfOneWhoMayNotSeeIt(t *testing.T) {
 	if err != nil || len(open) != 1 || len(open[0].People) != 3 {
 		t.Fatalf("%+v, %v", open, err)
 	}
+	for i, want := range []bool{true, false, true} {
+		if on, err := a.viewerActive(ctx, ids[i]); err != nil || on != want {
+			t.Errorf("asker %d is switched on: %v, %v", i, on, err)
+		}
+	}
 	for i, want := range []bool{true, true, false} {
 		if who := open[0].People[i]; who.Viewer != ids[i] || who.CannotSee != want {
 			t.Errorf("asker %d: %+v, want %v", i, who, want)
@@ -196,6 +208,11 @@ func TestRequestOfOneWhoMayNotSeeIt(t *testing.T) {
 	}
 	if want := fmt.Sprintf("9201:%d approved false, 9201:%d approved false, 9201:%d approved false", ids[0], ids[1], ids[2]); a.asks() != want {
 		t.Errorf("after a yes %q, want %q", a.asks(), want)
+	}
+	for i, want := range []bool{false, false, true} {
+		if title, err := a.askedTitle(ctx, ids[i], film); err != nil || (title != nil) != want {
+			t.Errorf("asker %d hears of %v, %v", i, title, err)
+		}
 	}
 }
 
@@ -268,4 +285,138 @@ func TestRequestGoesWithItsMatch(t *testing.T) {
 	if want := fmt.Sprintf("9202:%d open true, 9202:%d open true", ids[0], ids[1]); a.asks() != want {
 		t.Errorf("asked %q, want %q", a.asks(), want)
 	}
+}
+
+// From the watchlist to the message that it is there: a title that a viewer adds is asked
+// for, kept after a yes, and the viewer hears of it once, if they have alerts on.
+func TestWatchlistAsksAndTheViewerHears(t *testing.T) {
+	a := newKeptApp(t)
+	ctx := t.Context()
+	ids := a.askers("PG", "")
+	child, other := ids[0], ids[1]
+	old, film, hard := a.film(9201, "G"), a.film(9202, "G"), a.film(9203, "R")
+	if err := a.watchlist.SaveSettings(ctx, watchlist.Settings{Enabled: true, CheckHours: 6}); err != nil {
+		t.Fatal(err)
+	}
+	add := func(viewer int64, key core.RatingKey) {
+		t.Helper()
+		if _, err := a.watchlist.Mutate(ctx, &core.User{ID: viewer}, key, true, watchlist.MembershipWrite); err != nil {
+			t.Fatal(err)
+		}
+	}
+	feeder := a.keptLists(a.keepRunner.Store, func() bool { return true })
+	turn := func() {
+		t.Helper()
+		for range 100 {
+			did, _, err := feeder.Next(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !did {
+				return
+			}
+		}
+		t.Fatal("there is no end to it")
+	}
+	look := func(viewer int64) {
+		t.Helper()
+		if err := a.keepRunner.Store.LookAtList(ctx, keptListSource(keptWatchlist, viewer)); err != nil {
+			t.Fatal(err)
+		}
+		turn()
+	}
+	svc, owner := a.keptService(), keep.Principal{Owner: true}
+	add(child, old)
+	for _, id := range ids {
+		if err := svc.AskFromWatchlist(ctx, owner, keptListSource(keptWatchlist, id), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	turn()
+	add(child, film)
+	add(child, hard)
+	add(other, film)
+	look(child)
+	look(other)
+	if want := fmt.Sprintf("9202:%d open true, 9202:%d open true", child, other); a.asks() != want {
+		t.Fatalf("asked %q, want %q", a.asks(), want)
+	}
+	open, err := svc.Requests(ctx, owner, true, keep.RequestsAt{}, 10, keep.Evidence{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.AnswerRequest(ctx, owner, open[0].ID, keep.RequestAnswer{Revision: open[0].Revision, Yes: true, Profile: open[0].Profile}); err != nil {
+		t.Fatal(err)
+	}
+
+	own, err := a.ownRequests(ctx, child)
+	if err != nil || len(own) != 1 || own[0].Name != "Film 9202" || own[0].State != keep.RequestApproved || own[0].Here {
+		t.Errorf("their own: %+v, %v", own, err)
+	}
+	heard := []string{}
+	push := a.viewerPush()
+	push.Send = func(_ context.Context, s notify.PushSubscription, e notify.Event) error {
+		heard = append(heard, s.Endpoint+" "+e.Title+": "+e.Message)
+		return nil
+	}
+	for _, id := range ids {
+		hash := strings.Repeat(fmt.Sprint(id%10), 64)
+		if _, err := a.db.ExecContext(ctx, `INSERT INTO identity_grants(hash,viewer_id,surface,device_id,client,product,version,created,last_used,expires,revoked) VALUES(?,?,'viewer-portal','','','','',0,0,99999999999999,0)`, hash, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := push.Register(ctx, &core.User{ID: id}, pushTo(t, fmt.Sprintf("https://push.test/%d", id)), hash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := push.Preferences.SetEnabled(ctx, &core.User{ID: child}, true); err != nil {
+		t.Fatal(err)
+	}
+	tell := func(want ...string) {
+		t.Helper()
+		heard = heard[:0]
+		if err := a.tellAskers(ctx, push); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(heard, want) {
+			t.Errorf("heard %q, want %q", heard, want)
+		}
+	}
+	tell()
+	if _, err := a.db.ExecContext(ctx, `INSERT INTO keep_list(keep_id,status) SELECT id,? FROM keep_titles WHERE title_key=? ON CONFLICT(keep_id) DO UPDATE SET status=excluded.status`, int(keep.StatusReady), int64(film)); err != nil {
+		t.Fatal(err)
+	}
+	year := time.Now().AddDate(-1, 0, 0).Year()
+	tell(fmt.Sprintf("https://push.test/%d Film 9202 (%d): You asked for it, and it is there now.", child, year))
+	tell()
+	var told int
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_request_people WHERE told>0`).Scan(&told); err != nil || told != 2 {
+		t.Errorf("%d are over, %v: whoever has no alerts is not told later", told, err)
+	}
+
+	// Their whole watchlist is kept now: that is the yes to what is still open.
+	last := a.film(9204, "G")
+	add(child, last)
+	look(child)
+	svc.ListNeeds = func(context.Context) ([]keep.ListNeed, error) { return nil, nil }
+	if _, err := svc.SwitchOnList(ctx, owner, keep.ListChoice{Source: keptListSource(keptWatchlist, child)}); err != nil {
+		t.Fatal(err)
+	}
+	before := a.asks()
+	turn()
+	if want := fmt.Sprintf("9204:%d open true", child); !strings.Contains(before, want) || !strings.Contains(a.asks(), fmt.Sprintf("9204:%d approved false", child)) {
+		t.Errorf("asked %q, and %q once the list keeps", before, a.asks())
+	}
+}
+
+// pushTo is a browser that takes messages, with keys that nobody else has.
+func pushTo(t *testing.T, endpoint string) (s notify.PushSubscription) {
+	t.Helper()
+	key, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Endpoint = endpoint
+	s.Keys.P256dh = base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())
+	s.Keys.Auth = base64.RawURLEncoding.EncodeToString(make([]byte, 16))
+	return s
 }

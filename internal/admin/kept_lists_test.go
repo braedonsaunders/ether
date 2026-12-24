@@ -409,6 +409,7 @@ func TestKeptWatchlistOfWhom(t *testing.T) {
 		change     bool
 	}{
 		"GET /api/kept-lists":                       {"?source=%[1]s", "", false},
+		"PUT /api/kept-lists/asks":                  {"/asks", `{"source":"%[1]s","asks":false}`, true},
 		"GET /api/kept-lists/{id}/titles":           {"/%[2]s/titles?state=waiting", "", false},
 		"POST /api/kept-lists/preview":              {"/preview", `{"source":"%[1]s"}`, true},
 		"PUT /api/kept-lists":                       {"", `{"source":"%[1]s","seen":1,"revision":99}`, true},

@@ -140,6 +140,9 @@ func (a *App) runViewerPush(ctx context.Context) {
 		if err := push.Drain(ctx); err != nil && ctx.Err() == nil {
 			a.log.Warn("viewer push delivery failed", "err", err)
 		}
+		if err := a.tellAskers(ctx, push); err != nil && ctx.Err() == nil {
+			a.log.Warn("telling viewers of their requests failed", "err", err)
+		}
 		select {
 		case <-ctx.Done():
 			return

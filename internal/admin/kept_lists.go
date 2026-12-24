@@ -39,6 +39,9 @@ func (h *Handler) keptLists(r *http.Request, p keep.Principal, path string) (any
 		return nil, keep.ErrForbidden
 	}
 	s, ctx := h.deps.Kept, r.Context()
+	if path == "/api/kept-lists/asks" {
+		return h.keptAsks(r, p)
+	}
 	if r.Method == http.MethodPut || path == "/api/kept-lists/preview" {
 		return h.keptListChoice(r, p)
 	}
@@ -127,6 +130,26 @@ func (h *Handler) keptListsRead(r *http.Request, p keep.Principal, q url.Values)
 			return nil, err
 		}
 	}
+	asking, err := s.Asking(ctx, p, q.Get("source"))
+	if err != nil {
+		return nil, err
+	}
+	asks := make([]map[string]any, 0, len(asking))
+	for _, l := range asking {
+		row := map[string]any{"source": l.Source, "viewer": l.Viewer, "waiting": l.Waiting}
+		if l.Name != "" {
+			row["name"] = l.Name
+		}
+		keptTime(row, "readAt", l.ReadAt)
+		if l.Gathering {
+			row["gathering"] = true
+		}
+		if l.Trouble != keep.ListFine {
+			row["trouble"] = string(l.Trouble)
+		}
+		asks = append(asks, row)
+	}
+	out["asking"] = asks
 	missing := []keep.ListNeed{}
 	if s.ListNeeds != nil {
 		found, err := s.ListNeeds(ctx)
@@ -145,6 +168,21 @@ func (h *Handler) keptListsRead(r *http.Request, p keep.Principal, q url.Values)
 	}
 	out["lists"], out["missing"], out["ready"] = rows, missing, s.ListNeeds != nil && len(missing) == 0
 	return out, nil
+}
+
+// keptAsks has a watchlist ask for what its viewer adds to it, or ends that.
+func (h *Handler) keptAsks(r *http.Request, p keep.Principal) (any, error) {
+	var body struct {
+		Source string `json:"source"`
+		Asks   *bool  `json:"asks"`
+	}
+	if decodeJSON(r, &body) != nil || body.Source == "" || len(body.Source) > 100 || body.Asks == nil {
+		return nil, errKeptInput
+	}
+	if *body.Asks && !h.deps.Kept.On() {
+		return nil, errKeptOff
+	}
+	return map[string]any{"asks": *body.Asks}, h.deps.Kept.AskFromWatchlist(r.Context(), p, body.Source, *body.Asks)
 }
 
 // keptListStates are those whose titles a page shows.

@@ -127,7 +127,8 @@ func (s Service) changeList(ctx context.Context, p Principal, id int64, change f
 // was added later. Nothing of it is asked about; only with Now what waits for a yes
 // goes on waiting. What was stopped by hand stays so.
 //
-// A list does not begin while something is missing for lists (ListNeeds). The list is
+// A watchlist that asked for what is added to it does so no more (AskFromWatchlist). A
+// list does not begin while something is missing for lists (ListNeeds). The list is
 // returned with what became of its titles.
 func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l List, err error) {
 	if !p.allows("sources.manage") {
@@ -170,6 +171,9 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 			return err
 		}
 		if l, err = st.lockList(ctx, id); err != nil {
+			return err
+		}
+		if err := st.stopAsking(ctx, c.Source); err != nil {
 			return err
 		}
 		if n == 0 {
@@ -280,7 +284,8 @@ func (s *Store) countTitles(ctx context.Context, lists map[int64]*List, where st
 // SwitchOffList ends a list. The leader sees to its titles one by one, before it
 // begins anything else for a list (listLeaves): what nothing holds is not kept any
 // more, unless somebody else wants it; what is held stays (LetGoOfLeft). A list that
-// is off already changes nothing.
+// is off already changes nothing. A watchlist whose list ends does nothing from then on: it
+// asks no more either, should it do both (AskFromWatchlist).
 func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error {
 	if !p.allows("sources.manage") {
 		return ErrForbidden
@@ -288,6 +293,9 @@ func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error
 	return s.changeList(ctx, p, id, func(st *Store, l List) error {
 		if !l.On {
 			return nil
+		}
+		if err := st.stopAsking(ctx, l.Source); err != nil {
+			return err
 		}
 		return st.switchOff(ctx, l)
 	})
@@ -474,6 +482,11 @@ func (s *Store) LookAtList(ctx context.Context, source string) error {
 			return nil
 		}
 		return err
+	}
+	if asks, err := s.lookAtAsking(ctx, source); err != nil {
+		return err
+	} else if asks {
+		s.wake(ctx)
 	}
 	// Every build and every sync comes by here, and hardly any has a list: only then
 	// is something written.

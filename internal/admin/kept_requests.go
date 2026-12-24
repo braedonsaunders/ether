@@ -136,6 +136,13 @@ func (h *Handler) keptRequestsRead(r *http.Request, p keep.Principal) (any, erro
 	if !s.On() {
 		out["off"] = true
 	}
+	if (p.Owner || p.Role.Has("sources.manage")) && h.deps.Config != nil {
+		profiles := []string{}
+		for _, profile := range h.deps.Config.Read().Quality.Profiles {
+			profiles = append(profiles, profile.Name)
+		}
+		out["profiles"] = profiles
+	}
 	if len(page) == limit {
 		last := page[len(page)-1]
 		at := last.AnsweredAt
@@ -172,6 +179,45 @@ func requestPage(q url.Values) (open bool, limit int, after keep.RequestsAt, err
 		after.At = time.UnixMilli(ms)
 	}
 	return open, limit, after, nil
+}
+
+// OwnRequest is one of a viewer's own requests, with what the title is called.
+type OwnRequest struct {
+	keep.OwnRequest
+	Name string
+	Year int
+}
+
+// ownRequests serves /api/me/requests: what became of what the viewer asked for.
+func (h *Handler) ownRequests(w http.ResponseWriter, r *http.Request) {
+	viewer, err := h.portalViewer(r)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Sign in to see your requests.")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	var asked []OwnRequest
+	if h.deps.OwnRequests != nil {
+		if asked, err = h.deps.OwnRequests(r.Context(), viewer.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "Couldn't load your requests.")
+			return
+		}
+	}
+	rows := make([]map[string]any, 0, len(asked))
+	for _, q := range asked {
+		row := map[string]any{"key": q.Title.String(), "kind": keptKinds[q.Title.Kind()], "title": q.Name, "state": string(q.State), "askedAt": q.AskedAt}
+		if q.Here {
+			row["state"] = "here"
+		}
+		if q.Year != 0 {
+			row["year"] = q.Year
+		}
+		if q.Word != "" {
+			row["word"] = q.Word
+		}
+		rows = append(rows, row)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"requests": rows})
 }
 
 func keptRequestRow(q keep.Request, names map[core.RatingKey]core.Title) map[string]any {

@@ -534,7 +534,8 @@ func (s *Store) keepAsked(ctx context.Context, key core.RatingKey, who Asker, pr
 	return err
 }
 
-// AllowRequest takes back the no that people got for a title: they can ask for it again.
+// AllowRequest takes back the no that people got for a title: they can ask for it again,
+// and a watchlist that asks and still has it does.
 // ErrNotFound if nobody got one.
 func (s Service) AllowRequest(ctx context.Context, p Principal, id int64) error {
 	if !p.allows("sources.manage") {
@@ -543,6 +544,9 @@ func (s Service) AllowRequest(ctx context.Context, p Principal, id int64) error 
 	return s.changeRequests(ctx, func(st *Store) error {
 		now, err := st.lockAsks(ctx)
 		if err != nil {
+			return err
+		}
+		if err := st.askAgain(ctx, id); err != nil {
 			return err
 		}
 		n, err := changedRows(st.db.ExecContext(ctx, `DELETE FROM keep_request_people WHERE request_id=? AND state=?`, id, RequestDeclined))

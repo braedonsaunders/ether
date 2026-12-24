@@ -1041,6 +1041,7 @@ and have its titles let go; the rest answers HTTP 409 with code `keep_off`.
 | `GET /ether/api/kept-lists/{id}/titles?state=asking` | The titles of a list in one state |
 | `DELETE /ether/api/kept-lists/{id}/stopped/{key}` | Takes back that a title was stopped, for this list |
 | `PUT /ether/api/kept-lists` | Switches a list on, or changes what was chosen for it |
+| `PUT /ether/api/kept-lists/asks` | Has a watchlist ask for what is added to it, or ends that |
 | `DELETE /ether/api/kept-lists/{id}` | Switches it off. What has a copy stays |
 | `POST /ether/api/kept-lists/{id}/answer` | Answers for the titles of a list that grew suddenly |
 | `POST /ether/api/kept-lists/{id}/let-go` | Ends the list's part in the titles that it wants no more and that stayed (`left`) |
@@ -1059,6 +1060,19 @@ it in the console, Viewers view and Library view, and to preview or change it Vi
 manage. Without that the answers leave it out and do not count it, and by its `id` there
 is no such list. As on the viewer pages an administrator who is not the owner never sees the
 owner's, and does not change that of another administrator. A list whose collection or viewer is gone is switched off.
+
+Instead of being kept a watchlist can ask: what is added to it becomes a
+[request](#requests) of that viewer, which waits for a yes. A watchlist does one of the two:
+`{"source":"watchlist:7","asks":true}` switches a kept one off, and keeping it ends the
+asking. What was on the watchlist when that began is not asked for, nor is a title that is
+kept already or that the viewer may not see. At most ten of a viewer's requests are open; the
+rest waits, the oldest first. A title that is taken off the watchlist before its answer is
+asked for no more once it was missing from three new readings of the watchlist over 72 hours;
+until then its request stays. While a viewer is switched off, their watchlist is not read and
+asks for nothing; it goes on where it was once they are back. `"asks":false` ends the asking,
+also while Keep is off. What was asked by then stays to be answered, however the asking ends.
+When the watchlist keeps instead, a title that it begins to keep is approved for that viewer,
+by whoever switched the list on.
 
 A preview has `titles` (on the list), `counts` (of them that the choice counts),
 `stopped` (of those, by hand; they stay so and are not in what follows),
@@ -1084,7 +1098,8 @@ so nothing tells what will be found.
     "readAt": "2026-12-23T10:00:00Z", "newAt": "2026-12-23T06:00:00Z",
     "by": {"id": 1, "name": "Alex"},
     "gathering": true, "trouble": "old"
-  }]
+  }],
+  "asking": [{"source": "watchlist:7", "viewer": 7, "name": "Alex", "waiting": 3, "readAt": "2026-12-23T10:00:00Z"}]
 }
 ```
 
@@ -1110,6 +1125,11 @@ an add); `ready` is true without any. Of a list:
   them was never read, or not to its end; `now` and `first` cannot be chosen meanwhile) or
   `no-profile` (there is no profile to keep its titles with). For `unread`, `readAt` is
   when it could be read last, and for `old`, `newAt` is since when nothing new came.
+
+`asking` has the watchlists that ask, for whoever may see that viewer's; `waiting` is how many
+of its titles wait only because ten of the viewer's requests are open, 0 while fewer are.
+`readAt`, `gathering` and `trouble` are as for a list, and `trouble` can be `rests`: the viewer
+is switched off.
 
 With `source` the same answer has only that list, or none if it was never switched on,
 and says what the source is now:
@@ -1184,7 +1204,7 @@ is deleted from an account.
 People of the household can ask for a film or a show. That is a question and nothing
 else: nothing is searched for or kept until somebody says yes. A title is one request,
 however many ask for it, and one person has at most ten open ones. It takes Sources view
-to see them and Sources manage to answer.
+to see them and Sources manage to answer. They come from [watchlists that ask](#kept-lists).
 
 | Request | Result |
 | --- | --- |
@@ -1208,6 +1228,7 @@ and answer
       "shows": {"seasons": "all", "future": true, "since": "2026-12-24T10:00:00Z", "specials": false}
     }]
   }],
+  "profiles": ["HD", "4K"],
   "next": "1798106400000.12"
 }
 ```
@@ -1221,6 +1242,7 @@ and answer
   none.
 - `kept`: where a kept title stands now, as on the kept list: `ready`, `looking`,
   `downloading`, `waiting` or `problem`. Left out for one that is not kept.
+- `profiles`: the library profiles that a yes can choose from, for whoever may answer.
 - `people`: everybody who asked, the first one first. `state` is `open`, `approved` or
   `declined`; `via` is how they asked, and there may be new words for it. `shows` is how much
   of a show they ask for, in the form of a [wish](#kept-titles). `id` and `name` are there for
@@ -1241,6 +1263,20 @@ back with `allow`: until then the same person cannot ask for the title again. Ot
 `seen` takes `{"ids":[12,13]}`, up to 100. While Keep is off there is a no and no yes.
 Approvals are forgotten after 180 days, but not while the title is kept and whoever asked was
 not told that it is there. What they kept stays kept.
+
+A viewer reads their own with `GET /ether/api/me/requests` and the token of the viewer
+portal, the latest first:
+
+```json
+{"requests": [{
+  "key": "1000000000000603", "kind": "movie", "title": "The Signal", "year": 2014,
+  "state": "here", "askedAt": "2026-12-24T10:00:00Z"
+}]}
+```
+
+`state` is `open`, `approved`, `here` (approved, and there is something to play) or
+`declined`, which can have the `word`. A viewer whose alerts are switched on also gets one
+message for each title, when it is there or was refused.
 
 | Status | Code | When |
 | --- | --- | --- |

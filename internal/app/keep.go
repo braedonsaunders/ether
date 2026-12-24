@@ -67,9 +67,7 @@ func (a *App) initKeep(installID string) {
 		}},
 		Repairs: &runner.Repairs{Known: a.keptLossesKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
-		Lists: func(leader *keep.Store) *keep.Lists {
-			return &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown}
-		},
+		Lists:   func(leader *keep.Store) *keep.Lists { return a.keptLists(leader, addsOn) },
 		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Known: a.keptNZBsKnown, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
 			with := sources()
 			with.Store = leader
@@ -146,6 +144,11 @@ func (a *App) watchKeep() {
 			a.keepMirror.MarkAll()
 		}
 	})
+}
+
+// keptLists is the work for lists, and for watchlists that ask.
+func (a *App) keptLists(leader *keep.Store, addsOn func() bool) *keep.Lists {
+	return &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
 }
 
 // seasonSearchable reports whether the sources can be asked for the episode's
