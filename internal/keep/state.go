@@ -21,6 +21,8 @@ const (
 	Downloading           // an uncached release is downloading on an account
 	Waiting               // behind a Play, a paused account or provider pacing
 	NotReleased           // nothing to find yet
+	NoRelease
+	AddsOff
 )
 
 // Need is the one reason a title needs the owner.
@@ -32,7 +34,10 @@ const (
 	NeedGoneFromAccount        // the chosen release left the account and nothing is putting it back
 	NeedAccountFullPaused      // waited on a full or paused account past the bound on waits
 	NeedPinUnavailable         // the title's pinned release cannot be had
-	NeedRemovedRepeatedly      // lost again and again: automatic put-back stopped
+	NeedRemovedRepeatedly      // lost again and again: put back once a day at most
+	NeedSelectFiles
+	NeedFailedOnAccount // the provider marks the chosen release's copy failed and nothing is replacing it
+	NeedRenumbered      // its number is another episode's now, or nobody's, and its own cannot be followed
 )
 
 // State is a kept title's state: Detail is set for NotHeld, Need for
@@ -45,8 +50,8 @@ type State struct {
 
 var (
 	kindNames   = [...]string{"", "ready", "not-held", "needs-you"}
-	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released"}
-	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly"}
+	detailNames = [...]string{"", "looking", "looking-another", "downloading", "waiting", "not-released", "no-release", "adds-off"}
+	needNames   = [...]string{"", "nothing-added", "gone-from-account", "account-full-or-paused", "pin-unavailable", "removed-repeatedly", "select-files", "failed-on-account", string(needRenumbered)}
 )
 
 // String is the stored and logged form: "ready", "not-held/looking",
@@ -74,6 +79,7 @@ const (
 	RoutePresent RouteStatus = "present" // listed on the account, or served at once
 	RouteCached  RouteStatus = "cached"  // a service without items says it can serve it
 	RoutePending RouteStatus = "pending" // added, still downloading
+	RouteFailed  RouteStatus = "failed"  // listed, marked failed by two whole reads
 	RouteGone    RouteStatus = "gone"    // absent from two complete reads: lost
 )
 
@@ -81,17 +87,20 @@ const (
 type JobOutcome string
 
 const (
-	JobNone           JobOutcome = ""                // no job, or it finished
-	JobLooking        JobOutcome = "looking"         // searching or adding
-	JobLookingAnother JobOutcome = "looking-another" // replacing a lost or failed release
-	JobDownloading    JobOutcome = "downloading"     // left an uncached release downloading
-	JobWaiting        JobOutcome = "waiting"         // a wait: behind a Play, paused account, pacing
-	JobWaitedTooLong  JobOutcome = "waited-too-long" // the wait outlasted its bound
-	JobExhausted      JobOutcome = "exhausted"       // nothing could be added
-	JobUnreleased     JobOutcome = "unreleased"      // the title is not out yet
+	JobNone             JobOutcome = ""                // no job, or it finished
+	JobLooking          JobOutcome = "looking"         // searching or adding
+	JobLookingAnother   JobOutcome = "looking-another" // replacing a lost or failed release
+	JobDownloading      JobOutcome = "downloading"     // left an uncached release downloading
+	JobWaiting          JobOutcome = "waiting"         // a wait: behind a Play, paused account, pacing
+	JobWaitedTooLong    JobOutcome = "waited-too-long" // the wait outlasted its bound
+	JobExhausted        JobOutcome = "exhausted"       // nothing could be added
+	JobNoRelease        JobOutcome = "no-release"
+	JobAddsOff          JobOutcome = "adds-off"
+	JobSelectionStopped JobOutcome = "selection-stopped"
+	JobUnreleased       JobOutcome = "unreleased" // the title is not out yet
 )
 
-var jobOutcomes = []JobOutcome{JobNone, JobLooking, JobLookingAnother, JobDownloading, JobWaiting, JobWaitedTooLong, JobExhausted, JobUnreleased}
+var jobOutcomes = []JobOutcome{JobNone, JobLooking, JobLookingAnother, JobDownloading, JobWaiting, JobWaitedTooLong, JobExhausted, JobUnreleased, JobNoRelease, JobAddsOff, JobSelectionStopped}
 
 // Pin is the title's pin as the keep sees it.
 type Pin uint8
@@ -102,8 +111,8 @@ const (
 	PinUnavailable            // a strict pin whose release cannot be had
 )
 
-// Loss rules: the third loss of a kept release within the window stops
-// automatic put-back and asks the owner.
+// Loss rules: the third loss of a kept title within the window is told to the
+// owner, and from then on it is put back once a day at most.
 const (
 	RepeatedLosses = 3
 	LossWindow     = 30 * 24 * time.Hour
@@ -116,6 +125,17 @@ type FileRoute struct {
 	Covers bool
 }
 
+// Repair is what becomes of a title whose copy is gone and that has no job.
+type Repair uint8
+
+const (
+	RepairNone    Repair = iota // nothing puts it back by itself
+	RepairQueued                // it has its turn later
+	RepairAddsOff               // the account takes no adds
+	RepairLost                  // the account it was lost on is not in use any more
+	RepairAnother               // it gets another release
+)
+
 // Input is everything State reads. Routes are the bound hold's routes
 // (empty when nothing is bound); Losses is LossesWithin's count.
 type Input struct {
@@ -125,6 +145,10 @@ type Input struct {
 	Pin     Pin
 	Payload bool // the release's payload (torrent descriptor or NZB) is stored
 	Losses  int
+	Repair  Repair
+	// Renumbered: the title waits for the owner since its episode was
+	// renumbered (TitleRow.RenumberedAt).
+	Renumbered bool
 }
 
 // held is the routes taken together.
@@ -134,11 +158,12 @@ const (
 	heldNone      held = iota // no route recorded
 	heldPresent               // some route present or cached
 	heldPending               // only downloading
-	heldGone                  // every route lost
-	heldUncovered             // no known selection includes this file
+	heldGone                  // every route lost, or every one that had this file
+	heldUncovered             // no known selection, lost ones included, has this file
+	heldFailed                // the covering copies left are failed on the provider
 )
 
-var heldNames = [...]string{"none", "present", "pending", "gone", "uncovered"}
+var heldNames = [...]string{"none", "present", "pending", "gone", "uncovered", "failed"}
 
 func (h held) String() string { return heldNames[h] }
 
@@ -148,25 +173,30 @@ func routesHeld(routes []FileRoute) held {
 	if len(routes) == 0 {
 		return heldNone
 	}
-	result := heldGone
+	left, lost, pending, failed := false, false, false, false
 	for _, r := range routes {
-		if r.Status == RouteGone {
-			continue
-		}
-		if result == heldGone {
-			result = heldUncovered
-		}
-		if !r.Covers {
-			continue
-		}
-		switch r.Status {
-		case RoutePresent, RouteCached:
+		left = left || r.Status != RouteGone
+		switch {
+		case !r.Covers:
+		case r.Status == RoutePresent, r.Status == RouteCached:
 			return heldPresent
-		case RoutePending:
-			result = heldPending
+		case r.Status == RoutePending:
+			pending = true
+		case r.Status == RouteFailed:
+			failed = true
+		case r.Status == RouteGone:
+			lost = true
 		}
 	}
-	return result
+	switch {
+	case pending:
+		return heldPending
+	case failed:
+		return heldFailed
+	case left && !lost:
+		return heldUncovered
+	}
+	return heldGone
 }
 
 // view is Input with the routes taken together: the whole of what the
@@ -178,40 +208,61 @@ type view struct {
 	pin     Pin
 	payload bool
 	losses  int
+	repair  Repair
+	moved   bool
 }
 
 // StateOf is a kept title's state. It is pure: no clock, no I/O.
 func StateOf(in Input) State {
-	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses})
+	return decide(view{bound: in.Bound, held: routesHeld(in.Routes), job: in.Job, pin: in.Pin, payload: in.Payload, losses: in.Losses, repair: in.Repair, moved: in.Renumbered})
 }
 
 // decide applies the rules in order; the first that matches wins.
 func decide(v view) State {
 	needs := func(n Need) State { return State{Kind: NeedsYou, Need: n} }
 	notHeld := func(d Detail) State { return State{Kind: NotHeld, Detail: d} }
-	lost := v.bound && v.held == heldGone
+	gone, failed := v.bound && v.held == heldGone, v.bound && v.held == heldFailed
 	switch {
 	// A strict pin comes first: the keep cannot hold anything else.
 	case v.pin == PinUnavailable:
 		return needs(NeedPinUnavailable)
 	// Bound, on an account, payload stored: plays without a search.
-	case v.bound && v.held == heldPresent && v.payload:
+	case v.bound && v.held == heldPresent && v.payload && !v.moved:
 		return State{Kind: Ready}
+	case v.job == JobSelectionStopped:
+		return needs(NeedSelectFiles)
 	case v.job == JobExhausted:
 		return needs(NeedNothingAdded)
 	case v.job == JobWaitedTooLong:
 		return needs(NeedAccountFullPaused)
-	case v.job == JobNone && (lost || !v.bound) && v.losses >= RepeatedLosses:
+	// Before what became of the copy: it may be another episode's.
+	case v.job == JobNone && v.moved:
+		return needs(NeedRenumbered)
+	case v.job == JobNone && (gone || !v.bound) && v.losses >= RepeatedLosses:
 		return needs(NeedRemovedRepeatedly)
-	case lost && v.job == JobNone:
+	case v.bound && v.held == heldNone && v.job == JobNone && v.repair == RepairLost:
 		return needs(NeedGoneFromAccount)
+	case v.bound && v.held != heldPending && v.job == JobNone && v.repair == RepairAnother:
+		return notHeld(LookingAnother)
+	case (gone || failed) && v.job == JobNone && v.repair == RepairQueued:
+		return notHeld(Waiting)
+	case (gone || v.bound && v.held == heldNone) && v.job == JobNone && v.repair == RepairAddsOff:
+		return notHeld(AddsOff)
+	case gone && v.job == JobNone:
+		return needs(NeedGoneFromAccount)
+	case failed && v.job == JobNone:
+		return needs(NeedFailedOnAccount)
 	case v.job == JobUnreleased && !v.bound:
 		return notHeld(NotReleased)
 	case v.job == JobDownloading, v.held == heldPending:
 		return notHeld(Downloading)
+	case v.job == JobNoRelease:
+		return notHeld(NoRelease)
+	case v.job == JobAddsOff:
+		return notHeld(AddsOff)
 	case v.job == JobWaiting:
 		return notHeld(Waiting)
-	case v.job == JobLookingAnother, lost:
+	case v.job == JobLookingAnother, gone, failed:
 		return notHeld(LookingAnother)
 	}
 	return notHeld(Looking)

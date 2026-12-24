@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Pin van {title} verwijderen",
   "m_005a4cbef9ef73": "het videoformaat",
   "m_005abfb90283c0": "Laat op 30 dagen staan.",
+  "m_005ae67135c635": "Een bewaarde titel heeft je hulp nodig, of een debrid-account houdt bewaarde titels op; meerdere titels delen één melding.",
   "m_005d0b56c4fe21": "Posters afstemmen op smaak",
   "m_005da0cdacdcc3": "Sleutel geweigerd",
   "m_005df5f2331dc5": "Afspeelkop",
@@ -7267,6 +7268,7 @@
     "one": "{count} pre-roll geïmporteerd",
     "other": "{count} pre-rolls geïmporteerd"
   },
+  "m_0ee2a4b8b6c82f": "Bewaarde titels hebben je nodig",
   "m_0ee3587115a1dc": "Een Voorkeur geven-regel toevoegen",
   "m_0ee3a8783a308d": "Synchroniseren… · Pagina {pages}",
   "m_0ee3addde9b8bb": "Herstel een back-up die je van Ether hebt gedownload, of kies hierboven een snapshot. Ether controleert die eerst, bewaart je huidige gegevens zodat je het ongedaan kunt maken, en herstart vanzelf.",

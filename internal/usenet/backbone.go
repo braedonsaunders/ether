@@ -52,6 +52,45 @@ func ProviderScope(providers []config.UsenetProvider) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// ProviderSet is the fingerprint of the enabled providers themselves: host
+// and backbone of each one, two on one backbone counted twice. ProviderScope
+// stays the same when one of those two goes, but what was only ever found
+// through that one is then unproven. Ports, names, priorities, connections
+// and credentials do not count.
+func ProviderSet(providers []config.UsenetProvider) string {
+	var set []string
+	for _, p := range providers {
+		if usable(p) {
+			set = append(set, strings.ToLower(strings.TrimSpace(p.Host))+" "+normBackbone(p.Backbone))
+		}
+	}
+	if len(set) == 0 {
+		return ""
+	}
+	slices.Sort(set)
+	sum := sha256.Sum256([]byte(strings.Join(set, "\n")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// ProviderSet is ProviderSet of the configured providers.
+func (f *Fetcher) ProviderSet() string {
+	_, set := f.providerSet()
+	return set
+}
+
+func (f *Fetcher) providerSet() ([]*pool, string) {
+	if f == nil {
+		return nil, ""
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	cfgs := make([]config.UsenetProvider, len(f.pools))
+	for i, p := range f.pools { // the live backbone: a reused pool keeps its old cfg
+		cfgs[i] = config.UsenetProvider{Enabled: true, Host: p.cfg.Host, Backbone: p.backbone()}
+	}
+	return f.pools, ProviderSet(cfgs)
+}
+
 // usable reports whether a configured provider is an article store the
 // fetcher opens: enabled, with a host.
 func usable(p config.UsenetProvider) bool {

@@ -10,26 +10,25 @@ import (
 )
 
 func TestInventoryBatches(t *testing.T) {
-	s, db, _ := newTestStore(t)
+	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: "abc"}))
-	// More than one chunk per status, plus a late upgrade and an absent item.
+	// More than one chunk of sightings, plus a late upgrade and an absent item.
 	items := map[string]RouteStatus{}
 	tx := must(db.BeginTx(ctx, nil))
 	defer tx.Rollback()
 	for i := range 1802 {
 		id := fmt.Sprint(i)
-		_, err := tx.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,status,origin,updated_at) VALUES(?,'p','a',?,'pending','added',1)`, h.ID, id)
+		_, err := tx.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,status,origin,updated_at,next_due) VALUES(?,'p','a',?,'present','added',1,2)`, h.ID, id)
 		check(t, err)
 		if i < 1800 {
-			items[id] = routeStatuses[i%3]
+			items[id] = RoutePresent
 		}
 	}
 	check(t, tx.Commit())
 	start := must(s.StartRead(ctx, "p", "a"))
-	items["1800"] = RoutePending
 	check(t, s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "1800", Status: RoutePresent, Origin: OriginAdded}))
-	check(t, s.CompleteRead(ctx, start, items))
+	check(t, s.CompleteRead(ctx, start, observed(items)))
 	rs := must(s.Routes(ctx, h.ID, map[string]string{"p": "a"}))
 	if len(rs) != 1802 {
 		t.Fatal(len(rs))
@@ -37,11 +36,11 @@ func TestInventoryBatches(t *testing.T) {
 	for _, r := range rs {
 		switch r.ItemID {
 		case "1800":
-			if r.Status != RoutePresent || r.Misses != 0 {
+			if r.Status != RoutePresent || r.Misses != 0 || r.SeenGeneration != 0 {
 				t.Error("lost in-flight upgrade", r)
 			}
 		case "1801":
-			if r.Status != RoutePending || r.Misses != 1 {
+			if r.Status != RoutePresent || r.Misses != 1 {
 				t.Error("first miss", r)
 			}
 		default:
@@ -50,9 +49,9 @@ func TestInventoryBatches(t *testing.T) {
 			}
 		}
 	}
-	ageRoutes(t, db)
+	clock.db = clock.db.Add(accountInterval)
 	items["1800"] = RoutePresent
-	check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), items))
+	check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), observed(items)))
 	for _, r := range must(s.AllRoutes(ctx, h.ID)) {
 		if (r.ItemID == "1801") != (r.Status == RouteGone) {
 			t.Fatal("second miss", r)

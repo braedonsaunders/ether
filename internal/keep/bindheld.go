@@ -1,0 +1,286 @@
+package keep
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// Vacancy is a kept film or episode a copy may be bound to that nobody added for
+// it, as it was read.
+type Vacancy struct {
+	KeepID       int64
+	TitleKey     core.RatingKey
+	Profile      string
+	About        Story
+	KeepRevision int64
+	revision     int64 // the binding's
+}
+
+// vacantSQL is the one rule for that, on keep_bindings b: it misses a copy, no job is at work on it and none of its adds is open, no pick waits or has
+// failed, and it was not renumbered.
+const vacantSQL = missesSQL + ` AND CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END=0
+ AND NOT EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=b.keep_id AND j.title_key=b.title_key AND (j.status IN ('queued','running','waiting')
+  OR j.status='failed' AND j.reason='` + ReasonPicked + `' AND j.binding_revision=b.revision AND j.id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=b.keep_id AND title_key=b.title_key)))
+ AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=b.keep_id)`
+
+// Vacancies are those of the keeps that a copy may be bound to.
+func (s *Store) Vacancies(ctx context.Context, keeps []int64) (map[int64]Vacancy, error) {
+	out := map[int64]Vacancy{}
+	if ok, err := s.applied(ctx, "keep", everHeldStep, renumberStep, lossStep); err != nil || !ok {
+		return out, err
+	}
+	return out, inChunks(keeps, func(in string, args []any) error {
+		return s.each(ctx, `SELECT k.id,k.title_key,k.profile,b.story,k.revision,b.revision FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key
+ WHERE k.scope='title' AND k.id`+in+` AND `+vacantSQL, func(rows *sql.Rows) error {
+			var v Vacancy
+			var story string
+			err := rows.Scan(&v.KeepID, &v.TitleKey, &v.Profile, &story, &v.KeepRevision, &v.revision)
+			v.About = parseStory(story, "")
+			out[v.KeepID] = v
+			return err
+		}, args...)
+	})
+}
+
+// Fill is a file of a torrent Keep holds for a vacancy, proven as for any other
+// binding: Binding has the file, its proof and the episode's release ID, Route
+// the item it was read from.
+type Fill struct {
+	Vacancy
+	Binding Binding
+	Route   Route
+	// Allowed says whether the title's own rules, its blocks and its pin, still
+	// take the torrent; nil for yes. It is asked under the locks.
+	Allowed func() bool
+}
+
+// Filled is what match.Sources.BindEpisodes says of an episode.
+type Filled string
+
+const (
+	FilledBound   Filled = "bound"
+	FilledAbsent  Filled = "absent"  // every item was read, and none has a file for it
+	FilledUnclear Filled = "unclear" // nobody can tell now: an item, a record or a fact could not be read
+	FilledSkipped Filled = "skipped" // it may not have the torrent, or nothing may be bound to it (now)
+	FilledUseless Filled = "useless" // the torrent is dead, has one episode only, or numbers the show as it was before: for nobody, and for good
+)
+
+// SeasonSeen is a season of a show as a look saw it: what was decided by it holds
+// only while its marks (keep_seasons) are the same. The zero value asks nothing.
+type SeasonSeen struct {
+	Season int
+	Marks  int64
+}
+
+// BindMost is how many titles are bound at once.
+const BindMost = 64
+
+// BindHeld binds titles of a show to files of the torrent content, which another
+// title has bound already, and returns the keeps it bound: in one transaction, with one question to
+// the show and one word to whoever listens. A title that is not as its vacancy
+// says any more, that is not wanted or not allowed, or that the show does nothing
+// for by itself (filledBy), is left out. ErrStale: the torrent is not held as it
+// was read, or the season not as it was seen. check is asked before anything is written.
+func (s *Store) BindHeld(ctx context.Context, show int64, seen SeasonSeen, content string, fills []Fill, check func() error) (bound []int64, err error) {
+	if len(fills) > BindMost {
+		return nil, errTooMany
+	}
+	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
+		bound, err = s.WithTx(tx).bindPage(ctx, show, seen, content, fills, check)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return bound, nil
+}
+
+var errTooMany = fmt.Errorf("keep: more than %d titles to bind at once", BindMost)
+
+// bindPage locks the show, so that no edit and no stop of it comes in between,
+// and then as Publish does. No title of the page has a job to lock: one that got
+// one since is no vacancy, and none can come while the titles are locked.
+func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, content string, page []Fill, check func() error) ([]int64, error) {
+	page = slices.Clone(page)
+	slices.SortFunc(page, func(a, b Fill) int { return cmp.Compare(a.KeepID, b.KeepID) })
+	var ids []int64
+	for _, f := range page {
+		ids = append(ids, f.KeepID)
+	}
+	sh, err := s.lockShow(ctx, `id=?`, show)
+	if errors.Is(err, ErrNotFound) || len(ids) == 0 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.lockKeeps(ctx, ids); err != nil {
+		return nil, err
+	}
+	if store.DialectOf(s.pool) == store.Postgres {
+		if _, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_bindings WHERE keep_id IN (`+marks(len(ids))+`) ORDER BY keep_id,title_key FOR UPDATE`, anys(ids)...); err != nil {
+			return nil, err
+		}
+	}
+	h, err := scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=?`, core.ProtocolTorrent, content))
+	if errors.Is(err, ErrNotFound) {
+		return nil, ErrStale
+	}
+	if err != nil {
+		return nil, err
+	}
+	var files []Binding
+	for _, f := range page {
+		if f.Binding.proof == nil {
+			return nil, ErrStale
+		}
+		files = append(files, f.Binding)
+	}
+	if live, _, err := s.lockLive(ctx, h, files...); err != nil || !live {
+		return nil, cmp.Or(err, ErrStale)
+	}
+	// What those had that lost their copy.
+	former := map[int64]int64{}
+	if err := s.each(ctx, `SELECT keep_id,hold_id FROM keep_bindings WHERE hold_id IS NOT NULL AND keep_id IN (`+marks(len(ids))+`)`, func(rows *sql.Rows) error {
+		var keep, hold int64
+		err := rows.Scan(&keep, &hold)
+		former[keep] = hold
+		return err
+	}, anys(ids)...); err != nil {
+		return nil, err
+	}
+	holds := slices.Compact(slices.Sorted(maps.Values(former)))
+	if err := s.lockHolds(ctx, append(holds, h.ID)...); err != nil {
+		return nil, err
+	}
+	if err := s.lockHoldRoutes(ctx, append(holds, h.ID)...); err != nil {
+		return nil, err
+	}
+	if err := s.lockLosses(ctx, content, ids...); err != nil { // before the season's row (locks.go)
+		return nil, err
+	}
+	if seen.Season != 0 {
+		if same, err := s.sameSeason(ctx, seasonKey{sh.key, seen.Season}, seen.Marks); err != nil || !same {
+			return nil, cmp.Or(err, ErrStale)
+		}
+	}
+	// Whatever could be waited for is locked: what is asked now stays so.
+	its, err := s.filledBy(ctx, sh, ids)
+	if err != nil {
+		return nil, err
+	}
+	vacant, err := s.Vacancies(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	not, err := s.unwanted(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	page = slices.DeleteFunc(page, func(f Fill) bool {
+		return vacant[f.KeepID] != f.Vacancy || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || f.Allowed != nil && !f.Allowed()
+	})
+	if len(page) == 0 {
+		return nil, nil
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	if err := s.seenAgain(ctx, show, h.ID, page); err != nil {
+		return nil, err
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids = ids[:0]
+	var events []HistoryEvent
+	for _, f := range page {
+		b := f.Binding
+		b.KeepID, b.TitleKey, b.HoldID, b.BoundBy, b.BoundAt = f.KeepID, f.TitleKey, h.ID, BoundByMatch, s.now()
+		b.KeepRevision, b.Revision = f.KeepRevision, f.revision
+		if err := s.setChoice(ctx, b, former[f.KeepID]); errors.Is(err, ErrStale) {
+			continue // the file was chosen for another episode
+		} else if err != nil {
+			return nil, err
+		}
+		s.touchKeep(f.KeepID)
+		ids = append(ids, f.KeepID)
+		events = append(events, HistoryEvent{Title: f.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(BoundByMatch)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if err := s.evidence(ctx, s.db, EvidenceShow(show)); err != nil {
+		return nil, err
+	}
+	if len(holds) > 0 { // as rebound
+		if err := s.changeLosses(ctx, lossChange{at: at, holds: []int64{h.ID}, where: `keep_id IN (` + marks(len(ids)) + `)`, args: anys(ids)}); err != nil {
+			return nil, err
+		}
+		for _, id := range holds {
+			if id != h.ID {
+				if err := removeUnused(ctx, s.db, id); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	// Their losses are one of the things that are warned of.
+	if err := s.refreshNeeds(ctx, ` WHERE b.keep_id IN (`+marks(len(ids))+`)`, anys(ids)...); err != nil {
+		return nil, err
+	}
+	return ids, s.record(ctx, at, events...)
+}
+
+// seenAgain stores the readings the page goes by, each item once, on the route
+// that names it: the provider it was read through can be another one of the same
+// account. ErrStale if that is gone, or if no title is bound to the torrent any
+// more: only that kept the item from being removed since it was read
+// (ItemProtected). Of titles the show does not keep each is told of by itself,
+// not all of the torrent's, which would have a Ready record read everything
+// again.
+func (s *Store) seenAgain(ctx context.Context, show, hold int64, page []Fill) error {
+	type item struct{ account, id string }
+	seen := map[item]bool{}
+	told := []string{EvidenceShow(show)}
+	by := showReason(show)
+	others, err := s.readIDs(ctx, `SELECT keep_id FROM keep_bindings WHERE hold_id=? AND NOT EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=keep_bindings.keep_id AND r.reason=? AND r.source=?)`, hold, by.Reason, by.Source)
+	if err != nil {
+		return err
+	}
+	for _, id := range others {
+		told = append(told, EvidenceKeep(id))
+	}
+	for i, f := range page {
+		r := f.Route
+		on := item{r.AccountFP, r.ItemID}
+		// Whose item it is stays as it was.
+		err := s.db.QueryRowContext(ctx, `SELECT provider_id,origin FROM keep_routes WHERE hold_id=? AND account_fp=? AND item_id=? AND status<>?
+ AND EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?) ORDER BY CASE WHEN provider_id=? THEN 0 ELSE 1 END,provider_id LIMIT 1`, hold, r.AccountFP, r.ItemID, RouteGone, hold, r.ProviderID).Scan(&r.ProviderID, &r.Origin)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStale
+		}
+		if err != nil {
+			return err
+		}
+		page[i].Route.ProviderID = r.ProviderID
+		if seen[on] {
+			continue
+		}
+		seen[on] = true
+		r.HoldID, r.Status = hold, RoutePresent
+		if err := s.writeRoute(ctx, r, nil, told...); err != nil {
+			return err
+		}
+	}
+	return s.sighted(ctx, Route{HoldID: hold, Status: RoutePresent})
+}

@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Odepnout {title}",
   "m_005a4cbef9ef73": "formát videa",
   "m_005abfb90283c0": "Ponechte 30 dní.",
+  "m_005ae67135c635": "Uchovaný titul potřebuje vaši pomoc nebo uchované tituly brzdí účet debrid; více titulů sdílí jedno upozornění.",
   "m_005d0b56c4fe21": "Přizpůsobit plakáty vkusu",
   "m_005da0cdacdcc3": "Klíč odmítnut",
   "m_005df5f2331dc5": "Přehrávací hlava",
@@ -7559,6 +7560,7 @@
     "one": "Importován {count} pre-roll",
     "other": "Importováno {count} pre-rollů"
   },
+  "m_0ee2a4b8b6c82f": "Uchované tituly vás potřebují",
   "m_0ee3587115a1dc": "Přidat pravidlo Upřednostnit",
   "m_0ee3a8783a308d": "Synchronizace… · Strana {pages}",
   "m_0ee3addde9b8bb": "Obnovte zálohu staženou z Etheru, nebo vyberte snímek výše. Ether ji nejprve zkontroluje, zachová současná data, abyste to mohli vrátit zpět, a sám se restartuje.",

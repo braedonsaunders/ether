@@ -24,7 +24,8 @@ type playbackSpeedSample struct {
 func (e *entry) rememberSpeedSample(at time.Time, id string, p Payload) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if p.Provider == e.config().ID && !p.IsDirect() && !p.IsPluginProvider() && !at.Before(e.lastSpeedSample.at) {
+	// A held link renews only through the strict open (relinkHeld).
+	if !p.Held && p.Provider == e.config().ID && !p.IsDirect() && !p.IsPluginProvider() && !at.Before(e.lastSpeedSample.at) {
 		e.lastSpeedSample = playbackSpeedSample{at: at, id: id, p: p}
 	}
 }
