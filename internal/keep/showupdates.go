@@ -83,11 +83,12 @@ func (u *ShowUpdates) Next(ctx context.Context) (did bool, wait time.Duration, e
 	}
 	before := u.shows
 	u.shows = make(map[int64]*showUpdate, len(kept))
-	for i, k := range kept {
+	for _, k := range kept {
 		st := before[k.id]
 		switch {
 		case st == nil:
-			st = &kept[i]
+			one := k // not a pointer into kept, which would stay as long as this one
+			st = &one
 			if !u.begun {
 				st.at = now // in the round, behind what changes from now on
 			}
