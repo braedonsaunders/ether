@@ -39,6 +39,11 @@ func (a *App) addLibraryPicks(ctx context.Context, lib core.Library, keys []core
 		}
 		resolved = append(resolved, title.Key)
 	}
+	if lib.Source == core.LibraryCollection && a.collections != nil {
+		if err := a.collections.MayChange(ctx, lib.CollectionID); err != nil {
+			return err
+		}
+	}
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -57,7 +62,7 @@ func (a *App) addLibraryPicks(ctx context.Context, lib core.Library, keys []core
 		}
 		a.collections.TitleMatchesChanged([]int64{id})
 		a.background.Start(func(work context.Context) {
-			work, cancel := context.WithTimeout(work, 2*time.Minute)
+			work, cancel := context.WithTimeout(work, 5*time.Minute) // longer than any build
 			defer cancel()
 			if _, err := a.collections.Rebuild(work, strconv.FormatInt(id, 10)); err != nil {
 				a.log.DebugContext(work, "library pick: collection rebuild", "collection", id, "error", err)
@@ -232,7 +237,7 @@ func (c *librariesConsole) handleAddLibraryTitle(w http.ResponseWriter, r *http.
 		if errors.Is(err, core.ErrUnsupported) {
 			status = http.StatusBadRequest
 		}
-		libError(w, status, "Could not add the title to this library")
+		libError(w, status, keptListText(err, "Could not add the title to this library"))
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -253,7 +258,7 @@ func (c *librariesConsole) handleRemoveLibraryTitle(w http.ResponseWriter, r *ht
 		if errors.Is(err, core.ErrUnsupported) {
 			status = http.StatusBadRequest
 		}
-		libError(w, status, "Could not remove the title from this library")
+		libError(w, status, keptListText(err, "Could not remove the title from this library"))
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

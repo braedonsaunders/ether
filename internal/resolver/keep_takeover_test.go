@@ -105,6 +105,7 @@ func TestKeepSentHash(t *testing.T) {
 					case <-ctx.Done():
 					}
 				case "/torrents":
+					w.Header().Set("X-Total-Count", "0")
 					if tc.cluster && !tc.crash && visible.Load() {
 						// The second node's initial listing misses. Only its
 						// reconciliation after claim takeover sees the item.
@@ -121,6 +122,7 @@ func TestKeepSentHash(t *testing.T) {
 						fmt.Fprint(w, "[]")
 						return
 					}
+					w.Header().Set("X-Total-Count", "1")
 					fmt.Fprintf(w, `[{"id":"kept","hash":"%s","status":"waiting_files_selection"}]`, hashTop)
 				case "/torrents/info/kept":
 					status, sel, links := "waiting_files_selection", 0, "[]"
@@ -143,7 +145,7 @@ func TestKeepSentHash(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			cfg := testCfg()
-			cfg.Debrid = config.Debrid{CachedOnly: true, Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "fixture", Enabled: true}}}
+			cfg.Debrid = config.Debrid{CachedOnly: true, RemoveUncached: true, Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "fixture", Enabled: true}}}
 			opts.ProviderOptions = debrid.ProviderOptions{BaseURL: srv.URL, RealDebridAddSpacing: time.Millisecond, PollInterval: time.Millisecond}
 			hub := clusterbus.NewHub()
 			makeService := func(name string) *debrid.Service {

@@ -112,6 +112,13 @@ func insertHomeReleaseSources(ctx context.Context, db homeReleaseWriter, keys []
 	return res.RowsAffected()
 }
 
+// HomeReleaseSeen reports whether a source has listed a home release of the
+// movie, whatever dates are known. It reads local evidence only.
+func (s *Service) HomeReleaseSeen(ctx context.Context, key core.RatingKey) (seen bool, err error) {
+	err = s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM catalog_home_release_sources WHERE key=?)", int64(key)).Scan(&seen)
+	return seen, err
+}
+
 func (s *Service) acceptObservedHomeReleases(ctx context.Context, keys []core.RatingKey, accepted map[core.RatingKey]bool) {
 	if len(keys) == 0 {
 		return

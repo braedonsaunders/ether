@@ -28,6 +28,11 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	if core.DiscNavigation(ctx) {
 		return nil
 	}
+	// A kept copy plays as it was kept: no race to another release, which
+	// could acquire it, while the kept one plays.
+	if heldSource(primary.res) {
+		return nil
+	}
 	selection, explicit := core.PlaybackSourceDecision(ctx)
 	opts := selection.Options
 	if !explicit {
@@ -167,7 +172,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		if !compatible(facts, &core.Resolution{Release: alt}) || !m.releaseMatchesTitle(ctx, alt, s.title) {
 			continue
 		}
-		if m.releaseBlocked(ctx, alt.ID) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
+		if m.releaseBlocked(ctx, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
 			m.releaseNamesakeRejected(ctx, s, alt) {
 			continue
 		}

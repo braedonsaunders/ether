@@ -37,9 +37,8 @@ func TestKeepReceiptNamesNoLink(t *testing.T) {
 	}
 }
 
-// An AllDebrid upload answer that names no magnet id is followed by the
-// adapter as before, to its success; the receipt names no item and the
-// outcome is open.
+// An AllDebrid upload answer that names no magnet id: no later answer can be
+// about it, so the receipt names no item and the outcome is open.
 func TestKeepReceiptNoItemID(t *testing.T) {
 	f := newLifecycle(t, "alldebrid", "ready")
 	intercept(t, f, func(w http.ResponseWriter, r *http.Request) bool {
@@ -52,7 +51,7 @@ func TestKeepReceiptNoItemID(t *testing.T) {
 	})
 	s := keepAll(f.service(nil, nil))
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
-	if !r.Sent || r.Outcome != KeepUncertain || r.ItemID != "" || err != nil {
+	if !r.Sent || r.Outcome != KeepUncertain || r.ItemID != "" || !errors.Is(err, ErrTransport) {
 		t.Fatalf("an answer without an id: receipt %+v, %v", r, err)
 	}
 }
@@ -78,9 +77,9 @@ func TestKeepReceiptReusedPending(t *testing.T) {
 	}
 }
 
-// A Real-Debrid item found listed (not created by the add) is not
-// selected: the selection is refused before it leaves, nothing is added,
-// and the receipt names no item and none of its files.
+// A Real-Debrid item found listed (not created by the add) that waits for
+// its selection is not selected: the add makes its own item, and the receipt
+// names that one.
 func TestKeepReceiptListedItemNotSelected(t *testing.T) {
 	var last KeepReceipt
 	var lastErr error
@@ -89,8 +88,7 @@ func TestKeepReceiptListedItemNotSelected(t *testing.T) {
 			last, lastErr = s.AcquireForKeep(ctx, id, keepAuthorized(req))
 			return lastErr
 		})
-	if last.Sent || last.Outcome != KeepUnsent || last.ItemID != "" || last.Chosen != (KeepReceiptFile{}) ||
-		!errors.Is(lastErr, ErrKeepDenied) || !errors.Is(lastErr, errKeepSelectOwner) {
+	if !last.Sent || last.Outcome != KeepPending || last.ItemID != "78" || errors.Is(lastErr, ErrKeepDenied) {
 		t.Fatalf("listed item: receipt %+v, %v", last, lastErr)
 	}
 }
@@ -113,7 +111,7 @@ func TestKeepInventoryCredential(t *testing.T) {
 		return true
 	})
 	s := keepAll(f.service(nil, nil))
-	invs := s.KeepInventories(t.Context())
+	invs := readInventories(s, t.Context())
 	if len(invs) != 1 || invs[0].CredentialFP == "" || invs[0].CredentialFP != s.active()[0].accountFP() {
 		t.Fatalf("inventories %+v", invs)
 	}

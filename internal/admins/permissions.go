@@ -32,7 +32,7 @@ var Catalog = []Group{
 			"subtitle-sync", "adoption", "overlays"},
 		Routes: []string{"/libraries", "/collections", "/metadata", "/recommendations", "/calendar"}},
 	{Key: "sources", Permissions: []string{"sources.view", "sources.manage"},
-		Segments: []string{"sources", "releases", "indexer", "indexer-order", "indexer-sites", "indexer-usage", "cache", "debrid",
+		Segments: []string{"sources", "kept", "kept-lists", "releases", "indexer", "indexer-order", "indexer-sites", "indexer-usage", "cache", "debrid",
 			"stream-preferences", "mdblist", "simkl", "arr-integrations", "pins", "blocklist", "quality-import"},
 		Routes: []string{"/sources", "/releases", "/cache"}},
 	{Key: "livetv", Permissions: []string{"livetv.view", "livetv.manage"},

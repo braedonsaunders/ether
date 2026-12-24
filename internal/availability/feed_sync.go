@@ -1,6 +1,7 @@
 package availability
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -9,7 +10,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -208,7 +208,15 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 			requestCtx = s.budgetContext(ctx, headPoll)
 		}
 		requestCtx, coverage := core.WithSearchCoverage(requestCtx)
+		requestCtx, private := core.WithPrivateHashes(requestCtx)
 		releases, e := s.d.Feeds.Recent(requestCtx, f.ID, offset, size)
+		// Before anything of the page is left out, and whatever becomes of it.
+		if hashes := append(private.Hashes(), privateOf(releases)...); len(hashes) > 0 {
+			note, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			noted := s.notePrivate(note, hashes)
+			stop()
+			e = cmp.Or(e, noted)
+		}
 		if e != nil {
 			if parent.Err() == nil {
 				_ = save(safeReason(e), false)
@@ -223,6 +231,14 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 					break
 				}
 			}
+		}
+		// Also what comes on a page that does not follow the one before.
+		for i := range releases {
+			readAgain(&releases[i])
+		}
+		eligible := feedCategories(f, releases)
+		if e = s.retainPage(ctx, f, eligible); e != nil {
+			return e
 		}
 		incomplete := coverage.Incomplete()
 		if !incomplete && expected != "" && feedIndex(releases, expected) < 0 {
@@ -258,7 +274,6 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 		pastGap := c.target != bootstrapTarget && c.synced > 0
 		for i := range releases {
 			r := &releases[i]
-			r.Info = releaseparse.Parse(r.Name)
 			if !r.PubDate.IsZero() && (c.oldest == 0 || r.PubDate.Unix() < c.oldest) {
 				c.oldest = r.PubDate.Unix()
 			}
@@ -268,10 +283,6 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 			if r.PubDate.IsZero() || r.PubDate.After(time.Unix(c.synced, 0).Add(-24*time.Hour)) {
 				pastGap = false
 			}
-		}
-		eligible := feedCategories(f, releases)
-		if e = s.retainFeed(ctx, f, eligible); e != nil {
-			return e
 		}
 		if len(eligible) > 0 {
 			matched, e := s.d.Catalog.ReleaseMatches(ctx, eligible)

@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -1059,4 +1060,85 @@ func SeriesTitleConflicts(name, want string, countries, aliases []string) bool {
 // EpisodeNumberingUnknown reports that the label carries no episode coordinates.
 func EpisodeNumberingUnknown(info core.ReleaseInfo) bool {
 	return len(info.Seasons) == 0 && len(info.Episodes) == 0 && len(info.AbsoluteEpisodes) == 0 && info.AirDate == "" && !info.FullSeason
+}
+
+// titleForms are the title and what else it can stand for in a release name:
+// its aliases, the parts of a double name, the name without a language or a
+// country behind it, and all of them in Latin letters.
+func titleForms(title string) []string {
+	forms := append([]string{title}, TitleAliases(title)...)
+	if stripped, ok := StripTrailingLanguage(title); ok {
+		forms = append(forms, stripped)
+	}
+	forms = append(forms, strings.Split(title, " / ")...)
+	for _, form := range slices.Clone(forms) {
+		if words := strings.Fields(NormalizeTitle(form)); len(words) > 1 && regionalSuffixes[words[len(words)-1]] != "" {
+			forms = append(forms, strings.Join(words[:len(words)-1], " "))
+		}
+	}
+	for _, form := range slices.Clone(forms) {
+		forms = append(forms, transliterateRussian(form, false), transliterateRussian(form, true), transliterateHangul(form))
+	}
+	return forms
+}
+
+// titleKeys are what a title is looked up by in an index of names: two titles that
+// TitlesMatch takes for the same share one. Sharing one proves nothing.
+func titleKeys(title string) []string {
+	var out []string
+	add := func(words []string) {
+		if key := strings.Join(words, ""); key != "" && !slices.Contains(out, key) {
+			out = append(out, key)
+		}
+	}
+	for _, form := range titleForms(title) {
+		name := NormalizeTitle(form)
+		add(canonicalTokens(name))
+		add(strings.Fields(name)) // "Room One" is "RoomOne", and not "room1"
+	}
+	return out
+}
+
+// FeedKeyRules is the version of what FeedKeys makes of a release. It goes up
+// with every change of that, so that stored keys are made again.
+const FeedKeyRules = 1
+
+// FeedKeys are what a stored release of a feed is looked up by: the IDs its
+// source reports, and the keys of the title it gives, also with the year behind
+// it, which can be a part of the name, and without a number at its end, which can
+// be the season's ("Show Name 2").
+func FeedKeys(r core.Release) (keys []string) {
+	if !r.TitleIDsEchoed {
+		keys = core.FeedIDKeys(r.TitleIDs)
+	}
+	names := []string{r.Info.Title}
+	if r.Info.Title != "" && r.Info.Year > 0 {
+		names = append(names, r.Info.Title+" "+strconv.Itoa(r.Info.Year))
+	}
+	title := strings.TrimSpace(r.Info.Title)
+	name := strings.TrimRight(title, "0123456789")
+	if season, _ := strconv.Atoi(title[len(name):]); season > 1 {
+		// Apart from the name, or behind a letter that is not Latin.
+		if last, _ := utf8.DecodeLastRuneInString(name); last == ' ' || last == '-' || last >= 128 && unicode.IsLetter(last) {
+			names = append(names, strings.TrimRight(name, " -"))
+		}
+	}
+	return appendTitleKeys(keys, names)
+}
+
+// TitleFeedKeys are the keys that a release about a title with these IDs and
+// names can have.
+func TitleFeedKeys(ids core.IDs, names []string) []string {
+	return appendTitleKeys(core.FeedIDKeys(ids), names)
+}
+
+func appendTitleKeys(keys, names []string) []string {
+	for _, name := range names {
+		for _, key := range titleKeys(name) {
+			if !slices.Contains(keys, key) {
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys
 }

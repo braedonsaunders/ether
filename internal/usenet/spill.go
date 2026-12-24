@@ -75,6 +75,13 @@ func (p *pool) serves() bool {
 	return len(p.idle) > 0
 }
 
+// EveryProviderServes reports whether each configured provider can be asked
+// now, so that a "no" of all who answer is one of all there are.
+func (f *Fetcher) EveryProviderServes() bool {
+	pools, _ := f.providerSet()
+	return len(pools) > 0 && !slices.ContainsFunc(pools, func(p *pool) bool { return !p.serves() })
+}
+
 // spare is how many more requests at prio this pool could start right now
 // without queueing: free semaphore slots minus queued BODY work at the same
 // or a more urgent priority. It is zero when the pool cannot serve (see

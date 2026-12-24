@@ -2,6 +2,8 @@ package newznab
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"path"
@@ -45,7 +47,10 @@ type hostGate struct {
 	sem        *semaphore.Weighted
 	background *semaphore.Weighted
 	indexers   map[string]struct{}
-	refs       int
+	// few has, for each of indexers that a search with few requests holds, what
+	// closes when it lets go.
+	few  map[string]chan struct{}
+	refs int
 }
 
 // NewHostLimiter returns a per-host concurrency limiter. limit == 0 uses
@@ -131,24 +136,38 @@ func (l *HostLimiter) sweepPacersLocked(now time.Time) {
 func (c *Client) keepAdmission(ctx context.Context, rawURL, kind string) (context.Context, func(), error) {
 	ctx = c.withCooldownAccount(ctx)
 	key := c.paceKey(rawURL)
-	if key != "" {
+	var finish func(bool) error
+	var hctx context.Context
+	var release func()
+	for {
 		started := time.Now()
-		err := c.hosts.pacer(key).waitTurn(ctx, paceClassFor(ctx), c.paceHeadroom(ctx), true)
+		var err error
+		if key != "" {
+			err = c.hosts.pacer(key).waitTurn(ctx, paceClassFor(ctx), c.paceHeadroom(ctx), true)
+		}
+		waited := false
+		if err == nil {
+			waited, err = c.hosts.AfterFew(ctx, rawURL, c.indexerID())
+		}
 		noteLocalWait(ctx, time.Since(started))
 		if err != nil {
 			return ctx, nil, err
 		}
-	}
-	finish, err := c.reserveRequest(ctx, kind, defaultBudgetLeaseTimeout)
-	if err != nil {
-		return ctx, nil, err
-	}
-	hctx, release, err := c.acquireHostPaced(ctx, rawURL, key, true)
-	if err != nil {
+		if waited {
+			continue
+		}
+		if finish, err = c.reserveRequest(ctx, kind, defaultBudgetLeaseTimeout); err != nil {
+			return ctx, nil, err
+		}
+		if hctx, release, err = c.acquireHostPaced(ctx, rawURL, key, true); err == nil {
+			break
+		}
 		if refund := finish(false); refund != nil {
 			return ctx, nil, refund
 		}
-		return ctx, nil, err
+		if !errors.Is(err, ErrFewRequestsHold) {
+			return ctx, nil, err
+		}
 	}
 	hit := &PendingHit{finish: finish}
 	return hit.Context(hctx), sync.OnceFunc(func() {
@@ -265,15 +284,23 @@ func (l *HostLimiter) Acquire(ctx context.Context, rawURL, indexerID string) (fu
 			// Background work alone cannot fill the final Play slot.
 			background: semaphore.NewWeighted(int64(max(1, l.limit-1))),
 			indexers:   make(map[string]struct{}),
+			few:        make(map[string]chan struct{}),
 		}
 		l.hosts[key] = g
 	}
 	if background {
 		if _, busy := g.indexers[indexerID]; busy {
+			err := core.ErrIndexerHostBusy
+			if g.few[indexerID] != nil && keepFlight(ctx) && !core.FewRequests(ctx) {
+				err = ErrFewRequestsHold
+			}
 			l.mu.Unlock()
-			return nil, core.ErrIndexerHostBusy
+			return nil, err
 		}
 		g.indexers[indexerID] = struct{}{}
+		if core.FewRequests(ctx) {
+			g.few[indexerID] = make(chan struct{})
+		}
 	}
 	g.refs++
 	l.mu.Unlock()
@@ -282,6 +309,10 @@ func (l *HostLimiter) Acquire(ctx context.Context, rawURL, indexerID string) (fu
 		l.mu.Lock()
 		if background {
 			delete(g.indexers, indexerID)
+			if free := g.few[indexerID]; free != nil {
+				close(free)
+				delete(g.few, indexerID)
+			}
 		}
 		g.refs--
 		if g.refs == 0 {
@@ -313,6 +344,34 @@ func (l *HostLimiter) Acquire(ctx context.Context, rawURL, indexerID string) (fu
 			deref()
 		})
 	}, nil
+}
+
+// ErrFewRequestsHold refuses a slot to a Keep search because a search with few
+// requests has it: the caller waits (AfterFew) and tries again.
+var ErrFewRequestsHold = fmt.Errorf("%w: held for a moment", core.ErrIndexerHostBusy)
+
+// AfterFew waits while a request of a search with few requests is on its way to
+// the indexer, so that no other Keep search is refused for it, and reports
+// whether it had to. The caller holds nothing and has to take its turn again.
+func (l *HostLimiter) AfterFew(ctx context.Context, rawURL, indexerID string) (waited bool, err error) {
+	if l == nil || !keepFlight(ctx) || core.FewRequests(ctx) {
+		return false, nil
+	}
+	l.mu.Lock()
+	var free chan struct{}
+	if g := l.hosts[hostKey(rawURL)]; g != nil {
+		free = g.few[indexerID]
+	}
+	l.mu.Unlock()
+	if free == nil {
+		return false, nil
+	}
+	select {
+	case <-free:
+		return true, nil
+	case <-ctx.Done():
+		return true, ctx.Err()
+	}
 }
 
 // Check the reservation and take a slot atomically, even if a Play
@@ -476,7 +535,15 @@ func (c *Client) acquireHost(ctx context.Context, rawURL string) (context.Contex
 	if keepFlight(ctx) && paceClassFor(ctx) != paceGrab {
 		return c.keepAdmission(ctx, rawURL, "hit")
 	}
-	if err := c.paceBeforeHost(ctx, pKey); err != nil {
+	if keepGrabFor(ctx, "grab") != nil && pKey != "" {
+		// Wait before taking a slot, and leave the turn to the departure.
+		started := time.Now()
+		err := c.hosts.pacer(pKey).waitTurn(ctx, paceClassFor(ctx), c.paceHeadroom(ctx), true)
+		noteLocalWait(ctx, time.Since(started))
+		if err != nil {
+			return ctx, nil, err
+		}
+	} else if err := c.paceBeforeHost(ctx, pKey); err != nil {
 		return ctx, nil, err
 	}
 	return c.acquireHostPaced(ctx, rawURL, pKey, true)

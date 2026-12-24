@@ -173,7 +173,8 @@ func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, back
 	if keepOwnPaced(ctx) {
 		// Keep's own window paced it; Play's add ledger does not count it.
 		// The account's decline wait still holds it.
-		return time.Time{}, p.keepRDWait(ctx, slot)
+		_, err := p.keepRDState(ctx, slot)
+		return time.Time{}, err
 	}
 
 	pace := p.rdAddPace(ctx, background)
@@ -245,22 +246,22 @@ func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, back
 	return next, err
 }
 
-// keepRDWait applies the account's decline wait to a Keep add paced by
-// Keep's own window. It only reads: nothing is reserved in Play's ledger
+// keepRDState applies the account's decline wait to a Keep add and returns
+// the ledger it read. It only reads: nothing is reserved in Play's ledger
 // and its wait, rung and marks are left as they are. A state that cannot
 // be read sends nothing. The caller holds mu.
-func (p *accountPacer) keepRDWait(ctx context.Context, slot *admission) error {
+func (p *accountPacer) keepRDState(ctx context.Context, slot *admission) (rdAddState, error) {
 	state := p.rdAdds
 	if p.hasRDAddDB() {
 		p.mu.Unlock()
 		defer p.mu.Lock()
 		var err error
 		if state, err = p.readAddAdmission(ctx); err != nil {
-			return err
+			return state, err
 		}
 	}
 	state.boundWait(p.rdClock()) // on this copy only
-	return p.checkRDWait(ctx, &state, slot)
+	return state, p.checkRDWait(ctx, &state, slot)
 }
 
 func (p *accountPacer) readAddAdmission(ctx context.Context) (rdAddState, error) {

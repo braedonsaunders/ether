@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"os"
@@ -59,7 +60,7 @@ var pinNames = [...]string{"none", "held", "unavailable"}
 func views() []view {
 	var out []view
 	for _, bound := range []bool{false, true} {
-		for h := heldNone; h <= heldUncovered; h++ {
+		for h := heldNone; h <= heldFailed; h++ {
 			for _, job := range jobOutcomes {
 				for pin := PinNone; pin <= PinUnavailable; pin++ {
 					for _, payload := range []bool{false, true} {
@@ -141,7 +142,24 @@ func TestStateSweepInvariants(t *testing.T) {
 	}
 }
 
-var routeStatuses = []RouteStatus{RoutePresent, RouteCached, RoutePending, RouteGone}
+// What nothing wants is ready, on its way or not held, and never asks for anybody.
+func TestStateOfWhatRests(t *testing.T) {
+	for _, v := range views() {
+		wanted := decide(v)
+		v.rests = true
+		want := State{Kind: NotHeld, Detail: LeftList}
+		if wanted.Kind == Ready {
+			want = wanted
+		} else if v.held == heldPending {
+			want.Detail = Downloading
+		}
+		if got := decide(v); got != want {
+			t.Errorf("%+v: %s, want %s", v, got, want)
+		}
+	}
+}
+
+var routeStatuses = []RouteStatus{RoutePresent, RouteCached, RoutePending, RouteFailed, RouteGone}
 
 func fileRoutes() []FileRoute {
 	var routes []FileRoute
@@ -262,6 +280,25 @@ func TestActiveJobOrder(t *testing.T) {
 	} {
 		if s := StateOf(Input{Bound: true, Routes: []FileRoute{{Status: tc.route, Covers: true}}, Job: tc.job, Losses: RepeatedLosses}); s.Detail != tc.want {
 			t.Errorf("%+v: %s", tc, s)
+		}
+	}
+}
+
+// What a title without a job shows of the repair that is to come, or is not.
+func TestStateOfRepair(t *testing.T) {
+	for repair, want := range map[Repair]string{RepairNone: "needs-you/gone-from-account", RepairQueued: "not-held/waiting", RepairAddsOff: "not-held/adds-off", RepairLost: "needs-you/gone-from-account", RepairAnother: "not-held/looking-another"} {
+		in := Input{Bound: true, Routes: []FileRoute{{Status: RouteGone, Covers: true}}, Repair: repair}
+		if got := StateOf(in).String(); got != want {
+			t.Errorf("%d: %s, want %s", repair, got, want)
+		}
+		in.Routes[0].Status = RouteFailed
+		failed := map[Repair]string{RepairQueued: want, RepairAnother: want}
+		if got := StateOf(in).String(); got != cmp.Or(failed[repair], "needs-you/failed-on-account") {
+			t.Errorf("%d, failed: %s", repair, got)
+		}
+		// The account is not in use: its copies are not read.
+		if in.Routes = nil; (StateOf(in).String() == "needs-you/gone-from-account") != (repair == RepairLost) {
+			t.Errorf("%d, no copy: %s", repair, StateOf(in))
 		}
 	}
 }
