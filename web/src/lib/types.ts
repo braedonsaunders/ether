@@ -683,6 +683,9 @@ export interface EtherConfig {
     migrationNote?: { at: string; dismissed: boolean } | null;
   };
   transcode: {
+    seekPreviews?: boolean;
+    /** Seconds between thumbnails made ahead of time; 0 is off. */
+    seekPreviewsNearby?: number;
     pauseReleaseMinutes?: number;
     videoTranscoding?: "on" | "off";
     ffmpegPath: string;

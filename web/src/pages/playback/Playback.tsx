@@ -143,7 +143,8 @@ export default function Playback() {
         endpoint="transcode"
         groups={transcodeGroups}
         fieldDisabled={(field, draft) =>
-          draft.videoTranscoding === "off" && VIDEO_TRANSCODING_OFF_DISABLED.has(field.key)
+          (draft.videoTranscoding === "off" && VIDEO_TRANSCODING_OFF_DISABLED.has(field.key)) ||
+          (field.key === "seekPreviewsNearby" && draft.seekPreviews === false)
         }
         onSaved={() => void hw.reload()}
         label={t("Streams & transcoding")}

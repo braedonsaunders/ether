@@ -399,6 +399,7 @@
         "quality": 2,
         "maxConcurrent": 1
       },
+      "seekPreviewsNearby": 0,
       "seekPreviews": true,
       "videoTranscoding": "on",
       "ffmpegPath": "",

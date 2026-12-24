@@ -1122,6 +1122,7 @@
   "m_0245f6c2d439fd": "Begrænser importen til Prowlarr-indeksere med mindst ét af de valgte mærker. Et tomt felt importerer alle aktive Usenet- og torrentindeksere.",
   "m_024617502ba41a": "Lister over plugins udgivet af plugins, du har installeret",
   "m_02461db1839976": "{field} er mindre end {value}",
+  "m_024692034f6bbc": "Hver miniature tager lidt processortid, og en kortere afstand giver flere af dem. Afspilning, konvertering og miniaturer, som nogen venter på, kommer altid først.",
   "m_0247a4c3c77cda": {
     "one": "{n} obligatorisk felt tilbage",
     "other": "{n} obligatoriske felter tilbage"
@@ -1198,6 +1199,7 @@
   "m_026b196a76d16c": "Mærker på episoder",
   "m_026b3893d5833a": "Planlæg optagelser fra guiden i deres apps. Optagelser bruger denne seers kanaler og streamgrænse.",
   "m_026bab87bb8205": "Ton ud under rulletekster",
+  "m_026cfbbf20793b": "Hvert minut",
   "m_026d024a59a011": "{title} · {count}",
   "m_026de38379be5a": "Flyt {group} ned",
   "m_026df53f7b3b10": "Vindere af en Oscar for bedste film",
@@ -1481,6 +1483,7 @@
   "m_02f4aae4e82ae2": "Denne node lytter kun på loopback. Angiv en intern adresse for at acceptere transkodninger fra andre noder.",
   "m_02f4adeabcd8c6": "Eller brug Quick Connect: de godkender koden fra appen på {url}.",
   "m_02f520074a841c": "Firkantet",
+  "m_02f684b6398d15": "Hvert 30. sekund",
   "m_02f6a64acff90f": "Ny samling…",
   "m_02f6b2049039ea": "512 MiB pr. forsøg.",
   "m_02f6c34dbdc1af": "ffprobe-sti",
@@ -4436,6 +4439,7 @@
   "m_09024503ea55fb": "En enhed, der kan afspille et codec som Dolby eller DTS, som Ether ikke viser for den.",
   "m_0902c38c3f5c1c": "Slet {name}?",
   "m_0902fa9a419bf5": "Billeder deler disk med mediecachen. Med en lille fast størrelse hentes plakater oftere igen.",
+  "m_09038c6f1cf29e": "Hvert 10. sekund",
   "m_090443b12038ad": "Læs forud under afspilning",
   "m_0904de1044a0ac": "Adressen til din egen sprogmodelserver, f.eks. Ollamas standard http://localhost:11434/v1. Kun Ollama, LM Studio og Brugerdefineret bruger den, og Brugerdefineret kræver den. Hostede tjenester bruger deres egen adresse.",
   "m_09050144ed74d2": "Du vil have, at Hjem forbliver uændret hele aftenen, uanset hvor meget en seer gennemser.",
@@ -4962,6 +4966,7 @@
   "m_0a1393cde2ef3d": "På {devices}",
   "m_0a141542ab8f97": "Silo understøtter kun film- og tv-seriebiblioteker.",
   "m_0a1475bc8c5c4f": "Triggere der udløste mest",
+  "m_0a150f168f754c": "Start med hvert minut, og vælg en kortere afstand, hvis serveren kan følge med.",
   "m_0a160f4a0850c9": {
     "one": "{count} livestream",
     "other": "{count} livestreams"
@@ -5132,6 +5137,7 @@
   "m_0a67fd5c0cf752": "Kassér ugemte ændringer?",
   "m_0a687bb424d0a1": "Stop streams på pause",
   "m_0a68c0c4b1285f": "Find en seer…",
+  "m_0a6ab9ade4c190": "Mens noget afspilles, laver Ether miniaturer til de dele af videoen, der allerede er på serveren, én ad gangen. Ether henter aldrig noget for deres skyld. Når forhåndsvisninger ved spoling er slået fra, gør dette ingenting.",
   "m_0a6b3703078971": "Endnu ikke offentliggjort på plex.tv",
   "m_0a6bc7c9b727a1": {
     "many": "{count} elementer",
@@ -5672,6 +5678,7 @@
   "m_0b82fc2701ca30": "Planlagt gendannelse annulleret",
   "m_0b831217357531": "Slå kun til, hvis fanen Samlinger virker rodet.",
   "m_0b83273417a27a": "Spol i lyden",
+  "m_0b83a366ce8fed": "Laver miniaturer, før nogen spoler, ud fra video, der allerede er indlæst.",
   "m_0b842b664b4f3b": "Søg efter personer…",
   "m_0b84d68827cfa1": "Denne udgivelse findes ikke længere i resultaterne. Søg igen.",
   "m_0b85cf5e85f9d2": "Lyshed",
@@ -7632,6 +7639,7 @@
   "m_0f8d798a2e1e6b": "Ingen match fundet",
   "m_0f8edfd5434ec0": "Kunne ikke indlæse valgmulighederne: {error}",
   "m_0f90618417a9de": "Forvarmning og forhåndshentning",
+  "m_0f906cb688836b": "Serveren mangler processorkraft.",
   "m_0f90d2841a41c9": "Én version pr. opløsning",
   "m_0f9117ecd1e50e": {
     "one": "{count} håndplukket kanal inkluderet",
@@ -8078,6 +8086,7 @@
   "m_1075f6902cd92b": "Film, der foregår omkring nytårsaften og årsskiftet.",
   "m_1076646fca01f5": "Intet i {guide} matcher, så disse er fra alle guider.",
   "m_10766b55dc10a3": "Bedømmelser og varighed",
+  "m_1077a18e28e7ba": "Miniaturer omkring det sted, du er",
   "m_1077c285e14ee3": "Accepter invitationen",
   "m_10780224670f5b": "Live nu · Sport og betalings-tv",
   "m_107858448affae": "Krig",
@@ -13601,6 +13610,7 @@
   "m_1ba002047d5295": "Foretrukket sprog",
   "m_1ba031c0333e1a": "{name} gik offline",
   "m_1ba097f409422d": "Du afprøver et plugin, der ændrer samlinger, set-status eller afspilningsvalg, og vil gennemgå dets log først.",
+  "m_1ba126a20a1afe": "Seere, der ofte springer tilbage eller lidt frem.",
   "m_1ba14059fba259": "En seer åbner en to timer lang film kl. 20:45 og ser “Slutter kl. 22:45” over beskrivelsen.",
   "m_1ba1bdb9f3e8bc": "Bruger serverens CPU til at trække lyd ud og sender lyden til talegenkendelsesserveren. En lang film kan tage tid. Ved en hostet tjeneste forlader lyden dit netværk.",
   "m_1ba20d56d27830": "Indlæser tidligere beskeder",
@@ -15656,6 +15666,7 @@
   "m_1fd0812db6fb6b": "Foretræk udgivelser, der når denne score for tilpassede formater.",
   "m_1fd096cf51959e": "Én lille webanmodning til plex.tv pr. hændelse. Alt, der lytter til disse webhooks, f.eks. automatiseringer og registreringstjenester, modtager hændelserne.",
   "m_1fd1e16177a836": "Sidst kontrolleret {time}",
+  "m_1fd2355a04f39c": "Laver miniaturer, før nogen spoler, ud fra video, der allerede er indlæst. Hver af dem tager lidt processortid, og afspilning kommer altid først.",
   "m_1fd33ad7ba25b4": "{name} ({address}) videresender besøgendes adresser, men Ether stoler ikke på den. Stol kun på den, hvis det er din egen reverse proxy.",
   "m_1fd36807d2b808": "{free} ledig af {total} på denne disk.",
   "m_1fd3a6961a540b": "Slået fra som standard. Når det er slået til, kan filkontrollen bag en detaljeside åbne et tilføjelseslink on demand inden for sine eksisterende tidsgrænser og begrænsninger. Åbning af et link kan få tilføjelsen til at hente, importere eller downloade udgivelsen. Opvarmninger, forhåndshentning og andet baggrundsarbejde åbner aldrig links.",

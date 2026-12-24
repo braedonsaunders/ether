@@ -1122,6 +1122,7 @@
   "m_0245f6c2d439fd": "Importerar bara indexerare i Prowlarr som har minst en av de markerade taggarna. En tom lista importerar alla aktiva Usenet- och torrentindexerare.",
   "m_024617502ba41a": "Listor över plugin som publicerats av plugin du har installerat",
   "m_02461db1839976": "{field} är mindre än {value}",
+  "m_024692034f6bbc": "Varje miniatyr tar lite processortid, och ett kortare avstånd ger fler av dem. Uppspelning, konvertering och miniatyrer som någon väntar på går alltid först.",
   "m_0247a4c3c77cda": {
     "one": "{n} obligatoriskt fält kvar",
     "other": "{n} obligatoriska fält kvar"
@@ -1198,6 +1199,7 @@
   "m_026b196a76d16c": "Märken på avsnitt",
   "m_026b3893d5833a": "Schemalägg inspelningar från guiden i sina appar. Inspelningar använder den här tittarens kanaler och streamgräns.",
   "m_026bab87bb8205": "Tona ut under eftertexter",
+  "m_026cfbbf20793b": "Varje minut",
   "m_026d024a59a011": "{title} · {count}",
   "m_026de38379be5a": "Flytta ned {group}",
   "m_026df53f7b3b10": "Oscarsvinnare för bästa film",
@@ -1481,6 +1483,7 @@
   "m_02f4aae4e82ae2": "Den här noden lyssnar bara på loopback. Ange en intern adress för att ta emot omkodningar från andra noder.",
   "m_02f4adeabcd8c6": "Eller använd Quick Connect: de godkänner koden från appen på {url}.",
   "m_02f520074a841c": "Fyrkantig",
+  "m_02f684b6398d15": "Var 30:e sekund",
   "m_02f6a64acff90f": "Ny samling…",
   "m_02f6b2049039ea": "512 MiB per försök.",
   "m_02f6c34dbdc1af": "ffprobe-sökväg",
@@ -4436,6 +4439,7 @@
   "m_09024503ea55fb": "En enhet som kan spela upp en kodek som Dolby eller DTS som Ether inte listar för den.",
   "m_0902c38c3f5c1c": "Ta bort {name}?",
   "m_0902fa9a419bf5": "Bilderna delar utrymme med mediecachen. En liten fast storlek gör att affischer hämtas på nytt oftare.",
+  "m_09038c6f1cf29e": "Var 10:e sekund",
   "m_090443b12038ad": "Läs i förväg under uppspelning",
   "m_0904de1044a0ac": "Adressen till din egen språkmodellserver, exempelvis Ollamas standardadress http://localhost:11434/v1. Bara Ollama, LM Studio och anpassade tjänster använder den. En anpassad tjänst kräver en adress. Molnleverantörer använder sina egna adresser.",
   "m_09050144ed74d2": "Du vill att startsidan ska vara densamma hela kvällen oavsett hur mycket tittaren bläddrar.",
@@ -4962,6 +4966,7 @@
   "m_0a1393cde2ef3d": "På {devices}",
   "m_0a141542ab8f97": "Silo stöder bara film- och tv-seriebibliotek.",
   "m_0a1475bc8c5c4f": "Utlösare som löst ut oftast",
+  "m_0a150f168f754c": "Börja med varje minut och välj ett kortare avstånd om servern hinner med.",
   "m_0a160f4a0850c9": {
     "one": "{count} liveström",
     "other": "{count} liveströmmar"
@@ -5132,6 +5137,7 @@
   "m_0a67fd5c0cf752": "Förkasta osparade ändringar?",
   "m_0a687bb424d0a1": "Stoppa pausade strömmar",
   "m_0a68c0c4b1285f": "Hitta en tittare…",
+  "m_0a6ab9ade4c190": "Medan något spelas skapar Ether miniatyrer, en i taget, för de delar av videon som redan finns på servern. Inget laddas någonsin ned för detta. När förhandsvisning vid spolning är av gör det här ingenting.",
   "m_0a6b3703078971": "Inte publicerad på plex.tv ännu",
   "m_0a6bc7c9b727a1": {
     "many": "{count} objekt",
@@ -5672,6 +5678,7 @@
   "m_0b82fc2701ca30": "Schemalagd återställning avbröts",
   "m_0b831217357531": "Slå bara på om samlingsfliken känns rörig.",
   "m_0b83273417a27a": "Spola i ljudet",
+  "m_0b83a366ce8fed": "Skapar miniatyrer innan någon spolar, från video som redan har lästs in.",
   "m_0b842b664b4f3b": "Sök personer…",
   "m_0b84d68827cfa1": "Den här utgåvan finns inte längre i resultaten. Sök igen.",
   "m_0b85cf5e85f9d2": "Ljushet",
@@ -7632,6 +7639,7 @@
   "m_0f8d798a2e1e6b": "Inga matchningar hittades",
   "m_0f8edfd5434ec0": "Kunde inte läsa in alternativen: {error}",
   "m_0f90618417a9de": "Uppvärmning och förhämtning",
+  "m_0f906cb688836b": "Servern har ont om processorkraft.",
   "m_0f90d2841a41c9": "En version per upplösning",
   "m_0f9117ecd1e50e": {
     "one": "{count} handplockad kanal inkluderad",
@@ -8078,6 +8086,7 @@
   "m_1075f6902cd92b": "Filmer som utspelar sig kring nyårsafton och årsskiftet.",
   "m_1076646fca01f5": "Inget i {guide} matchar, så de här kommer från alla guider.",
   "m_10766b55dc10a3": "Betyg och speltid",
+  "m_1077a18e28e7ba": "Miniatyrer runt där du är",
   "m_1077c285e14ee3": "Acceptera inbjudan",
   "m_10780224670f5b": "Direkt nu · Sport och betal-tv",
   "m_107858448affae": "Krig",
@@ -13601,6 +13610,7 @@
   "m_1ba002047d5295": "Önskat språk",
   "m_1ba031c0333e1a": "{name} gick offline",
   "m_1ba097f409422d": "Prova ett insticksprogram som ändrar samlingar, visningsstatus eller uppspelningsval och granska loggen innan du börjar lita på det.",
+  "m_1ba126a20a1afe": "Tittare som ofta hoppar bakåt eller lite framåt.",
   "m_1ba14059fba259": "En tittare öppnar en tvåtimmarsfilm klockan 20:45 och ser ”Slutar 22:45” över beskrivningen.",
   "m_1ba1bdb9f3e8bc": "Servern använder CPU för att ta ut ljudet och skickar det till talservern. Långa filmer kan ta tid. Om talservern är en molntjänst lämnar ljudet ditt nätverk.",
   "m_1ba20d56d27830": "Läser in tidigare meddelanden",
@@ -15656,6 +15666,7 @@
   "m_1fd0812db6fb6b": "Föredrar utgåvor som får minst dessa poäng för anpassade format.",
   "m_1fd096cf51959e": "En liten webbförfrågan till plex.tv per händelse. Automatiseringar och verktyg som lyssnar på dessa webhooks får händelserna.",
   "m_1fd1e16177a836": "Senast kontrollerat {time}",
+  "m_1fd2355a04f39c": "Skapar miniatyrer innan någon spolar, från video som redan har lästs in. Varje miniatyr tar lite processortid, och uppspelning går alltid först.",
   "m_1fd33ad7ba25b4": "{name} ({address}) vidarebefordrar besökaradresser, men Ether litar inte på den. Lita bara på den om det är din egen omvända proxy.",
   "m_1fd36807d2b808": "{free} ledigt av {total} på den här disken.",
   "m_1fd3a6961a540b": "Av som standard. När det är på får filkontrollen bakom en detaljsida öppna en tilläggslänk on demand inom sina befintliga tidsgränser och begränsningar. Att öppna en länk kan få tillägget att hämta, importera eller ladda ner utgåvan. Uppvärmningar, förhämtning och annat bakgrundsarbete öppnar aldrig länkar.",

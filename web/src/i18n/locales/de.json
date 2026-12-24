@@ -1122,6 +1122,7 @@
   "m_0245f6c2d439fd": "Importiert Prowlarr-Indexer, die mindestens eines der ausgewählten Tags tragen. Ohne Auswahl werden alle aktiven Usenet- und Torrent-Indexer importiert.",
   "m_024617502ba41a": "Listen von Plugins, die von deinen installierten Plugins veröffentlicht werden",
   "m_02461db1839976": "{field} ist kleiner als {value}",
+  "m_024692034f6bbc": "Jedes Bild kostet etwas Prozessorzeit, und ein kürzerer Abstand ergibt mehr Bilder. Wiedergabe, Umwandlung und Vorschaubilder, auf die jemand wartet, haben immer Vorrang.",
   "m_0247a4c3c77cda": {
     "one": "{n} Pflichtfeld übrig",
     "other": "{n} Pflichtfelder übrig"
@@ -1198,6 +1199,7 @@
   "m_026b196a76d16c": "Badges auf Episoden",
   "m_026b3893d5833a": "Aufnahmen aus dem TV-Guide in den eigenen Apps planen. Aufnahmen nutzen die Sender und das Stream-Limit dieses Zuschauers.",
   "m_026bab87bb8205": "Im Abspann ausblenden",
+  "m_026cfbbf20793b": "Jede Minute",
   "m_026d024a59a011": "{title} · {count}",
   "m_026de38379be5a": "{group} nach unten",
   "m_026df53f7b3b10": "Oscar-Gewinner für den besten Film",
@@ -1481,6 +1483,7 @@
   "m_02f4aae4e82ae2": "Dieser Knoten lauscht nur auf Loopback. Lege eine interne Adresse fest, um Transkodierungen von anderen Knoten anzunehmen.",
   "m_02f4adeabcd8c6": "Oder nutzen Sie Quick Connect: Den Code aus der App genehmigen sie auf {url}.",
   "m_02f520074a841c": "Quadratisch",
+  "m_02f684b6398d15": "Alle 30 Sekunden",
   "m_02f6a64acff90f": "Neue Sammlung…",
   "m_02f6b2049039ea": "512 MiB pro Versuch.",
   "m_02f6c34dbdc1af": "ffprobe-Pfad",
@@ -4436,6 +4439,7 @@
   "m_09024503ea55fb": "Für Geräte, die beispielsweise Dolby oder DTS unterstützen, obwohl Ether den Codec für sie nicht aufführt.",
   "m_0902c38c3f5c1c": "{name} löschen?",
   "m_0902fa9a419bf5": "Der Bild- und der Mediencache nutzen dasselbe Laufwerk. Bei einer kleinen festen Größe werden Poster häufiger neu geladen.",
+  "m_09038c6f1cf29e": "Alle 10 Sekunden",
   "m_090443b12038ad": "Während der Wiedergabe vorausladen",
   "m_0904de1044a0ac": "Adresse des eigenen Sprachmodellservers, etwa http://localhost:11434/v1 für Ollama. Nur Ollama, LM Studio und Benutzerdefiniert nutzen sie. Bei Benutzerdefiniert ist sie erforderlich. Gehostete Anbieter nutzen ihre eigene Adresse.",
   "m_09050144ed74d2": "Die Startseite soll den ganzen Abend unverändert bleiben.",
@@ -4962,6 +4966,7 @@
   "m_0a1393cde2ef3d": "Auf {devices}",
   "m_0a141542ab8f97": "Silo unterstützt nur Film- und Serien-Mediatheken.",
   "m_0a1475bc8c5c4f": "Häufigste Auslöser",
+  "m_0a150f168f754c": "Mit jeder Minute beginnen und den Abstand verkürzen, wenn der Server mithält.",
   "m_0a160f4a0850c9": {
     "one": "{count} Livestream",
     "other": "{count} Livestreams"
@@ -5132,6 +5137,7 @@
   "m_0a67fd5c0cf752": "Nicht gespeicherte Änderungen verwerfen?",
   "m_0a687bb424d0a1": "Pausierte Streams stoppen",
   "m_0a68c0c4b1285f": "Zuschauer finden…",
+  "m_0a6ab9ade4c190": "Während etwas läuft, erstellt Ether nacheinander Vorschaubilder für die Teile des Videos, die schon auf dem Server liegen. Dafür wird nie etwas heruntergeladen. Sind die Vorschaubilder beim Spulen ausgeschaltet, bewirkt diese Einstellung nichts.",
   "m_0a6b3703078971": "Noch nicht auf plex.tv veröffentlicht",
   "m_0a6bc7c9b727a1": {
     "many": "{count} Elemente",
@@ -5672,6 +5678,7 @@
   "m_0b82fc2701ca30": "Geplante Wiederherstellung abgebrochen",
   "m_0b831217357531": "Aktivieren Sie das nur, wenn der Sammlungen-Tab unübersichtlich ist.",
   "m_0b83273417a27a": "Im Audio springen",
+  "m_0b83a366ce8fed": "Erstellt Vorschaubilder, bevor jemand spult, und zwar aus Video, das schon geladen ist.",
   "m_0b842b664b4f3b": "Personen suchen…",
   "m_0b84d68827cfa1": "Diese Veröffentlichung ist nicht mehr in den Ergebnissen. Suche erneut.",
   "m_0b85cf5e85f9d2": "Helligkeit",
@@ -7632,6 +7639,7 @@
   "m_0f8d798a2e1e6b": "Keine Treffer gefunden",
   "m_0f8edfd5434ec0": "Optionen konnten nicht geladen werden: {error}",
   "m_0f90618417a9de": "Vorwärmen und Prefetch",
+  "m_0f906cb688836b": "Dem Server fehlt Prozessorleistung.",
   "m_0f90d2841a41c9": "Eine Version pro Auflösung",
   "m_0f9117ecd1e50e": {
     "one": "{count} handverlesener Kanal enthalten",
@@ -8078,6 +8086,7 @@
   "m_1075f6902cd92b": "Filme, die rund um Silvester und den Jahreswechsel spielen.",
   "m_1076646fca01f5": "Keine Treffer in {guide}, daher stammen diese aus allen Programmen.",
   "m_10766b55dc10a3": "Bewertungen und Laufzeit",
+  "m_1077a18e28e7ba": "Vorschaubilder rund um die aktuelle Stelle",
   "m_1077c285e14ee3": "Einladung annehmen",
   "m_10780224670f5b": "Jetzt live · Sport und Pay-per-View",
   "m_107858448affae": "Krieg",
@@ -13601,6 +13610,7 @@
   "m_1ba002047d5295": "Bevorzugte Sprache",
   "m_1ba031c0333e1a": "{name} ist offline gegangen",
   "m_1ba097f409422d": "Zum Testen von Plugins, die Sammlungen, Wiedergabestatus oder die Auswahl der Version ändern. Prüfen Sie das Protokoll, bevor Sie dem Plugin vertrauen.",
+  "m_1ba126a20a1afe": "Für Zuschauer, die oft zurück oder ein Stück nach vorn springen.",
   "m_1ba14059fba259": "Ein Zuschauer öffnet um 20:45 Uhr einen zweistündigen Film. Über der Beschreibung steht „Ende um 22:45 Uhr“.",
   "m_1ba1bdb9f3e8bc": "Das Extrahieren benötigt Prozessorleistung, bei einem langen Film dauert es entsprechend länger. Ether sendet die Tonspur an den Transkriptionsserver. Ist dieser gehostet, verlässt sie Ihr Netzwerk.",
   "m_1ba20d56d27830": "Frühere Nachrichten werden geladen",
@@ -15656,6 +15666,7 @@
   "m_1fd0812db6fb6b": "Bevorzugt Versionen, deren Punktzahl für benutzerdefinierte Formate diesen Wert erreicht.",
   "m_1fd096cf51959e": "Pro Ereignis geht eine kleine Anfrage an plex.tv. Automatisierungen, Verlaufsdienste und andere Tools an diesen Webhooks erhalten die Ereignisse.",
   "m_1fd1e16177a836": "Zuletzt geprüft {time}",
+  "m_1fd2355a04f39c": "Erstellt Vorschaubilder, bevor jemand spult, und zwar aus Video, das schon geladen ist. Jedes Bild kostet etwas Prozessorzeit, und die Wiedergabe hat immer Vorrang.",
   "m_1fd33ad7ba25b4": "{name} ({address}) leitet Besucheradressen weiter, aber Ether vertraut ihm nicht. Vertraue ihm nur, wenn es dein eigener Reverse-Proxy ist.",
   "m_1fd36807d2b808": "{free} von {total} auf diesem Datenträger frei.",
   "m_1fd3a6961a540b": "Standardmäßig aus. Wenn aktiviert, darf die Dateiprüfung hinter einer Detailseite einen On-Demand-Add-on-Link innerhalb ihrer bestehenden Zeitlimits und Beschränkungen öffnen. Das Öffnen eines Links kann das Add-on dazu bringen, die Version abzurufen, zu importieren oder herunterzuladen. Aufwärmen, Vorabruf und andere Hintergrundarbeit öffnen nie Links.",

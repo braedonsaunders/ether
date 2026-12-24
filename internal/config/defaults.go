@@ -80,6 +80,7 @@ func Defaults(dataDir string) Config {
 		Transcode: Transcode{
 			RTXVideo:               RTXVideo{Mode: "off", SourceMaxHeight: 720, TargetMaxHeight: 1080, Quality: 2, MaxConcurrent: 1},
 			SeekPreviews:           true,
+			SeekPreviewsNearby:     0, // off: decoding costs a server without a graphics chip much processor time
 			VideoTranscoding:       "on",
 			HWAccel:                "auto",
 			TempDir:                filepath.Join(dataDir, "transcode"),

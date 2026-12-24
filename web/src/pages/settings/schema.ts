@@ -565,6 +565,23 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     help: t("Show thumbnails when scrubbing."),
   };
 
+  const SEEK_PREVIEWS_NEARBY = {
+    key: "seekPreviewsNearby",
+    label: t("Thumbnails around where you are"),
+    kind: "select" as const,
+    numeric: true,
+    defaultValue: "0",
+    options: [
+      { value: "0", label: t("Off") },
+      { value: "10", label: t("Every 10 seconds") },
+      { value: "30", label: t("Every 30 seconds") },
+      { value: "60", label: t("Every minute") },
+    ],
+    help: t(
+      "Makes thumbnails before anyone seeks, from video that has already loaded. Each one takes some processor time, and playing always goes first.",
+    ),
+  };
+
   const VIDEO_TRANSCODING = {
     key: "videoTranscoding",
     label: t("Video transcoding"),
@@ -669,7 +686,7 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     {
       id: "convert",
       title: t("Converting for the app"),
-      fields: [SEEK_PREVIEWS, VIDEO_TRANSCODING, HW_ACCEL],
+      fields: [SEEK_PREVIEWS, SEEK_PREVIEWS_NEARBY, VIDEO_TRANSCODING, HW_ACCEL],
       more: [
         {
           key: "vaapiDevice",
