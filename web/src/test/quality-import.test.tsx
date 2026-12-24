@@ -244,6 +244,20 @@ describe("Unified Add profile drawer", () => {
     expect(await screen.findByText("My 4K", {}, WAIT)).toBeInTheDocument();
   });
 
+  it.each([
+    ["with the sources", { permissions: ["sources.manage"] }],
+    ["with full access", { permissions: [], fullAccess: true }],
+  ])("offers a connection to the owner alone, not an administrator %s", async (_, role) => {
+    const admins = { id: 2, name: "Sam", role: { id: 1, name: "Helper", members: 1, ...role } };
+    const { fake } = renderApp("/releases/profiles", { bootstrap: { admins } });
+    const drawer = await openAddProfile();
+    expect(within(drawer).getByRole("button", { name: /TRaSH Guides/ })).toBeInTheDocument();
+    expect(
+      within(drawer).queryByRole("button", { name: /From Sonarr or Radarr/ }),
+    ).not.toBeInTheDocument();
+    expect(calls(fake, "GET", "/releases/arr")).toHaveLength(0);
+  });
+
   it("previews again after another profile was chosen", async () => {
     renderApp("/releases/profiles");
     const drawer = await openAddProfile();

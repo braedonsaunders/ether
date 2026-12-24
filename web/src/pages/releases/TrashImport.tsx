@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { useAppOptional } from "../../app-context";
 import { LoadingInline } from "../../components/feedback";
 import { Segmented } from "../../components/fields";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -281,6 +282,8 @@ export function TrashImport({
   const [saveError, setSaveError] = useState<unknown>(null);
   const [nameError, setNameError] = useState<string>();
 
+  // The server reads a connection for the owner only.
+  const owner = !useAppOptional()?.boot.admins;
   const arr = useArrImport(open && step === "arr");
   const preview = useRef<AbortController | null>(null);
   const file = useRef<HTMLInputElement>(null);
@@ -706,15 +709,17 @@ export function TrashImport({
                 setStep("profilarr");
               }}
             />
-            <StartCard
-              icon={<Server />}
-              title={t("From Sonarr or Radarr")}
-              body={t("Quality profiles from a connection you already have. Choose one or more.")}
-              onClick={() => {
-                clearPreview();
-                setStep("arr");
-              }}
-            />
+            {owner ? (
+              <StartCard
+                icon={<Server />}
+                title={t("From Sonarr or Radarr")}
+                body={t("Quality profiles from a connection you already have. Choose one or more.")}
+                onClick={() => {
+                  clearPreview();
+                  setStep("arr");
+                }}
+              />
+            ) : null}
             <StartCard
               icon={<FilePlus2 />}
               title={t("Blank")}
