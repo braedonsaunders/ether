@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -459,7 +460,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			if ctx.Err() == nil && result.healthChecked && !result.healthCached && result.stagedHealth == nil &&
 				!core.IsOwnerPinnedRelease(ctx, rel.ID) &&
 				(result.err == nil && !result.healthy || permanentFailure(result.err)) {
-				s.noteFailedHealth(rel.ID)
+				s.noteFailedHealth(cmp.Or(memberKey(rel, result.nzb), rel.ID))
 			}
 		}()
 	}
@@ -599,8 +600,8 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			s.con.recent[rel.ID] = recent
 		}
 		s.con.mu.Unlock()
-		verifyKeys := s.allVerificationKeys(rel, extraKeys...)
-		if !pinned && !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.recentlyFailedRelease(rel, extraKeys...) {
+		verifyKeys := s.checkKeys(rel, v.nzb, extraKeys...)
+		if !pinned && !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.recentlyFailed(rel, v.nzb, extraKeys...) {
 			v.err = core.ErrArticleMissing
 			return v
 		}
@@ -679,7 +680,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 						// A conclusive negative applies to the same NZB even
 						// when discovery ran ahead of the ranked check.
 						s.recordUsenetVerdict(rel, v.nzb, false, core.ErrArticleMissing.Error())
-						s.noteFailedHealth(rel.ID)
+						s.noteFailedHealth(cmp.Or(memberKey(rel, v.nzb), rel.ID))
 					}
 				}
 				if staged.started() {

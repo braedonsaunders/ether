@@ -435,6 +435,33 @@ func (s *Service) allVerificationKeys(rel core.Release, extraKeys ...string) []s
 	return keys
 }
 
+// memberKey is what a check of payload is remembered under when that names the file to
+// play (nzb.MemberHint): the document and the file, by the digest of the two. What was
+// found of one file says nothing of another in the same post, nor of the post. Any other
+// payload has none and goes by allVerificationKeys.
+func memberKey(rel core.Release, payload []byte) string {
+	if protocolOf(rel) != core.ProtocolUsenet || !nzb.NamesMember(payload) {
+		return ""
+	}
+	return exactPlaybackHealthKey(rel.ID, payload)
+}
+
+// checkKeys are the keys under which a check of payload, which is rel's, is remembered.
+func (s *Service) checkKeys(rel core.Release, payload []byte, extraKeys ...string) []string {
+	if key := memberKey(rel, payload); key != "" {
+		return []string{key}
+	}
+	return s.allVerificationKeys(rel, extraKeys...)
+}
+
+// recentlyFailed is recentlyFailedRelease for a payload that is there.
+func (s *Service) recentlyFailed(rel core.Release, payload []byte, extraKeys ...string) bool {
+	if key := memberKey(rel, payload); key != "" {
+		return s.recentlyFailedHealth(key)
+	}
+	return s.recentlyFailedRelease(rel, extraKeys...)
+}
+
 func (s *Service) markVerifiedKeys(ctx context.Context, keys []string) {
 	s.markVerifiedSnapshot(ctx, keys, s.captureVerification(keys))
 }
@@ -612,6 +639,10 @@ func (s *Service) recordFailedValidation(ctx context.Context, rel core.Release, 
 	}
 	if v.rel.ID != "" {
 		rel = v.rel
+	}
+	if key := memberKey(rel, v.nzb); key != "" {
+		s.noteFailedHealth(key)
+		return
 	}
 	contentKeys := s.releaseContentKeys(rel, v.extraContentKeys...)
 	s.noteFailedHealth(rel.ID)

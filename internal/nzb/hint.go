@@ -1,6 +1,7 @@
 package nzb
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -88,6 +89,12 @@ func (n *NZB) MemberHint() (h MemberHint, ok bool) {
 		}
 	}
 	return h, true
+}
+
+// NamesMember reports whether data, a document that Ether wrote, names the file to play.
+func NamesMember(data []byte) bool {
+	head, _, _ := bytes.Cut(data, []byte("<file "))
+	return bytes.Contains(head, []byte(`<meta type="`+MetaMember+`">`))
 }
 
 // MetaMovie carries the requested movie identity and audio language preferences

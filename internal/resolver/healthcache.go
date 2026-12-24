@@ -255,7 +255,7 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 	if usenet && rel.ContentID == "" {
 		rel.ContentID = nzb.ContentID(res.NZB)
 	}
-	bad := s.isBadRelease(rel) || s.recentlyFailedRelease(rel)
+	bad := s.isBadRelease(rel) || s.recentlyFailed(rel, res.NZB)
 	if !core.IsOwnerPinnedRelease(ctx, id) {
 		if bad {
 			return core.ErrArticleMissing
@@ -293,8 +293,8 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 				rel, extraKeys = s.learnReleaseContent(ctx, res.Title, rel, res.NZB)
 			}
 			s.recordUsenetVerdict(rel, res.NZB, false, err.Error())
-			s.recordFailedValidation(ctx, rel, validation{err: err, healthChecked: true, extraContentKeys: extraKeys})
-			if confirmedAbsent && id != "" {
+			s.recordFailedValidation(ctx, rel, validation{nzb: res.NZB, err: err, healthChecked: true, extraContentKeys: extraKeys})
+			if confirmedAbsent && id != "" && memberKey(rel, res.NZB) == "" {
 				// The existing bookkeeping queue detaches the write from
 				// the check deadline and lets playback try its next copy.
 				s.persistWrite(ctx, func(ctx context.Context) error {

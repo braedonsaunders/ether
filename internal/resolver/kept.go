@@ -373,10 +373,11 @@ func (s *Service) keptAdmits(ctx context.Context, req core.ResolveRequest, profi
 		selection.Options.AudioStream >= 0 || selection.Options.SubtitleStream >= 0) {
 		return false
 	}
+	file := held.Protocol == keep.UsenetProtocol // of a post, checked by itself
 	if held.ReleaseID != "" && held.ReleaseID != c.rel.ID {
 		bound := c.rel
 		bound.ID = held.ReleaseID
-		if s.recentlyFailedRelease(bound) || s.isBadRelease(bound) || s.rejectedFor(req.Title.Key, bound) ||
+		if !file && s.recentlyFailedRelease(bound) || s.isBadRelease(bound) || s.rejectedFor(req.Title.Key, bound) ||
 			s.recentlyFailedForTitle(req.Title.Key, bound) {
 			return false
 		}
@@ -385,7 +386,7 @@ func (s *Service) keptAdmits(ctx context.Context, req core.ResolveRequest, profi
 		return false
 	}
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
-	return s.readyAdmits(ctx, req, profile, c, readyAdmission{selection: selection, videoOff: videoOff, skipUncached: true, estimate: !videoOff})
+	return s.readyAdmits(ctx, req, profile, c, readyAdmission{selection: selection, videoOff: videoOff, skipUncached: true, skipFailed: file, estimate: !videoOff})
 }
 
 // keptOpenCap bounds the kept open. It is a judgement, not a provider
