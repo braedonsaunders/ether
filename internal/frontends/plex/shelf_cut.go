@@ -422,12 +422,14 @@ func (s *Server) shelfPageSource(ctx context.Context, generation string) (shelfG
 		return shelfGeneration{}, 0, false
 	}
 	if total < 0 {
-		g, ok = s.recoverShelf(ctx, generation)
-		total = len(g.keys)
-	} else {
-		ok = true
+		// The name and the library of the row stay those read above.
+		kept, ok := s.recoverShelf(ctx, generation)
+		if !ok {
+			return shelfGeneration{}, 0, false
+		}
+		g.keys, g.items, total = kept.keys, kept.items, len(kept.keys)
 	}
-	return g, total, ok
+	return g, total, true
 }
 
 func (s *Server) shelfPageKeys(ctx context.Context, generation string, g shelfGeneration, start, end int) ([]frontend.RatingKey, error) {
