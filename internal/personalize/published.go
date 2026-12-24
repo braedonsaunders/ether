@@ -210,6 +210,14 @@ func (e *Engine) ReadAhead(viewer int64) {
 	})
 }
 
+// BuildMissingShared starts the shared model if none was ever stored, and does
+// not wait for it. The first Home joins that build.
+func (e *Engine) BuildMissingShared(ctx context.Context) {
+	if m, err := e.loadModelForRequest(ctx, genericID); err == nil && m == nil {
+		e.ensureModel(genericID)
+	}
+}
+
 func (e *Engine) readAhead(id int64, a *aheadModel) {
 	defer close(a.done)
 	defer func() {

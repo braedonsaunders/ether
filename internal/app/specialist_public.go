@@ -184,6 +184,7 @@ func (a *App) startServerWorkers(ctx context.Context, g *backgroundGroup) {
 		g.start(func() { a.cluster.RunAsLeader(ctx, "notification delivery", a.notifications.Run) })
 	}
 	g.start(func() { a.trakt.Start(ctx) })
+	g.start(func() { a.cluster.RunAsLeader(ctx, "first catalogue sync", a.runFirstSync) })
 	g.start(func() { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
 	g.start(func() { a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets) })
 	g.start(func() { a.runFlows(ctx) })

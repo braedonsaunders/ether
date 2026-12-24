@@ -571,6 +571,9 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	run := task.run
 	if task.id == "catalogue" {
 		run = func(ctx context.Context) error {
+			if a.firstSyncRuns.Load() {
+				return errNothingDue
+			}
 			return a.catalog.MaintainWithRetry(ctx, now.Add(maintenanceFailureDelay))
 		}
 	}

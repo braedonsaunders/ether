@@ -535,6 +535,7 @@ type App struct {
 	integrity         atomic.Pointer[store.Integrity]
 	integrityChecking atomic.Bool
 	shrink            atomic.Pointer[databaseShrink]
+	firstSyncRuns     atomic.Bool // a new server's first catalogue sync
 	// checkRun is the database check that maintenance may end, nil while none
 	// runs (database_check.go).
 	checkRun            atomic.Pointer[checkRun]
@@ -1518,6 +1519,7 @@ func (a *App) Run(ctx context.Context) error {
 	if a.catalog != nil {
 		background.run(ctx, "catalog planner stats", a.whenSettled(a.catalog.RunPlannerStats))
 	}
+	background.run(ctx, "first catalogue sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "first catalogue sync", a.runFirstSync) })
 	background.run(ctx, "scheduled maintenance", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
 	background.run(ctx, "poll limiter maintenance", func(ctx context.Context) {
 		a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets)
