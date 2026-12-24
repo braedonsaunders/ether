@@ -10144,6 +10144,7 @@
   "m_13bc62731218ec": "Mostrar log bruto",
   "m_13bd09e0424061": "{name} agora tem as configurações de {source}.",
   "m_13bd28ebdf5f27": "Você precisa dos resultados completos do TMDB, por exemplo por palavra-chave, elenco ou provedor de streaming.",
+  "m_13bd9cdf7018ea": "Publicado antes do lançamento deste episódio. Provavelmente é de outra série.",
   "m_13bf0d45dcf859": "Adicione, substitua ou remova parâmetros de consulta. apikey e t não podem ser removidos, e valores secretos são mascarados.",
   "m_13c039972d5680": "Tamanho da pré-busca",
   "m_13c0f64a982307": "O que o Ether aprendeu",

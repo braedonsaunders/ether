@@ -274,39 +274,53 @@ func (f localIdentity) evidence(rel core.Release, t *core.Title, req core.Search
 // evidenceAfterCheck reuses the rejection already computed for this
 // release and request. Checking sibling titles can scan an entire season.
 func (f localIdentity) evidenceAfterCheck(rel core.Release, t *core.Title, req core.SearchRequest, rejection string) string {
+	return f.proofAfterCheck(rel, t, req, rejection).evidence()
+}
+
+func (f localIdentity) proofAfterCheck(rel core.Release, t *core.Title, req core.SearchRequest, rejection string) episodeProof {
 	if req.Type != core.TypeEpisode {
-		return ""
+		return proofNone
 	}
 	if rel.OwnerMatch && vault.KeyOf(rel) != "" {
-		return "owner-matched vault release"
+		return proofOwner
 	}
 	if rejection != "" {
-		return ""
+		return proofNone
 	}
 	matched, conflict := releaseparse.CompareTitleIDs(rel.ReportedTitleIDs(), req.IDs)
 	if conflict {
-		return ""
+		return proofNone
 	}
 	year := episodeSeriesYearFor(rel, t, req)
 	if longRunningEpisodeYear(rel, t, req, year) {
-		return "corroborated long-running series episode"
+		return proofLongRunning
 	}
 	if year > 0 && req.Year > 0 && !releaseparse.SeriesYearMatches(year, req.Year) {
-		return ""
+		return proofNone
 	}
-	if matched || (year > 0 && req.Year > 0 && releaseparse.SeriesYearMatches(year, req.Year)) || releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle) || releaseparse.EpisodeMatchesAirDate(rel.Info, req.Released) {
-		return "corroborated series identity"
+	switch {
+	case matched:
+		return proofID
+	case year > 0 && req.Year > 0:
+		return proofYear
+	case releaseparse.EpisodeMatchesAirDate(rel.Info, req.Released):
+		return proofDate
+	case !releaseparse.GenericEpisodeTitle(req.EpisodeTitle) && releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle):
+		return proofTitle
 	}
 	// When the show's primary/English title collides with a catalogue namesake
 	// (e.g. "Home Alone" 2013 vs 2017), a release named by a non-colliding
 	// native or alternative title ("나 혼자 산다", "I Live Alone") disambiguates it.
 	if f.shared(req) && !f.titleShared(rel) && matchesDistinctNonPrimaryTitle(rel.Info, t, req) {
-		return "distinctive series title"
+		return proofOwnName
 	}
 	if f.animeIdentifiesTarget(t, req) && releaseparse.AnimeReleaseStyle(rel.Name, rel.Info) {
-		return AnimeReleaseStyleIdentityReason
+		return proofAnimeStyle
 	}
-	return ""
+	if releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle) { // one that any show can have
+		return proofTitle
+	}
+	return proofNone
 }
 
 func neededIdentityEvidence(req core.SearchRequest, allowAnimeStyle, allowEpisodeTitle bool) string {
@@ -665,10 +679,12 @@ func (f localIdentity) otherSeason(rel core.Release, t *core.Title, req core.Sea
 // Matching a season name does not change the episode numbering or policy.
 // When it admits a title not already in req's series names, it returns that
 // title so open-time playback verification can accept it via Target.ShowTitles.
-func (f localIdentity) seasonRequest(rel core.Release, t *core.Title, req core.SearchRequest) (core.SearchRequest, bool, string) {
+// The proof is proofSeason, or proofTitle for the episode's title in a season that has
+// a name.
+func (f localIdentity) seasonRequest(rel core.Release, t *core.Title, req core.SearchRequest) (core.SearchRequest, episodeProof, string) {
 	own := f.seasonName(t, req)
 	if own == "" {
-		return req, false, ""
+		return req, proofNone, ""
 	}
 	title := identityWords(rel.Info.Title)
 	series := expectedTitlesFor(t, req)
@@ -683,9 +699,12 @@ func (f localIdentity) seasonRequest(rel core.Release, t *core.Title, req core.S
 				admitted = rel.Info.Title
 			}
 		}
-		return req, true, admitted
+		return req, proofSeason, admitted
 	}
-	return req, releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle), ""
+	if releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle) {
+		return req, proofTitle, ""
+	}
+	return req, proofNone, ""
 }
 
 func appendSeasonStem(series []string, label string) []string {

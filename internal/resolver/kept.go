@@ -173,6 +173,23 @@ func (s *Service) boundContent(t *core.Title) string {
 	return s.keptContent(t.Key)
 }
 
+// pinnedTo reports whether the owner pinned rel for t, also as another source lists it.
+func (s *Service) pinnedTo(t *core.Title, rel core.Release) bool {
+	pin, ok := s.PinFor(t.Key)
+	return ok && (sameConsoleSource(pin.Release, rel) || isContent(rel, pin.Release.TorrentInfoHash()) || isContent(rel, pin.Release.ContentID))
+}
+
+// keptWith reports whether t is kept with rel now.
+func (s *Service) keptWith(t *core.Title, rel core.Release) bool {
+	return s.keptContent != nil && isContent(rel, s.keptContent(t.Key))
+}
+
+// isContent reports whether rel is the torrent with this info hash, or the NZB with
+// this key.
+func isContent(rel core.Release, content string) bool {
+	return content != "" && (strings.EqualFold(rel.TorrentInfoHash(), content) || rel.ContentID == content || string(vault.KeyOf(rel)) == content)
+}
+
 func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, k keptRequest, held keep.Held, trace *Trace) (*core.Resolution, keptFall) {
 	if _, pinned := s.PinFor(req.Title.Key); pinned {
 		return nil, keptPinned
