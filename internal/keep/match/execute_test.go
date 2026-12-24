@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -154,7 +155,7 @@ func TestExecuteReceipt(t *testing.T) {
 			}
 			switch tc.name {
 			case "refused", "failed":
-				if !got.WaitUntil.Equal(executionTime) || got.Attempts[0].Outcome != tc.name {
+				if !got.WaitUntil.Equal(executionTime) || got.Attempts[len(got.Attempts)-1].Outcome != tc.name {
 					t.Fatal(got)
 				}
 				got = leaseJob(t, s, got)
@@ -223,7 +224,7 @@ func TestExecuteChoice(t *testing.T) {
 				}
 				if name == "pick" {
 					j.Reason = keep.ReasonPicked
-					j.ResumeRelease = Resume{Version: 1, Source: "idx", Release: rows[0].ID}.encode()
+					j.ResumeRelease = pickOf(rows[0]).encode()
 				}
 				if name != "third" {
 					want, verdict = 0, runner.Exhausted
@@ -231,7 +232,7 @@ func TestExecuteChoice(t *testing.T) {
 			case "pending":
 				verdict = runner.Downloading
 			case "pending inventory":
-				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{Pending: true}}}
+				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{State: debrid.ObservedTransfer}}}
 				want, verdict = 0, runner.Downloading
 			case "partial":
 				a.Err = debrid.ErrListIncomplete
@@ -368,16 +369,21 @@ func TestExecuteInterruption(t *testing.T) {
 			must(s.Store.RequeueExpired(ctx))
 			read := keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemUsable, ItemID: "item"}
 			if cut == "before request" {
-				read.Item, read.ItemID = keep.ItemAbsent, ""
+				// A clean miss with the provider's authority, after the send window.
+				read.Item, read.ItemID, read.Proven = keep.ItemAbsent, "", true
 			}
 			in := keep.Settlement{DispatchID: rows[0].ID, Reading: read}
+			if read.ItemID != "" {
+				in.Claim = keep.Claim{State: keep.ClaimAcked, Origin: keep.ClaimOriginCreated, Proof: keep.ClaimProofStrong, KeepLane: true, ClaimID: rows[0].ClaimID, InstallID: rows[0].InstallID, ItemID: read.ItemID}
+			}
 			out := must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "next"}, in, runner.Continuation(runner.Result{})))
 			j = must(s.Store.Job(ctx, j.ID))
 			j.Status, j.OwnerNode, j.LeaseUntil, j.WaitUntil = keep.JobRunning, "next", now.Add(time.Hour), time.Time{}
 			j = must(s.Store.UpdateJob(ctx, j))
 			if cut == "before request" {
+				// Nothing showed the add on the account: the same release again.
 				settle(t, s, j, s.NewPass().Run(ctx, j))
-				if len(sent) != 1 || sent[0] != "r001" {
+				if len(sent) != 1 || sent[0] != "r000" {
 					t.Fatal(sent)
 				}
 				return
@@ -393,7 +399,7 @@ func TestExecuteInterruption(t *testing.T) {
 				return debrid.KeepClaim{ClaimID: id, InstallID: install, ItemID: "item", State: "acked", Lane: "keep-add", Origin: "created", Proof: "strong"}, true, nil
 			}
 			a := inventories(ctx)[0]
-			a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item"}}}
+			a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item", State: debrid.ObservedFinished}}}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			r = s.NewPass().Run(ctx, j)
 			if r.Settle == nil || r.Settle.Reading.State != keep.ReadAdoption {
@@ -437,7 +443,7 @@ func TestExecuteSiblings(t *testing.T) {
 			a.Refresh = func(ctx context.Context) debrid.KeepInventory { return s.Inventories(ctx)[0] }
 			s.Inventories = func(context.Context) []debrid.KeepInventory {
 				if sent != 0 && mode != "open" {
-					a.Items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}
+					a.Items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedFinished}}}
 				}
 				return []debrid.KeepInventory{a}
 			}
@@ -542,15 +548,18 @@ func TestExecuteAdoption(t *testing.T) {
 				}
 				return debrid.KeepClaim{}, false, nil
 			}
-			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+			items := []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+			a.Files = func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
+				if !slices.ContainsFunc(items, func(it debrid.KeepItem) bool { return it.ID == id }) {
+					return nil, debrid.ErrListIncomplete // not on the account, or not finished
+				}
 				return []debrid.KeepFile{file(member)}, nil
 			}
-			items := []debrid.KeepItem{{ID: "item"}}
 			switch name {
 			case "pending":
 				items = nil
 			case "duplicate":
-				items = append([]debrid.KeepItem{{ID: "other"}}, items...)
+				items = append([]debrid.KeepItem{{ID: "other", State: debrid.ObservedFinished}}, items...)
 			case "substitute":
 				items[0].ID = "other"
 			case "credentials":
@@ -576,6 +585,17 @@ func TestExecuteAdoption(t *testing.T) {
 				if !errors.Is(err, keep.ErrStale) || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 1 ||
 					must(s.Store.Bindings(ctx, j.KeepID))[0].HoldID != 0 {
 					t.Fatalf("stale settlement changed the dispatch or bound the item: %v", err)
+				}
+				return
+			}
+			if name == "substitute" {
+				// Another finished item of the content is a match; the add
+				// stays open for reconciliation.
+				j = finish(t, s, j, r)
+				b := must(s.Store.Bindings(ctx, j.KeepID))[0]
+				route := must(s.Store.AllRoutes(ctx, b.HoldID))[0]
+				if r.Settle != nil || route.ItemID != "other" || route.Origin != keep.OriginMatched || len(must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))) != 1 {
+					t.Fatal(r, route)
 				}
 				return
 			}
@@ -620,7 +640,7 @@ func TestExecuteAdoptionRestoresPersistedPrivacy(t *testing.T) {
 	core.ForgetPrivateHashes()
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
 	a := s.Inventories(ctx)[0]
-	a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item"}}}
+	a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item", State: debrid.ObservedFinished}}}
 	s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 	r := s.NewPass().Run(ctx, j)
 	if r.Settle == nil || r.Settle.Publication == nil {
@@ -671,7 +691,7 @@ func TestExecuteFreshChoice(t *testing.T) {
 	}
 	step := s.NewPass()
 	for range 2 {
-		if r := step.Run(ctx, j); r.Verdict != runner.AwaitingAdd {
+		if r := step.Run(ctx, j); r.Verdict != runner.AddsOff {
 			t.Fatal(r)
 		}
 	}
@@ -718,7 +738,7 @@ func TestExecuteAdmission(t *testing.T) {
 				a.Files = nil
 			case "read only":
 				s.Add = nil
-				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item"}}}
+				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item", State: debrid.ObservedFinished}}}
 				s.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return true, nil }
 			case "expiry unsent", "expiry rejected", "expiry failed":
 				var cancel context.CancelFunc
@@ -737,11 +757,11 @@ func TestExecuteAdmission(t *testing.T) {
 				next := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, executionTime))
 				next.OwnerNode = j.OwnerNode
 				got := must(s.Store.UpdateJob(ctx, next))
-				if calls != 1 || got.Adds != 0 || !terminal(got)["r000"] || got.WaitUntil.After(executionTime) {
-					t.Fatalf("calls %d, adds %d, spent %v, wait %v", calls, got.Adds, terminal(got), got.WaitUntil)
+				if calls != 1 || got.Adds != 0 || !keep.Spent(got.Attempts, "r000", rankedHash(0)) || got.WaitUntil.After(executionTime) {
+					t.Fatalf("calls %d, adds %d, attempts %v, wait %v", calls, got.Adds, got.Attempts, got.WaitUntil)
 				}
 			case "no hash":
-				if r.Verdict != runner.AwaitingAdd || calls != 0 {
+				if r.Verdict != runner.NoRelease || calls != 0 {
 					t.Fatal(r, calls)
 				}
 			case "expiry unsent", "expiry rejected", "expiry failed":
@@ -769,7 +789,7 @@ func TestExecuteRefresh(t *testing.T) {
 		var out []debrid.KeepInventory
 		for i, id := range []string{"one", "alias", "other"} {
 			listed[i]++
-			a := debrid.KeepInventory{ProviderID: id, Kind: "realdebrid", CredentialFP: id, Fingerprint: "shared", Items: map[string][]debrid.KeepItem{rankedHash(0): {{ID: "existing"}}}}
+			a := debrid.KeepInventory{ProviderID: id, Kind: "realdebrid", CredentialFP: id, Fingerprint: "shared", Items: map[string][]debrid.KeepItem{rankedHash(0): {{ID: "existing", State: debrid.ObservedFinished}}}}
 			if i == 2 {
 				a.Fingerprint = "other"
 			}
@@ -837,7 +857,7 @@ func TestExecuteResume(t *testing.T) {
 				s.InstallID = "other"
 			}
 			a := s.Inventories(ctx)[0]
-			a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item", Pending: true}}}
+			a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item", State: debrid.ObservedTransfer}}}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			called := false
 			s.ResumeSelection = func(ctx context.Context, id string, q debrid.KeepResume) error {
@@ -874,7 +894,7 @@ func TestExecuteResume(t *testing.T) {
 }
 
 func TestResumeWait(t *testing.T) {
-	for _, name := range []string{"unsupported", "off", "malformed", "cooldown", "transport", "sent", "refused after send"} {
+	for _, name := range []string{"unsupported", "off", "malformed", "cooldown", "transport", "sent", "refused after send", "permission", "auth on read"} {
 		t.Run(name, func(t *testing.T) {
 			s, j := execution(t)
 			p := s.newPass()
@@ -893,7 +913,7 @@ func TestResumeWait(t *testing.T) {
 			}
 			until := executionTime.Add(time.Hour)
 			p.ResumeSelection = func(_ context.Context, _ string, q debrid.KeepResume) error {
-				*q.Sent = name == "sent" || name == "refused after send"
+				*q.Sent = name == "sent" || name == "refused after send" || name == "permission"
 				switch name {
 				case "off":
 					return debrid.ErrKeepAddsOff
@@ -905,12 +925,15 @@ func TestResumeWait(t *testing.T) {
 					return nil
 				case "refused after send":
 					return debrid.ErrBlockedFile
+				case "permission", "auth on read":
+					return debrid.ErrAuth
 				}
 				t.Fatal("unexpected selection")
 				return nil
 			}
-			r := p.resume(t.Context(), j, d)
-			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send") {
+			p.Download = func() bool { return true }
+			r := p.resume(t.Context(), j, d, "HD")
+			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send" || name == "permission") {
 				t.Errorf("inventory reset: %v %v", p.loaded, p.reload)
 			}
 			switch name {
@@ -922,7 +945,11 @@ func TestResumeWait(t *testing.T) {
 				if !runner.IsPermanent(r.Err) {
 					t.Fatal(r)
 				}
-			case "transport", "cooldown":
+			case "permission":
+				if r.SelectionStop != "permission denied" || r.Verdict != runner.Unverified {
+					t.Fatal(r)
+				}
+			case "transport", "cooldown", "auth on read":
 				if r.Verdict != runner.Retry || r.Err == nil || name == "cooldown" && !core.SourceRetryAt(r.Err).Equal(until) {
 					t.Fatal(r)
 				}
@@ -949,7 +976,7 @@ func TestResumeTransportReportedOnEntry(t *testing.T) {
 	j.WaitingSince = executionTime
 	for _, outcome := range []keep.JobOutcome{keep.JobDownloading, keep.JobWaiting} {
 		j.Outcome = outcome
-		if r := p.resume(t.Context(), j, d); r.Verdict != runner.Retry || !errors.Is(r.Err, debrid.ErrTransport) {
+		if r := p.resume(t.Context(), j, d, "HD"); r.Verdict != runner.Retry || !errors.Is(r.Err, debrid.ErrTransport) {
 			t.Fatal(r)
 		}
 		if bytes.Count(log.Bytes(), []byte("provider transport failure")) != 1 || bytes.Contains(log.Bytes(), []byte("private detail")) {

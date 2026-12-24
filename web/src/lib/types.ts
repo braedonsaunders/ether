@@ -39,6 +39,8 @@ export interface Indexer {
   dailyLimit: number;
   unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
+  /** Keep's NZB downloads per day where unlimitedDailyLimit is set and no download limit is known; 0 or omitted = 100. */
+  keepDailyGrabs?: number;
   /** Per-request HTTP timeout in seconds; 0 or omitted uses the automatic default (30s, or 60s for Prowlarr). */
   timeoutSeconds?: number;
   prowlarrImport?: ProwlarrImportProvenance;
@@ -467,6 +469,7 @@ export interface ConfigResponse {
 
 export interface EtherConfig {
   mediux?: { disabled: boolean };
+  keep?: { enabled: boolean };
   prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,

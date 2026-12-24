@@ -263,7 +263,7 @@ func TestReconcileAdoptionClearsRetry(t *testing.T) {
 			retry := testEpoch.Add(time.Hour)
 			_ = must(db.ExecContext(ctx, `UPDATE keep_jobs SET retry_at=?,due_at=? WHERE id=?`, ms(retry), ms(retry), j.ID))
 			clock.db = testEpoch.Add(2 * time.Minute)
-			out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), SentBy: sentBy(testEpoch)}, conts[name]))
+			out := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemUsable, "T1"), Claim: ownClaim(d, "T1"), SentBy: sentBy(testEpoch)}, conts[name]))
 			var storedRetry int64
 			var storedDue sql.NullInt64
 			check(t, db.QueryRowContext(ctx, `SELECT retry_at,due_at FROM keep_jobs WHERE id=?`, j.ID).Scan(&storedRetry, &storedDue))
@@ -552,8 +552,14 @@ func TestSelectionHandoff(t *testing.T) {
 			in := Settlement{DispatchID: d.ID, CanResume: name != "blocked" && name != "enabled", Reading: complete(clock.db, ItemSelect, "T1"), Claim: Claim{ClaimID: d.ClaimID, InstallID: d.InstallID, KeepLane: true, State: ClaimAcked, Origin: ClaimOriginCreated, Proof: ClaimProofStrong, ItemID: "T1"}}
 			first := must(s.SettleDispatch(ctx, leader, in, park))
 			j = must(s.Job(ctx, j.ID))
-			if name == "blocked" || name == "spent" || name == "enabled" {
-				if j.Park != ParkEvidence || first.SelectionStopped == "" {
+			if name == "spent" {
+				if first.Decision.Action != DispatchClose || j.Adds != 1 || j.SelectionStop != "" || j.WaitUntil.After(clock.db) || !Spent(j.Attempts, d.ReleaseID, d.ContentKey) {
+					t.Fatalf("no selection left, but the add did not end: %+v %+v", j, first)
+				}
+				return
+			}
+			if name == "blocked" || name == "enabled" {
+				if j.Park != ParkEvidence || first.SelectionStopped == "" || j.SelectionStop != first.SelectionStopped || StateOf(Input{Job: j.Outcome}).String() != "needs-you/select-files" {
 					t.Fatalf("missing passive wait or reason: %+v %+v", j, first)
 				}
 			} else {
@@ -587,7 +593,7 @@ func TestSelectionHandoff(t *testing.T) {
 			}))
 			got := must(s.Job(ctx, j.ID))
 			if name == "ready" || name == "closed" || name == "enabled" {
-				if got.Park != "" || got.WaitUntil.After(clock.db) {
+				if got.SelectionStop != "" || got.Park != "" || got.WaitUntil.After(clock.db) {
 					t.Fatalf("new evidence did not wake job: %+v", got)
 				}
 			} else if got.Revision != j.Revision || got.WaitUntil != j.WaitUntil || got.Park != j.Park || !got.RetryAt.Equal(j.RetryAt) || second.SelectionStopped != "" {
@@ -595,4 +601,12 @@ func TestSelectionHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccountFlagMigration(t *testing.T) {
+	checkIndexAfterListening(t, 14, "keep_jobs_flag")
+}
+
+func TestAccountWaitIndex(t *testing.T) {
+	checkIndexAfterListening(t, 17, "keep_jobs_wait_account")
 }

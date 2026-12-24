@@ -1,6 +1,7 @@
 package newznab
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 )
 
 func init() {
+	store.Register("newznab", 18, `ALTER TABLE newznab_budget ADD COLUMN keep_grabs INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("newznab", 17, `ALTER TABLE newznab_budget ADD COLUMN keep_hits INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE newznab_budget_leases ADD COLUMN keep_hit INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("newznab", 13, `ALTER TABLE newznab_budget ADD COLUMN pending_feed_hits INTEGER NOT NULL DEFAULT 0;`)
@@ -136,7 +138,7 @@ func (c *Client) today() string {
 
 type memBudget struct {
 	day                                                         string
-	hits, grabs, feedHits, keepHits                             int
+	hits, grabs, feedHits, keepHits, keepGrabs                  int
 	pendingHits, pendingGrabs, pendingFeedHits, pendingKeepHits int
 }
 
@@ -220,7 +222,7 @@ func readBudgetSnapshotForDay(ctx context.Context, db budgetQueryer, ep quotaEnd
 			WHERE p.expires_at>?
 		)
 		SELECT COALESCE(b.hits-b.pending_hits, 0), COALESCE(b.grabs-b.pending_grabs, 0),
-		       COALESCE(b.feed_hits-b.pending_feed_hits, 0), p.hits, p.grabs, p.feed_hits, COALESCE(b.keep_hits,0),p.keep_hits,
+		       COALESCE(b.feed_hits-b.pending_feed_hits, 0), p.hits, p.grabs, p.feed_hits, COALESCE(b.keep_hits,0),p.keep_hits, COALESCE(b.keep_grabs,0),
 		       COALESCE(b.hits-b.pending_hits, 0)+COALESCE(a.used-a.local_used, 0),
 		       COALESCE(b.grabs-b.pending_grabs, 0)+COALESCE(g.used-g.local_used, 0),
 		       COALESCE(l.api_max, 0), COALESCE(l.grab_max, 0)
@@ -229,7 +231,7 @@ func readBudgetSnapshotForDay(ctx context.Context, db budgetQueryer, ep quotaEnd
 		LEFT JOIN newznab_quota_usage a ON a.indexer_id=q.id AND a.endpoint=q.endpoint AND a.day=q.day AND a.kind='hit'
 		LEFT JOIN newznab_quota_usage g ON g.indexer_id=q.id AND g.endpoint=q.endpoint AND g.day=q.day AND g.kind='grab'
 		LEFT JOIN newznab_api_limits l ON l.indexer_id=q.id AND l.endpoint=q.endpoint`, ep.id, ep.fingerprint, day, now.UnixNano()).
-		Scan(&snap.local.hits, &snap.local.grabs, &snap.local.feedHits, &snap.local.pendingHits, &snap.local.pendingGrabs, &snap.local.pendingFeedHits, &snap.local.keepHits, &snap.local.pendingKeepHits,
+		Scan(&snap.local.hits, &snap.local.grabs, &snap.local.feedHits, &snap.local.pendingHits, &snap.local.pendingGrabs, &snap.local.pendingFeedHits, &snap.local.keepHits, &snap.local.pendingKeepHits, &snap.local.keepGrabs,
 			&snap.serviceHits, &snap.serviceGrabs, &snap.apiMax, &snap.grabMax)
 	return snap, err
 }
@@ -306,10 +308,10 @@ func (c *Client) budgetLimits(ctx context.Context, kind string) (limit, totalLim
 	if err := c.speculativeRoom(ctx, kind); err != nil {
 		return 0, 0, background, err
 	}
-	if background && !cfg.UnlimitedDailyLimit {
+	if background && (!cfg.UnlimitedDailyLimit || keepGrabFor(ctx, kind) != nil) {
 		// Leave room for foreground work in the owner's combined cap.
 		// A service's search limit cannot ration its download allowance.
-		if totalLimit == 0 && c.reportedLimit(kind) == 0 {
+		if !cfg.UnlimitedDailyLimit && totalLimit == 0 && c.reportedLimit(kind) == 0 {
 			totalLimit = config.AssumedDailyLimit
 		}
 		pct := 100 - max(20, core.ForegroundReserve(ctx))
@@ -369,12 +371,21 @@ func (c *Client) backgroundBudgetRefusal(ctx context.Context, kind string) error
 // keepShareRefusal marks a budget refusal of a Keep request that playback
 // would not meet (only Keep's half, or the background allowance it is
 // counted in, is spent) as a spent Keep share, free again on the next
-// budget day. Other refusals are returned unchanged.
+// budget day. Other refusals are returned unchanged, but every one of an NZB
+// download says when Keep may try again.
 func (c *Client) keepShareRefusal(ctx context.Context, kind string, snap budgetSnapshot, err error) error {
 	if !keepFlight(ctx) {
 		return err
 	}
 	cfg := c.Config()
+	if keepGrabFor(ctx, kind) != nil {
+		// Keep waits for the next day whatever is spent, unless its half is
+		// nothing on any day.
+		if _, half, limited := keepHalf(cfg, snap, kind); limited && half == 0 {
+			return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: err}
+		}
+		return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: nextBudgetDay(c.now()), Err: err}
+	}
 	limit, total := 0, cfg.DailyLimit
 	if kind == "grab" {
 		limit = cfg.DailyGrabs
@@ -389,6 +400,42 @@ func (c *Client) keepShareRefusal(ctx context.Context, kind string, snap budgetS
 		return err
 	}
 	return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: nextBudgetDay(c.now()), Err: err}
+}
+
+// keepHalf is Keep's share of a day at an indexer, searches or NZB downloads: half
+// of what the owner and the service allow, whichever is less, or of the
+// assumed limit when neither says. used is what Keep spent of it. Playback
+// never looks at it. A download also counts in the combined limit, so that
+// one bounds it too. The unlimited setting lifts the combined and the assumed
+// limit; a download limit that is known still halves. Without a known one Keep
+// may download the indexer's KeepDailyGrabs, whole: a service with no limit in
+// writing often has one for fair use.
+//
+// Keep stays inside the part of the day open to background work as well. With
+// a small limit that can close the day before its half is used: at a limit of
+// 2, after one download by playback. That is intended, playback comes first.
+func keepHalf(cfg config.Indexer, b budgetSnapshot, kind string) (used, half int, limited bool) {
+	daily := 0
+	used = b.local.keepHits
+	if !cfg.UnlimitedDailyLimit {
+		daily = lowerLimit(cfg.DailyLimit, b.apiMax)
+	}
+	if kind == "grab" {
+		used, daily = b.local.keepGrabs, lowerLimit(cfg.DailyGrabs, b.grabMax)
+		if !cfg.UnlimitedDailyLimit {
+			daily = lowerLimit(daily, cfg.DailyLimit)
+		}
+	}
+	if daily == 0 {
+		switch {
+		case cfg.UnlimitedDailyLimit && kind == "grab":
+			return used, cmp.Or(cfg.KeepDailyGrabs, config.DefaultKeepDailyGrabs), true
+		case cfg.UnlimitedDailyLimit:
+			return used, 0, false
+		}
+		daily = config.AssumedDailyLimit
+	}
+	return used, daily / 2, true
 }
 
 // PendingHit lets a backend with its own site delay release a provisional
@@ -455,6 +502,7 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 	if core.WarmingUsesKnownSources(caller) && !backgroundCategoryHit && !nextEpisodeGrab {
 		return nil, core.ErrForegroundOnly
 	}
+	keepGrab := keepGrabFor(ctx, kind)
 	manual := core.IndexerPurpose(ctx) == core.IndexerPurposeTest
 	if !manual {
 		if until, err := c.rateLimitUntil(ctx); err != nil {
@@ -512,20 +560,16 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 	var refusedUsed int
 	check := func(snap budgetSnapshot) error {
 		refused := func(b budgetSnapshot) (budgetCeiling, int, bool) {
-			if keepFlight(ctx) && kind == "hit" && !cfg.UnlimitedDailyLimit {
-				daily := lowerLimit(cfg.DailyLimit, b.apiMax)
-				if daily == 0 {
-					daily = config.AssumedDailyLimit
-				}
-				if b.local.keepHits >= daily/2 {
-					return budgetCeiling{metric: "hits", limit: daily / 2}, b.local.keepHits, true
+			if keepGrab != nil || kind == "hit" && keepFlight(ctx) {
+				if used, half, limited := keepHalf(cfg, b, kind); limited && used >= half {
+					return budgetCeiling{metric: ceilings[0].metric, limit: half}, used, true
 				}
 			}
 			if bound, exhausted := ceilings.exhausted(b.local); exhausted {
 				return bound, bound.used(b.local), true
 			}
 			used, cap := b.serviceBudget(kind)
-			if !manual && !cfg.UnlimitedDailyLimit && cap > 0 {
+			if !manual && (!cfg.UnlimitedDailyLimit || keepGrab != nil) && cap > 0 {
 				if background {
 					cap = backgroundCap(cap, pct, kind == "hit")
 				}
@@ -568,7 +612,8 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 				finish, err = c.cacheWriter.budget.reserve(claimCtx, c.db, ep, day, kind, feed, at, check)
 			}
 		}
-		if timeout <= 0 || !errors.Is(err, errBudgetLeaseHeld) {
+		// A Keep download does not wait for a lease: it holds a host slot.
+		if timeout <= 0 || keepGrab != nil || !errors.Is(err, errBudgetLeaseHeld) {
 			break
 		}
 		// Keep the original availability receipt while waiting. The holder

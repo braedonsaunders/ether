@@ -59,6 +59,7 @@ type sourcesFile struct {
 		DailyLimit          int              `json:"dailyLimit"`
 		UnlimitedDailyLimit bool             `json:"unlimitedDailyLimit,omitempty"`
 		DailyGrabs          int              `json:"dailyGrabs"`
+		KeepDailyGrabs      int              `json:"keepDailyGrabs"`
 		Priority            int              `json:"priority"`
 		Enabled             *bool            `json:"enabled"`
 		MovieCategories     []int            `json:"movieCategories"`
@@ -198,6 +199,9 @@ func readSourcesFile(path string) (Config, error) {
 		if p.DailyGrabs < 0 {
 			return Config{}, fmt.Errorf("indexers[%d].dailyGrabs: must be >= 0", i)
 		}
+		if p.KeepDailyGrabs < 0 {
+			return Config{}, fmt.Errorf("indexers[%d].keepDailyGrabs: must be >= 0", i)
+		}
 		if problem := IndexerTimeoutProblem(p.TimeoutSeconds); problem != "" {
 			return Config{}, fmt.Errorf("indexers[%d].timeoutSeconds: %s", i, problem)
 		}
@@ -208,7 +212,7 @@ func readSourcesFile(path string) (Config, error) {
 		cfg.Indexers = append(cfg.Indexers, Indexer{
 			ID: p.ID, Name: p.Name, URL: p.URL, APIKey: key, Kind: p.Kind, Protocol: p.Protocol,
 			Priority: p.Priority, Enabled: sourceEnabled(p.Enabled), MovieCategories: p.MovieCategories,
-			TVCategories: p.TVCategories, KindCategories: p.KindCategories, DailyLimit: p.DailyLimit, UnlimitedDailyLimit: p.UnlimitedDailyLimit, DailyGrabs: p.DailyGrabs, Language: p.Language,
+			TVCategories: p.TVCategories, KindCategories: p.KindCategories, DailyLimit: p.DailyLimit, UnlimitedDailyLimit: p.UnlimitedDailyLimit, DailyGrabs: p.DailyGrabs, KeepDailyGrabs: p.KeepDailyGrabs, Language: p.Language,
 			TimeoutSeconds: p.TimeoutSeconds,
 		})
 	}

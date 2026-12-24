@@ -44,6 +44,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/mediaservers"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -148,6 +149,8 @@ type IndexerTestReport struct {
 }
 
 type Deps struct {
+	// Kept serves /api/kept; nil answers 503.
+	Kept          *keep.Service
 	ConsoleStream *StreamHub
 	SignInPlugins func(context.Context) ([]SignInChoice, error)
 	SQLiteHealth  func() *store.SQLiteHealth
@@ -664,6 +667,20 @@ func (h *Handler) routes() *route.Mux {
 		method, path, _ := strings.Cut(pattern, " ")
 		ownerRoutes = append(ownerRoutes, route.Route{Method: method, Pattern: path})
 	}
+	api("GET /api/kept", h.handleKept)
+	api("GET /api/kept/{key}", h.handleKept)
+	api("PUT /api/kept/{key}", h.handleKept)
+	api("DELETE /api/kept/{key}", h.handleKept)
+	api("POST /api/kept/{key}/retry", h.handleKept)
+	api("POST /api/kept/{key}/search", h.handleKept)
+	api("GET /api/kept/{key}/preview", h.handleKept)
+	api("GET /api/kept/{key}/candidates", h.handleKept)
+	api("POST /api/kept/{key}/candidates", h.handleKept)
+	api("GET /api/kept/{key}/season-candidates", h.handleKept)
+	api("POST /api/kept/{key}/season-candidates", h.handleKept)
+	api("POST /api/kept/{key}/pick", h.handleKept)
+	api("DELETE /api/kept/{key}/pick", h.handleKept)
+	api("POST /api/kept/confirm-loss", h.handleKept)
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
 	mux.HandleFunc("GET /api/health", h.handleHealth)

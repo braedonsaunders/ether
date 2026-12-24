@@ -179,9 +179,10 @@ func TestDelays(t *testing.T) {
 		{Result{Verdict: Unreleased}, 7 * 24 * time.Hour},
 		{Result{Verdict: Unreleased, ReleaseDate: now.Add(7 * 24 * time.Hour)}, 24 * time.Hour},
 		{Result{Err: &core.SourceCooldownError{Until: now.Add(4 * time.Hour)}}, 4 * time.Hour},
+		{Result{Verdict: AccountUnreadable, Err: &core.SourceCooldownError{Until: now.Add(4 * time.Hour)}}, 4 * time.Hour},
 	} {
 		got := resolve(keep.Job{}, event{now: now, result: tc.r})
-		if got.WaitUntil.Sub(now) != tc.want {
+		if got.WaitUntil.Sub(now) != tc.want || (got.Reason == keep.ReasonAccountUnreadable) != (tc.r.Verdict == AccountUnreadable) {
 			t.Fatal(got)
 		}
 	}
@@ -225,8 +226,9 @@ func TestResumeAfterRematch(t *testing.T) {
 }
 
 func TestResumePickedProgress(t *testing.T) {
-	j := keep.Job{Reason: keep.ReasonPicked, ResumeRelease: `{"v":1,"source":"a","release":"pick"}`}
-	for _, resume := range []string{`{"v":1,"source":"a","release":"pick","next":16,"prefix":"x"}`, `{"v":1,"source":"b","release":"pick"}`, `{"v":1,"source":"a","release":"other"}`} {
+	j := keep.Job{Reason: keep.ReasonPicked, ResumeRelease: `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab"}`}
+	for _, resume := range []string{`{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab","next":16,"prefix":"x"}`, `{"v":1,"source":"b","release":"pick","content":"abababababababababababababababababababab"}`, `{"v":1,"source":"a","release":"other","content":"abababababababababababababababababababab"}`,
+		`{"v":1,"source":"a","release":"pick","content":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}`, `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab","target":"{\"season\":2}"}`} {
 		got := resolve(j, event{result: Result{Verdict: Retry, ResumeRelease: resume}})
 		want := j.ResumeRelease
 		if strings.Contains(resume, "next") {
@@ -234,6 +236,48 @@ func TestResumePickedProgress(t *testing.T) {
 		}
 		if got.ResumeRelease != want || got.Reason != keep.ReasonPicked {
 			t.Errorf("got %s, want %s", got.ResumeRelease, want)
+		}
+	}
+}
+
+// A pick that is refused, spent or gone fails and keeps its reason; it
+// never parks to try again. Any other wait keeps the pick; an automatic
+// job is unchanged.
+func TestPickedFailure(t *testing.T) {
+	pick := `{"v":1,"source":"a","release":"pick","content":"abababababababababababababababababababab"}`
+	for _, tc := range []struct {
+		verdict Verdict
+		picked  bool
+		want    string
+		spent   string // the picked release's last attempt note before the event
+	}{
+		{Retry, true, "failed exhausted picked", "not-arrived"}, // a definite miss settled by reconciliation
+		{Retry, true, "failed exhausted picked", "refused"},     // a charged refusal
+		{Downloading, true, "failed exhausted picked", "failed"},
+		{Matched, true, "done", "refused"},
+		{Retry, true, "waiting waiting picked", "account-full"},
+		{Retry, false, "waiting waiting", "refused"},
+		{Refused, true, "failed exhausted picked", ""},
+		{Exhausted, true, "failed exhausted picked", ""},
+		{NoRelease, true, "failed exhausted picked", ""},
+		{AddsOff, true, "waiting adds-off picked", ""},
+		{Downloading, true, "waiting downloading picked", ""},
+		{NoRelease, false, "waiting no-release", ""},
+		{Refused, false, "waiting waiting", ""},
+	} {
+		j := keep.Job{Status: keep.JobRunning, ResumeRelease: pick}
+		if tc.spent != "" {
+			j.Attempts = []keep.Attempt{{ReleaseID: "pick", Outcome: tc.spent}}
+		}
+		if tc.picked {
+			j.Reason = keep.ReasonPicked
+		}
+		got := resolve(j, event{now: time.Unix(1000, 0), result: Result{Verdict: tc.verdict, ResumeRelease: pick}})
+		if s := strings.TrimSpace(fmt.Sprint(got.Status, " ", got.Outcome, " ", got.Reason)); s != tc.want {
+			t.Errorf("%v picked %v: %s, want %s", tc.verdict, tc.picked, s, tc.want)
+		}
+		if got.Status == keep.JobFailed && (!got.WaitUntil.IsZero() || !got.RetryAt.IsZero() || got.Park != "") {
+			t.Errorf("%v: a failed pick waits: %+v", tc.verdict, got)
 		}
 	}
 }
@@ -282,6 +326,31 @@ func TestKeepObservationLimit(t *testing.T) {
 				t.Fatal(len(j.Attempts), j.Tried)
 			}
 		})
+	}
+}
+
+// Refusals have a bound of their own: search notes never keep one out, and
+// a refusal past the bound, which cannot spend its release, makes the title
+// wait a day instead of asking again at once.
+func TestRefusalLimit(t *testing.T) {
+	now := time.Unix(1_900_000_000, 0)
+	var j keep.Job
+	for i := range 300 {
+		j = resolve(j, event{now: now, result: Result{Verdict: Retry, Attempts: []keep.Attempt{{ReleaseID: fmt.Sprint("note", i), Outcome: "not-held"}}}})
+	}
+	for i := range 300 {
+		a := keep.Attempt{ReleaseID: fmt.Sprint("r", i), Outcome: "refused", Content: fmt.Sprintf("%040x", i)}
+		j = resolve(j, event{now: now, result: Result{Verdict: Refused, Attempts: []keep.Attempt{a}, Found: a.ReleaseID, FoundContent: a.Content}})
+		recorded := i < 256
+		if spent := keep.Spent(j.Attempts, a.ReleaseID, a.Content); spent != recorded {
+			t.Fatalf("refusal %d: spent %v", i, spent)
+		}
+		if want := now.Add(24 * time.Hour); recorded != j.WaitUntil.Equal(now) || !recorded && !j.WaitUntil.Equal(want) {
+			t.Fatalf("refusal %d: waits until %v", i, j.WaitUntil)
+		}
+	}
+	if len(j.Attempts) != 512 {
+		t.Fatalf("%d attempts", len(j.Attempts))
 	}
 }
 
