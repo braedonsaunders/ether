@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/text/unicode/norm"
@@ -60,6 +61,7 @@ type Options struct {
 // Service is the local-files store. db must already be migrated.
 type Service struct {
 	onlineRoots            *clusterbus.Snapshot[bool]
+	folderAdded            atomic.Bool // see hasOnlineReleaseRoots
 	nodeID                 string
 	onAvailabilityChanged  func(core.LibraryID)
 	db                     *sql.DB
@@ -332,6 +334,8 @@ func (s *Service) AddFolderSources(ctx context.Context, tx *sql.Tx, libraryID co
 	if err != nil {
 		return nil, nil, err
 	}
+	s.folderAdded.Store(true)
+	s.onlineRoots.Invalidate()
 	ids := make([]int64, 0, len(paths))
 	if len(sources)+len(paths) > 32 {
 		return nil, nil, ErrInvalid

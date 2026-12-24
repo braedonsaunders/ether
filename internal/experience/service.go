@@ -710,6 +710,9 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 	if q.StartAt != 0 && q.AdjacentTo != 0 {
 		return core.Page{}, errors.New("experience: incompatible item anchors")
 	}
+	// Judged on the request alone: a library's own scope (an anime genre
+	// rule) must not narrow its plain recursive listings.
+	facetListing := facetListingRequest(q)
 	if indexedStudioReleaseQuery(q) {
 		ctx = core.WithNoContainerExpand(core.WithPublishedAvailability(s.NoProviderWait(ctx)))
 		q.SuppressExpand = true
@@ -852,10 +855,17 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 				!q.CountOnly && !q.SeekOnly && !q.SuppressExpand && (q.Favorite == nil || !*q.Favorite) {
 				s.queueOwnerLibraryOpen(ctx, v, lib)
 			}
+			pq := s.sanitizePluginLibraryQuery(ctx, lib, q)
 			if q.MediaBrowserTypes && (lib.Source == core.LibraryCollection || indexedStudioReleaseQuery(q)) {
-				return s.pluginLibraryItems(ctx, v, lib, s.rootPluginLibraryQuery(ctx, lib, q))
+				pq = s.rootPluginLibraryQuery(ctx, lib, q)
 			}
-			return s.pluginLibraryItems(ctx, v, lib, s.sanitizePluginLibraryQuery(ctx, lib, q))
+			// A studio or genre page asks every library for its facet. A
+			// plugin that cannot apply it answers empty, not its whole
+			// catalogue: every music artist was listed under Netflix.
+			if facetListing && pq.PluginTitleFilter == nil && facetFilterDropped(q.Filter, pq.Filter) {
+				return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
+			}
+			return s.pluginLibraryItems(ctx, v, lib, pq)
 		}
 		if lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {
 			return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
@@ -912,6 +922,9 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			return core.Page{}, core.ErrNotFound
 		}
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
+	}
+	if typ, ok := facetListingTypes(library.Type, facetListing); ok {
+		q.Types = typ
 	}
 	// The viewer may have a plugin that serves this kind, but the
 	// catalogue libraries cannot match a plugin-only IncludeItemTypes.
@@ -3170,20 +3183,12 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 	if indexed {
 		return s.searchStoredPage(ctx, v, query, types, scope, q, unified)
 	}
-	// Standalone consumers can supply a catalogue without indexed paging.
-	// Keep the wider first read for totals, sorting, and filters evaluated
-	// here. A plain relevance page only needs one continuation witness.
-	_, prefix := paging.Bounds(math.MaxInt-1, q.Offset, q.Limit)
-	needed := prefix + 1
-	window := needed
-	if !q.NoTotal || q.CountOnly || q.SearchView != "" || q.Sort != "" || !reflect.DeepEqual(q.Filter, core.Filter{}) ||
-		q.Watched != nil || q.Resumable || q.Favorite != nil || q.FilterByProviderIDs ||
-		q.Level != "" || q.Role != "" || q.Season != nil || q.RegularEpisodesOnly {
-		const standaloneSearchInitialWindow = 1000
-		window = max(window, standaloneSearchInitialWindow)
-	}
+	// Until the stored search is ready, every page ranks its candidates again,
+	// and more candidates can put other titles first. All pages cut the same
+	// 1,000, or the next page repeats some titles and leaves others out.
+	window, widen := 1000, false
 	if core.SearchLocalOnly(ctx) && core.SearchSummaryFacts(ctx) {
-		window = 100 // The local typeahead generation reserves a few extra candidates.
+		window, widen = 100, true // The local typeahead generation reserves a few extra candidates.
 		if core.IsShortSearch(query) && q.Sort == "" && v.IsOwner {
 			// Reserve one card page beyond the retained generation for filtering.
 			window = q.Limit + frontend.TypeAheadMaxCards
@@ -3196,7 +3201,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 	externalID := catalog.IsExternalTitleSearch(query)
 	personID := catalog.IsPersonIDSearch(query)
 	if personID {
-		window = catalog.PersonSearchCandidateLimit
+		window, widen = catalog.PersonSearchCandidateLimit, true
 		ctx = catalog.WithPersonSearchCandidates(ctx)
 	}
 	readCtx := ctx
@@ -3241,7 +3246,8 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			// Authorize the candidates against all allowed libraries below.
 			search.Visibility = withoutSectionCheck(search.Visibility)
 		}
-		target := min(needed, window)
+		_, prefix := paging.Bounds(math.MaxInt-1, q.Offset, q.Limit)
+		target := min(prefix+1, window)
 		for fetch := window; ; fetch += min(fetch, math.MaxInt-fetch) {
 			candidates, err := search.Find(findCtx, v, query, types, fetch)
 			if err != nil {
@@ -3286,7 +3292,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			}
 			// Request-level filters are applied after Find's own admission.
 			// A full prefix can still leave this page or its witness short.
-			if len(items) >= target || exhausted || externalID || fetch == math.MaxInt {
+			if !widen || len(items) >= target || exhausted || externalID || fetch == math.MaxInt {
 				window = fetch
 				break
 			}
@@ -4756,6 +4762,13 @@ func matchesFilter(t core.Title, f core.Filter) bool {
 	if f.Type != "" && t.Type != f.Type {
 		return false
 	}
+	if len(f.TagNames) > 0 && !slices.ContainsFunc(t.Keywords, func(k string) bool {
+		return slices.ContainsFunc(f.TagNames, func(name string) bool { return strings.EqualFold(strings.TrimSpace(name), k) })
+	}) {
+		// Owner tags are not on a title in memory: here a tag name matches
+		// the title's keywords only, never every title.
+		return false
+	}
 	if f.YearFrom > 0 && t.Year < f.YearFrom {
 		return false
 	}
@@ -5224,4 +5237,41 @@ func wantsPluginPerson(f core.Filter) bool {
 		}
 	}
 	return false
+}
+
+// facetListingRequest reports an untyped recursive MediaBrowser listing by
+// a studio, genre or tag. Jellyfin Web's studio, genre and tag pages send no
+// IncludeItemTypes, and in Jellyfin a show's seasons and episodes carry none
+// of those facets.
+func facetListingRequest(q frontend.ItemQuery) bool {
+	if !q.MediaBrowserTypes || !q.Recursive || len(q.Types) != 0 || len(q.UnservedTypes) != 0 {
+		return false
+	}
+	f := q.Filter
+	return len(f.Genres) > 0 || f.Studio != "" || len(f.Studios) > 0 || len(f.TagNames) > 0 || len(f.Tags) > 0
+}
+
+// facetFilterDropped reports a studio or genre filter that a plugin
+// library's sanitized query no longer carries.
+func facetFilterDropped(asked, kept core.Filter) bool {
+	if len(asked.Genres) > 0 && len(kept.Genres) == 0 {
+		return true
+	}
+	return (asked.Studio != "" || len(asked.Studios) > 0) && kept.Studio == "" && len(kept.Studios) == 0
+}
+
+// facetListingTypes narrows a facet listing to the library's titles.
+// Expanding every matching series into its seasons and episodes ran the
+// Netflix studio page past the catalogue deadline.
+func facetListingTypes(libraryType core.MediaType, facetListing bool) ([]core.MediaType, bool) {
+	if !facetListing {
+		return nil, false
+	}
+	switch libraryType {
+	case core.TypeShow:
+		return []core.MediaType{core.TypeShow}, true
+	case "":
+		return []core.MediaType{core.TypeMovie, core.TypeShow}, true
+	}
+	return nil, false
 }

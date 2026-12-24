@@ -848,7 +848,7 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 		c.cacheMu.RLock()
 		defer c.cacheMu.RUnlock()
 		e, ok := c.memCache[key]
-		if !ok || now.After(e.expires) || core.KeepWork(ctx) && len(e.results) == 0 {
+		if !ok || now.After(e.expires) || len(e.results) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, e.expires)) {
 			return nil, false
 		}
 		core.NotePrivateHashes(ctx, e.private)
@@ -856,7 +856,7 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 	}
 	if job := c.cacheWriter.lookup(key, now); job != nil {
 		// A pending empty playback answer also supersedes older rows on disk.
-		if core.KeepWork(ctx) && len(job.results) == 0 {
+		if len(job.results) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, job.expires)) {
 			return nil, false
 		}
 		if rels, ok := c.readSearchWrite(ctx, job); ok {
@@ -864,13 +864,14 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 		}
 	}
 	var raw string
-	err := c.db.QueryRowContext(ctx, `SELECT `+searchCacheResultsSQL+` FROM newznab_cache WHERE cache_key=? AND indexer_id=? AND expires_at>=?`,
-		key, c.indexerID(), now.Unix()).Scan(&raw)
+	var expires int64
+	err := c.db.QueryRowContext(ctx, `SELECT `+searchCacheResultsSQL+`,expires_at FROM newznab_cache WHERE cache_key=? AND indexer_id=? AND expires_at>=?`,
+		key, c.indexerID(), now.Unix()).Scan(&raw, &expires)
 	if err != nil {
 		return nil, false
 	}
 	rels, private, ok := c.decodeCachedPrivate(raw)
-	if core.KeepWork(ctx) && len(rels) == 0 {
+	if len(rels) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, time.Unix(expires, 0))) {
 		return nil, false
 	}
 	if ok {
@@ -891,6 +892,18 @@ func (c *Client) readSearchWrite(ctx context.Context, job *searchCacheWrite) ([]
 // emptySearchCacheTTL bounds how long a 0-result indexer search is cached, so
 // an episode checked at 8 PM before its upload is re-searched once it drops.
 const emptySearchCacheTTL = 3 * time.Minute
+
+// emptyPlayAge is how old an empty answer may be to answer a Play somebody
+// is waiting on, when the search names no release date (a plugin's search).
+// Dated searches have the resolver's own rule for asking again.
+const emptyPlayAge = time.Minute
+
+func (c *Client) emptyTooOldForPlay(ctx context.Context, expires time.Time) bool {
+	if !core.AttendedPlay(ctx) || !cacheAge(ctx).IsZero() {
+		return false
+	}
+	return c.now().After(expires.Add(emptyPlayAge - min(c.ttl(), emptySearchCacheTTL)))
+}
 
 // cachePut stores results with the private hashes ctx's record holds
 // (core.PrivateHashes), which a de-duplication may have dropped from them.

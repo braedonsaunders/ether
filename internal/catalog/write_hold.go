@@ -195,8 +195,9 @@ func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(
 	if store.SQLiteBackgroundWriter(ctx) && store.DialectOf(c.db) == store.SQLite {
 		rows = backgroundSummaryRows
 	}
+	small := ctx.Value(chartWriteKey{}) != nil && count <= trendPoolSize
 	for start := 0; start < count; start += rows {
-		if count > 1 {
+		if count > 1 && !small {
 			if err := store.WaitWALBudget(ctx, c.db); err != nil {
 				return err
 			}
@@ -207,6 +208,13 @@ func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(
 	}
 	return nil
 }
+
+// chartWriteKey marks the write of one trending chart: at most trendPoolSize
+// titles, for each of the four charts at most once in trendRefresh. It keeps
+// its background rank but does not wait for the WAL to be emptied. During the
+// copy of the database from before an upgrade that can take half an hour, and
+// everything that shows a chart would wait for it.
+type chartWriteKey struct{}
 
 // providerBudgetKey holds the context a provider budget was set on
 // (withProviderBudget).

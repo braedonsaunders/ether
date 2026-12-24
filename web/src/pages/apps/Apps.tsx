@@ -1365,7 +1365,7 @@ export default function Apps() {
                 ))}
               </div>
             </SettingsSection>
-            <AwayFromHome />
+            <AwayFromHome remote={dashboard?.sections.remote} />
           </div>
         ))}
       {(visited.has("plex") || tab === "plex") && (

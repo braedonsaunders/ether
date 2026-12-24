@@ -340,7 +340,11 @@ func (c *Catalog) get(ctx context.Context, key core.RatingKey) (*core.Title, err
 func (c *Catalog) getMovie(ctx context.Context, id int64) (*core.Title, error) {
 	key := core.MovieKey(id)
 	st, err := c.loadByKey(ctx, key)
-	if err == nil && c.fresh(st) {
+	// Without a runtime and a cast it probably came from an add-on's list, which
+	// earlier releases stored as complete. Opening its page asks TMDB.
+	bare := err == nil && st.detail && core.ColdDetail(ctx, key) && st.t.Runtime == 0 && len(st.t.Cast) == 0 &&
+		c.now().Sub(st.detailAt) >= bareFilmPause
+	if err == nil && !bare && c.fresh(st) {
 		return &st.t, nil
 	}
 	// A list summary is a read-through fallback, never a foreground mirror.
@@ -376,7 +380,7 @@ func (c *Catalog) getMovie(ctx context.Context, id int64) (*core.Title, error) {
 		}
 		return c.writeDetail(ctx, t, upsertOpts{browsable: c.meetsThreshold(t), detail: true, releaseDates: d.ReleaseDates}, crowd)
 	}
-	haveDetails := err == nil && st.detail
+	haveDetails := err == nil && st.detail && !bare
 	wait := c.listReadWait(haveDetails, fromList)
 	hydrateCtx := ctx
 	if !haveDetails && noReadWait(ctx) && core.ColdDetail(ctx, key) {
@@ -1351,7 +1355,11 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 	switch key.Kind() {
 	case core.KindShow:
 		if core.ColdDetail(ctx, key) && c.TMDBConfigured() && !key.Allocated() && resolved.ManualType == "" {
-			return c.coldShowSeasons(ctx, resolved)
+			items, err := c.coldShowSeasons(ctx, resolved)
+			if err == nil && len(items) == 0 && c.reloadEmptySeries(ctx, resolved) {
+				return c.coldShowSeasons(ctx, resolved)
+			}
+			return items, err
 		}
 		if !noReadWait(ctx) {
 			if _, err := c.ensureShow(ctx, key.TMDB()); err != nil && !errors.Is(err, core.ErrDetailPending) {
@@ -1359,6 +1367,9 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 			}
 		}
 		items, _, err := c.showSeasonsFromMirror(ctx, resolved, false)
+		if err == nil && len(items) == 0 && c.reloadEmptySeries(ctx, resolved) {
+			items, _, err = c.showSeasonsFromMirror(ctx, resolved, false)
+		}
 		return items, err
 	case core.KindSeason:
 		if core.ColdDetail(ctx, key) {

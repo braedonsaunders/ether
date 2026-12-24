@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -375,7 +376,7 @@ func (c *Catalog) loadOrderedSeasonsLater(ctx context.Context, show *core.Title,
 	if len(pending) == 0 {
 		return nil
 	}
-	job := c.startOrderedSeasonLoad(store.WithBackgroundDB(ctx), show, order, pending)
+	job := c.startOrderedSeasonLoad(ctx, show, order, pending)
 	for _, season := range pending {
 		if season.fetched <= 0 {
 			if job == nil {
@@ -417,7 +418,7 @@ func (c *Catalog) startOrderedSeasonLoad(ctx context.Context, show *core.Title, 
 		c.hydrateMu.Unlock()
 		return job
 	}
-	if len(c.orderedSeasonLoads) >= 2 || ctx.Err() != nil || !c.beginBackground() {
+	if len(c.orderedSeasonLoads) >= seasonLoadLimit || ctx.Err() != nil || !c.beginBackground() {
 		c.hydrateMu.Unlock()
 		return nil
 	}
@@ -428,6 +429,12 @@ func (c *Catalog) startOrderedSeasonLoad(ctx context.Context, show *core.Title, 
 	c.orderedSeasonLoads[key] = job
 	c.hydrateMu.Unlock()
 	storedShow := cloneTitle(*show)
+	if slices.ContainsFunc(pending, func(season orderSeason) bool { return season.fetched <= 0 }) {
+		ctx = store.WithSQLiteWriterTurn(ctx)
+	} else {
+		// Every season is there already, only older than it should be.
+		ctx = store.WithSQLiteBackgroundWriter(ctx)
+	}
 	bg, cancel := c.publicationContext(ctx)
 	go func() {
 		defer c.background.Done()
@@ -463,18 +470,7 @@ func (c *Catalog) waitOrderedSeasons(ctx context.Context, show *core.Title, orde
 	if len(pending) == 0 {
 		return nil
 	}
-	cold := false
-	for _, season := range pending {
-		if season.fetched <= 0 {
-			cold = true
-			break
-		}
-	}
-	loadCtx := ctx
-	if !cold || core.ColdPublicationWait(ctx) <= 0 || noReadWait(ctx) {
-		loadCtx = store.WithBackgroundDB(ctx)
-	}
-	job := c.startOrderedSeasonLoad(loadCtx, show, order, pending)
+	job := c.startOrderedSeasonLoad(ctx, show, order, pending)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

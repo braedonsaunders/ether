@@ -36,7 +36,7 @@ import (
 // its own place in that order; every row in front keeps its file.
 //
 // The list has one layout (positionalLayout): Auto, the configured tiers in
-// configured order (always listed, a placeholder until a file fills them),
+// configured order (Plex always lists them, empty until a file fills them),
 // then every other listed file in the stable order. Rows that come and go
 // with the release set sit behind the rows that never do.
 
@@ -220,9 +220,9 @@ func (s *Service) positionalMenuPicks(profile core.QualityProfile, req core.Reso
 	}
 }
 
-// fixedPositionalSlot reports a configured row a positional menu always
-// lists, filled or not: a named resolution tier. Every other row is listed
-// only while a file fills it.
+// fixedPositionalSlot reports a configured row that Plex always lists, filled
+// or not: a named resolution tier. Every other row is listed only while a
+// file fills it.
 func fixedPositionalSlot(slot versionSlot) bool {
 	return (slot.Kind == "tier" && slot.Ordinal == 0) || slot.Kind == "resolution"
 }
@@ -311,8 +311,11 @@ type positionalPool struct {
 	batch      map[string]int
 	firstBatch int
 	// known: a search for the title has completed (the set is known).
-	known    bool
-	revision uint64
+	known bool
+	// listsEmptyRows: the client also lists a named resolution row that no
+	// file fills (Plex).
+	listsEmptyRows bool
+	revision       uint64
 	// full maps a member to the release this process's search found
 	// for it, which a row offers.
 	full map[string]core.Release
@@ -329,10 +332,14 @@ const localFileBatch = math.MaxInt32
 // set is known and stay filled (the set only grows), so the block never
 // gains a row in front of one a client was shown. A named resolution row
 // that only a later search could fill is listed by its file's place in the
-// stable order, like any other row, behind the files ahead of it.
+// stable order, like any other row, behind the files ahead of it. Plex lists
+// these rows from the first read on, so there they always lead.
 func (p positionalPool) leadingRow(v core.ReleaseVariant) bool {
 	if !fixedPositionalRow(v) {
 		return false
+	}
+	if p.listsEmptyRows {
+		return true
 	}
 	slot, ok := parseVersionSlot(v.ID)
 	if !ok {
@@ -541,7 +548,7 @@ func (s *Service) positionalMenuPool(ctx context.Context, req core.ResolveReques
 			}
 		}
 	}
-	p := positionalPool{known: known, revision: revision, batch: map[string]int{}, full: map[string]core.Release{}}
+	p := positionalPool{known: known, listsEmptyRows: req.Client.Protocol == "plex", revision: revision, batch: map[string]int{}, full: map[string]core.Release{}}
 	if known {
 		var evidence []core.Release
 		p.firstBatch = -1

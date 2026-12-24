@@ -53,7 +53,7 @@ type subtitlePrefetchReader struct {
 }
 
 func (r subtitlePrefetchReader) ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error) {
-	return r.prefetch.ReadAtPrefetchContext(ctx, p, off)
+	return r.prefetch.ReadAtPrefetchContext(core.WithReadOrigin(ctx, "transcode.subtitle", "embedded subtitle track"), p, off)
 }
 
 const (

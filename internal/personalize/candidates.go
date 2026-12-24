@@ -128,6 +128,11 @@ type userModel struct {
 	preferenceRevision  uint64
 	preferenceSignature string
 	degraded            bool
+	// first: the quick rows of the first shared model there has ever been,
+	// served until the whole one is built (installFirstModel).
+	first bool
+	// partial: a first model whose rows are not all there yet.
+	partial bool
 	// rules is the modelRules the build ran with, 0 before they were recorded.
 	rules int
 }
@@ -170,7 +175,10 @@ type builder struct {
 	fl       *floors
 	// hydrateLeft is the remaining catalogue detail fetches of this build.
 	hydrateLeft int
-	fits        map[core.RatingKey]fitMemo
+	// stored: this build reads what Ether has and waits for nothing else
+	// (storedCatalog).
+	stored bool
+	fits   map[core.RatingKey]fitMemo
 	// crowd graph and trend momentum, computed on first use (crowd.go,
 	// buzz.go).
 	crowdDone bool
@@ -230,12 +238,12 @@ func (b *builder) similar(k core.RatingKey, n int) []core.Title {
 		return nil
 	}
 	return b.memoized(fmt.Sprintf("similar:%d:%d", k, n), func(ctx context.Context) ([]core.Title, error) {
-		if source, ok := b.e.catalog.(interface {
+		if source, ok := b.catalogue().(interface {
 			BuildSimilar(context.Context, core.RatingKey, int) ([]core.Title, error)
 		}); ok {
 			return source.BuildSimilar(ctx, k, n)
 		}
-		return b.e.catalog.Similar(ctx, k, n)
+		return b.catalogue().Similar(ctx, k, n)
 	})
 }
 
@@ -255,12 +263,12 @@ func (b *builder) list(name string, t core.MediaType, n int) []core.Title {
 		return pool[:min(len(pool), n):min(len(pool), n)]
 	}
 	return b.memoized(fmt.Sprintf("list:%s:%s:%d", name, t, n), func(ctx context.Context) ([]core.Title, error) {
-		if source, ok := b.e.catalog.(interface {
+		if source, ok := b.catalogue().(interface {
 			BuildList(context.Context, string, core.MediaType, int) ([]core.Title, error)
 		}); ok {
 			return source.BuildList(ctx, name, t, n)
 		}
-		return b.e.catalog.List(ctx, name, t, n)
+		return b.catalogue().List(ctx, name, t, n)
 	})
 }
 
@@ -328,7 +336,7 @@ func (b *builder) browse(q core.BrowseQuery) []core.Title {
 				return items, nil
 			}
 		}
-		page, err := b.e.catalog.Browse(ctx, q)
+		page, err := b.catalogue().Browse(ctx, q)
 		if err == nil && key != "" && ok {
 			b.e.sharedBrowsePut(key, epoch, now, page.Items)
 		}

@@ -78,6 +78,8 @@ type automaticSubtitleFixture struct {
 	// stopProvider takes the provider down and restarts the subtitle service.
 	now     func() time.Time // the subtitle service's clock
 	mounted func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, stopProvider func() (searches, downloads int32))
+	// onSearch runs before the provider answers a search.
+	onSearch func()
 }
 
 type subtitleHLSTranscoder struct{ *operabilityTranscoder }
@@ -283,6 +285,9 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 		switch r.URL.Path {
 		case "/subtitles":
 			searches.Add(1)
+			if fixture.onSearch != nil {
+				fixture.onSearch()
+			}
 			select {
 			case <-releaseSearch:
 			case <-r.Context().Done():
@@ -647,15 +652,33 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	}
 }
 
+// unhurriedBroker lets a first Play wait for its subtitle search as long as the
+// fixture allows. The product answers three seconds after the press, which a
+// slow test machine can use up before the search has even begun.
+type unhurriedBroker struct{ *sessions.Broker }
+
+func (b unhurriedBroker) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, _ time.Time) bool {
+	return b.Broker.StartPreferredSubtitle(ctx, a, id, revision, time.Time{}) // no press, no limit
+}
+
+func (b unhurriedBroker) PreferredSubtitleAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) (core.StreamInfo, bool) {
+	later := time.Now().Add(time.Hour)
+	return b.Broker.PreferredSubtitleAtStart(frontend.WithStartupTrackDeadline(ctx, later, later), a, id, revision)
+}
+
 func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessions.Broker, viewer *core.Viewer, device core.Device, caps core.ClientCaps, protocol core.Protocol, item core.RatingKey, searches, downloads *atomic.Int32, wantMiss bool, awaitLateSidecar func()) string {
 	t.Helper()
 	mount := (mediabrowser.Jellyfin{MachineID: "test"}).Mount
 	if protocol == "emby" {
 		mount = (mediabrowser.Emby{MachineID: "test"}).Mount
 	}
+	var broker frontend.Sessions = b
+	if awaitLateSidecar == nil {
+		broker = unhurriedBroker{b}
+	}
 	inst, err := mount(ctx, frontend.Host{
 		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }},
-		Sessions: sessions.BindSurface(b, protocol),
+		Sessions: sessions.BindSurface(broker, protocol),
 		Capabilities: frontendtest.Capabilities{BuildFunc: func(context.Context, frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
 			return frontend.CapabilityResult{Client: caps}, nil
 		}},

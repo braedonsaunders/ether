@@ -287,6 +287,29 @@ func HomePageWorkObserved(ctx context.Context) bool {
 	return ctx.Value(homePageWorkPendingKey{}) == true
 }
 
+type rowsJudgedAgainKey struct{}
+
+// WithRowsJudgedAgain marks a read of rows whose caller holds every title
+// against the viewer's limits once more if a title changed meanwhile. Without
+// it a read that such changes keep overtaking is refused.
+func WithRowsJudgedAgain(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rowsJudgedAgainKey{}, true)
+}
+
+func RowsJudgedAgain(ctx context.Context) bool { return ctx.Value(rowsJudgedAgainKey{}) == true }
+
+type keptHomeKey struct{}
+
+// WithKeptHome marks a Home read for an app that keeps the list of rows it is
+// given, as Jellyfin's and Emby's do. An unfinished list is not shown to them.
+// The first rows after an update count as a list: the ones that follow are in
+// the next list the app asks for.
+func WithKeptHome(ctx context.Context) context.Context {
+	return context.WithValue(ctx, keptHomeKey{}, true)
+}
+
+func KeptHome(ctx context.Context) bool { return ctx.Value(keptHomeKey{}) == true }
+
 // HomeWorkObserved reports whether ctx builds a home page that may leave out
 // an input still being prepared, report it pending, and be rebuilt when it
 // is ready.

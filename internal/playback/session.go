@@ -118,6 +118,7 @@ type generation struct {
 	admissionIndexExtended bool                       // guarded by mu; Android Matroska uses the shared longer window
 	admissionIndexDeadline time.Time                  // guarded by mu; shared by repeated admissions
 	readFailure            error                      // protected by mu; distinguishes transient failover from bad data
+	subtitleCooldown       atomic.Pointer[error]      // last provider cooldown seen while staging a scoped burn track
 	retryEpoch             uint64
 	retryPending           bool
 

@@ -315,7 +315,9 @@ func (s *Store) Close() {
 
 func (s *Store) writeLoop(ctx context.Context, queue <-chan Entry, done chan<- struct{}) {
 	defer close(done)
-	ctx = store.WithBackgroundDB(ctx)
+	// One short write at a time: it yields to requests on SQLite, but does not
+	// queue behind the long statements of PostgreSQL's background pool.
+	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	ticker := time.NewTicker(pruneEvery)
 	defer ticker.Stop()
 	prune := func() {

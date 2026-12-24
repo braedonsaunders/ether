@@ -165,7 +165,8 @@ func saveImportedNumbers(ctx context.Context, tx *sql.Tx, now time.Time, reserva
 
 func (s *Service) pruneImportedNumbers(ctx context.Context, now time.Time) error {
 	cutoff := now.Add(-numberReserve - numberSeenRefresh).UnixMilli()
-	return deleteGuideImportBatches(ctx, s.o.DB, "livetv_numbers", "seen_ms<?", cutoff)
+	_, err := deleteGuideImportBatches(ctx, s.o.DB, "livetv_numbers", "seen_ms<?", cutoff)
+	return err
 }
 
 func planImportedNumbers(ctx context.Context, q store.Querier, source string, cs []Channel, old map[string]Channel, all []Channel, now time.Time, lineupUnique bool) ([]numberReservation, error) {

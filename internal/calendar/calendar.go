@@ -104,6 +104,9 @@ const (
 	upcomingEvery = 6 * time.Hour
 	// followRetry is when a show whose refresh failed is tried again.
 	followRetry = 30 * time.Minute
+	// followBuildPause is how often Run looks at the schedule while an update
+	// is still building calendar_follow.
+	followBuildPause = 10 * time.Second
 	// wakeSpacing bounds how often wakes reread the schedule (and are sent
 	// to other nodes) while viewers are active.
 	wakeSpacing = time.Minute

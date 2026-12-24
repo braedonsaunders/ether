@@ -1603,7 +1603,9 @@ func (c *Catalog) fetchList(ctx context.Context, list string, t core.MediaType, 
 				return out, err
 			}
 			for _, m := range res.Results {
-				out = append(out, c.movieToTitle(ctx, m))
+				if t := c.movieToTitle(ctx, m); !c.omitsVideo(t) {
+					out = append(out, t)
+				}
 			}
 			if p >= res.TotalPages || len(out) >= limit {
 				break
@@ -1647,7 +1649,9 @@ func (c *Catalog) fetchList(ctx context.Context, list string, t core.MediaType, 
 				}
 				for _, r := range res.Results {
 					if r.MediaType == "movie" {
-						out = append(out, c.movieToTitle(ctx, r.AsMovie()))
+						if t := c.movieToTitle(ctx, r.AsMovie()); !c.omitsVideo(t) {
+							out = append(out, t)
+						}
 					} else if r.MediaType == "tv" {
 						out = append(out, c.tvToTitle(ctx, r.AsTV()))
 					}

@@ -539,8 +539,19 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 
 // coldPlay reports whether this is a viewer's automatic source selection.
 func coldPlay(ctx context.Context) bool {
+	return core.PlaybackAudioSearch(ctx) == nil && viewerAutoPlay(ctx)
+}
+
+// languagePlay is coldPlay for a viewer who prefers an audio language, until
+// a copy without that language made the search count its attempts.
+func languagePlay(ctx context.Context) bool {
+	search := core.PlaybackAudioSearch(ctx)
+	return search != nil && search.Remaining() < 0 && viewerAutoPlay(ctx)
+}
+
+func viewerAutoPlay(ctx context.Context) bool {
 	_, auto := equivalentGraceFrom(ctx)
-	return auto && core.ExplicitPlay(ctx) && playbackSearch(ctx) && core.PlaybackAudioSearch(ctx) == nil &&
+	return auto && core.ExplicitPlay(ctx) && playbackSearch(ctx) &&
 		!core.IsSpeculative(ctx) && !core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx) &&
 		!core.DiscNavigation(ctx) && !channelAvailabilityCheck(ctx)
 }
@@ -548,11 +559,22 @@ func coldPlay(ctx context.Context) bool {
 // validateRanked validates candidates in rank order with a sliding window
 // powered by RunRankedWindow.
 func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Trace) (int, []byte, error) {
+	return s.validateRankedFrom(ctx, cands, 0, tr)
+}
+
+// validateRankedFrom leaves out the first candidates, which the caller
+// checked one at a time. As those failed, the next ones start together. Only
+// Usenet copies of one quality do. A lower quality still waits until the
+// better ones are settled, and debrid and local sources open one at a time.
+func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, from int, tr *Trace) (int, []byte, error) {
 	defer core.SourceSelectionStage(ctx, "release_validation")()
 	ctx, cancelBudget := validationContext(ctx, cands)
 	defer cancelBudget()
-	attempts := &atomic.Int64{}
-	ctx = context.WithValue(ctx, healthAttemptsKey{}, attempts)
+	attempts, _ := ctx.Value(healthAttemptsKey{}).(*atomic.Int64)
+	if from == 0 || attempts == nil {
+		attempts = &atomic.Int64{}
+		ctx = context.WithValue(ctx, healthAttemptsKey{}, attempts)
+	}
 	if len(cands) == 1 && len(cands[0].fallbacks) > 0 && !cands[0].verified && !cands[0].rel.OpensOnDemand() {
 		ctx = context.WithValue(ctx, singleGroupHedgeKey{}, true)
 	}
@@ -563,9 +585,14 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 	width, wideWidth := 2, 4
 	cold := coldPlay(ctx)
 	boundDebrid := cold && !s.resolverCfg().SourceAlwaysFirst
-	if cold {
+	var places *checkPlaces
+	if cold || from > 0 {
 		width = coldPlayCheckWidth(s.resolverCfg().HealthRace)
 		wideWidth = width
+	}
+	if from > 0 {
+		places = newCheckPlaces(ctx, width)
+		ctx = withCheckPlaces(ctx, places)
 	}
 	limit := len(cands)
 	if core.IsSpeculative(ctx) {
@@ -606,9 +633,13 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 		Width:             width,
 		WideWidth:         wideWidth,
 		Grace:             rankedSourceGrace,
-		OnLaunch:          func(i int) { claimed[i] = claimHealthAttempt(ctx) },
-		PreferHigherReady: cold,
+		PreferHigherReady: cold || from > 0,
+		OnLaunch: func(i int) {
+			claimed[i] = claimHealthAttempt(ctx)
+			places.enter(i == limit-1)
+		},
 		Run: func(workCtx context.Context, i int, finalWave bool) validation {
+			defer places.leave()
 			if !claimed[i] {
 				return validation{index: i, err: errHealthBudget, budgetExhausted: true}
 			}
@@ -665,7 +696,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			return holdForObfuscatedLead(ctx, cands[lead], cands[other])
 		},
 		SpendsGrab: func(i int) bool {
-			return (!cold || cands[i].prepared == nil) && spendsGrab(cands[i].rel)
+			return from == 0 && (!cold || cands[i].prepared == nil) && spendsGrab(cands[i].rel)
 		},
 		HedgeDelay: func(i int) time.Duration {
 			if cold {
@@ -690,6 +721,13 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 		ReadyCap:        readyCap,
 		EarlyEquivalent: early,
 		BeforeLaunch: func(lead, next, inflight int, leadStarted time.Time, leadDone bool) (LaunchAction, time.Time) {
+			if next < from {
+				return LaunchSkip, time.Time{}
+			}
+			if from > 0 && inflight > 0 && !ownQuality(cands[next-1], cands[next]) {
+				places.lend()
+				return LaunchHold, time.Time{}
+			}
 			// A verified or on-demand lead runs alone: reusing a known working
 			// release must not start speculative downloads, and each on-demand
 			// open makes an add-on fetch a release.
@@ -759,6 +797,9 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			ct.HealthDuration = v.healthDuration
 			ct.stagedHealth = v.stagedHealth
 			ct.HealthChecked = v.healthChecked
+			if from > 0 {
+				ct.reusedVerified = v.healthCached && preparedMatchesRelease(preparedAutoSource(ctx), cands[i].rel)
+			}
 			ct.Healthy = v.healthy && v.err == nil
 			if ct.Healthy {
 				return

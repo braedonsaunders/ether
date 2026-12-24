@@ -503,7 +503,7 @@ func (im *Images) getUntrustedURL(ctx context.Context, rawURL string) ([]byte, s
 	}
 	sum := sha1.Sum([]byte(rawURL))
 	namespace := "untrusted-url/"
-	if _, trusted := safefetch.CopyTrustedOriginFor(context.Background(), ctx, rawURL); trusted {
+	if _, trusted := safefetch.CopyTrustFor(context.Background(), ctx, rawURL); trusted {
 		namespace = "trusted-origin-url/"
 	}
 	return im.getRevalidatingURL(ctx, namespace+hex.EncodeToString(sum[:]), im.guardedClient, rawURL)
@@ -928,7 +928,7 @@ func (im *Images) startBackgroundRevalidateLocked(ctx context.Context, key strin
 	oldCopy := *old
 	bgCtx := WithRemoteSource(im.bgCtx, remoteSource(ctx))
 	if client == im.guardedClient {
-		bgCtx, _ = safefetch.CopyTrustedOriginFor(bgCtx, ctx, rawURL)
+		bgCtx, _ = safefetch.CopyTrustFor(bgCtx, ctx, rawURL)
 	}
 	go func() {
 		defer func() {

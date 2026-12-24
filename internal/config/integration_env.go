@@ -480,6 +480,20 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 	for i, entry := range strings.Split(raw, ",") {
 		id, address, _ := strings.Cut(entry, "=")
 		id = strings.TrimSpace(id)
+		if id == "plex" {
+			if _, exists := locks["plex.customUrls"]; exists {
+				return nil, fmt.Errorf("%s: duplicate entry for %s", PublishedAddressesEnv, id)
+			}
+			normalized, err := clientnet.ParsePublishedURL(address)
+			if err != nil {
+				return nil, fmt.Errorf("%s: invalid address for %s", PublishedAddressesEnv, id)
+			}
+			// Plex apps get it besides the addresses Ether finds.
+			if err := add("plex.customUrls", PublishedAddressesEnv, []string{normalized}); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		switch id {
 		case "jellyfin", "emby", "silo", "vela", "stremio", "webdav", "m3u", "xtream":
 		default:

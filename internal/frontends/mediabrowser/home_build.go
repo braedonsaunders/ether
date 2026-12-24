@@ -42,6 +42,7 @@ type mediaHomeStamp struct {
 type mediaHomeFlight struct {
 	cancel  context.CancelFunc
 	updated chan struct{}
+	turn    frontend.HomeTurn
 }
 
 type mediaHomePage struct {
@@ -142,16 +143,25 @@ func (i *instance) homeRoute(next http.HandlerFunc, latest bool) http.HandlerFun
 		valid := cachedPage != nil && responseexpiry.Valid(cachedPage.until, i.host.BrowseClock()) && cachedPage.checks.Valid(r.Context())
 
 		c.mu.Lock()
-		if e.hard != hard || c.entries[key] != e {
+		if c.entries[key] != e {
 			c.mu.Unlock()
 			i.writePendingMediaHome(w, r, nil, latest)
 			return
 		}
+		// Another request of this shape can have seen a newer stamp. What is
+		// built for that one is good for this one too.
+		hard = e.hard
 		if e.page == cachedPage && !valid {
 			e.page = nil
 		}
-		if r.Method == http.MethodGet && e.flight == nil && time.Since(e.failedAt) >= 5*time.Second &&
-			(e.page == nil || e.soft != soft || time.Since(e.at) >= time.Minute) {
+		var started *mediaHomeStamp // what this request last began a build for
+		// begin starts a build unless one runs. The caller holds c.mu.
+		begin := func() {
+			if r.Method != http.MethodGet || e.flight != nil || time.Since(e.failedAt) < 5*time.Second {
+				return
+			}
+			stamp := e.hard
+			started = &stamp
 			ctx, cancel := context.WithCancel(i.life)
 			f := &mediaHomeFlight{cancel: cancel, updated: make(chan struct{})}
 			e.flight = f
@@ -165,22 +175,27 @@ func (i *instance) homeRoute(next http.HandlerFunc, latest bool) http.HandlerFun
 				e.flight = nil
 			}
 		}
+		if e.page == nil || e.soft != soft || time.Since(e.at) >= time.Minute {
+			begin()
+		}
 		c.mu.Unlock()
 
 		cutoff, stop := frontend.HomeResponseCutoff(r.Context())
 		defer stop()
 		expired := false
+		var joined *mediaHomeFlight
+		var left func(context.Context)
 		for {
 			c.mu.Lock()
+			if e.page == nil && !expired && (started == nil || *started != e.hard) {
+				// The build this request found, or began, was for an older
+				// stamp and ended without a page.
+				begin()
+			}
 			page, partial, flight := e.page, e.partial, e.flight
 			var updated <-chan struct{}
 			if flight != nil {
 				updated = flight.updated
-			}
-			if e.hard != hard {
-				c.mu.Unlock()
-				i.writePendingMediaHome(w, r, nil, latest)
-				return
 			}
 			c.mu.Unlock()
 			if page != nil && (page.code != http.StatusOK || responseexpiry.Valid(page.until, i.host.BrowseClock()) && page.checks.Valid(r.Context())) {
@@ -207,15 +222,22 @@ func (i *instance) homeRoute(next http.HandlerFunc, latest bool) http.HandlerFun
 				frontend.PublishHomePartial(r.Context(), body)
 			}
 			if updated != nil && !expired {
+				if flight != joined {
+					joined, left = flight, flight.turn.Awaited()
+				}
 				select {
 				case <-updated:
-					continue
 				case <-cutoff:
 					expired = true
-					continue
 				case <-r.Context().Done():
-					return
 				}
+				if r.Context().Err() != nil {
+					left(r.Context())
+					if !expired {
+						return
+					}
+				}
+				continue
 			}
 			i.writePendingMediaHome(w, r, body, latest)
 			return
@@ -282,10 +304,10 @@ func (i *instance) buildMediaHome(parent context.Context, r *http.Request, next 
 		// A personal folder's page waits for the shelf build here. Waiting with
 		// a slot taken could leave the shelf build without one.
 		if v, _, err := i.viewer(r); err == nil && v != nil {
-			i.personalByNumber(r, v, number)
+			i.personalByNumber(r.WithContext(frontend.WithHomeTurn(r.Context(), &f.turn)), v, number)
 		}
 	}
-	ctx, finish, ok := frontend.StartHomeBuild(parent, func(row string) {
+	ctx, finish, ok := frontend.StartHomeBuild(parent, &f.turn, func(row string) {
 		if i.host.Log != nil {
 			i.host.Log.Warn("Home took too long to build", "protocol", i.protocol, "route", r.URL.Path, "row", row, "problem", "home-build-timeout")
 		}
@@ -334,7 +356,9 @@ func (i *instance) buildMediaHome(parent context.Context, r *http.Request, next 
 		header.Set("Cache-Control", "no-store")
 		header.Del("ETag")
 		e.page = &mediaHomePage{header: header, code: w.code, body: w.body.Bytes(), until: until, checks: expiry.Checks(), deliver: deliver}
-		e.partial = nil
+		// The work can settle before a waiting request reads the page. It
+		// still answers better than an empty list.
+		e.partial = &mediaHomePage{body: w.body.Bytes(), until: until, checks: checks}
 		e.at = time.Now()
 		return
 	}

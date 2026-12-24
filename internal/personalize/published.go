@@ -224,6 +224,12 @@ func (e *Engine) readAhead(id int64, a *aheadModel) {
 		return
 	}
 	a.stamp = stamp
+	if id == genericID && stamp.Revision == 0 {
+		// None was ever stored: a new server, or an update from a release
+		// before these models. Build it while the rest of the server starts;
+		// the queue would hold it until Ether listens.
+		e.scheduleModel(genericID, false, false, false, time.Time{}, true)
+	}
 }
 
 // takeAhead returns what ReadAhead read of a model, once.
@@ -320,6 +326,7 @@ func (e *Engine) loadPageModels(ctx context.Context, id int64) uint64 {
 		e.readPublishedModel(ctx, id)
 	}
 	e.readPublishedModel(ctx, genericID)
+	e.awaitFirstModel(ctx, id)
 	revision, err := e.libraryInput(ctx)
 	if err != nil {
 		return 0
@@ -466,7 +473,10 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		close(ent.done)
 		e.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(store.WithBackgroundDB(e.ctx), e.opts.BuildTimeout)
+	e.mu.Lock()
+	first := ent.published == 0
+	e.mu.Unlock()
+	ctx, cancel := context.WithTimeout(homeBuildDB(e.ctx, first), e.opts.BuildTimeout)
 	defer cancel()
 	unlock, acquired, err := store.TrySessionLock(ctx, e.opts.DB, "home-owner:"+durableKey)
 	if err != nil || !acquired {

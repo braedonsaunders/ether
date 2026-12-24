@@ -143,6 +143,8 @@ export type Channel = {
   suppressedAutoBackups?: string[];
   /** True when the owner manually edited, added, or reordered streamSources. */
   ownerStreamSources?: boolean;
+  /** Input ids in the dragged order, on a channel with merge rules. */
+  ownerInputOrder?: string[];
   /** Rules that merge matching feeds across IPTV providers into streamSources. */
   inputMerge?: ChannelInputMerge;
   /** Target channel ID when this channel is hidden as a merged duplicate. */

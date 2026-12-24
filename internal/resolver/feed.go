@@ -185,6 +185,17 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 	out := make([]core.FeedVerdict, len(rs))
 	req, sreq, env := e.request(t)
 	env.feedRejections = rejections
+	if len(rs) > 1 {
+		// Each release is ranked on its own below. Read what those rankings
+		// look up once for all of them, not once for each.
+		pool := make([]core.Release, 0, 2*len(rs))
+		for _, r := range rs {
+			pool = append(pool, r, withTarget(r, sreq))
+		}
+		ctx = e.s.withReleaseFactsPage(ctx, pool)
+		history := e.s.slowPlaybackHistory(ctx, t.Key, pool, e.s.now())
+		env.slowPlayback = &history
+	}
 	for i, r := range rs {
 		if err := ctx.Err(); err != nil {
 			return nil, err

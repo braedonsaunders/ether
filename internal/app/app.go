@@ -299,6 +299,7 @@ type App struct {
 	arrMu          sync.Mutex
 	arrDownloads   *arrdownload.Service
 	arrSweeps      map[string]*arrCataloguePass // guarded by arrMu
+	arrStatesTried map[string]time.Time         // guarded by arrMu
 	arrEvents      chan queuedArrEvent
 	catalogueWake  chan struct{}
 	prowlarrMu     sync.Mutex
@@ -536,8 +537,13 @@ type App struct {
 	// readPending reads the restore record (backup.ReadPending when nil).
 	readPending func(dataDir string) (*backup.Pending, error)
 	// integrity is the database's last integrity check (SQLite).
-	integrity           atomic.Pointer[store.Integrity]
-	integrityChecking   atomic.Bool
+	integrity         atomic.Pointer[store.Integrity]
+	integrityChecking atomic.Bool
+	// checkRun is the database check that maintenance may end, nil while none
+	// runs (database_check.go).
+	checkRun            atomic.Pointer[checkRun]
+	checkLimits         store.CheckLimits // zero: store.DefaultCheckLimits
+	upgradeCheck        atomic.Bool       // checkRun is the one after an upgrade
 	upgradeSpacePending atomic.Bool
 	// integrityCheckFailed is why the console's last database check could
 	// not run, nil after one that ran.
@@ -1776,7 +1782,9 @@ func (a *App) housekeeping(ctx context.Context) {
 				a.pluginsRT.librarySchedules.check()
 			}
 			err := receiptSweep.pass(ctx, a.cluster.IsLeader(), time.Now, func(ctx context.Context, now time.Time, shard int64) error {
-				_, err := experience.PruneReceiptShard(ctx, store.BackgroundDB(a.db), now, shard)
+				// Its two seconds are too short to queue behind the long
+				// statements of the background pool.
+				_, err := experience.PruneReceiptShard(ctx, a.db, now, shard)
 				return err
 			})
 			if err != nil && ctx.Err() == nil {
@@ -1793,7 +1801,7 @@ func (a *App) housekeeping(ctx context.Context) {
 			}
 			if a.cluster.IsLeader() {
 				pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_, err := capability.PruneExpired(pruneCtx, store.BackgroundDB(a.db), time.Now())
+				_, err := capability.PruneExpired(pruneCtx, a.db, time.Now())
 				cancel()
 				if err != nil && ctx.Err() == nil {
 					a.log.Warn("ticket maintenance failed", "err", err)

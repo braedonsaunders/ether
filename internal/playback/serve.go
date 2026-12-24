@@ -1281,6 +1281,14 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	if background && (r.URL.Query().Get("subtitle") == "1" || preview != nil && preview.subtitle) {
 		readCtx = core.WithSubtitleRead(readCtx)
 	}
+	// The quick index read in the background also stops for a pause that another
+	// file or an API call caused. FFmpeg's own read of the link decides.
+	scopedSubtitle := preview == nil && !background && r.URL.Query().Get("subtitle") == "1" &&
+		r.Context().Value(encoderInputKey{}) != nil
+	if scopedSubtitle {
+		rep.deferStatusOnZeroRead = true
+		r = r.WithContext(context.WithValue(r.Context(), scopedSubtitleResponseKey{}, true))
+	}
 	if background && r.URL.Query().Get("probe") == "1" {
 		g.mu.Lock()
 		warm := g.warmTrackProbe
@@ -1394,6 +1402,10 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		if m.opts.TracePlayback {
 			m.log.Info("loopback read", "session", s.id, "offset", start, "length", length, "written", n,
 				"took", time.Since(began), "background", background, "err", errors.Join(rerr, werr))
+		}
+		cooling := scopedSubtitle && errors.Is(rerr, debrid.ErrRateLimited) && core.SourceRetryAt(rerr).After(m.now())
+		if cooling {
+			g.subtitleCooldown.Store(&rerr)
 		}
 		if werr != nil {
 			return werr

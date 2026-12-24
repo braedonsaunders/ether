@@ -44,6 +44,13 @@ type WarmSourceTrackReader interface {
 	WarmSourceTrackFacts(ctx context.Context, user *User, caps ClientCaps, item RatingKey) (Release, time.Time, bool)
 }
 
+// PlayPickReader tells the file a pressed Play picks from the stored or
+// prepared ones a title page shows.
+type PlayPickReader interface {
+	PlayPick(ctx context.Context, user *User, caps ClientCaps, item RatingKey) (info MediaInfo, pending, ok bool)
+	PlayReweighs(ctx context.Context, user *User, item RatingKey) bool
+}
+
 // WarmProbeWaiter waits up to a bounded budget for an already-scheduled
 // warm probe to finish.
 type WarmProbeWaiter interface {

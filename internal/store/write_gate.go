@@ -55,6 +55,8 @@ type writeGate struct {
 	// is how long a writer waits for it instead of writeGateWait.
 	pausedUntil     time.Time
 	pauseForeground func()
+	// limit, when set, stands in for writeGateWait (LimitWriterWait).
+	limit time.Duration
 	// maintRefs counts maintenance holds (MaintenanceHold, migration):
 	// startup work that writes through the gate itself in many steps.
 	// While any hold is active, other writers queue until maintUntil
@@ -144,7 +146,11 @@ type writeGate struct {
 // queueWaitLocked is how long a new writer waits for the gate: the plain
 // busy wait, or until a pause/maintenance deadline when one runs longer.
 func (g *writeGate) queueWaitLocked() time.Duration {
-	wait := max(writeGateWait, time.Until(g.pausedUntil))
+	wait := writeGateWait
+	if g.limit > 0 {
+		wait = g.limit
+	}
+	wait = max(wait, time.Until(g.pausedUntil))
 	if g.maintRefs > 0 {
 		wait = max(wait, time.Until(g.maintUntil))
 	}
@@ -448,6 +454,23 @@ func HoldBackgroundWriters(ctx context.Context, db *sql.DB) (release func()) {
 		return func() {}
 	}
 	return g.holdBackground()
+}
+
+// LimitWriterWait makes a plain writer of db give up after limit instead of
+// writeGateWait, so a test of what outlasts that wait needs no ten seconds.
+// restore undoes it.
+func LimitWriterWait(ctx context.Context, db *sql.DB, limit time.Duration) (restore func()) {
+	g := gateOfDB(ctx, db)
+	if g == nil {
+		return func() {}
+	}
+	set := func(d time.Duration) {
+		g.mu.Lock()
+		g.limit = d
+		g.mu.Unlock()
+	}
+	set(limit)
+	return func() { set(0) }
 }
 
 // BackgroundSection readies a bounded run of background writes made while

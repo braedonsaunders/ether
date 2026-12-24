@@ -547,7 +547,13 @@ func (r *broadcastRegistry) yieldIdleForCapacity(ctx context.Context, except *br
 // A failed cold tune keeps no grace-period encoder running for an absent viewer.
 func (r *broadcastRegistry) discardCold(b *broadcast) {
 	r.mu.Lock()
-	b.startMu.Lock()
+	// An encoder start holds startMu and may wait for a graphics card. Someone
+	// is attaching then, and every other channel needs r.mu meanwhile. If they
+	// fail too, the idle check ends the channel.
+	if !b.startMu.TryLock() {
+		r.mu.Unlock()
+		return
+	}
 	b.mu.Lock()
 	unused := b.viewers == 0 && b.attaching == 0
 	if unused {

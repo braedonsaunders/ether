@@ -394,3 +394,67 @@ func TestLegacyHomeReleaseRefreshClassifiesTVAndTheatricalMovies(t *testing.T) {
 		t.Fatalf("digital browse = %+v, %v", page, err)
 	}
 }
+
+// A film that was never asked about gets its dates once copies turn up or
+// somebody plays it, in every release mode. Without an answer they stay unknown.
+func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	cinema := `"release_date":"2026-12-15","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":3,"release_date":"2026-12-15T00:00:00Z"}]}]}`
+	client := &releaseClient{details: map[int64]*tmdb.MovieDetails{
+		1: releaseDetail(t, `{"id":1,"title":"Cinema",`+cinema+`}`),
+		2: releaseDetail(t, `{"id":2,"title":"Played",`+cinema+`}`),
+		4: releaseDetail(t, `{"id":4,"title":"On TV","release_date":"2026-12-15","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":6,"release_date":"2026-12-15T00:00:00Z"}]}]}}`),
+	}}
+	c, err := New(store.OpenTest(t), client, config.Catalog{}, nil, WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for id := int64(1); id <= 4; id++ {
+		if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, IDs: core.IDs{TMDB: id}, Title: "Movie", Released: now.AddDate(0, 0, -7)}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(id int64) *core.Title {
+		t.Helper()
+		title, err := c.ReadReleaseDates(ctx, core.MovieKey(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return title
+	}
+	if got := read(1); !got.HomeReleaseChecked || !got.TheatricalReleaseKnown || !got.HomeVideoReleased.IsZero() {
+		t.Fatalf("cinema film: checked=%v cinema=%v", got.HomeReleaseChecked, got.TheatricalReleaseKnown)
+	}
+	if got := read(4); !got.HomeReleaseChecked || got.TheatricalReleaseKnown {
+		t.Fatalf("film shown on TV: checked=%v cinema=%v", got.HomeReleaseChecked, got.TheatricalReleaseKnown)
+	}
+	if got := read(3); got.HomeReleaseChecked { // TMDB does not answer
+		t.Fatal("a film without an answer counts as checked")
+	}
+	asked := client.calls
+	read(1)
+	read(3)
+	if client.calls != asked {
+		t.Fatalf("asked %d times more on the same day", client.calls-asked)
+	}
+
+	// What a Play reads. The film was never opened before.
+	if got, err := c.Get(ctx, core.MovieKey(2)); err != nil || !got.HomeReleaseChecked || !got.TheatricalReleaseKnown {
+		t.Fatalf("title at Play: %+v, %v", got, err)
+	}
+	if got, err := c.Get(ctx, core.MovieKey(3)); err != nil || got.HomeReleaseChecked {
+		t.Fatalf("title at Play without an answer: %+v, %v", got, err)
+	}
+
+	// The day after, a home date appears. Only films in cinemas are asked again.
+	now = now.AddDate(0, 0, 2)
+	client.details[1] = releaseDetail(t, `{"id":1,"title":"Cinema","release_date":"2026-12-15","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":3,"release_date":"2026-12-15T00:00:00Z"},{"type":4,"release_date":"2026-12-24T00:00:00Z"}]}]}}`)
+	if n, err := c.recheckCinemaMovies(ctx, 10); err != nil || n != 2 {
+		t.Fatalf("rechecked %d, %v; want the two cinema films", n, err)
+	}
+	if got, err := c.CachedTitle(ctx, core.MovieKey(1)); err != nil || got.HomeVideoReleased.IsZero() {
+		t.Fatalf("new home date not stored: %+v, %v", got, err)
+	}
+}

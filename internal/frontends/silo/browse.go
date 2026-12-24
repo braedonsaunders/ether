@@ -196,7 +196,18 @@ func (i *instance) paintLiveCardArtwork(r *http.Request, credential string, row 
 	}
 }
 
-func (i *instance) buildLiveChannelCards(row frontend.Row) []any {
+// viewerZone is the time zone a request names with ?timezone=, or nil. The
+// server's own zone says nothing about where the viewer watches.
+func viewerZone(r *http.Request) *time.Location {
+	if zone := r.URL.Query().Get("timezone"); zone != "" {
+		if loc, err := time.LoadLocation(zone); err == nil {
+			return loc
+		}
+	}
+	return nil
+}
+
+func (i *instance) buildLiveChannelCards(row frontend.Row, zone *time.Location) []any {
 	items := make([]any, 0, len(row.Entries))
 	for _, entry := range row.Entries {
 		if entry.Kind != frontend.RowEntryLiveChannel || entry.LiveChannel == nil {
@@ -222,11 +233,25 @@ func (i *instance) buildLiveChannelCards(row frontend.Row) []any {
 			}
 		}
 		i.rememberLiveCard(id, liveChannelCardMeta{title: title, overview: channel, runtime: runtime})
+		// The card names the channel once. The programme on air, its times and
+		// the guide synopsis go in the overview, which the hero shows.
+		onAir := ""
+		if ch.Current != nil && ch.Current.Title != "" {
+			onAir = ch.Current.Title
+			// Airtimes only in a zone the viewer named: the server's zone
+			// would show a viewer elsewhere the wrong hour.
+			if zone != nil && ch.Current.End.After(ch.Current.Start) {
+				onAir += " · " + ch.Current.Start.In(zone).Format("15:04") + "–" + ch.Current.End.In(zone).Format("15:04")
+			}
+			if summary := strings.TrimSpace(ch.Current.Summary); summary != "" {
+				onAir += "\n" + summary
+			}
+		}
 		items = append(items, map[string]any{
-			"content_id": id, "play_content_id": id, "title": title, "type": "episode",
-			"overview": channel, "year": 0, "runtime": runtime,
+			"content_id": id, "play_content_id": id, "title": ch.Name, "type": "movie",
+			"overview": onAir, "year": 0, "runtime": runtime,
 			"genres": []string{}, "keywords": []string{}, "studios": []string{},
-			"rating_tmdb": float64(0), "status": "matched", "series_title": channel,
+			"rating_tmdb": float64(0), "status": "matched", "series_title": "",
 			"item_source": "live",
 			"user_state":  map[string]any{"played": false, "is_favorite": false, "in_watchlist": false, "not_interested": false},
 		})
@@ -477,13 +502,26 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	var later []projectedSection
+	if layout {
+		n := min(include, len(projected))
+		projected, later = projected[:n], projected[n:]
+	}
+	if view == "" && rowID == "" {
+		projected, err = i.fillNextUp(r, v, projected, limit)
+		if err != nil {
+			i.logSectionError("next-up", placement, native, "", err)
+			partial = true
+		}
+	}
 	var entries []any
 	if layout {
-		entries = make([]any, 0, len(projected))
-		for _, section := range projected {
-			entries = append(entries, section.metadata)
+		entries = make([]any, 0, len(projected)+len(later))
+		for _, list := range [][]projectedSection{projected, later} {
+			for _, section := range list {
+				entries = append(entries, section.metadata)
+			}
 		}
-		projected = projected[:min(include, len(projected))]
 	}
 	for n := range projected {
 		section := &projected[n]
@@ -544,7 +582,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		var items []any
 		var e error
 		if row.Purpose == frontend.RowLive {
-			items = i.buildLiveChannelCards(row)
+			items = i.buildLiveChannelCards(row, viewerZone(r))
 			i.paintLiveCardArtwork(r, credential, row, items)
 			if len(items) == 0 {
 				continue

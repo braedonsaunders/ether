@@ -372,6 +372,7 @@ type RowLiveChannel struct {
 type RowProgramme struct {
 	ID, Title, EpisodeTitle string
 	Rating                  string
+	Summary                 string // guide synopsis
 	Start, End              time.Time
 	Season, Episode         int
 	Item                    core.RatingKey

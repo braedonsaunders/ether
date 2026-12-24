@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 )
 
 func inputHarness(t *testing.T) (*harness, *core.PlaySession, core.SourceRetirement) {
@@ -255,6 +256,54 @@ func TestEncoderInputExactGenerationAndLegacyWire(t *testing.T) {
 	}
 	if _, err := h.m.ReserveEncoderInput(context.Background(), replacement.ID, outcome); err == nil {
 		t.Fatal("stale outcome minted on replacement")
+	}
+}
+
+func TestScopedSubtitleRangePreservesCooldownAfterPartialRead(t *testing.T) {
+	h, ps, outcome := inputHarness(t)
+	g := h.m.lookup(ps.ID).current()
+	// This test observes the current generation's HTTP responses directly.
+	g.backgroundFailover.Store(true)
+	scope := inputLease(t, h.m, ps.ID, outcome)
+	if err := scope.ClaimInput(func(error) {}); err != nil {
+		t.Fatal(err)
+	}
+	input := h.m.urlFor(g)
+	headers, err := scope.HeadersForInput(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readCooldown := scope.SubtitleInputCooldown(input)
+	if readCooldown == nil || readCooldown() != nil {
+		t.Fatal("expected an authorized input with no prior cooldown")
+	}
+	until := time.Now().Add(4 * time.Minute)
+	throttle := &core.SourceCooldownError{Account: "fixture", Until: until, Cause: debrid.ErrRateLimited}
+	h.engine.releases[g.releaseID()].setFail(9004, g.src.Size(), throttle)
+	fetch := func(query, offset string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, input+query, nil)
+		r.Header.Set("Range", "bytes="+offset+"-9009")
+		r.Header.Set(core.EncoderInputScopeHeader, headers[core.EncoderInputScopeHeader])
+		r.SetPathValue("session", ps.ID)
+		r.SetPathValue("token", g.token)
+		w := httptest.NewRecorder()
+		h.m.serveLoopback(w, r)
+		return w
+	}
+	// The index read may stop for somebody else's pause: it says nothing about
+	// this link.
+	fetch("?background=1&subtitle=1", "9004")
+	if err := readCooldown(); err != nil {
+		t.Fatalf("cooldown after the index read = %v", err)
+	}
+	if partial := fetch("?subtitle=1", "9000"); partial.Code != http.StatusPartialContent || partial.Body.Len() != 4 {
+		t.Fatalf("partial read = %d with %d bytes", partial.Code, partial.Body.Len())
+	}
+	if err := readCooldown(); !errors.Is(err, debrid.ErrRateLimited) || !core.SourceRetryAt(err).Equal(until) {
+		t.Fatalf("cooldown after committed response = %v", err)
+	}
+	if refused := fetch("?subtitle=1", "9004"); refused.Code != http.StatusTooManyRequests || refused.Header().Get("Retry-After") == "" {
+		t.Fatalf("refused read = %d, headers %v", refused.Code, refused.Header())
 	}
 }
 

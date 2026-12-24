@@ -116,6 +116,9 @@ func (s subtitleSurface) ProjectSourceTracks(ctx context.Context, request fronte
 }
 
 func (a *App) prepareDetailTracks(title *core.Title, user *core.User, caps core.ClientCaps, rel core.Release, info core.MediaInfo) {
+	if a.markers != nil && title != nil {
+		a.markers.WarmForViewer(title.Key, info) // so that Play has them without waiting
+	}
 	if a.subtitles == nil || !a.subtitles.Enabled() || title == nil || user == nil || caps.ClientID == "" {
 		return
 	}

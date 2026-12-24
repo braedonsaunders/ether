@@ -726,6 +726,7 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 	var anchor core.Release
 	positional := positionalMenu(req)
 	var pool positionalPool
+	savedRows := false // the fixed rows show saved copies until a search ran
 	var autoRemembered bool
 	var autoReason core.AutoSelectionReason
 	var titleVC *ViewerChoice
@@ -760,6 +761,13 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 				live = results
 			}
 			pool = s.positionalMenuPool(ctx, req, profile, langVersions, live, searchWarm)
+			if pool.listsEmptyRows && !pool.known && len(saved) > 0 {
+				// A copy kept from before this title had a release set (an
+				// earlier version of Ether stored none) stands in the row
+				// of its resolution. The first search settles the rows.
+				pool = s.positionalMenuPool(ctx, req, profile, langVersions, saved, false)
+				pool.known, savedRows = false, true
+			}
 		}
 		// all is every release Auto may present: the search (for a
 		// positional menu with a known set, the set: it holds every
@@ -1001,10 +1009,14 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 		keepUpperTier := slot.Ordinal == 0 && webCopyOnly && anchorHeight > 0 && slot.Height > anchorHeight
 		unfilledOrdinalTier := labels && req.Client.Protocol == "plex" && slot.Kind == "tier" && slot.Ordinal > 0
 		if positional {
-			// A positional menu lists a row only while a file fills it: an
-			// empty row is never listed, so no client can pick one (#1730).
-			// Which rows lead the list is decided by positionalLayout.
-			if i != 0 && pick.ID == "" {
+			// Plex always lists the profile's resolution rows, so a title
+			// nobody searched yet offers them and no row moves once a file
+			// fills one (#1913). An empty one says only which resolution it
+			// stands for; Play searches for it. Any other row has no
+			// resolution of its own to name and is listed only while a file
+			// fills it (#1730), as is every row for other clients.
+			always := pool.listsEmptyRows && fixedPositionalSlot(slot)
+			if i != 0 && (pick.ID == "" || savedRows) && !always {
 				continue
 			}
 		} else if i != 0 && pick.ID == "" && ((searchWarm && !keepUpperTier) || unfilledOrdinalTier) {

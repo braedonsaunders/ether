@@ -211,8 +211,16 @@ func (pass *resolvePass) tryCachedCopy() passAnswer {
 		title: func() bool { return s.viewerTitleChoiceForResolve(pass.ctx, pass.req, pass.skipIDs) != nil },
 		show:  func() bool { return s.viewerShowChoiceForResolve(pass.req) != nil }}) && knownCopyOnly(pass.ctx, pass.req, pass.profile) {
 		search := s.cachedSearchRequest(pass.title)
+		// A file the owner has plays before any copy Ether fetched earlier.
+		mayHaveLocal := s.mayHaveLocalFileFor(pass.ctx, search)
+		if mayHaveLocal {
+			if answer := pass.tryLocalFile(); answer.done {
+				return answer
+			}
+			pass.localTried = true
+		}
 		readLocalFiles := func(ctx context.Context) []core.Release {
-			if !s.mayHaveLocalFileFor(ctx, search) {
+			if !mayHaveLocal {
 				return nil
 			}
 			return s.localFilesFor(ctx, search)
@@ -229,6 +237,9 @@ func (pass *resolvePass) tryCachedCopy() passAnswer {
 
 // tryLocalFile plays a file the owner already has before searching.
 func (pass *resolvePass) tryLocalFile() passAnswer {
+	if pass.localTried {
+		return nextStage
+	}
 	s := pass.s
 	pass.search = s.explicitNumberedRequest(pass.ctx, s.searchRequest(pass.ctx, pass.title))
 	mayHaveLocal := !pass.streamOnly && s.mayHaveLocalFileFor(pass.ctx, pass.search)

@@ -410,13 +410,27 @@ type releasePage struct {
 	err        error
 }
 
+// hasOnlineReleaseRoots reports whether any folder is online, from memory. A
+// folder is added inside the caller's transaction (AddFolderSources), so
+// nothing here sees the commit. Once this process has added one, "none" is
+// therefore asked again each time and only "some" is remembered; every other
+// change of a folder goes through notifyAvailabilityChanged after its commit.
 func (s *Service) hasOnlineReleaseRoots(ctx context.Context) (bool, error) {
-	return s.onlineRoots.Read(ctx, func() (bool, error) {
+	load := func() (bool, error) {
 		var found bool
 		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM local_roots r`+
 			RootNodeJoinSQL+` WHERE `+RootOnlineSQL+`<>0)`, s.nodeID).Scan(&found)
 		return found, err
-	})
+	}
+	online, err := s.onlineRoots.Read(ctx, load)
+	if err != nil || online || !s.folderAdded.Load() {
+		return online, err
+	}
+	online, err = load()
+	if online {
+		s.onlineRoots.Invalidate()
+	}
+	return online, err
 }
 
 // WithReleasePage preloads local versions for a page using the same indexed
@@ -734,10 +748,10 @@ func (s *Service) AbsolutePath(ctx context.Context, fileID int64) (string, Root,
 func (s *Service) libraryFilePath(ctx context.Context, fileID int64) (string, Root, File, error) {
 	var root Root
 	var online, network int
-	f, err := scanFile(s.db.QueryRowContext(ctx, `SELECT f.*, r.id, r.library_id, r.path, r.binding_generation, COALESCE(nr.network, r.network), `+RootOnlineSQL+`
+	f, err := scanFile(s.db.QueryRowContext(ctx, `SELECT f.*, r.id, r.library_id, r.path, r.link_mount, r.binding_generation, COALESCE(nr.network, r.network), `+RootOnlineSQL+`
 		FROM (SELECT `+fileCols+` FROM local_files WHERE id=?) f
 		JOIN local_roots r ON r.id=f.root_id`+RootNodeJoinSQL, fileID, s.nodeID),
-		&root.ID, &root.LibraryID, &root.Path, &root.generation, &network, &online)
+		&root.ID, &root.LibraryID, &root.Path, &root.LinkMount, &root.generation, &network, &online)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", Root{}, File{}, ErrNotFound
 	}

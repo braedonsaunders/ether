@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"reflect"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -1455,7 +1454,7 @@ func (p *searchPreparation) attach(cs []candidate) {
 		if original, ok := p.releases[r.ID]; ok && original.Name == r.Name && original.Size == r.Size && original.NZBURL == r.NZBURL && original.Protocol == r.Protocol {
 			check := p.byID[r.ID]
 			// Full discovery can refine the file to select from a pack.
-			if protocolOf(r) == core.ProtocolUsenet && (original.NZBRef != r.NZBRef || !reflect.DeepEqual(original.Target, r.Target)) {
+			if protocolOf(r) == core.ProtocolUsenet && (original.NZBRef != r.NZBRef || !original.Target.SameFile(r.Target)) {
 				return
 			}
 			c.prepared = check

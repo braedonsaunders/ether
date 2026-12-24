@@ -779,6 +779,12 @@ func designerHomeClient(pr *Request) bool {
 	return plexWebClient(pr) || pinnedHomeClient(pr)
 }
 
+// singlePinHomeClient reports the apps known to ask the global Continue Watching
+// route only for Home, so that one directory there is their only pin and not a
+// library's own page. Plex Web's script does; another app joins once its
+// requests have been seen.
+func singlePinHomeClient(pr *Request) bool { return plexWebClient(pr) }
+
 // buildScopedHomeHubs projects Home rows into Plex's pinned directories.
 // Plex Web also uses the unpinned single-library form of /hubs/promoted
 // for the library's Recommended tab.
@@ -792,18 +798,21 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	allowedSecs := s.allowedContentSections(ctx, pr.User, dirIDs)
 	composed := s.designerPageActive()
 	splitHome := splitContinueHomeScope(pr, q)
+	// A library page names one directory. Only Home names several, and some
+	// apps send that list as their pins without pinnedContentDirectoryID.
+	directoryList := strings.Contains(rawDir, ",")
 	pinIndependentHome := composed && designerHomeClient(pr) &&
-		(splitHome || q.Has("pinnedContentDirectoryID") || rawDir == "" && q.Has("contentDirectoryID"))
+		(splitHome || directoryList || q.Has("pinnedContentDirectoryID") || rawDir == "" && q.Has("contentDirectoryID"))
 	if len(allowedSecs) == 0 && !wantPlaylists && !(pinIndependentHome && rawDir == "") {
 		mc := hubContainer()
 		finalizeHomeHubs(pr, mc, count, nil)
 		return homeBuild{mc: mc}
 	}
-	perDirectory := !strings.Contains(rawDir, ",")
+	perDirectory := !directoryList
 	shelves := promotedOnly && perDirectory && len(allowedSecs) == 1 && isVideoSection(allowedSecs[0]) && !wantPlaylists && s.wantsCollectionShelves(pr)
 	rawPinned := strings.TrimSpace(q.Get("pinnedContentDirectoryID"))
 	pinned := rawPinned
-	if splitHome && !q.Has("pinnedContentDirectoryID") {
+	if (splitHome || pinIndependentHome && directoryList) && !q.Has("pinnedContentDirectoryID") {
 		pinned = rawDir
 	}
 	if shelves && pinned == "" {
@@ -827,7 +836,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		// Clients that stack one response per pin receive Home in the first
 		// visible pin's response. An empty directory request can carry Home
 		// directly, including when the client has no pins.
-		if rawDir != "" && !strings.Contains(rawDir, ",") && len(explicitPinnedSecs) > 0 &&
+		if rawDir != "" && perDirectory && len(explicitPinnedSecs) > 0 &&
 			(len(allowedSecs) == 0 || allowedSecs[0].ID != explicitPinnedSecs[0].ID) {
 			mc := hubContainer()
 			finalizeHomeHubs(pr, mc, count, nil)

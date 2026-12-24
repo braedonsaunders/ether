@@ -304,6 +304,7 @@ type CollectionDetails struct {
 type MultiResult struct {
 	ID               int64   `json:"id"`
 	Adult            bool    `json:"adult"`
+	Video            bool    `json:"video"` // see Movie.Video
 	MediaType        string  `json:"media_type"`
 	Title            string  `json:"title"`
 	Name             string  `json:"name"`
@@ -323,7 +324,7 @@ type MultiResult struct {
 }
 
 func (m MultiResult) AsMovie() Movie {
-	return Movie{ID: m.ID, Adult: m.Adult, Title: cmp.Or(m.Title, m.Name), OriginalTitle: cmp.Or(m.OriginalTitle, m.OriginalName),
+	return Movie{ID: m.ID, Adult: m.Adult, Video: m.Video, Title: cmp.Or(m.Title, m.Name), OriginalTitle: cmp.Or(m.OriginalTitle, m.OriginalName),
 		Overview: m.Overview, PosterPath: m.PosterPath, BackdropPath: m.BackdropPath, ReleaseDate: m.ReleaseDate,
 		GenreIDs: m.GenreIDs, OriginalLanguage: m.OriginalLanguage, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount, MediaType: m.MediaType}
 }

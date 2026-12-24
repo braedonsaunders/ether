@@ -59,6 +59,12 @@ func pluginTitleRequestPredicate(d store.Dialect, q BrowseQuery, decl plugins.Me
 		match, bind := sharefilter.OwnerTagMatchSQL([]string{memberKeySQL(q.CollectionID > 0)}, f.Tags)
 		add(match, bind...)
 	}
+	if len(f.TagNames) > 0 {
+		// Plugin titles carry no provider keywords: a tag name matches their
+		// owner tags only.
+		match, bind := sharefilter.OwnerTagMatchSQL([]string{memberKeySQL(q.CollectionID > 0)}, f.TagNames)
+		add(match, bind...)
+	}
 	year := projectedTitleYear(d)
 	if f.YearFrom > 0 {
 		add(year+">=?", f.YearFrom)

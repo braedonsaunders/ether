@@ -1456,6 +1456,14 @@ type and flags invalid patterns before you save. Matched channels inherit the
 group's **Show in apps** and unrated content-rating settings automatically,
 including channels a provider adds on a later refresh.
 
+### Channel logos from your own network
+
+Ether loads a channel logo from the internet or from the channel's own source.
+If your logos are on another device in your network, such as a NAS or a Forgejo
+server, enter its address and port in the Live TV settings, in
+**Local addresses for channel logos**, for example `192.168.1.70:3000`. Only channel
+logos may load from there, and only from the addresses you enter.
+
 ### Channel logos on Apple TV
 
 Plex for Apple TV shows guide channel logos only when Plex's online image

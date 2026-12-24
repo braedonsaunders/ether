@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Gauge,
 } from "lucide-react";
+import { NumberInput } from "../../../../components/fields";
 import { ToolButton } from "./InsertBar";
 import { t } from "../../../../i18n";
 import { studio, type StyleScene, type LibraryAsset } from "../studio-model";
@@ -469,16 +470,13 @@ export function Timeline(p: {
                     {(["start", "amplitude", "speed"] as const).map((field) => (
                       <label key={field}>
                         {propertyName(field)}
-                        <Input
-                          type="number"
+                        <NumberInput
                           value={params[field] ?? 0}
-                          onChange={(e) =>
+                          onChange={(n) =>
                             edit(l.id, (old) => ({
                               ...old,
                               behave: old.behave?.map((v, j) =>
-                                i === j
-                                  ? { [kind]: { ...params, [field]: Number(e.target.value) } }
-                                  : v,
+                                i === j ? { [kind]: { ...params, [field]: n } } : v,
                               ),
                             }))
                           }

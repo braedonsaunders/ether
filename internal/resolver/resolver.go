@@ -1313,8 +1313,7 @@ func flightKey(req core.ResolveRequest, profile core.QualityProfile) string {
 }
 
 func playbackSearch(ctx context.Context) bool {
-	return (core.IndexerPurpose(ctx) == core.IndexerPurposePlayback || core.ExplicitPlay(ctx)) &&
-		!core.SpeculativeIndexerWork(ctx) && !core.UnattendedIndexerSearch(ctx)
+	return core.AttendedPlay(ctx)
 }
 
 // A remembered miss must not delay an interactive lookup. Cached candidates
@@ -2336,6 +2335,7 @@ type rankEnv struct {
 	exclusions             core.ReleaseExclusions
 	skipPreference         string // a preferred release this resolve already tried
 	feedRejections         map[core.RatingKey][]core.Release
+	slowPlayback           *slowPlaybackHistory // read for all releases that are ranked one by one
 	rcfg                   config.Resolver
 	lang                   string
 	wanted, accepted       []string
@@ -2662,7 +2662,11 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	}
 	var playbackHistory slowPlaybackHistory
 	if !env.descriptorOnly && !env.cacheFit && !req.Client.Download && req.Client.BroadcastBitrateKbps == 0 {
-		playbackHistory = s.slowPlaybackHistory(ctx, t.Key, targeted, now)
+		if env.slowPlayback != nil {
+			playbackHistory = *env.slowPlayback
+		} else {
+			playbackHistory = s.slowPlaybackHistory(ctx, t.Key, targeted, now)
+		}
 	}
 	var matched []core.Release
 	anyProbedAudio := false
@@ -4296,6 +4300,8 @@ func withTarget(rel core.Release, sreq core.SearchRequest) core.Release {
 		target.FileName, target.BroadcastDate = rel.FileName, broadcastDate
 		if sreq.Season == 0 {
 			target.ShowTitles, target.SpecialTitles = specialShowTitles(sreq), sreq.SpecialTitles
+		} else {
+			target.PackTitles = specialShowTitles(sreq)
 		}
 		target.AbsoluteEpisode = releaseparse.AnimeSearchEpisode(sreq)
 		target.Cour, target.CourEpisode, target.Anime = sreq.Cour, sreq.CourEpisode, sreq.Anime
@@ -4322,6 +4328,8 @@ func withTarget(rel core.Release, sreq core.SearchRequest) core.Release {
 	}
 	if sreq.Season == 0 {
 		target.ShowTitles, target.SpecialTitles = specialShowTitles(sreq), sreq.SpecialTitles
+	} else {
+		target.PackTitles = specialShowTitles(sreq)
 	}
 	if rel.Info.FullSeason || rel.UsenetEpisodePack() {
 		target.PackID = rel.ID

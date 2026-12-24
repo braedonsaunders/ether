@@ -201,22 +201,37 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 			idle = 0
 			continue
 		}
-		if idle++; idle < 30 || !a.integrityChecking.CompareAndSwap(false, true) {
+		if idle++; idle < 30 {
 			continue
 		}
-		result, err := a.checkUpgrade(ctx, path)
-		a.integrityChecking.Store(false)
 		idle = 0
+		// One try. A check that does not finish, or gave way to maintenance,
+		// is left to the nightly one: the marker stays until a check passes.
+		if !a.checkDue(ctx, time.Now()) || !store.MigrationScanPending(path) {
+			scan = false
+			continue
+		}
+		check := a.startCheckRun(ctx)
+		if check == nil {
+			continue
+		}
+		a.upgradeCheck.Store(true)
+		result, err := a.checkUpgrade(check.ctx)
+		gaveWay := check.ctx.Err() != nil
+		a.upgradeCheck.Store(false)
+		check.end()
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
-			a.log.Warn("database: will retry post-upgrade integrity check", "err", err)
+		if errors.Is(err, errIntegrityDeferred) {
 			continue
 		}
-		a.recordIntegrity(result)
-		scan = store.MigrationScanPending(path)
-		if !result.OK {
+		if err != nil && !gaveWay && !errors.Is(err, store.ErrCheckUnfinished) && !errors.Is(err, store.ErrCheckNotBegun) {
+			a.log.Warn("database: the check after the upgrade could not run; maintenance checks at night", "err", err)
+		}
+		a.publishDashboard()
+		scan = false
+		if err == nil && !result.OK {
 			return
 		}
 	}
@@ -237,7 +252,9 @@ func (a *App) serveOnlineWork(ctx context.Context) {
 	})
 }
 
-func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, error) {
+// checkUpgrade is the check after an upgrade. It pauses while a client waits or
+// somebody watches, within the time every check has.
+func (a *App) checkUpgrade(ctx context.Context) (store.Integrity, error) {
 	if a.databaseIntegrityDeferred(ctx) {
 		return store.Integrity{}, errIntegrityDeferred
 	}
@@ -258,7 +275,7 @@ func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, e
 		}
 	}()
 	defer func() { cancel(); <-done }()
-	return store.CheckUpgrade(scan, a.db, path, func() bool { return playing.Load() || a.sqliteReadGate.ClientBusy() })
+	return a.runCheck(scan, func() bool { return playing.Load() || a.sqliteReadGate.ClientBusy() })
 }
 
 // upgradeProblem says why the online upgrade is not getting anywhere, "" when

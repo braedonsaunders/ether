@@ -1378,6 +1378,9 @@ func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds m
 					}
 				}
 			}
+			if until, waits := s.guideWaits.Load(srcs[i].ID); waits && next.Before(until.(time.Time)) {
+				next = until.(time.Time) // old guides are still being removed
+			}
 			srcs[i].NextRefresh = &next
 		}
 	}
@@ -1405,6 +1408,7 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 	if err != nil {
 		return Source{}, err
 	}
+	defer s.startGuideCleanup() // after the release: it needs the lease
 	defer release()
 	src, err := s.storedSourceByID(ctx, id)
 	if err != nil {
@@ -1425,7 +1429,7 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		if reason == "activity" {
 			due = s.activityRefreshDue(src, s.o.Now())
 		}
-		if !due {
+		if !due || s.waitForGuideCleanup(ctx, id) {
 			return src, nil
 		}
 	}
@@ -1625,7 +1629,7 @@ func (s *Service) refreshLoop() {
 			case <-s.serviceContext().Done():
 				return
 			case <-reclaim:
-				s.reclaimIdleGuides(s.serviceContext())
+				s.startGuideCleanup()
 			case <-s.sourceWake:
 			case <-s.activityWake:
 				if !s.noActivitySources.Load() {
@@ -1647,7 +1651,7 @@ func (s *Service) refreshLoop() {
 				default:
 				}
 			}
-			s.reclaimIdleGuides(s.serviceContext())
+			s.startGuideCleanup()
 		case <-s.sourceWake:
 			if !timer.Stop() {
 				select {

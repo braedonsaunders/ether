@@ -49,11 +49,11 @@ func TestHomeOnNowUsesGuideChannels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("GET", "/api/v2/home/sections", nil)
+	r := httptest.NewRequest("GET", "/api/v2/home/sections?timezone=Europe/Paris", nil)
 	r.Header.Set("Authorization", "Bearer grant")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section_type":"live"`) || !strings.Contains(w.Body.String(), `"title":"On Now"`) || !strings.Contains(w.Body.String(), `"title":"Evening News"`) || !strings.Contains(w.Body.String(), `"series_title":"2 News"`) || !strings.Contains(w.Body.String(), `"item_source":"live"`) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section_type":"live"`) || !strings.Contains(w.Body.String(), `"title":"On Now"`) || !strings.Contains(w.Body.String(), `"title":"News"`) || !strings.Contains(w.Body.String(), `"overview":"Evening News · 13:00–14:00"`) || strings.Contains(w.Body.String(), `"title":"2 News"`) || !strings.Contains(w.Body.String(), `"item_source":"live"`) {
 		t.Fatalf("on now %d %s", w.Code, w.Body.String())
 	}
 	id, err := ids.StringGUID(ids.Channel, "news")
@@ -371,7 +371,7 @@ func TestEmptyHomeStaysOnExperienceRows(t *testing.T) {
 func TestBrowseAndMutationsUseViewer(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 5}
 	key := frontend.RatingKey(1000000000000001)
-	var played frontend.RatingKey
+	var played, dismissed frontend.RatingKey
 	var excluded bool
 	ident := frontendtest.Identity{ResolveFunc: func(_ context.Context, s string) (*frontend.Viewer, error) {
 		if s != "grant" {
@@ -403,6 +403,15 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 		}
 		played = k
 		return nil
+	}, RemoveFromContinueFunc: func(_ context.Context, v *frontend.Viewer, k frontend.RatingKey) error {
+		if v.ID != 5 {
+			t.Fatal("wrong dismissal owner")
+		}
+		if k != key {
+			return frontend.ErrNotFound
+		}
+		dismissed = k
+		return nil
 	}, SetNotInterestedFunc: func(_ context.Context, v *frontend.Viewer, k frontend.RatingKey, on bool) error {
 		if v.ID != 5 {
 			t.Fatal("wrong exclusion owner")
@@ -418,7 +427,7 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := func(method, path string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, path, nil)
+		r := httptest.NewRequest(method, path, strings.NewReader(`{"progress_updated_at":"2026-12-21T09:00:00.000Z","series_id":"series"}`))
 		r.Header.Set("Authorization", "Bearer grant")
 		w := httptest.NewRecorder()
 		inst.Handler().ServeHTTP(w, r)
@@ -463,6 +472,15 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 	}
 	if w := call("PUT", "/api/v2/not-interested/"+ids.RatingKeyGUID(key+1)); w.Code != 404 || excluded {
 		t.Fatalf("hidden exclusion %d", w.Code)
+	}
+	if w := call("PUT", "/api/v2/home/dismissals/next_up/"+ids.RatingKeyGUID(key)); w.Code != 204 || dismissed != key {
+		t.Fatalf("dismiss %d %d", w.Code, dismissed)
+	}
+	if w := call("PUT", "/api/v2/home/dismissals/watchlist/"+ids.RatingKeyGUID(key)); w.Code != 404 {
+		t.Fatalf("unknown dismissal surface %d", w.Code)
+	}
+	if w := call("PUT", "/api/v2/home/dismissals/continue_watching/"+ids.RatingKeyGUID(key+1)); w.Code != 404 {
+		t.Fatalf("hidden dismissal %d", w.Code)
 	}
 }
 

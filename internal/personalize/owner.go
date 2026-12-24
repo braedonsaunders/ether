@@ -1065,8 +1065,8 @@ func (e *Engine) ViewerStats(ctx context.Context, userIDs []int64) (map[int64]co
 	return out, nil
 }
 
-func (e *Engine) refreshViewerStats(ctx context.Context) error {
-	ctx = store.WithBackgroundDB(ctx)
+func (e *Engine) refreshViewerStats(ctx context.Context, first bool) error {
+	ctx = homeBuildDB(ctx, first)
 	unlock, acquired, err := store.TrySessionLock(ctx, e.opts.DB, "home-viewer-stats")
 	if err != nil || !acquired {
 		return err

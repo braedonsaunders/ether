@@ -33,7 +33,7 @@ func TestEndedStremioPlayAppearsInViewerActivity(t *testing.T) {
 	if err != nil || len(recent) != 1 || recent[0].Title.Key != key || recent[0].Completed || recent[0].Progress != 0 {
 		t.Fatalf("recent activity = %+v, %v", recent, err)
 	}
-	if err := h.e.refreshViewerStats(ctx); err != nil {
+	if err := h.e.refreshViewerStats(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	totals, err := h.e.ViewerStats(ctx, []int64{1, viewerID})

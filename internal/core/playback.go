@@ -726,6 +726,18 @@ func IsPlaybackProbe(ctx context.Context) bool {
 	return ctx.Value(playbackProbeKey{}) == true
 }
 
+type awaitedProbeKey struct{}
+
+// WithAwaitedProbe marks a probe open whose result a viewer who pressed Play
+// is waiting for. NZBProbeOpener then never reads behind background work.
+func WithAwaitedProbe(ctx context.Context) context.Context {
+	return context.WithValue(ctx, awaitedProbeKey{}, true)
+}
+
+func IsAwaitedProbe(ctx context.Context) bool {
+	return ctx.Value(awaitedProbeKey{}) == true
+}
+
 type playbackDeliveryKey struct{}
 
 // WithPlaybackDelivery identifies a media fetch that can start playback.

@@ -323,8 +323,12 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 				ready = <-planCh
 				gotPlan = true
 				trace.Plan = ready.elapsed
-				if IsRejection(ready.err) || errors.Is(ready.err, core.ErrSourceLayoutUnknown) {
+				if IsRejection(ready.err) {
 					return false, ready.err
+				}
+				if errors.Is(ready.err, core.ErrSourceLayoutUnknown) {
+					// The plan may have seen cancelStats before the reason.
+					return false, fmt.Errorf("%w: %w", core.ErrSourceLayoutUnknown, ctx.Err())
 				}
 			}
 			if needsIdentification && ready.p == nil {

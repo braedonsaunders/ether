@@ -51,7 +51,7 @@ func (m *Manager) stagedHealthGate(ctx context.Context, s *session, g *generatio
 			return nil
 		}
 	}
-	if errors.Is(check.Await(ctx), core.ErrArticleMissing) {
+	if errors.Is(check.AwaitForViewer(ctx), core.ErrArticleMissing) {
 		return core.ErrArticleMissing
 	}
 	return ctx.Err()

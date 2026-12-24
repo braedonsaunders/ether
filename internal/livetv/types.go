@@ -202,14 +202,19 @@ type Channel struct {
 	SuppressedAutoBackups []string           `json:"suppressedAutoBackups,omitempty"`
 	OwnerStreamSources    bool               `json:"ownerStreamSources,omitempty"`
 	InputMerge            *ChannelInputMerge `json:"inputMerge,omitempty"`
-	MergedInto            string             `json:"mergedInto,omitempty"`
-	Group                 string             `json:"group,omitempty"`
-	CustomGroup           bool               `json:"customGroup,omitempty"` // preserve owner grouping on provider refresh
-	Epoch                 time.Time          `json:"epoch"`
-	Seed                  int64              `json:"seed"`
-	Shuffle               bool               `json:"shuffle"`
-	Items                 []Item             `json:"items"`
-	Blocks                []Block            `json:"blocks,omitempty"`
+	// OwnerInputOrder lists the input IDs of a channel with merge rules in the
+	// order the owner dragged them to, and is empty until then. New feeds go to
+	// the end. A feed that is gone keeps its place for when the provider lists
+	// it again. The order ends with the rules.
+	OwnerInputOrder []string  `json:"ownerInputOrder,omitempty"`
+	MergedInto      string    `json:"mergedInto,omitempty"`
+	Group           string    `json:"group,omitempty"`
+	CustomGroup     bool      `json:"customGroup,omitempty"` // preserve owner grouping on provider refresh
+	Epoch           time.Time `json:"epoch"`
+	Seed            int64     `json:"seed"`
+	Shuffle         bool      `json:"shuffle"`
+	Items           []Item    `json:"items"`
+	Blocks          []Block   `json:"blocks,omitempty"`
 	// Collection/Filter/Sources are expanded into a stable item snapshot when saved.
 	Collection core.RatingKey  `json:"collection,omitempty"`
 	Filter     *core.Filter    `json:"filter,omitempty"`
@@ -534,7 +539,8 @@ type Options struct {
 	HTTPClient            *http.Client
 	LogoHTTP              *http.Client // optional test transport for the logo index; nil uses the guarded client
 	LogoIndexURL          func() string
-	HealthSweepMinutes    func() int // 0 defaults to 15; negative disables
+	LogoHosts             func() []string // owner-approved LAN hosts for channel logos; nil trusts none
+	HealthSweepMinutes    func() int      // 0 defaults to 15; negative disables
 	TimeshiftMinutes      func() int
 	TimeshiftBudgetBytes  func() int64
 	TimeshiftDir          string

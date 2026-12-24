@@ -702,6 +702,13 @@ export function remoteHealth(v: unknown): HealthItem {
         ),
       ],
     };
+  if (v.containerOnly === true)
+    return {
+      ...base,
+      level: "warn",
+      summary: t("Plex apps can't reach this server"),
+      details: [...details, containerAddressNote(v)],
+    };
   if (str(v.lastPublishError))
     return {
       ...base,
@@ -819,6 +826,17 @@ export function remoteHealth(v: unknown): HealthItem {
   }
   if (lastCheck) details.push(lastCheck);
   return { ...base, level: "off", summary: t("Local network only"), details };
+}
+
+/** Why nothing on the home network finds a server that knows only its container's address. */
+export function containerAddressNote(v: Record<string, unknown>): string {
+  const lan = Array.isArray(v.lanAddresses)
+    ? v.lanAddresses.filter((a) => typeof a === "string")
+    : [];
+  return t(
+    "Ether runs in a container and only knows its address there, {address}. Add the address of the computer it runs on under Custom server URLs, for example {example}.",
+    { address: lan.join(", "), example: "http://192.168.1.10:32400" },
+  );
 }
 
 /** Custom routes plex.tv was actually given: Connection.Custom whose URI was published. */

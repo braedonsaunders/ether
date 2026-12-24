@@ -73,6 +73,19 @@ const (
 	qualityTierSD      = 4
 )
 
+// heightQualityTier is the tier of a measured picture.
+func heightQualityTier(height int) (int, string) {
+	switch heightToStep(height) {
+	case 6:
+		return qualityTier4K, "4K"
+	case 4:
+		return qualityTierFHD, "FHD"
+	case 3:
+		return qualityTierHD, "HD"
+	}
+	return qualityTierSD, "SD"
+}
+
 func streamQualityTier(names ...string) (int, string) {
 	best := qualityTierUnknown
 	sawSD := false
@@ -311,11 +324,43 @@ func orderedMergeChannels(cs []Channel) []Channel {
 	return donors
 }
 
-func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGroup, ranks map[string]int) channelMergePlan {
+// keepInputPlaces returns the order now, with the inputs that only before knows
+// put back behind the one they followed. The number kept is bounded: a provider
+// can invent new inputs at every refresh.
+func keepInputPlaces(now, before []string) []string {
+	out := slices.Clone(now)
+	if len(out) == 0 {
+		return slices.Clone(before)
+	}
+	for i, id := range before {
+		if len(out) >= 4*MaxChannelInputs {
+			break
+		}
+		if slices.Contains(out, id) {
+			continue
+		}
+		at := 0
+		if i > 0 {
+			at = slices.Index(out, before[i-1]) + 1
+		}
+		out = slices.Insert(out, at, id)
+	}
+	return out
+}
+
+// measuredHeight is the picture height Ether has seen on a channel's input, 0
+// when it never opened it.
+type measuredHeight func(channelID string, src StreamSource) int
+
+func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGroup, ranks map[string]int, height measuredHeight) channelMergePlan {
 	var plan channelMergePlan
 	usedIDs := map[string]bool{}
 	nativeURLs := map[string]bool{}
 	previous := make(map[string]StreamSource, len(target.StreamSources))
+	place := make(map[string]int, len(target.OwnerInputOrder))
+	for i, id := range target.OwnerInputOrder {
+		place[id] = i
+	}
 	for _, src := range target.StreamSources {
 		if src.MergedFrom != "" {
 			previous[src.ID] = src
@@ -330,7 +375,15 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 				sourceRank = r
 			}
 		}
+		// What the stream really is counts before what its name says.
+		h := height(target.ID, input)
+		if h == 0 && channel.ID != target.ID {
+			h = height(channel.ID, StreamSource{ID: donorInputID, URL: input.URL})
+		}
 		qualityRank, quality := streamQualityTier(qualityNames...)
+		if h > 0 {
+			qualityRank, quality = heightQualityTier(h)
+		}
 		return mergeInputCandidate{
 			input: input, channel: channel, donorInputID: donorInputID, sourceID: sourceID,
 			sourceRank: sourceRank, qualityRank: qualityRank, quality: quality,
@@ -391,6 +444,14 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 
 	sort.SliceStable(plan.candidates, func(i, j int) bool {
 		a, b := plan.candidates[i], plan.candidates[j]
+		x, xOK := place[a.input.ID]
+		y, yOK := place[b.input.ID]
+		if xOK && yOK {
+			return x < y
+		}
+		if xOK != yOK {
+			return xOK // new feeds follow the owner's order
+		}
 		if a.sourceRank != b.sourceRank {
 			return a.sourceRank < b.sourceRank
 		}
@@ -506,7 +567,7 @@ func needsMergeReconcile(cs []Channel) bool {
 // reconcileChannelInputMerges evaluates all target channels' InputMerge rules
 // against the IPTV channel universe, mutates cs in place, and returns the
 // indices of channels whose persisted JSON changed.
-func reconcileChannelInputMerges(cs []Channel, srcs []Source) []int {
+func reconcileChannelInputMerges(cs []Channel, srcs []Source, height measuredHeight) []int {
 	if !needsMergeReconcile(cs) {
 		return nil
 	}
@@ -534,7 +595,7 @@ func reconcileChannelInputMerges(cs []Channel, srcs []Source) []int {
 			Rules: target.InputMerge.Rules,
 			Match: target.InputMerge.Match,
 		}, names)
-		plan := planChannelMerge(target, donors, rule, ranks)
+		plan := planChannelMerge(target, donors, rule, ranks, height)
 		inputs := make([]StreamSource, 0, min(len(plan.candidates), MaxChannelInputs))
 		for _, c := range plan.candidates {
 			if !c.included {
@@ -549,13 +610,21 @@ func reconcileChannelInputMerges(cs []Channel, srcs []Source) []int {
 			}
 		}
 		setMergedPlayback(target, inputs)
+		if len(target.OwnerInputOrder) > 0 {
+			now := make([]string, len(inputs))
+			for i, input := range inputs {
+				now[i] = input.ID
+			}
+			target.OwnerInputOrder = keepInputPlaces(now, target.OwnerInputOrder)
+		}
 	}
 
 	var changed []int
 	for i := range cs {
 		old, updated := before[i], cs[i]
 		if old.MergedInto != updated.MergedInto || old.StreamURL != updated.StreamURL ||
-			old.Enabled != updated.Enabled || !reflect.DeepEqual(old.StreamSources, updated.StreamSources) {
+			old.Enabled != updated.Enabled || !slices.Equal(old.OwnerInputOrder, updated.OwnerInputOrder) ||
+			!reflect.DeepEqual(old.StreamSources, updated.StreamSources) {
 			changed = append(changed, i)
 		}
 	}
@@ -621,7 +690,7 @@ func (s *Service) reconcileImportedMerges(ctx context.Context, tx *sql.Tx, src S
 		universe = append(universe, c)
 	}
 
-	changedIdx := reconcileChannelInputMerges(universe, srcs)
+	changedIdx := reconcileChannelInputMerges(universe, srcs, s.measuredHeight)
 	copy(stored, universe[:otherBase])
 
 	crossChanged := false
@@ -677,7 +746,7 @@ func (s *Service) reconcileInputMergesTx(ctx context.Context, tx *sql.Tx) (chang
 		return false, nil, err
 	}
 	before := slices.Clone(all)
-	changedIdx := reconcileChannelInputMerges(all, srcs)
+	changedIdx := reconcileChannelInputMerges(all, srcs, s.measuredHeight)
 	for _, idx := range changedIdx {
 		updated := all[idx]
 		if err := writeMergeChannel(ctx, tx, updated); err != nil {
@@ -706,6 +775,7 @@ func mergeInputsChanged(before, after Channel) bool {
 	return before.Kind != after.Kind || before.Enabled != after.Enabled ||
 		targetFromChannel(before) != targetFromChannel(after) || before.TvgName != after.TvgName ||
 		before.MergedInto != after.MergedInto || before.OwnerStreamSources != after.OwnerStreamSources ||
+		!slices.Equal(before.OwnerInputOrder, after.OwnerInputOrder) ||
 		before.StreamURL != after.StreamURL || !reflect.DeepEqual(before.StreamSources, after.StreamSources) ||
 		!reflect.DeepEqual(before.InputMerge, after.InputMerge)
 }
@@ -1017,7 +1087,7 @@ func (s *Service) PreviewChannelMerge(ctx context.Context, req ChannelMergePrevi
 		target.StreamURL = url
 	}
 
-	plan := planChannelMerge(&target, idx.channels, cg, idx.sourceRanks)
+	plan := planChannelMerge(&target, idx.channels, cg, idx.sourceRanks, s.measuredHeight)
 	for _, c := range plan.candidates {
 		src := c.input
 		healthChannelID, healthInput := target.ID, src

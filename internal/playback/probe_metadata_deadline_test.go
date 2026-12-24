@@ -96,7 +96,7 @@ func TestPlexSharedAutoProbeWaitsForStartupFailover(t *testing.T) {
 		caps := defaultCaps("shield")
 		caps.Protocol, caps.Product = "plex", "Plex for Android (TV)"
 		id := identity{userID: owner.ID, clientID: caps.ClientID, key: movieKey}
-		ctx, cancel := context.WithTimeout(core.WithQueuePlayProbe(core.WithExplicitPlay(t.Context())), 8*time.Second)
+		ctx, cancel := context.WithTimeout(core.WithQueuePlayProbe(core.WithExplicitPlay(t.Context())), 8*time.Second+playHandoffWait)
 		defer cancel()
 		if err := h.m.ProbePlexPlayHeaders(ctx, owner, movieKey, caps, "", true); err != nil {
 			t.Fatalf("initial queue probe: %v", err)

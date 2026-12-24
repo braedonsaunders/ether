@@ -209,12 +209,17 @@ describe("Live TV studio", () => {
     fireEvent.change(slider, { target: { value: "0" } });
     expect(slider).toHaveAccessibleName("Rewind live TV up to 0 minutes");
     await userEvent.click(within(drawer).getByRole("radio", { name: /Rock solid/ }));
+    await userEvent.type(
+      within(drawer).getByRole("textbox", { name: "Local addresses for channel logos" }),
+      "192.168.1.70:3000, http://nas.lan/logos/",
+    );
     await userEvent.click(within(drawer).getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {
       expect(fakeCalls(fake, "PUT", "/config/livetv").at(-1)?.body).toEqual({
         timeshiftMinutes: 0,
         stability: "rocksolid",
+        logoHosts: ["192.168.1.70:3000", "nas.lan"],
       });
       expect(fake.state.config.liveTV).toMatchObject({
         timeshiftMinutes: 0,

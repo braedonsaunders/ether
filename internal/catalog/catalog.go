@@ -342,6 +342,7 @@ type Catalog struct {
 	hydrationChanged   chan struct{}                // hydrateMu; wakes viewers queued for admission
 	seasonRepairAfter  map[int64]time.Time          // hydrateMu; cooldown for season-summary repair
 	seasonLoaded       map[int64]refreshFailure     // hydrateMu; short discovery cooldown
+	emptyReload        map[int64]time.Time          // hydrateMu; opened series TMDB had no seasons for
 	seasonLoading      map[int64]*hydration         // hydrateMu; orchestration never holds a provider slot
 	orderedSeasonLoads map[orderFetchKey]*hydration // hydrateMu; alternate-order discovery
 	coldSeasonLoads    map[int64]*hydration         // hydrateMu; a shared explicit fill per show
@@ -841,7 +842,16 @@ func MeetsThreshold(cfg config.Catalog, t core.Title, now time.Time) bool {
 	return meetsBars(cfg, t)
 }
 
+// omitsVideo reports a video release: findable by search, but a film of the
+// library only once the owner adds it.
+func (c *Catalog) omitsVideo(t core.Title) bool {
+	return t.VideoRelease && !includeVideoReleases && !c.isOwnerIncluded(t.Key)
+}
+
 func (c *Catalog) meetsThreshold(t core.Title) bool {
+	if c.omitsVideo(t) {
+		return false
+	}
 	if MeetsThreshold(c.config(), t, c.now()) {
 		return true
 	}

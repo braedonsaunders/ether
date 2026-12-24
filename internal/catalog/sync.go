@@ -228,6 +228,8 @@ func (c *Catalog) Run(ctx context.Context) {
 			if !c.syncing.Load() {
 				if c.config().ReleaseMode == config.ModeDigital {
 					_, _ = c.BackfillHomeReleases(ctx, 20)
+				} else {
+					_, _ = c.recheckCinemaMovies(ctx, 40)
 				}
 			}
 			warm = schedule.New(c.now(), 6*time.Hour)

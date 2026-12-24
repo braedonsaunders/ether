@@ -496,6 +496,7 @@ func (s *Server) homeRecommendationRevision(viewerID int64) uint64 {
 type homeStamp struct {
 	authorization    string
 	rights           string // the part of it that says what the viewer may or wants to see
+	titles           string // for a viewer with limits: moves with every change to a title anywhere
 	recommendations  uint64
 	sectionCatalogue uint64
 	kindSync         uint64
@@ -551,9 +552,10 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 		homeStampPart("grants", grants) + homeStampPart("accounts", accounts) + homeStampPart("safety", safety) + homeStampPart("episode order", episodeOrder)
 	rights := fmt.Sprintf("%t|%t|%s|%q|%q|%q|%d|%d|%d|%d|%d", restricted, pr.User.Delegated, userJSON, rev.ViewerVisibility, rev.ViewerHidden,
 		rev.SectionGatePolicy, grants, accounts, safety, libs, config)
+	var titles string
 	if strict := s.getHost().StrictViewer; restricted || strict != nil && strict(pr.User) {
 		// A title that changed anywhere may be one they must no longer see.
-		rights += "|" + strconv.FormatInt(rev.Policy, 36) + "|" + gateHard
+		titles = strconv.FormatInt(rev.Policy, 36) + "|" + gateHard
 	}
 	if !section {
 		// Changes to the evidence behind Newly Available rows need a new
@@ -568,14 +570,14 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 	if live, ok := s.svc().liveTV.(frontend.LiveHomeShelves); ok && s.liveTVEnabled() {
 		soft += "|" + live.LiveHomeRevision(ctx, pr.User)
 	}
-	hard += homeStampPart("rights", rights)
+	hard += homeStampPart("rights", rights) + homeStampPart("titles", titles)
 	hc := s.hubContext(pr, 0)
 	soft += "|" + hc.Daypart + "|" + strconv.FormatBool(hc.Weekend) + "|" + hc.Now.Format("2006-01-02T15")
 	recommendations := rev.Recommendations
 	if recommendations == 0 {
 		recommendations = s.homeRecommendationRevision(pr.User.ID)
 	}
-	stamp := homeStamp{authorization: hard, rights: rights, kindSync: kindSync, recommendations: recommendations}
+	stamp := homeStamp{authorization: hard, rights: rights, titles: titles, kindSync: kindSync, recommendations: recommendations}
 	if section && !rev.ScopedSectionHubs {
 		stamp.sectionCatalogue = catalog
 	}

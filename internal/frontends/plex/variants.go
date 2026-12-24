@@ -1019,6 +1019,10 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 		return nil, err
 	}
 	p.mediaID = mediaID
+	if s.asksAboutEmptyRow(pr, p) {
+		s.log.Info("plex version not looked up while another version starts", "key", p.key, "client", pr.ClientID, "mediaIndex", p.mediaIndex)
+		return nil, frontend.ErrVersionUnavailable
+	}
 	// A restart after a track change keeps the release being watched.
 	caps := p.sourceSelectionCaps()
 	if p.variantRelease == "" {

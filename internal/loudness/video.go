@@ -205,7 +205,7 @@ func (s *Service) measureVideo(ctx context.Context, input core.VideoLoudnessInpu
 	server := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			reader := videoAnalysisReader{req.Context(), src}
+			reader := videoAnalysisReader{core.WithReadOrigin(req.Context(), "loudness", "measure watched title "+input.Key.String()), src}
 			http.ServeContent(w, req, src.Name(), time.Time{}, io.NewSectionReader(reader, 0, input.Size))
 		}),
 	}

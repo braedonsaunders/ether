@@ -259,6 +259,7 @@ type Filter struct {
 	Kids                   bool            `json:"kids,omitempty"`                   // positive canonical Kids genre
 	Tags                   []string        `json:"tags,omitempty"`                   // owner annotations, distinct from provider keywords
 	Keywords               []string        `json:"keywords,omitempty"`               // every keyword must match (case-insensitive)
+	TagNames               []string        `json:"tagNames,omitempty"`               // any name matches an owner tag or a provider keyword (MediaBrowser Tags)
 	YearFrom               int             `json:"yearFrom,omitempty"`
 	YearTo                 int             `json:"yearTo,omitempty"`
 	Years                  []int           `json:"years,omitempty"`
@@ -1230,7 +1231,8 @@ type CompressedZipMemberSource interface {
 	CompressedZipMember() (name string, method uint16, uncompressedSize int64, expectedCRC32 uint32)
 }
 
-// NZBProbeOpener opens an NZB at background priority for bounded metadata reads.
+// NZBProbeOpener opens an NZB at background priority for bounded metadata
+// reads, or ahead of background work when a viewer waits (WithAwaitedProbe).
 type NZBProbeOpener interface {
 	OpenForProbe(ctx context.Context, releaseID string, nzbData []byte) (MediaSource, error)
 }

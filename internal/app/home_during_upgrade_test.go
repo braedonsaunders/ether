@@ -47,8 +47,9 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 	sizes := []int{1, 10}
 	byScale := map[int]map[routeKey]measured{}
 	measure := func(t *testing.T, scale int) {
-		// Keep the browse boundary in the same second across requests. A
-		// clock tick between routes costs a boundary probe at either size.
+		// Hold the clock still. A tick between routes costs a boundary probe, and
+		// a new minute reads titles again that the catalogue had kept, at either
+		// size.
 		now := time.Now()
 		f := newHomeUpgradeFixture(t, scale, homeUpgradeFixtureOptions{counts: homeUpgradeCounts, now: func() time.Time { return now }})
 		ctx := context.Background()

@@ -157,7 +157,8 @@ func (c *Catalog) searchJoinedRanks(ctx context.Context, query string, types []c
 			// A visible literal title wins over the joined reading.
 			sql += " LIMIT 1"
 		}
-		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), sql, source.args...)
+		db := c.metadataReader(ctx)
+		rows, err := store.QueryRead(ctx, db, store.PlanOnce(db, sql), source.args...)
 		if err != nil {
 			lexiconErr = err
 			return nil

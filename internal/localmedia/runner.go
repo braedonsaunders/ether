@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -110,6 +111,7 @@ type RunnerOptions struct {
 
 const (
 	defaultPollInterval = 5 * time.Minute
+	hostSharedInterval  = time.Hour
 	maxNFOBytes         = 1 << 20
 	identifyBatch       = 500
 )
@@ -121,6 +123,8 @@ type Runner struct {
 	opts    RunnerOptions
 	log     *slog.Logger
 	scanner *scan.Scanner
+	// hostShared is scan.HostShared.
+	hostShared func(path string) (bool, error)
 
 	mu           sync.Mutex
 	roots        map[int64]*rootLifecycle
@@ -128,6 +132,7 @@ type Runner struct {
 	probeMu      sync.Mutex
 	probeCh      map[string]chan struct{} // per-device probe bounds
 	detailProbes sync.Map                 // file ID to in-flight detail job
+	opens        flight.Group[int64, struct{}]
 	baseCtx      context.Context
 	cancel       context.CancelFunc
 	started      bool
@@ -208,7 +213,7 @@ func NewRunner(svc *Service, opts RunnerOptions) *Runner {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Runner{
-		svc: svc, opts: opts, log: log.With("component", "localmedia-runner"),
+		svc: svc, opts: opts, log: log.With("component", "localmedia-runner"), hostShared: scan.HostShared,
 		roots: map[int64]*rootLifecycle{}, probes: map[int64]*scanRunState{}, baseCtx: ctx, cancel: cancel,
 	}
 	r.scanner = &scan.Scanner{
@@ -1726,11 +1731,15 @@ func boundedNFO(rootPath string, disk func(string) (string, bool)) func(string) 
 const probeBatch = 500
 
 // deviceSemaphore returns the probe bound for one device. The
-// limit comes from the first root seen on the device.
-func (r *Runner) deviceSemaphore(root Root) chan struct{} {
+// limit comes from the first root seen on the device. Files that somebody
+// opens have a bound of their own, so they never wait for an import.
+func (r *Runner) deviceSemaphore(root Root, onDemand bool) chan struct{} {
 	dev := root.DeviceID
 	if dev == "" {
 		dev = root.Path
+	}
+	if onDemand {
+		dev += "\x00open"
 	}
 	r.probeMu.Lock()
 	defer r.probeMu.Unlock()
@@ -1741,10 +1750,10 @@ func (r *Runner) deviceSemaphore(root Root) chan struct{} {
 		return ch
 	}
 	limit := 2
-	if root.Network {
+	if root.Network && !onDemand {
 		limit = 1
 	}
-	if r.opts.ProbeLimit != nil {
+	if r.opts.ProbeLimit != nil && !onDemand {
 		if n := r.opts.ProbeLimit(root); n > 0 {
 			limit = n
 		}
@@ -2024,11 +2033,26 @@ func (r *Runner) ensureProbed(ctx context.Context, fileID int64, onDemand bool) 
 		return nil
 	}
 	lock := r.svc.rootLock(f.RootID)
+	if onDemand {
+		// Somebody waits for this file. A scan holds the lock for as long as it
+		// runs, also while it pauses for playback, so an open never asks for it:
+		// persistProbe writes only to the version of the file that was read.
+		_, err := r.opens.Do(ctx, fileID, func(ctx context.Context) (struct{}, error) {
+			return struct{}{}, r.probeMissing(ctx, fileID, true, lock)
+		})
+		return err
+	}
 	if err := lockForProbe(ctx, lock); err != nil {
 		return err
 	}
 	defer lock.Unlock()
-	f, err = r.svc.GetFile(ctx, fileID)
+	return r.probeMissing(ctx, fileID, false, nil)
+}
+
+// probeMissing reads the facts a file still lacks. counts is taken, if free, to
+// recount the folder; a scan that holds it recounts when it ends.
+func (r *Runner) probeMissing(ctx context.Context, fileID int64, onDemand bool, counts *sync.Mutex) error {
+	f, err := r.svc.GetFile(ctx, fileID)
 	if err != nil {
 		return err
 	}
@@ -2050,7 +2074,10 @@ func (r *Runner) ensureProbed(ctx context.Context, fileID int64, onDemand bool) 
 		return err
 	}
 	refresh, err := r.completeProbe(ctx, root, out)
-	if refresh {
+	if refresh && (counts == nil || counts.TryLock()) {
+		if counts != nil {
+			defer counts.Unlock()
+		}
 		err = errors.Join(err, r.svc.refreshCounts(ctx, root.ID))
 	}
 	return err
@@ -2119,28 +2146,47 @@ func (r *Runner) probeOne(ctx context.Context, root Root, f File, links func() s
 	return out, err
 }
 
+// playing reports playback from the root's device.
+func (r *Runner) playing(root Root) bool {
+	return r.opts.Gate != nil && r.opts.Gate.Busy(root.DeviceID)
+}
+
+func (r *Runner) waitForPlayback(ctx context.Context, root Root) error {
+	for r.playing(root) {
+		t := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	return nil
+}
+
 func (r *Runner) readProbe(ctx context.Context, root Root, f File, links func() scan.LinkResolver, pass *backgroundProbe, onDemand bool) (Probe, bool, error) {
 	if !probeKindEligible(f.Kind) || !f.MissingSince.IsZero() || f.Unreadable {
 		return Probe{}, false, nil
 	}
-	sem := r.deviceSemaphore(root)
-	select {
-	case <-ctx.Done():
-		return Probe{}, false, ctx.Err()
-	case sem <- struct{}{}:
-	}
-	defer func() { <-sem }()
-	if !onDemand && r.opts.Gate != nil {
-		for r.opts.Gate.Busy(root.DeviceID) {
-			t := time.NewTimer(250 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return Probe{}, false, ctx.Err()
-			case <-t.C:
+	sem := r.deviceSemaphore(root, onDemand)
+	for {
+		if !onDemand {
+			// Wait for playback without a slot in hand.
+			if err := r.waitForPlayback(ctx, root); err != nil {
+				return Probe{}, false, err
 			}
 		}
+		select {
+		case <-ctx.Done():
+			return Probe{}, false, ctx.Err()
+		case sem <- struct{}{}:
+		}
+		if onDemand || !r.playing(root) {
+			break
+		}
+		<-sem
 	}
+	defer func() { <-sem }()
 	if pass != nil {
 		eligible, err := r.svc.isProbeCandidate(ctx, f, pass.retryFailed, pass.retryDir, pass.arrOnly)
 		if err != nil || !eligible {
@@ -2436,6 +2482,28 @@ func (r *Runner) pollLoop(ctx context.Context) {
 	}
 }
 
+// hostSharedDue reports a watched folder that needs a check all the same: on a
+// mount whose events miss the host's writes, one hour after the last scan ended.
+func (r *Runner) hostSharedDue(ctx context.Context, root Root) bool {
+	if r.now().Sub(root.LastScanFinished) < hostSharedInterval {
+		return false
+	}
+	// A scan may have ended while the poll waited for this folder.
+	current, err := r.svc.getRoot(ctx, root.ID, true)
+	if err != nil || r.now().Sub(current.LastScanFinished) < hostSharedInterval {
+		return false
+	}
+	shared, err := r.hostShared(root.Path)
+	return err == nil && shared
+}
+
+func (r *Runner) now() time.Time {
+	if r.opts.Clock != nil {
+		return r.opts.Clock()
+	}
+	return time.Now()
+}
+
 func (r *Runner) pollOnceAll(ctx context.Context) {
 	roots, err := r.svc.ListRoots(ctx, 0)
 	if err != nil {
@@ -2474,7 +2542,7 @@ func (r *Runner) pollOnceAll(ctx context.Context) {
 		watching := root.Online && life.binding.generation == root.generation &&
 			life.observer != nil && life.observer.Status(id).Watching
 		life.mu.Unlock()
-		if watching {
+		if watching && !r.hostSharedDue(ctx, root) {
 			due, err := r.svc.hasExpiredMissing(ctx, root.ID)
 			if err != nil || !due {
 				continue

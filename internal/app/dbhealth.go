@@ -368,10 +368,18 @@ func (a *App) checkDatabase(ctx context.Context) (any, error) {
 		health.Check = &databaseCheck{Deferred: true}
 		return health, nil
 	}
-	if a.integrityChecking.CompareAndSwap(false, true) {
+	if a.upgradeCheck.Load() {
+		// The check after an upgrade waits for a quiet server. This one starts
+		// now and settles that one too.
+		a.endCheckRun(ctx)
+	}
+	if run := a.startCheckRun(context.WithoutCancel(ctx)); run != nil {
 		a.integrityCheckFailed.Store(nil)
-		if !a.background.Start(a.runDatabaseCheck) {
-			a.integrityChecking.Store(false)
+		if !a.background.Start(func(ctx context.Context) {
+			defer context.AfterFunc(ctx, func() { run.cancel(nil) })()
+			a.runDatabaseCheck(run)
+		}) {
+			run.end()
 			return nil, context.Canceled
 		}
 		a.publishDashboard()
@@ -379,28 +387,29 @@ func (a *App) checkDatabase(ctx context.Context) (any, error) {
 	return a.databaseHealth(), nil
 }
 
-// runDatabaseCheck is the console's database check. The caller has set
-// integrityChecking, which this clears.
-func (a *App) runDatabaseCheck(ctx context.Context) {
+// runDatabaseCheck is the console's database check, and ends run.
+func (a *App) runDatabaseCheck(run *checkRun) {
 	defer a.publishDashboard()
-	defer a.integrityChecking.Store(false)
+	defer run.end()
+	ctx := run.ctx
 	if a.databaseIntegrityDeferred(ctx) {
 		return
 	}
-	res, err := store.QuickCheck(ctx, store.BackgroundDB(a.db))
-	if err == nil {
-		err = ctx.Err()
+	// The owner's wish also wakes the automatic check, if it rests.
+	if h := a.checkHistory(ctx); h.tries != 0 {
+		h.tries = 0
+		a.saveCheckHistory(ctx, h)
 	}
-	if err != nil {
-		if a.log != nil {
-			a.log.Warn("database check could not run", "err", err)
-		}
+	res, err := a.runCheck(ctx, nil)
+	switch {
+	case errors.Is(err, store.ErrCheckUnfinished), errors.Is(err, store.ErrCheckNotBegun):
+	case ctx.Err() != nil && err != nil:
+		// The server stops, or maintenance took over and checks itself.
+	case err != nil:
+		a.log.Warn("database check could not run", "err", err)
 		cause := err.Error()
 		a.integrityCheckFailed.Store(&cause)
-		return
-	}
-	a.recordIntegrity(res)
-	if res.OK {
+	case res.OK:
 		// The owner's check also looks for indexes the database lacks.
 		a.repairMissingIndexes()
 	}

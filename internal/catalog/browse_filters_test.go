@@ -595,3 +595,38 @@ PRAGMA integrity_check;
 	}
 
 }
+
+// TagNames is what MediaBrowser clients send as Tags: a title matches when any
+// name is one of its provider keywords or owner tags.
+func TestBrowseTagNamesMatchKeywordOrOwnerTag(t *testing.T) {
+	ctx := t.Context()
+	c := newChunkTestCatalog(t)
+	released := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, title := range []core.Title{
+		{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Keyworded", Released: released, Keywords: []string{"action comedy"}},
+		{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Owner tagged", Released: released},
+		{Key: core.MovieKey(3), Type: core.TypeMovie, Title: "Neither", Released: released, Keywords: []string{"heist"}},
+	} {
+		if err := c.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_owner_tags(key,tag) VALUES(?,'favourites')`, int64(core.MovieKey(2))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		names []string
+		total int
+	}{
+		{"keyword", []string{"Action Comedy"}, 1},
+		{"owner tag", []string{"favourites"}, 1},
+		{"either", []string{"action comedy", "favourites"}, 2},
+		{"unknown", []string{"zzzz-nothing"}, 0},
+	} {
+		page, err := c.Browse(ctx, core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie, TagNames: tc.names}, Limit: 5})
+		if err != nil || page.Total != tc.total {
+			t.Errorf("%s: total=%d, want %d, err=%v", tc.name, page.Total, tc.total, err)
+		}
+	}
+}

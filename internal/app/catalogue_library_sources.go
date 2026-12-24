@@ -162,4 +162,11 @@ func (a *App) refreshDueCatalogueSources(ctx context.Context) {
 		}
 		_ = a.catalog.BrowseSourceLibrary(withForceCatalogueSync(ctx), batch)
 	}
+	// A connection that no library lists and whose files Ether can't reach only
+	// says what Radarr or Sonarr has.
+	for _, row := range a.cfg.Read().ArrIntegrations {
+		if !row.Disabled && !seen[core.ArrCatalogueSourcePrefix+row.ID] {
+			a.refreshArrStates(ctx, row)
+		}
+	}
 }

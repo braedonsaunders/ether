@@ -130,6 +130,10 @@ func (s *probeSource) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (s *probeSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if core.IsAwaitedProbe(s.ctx) {
+		// Behind bytes that are playing now, ahead of all background work.
+		return s.readAtPriority(ctx, p, off, core.PriorityReadahead)
+	}
 	return s.ReadAtPrefetchContext(ctx, p, off)
 }
 

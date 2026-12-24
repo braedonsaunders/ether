@@ -184,7 +184,7 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 	e.work.Add()
 	e.wg.Go(func() {
 		defer e.work.Done()
-		work := frontend.WithSectionHubScope(store.WithBackgroundDB(e.ctx), scope)
+		work := frontend.WithSectionHubScope(homeBuildDB(e.ctx, pool == nil), scope)
 		e.runLibraryPool(work, key, rev, retry, refreshBuiltin, pool)
 	})
 	// The caller always has the last good publication while this runs.

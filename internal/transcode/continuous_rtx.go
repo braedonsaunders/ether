@@ -571,14 +571,25 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 	var enc string
 	var hardware bool
 	var accel core.HWAccel
-	for _, candidate := range append(hw.devices(), emptyHardwareState) {
-		accel = candidate.hw
-		if candidate == emptyHardwareState && e.req.HardwareOnly {
-			if err == nil {
-				err = errors.New("transcode: no graphics card can encode this picture")
-			}
-			break
+	candidates := append(hw.devices(), emptyHardwareState)
+	wait := len(candidates)
+	if e.req.HardwareOnly {
+		candidates = hw.devices()
+		if startTick == 0 {
+			// 4K can take a whole graphics card, so a title card or a check in
+			// progress is enough to refuse it. Without a free card, wait for
+			// that. On air every moment counts, and 1080p goes on at once.
+			wait = len(candidates)
+			candidates = append(candidates, hw.devices()...)
 		}
+		err = errors.New("transcode: no graphics card can encode this picture")
+	}
+	var afterBrief time.Time
+	for i, candidate := range candidates {
+		if i == wait {
+			afterBrief = time.Now().Add(hardwareQueueWait)
+		}
+		accel = candidate.hw
 		enc, hardware = videoEncoder(e.req.Decision.VideoCodec, accel, hw.feat)
 		if candidate != emptyHardwareState && (!hardware || e.forceCPU || e.gpuFailover.failed[routeFor(accel)]) {
 			continue
@@ -593,7 +604,7 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 		}
 		args := e.m.continuousEncodeArgsAtFor(runHW, e.req, sockets, e.store.url(), startSeq, tsOffsetTick, accel)
 		cmd := Command{Path: hw.ffmpeg, Args: args, Dir: e.dir, Stdout: e.stream,
-			hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: accel.Device, hardwareTry: true}
+			hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: accel.Device, hardwareTry: true, hardwareAfterBrief: afterBrief}
 		p, err = e.m.startContinuousCommand(e.ctx, cmd, false, sockets, nil, e.speedObserver)
 		if err == nil || !hardware || e.ctx.Err() != nil {
 			break

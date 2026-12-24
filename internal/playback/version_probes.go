@@ -1851,6 +1851,7 @@ func (m *Manager) readVersionHeader(ctx context.Context, rel core.Release, budge
 		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	defer func() { _ = src.Close() }()
+	probeCtx = core.WithReadOrigin(probeCtx, "playback.version_header", "tracks for a title page or version menu")
 
 	if probeCtx.Err() != nil || (yield != nil && yield()) {
 		return core.MediaInfo{}, nil, versionProbeFailed

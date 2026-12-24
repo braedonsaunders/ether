@@ -463,13 +463,18 @@ func (s *Service) autoDonorActive(donorID string) bool {
 	return true
 }
 
+// sourceFailureCounts is how long a failure holds an input back from the place
+// the owner gave it. Nothing checks the inputs of a provider with a stream limit
+// in the background, so without an end the input would never get its turn again.
+const sourceFailureCounts = 10 * time.Minute
+
 // orderedSourceCandidates lists a channel's enabled inputs, best first. Health
 // only orders them: a cooling-down source still appears, after every source
 // that is not, so recovery never waits out a cooldown while any input remains.
-// Unless the owner manually ordered streamSources, the channel's own healthy or
-// unchecked primary inputs always precede automatic duplicate backups, and
-// automatic backups rank by measured stall history, resolution closeness and
-// source affinity. exclude skips source IDs (typically the one that just failed).
+// An order the owner gave counts: only an input that is failing now steps back
+// from its place. Otherwise the channel's own healthy or unchecked primary inputs
+// always precede automatic duplicate backups, and automatic backups rank by
+// measured stall history, resolution closeness and source affinity. exclude skips source IDs (typically the one that just failed).
 func (s *Service) orderedSourceCandidates(c Channel, exclude ...string) []StreamSource {
 	if err := normalizeStreamSources(&c); err != nil {
 		return nil
@@ -503,6 +508,9 @@ func (s *Service) orderedSourceCandidates(c Channel, exclude ...string) []Stream
 		case "cooling_down":
 			band = 4
 		}
+		if c.OwnerStreamSources && (band < 3 || band == 3 && s.o.Now().Sub(st.LastChecked) >= sourceFailureCounts) {
+			band = 0
+		}
 		out = append(out, ranked{src: src, band: band, retry: st.RetryAfter, played: st.LastPlayed})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -517,7 +525,7 @@ func (s *Service) orderedSourceCandidates(c Channel, exclude ...string) []Stream
 				return cmp < 0
 			}
 		}
-		if out[i].band == 0 && !out[i].played.Equal(out[j].played) {
+		if !c.OwnerStreamSources && out[i].band == 0 && !out[i].played.Equal(out[j].played) {
 			return out[i].played.After(out[j].played)
 		}
 		return out[i].band == 4 && out[i].retry.Before(out[j].retry)

@@ -59,7 +59,7 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 	if _, err := a.startCompaction(ctx); !errors.Is(err, store.ErrCompactBlocked) {
 		t.Fatalf("manual compaction during upgrade: %v", err)
 	}
-	if _, err := a.checkUpgrade(ctx, filepath.Join(opts.DataDir, "ether.db")); !errors.Is(err, errIntegrityDeferred) {
+	if _, err := a.checkUpgrade(ctx); !errors.Is(err, errIntegrityDeferred) {
 		t.Fatalf("automatic check during upgrade: %v", err)
 	}
 	if a.integrityChecking.Load() || a.background.Idle() != nil || health.Integrity == nil || !health.Integrity.Checked.Equal(last.Checked) {
@@ -283,7 +283,7 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 	if a.databaseIntegrityDeferred(ctx) {
 		t.Fatal("check is still deferred after the upgrade")
 	}
-	res, err := a.checkUpgrade(ctx, filepath.Join(opts.DataDir, "ether.db"))
+	res, err := a.checkUpgrade(ctx)
 	if err != nil || !res.OK || res.Skipped {
 		t.Fatalf("post-upgrade integrity check: %+v, %v", res, err)
 	}
@@ -356,7 +356,10 @@ func TestDatabaseRecheckPreservesFindingsOnFailure(t *testing.T) {
 		t.Fatalf("the started check reported %+v", h.Check)
 	}
 	finished()
-	if h := a.databaseHealth(); h.Check != nil || h.Integrity == nil || !h.Integrity.OK {
+	// PostgreSQL looks after its own files: nothing is read there, and the
+	// last result stays.
+	reads := store.DialectOf(db) != store.Postgres
+	if h := a.databaseHealth(); h.Check != nil || h.Integrity == nil || h.Integrity.OK != reads {
 		t.Fatalf("after the check the status is check=%+v integrity=%+v", h.Check, h.Integrity)
 	}
 

@@ -19,9 +19,13 @@ import (
 // so its result still lands in the mirror for the next read. Refreshes are
 // deduplicated per key and bounded in number.
 const (
-	hydrateWait   = 2 * time.Second
-	hydrateLimit  = 16
-	hydrateBudget = 45 * time.Second
+	hydrateWait  = 2 * time.Second
+	hydrateLimit = 16
+	// seasonLoadLimit bounds the series whose seasons load at once. One load
+	// fetches up to seasonLoads seasons at a time, each in a slot of
+	// hydrateLimit, so two leave some free for other titles.
+	seasonLoadLimit = 2
+	hydrateBudget   = 45 * time.Second
 )
 
 // errHydrating covers both a running refresh and an unavailable refresh slot.
@@ -47,6 +51,9 @@ func (c *Catalog) hydrate(ctx context.Context, refreshKey string, wait time.Dura
 
 // hydrateValue is hydrate for a fetch whose result every waiter shares.
 func (c *Catalog) hydrateValue(ctx context.Context, refreshKey string, wait time.Duration, fetch func(context.Context) (any, error)) (any, error) {
+	// A reader with something to show asks without a wait. One that asked for a
+	// wait needs the result, even when its response policy allows it none.
+	needed := wait > 0
 	if budget, ok := ctx.Value(waitBudgetKey{}).(*waitBudget); ok && wait > 0 {
 		wait = min(wait, time.Duration(budget.remaining.Load()))
 		if wait > 0 {
@@ -60,7 +67,7 @@ func (c *Catalog) hydrateValue(ctx context.Context, refreshKey string, wait time
 		defer timer.Stop()
 		deadline = timer.C
 	}
-	h := c.startHydration(ctx, refreshKey, wait > 0, deadline, fetch)
+	h := c.startHydration(ctx, refreshKey, needed, wait > 0, deadline, fetch)
 	if h == nil || wait <= 0 {
 		return nil, errHydrating
 	}
@@ -98,7 +105,7 @@ func (c *Catalog) waitForPublication(ctx context.Context, refreshKey string, fet
 	return core.DuringPublicationWait(ctx, func() error {
 		wait, cancel := context.WithTimeout(ctx, core.ColdPublicationWait(ctx))
 		defer cancel()
-		h := c.startHydration(wait, refreshKey, true, nil, func(bg context.Context) (any, error) {
+		h := c.startHydration(wait, refreshKey, true, true, nil, func(bg context.Context) (any, error) {
 			return nil, fetch(bg)
 		})
 		if h == nil {
@@ -112,7 +119,7 @@ func (c *Catalog) waitForPublication(ctx context.Context, refreshKey string, fet
 // cancellation. The same finite set of slots also serves background reads.
 func (c *Catalog) waitForTVPublication(ctx context.Context, refreshKey string, fetch func(context.Context) error) error {
 	return core.DuringPublicationWait(ctx, func() error {
-		h := c.startHydration(ctx, refreshKey, true, nil, func(bg context.Context) (any, error) {
+		h := c.startHydration(ctx, refreshKey, true, true, nil, func(bg context.Context) (any, error) {
 			return nil, fetch(bg)
 		})
 		if h == nil {
@@ -137,7 +144,7 @@ func (c *Catalog) waitForTVPublication(ctx context.Context, refreshKey string, f
 // load, and ends early only when ctx does. fetch bounds its provider request
 // itself, so an unreachable provider still ends the wait.
 func (c *Catalog) awaitHydrationValue(ctx context.Context, refreshKey string, fetch func(context.Context) (any, error)) (any, error) {
-	h := c.startHydration(ctx, refreshKey, true, nil, fetch)
+	h := c.startHydration(ctx, refreshKey, true, true, nil, fetch)
 	if h == nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -211,8 +218,9 @@ func signalHydrationPublication(ctx context.Context) {
 }
 
 // startHydration joins the running refresh of refreshKey or starts one in a
-// free slot. It returns nil when no slot came free in time.
-func (c *Catalog) startHydration(ctx context.Context, refreshKey string, block bool, deadline <-chan time.Time, fetch func(context.Context) (any, error)) *hydration {
+// free slot. It returns nil when no slot came free in time. needed says that
+// somebody's page lacks the result; block, that the caller waits here for it.
+func (c *Catalog) startHydration(ctx context.Context, refreshKey string, needed, block bool, deadline <-chan time.Time, fetch func(context.Context) (any, error)) *hydration {
 	if c.hydrationRefused(refreshKey) {
 		return nil
 	}
@@ -287,10 +295,14 @@ func (c *Catalog) startHydration(ctx context.Context, refreshKey string, block b
 			stopLife()
 		}
 	}
-	if !block || noReadWait(ctx) {
-		// Nobody waits for this refresh, so its catalogue writes take their
-		// turn behind every writer a request or a playback is waiting on.
-		bg = store.WithSQLiteBackgroundWriter(store.WithBackgroundDB(bg))
+	if needed {
+		// A page stays empty without this. It queues with the requests and
+		// keeps its place however long the writer before it takes.
+		bg = store.WithSQLiteWriterTurn(bg)
+	} else {
+		// This refreshes what a page already shows, so its catalogue writes
+		// take their turn behind every writer somebody is waiting for.
+		bg = store.WithSQLiteBackgroundWriter(bg)
 	}
 	go func() {
 		defer c.background.Done()
@@ -391,7 +403,7 @@ func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, joinDisc
 		}
 	}
 	if job == nil {
-		if len(c.coldSeasonLoads) >= 2 {
+		if len(c.coldSeasonLoads) >= seasonLoadLimit {
 			c.hydrateMu.Unlock()
 			return false, core.ErrNotAvailable
 		}
@@ -404,11 +416,7 @@ func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, joinDisc
 		}
 		job = &hydration{done: make(chan struct{})}
 		c.coldSeasonLoads[showID] = job
-		loadCtx := ctx
-		if core.ColdPublicationWait(ctx) <= 0 || noReadWait(ctx) {
-			loadCtx = store.WithBackgroundDB(ctx)
-		}
-		worker, cancel := c.publicationLifecycleContext(loadCtx)
+		worker, cancel := c.publicationLifecycleContext(store.WithSQLiteWriterTurn(ctx))
 		worker = context.WithValue(worker, waitBudgetKey{}, struct{}{})
 		go func() {
 			defer c.background.Done()
@@ -532,7 +540,7 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 		c.hydrateMu.Unlock()
 		return false, result.err
 	}
-	if len(c.seasonLoading) >= 2 || ctx.Err() != nil || !c.beginBackground() {
+	if len(c.seasonLoading) >= seasonLoadLimit || ctx.Err() != nil || !c.beginBackground() {
 		c.hydrateMu.Unlock()
 		return false, core.ErrNotAvailable
 	}
@@ -542,7 +550,7 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 	job := &hydration{done: make(chan struct{})}
 	c.seasonLoading[showID] = job
 	c.hydrateMu.Unlock()
-	bg, cancel := c.publicationLifecycleContext(store.WithBackgroundDB(ctx))
+	bg, cancel := c.publicationLifecycleContext(store.WithSQLiteWriterTurn(ctx))
 	go func() {
 		defer c.background.Done()
 		defer cancel()

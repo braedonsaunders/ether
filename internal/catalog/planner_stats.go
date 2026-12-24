@@ -69,7 +69,7 @@ func (c *Catalog) refreshGrownTitleStats(ctx context.Context) error {
 			return err
 		}
 		var grew bool
-		limit := estimate + max(1024, estimate/4)
+		limit := estimate + max(512, estimate/4) // less than a wake-up of upsertMany stands for
 		err = c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_titles`+c.indexedBy(subset.index)+subset.where+` LIMIT 1 OFFSET ?)`, limit).Scan(&grew)
 		if err != nil {
 			return err

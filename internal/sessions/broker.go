@@ -227,6 +227,7 @@ type brokerSession struct {
 	subtitleStartEpoch    uint64
 	startupSubtitle       *startupSubtitle
 	startupSubtitleID     string
+	startupMissed         bool // the play answer left before its startup track
 	startupEarly          *earlyStartupSubtitle
 	autoSubtitleCancel    context.CancelFunc
 	distributed, restored bool

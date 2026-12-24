@@ -106,18 +106,6 @@ func (d localStartupDeadline) Deadline() (time.Time, bool) {
 	return end, true
 }
 
-func (d localStartupDeadline) Err() error {
-	if errors.As(context.Cause(d.Context), new(startupDeadlineCause)) {
-		return context.DeadlineExceeded
-	}
-	return d.Context.Err()
-}
-
-type startupDeadlineCause struct{ cause error }
-
-func (e startupDeadlineCause) Error() string { return e.cause.Error() }
-func (e startupDeadlineCause) Unwrap() error { return e.cause }
-
 // WithLocalStartupTimeout is a startup deadline that counts time outside
 // local disk I/O. Use ordinary deadlines for provider-specific operations.
 func WithLocalStartupTimeout(parent context.Context, budget time.Duration, cause error) (context.Context, context.CancelFunc) {
@@ -128,7 +116,7 @@ func WithLocalStartupTimeout(parent context.Context, budget time.Duration, cause
 	if wait == nil {
 		return context.WithTimeoutCause(parent, budget, cause)
 	}
-	ctx, cancel := context.WithCancelCause(parent)
+	ctx, cancel := newLimitContext(parent)
 	initial, _ := wait.snapshot()
 	deadline := localStartupDeadline{Context: ctx, parent: parent, wait: wait, deadline: time.Now().Add(budget), initial: initial}
 	go func() {
@@ -142,7 +130,7 @@ func WithLocalStartupTimeout(parent context.Context, budget time.Duration, cause
 			if wait.active == 0 {
 				remaining := time.Until(deadline.deadline.Add(wait.waited - initial))
 				if remaining <= 0 {
-					cancel(startupDeadlineCause{cause})
+					cancel(limitReached{cause})
 					wait.mu.Unlock()
 					return
 				}

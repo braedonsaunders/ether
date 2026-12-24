@@ -2545,13 +2545,18 @@ func (m *Manager) Session(id string) (*core.PlaySession, bool) {
 	return m.snapshotWithEncoder(s, m.now()), true
 }
 
-func (m *Manager) snapshotWithEncoder(s *session, now time.Time) *core.PlaySession {
+func (m *Manager) snapshotWithLiveness(s *session, now time.Time) *core.PlaySession {
 	ps := s.snapshot(now)
 	liveness := m.sessionLiveness(s, now)
 	ps.Liveness = liveness.State
 	if liveness.Expired {
 		ps.Liveness = core.SessionLivenessStopped
 	}
+	return ps
+}
+
+func (m *Manager) snapshotWithEncoder(s *session, now time.Time) *core.PlaySession {
+	ps := m.snapshotWithLiveness(s, now)
 	if m.deps.HLSLookup == nil {
 		return ps
 	}
@@ -2911,6 +2916,27 @@ func (m *Manager) AvailabilityVerifyContext(ctx context.Context) (context.Contex
 	}
 }
 
+// OpenSessions lists every live session, oldest first, without its encoder and
+// buffer. Pages use it to see who plays what: it asks no encoder and no source,
+// so one Play that is stuck cannot hold up a page.
+func (m *Manager) OpenSessions() []*core.PlaySession {
+	m.mu.Lock()
+	list := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		if !s.ident.decisionHead {
+			list = append(list, s)
+		}
+	}
+	m.mu.Unlock()
+	now := m.now()
+	out := make([]*core.PlaySession, len(list))
+	for i, s := range list {
+		out[i] = m.snapshotWithLiveness(s, now)
+	}
+	sortSessions(out)
+	return out
+}
+
 // Sessions returns snapshots of every live session, oldest first.
 func (m *Manager) Sessions() []*core.PlaySession {
 	return m.snapshotSessions(false)
@@ -2991,13 +3017,17 @@ func (m *Manager) snapshotSessions(includeReservations bool) []*core.PlaySession
 		m.addReserved(s, ps)
 		out = append(out, ps)
 	}
+	sortSessions(out)
+	return out
+}
+
+func sortSessions(out []*core.PlaySession) {
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].StartedAt.Equal(out[j].StartedAt) {
 			return out[i].StartedAt.Before(out[j].StartedAt)
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out
 }
 
 // KeepAlive checks an existing session and renews control activity only for

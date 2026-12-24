@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/archive"
@@ -222,6 +223,100 @@ func TestFetchToCacheRemoteZIPMember(t *testing.T) {
 			got, err := io.ReadAll(r)
 			if err != nil || !bytes.Equal(got, payload) {
 				t.Fatalf("cached member = %q, %v; want %q", got, err, payload)
+			}
+		})
+	}
+}
+
+// A download address that redirects may pick another mirror for each range.
+func TestFetchToCacheRemoteZIPMemberFromMirrors(t *testing.T) {
+	const member = "member.bin"
+	payload := bytes.Repeat([]byte("member content from several mirrors "), 100)
+	data := dataZIP(t, member, zip.Store, payload)
+	const lastModified = "Mon, 02 Nov 2026 10:00:00 GMT"
+	for _, tc := range []struct {
+		name    string
+		mirror  string // host of every range after the first
+		change  func(*http.Response)
+		wantErr error
+	}{
+		{name: "same_file", mirror: "two.example.test"},
+		{name: "changed_file", mirror: "two.example.test", wantErr: errInvalidCacheRange, change: func(r *http.Response) {
+			r.Header.Set("ETag", `"archive-v2"`)
+		}},
+		{name: "weak_tag", mirror: "two.example.test", wantErr: errInvalidCacheRange, change: func(r *http.Response) {
+			r.Header.Set("ETag", "W/"+testRemoteZIPTag)
+		}},
+		{name: "date_only", mirror: "two.example.test", wantErr: errInvalidCacheRange, change: func(r *http.Response) {
+			r.Header.Del("ETag")
+			r.Header.Set("Last-Modified", lastModified)
+		}},
+		{name: "other_length", mirror: "two.example.test", wantErr: errInvalidCacheRange, change: func(r *http.Response) {
+			r.Header.Set("Content-Range", fmt.Sprintf("%s%d", r.Header.Get("Content-Range")[:strings.LastIndex(r.Header.Get("Content-Range"), "/")+1], len(data)+1))
+		}},
+		{name: "host_without_permission", mirror: "other.invalid", wantErr: ErrPermissionDenied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ranges, mirrored := 0, 0
+			env, rec, h := setupFetchManyTestHost(t, []string{testRemoteZIPHost, "one.example.test", "two.example.test"}, dataRoundTripper(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Hostname() {
+				case testRemoteZIPHost:
+					ranges++
+					mirror := "one.example.test"
+					if ranges > 1 {
+						mirror = tc.mirror
+					}
+					return &http.Response{
+						StatusCode: http.StatusFound, Request: req, Body: http.NoBody,
+						Header: http.Header{"Location": {fmt.Sprintf("https://%s/%d/archive.zip", mirror, ranges)}},
+					}, nil
+				case "one.example.test", "two.example.test":
+				default:
+					t.Errorf("opened %s, which the plugin may not reach", req.URL)
+				}
+				span, ok := requestedCacheSpan(req.Header.Get("Range"), int64(len(data)))
+				if !ok {
+					t.Errorf("fetch sent invalid range request: %v", req.Header)
+				}
+				resp := remoteZIPTestResponse(req, data, span)
+				if ranges > 1 {
+					mirrored++
+					if tc.change != nil {
+						tc.change(resp)
+					}
+				}
+				return resp, nil
+			}))
+			blobs, err := blobcache.Open(t.TempDir(), blobcache.Options{SweepPeriod: -1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer blobs.Close()
+			put, open, remove := blobs.HostBackends(nil)
+			env.m.SetKindBackends(KindBackends{
+				CachePut: put, CacheOpen: open, CacheDelete: remove, CachePartial: blobs.HostPartialBackend(nil),
+			})
+			ctx := withCallPath(context.Background(), "/ether/job/import")
+			result, err := h.HTTPFetchToCache(ctx, FetchCacheRequest{
+				FetchRequest: FetchRequest{URL: testRemoteZIPURL},
+				LibraryKey:   core.PluginLibraryKey(rec.ID, "recording"), Name: member, Member: member,
+			})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) || result.Blob != "" {
+					t.Fatalf("fetch = %+v, %v; want %v", result, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := h.CacheOpen(ctx, result.Blob)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, payload) || mirrored < 2 {
+				t.Fatalf("cached %d bytes in %d mirrored ranges, %v", len(got), mirrored, err)
 			}
 		})
 	}

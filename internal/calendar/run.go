@@ -43,7 +43,7 @@ func (s *Service) Run(ctx context.Context) {
 			s.refreshUpcoming(ctx)
 		}
 		read = s.o.Now()
-		next, scheduled, err := f.nextCheck(ctx)
+		next, scheduled, err := f.nextCheck(ctx, read)
 		if ctx.Err() != nil {
 			return
 		}

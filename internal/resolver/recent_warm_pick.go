@@ -3,7 +3,6 @@ package resolver
 import (
 	"bytes"
 	"context"
-	"reflect"
 	"slices"
 	"time"
 
@@ -113,7 +112,7 @@ func (p recentWarmPick) matches(rel core.Release) bool {
 	return len(p.nzb) != 0 && rel.Protocol == core.ProtocolUsenet && rel.ID == p.release.ID &&
 		rel.IndexerID == p.release.IndexerID && rel.NZBURL == p.release.NZBURL && rel.NZBRef == p.release.NZBRef &&
 		(rel.SourceHash == "" || p.release.SourceHash == "" || rel.SourceHash == p.release.SourceHash) &&
-		reflect.DeepEqual(rel.Target, p.release.Target)
+		rel.Target.SameFile(p.release.Target)
 }
 
 // reuseWarmPick runs on currently ranked primary candidates, after viewer

@@ -687,14 +687,21 @@ func trustsOrigin(ctx context.Context, u *url.URL) bool {
 	return trustedOrigin(ctx) == urlOrigin(u)
 }
 
-// CopyTrustedOriginFor carries the origin grant for this URL onto a new
-// context, without retaining any other request values.
-func CopyTrustedOriginFor(dst, src context.Context, rawURL string) (context.Context, bool) {
+// CopyTrustFor carries the grant that covers this URL, its origin or a trusted
+// host, onto a new context without retaining any other request values.
+func CopyTrustFor(dst, src context.Context, rawURL string) (context.Context, bool) {
 	u, err := url.Parse(rawURL)
-	if err != nil || !trustsOrigin(src, u) {
+	if err != nil {
 		return dst, false
 	}
-	return WithTrustedOrigin(dst, rawURL), true
+	if trustsOrigin(src, u) {
+		return WithTrustedOrigin(dst, rawURL), true
+	}
+	list := trustedHostsFromContext(src)
+	if trusted, _ := matchTrustedHostList(list, u.Hostname(), urlDefaultPort(u)); trusted {
+		return context.WithValue(dst, trustedHostsKey{}, list), true
+	}
+	return dst, false
 }
 
 func trustedRequestPolicy(req *http.Request) (trusted, allowLoopback bool) {

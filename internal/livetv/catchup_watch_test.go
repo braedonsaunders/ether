@@ -368,6 +368,7 @@ func TestCatchUpWatchGuards(t *testing.T) {
 	if err := s.DeleteSource(t.Context(), guideSource(ch)); err != nil {
 		t.Fatalf("delete source: %v", err)
 	}
+	waitGuideCleanup(t, s)
 	var left int
 	if err := s.o.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM livetv_catchup_watch").Scan(&left); err != nil || left != 0 {
 		t.Fatalf("deleting the source left watch rows: %d, %v", left, err)

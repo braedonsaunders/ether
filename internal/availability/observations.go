@@ -34,7 +34,8 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 		return nil
 	}
 	publication := releasepolicy.MoviePublicationFor(t, input.now)
-	if t.Type == core.TypeMovie && t.Key.Kind() == core.KindMovie && !t.Adult {
+	// This mark stays, so it waits until the film's dates are known.
+	if t.Type == core.TypeMovie && t.Key.Kind() == core.KindMovie && !t.Adult && !publication.DatesUnknown {
 		for _, r := range rs {
 			info := r.Info
 			if info.Title == "" || info.Source == core.SourceUnknown {

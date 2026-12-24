@@ -169,6 +169,7 @@ type hardwareDeviceState struct {
 type hardwareUsage struct {
 	ownSlots, otherSlots   int
 	ownWeight, otherWeight int
+	briefWeight            int // the part of otherWeight that is free in a moment
 	otherUHDDecode         bool
 }
 
@@ -180,7 +181,9 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 	for slot, claims := range s.slots {
 		var weight int
 		var decode bool
+		brief := true
 		for claim := range claims {
+			brief = brief && claim.brief
 			weight = max(weight, claim.weight)
 			decode = decode || claim.uhdDecode
 		}
@@ -190,6 +193,9 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 		} else {
 			usage.otherSlots++
 			usage.otherWeight += weight
+			if brief {
+				usage.briefWeight += weight
+			}
 			usage.otherUHDDecode = usage.otherUHDDecode || decode
 		}
 	}
@@ -204,6 +210,12 @@ func (u hardwareUsage) refusal(budget, weight int, uhdDecode bool) error {
 		return errHardwareCapacity
 	}
 	return nil
+}
+
+// onlyBrief reports that nothing but short jobs stands in the way of weight.
+func (u hardwareUsage) onlyBrief(budget, weight int, uhdDecode bool) bool {
+	u.otherWeight -= u.briefWeight
+	return u.refusal(budget, weight, uhdDecode) == nil
 }
 
 func (u hardwareUsage) logDecision(log *slog.Logger, owner hardwareOwner, device string, budget, weight int, err error) {
@@ -230,6 +242,7 @@ type hardwareReservation struct {
 	key       hardwareSlotKey
 	weight    int
 	uhdDecode bool
+	brief     bool // a check or a title card, over in a moment
 	log       *slog.Logger
 	borrowed  int  // processes using this claim
 	released  bool // the session gave up its claim
@@ -301,6 +314,10 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 		// another Manager initializes or checks a supported profile.
 		queueLimit = 20 * time.Second
 	}
+	afterBrief := time.Until(c.hardwareAfterBrief)
+	if afterBrief > 0 {
+		queueLimit = min(queueLimit, afterBrief)
+	}
 	wait, cancel := context.WithTimeout(ctx, queueLimit)
 	defer cancel()
 	queued := false
@@ -333,7 +350,7 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 			refusal = errHardwareCoolingDown
 		}
 		if cooling <= 0 && refusal == nil {
-			res := &hardwareReservation{gate: g, state: state, device: device, key: key, weight: weight, uhdDecode: uhdDecode, log: log}
+			res := &hardwareReservation{gate: g, state: state, device: device, key: key, weight: weight, uhdDecode: uhdDecode, brief: c.hardwareBrief || c.hardwareProbe, log: log}
 			if key.owner.session == "" {
 				res.key = hardwareSlotKey{standalone: res}
 			}
@@ -349,7 +366,8 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 			usage.logDecision(log, key.owner, device, budget, weight, nil)
 			return res, nil
 		}
-		if c.hardwareTry || refusal == errVAAPIUHDDecodeBusy {
+		waits := !c.hardwareTry || afterBrief > 0 && refusal == errHardwareCapacity && usage.onlyBrief(budget, weight, uhdDecode)
+		if !waits || refusal == errVAAPIUHDDecodeBusy {
 			g.mu.Unlock()
 			usage.logDecision(log, key.owner, device, budget, weight, refusal)
 			return nil, refusal

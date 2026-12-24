@@ -171,6 +171,9 @@ func (s *Server) plezyFirstPlay(ctx, reqCtx context.Context, pr *Request, t *fro
 	// play-time fetch is that title's first. That shape is play intent on
 	// its own, with no arming fetch before it.
 	play := plezyPlaybackFetch(rawQuery)
+	if play && exact {
+		exact = s.playTracksKnown(ctx, pr, t)
+	}
 	if exact && !play {
 		if !s.plezyReasks.isArmedReady(k, s.now()) {
 			return

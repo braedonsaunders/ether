@@ -59,7 +59,8 @@ type client struct {
 }
 
 // audioOutput is what the client's audio route delivers. It is advisory: the
-// route can change after negotiation, so it never limits what is played.
+// route can change after negotiation, so it never limits what is played as it
+// is. In a browser, MaxChannels limits audio that is converted to AAC.
 type audioOutput struct {
 	Passthrough   []string `json:"passthrough"`
 	Immersive     []string `json:"immersive"`

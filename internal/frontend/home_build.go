@@ -34,21 +34,22 @@ func HomeResponseCutoff(ctx context.Context) (<-chan time.Time, func()) {
 	return timer.C, func() { timer.Stop() }
 }
 
-var fullHomeWorkers = make(chan struct{}, 3)
 var errHomeBuildCeiling = errors.New("home build safety limit reached")
 
 type homeBuildStageKey struct{}
 
-// StartHomeBuild shares a concurrency cap across protocols. The ceiling starts
-// after admission, and the slot follows actual build exit.
-func StartHomeBuild(ctx context.Context, warn func(string)) (context.Context, func(), bool) {
-	select {
-	case fullHomeWorkers <- struct{}{}:
-	case <-ctx.Done():
-		return ctx, func() {}, false
-	}
-	if ctx.Err() != nil {
-		<-fullHomeWorkers
+type homeTurnKey struct{}
+
+// WithHomeTurn marks the work of a build that has no place yet.
+func WithHomeTurn(ctx context.Context, turn *HomeTurn) context.Context {
+	return context.WithValue(ctx, homeTurnKey{}, turn)
+}
+
+// StartHomeBuild bounds how many builds run across protocols, people apart from
+// refreshes (HomeTurn). The ceiling starts after admission, and the place follows
+// actual build exit.
+func StartHomeBuild(ctx context.Context, turn *HomeTurn, warn func(string)) (context.Context, func(), bool) {
+	if !homeTurns.enter(ctx, turn) {
 		return ctx, func() {}, false
 	}
 	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Minute, errHomeBuildCeiling)
@@ -60,13 +61,34 @@ func StartHomeBuild(ctx context.Context, warn func(string)) (context.Context, fu
 			warn(*stage.Load())
 		}
 	})
-	return context.WithValue(ctx, homeBuildStageKey{}, stage), func() {
+	return context.WithValue(WithHomeTurn(ctx, turn), homeBuildStageKey{}, stage), func() {
 		if context.Cause(ctx) != errHomeBuildCeiling {
 			stopWarning()
 		}
 		cancel()
-		<-fullHomeWorkers
+		homeTurns.leave(turn)
 	}, true
+}
+
+// WaitForHomeBuild runs wait, which waits for the build of another turn. A
+// build in ctx hands its place over meanwhile: pages that all held one would
+// otherwise keep the builds they wait for from starting. The other build is
+// then as urgent as the one that waits; without a build in ctx a person waits.
+func WaitForHomeBuild(ctx context.Context, other *HomeTurn, wait func()) {
+	turn, ok := ctx.Value(homeTurnKey{}).(*HomeTurn)
+	if !ok {
+		left := other.Awaited()
+		wait()
+		left(ctx)
+		return
+	}
+	turn.waitsFor(other)
+	// A second wait in the same build finds its place handed over already.
+	if FullHomeBuild(ctx) && homeTurns.leave(turn) {
+		// The caller gives the place back when it ends, so it has to have one.
+		defer homeTurns.enter(context.WithoutCancel(ctx), turn)
+	}
+	wait()
 }
 
 func SetHomeBuildStage(ctx context.Context, row string) {

@@ -1891,15 +1891,14 @@ func (f *remoteFile) dropMemory() {
 
 // present reports whether a block needs no fetch.
 func (f *remoteFile) presentLocked(idx int64) bool {
-	if f.edges[idx] != nil || f.mem.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil {
-		return true
-	}
-	if _, ok := f.flights[idx]; ok {
-		return true
-	}
 	// The segment cache evicts on its own, so a block stored earlier may be
 	// gone: ask the cache when it can say.
-	return f.presentOnDiskLocked(idx)
+	return f.inMemoryLocked(idx) || f.presentOnDiskLocked(idx)
+}
+
+// inMemoryLocked reports a block that is in memory or on its way.
+func (f *remoteFile) inMemoryLocked(idx int64) bool {
+	return f.edges[idx] != nil || f.mem.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil || f.flights[idx] != nil
 }
 
 // presentOnDiskLocked reports a block the segment cache still holds.
@@ -4520,10 +4519,18 @@ func (s *httpSource) BufferedAhead() int64 {
 		return 0
 	}
 	f := s.f
-	f.bmu.Lock()
-	defer f.bmu.Unlock()
+	// This can run to the end of a film that is wholly in the cache. After a
+	// start the cache checks every block on disk once, so ask only its index,
+	// and let reads take the lock between two blocks.
+	index, _ := f.e.cache.(interface{ Listed(string, int) bool })
+	known := func(idx int64) bool {
+		f.bmu.Lock()
+		have := f.inMemoryLocked(idx) || index == nil && f.stored[idx]
+		f.bmu.Unlock()
+		return have || index != nil && index.Listed(f.id, int(idx))
+	}
 	idx := last + 1
-	for idx < f.nblocks && f.presentLocked(idx) {
+	for idx < f.nblocks && known(idx) {
 		idx++
 	}
 	return int64(idx-last-1) * f.e.block

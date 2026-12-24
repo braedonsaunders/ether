@@ -73,6 +73,7 @@ type resolvePass struct {
 	warmKey            warmPickKey
 	shareWarmPick      bool
 	preferLocal        bool
+	localTried         bool // tryLocalFile ran before the cached copies
 	hdrAuto            bool
 	threeD             string
 	requiredLanguage   string

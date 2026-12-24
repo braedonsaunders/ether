@@ -513,6 +513,20 @@ func (c *Cache) HasIndexedSegment(releaseID string, segment int) bool {
 	return false
 }
 
+// Listed reports whether the local index holds the segment. It reads neither
+// the disk nor the shared cache's database, so a file that was damaged or
+// removed behind Ether's back still counts until it is read.
+func (c *Cache) Listed(releaseID string, segment int) bool {
+	if c.shared != nil {
+		fallback := c.shared.localFallback()
+		return fallback != nil && fallback.Listed(releaseID, segment)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.rels[releaseID]
+	return !c.closed && !c.passThrough && r != nil && r.segs[segment] != nil
+}
+
 // Put stores (or replaces) a segment crash-safely (temp file + rename) and
 // signals the background eviction worker when usage reaches the high watermark.
 // A payload larger than the whole budget is rejected with ErrTooLarge and

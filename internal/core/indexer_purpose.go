@@ -71,6 +71,13 @@ func SpeculativeIndexerWork(ctx context.Context) bool {
 	return false
 }
 
+// AttendedPlay reports work for a Play somebody is waiting on, as opposed to
+// a page, a warm-up or a background check.
+func AttendedPlay(ctx context.Context) bool {
+	return (IndexerPurpose(ctx) == IndexerPurposePlayback || ExplicitPlay(ctx)) &&
+		!SpeculativeIndexerWork(ctx) && !UnattendedIndexerSearch(ctx)
+}
+
 type admittedBackgroundSearchKey struct{}
 
 // WithAdmittedBackgroundSearch marks a background search that a quota budget

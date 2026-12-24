@@ -567,11 +567,16 @@ func (g *writeGate) reclaimOnce(ctx context.Context, hold *walHold) error {
 	if err != nil {
 		return err
 	}
+	var pageSize int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
+		return err
+	}
 	if busy == 0 && frames <= 0 {
-		// The WAL has no active frames, even if the file still has space
-		// allocated from an earlier use.
+		// The WAL has no active frames, and the file still has the space of an
+		// earlier use. Cut it, or it is over the budget again at the next look.
+		_, _, err := tryReclaimWAL(ctx, conn, pageSize+walFrameHeaderBytes)
 		g.endHold(hold)
-		return nil
+		return err
 	}
 	if busy != 0 {
 		return nil
@@ -579,10 +584,6 @@ func (g *writeGate) reclaimOnce(ctx context.Context, hold *walHold) error {
 	if copied < frames {
 		g.reportStuckHold(hold, size, sizeErr)
 		return nil
-	}
-	var pageSize int64
-	if err := conn.QueryRowContext(ctx, `PRAGMA page_size`).Scan(&pageSize); err != nil {
-		return err
 	}
 	// The fence's release measures the truncated WAL and ends the hold.
 	_, blocked, err := tryReclaimWAL(ctx, conn, pageSize+walFrameHeaderBytes)

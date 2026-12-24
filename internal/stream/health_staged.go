@@ -24,7 +24,7 @@ const (
 	// quickSpreadStride-th spread sample and one BODY probe before Play.
 	quickSpreadStride = 12
 	// stagedHealthTimeout bounds the background stage. It is longer than
-	// any pre-play bound: the background stage runs at prefetch priority.
+	// any pre-play bound: a stage nobody waits for runs at prefetch priority.
 	stagedHealthTimeout = 2 * time.Minute
 )
 
@@ -105,7 +105,6 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 	ctx, cancel := context.WithDeadline(context.WithoutCancel(parent), deadline)
 	st.staged.MarkStartedWithCancel(cancel)
 	stop := context.AfterFunc(e.ctx, cancel)
-	ctx = core.WithBackgroundBudget(ctx, nil)
 	ctx, evidence := core.WithReleaseEvidence(ctx)
 	go func() {
 		defer e.wg.Done()
@@ -113,7 +112,7 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 		defer stop()
 		defer cancel()
 		started := time.Now()
-		out := e.checkProbes(ctx, st.postedAt, st.rest, func(ref slotRef) bool { return e.repairHealthSample(ctx, st.rel, ref, st.fo) })
+		out := e.checkRest(ctx, st)
 		elapsed := time.Since(started)
 		var err error
 		switch {
@@ -147,4 +146,46 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 		st.staged.Finish(core.StagedHealthResult{Err: err, Evidence: evidence})
 	}()
 	return true
+}
+
+// checkRest checks the rest of the sample. Work a viewer waits for never
+// queues behind background work: when playback needs the verdict it runs at
+// the viewer's priority from the start, and when a playback begins to wait
+// later, a second run at that priority joins the background one. The first
+// conclusive answer counts.
+func (e *Engine) checkRest(ctx context.Context, st stagedStart) sampleOutcome {
+	run := func(ctx context.Context) sampleOutcome {
+		return e.checkProbes(ctx, st.postedAt, st.rest, func(ref slotRef) bool { return e.repairHealthSample(ctx, st.rel, ref, st.fo) })
+	}
+	if st.staged.RequireBeforePlayback {
+		return run(ctx)
+	}
+	start := func(ctx context.Context) (<-chan sampleOutcome, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(ctx)
+		done := make(chan sampleOutcome, 1)
+		go func() { done <- run(ctx) }()
+		return done, cancel
+	}
+	background, stopBackground := start(core.WithBackgroundBudget(ctx, nil))
+	defer stopBackground()
+	select {
+	case out := <-background:
+		return out
+	case <-st.staged.Wanted():
+	}
+	viewer, stopViewer := start(ctx)
+	defer stopViewer()
+	select {
+	case out := <-viewer:
+		stopBackground()
+		<-background
+		return out
+	case out := <-background:
+		if out.err != nil {
+			return <-viewer
+		}
+		stopViewer()
+		<-viewer
+		return out
+	}
 }

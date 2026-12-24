@@ -70,7 +70,7 @@ func TestUpgradeScanYieldsAndResumes(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := CheckUpgrade(ctx, db, path, func() bool { once.Do(func() { close(entered) }); return busy.Load() })
+		_, err := CheckDatabase(ctx, db, CheckLimits{WALGrowth: activeWALLimit, Busy: func() bool { once.Do(func() { close(entered) }); return busy.Load() }})
 		done <- err
 	}()
 	select {
@@ -111,10 +111,10 @@ func TestUpgradeScanReleasesWALHold(t *testing.T) {
 	var once sync.Once
 	done := make(chan error, 1)
 	go func() {
-		_, err := CheckUpgrade(ctx, db, path, func() bool {
+		_, err := CheckDatabase(ctx, db, CheckLimits{WALGrowth: activeWALLimit, Busy: func() bool {
 			once.Do(func() { close(entered) })
 			return true // a client makes this scan pause with its snapshot pinned
-		})
+		}})
 		done <- err
 	}()
 	select {
@@ -125,7 +125,7 @@ func TestUpgradeScanReleasesWALHold(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	holdBehind(t, db, gate)
-	if err := <-done; !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+	if err := <-done; !errors.Is(err, ErrCheckUnfinished) || ctx.Err() != nil {
 		t.Fatalf("scan did not yield its snapshot to the WAL hold: %v", err)
 	}
 	if err := holdChunk(ctx, db); err != nil {

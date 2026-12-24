@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -35,6 +36,9 @@ const (
 	// Reuse the search answer across adjacent play-time requests. Older
 	// warm entries still go through ordinary discovery on admission.
 	playProbeReuseWindow = 30 * time.Second
+	// playHandoffWait is how long a file opened for the queue's tracks stays
+	// open for the stream request that follows.
+	playHandoffWait = 10 * time.Second
 )
 
 // parityRetainWarm is nil in production, so warm-up eviction is unchanged.
@@ -114,6 +118,11 @@ type warmEntry struct {
 	// detail page's tracks only: it is never prefetched and Play never
 	// opens it.
 	detailOnly bool
+	// stored marks a source taken from the viewer's last playback; mu.
+	stored bool
+	// successor is the page's entry that took this one's place because its
+	// source stayed. It is set before done closes; mu.
+	successor *warmEntry
 	// Protected by Manager.mu. The normal warm or a successful upgrade has
 	// requested opening bytes; headUpgrade tracks an upgrade still in flight.
 	openingPrefetch bool
@@ -734,6 +743,9 @@ func (m *Manager) ProbePlayMetadata(ctx context.Context, user *core.User, key co
 		if e == nil && previous == 0 {
 			_, e = m.compatibleWarmLocked(id, m.selectProfile(caps, user, key), caps, now, true)
 		}
+		if e != nil && e.detailOnly {
+			e = nil // prewarm replaces what only the page shows
+		}
 		var inFlight bool
 		var wasSpeculative bool
 		if e != nil {
@@ -910,13 +922,15 @@ func (m *Manager) hasExactPlayMetadata(ctx context.Context, id identity, user *c
 			return true
 		}
 	}
-	if _, _, ok := m.ResumedTracks(ctx, user, key, caps); ok {
-		return true
+	if caps.Protocol != "plex" || !m.PlayReweighs(ctx, user, key) {
+		if _, _, ok := m.ResumedTracks(ctx, user, key, caps); ok {
+			return true
+		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.findWarmEntryLocked(context.Background(), user, caps, key, m.now())
-	if e == nil || !e.hasExactProbe() {
+	if e == nil || e.detailOnly || !e.hasExactProbe() {
 		return false
 	}
 	if previous, _ := core.NextEpisodePreparation(ctx); previous == 0 && m.warm[id] == e {
@@ -1046,6 +1060,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		id.variant, id.exact = opts.ExactVersion, opts.ExactVersion != ""
 	}
 	offer := core.PlaybackVersionOfferDetails(requestCtx, id.variant)
+	reweigh := tap && !id.exact && m.PlayReweighs(requestCtx, user, key)
 	now := m.now()
 	m.mu.Lock()
 	if m.closed {
@@ -1119,12 +1134,24 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 	existing := m.warm[id]
 	upgrade := existing != nil && reason == core.PrewarmNextEpisode && !metadata && !playProbe &&
 		!existing.openingPrefetch && !existing.headUpgrade
-	if tap && existing != nil && !existing.playProbe && previous == 0 {
+	if playProbe && existing != nil && existing.detailOnly && previous == 0 {
+		// The page shows the file played last. Play selects for itself, and
+		// its app needs the tracks of that selection.
+		m.removeWarmLocked(id)
+		existing = nil
+	}
+	var page *warmEntry
+	if tap && existing != nil && previous == 0 && !existing.pickedByPlay(now) {
 		select {
 		case <-existing.done:
-			// Keep any finished warm facts for the stream request.
+			if reweigh && !existing.playProbe && existing.res != nil {
+				// Play weighs the page's source against the offers of today.
+				// Do that now, and keep it at hand in case it stays.
+				page, existing = existing, nil
+			}
+			// Otherwise keep any finished warm facts for the stream request.
 		default:
-			if existing.sourceReady && warmSelectionMatches(existing, m.selectProfile(caps, user, key), caps) {
+			if existing.sourceReady && !(reweigh && existing.stored) && warmSelectionMatches(existing, m.selectProfile(caps, user, key), caps) {
 				existing.plexTap = true
 				existing.markPlay(requestCtx)
 				existing.markPromoted()
@@ -1334,6 +1361,9 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			defer finishMenuHandoff()
 		}
 		defer close(e.finished)
+		if page != nil {
+			defer m.dropReplacedPage(id, e, page)
+		}
 		var result core.PrefetchResult
 		defer func() {
 			if report != nil {
@@ -1564,6 +1594,18 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			resolveCtx = core.WithPlexTapCandidateHooks(resolveCtx, tapHooks)
 			resolveCtx = core.WithMissingUsenetCheck(resolveCtx, e.missingUsenet.note)
 		}
+		if page != nil {
+			prepared := *page.res
+			if next := m.reweighPrepared(resolveCtx, session, &prepared, key); next != nil {
+				res, fromResume, alternates = next, false, next.Alternates
+			} else if m.adoptPagePick(id, e, page, u) {
+				return
+			}
+		} else if reweigh && fromResume {
+			if next := m.reweighPrepared(resolveCtx, session, res, key); next != nil {
+				res, fromResume, alternates = next, false, next.Alternates
+			}
+		}
 		for attempt := 0; attempt < maxAttempts; attempt++ {
 			if attempt > 0 {
 				resetPlexHeaderProbe(ctx)
@@ -1601,7 +1643,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 							res, err = m.deps.Resolver.Resolve(resolveCtx, req)
 						}
 					}
-					if (err != nil || res == nil) && !id.exact && reason == core.PrewarmDetail && caps.BroadcastBitrateKbps == 0 {
+					if (err != nil || res == nil) && !id.exact && !playProbe && reason == core.PrewarmDetail && caps.BroadcastBitrateKbps == 0 {
 						// A detail page for a title the viewer played keeps that
 						// file's stored tracks while no search can answer. The
 						// entry serves the page only; Play selects its own source.
@@ -1631,7 +1673,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				}
 			}
 			m.mu.Lock()
-			e.sourceReady = true
+			e.sourceReady, e.detailOnly, e.stored = true, detailOnly, fromResume
 			m.mu.Unlock()
 			e.markSourced()
 			if tapHooks.Choose != nil {
@@ -1982,6 +2024,11 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		}
 		m.log.Debug("prewarm ready", "key", key, "reason", reason, "release", res.Release.Name, "prefetch", prefetchBytes, "detailOnly", detailOnly)
 		if prefetchBytes <= 0 || detailOnly {
+			if source, ok := generation.share.(*sharedSource); ok && tap {
+				// The app asks for its stream as soon as it has the queue.
+				// Keep the file open for it instead of opening it twice.
+				source.awaitJoin(ctx, playHandoffWait)
+			}
 			return
 		}
 		resumeOffset := opts.StartOffset
@@ -2520,6 +2567,96 @@ func (m *Manager) WarmProbeInfo(user *core.User, caps core.ClientCaps, key core.
 	return info, ok
 }
 
+// PlayPick returns the tracks of the file that a pressed Play has picked for
+// this device. pending is set while it is still picking. A playback saved since
+// then tells more than the pick.
+func (m *Manager) PlayPick(ctx context.Context, user *core.User, caps core.ClientCaps, key core.RatingKey) (info core.MediaInfo, pending, ok bool) {
+	if user == nil || caps.ClientID == "" {
+		return core.MediaInfo{}, false, false
+	}
+	m.mu.Lock()
+	e := m.findWarmEntryLocked(ctx, user, caps, key, m.now())
+	var picked time.Time
+	if e != nil && e.plexTap {
+		select {
+		case <-e.done:
+			if !e.detailOnly && e.hasExactProbe() {
+				info, picked = e.probe.info, e.resolvedAt
+			}
+		default:
+			pending = true
+		}
+	}
+	m.mu.Unlock()
+	if picked.IsZero() {
+		return core.MediaInfo{}, pending, false
+	}
+	if saved, err := m.resumePointForTitle(ctx, user.ID, key, nil, false); err == nil && saved != nil && !saved.UpdatedAt.Before(picked) {
+		return core.MediaInfo{}, false, false
+	}
+	return info, false, true
+}
+
+// PlayReweighs reports whether Auto weighs a stored or prepared source against
+// the offers of today when Play is pressed (preparedAutoRechecker). A title the
+// viewer is in the middle of keeps its source.
+func (m *Manager) PlayReweighs(ctx context.Context, user *core.User, key core.RatingKey) bool {
+	_, rechecks := m.deps.Resolver.(preparedAutoRechecker)
+	return rechecks && user != nil && !key.IsPluginKey() && !m.ResumeInProgress(ctx, user.ID, key)
+}
+
+// pickedByPlay reports a source that Play takes without weighing it again.
+func (e *warmEntry) pickedByPlay(now time.Time) bool {
+	if !e.plexTap && !e.playProbe {
+		return false
+	}
+	select {
+	case <-e.done:
+		return now.Sub(e.resolvedAt) < playProbeReuseWindow
+	default:
+		return true
+	}
+}
+
+// reweighPrepared weighs prepared as an Auto Play does and returns the source
+// that replaces it, or nil when it stays.
+func (m *Manager) reweighPrepared(ctx context.Context, s *session, prepared *core.Resolution, key core.RatingKey) *core.Resolution {
+	checker, ok := m.deps.Resolver.(preparedAutoRechecker)
+	if !ok || m.ownerChoiceCovers(s, prepared.Release.ID) {
+		return nil
+	}
+	req, _, _ := m.sourceSelectionExclusions(ctx, core.ResolveRequest{Title: s.title, Client: s.caps, User: &s.user, Prefer: s.prefer, Exclude: slices.Clone(prepared.FailedReleases)}, key, "")
+	next, err := checker.RecheckPreparedAuto(ctx, req, prepared)
+	if err != nil || next == nil || next.Release.ID == prepared.Release.ID && bytes.Equal(next.NZB, prepared.NZB) {
+		return nil
+	}
+	return next
+}
+
+// adoptPagePick makes the page's prepared source the one Play picked, in place
+// of the entry e that weighed it.
+func (m *Manager) adoptPagePick(id identity, e, page *warmEntry, viewer core.User) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.warm[id] != e || page.isAborted() {
+		return false
+	}
+	page.plexTap, page.resolvedAt, page.resolveViewer = true, m.now(), viewer
+	page.expires = m.now().Add(preResolveTTL)
+	m.warm[id], e.successor = page, page
+	e.ready.Do(func() { close(e.done) })
+	return true
+}
+
+// dropReplacedPage ends the page's entry unless Play kept its source.
+func (m *Manager) dropReplacedPage(id identity, e, page *warmEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.warm[id] != page && e.successor != page {
+		page.abort()
+	}
+}
+
 // WarmProbeInfoForPage uses preloaded title policy when checking another
 // device's warm probe against the current profile.
 func (m *Manager) WarmProbeInfoForPage(ctx context.Context, user *core.User, caps core.ClientCaps, key core.RatingKey) (core.MediaInfo, bool) {
@@ -2842,6 +2979,13 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 				return nil
 			}
 		}
+	}
+	if next := e.successor; next != nil && m.warm[warmID] == next && next.claimOpening() {
+		// The queue weighed the page's source while this Play waited, and it
+		// stays. Go on with it.
+		defer release()
+		release, e = next.releaseOpeningClaim, next
+		sameSelection = warmSelectionMatches(e, profile, caps)
 	}
 	defer m.mu.Unlock()
 	if m.warm[warmID] != e || ctx.Err() != nil {

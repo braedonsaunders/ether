@@ -62,6 +62,8 @@ livetv.Service.activityWake outside No live stream, guide or VOD work in torrent
 livetv.Service.appAvailabilityDone outside Service shutdown cancels and joins the Live TV availability worker. Its exit also releases explicit availability waiters. Torrent matching never joins it.
 livetv.Service.breakWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.graphicsWake outside No live stream, guide or VOD work in torrent matching.
+livetv.Service.guideCleanupDone outside Service shutdown cancels and joins the worker that removes old Live TV guides. Torrent matching never joins it.
+livetv.Service.guideCleanupWake outside Imports and source deletions signal without blocking. Only the worker that removes old Live TV guides waits on this signal, with its own cancellation. Torrent matching never uses it.
 livetv.Service.lifetimeDone outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.lifetimeStop outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.lifetimeWake outside No live stream, guide or VOD work in torrent matching.
@@ -135,6 +137,7 @@ resolver.seaDexWork.idle lane Independent bounded workers and failure state.
 resolver.autoPlayChecks.slots outside Explicit Auto Play health checks only; Keep never plays.
 resolver.candidateCheck.done outside No acquisition, health race, refill or background discovery.
 resolver.candidateCheck.startNow outside No acquisition, health race, refill or background discovery.
+resolver.checkPlaces.finished outside Only the copy checks of one press of Play wait for each other; Keep never plays.
 resolver.inflight.done outside No acquisition, health race, refill or background discovery.
 resolver.liveSearch.changed outside No acquisition, health race, refill or background discovery.
 state.State.hiddenLoads outside A viewer's hidden recordings: the painters of one response wait on one state_recording_hidden read per viewer and cache generation, each leaving on its own request context; no timer, and not on indexer search or release scoring.

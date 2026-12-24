@@ -547,6 +547,20 @@ func finishPreMigrate(path string) {
 	_ = os.Remove(path + PreMigrateSuffix + preMigrateIncomplete)
 }
 
+// RetireUncheckedPreMigrate removes the copy from before a completed upgrade
+// once it is older than PreMigrateMaxAge, although no full check of the database
+// has finished since. The caller knows that none found damage.
+func RetireUncheckedPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time) {
+	st, err := os.Stat(path + PreMigrateSuffix)
+	if err != nil || now.Sub(st.ModTime()) <= PreMigrateMaxAge || !MigrationScanPending(path) {
+		return
+	}
+	storeLog().Warn("store: the copy from before the upgrade goes although no full check of the database has finished since; none found damage",
+		"path", path+PreMigrateSuffix, "age", now.Sub(st.ModTime()).Round(time.Hour), "bytes", st.Size())
+	finishPreMigrate(path)
+	sweepPreMigrate(ctx, db, path, now)
+}
+
 // SchemaAhead lists the components this binary registers whose applied
 // migrations in db go beyond the newest it knows ("auth 9 > 7"): the
 // database was migrated by a newer Ether. Components this binary does not

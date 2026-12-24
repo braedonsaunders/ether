@@ -1221,6 +1221,10 @@ func (s *Service) sanitizePluginLibraryQuery(ctx context.Context, lib core.Libra
 		Person:      q.Filter.Person,
 		TabRules:    q.Filter.TabRules,
 		TabFallback: q.Filter.TabFallback,
+		// Owner tags apply to every library, declared or not: dropping them
+		// would answer a tag link with the plugin's whole catalogue.
+		Tags:     q.Filter.Tags,
+		TagNames: q.Filter.TagNames,
 	}
 	if len(q.Filter.Genres) > 0 && (declared["genre"] || declared["genres"] || declared["tags"]) {
 		f.Genres = q.Filter.Genres

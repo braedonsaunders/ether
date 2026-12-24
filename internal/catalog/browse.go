@@ -1672,6 +1672,25 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 			args = append(args, fArgs...)
 		}
 	}
+	if len(f.TagNames) > 0 {
+		var folded []string
+		for _, name := range f.TagNames {
+			if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
+				folded = append(folded, name)
+			}
+		}
+		if len(folded) == 0 {
+			conds = append(conds, "0=1")
+		} else {
+			pred, kwArgs := store.FoldShadowInSQL(d, "kw.keyword", "kw.keyword_fold", folded)
+			conds = append(conds, "(EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE ot.key=t.key AND ot.tag IN ("+placeholders(len(folded))+")"+probeLimit+
+				") OR EXISTS (SELECT 1 FROM catalog_keywords kw WHERE kw.key=t.key AND "+pred+probeLimit+"))")
+			for _, name := range folded {
+				args = append(args, name)
+			}
+			args = append(args, kwArgs...)
+		}
+	}
 	if len(f.ExcludeGenres) > 0 {
 		folded := make([]string, len(f.ExcludeGenres))
 		for i, g := range f.ExcludeGenres {

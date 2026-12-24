@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/remote"
 )
 
 // A snapshot is refreshed by the active registrar. Its epoch prevents a
@@ -64,6 +65,7 @@ WHERE cluster_plex_status.epoch <= excluded.epoch`, string(data), epoch)
 func (a *App) remoteStatus(ctx context.Context) plextv.Status {
 	if !a.clustered() {
 		st := a.registrar.Status()
+		st.ContainerOnly = remote.ContainerOnly(st.Connections)
 		check := a.registrar.HealthCheck(st, false, true)
 		st.HealthWAN = &check
 		return st
@@ -95,6 +97,7 @@ WHERE s.id=1 AND s.seen_at >= CURRENT_TIMESTAMP - (? * INTERVAL '1 second')`, in
 		st.PlexReachable, st.PlexReachableCheckedAt = shared.PlexReachable, shared.PlexReachableCheckedAt
 	}
 	st.PublicAddress = st.NodeWAN.Address
+	st.ContainerOnly = remote.ContainerOnly(st.Connections)
 	check := a.registrar.HealthCheck(st, true, leader)
 	st.HealthWAN = &check
 	return st

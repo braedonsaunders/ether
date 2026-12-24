@@ -185,6 +185,7 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 	}
 	var failed []string
 	var lastErr, databaseErr error
+	var cooldown error
 	var held *generation
 	var timer *time.Timer
 	var deadline <-chan time.Time
@@ -246,6 +247,9 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		} else {
 			failed = append(failed, r.alt.ID)
 			lastErr = r.err
+			if swap {
+				cooldown = earliestActiveCooldown(m.now(), cooldown, r.err)
+			}
 			if swap && r.fetch && core.SourceRetryAt(r.err).IsZero() {
 				m.recordTimelineContext(ctx, s, TimelineEvent{
 					Kind:    "candidate",
@@ -275,6 +279,9 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 	}
 	if databaseErr != nil {
 		return nil, failed, preparingOpen(databaseErr)
+	}
+	if core.SourceRetryAt(cooldown).After(m.now()) {
+		return nil, failed, cooldown
 	}
 	return nil, failed, lastErr
 }
@@ -450,6 +457,9 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			publish := func(result initialRaceResult) {
 				result.interrupted = rctx.Err() != nil
 				results <- result
+			}
+			if n := core.PlayDownloads(rctx); n != nil && alt.Protocol == core.ProtocolUsenet && len(verifiedAlternate(rctx, alt)) == 0 {
+				n.Add(1)
 			}
 			fetchCtx, cancelFetch := coldAlternateFetchContext(rctx, s, alt, hasNext)
 			nzb, err := m.fetchAlternate(fetchCtx, alt, m.deps.FetchNZB)

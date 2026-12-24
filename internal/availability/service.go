@@ -26,6 +26,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -520,6 +521,21 @@ func (s *Service) verifyTitle(ctx context.Context, key core.RatingKey, now time.
 	return &ep, nil
 }
 
+// withReleaseDates reads the release dates of a recent film that has copies but
+// was never asked about. Without an answer its copies are judged as usual.
+func (s *Service) withReleaseDates(ctx context.Context, t *core.Title, now time.Time) *core.Title {
+	c, ok := s.d.Catalog.(interface {
+		ReadReleaseDates(context.Context, core.RatingKey) (*core.Title, error)
+	})
+	if !ok || !releasepolicy.MoviePublicationFor(t, now).DatesUnknown {
+		return t
+	}
+	if dated, err := c.ReadReleaseDates(ctx, t.Key); err == nil && dated != nil {
+		return dated
+	}
+	return t
+}
+
 // RequestDiscoverySeed records demand for discovery seeding on the next
 // background cycle. Cluster bus handlers can call it without doing any I/O.
 func (s *Service) RequestDiscoverySeed() { s.discoveryDemand.Store(true) }
@@ -934,6 +950,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			}
 			continue
 		}
+		t = s.withReleaseDates(parent, t, nowTime)
 		// Only content-addressed torrents can be checked across generations.
 		// An old grab or stream link still needs a current descriptor.
 		canCheck := !titleChecked && (cfg.Verify || s.needsPlayableGate(*t, nowTime, cfg)) &&

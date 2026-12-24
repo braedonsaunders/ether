@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -127,7 +128,7 @@ func newPostgresPostingArms(arms []storedPostingArm) *postgresPostingArms {
 		}
 		a.lo, a.hi, a.strict, a.ranged = append(a.lo, lo), append(a.hi, hi), append(a.strict, strict), append(a.ranged, ranged)
 		a.name = append(a.name, int64(arm.nameRank))
-		a.base = append(a.base, int64(storedPostingBase[min(arm.tier, len(storedPostingBase)-1)]))
+		a.base = append(a.base, int64(storedArmBase(arm)))
 		a.tier = append(a.tier, int64(arm.tier))
 		a.coverage = append(a.coverage, coverage)
 		a.driver, a.tiers = append(a.driver, driver), append(a.tiers, tiers)
@@ -223,6 +224,9 @@ func (c *Catalog) renderPostgresPostingBlock(arms []storedPostingArm, kinds stri
 		return strings.Join(where, " AND "), bind
 	}
 	name := "CASE WHEN a.coverage=1 THEN CASE p.tier WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END ELSE a.name_rank END"
+	if slices.ContainsFunc(arms, func(arm storedPostingArm) bool { return arm.rootNames }) {
+		name = fmt.Sprintf(storedRootName, name) // they share their kinds
+	}
 	base := "CASE WHEN a.coverage=1 THEN CASE p.tier WHEN 0 THEN 1000 WHEN 1 THEN 960 WHEN 2 THEN 840 WHEN 3 THEN 720 ELSE 570 END ELSE a.base END"
 	rank := "p.impact"
 	if franchise {

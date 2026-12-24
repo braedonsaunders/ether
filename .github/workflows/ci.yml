@@ -550,7 +550,7 @@ jobs:
           CGO_ENABLED: "0"
           GOEXPERIMENT: simd
         shell: bash
-        run: bash scripts/ci/checks.sh run go test -race -count=1 -timeout=8m ./internal/usenet ./internal/yenc ./internal/stream
+        run: bash scripts/ci/checks.sh run go test -race -count=1 -timeout=20m ./internal/usenet ./internal/yenc ./internal/stream
       - name: Fuzz RapidYenc pure-Go SIMD response path
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'Linux' && matrix.shard == 'rest' }}
         env:

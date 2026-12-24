@@ -9,6 +9,7 @@ package plex
 // reads the detail page with the capabilities of a later request.
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,10 +58,13 @@ func (s *playedSource) Name() string      { return s.id + ".mkv" }
 func (s *playedSource) ReleaseID() string { return s.id }
 func (s *playedSource) Close() error      { return nil }
 
-type playedEngine struct{ size int64 }
+type playedEngine struct {
+	size  int64
+	sizes map[string]int64 // by release, where it differs
+}
 
 func (e *playedEngine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
-	return &playedSource{id: id, size: e.size}, nil
+	return &playedSource{id: id, size: cmp.Or(e.sizes[id], e.size)}, nil
 }
 func (e *playedEngine) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
 
@@ -492,6 +497,185 @@ func TestDetailKeepsPlayedReleaseTracksWhenSearchFails(t *testing.T) {
 				check("after restart, search answers")
 			})
 		}
+	}
+}
+
+// The page of a film played before shows the tracks of the file played last.
+// Unless the film is half watched, Play weighs that file against the offers of
+// today and can open a better one. The player keeps the tracks of its queue,
+// so the queue has to answer with those of the version that plays.
+func TestQueueListsTheVersionThatPlays(t *testing.T) {
+	const other = playedLowBitrate + 1<<20
+	offer := func(id, height string, size int64) core.Release {
+		name := "Fjord.Harbor.1999." + height + ".WEB-DL.DDP5.1.H.264-GRP"
+		return core.Release{ID: id, GUID: id, Indexer: "offline", Name: name, Size: size, PubDate: fixedNow.Add(-24 * time.Hour), NZBURL: "offline", Info: releaseparse.Parse(name)}
+	}
+	old, better := offer("rel-old", "720p", playedLowBitrate), offer("rel-other", "1080p", other)
+	for _, tc := range []struct {
+		name        string
+		remote      bool // away from home, under another profile
+		halfWatched bool
+		stays       bool // nothing better turned up
+		wantOld     bool
+	}{
+		{name: "played under this profile"},
+		{name: "played under another profile", remote: true},
+		{name: "nothing better", stays: true, wantOld: true},
+		{name: "half watched", halfWatched: true, wantOld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newPlayedLab(t, 0, playedLowBitrate)
+			x.engine.sizes = map[string]int64{"rel-other": other}
+			x.probe = func(length time.Duration, size int64) core.MediaInfo {
+				info := playedProbe(length, size)
+				if size == other {
+					info.Streams = append(info.Streams,
+						core.StreamInfo{Index: 4, Type: "audio", Codec: "ac3", Language: "ja", Channels: 6},
+						core.StreamInfo{Index: 5, Type: "subtitle", Codec: "subrip", Language: "fr"})
+					return info
+				}
+				info.Streams = info.Streams[:2]
+				info.Streams[0].Width, info.Streams[0].Height = 1280, 720
+				info.Streams[1].Codec, info.Streams[1].Language = "aac", ""
+				return info
+			}
+			addr := playedLAN
+			if tc.remote {
+				addr = playedPublic
+			}
+			path := "/library/metadata/" + x.title.Key.String()
+			tracks := func(method, target string) (audio, subtitles int, body string) {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				x.f.srv.ServeHTTP(rec, playedRequest(method, target, addr, "Accept", "application/json"))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s %s: %d %s", method, target, rec.Code, rec.Body)
+				}
+				body = rec.Body.String()
+				return strings.Count(body, `"streamType":2`), strings.Count(body, `"streamType":3`), body
+			}
+
+			x.setSearch(t, true, []core.Release{old})
+			x.detailSubs(t, playedLAN)
+			x.play(t, playedLAN, nil)
+			if tc.halfWatched {
+				if err := x.f.srv.state().Progress(t.Context(), ownerUser.ID, x.title.Key, time.Hour, x.title.Runtime, "stopped"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			x.setSearch(t, false, nil)
+			x.age(7 * time.Hour)
+			x.detailSubs(t, addr)
+			if audio, subtitles, body := tracks(http.MethodGet, path); audio != 1 || subtitles != 0 || !strings.Contains(body, "Unknown (AAC 5.1)") {
+				t.Fatalf("page: %d audio and %d subtitle tracks, want those of the file played last: %s", audio, subtitles, body)
+			}
+
+			offers := []core.Release{old}
+			if !tc.stays {
+				offers = append(offers, better)
+			}
+			x.setSearch(t, true, offers)
+			uri := url.QueryEscape("server://" + x.f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library" + path)
+			queueAudio, queueSubtitles, queue := tracks(http.MethodPost, "/playQueues?type=video&uri="+uri)
+			metaAudio, metaSubtitles, _ := tracks(http.MethodGet, path)
+			for x.request(t, x.decisionPath(nil), addr).Code == http.StatusServiceUnavailable {
+				runtime.Gosched() // still preparing: apps ask again
+			}
+			sessions := x.mgr.Sessions()
+			if len(sessions) != 1 {
+				t.Fatalf("%d sessions", len(sessions))
+			}
+			played := sessions[0].Resolution.Release.ID
+			if tc.wantOld && played != "rel-old" {
+				t.Fatalf("played %s, want the file played last", played)
+			}
+			// A slow search can leave Play with the old version. Whatever
+			// plays, the app has its tracks before the picture.
+			audio, subtitles := 2, 3
+			if played != "rel-other" {
+				audio, subtitles = 1, 0
+			}
+			if queueAudio != audio || queueSubtitles != subtitles || metaAudio != audio || metaSubtitles != subtitles {
+				t.Fatalf("queue %d+%d, metadata %d+%d, plays %s with %d+%d audio and subtitle tracks: %s",
+					queueAudio, queueSubtitles, metaAudio, metaSubtitles, played, audio, subtitles, queue)
+			}
+		})
+	}
+}
+
+// A film that was played from Usenet and is in the owner's folder since plays
+// from there, and the queue lists its tracks. Whoever is in the middle of the
+// Usenet copy stays on it. Progress that came from another server names no copy,
+// so the file plays then as well, from the place reached there.
+func TestLocalFilePlaysAfterAUsenetCopy(t *testing.T) {
+	const fileSize = playedLowBitrate - 1<<20
+	for _, tc := range []struct {
+		name           string
+		played, middle bool
+	}{
+		{name: "played before", played: true},
+		{name: "half watched here", played: true, middle: true},
+		{name: "half watched on another server", middle: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newPlayedLab(t, 0, playedLowBitrate)
+			x.engine.sizes = map[string]int64{"local:7": fileSize}
+			x.probe = func(length time.Duration, size int64) core.MediaInfo {
+				info := playedProbe(length, size)
+				info.Streams = info.Streams[:2]
+				if size == fileSize {
+					info.Streams = append(info.Streams, core.StreamInfo{Index: 2, Type: "audio", Codec: "ac3", Language: "en", Channels: 6})
+				}
+				return info
+			}
+			x.detailSubs(t, playedLAN)
+			if tc.played {
+				x.play(t, playedLAN, nil)
+			}
+			if tc.middle {
+				if err := x.f.srv.state().Progress(t.Context(), ownerUser.ID, x.title.Key, time.Hour, x.title.Runtime, "stopped"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			x.drainWarm(t)
+			name := "Fjord.Harbor.1999.720p.WEB-DL.DDP5.1.H.264-GRP.mkv"
+			x.idx.mu.Lock()
+			x.idx.files = []core.Release{{ID: "local:7", GUID: "local-file:7", Protocol: "direct", Indexer: "Local files", Name: name, Size: fileSize, Info: releaseparse.Parse(name)}}
+			x.idx.mu.Unlock()
+			x.age(time.Hour)
+
+			uri := url.QueryEscape("server://" + x.f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library/library/metadata/" + x.title.Key.String())
+			rec := httptest.NewRecorder()
+			x.f.srv.ServeHTTP(rec, playedRequest(http.MethodPost, "/playQueues?type=video&uri="+uri, playedLAN, "Accept", "application/json"))
+			listed := strings.Count(rec.Body.String(), `"streamType":2`)
+			for x.request(t, x.decisionPath(nil), playedLAN).Code == http.StatusServiceUnavailable {
+				runtime.Gosched() // still preparing: apps ask again
+			}
+			sessions := x.mgr.Sessions()
+			if len(sessions) != 1 {
+				t.Fatalf("%d sessions", len(sessions))
+			}
+			want, tracks := "local:7", 2
+			if tc.played && tc.middle {
+				want, tracks = "rel-1080", 1
+			}
+			if played := sessions[0].Resolution.Release.ID; played != want || listed != tracks {
+				t.Fatalf("plays %s, queue lists %d audio tracks, want %s and %d", played, listed, want, tracks)
+			}
+			body := x.request(t, "/library/metadata/"+x.title.Key.String(), playedLAN, "Accept", "application/json").Body.String()
+			if resumes := strings.Contains(body, `"viewOffset":3600000`); resumes != tc.middle {
+				t.Errorf("offers to resume after an hour: %v, want %v", resumes, tc.middle)
+			}
+			caps := core.ClientCaps{Protocol: "jellyfin", ClientID: "5:another-device", Product: "Jellyfin", MaxHeight: 1080, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "ac3", "eac3"}, Containers: []string{"mkv", "mp4"}}
+			ps, err := x.mgr.PrepareSurface(core.WithExplicitPlay(t.Context()), &ownerUser, x.title.Key, caps, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer x.mgr.Stop(ps.ID)
+			if got := ps.Resolution.Release.ID; got != want {
+				t.Errorf("Jellyfin plays %s, want %s", got, want)
+			}
+		})
 	}
 }
 

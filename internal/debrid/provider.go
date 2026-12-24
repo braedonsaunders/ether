@@ -1863,7 +1863,9 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 			if releaseparse.EpisodeMatches(baseInfo, cand.Season, cand.Episode) ||
 				(len(baseInfo.Episodes) == 0 && (len(videos) == 1 || len(fullInfo.Episodes) == 1) && releaseparse.EpisodeMatches(fullInfo, cand.Season, cand.Episode)) ||
 				(cand.Season > 0 && len(baseInfo.Episodes) == 0 && len(baseInfo.AbsoluteEpisodes) == 0 && releaseparse.EpisodeMatchesAirDateString(baseInfo, target.AirDate)) {
-				return f, nil
+				return ownShowFile(f, videos, target, cand, func(o File) bool {
+					return stereo[o.Path] == stereo[f.Path] && sizeGate.Accept(o.Path, o.Size)
+				}), nil
 			}
 		}
 		if seasonCounted != nil {

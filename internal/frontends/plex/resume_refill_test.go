@@ -31,6 +31,7 @@ import (
 type etheLabIndexer struct {
 	mu       sync.Mutex
 	releases []core.Release
+	files    []core.Release // in the owner's folders
 	searches atomic.Int32
 	fetches  atomic.Int32
 	started  chan struct{}
@@ -39,6 +40,14 @@ type etheLabIndexer struct {
 }
 
 func (i *etheLabIndexer) Name() string { return "offline-resume-lab" }
+func (i *etheLabIndexer) MayHaveLocalFile(ctx context.Context, req core.SearchRequest) bool {
+	return len(i.NativeLocalFileReleases(ctx, req)) != 0
+}
+func (i *etheLabIndexer) NativeLocalFileReleases(context.Context, core.SearchRequest) []core.Release {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return append([]core.Release(nil), i.files...)
+}
 func (i *etheLabIndexer) Search(ctx context.Context, _ core.SearchRequest) ([]core.Release, error) {
 	i.searches.Add(1)
 	if i.started != nil {

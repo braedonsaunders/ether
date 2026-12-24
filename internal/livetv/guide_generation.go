@@ -23,7 +23,19 @@ const (
 	guideImportHoldTarget = 150 * time.Millisecond
 )
 
-type guideImportPace struct{ next int }
+type guideImportPace struct {
+	next int
+	// bulk keeps the write-ahead log within its budget (store.RunChunkTx),
+	// however long that takes. An import, which somebody may be waiting for,
+	// waits only guideImportLogWait for it.
+	bulk bool
+	held time.Duration // the last batch's turn
+}
+
+// guideImportLogWait is how long one import waits in total for the write-ahead
+// log. A database copy, backup or check can keep the log for much longer, and
+// the import then goes on writing beside it.
+const guideImportLogWait = 2 * time.Minute
 
 func (p *guideImportPace) rows() int {
 	if p.next == 0 {
@@ -155,12 +167,18 @@ func (s *Service) prepareGuideGeneration(ctx context.Context, src Source, plan p
 	if delta <= guideImportBatch && !gen.loginChanged && !legacyRetired {
 		return gen, nil
 	}
+	// The guide before the last one goes first: one old guide beside the new one
+	// is all that is ever stored.
+	if err := s.awaitGuideCleanup(ctx, src.ID); err != nil {
+		return gen, err
+	}
 	gen.staged = "guide-generation:" + randomID()
 	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_guide_generations(storage_id,source_id) VALUES(?,?)`, gen.staged, src.ID); err != nil {
 		return gen, err
 	}
+	logWait := guideImportLogWait
 	if err := stageGuideImportRows(ctx, db, programmes, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES `,
-		"(?,?,?,?,?,?)", func(args []any, p generationProgramme) []any {
+		"(?,?,?,?,?,?)", &logWait, func(args []any, p generationProgramme) []any {
 			return append(args, gen.staged, p.channel, p.start, p.end, p.data, p.title)
 		}, saved); err != nil {
 		return gen, err
@@ -170,14 +188,14 @@ func (s *Service) prepareGuideGeneration(ctx context.Context, src Source, plan p
 		ids = append(ids, id)
 	}
 	if err := stageGuideImportRows(ctx, db, ids, `INSERT INTO livetv_guide_channels(source_id,guide_id,name,logo,names) VALUES `,
-		"(?,?,?,?,?)", func(args []any, id string) []any {
+		"(?,?,?,?,?)", &logWait, func(args []any, id string) []any {
 			r := want[id]
 			return append(args, gen.staged, id, r.name, r.logo, r.names)
 		}, nil); err != nil {
 		return gen, err
 	}
 	if err := stageGuideImportRows(ctx, db, logins, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES `,
-		"(?,?,?,?)", func(args []any, login importLoginRow) []any {
+		"(?,?,?,?)", &logWait, func(args []any, login importLoginRow) []any {
 			return append(args, gen.staged, login.id, login.key, login.sealed)
 		}, nil); err != nil {
 		return gen, err
@@ -284,27 +302,79 @@ func (gen guideGeneration) publish(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-// Reap only unpublished partitions for this source, with the refresh lease
-// held. Each DELETE uses the source_id index and releases the writer promptly.
-func (s *Service) cleanGuideGenerations(ctx context.Context, source string) error {
-	db := s.o.DB
-	rows, err := db.QueryContext(ctx, `SELECT storage_id FROM livetv_guide_generations WHERE source_id=? AND active=0`, source)
-	if err != nil {
+const (
+	// guideCleanupWait is how long a refresh that needs a new guide waits for
+	// the old ones to go. Removing goes on beside it after that.
+	guideCleanupWait = 2 * time.Minute
+	// guideWaitLeft is how much guide must be left for a due refresh to wait for
+	// the removal instead, and guideWaitRetry how long it waits each time.
+	guideWaitLeft  = 24 * time.Hour
+	guideWaitRetry = 10 * time.Minute
+)
+
+func (s *Service) awaitGuideCleanup(ctx context.Context, source string) error {
+	wait, cancel := context.WithTimeout(ctx, guideCleanupWait)
+	defer cancel()
+	if err := s.cleanGuideGenerations(wait, source); err != nil && wait.Err() == nil {
 		return err
 	}
-	var ids []string
+	return ctx.Err()
+}
+
+// waitForGuideCleanup puts a due refresh off while guides from before are still
+// being removed, as long as most channels have a day of guide left. Otherwise
+// every refresh of a large guide would add another copy.
+func (s *Service) waitForGuideCleanup(ctx context.Context, source string) bool {
+	if store.DialectOf(s.o.DB) != store.SQLite {
+		return false
+	}
+	now := s.o.Now()
+	var wait bool
+	err := s.o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_guide_generations WHERE source_id=? AND active=0) AND
+		(SELECT COUNT(ends)>0 AND 2*COUNT(CASE WHEN ends>=? THEN 1 END)>=COUNT(ends) FROM (
+			SELECT (SELECT MAX(end_ms) FROM livetv_programmes p WHERE p.source_id=`+guideStorageParam()+` AND p.channel_id=c.guide) AS ends
+			FROM (SELECT DISTINCT json_extract(data,'$.guideId') AS guide FROM livetv_channels
+				WHERE coalesce(nullif(json_extract(data,'$.guideSourceId'),''),json_extract(data,'$.sourceId'))=?) c))`,
+		source, now.Add(guideWaitLeft).UnixMilli(), source, source).Scan(&wait)
+	if err != nil || !wait {
+		s.guideWaits.Delete(source)
+		return false
+	}
+	s.guideWaits.Store(source, now.Add(guideWaitRetry))
+	s.startGuideCleanup()
+	return true
+}
+
+// retiredGuides lists a source's unpublished partitions. The caller holds the
+// refresh lease, so none belongs to an import that is still writing it.
+func (s *Service) retiredGuides(ctx context.Context, source string) (ids []string, err error) {
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT storage_id FROM livetv_guide_generations WHERE source_id=? AND active=0`, source)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
+			return nil, err
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	return ids, rows.Err()
+}
+
+func (s *Service) cleanGuideGenerations(ctx context.Context, source string) error {
+	ids, err := s.retiredGuides(ctx, source)
+	if err != nil {
 		return err
 	}
+	return s.deleteGuides(ctx, source, ids)
+}
+
+// deleteGuides removes retired partitions, which no import takes up again. Each
+// DELETE uses the source_id index and releases the writer promptly.
+func (s *Service) deleteGuides(ctx context.Context, source string, ids []string) (err error) {
+	db := s.o.DB
 	if len(ids) == 0 {
 		return nil
 	}
@@ -315,13 +385,25 @@ func (s *Service) cleanGuideGenerations(ctx context.Context, source string) erro
 	if !exists {
 		// Keep the retirement markers until the deleted source's watch rows
 		// are gone, so a later cleanup can resume after interruption.
-		if err := deleteGuideImportBatches(ctx, db, "livetv_catchup_watch", "guide_source=?", source); err != nil {
+		if _, err := deleteGuideImportBatches(ctx, db, "livetv_catchup_watch", "guide_source=?", source); err != nil {
 			return err
 		}
 	}
+	var deleted int64
+	defer func() {
+		// The current guide's size is the one of its last import.
+		var current sql.NullInt64
+		_ = db.QueryRowContext(context.WithoutCancel(ctx), `SELECT json_extract(data,'$.programmeCount') FROM livetv_sources WHERE id=?`, source).Scan(&current)
+		s.logger().Info("removed old Live TV guides", "source", source, "old_guides", len(ids),
+			"programmes_deleted", deleted, "current_programmes", current.Int64, "complete", err == nil)
+	}()
 	for _, id := range ids {
 		for _, table := range []string{"livetv_programmes", "livetv_guide_channels", "livetv_login_streams"} {
-			if err := deleteGuideImportBatches(ctx, db, table, "source_id=?", id); err != nil {
+			n, err := deleteGuideImportBatches(ctx, db, table, "source_id=?", id)
+			if table == "livetv_programmes" {
+				deleted += n
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -332,17 +414,24 @@ func (s *Service) cleanGuideGenerations(ctx context.Context, source string) erro
 	return nil
 }
 
-func deleteGuideImportBatches(ctx context.Context, db *sql.DB, table, where string, key any) error {
-	var pace guideImportPace
+func deleteGuideImportBatches(ctx context.Context, db *sql.DB, table, where string, key any) (deleted int64, err error) {
+	pace := guideImportPace{bulk: true}
 	for {
 		limit := pace.rows()
 		n, err := pace.exec(ctx, db, limit, `DELETE FROM `+table+` WHERE rowid IN
 			(SELECT rowid FROM `+table+` WHERE `+where+` LIMIT ?)`, key, limit)
 		if err != nil {
-			return err
+			return deleted, err
 		}
+		deleted += n
 		if n < int64(limit) {
-			return nil
+			return deleted, nil
+		}
+		// Leave the disk and the processor to others for as long.
+		select {
+		case <-ctx.Done():
+			return deleted, ctx.Err()
+		case <-time.After(pace.held):
 		}
 	}
 }
@@ -428,13 +517,23 @@ func batchValues(tuple string, n int) string {
 	return strings.TrimSuffix(strings.Repeat(tuple+",", n), ",")
 }
 
-func stageGuideImportRows[T any](ctx context.Context, db *sql.DB, rows []T, query, tuple string, bind func([]any, T) []any, saved func(int)) error {
+func stageGuideImportRows[T any](ctx context.Context, db *sql.DB, rows []T, query, tuple string, logWait *time.Duration, bind func([]any, T) []any, saved func(int)) error {
 	var pace guideImportPace
 	for count := 0; count < len(rows); {
 		batch := rows[count:min(count+pace.rows(), len(rows))]
 		args := make([]any, 0, len(batch)*strings.Count(tuple, "?"))
 		for _, row := range batch {
 			args = bind(args, row)
+		}
+		if *logWait > 0 {
+			began := time.Now()
+			wait, cancel := context.WithTimeout(ctx, *logWait)
+			_ = store.WaitWALBudget(wait, db)
+			cancel()
+			*logWait -= time.Since(began)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		if _, err := pace.exec(ctx, db, len(batch), query+batchValues(tuple, len(batch)), args...); err != nil {
 			return err
@@ -450,7 +549,11 @@ func stageGuideImportRows[T any](ctx context.Context, db *sql.DB, rows []T, quer
 func (p *guideImportPace) exec(ctx context.Context, db *sql.DB, rows int, query string, args ...any) (int64, error) {
 	var began time.Time
 	var changed int64
-	err := store.RunBackgroundTx(ctx, db, func(tx *sql.Tx) error {
+	run := store.RunBackgroundTx
+	if p.bulk {
+		run = store.RunChunkTx
+	}
+	err := run(ctx, db, func(tx *sql.Tx) error {
 		began = time.Now()
 		result, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
@@ -460,7 +563,8 @@ func (p *guideImportPace) exec(ctx context.Context, db *sql.DB, rows int, query 
 		return err
 	})
 	if err == nil {
-		p.observe(rows, time.Since(began))
+		p.held = time.Since(began)
+		p.observe(rows, p.held)
 	}
 	return changed, err
 }
@@ -481,12 +585,37 @@ func (s *Service) sqliteGuideWriter(ctx context.Context, sourceID string) guideI
 	}
 }
 
-func (s *Service) reclaimImportedGuide(ctx context.Context, source string) {
-	// Interrupted cleanup leaves the retired partition marked for a later pass.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+// startGuideCleanup asks guideCleanupLoop for a pass if there is an old guide.
+func (s *Service) startGuideCleanup() {
+	if store.DialectOf(s.o.DB) != store.SQLite {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := s.cleanGuideGenerations(ctx, source); err != nil && ctx.Err() == nil {
-		s.logger().Warn("could not clean up Live TV guide rows", "source", source, "error", err)
+	var old bool
+	if err := s.o.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_guide_generations WHERE active=0)`).Scan(&old); err == nil && !old {
+		return
+	}
+	select {
+	case s.guideCleanupWake <- struct{}{}:
+	default: // a pass is asked for already
+	}
+}
+
+// guideCleanupLoop removes old guides until none is left. It lives as long as
+// the service, not as Live TV: whoever removes the last source has no channels
+// any more, but still its guides. It holds no refresh lease while it deletes,
+// which can take hours after many refreshes of a large guide, and the retired
+// partitions stay marked, so a later pass or start goes on where it ended.
+func (s *Service) guideCleanupLoop(ctx context.Context) {
+	defer close(s.guideCleanupDone)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.guideCleanupWake:
+			s.reclaimIdleGuides(ctx)
+		}
 	}
 }
 
@@ -504,40 +633,32 @@ func (s *Service) cleanupSQLiteImport(ctx context.Context, src Source, pruneNumb
 }
 
 // Reclaim work left by a canceled import, process exit, or source deletion.
-// Take the same lease as import before touching an unpublished partition.
+// Take the same lease as import to learn which partitions are unpublished.
 func (s *Service) reclaimIdleGuides(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT DISTINCT g.source_id
-		FROM livetv_guide_generations g
-		WHERE g.active=0 AND NOT EXISTS (
-			SELECT 1 FROM livetv_refresh_leases l WHERE l.id=g.source_id AND l.until_ms>?)
-		ORDER BY g.source_id LIMIT 8`, s.o.Now().UnixMilli())
-	if err != nil {
-		return
-	}
-	var sources []string
-	for rows.Next() {
+	for ctx.Err() == nil {
 		var source string
-		if err := rows.Scan(&source); err != nil {
-			rows.Close()
+		err := s.o.DB.QueryRowContext(ctx, `SELECT g.source_id
+			FROM livetv_guide_generations g
+			WHERE g.active=0 AND NOT EXISTS (
+				SELECT 1 FROM livetv_refresh_leases l WHERE l.id=g.source_id AND l.until_ms>?)
+			ORDER BY g.source_id LIMIT 1`, s.o.Now().UnixMilli()).Scan(&source)
+		if err != nil {
 			return
 		}
-		sources = append(sources, source)
-	}
-	rows.Close()
-	if rows.Err() != nil {
-		return
-	}
-	for _, source := range sources {
 		release, err := s.acquireRefresh(ctx, source)
 		if err != nil {
-			continue
+			return
 		}
-		err = s.cleanGuideGenerations(ctx, source)
+		ids, err := s.retiredGuides(ctx, source)
 		release()
-		if err != nil && ctx.Err() == nil {
-			s.logger().Warn("could not clean up Live TV guide rows", "source", source, "error", err)
+		if err == nil {
+			err = s.deleteGuides(ctx, source, ids)
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				s.logger().Warn("could not clean up Live TV guide rows", "source", source, "error", err)
+			}
+			return
 		}
 	}
 }

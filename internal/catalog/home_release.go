@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -429,7 +430,7 @@ func (c *Catalog) hydrateSearchMovieDetails(ctx context.Context, key string, id 
 func (c *Catalog) awaitSearchMovieDetails(ctx context.Context, key string, id int64) error {
 	answered := make(chan struct{})
 	var once sync.Once
-	h := c.startHydration(ctx, key, true, nil, func(ctx context.Context) (any, error) {
+	h := c.startHydration(ctx, key, true, true, nil, func(ctx context.Context) (any, error) {
 		return nil, c.fetchMovieDetailsThen(ctx, id, func() { once.Do(func() { close(answered) }) })
 	})
 	if h == nil {
@@ -481,22 +482,37 @@ func (c *Catalog) BackfillHomeReleases(ctx context.Context, limit int) (int, err
 }
 
 func (c *Catalog) backfillHomeReleases(ctx context.Context, limit int, legacyOnly bool) (int, error) {
-	if !c.TMDBConfigured() || limit <= 0 || !c.demanded(false) {
-		return 0, nil
-	}
 	now := c.now().Unix()
 	dayAgo := now - int64((24 * time.Hour).Seconds())
-	query := `SELECT t.key,t.tmdb_id FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key
+	if legacyOnly {
+		return c.readHomeReleases(ctx, limit, now, true, `SELECT t.key,t.tmdb_id FROM catalog_home_release h JOIN catalog_titles t ON t.key=h.key
+ WHERE h.checked=1 AND h.theatrical=-1 AND h.attempted_at<=? AND t.type='movie' AND t.tmdb_id>0
+ AND t.adult=0 ORDER BY h.attempted_at,h.key LIMIT ?`, dayAgo, limit)
+	}
+	return c.readHomeReleases(ctx, limit, now, false, `SELECT t.key,t.tmdb_id FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key
  WHERE t.type='movie' AND t.tmdb_id>0 AND t.adult=0 AND t.release_known=1 AND t.released_ts<=?
  AND (t.released_ts>=? OR t.browsable=1)
  AND (h.key IS NULL OR (h.attempted_at<=? AND (h.checked=0 OR h.earliest_ts=0 OR h.earliest_ts>? OR h.attempted_at<=?)))
- ORDER BY COALESCE(h.attempted_at,0), t.browsable DESC, t.popularity DESC,t.key LIMIT ?`
-	args := []any{now, now - int64(settledReleaseAge.Seconds()), dayAgo, now - int64((30 * 24 * time.Hour).Seconds()), now - int64((90 * 24 * time.Hour).Seconds()), limit}
-	if legacyOnly {
-		query = `SELECT t.key,t.tmdb_id FROM catalog_home_release h JOIN catalog_titles t ON t.key=h.key
- WHERE h.checked=1 AND h.theatrical=-1 AND h.attempted_at<=? AND t.type='movie' AND t.tmdb_id>0
- AND t.adult=0 ORDER BY h.attempted_at,h.key LIMIT ?`
-		args = []any{dayAgo, limit}
+ ORDER BY COALESCE(h.attempted_at,0), t.browsable DESC, t.popularity DESC,t.key LIMIT ?`,
+		now, now-int64(settledReleaseAge.Seconds()), dayAgo, now-int64((30*24*time.Hour).Seconds()), now-int64((90*24*time.Hour).Seconds()), limit)
+}
+
+// recheckCinemaMovies asks again, once a day, about movies in cinemas that had
+// no home date. Their home copies are refused until one is known, in every
+// release mode.
+func (c *Catalog) recheckCinemaMovies(ctx context.Context, limit int) (int, error) {
+	now := c.now().Unix()
+	return c.readHomeReleases(ctx, limit, now, true, `SELECT t.key,t.tmdb_id FROM catalog_home_release h JOIN catalog_titles t ON t.key=h.key
+ WHERE h.checked=1 AND h.theatrical=1 AND h.attempted_at<=? AND t.type='movie' AND t.tmdb_id>0 AND t.adult=0
+ AND t.released_ts<=? AND t.released_ts>=?
+ AND NOT EXISTS (SELECT 1 FROM catalog_home_release_dates d WHERE d.key=h.key AND d.kind IN (4,5) AND d.released_ts<=?)
+ ORDER BY h.attempted_at,h.key LIMIT ?`,
+		now-int64((24*time.Hour).Seconds()), now, now-int64((30*24*time.Hour).Seconds()), now, limit)
+}
+
+func (c *Catalog) readHomeReleases(ctx context.Context, limit int, now int64, datesOnly bool, query string, args ...any) (int, error) {
+	if !c.TMDBConfigured() || limit <= 0 || !c.demanded(false) {
+		return 0, nil
 	}
 	rows, err := c.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -524,19 +540,50 @@ func (c *Catalog) backfillHomeReleases(ctx context.Context, limit int, legacyOnl
 		if err = ctx.Err(); err != nil {
 			return count, err
 		}
-		_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,attempted_at) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET attempted_at=excluded.attempted_at`, m.key, now)
+		read, err := c.readHomeRelease(ctx, core.RatingKey(m.key), m.id, now, datesOnly)
 		if err != nil {
 			return count, err
 		}
-		d, fetchErr := c.tmdb().MovieDetails(ctx, m.id)
-		if fetchErr != nil || d == nil || (legacyOnly && d.ReleaseDates == nil) {
-			continue
+		if read {
+			count++
 		}
-		t := c.movieDetailsToTitle(ctx, d)
-		if err = c.upsert(ctx, t, upsertOpts{browsable: c.meetsThreshold(t), detail: true, releaseDates: d.ReleaseDates}); err != nil {
-			return count, err
-		}
-		count++
 	}
 	return count, nil
 }
+
+// readHomeRelease fetches one movie's details for its release dates. The
+// attempt is stored first, so a failure cools down for a day as well.
+func (c *Catalog) readHomeRelease(ctx context.Context, key core.RatingKey, id, now int64, datesOnly bool) (bool, error) {
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,attempted_at) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET attempted_at=excluded.attempted_at`, int64(key), now); err != nil {
+		return false, err
+	}
+	d, err := c.tmdb().MovieDetails(ctx, id)
+	if err != nil || d == nil || (datesOnly && d.ReleaseDates == nil) {
+		return false, nil
+	}
+	t := c.movieDetailsToTitle(ctx, d)
+	return true, c.upsert(ctx, t, upsertOpts{browsable: c.meetsThreshold(t), detail: true, releaseDates: d.ReleaseDates})
+}
+
+// ReadReleaseDates asks TMDB for the release dates of a movie that has copies
+// but was never asked about, at most once a day, and returns the stored title.
+// It is for background work, which can wait for the answer.
+func (c *Catalog) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	if key.Kind() == core.KindMovie && !key.Allocated() && key.TMDB() > 0 && c.TMDBConfigured() && c.demanded(false) {
+		var attempted int64
+		err := c.db.QueryRowContext(ctx, `SELECT attempted_at FROM catalog_home_release WHERE key=?`, int64(key)).Scan(&attempted)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if now := c.now().Unix(); attempted <= now-int64((24*time.Hour).Seconds()) {
+			ask, cancel := context.WithTimeout(tmdb.Background(ctx), releaseDatesWait)
+			defer cancel()
+			if _, err := c.readHomeRelease(ask, key, key.TMDB(), now, true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return c.CachedTitle(ctx, key)
+}
+
+const releaseDatesWait = 10 * time.Second

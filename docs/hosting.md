@@ -51,11 +51,39 @@ discovery keep their existing machine access rules.
 For separate app subdomains, set
 `ETHER_PUBLISHED_ADDRESSES=jellyfin=https://jf.example.com,vela=https://vela.example.com`.
 Each app can appear once. Use the console app IDs `jellyfin`, `emby`, `silo`,
-`vela`, `stremio`, `webdav`, `m3u`, or `xtream`. The URL accepts the
+`vela`, `stremio`, `webdav`, `m3u`, `xtream`, or `plex`. The URL accepts the
 same HTTP(S) address or path prefix as **Apps › Published addresses**.
 Each listed app uses that address for its public links. Other apps keep
-their saved addresses or their `ETHER_PUBLIC_URL` defaults. Plex uses its
-own public address settings. Configure the corresponding routes in your proxy.
+their saved addresses or their `ETHER_PUBLIC_URL` defaults. Configure the
+corresponding routes in your proxy.
+
+`plex` fills **Custom server URLs**. Plex apps get that address besides the ones
+Ether finds itself, while `ETHER_PUBLIC_URL` replaces them all.
+
+### Plex apps say the server is unavailable
+
+In a container with its own network, such as a Kubernetes pod without
+`hostNetwork` or a Docker bridge, Ether only sees the container's address. Plex
+apps on your network can't reach it, even though plex.tv shows the server as
+claimed. The console warns about it. Tell Ether the address of the computer or
+node, with the port it forwards. In Kubernetes, take it from the node the pod
+runs on:
+
+```yaml
+ports:
+  - containerPort: 32400
+    hostPort: 32400
+env:
+  - name: HOST_IP
+    valueFrom:
+      fieldRef:
+        fieldPath: status.hostIP
+  - name: ETHER_PUBLISHED_ADDRESSES
+    value: plex=http://$(HOST_IP):32400
+```
+
+With a certificate from Plex, Ether also publishes the secure form of that
+address. The port in the address is the one on the node.
 
 On an installation without an owner, set `ETHER_PLEX_CLAIM` to a fresh code
 from [plex.tv/claim](https://plex.tv/claim). Ether tries the code on startup

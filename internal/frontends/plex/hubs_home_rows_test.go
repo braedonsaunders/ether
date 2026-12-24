@@ -490,8 +490,15 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 			}
 		}
 
-		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?contentDirectoryID=1", headers...).Body.Bytes()); !slices.Equal(got, []string{"continueWatching"}) {
-			t.Errorf("%s dedicated refresh hubs = %v", product, got)
+		// Plex Web and Desktop send their only pin this way for Home, which
+		// already shows the moved row. In the other apps the same request may
+		// be a library's own page.
+		var want []string
+		if product != "Plex Web" && product != "Plex Desktop" {
+			want = []string{"continueWatching"}
+		}
+		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?contentDirectoryID=1", headers...).Body.Bytes()); !slices.Equal(got, want) {
+			t.Errorf("%s one directory: Continue Watching = %v, want %v", product, got, want)
 		}
 		items := row.Key + "?X-Plex-Container-Start=0&X-Plex-Container-Size=12"
 		before := decodeJSON(t, f.get(t, items, headers...))

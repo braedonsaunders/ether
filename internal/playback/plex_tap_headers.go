@@ -133,7 +133,7 @@ func (p *plexTapHeaders) probeFor(ctx context.Context, releaseID string) *probeC
 }
 
 func (m *Manager) readPlexTapHeaders(ctx context.Context, payload tapHeaderPayload) (*probeCache, func()) {
-	ctx, cancel := context.WithTimeout(core.WithPlaybackProbe(ctx), maxPlayProbeMetadataWait)
+	ctx, cancel := context.WithTimeout(core.WithAwaitedProbe(core.WithPlaybackProbe(ctx)), maxPlayProbeMetadataWait)
 	defer cancel()
 	var src core.MediaSource
 	var err error

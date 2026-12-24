@@ -492,6 +492,7 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 	if coldPlay(ctx) && race != 1 {
 		return s.validateRanked(ctx, cands, tr)
 	}
+	ownerRace := race
 	if core.PlaybackAudioSearch(ctx) != nil {
 		race = 1
 	} else if !core.IsSpeculative(ctx) && !channelAvailabilityCheck(ctx) {
@@ -517,7 +518,28 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 	}
 	var transient error
 	budgetHit := false
+	// With a preferred audio language the first copy runs alone. Once it has
+	// failed, the next ones share the places of any other Play.
+	share := width == 1 && ownerRace != 1 && languagePlay(ctx)
+	if share {
+		places := newCheckPlaces(ctx, coldPlayCheckWidth(ownerRace))
+		places.enter(true)
+		ctx = withCheckPlaces(ctx, places)
+	}
 	for base := 0; base < limit && !core.PlaybackAudioSearch(ctx).Exhausted(); {
+		if share && base > 0 {
+			winner, nzb, err := s.validateRankedFrom(ctx, cands, base, tr)
+			if winner < 0 {
+				if errors.Is(err, errHealthBudget) && transient != nil {
+					err = nil // as below, the temporary failure says more
+				}
+				err = errors.Join(transient, err)
+				if err == nil && budgetHit {
+					err = errHealthBudget
+				}
+			}
+			return winner, nzb, err
+		}
 		if core.IsSpeculative(ctx) && base >= speculativeHealthAttempts {
 			budgetHit = true
 			break

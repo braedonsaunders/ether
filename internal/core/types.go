@@ -131,7 +131,10 @@ type Title struct {
 	SeasonSummaryEpisodeCount int  `json:"-"`
 
 	AttachedSource bool `json:"-"`
-	ManualArtwork  int  `json:"-"`
+	// VideoRelease marks a film TMDB files as a video (a premiere special, a
+	// recorded concert). Only a title fresh from TMDB carries it.
+	VideoRelease  bool `json:"-"`
+	ManualArtwork int  `json:"-"`
 
 	// Plugin kind projections (spec §6.3, additive). KindLevel is the
 	// declared MediaKindMeta level key a projected plugin item came from
@@ -281,6 +284,9 @@ type Title struct {
 	SearchScore float64 `json:"-"`
 	// SearchExactName is the folded name that matched the query exactly.
 	SearchExactName string `json:"-"`
+	// SearchOutside marks a search result the library does not hold: a
+	// long-tail title or a provider's hit. Never persisted.
+	SearchOutside bool `json:"-"`
 
 	PosterPath   string `json:"posterPath,omitempty"`
 	BackdropPath string `json:"backdropPath,omitempty"`

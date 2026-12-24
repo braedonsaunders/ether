@@ -58,8 +58,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-    # Main CI includes a 45-minute race suite; waiting less cancels the release.
-    timeout-minutes: 90
+    # A full CI run takes a little over two hours, and longer when GitHub is
+    # short of runners; waiting less cancels the release.
+    timeout-minutes: 300
     steps:
       - name: Wait for exact-commit CI
         env:
@@ -76,6 +77,20 @@ jobs:
             echo "::warning::CI requirement overridden by the owner for $SHA"
             exit 0
           fi
+          # Try again for ten minutes when GitHub does not answer. A failed call
+          # prints its error page, so pass on only what a successful one printed.
+          read_api() {
+            for _try in $(seq 1 20); do
+              if answer=$(gh api "$@"); then
+                printf '%s\n' "$answer"
+                return 0
+              fi
+              echo "GitHub did not answer (attempt $_try)" >&2
+              sleep 30
+            done
+            echo "::error::GitHub did not answer: gh api $*" >&2
+            return 1
+          }
           run=""
           # A rerun or another branch can be newer than an existing green push.
           run=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
@@ -89,9 +104,22 @@ jobs:
               echo "::error::No push CI run found for release commit $SHA; push it to main (stable) or beta (vX.Y.Z-beta.N) first"
               exit 1
             fi
-            gh run watch "$run" --repo "$REPO" --interval 30 --exit-status
+            # gh run watch reads 100 jobs per page. GitHub answered that with
+            # 502 every time for a run of 239 jobs. The run's own status is
+            # enough here.
+            while :; do
+              state=$(read_api "repos/$REPO/actions/runs/$run" --jq '.status + " " + (.conclusion // "")')
+              case "$state" in
+                "completed success") break ;;
+                completed*)
+                  echo "::error::CI run $run ended as ${state#completed } for release commit $SHA"
+                  exit 1
+                  ;;
+              esac
+              sleep 30
+            done
           fi
-          result=$(gh api --paginate "repos/$REPO/actions/runs/$run/jobs" --jq '.jobs[] | select(.name == "CI result") | .conclusion')
+          result=$(read_api --paginate "repos/$REPO/actions/runs/$run/jobs?per_page=30" --jq '.jobs[] | select(.name == "CI result") | .conclusion')
           if [ "$result" != success ]; then
             echo "::error::CI run $run must have one successful CI result job for release commit $SHA"
             exit 1

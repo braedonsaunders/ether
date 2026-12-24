@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -168,10 +167,6 @@ func releaseWorkBeforeListeningPostgres(t *testing.T, dsn, release string, scale
 // the release's own code created.
 func releaseSchemaPostgres(t *testing.T, url, release string) {
 	t.Helper()
-	dump, err := os.ReadFile(filepath.Join("testdata", "release-postgres", release+".sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
 	db := openPostgresURL(t, url)
 	defer db.Close()
@@ -185,7 +180,7 @@ func releaseSchemaPostgres(t *testing.T, url, release string) {
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('search_path', current_schema()||',ether_test_extensions', true)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(ctx, string(dump)); err != nil {
+	if _, err := tx.ExecContext(ctx, releaseDump(t, tx, release)); err != nil {
 		t.Fatalf("create the %s schema: %v", release, err)
 	}
 	if err := tx.Commit(); err != nil {

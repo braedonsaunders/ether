@@ -259,7 +259,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		if a.playback == nil {
 			return nil
 		}
-		return a.playback.Sessions()
+		return a.playback.OpenSessions()
 	}
 	// Home, library rows, and card user-data read the mirror. Refreshing a
 	// show from a provider stays on the single-title detail and playback path.
@@ -2060,6 +2060,9 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		return nil, err
 	}
 	if err := s.checkRowPolicyRevision(ctx, gen); err != nil {
+		if errors.Is(err, errRowTitlesChanged) && core.RowsJudgedAgain(ctx) {
+			return rows, nil // and not kept
+		}
 		return nil, err
 	}
 	// A model can finish while a cold snapshot uses the previous model.
@@ -2101,10 +2104,14 @@ func (s *surfaceExperience) checkRowPolicyRevision(ctx context.Context, gen rowC
 		return err
 	}
 	if current != gen.policy {
-		return viewerpolicy.ErrChanged
+		return errRowTitlesChanged
 	}
 	return nil
 }
+
+// errRowTitlesChanged is the change that every write to a title anywhere makes,
+// and a change of the viewer's own limits. The settings and the page are the same.
+var errRowTitlesChanged = fmt.Errorf("%w: titles or limits", viewerpolicy.ErrChanged)
 
 func (s *surfaceExperience) refreshRows(parent context.Context, key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)

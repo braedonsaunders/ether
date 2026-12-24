@@ -79,7 +79,14 @@ type rankedCandidateConnectWaitKey struct{}
 
 // runValidation starts after the caller has reserved a health check for the lead.
 func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, finalWave bool) validation {
+	places := checkPlacesFrom(workCtx)
 	runMemberCtx := func(parent context.Context, m candidate, final bool) validation {
+		if m.prepared == nil && plainUsenet(m.rel) {
+			if err := places.start(parent); err != nil {
+				return validation{rel: m.rel, err: err}
+			}
+			defer places.finish()
+		}
 		budget := checkBudgetFor(parent, m.rel, final)
 		if end := obfuscatedPlayDeadline(parent, m.rel); !end.IsZero() {
 			now := time.Now()
@@ -133,12 +140,11 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 	allowHedge, _ := workCtx.Value(singleGroupHedgeKey{}).(bool)
 	hedgeCandidateIdx := -1
 	if allowHedge && len(cand.fallbacks) > 0 && spendsGrab(cand.rel) {
-		leadCID := cand.rel.EffectiveContentID()
 		for idx, fb := range cand.fallbacks {
 			if fb.rel.OpensOnDemand() || s.isBadRelease(fb.rel) || s.recentlyFailedRelease(fb.rel) {
 				continue
 			}
-			if sameIndexedNZB(cand.rel, fb.rel) || leadCID != "" && fb.rel.EffectiveContentID() == leadCID {
+			if sameUpload(cand.rel, fb.rel) {
 				continue
 			}
 			hedgeCandidateIdx = idx
@@ -336,53 +342,119 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 		if errors.Is(v.err, errHealthBudget) {
 			budgetExhausted = true
 		}
-		for fbi, fb := range cand.fallbacks {
-			if budgetExhausted || slices.Contains(hedged, fbi) {
-				continue
+		var left []int
+		for fbi := range cand.fallbacks {
+			if !slices.Contains(hedged, fbi) {
+				left = append(left, fbi)
 			}
-			if workCtx.Err() != nil {
-				break
+		}
+		width := 1
+		if places != nil && plainUsenet(cand.rel) {
+			width = places.limit
+		}
+		// The first copy leaves its place to one of the others. Any further
+		// copy needs a place that no other release is using.
+		inherited := -1
+		borrowed := map[int]bool{}
+		giveBack := func(j int) {
+			if j == inherited {
+				inherited = -1
 			}
-			if pastPlayDeadline(workCtx) && (inconclusiveCheck(workCtx, v) || hasUnverified(workCtx)) {
-				break
+			if borrowed[j] {
+				delete(borrowed, j)
+				places.leave()
 			}
-			if fb.rel.OpensOnDemand() && !core.OnDemandAllowedAt(workCtx, fb.rel, i) {
-				continue
-			}
-			// Skip quiet fallbacks whose cross-indexer content identity is
-			// already known dead (e.g. the leader's failed grab/check).
-			if s.isBadRelease(fb.rel) || s.recentlyFailedRelease(fb.rel) {
-				continue
-			}
-			if !claimHealthAttempt(workCtx) {
-				budgetExhausted = true
-				break
-			}
-			fv := runMemberCtx(workCtx, fb, finalWave && fbi == len(cand.fallbacks)-1)
-			if errors.Is(fv.err, errHealthBudget) {
-				budgetExhausted = true
-				break
-			}
-			fbRel := fb.rel
+		}
+		cutOff := inconclusiveCheck(workCtx, v)
+		running := map[int]bool{}
+		var interrupted []fallbackValidation
+		outcomeOf := func(j int, fv validation) fallbackValidation {
+			fb := cand.fallbacks[left[j]]
 			if fv.rel.ID != "" {
-				fbRel = fv.rel
+				fb.rel = fv.rel
 			}
-			tried = append(tried, fallbackValidation{trace: fb.trace, rel: fbRel, val: fv})
-			if fv.healthy && fv.err == nil {
-				promoted := fb
-				promoted.rel = fbRel
-				fv.promoted = &promoted
-				fv.fallbacks = tried
-				v = fv
-				budgetExhausted = false
-				break
+			return fallbackValidation{trace: fb.trace, rel: fb.rel, val: fv}
+		}
+		out := RunRankedWindow(workCtx, RankedWindowConfig[validation]{
+			Count: len(left), Width: width, WideWidth: width,
+			BeforeLaunch: func(_, next, inflight int, _ time.Time, _ bool) (LaunchAction, time.Time) {
+				fb := cand.fallbacks[left[next]]
+				if budgetExhausted || inflight >= width || pastPlayDeadline(workCtx) && (cutOff || hasUnverified(workCtx)) {
+					return LaunchHold, time.Time{}
+				}
+				if fb.rel.OpensOnDemand() && !core.OnDemandAllowedAt(workCtx, fb.rel, i) {
+					return LaunchSkip, time.Time{}
+				}
+				// Skip quiet fallbacks whose cross-indexer content identity is
+				// already known dead (e.g. the leader's failed grab/check).
+				if s.isBadRelease(fb.rel) || s.recentlyFailedRelease(fb.rel) {
+					return LaunchSkip, time.Time{}
+				}
+				for j := range running {
+					// The running check also answers for this copy.
+					if sameUpload(cand.fallbacks[left[j]].rel, fb.rel) {
+						return LaunchHold, time.Time{}
+					}
+				}
+				if inherited >= 0 && !places.borrow() {
+					return LaunchHold, time.Time{}
+				}
+				if !claimHealthAttempt(workCtx) {
+					if inherited >= 0 {
+						places.leave()
+					}
+					budgetExhausted = true
+					return LaunchHold, time.Time{}
+				}
+				if inherited < 0 {
+					inherited = next
+				} else {
+					borrowed[next] = true
+				}
+				running[next] = true
+				return LaunchAllow, time.Time{}
+			},
+			Run: func(ctx context.Context, j int, _ bool) validation {
+				return runMemberCtx(ctx, cand.fallbacks[left[j]], finalWave && left[j] == len(cand.fallbacks)-1)
+			},
+			Succeeded:  func(v validation) bool { return v.healthy && v.err == nil },
+			FirstReady: func(int) bool { return true },
+			OnResult: func(j int, fv validation) {
+				giveBack(j)
+				delete(running, j)
+				if errors.Is(fv.err, errHealthBudget) {
+					budgetExhausted = true
+					return
+				}
+				outcome := outcomeOf(j, fv)
+				tried = append(tried, outcome)
+				if fv.healthy && fv.err == nil {
+					return
+				}
+				cutOff = cutOff || inconclusiveCheck(workCtx, fv)
+				if workCtx.Value(speculativeHealthKey{}) == nil && (fv.err == nil || permanentFailure(fv.err) || (!fv.healthChecked && permanentGrabFailure(fv.err))) {
+					s.recordFailedValidation(workCtx, outcome.rel, fv)
+				}
+			},
+			OnDrop: func(j int, fv validation, recorded bool) {
+				if !recorded && !errors.Is(fv.err, errHealthBudget) {
+					interrupted = append(interrupted, outcomeOf(j, fv))
+				}
+			},
+		})
+		for j := range running {
+			giveBack(j)
+		}
+		if out.Winner >= 0 {
+			promoted := cand.fallbacks[left[out.Winner]]
+			if out.Result.rel.ID != "" {
+				promoted.rel = out.Result.rel
 			}
-			if workCtx.Value(speculativeHealthKey{}) == nil && (fv.err == nil || permanentFailure(fv.err) || (!fv.healthChecked && permanentGrabFailure(fv.err))) {
-				s.recordFailedValidation(workCtx, fbRel, fv)
-			}
-			if pastPlayDeadline(workCtx) && (inconclusiveCheck(workCtx, fv) || hasUnverified(workCtx)) {
-				break
-			}
+			v = out.Result
+			v.promoted, v.fallbacks = &promoted, tried
+			budgetExhausted = false
+		} else {
+			tried = append(tried, interrupted...)
 		}
 		if v.promoted == nil {
 			v.fallbacks = tried

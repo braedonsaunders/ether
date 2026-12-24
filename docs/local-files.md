@@ -91,7 +91,9 @@ video** or **Ignore**. If Ether reports an unreadable file, check that the
 file and its location are readable from Ether, then rescan.
 
 Ether watches local folders where the system supports it. For network shares
-and when watching is unavailable, it checks the folder on a timer. To check
+and when watching is unavailable, it checks the folder on a timer. On a folder that
+Docker Desktop, WSL or a virtual machine shares from its host, it also checks
+once an hour. To check
 now, open the folder's **More actions** menu in **Sources** and choose
 **Rescan**.
 

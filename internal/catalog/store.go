@@ -1730,7 +1730,13 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 		const plannerGrowthBatch = 4096
 		added := uint64(len(fresh))
 		total := c.plannerStatsRows.Add(added)
-		if total/plannerGrowthBatch != (total-added)/plannerGrowthBatch {
+		// A new library has no statistics at all, and SQLite then reads one
+		// series' episodes through all of them: look sooner at first.
+		batch := uint64(plannerGrowthBatch)
+		if total <= plannerGrowthBatch {
+			batch = 1024
+		}
+		if total/batch != (total-added)/batch {
 			c.wakePlannerStats()
 		}
 		c.notifyStatus(true)

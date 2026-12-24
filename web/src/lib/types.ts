@@ -749,6 +749,7 @@ export interface EtherConfig {
     offerToApps?: boolean;
     latencyProfile?: "auto" | "low" | "stable";
     logoIndexUrl?: string;
+    logoHosts?: string[];
     healthSweepMinutes?: number;
     stability?: "fastest" | "balanced" | "rocksolid" | "";
   };

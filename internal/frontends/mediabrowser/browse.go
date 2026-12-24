@@ -728,6 +728,9 @@ func (i *instance) browseRoutes() error {
 			if i.writePersonItem(w, r, v, wireID) {
 				return
 			}
+			if i.writeFacetIDItem(w, r, v, wireID) {
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
@@ -834,8 +837,13 @@ func (i *instance) browseRoutes() error {
 			if sources != nil {
 				i.completeDetailSources(r, dto, sourceDetail, sources)
 				dto["MediaSources"] = sources
-				if i.protocol == "jellyfin" {
-					dto["EnableMediaSourceDisplay"] = len(sources) > 1
+				if i.protocol == "jellyfin" && len(sources) > 0 {
+					// Jellyfin sends true for every library file, and its web and
+					// mobile apps hide the video, audio and subtitle lines without
+					// it. One version whose tracks are still a guess shows none.
+					first, _ := sources[0].(map[string]any)
+					dto["EnableMediaSourceDisplay"] = len(sources) > 1 || first["SupportsProbing"] == true ||
+						len(sourceDetail.Tracks) > 0 && !sourceDetail.TracksEstimated
 				}
 			}
 		}
@@ -1046,6 +1054,10 @@ func parseIncludedItemTypes(r *http.Request, q *frontend.ItemQuery) {
 			name := strings.ToLower(strings.TrimSpace(typ))
 			switch name {
 			case "":
+			case "tag":
+				// Jellyfin Web's tag page (list.js, type=tag) sends its page
+				// type as IncludeItemTypes beside Tags. A tag is not a kind of
+				// item: the Tags filter alone picks the titles.
 			case "movie":
 				q.Types = append(q.Types, "movie")
 			case "series":
@@ -1131,7 +1143,9 @@ func itemQuery(r *http.Request) frontend.ItemQuery {
 	}
 
 	q.Filter.Genres = itemTextList(route.Query(r.URL.Query(), "Genres"))
-	q.Filter.Tags = itemTextList(route.Query(r.URL.Query(), "Tags"))
+	// A MediaBrowser tag is either a provider keyword (an item's Tags) or an
+	// owner tag (the Filters menu's Tags); any of the listed names matches.
+	q.Filter.TagNames = itemTextList(route.Query(r.URL.Query(), "Tags"))
 	queryYears(&q, route.Query(r.URL.Query(), "Years"))
 	for name, op := range map[string]string{"MinPremiereDate": ">=", "MaxPremiereDate": "<="} {
 		if values := route.Query(r.URL.Query(), name); len(values) == 1 {

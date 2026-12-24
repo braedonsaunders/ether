@@ -26,7 +26,7 @@ func TestItemQueryListDelimiters(t *testing.T) {
 			},
 			want: frontend.Filter{
 				Genres:         []string{"Drama", "Horror"},
-				Tags:           []string{"Family, friends", "Festival"},
+				TagNames:       []string{"Family, friends", "Festival"},
 				Studios:        []string{"Studio, Inc.", "Another Studio"},
 				ContentRatings: []string{"PG", "PG-13"},
 			},
@@ -41,7 +41,7 @@ func TestItemQueryListDelimiters(t *testing.T) {
 			},
 			want: frontend.Filter{
 				Genres:         []string{"Drama, historical", "Horror"},
-				Tags:           []string{"A, B", "C"},
+				TagNames:       []string{"A, B", "C"},
 				Studios:        []string{"Studio, Inc.", "Another Studio"},
 				ContentRatings: []string{"PG", "PG-13"},
 			},
@@ -57,7 +57,7 @@ func TestItemQueryListDelimiters(t *testing.T) {
 			},
 			want: frontend.Filter{
 				Genres:         []string{"Sci-Fi, Fantasy"},
-				Tags:           []string{"Family, friends"},
+				TagNames:       []string{"Family, friends"},
 				Studio:         "Warner Bros., Inc.",
 				ContentRatings: []string{"PG,PG-13"},
 				Years:          []int{1995, 1998},

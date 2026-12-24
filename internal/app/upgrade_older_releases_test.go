@@ -982,6 +982,22 @@ func logicalBackupLevels(t *testing.T, release string) map[string]int {
 	return header.Migrations
 }
 
+// releaseDump is the PostgreSQL dump of release for the schema q creates in.
+// Functions that index expressions call name their schema, as the release
+// wrote them; the dump has @schema@ there (generate.sh).
+func releaseDump(t *testing.T, q sqlQuery, release string) string {
+	t.Helper()
+	dump, err := os.ReadFile(filepath.Join("testdata", "release-postgres", release+".sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema string
+	if err := q.QueryRowContext(context.Background(), `SELECT quote_ident(current_schema())`).Scan(&schema); err != nil {
+		t.Fatal(err)
+	}
+	return strings.ReplaceAll(string(dump), "@schema@", schema)
+}
+
 // applyReleasePostgres writes the PostgreSQL schema release created through
 // its own migrations, receipts and seeded rows included, into the schema q's
 // search_path selects. testdata/release-postgres/generate.sh dumped it from
@@ -990,11 +1006,7 @@ func logicalBackupLevels(t *testing.T, release string) map[string]int {
 func applyReleasePostgres(t *testing.T, q sqlQuery, release string) {
 	t.Helper()
 	ctx := context.Background()
-	dump, err := os.ReadFile(filepath.Join("testdata", "release-postgres", release+".sql"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := q.ExecContext(ctx, string(dump)); err != nil {
+	if _, err := q.ExecContext(ctx, releaseDump(t, q, release)); err != nil {
 		t.Fatalf("create the %s schema: %v", release, err)
 	}
 	// Byte order, as sortedKeys sorts the backup's components, whatever the

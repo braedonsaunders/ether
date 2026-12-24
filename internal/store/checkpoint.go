@@ -332,7 +332,9 @@ func checkpointLargeWAL(ctx context.Context, db *sql.DB) (walProgress, error) {
 		return walProgress{}, err
 	}
 	state := walProgress{frames: frames, pending: frames - copied, frameBytes: pageSize + walFrameHeaderBytes}
-	if int64(frames)*state.frameBytes > journalSizeLimit && state.pending == 0 {
+	// The callers found the file large. It is cut also when few of its frames,
+	// or none, are in use.
+	if state.pending == 0 {
 		done, _, err := tryReclaimWAL(ctx, conn, state.frameBytes)
 		if done || err != nil {
 			return walProgress{}, err

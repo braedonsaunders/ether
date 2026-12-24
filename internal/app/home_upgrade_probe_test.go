@@ -87,7 +87,7 @@ func newHomeUpgradeFixture(t *testing.T, scale int, opts homeUpgradeFixtureOptio
 		t.Cleanup(store.AccountSQLiteWork(f.path))
 	}
 	started = time.Now()
-	a := setupTestAppIn(t, dir, true, Options{fixtureNow: opts.now}, nil)
+	a := setupTestAppIn(t, dir, true, Options{fixtureNow: opts.now, CatalogNow: opts.now}, nil)
 	t.Logf("size %d: opened beta 7 library for online upgrade in %s", scale, time.Since(started))
 	f.a = a
 	// This fixture leaves the online upgrade pending during Home reads. On

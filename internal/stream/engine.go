@@ -535,8 +535,9 @@ func (e *Engine) Open(ctx context.Context, releaseID string, nzbData []byte) (co
 
 type probeOpenKey struct{}
 
-// OpenForProbe opens the selected stream on the background lane without
-// playback warm-up, repair or layout publication. The caller meters BODY
+// OpenForProbe opens the selected stream on the background lane, or ahead of
+// it for a waiting viewer (core.WithAwaitedProbe), without playback warm-up,
+// repair or layout publication. The caller meters BODY
 // reads via the background budget and closes the source after probing.
 func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte) (core.MediaSource, error) {
 	if err := e.ctx.Err(); err != nil {
@@ -549,7 +550,11 @@ func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte
 	ctx = context.WithValue(ctx, healthWorkKey{}, true)
 	// Play's early warm reads the opening articles here, before Open does.
 	planCtx := core.WithStartupArticle(context.WithValue(ctx, probeOpenKey{}, true))
-	p, err := rel.ensurePlan(planCtx, core.PriorityPrefetch, releaseID)
+	priority := core.PriorityPrefetch
+	if core.IsAwaitedProbe(ctx) {
+		priority = core.PriorityLive
+	}
+	p, err := rel.ensurePlan(planCtx, priority, releaseID)
 	if err != nil {
 		e.release(rel)
 		return nil, err

@@ -58,13 +58,14 @@ func (s *Service) SnapshotDebrid(ctx context.Context, ps []DebridSample) error {
 	for _, p := range ps {
 		o := s.prevDebrid[p.ID]
 		d := []int64{counterDelta(p.Requests, o.Requests), counterDelta(p.Failures, o.Failures), counterDelta(p.Cached, o.Cached), counterDelta(p.NotCached, o.NotCached), counterDelta(p.Blocked, o.Blocked), counterDelta(p.LinksRefreshed, o.LinksRefreshed), counterDelta(p.Reused, o.Reused), counterDelta(p.Bytes, o.Bytes)}
-		s.prevDebrid[p.ID] = p
 		if allZero(d) {
+			s.prevDebrid[p.ID] = p
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO stats_debrid_days(provider,day,requests,failures,cached,not_cached,blocked,links_refreshed,reused,bytes) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,day) DO UPDATE SET requests=stats_debrid_days.requests+excluded.requests,failures=stats_debrid_days.failures+excluded.failures,cached=stats_debrid_days.cached+excluded.cached,not_cached=stats_debrid_days.not_cached+excluded.not_cached,blocked=stats_debrid_days.blocked+excluded.blocked,links_refreshed=stats_debrid_days.links_refreshed+excluded.links_refreshed,reused=stats_debrid_days.reused+excluded.reused,bytes=stats_debrid_days.bytes+excluded.bytes`, p.ID, day, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]); err != nil {
-			return err
+			return err // the next sample adds this growth as well
 		}
+		s.prevDebrid[p.ID] = p
 	}
 	return nil
 }
@@ -76,11 +77,14 @@ func (s *Service) SnapshotStream(ctx context.Context, p StreamSample) error {
 	defer s.mu.Unlock()
 	o := s.prevStream
 	d := []int64{counterDelta(p.MemoryHits, o.MemoryHits), counterDelta(p.DiskHits, o.DiskHits), counterDelta(p.BlocksFetched, o.BlocksFetched), counterDelta(p.BytesFetched, o.BytesFetched), counterDelta(p.Hedges, o.Hedges), counterDelta(p.HedgeWins, o.HedgeWins), counterDelta(p.LinkRefreshes, o.LinkRefreshes), counterDelta(p.Errors, o.Errors)}
-	s.prevStream = p
 	if allZero(d) {
+		s.prevStream = p
 		return nil
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO stats_stream_days(day,memory_hits,disk_hits,blocks_fetched,bytes_fetched,hedges,hedge_wins,link_refreshes,errors) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(day) DO UPDATE SET memory_hits=stats_stream_days.memory_hits+excluded.memory_hits,disk_hits=stats_stream_days.disk_hits+excluded.disk_hits,blocks_fetched=stats_stream_days.blocks_fetched+excluded.blocks_fetched,bytes_fetched=stats_stream_days.bytes_fetched+excluded.bytes_fetched,hedges=stats_stream_days.hedges+excluded.hedges,hedge_wins=stats_stream_days.hedge_wins+excluded.hedge_wins,link_refreshes=stats_stream_days.link_refreshes+excluded.link_refreshes,errors=stats_stream_days.errors+excluded.errors`, s.opts.Now().UTC().Format("2006-01-02"), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
+	if err == nil {
+		s.prevStream = p
+	}
 	return err
 }
 

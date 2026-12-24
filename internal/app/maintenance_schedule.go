@@ -168,6 +168,7 @@ func (a *App) maintainDatabase(ctx context.Context) error {
 	if a.databaseIntegrityDeferred(ctx) {
 		return errIntegrityDeferred
 	}
+	replaces := a.endCheckRun(ctx)
 	if !a.integrityChecking.CompareAndSwap(false, true) {
 		return errIntegrityBusy
 	}
@@ -175,25 +176,33 @@ func (a *App) maintainDatabase(ctx context.Context) error {
 	if a.maybeAutoCompact(ctx) {
 		return errCompactionDeferred
 	}
-	err := store.Maintain(ctx, store.BackgroundDB(a.db))
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if err := store.Upkeep(ctx, store.BackgroundDB(a.db)); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if store.IsCorrupt(err) {
+			a.recordIntegrity(store.Integrity{Findings: []string{err.Error()}, Checked: time.Now().UTC()})
+		}
+		return err
 	}
-	var corrupt *store.CorruptionError
-	switch {
-	case errors.As(err, &corrupt):
-		a.recordIntegrity(corrupt.Integrity)
-	case store.IsCorrupt(err):
-		a.recordIntegrity(store.Integrity{Findings: []string{err.Error()}, Checked: time.Now().UTC()})
-	case err == nil && store.DialectOf(a.db) != store.Postgres:
-		a.recordIntegrity(store.Integrity{OK: true, Checked: time.Now().UTC()})
+	if asked, _ := ctx.Value(ownerAskedKey{}).(bool); asked || replaces || a.checkDue(ctx, time.Now()) {
+		res, err := a.runCheck(ctx, nil)
+		switch {
+		case ctx.Err() != nil && err != nil:
+			return ctx.Err()
+		case errors.Is(err, store.ErrCheckUnfinished), errors.Is(err, store.ErrCheckNotBegun):
+			// The rest of the maintenance is done, and the next night tries again.
+		case err != nil:
+			return fmt.Errorf("integrity check: %w", err)
+		case !res.OK:
+			return &store.CorruptionError{Integrity: res}
+		}
 	}
-	if err == nil {
-		// Indexes the database lacks, such as ones an owner dropped as
-		// unused, are rebuilt after the pass.
-		a.repairMissingIndexes()
-	}
-	return err
+	a.retireUncheckedCopy(ctx)
+	// Indexes the database lacks, such as ones an owner dropped as
+	// unused, are rebuilt after the pass.
+	a.repairMissingIndexes()
+	return nil
 }
 
 func nextMaintenanceOpening(now time.Time, cfg config.Updates) time.Time {
@@ -418,7 +427,8 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 		c.request, req = nil, nil
 	}
 	c.mu.Unlock()
-	databaseBusy := a.integrityChecking.Load()
+	// A check that gives way does not hold maintenance up: the task ends it.
+	databaseBusy := a.integrityChecking.Load() && a.checkRun.Load() == nil
 	queuedCheck := req != nil && req.id == "database" && databaseBusy
 	if !open {
 		*quietest = math.MaxInt
@@ -524,6 +534,8 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	defer cancel()
 	if req == nil {
 		work = store.BulkMaintenanceWrite(work)
+	} else {
+		work = context.WithValue(work, ownerAskedKey{}, true)
 	}
 	done := make(chan struct{})
 	go func() {

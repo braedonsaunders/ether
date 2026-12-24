@@ -582,7 +582,14 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 	}
 	if !wait {
 		s.background.Start(func(parent context.Context) {
-			bctx, cancel := context.WithTimeout(store.MaintenanceWrite(parent), 2*time.Minute)
+			// Whoever opened a list that was never built sees nothing until
+			// this is done, so only a rebuild is background work.
+			if ms != nil {
+				parent = store.MaintenanceWrite(parent)
+			} else {
+				parent = store.WithSQLiteWriterTurn(parent)
+			}
+			bctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 			defer cancel()
 			_, _ = s.build(bctx, row)
 		})

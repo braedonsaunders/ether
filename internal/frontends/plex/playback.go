@@ -1555,7 +1555,7 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 				release = ps.Resolution.Release.ID
 			}
 		}
-		s.playIDs.endAdmission(ik, p.mediaID, playID, release, admitted, s.now())
+		s.playIDs.endAdmission(ik, p.mediaID, playID, release, pr.SessionID, admitted, s.now())
 		if admitted {
 			s.trackRestarts.admitted(ik, p.variantRelease, release, s.now())
 		}

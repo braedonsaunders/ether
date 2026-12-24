@@ -193,7 +193,7 @@ func (b *Broker) openEarlyStartup(e *earlyStartupSubtitle, s *brokerSession, rev
 		return false
 	}
 	live.subtitleStartEpoch = epoch
-	live.startupSubtitle = nil
+	live.startupSubtitle, live.startupMissed = nil, false
 	close(e.gate)
 	return true
 }
