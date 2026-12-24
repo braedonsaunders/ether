@@ -95,6 +95,41 @@ func TestValidateConfigAfterUpgradingDanglingQualityRules(t *testing.T) {
 	}
 }
 
+// Where releases may come from, at a profile and at Keep. An id that no indexer has
+// stays: the indexer was deleted.
+func TestValidateReleaseSources(t *testing.T) {
+	household := func(s *core.ReleaseSources) config.KeepVersion {
+		return config.KeepVersion{ID: config.KeepVersionHousehold, Sources: s}
+	}
+	for _, tc := range []struct {
+		name    string
+		profile *core.ReleaseSources
+		keep    []config.KeepVersion
+		bad     string
+	}{
+		{"nothing", nil, nil, ""},
+		{"debrid at the profile, a deleted one at Keep", &core.ReleaseSources{From: "debrid"}, []config.KeepVersion{household(&core.ReleaseSources{From: "usenet", Indexers: []string{"gone"}})}, ""},
+		{"Keep as the profile", nil, []config.KeepVersion{household(nil)}, ""},
+		{"another word", &core.ReleaseSources{From: "torrents"}, nil, "quality.profiles[0].sources.from"},
+		{"an empty id", &core.ReleaseSources{Indexers: []string{" "}}, nil, "quality.profiles[0].sources.indexers"},
+		{"another word at Keep", nil, []config.KeepVersion{household(&core.ReleaseSources{From: "nzb"})}, "keep.versions[0].sources.from"},
+		{"another version", nil, []config.KeepVersion{{ID: "4k"}}, "keep.versions[0].id"},
+		{"the version twice", nil, []config.KeepVersion{household(nil), household(nil)}, "keep.versions[1].id"},
+	} {
+		cfg := config.Defaults(t.TempDir())
+		cfg.Quality.Profiles[0].Sources, cfg.Keep.Versions = tc.profile, tc.keep
+		var got []string
+		for _, e := range ValidateConfig(cfg) {
+			if strings.HasPrefix(e.Field, "quality.") || strings.HasPrefix(e.Field, "keep.") {
+				got = append(got, e.Field)
+			}
+		}
+		if tc.bad == "" && len(got) != 0 || tc.bad != "" && (len(got) != 1 || got[0] != tc.bad) {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
+}
+
 // A target that is none of the profile's qualities can be saved: the quality
 // order may be what has to change.
 func TestValidateUpgradeSettings(t *testing.T) {

@@ -121,9 +121,18 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	if _, ok := s.KeepSeason(t); !ok && t.Type != core.TypeMovie {
 		return nil, core.ErrNotFound
 	}
-	if p, ok := core.FindProfile(s.qualityCfg().Profiles, e.Profile); ok && usesPluginRanking(p) {
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, e.Profile)
+	if ok && usesPluginRanking(p) {
 		return nil, errPluginRanking
 	}
+	pin, pinned := s.PinFor(t.Key)
+	pinned = pinned && !pin.Fallback
+	// Two feeds can list one torrent, and one of them may be left out. The pinned
+	// release may come from any.
+	rule := s.sourceRule(p, true)
+	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool {
+		return !rule.takes(r) && !(pinned && r.TorrentInfoHash() != "" && r.TorrentInfoHash() == pin.Release.TorrentInfoHash())
+	})
 	brought := map[string]core.Release{}
 	for _, r := range rows {
 		hash := r.TorrentInfoHash()
@@ -131,7 +140,7 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 			brought[hash] = r
 		}
 	}
-	if pin, ok := s.PinFor(t.Key); ok && !pin.Fallback {
+	if pinned {
 		if _, ok := brought[pin.Release.TorrentInfoHash()]; !ok {
 			review.Strict = true
 			return nil, nil // it chooses another

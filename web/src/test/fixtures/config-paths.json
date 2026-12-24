@@ -133,6 +133,7 @@
   "indexers",
   "keep",
   "keep.enabled",
+  "keep.versions",
   "liveTV",
   "liveTV.breakScanAllowLarge",
   "liveTV.breakScanDailyBytes",

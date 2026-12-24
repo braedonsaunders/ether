@@ -59,6 +59,8 @@ export interface Indexer {
   kind?: IndexerKind | "";
   /** Keep a Stremio add-on's own result order instead of profile re-ranking. */
   useAddonOrder?: boolean;
+  /** Only the quality profiles and the Keep setting that name it may ask it. */
+  onlyWhereChosen?: boolean;
   /** Installed definition id of a built-in site. */
   definition?: string;
   /** A built-in site's setting values by name. */
@@ -467,9 +469,23 @@ export interface ConfigResponse {
   streamLimit?: { effective: number; usenetConnections: number };
 }
 
+/** Where releases may come from; without a field nothing is left out. */
+export interface ReleaseSources {
+  from?: "debrid" | "usenet";
+  /** The ids of the only indexers that may be asked. */
+  indexers?: string[];
+}
+
+/** One version the household keeps; "household" is the one every kept title has. */
+export interface KeepVersion {
+  id: string;
+  /** Where its copies come from, within what the title's profile allows. */
+  sources?: ReleaseSources | null;
+}
+
 export interface EtherConfig {
   mediux?: { disabled: boolean };
-  keep?: { enabled: boolean };
+  keep?: { enabled: boolean; versions?: KeepVersion[] | null };
   prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,
@@ -921,6 +937,8 @@ export interface QualityProfile {
   minCustomFormatScore?: number | null;
   /** When a kept title's copy is replaced by a better one; playing ignores it. */
   upgrade?: ProfileUpgrade | null;
+  /** Where releases may come from, for everything that uses the profile. */
+  sources?: ReleaseSources | null;
 }
 
 /** What is absent has a default; false and 0 count as they are. */

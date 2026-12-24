@@ -160,9 +160,15 @@ type availEntry struct {
 	expires   time.Time
 }
 
+// halfTheSources reports whether ctx looks at Usenet or debrid first and has yet to
+// look at the other, so that finding nothing proves nothing.
+func halfTheSources(ctx context.Context) bool {
+	route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting)
+	return route != nil && (!route.only && !route.fallback || route.qualityFallback != nil)
+}
+
 func (s *Service) setAvailability(ctx context.Context, key int64, available bool, ttl time.Duration) {
-	if route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting); !available && route != nil &&
-		(!route.only && !route.fallback || route.qualityFallback != nil) {
+	if !available && halfTheSources(ctx) {
 		return
 	}
 	now := s.now()

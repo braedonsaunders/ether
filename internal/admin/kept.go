@@ -614,6 +614,7 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		}
 		keptTime(entry, "createdAt", k.CreatedAt)
 		titles := []any{}
+		noSources := h.deps.Kept.NoSources != nil && h.deps.Kept.NoSources(k.Profile)
 		for _, row := range k.Rows {
 			title := keptRow(row, details, accounts)
 			if t, ok := names[row.TitleKey]; ok && row.TitleKey != k.TitleKey { // an episode under its show
@@ -635,6 +636,9 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 					}
 					title["upgrade"] = upgrade
 				}
+			}
+			if noSources && (row.State == keep.State{Kind: keep.NotHeld, Detail: keep.NoRelease}) {
+				title["noSources"] = true
 			}
 			titles = append(titles, title)
 		}

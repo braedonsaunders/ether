@@ -2405,6 +2405,15 @@ func (s *resolveSearchState) shouldReportBudgetSkip() bool {
 	return true
 }
 
+// profileSources is who may serve a search whose results the named profile scores;
+// without a name nothing is left out.
+func (r *KindResolver) profileSources(name string) *core.SourcePolicy {
+	if r.resolver == nil || name == "" {
+		return nil
+	}
+	return r.resolver.ProfileSources(name)
+}
+
 func (r *KindResolver) resolveIndexerSearch(ctx context.Context, pluginID string, q core.SourceQuery) (res core.SourceResolveResult, err error) {
 	if q.Stream {
 		res, err := r.startStreamingIndexerSearch(ctx, pluginID, q)
@@ -2442,6 +2451,7 @@ func (r *KindResolver) resolveIndexerSearch(ctx context.Context, pluginID string
 		CategoryKey:   q.CategoryKey,
 		SourceLibrary: q.SourceLibrary,
 		Lookup:        q.Lookup,
+		Sources:       r.profileSources(q.Profile),
 	}
 	opts := core.IndexerSearchOptions{
 		FirstResults:      q.FirstResults,

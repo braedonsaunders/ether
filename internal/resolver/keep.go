@@ -137,6 +137,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	coverage := core.SearchCoverageFrom(ctx)
 	req := core.ResolveRequest{Title: t}
 	search := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
+	search.Sources = s.keepSources(p)
 	if review != nil {
 		// A review says a strict pin even when it returns early below.
 		pin, ok := s.PinFor(t.Key)
@@ -188,7 +189,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	if review != nil {
 		trace = &Trace{}
 	}
-	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, trace, "", rankEnv{homeSince: core.HomeSince(ctx)})
+	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, trace, "", rankEnv{homeSince: core.HomeSince(ctx), anySource: strict})
 	if err != nil {
 		return nil, err
 	}
@@ -317,6 +318,9 @@ func (s *Service) KeepWithinLimits(t *core.Title, profile string, rel core.Relea
 	if !ok {
 		return false, ErrUnknownProfile
 	}
+	if !s.keepSources(p).Takes(rel.Protocol) {
+		return false, nil // it is there no more, so the setting of today decides
+	}
 	rel.Info = releaseparse.Parse(rel.Name)
 	named := rel.Info.Source != core.SourceUnknown && rel.Info.ResolutionTier() > 0
 	if !named || rel.Target != nil && rel.Target.PackID != "" {
@@ -372,10 +376,11 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 	} else {
 		rows = s.normalizeSearchResults(search, held)
 	}
+	sources := s.keepSources(p)
 	rows = slices.DeleteFunc(rows, func(r core.Release) bool {
-		return r.Protocol != core.ProtocolTorrent || s.titleNameBlocked(t.Key, r.Name)
+		return r.Protocol != core.ProtocolTorrent || !sources.Takes(r.Protocol) || s.titleNameBlocked(t.Key, r.Name)
 	})
-	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{})
+	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{anySource: true})
 	if err != nil {
 		return nil, err
 	}
@@ -503,6 +508,8 @@ func keepReason(reason string) core.KeepReason {
 		return core.KeepSize
 	case "cam not allowed", "screener not allowed":
 		return core.KeepCamScreener
+	case ReasonSourceNotAllowed:
+		return core.KeepSourceNotAllowed
 	case "blocked hardcoded subtitles":
 		return core.KeepHardcodedSubs
 	case "passworded":
