@@ -112,6 +112,9 @@ type RowScope struct {
 }
 
 type Options struct {
+	// LibraryAllowed admits a restricted viewer's titles through any library
+	// granted to them; without it only Movies and TV Shows do.
+	LibraryAllowed func(context.Context, *core.User, []core.Title) map[core.RatingKey]bool
 	HomeMembership func(context.Context, core.LibraryID) (string, []any, error)
 	HomeScopes     func(context.Context, *core.User, core.Row) []RowScope
 	Rows           func(context.Context, *core.User) []core.Row
@@ -517,7 +520,7 @@ func (s *Service) allowed(ctx context.Context, u *core.User, t *core.Title) bool
 		section = core.LibraryShows
 	}
 	if len(u.AllowedLibraries) > 0 {
-		ok := false
+		ok := s.o.LibraryAllowed != nil && s.o.LibraryAllowed(ctx, u, []core.Title{*t})[t.Key]
 		for _, id := range u.AllowedLibraries {
 			ok = ok || id == section
 		}

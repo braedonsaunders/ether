@@ -197,8 +197,18 @@ func peopleTitleVisible(ctx context.Context, v *core.Viewer, title *core.Title, 
 	if title == nil || visibility.SectionFor == nil {
 		return false
 	}
+	return peopleSectionAllowed(v, title, visibility) && visibility.Visible(ctx, v, title)
+}
+
+// peopleSectionAllowed leaves a restricted viewer's library admission to the
+// title scope when one is bound, which knows the owner's own libraries too;
+// otherwise the built-in library of the title's type decides.
+func peopleSectionAllowed(v *core.Viewer, title *core.Title, visibility Visibility) bool {
+	if visibility.TitleScope != nil && frontend.LibraryRestricted(v) {
+		return true
+	}
 	section, ok := visibility.SectionFor(title.Type)
-	return ok && SectionAllowed(v, section) && visibility.Visible(ctx, v, title)
+	return ok && SectionAllowed(v, section)
 }
 
 // peopleVisibleKeys checks a credit batch under one visibility proof.
@@ -209,7 +219,7 @@ func peopleVisibleKeys(ctx context.Context, v *core.User, titles map[core.Rating
 	}
 	candidates := make([]core.Title, 0, len(titles))
 	for key, title := range titles {
-		if section, ok := visibility.SectionFor(title.Type); ok && key == title.Key && SectionAllowed(v, section) {
+		if key == title.Key && peopleSectionAllowed(v, &title, visibility) {
 			candidates = append(candidates, title)
 		}
 	}

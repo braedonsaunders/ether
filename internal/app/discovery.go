@@ -49,6 +49,13 @@ func (a *App) buildDiscovery() {
 		sourceCache = a.cache
 	}
 	a.watchlist = watchlist.New(a.db, watchlist.Options{
+		// The same admission as discovery's, which is set up further down.
+		LibraryAllowed: func(ctx context.Context, u *core.User, titles []core.Title) map[core.RatingKey]bool {
+			if a.discoveryPersonal == nil || a.discoveryPersonal.LibraryAllowed == nil {
+				return nil
+			}
+			return a.discoveryPersonal.LibraryAllowed(ctx, u, titles)
+		},
 		Logger:   a.log.With("component", "watchlist"),
 		Sealer:   a.cfg,
 		Catalog:  a.catalog,
