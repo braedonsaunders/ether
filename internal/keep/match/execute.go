@@ -1,6 +1,7 @@
 package match
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -167,20 +168,20 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	if i < 0 && w.off != nil {
 		return *w.off, false
 	}
-	if i < 0 && w.left != nil && j.Adds < keep.MaxAdds {
+	if i < 0 && w.left != nil && !j.AddsSpent() {
 		return unread(w.left), false
 	}
-	if i < 0 && waiting != nil && !w.rooms.soon.IsZero() && (j.Adds < keep.MaxAdds || j.CountsAnew()) {
+	if i < 0 && waiting != nil && !w.rooms.soon.IsZero() && (!j.AddsSpent() || j.CountsAnew()) {
 		return p.waitForRoom(j, r, w, waiting, again), false
 	}
-	if i < 0 && w.passed != nil && j.Adds < keep.MaxAdds {
+	if i < 0 && w.passed != nil && !j.AddsSpent() {
 		// The other title may stay stopped for long: try again as rarely as
 		// for a release passed over.
 		r.Verdict, r.Found, r.FoundContent = runner.Retry, w.passed.ID, w.passed.TorrentInfoHash()
 		r.Err = &core.SourceCooldownError{Until: again, Cause: w.why}
 		return r, false
 	}
-	if i < 0 && !held.IsZero() && j.Adds < keep.MaxAdds {
+	if i < 0 && !held.IsZero() && !j.AddsSpent() {
 		return stopHeld(), false
 	}
 	if behind != nil {
@@ -188,7 +189,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	}
 	if i < 0 {
 		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
-		if eligible || j.Adds >= keep.MaxAdds {
+		if eligible || j.AddsSpent() {
 			r.Verdict = runner.Exhausted
 		}
 		return r, false
@@ -295,7 +296,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 			continue
 		}
 		if until := w.rooms.full[a.CredentialFP]; takes(a) && !until.IsZero() {
-			if until.After(now.Add(waitedFor)) {
+			if until.After(now.Add(waitedFor)) || p.up != nil { // nor does it wait for a moment
 				full = true
 				continue
 			}
@@ -342,7 +343,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 				p.nameFull(&r, w)
 			} else if receipt.Sent && (receipt.Outcome == debrid.KeepRejected || receipt.Outcome == debrid.KeepFailed) && w.rooms.besides(a.CredentialFP) {
 				p.nameFull(&r, w)
-				if r.Settle.No = saidNo(err); r.Settle.No != "" || j.Kind != keep.JobSeason {
+				if r.Settle.No = saidNo(err); p.up == nil && (r.Settle.No != "" || j.Kind != keep.JobSeason) {
 					r.NoRoom = w.rooms.soon // it was no try of the season's then: the release is as good for the full one
 				}
 			}
@@ -561,10 +562,14 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{}, false
 	}
 	d := decision{uncached: true}
-	dead, another := false, p.another(t, rel, files)
+	dead := false
+	why, err := p.unfit(t, rel, files)
+	if err != nil {
+		return decision{uncached: true, result: runner.Result{Err: err, Coverage: j.Coverage}}, true
+	}
 	season := j.Kind == keep.JobSeason || p.repairs
-	barred := season && p.barred(j.TitleKey, j.ResumeRelease)
-	if !another && !barred && d.addItem(t, rel, a, o.ItemID, files, now, p.marked) {
+	barred := season && p.barred(j.TitleKey, j.ResumeRelease) || p.barsUpgrade(j.TitleKey, rel)
+	if why == "" && !barred && d.addItem(t, rel, a, o.ItemID, files, now, p.marked) {
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 		err := p.describe(ctx, &d, rel, files, now)
 		if dead = errors.Is(err, vault.ErrDead); err != nil && !dead {
@@ -580,13 +585,15 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
 	}
-	if !dead && !another && !barred && !unusable(t, rel, files, p.marked) {
+	if !dead && why == "" && !barred && !unusable(t, rel, files, p.marked) {
 		return decision{}, false
 	}
 	d.result = p.failOwn(ctx, j, o)
-	if in := d.result.Settle; in != nil && season && !dead {
-		if in.Unusable = keep.AttemptNoFile; barred {
+	if in := d.result.Settle; in != nil && !dead {
+		if barred || why == keep.AttemptUnfit {
 			in.Unusable = keep.AttemptUnfit
+		} else if season {
+			in.Unusable = keep.AttemptNoFile
 		}
 	}
 	return d, true
@@ -674,7 +681,7 @@ func (p *pass) elsewhere(ctx context.Context, j keep.Job) runner.Result {
 		rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, InfoHash: o.ContentKey}
 		if _, _, ok := p.ownFiles(ctx, o, rel, now); ok {
 			r := p.failOwn(ctx, j, o)
-			if r.Settle != nil && (j.Kind == keep.JobSeason || p.repairs) {
+			if r.Settle != nil && (j.Kind == keep.JobSeason || p.repairs || p.up != nil) {
 				r.Settle.Unusable = keep.AttemptUnfit
 			}
 			return r
@@ -709,6 +716,9 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 		}
 		if req.CredentialFP != a.CredentialFP || !current(p.accounts) {
 			return keep.ErrStale
+		}
+		if ok, err := p.better(t, rel, debrid.File{}); err != nil || !ok {
+			return cmp.Or(err, keep.ErrStale)
 		}
 		var target string
 		if rel.Target != nil {
@@ -769,7 +779,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	// unfit closes it so for a rule of the title, which says nothing of the
 	// release to a season, or to the other titles of a torrent that is put back.
 	unfit := func() runner.Result {
-		if r = ended(); season && r.Settle != nil {
+		if r = ended(); (season || p.up != nil) && r.Settle != nil {
 			r.Settle.Unusable = keep.AttemptUnfit
 		}
 		return r
@@ -815,6 +825,9 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 			return stop(keep.StopTarget)
 		}
 	}
+	if p.barsUpgrade(j.TitleKey, rel) {
+		return unfit()
+	}
 	t, untitled := p.title(ctx, j.TitleKey)
 	if t == nil {
 		return untitled
@@ -834,6 +847,11 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 		file = p.lost.FileSize
 	}
 	if ok, err := p.withinLimits(t, profile, rel, file); err != nil {
+		return runner.Result{Err: err}
+	} else if !ok {
+		return unfit()
+	}
+	if ok, err := p.better(t, rel, debrid.File{}); err != nil {
 		return runner.Result{Err: err}
 	} else if !ok {
 		return unfit()
@@ -921,7 +939,14 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			files, err = p.asBound(ctx, rel.InfoHash, files)
 		}
 		var d decision
-		if err != nil || p.another(t, rel, files) || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
+		why := ""
+		if err == nil {
+			why, err = p.unfit(t, rel, files)
+		}
+		if err != nil || why != "" || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
+			if err == nil && p.up != nil && why == keep.AttemptUnfit {
+				in.Unusable = why // proven: the add is over
+			}
 			r.Err = err
 			return
 		}

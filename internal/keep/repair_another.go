@@ -204,10 +204,11 @@ type lossGoing struct {
 }
 
 // searchedSince reports a job that searched for the title by itself since the loss,
-// a person's too: no pick, no repair and not the season's. Since a loss that has no
+// a person's too: no pick, no repair, not the season's and no upgrade, which looked for
+// something else. Since a loss that has no
 // date is what ran for the title's binding as it is now and did not get the copy.
 func (t lostTitle) searchedSince(j Job) bool {
-	if _, repairs := j.Repairs(); repairs || j.Kind == JobSeason || j.Reason == ReasonPicked {
+	if _, repairs := j.Repairs(); repairs || j.Kind == JobSeason || j.Kind == JobUpgrade || j.Reason == ReasonPicked {
 		return false
 	}
 	if t.loss.at == 0 {

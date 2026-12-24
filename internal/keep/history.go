@@ -80,7 +80,8 @@ const (
 	EventSearched        = "searched" // a search that answered; name is the release it chose
 	EventAddStarted      = "add-started"
 	EventAddEnded        = "add-ended"
-	EventTied            = "tied" // bound to a copy that was already there
+	EventTied            = "tied"     // bound to a copy that was already there
+	EventReplaced        = "replaced" // a better copy took the place of its own; name is the one it had, result why (core.KeepWhy)
 	EventPicked          = "picked"
 	EventPickCleared     = "pick-cleared"
 	EventShowChanged     = "show-changed"    // what a show keeps, or how; result narrowed if a part was taken away
@@ -107,6 +108,10 @@ const (
 	ChosePicked = "picked" // the release a person picked
 	ChoseHeld   = "held"   // a copy is already there
 )
+
+// NoneBetter is the result of a search for something better than the title's copy that
+// found nothing to add.
+const NoneBetter = "none-better"
 
 // HistoryDetail is the detail column.
 type HistoryDetail struct {
@@ -155,6 +160,9 @@ type HistorySearch struct {
 	Why   string
 	// Coverage is what the search could not ask, as a job records it.
 	Coverage string
+	// Ended is why an upgrade got none of those it found; its job does not say it
+	// (Job.EndUpgrade).
+	Ended string
 }
 
 var (
@@ -486,7 +494,7 @@ func (s *Store) recordEnded(ctx context.Context, d Dispatch, outcome string, bou
 	switch {
 	case outcome == unconfirmedMiss:
 		e.Result = "not-arrived"
-	case outcome == "sent" || outcome == AttemptNoFile || outcome == AttemptUnfit || outcome == "arrived" && !bound:
+	case outcome == "sent" || outcome == AttemptNoFile || outcome == "arrived" && !bound:
 		e.Result = "left-on-account"
 	}
 	return s.record(ctx, at, e)
@@ -510,6 +518,10 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 			result = "matched"
 		case next.Outcome == JobWaiting && historyWord.MatchString(next.Reason) && next.Reason != ReasonPicked:
 			result = next.Reason
+		case j.Kind == JobUpgrade && search.Found == 0:
+			result = NoneBetter
+		case j.Kind == JobUpgrade && search.Ended != "":
+			result = search.Ended
 		}
 		events = append(events, search.event(j.TitleKey, result))
 	}
@@ -528,8 +540,11 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 		case search != nil:
 			e.Name, e.Size = search.Name, search.Size
 		default:
-			fed, _ := j.Fed()
-			for _, p := range fed {
+			from, _ := j.Fed()
+			if len(from) == 0 {
+				from, _ = j.Answer()
+			}
+			for _, p := range from {
 				if a.about(p.Release, p.Content) {
 					e.Name, e.Size = p.Name, p.Size
 					break

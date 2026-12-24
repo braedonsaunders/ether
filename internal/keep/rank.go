@@ -39,8 +39,9 @@ func rankSQL(keep string) string {
 }
 
 // jobRankSQL is the rank of a job: that of its title, but one that puts a lost
-// copy back, which nobody pressed for, is never before what people wait for.
-var jobRankSQL = `CASE WHEN keep_jobs.kind='` + string(JobPutBack) + `' THEN 1 ELSE ` + rankSQL("keep_jobs.keep_id") + ` END`
+// copy back, which nobody pressed for, is never before what people wait for, and an
+// upgrade is always a person's.
+var jobRankSQL = `CASE WHEN keep_jobs.kind='` + string(JobPutBack) + `' THEN 1 WHEN keep_jobs.kind='` + string(JobUpgrade) + `' THEN 0 ELSE ` + rankSQL("keep_jobs.keep_id") + ` END`
 
 // ListOnly reports whether only lists want the title of keep id. Its rank then is
 // 1, that of every other 0.

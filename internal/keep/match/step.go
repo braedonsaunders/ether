@@ -72,6 +72,10 @@ type Sources struct {
 	// whether a source answered: resolver.ReviewForKeep. Nil: Search, if it
 	// had no error.
 	Review func(context.Context, *core.Title, string) (core.KeepReview, error)
+	// Better compares a release with the copy that a title is kept with:
+	// resolver.CompareForKeep, and an error while Keep is off. It must not wait: it is
+	// asked under Keep's locks. Without it there are no upgrades.
+	Better func(t *core.Title, profile string, held, candidate core.KeepCopy) (core.KeepComparison, error)
 }
 
 // stepTime bounds a job's step.
@@ -132,10 +136,11 @@ type pass struct {
 	// job is the one of this run, excluded what its accounts did not get done
 	// of its releases (Store.Exclusions), now the database's time at its start.
 	job      keep.Job
-	repairs  bool   // it puts a lost copy back (keep.Job.Repairs),
-	repair   Resume // this one
-	anyLost  *bool  // whether any title has a loss, once the job has asked (somethingLost)
-	lost     Resume // what the title has lost, for a search of its own beside that (lostFirst)
+	repairs  bool       // it puts a lost copy back (keep.Job.Repairs),
+	repair   Resume     // this one
+	up       *upgrading // of an upgrade, nil for any other job
+	anyLost  *bool      // whether any title has a loss, once the job has asked (somethingLost)
+	lost     Resume     // what the title has lost, for a search of its own beside that (lostFirst)
 	excluded map[keep.OpenContent]keep.Exclusion
 	now      time.Time
 }
@@ -208,6 +213,7 @@ type decision struct {
 	// decides it); uncached marks a decision that depends on this job's own
 	// add or on the title's binding. Neither is cached.
 	gone, uncached bool
+	release        core.Release // what is bound, of an upgrade alone
 }
 
 func (d decision) publish(ctx context.Context, tx *keep.Store, j keep.Job) error {
@@ -317,7 +323,10 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if p.repairs, p.repair, p.anyLost, p.lost = repairs, (Resume{}), nil, (Resume{}); repairs {
 		p.repair = prior
 	}
-	if _, fed := j.Fed(); !exact && !fed {
+	if p.up, err = p.readUpgrade(ctx, j, k.Profile); err != nil {
+		return runner.Result{Err: err}
+	}
+	if _, fed := j.Fed(); !exact && !fed && p.up == nil {
 		if err := p.readLost(ctx, j); err != nil {
 			return runner.Result{Err: err}
 		}
@@ -414,6 +423,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return d.result
 		}
 	}
+	if selecting != nil && p.up != nil {
+		return p.resume(stepCtx, j, *selecting, k.Profile)
+	}
 	if selecting != nil {
 		d, ok = p.copyOf(ctx, j, k.Profile, prior, exact, now)
 		sawPrivate = exact && d.result.PickPrivate
@@ -421,7 +433,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return p.resume(stepCtx, j, *selecting, k.Profile)
 		}
 	}
-	if _, fed := j.Fed(); !ok && p.own == nil && !fed {
+	if _, fed := j.Fed(); !ok && p.own == nil && !fed && p.up == nil {
 		d, ok = p.results[key]
 	}
 	if !ok {
@@ -431,6 +443,12 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 		if _, fed := j.Fed(); fed && sending {
 			return p.follow(ctx, j) // whatever its dates or the rules are by now
+		}
+		if p.up != nil && sending {
+			return p.follow(ctx, j) // it has its one release now, whatever becomes of that
+		}
+		if p.up != nil && p.up.lost {
+			return runner.Result{Verdict: runner.NoRelease} // its loss comes first
 		}
 		if t.IsFutureRelease(now) {
 			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
@@ -451,7 +469,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			if d, waits, found = p.wait(ctx, stepCtx, long, j, t, k.Profile, prior, l, now); !found {
 				return waits
 			}
-		} else if !exact && !sending { // a season's job takes its own torrent alone
+		} else if !exact && !sending && p.up == nil { // a season's job takes its own torrent alone
 			if d, found = p.fromHeld(ctx, j, t, k.Profile, now); !found {
 				// The search has all of its time, however long the look took.
 				again, stopAgain := context.WithTimeout(parent, stepTime)
@@ -461,7 +479,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		}
 		mctx, coverage := core.WithSearchCoverage(ctx)
 		if !found {
-			if d = p.match(mctx, l.search, t, k.Profile, prior, picked, now); l.fed {
+			if d = p.match(mctx, l.search, t, k.Profile, prior, picked, now); l.fed || l.told {
 				d.uncached, d.result.Search = true, nil // nobody was asked
 			}
 		}
@@ -487,6 +505,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		d.uncached = d.uncached || picked && len(p.excluded) > 0 // it depends on the job's own attempts
 		d.uncached = d.uncached || !l.film.Home                  // it depends on who asked
 		d.uncached = d.uncached || p.lost != (Resume{})          // it depends on the title's loss
+		d.uncached = d.uncached || p.up != nil                   // it depends on the title's copy
 		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd {
 			return p.execute(stepCtx, long, j, t, k.Profile, d, now)
 		}
@@ -598,9 +617,14 @@ func (p *pass) verified(ctx context.Context, d *decision) bool {
 }
 
 // publicationCheck is the decision's, and for a season's job and a repair also
-// that nothing was blocked or pinned for the title since.
+// that nothing was blocked or pinned for the title since. An upgrade has more to ask
+// (upgradeCheck).
 func (p *pass) publicationCheck(d decision) func() error {
 	check := d.publicationCheck(p.accounts)
+	if p.up != nil {
+		still := p.upgradeCheck(d)
+		return func() error { return cmp.Or(check(), still()) }
+	}
 	if p.job.Kind != keep.JobSeason && !p.repairs {
 		return check
 	}
@@ -1275,10 +1299,14 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				waits(err)
 				continue
 			}
-			if p.another(t, r, files) {
+			why, err := p.unfit(t, r, files)
+			if err != nil {
+				return decision{}, "missing", err // nothing else is taken in its place
+			}
+			if why != "" {
 				if len(d.routes) == 0 && !p.repairs {
 					p.wrong[hash] = true // it has the same files everywhere
-					return decision{}, keep.WrongFile, nil
+					return decision{}, why, nil
 				}
 				continue
 			}

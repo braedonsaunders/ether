@@ -930,7 +930,6 @@ func TestSettlePlans(t *testing.T) {
 	plans := []planRow{
 		{"row", byID, settleRowSQL, []any{d.ID}},
 		{"binding", "autoindex_keep_bindings|keep_bindings_pkey|keep_bindings_title", settleBindingSQL, []any{j.KeepID, j.TitleKey}},
-		{"route", "autoindex_keep_holds&autoindex_keep_routes|keep_holds_protocol_content_key_key&keep_routes_pkey|keep_holds_protocol_content_key_key&keep_routes_by_item", settleRouteSQL, []any{"torrent", hashA, "rd-1", "acct-1", "T1"}},
 		{"charge", byID, settleChargeSQL, []any{d.ID}},
 		{"delete", byID, settleDeleteSQL, []any{d.ID}},
 		{"release", byID, settleReleaseSQL, []any{d.ID, DispatchAuthorized}},

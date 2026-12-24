@@ -175,6 +175,12 @@ func TestHistoryAdds(t *testing.T) {
 		{"usable, not kept", true, true, func(d Dispatch) Settlement {
 			return Settlement{Claim: strongClaim(d, "i1"), Reading: complete(late, ItemUsable, "i1")}
 		}, "left-on-account"},
+		{"not for the title", false, false, func(d Dispatch) Settlement {
+			return Settlement{Claim: strongClaim(d, "i1"), Reading: complete(late, ItemUsable, "i1"), Unusable: AttemptUnfit}
+		}, "unfit"},
+		{"without the title's file", false, false, func(d Dispatch) Settlement {
+			return Settlement{Claim: strongClaim(d, "i1"), Reading: complete(late, ItemUsable, "i1"), Unusable: AttemptNoFile}
+		}, "left-on-account"},
 		{"refused, not kept", true, true, receipt(Receipt{Outcome: ReceiptRejected}), "refused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

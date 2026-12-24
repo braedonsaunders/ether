@@ -63,7 +63,7 @@ func (s *Store) putHold(ctx context.Context, h Hold, former int64) (Hold, error)
 	}
 	var out Hold
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		if err := s.lockContent(ctx, tx, former, h.Protocol, h.ContentKey); err != nil {
+		if _, err := s.lockContent(ctx, tx, former, h.Protocol, h.ContentKey); err != nil {
 			return err
 		}
 		// Of the hold's columns the Ready record reads the vault key and the
@@ -231,7 +231,9 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 		}
 		if job.ID == 0 || job.Revision != j.Revision || job.KeepID != k.ID || !job.active() || job.Status == JobRunning && (job.OwnerNode != j.OwnerNode || !job.LeaseUntil.After(at)) {
 			refused = ErrStale
-		} else if job.Kind == JobSeason { // bindLocked asks for any other
+		} else if job.Kind == JobUpgrade && r.Status != RoutePresent && r.Status != RouteCached {
+			refused = ErrStale // it is not there yet, and what the title has is
+		} else if job.Kind == JobSeason || job.Kind == JobUpgrade { // bindLocked asks for any other
 			if ok, err := st.permitted(ctx, job); err != nil {
 				return err
 			} else if !ok {
@@ -274,6 +276,7 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 			b.ReleaseID = h.ReleaseID
 			b.KeepID, b.TitleKey, b.HoldID = k.ID, job.TitleKey, h.ID
 			b.KeepRevision, b.Revision = job.KeepRevision, job.BindingRevision
+			b.upgrades = job.Kind == JobUpgrade
 			err = st.bindLocked(ctx, k, b, former, nil)
 			if errors.Is(err, ErrStale) && r.Origin == OriginAdded {
 				refused = ErrStale
@@ -478,6 +481,11 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 }
 
 func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, parked []int64) error {
+	if b.upgrades { // while its copy, and what is known of its loss, is as it was
+		if err := s.noteReplaced(ctx, b); err != nil {
+			return err
+		}
+	}
 	if err := s.setChoice(ctx, b, former); err != nil {
 		return err
 	}

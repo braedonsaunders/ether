@@ -313,10 +313,13 @@ func (s *Store) applied(ctx context.Context, component string, versions ...int) 
 // gives nobody anything to see to, whatever it waits for and whoever closed it:
 // the season goes on with another release. The end of one that puts a lost copy
 // back says nothing either: its loss does. One that got it another release says that
-// none could be added, until the next one begins.
+// none could be added, until the next one begins. An upgrade says nothing at all: the
+// title has its copy, whatever becomes of the search for a better one.
 func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 	switch {
 	case j == nil || j.BindingRevision != revision:
+		return nil, JobNone
+	case j.Kind == JobUpgrade:
 		return nil, JobNone
 	case j.active() && j.Kind == JobSeason && j.Outcome != JobDownloading:
 		return j, JobLooking
@@ -587,7 +590,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	batches := map[string]Progress{}
 	for i, j := range jobs {
 		latest[key{j.KeepID, j.TitleKey}] = &jobs[i]
-		if j.Batch != "" {
+		if j.Batch != "" && j.Kind != JobUpgrade { // of which the title says nothing
 			p := batches[j.Batch]
 			p.Total++
 			p.Adds += j.Adds

@@ -72,6 +72,9 @@ type Service struct {
 	// NZBsKnown reports whether every live server knows kept NZBs as this one does
 	// (NZBCheckStep); nil for yes.
 	NZBsKnown func(context.Context) (bool, error)
+	// UpgradesKnown reports that for upgrades (UpgradeStep); nil for yes. Until then
+	// none is started.
+	UpgradesKnown func(context.Context) (bool, error)
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)

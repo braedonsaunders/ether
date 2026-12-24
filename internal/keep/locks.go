@@ -31,7 +31,7 @@ import (
 // its own, so no writer comes to it from a hold or a job (Keep.covers). Whoever
 // has an episode locked and asks what its show wants reads the show without a
 // lock (wanted). keep_members and keep_show_choices are written under their
-// show's lock alone.
+// show's lock alone, and keep_replaced under its title's.
 //
 // A scheduled reading takes its account's rows of keep_account_reads
 // (lockReading) and the confirmation of a loss all of them (lockReadings),
@@ -143,16 +143,17 @@ func (s *Store) lockRead(ctx context.Context, account string, tied []Route) erro
 
 // Serialize creation of the destination key too. A missing destination
 // has no row to lock and can otherwise appear between lookup and upsert.
-func (s *Store) lockContent(ctx context.Context, tx *sql.Tx, former int64, protocol, key string) error {
+// held are the holds it locked, for their routes (lockHoldRoutes): former and that of
+// the content, as far as there are any.
+func (s *Store) lockContent(ctx context.Context, tx *sql.Tx, former int64, protocol, key string) (held []int64, err error) {
 	d := store.DialectOf(s.pool)
 	if d != store.Postgres {
-		return nil
+		return nil, nil
 	}
 	if err := store.LockKey(ctx, d, tx, "keep/hold/"+protocol+"/"+key); err != nil {
-		return err
+		return nil, err
 	}
-	_, err := tx.ExecContext(ctx, `SELECT id FROM keep_holds WHERE id=? OR (protocol=? AND content_key=?) ORDER BY id FOR UPDATE`, former, protocol, key)
-	return err
+	return s.WithTx(tx).readIDs(ctx, `SELECT id FROM keep_holds WHERE id=? OR (protocol=? AND content_key=?) ORDER BY id FOR UPDATE`, former, protocol, key)
 }
 
 // lockRekey locks the titles bound to hold id, their permanent parks (whose
@@ -180,7 +181,7 @@ func (s *Store) lockRekey(ctx context.Context, tx *sql.Tx, id int64, key string)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := s.lockContent(ctx, tx, id, "usenet", key); err != nil {
+	if _, err := s.lockContent(ctx, tx, id, "usenet", key); err != nil {
 		return nil, err
 	}
 	// A new binding could have committed while we waited for the source.

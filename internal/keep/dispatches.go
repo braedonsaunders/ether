@@ -249,7 +249,7 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if err := tx.QueryRowContext(ctx, reservedSQL, j.ID).Scan(&reserved); err != nil {
 			return err
 		}
-		if j.Adds+reserved >= MaxAdds || j.Kind == JobSeason && j.Sent() {
+		if j.addsSpent(reserved) || j.Kind == JobSeason && j.Sent() {
 			return ErrSendsSpent
 		}
 		open, err := st.TitleDispatches(ctx, j.KeepID, j.TitleKey)
@@ -313,6 +313,11 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 			}
 			if not == d.AccountFP {
 				return &ExcludedError{Until: at.Add(HeldFor)}
+			}
+		} else if j.Kind == JobUpgrade {
+			// permitted lets an upgrade with an open add go on, and this is one now.
+			if ok, err := allowed(st.replaceable(ctx, j.KeepID, j.TitleKey)); err != nil || !ok {
+				return cmp.Or(err, ErrStale)
 			}
 		}
 		// Asked once the row is this add's own: another add of the torrent

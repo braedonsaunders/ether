@@ -169,7 +169,6 @@ var errTwoItems = fmt.Errorf("keep: settlement evidence names two items: %w", Er
 const (
 	settleRowSQL     = `SELECT ` + dispatchColumns + ` FROM keep_dispatches WHERE dispatch_id=?`
 	settleBindingSQL = `SELECT COALESCE(hold_id,0),revision FROM keep_bindings WHERE keep_id=? AND title_key=?`
-	settleRouteSQL   = `SELECT r.hold_id FROM keep_routes r JOIN keep_holds h ON h.id=r.hold_id WHERE h.protocol=? AND h.content_key=? AND r.provider_id=? AND r.account_fp=? AND r.item_id=?`
 	settleChargeSQL  = `UPDATE keep_dispatches SET charged=1 WHERE dispatch_id=? AND charged=0`
 	settleDeleteSQL  = `DELETE FROM keep_dispatches WHERE dispatch_id=?`
 	settleReleaseSQL = settleDeleteSQL + ` AND state=? AND item_id='' AND queue_id='' AND select_count=0 AND charged=0`
@@ -256,10 +255,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 					return err
 				}
 			}
-			if err := s.lockContent(ctx, tx, former, core.ProtocolTorrent, d.ContentKey); err != nil {
+			held, err := s.lockContent(ctx, tx, former, core.ProtocolTorrent, d.ContentKey)
+			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, settleRouteSQL+lock, core.ProtocolTorrent, d.ContentKey, r.ProviderID, r.AccountFP, r.ItemID); err != nil {
+			if err := st.lockHoldRoutes(ctx, held...); err != nil {
 				return err
 			}
 		}
@@ -496,6 +496,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			b := in.Publication.Binding
 			b.ReleaseID = h.ReleaseID
 			b.KeepID, b.TitleKey, b.HoldID, b.KeepRevision, b.Revision = k.ID, j.TitleKey, h.ID, j.KeepRevision, binding
+			b.upgrades = j.Kind == JobUpgrade
 			if err := st.bindLocked(ctx, k, b, former, nil); err != nil {
 				return err
 			}
@@ -624,7 +625,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if out.SelectionStopped != "" {
 				n.StopSelection(out.SelectionStopped, out.StopUntil)
 			}
-			if dec.Action == DispatchClose && n.Status == JobFailed && n.Kind != JobSeason {
+			if dec.Action == DispatchClose && n.Status == JobFailed && n.Kind != JobSeason && n.Kind != JobUpgrade {
 				n.SelectionStop = why // a pick, which never moves to another release, says why
 			}
 			if _, err := st.updateJob(ctx, n); err != nil {
@@ -704,7 +705,8 @@ func (s *Store) releaseRow(ctx context.Context, id string) error {
 //   - a Bind for a job that cannot bind closes the row unpublished;
 //   - a Bind without a verified publication: reconciliation keeps the item
 //     and the charge as a Follow for the execution step to adopt (adopt);
-//     the owner inline waits one DownloadRecheck;
+//     the owner inline closes the row if it has proven that the item is of no
+//     use to the title (Unusable), and else waits one DownloadRecheck;
 //   - inline, a reading begun before the row's read_at, or before SentBy +
 //     DispatchReadAfter, never concludes that nothing of ours arrived (a
 //     Close from it waits until then); a definite receipt, a bind and a
@@ -749,6 +751,8 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 	case dec.Action == DispatchBind && !canBind:
 	case dec.Action == DispatchBind && in.Publication == nil && recovery:
 		dec.Action, adopt = DispatchFollow, true
+	case dec.Action == DispatchBind && in.Publication == nil && in.Unusable != "":
+		dec.Action = DispatchClose
 	case dec.Action == DispatchBind && in.Publication == nil:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: at.Add(DownloadRecheck)}
 	case dec.Action == DispatchClose && !receipt && !failed && ms(in.Reading.At) < gate:

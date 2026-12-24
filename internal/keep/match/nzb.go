@@ -104,9 +104,16 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 		note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: "matched"})
 		r.Verdict, r.Err, r.Found, r.FoundContent = runner.Matched, nil, "", ""
 		r.Release = release
+		check := func() error { return nil }
+		if p.up != nil {
+			check = p.upgradeCheck(d)
+		}
 		r.Publish = func(ctx context.Context, tx *keep.Store, j keep.Job) error {
 			if p.Usenet.Set() != d.routes[0].AccountFP {
 				return keep.ErrStale // it was checked on other providers
+			}
+			if err := check(); err != nil {
+				return err
 			}
 			return d.publish(ctx, tx, j)
 		}
@@ -195,6 +202,9 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	if key == "" {
 		return decision{}, nil, end
 	}
+	if p.up != nil && p.up.knows(string(key)) {
+		return ended(keep.AttemptUnfit) // only now is it known what it is
+	}
 	if u.Playing() {
 		return wait(nil) // the download is kept, and that is all for now
 	}
@@ -254,6 +264,11 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	if !p.marked.Allows(string(key), member.Name) {
 		return ended(keep.NZBWrongFile) // the file the title was marked with
 	}
+	if ok, err := p.better(t, r, debrid.File{Path: member.Name, Size: member.Size}); err != nil {
+		return fail(err)
+	} else if !ok {
+		return ended(keep.AttemptUnfit)
+	}
 	if lost, err := p.Store.LostNZB(ctx, key, member.Name, u.Set()); err != nil {
 		return fail(err)
 	} else if lost {
@@ -304,6 +319,9 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	}
 	if !b.Unproven {
 		d.routes[0].SeenAt = at
+	}
+	if p.up != nil {
+		d.release, d.binding.Better = r, p.up.why
 	}
 	return d, drop, nzbEnd{}
 }

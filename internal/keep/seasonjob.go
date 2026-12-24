@@ -65,14 +65,18 @@ func (j Job) carries() bool {
 // title too does not stand in for any of that. Of such a title wanted says
 // nothing about the show, so while a narrowing of the show is not finished,
 // whose pass takes the reason away, there is no permission. A repair asks what
-// its turn asked (startable).
+// its turn asked (startable), an upgrade whether the title may have one
+// (upgradable).
 func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 	if j.Kind == JobPutBack {
 		not, err := s.startable(ctx, []int64{j.KeepID})
 		return err == nil && not[j.KeepID] == "", err
 	}
-	if ok, err := s.wanted(ctx, j.KeepID); err != nil || !ok || j.Kind != JobSeason {
+	if ok, err := s.wanted(ctx, j.KeepID); err != nil || !ok || j.Kind != JobSeason && j.Kind != JobUpgrade {
 		return ok, err
+	}
+	if j.Kind == JobUpgrade {
+		return allowed(s.upgradable(ctx, j))
 	}
 	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
 		return false, err
@@ -117,7 +121,7 @@ func (s *Store) filledBy(ctx context.Context, sh showRow, keeps []int64) ([]int6
 // an add gets its files selected also when its keep has ended, or its item would
 // stay half done on the account.
 func (s *Store) permittedAdd(ctx context.Context, d Dispatch, kind JobKind) (bool, error) {
-	j := Job{KeepID: d.KeepID, Kind: kind}
+	j := Job{ID: d.JobID, KeepID: d.KeepID, TitleKey: d.TitleKey, Kind: kind}
 	if err := s.each(ctx, `SELECT kind,status FROM keep_jobs WHERE id=?`, func(rows *sql.Rows) error { return rows.Scan(&j.Kind, &j.Status) }, d.JobID); err != nil {
 		return false, err
 	}

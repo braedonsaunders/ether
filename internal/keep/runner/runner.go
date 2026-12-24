@@ -1043,7 +1043,7 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 	return w.store.Advance(ctx, j, w.node, w.epoch, func(tx *keep.Store, current keep.Job, now time.Time, valid bool) (keep.Job, error) {
 		adding := false
 		_, fed := current.Fed()
-		if (current.Kind == keep.JobSeason || current.Kind == keep.JobPutBack) && (a == claim || a == finish) || fed && a == finish {
+		if (current.Kind == keep.JobSeason || current.Kind == keep.JobPutBack || current.Kind == keep.JobUpgrade) && (a == claim || a == finish) || fed && a == finish {
 			open, err := tx.TitleDispatches(ctx, current.KeepID, current.TitleKey)
 			if err != nil {
 				return keep.Job{}, err
@@ -1070,7 +1070,7 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 			return keep.Job{}, keep.ErrStale
 		}
 		if valid && a == finish {
-			if err := tx.RecordStep(ctx, current, next, r.Search, now); err != nil {
+			if err := tx.RecordStep(ctx, current, next, SearchSaid(next, r), now); err != nil {
 				return keep.Job{}, err
 			}
 		}

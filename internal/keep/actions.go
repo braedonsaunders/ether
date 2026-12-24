@@ -73,6 +73,7 @@ func ShownName(name string) (string, bool) {
 // also while that is queued or running), and never edits a job row except
 // through SupersedeJob. Only a Retry of a job stopped at the file
 // selection of its own open add goes on with that job (retryStop). Search needs no job to replace.
+// Of a title that has its copy it looks for a better one, or says why not (startUpgrade).
 func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Action) (string, error) {
 	if !p.allows("sources.manage") {
 		return "", ErrForbidden
@@ -81,7 +82,9 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 		return "", errors.New("keep: unknown action")
 	}
 	var now Story
+	var ask upgradeAsk
 	if a == ActionSearch {
+		ask = s.askUpgrade(ctx, key)
 		at, _, err := s.episodeAt(ctx, key)
 		if err != nil {
 			return "", err
@@ -106,6 +109,9 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			return err
 		}
 		cur, err := activeJob(ctx, tx, k.ID, key)
+		if err == nil && a == ActionRetry && cur.Kind == JobUpgrade {
+			return ErrNotEligible // the title waits for nothing
+		}
 		if err == nil && a == ActionRetry && len(open) == 1 && open[0].JobID == cur.ID && retriesStop(cur) {
 			next, err = st.retryStop(ctx, cur, open[0])
 			return err
@@ -124,6 +130,15 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			// Search never drops a pick, waiting or failed: ClearPick does.
 			if _, picked, perr := st.latestPick(ctx, k.ID, key); perr != nil || picked {
 				return cmp.Or(perr, ErrPicked)
+			}
+			replaces := &cur
+			if err != nil {
+				replaces = nil
+			}
+			job, made, uerr := st.startUpgrade(ctx, k, key, now, replaces, ask)
+			if uerr != nil || made {
+				next = job
+				return uerr
 			}
 		}
 		var current bool // cur is a pick of the current binding (latestPick)

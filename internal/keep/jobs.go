@@ -313,9 +313,9 @@ func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 
 // AddJob returns the active job for this title, creating one if necessary.
 // SupersedeJob is the explicit way to replace active work, StartSeasonJob the
-// one to a season's job.
+// one to a season's job and startUpgrade the one to an upgrade.
 func (s *Store) AddJob(ctx context.Context, j Job) (Job, error) {
-	if j.Kind == JobSeason {
+	if j.Kind == JobSeason || j.Kind == JobUpgrade {
 		return Job{}, fmt.Errorf("%w kind", ErrInvalidJob)
 	}
 	return s.addJob(ctx, j)
@@ -347,6 +347,9 @@ func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 			return fmt.Errorf("keep: invalid job title")
 		}
 		out, err = activeJob(ctx, tx, k.ID, j.TitleKey)
+		if err == nil && out.Kind == JobUpgrade && j.Kind != JobUpgrade {
+			err = s.WithTx(tx).giveWay(ctx, out)
+		}
 		if !errors.Is(err, ErrNotFound) {
 			return err
 		}
@@ -369,6 +372,8 @@ func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 			if behind, err = s.WithTx(tx).applied(ctx, "keep", listStep); err != nil {
 				return err
 			}
+		} else if j.Kind == JobUpgrade { // a person's press, whoever wants the title
+			behind = false
 		}
 		if behind {
 			rank, value = `,rank`, `,1`
@@ -382,6 +387,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 		created = true
 		switch {
 		case j.Kind == JobSeason || j.Kind == JobPutBack: // nobody pressed
+		case j.Kind == JobUpgrade: // the season misses nothing here
+			s.measure(tx, func(m *measures) { m.presses++ })
 		case lists: // nor here, but the episode has a job of its own
 			err = s.WithTx(tx).seasonTaken(ctx, k.ID, j.TitleKey, at)
 		default:
@@ -432,7 +439,11 @@ func (s *Store) supersede(ctx context.Context, old Job, next Job) (Job, error) {
  WHERE id=? AND keep_id=? AND title_key=? AND revision=? AND status IN ('queued','running','waiting')`, ms(at), old.ID, old.KeepID, old.TitleKey, old.Revision)); err != nil {
 			return err
 		}
-		out, err = st.AddJob(ctx, next)
+		if next.Kind == JobUpgrade {
+			out, err = st.addJob(ctx, next)
+		} else {
+			out, err = st.AddJob(ctx, next)
+		}
 		return err
 	})
 	if err == nil {
@@ -476,7 +487,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 	}
 	known := j.Reason == ReasonUnverified || j.Reason == ReasonAwaitingAdd || j.Reason == ReasonAccountUnreadable || j.Reason == ReasonPicked || j.Reason == ReasonInvalidJob
 	slotWait := j.Reason == ReasonWaitingForSlot && j.Outcome == JobWaiting
-	if !slices.Contains([]JobKind{JobAdd, JobRetry, JobPutBack, JobSeason}, j.Kind) || j.active() && !j.carries() || !slices.Contains(jobOutcomes, j.Outcome) || j.Reason != "" && !known && !slotWait && !slices.Contains(needNames[1:], j.Reason) {
+	if !slices.Contains([]JobKind{JobAdd, JobRetry, JobPutBack, JobSeason, JobUpgrade}, j.Kind) || j.active() && !j.carries() || !slices.Contains(jobOutcomes, j.Outcome) || j.Reason != "" && !known && !slotWait && !slices.Contains(needNames[1:], j.Reason) {
 		return fmt.Errorf("%w kind, outcome or reason", ErrInvalidJob)
 	}
 	return nil

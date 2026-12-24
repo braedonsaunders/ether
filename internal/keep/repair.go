@@ -264,8 +264,11 @@ func (j Job) repairFailed() bool {
 	return repairs && j.Status == JobFailed
 }
 
-// yields reports a job nobody pressed for that a person's takes the place of.
-func (j Job) yields() bool { return j.Kind == JobPutBack || j.Kind == JobSeason }
+// yields reports a job that a person's pick takes the place of also while it is at
+// work: one nobody pressed for, or that only looks for something better.
+func (j Job) yields() bool {
+	return j.Kind == JobPutBack || j.Kind == JobSeason || j.Kind == JobUpgrade
+}
 
 // restAfter is until when a repair that ended with last keeps the next one off,
 // and what the losses rest for. A time that an account named counts as it is,
@@ -1117,6 +1120,14 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if record.started.After(now.Add(-repairsWithin)) {
 		free = time.Time{} // it has its place
 	}
+	open := map[int64]bool{}
+	adds, err := s.readIDs(ctx, `SELECT DISTINCT keep_id FROM keep_dispatches WHERE keep_id`+in, args...)
+	if err != nil {
+		return false, err
+	}
+	for _, id := range adds {
+		open[id] = true
+	}
 	working, puttingBack := map[int64]bool{}, false
 	for part := range slices.Chunk(jobs, 256) {
 		active, err := s.jobs(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id IN (`+marks(len(part))+`)`, anys(part)...)
@@ -1124,6 +1135,13 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 			return false, err
 		}
 		for _, j := range active {
+			if t := titles[j.KeepID]; j.Kind == JobUpgrade && t != nil && t.bar != lossBack && t.bar != lossReplaced && !open[j.KeepID] {
+				// It comes before a better copy. What an open add brings is seen through.
+				if err := s.giveWay(ctx, j); err != nil && !errors.Is(err, ErrNotFound) {
+					return false, err
+				}
+				continue
+			}
 			working[j.KeepID] = true
 			_, repairs := j.Repairs()
 			puttingBack = puttingBack || repairs && titles[j.KeepID] != nil
@@ -1134,14 +1152,6 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	var adding bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_dispatches WHERE content_key=? AND account_fp=?)`, h.ContentKey, lost.Account).Scan(&adding); err != nil {
 		return false, err
-	}
-	open := map[int64]bool{}
-	adds, err := s.readIDs(ctx, `SELECT DISTINCT keep_id FROM keep_dispatches WHERE keep_id`+in, args...)
-	if err != nil {
-		return false, err
-	}
-	for _, id := range adds {
-		open[id] = true
 	}
 	takes, others, err := s.takers(ctx, accounts, titles, full)
 	if err != nil {

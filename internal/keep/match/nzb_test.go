@@ -1,6 +1,7 @@
 package match
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -26,6 +27,7 @@ type upload struct {
 	layout  string // outcome of reading the layout
 	verdict core.CopyVerdict
 	why     error
+	size    int64 // of its files; default 1 GiB
 }
 
 // fetchError is an error of the fixture's indexer client.
@@ -113,7 +115,7 @@ func usenet(t *testing.T, s *Sources, uploads map[string]upload) *news {
 				files = member
 			}
 			for name := range strings.FieldsSeq(files) {
-				l.Members = append(l.Members, vault.Member{Name: name, Size: 1 << 30})
+				l.Members = append(l.Members, vault.Member{Name: name, Size: cmp.Or(up.size, 1<<30)})
 			}
 			return &l, "", nil
 		},
@@ -178,7 +180,7 @@ func turn(t *testing.T, s Sources, j keep.Job) (keep.Job, runner.Result) {
 	return must(s.Store.Advance(ctx, j, j.OwnerNode, 0, func(tx *keep.Store, j keep.Job, now time.Time, _ bool) (keep.Job, error) {
 		next, err := runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, now)
 		if err == nil {
-			err = tx.RecordStep(ctx, j, next, r.Search, now)
+			err = tx.RecordStep(ctx, j, next, runner.SearchSaid(next, r), now)
 		}
 		if err == nil && r.Publish != nil {
 			err = r.Publish(ctx, tx, j)

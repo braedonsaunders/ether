@@ -112,6 +112,8 @@ func (p *pass) recallLost(ctx context.Context, hash string) error {
 // it was chosen by.
 func (p *pass) boundAs(d *decision, rel core.Release, picked bool) {
 	switch {
+	case p.up != nil:
+		d.release, d.binding.Better = rel, p.up.why
 	case p.repairs:
 		d.binding.BoundBy = p.repair.By
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)

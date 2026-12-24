@@ -102,7 +102,7 @@ func (p *pass) waitForRoom(j keep.Job, r runner.Result, w *walk, rel *core.Relea
 		r.Anew = j.CountsAnew()
 	}
 	r.Err = &core.SourceCooldownError{Until: until, Cause: why}
-	if j.Kind == keep.JobSeason || p.repairs {
+	if j.Kind == keep.JobSeason || p.repairs || p.up != nil {
 		r.NoRoom = until
 	}
 	return r

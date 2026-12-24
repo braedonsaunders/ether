@@ -128,6 +128,11 @@ type Binding struct {
 	FileSize        int64
 	BoundBy         BoundBy
 	BoundAt         time.Time
+	// Better comes with the choice of an upgrade: why the copy is better than the one
+	// it replaces. Without it the two were not compared, and the title is only bound
+	// if it has lost its own meanwhile.
+	Better   core.KeepWhy
+	upgrades bool // set by the store from the job
 	// Story comes with a choice: what its file was chosen for. It has to be
 	// what the title is kept for. Reads leave it out (TitleRow.Story).
 	Story Story
@@ -181,6 +186,7 @@ const (
 	JobRetry   JobKind = "retry"
 	JobPutBack JobKind = "put-back" // for a lost copy: its torrent (Job.Repairs), or else another release
 	JobSeason  JobKind = "season"   // one release for a season of a kept show (seasonjob.go)
+	JobUpgrade JobKind = "upgrade"  // a better copy in place of the title's own (upgrade.go)
 )
 
 // JobStatus is where a job is in its run.

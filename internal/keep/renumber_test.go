@@ -889,6 +889,9 @@ func TestWorkGoesAlong(t *testing.T) {
 func (w *tellWorld) service() (s Service, compared *[]core.RatingKey) {
 	compared = new([]core.RatingKey)
 	return Service{Store: w.s, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "4K", nil },
+		Target: func(*core.Title, string, string) (core.KeepTarget, error) {
+			return core.KeepTarget{State: core.KeepTargetReached}, nil
+		},
 		Compare: func(key core.RatingKey) { *compared = append(*compared, key) },
 		StoredTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 			for _, show := range w.shows {

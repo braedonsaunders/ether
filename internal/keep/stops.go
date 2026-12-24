@@ -110,7 +110,7 @@ func (d Dispatch) Stopped(reason string, until time.Time, cachedOnly bool, at ti
 // file selection stopped with no time of its own; zero when an account
 // refused (StopOnAccount), or the title has no stop or no open add.
 func StopEndsBy(j Job, sent time.Time) time.Time {
-	if j.SelectionStop == "" || stopRules[j.SelectionStop] == StopOnAccount || !stamped(ms(sent)) {
+	if j.SelectionStop == "" || stopRules[j.SelectionStop] == StopOnAccount && j.Kind != JobUpgrade || !stamped(ms(sent)) {
 		return time.Time{}
 	}
 	return sent.Add(StopLimit)
@@ -150,12 +150,16 @@ func (d Dispatch) unlisted(at time.Time) string {
 //     UnconfirmedMisses; one the provider or its own files refused may not.
 //   - An add with no selection left has failed.
 //   - A file the provider blocks waits until the block ends.
+//   - Of an upgrade, whose title has a copy and tells nobody of a wait, neither
+//     lasts longer than StopLimit after the send.
 //   - Any other wait ends StopLimit after the send: at once when no reading
 //     disproves its reason or the selection cannot be sent (can), else
 //     StopRepeat after the selection was handed back for its last turn.
 func (d Dispatch) unselected(j Job, in Settlement, can bool, at time.Time) string {
 	rule := stopRules[j.SelectionStop]
 	switch {
+	case j.Kind == JobUpgrade && j.held(at) && d.waited(at):
+		return attemptFailed
 	case rule == StopOnAccount:
 		return ""
 	case in.CachedOnly && rule != StopRepeats:

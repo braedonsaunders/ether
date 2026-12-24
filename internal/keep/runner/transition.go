@@ -30,6 +30,7 @@ const (
 	Exhausted
 	Refused    // a remembered refusal, without a send
 	Renumbered // the title's key is another episode's now, or nobody's
+	verdicts   // how many there are
 )
 
 // Permanent marks a step error that only a change or an owner action can
@@ -124,8 +125,8 @@ type event struct {
 	current bool
 	result  Result
 	jitter  float64 // [0,1)
-	// Of a season's job, and of one that tries what the feeds brought: it has an
-	// add open once this is stored. Of a season's: the reason that the one a
+	// Of a season's job, an upgrade and one that tries what the feeds brought: it has
+	// an add open once this is stored. Of a season's: the reason that the one a
 	// settlement closed ended for (keep.Settled.EndedBy).
 	adding  bool
 	endedBy string
@@ -168,6 +169,10 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 			if j.Kind == keep.JobSeason && !e.adding && !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)) {
 				// Its time is over: nothing is sent now that was not before.
 				j.EndSeason(keep.EndOf(keep.Attempt{}, "", e.now))
+				break
+			}
+			if j.Kind == keep.JobUpgrade && !e.adding && !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)) {
+				j.EndUpgrade()
 				break
 			}
 			j.Status, j.OwnerNode, j.Found = keep.JobRunning, e.node, false
@@ -274,7 +279,10 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		r.Verdict, r.Err, r.SelectionStop = Exhausted, nil, "" // its adds are spent, as any job's
 	}
-	picked, season := j.Reason == keep.ReasonPicked, j.Kind == keep.JobSeason
+	picked, season, upgrade := j.Reason == keep.ReasonPicked, j.Kind == keep.JobSeason, j.Kind == keep.JobUpgrade
+	if upgrade {
+		r.WaitProviderID, r.WaitAccountFP = "", "" // the title waits for nothing
+	}
 	_, repairs := j.Repairs()
 	if picked || season || repairs {
 		// A retry may move an exact pick's probe cursor, never its identity;
@@ -392,7 +400,7 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.WaitUntil = e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		}
 	}
-	if !picked && j.Status == keep.JobParked && j.Outcome == keep.JobWaiting && j.Reason == "" && r.WaitAccountFP == "" && keep.NZBsTried(j.Attempts) >= keep.NZBFlag {
+	if !picked && !upgrade && j.Status == keep.JobParked && j.Outcome == keep.JobWaiting && j.Reason == "" && r.WaitAccountFP == "" && keep.NZBsTried(j.Attempts) >= keep.NZBFlag {
 		// The title asks for its owner, and the job goes on as it would.
 		j.Outcome = keep.JobExhausted
 	}
@@ -421,6 +429,10 @@ func resolve(j keep.Job, e event) keep.Job {
 			return j
 		}
 	}
+	if upgrade && upgradeEnds(j, e) {
+		j.EndUpgrade()
+		return j
+	}
 	j.StopSelection(r.SelectionStop, r.StopUntil)
 	if r.Anew && j.Status == keep.JobParked {
 		j.CountAnew()
@@ -429,7 +441,7 @@ func resolve(j keep.Job, e event) keep.Job {
 	if picked && (j.Status == keep.JobParked || j.Status == keep.JobFailed) {
 		j.Reason = keep.ReasonPicked
 	}
-	if last := j.CreatedAt.Add(keep.SeasonJobWait); season && !e.adding && j.Status == keep.JobParked && (j.WaitUntil.After(last) || j.RetryAt.After(last)) {
+	if last := j.CreatedAt.Add(keep.SeasonJobWait); (season || upgrade) && !e.adding && j.Status == keep.JobParked && (j.WaitUntil.After(last) || j.RetryAt.After(last)) {
 		// It is claimed once more then, whatever it waits for, and ends.
 		j.Park, j.WaitUntil = "", last
 		if j.RetryAt.After(last) {
@@ -481,6 +493,51 @@ func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over 
 	}
 	what, until = keep.EndOf(last, e.endedBy, e.now)
 	return what, until, true
+}
+
+// upgradeEnds is the one rule for when an upgrade is over without a copy. It goes on
+// while an add of it is open, and else for a day (keep.SeasonJobWait) while there is
+// something left to try or to follow: a release was refused, one is on its way for
+// another title, a source or an account did not answer. Anything else is an answer.
+// It never waits for room; with every account full it goes on only to NZBs.
+func upgradeEnds(j keep.Job, e event) bool {
+	r := e.result
+	switch {
+	case r.Verdict == Matched, e.adding:
+		return false
+	case IsPermanent(r.Err), !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)):
+		return true
+	case !r.NoRoom.IsZero() && (e.action == finish || !r.Goes):
+		return true
+	}
+	switch r.Verdict {
+	case Retry, Refused, Downloading, AccountUnreadable:
+		return false
+	}
+	return true
+}
+
+// SearchSaid is the search of a step with result r for the history, nil without one. next
+// is the job after it: of an upgrade that is over and had found something better, it has why
+// that came to nothing.
+func SearchSaid(next keep.Job, r Result) *keep.HistorySearch {
+	if r.Search == nil || next.Kind != keep.JobUpgrade || next.Status != keep.JobFailed {
+		return r.Search
+	}
+	said := *r.Search
+	switch {
+	case r.SelectionStop != "":
+		said.Ended = string(keep.JobSelectionStopped)
+	case r.Verdict == AddsOff:
+		said.Ended = string(keep.JobAddsOff)
+	case r.Verdict == AwaitingAdd:
+		said.Ended = keep.ReasonAwaitingAdd
+	case r.Verdict == AccountUnreadable || r.Unread:
+		said.Ended = keep.ReasonAccountUnreadable
+	default:
+		said.Ended = string(keep.JobExhausted)
+	}
+	return &said
 }
 
 // pickSpent reports whether the exact release of job j has a spent attempt

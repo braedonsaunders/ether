@@ -159,8 +159,8 @@ type look struct {
 	search searcher
 	found  []keep.Pick // by the search a person asked for (keep.Job.Answer)
 	// fed: the job tries what the feeds brought alone (keep.Job.Fed), and asks no
-	// indexer as long as it does.
-	fed bool
+	// indexer as long as it does. told: an upgrade goes on with what its search found.
+	fed, told bool
 }
 
 // look decides that. A pick and a season's job have their own release, and a
@@ -174,10 +174,16 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 		l.search = p.again(fed)
 	}
 	if p.Home == nil || t.Type != core.TypeMovie {
+		if p.up != nil {
+			l = p.lookBetter(j, l)
+		}
 		return l, nil
 	}
 	rules, err := p.Home(ctx, t)
 	l.film = SearchFrom(t, rules, now)
+	if p.up != nil {
+		return p.lookBetter(j, l), err
+	}
 	if l.fed {
 		search := l.search
 		l.search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
@@ -217,7 +223,8 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 const askedNZBs = 10
 
 // asked is the search a person asked for. What it finds is written down before
-// anything is done with it.
+// anything is done with it. An upgrade writes down what is better than its copy, and
+// goes on with that at once: nobody waits for the sources that did not answer.
 func (p *pass) asked(j keep.Job) searcher {
 	return func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
 		var out core.KeepReview
@@ -227,8 +234,18 @@ func (p *pass) asked(j keep.Job) searcher {
 		} else {
 			out.Eligible, err = p.Search(ctx, t, profile)
 		}
-		if v := out.Verdict(err); v != core.KeepReviewComplete && v != core.KeepReviewPartial {
+		v := out.Verdict(err)
+		if p.up != nil {
+			var berr error
+			if out.Eligible, berr = p.betterOnes(t, out.Eligible); berr != nil {
+				return nil, berr
+			}
+		}
+		if v != core.KeepReviewComplete && v != core.KeepReviewPartial {
 			return out.Eligible, err
+		}
+		if p.up != nil {
+			err = nil // of the sources that did not answer
 		}
 		var found []keep.Pick
 		torrents, nzbs := 0, 0

@@ -55,7 +55,7 @@ func (a *App) initKeep(installID string) {
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 			InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
-			RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Bars: a.resolver.KeepBars,
+			RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Bars: a.resolver.KeepBars, Better: a.betterForKeep,
 		}
 	}
 	addsOn := func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
@@ -178,6 +178,22 @@ func (a *App) keptLossesKnown(ctx context.Context) (bool, error) {
 // keptNZBsKnown is that for kept NZBs.
 func (a *App) keptNZBsKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.NZBCheckStep)
+}
+
+// keptUpgradesKnown is that for upgrades.
+func (a *App) keptUpgradesKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.UpgradeStep)
+}
+
+var errKeepOff = errors.New("keep is off")
+
+// betterForKeep compares a release with the copy a title is kept with. While Keep is
+// off there is no answer, so nothing is replaced and no add ends for it.
+func (a *App) betterForKeep(t *core.Title, profile string, held, candidate core.KeepCopy) (core.KeepComparison, error) {
+	if !a.keepOn() {
+		return core.KeepComparison{}, errKeepOff
+	}
+	return a.resolver.CompareForKeep(t, profile, held, candidate)
 }
 
 func (a *App) keepKnown(ctx context.Context, step int) (bool, error) {
@@ -472,6 +488,7 @@ func (a *App) keptService() *keep.Service {
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany
 	}
+	s.UpgradesKnown = a.keptUpgradesKnown
 	if a.debrid != nil {
 		s.Configured = a.keepConfigured
 		store := a.keepRunner.Store

@@ -98,7 +98,11 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 			}
 			return "HD", nil
 		},
-		Configured: func() map[string]string { return map[string]string{"deb-1": "cred-k1", "deb-2": "cred-k2"} },
+		Configured:  func() map[string]string { return map[string]string{"deb-1": "cred-k1", "deb-2": "cred-k2"} },
+		StoredTitle: func(_ context.Context, k core.RatingKey) (*core.Title, error) { return &core.Title{Key: k}, nil },
+		Target: func(*core.Title, string, string) (core.KeepTarget, error) {
+			return core.KeepTarget{State: core.KeepTargetReached}, nil
+		},
 		Titles: func(_ context.Context, keys []core.RatingKey) ([]core.Title, error) {
 			var out []core.Title
 			for _, k := range keys {
@@ -740,6 +744,7 @@ func TestKeptUpgradeTarget(t *testing.T) {
 		keeps := f.call(f.read, "GET", path, 200)["keeps"].([]any)
 		return keeps[0].(map[string]any)["titles"].([]any)[0].(map[string]any)["upgrade"]
 	}
+	f.svc.Target = nil
 	if got := upgrade("/" + f.film.String()); got != nil {
 		t.Fatalf("without a judge %v", got)
 	}

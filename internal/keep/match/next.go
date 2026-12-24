@@ -96,6 +96,10 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 				continue
 			}
 		}
+		if p.up != nil && !j.MayTry(rel.ID, hash) {
+			c.state = spent
+			continue
+		}
 		held := keep.HeldUntil(j.Attempts, rel.ID, hash, now)
 		learned, known := w.learned[i]
 		behind := usenet && keep.Unproven(j.Attempts, rel.ID) && j.Reason != keep.ReasonPicked
@@ -109,7 +113,7 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 		case keep.Spent(j.Attempts, rel.ID, hash):
 			c.state = spent
 		case !usenet && (w.off != nil || w.unread):
-		case !usenet && j.Adds >= keep.MaxAdds:
+		case !usenet && j.AddsSpent():
 			if j.CountsAnew() {
 				c.until = w.rooms.soon // zero: never
 			}
