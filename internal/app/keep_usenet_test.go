@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/stream"
 	"github.com/braedonsaunders/ether/internal/usenet/nntptest"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -332,6 +333,52 @@ func TestResumedCopyOpensItsFile(t *testing.T) {
 		src.Close()
 		if err != nil || !bytes.Equal(got, files[want]) {
 			t.Errorf("%q: %d bytes, %v", named, len(got), err)
+		}
+	}
+}
+
+// usenetApp is a server with these providers and nothing else.
+func usenetApp(t *testing.T, providers ...config.UsenetProvider) *App {
+	t.Helper()
+	a, err := New(t.Context(), Options{DataDir: t.TempDir(), plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.Keep.Enabled, c.Usenet.Providers = true, providers
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.applyConfig(*a.cfg.Get())
+	return a
+}
+
+// The posts that tell a provider's trouble are asked for at every provider, as the
+// file itself is: one that lacks them does not speak for another on its backbone.
+func TestControlAsksEveryProvider(t *testing.T) {
+	without, with := nntptest.Start(t, nntptest.Options{}), nntptest.Start(t, nntptest.Options{})
+	posting, err := with.Post(map[string][]byte{"Film.mkv": append([]byte{0x1a, 0x45, 0xdf, 0xa3}, make([]byte, 12_000)...)}, 5000, nntptest.PostOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, two := without.Provider("p", 4), with.Provider("q", 4)
+	one.Backbone, two.Backbone = "same", "same"
+	a := usenetApp(t, one, two)
+	key, err := a.vault.Put(t.Context(), vault.PutRequest{NZB: posting.NZB, Release: core.Release{ID: "film", IndexerID: "news", Name: "Film.2001.1080p"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := a.vault.Get(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Layout = &vault.Layout{Container: "raw", Members: []vault.Member{{Name: "Film.mkv", Size: 12_004, Stored: true, Extents: []vault.Extent{{Size: 12_004}}}}}
+	for _, ask := range []match.NZBAsk{{Few: true}, {Whole: true}} {
+		ask.Member, ask.Yield = rec.Layout.Members[0], a.somebodyPlays
+		if got, err := a.keepLook(t.Context(), rec, ask); err != nil || got.Verdict != core.CopyOK {
+			t.Errorf("few %v: %+v, %v", ask.Few, got, err)
 		}
 	}
 }
