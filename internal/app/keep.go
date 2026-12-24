@@ -78,7 +78,8 @@ func (a *App) initKeep(installID string) {
 		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
-			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown, Feeds: a.keptFeeds}
+			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown, Feeds: a.keptFeeds,
+				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown}
 		}, Updates: a.showUpdates},
 	}
 }
@@ -185,13 +186,11 @@ func (a *App) keptUpgradesKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.UpgradeStep)
 }
 
-var errKeepOff = errors.New("keep is off")
-
 // betterForKeep compares a release with the copy a title is kept with. While Keep is
 // off there is no answer, so nothing is replaced and no add ends for it.
 func (a *App) betterForKeep(t *core.Title, profile string, held, candidate core.KeepCopy) (core.KeepComparison, error) {
 	if !a.keepOn() {
-		return core.KeepComparison{}, errKeepOff
+		return core.KeepComparison{}, keep.ErrOff
 	}
 	return a.resolver.CompareForKeep(t, profile, held, candidate)
 }

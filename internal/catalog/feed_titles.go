@@ -13,10 +13,11 @@ import (
 // an anime show its episode order. It takes four queries for each 200 keys and one
 // for each such show, asks no metadata provider and leaves out what is for adults.
 func (c *Catalog) FeedTitles(ctx context.Context, keys []core.RatingKey) (out []core.Title, err error) {
+	db := store.WorkDB(ctx, c.db)
 	for part := range store.Chunks(keys, 200) {
 		at := map[core.RatingKey]*core.Title{}
 		where, args := c.keyMembership("key", false, part)
-		rows, err := c.db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb,tvdb,title,original_title,english_title,year,language FROM catalog_titles WHERE adult=0 AND `+where, args...)
+		rows, err := db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb,tvdb,title,original_title,english_title,year,language FROM catalog_titles WHERE adult=0 AND `+where, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -40,7 +41,7 @@ func (c *Catalog) FeedTitles(ctx context.Context, keys []core.RatingKey) (out []
 			{`SELECT key,genre FROM catalog_genres WHERE `, func(t *core.Title) *[]string { return &t.Genres }},
 			{`SELECT key,keyword FROM catalog_keywords WHERE `, func(t *core.Title) *[]string { return &t.Keywords }},
 		} {
-			rows, err := c.db.QueryContext(ctx, fact.query+where+` ORDER BY 1,2`, args...)
+			rows, err := db.QueryContext(ctx, fact.query+where+` ORDER BY 1,2`, args...)
 			if err != nil {
 				return nil, err
 			}

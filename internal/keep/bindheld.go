@@ -26,10 +26,17 @@ type Vacancy struct {
 
 // vacantSQL is the one rule for that, on keep_bindings b: it misses a copy, no job is at work on it and none of its adds is open, no pick waits or has
 // failed, and it was not renumbered.
-const vacantSQL = missesSQL + ` AND CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END=0
- AND NOT EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=b.keep_id AND j.title_key=b.title_key AND (j.status IN ('queued','running','waiting')
-  OR j.status='failed' AND j.reason='` + ReasonPicked + `' AND j.binding_revision=b.revision AND j.id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=b.keep_id AND title_key=b.title_key)))
- AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=b.keep_id)`
+const vacantSQL = missesSQL + steadySQL + ` AND NOT ` + openWorkSQL
+
+// steadySQL and openWorkSQL are what of it counts for a title with a copy as well: the
+// first is up to a person, the other passes by itself.
+const (
+	steadySQL = ` AND CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END=0
+ AND NOT EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=b.keep_id AND j.title_key=b.title_key
+  AND j.status='failed' AND j.reason='` + ReasonPicked + `' AND j.binding_revision=b.revision AND j.id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=b.keep_id AND title_key=b.title_key))`
+	openWorkSQL = `(EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting'))
+ OR EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=b.keep_id))`
+)
 
 // Vacancies are those of the keeps that a copy may be bound to.
 func (s *Store) Vacancies(ctx context.Context, keeps []int64) (map[int64]Vacancy, error) {
@@ -70,6 +77,7 @@ const (
 	FilledAbsent  Filled = "absent"  // every item was read, and none has a file for it
 	FilledUnclear Filled = "unclear" // nobody can tell now: an item, a record or a fact could not be read
 	FilledSkipped Filled = "skipped" // it may not have the torrent, or nothing may be bound to it (now)
+	FilledWaits   Filled = "waits"   // it may be better than the title's copy, which cannot be replaced now (RefusedNow)
 	FilledUseless Filled = "useless" // the torrent is dead, has one episode only, or numbers the show as it was before: for nobody, and for good
 )
 

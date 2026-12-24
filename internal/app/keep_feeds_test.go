@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // pageFeed is an indexer's feed with one page.
@@ -300,5 +301,119 @@ func TestFeedPageGetsAFilm(t *testing.T) {
 	}
 	if !slices.Equal(got, want) || len(index.searches) != 1 {
 		t.Errorf("sent %q, want %q, after %d searches", got, want, len(index.searches))
+	}
+}
+
+// A film and an episode that have their copies get the better release of a feed's page,
+// through the real availability, catalogue, resolver, runner and matcher: one add each,
+// one after the other, and no search. The film that has as good a copy gets none.
+func TestFeedPageBettersACopy(t *testing.T) {
+	index := &packIndex{}
+	a, episodes := heldShow(t, 1, index)
+	ctx, stop := context.WithTimeout(t.Context(), time.Minute)
+	defer stop()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().AddDate(-2, 0, 0)
+	film := func(id int64, title string) core.RatingKey {
+		key := core.MovieKey(id)
+		_, err := a.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,tmdb_id,title,sort_title,year,released_ts,runtime_sec,browsable,detail) VALUES(?,'movie',?,?,?,2011,?,6600,1,1)`, int64(key), id, title, title, past.Unix())
+		must(err)
+		return key
+	}
+	var err error
+	a.cfg, err = config.Open(t.TempDir())
+	must(err)
+	must(a.cfg.Update(func(c *config.Config) error { c.Availability.Monitor, c.Keep.Enabled = true, true; return nil }))
+	a.log, a.cluster = quietLog(), cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
+	feed := &pageFeed{}
+	for i, name := range []string{"Glass.Harbour.2011.480p.WEB-DL.H264-GRP", "Glass.Harbour.2011.1080p.WEB-DL.H264-GRP", "Paper.Meadow.2011.1080p.WEB-DL.H264-GRP", "Boundary.Bay.S01E01.1080p.WEB-DL.H264-GRP"} {
+		feed.page = append(feed.page, core.Release{ID: fmt.Sprint("row", i), IndexerID: "idx", Indexer: "Fake", Name: name, InfoHash: fmt.Sprintf("%040x", i+1), Protocol: core.ProtocolTorrent, Size: 6 << 30, PubDate: time.Now()})
+	}
+	a.availability, err = availability.New(availability.Deps{DB: a.db, Config: func() config.Config { c := a.cfg.Read(); c.Availability.Verify = false; return c }, Feeds: feed, Catalog: a.catalog, Validator: a.resolver, Logger: quietLog(),
+		FeedsBrought: a.feedsBrought})
+	must(err)
+	t.Cleanup(a.availability.Close)
+
+	s := keep.NewStore(a.db, nil)
+	s.IndexList(func() keep.ListAccounts { return keep.ListAccounts{Configured: map[string]string{"one": "cred"}} })
+	must(s.RememberAccount(ctx, "one", "cred", "account", func() bool { return true }))
+	var kept []int64
+	for i, copied := range []struct {
+		key  core.RatingKey
+		name string
+	}{
+		{film(77, "Glass Harbour"), "Glass.Harbour.2011.720p.WEB-DL.H264-GRP"},
+		{film(78, "Paper Meadow"), "Paper.Meadow.2011.1080p.WEB-DL.H264-GRP"},
+		{episodes[0], "Boundary.Bay.S01E01.720p.WEB-DL.H264-GRP"},
+	} {
+		title, err := a.catalog.CachedTitle(ctx, copied.key)
+		must(err)
+		k, err := s.Add(ctx, keep.Keep{TitleKey: copied.key, Profile: "1080p"}, keep.Reason{Reason: "owner"})
+		must(err)
+		kept = append(kept, k.ID)
+		hash, file := fmt.Sprintf("%040x", 100+i), copied.name+".mkv"
+		vk, err := a.vault.Put(ctx, vault.TorrentRecord(core.Release{ID: hash, IndexerID: "idx", Name: copied.name, InfoHash: hash, Protocol: core.ProtocolTorrent, Size: 5 << 30}, []vault.TorrentFile{{Path: file, Size: 5 << 30}}, nil))
+		must(err)
+		h, err := s.PutHold(ctx, keep.Hold{ReleaseID: "old", Protocol: core.ProtocolTorrent, ContentKey: hash, VaultKey: string(vk), Name: copied.name, Size: 5 << 30})
+		must(err)
+		must(s.PutRoute(ctx, keep.Route{HoldID: h.ID, ProviderID: "one", AccountFP: "account", ItemID: fmt.Sprint("old", i), Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: keep.Selection{All: true}, SeenAt: time.Now()}))
+		b := keep.Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: copied.key, Revision: 1, HoldID: h.ID, ReleaseID: "old", BoundBy: keep.BoundByMatch, FilePath: file, FileSize: 5 << 30, Story: keep.StoryOf(title)}
+		if !b.Verify(ctx, a.vault, vk) {
+			t.Fatal("a copy without its record")
+		}
+		must(s.Bind(ctx, b))
+	}
+	var sent []string
+	inventories := func(context.Context) []debrid.KeepInventory {
+		return []debrid.KeepInventory{{ProviderID: "one", Kind: "realdebrid", Fingerprint: "account", CredentialFP: "cred", Files: func(_ context.Context, _, item string) ([]debrid.KeepFile, error) {
+			return []debrid.KeepFile{{Path: item + ".mkv", Size: 6 << 30, Selected: true}}, nil
+		}}}
+	}
+	yes := func(context.Context) (bool, error) { return true, nil }
+	a.keepRunner = runner.Runner{Store: s, Cluster: a.cluster, Enabled: a.keepOn, AddsOn: func() bool { return true },
+		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
+			return &keep.Seasons{Store: leader, AddsOn: func() bool { return true }, Takers: func() []string { return []string{"cred"} }, Feeds: a.keptFeeds, Better: a.betterForKeep, UpgradesKnown: yes}
+		}},
+		NewPass: func(leader *keep.Store) runner.Step {
+			return match.Sources{Title: a.catalog.CachedTitle, Search: a.resolver.SearchForKeep, Offered: a.resolver.OfferedForKeep, Better: a.betterForKeep, Home: a.homeRules, Vault: a.vault, InstallID: "local",
+				Inventories: inventories,
+				Claim: func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
+					return debrid.KeepClaim{}, false, nil
+				},
+				RemovalStarted: func(context.Context, string, string, string) (bool, error) { return false, nil },
+				Add: func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+					if err := q.Authorize(ctx, debrid.KeepDispatch{ProviderID: id, CredentialFP: "cred", InfoHash: q.Release.InfoHash, Purpose: q.Purpose, ClaimID: "claim", CachedOnly: !q.Download}); err != nil {
+						return debrid.KeepReceipt{}, err
+					}
+					sent = append(sent, q.Release.Name)
+					return debrid.KeepReceipt{Outcome: debrid.KeepReady, Sent: true, ItemID: q.Release.Name, ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+				},
+			}.LeaderPass(leader)
+		}}
+	ended := make(chan struct{})
+	go func() { defer close(ended); a.keepRunner.Run(ctx) }()
+	defer func() { stop(); <-ended }()
+	must(a.availability.Cycle(ctx))
+	have := func() (names []string) {
+		for _, k := range kept {
+			bs, err := s.Bindings(t.Context(), k)
+			must(err)
+			names = append(names, bs[0].FilePath)
+		}
+		return names
+	}
+	want := []string{"Glass.Harbour.2011.1080p.WEB-DL.H264-GRP.mkv", "Paper.Meadow.2011.1080p.WEB-DL.H264-GRP.mkv", "Boundary.Bay.S01E01.1080p.WEB-DL.H264-GRP.mkv"}
+	for ctx.Err() == nil && !slices.Equal(have(), want) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	stop()
+	<-ended
+	if got := have(); !slices.Equal(got, want) || !slices.Equal(sent, []string{feed.page[1].Name, feed.page[3].Name}) || len(index.searches) != 0 {
+		t.Errorf("they have %q, want %q; sent %q, %d searches", got, want, sent, len(index.searches))
 	}
 }

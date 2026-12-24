@@ -579,6 +579,18 @@ on its account. Search answers HTTP 409 and changes nothing with these codes:
 | `account_frozen` | has its copy on an account that is frozen |
 | `older_server` | cannot be upgraded while a server of the cluster runs an older version |
 
+What the feeds bring does the same without anybody's Search, and without a search of the
+indexers: of the rows of a feed those are taken that are better than the copy by their
+name, best first. That is for a title that somebody keeps by itself, and for an episode of
+a show whose policy has `auto` and `feeds`. One such upgrade is at work at a time and at
+most 20 begin in 24 hours. These are upgrades, not adds: each makes at most three adds or
+checks. They come after everything else that Keep has to do, and none begins while a title
+waits for an account to have room. A release that such an upgrade tried in vain is not
+tried again by itself for that title; Search is not bound by that. While an add of one is
+open, Search and a pick for the title answer HTTP 409 with code `busy`, and no other such
+upgrade begins. A row whose name has no season, and any row of an anime, is tried for the
+newest 50 episodes alone.
+
 ### Keep a show
 
 A show is kept by the household, with what any of its people wants of it. Each of

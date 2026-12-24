@@ -57,15 +57,20 @@ type seasonHints struct {
 	again        time.Time                    // after a failure not read before
 	heard        map[core.FeedPlace]time.Time // the rows that would be read again
 
-	shows   map[core.RatingKey]showNames // and films
-	paging  bool                         // in the middle of new rows, with the titles that may wait
-	titles  map[int64]core.RatingKey     // by their keeps
-	filled  map[core.RatingKey]bool      // the shows that take what feeds bring for their seasons
-	names   map[string][]core.RatingKey  // the shows that have a key
-	namesAt time.Time                    // when all names were read
+	rootNames                          // of what misses something
+	paging    bool                     // in the middle of new rows, with the titles that may wait
+	titles    map[int64]core.RatingKey // by their keeps
+	filled    map[core.RatingKey]bool  // the shows that take what feeds bring for their seasons
+
+	// The same for the titles that have their copies, which nothing above waits for
+	// (hintCopies): the names, the keys of the new rows, and when to try again.
+	copies      rootNames
+	fed         map[string]bool
+	copiesAgain time.Time
 
 	// due is when to look at a hinted season, or title that is kept by itself: that
-	// has its own key and the season aTitle (titlefed.go).
+	// has its own key and the season aTitle (titlefed.go). Of a film or show with copies
+	// it is aCopy, which only copyHint sees.
 	due     map[seasonKey]time.Time
 	looked  map[seasonKey]time.Time // when the feeds were asked for one last
 	loading map[seasonKey]time.Time // when something of one was not loaded
@@ -74,6 +79,13 @@ type seasonHints struct {
 	tries   []fedTry
 	sweepAt time.Time // when the titles that wait are gone through next, or on
 	swept   int64     // the keep of the last of them
+}
+
+// rootNames are the names of films and shows.
+type rootNames struct {
+	shows   map[core.RatingKey]showNames
+	names   map[string][]core.RatingKey // those that have a key
+	namesAt time.Time                   // when all names were read
 }
 
 // showNames are the keys that a row of a show can have, as far as its names are
@@ -365,7 +377,7 @@ func (h *seasonHints) hinted(now time.Time, ofLists map[core.RatingKey]bool, lea
 	}
 	for key, when := range h.due {
 		switch {
-		case key.season == aTitle && !titles || leaving && ofLists[key.show]:
+		case key.season == aCopy || key.season == aTitle && !titles || leaving && ofLists[key.show]:
 		case when.After(now):
 			next = earliest(next, when)
 		case due == nil || before(key, *due, when, at):
@@ -380,9 +392,11 @@ func (h *seasonHints) hinted(now time.Time, ofLists map[core.RatingKey]bool, lea
 func (t *Seasons) ofLists(ctx context.Context, season *seasonKey) (map[core.RatingKey]bool, error) {
 	shows, titles, out := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
 	for key := range t.hints.due {
-		if key.season == aTitle {
+		switch key.season {
+		case aCopy:
+		case aTitle:
 			titles[key.show] = true
-		} else {
+		default:
 			shows[key.show] = true
 		}
 	}
@@ -452,6 +466,12 @@ func (t *Seasons) readHints(ctx context.Context, now time.Time) (more bool, err 
 			continue
 		}
 		for _, key := range row.Keys {
+			if t.Better != nil && len(h.fed) < 2*fedMost {
+				if h.fed == nil {
+					h.fed = map[string]bool{}
+				}
+				h.fed[key] = true
+			}
 			for _, show := range h.names[key] {
 				shows[show] = true
 			}
@@ -521,8 +541,9 @@ func rootOf(key core.RatingKey) core.RatingKey {
 const feedShowsSQL = `SELECT title_key,monitor FROM keep_titles k WHERE title_key IN (SELECT show_key FROM keep_seasons) AND scope='show' AND slot=? ORDER BY title_key`
 
 // readNames sees to it that the names are known by which a row can be of a kept
-// show that takes what feeds bring, or of titles that may wait. It reads those of shows that are new to it, or
-// of which not all were known, and of all once a day. It loads nothing.
+// show that takes what feeds bring, or of titles that may wait. It reads those of shows
+// that are new to it, or of which not all were known, and of all once a day. It loads
+// nothing.
 func (t *Seasons) readNames(ctx context.Context, feeds *Feeds, titles map[int64]core.RatingKey, now time.Time) error {
 	h := &t.hints
 	var kept []core.RatingKey
@@ -545,13 +566,18 @@ func (t *Seasons) readNames(ctx context.Context, feeds *Feeds, titles map[int64]
 			kept, known[root] = append(kept, root), true
 		}
 	}
+	return h.rootNames.read(ctx, feeds, kept, now)
+}
+
+// read sees to it that the names of the roots are known, and no others.
+func (h *rootNames) read(ctx context.Context, feeds *Feeds, roots []core.RatingKey, now time.Time) error {
 	shows, all := h.shows, h.shows == nil || now.Sub(h.namesAt) >= namesAnew
 	if all {
 		shows = nil
 	}
-	next := make(map[core.RatingKey]showNames, len(kept))
+	next := make(map[core.RatingKey]showNames, len(roots))
 	var ask []core.RatingKey
-	for _, key := range kept {
+	for _, key := range roots {
 		if have := shows[key]; have.all {
 			next[key] = have
 		} else {

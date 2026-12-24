@@ -34,6 +34,11 @@ type Seasons struct {
 	// Feeds, when set, are the household's feeds now, nil if it has none
 	// (seasonfed.go).
 	Feeds func() *Feeds
+	// Better, when set, compares a release with the copy a title has, by the title's
+	// profile (resolver.CompareForKeep). UpgradesKnown reports whether every live
+	// server knows UpgradeStep (copyfed.go).
+	Better        func(t *core.Title, profile string, held, candidate core.KeepCopy) (core.KeepComparison, error)
+	UpgradesKnown func(context.Context) (bool, error)
 
 	source bool // SourceAdded
 	hints  seasonHints
@@ -46,6 +51,7 @@ type Seasons struct {
 	noSearch time.Time // until then no source can be asked
 	served   map[core.RatingKey]int
 	turns    int
+	upgrades upgradeTurn
 }
 
 const (
@@ -125,7 +131,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		t.source, t.noSearch = false, time.Time{}
 	}
 	more, unheard := t.readHints(ctx, now)
-	unheard = errors.Join(unheard, t.sweep(ctx, now))
+	unheard = errors.Join(unheard, t.hintCopies(ctx, now), t.sweep(ctx, now))
 	if ctx.Err() != nil {
 		return false, 0, ctx.Err()
 	}
@@ -136,6 +142,9 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if season == nil {
 		if again := t.hints.again; again.After(now) {
 			next = earliest(next, again)
+		}
+		if at := t.hints.copiesAgain; at.After(now) {
+			next = earliest(next, at)
 		}
 		if at := t.hints.sweepAt; at.After(now) && t.adds && t.feeds() != nil {
 			next = earliest(next, at)
@@ -153,8 +162,11 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	if may == mayHint {
 		t.hints.due[*season] = now.Add(seasonRetry) // unless it can be looked at
 	}
-	if season.season == aTitle {
+	switch season.season {
+	case aTitle:
 		return true, 0, errors.Join(t.lookAtTitle(ctx, season.show, now), unheard)
+	case aCopy:
+		return true, 0, errors.Join(t.lookAtCopies(ctx, season.show, now), unheard)
 	}
 	did, err = t.look(ctx, *season, may)
 	return did, 0, errors.Join(err, unheard)
@@ -164,8 +176,9 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 // searched, or neither. One with a lead that is over comes first, then those whose
 // time has come, then those in line for a lead, then in turn one that a feed hinted
 // at (mayHint), or a title that is kept by itself (aTitle), and one in line for a
-// search, what people want before what only lists want. Without one next is when to ask
-// again.
+// search, what people want before what only lists want. With nothing else to do it is a
+// film or show whose copies a feed may have something better for (aCopy). Without one
+// next is when to ask again.
 //
 // While titles are to be let go that have left their lists (Departures) the shows and
 // titles that only lists want are passed over, for they can be among them. The turn of
@@ -217,6 +230,8 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 			season, next = nil, earliest(next, until)
 		}
 	}
+	var room time.Time // when an account has some again, zero for now
+	var tries bool     // an add for a title that misses its copy is being tried
 	if t.feeds() != nil && (len(t.hints.due) > 0 || len(t.hints.tries) > 0) {
 		// A hint can only put a season in line for a lead, or have a job try an add.
 		// While there is no room it stays, and is taken once there is, whatever
@@ -225,9 +240,9 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		if err != nil {
 			return nil, "", next, err
 		}
-		until := NoRoom(t.takers(), full)
-		tries, again, err := t.tries(ctx, until.IsZero(), now)
-		if err != nil {
+		room = NoRoom(t.takers(), full)
+		var again time.Time
+		if tries, again, err = t.tries(ctx, room.IsZero(), now); err != nil {
 			return nil, "", next, err
 		}
 		ofLists, err := t.ofLists(ctx, season)
@@ -235,8 +250,8 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 			return nil, "", next, err
 		}
 		hinted, at := t.hints.hinted(now, ofLists, leaving, !tries)
-		if at = earliest(at, again); !until.IsZero() {
-			hinted, at = nil, until
+		if at = earliest(at, again); !room.IsZero() {
+			hinted, at = nil, room
 		}
 		if hinted != nil && (season == nil || ofLists[season.show] && !ofLists[hinted.show] || ofLists[season.show] == ofLists[hinted.show] && !t.hints.turn) {
 			t.hints.turn = true
@@ -245,7 +260,19 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 		next = earliest(next, at)
 	}
 	if season == nil {
-		return nil, "", next, nil
+		// A title with its copy has its turn once none that misses one waits for its own:
+		// an add of one is being tried, or a season is in line though all leads are taken.
+		if leaving || tries {
+			return nil, "", next, nil
+		}
+		season, at, err := t.copyHint(ctx, room, now)
+		if season != nil {
+			var line bool
+			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(`+leadLineSQL+`)`).Scan(&line); err != nil || line {
+				return nil, "", next, err
+			}
+		}
+		return season, mayHint, earliest(next, at), err
 	}
 	t.hints.turn = false
 	return season, SeasonWaitsSearch, next, nil
