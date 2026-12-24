@@ -167,7 +167,8 @@ func TestProgrammeSourceRecovery(t *testing.T) {
 				return &programmeSourceDecoder{broadcastFakeDecoder: &broadcastFakeDecoder{format: f, closed: make(chan struct{}), value: 90}, life: ctx}, nil
 			}}
 			p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: f, runner: runner}
-			prog := Programme{ID: "expired-runtime", ChannelID: c.ID, Start: now.Add(-time.Hour), End: now.Add(time.Hour), Item: c.Items[0]}
+			// Its files have an hour of two and a half: cut off, not over.
+			prog := Programme{ID: "expired-runtime", ChannelID: c.ID, Start: now.Add(-time.Hour), End: now.Add(90 * time.Minute), Item: c.Items[0]}
 			d, release, err := p.programme(prog).open(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -692,6 +693,125 @@ func TestShortEpisodeIsFollowedByTheNextCard(t *testing.T) {
 				}
 				if len(pb.caps) != tc.asked {
 					t.Errorf("%d files opened, want %d", len(pb.caps), tc.asked)
+				}
+			})
+		})
+	}
+}
+
+// ownCopies has the first title in copies of these lengths; every other title is
+// long and ready at once.
+type ownCopies struct {
+	programmeSourcePlayback
+	lengths []time.Duration
+	slow    time.Duration // the time each copy after the first takes to open
+	unknown bool          // no length is ever known
+	opened  int
+}
+
+func (p *ownCopies) PrepareChannel(ctx context.Context, u *core.User, k core.RatingKey, c core.ClientCaps, g string) (*core.PlaySession, error) {
+	n := 0
+	if own := k == core.MovieKey(1); own {
+		for n < len(p.lengths) && slices.Contains(c.BroadcastExclude, fmt.Sprint("copy", n)) {
+			n++
+		}
+		if n > 0 {
+			select {
+			case <-time.After(p.slow):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if n == len(p.lengths) {
+			return nil, core.ErrNotAvailable
+		}
+		p.opened++
+	}
+	ps, err := p.programmeSourcePlayback.PrepareChannel(ctx, u, k, c, g)
+	if err == nil && k == core.MovieKey(1) {
+		ps.Info.Duration, ps.Info.Estimated = p.lengths[n], p.unknown
+		ps.Resolution = &core.Resolution{Release: core.Release{ID: fmt.Sprint("copy", n)}}
+		if p.unknown {
+			ps.Info.Duration = 11 * time.Minute // as the library lists it
+		}
+	}
+	return ps, err
+}
+
+func (p *ownCopies) Session(string) (*core.PlaySession, bool) { return nil, false }
+
+// Another title never takes the place of one that has a whole copy, however much
+// the first is cut off, nor of one that is over: its card stands then.
+func TestOwnCopiesComeBeforeAnotherTitle(t *testing.T) {
+	const m = time.Minute
+	for name, tc := range map[string]struct {
+		lengths []time.Duration // each file, at most 11 minutes
+		into    time.Duration
+		watched time.Duration // a viewer sees the first copy up to here
+		slow    time.Duration
+		opened  int
+		card    bool // instead of the title's own picture
+	}{
+		"the first cut off":                    {lengths: []time.Duration{3 * m, 11 * m}, into: 270 * time.Second, opened: 2},
+		"the second slow":                      {lengths: []time.Duration{3 * m, 11 * m}, into: 270 * time.Second, slow: 9 * time.Second, opened: 2},
+		"two cut off":                          {lengths: []time.Duration{3 * m, 2 * m, 11 * m}, into: 270 * time.Second, opened: 3},
+		"both over":                            {lengths: []time.Duration{6 * m, 6 * m}, into: 7 * m, opened: 2, card: true},
+		"the only one over":                    {lengths: []time.Duration{6 * m}, into: 7 * m, opened: 1, card: true},
+		"unknown lengths, watched, both over":  {lengths: []time.Duration{2 * m, 2 * m}, into: m, watched: 2 * m, slow: 5 * time.Second, opened: 2, card: true},
+		"unknown length, watched, the only":    {lengths: []time.Duration{2 * m}, into: m, watched: 2 * m, opened: 2, card: true},
+		"unknown lengths, watched, the first":  {lengths: []time.Duration{2 * m, 11 * m}, into: m, watched: 2 * m, slow: 5 * time.Second, opened: 2},
+		"unknown length, breaks off, the only": {lengths: []time.Duration{11 * m}, into: m, watched: 2 * m, opened: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := smallBroadcastFormat()
+				pb := &ownCopies{lengths: tc.lengths, slow: tc.slow, unknown: tc.watched > 0, programmeSourcePlayback: programmeSourcePlayback{ready: map[core.RatingKey]string{core.MovieKey(2): "ready-2", core.MovieKey(3): "ready-3"}}}
+				s := testService(t, Options{Playback: pb})
+				c := testChannel()
+				c.Items = nil
+				for i := range 3 {
+					c.Items = append(c.Items, Item{Key: core.MovieKey(int64(i + 1)), Title: fmt.Sprint("Episode ", i+1), DurationMS: (11 * m).Milliseconds()})
+				}
+				if _, err := s.SaveChannel(t.Context(), c); err != nil {
+					t.Fatal(err)
+				}
+				runner := &broadcastFakeRunner{decoder: func(_ context.Context, r transcode.DecoderRequest) (transcode.Decoder, error) {
+					if own := strings.HasSuffix(r.InputURL, "/"+strconv.FormatUint(uint64(core.MovieKey(1)), 10)); own && r.Offset >= tc.lengths[(pb.opened-1)%len(tc.lengths)] {
+						return nil, fmt.Errorf("no picture: %w", io.EOF)
+					}
+					return &programmeSourceDecoder{broadcastFakeDecoder: &broadcastFakeDecoder{format: f, closed: make(chan struct{}), value: 90}, life: t.Context()}, nil
+				}}
+				start := time.Now().Add(-tc.into)
+				p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: f, runner: runner, sourceKbps: 3000}
+				plan := p.programme(Programme{ID: "on", ChannelID: c.ID, Start: start, End: start.Add(11 * m), Item: c.Items[0]})
+				d, release, err := plan.open(t.Context())
+				if tc.watched > 0 {
+					if err != nil {
+						t.Fatal(err)
+					}
+					d.Close()
+					release()
+					time.Sleep(time.Until(start.Add(tc.watched)))
+					input := &broadcastInput{source: d.(*overlayDecoder).source, lastFrameAt: time.Now()}
+					input.decodedFrames = int64((tc.watched - tc.into) / f.FrameTime(1))
+					if (&broadcast{planner: p, format: f, logger: s.o.Logger}).finishedProgramme(plan, input, time.Now()) {
+						t.Fatal("over after one file of unknown length")
+					}
+					time.Sleep(time.Until(plan.failed(io.EOF)))
+					d, release, err = plan.open(t.Context())
+				}
+				if err == nil {
+					defer d.Close()
+					defer release()
+					if on := d.(*overlayDecoder).policy.programme.Item.Key; tc.card || on != core.MovieKey(1) {
+						t.Errorf("title %d is on", on.TMDB())
+					}
+				}
+				if _, card := p.tailPlan(plan.id); card != tc.card {
+					t.Errorf("card %t: %v", card, err)
+				}
+				if pb.opened != tc.opened {
+					t.Errorf("%d files opened, want %d", pb.opened, tc.opened)
 				}
 			})
 		})

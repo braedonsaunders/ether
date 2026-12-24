@@ -24,6 +24,7 @@ type programmeSourceState struct {
 	notBefore     time.Time // earliest time for the next opening
 	playingSince  time.Time // when the open copy began to play, zero without one
 	onAir         bool      // it was opened after its start
+	ranOut        bool      // a copy of unknown length gave no more pictures: broken off, or the end
 	overs         int       // copies in a row that ended before the programme's slot
 	reducedSince  time.Time // when a smaller channel first opened the 4K copy
 	reducedOpens  int       // how often since then

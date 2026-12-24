@@ -86,13 +86,15 @@ func (b *broadcast) finishedProgramme(plan broadcastPlan, input *broadcastInput,
 	source := input.source
 	position := source.offset + b.format.FrameTime(input.decodedFrames)
 	if (source.duration <= 0 || source.estimated) && source.measured != nil {
-		if length, ok := source.measured(); ok && position >= length-programmeEOFMargin {
+		length, ok := source.measured()
+		p.sourceMu.Lock()
+		state := p.sourceStateLocked(plan.id)
+		if state.ranOut = !ok; ok && position >= length-programmeEOFMargin {
 			// The file ended in full. Another copy may be longer: ask for one, and
 			// without one the programme is over.
-			p.sourceMu.Lock()
-			p.sourceStateLocked(plan.id).overs++
-			p.sourceMu.Unlock()
+			state.overs++
 		}
+		p.sourceMu.Unlock()
 	}
 	atSourceEnd := source.duration > 0 && position >= source.duration-programmeEOFMargin
 	if !atSourceEnd && plan.end.After(now.Add(programmeEOFMargin)) {
