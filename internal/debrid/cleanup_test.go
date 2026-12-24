@@ -198,6 +198,7 @@ type cleanupRig struct {
 	partial   string // a path whose answer is cut
 	status    int    // of a delete's answer, when not 0
 	failing   bool   // the provider answers nothing
+	refused   string // the answer to anything
 	slots     int
 	missing   bool           // the item is no longer there
 	copies    []*cleanupCopy // more items of the same torrent, listed after it
@@ -384,6 +385,9 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 		}
 		if r.failing {
 			return 502, ""
+		}
+		if r.refused != "" {
+			return 401, r.refused
 		}
 		status, body := answer()
 		if r.missing && (strings.HasSuffix(path, "/"+r.id) || q.URL.Query().Get("id") == r.id) {
@@ -884,6 +888,55 @@ func TestCleanupTooSlow(t *testing.T) {
 	}
 	r.keep = func(KeepRemoval) (bool, error) { return false, fmt.Errorf("read: %w", context.DeadlineExceeded) }
 	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupSlow) || res.Outcome != CleanupNotSent || r.deletes != 0 {
+		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
+	}
+}
+
+// The same of the last look before the delete leaves, whose time is short, also when the
+// database only says that it was interrupted. Nothing was sent, the record of the delete
+// says so, and what comes after it is not begun.
+func TestCleanupTooSlowAtTheLastLook(t *testing.T) {
+	r := newCleanupRig(t, store.OpenTest(t), config.DebridTorBox, 9820)
+	p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, asks := p.sources.Choices, 0
+	p.sources.Choices = func(ctx context.Context, hashes []string) ([]core.Release, []core.Release, error) {
+		if asks++; asks < 2 {
+			return src(ctx, hashes)
+		}
+		if _, limited := ctx.Deadline(); !limited {
+			t.Error("the last look may take any time")
+		}
+		<-ctx.Done()
+		return nil, nil, errors.New("interrupted")
+	}
+	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupSlow) || res.Outcome != CleanupNotSent || r.deletes != 0 || asks != 2 {
+		t.Errorf("%+v %v, %d deletes, asked %d times", res, err, r.deletes, asks)
+	}
+	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrCleanupUnavailable) || res.Outcome != CleanupNotSent || asks != 2 {
+		t.Errorf("after it: %+v %v, asked %d times", res, err, asks)
+	}
+	r.Close() // writes what is still to be written
+	var state string
+	if err := r.db.QueryRowContext(context.Background(), `SELECT remove_state FROM debrid_claims WHERE item_id=?`, r.id).Scan(&state); err != nil || state != removeKept {
+		t.Errorf("its record says %q, %v", state, err)
+	}
+}
+
+// AllDebrid is asked for the item once more before the delete. A refused login there ends
+// the clean-up and is no "later".
+func TestCleanupRefusedAtTheLastRead(t *testing.T) {
+	r := newCleanupRig(t, store.OpenTest(t), config.DebridAllDebrid, 9830)
+	r.at, r.arrive = 2, func() {
+		r.refused = `{"status":"error","error":{"code":"AUTH_BAD_APIKEY","message":"x"}}`
+	}
+	p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrAuth) || res.Outcome != CleanupNotSent || r.deletes != 0 {
 		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
 	}
 }

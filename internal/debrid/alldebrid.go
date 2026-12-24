@@ -805,6 +805,9 @@ func (p *allDebrid) checkRemoval(ctx context.Context, remove apiRequest, id stri
 	var reply apiReply
 	data, err := p.readOnAdmission(ctx, remove, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: &reply, strict: true}) // every field is checked below
 	if err != nil {
+		if want.shown != nil {
+			want.shown.failed = err
+		}
 		return errors.Join(errRemovalKept, err)
 	}
 	ms, err := adMagnetList(data)

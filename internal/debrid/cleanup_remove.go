@@ -385,6 +385,9 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 			return errKeepLookupAccount
 		}
 		if res.Outcome == "" {
+			if err := a.shown.failed; errors.Is(err, ErrAuth) || passing(err) {
+				return err // a refused login ends the clean-up, and a wait says until when
+			}
 			return errCleanupUndecided
 		}
 		return nil
@@ -466,6 +469,7 @@ func (s *Service) takeUpOpenLocked(kind, account, id string, held bool) bool {
 type shownItem struct {
 	display ObservedDisplay
 	changed atomic.Bool // the provider's last read before the delete showed another item
+	failed  error       // why that read gave no answer; it runs on the removal's own goroutine
 }
 
 // ownerSends is the last step before the owner's removal leaves: under the
