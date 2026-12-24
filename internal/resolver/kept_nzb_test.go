@@ -142,7 +142,8 @@ func TestKeptNZBBeforeHomeRelease(t *testing.T) {
 	}
 }
 
-// memberHealth finds what it is told to is broken, by the file a payload names.
+// memberHealth finds what it is told to is broken, by the file a payload names, and so
+// any payload that names none.
 type memberHealth struct {
 	broken string
 	asked  []string
@@ -155,7 +156,7 @@ func (h *memberHealth) Check(_ context.Context, data []byte) (bool, error) {
 	}
 	want, _ := doc.MemberHint()
 	h.asked = append(h.asked, want.Name)
-	return want.Name != h.broken, nil
+	return want.Name != "" && want.Name != h.broken, nil
 }
 
 // One post has the files of two kept episodes, and an article of one is gone. The other

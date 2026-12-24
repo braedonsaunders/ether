@@ -200,9 +200,6 @@ type readyAdmission struct {
 	// skipUncached skips the recent cache-miss mark: the source's payload
 	// is already in hand.
 	skipUncached bool
-	// skipFailed skips the marks of checks that failed: they are of another file of
-	// the post, or of all it has, and the source has its own (memberKey).
-	skipFailed bool
 	// estimate lets an unprobed source be judged on its parsed-info
 	// estimate; open still probes the actual media before delivery.
 	estimate bool
@@ -216,7 +213,7 @@ func (s *Service) readyAdmits(ctx context.Context, req core.ResolveRequest, prof
 		!c.langOK || c.policy.Fallback > 0 || c.rel.OpensOnDemand() {
 		return false
 	}
-	if !a.skipFailed && s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) || s.rejectedFor(req.Title.Key, c.rel) ||
+	if s.failedLately(ctx, c.rel) || s.isBadRelease(c.rel) || s.rejectedFor(req.Title.Key, c.rel) ||
 		s.recentlyFailedForTitle(req.Title.Key, c.rel) || (!a.skipUncached && s.recentlyUncachedTorrent(c.rel)) {
 		return false
 	}

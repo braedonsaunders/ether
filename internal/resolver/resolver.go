@@ -3539,7 +3539,7 @@ func (s *Service) rejectReasonFor(ctx context.Context, rel core.Release, t *core
 			}
 			return "marked bad"
 		}
-		if s.recentlyFailedRelease(rel) {
+		if s.failedLately(ctx, rel) {
 			return "source recently failed health check; retrying later"
 		}
 		if !preferred && s.recentlyFailedForTitle(t.Key, rel) {

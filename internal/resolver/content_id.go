@@ -462,6 +462,16 @@ func (s *Service) recentlyFailed(rel core.Release, payload []byte, extraKeys ...
 	return s.recentlyFailedRelease(rel, extraKeys...)
 }
 
+// failedLately is recentlyFailedRelease for a release that is not opened yet. What was
+// found of a post does not keep a play from the file in it that Keep is bound to: that
+// has its own check, and a mark of its own if it fails.
+func (s *Service) failedLately(ctx context.Context, rel core.Release) bool {
+	if _, kept := keptNZBFrom(ctx, rel); kept {
+		return false
+	}
+	return s.recentlyFailedRelease(rel)
+}
+
 func (s *Service) markVerifiedKeys(ctx context.Context, keys []string) {
 	s.markVerifiedSnapshot(ctx, keys, s.captureVerification(keys))
 }

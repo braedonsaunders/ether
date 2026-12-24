@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/archive"
+	"github.com/braedonsaunders/ether/internal/archive/archivetest"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
@@ -380,5 +381,132 @@ func TestControlAsksEveryProvider(t *testing.T) {
 		if got, err := a.keepLook(t.Context(), rec, ask); err != nil || got.Verdict != core.CopyOK {
 			t.Errorf("few %v: %+v, %v", ask.Few, got, err)
 		}
+	}
+}
+
+// Two kept films, whose titles are the same, are in one post, each in an archive of its own and under a name that
+// says nothing, and one of the archives is gone. The other film plays, whichever was
+// asked for first.
+func TestKeptFilmsOfOnePost(t *testing.T) {
+	for _, goneFirst := range []bool{true, false} {
+		ctx, srv := t.Context(), nntptest.Start(t, nntptest.Options{})
+		films := []core.Title{
+			{Key: core.MovieKey(603), Type: core.TypeMovie, Title: "The Signal", Year: 1999, IDs: core.IDs{TMDB: 603}, Released: time.Date(1999, 3, 31, 0, 0, 0, 0, time.UTC)},
+			{Key: core.MovieKey(604), Type: core.TypeMovie, Title: "The Signal", Year: 1999, IDs: core.IDs{TMDB: 604}, Released: time.Date(1999, 3, 31, 0, 0, 0, 0, time.UTC)},
+		}
+		members, data := []string{"a8f3.mkv", "b7c2.mkv"}, map[string][]byte{}
+		files, order := map[string][]byte{}, []string(nil)
+		for i, member := range members {
+			data[member] = append([]byte{0x1a, 0x45, 0xdf, 0xa3}, bytes.Repeat([]byte{byte(i + 1)}, 200_000+i)...)
+			volumes, err := archivetest.BuildRAR([]archivetest.RARFile{{Name: member, Data: data[member]}}, archivetest.RAROptions{Version: 5, VolumeSize: 50_000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for j, v := range volumes {
+				name := fmt.Sprintf("set%d.part%02d.rar", i, j+1)
+				files[name], order = v, append(order, name)
+			}
+		}
+		posting, err := srv.Post(files, 5000, nntptest.PostOptions{Order: order})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := usenetApp(t, srv.Provider("p", 4))
+		const name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
+		key, err := a.vault.Put(ctx, vault.PutRequest{NZB: posting.NZB, Release: core.Release{ID: "films", IndexerID: "news", Name: name, Size: 8_000_000_000}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := a.vault.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var layout vault.Layout
+		for _, member := range members {
+			l, _, err := a.keepLayout(ctx, rec, core.Release{}, member, a.somebodyPlays)
+			if err != nil {
+				t.Fatal(member, err)
+			}
+			layout.Container, layout.Volumes, layout.Members = l.Container, append(layout.Volumes, l.Volumes...), append(layout.Members, l.Members...)
+		}
+		if err := a.vault.SetLayout(ctx, key, layout); err != nil {
+			t.Fatal(err)
+		}
+		s, set := a.keepRunner.Store, a.keepSet()
+		for i, film := range films {
+			if err := a.catalog.UpsertTitle(ctx, film, true); err != nil {
+				t.Fatal(err)
+			}
+			k, err := a.keptService().Keep(ctx, keep.Principal{Owner: true, ID: 1}, film.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobs, err := s.Jobs(ctx, k.ID)
+			if err != nil || len(jobs) != 1 {
+				t.Fatal(jobs, err)
+			}
+			now := time.Now()
+			b := keep.Binding{FilePath: members[i], FileSize: int64(len(data[members[i]])), BoundBy: keep.BoundByPick}
+			if !b.Verify(ctx, a.vault, key) {
+				t.Fatal("not covered")
+			}
+			if err := s.Publish(ctx, jobs[0], keep.Hold{ReleaseID: "films", Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key), Name: name},
+				keep.Route{ProviderID: keep.UsenetProvider, AccountFP: set, ItemID: keep.NZBItem(members[i]), Origin: keep.OriginServed, Status: keep.RoutePresent,
+					Selection: keep.Selection{Paths: members[i : i+1]}, SeenAt: now, CheckedAt: now, CheckAgain: now.Add(time.Hour)}, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run, stop := context.WithCancel(ctx)
+		var record sync.WaitGroup
+		record.Go(func() { a.keptRecord()(run) })
+		a.keepMirror.MarkAll()
+		for limit := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			_, one := a.keptCopy(films[0].Key)
+			if _, two := a.keptCopy(films[1].Key); one && two {
+				break
+			} else if time.Now().After(limit) {
+				t.Fatal("not in the record")
+			}
+		}
+		gone := map[string]bool{}
+		for i, f := range posting.Files {
+			for _, seg := range f.Segments {
+				gone[seg.MessageID] = i >= len(order)/2
+			}
+		}
+		srv.SetFault(func(_, arg string) nntptest.Fault {
+			if gone[arg] {
+				return nntptest.Fault{Code: 430, Text: "no such article"}
+			}
+			return nntptest.Fault{}
+		})
+		plays := []int{0, 1}
+		if goneFirst {
+			plays = []int{1, 0}
+		}
+		served := int64(0)
+		for _, i := range plays {
+			res, err := a.resolver.Resolve(core.WithExplicitPlay(ctx), core.ResolveRequest{Title: &films[i], Client: core.ClientCaps{Product: "Plex Web", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "eac3", "ac3"}, Containers: []string{"mkv", "mp4"}, MaxHeight: 2160}})
+			if i == 0 {
+				served++
+			}
+			if status := a.resolver.KeptPlayStatus(); status["served"] != served {
+				t.Fatalf("gone first %v, film %d: %v, %v", goneFirst, i, err, status)
+			}
+			if i == 1 {
+				continue
+			}
+			src, err := a.openVaultResolution(ctx, res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(io.NewSectionReader(src, 0, src.Size()))
+			src.Close()
+			if err != nil || !bytes.Equal(got, data[members[i]]) {
+				t.Errorf("gone first %v: %d bytes, %v", goneFirst, len(got), err)
+			}
+		}
+		stop()
+		record.Wait()
 	}
 }

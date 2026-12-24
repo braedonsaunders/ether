@@ -221,6 +221,9 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 		return nil, keptAccess
 	}
 	core.NotePrivate(ctx, []core.Release{rel})
+	if held.Protocol == keep.UsenetProtocol {
+		ctx = context.WithValue(ctx, keptNZBKey{}, keptNZBFile{vault.Key(held.VaultKey), held.FilePath})
+	}
 	// Ranked alone under this viewer's own profile, on a copy of the trace
 	// that replaces it only when the copy plays.
 	local := *trace
@@ -373,11 +376,10 @@ func (s *Service) keptAdmits(ctx context.Context, req core.ResolveRequest, profi
 		selection.Options.AudioStream >= 0 || selection.Options.SubtitleStream >= 0) {
 		return false
 	}
-	file := held.Protocol == keep.UsenetProtocol // of a post, checked by itself
 	if held.ReleaseID != "" && held.ReleaseID != c.rel.ID {
 		bound := c.rel
 		bound.ID = held.ReleaseID
-		if !file && s.recentlyFailedRelease(bound) || s.isBadRelease(bound) || s.rejectedFor(req.Title.Key, bound) ||
+		if s.failedLately(ctx, bound) || s.isBadRelease(bound) || s.rejectedFor(req.Title.Key, bound) ||
 			s.recentlyFailedForTitle(req.Title.Key, bound) {
 			return false
 		}
@@ -386,7 +388,7 @@ func (s *Service) keptAdmits(ctx context.Context, req core.ResolveRequest, profi
 		return false
 	}
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
-	return s.readyAdmits(ctx, req, profile, c, readyAdmission{selection: selection, videoOff: videoOff, skipUncached: true, skipFailed: file, estimate: !videoOff})
+	return s.readyAdmits(ctx, req, profile, c, readyAdmission{selection: selection, videoOff: videoOff, skipUncached: true, estimate: !videoOff})
 }
 
 // keptOpenCap bounds the kept open. It is a judgement, not a provider
@@ -408,8 +410,8 @@ func keptOpenBudget(ctx context.Context, now time.Time) time.Duration {
 // keptNZBCap is keptOpenCap for an NZB, whose sample the providers are asked for.
 const keptNZBCap = 5 * time.Second
 
-// keptNZBKey has the check of one release (validateOne) take the file that Keep is
-// bound to, from the stored NZB alone and whatever its mark says.
+// keptNZBKey has the one release of a kept NZB judged and checked (validateOne) by the
+// file that Keep is bound to, from the stored NZB alone and whatever its mark says.
 type keptNZBKey struct{}
 
 type keptNZBFile struct {
@@ -429,7 +431,7 @@ func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep
 	if deadline, ok := core.DebridPlaybackDeadline(ctx); ok {
 		remaining = time.Until(deadline)
 	}
-	octx, cancel := context.WithTimeout(context.WithValue(ctx, keptNZBKey{}, keptNZBFile{vault.Key(held.VaultKey), held.FilePath}), max(0, min(remaining/2, keptNZBCap)))
+	octx, cancel := context.WithTimeout(ctx, max(0, min(remaining/2, keptNZBCap)))
 	defer cancel()
 	s.kept.opens.Add(1)
 	i, payload, err := s.validateCandidates(octx, ranked[:1], trace, 1)
