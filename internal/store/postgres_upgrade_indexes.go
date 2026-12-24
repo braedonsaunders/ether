@@ -126,7 +126,7 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 			return nil
 		}
 	case "debrid":
-		if m.version != 12 {
+		if m.version != 12 && m.version != 14 && m.version != 15 {
 			return nil
 		}
 	default:

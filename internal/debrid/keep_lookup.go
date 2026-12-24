@@ -45,6 +45,11 @@ type KeepLookup struct {
 	// processes wrote takes the database's time before asking.
 	At  time.Time
 	Err error // KeepUnknown, KeepUnsupported: why (a retry time intact)
+	// converting: Real-Debrid still reads the magnet of a KeepPresent item,
+	// so no files can be chosen yet.
+	converting bool
+	files      []File          // Real-Debrid, KeepPresent: its files, nil when they cannot be read
+	added      ObservedDisplay // KeepPresent, a torrent: when it was added, zero when not known
 }
 
 // Ended reports that the item asked for as one of hash is of no use any more:
@@ -135,19 +140,18 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 	k, out, at := e.keepKnown(), KeepLookup{}, time.Time{}
 	current := func() bool { return s.entryByID(e.config().ID) == e }
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
-		ctx, whole := withKeepWhole(ctx)
 		at = s.now()
-		out = keepLookup(ctx, e.p, kind, id)
-		if _, oc := e.p.(*offcloud); oc && errors.Is(out.Err, errKeepInHistory) {
-			if hash, err := s.keepNamed(ctx, e, k, id); err != nil {
-				out = KeepLookup{Err: err}
-			} else {
-				out.Answer, out.Hash, out.Err = KeepPresent, hash, nil
+		out = wholeLookup(ctx, func(ctx context.Context) KeepLookup {
+			got := keepLookup(ctx, e.p, kind, id)
+			if _, oc := e.p.(*offcloud); oc && errors.Is(got.Err, errKeepInHistory) {
+				hash, err := s.keepNamed(ctx, e, k, id)
+				if err != nil {
+					return KeepLookup{Err: err}
+				}
+				got.Answer, got.Hash, got.Err = KeepPresent, hash, nil
 			}
-		}
-		if !whole.complete() && (out.Err == nil || IsKeepUnnamed(out.Err)) {
-			out = KeepLookup{Err: ErrListIncomplete} // an answer in part decides nothing about one item
-		}
+			return got
+		})
 		return out.Err
 	}); err != nil {
 		return KeepLookup{Kind: kind, At: at, Err: err}
@@ -163,6 +167,21 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 	return out
 }
 
+// keepLookupWhole is keepLookup by whole answers only.
+func keepLookupWhole(ctx context.Context, p Provider, kind ItemKind, id string) KeepLookup {
+	return wholeLookup(ctx, func(ctx context.Context) KeepLookup { return keepLookup(ctx, p, kind, id) })
+}
+
+// wholeLookup takes what read learned of one item only from whole answers.
+func wholeLookup(ctx context.Context, read func(context.Context) KeepLookup) KeepLookup {
+	ctx, whole := withKeepWhole(ctx)
+	out := read(ctx)
+	if !whole.complete() && (out.Err == nil || IsKeepUnnamed(out.Err)) {
+		out = KeepLookup{Err: ErrListIncomplete} // an answer in part decides nothing about one item
+	}
+	return out
+}
+
 // keepLookup reads item id once (see LookupKeepItem). Gone is
 // keepNoSuchItem's rule. A queue entry missing from TorBox's queue may have
 // become a torrent: Unknown.
@@ -173,6 +192,8 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	var state ObservedState
 	var phase KeepPhase
 	progress := -1.0
+	converting := false
+	var files []File
 	gone, err := false, errKeepLookupAnswer // until an answer names the item
 	switch p := p.(type) {
 	case *realDebrid:
@@ -182,6 +203,10 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 		} else {
 			hash, state, err = r.Row.Hash, r.State, nil
 			phase, progress = keepPhase(r.Row.rdListItem), keepPercent(reply.body, 1, "progress")
+			converting = r.Row.Status == "magnet_conversion"
+			if rows, ferr := keepRDFileRows(r.Row.Files); ferr == nil {
+				files = rdFiles(&rdInfo{Files: rows})
+			}
 		}
 	case *torBox:
 		if kind == ObservedQueue {
@@ -250,7 +275,11 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	case gone && err != nil: // and no row named the item
 		return KeepLookup{Answer: KeepGone}
 	case err == nil && keepNames(hash):
-		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state, Phase: phase, Progress: progress}
+		res := KeepLookup{Answer: KeepPresent, Hash: hash, State: state, Phase: phase, Progress: progress, converting: converting, files: files}
+		if kind == ObservedTorrent {
+			res.added = lookupAdded(p, reply.body)
+		}
+		return res
 	}
 	return KeepLookup{Err: cmp.Or(keepGoneProved(err), errKeepLookupAnswer)}
 }

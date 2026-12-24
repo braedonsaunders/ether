@@ -159,6 +159,7 @@ type Engine struct {
 	wg                    sync.WaitGroup
 	memoryDone            chan struct{} // lifetime of the cache trim loop
 	files                 map[string]*remoteFile
+	reading               map[*remoteFile]struct{} // refs > 0, replaced files included
 	openFiles             map[string]int
 	clearingDisk          map[string]chan struct{}
 	providerMedia         *providerMediaBudget
@@ -734,8 +735,7 @@ func (e *Engine) startTailPrefetch(f *remoteFile) {
 		e.mu.Unlock()
 		return
 	}
-	f.refs++
-	e.openFiles[f.id]++
+	e.refLocked(f)
 	f.lastUsed = e.now()
 	e.wg.Add(1)
 	e.mu.Unlock()
@@ -830,13 +830,22 @@ func (e *Engine) acquireFile(ctx context.Context, releaseID string, payload []by
 		f.memoryIdle = false
 		f.bmu.Unlock()
 	}
-	f.refs++
-	e.openFiles[releaseID]++
+	e.refLocked(f)
 	first := f.refs == 1
 	f.lastUsed = e.now()
 	e.mu.Unlock()
 	if first {
 		e.kickLeases()
+	}
+	// Again now that the file counts as open: a removal checked before it
+	// did either stops here or has already left.
+	now, _ := f.payload()
+	if !e.svc.takeUpOpen(p.Kind, p.Provider, p.TorrentID, p.Held) || now.TorrentID != p.TorrentID && !e.svc.takeUpOpen(now.Kind, now.Provider, now.TorrentID, now.Held) {
+		f.mu.Lock()
+		f.discardWhenIdle = true
+		f.mu.Unlock()
+		e.releaseFile(f)
+		return nil, ErrGone
 	}
 	if _, _, err := f.link(ctx, false); err != nil {
 		f.mu.Lock()
@@ -848,6 +857,17 @@ func (e *Engine) acquireFile(ctx context.Context, releaseID string, payload []by
 	return f, nil
 }
 
+// refLocked counts one more reader of f. e.reading has every file being
+// read, also one another file has replaced in e.files.
+func (e *Engine) refLocked(f *remoteFile) {
+	f.refs++
+	e.openFiles[f.id]++
+	if e.reading == nil {
+		e.reading = make(map[*remoteFile]struct{})
+	}
+	e.reading[f] = struct{}{}
+}
+
 func (e *Engine) releaseFile(f *remoteFile) {
 	e.mu.Lock()
 	f.refs--
@@ -857,6 +877,9 @@ func (e *Engine) releaseFile(f *remoteFile) {
 	}
 	f.lastUsed = e.now()
 	idle := f.refs <= 0
+	if idle {
+		delete(e.reading, f)
+	}
 	// A file replaced while in use (its payload named another file) is no
 	// longer in e.files, so trimming never reaches it: end it here.
 	replaced := idle && e.files[f.key] != f

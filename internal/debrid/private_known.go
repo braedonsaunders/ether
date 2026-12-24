@@ -2,11 +2,71 @@ package debrid
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// PrivateHashes says which of hashes Ether knows as private: a source this
+// process saw (core.PrivateHashSeen), or the record of the content. A hash it
+// leaves out is not known to be public.
+func (s *Service) PrivateHashes(ctx context.Context, hashes []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for chunk := range store.Chunks(hashes, 128) {
+		var args []any
+		for _, hash := range chunk {
+			for _, spelled := range hashSpellings(hash) {
+				if core.PrivateHashSeen(spelled) {
+					out[torrentKey(hash)] = true
+				}
+				args = append(args, "bt:"+spelled)
+			}
+		}
+		if s.db == nil {
+			continue
+		}
+		if err := s.readStored(ctx, func(rows *sql.Rows) error {
+			var key string
+			if err := rows.Scan(&key); err != nil {
+				return err
+			}
+			out[torrentKey(strings.TrimPrefix(key, "bt:"))] = true
+			return nil
+		}, privateVaultSQL(len(args)), args...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+var errStoredRows = errors.New("debrid: more stored records than an account can hold")
+
+// readStored scans every row of query; more rows than an account can hold
+// are an error instead of being cut.
+func (s *Service) readStored(ctx context.Context, scan func(*sql.Rows) error, query string, args ...any) error {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for n := 1; rows.Next(); n++ {
+		if n > rdListMaxRows {
+			return errStoredRows
+		}
+		if err := scan(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func privateVaultSQL(n int) string {
+	return `SELECT key FROM vault_releases WHERE key IN (` + store.Placeholders(n) + `) AND private=1`
+}
 
 // storedPage is how many stored descriptors NoteStoredPrivate reads at once.
 const storedPage = 1000

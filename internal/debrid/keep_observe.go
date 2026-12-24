@@ -92,7 +92,8 @@ type Observation struct {
 	// when the walk was complete.
 	Absence bool
 	Rows    []ObservedItem
-	Err     error // the original error, retry time included
+	Display map[ObservedItem]ObservedDisplay `json:"-"`
+	Err     error                            // the original error, retry time included
 	Current func() bool
 	Files   func(context.Context, string, string) ([]KeepFile, error)
 	// QueueRead: TorBox's queue was read cleanly and every queue row was
@@ -112,6 +113,7 @@ type Observation struct {
 	held         bool
 	contradicted map[keepRowKey]bool // ids with rows that differ
 	deadline     time.Time           // of every request of a scheduled reading
+	omitted      bool                // the account has rows outside the v1 inventory
 }
 
 // keepReach is how far a walk of the list got, told by the code that reads the
@@ -213,6 +215,23 @@ func (o Observation) CopyFacts() func(context.Context, string, string, []KeepFil
 	return o.copyFacts
 }
 
+// CompleteForBackup reports whether the copied rows cover the whole
+// account.
+func (o Observation) CompleteForBackup(copied int) bool {
+	return o.CompleteForRestore() && !o.omitted && copied == len(o.Rows)
+}
+
+// CompleteForRestore reports whether a hash that is not in Rows is missing
+// from the account. A row that plainly is something else (another kind of
+// download, a torrent with only a v2 hash) is not in Rows and hides none; a
+// row whose kind or hash cannot be read does. The listing need not be
+// stable enough to prove a loss, but a rolling history never says what is
+// missing.
+func (o Observation) CompleteForRestore() bool {
+	policy := keepPolicies[o.Kind]
+	return policy.lists && !policy.history && o.CanShowPresence() && o.Coverage == CoverageComplete && o.Err == nil
+}
+
 // keepPolicy is what Keep may read from a provider kind. Every kind in
 // config.DebridKinds has an entry; a kind without one (plugins, a new
 // kind) is Unsupported and gets no request.
@@ -236,6 +255,8 @@ type keepPolicy struct {
 	// partial: its listing never shows all of what it has, or not by the names that
 	// torrents have there.
 	partial bool
+	// history: its listing is a rolling history, which never says what is missing.
+	history bool
 }
 
 var keepPolicies = map[string]keepPolicy{
@@ -248,7 +269,7 @@ var keepPolicies = map[string]keepPolicy{
 	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
-	config.DebridOffcloud: {lists: true, gone: true, adds: true, unnamed: true, partial: true},
+	config.DebridOffcloud: {lists: true, gone: true, adds: true, unnamed: true, partial: true, history: true},
 	// No listing by hash.
 	config.DebridPremiumize: {},
 	config.DebridDebridge:   {},
@@ -385,9 +406,10 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 			if slices.ContainsFunc(slices.Concat(o.Rows, o.reach.page), func(row ObservedItem) bool {
 				return providerCredentialEcho(cfg.APIKey, row.ID) || providerCredentialEcho(cfg.APIKey, row.Hash)
 			}) {
-				o.Rows, o.reach = nil, keepReach{}
+				o.Rows, o.Display, o.reach = nil, nil, keepReach{}
 				return errProviderCredentialEcho
 			}
+			o.guardDisplay(cfg.APIKey)
 			return err
 		})
 	}

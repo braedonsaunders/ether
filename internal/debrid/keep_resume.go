@@ -27,6 +27,7 @@ type KeepResume struct {
 	AllowDownload                 func() bool
 	Content                       func(context.Context) (KeepContent, error) // as KeepAdd.Content
 	AuthorizeSelect               func(context.Context, KeepSelection) error
+	run                           *AccountRestore // set by the account restore only
 }
 
 // KeepResumeStop is why the selection of item's files may not be sent now,
@@ -237,7 +238,7 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return err
 	}
 	made := lane.KeepAdd
-	if q.Restore {
+	if q.Restore || q.run != nil {
 		made = lane.KeptPutBack
 	}
 	if !found || !s.keepSelectable(c, q.ItemID, made) {
@@ -272,7 +273,11 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		return errKeepSelectOwner
 	}
 	files := rdFiles(info)
-	chosen, err := KeepChoose(files, q.Release, q.Title)
+	choose := func(files []File) (File, error) { return KeepChoose(files, q.Release, q.Title) }
+	if q.run != nil {
+		choose = t.chooseRestored(choose)
+	}
+	chosen, err := choose(files)
 	if err != nil {
 		return fmt.Errorf("%w: %w", keepChoiceRefused(files, err), err)
 	}
@@ -287,6 +292,13 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 			*q.Sent = true
 		}
 		return err
+	}
+	if t.wantsEveryFile() {
+		return e.withCooldown(send(rdEveryFile(files)))
+	}
+	if q.run != nil {
+		// A restore puts the item back, which one file of it is not.
+		return e.withCooldown(send(rdSelection(files, chosen)))
 	}
 	// A recorded pack attempt leaves only the chosen file to try.
 	if ids := rdSelection(files, chosen); q.SelectCount == 0 && ids != chosen.ID {

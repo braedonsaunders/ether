@@ -503,6 +503,8 @@ func TestItemProtected(t *testing.T) {
 		return ItemRef{ProviderID: provider, CredentialFP: credential, OnAccount: []string{provider}, Configured: configured}
 	}
 	with := func(r ItemRef, f func(*ItemRef)) ItemRef { f(&r); return r }
+	var all []ItemRef
+	var want []bool
 	for _, tc := range []struct {
 		name string
 		ref  ItemRef
@@ -529,14 +531,27 @@ func TestItemProtected(t *testing.T) {
 		{"bound route, another account", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.ItemID = "R2" }), false},
 		{"bound route, another account, configuration unknown", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.ItemID, r.Configured = "R2", nil }), true},
 		{"bound route, another key on its account", with(ItemRef{ProviderID: "rd-1", OnAccount: []string{"rd-1", "ad-1"}, Configured: configured}, func(r *ItemRef) { r.ItemID = "R2" }), true},
+		{"another copy's dispatch", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashA, "COPY", true }), false},
+		{"this item's dispatch by content", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashA, "DITEM", true }), true},
+		{"a dispatch that names no item yet", with(on("tb-1", "cred-tb"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashC, "COPY", true }), true},
+		{"another copy's bound route", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashD, "COPY", true }), false},
+		{"this item's bound route by content", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashD, "R2", true }), true},
 		{"unbound route", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.ItemID, r.InfoHash = "LOOSE", "ffffffffffffffffffffffffffffffffffffffff" }), false},
 		{"nothing", with(on("rd-1", "cred-acct"), func(r *ItemRef) {
 			r.ItemID, r.QueueID, r.InfoHash = "NONE", "NONE", "1111111111111111111111111111111111111111"
 		}), false},
 	} {
+		all, want = append(all, tc.ref), append(want, tc.want)
 		if got, err := s.ItemProtected(ctx, tc.ref); err != nil || got != tc.want {
 			t.Errorf("%s: %v %v, want %v", tc.name, got, err, tc.want)
 		}
+	}
+	// Together, over more than one statement, every item gets the same answer.
+	for range 2 {
+		all, want = append(all, all...), append(want, want...)
+	}
+	if got, err := s.ItemsProtected(ctx, all); err != nil || len(all) <= protectedItems || !slices.Equal(got, want) {
+		t.Errorf("together: %v %v, want %v", got, err, want)
 	}
 	for _, bad := range []ItemRef{{ItemID: "DITEM"}, {ProviderID: "rd-1", OnAccount: []string{""}, ItemID: "DITEM"}, {ProviderID: "rd-1"}} {
 		if _, err := s.ItemProtected(ctx, bad); err == nil {
@@ -676,14 +691,22 @@ func TestDispatchPlans(t *testing.T) {
 	ref := ItemRef{ClaimID: "other", ProviderID: "rd-2", CredentialFP: "cred-acct", InfoHash: hashA, ItemID: "SHARED", QueueID: "ITEM",
 		OnAccount: []string{"rd-2", "rd-1"}, Configured: []string{"rd-1", "rd-2"}}
 	refQuery, refArgs := itemProtectedSQL(ref)
+	refQuery = `SELECT ` + refQuery
 	unknown := ref
 	unknown.Configured = nil
 	unknownQuery, unknownArgs := itemProtectedSQL(unknown)
+	unknownQuery = `SELECT ` + unknownQuery
 	noHash := ref
 	noHash.InfoHash = ""
 	noHashQuery, noHashArgs := itemProtectedSQL(noHash)
+	noHashQuery = `SELECT ` + noHashQuery
 	protectedIndexes := "keep_dispatches_item&keep_dispatches_queue&keep_routes_by_item&keep_bindings_hold"
+	exact := unknown
+	exact.ThisItem = true
+	exactQuery, exactArgs := itemProtectedSQL(exact)
+	exactQuery = `SELECT ` + exactQuery
 	plans := []planRow{
+		{"this item protected, configuration unknown", protectedIndexes, exactQuery, exactArgs},
 		{"item protected", protectedIndexes, refQuery, refArgs},
 		{"item protected, configuration unknown", protectedIndexes, unknownQuery, unknownArgs},
 		{"item protected, no hash", protectedIndexes + "&keep_jobs_adopting", noHashQuery, noHashArgs},

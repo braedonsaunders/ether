@@ -82,7 +82,10 @@ func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 	return out
 }
 
-type keepCloudRow struct{ RequestID, Status, OriginalLink string }
+type keepCloudRow struct {
+	displayFields
+	RequestID, Status, OriginalLink string
+}
 
 // A detail read must still be held by the same rule as the listing.
 // Only known activity can keep a match pending.
@@ -252,6 +255,12 @@ func (p *realDebrid) keepListPage(ctx context.Context, r apiRequest) (_ []rdList
 	if !keepRDForm(r, page) {
 		return nil, nil, fmt.Errorf("%w: a page contradicts itself", errListUnsettled)
 	}
+	if details, ok := ctx.Value(displayKey{}).(map[string]ObservedDisplay); ok {
+		displays := displayRows(body)
+		for i, r := range page {
+			details[r.ID] = displayAt(displays, i)
+		}
+	}
 	return page, body, nil
 }
 
@@ -285,7 +294,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		}
 		taken[key] = true
 	}
-	add := func(kind ItemKind, hash, id string, state ObservedState) {
+	add := func(kind ItemKind, hash, id string, state ObservedState, display ObservedDisplay) {
 		takes(kind, hash, id, state)
 		form.add(kind, id, hash, state)
 		it, ok := keepRowOf(p, kind, id, hash, state)
@@ -294,6 +303,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			partial = worseListErr(partial, errListOpen)
 			return
 		case it.Kind == 0:
+			o.omitted = true
 			return
 		}
 		key := it.known()
@@ -316,22 +326,31 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 				return // this id already named conflicting hashes
 			}
 			if (kind == ObservedQueue || isOffcloud) && prev.Hash != hash {
+				delete(o.Display, *prev)
 				prev.Kind = 0
 				return
 			}
 			if usableState(prev.State) || !usableState(state) {
 				return
 			}
+			delete(o.Display, *prev)
 			prev.Kind = 0 // dropped by list
 		}
 		o.Rows = append(o.Rows, it)
+		if o.Display == nil {
+			o.Display = make(map[ObservedItem]ObservedDisplay)
+		}
+		if state != ObservedFinished {
+			display.Selected = nil
+		}
+		o.Display[it] = display
 		seen[key] = len(o.Rows)
 	}
 	get := apiRequest{method: http.MethodGet, strict: true}
 	switch p := p.(type) {
 	case *realDebrid:
-		part := false
-		rows, _, err := p.listPages(ctx, true, rdKeepBounds, func(ctx context.Context, r apiRequest) ([]rdListItem, error) {
+		part, details := false, make(map[string]ObservedDisplay)
+		rows, _, err := p.listPages(context.WithValue(ctx, displayKey{}, details), true, rdKeepBounds, func(ctx context.Context, r apiRequest) ([]rdListItem, error) {
 			ctx, whole := withKeepWhole(ctx)
 			page, err := p.keepListRows(ctx, r)
 			part = part || err == nil && !whole.complete() // not one that is read again in smaller pages
@@ -345,7 +364,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 				o.reach.page, _ = form.done()
 			}
 			r = r.once()
-			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r)) // one it could not read has neither
+			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r), details[r.ID]) // one it could not read has neither
 		}
 		// Ether's own limit ends a reading too, once a page was read.
 		o.reach.ended = !part && (err == nil || IsListBudgetStop(err) && len(rows) > 0)
@@ -366,12 +385,15 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			return err
 		}
 		rows, one, err := keepADRows(raw)
-		for _, r := range rows {
+		var wrap struct{ Magnets json.RawMessage }
+		_ = json.Unmarshal(raw, &wrap)
+		displays := displayRows(wrap.Magnets)
+		for i, r := range rows {
 			id := r.Row.ID.String()
 			if !reKeepNumericID.MatchString(id) {
 				id = "" // not an exact id: the row cannot be identified
 			}
-			add(ObservedTorrent, r.Row.Hash, id, r.State)
+			add(ObservedTorrent, r.Row.Hash, id, r.State, displayAt(displays, i))
 		}
 		o.reach.ended = rows != nil && !one
 		if one {
@@ -391,6 +413,8 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		// is a namespace of its own. A real error on either read ends the
 		// listing so its retry time survives. A full queue page keeps its
 		// rows but is not the whole queue: QueueRead stays false.
+		details := make(map[keepRowKey]ObservedDisplay)
+		ctx = context.WithValue(ctx, displayKey{}, details)
 		queued, list, queueErr := p.keepQueue(ctx, get)
 		if queueErr != nil && !errors.Is(queueErr, ErrListIncomplete) {
 			return queueErr
@@ -400,7 +424,8 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			saw(ObservedTorrent, r.Row.Hash, keepTBID(r.Row.ID), r.State)
 		}
 		for _, r := range rows {
-			add(ObservedTorrent, r.Row.Hash, keepTBID(r.Row.ID), r.State)
+			id := keepTBID(r.Row.ID)
+			add(ObservedTorrent, r.Row.Hash, id, r.State, details[keepRowKey{ObservedTorrent, id}])
 		}
 		o.reach.ended = ended && list // what is no list says nothing of the entries
 		if len(queued) >= keepQueueLimit {
@@ -410,9 +435,11 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		partial = queueErr // alone for a moment, for QueueRead
 		for _, q := range queued {
 			if !keepQueuedTorrent(&q.Row) {
+				o.omitted = true
 				continue
 			}
-			add(ObservedQueue, q.Row.Hash, keepTBID(q.Row.ID), q.State)
+			id := keepTBID(q.Row.ID)
+			add(ObservedQueue, q.Row.Hash, id, q.State, details[keepRowKey{ObservedQueue, id}])
 		}
 		o.QueueRead = partial == nil
 		if err != nil && !errors.Is(err, ErrListIncomplete) {
@@ -428,7 +455,13 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		}
 		rows, err := keepListedRows(data, func(r *keepDLRow) bool { return r.ID != "" })
 		for _, r := range rows {
-			add(ObservedTorrent, r.Row.HashString, r.Row.ID, r.State)
+			d := r.Row.display()
+			if !r.Row.IsZip && r.State == ObservedFinished {
+				if files, err := keepRows(r.Row.Files, func(f *keepDLFile) bool { return f.Name != "" }); err == nil {
+					d.Selected = displayFiles(files, func(f keepDLFile) (string, int64) { return f.Name, f.Size })
+				}
+			}
+			add(ObservedTorrent, r.Row.HashString, r.Row.ID, r.State, d)
 		}
 		o.reach.ended = rows != nil
 		if len(rows) >= 100 {
@@ -444,10 +477,11 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		for _, r := range rows {
 			hash, skip := keepCloudHash(r.Row.OriginalLink)
 			if skip {
+				o.omitted = true
 				takes(ObservedTorrent, r.Row.OriginalLink, r.Row.RequestID, r.State)
 				continue
 			}
-			add(ObservedTorrent, hash, r.Row.RequestID, r.State)
+			add(ObservedTorrent, hash, r.Row.RequestID, r.State, r.Row.display())
 		}
 		if err != nil {
 			return err
@@ -472,9 +506,13 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 				return err
 			}
 			kept := true
-			for _, l := range rows {
+			displays := displayRows(raw)
+			for i, l := range rows {
 				r, created := l.Row, l.Row.created()
-				add(ObservedTorrent, r.InfoHash, r.ID, l.State)
+				d := displayAt(displays, i)
+				d.Added = created
+				d.Selected = displayFiles(r.Streams, func(f torrinStream) (string, int64) { return f.Name, f.Size })
+				add(ObservedTorrent, r.InfoHash, r.ID, l.State, d)
 				if page > 0 && (created.IsZero() || created.After(before) || r.ID == get.query.Get("before_id")) {
 					kept = false
 				}

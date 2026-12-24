@@ -259,7 +259,9 @@ func (s *Service) reusePlayTrial(ctx context.Context, p Payload, added bool) boo
 	account := s.accountOf(p.Provider)
 	s.playTrialsMu.Lock()
 	defer s.playTrialsMu.Unlock()
-	s.takeUpLocked(removalKey{account, p.TorrentID})
+	if p.TorrentID != "" && !s.takeUpOpenLocked(p.Kind, account, p.TorrentID, false) {
+		return false
+	}
 	if trial := s.playTrials[key]; trial != nil {
 		if trial.removing {
 			return false
