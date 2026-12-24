@@ -114,7 +114,36 @@ removals that are already open are still settled, except that a download which
 has reached an account waits for Keep to be switched on. What is kept stays
 listed, and its
 items stay protected from automatic removal. A list has `enabled`, true while
-Keep is on.
+Keep is on. In the console the switch is under **Releases › Profiles**, for the
+owner.
+
+### Where releases may come from
+
+A quality profile (`quality`) and the household's kept copies (`keep.versions`)
+can each have `sources`:
+
+| Field | Meaning |
+| --- | --- |
+| `from` | `debrid` or `usenet`; absent for both |
+| `indexers` | the IDs of the indexers that may serve, a plugin source as `plugin:<id>`; absent or empty for all |
+
+A profile's `sources` hold for everything that uses it, playing included. Those of
+kept copies hold for Keep alone and only narrow what the profile allows:
+
+```json
+{ "versions": [{ "id": "household", "sources": { "from": "debrid", "indexers": ["my-indexer"] } }] }
+```
+
+`PUT /ether/api/config/keep` takes `versions` beside `enabled`, and a key that is not
+sent stays as it is. Only the ID `household` is known. An indexer with
+`onlyWhereChosen` (`indexers`) serves only where such a list names it.
+
+Whoever may not serve is not asked: not searched, no feed read, nothing fetched, no
+debrid account asked under `usenet`. An unconditional release rule that requires or
+avoids a protocol or one indexer has the same effect. With `from` set to `usenet` an
+add-on is asked only if it declares a Usenet source or `indexers` names it, and
+torrents that it lists are dropped. The ID of an indexer that was deleted allows
+nobody. Copies that are there already stay and play.
 
 | Request | Result |
 | --- | --- |
@@ -330,7 +359,9 @@ true when the title has a strict pin; a fallback pin does not count.
 `working` is true while its job is queued or running. `found` is true while
 the job waits after its add of a found release did not reach an account,
 for example because the account was full or adds were paced; that is not
-the same as `not-held/no-release` (a search found nothing).
+the same as `not-held/no-release` (a search found nothing). `noSources` is true
+beside that state when the [settings](#where-releases-may-come-from) leave nobody to
+ask for the title's profile.
 `not-held/adds-off` means this server does not add for the title.
 `not-held/left` means that a title that has `left` has no copy that plays, because it went
 or is not the right one: nothing comes in its place, and it is no problem.
@@ -895,7 +926,7 @@ characters read `Release name hidden`; a row whose `name` is hidden has
 read from it. On a `ready` list an eligible
 release with a known source has an opaque `token`. A ruled-out release has
 `reason`, one of `resolution_below`, `resolution_above`,
-`quality_excluded`, `size`, `cam_screener`, `hardcoded_subs`,
+`quality_excluded`, `source_not_allowed`, `size`, `cam_screener`, `hardcoded_subs`,
 `blocked_format`, `release_preference`, `blocked_term_group`,
 `audio_language`, `audio_unverified`, `language`, `fallback_only`,
 `below_minimum_score`, `title_mismatch`, `episode_mismatch`,

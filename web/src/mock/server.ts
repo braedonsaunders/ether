@@ -9844,6 +9844,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
           subscription: sub,
         });
       }
+      case "GET /status/keep":
+        return json({
+          name: "keep",
+          value: { ready: { built: true }, adds: { available: true, kinds: ["realdebrid"] } },
+        });
       case "GET /status/catalog-jobs": {
         if (mockRetier) {
           mockRetier.scanned += 1600;

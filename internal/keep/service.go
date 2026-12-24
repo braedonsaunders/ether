@@ -57,6 +57,9 @@ type Service struct {
 	// HomeWaits are those of the films, as Titles names them, that are in
 	// cinemas and not searched for before they are out at home; optional.
 	HomeWaits func(context.Context, []core.Title) (map[core.RatingKey]HomeWait, error)
+	// NoSources reports whether the settings leave nobody to ask for a title that
+	// is kept with the profile; optional.
+	NoSources func(profile string) bool
 	// Tracks reads the stored probes of files (Media); optional.
 	Tracks func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error)
 	// CatalogTitle, Review and HeldOn serve a candidate review (candidates.go):

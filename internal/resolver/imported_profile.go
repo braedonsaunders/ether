@@ -31,6 +31,7 @@ func cloneImportedProfile(p core.QualityProfile) core.QualityProfile {
 		p.MinCustomFormatScore = &score
 	}
 	p.Upgrade = p.Upgrade.Clone()
+	p.Sources = p.Sources.Clone()
 	if p.Import != nil {
 		imported := *p.Import
 		imported.Groups = slices.Clone(imported.Groups)

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -739,5 +740,62 @@ func TestKindResolverProductionWrapperStackPendingTimedOutAndIndexers(t *testing
 	}
 	if byID["stuck-c"].Status != core.IndexerStatusTimedOut {
 		t.Fatalf("stuck-c status = %+v, want timed_out", byID["stuck-c"])
+	}
+}
+
+// A plugin's search with a profile's name asks only whom that profile allows, whole or
+// streamed. Without a name it scores nothing and leaves nobody out.
+func TestKindResolverIndexerSearchAsksWhoMayServe(t *testing.T) {
+	db, err := store.OpenMemory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var asked [2]atomic.Int64
+	indexer := func(i int) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("t") == "caps" {
+				fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><caps><searching><search available="yes" supportedParams="q"/></searching></caps>`)
+				return
+			}
+			asked[i].Add(1)
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>`)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	indexers := []config.Indexer{
+		{ID: "one", Name: "One", URL: indexer(0).URL, APIKey: "k", Enabled: true},
+		{ID: "two", Name: "Two", URL: indexer(1).URL, APIKey: "k", Enabled: true},
+	}
+	mgr := newznab.NewManager(db, indexers, newznab.Options{})
+	defer mgr.Close()
+	cfg := config.Defaults("")
+	cfg.Indexers = indexers
+	named := cfg.Quality.Profiles[0]
+	named.Name, named.Sources = "Named", &core.ReleaseSources{Indexers: []string{"two"}}
+	cfg.Quality.Profiles = append(cfg.Quality.Profiles, named)
+	kr := NewKindResolver(KindResolverDeps{Indexer: mgr, Resolver: resolver.New(mgr, nil, nil, cfg, resolver.Options{})})
+	for i, tc := range []struct {
+		profile  string
+		stream   bool
+		one, two bool
+	}{{"", false, true, true}, {"Named", false, false, true}, {"Named", true, false, true}} {
+		asked[0].Store(0)
+		asked[1].Store(0)
+		q := core.SourceQuery{Kind: "indexer_search", Query: fmt.Sprintf("song %d", i), Profile: tc.profile, Stream: tc.stream}
+		res, err := kr.ResolveSourcesWithResult(t.Context(), "plugin.example", q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n := 0; tc.stream && !*res.Done && n < 100; n++ {
+			poll := core.SourceQuery{Kind: "indexer_search_results", SearchID: res.SearchID, WaitMS: 5000}
+			if res, err = kr.ResolveSourcesWithResult(t.Context(), "plugin.example", poll); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if one, two := asked[0].Load() > 0, asked[1].Load() > 0; one != tc.one || two != tc.two {
+			t.Errorf("profile %q, streamed %v: one asked %v, two asked %v", tc.profile, tc.stream, one, two)
+		}
 	}
 }

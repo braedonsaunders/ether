@@ -324,6 +324,21 @@ func TestKeptDetailsAndPrivateFields(t *testing.T) {
 	if none["state"] != "not-held/no-release" || none["found"] != false || none["nextAt"] != nil {
 		t.Fatalf("no release %v", none)
 	}
+	// Where the settings leave nobody to ask, it says so instead.
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='4K' WHERE title_key=?`, f.waiting); err != nil {
+		t.Fatal(err)
+	}
+	asked := ""
+	f.svc.NoSources = func(profile string) bool { asked = profile; return true }
+	titleOf := func(key core.RatingKey) map[string]any {
+		return f.call("owner", "GET", "/"+key.String(), 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+	}
+	if got := titleOf(f.waiting); none["noSources"] != nil || got["noSources"] != true || asked != "4K" {
+		t.Fatalf("nobody to ask for %q: %v", asked, got)
+	}
+	if got := titleOf(f.film); got["noSources"] != nil {
+		t.Fatalf("a title with its copy: %v", got)
+	}
 }
 
 // A title with its copy says why nothing better is looked for. With a search under way

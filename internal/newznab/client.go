@@ -3848,6 +3848,7 @@ func (c *Client) backendDependsOnPurpose(ctx context.Context) bool {
 }
 
 func setAddonStreamRefs(rels []core.Release, req core.SearchRequest) {
+	req.Sources = nil // the reference asks one source again, which has served
 	for i := range rels {
 		r := &rels[i]
 		if r.StreamURL == "" || r.GUID == "" {

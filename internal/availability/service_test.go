@@ -125,6 +125,59 @@ func setup(t *testing.T) *fixture {
 func (x *fixture) release(id string) core.Release {
 	return core.Release{ID: id, Name: "Film", Indexer: "Fake", NZBURL: "https://secret.invalid/?apikey=secret"}
 }
+
+// choosyValidator is a resolver whose settings name who may serve.
+type choosyValidator struct {
+	*fakeValidator
+	sources *core.SourcePolicy
+}
+
+func (v choosyValidator) FeedSources() *core.SourcePolicy { return v.sources }
+
+// The feed of an indexer that nobody may use is not read, and says so.
+func TestFeedNobodyMayUse(t *testing.T) {
+	x := setup(t)
+	x.f.sources = []core.ReleaseFeed{
+		{ID: "f", Name: "Fake", Generation: "one", Supported: true, Source: core.IndexerSource{ID: "f", Name: "Fake"}},
+		{ID: "g", Name: "Special", Generation: "one", Supported: true, Source: core.IndexerSource{ID: "g", Name: "Special", OnlyChosen: true}},
+	}
+	polled := func() string {
+		var out []string
+		for _, f := range x.s.PolledFeeds() {
+			out = append(out, f.ID)
+		}
+		return strings.Join(out, " ")
+	}
+	if got := polled(); got != "f g" {
+		t.Fatalf("without settings %q are read", got)
+	}
+	only := func(ids ...string) *core.SourcePolicy {
+		return core.NewSourcePolicy(nil, "", &core.ReleaseSources{Indexers: ids})
+	}
+	for _, tc := range []struct {
+		sources *core.SourcePolicy
+		read    string
+		asked   int
+	}{{nil, "f", 1}, {only("g"), "g", 1}, {only("f", "g"), "f g", 2}, {only("gone"), "", 0}} {
+		x.s.d.Validator, x.f.calls = choosyValidator{x.v, tc.sources}, 0
+		x.now = x.now.Add(24 * time.Hour)
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := polled(); got != tc.read || x.f.calls != tc.asked {
+			t.Errorf("under %q: %q are read with %d requests", tc.sources.Key(), got, x.f.calls)
+		}
+	}
+	for _, f := range x.s.feedSources() {
+		if f.Supported || f.Reason == "" {
+			t.Errorf("%s does not say why it is not read: %+v", f.ID, f)
+		}
+	}
+	if !x.f.sources[0].Supported {
+		t.Error("the indexers' own list was changed")
+	}
+}
+
 func TestFeedLifecycleAndNoEvidenceGate(t *testing.T) {
 	x := setup(t)
 	ctx := t.Context()

@@ -246,12 +246,12 @@ func (pass *resolvePass) settleEmptySlate() passAnswer {
 		// Client/profile restrictions and temporary source skips do not prove
 		// that the title is unavailable for everyone.
 		if !pass.clientRejected && !pass.rescueSkipped && !pass.hasExclude && pass.searchErr == nil && !pass.coverage.Incomplete() {
-			s.setAvailability(pass.ctx, int64(pass.title.Key), false, s.cooloffFor(pass.title))
+			s.setUnavailableFor(pass.ctx, int64(pass.title.Key), pass.search.Sources, s.cooloffFor(pass.title))
 		}
 		if isFreshRelease(pass.title, s.now()) {
 			skey := searchCacheKey(pass.search)
 			s.mu.Lock()
-			if pe, ok := s.searchCache[skey]; ok {
+			if pe, ok := s.searchCache[skey]; ok && pe.req.Sources.Covers(pass.search.Sources) {
 				if capExp := s.now().Add(freshReleaseCooloff); pe.expires.After(capExp) {
 					pe.expires = capExp
 					s.searchCache[skey] = pe
@@ -273,6 +273,9 @@ func (pass *resolvePass) settleEmptySlate() passAnswer {
 			return answered(nil, pass.failed(pass.ctx.Err()))
 		}
 		err := emptyCandidateError(pass.profile.Name, pass.results, pass.trace.Candidates)
+		if nobody := s.nobodyServes(pass.search.Sources); (nobody || pass.search.Sources != nil) && len(pass.results) == 0 || onlyListedSources(pass.trace.Candidates) {
+			err = &core.SourcesError{Profile: pass.profile.Name, Nobody: nobody}
+		}
 		pass.trace.Err = err.Error()
 		return answered(nil, pass.failed(err))
 	}

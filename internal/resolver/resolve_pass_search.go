@@ -152,8 +152,14 @@ func (pass *resolvePass) decideFreshness() passAnswer {
 	// source without a torrent indexer) is a setup problem: say so instead
 	// of "not available", and record nothing about the title.
 	pass.offer = core.PlaybackVersionOffer(pass.ctx, pass.req.Prefer)
-	if pass.prepared == nil && pass.search.AttachedKey == 0 && pass.pin == nil && pass.offer.ID == "" && len(pass.discovered) == 0 && len(pass.library) == 0 {
+	if pass.prepared == nil && pass.search.AttachedKey == 0 && pass.pin == nil && pass.offer.ID == "" && len(pass.library) == 0 &&
+		!slices.ContainsFunc(pass.discovered, s.sourceRule(pass.profile, false).takes) {
 		if err := s.missingSources(); err != nil {
+			pass.trace.Err = err.Error()
+			return answered(nil, err)
+		}
+		if pass.titleChoice == nil && s.nobodyServes(pass.search.Sources) {
+			err := &core.SourcesError{Profile: pass.profile.Name, Nobody: true}
 			pass.trace.Err = err.Error()
 			return answered(nil, err)
 		}
@@ -178,7 +184,7 @@ func (pass *resolvePass) decideFreshness() passAnswer {
 		// viewer gets the plain "can't play right now" answer at once.
 		pass.forceFresh = pass.forceFresh || (!followingSearch && !pass.offerFailed && s.searchNeedsRefresh(pass.ctx, pass.title, pass.search))
 	} else if !pass.forceFresh && !pass.hasExclude && pass.req.Prefer == "" && pass.pin == nil && len(pass.discovered) == 0 && len(pass.library) == 0 && !s.hasRuntimeReprobe(pass.ctx, pass.title.Key) {
-		if e, ok := s.getAvailability(pass.ctx, int64(pass.title.Key)); ok && !e.available {
+		if e, ok := s.availabilityFor(pass.ctx, int64(pass.title.Key), pass.search.Sources); ok && !e.available {
 			// With cached-only off, a remembered unavailable answer older
 			// than unavailableRecheck may predate a download that has since
 			// become ready: skip the fast path and fall through to a fresh
@@ -201,7 +207,7 @@ func (pass *resolvePass) decideFreshness() passAnswer {
 			// unavailable check instead: within the window the remembered
 			// answer still serves (without refreshing its checked time),
 			// past it this Resolve rechecks with a fresh search.
-			if checked, ok := s.lastUnavailableChecked(pass.ctx, int64(pass.title.Key)); ok {
+			if checked, ok := s.lastUnavailableFor(pass.ctx, int64(pass.title.Key), pass.search.Sources); ok {
 				if s.now().Sub(checked) <= unavailableRecheck {
 					if pass.route != nil {
 						pass.route.cooloff = true

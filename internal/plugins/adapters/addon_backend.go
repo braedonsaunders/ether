@@ -831,9 +831,11 @@ func PluginSourceRows(recs []plugins.Record, placed []config.PluginIndexer, with
 		if !ok {
 			p = config.UnplacedPluginPriority
 		}
+		src := r.Manifest.AddonSource()
 		out = append(out, config.Indexer{
 			ID: config.PluginIndexerID(r.ID), Name: r.Name, Kind: config.IndexerKindAddon, Plugin: r.ID,
 			URL: r.SourceURL, Protocol: "torrent", Enabled: on, Priority: p, OwnLibrary: r.Manifest.SourceScope() == "own",
+			NZBs: src != nil && src.Class == "usenet",
 		})
 	}
 	return out

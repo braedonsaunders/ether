@@ -237,6 +237,7 @@ var configChecks = []struct {
 	{"catalog", (*validator).checkCatalog},
 	{"resolver", (*validator).checkResolver},
 	{"quality", (*validator).checkQuality},
+	{"keep", (*validator).checkKeep},
 	{"transcode", (*validator).checkTranscode},
 	{"downloads", (*validator).checkDownloads},
 	{"server", (*validator).checkStreamRetention},
@@ -666,6 +667,36 @@ func (v *validator) checkResolver(cfg config.Config) {
 	}
 }
 
+// releaseSources checks where releases may come from. An id that no indexer has is no
+// mistake: the indexer was deleted, or its plugin is away.
+func (v *validator) releaseSources(field string, s *core.ReleaseSources) {
+	if s == nil {
+		return
+	}
+	if s.From != "" {
+		v.oneOf(field+".from", s.From, core.SourcesDebrid, core.SourcesUsenet)
+	}
+	if len(s.Indexers) > 500 {
+		v.add(field+".indexers", "must have at most 500 entries")
+	}
+	if slices.ContainsFunc(s.Indexers, func(id string) bool { return strings.TrimSpace(id) == "" || len(id) > 200 }) {
+		v.add(field+".indexers", "must be ids of indexers")
+	}
+}
+
+// checkKeep checks the versions the household keeps. There is one as yet.
+func (v *validator) checkKeep(cfg config.Config) {
+	for i, k := range cfg.Keep.Versions {
+		f := fmt.Sprintf("keep.versions[%d]", i)
+		if k.ID != config.KeepVersionHousehold {
+			v.add(f+".id", "must be %q", config.KeepVersionHousehold)
+		} else if i > 0 {
+			v.add(f+".id", "duplicate version %q", k.ID)
+		}
+		v.releaseSources(f+".sources", k.Sources)
+	}
+}
+
 func (v *validator) checkQuality(cfg config.Config) {
 	profiles := map[string]bool{}
 	for i, p := range cfg.Quality.Profiles {
@@ -707,6 +738,7 @@ func (v *validator) checkQuality(cfg config.Config) {
 				v.add(f+".pluginScores", "%s is not a plugin ranking step", id)
 			}
 		}
+		v.releaseSources(f+".sources", p.Sources)
 		if u := p.Upgrade; u != nil {
 			// A target that is none of the profile's qualities is reported where
 			// it matters (core.KeepWhyUnknownTarget), so that the quality order

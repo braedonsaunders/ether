@@ -375,6 +375,8 @@ its credentials in environment variables or separate read-only secret mounts.
 
 An indexer row may set `timeoutSeconds` (0 or omitted = automatic, otherwise 1 to 300),
 the same range as the console. A value from the file shows read-only in the drawer.
+`"onlyWhereChosen": true` keeps an indexer to the quality profiles, and to the kept
+titles, that name it.
 Use `protocol: "torrent"` for Torznab. Newznab and Torznab both use
 `kind: "newznab"` when a kind is specified. Use `passwordFile` for a Usenet
 password or `apiKeyFile` for a debrid or indexer API key. Supply each secret

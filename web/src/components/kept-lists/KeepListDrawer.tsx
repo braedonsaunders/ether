@@ -32,6 +32,7 @@ import {
   type KeptListsAnswer,
 } from "../../lib/keptLists";
 import { Drawer } from "../Drawer";
+import { KEEP_HREF, KeepSwitchLink } from "../keep/KeepCard";
 import {
   KeepListChoice,
   choiceOfDraft,
@@ -436,6 +437,7 @@ function On({
           {line}
         </p>
       ))}
+      {off ? <KeepSwitchLink /> : null}
       <div>
         <p className="font-medium text-fg">{choiceLine(list)}</p>
         <p className="mt-0.5 text-fg-muted">{choiceDetails(list)}</p>
@@ -496,7 +498,7 @@ function Missing({
   // Each is set on a page that only the owner can open.
   const owner = !useAppOptional()?.boot.admins;
   const needs: Record<string, { text: string; to?: string }> = {
-    keep: { text: keepOffLine() },
+    keep: { text: keepOffLine(), to: KEEP_HREF },
     feed: { text: t("An indexer with a release feed"), to: "/sources/indexers" },
     monitor: { text: t("New releases set to “When they can play”"), to: "/services/tmdb" },
     accounts: { text: t("A debrid account that takes kept titles"), to: "/sources/debrid" },

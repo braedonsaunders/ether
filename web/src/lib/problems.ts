@@ -11,7 +11,7 @@ import type { HealthLevel } from "./health";
 import { translateConfigMessage } from "./config-fields";
 import { formatNumber } from "./format";
 import { PROBLEM_TEXT } from "./problemText";
-import { differentTitleReason } from "./quality-fallback";
+import { differentTitleReason, sourcesReason } from "./quality-fallback";
 import { useStreamEvent } from "./stream";
 
 export type ProblemSeverity = "critical" | "warning" | "info";
@@ -178,7 +178,9 @@ export function normalizeProblem(p: Problem): Problem {
 const NO_COPY_FOUND = "No copy was found";
 
 export function problemReason(reason: string): string {
-  return reason === NO_COPY_FOUND ? t("No copy was found") : differentTitleReason(reason) || reason;
+  return reason === NO_COPY_FOUND
+    ? t("No copy was found")
+    : sourcesReason(reason) || differentTitleReason(reason) || reason;
 }
 
 /** Timeline lines the server stores in English, in the active language. */

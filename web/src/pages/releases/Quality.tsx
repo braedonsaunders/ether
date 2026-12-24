@@ -13,8 +13,10 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { ChevronRight, Plus, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { useState } from "react";
+import { useApp } from "../../app-context";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { NumberInput } from "../../components/fields";
+import { KeepCard } from "../../components/keep/KeepCard";
 import { Section, SubtabNav } from "../../components/layout";
 import { SaveBar, useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -23,6 +25,7 @@ import { searchSelectLabels } from "../../i18n/appkit-labels";
 import { ApiError, api } from "../../lib/api";
 import { relativeTime } from "../../lib/format";
 import { keptUseCount, keptUseLabel, profileInUse, useKeptProfiles } from "../../lib/keptProfiles";
+import { sourcesIncomplete } from "../../lib/releaseSources";
 import { itemName } from "../../lib/qualityRanking";
 import { profileUses, tidyLimits, withProfileRenamed, type RuleRef } from "../../lib/qualityRules";
 import { releaseConsole, type QualitySyncReport } from "../../lib/releases";
@@ -50,6 +53,7 @@ import {
   type ResolverPolicy,
 } from "./resolverDraft";
 import { GoneProfile } from "./GoneProfiles";
+import { ProfileSources } from "./ProfileSources";
 import { TrashImport } from "./TrashImport";
 import { RuleEditor, localizedRule, ruleTarget, useRuleNames, type RuleTarget } from "./RuleDrawer";
 import { useQuality, type Quality } from "./useQuality";
@@ -274,6 +278,7 @@ function SyncSection({ quality, onSaved }: { quality: Quality; onSaved: () => Pr
 
 export function QualityTab() {
   const { config, quality, commit, refresh } = useQuality();
+  const { boot } = useApp();
   if (config.error) return <ErrorPanel error={config.error} onRetry={() => void config.reload()} />;
   if (!quality) return <LoadingRows rows={4} />;
   return (
@@ -284,6 +289,7 @@ export function QualityTab() {
         commit={commit}
         refresh={refresh}
       />
+      {config.data && !boot.admins ? <KeepCard config={config.data} onSaved={refresh} /> : null}
       <SyncSection quality={quality} onSaved={refresh} />
       <SourceOrderSection />
       <ConfigSection
@@ -393,6 +399,10 @@ function ProfileList({
       setDrawerTab("limits");
       return;
     }
+    if (sourcesIncomplete(draft.sources)) {
+      setDrawerTab("limits"); // it says there what is missing
+      return;
+    }
     setSaving(true);
     setError(null);
     setErrors({});
@@ -429,7 +439,8 @@ function ProfileList({
         nextErrors.maxSizeMbPerMin ||
         nextErrors.episodeMinSizeMbPerMin ||
         nextErrors.episodeMaxSizeMbPerMin ||
-        nextErrors.releaseRules
+        nextErrors.releaseRules ||
+        Object.keys(nextErrors).some((f) => f.startsWith("sources."))
       ) {
         setDrawerTab("limits");
       }
@@ -640,6 +651,7 @@ function ProfileList({
           ) : undefined
         }
       >
+        {draft && drawerTab === "limits" ? <ProfileSources draft={draft} patch={patch} /> : null}
         {draft ? (
           drawerTab === "tiers" ? (
             <>

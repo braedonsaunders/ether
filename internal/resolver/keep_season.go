@@ -45,7 +45,11 @@ func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepS
 		return nil, core.ErrNotFound
 	}
 	out := make([]core.KeepSeasonReview, len(episodes))
-	err := s.seasonForKeep(ctx, episodes[0].Title, func(ctx context.Context, rank seasonRank) {
+	profiles := make([]string, len(episodes))
+	for i, e := range episodes {
+		profiles[i] = e.Profile
+	}
+	err := s.seasonForKeep(ctx, episodes[0].Title, profiles, func(ctx context.Context, rank seasonRank) {
 		for i, e := range episodes {
 			out[i].Eligible, out[i].Err = rank(ctx, e.Title, e.Profile, &out[i].KeepReview)
 		}
@@ -63,7 +67,7 @@ func (s *Service) SearchSeasonForKeep(ctx context.Context, t *core.Title, profil
 	if _, ok := s.KeepSeason(t); !ok {
 		return s.SearchForKeep(ctx, t, profile)
 	}
-	failed := s.seasonForKeep(ctx, t, func(ctx context.Context, rank seasonRank) {
+	failed := s.seasonForKeep(ctx, t, []string{profile}, func(ctx context.Context, rank seasonRank) {
 		rows, err = rank(ctx, t, profile, nil)
 	})
 	return rows, cmp.Or(failed, err)
@@ -74,8 +78,10 @@ type seasonRank func(context.Context, *core.Title, string, *core.KeepReview) ([]
 
 // seasonForKeep sends the season search for t's season and hands use a
 // function that ranks its rows. The search has keepSearchTime; ranking has
-// the caller's time, so a slow source does not cost the last episodes theirs.
-func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(context.Context, seasonRank)) error {
+// the caller's time, so a slow source does not cost the last episodes theirs. One
+// answer serves episodes of several profiles, so it asks all that one of these may
+// use, and each episode takes what its own may.
+func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []string, use func(context.Context, seasonRank)) error {
 	if core.ExplicitPlay(ctx) {
 		return core.ErrNotFound
 	}
@@ -101,7 +107,9 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(con
 		search, stop := context.WithTimeout(search, keepSearchTime)
 		defer stop()
 		if s.indexer != nil {
-			rows, incomplete = s.askForKeep(search, seasonRequest(t))
+			req := seasonRequest(t)
+			req.Sources = s.keepSourcesOf(profiles)
+			rows, incomplete = s.askForKeep(search, req)
 		}
 		if search.Err() != nil {
 			incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
