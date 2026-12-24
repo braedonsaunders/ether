@@ -15,8 +15,10 @@ import (
 )
 
 // The season search nobody asked for: SearchSeason's search, store and ranking
-// (seasons.go), for the episodes of a season that are missing and due, with few
-// requests (core.WithFewRequests) and never at a person's cost. It does not
+// (seasons.go), once an episode of a season is missing and due, with few
+// requests (core.WithFewRequests) and never at a person's cost. What it finds is
+// ranked for every kept episode of the season without a copy, for it replaces the
+// lists of them all, but it is counted only for those that were due. It does not
 // start while a person's search runs or rests, nor while a list a person's
 // search made can be picked from, because a search that finds something
 // replaces the lists of the whole season. A person's press takes its place at
@@ -172,15 +174,16 @@ type SeasonSearch struct {
 	// Why has the kinds of the sources' refusals (core's KeepCoverage), and
 	// UnaskedNoSource when none could be asked and none refused.
 	Why []string
-	// Ranked are the missing episodes the search was ranked for, with a list or
-	// with nothing found, whether a source answered (Outcome) or not; NotRanked
-	// are the others.
+	// Ranked are the missing episodes that were due and that the search was ranked
+	// for, with a list or with nothing found, whether a source answered (Outcome)
+	// or not; NotRanked are the others.
 	Ranked, NotRanked []core.RatingKey
 }
 
-// SearchSeasonAuto searches a season in the background for those of its missing
-// episodes that are due (SeasonWait.Next), maxSeasonEpisodes at most, those due
-// longest first. The caller leads (Store.AsLeader) and asks for one season at a
+// SearchSeasonAuto searches a season in the background once some of its missing
+// episodes are due (SeasonWait.Next), and ranks what it finds for
+// maxSeasonEpisodes at most: those due, the longest first, then the others
+// without a copy. The caller leads (Store.AsLeader) and asks for one season at a
 // time. It starts only while the season is as the caller saw it (seen, the marks
 // of keep_seasons), else it is ErrStale, and its end is written only by the same
 // leader. What a search did not find is no error.
@@ -214,8 +217,8 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 		return out, err
 	}
 	out := SeasonSearch{Started: true}
-	episodes := s.rankedEpisodes(ctx, season, nil, auto.chosen)
-	if len(episodes) == 0 {
+	episodes := s.rankedEpisodes(ctx, season, nil, slices.Concat(auto.chosen, auto.beside))
+	if !slices.ContainsFunc(episodes, auto.due) { // none that it would be counted for
 		err = s.Store.finishSeason(ctx, season, id, seasonEnd{auto: auto})
 	} else {
 		var end seasonEnd
@@ -227,7 +230,7 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 	out.Outcome, out.NotBefore = auto.outcome, auto.notBefore
 	reached := map[core.RatingKey]bool{}
 	for _, e := range episodes {
-		reached[e.keep.TitleKey] = e.reached
+		reached[e.keep.TitleKey] = e.reached && auto.due(e)
 	}
 	for _, m := range missing {
 		if reached[m.Key] {
@@ -243,10 +246,16 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 // background.
 type automaticStart struct {
 	missing   []MissingEpisode
-	chosen    []seasonEpisode // to be ranked
+	chosen    []seasonEpisode // those due, which it is counted for
+	beside    []seasonEpisode // the season's others without a copy: ranked too
 	notBefore time.Time       // of a start that was refused, or a search that could ask nobody
 	seen      int64
 	outcome   string // of the search, once its end is stored
+}
+
+// due reports whether the search is one for e.
+func (a *automaticStart) due(e seasonEpisode) bool {
+	return slices.ContainsFunc(a.chosen, func(c seasonEpisode) bool { return c.keep.ID == e.keep.ID })
 }
 
 // seasonStarts is when a season was last searched, and for whom.
@@ -328,7 +337,7 @@ func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int
 }
 
 // chooseDue chooses those of the missing episodes that a search that starts now
-// is ranked for. Without one it says when the first is due.
+// is for, and those beside them. Without one it says when the first is due.
 func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automaticStart, kept []seasonEpisode, now time.Time) (bool, error) {
 	waits, err := s.SeasonWaits(ctx, season.show, season.season)
 	if err != nil {
@@ -371,13 +380,36 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	auto.notBefore = time.Time{}
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.TitleKey].Compare(due[b.keep.TitleKey]) })
 	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
-	return true, nil
+	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), auto.due))
+	return true, err
+}
+
+// hasCopySQL is whether the title of a binding b has a copy.
+const hasCopySQL = `b.hold_id IS NOT NULL`
+
+// withoutCopy are those of the kept episodes that have none.
+func (s *Store) withoutCopy(ctx context.Context, kept []seasonEpisode) ([]seasonEpisode, error) {
+	var ids []int64
+	for _, e := range kept {
+		ids = append(ids, e.keep.ID)
+	}
+	has := map[int64]bool{}
+	err := inChunks(ids, func(in string, args []any) error {
+		return s.each(ctx, `SELECT b.keep_id FROM keep_bindings b WHERE b.keep_id`+in+` AND `+hasCopySQL, func(rows *sql.Rows) error {
+			var id int64
+			err := rows.Scan(&id)
+			has[id] = true
+			return err
+		}, args...)
+	})
+	return slices.DeleteFunc(kept, func(e seasonEpisode) bool { return has[e.keep.ID] }), err
 }
 
 // countSeason is what the search that ended at at makes of the episodes' counts.
 // One with an answer counts for those it was ranked for, a person's too. One in
-// the background is a try for all others it was for, and when it could ask
-// nobody, nothing for anyone.
+// the background counts only for those that were due: it is a try for each that it
+// was not ranked for or had no answer for, and when it could ask nobody, nothing
+// for anyone.
 func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd, same []seasonEpisode, at time.Time) (map[core.RatingKey]SeasonWait, error) {
 	out := map[core.RatingKey]SeasonWait{}
 	if end.auto != nil && end.unasked() {
@@ -393,7 +425,7 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 		}
 	}
 	for _, e := range same {
-		if e.reached && end.answered() {
+		if e.reached && end.answered() && (end.auto == nil || end.auto.due(e)) {
 			out[e.keep.TitleKey] = waits[e.keep.TitleKey].after(true, at)
 		}
 	}

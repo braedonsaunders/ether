@@ -328,8 +328,9 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 }
 
 // rankedEpisodes are the maxSeasonEpisodes members nearest to pressed, or
-// without it the first and none with a pin, with their titles, without those that are not out, cannot be read, are kept for
-// another episode than their number has now, or are not of the season after all.
+// without it the first and none with a pin, with their titles, without those that
+// are not out, cannot be read, are kept for another episode than their number has
+// now, or are not of the season after all.
 // They come in the order their titles are locked in.
 func (s Service) rankedEpisodes(ctx context.Context, season seasonKey, pressed *core.Title, members []seasonEpisode) []seasonEpisode {
 	ctx, stop := context.WithTimeout(ctx, seasonTitles)

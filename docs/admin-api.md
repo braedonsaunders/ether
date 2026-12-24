@@ -737,7 +737,10 @@ credentials or cache claims.
 A season search asks the sources once for the whole season of a kept
 episode and makes a list like a candidate review's, packs and single
 episodes, for every kept episode of that season, each by its own keep's
-profile. It starts only when someone asks for it. The two routes take the key
+profile. These routes search only when someone asks for it. The season of a
+kept show Ether also searches by itself; its lists replace the earlier ones,
+and are for each kept episode of the season that has no copy and no strict pin,
+100 at most. The two routes take the key
 of a kept episode, have the same access and the same rules for body and query
 as a candidate review, and leave the title's own review as it is.
 

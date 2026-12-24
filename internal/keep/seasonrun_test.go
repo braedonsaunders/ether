@@ -824,8 +824,13 @@ func TestSeasonsPressed(t *testing.T) {
 func TestSeasonsSearchable(t *testing.T) {
 	h := newHousehold(t)
 	var asked []int
-	offers := h.offers
-	h.offers = func(e core.ListedEpisode) string { asked = append(asked, e.Episode); return offers(e) }
+	search := h.seasons.Search
+	h.seasons.Search = func(ctx context.Context, show core.RatingKey, season int, seen int64, missing []MissingEpisode) (SeasonSearch, error) {
+		for _, m := range missing {
+			asked = append(asked, m.Key.Episode())
+		}
+		return search(ctx, show, season, seen, missing)
+	}
 	h.seasons.Searchable = func(_ context.Context, key core.RatingKey) (bool, error) {
 		if key == core.EpisodeKey(1, 1, 2) {
 			return false, errors.New("not now")
@@ -836,6 +841,28 @@ func TestSeasonsSearchable(t *testing.T) {
 	h.work()
 	if !slices.Equal(asked, []int{3, 4}) || h.missing() != 0 {
 		t.Errorf("asked for %v, %d missing", asked, h.missing())
+	}
+}
+
+// An episode whose own searches are over gets what the search for a newer one
+// finds for it.
+func TestSeasonsOldOneBesideNew(t *testing.T) {
+	h := newHousehold(t)
+	offers := false
+	h.offers = func(e core.ListedEpisode) string {
+		if !offers {
+			return ""
+		}
+		return fmt.Sprintf("e%d:2", e.Episode)
+	}
+	h.keep(1, 2)
+	h.work()
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=3 WHERE title_key=?`, core.EpisodeKey(1, 1, 1)))
+	offers = true
+	h.clock.db = h.clock.db.Add(4 * 24 * time.Hour)
+	h.work()
+	if h.missing() != 0 || len(h.searches) != 2 {
+		t.Errorf("%d missing after %d searches, sent %v", h.missing(), len(h.searches), h.sent)
 	}
 }
 

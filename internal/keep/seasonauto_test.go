@@ -155,8 +155,9 @@ func TestSeasonWaitsEnd(t *testing.T) {
 	}
 }
 
-// Only the missing episodes named are ranked, with few requests, and each is
-// told apart. A person's search counts for all it ranked.
+// Only the missing episodes named are counted, with few requests, and each is
+// told apart; the others are ranked beside them. A person's search counts for all
+// it ranked.
 func TestSeasonAuto(t *testing.T) {
 	f := newAutoFixture(t)
 	f.titles[seasonEp(3)].Released = testEpoch.Add(time.Hour)
@@ -164,13 +165,13 @@ func TestSeasonAuto(t *testing.T) {
 	if !got.Started || got.Outcome != SeasonAnswered || !slices.Equal(got.Ranked, seasonEps(2)) || !slices.Equal(got.NotRanked, seasonEps(3, 4)) {
 		t.Fatalf("%+v", got)
 	}
-	if !reflect.DeepEqual(f.asked, [][]int{{2}}) || !f.few[0] {
+	if !reflect.DeepEqual(f.asked, [][]int{{1, 2}}) || !f.few[0] {
 		t.Errorf("ranked for %v, few %v", f.asked, f.few)
 	}
 	if l := f.read(2); l.State != CandidatesReady || len(l.Eligible) != 3 || l.Eligible[0].Token == "" || !l.NextSearchAt.IsZero() {
 		t.Errorf("the list %+v", l)
 	}
-	if l := f.read(1); l.State != CandidatesNone || !l.Unranked {
+	if l := f.read(1); l.State != CandidatesReady || len(l.Eligible) != 2 {
 		t.Errorf("another's %+v", l)
 	}
 	want := SeasonWait{Searches: 1, Searched: f.clock.db}
@@ -369,6 +370,68 @@ func TestSeasonAutoDue(t *testing.T) {
 	}
 }
 
+// An episode with an allocated key that the show's order does not have is searched
+// for by the number the key was made for.
+func TestSeasonAutoAllocated(t *testing.T) {
+	f := newAutoFixture(t)
+	key := core.RatingKey(core.AllocatedEpisodeBase + 7)
+	f.titles[key] = &core.Title{Key: key, ShowKey: core.ShowKey(5), Type: core.TypeEpisode, Season: 1, Episode: 9, Released: testEpoch.AddDate(-1, 0, 0)}
+	must(f.svc.Keep(t.Context(), Principal{Owner: true, ID: 1}, key))
+	must(f.db.ExecContext(t.Context(), `INSERT INTO catalog_allocated_child(key,show_key,parent_key,kind,season,episode) VALUES(?,?,?,?,1,9)`, key, core.ShowKey(5), core.SeasonKey(5, 1), core.KindEpisode))
+	f.svc.EpisodeNumbers = nil
+	got := must(searchAuto(t.Context(), f.svc, 1, []MissingEpisode{{key, testEpoch.AddDate(-1, 0, 0), testEpoch}}))
+	if !got.Started || !slices.Equal(got.Ranked, []core.RatingKey{key}) {
+		t.Errorf("%+v", got)
+	}
+}
+
+// A search for a new episode is ranked for every other one without a copy: one
+// whose own searches are over gets a list too, and one that has a list keeps what
+// is still there of it. It counts for the new one alone, is one search, and is none
+// when only the others could be ranked.
+func TestSeasonAutoBeside(t *testing.T) {
+	ctx := t.Context()
+	f := newAutoFixture(t)
+	f.keep(4)
+	first := f.press(1) // 1 to 4; a release of a list can be barred for days
+	pin := func(n int) {
+		must(f.db.ExecContext(ctx, `INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'p','{}',1)`, seasonEp(n)))
+	}
+	pin(3)
+	trackedCopy(t, f.s, 99, "p", "a", "item")
+	must(f.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=(SELECT MAX(id) FROM keep_holds) WHERE title_key=?`, seasonEp(4)))
+	must(f.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=3 WHERE title_key=?`, seasonEp(1)))
+	must(f.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0 WHERE title_key=?`, seasonEp(2)))
+	f.clock.db = f.clock.db.Add(candidateWindow)
+	before := map[int]SeasonWait{1: f.wait(1), 3: f.wait(3), 4: f.wait(4)}
+	got := f.auto(1, 2, 3)
+	if !got.Started || !slices.Equal(got.Ranked, seasonEps(2)) || !slices.Equal(got.NotRanked, seasonEps(1, 3)) || f.searched.Load() != 2 || !slices.Equal(f.asked[1], []int{1, 2}) {
+		t.Fatalf("%+v, ranked for %v", got, f.asked)
+	}
+	if l := f.read(1); l.State != CandidatesReady || !slices.Equal(names(l.Eligible), names(first.Eligible)) {
+		t.Errorf("one whose searches are over: %+v", l)
+	}
+	if w := f.wait(2); w.Searches != 1 || !w.Searched.Equal(f.clock.db) {
+		t.Errorf("the new one: %+v", w)
+	}
+	for n, w := range before {
+		if now := f.wait(n); now != w {
+			t.Errorf("episode %d: %+v, was %+v", n, now, w)
+		}
+	}
+	for _, n := range []int{3, 4} {
+		if l := f.read(n); len(l.Eligible) != 0 {
+			t.Errorf("episode %d has %+v", n, l)
+		}
+	}
+
+	pin(2)
+	f.clock.db = f.clock.db.Add(4 * 24 * time.Hour)
+	if got := f.auto(2); !got.Started || len(got.Ranked) != 0 || f.searched.Load() != 2 {
+		t.Errorf("only others can be ranked: %+v, %d searches", got, f.searched.Load())
+	}
+}
+
 // Seven tries without an answer are one search with the next start.
 func TestSeasonAutoTries(t *testing.T) {
 	f := newAutoFixture(t)
@@ -391,7 +454,8 @@ func TestSeasonAutoTries(t *testing.T) {
 	}
 }
 
-// More than a search ranks: the next one is for the others alone.
+// More than a search ranks: the next one is for the others, and ranks those of
+// the first in the places that are left.
 func TestSeasonAutoMany(t *testing.T) {
 	f := newAutoFixture(t)
 	var all []int
@@ -411,7 +475,7 @@ func TestSeasonAutoMany(t *testing.T) {
 	}
 	f.clock.db = f.clock.db.Add(seasonPace)
 	second := f.auto(all...)
-	if !slices.Equal(second.Ranked, seasonEps(all[maxSeasonEpisodes:]...)) || !slices.Equal(f.asked[1], all[maxSeasonEpisodes:]) {
+	if !slices.Equal(second.Ranked, seasonEps(all[maxSeasonEpisodes:]...)) || !slices.Equal(f.asked[1], slices.Concat(all[:2*maxSeasonEpisodes-len(all)], all[maxSeasonEpisodes:])) {
 		t.Errorf("then %v ranked for %v", second.Ranked, f.asked[1])
 	}
 	f.clock.db = f.clock.db.Add(seasonPace)
