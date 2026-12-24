@@ -30,6 +30,7 @@ func cloneImportedProfile(p core.QualityProfile) core.QualityProfile {
 		score := *p.MinCustomFormatScore
 		p.MinCustomFormatScore = &score
 	}
+	p.Upgrade = p.Upgrade.Clone()
 	if p.Import != nil {
 		imported := *p.Import
 		imported.Groups = slices.Clone(imported.Groups)
@@ -46,6 +47,11 @@ func mergeRefreshedProfile(saved core.QualityProfile, guide core.QualityProfile)
 	next.AllowedQualities = guide.AllowedQualities
 	next.QualityOrder = guide.QualityOrder
 	next.MinCustomFormatScore = guide.MinCustomFormatScore
+	// Off stays off with all that is beside it: whether a person said it or an earlier
+	// guide is not written down, and to replace nothing is the safe side.
+	if saved.Upgrade.On() {
+		next.Upgrade = guide.Upgrade
+	}
 	next.MinHeight, next.MaxHeight = guide.MinHeight, guide.MaxHeight
 	next.AllowHDR, next.AllowDolbyVision = guide.AllowHDR, guide.AllowDolbyVision
 	next.ConfiguredMinHeight, next.ConfiguredMaxHeight, next.CeilingSource, next.SelectionKey = 0, 0, "", ""

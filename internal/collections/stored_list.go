@@ -1,0 +1,158 @@
+package collections
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+var (
+	// ErrNoList is returned for a collection that does not show everybody the
+	// same titles of a list (KeepableList).
+	ErrNoList = errors.New("the collection is not a list of titles")
+	// Why it is not: it is a viewer's own; it has a chart, the catalogue or an add-on
+	// among its sources, or none; it differs by viewer; or it changes by itself.
+	ErrPrivateList  = fmt.Errorf("%w: it is private", ErrNoList)
+	ErrOtherSources = fmt.Errorf("%w: it is not made of lists", ErrNoList)
+	ErrPerViewer    = fmt.Errorf("%w: it differs by viewer", ErrNoList)
+	ErrChangingList = fmt.Errorf("%w: it changes by itself", ErrNoList)
+	// ErrListNotBuilt is returned while the stored members are not those of the
+	// collection as it stands: it was never built, or edited since.
+	ErrListNotBuilt = errors.New("the collection is not built yet")
+)
+
+// StoredList is what a collection shows by its last build.
+type StoredList struct {
+	Name   string
+	Titles []core.RatingKey // films and shows, in the collection's order
+	// Built is when the build was stored, in seconds. A build that failed or
+	// was refused does not move it, one that changed nothing does, and so does one
+	// from a list's answer that is still cached (cachedExternal).
+	Built int64
+	// Origin names the lists the titles come from. Titles picked by hand do not
+	// count: one more of them is a change of the list, not another list.
+	Origin string
+	// Partial: for this build a list could not be read to its end, or not all of its
+	// titles were matched yet. A later one has the rest.
+	Partial bool
+	ByHand  bool // every title is picked by hand
+}
+
+// listKinds are the sources that are lists somebody keeps.
+var listKinds = map[string]bool{
+	"titles": true, "traktList": true, "mdblist": true, "letterboxdList": true,
+	"anilistList": true, "stevenlu": true, "tmdbUserList": true,
+}
+
+// KeepableList is nil for a collection that is made of lists only and shows every
+// viewer the same titles until it is built again, else why it is not that (ErrNoList).
+// A viewer's own collection is nobody else's.
+func KeepableList(sp core.CollectionSpec) error {
+	perViewer := func(r core.CollectionRule) bool { return ruleFields[r.Field] == classBool }
+	switch {
+	case sp.OwnerUserID != 0:
+		return ErrPrivateList
+	case len(sp.Sources) == 0 || slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return !listKinds[src.Kind] }):
+		return ErrOtherSources
+	case sp.Sort == "personal" || slices.ContainsFunc(sp.Rules, perViewer) || slices.ContainsFunc(sp.Exclude, perViewer):
+		return ErrPerViewer
+	case rotatingCollection(sp) || includesFuture(sp) || sp.Sort == "random":
+		return ErrChangingList
+	}
+	return nil
+}
+
+// WithReader names who reads collections as lists. mayChange is asked before a
+// person or an app changes which titles a collection has, or deletes it, and
+// deleted is told once it is gone.
+func WithReader(mayChange func(ctx context.Context, id int64) error, deleted func(ctx context.Context, id int64)) Option {
+	return func(s *Service) { s.mayChange, s.deleted = mayChange, deleted }
+}
+
+// MayChange is nil if whoever reads the collection as a list lets it be changed.
+func (s *Service) MayChange(ctx context.Context, id int64) error {
+	if s.mayChange == nil {
+		return nil
+	}
+	return s.mayChange(ctx, id)
+}
+
+// ReadStoredList reads the titles a collection shows and the build they are of, from what
+// is stored. It builds nothing and asks no source.
+func (s *Service) ReadStoredList(ctx context.Context, id int64) (StoredList, error) {
+	// Titles and build from one moment: a build may be stored meanwhile.
+	tx, err := store.BeginSnapshot(ctx, s.db)
+	if err != nil {
+		return StoredList{}, err
+	}
+	defer tx.Rollback()
+	var out StoredList
+	var raw, hash string
+	var partial int
+	var owner int64
+	err = tx.QueryRowContext(ctx, `SELECT spec_json,last_built_at,build_hash,partial_build,owner_user_id FROM collections_specs WHERE id=?`, id).Scan(&raw, &out.Built, &hash, &partial, &owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return StoredList{}, core.ErrNotFound
+	}
+	if err != nil {
+		return StoredList{}, err
+	}
+	var sp core.CollectionSpec
+	if err := json.Unmarshal([]byte(raw), &sp); err != nil {
+		return StoredList{}, err
+	}
+	out.Name, sp.OwnerUserID = sp.Name, owner
+	if err := KeepableList(sp); err != nil {
+		return StoredList{}, err
+	}
+	if out.Built == 0 || hash == "" {
+		return StoredList{}, ErrListNotBuilt
+	}
+	out.Partial = partial != 0
+	out.Origin, out.ByHand = listOrigin(sp.Sources)
+	// The members are stored before the collection's own limit.
+	rows, err := tx.QueryContext(ctx, `SELECT key FROM collections_members WHERE spec_id=? AND shared=1 ORDER BY pos LIMIT ?`, id, collectionReadLimit(sp))
+	if err != nil {
+		return StoredList{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return StoredList{}, err
+		}
+		if k := key.Kind(); k == core.KindMovie || k == core.KindShow {
+			out.Titles = append(out.Titles, key)
+		}
+	}
+	return out, rows.Err()
+}
+
+// listOrigin is a digest of the sources from outside, whatever their order. It
+// leaves out what a build or a person writes beside a list's address: labels.
+func listOrigin(sources []core.CollectionSource) (origin string, byHand bool) {
+	var lists []string
+	for _, src := range sources {
+		if src.Kind == "titles" {
+			continue
+		}
+		src.Label, src.Keys = "", nil
+		b, _ := json.Marshal(src)
+		lists = append(lists, string(b))
+	}
+	if len(lists) == 0 {
+		return "picked", true
+	}
+	slices.Sort(lists)
+	b, _ := json.Marshal(slices.Compact(lists))
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16]), false
+}

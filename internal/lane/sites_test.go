@@ -24,7 +24,7 @@ var siteHomes = map[Site]string{
 	SiteADAcquire:         "debrid/alldebrid.go allDebrid.acquire",
 	SiteRDFindOther:       "debrid/realdebrid.go realDebrid.findOther",
 	SiteRDFind:            "debrid/realdebrid.go realDebrid.Find 2", // known miss, then the foreground read
-	SiteRDFindSince:       "debrid/realdebrid.go realDebrid.reconcileAdd",
+	SiteRDFindSince:       "debrid/realdebrid.go realDebrid.findUnconfirmed",
 	SiteADFind:            "debrid/alldebrid.go allDebrid.Find",
 	SiteFindBackground:    "debrid/service.go Service.acquireOn",
 	SiteQueue:             "debrid/service.go Service.QueueDownload",
@@ -36,6 +36,7 @@ var siteHomes = map[Site]string{
 	SiteOnDemandRenew:     "debrid/engine.go remoteFile.renewExpiredLink",
 	SiteListWarm:          "debrid/indexer.go Indexer.warmAccountLists",
 	SiteSeasonPack:        "debrid/indexer.go Indexer.SearchWith",
+	SiteKeepSeason:        "debrid/indexer.go Indexer.Search",
 	SiteHintsPlay:         "debrid/cache_hints.go Indexer.askCacheHints",
 	SiteHintsSearch:       "debrid/indexer.go Indexer.FinishSearch",
 	SiteShare:             "newznab/api_limits.go Client.speculativeRoom",

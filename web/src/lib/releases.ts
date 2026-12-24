@@ -414,6 +414,20 @@ export type QualityImportSource = {
   sync?: boolean;
 } & ({ profile: string; json?: undefined } | { json: string; profile?: undefined });
 
+/** A Radarr or Sonarr connection quality profiles can be imported from. */
+export interface ArrQualityConnection {
+  id: string;
+  app: StarrApp;
+  name: string;
+}
+
+/** One profile of a connection as Ether would add it, or why it can't. */
+export interface ArrImportPreview {
+  id: string;
+  plan?: QualityImportPlan;
+  error?: string;
+}
+
 /** Profile names the server understands beside the configured ones. */
 export const PROFILE_NONE = "none";
 export const PROFILE_DOWNLOAD = "download";
@@ -560,6 +574,26 @@ export const releaseConsole = {
     }),
   importProfile: (source: QualityImportSource, name: string) =>
     post<{ name: string; formatsAdded: number }>("/quality-import", { ...source, name }),
+  arrConnections: async (signal?: AbortSignal) =>
+    (await apiFetch<{ items: ArrQualityConnection[] | null }>(`${base}/arr`, { signal })).items ??
+    [],
+  arrProfiles: (connection: string, signal?: AbortSignal) =>
+    apiFetch<TrashProfileList>(`${base}/arr/${encodeURIComponent(connection)}/profiles`, {
+      signal,
+    }),
+  previewArrImport: async (connection: string, profiles: string[], signal?: AbortSignal) =>
+    (
+      await apiFetch<{ items: ArrImportPreview[] }>(
+        `${base}/arr/${encodeURIComponent(connection)}/preview`,
+        { method: "POST", body: JSON.stringify({ profiles }), signal },
+      )
+    ).items,
+  /** Adds all of the profiles, or none. */
+  importArrProfiles: (connection: string, profiles: { id: string; name: string }[]) =>
+    post<{ names: string[]; formatsAdded: number }>(
+      `/arr/${encodeURIComponent(connection)}/import`,
+      { profiles },
+    ),
   /** Run the automatic guide sync once and return what it changed. */
   syncQuality: () => post<QualitySyncReport>("/quality/sync", {}),
 };

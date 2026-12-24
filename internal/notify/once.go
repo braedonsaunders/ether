@@ -37,24 +37,14 @@ func (s *Service) EmitOnce(ctx context.Context, key string, e Event) (bool, erro
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
-	for _, c := range selected {
-		if err := enqueueWith(ctx, tx, c, e, s.opts.Now()); err != nil {
-			return false, err
-		}
-	}
-	published := false
-	if len(selected) > 0 {
-		if published, err = s.wakeTx(ctx, tx); err != nil {
-			return false, err
-		}
+	published, err := s.enqueue(ctx, tx, selected, e)
+	if err != nil {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
-	if len(selected) > 0 {
-		s.wakeAfter(ctx, published)
-	}
-	s.publishEvent(e)
+	s.emitted(ctx, selected, e, published)
 	return true, nil
 }
 

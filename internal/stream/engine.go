@@ -50,8 +50,9 @@ type Options struct {
 	// WantLayout skips background discovery for releases that cannot save layouts.
 	WantLayout func(releaseID string) bool
 	OnLayout   func(releaseID string, l vault.Layout)
-	OnMissing  func(releaseID string)
-	OnHealthy  func(releaseID string)
+	// OnMissing names the article by its message ID.
+	OnMissing func(releaseID, article string)
+	OnHealthy func(releaseID string)
 	// DiscLayoutCacheDir persists expensive full RAR member listings used by
 	// disc navigation. Empty disables it.
 	DiscLayoutCacheDir string
@@ -642,7 +643,7 @@ func (e *Engine) reportOpenedLayout(p *plan, releaseID, feedbackID string) {
 			rel.refs++
 			e.wg.Go(func() {
 				defer e.release(rel)
-				if l := p.vaultLayout(e.ctx, releaseID); l != nil && e.ctx.Err() == nil {
+				if l, _ := p.vaultLayout(e.ctx, releaseID); l != nil && e.ctx.Err() == nil {
 					cb(feedbackID, *l)
 				}
 			})

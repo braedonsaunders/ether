@@ -1121,8 +1121,9 @@ add before saving:
   TRaSH score set: **Added** formats join the profile's **Custom formats**,
   **Already saved** ones are reused unchanged, and any Ether can't evaluate
   (indexer flags, for example) are listed but left out;
-- what doesn't carry over. Upgrade and cutoff settings don't apply, because
-  Ether picks the best release each time something plays. Qualities with no
+- what doesn't carry over. Upgrade and cutoff settings are imported, but only
+  count for titles you keep, because Ether picks the best release each time
+  something plays. Qualities with no
   streaming equivalent, such as Raw-HD or SDTV, are skipped. Radarr's
   "Original" language rule isn't a hard filter in Ether.
 
@@ -1139,6 +1140,31 @@ import the profile again. The preview refuses a profile whose minimum format sco
 higher than the formats it could import, because no release could ever satisfy
 it.
 
+### Import from Sonarr or Radarr
+
+If Sonarr or Radarr is connected under **Integrations**, choose **Add profile ›
+From Sonarr or Radarr**. Pick the connection and one or more of its quality
+profiles, choose **Preview**, and check each one before you choose **Add
+profile**. One that can't be added says why and is left out.
+
+Ether reads the qualities with their order, groups and cutoff, the upgrade
+settings, the scores, the custom formats that score something in the profile
+and Radarr's profile language. It changes nothing in Sonarr or Radarr.
+
+A custom format is only taken over if Ether can match every condition in it.
+Otherwise it is listed with the reason and left out, because it would match
+other releases than it does there. That applies to indexer flags, Sonarr's
+release type, Radarr's release year, Radarr's quality modifiers other than
+remux, and languages Ether doesn't recognise. The profile is added without
+those formats. Only a profile with no quality Ether can play can't be added.
+
+These profiles aren't kept in sync. If you import one again, you get a second
+profile under another name, and the first stays as you left it. Only the server
+owner can import from a connection.
+
+A profile copied out of Sonarr's or Radarr's API can't be pasted: it names its
+custom formats only by a number of that server.
+
 ### Keep imported profiles in sync
 
 **Releases › Profiles › Keep imported profiles in sync** updates profiles
@@ -1151,10 +1177,36 @@ quality definition and custom format scores exactly, so formats the guide adds
 are added and formats it removes are removed. The shared custom format
 definitions for that profile are updated too; definitions the sync owns and no
 profile uses are removed, while formats you created by hand are left alone.
+The sync also sets the profile's **Better copies for kept titles** again, except
+that off stays off: a profile that replaces no kept copies keeps all four settings.
 Profiles that are not imported, or that could not be fetched completely, are
 not changed. **Sync now** runs the same update immediately, even while the
 automatic sync is off, for owners who prefer to take guide changes when they
 choose.
+
+## Better copies for kept titles
+
+Open a profile under **Releases › Profiles** and look for **Better copies for
+kept titles**. It says when Ether replaces the copy of a title that you keep with
+this profile. Playing doesn't use it.
+
+- **Replace kept copies with better ones** is on unless you switch it off.
+- **Stop at quality**: from this quality on, no higher one is wanted. By default
+  that is the best one in the profile's list.
+- **Go on until score**: Ether keeps looking for a better score until this one is
+  reached. Left empty, it does so only while a better quality is wanted. The score
+  is the one that the profile's **Minimum score** goes by, under **Scoring**.
+- **Smallest gain** is by how much a score has to be higher.
+
+If the quality to stop at is not in the list, for example after an import, the
+profile shows a warning, and nothing is replaced until you choose another one.
+For an imported profile a sync sets all of this again, except that off stays off.
+
+The page of a kept film or episode shows its copy under **Kept copy**, and what
+the profile still wants. **Look for a better copy** searches once. The title
+keeps its copy until a better one is there, and says afterwards whether there was
+one. If Ether may not replace the copy, it says why: you picked it yourself, for
+example. This needs permission to manage Sources.
 
 ## How releases are ranked
 

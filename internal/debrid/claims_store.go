@@ -255,6 +255,10 @@ type claimOpKindKey struct{}
 // test machine loses no statement to the deadline.
 var claimStatementTimeout = claimWriteTimeout
 
+// RaiseClaimDeadlineForTests is that for the tests of other packages. Call
+// it before any service is made.
+func RaiseClaimDeadlineForTests() { claimStatementTimeout = 10 * time.Second * raceSlowdown }
+
 func claimWriterTimeout(db *sql.DB, base time.Duration) time.Duration {
 	if store.DialectOf(db) == store.Postgres && base < claimPostgresWriteTimeout {
 		return claimPostgresWriteTimeout

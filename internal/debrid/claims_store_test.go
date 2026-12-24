@@ -30,7 +30,7 @@ var claimStatementTimeoutDefault = claimStatementTimeout
 // deadline and be lost (counted, by design), which says nothing about what
 // they check. Each writer here gets a generous deadline; the test of the
 // deadline itself sets the real one.
-func init() { claimStatementTimeout = 10 * time.Second * raceSlowdown }
+func init() { RaiseClaimDeadlineForTests() }
 
 // flushClaims waits until every statement queued before it has run. Only
 // tests wait for the writer this way.

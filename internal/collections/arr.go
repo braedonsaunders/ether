@@ -93,19 +93,7 @@ func arrRequest(ctx context.Context, a config.ArrIntegration, method, endpoint s
 }
 
 func readArr(ctx context.Context, a config.ArrIntegration) ([]ArrItem, error) {
-	data, err := arrRequest(ctx, a, http.MethodGet, a.ListURL(), nil, maxArrBodyBytes)
-	if err != nil {
-		var status ArrHTTPError
-		if errors.As(err, &status) {
-			if status.Status == http.StatusUnauthorized || status.Status == http.StatusForbidden {
-				return nil, fmt.Errorf("%s didn't accept that API key", a.Brand())
-			}
-			return nil, fmt.Errorf("%s didn't return its library. Check the server address", a.Brand())
-		}
-		return nil, err
-	}
-	// Reject malformed, truncated or null responses before changing membership.
-	return decodeArrList[ArrItem](data, fmt.Errorf("%s didn't return a valid library", a.Brand()))
+	return readArrLibrary[ArrItem](ctx, a)
 }
 
 // TestArr reads the same list as a sync and only counts entries.

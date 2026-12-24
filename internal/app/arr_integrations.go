@@ -14,6 +14,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/google/uuid"
 )
@@ -28,6 +30,10 @@ func (c *librariesConsole) arrIntegrationsHandler() http.Handler {
 	mux.HandleFunc("POST /title/state", c.arrTitleFacts)
 	mux.HandleFunc("PUT /kind/{kind}", c.setArrKindEnabled)
 	mux.HandleFunc("PUT /{connection}", c.saveArrIntegration)
+	mux.HandleFunc("GET /{connection}/keep", c.arrImport)
+	mux.HandleFunc("POST /{connection}/keep", c.arrImport)
+	mux.HandleFunc("POST /{connection}/keep/confirm", c.arrImport)
+	mux.HandleFunc("DELETE /{connection}/keep", c.arrImport)
 	mux.HandleFunc("POST /{connection}/remove", c.deleteArrIntegration)
 	mux.HandleFunc("DELETE /{connection}", c.deleteArrIntegration)
 	return mux
@@ -41,6 +47,31 @@ func (a *App) arrConnection(source string) (config.ArrIntegration, bool) {
 		}
 	}
 	return config.ArrIntegration{}, false
+}
+
+// arrQualityConnections are the connections a quality profile can come from.
+// They are named without their address and key.
+func (a *App) arrQualityConnections() []resolver.ArrConnection {
+	out := []resolver.ArrConnection{}
+	for _, row := range a.cfg.Read().ArrIntegrations {
+		if !row.Disabled {
+			out = append(out, resolver.ArrConnection{ID: row.ID, App: row.Kind, Name: row.Name})
+		}
+	}
+	return out
+}
+
+func (a *App) readArrQuality(ctx context.Context, connection string, formats bool) (resolver.ArrQuality, error) {
+	row, ok := a.arrConnection(connection)
+	if !ok {
+		return resolver.ArrQuality{}, core.ErrNotFound
+	}
+	out := resolver.ArrQuality{App: row.Kind}
+	var err error
+	if out.Profiles, err = collections.ReadArrQualityProfiles(ctx, row); err == nil && formats {
+		out.Formats, err = collections.ReadArrCustomFormats(ctx, row)
+	}
+	return out, err
 }
 
 type arrIntegrationDTO struct {
@@ -274,6 +305,11 @@ func (c *librariesConsole) changeArrIntegration(w http.ResponseWriter, r *http.R
 		}
 		a.publishLibrarySections()
 		a.wakeCatalogueSync()
+		if s := a.keptService(); s != nil { // not in the transaction, whose locks come after the import's
+			if err := s.StopImport(ctx, keep.Principal{Owner: true}, id); err != nil && !errors.Is(err, keep.ErrPending) {
+				a.log.Warn("could not end the import of a deleted connection", "err", err)
+			}
+		}
 		libJSON(w, http.StatusOK, a.cleanDeletedArr(ctx, deleted, registrations))
 	default:
 		if a.arrDownloads != nil {

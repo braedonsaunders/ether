@@ -117,8 +117,8 @@ func (v patientVault) AddAliases(ctx context.Context, key vault.Key, aliases []v
 	return v.Store.(vault.AliasOutcomes).AddAliases(ctx, key, aliases)
 }
 
-func (v patientVault) ForgetRejected(ctx context.Context, releaseID string) ([]vault.ForgottenRecord, error) {
-	return v.Store.(vault.RejectedForget).ForgetRejected(ctx, releaseID)
+func (v patientVault) ForgetRejected(ctx context.Context, releaseID string, also func(*sql.Tx, []vault.ForgottenRecord) error) ([]vault.ForgottenRecord, error) {
+	return v.Store.(vault.RejectedForget).ForgetRejected(ctx, releaseID, also)
 }
 
 func (v patientVault) ByNZBName(ctx context.Context, name string, size int64) (vault.Key, bool, error) {
