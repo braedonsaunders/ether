@@ -40,6 +40,9 @@ type Evidence struct {
 	// Reviewed reads each title's last candidate review time (ReviewedAt),
 	// never the list itself.
 	Reviewed bool
+	// StateOnly leaves out of the rows what their State, Active and Story do not need:
+	// open adds and failed opens. That a title rests is on its Entry alone (Left).
+	StateOnly bool
 }
 
 type Page struct {
@@ -610,12 +613,20 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 			return nil, nil, err
 		}
 	}
-	notes, err := s.openFailedNotes(ctx, where, args...)
-	if err != nil {
-		return nil, nil, err
+	var notes map[[2]int64]openFailedNote
+	if !e.StateOnly {
+		if notes, err = s.openFailedNotes(ctx, where, args...); err != nil {
+			return nil, nil, err
+		}
 	}
 	sent := map[key]map[int64]time.Time{} // the open adds by job
-	err = each(openAddsSQL+where+`)`, func(rows *sql.Rows) error {
+	open := func(scan func(*sql.Rows) error) error {
+		if e.StateOnly {
+			return nil
+		}
+		return each(openAddsSQL+where+`)`, scan)
+	}
+	err = open(func(rows *sql.Rows) error {
 		var k key
 		var job int64
 		var at any
@@ -641,13 +652,15 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		return nil, nil, err
 	}
 	rests := map[int64]bool{}
-	if err := each(`SELECT b.keep_id FROM keep_bindings b`+where+` AND `+restsSQL("b.keep_id"), func(rows *sql.Rows) error {
-		var id int64
-		err := rows.Scan(&id)
-		rests[id] = true
-		return err
-	}); err != nil {
-		return nil, nil, err
+	if !e.StateOnly {
+		if err := each(`SELECT b.keep_id FROM keep_bindings b`+where+` AND `+restsSQL("b.keep_id"), func(rows *sql.Rows) error {
+			var id int64
+			err := rows.Scan(&id)
+			rests[id] = true
+			return err
+		}); err != nil {
+			return nil, nil, err
+		}
 	}
 	var out []TitleRow
 	for _, b := range bindings {

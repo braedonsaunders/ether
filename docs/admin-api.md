@@ -1264,6 +1264,44 @@ one.
   availability are not brought over.
 - A second import brings in what is new.
 
+## Calendar
+
+`GET /ether/api/calendar/` returns the dated episodes, announced seasons and movies between two
+days. An owner token needs full access, an administrator `library.view`. It asks no account or
+indexer, and changes nothing: a look at the calendar makes nobody follow a show.
+
+| Parameter | Meaning |
+| --- | --- |
+| `from`, `to` | Days as `YYYY-MM-DD`, at most 100 days; by default six weeks from a week ago |
+| `viewer` | A viewer's ID, or left out for the household |
+| `types` | `show` or `movie`, or left out for both |
+| `movies` | `foryou` (default), `popular`, `watchlist` or `hidden` |
+| `kept` | `only` for nothing but what is kept |
+| `tz` | The time zone that says which day is today |
+
+While Keep is on, and for a caller with `sources.view`, kept titles are included. They are on the
+calendar of every viewer whose own limits allow them. The answer has `kept: true` when something
+is kept at all, and an entry that is wanted kept has `kept` beside its `state`. `state` says
+whether it is out and can be played, `kept` how Keep stands with it:
+
+| `kept` | Meaning |
+| --- | --- |
+| `here` | An account holds its copy |
+| `coming` | Being looked for, downloading, waiting, tried again by itself or not confirmed yet; also an episode that just aired |
+| `missing` | Nothing was found, adding is off, nothing looks for it any more by itself, or it needs you |
+| `unreleased` | Not released or not aired |
+
+- An episode that its show does not want has no `kept`, nor has a title that has left its lists,
+  even if a copy is still held.
+- A kept movie stands once, at the day it is out at home, or in cinemas while that is not known
+  or comes more than a year later.
+  `release` is `digital` or `cinema`; it is left out when only a television date is known. It is
+  included with `foryou` and with `kept=only`; `popular` and `watchlist` keep their meaning.
+- An episode without a date of its own is on no day.
+- `truncated` says that there may be more than the 2,500 entries of an answer. What is only kept
+  makes room for what somebody follows.
+- The entries can be two minutes old. `kept` is read for each answer.
+
 ## Manage viewers
 
 These writes use a full owner API token. Paired MCP clients with full access

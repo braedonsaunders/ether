@@ -351,19 +351,29 @@ func (s *Store) findShow(ctx context.Context, key core.RatingKey) (showRow, erro
 	return s.readShow(ctx, k.ID)
 }
 
-var showSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason<>'` + ReasonLeft + `') FROM keep_titles WHERE scope='show' AND id=?`
+var (
+	showColumnsSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason<>'` + ReasonLeft + `') FROM keep_titles`
+	showSQL        = showColumnsSQL + ` WHERE scope='show' AND id=?`
+)
 
 // readShow reads a show; one that is not there is gone.
 func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
-	sh := showRow{id: id}
+	sh, err := scanShow(s.db.QueryRowContext(ctx, showSQL, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return showRow{id: id, gone: true}, nil
+	}
+	if err != nil {
+		return showRow{}, fmt.Errorf("keep: show %d: %w", id, err)
+	}
+	return sh, nil
+}
+
+// scanShow scans showColumnsSQL.
+func scanShow(row interface{ Scan(...any) error }) (sh showRow, err error) {
 	var monitor, narrowed string
 	var created int64
 	var wished bool
-	err := s.db.QueryRowContext(ctx, showSQL, id).Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.kept, &wished)
-	if errors.Is(err, sql.ErrNoRows) {
-		sh.gone = true
-		return sh, nil
-	}
+	err = row.Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.kept, &wished)
 	if err == nil {
 		err = json.Unmarshal([]byte(monitor), &sh.policy)
 	}
@@ -373,7 +383,7 @@ func (s *Store) readShow(ctx context.Context, id int64) (showRow, error) {
 		sh.narrowed = &before.Policy
 	}
 	if err != nil {
-		return showRow{}, fmt.Errorf("keep: show %d: %w", id, err)
+		return showRow{}, err
 	}
 	// Without a time every dated episode would be new.
 	if sh.policy.Future && sh.policy.Since.IsZero() {

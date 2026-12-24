@@ -33,6 +33,9 @@ func (p Principal) allows(permission string) bool {
 	return p.Owner || p.ID > 0 && p.Role.Has(permission)
 }
 
+// MayView reports whether p may see what is kept.
+func (p Principal) MayView() bool { return p.allows("sources.view") }
+
 func (p Principal) reason() Reason {
 	return Reason{Reason: "owner", Source: strconv.FormatInt(p.ID, 10)}
 }

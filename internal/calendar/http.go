@@ -15,12 +15,13 @@ import (
 //	&viewer=12                       one viewer (default: the whole household)
 //	&types=movie|show                one kind (default: both)
 //	&movies=foryou|popular|watchlist|hidden
+//	&kept=only                       only what is kept
 //	&tz=America/Toronto              which day is today (default UTC)
 func (s *Service) Handler() http.Handler {
 	mux := &route.Mux{}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Query()
-		q := Query{Types: p.Get("types"), Movies: p.Get("movies")}
+		q := Query{Types: p.Get("types"), Movies: p.Get("movies"), KeptOnly: p.Get("kept") == "only"}
 		var bad []string
 		date := func(name string) time.Time {
 			v := p.Get(name)

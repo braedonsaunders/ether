@@ -2960,6 +2960,7 @@
   "m_05d5ee9dd785bc": "Downloaded each day (GB)",
   "m_05d638b902f5fd": "{matched} of {total} titles match",
   "m_05d64b3676b352": "Titles you are waiting for stay unavailable too long: shorten it.",
+  "m_05d65c3bbf9024": "kept titles\u0004Here",
   "m_05d6705d76e0fa": "Searching guides…",
   "m_05d70cb58b30b8": "Daily budget for new-release checks",
   "m_05d7677b9821d9": "Studio or network",
@@ -3937,6 +3938,7 @@
   "m_07e18f9742ee64": "Not reachable at home. The address to try is {address}.",
   "m_07e1fabcb8c4ab": "Post-play recommendation warming",
   "m_07e1fc8fc33eca": "Ether runs in a container and only knows its address there, {address}. Add the address of the computer it runs on under Custom server URLs, for example {example}.",
+  "m_07e24c33a55734": "kept titles\u0004Missing",
   "m_07e33f93d55708": "Live now · Popular",
   "m_07e3f18d7ffff5": "{name} stopped sending video and didn't come back after several tries. Ether switched to its backup source.",
   "m_07e41ea9d4d95e": "A Usenet search. Use this with a Usenet provider.",
@@ -6361,6 +6363,7 @@
   "m_0cd519eebff6d2": "Nothing is checked when the list is empty. At most 32 entries of 64 characters each.",
   "m_0cd53c8437fa55": "Could not read the rules file.",
   "m_0cd5514f4fbd1b": "Peacock",
+  "m_0cd5e009093ce3": "In cinemas",
   "m_0cd707a18d8ed7": {
     "one": "{count} upcoming episode",
     "other": "{count} upcoming episodes"
@@ -10825,6 +10828,7 @@
   "m_159f5713d3c2de": "The week up to the second Monday of October",
   "m_159f5b21c3e4f0": "Layer timing",
   "m_159fd3cffd19a8": "Install skin",
+  "m_159feddc927027": "kept titles\u0004On its way",
   "m_159ff8dcac0b47": "Whether the indexer returns Usenet or torrent results.",
   "m_15a05383074513": "Metadata preview",
   "m_15a11e277ee0d8": "Movies & TV episodes",
