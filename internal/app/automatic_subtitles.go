@@ -295,7 +295,11 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 			languages.Go(func() {
 				one, isFirst := all, slices.Contains(first, lang)
 				one.Languages = []string{lang}
-				track, ok := a.subtitleAtStart(ctx, budget, one, target.PreparedSource, start, lang)
+				var file <-chan core.StreamInfo
+				if lookup && a.subtitles.SearchNeedsFile(one) {
+					file = a.matchSubtitleFile(lease, budget, one, target.Source, lang)
+				}
+				track, ok := a.subtitleAtStart(ctx, budget, one, target.PreparedSource, start, lang, file)
 				if !ok {
 					return
 				}
@@ -303,7 +307,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 				track.Default = isFirst && automatic
 				if err := attachTrack(ctx, p, track, !isFirst); err != nil {
 					a.subtitles.LogAutomaticSkip(p, lang, "play_changed")
-				} else if !isFirst && automatic {
+				} else if !isFirst && automatic && subtitles.IsPreparedTrack(track.ExternalURL) {
 					a.subtitles.StartPreparedTrack(ctx, a.preparedSubtitleWorker(lease.Context), budget, p.Viewer, p.Title.Key, start.SourceID, target.PreparedSource, track.ExternalURL)
 				}
 			})
@@ -356,13 +360,50 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 	}
 }
 
-// subtitleAtStart finds one language's offer for the play answer.
-func (a *App) subtitleAtStart(ctx context.Context, budget *subtitles.AutomaticBudget, p subtitles.AutomaticPlayback, src subtitles.PreparedTrackSource, start sessions.PlayingSubtitleSession, lang string) (core.StreamInfo, bool) {
+const (
+	// fileMatchGrace is how long a ready offer waits for NapiProjekt's match of
+	// the opened file, which is the better one.
+	fileMatchGrace = 300 * time.Millisecond
+	fileMatchLimit = 30 * time.Second
+	// attachMargin is kept to attach a track before the answer leaves.
+	attachMargin = 100 * time.Millisecond
+)
+
+// subtitleAtStart finds one language's subtitle for the play answer. NapiProjekt
+// is asked beside the other providers. A match that comes too late is stored,
+// so the next play lists it.
+func (a *App) subtitleAtStart(ctx context.Context, budget *subtitles.AutomaticBudget, p subtitles.AutomaticPlayback, src subtitles.PreparedTrackSource, start sessions.PlayingSubtitleSession, lang string, file <-chan core.StreamInfo) (core.StreamInfo, bool) {
 	answer := start.StartDeadline
 	if answer.IsZero() {
-		answer = time.Now().Add(300 * time.Millisecond)
+		answer = time.Now().Add(fileMatchGrace)
 	}
-	tracks := a.subtitles.PrepareTracks(ctx, a.background.Start, budget, p, src, answer)
+	offered := make(chan []core.StreamInfo, 1)
+	go func() {
+		offered <- a.subtitles.PrepareTracks(ctx, a.background.Start, budget, p, src, answer)
+	}()
+	var tracks []core.StreamInfo
+	limit := time.NewTimer(time.Until(answer.Add(-attachMargin)))
+	defer limit.Stop()
+	for expired := false; !expired && (offered != nil || file != nil); {
+		select {
+		case track, ok := <-file:
+			if ok {
+				return track, true
+			}
+			file = nil
+		case tracks = <-offered:
+			offered = nil
+			if left := min(fileMatchGrace, time.Until(answer.Add(-attachMargin))); len(tracks) != 0 {
+				limit.Reset(max(left, 0))
+			}
+		case <-limit.C:
+			// An offer search that is still running ends at the answer.
+			expired = offered == nil
+			file = nil
+		case <-ctx.Done():
+			return core.StreamInfo{}, false
+		}
+	}
 	if len(tracks) == 0 {
 		reason := a.subtitles.PreparedSearchOutcome(p, src, lang)
 		a.subtitles.LogAutomaticSkip(p, lang, reason)
@@ -380,6 +421,30 @@ func (a *App) subtitleAtStart(ctx context.Context, budget *subtitles.AutomaticBu
 		return core.StreamInfo{}, false
 	}
 	return tracks[0], true
+}
+
+// matchSubtitleFile asks NapiProjekt for the leased file's subtitle and stores
+// it. It outlives the start worker, but not the source.
+func (a *App) matchSubtitleFile(lease *playback.SubtitleSource, budget *subtitles.AutomaticBudget, p subtitles.AutomaticPlayback, source *subtitles.AutomaticSource, lang string) <-chan core.StreamInfo {
+	_, _, release, ok := lease.Hold()
+	if !ok {
+		return nil
+	}
+	found := make(chan core.StreamInfo, 1)
+	if !a.background.Start(func(ctx context.Context) {
+		defer release()
+		defer close(found)
+		ctx, cancel := context.WithTimeout(ctx, fileMatchLimit)
+		defer cancel()
+		defer context.AfterFunc(lease.Context, cancel)()
+		if track, ok := a.subtitles.FileMatchTrack(ctx, budget, p, source, lang); ok {
+			found <- track
+		}
+	}) {
+		release()
+		return nil
+	}
+	return found
 }
 
 // automaticSubtitleSource lets NapiProjekt read the leased file's

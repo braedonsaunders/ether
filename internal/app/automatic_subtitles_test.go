@@ -85,6 +85,10 @@ type automaticSubtitleFixture struct {
 	// answerLimit replaces the longest wait of a play answer. By default an
 	// answer does not leave early because the machine is busy.
 	answerLimit time.Duration
+	// hashable plays a file large enough for NapiProjekt, with readable ranges.
+	hashable bool
+	// onRead runs before NapiProjekt's read of the opened file.
+	onRead func(context.Context) error
 	// log receives the app's and the subtitle service's log.
 	log io.Writer
 }
@@ -263,6 +267,11 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 		t.Fatal(err)
 	}
 	media := &operabilityMedia{tmdb: 999, relID: "automatic-fixture", body: body}
+	opts := Options{FixtureMedia: media}
+	if fixture.hashable {
+		media.body = withFreeBox(body, 2<<20)
+		opts.FixtureMedia = rangeMedia{media, fixture.onRead}
+	}
 	encoder := &operabilityTranscoder{max: 1}
 	var transcoder core.Transcoder = encoder
 	if fixture.velaTransport == "hls" {
@@ -289,7 +298,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	}
 	// Give the shared SQLite image the test's full setup time. Cancelling its
 	// first migration forces the next subtest to start it from scratch.
-	a, err := New(t.Context(), Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(logOutput, nil)), FixtureMedia: media, FixtureTranscoder: transcoder, fixtureStartupSubtitleWait: startupWait, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}, diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }})
+	a, err := New(t.Context(), Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(logOutput, nil)), FixtureMedia: opts.FixtureMedia, FixtureTranscoder: transcoder, fixtureStartupSubtitleWait: startupWait, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}, diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}

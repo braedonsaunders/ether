@@ -3,13 +3,19 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -225,6 +231,109 @@ func TestPlayAnswerDoesNotWaitForTheSlowLanguage(t *testing.T) {
 						t.Errorf("nothing says why %s is missing\n%s", slow, subtitleLines(log))
 					}
 				}})
+		})
+	}
+}
+
+// NapiProjekt reads the opened file, so its subtitle in a second language can be
+// found at the start only, and is listed in that answer.
+func TestFirstPlayListsNapiProjektBesideTheFirstLanguage(t *testing.T) {
+	napi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "1\n00:00:00,000 --> 00:00:01,000\nAutomatyczne napisy\n")
+	}))
+	defer napi.Close()
+	automaticSubtitleBrokerFlow(t, "jellyfin", automaticSubtitleFixture{hashable: true, mounted: func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, _ func() (int32, int32)) {
+		a.subtitles = subtitles.New(subtitles.Options{NapiProjekt: config.NapiProjekt{Enabled: true}, NapiProjektURL: napi.URL,
+			Providers: []config.SubtitleProvider{{Kind: config.SubtitleProviderNapiProjekt, Enabled: true}},
+			CacheDir:  filepath.Join(a.opts.DataDir, "subtitles"), Logger: slog.New(slog.DiscardHandler)})
+		rules := trackprefs.Default()
+		rules.SubtitleMode, rules.SubtitleLanguages, rules.AudioLanguages = "always", []string{"en", "pl"}, []string{"en"}
+		if err := a.trackprefs.PutRules(ctx, viewer.ID, rules); err != nil {
+			t.Fatal(err)
+		}
+		c := newMountedClient(ctx, t, a, viewer, "jellyfin", "Test Player")
+		p := startPlay(c, item, "pl")
+		if p.text == "" || p.selected {
+			t.Fatalf("Polish is not listed beside English: %+v", p)
+		}
+		if text := c.call(http.MethodGet, p.text, ""); !strings.Contains(text, "Automatyczne napisy") {
+			t.Fatalf("text %q", text)
+		}
+	}})
+}
+
+// A Polish offer is ready and the opened file reads slowly. The answer leaves
+// with the offer after a short grace, long before its limit. NapiProjekt's match
+// is still completed, and the next play lists it without another read.
+func TestReadyOfferDoesNotWaitForASlowFile(t *testing.T) {
+	for _, languages := range [][]string{{"pl"}, {"en", "pl"}} {
+		t.Run(strings.Join(languages, ","), func(t *testing.T) {
+			var provider *httptest.Server
+			provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/subtitles":
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"attributes": map[string]any{
+						"language": "pl", "release": "Automatic Fixture.2000.720p.WEB-DL.H264.AAC", "files": []any{map[string]any{"file_id": 7, "file_name": "a.srt"}},
+					}}}})
+				case "/download":
+					_ = json.NewEncoder(w).Encode(map[string]any{"link": provider.URL + "/file", "remaining": 9})
+				case "/file":
+					_, _ = io.WriteString(w, "1\n00:00:00,000 --> 00:00:01,000\nZ oferty\n")
+				default:
+					_, _ = io.WriteString(w, "1\n00:00:00,000 --> 00:00:01,000\nZ pliku\n")
+				}
+			}))
+			defer provider.Close()
+			const limit = time.Minute
+			var reads, cut atomic.Int32
+			readable := make(chan struct{})
+			release := sync.OnceFunc(func() { close(readable) })
+			defer release()
+			automaticSubtitleBrokerFlow(t, "jellyfin", automaticSubtitleFixture{hashable: true, answerLimit: limit, onRead: func(ctx context.Context) error {
+				reads.Add(1)
+				select {
+				case <-readable:
+					return nil
+				case <-ctx.Done():
+					cut.Add(1)
+					return ctx.Err()
+				}
+			}, mounted: func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, _ func() (int32, int32)) {
+				log := &syncLog{}
+				a.subtitles = subtitles.New(subtitles.Options{Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, BaseURL: provider.URL,
+					NapiProjekt: config.NapiProjekt{Enabled: true}, NapiProjektURL: provider.URL,
+					CacheDir: filepath.Join(a.opts.DataDir, "subtitles"), Logger: slog.New(slog.NewTextHandler(log, nil))})
+				rules := trackprefs.Default()
+				rules.SubtitleMode, rules.SubtitleLanguages, rules.AudioLanguages = "always", languages, []string{"en"}
+				if err := a.trackprefs.PutRules(ctx, viewer.ID, rules); err != nil {
+					t.Fatal(err)
+				}
+				c := newMountedClient(ctx, t, a, viewer, "jellyfin", "Test Player")
+				started := time.Now()
+				p := startPlay(c, item, "pl")
+				// An answer that waits for the file leaves only once the read ends.
+				if took := time.Since(started); took > limit/2 || cut.Load() != 0 {
+					t.Errorf("the ready offer waited %s for the file", took)
+				}
+				if p.text == "" || p.selected != (languages[0] == "pl") {
+					t.Fatalf("Polish: %+v\n%s", p, log.String())
+				}
+				if text := c.call(http.MethodGet, p.text, ""); !strings.Contains(text, "Z oferty") {
+					t.Errorf("text %q", text)
+				}
+				release()
+				for deadline := time.Now().Add(limit / 2); !strings.Contains(log.String(), "searched by file") && time.Now().Before(deadline); {
+					time.Sleep(10 * time.Millisecond)
+				}
+				c.call(http.MethodPost, "/Sessions/Playing/Stopped", `{"ItemId":"`+ids.RatingKeyGUID(item)+`","PlaySessionId":"`+p.play+`","PositionTicks":10000000}`)
+				p = startPlay(c, item, "pl")
+				if text := c.call(http.MethodGet, p.text, ""); !strings.Contains(text, "Z pliku") {
+					t.Errorf("the next play has %q\n%s", text, log.String())
+				}
+				if n := reads.Load(); n != 1 {
+					t.Errorf("read the file's start %d times", n)
+				}
+			}})
 		})
 	}
 }
