@@ -283,6 +283,62 @@ func (s *Service) notePrivate(ctx context.Context, hashes []string) error {
 	return nil
 }
 
+// NoteStoredPrivate has this process know every torrent that a feed called private
+// (core.PrivateHashSeen), a page at a time, as many as fit: StoredPrivate finds the
+// others. Before the table is built there are none.
+func (s *Service) NoteStoredPrivate(ctx context.Context) error {
+	if ok, err := store.Applied(ctx, s.db, FedRows, FedRowsStep); err != nil || !ok {
+		return err
+	}
+	for after := ""; ; {
+		page, err := hashesOf(s.db.QueryContext(ctx, nextPrivateSQL, after, privatePage))
+		if err != nil || !core.NoteStoredPrivateHashes(page) || len(page) < privatePage {
+			return err
+		}
+		after = page[len(page)-1]
+	}
+}
+
+// StoredPrivate reports whether a feed called the torrent hash private, on any server
+// and however long ago. This process knows it from then on.
+func (s *Service) StoredPrivate(ctx context.Context, hash string) (bool, error) {
+	if hash = privateHash(hash); hash == "" {
+		return false, nil
+	}
+	if ok, err := store.Applied(ctx, s.db, FedRows, FedRowsStep); err != nil || !ok {
+		return false, err
+	}
+	known, err := s.privateHashes(ctx, []string{hash})
+	if known[hash] {
+		core.NotePrivateHashes(ctx, []string{hash})
+	}
+	return known[hash], err
+}
+
+// RunStoredPrivate does NoteStoredPrivate at the start of a server and every hour, for
+// what another one's feeds said meanwhile. After an error it tries again in a minute.
+func (s *Service) RunStoredPrivate(ctx context.Context) {
+	for {
+		wait := time.Hour
+		if err := s.NoteStoredPrivate(store.WithBackgroundDB(ctx)); err != nil {
+			wait = time.Minute
+			if !benign(err) {
+				s.log.Warn("the stored private torrents cannot be read", "error", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+// privatePage is how many hashes NoteStoredPrivate reads at once.
+const privatePage = 5000
+
+const nextPrivateSQL = `SELECT hash FROM availability_private_hashes WHERE hash>? ORDER BY hash LIMIT ?`
+
 func privateHashesSQL(n int) string {
 	return `SELECT hash FROM availability_private_hashes WHERE hash IN (` + store.Placeholders(n) + `)`
 }
@@ -291,24 +347,30 @@ func privateHashesSQL(n int) string {
 func (s *Service) privateHashes(ctx context.Context, hashes []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for part := range slices.Chunk(hashes, 500) {
-		rows, err := s.db.QueryContext(ctx, privateHashesSQL(len(part)), anys(part)...)
+		stored, err := hashesOf(s.db.QueryContext(ctx, privateHashesSQL(len(part)), anys(part)...))
 		if err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var hash string
-			if err = rows.Scan(&hash); err != nil {
-				break
-			}
+		for _, hash := range stored {
 			out[hash] = true
-		}
-		err = cmp.Or(err, rows.Err())
-		rows.Close()
-		if err != nil {
-			return nil, err
 		}
 	}
 	return out, nil
+}
+
+func hashesOf(rows *sql.Rows, err error) (hashes []string, _ error) {
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		hashes = append(hashes, hash)
+	}
+	return hashes, rows.Err()
 }
 
 func anys(values []string) []any {

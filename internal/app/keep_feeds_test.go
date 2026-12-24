@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
 
@@ -68,6 +69,18 @@ func TestFeedPageAnswersForASeason(t *testing.T) {
 	}
 	if err := av.Cycle(ctx); err != nil {
 		t.Fatal(err)
+	}
+	// To a server that has not seen the page the pack is private too, however it asks.
+	t.Cleanup(core.ForgetPrivateHashes)
+	a.debrid = &debrid.Service{}
+	for name, ask := range map[string]func() (bool, error){
+		"what is stored":  func() (bool, error) { return a.storedPrivate(ctx, pack.InfoHash, "other") },
+		"a leader's term": func() (bool, error) { err := a.noteStoredPrivate(ctx); return core.PrivateHashSeen(pack.InfoHash), err },
+	} {
+		core.ForgetPrivateHashes()
+		if private, err := ask(); err != nil || !private || core.PrivateHashSeen(single.InfoHash) {
+			t.Errorf("by %s the pack is private: %v, %v", name, private, err)
+		}
 	}
 	for i, r := range ask() {
 		want := 1 // the pack

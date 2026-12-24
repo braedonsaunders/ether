@@ -126,9 +126,30 @@ func privateKey(hash string) [20]byte {
 	return sha1.Sum([]byte(hash))
 }
 
+// NoteStoredPrivateHashes records in the process-wide record hashes that are stored,
+// as long as it has room: none that this process saw is forgotten for one of them.
+// False says that not all had any, so whoever needs to know has to ask the store.
+func NoteStoredPrivateHashes(hashes []string) bool {
+	r := &seenPrivate
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, h := range hashes {
+		if _, ok := r.set[privateKey(h)]; !ok && len(r.ring) == maxSeenPrivate {
+			return false
+		}
+		r.note([]string{h})
+	}
+	return true
+}
+
 func (r *privateRoot) add(hashes []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.note(hashes)
+}
+
+// note is add for a caller that holds mu.
+func (r *privateRoot) note(hashes []string) {
 	if r.set == nil {
 		r.set = map[[20]byte]struct{}{}
 	}

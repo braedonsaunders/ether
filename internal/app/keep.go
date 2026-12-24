@@ -37,13 +37,13 @@ func (a *App) initKeep(installID string) {
 		bus, tp, _ := a.keepBus()
 		a.keepMirror.Attach(store, bus, tp)
 	}
-	storedPrivates := &match.TermNote{Note: func(ctx context.Context) error { return a.debrid.NoteStoredPrivate(ctx) }} // made later
+	storedPrivates := &match.TermNote{Note: a.noteStoredPrivate}
 	kept := a.keptCatalogue()
 	sources := func() match.Sources {
 		return match.Sources{
 			Title: a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
 			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
-			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
+			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 			InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
 			RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Bars: a.resolver.KeepBars,
@@ -64,6 +64,29 @@ func (a *App) initKeep(installID string) {
 			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown}
 		}, Updates: a.showUpdates},
 	}
+}
+
+// noteStoredPrivate has this process know the torrents that are stored as private: by
+// what a feed called them, and by what was played. The last are noted later, for of
+// them only the release at hand is asked for again (storedPrivate).
+func (a *App) noteStoredPrivate(ctx context.Context) error {
+	if a.availability != nil {
+		if err := a.availability.NoteStoredPrivate(ctx); err != nil {
+			return err
+		}
+	}
+	return a.debrid.NoteStoredPrivate(ctx)
+}
+
+// storedPrivate reports whether torrent hash is stored as private, by a feed or as
+// played for release releaseID.
+func (a *App) storedPrivate(ctx context.Context, hash, releaseID string) (bool, error) {
+	if a.availability != nil {
+		if private, err := a.availability.StoredPrivate(ctx, hash); private || err != nil {
+			return private, err
+		}
+	}
+	return a.debrid.StoredPrivate(ctx, hash, releaseID)
 }
 
 // showUpdates has the catalogue learn what kept shows need of it. It gives way to
@@ -423,7 +446,7 @@ func (a *App) keepReconcile() *runner.Reconcile {
 			return s.KeepResumeStop(claim, item, hash, known, !a.cfg.Read().Debrid.CachedOnly)
 		},
 		Download:   func() bool { return !a.cfg.Read().Debrid.CachedOnly },
-		Content:    match.Content(a.vault, s.StoredPrivate),
+		Content:    match.Content(a.vault, a.storedPrivate),
 		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccount, Last: s.LastKeepReading,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,
 	}.Pass}

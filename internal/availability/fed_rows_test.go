@@ -225,6 +225,50 @@ func TestPrivateIsForGood(t *testing.T) {
 	}
 }
 
+// What a feed called private is private to a server that has seen no such row: from
+// its start, from its next reading or as soon as it is asked for. What does not fit
+// among those a process knows is found by asking alone.
+func TestStoredPrivate(t *testing.T) {
+	t.Cleanup(core.ForgetPrivateHashes)
+	x := setup(t)
+	core.ForgetPrivateHashes()
+	var hashes []string
+	for i := range 2*privatePage + 3 {
+		hashes = append(hashes, fmt.Sprintf("%040x", i+1))
+	}
+	if err := x.s.notePrivate(t.Context(), hashes); err != nil {
+		t.Fatal(err)
+	}
+	last := hashes[len(hashes)-1]
+	if core.PrivateHashSeen(last) {
+		t.Fatal("known already")
+	}
+	if err := x.s.NoteStoredPrivate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, hash := range hashes {
+		if !core.PrivateHashSeen(hash) {
+			t.Fatalf("%s is not known", hash)
+		}
+	}
+	core.ForgetPrivateHashes()
+	for hash, want := range map[string]bool{strings.ToUpper(last): true, fmt.Sprintf("%040x", 1<<40): false, "": false, "none": false} {
+		if got, err := x.s.StoredPrivate(t.Context(), hash); err != nil || got != want || core.PrivateHashSeen(hash) != want {
+			t.Errorf("%q: %v, %v, known afterwards %v", hash, got, err, core.PrivateHashSeen(hash))
+		}
+	}
+	x.exec(t, `DROP TABLE availability_private_hashes`)
+	if _, err := x.s.StoredPrivate(t.Context(), last); err == nil || x.s.NoteStoredPrivate(t.Context()) == nil {
+		t.Error("what cannot be read is public")
+	}
+	x = setup(t)
+	x.exec(t, `UPDATE schema_migrations SET component='pending' WHERE component=?`, FedRows)
+	x.exec(t, `DROP TABLE availability_private_hashes`)
+	if got, err := x.s.StoredPrivate(t.Context(), last); got || err != nil || x.s.NoteStoredPrivate(t.Context()) != nil {
+		t.Errorf("before the table is built: %v, %v", got, err)
+	}
+}
+
 // notingFeeds are feeds whose client saw a private row that it did not return.
 type notingFeeds struct {
 	*fakeFeeds
@@ -615,6 +659,7 @@ func TestFedRowPlans(t *testing.T) {
 		{"rows over the limit", overLimitSQL, []any{0, 29000}, false},
 		{"deleted rows", deleteRowsSQL(500), append(give(500, 2), 70000, 0, 1), true},
 		{"private hashes", privateHashesSQL(2), []any{"h5", "none"}, true},
+		{"the next private hashes", nextPrivateSQL, []any{"h5", 100}, true},
 		{"a look", fedRowsSQL(5), keys(5, ""), true},
 		{"a look with many names", fedRowsSQL(40), keys(40, ""), true},
 		{"its next page", fedRowsSQL(40), keys(40, "n3"), true},

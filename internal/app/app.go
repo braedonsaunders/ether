@@ -1475,6 +1475,8 @@ func (a *App) Run(ctx context.Context) error {
 		background.run(ctx, "catalogue sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
 	}
 	if a.availability != nil {
+		// Every node asks its accounts, and may not for a private torrent.
+		background.run(ctx, "stored private torrents", a.availability.RunStoredPrivate)
 		background.run(ctx, "release availability", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "release availability", a.availability.Run) })
 	}
 	background.run(ctx, "trakt", func(ctx context.Context) { a.trakt.Start(ctx) })
