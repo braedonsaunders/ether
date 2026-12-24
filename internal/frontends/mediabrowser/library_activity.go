@@ -378,9 +378,7 @@ func resumeUnderParentTypes(r *http.Request) []frontend.MediaType {
 
 func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, titles []frontend.Title, added map[frontend.RatingKey]any, total int, totalExact bool, offset int, latest bool) {
 	if latest {
-		if i.protocol == "jellyfin" {
-			r = i.noteUnplayedCounts(r, viewer, titles)
-		}
+		r = i.noteUnplayedCounts(r, viewer, titles)
 	}
 	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, i.host.BrowseClock()))
 	keys := make([]frontend.RatingKey, 0, len(titles))
@@ -491,7 +489,7 @@ func unplayedCountsFrom(r *http.Request) (unplayedCounts, bool) {
 // in a few statements instead of listing each series' episodes. The badge
 // counts are those attachUnplayedCount works out for one series.
 func (i *instance) noteLocalUnplayedCounts(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) *http.Request {
-	if i == nil || i.protocol != "jellyfin" || r == nil || viewer == nil || i.host.Experience == nil {
+	if i == nil || i.protocol != "jellyfin" && i.protocol != "emby" || r == nil || viewer == nil || i.host.Experience == nil {
 		return r
 	}
 	local, ok := i.host.Experience.(interface {
@@ -541,6 +539,13 @@ func (i *instance) noteUnplayedCounts(r *http.Request, viewer *frontend.Viewer, 
 	counts, err := counter.UnplayedEpisodeCounts(r.Context(), viewer, keys)
 	if err != nil {
 		return r
+	}
+	// This count is also zero for a series with no stored episodes. Leave
+	// zeros to attachUnplayedCount, which tells that apart from all watched.
+	for key, n := range counts {
+		if n == 0 {
+			delete(counts, key)
+		}
 	}
 	return withUnplayedCounts(r, counts)
 }

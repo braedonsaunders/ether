@@ -302,10 +302,13 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		}
 		kept := page.Items
 		if typ == core.TypeEpisode || typ == core.TypeSeason {
+			// A parent's caller has already admitted it by library, one of the
+			// owner's own included; the type check alone would drop its episodes.
+			admitted := library.Virtual || parentKey != 0
 			if filter.IndexedSeasons != nil {
-				kept, err = s.visibleEpisodeRows(ctx, v, page.Items, check, ex.AvailabilityInSQL, library.Virtual)
+				kept, err = s.visibleEpisodeRows(ctx, v, page.Items, check, ex.AvailabilityInSQL, admitted)
 			} else {
-				kept, err = s.visibleEpisodes(ctx, v, page.Items, check, ex.AvailabilityInSQL, library.Virtual)
+				kept, err = s.visibleEpisodes(ctx, v, page.Items, check, ex.AvailabilityInSQL, admitted)
 			}
 			if err != nil {
 				return core.Page{}, true, err
