@@ -283,10 +283,11 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 			_, err = s.fetchAndCache(downloadCtx, id, *chosen, p.Title.Key)
 		}
 		if err != nil {
+			s.warnAutomaticFailure(p.Viewer, p.Title.Key, lang, chosen, err)
 			if errors.Is(err, ErrQuota) {
 				finish("quota")
 			} else {
-				fail(chosen, err)
+				finish("error")
 			}
 			return err
 		}

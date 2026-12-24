@@ -31,9 +31,11 @@ type automaticDownload struct {
 	log      strings.Builder
 	budget   *AutomaticBudget
 	err      error
+	later    time.Duration // how long after the first play play runs
+	play     func(context.Context) error
 }
 
-func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc) *automaticDownload {
+func runAutomaticDownload(t *testing.T, polish http.HandlerFunc) *automaticDownload {
 	t.Helper()
 	out := &automaticDownload{attached: map[string]string{}, budget: NewAutomaticBudget(store.OpenTest(t))}
 	p := automaticFixture()
@@ -46,10 +48,13 @@ func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc) *a
 		if lang == "pl" {
 			id = automaticPolishFile
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"attributes": map[string]any{
-			"language": lang, "release": p.Release, "fps": fps,
-			"files": []any{map[string]any{"file_id": id, "file_name": "subtitle.srt"}},
-		}}}})
+		entry := func(release string, id int) map[string]any {
+			return map[string]any{"attributes": map[string]any{
+				"language": lang, "release": release,
+				"files": []any{map[string]any{"file_id": id, "file_name": "subtitle.srt"}},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{entry(p.Release, id), entry("Show.S01E02.WEB.Other", id+100)}})
 	})
 	mux.HandleFunc("/download", func(w http.ResponseWriter, r *http.Request) {
 		out.links.Add(1)
@@ -70,8 +75,9 @@ func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc) *a
 	svc := New(Options{
 		Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: srv.URL,
 		Logger: slog.New(slog.NewTextHandler(&out.log, nil)),
+		Now:    func() time.Time { return time.Now().Add(out.later) },
 	})
-	out.err = svc.RunAutomatic(t.Context(), out.budget, AutomaticTarget{
+	target := AutomaticTarget{
 		Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
 		Attach: func(_ context.Context, _ AutomaticPlayback, st core.StreamInfo) error {
 			r, _, err := svc.OpenFormat(st.ExternalURL, "srt")
@@ -83,7 +89,9 @@ func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc) *a
 			out.attached[st.Language] = string(raw)
 			return err
 		},
-	})
+	}
+	out.play = func(ctx context.Context) error { return svc.RunAutomatic(ctx, out.budget, target) }
+	out.err = out.play(t.Context())
 	return out
 }
 
@@ -101,7 +109,7 @@ func TestAutomaticLogsWhyADownloadFailed(t *testing.T) {
 		{"dropped connection", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, "EOF", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := runAutomaticDownload(t, 0, tc.polish)
+			got := runAutomaticDownload(t, tc.polish)
 			if got.err == nil || got.attached["en"] == "" || got.attached["pl"] != "" {
 				t.Fatalf("attached %q, err %v", got.attached, got.err)
 			}

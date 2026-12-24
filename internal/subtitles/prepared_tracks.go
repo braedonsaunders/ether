@@ -544,6 +544,7 @@ func (s *Service) fetchPreparedTrack(ctx context.Context, budget *AutomaticBudge
 	}
 	a, ok, err := budget.Begin(spendCtx, entry.viewer, entry.key.title, entry.key.lang, s.now())
 	if err != nil || !ok {
+		s.log.Info("automatic subtitle", "viewer", entry.viewer, "key", entry.key.title, "language", entry.key.lang, "status", "reservation_or_backoff")
 		return
 	}
 	status := "error"
@@ -555,10 +556,14 @@ func (s *Service) fetchPreparedTrack(ctx context.Context, budget *AutomaticBudge
 		if err == nil {
 			s.recordPreparedSelection(entry, fileID)
 			status = "attached"
-		} else if !errors.Is(err, ErrQuota) {
+		} else {
+			if errors.Is(err, ErrQuota) {
+				status = "quota"
+			}
 			s.warnAutomaticFailure(entry.viewer, entry.key.title, entry.key.lang, &entry.match, err)
 		}
 	}
+	s.log.Info("automatic subtitle", "viewer", entry.viewer, "key", entry.key.title, "language", entry.key.lang, "status", status)
 	_ = budget.Finish(ctx, a, status)
 }
 
