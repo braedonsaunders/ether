@@ -123,6 +123,7 @@ func TestKeptNZBBeforeHomeRelease(t *testing.T) {
 		setup := filmSetup()
 		belowCutoff(&setup)
 		early := *setup.title
+		early.Year, early.Released = 0, time.Time{} // a date years after the film's own is a new edition's
 		early.HomeVideoReleased = time.Now().Add(10 * 24 * time.Hour)
 		setup.title = &early
 		w := newKeptWorld(t, setup)
