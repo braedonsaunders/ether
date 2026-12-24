@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,7 +35,8 @@ type keptFixture struct {
 	film, waiting, episode core.RatingKey
 	// names overrides the catalogue stub per key; nil means not stored.
 	names map[core.RatingKey]*core.Title
-	off   bool // Keep is switched off
+	off   bool          // Keep is switched off
+	asks  *atomic.Int64 // the milliseconds of the store's clock, once somebody asked
 	// as is the token of a new administrator with those permissions.
 	as func(name, permissions string) string
 }

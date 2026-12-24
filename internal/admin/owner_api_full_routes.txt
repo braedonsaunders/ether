@@ -346,6 +346,10 @@ POST /api/kept-lists/preview
 DELETE /api/kept-lists/{id}
 POST /api/kept-lists/{id}/answer
 POST /api/kept-lists/{id}/let-go
+GET /api/kept-requests
+POST /api/kept-requests/seen
+POST /api/kept-requests/{id}/answer
+POST /api/kept-requests/{id}/allow
 GET /api/releases/pins
 POST /api/releases/pins
 POST /api/releases/pins/batch

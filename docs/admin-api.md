@@ -1179,6 +1179,77 @@ is deleted from an account.
 | 404 | `not_found` | There is no such list, or the title is not stopped for it |
 | 409 | `changed` | The list is another since `revision`, or there is one and none was sent |
 
+## Requests
+
+People of the household can ask for a film or a show. That is a question and nothing
+else: nothing is searched for or kept until somebody says yes. A title is one request,
+however many ask for it, and one person has at most ten open ones. It takes Sources view
+to see them and Sources manage to answer.
+
+| Request | Result |
+| --- | --- |
+| `GET /ether/api/kept-requests?state=open` | The requests that wait for an answer, the oldest first |
+| `GET /ether/api/kept-requests?state=answered` | Those that have one, the latest first |
+| `POST /ether/api/kept-requests/{id}/answer` | Says yes or no to all who wait for the title |
+| `POST /ether/api/kept-requests/{id}/allow` | Takes back a no, so that the title can be asked for again |
+| `POST /ether/api/kept-requests/seen` | Notes that these requests were seen |
+
+The lists take `limit` (1 to 100, 50 without) and `after`, the `next` of the page before,
+and answer
+
+```json
+{
+  "open": 1,
+  "requests": [{
+    "id": 12, "key": "2000000000000095", "kind": "show", "title": "The Signal", "year": 2024,
+    "revision": 3, "openedAt": "2026-12-24T10:00:00Z", "new": true, "profile": "HD",
+    "people": [{
+      "id": 7, "name": "Alex", "via": "watchlist", "state": "open", "askedAt": "2026-12-24T10:00:00Z",
+      "shows": {"seasons": "all", "future": true, "since": "2026-12-24T10:00:00Z", "specials": false}
+    }]
+  }],
+  "next": "1798106400000.12"
+}
+```
+
+- `open`: how many requests wait, on whatever page.
+- `off`: there, and true, while Keep is off.
+- `new`: nobody who can answer has seen it. Each request is told of once, and not if it was
+  seen before; what is new at a time is one notification.
+- `profile`: the library profile a yes takes, that of the first who waits. For a title that
+  is kept already it is the one it has, and a yes does not change it. Left out if there is
+  none.
+- `kept`: where a kept title stands now, as on the kept list: `ready`, `looking`,
+  `downloading`, `waiting` or `problem`. Left out for one that is not kept.
+- `people`: everybody who asked, the first one first. `state` is `open`, `approved` or
+  `declined`; `via` is how they asked, and there may be new words for it. `shows` is how much
+  of a show they ask for, in the form of a [wish](#kept-titles). `id` and `name` are there for
+  whoever may see that viewer's watchlist, `answeredBy` for the owner. `cannotSee` is there,
+  and true, for one who waits while that viewer is switched off, or while their
+  libraries or restrictions leave the title out. A yes is possible all the same, but they are
+  not told of it as long as that is so. An answer also has
+  `answeredAt`, and a no its `word`.
+
+An answer is `{"revision":3,"yes":true}` with the `revision` that was shown. A yes keeps the
+title for each of those who wait, as if they had kept it themselves, and the answer closes
+the request: either all of that happens or nothing. It can have a `profile`, and `shows`, how
+much is kept of a show instead of what each asked for: `seasons`, `future` and `specials`.
+What is new counts from when it was asked for. Whoever says yes does not keep the title. A no
+can have a `word` for the people who asked, up to 280 characters. It stands until it is taken
+back with `allow`: until then the same person cannot ask for the title again. Others can.
+
+`seen` takes `{"ids":[12,13]}`, up to 100. While Keep is off there is a no and no yes.
+Approvals are forgotten after 180 days, but not while the title is kept and whoever asked was
+not told that it is there. What they kept stays kept.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 404 | `not_found` | There is no such request, or for `allow` no no |
+| 409 | `changed` | The request is another since `revision`, or was answered |
+| 409 | `unknown_title` | The catalogue does not have the title now |
+| 409 | `older_server` | Another server of the household is too old for a yes |
+| 409 | `keep_off` | A yes while Keep is off |
+
 ## Import from Sonarr or Radarr
 
 Keep can take over what a connected Sonarr or Radarr has: its titles with their

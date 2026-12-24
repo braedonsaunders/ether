@@ -74,22 +74,28 @@ func keptPress(r *http.Request) (*keep.ShowPress, error) {
 	if body.Seasons == nil && body.Future == nil && body.Since == nil && body.Specials == nil {
 		return press, nil
 	}
-	wish := keep.Policy{Future: body.Future == nil || *body.Future, Specials: body.Specials != nil && *body.Specials}
-	ok := body.Since == nil || keptSince(&wish, *body.Since)
-	switch seasons := string(bytes.TrimSpace(body.Seasons)); seasons {
-	case "", `"all"`:
-		wish.All = true
-	case `"none"`:
-		ok = ok && (wish.Future || wish.Specials) // else it is a DELETE
-	default:
-		var chosen []int
-		ok = json.Unmarshal(body.Seasons, &chosen) == nil && keptChosen(&wish, chosen) && ok
-	}
-	if !ok {
+	wish, ok := keptWish(body.Seasons, body.Future, body.Specials)
+	if !ok || body.Since != nil && !keptSince(&wish, *body.Since) {
 		return nil, errKeptInput
 	}
 	press.Wish = &wish
 	return press, nil
+}
+
+// keptWish is how much of a show a body asks for, with what it leaves out as in a preview.
+// None of it is no wish.
+func keptWish(seasons json.RawMessage, future, specials *bool) (wish keep.Policy, ok bool) {
+	wish = keep.Policy{Future: future == nil || *future, Specials: specials != nil && *specials}
+	switch string(bytes.TrimSpace(seasons)) {
+	case "", `"all"`:
+		wish.All = true
+	case `"none"`:
+		return wish, wish.Future || wish.Specials
+	default:
+		var chosen []int
+		return wish, json.Unmarshal(seasons, &chosen) == nil && keptChosen(&wish, chosen)
+	}
+	return wish, true
 }
 
 // keptSwitch says of one episode of a kept show that it is kept or not, whatever
