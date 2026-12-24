@@ -341,7 +341,7 @@ func TestListUpgradeAndRestore(t *testing.T) {
 			t.Fatalf("%s: %+v", name, l)
 		}
 	}
-	old := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": 23})))
+	old := must(openOlder(ctx, 23))
 	defer old.Close()
 	w := open(old)
 	for n, job := range []Job{{Status: JobFailed, Outcome: JobExhausted}, {}} {

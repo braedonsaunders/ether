@@ -267,7 +267,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 		}
 		s.touchKeep(f.KeepID)
 		ids = append(ids, f.KeepID)
-		events = append(events, HistoryEvent{Title: f.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
+		events = append(events, HistoryEvent{Title: f.TitleKey, Keep: f.KeepID, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
 	}
 	if len(ids) == 0 && len(routes) > 0 {
 		return nil, errBindsNobody

@@ -657,12 +657,12 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			} else if closed && d.Purpose == purposeRestore && !strange(d, in) {
 				// Also without the job: the others of the torrent go by it. Where
 				// the account has it as another item there is nothing to rest for.
-				if err := st.torrentRests(ctx, d.TitleKey, Pick{Content: d.ContentKey, Account: d.AccountFP, Name: d.ReleaseName, Size: d.ReleaseSize}, a, at); err != nil {
+				if err := st.torrentRests(ctx, d.KeepID, d.TitleKey, Pick{Content: d.ContentKey, Account: d.AccountFP, Name: d.ReleaseName, Size: d.ReleaseSize}, a, at); err != nil {
 					return err
 				}
 			}
 			if in.Search != nil && out.Bound {
-				if err := st.record(ctx, at, in.Search.event(d.TitleKey, "matched")); err != nil {
+				if err := st.record(ctx, at, in.Search.event(d.TitleKey, d.KeepID, "matched")); err != nil {
 					return err
 				}
 			}

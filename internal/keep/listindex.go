@@ -169,8 +169,8 @@ type listMarks struct {
 	// For the history (noteCopies): the accounts in use, the titles whose
 	// copies are written, and those an add or a tie is told of.
 	current map[string]string
-	copies  map[core.RatingKey]copyNote
-	tied    map[core.RatingKey]bool
+	copies  map[titleVersion]copyNote
+	tied    map[int64]bool // by keep
 }
 
 // touchKeep and touchHold note a write that can change a keep's row; its

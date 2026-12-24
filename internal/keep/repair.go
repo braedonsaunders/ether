@@ -359,12 +359,12 @@ func (s *Store) repairEnded(ctx context.Context, j Job) error {
 	if err := s.lockLeader(ctx); err != nil {
 		return err
 	}
-	return s.torrentRests(ctx, j.TitleKey, p, last, now)
+	return s.torrentRests(ctx, j.KeepID, j.TitleKey, p, last, now)
 }
 
 // torrentRests writes down until when the torrent of p is not tried again on its
 // account, and why, by how the last try ended. The caller holds the leadership.
-func (s *Store) torrentRests(ctx context.Context, title core.RatingKey, p Pick, last Attempt, now time.Time) error {
+func (s *Store) torrentRests(ctx context.Context, keep int64, title core.RatingKey, p Pick, last Attempt, now time.Time) error {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return err
 	}
@@ -377,7 +377,7 @@ func (s *Store) torrentRests(ctx context.Context, title core.RatingKey, p Pick, 
 	if err != nil || n == 0 || was.outcome == why {
 		return err
 	}
-	return s.record(ctx, now, HistoryEvent{Title: title, Event: EventRepairEnded, Result: last.Outcome, Name: p.Name, Size: p.Size})
+	return s.record(ctx, now, HistoryEvent{Title: title, Keep: keep, Event: EventRepairEnded, Result: last.Outcome, Name: p.Name, Size: p.Size})
 }
 
 // lockLeader takes the leadership, as a transaction does that then writes
@@ -1271,7 +1271,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if err != nil || record.outcome != "" {
 		return err == nil, err
 	}
-	return true, s.record(ctx, now, HistoryEvent{Title: titles[lead].TitleKey, Event: EventRepairStarted, Name: h.Name, Size: h.Size})
+	return true, s.record(ctx, now, HistoryEvent{Title: titles[lead].TitleKey, Keep: lead, Event: EventRepairStarted, Name: h.Name, Size: h.Size})
 }
 
 // lostPick is what the job that puts h back for t carries: what the copy was

@@ -36,6 +36,27 @@ func newTestStore(t *testing.T) (*Store, *sql.DB, *testClock) {
 }
 
 // keptEpisode keeps an episode of the first season of a show.
+// openOlder opens a database whose Keep stopped at a version. Only the columns that tell
+// a title's versions apart are there already: whatever asks who wants a title reads them.
+func openOlder(ctx context.Context, version int) (*sql.DB, error) {
+	db, err := store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": version}))
+	for _, m := range store.MigrationScripts(map[string]int{"keep": version}) {
+		if m.Component != "keep" || m.Version != versionStep && (m.Version != historyVersionStep || version < 26) {
+			continue
+		}
+		statements := m.Statements
+		if err == nil && store.DialectOf(db) == store.Postgres {
+			statements = m.Postgres
+		}
+		for _, statement := range append(statements, fmt.Sprintf(`INSERT INTO schema_migrations(component,version) VALUES('keep',%d)`, m.Version)) {
+			if err == nil {
+				_, err = db.ExecContext(ctx, statement)
+			}
+		}
+	}
+	return db, err
+}
+
 func keptEpisode(t *testing.T, s *Store, show int64, episode int) Keep {
 	t.Helper()
 	return must(s.Add(t.Context(), Keep{TitleKey: core.EpisodeKey(show, 1, episode)}, owner))

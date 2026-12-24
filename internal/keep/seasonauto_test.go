@@ -718,7 +718,7 @@ func TestSeasonAutoRefused(t *testing.T) {
 	}
 
 	ctx := t.Context()
-	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": seasonAutoStep - 1})))
+	db := must(openOlder(ctx, seasonAutoStep-1))
 	defer db.Close()
 	must(db.ExecContext(ctx, pinsTable))
 	old := &seasonFixture{T: t, db: db, clock: &testClock{t: testEpoch, db: testEpoch}, manager: f.manager, kept: map[int]Keep{}, titles: f.titles}

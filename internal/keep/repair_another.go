@@ -253,7 +253,7 @@ func (s *Store) goOn(ctx context.Context, h Hold, account string, on goingOn, no
 	}
 	var events []HistoryEvent
 	for _, g := range on.first {
-		events = append(events, HistoryEvent{Title: g.TitleKey, Event: EventRepairAnother, Result: g.why, Name: h.Name, Size: h.Size})
+		events = append(events, HistoryEvent{Title: g.TitleKey, Keep: g.KeepID, Event: EventRepairAnother, Result: g.why, Name: h.Name, Size: h.Size})
 		if !g.ofSeason {
 			continue
 		}

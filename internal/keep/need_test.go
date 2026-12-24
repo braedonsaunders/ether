@@ -259,7 +259,7 @@ func TestNeedTransitions(t *testing.T) {
 // dump from before the column restores with them.
 func TestNeedUpgrade(t *testing.T) {
 	ctx := t.Context()
-	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": 17})))
+	db := must(openOlder(ctx, 17))
 	defer db.Close()
 	s := fixedStore(db)
 	// Jobs as keep/17 stored them: the job reads need later columns.

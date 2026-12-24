@@ -1277,7 +1277,7 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		return fn(tx)
 	}
 	// Read before the transaction holds a lock of the database.
-	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}, shows: map[int64]bool{}, seasons: map[core.RatingKey]bool{}, tied: map[core.RatingKey]bool{}}
+	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}, shows: map[int64]bool{}, seasons: map[core.RatingKey]bool{}, tied: map[int64]bool{}}
 	list.accounts, list.on = s.listAccounts()
 	tx, err := s.pool.BeginTx(ctx, nil)
 	if err != nil {

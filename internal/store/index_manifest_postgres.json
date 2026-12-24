@@ -380,6 +380,7 @@
 {"name":"keep_seasons_look","table":"keep_seasons","def":"ON keep_seasons USING btree (look_at, show_key, season) WHERE (look_at IS NOT NULL)"},
 {"name":"keep_seasons_search_line","table":"keep_seasons","def":"ON keep_seasons USING btree (newest_at, show_key, season) WHERE (waits = 'search'::text)"},
 {"name":"keep_titles_look","table":"keep_titles","def":"ON keep_titles USING btree (look_at, id) WHERE (look_at IS NOT NULL)"},
+{"name":"keep_titles_version","table":"keep_titles","def":"ON keep_titles USING btree (version_of) WHERE (version_of IS NOT NULL)"},
 {"name":"libraries_plugin_kind","table":"libraries","unique":true,"def":"ON libraries USING btree (plugin_id, kind_key) WHERE (source = 'plugin'::text)"},
 {"name":"libraries_local_mixed_member","table":"libraries_catalogue_members","def":"ON libraries_catalogue_members USING btree (key, source_id) WHERE (source_id ~~ 'local:%'::text)"},
 {"name":"local_catalogue_added_asc","table":"libraries_catalogue_members","def":"ON libraries_catalogue_members USING btree (source_id, ((local_added_at IS NULL)), local_added_at, key) WHERE (source_id ~~ 'local:%'::text)"},
