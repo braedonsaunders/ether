@@ -61,7 +61,7 @@ var keptErrors = []struct {
 	{[]error{keep.ErrSearchFailed}, http.StatusServiceUnavailable, "search_failed", "The search could not be completed. Try again shortly."},
 	{[]error{keep.ErrClosing}, http.StatusServiceUnavailable, "keep_unavailable", "Keep is not available on this server."},
 	{[]error{keep.ErrChoiceStale}, http.StatusConflict, "choice_stale", "That list is out of date. Search again and choose a release."},
-	{[]error{keep.ErrOlderServer}, http.StatusConflict, "older_server", "Another Ether server still runs an older version. Update it, then choose this release."},
+	{[]error{keep.ErrOlderServer}, http.StatusConflict, "older_server", "Another Ether server still runs an older version. Update it, then try again."},
 	{[]error{keep.ErrNoSeason}, http.StatusConflict, "season_not_supported", "This title cannot be searched by season. Use its own Search instead."},
 	{[]error{keep.ErrNoPick}, http.StatusConflict, "no_pick", "No release was picked for this title."},
 	{[]error{errListID}, http.StatusNotFound, "not_found", "There is no such list."},
@@ -71,6 +71,11 @@ var keptErrors = []struct {
 	{[]error{keep.ErrListNeverRead}, http.StatusConflict, "never_read", "Not all of this list has been read yet. Until then only everything on it can be kept."},
 	{[]error{errListLeft}, http.StatusConflict, "list_changed", "More titles have left the list than were shown. Look at them again."},
 	{[]error{keep.ErrListChanged}, http.StatusConflict, "list_changed", "The list has many more titles than in the preview. Look at the preview again."},
+	{[]error{keep.ErrUpgradesOff}, http.StatusConflict, "upgrades_off", "This title has its copy, and its library profile replaces none with a better one."},
+	{[]error{keep.ErrUnknownTarget}, http.StatusConflict, "unknown_target", "This title has its copy, and what its library profile upgrades to is not known. Check the profile."},
+	{[]error{keep.ErrUnknownCopy}, http.StatusConflict, "unknown_copy", "The name of this title's copy does not say its quality, so nothing can be told to be better."},
+	{[]error{keep.ErrAccountFrozen}, http.StatusConflict, "account_frozen", "The account with this title's copy reported too much missing at once. Check it first, then search again."},
+	{[]error{keep.ErrChosen}, http.StatusConflict, "picked", "This title's release was picked by hand or is pinned, so Ether does not replace it."},
 	{[]error{keep.ErrPicked}, http.StatusConflict, "picked", "A release was picked for this title. Let Ether choose again first."},
 }
 

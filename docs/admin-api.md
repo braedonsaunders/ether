@@ -279,8 +279,8 @@ read of one title also has `videoCodec`, `audioCodec`, `channels` (such as
 `audioLanguages` and `subtitleLanguages` as codes (`en`, `pt-br`), where
 known. A hidden release name says nothing here. The read of one title also has
 `upgrade` for a title with a copy: `state` says where the copy is with what the
-title's quality profile upgrades to, judged by the release name as `release`
-shows it. `reached`: nothing better is wanted, except a repair of the same
+title's quality profile upgrades to, judged by the release name that the copy was
+chosen by. `reached`: nothing better is wanted, except a repair of the same
 release by its own group; with `why` `unlisted` the copy is of a quality that the
 profile does not list, in at least the resolution of the one to stop at, and nothing
 replaces it. `below`: something better is, with `why` `quality` or
@@ -292,8 +292,8 @@ the quality, or is hidden), `unknown-target` (the profile names a quality to
 stop at that is none of its own, or none its maximum height lets in) or
 `unknown-profile` (the profile is gone). Show `below` as "better wanted", and
 `unknown-target` as something to correct in the profile. `upgrade` says nothing
-about whether anything looks for a better release, and a pin or a hand pick does
-not change it. It is left out when the title is not stored. The lists do not have
+about whether anything looks for a better release (Search does), and a pin or a
+hand pick does not change it. It is left out when the title is not stored. The lists do not have
 it. `pinned` is
 true when the title has a strict pin; a fallback pin does not count.
 `working` is true while its job is queued or running. `found` is true while
@@ -430,7 +430,9 @@ is nothing to tell:
   `searched`, `add-started`, `add-ended`, `tied` (bound to a copy that was
   already there, or to an NZB; `reason` says by what, `match` or
   `pick`; `result: "unproven"` when a Usenet provider denies articles of it that it
-  may well have, so that not all of them could be proven), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
+  may well have, so that not all of them could be proven), `replaced` (a better release
+  took the place of the title's copy, here `name` and `size`; `result` says why:
+  `quality`, `score` or `revision`, a repair by its own group), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
   episode by itself, in a kept show), `show-changed` (of a show: what of it is
   kept, or how; `result: "narrowed"` when a part was taken away),
   `season-searched` (of a show: Ether searched the `season` by itself; `result`
@@ -479,6 +481,7 @@ The `result` of an add, in both lists:
 | `refused` | was refused by the provider, now or earlier |
 | `account-full` | was refused because the account has no room |
 | `failed` | was accepted, and the provider then failed to get it |
+| `unfit` | is on the account, and the title does not take it: it is no better than the copy that the title has, or the title's profile, pins or blocks are against it now |
 | `stalled` | was accepted, and its download did not move for a day (two, where it waits for its turn or the provider does not say that it transfers and how far it is); the item stays on the account |
 | `not-arrived` | was sent and is not on the account |
 | `no-account` | cannot be looked up: its account is no longer configured |
@@ -502,8 +505,13 @@ The `result` of a search:
 | `adding` | chose a release, and its add was started |
 | `not-sent` | chose a release, and its add never left the server |
 | `no-release` | found nothing that fits |
+| `none-better` | found nothing better than the title's copy |
 | `exhausted` | found releases, and none could be added |
 | `adds-off`, `awaiting-add`, `downloading`, `waiting`, `waited-too-long`, `account-unreadable`, `selection-stopped` | left the title's job waiting: this is its `reason`, or else its `outcome` |
+
+A search that found something better than the title's copy and could not add it
+does not wait: its job is over, and `adds-off`, `awaiting-add`, `account-unreadable`,
+`selection-stopped` or `exhausted` says why.
 
 `search` is there once a search was recorded: the last one's `at`, `found`
 and `result`.
@@ -550,6 +558,26 @@ for the episode that is there now. While such a job goes on, the title stays at
 its number. The file that the title was marked with is not taken again, and
 its release is not added again: Search goes on to the next one, and a pick of it
 fails.
+
+Search for a title that is `ready` looks for a better copy, by the title's quality
+profile: one search, then at most three adds or checks of Usenet releases, best first.
+A better release takes the place of the copy once it is on an account, or proven whole
+on Usenet; until then, and if there is none, the title stays as it is. It never goes
+back to a release it let go that way. The search is not shown on the title: it stays
+`ready`, without a `job`, a warning or an alert, whatever comes of it, the `batch` that
+Search returned is not among the `batches`, and Retry answers `not_eligible`. Its `history`
+says how it went. It waits for no account to have room, and ends after a day at the
+latest. If the copy is lost meanwhile, that comes first. The copy that was replaced stays
+on its account. Search answers HTTP 409 and changes nothing with these codes:
+
+| Code | The title |
+|---|---|
+| `upgrades_off` | has a profile that upgrades nothing |
+| `unknown_target` | has a profile that names no quality it could stop at, or that is gone (`upgrade` above) |
+| `unknown_copy` | has a copy whose name does not say its quality |
+| `picked` | has a copy that a person picked, or a strict pin |
+| `account_frozen` | has its copy on an account that is frozen |
+| `older_server` | cannot be upgraded while a server of the cluster runs an older version |
 
 ### Keep a show
 

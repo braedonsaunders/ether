@@ -3,6 +3,7 @@ package admin_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -319,6 +320,75 @@ func TestKeptDetailsAndPrivateFields(t *testing.T) {
 	none := f.call("owner", "GET", "/"+f.waiting.String(), 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
 	if none["state"] != "not-held/no-release" || none["found"] != false || none["nextAt"] != nil {
 		t.Fatalf("no release %v", none)
+	}
+}
+
+// A title with its copy says why nothing better is looked for, and else nothing at all:
+// its row is what it was, with a search under way or not.
+func TestKeptSearchForABetterCopy(t *testing.T) {
+	f := newKeptFixture(t)
+	film := "/" + f.film.String()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := f.db.ExecContext(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row := func() string {
+		b, err := json.Marshal(f.call("owner", "GET", film, 200)) // the whole answer, its batches too
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// Its torrent is stored too: it is ready.
+	exec(`INSERT INTO vault_releases(key,kind,name,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info)
+ VALUES('bt:` + keptHash + `','torrent','n','t',0,0,0,0,0,0,'',0,0,1,'','',0,0,0,'','{}')`)
+	exec(`UPDATE keep_holds SET vault_key='bt:` + keptHash + `'`)
+	exec(`UPDATE keep_bindings SET payload_crc=1 WHERE hold_id IS NOT NULL`)
+	was, reached := row(), f.svc.Target
+	if !strings.Contains(was, `"state":"ready"`) {
+		t.Fatal(was)
+	}
+	target := func(state core.KeepTargetState, why core.KeepWhy) {
+		f.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+			return core.KeepTarget{State: state, Why: why}, nil
+		}
+	}
+	refused := func(code string) {
+		t.Helper()
+		if got := f.call(f.manage, "POST", film+"/search", 409); keptCode(got) != code {
+			t.Errorf("%v, want %s", got, code)
+		}
+	}
+	target(core.KeepTargetOff, "")
+	refused("upgrades_off")
+	target(core.KeepTargetUnknown, core.KeepWhyUnknownTarget)
+	refused("unknown_target")
+	target(core.KeepTargetUnknown, core.KeepWhyUnknownCopy)
+	refused("unknown_copy")
+	f.svc.Target = reached
+	f.svc.UpgradesKnown = func(context.Context) (bool, error) { return false, nil }
+	refused("older_server")
+	f.svc.UpgradesKnown = nil
+	if got := row(); got != was {
+		t.Errorf("a refusal changed %s to %s", was, got)
+	}
+	if got := f.call(f.manage, "POST", film+"/search", 200); got["batch"] == "" {
+		t.Error(got)
+	}
+	refused("busy")
+	if got := f.call(f.manage, "POST", film+"/retry", 409); keptCode(got) != "not_eligible" {
+		t.Error(got)
+	}
+	if got := row(); got != was {
+		t.Errorf("a search shows: %s was %s", got, was)
+	}
+	exec(`UPDATE keep_jobs SET status='cancelled' WHERE kind='upgrade'`)
+	exec(`UPDATE keep_bindings SET bound_by='pick'`)
+	picked := f.call(f.manage, "POST", film+"/search", 409)
+	if message := fmt.Sprint(picked); keptCode(picked) != "picked" || !strings.Contains(message, "by hand") {
+		t.Error(picked)
 	}
 }
 
