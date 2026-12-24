@@ -34,6 +34,7 @@ type arrWorld struct {
 	barred   map[string]bool
 	service  keep.Service
 	turn     *keep.Imports
+	lists    func() error // before the catalogue says a show's episodes
 	ask      func() error // before every answer the turn gets from outside its database
 }
 
@@ -58,7 +59,7 @@ func newArrWorld(t *testing.T) *arrWorld {
 	s, _ := fixture(t)
 	s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime, nil })
 	must(dbOf(s.Store).ExecContext(t.Context(), `DELETE FROM keep_titles`))
-	w := &arrWorld{T: t, Sources: s, files: map[string][]debrid.KeepFile{}, reads: map[string]int{}, came: map[int]keep.ImportCopy{}, shows: map[int][]keep.ImportEpisode{}, barred: map[string]bool{}, ask: func() error { return nil },
+	w := &arrWorld{T: t, Sources: s, files: map[string][]debrid.KeepFile{}, reads: map[string]int{}, came: map[int]keep.ImportCopy{}, shows: map[int][]keep.ImportEpisode{}, barred: map[string]bool{}, ask: func() error { return nil }, lists: func() error { return nil },
 		names: []debrid.KeepNames{{ProviderID: arrOne, Hashes: map[string][]string{}, Listed: map[string]string{}}}}
 	w.account(arrOne, config.DebridRealDebrid)
 	w.InstallID = "local"
@@ -156,7 +157,9 @@ func (w *arrWorld) term() {
 			maps.DeleteFunc(out, func(id int, _ keep.ImportCopy) bool { return !files[id] })
 			return out, w.ask()
 		},
-		Episodes: func(context.Context, core.RatingKey) (core.EpisodeList, error) { return w.episodes, w.ask() },
+		Episodes: func(context.Context, core.RatingKey) (core.EpisodeList, error) {
+			return w.episodes, errors.Join(w.lists(), w.ask())
+		},
 		Load: func(_ context.Context, _ core.RatingKey, seasons []int) error {
 			w.loads = append(w.loads, seasons)
 			return nil
@@ -350,7 +353,9 @@ func TestImportWaitsForAccounts(t *testing.T) {
 				tc.setup(w)
 				w.confirm("radarr", keep.ImportConfirm{})
 				sum, _ := w.service.Import(t.Context(), arrOwner, "radarr")
-				if got := w.of(film); got != tc.want || (sum.Waits == 1) != tc.waits {
+				// What the account says of one item is not the account.
+				unread := tc.waits && !strings.HasPrefix(tc.name, "in an") && !strings.HasPrefix(tc.name, "its files")
+				if got := w.of(film); got != tc.want || (sum.Waits == 1) != tc.waits || unread != slices.Equal(sum.WaitsFor, []string{arrOne}) {
 					t.Errorf("got %s, waits %+v", got, sum)
 				}
 			})
@@ -590,6 +595,108 @@ func TestImportAgainAndFromTwo(t *testing.T) {
 	if got := w.of(core.MovieKey(71)); got != "missing" || len(must(w.Store.List(t.Context()))) != 2 {
 		t.Error(got)
 	}
+}
+
+// What goes on failing once an import is confirmed: ten times in a row end the look, and
+// then the title is an ordinary missing one, or left out if it cannot be kept. Only an
+// account that cannot be read is waited for as long as it takes.
+func TestImportWhatGoesOnFailing(t *testing.T) {
+	const turns = 10
+	one := keep.ImportCopy{File: 3, Size: 9}
+	wanted, unwanted := arrFilm(7, 70, true, one), arrFilm(7, 70, false, one)
+	show, first := signalItem(true, keep.Policy{All: true, Future: true}), core.EpisodeKey(5, 1, 1)
+	stale := func(w *arrWorld, failed func()) {
+		w.RemovalStarted = func(context.Context, string, string, string) (bool, error) {
+			failed()
+			return false, keep.ErrStale
+		}
+	}
+	episodes := func(why error) func(*arrWorld, func()) {
+		return func(w *arrWorld, failed func()) {
+			w.lists = func() error { failed(); return why }
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		item  keep.ImportItem
+		key   core.RatingKey
+		fails func(w *arrWorld, failed func())
+		want  string
+		times int // that it failed, 0 for without an end
+		waits []string
+	}{
+		{"a film, stale", wanted, film, stale, "missing", turns, nil},
+		{"a film that is not wanted, stale", unwanted, film, stale, "not kept", turns, nil},
+		{"a show, stale", show, first, stale, "", turns, nil},
+		{"a film whose files are not told", wanted, film, func(w *arrWorld, failed func()) {
+			w.accounts[0].Files = func(context.Context, string, string) ([]debrid.KeepFile, error) { failed(); return nil, errDown }
+		}, "missing", turns, nil},
+		{"a film without a profile", wanted, film, func(w *arrWorld, failed func()) {
+			w.service.ProfileFor = func(context.Context, int64, core.RatingKey) (string, error) { failed(); return "", core.ErrNotFound }
+		}, "not kept", turns + 1, nil},
+		{"a show the catalogue does not know", show, first, episodes(core.ErrNotFound), "not kept", turns + 1, nil},
+		{"a show, and the catalogue does not answer", show, first, episodes(errDown), "not kept", turns + 1, nil},
+		{"a film, and the account cannot be read", wanted, film, func(w *arrWorld, _ func()) {
+			w.accounts[0].Err = errDown
+			w.accounts[0].Files = func(context.Context, string, string) ([]debrid.KeepFile, error) { return nil, errDown }
+		}, "not kept", 0, []string{arrOne}},
+		{"a film, and the names cannot be read", withoutHash(wanted), film, func(w *arrWorld, _ func()) { w.names[0].Err = errDown }, "not kept", 0, []string{arrOne}},
+		{"a show, and the account asks for time", show, first, func(w *arrWorld, _ func()) {
+			w.accounts[0].Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				return nil, debrid.ErrRateLimited
+			}
+		}, "not kept", 0, []string{arrOne}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newArrWorld(t)
+			w.signal(1)
+			w.has(hashOf("a"), "Signal.S01-GRP", signalPack(1)...)
+			w.has(hashOf("b"), "x", sized("a.mkv", 9))
+			w.shows[4] = []keep.ImportEpisode{arrEpisode(1, 1, true, 11)}
+			w.came[11], w.came[3] = keep.ImportCopy{Hash: hashOf("a")}, keep.ImportCopy{Hash: hashOf("b")}
+			if tc.item.Name == noHash {
+				w.came[3] = keep.ImportCopy{Name: "A.Film.2020-GRP"}
+			}
+			at, times := executionTime, 0
+			w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return at, nil })
+			w.begin("one", tc.item)
+			tc.fails(w, func() { times++ })
+			w.term()
+			check(t, w.service.ConfirmImport(t.Context(), arrOwner, "one", keep.ImportConfirm{}))
+			var sum keep.ImportSummary
+			for range 3 * turns {
+				w.next()
+				if s, err := w.service.Import(t.Context(), arrOwner, "one"); err == nil {
+					sum = s
+				}
+				at = at.Add(11 * time.Minute)
+			}
+			if got := w.of(tc.key); got != tc.want || times != tc.times || (w.left("one") > 0) != (tc.times == 0) {
+				t.Errorf("%q, %d left, failed %d times", got, w.left("one"), times)
+			}
+			if !slices.Equal(sum.WaitsFor, tc.waits) {
+				t.Errorf("waits for %v", sum.WaitsFor)
+			}
+			if tc.waits == nil {
+				return
+			}
+			// It goes on once the account can be read again.
+			w.accounts[0].Err, w.names[0].Err = nil, nil
+			w.accounts[0].Files = func(_ context.Context, hash, _ string) ([]debrid.KeepFile, error) { return w.files[hash], nil }
+			w.term()
+			w.next()
+			if got := w.of(tc.key); got == "not kept" || w.left("one") != 0 {
+				t.Errorf("%q afterwards, %d left", got, w.left("one"))
+			}
+		})
+	}
+}
+
+const noHash = "A Film Without A Hash"
+
+func withoutHash(i keep.ImportItem) keep.ImportItem {
+	i.Name = noHash
+	return i
 }
 
 // An import that is cut off at any point goes on where it was. Every piece is done by

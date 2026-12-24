@@ -42,6 +42,11 @@ it("keeps what a connection has only after its summary was confirmed", async () 
     disk: true,
     profiles: { "1": "1080p", "2": "4K" },
   });
+  // What it waits for, beside how many do.
+  expect(row.getByText(/^3 titles are tried again later/)).toHaveTextContent(
+    "Waiting for Real-Debrid, which can't be read now.",
+  );
+  expect(row.queryByText(/^No debrid account takes new torrents/)).toBeNull();
   await later();
   await later();
   expect(await row.findByRole("button", { name: "Read titles" })).toBeVisible();
@@ -57,4 +62,18 @@ it("can be stopped while it runs", async () => {
   fireEvent.click(await row.findByRole("button", { name: "Stop" }));
   await waitFor(() => expect(calls(fake, "DELETE", "/arr-integrations/")).toHaveLength(1));
   expect(await row.findByRole("button", { name: "Read titles" })).toBeVisible();
+});
+
+it("says before and after the confirmation that no account takes what is missing", async () => {
+  const { fake, row, read } = await connection();
+  for (const p of fake.state.config.debrid?.providers ?? []) p.enabled = false;
+  fireEvent.click(read);
+  await row.findByText("Reading titles: 180 of 420");
+  await later();
+  await later();
+  const keep = await row.findByRole("button", { name: "Keep" });
+  expect(row.getByText(/^No debrid account takes new torrents/)).toBeVisible();
+  fireEvent.click(keep);
+  await row.findByText("420 titles still to do");
+  expect(row.getByText(/^No debrid account takes new torrents/)).toBeVisible();
 });

@@ -219,18 +219,22 @@ type arrImportLeftOut struct {
 const arrImportShown = 200
 
 type arrImportDTO struct {
-	State    string `json:"state"`         // none, reading, ready or running
-	Off      bool   `json:"off,omitempty"` // Keep is switched off: nothing goes on
-	Titles   int    `json:"titles"`
-	Read     int    `json:"read"`
-	Waits    int    `json:"waits,omitempty"`
-	Films    int    `json:"films"`
-	Shows    int    `json:"shows"`
-	Episodes int    `json:"episodes"`
-	Files    int    `json:"files"`
-	Disk     int    `json:"disk"`
-	Unwanted int    `json:"unwanted"`
-	Kept     int    `json:"kept"`
+	State  string `json:"state"`         // none, reading, ready or running
+	Off    bool   `json:"off,omitempty"` // Keep is switched off: nothing goes on
+	Titles int    `json:"titles"`
+	Read   int    `json:"read"`
+	Waits  int    `json:"waits,omitempty"`
+	// WaitsFor names the accounts that titles wait for because they cannot be read.
+	WaitsFor []string `json:"waitsFor,omitempty"`
+	// NoAdds says that no account takes adds: what is not on them waits.
+	NoAdds   bool `json:"noAdds,omitempty"`
+	Films    int  `json:"films"`
+	Shows    int  `json:"shows"`
+	Episodes int  `json:"episodes"`
+	Files    int  `json:"files"`
+	Disk     int  `json:"disk"`
+	Unwanted int  `json:"unwanted"`
+	Kept     int  `json:"kept"`
 
 	Profiles []arrImportProfile `json:"profiles,omitempty"`
 	Choices  []string           `json:"choices,omitempty"` // every profile here
@@ -302,9 +306,18 @@ func (a *App) arrImportNow(ctx context.Context, s *keep.Service, p keep.Principa
 	}
 	out := arrImportDTO{State: "reading", Off: !a.keepOn(), Titles: sum.Titles, Read: sum.Read, Waits: sum.Waits, Films: sum.Films, Shows: sum.Shows, Episodes: sum.Episodes,
 		Files: sum.Files, Disk: sum.Disk, Unwanted: sum.Unwanted, Kept: sum.Kept, Unknown: len(sum.Unknown)}
-	if sum.Running {
-		out.State = "running"
+	labels := func(providers []string) (out []string) {
+		for _, of := range a.keptAccounts().Services {
+			if slices.Contains(providers, of.ProviderID) && !slices.Contains(out, of.Label) {
+				out = append(out, of.Label)
+			}
+		}
+		return out
 	}
+	if sum.Running {
+		out.State, out.WaitsFor = "running", labels(sum.WaitsFor)
+	}
+	out.NoAdds = (sum.Running || sum.Ready) && !a.debrid.KeepAddsAvailable()
 	if !sum.Ready {
 		return out, nil
 	}
@@ -328,13 +341,6 @@ func (a *App) arrImportNow(ctx context.Context, s *keep.Service, p keep.Principa
 	for _, t := range sum.Unknown[:min(len(sum.Unknown), arrImportShown)] {
 		out.LeftOut = append(out.LeftOut, arrImportLeftOut{t.Name, t.Year, string(t.Why), t.Episodes})
 	}
-	services := a.keptAccounts().Services
-	for _, id := range a.debrid.KeepCutLists() {
-		for _, of := range services {
-			if of.ProviderID == id {
-				out.Cut = append(out.Cut, of.Label)
-			}
-		}
-	}
+	out.Cut = labels(a.debrid.KeepCutLists())
 	return out, nil
 }

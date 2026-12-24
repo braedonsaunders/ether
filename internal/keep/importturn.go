@@ -92,10 +92,23 @@ const (
 	importSoon = time.Minute
 	// importTries is how often a title is read there before it is left out.
 	importTries = 3
+	// importTurns is how often in a row bringing a title in can fail before its copies are
+	// looked for no more (importRow.after).
+	importTurns = 10
 	// importForget is how long an import waits for its confirmation.
 	importForget = 7 * 24 * time.Hour
 	importPage   = 100
 )
+
+// AccountsUnread is why an import cannot tell yet whether a copy is there: these accounts,
+// by their provider ids, cannot be read now.
+type AccountsUnread struct {
+	Providers []string
+	Err       error
+}
+
+func (e *AccountsUnread) Error() string { return "keep: an account cannot be read: " + e.Err.Error() }
+func (e *AccountsUnread) Unwrap() error { return e.Err }
 
 type importRow struct {
 	id     int64
@@ -108,6 +121,30 @@ type importRow struct {
 	disk   bool
 	ImportTitle
 	profile string
+}
+
+// importTurn is what comes after a title that was confirmed could not be brought in.
+type importTurn int
+
+const (
+	tryAgain   importTurn = iota // it waits and is tried again
+	lookNoMore                   // its copies are looked for no more: it is kept as a missing one
+	letGo                        // its row goes: it cannot be kept, or is kept already
+)
+
+// after says what comes after r failed because of why. An account is waited for as long as
+// it takes: in the end nobody waits for it any more (debrid.KeepInventory.Left), or a
+// person stops the import. Anything else may fail importTurns times in a row, and once
+// more without the look.
+func (r importRow) after(why error) importTurn {
+	var unread *AccountsUnread
+	switch {
+	case errors.As(why, &unread) || r.tries+1 < importTurns:
+		return tryAgain
+	case r.tries+1 == importTurns && r.step != ImportKept:
+		return lookNoMore
+	}
+	return letGo
 }
 
 const importColumns = `id,source,item,title_key,by_id,step,tries,disk,profile,detail`
@@ -189,7 +226,7 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	case ImportHistory:
 		err = i.history(ctx, *r)
 	default:
-		err = i.bring(ctx, *r, now, room)
+		err = i.bring(ctx, r, now, room)
 	}
 	switch {
 	case err == nil || errors.Is(err, errImportMoved):
@@ -197,8 +234,8 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	case ctx.Err() != nil || errors.Is(err, ErrNotLeader):
 		return false, 0, err
 	}
-	later := s.putOffImport(ctx, *r, now, err)
-	return later == nil, 0, errors.Join(err, later)
+	told, later := s.putOffImport(ctx, *r, now, err)
+	return later == nil, 0, errors.Join(told, later)
 }
 
 // room reports whether a title may be kept now that is not on the accounts: while there
@@ -297,31 +334,60 @@ func (s *Store) endImport(ctx context.Context, r importRow) error {
 }
 
 func (s *Store) stepImport(ctx context.Context, r importRow, step int) error {
+	r.Waits = nil
 	detail, err := json.Marshal(r.ImportTitle)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE keep_imports SET step=?,title_key=?,detail=?,after_at=0,tries=0 WHERE id=?`, step, r.key, string(detail), r.id)
+	tries := 0
+	if r.tries >= importTurns {
+		tries = r.tries // it is looked for no more
+	}
+	_, err = s.db.ExecContext(ctx, `UPDATE keep_imports SET step=?,title_key=?,detail=?,after_at=0,tries=? WHERE id=?`, step, r.key, string(detail), tries, r.id)
 	return err
 }
 
-func (s *Store) putOffImport(ctx context.Context, r importRow, now time.Time, why error) error {
-	wait := importWait
+// putOffImport does what comes after a failure, and returns what is to be told of it.
+func (s *Store) putOffImport(ctx context.Context, r importRow, now time.Time, why error) (told, err error) {
+	wait, next, try := importWait, tryAgain, 1
 	if r.tries == 0 && r.step <= ImportHistory || errors.Is(why, ErrStale) {
 		wait = importSoon
 	}
-	err := s.importTx(ctx, r, func(st *Store) error {
-		where, args := `id=?`, []any{r.id}
-		if r.step == ImportHistory { // it is read for all of them
-			where, args = `source=? AND step=?`, []any{r.source, r.step}
+	told, r.Waits = why, nil
+	if r.step >= ImportConfirmed {
+		next = r.after(why)
+		var unread *AccountsUnread
+		if errors.As(why, &unread) {
+			r.Waits, try = unread.Providers, 0
 		}
-		_, err := st.db.ExecContext(ctx, `UPDATE keep_imports SET after_at=?,tries=tries+1 WHERE `+where, append([]any{ms(now.Add(wait))}, args...)...)
+	}
+	switch { // without %w: one that was stale is told of too
+	case next == lookNoMore || next == letGo && r.step == ImportKept:
+		told = fmt.Errorf("keep: the import looks no more for the copies of %q: %v", r.Name, why)
+	case next == letGo:
+		told = fmt.Errorf("keep: the import cannot bring in %q: %v", r.Name, why)
+	}
+	detail, err := json.Marshal(r.ImportTitle)
+	if err != nil {
+		return told, err
+	}
+	err = s.importTx(ctx, r, func(st *Store) (err error) {
+		switch at := ms(now.Add(wait)); {
+		case next == letGo:
+			return st.endImport(ctx, r)
+		case next == lookNoMore:
+			_, err = st.db.ExecContext(ctx, `UPDATE keep_imports SET after_at=0,tries=?,detail=? WHERE id=?`, importTurns, string(detail), r.id)
+		case r.step == ImportHistory: // it is read for all of them
+			_, err = st.db.ExecContext(ctx, `UPDATE keep_imports SET after_at=?,tries=tries+1 WHERE source=? AND step=?`, at, r.source, r.step)
+		default:
+			_, err = st.db.ExecContext(ctx, `UPDATE keep_imports SET after_at=?,tries=tries+?,detail=? WHERE id=?`, at, try, string(detail), r.id)
+		}
 		return err
 	})
 	if errors.Is(err, errImportMoved) {
-		return nil
+		return why, nil
 	}
-	return err
+	return told, err
 }
 
 // read finds out which title it is and what the server has of it. One that is kept
@@ -445,13 +511,13 @@ func (i *Imports) history(ctx context.Context, first importRow) error {
 // bring looks for the copies of a title and then keeps it: what is found is bound, and
 // what is not is missing like that of any other title. One that is not wanted there is
 // kept only for what is found of it, and one that is kept here already stays as it is.
-func (i *Imports) bring(ctx context.Context, r importRow, now time.Time, room bool) error {
+func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room bool) error {
 	s := i.Store
 	if r.step != ImportKept {
 		if kept, err := s.keptAlready(ctx, r.key); err != nil {
 			return err
 		} else if kept {
-			return s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, r) })
+			return s.importTx(ctx, *r, func(st *Store) error { return st.endImport(ctx, *r) })
 		}
 		if r.profile == "" {
 			var err error
@@ -467,7 +533,7 @@ func (i *Imports) bring(ctx context.Context, r importRow, now time.Time, room bo
 	if len(r.Copies) > 0 {
 		c = r.Copies[0]
 	}
-	found, err := i.look(ctx, []ImportWant{{r.key, c}})
+	found, err := i.look(ctx, *r, []ImportWant{{r.key, c}})
 	if err != nil {
 		return err
 	}
@@ -476,9 +542,9 @@ func (i *Imports) bring(ctx context.Context, r importRow, now time.Time, room bo
 	wanted := r.Wanted && (r.disk || len(r.Copies) == 0 || c.Known())
 	switch {
 	case missing && !wanted:
-		return s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, r) })
+		return s.importTx(ctx, *r, func(st *Store) error { return st.endImport(ctx, *r) })
 	case missing && !room && r.step != ImportMissing:
-		return s.importTx(ctx, r, func(st *Store) error { return st.stepImport(ctx, r, ImportMissing) })
+		return s.importTx(ctx, *r, func(st *Store) error { return st.stepImport(ctx, *r, ImportMissing) })
 	}
 	var bs []ImportBinding
 	if !missing {
@@ -486,7 +552,7 @@ func (i *Imports) bring(ctx context.Context, r importRow, now time.Time, room bo
 			return err
 		}
 	}
-	return s.importTx(ctx, r, func(st *Store) error {
+	return s.importTx(ctx, *r, func(st *Store) error {
 		if kept, err := st.keptAlready(ctx, r.key); err != nil || kept {
 			return cmp.Or(err, errImportMoved)
 		}
@@ -509,7 +575,7 @@ func (i *Imports) bring(ctx context.Context, r importRow, now time.Time, room bo
 			if _, err := st.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: rand.Text(), RetryAt: at}); err != nil {
 				return err
 			}
-			return st.endImport(ctx, r)
+			return st.endImport(ctx, *r)
 		}
 		vacant, err := st.Vacancies(ctx, []int64{k.ID})
 		if err != nil {
@@ -521,15 +587,19 @@ func (i *Imports) bring(ctx context.Context, r importRow, now time.Time, room bo
 				return err
 			}
 			if len(bound) > 0 {
-				return st.endImport(ctx, r)
+				return st.endImport(ctx, *r)
 			}
 		}
 		return ErrStale
 	})
 }
 
-// look is Find without the titles there is nothing to look for by.
-func (i *Imports) look(ctx context.Context, wants []ImportWant) (ImportFound, error) {
+// look is Find without the titles there is nothing to look for by. It finds nothing for a
+// row that failed too often.
+func (i *Imports) look(ctx context.Context, r importRow, wants []ImportWant) (ImportFound, error) {
+	if r.tries >= importTurns {
+		return nothingFound{}, nil
+	}
 	wants = slices.DeleteFunc(wants, func(w ImportWant) bool { return !w.Copy.Known() })
 	if len(wants) == 0 {
 		return nothingFound{}, nil
@@ -547,7 +617,7 @@ func (nothingFound) Close() {}
 
 // bringShow keeps a show with its flags, has its pass make the episodes and binds what
 // was found of them. Until its row is gone nothing is searched for it (importing).
-func (i *Imports) bringShow(ctx context.Context, r importRow, now time.Time, room bool) error {
+func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, room bool) error {
 	s := i.Store
 	list, err := i.Episodes(ctx, r.key)
 	if err != nil {
@@ -560,7 +630,7 @@ func (i *Imports) bringShow(ctx context.Context, r importRow, now time.Time, roo
 			wants = append(wants, ImportWant{list.Episodes[at[n]].Key, *c})
 		}
 	}
-	found, err := i.look(ctx, wants)
+	found, err := i.look(ctx, *r, wants)
 	if err != nil {
 		return err
 	}
@@ -578,30 +648,32 @@ func (i *Imports) bringShow(ctx context.Context, r importRow, now time.Time, roo
 			lacks = lacks || on[key] && !has && !aired.IsZero() && !aired.After(now)
 		}
 		end := !r.Wanted && !slices.ContainsFunc(wants, func(w ImportWant) bool { return found.Has(w.Title) })
-		if err := s.importTx(ctx, r, func(st *Store) error {
+		if err := s.importTx(ctx, *r, func(st *Store) error {
 			if end {
-				return st.endImport(ctx, r)
+				return st.endImport(ctx, *r)
 			}
 			if lacks && !room && r.step != ImportMissing {
-				return st.stepImport(ctx, r, ImportMissing)
+				return st.stepImport(ctx, *r, ImportMissing)
 			}
-			if err := st.keepImported(ctx, r, list, on, now); errors.Is(err, ErrStale) {
-				return st.endImport(ctx, r) // somebody keeps it since
+			if err := st.keepImported(ctx, *r, list, on, now); errors.Is(err, ErrStale) {
+				return st.endImport(ctx, *r) // somebody keeps it since
 			} else if err != nil {
 				return err
 			}
-			return st.stepImport(ctx, r, ImportKept)
+			return st.stepImport(ctx, *r, ImportKept)
 		}); err != nil || end || lacks && !room && r.step != ImportMissing {
 			return err
 		}
-		r.step = ImportKept
+		if r.step = ImportKept; r.tries < importTurns {
+			r.tries = 0 // as stepImport has it
+		}
 	}
 	sh, err := s.findShow(ctx, r.key)
 	if err != nil {
 		return err
 	}
 	if !sh.kept { // or it was let go meanwhile
-		return s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, r) })
+		return s.importTx(ctx, *r, func(st *Store) error { return st.endImport(ctx, *r) })
 	}
 	for done := false; !done; {
 		if _, done, err = s.ReconcileShow(ctx, sh.id, i.Episodes, importPage); err != nil {
@@ -639,7 +711,7 @@ func (i *Imports) bringShow(ctx context.Context, r importRow, now time.Time, roo
 			return err
 		}
 	}
-	return s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, r) })
+	return s.importTx(ctx, *r, func(st *Store) error { return st.endImport(ctx, *r) })
 }
 
 // keepImported keeps the show of r as it is wanted there. on are the episodes of the list

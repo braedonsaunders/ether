@@ -1192,8 +1192,10 @@ server owner can do this. It changes nothing in Sonarr or Radarr.
 
 `state` is `none`, `reading`, `ready` or `running`; `off` is there, and true, while Keep is
 off. `titles` is how many are still to do, `read` how many of them are read and `waits` how
-many were put off because something did not answer. What was read and not confirmed is
-forgotten after a week.
+many were put off because something did not answer; `waitsFor` names the accounts that
+cannot be read among that. `noAdds` is there, and true, while no account takes adds: titles
+that are not on the accounts wait then. What was read and not confirmed is forgotten after a
+week.
 
 A `ready` one has `films`, `shows` and `episodes` that are monitored there, `files` of those
 that can be looked for, `disk` (nothing tells where the file came from), `unwanted` (files of
@@ -1212,7 +1214,12 @@ whether what is only on a disk is searched for too.
   are kept a few at a time while little else is searched for. The seasons of a show then take
   their turn like those of any show.
 - An episode is recognized by its TVDB ID, or without one by its number and air date together.
+- An account that cannot be read is waited for, until Ether no longer waits for it anywhere.
+  Anything else that fails ten times in a row ends the look for a title's copies: it is then
+  missing like any other, or, if it cannot be kept at all, left out and named in the log.
 - Of what is not monitored only the files that are found are kept.
+- An episode that is only on a disk is switched off by itself in its show, unless `disk` is
+  given. A later import does not change that, as the show is kept by then.
 - Sonarr sets monitoring for each season, Keep for the show: with "monitor new seasons" on,
   episodes that come later to a season that is not monitored there are kept too.
 - Import lists, tags, folders, naming, blocklists, delay profiles, indexers and minimum

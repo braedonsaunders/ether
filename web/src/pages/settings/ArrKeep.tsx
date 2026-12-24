@@ -17,6 +17,10 @@ export interface ArrKeepAnswer {
   titles: number;
   read: number;
   waits?: number;
+  /** The accounts those wait for, which can't be read. */
+  waitsFor?: string[];
+  /** No account takes adds. */
+  noAdds?: boolean;
   films: number;
   shows: number;
   episodes: number;
@@ -125,8 +129,17 @@ export function ArrKeep({ connection, app }: { connection: string; app: string }
                 "{count} titles are tried again later because something didn't answer.",
                 { count: formatNumber(now.waits) },
               )}
+              {now.waitsFor?.length ? (
+                <>
+                  {" "}
+                  {t("Waiting for {accounts}, which can't be read now.", {
+                    accounts: now.waitsFor.join(", "),
+                  })}
+                </>
+              ) : null}
             </p>
           ) : null}
+          {now.noAdds ? <NoAdds /> : null}
           {end(t("Stop"))}
         </>
       ) : null}
@@ -141,6 +154,14 @@ export function ArrKeep({ connection, app }: { connection: string; app: string }
       ) : null}
       {error ? <MutationError error={error} /> : null}
     </div>
+  );
+}
+
+function NoAdds() {
+  return (
+    <p className="text-warning">
+      {t("No debrid account takes new torrents now. Titles that aren't on your accounts wait.")}
+    </p>
   );
 }
 
@@ -252,6 +273,7 @@ function Summary({
           )}
         </p>
       ) : null}
+      {now.noAdds ? <NoAdds /> : null}
       <p className="text-fg-muted">
         {t(
           "What isn't on your accounts is searched for like any missing title. Import lists, tags, folders, naming, blocklists, delay profiles, indexers and minimum availability aren't brought over.",

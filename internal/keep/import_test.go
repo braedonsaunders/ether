@@ -3,6 +3,7 @@ package keep
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -249,5 +250,33 @@ func TestSeasonsPassOverAnImport(t *testing.T) {
 	run()
 	if len(h.searches) != 3 || h.missing() != 0 {
 		t.Errorf("then %v, %d missing", h.searches, h.missing())
+	}
+}
+
+// What comes after a failure of a title that was confirmed.
+func TestImportAfterAFailure(t *testing.T) {
+	account := fmt.Errorf("a show: %w", &AccountsUnread{Providers: []string{"one"}, Err: errors.New("down")})
+	for _, tc := range []struct {
+		why   error
+		step  int
+		tries int // before this one
+		want  importTurn
+	}{
+		{ErrStale, ImportConfirmed, 0, tryAgain},
+		{ErrStale, ImportConfirmed, 8, tryAgain},
+		{ErrStale, ImportConfirmed, 9, lookNoMore},
+		{ErrStale, ImportConfirmed, 10, letGo},
+		{core.ErrNotFound, ImportConfirmed, 9, lookNoMore},
+		{core.ErrNotFound, ImportMissing, 9, lookNoMore},
+		{core.ErrNotFound, ImportMissing, 10, letGo},
+		{errors.New("down"), ImportKept, 8, tryAgain},
+		{errors.New("down"), ImportKept, 9, letGo},
+		{account, ImportConfirmed, 0, tryAgain},
+		{account, ImportConfirmed, 9, tryAgain},
+		{account, ImportKept, 9, tryAgain},
+	} {
+		if got := (importRow{step: tc.step, tries: tc.tries}).after(tc.why); got != tc.want {
+			t.Errorf("%v at step %d after %d: %d, want %d", tc.why, tc.step, tc.tries, got, tc.want)
+		}
 	}
 }

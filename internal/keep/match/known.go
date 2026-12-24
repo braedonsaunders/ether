@@ -99,6 +99,10 @@ func (f *Finder) Find(ctx context.Context, wants []keep.ImportWant) (keep.Import
 		}
 		if err := f.findCopy(ctx, out, t, w.Copy, now); err != nil {
 			out.Close()
+			if len(p.unread) > 0 {
+				slices.Sort(p.unread)
+				err = &keep.AccountsUnread{Providers: slices.Compact(p.unread), Err: err}
+			}
 			return nil, err
 		}
 	}
@@ -157,6 +161,7 @@ func (f *Finder) unread(p *pass) (err error) {
 		}
 		if slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool { return a.ProviderID == n.ProviderID && !a.Left && !a.NoAdds }) {
 			err = errors.Join(err, n.Err)
+			p.unread = append(p.unread, n.ProviderID)
 		}
 	}
 	return err
@@ -210,7 +215,7 @@ func (f *Finder) fits(ctx context.Context, out *foundCopies, t *core.Title, hash
 	if !ok {
 		return decision{}, false, nil
 	}
-	p.size = size
+	p.size, p.unread = size, nil
 	b := probes{prefix: sha256.New()}
 	b.candidate(r, p)
 	out.hold(p.Vault, hash)

@@ -3554,6 +3554,17 @@ export function createFakeServer(opts: FakeOptions = {}) {
     const answer = { state: step, titles: 0, read: 0, films: 0, shows: 0, episodes: 0, files: 0 };
     const rest = { disk: 0, unwanted: 0, kept: 0, unknown: 0 };
     if (step === "none") return { ...answer, ...rest };
+    const noAdds = (config.debrid?.providers ?? []).every((d) => !d.enabled);
+    if (step === "running")
+      return {
+        ...answer,
+        ...rest,
+        titles: 420,
+        read: 420,
+        waits: 3,
+        waitsFor: ["Real-Debrid"],
+        noAdds,
+      };
     if (step !== "ready") return { ...answer, ...rest, titles: 420, read: 180 };
     return {
       ...answer,
@@ -3564,6 +3575,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
       disk: 6,
       unwanted: 9,
       kept: 12,
+      noAdds,
       profiles: [
         { id: 1, name: "HD-1080p", titles: 300, profile: "1080p" },
         { id: 2, name: "Ultra-HD", titles: 98 },

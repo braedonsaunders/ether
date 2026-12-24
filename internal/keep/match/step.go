@@ -141,6 +141,7 @@ type pass struct {
 	up       *upgrading // of an upgrade, nil for any other job
 	imports  bool       // it has no job: an import looks for the copy a server knows (Finder),
 	size     int64      // of this size, if only a name leads to it
+	unread   []string   // and it waits for the accounts of these providers
 	anyLost  *bool      // whether any title has a loss, once the job has asked (somethingLost)
 	lost     Resume     // what the title has lost, for a search of its own beside that (lostFirst)
 	excluded map[keep.OpenContent]keep.Exclusion
@@ -1239,6 +1240,9 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 		waits := func(err error) {
 			if held {
 				issue = errors.Join(issue, err)
+			}
+			if held && p.imports && (a.Err != nil || a.Fingerprint == "" || a.ProviderID == "" || debrid.KeepUnasked(err)) {
+				p.unread = append(p.unread, a.ProviderID)
 			}
 		}
 		if a.Err != nil {

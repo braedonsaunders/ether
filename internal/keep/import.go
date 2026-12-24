@@ -108,6 +108,8 @@ type ImportTitle struct {
 	Unknown []string      `json:"unknown,omitempty"`
 	Problem ImportProblem `json:"problem,omitempty"`
 	Folder  string        `json:"folder,omitempty"` // the server's, until its files are read
+	// Waits are the accounts it is put off for, by their provider ids (AccountsUnread).
+	Waits []string `json:"waits,omitempty"`
 }
 
 // ImportProblem is why a title is not brought in.
@@ -287,7 +289,9 @@ type ImportSummary struct {
 	Ready   bool // it waits for the confirmation
 	Running bool // it was given
 	Waits   int  // titles that were put off
-	Until   time.Time
+	// WaitsFor are the providers whose accounts cannot be read that titles were put off for.
+	WaitsFor []string
+	Until    time.Time
 
 	Films, Shows, Episodes int
 	Files                  int
@@ -339,12 +343,34 @@ func (s Service) Import(ctx context.Context, p Principal, source string) (out Im
 		if out.Titles == 0 {
 			return ErrNotFound
 		}
+		if out.Running && out.Waits > 0 {
+			return st.importWaits(ctx, source, now, &out)
+		}
 		if !out.Ready {
 			return nil
 		}
 		return st.sumImport(ctx, source, &out)
 	})
 	return out, err
+}
+
+// importWaits has out say which accounts are waited for, by the titles put off last.
+func (s *Store) importWaits(ctx context.Context, source string, now time.Time, out *ImportSummary) error {
+	return s.each(ctx, `SELECT detail FROM keep_imports WHERE source=? AND step>? AND after_at>? ORDER BY after_at DESC,id LIMIT 20`, func(rows *sql.Rows) error {
+		var detail string
+		var t struct{ Waits []string }
+		if err := rows.Scan(&detail); err != nil {
+			return err
+		}
+		err := json.Unmarshal([]byte(detail), &t)
+		for _, id := range t.Waits {
+			if !slices.Contains(out.WaitsFor, id) {
+				out.WaitsFor = append(out.WaitsFor, id)
+			}
+		}
+		slices.Sort(out.WaitsFor)
+		return err
+	}, source, ImportReady, ms(now))
 }
 
 // importKeptSQL is whether somebody keeps the title of an import's row i.

@@ -110,6 +110,41 @@ func TestArrImportOfShows(t *testing.T) {
 	}
 }
 
+// A running import names the accounts it waits for, each service once, and says when none
+// takes an add. The keep runner is off: the rows are as the leader leaves them.
+func TestArrImportSaysWhatItWaitsFor(t *testing.T) {
+	a := setupTestAppOwnerWith(t, Options{})
+	accounts := func(on bool) {
+		t.Helper()
+		if err := a.cfg.Update(func(c *config.Config) error {
+			c.Debrid.Providers = []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "test-key-1", Enabled: on}, {ID: "rd2", Kind: config.DebridRealDebrid, APIKey: "test-key-2", Enabled: on}, {ID: "tb", Kind: config.DebridTorBox, APIKey: "test-key-3", Enabled: on}}
+			c.ArrIntegrations = []config.ArrIntegration{{ID: "films", Kind: "radarr", URL: "http://127.0.0.1:1", APIKey: "key"}}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.debrid.UpdateConfig(a.cfg.Get().Debrid)
+	}
+	accounts(true)
+	later := time.Now().Add(time.Hour).UnixMilli()
+	for n, detail := range []string{`{"name":"A","waits":["rd","rd2","gone"]}`, `{"name":"B"}`, `{"name":"C","waits":["rd"]}`} {
+		if _, err := a.db.ExecContext(t.Context(), `INSERT INTO keep_imports(source,item,title_key,by_id,step,after_at,detail,created_at) VALUES('films',?,?,1,?,?,?,1)`, n, core.MovieKey(int64(70+n)), keep.ImportConfirmed, later, detail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, on := range []bool{true, false} {
+		accounts(on)
+		w := doAdminAPI(t, a, "GET", "/api/arr-integrations/films/keep", "")
+		var got arrImportDTO
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if want := (arrImportDTO{State: "running", Off: true, Titles: 3, Read: 3, Waits: 3, WaitsFor: []string{"Real-Debrid"}, NoAdds: !on}); !reflect.DeepEqual(got, want) {
+			t.Errorf("%+v, want %+v", got, want)
+		}
+	}
+}
+
 // The way of a film from a Radarr to Play on this server's own wiring: a person has it
 // read, sees what there is and confirms; its torrent is found on the account and bound
 // though it is below what the profile looks for, and Play plays it. The account is asked
