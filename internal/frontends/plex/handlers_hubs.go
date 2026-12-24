@@ -4458,12 +4458,17 @@ func (s *Server) handleLibrarySearch(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			score = searchScore(i, totalRanked)
 		}
-		entries = append(entries, librarySearchEntry{
+		entry := librarySearchEntry{
 			sr:       model.SearchResult{Score: math.Round(reportedScore(score)*10000) / 10000},
 			raw:      score,
-			nameRank: matchName(res[i]),
 			titleKey: res[i].Key,
-		})
+		}
+		// As in the catalogue's order, a title that the library does not hold
+		// does not lead by its name.
+		if !res[i].SearchOutside {
+			entry.nameRank = matchName(res[i])
+		}
+		entries = append(entries, entry)
 	}
 	for i := range peopleDirs {
 		d := peopleDirs[i]

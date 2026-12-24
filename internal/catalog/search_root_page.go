@@ -305,7 +305,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if mixed {
 		pluginName = fmt.Sprintf("CASE WHEN p.name_rank>0 THEN %d ELSE 0 END", core.NearTitleName)
 	}
-	setPageRank := func(bounded bool) {
+	setPageRank := func(bounded bool, extra int) {
 		if mixed {
 			pluginName = "0"
 		}
@@ -317,7 +317,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		// fields, but they do not invoke the lexical scorer on those keys.
 		window := 0
 		if bounded && order.Sort == "" && anchor == 0 {
-			window = postingPagePrefix(offset, limit)
+			window = postingPagePrefix(offset, min(limit, math.MaxInt-extra)+extra)
 		}
 		prefix, args = rankSQL(c.renderStoredPostingRanks(ctx, storedArms, postingPolicy, postingPolicyArgs, window, false))
 		nativeAdmitted = episodeParents.sql == "" && len(keys) == 0 && (credits == "" || postgres)
@@ -414,7 +414,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	if anchor != 0 && leading == nil {
 		perftrace.CatalogueBranchPhase(ctx, "page_rank")
-		setPageRank(false)
+		setPageRank(false, 0)
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 		if err != nil {
 			return page, err
@@ -491,9 +491,17 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			members[key] = max(members[key], core.TitleNameRank(row[1]))
 		}
 	}
+	// The stored index also ranks titles that are stored but not in the library,
+	// as if they were. Their live rank places them.
+	outside := make(map[core.RatingKey]bool)
 	for _, row := range liveRanks {
 		page.Named = page.Named || row.named || row.score >= 0.83
-		if existing, ok := members[row.key]; !ok {
+		if existing, ok := members[row.key]; ok && row.outside && order.Sort == "" {
+			outside[row.key] = true
+			if existing == core.ExactTitleName {
+				page.ExactTitlePrefix--
+			}
+		} else if !ok {
 			page.Total++
 			if row.nameRank == core.ExactTitleName {
 				page.ExactTitlePrefix++
@@ -514,7 +522,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			if err != nil {
 				return page, err
 			}
-			setPageRank(false)
+			setPageRank(false, 0)
 			scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 			if err != nil {
 				return page, err
@@ -527,7 +535,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	if anchor != 0 {
 		perftrace.CatalogueBranchPhase(ctx, "page_rank")
-		setPageRank(false)
+		setPageRank(false, 0)
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 		if err != nil {
 			return page, err
@@ -540,9 +548,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	perftrace.CatalogueBranchPhase(ctx, "page_rank")
 	sqlOffset, sqlLimit := max(0, offset), limit
 	if len(liveRanks) > 0 {
-		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
+		sqlOffset, sqlLimit = 0, limit+min(max(0, offset)+len(outside), math.MaxInt-limit)
 	}
-	setPageRank(true)
+	setPageRank(true, len(outside))
 	scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 	if err != nil {
 		return page, err
@@ -568,7 +576,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return page, err
 	}
 
-	ranked := stored
+	ranked := slices.DeleteFunc(stored, func(row rootSearchRank) bool { return outside[row.key] })
 	if len(liveRanks) > 0 {
 		ranked = append(ranked, liveRanks...)
 		slices.SortStableFunc(ranked, func(a, b rootSearchRank) int { return compareSearchOrder(order, a, b) })
@@ -743,6 +751,7 @@ type rootSearchRank struct {
 	score              float64
 	leadPosition       int
 	named              bool // a live title's name answers the query
+	outside            bool // a live title the library does not hold
 	live               *core.Title
 }
 
@@ -769,7 +778,7 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 	for i := range live {
 		nameRank := match(live[i])
 		rank := rootSearchRank{key: keys[i], nameRank: nameRank, score: live[i].SearchScore,
-			popularity: live[i].Popularity, live: &live[i], named: nameRank > UnmatchedTitleName}
+			popularity: live[i].Popularity, live: &live[i], named: nameRank > UnmatchedTitleName, outside: live[i].SearchOutside}
 		if live[i].SearchOutside || mixed && live[i].Key.IsPluginKey() {
 			// The name rank leads the order, so it would put every long-tail
 			// namesake ("Button", "The Button", "Buttons") above the library's

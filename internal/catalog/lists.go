@@ -373,8 +373,14 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		} else {
 			limit = min(limit, PersonSearchLimit)
 		}
+		named := core.ExplicitSearch(ctx) && !externalID
+		if named && !localLibrary {
+			if err := c.markOutsideTitles(ctx, items, localKeys); err != nil {
+				return nil, err
+			}
+		}
 		sortTitlesForSearch(items)
-		if core.ExplicitSearch(ctx) && !externalID {
+		if named {
 			RankTitleNames(query, items)
 		}
 		items = limitTitles(items, limit)
@@ -405,6 +411,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 					if full, ok := loaded[t.Key]; ok && localKeys[t.Key] {
 						full.SearchScore = t.SearchScore
 						full.SearchExactName = t.SearchExactName
+						full.SearchOutside = t.SearchOutside
 						items[i] = full
 					}
 				}
@@ -418,6 +425,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 						full := st.t
 						full.SearchScore = t.SearchScore
 						full.SearchExactName = t.SearchExactName
+						full.SearchOutside = t.SearchOutside
 						items[i] = full
 					}
 				}
@@ -439,6 +447,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				if full, ok := byRemote[t.Key]; ok {
 					full.SearchScore = t.SearchScore
 					full.SearchExactName = t.SearchExactName
+					full.SearchOutside = t.SearchOutside
 					items[i] = full
 				}
 			}
@@ -768,6 +777,10 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				names = matchName
 			}
 			candidateWindow := limit
+			if core.ExplicitSearch(ctx) {
+				// Titles from outside the library move down after this cut.
+				candidateWindow = max(3*limit, 30)
+			}
 			keys, indexScores, exactNames, requiresTitleRows := c.searchIx.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
 				localLibrary || core.ScopedSearch(ctx), names)
 			scores, exact = indexScores, exactNames
