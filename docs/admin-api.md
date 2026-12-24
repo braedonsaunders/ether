@@ -481,7 +481,7 @@ The `result` of an add, in both lists:
 | `refused` | was refused by the provider, now or earlier |
 | `account-full` | was refused because the account has no room |
 | `failed` | was accepted, and the provider then failed to get it |
-| `unfit` | is on the account, and the title does not take it: it is no better than the copy that the title has, or the title's profile, pins or blocks are against it now |
+| `unfit` | is on the account, and the title does not take it: it is no better than the copy that the title has, its file is not the one that its name says, or the title's profile, pins or blocks are against it now |
 | `stalled` | was accepted, and its download did not move for a day (two, where it waits for its turn or the provider does not say that it transfers and how far it is); the item stays on the account |
 | `not-arrived` | was sent and is not on the account |
 | `no-account` | cannot be looked up: its account is no longer configured |

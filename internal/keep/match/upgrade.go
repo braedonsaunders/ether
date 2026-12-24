@@ -125,7 +125,8 @@ func (p *pass) betterOnes(t *core.Title, rows []core.Release) (out []core.Releas
 	return out, nil
 }
 
-// lookBetter is the look of an upgrade: one search, and then what that found.
+// lookBetter is the look of an upgrade: one search, and then what that found. One that
+// nobody pressed for has what the feeds brought in place of a search.
 func (p *pass) lookBetter(j keep.Job, l look) look {
 	p.up.film = l.film
 	found, answered := j.Answer()
@@ -134,6 +135,9 @@ func (p *pass) lookBetter(j keep.Job, l look) look {
 		return l
 	}
 	again := p.again(found)
+	if j.Automatic() {
+		again = l.film.takes(again)
+	}
 	l.told, l.search = true, func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
 		rows, err := again(ctx, t, profile)
 		if err != nil {

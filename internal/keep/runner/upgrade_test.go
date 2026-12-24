@@ -52,6 +52,8 @@ func TestUpgradeVerdicts(t *testing.T) {
 	if j.Status != keep.JobFailed || j.Outcome != keep.JobNoRelease {
 		t.Errorf("a full history: %+v", j)
 	}
+	tried = append(tried, keep.Attempt{ReleaseID: "y", Content: "d", Outcome: "refused"})
+	const offer = `{"answer":[{"v":1,"release":"y","content":"d"},{"v":1,"release":"x","content":"c"}]}`
 	for _, tc := range rows {
 		for _, at := range []struct {
 			name   string
@@ -59,28 +61,40 @@ func TestUpgradeVerdicts(t *testing.T) {
 			adding bool
 		}{{"at once", time.Minute, false}, {"a day later", keep.SeasonJobWait, false}, {"its add open", 9 * keep.SeasonJobWait, true}} {
 			t.Run(tc.name+", "+at.name, func(t *testing.T) {
-				made := now.Add(-at.age)
-				j := keep.Job{ID: 1, Kind: keep.JobUpgrade, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), ResumeRelease: `{"answer":[]}`, Attempts: tried, CreatedAt: made}
-				got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: tc.result, adding: at.adding})
-				want := tc.want
-				if at.age == keep.SeasonJobWait && want == again {
-					want = over
-				}
-				if at.adding && want != "done" {
-					want = again
-				}
-				if !ok || string(got.Status) != want {
-					t.Fatalf("%s, want %s: %+v", got.Status, want, got)
-				}
-				if got.WaitProviderID != "" || got.WaitAccountFP != "" || !got.FlagAt.IsZero() {
-					t.Errorf("it waits for an account: %+v", got)
-				}
-				last := made.Add(keep.SeasonJobWait)
-				if want == again && !at.adding && (got.Park != "" || got.WaitUntil.After(last) || got.RetryAt.After(last)) {
-					t.Errorf("nobody looks at it by %s: %+v", last, got)
-				}
-				if want == over && (got.Outcome != keep.JobNoRelease || got.Reason != "" || got.Park != "" || got.SelectionStop != "" || !got.WaitUntil.IsZero() || !got.RetryAt.IsZero()) {
-					t.Errorf("it is over and says something: %+v", got)
+				batch := "b"
+				for range 2 { // of a person's press, and of nobody's
+					made := now.Add(-at.age)
+					j := keep.Job{ID: 1, Kind: keep.JobUpgrade, Batch: batch, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), ResumeRelease: offer, Attempts: tried, CreatedAt: made}
+					got, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: tc.result, adding: at.adding})
+					want := tc.want
+					if at.age == keep.SeasonJobWait && want == again {
+						want = over
+					}
+					if at.adding && want != "done" {
+						want = again
+					}
+					if !ok || string(got.Status) != want {
+						t.Fatalf("%s, want %s: %+v", got.Status, want, got)
+					}
+					if got.WaitProviderID != "" || got.WaitAccountFP != "" || !got.FlagAt.IsZero() {
+						t.Errorf("it waits for an account: %+v", got)
+					}
+					last := made.Add(keep.SeasonJobWait)
+					if want == again && !at.adding && (got.Park != "" || got.WaitUntil.After(last) || got.RetryAt.After(last)) {
+						t.Errorf("nobody looks at it by %s: %+v", last, got)
+					}
+					if want == over && (got.Outcome != keep.JobNoRelease || got.Reason != "" || got.Park != "" || got.SelectionStop != "" || !got.WaitUntil.IsZero() || !got.RetryAt.IsZero()) {
+						t.Errorf("it is over and says something: %+v", got)
+					}
+					// Its end says nothing of what it did not come to: the next one that
+					// nobody presses for tries that.
+					if len(got.Attempts) != len(tried) {
+						t.Errorf("batch %q: noted %+v", batch, got.Attempts[len(tried):])
+					}
+					if picks, _ := got.Answer(); len(picks) != 2 {
+						t.Errorf("it was offered %+v", picks)
+					}
+					batch = ""
 				}
 			})
 		}
@@ -136,6 +150,10 @@ func TestUpgradeGoesOnWithinItsDay(t *testing.T) {
 		j := keep.Job{ID: 1, Kind: keep.JobUpgrade, Status: keep.JobQueued, CreatedAt: now.Add(-tc.age)}
 		if got, ok := transition(j, event{action: claim, node: "a", now: now, current: true, adding: tc.adding}); !ok || got.Status != tc.want {
 			t.Errorf("%s: %+v", tc.name, got)
+		}
+		j.ResumeRelease = `{"answer":[{"v":1,"release":"x","content":"c"}]}`
+		if got, ok := transition(j, event{action: claim, node: "a", now: now, current: true, adding: tc.adding}); !ok || got.Status != tc.want || len(got.Attempts) != 0 {
+			t.Errorf("%s, for nobody: %+v", tc.name, got)
 		}
 	}
 	for _, tc := range []struct {

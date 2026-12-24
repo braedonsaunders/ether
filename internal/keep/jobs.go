@@ -372,8 +372,8 @@ func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 			if behind, err = s.WithTx(tx).applied(ctx, "keep", listStep); err != nil {
 				return err
 			}
-		} else if j.Kind == JobUpgrade { // a person's press, whoever wants the title
-			behind = false
+		} else if j.Kind == JobUpgrade { // a person's press, whoever wants the title, or nobody's
+			behind = j.Automatic()
 		}
 		if behind {
 			rank, value = `,rank`, `,1`
@@ -386,7 +386,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 		}
 		created = true
 		switch {
-		case j.Kind == JobSeason || j.Kind == JobPutBack: // nobody pressed
+		case j.Kind == JobSeason || j.Kind == JobPutBack || j.Automatic(): // nobody pressed
 		case j.Kind == JobUpgrade: // the season misses nothing here
 			s.measure(tx, func(m *measures) { m.presses++ })
 		case lists: // nor here, but the episode has a job of its own
@@ -616,10 +616,15 @@ func limit(n int) string { return ` LIMIT ` + strconv.Itoa(n) }
 // instead of sorting a range.
 //
 // Each takes the condition of a rank, whose index is keep_jobs_rank, or "" for
-// every job.
+// every job. An upgrade nobody pressed for is of rank 1, which every version of the
+// server walks, and is no job of a list.
 const (
 	rankPeople = `rank=0 AND `
-	rankLists  = `rank=1 AND `
+	rankLists  = `rank=1 AND NOT (kind='upgrade' AND batch='') AND `
+
+	// dueUpgradesSQL are the upgrades nobody pressed for (Job.Automatic) that are due.
+	// There is one at a time, among jobs of lists that wait.
+	dueUpgradesSQL = `SELECT id,keep_id,revision FROM keep_jobs WHERE rank=1 AND kind='upgrade' AND batch='' AND due_at IS NOT NULL AND due_at<=? ORDER BY due_at,id LIMIT 4`
 
 	duePeopleSQL = `SELECT id,revision,due_at FROM keep_jobs WHERE rank=0 AND due_at IS NOT NULL ORDER BY due_at,id`
 )
@@ -697,8 +702,9 @@ func (s *Store) DueJobs(ctx context.Context, n int) ([]Job, error) {
 // be let go that have left their lists (Departures), and once one was claimed,
 // whether a job of a person is due that it has not visited as it is now. It ends if
 // so: the next one begins with that. So a press waits for one job of a list at
-// most, and every pass does one of these if it may. Until the index for that is
-// built all jobs are of one rank.
+// most, and every pass does one of these if it may. Upgrades that nobody pressed for
+// come last: a pass that claimed anything else leaves them to the next one. Until the
+// index for that is built all jobs are of one rank.
 func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (claimed bool, err error)) (time.Time, error) {
 	if pageSize <= 0 {
 		return time.Time{}, nil
@@ -716,10 +722,12 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (
 	} else if !ok {
 		return now, s.walkDue(ctx, "", now, last, pageSize, func(j Job) error { _, err := visit(j); return err })
 	}
+	busy := false                // a job was claimed
 	visited := map[int64]int64{} // people's jobs, by their revision; soon only those that are due still
 	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, func(j Job) error {
 		visited[j.ID] = j.Revision
-		_, err := visit(j)
+		claimed, err := visit(j)
+		busy = busy || claimed
 		return err
 	}); err != nil {
 		return now, err
@@ -748,10 +756,36 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (
 		claimed, err := visit(j)
 		done = done || claimed
 		return err
-	}); err != nil && !errors.Is(err, errOver) {
+	}); errors.Is(err, errOver) {
+		return now, nil
+	} else if err != nil || busy || done {
 		return now, err
 	}
-	return now, nil
+	return now, s.walkUpgrades(ctx, now, last, visit)
+}
+
+// walkUpgrades visits the upgrades nobody pressed for that were due at now.
+func (s *Store) walkUpgrades(ctx context.Context, now time.Time, last int64, visit func(Job) (bool, error)) error {
+	var due []Job
+	if err := s.each(ctx, dueUpgradesSQL, func(rows *sql.Rows) error {
+		var j Job
+		err := rows.Scan(&j.ID, &j.KeepID, &j.Revision)
+		if j.ID <= last { // not one made since the pass began
+			due = append(due, j)
+		}
+		return err
+	}, ms(now)); err != nil || len(due) == 0 {
+		return err
+	}
+	if leaving, err := s.Departures(ctx); err != nil || leaving {
+		return err
+	}
+	for _, j := range due {
+		if _, err := visit(j); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // stuckPeople is the most jobs of people that a pass goes past to those of lists

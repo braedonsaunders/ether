@@ -28,7 +28,7 @@ import (
 // A repair takes the file that was lost, which its record names, or none.
 func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
 	_, fed := p.job.Fed()
-	if p.job.Kind != keep.JobSeason && !p.repairs && !fed {
+	if p.job.Kind != keep.JobSeason && !p.repairs && !fed && !p.job.Automatic() {
 		return false
 	}
 	f, _, ok := choose(t, r, files)

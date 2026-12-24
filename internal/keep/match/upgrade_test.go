@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -176,6 +177,21 @@ func (w *upWorld) press() keep.Job {
 		w.Fatalf("a job %+v", j)
 	}
 	return j
+}
+
+// offer is the upgrade that nobody presses for, with what a feed brought.
+func (w *upWorld) offer(rows ...core.Release) keep.Job {
+	w.Helper()
+	var picks []keep.Pick
+	for _, r := range rows {
+		picks = append(picks, keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size})
+	}
+	w.exec(`UPDATE keep_jobs SET batch='',rank=1,resume_release=? WHERE id=?`, string(must(json.Marshal(map[string][]keep.Pick{"answer": picks}))), w.press().ID)
+	jobs := must(w.Store.Jobs(w.Context(), w.keep))
+	if j := jobs[len(jobs)-1]; !j.Automatic() {
+		w.Fatalf("a job %+v", j)
+	}
+	return jobs[len(jobs)-1]
 }
 
 func (w *upWorld) open() []keep.Dispatch {
@@ -353,8 +369,15 @@ func TestUpgradeBindsOnlyTheBetter(t *testing.T) {
 		{name: "blocked meanwhile", meanwhile: func(w *upWorld) { w.bars = true }},
 		{name: "not better any more", meanwhile: func(w *upWorld) { w.no = true }},
 	} {
-		for _, by := range ways {
-			t.Run(tc.name+"/"+by.name, func(t *testing.T) {
+		for i := range 2 * len(ways) {
+			by, fed, name := ways[i%len(ways)], i >= len(ways), "/for a person"
+			if fed {
+				name = "/for nobody"
+			}
+			if fed && by.row.Protocol == core.ProtocolUsenet {
+				continue // the feeds bring torrents
+			}
+			t.Run(tc.name+"/"+by.name+name, func(t *testing.T) {
 				w := newUpWorld(t, by.row)
 				if tc.name == same {
 					w = newHeldWorld(t, by.row, by.row)
@@ -362,7 +385,11 @@ func TestUpgradeBindsOnlyTheBetter(t *testing.T) {
 				if tc.before != nil {
 					tc.before(w, by.row)
 				}
-				j := by.run(w, w.press(), func() {
+				begin, searches := w.press, 1
+				if fed {
+					begin, searches = func() keep.Job { return w.offer(by.row) }, 0
+				}
+				j := by.run(w, begin(), func() {
 					if tc.meanwhile != nil {
 						tc.meanwhile(w)
 					}
@@ -377,7 +404,7 @@ func TestUpgradeBindsOnlyTheBetter(t *testing.T) {
 				}
 				b := w.binding()
 				switch {
-				case w.searches != 1:
+				case w.searches != searches:
 					t.Errorf("%d searches", w.searches)
 				case len(w.open()) != 0:
 					t.Errorf("open: %+v", w.open())
@@ -592,5 +619,80 @@ func TestUpgradeOfAnUnansweredSearch(t *testing.T) {
 	j := w.run(w.press())
 	if j.Status != keep.JobParked || len(j.Attempts) != 0 || len(w.fetched) != 0 || w.searches != 1 || w.binding().HoldID != w.was.HoldID {
 		t.Errorf("%d searches, %+v", w.searches, j)
+	}
+}
+
+// A torrent that a feed named is taken for what its own file says, as for any title
+// that takes what feeds bring; what a person searches for goes by the choice alone. A
+// film that has no home release any more, by its date, gets nothing of a feed.
+func TestUpgradeOfTheFeedsIsCareful(t *testing.T) {
+	// An add whose file is another's is over at once, whether the account answers with it or
+	// has it later.
+	for _, later := range []bool{false, true} {
+		w := newUpWorld(t, upTorrent(1, 1080))
+		w.account.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+			return []debrid.KeepFile{{Path: "Harbour.Lights.S01E02.mkv", Size: w.size, Selected: true}, {Path: "Signal.S01E03.mkv", Size: w.size, Selected: true}}, nil
+		}
+		if later {
+			w.takes(debrid.KeepPending)
+		}
+		began := w.clock
+		j := w.run(w.offer(upTorrent(1, 1080)))
+		if later {
+			w.account.Items[rankedHash(1)] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+			w.read(keep.ItemUsable)
+			j = w.run(j)
+		}
+		if len(w.open()) != 0 || !strings.Contains(tried(j), "r001 "+keep.AttemptUnfit) || strings.Contains(tried(j), "failed") || w.clock.Sub(began) > time.Hour ||
+			j.Status != keep.JobFailed || w.binding().HoldID != w.was.HoldID {
+			t.Errorf("later %v: open %+v, tried %q, %s", later, w.open(), tried(j), j.Status)
+		}
+	}
+	early := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "The Signal", Year: 2026, Released: executionTime.AddDate(0, 0, -20), HomeReleaseChecked: true, HomeVideoReleased: executionTime.AddDate(0, 0, 60)}
+	for _, tc := range []struct {
+		name        string
+		set         func(*upWorld)
+		person, own bool // whether it replaces the copy
+	}{
+		{"its own", func(*upWorld) {}, true, true},
+		{"named as another show's", func(w *upWorld) {
+			w.account.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				return []debrid.KeepFile{{Path: "Harbour.Lights.S01E02.mkv", Size: w.size, Selected: true}, {Path: "Signal.S01E03.mkv", Size: w.size, Selected: true}}, nil
+			}
+		}, true, false},
+	} {
+		for _, fed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, by a feed %v", tc.name, fed), func(t *testing.T) {
+				row := upTorrent(1, 1080)
+				w := newUpWorld(t, row)
+				tc.set(w)
+				begin, want := w.press, tc.person
+				if fed {
+					begin, want = func() keep.Job { return w.offer(row) }, tc.own
+				}
+				j := w.run(begin())
+				if got := w.binding().HoldID != w.was.HoldID; got != want {
+					t.Errorf("replaced %v, want %v: %+v", got, want, j)
+				}
+			})
+		}
+	}
+	row := upTorrent(1, 1080)
+	row.Name = "The.Signal.2026.1080p.WEB-DL.H264-GRP"
+	w := newUpWorld(t, row)
+	w.Home = func(context.Context, *core.Title) (HomeRules, error) { return HomeRules{}, nil }
+	for _, tc := range []struct {
+		begin func() keep.Job
+		want  int
+	}{{func() keep.Job { return w.offer(row) }, 0}, {func() keep.Job { j := w.offer(row); j.Batch = "b"; return j }, 1}} {
+		p := w.newPass()
+		p.up = &upgrading{lost: true}
+		j := tc.begin()
+		l, err := p.look(t.Context(), j, &early, false, false, executionTime)
+		check(t, err)
+		rows, err := l.search(t.Context(), &early, "HD")
+		if err != nil || len(rows) != tc.want {
+			t.Errorf("a film that is not out, batch %q: %+v, %v", j.Batch, rows, err)
+		}
 	}
 }

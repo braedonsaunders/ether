@@ -590,7 +590,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	}
 	d.result = p.failOwn(ctx, j, o)
 	if in := d.result.Settle; in != nil && !dead {
-		if barred || why == keep.AttemptUnfit {
+		if barred || why == keep.AttemptUnfit || p.up != nil && why != "" {
 			in.Unusable = keep.AttemptUnfit
 		} else if season {
 			in.Unusable = keep.AttemptNoFile
@@ -944,8 +944,8 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			why, err = p.unfit(t, rel, files)
 		}
 		if err != nil || why != "" || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
-			if err == nil && p.up != nil && why == keep.AttemptUnfit {
-				in.Unusable = why // proven: the add is over
+			if err == nil && p.up != nil && why != "" {
+				in.Unusable = keep.AttemptUnfit // proven: the add is over
 			}
 			r.Err = err
 			return

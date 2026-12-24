@@ -52,6 +52,10 @@ func init() { store.Register("keep", seasonJobStep, "") }
 
 // carries reports whether the job has what its kind needs.
 func (j Job) carries() bool {
+	if j.Automatic() {
+		found, _ := j.Answer()
+		return len(found) > 0 // it never searches
+	}
 	if j.Kind != JobSeason {
 		return true
 	}
@@ -66,7 +70,8 @@ func (j Job) carries() bool {
 // nothing about the show, so while a narrowing of the show is not finished,
 // whose pass takes the reason away, there is no permission. A repair asks what
 // its turn asked (startable), an upgrade whether the title may have one
-// (upgradable).
+// (upgradable), and one that nobody pressed for whether the title takes what the
+// feeds bring (takesFed).
 func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 	if j.Kind == JobPutBack {
 		not, err := s.startable(ctx, []int64{j.KeepID})
@@ -76,7 +81,10 @@ func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 		return ok, err
 	}
 	if j.Kind == JobUpgrade {
-		return allowed(s.upgradable(ctx, j))
+		if ok, err := allowed(s.upgradable(ctx, j)); err != nil || !ok || !j.Automatic() {
+			return ok, err
+		}
+		return s.takesFed(ctx, j.KeepID)
 	}
 	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
 		return false, err
@@ -85,6 +93,12 @@ func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return s.filledByShow(ctx, j.KeepID, reasons, func(ShowPolicy) bool { return true })
+}
+
+// filledByShow reports whether one of the shows among the reasons of a keep, with a
+// policy that is as asked, does something for it by itself.
+func (s *Store) filledByShow(ctx context.Context, keep int64, reasons []Reason, as func(ShowPolicy) bool) (bool, error) {
 	for _, r := range reasons {
 		show := ShowOf([]Reason{r})
 		if show == 0 {
@@ -94,11 +108,25 @@ func (s *Store) permitted(ctx context.Context, j Job) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if fills, err := s.filledBy(ctx, sh, []int64{j.KeepID}); err != nil || len(fills) > 0 {
+		if !as(sh.policy) {
+			continue
+		}
+		if fills, err := s.filledBy(ctx, sh, []int64{keep}); err != nil || len(fills) > 0 {
 			return err == nil, err
 		}
 	}
 	return false, nil
+}
+
+// takesFed reports whether the title of a keep takes what the feeds bring: a person or
+// a list keeps it by itself, or a show does that gets its episodes by itself and from
+// the feeds.
+func (s *Store) takesFed(ctx context.Context, keep int64) (bool, error) {
+	reasons, err := s.Reasons(ctx, keep)
+	if err != nil || slices.ContainsFunc(reasons, func(r Reason) bool { return r.Reason != ReasonMonitor && r.Reason != ReasonLeft }) {
+		return err == nil, err
+	}
+	return s.filledByShow(ctx, keep, reasons, func(p ShowPolicy) bool { return p.Feeds })
 }
 
 // filledBy are those of keeps for which the show does something by itself, as
@@ -122,7 +150,7 @@ func (s *Store) filledBy(ctx context.Context, sh showRow, keeps []int64) ([]int6
 // stay half done on the account.
 func (s *Store) permittedAdd(ctx context.Context, d Dispatch, kind JobKind) (bool, error) {
 	j := Job{ID: d.JobID, KeepID: d.KeepID, TitleKey: d.TitleKey, Kind: kind}
-	if err := s.each(ctx, `SELECT kind,status FROM keep_jobs WHERE id=?`, func(rows *sql.Rows) error { return rows.Scan(&j.Kind, &j.Status) }, d.JobID); err != nil {
+	if err := s.each(ctx, `SELECT kind,status,batch FROM keep_jobs WHERE id=?`, func(rows *sql.Rows) error { return rows.Scan(&j.Kind, &j.Status, &j.Batch) }, d.JobID); err != nil {
 		return false, err
 	}
 	if j.Kind == JobSeason && !j.active() {

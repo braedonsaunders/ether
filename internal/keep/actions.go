@@ -69,8 +69,8 @@ func ShownName(name string) (string, bool) {
 
 // Act replaces the title's current job with a new job in a batch of its
 // own and returns that batch. It refuses with ErrBusy while a job is queued
-// or running or any add of the title is open (a Search replaces a season's job
-// also while that is queued or running), and never edits a job row except
+// or running or any add of the title is open (a Search replaces a season's job,
+// and an upgrade nobody pressed for, also while that is queued or running), and never edits a job row except
 // through SupersedeJob. Only a Retry of a job stopped at the file
 // selection of its own open add goes on with that job (retryStop). Search needs no job to replace.
 // Of a title that has its copy it looks for a better one, or says why not (startUpgrade).
@@ -123,7 +123,7 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			return ErrBusy
 		}
 		repairs := cur.Kind == JobPutBack // nobody pressed for it
-		if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || cur.Kind != JobSeason) {
+		if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || cur.Kind != JobSeason && !cur.Automatic()) {
 			return ErrBusy
 		}
 		if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {
@@ -135,7 +135,7 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			if err != nil {
 				replaces = nil
 			}
-			job, made, uerr := st.startUpgrade(ctx, k, key, now, replaces, ask)
+			job, made, uerr := st.startUpgrade(ctx, k, key, now, replaces, ask, Job{KeepID: k.ID, TitleKey: key, Kind: JobUpgrade, Batch: rand.Text()})
 			if uerr != nil || made {
 				next = job
 				return uerr

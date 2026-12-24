@@ -258,7 +258,7 @@ func (l *Lists) room(ctx context.Context, now time.Time) (bool, error) {
 // with. A title that is not out, has no release or is downloading is not work, nor is
 // a season that waits for anything else or that could not be looked at (putOff).
 const (
-	listJobsDueSQL  = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_jobs WHERE rank=1 AND due_at IS NOT NULL AND due_at<=? AND (due_at<=? OR outcome IN ('waiting','waited-too-long')) LIMIT ?) AS due`
+	listJobsDueSQL  = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_jobs WHERE ` + rankLists + `due_at IS NOT NULL AND due_at<=? AND (due_at<=? OR outcome IN ('waiting','waited-too-long')) LIMIT ?) AS due`
 	listShowsDueSQL = `SELECT COUNT(*) FROM (SELECT 1 AS n FROM keep_titles WHERE look_at IS NOT NULL AND look_at<=? LIMIT ?) AS shows`
 )
 

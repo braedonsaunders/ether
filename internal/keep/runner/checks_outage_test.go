@@ -2,6 +2,7 @@ package runner_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 // providers that lack what they are told to. Its time goes by while the loop sleeps.
 type postsWorld struct {
 	*testing.T
+	db    *sql.DB
 	store *keep.Store
 	vault vault.Store
 	now   time.Time
@@ -26,7 +28,7 @@ type postsWorld struct {
 
 func newPostsWorld(t *testing.T, films int) *postsWorld {
 	ctx, db := t.Context(), store.OpenTest(t)
-	w := &postsWorld{T: t, store: keep.NewStore(db, nil), now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), set: "set"}
+	w := &postsWorld{T: t, db: db, store: keep.NewStore(db, nil), now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), set: "set"}
 	ok := func(err error) {
 		t.Helper()
 		if err != nil {

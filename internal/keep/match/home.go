@@ -150,6 +150,18 @@ func (f Film) tooEarly(t *core.Title, r core.Release) bool { return !f.Home && f
 
 type searcher = func(context.Context, *core.Title, string) ([]core.Release, error)
 
+// takes is search for what Keep takes of the feeds for the film (Fed).
+func (f Film) takes(search searcher) searcher {
+	return func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
+		since, takes := f.Fed(t)
+		if takes == nil {
+			return nil, nil // its date is another now
+		}
+		rows, err := search(core.WithHomeSince(ctx, since), t, profile)
+		return slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return !takes(r) }), err
+	}
+}
+
 // look is how one step looks for its title.
 type look struct {
 	film Film
@@ -185,15 +197,7 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 		return p.lookBetter(j, l), err
 	}
 	if l.fed {
-		search := l.search
-		l.search = func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-			since, takes := l.film.Fed(t)
-			if takes == nil {
-				return nil, nil // its date is another now
-			}
-			rows, err := search(core.WithHomeSince(ctx, since), t, profile)
-			return slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return !takes(r) }), err
-		}
+		l.search = l.film.takes(l.search)
 		return l, err
 	}
 	if exact || l.film.Home && l.film.Search {

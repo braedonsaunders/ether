@@ -90,6 +90,21 @@ func (w *readyWorld) upgrade(n int) Job {
 	return j
 }
 
+// offered is an upgrade of film n that nobody pressed for, as the leader begins it for
+// what a feed brought.
+func (w *readyWorld) offered(n int) Job {
+	w.t.Helper()
+	k := must(w.s.Find(w.t.Context(), core.MovieKey(int64(n)), ScopeTitle, AutoSlot))
+	j := must(w.s.addJob(w.t.Context(), Job{KeepID: k.ID, Kind: JobUpgrade, RetryAt: w.clock.db, ResumeRelease: fmt.Sprintf(`{"answer":[{"v":1,"source":"s","release":"r","content":"%s"}]}`, hashB)}))
+	if !j.Automatic() || j.Status != JobQueued {
+		w.t.Fatalf("made %+v", j)
+	}
+	return j
+}
+
+// begins are both ways that an upgrade of a film begins, by who asked for it.
+var begins = map[string]func(*readyWorld, int) Job{"a person": (*readyWorld).upgrade, "nobody": (*readyWorld).offered}
+
 // at has the job at work, as a runner's claim does.
 func (w *readyWorld) at(j Job) Job {
 	w.t.Helper()
@@ -244,28 +259,36 @@ func TestUpgradeIsPermitted(t *testing.T) {
 					Binding{BoundBy: BoundByMatch, FilePath: "f", FileSize: 2, Better: core.KeepWhyQuality})
 			}},
 		} {
-			t.Run(fmt.Sprintf("%s/%s, add open %v", tc.name, act.name, act.adding), func(t *testing.T) {
-				w, _ := lossWorld(t, 1)
-				j := w.at(w.upgrade(1))
-				var d Dispatch
-				want := tc.without
-				if act.adding {
-					d, want = must(w.s.BeginDispatch(t.Context(), dispatchFor(j, "d", hashA))), tc.with
-				}
-				tc.change(w)
-				if err := act.do(w, j, d); (err == nil) != want || err != nil && !errors.Is(err, ErrStale) {
-					t.Errorf("%v, want %v", err, want)
-				}
-			})
+			for who, begin := range begins {
+				t.Run(fmt.Sprintf("%s/%s, add open %v, for %s", tc.name, act.name, act.adding, who), func(t *testing.T) {
+					w, _ := lossWorld(t, 1)
+					j := w.at(begin(w, 1))
+					var d Dispatch
+					want := tc.without
+					if act.adding {
+						d, want = must(w.s.BeginDispatch(t.Context(), dispatchFor(j, "d", hashA))), tc.with
+					}
+					tc.change(w)
+					if err := act.do(w, j, d); (err == nil) != want || err != nil && !errors.Is(err, ErrStale) {
+						t.Errorf("%v, want %v", err, want)
+					}
+				})
+			}
 		}
 	}
 }
 
 // Whatever becomes of an upgrade, its title is Ready and asks nobody for anything.
 func TestUpgradeIsSilent(t *testing.T) {
+	for who, begin := range begins {
+		t.Run(who, func(t *testing.T) { upgradeIsSilent(t, begin) })
+	}
+}
+
+func upgradeIsSilent(t *testing.T, begin func(*readyWorld, int) Job) {
 	w, _ := lossWorld(t, 1)
 	ctx := t.Context()
-	j := w.upgrade(1)
+	j := begin(w, 1)
 	if h := must(w.s.Hold(ctx, 1)); h.ID == 0 {
 		t.Fatal("no copy")
 	}
@@ -307,11 +330,15 @@ func TestUpgradeIsSilent(t *testing.T) {
 // Other work of the title takes the place of an upgrade that has no add open: a lost
 // copy, a search for a lost one, a person's pick. A Retry finds nothing to try again.
 func TestUpgradeGivesWay(t *testing.T) {
-	for _, adding := range []bool{false, true} {
-		t.Run(fmt.Sprintf("a loss, add open %v", adding), func(t *testing.T) {
+	for i := range 4 {
+		adding, who := i%2 == 1, "a person"
+		if i > 1 {
+			who = "nobody"
+		}
+		t.Run(fmt.Sprintf("a loss, add open %v, for %s", adding, who), func(t *testing.T) {
 			w, _ := lossWorld(t, 1)
 			ctx := t.Context()
-			j := w.at(w.upgrade(1))
+			j := w.at(begins[who](w, 1))
 			if adding {
 				must(w.s.BeginDispatch(ctx, dispatchFor(j, "d", hashA)))
 			}
@@ -344,6 +371,34 @@ func TestUpgradeGivesWay(t *testing.T) {
 		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='waiting',wait_until=?,due_at=? WHERE id=?`, ms(w.clock.db.Add(time.Hour)), ms(w.clock.db.Add(time.Hour)), j.ID)
 		if _, err := w.upgrades().Act(t.Context(), Principal{ID: 1, Owner: true}, core.MovieKey(1), ActionRetry); !errors.Is(err, ErrNotEligible) {
 			t.Error(err)
+		}
+	})
+	t.Run("a person's Search", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			change func(w *readyWorld, j Job)
+			kind   JobKind
+			err    error
+		}{
+			{"while it is due", func(*readyWorld, Job) {}, JobUpgrade, nil},
+			{"while it is at work", func(w *readyWorld, j Job) { w.at(j) }, JobUpgrade, nil},
+			{"while it is at work, for a title that was lost", func(w *readyWorld, j Job) { w.at(j); w.lose(1) }, JobRetry, nil},
+			{"while its add is open", func(w *readyWorld, j Job) {
+				must(w.s.BeginDispatch(w.t.Context(), dispatchFor(w.at(j), "d", hashA)))
+			}, "", ErrBusy},
+		} {
+			w, _ := lossWorld(t, 1)
+			old := w.offered(1)
+			tc.change(w, old)
+			batch, err := w.upgrades().Act(t.Context(), Principal{ID: 1, Owner: true}, core.MovieKey(1), ActionSearch)
+			jobs := must(w.s.Jobs(t.Context(), 1))
+			j, was := jobs[len(jobs)-1], jobs[0]
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if err == nil && (len(jobs) != 2 || was.Status != JobCancelled || j.Kind != tc.kind || j.Automatic() || j.Batch != batch || j.Status != JobQueued) || err != nil && (len(jobs) != 1 || !was.active()) {
+				t.Errorf("%s: %+v", tc.name, jobs)
+			}
 		}
 	})
 	t.Run("another job", func(t *testing.T) {
@@ -516,5 +571,84 @@ func TestSettleLocksTheRoutesItReplaces(t *testing.T) {
 				t.Errorf("bound to %+v", b)
 			}
 		})
+	}
+}
+
+// An upgrade that nobody pressed for is behind the jobs of lists, whatever its title's
+// rank is and becomes. It is no press, no work for a list, and invalid without an
+// answer, for it never searches.
+func TestUpgradeNobodyPressedFor(t *testing.T) {
+	w, _ := lossWorld(t, 2)
+	ctx := t.Context()
+	presses, work := w.s.AddStatus().Presses, must(w.s.listWork(ctx, w.clock.db))
+	j := w.offered(1)
+	rank := func() (rank int) {
+		check(t, w.db.QueryRowContext(ctx, `SELECT rank FROM keep_jobs WHERE id=?`, j.ID).Scan(&rank))
+		return rank
+	}
+	if n := w.s.AddStatus().Presses; rank() != 1 || n != presses {
+		t.Errorf("rank %d, %d presses", rank(), n-presses)
+	}
+	must(w.s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "4K"}, Reason{Reason: ReasonRequest, Source: "7"}))
+	if rank() != 1 {
+		t.Error("before the lists once its title is requested")
+	}
+	if n := must(w.s.listWork(ctx, w.clock.db)); n != work {
+		t.Errorf("work of a list: %d, before %d", n, work)
+	}
+	if got := w.upgrade(2); got.Automatic() {
+		t.Error("a press is not told from it")
+	}
+	for _, record := range []string{``, `{"answer":[]}`, `{"offset":1}`} {
+		if _, err := w.s.addJob(ctx, Job{KeepID: 2, Kind: JobUpgrade, ResumeRelease: record}); !errors.Is(err, ErrInvalidJob) {
+			t.Errorf("with the record %q: %v", record, err)
+		}
+	}
+}
+
+// Upgrades that nobody pressed for are done by a pass that did nothing else, and not
+// while titles are to be let go that have left their lists. A leader that knows upgrades
+// but not these does them as jobs of lists, so that no job is due that nobody visits.
+func TestUpgradesNobodyPressedForComeLast(t *testing.T) {
+	w, _ := lossWorld(t, 2)
+	ctx := t.Context()
+	svc := wishes(w.s)
+	last := w.offered(1).ID
+	list := must(w.s.add(ctx, Keep{TitleKey: core.MovieKey(10), Profile: "4K"}, byList, "b"))
+	must(svc.Keep(ctx, actor(1, "sources.manage"), core.MovieKey(11)))
+	pass := func(claims bool) (got []int64) {
+		must(w.s.WalkDueJobs(ctx, 8, func(j Job) (bool, error) {
+			if got = append(got, j.ID); claims {
+				w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID)
+			}
+			return claims, nil
+		}))
+		return got
+	}
+	listed, pressed := must(w.s.Jobs(ctx, list.ID))[0].ID, last+2
+	for _, step := range []struct {
+		name   string
+		claims bool
+		want   []int64
+	}{
+		{"nothing could be claimed", false, []int64{pressed, listed, last}},
+		{"others were", true, []int64{pressed, listed}},
+		{"nothing else is due", true, []int64{last}},
+	} {
+		if got := pass(step.claims); !slices.Equal(got, step.want) {
+			t.Errorf("%s: visited %v, want %v", step.name, got, step.want)
+		}
+	}
+	w.exec(`UPDATE keep_jobs SET status='queued',due_at=0 WHERE id=?`, last)
+	w.exec(`INSERT INTO keep_lists(id,source,policy,created_at) VALUES(1,'a:1','{}',1)`)
+	w.exec(`INSERT INTO keep_list_titles(list_id,title_key,place,state,after_at) VALUES(1,5,0,'leaving',0)`)
+	if got := pass(true); len(got) != 0 {
+		t.Errorf("visited %v while titles leave their lists", got)
+	}
+	w.exec(`DELETE FROM keep_list_titles`)
+	var before []int64
+	check(t, w.s.walkDue(ctx, `rank=1 AND `, w.clock.db, last+9, 8, func(j Job) error { before = append(before, j.ID); return nil }))
+	if !slices.Equal(before, []int64{last}) {
+		t.Errorf("a leader from before visits %v", before)
 	}
 }

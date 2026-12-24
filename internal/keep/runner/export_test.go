@@ -36,3 +36,22 @@ func LoopChecks(ctx context.Context, r Runner, now func() time.Time, sleep func(
 	}}
 	r.checkLoop(ctx, r.Store, newSignal())
 }
+
+// SleepsAfter runs r until it has nothing to do before a time, and says how long that
+// is; zero is until it is woken.
+func SleepsAfter(ctx context.Context, r Runner, now func() time.Time) (wait time.Duration) {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	r.seams = &seams{now: now, arm: func(_ time.Time, left time.Duration) (<-chan time.Time, func() bool) {
+		wait = left
+		return nil, func() bool { return true }
+	}, asleep: func(pending func() bool) {
+		if !pending() {
+			stop()
+			return
+		}
+		wait = 0
+	}}
+	r.Run(ctx)
+	return wait
+}

@@ -3,7 +3,6 @@ package keep
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -57,6 +56,10 @@ func (c BoundCopy) Copy() core.KeepCopy {
 	return core.KeepCopy{Name: c.Name, File: c.File, Size: c.FileSize}
 }
 
+// namedSQL is the name that the copy of a binding b was chosen by, "" if that is not
+// known: then it is that of the hold.
+const namedSQL = `CASE WHEN b.named_hold=b.hold_id THEN b.release_name ELSE '' END`
+
 // BoundCopy reads the copy a title is bound to, whether it is still there or not;
 // ErrNotFound for a title without one.
 func (s *Store) BoundCopy(ctx context.Context, keepID int64, title core.RatingKey) (c BoundCopy, err error) {
@@ -64,7 +67,7 @@ func (s *Store) BoundCopy(ctx context.Context, keepID int64, title core.RatingKe
 	if ok, err := s.applied(ctx, "keep", upgradeStep); err != nil {
 		return c, err
 	} else if ok {
-		named = `CASE WHEN b.named_hold=b.hold_id THEN b.release_name ELSE '' END`
+		named = namedSQL
 	}
 	err = s.db.QueryRowContext(ctx, `SELECT `+named+`,b.file_path,b.file_size,b.bound_by,b.revision,b.hold_id FROM keep_bindings b WHERE b.keep_id=? AND b.title_key=? AND b.hold_id IS NOT NULL`, keepID, int64(title)).
 		Scan(&c.Name, &c.File, &c.FileSize, &c.BoundBy, &c.Revision, &c.Hold.ID)
@@ -90,6 +93,14 @@ func (s *Store) BoundCopy(ctx context.Context, keepID int64, title core.RatingKe
 // open by then is seen through: what it brings is bound without a comparison, for there
 // is nothing to compare it with.
 
+// Nobody has to press for one. The leader makes it as well for what the feeds brought
+// (copyfed.go), with the releases to try written down as the answer of its search: it
+// never asks a source. It comes after everything else that is due.
+
+// Automatic reports whether the job is an upgrade that nobody pressed for. A press has
+// a batch.
+func (j Job) Automatic() bool { return j.Kind == JobUpgrade && j.Batch == "" }
+
 // upgradeTries is how many releases an upgrade tries: adds sent and NZBs looked into.
 const upgradeTries = 3
 
@@ -109,17 +120,38 @@ var (
 	// pin does: it is not replaced, and there is no pick to drop.
 	ErrChosen = fmt.Errorf("keep: the title's copy is chosen: %w", ErrPicked)
 
+	// ErrOff is the answer of a comparison while Keep is switched off.
+	ErrOff = errors.New("keep is off")
+
 	errNoCopy = errors.New("keep: the title has no copy to replace")
 )
 
+// Refusal says why a title may not have a better copy, "" if it may.
+type Refusal string
+
+const (
+	RefusedNow  Refusal = "now"  // that passes: whoever has something for it asks again
+	RefusedEver Refusal = "ever" // somebody has to change it, and then something new comes
+)
+
+// refusal is the one place that says which refusal, of upgradable or a comparison, is
+// which. Any other error is one.
+func refusal(err error) (Refusal, error) {
+	switch {
+	case err == nil:
+		return "", nil
+	case errors.Is(err, ErrAccountFrozen), errors.Is(err, ErrPending), errors.Is(err, errNoCopy), errors.Is(err, ErrOff):
+		return RefusedNow, nil
+	case errors.Is(err, ErrPicked), errors.Is(err, ErrRenumbered):
+		return RefusedEver, nil
+	}
+	return "", err
+}
+
 // allowed takes what refuses an upgrade for a no, and any other error for one.
 func allowed(err error) (bool, error) {
-	for _, no := range []error{ErrPicked, ErrRenumbered, ErrAccountFrozen, ErrPending, errNoCopy} {
-		if errors.Is(err, no) {
-			return false, nil
-		}
-	}
-	return err == nil, err
+	no, err := refusal(err)
+	return no == "" && err == nil, err
 }
 
 // upgradable is the one rule for whether the title of j, which is wanted, may get a
@@ -243,11 +275,11 @@ func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (a upgradeA
 	return a
 }
 
-// startUpgrade makes the upgrade that a Search asks for, in place of the title's job
+// startUpgrade makes the upgrade next, that a Search asks for or the leader, in place of the title's job
 // cur if it has one, in the transaction that has the title locked. made is false for a
 // title without a copy to replace, for which Search is what it always was. One at its
 // target is looked for as well: its group may have repaired the release.
-func (s *Store) startUpgrade(ctx context.Context, k Keep, key core.RatingKey, now Story, cur *Job, a upgradeAsk) (j Job, made bool, err error) {
+func (s *Store) startUpgrade(ctx context.Context, k Keep, key core.RatingKey, now Story, cur *Job, a upgradeAsk, next Job) (j Job, made bool, err error) {
 	if _, givenUp, err := s.asks(ctx, k.ID, key, now); err != nil || givenUp {
 		return Job{}, false, err
 	}
@@ -266,11 +298,10 @@ func (s *Store) startUpgrade(ctx context.Context, k Keep, key core.RatingKey, no
 	case a.no != nil:
 		return Job{}, true, a.no
 	}
-	j = Job{KeepID: k.ID, TitleKey: key, Kind: JobUpgrade, Batch: rand.Text()}
 	if cur != nil {
-		j, err = s.supersede(ctx, *cur, j)
+		j, err = s.supersede(ctx, *cur, next)
 	} else {
-		j, err = s.addJob(ctx, j)
+		j, err = s.addJob(ctx, next)
 	}
 	return j, true, err
 }
