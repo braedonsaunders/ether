@@ -145,7 +145,7 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 			return
 		}
 		if (!ok && err == nil) || permanentFailure(err) {
-			_ = s.MarkBad(ctx, r.ID, "optimistic background health check failed")
+			_ = s.MarkUnreadable(ctx, r, nzb, "optimistic background health check failed")
 		}
 	}()
 }

@@ -151,8 +151,8 @@ type Options struct {
 	// that a title is kept with (keep.Mirror.Content in the Auto slot), empty for
 	// none.
 	KeptContent func(core.RatingKey) string
-	// KeptMissing is told of a kept NZB that did not play because an article was
-	// missing from the file. It must not block.
+	// KeptMissing is told which file of which stored NZB (VaultKey, FilePath) could not
+	// be read, before a play or in the middle of one. It must not block.
 	KeptMissing func(keep.Held)
 	// KeptCredentials is the live debrid provider to credential map the
 	// kept copy's routes are checked against.
@@ -2437,6 +2437,12 @@ func (s *Service) rankRejection(ctx context.Context, env rankEnv, key core.Ratin
 	if env.feedRejections != nil {
 		rejections = env.feedRejections[key]
 	}
+	if file := judgedFile(ctx, rel, nil); file != "" {
+		// A runtime was measured of one file. Of another in the post it says nothing.
+		rejections = slices.DeleteFunc(slices.Clone(rejections), func(old core.Release) bool {
+			return old.RuntimeRejection != "" && old.FileName != file
+		})
+	}
 	old := releaseRejection(rejections, rel)
 	if old.RuntimeRejection != "" {
 		if env.descriptorOnly || core.CanReprobeRuntime(ctx, key, old) {
@@ -3533,13 +3539,13 @@ func (s *Service) rejectReasonFor(ctx context.Context, rel core.Release, t *core
 			return "marked bad"
 		}
 	} else {
-		if reason, blocked := s.badReasonRelease(rel); blocked {
+		if reason, blocked := s.badFor(ctx, rel, nil); blocked {
 			if reason != "" {
 				return "marked bad: " + reason
 			}
 			return "marked bad"
 		}
-		if s.failedLately(ctx, rel) {
+		if s.failedFor(ctx, rel, nil) {
 			return "source recently failed health check; retrying later"
 		}
 		if !preferred && s.recentlyFailedForTitle(t.Key, rel) {

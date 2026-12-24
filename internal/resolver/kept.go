@@ -379,7 +379,7 @@ func (s *Service) keptAdmits(ctx context.Context, req core.ResolveRequest, profi
 	if held.ReleaseID != "" && held.ReleaseID != c.rel.ID {
 		bound := c.rel
 		bound.ID = held.ReleaseID
-		if s.failedLately(ctx, bound) || s.isBadRelease(bound) || s.rejectedFor(req.Title.Key, bound) ||
+		if s.barred(ctx, bound, nil) || s.rejectedAs(ctx, req.Title.Key, bound) ||
 			s.recentlyFailedForTitle(req.Title.Key, bound) {
 			return false
 		}
@@ -441,9 +441,7 @@ func (s *Service) openKeptNZB(ctx context.Context, ranked []candidate, held keep
 	reason := "unavailable"
 	at := trace.Candidates[ranked[0].trace]
 	if errors.Is(at.err, core.ErrArticleMissing) || err == nil && at.err == nil && at.HealthChecked && !at.Healthy {
-		if reason = "gone"; s.keptMissing != nil {
-			s.keptMissing(held)
-		}
+		reason = "gone" // Keep hears of it with the file's mark (fileFailed)
 	}
 	s.kept.openFailed[reason].Add(1)
 	return nil, false

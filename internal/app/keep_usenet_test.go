@@ -10,6 +10,8 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -384,20 +386,84 @@ func TestControlAsksEveryProvider(t *testing.T) {
 	}
 }
 
-// Two kept films, whose titles are the same, are in one post, each in an archive of its own and under a name that
+// signalFilms are two films of one name, which a post can have both under.
+func signalFilms() []core.Title {
+	film := core.Title{Type: core.TypeMovie, Title: "The Signal", Year: 1999, Released: time.Date(1999, 3, 31, 0, 0, 0, 0, time.UTC)}
+	one, two := film, film
+	one.Key, one.IDs = core.MovieKey(603), core.IDs{TMDB: 603}
+	two.Key, two.IDs = core.MovieKey(604), core.IDs{TMDB: 604}
+	return []core.Title{one, two}
+}
+
+// keepFromPost keeps each film with its file in the posting. layout is what the posting
+// has, nil to read it. It returns when Play knows of the copies.
+func keepFromPost(t *testing.T, a *App, doc []byte, films []core.Title, members []string, sizes []int64, layout *vault.Layout) vault.Key {
+	t.Helper()
+	ctx := t.Context()
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
+	key, err := a.vault.Put(ctx, vault.PutRequest{NZB: doc, Release: core.Release{ID: "films", IndexerID: "news", Name: name, Size: 8_000_000_000}})
+	ok(err)
+	if layout == nil {
+		rec, err := a.vault.Get(ctx, key)
+		ok(err)
+		layout = &vault.Layout{}
+		for _, member := range members {
+			l, _, err := a.keepLayout(ctx, rec, core.Release{}, member, a.somebodyPlays)
+			ok(err)
+			layout.Container, layout.Volumes, layout.Members = l.Container, append(layout.Volumes, l.Volumes...), append(layout.Members, l.Members...)
+		}
+	}
+	ok(a.vault.SetLayout(ctx, key, *layout))
+	s := a.keepRunner.Store
+	for i, film := range films {
+		ok(a.catalog.UpsertTitle(ctx, film, true))
+		k, err := a.keptService().Keep(ctx, keep.Principal{Owner: true, ID: 1}, film.Key)
+		ok(err)
+		jobs, err := s.Jobs(ctx, k.ID)
+		if ok(err); len(jobs) != 1 {
+			t.Fatal(jobs)
+		}
+		now := time.Now()
+		b := keep.Binding{FilePath: members[i], FileSize: sizes[i], BoundBy: keep.BoundByPick}
+		if !b.Verify(ctx, a.vault, key) {
+			t.Fatal("not covered")
+		}
+		ok(s.Publish(ctx, jobs[0], keep.Hold{ReleaseID: "films", Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key), Name: name},
+			keep.Route{ProviderID: keep.UsenetProvider, AccountFP: a.keepSet(), ItemID: keep.NZBItem(members[i]), Origin: keep.OriginServed, Status: keep.RoutePresent,
+				Selection: keep.Selection{Paths: members[i : i+1]}, SeenAt: now, CheckedAt: now, CheckAgain: now.Add(time.Hour)}, b))
+	}
+	run, stop := context.WithCancel(ctx)
+	var record sync.WaitGroup
+	record.Go(func() { a.keptRecord()(run) })
+	t.Cleanup(func() { stop(); record.Wait() })
+	a.keepMirror.MarkAll()
+	for limit := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		_, one := a.keptCopy(films[0].Key)
+		if _, two := a.keptCopy(films[1].Key); one && two {
+			return key
+		} else if time.Now().After(limit) {
+			t.Fatal("not in the record")
+		}
+	}
+}
+
+// Two kept films are in one post, each in an archive of its own and under a name that
 // says nothing, and one of the archives is gone. The other film plays, whichever was
 // asked for first.
 func TestKeptFilmsOfOnePost(t *testing.T) {
 	for _, goneFirst := range []bool{true, false} {
 		ctx, srv := t.Context(), nntptest.Start(t, nntptest.Options{})
-		films := []core.Title{
-			{Key: core.MovieKey(603), Type: core.TypeMovie, Title: "The Signal", Year: 1999, IDs: core.IDs{TMDB: 603}, Released: time.Date(1999, 3, 31, 0, 0, 0, 0, time.UTC)},
-			{Key: core.MovieKey(604), Type: core.TypeMovie, Title: "The Signal", Year: 1999, IDs: core.IDs{TMDB: 604}, Released: time.Date(1999, 3, 31, 0, 0, 0, 0, time.UTC)},
-		}
-		members, data := []string{"a8f3.mkv", "b7c2.mkv"}, map[string][]byte{}
-		files, order := map[string][]byte{}, []string(nil)
+		films, members := signalFilms(), []string{"a8f3.mkv", "b7c2.mkv"}
+		data, sizes, files, order := map[string][]byte{}, []int64(nil), map[string][]byte{}, []string(nil)
 		for i, member := range members {
 			data[member] = append([]byte{0x1a, 0x45, 0xdf, 0xa3}, bytes.Repeat([]byte{byte(i + 1)}, 200_000+i)...)
+			sizes = append(sizes, int64(len(data[member])))
 			volumes, err := archivetest.BuildRAR([]archivetest.RARFile{{Name: member, Data: data[member]}}, archivetest.RAROptions{Version: 5, VolumeSize: 50_000})
 			if err != nil {
 				t.Fatal(err)
@@ -412,62 +478,7 @@ func TestKeptFilmsOfOnePost(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := usenetApp(t, srv.Provider("p", 4))
-		const name = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
-		key, err := a.vault.Put(ctx, vault.PutRequest{NZB: posting.NZB, Release: core.Release{ID: "films", IndexerID: "news", Name: name, Size: 8_000_000_000}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		rec, err := a.vault.Get(ctx, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var layout vault.Layout
-		for _, member := range members {
-			l, _, err := a.keepLayout(ctx, rec, core.Release{}, member, a.somebodyPlays)
-			if err != nil {
-				t.Fatal(member, err)
-			}
-			layout.Container, layout.Volumes, layout.Members = l.Container, append(layout.Volumes, l.Volumes...), append(layout.Members, l.Members...)
-		}
-		if err := a.vault.SetLayout(ctx, key, layout); err != nil {
-			t.Fatal(err)
-		}
-		s, set := a.keepRunner.Store, a.keepSet()
-		for i, film := range films {
-			if err := a.catalog.UpsertTitle(ctx, film, true); err != nil {
-				t.Fatal(err)
-			}
-			k, err := a.keptService().Keep(ctx, keep.Principal{Owner: true, ID: 1}, film.Key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			jobs, err := s.Jobs(ctx, k.ID)
-			if err != nil || len(jobs) != 1 {
-				t.Fatal(jobs, err)
-			}
-			now := time.Now()
-			b := keep.Binding{FilePath: members[i], FileSize: int64(len(data[members[i]])), BoundBy: keep.BoundByPick}
-			if !b.Verify(ctx, a.vault, key) {
-				t.Fatal("not covered")
-			}
-			if err := s.Publish(ctx, jobs[0], keep.Hold{ReleaseID: "films", Protocol: core.ProtocolUsenet, ContentKey: string(key), VaultKey: string(key), Name: name},
-				keep.Route{ProviderID: keep.UsenetProvider, AccountFP: set, ItemID: keep.NZBItem(members[i]), Origin: keep.OriginServed, Status: keep.RoutePresent,
-					Selection: keep.Selection{Paths: members[i : i+1]}, SeenAt: now, CheckedAt: now, CheckAgain: now.Add(time.Hour)}, b); err != nil {
-				t.Fatal(err)
-			}
-		}
-		run, stop := context.WithCancel(ctx)
-		var record sync.WaitGroup
-		record.Go(func() { a.keptRecord()(run) })
-		a.keepMirror.MarkAll()
-		for limit := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-			_, one := a.keptCopy(films[0].Key)
-			if _, two := a.keptCopy(films[1].Key); one && two {
-				break
-			} else if time.Now().After(limit) {
-				t.Fatal("not in the record")
-			}
-		}
+		keepFromPost(t, a, posting.NZB, films, members, sizes, nil)
 		gone := map[string]bool{}
 		for i, f := range posting.Files {
 			for _, seg := range f.Segments {
@@ -506,7 +517,78 @@ func TestKeptFilmsOfOnePost(t *testing.T) {
 				t.Errorf("gone first %v: %d bytes, %v", goneFirst, len(got), err)
 			}
 		}
-		stop()
-		record.Wait()
+	}
+}
+
+// A kept film breaks off in the middle of a play, behind what is asked for before one.
+// That says nothing of the other film in its post, which plays from its copy, nor does
+// it mark the post. The film itself is not started from its copy again at once, and
+// Keep hears of it.
+func TestKeptFilmBreaksOff(t *testing.T) {
+	video, err := os.ReadFile("../transcode/testdata/nativeprobe/h264base_heaac.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, srv := t.Context(), nntptest.Start(t, nntptest.Options{})
+	films, members := signalFilms(), []string{"one.mkv", "two.mkv"}
+	data, sizes, layout := map[string][]byte{}, []int64(nil), &vault.Layout{Container: "raw"}
+	for i, member := range members {
+		data[member] = append(slices.Clone(video), bytes.Repeat([]byte{byte(i + 1)}, 600_000+i)...)
+		sizes = append(sizes, int64(len(data[member])))
+		layout.Members = append(layout.Members, vault.Member{Name: member, Size: sizes[i], Stored: true, Extents: []vault.Extent{{File: i, Size: sizes[i]}}})
+	}
+	posting, err := srv.Post(data, 5000, nntptest.PostOptions{Order: members})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := usenetApp(t, srv.Provider("p", 4))
+	if err := a.cfg.Update(func(c *config.Config) error {
+		for i := range c.Quality.Profiles {
+			c.Quality.Profiles[i].MinHeight = 0 // the picture is a tiny one
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.applyConfig(*a.cfg.Get())
+	key := keepFromPost(t, a, posting.NZB, films, members, sizes, layout)
+	// A provider that claims it and does not have it: only a read finds out.
+	gone := posting.Files[1].Segments[70].MessageID
+	srv.SetFault(func(cmd, arg string) nntptest.Fault {
+		if arg == gone && cmd != "STAT" {
+			return nntptest.Fault{Code: 430, Text: "no such article"}
+		}
+		return nntptest.Fault{}
+	})
+	user := &core.User{ID: 1, Username: "owner"}
+	caps := core.ClientCaps{ClientID: "c", Product: "Plex Web", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, Containers: []string{"mkv"}, MaxHeight: 2160}
+	play := func(film int) (fromKeep bool, got []byte) {
+		t.Helper()
+		before := a.resolver.KeptPlayStatus()["served"].(int64)
+		s, err := a.playback.Prepare(core.WithExplicitPlay(ctx), user, films[film].Key, caps)
+		fromKeep = a.resolver.KeptPlayStatus()["served"].(int64) > before
+		if err != nil {
+			t.Logf("film %d: %v, %v", film, err, a.resolver.KeptPlayStatus())
+			return fromKeep, nil
+		}
+		defer a.playback.Stop(s.ID)
+		w := httptest.NewRecorder()
+		a.playback.ServeRange(w, httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx), s.ID)
+		return fromKeep, w.Body.Bytes()
+	}
+	if fromKeep, got := play(1); !fromKeep || len(got) == 0 || len(got) >= int(sizes[1]) {
+		t.Fatalf("the first play: from Keep %v, %d bytes", fromKeep, len(got))
+	}
+	if noted, _, ok := a.keepNZBNotes.take(); !ok || noted != key {
+		t.Error("Keep did not hear of it")
+	}
+	if blocked, err := a.resolver.ReleaseBlocked(ctx, "films"); blocked || err != nil {
+		t.Error("the post is marked:", err)
+	}
+	if fromKeep, got := play(0); !fromKeep || !bytes.Equal(got, data[members[0]]) {
+		t.Errorf("the other film: from Keep %v, %d bytes", fromKeep, len(got))
+	}
+	if fromKeep, _ := play(1); fromKeep {
+		t.Error("started from Keep again at once")
 	}
 }

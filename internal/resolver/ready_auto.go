@@ -213,7 +213,7 @@ func (s *Service) readyAdmits(ctx context.Context, req core.ResolveRequest, prof
 		!c.langOK || c.policy.Fallback > 0 || c.rel.OpensOnDemand() {
 		return false
 	}
-	if s.failedLately(ctx, c.rel) || s.isBadRelease(c.rel) || s.rejectedFor(req.Title.Key, c.rel) ||
+	if s.barred(ctx, c.rel, nil) || s.rejectedAs(ctx, req.Title.Key, c.rel) ||
 		s.recentlyFailedForTitle(req.Title.Key, c.rel) || (!a.skipUncached && s.recentlyUncachedTorrent(c.rel)) {
 		return false
 	}
@@ -266,7 +266,7 @@ func preparedMatchesRelease(prepared *core.Resolution, rel core.Release) bool {
 // preparedReadyValid verifies that a remembered prepared release and payload
 // have not been invalidated, removed, or left with an expired unverified link.
 func (s *Service) preparedReadyValid(ctx context.Context, titleKey core.RatingKey, rel core.Release, payload []byte) bool {
-	if len(payload) == 0 || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(titleKey, rel) ||
+	if len(payload) == 0 || s.barred(ctx, rel, payload) || s.rejectedFor(titleKey, rel) ||
 		s.recentlyFailedForTitle(titleKey, rel) {
 		return false
 	}

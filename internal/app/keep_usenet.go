@@ -139,7 +139,7 @@ func (a *App) noteNZB(key vault.Key, note nzbNote) {
 	}
 }
 
-// keptMissing is told of a kept file whose check before a play missed an article.
+// keptMissing is told of a file of a stored NZB that a play could not read.
 func (a *App) keptMissing(h keep.Held) {
 	a.noteNZB(vault.Key(h.VaultKey), nzbNote{files: []string{h.FilePath}})
 }

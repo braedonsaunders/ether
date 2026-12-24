@@ -172,7 +172,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		if !compatible(facts, &core.Resolution{Release: alt}) || !m.releaseMatchesTitle(ctx, alt, s.title) {
 			continue
 		}
-		if m.releaseBlocked(ctx, alt.ID) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
+		if m.releaseBlocked(ctx, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
 			m.releaseNamesakeRejected(ctx, s, alt) {
 			continue
 		}

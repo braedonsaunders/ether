@@ -167,6 +167,13 @@ type resumeRecord struct {
 	selectionVersion   int64
 }
 
+// source is the release of the record, with the ID it is stored under.
+func (rec resumeRecord) source() core.Release {
+	r := rec.release
+	r.ID = rec.releaseID
+	return r
+}
+
 // order describes the selection currently associated with a payload.
 type resumeOrder struct {
 	version int64

@@ -37,3 +37,34 @@ func TestWithoutHints(t *testing.T) {
 		}
 	}
 }
+
+// The name of the file to play is read from the head of a document as Parse reads it.
+func TestMemberName(t *testing.T) {
+	const name = `A "B" & <C>/d'e.mkv`
+	doc, err := Parse([]byte(`<nzb><file subject="&quot;a.mkv&quot; yEnc (1/1)" poster="P" date="1700000000"><groups><group>g</group></groups><segments><segment bytes="5" number="1">a@x</segment></segments></file></nzb>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"", name} {
+		extra := map[string]string{}
+		if want != "" {
+			extra[MetaMember] = MemberHint{Name: want, Files: []int{0}}.String()
+		}
+		data, _ := doc.SubsetMeta(func(*File) bool { return true }, extra)
+		if got := MemberName(data); got != want {
+			t.Errorf("%q, want %q", got, want)
+		}
+		again, err := Parse(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h, _ := again.MemberHint(); h.Name != want {
+			t.Errorf("Parse: %q, want %q", h.Name, want)
+		}
+	}
+	for _, other := range []string{"", "ETHER-LOCAL/1\n{}", `<meta type="ether-member">`, `<nzb><head><meta type="ether-member">{"name":</meta></head>`} {
+		if got := MemberName([]byte(other)); got != "" {
+			t.Errorf("%q has %q", other, got)
+		}
+	}
+}

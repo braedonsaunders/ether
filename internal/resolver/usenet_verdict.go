@@ -469,12 +469,11 @@ func unscopedNZBContentID(id string) string {
 
 // usenetVerdictKeys computes the shared verdict cache keys for a Usenet
 // release. Bare test stubs without an NZB URL or message-ID content hash return
-// empty keys so unrelated dummy fixtures never collide. A payload that names the file
-// to play has its digest alone (memberKey).
+// empty keys so unrelated dummy fixtures never collide. So does a payload that names
+// the file to play, which has a mark of its own (fileFailed).
 func (s *Service) usenetVerdictKeys(rel core.Release, payload []byte) (urlKey, nzbHash, contentID string) {
-	if memberKey(rel, payload) != "" {
-		sum := sha256.Sum256(payload)
-		return "", hex.EncodeToString(sum[:]), ""
+	if len(payload) > 0 && namedFile(rel, payload) != "" {
+		return "", "", ""
 	}
 	urlKey = s.usenetVerdictURLKey(rel)
 	contentID = unscopedNZBContentID(rel.ContentID)

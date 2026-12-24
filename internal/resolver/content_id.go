@@ -2,17 +2,22 @@ package resolver
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 func init() {
@@ -404,6 +409,12 @@ func (s *Service) ExecutableRelease(rel core.Release) bool {
 }
 
 func (s *Service) badReasonRelease(rel core.Release, extraKeys ...string) (string, bool) {
+	return s.badMarkOf(rel, false, extraKeys...)
+}
+
+// badMarkOf is the mark that rel has by its ID or its content. owners: one that the
+// owner set.
+func (s *Service) badMarkOf(rel core.Release, owners bool, extraKeys ...string) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -412,12 +423,12 @@ func (s *Service) badReasonRelease(rel core.Release, extraKeys ...string) (strin
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if rel.ID != "" {
-		if m, ok := s.bad[rel.ID]; ok && m.live(now) {
+		if m, ok := s.bad[rel.ID]; ok && m.live(now) && (m.manual || !owners) {
 			return m.reason, true
 		}
 	}
 	for _, k := range keys {
-		if m, ok := s.badContent[k]; ok && m.live(now) {
+		if m, ok := s.badContent[k]; ok && m.live(now) && (m.manual || !owners) {
 			return m.reason, true
 		}
 	}
@@ -435,41 +446,111 @@ func (s *Service) allVerificationKeys(rel core.Release, extraKeys ...string) []s
 	return keys
 }
 
-// memberKey is what a check of payload is remembered under when that names the file to
-// play (nzb.MemberHint): the document and the file, by the digest of the two. What was
-// found of one file says nothing of another in the same post, nor of the post. Any other
-// payload has none and goes by allVerificationKeys.
-func memberKey(rel core.Release, payload []byte) string {
-	if protocolOf(rel) != core.ProtocolUsenet || !nzb.NamesMember(payload) {
+// A file that Keep is bound to, or that was played from such a copy, is judged by itself:
+// by the owner's own block or rejection, by its own mark and by what Keep finds of it
+// (keep.StateOf). What was found of its post, or of another file in it, says nothing of
+// it. Whoever judges a release asks barred, or badFor and failedFor for the two halves;
+// what fails is written by fileFailed. All other releases go by isBadRelease and
+// recentlyFailedRelease as ever.
+
+// namedFile is the file that payload names as the one to play. Without a payload, as
+// after a restart, the release can name it (playKept). "" for any other.
+func namedFile(rel core.Release, payload []byte) string {
+	switch {
+	case protocolOf(rel) != core.ProtocolUsenet:
 		return ""
+	case len(payload) > 0:
+		return nzb.MemberName(payload)
+	case vault.KeyOf(rel) != "":
+		return rel.FileName
 	}
-	return exactPlaybackHealthKey(rel.ID, payload)
+	return ""
 }
 
-// checkKeys are the keys under which a check of payload, which is rel's, is remembered.
-func (s *Service) checkKeys(rel core.Release, payload []byte, extraKeys ...string) []string {
-	if key := memberKey(rel, payload); key != "" {
-		return []string{key}
-	}
-	return s.allVerificationKeys(rel, extraKeys...)
+// fileKey is what a check of file is remembered under: the short mark of a failed one
+// and a pass alike. It goes with the release's own verification (verificationScope).
+func fileKey(rel core.Release, file string) string {
+	return fmt.Sprintf("playback-payload:%s:%x", rel.ID, sha256.Sum256([]byte("file:"+file)))
 }
 
-// recentlyFailed is recentlyFailedRelease for a payload that is there.
-func (s *Service) recentlyFailed(rel core.Release, payload []byte, extraKeys ...string) bool {
-	if key := memberKey(rel, payload); key != "" {
-		return s.recentlyFailedHealth(key)
+// judgedFile is namedFile, also for the one release of a kept NZB that is still to be
+// opened.
+func judgedFile(ctx context.Context, rel core.Release, payload []byte) string {
+	if file := namedFile(rel, payload); file != "" {
+		return file
+	}
+	file, _ := keptNZBFrom(ctx, rel)
+	return file
+}
+
+// badFor is badReasonRelease for whoever is about to use rel.
+func (s *Service) badFor(ctx context.Context, rel core.Release, payload []byte, extraKeys ...string) (string, bool) {
+	return s.badMarkOf(rel, judgedFile(ctx, rel, payload) != "", extraKeys...)
+}
+
+// failedFor is recentlyFailedRelease for whoever is about to use rel.
+func (s *Service) failedFor(ctx context.Context, rel core.Release, payload []byte, extraKeys ...string) bool {
+	if file := judgedFile(ctx, rel, payload); file != "" {
+		return s.recentlyFailedHealth(fileKey(rel, file))
 	}
 	return s.recentlyFailedRelease(rel, extraKeys...)
 }
 
-// failedLately is recentlyFailedRelease for a release that is not opened yet. What was
-// found of a post does not keep a play from the file in it that Keep is bound to: that
-// has its own check, and a mark of its own if it fails.
-func (s *Service) failedLately(ctx context.Context, rel core.Release) bool {
-	if _, kept := keptNZBFrom(ctx, rel); kept {
+// barred reports whether a mark keeps rel from being used.
+func (s *Service) barred(ctx context.Context, rel core.Release, payload []byte) bool {
+	_, bad := s.badFor(ctx, rel, payload)
+	return bad || s.ExecutableRelease(rel) || s.failedFor(ctx, rel, payload)
+}
+
+// KeptFileBlocked is barred for a release that names its file. named is false for any
+// other, which its ID answers for.
+func (s *Service) KeptFileBlocked(ctx context.Context, rel core.Release) (blocked, named bool) {
+	if namedFile(rel, nil) == "" {
+		return false, false
+	}
+	return s.barred(ctx, rel, nil), true
+}
+
+// fileFailed notes that the file which payload or rel names could not be read, for a
+// short time here, and has Keep look at it. It reports false where none is named.
+func (s *Service) fileFailed(ctx context.Context, rel core.Release, payload []byte) bool {
+	file := namedFile(rel, payload)
+	if file == "" {
 		return false
 	}
-	return s.recentlyFailedRelease(rel)
+	s.unverify(ctx, []string{rel.ID})
+	s.noteFailedHealth(fileKey(rel, file))
+	if s.keptMissing != nil {
+		s.keptMissing(keep.Held{VaultKey: string(vault.KeyOf(rel)), FilePath: file})
+	}
+	return true
+}
+
+// forgetFileMarksLocked drops the marks of the files of these releases: the owner has
+// had one checked, or allows it again.
+func (s *Service) forgetFileMarksLocked(ids ...string) {
+	maps.DeleteFunc(s.failedHealth, func(k string, _ time.Time) bool {
+		id := verificationScope(k)
+		return id != k && slices.Contains(ids, id)
+	})
+}
+
+// MarkUnreadable is MarkBad for what was played: a file that is named takes the mark
+// itself, and its post none.
+func (s *Service) MarkUnreadable(ctx context.Context, rel core.Release, payload []byte, reason string) error {
+	if s.fileFailed(ctx, rel, payload) {
+		return nil
+	}
+	return s.MarkBad(ctx, rel.ID, reason)
+}
+
+// checkKeys are the keys under which a passed check of payload, which is rel's, is
+// remembered.
+func (s *Service) checkKeys(rel core.Release, payload []byte, extraKeys ...string) []string {
+	if file := namedFile(rel, payload); file != "" {
+		return []string{fileKey(rel, file)}
+	}
+	return s.allVerificationKeys(rel, extraKeys...)
 }
 
 func (s *Service) markVerifiedKeys(ctx context.Context, keys []string) {
@@ -592,6 +673,7 @@ func (s *Service) forgetFailedGrabs(ctx context.Context, keys []string) {
 		delete(s.failedHealth, k)
 		delete(s.failedGrabs, k)
 	}
+	s.forgetFileMarksLocked(keys...)
 	s.mu.Unlock()
 	if s.db != nil {
 		for _, k := range keys {
@@ -650,8 +732,7 @@ func (s *Service) recordFailedValidation(ctx context.Context, rel core.Release, 
 	if v.rel.ID != "" {
 		rel = v.rel
 	}
-	if key := memberKey(rel, v.nzb); key != "" {
-		s.noteFailedHealth(key)
+	if s.fileFailed(ctx, rel, v.nzb) {
 		return
 	}
 	contentKeys := s.releaseContentKeys(rel, v.extraContentKeys...)

@@ -392,7 +392,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			continue
 		}
 		if m.releaseNamesakeRejected(openCtx, s, alt) {
-			m.markBad(alt.ID, "release names the other title")
+			m.markBad(alt, nil, "release names the other title")
 			skipped = append(skipped, alt.ID)
 			continue
 		}

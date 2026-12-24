@@ -2,7 +2,6 @@ package resolver
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -460,7 +459,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			if ctx.Err() == nil && result.healthChecked && !result.healthCached && result.stagedHealth == nil &&
 				!core.IsOwnerPinnedRelease(ctx, rel.ID) &&
 				(result.err == nil && !result.healthy || permanentFailure(result.err)) {
-				s.noteFailedHealth(cmp.Or(memberKey(rel, result.nzb), rel.ID))
+				s.recordCheckFailed(ctx, rel, result.nzb)
 			}
 		}()
 	}
@@ -581,7 +580,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			v.err = core.ErrReleaseRejected
 			return v
 		}
-		if !pinned && s.isBadRelease(rel, extraKeys...) {
+		if _, bad := s.badFor(ctx, rel, v.nzb, extraKeys...); bad && !pinned {
 			v.err = core.ErrReleaseRejected
 			return v
 		}
@@ -601,7 +600,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 		}
 		s.con.mu.Unlock()
 		verifyKeys := s.checkKeys(rel, v.nzb, extraKeys...)
-		if !pinned && !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.recentlyFailed(rel, v.nzb, extraKeys...) {
+		if !pinned && !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.failedFor(ctx, rel, v.nzb, extraKeys...) {
 			v.err = core.ErrArticleMissing
 			return v
 		}
@@ -680,7 +679,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 						// A conclusive negative applies to the same NZB even
 						// when discovery ran ahead of the ranked check.
 						s.recordUsenetVerdict(rel, v.nzb, false, core.ErrArticleMissing.Error())
-						s.noteFailedHealth(cmp.Or(memberKey(rel, v.nzb), rel.ID))
+						s.recordCheckFailed(ctx, rel, v.nzb)
 					}
 				}
 				if staged.started() {
