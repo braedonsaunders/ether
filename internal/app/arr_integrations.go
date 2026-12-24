@@ -56,13 +56,17 @@ func (a *App) arrQualityConnections() []resolver.ArrConnection {
 	return out
 }
 
-func (a *App) readArrQuality(ctx context.Context, connection string) (resolver.ArrQuality, error) {
+func (a *App) readArrQuality(ctx context.Context, connection string, formats bool) (resolver.ArrQuality, error) {
 	row, ok := a.arrConnection(connection)
 	if !ok {
 		return resolver.ArrQuality{}, core.ErrNotFound
 	}
-	profiles, formats, err := collections.ReadArrQuality(ctx, row)
-	return resolver.ArrQuality{App: row.Kind, Profiles: profiles, Formats: formats}, err
+	out := resolver.ArrQuality{App: row.Kind}
+	var err error
+	if out.Profiles, err = collections.ReadArrQualityProfiles(ctx, row); err == nil && formats {
+		out.Formats, err = collections.ReadArrCustomFormats(ctx, row)
+	}
+	return out, err
 }
 
 type arrIntegrationDTO struct {

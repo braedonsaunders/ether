@@ -41,6 +41,14 @@ func TestImportProfilesFromArrConnection(t *testing.T) {
 			return
 		}
 		switch r.URL.Path {
+		case "/tv/api/v3/qualityprofile":
+			_, _ = fmt.Fprint(w, `[{"id":2,"name":"Series","upgradeAllowed":true,"cutoff":20,"items":[
+				{"quality":{"id":3,"name":"WEBDL-1080p","source":"web","resolution":1080},"items":[],"allowed":true},
+				{"quality":{"id":20,"name":"Bluray-1080p Remux","source":"blurayRaw","resolution":1080},"items":[],"allowed":true}],
+				"minFormatScore":0,"cutoffFormatScore":0,"minUpgradeFormatScore":1,"formatItems":[{"format":1,"name":"Pack","score":10},{"format":2,"name":"Arabic","score":5}]}]`)
+		case "/tv/api/v3/customformat":
+			_, _ = fmt.Fprint(w, `[{"id":1,"name":"Pack","specifications":[{"name":"Pack","implementation":"ReleaseTypeSpecification","negate":false,"required":true,"fields":[{"order":0,"name":"value","value":3,"type":"select"}]}]},
+				{"id":2,"name":"Arabic","specifications":[{"name":"Arabic","implementation":"LanguageSpecification","negate":false,"required":true,"fields":[{"order":0,"name":"value","value":26,"type":"select"},{"order":1,"name":"exceptLanguage","value":false,"type":"checkbox"}]}]}]`)
 		case "/api/v3/qualityprofile":
 			_, _ = fmt.Fprint(w, `[{"id":6,"name":"Evening","upgradeAllowed":true,"cutoff":1002,"items":[
 				{"quality":{"id":1,"name":"SDTV","source":"tv","resolution":480,"modifier":"none"},"items":[],"allowed":false},
@@ -58,6 +66,7 @@ func TestImportProfilesFromArrConnection(t *testing.T) {
 	if err := a.cfg.Update(func(c *config.Config) error {
 		c.ArrIntegrations = []config.ArrIntegration{
 			{ID: "films", Kind: "radarr", Name: "Films", URL: arr.URL, APIKey: key},
+			{ID: "shows", Kind: "sonarr", Name: "Shows", URL: arr.URL + "/tv", APIKey: key},
 			{ID: "off", Kind: "sonarr", Name: "Off", URL: arr.URL, APIKey: key, Disabled: true},
 		}
 		return nil
@@ -75,7 +84,7 @@ func TestImportProfilesFromArrConnection(t *testing.T) {
 			t.Errorf("%s %s (%s) shows the key", method, path, mode)
 		}
 	}
-	do("GET", "", "", 200, `{"items":[{"id":"films","app":"radarr","name":"Films"}]}`)
+	do("GET", "", "", 200, `{"items":[{"id":"films","app":"radarr","name":"Films"},{"id":"shows","app":"sonarr","name":"Shows"}]}`)
 	do("GET", "/off/profiles", "", 404, "")
 	for m, want := range map[string]string{
 		"denied": "Radarr didn't accept that API key", "failing": "Radarr returned HTTP 500", "moved": "Radarr returned HTTP 302",
@@ -93,6 +102,15 @@ func TestImportProfilesFromArrConnection(t *testing.T) {
 	if saved.Name != "From films" || saved.Upgrade == nil || saved.Upgrade.UntilQuality != "webdl-1080" || saved.Import != nil {
 		raw, _ := json.Marshal(saved)
 		t.Errorf("saved %s", raw)
+	}
+	do("GET", "/shows/profiles", "", 200, `"name":"Series"`)
+	do("POST", "/shows/preview", `{"profiles":["2"]}`, 200, "Uses Sonarr's release type, which Ether doesn't match")
+	do("POST", "/shows/import", `{"profiles":[{"id":"2"}]}`, 200, `{"formatsAdded":1,"names":["Series"]}`)
+	cfg := a.cfg.Get()
+	saved = cfg.Quality.Profiles[len(cfg.Quality.Profiles)-1]
+	format := cfg.Resolver.CustomFormats[len(cfg.Resolver.CustomFormats)-1]
+	if saved.Upgrade.UntilQuality != "remux-1080" || format.App != "sonarr" || string(format.Specifications[0].Fields["value"]) != "31" {
+		t.Errorf("saved until %q with %+v", saved.Upgrade.UntilQuality, format)
 	}
 	arr.Close()
 	do("GET", "/films/profiles", "", 502, "Couldn't reach Radarr at that address")

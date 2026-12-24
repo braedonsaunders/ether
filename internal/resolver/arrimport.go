@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // ErrArrProfileNotFound means the connection has no quality profile of that id.
@@ -116,19 +118,55 @@ func (q ArrQuality) List() ([]TrashProfile, error) {
 	return out, nil
 }
 
+// maxArrFormats bounds the formats of one server, as the import of a guide and
+// the scorer bound theirs.
+const maxArrFormats = 1000
+
+// ArrImport plans imports from one answer of a server, which it decodes once.
+// It is not for use by several goroutines.
+type ArrImport struct {
+	quality  ArrQuality
+	profiles []arrProfile
+	formats  map[int]arrFormat
+	judged   map[int]arrDefinition
+}
+
+type arrDefinition struct {
+	def core.CustomFormat
+	why string // why Ether cannot match it; "" where it can
+}
+
+// Decode reads the answer, both of its lists.
+func (q ArrQuality) Decode() (*ArrImport, error) {
+	if len(q.Formats) > maxArrFormats {
+		return nil, fmt.Errorf("quality profile: %s has more than %d custom formats", q.brand(), maxArrFormats)
+	}
+	profiles, err := decodeArr[arrProfile](q, q.Profiles)
+	if err != nil {
+		return nil, err
+	}
+	formats, err := decodeArr[arrFormat](q, q.Formats)
+	if err != nil {
+		return nil, err
+	}
+	a := &ArrImport{quality: q, profiles: profiles, formats: make(map[int]arrFormat, len(formats)), judged: map[int]arrDefinition{}}
+	for _, f := range formats {
+		a.formats[f.ID] = f
+	}
+	return a, nil
+}
+
 // Plan previews the import of the profile with this id into cfg. The profile
 // is put into the form of the guides and imported as one of theirs; it has no
 // source a sync could fetch again.
-func (q ArrQuality) Plan(id string, cfg config.Config) (QualityImportPlan, error) {
-	profiles, err := decodeArr[arrProfile](q, q.Profiles)
-	if err != nil {
-		return QualityImportPlan{}, err
-	}
-	at := slices.IndexFunc(profiles, func(p arrProfile) bool { return strconv.Itoa(p.ID) == id })
+func (a *ArrImport) Plan(ctx context.Context, id string, cfg config.Config) (QualityImportPlan, error) {
+	q := a.quality
+	at := slices.IndexFunc(a.profiles, func(p arrProfile) bool { return strconv.Itoa(p.ID) == id })
 	if at < 0 {
 		return QualityImportPlan{}, ErrArrProfileNotFound
 	}
-	guide, err := json.Marshal(profiles[at].guide())
+	p := a.profiles[at]
+	guide, err := json.Marshal(q.guide(p))
 	if err != nil {
 		return QualityImportPlan{}, err
 	}
@@ -136,8 +174,9 @@ func (q ArrQuality) Plan(id string, cfg config.Config) (QualityImportPlan, error
 	if err != nil {
 		return QualityImportPlan{}, err
 	}
-	imp.App, imp.ProfileID = q.App, id
-	found, err := q.addFormats(&imp, profiles[at])
+	imp.App, imp.ProfileID, imp.withoutFormats = q.App, id, true
+	p.setCutoff(&imp)
+	found, err := a.addFormats(ctx, &imp, p)
 	if err != nil {
 		return QualityImportPlan{}, err
 	}
@@ -159,7 +198,6 @@ type arrGuideQuality struct {
 type arrGuideProfile struct {
 	Name                  string            `json:"name"`
 	UpgradeAllowed        *bool             `json:"upgradeAllowed,omitempty"`
-	Cutoff                string            `json:"cutoff,omitempty"`
 	MinFormatScore        int               `json:"minFormatScore"`
 	CutoffFormatScore     *int              `json:"cutoffFormatScore,omitempty"`
 	MinUpgradeFormatScore *int              `json:"minUpgradeFormatScore,omitempty"`
@@ -167,15 +205,17 @@ type arrGuideProfile struct {
 	Items                 []arrGuideQuality `json:"items"`
 }
 
-// guide is p as a guide writes it, without its formats: qualities by name and
-// the best first, where the API has them by id and the best last.
-func (p arrProfile) guide() arrGuideProfile {
+// guide is p as a guide writes it: qualities by name and the best first, where
+// the API has them by id and the best last. Its cutoff and its formats, which
+// are ids of that server, are not in it.
+func (q ArrQuality) guide(p arrProfile) arrGuideProfile {
 	out := arrGuideProfile{
-		Name: p.Name, UpgradeAllowed: p.UpgradeAllowed, Cutoff: p.cutoffName(),
+		Name: p.Name, UpgradeAllowed: p.UpgradeAllowed,
 		MinFormatScore: p.MinFormatScore, CutoffFormatScore: p.CutoffFormatScore, MinUpgradeFormatScore: p.MinUpgradeFormatScore,
 	}
 	if p.Language != nil {
-		out.Language = p.Language.Name
+		// A language Ether doesn't know goes by its name, for the warning.
+		out.Language = cmpOr(q.languageName(p.Language.ID), p.Language.Name)
 	}
 	for _, item := range slices.Backward(p.Items) {
 		quality := arrGuideQuality{Name: item.label(), Allowed: item.Allowed}
@@ -188,60 +228,72 @@ func (p arrProfile) guide() arrGuideProfile {
 	return out
 }
 
-// cutoffName is the name of the quality or group p's cutoff is the id of. For
-// a group it is one of its qualities, which stands for all of them, because
-// two groups can have the same name. An id p does not have stays a number.
-func (p arrProfile) cutoffName() string {
+// setCutoff gives imp the quality p's cutoff is the id of. It never goes by a
+// name: a group can have that of another group, or of a quality.
+func (p arrProfile) setCutoff(imp *QualityImport) {
 	if p.Cutoff == nil {
-		return ""
+		return
 	}
-	id := *p.Cutoff
+	until, name := p.cutoff(*p.Cutoff)
+	if until == "" {
+		until, imp.CutoffWarning = unplacedCutoff(name)
+		imp.Warnings = append(imp.Warnings, imp.CutoffWarning)
+	}
+	if imp.Profile.Upgrade == nil {
+		imp.Profile.Upgrade = &core.ProfileUpgrade{}
+	}
+	imp.Profile.Upgrade.UntilQuality = until
+}
+
+// cutoff finds the quality or group of this id. until is the quality in
+// Ether's terms, for a group one of its qualities, which stands for all of
+// them; it is "" where the profile does not take it or Ether has no equivalent.
+func (p arrProfile) cutoff(id int) (until, name string) {
 	is := func(item arrQualityItem) bool { return item.Quality != nil && item.Quality.ID == id }
 	for _, item := range p.Items {
+		var stands []arrQualityItem
+		allowed, label := item.Allowed, item.label()
 		if is(item) {
-			return item.label()
+			stands = []arrQualityItem{item}
+		} else if item.Quality == nil && item.ID > 0 && item.ID == id {
+			stands = item.Items
+		} else if at := slices.IndexFunc(item.Items, is); at >= 0 {
+			stands, label = item.Items[at:at+1], item.Items[at].label()
+		} else {
+			continue
 		}
-		if item.Quality == nil && item.ID == id {
-			for _, member := range slices.Backward(item.Items) {
-				if _, _, _, ok := parseImportedQuality(member.label()); ok && item.Allowed {
-					return member.label()
+		if allowed {
+			for _, quality := range slices.Backward(stands) {
+				if q, _, _, ok := parseImportedQuality(quality.label()); ok {
+					return q, label
 				}
 			}
-			return item.Name
 		}
-		if at := slices.IndexFunc(item.Items, is); at >= 0 {
-			return item.Items[at].label()
-		}
+		return "", cmpOr(strings.TrimSpace(label), strconv.Itoa(id))
 	}
-	return strconv.Itoa(id)
+	return "", strconv.Itoa(id)
 }
 
 // addFormats gives imp the formats p scores and returns their definitions by
 // id. The API lists every format of the server in every profile; one that
 // scores 0 does nothing and is left out.
-func (q ArrQuality) addFormats(imp *QualityImport, p arrProfile) (map[string]core.CustomFormat, error) {
-	formats, err := decodeArr[arrFormat](q, q.Formats)
-	if err != nil {
-		return nil, err
-	}
-	byID := make(map[int]arrFormat, len(formats))
-	for _, f := range formats {
-		byID[f.ID] = f
-	}
-	imp.FormatIDs, imp.formatScores, imp.refused = map[string]string{}, map[string]int{}, map[string]string{}
+func (a *ArrImport) addFormats(ctx context.Context, imp *QualityImport, p arrProfile) (map[string]core.CustomFormat, error) {
+	imp.FormatIDs, imp.formatScores, imp.judged = map[string]string{}, map[string]int{}, map[string]string{}
 	found := map[string]core.CustomFormat{}
 	for _, item := range p.FormatItems {
 		if item.Score == 0 {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(imp.FormatIDs) == maxArrFormats {
+			return nil, fmt.Errorf("quality profile: too many custom formats")
+		}
 		id, name := "arr-missing-"+strconv.Itoa(item.Format), item.Name
-		if f, ok := byID[item.Format]; ok {
-			def, why := q.definition(f)
-			id, name = def.ID, def.Name
-			found[id] = def
-			if why != "" {
-				imp.refused[id] = why
-			}
+		if d, ok := a.definition(item.Format); ok {
+			id, name = d.def.ID, d.def.Name
+			found[id], imp.judged[id] = d.def, d.why
 		}
 		if _, taken := imp.FormatIDs[name]; taken || name == "" {
 			name = strings.TrimSpace(name + " #" + strconv.Itoa(item.Format))
@@ -250,6 +302,26 @@ func (q ArrQuality) addFormats(imp *QualityImport, p arrProfile) (map[string]cor
 		imp.formatScores[id] = item.Score
 	}
 	return found, nil
+}
+
+// definition is the server's format with this id, judged once for all of the
+// profiles that score it.
+func (a *ArrImport) definition(id int) (arrDefinition, bool) {
+	if d, ok := a.judged[id]; ok {
+		return d, true
+	}
+	f, ok := a.formats[id]
+	if !ok {
+		return arrDefinition{}, false
+	}
+	def, why := a.quality.definition(f)
+	if why == "" {
+		if _, err := NewFormatScorer([]core.CustomFormat{def}); err != nil {
+			why = unsupportedReason(def, err)
+		}
+	}
+	a.judged[id] = arrDefinition{def, why}
+	return a.judged[id], true
 }
 
 // arrFormatFields are the fields of each condition Ether can match. Another
@@ -266,9 +338,10 @@ var arrFormatFields = map[string][]string{
 }
 
 // definition is f as Ether keeps a format, and why Ether cannot match it,
-// where it is not the scorer that says so. Such a condition cannot be left out
-// or matched by halves: without it, or negated, the format would match more
-// than it does there.
+// where the scorer would not say so. The rule: a condition whose value the
+// scorer cannot tell apart as that server does refuses the format, plain or
+// negated. Left out, or matched by halves, the format would match more than it
+// does there; a value that never matches becomes one that always does.
 //
 // Ids of two servers mean nothing to each other, so the id is made of what the
 // format is. The same format of two servers is one here, and a format that was
@@ -296,16 +369,24 @@ func (q ArrQuality) definition(f arrFormat) (core.CustomFormat, string) {
 		}
 		switch s.Implementation {
 		case "LanguageSpecification":
-			value, ok := q.languageValue(fields["value"])
+			value, ok := arrInt(fields["value"])
+			if ok {
+				value, ok = q.languageValue(value)
+			}
 			if ok {
 				fields["value"] = rawJSON(value)
 			} else {
 				refuse("Asks for a language Ether doesn't match")
 			}
+		case "SourceSpecification":
+			// Unknown (0): the scorer has there whatever it has no number for.
+			if value, ok := arrInt(fields["value"]); !ok || value == 0 {
+				refuse("Asks for a source Ether doesn't match")
+			}
 		case "QualityModifierSpecification":
-			// Of the modifiers a release's name only shows a screener (2)
-			// and a remux (5).
-			if value, ok := arrInt(fields["value"]); !ok || value != 2 && value != 5 {
+			// Only a remux (5) is told apart: a screener (2) counts R5 and
+			// workprints in, and the others are not seen at all.
+			if value, ok := arrInt(fields["value"]); !ok || value != 5 {
 				refuse("Asks for a quality modifier Ether doesn't match")
 			}
 		case "SizeSpecification":
@@ -343,16 +424,33 @@ var sonarrLanguages = map[int]string{
 	46: "Slovenian", 50: "Urdu", 51: "Romansh", 52: "Georgian", 53: "Irish",
 }
 
-// languageValue is a language condition's value in the numbers the scorer
-// reads, which are Radarr's for every format. Ether never calls a release's
-// language unknown (0), so that cannot be matched.
-func (q ArrQuality) languageValue(raw json.RawMessage) (int, bool) {
-	value, ok := arrInt(raw)
-	if !ok || value == 0 {
-		return 0, false
+// languageValue is a language in the numbers the scorer reads, which are
+// Radarr's for every format. Original (-2) is each title's own. Any (-1) is the
+// language of no release in either program, and Unknown (0) and a language the
+// parser does not know are those of none here, so they cannot be matched.
+func (q ArrQuality) languageValue(value int) (int, bool) {
+	if value == languageOriginal {
+		return value, true
 	}
 	if q.App == AppSonarr && value > 25 {
-		return dictionarryLanguageEnum(sonarrLanguages[value])
+		var ok bool
+		if value, ok = dictionarryLanguageEnum(sonarrLanguages[value]); !ok {
+			return 0, false
+		}
 	}
-	return value, knownLanguageValue(value)
+	return value, releaseparse.KnownLanguage(starrLanguages[value])
+}
+
+// languageName is the language a profile asks for, or "" where Ether has none.
+func (q ArrQuality) languageName(id int) string {
+	switch id {
+	case languageAny:
+		return core.ProfileLanguageAny
+	case languageOriginal:
+		return core.ProfileLanguageOriginal
+	}
+	if value, ok := q.languageValue(id); ok {
+		return starrLanguages[value]
+	}
+	return ""
 }

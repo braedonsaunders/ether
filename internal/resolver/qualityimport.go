@@ -33,9 +33,11 @@ type QualityImport struct {
 	FormatIDs map[string]string   `json:"formatIds"`
 	// formatScores holds the guide profile's own scores, keyed by format ID.
 	formatScores map[string]int
-	// refused says of a format, by ID, why Ether cannot match it, where the
-	// scorer would take it.
-	refused map[string]string
+	// judged says of a format, by ID, why Ether cannot match it, or "" where
+	// it can. The scorer judges those that are not in it.
+	judged map[string]string
+	// withoutFormats lets the profile in when none of its formats can be.
+	withoutFormats bool
 	// TrashID is the profile's TRaSH ID, which its default format groups
 	// are keyed by.
 	TrashID string `json:"trashId,omitempty"`
@@ -226,10 +228,7 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	upgrade := core.ProfileUpgrade{Allowed: native.UpgradeAllowed, UntilQuality: until, UntilScore: native.CutoffFormatScore, MinScoreGain: native.MinUpgradeFormatScore}
 	if cutoff != "" && until == "" {
-		// Without it the best quality would be the target. No quality of an
-		// order has this form, so none is ever taken for it.
-		upgrade.UntilQuality = "unknown:" + cutoff
-		imp.CutoffWarning = fmt.Sprintf("Upgrades stop at %s, which is none of the qualities this profile takes in Ether. Titles kept with this profile are not upgraded.", cutoff)
+		upgrade.UntilQuality, imp.CutoffWarning = unplacedCutoff(cutoff)
 		imp.Warnings = append(imp.Warnings, imp.CutoffWarning)
 	}
 	if upgrade != (core.ProfileUpgrade{}) {
@@ -253,6 +252,13 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	imp.Profile = p
 	return imp, nil
+}
+
+// unplacedCutoff is the target of a profile whose cutoff is none of its
+// qualities, and the warning. Without a target it would be the best quality. No
+// quality of an order has this form, so none is ever taken for it.
+func unplacedCutoff(cutoff string) (until, warning string) {
+	return "unknown:" + cutoff, fmt.Sprintf("Upgrades stop at %s, which is none of the qualities this profile takes in Ether. Titles kept with this profile are not upgraded.", cutoff)
 }
 
 // importedCutoff is the name of the quality or group a profile's cutoff names,
@@ -488,18 +494,17 @@ func PlanQualityImport(imp QualityImport, app string, found map[string]core.Cust
 			def.ID = id
 			def.App = app
 			f.Name = cmpOr(def.Name, name)
-			_, err := NewFormatScorer([]core.CustomFormat{def})
-			if why := imp.refused[id]; why != "" {
-				f.Status, f.Reason = FormatUnsupported, why
-			} else if err != nil {
-				if present {
-					// The owner's working definition stays; only the
-					// source's score is adopted below.
-				} else {
-					f.Status, f.Reason = FormatUnsupported, unsupportedReason(def, err)
+			why, judged := imp.judged[id]
+			if !judged {
+				if _, err := NewFormatScorer([]core.CustomFormat{def}); err != nil {
+					why = unsupportedReason(def, err)
 				}
-			} else {
-				valid = true
+			}
+			valid = why == ""
+			// The owner's working definition stays; only the source's score
+			// is adopted below.
+			if !valid && !present {
+				f.Status, f.Reason = FormatUnsupported, why
 			}
 		}
 		switch {
@@ -565,7 +570,7 @@ func PlanQualityImport(imp QualityImport, app string, found map[string]core.Cust
 			bestPossible += v
 		}
 	}
-	if len(imp.FormatIDs) > 0 && len(scores) == 0 {
+	if len(imp.FormatIDs) > 0 && len(scores) == 0 && !imp.withoutFormats {
 		plan.Unusable = "None of this profile's custom formats can be imported."
 	}
 	if core.QualityOrderError(plan.Profile.QualityOrder) != "" {

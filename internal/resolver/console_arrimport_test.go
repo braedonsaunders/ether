@@ -21,6 +21,7 @@ func TestConsoleImportsArrProfiles(t *testing.T) {
 			arrProfileJSON(3, "Nothing", `"cutoff":1`, []string{arrLeaf(1, "SDTV", true)}, ""),
 		},
 		Formats: []json.RawMessage{arrFormatJSON(5, "Codec", arrSpec("ReleaseTitleSpecification", false, "value", "x265"))}}
+	var reads []bool // whether each asked for the formats
 	f.srv.Config.Handler = f.svc.ConsoleHandler(ConsoleDeps{
 		SaveConfig: func(mutate func(*config.Config) error) error {
 			next := f.cfg
@@ -34,7 +35,8 @@ func TestConsoleImportsArrProfiles(t *testing.T) {
 			return nil
 		},
 		ArrConnections: func() []ArrConnection { return []ArrConnection{{ID: "s", App: AppSonarr, Name: "Home"}} },
-		ReadArrQuality: func(_ context.Context, id string) (ArrQuality, error) {
+		ReadArrQuality: func(_ context.Context, id string, formats bool) (ArrQuality, error) {
+			reads = append(reads, formats)
 			switch id {
 			case "s":
 				return quality, nil
@@ -51,6 +53,9 @@ func TestConsoleImportsArrProfiles(t *testing.T) {
 	var list struct{ Items []TrashProfile }
 	if code := f.do(t, "GET", "/arr/s/profiles", "", &list); code != 200 || len(list.Items) != 3 || list.Items[0].Formats != 1 || list.Items[1].Formats != 0 {
 		t.Fatalf("profiles %d %+v", code, list)
+	}
+	if !slices.Equal(reads, []bool{false}) {
+		t.Errorf("listing read the formats: %v", reads)
 	}
 	var preview struct{ Items []arrImportPreview }
 	if code := f.do(t, "POST", "/arr/s/preview", `{"profiles":["1","2","3","9"]}`, &preview); code != 200 || len(preview.Items) != 4 {
@@ -74,6 +79,8 @@ func TestConsoleImportsArrProfiles(t *testing.T) {
 		"one refused":     {"/arr/s/import", `{"profiles":[{"id":"1"},{"id":"3"}]}`, 400},
 		"one name twice":  {"/arr/s/import", `{"profiles":[{"id":"1","name":"A"},{"id":"2","name":"A"}]}`, 409},
 		"a name in use":   {"/arr/s/import", `{"profiles":[{"id":"1","name":"A"},{"id":"2","name":"1080p"}]}`, 409},
+		"one twice":       {"/arr/s/import", `{"profiles":[{"id":"1","name":"A"},{"id":"1","name":"B"}]}`, 400},
+		"previewed twice": {"/arr/s/preview", `{"profiles":["1","1"]}`, 400},
 		"no connection":   {"/arr/x/import", `{"profiles":[{"id":"1"}]}`, 404},
 		"not answering":   {"/arr/down/preview", `{"profiles":["1"]}`, 502},
 		"list, none such": {"/arr/x/profiles", "", 404},
@@ -93,5 +100,14 @@ func TestConsoleImportsArrProfiles(t *testing.T) {
 	if code := f.do(t, "POST", "/arr/s/import", `{"profiles":[{"id":"1","name":"TV"},{"id":"2"}]}`, &applied); code != 200 ||
 		!slices.Equal(applied.Names, []string{"TV", "Shows"}) || applied.FormatsAdded != 1 || len(f.cfg.Quality.Profiles) != before+2 {
 		t.Fatalf("import %d %+v", code, applied)
+	}
+	// Without names it gives those of the preview.
+	if code := f.do(t, "POST", "/arr/s/preview", `{"profiles":["1","2"]}`, &preview); code != 200 {
+		t.Fatalf("preview %d", code)
+	}
+	want := []string{preview.Items[0].Plan.Profile.Name, preview.Items[1].Plan.Profile.Name}
+	if code := f.do(t, "POST", "/arr/s/import", `{"profiles":[{"id":"1"},{"id":"2"}]}`, &applied); code != 200 ||
+		!slices.Equal(applied.Names, want) || want[0] == want[1] {
+		t.Fatalf("import %d %v, previewed %v", code, applied.Names, want)
 	}
 }

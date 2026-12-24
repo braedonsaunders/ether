@@ -1154,8 +1154,9 @@ and Radarr's profile language. It changes nothing in Sonarr or Radarr.
 A custom format is only taken over if Ether can match every condition in it.
 Otherwise it is listed with the reason and left out, because it would match
 other releases than it does there. That applies to indexer flags, Sonarr's
-release type, Radarr's release year, and Radarr's quality modifiers other than
-remux and screener. A profile with no quality Ether can play can't be added.
+release type, Radarr's release year, Radarr's quality modifiers other than
+remux, and languages Ether doesn't recognise. The profile is added without
+those formats. Only a profile with no quality Ether can play can't be added.
 
 These profiles aren't kept in sync. If you import one again, you get a second
 profile under another name, and the first stays as you left it. Only the server

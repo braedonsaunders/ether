@@ -44,10 +44,10 @@ type ConsoleDeps struct {
 	// imports; nil uses GitHub with default options.
 	Dictionarry *Dictionarry
 	// ArrConnections lists the Radarr and Sonarr connections profiles can be
-	// imported from, and ReadArrQuality reads those of one; core.ErrNotFound
-	// means it is gone. Its errors are shown to the owner. nil offers none.
+	// imported from, and ReadArrQuality reads those of one, with its custom
+	// formats if asked; core.ErrNotFound means the connection is gone. Its errors are shown to the owner. nil offers none.
 	ArrConnections func() []ArrConnection
-	ReadArrQuality func(ctx context.Context, connection string) (ArrQuality, error)
+	ReadArrQuality func(ctx context.Context, connection string, formats bool) (ArrQuality, error)
 	// SaveConfig saves an import through the owner's validated config
 	// path: it applies mutate to the current settings (again if they changed
 	// meanwhile), validates and saves them. nil disables imports.

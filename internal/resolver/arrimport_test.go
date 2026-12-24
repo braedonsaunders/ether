@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +12,16 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
+
+func planArr(q ArrQuality, id string, cfg config.Config) (QualityImportPlan, error) {
+	arr, err := q.Decode()
+	if err != nil {
+		return QualityImportPlan{}, err
+	}
+	return arr.Plan(context.Background(), id, cfg)
+}
 
 // arrSpec is one condition as the API sends it: every field an object of its
 // own, with more in it than the name and the value.
@@ -79,13 +89,34 @@ func TestArrProfileQualities(t *testing.T) {
 			[]core.QualityItem{{Name: "Remux-2160p", Qualities: []string{"remux-2160"}}, {Name: "Remux-1080p", Qualities: []string{"remux-1080"}},
 				{Name: "Mine", Qualities: []string{"webdl-1080", "webrip-1080"}}, {Name: "Mine", Qualities: []string{"webdl-720", "webrip-720"}}, {Name: "DVD", Qualities: []string{"dvd-480"}}},
 			"webdl-720", core.ProfileLanguageOriginal, "Left out BR-DISK, DVD-R, CAM", []string{"BR-DISK", "DVD-R", "CAM"}},
+		{"radarr group named as a quality", AppRadarr, `"cutoff":30`,
+			[]string{arrGroup(1001, "Remux-1080p", true, arrLeaf(5, "WEBDL-720p", true)), arrLeaf(30, "Remux-1080p", true), arrGroup(1002, "Remux-1080p", true, arrLeaf(3, "WEBDL-1080p", true))},
+			nil, "remux-1080", "", "", nil},
+		{"radarr disabled group of the name", AppRadarr, `"cutoff":1001`,
+			[]string{arrGroup(1001, "WEB", false, arrLeaf(5, "WEBDL-720p", true)), arrGroup(1002, "WEB", true, arrLeaf(3, "WEBDL-1080p", true))},
+			nil, "unknown:WEB", "", "Upgrades stop at WEB", nil},
+		{"radarr unplayable group of the name", AppRadarr, `"cutoff":1001`,
+			[]string{arrGroup(1001, "WEB", true, arrLeaf(1, "SDTV", true)), arrGroup(1002, "WEB", true, arrLeaf(3, "WEBDL-1080p", true))},
+			nil, "unknown:WEB", "", "Upgrades stop at WEB", nil},
+		{"sonarr quality in a disabled group", AppSonarr, `"cutoff":5`,
+			[]string{arrGroup(1001, "WEB", false, arrLeaf(5, "WEBDL-720p", true)), arrLeaf(3, "WEBDL-1080p", true)},
+			nil, "unknown:WEBDL-720p", "", "Upgrades stop at WEBDL-720p", nil},
+		{"sonarr group without a name", AppSonarr, `"cutoff":1002`,
+			[]string{arrGroup(1002, "", true, arrLeaf(5, "WEBDL-720p", true)), arrLeaf(3, "WEBDL-1080p", true)},
+			nil, "webdl-720", "", "", nil},
+		{"sonarr disabled group without a name", AppSonarr, `"cutoff":1002`,
+			[]string{arrGroup(1002, "", false, arrLeaf(5, "WEBDL-720p", true)), arrLeaf(3, "WEBDL-1080p", true)},
+			nil, "unknown:1002", "", "Upgrades stop at 1002", nil},
+		{"radarr brazilian", AppRadarr, `"cutoff":31,"language":{"id":30,"name":"Portuguese (Brazil)"}`, radarr, nil, "remux-2160", "portuguese-brazil", "", nil},
+		{"radarr latino", AppRadarr, `"cutoff":31,"language":{"id":37,"name":"Spanish (Latino)"}`, radarr, nil, "remux-2160", "spanish-latino", "", nil},
+		{"radarr flemish", AppRadarr, `"cutoff":31,"language":{"id":19,"name":"Flemish"}`, radarr, nil, "remux-2160", "", "The Flemish language requirement is left out", nil},
 		{"radarr any language", AppRadarr, `"cutoff":31,"language":{"id":-1,"name":"Any"}`, radarr, nil, "remux-2160", core.ProfileLanguageAny, "", nil},
 		{"radarr one language", AppRadarr, `"cutoff":31,"language":{"id":4,"name":"German"}`, radarr, nil, "remux-2160", "german", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			settings := tc.settings + `,"upgradeAllowed":false,"minFormatScore":10,"cutoffFormatScore":500,"minUpgradeFormatScore":3`
 			q := ArrQuality{App: tc.app, Profiles: []json.RawMessage{arrProfileJSON(4, "Mine", settings, tc.items, "")}}
-			plan, err := q.Plan("4", config.Config{})
+			plan, err := planArr(q, "4", config.Config{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -118,19 +149,22 @@ func TestArrProfileRefusals(t *testing.T) {
 		arrProfileJSON(3, "Gone", `"cutoff":3`, hd, arrScore(9, "Deleted", 5)),
 	}}
 	for id, want := range map[string]string{"1": "can be streamed (BR-DISK)", "2": "no playable qualities enabled"} {
-		if _, err := q.Plan(id, config.Config{}); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := planArr(q, id, config.Config{}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("profile %s: %v, want %q", id, err, want)
 		}
 	}
-	if _, err := q.Plan("8", config.Config{}); !errors.Is(err, ErrArrProfileNotFound) {
+	if _, err := planArr(q, "8", config.Config{}); !errors.Is(err, ErrArrProfileNotFound) {
 		t.Errorf("absent profile: %v", err)
 	}
-	plan, err := q.Plan("3", config.Config{})
+	plan, err := planArr(q, "3", config.Config{})
 	if err != nil || len(plan.Formats) != 1 {
 		t.Fatalf("plan %+v, %v", plan, err)
 	}
-	if f := plan.Formats[0]; f.Name != "Deleted" || f.Status != FormatMissing || f.Reason != "Not found in Radarr" || plan.Unusable == "" {
+	if f := plan.Formats[0]; f.Name != "Deleted" || f.Status != FormatMissing || f.Reason != "Not found in Radarr" || plan.Unusable != "" || !strings.Contains(strings.Join(plan.Warnings, " "), "1 custom format can't be imported") {
 		t.Errorf("format %+v, unusable %q", f, plan.Unusable)
+	}
+	if err := plan.Apply(&config.Config{}, ""); err != nil {
+		t.Errorf("a profile without its formats is not added: %v", err)
 	}
 	q.Profiles = []json.RawMessage{[]byte(`{"id":"x"}`)}
 	if _, err := q.List(); err == nil || !strings.Contains(err.Error(), "Radarr returned an invalid response") {
@@ -159,8 +193,12 @@ func TestArrFormatConditions(t *testing.T) {
 		{"language without exception", both, specOf("LanguageSpecification", "value", -2), ""},
 		{"size", both, specOf("SizeSpecification", "min", 1.5, "max", 20), ""},
 		{"remux", radarr, specOf("QualityModifierSpecification", "value", 5), ""},
-		{"screener", radarr, specOf("QualityModifierSpecification", "value", 2), ""},
 
+		{"screener", radarr, specOf("QualityModifierSpecification", "value", 2), "Asks for a quality modifier"},
+		{"unknown source", both, specOf("SourceSpecification", "value", 0), "Asks for a source"},
+		{"flemish", both, specOf("LanguageSpecification", "value", 19), "Asks for a language"},
+		{"not flemish", both, specOf("LanguageSpecification", "value", 19, "exceptLanguage", true), "Asks for a language"},
+		{"any language", both, specOf("LanguageSpecification", "value", -1), "Asks for a language"},
 		{"no modifier", radarr, specOf("QualityModifierSpecification", "value", 0), "Asks for a quality modifier"},
 		{"regional", radarr, specOf("QualityModifierSpecification", "value", 1), "Asks for a quality modifier"},
 		{"raw", radarr, specOf("QualityModifierSpecification", "value", 3), "Asks for a quality modifier"},
@@ -191,7 +229,7 @@ func TestArrFormatConditions(t *testing.T) {
 							arrFormatJSON(5, "Tried", arrSpec("ReleaseTitleSpecification", false, "value", "a"), tc.spec(negate)),
 							arrFormatJSON(6, "Other", arrSpec("ReleaseTitleSpecification", false, "value", "b")),
 						}}
-					plan, err := q.Plan("1", config.Config{})
+					plan, err := planArr(q, "1", config.Config{})
 					if err != nil || len(plan.Formats) != 2 || plan.Formats[0].Name != "Tried" {
 						t.Fatalf("plan %+v, %v", plan, err)
 					}
@@ -230,7 +268,7 @@ func TestArrFormatLanguages(t *testing.T) {
 		{AppSonarr, 35, "romanian"}, {AppSonarr, 36, "latvian"}, {AppSonarr, 37, "persian"}, {AppSonarr, 38, "catalan"},
 		{AppSonarr, 39, "croatian"}, {AppSonarr, 40, "serbian"}, {AppSonarr, 41, "bosnian"}, {AppSonarr, 42, "estonian"},
 		{AppSonarr, 43, "tamil"}, {AppSonarr, 44, "indonesian"}, {AppSonarr, 45, "macedonian"}, {AppSonarr, 46, "slovenian"},
-		{AppRadarr, 57, "georgian"}, {AppSonarr, 52, "georgian"},
+		{AppRadarr, 57, "georgian"}, {AppSonarr, 50, "urdu"}, {AppSonarr, 51, "romansh"}, {AppSonarr, 52, "georgian"}, {AppSonarr, 53, "irish"},
 		{AppSonarr, 47, ""}, {AppSonarr, 60, ""},
 	} {
 		var f arrFormat
@@ -263,6 +301,150 @@ func TestArrFormatLanguages(t *testing.T) {
 	}
 }
 
+// What a taken format matches is what it matches there.
+func TestArrFormatMatches(t *testing.T) {
+	const (
+		web       = "Example.2020.1080p.WEB-DL.DDP5.1.H.264-GRP"
+		webrip    = "Example.2020.1080p.WEBRip.x264-GRP"
+		bluray    = "Example.2020.1080p.BluRay.x264-GRP"
+		remux     = "Example.2020.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-GRP"
+		uhd       = "Example.2020.2160p.WEB-DL.DDP5.1.H.265-GRP"
+		dvd       = "Example.2020.DVDRip.x264-GRP"
+		workprint = "Example.2020.WORKPRINT.x264-GRP"
+		german    = "Example.2020.GERMAN.1080p.WEB-DL.H.264-GRP"
+	)
+	one := func(implementation string, fields ...any) func(bool) []string {
+		return func(negate bool) []string { return []string{arrSpec(implementation, negate, fields...)} }
+	}
+	for _, tc := range []struct {
+		name, app string
+		specs     func(negate bool) []string
+		yes, no   []string // what it matches; the other way round when negated
+	}{
+		{"web", AppRadarr, one("SourceSpecification", "value", 7), []string{web, uhd}, []string{webrip, bluray, remux, dvd, workprint}},
+		{"web", AppSonarr, one("SourceSpecification", "value", 3), []string{web, uhd}, []string{webrip, bluray, remux, dvd}},
+		{"blu-ray", AppRadarr, one("SourceSpecification", "value", 9), []string{bluray, remux}, []string{web, dvd}},
+		{"blu-ray", AppSonarr, one("SourceSpecification", "value", 6), []string{bluray}, []string{remux, web, dvd}},
+		{"remux", AppSonarr, one("SourceSpecification", "value", 7), []string{remux}, []string{bluray, web, dvd}},
+		{"workprint", AppRadarr, one("SourceSpecification", "value", 4), []string{workprint}, []string{dvd, web}},
+		{"remux", AppRadarr, one("QualityModifierSpecification", "value", 5), []string{remux}, []string{bluray, web, dvd, workprint}},
+		{"1080p", AppRadarr, one("ResolutionSpecification", "value", 1080), []string{web, remux}, []string{uhd}},
+		{"2160p", AppSonarr, one("ResolutionSpecification", "value", 2160), []string{uhd}, []string{web, remux}},
+		{"german", AppRadarr, one("LanguageSpecification", "value", 4, "exceptLanguage", false), []string{german}, []string{web}},
+		{"german", AppSonarr, one("LanguageSpecification", "value", 4), []string{german}, []string{web}},
+		{"not german", AppSonarr, one("LanguageSpecification", "value", 4, "exceptLanguage", true), []string{web}, []string{german}},
+		{"original", AppRadarr, one("LanguageSpecification", "value", -2), []string{web}, []string{german}},
+	} {
+		for _, negate := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%s/negate=%t", tc.app, tc.name, negate), func(t *testing.T) {
+				match := arrMatcher(t, tc.app, tc.specs(negate)...)
+				for _, name := range tc.yes {
+					if match(name, 0) == negate {
+						t.Errorf("%s: match %t", name, negate)
+					}
+				}
+				for _, name := range tc.no {
+					if match(name, 0) != negate {
+						t.Errorf("%s: match %t", name, !negate)
+					}
+				}
+			})
+		}
+	}
+	for _, app := range []string{AppRadarr, AppSonarr} {
+		for _, negate := range []bool{false, true} {
+			match := arrMatcher(t, app, arrSpec("SizeSpecification", negate, "min", 1.5, "max", 20))
+			for gib, in := range map[int64]bool{1: false, 2: true, 20: true, 21: false} {
+				if match(web, gib<<30) != (in != negate) {
+					t.Errorf("%s: %d GiB with negate=%t is wrong", app, gib, negate)
+				}
+			}
+		}
+		// Of two conditions of one type that are not required, one is enough;
+		// a condition of another type has to match as well.
+		optional := func(spec string) string { return strings.Replace(spec, `"required":true`, `"required":false`, 1) }
+		match := arrMatcher(t, app, optional(arrSpec("ReleaseGroupSpecification", false, "value", "^GRP$")), optional(arrSpec("ReleaseGroupSpecification", false, "value", "^TEAM$")),
+			arrSpec("ResolutionSpecification", false, "value", 1080))
+		for name, want := range map[string]bool{web: true, strings.Replace(web, "GRP", "TEAM", 1): true, strings.Replace(web, "GRP", "ELSE", 1): false, uhd: false} {
+			if match(name, 0) != want {
+				t.Errorf("%s: %s: match %t, want %t", app, name, !want, want)
+			}
+		}
+	}
+}
+
+// arrMatcher imports a format with these conditions and scores names with it.
+func arrMatcher(t *testing.T, app string, specs ...string) func(name string, size int64) bool {
+	t.Helper()
+	plan, err := planArr(ArrQuality{App: app,
+		Profiles: []json.RawMessage{arrProfileJSON(1, "P", `"cutoff":3`, []string{arrLeaf(3, "WEBDL-1080p", true)}, arrScore(5, "F", 1))},
+		Formats:  []json.RawMessage{arrFormatJSON(5, "F", specs...)},
+	}, "1", config.Config{})
+	if err != nil || len(plan.Definitions) != 1 {
+		t.Fatalf("plan %+v, %v", plan.Formats, err)
+	}
+	scorer, err := NewFormatScorer(plan.Definitions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	title := &core.Title{Title: "Example", Language: "en"}
+	return func(name string, size int64) bool {
+		t.Helper()
+		total, _, err := scorer.ScoreForProfile(core.Release{Name: name, Size: size, Info: releaseparse.Parse(name)}, map[string]int{plan.Definitions[0].ID: 1}, title)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return total == 1
+	}
+}
+
+// A server cannot make an import work without end.
+func TestArrImportBounds(t *testing.T) {
+	items := []string{arrLeaf(3, "WEBDL-1080p", true)}
+	q := ArrQuality{App: AppSonarr, Formats: make([]json.RawMessage, maxArrFormats+1)}
+	if _, err := q.Decode(); err == nil || !strings.Contains(err.Error(), "Sonarr has more than 1000 custom formats") {
+		t.Errorf("too many formats: %v", err)
+	}
+	scores := make([]string, maxArrFormats+1)
+	for i := range scores {
+		scores[i] = arrScore(i+1, "F", 1)
+	}
+	q = ArrQuality{App: AppSonarr, Profiles: []json.RawMessage{arrProfileJSON(1, "P", `"cutoff":3`, items, strings.Join(scores, ","))}}
+	if _, err := planArr(q, "1", config.Config{}); err == nil || !strings.Contains(err.Error(), "too many custom formats") {
+		t.Errorf("too many scores: %v", err)
+	}
+	q.Profiles = []json.RawMessage{arrProfileJSON(1, "P", `"cutoff":3`, items, arrScore(1, "F", 1))}
+	arr, err := q.Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := arr.Plan(ctx, "1", config.Config{}); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+}
+
+// A format that was saved is used as it is, also when it would be refused now.
+func TestArrFormatSavedBeforeItsRefusal(t *testing.T) {
+	q := ArrQuality{App: AppRadarr,
+		Profiles: []json.RawMessage{arrProfileJSON(1, "P", `"cutoff":3`, []string{arrLeaf(3, "WEBDL-1080p", true)}, arrScore(5, "Screener", -50))},
+		Formats:  []json.RawMessage{arrFormatJSON(5, "Screener", arrSpec("QualityModifierSpecification", false, "value", 2))}}
+	first, err := planArr(q, "1", config.Config{})
+	if err != nil || first.Formats[0].Reason == "" {
+		t.Fatalf("plan %+v, %v", first.Formats, err)
+	}
+	cfg := config.Config{}
+	cfg.Resolver.CustomFormats = []core.CustomFormat{{ID: first.Formats[0].ID, Name: "Screener", App: AppRadarr}}
+	again, err := planArr(q, "1", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := again.Formats[0]; f.Status != FormatPresent || f.Reason != "" || f.Score != -50 {
+		t.Errorf("format %+v", f)
+	}
+}
+
 // Ids of formats are those of one server. The same id elsewhere is another
 // format, and one that was changed there is not the one imported before.
 func TestArrFormatIdentity(t *testing.T) {
@@ -279,7 +461,7 @@ func TestArrFormatIdentity(t *testing.T) {
 	kept := len(cfg.Quality.Profiles)
 	apply := func(q ArrQuality) QualityImportPlan {
 		t.Helper()
-		plan, err := q.Plan("1", cfg)
+		plan, err := planArr(q, "1", cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
