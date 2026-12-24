@@ -3,6 +3,7 @@ package admin
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -91,5 +92,31 @@ func TestValidateConfigAfterUpgradingDanglingQualityRules(t *testing.T) {
 				t.Fatalf("saving edited profile failed validation: %v", errs)
 			}
 		})
+	}
+}
+
+// A target that is none of the profile's qualities can be saved: the quality
+// order may be what has to change.
+func TestValidateUpgradeSettings(t *testing.T) {
+	for _, tc := range []struct {
+		upgrade core.ProfileUpgrade
+		bad     string
+	}{
+		{core.ProfileUpgrade{Allowed: new(false), UntilQuality: "Raw-HD", UntilScore: new(-5), MinScoreGain: new(0)}, ""},
+		{core.ProfileUpgrade{UntilQuality: strings.Repeat("x", 201)}, "untilQuality"},
+		{core.ProfileUpgrade{UntilScore: new(2_000_000_000)}, "untilScore"},
+		{core.ProfileUpgrade{MinScoreGain: new(-1)}, "minScoreGain"},
+	} {
+		cfg := config.Defaults(t.TempDir())
+		cfg.Quality.Profiles[0].Upgrade = &tc.upgrade
+		var got []string
+		for _, e := range ValidateConfig(cfg) {
+			if strings.HasPrefix(e.Field, "quality.") {
+				got = append(got, e.Field)
+			}
+		}
+		if tc.bad == "" && len(got) != 0 || tc.bad != "" && (len(got) != 1 || !strings.HasSuffix(got[0], "].upgrade."+tc.bad)) {
+			t.Errorf("%q: %v", tc.bad, got)
+		}
 	}
 }

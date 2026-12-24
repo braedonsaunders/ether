@@ -34,6 +34,7 @@ type buildResult struct {
 	total      int              // matches (may exceed len(keys) when capped)
 	warnings   []string
 	incomplete bool
+	keepWhy    string // why an incomplete build does not replace a stored one
 	// A partial add-on list keeps the previous build on refresh.
 	partialList string
 	// A failed rule lookup leaves membership unknown, even on a first build.
@@ -48,6 +49,7 @@ type buildResult struct {
 	builtAt  time.Time
 	hash     string
 	resolved core.CollectionSpec // spec with labels resolved to ids
+	matched  int                 // see sourceResult.matched
 	// For a build deltas can keep (delta.go): the change journal position
 	// it read the catalogue at, and each member's sort key.
 	changeEpoch int64
@@ -63,6 +65,9 @@ func (b *buildResult) itemCount() int {
 	}
 	return n
 }
+
+// progress grows from one build to the next while a list is still being matched.
+func (b *buildResult) progress() int { return b.matched + len(b.keys) }
 
 type evalOptions struct {
 	seed string // stable id for random sort
@@ -165,6 +170,8 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	}
 	for i, r := range results {
 		res.incomplete = res.incomplete || r.incomplete || r.err != nil
+		res.keepWhy = firstNonEmpty(res.keepWhy, r.keepWhy)
+		res.matched += r.matched
 		if res.partialList == "" {
 			res.partialList = r.partialList
 		}

@@ -2,7 +2,9 @@ package stream
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
 	"maps"
@@ -60,6 +62,17 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 	if rel := e.cachedRelease(id, releaseID, feedbackID); rel != nil {
 		return e.openRelease(ctx, releaseID, feedbackID, rel)
 	}
+	rel, err := e.recordRelease(rec, &doc, id, feedbackID, target)
+	if err != nil {
+		return nil, err
+	}
+	rel = e.retainRelease(rel, releaseID, feedbackID)
+	return e.openRelease(ctx, releaseID, feedbackID, rel)
+}
+
+// recordRelease is the release state id of a record whose posting is doc, with
+// the record's own files, narrowed to target when that is given.
+func (e *Engine) recordRelease(rec *vault.Record, doc *nzb.NZB, id, feedbackID string, target []byte) (*release, error) {
 	doc.Files = make([]*nzb.File, len(rec.NZB.Files))
 	for i, f := range rec.NZB.Files {
 		if f == nil {
@@ -71,7 +84,7 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 	// Older vault records may have been parsed before every layout had a
 	// representative. Rebuild their fallbacks while holding private File values.
 	nzb.MergeReposts(doc.Files, nzb.RepostRepresentatives(doc.Files))
-	rel := newRelease(e, id, &doc)
+	rel := newRelease(e, id, doc)
 	rel.saved = rec.Layout
 	rel.feedbackID = feedbackID
 	for _, pf := range rel.files {
@@ -83,7 +96,7 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 			return nil, err
 		}
 		rel.doc.Meta = maps.Clone(rel.doc.Meta)
-		for _, typ := range []string{nzb.MetaRuntimeExcluded, nzb.MetaNonVideo} {
+		for _, typ := range []string{nzb.MetaRuntimeExcluded, nzb.MetaNonVideo, nzb.MetaMember} {
 			if value := view.doc.MetaValue(typ); value != "" {
 				if rel.doc.Meta == nil {
 					rel.doc.Meta = make(map[string][]string)
@@ -91,14 +104,84 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 				rel.doc.Meta[typ] = []string{value}
 			}
 		}
+		if _, named := rel.doc.MemberHint(); named {
+			// The choice is made. The hints for one say what the title is called now,
+			// which the file need not be.
+			delete(rel.doc.Meta, nzb.MetaEpisode)
+			delete(rel.doc.Meta, nzb.MetaMovie)
+		}
 		err = rel.useTargetSlots(view)
 		e.release(view)
 		if err != nil {
 			return nil, err
 		}
 	}
-	rel = e.retainRelease(rel, releaseID, feedbackID)
-	return e.openRelease(ctx, releaseID, feedbackID, rel)
+	return rel, nil
+}
+
+// LearnLayout reads from the providers what playback learns when it opens the
+// record, and returns it without a player: the layout, its first member being
+// the file that would play. target is that of OpenRecordAlias. It is
+// background work: nothing is repaired, cached or reported, and it has a
+// release state of its own. No playback waits for an article it asked for,
+// and once playing reports true it asks for none and ends with
+// core.ErrPlaybackFirst. A posting that
+// playback serves in another way than from a member as it is (encrypted, a
+// disc, an archive in an archive) is ErrNoSavedLayout. The engine's Close
+// waits for it.
+func (e *Engine) LearnLayout(ctx context.Context, rec *vault.Record, target []byte, playing func() bool) (*vault.Layout, error) {
+	ctx, leave, err := e.enter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	if rec == nil || rec.NZB == nil {
+		return nil, ErrNoPlayableFile
+	}
+	if rec.NZB.HasExecutablePayload() {
+		return nil, core.ErrNotMediaFile
+	}
+	if !core.IsBackgroundCheck(ctx) {
+		ctx = core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
+	}
+	ctx = context.WithValue(context.WithValue(ctx, healthWorkKey{}, true), probeOpenKey{}, true)
+	doc := *rec.NZB
+	id := "layout/" + rand.Text()
+	rel, err := e.recordRelease(rec, &doc, id, id, target)
+	if err != nil {
+		return nil, err
+	}
+	rel.saved, rel.yield = nil, playing // read it anew
+	rel.refs = 1
+	defer func() {
+		e.mu.Lock()
+		rel.refs, rel.trimmed = 0, true
+		e.mu.Unlock()
+		e.hot.dropRelease(id)
+	}()
+	p, err := rel.ensurePlan(core.WithStreamKey(ctx, rel), core.PriorityPrefetch, "")
+	if err != nil {
+		return nil, err
+	}
+	return p.vaultLayout(ctx, "")
+}
+
+// enter lets work outside playback run until leave: it is refused once the
+// engine is closed, and ends with it.
+func (e *Engine) enter(ctx context.Context) (_ context.Context, leave func(), _ error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, nil, ErrClosed
+	}
+	e.wg.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(e.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		e.wg.Done()
+	}, nil
 }
 
 // Keep full-record file indexes for the vault layout, but use the resolver's
@@ -149,6 +232,7 @@ func (r *release) useTargetSlots(view *release) error {
 	if episode || hint.ExplicitFile {
 		r.targetFiles = selected
 	}
+	r.targetMember()
 	base = max(base, initialSegmentBase(r.doc))
 	for _, pf := range r.files {
 		if !selected[pf] {
@@ -159,9 +243,11 @@ func (r *release) useTargetSlots(view *release) error {
 	return nil
 }
 
-func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
+// vaultLayout is the layout to save of p and its siblings; ErrNoSavedLayout
+// when p is not a member as it is.
+func (p *plan) vaultLayout(ctx context.Context, cacheID string) (*vault.Layout, error) {
 	if p.disc != nil || p.shiftedOffsets || p.encrypted != nil || p.rawNonVideo || p.kind == kindArchiveRaw || len(p.clips)+len(p.spans)+len(p.sub) > 0 {
-		return nil
+		return nil, ErrNoSavedLayout
 	}
 	l := &vault.Layout{Container: string(p.kind), FirstArticles: map[int][]byte{}}
 	if p.kind == kindPlain {
@@ -189,7 +275,7 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		flags := append([]bool(nil), q.verified...)
 		q.mu.Unlock()
 		if snapshot == nil {
-			return nil
+			return nil, ErrNoSavedLayout
 		}
 		for i, pf := range q.vols {
 			if seen[pf.idx] {
@@ -207,16 +293,13 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 			l.Volumes = append(l.Volumes, v)
 		}
 
-		name := q.name
-		if q.member != "" {
-			name = q.member
-		}
+		name := q.memberName()
 		m := vault.Member{Name: name, Size: q.size, Stored: true}
 		var prefix [256]byte
 		want := int(min(q.size, int64(len(prefix))))
 		n, err := readPlan(ctx, b.e, b.rel, q, prefix[:want], 0, b.prio, b.fo)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		if n == want {
 			m.PrefixHash = fmt.Sprintf("%x", sha256.Sum256(prefix[:n]))
@@ -230,8 +313,23 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		}
 		l.Members = append(l.Members, m)
 	}
-	return l
+	return l, nil
 }
+
+// targetMember restricts r to the files of its member hint.
+func (r *release) targetMember() {
+	h, ok := r.doc.MemberHint()
+	if !ok || len(r.files) != len(r.doc.Files) {
+		return
+	}
+	r.targetFiles = make(map[*postedFile]bool, len(h.Files))
+	for _, i := range h.Files {
+		r.targetFiles[r.files[i]] = true
+	}
+}
+
+// memberName is the name of p in a layout.
+func (p *plan) memberName() string { return cmp.Or(p.member, p.name) }
 
 // restore checks the selected member against real bytes before installing cached
 // heads. A truncated header can confirm a prefix but cannot fill an article slot.
@@ -248,6 +346,13 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 	}
 	if _, ok := b.rel.doc.MovieHint(); ok {
 		m = nil
+	}
+	if want, ok := b.rel.doc.MemberHint(); ok {
+		i := slices.IndexFunc(l.Members, func(v vault.Member) bool { return v.Name == want.Name })
+		if i < 0 {
+			return nil, nil
+		}
+		m = &l.Members[i]
 	}
 	if m == nil {
 		var candidates []archive.Member

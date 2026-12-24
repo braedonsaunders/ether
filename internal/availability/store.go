@@ -492,25 +492,9 @@ func (s *Service) prune(ctx context.Context) error {
 		}
 	}
 	cutoff := s.retentionCutoff().Unix()
-	var hasExpiredFeedItems bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_feed_items WHERE seen_at<?)`, cutoff).Scan(&hasExpiredFeedItems); err != nil {
+	retainedChanged, err := s.pruneFeedRows(ctx, cutoff)
+	if err != nil {
 		return err
-	}
-	retainedChanged := hasExpiredFeedItems
-	if hasExpiredFeedItems {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM availability_feed_items WHERE seen_at<?`, cutoff); err != nil {
-			return err
-		}
-	}
-	var hasOverflowFeedItems bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_feed_items LIMIT 1 OFFSET 30000)`).Scan(&hasOverflowFeedItems); err != nil {
-		return err
-	}
-	retainedChanged = retainedChanged || hasOverflowFeedItems
-	if hasOverflowFeedItems {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM availability_feed_items WHERE (id,source_id) IN (SELECT id,source_id FROM availability_feed_items ORDER BY seen_at DESC LIMIT 2147483647 OFFSET 30000)`); err != nil {
-			return err
-		}
 	}
 
 	var hasExpiredReleases bool
@@ -547,7 +531,7 @@ func (s *Service) prune(ctx context.Context) error {
 	if !hasExpiredBudget {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM availability_budget WHERE day<?`, budgetCutoff)
+	_, err = s.db.ExecContext(ctx, `DELETE FROM availability_budget WHERE day<?`, budgetCutoff)
 	return err
 }
 

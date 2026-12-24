@@ -130,7 +130,11 @@ type Options struct {
 	Trakt      Source
 	MDBList    Source
 	Tokens     func(context.Context, int64) (string, error)
-	Users      func(context.Context) ([]core.User, error)
+	// PlexAccount is the Plex account whose own watchlist Tokens reads for the
+	// viewer, by what is stored; connected is false where there is none, or none that
+	// Ether can read.
+	PlexAccount func(context.Context, int64) (account string, connected bool, err error)
+	Users       func(context.Context) ([]core.User, error)
 	// Allowed applies the viewer's title policy on the caller's context.
 	// PreparePolicy reads what Allowed checks of a batch of titles at once,
 	// so a list checks its titles against one read (policyFor).
@@ -162,6 +166,9 @@ type Options struct {
 	OnUnavailable func(context.Context, int64, core.Title, string)
 	// OnSynced runs after a viewer's watchlist finishes syncing from a provider.
 	OnSynced func(SyncEvent)
+	// OnChanged runs after a viewer added or removed a title in Ether, and after the
+	// owner's Plex account read the viewer's list.
+	OnChanged func(viewer int64)
 	// OnFriendsRSSChanged runs when the household "Friends' watchlists" set changes.
 	OnFriendsRSSChanged func(context.Context)
 }
@@ -869,6 +876,12 @@ func (s *Service) HouseholdItems(ctx context.Context) ([]Item, error) {
 	return s.itemsForUser(ctx, householdUserID, nil, 0, false)
 }
 
+// itemOrder puts the most recent additions first. Within the same second, ranked
+// snapshots group by source and use its ordinal, then the stable item key.
+const itemOrder = ` ORDER BY added DESC,
+		CASE WHEN source_ordinal IS NOT NULL THEN source ELSE '' END,
+		source_ordinal, item_key, source`
+
 func (s *Service) itemsForUser(ctx context.Context, userID int64, policyUser *core.User, key core.RatingKey, includeUnreleased bool) ([]Item, error) {
 	out := []Item{}
 	query := `SELECT title,source,added,checked,available FROM watchlist_items WHERE user_id=?`
@@ -877,11 +890,7 @@ func (s *Service) itemsForUser(ctx context.Context, userID int64, policyUser *co
 		query += ` AND item_key=?`
 		args = append(args, key)
 	}
-	// Most recent additions come first. Within the same second, ranked
-	// snapshots group by source and use its ordinal, then the stable item key.
-	rows, err := s.db.QueryContext(ctx, query+` ORDER BY added DESC,
-		CASE WHEN source_ordinal IS NOT NULL THEN source ELSE '' END,
-		source_ordinal, item_key, source`, args...)
+	rows, err := s.db.QueryContext(ctx, query+itemOrder, args...)
 	if err != nil {
 		return nil, err
 	}

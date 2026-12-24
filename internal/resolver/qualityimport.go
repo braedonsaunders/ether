@@ -53,23 +53,26 @@ type QualityImport struct {
 	Skipped []string `json:"skipped,omitempty"`
 	// Warnings explain profile settings that do not carry over.
 	Warnings []string `json:"warnings,omitempty"`
+	// CutoffWarning is the one of them about upgrades that stop at no quality
+	// of the profile; a sync reports it too.
+	CutoffWarning string `json:"-"`
 }
 
 // ImportQualityProfile translates native TRaSH quality groups into exact
-// source/resolution gates. Download upgrade/cutoff fields have no streaming
-// equivalent; source ordering and minimum format score do. An enabled quality
-// Ether cannot match (Raw-HD, SDTV) is skipped and reported, unless nothing
-// playable would remain.
+// source/resolution gates. Its upgrade and cutoff settings are for the titles
+// that are kept; a cutoff that is none of its qualities is reported. An enabled
+// quality Ether cannot match (Raw-HD, SDTV) is skipped and reported, unless
+// nothing playable would remain.
 func ImportQualityProfile(data []byte) (QualityImport, error) {
 	var native struct {
 		Name                   string            `json:"name"`
 		TrashID                string            `json:"trash_id"`
 		ScoreSet               string            `json:"trash_score_set"`
-		UpgradeAllowed         bool              `json:"upgradeAllowed"`
+		UpgradeAllowed         *bool             `json:"upgradeAllowed"`
 		Cutoff                 json.RawMessage   `json:"cutoff"`
 		MinFormatScore         int               `json:"minFormatScore"`
-		CutoffFormatScore      int               `json:"cutoffFormatScore"`
-		MinUpgradeFormatScore  int               `json:"minUpgradeFormatScore"`
+		CutoffFormatScore      *int              `json:"cutoffFormatScore"`
+		MinUpgradeFormatScore  *int              `json:"minUpgradeFormatScore"`
 		Language               json.RawMessage   `json:"language"`
 		TrashQualityDefinition json.RawMessage   `json:"trash_quality_definition"`
 		Items                  []json.RawMessage `json:"items"`
@@ -120,6 +123,7 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 		MinCustomFormatScore: &native.MinFormatScore,
 		CustomFormatScores:   core.StreamingFormatScores(),
 	}
+	cutoff, until := importedCutoff(native.Cutoff), ""
 	seenQuality := map[string]bool{}
 	skipped := map[string]bool{}
 	add := func(name string) string {
@@ -191,9 +195,15 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 		for _, name := range names {
 			if q := add(name); q != "" {
 				order = append(order, q)
+				if until == "" && name == cutoff {
+					until = q
+				}
 			}
 		}
 		if len(order) > 0 {
+			if len(item.Items) > 0 && cutoff != "" && strings.TrimSpace(item.Name) == cutoff {
+				until = order[0] // the group: any of it stands for all
+			}
 			p.QualityOrder = append(p.QualityOrder, core.QualityItem{Name: strings.TrimSpace(item.Name), Qualities: order})
 		}
 	}
@@ -211,8 +221,16 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	if len(imp.Skipped) > 0 {
 		imp.Warnings = append(imp.Warnings, skippedQualitiesWarning(imp.Skipped))
 	}
-	if native.UpgradeAllowed || len(bytes.TrimSpace(native.Cutoff)) > 0 || native.CutoffFormatScore != 0 || native.MinUpgradeFormatScore != 0 {
-		imp.Warnings = append(imp.Warnings, "Upgrade and cutoff settings are left out: Ether picks the best release each time a title plays, so there is nothing to upgrade.")
+	upgrade := core.ProfileUpgrade{Allowed: native.UpgradeAllowed, UntilQuality: until, UntilScore: native.CutoffFormatScore, MinScoreGain: native.MinUpgradeFormatScore}
+	if cutoff != "" && until == "" {
+		// Without it the best quality would be the target. No quality of an
+		// order has this form, so none is ever taken for it.
+		upgrade.UntilQuality = "unknown:" + cutoff
+		imp.CutoffWarning = fmt.Sprintf("Upgrades stop at %s, which is none of the qualities this profile takes in Ether. Titles kept with this profile are not upgraded.", cutoff)
+		imp.Warnings = append(imp.Warnings, imp.CutoffWarning)
+	}
+	if upgrade != (core.ProfileUpgrade{}) {
+		p.Upgrade = upgrade.Clone()
 	}
 	var language string
 	if json.Unmarshal(native.Language, &language) == nil {
@@ -232,6 +250,16 @@ func ImportQualityProfile(data []byte) (QualityImport, error) {
 	}
 	imp.Profile = p
 	return imp, nil
+}
+
+// importedCutoff is the name of the quality or group a profile's cutoff names,
+// or whatever else is there, as it is written.
+func importedCutoff(raw json.RawMessage) string {
+	var name string
+	if raw = bytes.TrimSpace(raw); len(raw) == 0 || json.Unmarshal(raw, &name) == nil {
+		return strings.TrimSpace(name) // null is no name
+	}
+	return string(raw)
 }
 
 // qualityEntryError identifies the bad entry using the order in the guide.
@@ -390,6 +418,7 @@ type QualityImportPlan struct {
 	// refuses it.
 	Unusable       string   `json:"unusable,omitempty"`
 	MinimumWarning string   `json:"-"`
+	CutoffWarning  string   `json:"-"`
 	Warnings       []string `json:"warnings"`
 	// Definitions holds the source's current definition of every format
 	// the profile scores, including ones already saved. The guide sync
@@ -432,7 +461,7 @@ func formatScore(f core.CustomFormat, set string) int {
 func PlanQualityImport(imp QualityImport, app string, found map[string]core.CustomFormat, cfg config.Config) QualityImportPlan {
 	plan := QualityImportPlan{Source: imp.Source, App: app, ProfileID: imp.ProfileID, TrashID: imp.TrashID,
 		Profile: cloneImportedProfile(imp.Profile), ScoreSet: imp.ScoreSet, Skipped: imp.Skipped,
-		Formats: []ImportFormat{}, Warnings: append([]string{}, imp.Warnings...)}
+		Formats: []ImportFormat{}, CutoffWarning: imp.CutoffWarning, Warnings: append([]string{}, imp.Warnings...)}
 	if plan.Skipped == nil {
 		plan.Skipped = []string{}
 	}
