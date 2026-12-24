@@ -13,9 +13,11 @@ import {
   Button,
   EmptyState,
   Spinner,
+  cn,
   toast,
 } from "@braedonsaunders/appkit-ui";
 import {
+  Bookmark,
   CalendarClock,
   Filter,
   Folder,
@@ -28,6 +30,9 @@ import {
 import { useState, type ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
 import { ErrorPanel, PosterSkeletons } from "../../components/feedback";
+import { KeptListContext, keepListReadout } from "../../components/kept-lists/KeepList";
+import { KeepListDrawer } from "../../components/kept-lists/KeepListDrawer";
+import { useKeptList } from "../../components/kept-lists/useKeptList";
 import { CollectionItemDrawer } from "./CollectionItemDrawer";
 import { PosterGrid } from "../../components/Poster";
 import { RemovedTitlesDrawer } from "./RemovedTitlesDrawer";
@@ -76,11 +81,15 @@ export function CollectionDetail({
   template,
   actions,
   onMembersChanged,
+  offerKeep,
 }: {
   spec: CollectionSpec;
   template?: CollectionTemplate;
+  /** The buttons, with a KeepListAction among them where its titles can be kept. */
   actions: ReactNode;
   onMembersChanged?: () => void;
+  /** The page is on the screen for this collection: whether its titles are kept is read. */
+  offerKeep?: boolean;
 }) {
   const [selectedItem, setSelectedItem] = useState<TitleCard | null>(null);
   const [showRemoved, setShowRemoved] = useState(false);
@@ -165,6 +174,11 @@ export function CollectionDetail({
     void preview.reload();
     if (savedId) void saved.reload();
   };
+  // The collections Ether makes itself have no number, and are no lists.
+  const kept = useKeptList(
+    offerKeep && !template && /^\d+$/.test(spec.id ?? "") ? `collection:${spec.id}` : undefined,
+    `${spec.updatedAt} ${spec.lastBuiltAt}`,
+  );
   const usage = useCollectionUsage(template ? undefined : spec.id);
   const automaticUse = automaticUseLabel(usage.pickedOn);
   const generated = spec.sources.some(({ kind }) => kind.startsWith("ether-row:"));
@@ -409,10 +423,17 @@ export function CollectionDetail({
                 );
               })()}
             </div>
-            <div className="mt-5 flex flex-wrap items-center gap-1.5">{actions}</div>
+            <div className="mt-5 flex flex-wrap items-center gap-1.5">
+              <KeptListContext.Provider value={kept}>{actions}</KeptListContext.Provider>
+            </div>
           </div>
         </div>
-        <dl className="grid grid-cols-1 gap-3 border-t border-border bg-surface/60 px-4 py-4 sm:grid-cols-3 sm:gap-0 sm:px-6">
+        <dl
+          className={cn(
+            "grid grid-cols-1 gap-3 border-t border-border bg-surface/60 px-4 py-4 sm:gap-0 sm:px-6",
+            kept.shown ? "sm:grid-cols-4" : "sm:grid-cols-3",
+          )}
+        >
           <Readout
             icon={<LayoutList size={13} />}
             label={t("Used on")}
@@ -434,6 +455,13 @@ export function CollectionDetail({
             value={spec.updates ? collectionStatus(spec) : refresh}
             detail={spec.updates || (savedId && !saved.data) ? undefined : buildTime}
           />
+          {kept.shown ? (
+            <Readout
+              icon={<Bookmark size={13} />}
+              label={t("Kept titles")}
+              {...keepListReadout(kept)}
+            />
+          ) : null}
         </dl>
       </section>
       <div className="space-y-6 p-4 sm:p-6">
@@ -550,6 +578,13 @@ export function CollectionDetail({
         </section>
         {template ? null : rules}
       </div>
+      {kept.open ? (
+        <KeepListDrawer
+          view={kept}
+          onClose={() => kept.setOpen(false)}
+          onRebuilt={onMembersChanged}
+        />
+      ) : null}
       {showRemoved ? (
         <RemovedTitlesDrawer
           keys={[...removedKeys]}

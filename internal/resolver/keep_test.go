@@ -14,14 +14,16 @@ import (
 
 type keepIndex struct {
 	*fakeIndexer
-	t        *testing.T
-	finished bool
+	t           *testing.T
+	finished    bool
+	torrentOnly bool
 }
 
 func (i *keepIndex) Search(ctx context.Context, q core.SearchRequest) ([]core.Release, error) {
 	if lane.Of(ctx).Lane != lane.BackgroundKept || core.IndexerPurpose(ctx) != core.IndexerPurposeKeep {
 		i.t.Fatal("wrong priority")
 	}
+	i.torrentOnly = core.TorrentOnlySearch(ctx)
 	return i.fakeIndexer.Search(ctx, q)
 }
 func (i *keepIndex) FetchNZB(context.Context, core.Release) ([]byte, error) { panic("unexpected grab") }

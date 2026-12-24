@@ -4,7 +4,8 @@ episodeorder/release:ReleasePreference cached R4 Stored preference only.
 episodeorder/service:SearchNumbering cached R3 Reads existing episode group without fetching it.
 scenenumbering/scenenumbering:LookupCached cached R3 Copies the existing mapping, builds a local layout only.
 catalog/release_numbering:ReleaseEpisodeLayout cached R4 Indexed local rows, no metadata refresh.
-resolver/vault:libraryCandidates cached R4 Bypass returns vault metadata and records global private hashes before validation.
+resolver/vault:libraryReleases cached R4 Reads vault metadata and records global private hashes before validation.
+resolver/vault:libraryCandidates cached R4 Bypass returns those releases without ranking them.
 resolver/plugin_ranking:rankingSession lane R5 Per-resolve keys and conditions, no health report.
 resolver/content_id:verifiedReleases shared R2 Same durable verification, generation and freshness rules.
 resolver/healthcache:verifiedAmongAt shared R2 Successful reads only, failed reads cannot rank.

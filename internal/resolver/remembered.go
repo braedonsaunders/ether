@@ -5,6 +5,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // RememberedReleaseAllowed rechecks identity at use time, without searching or
@@ -61,7 +63,7 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 		}
 	}
 	identity := s.localEpisodeIdentity(ctx, t, req, []core.Release{rel})
-	candidateReq, _, _ := identity.seasonRequest(rel, t, req)
+	candidateReq, season, _ := identity.seasonRequest(rel, t, req)
 	if identity.reject(rel, t, candidateReq) != "" {
 		return false
 	}
@@ -72,8 +74,15 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 	// Read the verdicts of the lane that just prepared them.
 	keep := core.KeepWork(ctx)
 	rel = s.applyVerifiedTitleIDsFor(keep, rel, t, req)
+	var checked episodeProof
 	// An ID-only copy must compete with the current pool before it can play.
-	if checkIdentityMetadata(rel, t, candidateReq, s.catalogLanguage(), func(y int) bool { return s.seriesYearAcceptedFor(keep, t.ShowKey, y) }, s.metadataTitleMatches(rel, req), nil, anime) != "" {
+	if checkIdentityMetadata(rel, t, candidateReq, s.catalogLanguage(), func(y int) bool { return s.seriesYearAcceptedFor(keep, t.ShowKey, y) }, s.metadataTitleMatches(rel, req), nil, anime, &checked) != "" {
+		return false
+	}
+	// The library's copies have no date where they are ranked. One that was
+	// opened can have its upload's here.
+	if req.Type == core.TypeEpisode && vault.KeyOf(rel) == "" && releasepolicy.EpisodePostedEarly(rel, candidateReq.Released, candidateReq.Year) &&
+		s.episodeProof(t, rel, true, identity.proofAfterCheck(rel, t, candidateReq, ""), checked, season) == proofNone {
 		return false
 	}
 	if check := s.movieTitleCheck(ctx, t, candidateReq); check != nil && check(rel) {

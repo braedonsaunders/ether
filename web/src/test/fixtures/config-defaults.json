@@ -573,6 +573,9 @@
       "cachedOnly": true,
       "removeUncached": true
     },
+    "keep": {
+      "enabled": false
+    },
     "clients": {
       "overrides": null
     },

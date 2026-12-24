@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -62,14 +63,22 @@ type Dispatch struct {
 	AuthorizedAt time.Time // database time
 	ReadAt       time.Time // when its next account reading is due
 	UpdatedAt    time.Time
+
+	// Search is the search that chose the release, for the title's history
+	// alone: BeginDispatch records it, the row does not.
+	Search *HistorySearch
 }
 
 // Dispatch states. Every row is open: closing removes it.
 const (
 	DispatchAuthorized  = "authorized"   // the add may have left
 	DispatchSelecting   = "selecting"    // the item is known; a file selection may have left
-	DispatchResumeReady = "resume-ready" // a fresh reading proved a selection is still needed
+	DispatchResumeReady = "resume-ready" // a fresh reading proved a selection is still needed and handed it back to the job
 	DispatchPending     = "pending"      // our item is on the account, not yet usable
+	// DispatchUnlisted: since UpdatedAt our item has finished without a complete
+	// list of its files, or the account, which was never read whole, has not
+	// shown it.
+	DispatchUnlisted = "unlisted"
 )
 
 const (
@@ -83,7 +92,16 @@ const (
 	// can take to leave (the debrid provider timeout): its effect can show
 	// in a reading begun DispatchReadAfter after that.
 	DispatchSendBound = core.DebridProviderTimeout
+	// DispatchSendWindow is the provider layer's send window
+	// (core.KeepSendWindow): an add sent again after an unconfirmed miss
+	// only on a reading begun this long plus DispatchReadAfter after the
+	// first send.
+	DispatchSendWindow = core.KeepSendWindow
 )
+
+// stamped is the one test of an authorization stamp (milliseconds): set
+// and positive. Zero, negative or unconvertible stamps are no stamp.
+func stamped(v int64) bool { return v > 0 }
 
 var (
 	// ErrDispatchOpen refuses an add while another is open for the same
@@ -179,9 +197,11 @@ func scanPaged(row interface{ Scan(...any) error }) (Dispatch, error) {
 // another add of the content, and the row carries that later database
 // time. While an add of the job's title is open (TitleDispatches) only the
 // same content on the same account gets past to the unique key; anything
-// else is refused (ErrTitleAddOpen). Leadership: the epoch of an AsLeader view, else d.Epoch; epoch 0
+// else is refused (ErrTitleAddOpen). A job nothing may be done for is stale
+// (permitted). Leadership: the epoch of an AsLeader view, else d.Epoch; epoch 0
 // only while no node leads (a server without a cluster). It changes no
-// job: neither its revision nor its adds.
+// job: neither its revision nor its adds, but for the note of a season's job
+// that it has sent (noteSent).
 func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error) {
 	d.ContentKey = strings.ToLower(d.ContentKey)
 	if s.epoch != 0 {
@@ -190,8 +210,8 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		}
 		d.Epoch = s.epoch
 	}
-	if d.Epoch < 0 || !validHash(d.ContentKey) || d.AccountFP == "" || d.CredentialFP == "" || d.ProviderID == "" || d.ProviderKind == "" || d.ClaimID == "" || d.InstallID == "" ||
-		d.Node == "" || d.Purpose == "" || d.JobID == 0 || d.ReleaseSize < 0 {
+	if d.Epoch < 0 || !ValidRelease(d.ContentKey, d.ReleaseSize) || d.AccountFP == "" || d.CredentialFP == "" || d.ProviderID == "" || d.ProviderKind == "" || d.ClaimID == "" || d.InstallID == "" ||
+		d.Node == "" || d.Purpose == "" || d.JobID == 0 {
 		return Dispatch{}, fmt.Errorf("keep: invalid dispatch")
 	}
 	var id [16]byte
@@ -229,7 +249,7 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if err := tx.QueryRowContext(ctx, reservedSQL, j.ID).Scan(&reserved); err != nil {
 			return err
 		}
-		if j.Adds+reserved >= MaxAdds {
+		if j.addsSpent(reserved) || j.Kind == JobSeason && j.Sent() {
 			return ErrSendsSpent
 		}
 		open, err := st.TitleDispatches(ctx, j.KeepID, j.TitleKey)
@@ -269,9 +289,55 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 		if ms(j.LeaseUntil) <= ms(at) {
 			return ErrStale
 		}
+		// Asked last, for the same reason: a show can have been stopped or
+		// edited meanwhile, and nothing here locks it.
+		if ok, err := st.permitted(ctx, j); err != nil || !ok {
+			return cmp.Or(err, ErrStale)
+		}
+		if p, ok := j.Repairs(); ok || d.Purpose == purposeRestore {
+			// The torrent of the repair, to the account that lost it, and only as
+			// long as it may be.
+			if !ok || d.Purpose != purposeRestore || p.Content != d.ContentKey || p.Account != d.AccountFP {
+				return ErrStale
+			}
+			if may, err := st.repairMay(ctx, j); err != nil || !may {
+				return cmp.Or(err, ErrStale)
+			}
+			if err := st.repairSent(ctx, d.ContentKey, d.AccountFP, 1); err != nil {
+				return err
+			}
+		} else if j.Kind == JobPutBack || j.Kind == JobSeason {
+			may, not, err := st.anotherMay(ctx, j)
+			if err != nil || !may {
+				return cmp.Or(err, ErrStale)
+			}
+			if not == d.AccountFP {
+				return &ExcludedError{Until: at.Add(HeldFor)}
+			}
+		} else if j.Kind == JobUpgrade {
+			// permitted lets an upgrade with an open add go on, and this is one now.
+			if ok, err := allowed(st.replaceable(ctx, j.KeepID, j.TitleKey)); err != nil || !ok {
+				return cmp.Or(err, ErrStale)
+			}
+		}
+		// Asked once the row is this add's own: another add of the torrent
+		// on this account has ended by now, and said how.
+		if err := st.excluded(ctx, j, d, at); err != nil {
+			return err
+		}
 		out, err = scanDispatch(tx.QueryRowContext(ctx, `UPDATE keep_dispatches SET authorized_at=?,read_at=?,updated_at=? WHERE id=? RETURNING `+dispatchColumns,
 			ms(at), ms(at.Add(DispatchReadAfter)), ms(at), rowID))
-		return err
+		if err != nil {
+			return err
+		}
+		if j.Kind == JobSeason {
+			if err := st.noteSent(ctx, j); err != nil {
+				return err
+			}
+		}
+		begun := out
+		begun.Search = d.Search
+		return st.recordStarted(ctx, begun, at)
 	})
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNotFound) {
 		return Dispatch{}, ErrStale
@@ -303,7 +369,7 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 
 // BindSelection records, by dispatch ID, the item a file selection is about
 // to go to and its exact file IDs. It does not depend on the title still
-// being kept. The item cannot change once recorded, a queued dispatch
+// being kept, but for a season's job (BindJobSelection). The item cannot change once recorded, a queued dispatch
 // has no item to select on, and at most MaxSelections selections are
 // recorded across restarts. It is fenced as BeginDispatch is, by the
 // leadership of this view (AsLeader), not the epoch the row was begun
@@ -311,8 +377,15 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 // the row is read after the leadership lock. The row's next reading moves,
 // never earlier, to DispatchReadAfter after the latest the selection can
 // leave (DispatchSendBound). Whether the job's lease and settings still
-// allow the selection is the caller's to check.
+// allow the selection is the caller's to check; that something may still be
+// done for the title is checked here (permittedAdd).
 func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fileIDs []string) (Dispatch, error) {
+	return s.BindJobSelection(ctx, "", dispatchID, itemID, fileIDs)
+}
+
+// BindJobSelection is BindSelection for an add of a job of the kind given: that
+// of a season's has to be at work still.
+func (s *Store) BindJobSelection(ctx context.Context, kind JobKind, dispatchID, itemID string, fileIDs []string) (Dispatch, error) {
 	if itemID == "" || len(fileIDs) == 0 || slices.Contains(fileIDs, "") {
 		return Dispatch{}, fmt.Errorf("keep: invalid selection")
 	}
@@ -334,6 +407,9 @@ func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fi
 		}
 		if err := dispatchLeader(ctx, tx, s.pool, s.leader, s.epoch); err != nil {
 			return err
+		}
+		if ok, err := s.WithTx(tx).permittedAdd(ctx, d, kind); err != nil || !ok {
+			return cmp.Or(err, ErrStale)
 		}
 		at, err := s.WithTx(tx).DatabaseTime(ctx)
 		if err != nil {
@@ -565,8 +641,12 @@ const earliestDispatchSQL = `SELECT d.read_at FROM keep_dispatches d WHERE NOT E
 // before the database time; zero for none. A stored time that does not
 // convert is read as the due walk reads it (dueOf): never an error.
 func (s *Store) EarliestDispatchRead(ctx context.Context) (time.Time, error) {
+	return s.earliestRead(ctx, earliestDispatchSQL)
+}
+
+func (s *Store) earliestRead(ctx context.Context, query string) (time.Time, error) {
 	var raw any
-	err := s.db.QueryRowContext(ctx, earliestDispatchSQL).Scan(&raw)
+	err := s.db.QueryRowContext(ctx, query).Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, err
 	}
@@ -574,6 +654,26 @@ func (s *Store) EarliestDispatchRead(ctx context.Context) (time.Time, error) {
 		return fromMS(at), nil
 	}
 	return time.Time{}, nil
+}
+
+// waitsForJob is the condition of an open add whose item is known to be on the
+// account while an active job has it: only that job finishes it. One whose job
+// is gone or ended (Unkeep) is closed by its next reading.
+const waitsForJob = `d.state<>'authorized' AND EXISTS(SELECT 1 FROM keep_jobs j WHERE j.id=d.job_id AND j.status IN ('queued','running','waiting'))`
+
+var earliestUnansweredSQL = strings.Replace(earliestDispatchSQL, ` ORDER BY`, ` AND NOT (`+waitsForJob+`) ORDER BY`, 1)
+
+// WaitsForJob reports whether only its job can finish the open add d
+// (waitsForJob): a leader that starts no job has nothing to read for it.
+func (s *Store) WaitsForJob(ctx context.Context, d Dispatch) (waits bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.dispatch_id=? AND `+waitsForJob+`)`, d.ID).Scan(&waits)
+	return waits, err
+}
+
+// EarliestUnansweredRead is EarliestDispatchRead without the adds that wait
+// for their job.
+func (s *Store) EarliestUnansweredRead(ctx context.Context) (time.Time, error) {
+	return s.earliestRead(ctx, earliestUnansweredSQL)
 }
 
 // titleDispatchesSQL reads the open adds of every job of a title by the
@@ -589,8 +689,9 @@ WHERE d.keep_id=? AND j.keep_id=d.keep_id AND j.title_key=? ORDER BY d.id`
 // job is gone (Unkeep), one under an earlier keep of the same title, and
 // one whose stored job or keep does not convert (no job joins it) are
 // outside the gate; any other unreadable row is returned marked. The gate fails closed: a title behind an open add that
-// never settles (no authorization time, a reading that stays partial) waits
-// with no expiry, and an add closing does not wake the title's next job.
+// cannot be checked (one that does not decode or name its account and
+// content even once restamped, a reading that stays partial) waits with no
+// expiry, and an add closing does not wake the title's next job.
 func (s *Store) TitleDispatches(ctx context.Context, keepID int64, title core.RatingKey) ([]Dispatch, error) {
 	rows, err := s.db.QueryContext(ctx, titleDispatchesSQL, keepID, title)
 	if err != nil {
@@ -606,6 +707,48 @@ func (s *Store) TitleDispatches(ctx context.Context, keepID int64, title core.Ra
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// OpenContent names the content of an open add and the account it went to:
+// one add of it can be open there.
+type OpenContent struct{ ContentKey, AccountFP string }
+
+// StoppedAdds are the open adds whose title has stopped at the file
+// selection (Job.SelectionStop): they can stay open for long, while an add
+// that is only unanswered is followed or closed within a bounded time.
+func (s *Store) StoppedAdds(ctx context.Context) (map[OpenContent]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT d.content_key,d.account_fp FROM keep_dispatches d JOIN keep_jobs j ON j.id=d.job_id WHERE j.selection_stop<>''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[OpenContent]bool)
+	for rows.Next() {
+		var o OpenContent
+		if err := rows.Scan(&o.ContentKey, &o.AccountFP); err != nil {
+			return nil, err
+		}
+		out[o] = true
+	}
+	return out, rows.Err()
+}
+
+// OpenAdds are the accounts on which each of the torrents has an open add, but for
+// one that is stopped at its file selection. That one was answered: a title that
+// is stopped can have sent another add since, and what became of that is not known.
+func (s *Store) OpenAdds(ctx context.Context, contents []string) (map[string][]string, error) {
+	out := map[string][]string{}
+	for part := range slices.Chunk(contents, 100) {
+		if err := s.each(ctx, `SELECT d.content_key,d.account_fp FROM keep_dispatches d LEFT JOIN keep_jobs j ON j.id=d.job_id WHERE (COALESCE(j.selection_stop,'')='' OR d.state='`+DispatchAuthorized+`') AND d.content_key IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+			var o OpenContent
+			err := rows.Scan(&o.ContentKey, &o.AccountFP)
+			out[o.ContentKey] = append(out[o.ContentKey], o.AccountFP)
+			return err
+		}, anys(part)...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // dueRow scans the row ID and deadline in front of a dispatch's columns.
@@ -633,6 +776,14 @@ func dueOf(v any) (int64, bool) {
 
 func (r dueRow) Scan(dest ...any) error {
 	return r.rows.Scan(append([]any{r.id, r.due}, dest...)...)
+}
+
+// ValidRelease reports whether a release's own fields can be recorded on
+// a dispatch: its content key a lower-case v1 info hash, its size not
+// negative. A release that fails it is refused before any account is
+// asked; BeginDispatch refuses the same.
+func ValidRelease(contentKey string, size int64) bool {
+	return validHash(strings.ToLower(contentKey)) && size >= 0
 }
 
 func validHash(h string) bool {
@@ -705,4 +856,110 @@ func (s *Store) DeferDispatch(ctx context.Context, by Settler, dispatchID string
 		return changed(tx.ExecContext(ctx, `UPDATE keep_dispatches SET read_at=? WHERE dispatch_id=?`, ms(out), dispatchID))
 	})
 	return out, err
+}
+
+// ErrUncheckable refuses to restamp a row that still does not decode, or
+// does not name the provider, account, credential and v1 hash a check of
+// the account needs, once its stamps are rewritten.
+var ErrUncheckable = errors.New("keep: the open add cannot be checked")
+
+// Downloading reports whether d is job's own add with its item known on the
+// account and not yet usable: pending, or a file selection to send or to
+// resume. The job waits on it as downloading. Every guard on a job's open
+// add asks this one question.
+func (d Dispatch) Downloading(job int64) bool {
+	return !d.Unreadable && d.JobID == job && (d.Followed() || d.State == DispatchSelecting || d.State == DispatchResumeReady)
+}
+
+// Followed reports that d's item needs nothing more from Keep than to be
+// read: it downloads, or has finished and is bound once its files are known.
+// An add that nothing ever showed has no item to follow.
+func (d Dispatch) Followed() bool {
+	return d.State == DispatchPending || d.State == DispatchUnlisted && (d.ItemID != "" || d.QueueID != "")
+}
+
+// Stamped reports whether d decodes and has its authorization time: what
+// reconciliation needs to know when a reading can decide. Without it the
+// leader restamps the row first (RestampDispatch).
+func (d Dispatch) Stamped() bool { return !d.Unreadable && stamped(ms(d.AuthorizedAt)) }
+
+// Checkable reports whether d names what a check of its account needs: the
+// provider and its kind, Keep's account, the claims credential and a v1
+// info hash.
+func (d Dispatch) Checkable() bool {
+	return d.ProviderID != "" && d.ProviderKind != "" && d.AccountFP != "" && d.CredentialFP != "" && validHash(d.ContentKey)
+}
+
+// RestampDispatch gives an open add that lost its authorization time (zero,
+// or a stamp that does not convert) a conservative one, so that
+// reconciliation checks its account as for any other add: the database
+// time now plus DispatchSendBound, the latest such an add can still leave,
+// and its first reading DispatchReadAfter after that. A stamp that converts
+// and is set is kept. Only the three stamps change; when the row still does
+// not decode, or is not Checkable, nothing changes and it returns
+// ErrUncheckable. It never closes the row and never charges. A running
+// job's row is refused (ErrStale): it waits for its owner or lease
+// recovery. The leader only; locks the job, the row, the leadership, as
+// DeferDispatch does.
+func (s *Store) RestampDispatch(ctx context.Context, by Settler, dispatchID string) (Dispatch, error) {
+	epoch := by.Epoch
+	if s.epoch != 0 {
+		if s.leader != by.Node || epoch != 0 && epoch != s.epoch {
+			return Dispatch{}, ErrNotLeader
+		}
+		epoch = s.epoch
+	}
+	if by.Node == "" || epoch < 0 || by.Owner.ID != 0 {
+		return Dispatch{}, fmt.Errorf("keep: invalid restamp")
+	}
+	var out Dispatch
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		lock := store.ForUpdate(store.DialectOf(s.pool))
+		var jobID, authorized int64
+		var bad, badStamp bool
+		if err := tx.QueryRowContext(ctx, `SELECT job_id FROM keep_dispatches WHERE dispatch_id=?`, dispatchID).Scan(cell(&jobID, &bad)); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		var status string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM keep_jobs WHERE id=?`+lock, jobID).Scan(&status); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if JobStatus(status) == JobRunning {
+			return ErrStale
+		}
+		err := tx.QueryRowContext(ctx, `SELECT authorized_at FROM keep_dispatches WHERE dispatch_id=?`+lock, dispatchID).Scan(cell(&authorized, &badStamp))
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if err := dispatchLeader(ctx, tx, s.pool, by.Node, epoch); err != nil {
+			return err
+		}
+		at, err := s.WithTx(tx).DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		if ms(at) <= 0 {
+			return errNoTime
+		}
+		if badStamp || !stamped(authorized) {
+			authorized = ms(at.Add(DispatchSendBound))
+		}
+		read := max(authorized+DispatchReadAfter.Milliseconds(), ms(at)+1)
+		if _, err := tx.ExecContext(ctx, `UPDATE keep_dispatches SET authorized_at=?,read_at=?,updated_at=? WHERE dispatch_id=?`, authorized, read, ms(at), dispatchID); err != nil {
+			return err
+		}
+		out, err = scanDispatch(tx.QueryRowContext(ctx, settleRowSQL, dispatchID))
+		if errors.Is(err, errUnreadable) || err == nil && !out.Checkable() {
+			return ErrUncheckable // rolled back: the row stays as it was
+		}
+		return err
+	})
+	if err != nil {
+		return Dispatch{}, err
+	}
+	return out, nil
 }

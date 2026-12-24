@@ -48,6 +48,13 @@ func (s *Service) noteFailedHealth(releaseID string) {
 	s.failedHealth[releaseID] = now
 }
 
+// recordCheckFailed notes for a short time that rel's payload did not pass its check.
+func (s *Service) recordCheckFailed(ctx context.Context, rel core.Release, payload []byte) {
+	if !s.fileFailed(ctx, rel, payload) {
+		s.noteFailedHealth(rel.ID)
+	}
+}
+
 func (s *Service) recentlyFailedHealth(releaseID string) bool {
 	s.mu.RLock()
 	at, ok := s.failedHealth[releaseID]
@@ -255,7 +262,7 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 	if usenet && rel.ContentID == "" {
 		rel.ContentID = nzb.ContentID(res.NZB)
 	}
-	bad := s.isBadRelease(rel) || s.recentlyFailedRelease(rel)
+	bad := s.barred(ctx, rel, res.NZB)
 	if !core.IsOwnerPinnedRelease(ctx, id) {
 		if bad {
 			return core.ErrArticleMissing
@@ -293,8 +300,8 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 				rel, extraKeys = s.learnReleaseContent(ctx, res.Title, rel, res.NZB)
 			}
 			s.recordUsenetVerdict(rel, res.NZB, false, err.Error())
-			s.recordFailedValidation(ctx, rel, validation{err: err, healthChecked: true, extraContentKeys: extraKeys})
-			if confirmedAbsent && id != "" {
+			s.recordFailedValidation(ctx, rel, validation{nzb: res.NZB, err: err, healthChecked: true, extraContentKeys: extraKeys})
+			if confirmedAbsent && id != "" && namedFile(rel, res.NZB) == "" {
 				// The existing bookkeeping queue detaches the write from
 				// the check deadline and lets playback try its next copy.
 				s.persistWrite(ctx, func(ctx context.Context) error {

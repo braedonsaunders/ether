@@ -212,7 +212,7 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 	incomplete := false
 	succeeded := 0
 	for _, look := range looks {
-		if len(merged) >= maxResults {
+		if len(merged) >= maxResults || newznab.RequestsSpent(ctx) {
 			break
 		}
 		if err := reserve(ctx, "hit"); err != nil {

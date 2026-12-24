@@ -2,8 +2,10 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"hash/fnv"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -116,47 +118,81 @@ func (s *Service) RunDueRebuilds(ctx context.Context) int {
 	return s.runDue(ctx, false, 250*time.Millisecond)
 }
 
-type pluginRefreshRetry struct {
-	spec  string
-	next  time.Time
-	delay time.Duration
+// refreshRetryMax is the longest wait that a refreshRetry comes to, unless a
+// source sets a longer refresh interval of its own.
+const refreshRetryMax = time.Hour
+
+// refreshRetry spaces the tries for a collection whose stored build is partial
+// or whose add-on failed: the wait doubles from one tick. The try itself is made
+// by the next pass of the scheduler, or by a read before that.
+type refreshRetry struct {
+	spec     string
+	next     time.Time
+	delay    time.Duration
+	progress int  // the most that a try came to (buildResult.progress)
+	asked    bool // an owner's queued rebuild was among the tries
 }
 
-func (s *Service) pluginRefreshWaiting(row *specRow) bool {
-	_, waiting := s.pluginRefreshRetry(row)
+func (s *Service) refreshWaiting(row *specRow) bool {
+	_, waiting := s.nextRefresh(row)
 	return waiting
 }
 
-// pluginRefreshRetry is when a failed add-on refresh may run again, while it
-// waits for that.
-func (s *Service) pluginRefreshRetry(row *specRow) (time.Time, bool) {
+// nextRefresh is when a partial build or a failed add-on may be tried again,
+// while it waits for that.
+func (s *Service) nextRefresh(row *specRow) (refreshRetry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	retry := s.pluginRetries[row.id]
-	return retry.next, retry.spec == row.rawSpec && s.now().Before(retry.next)
+	retry := s.refreshRetries[row.id]
+	return retry, (row.partialBuild || pluginAddonID(row.spec) != "") && retry.spec == row.rawSpec && s.now().Before(retry.next)
 }
 
-func (s *Service) recordPluginRefresh(row *specRow, retryNeeded bool) (firstFailure bool) {
-	maxDelay := max(s.tick, s.minimumSourceRefresh(row.spec))
+// recordRefresh spaces the next try after one that failed or was not whole. The
+// spacing of a partial build begins again when a try came further than any
+// before it, so a long list that is being matched is tried at every pass.
+func (s *Service) recordRefresh(row *specRow, ms *memberSet, err error) (firstFailure bool) {
+	maxDelay := max(refreshRetryMax, s.minimumSourceRefresh(row.spec))
+	progress := 0
+	var refused refusedBuildError
+	if err == nil {
+		progress = ms.progress
+	} else if errors.As(err, &refused) {
+		progress = refused.progress
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !retryNeeded {
-		delete(s.pluginRetries, row.id)
+	if err == nil && !ms.partialBuild {
+		delete(s.refreshRetries, row.id)
 		return false
 	}
-	if s.pluginRetries == nil {
-		s.pluginRetries = make(map[int64]pluginRefreshRetry)
+	if s.refreshRetries == nil {
+		s.refreshRetries = make(map[int64]refreshRetry)
 	}
-	retry := s.pluginRetries[row.id]
+	retry := s.refreshRetries[row.id]
 	firstFailure = retry.spec != row.rawSpec || retry.delay == 0
-	if firstFailure {
-		retry = pluginRefreshRetry{spec: row.rawSpec, delay: s.tick}
-	} else {
+	switch {
+	case firstFailure:
+		retry = refreshRetry{spec: row.rawSpec, delay: s.tick}
+	case row.partialBuild && progress > retry.progress:
+		retry.delay = s.tick
+	default:
 		retry.delay = min(retry.delay*2, maxDelay)
 	}
+	retry.progress = max(retry.progress, progress)
 	retry.next = s.now().Add(retry.delay)
-	s.pluginRetries[row.id] = retry
+	s.refreshRetries[row.id] = retry
 	return firstFailure
+}
+
+// noteAsked remembers that a queued rebuild was tried: it goes first once, and
+// then waits as any other try.
+func (s *Service) noteAsked(id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if retry, ok := s.refreshRetries[id]; ok {
+		retry.asked = true
+		s.refreshRetries[id] = retry
+	}
 }
 
 // dueScan keeps each collection's next deadline in display order. Reaching
@@ -274,6 +310,9 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		perAddonLimit = defaultMaxPluginBuildsPerTick
 	}
 	addonBuilds := map[string]int{}
+	// A long list takes minutes: the other collections go first.
+	deadlines = slices.Clone(deadlines)
+	slices.SortStableFunc(deadlines, func(a, b collectionDeadline) int { return longListTurn(rows[a.id]) - longListTurn(rows[b.id]) })
 	built := 0
 	attempted := false
 	for _, deadline := range deadlines {
@@ -307,11 +346,9 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			noteDue(row.id, time.Time{})
 			continue
 		}
-		if addonID != "" {
-			if retry, waiting := s.pluginRefreshRetry(row); waiting {
-				noteDue(row.id, retry)
-				continue
-			}
+		if retry, waiting := s.nextRefresh(row); waiting && (!forced || !row.partialBuild || retry.asked) {
+			noteDue(row.id, retry.next)
+			continue
 		}
 		if attempted && spacing > 0 && !schedule.Wait(ctx, time.Now, spacing) {
 			break
@@ -328,6 +365,9 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			addonBuilds[addonID]++
 		}
 		if err != nil {
+			if forced {
+				s.noteAsked(row.id)
+			}
 			noteDue(row.id, time.Time{})
 			if addonID == "" && ctx.Err() == nil {
 				s.log.Warn("collections: refresh failed", "collection", row.spec.Name, "err", err)
@@ -360,6 +400,13 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		s.recordScan(next)
 	}
 	return built
+}
+
+func longListTurn(row *specRow) int {
+	if row != nil && longListSource(row.spec) {
+		return 1
+	}
+	return 0
 }
 
 func (s *Service) due(row *specRow) bool {

@@ -389,6 +389,7 @@ func (p *torrin) Link(ctx context.Context, h Handle) (DirectLink, error) {
 }
 
 func (p *torrin) Remove(ctx context.Context, id string) error {
+	k := p.api.keepKnown() // before the request: this account's
 	if id == "" {
 		return nil
 	}
@@ -408,6 +409,7 @@ func (p *torrin) Remove(ctx context.Context, id string) error {
 	}
 	if err == nil || errors.Is(err, ErrGone) {
 		p.list.forget(id)
+		k.forget(ObservedTorrent, id, p.opts.Now())
 	}
 	return err
 }

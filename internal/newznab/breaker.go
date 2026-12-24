@@ -475,3 +475,6 @@ func backgroundFlight(ctx context.Context) bool {
 func keepFlight(ctx context.Context) bool {
 	return core.KeepWork(ctx)
 }
+
+// keepFlightKey starts the key of a Keep download's flight.
+const keepFlightKey = "keep\x00"
