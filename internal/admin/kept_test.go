@@ -37,6 +37,7 @@ type keptFixture struct {
 	names map[core.RatingKey]*core.Title
 	off   bool          // Keep is switched off
 	asks  *atomic.Int64 // the milliseconds of the store's clock, once somebody asked
+	cfg   *config.Store
 	// as is the token of a new administrator with those permissions.
 	as func(name, permissions string) string
 }
@@ -124,7 +125,7 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 		c.Debrid.Providers = []config.DebridProvider{{ID: "deb-1", Kind: config.DebridRealDebrid, Name: "Home", APIKey: "k1", Enabled: true},
 			{ID: "deb-2", Kind: config.DebridTorBox, APIKey: "k2", Enabled: true}}
 	})
-	f.svc = svc
+	f.svc, f.cfg = svc, cfg
 	f.h = admin.NewHandler(admin.Deps{Config: cfg, Kept: svc, Admins: roles, IdentityGrants: grants,
 		ResolveOwnerToken: func(_ context.Context, s string) (*core.User, error) {
 			return &core.User{ID: 44, IsOwner: s == "owner"}, nil

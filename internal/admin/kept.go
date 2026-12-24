@@ -46,6 +46,7 @@ var keptErrors = []struct {
 	{[]error{errKeptSet}, http.StatusConflict, "changed", "What this account reports has changed since the list was loaded. Load it again."},
 	{[]error{errKeptShow}, http.StatusBadRequest, "kind_not_supported", "This is only possible for a show."},
 	{[]error{errKeptEdited}, http.StatusConflict, "changed", "This show was changed since it was loaded. Load it again."},
+	{[]error{keep.ErrProfileGone}, http.StatusConflict, "profile_gone", "The library profile this title is kept with is not there any more. Choose another one for it under Releases, Profiles."},
 	{[]error{keep.ErrNoProfile}, http.StatusBadRequest, "invalid_request", "There is no library profile of that name."},
 	{[]error{keep.ErrNotLoaded}, http.StatusConflict, "not_loaded", "The episodes of this show are not known just now, so nothing can be taken away. Try again later."},
 	{[]error{keep.ErrNotCatalogued}, http.StatusNotFound, "not_found", "That show is not in the catalogue."},
@@ -137,6 +138,8 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 		out, err = h.keptSeasonCandidates(r, p)
 	case path == "/api/kept/{key}/pick":
 		out, err = h.keptPick(r, p)
+	case path == "/api/kept/profiles":
+		out, err = h.keptProfiles(r, p)
 	case path == "/api/kept/confirm-loss":
 		out, err = h.keptConfirmLoss(r, p)
 	case read:
@@ -413,7 +416,13 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if out["attentionLists"] = asks; asks > 0 && out["attention"] != nil {
+	out["attentionLists"] = asks
+	gone, err := s.Store.ProfilesGone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out["attentionProfiles"] = len(gone)
+	if asks+len(gone) > 0 && out["attention"] != nil {
 		out["attention"] = true
 	}
 	return out, nil
@@ -446,6 +455,11 @@ func (h *Handler) keptList(r *http.Request, p keep.Principal, limit int, details
 		return nil, err
 	}
 	out["attentionLists"] = asks
+	gone, err := h.deps.Kept.Store.ProfilesGone(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	out["attentionProfiles"] = len(gone)
 	accounts, frozen := h.keptAccounts(), []any{}
 	for _, a := range list.Frozen {
 		account := map[string]any{"service": accounts[a.ProviderID][1], "missing": a.Missing, "failed": a.Failed}

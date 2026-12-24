@@ -133,6 +133,27 @@ Keep is on.
 | `POST /ether/api/kept/{key}/pick` | Picks a release from the title's candidate review |
 | `DELETE /ether/api/kept/{key}/pick` | Drops the title's pick |
 | `POST /ether/api/kept/confirm-loss` | The owner accepts what a frozen account has lost |
+| `GET /ether/api/kept/profiles` | Counts what is kept with each quality profile |
+
+A keep names its quality profile. `GET /ether/api/kept/profiles` returns `profiles`,
+each with its `name`, how many `titles` (films and episodes) and `shows` are kept with
+it, how many titles of an import from Sonarr or Radarr are still to be (`imports`), and
+`gone`, true when there is no such profile and none has taken its place. Nothing is
+searched for the titles of such a one, and they keep their copies; a Search answers
+HTTP 409 with code `profile_gone`.
+
+A save of the settings that renames or removes a profile says so in the `quality`
+section, with `formerProfiles`: `[{"from":"HD","to":"Full HD"}]`. `from` is not a profile
+after the save and `to` is one, or it is refused as invalid. Kept titles, shows and
+imports, the rules and the defaults then have `to`, and a stored list of candidates goes
+on counting after a rename. Nothing is searched because of it. The server keeps the
+entries, says itself whether one is `renamed`, and does not need them to be sent again.
+An entry can also name a profile that has been gone for long: that is how its titles
+get another one. Without an entry a save that takes a name away with which something is
+kept answers HTTP 409 with code `profile_in_use` and the numbers in `profiles`, and
+saves nothing. HTTP 503 with code `profile_use_unknown` means that the numbers could not
+be read. An answer with `profilesFollow` means that the save counts, and that the titles
+get the new name a little later.
 
 When too much of what is kept on an account is missing at once, or the
 account lists nothing at all, the account is frozen: none of its copies is
@@ -223,8 +244,9 @@ returned. The episodes that only a kept show keeps are one entry there, the
 show's: its `kind` is `show`, `warnings` says how many of them need the owner,
 and `titles` has one of them with its `title`, `season` and `episode`. This
 older list has no other shows. The list also has `attention`, true when such a title needs the
-owner, an account is frozen or a kept list asks, and `attentionLists`, how many lists
-ask. The paged list has `attentionLists` too. While an upgrade is
+owner, an account is frozen, a kept list asks or a profile is gone, `attentionLists`, how
+many lists ask, and `attentionProfiles`, how many names of profiles are gone that
+something is kept with. The paged list has the last two too. While an upgrade is
 still building that view, `attention` is left out and `attentionPending` is
 true; the rest of the list is unchanged and `attention=1` answers HTTP 503
 with code `keep_upgrading`. Until the upgrade has built the index the list

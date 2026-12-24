@@ -1148,6 +1148,18 @@ see the titles as available. Watch them through Ether with your Plex client, or
 open the imported links in a player that supports `.strm`.
 [Connection and Docker settings](hosting.md#let-ether-handle-downloads)
 
+### Rename or remove a profile
+
+Rules, defaults and the titles you keep follow a new name. If you remove a profile that
+something uses, Ether asks which one is used instead and says how many kept titles have
+it. They keep their copies, and no search starts: from then on the other profile says
+what is better.
+
+If a profile disappears in another way, for example because older settings were restored,
+**Releases › Profiles** names it at the top, and Ether sends you a notification. Its
+kept titles keep their copies, but nothing is looked for until you choose another
+profile for them there.
+
 ## Import a quality profile
 
 Coming from Radarr, Sonarr, or another guide? Open **Releases › Profiles** and

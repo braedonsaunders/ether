@@ -102,6 +102,9 @@ func keptEvent(alert keep.Alert, service string, names map[core.RatingKey]core.T
 			lines = append(lines, fmt.Sprintf("And %d more.", more))
 		}
 		lines = append(lines, "Ether gets nothing until you say yes.")
+	case keep.AlertProfile:
+		e.Title = "A quality profile of kept titles is not there any more"
+		lines = append(lines, keptCount(alert.Count, "kept title or show has", "kept titles and shows have")+" the profile "+textclip.Runes(alert.Profile, 120)+". Ether keeps the copies and looks for nothing until you choose another profile for them in Ether, under Releases, Profiles.")
 	default:
 		e.Title = keptCount(alert.Count, "kept title needs you", "kept titles need you")
 		for _, t := range alert.First {

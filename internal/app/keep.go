@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +30,7 @@ func (a *App) initKeep(installID string) {
 	a.keepNZBTurn = match.NewNZBTurn()
 	store := keep.NewStore(a.db, nil)
 	store.IndexList(a.keptAccounts)
+	store.SetProfiles(a.profileLeads)
 	store.SetRepairs(keep.RepairEnv{
 		TakesAdds: func(provider string) bool { return a.debrid != nil && a.debrid.KeepTakesAdds(provider) },
 		Takers: func() []string {
@@ -60,8 +62,9 @@ func (a *App) initKeep(installID string) {
 	}
 	addsOn := func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
 	a.keepRunner = runner.Runner{Store: store, Catalogue: &kept, Cluster: a.cluster, Enabled: a.keepOn,
-		NewPass: func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
-		AddsOn:  addsOn,
+		NewPass:  func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
+		AddsOn:   addsOn,
+		Profiles: a.formerProfiles,
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
 			return a.catalog.StoredEpisodeList(ctx, show)
 		}},
@@ -133,9 +136,20 @@ func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
 // begins to watch feeds: a loop without a season to look at sleeps until then.
 func (a *App) watchKeep() {
 	var was, watched atomic.Bool
+	names := profileNames(a.cfg.Read())
 	was.Store(a.keepOn())
 	watched.Store(a.watchesFeeds())
-	a.cfg.Subscribe(func(config.Config) {
+	var mu sync.Mutex
+	a.cfg.Subscribe(func(c config.Config) {
+		// A profile came or went: titles may have one to follow, or none any more.
+		mu.Lock()
+		now := profileNames(c)
+		moved := !slices.Equal(now, names)
+		names = now
+		mu.Unlock()
+		if moved {
+			a.keepRunner.Store.Changed(context.Background())
+		}
 		if on := a.watchesFeeds(); watched.Swap(on) != on && on {
 			a.keepRunner.Store.Changed(context.Background())
 		}
@@ -149,6 +163,28 @@ func (a *App) watchKeep() {
 // keptLists is the work for lists, and for watchlists that ask.
 func (a *App) keptLists(leader *keep.Store, addsOn func() bool) *keep.Lists {
 	return &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
+}
+
+// profileNames are the names of c's profiles and what the former ones lead to.
+func profileNames(c config.Config) (out []string) {
+	for _, p := range c.Quality.Profiles {
+		out = append(out, p.Name)
+	}
+	for _, f := range c.Quality.Leading() {
+		out = append(out, f.From+"\x00"+f.To)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// formerProfiles is what kept titles with a profile that is gone get in its place.
+func (a *App) formerProfiles() (out []keep.ProfileMove) { return admin.ProfileMoves(a.cfg.Read()) }
+
+// profileLeads reports whether name is a profile's, or a former one's that leads to one.
+func (a *App) profileLeads(name string) bool {
+	q := a.cfg.Read().Quality
+	_, ok := core.FindProfile(q.Profiles, name)
+	return ok || slices.ContainsFunc(q.Leading(), func(f config.FormerProfile) bool { return f.From == name })
 }
 
 // seasonSearchable reports whether the sources can be asked for the episode's
