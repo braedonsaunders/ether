@@ -163,7 +163,7 @@ func (s *Service) evaluatedMembers(pb *pendingBuild) *memberSet {
 		changedAt = pb.at
 	}
 	return &memberSet{keys: res.keys, personal: res.personal, personalX: res.personalX, unshared: res.unshared, spec: pb.row.spec,
-		builtAt: pb.at, changedAt: changedAt, hash: res.hash, loadedAt: s.now(), partialBuild: res.partialList != ""}
+		builtAt: pb.at, changedAt: changedAt, hash: res.hash, loadedAt: s.now(), partialBuild: res.incomplete, progress: res.progress()}
 }
 
 // saveDetached stores pb as a background turn. A build of the same row
