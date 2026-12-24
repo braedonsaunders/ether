@@ -563,9 +563,13 @@ fails.
 Search for a title that is `ready` looks for a better copy, by the title's quality
 profile: one search, then at most three adds or checks of Usenet releases, best first.
 A better release takes the place of the copy once it is on an account, or proven whole
-on Usenet; until then, and if there is none, the title stays as it is. It never goes
-back to a release it let go that way. Of the search the title shows only `searching`
-in its `upgrade`: it stays
+on Usenet; until then, and if there is none, the title stays as it is. A release of
+another cut is never better: an Extended copy gives way to a better Extended one alone,
+and a copy without such a word to one without. Theatrical, Remastered, Restored,
+Criterion, Anniversary Edition, IMAX and Open Matte are no other cut; any other word
+before "Cut" is one ("US Cut"). A workprint is an early copy, as a cinema recording
+is, and gives way to any real release. It never goes back to a release it let go that
+way. Of the search the title shows only `searching` in its `upgrade`: it stays
 `ready`, without a `job`, a warning or an alert, whatever comes of it, the `batch` that
 Search returned is not among the `batches`, and Retry answers `not_eligible`. Its `history`
 says how it went. It waits for no account to have room, and ends after a day at the

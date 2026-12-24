@@ -47,11 +47,15 @@ func (w *copyHousehold) term() {
 	w.seasons.Better = func(_ *core.Title, _ string, held, c core.KeepCopy) (core.KeepComparison, error) {
 		w.compared++
 		h, r := releaseparse.Parse(held.Name), releaseparse.Parse(c.Name)
+		was, _ := releaseparse.ReleaseCut(held.Name, "", nil)
+		cut, said := releaseparse.ReleaseCut(c.Name, "", nil)
 		switch {
 		case w.fails != nil:
 			return core.KeepComparison{}, w.fails
 		case w.off:
 			return core.KeepComparison{Why: core.KeepWhyOff}, nil
+		case cut != was && (said || r.Height > 0):
+			return core.KeepComparison{Why: core.KeepWhyOtherCut}, nil
 		case r.Height == 0:
 			return core.KeepComparison{Why: core.KeepWhyUnknownCandidate}, nil
 		case r.Height > h.Height:
@@ -669,6 +673,7 @@ func TestCopyIsJudgedByAllNames(t *testing.T) {
 		{"better by that as well", "Series.Number1.S01E01.2160p.WEB.H264-GRP", "x"},
 		{"it says less", "Series.Number1.S01E01.WEB.H264-GRP", "x"},
 		{"as good by a name that the rule leaves out", "Series.Number1.HDCAM.1080p.H264-GRP", ""},
+		{"another cut by a name that says no more", "Series.Number1.S01E01.EXTENDED", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newCopyHousehold(t)
@@ -685,6 +690,19 @@ func TestCopyIsJudgedByAllNames(t *testing.T) {
 				w.wants("offered", tc.want)
 			}
 		})
+	}
+}
+
+// A name that says nothing at all of the torrent does not keep a better Extended from an
+// Extended copy, and one that says another cut does.
+func TestExtendedCopyIsJudgedByAllNames(t *testing.T) {
+	for other, want := range map[string][]string{"Series.Number1.S01E01": {"x"}, "Series.Number1.S01E01.THEATRICAL": nil} {
+		w := newCopyHousehold(t)
+		w.has(core.EpisodeKey(1, 1, 2), "Series.Number1.S01E02.EXTENDED.1080p.WEB.H264-GRP")
+		w.brings("x", "one", "Series.Number1.S01E02.EXTENDED.2160p.WEB.H264-GRP", 1)
+		w.brings("x", "two", other, 1)
+		w.told()
+		w.wants("with "+other, want...)
 	}
 }
 
