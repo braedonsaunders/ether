@@ -97,11 +97,15 @@ const (
 )
 
 // listedRows is one row per hash of a listing: the copy that is furthest,
-// and of several the largest, which has the most files.
+// and of several the largest, which has the most files. The state of one the
+// listing contradicts itself about is unknown (Contradicted).
 func listedRows(o Observation) map[string]ObservedItem {
-	rank := map[ObservedState]int{ObservedFailed: 1, ObservedUnknown: 2, ObservedTransfer: 3, ObservedAwaitSelection: 4, ObservedFinished: 5}
+	rank := map[ObservedState]int{ObservedFailed: 1, ObservedTooLarge: 1, ObservedUnknown: 2, ObservedTransfer: 3, ObservedAwaitSelection: 4, ObservedFinished: 5}
 	out := make(map[string]ObservedItem, len(o.Rows))
 	for _, row := range o.Rows {
+		if o.Contradicted(row) {
+			row.State = ObservedUnknown
+		}
 		if have, ok := out[row.Hash]; !ok || cmp.Or(cmp.Compare(rank[row.State], rank[have.State]), cmp.Compare(o.Display[row].Size, o.Display[have].Size)) > 0 {
 			out[row.Hash] = row
 		}
@@ -151,7 +155,7 @@ func (s *Service) RestoreActions(ctx context.Context, o Observation) (map[string
 			if claim != "" {
 				out[hash] = RestoreActSelect
 			}
-		case row.State == ObservedFailed:
+		case row.State.Failed():
 			out[hash] = RestoreActFailed
 		case row.State == ObservedUnknown:
 			out[hash] = RestoreActUnknown
@@ -519,6 +523,9 @@ func (r *AccountRestore) Restore(hash, name string) (outcome RestoreOutcome, rea
 		Purpose: purposeAccountRestore,
 		Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: name},
 		run:     r,
+		// The item stays whether it is cached or not: this agreement decides,
+		// not whether an uncached trial would be removed again.
+		AllowDownload: func() bool { return r.mayDownload() == nil },
 		Authorize: func(ctx context.Context, d KeepDispatch) error {
 			if !d.CachedOnly || d.ClaimID == "" {
 				return errRestoreRecord
@@ -529,6 +536,17 @@ func (r *AccountRestore) Restore(hash, name string) (outcome RestoreOutcome, rea
 	})
 	if rcpt.Sent {
 		r.sent++
+	}
+	if KeepHeld(err) && !r.reread[hash] {
+		// The account has it after all: added since the listing, or under an
+		// item an earlier answer meant. A new listing names it.
+		r.reread[hash], r.listing = true, nil
+		if err := r.haveListing(); err != nil {
+			return RestoreSkipped, err, err
+		}
+		if row, ok := r.listing.items[hash]; ok {
+			return r.onAccount(row, name)
+		}
 	}
 	outcome, reason, stop = r.result(r.outcome(hash, name, rcpt, selected, err))
 	if (rcpt.Sent || rcpt.ItemID != "") && !outcome.OpenAfter(stop) {
@@ -564,27 +582,28 @@ func (r *AccountRestore) maySelect(hash string, selected *bool) func(context.Con
 
 // onAccount answers for a hash the account lists. An item a restore added
 // is read now, and gets its files chosen when they are not; anybody else's
-// is left as it is.
+// is left as it is, and read only when the listing does not know its state.
 func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcome, error, error) {
 	claim := ""
-	if r.selects() && row.State != ObservedFinished && row.State != ObservedFailed {
+	if r.selects() && row.State != ObservedFinished && !row.State.Failed() {
 		var err error
 		if claim, err = r.s.restoreClaim(r.ctx, r.e.accountFP(), row); err != nil {
 			return RestoreSkipped, err, err
 		}
 	}
-	if claim == "" && !r.listing.unread[row.Hash] {
-		switch row.State {
-		case ObservedFinished:
+	sent := claim != "" || r.listing.unread[row.Hash]
+	if !sent && row.State != ObservedUnknown {
+		switch {
+		case row.State == ObservedFinished:
 			return r.present(row, name)
-		case ObservedFailed:
+		case row.State.Failed():
 			return RestoreFailed, errRestoreFailed, nil
-		case ObservedAwaitSelection:
+		case row.State == ObservedAwaitSelection:
 			return RestoreWaiting, errRestoreNotOurs, nil
 		}
 		return RestoreUnfinished, errRestoreUnfinished, nil
 	}
-	outcome, err := r.judge(row.Hash, name, row.ID, true, false, nil)
+	outcome, err := r.judge(row.Hash, name, row.ID, sent, false, nil)
 	if claim == "" || outcome != RestoreChoosing || r.listing.items[row.Hash].State != ObservedAwaitSelection {
 		return r.result(outcome, err)
 	}
@@ -638,6 +657,9 @@ func (r *AccountRestore) present(row ObservedItem, name string) (RestoreOutcome,
 
 // result settles a row's outcome with the error its steps ended with.
 func (r *AccountRestore) result(outcome RestoreOutcome, err error) (RestoreOutcome, error, error) {
+	if errors.Is(err, errKeepTrialStays) || errors.Is(err, errKeepDownloadOff) && !errors.Is(err, errKeepPrivate) {
+		err = fmt.Errorf("%w: %w", ErrRestoreDownloads, err)
+	}
 	restored := outcome == RestoreAdded || outcome == RestorePresent
 	if !restored && err == nil {
 		err = errKeepLookupAnswer
@@ -656,9 +678,9 @@ func (r *AccountRestore) result(outcome RestoreOutcome, err error) (RestoreOutco
 		return outcome, errRestoreTaken, errRestoreTaken
 	case passing(err):
 		return outcome, err, err // nothing was sent: the run waits, the row stays open
-	case errors.Is(err, ErrRestorePrivate), errors.Is(err, core.ErrPrivateUncached):
+	case errors.Is(err, ErrRestorePrivate), errors.Is(err, errKeepPrivate), errors.Is(err, core.ErrPrivateUncached):
 		outcome, err = RestorePrivate, ErrRestorePrivate
-	case errors.Is(err, errKeepUnconfirmed), errors.Is(err, errRDAddUnconfirmed), errors.Is(err, errRestoreSentLately):
+	case errors.Is(err, errKeepUnconfirmed), errors.Is(err, errRDAddUnconfirmed), errors.Is(err, errRestoreSentLately), KeepHeld(err):
 		outcome = RestoreUnclear
 	case obstructed(err):
 		return outcome, err, cmp.Or[error](r.stopped(), restoreWait{err})
@@ -711,7 +733,7 @@ func (r *AccountRestore) judge(hash, name, id string, sent, selected bool, err e
 			return RestoreAdded, err
 		}
 		return RestorePresent, err
-	case known && state == ObservedFailed:
+	case known && state.Failed():
 		return RestoreFailed, cmp.Or(err, errRestoreFailed)
 	case known && state == ObservedAwaitSelection && errors.Is(err, ErrRestorePrivate):
 		return RestoreWaiting, ErrRestorePrivate
@@ -734,6 +756,8 @@ func (r *AccountRestore) outcome(hash, name string, rcpt KeepReceipt, selected b
 		return r.judge(hash, name, rcpt.ItemID, rcpt.Sent, selected, err)
 	case rcpt.QueueID != "":
 		return RestoreUnfinished, err
+	case KeepHeld(err):
+		return RestoreUnclear, err // it is there, and no listing shows it
 	case !rcpt.Sent:
 		return RestoreSkipped, err
 	case rcpt.Outcome == KeepRejected:
@@ -745,7 +769,7 @@ func (r *AccountRestore) outcome(hash, name string, rcpt KeepReceipt, selected b
 // restoreStops reports an error of the account or of this server. Any
 // other is the row's own.
 func restoreStops(err error) bool {
-	if errors.Is(err, errKeepMarked) {
+	if errors.Is(err, errKeepMarked) || KeepHeld(err) {
 		return false
 	}
 	var wait *core.SourceCooldownError
@@ -785,7 +809,7 @@ const RestoreRetry = 30 * time.Second
 // Play on the account, or a request that got no answer. The caller must
 // know that nothing was sent.
 func passing(err error) bool {
-	if err == nil || errors.Is(err, errKeepMarked) || errors.Is(err, ErrAuth) || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, errKeepMarked) || KeepHeld(err) || errors.Is(err, ErrAuth) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	for _, w := range []error{ErrRateLimited, core.ErrBudgetExhausted, core.ErrDebridThrottled, core.ErrDebridAddPaced, core.ErrWaitingForSlot,

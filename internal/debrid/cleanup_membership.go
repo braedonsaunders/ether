@@ -42,7 +42,8 @@ const (
 	// CleanupStays: found by RemoveDuplicate only: no other copy makes up
 	// for this one.
 	CleanupStays CleanupReason = "the copy that stays"
-	// CleanupKeptCopy: Keep holds this hash as another item.
+	// CleanupKeptCopy: Keep holds this hash as another item, which is there and
+	// finished as well. Without that one this is what the title has: CleanupKept.
 	CleanupKeptCopy CleanupReason = "copy of a kept item"
 	// CleanupUsedBefore: Ether added or opened the item once and nothing of
 	// that is still open.
@@ -192,7 +193,9 @@ func (s *Service) cleanupReady(ctx context.Context) error {
 // cleanupRows is the one rule for a removal the owner asked for: the
 // preview, and both checks of a removal, ask it. It returns one result per
 // row, in order, and an error when anything could not be read. claim is the
-// removal's own record, which is no reason. No provider reads.
+// removal's own record, which is no reason. beside are finished copies of the
+// rows' torrents that are on the account now and are not among the rows. No
+// provider reads.
 //
 // It asks what automatic removal asks (claims of others, recorded
 // adoptions, Keep's protection), of every account, and adds what matters
@@ -202,7 +205,7 @@ func (s *Service) cleanupReady(ctx context.Context) error {
 //
 // A pin or an owner choice written in the moment between the last of these
 // reads and the delete is not locked out.
-func (s *Service) cleanupRows(ctx context.Context, o Observation, src CleanupSources, claim string) ([]CleanupUse, error) {
+func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []ObservedItem, src CleanupSources, claim string) ([]CleanupUse, error) {
 	if err := s.cleanupReady(ctx); err != nil {
 		return nil, err
 	}
@@ -252,14 +255,21 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, src CleanupSou
 	if err := s.cleanupPast(ctx, o, past); err != nil {
 		return nil, err
 	}
-	kept, err := s.cleanupKept(ctx, e, o.Rows, src, claim)
+	there := slices.Concat(o.Rows, beside)
+	kept, err := s.cleanupKept(ctx, e, there, src, claim)
 	if err != nil {
 		return nil, err
+	}
+	stands := map[string]bool{} // the torrents whose kept item is there
+	for i, r := range there {
+		if kept[i] == CleanupKept && r.State == ObservedFinished && !o.Contradicted(r) {
+			stands[r.Hash] = true
+		}
 	}
 	out := make([]CleanupUse, len(o.Rows))
 	for i, r := range o.Rows {
 		out[i] = x.use(r)
-		if !cleanupTarget(e, r) {
+		if !cleanupTarget(e, r) || o.Contradicted(r) {
 			out[i].add(CleanupState)
 		}
 		switch added := o.Display[r].Added; {
@@ -267,6 +277,9 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, src CleanupSou
 			out[i].add(CleanupUndated)
 		case added.After(at.Add(-cleanupMinAge)):
 			out[i].add(CleanupRecent)
+		}
+		if kept[i] == CleanupKeptCopy && !stands[r.Hash] {
+			kept[i] = CleanupKept
 		}
 		if kept[i] == CleanupKept {
 			out[i].add(CleanupKept)
@@ -347,8 +360,8 @@ func cleanupHashClaimsSQL(accounts, n int) string {
 }
 
 // cleanupKept asks Keep about every row: CleanupKept for the item it
-// holds, CleanupKeptCopy where it holds the hash as another item, "" for
-// neither. No record of Keep is ruled out by its account.
+// holds, CleanupKeptCopy where it holds the hash as another item, wherever
+// that is (cleanupRows decides by it), "" for neither. No record of Keep is ruled out by its account.
 func (s *Service) cleanupKept(ctx context.Context, e *entry, items []ObservedItem, src CleanupSources, claim string) ([]CleanupReason, error) {
 	out := make([]CleanupReason, len(items))
 	each := make([]KeepRemoval, len(items))
@@ -614,7 +627,7 @@ func cleanupVaultSQL(n int) string {
 // cleanupTarget reports an item a removal can name exactly. AllDebrid
 // confirms only a finished item right before its delete.
 func cleanupTarget(e *entry, r ObservedItem) bool {
-	if r.Kind != ObservedTorrent || !isInfoHashV1(r.Hash) || len(r.ID) > 256 || !keepAddressable(e.p, r.ID) || r.State != ObservedFinished && r.State != ObservedFailed {
+	if r.Kind != ObservedTorrent || !isInfoHashV1(r.Hash) || len(r.ID) > 256 || !keepAddressable(e.p, r.ID) || r.State != ObservedFinished && !r.State.Failed() {
 		return false
 	}
 	switch e.p.(type) {

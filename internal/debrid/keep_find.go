@@ -158,6 +158,12 @@ func keepForget(p Provider, id string) {
 	}
 }
 
+// keepGone drops all that is remembered of an item that is gone.
+func (s *Service) keepGone(e *entry, id string) {
+	keepForget(e.p, id)
+	e.keepKnown().gone(id, s.now())
+}
+
 // keepReclaim is reclaimOrFind for a Keep add that cannot use item stale:
 // before one is added, Ether looks for another item of the hash (keepLook).
 // The memory of an item that is gone or failed is dropped, and the newest page
@@ -169,8 +175,7 @@ func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string,
 	if leftover {
 		not = ""
 	} else {
-		keepForget(e.p, stale)
-		k.gone(stale, s.now())
+		s.keepGone(e, stale)
 	}
 	found, _ := k.find(e.p, hash, not)
 	if found.id == "" || found.waits {

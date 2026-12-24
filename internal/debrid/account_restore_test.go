@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -251,7 +252,11 @@ func (r *restoreRig) serve(q *http.Request) (int, string) {
 	case obsEmpty[path] != "":
 		r.lists++
 		var rows []string
-		for _, it := range r.items {
+		items := r.items
+		if limit, _ := strconv.Atoi(q.URL.Query().Get("limit")); limit > 0 && len(items) > limit {
+			items = items[len(items)-limit:] // the newest
+		}
+		for _, it := range items {
 			row := r.row(it)
 			if r.kind == config.DebridRealDebrid {
 				row, _, _ = strings.Cut(row, `,"files"`)
@@ -1292,6 +1297,84 @@ func TestRestoreListedStates(t *testing.T) {
 	}
 }
 
+// An item that ended because it is too large has failed like any other.
+func TestRestoreTooLarge(t *testing.T) {
+	r := newRestoreRig(t, store.OpenTest(t), config.DebridAllDebrid)
+	r.items = []*restoredItem{{id: "700", hash: restoreHash, state: fmt.Sprint(adStatusTooLarge)}}
+	actions, err := r.RestoreActions(t.Context(), r.ObserveKeepAccount(t.Context(), "account", obsClock))
+	if err != nil || actions[restoreHash] != RestoreActFailed {
+		t.Errorf("action %q, %v", actions[restoreHash], err)
+	}
+	run := r.mustBegin()
+	if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreFailed || reason == nil || stop != nil || r.adds != 0 {
+		t.Errorf("listed: %s %v %v, %d adds", got, reason, stop, r.adds)
+	}
+	r.onAdd = func(hash string) (int, string) {
+		r.items = append(r.items, &restoredItem{id: "701", hash: hash, state: fmt.Sprint(adStatusTooLarge)})
+		return 200, `{"status":"success","data":{"magnets":[{"id":701,"hash":"` + hash + `","ready":false}]}}`
+	}
+	if got, reason, stop := run.Restore(strings.Repeat("ce", 20), "name"); got != RestoreFailed || reason == nil || stop != nil || r.adds != 1 {
+		t.Errorf("added: %s %v %v, %d adds", got, reason, stop, r.adds)
+	}
+}
+
+// A listing that contradicts itself about an item says only that it is there: the item is
+// asked for itself.
+func TestRestoreContradictedRow(t *testing.T) {
+	r := newRestoreRig(t, store.OpenTest(t), config.DebridTorBox)
+	r.items = []*restoredItem{{id: "700", hash: restoreHash, state: "downloading"}}
+	o := r.ObserveKeepAccount(t.Context(), "account", obsClock)
+	if len(o.Rows) != 1 {
+		t.Fatalf("%+v", o)
+	}
+	o.contradicted = map[keepRowKey]bool{{ObservedTorrent, "700"}: true}
+	if actions, err := r.RestoreActions(t.Context(), o); err != nil || actions[restoreHash] != RestoreActUnknown {
+		t.Errorf("action %q, %v", actions[restoreHash], err)
+	}
+	run := r.mustBegin()
+	run.Restore(strings.Repeat("ce", 20), "another") // reads the listing
+	r.items[0].state, r.adds = "cached", 0
+	run.listing.items = listedRows(o)
+	if got, reason, stop := run.Restore(restoreHash, "name"); got != RestorePresent || stop != nil || r.adds != 0 {
+		t.Errorf("%s %v %v, %d adds", got, reason, stop, r.adds)
+	}
+}
+
+// The provider says that it has the torrent already. A new listing then says
+// under which item; when none does, the row is unclear and the run goes on.
+// Neither says that the provider does not have it.
+func TestRestoreAlreadyThere(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state string // of the item that is there; "" is on no listing
+		want  RestoreOutcome
+	}{
+		{"finished", "cached", RestorePresent},
+		{"downloading", "downloading", RestoreUnfinished},
+		{"on no listing", "", RestoreUnclear},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRestoreRig(t, store.OpenTest(t), config.DebridTorBox)
+			run := r.mustBegin()
+			r.onAdd = func(hash string) (int, string) {
+				if tc.state != "" {
+					r.items = []*restoredItem{{id: "900", hash: hash, state: tc.state}}
+				}
+				return 400, `{"success":false,"error":"DUPLICATE_ITEM","detail":"exists","data":null}`
+			}
+			got, reason, stop := run.Restore(restoreHash, "name")
+			if got != tc.want || (reason == nil) != (got == RestorePresent) || stop != nil || r.adds != 1 {
+				t.Fatalf("%s, reason %v, stop %v, %d adds", got, reason, stop, r.adds)
+			}
+			run.Close()
+			// The answer is remembered, and is no wait of the account's.
+			if got, reason, stop := r.mustBegin().Restore(restoreHash, "name"); got != tc.want || stop != nil || r.adds != 1 {
+				t.Errorf("again %s, reason %v, stop %v, %d adds", got, reason, stop, r.adds)
+			}
+		})
+	}
+}
+
 // Real-Debrid and AllDebrid download what is no longer cached. With the
 // server's downloads off nothing is sent there without the agreement, also
 // when they go off during a run.
@@ -1517,11 +1600,17 @@ func TestRestoreWaitsForObstacles(t *testing.T) {
 				if strings.Contains(tc.name, "the add's") && r.kind == config.DebridTorBox {
 					t.Skip("an add there reads nothing first")
 				}
+				if strings.HasPrefix(tc.name, "an unreadable row") && r.kind == config.DebridRealDebrid {
+					t.Skip("an add there passes by a row it cannot read, beside one it can")
+				}
 				r.t = t
 				r.Service.Close()
 				r.start()
 				run := r.mustBegin()
 				hash, adds := fmt.Sprintf("%040x", 700+i), r.adds
+				if strings.Contains(tc.name, "the add's") {
+					r.now = r.now.Add(keepPageLife) // an add asks for the newest page again
+				}
 				tc.set(true)
 				got, reason, stop := run.Restore(hash, "name")
 				at, waits := RestoreGoesOn(stop, r.now)
@@ -1570,6 +1659,12 @@ func TestRestoreUnsent(t *testing.T) {
 		"core.ErrNotCached":       {core.ErrNotCached, unavailable},
 		"core.ErrReleaseRejected": {core.ErrReleaseRejected, refused},
 		"core.ErrPrivateUncached": {core.ErrPrivateUncached, private},
+		"errKeepPrivate":          {errKeepPrivate, private},
+		"errKeepPrivateSelect":    {errKeepPrivateSelect, private},
+		"errItemEnded":            {errItemEnded, unavailable},
+		// The account has it, and no listing showed it.
+		"errKeepHeld":            {errKeepHeld, unclear},
+		"errKeepHeld until then": {&core.SourceCooldownError{Until: time.Unix(2000000000, 0), Cause: errKeepHeld}, unclear},
 		// An add of the torrent may be out.
 		"errKeepUnconfirmed":   {errKeepUnconfirmed, unclear},
 		"errRDAddUnconfirmed":  {errRDAddUnconfirmed, unclear},
@@ -1583,6 +1678,13 @@ func TestRestoreUnsent(t *testing.T) {
 		"ErrTransport":              {ErrTransport, waits},
 		"ErrTransient":              {ErrTransient, waits},
 		"ErrPending":                {ErrPending, waits},
+		"errListOpen":               {errListOpen, waits},
+		"errKeepRow":                {errKeepRow, waits},
+		"errKeepListChanged":        {errKeepListChanged, waits},
+		"errRDRowUnread":            {errRDRowUnread, waits},
+		"errRDHeadUnread":           {errRDHeadUnread, waits},
+		"ErrFilesIncomplete":        {ErrFilesIncomplete, waits},
+		"errKeepUnusable":           {errKeepUnusable, waits},
 		"errProviderCredentialEcho": {errProviderCredentialEcho, waits},
 		"errClaimBusy":              {errClaimBusy, waits},
 		"ErrRateLimited":            {ErrRateLimited, waits},
@@ -1605,6 +1707,9 @@ func TestRestoreUnsent(t *testing.T) {
 		"a deadline":                {context.DeadlineExceeded, waits},
 		// Of the account or this server, until somebody acts.
 		"ErrAuth":                 {ErrAuth, stops},
+		"errKeepLogin":            {errKeepLogin, stops},
+		"errKeepTrialStays":       {errKeepTrialStays, stops},
+		"errKeepDownloadOff":      {errKeepDownloadOff, stops},
 		"ErrStoredLimit":          {ErrStoredLimit, stops},
 		"errAddsPaused":           {errAddsPaused, stops},
 		"ErrKeepAddsOff":          {ErrKeepAddsOff, stops},
@@ -1648,6 +1753,7 @@ func TestRestoreUnsent(t *testing.T) {
 		errMalformedProviderLink errMissingContentRange errNoUsableNonVideo errNoVideo errOtherItem errRDGoneListed
 		errRDNoLink errRemovalKept errRemovalQuery errRestoreChoice errRestoreConverting errRestoreFailed
 		errRestoreNotOurs errRestoreUnfinished errRunCancelled errSelectionMismatch errSpeedDialBusy
+		errKeepDead errKeepInHistory errKeepLeftover errKeepReadSlow ErrKeepRequestsSpent
 	`)
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
 		run := r.mustBegin()

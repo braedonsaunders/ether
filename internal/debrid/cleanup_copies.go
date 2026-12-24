@@ -199,6 +199,31 @@ func (p *CleanupPreview) spare(ctx context.Context, e *entry, row int, files []K
 	return false, nil
 }
 
+// beside lists the other finished copies of row's torrent that are on the
+// account now, if Keep holds the torrent as another item: only next to that one
+// is row a copy (cleanupRows).
+func (p *CleanupPreview) beside(ctx context.Context, e *entry, row int) (out []ObservedItem, err error) {
+	rows := p.copies(row)
+	if len(rows) < 2 {
+		return nil, nil
+	}
+	held, err := p.service.cleanupKept(ctx, e, p.reading.Rows[row:row+1], p.sources, newClaimID())
+	if err != nil || held[0] != CleanupKeptCopy {
+		return nil, err
+	}
+	for _, i := range rows {
+		if i == row || p.reading.Rows[i].State != ObservedFinished {
+			continue
+		}
+		if ok, err := p.there(ctx, e, i); err != nil {
+			return nil, err
+		} else if ok {
+			out = append(out, p.reading.Rows[i])
+		}
+	}
+	return out, nil
+}
+
 // lastCopy reports that this preview showed more than one copy of row's
 // torrent and none is left that makesUp for row, which has files. The other
 // copies are read now: another preview may have removed them.
@@ -230,6 +255,7 @@ func (p *CleanupPreview) there(ctx context.Context, e *entry, row int) (bool, er
 	}
 	switch got.Answer {
 	case KeepGone:
+		p.service.keepGone(e, item.ID)
 		p.mu.Lock()
 		if p.results[row].Outcome == "" {
 			p.results[row] = CleanupResult{Outcome: CleanupGone}

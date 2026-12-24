@@ -204,6 +204,7 @@ func (k *keepKnown) took(p Provider, o Observation, began, now time.Time) *keepS
 	for _, r := range taken.known {
 		taken.byHash[r.Hash] = append(taken.byHash[r.Hash], r)
 	}
+	taken.Display = nil // for the owner who asked for this reading; never held
 	if o.At.IsZero() {
 		return taken
 	}

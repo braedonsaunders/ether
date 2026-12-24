@@ -597,7 +597,7 @@ func cleanupCases() []cleanupCase {
 			r.keep = func(KeepRemoval) (bool, error) { return true, nil }
 		}},
 		{"kept", CleanupKept, nil, func(r *cleanupRig) { r.keep = func(KeepRemoval) (bool, error) { return true, nil } }},
-		{"copy of a kept item", CleanupKeptCopy, nil, func(r *cleanupRig) {
+		{"what a kept title has, under another id", CleanupKept, nil, func(r *cleanupRig) {
 			r.keep = func(i KeepRemoval) (bool, error) { return !i.ThisItem, nil }
 		}},
 		{"Keep unreadable", "", errCleanupTest, func(r *cleanupRig) {
@@ -671,7 +671,7 @@ func TestCleanupOutcomes(t *testing.T) {
 			for _, this := range []bool{true, false} {
 				r.keep = func(i KeepRemoval) (bool, error) { return this || !i.ThisItem, nil }
 				_, _, uses, err := r.PreviewCleanup(t.Context(), "account", r.sources())
-				if err != nil || !slices.Contains(uses[0].Reasons, CleanupRecent) || slices.Contains(uses[0].Reasons, CleanupKept) != this || slices.Contains(uses[0].Reasons, CleanupKeptCopy) {
+				if err != nil || !slices.Contains(uses[0].Reasons, CleanupRecent) || !slices.Contains(uses[0].Reasons, CleanupKept) || slices.Contains(uses[0].Reasons, CleanupKeptCopy) {
 					t.Fatalf("new and kept %t: %+v %v", this, uses, err)
 				}
 			}
@@ -783,7 +783,7 @@ func TestCleanupQueries(t *testing.T) {
 		}
 		ctx, stats := store.WithQueryStats(t.Context())
 		began := time.Now()
-		uses, err := r.cleanupRows(ctx, many, r.sources(), "claim")
+		uses, err := r.cleanupRows(ctx, many, nil, r.sources(), "claim")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -836,6 +836,107 @@ var errCleanupTest = errors.New("unreadable")
 func (r *cleanupRig) vault(source string, chosen int) {
 	r.t.Helper()
 	r.exec(`INSERT INTO vault_releases(key,kind,name,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info,owner_match) VALUES(?,'torrent','','',0,0,0,0,0,0,'',0,0,0,'',?,1,1,0,'','{}',?)`, "bt:"+r.hash, source, chosen)
+}
+
+// Rows of one id that contradict each other say only that something is there:
+// none of them goes. What a reading shows of names and dates is for who asked,
+// and is not held in memory for the next ones.
+func TestCleanupContradictedRow(t *testing.T) {
+	r := newCleanupRig(t, store.OpenTest(t), config.DebridTorBox, 1)
+	o := r.ObserveKeepAccount(t.Context(), "account", obsClock)
+	if o.Err != nil || len(o.Rows) != 1 || len(o.Display) != 1 {
+		t.Fatalf("%+v", o)
+	}
+	if last := r.entryByID("account").keepKnown().lastReading(); last == nil || last.Display != nil {
+		t.Errorf("held in memory: %+v", last)
+	}
+	for _, twice := range []bool{false, true} {
+		o.contradicted = map[keepRowKey]bool{{ObservedTorrent, r.id}: twice}
+		_, uses, err := r.previewCleanup(t.Context(), o, r.sources())
+		if err != nil || uses[0].Protected() != twice || twice && !slices.Contains(uses[0].Reasons, CleanupState) {
+			t.Errorf("contradicted %t: %+v %v", twice, uses, err)
+		}
+	}
+}
+
+// An item is a copy of a kept one only as long as the kept one is there, finished: else
+// it is what the title has. That is asked for the preview and for the removal.
+func TestCleanupCopyOfAKeptItem(t *testing.T) {
+	db := store.OpenTest(t)
+	for i, kind := range cleanupKinds {
+		r := newCleanupRig(t, db, kind, 9900+10*i)
+		spare := &cleanupCopy{id: r.id + "1", state: r.state, added: r.added}
+		kept := &cleanupCopy{id: r.id + "2", state: r.state, added: r.added}
+		r.copies = []*cleanupCopy{spare, kept}
+		holds := func(i KeepRemoval) (bool, error) { return !i.ThisItem || i.ItemID == kept.id, nil }
+		say := func(name string, want ...CleanupReason) {
+			t.Helper()
+			o := r.ObserveKeepAccount(t.Context(), "account", obsClock)
+			_, uses, err := r.previewCleanup(t.Context(), o, r.sources())
+			if err != nil || len(uses) != len(want) {
+				t.Fatalf("%s, %s: %+v %v", kind, name, uses, err)
+			}
+			for i, why := range want {
+				if !slices.Contains(uses[i].Reasons, why) || why == CleanupKept && slices.Contains(uses[i].Reasons, CleanupKeptCopy) {
+					t.Errorf("%s, %s, row %d: %q, want %q", kind, name, i, uses[i].Reasons, why)
+				}
+			}
+		}
+		r.keep = holds
+		say("beside it", CleanupKeptCopy, CleanupKeptCopy, CleanupKept)
+		kept.state = map[string]string{config.DebridRealDebrid: "downloading", config.DebridAllDebrid: "2", config.DebridTorBox: `"download_state":"downloading","active":true`}[kind]
+		say("beside an unfinished one", CleanupKept, CleanupKept, CleanupKept)
+		kept.state = r.state
+
+		// Keep takes the item after the preview: the removals of both spares find it out.
+		for _, tc := range []struct {
+			gone bool
+			want CleanupReason
+		}{{false, CleanupKeptCopy}, {true, CleanupKept}} {
+			r.keep, kept.gone = nil, false
+			p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.keep, kept.gone = holds, tc.gone
+			for row := range 2 {
+				res, err := p.RemoveConfirmed(t.Context(), row, true)
+				if err != nil || res.Outcome != CleanupSkipped || !slices.Equal(res.Reasons, []CleanupReason{tc.want}) || r.deletes != 0 {
+					t.Errorf("%s, gone %t, row %d: %+v %v, %d deletes", kind, tc.gone, row, res, err, r.deletes)
+				}
+			}
+		}
+	}
+}
+
+// What the clean-up removed, or found gone, is out of the account's memory: an add of the
+// same torrent does not take it for one that is there.
+func TestCleanupLeavesTheMemory(t *testing.T) {
+	db := store.OpenTest(t)
+	for i, kind := range cleanupKinds {
+		for j, outcome := range []CleanupOutcome{CleanupRemoved, CleanupGone} {
+			r := newCleanupRig(t, db, kind, 9700+10*i+j)
+			p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := r.entryByID("account")
+			known := func() string {
+				found, _ := e.keepKnown().find(e.p, r.hash, "")
+				return found.id
+			}
+			if got := known(); got != r.id {
+				t.Fatalf("%s: %q is known, want %q", kind, got, r.id)
+			}
+			r.missing = outcome == CleanupGone
+			if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != outcome {
+				t.Fatalf("%s: %+v %v, want %s", kind, res, err, outcome)
+			}
+			if got := known(); got != "" {
+				t.Errorf("%s, %s: %q is still known", kind, outcome, got)
+			}
+		}
+	}
 }
 
 // Every use is seen on every provider, whether it was there for the

@@ -105,7 +105,7 @@ func (s *Service) PreviewCleanup(ctx context.Context, providerID string, src Cle
 
 func (s *Service) previewCleanup(ctx context.Context, o Observation, src CleanupSources) (*CleanupPreview, []CleanupUse, error) {
 	o.Rows = slices.Clone(o.Rows)
-	uses, err := s.cleanupRows(ctx, o, src, newClaimID())
+	uses, err := s.cleanupRows(ctx, o, nil, src, newClaimID())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -305,6 +305,7 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 			return got.Err
 		}
 		if got.Answer == KeepGone {
+			s.keepGone(e, item.ID)
 			res.Outcome = CleanupGone
 			return nil
 		}
@@ -327,6 +328,10 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 			res = why
 			return err
 		}
+		beside, err := p.beside(ctx, e, index)
+		if err != nil {
+			return err
+		}
 		if !current() {
 			return errKeepLookupAccount
 		}
@@ -338,7 +343,7 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		a = s.cleanupAttempt(e, item, newClaimID())
 		a.shown = &shownItem{display: o.Display[item]}
 		a.confirmed = func(ctx context.Context) bool {
-			uses, err := s.cleanupRows(ctx, check, p.sources, a.id)
+			uses, err := s.cleanupRows(ctx, check, beside, p.sources, a.id)
 			if err != nil {
 				failed = cmp.Or(ctx.Err(), err)
 				return false
