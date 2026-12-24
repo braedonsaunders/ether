@@ -919,6 +919,7 @@ func (i *instance) browseRoutes() error {
 		if i.protocol == "emby" {
 			i.setVideoCanDownload(v, dto, d.Title)
 			i.embyItemDetailDTO(dto, d)
+			i.attachUnplayedCount(r, v, dto, d.Title)
 			i.embyLyricStream(dto, d.Title)
 		}
 		i.stripPlaceholderMedia(dto, d.Title)
