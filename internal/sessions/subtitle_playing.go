@@ -88,6 +88,15 @@ func (b *Broker) enqueueSubtitleWork(s *brokerSession) {
 	b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: s.public.ViewerID}, Device: s.public.Device, Protocol: s.public.Protocol}, "", nil, nil, time.Time{})
 }
 
+// listsSubtitlesAtStart reports whether the start looks for missing languages. A
+// request that turned subtitles off wants none; one that named a track keeps it.
+func (s *brokerSession) listsSubtitlesAtStart() bool {
+	return !s.manualSubtitle || s.opts.SubtitleStream >= 0
+}
+
+// namedTrackGrace is what a found track needs to be attached.
+const namedTrackGrace = 100 * time.Millisecond
+
 const startupSubtitleWait = 300 * time.Millisecond
 
 // PreferredSubtitleAtStart waits briefly for the shared worker. The worker
@@ -105,7 +114,7 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	b.mu.Lock()
 	live := b.sessions[id]
 	var s brokerSession
-	if live != nil && !live.live && !live.queued && !live.manualSubtitle && live.format != "" &&
+	if live != nil && !live.live && !live.queued && live.listsSubtitlesAtStart() && live.format != "" &&
 		live.public.ViewerID == a.Viewer.ID && live.public.Device.ID == a.Device.ID && live.public.Protocol == a.Protocol {
 		s = *live
 	}
@@ -122,6 +131,21 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 		} else {
 			b.abortEarlyStartup(early)
 		}
+	}
+	if s.manualSubtitle {
+		// The app named its track, so the answer waits for no search. It only
+		// lists what the early worker had already found.
+		if result == nil {
+			b.startSubtitleWork(&s, a, revision, make(chan struct{}, 1), nil, time.Time{})
+		} else if early.ready.Load() {
+			select {
+			case <-result:
+			case <-time.After(namedTrackGrace):
+			case <-ctx.Done():
+			}
+		}
+		b.logStartupWait(a, waitStarted, result != nil, "named_track")
+		return core.StreamInfo{}, false
 	}
 	if track, ok := b.advertiseStartupSubtitle(ctx, &s, revision); ok {
 		b.logStartupWait(a, waitStarted, result != nil, "track")
@@ -189,7 +213,7 @@ func (b *Broker) OfferedSubtitlesAtStart(ctx context.Context, a frontend.Session
 	}
 	b.mu.Lock()
 	live, playID := b.sessions[id], ""
-	if live != nil && !live.live && !live.queued && !live.manualSubtitle &&
+	if live != nil && !live.live && !live.queued && live.listsSubtitlesAtStart() &&
 		live.public.ViewerID == a.Viewer.ID && live.public.Device.ID == a.Device.ID && live.public.Protocol == a.Protocol {
 		playID = live.playID
 	}
@@ -364,6 +388,7 @@ func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAcce
 				}
 			}()
 		}
+		b.awaitQueuedSubtitleIntent(ctx, s.public.ViewerID, s.public.Item)
 		snapshot, err := b.currentSubtitleSession(ctx, access, s.public.ID, atStart, !atStart && revision != "")
 		if err == nil && snapshot.SourceID == s.playID && (revision == "" || snapshot.SourceRevision == revision) {
 			if atStart {

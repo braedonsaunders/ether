@@ -96,7 +96,10 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 	if err != nil {
 		return
 	}
-	if intent.Manual || start.ManualSubtitle {
+	// A manual choice keeps the viewer's track. The start still lists the missing
+	// languages beside it, except where the server selects what it attaches.
+	manual := intent.Manual || start.ManualSubtitle
+	if manual && (!atStart || frontendHostPolicy(start.Access.Protocol).AutomaticSubtitleSelection) {
 		skipped("manual_selection")
 		return
 	}
@@ -108,7 +111,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if err != nil {
 			return subtitles.AutomaticPlayback{}, err
 		}
-		if live.SourceID != start.SourceID || live.SourceRevision != start.SourceRevision || live.ManualSubtitle {
+		if live.SourceID != start.SourceID || live.SourceRevision != start.SourceRevision || live.ManualSubtitle != start.ManualSubtitle {
 			return subtitles.AutomaticPlayback{}, core.ErrSourceChanged
 		}
 		now, err := intents.Snapshot(ctx, start.Access.Viewer.ID, start.Item)
@@ -211,8 +214,12 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if track.Language != primary {
 			selection = "additional_language"
 		}
+		publish := intents.Publish
+		if manual {
+			publish = intents.PublishListed
+		}
 		err = lease.WithPublication(ctx, func(attach func(core.StreamInfo) (core.StreamInfo, error)) error {
-			return intents.Publish(ctx, start.Access.Viewer.ID, start.Item, intent, func() error {
+			return publish(ctx, start.Access.Viewer.ID, start.Item, intent, func() error {
 				return b.WithSubtitlePublication(start.Access.Viewer.ID, start.Item, func() error {
 					var err error
 					track, err = attach(track)
@@ -288,6 +295,9 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		all := p
 		all.AtStart = p.Preferences.Mode != "always"
 		first := subtitles.NeededAutomaticLanguages(p)
+		if manual {
+			first = nil // nothing found here is the default
+		}
 		// Start the searches in the viewer's order: the slots are few.
 		a.subtitles.PrepareTracks(ctx, a.background.Start, budget, all, target.PreparedSource, time.Time{})
 		var languages sync.WaitGroup
