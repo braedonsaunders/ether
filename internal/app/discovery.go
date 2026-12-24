@@ -59,11 +59,12 @@ func (a *App) buildDiscovery() {
 		MDBList: &mdblist.WatchlistSource{
 			Tokens:  a.mdblistService().Tokens,
 			Catalog: a.catalog,
-			OwnerKey: func(ctx context.Context, userID int64) string {
-				if viewer, err := a.users.User(ctx, userID); err == nil && viewer != nil && viewer.IsOwner {
-					return ratings.MDBListAPIKey(ctx, a.db, a.cfg)
+			OwnerKey: func(ctx context.Context, userID int64) (string, error) {
+				viewer, err := a.users.User(ctx, userID)
+				if err != nil || viewer == nil || !viewer.IsOwner {
+					return "", err
 				}
-				return ""
+				return ratings.ReadMDBListAPIKey(ctx, a.db, a.cfg)
 			},
 		},
 		Users: a.users.Users,
@@ -98,6 +99,7 @@ func (a *App) buildDiscovery() {
 		PreparePolicy: a.safety.PrepareVisibilityEvidence,
 		Notifier:      a.notifications,
 		Tokens:        a.discoveryToken,
+		PlexAccount:   a.discoveryAccount,
 		OwnerToken:    func(context.Context) (string, error) { return a.cfg.Read().Plex.Token, nil },
 		PlexLookup: func(ctx context.Context, guid string) (core.RatingKey, error) {
 			if a.plexGUID == nil {
@@ -151,6 +153,9 @@ func (a *App) buildDiscovery() {
 			a.publishWatchlistChange(ctx, userID, title.Key, frontend.EventCauseUnavailable)
 		},
 		OnSynced: a.onWatchlistSynced,
+		OnChanged: func(viewer int64) {
+			a.lookAtKeptList(keptListSource(keptWatchlist, viewer))
+		},
 		OnFriendsRSSChanged: func(ctx context.Context) {
 			if a.collections != nil {
 				if err := a.collections.SyncFriendsWatchlist(ctx); err != nil && a.log != nil {
@@ -495,6 +500,28 @@ func (a *App) discoveryToken(ctx context.Context, id int64) (string, error) {
 		return "", err
 	}
 	return discoveryViewerToken(ctx, u, a.users.HomeMember(id), a.cfg.Read().Plex.Token, a.plextv.HomeUserToken)
+}
+
+// discoveryAccount is the account that discoveryToken has a token for, by what is
+// stored: Plex is not asked.
+func (a *App) discoveryAccount(ctx context.Context, id int64) (account string, connected bool, err error) {
+	u, err := a.users.User(ctx, id)
+	if err != nil {
+		return "", false, err
+	}
+	// None while Plex did not say. Then it may be readable, and is not taken for
+	// an account that is not there.
+	pin, err := a.users.HomePin(ctx, id)
+	if err != nil {
+		return "", false, err
+	}
+	account, connected = discoveryViewerAccount(u, a.users.HomeMember(id), pin, a.cfg.Read().Plex.Token)
+	return account, connected, nil
+}
+
+// Nobody gets into the account of a member of the home behind a PIN without it.
+func discoveryViewerAccount(u *core.User, home, pin bool, ownerToken string) (string, bool) {
+	return strconv.FormatInt(u.PlexID, 10), ownerToken != "" && (u.IsOwner || home && !pin && u.PlexID > 0)
 }
 
 func discoveryViewerToken(ctx context.Context, u *core.User, home bool, ownerToken string, switchHome func(context.Context, string, int64, string) (string, error)) (string, error) {

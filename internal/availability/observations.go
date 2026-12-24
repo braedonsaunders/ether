@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -178,15 +179,19 @@ func (s *Service) seedCached(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	ctx, private := core.WithPrivateHashes(ctx)
 	rs, err := source.CachedReleases(ctx)
 	if err != nil {
+		return err
+	}
+	if err := s.notePrivate(ctx, append(private.Hashes(), privateOf(rs)...)); err != nil {
 		return err
 	}
 	if len(rs) == 0 {
 		return nil
 	}
 	for i := range rs {
-		rs[i].Info = releaseparse.Parse(rs[i].Name)
+		readAgain(&rs[i])
 	}
 	feeds := snapshotSources(s.feedSources())
 	bySource := map[string][]core.Release{}
@@ -215,18 +220,41 @@ func (s *Service) seedCached(ctx context.Context) error {
 	return ctx.Err()
 }
 
+// readAgain reads the name of r with the rules of now. What its source said of the
+// audio beside the name stays.
+func readAgain(r *core.Release) {
+	stated := r.Info.Languages
+	r.Info = releaseparse.Parse(r.Name)
+	r.Info.Languages = releaseparse.MergeStatedAudio(r.Info, stated)
+}
+
 // Preserve unmatched names as well: an episode may enter the local catalogue
 // after its upload leaves the feed's first page. Matching later is indexed and
 // local; it never fetches every episode of a show.
 func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.Release) error {
+	return s.retain(ctx, f, rs, false)
+}
+
+// retainPage is retainFeed for a page that the feed itself brought (fed_rows.go).
+// One with nothing but the title's IDs is kept too.
+func (s *Service) retainPage(ctx context.Context, f core.ReleaseFeed, rs []core.Release) error {
+	return s.retain(ctx, f, rs, true)
+}
+
+func (s *Service) retain(ctx context.Context, f core.ReleaseFeed, rs []core.Release, fed bool) error {
 	defer s.clearVisibility()
-	type feedRow struct {
-		id, name, raw, digest string
-		seen                  int64
+	kinds, err := store.Applied(ctx, s.db, FedRows, FedRowsStep)
+	if err != nil {
+		return err
 	}
-	for batch := range slices.Chunk(rs, 64) {
+	for batch := range slices.Chunk(rs, 100) { // a feed's page
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// A cached search can be of the source as it was: what it brought is no
+		// use, and must not take the place of what the feed brought since.
+		if !fed && !slices.ContainsFunc(s.feedSources(), func(now core.ReleaseFeed) bool { return now.ID == f.ID && now.Generation == f.Generation }) {
+			return nil
 		}
 		rows := make([]feedRow, 0, len(batch))
 		for _, r := range batch {
@@ -234,29 +262,42 @@ func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.
 				continue
 			}
 			if r.Info.Title == "" && r.Name != "" {
-				r.Info = releaseparse.Parse(r.Name)
+				readAgain(&r)
 			}
-			name := releaseparse.NormalizeTitle(r.Info.Title)
-			if name == "" {
+			row := feedRow{id: r.ID, name: releaseparse.NormalizeTitle(r.Info.Title), digest: releasePolicyDigest(r), seen: s.now().Unix()}
+			if fed {
+				row.first = row.seen
+				if row.keys = releaseparse.FeedKeys(r); row.name == "" && len(row.keys) > 0 {
+					row.name = row.keys[0] // of an ID, which no name can be
+				}
+			}
+			if row.name == "" {
 				continue
 			}
-			raw, err := s.encode(r)
-			if err != nil {
+			var err error
+			if row.raw, err = s.encode(r); err != nil {
 				return err
 			}
-			rows = append(rows, feedRow{r.ID, name, raw, releasePolicyDigest(r), s.now().Unix()})
+			rows = append(rows, row)
 		}
 		if len(rows) == 0 {
 			continue
 		}
+		// One statement cannot write a row twice, and all take them in one order.
+		// Of an ID that is there twice the last counts.
+		slices.Reverse(rows)
+		slices.SortStableFunc(rows, func(a, b feedRow) int { return strings.Compare(a.id, b.id) })
+		rows = slices.CompactFunc(rows, func(a, b feedRow) bool { return a.id == b.id })
 		err := store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
 			// A generation migration can run between batches.
 			if err := s.guardLegacyFeedWrite(ctx, tx, f); err != nil {
 				return err
 			}
+			if kinds {
+				return writeFeedRows(ctx, tx, f, rows, fed)
+			}
 			for _, row := range rows {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,policy_digest) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id,source_id) DO UPDATE SET generation=excluded.generation,match_title=excluded.match_title,payload=CASE WHEN availability_feed_items.policy_digest=excluded.policy_digest THEN availability_feed_items.payload ELSE excluded.payload END,seen_at=excluded.seen_at,policy_digest=excluded.policy_digest`,
-					row.id, f.ID, f.Generation, row.name, row.raw, row.seen, row.digest); err != nil {
+				if _, err := tx.ExecContext(ctx, feedItemPlain, row.id, f.ID, f.Generation, row.name, row.raw, row.seen, row.digest); err != nil {
 					return err
 				}
 			}

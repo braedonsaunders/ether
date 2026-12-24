@@ -552,9 +552,6 @@ function plan(
     warnings.push(
       `Left out ${skipped.join(", ")}: Ether has no equivalent for ${skipped.length === 1 ? "this quality" : "these qualities"}.`,
     );
-  warnings.push(
-    "Upgrade and cutoff settings are left out: Ether picks the best release each time a title plays, so there is nothing to upgrade.",
-  );
   const lost = formats.filter((f) => f.status === "unsupported" || f.status === "missing").length;
   if (lost)
     warnings.push(

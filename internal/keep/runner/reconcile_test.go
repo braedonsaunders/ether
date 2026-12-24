@@ -54,7 +54,7 @@ func TestReconcileBeforeWalk(t *testing.T) {
 		}
 		for _, row := range due {
 			now := must(w.store.DatabaseTime(ctx))
-			in := keep.Settlement{DispatchID: row.ID, Reading: keep.Reading{State: keep.ReadComplete, At: now, Item: keep.ItemUsable, ItemID: "T1"},
+			in := keep.Settlement{DispatchID: row.ID, Reading: keep.Reading{State: keep.ReadComplete, At: now, Item: keep.ItemUsable, ItemID: "T1"}, Claim: ownClaim(row, "T1"),
 				SentBy: row.AuthorizedAt.Add(keep.DispatchSendBound)}
 			out, err := w.store.SettleDispatch(ctx, keep.Settler{Node: w.node}, in, Continuation(Result{}))
 			if err != nil {

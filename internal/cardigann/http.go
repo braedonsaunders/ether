@@ -245,12 +245,20 @@ func (s *httpSession) acquireHost(ctx context.Context, target string, chargeHit 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if waited, err := s.hosts.AfterFew(ctx, target, s.site); err != nil {
+			return nil, err
+		} else if waited {
+			continue
+		}
 		if chargeHit != nil {
 			if err := chargeHit(); err != nil {
 				return nil, err
 			}
 		}
 		release, err := s.hosts.Acquire(ctx, target, s.site)
+		if errors.Is(err, newznab.ErrFewRequestsHold) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
