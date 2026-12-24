@@ -176,8 +176,9 @@ type sqliteConns struct {
 	live    int
 	waiting list.List // of *connWaiter, next to be served first
 	// opening ends the openings under way that no context of a caller ends
-	// (openBeside).
+	// (openBeside). opened is closed when close waits for them and the last has ended.
 	opening map[*connWaiter]context.CancelFunc
+	opened  chan struct{}
 	closed  bool
 
 	waited atomic.Int64 // nanoseconds, like sql.DBStats.WaitDuration
@@ -286,8 +287,23 @@ func (p *sqliteConns) take(ctx context.Context, writer bool) (*sqliteConn, error
 	}
 }
 
-// sqliteOpenLimit ends the opening of a connection that nobody waits for any more.
-const sqliteOpenLimit = time.Minute
+const (
+	// sqliteOpenLimit ends the opening of a connection that nobody waits for any more.
+	sqliteOpenLimit = time.Minute
+	// sqliteOpenEndLimit is how long close waits for openings that were told to end.
+	sqliteOpenEndLimit = 5 * time.Second
+)
+
+// openingEnded is called when the connection opened for w is handed on or closed.
+func (p *sqliteConns) openingEnded(w *connWaiter) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.opening, w)
+	if p.opened != nil && len(p.opening) == 0 {
+		close(p.opened)
+		p.opened = nil
+	}
+}
 
 // openBeside opens a connection, and returns that one or another that comes back before
 // it is open. A new one reads the schema first, some hundred pages one after the other:
@@ -312,11 +328,9 @@ func (p *sqliteConns) openBeside(ctx context.Context, writer bool) (*sqliteConn,
 		defer finish()
 	}
 	go func() {
+		defer p.openingEnded(w)
 		conn, err := p.open(openCtx)
 		cancel()
-		p.mu.Lock()
-		delete(p.opening, w)
-		p.mu.Unlock()
 		if err != nil {
 			p.mu.Lock()
 			if !w.out {
@@ -511,8 +525,9 @@ func (p *sqliteConns) isClosed() bool {
 	return p.closed
 }
 
-// close ends the pool. Idle connections are closed before it returns; one
-// that is still in use is closed when its checkout is.
+// close ends the pool. Idle connections and those being opened are closed before
+// it returns, because the caller may replace or delete the file next; one that is
+// still in use is closed when its checkout is.
 func (p *sqliteConns) close() error {
 	defer p.gate.kickReclaim()
 	p.mu.Lock()
@@ -521,6 +536,11 @@ func (p *sqliteConns) close() error {
 		return nil
 	}
 	p.closed = true
+	var opened chan struct{}
+	if len(p.opening) > 0 {
+		opened = make(chan struct{})
+		p.opened = opened
+	}
 	for _, stop := range p.opening {
 		stop()
 	}
@@ -534,6 +554,14 @@ func (p *sqliteConns) close() error {
 	var err error
 	for _, conn := range idle {
 		err = errors.Join(err, conn.closeNative())
+	}
+	if opened != nil {
+		limit := time.NewTimer(sqliteOpenEndLimit)
+		defer limit.Stop()
+		select {
+		case <-opened:
+		case <-limit.C:
+		}
 	}
 	return err
 }

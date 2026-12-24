@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -689,6 +690,51 @@ func TestConnectionThatComesBackIsNotKeptFromAWaiter(t *testing.T) {
 	})
 	if err := pool.put(first, true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Whoever closes the database may replace its file next, which Windows refuses while
+// it is open. One on a disk that no longer answers is not waited for without end.
+func TestCloseWaitsForAConnectionBeingOpened(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		takes time.Duration
+		ended bool
+	}{{"ends when it is told to", time.Second, true}, {"hangs", time.Hour, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool, closed := newTestConns(2)
+				first, err := pool.take(t.Context(), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				quick := pool.open
+				pool.open = func(ctx context.Context) (*sqliteConn, error) {
+					<-ctx.Done()
+					time.Sleep(tc.takes)
+					return quick(ctx)
+				}
+				refused := make(chan error, 1)
+				go func() {
+					_, err := pool.take(t.Context(), false)
+					refused <- err
+				}()
+				synctest.Wait()
+				if err := pool.close(); err != nil {
+					t.Fatal(err)
+				}
+				if ended := closed.Load() == 1; ended != tc.ended {
+					t.Fatalf("the connection being opened was closed when close returned: %t, want %t", ended, tc.ended)
+				}
+				if err := <-refused; !errors.Is(err, errSQLiteClosed) {
+					t.Fatalf("the caller got %v", err)
+				}
+				if err := pool.put(first, true); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Hour) // the disk answers after all
+			})
+		})
 	}
 }
 
