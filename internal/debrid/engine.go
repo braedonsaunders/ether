@@ -408,7 +408,9 @@ func (e *Engine) tuning() (maxRunBlocks int64, conns int, fixedAhead int64) {
 
 // isStored reports a film that lies on the disk as a whole. It needs nothing from
 // its provider, so a pause there does not keep it from playing. The cache knows how
-// much it holds of a film; asking for every block would be too much for a Play.
+// much it holds of a film; asking for every block would be too much for a Play. A
+// release can have two files of one size, as a kept one has a tag of its own
+// (fileTag): the first block tells which is there.
 func (e *Engine) isStored(releaseID string, p Payload) bool {
 	disk, ok := e.cache.(interface{ ReleaseBytes(string) int64 })
 	size := p.streamSize()
@@ -419,7 +421,17 @@ func (e *Engine) isStored(releaseID string, p Payload) bool {
 		releaseID = healthKey(p)
 	}
 	blocks := (size + e.block - 1) / e.block
-	return disk.ReleaseBytes(releaseID) == size+blocks*int64(len(remoteFile{}.tag)) // diskPut
+	tag := p.fileTag()
+	if disk.ReleaseBytes(releaseID) != size+blocks*int64(len(tag)) { // diskPut
+		return false
+	}
+	var first []byte
+	if peek, can := e.cache.(segmentPeeker); can {
+		first, _, ok = peek.Peek(releaseID, 0, len(tag))
+	} else {
+		first, ok = e.cache.Get(releaseID, 0)
+	}
+	return ok && bytes.HasPrefix(first, tag[:])
 }
 
 func (s *Service) isStored(p Payload) bool {
