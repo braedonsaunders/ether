@@ -9,13 +9,30 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
+// withLibraryScope admits titles through the libraries granted to the viewer,
+// the owner's own included, as the surfaces do. The favorites service is built
+// with only the two built-in libraries, so without it a viewer limited to other
+// libraries cannot favourite anything.
+func (a *App) withLibraryScope(ctx context.Context, vis experience.Visibility) experience.Visibility {
+	if vis.TitleScope != nil || a.libraries == nil || a.catalog == nil {
+		return vis
+	}
+	protocol := titleProtocol(ctx)
+	if protocol == "" {
+		protocol = "plex"
+	}
+	deps := a.experienceLibraryDeps(protocol)
+	deps.Visibility = vis
+	return experience.BindLibraryTitleScope(vis, deps)
+}
+
 // favoriteAllowed binds current catalogue, collection, and channel dependencies.
 func (a *App) favoriteAllowed(ctx context.Context, u *core.User, subject favorites.Subject, visibility experience.Visibility) bool {
 	if subject.Kind != favorites.KindTitle {
 		return a.favoriteNonTitleAllowed(ctx, u, subject, visibility)
 	}
 	key, err := core.ParseRatingKey(subject.ID)
-	return err == nil && a.viewerTitleAllowed(ctx, u, key, visibility, false)
+	return err == nil && a.viewerTitleAllowed(ctx, u, key, a.withLibraryScope(ctx, visibility), false)
 }
 
 func (a *App) favoriteNonTitleAllowed(ctx context.Context, u *core.User, subject favorites.Subject, visibility experience.Visibility) bool {
@@ -51,7 +68,7 @@ func (a *App) favoriteAllowedStored(ctx context.Context, u *core.User, subject f
 	if err != nil {
 		return false
 	}
-	return a.viewerTitleAllowed(ctx, u, key, visibility, true)
+	return a.viewerTitleAllowed(ctx, u, key, a.withLibraryScope(ctx, visibility), true)
 }
 
 // favoriteStoredTitleKeys is favoriteAllowedStored for a batch of
@@ -72,7 +89,7 @@ func (a *App) favoriteStoredTitleKeys(ctx context.Context, u *core.User, keys []
 	if len(catalogue) == 0 {
 		return nil
 	}
-	allowed, err := a.viewerTitleKeysCached(ctx, u, catalogue, visibility)
+	allowed, err := a.viewerTitleKeysCached(ctx, u, catalogue, a.withLibraryScope(ctx, visibility))
 	if err != nil {
 		return nil
 	}
@@ -141,7 +158,7 @@ func (a *App) favoriteListTitleKeys(ctx context.Context, u *core.User, keys []co
 			titles = append(titles, *title)
 		}
 	}
-	for key := range experience.FavoriteVisibleTitleKeys(ctx, u, titles, visibility) {
+	for key := range experience.FavoriteVisibleTitleKeys(ctx, u, titles, a.withLibraryScope(ctx, visibility)) {
 		allowed[key] = true
 	}
 	return allowed
@@ -173,7 +190,7 @@ func (a *App) favoriteTitlesCached(ctx context.Context, u *core.User, keys []cor
 	if a.catalog == nil {
 		return false, nil
 	}
-	allowed, err := a.viewerTitleKeysCached(ctx, u, catalogue, visibility)
+	allowed, err := a.viewerTitleKeysCached(ctx, u, catalogue, a.withLibraryScope(ctx, visibility))
 	if err != nil {
 		return false, err
 	}
