@@ -314,6 +314,7 @@ type KeepClaim struct {
 	Lane, State, Origin, Proof                             string
 	ItemKind, ItemID                                       string
 	QueueID                                                string // TorBox: the queue entry (alt id), its own namespace
+	Held                                                   bool   // refused because the account had the torrent already
 }
 
 var errKeepClaimOther = errors.New("debrid: claim does not match the dispatch")
@@ -327,9 +328,10 @@ func (s *Service) ReadKeepClaim(ctx context.Context, claimID, installID, provide
 		return KeepClaim{}, false, errKeepClaimOther
 	}
 	var c KeepClaim
-	err := s.db.QueryRowContext(ctx, `SELECT claim_id, install_id, provider_id, account_fp, info_hash, lane, state, origin, proof, item_kind, item_id, alt_id
+	var evidence string
+	err := s.db.QueryRowContext(ctx, `SELECT claim_id, install_id, provider_id, account_fp, info_hash, lane, state, origin, proof, item_kind, item_id, alt_id, evidence
 FROM debrid_claims WHERE claim_id=?`, claimID).Scan(&c.ClaimID, &c.InstallID, &c.ProviderID, &c.CredentialFP, &c.InfoHash, &c.Lane, &c.State,
-		&c.Origin, &c.Proof, &c.ItemKind, &c.ItemID, &c.QueueID)
+		&c.Origin, &c.Proof, &c.ItemKind, &c.ItemID, &c.QueueID, &evidence)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return KeepClaim{}, false, nil
@@ -338,5 +340,6 @@ FROM debrid_claims WHERE claim_id=?`, claimID).Scan(&c.ClaimID, &c.InstallID, &c
 	case c.InstallID != installID || c.ProviderID != providerID || c.CredentialFP != credentialFP || !strings.EqualFold(c.InfoHash, hash):
 		return KeepClaim{}, false, errKeepClaimOther
 	}
+	c.Held = c.State == claimRefused && evidence == claimHeld
 	return c, true, nil
 }

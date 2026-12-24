@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -136,6 +137,99 @@ func TestTwoWorkers(t *testing.T) {
 	}
 }
 
+// A new leader corrects the warnings an earlier version left wrong, before
+// it runs any work: that of a title without a job to run too, whose warning
+// no other write would correct.
+func TestLeaderChecksWarnings(t *testing.T) {
+	db := store.OpenTest(t)
+	s := testStore(db)
+	seed(t, s)
+	quiet := must(s.Add(t.Context(), keep.Keep{TitleKey: core.MovieKey(2)}, reason))
+	must(db.ExecContext(t.Context(), `UPDATE keep_bindings SET job_need='exhausted' WHERE keep_id=?`, quiet.ID))
+	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "a"}}, nil)
+	ctx, lose := context.WithCancel(t.Context())
+	defer lose()
+	need := make(chan string, 1)
+	r := Runner{Store: s, Cluster: c, Enabled: func() bool { return true }, NewPass: func(*keep.Store) Step {
+		return stepFunc(func(ctx context.Context, _ keep.Job) Result {
+			need <- jobNeed(ctx, db, quiet.ID)
+			<-ctx.Done()
+			return Result{}
+		})
+	}}
+	done := make(chan struct{})
+	go func() { r.Run(ctx); close(done) }()
+	if got := <-need; got != "" {
+		t.Errorf("the first step finds the warning %q", got)
+	}
+	lose()
+	<-done
+}
+
+func jobNeed(ctx context.Context, db *sql.DB, keepID int64) (need string) {
+	if err := db.QueryRowContext(ctx, `SELECT job_need FROM keep_bindings WHERE keep_id=?`, keepID).Scan(&need); err != nil {
+		return err.Error()
+	}
+	return need
+}
+
+// A leader that starts while an upgrade still builds the warnings' columns
+// asks again on its own: nothing else wakes an idle one.
+func TestLeaderChecksWarningsAfterUpgrade(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	k := must(h.view.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1)}, reason))
+	must(h.db.ExecContext(ctx, `UPDATE keep_bindings SET job_need='exhausted' WHERE keep_id=?`, k.ID))
+	must(h.db.ExecContext(ctx, `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=19`))
+	h.start()
+	for range 2 {
+		s := h.settle()
+		if !s.armed || s.wait != needsRetry {
+			t.Fatalf("sleeps %+v, want %v", s, needsRetry)
+		}
+		if got := jobNeed(ctx, h.db, k.ID); got != "exhausted" {
+			t.Fatalf("warning %q before the upgrade", got)
+		}
+		h.elapse(s)
+	}
+	s := h.settle()
+	must(h.db.ExecContext(ctx, `UPDATE schema_migrations SET component='keep' WHERE component='pending' AND version=19`))
+	h.elapse(s)
+	h.quiet(h.idle())
+	if got := jobNeed(ctx, h.db, k.ID); got != "" {
+		t.Fatalf("warning %q after the upgrade", got)
+	}
+}
+
+// A new leader prepares its accounts even when its first check of the
+// warnings fails: the preparation stays owed.
+func TestLeaderPreparesAccountsAfterFailedCheck(t *testing.T) {
+	h := newHarness(t)
+	if h.hooks == nil {
+		t.Skip("failures are injected at the SQLite driver")
+	}
+	ctx := t.Context()
+	check(t, h.s.RememberAccount(ctx, "p", "cred", "a", func() bool { return true }))
+	h.rec = &Reconcile{Credentials: func() map[string]string { return map[string]string{} }, // "p" was removed meanwhile
+		Observe: func(context.Context, string, func(context.Context) (time.Time, error)) debrid.Observation {
+			panic("unexpected account read")
+		}}
+	start := h.now()
+	j := h.job(1, keep.Job{Status: keep.JobParked, Outcome: keep.JobWaiting, WaitProviderID: "p", WaitAccountFP: "a", FlagAt: start.Add(6 * time.Hour), WaitUntil: start.Add(48 * time.Hour)})
+	h.failing("OFFSET 255") // the check's walk over the bindings
+	h.start()
+	s := h.settle()
+	if s.wait != retryFirst || must(h.view.Job(ctx, j.ID)).Status != keep.JobParked {
+		t.Fatalf("the check did not fail: %+v", s)
+	}
+	h.hooks.fail.Store(nil)
+	h.elapse(s)
+	h.quiet(h.idle())
+	if got := must(h.view.Job(ctx, j.ID)); got.Status != keep.JobDone {
+		t.Fatalf("the removed account's wait stays: %+v", got)
+	}
+}
+
 func TestLeaderRestart(t *testing.T) {
 	s := testStore(store.OpenTest(t))
 	w := worker{store: s, node: "a"}
@@ -151,7 +245,7 @@ func TestLeaderRestart(t *testing.T) {
 		close(stopped)
 		return Result{Verdict: Matched}
 	})
-	r := Runner{Store: s, Cluster: c, NewPass: func(*keep.Store) Step { return step }}
+	r := Runner{Store: s, Cluster: c, Enabled: func() bool { return true }, NewPass: func(*keep.Store) Step { return step }}
 	done := make(chan struct{})
 	go func() { r.Run(ctx); close(done) }()
 	select {
@@ -359,9 +453,9 @@ func TestRecoverySweep(t *testing.T) {
 
 func backlog(t *testing.T, s *keep.Store, n int) keep.Job {
 	ctx := t.Context()
-	k := must(s.Add(ctx, keep.Keep{TitleKey: core.ShowKey(1), Scope: keep.ScopeShow}, reason))
 	for i := 1; i <= n; i++ {
-		must(s.AddJob(ctx, keep.Job{KeepID: k.ID, TitleKey: core.EpisodeKey(1, 1, i), Kind: keep.JobAdd, Status: keep.JobParked, Outcome: keep.JobDownloading}))
+		k := must(s.Add(ctx, keep.Keep{TitleKey: core.EpisodeKey(1, 1, i)}, reason))
+		must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd, Status: keep.JobParked, Outcome: keep.JobDownloading}))
 	}
 	return seed(t, s)
 }

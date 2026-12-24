@@ -74,6 +74,7 @@ func noteSearchAdmitted(ctx context.Context) {
 }
 
 type searchFlight struct {
+	answers *core.SourceAnswers // of a Keep search: how the source took part
 	done    chan struct{}
 	results []core.Release
 	err     error
@@ -713,6 +714,9 @@ func (m *Manager) searchClientCoalescedWith(ctx context.Context, cl *Client, req
 		return cl.SearchWith(ctx, req, arrived)
 	}
 	key := cl.indexerID() + "|" + cacheKey(cl, req)
+	if core.FewRequests(ctx) {
+		key += fewKey // a full search must not take its answer
+	}
 	if req.Fresh {
 		key += "|fresh"
 	}
@@ -793,6 +797,10 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 					continue
 				}
 				f.noteCoverage(ctx)
+				core.NoteSourceAnswers(ctx, f.answers)
+				if f.err == nil {
+					noteKnown(ctx)
+				}
 				if f.partial {
 					core.NoteSourcePartial(ctx)
 				}
@@ -825,7 +833,11 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 			}
 			rctx, private := core.WithPrivateHashes(rctx)
 			rctx, partial := core.WithSourcePartial(rctx)
+			if keepFlight(ctx) {
+				rctx, f.answers = core.WithSourceAnswers(rctx)
+			}
 			defer func() {
+				core.NoteSourceAnswers(ctx, f.answers)
 				f.results, f.err, f.private = slices.Clone(res), err, private.Hashes()
 				if coverage.KeepRefusalsOnly() {
 					f.keep = coverage

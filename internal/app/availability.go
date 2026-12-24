@@ -65,6 +65,7 @@ func (a *App) buildAvailability(upgradeState func() availability.FeedUpgradeStat
 		Logger:                a.log.With("component", "availability"),
 		ReportDiscoveryDemand: reportDiscoveryDemand,
 		ReportSeasonRevisit:   reportSeasonRevisit,
+		FeedsBrought:          a.feedsBrought,
 		// Section and home loads can start policy seeding, then read the
 		// published and provisional evidence while the worker runs.
 		Async: true,
