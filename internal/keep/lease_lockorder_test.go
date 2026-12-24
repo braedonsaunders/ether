@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -17,18 +16,15 @@ import (
 // statement could read them in runs against the ID order: the lease order
 // (the last job's lease ran out first), the owner order and the rows on
 // disk.
-type runningFixture struct {
-	show Keep
-	jobs []Job
-}
+type runningFixture struct{ jobs []Job }
 
 func newRunningFixture(t *testing.T, s *Store, db *sql.DB, clock *testClock) runningFixture {
 	t.Helper()
 	ctx := t.Context()
-	f := runningFixture{show: must(s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow}, owner))}
+	var f runningFixture
 	for i := range 3 {
 		node := []string{"b", "c", "a"}[i]
-		f.jobs = append(f.jobs, must(s.AddJob(ctx, Job{KeepID: f.show.ID, TitleKey: core.EpisodeKey(1, 1, i+1), Kind: JobAdd, Status: JobRunning, OwnerNode: node, LeaseUntil: clock.db.Add(time.Minute)})))
+		f.jobs = append(f.jobs, episodeJob(t, s, 1, i+1, Job{Status: JobRunning, OwnerNode: node, LeaseUntil: clock.db.Add(time.Minute)}))
 		if i > 0 {
 			must(db.ExecContext(ctx, `UPDATE keep_jobs SET lease_until=? WHERE id=?`, clock.db.Add(-time.Duration(i)*time.Minute).UnixMilli(), f.jobs[i].ID))
 		}
@@ -99,7 +95,7 @@ func TestLeaseRecoveriesLockAscend(t *testing.T) {
 }
 
 // The maintainer's case: after a failover the new leader's recovery of
-// the expired leases races an Unkeep of the show. The Unkeep waits first
+// the expired leases races an Unkeep. The Unkeep waits first
 // at the lowest job, then the recovery; once that job is free both finish.
 // Locked in lease order, the recovery held the later job while waiting
 // and the two deadlocked.
@@ -113,7 +109,7 @@ func TestLeaseRecoveryRacesUnkeep(t *testing.T) {
 	f := newRunningFixture(t, s, db, clock)
 	expired := f.jobs[1:]
 	blocker, unkeep := blockedWriter(t, db, `SELECT id FROM keep_jobs WHERE id=? FOR UPDATE`, expired[0].ID, func(ctx context.Context, tx *sql.Tx) error {
-		_, err := s.WithTx(tx).RemoveReason(ctx, f.show.ID, owner)
+		_, err := s.WithTx(tx).RemoveReason(ctx, expired[0].KeepID, owner)
 		return err
 	})
 	tx := must(db.BeginTx(ctx, nil))
@@ -143,7 +139,7 @@ func TestLeaseRecoveryRacesUnkeep(t *testing.T) {
 	check(t, <-recovery)
 	var left int
 	check(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_jobs`).Scan(&left))
-	if left != 0 {
-		t.Errorf("%d jobs left after the Unkeep", left)
+	if left != 2 {
+		t.Errorf("%d jobs left after the Unkeep, want 2", left)
 	}
 }

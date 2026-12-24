@@ -49,6 +49,19 @@ func MovieHomeReleaseAdmitted(t *core.Title, home, now time.Time, offsetDays int
 	return HomeReleaseAgeAdmitted(t, now)
 }
 
+// MovieHomeReleaseFrom is the day MovieHomeReleaseAdmitted admits a movie from,
+// and whether a known home release date says so rather than its cinema date.
+// Zero: the movie has neither date.
+func MovieHomeReleaseFrom(t *core.Title, home time.Time, offsetDays int) (from time.Time, dated bool) {
+	switch {
+	case !home.IsZero():
+		return HomeReleaseAdmission(home, offsetDays), true
+	case t.Released.IsZero():
+		return time.Time{}, false
+	}
+	return t.Released.Add(homeReleaseAge), false
+}
+
 func homeReleaseCutoff(now time.Time) int64 {
 	cutoff := now.Add(-homeReleaseAge)
 	if cutoff.Nanosecond() != 0 {
@@ -299,6 +312,38 @@ func (c *Catalog) HomeReleases(ctx context.Context, keys []core.RatingKey) (map[
 		return nil, err
 	}
 	return out, nil
+}
+
+// homeVideoSQL is the earliest digital or disc date of the movie of a row h of
+// catalog_home_release, 0 when none is known. Older rows may have an aggregate home
+// date without a breakdown by release type.
+const homeVideoSQL = `COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind IN (4,5)),
+ CASE WHEN h.theatrical=-1 AND NOT EXISTS (SELECT 1 FROM catalog_home_release_dates WHERE key=h.key) THEN h.earliest_ts ELSE 0 END)`
+
+// HomeVideoReleases are the earliest digital or disc dates of those of the movies
+// that have one: HomeReleases without television.
+func (c *Catalog) HomeVideoReleases(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]time.Time, error) {
+	out := map[core.RatingKey]time.Time{}
+	if len(keys) == 0 {
+		return out, nil
+	}
+	filter, args := c.keyMembership("h.key", false, keys)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT h.key,`+homeVideoSQL+` FROM catalog_home_release h WHERE h.checked=1 AND `+filter, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var ts int64
+		if err := rows.Scan(&key, &ts); err != nil {
+			return nil, err
+		}
+		if ts != 0 {
+			out[key] = time.Unix(ts, 0).UTC()
+		}
+	}
+	return out, rows.Err()
 }
 
 // A recent exact search hit may have only TMDB's cinema date. Check one

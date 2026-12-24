@@ -139,6 +139,7 @@
   "m_005a10bd19778c": "Rimuovi {title} dai fissati",
   "m_005a4cbef9ef73": "il formato video",
   "m_005abfb90283c0": "Mantieni 30 giorni.",
+  "m_005ae67135c635": "Un titolo conservato ha bisogno del tuo aiuto o un account debrid sta bloccando titoli conservati; più titoli condividono un solo avviso.",
   "m_005d0b56c4fe21": "Abbina le locandine ai gusti",
   "m_005da0cdacdcc3": "Chiave rifiutata",
   "m_005df5f2331dc5": "Testina di riproduzione",
@@ -7412,6 +7413,7 @@
     "one": "{count} pre-roll importato",
     "other": "{count} pre-roll importati"
   },
+  "m_0ee2a4b8b6c82f": "I titoli conservati richiedono il tuo intervento",
   "m_0ee3587115a1dc": "Aggiungi una regola Preferisci",
   "m_0ee3a8783a308d": "Sincronizzazione… · Pagina {pages}",
   "m_0ee3addde9b8bb": "Ripristina un backup scaricato da Ether o scegli uno snapshot qui sopra. Ether lo controlla prima, conserva i tuoi dati attuali così puoi annullare, e si riavvia da solo.",

@@ -42,6 +42,7 @@ func builtinEventKinds() []eventKind {
 		{ID: "viewer.reported", Label: extend.T("Viewer reported a problem"), Description: extend.T("A viewer reports a bad copy of something they played."), Order: 164, Automatic: true},
 		{ID: "problem.opened", Label: extend.T("Problem found"), Description: extend.T("Ether noticed something going wrong and opened a problem; one alert per problem."), Order: 165, Automatic: true},
 		{ID: "problem.resolved", Label: extend.T("Problem fixed"), Description: extend.T("A problem cleared up by itself or was marked fixed."), Order: 166, Automatic: true},
+		{ID: "kept.attention", Label: extend.T("Kept titles need you"), Description: extend.T("A kept title needs your help, or a debrid account is holding kept titles up; several titles share one alert."), Order: 168, Automatic: true},
 		{ID: "backup.failed", Label: extend.T("Backup failed"), Description: extend.T("A scheduled backup fails; one alert until a backup succeeds again."), Order: 170, Automatic: true, Critical: true},
 		{ID: "user.joined", Label: extend.T("Viewer joined"), Description: apiOnly, Order: 180},
 		{ID: "title.available", Label: extend.T("Watchlist title available"), Description: extend.T("A monitored watchlist title becomes available."), Order: 190, Automatic: true},

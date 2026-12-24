@@ -165,6 +165,9 @@ func (x *Indexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Re
 	// Keep reads inventory once across searches. Skip playback cache probes,
 	// list warmups and follow-up pack queries. The resolver owns FinishSearch.
 	if core.KeptBackground(ctx) && core.IndexerPurpose(ctx) == core.IndexerPurposeKeep {
+		if req.Type == core.TypeEpisode && req.Episode == 0 {
+			lane.Shadow(lane.SiteKeepSeason, laneOf(ctx), lane.KeepSeason, lane.Indexer, lane.Yes)
+		}
 		return x.inner.Search(ctx, req)
 	}
 	return x.SearchWith(ctx, req, nil)
