@@ -302,6 +302,7 @@ type App struct {
 	arrStatesTried map[string]time.Time         // guarded by arrMu
 	arrEvents      chan queuedArrEvent
 	catalogueWake  chan struct{}
+	keptSyncMu     sync.Mutex
 	prowlarrMu     sync.Mutex
 	apiKeysMu      sync.Mutex
 	apiKeys        *identity.APIKeys

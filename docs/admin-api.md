@@ -1296,6 +1296,30 @@ message for each title, when it is there or was refused.
 | 409 | `older_server` | Another server of the household is too old for a yes |
 | 409 | `keep_off` | A yes while Keep is off |
 
+## Libraries of kept titles
+
+A library can have kept titles as a source, like any other in the `sources` of
+`POST /ether/api/libraries` and `PATCH /ether/api/libraries/{id}`:
+
+- `kept-here:movie` and `kept-here:show`: what is here. That is each movie with a copy in
+  any of its versions, and each show with such an episode, also one that is kept only for
+  single episodes. A Usenet copy that new providers have not confirmed yet counts, though the
+  `status` is not `ready` then.
+- `kept:movie` and `kept:show`: all that is kept, with a copy or without. What only a list
+  that let it go had kept is not in it, but is in what is here while its copy is.
+
+A title is in it once, in however many versions it is kept. The library follows the release
+mode and the viewers' rules like every other.
+
+`GET /ether/api/libraries/catalogue-sources` names them, with the `group` `kept`, while Keep
+is on, and otherwise only those a library has already. `itemCount` is how many titles one has.
+
+The titles of such a library are a copy of what Keep says, made again soon after a change
+of the kept list or of the library, and once an hour.
+`POST /ether/api/libraries/catalogue-sources/{source}/sync` compares them now. While Keep's
+own list is being built, for example after an update, a library stays as it is, and this
+answers 503.
+
 ## Import from Sonarr or Radarr
 
 Keep can take over what a connected Sonarr or Radarr has: its titles with their

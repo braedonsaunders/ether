@@ -389,15 +389,21 @@ func (a *App) keptAccounts() keep.ListAccounts {
 	return out
 }
 
-// keptEvents returns the loop that tells open consoles, on every node, that
-// the kept list changed; nil where no store was built.
+// keptEvents returns the loop that tells open consoles, on every node, and the
+// leader, for the libraries of kept titles, that the kept list changed; nil where no
+// store was built.
 func (a *App) keptEvents() func(context.Context) {
 	s := a.keepRunner.Store
-	if s == nil || a.streamRT == nil {
+	if s == nil {
 		return nil
 	}
 	return func(ctx context.Context) {
-		announceChanges(ctx, s.OnListChange, func() { _ = a.streamRT.Publish(ctx, admin.StreamKeptChanged, nil) })
+		announceChanges(ctx, s.OnListChange, func() {
+			if a.streamRT != nil {
+				_ = a.streamRT.Publish(ctx, admin.StreamKeptChanged, nil)
+			}
+			a.wakeKept(ctx)
+		})
 	}
 }
 
@@ -554,7 +560,7 @@ func (a *App) keepProfile(ctx context.Context, id int64, key core.RatingKey) (st
 			return "", err
 		}
 	}
-	return a.resolver.ProfileForTitle(ctx, core.ClientCaps{}, user, t).Name, nil
+	return a.resolver.ProfileForTitle(withoutKeptLibraries(ctx), core.ClientCaps{}, user, t).Name, nil
 }
 
 func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool, error) {
