@@ -616,6 +616,7 @@ func TestPlaybackPermissionRevokedAndRawIPTVRemux(t *testing.T) {
 		t.Fatal("revoked user tuned")
 	}
 	allowed = true
+	c.StreamURL = up.URL + "/other"
 	if _, e = s.SaveChannel(context.Background(), c); e != nil {
 		t.Fatal(e)
 	}

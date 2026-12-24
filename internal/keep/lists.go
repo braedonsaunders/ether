@@ -107,6 +107,7 @@ const (
 	ListNeverRead ListTrouble = "never-read" // one of its sources was never read, or not to its end: nothing goes
 	ListOld       ListTrouble = "old"        // one of its sources was not read anew for long
 	ListNoProfile ListTrouble = "no-profile" // there is no profile to keep its titles with
+	ListRests     ListTrouble = "rests"      // the viewer of a watchlist that asks is switched off
 )
 
 // List is a list that keeps titles.
@@ -260,13 +261,7 @@ func (s *Store) takeIn(ctx context.Context, l List, in ListReading, lookAt int64
 	if err != nil {
 		return false, err
 	}
-	news, trouble := in.Stamp.beside(l.stamp), ListFine
-	switch {
-	case in.Stamp.unread():
-		trouble = ListNeverRead
-	case news == listSame && !in.Here && at.Sub(l.NewAt) >= listOldAfter:
-		trouble = ListOld
-	}
+	news, trouble := in.Stamp.beside(l.stamp), l.trouble(in, at)
 	// Without a profile the titles that wait go on waiting for one (keepListed).
 	set, args := `read_at=?,name=?,trouble=CASE WHEN trouble=? AND EXISTS(SELECT 1 FROM keep_list_titles t WHERE t.list_id=keep_lists.id AND t.state='waiting') THEN trouble ELSE ? END,look_at=CASE WHEN look_at=? THEN CAST(? AS BIGINT) ELSE look_at END`, []any{ms(at), cmp.Or(in.Name, l.Name), ListNoProfile, trouble, lookAt, ms(at.Add(listLookEvery))}
 	if _, settled := l.begins(in, confirmed, at); !settled.Equal(l.SettledAt) {
@@ -292,6 +287,17 @@ func (s *Store) takeIn(ctx context.Context, l List, in ListReading, lookAt int64
 		s.tellList()
 	}
 	return sorted.changes, changed(s.db.ExecContext(ctx, `UPDATE keep_lists SET `+set+` WHERE id=?`, append(args, l.ID)...))
+}
+
+// trouble is what is the matter with the sources of l by a reading of it at at.
+func (l List) trouble(in ListReading, at time.Time) ListTrouble {
+	switch {
+	case in.Stamp.unread():
+		return ListNeverRead
+	case in.Stamp.beside(l.stamp) == listSame && !in.Here && at.Sub(l.NewAt) >= listOldAfter:
+		return ListOld
+	}
+	return ListFine
 }
 
 // sortedList is what sortList did.

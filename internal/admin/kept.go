@@ -39,7 +39,7 @@ var keptErrors = []struct {
 	{[]error{keep.ErrListNotBuilt}, http.StatusConflict, "list_not_built", "This collection has to be built first."},
 	{[]error{errListStopped}, http.StatusNotFound, "not_found", "This title is not stopped for this list."},
 	{[]error{keep.ErrListUnread}, http.StatusConflict, "list_unread", "This list cannot be read now. A collection has to be made of lists or of titles picked by hand."},
-	{[]error{errKeptInput, keep.ErrListQuery}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
+	{[]error{errKeptInput, keep.ErrListQuery, keep.ErrAnswer}, http.StatusBadRequest, "invalid_request", "Invalid title or parameters."},
 	{[]error{errKeptKind}, http.StatusBadRequest, "kind_not_supported", "This is not possible for this kind of title."},
 	{[]error{errKeptOff}, http.StatusConflict, "keep_off", "Keep is switched off on this server."},
 	{[]error{errKeptOwner}, http.StatusForbidden, "owner_required", "Only the owner can confirm what an account has lost."},
@@ -64,6 +64,9 @@ var keptErrors = []struct {
 	{[]error{keep.ErrOlderServer}, http.StatusConflict, "older_server", "Another Ether server still runs an older version. Update it, then try again."},
 	{[]error{keep.ErrNoSeason}, http.StatusConflict, "season_not_supported", "This title cannot be searched by season. Use its own Search instead."},
 	{[]error{keep.ErrNoPick}, http.StatusConflict, "no_pick", "No release was picked for this title."},
+	{[]error{errRequestID}, http.StatusNotFound, "not_found", "There is no such request, or nobody was told no."},
+	{[]error{errRequestRevision}, http.StatusConflict, "changed", "This request has changed since it was loaded. Load it again."},
+	{[]error{errRequestTitle}, http.StatusConflict, "unknown_title", "This title is not in the catalogue now, so nothing can be kept."},
 	{[]error{errListID}, http.StatusNotFound, "not_found", "There is no such list."},
 	{[]error{errListRevision}, http.StatusConflict, "changed", "This list has changed since it was loaded. Load it again."},
 	{[]error{keep.ErrOtherViewer}, http.StatusForbidden, "forbidden", "Another viewer's watchlist also requires Viewers and Library permission. Only the owner can open the owner's watchlist or change an administrator's."},
@@ -93,8 +96,12 @@ func keptWhileOff(method, path string) bool {
 	switch path {
 	case "/api/kept/{key}", "/api/kept-lists/{id}":
 		return method != http.MethodPut
-	case "/api/kept-lists/preview", "/api/kept-lists/{id}/let-go":
+	case "/api/kept-lists/preview", "/api/kept-lists/{id}/let-go", "/api/kept-requests/seen", "/api/kept-requests/{id}/allow":
 		return true
+	case "/api/kept-requests/{id}/answer":
+		return true // for a no; keptAnswer refuses a yes
+	case "/api/kept-lists/asks":
+		return true // to end it; keptAsks refuses to begin
 	}
 	return method == http.MethodGet || method == http.MethodHead
 }
@@ -118,6 +125,8 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 		err = errKeptOff
 	case strings.HasPrefix(path, "/api/kept-lists"):
 		out, err = h.keptLists(r, p, path)
+	case strings.HasPrefix(path, "/api/kept-requests"):
+		out, err = h.keptRequests(r, p, path)
 	case path == "/api/kept/{key}/preview":
 		out, err = h.keptPreview(r, p)
 	case path == "/api/kept/{key}/episodes/{episode}":
@@ -632,6 +641,13 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 					upgrade := map[string]any{"state": target.State}
 					if target.Why != "" {
 						upgrade["why"] = target.Why
+					}
+					// While Keep is off nothing works at it. If it cannot be read, the title
+					// says the rest.
+					if h.deps.Kept.On() {
+						if looks, err := h.deps.Kept.LooksForBetter(r.Context(), row); err == nil && looks {
+							upgrade["searching"] = true
+						}
 					}
 					title["upgrade"] = upgrade
 				}

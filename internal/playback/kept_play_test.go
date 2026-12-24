@@ -379,7 +379,7 @@ func TestKeptPlayThroughPlayback(t *testing.T) {
 		var transcoder copySelectionTranscoder
 		w := newKeptPlayWorld(t, func(h *harness, _ *Options) {
 			h.engine.releases["kept"].Codec = "hevc"
-			transcoder = copySelectionTranscoder{realDecideTranscoder{fakeTranscoder: h.tr}, 2}
+			transcoder = copySelectionTranscoder{realDecideTranscoder: realDecideTranscoder{fakeTranscoder: h.tr}, occupiedVideoSlots: 2}
 			h.testTranscode = transcoder
 		})
 		w.caps = core.ClientCaps{Protocol: "jellyfin", ClientID: "tv", Product: "Apple TV", Platform: "tvOS", Model: "AppleTV5,3",

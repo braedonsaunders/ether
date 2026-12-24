@@ -6,7 +6,9 @@ it("loads the saved opt-in and changes it only after a successful save", async (
   const load = vi.fn(async () => ({ enabled: false }));
   const save = vi.fn(async () => undefined);
   render(<FavoriteEpisodeAlerts load={load} save={save} />);
-  const toggle = await screen.findByRole("switch", { name: "New episodes from favourite shows" });
+  const toggle = await screen.findByRole("switch", {
+    name: "New episodes from favourite shows, and answers to requests",
+  });
   await waitFor(() => expect(toggle).toBeEnabled());
   expect(toggle).not.toBeChecked();
   fireEvent.click(toggle);
@@ -20,7 +22,9 @@ it("keeps the saved setting and reports a failed change", async () => {
     throw new Error("offline");
   });
   render(<FavoriteEpisodeAlerts load={load} save={save} />);
-  const toggle = await screen.findByRole("switch", { name: "New episodes from favourite shows" });
+  const toggle = await screen.findByRole("switch", {
+    name: "New episodes from favourite shows, and answers to requests",
+  });
   await waitFor(() => expect(toggle).toBeEnabled());
   fireEvent.click(toggle);
   await screen.findByRole("alert");

@@ -28,6 +28,7 @@ admin/admin.go routes GET /api/health | read
 admin/admin.go routes GET /api/kept | read
 admin/admin.go routes GET /api/kept-lists | read
 admin/admin.go routes GET /api/kept-lists/{id}/titles | read
+admin/admin.go routes GET /api/kept-requests | read
 admin/admin.go routes GET /api/kept/{key} | read
 admin/admin.go routes GET /api/kept/{key}/candidates | read
 admin/admin.go routes GET /api/kept/{key}/preview | read
@@ -51,6 +52,7 @@ admin/admin.go routes GET /api/me/kids | read
 admin/admin.go routes GET /api/me/kids/{id}/policy | read
 admin/admin.go routes GET /api/me/owner-contact | read
 admin/admin.go routes GET /api/me/reports | read
+admin/admin.go routes GET /api/me/requests | read
 admin/admin.go routes GET /api/me/season | derived
 admin/admin.go routes GET /api/me/season/prefs | read
 admin/admin.go routes GET /api/me/watch-together | read

@@ -132,6 +132,7 @@ type harness struct {
 	armed   *sleep
 	step    func(context.Context, keep.Job) Result
 	off     atomic.Bool // Keep is switched off
+	begin   func(context.Context) error
 	rec     *Reconcile  // the runner's reconciliation, when set
 	addsOn  func() bool // the runner's AddsOn, when set
 	titles  *keep.Catalogue
@@ -365,7 +366,7 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, NewPass: func(*keep.Store) Step {
+	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Begin: h.begin, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++

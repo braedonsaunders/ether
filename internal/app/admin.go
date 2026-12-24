@@ -79,6 +79,7 @@ func (a *App) buildAdmin() http.Handler {
 		Problems:         a.problemsHandler(),
 		Admins:           a.administrators(),
 		Kept:             a.keptService(),
+		OwnRequests:      a.ownRequests,
 		HasSeasons:       a.hasSeasons,
 		Season:           a.seasonFor,
 		SeasonPrefs:      a.seasonPrefs,
@@ -108,6 +109,7 @@ func (a *App) buildAdmin() http.Handler {
 		CreateDLNAGuest:     a.createDLNAGuest,
 		Invites:             invites,
 		Lifecycle:           a.users,
+		OwnMedia:            a.ownMedia,
 		LocalOwnerConfigured: func(ctx context.Context) bool {
 			owner, err := a.users.Owner(ctx)
 			if err != nil {
@@ -289,6 +291,9 @@ func (a *App) buildAdmin() http.Handler {
 			r, err := a.indexers.Remaining(ctx)
 			if err != nil {
 				return map[string]string{"error": err.Error()}
+			}
+			if len(r) == 0 {
+				return []any{} // reported, and none is set up
 			}
 			return r
 		},
@@ -1156,4 +1161,14 @@ func toAdminTestReport(rep newznab.TestReport) admin.IndexerTestReport {
 		Route:       rep.Route,
 		Note:        rep.Note,
 	}
+}
+
+// ownMedia reports whether the server has folders of the owner's or Live TV.
+func (a *App) ownMedia(ctx context.Context) admin.OwnMedia {
+	var own admin.OwnMedia
+	if a.localMedia != nil {
+		own.Folders = a.localMedia.HasFolders(ctx)
+	}
+	own.LiveTV = a.livetv != nil && a.livetv.Enabled()
+	return own
 }

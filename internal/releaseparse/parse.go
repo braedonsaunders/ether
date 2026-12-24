@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -123,15 +125,20 @@ func normalizeSpanishCapRange(s string) string {
 
 // parseName is Parse without the memo.
 func parseName(name string) core.ReleaseInfo {
-	var info core.ReleaseInfo
+	info, _ := parseWithTail(name)
+	return info
+}
+
+// parseWithTail is parseName, with what stands behind the title.
+func parseWithTail(name string) (info core.ReleaseInfo, tail string) {
 	name = SourceFilename(name)
 	raw := strings.TrimSpace(name)
 	if raw == "" {
-		return info
+		return info, ""
 	}
 	raw = strings.TrimSpace(reLeadingSiteWatermark.ReplaceAllString(raw, ""))
 	if raw == "" {
-		return info
+		return info, ""
 	}
 	// Spanish and Portuguese groups write "T07E09" (Temporada 7, episode 9)
 	// for "S07E09".
@@ -151,7 +158,7 @@ func parseName(name string) core.ReleaseInfo {
 	var markerAt int
 	if absolute > 0 {
 		// Explicit anime numbering must not be reinterpreted as packed chapters.
-		markerAt = parseStandardEpisodes(spaced, upper, &info)
+		markerAt = parseStandardEpisodes(normStem, spaced, upper, &info)
 	} else {
 		markerAt = parseEpisodesWithRaw(normStem, spaced, upper, &info)
 	}
@@ -310,7 +317,7 @@ func parseName(name string) core.ReleaseInfo {
 			info.Title, _ = extractTitle(title, -1, -1, -1, -1, -1, &info)
 		}
 	}
-	return info
+	return info, spaced[titleEnd:]
 }
 
 // RepackNumber is the number of a numbered repack ("REPACK2"), or 0.
@@ -506,6 +513,11 @@ func looksLikeMeta(v string) bool {
 	}
 	if reSeasonOnly.FindString(norm) == norm || reSE.MatchString(norm) || reXEpisode.MatchString(norm) {
 		return true
+	}
+	if strings.HasPrefix(u, "S") {
+		if _, start, end := parseSeasonOnly(trimmed, norm); start == 0 && end == len(norm) {
+			return true
+		}
 	}
 	// An anime CRC32 checksum ("[ABCDEF12]") is not a release group.
 	if len(u) == 8 && strings.Trim(u, "0123456789ABCDEF") == "" {
@@ -761,7 +773,7 @@ func spanishEpisodeIndexWithRaw(raw, spaced string) []int {
 }
 
 func parseEpisodesWithRaw(raw, spaced, upper string, info *core.ReleaseInfo) int {
-	at := parseStandardEpisodes(spaced, upper, info)
+	at := parseStandardEpisodes(raw, spaced, upper, info)
 	matchedPacked := false
 	for _, m := range spanishEpisodeMatches(raw, spaced) {
 		if m.loc[0] == 0 {
@@ -810,7 +822,7 @@ func parseEpisodesWithRaw(raw, spaced, upper string, info *core.ReleaseInfo) int
 	return at
 }
 
-func parseStandardEpisodes(spaced, upper string, info *core.ReleaseInfo) int {
+func parseStandardEpisodes(raw, spaced, upper string, info *core.ReleaseInfo) int {
 	if containsAny(upper, "СЕЗОН", "СЕРИ") {
 		if at := parseRussianEpisodes(spaced, info); at >= 0 {
 			return at
@@ -872,13 +884,13 @@ func parseStandardEpisodes(spaced, upper string, info *core.ReleaseInfo) int {
 					continue
 				}
 			}
-			info.Seasons = seasonRange(m)
+			info.Seasons, _ = seasonList(raw, spaced, seasonRange(m), loc[1])
 			info.FullSeason = true
 			return loc[0]
 		}
 		if loc := reOrdinalSeasonWord.FindStringSubmatchIndex(spaced); loc != nil {
 			m := submatches(spaced, loc)
-			info.Seasons = seasonRange(m)
+			info.Seasons, _ = seasonList(raw, spaced, seasonRange(m), loc[1])
 			info.FullSeason = true
 			return loc[0]
 		}
@@ -894,13 +906,11 @@ func parseStandardEpisodes(spaced, upper string, info *core.ReleaseInfo) int {
 				return loc[0]
 			}
 		}
-		if loc := reSeasonOnly.FindStringSubmatchIndex(spaced); loc != nil {
-			m := submatches(spaced, loc)
-			// Guard against matching the S in e.g. S01E02 (already handled) —
-			// here no E followed, so it is a season pack.
-			info.Seasons = seasonRange(m)
+		// S01E02 is already handled: no E followed, so it is a season pack.
+		if seasons, at, _ := parseSeasonOnly(raw, spaced); at >= 0 {
+			info.Seasons = seasons
 			info.FullSeason = true
-			return loc[0]
+			return at
 		}
 	}
 	if strings.Contains(upper, "X") {
@@ -1278,8 +1288,11 @@ func releaseTagFollows(rest string) bool {
 		return true
 	}
 	switch u {
-	case "END", "FINAL", "BD", "BLURAY", "WEB", "WEB-DL", "WEBRIP", "HDTV", "DVD", "X264", "X265", "HEVC", "H264", "H265", "AV1", "AAC", "FLAC", "UNCENSORED", "VOSTFR", "MULTI", "DUAL", "MULTISUB", "MULTISUBS", "SUBS", "SUBBED", "DUBBED", "CR":
+	case "END", "FINAL", "BD", "BLURAY", "WEB", "WEB-DL", "WEBRIP", "HDTV", "DVD", "X264", "X265", "HEVC", "H264", "H265", "AV1", "AAC", "FLAC", "UNCENSORED", "VOSTFR", "MULTI", "DUAL", "MULTISUB", "MULTISUBS", "SUBS", "SUBBED", "DUBBED", "CR", "10BIT", "DV", "DOVI", "HDR10+":
 		return true
+	}
+	if _, more, ok := strings.Cut(trimmed, " "); ok && streamingServices[u] {
+		return releaseTagFollows(" " + more) // "AMZN WEB-DL"
 	}
 	probe := "x " + trimmed
 	cut := -1
@@ -1310,6 +1323,149 @@ func seasonRange(m []string) []int {
 		}
 	}
 	return seasons
+}
+
+// The parts of a list of seasons (seasonList): seasons with their S side by side, the
+// joiner, one season with its S, its word or bare, or a range of them, "2nd Season", and
+// what can come with a list.
+var (
+	reSeasonsBeside     = regexp.MustCompile(`(?i)^S\d{1,4}(?:\s*S\d{1,4})+\b`)
+	reSeasonJoiner      = regexp.MustCompile(`(?i)^\s*(?:,\s*(?:&|and\b)|&|\+|,|and\b)\s*`)
+	reSeasonItem        = regexp.MustCompile(`(?i)^(?:(S)|(Seasons?|Saison|Stagione|Temporada)\s*)?(\d{1,4})(?:(?:\s*(?:-|to)\s*(?:Seasons?\s*|S)|-|\s+to\s+)(\d{1,4}))?\b`)
+	reOrdinalSeasonItem = regexp.MustCompile(`(?i)^([1-9]\d?)(?:st|nd|rd|th)\s+Season\b`)
+	reSeasonListExtra   = regexp.MustCompile(`(?i)^\s*[&+]\s*(?:OVAs?|Movies?|Specials?|Extras?|Bonus)\b`)
+	reSubtitleWord      = regexp.MustCompile(`(?i)^[a-z]*sub(?:s|titles?)?$`)
+	reSiteEnd           = regexp.MustCompile(`(?i)^\.(?:com|net|org|info|cc)\b`)
+)
+
+// parseSeasonOnly reads a season without an episode (reSeasonOnly), also one glued to
+// the next ("S01S02"), and the list it can begin. start is -1 where there is none.
+func parseSeasonOnly(raw, spaced string) (seasons []int, start, end int) {
+	loc := reSeasonOnly.FindStringSubmatchIndex(spaced)
+	if at := gluedSeasons(raw, spaced); at >= 0 && (loc == nil || at < loc[0]) {
+		if seasons, end = seasonsBeside(spaced[at:]); end > 0 {
+			seasons, end = seasonList(raw, spaced, seasons, at+end)
+			return seasons, at, end
+		}
+	}
+	if loc == nil {
+		return nil, -1, -1
+	}
+	if seasons, end = seasonsBeside(spaced[loc[0]:]); end > 0 {
+		end += loc[0]
+	} else {
+		seasons, end = seasonRange(submatches(spaced, loc)), loc[1]
+	}
+	seasons, end = seasonList(raw, spaced, seasons, end)
+	return seasons, loc[0], end
+}
+
+// gluedSeasons is where the first word that begins with "S01S02" is, or -1. A group
+// ("-S01S02") and the name of a site are none.
+func gluedSeasons(raw, spaced string) int {
+	digit := func(i int) bool { return spaced[i] >= '0' && spaced[i] <= '9' }
+	for i := 0; i+6 <= len(spaced); i++ {
+		if (i == 0 || spaced[i-1] == ' ') && spaced[i]|0x20 == 's' && spaced[i+3]|0x20 == 's' && digit(i+1) && digit(i+2) && digit(i+4) && digit(i+5) {
+			word, _, _ := strings.Cut(spaced[i:], " ")
+			if _, after, _ := strings.Cut(raw, word); reSiteEnd.MatchString(after) {
+				return -1
+			}
+			return i
+		}
+	}
+	return -1
+}
+
+// seasonsBeside reads seasons that all have their S and stand side by side, each higher
+// than the one before: two are a range that lost its dash ("S01 S06"), more are a list.
+// They count whole or not at all; end is 0 for none.
+func seasonsBeside(rest string) (seasons []int, end int) {
+	run := reSeasonsBeside.FindString(rest)
+	for _, word := range strings.FieldsFunc(run, func(r rune) bool { return r < '0' || r > '9' }) {
+		n, _ := strconv.Atoi(word)
+		if len(seasons) > 0 && (n <= seasons[len(seasons)-1] || n-seasons[0] > 30) {
+			return nil, 0
+		}
+		seasons = append(seasons, n)
+	}
+	if len(seasons) == 2 {
+		for n := seasons[1] - 1; n > seasons[0]; n-- {
+			seasons = slices.Insert(seasons, 1, n)
+		}
+	}
+	return seasons, len(run)
+}
+
+// seasonList reads on after the seasons that end at at: more of them, joined by "&",
+// "+", "," or "and", each higher than the one before. A bare number counts only if the
+// list ends with it (seasonListEnds) or another season with its own word follows. end
+// is where the last one that counts ends.
+func seasonList(raw, spaced string, seasons []int, at int) (list []int, end int) {
+	list, end = seasons, at
+	for {
+		joiner := reSeasonJoiner.FindString(spaced[at:])
+		at += len(joiner)
+		more, next, own := seasonItem(spaced[at:])
+		if joiner == "" || next == 0 || more[0] <= seasons[len(seasons)-1] || more[len(more)-1]-seasons[0] > 30 {
+			return list, end
+		}
+		seasons, at = slices.Concat(seasons, more), at+next
+		if own || seasonListEnds(raw, spaced, at) {
+			list, end = seasons, at
+		}
+	}
+}
+
+// seasonItem reads what rest begins with of a list: seasons side by side, a range or
+// one. own is whether they have an S or a word; end is 0 for none.
+func seasonItem(rest string) (seasons []int, end int, own bool) {
+	if loc := reOrdinalSeasonItem.FindStringSubmatchIndex(rest); loc != nil {
+		return seasonRange([]string{"", rest[loc[2]:loc[3]], ""}), loc[1], true
+	}
+	if seasons, end = seasonsBeside(rest); end > 0 {
+		return seasons, end, true
+	}
+	m := reSeasonItem.FindStringSubmatch(rest)
+	if m == nil || m[1]+m[2] == "" && (len(m[3]) > 2 || len(m[4]) > 2) {
+		return nil, 0, false
+	}
+	return seasonRange(m[2:]), len(m[0]), m[1]+m[2] != ""
+}
+
+// seasonListEnds reports whether a list can end at at with a bare number: with the name,
+// its bracket, a year, "Complete", a release tag, or "+ OVA" and the like. raw is the
+// name with its brackets, of which spaced is the spacified form.
+func seasonListEnds(raw, spaced string, at int) bool {
+	rest := strings.TrimLeft(spaced[at:], " -")
+	word, more, _ := strings.Cut(rest, " ")
+	next, _, _ := strings.Cut(more, " ")
+	switch {
+	case rest == "" || strings.EqualFold(word, "COMPLETE") || reSeasonListExtra.MatchString(rest) || bracketCloses(raw, spaced[:at]):
+		return true
+	case reSubtitleWord.MatchString(word) || reSubtitleWord.MatchString(next) && hasAudioOrLanguageTag(word): // so many subtitles
+		return false
+	case word == reYear.FindString(word):
+		return seasonListEnds(raw, spaced, len(spaced)-len(rest)+len(word))
+	}
+	return releaseTagFollows(" " + rest)
+}
+
+// bracketCloses reports whether a bracket closes in raw right after what prefix is the
+// spacified form of.
+func bracketCloses(raw, prefix string) bool {
+	left := utf8.RuneCountInString(prefix) - strings.Count(prefix, " ")
+	for _, r := range raw {
+		switch {
+		case !unicode.IsSpace(r) && !strings.ContainsRune("._()[]", r):
+			if left == 0 {
+				return false
+			}
+			left--
+		case left == 0 && (r == ')' || r == ']'):
+			return true
+		}
+	}
+	return false
 }
 
 // submatches turns FindStringSubmatchIndex output into strings ("" for a

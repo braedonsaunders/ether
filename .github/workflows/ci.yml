@@ -329,6 +329,8 @@ jobs:
           - os: ubuntu-latest
             shard: protocols
           - os: ubuntu-latest
+            shard: debrid
+          - os: ubuntu-latest
             shard: resolver-a-o
           - os: ubuntu-latest
             shard: resolver-p-z
@@ -629,9 +631,13 @@ jobs:
               # internal/frontends/plex and internal/resolver have shards of
               # their own (plex-*, resolver-*).
               # shellcheck disable=SC2016 # $ is a regex anchor
-              pkgs=$(go list ./internal/frontends/... ./internal/debrid/... | grep -vE '/ether/internal/frontends/plex($|/)')
+              pkgs=$(go list ./internal/frontends/... | grep -vE '/ether/internal/frontends/plex($|/)')
               # shellcheck disable=SC2086 # one argument per package
               run_ci_check go test -race -timeout 20m $pkgs
+              ;;
+            debrid)
+              # Beside the frontends it ran out of 20 minutes in run 51654709196.
+              run_ci_check go test -race -timeout 35m ./internal/debrid/...
               ;;
             rest|rest-a-c|rest-p|rest-n-z)
               # Run 48727540558 spent nearly 33 minutes testing these

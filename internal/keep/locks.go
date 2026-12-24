@@ -30,6 +30,12 @@ import (
 // one key (lockImport): by a person's change of it, and by the leader for what becomes
 // of a row.
 //
+// What people ask for (keep_requests, keep_request_people, keep_ask_lists,
+// keep_ask_titles) is changed under one lock
+// (lockRequests), after a list's and before every title: an answer keeps the title with
+// it held. The transactions that remove or merge a viewer, or give a title another key,
+// take it after their own locks, and nobody who has it waits for one of those.
+//
 // A show is locked before the films and episodes, whatever its ID: an episode
 // kept before its show has the lower one. A show has no binding and no job of
 // its own, so no writer comes to it from a hold or a job (Keep.covers). Whoever
@@ -85,7 +91,7 @@ import (
 // After all of them comes keep_list, whose rows a transaction locks once,
 // near its end (listFlush). keep_history is never waited for, so an event can
 // be written at any point, and last of all what changed of a title's copies
-// (tellCopies). PruneHistory locks old candidate reviews, the losses
+// (tellCopies). PruneHistory locks the requests, old candidate reviews, the losses
 // that count no more, the seasons nobody uses, the leadership and then the records of
 // repairs, and nothing else.
 func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingKey) (int64, error) {

@@ -56,14 +56,21 @@ func (s Service) mayChoose(ctx context.Context, p Principal, source string) erro
 	return s.sees(ctx, p, source)
 }
 
-// sees refuses the list of another viewer to whoever does not see it in the console:
-// the viewer's page needs one permission, and the watchlist on it the other, and some
-// viewers are not for everybody who has both (MayTarget).
+// sees refuses the list of another viewer to whoever does not see it in the console
+// (seesWatchlist).
 func (s Service) sees(ctx context.Context, p Principal, source string) error {
-	if v := s.ofAnother(p, source); v != 0 && !p.Owner && (!p.allows("viewers.view") || !p.allows("library.view") || s.MayTarget == nil || !s.MayTarget(ctx, v, false)) {
+	if v := s.ofAnother(p, source); v != 0 && !s.seesWatchlist(ctx, p, v) {
 		return ErrOtherViewer
 	}
 	return nil
+}
+
+// seesWatchlist reports whether p sees in the console what a viewer has on their
+// watchlist, and so what they ask for: the viewer's page needs one permission, and the
+// watchlist on it the other, and some viewers are not for everybody who has both
+// (MayTarget).
+func (s Service) seesWatchlist(ctx context.Context, p Principal, viewer int64) bool {
+	return p.Owner || viewer == p.ID || p.allows("viewers.view") && p.allows("library.view") && s.MayTarget != nil && s.MayTarget(ctx, viewer, false)
 }
 
 // ofAnother is the viewer whose own list a source is, 0 for p's and for one that is
@@ -120,7 +127,8 @@ func (s Service) changeList(ctx context.Context, p Principal, id int64, change f
 // was added later. Nothing of it is asked about; only with Now what waits for a yes
 // goes on waiting. What was stopped by hand stays so.
 //
-// A list does not begin while something is missing for lists (ListNeeds). The list is
+// A watchlist that asked for what is added to it does so no more (AskFromWatchlist). A
+// list does not begin while something is missing for lists (ListNeeds). The list is
 // returned with what became of its titles.
 func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l List, err error) {
 	if !p.allows("sources.manage") {
@@ -163,6 +171,9 @@ func (s Service) SwitchOnList(ctx context.Context, p Principal, c ListChoice) (l
 			return err
 		}
 		if l, err = st.lockList(ctx, id); err != nil {
+			return err
+		}
+		if err := st.stopAsking(ctx, c.Source); err != nil {
 			return err
 		}
 		if n == 0 {
@@ -273,7 +284,8 @@ func (s *Store) countTitles(ctx context.Context, lists map[int64]*List, where st
 // SwitchOffList ends a list. The leader sees to its titles one by one, before it
 // begins anything else for a list (listLeaves): what nothing holds is not kept any
 // more, unless somebody else wants it; what is held stays (LetGoOfLeft). A list that
-// is off already changes nothing.
+// is off already changes nothing. A watchlist whose list ends does nothing from then on: it
+// asks no more either, should it do both (AskFromWatchlist).
 func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error {
 	if !p.allows("sources.manage") {
 		return ErrForbidden
@@ -281,6 +293,9 @@ func (s Service) SwitchOffList(ctx context.Context, p Principal, id int64) error
 	return s.changeList(ctx, p, id, func(st *Store, l List) error {
 		if !l.On {
 			return nil
+		}
+		if err := st.stopAsking(ctx, l.Source); err != nil {
+			return err
 		}
 		return st.switchOff(ctx, l)
 	})
@@ -468,6 +483,11 @@ func (s *Store) LookAtList(ctx context.Context, source string) error {
 		}
 		return err
 	}
+	if asks, err := s.lookAtAsking(ctx, source); err != nil {
+		return err
+	} else if asks {
+		s.wake(ctx)
+	}
 	// Every build and every sync comes by here, and hardly any has a list: only then
 	// is something written.
 	asked := false
@@ -649,18 +669,32 @@ func (s Service) changeLists(ctx context.Context, p Principal, change func(*Stor
 	if err := s.Store.listsReady(ctx); err != nil {
 		return err
 	}
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
-		st := s.Store.WithTx(tx)
-		st.by, st.quiet = p.ID, true // one change, told of below
+	if err := s.asOne(ctx, func(st *Store) error {
+		st.by = p.ID
 		if err := change(st); err != nil {
 			return err
 		}
 		st.tellList()
-		return s.Store.notify(ctx, tx)
-	})
-	if err != nil {
+		return nil
+	}); err != nil {
 		return fmt.Errorf("keep: change lists: %w", err)
 	}
-	s.Store.wake(ctx)
 	return nil
+}
+
+// asOne runs a change of a person's in one transaction, tells of it once, and wakes the
+// leader.
+func (s Service) asOne(ctx context.Context, change func(*Store) error) error {
+	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+		st := s.Store.WithTx(tx)
+		st.quiet = true
+		if err := change(st); err != nil {
+			return err
+		}
+		return s.Store.notify(ctx, tx)
+	})
+	if err == nil {
+		s.Store.wake(ctx)
+	}
+	return err
 }

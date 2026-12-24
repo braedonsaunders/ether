@@ -2097,13 +2097,23 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 	if info != nil && !info.IsDir() {
 		return nil
 	}
+	// Without the data folder itself the count is tried again later. A folder in
+	// it that can't be read is left out: the rest counts, or the count would
+	// never end.
 	var scanErr error
+	unread := func(dir string, depth int, err error) {
+		if depth == 0 {
+			scanErr = err
+			return
+		}
+		c.logger.Warn("cache folder left out of the count because it can't be read", "folder", dir, "err", err)
+	}
 	var walk func(string, int)
 	walk = func(dir string, depth int) {
 		f, err := os.Open(dir)
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				scanErr = err
+				unread(dir, depth, err)
 			}
 			return
 		}
@@ -2160,7 +2170,7 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 			}
 			if err != nil {
 				if err != io.EOF {
-					scanErr = err
+					unread(dir, depth, err)
 				}
 				return
 			}

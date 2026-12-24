@@ -52,6 +52,10 @@ func TestKeptEvent(t *testing.T) {
 			"The watchlist of Somebody grew suddenly. Ether keeps none of the new titles until you say yes or no in Ether."},
 		{"a list without a name", keep.Alert{Kind: keep.AlertList, Count: 21}, "", "A kept list asks about 21 new titles",
 			"One of your kept lists grew suddenly. Ether keeps none of the new titles until you say yes or no in Ether."},
+		{"what people ask for", keep.Alert{Kind: keep.AlertRequests, Count: 4, First: []keep.AlertTitle{{Key: film.Key}, {Key: bare.Key}, {Key: core.ShowKey(3)}}}, "", "People ask for 4 titles",
+			"Film (2020)\nAnd 3 more.\nEther gets nothing until you say yes."},
+		{"one without a name", keep.Alert{Kind: keep.AlertRequests, Count: 1, First: []keep.AlertTitle{{Key: bare.Key}}}, "", "People ask for 1 title",
+			"Ether gets nothing until you say yes."},
 		{"frozen account", keep.Alert{Kind: keep.AlertFrozen}, "", "Your debrid account needs you",
 			"The account does not list what Ether keeps there, or lists it as failed, in a way that looks like a problem of the account. So Ether replaces nothing yet. Check the account. Ether goes on by itself once the titles are back, or when you confirm in Ether that they are lost."},
 	} {

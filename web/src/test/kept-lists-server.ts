@@ -1,6 +1,6 @@
 import { vi } from "vitest";
 import type { AdminsSession } from "../lib/admins";
-import type { KeptList, KeptListPreview, KeptListSource } from "../lib/keptLists";
+import type { AskingWatchlist, KeptList, KeptListPreview, KeptListSource } from "../lib/keptLists";
 import { goOrder } from "../mock/keptLists";
 import type { FakeOptions } from "../mock/server";
 import type { ExtraRoute } from "./routes";
@@ -35,6 +35,8 @@ type Choice = Partial<KeptList> & { seen?: number };
 export function keptListsServer(...lists: KeptList[]) {
   const at = {
     lists,
+    /** The watchlists that ask for what is added to them. */
+    asking: [] as AskingWatchlist[],
     /** How many titles a source has, 6 of them stopped by hand. */
     titles: 350,
     missing: [] as string[],
@@ -75,7 +77,7 @@ export function keptListsServer(...lists: KeptList[]) {
   };
   const answer: ExtraRoute = (method, path, raw, query) => {
     if (!path.startsWith("/kept-lists")) return undefined;
-    const body = (raw ?? {}) as Choice & { yes?: boolean };
+    const body = (raw ?? {}) as Choice & { yes?: boolean; asks?: boolean };
     if (method === "GET" && path === "/kept-lists") {
       if (at.read) return at.read();
       const source = query.get("source");
@@ -84,6 +86,7 @@ export function keptListsServer(...lists: KeptList[]) {
         ready: !at.missing.length,
         missing: at.missing,
         lists: at.lists.filter((list) => !source || list.source === source),
+        asking: at.asking.filter((list) => !source || list.source === source),
         ...(source
           ? { source: { source, ...(keepable ? { titles: at.titles } : {}), ...at.now } }
           : {}),
@@ -109,6 +112,15 @@ export function keptListsServer(...lists: KeptList[]) {
     at.write = undefined;
     const other = instead?.();
     if (other) return other;
+    if (method === "PUT" && path === "/kept-lists/asks") {
+      const { source = "", asks } = body;
+      at.asking = at.asking.filter((list) => list.source !== source);
+      if (!asks) return { asks };
+      at.asking.push({ source, viewer: Number(source.split(":")[1]), waiting: 0 });
+      const kept = at.lists.find((list) => list.source === source);
+      if (kept) change(kept, { on: false, titles: {} });
+      return { asks };
+    }
     if (method === "PUT") {
       const { source = "", first = 0, now = false, shows, revision = 0, seen = -1 } = body;
       const was = at.lists.find((list) => list.source === source);
@@ -116,6 +128,7 @@ export function keptListsServer(...lists: KeptList[]) {
       if (!was?.on && at.missing.length) return refuse(409, "lists_not_ready");
       if ((was?.revision ?? 0) !== revision) return refuse(409, "changed");
       if (at.titles > seen + 100) return refuse(409, "list_changed");
+      at.asking = at.asking.filter((list) => list.source !== source);
       const next = { source, on: true, first, now, shows, revision: revision + 1 };
       return { list: change(was ?? listed(), next) };
     }

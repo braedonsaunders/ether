@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -296,6 +297,30 @@ func TestOrdinaryFileTagUnchanged(t *testing.T) {
 	p := Payload{Path: "A/Film.mkv", Size: 1000, InfoHash: testHash, TorrentID: "1"}
 	if got := fmt.Sprintf("%x", p.fileTag()); got != "b91fca50ed454f23" {
 		t.Errorf("tag %s", got)
+	}
+}
+
+// A film that was stored whole before it was kept is not there under the kept
+// file's tag: a kept play still learns of the account's pause at once.
+func TestHeldFilmStoredUnderAnotherTag(t *testing.T) {
+	s, cache := NewService(config.Debrid{}, Options{}), newMemCache()
+	e := NewEngine(s, EngineOptions{Inner: &fakeInner{}, Cache: cache, BlockSize: testBlock, Logger: s.log})
+	defer e.Close()
+	ordinary := Payload{InfoHash: testHash, TorrentID: "1", Path: "A/Film.mkv", Size: 2*testBlock + 10}
+	held := ordinary
+	held.Held = true
+	for _, stored := range []Payload{ordinary, held} {
+		tag := stored.fileTag()
+		for i, n := range []int{testBlock, testBlock, 10} {
+			if err := cache.Put("rel", i, append(slices.Clone(tag[:]), make([]byte, n)...)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, p := range []Payload{ordinary, held} {
+			if got := e.isStored("rel", p); got != (p.Held == stored.Held) {
+				t.Errorf("held %t, stored as held %t: %t", p.Held, stored.Held, got)
+			}
+		}
 	}
 }
 

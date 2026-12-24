@@ -823,3 +823,28 @@ func TestSearchOfFilmKeepsItsNZBs(t *testing.T) {
 		t.Errorf("offered %+v", r)
 	}
 }
+
+// The calendar goes by a home date that Keep waits for, and by none that comes more
+// than a year after the cinema: then SearchFrom searched long before.
+func TestHomeDay(t *testing.T) {
+	cinema := time.Date(2030, 3, 1, 0, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		cinema, home time.Time
+		counts       bool
+	}{
+		"months later":  {cinema, cinema.AddDate(0, 4, 0), true},
+		"a year later":  {cinema, cinema.AddDate(1, 0, 0), true},
+		"a new edition": {cinema, cinema.AddDate(1, 0, 1), false},
+		"no cinema":     {time.Time{}, cinema, true},
+		"none":          {cinema, time.Time{}, false},
+	} {
+		film := &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Released: tc.cinema, HomeReleased: tc.home, HomeVideoReleased: tc.home, HomeReleaseChecked: true}
+		if got := HomeDay(film); got.IsZero() == tc.counts || tc.counts && !got.Equal(tc.home) {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	film := &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Released: cinema, HomeReleased: cinema.AddDate(2, 0, 0), HomeReleaseChecked: true}
+	if f := SearchFrom(film, HomeRules{Mode: config.ModeDigital}, cinema.AddDate(1, 0, 1)); !f.Search {
+		t.Errorf("before a new edition: %+v", f)
+	}
+}

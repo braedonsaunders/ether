@@ -7,10 +7,12 @@ import type { Explain } from "./index";
 export const entries: Record<string, Explain> = {
   "me-favourite-episode-alerts": {
     get label() {
-      return t("New episodes from favourite shows");
+      return t("New episodes from favourite shows, and answers to requests");
     },
     get summary() {
-      return t("Alerts the viewer when a show they favourited has a new episode.");
+      return t(
+        "Alerts the viewer when a show they favourited has a new episode, and when a title they asked for is there or was refused.",
+      );
     },
     get what() {
       return t(

@@ -25,7 +25,8 @@ func TestTorrentsOfEveryRecord(t *testing.T) {
 		"what was tried, or is not to be added":                  {"keep_exclusions", "keep_history", "keep_alerts"},
 		"about a torrent that a title holds":                     {"keep_losses", "keep_repairs", "keep_copy_turns"},
 		"no torrent": {"keep_titles", "keep_reasons", "keep_members", "keep_show_choices", "keep_lists", "keep_list_titles", "keep_list", "keep_list_reads",
-			"keep_account_reads", "keep_account_freezes", "keep_account_full", "keep_identities", "keep_grabs"},
+			"keep_account_reads", "keep_account_freezes", "keep_account_full", "keep_identities", "keep_grabs",
+			"keep_requests", "keep_request_people", "keep_ask_lists", "keep_ask_titles"},
 	}
 	_, db, _ := newTestStore(t)
 	left := map[string]bool{}

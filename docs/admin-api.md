@@ -291,9 +291,10 @@ so a higher resolution is always better. `off`: the profile upgrades nothing.
 the quality, or is hidden), `unknown-target` (the profile names a quality to
 stop at that is none of its own, or none its maximum height lets in) or
 `unknown-profile` (the profile is gone). Show `below` as "better wanted", and
-`unknown-target` as something to correct in the profile. `upgrade` says nothing
-about whether anything looks for a better release (Search does), and a pin or a
-hand pick does not change it. It is left out when the title is not stored. The lists do not have
+`unknown-target` as something to correct in the profile. A pin or a
+hand pick does not change it. `searching` is true
+while a better copy is looked for: after a Search until that is over, also while it
+waits, or while an add that the feeds led to is open. While Keep is off it is not there. It is left out when the title is not stored. The lists do not have
 it. `pinned` is
 true when the title has a strict pin; a fallback pin does not count.
 `working` is true while its job is queued or running. `found` is true while
@@ -562,8 +563,13 @@ fails.
 Search for a title that is `ready` looks for a better copy, by the title's quality
 profile: one search, then at most three adds or checks of Usenet releases, best first.
 A better release takes the place of the copy once it is on an account, or proven whole
-on Usenet; until then, and if there is none, the title stays as it is. It never goes
-back to a release it let go that way. The search is not shown on the title: it stays
+on Usenet; until then, and if there is none, the title stays as it is. A release of
+another cut is never better: an Extended copy gives way to a better Extended one alone,
+and a copy without such a word to one without. Theatrical, Remastered, Restored,
+Criterion, Anniversary Edition, IMAX and Open Matte are no other cut; any other word
+before "Cut" is one ("US Cut"). A workprint is an early copy, as a cinema recording
+is, and gives way to any real release. It never goes back to a release it let go that
+way. Of the search the title shows only `searching` in its `upgrade`: it stays
 `ready`, without a `job`, a warning or an alert, whatever comes of it, the `batch` that
 Search returned is not among the `batches`, and Retry answers `not_eligible`. Its `history`
 says how it went. It waits for no account to have room, and ends after a day at the
@@ -1039,6 +1045,7 @@ and have its titles let go; the rest answers HTTP 409 with code `keep_off`.
 | `GET /ether/api/kept-lists/{id}/titles?state=asking` | The titles of a list in one state |
 | `DELETE /ether/api/kept-lists/{id}/stopped/{key}` | Takes back that a title was stopped, for this list |
 | `PUT /ether/api/kept-lists` | Switches a list on, or changes what was chosen for it |
+| `PUT /ether/api/kept-lists/asks` | Has a watchlist ask for what is added to it, or ends that |
 | `DELETE /ether/api/kept-lists/{id}` | Switches it off. What has a copy stays |
 | `POST /ether/api/kept-lists/{id}/answer` | Answers for the titles of a list that grew suddenly |
 | `POST /ether/api/kept-lists/{id}/let-go` | Ends the list's part in the titles that it wants no more and that stayed (`left`) |
@@ -1057,6 +1064,19 @@ it in the console, Viewers view and Library view, and to preview or change it Vi
 manage. Without that the answers leave it out and do not count it, and by its `id` there
 is no such list. As on the viewer pages an administrator who is not the owner never sees the
 owner's, and does not change that of another administrator. A list whose collection or viewer is gone is switched off.
+
+Instead of being kept a watchlist can ask: what is added to it becomes a
+[request](#requests) of that viewer, which waits for a yes. A watchlist does one of the two:
+`{"source":"watchlist:7","asks":true}` switches a kept one off, and keeping it ends the
+asking. What was on the watchlist when that began is not asked for, nor is a title that is
+kept already or that the viewer may not see. At most ten of a viewer's requests are open; the
+rest waits, the oldest first. A title that is taken off the watchlist before its answer is
+asked for no more once it was missing from three new readings of the watchlist over 72 hours;
+until then its request stays. While a viewer is switched off, their watchlist is not read and
+asks for nothing; it goes on where it was once they are back. `"asks":false` ends the asking,
+also while Keep is off. What was asked by then stays to be answered, however the asking ends.
+When the watchlist keeps instead, a title that it begins to keep is approved for that viewer,
+by whoever switched the list on.
 
 A preview has `titles` (on the list), `counts` (of them that the choice counts),
 `stopped` (of those, by hand; they stay so and are not in what follows),
@@ -1082,7 +1102,8 @@ so nothing tells what will be found.
     "readAt": "2026-12-23T10:00:00Z", "newAt": "2026-12-23T06:00:00Z",
     "by": {"id": 1, "name": "Alex"},
     "gathering": true, "trouble": "old"
-  }]
+  }],
+  "asking": [{"source": "watchlist:7", "viewer": 7, "name": "Alex", "waiting": 3, "readAt": "2026-12-23T10:00:00Z"}]
 }
 ```
 
@@ -1108,6 +1129,11 @@ an add); `ready` is true without any. Of a list:
   them was never read, or not to its end; `now` and `first` cannot be chosen meanwhile) or
   `no-profile` (there is no profile to keep its titles with). For `unread`, `readAt` is
   when it could be read last, and for `old`, `newAt` is since when nothing new came.
+
+`asking` has the watchlists that ask, for whoever may see that viewer's; `waiting` is how many
+of its titles wait only because ten of the viewer's requests are open, 0 while fewer are.
+`readAt`, `gathering` and `trouble` are as for a list, and `trouble` can be `rests`: the viewer
+is switched off.
 
 With `source` the same answer has only that list, or none if it was never switched on,
 and says what the source is now:
@@ -1176,6 +1202,93 @@ is deleted from an account.
 | 409 | `never_read` | `now` or `first` while some of the list was never read |
 | 404 | `not_found` | There is no such list, or the title is not stopped for it |
 | 409 | `changed` | The list is another since `revision`, or there is one and none was sent |
+
+## Requests
+
+People of the household can ask for a film or a show. That is a question and nothing
+else: nothing is searched for or kept until somebody says yes. A title is one request,
+however many ask for it, and one person has at most ten open ones. It takes Sources view
+to see them and Sources manage to answer. They come from [watchlists that ask](#kept-lists).
+
+| Request | Result |
+| --- | --- |
+| `GET /ether/api/kept-requests?state=open` | The requests that wait for an answer, the oldest first |
+| `GET /ether/api/kept-requests?state=answered` | Those that have one, the latest first |
+| `POST /ether/api/kept-requests/{id}/answer` | Says yes or no to all who wait for the title |
+| `POST /ether/api/kept-requests/{id}/allow` | Takes back a no, so that the title can be asked for again |
+| `POST /ether/api/kept-requests/seen` | Notes that these requests were seen |
+
+The lists take `limit` (1 to 100, 50 without) and `after`, the `next` of the page before,
+and answer
+
+```json
+{
+  "open": 1,
+  "requests": [{
+    "id": 12, "key": "2000000000000095", "kind": "show", "title": "The Signal", "year": 2024,
+    "revision": 3, "openedAt": "2026-12-24T10:00:00Z", "new": true, "profile": "HD",
+    "people": [{
+      "id": 7, "name": "Alex", "via": "watchlist", "state": "open", "askedAt": "2026-12-24T10:00:00Z",
+      "shows": {"seasons": "all", "future": true, "since": "2026-12-24T10:00:00Z", "specials": false}
+    }]
+  }],
+  "profiles": ["HD", "4K"],
+  "next": "1798106400000.12"
+}
+```
+
+- `open`: how many requests wait, on whatever page.
+- `off`: there, and true, while Keep is off.
+- `new`: nobody who can answer has seen it. Each request is told of once, and not if it was
+  seen before; what is new at a time is one notification.
+- `profile`: the library profile a yes takes, that of the first who waits. For a title that
+  is kept already it is the one it has, and a yes does not change it. Left out if there is
+  none.
+- `kept`: where a kept title stands now, as on the kept list: `ready`, `looking`,
+  `downloading`, `waiting` or `problem`. Left out for one that is not kept.
+- `profiles`: the library profiles that a yes can choose from, for whoever may answer.
+- `people`: everybody who asked, the first one first. `state` is `open`, `approved` or
+  `declined`; `via` is how they asked, and there may be new words for it. `shows` is how much
+  of a show they ask for, in the form of a [wish](#kept-titles). `id` and `name` are there for
+  whoever may see that viewer's watchlist, `answeredBy` for the owner. `cannotSee` is there,
+  and true, for one who waits while that viewer is switched off, or while their
+  libraries or restrictions leave the title out. A yes is possible all the same, but they are
+  not told of it as long as that is so. An answer also has
+  `answeredAt`, and a no its `word`.
+
+An answer is `{"revision":3,"yes":true}` with the `revision` that was shown. A yes keeps the
+title for each of those who wait, as if they had kept it themselves, and the answer closes
+the request: either all of that happens or nothing. It can have a `profile`, and `shows`, how
+much is kept of a show instead of what each asked for: `seasons`, `future` and `specials`.
+What is new counts from when it was asked for. Whoever says yes does not keep the title. A no
+can have a `word` for the people who asked, up to 280 characters. It stands until it is taken
+back with `allow`: until then the same person cannot ask for the title again. Others can.
+
+`seen` takes `{"ids":[12,13]}`, up to 100. While Keep is off there is a no and no yes.
+Approvals are forgotten after 180 days, but not while the title is kept and whoever asked was
+not told that it is there. What they kept stays kept.
+
+A viewer reads their own with `GET /ether/api/me/requests` and the token of the viewer
+portal, the latest first:
+
+```json
+{"requests": [{
+  "key": "1000000000000603", "kind": "movie", "title": "The Signal", "year": 2014,
+  "state": "here", "askedAt": "2026-12-24T10:00:00Z"
+}]}
+```
+
+`state` is `open`, `approved`, `here` (approved, and there is something to play) or
+`declined`, which can have the `word`. A viewer whose alerts are switched on also gets one
+message for each title, when it is there or was refused.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 404 | `not_found` | There is no such request, or for `allow` no no |
+| 409 | `changed` | The request is another since `revision`, or was answered |
+| 409 | `unknown_title` | The catalogue does not have the title now |
+| 409 | `older_server` | Another server of the household is too old for a yes |
+| 409 | `keep_off` | A yes while Keep is off |
 
 ## Import from Sonarr or Radarr
 
@@ -1261,6 +1374,44 @@ one.
 - Import lists, tags, folders, naming, blocklists, delay profiles, indexers and minimum
   availability are not brought over.
 - A second import brings in what is new.
+
+## Calendar
+
+`GET /ether/api/calendar/` returns the dated episodes, announced seasons and movies between two
+days. An owner token needs full access, an administrator `library.view`. It asks no account or
+indexer, and changes nothing: a look at the calendar makes nobody follow a show.
+
+| Parameter | Meaning |
+| --- | --- |
+| `from`, `to` | Days as `YYYY-MM-DD`, at most 100 days; by default six weeks from a week ago |
+| `viewer` | A viewer's ID, or left out for the household |
+| `types` | `show` or `movie`, or left out for both |
+| `movies` | `foryou` (default), `popular`, `watchlist` or `hidden` |
+| `kept` | `only` for nothing but what is kept |
+| `tz` | The time zone that says which day is today |
+
+While Keep is on, and for a caller with `sources.view`, kept titles are included. They are on the
+calendar of every viewer whose own limits allow them. The answer has `kept: true` when something
+is kept at all, and an entry that is wanted kept has `kept` beside its `state`. `state` says
+whether it is out and can be played, `kept` how Keep stands with it:
+
+| `kept` | Meaning |
+| --- | --- |
+| `here` | An account holds its copy |
+| `coming` | Being looked for, downloading, waiting, tried again by itself or not confirmed yet; also an episode that just aired |
+| `missing` | Nothing was found, adding is off, nothing looks for it any more by itself, or it needs you |
+| `unreleased` | Not released or not aired |
+
+- An episode that its show does not want has no `kept`, nor has a title that has left its lists,
+  even if a copy is still held.
+- A kept movie stands once, at the day it is out at home, or in cinemas while that is not known
+  or comes more than a year later.
+  `release` is `digital` or `cinema`; it is left out when only a television date is known. It is
+  included with `foryou` and with `kept=only`; `popular` and `watchlist` keep their meaning.
+- An episode without a date of its own is on no day.
+- `truncated` says that there may be more than the 2,500 entries of an answer. What is only kept
+  makes room for what somebody follows.
+- The entries can be two minutes old. `kept` is read for each answer.
 
 ## Manage viewers
 

@@ -1,9 +1,10 @@
 import { cn } from "@braedonsaunders/appkit-ui";
 import { Artwork } from "../../components/Artwork";
 import { t } from "../../i18n";
-import { EntryArt, KindIcon, ViewerStack, entryLabel, wideArt } from "./parts";
+import { EntryArt, KeptIcon, KindIcon, ViewerStack, entryLabel, wideArt } from "./parts";
 import {
   BADGE_LABEL,
+  KEPT_META,
   entrySubtitle,
   formatDay,
   hueOf,
@@ -162,11 +163,17 @@ function Card({
               </span>
             </span>
           </span>
-          <span className="flex items-center justify-between gap-2">
-            <span className="text-[11px] tabular-nums text-white/60">
+          <span className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+            <span className="shrink-0 text-[11px] tabular-nums text-white/60">
               {formatDay.medium(e.date)}
             </span>
-            <ViewerStack entry={e} viewers={viewers} size={18} max={3} />
+            {e.kept ? (
+              <span className="flex min-w-0 items-center gap-1 text-[11px] font-medium text-white/85">
+                <KeptIcon state={e.kept} className="text-white/85" />
+                <span className="min-w-0 [overflow-wrap:anywhere]">{KEPT_META[e.kept].label}</span>
+              </span>
+            ) : null}
+            <ViewerStack entry={e} viewers={viewers} size={18} max={3} className="shrink-0" />
           </span>
         </span>
       </span>

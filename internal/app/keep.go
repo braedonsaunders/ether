@@ -65,6 +65,9 @@ func (a *App) initKeep(installID string) {
 	}
 	addsOn := func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
 	a.keepRunner = runner.Runner{Store: store, Catalogue: &kept, Cluster: a.cluster, Enabled: a.keepOn,
+		// It reads the accounts and rewrites what it knows of them, and what it did not
+		// finish waits as while the server was off. A kept copy plays without it.
+		Begin:   a.awaitSnapshot,
 		NewPass: func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
 		AddsOn:  addsOn,
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
@@ -72,9 +75,7 @@ func (a *App) initKeep(installID string) {
 		}},
 		Repairs: &runner.Repairs{Known: a.keptLossesKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
-		Lists: func(leader *keep.Store) *keep.Lists {
-			return &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown}
-		},
+		Lists:   func(leader *keep.Store) *keep.Lists { return a.keptLists(leader, addsOn) },
 		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Known: a.keptNZBsKnown, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
 			with := sources()
 			with.Store = leader
@@ -160,6 +161,11 @@ func (a *App) watchKeep() {
 			a.keepMirror.MarkAll()
 		}
 	})
+}
+
+// keptLists is the work for lists, and for watchlists that ask.
+func (a *App) keptLists(leader *keep.Store, addsOn func() bool) *keep.Lists {
+	return &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
 }
 
 // seasonSearchable reports whether the sources can be asked for the episode's
@@ -518,7 +524,8 @@ func (a *App) keptService() *keep.Service {
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany
 	}
-	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
+	s.UpgradesKnown, s.ImportKnown, s.RequestsKnown = a.keptUpgradesKnown, a.keptImportsKnown, a.keptRequestsKnown
+	s.MaySee = a.maySeeStored
 	if a.debrid != nil {
 		s.Configured = a.keepConfigured
 		store := a.keepRunner.Store

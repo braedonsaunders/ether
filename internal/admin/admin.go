@@ -150,7 +150,9 @@ type IndexerTestReport struct {
 
 type Deps struct {
 	// Kept serves /api/kept; nil answers 503.
-	Kept          *keep.Service
+	Kept *keep.Service
+	// OwnRequests are the titles that a viewer asked for; nil for none.
+	OwnRequests   func(ctx context.Context, viewer int64) ([]OwnRequest, error)
 	ConsoleStream *StreamHub
 	SignInPlugins func(context.Context) ([]SignInChoice, error)
 	SQLiteHealth  func() *store.SQLiteHealth
@@ -202,6 +204,9 @@ type Deps struct {
 	OwnerConfigured        func(context.Context) bool
 	SeedInitialHome        func(context.Context) error
 	LocalOwnerConfigured   func(context.Context) bool
+	// OwnMedia reports what the server plays without any account: folders of
+	// the owner's and Live TV channels.
+	OwnMedia func(context.Context) OwnMedia
 	// Lifecycle backs pause, resume, sign-out, remove and merge for a
 	// viewer (satisfied by *auth.Service). Nil answers those routes 503.
 	Lifecycle        ViewerLifecycle
@@ -684,12 +689,17 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/kept/confirm-loss", h.handleKept)
 	api("GET /api/kept-lists", h.handleKept)
 	api("PUT /api/kept-lists", h.handleKept)
+	api("PUT /api/kept-lists/asks", h.handleKept)
 	api("GET /api/kept-lists/{id}/titles", h.handleKept)
 	api("DELETE /api/kept-lists/{id}/stopped/{key}", h.handleKept)
 	api("POST /api/kept-lists/preview", h.handleKept)
 	api("DELETE /api/kept-lists/{id}", h.handleKept)
 	api("POST /api/kept-lists/{id}/answer", h.handleKept)
 	api("POST /api/kept-lists/{id}/let-go", h.handleKept)
+	api("GET /api/kept-requests", h.handleKept)
+	api("POST /api/kept-requests/seen", h.handleKept)
+	api("POST /api/kept-requests/{id}/answer", h.handleKept)
+	api("POST /api/kept-requests/{id}/allow", h.handleKept)
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
 	mux.HandleFunc("GET /api/health", h.handleHealth)
@@ -714,6 +724,7 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("GET /api/me/reports", h.viewerReports)
 	mux.HandleFunc("POST /api/me/reports", h.viewerReports)
+	mux.HandleFunc("GET /api/me/requests", h.ownRequests)
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)

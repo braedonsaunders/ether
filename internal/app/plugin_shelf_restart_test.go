@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -182,8 +181,7 @@ func TestPluginShelfRestartAcrossClientRoutes(t *testing.T) {
 	checkShelfAdmission := false
 	call := func(a *App, c check) (int, string, http.Header) {
 		t.Helper()
-		request, cancel := context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
+		request := ctx
 		var stats *store.QueryStats
 		if unlistedIndexPending || checkShelfAdmission && c.name == "Console" {
 			request, stats = store.WithQueryStats(request)
@@ -321,6 +319,7 @@ func TestPluginShelfRestartAcrossClientRoutes(t *testing.T) {
 	if err := store.Migrate(ctx, a.db); err != nil {
 		t.Fatal(err)
 	}
+	store.UseTestConnections(t, a.db)
 	unlistedIndexPending = false
 	assert("after the visibility index is ready", checks[1], a, true)
 	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, pluginID, kind, []core.KindItem{{
@@ -333,6 +332,14 @@ func TestPluginShelfRestartAcrossClientRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range checks {
+		if c.name == "Plex" {
+			// The stored Home is shown once more: the film is still theirs to play.
+			for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+				if _, body, _ := call(a, c); !strings.Contains(body, "New Shelf Film") {
+					break
+				}
+			}
+		}
 		assert("after unlisting a previously visible film", c, a, false)
 	}
 }

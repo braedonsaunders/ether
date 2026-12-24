@@ -73,6 +73,7 @@ const (
 	KeepWhyUnknownCopy      KeepWhy = "unknown-copy"
 	KeepWhyUnknownCandidate KeepWhy = "unknown-candidate"
 	KeepWhyReleaseRule      KeepWhy = "release-rule" // more of a fallback by the owner's rules
+	KeepWhyOtherCut         KeepWhy = "other-cut"    // of the film, as Extended is
 	KeepWhyLowerQuality     KeepWhy = "lower-quality"
 	KeepWhyUnlisted         KeepWhy = "unlisted" // of no quality the profile lists
 	KeepWhyLowerScore       KeepWhy = "lower-score"

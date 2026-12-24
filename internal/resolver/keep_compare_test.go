@@ -16,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 // upgradeSettings are settings of which none is its default.
@@ -45,6 +46,7 @@ func compareService(t *testing.T, profiles ...core.QualityProfile) *Service {
 		format("flux-not-small", "FLUX, not small", nil, `[{"name":"g","implementation":"ReleaseGroupSpecification","fields":{"value":"^FLUX$"}},{"name":"s","implementation":"SizeSpecification","negate":true,"fields":{"min":0,"max":10}}]`),
 		format("not-flux", "Not FLUX", nil, `[{"name":"g","implementation":"ReleaseGroupSpecification","negate":true,"fields":{"value":"^FLUX$"}}]`),
 		format("flux-too", "FLUX again", nil, `[{"name":"g","implementation":"ReleaseTitleSpecification","fields":{"value":"-FLUX$"}}]`),
+		format("extended", "Extended", nil, `[{"name":"e","implementation":"ReleaseTitleSpecification","fields":{"value":"\\bextended\\b"}}]`),
 		format("big", "Big", nil, `[{"name":"s","implementation":"SizeSpecification","fields":{"min":10,"max":100}}]`),
 	}
 	s := New(nil, nil, nil, cfg, Options{})
@@ -220,6 +222,53 @@ func TestCompareForKeep(t *testing.T) {
 	}
 }
 
+// A copy gives way only to the same cut, whatever the quality and the scores, and also
+// where the torrent says it by another name or the file alone does.
+func TestCompareForKeepSameCut(t *testing.T) {
+	p := guideProfile(nil)
+	p.CustomFormatScores = map[string]int{"flux": 100, "extended": 500}
+	s := compareService(t, p)
+	const low, high = "720p.WEB-DL.x264-GRP", "1080p.WEB-DL.x264-FLUX"
+	const both = signal + "Theatrical.and.Extended."
+	for _, tc := range []struct {
+		name       string
+		held, cand core.KeepCopy
+		why        core.KeepWhy
+	}{
+		{"none and none", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: signal + high}, core.KeepWhyQuality},
+		{"an Extended for none", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: signal + "Extended." + high}, core.KeepWhyOtherCut},
+		{"none for an Extended", core.KeepCopy{Name: signal + "Extended." + low}, core.KeepCopy{Name: signal + high}, core.KeepWhyOtherCut},
+		{"a better Extended", core.KeepCopy{Name: signal + "Extended." + low}, core.KeepCopy{Name: signal + "Extended.Cut." + high}, core.KeepWhyQuality},
+		{"a worse Extended", core.KeepCopy{Name: signal + "Extended." + high}, core.KeepCopy{Name: signal + "Extended." + low}, core.KeepWhyLowerQuality},
+		{"another cut", core.KeepCopy{Name: signal + "Extended." + low}, core.KeepCopy{Name: signal + "Directors.Cut." + high}, core.KeepWhyOtherCut},
+		{"none for a Remastered", core.KeepCopy{Name: signal + "Remastered." + low}, core.KeepCopy{Name: signal + high}, core.KeepWhyQuality},
+		{"an IMAX for none", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: signal + "IMAX." + high}, core.KeepWhyQuality},
+		{"a Theatrical for none", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: signal + "Theatrical." + high}, core.KeepWhyQuality},
+		{"the same own label", core.KeepCopy{Name: signal + "{edition-The Long One}." + low}, core.KeepCopy{Name: signal + "{edition-the long one}." + high}, core.KeepWhyQuality},
+		{"another own label", core.KeepCopy{Name: signal + "{edition-The Long One}." + low}, core.KeepCopy{Name: signal + "{edition-The Short One}." + high}, core.KeepWhyOtherCut},
+		{"the kept file is Extended", core.KeepCopy{Name: signal + low, File: signal + "Extended.mkv"}, core.KeepCopy{Name: signal + high}, core.KeepWhyOtherCut},
+		{"the file is Extended", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: signal + high, File: "a/" + signal + "Extended.mkv"}, core.KeepWhyOtherCut},
+		{"both cuts, the file of none", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: both + high, File: signal + "Theatrical.mkv"}, core.KeepWhyQuality},
+		{"both cuts, the file of the other", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: both + high, File: signal + "Extended.mkv"}, core.KeepWhyOtherCut},
+		{"none for a US Cut", core.KeepCopy{Name: signal + "US.Cut." + low}, core.KeepCopy{Name: signal + high}, core.KeepWhyOtherCut},
+		{"the same US Cut", core.KeepCopy{Name: signal + "US.Cut." + low}, core.KeepCopy{Name: signal + "U.S.Cut." + high}, core.KeepWhyQuality},
+		{"a cut before the year", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: "The.Signal.Extended.1999." + high}, core.KeepWhyOtherCut},
+		{"the same before and after the year", core.KeepCopy{Name: signal + "Extended." + low}, core.KeepCopy{Name: "The.Signal.Extended.1999." + high}, core.KeepWhyQuality},
+		{"the file has it before the year", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: signal + high, File: "The Signal Extended (1999).mkv"}, core.KeepWhyOtherCut},
+		{"a name that says nothing, for none", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: "The Signal 1999"}, core.KeepWhyUnknownCandidate},
+		{"a name that says nothing, for an Extended", core.KeepCopy{Name: signal + "Extended." + low}, core.KeepCopy{Name: "The Signal 1999"}, core.KeepWhyUnknownCandidate},
+		{"none for a workprint", core.KeepCopy{Name: signal + "WORKPRINT." + low}, core.KeepCopy{Name: signal + high}, core.KeepWhyQuality},
+		// Such a name says no quality, and still that the torrent is another cut.
+		{"a name with Theatrical alone, for an Extended", core.KeepCopy{Name: signal + "Extended." + low}, core.KeepCopy{Name: "The Signal 1999 Theatrical"}, core.KeepWhyOtherCut},
+		{"a name with a cut alone", core.KeepCopy{Name: signal + low}, core.KeepCopy{Name: "The Signal 1999 Extended"}, core.KeepWhyOtherCut},
+	} {
+		got, err := s.CompareForKeep(matrixTitle(), "guide", tc.held, tc.cand)
+		if err != nil || got.Why != tc.why || got.Better != (tc.why == core.KeepWhyQuality) {
+			t.Errorf("%s: %+v, %v; want %s", tc.name, got, err, tc.why)
+		}
+	}
+}
+
 // A copy of a quality that the profile does not list gives way only to a listed one of a
 // higher resolution, while it is below the resolution of the quality to stop at itself:
 // not for a score, nor for a repair. A recording from a cinema gives way to all others.
@@ -250,7 +299,7 @@ func TestCompareForKeepUnlistedCopy(t *testing.T) {
 			height int // 0 is lower than everything
 		}{
 			{"480p.WEB-DL.x264", 480}, {"DVDRip.x264", 480}, {"720p.HDTV.x264", 720}, {"1080p.HDTV.x264", 1080}, {"1080p.BluRay.REMUX.AVC", 1080}, {"2160p.UHD.BluRay.REMUX.HEVC", 2160},
-			{"2160p.AI.Upscale.BluRay.x265", 1080}, {"1080p.HDCAM.x264", 0}, {"2160p.TS.x264", 0}, {"720p.DVDSCR.x264", 0},
+			{"2160p.AI.Upscale.BluRay.x265", 1080}, {"1080p.HDCAM.x264", 0}, {"2160p.TS.x264", 0}, {"720p.DVDSCR.x264", 0}, {"1080p.WORKPRINT.x264", 0},
 		} {
 			is := core.KeepCopy{Name: signal + held.name + "-FLUX"}
 			target := core.KeepTarget{State: core.KeepTargetBelow, Why: core.KeepWhyQuality}
@@ -277,6 +326,14 @@ func TestCompareForKeepUnlistedCopy(t *testing.T) {
 					t.Errorf("%s: %s over %s, neither listed: %+v, %v", p.name, other, held.name, got, err)
 				}
 			}
+		}
+	}
+	// Neither replaces a real release, also where the profile goes by the height alone.
+	plain := compareService(t, core.QualityProfile{Name: "guide", MaxHeight: 2160})
+	for _, early := range []string{"1080p.WORKPRINT.x264-GRP", "1080p.HDCAM.x264-GRP"} {
+		real, is := core.KeepCopy{Name: signal + "720p.WEB-DL.x264-GRP"}, core.KeepCopy{Name: signal + early}
+		if got, err := plain.CompareForKeep(matrixTitle(), "guide", real, is); err != nil || got.Better {
+			t.Errorf("%s over a real one: %+v, %v", early, got, err)
 		}
 	}
 	// A cinema's recording that is listed is of its step, and no better than one that is not.
@@ -343,6 +400,15 @@ func TestCompareForKeepNeverReturns(t *testing.T) {
 	for _, group := range []string{"-FLUX", "-GRP", ""} {
 		copies = append(copies, core.KeepCopy{Name: signal + "1080p.BluRay.TrueHD.x264" + group}, core.KeepCopy{Name: signal + "720p.BluRay.AAC.x264" + group})
 	}
+	for _, cut := range []string{"Extended.", "Unrated.", "IMAX."} {
+		for _, name := range []string{"1080p.WEB-DL.x264-FLUX", "720p.WEB-DL.x264-GRP"} {
+			copies = append(copies, core.KeepCopy{Name: signal + cut + name}, core.KeepCopy{Name: signal + cut + name, File: signal + "Theatrical.mkv"})
+		}
+	}
+	cuts := make([]string, len(copies))
+	for i, c := range copies {
+		cuts[i], _ = releaseparse.ReleaseCut(c.Name, c.File, nil)
+	}
 	ruled := guideProfile(nil)
 	ruled.CustomFormatScores = map[string]int{"flux": 100, "not-flux": 30, "rule:p": 40}
 	ruled.ReleaseRules = []core.ReleaseRule{
@@ -369,6 +435,9 @@ func TestCompareForKeepNeverReturns(t *testing.T) {
 					got, err := k.compare(held, c)
 					if err != nil {
 						t.Fatal(err)
+					}
+					if got.Better && cuts[i] != cuts[j] {
+						t.Errorf("%+v gives way to another cut, %+v", held, c)
 					}
 					if got.Better {
 						next[i] = append(next[i], j)
@@ -572,8 +641,24 @@ func TestImportUpgradeSettings(t *testing.T) {
 			if warned := strings.Contains(strings.Join(report.Warnings, ""), "Upgrades stop at "); warned != tc.warns {
 				t.Errorf("the sync says %q", report.Warnings)
 			}
-			// A guide that says nothing of it any more takes it away.
+			// Off stays off, and the rest with it; without that the guide has its way.
 			f.cfg.Quality.Profiles[i].Upgrade = upgradeSettings()
+			if _, err = f.syncer.Sync(t.Context()); err != nil || !sameUpgrade(f.cfg.Quality.Profiles[i].Upgrade, upgradeSettings()) {
+				t.Fatalf("switched off, after a sync %s, %v", asJSON(f.cfg.Quality.Profiles[i].Upgrade), err)
+			}
+			on := func(allowed *bool) *core.ProfileUpgrade {
+				u := upgradeSettings()
+				u.Allowed = allowed
+				return u
+			}
+			for _, allowed := range []*bool{nil, new(true)} {
+				f.cfg.Quality.Profiles[i].Upgrade = on(allowed)
+				if _, err = f.syncer.Sync(t.Context()); err != nil || !sameUpgrade(f.cfg.Quality.Profiles[i].Upgrade, tc.want) {
+					t.Fatalf("edited but on, after a sync %s, want %s, %v", asJSON(f.cfg.Quality.Profiles[i].Upgrade), asJSON(tc.want), err)
+				}
+			}
+			// A guide that says nothing of it any more takes it away.
+			f.cfg.Quality.Profiles[i].Upgrade = on(nil)
 			f.gh.mu.Lock()
 			f.gh.files[tc.app+"/quality-profiles/p.json"] = strings.Replace(raw, tc.fields, "", 1)
 			f.gh.mu.Unlock()

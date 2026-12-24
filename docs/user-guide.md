@@ -795,6 +795,48 @@ owner's watchlist only.
 For a hand-picked list, create a collection and add it to Home from
 **Where it shows** in the collection editor.
 
+### Kept titles on the calendar
+
+With Keep on, **Calendar** also shows what you keep: the episodes a kept show wants, announced
+seasons and kept movies, for every viewer whose limits allow them. Each says how it stands, beside
+whether it can be played:
+
+- **Here**: an account holds its copy.
+- **On its way**: Ether is looking for it, downloads it or waits, or it just aired.
+- **Missing**: nothing was found, or it needs you.
+- **Not out yet**: not released or not aired.
+
+A kept movie stands at its digital release, or at its cinema date while no other is known.
+Press **Kept** (on a phone under **Filter**) to see nothing else.
+
+### Let people ask for titles
+
+A person asks for a film or a show by adding it to their own watchlist, in whatever app
+they use. You choose for each person what happens then: open the person under **Viewers**,
+then **Lists & alerts**, and look for **What is added to this watchlist**.
+
+- **Do nothing** is what it is at first.
+- **Ask me before it is kept** brings you a request for each title that is added from then
+  on. What was on the watchlist before is not asked for.
+- **Keep it** keeps every title without a question.
+
+Requests wait under **Releases › Pinned**, and **Notifications** can tell you of new ones.
+Nothing is searched for before you say yes. With a yes you can choose another quality
+profile, or only a part of a show. With a no you can leave a word, and the title is not asked
+for again by that person until you choose **Allow again**. If you ended the asking for a
+person and began it again since, what is on their watchlist counts as there before: then
+**Allow again** brings no new request until they take the title off and add it again later.
+
+A person has at most ten open requests; the rest of their watchlist waits its turn. If they
+take a title off the watchlist before you answer, the request goes too, but only after three
+days, when Ether has read the watchlist several times without it. If you change your
+choice for a person, what they asked by then still waits for your answer, unless their
+watchlist now keeps it. While a person is switched off, nothing more is asked for. A name
+marked **cannot see it now** is of somebody who is switched off or whose restrictions leave
+the title out: you can still say yes, but they are not told. People see what became
+of their requests on their own page under **Account**, and hear once that a title is there or
+was refused if they have alerts switched on.
+
 ## Edit settings
 
 Use an **Edit** or **Create** action to open a drawer, make changes and save. Start with the settings relevant to
@@ -972,6 +1014,12 @@ file under these names:
 
 Preview thumbnails appear while a title plays and fill in as playback
 progresses.
+
+If a Plex Media Server that uses the same local files has already made
+thumbnails, Ether can show those instead. Give Ether read-only access to the
+server's **Media** folder, then enter its path under **Playback › Streams &
+transcoding › More options › Plex thumbnail folder**. Files without a match and
+streamed titles keep using Ether's own thumbnails.
 
 ## Pre-rolls
 
@@ -1177,10 +1225,36 @@ quality definition and custom format scores exactly, so formats the guide adds
 are added and formats it removes are removed. The shared custom format
 definitions for that profile are updated too; definitions the sync owns and no
 profile uses are removed, while formats you created by hand are left alone.
+The sync also sets the profile's **Better copies for kept titles** again, except
+that off stays off: a profile that replaces no kept copies keeps all four settings.
 Profiles that are not imported, or that could not be fetched completely, are
 not changed. **Sync now** runs the same update immediately, even while the
 automatic sync is off, for owners who prefer to take guide changes when they
 choose.
+
+## Better copies for kept titles
+
+Open a profile under **Releases › Profiles** and look for **Better copies for
+kept titles**. It says when Ether replaces the copy of a title that you keep with
+this profile. Playing doesn't use it.
+
+- **Replace kept copies with better ones** is on unless you switch it off.
+- **Stop at quality**: from this quality on, no higher one is wanted. By default
+  that is the best one in the profile's list.
+- **Go on until score**: Ether keeps looking for a better score until this one is
+  reached. Left empty, it does so only while a better quality is wanted. The score
+  is the one that the profile's **Minimum score** goes by, under **Scoring**.
+- **Smallest gain** is by how much a score has to be higher.
+
+If the quality to stop at is not in the list, for example after an import, the
+profile shows a warning, and nothing is replaced until you choose another one.
+For an imported profile a sync sets all of this again, except that off stays off.
+
+The page of a kept film or episode shows its copy under **Kept copy**, and what
+the profile still wants. **Look for a better copy** searches once. The title
+keeps its copy until a better one is there, and says afterwards whether there was
+one. If Ether may not replace the copy, it says why: you picked it yourself, for
+example. This needs permission to manage Sources.
 
 ## How releases are ranked
 
@@ -1922,6 +1996,10 @@ language model when the host provides `ETHER_AI_BASE_URL` and `ETHER_AI_MODEL`
 instance. You remain in control: turning the language model off, choosing your
 own provider or clearing the settings overrides the default and persists across
 restarts and backup restores.
+
+Answers are as long as the model allows. To keep the answers of a paid model
+short, set **Token limit per answer** under **More options**. The model's
+thinking counts towards it.
 
 ## Add a title by hand
 

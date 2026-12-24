@@ -44,10 +44,23 @@ export interface KeptListSource {
   why?: string;
 }
 
+/** A watchlist that asks for what is added to it, instead of keeping it. */
+export interface AskingWatchlist {
+  source: string;
+  viewer: number;
+  name?: string;
+  /** Titles that wait until this person has fewer open requests, 0 while they may ask. */
+  waiting: number;
+  readAt?: string;
+  gathering?: boolean;
+  trouble?: string;
+}
+
 export interface KeptListsAnswer {
   ready: boolean;
   missing: string[];
   lists: KeptList[];
+  asking?: AskingWatchlist[];
   source?: KeptListSource;
 }
 
@@ -124,6 +137,9 @@ export const keptListsApi = {
     }),
   all: (signal?: AbortSignal) => apiFetch<KeptListsAnswer>("/kept-lists", { signal }),
   stop: (id: number) => send<{ off: boolean }>("DELETE", `/kept-lists/${id}`),
+  /** Has a watchlist ask for what is added to it, or ends that. */
+  ask: (source: string, asks: boolean) =>
+    send<{ asks: boolean }>("PUT", "/kept-lists/asks", { source, asks }),
   answer: (id: number, revision: number, yes: boolean) =>
     send<{ answered: boolean }>("POST", `/kept-lists/${id}/answer`, { revision, yes }),
   allow: (id: number, key: string) =>
@@ -193,7 +209,11 @@ export function whyNotLine(why: string | undefined): string {
 }
 
 /** What keeps a list that is on from being followed, in one line with its time. */
-export function troubleLine({ trouble, readAt, newAt }: KeptList): string | null {
+export function troubleLine({
+  trouble,
+  readAt,
+  newAt,
+}: Pick<KeptList, "trouble" | "readAt" | "newAt">): string | null {
   switch (trouble) {
     case undefined:
     case "":
@@ -210,6 +230,8 @@ export function troubleLine({ trouble, readAt, newAt }: KeptList): string | null
       return t("One of its lists or accounts was never read completely.");
     case "no-profile":
       return t("There is no quality profile to keep its titles with.");
+    case "rests":
+      return t("This person is switched off. Nothing is asked for meanwhile.");
     default:
       return t("This list needs attention.");
   }
@@ -303,6 +325,8 @@ export function keptListRefusal(error: unknown): string | null {
       return t("Titles cannot be kept on this server.");
     case "keep_off":
       return keepOffLine();
+    case "older_server":
+      return t("Update all Ether servers first.");
     case "keep_upgrading":
       return t("Keep is finishing an upgrade. Try again shortly.");
     default:

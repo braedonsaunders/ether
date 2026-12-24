@@ -97,6 +97,9 @@ var tierTouchSources = []touchSource{
 	{table: "keep_list_titles", column: "title_key", tierA: true},
 	// What an import from a Sonarr or Radarr is still to bring in.
 	{table: "keep_imports", column: "title_key", tierA: true},
+	// What people ask for, and what the watchlists that ask have on them.
+	{table: "keep_requests", column: "title_key", tierA: true},
+	{table: "keep_ask_titles", column: "title_key", tierA: true},
 	{table: "arr_titles", column: "key", tierA: true},
 	{table: "local_files", column: "title_key", tierA: true, where: "match_state='matched'"},
 	// Imported folder overrides store a bare TMDB id.
@@ -233,6 +236,7 @@ var tierUntouchedTables = []string{
 	// source. Other keep metadata carries no title keys; an open dispatch
 	// names its job's title only to find it, and is removed when settled.
 	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches", "keep_candidates", "keep_list", "keep_list_reads", "keep_copy_turns", "keep_exclusions", "keep_season_searches", "keep_season_candidates", "keep_seasons", "keep_show_choices", "keep_alerts", "keep_lists", "keep_account_full",
+	"keep_request_people", "keep_ask_lists", // Whoever asks for a title of keep_requests, and whose watchlist asks.
 	"keep_losses", "keep_repairs", "keep_replaced", // A loss names a keep, a repair its torrent, a replaced copy both.
 	"keep_grabs", // Download receipts name releases, not titles.
 	// Per-viewer Home generations hold no title references.
@@ -323,7 +327,7 @@ var tierUntouchedTables = []string{
 	// DVR rules, jobs and recordings name channels and guide programmes,
 	// not catalogue titles.
 	"livetv_dvr_",
-	"livetv_programmes", "livetv_guide_", "livetv_group_", "livetv_owner_groups", "livetv_search_", "livetv_numbers", "livetv_sources", "livetv_policies",
+	"livetv_programmes", "livetv_airing_", "livetv_airings", "livetv_guide_", "livetv_group_", "livetv_owner_groups", "livetv_search_", "livetv_numbers", "livetv_sources", "livetv_policies",
 	"livetv_channel_epoch", "livetv_plex_guide_gate", "livetv_source_history", "livetv_login_", "artwork_image_",
 	// Channel asset digests and derived schedule checkpoints do not keep catalogue titles.
 	"livetv_channel_assets", "livetv_strip_checkpoints",
@@ -405,6 +409,7 @@ var tierUntouchedTables = []string{
 	"placement_claims", "placement_displaced", "placement_displaced_claims", "placement_history_", "placement_policy", "placement_pools",
 	"placement_removed_targets", "placement_targets", "placement_ledger", "playback_payload_",
 	"livetv_readiness", "livetv_refresh_leases", "livetv_source_refresh", "livetv_showcase",
+	"livetv_title_lengths",   // Lengths of titles that livetv_channels and livetv_personal name.
 	"livetv_catchup_watch",   // Catch-up watch state names airings (channel and start), never a title.
 	"livetv_catchup_ratings", // Maps Live TV guide content-rating labels to enforcement levels; holds no title keys.
 	// Settings, logs and plugins' own plumbing.

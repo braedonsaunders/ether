@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -196,6 +197,7 @@ func TestKeepReasonCodes(t *testing.T) {
 		"size too large for runtime":                          core.KeepSize,
 		`title mismatch (parsed "x"; expected "y")`:           core.KeepTitleMismatch,
 		"episode title mismatch":                              core.KeepTitleMismatch,
+		releasepolicy.PostedBeforeEpisode:                     core.KeepPostedEarly,
 		"season/episode mismatch":                             core.KeepEpisodeMismatch,
 		"blocked custom format: Owner's Secret Name":          core.KeepBlockedFormat,
 		"release preference: no x265 (rejected)":              core.KeepReleasePreference,

@@ -103,6 +103,8 @@ import { createQualityMock } from "./quality";
 import { createSitesMock } from "./sites";
 import { createTrashMock } from "./trash";
 import { createCacheMock } from "./cache";
+import { createKeptCopyMock, type KeptCopyScene } from "./keptCopy";
+import { createKeptRequestsMock } from "./keptRequests";
 import { KEPT_LIST_COLLECTION, createKeptListsMock, type KeptListScene } from "./keptLists";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
@@ -146,6 +148,8 @@ export interface FakeOptions {
   collectionBuildDemo?: boolean;
   /** Lists whose titles are kept, with a collection to keep. */
   keptLists?: KeptListScene;
+  /** The copy of a kept film or episode. */
+  keptCopy?: KeptCopyScene;
   collectionMemberDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
@@ -178,6 +182,10 @@ export interface FakeOptions {
   /** With upgradingDatabase: a step of that update did not work and is being tried again. */
   upgradeStepFailed?: boolean;
   upgradeProgress?: boolean;
+  /** With upgradingDatabase: an index waits until nobody is watching. */
+  upgradeWaits?: boolean;
+  /** Why an old database file is larger than what is in it: waiting, disk, temp or busy. */
+  databaseShrink?: string;
   /** `?dbcheck=running` keeps a database check running; "failed" previews one that could not run. */
   databaseCheck?: string;
   /** Start with a restore report ("restored", "failed") or a scheduled restore ("pending"). */
@@ -782,6 +790,20 @@ function durationMs(w: string): number {
 /** The "upgrade" of the database status section: an update finishing in the background. */
 function databaseUpgrade(opts: FakeOptions) {
   if (!opts.upgradingDatabase) return undefined;
+  if (opts.upgradeWaits) {
+    const until = new Date();
+    until.setHours(4, 10, 0, 0);
+    if (until < new Date()) until.setDate(until.getDate() + 1);
+    return {
+      steps: 14,
+      done: 3,
+      step: {
+        activity: "index",
+        index: "catalog_titles_children",
+        waitingViewersUntil: until.toISOString(),
+      },
+    };
+  }
   if (opts.upgradeProgress) {
     return {
       steps: 57,
@@ -1307,6 +1329,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const sites = createSitesMock();
   const preloadPreview = previewParams.get("preloadPreview");
   const keptListsMock = createKeptListsMock(opts.keptLists);
+  const keptCopyMock = createKeptCopyMock(opts.keptCopy);
+  const keptRequestsMock = createKeptRequestsMock(opts.keptLists === "requests");
   const cacheMock = createCacheMock(
     opts.cacheRestart,
     (key) => byKey.get(String(key))?.title,
@@ -2692,6 +2716,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
               reachable: true,
               upgrade: databaseUpgrade(opts),
               ...databaseCheck(),
+              shrink: opts.databaseShrink
+                ? {
+                    state: opts.databaseShrink,
+                    reclaimableBytes: 1.5 * 2 ** 30,
+                    needBytes: 2.3 * 2 ** 30,
+                    days: 3,
+                  }
+                : undefined,
               integrity: opts.damagedDatabase
                 ? {
                     ok: false,
@@ -6617,6 +6649,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
 
     const kept = keptListsMock(method, "/" + seg.join("/"), body, url.searchParams);
     if (kept) return json(kept.body, kept.status);
+    const copy = keptCopyMock(method, seg, url.searchParams.has("details"));
+    if (copy) return json(copy.body, copy.status);
+    const asked = keptRequestsMock(method, "/" + seg.join("/"), body, url.searchParams);
+    if (asked) return json(asked.body, asked.status);
 
     const site = sites.handle(method, seg, body, state.config);
     if (site) return json(site.body, site.status);
@@ -10626,6 +10662,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
         isReleased: t.released ? Date.parse(t.released) <= Date.now() : Boolean(t.manualType),
         episodeOrder: t.type === "show" ? episodeOrder(t.key) : undefined,
         tmdbId: t.manualType ? undefined : Number(t.key) % 1e15,
+        tvdbId: t.manualType ? undefined : 70_000 + (Number(t.key) % 1e6),
+        imdbId: t.manualType ? undefined : `tt${String(Number(t.key) % 1e7).padStart(7, "0")}`,
         cast: t.people.map((id) => PEOPLE.find((p) => p.id === id)).filter(Boolean),
         directors: [],
         keywords: t.keywords.map((id) => KEYWORDS.find((k) => k.id === id)).filter(Boolean),

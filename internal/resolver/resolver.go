@@ -229,6 +229,7 @@ type Options struct {
 
 // CandidateTrace explains one candidate's fate in a resolution.
 type CandidateTrace struct {
+	channelNeeds  int // the bitrate limit a channel would need for it
 	origin        *core.ReleaseOrigin
 	Outcome       core.AttemptOutcome   `json:"outcome,omitzero"`
 	IndexerID     string                `json:"indexerId,omitempty"`
@@ -1954,7 +1955,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 			live.mu.Lock()
 			serves := (searchCacheEntry{req: live.req}).serves(req)
 			live.mu.Unlock()
-			if results, _, _, _ := live.snapshot(); serves && len(results) > 0 && early.canUsePartial(ctx, results) {
+			if results, _, _ := live.playSnapshot(); serves && len(results) > 0 && early.canUsePartial(ctx, results) {
 				early.live = live
 				early.partial.Store(true)
 				core.NoteSearchIncomplete(ctx)
@@ -2316,7 +2317,7 @@ func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveReques
 		// Keep the viewer's plugin rules above, and use cached metadata for the final check.
 		ctx = core.WithLocalResponse(ctx)
 	}
-	env.bound = s.boundContent(req.Title)
+	env.bound, env.ownCopies = s.boundContent(req.Title), true
 	env.seaDex = s.seaDexForRank(ctx, sreq, !core.LocalResponse(ctx) && seaDexFetchAllowed(ctx, req))
 	return s.rankWith(ctx, env, req, sreq, profile, results, trace, pinID)
 }
@@ -2351,6 +2352,7 @@ type rankEnv struct {
 	descriptorOnly bool
 	homeSince      time.Time // core.HomeSince, of Keep's rankings alone
 	bound          string    // the torrent or NZB that a film is kept with (boundContent)
+	ownCopies      bool      // what the title is pinned to or kept with counts, as it does not in a feed's stored verdict
 }
 
 // audio fills the request's wanted and accepted audio languages.
@@ -2609,7 +2611,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if sreq.Type == core.TypeMovie {
 			rel = withMovieSourceIdentity(rel)
 		}
-		bound := env.bound != "" && (strings.EqualFold(rel.TorrentInfoHash(), env.bound) || rel.ContentID == env.bound || string(vault.KeyOf(rel)) == env.bound) // judged when Keep took it
+		bound := isContent(rel, env.bound) // judged when Keep took it
 		if reason := publication.RejectSince(env.homeSince, rel); reason != "" && !bound {
 			inputs[i] = rankInput{identityReason: reason}
 			continue
@@ -2617,7 +2619,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if !env.descriptorOnly {
 			rel = s.applyVerifiedTitleIDsFor(env.keep, rel, t, sreq)
 		}
-		candReq, seasonEvidence, seasonTitle := identity.seasonRequest(rel, t, sreq)
+		candReq, season, seasonTitle := identity.seasonRequest(rel, t, sreq)
 		var anime *animeReleaseIdentity
 		if candReq.AnimeNames() != nil {
 			identified := identifyAnimeRelease(ctx, rel, candReq)
@@ -2632,19 +2634,24 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			rel.Target.WantedLanguages = movieLangs
 			rel.Target.OriginalLanguage = movieOrig
 		}
-		in := rankInput{rel: rel, request: candReq, seasonEvidence: seasonEvidence}
+		in := rankInput{rel: rel, request: candReq, seasonEvidence: season != proofNone}
 		if s.ExecutableRelease(rel) {
 			in.identityReason = core.ReasonNotMediaFile
 		} else if nonVideoRelease(rel, t, sreq) {
 			in.identityReason = ReasonNotAVideoFile
 		} else {
 			in.identityReason = identity.reject(rel, t, candReq)
-			in.identityEv = identity.evidenceAfterCheck(rel, t, candReq, in.identityReason)
+			proof := identity.proofAfterCheck(rel, t, candReq, in.identityReason)
+			in.identityEv = proof.evidence()
 			if in.identityReason == "" {
 				in.metadata = s.checkReleaseIdentityEnv(env, rel, t, candReq, anime)
+				if in.metadata.reason == "" && candReq.Type == core.TypeEpisode && releasepolicy.EpisodePostedEarly(rel, candReq.Released, candReq.Year) &&
+					s.episodeProof(t, results[i], env.ownCopies, proof, in.metadata.proof, season) == proofNone {
+					in.identityReason = releasepolicy.PostedBeforeEpisode
+				}
 				// A corroborated match keeps a known namesake ambiguous even
 				// when the matching copy fails a playback or profile gate.
-				corroborated = corroborated || namesake && in.identityEv != "" && in.metadata.reason == "" && !in.metadata.idOnly
+				corroborated = corroborated || namesake && in.identityEv != "" && in.identityReason == "" && in.metadata.reason == "" && !in.metadata.idOnly
 			}
 		}
 		inputs[i] = in
@@ -2777,7 +2784,11 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		if !s.ChannelSourceAllowed(ctx, sizedForEpisode(rel), req.Client, t) {
 			clientRejected = true
-			ct.Rejected, ct.Reason = true, "source exceeds channel delivery budget"
+			ct.Rejected, ct.Reason = true, (*core.ChannelSourceLimitError)(nil).Error()
+			if in.identityReason == "" && in.metadata.reason == "" && !slices.Contains(req.Exclude, rel.ID) && !env.exclusions.MatchesContent(rel) &&
+				s.rankRejection(ctx, env, t.Key, rel) == "" {
+				ct.channelNeeds = releasepolicy.ChannelSourceNeeds(sizedForEpisode(rel), t.Runtime, req.Client)
+			}
 			if trace != nil {
 				trace.Candidates = append(trace.Candidates, ct)
 			}
@@ -3611,6 +3622,7 @@ func (s *Service) rejectReasonFor(ctx context.Context, rel core.Release, t *core
 type releaseIdentityCheck struct {
 	reason string
 	idOnly bool
+	proof  episodeProof // of an episode's release
 }
 
 // checkReleaseIdentityEnv is checkReleaseIdentity for a ranking pass. A
@@ -3622,7 +3634,7 @@ func (s *Service) checkReleaseIdentityEnv(env rankEnv, rel core.Release, t *core
 		return s.checkReleaseIdentity(env.keep, rel, t, sreq, env.animeIDOnly != nil, anime)
 	}
 	var check releaseIdentityCheck
-	check.reason = checkIdentityMetadata(rel, t, sreq, s.catalogLanguage(), nil, false, nil, anime)
+	check.reason = checkIdentityMetadata(rel, t, sreq, s.catalogLanguage(), nil, false, nil, anime, &check.proof)
 	return check
 }
 
@@ -3633,7 +3645,7 @@ func (s *Service) checkReleaseIdentity(keep bool, rel core.Release, t *core.Titl
 		idOnly = &check.idOnly
 	}
 	acceptYear := func(y int) bool { return t != nil && s.seriesYearAcceptedFor(keep, t.ShowKey, y) }
-	check.reason = checkIdentityMetadata(rel, t, sreq, s.catalogLanguage(), acceptYear, s.metadataTitleMatches(rel, sreq), idOnly, anime)
+	check.reason = checkIdentityMetadata(rel, t, sreq, s.catalogLanguage(), acceptYear, s.metadataTitleMatches(rel, sreq), idOnly, anime, &check.proof)
 	return check
 }
 
@@ -3651,10 +3663,10 @@ func rejectIdentityYears(rel core.Release, t *core.Title, sreq core.SearchReques
 
 // metadataMatch is independent metadata evidence, separate from reported IDs.
 func rejectIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequest, catalogLang string, acceptYear func(int) bool, metadataMatch bool) string {
-	return checkIdentityMetadata(rel, t, sreq, catalogLang, acceptYear, metadataMatch, nil, nil)
+	return checkIdentityMetadata(rel, t, sreq, catalogLang, acceptYear, metadataMatch, nil, nil, nil)
 }
 
-func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequest, catalogLang string, acceptYear func(int) bool, metadataMatch bool, idOnly *bool, anime *animeReleaseIdentity) string {
+func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequest, catalogLang string, acceptYear func(int) bool, metadataMatch bool, idOnly *bool, anime *animeReleaseIdentity, proof *episodeProof) string {
 	if releaseparse.IsPlaceholderResult(rel.Name) {
 		return "indexer placeholder"
 	}
@@ -3804,6 +3816,18 @@ func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequ
 		}
 		httpLookupMatch, httpLookupConflict := releaseparse.CompareTitleIDs(rel.StremioHTTPEpisodeLookup, sreq.IDs)
 		httpEpisode := rel.Protocol == core.ProtocolHTTP && httpLookupMatch && !httpLookupConflict && episodeMatchesRequest(rel.Info, sreq)
+		if proof != nil {
+			switch { // beside what proofAfterCheck sees
+			case addonEpisode || httpEpisode:
+				*proof = proofAddon
+			case mapped && anime.hash:
+				*proof = proofAnimeTorrent
+			case metadataMatch:
+				*proof = proofMetadata
+			case sreq.Season == 0 && releaseparse.SpecialTitleEvidence(rel.Name, sreq.EpisodeTitle, specialShowTitles(sreq)...):
+				*proof = proofTitle
+			}
+		}
 		if sreq.Season != 0 && releaseYear == 0 && !dated && !entryMatch && !exactRequestedEpisode(rel, sreq) && !idMatch && !metadataMatch && !addonEpisode && !httpEpisode && !localizedEpisodeTitle(rel.Info, t, catalogLang) && !episodeTitleMatchesRelease(rel, sreq.EpisodeTitle) && !releaseparse.EpisodeTitleEvidence(rel.Name, sreq.EpisodeTitle) {
 			return "episode title mismatch"
 		}
@@ -3987,6 +4011,21 @@ func (s *Service) SetVideoUnavailable(fn func() bool) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	s.videoUnavailable = fn
+}
+
+// channelLimitError is that the copies left are all too large for a channel, nil
+// when that isn't so.
+func channelLimitError(trace *Trace) error {
+	least := 0
+	for _, c := range trace.Candidates {
+		if c.channelNeeds > 0 && (least == 0 || c.channelNeeds < least) {
+			least = c.channelNeeds
+		}
+	}
+	if least == 0 {
+		return nil
+	}
+	return &core.ChannelSourceLimitError{NeedsKbps: least}
 }
 
 func traceHasRejectionReason(trace *Trace, reason string) bool {

@@ -11,6 +11,7 @@ export const KEPT_LIST_SCENES = [
   "unbuilt",
   "unread",
   "large",
+  "requests",
 ] as const;
 export type KeptListScene = (typeof KEPT_LIST_SCENES)[number];
 
@@ -37,6 +38,8 @@ const refuse = (status: number, code: string): Answer => ({
 /** The kept lists of docs/admin-api.md, with one row for each source that is switched on. */
 export function createKeptListsMock(scene?: KeptListScene) {
   const rows = new Map<string, KeptList>();
+  // `requests`: one watchlist asks for what is added to it.
+  const asking = new Set(scene === "requests" ? ["watchlist:2"] : []);
   let nextID = 4;
   let built = scene !== "unbuilt";
   // `large`: long names and numbers.
@@ -127,6 +130,15 @@ export function createKeptListsMock(scene?: KeptListScene) {
         ready: missing.length === 0,
         missing,
         lists: source ? (row ? [row] : []) : [...rows.values()],
+        asking: [...asking]
+          .filter((asks) => !source || asks === source)
+          .map((asks) => ({
+            source: asks,
+            viewer: Number(asks.split(":")[1]),
+            name: nameOf(asks),
+            waiting: 3,
+            readAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+          })),
       };
       if (source)
         answer.source =
@@ -174,8 +186,18 @@ export function createKeptListsMock(scene?: KeptListScene) {
       };
       return ok(preview);
     }
+    if (method === "PUT" && path === "/kept-lists/asks") {
+      const { source, asks } = body as { source: string; asks: boolean };
+      const was = rows.get(source);
+      if (asks) {
+        asking.add(source);
+        if (was?.on) rows.set(source, { ...was, on: false, titles: {} });
+      } else asking.delete(source);
+      return ok({ asks });
+    }
     if (method === "PUT" && path === "/kept-lists") {
       const source = choice.source!;
+      asking.delete(source);
       const was = rows.get(source);
       if (!was?.on && missing.length) return refuse(409, "lists_not_ready");
       if ((was?.revision ?? 0) !== (choice.revision ?? 0)) return refuse(409, "changed");

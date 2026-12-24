@@ -511,7 +511,7 @@ func keepReason(reason string) core.KeepReason {
 		return core.KeepSample
 	case core.ReasonNotMediaFile, ReasonNotAVideoFile:
 		return core.KeepNotMedia
-	case releasepolicy.PostedBeforeScreening, releasepolicy.PostedBeforeHomeRelease:
+	case releasepolicy.PostedBeforeScreening, releasepolicy.PostedBeforeHomeRelease, releasepolicy.PostedBeforeEpisode:
 		return core.KeepPostedEarly
 	case "Blocked for this title by the owner":
 		return core.KeepTitleBlocked
