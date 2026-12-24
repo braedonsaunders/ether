@@ -12,21 +12,25 @@ import (
 
 // KeepNames are the torrents of an account by the names it lists them under
 // (KeepNameKey). A name says where to look, never what an item is: that is for
-// its files. Err is why the names are not all there.
+// its files. Listed is each torrent's name by its hash. Err is why the names are not
+// known now; a list that goes on after what Ether reads of one is none (KeepCutLists).
 type KeepNames struct {
 	ProviderID, Kind string
 	Hashes           map[string][]string
+	Listed           map[string]string
 	Err              error
 }
 
 // KeepNameKey is what names of one torrent agree in: Real-Debrid lists a
 // torrent of one file under that file's name, others under its own.
-func KeepNameKey(name string) string {
+func KeepNameKey(name string) string { return strings.ToLower(withoutVideoExt(name)) }
+
+func withoutVideoExt(name string) string {
 	name = strings.TrimSpace(name)
 	if isVideo(name) {
 		name = strings.TrimSuffix(name, path.Ext(name))
 	}
-	return strings.ToLower(name)
+	return name
 }
 
 // KeepAccountNames reads the names of what each account with a library listing
@@ -39,19 +43,26 @@ func (s *Service) KeepAccountNames(ctx context.Context) []KeepNames {
 		if !keepPolicies[cfg.Kind].lists {
 			continue
 		}
-		n := KeepNames{ProviderID: cfg.ID, Kind: cfg.Kind, Hashes: map[string][]string{}}
+		n := KeepNames{ProviderID: cfg.ID, Kind: cfg.Kind, Hashes: map[string][]string{}, Listed: map[string]string{}}
 		seen := map[[2]string]bool{}
 		n.Err = s.readForKeep(ctx, e, func() bool { return s.entryByID(cfg.ID) == e }, func(ctx context.Context) error {
 			err := listKeepNames(ctx, e.p, func(hash, name string) {
-				hash, name = normalizeBareHash(hash), KeepNameKey(name)
-				if hash != "" && name != "" && !seen[[2]string{name, hash}] {
-					seen[[2]string{name, hash}] = true
-					n.Hashes[name] = append(n.Hashes[name], hash)
+				hash, key := normalizeBareHash(hash), KeepNameKey(name)
+				if hash != "" && key != "" && !seen[[2]string{key, hash}] {
+					seen[[2]string{key, hash}] = true
+					n.Hashes[key], n.Listed[hash] = append(n.Hashes[key], hash), withoutVideoExt(name)
 				}
 			})
 			scrubProviderError(ctx, &err, cfg.APIKey)
 			return err
 		})
+		cut := IsListBudgetStop(n.Err) || errors.Is(n.Err, errListOpen) && !errors.Is(n.Err, errKeepListChanged)
+		if cut {
+			n.Err = nil
+		}
+		if n.Err == nil {
+			e.namesCut.Store(cut)
+		}
 		out = append(out, n)
 	}
 	return out
@@ -126,4 +137,15 @@ func eachKeepName[T any](raw json.RawMessage, take func(T)) error {
 		return nil
 	}
 	return err
+}
+
+// KeepCutLists are the accounts whose list went on after what Ether reads of one, the
+// last time this server read its items or their names: an item behind that is not known.
+func (s *Service) KeepCutLists() (out []string) {
+	for _, e := range s.active() {
+		if last := e.keepKnown().lastReading(); e.namesCut.Load() || last != nil && len(last.reach.limit) > 0 {
+			out = append(out, e.config().ID)
+		}
+	}
+	return out
 }

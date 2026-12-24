@@ -226,6 +226,8 @@ type entry struct {
 	lastRefusal time.Time
 	addsUntil   time.Time
 	keepLogin   time.Time // no Keep add before this: the login of one was refused
+
+	namesCut atomic.Bool // the last reading of its items' names did not get to the end
 }
 
 func newEntry(cfg config.DebridProvider, slots int) *entry {

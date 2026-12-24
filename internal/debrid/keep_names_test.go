@@ -1,9 +1,9 @@
 package debrid
 
 import (
-	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,7 +30,7 @@ func TestKeepAccountNames(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			s, _ := obsService(t, []string{kind}, func(_ string, r *http.Request) (int, string) { return 200, fill(paths[r.URL.Path]) })
 			got := s.KeepAccountNames(t.Context())
-			if len(got) != 1 || got[0].Err != nil || got[0].Kind != kind || got[0].ProviderID != "id-"+kind || !reflect.DeepEqual(got[0].Hashes, want) {
+			if len(got) != 1 || got[0].Err != nil || got[0].Kind != kind || got[0].ProviderID != "id-"+kind || !reflect.DeepEqual(got[0].Hashes, want) || got[0].Listed[b] != "A.Show.S01-GRP" || len(s.KeepCutLists()) != 0 {
 				t.Errorf("got %+v", got)
 			}
 			s, _ = obsService(t, []string{kind}, nil)
@@ -65,7 +65,7 @@ func TestKeepAccountNamesOfAnOpenList(t *testing.T) {
 		return 200, `{"success":true,"value":[` + strings.Repeat(row+",", 99) + row + `]}`
 	})
 	got := s.KeepAccountNames(t.Context())
-	if len(got) != 1 || !errors.Is(got[0].Err, errListOpen) || len(got[0].Hashes) != 1 {
-		t.Errorf("got %+v", got)
+	if len(got) != 1 || got[0].Err != nil || len(got[0].Hashes) != 1 || !slices.Equal(s.KeepCutLists(), []string{got[0].ProviderID}) {
+		t.Errorf("got %+v, cut %v", got, s.KeepCutLists())
 	}
 }
