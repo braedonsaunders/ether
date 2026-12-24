@@ -1089,6 +1089,28 @@ with the same name become one when they rank alike. When you made them different
 both are kept and the show one gets "(TV)" after its name. Your defaults and
 rules move to **Releases › Rules**.
 
+### Choose where releases come from
+
+Edit a profile and open **Limits**. **May come from** takes **Debrid and Usenet**,
+**Only debrid** or **Only Usenet**, and **Indexers** takes all of them or **Only
+these**. It counts for everything that uses the profile, playing included. What is
+left out is not asked at all, so it costs none of an indexer's daily requests. Copies
+that are there already still play.
+
+Turn on **Only where it is chosen** for an indexer under **Sources › Indexers** (**More
+options**) to use it only for the profiles that name it, and for kept titles if you
+choose it there.
+
+With **Only Usenet**, an add-on is asked only if it says that it lists Usenet releases,
+or if you choose it under **Only these**. If nobody is left to ask, the page says so
+beside the setting.
+
+### Choose where kept copies come from
+
+**Releases › Profiles › Kept titles** is for the owner. **Keep takes copies from**
+narrows, for kept titles only, what their quality profile allows. With one 4K profile
+you can keep debrid copies alone and still play from Usenet on demand.
+
 ### Let Ether handle Radarr and Sonarr downloads
 
 Open **Integrations › Radarr** or **Sonarr** and manage the connection. Existing

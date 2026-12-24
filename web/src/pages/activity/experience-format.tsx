@@ -4,7 +4,11 @@ import { Link } from "react-router-dom";
 import { getLocale, t, tn, tx } from "../../i18n";
 import type { AttemptOutcome } from "./types";
 import { formatBitrate, fixed, formatPercent } from "../../lib/format";
-import { decisionErrorSummary, differentTitleReason } from "../../lib/quality-fallback";
+import {
+  decisionErrorSummary,
+  differentTitleReason,
+  sourcesReason,
+} from "../../lib/quality-fallback";
 import {
   mp4InterleaveRemuxLabel,
   type ExperienceCause,
@@ -266,8 +270,12 @@ export function failedReason(reason: string, outcome?: AttemptOutcome): string {
       return t("The picture never moved past the start");
     case "left_before_picture":
       return t("Left before the picture appeared");
+    case "no_sources":
+      return sourcesReason(outcome.detail || reason) || outcome.detail || reason;
     case "no_release":
     case "no_matching_version": {
+      const leftOut = sourcesReason(outcome.detail || reason);
+      if (leftOut) return leftOut;
       const differentTitle = differentTitleReason(outcome.detail || reason);
       if (differentTitle) return differentTitle;
       if (outcome.candidates != null) {
