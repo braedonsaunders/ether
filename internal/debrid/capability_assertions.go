@@ -10,6 +10,7 @@ var (
 	_ core.ContextReaderAt   = (*httpSource)(nil)
 	_ core.MetadataReaderAt  = (*httpSource)(nil)
 	_ core.PrefetchReaderAt  = (*httpSource)(nil)
+	_ core.HeldReaderAt      = (*httpSource)(nil)
 	_ core.DirectPlayRetrier = (*httpSource)(nil)
 
 	_ edgePortableLinks              = (*torBox)(nil)

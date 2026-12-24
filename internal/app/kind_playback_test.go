@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -481,5 +482,34 @@ func TestKindMediaSourceForwardsTheReadAheadLead(t *testing.T) {
 	}
 	if _, ok := k.(interface{ ReleasePausedBuffers() }); ok {
 		t.Fatal("the wrapper forwards the release of paused buffers")
+	}
+}
+
+type heldKindSource struct{ *fakeDebridKindSource }
+
+func (s heldKindSource) HeldFrom(off, limit int64) int64 { return min(limit, int64(len(s.data))-off) }
+func (s heldKindSource) ReadHeldAtContext(_ context.Context, p []byte, off int64) (int, error) {
+	return bytes.NewReader(s.data).ReadAt(p, off)
+}
+
+// A wrapper that drops this turns previews ahead of time off without a word.
+func TestKindSourceKeepsHeldReads(t *testing.T) {
+	inner := &fakeDebridKindSource{data: []byte("0123456789"), releaseID: "r"}
+	media := &frontend.KindMedia{ReaderAt: inner, MediaSource: heldKindSource{inner}, Size: 10}
+	wrapped, ok := wrapKindMediaSource(media, "other").(core.HeldReaderAt)
+	if !ok || wrapped.HeldFrom(4, 100) != 6 {
+		t.Fatal("wrapper does not pass on what is here")
+	}
+	buf := make([]byte, 3)
+	if n, err := wrapped.ReadHeldAtContext(t.Context(), buf, 4); n != 3 || err != nil || string(buf) != "456" {
+		t.Fatalf("held read: %d %q %v", n, buf, err)
+	}
+	if hits := inner.contextHits.Load() + inner.prefetchHits.Load() + inner.concurrentHits.Load(); hits != 0 {
+		t.Fatalf("%d ordinary reads", hits)
+	}
+	media.MediaSource = inner
+	plain := wrapKindMediaSource(media, "other").(core.HeldReaderAt)
+	if n, err := plain.ReadHeldAtContext(t.Context(), buf, 4); plain.HeldFrom(0, 10) != 0 || n != 0 || !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("a source that cannot say what is here: %d, %v", n, err)
 	}
 }

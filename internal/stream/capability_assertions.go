@@ -10,6 +10,7 @@ var (
 	_ core.ContextReaderAt        = (*source)(nil)
 	_ core.MetadataReaderAt       = (*source)(nil)
 	_ core.PrefetchReaderAt       = (*source)(nil)
+	_ core.HeldReaderAt           = (*source)(nil)
 	_ core.DamageReporter         = (*source)(nil)
 	_ core.PlaybackDurationSetter = (*source)(nil)
 	_ core.ReadAheadLeadSetter    = (*source)(nil)

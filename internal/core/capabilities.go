@@ -139,6 +139,18 @@ type DurablePrefetcher interface {
 	DurablePrefetch(context.Context, string, []byte, int64, int64) error
 }
 
+// HeldReaderAt reads what is already on this server, in memory or in the disk
+// cache. Neither method ever sends a request to the source's service, and
+// bytes that are still on their way do not count.
+type HeldReaderAt interface {
+	// HeldFrom returns how many of the limit bytes from off on are here in a
+	// row. It asks indexes only, no disk.
+	HeldFrom(off, limit int64) int64
+	// ReadHeldAtContext fills p as far as its bytes are here. With fewer
+	// bytes it returns an error, ErrNotAvailable where one is missing.
+	ReadHeldAtContext(ctx context.Context, p []byte, off int64) (int, error)
+}
+
 // HomeCandidateSource exposes the optional HomeCandidatesFor capability.
 type HomeCandidateSource interface {
 	HomeCandidatesFor(context.Context, *User, HubContext, int) ([]Hub, error)

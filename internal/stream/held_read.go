@@ -1,0 +1,95 @@
+package stream
+
+import (
+	"context"
+	"io"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// heldSlot is a listed or grown part of a posted file and the bytes of the
+// video that it gives.
+type heldSlot struct {
+	file       *postedFile
+	slot       int
+	begin, end int64 // in the posted file
+	bufOff     int64 // of begin, from the start of the range
+}
+
+// heldSlots walks the parts of [off, off+n) as long as their articles are in
+// the local disk cache and checked. It says no where a read would first have
+// to look at the archive, or gives other bytes than the articles hold:
+// encrypted and nested archives, unchecked volumes, clips joined in one
+// timeline. walk returns whether to go on.
+func (s *source) heldSlots(off, n int64, walk func(heldSlot) bool) {
+	cache, ok := s.e.cache.(interface{ HasIndexedSegment(string, int) bool })
+	if !ok || s.releaseID == "" || s.ctx.Err() != nil || off < 0 || off >= s.plan.size || n <= 0 ||
+		s.plan.encrypted != nil || len(s.plan.sub) > 0 || len(s.plan.spans) > 0 {
+		return
+	}
+	layout := s.plan.layout()
+	if layout == nil {
+		return
+	}
+	end := s.plan.beforeRARGap(off, off+min(n, s.plan.size-off))
+	for _, pc := range layout.pieces(off, end-off) {
+		if !s.plan.isVerified(pc.vol) {
+			return
+		}
+		file := s.plan.vols[pc.vol]
+		next, stop := pc.off, pc.off+pc.n
+		for _, slot := range file.slotsFor(pc.off, pc.n) {
+			begin, until, exact := file.rangeOf(slot)
+			if !exact || begin > next || until <= next || !cache.HasIndexedSegment(s.releaseID, file.cacheSlot(slot)) {
+				return
+			}
+			until = min(until, stop)
+			if !walk(heldSlot{file: file, slot: slot, begin: next, end: until, bufOff: pc.bufOff + next - pc.off}) {
+				return
+			}
+			if next = until; next == stop {
+				break
+			}
+		}
+		if next < stop {
+			return
+		}
+	}
+}
+
+// HeldFrom implements core.HeldReaderAt from the index of the disk cache.
+func (s *source) HeldFrom(off, limit int64) (n int64) {
+	s.heldSlots(off, limit, func(h heldSlot) bool {
+		n = h.bufOff + h.end - h.begin
+		return true
+	})
+	return n
+}
+
+// ReadHeldAtContext implements core.HeldReaderAt. It has no way to a Usenet
+// server: an article that is gone by now ends the read.
+func (s *source) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (n int, err error) {
+	if off >= s.plan.size {
+		return 0, io.EOF
+	}
+	s.heldSlots(off, int64(len(p)), func(h heldSlot) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		seg, ok := s.e.cachedSegment(ctx, s.releaseID, h.file.cacheSlot(h.slot), h.file, h.slot)
+		if !ok || h.begin < seg.begin || h.end > seg.end() {
+			return false
+		}
+		n += copy(p[h.bufOff:], seg.data[h.begin-seg.begin:h.end-seg.begin])
+		return true
+	})
+	switch {
+	case ctx.Err() != nil:
+		return n, ctx.Err()
+	case n == len(p):
+		return n, nil
+	case off+int64(n) == s.plan.size:
+		return n, io.EOF
+	}
+	return n, core.ErrNotAvailable
+}
