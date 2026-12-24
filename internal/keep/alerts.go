@@ -78,7 +78,8 @@ const (
 	alertShow    AlertKind = "show"    // told with the titles
 	AlertAccount AlertKind = "account" // it is full, paused or refuses, and titles wait for it
 	AlertFrozen  AlertKind = "frozen"
-	AlertList    AlertKind = "list" // it grew suddenly, and its new titles wait for a yes
+	AlertList    AlertKind = "list"    // it grew suddenly, and its new titles wait for a yes
+	AlertProfile AlertKind = "profile" // it is not there any more, and titles are kept with it
 	// AlertRequests: people ask for titles, and nobody who can answer has seen it.
 	AlertRequests AlertKind = "requests"
 )
@@ -139,6 +140,7 @@ type Alert struct {
 	Count, Refused int
 	First          []AlertTitle
 	List           string // the source of the list that asks, for Count titles
+	Profile        string // the name that is no profile's, which Count titles and shows have
 
 	things  map[alertThing]int64 // when each was due
 	members []int64              // keeps that warn for them
@@ -346,6 +348,14 @@ func (s *Store) alertsNow(ctx context.Context, configured map[string]string) (no
 	if err != nil {
 		return nil, nil, err
 	}
+	gone, err := s.ProfilesGone(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, u := range gone {
+		t := alertThing{AlertProfile, u.Name}
+		now[t], order = &alertNow{count: u.Titles + u.Shows + u.Imports}, append(order, t)
+	}
 	if err := s.listsReady(ctx); errors.Is(err, ErrPending) {
 		return now, order, nil
 	} else if err != nil {
@@ -400,7 +410,8 @@ func (s *Store) NextAlert(ctx context.Context) (time.Time, error) {
 
 // DueAlerts compares what warns at now with what was there, stores the
 // difference and returns what is due: one message for all titles and shows, and
-// one for what people ask for, each account and each list that asks. configured has the credential of each provider in use.
+// one for what people ask for, each account, each list that asks and each profile that is
+// gone. configured has the credential of each provider in use.
 func (s *Store) DueAlerts(ctx context.Context, now time.Time, configured map[string]string) ([]Alert, error) {
 	if _, err := s.NextAlert(ctx); err != nil {
 		return nil, err
@@ -451,7 +462,11 @@ func (s *Store) DueAlerts(ctx context.Context, now time.Time, configured map[str
 					requests.First = append(requests.First, AlertTitle{Key: n.first.key})
 				}
 			default:
-				accounts = append(accounts, Alert{Kind: t.kind, Provider: n.first.provider, Count: n.count, Refused: n.refused, List: n.list, things: map[alertThing]int64{t: next.due}, members: n.members})
+				a := Alert{Kind: t.kind, Provider: n.first.provider, Count: n.count, Refused: n.refused, List: n.list, things: map[alertThing]int64{t: next.due}, members: n.members}
+				if t.kind == AlertProfile {
+					a.Profile = t.ref
+				}
+				accounts = append(accounts, a)
 			}
 		}
 		return s.alertActions(ctx, titles.First)
@@ -537,6 +552,16 @@ func (s *Store) TellAlert(ctx context.Context, a Alert, queue func(context.Conte
 					}
 				}
 				if asks[t] == nil {
+					return ErrStale
+				}
+				continue
+			}
+			if t.kind == AlertProfile {
+				gone, err := st.ProfilesGone(ctx)
+				if err != nil {
+					return err
+				}
+				if !slices.ContainsFunc(gone, func(u ProfileUse) bool { return u.Name == t.ref }) {
 					return ErrStale
 				}
 				continue

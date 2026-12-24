@@ -94,10 +94,10 @@ func titleHeldSQL(title string) string {
 // showRowsSQL is showEpisodesSQL with the further versions of the episodes.
 var showRowsSQL = `SELECT vu.id FROM keep_reasons vr CROSS JOIN keep_titles vu WHERE vr.reason='monitor' AND vr.source=? AND ` + rowsOn("vr.keep_id")
 
-// rowOrder is the order in which the rows of titles are locked: all first rows by their
-// ids, then the further ones. A first row can have a higher id than another title's
-// version.
-const rowOrder = ` ORDER BY CASE WHEN version_of IS NULL THEN 0 ELSE 1 END,id`
+// rowOrder is the order in which the rows of titles are locked: all first rows, those of
+// shows and then the others, by their ids, then the further ones. A first row can have a
+// higher id than another title's version.
+const rowOrder = ` ORDER BY CASE WHEN version_of IS NOT NULL THEN 2 WHEN scope='show' THEN 0 ELSE 1 END,id`
 
 // allRows are the first rows of titles with those of their further versions.
 func (s *Store) allRows(ctx context.Context, titles []int64) ([]int64, error) {
@@ -144,6 +144,11 @@ func (s *Store) versions(ctx context.Context, title int64) (out []Version, err e
 		out = append(out, v)
 		return err
 	}, title)
+}
+
+func (s *Store) furtherVersions(ctx context.Context, title int64) ([]Version, error) {
+	of, err := s.versions(ctx, title)
+	return slices.DeleteFunc(of, func(v Version) bool { return v.ID == AutoSlot }), err
 }
 
 // versionChange is what setVersions did.
@@ -605,11 +610,10 @@ func (s *Store) recordVersions(ctx context.Context, k Keep, did versionChange, a
 // readVersions reads what a pass compares: the further versions of a show, and those of
 // the episodes it keeps.
 func (s *Store) readVersions(ctx context.Context, sh *showRow, keeps []showKeep) error {
-	of, err := s.versions(ctx, sh.id)
-	if err != nil {
+	var err error
+	if sh.further, err = s.furtherVersions(ctx, sh.id); err != nil {
 		return err
 	}
-	sh.further = slices.DeleteFunc(of, func(v Version) bool { return v.ID == AutoSlot })
 	kept := map[int64][]Version{}
 	if err := s.each(ctx, `SELECT vr.keep_id,vu.slot,(SELECT vp.profile FROM keep_titles vp WHERE vp.id=vu.id) FROM keep_reasons vr CROSS JOIN keep_titles vu
  WHERE vr.reason='monitor' AND vr.source=? AND `+rowsOn("vr.keep_id")+` AND vu.id<>vr.keep_id ORDER BY vu.id`, func(rows *sql.Rows) error {

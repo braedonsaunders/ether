@@ -163,6 +163,14 @@ func TestKeepSeasonRefusals(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	// Nor is a season asked for with a profile that is gone.
+	got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "gone"}})
+	if err != nil || !errors.Is(got[0].Err, ErrUnknownProfile) {
+		t.Error(got, err)
+	}
+	if _, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, 1), "gone", ""); !errors.Is(err, ErrUnknownProfile) {
+		t.Error(err)
+	}
 	if len(idx.asked) != 0 {
 		t.Errorf("asked %+v", idx.asked)
 	}

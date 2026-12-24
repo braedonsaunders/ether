@@ -42,7 +42,8 @@ import (
 // row locked and asks who wants it reads the first without a lock, as it does a show.
 //
 // A show is locked before the films and episodes, whatever its ID: an episode
-// kept before its show has the lower one. A show has no binding and no job of
+// kept before its show has the lower one. A further version of a show comes with the
+// other further rows, for its first row is locked by whoever takes it. A show has no binding and no job of
 // its own, so no writer comes to it from a hold or a job (Keep.covers). Whoever
 // has an episode locked and asks what its show wants reads the show without a
 // lock (wanted). keep_members and keep_show_choices are written under their

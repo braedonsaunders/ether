@@ -40,6 +40,9 @@ type Runner struct {
 	// the start of each leader turn (see Reconcile); its deadlines join the
 	// runner's. Nil: none.
 	Reconcile *Reconcile
+	// Profiles are the profiles that others have taken the place of. What is kept with
+	// one of them gets the other at the start of a turn, before any job. Nil: none.
+	Profiles func() []keep.ProfileMove
 	// AddsOn reports whether a Keep add can reach any account here now
 	// (the provider kinds switched on, debrid.KeepAddsAvailable). While it
 	// does, jobs parked because adds were off are made due when a term
@@ -243,7 +246,7 @@ type verdict struct {
 func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
 	shows.members.Store(true) // another leader's term may have left something
 	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, repairs: r.Repairs, repairState: &repairState{}, alerts: r.Alerts, alertState: &alertState{},
-		off: r.off}
+		off: r.off, profiles: r.Profiles}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
 		if w.epoch == 0 {
@@ -412,6 +415,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 			return verdict{err: err}
 		}
 		changed, recovered = n, at
+	}
+	if w.profiles != nil {
+		if err := w.store.MoveProfiles(ctx, w.profiles()); err != nil {
+			return verdict{err: err}
+		}
 	}
 	if w.off != nil && w.off() {
 		return w.settleOpen(ctx, recovered)
@@ -855,6 +863,8 @@ type worker struct {
 	rec   *Reconcile  // nil: no reconciliation
 	rs    *reconState // the term's, with rec
 	off   func() bool // Keep is switched off; nil: never
+
+	profiles func() []keep.ProfileMove
 	// noJobs is set for a turn that starts no job: it leaves alone the open
 	// adds that only their job can finish.
 	noJobs bool

@@ -117,39 +117,40 @@ func (c *leader) cycle(t *testing.T) {
 }
 
 type harness struct {
-	t       *testing.T
-	db      *sql.DB     // the test's own handle: its statements are not counted
-	hooks   *dbHooks    // the runner's statements at the driver; nil on PostgreSQL
-	s       *keep.Store // the runner's store, on the counted handle
-	view    *keep.Store // the test's reads, on db
-	other   *keep.Store // another node's store: its writes send no wake
-	c       *leader
-	cl      cluster.Cluster // replaces c when set
-	mu      sync.Mutex
-	reads   []string
-	slept   chan sleep
-	timer   chan time.Time
-	armed   *sleep
-	step    func(context.Context, keep.Job) Result
-	off     atomic.Bool // Keep is switched off
-	rec     *Reconcile  // the runner's reconciliation, when set
-	addsOn  func() bool // the runner's AddsOn, when set
-	titles  *keep.Catalogue
-	shows   *Shows // the runner's Shows, when set
-	alerts  *Alerts
-	seasons *Seasons
-	waits   chan time.Duration // how long the loop of the seasons sleeps, when set
-	due     chan time.Time     // ends that sleep; nil: only a wake does
-	lists   func(*keep.Store) *keep.Lists
-	imports *Imports
-	visits  map[int64]int
-	onIdle  func()
-	onRead  func(n int)   // called with the count after each named call
-	onSleep func(s sleep) // called on the loop's goroutine as it goes to sleep
-	onStop  func()        // called on the loop's goroutine as it leaves an armed sleep
-	clock   *fakeClock
-	cancel  context.CancelFunc
-	done    chan struct{}
+	t        *testing.T
+	db       *sql.DB     // the test's own handle: its statements are not counted
+	hooks    *dbHooks    // the runner's statements at the driver; nil on PostgreSQL
+	s        *keep.Store // the runner's store, on the counted handle
+	view     *keep.Store // the test's reads, on db
+	other    *keep.Store // another node's store: its writes send no wake
+	c        *leader
+	cl       cluster.Cluster // replaces c when set
+	mu       sync.Mutex
+	reads    []string
+	slept    chan sleep
+	timer    chan time.Time
+	armed    *sleep
+	step     func(context.Context, keep.Job) Result
+	off      atomic.Bool // Keep is switched off
+	profiles func() []keep.ProfileMove
+	rec      *Reconcile  // the runner's reconciliation, when set
+	addsOn   func() bool // the runner's AddsOn, when set
+	titles   *keep.Catalogue
+	shows    *Shows // the runner's Shows, when set
+	alerts   *Alerts
+	seasons  *Seasons
+	waits    chan time.Duration // how long the loop of the seasons sleeps, when set
+	due      chan time.Time     // ends that sleep; nil: only a wake does
+	lists    func(*keep.Store) *keep.Lists
+	imports  *Imports
+	visits   map[int64]int
+	onIdle   func()
+	onRead   func(n int)   // called with the count after each named call
+	onSleep  func(s sleep) // called on the loop's goroutine as it goes to sleep
+	onStop   func()        // called on the loop's goroutine as it leaves an armed sleep
+	clock    *fakeClock
+	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 func newHarness(t *testing.T) *harness {
@@ -365,7 +366,7 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, NewPass: func(*keep.Store) Step {
+	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, Profiles: h.profiles, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++

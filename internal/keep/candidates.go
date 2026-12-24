@@ -229,7 +229,7 @@ func (s Service) SearchCandidates(ctx context.Context, p Principal, key core.Rat
 		if k, err = st.Find(ctx, key, ScopeTitle, AutoSlot); err != nil {
 			return err
 		}
-		if err = st.eligible(ctx, k.ID); err != nil {
+		if err = cmp.Or(s.profileGone(k), st.eligible(ctx, k.ID)); err != nil {
 			return err
 		}
 		if revision, err = st.bindingRevision(ctx, k.ID, key); err != nil {

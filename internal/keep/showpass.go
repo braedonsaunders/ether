@@ -605,9 +605,16 @@ func (s *Store) showTx(ctx context.Context, sh showRow, change func(*Store) erro
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		if !sh.gone {
 			var revision int64
-			err := tx.QueryRowContext(ctx, `SELECT revision FROM keep_titles WHERE id=?`+store.ForUpdate(store.DialectOf(s.pool)), sh.id).Scan(&revision)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && revision != sh.revision {
+			var profile string // a rename does not count as a revision (MoveProfiles)
+			err := tx.QueryRowContext(ctx, `SELECT revision,profile FROM keep_titles WHERE id=?`+store.ForUpdate(store.DialectOf(s.pool)), sh.id).Scan(&revision, &profile)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && (revision != sh.revision || profile != sh.profile) {
 				return ErrStale
+			}
+			if err == nil && len(sh.further) > 0 {
+				var now []Version
+				if now, err = s.WithTx(tx).furtherVersions(ctx, sh.id); err == nil && !sameVersions(now, sh.further) {
+					return ErrStale
+				}
 			}
 			if err != nil {
 				return err

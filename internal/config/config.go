@@ -874,6 +874,9 @@ type Quality struct {
 	// Profiles say how to rank releases. A profile does nothing until a
 	// rule or a default uses it.
 	Profiles []core.QualityProfile `json:"profiles"`
+	// FormerProfiles says what the profiles that were renamed or removed lead to
+	// (SettleFormerProfiles).
+	FormerProfiles []FormerProfile `json:"formerProfiles,omitempty"`
 	// Rules is the one ordered list that decides who gets which profile:
 	// the first matching rule that names a profile picks it, and every
 	// matching rule's limits apply (the strictest wins).

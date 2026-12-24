@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,12 +31,14 @@ func TestKeepSearchAsksOnlyWhenUseful(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		episode  bool
+		profile  string // "" is one that is there
 		pin      string // "", "strict" or "fallback"
 		numbers  bool   // numbering lookup fails
 		searches int
 		err      error
 	}{
 		{name: "movie", searches: 1},
+		{name: "a profile that is gone", profile: "gone", err: ErrUnknownProfile},
 		{name: "strict pin", pin: "strict"},
 		{name: "fallback pin", pin: "fallback", searches: 1},
 		{name: "episode", episode: true, searches: 1},
@@ -71,7 +74,7 @@ func TestKeepSearchAsksOnlyWhenUseful(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			rows, err := s.SearchForKeep(t.Context(), title, "1080p")
+			rows, err := s.SearchForKeep(t.Context(), title, cmp.Or(tc.profile, "1080p"))
 			if idx.searches != tc.searches || !errors.Is(err, tc.err) || (tc.err == nil) != (err == nil) {
 				t.Fatalf("searches %d err %v rows %v", idx.searches, err, idsForKeep(rows))
 			}

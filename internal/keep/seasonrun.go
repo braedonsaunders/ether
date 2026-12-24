@@ -518,6 +518,10 @@ func (t *Seasons) finds(ctx context.Context, f *seasonFacts) (unread error) {
 		if at, ok := e.wait.Next(); e.pinned || !ok || at.After(f.now) {
 			continue
 		}
+		if there, err := t.Store.profileIsThere(ctx, e.KeepID); err != nil || !there {
+			e.find, unread = findsLater, cmp.Or(err, unread) // until a person chooses another one
+			continue
+		}
 		switch ok, err := t.Searchable(ctx, e.TitleKey); {
 		case err != nil:
 			e.find, unread = findsLater, err

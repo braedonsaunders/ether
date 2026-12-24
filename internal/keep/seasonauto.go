@@ -356,6 +356,9 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 		}
 		known = true
 		delete(at, m.Key) // named twice, it is searched for once
+		if !s.profileThere(e.keep.Profile) {
+			continue // nothing is searched for it, and no try counts
+		}
 		w := waits[m.Key]
 		w.Out, w.Kept = m.Out, m.Kept
 		next, ok := w.Next()
@@ -380,7 +383,7 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	auto.notBefore = time.Time{}
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.TitleKey].Compare(due[b.keep.TitleKey]) })
 	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
-	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), auto.due))
+	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !s.profileThere(e.keep.Profile) }))
 	return true, err
 }
 

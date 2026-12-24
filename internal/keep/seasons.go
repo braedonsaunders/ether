@@ -223,7 +223,7 @@ func (s Service) SearchSeason(ctx context.Context, p Principal, key core.RatingK
 		if k, err = st.Find(ctx, key, ScopeTitle, AutoSlot); err != nil {
 			return err
 		}
-		if err := st.eligible(ctx, k.ID); err != nil {
+		if err := cmp.Or(s.profileGone(k), st.eligible(ctx, k.ID)); err != nil {
 			return err
 		}
 		pinned, err := st.strictPin(ctx, key)
