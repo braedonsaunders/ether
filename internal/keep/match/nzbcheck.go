@@ -236,7 +236,7 @@ func (s Sources) askNZB(ctx context.Context, rec *vault.Record, ask NZBAsk, set 
 	case got.Verdict == core.CopyMissing:
 		return keep.NZBGone, got, nil
 	}
-	for _, never := range []error{core.ErrCopyProviderContradicts, core.ErrCopyArticleUncertain, core.ErrCopyPartUnlisted, core.ErrCopyClaimsUnread} {
+	for _, never := range []error{core.ErrCopyProviderContradicts, core.ErrCopyArticleUncertain, core.ErrCopyPartUnlisted, core.ErrCopyArticleUnusable, core.ErrCopyClaimsUnread} {
 		if errors.Is(got.Why, never) {
 			return keep.NZBUnsure, got, nil // it would be the same tomorrow
 		}

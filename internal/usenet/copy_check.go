@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -88,6 +89,7 @@ type copyCheck struct {
 	stuck    bool
 	progress int   // counts what was learned
 	why      error // the first reason an answer is lacking
+	bad      error // an article nobody can be asked for
 
 	playMu sync.Mutex
 	yield  bool // something plays
@@ -198,11 +200,11 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 		case c.stuck:
 			res.Why = core.ErrCopyClaimsUnread
 		case hole >= 0:
-			res.Why = cmp.Or(c.why, core.ErrCopyArticleUncertain)
+			res.Why = cmp.Or(c.why, c.bad, core.ErrCopyArticleUncertain)
 		case rest:
 			res.Why = core.ErrCopyProviderContradicts
 		default:
-			res.Why = cmp.Or(c.why, core.ErrCopyClaimsUnread)
+			res.Why = cmp.Or(c.why, c.bad, core.ErrCopyClaimsUnread)
 		}
 	}
 	return res
@@ -215,13 +217,13 @@ func (c *copyCheck) articles(want []core.CopyArticle) []*copyArticle {
 		for _, id := range w.IDs {
 			id, err := normalizeMessageID(id)
 			if err != nil {
-				c.why, a.unclear = cmp.Or(c.why, err), true
+				c.bad, a.unclear = cmp.Or(c.bad, fmt.Errorf("%w: %w", core.ErrCopyArticleUnusable, err)), true
 				continue
 			}
 			a.listings = append(a.listings, &copyListing{id: id, no: map[*pool]*copyNo{}})
 		}
 		if len(a.listings) == 0 {
-			c.why, a.unclear = cmp.Or(c.why, ErrInvalidMessageID), true
+			c.bad, a.unclear = cmp.Or(c.bad, fmt.Errorf("%w: %w", core.ErrCopyArticleUnusable, ErrInvalidMessageID)), true
 		}
 		arts[i] = a
 	}

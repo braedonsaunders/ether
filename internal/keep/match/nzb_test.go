@@ -1035,12 +1035,13 @@ func TestFullAccountHoldsNoNZB(t *testing.T) {
 	}
 }
 
-// A part the posting does not list is never accepted, unlike an article a
+// A part the posting does not list, or that nobody can be asked for, is never accepted, unlike an article a
 // provider will not hand over: not as the last choice and not when picked.
 func TestUnlistedPartIsNeverAccepted(t *testing.T) {
-	for _, picked := range []bool{false, true} {
+	for i, why := range []error{core.ErrCopyPartUnlisted, core.ErrCopyPartUnlisted, core.ErrCopyArticleUnusable, core.ErrCopyArticleUnusable} {
+		picked := i%2 == 1
 		s, j := execution(t)
-		usenet(t, &s, map[string]upload{"a": {why: core.ErrCopyPartUnlisted}})
+		usenet(t, &s, map[string]upload{"a": {why: why}})
 		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 			return []core.Release{nzbRow("a", 1080)}, nil
 		}
@@ -1048,8 +1049,8 @@ func TestUnlistedPartIsNeverAccepted(t *testing.T) {
 		if picked {
 			j.Attempts, j.Reason, j.ResumeRelease = nil, keep.ReasonPicked, pickOf(nzbRow("a", 1080)).encode()
 		}
-		if j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j))); j.Status == keep.JobDone || strings.Contains(tried(j), "matched") {
-			t.Errorf("picked %v: %+v", picked, j)
+		if j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j))); j.Status == keep.JobDone || strings.Contains(tried(j), "matched") || !picked && !strings.Contains(tried(j), keep.NZBIncomplete) {
+			t.Errorf("%v, picked %v: %+v", why, picked, j)
 		}
 	}
 }

@@ -275,8 +275,8 @@ func TestCopyCheckVerdict(t *testing.T) {
 		{name: "a repost fills the hole", check: []string{"a@x", "gone@x|b@x", "c@x"}, stores: []copyStore{{has: all}}, want: core.CopyOK},
 		{name: "the repost is gone too", check: []string{"a@x", "gone@x|gone2@x", "c@x"}, stores: []copyStore{{has: all}, {has: all}}, want: core.CopyMissing, missing: 1},
 		{name: "the repost is gone, the original unclear", check: []string{"a@x", "gone@x|gone2@x", "c@x"}, stores: []copyStore{{has: all}, {locked: true}}, want: core.CopyUnclear},
-		{name: "a message-ID no provider can be asked for", check: []string{"a@x", "b x@x"}, stores: []copyStore{{has: all}}, want: core.CopyUnclear, why: ErrInvalidMessageID},
-		{name: "a repost no provider can be asked for", check: []string{"a@x", "b x@x|gone@x"}, stores: []copyStore{{has: all}}, want: core.CopyUnclear, why: ErrInvalidMessageID},
+		{name: "a message-ID no provider can be asked for", check: []string{"a@x", "b x@x"}, stores: []copyStore{{has: all}}, want: core.CopyUnclear, why: core.ErrCopyArticleUnusable},
+		{name: "a repost no provider can be asked for", check: []string{"a@x", "b x@x|gone@x"}, stores: []copyStore{{has: all}}, want: core.CopyUnclear, why: core.ErrCopyArticleUnusable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, logs := copyFetcher(t, tc.stores, nil)

@@ -22,6 +22,10 @@ var ErrCopyClaimsUnread = errors.New("a Usenet provider does not deliver article
 // that may belong to the copy, so nobody can be asked for it.
 var ErrCopyPartUnlisted = errors.New("the posting leaves out a part that may belong to this copy")
 
+// ErrCopyArticleUnusable leaves a check unclear: the posting lists an article by a
+// message-ID that no provider can be asked for.
+var ErrCopyArticleUnusable = errors.New("the posting lists an article with an unusable message-ID")
+
 // ErrPlaybackFirst ends background work on Usenet because somebody plays.
 var ErrPlaybackFirst = errors.New("playback goes first")
 

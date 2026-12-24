@@ -80,6 +80,7 @@ func TestCheckNZB(t *testing.T) {
 	}
 	ok, missing := core.CopyResult{Verdict: core.CopyOK}, core.CopyResult{Verdict: core.CopyMissing}
 	silent, denied := core.CopyResult{Verdict: core.CopyUnclear}, core.CopyResult{Verdict: core.CopyUnclear, Why: core.ErrCopyProviderContradicts}
+	unusable := core.CopyResult{Verdict: core.CopyUnclear, Why: core.ErrCopyArticleUnusable}
 	moved := core.CopyResult{Verdict: core.CopyOK, Providers: "another"}
 	c := keptPost(t, s, n, "a", 10)
 	run := func(name string, c keep.NZBCheck, a [2]core.CopyResult, others core.CopyResult, want keep.NZBAnswer, counts bool, how ...string) keep.NZBResult {
@@ -97,6 +98,7 @@ func TestCheckNZB(t *testing.T) {
 	run("there", c, [2]core.CopyResult{ok}, ok, keep.NZBThere, true, "a sample")
 	run("no answer", c, [2]core.CopyResult{silent}, ok, keep.NZBSilent, true, "a sample")
 	run("no proof", c, [2]core.CopyResult{denied}, ok, keep.NZBUnsure, true, "a sample")
+	run("nobody can be asked", c, [2]core.CopyResult{unusable}, ok, keep.NZBUnsure, true, "a sample")
 	run("the sample was wrong", c, [2]core.CopyResult{missing, ok}, ok, keep.NZBThere, true, "a sample", "a whole first")
 	if got := run("missing, and nobody to compare with", c, [2]core.CopyResult{missing, missing}, ok, keep.NZBGone, true, "a sample", "a whole first"); !got.Whole || got.Article != article {
 		t.Fatalf("%+v", got)

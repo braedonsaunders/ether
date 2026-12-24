@@ -272,7 +272,7 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		return ended(keep.NZBNotMedia)
 	case err != nil:
 		return wait(err)
-	case got.Verdict == core.CopyMissing, errors.Is(got.Why, core.ErrCopyArticleUncertain), errors.Is(got.Why, core.ErrCopyPartUnlisted):
+	case got.Verdict == core.CopyMissing, errors.Is(got.Why, core.ErrCopyArticleUncertain), errors.Is(got.Why, core.ErrCopyPartUnlisted), errors.Is(got.Why, core.ErrCopyArticleUnusable):
 		return ended(keep.NZBIncomplete)
 	case got.Verdict == core.CopyOK:
 	case got.Asked == 0 && !u.Playing() && !errors.Is(got.Why, core.ErrPlaybackFirst):
