@@ -14,7 +14,8 @@ import (
 // Empty for a file that is no link, and where Ether cannot see the server's folder.
 func (a *App) arrLinks(ctx context.Context, row config.ArrIntegration) func(path string) string {
 	mappings := a.arrPathMappings(ctx, row)
-	// A folder that is mapped nowhere can be at the same path here.
+	// A folder that is mapped nowhere can be at the same path here, also if what its
+	// links lead to is not, by which it would have been discovered.
 	if folders, err := collections.ReadArrRootFolders(ctx, row); err == nil {
 		for _, f := range folders {
 			if root := normalizeArrPath(f.Path); filepath.IsAbs(filepath.FromSlash(root)) {

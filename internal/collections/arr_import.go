@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // The history of a server is read in pages of arrHistoryPage records, and no further
@@ -39,6 +41,9 @@ type ArrTitle struct {
 	Path             string       `json:"path"`
 	HasFile          bool         `json:"hasFile"`
 	MovieFile        arrNamedFile `json:"movieFile"`
+	Statistics       struct {
+		EpisodeFileCount int `json:"episodeFileCount"`
+	} `json:"statistics"`
 }
 
 type arrNamedFile struct {
@@ -80,6 +85,38 @@ type ArrImport struct {
 // ReadArrTitles reads the whole library.
 func ReadArrTitles(ctx context.Context, a config.ArrIntegration) ([]ArrTitle, error) {
 	return readArrLibrary[ArrTitle](ctx, a)
+}
+
+// ResolveArrTitle is the title with these ids, each asked for by itself, the surest
+// first: for a show that is the one Sonarr goes by. ErrNotFound only if every one of them
+// was answered; one that was not is an error of another kind.
+func (s *Service) ResolveArrTitle(ctx context.Context, show bool, ids core.IDs) (core.RatingKey, error) {
+	refs := []ExternalRef{{TMDB: ids.TMDB}, {IMDB: strings.TrimSpace(ids.IMDB)}}
+	if show {
+		refs = append([]ExternalRef{{TVDB: ids.TVDB}}, refs...)
+	}
+	none := core.ErrNotFound
+	for _, ref := range refs {
+		if ref == (ExternalRef{}) {
+			continue
+		}
+		if ref.Type = string(core.TypeMovie); show {
+			ref.Type = string(core.TypeShow)
+		}
+		g := &Gather{Ctx: ctx, Svc: s, Src: core.CollectionSource{Kind: "arr"}}
+		if titles, _ := g.ResolveExternal("", []ExternalRef{ref}, 0); len(titles) == 1 {
+			return titles[0].Key, nil
+		}
+		if g.Res.matched < 3 { // see matchedSteps
+			none = core.ErrSourceUnavailable
+		}
+	}
+	return 0, cmp.Or(ctx.Err(), none)
+}
+
+// ReadArrProfileNames are the connection's quality profiles by their ids.
+func ReadArrProfileNames(ctx context.Context, a config.ArrIntegration) ([]ArrOption, error) {
+	return readArrList[ArrOption](ctx, a, "qualityprofile", arrDetailLimit)
 }
 
 // Film is the file of a film, nil without one.

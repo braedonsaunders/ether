@@ -1177,6 +1177,48 @@ is deleted from an account.
 | 404 | `not_found` | There is no such list, or the title is not stopped for it |
 | 409 | `changed` | The list is another since `revision`, or there is one and none was sent |
 
+## Import from Sonarr or Radarr
+
+Keep can take over what a connected Sonarr or Radarr has: its titles with their
+monitoring, and the copies behind its files that are on the debrid accounts. Only the
+server owner can do this. It changes nothing in Sonarr or Radarr.
+
+| Request | Result |
+| --- | --- |
+| `GET /ether/api/arr-integrations/{connection}/keep` | How far it is, and once all is read what it would do |
+| `POST /ether/api/arr-integrations/{connection}/keep` | Has the server read. What was read before and not confirmed is forgotten |
+| `POST /ether/api/arr-integrations/{connection}/keep/confirm` | Brings in what was read |
+| `DELETE /ether/api/arr-integrations/{connection}/keep` | Ends it. What is kept by then stays |
+
+`state` is `none`, `reading`, `ready` or `running`; `off` is there, and true, while Keep is
+off. `titles` is how many are still to do, `read` how many of them are read and `waits` how
+many were put off because something did not answer. What was read and not confirmed is
+forgotten after a week.
+
+A `ready` one has `films`, `shows` and `episodes` that are monitored there, `files` of those
+that can be looked for, `disk` (nothing tells where the file came from), `unwanted` (files of
+what is not monitored), `kept` (kept already, and left as they are), `profiles` with the
+number of titles and the profile of the same name here, `choices` (the profiles here),
+`unknown` with up to 200 of them in `leftOut`, and `cut` (accounts whose list Ether cannot read
+to its end). The confirmation takes `{"profiles":{"4":"4K"},"disk":false}`: the profile here
+for each there, where one that is left out gets the profile of the title's library, and
+whether what is only on a disk is searched for too.
+
+- A copy is looked for by its torrent's hash, then by the folder it came from, then by its
+  release's name. By a name only a file of exactly the same size counts, and if two torrents
+  have one, neither does. Nothing is added or searched for by that. A copy that is found is
+  kept whatever the profile says, unless its release is blocked or a pin excludes it.
+- What is not found is missing like any other title. Films, and shows that lack something,
+  are kept a few at a time while little else is searched for. The seasons of a show then take
+  their turn like those of any show.
+- An episode is recognized by its TVDB ID, or without one by its number and air date together.
+- Of what is not monitored only the files that are found are kept.
+- Sonarr sets monitoring for each season, Keep for the show: with "monitor new seasons" on,
+  episodes that come later to a season that is not monitored there are kept too.
+- Import lists, tags, folders, naming, blocklists, delay profiles, indexers and minimum
+  availability are not brought over.
+- A second import brings in what is new.
+
 ## Manage viewers
 
 These writes use a full owner API token. Paired MCP clients with full access

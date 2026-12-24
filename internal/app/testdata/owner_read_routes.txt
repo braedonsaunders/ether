@@ -205,6 +205,7 @@ app/adoption.go adoptionHandlers mount "adoption/backups" | mount
 app/adoption.go adoptionHandlers mount "adoption/migration" | mount
 app/agent.go agentHandlers mount "agent" | mount
 app/arr_integrations.go arrIntegrationsHandler GET /{$} | read
+app/arr_integrations.go arrIntegrationsHandler GET /{connection}/keep | read
 app/artwork_vault.go registerArtworkStorage GET /artwork | read
 app/build_integrations.go buildIntegrations * / | shell
 app/build_integrations.go buildIntegrations * /.well-known/oauth-authorization-server | protocol

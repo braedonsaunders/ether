@@ -81,6 +81,7 @@ func (a *App) initKeep(installID string) {
 			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown, Feeds: a.keptFeeds,
 				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, OtherNumbers: a.otherNumbers}
 		}, Updates: a.showUpdates},
+		Imports: a.keptImports(sources),
 	}
 }
 
@@ -107,10 +108,15 @@ func (a *App) storedPrivate(ctx context.Context, hash, releaseID string) (bool, 
 	return a.debrid.StoredPrivate(ctx, hash, releaseID)
 }
 
+// behind is the context of work that gives way to what people ask the catalogue and TMDB
+// for.
+func behind(ctx context.Context) context.Context {
+	return tmdb.Background(store.WithBackgroundDB(ctx))
+}
+
 // showUpdates has the catalogue learn what kept shows need of it. It gives way to
 // what people ask the catalogue and TMDB for.
 func (a *App) showUpdates(leader *keep.Store) *keep.ShowUpdates {
-	behind := func(ctx context.Context) context.Context { return tmdb.Background(store.WithBackgroundDB(ctx)) }
 	return &keep.ShowUpdates{Store: leader, Episodes: a.catalog.StoredEpisodeList,
 		Refresh: func(ctx context.Context, show core.RatingKey) (time.Time, error) {
 			return a.catalog.RefreshSchedule(behind(ctx), show)
@@ -498,7 +504,7 @@ func (a *App) keptService() *keep.Service {
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany
 	}
-	s.UpgradesKnown = a.keptUpgradesKnown
+	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
 	if a.debrid != nil {
 		s.Configured = a.keepConfigured
 		store := a.keepRunner.Store

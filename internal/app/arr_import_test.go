@@ -1,0 +1,270 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/admins"
+	"github.com/braedonsaunders/ether/internal/collections"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/keep"
+)
+
+// What a show is kept with, by its flags in Sonarr.
+func TestImportPolicy(t *testing.T) {
+	season := func(n int, on bool) collections.ArrSeason { return collections.ArrSeason{Number: n, Monitored: on} }
+	for name, tc := range map[string]struct {
+		monitorNew string
+		seasons    []collections.ArrSeason
+		want       keep.Policy
+	}{
+		"all of it":               {"all", []collections.ArrSeason{season(0, false), season(1, true), season(2, true)}, keep.Policy{All: true, Future: true}},
+		"with the specials":       {"all", []collections.ArrSeason{season(0, true), season(1, true)}, keep.Policy{All: true, Future: true, Specials: true}},
+		"nothing new":             {"none", []collections.ArrSeason{season(0, false), season(1, true), season(2, true)}, keep.Policy{Seasons: []int{1, 2}}},
+		"some, and what is new":   {"all", []collections.ArrSeason{season(1, false), season(2, true)}, keep.Policy{Seasons: []int{2}, Future: true}},
+		"an older Sonarr":         {"", []collections.ArrSeason{season(1, false), season(2, true)}, keep.Policy{Seasons: []int{2}, Future: true}},
+		"specials alone":          {"none", []collections.ArrSeason{season(0, true), season(1, false)}, keep.Policy{Specials: true}},
+		"single episodes at most": {"none", []collections.ArrSeason{season(1, false)}, keep.Policy{}},
+	} {
+		if got := importPolicy(collections.ArrTitle{MonitorNew: tc.monitorNew, Seasons: tc.seasons}); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
+		}
+	}
+}
+
+// What an import knows of the shows of a Sonarr: those with anything to do for, their
+// flags and episodes, each file once, and how it came in. An episode of a show that is not
+// wanted is not, whatever its own flag says.
+func TestArrImportOfShows(t *testing.T) {
+	const pack, single = "ABCDEF0123456789ABCDEF0123456789ABCDEF01", "0b1f4c0e-6d0a-4f0e-9d8f-0a1b2c3d4e5f"
+	answers := map[string]string{
+		"series": `[
+ {"id":1,"title":"Signal","year":2020,"tvdbId":5,"tmdbId":6,"imdbId":"tt7","monitored":true,"monitorNewItems":"none","qualityProfileId":4,"path":"/tv/Signal","seasons":[{"seasonNumber":0,"monitored":false},{"seasonNumber":1,"monitored":true}],"statistics":{"episodeFileCount":2}},
+ {"id":2,"title":"Not Wanted","tvdbId":8,"monitored":false,"monitorNewItems":"all","qualityProfileId":4,"path":"/tv/Not Wanted","seasons":[{"seasonNumber":1,"monitored":true}],"statistics":{"episodeFileCount":1}},
+ {"id":3,"title":"Nothing There","tvdbId":9,"monitored":false,"qualityProfileId":4,"path":"/tv/Nothing There","seasons":[],"statistics":{"episodeFileCount":0}}]`,
+		"episode?seriesId=1": `[
+ {"id":11,"seriesId":1,"tvdbId":101,"seasonNumber":1,"episodeNumber":1,"airDate":"2020-01-01","airDateUtc":"2020-01-02T01:00:00Z","episodeFileId":31,"hasFile":true,"monitored":true},
+ {"id":12,"seriesId":1,"tvdbId":102,"seasonNumber":1,"episodeNumber":2,"airDate":"2020-01-08","episodeFileId":31,"hasFile":true,"monitored":false},
+ {"id":13,"seriesId":1,"tvdbId":103,"seasonNumber":1,"episodeNumber":3,"airDate":"2020-01-15","episodeFileId":0,"hasFile":false,"monitored":true}]`,
+		"episodefile?seriesId=1": `[{"id":31,"seriesId":1,"seasonNumber":1,"path":"/tv/Signal/a.mkv","relativePath":"a.mkv","size":9,"sceneName":"Signal.S01-GRP"}]`,
+		"episode?seriesId=2":     `[{"id":21,"seriesId":2,"tvdbId":201,"seasonNumber":1,"episodeNumber":1,"episodeFileId":32,"hasFile":true,"monitored":true}]`,
+		"episodefile?seriesId=2": `[{"id":32,"seriesId":2,"seasonNumber":1,"path":"/tv/Not Wanted/b.mkv","relativePath":"b.mkv","size":8}]`,
+		"history": `{"page":1,"pageSize":1000,"totalRecords":2,"records":[
+ {"id":2,"episodeId":11,"seriesId":1,"eventType":"downloadFolderImported","date":"2026-01-02T10:00:00Z","downloadId":"` + pack + `","sourceTitle":"Signal.S01-GRP","data":{"fileId":"31","droppedPath":"/downloads/Signal.S01-GRP/a.mkv","size":"9"}},
+ {"id":1,"episodeId":21,"seriesId":2,"eventType":"downloadFolderImported","date":"2026-01-01T10:00:00Z","downloadId":"` + single + `","sourceTitle":"Not.Wanted.S01E01-GRP","data":{"fileId":"32","size":"8"}}]}`,
+	}
+	sonarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		at := strings.TrimPrefix(r.URL.RequestURI(), "/api/v3/")
+		if r.URL.Path == "/api/v3/history" {
+			at = "history"
+		}
+		if answers[at] == "" || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, answers[at])
+	}))
+	t.Cleanup(sonarr.Close)
+	a := setupTestAppOwnerWith(t, Options{})
+	row := config.ArrIntegration{ID: "shows", Kind: "sonarr", Name: "Shows", URL: sonarr.URL, APIKey: "key"}
+	if err := a.cfg.Update(func(c *config.Config) error { c.ArrIntegrations = []config.ArrIntegration{row}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	titles, err := collections.ReadArrTitles(t.Context(), row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := importItems(row.Kind, titles)
+	if len(items) != 2 || items[0].ArrProfile != 4 || items[0].IDs != (core.IDs{TVDB: 5, TMDB: 6, IMDB: "tt7"}) || !items[0].Wanted || !reflect.DeepEqual(items[0].Shows, keep.Policy{Seasons: []int{1}}) || items[1].Name != "Not Wanted" || items[1].Wanted {
+		t.Fatalf("%+v", items)
+	}
+	i := &arrImporter{app: a}
+	for n, want := range [][]keep.ImportEpisode{
+		{{TVDB: 101, Season: 1, Episode: 1, Aired: "2020-01-01", Wanted: true, File: 31}, {TVDB: 102, Season: 1, Episode: 2, Aired: "2020-01-08", File: 31}, {TVDB: 103, Season: 1, Episode: 3, Aired: "2020-01-15", Wanted: true}},
+		{{TVDB: 201, Season: 1, Episode: 1, File: 32}},
+	} {
+		got, err := i.read(t.Context(), row.ID, items[n].Item, items[n].ImportTitle)
+		if err != nil || !reflect.DeepEqual(got.Episodes, want) || len(got.Copies) != 1 || got.Copies[0].Path != "" {
+			t.Errorf("%s: %+v, %v", items[n].Name, got, err)
+		}
+	}
+	came, err := i.came(t.Context(), row.ID, map[int]bool{31: true, 32: true})
+	if err != nil || came[31].Hash != strings.ToLower(pack) || !slices.Equal(came[31].From, []string{"/downloads/Signal.S01-GRP/a.mkv"}) || came[32].Hash != "" || !came[32].Other || came[32].Name != "Not.Wanted.S01E01-GRP" {
+		t.Errorf("came %+v, %v", came, err)
+	}
+	if _, err := i.read(t.Context(), "gone", 1, items[0].ImportTitle); !errors.Is(err, errNoArr) {
+		t.Errorf("a connection that is gone: %v", err)
+	}
+}
+
+// The way of a film from a Radarr to Play on this server's own wiring: a person has it
+// read, sees what there is and confirms; its torrent is found on the account and bound
+// though it is below what the profile looks for, and Play plays it. The account is asked
+// for nothing that changes it, and no indexer for anything before that.
+func TestArrImport(t *testing.T) {
+	ctx, out := t.Context(), time.Now().UTC().AddDate(-2, 0, 0)
+	hash := "77ab" + strings.Repeat("0d", 18) // no other test's
+	account := &oneTorrent{name: fmt.Sprintf("Glass.Harbour.%d.720p.WEB-DL.DDP5.1.H.264-GRP", out.Year()), hash: hash, selected: true}
+	provider := httptest.NewServer(account)
+	t.Cleanup(provider.Close)
+	var playing atomic.Bool
+	indexer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Get("t") != "caps" && !playing.Load() && (q.Get("q") != "" || q.Get("t") != "search") {
+			t.Errorf("a search for %s", r.URL.RawQuery)
+		}
+		fmt.Fprint(w, `<caps><searching><search available="yes" supportedParams="q"/><movie-search available="yes" supportedParams="q"/></searching><categories><category id="2000" name="Movies"/></categories></caps>`)
+	}))
+	t.Cleanup(indexer.Close)
+	var mu sync.Mutex
+	var wrote []string
+	radarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			mu.Lock()
+			wrote = append(wrote, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+		}
+		switch r.URL.Path {
+		case "/api/v3/movie":
+			fmt.Fprint(w, `[{"id":7,"title":"Glass Harbour","year":2024,"tmdbId":77,"monitored":true,"qualityProfileId":4,"path":"/films/Glass Harbour","hasFile":true,"movieFileId":3,"movieFile":{"id":3,"path":"/films/Glass Harbour/a.mkv","relativePath":"a.mkv","size":6000000000}},
+ {"id":8,"title":"Nobody Knows","year":2020,"tmdbId":0,"monitored":true,"qualityProfileId":5,"path":"/films/Nobody Knows","hasFile":false,"movieFileId":0},
+ {"id":9,"title":"Not Wanted","year":2020,"tmdbId":79,"monitored":false,"qualityProfileId":5,"path":"/films/Not Wanted","hasFile":false,"movieFileId":0}]`)
+		case "/api/v3/history":
+			fmt.Fprintf(w, `{"page":1,"pageSize":1000,"sortKey":"date","sortDirection":"descending","totalRecords":1,"records":[{"id":1,"movieId":7,"eventType":"downloadFolderImported","date":"2026-01-02T10:00:00Z","downloadId":%q,"sourceTitle":%q,"data":{"fileId":"3","droppedPath":"/downloads/x/a.mkv","importedPath":"/films/Glass Harbour/a.mkv","size":"6000000000"}}]}`, strings.ToUpper(hash), account.name)
+		case "/api/v3/qualityprofile":
+			fmt.Fprint(w, `[{"id":4,"name":"4K"},{"id":5,"name":"Another"}]`)
+		case "/api/v3/rootfolder", "/api/v3/tag":
+			fmt.Fprint(w, `[]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(radarr.Close)
+
+	a := setupTestAppOwnerWith(t, Options{debridProviderOptions: debrid.ProviderOptions{BaseURL: provider.URL, HTTPClient: provider.Client(), PollInterval: time.Millisecond}})
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.Debrid.CachedOnly = false
+		c.Debrid.Providers = []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "test-key-123", Enabled: true}}
+		c.Indexers = []config.Indexer{{ID: "feed", Name: "Feed", Protocol: "torrent", URL: indexer.URL, APIKey: "test-key", Enabled: true}}
+		c.ArrIntegrations = []config.ArrIntegration{{ID: "films", Kind: "radarr", Name: "Films", URL: radarr.URL, APIKey: "key"}, {ID: "off", Kind: "radarr", URL: radarr.URL, APIKey: "key", Disabled: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.debrid.UpdateConfig(a.cfg.Get().Debrid)
+	a.indexers.ApplyConfig(*a.cfg.Get())
+	title := core.Title{Key: core.MovieKey(77), Type: core.TypeMovie, Title: "Glass Harbour", Year: out.Year(), IDs: core.IDs{TMDB: 77}, Released: out, Runtime: 110 * time.Minute}
+	if err := a.catalog.UpsertDetailedTitle(ctx, title); err != nil {
+		t.Fatal(err)
+	}
+	ask := func(method, path, body string, code int) (got arrImportDTO) {
+		t.Helper()
+		w := doAdminAPI(t, a, method, "/api/arr-integrations/"+path, body)
+		if w.Code != code {
+			t.Fatalf("%s %s: %d %s", method, path, w.Code, w.Body)
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &got)
+		return got
+	}
+	found := 0
+	for _, route := range a.adminRoutes.Routes() {
+		if strings.HasPrefix(route.Pattern, "/api/arr-integrations/{connection}/keep") {
+			found++
+			if (admins.Role{FullAccess: true}).Allows(route.Method, route.Pattern) {
+				t.Errorf("%s %s admits a delegated administrator", route.Method, route.Pattern)
+			}
+		}
+	}
+	if found < 4 {
+		t.Errorf("%d routes", found)
+	}
+	ask("GET", "off/keep", "", 404)
+	ask("GET", "none/keep", "", 404)
+	if err := a.cfg.Update(func(c *config.Config) error { c.Keep.Enabled = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	ask("POST", "films/keep", "", 409)
+	if got := ask("GET", "films/keep", "", 200); got.State != "none" || !got.Off {
+		t.Fatalf("%+v", got)
+	}
+	if err := a.cfg.Update(func(c *config.Config) error { c.Keep.Enabled = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	ask("POST", "films/keep/confirm", `{}`, 404)
+	if got := ask("POST", "films/keep", "", 200); got.State != "reading" || got.Titles != 2 || got.Read != 0 {
+		t.Fatalf("%+v", got)
+	}
+	ask("POST", "films/keep/confirm", `{}`, 409)
+
+	run, stop := context.WithCancel(ctx)
+	var loops sync.WaitGroup
+	loops.Go(func() { a.keepRunner.Run(run) })
+	loops.Go(func() { a.keptRecord()(run) })
+	defer func() { stop(); loops.Wait() }()
+	until := func(state string) (got arrImportDTO) {
+		t.Helper()
+		for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if got = ask("GET", "films/keep", "", 200); got.State == state {
+				return got
+			}
+		}
+		t.Fatalf("never %s: %+v", state, got)
+		return got
+	}
+	got := until("ready")
+	want := arrImportDTO{State: "ready", Titles: 2, Read: 2, Films: 1, Files: 1, Profiles: []arrImportProfile{{ID: 4, Name: "4K", Titles: 1, Profile: "4K"}}, Unknown: 1, LeftOut: []arrImportLeftOut{{Name: "Nobody Knows", Year: 2020, Why: "unknown"}}}
+	if !slices.Contains(got.Choices, "4K") || got.Off {
+		t.Errorf("choices %v, off %t", got.Choices, got.Off)
+	}
+	got.Choices = nil
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%+v, want %+v", got, want)
+	}
+	ask("POST", "films/keep/confirm", `{"profiles":{"4":"Not There"}}`, 400)
+	if got := ask("POST", "films/keep/confirm", `{"profiles":{"4":"4K"}}`, 200); got.State != "running" && got.State != "none" {
+		t.Fatalf("%+v", got)
+	}
+	until("none")
+	kept, owner := a.keptService(), keep.Principal{Owner: true, ID: 1}
+	page, err := kept.List(ctx, owner, 0, 5, keep.Evidence{Configured: kept.Configured()})
+	if err != nil || len(page.Keeps) != 1 || page.Keeps[0].Profile != "4K" || page.Keeps[0].Rows[0].State.Kind != keep.Ready {
+		t.Fatalf("%+v, %v", page, err)
+	}
+
+	stored, err := a.catalog.Get(ctx, title.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if _, known := a.keepMirror.Lookup(title.Key, keep.AutoSlot); known {
+			break
+		}
+	}
+	playing.Store(true) // which looks further, as the profile says
+	res, err := a.resolver.Resolve(core.WithExplicitPlay(ctx), core.ResolveRequest{Title: stored, Client: core.ClientCaps{Product: "Plex Web", MaxHeight: 1080, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "eac3"}, Containers: []string{"mkv", "mp4"}}})
+	if err != nil {
+		t.Fatalf("it does not play: %v, kept stage %v", err, a.resolver.KeptPlayStatus())
+	}
+	if payload, err := debrid.DecodePayload(res.NZB); err != nil || payload.InfoHash != hash || payload.TorrentID != "one" {
+		t.Errorf("it plays %+v, %v", payload, err)
+	}
+	account.mu.Lock()
+	defer account.mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(account.asked) != 0 || len(wrote) != 0 || !slices.Equal(account.surprises, nil) {
+		t.Errorf("the account was asked for %v and %v, Radarr for %v", account.asked, account.surprises, wrote)
+	}
+}

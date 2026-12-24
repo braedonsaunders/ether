@@ -1,14 +1,17 @@
 package collections
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // arrServer answers each path (with its query) with one body.
@@ -165,6 +168,50 @@ func TestArrHistoryPages(t *testing.T) {
 		row, _ := arrServer(t, "sonarr", map[string]string{historyPath(1): bad})
 		if _, err := ReadArrImports(t.Context(), row, map[int]bool{1: true}); err == nil {
 			t.Errorf("%s was taken for a history", bad)
+		}
+	}
+}
+
+// Which title one there is: by its ids alone, for a show Sonarr's first. That there is none
+// is only said if every id was answered.
+func TestResolveArrTitle(t *testing.T) {
+	known, down := newLongListFixture(t, 1, 0), newLongListFixture(t, 1, 0)
+	down.tmdb.down = true
+	for _, f := range []*longListFixture{known, down} {
+		for _, x := range []core.Title{
+			{Key: core.ShowKey(501), Type: core.TypeShow, Title: "By TVDB", IDs: core.IDs{TMDB: 501, TVDB: 91, IMDB: "tt501"}},
+			{Key: core.ShowKey(502), Type: core.TypeShow, Title: "By TMDB", IDs: core.IDs{TMDB: 502, TVDB: 92, IMDB: "tt502"}},
+			{Key: core.MovieKey(503), Type: core.TypeMovie, Title: "A Film", IDs: core.IDs{TMDB: 503, IMDB: "tt503"}},
+			{Key: core.MovieKey(504), Type: core.TypeMovie, Title: "Another", IDs: core.IDs{TMDB: 504, IMDB: "tt504"}},
+		} {
+			x.Year, x.Released = 2000, time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+			if err := f.cat.UpsertCollectionTitles(t.Context(), []core.Title{x}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		show bool
+		ids  core.IDs
+		want core.RatingKey
+	}{
+		{"a show by its TVDB id first", true, core.IDs{TVDB: 91, TMDB: 502, IMDB: "tt502"}, core.ShowKey(501)},
+		{"then its TMDB id", true, core.IDs{TMDB: 502, IMDB: "tt501"}, core.ShowKey(502)},
+		{"then its IMDb id", true, core.IDs{IMDB: "tt501"}, core.ShowKey(501)},
+		{"a film by its TMDB id first", false, core.IDs{TMDB: 503, IMDB: "tt504"}, core.MovieKey(503)},
+		{"then its IMDb id, a TVDB id of a film counts for nothing", false, core.IDs{IMDB: "tt504", TVDB: 91}, core.MovieKey(504)},
+		{"no id", false, core.IDs{}, 0},
+		{"a film nobody knows", false, core.IDs{TMDB: 7700005, IMDB: "tt7700005"}, 0},
+		{"a show nobody knows", true, core.IDs{TVDB: 7700006, IMDB: "tt7700006"}, 0},
+	} {
+		for _, f := range []*longListFixture{known, down} {
+			got, err := f.svc.ResolveArrTitle(t.Context(), tc.show, tc.ids)
+			// Without an id there is nothing to ask, and none is there for certain.
+			certain := !f.tmdb.down || tc.ids == (core.IDs{})
+			if got != tc.want || (err == nil) != (tc.want != 0) || tc.want == 0 && errors.Is(err, core.ErrNotFound) != certain {
+				t.Errorf("%s, TMDB down %v: %d, %v", tc.name, f.tmdb.down, got, err)
+			}
 		}
 	}
 }
