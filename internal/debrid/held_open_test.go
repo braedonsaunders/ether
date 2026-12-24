@@ -1569,6 +1569,8 @@ var heldTargetFields = map[string]string{
 	"FileIndex": heldContract, "MovieTitles": heldContract, "MovieYear": heldContract, "WantedLanguages": heldContract,
 	"OriginalLanguage": heldContract, "FileName": heldContract, "AllowNonVideo": heldContract, "Member": heldContract,
 	"MemberIndex": heldContract, "Track": heldContract, "MIME": heldContract,
+	// Of a pack that holds several shows; no stored target has it.
+	"PackTitles": heldContract,
 	// The proof behind Season/Episode, and a password.
 	"SeasonSplit": heldNone, "EpisodeOrder": heldNone, "ArchivePassword": heldNone,
 }
