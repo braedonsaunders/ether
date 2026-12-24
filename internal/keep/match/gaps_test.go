@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -57,13 +58,14 @@ func TestLooksMore(t *testing.T) {
 			"new":                {},
 			"the look is ahead":  {ResumeRelease: keep.WithAgainAt("", now.Add(time.Second))},
 			"it is the look":     {ResumeRelease: keep.WithAgainAt("", now)},
+			"nothing for a day":  {Outcome: keep.JobNoRelease, WaitingSince: now.Add(-24 * time.Hour)},
 			"an upgrade":         {Kind: keep.JobUpgrade, CreatedAt: now},
 			"an upgrade's end":   {Kind: keep.JobUpgrade, CreatedAt: now.Add(-keep.SeasonJobWait)},
 			"found, for a while": {Outcome: keep.JobWaiting, WaitingSince: now.Add(-24 * time.Hour)},
 		} {
-			own := map[string]time.Duration{"it is the look": 0, "an upgrade": 24 * time.Hour, "an upgrade's end": 0}
+			own := map[string]time.Duration{"it is the look": 0, "nothing for a day": 24 * time.Hour, "an upgrade": 24 * time.Hour, "an upgrade's end": 0}
 			within, ok := own[name]
-			if !ok {
+			if !ok || g.nobody && name == "nothing for a day" {
 				within = 6 * time.Hour
 			}
 			more := g.until != 0 && g.until <= within
@@ -314,12 +316,21 @@ func TestRecordOfAnOlderServer(t *testing.T) {
 // more for it. One that nobody had anything for while a source was missing stays asked,
 // and is searched for again at the title's own time.
 func TestSearchBeforeTheHomeRelease(t *testing.T) {
-	for _, g := range gapKinds {
+	kinds := slices.Clone(gapKinds)
+	later := kinds[1]
+	later.name, later.until, later.err = "long pause", 10*time.Hour, func(now time.Time) error {
+		return &core.KeepGapError{Until: now.Add(10 * time.Hour), Err: core.ErrSourceUnavailable}
+	}
+	for _, g := range append(kinds, later) {
 		for _, rows := range []int{0, 5} { // of the sources that answered, none fit
 			t.Run(fmt.Sprintf("%s, %d rows", g.name, rows), func(t *testing.T) {
 				w := newGapWorld(t, gapJobs()[0], "nothing", g.err)
 				w.j.Kind = keep.JobRetry
 				must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET kind=? WHERE id=?`, w.j.Kind, w.j.ID))
+				own := 6 * time.Hour
+				if g.until == 10*time.Hour { // it has waited for a day: its next search is as late
+					w.j.Outcome, w.j.WaitingSince, own = keep.JobNoRelease, executionTime.Add(-24*time.Hour), 24*time.Hour
+				}
 				w.j = must(w.Store.UpdateJob(t.Context(), w.j))
 				f := core.Title{Key: w.j.TitleKey, Type: core.TypeMovie, Title: "Signal", Year: 2001, Released: executionTime.AddDate(0, 0, -20)}
 				w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &f, nil }
@@ -330,7 +341,7 @@ func TestSearchBeforeTheHomeRelease(t *testing.T) {
 					return core.KeepReview{Eligible: found, IndexerRows: rows}, err
 				}
 				want := 1
-				if w.turn(); g.until != 0 && g.until < 6*time.Hour {
+				if w.turn(); g.until != 0 && g.until < own {
 					if _, answered := w.j.Answer(); answered || w.j.WaitUntil.Sub(w.now) > g.until+g.until/32+time.Second {
 						t.Fatalf("answered %v, waits %v", answered, w.j.WaitUntil.Sub(w.now))
 					}
@@ -465,6 +476,63 @@ func TestUnrankedBacksOff(t *testing.T) {
 				t.Fatalf("season %v, pass %d: %s %s for %v", season, pass, j.Status, j.Outcome, d)
 			}
 			now = j.WaitUntil
+		}
+	}
+}
+
+// Whether a source is missing always, now and then or never, a title without a release is
+// searched for at most once more for each time that it is anyway.
+func TestSearchesInThirtyDays(t *testing.T) {
+	count := func(lists bool, missing func(n int, now time.Time) error) (searches int) {
+		s, j := execution(t)
+		now := executionTime
+		s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			searches++
+			return nil, missing(searches, now)
+		}
+		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			t.Error("an add")
+			return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
+		}
+		for now.Before(executionTime.Add(30 * day)) {
+			j = leaseJob(t, s, j)
+			r := s.NewPass().Run(t.Context(), j)
+			next := must(runner.Continuation(r)(j, keep.Settled{Current: true, ListOnly: lists, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, now))
+			next.OwnerNode = j.OwnerNode
+			j = must(s.Store.UpdateJob(t.Context(), next))
+			if !j.WaitUntil.After(now) || j.Outcome != keep.JobNoRelease {
+				t.Fatalf("%s until %v", j.Outcome, j.WaitUntil)
+			}
+			now = j.WaitUntil
+		}
+		return searches
+	}
+	never := map[bool]int{}
+	for lists, most := range map[bool]int{false: 32, true: 13} {
+		if never[lists] = count(lists, func(int, time.Time) error { return nil }); never[lists] > most {
+			t.Errorf("never missing, lists only %v: %d searches", lists, never[lists])
+		}
+	}
+	t.Logf("never missing: %v", never)
+	for _, g := range gapKinds {
+		if g.nobody {
+			continue // nobody is asked more often for it
+		}
+		for name, missing := range map[string]func(int, time.Time) error{
+			"always": func(_ int, now time.Time) error { return g.err(now) },
+			"every other time": func(n int, now time.Time) error {
+				if n%2 == 0 {
+					return nil
+				}
+				return g.err(now)
+			},
+		} {
+			person, list := count(false, missing), count(true, missing)
+			t.Logf("%s, %s: %d, a list's %d", g.name, name, person, list)
+			if person > 2*never[false] || list > 2*never[true] {
+				t.Errorf("%s, %s: %d searches, a list's %d", g.name, name, person, list)
+			}
 		}
 	}
 }

@@ -270,6 +270,48 @@ func TestASourceThatHangsIsLeftOut(t *testing.T) {
 	})
 }
 
+// With one source that refuses whoever asks it for an hour, thirty days of searches for a
+// title without a release are at most two for each one there is when all sources answer,
+// and no source gets more than twice the requests.
+func TestRequestsInThirtyDays(t *testing.T) {
+	normal, whole := thirtyDays(t, "all answer", map[string]int{})
+	searches, asked := thirtyDays(t, "one refuses", map[string]int{"paused": http.StatusTooManyRequests})
+	t.Logf("%d searches, %v; with all sources %d, %v", searches, asked, normal, whole)
+	if searches <= normal || searches > 2*normal {
+		t.Errorf("%d searches, %d with all sources", searches, normal)
+	}
+	for name, n := range asked {
+		if n == 0 || n > 2*whole[name] {
+			t.Errorf("%s was asked %d times, %d with all sources", name, n, whole[name])
+		}
+	}
+}
+
+// thirtyDays counts the searches for a title without a release, and the requests for them.
+func thirtyDays(t *testing.T, name string, down map[string]int) (searches int, asked map[string]int) {
+	sources := &tenSources{asked: map[string]int{}, down: down}
+	inBubble(t, name, func(t *testing.T, s Sources, j keep.Job) {
+		res := sources.search(t, s)
+		film := filmOf(700, "Low Tide")
+		film.Key = j.TitleKey
+		s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return film, nil }
+		s.Search = func(ctx context.Context, title *core.Title, _ string) ([]core.Release, error) {
+			searches++
+			return res.SearchForKeep(ctx, title, "1080p")
+		}
+		s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			t.Error("an add")
+			return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
+		}
+		for end := time.Now().Add(30 * day); time.Now().Before(end); time.Sleep(max(time.Second, time.Until(j.WaitUntil))) {
+			if j, _ = turn(t, s, j); j.Outcome != keep.JobNoRelease {
+				t.Fatalf("%+v", j)
+			}
+		}
+	})
+	return searches, sources.asked
+}
+
 func (s *tenSources) fails(name string, status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

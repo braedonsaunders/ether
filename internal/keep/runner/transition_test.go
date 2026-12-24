@@ -505,9 +505,9 @@ func TestUnreadAccountStaysWaitedFor(t *testing.T) {
 	}
 }
 
-// A title that only lists want waits longer after every search in a row that
-// finds no release; any other six hours, and nothing else is changed by it.
-func TestNoReleaseOfAList(t *testing.T) {
+// A title waits longer after every search in a row that finds no release, up to a day,
+// and to three days if only lists want it. Nothing else is changed by it.
+func TestNoReleaseWaits(t *testing.T) {
 	now := time.Unix(1_900_000_000, 0)
 	run := func(j keep.Job, v Verdict, lists bool, at time.Time) keep.Job {
 		t.Helper()
@@ -521,15 +521,27 @@ func TestNoReleaseOfAList(t *testing.T) {
 	at, listed, person := now, keep.Job{Kind: keep.JobAdd}, keep.Job{Kind: keep.JobAdd}
 	for i, want := range []int{6, 12, 24, 48, 72, 72} {
 		listed = run(listed, NoRelease, true, at)
-		person = run(person, NoRelease, false, at)
 		if got := listed.WaitUntil.Sub(at); got != time.Duration(want)*time.Hour {
 			t.Errorf("search %d waits %v, want %d hours", i+1, got, want)
 		}
-		if person.WaitUntil.Sub(at) != 6*time.Hour || !person.WaitingSince.IsZero() {
-			t.Errorf("a person's: %+v", person)
-		}
 		at = listed.WaitUntil.Add(time.Second)
 	}
+	at = now
+	person = keep.Job{Kind: keep.JobAdd}
+	for i, want := range []int{6, 12, 24, 24, 24} {
+		person = run(person, NoRelease, false, at)
+		if got := person.WaitUntil.Sub(at); got != time.Duration(want)*time.Hour {
+			t.Errorf("a person's: search %d waits %v, want %d hours", i+1, got, want)
+		}
+		at = person.WaitUntil.Add(time.Second)
+	}
+	// What was looked for before its date begins its count with it.
+	early := run(person, Unreleased, false, at)
+	at = early.WaitUntil
+	if out := run(early, NoRelease, false, at); out.WaitUntil.Sub(at) != 6*time.Hour {
+		t.Errorf("out now: %+v", out)
+	}
+	at = listed.WaitUntil.Add(time.Second)
 	// Another end begins anew, with its own count.
 	failed := run(listed, Retry, true, at)
 	if fresh := run(keep.Job{Kind: keep.JobAdd}, Retry, true, at); !failed.WaitUntil.Equal(fresh.WaitUntil) || !failed.WaitingSince.Equal(at) {
@@ -757,6 +769,57 @@ func sameRecord(a, b string) bool {
 	var x, y map[string]any
 	_, _ = json.Unmarshal([]byte(a), &x), json.Unmarshal([]byte(b), &y)
 	return len(x) == len(y) && (len(x) == 0 || reflect.DeepEqual(x, y))
+}
+
+// The count of the searches that found no release goes on across the look for a source
+// that was missing. Any other end between them begins it anew, a wait for room too, and
+// what became of NZBs changes nothing of it.
+func TestCountOfNoRelease(t *testing.T) {
+	const h = time.Hour
+	none := Result{Verdict: NoRelease}
+	many := make([]keep.Attempt, keep.NZBFlag)
+	for i := range many {
+		many[i] = keep.Attempt{ReleaseID: string(rune('a' + i)), Outcome: "no-nzb"}
+	}
+	for _, tc := range []struct {
+		name     string
+		attempts []keep.Attempt
+		between  func(at time.Time) Result
+		want     []time.Duration // the waits of the searches without a release
+	}{
+		{"nothing", nil, nil, []time.Duration{6 * h, 12 * h, 24 * h, 24 * h}},
+		{"after many NZBs", many, nil, []time.Duration{6 * h, 12 * h, 24 * h, 24 * h}},
+		{"a wait for room", nil, func(at time.Time) Result {
+			return Result{Err: &core.SourceCooldownError{Until: at.Add(18 * h), Cause: core.ErrDownloadLimit}, WaitAccountFP: "a", WaitProviderID: "p"}
+		}, []time.Duration{6 * h, 6 * h, 6 * h}},
+		{"nobody answers", nil, func(time.Time) Result { return Result{Verdict: NoRelease, Nobody: true} }, []time.Duration{6 * h, 12 * h, 12 * h}},
+		{"an account that cannot be read", nil, func(time.Time) Result { return Result{Verdict: AccountUnreadable, Err: core.ErrSourceUnavailable} }, []time.Duration{6 * h, 6 * h, 6 * h}},
+	} {
+		for _, missing := range []bool{false, true} {
+			j, at := keep.Job{Kind: keep.JobAdd, Attempts: tc.attempts}, time.Unix(1_900_000_000, 0)
+			step := func(r Result) {
+				j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "n", at.Add(time.Minute)
+				j, _ = transition(j, event{action: finish, node: "n", now: at, current: true, result: r})
+				at = later(j.RetryAt, j.WaitUntil).Add(time.Second)
+			}
+			for i, want := range tc.want {
+				if missing {
+					r := none
+					r.Source = at.Add(time.Minute)
+					if step(r); !j.LooksAgain() || j.Outcome != keep.JobNoRelease {
+						t.Fatalf("%s: no look more: %+v", tc.name, j)
+					}
+				}
+				began := at
+				if step(none); j.WaitUntil.Sub(began) != want {
+					t.Errorf("%s, a source missing %v: search %d waits %v, want %v", tc.name, missing, i+1, j.WaitUntil.Sub(began), want)
+				}
+				if tc.between != nil {
+					step(tc.between(at))
+				}
+			}
+		}
+	}
 }
 
 // A job that tries what the feeds brought goes on with that only for a copy, for an
