@@ -17,6 +17,7 @@ type playAttemptKey struct{}
 type playAttempt struct {
 	reported      atomic.Bool
 	signInRefused bool
+	failure       error // why a start was answered with 400
 }
 
 func isPlayAttemptRequest(r *http.Request) bool {
@@ -71,6 +72,8 @@ func (s *Server) reportPlayResponseFailure(r *http.Request, status int, header h
 		reason = frontend.ErrPlexSignInRejected
 	case pr.User == nil:
 		return
+	case status == http.StatusBadRequest && attempt.failure != nil:
+		reason = attempt.failure
 	case status == http.StatusBadRequest:
 		reason = errors.New("The app sent an invalid playback request")
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:

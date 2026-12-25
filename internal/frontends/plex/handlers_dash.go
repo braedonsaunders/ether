@@ -76,7 +76,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 	s.logPlaybackStart(r, p)
 	if !s.startDecisionArmed(r, pr, p) {
 		// admitStart decided; a stop since then ended this delivery.
-		writePlaybackStatus(w, http.StatusBadRequest)
+		s.refuseLateStart(w, r, pr, &p, "decision_no_longer_armed")
 		return
 	}
 	unlockEncoder, lockErr := s.lockEncoder(ctx, p.sessionID)

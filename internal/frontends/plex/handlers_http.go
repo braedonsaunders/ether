@@ -51,7 +51,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.startDecisionArmed(r, pr, p) {
 		// admitStart decided; a stop since then ended this delivery.
-		writePlaybackStatus(w, http.StatusBadRequest)
+		s.refuseLateStart(w, r, pr, &p, "decision_no_longer_armed")
 		return
 	}
 	p.protocol = frontend.ProtocolHTTP

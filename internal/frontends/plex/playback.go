@@ -181,6 +181,9 @@ func (s *Server) writeStartErr(w http.ResponseWriter, r *http.Request, pr *Reque
 	case errors.Is(err, frontend.ErrUnauthorized):
 		status = http.StatusForbidden
 	}
+	if attempt, _ := r.Context().Value(playAttemptKey{}).(*playAttempt); attempt != nil && status == http.StatusBadRequest {
+		attempt.failure = err
+	}
 	writePlaybackStatus(w, status)
 }
 
@@ -3529,6 +3532,17 @@ func (s *Server) rearmCompletedHLSDecision(ctx context.Context, pr *Request, p *
 	s.clearAttemptTermination(owner.ID)
 	s.log.Info("Plex HLS start re-armed", "key", p.key, "reason", "decision_completed_after_stop")
 	return true
+}
+
+// refuseLateStart answers a start of one stream or of DASH that comes after its
+// play has stopped, such as when the viewer has gone back. The app gets PMS's 400,
+// and the history says what it was.
+func (s *Server) refuseLateStart(w http.ResponseWriter, r *http.Request, pr *Request, p *playRequest, reason string) {
+	s.log.Info("Plex start refused", "key", p.key, "reason", reason)
+	if r.Method == http.MethodGet {
+		s.reportPlaybackFailure(r.Context(), pr, p, nil, frontend.ErrPlaybackAlreadyStopped)
+	}
+	writePlaybackStatus(w, http.StatusBadRequest)
 }
 
 func (s *Server) finishLateHLSStart(w http.ResponseWriter, r *http.Request, pr *Request, p *playRequest, reason string) {
