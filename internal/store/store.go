@@ -714,7 +714,7 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			// Best effort: a full disk or read-only directory must not stop
 			// the server from starting.
 			log.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
-			if !ok {
+			if !ok && ctx.Err() == nil { // a start that is stopped has changed nothing yet
 				snapshotMissing(path, opts.Version, err, nil)
 			}
 		} else if ok {

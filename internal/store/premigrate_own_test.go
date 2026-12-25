@@ -162,6 +162,45 @@ func TestUpdateWithoutRoomKeepsTheOlderSnapshot(t *testing.T) {
 	}
 }
 
+// A start that is stopped while it copies has changed nothing: the older copy is not the
+// one from before an update that broke off, and the next start makes its own.
+func TestStoppedCopyIsNotABrokenUpdate(t *testing.T) {
+	dir, _ := holdLibrary(t)
+	path := filepath.Join(dir, "ether.db")
+	snap := path + PreMigrateSuffix
+	db := openVersion(t, dir, "1.0", 2)
+	if err := FinishUpgradeSnapshot(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	addMigrations(migration{component: "hold", version: 3, registered: true, sql: `CREATE TABLE of_step_3(id INTEGER PRIMARY KEY)`})
+	open := func(ctx context.Context, progress func(Progress)) (*sql.DB, error) {
+		db, _, err := OpenWith(ctx, Options{DataDir: dir, DeferPlannerStats: true, DeferMigrationScan: true, Logger: quietLog(), Version: "2.0", Progress: progress})
+		return db, err
+	}
+	stopped, stop := context.WithCancel(t.Context())
+	defer stop()
+	if db, err := open(stopped, func(p Progress) {
+		if p.Stage == StageSnapshot {
+			stop()
+		}
+	}); err == nil {
+		db.Close()
+		t.Fatal("the start was not stopped")
+	}
+	if got := ReadUpgradeSnapshot(path); got.Version != "1.0" || got.Missing != "" || !MigrationScanPending(path) || tablesOf(t, path) != "of_step_2" {
+		t.Fatalf("after the stop: %+v", got)
+	}
+	db, err := open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := ReadUpgradeSnapshot(path); got.Version != "2.0" || tablesOf(t, snap) != "of_step_2" {
+		t.Fatalf("after the next start: %+v with %q", got, tablesOf(t, snap))
+	}
+}
+
 // The older copy goes first only when that makes room.
 func TestOlderSnapshotMakesRoom(t *testing.T) {
 	dir := t.TempDir()

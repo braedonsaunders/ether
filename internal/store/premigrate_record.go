@@ -110,7 +110,8 @@ func noSpaceLeft(err error) bool {
 
 // withoutOlder is the usage of a volume once the snapshot at dst is gone. An older one goes
 // before the new one is whole only when that makes room for it: until then the file of the
-// database is still the one from before the update.
+// database is still the one from before the update. On a disk that shares blocks between
+// files it can free less than its size, but there the new one hardly needs room.
 func withoutOlder(dst string) func(string) (int64, int64, error) {
 	return func(dir string) (int64, int64, error) {
 		total, free, err := datafs.Usage(dir)

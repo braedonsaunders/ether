@@ -332,7 +332,7 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 		compact := false
 		if st, err := livestat.Stat(path); err == nil && snapshotVolumeShort(path, st.Size()) {
 			compact = true
-			if _, free, err := withoutOlder(dst)(filepath.Dir(dst)); err != nil || free >= st.Size()+snapshotFreeReserve {
+			if _, free, err := withoutOlder(dst)(filepath.Dir(dst)); err == nil && free >= st.Size()+snapshotFreeReserve {
 				_ = os.Remove(dst)
 				_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
 			}
