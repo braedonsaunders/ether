@@ -305,6 +305,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if mixed {
 		pluginName = fmt.Sprintf("CASE WHEN p.name_rank>0 THEN %d ELSE 0 END", core.NearTitleName)
 	}
+	countedPluginName := pluginName
 	setPageRank := func(bounded bool, extra int) {
 		if mixed {
 			pluginName = "0"
@@ -420,6 +421,98 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			return page, err
 		}
 		return c.readRankedSearchSlice(ctx, query, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
+	}
+
+	if order.NoTotal && anchor == 0 && order.Sort == "" && limit > 0 && len(storedArms) > 0 && len(keys) == 0 {
+		perftrace.CatalogueBranchPhase(ctx, "page_rank")
+		page.NoTotal = true
+		for _, row := range liveRanks {
+			page.Named = page.Named || row.named || row.score >= 0.83
+		}
+		// The stored index also ranks titles that are stored but not in the
+		// library, as if they were. Their live rank places them.
+		outside := make(map[core.RatingKey]bool)
+		for _, row := range liveRanks {
+			if row.outside {
+				outside[row.key] = true
+			}
+		}
+		start := max(0, offset)
+		more := min(limit, math.MaxInt-1) + 1
+		sqlOffset, sqlLimit := start, more
+		if len(liveRanks) > 0 {
+			sqlOffset, sqlLimit = 0, more+min(start+len(outside), math.MaxInt-more)
+		}
+		setPageRank(true, len(outside)+1)
+		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
+		if err != nil {
+			return page, err
+		}
+		stored, err := c.readScoredSearchRanks(ctx, scoredSQL, bind, order, sqlLimit, sqlOffset)
+		if err != nil {
+			return page, err
+		}
+		ranked := mergeSearchRanks(stored, liveRanks, outside, order, offset, more)
+		for _, row := range ranked {
+			page.Named = page.Named || sameNameGroup(row.nameRank)
+		}
+		if !page.Named {
+			// The best of each list that holds names which answer the query is
+			// enough to know whether there is one.
+			named := slices.DeleteFunc(slices.Clone(storedArms), func(arm storedPostingArm) bool {
+				return arm.tier > postingNameStart && !sameNameGroup(arm.nameRank)
+			})
+			pluginName = countedPluginName
+			source := storedLexemeRankSource{}
+			if len(named) > 0 {
+				source = c.renderStoredPostingRanks(ctx, named, postingPolicy, postingPolicyArgs, 1, false)
+				source.sql = "SELECT key,name_rank,1.0 AS score FROM (" + source.sql + ") AS named_postings"
+			}
+			prefix, args = rankSQL(source)
+			probeArgs := append(slices.Clone(args), policyArgs...)
+			for _, source := range pluginRanks {
+				probeArgs = append(probeArgs, source.Args...)
+			}
+			probe := admitted("CAST(0 AS DOUBLE PRECISION)", "0.0", "0", "''", "''", "0", true, false) +
+				"SELECT CASE WHEN EXISTS(SELECT 1" + match +
+				" WHERE r.name_rank>0 OR r.native_score>=0.83 OR r.eligible_credit_score>=0.83) THEN 1 ELSE 0 END"
+			var found int
+			if err := store.ScanReadWithoutJIT(ctx, db, store.PlanOnce(db, probe), probeArgs, &found); err != nil {
+				return page, err
+			}
+			page.Named = found != 0
+		}
+		if leading != nil {
+			perftrace.CatalogueBranchPhase(ctx, "leading_results")
+			items, err := leading(ctx, page.Named, start+len(ranked))
+			if err != nil {
+				return page, err
+			}
+			if len(items) > 0 {
+				// Results that lead the list change where every other one stands.
+				order.NoTotal = false
+				return c.readSearchRootPage(ctx, query, keys, live, filters, pluginRanks, order, offset, limit,
+					func(context.Context, bool, int) ([]core.Title, error) { return items, nil })
+			}
+			perftrace.CatalogueBranchPhase(ctx, "title_details")
+		}
+		if len(ranked) == 0 {
+			page.NoTotal = start > 0
+			return page, nil
+		}
+		page.Total = start + len(ranked)
+		page.NoTotal = len(ranked) > limit
+		ranked = ranked[:min(limit, len(ranked))]
+		exact := 0
+		for _, row := range ranked {
+			if row.nameRank == core.ExactTitleName {
+				exact++
+			}
+		}
+		if exact > 0 {
+			page.ExactTitlePrefix = start + exact
+		}
+		return c.hydrateSearchRanks(ctx, query, page, ranked)
 	}
 
 	var matchedLive []byte
@@ -555,44 +648,53 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if err != nil {
 		return page, err
 	}
-	pageSQL := scoredSQL + `SELECT * FROM stored_scored
-		ORDER BY ` + rankedSearchOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
-	rows, err := store.QueryReadWithoutJIT(ctx, db, store.PlanOnce(db, pageSQL), append(bind, sqlLimit, sqlOffset)...)
+	stored, err := c.readScoredSearchRanks(ctx, scoredSQL, bind, order, sqlLimit, sqlOffset)
 	if err != nil {
 		return page, err
 	}
+	ranked := mergeSearchRanks(stored, liveRanks, outside, order, offset, limit)
+	return c.hydrateSearchRanks(ctx, query, page, ranked)
+}
+
+func (c *Catalog) readScoredSearchRanks(ctx context.Context, scoredSQL string, bind []any, order core.SearchPageOrder, limit, offset int) ([]rootSearchRank, error) {
+	db := c.metadataReader(ctx)
+	pageSQL := scoredSQL + `SELECT * FROM stored_scored
+		ORDER BY ` + rankedSearchOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
+	rows, err := store.QueryReadWithoutJIT(ctx, db, store.PlanOnce(db, pageSQL), append(bind, limit, offset)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	var stored []rootSearchRank
 	for rows.Next() {
 		var row rootSearchRank
 		if err := rows.Scan(&row.key, &row.nameRank, &row.popularity, &row.sortNumber, &row.sortSecondary, &row.sortTitle, &row.sortTitleSecondary, &row.collectionLibrary, &row.score); err != nil {
-			rows.Close()
-			return page, err
+			return nil, err
 		}
 		stored = append(stored, row)
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return page, err
-	}
+	return stored, rows.Err()
+}
 
+// mergeSearchRanks places live results among the stored ones and cuts the page.
+// With live results stored starts at the first rank, without at offset.
+func mergeSearchRanks(stored, live []rootSearchRank, outside map[core.RatingKey]bool, order core.SearchPageOrder, offset, limit int) []rootSearchRank {
 	ranked := slices.DeleteFunc(stored, func(row rootSearchRank) bool { return outside[row.key] })
-	if len(liveRanks) > 0 {
-		ranked = append(ranked, liveRanks...)
-		slices.SortStableFunc(ranked, func(a, b rootSearchRank) int { return compareSearchOrder(order, a, b) })
-		seen := make(map[core.RatingKey]bool, len(ranked))
-		ranked = slices.DeleteFunc(ranked, func(row rootSearchRank) bool {
-			if seen[row.key] {
-				return true
-			}
-			seen[row.key] = true
-			return false
-		})
-		start := min(len(ranked), max(0, offset))
-		ranked = ranked[start:min(len(ranked), start+min(limit, math.MaxInt-start))]
+	if len(live) == 0 {
+		return ranked
 	}
-
-	return c.hydrateSearchRanks(ctx, query, page, ranked)
+	ranked = append(ranked, live...)
+	slices.SortStableFunc(ranked, func(a, b rootSearchRank) int { return compareSearchOrder(order, a, b) })
+	seen := make(map[core.RatingKey]bool, len(ranked))
+	ranked = slices.DeleteFunc(ranked, func(row rootSearchRank) bool {
+		if seen[row.key] {
+			return true
+		}
+		seen[row.key] = true
+		return false
+	})
+	start := min(len(ranked), max(0, offset))
+	return ranked[start:min(len(ranked), start+min(limit, math.MaxInt-start))]
 }
 
 func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageOrder, now time.Time, pivot int64,

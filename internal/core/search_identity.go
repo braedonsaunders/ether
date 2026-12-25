@@ -11,6 +11,7 @@ import (
 type CanonicalSearchPage struct {
 	Items            []Title
 	Total            int
+	NoTotal          bool // Total only says whether more follows (SearchPageOrder.NoTotal)
 	ExactTitlePrefix int
 	Named            bool
 }
@@ -33,7 +34,11 @@ type SearchPageOrder struct {
 	CollectionTitleOrder bool
 	EpisodeOrder         *IndexedSeasonFilter
 	MatchEpisodeParents  bool
-	StartAt, AdjacentTo  RatingKey
+	// NoTotal reads the page and whether more follows, and counts nothing:
+	// CanonicalSearchPage.Total then ends one past the page if more follows.
+	// Only relevance order can do without the count.
+	NoTotal             bool
+	StartAt, AdjacentTo RatingKey
 }
 
 // Indexed reports whether both stored search ranks and live search results

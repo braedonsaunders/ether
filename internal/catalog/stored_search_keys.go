@@ -1007,9 +1007,17 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 			rangeWhere = " AND EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=p.key AND " + rangePred + " LIMIT 1 OFFSET 0)"
 			rangeArgs = rangeBind
 		}
+		// A zero LIMIT keeps the walk closed when the complete branch has
+		// answered: SQLite reads a subquery before the outer WHERE decides that
+		// nobody needs it, and one that finds little walks the whole list.
 		tierLimit := "?"
-		if pickerRange != "" {
+		var tierLimitArgs []any
+		switch {
+		case pickerRange != "":
 			tierLimit = "CASE WHEN (SELECT long FROM picker_cutoff) THEN ? ELSE 0 END"
+		case !picker:
+			tierLimit = "CASE WHEN " + probe + ">? THEN ? ELSE 0 END"
+			tierLimitArgs = append(slices.Clone(probeBind), read+1, read)
 		}
 		var tiers []string
 		for i, tier := range storedPostingTiers(driver) {
@@ -1019,6 +1027,7 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 			args = append(args, driver, tier)
 			args = append(args, rangeArgs...)
 			args = append(args, tailArgs...)
+			args = append(args, tierLimitArgs...)
 			args = append(args, prefix)
 		}
 		// For an exact gram there is one posting per key. Each tier's
@@ -1033,13 +1042,7 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 			chunks = append(chunks, "SELECT * FROM ("+pickerRange+pickerComplete+" UNION ALL SELECT * FROM ("+walk+") AS posting_walk) AS posting_arm")
 			continue
 		}
-		if picker {
-			chunks = append(chunks, "SELECT * FROM ("+walk+") AS posting_walk")
-			continue
-		}
-		args = append(args, probeBind...)
-		args = append(args, read+1, read)
-		chunks = append(chunks, "SELECT * FROM ("+walk+") AS posting_walk WHERE "+probe+">?")
+		chunks = append(chunks, "SELECT * FROM ("+walk+") AS posting_walk")
 	}
 	if len(chunks) == 0 {
 		return storedLexemeRankSource{}
@@ -1172,14 +1175,25 @@ func (c *Catalog) renderImpactPostingRanks(arms []storedPostingArm, visible stri
 		// score: titles that share the boundary band (or, in a coverage
 		// list, a better tier in a lower band) are ordered by score, not by
 		// key, while the read stays bounded by the window.
+		window, needed := "?", " WHERE "+probe+">?"
+		if store.DialectOf(c.db) == store.SQLite {
+			// See renderRankedPostingRanks: only a zero LIMIT keeps it closed.
+			window, needed = "CASE WHEN "+probe+">? THEN ? ELSE 0 END", ""
+		}
 		walk := "SELECT key,name_rank,score FROM (" + columns + ",t.popularity AS walk_popularity FROM catalog_search_postings p" + join +
-			" WHERE " + walkWhere + " AND " + tailSQL + order + " LIMIT ?) AS posting_order ORDER BY score DESC,walk_popularity DESC,key LIMIT ?"
+			" WHERE " + walkWhere + " AND " + tailSQL + order + " LIMIT " + window + ") AS posting_order ORDER BY score DESC,walk_popularity DESC,key LIMIT ?"
 		args = append(args, walkArgs...)
 		args = append(args, tailArgs...)
+		if needed == "" {
+			args = append(args, probeBind...)
+			args = append(args, read+1, read)
+		}
 		args = append(args, read, prefix)
-		args = append(args, probeBind...)
-		args = append(args, read+1, read)
-		chunks = append(chunks, "SELECT * FROM ("+walk+") AS posting_walk WHERE "+probe+">?")
+		if needed != "" {
+			args = append(args, probeBind...)
+			args = append(args, read+1, read)
+		}
+		chunks = append(chunks, "SELECT * FROM ("+walk+") AS posting_walk"+needed)
 	}
 	if len(chunks) == 0 {
 		return storedLexemeRankSource{}

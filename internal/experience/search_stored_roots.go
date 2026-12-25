@@ -61,7 +61,7 @@ func (s *Service) indexedResolvedTitles(ctx context.Context, v *core.User, query
 	}
 	ctx = core.WithPublishedAvailability(core.WithExplicitSearch(ctx))
 	page, _, err := s.searchStoredPage(ctx, v, query, types, scope, frontend.ItemQuery{
-		Types: types, SearchView: view, Limit: limit, CatalogueOnly: true,
+		Types: types, SearchView: view, Limit: limit, CatalogueOnly: true, NoTotal: true,
 		// The renderer checks cached Plex ratings too. Apply that check
 		// to stored hits before the page cut, including in global search.
 		Filter: core.Filter{SaferPlexRating: v.MaxContentRating != "" && core.PlexSaferRating(ctx)},
@@ -78,6 +78,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	order := core.SearchPageOrder{
 		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
 		StartAt: q.StartAt, AdjacentTo: q.AdjacentTo,
+		NoTotal: q.NoTotal && !q.CheapTotal && !q.CountOnly,
 	}
 	order.MatchEpisodeParents = s.d.Protocol == "vela" && q.CatalogueOnly && slices.Equal(q.Types, []core.MediaType{core.TypeShow}) &&
 		slices.Contains(types, core.TypeShow) && !catalog.IsExternalTitleSearch(query)
@@ -338,7 +339,8 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	}
 
 	result := canonicalSearchWindowPage(page, q, pending.Pending())
-	result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
+	result.TotalExact = !result.Pending && !page.NoTotal
+	result.Page.TotalExact = result.TotalExact
 	return result, page.Named, true, nil
 }
 
