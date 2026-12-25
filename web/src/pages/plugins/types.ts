@@ -188,6 +188,7 @@ export interface PluginLiveEventSummary {
   competitors: PluginLiveEventCompetitor[];
   ranking?: PluginLiveEventRankRow[];
   venue?: string;
+  broadcasts?: { name: string; kind?: string; region?: string }[];
   watchCount: number;
   watch?: PluginLiveWatchTarget[];
 }

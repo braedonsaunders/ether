@@ -60,6 +60,7 @@ type pluginLiveEventSummary struct {
 	Competitors []core.LiveEventCompetitor `json:"competitors"`
 	Ranking     []core.LiveEventRankRow    `json:"ranking,omitempty"`
 	Venue       string                     `json:"venue,omitempty"`
+	Broadcasts  []core.LiveEventBroadcast  `json:"broadcasts,omitempty"`
 	WatchCount  int                        `json:"watchCount"`
 	// Watch lists where the event can be watched. It never carries stream
 	// URLs or logos.
@@ -507,6 +508,7 @@ func (a *App) buildPluginLiveEventsOverview(ctx context.Context, rec plugins.Rec
 			Competitors: comps,
 			Ranking:     ev.Ranking,
 			Venue:       ev.Venue,
+			Broadcasts:  ev.Broadcasts,
 			WatchCount:  wc,
 			Watch:       pluginLiveWatchTargets(watch, sourceNames),
 		})
