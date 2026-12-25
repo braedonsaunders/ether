@@ -42,6 +42,19 @@ func LiveApp(ctx context.Context) string {
 	return app
 }
 
+type guideInTimeKey struct{}
+
+// WithGuideInTime marks a read of the guide that somebody looks at. It waits a
+// few seconds at most for own channels whose schedule is still being made, and
+// then answers with the channels it has. A read that must not take a missing
+// channel for an empty one leaves it out.
+func WithGuideInTime(ctx context.Context) context.Context {
+	return context.WithValue(ctx, guideInTimeKey{}, true)
+}
+
+// GuideInTime reports whether WithGuideInTime was set on ctx.
+func GuideInTime(ctx context.Context) bool { return ctx.Value(guideInTimeKey{}) != nil }
+
 type liveHandoverKey struct{}
 
 // WithLiveHandover marks a Live TV tune as a caller-coordinated handover

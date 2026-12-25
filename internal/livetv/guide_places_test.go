@@ -78,6 +78,23 @@ func TestSomebodyWaitingPassesGuidesMadeInTheBackground(t *testing.T) {
 			t.Fatalf("the guide somebody waits for: %d after %s", w.Code, time.Since(began))
 		}
 
+		// A guide in time shows what it has after a few seconds. Without that mark
+		// a missing channel is an error, never an empty one.
+		began = time.Now()
+		ps, err := s.GuideForChannels(core.WithGuideInTime(t.Context()), &core.User{IsOwner: true}, began, began.Add(2*time.Hour), []string{"stuck-0", "ordinary"})
+		if err != nil || len(ps) == 0 || time.Since(began) != guideAnswerWait {
+			t.Fatalf("a guide with a channel that is held up: %d programmes after %s, %v", len(ps), time.Since(began), err)
+		}
+		for _, p := range ps {
+			if p.ChannelID != "ordinary" {
+				t.Errorf("a programme of %s", p.ChannelID)
+			}
+		}
+		scanned := 0
+		if err := s.ScanGuide(core.WithGuideInTime(t.Context()), &core.User{IsOwner: true}, []Channel{stuck[0], ordinary}, began, began.Add(2*time.Hour), time.Time{}, false, func(p Programme) error { scanned++; return nil }); err != nil || scanned != len(ps) {
+			t.Errorf("the same page by page: %d programmes, %v", scanned, err)
+		}
+
 		// What many people wait for has a limit too, and one channel takes one place.
 		ctx, cancel := context.WithCancel(t.Context())
 		for _, c := range stuck {

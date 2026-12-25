@@ -2576,6 +2576,15 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 	if err != nil {
 		return nil, err
 	}
+	if core.GuideInTime(ctx) {
+		ready, err := s.showableGuides(ctx, u, cs)
+		if err != nil {
+			return nil, err
+		}
+		cs = slices.DeleteFunc(slices.Clone(cs), func(c Channel) bool {
+			return c.Kind == "virtual" && (!ready[c.ID] || s.checkVirtualWindow(c, from, until) != nil)
+		})
+	}
 	for _, c := range cs {
 		if err := s.checkVirtualWindow(c, from, until); err != nil {
 			return nil, err

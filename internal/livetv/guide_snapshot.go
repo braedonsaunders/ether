@@ -23,6 +23,9 @@ const (
 	virtualGuideRefreshEvery = 30 * time.Second
 	virtualGuideRefreshLimit = time.Minute
 	virtualGuideIdleWindow   = 15 * time.Minute
+	// guideAnswerWait is how long a guide that somebody looks at waits for own
+	// channels that have no schedule yet.
+	guideAnswerWait = 3 * time.Second
 )
 
 // errVirtualGuidePreparing marks cold virtual or personal guide snapshots as a
@@ -788,16 +791,27 @@ func (s *Service) prepareVirtualChannels(ctx context.Context, missing []Channel,
 
 	// Callers here need the schedule itself (guide reads, export, tune), so
 	// they wait for the build they depend on, bounded only by their own
-	// context. Listings and lineup checks never come here: they read the warm
+	// context, or by guideAnswerWait when the answer may leave channels out
+	// (core.WithGuideInTime). Listings and lineup checks never come here: they read the warm
 	// snapshots through withWarmVirtual and never wait.
+	inTime := core.GuideInTime(ctx)
+	var enough <-chan time.Time
+	if inTime {
+		timer := time.NewTimer(guideAnswerWait)
+		defer timer.Stop()
+		enough = timer.C
+	}
 	for _, f := range flights {
 		finishWait := perftrace.StartIntentionalWait(ctx)
 		select {
 		case <-f.done:
 			finishWait()
-			if f.err != nil {
+			if f.err != nil && !inTime {
 				return errVirtualGuidePreparing
 			}
+		case <-enough:
+			finishWait()
+			return errVirtualGuidePreparing
 		case <-ctx.Done():
 			finishWait()
 			return ctx.Err()
@@ -930,7 +944,7 @@ func (s *Service) withVirtualGuide(ctx context.Context, cs []Channel) (context.C
 			}
 		}
 		if !ready && len(missing) > 0 {
-			if err := s.prepareVirtualChannels(ctx, missing, epoch, now); err != nil {
+			if err := s.prepareVirtualChannels(ctx, missing, epoch, now); err != nil && (!core.GuideInTime(ctx) || ctx.Err() != nil) {
 				return ctx, err
 			}
 			ready = true
@@ -943,6 +957,29 @@ func (s *Service) withVirtualGuide(ctx context.Context, cs []Channel) (context.C
 	// Reuse the epoch query within this request, but always check each requested
 	// channel: one warm channel cannot grant readiness to a cold neighbour.
 	return context.WithValue(ctx, virtualGuideContextKey{}, epoch), nil
+}
+
+// showableGuides are the own channels whose schedule a guide in time can show:
+// the current one, or the one before it while a new one is being made. A viewer
+// with an age limit gets only the current one, because a rating may be what
+// changed.
+func (s *Service) showableGuides(ctx context.Context, u *core.User, cs []Channel) (map[string]bool, error) {
+	_, pol, err := s.withPolicy(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	epoch, _ := ctx.Value(virtualGuideContextKey{}).(int64)
+	limited, now := pol.ratingLimit(u) != nil, s.o.Now()
+	out := make(map[string]bool)
+	s.virtualGuide.mu.RLock()
+	defer s.virtualGuide.mu.RUnlock()
+	for _, c := range cs {
+		entry := s.virtualGuide.entries[c.ID]
+		if c.Kind == "virtual" && entry != nil && (!limited || entryCoversNow(entry, c, epoch, s.virtualGuide.revision, now)) {
+			out[c.ID] = true
+		}
+	}
+	return out, nil
 }
 
 // refreshVirtualGuideIfWarm updates snapshots when warm or actively demanded,
