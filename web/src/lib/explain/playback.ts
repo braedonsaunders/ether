@@ -558,7 +558,7 @@ export const entries: Record<string, Explain> = {
     tier: "more",
     get what() {
       return t(
-        "While something plays from a debrid service, Ether also downloads single pictures from the rest of the video, one every few seconds. Pictures far apart come first, so seeking soon shows something everywhere. With seek previews off, this does nothing. It works while the video plays through Ether, and not when several Ether servers work as a cluster.",
+        "While something plays from a debrid service, Ether also downloads single pictures from the rest of the video, one every few seconds. Pictures far apart come first, so in Vela seeking soon shows something everywhere. With seek previews off, this does nothing. It works while the video plays through Ether, and not when several Ether servers work as a cluster.",
       );
     },
     get impact() {

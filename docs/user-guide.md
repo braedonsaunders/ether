@@ -985,17 +985,18 @@ progresses. There are three ways:
   Choose a longer distance or **Off** under
   **Playback > Streams & transcoding**; your choice stays when you update.
 - **Thumbnails for the whole video** also makes them for parts that nobody has
-  watched yet: one for every minute, every 2 or every 5 minutes, those far
-  apart first. It is off unless you turn it on, because each one downloads a
-  small piece of the video. With one for every minute, a two-hour film takes
-  about 120 downloads, together a few hundred megabytes, and each counts as a
-  request to the service. It works for films from a debrid service while they
-  play through Ether, but not when several Ether servers work as a cluster.
-  Ether asks for one every five seconds at most, and only while every play from
-  that service runs well.
-  Where a place has no thumbnail yet, Vela shows the nearest earlier one, up to
-  ten minutes before it, until its own is made. Other apps show only
-  thumbnails from the same minute.
+  watched yet: one for every minute, every 2 or every 5 minutes, those far apart
+  first, so in Vela seeking soon shows something everywhere. It is off unless
+  you turn it on, because each one downloads a small piece of the video. With
+  one for every minute, a two-hour film takes about 120 downloads, together a
+  few hundred megabytes, and each counts as a request to the service. It works
+  for films from a debrid service while they play through Ether, but not when
+  several Ether servers work as a cluster. Ether asks for one every five seconds
+  at most, and only while every play from that service runs well. Where a place
+  has no thumbnail yet, Vela shows the nearest earlier one, up to ten minutes
+  before it, until its own is made. Other apps show only thumbnails from the
+  same minute, so with one every 2 or 5 minutes they show none for the minutes
+  between.
 
 Thumbnails are kept in the data folder, so the next play finds them.
 
