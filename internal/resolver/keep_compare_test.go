@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -692,5 +693,74 @@ func TestKeepRevision(t *testing.T) {
 	}
 	if got, err := s.CompareForKeep(nil, "guide", v3, v2); err != nil || got.Better {
 		t.Errorf("v2 over v3: %+v, %v", got, err)
+	}
+}
+
+// One rule says what is of one quality, wherever that is asked: for every profile the steps
+// of a search and KeepSameQuality agree, a fallback is below all that is none, and the
+// resolution counts where the order says nothing.
+func TestStepsAreQualities(t *testing.T) {
+	names := []string{"2160p.WEB-DL.HDR.H.265", "2160p.WEB-DL.H.265", "1080p.BluRay.x264", "1080p.WEB-DL.H.264", "1080p.WEBRip.x264", "720p.WEB-DL.H.264", "WEB-DL.H.264", "WEB-DL.H.265", "BluRay.x264"}
+	hdr := []core.ReleaseRule{{ID: "r", Name: "HDR", Action: "require", Conditions: []core.ReleaseCondition{{Field: "hdr", Operator: "equals", Value: "hdr10"}}, Fallback: []core.ReleaseCondition{{Field: "protocol", Operator: "equals", Value: "torrent"}}}}
+	q := func(name string) string {
+		r := parsedRow(core.Release{Name: "The.Signal.1999." + name + "-GRP"})
+		return core.ReleaseQualityName(r.Info, r.Info.Height)
+	}
+	order := []core.QualityItem{{Qualities: []string{q("2160p.WEB-DL.H.265")}}, {Qualities: []string{q("1080p.BluRay.x264")}}, {Name: "WEB", Qualities: []string{q("1080p.WEB-DL.H.264"), q("1080p.WEBRip.x264")}}}
+	for _, tc := range []struct {
+		name   string
+		change func(*core.QualityProfile)
+		want   string // the places of names, best first
+	}{
+		{"an order", func(p *core.QualityProfile) { p.QualityOrder = order }, "01|2|34|5|8|67"},
+		{"no order", func(p *core.QualityProfile) { p.QualityOrder = nil }, "01|234|5|8|67"},
+		{"an order that lists little", func(p *core.QualityProfile) { p.QualityOrder = order[1:2] }, "2|01|34|5|8|67"},
+		{"an order and a fallback", func(p *core.QualityProfile) { p.QualityOrder, p.ReleaseRules = order, hdr }, "0|1|2|34|5|8|67"},
+		{"no order and a fallback", func(p *core.QualityProfile) { p.QualityOrder, p.ReleaseRules = nil, hdr }, "0|1|234|5|8|67"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.Quality.Rules = nil
+			p := core.QualityProfile{Name: "p"}
+			tc.change(&p)
+			cfg.Quality.Profiles = []core.QualityProfile{p}
+			var rows []core.Release
+			for i, name := range names {
+				r := parsedRow(core.Release{ID: fmt.Sprint(i), Name: "The.Signal.1999." + name + "-GRP", IndexerID: "tor", InfoHash: fmt.Sprintf("%040x", i+1), Protocol: core.ProtocolTorrent, Size: 8e9})
+				rows = append(rows, r)
+			}
+			s := New(&fakeIndexer{releases: rows}, nil, nil, cfg, Options{})
+			t.Cleanup(func() { _ = s.Close() })
+			r, err := s.ReviewForKeep(t.Context(), matrixTitle(), "p")
+			if err != nil || len(r.Eligible) != len(names) {
+				t.Fatal(len(r.Eligible), r.RuledOut, err)
+			}
+			steps, of := map[int][]string{}, map[string]int{}
+			for i, e := range r.Eligible {
+				steps[r.Steps[i]] = append(steps[r.Steps[i]], e.ID)
+				of[e.ID] = r.Steps[i]
+			}
+			var got []string
+			for _, step := range slices.SortedFunc(func(yield func(int) bool) {
+				for s := range steps {
+					if !yield(s) {
+						return
+					}
+				}
+			}, func(a, b int) int { return cmp.Compare(b, a) }) {
+				slices.Sort(steps[step])
+				got = append(got, strings.Join(steps[step], ""))
+			}
+			if out := strings.Join(got, "|"); out != tc.want {
+				t.Errorf("%s, want %s", out, tc.want)
+			}
+			for _, a := range rows {
+				for _, b := range rows {
+					if same := s.KeepSameQuality("p", a, b); same != (of[a.ID] == of[b.ID]) {
+						t.Errorf("%s and %s: %v", a.Name, b.Name, same)
+					}
+				}
+			}
+		})
 	}
 }

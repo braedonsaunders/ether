@@ -245,7 +245,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		}
 		out = append(out, r)
 		if review != nil {
-			review.Steps = append(review.Steps, ranked[i].keys.position)
+			review.Steps = append(review.Steps, stepInOrder(p, r, ranked[i].keys.height, ranked[i].policy.Fallback))
 		}
 	}
 	if len(out) == 0 && (strict || coverage.Unjudged()) {
@@ -315,27 +315,23 @@ func (s *Service) PlayStarts() bool {
 	return s.plays.now.Load() > 0 || s.now().Sub(time.Unix(0, s.plays.last.Load())) < playOpens
 }
 
-// KeepSameQuality reports whether the stored profile holds a and b for the
-// same quality, by the step a kept copy is compared by (keepStep). Two that its
-// order does not list are at none, and are the same by their resolution. Two whose
-// names do not say it are the same if they say as much: the one does not wait for the
-// other (match.next). A kept copy is compared with neither.
+// KeepSameQuality reports whether the stored profile holds a and b for the same quality
+// (stepInOrder). Two whose names do not say theirs are the same if they say as much: the
+// one does not wait for the other (match.next). A kept copy is compared with neither.
 func (s *Service) KeepSameQuality(profile string, a, b core.Release) bool {
 	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
 	if !ok {
 		return false
 	}
-	x, _, _ := keepStep(p, a, false)
-	y, _, _ := keepStep(p, b, false)
-	if !x.known && !y.known { // no better is known of either
-		return a.Info.Source == b.Info.Source && a.Info.ResolutionTier() == b.Info.ResolutionTier()
+	_, x, _ := keepStep(p, a, false)
+	_, y, _ := keepStep(p, b, false)
+	fallsBack := func(core.Release) int { return 0 }
+	if slices.ContainsFunc(p.ReleaseRules, func(r core.ReleaseRule) bool { return len(r.Fallback) > 0 }) {
+		if policy, err := releasepolicy.Compile(p.ReleaseRules); err == nil {
+			fallsBack = func(r core.Release) int { return policy.Evaluate(r, releasepolicy.Context{}).Fallback }
+		}
 	}
-	if x == y && x.known && x.at == 0 {
-		p.QualityOrder = nil
-		x, _, _ = keepStep(p, a, false)
-		y, _, _ = keepStep(p, b, false)
-	}
-	return x.known && x == y
+	return stepInOrder(p, a, x, fallsBack(a)) == stepInOrder(p, b, y, fallsBack(b))
 }
 
 // KeepWithinLimits reports whether a release an add recorded still meets the

@@ -182,7 +182,12 @@ type qualityStep struct {
 // resolution, and height is what that is graded to.
 func keepStep(p core.QualityProfile, rel core.Release, low bool) (step qualityStep, height int, upscaled bool) {
 	upscaled = upscaleEvidence{}.isUpscale(rel, false) // by its own name alone
-	height = gradedHeight(rel.Info.Height, low || upscaled)
+	step, height = stepAt(p, rel, gradedHeight(rel.Info.Height, low || upscaled))
+	return step, height, upscaled
+}
+
+// stepAt is keepStep for a height that is graded already.
+func stepAt(p core.QualityProfile, rel core.Release, height int) (step qualityStep, _ int) {
 	if height == 0 && rel.Info.Source == core.SourceDVD {
 		height = 480
 	}
@@ -190,9 +195,30 @@ func keepStep(p core.QualityProfile, rel core.Release, low bool) (step qualitySt
 		step.at = core.QualityPosition(order, rel.Info, height)
 		// A name that says no source can be of a quality that is listed.
 		step.known = core.ReleaseQualityName(rel.Info, height) != "" && (step.at > 0 || rel.Info.Source != core.SourceUnknown)
-		return step, height, upscaled
+		return step, height
 	}
-	return qualityStep{core.ResolutionTier(0, height), height > 0}, height, upscaled
+	return qualityStep{core.ResolutionTier(0, height), height > 0}, height
+}
+
+// stepInOrder is the place of rel among the qualities of the profile, higher for a better
+// one and equal for those of one quality: its place in the order; below all of that the
+// resolution alone, of one that is not listed or where there is no order; then what one
+// says whose name does not say its quality. What the profile takes only as a fallback, by
+// so many of its rules, is below all that it takes otherwise.
+func stepInOrder(p core.QualityProfile, rel core.Release, height, fallback int) int {
+	const unlisted, unsaid, fallen = 10_000, 20_000, 1_000_000
+	step, height := stepAt(p, rel, height)
+	switch {
+	case step.known && len(p.QualityOrder) > 0 && step.at > 0:
+		return step.at - fallback*fallen
+	case step.known:
+		return core.ResolutionTier(0, height) - unlisted - fallback*fallen
+	}
+	source := 0
+	if i := slices.Index(core.FormatSources, rel.Info.Source); i >= 0 {
+		source = len(core.FormatSources) - i
+	}
+	return core.ResolutionTier(0, height) + source - unsaid - fallback*fallen
 }
 
 // keepRevision counts how often a release was repaired: 1 as it first came, 2
