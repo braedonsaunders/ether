@@ -250,6 +250,13 @@ func (l localPersonalAdapter) Item(ctx context.Context, viewer *core.User, key c
 	if l.app == nil || viewer == nil || !l.app.isPersonalLocalKey(key) {
 		return experience.LocalPersonalItem{}, core.ErrNotFound
 	}
+	if key.IsEventKey() {
+		title, err := l.app.eventTitle(ctx, viewer, key)
+		if err != nil {
+			return experience.LocalPersonalItem{}, err
+		}
+		return experience.LocalPersonalItem{Title: *title}, nil
+	}
 	svc := l.app.localMediaService()
 	if svc == nil {
 		return experience.LocalPersonalItem{}, core.ErrNotFound

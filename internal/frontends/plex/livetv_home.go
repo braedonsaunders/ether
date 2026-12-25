@@ -14,8 +14,12 @@ import (
 func (s *Server) liveHomeRows(r *http.Request, limit int) ([]model.Hub, error) {
 	var out []model.Hub
 	pr := FromContext(r.Context())
+	// Events come from plugins, so this row does not need Live TV.
+	if row := s.upcomingEventsHub(r, limit); row != nil {
+		out = append(out, *row)
+	}
 	if !s.liveTVEnabled() {
-		return nil, nil
+		return out, nil
 	}
 	if source, ok := s.svc().liveTV.(frontend.LiveHomeShelves); ok {
 		var kinds []string
@@ -87,7 +91,7 @@ func (s *Server) liveHomeShelf(r *http.Request, id string, row frontend.LiveHome
 func (s *Server) handleLiveHomeRow(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "row")
 	source, ok := s.svc().liveTV.(frontend.LiveHomeShelves)
-	if !ok || !frontend.IsLiveHomeSource(id) || !s.liveHomeRowEnabled(r, id) {
+	if !ok || id == frontend.UpcomingEvents || !frontend.IsLiveHomeSource(id) || !s.liveHomeRowEnabled(r, id) {
 		http.NotFound(w, r)
 		return
 	}

@@ -1505,7 +1505,7 @@ func (s *Service) StoredItem(ctx context.Context, req frontend.ItemRequest) (fro
 	}
 	req.Key = key
 	if s.IsLocalPersonalKey(req.Key) {
-		return s.localPersonalStoredDetail(ctx, v, req.Key)
+		return s.localPersonalStoredDetail(WithItemLanguage(ctx, req.Device.Language), v, req.Key)
 	}
 	if req.Key.IsPluginKey() {
 		itemCtx := ctx
@@ -1584,6 +1584,7 @@ func (s *Service) Item(ctx context.Context, req frontend.ItemRequest) (frontend.
 	}
 	req.Key = key
 	if s.IsLocalPersonalKey(req.Key) {
+		ctx = WithItemLanguage(ctx, req.Device.Language)
 		if req.IntroOnly || req.MarkersOnly {
 			return s.localPersonalStoredDetail(ctx, v, req.Key)
 		}

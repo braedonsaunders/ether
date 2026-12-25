@@ -32,6 +32,7 @@ type homeShows struct {
 	named       map[frontend.RatingKey][]string // the rows whose name may tell it
 	live        []homeAiring
 	liveRows    []string             // the rows they are on
+	events      []string             // the cards of upcoming events
 	stored      []frontend.RatingKey // the cards that can be deleted
 	playable    []frontend.RatingKey // the cards that could be played when it was built
 	upNext      bool                 // the row of the next episodes is there
@@ -89,6 +90,9 @@ func (h *homeShows) size() int64 {
 	for _, airing := range h.live {
 		n += entry + len(airing.channel) + len(airing.card)
 	}
+	for _, card := range h.events {
+		n += slice + len(card)
+	}
 	return int64(n)
 }
 
@@ -138,6 +142,12 @@ func (s *Server) liveHomeRow(row model.Hub) bool {
 // …"). The identifier of such a row has their keys.
 func (h *homeShows) addRow(s *Server, row model.Hub, source frontend.Hub) {
 	id := row.HubIdentifier
+	if rowHubID(id) == frontend.UpcomingEvents {
+		for _, item := range row.Metadata {
+			h.events = append(h.events, item.RatingKey)
+		}
+		return
+	}
 	if s.liveHomeRow(row) {
 		h.liveRows = append(h.liveRows, id)
 		for _, item := range row.Metadata {
@@ -525,6 +535,11 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 			cards[airing.card] = true
 		case limited:
 			return unread(nil)
+		}
+	}
+	for _, card := range e.shows.events {
+		if !s.eventStillUpcoming(ctx, pr.User, card) {
+			cards[card] = true
 		}
 	}
 	cut.cards = slices.Collect(maps.Keys(cards))
