@@ -14,12 +14,15 @@ import {
   Plus,
   Shield,
   ShieldCheck,
+  Tv,
   Users,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { ChipGroup } from "../../components/fields";
 import { useViewers, viewerName } from "../../components/pickers";
+import { apiFetch } from "../../lib/api";
 import {
   durablePermissionLine,
   listItemsLine,
@@ -134,6 +137,85 @@ export function FolderGrantsPicker({
           <Plus size={14} /> {t("Add folder")}
         </Button>
       </div>
+    </div>
+  );
+}
+
+interface GrantableLiveTVSource {
+  id: string;
+  name: string;
+  kind?: string;
+  disabled?: boolean;
+  channelCount?: number;
+}
+
+export function LiveTVSourceGrantsPicker({
+  value,
+  onChange,
+}: {
+  value: string[];
+  onChange: (next: string[]) => void;
+}) {
+  const [sources, setSources] = useState<GrantableLiveTVSource[] | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<GrantableLiveTVSource[]>("/livetv/sources")
+      .then((list) => {
+        if (!active) return;
+        const rows = Array.isArray(list) ? list : [];
+        setSources(
+          rows.filter((s) => !s.disabled && (s.kind === "xtream" || s.kind === "m3u")),
+        );
+        setFailed(false);
+      })
+      .catch(() => {
+        if (!active) return;
+        setSources([]);
+        setFailed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const options = (sources ?? []).map((s) => ({
+    value: s.id,
+    label: s.name || s.id,
+  }));
+
+  return (
+    <div className="space-y-2 rounded-lg border border-border bg-bg-subtle p-3.5">
+      <div className="flex items-center gap-2 text-xs font-medium text-fg">
+        <Tv size={14} className="text-fg-muted" aria-hidden />
+        <span>{t("IPTV sources this plugin can read")}</span>
+      </div>
+      <p className="text-xs text-fg-muted">
+        {t(
+          "Choose which IPTV sources this plugin may read. Credentials and raw stream URLs are never shared.",
+        )}
+      </p>
+      {failed ? (
+        <p className="text-xs text-fg-muted">{t("Could not load IPTV sources.")}</p>
+      ) : sources === null ? (
+        <p className="text-xs text-fg-muted">{t("Loading IPTV sources…")}</p>
+      ) : options.length > 0 ? (
+        <ChipGroup
+          ariaLabel={t("Granted IPTV sources")}
+          options={options}
+          value={value}
+          onChange={onChange}
+          size="sm"
+        />
+      ) : (
+        <p className="text-xs text-fg-muted">
+          {t("No IPTV sources configured yet.")}{" "}
+          <Link to="/sources/iptv" className="underline hover:text-fg">
+            {t("Add one in Sources → IPTV")}
+          </Link>
+        </p>
+      )}
     </div>
   );
 }
@@ -385,11 +467,14 @@ export function PermissionSheet({
   verified,
   needsViewers,
   needsFolders,
+  needsLiveTVSources,
   needsOperatorHosts,
   viewers,
   onChangeViewers,
   folders,
   onChangeFolders,
+  liveTVSources,
+  onChangeLiveTVSources,
   operatorHosts,
   pendingOperatorHosts,
   onChangeOperatorHosts,
@@ -404,11 +489,14 @@ export function PermissionSheet({
   ownDraft?: boolean;
   needsViewers?: boolean;
   needsFolders?: boolean;
+  needsLiveTVSources?: boolean;
   needsOperatorHosts?: boolean;
   viewers: number[];
   onChangeViewers: (next: number[]) => void;
   folders: string[];
   onChangeFolders: (next: string[]) => void;
+  liveTVSources?: string[];
+  onChangeLiveTVSources?: (next: string[]) => void;
   operatorHosts?: string[];
   pendingOperatorHosts?: string[];
   onChangeOperatorHosts?: (next: string[]) => void;
@@ -493,6 +581,10 @@ export function PermissionSheet({
       {needsViewers ? <ViewerGrantsPicker value={viewers} onChange={onChangeViewers} /> : null}
 
       {needsFolders ? <FolderGrantsPicker value={folders} onChange={onChangeFolders} /> : null}
+
+      {needsLiveTVSources && onChangeLiveTVSources ? (
+        <LiveTVSourceGrantsPicker value={liveTVSources ?? []} onChange={onChangeLiveTVSources} />
+      ) : null}
 
       {needsOperatorHosts && onChangeOperatorHosts ? (
         <OperatorHostGrantsPicker

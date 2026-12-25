@@ -562,3 +562,85 @@ globalThis.handle = function(req) {
 		}
 	}
 }
+
+func TestLiveTVAdapterStreamRefGrantEnforcement(t *testing.T) {
+	ctx := context.Background()
+	h := newLiveTVTestHarness(t)
+	man := map[string]any{
+		"id":      "community.livetv.reader",
+		"version": "1.0.0",
+		"name":    "Live Events Reader",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "livetv_source",
+			"summary":      "Uses granted IPTV sources",
+			"capabilities": []string{"livetv_channels"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions":  map[string]any{"livetv": "read"},
+			"contributes":  map[string]any{"channels": map[string]any{"refresh": "30m", "test": true}},
+		},
+	}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := h.mgr.PreviewInstall(ctx, plugins.Source{
+		Kind:     "studio",
+		Manifest: raw,
+		Files:    map[string][]byte{"plugin.js": []byte("// reader plugin")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := h.mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mgr.SetGrants(ctx, rec.ID, plugins.Grants{LiveTVSources: []string{"iptv-a"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.rt.routes["/ether/channels.json"] = func(plugins.Request) (plugins.Response, error) {
+		return plugins.Response{
+			Status: 200,
+			Body: json.RawMessage(`{
+				"channels": [
+					{
+						"id": "evt1",
+						"name": "Match 1",
+						"streams": [
+							{"name": "Granted", "streamRef": "livetv-ref://iptv-a/xt:101", "priority": 0},
+							{"name": "Ungranted", "streamRef": "livetv-ref://iptv-b/xt:202", "priority": 1}
+						]
+					},
+					{
+						"id": "evt2",
+						"name": "Only Ungranted",
+						"streams": [
+							{"name": "Ungranted", "streamRef": "livetv-ref://iptv-b/xt:303", "priority": 0}
+						]
+					}
+				]
+			}`),
+		}, nil
+	}
+
+	kindID := "plugin:" + rec.ID + "/channels"
+	if _, err := h.tv.ImportSource(ctx, livetv.Source{Name: "Events", Kind: kindID, PlaylistURL: kindID}); err != nil {
+		t.Fatalf("ImportSource: %v", err)
+	}
+	channels, err := h.tv.Channels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(channels) != 1 || channels[0].Name != "Match 1" {
+		t.Fatalf("expected only Match 1 (evt2 dropped), got %+v", channels)
+	}
+	if len(channels[0].StreamSources) != 1 {
+		t.Fatalf("expected only 1 granted streamSource, got %+v", channels[0].StreamSources)
+	}
+	ss := channels[0].StreamSources[0]
+	if ss.URL != "livetv-ref://iptv-a/xt:101" || ss.AuthSourceID != "iptv-a" {
+		t.Fatalf("unexpected stream source: %+v", ss)
+	}
+}

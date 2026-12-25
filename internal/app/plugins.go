@@ -360,6 +360,70 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 				return out, err
 			},
+			LiveTVSources: func(ctx context.Context, sourceIDs []string) ([]plugins.GrantedLiveTVSource, error) {
+				if a.livetv == nil {
+					return nil, plugins.ErrUnavailable
+				}
+				sources, err := a.livetv.PluginSources(ctx, sourceIDs)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]plugins.GrantedLiveTVSource, 0, len(sources))
+				for _, src := range sources {
+					groups := make([]plugins.GrantedLiveTVGroup, 0, len(src.Groups))
+					for _, g := range src.Groups {
+						groups = append(groups, plugins.GrantedLiveTVGroup{
+							Name:     g.Name,
+							Channels: g.Channels,
+							Adult:    g.Adult,
+							Excluded: g.Excluded,
+						})
+					}
+					out = append(out, plugins.GrantedLiveTVSource{
+						ID:           src.ID,
+						Name:         src.Name,
+						Kind:         src.Kind,
+						Priority:     src.Priority,
+						ChannelCount: src.ChannelCount,
+						Groups:       groups,
+						UpdatedAt:    src.UpdatedAt,
+					})
+				}
+				return out, nil
+			},
+			LiveTVChannels: func(ctx context.Context, sourceID string, opts plugins.LiveTVChannelsOptions) ([]plugins.GrantedLiveTVChannel, error) {
+				if a.livetv == nil {
+					return nil, plugins.ErrUnavailable
+				}
+				channels, err := a.livetv.PluginSourceChannels(ctx, sourceID, livetv.PluginChannelsOptions{
+					Groups:          opts.Groups,
+					IncludeExcluded: opts.IncludeExcluded,
+					IncludeDisabled: opts.IncludeDisabled,
+					IncludeAdult:    opts.IncludeAdult,
+					MaxAgeSec:       opts.MaxAgeSec,
+				})
+				if err != nil {
+					return nil, err
+				}
+				out := make([]plugins.GrantedLiveTVChannel, 0, len(channels))
+				for _, ch := range channels {
+					out = append(out, plugins.GrantedLiveTVChannel{
+						ID:        ch.ID,
+						SourceID:  ch.SourceID,
+						Name:      ch.Name,
+						Group:     ch.Group,
+						Number:    ch.Number,
+						Logo:      ch.Logo,
+						GuideID:   ch.GuideID,
+						TvgName:   ch.TvgName,
+						Adult:     ch.Adult,
+						Excluded:  ch.Excluded,
+						Enabled:   ch.Enabled,
+						StreamRef: ch.StreamRef,
+					})
+				}
+				return out, nil
+			},
 		},
 	})
 	if err != nil {

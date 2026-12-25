@@ -362,6 +362,7 @@ type Detail struct {
 		Grants             Grants      `json:"grants"`
 		NeedsViewers       bool        `json:"needsViewers"`
 		NeedsFolders       bool        `json:"needsFolders"`
+		NeedsLiveTVSources bool        `json:"needsLiveTVSources,omitempty"`
 		NeedsOperatorHosts bool        `json:"needsOperatorHosts,omitempty"`
 	} `json:"permissions"`
 	HealthDetail Health `json:"healthDetail"`
@@ -508,6 +509,7 @@ func (m *Manager) handleGet(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	d.Permissions.Grants = g
+	d.Permissions.NeedsLiveTVSources = DeclaresLiveTVRead(rec.Manifest)
 	d.Permissions.NeedsOperatorHosts = needsOperatorAddresses(rec.Manifest)
 	d.BlockedLocalHosts = m.BlockedLocalHosts(id)
 	if d.Permissions.NeedsOperatorHosts {

@@ -964,6 +964,18 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 	case "folders.stat":
 		v, err := b.h.FoldersStat(ctx, str(0), str(1))
 		return result(v, err)
+	case "livetv.sources":
+		v, err := b.h.LiveTVSources(ctx)
+		return result(v, err)
+	case "livetv.channels":
+		var opts LiveTVChannelsOptions
+		if len(args) > 1 && len(bytes.TrimSpace(args[1])) > 0 && string(bytes.TrimSpace(args[1])) != "null" {
+			if err := json.Unmarshal(args[1], &opts); err != nil {
+				return nil, &wasm.Fault{Code: "bad_arguments", Message: "invalid livetv channels options"}
+			}
+		}
+		v, err := b.h.LiveTVChannels(ctx, str(0), opts)
+		return result(v, err)
 	case "events.publish":
 		key := str(0)
 		payload := json.RawMessage(`{}`)

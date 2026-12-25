@@ -2472,6 +2472,13 @@
                 "read"
               ]
             },
+            "livetv": {
+              "description": "Read sanitized channel metadata and opaque stream references from owner-selected IPTV sources (/ether/sources/iptv). Credentials and raw stream URLs are never exposed.",
+              "enum": [
+                "none",
+                "read"
+              ]
+            },
             "media": {
               "description": "Probe container metadata ({durationSec, container, width, height, sizeBytes}) for a PlayableSource via media.probe from jobs, actions, background sync, and other non-viewer routes (\"probe\"). Reuses Ether's durable release_probes cache, is rate-limited per plugin, and is bounded at 10 s per probe. Every viewer or client request path is refused.",
               "enum": [

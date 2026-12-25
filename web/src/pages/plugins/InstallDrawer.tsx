@@ -37,6 +37,7 @@ export function InstallDrawer({
   const [preview, setPreview] = useState<InstallPreview | null>(null);
   const [viewers, setViewers] = useState<number[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
+  const [liveTVSources, setLiveTVSources] = useState<string[]>([]);
   const [operatorHosts, setOperatorHosts] = useState<string[]>([]);
   const [shadow, setShadow] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -49,6 +50,7 @@ export function InstallDrawer({
     setPreview(null);
     setViewers([]);
     setFolders([]);
+    setLiveTVSources([]);
     setOperatorHosts([]);
     setShadow(false);
     setBusy(false);
@@ -107,6 +109,7 @@ export function InstallDrawer({
             grants: {
               viewers,
               folders,
+              livetvSources: preview.needsLiveTVSources ? liveTVSources : undefined,
               operatorHosts: preview.needsOperatorHosts ? operatorHosts : undefined,
             },
             shadow,
@@ -129,6 +132,7 @@ export function InstallDrawer({
             grants: {
               viewers: preview.needsViewers ? viewers : undefined,
               folders: preview.needsFolders ? folders : undefined,
+              livetvSources: preview.needsLiveTVSources ? liveTVSources : undefined,
               operatorHosts: preview.needsOperatorHosts ? operatorHosts : undefined,
               lan: lan || undefined,
             },
@@ -362,11 +366,14 @@ export function InstallDrawer({
               verified={preview.verified}
               needsViewers={preview.needsViewers}
               needsFolders={preview.needsFolders}
+              needsLiveTVSources={preview.needsLiveTVSources}
               needsOperatorHosts={preview.needsOperatorHosts}
               viewers={viewers}
               onChangeViewers={setViewers}
               folders={folders}
               onChangeFolders={setFolders}
+              liveTVSources={liveTVSources}
+              onChangeLiveTVSources={setLiveTVSources}
               operatorHosts={operatorHosts}
               pendingOperatorHosts={preview.pendingOperatorHosts}
               onChangeOperatorHosts={setOperatorHosts}

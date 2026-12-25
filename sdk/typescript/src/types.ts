@@ -245,6 +245,8 @@ export interface Permissions {
   viewers?: ViewerPermissions;
   collections?: "none" | "write";
   folders?: "none" | "read";
+  /** Read sanitized channel metadata and opaque livetv-ref:// stream references from owner-selected IPTV sources. */
+  livetv?: "none" | "read";
   secrets?: string[];
   /** Lets a kind resolver ask Ether to find bytes: search to look, acquire to open; add "+check" ("search+check" or "acquire+check") to also allow background usenet_check calls in jobs/schedules within the per-plugin daily allowance. */
   sources?: "none" | "search" | "search+check" | "acquire" | "acquire+check";
@@ -2144,7 +2146,9 @@ export interface DebridCacheHintsResponse {
 }
 
 export interface ChannelInput {
-  url: string;
+  url?: string;
+  /** Opaque livetv-ref://<sourceId>/<entryId> from ether.livetv.channels(). */
+  streamRef?: string;
   name?: string;
   headers?: Record<string, string>;
   priority?: number;

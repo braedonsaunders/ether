@@ -211,7 +211,9 @@ func fetchXtream(ctx context.Context, s *Service, src *Source) (Fetched, error) 
 	cs := xtreamChannels(src.ID, x.base, src.Auth, xtreamOutput(src.Auth.Output, acct.Formats), cats, streams, old)
 	src.Account = acct
 	src.Playlist = ""
+	full := slices.Clone(cs)
 	cs = s.applyGroupRules(ctx, src, cs)
+	s.saveSourceCatalog(ctx, src.ID, true, full, src.Groups)
 	g, err := fetchSourceGuide(ctx, s, src, cs, true, nil)
 	if err != nil {
 		return Fetched{}, err

@@ -209,3 +209,50 @@ it("draws multiSelect chips from static, runtime, and search options and saves s
     }),
   );
 });
+
+it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and saves grants", async () => {
+  apiFetch.mockImplementation(async (url: string) => {
+    if (url === "/livetv/sources") {
+      return [
+        { id: "src-xt", name: "Infinity Xtream", kind: "xtream", disabled: false },
+        { id: "src-m3u", name: "Backup M3U", kind: "m3u", disabled: false },
+        { id: "src-off", name: "Disabled IPTV", kind: "xtream", disabled: true },
+        { id: "src-plug", name: "Plugin Feed", kind: "plugin:community.live-events/channels", disabled: false },
+        { id: "src-guide", name: "XMLTV Only", kind: "guideOnly", disabled: false },
+      ];
+    }
+    return {};
+  });
+  const onChanged = vi.fn();
+  render(
+    <PluginSetup
+      detail={{
+        ...detail,
+        id: "community.live-events",
+        permissions: {
+          ...detail.permissions,
+          declared: { livetv: "read" },
+          lines: ["Reads IPTV channels from sources you choose"],
+          needsLiveTVSources: true,
+          grants: { livetvSources: [] },
+        },
+      }}
+      onDetail={async () => {}}
+      onChanged={onChanged}
+      onError={() => {}}
+    />,
+  );
+
+  expect(await screen.findByText("Infinity Xtream")).toBeInTheDocument();
+  expect(screen.getByText("Backup M3U")).toBeInTheDocument();
+  expect(screen.queryByText("Disabled IPTV")).toBeNull();
+  expect(screen.queryByText("Plugin Feed")).toBeNull();
+  expect(screen.queryByText("XMLTV Only")).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Infinity Xtream" }));
+  await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+  expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
+    method: "PUT",
+    body: JSON.stringify({ livetvSources: ["src-xt"] }),
+  });
+});

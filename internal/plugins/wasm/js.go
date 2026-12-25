@@ -341,6 +341,8 @@ globalThis.ether = (() => {
                hash: (root, path, options) => call("folders.hash", [root, path, options ?? {}]),
                frame: (root, path, options) => call("folders.frame", [root, path, options]),
                stat: (root, path) => call("folders.stat", [root, path]) },
+    livetv: { sources: () => call("livetv.sources", []),
+              channels: (sourceId, options) => call("livetv.channels", [sourceId ?? "", options == null ? {} : options]) },
     events: { publish: (key, payload, correlation) => call("events.publish", correlation == null ? [key, payload == null ? {} : payload] : [key, payload == null ? {} : payload, correlation]) },
     ai: { complete: (req) => call("ai.complete", [req == null ? {} : req]) },
     media: { identifyListing: (arrFolder, files, selected) => call("media.identifyListing", [arrFolder, files, selected]), probe: (source) => call("media.probe", [source == null ? {} : source]) },

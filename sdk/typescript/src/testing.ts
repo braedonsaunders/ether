@@ -44,6 +44,9 @@ import {
   type AICompleteResponse,
   type MediaProbeResult,
   type FolderEntry,
+  type GrantedLiveTVChannel,
+  type GrantedLiveTVSource,
+  type LiveTVChannelsOptions,
   type HostFetchManyOptions,
   type HostFetchManyResult,
   type HostFetchRequest,
@@ -172,6 +175,8 @@ export interface MockHostState {
   limits: import("./types.ts").RuntimeLimits;
   folderRoots: string[];
   folders: Map<string, FolderEntry[]>;
+  livetvSources: GrantedLiveTVSource[];
+  livetvChannels: Map<string, GrantedLiveTVChannel[]>;
   publishedEvents: RecordedPublishedEvent[];
   notifications: string[];
   logs: RecordedLog[];
@@ -229,6 +234,8 @@ export function createMockHostClient(initial?: Partial<MockHostState>): MockHost
     },
     folderRoots: [...(initial?.folderRoots ?? [])],
     folders: initial?.folders ?? new Map<string, FolderEntry[]>(),
+    livetvSources: [...(initial?.livetvSources ?? [])],
+    livetvChannels: initial?.livetvChannels ?? new Map<string, GrantedLiveTVChannel[]>(),
     publishedEvents: initial?.publishedEvents ?? [],
     notifications: initial?.notifications ?? [],
     logs: initial?.logs ?? [],
@@ -445,6 +452,21 @@ export function createMockHostClient(initial?: Partial<MockHostState>): MockHost
         const list = state.folders.get(parent) ?? state.folders.get(root) ?? [];
         const found = list.find((f) => f.path === path || f.name === path);
         return found ?? { name: path, path, dir: false, size: 0 };
+      },
+    },
+    livetv: {
+      sources: () => state.livetvSources.map((s) => ({ ...s })),
+      channels: (sourceId: string, options: LiveTVChannelsOptions = {}) => {
+        const list = state.livetvChannels.get(sourceId) ?? [];
+        const groupSet = new Set((options.groups ?? []).map((g) => g.trim().toLowerCase()).filter(Boolean));
+        return list.filter((ch) => {
+          if (!ch.enabled && !options.includeDisabled) return false;
+          if (ch.excluded && !options.includeExcluded) return false;
+          const groupKey = (ch.group ?? "").trim().toLowerCase();
+          if (groupSet.size > 0 && !groupSet.has(groupKey)) return false;
+          if (ch.adult && !options.includeAdult && !(groupSet.size > 0 && groupSet.has(groupKey))) return false;
+          return true;
+        });
       },
     },
     notify: {

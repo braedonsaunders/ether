@@ -925,6 +925,14 @@ func (f *fakeHost) CollectionsUpsert(_ context.Context, pluginID string, collect
 	return nil
 }
 
+func (f *fakeHost) LiveTVSources(_ context.Context, _ string) ([]plugins.GrantedLiveTVSource, error) {
+	return []plugins.GrantedLiveTVSource{}, nil
+}
+
+func (f *fakeHost) LiveTVChannels(_ context.Context, _ string, _ string, _ plugins.LiveTVChannelsOptions) ([]plugins.GrantedLiveTVChannel, error) {
+	return []plugins.GrantedLiveTVChannel{}, nil
+}
+
 func (f *fakeHost) KindUpsert(_ context.Context, pluginID, kindKey string, items []core.KindItem) (int, error) {
 	if f.denyKinds {
 		return 0, ErrPermissionDenied

@@ -1,0 +1,269 @@
+package plugins
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func installLiveTVReaderPlugin(t *testing.T, env *testEnv, id string, withPerm bool) Record {
+	t.Helper()
+	perms := map[string]any{}
+	if withPerm {
+		perms["livetv"] = "read"
+	}
+	man := map[string]any{
+		"id":      id,
+		"version": "1.0.0",
+		"name":    "LiveTV Reader",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "livetv_source",
+			"summary":      "Reads granted IPTV sources",
+			"capabilities": []string{"livetv_channels"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "src/plugin.js"},
+			"permissions":  perms,
+			"contributes":  map[string]any{"channels": map[string]any{"refresh": "30m", "test": true}},
+		},
+	}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("m.Validate: %v", err)
+	}
+	rec := Record{
+		ID:          id,
+		Name:        "LiveTV Reader",
+		Version:     "1.0.0",
+		Enabled:     true,
+		SourceKind:  "test",
+		Manifest:    m,
+		ManifestRaw: raw,
+	}
+	if err := env.m.store.upsert(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t)
+	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string) ([]GrantedLiveTVSource, error) {
+		out := make([]GrantedLiveTVSource, 0, len(ids)+1)
+		for _, id := range ids {
+			out = append(out, GrantedLiveTVSource{ID: id, Name: "Source " + id, Kind: "xtream", ChannelCount: 2})
+		}
+		// Defense-in-depth: backend returning an extra ungranted source must be filtered out.
+		out = append(out, GrantedLiveTVSource{ID: "ungranted-extra", Name: "Secret", Kind: "xtream", ChannelCount: 99})
+		return out, nil
+	}
+	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, _ LiveTVChannelsOptions) ([]GrantedLiveTVChannel, error) {
+		return []GrantedLiveTVChannel{
+			{
+				ID:        "ch1",
+				SourceID:  sourceID,
+				Name:      "Sports HD",
+				Group:     "Sports",
+				Logo:      "https://user:pass@cdn.example.com/logo.png?token=secret&w=200",
+				Enabled:   true,
+				StreamRef: "livetv-ref://" + sourceID + "/xt:101",
+			},
+			{
+				// Raw HTTP URL instead of livetv-ref:// must be dropped.
+				ID:        "bad-url",
+				SourceID:  sourceID,
+				Name:      "Leak",
+				Enabled:   true,
+				StreamRef: "https://provider.example/live/alice/pw/999.ts",
+			},
+			{
+				// Mismatched sourceID must be dropped.
+				ID:        "bad-src",
+				SourceID:  "other",
+				Name:      "Other",
+				Enabled:   true,
+				StreamRef: "livetv-ref://other/xt:202",
+			},
+		}, nil
+	}
+
+	// Plugin without permissions.livetv is denied.
+	noPerm := installLiveTVReaderPlugin(t, env, "community.noperm", false)
+	if _, err := env.m.HostFor(noPerm.ID).LiveTVSources(ctx); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied without permission, got %v", err)
+	}
+	if env.m.AllowsLiveTVSource(ctx, noPerm.ID, "src-a") {
+		t.Fatal("AllowsLiveTVSource must be false without permissions.livetv")
+	}
+
+	// Plugin with permissions.livetv: "read" but no granted sources returns empty slice.
+	rec := installLiveTVReaderPlugin(t, env, "community.reader", true)
+	h := env.m.HostFor(rec.ID)
+	sources, err := h.LiveTVSources(ctx)
+	if err != nil {
+		t.Fatalf("LiveTVSources with no grants: %v", err)
+	}
+	if len(sources) != 0 {
+		t.Fatalf("expected 0 sources before grant, got %+v", sources)
+	}
+	if _, err := h.LiveTVChannels(ctx, "src-a", LiveTVChannelsOptions{}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied for ungranted source, got %v", err)
+	}
+
+	// Grant src-a (with whitespace and duplicate to test normalization).
+	if err := env.m.SetGrants(ctx, rec.ID, Grants{LiveTVSources: []string{" src-a ", "src-a", ""}}); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := env.m.GrantsOf(ctx, rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.LiveTVSources) != 1 || saved.LiveTVSources[0] != "src-a" {
+		t.Fatalf("expected normalized grant [src-a], got %+v", saved.LiveTVSources)
+	}
+	if !env.m.AllowsLiveTVSource(ctx, rec.ID, "src-a") {
+		t.Fatal("expected AllowsLiveTVSource(src-a) == true")
+	}
+	if env.m.AllowsLiveTVSource(ctx, rec.ID, "src-b") {
+		t.Fatal("expected AllowsLiveTVSource(src-b) == false")
+	}
+
+	// Client route paths are rejected.
+	clientCtx := WithCallContext(ctx, "/stream/tv/123.json", "")
+	if _, err := h.LiveTVSources(clientCtx); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("expected client route denial for LiveTVSources, got %v", err)
+	}
+	if _, err := h.LiveTVChannels(clientCtx, "src-a", LiveTVChannelsOptions{}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("expected client route denial for LiveTVChannels, got %v", err)
+	}
+
+	// Non-client call returns only granted source and sanitized channels.
+	sources, err = h.LiveTVSources(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 1 || sources[0].ID != "src-a" {
+		t.Fatalf("expected only [src-a], got %+v", sources)
+	}
+	channels, err := h.LiveTVChannels(ctx, "src-a", LiveTVChannelsOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(channels) != 1 {
+		t.Fatalf("expected 1 sanitized channel, got %+v", channels)
+	}
+	if channels[0].StreamRef != "livetv-ref://src-a/xt:101" {
+		t.Fatalf("unexpected streamRef: %q", channels[0].StreamRef)
+	}
+	if strings.Contains(channels[0].Logo, "user") || strings.Contains(channels[0].Logo, "pass") || strings.Contains(channels[0].Logo, "token") || strings.Contains(channels[0].Logo, "secret") {
+		t.Fatalf("logo leaked credentials: %q", channels[0].Logo)
+	}
+	if !strings.Contains(channels[0].Logo, "w=200") {
+		t.Fatalf("expected non-sensitive logo query param preserved, got %q", channels[0].Logo)
+	}
+
+	// Revoking "livetv" immediately denies both host calls and AllowsLiveTVSource.
+	if err := env.m.SetGrants(ctx, rec.ID, Grants{LiveTVSources: []string{"src-a"}, Revoked: []string{"livetv"}}); err != nil {
+		t.Fatal(err)
+	}
+	if env.m.AllowsLiveTVSource(ctx, rec.ID, "src-a") {
+		t.Fatal("expected AllowsLiveTVSource == false after revoke")
+	}
+	if _, err := h.LiveTVSources(ctx); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("expected ErrPermissionDenied after revoke, got %v", err)
+	}
+
+	// PermissionSheet and PermissionDiff include the plain-language line.
+	lines, _, _ := PermissionSheet(rec.Manifest)
+	foundLine := false
+	for _, l := range lines {
+		if l == "Reads IPTV channels from sources you choose" {
+			foundLine = true
+		}
+	}
+	if !foundLine {
+		t.Fatalf("PermissionSheet missing livetv line: %+v", lines)
+	}
+	diff := PermissionDiff(noPerm.Manifest, rec.Manifest)
+	foundDiff := false
+	for _, l := range diff {
+		if l == "Reads IPTV channels from sources you choose" {
+			foundDiff = true
+		}
+	}
+	if !foundDiff {
+		t.Fatalf("PermissionDiff missing livetv line: %+v", diff)
+	}
+}
+
+func TestSanitizeLiveTVLogoURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"file:///etc/passwd", ""},
+		{"javascript:alert(1)", ""},
+		{"https://alice:secret@cdn.example.com/a.png?password=123&auth=tok&size=sm", "https://cdn.example.com/a.png?size=sm"},
+		{"http://cdn.example.com/icon.png", "http://cdn.example.com/icon.png"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeLiveTVLogoURL(tc.in); got != tc.want {
+			t.Errorf("sanitizeLiveTVLogoURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestHostedHostLiveTVDispatch(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t)
+	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string) ([]GrantedLiveTVSource, error) {
+		return []GrantedLiveTVSource{{ID: ids[0], Name: "Granted Src", Kind: "xtream", ChannelCount: 1}}, nil
+	}
+	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, opts LiveTVChannelsOptions) ([]GrantedLiveTVChannel, error) {
+		if !opts.IncludeExcluded || len(opts.Groups) != 1 || opts.Groups[0] != "PPV" {
+			t.Fatalf("unexpected opts: %+v", opts)
+		}
+		return []GrantedLiveTVChannel{{
+			ID:        "c1",
+			SourceID:  sourceID,
+			Name:      "UFC",
+			Enabled:   true,
+			Excluded:  true,
+			StreamRef: "livetv-ref://" + sourceID + "/xt:777",
+		}}, nil
+	}
+	rec := installLiveTVReaderPlugin(t, env, "community.wasm-reader", true)
+	if err := env.m.SetGrants(ctx, rec.ID, Grants{LiveTVSources: []string{"src-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	bridge := hostBridge{h: env.m.HostFor(rec.ID)}
+	rawSrc, err := bridge.CallHost(ctx, "livetv.sources", json.RawMessage(`[]`))
+	if err != nil {
+		t.Fatalf("livetv.sources: %v", err)
+	}
+	var sources []GrantedLiveTVSource
+	if err := json.Unmarshal(rawSrc, &sources); err != nil || len(sources) != 1 || sources[0].ID != "src-1" {
+		t.Fatalf("unexpected livetv.sources result: %s (%v)", rawSrc, err)
+	}
+	rawCh, err := bridge.CallHost(ctx, "livetv.channels", json.RawMessage(`["src-1",{"groups":["PPV"],"includeExcluded":true}]`))
+	if err != nil {
+		t.Fatalf("livetv.channels: %v", err)
+	}
+	var channels []GrantedLiveTVChannel
+	if err := json.Unmarshal(rawCh, &channels); err != nil || len(channels) != 1 || channels[0].StreamRef != "livetv-ref://src-1/xt:777" {
+		t.Fatalf("unexpected livetv.channels result: %s (%v)", rawCh, err)
+	}
+	if _, err := bridge.CallHost(ctx, "livetv.channels", json.RawMessage(`["src-1","not-an-object"]`)); err == nil {
+		t.Fatal("expected fault on invalid livetv.channels options")
+	}
+}

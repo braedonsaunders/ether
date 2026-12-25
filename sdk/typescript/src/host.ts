@@ -487,6 +487,46 @@ export interface FolderPage { entries: FolderEntry[]; nextCursor: string; trunca
 export interface FolderFrameOptions { atSec: number; width: number; libraryKey?: string }
 export interface FolderFrame { ref: string; libraryKey: string }
 
+export interface GrantedLiveTVGroup {
+  name: string;
+  channels: number;
+  adult?: boolean;
+  excluded?: boolean;
+}
+
+export interface GrantedLiveTVSource {
+  id: string;
+  name: string;
+  kind: string;
+  priority?: number;
+  channelCount: number;
+  groups?: GrantedLiveTVGroup[];
+  updatedAt?: string;
+}
+
+export interface LiveTVChannelsOptions {
+  groups?: string[];
+  includeExcluded?: boolean;
+  includeDisabled?: boolean;
+  includeAdult?: boolean;
+  maxAgeSec?: number;
+}
+
+export interface GrantedLiveTVChannel {
+  id: string;
+  sourceId: string;
+  name: string;
+  group?: string;
+  number?: string;
+  logo?: string;
+  guideId?: string;
+  tvgName?: string;
+  adult?: boolean;
+  excluded?: boolean;
+  enabled: boolean;
+  streamRef: string;
+}
+
 export interface FolderEntry {
   name: string;
   path: string;
@@ -639,6 +679,12 @@ export interface EtherHost {
     hashStart(root: string, path: string, options?: FolderHashOptions): MaybePromise<FolderHashJob>;
     hashPoll(id: string): MaybePromise<FolderHashJob>;
     hashCancel(id: string): MaybePromise<FolderHashJob>;
+  };
+  livetv?: {
+    /** Sanitized IPTV sources granted by the owner (permissions.livetv: "read"). */
+    sources(): MaybePromise<GrantedLiveTVSource[]>;
+    /** Sanitized channels with opaque livetv-ref:// streamRefs from a granted IPTV source. */
+    channels(sourceId: string, options?: LiveTVChannelsOptions): MaybePromise<GrantedLiveTVChannel[]>;
   };
   events: {
     publish(
@@ -793,6 +839,10 @@ interface GlobalEtherBindings {
       hashStart: (root: string, path: string, options?: FolderHashOptions) => FolderHashJob;
       hashPoll: (id: string) => FolderHashJob;
       hashCancel: (id: string) => FolderHashJob;
+    };
+    livetv?: {
+      sources: () => GrantedLiveTVSource[];
+      channels: (sourceId: string, options?: LiveTVChannelsOptions) => GrantedLiveTVChannel[];
     };
     events?: {
       publish: (
@@ -1103,6 +1153,16 @@ export function createHostedClient(): EtherHost {
       stat(root: string, path: string): FolderEntry {
         if (g.ether?.folders) return g.ether.folders.stat(root, path);
         return callHost<FolderEntry>("folders.stat", [root, path]);
+      },
+    },
+    livetv: {
+      sources(): GrantedLiveTVSource[] {
+        if (g.ether?.livetv) return g.ether.livetv.sources();
+        return callHost<GrantedLiveTVSource[]>("livetv.sources", []);
+      },
+      channels(sourceId: string, options: LiveTVChannelsOptions = {}): GrantedLiveTVChannel[] {
+        if (g.ether?.livetv) return g.ether.livetv.channels(sourceId, options);
+        return callHost<GrantedLiveTVChannel[]>("livetv.channels", [sourceId, options]);
       },
     },
     events: {
@@ -1525,6 +1585,26 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
             "folders.stat is for hosted plugins; sidecar plugins read their local fileRoot directly",
           ),
         );
+      },
+    },
+    livetv: {
+      async sources(): Promise<GrantedLiveTVSource[]> {
+        const res = await callJson<{ sources: GrantedLiveTVSource[] }>(
+          "GET",
+          "/ether/plugin-host/livetv/sources",
+        );
+        return res?.sources ?? [];
+      },
+      async channels(
+        sourceId: string,
+        options: LiveTVChannelsOptions = {},
+      ): Promise<GrantedLiveTVChannel[]> {
+        const res = await callJson<{ channels: GrantedLiveTVChannel[] }>(
+          "POST",
+          "/ether/plugin-host/livetv/channels",
+          { sourceId, ...options },
+        );
+        return res?.channels ?? [];
       },
     },
     events: {

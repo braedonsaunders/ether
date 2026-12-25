@@ -88,6 +88,9 @@ type Host interface {
 
 	NotifyOwner(ctx context.Context, pluginID, text string) error
 	Log(ctx context.Context, pluginID, level, msg string, attrs map[string]any) error
+
+	LiveTVSources(ctx context.Context, pluginID string) ([]plugins.GrantedLiveTVSource, error)
+	LiveTVChannels(ctx context.Context, pluginID, sourceID string, opts plugins.LiveTVChannelsOptions) ([]plugins.GrantedLiveTVChannel, error)
 }
 
 // Body caps for host calls. KV values get the largest allowance; the
@@ -178,6 +181,8 @@ func NewHostHandler(opts HostOptions) *HostHandler {
 	mux.HandleFunc("POST /ether/plugin-host/log", h.logLine)
 	mux.HandleFunc("POST /ether/plugin-host/screens/invalidate", h.screensInvalidate)
 	mux.HandleFunc("POST /ether/plugin-host/screens/records", h.screensPutRecords)
+	mux.HandleFunc("GET /ether/plugin-host/livetv/sources", h.liveTVSources)
+	mux.HandleFunc("POST /ether/plugin-host/livetv/channels", h.liveTVChannels)
 	h.mux = mux
 	return h
 }
@@ -1146,4 +1151,35 @@ func (h *HostHandler) dataCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *HostHandler) liveTVSources(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	sources, err := h.host.LiveTVSources(r.Context(), pluginIDOf(r))
+	if !h.finishErr(w, err) {
+		return
+	}
+	if sources == nil {
+		sources = []plugins.GrantedLiveTVSource{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sources": sources})
+}
+
+func (h *HostHandler) liveTVChannels(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var body struct {
+		SourceID string `json:"sourceId"`
+		plugins.LiveTVChannelsOptions
+	}
+	if !h.decode(w, r, maxHostBodyBytes, &body) {
+		return
+	}
+	channels, err := h.host.LiveTVChannels(r.Context(), pluginIDOf(r), body.SourceID, body.LiveTVChannelsOptions)
+	if !h.finishErr(w, err) {
+		return
+	}
+	if channels == nil {
+		channels = []plugins.GrantedLiveTVChannel{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channels": channels})
 }
