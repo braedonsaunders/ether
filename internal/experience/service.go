@@ -276,6 +276,12 @@ type ServiceDeps struct {
 	// whether that is all of them, so a favorites filter seeks those titles
 	// instead of walking the library. Optional.
 	FavoriteTitleKeys func(context.Context, *core.User, int) ([]core.RatingKey, bool, error)
+	// FavoritesElsewhere reports that a viewer's favourite films and shows
+	// are not the stored set but their watchlist (Jellyfin and Emby "My heart
+	// is my watchlist"). The batched user data read then takes IsFavorite of
+	// a film or show from InWatchlist and asks IsFavoriteMany only for
+	// seasons and episodes, which show their series' state. Optional.
+	FavoritesElsewhere func(context.Context, *core.User) bool
 	// FavoritePage reads one page of a viewer's liked titles of one role:
 	// keys in order, when each was liked, the next cursor and the total.
 	// Optional; without it FavoriteTitles is unavailable.
@@ -3475,8 +3481,11 @@ func (s *Service) UserData(ctx context.Context, viewer *core.Viewer, keys []core
 		return nil, err
 	}
 	facts, batched := s.d.State.(pageUserData)
+	// The batched read takes favourites from the stored set; for a viewer
+	// whose heart means the watchlist it is corrected from the same read.
+	heart := batched && s.d.IsFavoriteMany != nil && s.d.FavoritesElsewhere != nil && s.d.FavoritesElsewhere(ctx, v)
 	if batched && frontend.RankedLibraryCards(ctx, v.ID, keys) {
-		return s.rankedLibraryCardUserData(ctx, v, facts, keys)
+		return s.rankedLibraryCardUserData(ctx, v, facts, keys, heart)
 	}
 	if s.d.ResolveTitleAliases != nil {
 		redirects, err := s.d.ResolveTitleAliases(ctx, keys)
@@ -3490,7 +3499,7 @@ func (s *Service) UserData(ctx context.Context, viewer *core.Viewer, keys []core
 					resolved[i] = canonical
 				}
 			}
-			data, err := s.userDataForKeys(ctx, v, resolved, facts, batched)
+			data, err := s.userDataForKeys(ctx, v, resolved, facts, batched, heart)
 			if err != nil {
 				return nil, err
 			}
@@ -3504,10 +3513,10 @@ func (s *Service) UserData(ctx context.Context, viewer *core.Viewer, keys []core
 			return result, nil
 		}
 	}
-	return s.userDataForKeys(ctx, v, keys, facts, batched)
+	return s.userDataForKeys(ctx, v, keys, facts, batched, heart)
 }
 
-func (s *Service) userDataForKeys(ctx context.Context, v *core.User, keys []core.RatingKey, facts pageUserData, batched bool) (map[core.RatingKey]core.WatchStatus, error) {
+func (s *Service) userDataForKeys(ctx context.Context, v *core.User, keys []core.RatingKey, facts pageUserData, batched, heart bool) (map[core.RatingKey]core.WatchStatus, error) {
 	allowed, err := s.userDataAllowedKeys(ctx, v, keys)
 	if err != nil {
 		return nil, err
@@ -3521,6 +3530,11 @@ func (s *Service) userDataForKeys(ctx context.Context, v *core.User, keys []core
 			status := data[key]
 			status.Key = key
 			data[key] = status
+		}
+		if heart {
+			if err := s.watchlistFavorites(ctx, v, allowed, data); err != nil {
+				return nil, err
+			}
 		}
 		return data, nil
 	}
@@ -3677,10 +3691,15 @@ func (s *Service) userDataAllowedKeys(ctx context.Context, v *core.User, keys []
 // The rank already admitted the page to this local library. For card watch
 // fields, only nonempty state needs the usual unscoped decision: an empty
 // state renders identically whether it was absent or filtered out.
-func (s *Service) rankedLibraryCardUserData(ctx context.Context, v *core.User, facts pageUserData, keys []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error) {
+func (s *Service) rankedLibraryCardUserData(ctx context.Context, v *core.User, facts pageUserData, keys []core.RatingKey, heart bool) (map[core.RatingKey]core.WatchStatus, error) {
 	data, err := facts.PageUserData(ctx, v.ID, keys)
 	if err != nil {
 		return nil, err
+	}
+	if heart {
+		if err := s.watchlistFavorites(ctx, v, keys, data); err != nil {
+			return nil, err
+		}
 	}
 	var nonempty []core.RatingKey
 	for _, key := range keys {
@@ -3702,6 +3721,44 @@ func (s *Service) rankedLibraryCardUserData(ctx context.Context, v *core.User, f
 		filtered[key] = data[key]
 	}
 	return filtered, nil
+}
+
+// watchlistFavorites corrects IsFavorite after the batched read for a viewer
+// whose heart means the watchlist. A film or show takes it from InWatchlist,
+// which that read already holds. A season or episode shows its series' state:
+// only those are asked through IsFavoriteMany. Every other key keeps its
+// stored favourite.
+func (s *Service) watchlistFavorites(ctx context.Context, v *core.User, keys []core.RatingKey, data map[core.RatingKey]core.WatchStatus) error {
+	var children []core.RatingKey
+	for _, key := range keys {
+		if key.IsPluginKey() || !key.Valid() {
+			continue
+		}
+		switch key.Kind() {
+		case core.KindMovie, core.KindShow:
+			if status, ok := data[key]; ok {
+				status.IsFavorite = status.InWatchlist
+				data[key] = status
+			}
+		case core.KindSeason, core.KindEpisode:
+			if _, ok := data[key]; ok {
+				children = append(children, key)
+			}
+		}
+	}
+	if len(children) == 0 {
+		return nil
+	}
+	flags, err := s.d.IsFavoriteMany(ctx, v, children)
+	if err != nil {
+		return err
+	}
+	for _, key := range children {
+		status := data[key]
+		status.IsFavorite = flags[key]
+		data[key] = status
+	}
+	return nil
 }
 
 func (s *Service) logPluginEnrichError(field string, key core.RatingKey, err error) {

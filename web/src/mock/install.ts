@@ -224,6 +224,9 @@ export function installMockBackend(): void {
     fake.state.boot.setupComplete = false;
     fake.state.boot.ownerConfigured = true;
   }
+  // `?traktFull` previews a viewer (Sam Rivera) whose Trakt watchlist is full,
+  // on their console page and, with `?viewerPortal`, on /me.
+  if (params.has("traktFull")) fake.state.traktWatchlistFull.add(2);
   if (params.get("backups") === "empty") fake.state.backups = [];
   // `?quality=upgraded` previews Releases just after upgrading from 0.3.20:
   // the rules its settings became, each with where it came from, and the note.

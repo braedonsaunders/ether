@@ -169,6 +169,8 @@ func (a *App) buildDiscovery() {
 			}
 		},
 	})
+	// Ends the sending of waiting Trakt changes before Trakt and the database close.
+	a.closers = append(a.closers, a.watchlist.Close)
 	repairCtx, cancelRepair := context.WithTimeout(context.Background(), 10*time.Second)
 	repaired, err := a.watchlist.RepairTitleSnapshots(repairCtx, a.catalog.StoredTitle)
 	if err != nil && a.log != nil {

@@ -1,5 +1,5 @@
 import { Badge, Button, EmptyState, Spinner, toast } from "@braedonsaunders/appkit-ui";
-import { BellRing, RefreshCw, Trash2 } from "lucide-react";
+import { AlertTriangle, BellRing, RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Artwork } from "../../../components/Artwork";
@@ -8,7 +8,7 @@ import { Section } from "../../../components/layout";
 import { t, tx } from "../../../i18n";
 import { apiFetch, errorMessage } from "../../../lib/api";
 import { useAsync, useInterval } from "../../../lib/hooks";
-import { relativeTime } from "../../../lib/format";
+import { formatDateTime, relativeTime } from "../../../lib/format";
 import { titlePosterURL } from "../../../lib/titles";
 import type { DiscoverySettings } from "./WatchlistDefaults";
 
@@ -25,7 +25,7 @@ const formatSources = (sources: string[]) =>
   Array.from(new Set(sources.map((s) => (s.startsWith("plex-community:") ? "plex-community" : s))));
 
 /** One viewer's watched-for titles: sync, check and remove (viewer profile › Watchlist). */
-export function ViewerWatchlist({ viewerId }: { viewerId: number }) {
+export function ViewerWatchlist({ viewerId, name }: { viewerId: number; name: string }) {
   const settings = useAsync(() => apiFetch<DiscoverySettings>("/discovery/settings"), []);
   const items = useAsync(
     (signal) => apiFetch<Item[]>(`/discovery/users/${viewerId}/`, { signal }),
@@ -37,6 +37,9 @@ export function ViewerWatchlist({ viewerId }: { viewerId: number }) {
     total: number;
     enabled: boolean;
     nextCheck: string;
+    traktFull?: boolean;
+    traktWriteError?: string;
+    traktWriteErrorAt?: string;
   };
   const status = useAsync(
     (signal) => apiFetch<CheckStatus>(`/discovery/users/${viewerId}/check`, { signal }),
@@ -164,6 +167,22 @@ export function ViewerWatchlist({ viewerId }: { viewerId: number }) {
                 total: list.length,
                 time: relativeTime(status.data.nextCheck),
               })}
+        </p>
+      ) : null}
+      {status.data?.traktFull ? (
+        <p role="status" className="flex items-center gap-1.5 text-sm text-warning">
+          <AlertTriangle size={14} aria-hidden />
+          {t("{name}'s Trakt watchlist is full. Changes are kept in Ether.", { name })}
+        </p>
+      ) : status.data?.traktWriteError ? (
+        <p role="status" className="flex items-center gap-1.5 text-sm text-warning">
+          <AlertTriangle size={14} aria-hidden />
+          {t("Trakt refused the last change ({when}): {error}. Ether kept it.", {
+            when: status.data.traktWriteErrorAt
+              ? formatDateTime(new Date(status.data.traktWriteErrorAt))
+              : "",
+            error: status.data.traktWriteError,
+          })}
         </p>
       ) : null}
       {status.data && ["failed", "interrupted"].includes(status.data.state) ? (

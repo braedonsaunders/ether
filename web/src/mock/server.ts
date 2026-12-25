@@ -1617,6 +1617,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       allowedLibraries: [],
     })),
     favoritesMirror: new Map<number, boolean>(),
+    heartWatchlist: new Map<number, boolean>(),
+    traktWatchlistFull: new Set<number>(),
     dlnaGuests: [] as Viewer[],
     addedViewers: [] as Viewer[],
     frontendApiKeys: {
@@ -6146,6 +6148,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           total: 0,
           enabled: true,
           nextCheck: new Date(Date.now() + 30 * 60_000).toISOString(),
+          ...(state.traktWatchlistFull.has(viewer) ? { traktFull: true } : {}),
         });
       }
       if (seg[3] === "membership" && method === "POST") {
@@ -6347,7 +6350,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
           return json({ ok: true });
         }
         case "POST /me/trakt":
-          return json({ configured: true, connected: true, username: "samrivera" });
+          return json({
+            configured: true,
+            connected: true,
+            username: "samrivera",
+            ...(state.traktWatchlistFull.has(2) ? { watchlistFull: true } : {}),
+          });
         case "GET /me/season":
           return json(null);
         case "GET /me/season/prefs":
@@ -6387,6 +6395,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
           },
         ],
       });
+    }
+    if (p === "/me/heart-watchlist") {
+      if (method === "POST") state.heartWatchlist.set(1, (body as { enabled: boolean }).enabled);
+      return json({ enabled: state.heartWatchlist.get(1) ?? false });
     }
     if (p === "/me/favorites-mirror") {
       if (method === "POST") state.favoritesMirror.set(1, (body as { enabled: boolean }).enabled);
@@ -10747,6 +10759,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
         if (code === "USEDUP") return err(400, "used", "code already used");
         if (!/^[A-HJ-NP-Z2-9]{6}$/.test(code)) return err(400, "invalid", "invalid code");
         return json({ ok: true, device: "Living Room Apple TV", app: "Jellyfin" });
+      }
+      if (seg[2] === "heart-watchlist") {
+        if (method === "POST") state.heartWatchlist.set(id, (body as { enabled: boolean }).enabled);
+        return json({ enabled: state.heartWatchlist.get(id) ?? false });
       }
       if (seg[2] === "favorites-mirror") {
         if (method === "POST")
