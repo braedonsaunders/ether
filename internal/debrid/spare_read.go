@@ -401,12 +401,10 @@ func (e *Engine) fetchSpare(ctx context.Context, lease *spareLease, link Payload
 	}}))
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	req.Header.Set("User-Agent", httpclient.UserAgent())
+	// A redirect to a host that has no room or trouble is a failure like another:
+	// the link may lead there each time.
 	client := checkedHops(e.spare.client, link.OnReplayEdge, func(raw string) bool {
-		if e.spareHost(link.Provider, raw) && e.spareRoomAt(link.Provider, raw) {
-			return true
-		}
-		lease.end() // so the refused redirect is no failure
-		return false
+		return e.spareHost(link.Provider, raw) && e.spareRoomAt(link.Provider, raw)
 	})
 	client.Transport = hopTransport{client.Transport, func(req *http.Request) { hop = req }}
 	resp, err := e.doMediaRequest(client, req)

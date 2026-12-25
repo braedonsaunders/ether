@@ -842,11 +842,11 @@ func TestSpareReadFollowsNoRedirectToATroubledHost(t *testing.T) {
 			r.eng.backoff.failure(host, time.Now())
 		}
 		err := r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock)
-		if troubled && !errors.Is(err, context.Canceled) || !troubled && err != nil || there.Load() == 1 == troubled {
+		if troubled && (err == nil || errors.Is(err, context.Canceled)) || !troubled && err != nil || there.Load() == 1 == troubled {
 			t.Errorf("troubled %v: %v, %d requests there", troubled, err, there.Load())
 		}
-		if r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()) {
-			t.Errorf("troubled %v: spare reads pause", troubled)
+		if got := r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()); got != troubled {
+			t.Errorf("troubled %v: spare reads pause %v", troubled, got)
 		}
 	}
 }
