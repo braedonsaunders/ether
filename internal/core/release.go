@@ -736,6 +736,9 @@ type Resolution struct {
 	CacheTier int `json:"-"`
 	// StagedHealth tracks the remaining health sample for this payload.
 	StagedHealth *StagedHealth `json:"-"`
+	// KeptCopy: this is the copy the title is kept with, taken before anything was
+	// searched. That it has no alternates does not mean that there are none.
+	KeptCopy bool `json:"-"`
 }
 
 // MatchesVersion compares concrete picks and resolver-validated logical slots.
