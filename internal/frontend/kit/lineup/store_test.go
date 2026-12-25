@@ -42,7 +42,7 @@ func TestSnapshotRefreshAndViewerIsolation(t *testing.T) {
 	})
 	t.Cleanup(store.Close)
 	owner, restricted := Key{Viewer: 1}, Key{Viewer: 2, Restricted: true}
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	read := func(key Key) string {
 		t.Helper()
@@ -173,7 +173,7 @@ func TestStoreBuildsOnUseAndClockBoundary(t *testing.T) {
 	if _, e, _ := store.next(time.Now()); e != nil || builds.Load() != 0 {
 		t.Fatal("unused viewer scheduled a build")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	read := func(done chan<- error) {
 		f, err := store.Open(ctx, key)

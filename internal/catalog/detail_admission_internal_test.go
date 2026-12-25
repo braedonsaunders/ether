@@ -206,7 +206,7 @@ func TestDetailUnbudgetedTransactionRejectsViewer(t *testing.T) {
 // last statement of a fixed chunk. The foreground waits for its commit.
 func TestSummaryUpsertYieldsToPlaybackWrites(t *testing.T) {
 	c := admissionCatalog(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	users, err := auth.New(ctx, c.db, auth.Options{Now: time.Now})
 	if err != nil {

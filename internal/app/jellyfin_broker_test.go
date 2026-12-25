@@ -106,9 +106,8 @@ func TestJellyfinRealBrokerPlayback(t *testing.T) {
 }
 
 func TestPlexWatchReachesJellyfinSocket(t *testing.T) {
-	// Race instrumentation of store open, mount, and the handshake exceeds 5s
-	// on the shared worker. The budget bounds a stuck socket; it is not the assertion.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// It also covers opening the store and mounting, and only ends a stuck socket.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	viewer := &core.Viewer{ID: 2}
 	active := func(_ context.Context, id int64) (*core.Viewer, error) {

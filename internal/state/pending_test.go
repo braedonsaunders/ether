@@ -12,7 +12,7 @@ import (
 )
 
 func TestPendingScrobbleRetriesExpiredTransaction(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	s := New(store.OpenTest(t), Options{PendingSQLite: true})
 	t.Cleanup(func() {

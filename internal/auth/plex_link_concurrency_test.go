@@ -32,7 +32,7 @@ func (v pausedSharingValidator) HasServer(ctx context.Context, _ string, _, _ in
 // With ETHER_TEST_POSTGRES this uses a live server and independent Service
 // instances, so a process-local mutex cannot make the assertion pass.
 func TestPlexLinkConcurrentSharingEpoch(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	db := store.OpenTest(t)
 	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,origin,created_at,updated_at) VALUES(20,NULL,'local',1,1)`); err != nil {

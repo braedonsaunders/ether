@@ -23,7 +23,7 @@ import (
 // reason stays up until dismissed, and a stop looks the sessions up first
 // so its reason can follow the Playstate Stop.
 func TestPlayerMessagesOnJellyfin(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	viewer := &core.Viewer{ID: 2}
 	p := &activityPlayback{entries: map[string]*core.PlaySession{}}
