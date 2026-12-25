@@ -46,8 +46,9 @@ type guideInTimeKey struct{}
 
 // WithGuideInTime marks a read of the guide that somebody looks at. It waits a
 // few seconds at most for own channels whose schedule is still being made, and
-// then answers with the channels it has. A read that must not take a missing
-// channel for an empty one leaves it out.
+// then answers with the channels it has. Whoever keeps the answer or goes through
+// it page by page doesn't set it: they would take a missing channel for an empty
+// one.
 func WithGuideInTime(ctx context.Context) context.Context {
 	return context.WithValue(ctx, guideInTimeKey{}, true)
 }

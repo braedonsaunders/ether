@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -94,9 +95,14 @@ func TestSomebodyWaitingPassesGuidesMadeInTheBackground(t *testing.T) {
 				t.Errorf("a programme of %s", p.ChannelID)
 			}
 		}
-		scanned := 0
-		if err := s.ScanGuide(core.WithGuideInTime(t.Context()), &core.User{IsOwner: true}, []Channel{stuck[0], ordinary}, began, began.Add(2*time.Hour), time.Time{}, false, func(p Programme) error { scanned++; return nil }); err != nil || scanned != len(ps) {
-			t.Errorf("the same page by page: %d programmes, %v", scanned, err)
+		// A guide that is kept, and one that is read page by page, never lack one.
+		began = time.Now()
+		all := []Channel{stuck[0], ordinary}
+		if _, err := s.GuideForChannels(t.Context(), &core.User{IsOwner: true}, began, began.Add(2*time.Hour), []string{"stuck-0", "ordinary"}); !errors.Is(err, core.ErrPreparing) || time.Since(began) <= guideAnswerWait {
+			t.Errorf("a guide that is kept: %v after %s", err, time.Since(began))
+		}
+		if err := s.ScanGuide(core.WithGuideInTime(t.Context()), &core.User{IsOwner: true}, all, began, began.Add(2*time.Hour), time.Time{}, false, func(Programme) error { return nil }); !errors.Is(err, core.ErrPreparing) {
+			t.Errorf("a guide read page by page: %v", err)
 		}
 
 		// The schedule before is shown while a new one is made, but not to a viewer

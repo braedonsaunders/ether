@@ -848,7 +848,7 @@ func (i *instance) liveChannelDetail(w http.ResponseWriter, r *http.Request, v *
 	}
 	now := time.Now().UTC()
 	var currentProgramme *frontend.LiveProgramme
-	if programmes, gErr := i.host.LiveTV.Guide(r.Context(), v, frontend.LiveGuideQuery{
+	if programmes, gErr := i.host.LiveTV.Guide(frontend.WithGuideInTime(r.Context()), v, frontend.LiveGuideQuery{
 		From:     now.Add(-6 * time.Hour),
 		Until:    now.Add(6 * time.Hour),
 		Channels: []string{ch.ID},
