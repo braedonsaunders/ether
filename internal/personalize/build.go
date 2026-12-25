@@ -2268,8 +2268,16 @@ func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc
 	if source, ok := reader.(interface {
 		LayoutRowsMaterialized(context.Context, []string) bool
 	}); ok {
+		// When the shared reading had no time for the definitions, there is none left to ask
+		// for each. Such a row is not kept.
+		asked := noted
+		if limited {
+			var cancel context.CancelFunc
+			asked, cancel = context.WithDeadline(noted, pageRowsUntil(ctx))
+			defer cancel()
+		}
 		for _, id := range missing {
-			stored[id] = source.LayoutRowsMaterialized(noted, []string{id})
+			stored[id] = asked.Err() == nil && source.LayoutRowsMaterialized(asked, []string{id})
 		}
 	}
 	read, unread := readPageRows(ctx, limited, missing, func(ctx context.Context, id string) (*core.CollectionRow, error) {
