@@ -36,9 +36,12 @@ func (c *Catalog) topicMatch(topic string) (string, []any) {
 	for _, phrase := range phrases {
 		// LOWER(keyword),key is already indexed. A word-boundary prefix catches
 		// "heist film" without accidentally matching "heisting".
-		parts = append(parts, `SELECT key FROM (SELECT key FROM catalog_keywords WHERE LOWER(keyword)=? LIMIT 256) AS keyword_matches`,
-			`SELECT key FROM (SELECT key FROM catalog_keywords WHERE LOWER(keyword)>=? AND LOWER(keyword)<? LIMIT 256) AS keyword_matches`)
-		args = append(args, phrase, phrase+" ", phrase+"!")
+		parts = append(parts, `SELECT key FROM (SELECT key FROM catalog_keywords WHERE LOWER(keyword)=? LIMIT 256) AS keyword_matches`)
+		args = append(args, phrase)
+		if end := wordRangeEnd(phrase); end != "" {
+			parts = append(parts, `SELECT key FROM (SELECT key FROM catalog_keywords WHERE LOWER(keyword)>=? AND LOWER(keyword)<? AND LOWER(keyword) LIKE ? ESCAPE '\' LIMIT 256) AS keyword_matches`)
+			args = append(args, phrase, end, escapeLike(phrase)+" %")
+		}
 	}
 	var conditions []string
 	for _, word := range words {
