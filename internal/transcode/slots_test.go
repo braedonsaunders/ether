@@ -45,7 +45,7 @@ func TestSlotPriority(t *testing.T) {
 		if count != 2 {
 			t.Fatalf("late release changed budget: %d", count)
 		}
-		// Fill with viewers, then queue a viewer and background behind them.
+		// Fill with viewers, then queue a background job and a viewer behind them.
 		_, otherRelease, err := m.AcquireTranscodeSlot(ctx, SlotViewer)
 		if err != nil {
 			t.Fatal(err)
@@ -54,35 +54,22 @@ func TestSlotPriority(t *testing.T) {
 		if old.Err() != context.Canceled {
 			t.Fatal("second viewer did not preempt older background")
 		}
-		viewerAcquired := make(chan func(), 1)
-		go func() {
-			_, r, e := m.AcquireTranscodeSlot(ctx, SlotViewer)
-			if e == nil {
-				viewerAcquired <- r
-			}
-		}()
-		for {
-			m.mu.Lock()
-			waiting := m.slotViewers.Len()
-			m.mu.Unlock()
-			if waiting > 0 {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			default:
-				time.Sleep(time.Millisecond)
-			}
+		// The background job waits first, and still goes last.
+		queue := func(p SlotPriority) chan func() {
+			acquired := make(chan func(), 1)
+			go func() {
+				_, r, e := m.AcquireTranscodeSlot(ctx, p)
+				if e == nil {
+					acquired <- r
+				}
+			}()
+			synctest.Wait()
+			return acquired
 		}
-		backgroundAcquired := make(chan func(), 1)
-		go func() {
-			_, r, e := m.AcquireTranscodeSlot(ctx, SlotBackground)
-			if e == nil {
-				backgroundAcquired <- r
-			}
-		}()
+		backgroundAcquired := queue(SlotBackground)
+		viewerAcquired := queue(SlotViewer)
 		viewerRelease()
+		synctest.Wait()
 		var queuedRelease func()
 		select {
 		case queuedRelease = <-viewerAcquired:

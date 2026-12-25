@@ -34,7 +34,7 @@ func TestContinuousStorePublishesThroughAStalledDisk(t *testing.T) {
 	e.store = store
 	go index.watch()
 	index.setStart(time.Now())
-	client := &http.Client{}
+	client := &http.Client{Timeout: time.Minute}
 	for n := int64(0); n < 8; n++ {
 		for _, name := range []string{index.ts(n), index.mp4(n)} {
 			req, _ := http.NewRequest(http.MethodPut, store.url()+name, strings.NewReader(fmt.Sprintf("body %d", n)))
@@ -102,7 +102,7 @@ func TestContinuousSegmentIndexStartSeq(t *testing.T) {
 	index.recordPolicy(0, []any{"p0"})
 	index.recordPolicy(60, []any{"p1"})
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: time.Minute}
 	for offset := int64(0); offset < 3; offset++ {
 		seq := startSeq + offset
 		for _, name := range []string{index.ts(seq), index.mp4(seq)} {
