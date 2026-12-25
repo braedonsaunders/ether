@@ -960,7 +960,7 @@ func TestCleanupPausedAtTheLastRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupLater || !res.After.After(obsTime.Add(20*time.Minute)) || r.deletes != 0 {
+	if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupLater || !res.After.After(r.now().Add(2*time.Minute)) || r.deletes != 0 {
 		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
 	}
 }
