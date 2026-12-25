@@ -751,12 +751,16 @@ func (b *Broker) titleUnreleased(ctx context.Context, title *core.Title) bool {
 
 // startAllowed is the one place that says whether the rules of the catalogue let a title
 // start: for a plan, a disc, a trailer, a source offer and a link that is opened. What a
-// request already opened is not asked again.
+// request already opened or asked for is not asked again.
 func (b *Broker) startAllowed(ctx context.Context, viewer *core.Viewer, title *core.Title) error {
 	if b.deps.StartAllowed == nil || core.TitleAdmitted(ctx, viewer, title.Key) {
 		return nil
 	}
-	return b.deps.StartAllowed(ctx, viewer, title)
+	if err := b.deps.StartAllowed(ctx, viewer, title); err != nil {
+		return err
+	}
+	core.AdmitTitle(ctx, viewer, title.Key)
+	return nil
 }
 
 type waitForPreparationKey struct{}
@@ -964,7 +968,8 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		}
 		return b.planKind(core.WithLiveApp(ctx, string(req.Protocol)), req, v, clientCap, requested, play, &failureTitle, uploadReservation)
 	}
-	title, err := b.deps.Lookup(core.WithLiveApp(ctx, string(req.Protocol)), v, req.Device, req.Item)
+	appCtx := core.WithLiveApp(ctx, string(req.Protocol))
+	title, err := b.deps.Lookup(appCtx, v, req.Device, req.Item)
 	failureTitle = title
 	if err != nil {
 		if errors.Is(err, core.ErrUnauthorized) {
@@ -978,7 +983,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	_, opensDisc := ctx.Value(discOpenKey{}).(*discOpenAttempt)
 	_, inDisc := ctx.Value(discSelectionKey{}).(core.KindInput) // which was asked for when it opened
 	if (play || opensDisc || core.PrerollPreparation(ctx)) && !inDisc {
-		if err := b.startAllowed(ctx, v, title); err != nil {
+		if err := b.startAllowed(appCtx, v, title); err != nil {
 			return frontend.PlayPlan{}, err
 		}
 	}

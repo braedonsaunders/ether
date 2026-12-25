@@ -1542,6 +1542,7 @@ func (s *Service) StoredItem(ctx context.Context, req frontend.ItemRequest) (fro
 		if err != nil {
 			return frontend.ItemDetail{}, err
 		}
+		core.AdmitTitle(ctx, v, title.Key)
 		return frontend.ItemDetail{Title: *title}, nil
 	}
 	if s.d.CachedGet == nil {
