@@ -286,7 +286,13 @@ func ReplaceKind(ctx context.Context, db *sql.DB, kind string, at time.Time, art
 	return publish(ctx, db, kind, at, artifacts)
 }
 
-func encode(artifact Artifact) (string, error) {
+func encode(db *sql.DB, artifact Artifact) (string, error) {
+	pack := store.PackRepeatedJSONText
+	if store.DialectOf(db) == store.Postgres {
+		// During an update a server of the release before stands beside this one,
+		// and would drop a document that it cannot read.
+		pack = store.PackJSONText
+	}
 	payload, err := json.Marshal(artifact.Value)
 	if err != nil {
 		return "", err
@@ -295,7 +301,7 @@ func encode(artifact Artifact) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	document := store.PackRepeatedJSONText(raw, storedLimit, decodedLimit)
+	document := pack(raw, storedLimit, decodedLimit)
 	if document == "" {
 		return "", fmt.Errorf("Home output %s exceeds storage limit", artifact.Kind)
 	}
@@ -306,7 +312,7 @@ func encode(artifact Artifact) (string, error) {
 // that are new. Pages made with it stay as they are. It reports false when something else
 // has been published since.
 func Renew(ctx context.Context, db *sql.DB, revision uint64, at time.Time, artifact Artifact) (bool, error) {
-	document, err := encode(artifact)
+	document, err := encode(db, artifact)
 	if err != nil {
 		return false, err
 	}
@@ -323,7 +329,7 @@ UPDATE home_published SET fetched_at = ?, document = ? WHERE kind = ? AND scope 
 func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, artifacts []Artifact) (uint64, error) {
 	documents := make([]string, len(artifacts))
 	for i, artifact := range artifacts {
-		document, err := encode(artifact)
+		document, err := encode(db, artifact)
 		if err != nil {
 			return 0, err
 		}
