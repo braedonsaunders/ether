@@ -12,9 +12,9 @@ import (
 
 // ForwardSession answers r by the server that holds session id, for an app whose
 // balancer has sent it to this one. It reports false without an error when the
-// session is nobody's, this server's own, or not one of the frontend that was
-// asked: the caller then says that it does not exist. An error means that its
-// server does not answer now.
+// session is nobody's, this server's own, that of a server that no longer runs, or
+// not one of the frontend that was asked: the caller then says that it does not
+// exist. An error means that its server runs and does not answer now.
 func (b *Broker) ForwardSession(w http.ResponseWriter, r *http.Request, id string, asked frontend.Protocol) (bool, error) {
 	// A request goes from one server to another once and no further.
 	if b.cluster == nil || b.deps.ForwardSession == nil || r.Header.Get(core.DeliveryHopHeader) != "" || !b.maybeSessionID(id, asked) {
@@ -43,6 +43,9 @@ func (b *Broker) ForwardSession(w http.ResponseWriter, r *http.Request, id strin
 				b.deps.Logger.Warn("an app asked this server for a playback that another server of the cluster holds, and the servers have no private connection to hand it on. The balancer has to keep an app on one server", "protocol", protocol)
 			}
 		})
+		return false, nil
+	}
+	if errors.Is(err, core.ErrNotFound) {
 		return false, nil
 	}
 	return err == nil, err

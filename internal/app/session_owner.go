@@ -82,7 +82,9 @@ func (a *App) forwardSessionRequest(w http.ResponseWriter, r *http.Request, node
 	guard := a.deployment.getGuard()
 	peer, endpoint, ok := a.fullServerPeer(r.Context(), node)
 	if !ok {
-		return core.ErrSessionOwnerGone
+		// No such server runs. Its playbacks went with it, and the app opens the
+		// film anew at once when it hears that this one doesn't exist.
+		return core.ErrNotFound
 	}
 	origin, err := url.Parse(endpoint)
 	if err != nil {

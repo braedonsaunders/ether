@@ -561,7 +561,7 @@ func TestAnotherServerNeverLetsAStrangerIntoAPlayback(t *testing.T) {
 	if _, err := a.db.ExecContext(ctx, `UPDATE plex_sessions SET node_id='gone' WHERE id=?`, velaPlan.SessionID); err != nil {
 		t.Fatal(err)
 	}
-	if code, body := ask(1, own, state); code != http.StatusServiceUnavailable || !strings.Contains(body, frontend.SessionServerGoneCode) {
+	if code, body := ask(1, own, state); code != http.StatusNotFound || !strings.Contains(body, "session_not_found") {
 		t.Errorf("a playback whose server is gone: %d %s", code, body)
 	}
 	// The table names a server that doesn't have it: one hop, and an end.
