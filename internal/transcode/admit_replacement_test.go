@@ -78,4 +78,16 @@ func TestReplacementOnTheProcessor(t *testing.T) {
 	if err := m.AdmitReplacement(t.Context(), req); err != nil {
 		t.Fatalf("a smaller picture would do: %v", err)
 	}
+	// An ordinary stream with an H.264 level is tried without a measurement, also in
+	// a chosen size. The start says so, too.
+	req.Decision.VideoCodec, req.Decision.H264Level, req.Decision.Container, req.Decision.ToneMap = "h264", 51, ContainerMPEGTS, true
+	for _, pinned := range []bool{true, false} {
+		req.QualityPinned = pinned
+		asked := m.AdmitReplacement(t.Context(), req)
+		film, err := m.StartHLS(t.Context(), req)
+		if asked != nil || err != nil {
+			t.Fatalf("pinned %t: the question says %v, the start %v", pinned, asked, err)
+		}
+		_ = film.(*Session).Close()
+	}
 }

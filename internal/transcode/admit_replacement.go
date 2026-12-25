@@ -48,7 +48,8 @@ func (m *Manager) AdmitReplacement(ctx context.Context, req core.HLSRequest) err
 	speed := m.measuredEncodeSpeed(spec, continuationCommand(spec))
 	switch {
 	case softwareEncodeFits(spec, speed),
-		speed == 0 && !managed && smaller && !req.AdaptiveHLS && d.VideoCodec == "h264" && d.H264Level > 0: // startHLS lets it try
+		speed == 0 && !managed && proto != core.ProtocolDASH && !req.AdaptiveHLS && req.Resume == nil && req.RecoveryStart == nil &&
+			d.VideoCodec == "h264" && d.H264Level > 0: // startHLS lets it try
 		return nil
 	case smaller:
 		_, err := m.autoSoftwareQuality(spec, false)
