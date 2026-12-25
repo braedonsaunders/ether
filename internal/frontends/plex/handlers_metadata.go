@@ -2691,7 +2691,12 @@ func (s *Server) collectionSnapshotPage(ctx context.Context, pr *Request, c *fro
 	if !ok {
 		return nil, 0, "", frontend.ErrNotAvailable
 	}
-	if generation, ok := s.pinnedShelf(shelfIdentity(scope, h, hubCtx{}), pinnedShelfRevision(revision, viewerRevision)); ok {
+	identity, revision := shelfIdentity(scope, h, hubCtx{}), pinnedShelfRevision(revision, viewerRevision)
+	generation, ok := s.pinnedShelf(identity, revision)
+	if !ok {
+		generation, ok = s.storedCollectionShelf(ctx, scope, h.ID, identity, revision)
+	}
+	if ok {
 		if g, total, ok := s.shelfPageSource(ctx, generation); ok && g.scope == scope && g.expires >= s.now().Unix() {
 			if page, authorizedTotal, ok := s.collectionGenerationPage(ctx, pr, generation, g, total, offset, size); ok {
 				return page, authorizedTotal, generation, nil

@@ -322,6 +322,39 @@ func TestCollectionListIsStoredOnce(t *testing.T) {
 		t.Fatalf("after a restart the page begins with %s, %d rows", page, count(`1=1`))
 	}
 
+	// The rows of Home show a part of the list. After a start they find it again if
+	// nothing has changed. If something has, they show what is there now.
+	first := func() string {
+		t.Helper()
+		col := members.cols.cols[key]
+		pr := &Request{User: &ownerUser, Product: "Plex Web", Version: "1", Platform: "Chrome"}
+		titles, total, _, err := f.srv.collectionSnapshotPage(t.Context(), pr, &col, key, core.TypeMovie, 0, 10)
+		if err != nil || len(titles) != 10 {
+			t.Fatalf("%d of %d titles, %v", len(titles), total, err)
+		}
+		return titles[0].Key.String()
+	}
+	restart := func() {
+		waitShelfWrites(t, f.srv)
+		f.srv.Close()
+		f = start()
+	}
+	defer func() { f.srv.Close() }()
+	was := first()
+	restart()
+	kept := members.cols.items[key]
+	members.cols.items[key] = kept[2:] // nothing says so, so nobody reads it
+	if now := first(); now != was {
+		t.Errorf("after a restart the unchanged list is read again: it begins with %s, not with %s", now, was)
+	}
+	restart()
+	marks.Add(1)
+	if now, changed := first(), kept[2].Key.String(); now != changed {
+		t.Errorf("after a restart the changed list begins with %s, not with %s", now, changed)
+	}
+	waitShelfWrites(t, f.srv)
+	stored := count(`1=1`)
+
 	// What beta 11 and older releases left, one row for each mark, kept for a week.
 	old := fixedNow.Add(shelfRetention - time.Hour).Unix()
 	for i := range 3 * shelfClearBatch {
@@ -333,7 +366,7 @@ func TestCollectionListIsStoredOnce(t *testing.T) {
 	turns := 0
 	for ; f.srv.sweepShelves() >= shelfClearBatch; turns++ {
 	}
-	if turns != 2 || count(`generation LIKE 'old-%'`) != 1 || count(`generation='old-000'`) != 1 || count(`1=1`) != 3 {
+	if turns != 2 || count(`generation LIKE 'old-%'`) != 1 || count(`generation='old-000'`) != 1 || count(`1=1`) != stored+1 {
 		t.Fatalf("%d full turns left %d old lists of %d rows", turns, count(`generation LIKE 'old-%'`), count(`1=1`))
 	}
 }

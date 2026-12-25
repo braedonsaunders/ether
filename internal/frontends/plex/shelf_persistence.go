@@ -328,7 +328,7 @@ FROM plex_shelf_generations g WHERE g.expires_at>=? AND g.generation IN (`+strin
 			}
 		}
 		work = append(work, record)
-		hasGenerated = hasGenerated || record.hubID != ""
+		hasGenerated = hasGenerated || record.hubID != "" && !collectionShelf(record.hubID)
 	}
 	if len(work) == 0 {
 		return nil
@@ -384,7 +384,7 @@ FROM plex_shelf_generations g WHERE g.expires_at>=? AND g.generation IN (`+strin
 				}
 				if promoted, err := updated.RowsAffected(); err != nil {
 					return err
-				} else if promoted > 0 {
+				} else if promoted > 0 && !collectionShelf(record.hubID) {
 					generated[publishedShelfScope{record.scope, record.hubID, record.hubSection, record.hubParent}] = struct{}{}
 				}
 			}
@@ -392,7 +392,7 @@ FROM plex_shelf_generations g WHERE g.expires_at>=? AND g.generation IN (`+strin
 				return err
 			}
 		}
-		if n > 0 && record.hubID != "" {
+		if n > 0 && record.hubID != "" && !collectionShelf(record.hubID) {
 			generated[publishedShelfScope{record.scope, record.hubID, record.hubSection, record.hubParent}] = struct{}{}
 		}
 		existing[record.generation] = record.expires

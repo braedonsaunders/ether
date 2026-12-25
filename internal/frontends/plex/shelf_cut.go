@@ -371,12 +371,18 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 		s.dropShelfCutsLocked(oldest)
 	}
 	g := s.shelfGenerations[generation]
-	persist := s.runtimeDB() != nil && (!g.persisted || (g.hub.id != "" && previous != "" && previous != generation))
+	name, presentation := g.hub.id, g.presentation
+	if revision != "" {
+		// Stored under its own name, so that the list of now is found again after a
+		// restart (storedCollectionShelf).
+		name, presentation = h.ID, viewerRevision
+	}
+	persist := s.runtimeDB() != nil && (!g.persisted || (name != "" && previous != "" && previous != generation))
 	s.shelfMu.Unlock()
 	if persist && ctx.Err() == nil {
 		s.stageShelf(ctx, shelfWrite{generation: generation, scope: g.scope, path: g.path, keys: g.keys,
-			expires: now.Add(shelfKeptFor(g.hub)).Unix(), hubID: g.hub.id, hubSection: g.hub.section,
-			hubParent: g.hub.parent, hubPresentation: g.presentation, hubPublishedAt: now.UnixNano()})
+			expires: now.Add(shelfKeptFor(g.hub)).Unix(), hubID: name, hubSection: g.hub.section,
+			hubParent: g.hub.parent, hubPresentation: presentation, hubPublishedAt: now.UnixNano()})
 	}
 
 	return g.items, generation, nil
@@ -462,6 +468,9 @@ func (s *Server) shelfPageSource(ctx context.Context, generation string) (shelfG
 		&g.scope, &g.path, &g.expires, &total, &g.hub.id, &g.hub.section, &g.hub.parent, &g.presentation)
 	if err != nil || !strings.HasPrefix(g.scope, shelfScopePrefix) {
 		return shelfGeneration{}, 0, false
+	}
+	if collectionShelf(g.hub.id) {
+		g.hub, g.presentation = publishedShelfScope{}, "" // a list, not a row of a screen
 	}
 	if total < 0 {
 		// The name and the library of the row stay those read above.

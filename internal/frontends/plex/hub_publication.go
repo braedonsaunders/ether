@@ -111,7 +111,7 @@ func (s *Server) readPublishedHub(ctx context.Context, pr *Request, id, revision
 	if !valid {
 		return hubSpec{}, false, frontend.ErrNotFound
 	}
-	if revision == "" && s.followsPins(ctx, pr, id) {
+	if collectionShelf(id) || revision == "" && s.followsPins(ctx, pr, id) {
 		return hubSpec{}, false, nil
 	}
 	generation := hubRevisionGeneration(revision)
