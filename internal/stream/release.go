@@ -270,6 +270,13 @@ func (r *release) runBuild(ctx context.Context, b *builder) (*plan, error) {
 	if ended := ctx.Err(); ended != nil && (err == nil || IsRejection(err)) {
 		err = ended // it hasn't seen enough for either
 	}
+	if unread := b.unreadHead(); unread != nil {
+		if errors.Is(err, errUnidentifiedVolumes) {
+			err = fmt.Errorf("%w: %w", err, unread)
+		} else if needsEveryHead(err) {
+			err = fmt.Errorf("stream: a file of the release can't be read now: %w", unread)
+		}
+	}
 	if err != nil {
 		if !IsRejection(err) {
 			b.takeBack()
@@ -280,6 +287,23 @@ func (r *release) runBuild(ctx context.Context, b *builder) (*plan, error) {
 		r.unreadOrder.Store(true)
 	}
 	return p, nil
+}
+
+// needsEveryHead reports a verdict about what a release lacks. While a file couldn't be
+// read it isn't one: that file may be the film, or the volume that is missing.
+func needsEveryHead(err error) bool {
+	return errors.Is(err, ErrNoPlayableFile) || errors.Is(err, ErrIncomplete) || errors.Is(err, archive.ErrMissingVolume)
+}
+
+// unreadHead is why a file couldn't be read, or nil when all were. One that says when
+// its server is asked again comes first.
+func (b *builder) unreadHead() (why error) {
+	for _, err := range b.unreadHeads {
+		if why == nil || core.SourcePausedUntil(why).IsZero() {
+			why = err
+		}
+	}
+	return why
 }
 
 // builder builds a plan: it picks the main video and maps it.
@@ -306,6 +330,8 @@ type builder struct {
 	// wave. Keep confirmed head misses and tail numbering results for this build.
 	missingProbeHeads map[*postedFile]error
 	probedTailNumbers map[slotRef]tailNumber
+	// unreadHeads are the files whose first article failed for now.
+	unreadHeads map[*postedFile]error
 	// memberISOs are the other disc images of the archive planFor just planned,
 	// the further discs of a multi-disc release.
 	memberISOs        []*plan

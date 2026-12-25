@@ -44,6 +44,17 @@ func SourceRetryAt(err error) time.Time {
 	}
 }
 
+// SourcePausedUntil returns when Ether itself asks a source again that failed for
+// now, or a zero time for any other error. Nobody named that time, unlike
+// SourceRetryAt's: the source may be back sooner or later, and no viewer is told.
+func SourcePausedUntil(err error) time.Time {
+	var pause interface{ PausedUntil() time.Time }
+	if errors.As(err, &pause) {
+		return pause.PausedUntil()
+	}
+	return time.Time{}
+}
+
 // SourceRetryAssumed reports that SourceRetryAt is only when Ether asks again,
 // because the source refused without a time. A viewer is told no time then.
 func SourceRetryAssumed(err error) bool {

@@ -2091,6 +2091,7 @@ func (b *builder) unknownFilesExcept(skip map[*postedFile]bool, limit int) []*po
 // fast without downloading every volume's first segment.
 func (b *builder) identifyObfuscated(ctx context.Context) error {
 	b.missingProbeHeads = make(map[*postedFile]error)
+	b.unreadHeads = make(map[*postedFile]error)
 	b.probedTailNumbers = make(map[slotRef]tailNumber)
 	unknown := b.unknownFiles()
 	if len(unknown) == 0 {
@@ -2353,6 +2354,11 @@ func (b *builder) probeVolumeHeads(ctx context.Context, files []*postedFile) []v
 	if b.missingProbeHeads != nil && ctx.Err() == nil {
 		for i, pr := range probes {
 			pf := files[i]
+			if pr.err != nil && !IsRejection(pr.err) {
+				b.unreadHeads[pf] = pr.err
+			} else {
+				delete(b.unreadHeads, pf)
+			}
 			if pr.err == nil {
 				delete(b.missingProbeHeads, pf)
 			} else if pf.msgID(0) != "" && isMissing(pr.err) && !errors.Is(pr.err, ErrCorrupt) {
