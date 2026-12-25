@@ -405,6 +405,12 @@ func (k *kindMediaSource) BufferedAhead() int64 {
 	}
 	return 0
 }
+func (k *kindMediaSource) BufferedFrom(playID string, from int64) (int64, bool) {
+	if bs, ok := k.inner.(core.PlayheadBufferSource); ok {
+		return bs.BufferedFrom(playID, from)
+	}
+	return 0, false
+}
 func (k *kindMediaSource) SetPlaybackDuration(d time.Duration) {
 	if ps, ok := k.inner.(core.PlaybackDurationSetter); ok {
 		ps.SetPlaybackDuration(d)
