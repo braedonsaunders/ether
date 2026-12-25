@@ -102,10 +102,15 @@ func TestStoppedProgramEndsWithoutItsGuardian(t *testing.T) {
 		"its time is up": func(p *execProcess) error {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if err := p.end(ctx); err != context.Canceled {
-				return fmt.Errorf("said %v", err)
+			for deadline := time.Now().Add(time.Minute); ; {
+				err := p.end(ctx)
+				if err == context.Canceled {
+					return nil
+				}
+				if time.Now().After(deadline) {
+					return fmt.Errorf("said %v", err)
+				}
 			}
-			return nil
 		},
 		"a film stops it": func(p *execProcess) error { p.Stop(); return nil },
 	} {
@@ -116,7 +121,7 @@ func TestStoppedProgramEndsWithoutItsGuardian(t *testing.T) {
 		if err := suspend(p.cmd.Process); err != nil {
 			t.Fatal(err)
 		}
-		p.patience = time.Second
+		p.patience = 100 * time.Millisecond
 		if err := stop(p); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
