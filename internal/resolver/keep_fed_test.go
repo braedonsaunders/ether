@@ -267,6 +267,7 @@ func TestFedRowsAreJudgedAsSearched(t *testing.T) {
 			if err != nil || len(want) != 1 || want[0].Err != nil {
 				t.Fatalf("%+v, %v", want, err)
 			}
+			want[0].Answers = nil // only a search says that
 			s, idx := with()
 			got := s.RankFedForKeep(t.Context(), asked("1080p", title), c.rows, never)
 			if !reflect.DeepEqual(got, want) {
