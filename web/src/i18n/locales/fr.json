@@ -842,6 +842,7 @@
   "m_01bec34e6cc586": "Ajouter un service debrid",
   "m_01bec4a3238a9a": "Me prévenir aussi",
   "m_01bf072d286b53": "Choisissez une connexion pour un hôte. Ajoutez un point devant le domaine pour inclure ses sous-domaines.",
+  "m_01bf9022173a18": "La liste de suivi Trakt de {name} est pleine. Les modifications sont conservées dans Ether.",
   "m_01bfb1db3d1aee": "Ce qu’Ether a déjà fait",
   "m_01c10d3985be89": "Instance Zilean…",
   "m_01c1568339229c": "L",
@@ -5814,6 +5815,7 @@
   "m_0b88469d6ab150": "Titres avec une seule piste par langue. Il n’y a alors aucun choix à faire.",
   "m_0b89286f5e3247": "Utilise {actual} : le port {busy} est occupé par {program} sur cet ordinateur",
   "m_0b893061e41d18": "Aucune charge supplémentaire pour le serveur. Ether a besoin des repères de début et de fin de l’introduction fournis par ses sources.",
+  "m_0b894d1e7284db": "Afficher les favoris sous forme de liste de lecture dans Plex.",
   "m_0b89957d92189d": "Préparer l’épisode suivant à",
   "m_0b8a02d3546ed5": "Base de données inaccessible",
   "m_0b8a1ab0602588": "Aucune restauration récente à annuler.",
@@ -9122,6 +9124,7 @@
   "m_12005bc0caef60": "Épingler la release",
   "m_1200c51d7e8bcf": "Aucun serveur Plex n'a créé de vignettes pour ces fichiers.",
   "m_120302ede52e08": "Nécessite un ID client",
+  "m_12035eedc0d5c8": "Le cœur est la liste de suivi",
   "m_120361c07ab89b": {
     "many": "{count} de titres.",
     "one": "{count} titre.",

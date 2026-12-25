@@ -854,6 +854,7 @@
   "m_01bec34e6cc586": "Přidat službu debrid",
   "m_01bec4a3238a9a": "Upozornit i mě",
   "m_01bf072d286b53": "Zvolte připojení pro hostitele. Tečka před doménou zahrne i její subdomény.",
+  "m_01bf9022173a18": "Seznam k zhlédnutí na Traktu uživatele {name} je plný. Změny zůstávají v Etheru.",
   "m_01bfb1db3d1aee": "Co už Ether udělal",
   "m_01c10d3985be89": "Instance Zilean…",
   "m_01c1568339229c": "Š",
@@ -5932,6 +5933,7 @@
   "m_0b88469d6ab150": "Tituly s jedinou stopou titulků na jazyk, u kterých není z čeho vybírat.",
   "m_0b89286f5e3247": "Používá se {actual}: port {busy} na tomto počítači obsadil program {program}",
   "m_0b893061e41d18": "Bez další zátěže serveru. Ether potřebuje časy úvodu, které načítá ze zdrojů časových značek.",
+  "m_0b894d1e7284db": "Zobrazit oblíbené položky jako seznam skladeb v Plex.",
   "m_0b89957d92189d": "Připravit další epizodu při",
   "m_0b8a02d3546ed5": "Databáze je nedostupná",
   "m_0b8a1ab0602588": "Neexistuje žádné nedávné obnovení, které by bylo možné vrátit zpět.",
@@ -9308,6 +9310,7 @@
   "m_12005bc0caef60": "Připnout vydání",
   "m_1200c51d7e8bcf": "Žádný server Plex pro tyto soubory náhledy nevytvořil.",
   "m_120302ede52e08": "Vyžaduje ID klienta",
+  "m_12035eedc0d5c8": "Srdíčko je seznam k zhlédnutí",
   "m_120361c07ab89b": {
     "few": "{count} tituly.",
     "many": "{count} titulu.",

@@ -6350,7 +6350,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
           return json({ ok: true });
         }
         case "POST /me/trakt":
-          return json({ configured: true, connected: true, username: "samrivera" });
+          return json({
+            configured: true,
+            connected: true,
+            username: "samrivera",
+            ...(state.traktWatchlistFull.has(2) ? { watchlistFull: true } : {}),
+          });
         case "GET /me/season":
           return json(null);
         case "GET /me/season/prefs":

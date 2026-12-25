@@ -854,6 +854,7 @@
   "m_01bec34e6cc586": "Dodaj usługę debrid",
   "m_01bec4a3238a9a": "Powiadamiaj też mnie",
   "m_01bf072d286b53": "Wybierz połączenie dla hosta. Dodaj kropkę przed domeną, aby uwzględnić subdomeny.",
+  "m_01bf9022173a18": "Lista obserwowanych w Trakt użytkownika {name} jest pełna. Zmiany zostają w Etherze.",
   "m_01bfb1db3d1aee": "Co Ether już zrobił",
   "m_01c10d3985be89": "Instancja Zilean…",
   "m_01c1568339229c": "S",
@@ -5932,6 +5933,7 @@
   "m_0b88469d6ab150": "Tytuły z jedną ścieżką napisów na język, gdzie nie ma innych opcji.",
   "m_0b89286f5e3247": "Używany port {actual}: port {busy} jest zajęty przez program {program} na tym komputerze",
   "m_0b893061e41d18": "Bez dodatkowej pracy serwera. Ether potrzebuje czasu czołówki i odczytuje go ze źródeł znaczników.",
+  "m_0b894d1e7284db": "Pokaż ulubione jako listę odtwarzania w Plex.",
   "m_0b89957d92189d": "Przygotuj następny odcinek przy",
   "m_0b8a02d3546ed5": "Baza danych jest nieosiągalna",
   "m_0b8a1ab0602588": "Nie ma żadnego ostatniego przywracania do cofnięcia.",
@@ -9308,6 +9310,7 @@
   "m_12005bc0caef60": "Przypnij wydanie",
   "m_1200c51d7e8bcf": "Żaden serwer Plex nie utworzył miniatur tych plików.",
   "m_120302ede52e08": "Wymaga identyfikatora klienta",
+  "m_12035eedc0d5c8": "Serce to lista obserwowanych",
   "m_120361c07ab89b": {
     "few": "{count} tytuły.",
     "many": "{count} tytułów.",

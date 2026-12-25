@@ -830,6 +830,7 @@
   "m_01bec34e6cc586": "Debrid hizmeti ekle",
   "m_01bec4a3238a9a": "Bana da bildir",
   "m_01bf072d286b53": "Bir ana makine için bağlantı seçin. Alt alan adlarını dahil etmek için alan adının başına nokta koyun.",
+  "m_01bf9022173a18": "{name} adlı izleyicinin Trakt izleme listesi dolu. Değişiklikler Ether'de tutulur.",
   "m_01bfb1db3d1aee": "Ether’in zaten yaptıkları",
   "m_01c10d3985be89": "Zilean örneği…",
   "m_01c1568339229c": "G",
@@ -5698,6 +5699,7 @@
   "m_0b88469d6ab150": "Dil başına tek bir altyazısı olan, seçim yapılacak başka parçası bulunmayan içerikler.",
   "m_0b89286f5e3247": "{actual} kullanılıyor: {busy} bağlantı noktası bu bilgisayarda {program} tarafından kullanılıyor",
   "m_0b893061e41d18": "Sunucuya ek yük getirmez. Ether, açılış zamanlarını işaret kaynaklarından bulur.",
+  "m_0b894d1e7284db": "Favorileri Plex'te çalma listesi olarak göster.",
   "m_0b89957d92189d": "Sonraki bölümü şu noktada hazırla",
   "m_0b8a02d3546ed5": "Veritabanına ulaşılamıyor",
   "m_0b8a1ab0602588": "Geri alınacak yakın tarihli bir geri yükleme yok.",
@@ -8929,6 +8931,7 @@
   "m_12005bc0caef60": "Sürümü sabitle",
   "m_1200c51d7e8bcf": "Bu dosyalar için hiçbir Plex sunucusu küçük resim oluşturmadı.",
   "m_120302ede52e08": "Bir istemci kimliği gerekiyor",
+  "m_12035eedc0d5c8": "Kalp izleme listesidir",
   "m_120361c07ab89b": {
     "one": "{count} başlık.",
     "other": "{count} başlık."

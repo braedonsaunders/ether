@@ -25,7 +25,7 @@ const formatSources = (sources: string[]) =>
   Array.from(new Set(sources.map((s) => (s.startsWith("plex-community:") ? "plex-community" : s))));
 
 /** One viewer's watched-for titles: sync, check and remove (viewer profile › Watchlist). */
-export function ViewerWatchlist({ viewerId }: { viewerId: number }) {
+export function ViewerWatchlist({ viewerId, name }: { viewerId: number; name: string }) {
   const settings = useAsync(() => apiFetch<DiscoverySettings>("/discovery/settings"), []);
   const items = useAsync(
     (signal) => apiFetch<Item[]>(`/discovery/users/${viewerId}/`, { signal }),
@@ -172,7 +172,7 @@ export function ViewerWatchlist({ viewerId }: { viewerId: number }) {
       {status.data?.traktFull ? (
         <p role="status" className="flex items-center gap-1.5 text-sm text-warning">
           <AlertTriangle size={14} aria-hidden />
-          {t("Your Trakt watchlist is full. Changes are kept in Ether.")}
+          {t("{name}'s Trakt watchlist is full. Changes are kept in Ether.", { name })}
         </p>
       ) : status.data?.traktWriteError ? (
         <p role="status" className="flex items-center gap-1.5 text-sm text-warning">

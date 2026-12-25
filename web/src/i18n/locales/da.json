@@ -830,6 +830,7 @@
   "m_01bec34e6cc586": "Tilføj en debrid-tjeneste",
   "m_01bec4a3238a9a": "Giv mig også besked",
   "m_01bf072d286b53": "Vælg en forbindelse til en vært. Sæt et punktum foran domænet for at medtage underdomæner.",
+  "m_01bf9022173a18": "Trakt-overvågningslisten for {name} er fuld. Ændringer beholdes i Ether.",
   "m_01bfb1db3d1aee": "Hvad Ether allerede har gjort",
   "m_01c10d3985be89": "Zilean-instans…",
   "m_01c1568339229c": "B",
@@ -5698,6 +5699,7 @@
   "m_0b88469d6ab150": "Titler med ét undertekstspor pr. sprog, hvor der ikke er noget at vælge imellem.",
   "m_0b89286f5e3247": "Bruger {actual}: port {busy} er optaget af {program} på denne computer",
   "m_0b893061e41d18": "Ingen ekstra serverbelastning. Funktionen kræver tidspunkter for introer, som Ether slår op i sine markørkilder.",
+  "m_0b894d1e7284db": "Vis favoritter som en playliste i Plex.",
   "m_0b89957d92189d": "Forbered næste episode ved",
   "m_0b8a02d3546ed5": "Databasen kan ikke nås",
   "m_0b8a1ab0602588": "Der er ingen nylig gendannelse at fortryde.",
@@ -8938,6 +8940,7 @@
   "m_12005bc0caef60": "Fastgør udgivelse",
   "m_1200c51d7e8bcf": "Ingen Plex-server har lavet miniaturer til disse filer.",
   "m_120302ede52e08": "Kræver et klient-ID",
+  "m_12035eedc0d5c8": "Hjertet er overvågningslisten",
   "m_120361c07ab89b": {
     "one": "{count} titel.",
     "other": "{count} titler."

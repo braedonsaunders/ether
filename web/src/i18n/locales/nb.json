@@ -830,6 +830,7 @@
   "m_01bec34e6cc586": "Legg til en debrid-tjeneste",
   "m_01bec4a3238a9a": "Si fra til meg også",
   "m_01bf072d286b53": "Velg en tilkobling for en vert. Sett et punktum foran domenet for å inkludere underdomener.",
+  "m_01bf9022173a18": "Trakt-se-listen til {name} er full. Endringer beholdes i Ether.",
   "m_01bfb1db3d1aee": "Hva Ether allerede har gjort",
   "m_01c10d3985be89": "Zilean-forekomst…",
   "m_01c1568339229c": "B",
@@ -5698,6 +5699,7 @@
   "m_0b88469d6ab150": "Titler med ett undertekstspor per språk, der det ikke er noe å velge mellom.",
   "m_0b89286f5e3247": "Bruker {actual}: port {busy} er opptatt av {program} på denne datamaskinen",
   "m_0b893061e41d18": "Ingen ekstra serverbelastning. Det krever introtider som Ether slår opp i markørkildene sine.",
+  "m_0b894d1e7284db": "Vis favorittene som en spilleliste i Plex.",
   "m_0b89957d92189d": "Klargjør neste episode ved",
   "m_0b8a02d3546ed5": "Databasen kan ikke nås",
   "m_0b8a1ab0602588": "Det finnes ingen nylig gjenoppretting å angre.",
@@ -8938,6 +8940,7 @@
   "m_12005bc0caef60": "Fest utgivelse",
   "m_1200c51d7e8bcf": "Ingen Plex-server har laget miniatyrbilder for disse filene.",
   "m_120302ede52e08": "Trenger en klient-ID",
+  "m_12035eedc0d5c8": "Hjertet er se-listen",
   "m_120361c07ab89b": {
     "one": "{count} tittel.",
     "other": "{count} titler."

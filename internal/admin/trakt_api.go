@@ -29,6 +29,9 @@ type TraktStatus struct {
 	Device     *TraktDevice         `json:"device,omitempty"`
 	PortalURL  string               `json:"portalUrl,omitempty"`
 	Progress   *TraktProgressStatus `json:"progress,omitempty"`
+	// WatchlistFull is set on the viewer's own status (/api/me/trakt) while
+	// their Trakt watchlist is at its list limit.
+	WatchlistFull bool `json:"watchlistFull,omitempty"`
 }
 
 type TraktProgressStatus struct {
@@ -186,7 +189,15 @@ func (h *Handler) portalTraktCall(w http.ResponseWriter, r *http.Request, rateLi
 }
 
 func (h *Handler) portalTraktStatus(w http.ResponseWriter, r *http.Request) {
-	h.portalTraktCall(w, r, false, Trakt.Status)
+	h.portalTraktCall(w, r, false, func(t Trakt, ctx context.Context, uid int64) (TraktStatus, error) {
+		st, err := t.Status(ctx, uid)
+		// The signed-in viewer's own mark only. A failed read leaves it out:
+		// the Trakt connection is still shown.
+		if err == nil && st.Connected && h.deps.TraktWatchlistFull != nil {
+			st.WatchlistFull, _ = h.deps.TraktWatchlistFull(ctx, uid)
+		}
+		return st, err
+	})
 }
 
 func (h *Handler) portalTraktStart(w http.ResponseWriter, r *http.Request) {

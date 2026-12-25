@@ -6,13 +6,15 @@ import { t } from "../../i18n";
 type Props = {
   load: () => Promise<{ enabled: boolean }>;
   save: (enabled: boolean) => Promise<unknown>;
+  /** The owner sets it for a viewer in the console: the line is not "my". */
+  owner?: boolean;
 };
 
 /**
  * One viewer's "My heart is my watchlist" switch for Jellyfin and Emby apps.
  * Shown to the viewer on /me and to the owner on the viewer's Watchlist tab.
  */
-export function HeartWatchlist({ load, save }: Props) {
+export function HeartWatchlist({ load, save, owner }: Props) {
   const [enabled, setEnabled] = useState<boolean>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -42,17 +44,18 @@ export function HeartWatchlist({ load, save }: Props) {
       setBusy(false);
     }
   }
+  const line = owner ? t("The heart is the watchlist") : t("My heart is my watchlist");
   return (
     <SettingsSection title={t("Heart in Jellyfin and Emby")}>
       <SettingsRow
         setting="heart-is-watchlist"
-        title={t("My heart is my watchlist")}
+        title={line}
         description={t(
           "In Infuse, Jellyfin and Emby apps, the heart on a film or series adds it to the watchlist, and on an episode or season it adds the series. Favourites are kept and come back when this is off.",
         )}
         control={
           <Switch
-            aria-label={t("My heart is my watchlist")}
+            aria-label={line}
             checked={enabled ?? false}
             disabled={enabled === undefined || busy}
             onChange={() => void change()}

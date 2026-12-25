@@ -796,8 +796,9 @@ neither imports Trakt watchlists nor writes to them, and the owner's Plex
 watchlist feed is not copied to Trakt. When Trakt refuses a write, Ether keeps
 the change, tries again on the next sync and shows the error on the viewer's
 profile under **Lists › Watchlist**. When Trakt refuses because the viewer's account is at
-its list limit, that tab says **Your Trakt watchlist is full. Changes are kept
-in Ether.** Ether then stops retrying that viewer's changes: a new add waits
+its list limit, that tab says **{name}'s Trakt watchlist is full. Changes are
+kept in Ether.**, and the viewer reads **Your Trakt watchlist is full. Changes
+are kept in Ether.** under **Trakt** at **/ether/me**. Ether then stops retrying that viewer's changes: a new add waits
 without being sent, except one add a day, and a removal is sent once and,
 if Trakt refuses it, waits. Up to 1,000 adds wait; a
 removal of a title on Trakt always waits, since it can only free room, and
@@ -825,8 +826,8 @@ replaces one that already waits, and no other change is kept for Trakt.
 
 **My heart is my watchlist** is a per-viewer switch, off by default. Viewers
 turn it on at **/ether/me**; the owner sets it on the viewer's profile under
-**Lists › Watchlist**. On both pages it is on the **Heart in Jellyfin and
-Emby** card. While it is on, in Infuse, Jellyfin Web, Jellyfin for
+**Lists › Watchlist**, where it reads **The heart is the watchlist**. On both
+pages it is on the **Heart in Jellyfin and Emby** card. While it is on, in Infuse, Jellyfin Web, Jellyfin for
 Android TV and other Jellyfin or Emby apps, the heart on a film or series adds
 it to or removes it from that viewer's Ether watchlist, and the heart on a
 season or episode does the same for its series. Hearts and favourites lists in

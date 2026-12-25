@@ -5,6 +5,7 @@ import {
   SettingsSection,
   Spinner,
 } from "@braedonsaunders/appkit-ui";
+import { AlertTriangle } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { CopyButton } from "../../components/CopyButton";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -179,6 +180,13 @@ function PortalTraktSession({ token }: { token: string }) {
           )
         }
       />
+
+      {status.connected && status.watchlistFull ? (
+        <p role="status" className="flex items-center gap-1.5 px-5 py-3 text-sm text-warning">
+          <AlertTriangle size={14} aria-hidden />
+          {t("Your Trakt watchlist is full. Changes are kept in Ether.")}
+        </p>
+      ) : null}
 
       {error ? (
         <div className="px-5 py-3">

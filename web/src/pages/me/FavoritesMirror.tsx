@@ -6,8 +6,10 @@ import { t } from "../../i18n";
 type Props = {
   load: () => Promise<{ enabled: boolean }>;
   save: (enabled: boolean) => Promise<unknown>;
+  /** The owner sets it for a viewer in the console: the line is not "my". */
+  owner?: boolean;
 };
-export function FavoritesMirror({ load, save }: Props) {
+export function FavoritesMirror({ load, save, owner }: Props) {
   const [enabled, setEnabled] = useState<boolean>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -37,15 +39,18 @@ export function FavoritesMirror({ load, save }: Props) {
       setBusy(false);
     }
   }
+  const line = owner
+    ? t("Show favourites as a playlist in Plex.")
+    : t("Show my favourites as a playlist in Plex.");
   return (
     <SettingsSection title={t("Favorites in Plex")}>
       <SettingsRow
         setting="me-favourites-playlist"
-        title={t("Show my favourites as a playlist in Plex.")}
+        title={line}
 
         control={
           <Switch
-            aria-label={t("Show my favourites as a playlist in Plex.")}
+            aria-label={line}
             checked={enabled ?? false}
             disabled={enabled === undefined || busy}
             onChange={() => void change()}

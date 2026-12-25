@@ -830,6 +830,7 @@
   "m_01bec34e6cc586": "Lägg till en debrid-tjänst",
   "m_01bec4a3238a9a": "Berätta för mig också",
   "m_01bf072d286b53": "Välj en anslutning för en värd. Sätt en punkt före domänen för att inkludera underdomäner.",
+  "m_01bf9022173a18": "Bevakningslistan på Trakt för {name} är full. Ändringar sparas i Ether.",
   "m_01bfb1db3d1aee": "Vad Ether redan har gjort",
   "m_01c10d3985be89": "Zilean-instans…",
   "m_01c1568339229c": "B",
@@ -5698,6 +5699,7 @@
   "m_0b88469d6ab150": "Titlar som bara har ett undertextspår per språk och därför saknar alternativ.",
   "m_0b89286f5e3247": "Använder {actual}: port {busy} upptas av {program} på den här datorn",
   "m_0b893061e41d18": "Ingen extra serverbelastning. Introtiderna måste finnas tillgängliga från Ethers källor för tidsmarkeringar.",
+  "m_0b894d1e7284db": "Visa favoriter som en spellista i Plex.",
   "m_0b89957d92189d": "Förbered nästa avsnitt vid",
   "m_0b8a02d3546ed5": "Databasen kan inte nås",
   "m_0b8a1ab0602588": "Det finns ingen nylig återställning att ångra.",
@@ -8938,6 +8940,7 @@
   "m_12005bc0caef60": "Fäst release",
   "m_1200c51d7e8bcf": "Ingen Plex-server har skapat miniatyrer för de här filerna.",
   "m_120302ede52e08": "Kräver ett klient-ID",
+  "m_12035eedc0d5c8": "Hjärtat är bevakningslistan",
   "m_120361c07ab89b": {
     "one": "{count} titel.",
     "other": "{count} titlar."

@@ -18,7 +18,7 @@ it("lets an owner update the selected viewer's Plex playlist setting", async () 
   const { renderApp } = await import("./harness");
   const { fake } = renderApp("/viewers/2/lists");
   const toggle = await screen.findByRole("switch", {
-    name: "Show my favourites as a playlist in Plex.",
+    name: "Show favourites as a playlist in Plex.",
   });
   await waitFor(() => expect(toggle).toBeChecked());
   fireEvent.click(toggle);

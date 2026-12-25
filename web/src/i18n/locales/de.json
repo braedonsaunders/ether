@@ -830,6 +830,7 @@
   "m_01bec34e6cc586": "Debrid-Dienst hinzufügen",
   "m_01bec4a3238a9a": "Mich ebenfalls benachrichtigen",
   "m_01bf072d286b53": "Wähle eine Verbindung für einen Host. Ein Punkt vor der Domain schließt ihre Subdomains ein.",
+  "m_01bf9022173a18": "Die Trakt-Merkliste von {name} ist voll. Änderungen bleiben in Ether erhalten.",
   "m_01bfb1db3d1aee": "Was Ether bereits getan hat",
   "m_01c10d3985be89": "Zilean-Instanz…",
   "m_01c1568339229c": "B",
@@ -5698,6 +5699,7 @@
   "m_0b88469d6ab150": "Bei Titeln mit nur einer Spur pro Sprache gibt es nichts auszuwählen.",
   "m_0b89286f5e3247": "Verwendet {actual}: Port {busy} ist auf diesem Computer durch {program} belegt",
   "m_0b893061e41d18": "Keine zusätzliche Serverlast. Ether braucht dafür die Zeitmarken für Vorspann und Rückblick aus seinen Quellen.",
+  "m_0b894d1e7284db": "Favoriten als Playlist in Plex anzeigen.",
   "m_0b89957d92189d": "Nächste Episode vorbereiten bei",
   "m_0b8a02d3546ed5": "Datenbank nicht erreichbar",
   "m_0b8a1ab0602588": "Es gibt keine kürzliche Wiederherstellung zum Rückgängigmachen.",
@@ -8938,6 +8940,7 @@
   "m_12005bc0caef60": "Release anheften",
   "m_1200c51d7e8bcf": "Kein Plex-Server hat Vorschaubilder für diese Dateien erstellt.",
   "m_120302ede52e08": "Braucht eine Client-ID",
+  "m_12035eedc0d5c8": "Das Herz ist die Merkliste",
   "m_120361c07ab89b": {
     "one": "{count} Titel.",
     "other": "{count} Titel."

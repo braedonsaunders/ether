@@ -68,6 +68,14 @@ func (s *Service) traktStatus(ctx context.Context, userID int64) (traktStatus, e
 	return st, err
 }
 
+// TraktWatchlistFull reports whether the viewer's Trakt watchlist is marked
+// full: Trakt refused a write at the account's list limit and none has
+// succeeded since.
+func (s *Service) TraktWatchlistFull(ctx context.Context, userID int64) (bool, error) {
+	st, err := s.traktStatus(ctx, userID)
+	return st.Full, err
+}
+
 // traktWritesOn reports whether Ether writes watchlist changes to Trakt at
 // all: only while the household "Trakt watchlists" source is on.
 func (s *Service) traktWritesOn(ctx context.Context) (bool, error) {

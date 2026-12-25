@@ -461,6 +461,7 @@ func (a *App) buildAdmin() http.Handler {
 		OwnerArtwork:          a.artwork,
 		PlexWatch:             a.plexWatchAPI(),
 		Trakt:                 a.traktAPI(),
+		TraktWatchlistFull:    a.traktWatchlistFull,
 		PlexServers:           a.plexServersAPI(),
 		MediaServers:          a.mediaServers,
 		SharePlexViewer:       a.sharePlexViewer,

@@ -10,6 +10,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/trakt"
 )
 
+// traktWatchlistFull reports whether the viewer's Trakt watchlist is marked
+// full, for the viewer's own page.
+func (a *App) traktWatchlistFull(ctx context.Context, userID int64) (bool, error) {
+	if a.watchlist == nil {
+		return false, nil
+	}
+	return a.watchlist.TraktWatchlistFull(ctx, userID)
+}
+
 func (a *App) traktAPI() admin.Trakt {
 	if a.trakt == nil {
 		return nil

@@ -830,6 +830,7 @@
   "m_01bec34e6cc586": "Add a debrid service",
   "m_01bec4a3238a9a": "Tell me too",
   "m_01bf072d286b53": "Choose a connection for a host. Start a domain with a dot to include its subdomains.",
+  "m_01bf9022173a18": "{name}'s Trakt watchlist is full. Changes are kept in Ether.",
   "m_01bfb1db3d1aee": "What Ether already did",
   "m_01c10d3985be89": "Zilean instance…",
   "m_01c1568339229c": "W",
@@ -5702,6 +5703,7 @@
   "m_0b88469d6ab150": "Titles with a single subtitle track per language, where there is nothing to choose between.",
   "m_0b89286f5e3247": "Using {actual}: port {busy} is taken by {program} on this computer",
   "m_0b893061e41d18": "No extra server load. It needs intro times, which Ether looks up from its marker sources.",
+  "m_0b894d1e7284db": "Show favourites as a playlist in Plex.",
   "m_0b89957d92189d": "Prepare next episode at",
   "m_0b8a02d3546ed5": "Database unreachable",
   "m_0b8a1ab0602588": "There is no recent restore to undo.",
@@ -8945,6 +8947,7 @@
   "m_12005bc0caef60": "Pin release",
   "m_1200c51d7e8bcf": "No Plex server has made thumbnails for these files.",
   "m_120302ede52e08": "Needs a client ID",
+  "m_12035eedc0d5c8": "The heart is the watchlist",
   "m_120361c07ab89b": {
     "one": "{count} title.",
     "other": "{count} titles."

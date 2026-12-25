@@ -830,6 +830,7 @@
   "m_01bec34e6cc586": "Lisää debrid-palvelu",
   "m_01bec4a3238a9a": "Kerro myös minulle",
   "m_01bf072d286b53": "Valitse isännän yhteys. Lisää verkkotunnuksen alkuun piste, jos haluat sisällyttää aliverkkotunnukset.",
+  "m_01bf9022173a18": "Käyttäjän {name} Trakt-seurantalista on täynnä. Muutokset säilyvät Etherissä.",
   "m_01bfb1db3d1aee": "Mitä Ether on jo tehnyt",
   "m_01c10d3985be89": "Zilean-instanssi…",
   "m_01c1568339229c": "L",
@@ -5698,6 +5699,7 @@
   "m_0b88469d6ab150": "Nimikkeet, joilla on vain yksi tekstitysraita kullekin kielelle, joten valittavaa ei ole.",
   "m_0b89286f5e3247": "Käytössä {actual}: portti {busy} on ohjelman {program} varauksessa tällä tietokoneella",
   "m_0b893061e41d18": "Ei lisää palvelimen kuormitusta. Tarvitsee introjen ajat, jotka Ether hakee merkintälähteistään.",
+  "m_0b894d1e7284db": "Näytä suosikit soittolistana Plexissä.",
   "m_0b89957d92189d": "Valmistele seuraava jakso kohdassa",
   "m_0b8a02d3546ed5": "Tietokantaan ei saada yhteyttä",
   "m_0b8a1ab0602588": "Kumottavaa tuoretta palautusta ei ole.",
@@ -8938,6 +8940,7 @@
   "m_12005bc0caef60": "Kiinnitä julkaisu",
   "m_1200c51d7e8bcf": "Mikään Plex-palvelin ei ole luonut pikkukuvia näistä tiedostoista.",
   "m_120302ede52e08": "Tarvitsee asiakastunnuksen",
+  "m_12035eedc0d5c8": "Sydän on seurantalista",
   "m_120361c07ab89b": {
     "one": "{count} nimike.",
     "other": "{count} nimikettä."

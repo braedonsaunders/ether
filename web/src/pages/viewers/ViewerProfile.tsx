@@ -442,9 +442,9 @@ export default function ViewerProfile() {
               />
               {listTab === "watchlist" ? (
                 <>
-                  <ViewerWatchlist viewerId={id} />
-                  <FavoritesMirror load={loadFavorites} save={saveFavorites} />
-                  <HeartWatchlist load={loadHeart} save={saveHeart} />
+                  <ViewerWatchlist viewerId={id} name={v?.title ?? ""} />
+                  <FavoritesMirror owner load={loadFavorites} save={saveFavorites} />
+                  <HeartWatchlist owner load={loadHeart} save={saveHeart} />
                 </>
               ) : listTab === "alerts" ? (
                 <FavoriteEpisodeAlerts load={loadAlerts} />

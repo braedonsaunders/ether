@@ -842,6 +842,7 @@
   "m_01bec34e6cc586": "Adicionar um serviço debrid",
   "m_01bec4a3238a9a": "Avisar-me também",
   "m_01bf072d286b53": "Escolha uma conexão para um host. Adicione um ponto antes do domínio para incluir os subdomínios.",
+  "m_01bf9022173a18": "A lista para assistir do Trakt de {name} está cheia. As alterações ficam salvas no Ether.",
   "m_01bfb1db3d1aee": "O que o Ether já fez",
   "m_01c10d3985be89": "Instância do Zilean…",
   "m_01c1568339229c": "L",
@@ -5814,6 +5815,7 @@
   "m_0b88469d6ab150": "Títulos com uma única faixa de legenda em cada idioma, sem outras opções.",
   "m_0b89286f5e3247": "Usando {actual}: a porta {busy} está ocupada por {program} neste computador",
   "m_0b893061e41d18": "Sem trabalho extra para o servidor. O Ether precisa dos tempos da abertura, que consulta nas fontes de marcadores.",
+  "m_0b894d1e7284db": "Mostrar os favoritos como uma playlist no Plex.",
   "m_0b89957d92189d": "Preparar próximo episódio em",
   "m_0b8a02d3546ed5": "Banco de dados inacessível",
   "m_0b8a1ab0602588": "Não há nenhuma restauração recente para desfazer.",
@@ -9122,6 +9124,7 @@
   "m_12005bc0caef60": "Fixar release",
   "m_1200c51d7e8bcf": "Nenhum servidor Plex criou miniaturas para esses arquivos.",
   "m_120302ede52e08": "Precisa de um ID de cliente",
+  "m_12035eedc0d5c8": "O coração é a lista para assistir",
   "m_120361c07ab89b": {
     "many": "{count} títulos.",
     "one": "{count} título.",

@@ -842,6 +842,7 @@
   "m_01bec34e6cc586": "Aggiungi un servizio debrid",
   "m_01bec4a3238a9a": "Avvisami anche",
   "m_01bf072d286b53": "Scegli una connessione per un host. Anteponi un punto al dominio per includere i sottodomini.",
+  "m_01bf9022173a18": "La watchlist di Trakt di {name} è piena. Le modifiche restano in Ether.",
   "m_01bfb1db3d1aee": "Cosa ha già fatto Ether",
   "m_01c10d3985be89": "Istanza Zilean…",
   "m_01c1568339229c": "L",
@@ -5814,6 +5815,7 @@
   "m_0b88469d6ab150": "Per quei titoli che hanno una sola traccia per lingua, non c’è alcuna scelta da fare.",
   "m_0b89286f5e3247": "In uso {actual}: la porta {busy} è occupata da {program} su questo computer",
   "m_0b893061e41d18": "Nessun carico aggiuntivo per il server. Servono gli intervalli delle introduzioni che Ether cerca nelle fonti dei marcatori.",
+  "m_0b894d1e7284db": "Mostra i preferiti come playlist in Plex.",
   "m_0b89957d92189d": "Prepara l'episodio successivo al",
   "m_0b8a02d3546ed5": "Database irraggiungibile",
   "m_0b8a1ab0602588": "Non c'è alcun ripristino recente da annullare.",
@@ -9122,6 +9124,7 @@
   "m_12005bc0caef60": "Fissa la release",
   "m_1200c51d7e8bcf": "Nessun server Plex ha creato miniature per questi file.",
   "m_120302ede52e08": "Richiede un ID client",
+  "m_12035eedc0d5c8": "Il cuore è la watchlist",
   "m_120361c07ab89b": {
     "many": "{count} titoli.",
     "one": "{count} titolo.",

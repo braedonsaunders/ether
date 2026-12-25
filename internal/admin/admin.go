@@ -431,6 +431,10 @@ type Deps struct {
 	// Trakt is the per-viewer Trakt OAuth device-code integration.
 	// Nil answers 503.
 	Trakt Trakt
+	// TraktWatchlistFull reports whether a viewer's Trakt watchlist is marked
+	// full. It is read only for the signed-in viewer on /api/me/trakt.
+	// Optional.
+	TraktWatchlistFull func(context.Context, int64) (bool, error)
 
 	// Prerolls backs /api/admin/prerolls*. Nil hides the routes.
 	Prerolls Prerolls
