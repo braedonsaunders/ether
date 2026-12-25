@@ -91,13 +91,13 @@ func (c *Catalog) keptSearchTotal(slot searchTotalSlot) (keptSearchTotal, bool) 
 	return kept, ok && kept.gen == slot.want.gen && kept.minute == slot.want.minute && kept.rules == slot.want.rules
 }
 
-// keepSearchTotal keeps what page was counted with, unless something was written meanwhile.
-func (c *Catalog) keepSearchTotal(ctx context.Context, slot searchTotalSlot, page core.CanonicalSearchPage) {
+// keepSearchTotal keeps a total just counted, unless something was written meanwhile.
+func (c *Catalog) keepSearchTotal(ctx context.Context, slot searchTotalSlot, counted keptSearchTotal) {
 	if rules, err := viewerpolicy.Read(ctx, c.metadataReader(ctx)); err != nil || rules != slot.want.rules || c.writeGen.Load() != slot.want.gen {
 		return
 	}
 	kept := slot.want
-	kept.total, kept.exact, kept.named = page.Total, page.ExactTitlePrefix, page.Named
+	kept.total, kept.exact, kept.named = counted.total, counted.exact, counted.named
 	c.searchTotals.mu.Lock()
 	defer c.searchTotals.mu.Unlock()
 	if c.searchTotals.m == nil || len(c.searchTotals.m) >= maxKeptSearchTotals {

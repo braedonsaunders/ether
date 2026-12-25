@@ -591,6 +591,15 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			kept, known = c.keptSearchTotal(slot)
 		}
 	}
+	if !known && creditYear == 0 && episodeParents.sql == "" && len(keys) == 0 && anchor == 0 {
+		perftrace.CatalogueBranchPhase(ctx, "child_total")
+		if kept, known, err = c.readTotalByKind(ctx, query, filters, pluginRanks, countArms, rankSQL); err != nil {
+			return page, err
+		}
+		if known && keeps {
+			c.keepSearchTotal(ctx, slot, kept)
+		}
+	}
 	if known {
 		page.Total, page.ExactTitlePrefix, page.Named = kept.total, kept.exact, kept.named
 	}
@@ -665,7 +674,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 	}
 	if keeps && !known {
-		c.keepSearchTotal(ctx, slot, page)
+		c.keepSearchTotal(ctx, slot, keptSearchTotal{total: page.Total, exact: page.ExactTitlePrefix, named: page.Named})
 	}
 	members := frequency.live
 	if members == nil {

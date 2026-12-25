@@ -253,6 +253,7 @@ type Catalog struct {
 	ownerCollectionLabels bool
 	commonWordTitles      int // see minCommonWordTitles
 	searchTotals          keptSearchTotals
+	childTotalsAlone      bool // tests: look at each season and episode
 	libraryMembership     libraryMembershipCache
 	networkPresenceMemo   networkPresenceCache
 	playbackPins          atomic.Pointer[func(core.RatingKey) bool]
