@@ -870,7 +870,7 @@ func (c *librariesConsole) handler() http.Handler {
 			return
 		}
 		lib := core.Library{Source: core.LibraryCatalog, MediaType: body.MediaType, Sources: body.Sources}
-		if err := c.app.validateCatalogueSources(r.Context(), lib, body.Sources); err != nil {
+		if err := c.app.validateCatalogueSources(r.Context(), lib, body.Sources, nil); err != nil {
 			libError(w, 400, err.Error())
 			return
 		}
@@ -945,7 +945,7 @@ func (c *librariesConsole) handler() http.Handler {
 		}
 		if len(body.Sources) > 0 && body.CollectionID == 0 {
 			candidate := core.Library{MediaType: media, Source: core.LibraryCatalog}
-			if err := c.app.validateCatalogueSources(r.Context(), candidate, body.Sources); err != nil {
+			if err := c.app.validateCatalogueSources(r.Context(), candidate, body.Sources, nil); err != nil {
 				libError(w, 400, err.Error())
 				return
 			}
@@ -1150,7 +1150,7 @@ func (c *librariesConsole) handler() http.Handler {
 				libError(w, 400, "This library keeps its original integration source")
 				return
 			}
-			if err := c.app.validateCatalogueSources(ctx, lib, *body.Sources); err != nil {
+			if err := c.app.validateCatalogueSources(ctx, lib, *body.Sources, lib.Sources); err != nil {
 				libError(w, 400, err.Error())
 				return
 			}
