@@ -112,32 +112,3 @@ func (p Preference) SameRegion(country string) bool {
 	region, _ := language.Make(p.Locale).Region()
 	return strings.EqualFold(region.String(), country)
 }
-
-// PickLogo selects a logo in the viewer's language and country, then in the
-// original language, then a textless one, then the stored path. A logo in the
-// viewer's language made for another country carries another title (fr-CA for
-// a fr-FR viewer), so it is never used unless it is the original one.
-func PickLogo[T any](p Preference, items []T, canonical string, candidate func(T) (path, locale, country string)) string {
-	best, rank := canonical, 0
-	for _, item := range items {
-		path, locale, country := candidate(item)
-		if path == "" {
-			continue
-		}
-		r := 0
-		switch {
-		case locale == "":
-			r = 1
-		case match(p.Locale, Locale(locale)) && p.SameRegion(country):
-			r = 3
-		case match(p.Original, Locale(locale)):
-			r = 2
-		case match(p.Locale, Locale(locale)) && path == canonical && rank == 0:
-			best = ""
-		}
-		if r > rank {
-			best, rank = path, r
-		}
-	}
-	return best
-}
