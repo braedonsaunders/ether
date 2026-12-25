@@ -227,8 +227,10 @@ var errIntegrityDeferred = errors.New("database check deferred until the SQLite 
 // A full SQLite integrity reader pins a snapshot. Upgrade chunks can hit
 // their WAL hold before the scan reaches its own WAL-growth cutoff.
 func (a *App) databaseIntegrityDeferred(ctx context.Context) bool {
+	// Returning the space of an upgrade can take weeks where somebody always
+	// watches. The check waits a day for it, as a backup does.
 	return a.db != nil && store.DialectOf(a.db) == store.SQLite &&
-		(a.upgradeSpacePending.Load() || store.OnlineUpgrade(ctx, a.db).Pending())
+		(store.OnlineUpgrade(ctx, a.db).Pending() || a.upgradeSpaceDefersBackup(ctx, time.Now()))
 }
 
 func (a *App) databaseUpgrade() *databaseUpgrade {

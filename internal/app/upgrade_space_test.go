@@ -73,6 +73,10 @@ func TestScheduledBackupYieldsToUpgradeSpaceReturn(t *testing.T) {
 		}
 	}
 	pass(0)
+	// So does the full check, which decides what becomes of the copy from before the upgrade.
+	if !a.databaseIntegrityDeferred(ctx) {
+		t.Fatal("the full check does not wait for the space return")
+	}
 	if _, err := a.requestMaintenance(ctx, "backup", true); err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +84,12 @@ func TestScheduledBackupYieldsToUpgradeSpaceReturn(t *testing.T) {
 	resetDue()
 	stale := now.Add(-24 * time.Hour)
 	if err := os.Chtimes(marker, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if a.databaseIntegrityDeferred(ctx) {
+		t.Fatal("the full check waits for the space return for more than a day")
+	}
+	if err := a.saveMaintenance(ctx, "database", now, now.Add(time.Hour), "", nil); err != nil {
 		t.Fatal(err)
 	}
 	pass(2)
