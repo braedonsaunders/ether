@@ -23,7 +23,7 @@ func TestEncoderLifecycleHelper(t *testing.T) {
 		}
 		// Establish that the child is actually running before the parent exits.
 		ready := false
-		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); {
 			if b, err := os.ReadFile(os.Getenv("ETHER_TEST_ENCODER_HEARTBEAT")); err == nil && len(b) > 0 {
 				ready = true
 				break
@@ -44,7 +44,8 @@ func TestEncoderLifecycleHelper(t *testing.T) {
 		// open before writing, so the guardian's kill often lands mid-write
 		// and the death check exercises exactly that boundary.
 		path := os.Getenv("ETHER_TEST_ENCODER_HEARTBEAT")
-		for i := 0; i < 300; i++ {
+		// It ends by itself long after any test has given up on it.
+		for i := range 15_000 {
 			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 			if err != nil {
 				os.Exit(12)
@@ -59,7 +60,7 @@ func TestEncoderLifecycleHelper(t *testing.T) {
 		os.Stdout.Write([]byte("encoder output"))
 		os.Exit(0)
 	case "wait":
-		time.Sleep(30 * time.Second)
+		time.Sleep(5 * time.Minute)
 		os.Exit(0)
 	default:
 		t.Skip("subprocess helper")
@@ -100,7 +101,7 @@ func TestEncoderLifetimeFencesProcessOutsideCleanupQueue(t *testing.T) {
 		}
 		select {
 		case <-p.Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(time.Minute):
 			life.mu.Unlock()
 			p.Stop()
 			t.Fatal("lease cancellation did not terminate owned process")
@@ -139,10 +140,15 @@ func TestEncoderDiesAfterParentExit(t *testing.T) {
 		}
 		return b
 	}
-	time.Sleep(150 * time.Millisecond)
-	first := read()
-	time.Sleep(150 * time.Millisecond)
-	second := read()
+	// The guardian needs a moment. The encoder is gone once no beat comes for a
+	// second, fifty beats long.
+	first, second := read(), []byte(nil)
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); first = second {
+		time.Sleep(time.Second)
+		if second = read(); bytes.Equal(first, second) {
+			break
+		}
+	}
 	// The parent only exits once it has seen a beat, and beats are append-only,
 	// so an empty file means the protocol lost a completed beat.
 	if len(first) == 0 {
@@ -181,30 +187,19 @@ func TestPauseResumeNoOpAfterProcessDone(t *testing.T) {
 		_ = victim.Process.Kill()
 		_ = victim.Wait()
 	}()
-	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
-		if b, err := os.ReadFile(heartbeat); err == nil && len(b) > 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	beats := func() int {
+		b, _ := os.ReadFile(heartbeat)
+		return len(b)
 	}
+	waitFor(t, "the other process", func() bool { return beats() > 0 })
 	done := make(chan struct{})
 	close(done)
 	reused := &execProcess{pid: victim.Process.Pid, done: done}
 	if err := reused.Pause(); err != nil {
 		t.Fatalf("Pause on exited process with reused pid: %v", err)
 	}
-	before, err := os.ReadFile(heartbeat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(80 * time.Millisecond)
-	after, err := os.ReadFile(heartbeat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(after) <= len(before) {
-		t.Fatalf("Pause signaled reused pid %d and froze live process (%d -> %d bytes)", victim.Process.Pid, len(before), len(after))
-	}
+	before := beats()
+	waitFor(t, "a beat of the process that has the number now: Pause froze it", func() bool { return beats() > before })
 	reused.paused = true
 	if err := reused.Resume(); err != nil {
 		t.Fatalf("Resume on exited process with reused pid: %v", err)

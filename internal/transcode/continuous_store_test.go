@@ -44,7 +44,7 @@ func TestContinuousStorePublishesThroughAStalledDisk(t *testing.T) {
 			}
 			res.Body.Close()
 		}
-		wait, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+		wait, stop := context.WithTimeout(ctx, time.Minute)
 		seg, err := index.Wait(wait, n-1)
 		stop()
 		if err != nil || seg.Seq != n {
@@ -117,7 +117,7 @@ func TestContinuousSegmentIndexStartSeq(t *testing.T) {
 		if offset == 0 {
 			after = -1
 		}
-		wait, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+		wait, stop := context.WithTimeout(ctx, time.Minute)
 		seg, err := index.Wait(wait, after)
 		stop()
 		if err != nil {

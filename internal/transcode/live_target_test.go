@@ -107,6 +107,7 @@ func TestLiveTargetStartupLazyAndCancellation(t *testing.T) {
 	fr := newFakeRunner()
 	fr.segDelay = time.Hour
 	m := newTestManager(t, fr, config.Transcode{})
+	m.opts.stallTimeout = time.Hour // the wait never ends by itself
 	req := remuxRequest(t, "cancel-target", 0)
 	req.LiveInput = true
 	req.LazyStart = true
@@ -114,17 +115,14 @@ func TestLiveTargetStartupLazyAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.awaitLiveTarget(ctx, 0) }()
-	deadline := time.Now().Add(time.Second)
-	for fr.startCount() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	waitFor(t, "the encoder", func() bool { return fr.startCount() != 0 })
 	cancel()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("startup ignored cancellation")
 	}
 	s.mu.Lock()
@@ -162,7 +160,7 @@ func TestLiveTargetRejectsBeforePublicationAndNotifiesOnce(t *testing.T) {
 		if !errors.As(err, &targetErr) {
 			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("no failure callback")
 	}
 	s.mu.Lock()

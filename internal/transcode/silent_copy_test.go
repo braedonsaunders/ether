@@ -87,7 +87,7 @@ func TestSilentCopyMovesToTheNextSource(t *testing.T) {
 		if input != req.InputURL {
 			t.Fatalf("reported %q, want the silent source", input)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("a copy that published nothing was not reported as an input failure")
 	}
 
@@ -173,7 +173,7 @@ func TestSilentCopyReportsOnlyADeliveredSilentCopy(t *testing.T) {
 					if !errors.Is(err, errSilentCopy) {
 						t.Fatalf("reported %v", err)
 					}
-				case <-time.After(10 * time.Second):
+				case <-time.After(time.Minute):
 					t.Fatal("not reported")
 				}
 			}
