@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -255,5 +256,75 @@ func TestNetworkStuckMountDoesNotWedgeLaterScans(t *testing.T) {
 		case <-time.After(limit):
 			t.Fatalf("scan %d hung: abandoned calls wedged the device's I/O slots", scan)
 		}
+	}
+}
+
+// Slow calls with answered ones between them must not add up to giving up.
+func TestNetworkSeparateTimeoutsDoNotGiveUp(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"F0", "F1-stuck", "F2", "F3-stuck", "F4", "F5-stuck", "F6"} {
+		writeOld(t, filepath.Join(root, d, d+".mkv"), d)
+	}
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	st := newMemState()
+	s := newScanner(st, root)
+	s.classOverride = ClassNetwork
+	s.NetworkCallTimeout = 200 * time.Millisecond
+	// Folders are walked in name order, so answered ones sit between the
+	// stuck ones. The walk's stat of a stuck folder hangs; it is the second,
+	// after the loop check in its parent's listing.
+	var mu sync.Mutex
+	calls := map[string]int{}
+	s.statDirFn = func(abs string) (os.FileInfo, error) {
+		if b := filepath.Base(abs); strings.HasSuffix(b, "-stuck") {
+			mu.Lock()
+			calls[b]++
+			second := calls[b] == 2
+			mu.Unlock()
+			if second {
+				<-stuck
+			}
+		}
+		return os.Stat(abs)
+	}
+	sum, err := s.ScanRoot(context.Background(), "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TimedOut != 3 {
+		t.Fatalf("TimedOut = %d, want 3", sum.TimedOut)
+	}
+	if got := st.drain(); len(got) != 4 {
+		t.Fatalf("changes = %+v, want the four folders that answered", got)
+	}
+}
+
+// A file whose stat never returns is counted, so the runner can report it.
+func TestNetworkFileStatThatNeverReturnsIsCounted(t *testing.T) {
+	root := t.TempDir()
+	writeOld(t, filepath.Join(root, "good.mkv"), "g")
+	writeOld(t, filepath.Join(root, "stuck.mkv"), "s")
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	st := newMemState()
+	s := newScanner(st, root)
+	s.classOverride = ClassNetwork
+	s.NetworkCallTimeout = 200 * time.Millisecond
+	s.statDirFn = func(abs string) (os.FileInfo, error) {
+		if filepath.Base(abs) == "stuck.mkv" {
+			<-stuck
+		}
+		return os.Stat(abs)
+	}
+	sum, err := s.ScanRoot(context.Background(), "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TimedOut != 1 || !sum.Incomplete {
+		t.Fatalf("summary = TimedOut %d Incomplete %v, want 1 and true", sum.TimedOut, sum.Incomplete)
+	}
+	if got := st.drain(); len(got) != 1 || got[0].Entry.RelPath != "good.mkv" {
+		t.Fatalf("changes = %+v, want only good.mkv", got)
 	}
 }

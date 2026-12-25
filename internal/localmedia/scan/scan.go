@@ -268,7 +268,7 @@ type Summary struct {
 	BrokenLinkCount     int
 	RejectedLinkTargets []string
 	Incomplete          bool // an I/O error prevented a complete walk
-	TimedOut            int  // network directory calls abandoned after NetworkCallTimeout
+	TimedOut            int  // network listings and stats that timed out, or were not made after giving up
 	linksFollowed       int  // links resolved to their destination in a listing
 }
 
@@ -314,7 +314,7 @@ type Scanner struct {
 
 	// readDirFn is overridden in tests to inject mid-walk ReadDir errors.
 	readDirFn func(abs string) ([]os.DirEntry, error)
-	// statDirFn is overridden in tests to inject a stuck directory stat.
+	// statDirFn is overridden in tests to inject a stuck stat.
 	statDirFn func(abs string) (os.FileInfo, error)
 	// classOverride forces the device class in tests.
 	classOverride DeviceClass
@@ -451,8 +451,8 @@ type cachedIgnore struct {
 
 type scanRun struct {
 	s *Scanner
-	// stuck counts network calls abandoned in this run; after
-	// stuckGiveUp of them the run stops calling into the mount.
+	// stuck counts network calls abandoned in a row in this run; at
+	// stuckGiveUp the run stops calling into the mount.
 	stuck         atomic.Int32
 	root          Root
 	rec           RootRecord
@@ -774,9 +774,7 @@ func (run *scanRun) visitDir(ctx context.Context, rel, diskRel, abs string, ance
 		err = errCallTimedOut
 	} else {
 		info, err = boundCall(ctx, run.callTimeout(), func() (os.FileInfo, error) { return statFn(abs) })
-		if errors.Is(err, errCallTimedOut) {
-			run.stuck.Add(1)
-		}
+		run.noteCall(err)
 	}
 	if err != nil {
 		if errors.Is(err, errCallTimedOut) {
@@ -957,12 +955,27 @@ func slashClean(p string) string {
 // errCallTimedOut reports a filesystem call abandoned after its bound.
 var errCallTimedOut = errors.New("scan: filesystem call timed out")
 
-// stuckGiveUp is how many abandoned calls make a run treat the network
+// stuckGiveUp is how many abandoned calls in a row make a run treat the network
 // mount as stuck: the rest of its folders are skipped without a call.
 const stuckGiveUp = 3
 
 func (run *scanRun) mountGivenUp() bool {
 	return run.callTimeout() > 0 && run.stuck.Load() >= stuckGiveUp
+}
+
+// noteCall records how a bounded call into the mount ended. A call that
+// came back, with or without an error, ends the run of abandoned ones, so
+// slow calls spread over a long scan do not add up. Giving up is final.
+func (run *scanRun) noteCall(err error) {
+	switch {
+	case errors.Is(err, errCallTimedOut):
+		run.stuck.Add(1)
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// The scan ended; the mount did not answer.
+	default:
+		for n := run.stuck.Load(); n < stuckGiveUp && !run.stuck.CompareAndSwap(n, 0); n = run.stuck.Load() {
+		}
+	}
 }
 
 // callTimeout is the bound for one directory call on this run's device.

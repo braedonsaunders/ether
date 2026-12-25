@@ -55,9 +55,7 @@ func (run *scanRun) listAndDiff(ctx context.Context, rel, diskRel, abs string, d
 			defer release()
 			return readFn(abs)
 		})
-		if errors.Is(err, errCallTimedOut) {
-			run.stuck.Add(1)
-		}
+		run.noteCall(err)
 	}
 	if err != nil {
 		if errors.Is(err, errCallTimedOut) {
@@ -392,9 +390,7 @@ func (run *scanRun) sampleEntry(e *Entry, plausibleMove bool) {
 			defer f.Close()
 			return sampleContent(f, abs, cp)
 		})
-		if errors.Is(err, errCallTimedOut) {
-			run.stuck.Add(1)
-		}
+		run.noteCall(err)
 		if err == nil {
 			e.ContentSample = got
 		}
@@ -528,15 +524,18 @@ func (run *scanRun) settled(e Entry) bool {
 func (run *scanRun) entryFor(rel, diskRel, abs string, kind Kind) (Entry, error) {
 	release, ok := run.acquireCall(context.Background())
 	if !ok {
+		run.noteTimedOut()
 		return Entry{}, errCallTimedOut
 	}
+	stat := run.statFn()
 	st, err := boundCall(context.Background(), run.callTimeout(), func() (os.FileInfo, error) {
 		defer release()
-		return os.Stat(abs)
+		return stat(abs)
 	})
+	run.noteCall(err)
 	if err != nil {
 		if errors.Is(err, errCallTimedOut) {
-			run.stuck.Add(1)
+			run.noteTimedOut()
 		}
 		return Entry{}, err
 	}
@@ -568,6 +567,12 @@ func discModTime(abs string, base time.Time) time.Time {
 		}
 	}
 	return latest
+}
+
+// noteTimedOut reports a file or folder the mount did not answer for.
+func (run *scanRun) noteTimedOut() {
+	run.sum.TimedOut++
+	run.sum.Incomplete = true
 }
 
 func keyIn(k FileKey, list []FileKey) bool {
@@ -644,10 +649,8 @@ func (run *scanRun) probeChildDir(ctx context.Context, abs string) childDirProbe
 		}
 		return p, nil
 	})
+	run.noteCall(err)
 	if err != nil {
-		if errors.Is(err, errCallTimedOut) {
-			run.stuck.Add(1)
-		}
 		return childDirProbe{timedOut: errors.Is(err, errCallTimedOut), stErr: err}
 	}
 	return p
