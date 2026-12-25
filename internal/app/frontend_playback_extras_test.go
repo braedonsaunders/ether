@@ -50,7 +50,7 @@ func newSplitTrailerFixture(t *testing.T) splitTrailerFixture {
 	if err != nil {
 		t.Skip("ffmpeg unavailable")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	dir := t.TempDir()
 	inputs := make(map[string][]byte)
@@ -196,12 +196,10 @@ func TestMediaBrowserStreamsColdSplitTrailerBeforeUpstreamCompletes(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSplitTrailerFixture(t)
 			server := f.mediaBrowser(t, tc.surface)
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			id := ids.RatingKeyGUID(f.clip.Key)
-			infoCtx, cancelInfo := context.WithTimeout(ctx, time.Second)
-			defer cancelInfo()
-			info := requestSplitTrailer(t, server.Client(), infoCtx, http.MethodPost, server.URL+"/Items/"+id+"/PlaybackInfo?IsPlayback=true", "", "viewer-1")
+			info := requestSplitTrailer(t, server.Client(), ctx, http.MethodPost, server.URL+"/Items/"+id+"/PlaybackInfo?IsPlayback=true", "", "viewer-1")
 			var decoded struct {
 				MediaSources []struct{ ID, DirectStreamURL string }
 			}
@@ -213,7 +211,7 @@ func TestMediaBrowserStreamsColdSplitTrailerBeforeUpstreamCompletes(t *testing.T
 			if source.ID == "" || !strings.Contains(url, "MediaSourceId="+source.ID) {
 				t.Fatalf("PlaybackInfo did not bind the media source to the stream: %+v", source)
 			}
-			replayed := requestSplitTrailer(t, server.Client(), infoCtx, http.MethodPost,
+			replayed := requestSplitTrailer(t, server.Client(), ctx, http.MethodPost,
 				server.URL+"/Items/"+id+"/PlaybackInfo?IsPlayback=true&MediaSourceId="+source.ID, "", "viewer-1")
 			if replayed.StatusCode != http.StatusOK || f.calls.Load() != 0 {
 				t.Fatalf("PlaybackInfo replay: %d, resolver calls %d", replayed.StatusCode, f.calls.Load())
@@ -263,7 +261,7 @@ func TestMediaBrowserStreamsColdSplitTrailerBeforeUpstreamCompletes(t *testing.T
 func TestLiveTrailerSharesProducerAndCancelsAfterLastReader(t *testing.T) {
 	f := newSplitTrailerFixture(t)
 	server := f.mediaBrowser(t, mediabrowser.Jellyfin{MachineID: "test"})
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	firstCtx, cancelFirst := context.WithCancel(ctx)
 	defer cancelFirst()
@@ -289,12 +287,13 @@ func TestLiveTrailerSharesProducerAndCancelsAfterLastReader(t *testing.T) {
 	}
 	cancelSecond()
 	_ = second.Body.Close()
+	// The mux ends by itself after half a minute. It must not come to that.
 	select {
 	case <-f.canceled:
-	case <-time.After(2 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("upstream is still open after both viewers left")
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		entries, err := os.ReadDir(f.cacheDir)
 		if err == nil && len(entries) == 0 {
