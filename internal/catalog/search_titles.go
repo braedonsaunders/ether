@@ -82,12 +82,10 @@ const (
 	searchSuffixCost     = 0.10
 )
 
-// searchAffinityBoost lifts a title the viewer has watched, started or
-// rated (core.SearchAffinity) above equally good matches they do not know,
-// as a PMS library holds the viewer's own titles; searchServerBoost, less,
-// a title only someone else on this server knows (PMS's library is the
-// household's). Both are less than the gap between the exact title and a
-// title it begins, so they never bury the title the viewer typed.
+// In a search for several titles at once searchAffinityBoost lifts a title the
+// viewer has watched, started or rated (core.SearchAffinity) above equally good
+// matches they do not know; searchServerBoost, less, a title only someone else
+// on this server knows. The stored search does the same (storedSearchScored).
 const (
 	searchAffinityBoost = 0.06
 	searchServerBoost   = 0.04
@@ -109,21 +107,15 @@ func applySearchAffinity(ctx context.Context, items []core.Title) {
 	}
 	known := fn(ctx, keys)
 	for i := range items {
-		items[i].SearchScore = searchScoreWithAffinity(items[i].SearchScore, known[items[i].Key])
-	}
-}
-
-func searchScoreWithAffinity(score float64, affinity int) float64 {
-	if score <= 0 {
-		return score
-	}
-	switch affinity {
-	case core.AffinityViewer:
-		return score + searchAffinityBoost
-	case core.AffinityServer:
-		return score + searchServerBoost
-	default:
-		return score
+		if items[i].SearchScore <= 0 {
+			continue
+		}
+		switch known[items[i].Key] {
+		case core.AffinityViewer:
+			items[i].SearchScore += searchAffinityBoost
+		case core.AffinityServer:
+			items[i].SearchScore += searchServerBoost
+		}
 	}
 }
 
@@ -1109,6 +1101,9 @@ func (ix *titleIndex) franchiseScore(q searchQuery, t uint32, scratch *[]int) fl
 	}
 	s := scoreName(q, strings.Fields(ix.franchises[ix.franchiseOf[t]]), scratch)
 	switch {
+	case s >= 0.96:
+		// With or without its article alike, as in the stored search.
+		return searchFranchiseScore
 	case s >= searchConfident:
 		return searchFranchiseScore - (1-min(s, 1))*0.1
 	case s >= 0.86:

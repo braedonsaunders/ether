@@ -22,17 +22,9 @@ func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, sc
 		Key   core.RatingKey `json:"key"`
 		Score float64        `json:"score"`
 	}
-	doneAffinity := core.MeasureSearch(ctx, "affinity")
-	var known map[core.RatingKey]int
-	if affinity := core.SearchAffinity(ctx); affinity != nil {
-		known = affinity(ctx, keys)
-	}
-	doneAffinity()
 	input := make([]hit, len(keys))
 	for i, key := range keys {
-		input[i] = hit{
-			Key: key, Score: searchScoreWithAffinity(scores[key], known[key]),
-		}
+		input[i] = hit{Key: key, Score: scores[key]}
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
@@ -70,8 +62,7 @@ func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, sc
 	}
 	c.rememberSearchShowEvidence(ctx, gen, titles)
 	for i := range titles {
-		key := titles[i].Key
-		titles[i].SearchScore = searchScoreWithAffinity(scores[key], known[key])
+		titles[i].SearchScore = scores[titles[i].Key]
 	}
 	return titles, nil
 }

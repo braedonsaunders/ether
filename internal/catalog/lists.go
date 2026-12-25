@@ -317,7 +317,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	tmdbLookupStarted := false
 	awaitedTMDB := false
 	externalID, personID := false, false
-	rankedRoots := false
+	rankedRoots, joinedSearch := false, false
 	finish := func(items []core.Title) ([]core.Title, error) {
 		defer core.MeasureSearch(ctx, "catalog_finish")()
 		doneVisibility := core.MeasureSearch(ctx, "catalog_policy")
@@ -371,7 +371,10 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			}
 		}
 		if !personID {
-			if !rankedRoots {
+			// As the stored search does: what the viewer has watched moves a
+			// title only in a search for several titles at once. In any other
+			// it put a watched sequel before the film the viewer had typed.
+			if joinedSearch {
 				applySearchAffinity(ctx, items)
 			}
 		} else if PersonSearchCandidatesRequested(ctx) {
@@ -620,7 +623,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			// same name cannot crowd out a different requested title.
 			pageLimit := limit
 			limit = len(out)
+			joinedSearch = true
 			joined, err := finish(out)
+			joinedSearch = false
 			limit = pageLimit
 			if err != nil {
 				return nil, err
