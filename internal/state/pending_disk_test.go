@@ -94,5 +94,23 @@ func TestMarksOnAFullDiskAreNeverLostInSilence(t *testing.T) {
 		if n, _ := saved(second); n != 1 {
 			t.Error("a mark with room again was not saved")
 		}
+
+		// Room again: a mark written directly takes along the one of its title that waits.
+		refuse.Store(true)
+		if err := s.Scrobble(ctx, 1, first); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		refuse.Store(false)
+		if err := s.Unscrobble(ctx, 1, first); err != nil {
+			t.Fatal(err)
+		}
+		if n, _ := saved(first); n != 0 {
+			t.Error("the older mark came back over the newer one")
+		}
+		time.Sleep(pendingDiskRetry + time.Second)
+		if s.pending.diskRefuses() {
+			t.Error("the disk is still taken for full")
+		}
 	})
 }

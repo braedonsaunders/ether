@@ -286,6 +286,8 @@ func (p *pendingWrites) run() {
 	for {
 		k, w, ok := p.next()
 		if !ok {
+			// Nothing waits any more: a mark written directly took the last one along.
+			p.setDiskRefuses(nil)
 			select {
 			case <-p.stop:
 				return
