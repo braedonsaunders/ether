@@ -832,6 +832,9 @@ type SearchRequest struct {
 	// UsenetOnly skips torrent discovery and debrid cache enquiries during
 	// a search for playback configured to use only Usenet.
 	UsenetOnly bool `json:"-"`
+	// Sources says who may serve this search; nobody else is asked. Nil asks
+	// everybody but the indexers that serve only where they are named.
+	Sources *SourcePolicy `json:"-"`
 	// Daily allows air dates to identify episodes for shows with different
 	// release numbering and directs eligible sources to search by date.
 	Daily bool `json:"-"`

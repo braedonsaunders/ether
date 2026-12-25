@@ -50,7 +50,7 @@ export function FavoriteEpisodeAlerts({ load, save }: Props) {
         setting="me-favourite-episode-alerts"
         title={
           <span className="inline-flex items-center gap-2">
-            {t("New episodes from favourite shows")}
+            {t("New episodes from favourite shows, and answers to requests")}
             {!save && (
               <Tooltip content={t("The viewer can change this setting in their profile.")}>
                 <button
@@ -68,7 +68,7 @@ export function FavoriteEpisodeAlerts({ load, save }: Props) {
           save ? (
             <label className="flex items-center gap-2 text-sm">
               <Switch
-                aria-label={t("New episodes from favourite shows")}
+                aria-label={t("New episodes from favourite shows, and answers to requests")}
                 checked={enabled ?? false}
                 disabled={enabled === undefined || busy}
                 onChange={() => void change()}

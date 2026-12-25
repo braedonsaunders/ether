@@ -67,14 +67,16 @@ func rescueAllowed(ctx context.Context, site lane.Site) bool {
 	return allowed == lane.Yes
 }
 
-// Kept background reads cannot spend a grab, even with a speculative
-// grant. The lane is read before
-// that check, so a promotion between the two shows as a difference without
-// the promoted mark.
+// Keep's work spends a grab only with a receipt in its context, never on a
+// speculative grant. The lane is read before that check, so a promotion
+// between the two shows as a difference without the promoted mark.
 func grabPermitted(ctx context.Context) bool {
 	r := indexerLane(ctx)
 	allowed := !backgroundSearch(ctx)
-	if !allowed && !core.KeptBackground(ctx) {
+	if keepFlight(ctx) {
+		r.Granted = core.KeepGrabFrom(ctx) != nil
+		allowed = r.Granted
+	} else if !allowed {
 		r.Granted = core.SpeculativeGrabsAllowed(ctx)
 		allowed = r.Granted
 	}

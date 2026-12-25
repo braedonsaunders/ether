@@ -41,6 +41,7 @@ import { ConnectApps } from "./ConnectApps";
 import { ReportProblem } from "./ReportProblem";
 import { ProfileEditor } from "../viewers/ProfileEditor";
 import { MyKids } from "./MyKids";
+import { MyRequests } from "./MyRequests";
 import { PortalTrakt } from "./PortalTrakt";
 import { SeasonalThemes } from "./SeasonalThemes";
 import { WatchTogether } from "./WatchTogether";
@@ -595,6 +596,7 @@ export default function Me() {
                     }
                   />
                 </SettingsSection>
+                <MyRequests token={token} />
                 <PortalDisclosure title={t("Sign-in methods")}>
                   <SignInMethods base="/me" token={token} grouped />
                 </PortalDisclosure>

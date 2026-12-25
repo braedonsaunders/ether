@@ -33,6 +33,7 @@ var configSections = map[string]string{
 	"downloads":    "downloads",
 	"extras":       "extras",
 	"personalize":  "personalize",
+	"keep":         "keep",
 	"markers":      "markers", "server": "server", "plex": "plex", "usenet": "usenet", "indexers": "indexers",
 	"cache": "cache", "catalog": "catalog", "resolver": "resolver", "quality": "quality",
 	"transcode": "transcode", "trakt": "trakt", "simkl": "simkl", "opensubtitles": "openSubtitles",
@@ -148,10 +149,22 @@ var errConfigValidation = errors.New("invalid configuration")
 // replaces. Cluster conflict retries call prepare again with the latest state.
 func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []FieldError, error), plexFields map[string]json.RawMessage, requestPlex *config.Plex, bumpPosters func(config.Config, config.Config) bool, sections ...string) ([]FieldError, error) {
 	var errs []FieldError
+	err := ProfileNames{h.keepStore()}.Save(func(counts *ProfileCounts) (err error) {
+		errs, err = h.trySaveConfig(counts, prepare, plexFields, requestPlex, bumpPosters, sections...)
+		return err
+	})
+	return errs, err
+}
+
+func (h *Handler) trySaveConfig(counts *ProfileCounts, prepare func(config.Config) (config.Config, []FieldError, error), plexFields map[string]json.RawMessage, requestPlex *config.Plex, bumpPosters func(config.Config, config.Config) bool, sections ...string) ([]FieldError, error) {
+	var errs []FieldError
 	var prevCatalog, nextCatalog config.Catalog
 	err := h.persistConfig(func(c *config.Config) error {
-		prev := *c
-		next, prepareErrs, err := prepare(prev)
+		prev, base := *c, *c
+		// What a client leaves out is filled from base: an entry whose profile came back
+		// without a save would be a word that nobody said.
+		base.Quality.FormerProfiles = prev.Quality.Leading()
+		next, prepareErrs, err := prepare(base)
 		if err != nil {
 			return err
 		}
@@ -159,6 +172,11 @@ func (h *Handler) saveConfig(prepare func(config.Config) (config.Config, []Field
 			next.Personalize.HomeNetworkCollections = prev.Personalize.HomeNetworkCollections
 		}
 		next.ArrIntegrations = prev.ArrIntegrations // Saved only through the integrations API.
+		nameErrs, err := counts.Settle(&next, prev)
+		if err != nil {
+			return err
+		}
+		prepareErrs = append(prepareErrs, nameErrs...)
 		if envErrs := h.validateEnvironmentLocks(next, prev); len(envErrs) > 0 {
 			errs = envErrs
 		} else {
@@ -500,7 +518,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	hasCache, hasPlexServers, hasLLM, hasOutboundRules, hasDatabase, hasMediUX := false, false, false, false, false, false
+	hasCache, hasPlexServers, hasLLM, hasOutboundRules, hasDatabase, hasMediUX, hasKeep := false, false, false, false, false, false, false
 	for field, raw := range fields {
 		if strings.EqualFold(field, "outbound") {
 			var section map[string]json.RawMessage
@@ -516,6 +534,7 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		hasLLM = hasLLM || strings.EqualFold(field, "llm")
 		hasDatabase = hasDatabase || strings.EqualFold(field, "database")
 		hasMediUX = hasMediUX || strings.EqualFold(field, "mediux")
+		hasKeep = hasKeep || strings.EqualFold(field, "keep")
 	}
 	errs, err := h.saveConfig(func(prev config.Config) (config.Config, []FieldError, error) {
 		var candidate config.Config
@@ -540,6 +559,9 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		if !hasMediUX {
 			candidate.MediUX = prev.MediUX
 		}
+		if !hasKeep {
+			candidate.Keep = prev.Keep // an older console does not know it
+		}
 		candidate, errs := UnredactConfig(candidate, prev)
 		if !hasLLM && prev.LLM.UsingBuiltIn() {
 			candidate.LLM = prev.LLM
@@ -559,13 +581,18 @@ func (h *Handler) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return !postersEqual(next.Posters, prev.Posters)
 	})
 	switch {
+	case writeProfileError(w, err):
 	case err != nil:
 		h.log.Error("admin: save config", "err", err)
 		writeError(w, http.StatusInternalServerError, "save_failed", "could not save configuration")
 	case len(errs) > 0:
 		writeValidationError(w, errs)
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"config": effectiveRedacted(h.deps.Config.Read())})
+		out := map[string]any{"config": effectiveRedacted(h.deps.Config.Read())}
+		if h.moveProfiles() {
+			out["profilesFollow"] = true
+		}
+		writeJSON(w, http.StatusOK, out)
 	}
 }
 
@@ -652,6 +679,7 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case badSection != nil:
 		writeError(w, http.StatusBadRequest, "bad_json", badSection.Error())
+	case writeProfileError(w, err):
 	case err != nil:
 		h.log.Error("admin: save config section", "section", field, "err", err)
 		writeError(w, http.StatusInternalServerError, "save_failed", "could not save configuration")
@@ -661,7 +689,11 @@ func (h *Handler) handlePutSection(w http.ResponseWriter, r *http.Request) {
 		raw, _ := json.Marshal(effectiveRedacted(h.deps.Config.Read()))
 		var out map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &out)
-		writeJSON(w, http.StatusOK, map[string]any{"section": field, "value": json.RawMessage(out[field])})
+		answer := map[string]any{"section": field, "value": json.RawMessage(out[field])}
+		if field == "quality" && h.moveProfiles() {
+			answer["profilesFollow"] = true
+		}
+		writeJSON(w, http.StatusOK, answer)
 	}
 }
 

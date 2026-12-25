@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"math/bits"
 	"slices"
 	"strings"
@@ -202,13 +203,6 @@ func (c *SearchCoverage) KeepGapUntil() (time.Time, bool) {
 	return time.Unix(0, at), true
 }
 
-// KeepShareOnly reports that the only answers the search missed for a time
-// were held back by spent Keep shares (KeepGapUntil). Refusals that never
-// end for Keep may sit beside them.
-func (c *SearchCoverage) KeepShareOnly() bool {
-	return c.KeepRefusalsOnly() && c.keep.Load()&keepShareBits != 0
-}
-
 // NoteKeepRefusals copies c's Keep refusals onto ctx's coverage. It is for a
 // search that took c's answer without asking (a joined flight).
 func NoteKeepRefusals(ctx context.Context, c *SearchCoverage) {
@@ -225,6 +219,18 @@ func NoteKeepRefusals(ctx context.Context, c *SearchCoverage) {
 			NoteKeepShare(ctx, k.kind, time.Unix(0, until))
 		} else {
 			NoteKeepPolicy(ctx, k.kind)
+		}
+	}
+}
+
+// NoteSourceRefusals is NoteKeepRefusals for what a records of the sources.
+func NoteSourceRefusals(ctx context.Context, a *SourceAnswers) {
+	until, _ := a.Again()
+	for _, kind := range a.Refusals() {
+		if keepCoverageBit(kind, true) != 0 {
+			NoteKeepShare(ctx, kind, until)
+		} else {
+			NoteKeepPolicy(ctx, kind)
 		}
 	}
 }
@@ -252,13 +258,19 @@ func ValidKeepCoverage(s string) bool {
 	return true
 }
 
-// KeepGapError is a Keep search that missed only gaps with a known end. The
-// job retries at RetryAt instead of backing off. Share is set when spent Keep
-// shares are all it missed.
+// ErrKeepUnranked is a Keep search whose releases cannot be ranked for the title now: a
+// fact that decides is not known, or the pinned release is not to be had. That is no
+// source's doing.
+var ErrKeepUnranked = fmt.Errorf("the releases cannot be ranked yet: %w", ErrSourceUnavailable)
+
+// KeepGapError is a Keep search that went without sources of which at least one can be
+// asked at Until (SourceAnswers.Again). Near is set when one only waits for its turn, which
+// is near, and Nobody when no source answered at all.
 type KeepGapError struct {
-	Until time.Time
-	Share bool
-	Err   error
+	Until  time.Time
+	Near   bool
+	Nobody bool
+	Err    error
 }
 
 func (e *KeepGapError) Error() string      { return e.Err.Error() }

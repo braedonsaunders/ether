@@ -1,8 +1,11 @@
 package resolver
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -376,6 +379,79 @@ func scanPin(row interface{ Scan(...any) error }) (Pin, error) {
 	return p, nil
 }
 
+// StoredChoices reads from the database, not from memory, the releases that
+// pins name (strict and preferred), and those viewers' remembered versions
+// name. One that cannot be read is an error: nobody can tell what it names. With
+// the hash of one torrent, of the versions only those that name it are decoded;
+// of every pin somebody has to know whether it names a torrent at all.
+func (s *Service) StoredChoices(ctx context.Context, hash string, each func(rel core.Release, pinned bool)) error {
+	read := func(query string, scan func(*sql.Rows) error, args ...any) error {
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if err := scan(rows); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	}
+	if err := read(`SELECT `+pinColumns+` FROM resolver_pins`, func(rows *sql.Rows) error {
+		p, err := scanPin(rows)
+		if err == nil {
+			each(p.Release, true)
+		}
+		return err
+	}); err != nil {
+		return err
+	}
+	const versions = ` FROM resolver_viewer_choices WHERE release_json<>''`
+	version := func(rows *sql.Rows) error {
+		vc, err := scanViewerChoice(rows)
+		if err == nil {
+			each(vc.Release, false)
+		}
+		return err
+	}
+	if hash == "" {
+		return read(`SELECT `+viewerChoiceColumns+versions, version)
+	}
+	spelled := [][]byte{[]byte(strings.ToLower(hash))}
+	if b, err := hex.DecodeString(hash); err == nil && len(b) == 20 {
+		spelled = append(spelled, []byte(strings.ToLower(base32.StdEncoding.EncodeToString(b))))
+	}
+	var named [][2]int64
+	var lower []byte
+	if err := read(`SELECT user_id,rating_key,release_json`+versions, func(rows *sql.Rows) error {
+		var user, key int64
+		var raw sql.RawBytes
+		if err := rows.Scan(&user, &key, &raw); err != nil {
+			return err
+		}
+		lower = lower[:0]
+		for _, c := range raw {
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			lower = append(lower, c)
+		}
+		if slices.ContainsFunc(spelled, func(hash []byte) bool { return bytes.Contains(lower, hash) }) {
+			named = append(named, [2]int64{user, key})
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, row := range named {
+		if err := read(`SELECT `+viewerChoiceColumns+versions+` AND user_id=? AND rating_key=?`, version, row[0], row[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ReloadStoredChoices re-reads pins and viewer choices from the
 // database after an out-of-band rewrite (the 0.4 arr-file to
 // local-file release migration).
@@ -388,6 +464,7 @@ func (s *Service) ReloadStoredChoices(ctx context.Context) {
 // fails, or that began before a pin write on this node, keeps the cached
 // pins and joins the pin recovery.
 func (s *Service) loadPins(ctx context.Context) {
+	s.notePinChanged(0)
 	if err := s.loadPinsOnce(ctx); err != nil {
 		if !errors.Is(err, errPinReadStale) {
 			s.log.Warn("resolver pins unavailable", "err", err)
@@ -479,6 +556,14 @@ func (c *consoleState) upkeepChangedLocked(before, after string) bool {
 	return before != "" && n[before] == 0 || after != "" && n[after] == 1
 }
 
+// notePinChanged tells the PinChanged option a title's pin may have
+// changed (zero: every title).
+func (s *Service) notePinChanged(key core.RatingKey) {
+	if s.pinChanged != nil {
+		s.pinChanged(key)
+	}
+}
+
 // notePinsChanged tells the preferred pin upkeep that the torrents it
 // checks have changed. A pin's status note does not call it.
 func (s *Service) notePinsChanged() {
@@ -500,6 +585,7 @@ func (s *Service) reloadPin(ctx context.Context, key core.RatingKey) {
 	if s.db == nil || key == 0 {
 		return
 	}
+	s.notePinChanged(key)
 	if err := s.reloadPinOnce(ctx, key); err != nil {
 		if !errors.Is(err, errPinReadStale) {
 			s.log.Warn("resolver pin unavailable", "err", err)

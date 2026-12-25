@@ -37,6 +37,7 @@ var legacyNotifyToCanonical = map[string]string{
 	"update.installed":   "system.update.installed",
 	"update.rolledback":  "system.update.rolled_back",
 	"backup.failed":      "system.backup.failed",
+	"kept.attention":     "system.kept.attention",
 	"user.joined":        "viewer.account.joined",
 	"title.available":    "library.title.available",
 }

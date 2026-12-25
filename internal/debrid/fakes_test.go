@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -492,6 +493,19 @@ func (c *memCache) ReleaseBytes(id string) (n int64) {
 	defer c.mu.Unlock()
 	for key, data := range c.segs {
 		if strings.HasPrefix(key, id+"/") {
+			n += int64(len(data))
+		}
+	}
+	return n
+}
+
+func (c *memCache) PartBytes(id string, seg int) (n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, data := range c.segs {
+		if at, ok := strings.CutPrefix(key, id+"/"); !ok {
+			continue
+		} else if of, err := strconv.Atoi(at); err == nil && core.SegmentPart(of) == core.SegmentPart(seg) {
 			n += int64(len(data))
 		}
 	}

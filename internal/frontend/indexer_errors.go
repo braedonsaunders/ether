@@ -128,6 +128,7 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	var limit *core.ServerStreamLimitError
 	var uncached *core.UncachedError
 	var recording *core.RecordingNodeOfflineError
+	var sources *core.SourcesError
 	switch {
 	case errors.As(err, &recording):
 		message := core.RecordingNodeOfflineMessage
@@ -152,6 +153,9 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	case errors.Is(err, core.ErrTrackNotInRelease):
 		message := core.TrackNotInReleaseMessage
 		return "track_not_in_release", http.StatusUnprocessableEntity, rowtext.Template(message).Render(rowtext.Locale(languages...), message)
+	case errors.As(err, &sources):
+		message := core.SourcesViewerMessage
+		return "not_available", http.StatusNotFound, rowtext.Label(message).Render(rowtext.Locale(languages...), message)
 	case errors.Is(err, core.ErrNoCopyFound):
 		message := core.ErrNoCopyFound.Error()
 		return "not_available", http.StatusNotFound, rowtext.Label(message).Render(rowtext.Locale(languages...), message)

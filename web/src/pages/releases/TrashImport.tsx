@@ -21,12 +21,14 @@ import {
   FileUp,
   Pencil,
   RefreshCw,
+  Server,
   Sparkles,
   Trash2,
   Upload,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { useAppOptional } from "../../app-context";
 import { LoadingInline } from "../../components/feedback";
 import { Segmented } from "../../components/fields";
 import { SettingsRow } from "../../components/SettingsRow";
@@ -51,8 +53,10 @@ import {
 } from "../../lib/releases";
 import type { EtherConfig, ProfileDatabase, QualityItem, QualityProfile } from "../../lib/types";
 import { RecordDrawer, TextRow } from "../sources/form";
+import { ArrProfilePicker, useArrImport } from "./arrImport";
+import { PickList } from "./PickList";
 
-type Step = "start" | "preset" | "trash" | "profilarr" | "blank" | "paste";
+type Step = "start" | "preset" | "trash" | "profilarr" | "arr" | "blank" | "paste";
 
 /** A pasted profile is a few KiB; the server takes up to 1 MiB. */
 const MAX_PASTE = 1 << 20;
@@ -223,47 +227,10 @@ function StartCard({
   );
 }
 
-function PickList({
-  items,
-  value,
-  onPick,
-  label,
-}: {
-  items: { id: string; name: string; hint: string }[];
-  value?: string;
-  onPick: (id: string) => void;
-  label: string;
-}) {
-  return (
-    <div role="radiogroup" aria-label={label} className="grid gap-2 sm:grid-cols-2">
-      {items.map((p) => {
-        const on = p.id === value;
-        return (
-          <button
-            key={p.id}
-            type="button"
-            role="radio"
-            aria-checked={on}
-            onClick={() => onPick(p.id)}
-            className={`flex items-start justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors max-md:min-h-11 ${
-              on ? "border-primary/50 bg-primary/5" : "border-border hover:border-border-strong"
-            }`}
-          >
-            <span className="min-w-0">
-              <span className="block text-sm font-medium text-fg">{p.name}</span>{" "}
-              {p.hint ? <span className="block text-xs text-fg-muted">{p.hint}</span> : null}
-            </span>
-            {on ? <Check size={15} className="mt-0.5 shrink-0 text-primary" /> : null}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 /**
  * Unified Add profile drawer: start from an Ether preset, TRaSH Guides,
  * a Profilarr database (official Dictionarry or a custom GitHub database),
+ * a Sonarr or Radarr connection,
  * a blank profile, or a pasted/uploaded profile file.
  */
 export function TrashImport({
@@ -315,6 +282,9 @@ export function TrashImport({
   const [saveError, setSaveError] = useState<unknown>(null);
   const [nameError, setNameError] = useState<string>();
 
+  // The server reads a connection for the owner only.
+  const owner = !useAppOptional()?.boot.admins;
+  const arr = useArrImport(open && step === "arr");
   const preview = useRef<AbortController | null>(null);
   const file = useRef<HTMLInputElement>(null);
 
@@ -562,8 +532,10 @@ export function TrashImport({
     }
   }
 
-  function finishAdded(finalName: string) {
-    toast.success(t("Profile added"), {
+  function finishAdded(finalName: string, count = 1) {
+    const message =
+      count > 1 ? tn(count, "{count} profile added", "{count} profiles added") : t("Profile added");
+    toast.success(message, {
       action: {
         label: t("Use it in a rule →"),
         onClick: () => navigate(`/releases/rules?new=1&profile=${encodeURIComponent(finalName)}`),
@@ -605,7 +577,28 @@ export function TrashImport({
     }
   }
 
+  async function saveArrProfiles() {
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const latest = await api.getConfig();
+      const added = await arr.save((latest.quality.profiles ?? []).map((p) => p.name));
+      if (!added) return;
+      finishAdded(added[0] ?? "", added.length);
+      await onImported();
+      onClose();
+    } catch (e) {
+      setSaveError(e);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function save() {
+    if (step === "arr") {
+      await saveArrProfiles();
+      return;
+    }
     if (step === "preset") {
       if (!chosenPreset) return;
       await saveDirectProfile(chosenPreset);
@@ -654,7 +647,7 @@ export function TrashImport({
         ? true
         : step === "trash" || step === "profilarr" || step === "paste"
           ? Boolean(plan && !previewing && !plan.unusable)
-          : false;
+          : step === "arr" && arr.ready;
 
   const backButton = (
     <button
@@ -716,6 +709,17 @@ export function TrashImport({
                 setStep("profilarr");
               }}
             />
+            {owner ? (
+              <StartCard
+                icon={<Server />}
+                title={t("From Sonarr or Radarr")}
+                body={t("Quality profiles from a connection you already have. Choose one or more.")}
+                onClick={() => {
+                  clearPreview();
+                  setStep("arr");
+                }}
+              />
+            ) : null}
             <StartCard
               icon={<FilePlus2 />}
               title={t("Blank")}
@@ -1177,6 +1181,40 @@ export function TrashImport({
               </div>
             </SettingsRow>
           </SettingsSection>
+        </div>
+      ) : null}
+
+      {step === "arr" ? (
+        <div className="space-y-4">
+          {backButton}
+          <ArrProfilePicker arr={arr} />
+          {arr.previewing ? (
+            <LoadingInline label={t("Reading the profile and its custom formats…")} />
+          ) : null}
+          {(arr.previews ?? []).map((item) => {
+            const label = arr.profiles.data?.items.find((p) => p.id === item.id)?.name ?? item.id;
+            return (
+              <section key={item.id} aria-label={label}>
+                <h3 className="text-sm font-semibold text-fg">{label}</h3>
+                {item.plan ? (
+                  <ImportPreview
+                    plan={item.plan}
+                    name={arr.names[item.id] ?? ""}
+                    nameError={arr.nameErrors[item.id]}
+                    onName={(v) => arr.rename(item.id, v)}
+                    syncSourceName=""
+                    keepInSync={false}
+                    onKeepInSync={() => {}}
+                  />
+                ) : (
+                  <Alert variant="destructive" role="alert" className="mt-2">
+                    <AlertTitle>{t("This profile can't be added")}</AlertTitle>
+                    <AlertDescription>{item.error}</AlertDescription>
+                  </Alert>
+                )}
+              </section>
+            );
+          })}
         </div>
       ) : null}
 

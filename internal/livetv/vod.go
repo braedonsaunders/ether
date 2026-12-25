@@ -967,6 +967,19 @@ func (v *VODIndexer) HasTorrentIndexer() bool {
 	}
 	return false
 }
+
+// Serves reports whether p leaves anybody to ask, and anybody who can return
+// torrents.
+func (v *VODIndexer) Serves(p *core.SourcePolicy) (anyone, torrents bool) {
+	anyone, torrents = true, true
+	if inner, ok := v.Inner.(interface {
+		Serves(*core.SourcePolicy) (bool, bool)
+	}); ok {
+		anyone, torrents = inner.Serves(p)
+	}
+	return anyone || p.MayServe(vodSource) && v.hasVOD(), torrents
+}
+
 func (v *VODIndexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
 	return v.Inner.FetchNZB(ctx, r)
 }

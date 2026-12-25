@@ -1,4 +1,4 @@
-import { Film, Folder, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
+import { Bookmark, Film, Folder, ListFilter, Tv, Plug, Layers, ListVideo } from "lucide-react";
 import { textOf } from "../../lib/extend";
 import type { CatalogueSource, Library } from "./api";
 import { PluginIcon } from "../../components/PluginIcon";
@@ -12,11 +12,13 @@ export function SourceIcon({ source, size = 18 }: { source: CatalogueSource; siz
         ? Layers
         : source.group === "list"
           ? ListVideo
-          : source.group === "plugin"
-            ? Plug
-            : source.group === "iptv" || source.mediaTypes[0] === "show"
-              ? Tv
-              : Film;
+          : source.group === "kept"
+            ? Bookmark
+            : source.group === "plugin"
+              ? Plug
+              : source.group === "iptv" || source.mediaTypes[0] === "show"
+                ? Tv
+                : Film;
   return (
     <PluginIcon
       src={source.logo}
@@ -54,7 +56,47 @@ export function sourceOwner(source: CatalogueSource) {
     : t("From {plugin}", { plugin: source.owner });
 }
 
+/** What the sources of kept titles are called, and what each brings. */
+function keptSource(id: string) {
+  switch (id) {
+    case "kept-here:movie":
+      return {
+        name: t("Kept movies that are here"),
+        about: t("Movies you keep that have their copy"),
+      };
+    case "kept-here:show":
+      return {
+        name: t("Kept TV shows that are here"),
+        about: t("TV shows you keep with at least one episode here"),
+      };
+    case "kept:movie":
+      return {
+        name: t("Kept movies"),
+        about: t("Every movie you keep, with or without its copy"),
+      };
+    case "kept:show":
+      return {
+        name: t("Kept TV shows"),
+        about: t("Every TV show you keep, with or without its episodes"),
+      };
+  }
+}
+
+export function keptSourceAbout(source: CatalogueSource) {
+  return source.enabled === false
+    ? t("Keep is switched off on this server.")
+    : (keptSource(source.id)?.about ?? "");
+}
+
+/** Beside a source that a library has: how many titles it brings. */
+export function keptSourceStatus(source: CatalogueSource) {
+  return source.enabled === false || source.itemCount === undefined
+    ? keptSourceAbout(source)
+    : catalogueCountLabel(source);
+}
+
 export function sourceName(source: CatalogueSource) {
+  if (source.group === "kept") return keptSource(source.id)?.name ?? source.name;
   if (source.descriptor) return textOf(source.descriptor.label);
   if (source.group === "collection") return t("From a collection");
   if (source.id === "manual") return t("Manual titles");
@@ -69,6 +111,7 @@ export function sourceLabel(source: CatalogueSource) {
     source.group === "folder" ||
     source.group === "arr" ||
     source.group === "iptv" ||
+    source.group === "kept" ||
     source.selectable ||
     !source.owner
     ? name

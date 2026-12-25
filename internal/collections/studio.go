@@ -178,7 +178,13 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 	if _, dynamic := etherSource(sp); dynamic {
 		s.resolveEtherRowRuleNames(ctx, &sp)
 	}
-	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && membershipSpecEqual(row.spec, sp)
+	same := membershipSpecEqual(row.spec, sp)
+	if !same || rotatingCollection(row.spec) != rotatingCollection(sp) || collectionReadLimit(row.spec) != collectionReadLimit(sp) {
+		if err := s.MayChange(ctx, row.id); err != nil {
+			return nil, err
+		}
+	}
+	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && same
 	if err := s.updateRow(ctx, row.id, sp, keepBuild); err != nil {
 		return nil, err
 	}

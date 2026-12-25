@@ -6,6 +6,11 @@
 # mount: delegates to the extension or an explicit method dispatcher.
 # protocol: a separately authenticated machine-client protocol or diagnostic listener.
 # shell: console SPA, canonical path or fallback response.
+admin/account_api.go debridAccountRoutes GET /api/debrid/accounts | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/backups | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/backups/{id} | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/restore | read
+admin/account_api.go debridAccountRoutes GET /api/debrid/restore/rows | read
 admin/admin.go routes * / | shell
 admin/admin.go routes * /api/ | shell
 admin/admin.go routes GET /api/admins | read
@@ -25,6 +30,15 @@ admin/admin.go routes GET /api/frontends/{id}/health | read
 admin/admin.go routes GET /api/frontends/{id}/settings | read
 admin/admin.go routes GET /api/frontends/{id}/status | read
 admin/admin.go routes GET /api/health | read
+admin/admin.go routes GET /api/kept | read
+admin/admin.go routes GET /api/kept-lists | read
+admin/admin.go routes GET /api/kept-lists/{id}/titles | read
+admin/admin.go routes GET /api/kept-requests | read
+admin/admin.go routes GET /api/kept/profiles | read
+admin/admin.go routes GET /api/kept/{key} | read
+admin/admin.go routes GET /api/kept/{key}/candidates | read
+admin/admin.go routes GET /api/kept/{key}/preview | read
+admin/admin.go routes GET /api/kept/{key}/season-candidates | read
 admin/admin.go routes GET /api/llm/health | read
 admin/admin.go routes GET /api/llm/providers | read
 admin/admin.go routes GET /api/logs | read
@@ -44,6 +58,7 @@ admin/admin.go routes GET /api/me/kids | read
 admin/admin.go routes GET /api/me/kids/{id}/policy | read
 admin/admin.go routes GET /api/me/owner-contact | read
 admin/admin.go routes GET /api/me/reports | read
+admin/admin.go routes GET /api/me/requests | read
 admin/admin.go routes GET /api/me/season | derived
 admin/admin.go routes GET /api/me/season/prefs | read
 admin/admin.go routes GET /api/me/watch-together | read
@@ -198,6 +213,7 @@ app/adoption.go adoptionHandlers mount "adoption/backups" | mount
 app/adoption.go adoptionHandlers mount "adoption/migration" | mount
 app/agent.go agentHandlers mount "agent" | mount
 app/arr_integrations.go arrIntegrationsHandler GET /{$} | read
+app/arr_integrations.go arrIntegrationsHandler GET /{connection}/keep | read
 app/artwork_vault.go registerArtworkStorage GET /artwork | read
 app/build_integrations.go buildIntegrations * / | shell
 app/build_integrations.go buildIntegrations * /.well-known/oauth-authorization-server | protocol
@@ -442,6 +458,8 @@ plugins/remote/host.go NewHostHandler GET /ether/plugin-host/viewers/granted | p
 plugins/remote/host.go NewHostHandler GET /ether/plugin-host/viewers/{viewerId}/history | protocol
 ratings/http.go Router GET /settings | read
 resolver/console_http.go ConsoleHandler * / | shell
+resolver/console_http.go ConsoleHandler GET /arr | read
+resolver/console_http.go ConsoleHandler GET /arr/{connection}/profiles | read
 resolver/console_http.go ConsoleHandler GET /blocklist | read
 resolver/console_http.go ConsoleHandler GET /dictionarry/{app}/profiles | derived
 resolver/console_http.go ConsoleHandler GET /history | read

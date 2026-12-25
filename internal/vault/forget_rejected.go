@@ -14,8 +14,10 @@ type RejectedForget interface {
 	// upload's article ids, so the verdict goes for every release of that
 	// content: the same upload listed by another indexer, reached through a
 	// pack or a shared link. Live, removed and quota-evicted records, and
-	// every other alias, are left alone.
-	ForgetRejected(ctx context.Context, releaseID string) ([]ForgottenRecord, error)
+	// every other alias, are left alone. also, unless nil, runs in the same
+	// transaction with what is removed, even if that is nothing; its error
+	// keeps everything.
+	ForgetRejected(ctx context.Context, releaseID string, also func(*sql.Tx, []ForgottenRecord) error) ([]ForgottenRecord, error)
 }
 
 // ForgottenRecord is a rejected record ForgetRejected removed, with the
@@ -25,7 +27,7 @@ type ForgottenRecord struct {
 	Aliases []Alias
 }
 
-func (v *library) ForgetRejected(ctx context.Context, releaseID string) ([]ForgottenRecord, error) {
+func (v *library) ForgetRejected(ctx context.Context, releaseID string, also func(*sql.Tx, []ForgottenRecord) error) ([]ForgottenRecord, error) {
 	if releaseID == "" {
 		return nil, nil
 	}
@@ -64,6 +66,9 @@ func (v *library) ForgetRejected(ctx context.Context, releaseID string) ([]Forgo
 				return err
 			}
 			out = append(out, f)
+		}
+		if also != nil {
+			return also(tx, out)
 		}
 		return nil
 	})

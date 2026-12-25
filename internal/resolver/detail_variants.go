@@ -32,6 +32,7 @@ type detailVariantSnapshot struct {
 
 type detailVariantTitleKey struct {
 	MoviePublication releasepolicy.MoviePublication
+	Bound            string // boundContent
 	Key              core.RatingKey
 	ShowKey          core.RatingKey
 	Runtime          time.Duration
@@ -71,6 +72,7 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		ClientDeliveryBudgetKbps: req.ClientDeliveryBudgetKbps,
 		Title: detailVariantTitleKey{
 			MoviePublication: releasepolicy.MoviePublicationFor(req.Title, s.now()),
+			Bound:            s.boundContent(req.Title),
 			Key:              req.Title.Key,
 			ShowKey:          req.Title.ShowKey,
 			Runtime:          req.Title.Runtime,
@@ -305,7 +307,7 @@ func (s *Service) detailSearchExpiry(ctx context.Context, req core.ResolveReques
 	if positionalMenu(req) && req.Title != nil {
 		return s.positionalStamp(ctx, req)
 	}
-	if entry, ok := s.searchEntry(searchCacheKey(s.titleSearchRequest(req.Title))); ok && entry.completeForVersionSlots() {
+	if entry, ok := s.searchEntry(searchCacheKey(s.titleSearchRequest(req.Title))); ok && entry.completeForVersionSlots(s.sourcesFor(ctx, req)) {
 		return entry.expires
 	}
 	return time.Time{}
@@ -515,7 +517,7 @@ func (s *Service) positionalStamp(ctx context.Context, req core.ResolveRequest) 
 	_, revision, known := s.releaseSetFor(ctx, req.Title.Key)
 	if !known {
 		entry, ok := s.searchEntry(searchCacheKey(s.titleSearchRequest(req.Title)))
-		known = ok && entry.completeForVersionSlots()
+		known = ok && entry.completeForVersionSlots(s.sourcesFor(ctx, req))
 	}
 	// The stamp names the set's revision, whether it is known and the
 	// invalidations so far (detailGeneration): the inputs a positional
