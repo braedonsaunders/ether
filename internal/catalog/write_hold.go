@@ -21,8 +21,13 @@ const (
 	backgroundSummaryRows = 16
 	detailWriteRows       = 2
 	seasonWriteRows       = 8
-	tallyWriteRows        = 2000
-	facetWriteRows        = 100
+	// postgresSeasonRows is seasonWriteRows on PostgreSQL. Its writers don't
+	// queue behind each other: a chunk holds its own series only, for about a
+	// tenth of a second. Each chunk works out the dates of the whole series
+	// again, so small ones made a viewer wait who opens a long season first.
+	postgresSeasonRows = 128
+	tallyWriteRows     = 2000
+	facetWriteRows     = 100
 )
 
 func (c *Catalog) runWriteChunk(ctx context.Context, write func(context.Context, *sql.Tx) error) error {
@@ -314,6 +319,14 @@ func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() e
 		}
 	}
 	return nil
+}
+
+// seasonRows is how many episodes one transaction writes at most.
+func (c *Catalog) seasonRows() int {
+	if store.DialectOf(c.db) == store.Postgres {
+		return postgresSeasonRows
+	}
+	return seasonWriteRows
 }
 
 func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, ahead func(ctx context.Context, start, end int), write func(ctx context.Context, start, end int) error) error {

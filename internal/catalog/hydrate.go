@@ -37,6 +37,7 @@ type hydration struct {
 	done        chan struct{}
 	published   chan struct{}
 	publishOnce sync.Once
+	writing     atomic.Bool // the provider has answered, the rows are being stored
 	val         any
 	err         error
 }
@@ -113,8 +114,25 @@ func (c *Catalog) waitForPublication(ctx context.Context, refreshKey string, fet
 		if h == nil {
 			return coldPublicationError(wait.Err())
 		}
-		return waitForHydration(wait, h)
+		return waitForRows(ctx, h)
 	})
+}
+
+// publicationWriteWait is how much longer a reader waits for rows that are being
+// stored already, as those of a very long season on a slow database.
+const publicationWriteWait = 10 * time.Second
+
+func waitForRows(ctx context.Context, h *hydration) error {
+	wait, cancel := context.WithTimeout(ctx, core.ColdPublicationWait(ctx))
+	defer cancel()
+	err := waitForHydration(wait, h)
+	if errors.Is(err, core.ErrDetailPending) && ctx.Err() == nil && h.writing.Load() {
+		// Only the database is left. A page a moment later is better than none.
+		store, cancel := context.WithTimeout(ctx, publicationWriteWait)
+		defer cancel()
+		err = waitForHydration(store, h)
+	}
+	return err
 }
 
 // A required canonical TV read waits for the committed snapshot or caller
@@ -233,6 +251,13 @@ type hydrationPublicationKey struct{}
 func signalHydrationPublication(ctx context.Context) {
 	if h, ok := ctx.Value(hydrationPublicationKey{}).(*hydration); ok {
 		h.publishOnce.Do(func() { close(h.published) })
+	}
+}
+
+// signalHydrationWriting tells waiting readers that the provider has answered.
+func signalHydrationWriting(ctx context.Context) {
+	if h, ok := ctx.Value(hydrationPublicationKey{}).(*hydration); ok {
+		h.writing.Store(true)
 	}
 }
 

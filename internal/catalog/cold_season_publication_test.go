@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -629,5 +630,38 @@ func TestThirdOpenedSeriesWaitsForItsPlace(t *testing.T) {
 	}
 	if c.seasonPlaces != 0 {
 		t.Errorf("%d places are still taken", c.seasonPlaces)
+	}
+}
+
+// Who opens a season for the first time waits for its rows once the provider has
+// answered, however long the season and slow the database, within reason. For the
+// provider alone the wait stays short.
+func TestFirstOpeningWaitsForRowsBeingStored(t *testing.T) {
+	for name, tc := range map[string]struct {
+		writing bool
+		takes   time.Duration
+		shown   bool
+	}{
+		"rows being stored":            {writing: true, takes: 8 * time.Second, shown: true},
+		"rows that never come":         {writing: true, takes: time.Hour},
+		"a provider without an answer": {takes: 8 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := &hydration{done: make(chan struct{}), published: make(chan struct{})}
+				if tc.writing {
+					h.writing.Store(true)
+				}
+				time.AfterFunc(tc.takes, func() { close(h.published) })
+				began := time.Now()
+				err := waitForRows(t.Context(), h)
+				if (err == nil) != tc.shown || !tc.shown && !errors.Is(err, core.ErrDetailPending) {
+					t.Fatalf("after %v: %v", time.Since(began), err)
+				}
+				if waited := time.Since(began); waited > core.ColdPublicationWait(t.Context())+publicationWriteWait || !tc.writing && waited > core.ColdPublicationWait(t.Context()) {
+					t.Fatalf("waited %v", waited)
+				}
+			})
+		})
 	}
 }

@@ -574,6 +574,7 @@ func (c *Catalog) writeSeasonPage(ctx context.Context, key core.RatingKey) error
 	if e != nil {
 		return e
 	}
+	signalHydrationWriting(ctx)
 	if err := c.storeColdSeasonDetails(ctx, &show, d); err != nil {
 		return err
 	}
