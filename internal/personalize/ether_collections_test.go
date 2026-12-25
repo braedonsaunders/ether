@@ -50,3 +50,37 @@ func TestApplyEtherCollectionsPluginShelfContentScope(t *testing.T) {
 		}
 	}
 }
+
+// Films and shows are what a built-in row has by default. In a plugin's own library that
+// takes nothing away, and what the owner set for the row still counts.
+func TestApplyEtherCollectionsPluginLibraryRow(t *testing.T) {
+	continued := &core.CollectionSpec{MediaType: "mixed", ContentScope: []string{"movie", "show"}, Sort: "source",
+		Sources: []core.CollectionSource{{Kind: collections.EtherRowSource(KindContinue)}}}
+	const list = "plugin:plugin.example/clips"
+	e := &Engine{opts: Options{Collections: &scopedRowCollections{specs: map[string]*core.CollectionSpec{
+		etherRowCollectionID(KindContinue): continued,
+		etherRowCollectionID(list):         {MediaType: "mixed", ContentScope: []string{"movie", "show"}, Sort: "source", Sources: []core.CollectionSource{{Kind: "ether-row:elsewhere"}}},
+	}}}, log: quietLogger()}
+	pl := &pagePlan{page: core.RowPage{Key: core.LibraryPage(42, "recommended")}}
+	items := []core.Title{
+		{Key: core.PluginKey(1), Type: core.TypeMovie, ContentKind: core.PluginMediaType("plugin.example", "clip")},
+		{Key: core.PluginKey(2), Type: core.TypeMovie, ContentKind: core.PluginMediaType("plugin.example", "clip")},
+	}
+	for _, tc := range []struct {
+		hub         string
+		limit, want int
+	}{{"plugin:42:continue", 0, 2}, {"plugin:42:tab:recommended:continue", 0, 2}, {"plugin:42:continue", 1, 1}, {"home.continue", 0, 0}, {list, 0, 0}} {
+		continued.Limit = tc.limit
+		kind := KindContinue
+		if tc.hub == list {
+			kind = list
+		}
+		rows := e.applyEtherCollections(t.Context(), pl, nil, core.HubContext{Now: testNow}, []core.HomeRow{{HubID: tc.hub, Kind: kind, Items: items}})
+		if got := len(rows[0].Items); got != tc.want {
+			t.Errorf("%s with limit %d has %d items, want %d", tc.hub, tc.limit, got, tc.want)
+		}
+	}
+	if len(continued.ContentScope) != 2 {
+		t.Errorf("the saved row changed: %q", continued.ContentScope)
+	}
+}
