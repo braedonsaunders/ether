@@ -470,7 +470,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return runner.Result{Verdict: runner.NoRelease} // its loss comes first
 		}
 		if t.IsFutureRelease(now) {
-			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released}
+			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released, ResumeRelease: onlyWaits(prior.encode())}
 		}
 		l, err := p.look(ctx, j, t, exact, sending, now)
 		if l.waits && sending {
@@ -480,7 +480,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return runner.Result{Err: err}
 		}
 		if _, takes := l.film.Fed(t); l.fed && takes == nil {
-			return runner.Result{Verdict: runner.Unreleased} // its date is another now
+			return runner.Result{Verdict: runner.Unreleased, ResumeRelease: onlyWaits(prior.encode())} // its date is another now
 		}
 		found := false
 		if l.waits {

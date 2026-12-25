@@ -363,5 +363,5 @@ func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, 
 	if try(l.search, prior) {
 		return d, r, found
 	}
-	return d, runner.Result{Verdict: runner.Unreleased, ReleaseDate: l.film.From}, false
+	return d, runner.Result{Verdict: runner.Unreleased, ReleaseDate: l.film.From, ResumeRelease: onlyWaits(d.result.ResumeRelease)}, false
 }

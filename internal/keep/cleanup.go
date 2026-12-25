@@ -42,17 +42,19 @@ var reTorrent = regexp.MustCompile(`(?i)\b[0-9a-f]{40}\b`)
 // the titles of an import, however far it is: one goes on between two questions.
 //
 // A pass of a job writes down which torrents on an account it may still bind ("waits",
-// match.Resume). A record without that is from before it was written, or of a pass that
-// found none: it says nothing of them, so what the job noted of its releases (notes) counts.
+// match.Resume), as far as it saw them. What the job noted of its releases counts beside
+// that (mayWait).
 const wantedSQL = `SELECT resume_release,attempts FROM keep_jobs WHERE status IN ('queued','running','waiting')
  UNION ALL SELECT resume_release,'' FROM keep_jobs j WHERE status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)
  UNION ALL SELECT detail,'' FROM keep_imports`
 
-// mayWait are the torrents that a job whose record says nothing of them (wantedSQL) could
-// wait for: those it last saw as unfinished, or could not read. While it goes through an
-// account in parts, a release that it did not get to is noted as not held.
+// mayWait are the torrents that a job could wait for by what it noted of its releases
+// (Job.Attempts): those it last saw as unfinished, or could not read. The record cannot
+// name one of an account that did not answer. A record that names none may be from before
+// it named any, and then one noted as not held may be there, its files unknown at the time.
+// So a title's releases that are not its own stay too, as long as it looks for one.
 func mayWait(record, notes []byte) (out []string) {
-	if len(notes) == 0 || bytes.Contains(record, []byte(`"waits"`)) {
+	if len(notes) == 0 {
 		return nil
 	}
 	var attempts []Attempt
@@ -68,7 +70,7 @@ func mayWait(record, notes []byte) (out []string) {
 		case "pending", "missing", "unreadable":
 			out = append(out, hash)
 		case "not-held":
-			if bytes.Contains(record, []byte(`"prefix"`)) {
+			if !bytes.Contains(record, []byte(`"waits"`)) {
 				out = append(out, hash)
 			}
 		}
@@ -81,8 +83,15 @@ func mayWait(record, notes []byte) (out []string) {
 // database would take longer to look through them.
 func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string]bool, error) {
 	asked := make(map[string]bool, len(hashes))
+	one := ""
 	for _, hash := range hashes {
-		asked[hash] = true
+		if one = strings.ToLower(hash); one != "" {
+			asked[one] = true
+		}
+	}
+	out := map[string]bool{}
+	if len(asked) == 0 {
+		return out, nil
 	}
 	var lower []byte
 	names := func(text []byte) bool {
@@ -96,9 +105,8 @@ func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string
 			}
 			lower = append(lower, c)
 		}
-		return bytes.Contains(lower, []byte(hashes[0]))
+		return bytes.Contains(lower, []byte(one))
 	}
-	out := map[string]bool{}
 	return out, s.each(ctx, wantedSQL, func(rows *sql.Rows) error {
 		var record, notes sql.RawBytes
 		if err := rows.Scan(&record, &notes); err != nil {
@@ -163,9 +171,9 @@ type ImportUnderWay struct {
 // Importing are the imports that may still find a title's copy on an account. One knows
 // many by a name or a link alone, and those it has not read yet not at all, so until it is
 // done any item can be one of them. A title nothing of which was there (ImportMissing)
-// waits for room and is searched for: it names nothing on an account but its torrents
-// (wantedSQL). One whose copies could not be bound (importTurns) waits there too, and may
-// have some. An import that nobody confirmed is over after a week, also while Keep is off
+// waits for room and is looked for once more then. Its torrents are known (wantedSQL), but
+// a copy without one is found by a name, so such a title counts too, as does one whose
+// copies could not be bound (importTurns) and may be there. An import that nobody confirmed is over after a week, also while Keep is off
 // and nobody forgets it (forgetImports).
 func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 	now, err := s.DatabaseTime(ctx)
@@ -191,5 +199,25 @@ func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 		out = append(out, i)
 		return err
 	}, ImportKept, ImportRead, ImportHistory, ImportReady, ms(now.Add(-importForget)), ImportConfirmed, ImportKept, ImportMissing, importTurns)
+	if err != nil {
+		return nil, err
+	}
+	err = s.each(ctx, `SELECT source,detail FROM keep_imports WHERE step=? AND tries<? ORDER BY source`, func(rows *sql.Rows) error {
+		i := ImportUnderWay{State: ImportRuns}
+		var detail sql.RawBytes
+		if err := rows.Scan(&i.Source, &detail); err != nil || slices.ContainsFunc(out, func(o ImportUnderWay) bool { return o.Source == i.Source }) {
+			return err
+		}
+		var t ImportTitle
+		if err := json.Unmarshal(detail, &t); err != nil || slices.ContainsFunc(t.Copies, ImportCopy.named) {
+			out = append(out, i) // one that cannot be read may name any
+		}
+		return nil
+	}, ImportMissing, importTurns)
 	return out, err
+}
+
+// named reports whether the copy is looked for by a name alone (match.Finder).
+func (c ImportCopy) named() bool {
+	return !reTorrent.MatchString(c.Hash) && c.Size > 0 && (c.Name != "" || len(c.From) > 0)
 }

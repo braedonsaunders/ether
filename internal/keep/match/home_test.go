@@ -222,6 +222,35 @@ func TestFilmWaitsForItsHomeRelease(t *testing.T) {
 			}
 		}
 	})
+	// A copy whose files the account has not listed yet is named until a look says otherwise.
+	t.Run("on an account, not to be read yet", func(t *testing.T) {
+		s, j, _ := cinemaFilm(t, keep.JobAdd)
+		s.Stored = func(context.Context, *core.Title, string) ([]core.Release, error) { return filmRows()[1:], nil }
+		a := s.Inventories(ctx)[0]
+		a.Items = map[string][]debrid.KeepItem{rankedHash(1): {{ID: "item", State: debrid.ObservedFinished}}}
+		a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+			return nil, debrid.ErrFilesIncomplete
+		}
+		s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+		look := func(want string) {
+			t.Helper()
+			r := s.NewPass().Run(ctx, j)
+			if r.Verdict != runner.Unreleased || waitsOf(r.ResumeRelease) != want {
+				t.Fatalf("%q, want %q: %+v", r.ResumeRelease, want, r)
+			}
+			j.ResumeRelease = r.ResumeRelease
+			j = must(s.Store.UpdateJob(ctx, j))
+		}
+		look(rankedHash(1))
+		look(rankedHash(1))
+		out := s.Title
+		s.Title = func(context.Context, core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: j.TitleKey, Released: time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC)}, nil
+		}
+		look(rankedHash(1)) // nobody looked
+		s.Title, a.Items = out, nil
+		look("")
+	})
 	t.Run("rules unknown", func(t *testing.T) {
 		s, j, searches := cinemaFilm(t, keep.JobAdd)
 		s.Home = func(context.Context, *core.Title) (HomeRules, error) { return HomeRules{}, core.ErrSourceUnavailable }

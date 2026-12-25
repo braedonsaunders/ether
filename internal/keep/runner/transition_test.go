@@ -615,11 +615,13 @@ func TestTransitionFed(t *testing.T) {
 // that an account has for it.
 func TestNoReleaseKeepsWhatWaits(t *testing.T) {
 	now := time.Unix(1_900_000_000, 0)
-	for _, record := range []string{"", "waits"} {
-		j := keep.Job{Kind: keep.JobAdd, Status: keep.JobRunning, OwnerNode: "n", LeaseUntil: now.Add(time.Minute), ResumeRelease: "before"}
-		next, ok := transition(j, event{action: finish, node: "n", now: now, current: true, result: Result{Verdict: NoRelease, ResumeRelease: record}})
-		if !ok || next.ResumeRelease != record {
-			t.Errorf("%q, want %q", next.ResumeRelease, record)
+	for _, verdict := range []Verdict{NoRelease, Unreleased} {
+		for _, record := range []string{"", "waits"} {
+			j := keep.Job{Kind: keep.JobAdd, Status: keep.JobRunning, OwnerNode: "n", LeaseUntil: now.Add(time.Minute), ResumeRelease: "before"}
+			next, ok := transition(j, event{action: finish, node: "n", now: now, current: true, result: Result{Verdict: verdict, ResumeRelease: record}})
+			if !ok || next.ResumeRelease != record {
+				t.Errorf("%v: %q, want %q", verdict, next.ResumeRelease, record)
+			}
 		}
 	}
 }

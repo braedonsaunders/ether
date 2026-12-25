@@ -93,7 +93,8 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		}
 	}
 	job(JobQueued, JobAdd, `{"v":1,"source":"s","release":"r","content":"`+string(mixed)+`","waits":"`+hash(90)+` `+hash(17)+`"}`)
-	// Before "waits" only the notes of a job say what it may wait for: the last of each.
+	// The notes of a job count beside its record, the last of each. That one is not held
+	// says something only without "waits".
 	noted := func(record string, notes ...Attempt) {
 		job(JobParked, JobAdd, record)
 		must(db.ExecContext(ctx, `UPDATE keep_jobs SET attempts=? WHERE keep_id=?`, string(must(json.Marshal(notes))), n))
@@ -104,7 +105,7 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 	noted("", note(18, "pending"), note(35, "pending"), note(36, "not-held"), note(35, "not-held"), note(37, "refused"))
 	noted(`{"v":1,"source":"s","release":"r"}`, note(19, "unreadable"))
 	noted(`{"v":1,"source":"s","release":"r","next":3,"prefix":"x"}`, note(25, "not-held"), note(38, WrongFile))
-	noted(`{"v":1,"source":"s","release":"r","waits":"`+hash(26)+`"}`, note(39, "pending"))
+	noted(`{"v":1,"source":"s","release":"r","waits":"`+hash(26)+`"}`, note(39, "pending"), note(27, "not-held"), note(28, "unreadable"), note(29, "missing"), Attempt{Outcome: "pending"})
 	job(JobFailed, JobRetry, pick(20).Encode())
 	job(JobDone, JobRetry, pick(21).Encode())
 	job(JobCancelled, JobRetry, pick(22).Encode())
@@ -144,12 +145,14 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		read func() (map[string]bool, error)
 		want []string
 	}{
-		{"wanted", func() (map[string]bool, error) { return s.WantedTorrents(ctx, asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 24, 25, 26)},
+		{"wanted", func() (map[string]bool, error) { return s.WantedTorrents(ctx, asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 24, 25, 26, 28, 29, 35, 36, 39)},
 		{"wanted, of one", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(12)) }, named(12)},
 		{"wanted, of one in capitals", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(15)) }, named(15)},
 		{"wanted, of one in both", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(16)) }, named(16)},
 		{"wanted, of one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(18)) }, named(18)},
-		{"wanted, not the one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(35)) }, nil},
+		{"wanted, not the one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(37)) }, nil},
+		{"wanted, asked in capitals", func() (map[string]bool, error) { return s.WantedTorrents(ctx, []string{strings.ToUpper(hash(16))}) }, named(16)},
+		{"wanted, of no hash", func() (map[string]bool, error) { return s.WantedTorrents(ctx, []string{""}) }, nil},
 		{"wanted, not the one", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(20)) }, nil},
 		{"left", func() (map[string]bool, error) { return s.LeftTorrents(ctx, asked) }, named(31, 33)},
 		{"left, of none", func() (map[string]bool, error) { return s.LeftTorrents(ctx, nil) }, nil},
@@ -220,6 +223,22 @@ func TestImporting(t *testing.T) {
 		must(db.ExecContext(t.Context(), `UPDATE keep_imports SET step=?,tries=?`, ImportMissing, tries))
 		if got, err := s.Importing(t.Context()); err != nil || len(got) != want || want == 1 && got[0].State != ImportRuns {
 			t.Errorf("missing after %d tries: %v %v", tries, got, err)
+		}
+	}
+	// One that waits for room is looked for by its name once more, if there is no torrent.
+	for i, tc := range []struct {
+		detail string
+		want   int
+	}{
+		{string(must(json.Marshal(ImportTitle{Copies: []ImportCopy{{Size: 5, Name: "n"}}}))), 1},
+		{string(must(json.Marshal(ImportTitle{Copies: []ImportCopy{{Size: 5, Hash: strings.Repeat("a", 40), Name: "n"}, {Size: 6, Hash: "?", From: []string{"d/f"}}}}))), 1},
+		{string(must(json.Marshal(ImportTitle{Copies: []ImportCopy{{Size: 5, Hash: strings.Repeat("A", 40), Name: "n", From: []string{"d/f"}}}}))), 0},
+		{string(must(json.Marshal(ImportTitle{Name: "n", Copies: []ImportCopy{{Size: 5, Path: "/d/f"}, {Size: 5, Other: true}}}))), 0},
+		{`{"copies":`, 1},
+	} {
+		must(db.ExecContext(t.Context(), `UPDATE keep_imports SET step=?,tries=0,detail=?`, ImportMissing, tc.detail))
+		if got, err := s.Importing(t.Context()); err != nil || len(got) != tc.want || tc.want == 1 && got[0] != (ImportUnderWay{"s", ImportRuns}) {
+			t.Errorf("missing, %d: %v %v", i, got, err)
 		}
 	}
 	// One that was stopped has only shows left that are kept. Others go by themselves.

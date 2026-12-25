@@ -243,17 +243,19 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 		search  error
 		before  string // the record of an earlier pass
 		old     bool   // the first pass is from before Waits
+		down    bool   // another account cannot be read
 		verdict runner.Verdict
 		want    []int
 	}{
-		{name: "nothing there", rows: 3, verdict: runner.AwaitingAdd, want: []int{0}},
-		{name: "another title's", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done)}, verdict: runner.AwaitingAdd, want: []int{0}},
+		{name: "nothing there", rows: 3, verdict: runner.AwaitingAdd, want: []int{0, 1, 2}},
+		{name: "another title's", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done)}, verdict: runner.AwaitingAdd, want: []int{0, 1, 2}},
 		{name: "somebody's download", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, moving), 2: items(1, moving)}, verdict: runner.Downloading, want: []int{0, 1, 2}},
 		{name: "finished, its files not listed", rows: 3, items: map[int][]debrid.KeepItem{2: items(1, done)}, files: debrid.ErrFilesIncomplete, verdict: runner.AwaitingAdd, want: []int{0, 2}},
 		{name: "cannot be read", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done), 2: items(1, done)}, files: debrid.ErrListIncomplete, verdict: runner.AccountUnreadable, want: []int{1, 2}},
 		{name: "half-way through its items", rows: 4, items: map[int][]debrid.KeepItem{0: items(1, moving), 1: items(maxDetails+1, done), 3: items(1, done)}, verdict: runner.Retry, want: []int{0, 1, 3}},
 		{name: "half-way, by an older record", rows: 4, items: map[int][]debrid.KeepItem{0: items(1, moving), 1: items(maxDetails+1, done)}, old: true, verdict: runner.Retry, want: []int{0, 1}},
 		{name: "more releases than one pass takes", rows: maxCandidates + 3, items: map[int][]debrid.KeepItem{1: items(1, moving), maxCandidates + 1: items(1, done)}, verdict: runner.Retry, want: []int{0, 1, maxCandidates + 1}},
+		{name: "on one of two accounts, the other does not answer", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, moving)}, down: true, verdict: runner.AccountUnreadable, want: []int{0, 1, 2}},
 		{name: "a source is missing", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: gap, verdict: runner.Retry, want: []int{1}},
 		{name: "a source is missing again", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: gap, before: Resume{Version: 1, Source: "s", Release: "r", Waits: hash(7)}.encode(), verdict: runner.Retry, want: []int{1, 7}},
 		{name: "a source is missing, and the cursor is of another list", rows: 3, items: map[int][]debrid.KeepItem{2: items(1, moving)}, search: gap, before: Resume{Version: 1, Source: "s", Release: "r", Offset: 1, Prefix: "x", Waits: hash(7)}.encode(), verdict: runner.Retry, want: []int{2, 7}},
@@ -272,7 +274,11 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 			for i, items := range tc.items {
 				inv.Items[hash(i)] = items
 			}
-			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }
+			all := []debrid.KeepInventory{inv}
+			if tc.down {
+				all = append(all, debrid.KeepInventory{ProviderID: "q", CredentialFP: "other", Fingerprint: "b", Err: core.ErrSourceUnavailable})
+			}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return all }
 			var asked, want []string
 			for i := range maxCandidates + 3 {
 				asked = append(asked, hash(i))
@@ -289,6 +295,7 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 				if got.ResumeRelease != "" {
 					j.ResumeRelease = got.ResumeRelease
 				}
+				j.Attempts = got.Attempts
 				if tc.old && pass == 0 {
 					var r Resume
 					check(t, json.Unmarshal([]byte(j.ResumeRelease), &r))
