@@ -289,4 +289,22 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 			t.Errorf("%s (%s), since the preview: %+v", r.what, box.names[r.hash], res)
 		}
 	}
+
+	// So does a name that the catalogue learns after the list.
+	hash, film := fresh(), core.MovieKey(8888)
+	box.hashes, box.names[hash] = append(box.hashes, hash), "Amber.Ledger.2011.1080p.WEB.h264-GRP"
+	exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,original_title,year,browsable,detail) VALUES(?,'movie',8888,'The Tin Orchard','',2011,1,1)`, film)
+	keepAs(film, "auto", "")
+	since, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(o.Rows, func(item debrid.ObservedItem) bool { return item.Hash == hash })
+	if uses[i].Protected() {
+		t.Fatalf("under a name nobody knows: %q", uses[i].Reasons)
+	}
+	exec(`INSERT INTO catalog_alt_titles(key,title) VALUES(?,'Amber Ledger')`, film)
+	if res := remove(since, i); res.Outcome != debrid.CleanupSkipped || !slices.Contains(res.Reasons, debrid.CleanupLooking) {
+		t.Errorf("its name was learned since the list: %+v", res)
+	}
 }

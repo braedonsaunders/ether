@@ -171,7 +171,21 @@ func TestOpenTitles(t *testing.T) {
 		"a better copy is chosen":     {true, job(JobUpgrade, "queued", `{"v":1}`), true},
 		"a job at work beside a copy": {true, job(JobRetry, "waiting", ""), true},
 		"a job that nobody knows":     {true, job(JobRetry, "new", ""), true},
-		"a job that ended":            {false, job(JobRetry, "failed", ""), false},
+		"a pick that failed": {true, ready(func(w *openWorld, id int64) {
+			w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,reason,resume_release,created_at,updated_at) VALUES(?,?,1,1,'retry','failed','picked','{"cut',0,0)`, id, core.MovieKey(1))
+		}), true},
+		"a pick that failed, and a job since": {false, ready(func(w *openWorld, id int64) {
+			w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,reason,created_at,updated_at) VALUES(?,?,1,1,'retry','failed','picked',0,0)`, id, core.MovieKey(1))
+			w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,created_at,updated_at) VALUES(?,?,1,1,'retry','cancelled',0,0)`, id, core.MovieKey(1))
+		}), true},
+		"a job whose record is damaged": {true, job(JobRetry, "queued", `{"cut`), true},
+		"a better copy is looked for, and its notes are damaged": {true, ready(func(w *openWorld, id int64) {
+			w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,attempts,created_at,updated_at) VALUES(?,?,1,1,'upgrade','waiting','[{"cut',0,0)`, id, core.MovieKey(1))
+		}), true},
+		"a better copy is looked for, with notes": {false, ready(func(w *openWorld, id int64) {
+			w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,attempts,created_at,updated_at) VALUES(?,?,1,1,'upgrade','waiting','[{"outcome":"x"}]',0,0)`, id, core.MovieKey(1))
+		}), true},
+		"a job that ended": {false, job(JobRetry, "failed", ""), false},
 
 		"a show with its episodes":              {false, show(``, nil), false},
 		"a show nobody listed":                  {true, show(`order_by=''`, nil), true},
@@ -253,11 +267,15 @@ func TestLookedForByName(t *testing.T) {
 		Load:  func(*core.Title) { loaded++ },
 	}
 	const torrent = "c0dec0dec0dec0dec0dec0dec0dec0dec0dec0de"
+	reading := uint64(1)
 	of := func(names ...string) LookedForItems {
 		t.Helper()
-		torrents := make([]string, len(names))
-		torrents[len(names)-1] = torrent
-		return must(l.Of(ctx, torrents, names))
+		items := make([]LookedForItem, len(names))
+		for i, name := range names {
+			items[i].Name = name
+		}
+		items[len(names)-1].Torrent = torrent
+		return must(l.Of(ctx, reading, items))
 	}
 	if got := of("Glass.Harbour.2011.1080p", "x264", ""); slices.Contains(got.Looking, true) || reads != 0 {
 		t.Errorf("nothing is kept: %+v, %d reads", got, reads)
@@ -280,8 +298,8 @@ func TestLookedForByName(t *testing.T) {
 	}{
 		{"Glass.Harbour.1975.DVDRip", true}, {"Hafen.aus.Glas.2011.German.1080p", true}, {"[Grp] Port de verre (2011) [1080p].mkv", true},
 		{"Copper.and.Moss.S01E02.1080p", true}, {"Hoshi no Mori - 07 [1080p]", true}, {"[Grp] Forest of Stars - 07 [1080p].mkv", true},
-		{"Lowland.Signal.1995.1080p", true}, {"lls-xv1d", true}, {"odd folder", true}, {"one more", true}, {"a.mkv", true}, {"library", false}, {"downloads", false},
-		{"", true}, {"9f8a7b6c5d4e3f2a1b0c", true}, {"S01E02.mkv", true},
+		{"Lowland.Signal.1995.1080p", true}, {"lls-xv1d", true}, {"odd folder", true}, {"one more", true}, {"a.mkv", true}, {"library", true}, {"downloads", true}, {"elsewhere", false},
+		{"", true}, {"9f8a7b6c5d4e3f2a1b0c", true}, {"S01E02.mkv", true}, {"Special 01.mkv", true},
 		{"Another.Thing.2011.1080p", false}, {"Another.Thing.S01E01.1080p", false}, {"Up.2009.1080p", false},
 	}
 	names := make([]string, len(cases))
@@ -294,17 +312,38 @@ func TestLookedForByName(t *testing.T) {
 			t.Errorf("%q: %t, want %t", tc.name, got.Looking[i], tc.want)
 		}
 	}
-	// One by one the names are not read again, and a title that comes since is.
-	n := reads
-	if got := of("Glass.Harbour.2011.1080p"); !got.Looking[0] || got.Unread || reads != n {
-		t.Errorf("alone: %+v, %d more reads", got, reads-n)
+	// A file of an item counts as the item does, but for one that says no title.
+	for file, want := range map[string]bool{"A24 Box/Glass Harbour (2011)/a.mkv": true, "x/odd folder/b.mkv": true, "Season 01/S01E02.mkv": false, "Box/Another.Thing.2011.mkv": false} {
+		if got := must(l.Of(ctx, reading, []LookedForItem{{Name: "Elsewhere.Box.1080p", Files: []string{"readme.txt", file}}})); got.Looking[0] != want {
+			t.Errorf("with the file %q: %t", file, got.Looking[0])
+		}
 	}
+	// In one reading only what is new is asked for, and a title that nobody knew a name of.
+	n := reads
+	if got := of("Sister.Falcon.2011"); got.Looking[0] || got.Unread || reads != n+1 {
+		t.Errorf("nobody knows it: %+v, %d reads", got, reads-n)
+	}
+	stored[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: "Sister Falcon"}
+	if got := of("Sister.Falcon.2011"); !got.Looking[0] || reads != n+2 {
+		t.Errorf("its name is known now: %+v, %d reads", got, reads-n)
+	}
+	renamed := stored[core.MovieKey(1)]
+	renamed.AlternativeTitles = append(renamed.AlternativeTitles, "Velvet Quarry")
+	stored[core.MovieKey(1)] = renamed
+	if got := of("Velvet.Quarry.2011"); got.Looking[0] || reads != n+2 {
+		t.Errorf("read again: %+v, %d reads", got, reads-n)
+	}
+	reading++
+	if got := of("Velvet.Quarry.2011"); !got.Looking[0] || reads != n+3 {
+		t.Errorf("another reading: %+v, %d reads", got, reads-n)
+	}
+	n = reads
 	w.kept(core.MovieKey(6), "auto")
 	if got := of("Another.Thing.2011.1080p"); !got.Looking[0] || reads != n+1 {
 		t.Errorf("kept since: %+v, %d more reads", got, reads-n)
 	}
-	// An import's record is read when it is new, and again when its row says that it was
-	// written anew.
+	// In one reading an import's record is read when it is new, and again when its row says
+	// that it was written anew.
 	w.exec(`UPDATE keep_imports SET detail='{'`)
 	if got := of("lls-xv1d"); !got.Looking[0] || got.Imported[0] {
 		t.Errorf("read before: %+v", got)
@@ -314,8 +353,14 @@ func TestLookedForByName(t *testing.T) {
 		t.Errorf("a torrent named since: %+v", got)
 	}
 	w.exec(`INSERT INTO keep_imports(id,source,item,by_id,step,detail,created_at) VALUES(2,'s',2,1,?,'{',0)`, ImportMissing)
-	if _, err := l.Of(ctx, []string{""}, []string{"a"}); err == nil {
+	if _, err := l.Of(ctx, reading, []LookedForItem{{Name: "a"}}); err == nil {
 		t.Error("a record that cannot be read holds nothing back")
+	}
+	w.exec(`DELETE FROM keep_imports WHERE id=2`)
+	w.exec(`UPDATE keep_imports SET detail='{'`)
+	reading++
+	if _, err := l.Of(ctx, reading, []LookedForItem{{Name: "a"}}); err == nil {
+		t.Error("another reading goes by the record it had")
 	}
 	w.exec(`DELETE FROM keep_imports`)
 	w.exec(`DELETE FROM keep_titles`)

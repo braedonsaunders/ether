@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -38,12 +37,14 @@ const copiesSQL = `SELECT b.keep_id,b.title_key,b.hold_id IS NOT NULL,b.file_pat
  ORDER BY b.keep_id,b.title_key`
 
 // beginsSQL has the titles that are open whatever is held of them, by what is not settled:
-// one with a job at work, unless that looks for a better copy and has chosen none; a show
+// one with a job at work, unless that looks for a better copy and has chosen none; one whose
+// pick failed and waits for a person; a show
 // that was not listed yet or is about to be looked at (its look is put off by ShowRetry
 // when it fails); a title without its row; and what a list wants, unless it is known that
 // nothing is begun for it now, or that it is kept.
 var beginsSQL = `SELECT title_key FROM keep_jobs j WHERE status NOT IN ('done','failed','cancelled')
   AND (kind<>'` + string(JobUpgrade) + `' OR resume_release<>'' OR EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=j.keep_id AND d.title_key=j.title_key))
+ UNION SELECT title_key FROM keep_jobs j WHERE ` + failedPick + `
  UNION SELECT title_key FROM keep_titles k WHERE scope='show' AND (order_by='' OR look_at IS NULL OR look_at<=?) AND NOT ` + restsSQL("k.id") + `
  UNION SELECT title_key FROM keep_titles k WHERE scope<>'show' AND NOT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id)
  UNION SELECT title_key FROM keep_list_titles WHERE state NOT IN ('` + strings.Join([]string{string(ListBeyond), string(ListKept), string(ListLeaving), string(ListLeft), string(ListStopped), string(ListBefore)}, `','`) + `')`
@@ -124,6 +125,19 @@ func (s *Store) openTitles(ctx context.Context, configured map[string]string, ou
 			}
 		}
 	}
+	// What a search for a better copy noted of the releases it saw cannot be read: one of
+	// them can be on its way.
+	if err := s.each(ctx, `SELECT title_key,attempts FROM keep_jobs WHERE status IN ('queued','running','waiting') AND kind='`+string(JobUpgrade)+`' AND resume_release='' AND attempts NOT IN ('','[]')`, func(rows *sql.Rows) error {
+		var key core.RatingKey
+		var notes []byte
+		err := rows.Scan(&key, &notes)
+		if json.Unmarshal(notes, new([]Attempt)) != nil {
+			out[rootOf(key)] = true
+		}
+		return err
+	}); err != nil {
+		return err
+	}
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return err
@@ -135,11 +149,6 @@ func (s *Store) openTitles(ctx context.Context, configured map[string]string, ou
 		return err
 	}, ms(now.Add(ShowRetry)))
 }
-
-// lookedForAnew is how long the names of the titles serve a question about many items.
-// One about a single item, as the last before a delete, takes those of the one before it
-// and reads only what is new: to read all can take seconds.
-const lookedForAnew = 10 * time.Minute
 
 // LookedFor tells by an item's name whether it may be of a title that is not settled, or
 // is being imported. What Keep wrote down of torrents can lack one that such a title would
@@ -160,10 +169,11 @@ type LookedFor struct {
 	NameKey func(string) string
 
 	mu      sync.Mutex
-	at      time.Time // when the names were read first
+	reading uint64 // the one the rest is of
 	names   releaseparse.TitleNames
 	titles  map[core.RatingKey][]string // what is in names
 	imports map[int64]*anImport         // by the row
+	may     map[string]bool             // MayName of what a file is called
 }
 
 // anImport is what a row of an import names. It is kept as numbers: a server's files can
@@ -177,6 +187,13 @@ type anImport struct {
 
 var importSeed = maphash.MakeSeed()
 
+// LookedForItem is an item that is asked about: its torrent, its name and, where they were
+// read, the paths of its files.
+type LookedForItem struct {
+	Torrent, Name string
+	Files         []string
+}
+
 // LookedForItems is what LookedFor says of some items.
 type LookedForItems struct {
 	Looking  []bool // by the name
@@ -186,43 +203,28 @@ type LookedForItems struct {
 	Unread bool
 }
 
-// Of answers for items by their torrents and names, in the same order.
-func (l *LookedFor) Of(ctx context.Context, torrents, items []string) (out LookedForItems, err error) {
+// Of answers for items, in their order. The names of the titles and what an import names are
+// read once for a reading, which takes seconds with very many: that is a list which a person
+// is shown, or the removals which that person confirmed. Another reading begins anew. A
+// title without a name is asked for each time.
+func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForItem) (out LookedForItems, err error) {
 	out = LookedForItems{Looking: make([]bool, len(items)), Imported: make([]bool, len(items))}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now, many := time.Now(), len(items) != 1
-	if l.titles == nil || many && now.Sub(l.at) >= lookedForAnew {
-		l.at, l.names, l.titles, l.imports = now, releaseparse.TitleNames{}, map[core.RatingKey][]string{}, nil
+	if l.titles == nil || reading != l.reading {
+		l.reading, l.names, l.titles, l.imports, l.may = reading, releaseparse.TitleNames{}, map[core.RatingKey][]string{}, nil, map[string]bool{}
 	}
 	open := map[core.RatingKey]bool{}
-	fewer, err := l.imported(ctx, open, torrents, items, &out)
-	if err != nil {
+	if err := l.imported(ctx, open, items, &out); err != nil {
 		return out, err
 	}
 	// After that: an import that is done with a title leaves it kept.
 	if err := l.Store.openTitles(ctx, l.Configured(), open); err != nil {
 		return out, err
 	}
-	for key := range l.titles {
-		fewer = fewer || !open[key]
-	}
-	if fewer && many { // a single item can go by the names of a title too many
-		l.names = releaseparse.TitleNames{}
-		for key, names := range l.titles {
-			if open[key] {
-				l.names.Add(names...)
-			} else {
-				delete(l.titles, key)
-			}
-		}
-		for _, i := range l.imports {
-			l.names.Add(i.title)
-		}
-	}
 	var ask []core.RatingKey
 	for _, key := range sortedKeys(open) {
-		if _, have := l.titles[key]; !have && key != 0 { // 0: an import that does not know which title it is
+		if len(l.titles[key]) == 0 && key != 0 { // 0: an import that does not know which title it is
 			ask = append(ask, key)
 		}
 	}
@@ -231,9 +233,7 @@ func (l *LookedFor) Of(ctx context.Context, torrents, items []string) (out Looke
 		if err != nil {
 			return out, err
 		}
-		for _, key := range ask {
-			l.titles[key] = nil
-		}
+		clear(l.may)
 		feeds := &Feeds{Anime: l.Anime}
 		for _, t := range titles {
 			names, known := feeds.names(&t)
@@ -245,10 +245,26 @@ func (l *LookedFor) Of(ctx context.Context, torrents, items []string) (out Looke
 			}
 		}
 	}
-	for i, name := range items {
-		out.Looking[i] = out.Looking[i] || len(open) > 0 && (releaseparse.SaysNoTitle(name) || l.names.MayName(name))
+	for i, item := range items {
+		if ctx.Err() != nil {
+			break
+		}
+		out.Looking[i] = out.Looking[i] || len(open) > 0 && (releaseparse.SaysNoTitle(item.Name) || l.names.MayName(item.Name) || slices.ContainsFunc(item.Files, l.mayFile))
 	}
 	return out, ctx.Err()
+}
+
+// mayFile is MayName for a file by its name and its folders. One that says no title says
+// nothing against the item's name. It is asked twice for each removal.
+func (l *LookedFor) mayFile(file string) bool {
+	return slices.ContainsFunc(PathNames(file), func(name string) bool {
+		may, known := l.may[name]
+		if !known {
+			may = l.names.MayName(name)
+			l.may[name] = may
+		}
+		return may
+	})
 }
 
 func sortedKeys[V any](of map[core.RatingKey]V) []core.RatingKey {
@@ -263,11 +279,11 @@ func sortedKeys[V any](of map[core.RatingKey]V) []core.RatingKey {
 // imported adds the titles that an import has not done with to open, and says which of the
 // items an import names, by the torrents and files of its copies. What an import still reads or
 // looks for by name is not among them: there is no clean-up meanwhile (Importing). A record
-// is read once. fewer: one that was there is not any more, or says something else.
-func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, torrents, items []string, out *LookedForItems) (fewer bool, err error) {
+// is read once for a reading.
+func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, items []LookedForItem, out *LookedForItems) error {
 	var unread []int64
-	have, same := map[int64]*anImport{}, 0
-	if err = l.Store.each(ctx, `SELECT id,title_key,step,tries,after_at FROM keep_imports ORDER BY id`, func(rows *sql.Rows) error {
+	have := map[int64]*anImport{}
+	if err := l.Store.each(ctx, `SELECT id,title_key,step,tries,after_at FROM keep_imports ORDER BY id`, func(rows *sql.Rows) error {
 		var id, step, tries, after int64
 		var key core.RatingKey
 		if err := rows.Scan(&id, &key, &step, &tries, &after); err != nil {
@@ -279,12 +295,10 @@ func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, 
 		stamp := fmt.Sprint(step, tries, after)
 		if have[id] = l.imports[id]; have[id] == nil || have[id].stamp != stamp {
 			have[id], unread = &anImport{stamp: stamp}, append(unread, id)
-		} else {
-			same++
 		}
 		return nil
 	}); err != nil {
-		return false, err
+		return err
 	}
 	for part := range slices.Chunk(unread, 200) {
 		if err := l.Store.each(ctx, `SELECT id,step,detail FROM keep_imports WHERE id IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
@@ -295,40 +309,54 @@ func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, 
 			}
 			return have[id].read(detail, step == ImportMissing, l.NameKey)
 		}, anys(part)...); err != nil {
-			return false, err
+			return err
 		}
 		for _, id := range part {
 			l.names.Add(have[id].title)
 		}
+		clear(l.may)
 	}
-	fewer, l.imports = same < len(l.imports), have
+	l.imports = have
 	if len(have) == 0 {
-		return fewer, nil
+		return nil
 	}
-	asked := map[uint64][]int{}
-	for i := range items {
-		if name := l.NameKey(items[i]); name != "" {
+	type place struct {
+		item int
+		file string // a name of one of its files, "" for its own
+	}
+	asked := map[uint64][]place{}
+	for i, item := range items {
+		if name := l.NameKey(item.Name); name != "" {
 			at := maphash.String(importSeed, "n"+name)
-			asked[at] = append(asked[at], i)
+			asked[at] = append(asked[at], place{item: i})
 		}
-		if torrent := strings.ToLower(torrents[i]); torrent != "" {
+		for _, file := range item.Files {
+			for _, part := range PathNames(file) {
+				if name := l.NameKey(part); name != "" {
+					at := maphash.String(importSeed, "n"+name)
+					asked[at] = append(asked[at], place{i, part})
+				}
+			}
+		}
+		if torrent := strings.ToLower(item.Torrent); torrent != "" {
 			at := maphash.String(importSeed, "t"+torrent)
-			asked[at] = append(asked[at], i)
+			asked[at] = append(asked[at], place{item: i})
 		}
 	}
 	for _, i := range have {
 		for _, name := range i.names {
 			for _, at := range asked[name] {
-				out.Looking[at] = true
+				// "Season 01" in both says nothing.
+				out.Looking[at.item] = out.Looking[at.item] || at.file == "" || !releaseparse.SaysNoTitle(at.file)
 			}
 		}
 		for _, torrent := range i.torrents {
 			for _, at := range asked[torrent] {
-				out.Imported[at] = true
+				out.Imported[at.item] = true
 			}
 		}
 	}
-	return fewer, nil
+	return nil
 }
 
 // read takes in the record of an import's row. The names of one that nothing was found of
@@ -349,35 +377,17 @@ func (i *anImport) read(detail []byte, named bool, nameKey func(string) string) 
 	}
 	i.title = t.Name
 	for _, c := range t.Copies {
-		for _, name := range append([]string{c.Name}, c.names()...) {
+		names := []string{c.Name}
+		for _, from := range c.From {
+			names = append(names, PathNames(from)...)
+		}
+		for _, name := range names {
 			if name = nameKey(name); name != "" {
 				i.names = append(i.names, maphash.String(importSeed, "n"+name))
 			}
 		}
 	}
 	return nil
-}
-
-// names are what a torrent with the copy's file can be called: the file, and its own
-// folder. What is above that is of the server.
-func (c ImportCopy) names() (out []string) {
-	for _, from := range c.From {
-		for n, name := range PathNames(from) {
-			if out = append(out, name); n > 0 && !partFolder(name) {
-				break
-			}
-		}
-	}
-	return out
-}
-
-// partFolder reports a folder inside a release: a season's, a disc's or one without a name.
-func partFolder(name string) bool {
-	switch strings.ToLower(name) {
-	case "bdmv", "stream", "video_ts", "extras", "featurettes", "specials", "subs":
-		return true
-	}
-	return len(name) < 24 && releaseparse.SaysNoTitle(name) // to read a release's name takes long
 }
 
 // PathNames are what a torrent can be called whose file is at p: the file itself, or any

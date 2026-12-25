@@ -246,8 +246,8 @@ func onlyDigits(word string) bool {
 }
 
 // SaysNoTitle reports that a name has no word by which it could be told what it is of: it
-// has none, it is a random string, or it names a season or a disc or has only numbers and
-// words with one in them (S01E02, 1080p, x264).
+// has none, it is a random string, or it names a season, a disc, an episode or an extra, or has only numbers
+// and words with one in them (S01E02, 1080p, x264).
 func SaysNoTitle(name string) bool {
 	title := Parse(name).Title
 	return IsObfuscated(title) || !slices.ContainsFunc(normalizeTitleFields(title), func(w string) bool {
@@ -255,4 +255,7 @@ func SaysNoTitle(name string) bool {
 	})
 }
 
-var discWords = map[string]bool{"disc": true, "disk": true, "disque": true, "cd": true, "dvd": true}
+// discWords are of a disc, a part or an extra, or say that it is a video.
+var discWords = map[string]bool{"disc": true, "disk": true, "disque": true, "cd": true, "dvd": true,
+	"episode": true, "episodes": true, "part": true, "parts": true, "vol": true, "volume": true, "special": true, "specials": true, "ova": true, "oad": true,
+	"track": true, "title": true, "video": true, "file": true, "bonus": true, "extra": true, "extras": true}

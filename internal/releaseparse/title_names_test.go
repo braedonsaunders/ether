@@ -1,6 +1,10 @@
 package releaseparse
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 // What may be of a title is told by whether its words stand in the name. The titles are
 // invented; the shapes are those that releases have.
@@ -73,5 +77,50 @@ func TestTitleNamesLeaveOthers(t *testing.T) {
 		if names.MayName(name) {
 			t.Errorf("%q is held", name)
 		}
+	}
+}
+
+type titlesMatchCase struct {
+	a, b string
+	want bool
+}
+
+// What the matcher takes for a title belongs to it here too: whatever its tests give it,
+// alone and in the name of a release.
+func TestTitleNamesHaveWhatMatches(t *testing.T) {
+	pairs := slices.Clone(equalTitles)
+	for _, tc := range slices.Concat(joinedTitles, creditedTitles, cyrillicTitles) {
+		if tc.want {
+			pairs = append(pairs, [2]string{tc.a, tc.b})
+		}
+	}
+	pairs = append(pairs, [][2]string{ // of names the matcher's other tests parse
+		{"Amélie", "Amelie"}, {"Law & Order", "Law and Order"}, {"The Signal", "Signal"},
+		{"Blade.Runner.2099.S01E01.Hades.1080p.WEBRip.10Bit.DDP5.1.H265-d3g", "Blade Runner 2099"}, {"Blade.Runner.2049.2017.1080p.BluRay.x264-SPARKS", "Blade Runner 2049"},
+		{"나 혼자 산다 / I Live Alone E674 241115 1080p", "I Live Alone"}, {"I.Live.Alone.E674.2024-11-15.1080p.WEB-DL-NEXT", "I Live Alone"},
+		{"The Cap S02E05 APTV+ WEB-DL 1080p", "The Cap"}, {"Captain 205 S02E05 APTV+ WEB-DL 1080p", "Captain 205"},
+		{"Le Spectacle \U0001f342 S02 \U0001f39e\ufe0f E05 APTV+ WEB-DL 1080p", "Le Spectacle"}, {"物語 S02 E05 APTV+ WEB-DL 1080p", "物語"},
+		{"86.S01E01.1080p.WEB-DL", "Eighty-Six"}, {"Law.and.Order.SVU.S01E01.1080p", "Law & Order: Special Victims Unit"},
+		{"[SubsPlease] Spy x Family S01 Part 2 - 03 (1080p) [Dubbed]", "Spy x Family"}, {"K-Pop.Demon.Hunters.2025.1080p.WEB-DL.x264-GRP", "KPop Demon Hunters"},
+	}...)
+	tried := 0
+	for _, pair := range pairs {
+		for _, way := range [][2]string{pair, {pair[1], pair[0]}} {
+			name, title := way[0], way[1]
+			var names TitleNames
+			names.Add(title)
+			dots := strings.Join(strings.Fields(name), ".")
+			for _, called := range []string{name, name + " (2011) [1080p]", dots + ".2011.1080p.BluRay.x264-GRP", dots + ".S02E05.1080p.WEB.h264-GRP", dots + ".S01-S03.COMPLETE.1080p", "[Grp] " + name + " - 07 [1080p].mkv"} {
+				if parsed := Parse(called).Title; !TitlesMatch(called, title) && !EpisodeSeriesMatches(parsed, title) {
+					continue
+				}
+				if tried++; !names.MayName(called) {
+					t.Errorf("%q matches %q and does not belong to it", called, title)
+				}
+			}
+		}
+	}
+	if tried < 200 {
+		t.Errorf("only %d names were tried", tried)
 	}
 }

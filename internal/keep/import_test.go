@@ -145,10 +145,27 @@ func TestImportSteps(t *testing.T) {
 	if !summary().Ready {
 		t.Fatal("forgotten too soon")
 	}
+	if under, err := s.Importing(ctx); err != nil || len(under) != 1 {
+		t.Fatalf("a clean-up does not wait for it: %v %v", under, err)
+	}
+	// It is over for everybody at once, also while nobody forgets it.
 	clock.db = clock.db.Add(2 * time.Hour)
-	turnImports(t, turn)
-	_, err = svc.Import(ctx, keeper, "one")
-	is(err, ErrNotFound)
+	for _, forgotten := range []bool{false, true} {
+		if forgotten {
+			turnImports(t, turn)
+		}
+		var rows int
+		check(t, s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_imports`).Scan(&rows))
+		if (rows == 0) != forgotten {
+			t.Fatalf("%d rows, forgotten %t", rows, forgotten)
+		}
+		_, err = svc.Import(ctx, keeper, "one")
+		is(err, ErrNotFound)
+		is(svc.ConfirmImport(ctx, keeper, "one", ImportConfirm{}), ErrNotFound)
+		if under, err := s.Importing(ctx); err != nil || len(under) != 0 {
+			t.Fatalf("a clean-up waits for it: %v %v", under, err)
+		}
+	}
 }
 
 // A title nobody here can tell is left out and named: at once if there is none by its

@@ -105,6 +105,7 @@ type Options struct {
 // backoff, bounded concurrency and caching to every provider call.
 type Service struct {
 	cleaning       atomic.Bool
+	cleanupReads   atomic.Uint64 // cleanupReading.number
 	vault          vault.Store
 	analysisTotals analysisCounters
 	analysisMu     sync.Mutex
