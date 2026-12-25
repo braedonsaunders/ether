@@ -364,7 +364,12 @@ const legacyRecommendationEvidence = `SELECT e.day, e.hub_id, e.app, e.item_key,
   WHERE o.user_id=e.user_id AND o.item_key=e.item_key AND o.observed_at=e.last_at
   AND o.hub_id=e.hub_id AND o.app=e.app)`
 
-func (s *sqlStore) matchRecommendation(ctx context.Context, tx *sql.Tx, p playRecord, keys []core.RatingKey,
+// rowReader is a transaction, or the database outside of one.
+type rowReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *sqlStore) matchRecommendation(ctx context.Context, q rowReader, p playRecord, keys []core.RatingKey,
 	app core.Protocol, fromDay int, historical bool) (recommendationMatch, error) {
 	match := recommendationMatch{recommendationCohort: recommendationCohort{user: p.userID}}
 	if len(keys) == 0 {
@@ -403,7 +408,7 @@ func (s *sqlStore) matchRecommendation(ctx context.Context, tx *sql.Tx, p playRe
 		query += ` WHERE m.app = ?`
 		args = append(args, recommendationApp(app))
 	}
-	err := tx.QueryRowContext(ctx, query+` ORDER BY m.observed_at DESC,m.rank,m.hub_id,m.app,m.item_key,m.session_id LIMIT 1`, args...).
+	err := q.QueryRowContext(ctx, query+` ORDER BY m.observed_at DESC,m.rank,m.hub_id,m.app,m.item_key,m.session_id LIMIT 1`, args...).
 		Scan(&match.day, &match.hub, &match.app, &match.item, &match.kind, &match.at, &match.rank, &match.session, &match.cohortKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
@@ -453,6 +458,13 @@ func (s *sqlStore) countRecommendationStart(ctx context.Context, tx *sql.Tx, at 
 }
 
 func (s *sqlStore) insertDeliveredPlay(ctx context.Context, play deliveredPlay) error {
+	// Positive IDs point to tracked timeline sessions. A delivered start
+	// converts an exposure with an unknown completion and watch duration.
+	p := playRecord{id: -1, userID: play.viewer, started: play.started}
+	match, err := s.matchRecommendation(ctx, store.WorkDB(ctx, s.db), p, attributionKeys(play.key), play.app, 0, false)
+	if err != nil {
+		return err
+	}
 	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -465,13 +477,6 @@ func (s *sqlStore) insertDeliveredPlay(ctx context.Context, play deliveredPlay) 
 	}
 	n, err := res.RowsAffected()
 	if err != nil || n == 0 {
-		return err
-	}
-	// Positive IDs point to tracked timeline sessions. A delivered start
-	// converts an exposure with an unknown completion and watch duration.
-	p := playRecord{id: -1, userID: play.viewer, started: play.started}
-	match, err := s.matchRecommendation(ctx, tx, p, attributionKeys(play.key), play.app, 0, false)
-	if err != nil {
 		return err
 	}
 	if err := s.recordRecommendationStart(ctx, tx, &p, match); err != nil {

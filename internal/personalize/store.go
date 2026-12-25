@@ -419,14 +419,11 @@ func (p playRecord) reward() float64 {
 }
 
 func (s *sqlStore) insertPlay(ctx context.Context, p *playRecord, keys []core.RatingKey, app core.Protocol) error {
-	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	p.app = app
+	// Looked up before the writer's turn: on a slow disk this reads for a second
+	// or more, and nobody could save anything meanwhile.
 	if len(keys) > 0 {
-		match, err := s.matchRecommendation(ctx, tx, *p, keys, app, 0, false)
+		match, err := s.matchRecommendation(ctx, store.WorkDB(ctx, s.db), *p, keys, app, 0, false)
 		if err != nil {
 			return err
 		}
@@ -436,6 +433,11 @@ func (s *sqlStore) insertPlay(ctx context.Context, p *playRecord, keys []core.Ra
 			p.kind = match.cohortKind
 		}
 	}
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	err = tx.QueryRowContext(ctx, `INSERT INTO personalize_plays
 		(user_id, item_key, taste_key, hub_id, kind, started_at, updated_at, duration_ms, start_fraction, max_fraction, completed, abandoned, device, daypart, weekend)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
