@@ -842,13 +842,22 @@ func (c *decodeProbeCache) probe(ctx context.Context, k decodeKey) (bool, string
 	case strings.HasPrefix(k.variant, "1080p"):
 		size = "1920x1080"
 	}
-	args := []string{"-f", "lavfi", "-i", "color=size=" + size + ":rate=25,format=" + pixel, "-frames:v", "2", "-an", "-c:v", enc, "-threads", "1", "-pix_fmt", pixel, "-profile:v", profile}
+	// ffmpeg takes the colors from the frames when a filter makes the picture,
+	// and leaves out what only the output options say. So tag the frames.
+	source, colors := "color=size="+size+":rate=25,format="+pixel, []string(nil)
+	transfer := ""
 	switch {
 	case strings.HasSuffix(k.variant, ":hdr"), dolbyProfile == "8.1":
-		args = append(args, "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", "smpte2084")
+		transfer = "smpte2084"
 	case strings.HasSuffix(k.variant, ":hlg"), dolbyProfile == "8.4":
-		args = append(args, "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", "arib-std-b67")
+		transfer = "arib-std-b67"
 	}
+	if transfer != "" {
+		source += ",setparams=color_primaries=bt2020:color_trc=" + transfer + ":colorspace=bt2020nc"
+		colors = []string{"-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", transfer}
+	}
+	args := []string{"-f", "lavfi", "-i", source, "-frames:v", "2", "-an", "-c:v", enc, "-threads", "1", "-pix_fmt", pixel, "-profile:v", profile}
+	args = append(args, colors...)
 	switch enc {
 	case "libx264":
 		args = append(args, "-preset", "ultrafast")
