@@ -258,6 +258,12 @@ func (j *Job) StopSelection(reason string, until time.Time) {
 	}
 }
 
+// Due reports whether the runner may claim j at that time.
+func (j Job) Due(now time.Time) bool {
+	at, ok := dueAt(j).(int64)
+	return ok && at <= ms(now)
+}
+
 // dueAt is when the runner may next claim j, in database milliseconds, or
 // nil when only a change can make it runnable. It is the column due_at and
 // matches the claim rule: both the retry and the wait deadline must pass.

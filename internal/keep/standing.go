@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Whether somebody wants a title is said by its reasons as they are stored: each is
@@ -44,12 +46,14 @@ type standing struct {
 	listed bool // Listed
 	rests  bool // restsSQL
 	stands bool // of the row itself: it stands for a version, and may have a copy
+
+	several bool // the title has rows of further versions
 }
 
 func (s *Store) standing(ctx context.Context, id int64) (st standing, err error) {
 	return st, s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.title),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.title AND reason NOT IN ('monitor','`+ReasonLeft+`')),
- EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.title AND reason='monitor'),`+titleListedSQL("k.title")+`,`+titleRestsSQL("k.title")+`,k.has_version
- FROM (SELECT COALESCE(version_of,id) AS title,has_version FROM keep_titles WHERE id=?) k`, id).Scan(&st.any, &st.own, &st.show, &st.listed, &st.rests, &st.stands)
+ EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.title AND reason='monitor'),`+titleListedSQL("k.title")+`,`+titleRestsSQL("k.title")+`,k.has_version,EXISTS(SELECT 1 FROM keep_titles vs WHERE vs.version_of=k.title)
+ FROM (SELECT COALESCE(version_of,id) AS title,has_version FROM keep_titles WHERE id=?) k`, id).Scan(&st.any, &st.own, &st.show, &st.listed, &st.rests, &st.stands, &st.several)
 }
 
 // leave makes the reason r of a list, the last wish for the keep k, which is locked,
@@ -116,17 +120,26 @@ func (s *Store) rest(ctx context.Context, k Keep) error {
 //
 // As a Search it never replaces a pick of an episode, waiting or failed: ClearPick
 // does. What a title that rested had to do is over, and is begun anew; but an add
-// that is still open is followed by its own job. A first row that stands for no version
-// has nothing begun for it, whoever wishes.
+// that is still open is followed by its own job. All of that holds for each version of
+// the title by itself, in the one batch of the press. A first row that stands for none has
+// nothing begun for it, whoever wishes.
 func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, was standing) error {
 	in := s.WithTx(tx)
 	in.quiet = true // the press is one change
-	if !was.stands {
-		batch = ""
+	rows := []int64{k.ID}
+	if was.several {
+		of, err := in.lockVersionRows(ctx, k.ID)
+		if err != nil {
+			return err
+		}
+		rows = rows[:0]
+		for _, r := range of {
+			rows = append(rows, r.ID)
+		}
 	}
 	if !was.any {
 		if batch != "" {
-			if _, err := in.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: batch}); err != nil {
+			if err := in.searchRows(ctx, rows, batch); err != nil {
 				return err
 			}
 		}
@@ -134,13 +147,15 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, wa
 	}
 	never := `hold_id IS NULL`
 	if was.rests {
-		open, err := in.TitleDispatches(ctx, k.ID, k.TitleKey)
-		if err != nil {
-			return err
-		}
-		if len(open) == 0 {
-			if err := in.dropJobs(ctx, `keep_id=?`, k.ID); err != nil {
+		for _, id := range rows {
+			open, err := in.TitleDispatches(ctx, id, k.TitleKey)
+			if err != nil {
 				return err
+			}
+			if len(open) == 0 {
+				if err := in.dropJobs(ctx, `keep_id=?`, id); err != nil {
+					return err
+				}
 			}
 		}
 	} else if once, err := in.applied(ctx, "keep", everHeldStep); err != nil {
@@ -148,24 +163,8 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, wa
 	} else if once {
 		never += ` AND ever_held=0`
 	}
-	var missing bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings WHERE keep_id=? AND title_key=? AND `+never+`)`, k.ID, k.TitleKey).Scan(&missing); err != nil {
-		return err
-	}
-	if missing && batch != "" {
-		if _, picked, err := in.latestPick(ctx, k.ID, k.TitleKey); err != nil {
-			return err
-		} else if picked {
-			return s.evidence(ctx, tx, EvidenceKeep(k.ID))
-		}
-		j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
-		switch {
-		case err == nil && j.Kind == JobSeason:
-			err = in.takeOver(ctx, tx, j, batch)
-		case err == nil || errors.Is(err, ErrNotFound):
-			_, err = in.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: batch})
-		}
-		if err != nil {
+	for _, id := range rows {
+		if err := in.takeUpRow(ctx, tx, id, k.TitleKey, batch, never); err != nil {
 			return err
 		}
 	}
@@ -180,4 +179,34 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, wa
 		in.touchKeep(k.ID)
 	}
 	return s.evidence(ctx, tx, EvidenceKeep(k.ID))
+}
+
+// takeUpRow is takeUp for one row of the title, which misses its copy if never is true of
+// its binding.
+func (s *Store) takeUpRow(ctx context.Context, tx *sql.Tx, id int64, key core.RatingKey, batch, never string) error {
+	var missing bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings WHERE keep_id=? AND title_key=? AND `+never+`)`, id, key).Scan(&missing); err != nil || !missing || batch == "" {
+		return err
+	}
+	if _, picked, err := s.latestPick(ctx, id, key); err != nil || picked {
+		return err
+	}
+	j, err := activeJob(ctx, tx, id, key)
+	switch {
+	case err == nil && j.Kind == JobSeason:
+		err = s.takeOver(ctx, tx, j, batch)
+	case err == nil || errors.Is(err, ErrNotFound):
+		err = s.searchRows(ctx, []int64{id}, batch)
+	}
+	return err
+}
+
+// searchRows begins a search for each of these rows, in one batch.
+func (s *Store) searchRows(ctx context.Context, rows []int64, batch string) error {
+	for _, id := range rows {
+		if _, err := s.AddJob(ctx, Job{KeepID: id, Kind: JobAdd, Batch: batch}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

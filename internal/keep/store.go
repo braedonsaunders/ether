@@ -71,6 +71,8 @@ type Keep struct {
 	// the first one alone, with Profile. One that is kept stays in its own, whoever
 	// keeps it as well. It is not read.
 	Versions []Version
+	// Several says that the title has rows of further versions. Get and Find read it.
+	Several bool
 
 	story Story // the episode a Keep press is for
 }
@@ -1071,12 +1073,30 @@ func (s *Store) lockCopies(ctx context.Context, ids []int64, more ...int64) erro
 
 // Get returns keep id.
 func (s *Store) Get(ctx context.Context, id int64) (Keep, error) {
-	return scanKeep(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id=?`, id))
+	return scanSeveral(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+severalSQL+` FROM keep_titles WHERE id=?`, id))
 }
+
+const severalSQL = `,EXISTS(SELECT 1 FROM keep_titles vu WHERE vu.title_key=keep_titles.title_key AND vu.scope=keep_titles.scope AND vu.id<>keep_titles.id)`
+
+// scanSeveral scans a keep with severalSQL.
+func scanSeveral(row interface{ Scan(...any) error }) (Keep, error) {
+	several := false
+	k, err := scanKeep(andScan{row, []any{&several}})
+	k.Several = several
+	return k, err
+}
+
+// andScan is a row with more columns than those that its reader asks for.
+type andScan struct {
+	row  interface{ Scan(...any) error }
+	more []any
+}
+
+func (r andScan) Scan(to ...any) error { return r.row.Scan(append(to, r.more...)...) }
 
 // Find returns the keep for a title, scope and slot.
 func (s *Store) Find(ctx context.Context, title core.RatingKey, scope Scope, slot string) (Keep, error) {
-	return scanKeep(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE title_key=? AND scope=? AND slot=?`,
+	return scanSeveral(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+severalSQL+` FROM keep_titles WHERE title_key=? AND scope=? AND slot=?`,
 		int64(title), string(scope), slot))
 }
 

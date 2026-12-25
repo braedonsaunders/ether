@@ -212,7 +212,7 @@ func TestSeasonJobTakenOver(t *testing.T) {
 				if door == "search" {
 					_, err = Service{Store: w.s}.Act(ctx, actor(2, "sources.manage"), j.TitleKey, ActionSearch)
 				} else {
-					err = Service{Store: w.s}.pickTx(ctx, j.TitleKey, false, func(st *Store, _ *sql.Tx, k Keep, cur *Job) error {
+					err = Service{Store: w.s}.pickTx(ctx, j.TitleKey, false, func(st *Store, _ *sql.Tx, k Keep, _ []Keep, cur *Job) error {
 						_, err := st.supersede(ctx, *cur, Job{Kind: JobRetry, Batch: "pick", Reason: ReasonPicked, ResumeRelease: offered.Encode()})
 						return err
 					})

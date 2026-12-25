@@ -74,6 +74,7 @@ func ShownName(name string) (string, bool) {
 // through SupersedeJob. Only a Retry of a job stopped at the file
 // selection of its own open add goes on with that job (retryStop). Search needs no job to replace.
 // Of a title that has its copy it looks for a better one, or says why not (startUpgrade).
+// Of one in several versions it is for each that wants it (actOnVersions).
 func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Action) (string, error) {
 	if !p.allows("sources.manage") {
 		return "", ErrForbidden
@@ -92,83 +93,8 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 		now = at.Story
 	}
 	var next Job
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
-		st := s.Store.WithTx(tx)
-		k, err := st.Find(ctx, key, ScopeTitle, AutoSlot)
-		if err != nil {
-			return err
-		}
-		if err := s.profileGone(k); err != nil {
-			return err
-		}
-		if _, err := lockKeep(ctx, tx, k.ID); err != nil {
-			return err
-		}
-		if err := st.eligible(ctx, k.ID); err != nil {
-			return err
-		}
-		open, err := st.TitleDispatches(ctx, k.ID, key)
-		if err != nil {
-			return err
-		}
-		cur, err := activeJob(ctx, tx, k.ID, key)
-		if err == nil && a == ActionRetry && cur.Kind == JobUpgrade {
-			return ErrNotEligible // the title waits for nothing
-		}
-		if err == nil && a == ActionRetry && len(open) == 1 && open[0].JobID == cur.ID && retriesStop(cur) {
-			next, err = st.retryStop(ctx, cur, open[0])
-			return err
-		}
-		if len(open) > 0 {
-			if err == nil && a == ActionRetry && cur.Status == JobParked && cur.SelectionStop == StopBlocked {
-				return ErrNotEligible // until the block ends, at the job's time
-			}
-			return ErrBusy
-		}
-		repairs := cur.Kind == JobPutBack // nobody pressed for it
-		if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || cur.Kind != JobSeason && !cur.Automatic()) {
-			return ErrBusy
-		}
-		if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {
-			// Search never drops a pick, waiting or failed: ClearPick does.
-			if _, picked, perr := st.latestPick(ctx, k.ID, key); perr != nil || picked {
-				return cmp.Or(perr, ErrPicked)
-			}
-			replaces := &cur
-			if err != nil {
-				replaces = nil
-			}
-			job, made, uerr := st.startUpgrade(ctx, k, key, now, replaces, ask, Job{KeepID: k.ID, TitleKey: key, Kind: JobUpgrade, Batch: rand.Text()})
-			if uerr != nil || made {
-				next = job
-				return uerr
-			}
-		}
-		var current bool // cur is a pick of the current binding (latestPick)
-		if err == nil && a == ActionRetry && cur.Reason == ReasonPicked {
-			last, picked, perr := st.latestPick(ctx, k.ID, key)
-			if perr != nil {
-				return perr
-			}
-			current = picked && last.ID == cur.ID
-		}
-		switch {
-		case err == nil && a == ActionRetry && !repairs && !Retryable(cur):
-			return ErrNotEligible
-		case current:
-			// Retry keeps the exact release; only its probe cursor is dropped.
-			p, _ := ParsePick(cur.ResumeRelease)
-			next, err = st.supersede(ctx, cur, Job{Kind: JobRetry, Batch: rand.Text(), Reason: ReasonPicked, ResumeRelease: p.Encode()})
-		case err == nil:
-			next, err = st.SupersedeJob(ctx, cur, JobRetry)
-		case errors.Is(err, ErrNotFound) && a == ActionRetry:
-			return ErrNotEligible
-		case errors.Is(err, ErrNotFound):
-			next, err = st.AddJob(ctx, Job{KeepID: k.ID, TitleKey: key, Kind: JobRetry, Batch: rand.Text()})
-		}
-		if err == nil && a == ActionSearch {
-			err = st.searchAnew(ctx, k.ID, key, now, p.ID)
-		}
+	err := s.Store.tx(ctx, func(tx *sql.Tx) (err error) {
+		next, err = s.actIn(ctx, tx, key, a, now, ask, p.ID)
 		return err
 	})
 	if err != nil {
@@ -180,6 +106,187 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 		s.Store.Changed(ctx)
 	}
 	return next.Batch, nil
+}
+
+// actIn is Act in a transaction, for the title at key in all its versions. now is the
+// episode that the catalogue has there, and ask what was read for an upgrade
+// (askUpgrade), both for a Search. It returns the first job that it began.
+func (s Service) actIn(ctx context.Context, tx *sql.Tx, key core.RatingKey, a Action, now Story, ask upgradeAsk, by int64) (next Job, err error) {
+	st := s.Store.WithTx(tx)
+	k, err := st.Find(ctx, key, ScopeTitle, AutoSlot)
+	if err != nil {
+		return Job{}, err
+	}
+	if err := s.profileGone(k); err != nil && !k.Several {
+		return Job{}, err
+	}
+	if _, err := lockKeep(ctx, tx, k.ID); err != nil {
+		return Job{}, err
+	}
+	if k.Several {
+		next, err = s.actOnVersions(ctx, tx, st, k, a, now, ask)
+	} else if err = st.eligible(ctx, k.ID); err == nil {
+		next, err = st.act(ctx, tx, k, a, now, &ask, rand.Text())
+	}
+	if err == nil && a == ActionSearch && next.Kind != JobUpgrade { // it has the copy of its episode
+		err = st.searchAnew(ctx, k.ID, key, now, by)
+	}
+	return next, err
+}
+
+// act is Act for the row k, which is locked. ask is nil for a Search that is for the copy
+// k misses, and never for a better one.
+func (st *Store) act(ctx context.Context, tx *sql.Tx, k Keep, a Action, now Story, ask *upgradeAsk, batch string) (Job, error) {
+	open, err := st.TitleDispatches(ctx, k.ID, k.TitleKey)
+	if err != nil {
+		return Job{}, err
+	}
+	cur, err := activeJob(ctx, tx, k.ID, k.TitleKey)
+	if err == nil && a == ActionRetry && cur.Kind == JobUpgrade {
+		return Job{}, ErrNotEligible // the title waits for nothing
+	}
+	if err == nil && a == ActionRetry && len(open) == 1 && open[0].JobID == cur.ID && retriesStop(cur) {
+		return st.retryStop(ctx, cur, open[0])
+	}
+	if len(open) > 0 {
+		if err == nil && a == ActionRetry && cur.Status == JobParked && cur.SelectionStop == StopBlocked {
+			return Job{}, ErrNotEligible // until the block ends, at the job's time
+		}
+		return Job{}, ErrBusy
+	}
+	repairs := cur.Kind == JobPutBack // nobody pressed for it
+	if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || cur.Kind != JobSeason && !cur.Automatic()) {
+		return Job{}, ErrBusy
+	}
+	if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {
+		// Search never drops a pick, waiting or failed: ClearPick does.
+		if _, picked, perr := st.latestPick(ctx, k.ID, k.TitleKey); perr != nil || picked {
+			return Job{}, cmp.Or(perr, ErrPicked)
+		}
+		if ask != nil {
+			replaces := &cur
+			if err != nil {
+				replaces = nil
+			}
+			job, made, uerr := st.startUpgrade(ctx, k, k.TitleKey, now, replaces, *ask, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobUpgrade, Batch: batch})
+			if uerr != nil || made {
+				return job, uerr
+			}
+		}
+	}
+	var current bool // cur is a pick of the current binding (latestPick)
+	if err == nil && a == ActionRetry && cur.Reason == ReasonPicked {
+		last, picked, perr := st.latestPick(ctx, k.ID, k.TitleKey)
+		if perr != nil {
+			return Job{}, perr
+		}
+		current = picked && last.ID == cur.ID
+	}
+	switch {
+	case err == nil && a == ActionRetry && !repairs && !Retryable(cur):
+		return Job{}, ErrNotEligible
+	case current:
+		// Retry keeps the exact release; only its probe cursor is dropped.
+		p, _ := ParsePick(cur.ResumeRelease)
+		return st.supersede(ctx, cur, Job{Kind: JobRetry, Batch: batch, Reason: ReasonPicked, ResumeRelease: p.Encode()})
+	case err == nil:
+		return st.supersede(ctx, cur, Job{Kind: JobRetry, Batch: batch})
+	case errors.Is(err, ErrNotFound) && a == ActionRetry:
+		return Job{}, ErrNotEligible
+	case errors.Is(err, ErrNotFound):
+		return st.AddJob(ctx, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobRetry, Batch: batch})
+	}
+	return Job{}, err
+}
+
+// actOnVersions is Act for a title in several versions, by its first row k. A Search is
+// for all of them that miss a copy, in one batch; if none does it looks for a better copy
+// of the first that stands, as in a title with one version. What one version refuses, for
+// it is at work, its profile is gone or a pick has the say, is the answer only if no other
+// goes on. But a title whose key is another episode's now is given up in all versions at
+// once: that waits until none is at work.
+func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, k Keep, a Action, now Story, ask upgradeAsk) (next Job, err error) {
+	rows, err := st.lockVersionRows(ctx, k.ID)
+	if err != nil {
+		return Job{}, err
+	}
+	better := &ask
+	if a == ActionSearch {
+		givenUp, err := st.givenUp(ctx, tx, k, rows, now)
+		if err != nil {
+			return Job{}, err
+		}
+		var missing []Keep
+		for _, r := range rows {
+			if givenUp { // a copy it has is of the episode before
+				missing = append(missing, r)
+				continue
+			}
+			switch err := st.replaceable(ctx, r.ID, r.TitleKey); {
+			case errors.Is(err, errNoCopy):
+				missing = append(missing, r)
+			case err != nil && !errors.Is(err, ErrAccountFrozen):
+				return Job{}, err
+			}
+		}
+		if len(missing) > 0 {
+			rows, better = missing, nil
+		} else {
+			rows = rows[:min(1, len(rows))]
+		}
+	}
+	batch, refused := rand.Text(), ErrNotEligible
+	for i, r := range rows {
+		err := cmp.Or(s.profileGone(r), st.eligible(ctx, r.ID))
+		var j Job
+		if err == nil {
+			j, err = st.act(ctx, tx, r, a, now, better, batch)
+		}
+		switch {
+		case err == nil && next.ID == 0:
+			next = j
+		case err == nil:
+		case errors.Is(err, ErrBusy), errors.Is(err, ErrNotEligible), errors.Is(err, ErrPicked), errors.Is(err, ErrProfileGone), len(rows) == 1:
+			if i == 0 {
+				refused = err
+			}
+		default:
+			return Job{}, err
+		}
+	}
+	if next.ID == 0 {
+		return Job{}, refused
+	}
+	return next, nil
+}
+
+// givenUp reports whether the title k, whose versions have these rows, is given up to the
+// episode that its key is now (asks). That goes for all of them at once: it is ErrBusy
+// while one is at work for the one before.
+func (s *Store) givenUp(ctx context.Context, tx *sql.Tx, k Keep, rows []Keep, now Story) (bool, error) {
+	_, givenUp, err := s.asks(ctx, k.ID, k.TitleKey, now)
+	if err != nil || !givenUp {
+		return false, err
+	}
+	for _, r := range rows {
+		if busy, err := s.busy(ctx, tx, r); err != nil || busy {
+			return false, cmp.Or(err, ErrBusy)
+		}
+	}
+	return true, nil
+}
+
+// busy reports whether something is at work for a row, or an add of it is open.
+func (s *Store) busy(ctx context.Context, tx *sql.Tx, k Keep) (bool, error) {
+	open, err := s.TitleDispatches(ctx, k.ID, k.TitleKey)
+	if err != nil || len(open) > 0 {
+		return true, err
+	}
+	j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && j.Status == JobRunning, err
 }
 
 // retriesStop reports a job that a Retry wakes although its add is open:

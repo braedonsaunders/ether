@@ -350,7 +350,12 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		}
 	}
 	var next Job
-	err = s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, cur *Job) error {
+	err = s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, versions []Keep, cur *Job) error {
+		if len(versions) > 0 {
+			if _, err := st.givenUp(ctx, tx, k, versions, now); err != nil {
+				return err
+			}
+		}
 		choice, row, episode, err := st.choiceFor(ctx, k, key, token)
 		if err != nil {
 			return err
@@ -403,7 +408,7 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 		return ErrClosing
 	}
 	defer done()
-	err := s.pickTx(ctx, key, true, func(st *Store, tx *sql.Tx, k Keep, cur *Job) error {
+	err := s.pickTx(ctx, key, true, func(st *Store, tx *sql.Tx, k Keep, _ []Keep, cur *Job) error {
 		j, picked, err := st.latestPick(ctx, k.ID, key)
 		if err != nil {
 			return err
@@ -465,9 +470,9 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 // pickTx runs fn under the keep's lock after Act's checks: the title is
 // kept, has no open add and no queued or running job but a season's, which a
 // pick replaces; unless clearing, no strict pin chooses its release. fn gets the
-// keep as locked and cur, the job to replace, if any. Before keep/22 there is no
+// keep as locked, the rows of its versions if it has several, and cur, the job to replace, if any. Before keep/22 there is no
 // candidate list: ErrPending.
-func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, fn func(*Store, *sql.Tx, Keep, *Job) error) error {
+func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, fn func(*Store, *sql.Tx, Keep, []Keep, *Job) error) error {
 	return s.Store.tx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		if ok, err := st.applied(ctx, "keep", 22); err != nil || !ok {
@@ -477,8 +482,15 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 		if err != nil {
 			return err
 		}
+		several := k.Several
 		if k, err = lockKeep(ctx, tx, k.ID); err != nil {
 			return err
+		}
+		var versions []Keep
+		if several {
+			if versions, err = st.lockVersionRows(ctx, k.ID); err != nil {
+				return err
+			}
 		}
 		if !clearing {
 			if err := st.eligible(ctx, k.ID); err != nil {
@@ -502,7 +514,7 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 		case !errors.Is(err, ErrNotFound):
 			return err
 		}
-		return fn(st, tx, k, cur)
+		return fn(st, tx, k, versions, cur)
 	})
 }
 
