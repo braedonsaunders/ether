@@ -44,7 +44,7 @@ describe("a profile that kept titles have", () => {
     await waitFor(() => expect(calls(fake, "GET", "/kept/profiles").length).toBeGreaterThan(0));
     fireEvent.click(drawer.getByRole("button", { name: "Remove profile" }));
     expect(await drawer.findByText(/^Used by: 15 kept titles and shows\./)).toBeVisible();
-    expect(drawer.getByText(/That starts no search/)).toBeVisible();
+    expect(drawer.getByText(/better starts.*still without a copy may be searched/)).toBeVisible();
     fireEvent.click(drawer.getByRole("button", { name: "Remove and switch" }));
     await waitFor(() => expect(calls(fake, "PUT", "/config/quality")).toHaveLength(1));
     const body = calls(fake, "PUT", "/config/quality")[0]!.body as Quality;

@@ -617,7 +617,7 @@ function ProfileList({
                 {draftKept ? (
                   <p className="mt-2">
                     {t(
-                      "Kept titles keep their copies. That starts no search: from then on the other profile says what is better.",
+                      "Kept titles keep their copies, and no search for something better starts: from then on the other profile says what is better. Titles still without a copy may be searched for with it.",
                     )}
                   </p>
                 ) : null}

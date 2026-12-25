@@ -1180,8 +1180,9 @@ open the imported links in a player that supports `.strm`.
 
 Rules, defaults and the titles you keep follow a new name. If you remove a profile that
 something uses, Ether asks which one is used instead and says how many kept titles have
-it. They keep their copies, and no search starts: from then on the other profile says
-what is better.
+it. They keep their copies, and no search for something better starts: from then on the
+other profile says what is better. Titles still without a copy may be searched for
+with it.
 
 If a profile disappears in another way, for example because older settings were restored,
 **Releases › Profiles** names it at the top, and Ether sends you a notification. Its

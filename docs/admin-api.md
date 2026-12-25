@@ -175,8 +175,9 @@ A save of the settings that renames or removes a profile says so in the `quality
 section, with `formerProfiles`: `[{"from":"HD","to":"Full HD"}]`. `from` is not a profile
 after the save and `to` is one, or it is refused as invalid. Kept titles, shows and
 imports, the rules and the defaults then have `to`, and a stored list of candidates goes
-on counting after a rename. Nothing is searched because of it. The server keeps the
-entries, says itself whether one is `renamed`, and does not need them to be sent again.
+on counting after a rename. A rename starts no search. With another profile, none for
+something better starts, but a title still without a copy may be searched for. The
+server keeps the entries, says itself whether one is `renamed`, and does not need them to be sent again.
 An entry can also name a profile that has been gone for long: that is how its titles
 get another one. Without an entry a save that takes a name away with which something is
 kept answers HTTP 409 with code `profile_in_use` and the numbers in `profiles`, and
@@ -468,7 +469,8 @@ configured provider ID), `name` when the owner named the account, `service`,
 whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
 `updatedAt`, where known, and `sourceMissing: true` while it waits to look once
-more, at `nextAt`, for a source that its last search went without. A job whose title's number is another episode's now,
+more, at `nextAt`, for a source that its last search went without, or because the
+catalogue could not say which film the releases are of. A job whose title's number is another episode's now,
 or in the catalogue no more, has the outcome `waiting` and no reason; it looks
 again some hours later, and at once when the title has moved to its episode.
 A title that has had a candidate review gets
@@ -517,7 +519,8 @@ version, or not any more; what is held of it stays) or `renumbered` (the
   show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
   `picked` or `held`), `coverage`, and `sourceMissing: true` when a source did
-  not answer or was not asked. Repeated searches with the same end
+  not answer or was not asked, or when the catalogue could not say which film the
+  releases are of. Repeated searches with the same end
   and the same choice are one event with `times` and `firstAt`; `at` is the
   latest. `listId` is the list that keeps the title or did, for whoever may see that
   list. The owner alone gets `userId`, who acted, `askedBy`, whose request it was, and
