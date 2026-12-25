@@ -82,7 +82,13 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		return store.WithCatalogueRead(ctx)
 	}
 	// Keep listing and home capacity separate for each authenticated viewer.
-	var homeViewers, listingViewers catalogueViewerSlots
+	var homeViewers, listingViewers, continueViewers catalogueViewerSlots
+	// A Home keeps its admission until it is built. Continue Watching has the viewer's
+	// own few titles and is the first row an app shows, so it never waits for one.
+	var continueAdmission *semaphore.Weighted
+	if admission != nil && surface == "plex" {
+		continueAdmission = semaphore.NewWeighted(store.PostgresCatalogueCapacity)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if surface == "plex" && plex.MetadataPublicationRead(r) {
 			ctx := r.Context()
@@ -134,8 +140,11 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		home := hubOverview || floorHome || catalogueHomeRoute(surface, r.URL.Path)
 		hasViewerAdmission := surface == "plex" || surface == "jellyfin" || surface == "emby"
 		if hasViewerAdmission {
-			viewers, limit := &listingViewers, int64(2)
-			if home {
+			viewers, limit, gate := &listingViewers, int64(2), admission
+			switch {
+			case surface == "plex" && plex.ContinueWatchingRead(r):
+				viewers, gate = &continueViewers, continueAdmission
+			case home:
 				viewers, limit = &homeViewers, 3
 			}
 			ctx = frontend.WithCatalogueViewerAdmission(ctx, func(ctx context.Context, id int64) (func(), error) {
@@ -144,10 +153,10 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 				if err != nil {
 					return nil, err
 				}
-				if admission == nil {
+				if gate == nil {
 					return releaseViewer, nil
 				}
-				releaseDB, err := acquireCatalogueAdmission(ctx, admission, reserve, home)
+				releaseDB, err := acquireCatalogueAdmission(ctx, gate, reserve, home)
 				if err != nil {
 					releaseViewer()
 					return nil, err

@@ -170,7 +170,7 @@ type homeWork struct {
 	hard    homeStamp
 	cancel  context.CancelFunc
 	viewer  int64
-	small   bool      // one row: it has places of its own
+	small   bool      // Continue Watching alone: a person never waits for a place for it
 	waiting int       // guarded by homeCache.mu
 	until   time.Time // likewise: when the last of its clients gives up
 
@@ -613,7 +613,7 @@ func (c *homeCache) fitsLocked(work *homeWork) bool {
 		}
 	}
 	if work.waiting > 0 {
-		return people < homeBuildSlots && own < homeViewerBuilds
+		return (work.small || people < homeBuildSlots) && own < homeViewerBuilds
 	}
 	return people+behind < homeBuildSlots && behind < homeBehindBuilds &&
 		!slices.ContainsFunc(c.line, func(w *homeWork) bool { return w.waiting > 0 })

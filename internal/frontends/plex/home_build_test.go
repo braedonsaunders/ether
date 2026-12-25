@@ -294,7 +294,8 @@ func TestSlowCheckOfAFinishedHome(t *testing.T) {
 	}
 }
 
-// Continue Watching takes no place from Home, nor from other people.
+// Continue Watching takes no place from Home, and waits for nobody else: it is a few
+// titles, and an app shows it first.
 func TestContinueWatchingHasPlacesOfItsOwn(t *testing.T) {
 	c := newHomeCache()
 	add := func(viewer int64, small bool) bool {
@@ -310,8 +311,16 @@ func TestContinueWatchingHasPlacesOfItsOwn(t *testing.T) {
 			t.Fatalf("viewer %d has to wait", viewer)
 		}
 	}
-	if add(9, true) || add(9, false) {
-		t.Error("there is no limit")
+	if add(9, false) {
+		t.Error("there is no limit for Home")
+	}
+	for viewer := range int64(20) {
+		if !add(100+viewer, true) {
+			t.Fatalf("Continue Watching of person %d has to wait", viewer)
+		}
+	}
+	if !add(9, true) || !add(9, true) || add(9, true) {
+		t.Errorf("one person may have %d builds of it", homeViewerBuilds)
 	}
 }
 
