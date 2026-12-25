@@ -123,11 +123,12 @@ func (b *hostBackoff) down(host string) bool {
 	return st != nil && st.failures >= hostDownAfter && b.now().Sub(st.last) < hostDownTTL
 }
 
-// troubled reports a host whose last connection failed.
+// troubled reports a host whose last connection failed a short while ago.
 func (b *hostBackoff) troubled(host string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.hosts[host] != nil
+	st := b.hosts[host]
+	return st != nil && b.now().Sub(st.last) < hostDownTTL
 }
 
 // success clears host's backoff and releases the requests that wait for it.

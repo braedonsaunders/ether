@@ -2,21 +2,25 @@ package debrid
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -25,38 +29,83 @@ import (
 type spareRig struct {
 	*engineRig
 	src    *httpSource
-	answer func(*http.Request) (*http.Response, error) // of spare reads, nil: the real host
+	answer http.HandlerFunc // of spare reads, nil: as the film's own reads
+	host   string           // where spare reads go instead
+	link   string           // of the film at the test's server, if it has another one
 	spare  atomic.Int64
 	viewer atomic.Int64
 }
 
 func newSpareRig(t *testing.T, provider string) *spareRig {
-	r := &spareRig{engineRig: newEngineRigWithProvider(t, 64*testBlock, -1, provider)}
+	t.Helper()
+	h := newHarness(t, 64*testBlock, provider)
+	h.cacheEverywhere(testHash)
+	r := &spareRig{engineRig: &engineRig{harness: h, inner: &fakeInner{}, rel: torrentRelease("rel-e")}}
+	r.media.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Spare") != "" {
+			r.spare.Add(1)
+			if r.answer != nil {
+				r.answer(w, req)
+				return
+			}
+		} else {
+			r.viewer.Add(1)
+		}
+		r.media.serve(w, req)
+	})
 	cfg := r.svc.Config()
 	cfg.ReadAheadChunks = -1
+	if provider == config.DebridDebridge {
+		cfg.Providers[0].BaseURL = "https://debridge.example"
+	}
 	r.svc.UpdateConfig(cfg)
+	payload, err := r.svc.Acquire(t.Context(), r.rel)
+	if err != nil {
+		t.Fatal(err)
+	}
 	eng := newFixtureEngine(r.svc, EngineOptions{Inner: r.inner, Cache: newMemCache(), HedgeDelay: -1, BlockSize: testBlock, Logger: r.svc.log,
 		WrapMediaTransport: func(next http.RoundTripper) http.RoundTripper {
 			return roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if !isSpareRead(req.Context()) {
-					r.viewer.Add(1)
-					return next.RoundTrip(req)
+				if isSpareRead(req.Context()) {
+					req = req.Clone(req.Context())
+					req.Header.Set("Spare", "1")
 				}
-				r.spare.Add(1)
-				if r.answer != nil {
-					return r.answer(req)
+				if req.URL.Host == "debrider.app" { // its links have this host and form alone
+					req = req.Clone(req.Context())
+					req.URL, _ = url.Parse(r.link)
+				}
+				if isSpareRead(req.Context()) {
+					req.URL.Host = cmp.Or(r.host, req.URL.Host)
 				}
 				return next.RoundTrip(req)
 			})
 		}})
 	t.Cleanup(func() { eng.Close() })
-	opened, err := eng.Open(t.Context(), r.rel.ID, r.pl)
+	opened, err := eng.Open(t.Context(), r.rel.ID, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { opened.Close() })
 	r.eng, r.src = eng, opened.(*httpSource)
+	if provider == config.DebridDebrider {
+		r.link = r.src.f.pl.URL
+		r.src.f.pl.URL = "https://debrider.app" + debriderPath + testHash + "/Movie.mp4"
+	}
 	return r
+}
+
+// rest waits until no read of the film is in work.
+func (r *spareRig) rest(t *testing.T) {
+	t.Helper()
+	if !waitUntil(10*time.Second, func() bool { return len(r.src.f.conns) == 0 && r.eng.mediaGate.idle() && r.eng.gate.idle() }) {
+		t.Fatal("the film does not come to rest")
+	}
+}
+
+func (g *hostGate) idle() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.busy) == 0
 }
 
 func (r *spareRig) watch(t *testing.T, block int64) {
@@ -70,120 +119,242 @@ func (r *spareRig) watch(t *testing.T, block int64) {
 	}
 }
 
-// state is all that a play goes by when it asks the service.
+// state is everything that the engine, the account and the film remember, but
+// for what a spare read may leave: its own notes and counts.
 func (r *spareRig) state(t *testing.T) string {
-	e, f := r.eng, r.src.f
-	p, _ := f.payload()
-	account := e.svc.entryByID(p.Provider)
-	e.mediaPauseMu.Lock()
-	pauses, background := maps.Clone(e.mediaPauses), maps.Clone(e.backgroundMediaPauses)
-	e.mediaPauseMu.Unlock()
-	e.limit.mu.Lock()
-	reduced := maps.Clone(e.limit.reduced)
-	e.limit.mu.Unlock()
-	e.backoff.mu.Lock()
-	failing := len(e.backoff.hosts)
-	e.backoff.mu.Unlock()
-	e.providerMedia.mu.Lock()
-	routes := ""
-	for key, s := range e.providerMedia.states {
-		routes += fmt.Sprint(key, s.retryAt, s.paceUntil, s.backoff, s.probing, len(s.refused))
+	t.Helper()
+	p, _ := r.src.f.payload()
+	e, f, account := r.eng, r.src.f, r.eng.svc.entryByID(p.Provider)
+	for _, mu := range []*sync.Mutex{&e.mu, &f.mu, &e.gate.mu, &e.mediaGate.mu, &e.limit.mu, &e.providerMedia.mu, &e.torBoxMedia.mu, &e.backoff.mu, &e.mediaPauseMu, &account.mu} {
+		mu.Lock()
+		defer mu.Unlock()
 	}
-	e.providerMedia.mu.Unlock()
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return fmt.Sprint(f.pl.URL, f.gen, f.linkFails, f.failedGen, f.expiredGen, f.mediaPauseKey, f.mediaPause, f.mediaHealthyKey, f.spanHost, f.spanGen,
-		pauses, background, reduced, failing, routes, e.torBoxHostPaused(p.Provider, p.URL), account.blocked(e.now()), len(f.conns), len(f.raSlots))
+	var out strings.Builder
+	dump := dumper{out: &out, seen: map[uintptr]bool{}}
+	dump.write("engine", reflect.ValueOf(e).Elem())
+	dump.write("account", reflect.ValueOf(account).Elem())
+	return out.String()
 }
 
-func answerWith(status int, body string, header ...string) func(*http.Request) (*http.Response, error) {
-	return func(req *http.Request) (*http.Response, error) {
-		h := http.Header{}
-		for i := 0; i < len(header); i += 2 {
-			h.Set(header[i], header[i+1])
+// dumper writes values as text, whatever package their types are from.
+type dumper struct {
+	out  *strings.Builder
+	seen map[uintptr]bool
+}
+
+func (d dumper) write(name string, v reflect.Value) {
+	switch v.Type() {
+	case reflect.TypeFor[spareReads](), reflect.TypeFor[Service](), reflect.TypeFor[http.Client](), reflect.TypeFor[slog.Logger](), reflect.TypeFor[sync.WaitGroup](), reflect.TypeFor[memCache](), reflect.TypeFor[fakeProvider](), reflect.TypeFor[fakeInner]():
+		return
+	case reflect.TypeFor[sync.Mutex](), reflect.TypeFor[sync.RWMutex](), reflect.TypeFor[sync.Once]():
+		return
+	}
+	if v.Type() == reflect.TypeFor[time.Time]() { // its fields but for the time zone
+		if !v.Field(0).IsZero() || !v.Field(1).IsZero() {
+			fmt.Fprintf(d.out, "%s: %d %d\n", name, v.Field(0).Uint(), v.Field(1).Int())
 		}
-		return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: req, ProtoMajor: 1, ProtoMinor: 1}, nil
+		return
+	}
+	switch v.Kind() {
+	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		if v.Kind() == reflect.Chan && v.Len() != 0 {
+			fmt.Fprintf(d.out, "%s holds %d\n", name, v.Len())
+		}
+	case reflect.Pointer:
+		if v.IsNil() || d.seen[v.Pointer()] {
+			return
+		}
+		d.seen[v.Pointer()] = true
+		d.write(name, v.Elem())
+	case reflect.Interface:
+		if !v.IsNil() && !v.Elem().Type().Implements(reflect.TypeFor[context.Context]()) {
+			d.write(name, v.Elem())
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			d.write(name+"."+v.Type().Field(i).Name, v.Field(i))
+		}
+	case reflect.Map:
+		var lines []string
+		for it := v.MapRange(); it.Next(); {
+			var key, one strings.Builder
+			dumper{&key, map[uintptr]bool{}}.write("", it.Key())
+			dumper{&one, d.seen}.write(name+"["+strings.TrimSpace(key.String())+"]", it.Value())
+			if one.Len() == 0 {
+				fmt.Fprintf(&one, "%s[%s]\n", name, strings.TrimSpace(key.String()))
+			}
+			lines = append(lines, one.String())
+		}
+		slices.Sort(lines)
+		d.out.WriteString(strings.Join(lines, ""))
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
+			fmt.Fprintf(d.out, "%s: %d bytes\n", name, v.Len())
+			return
+		}
+		for i := range v.Len() {
+			d.write(fmt.Sprintf("%s[%d]", name, i), v.Index(i))
+		}
+	default:
+		if !v.IsZero() {
+			fmt.Fprintf(d.out, "%s: %v\n", name, v)
+		}
 	}
 }
 
-// Whatever a service answers to a spare read, the film beside it goes on as if
-// nothing had been asked: same link, same connections, no pause.
+// without drops what a spare read is allowed to leave in the state.
+func without(state string, names ...string) string {
+	return strings.Join(slices.DeleteFunc(strings.Split(state, "\n"), func(line string) bool {
+		return slices.ContainsFunc(names, func(name string) bool { return strings.Contains(line, name) })
+	}), "\n")
+}
+
+func answerWith(status int, body string, header ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/x-matroska")
+		for i := 0; i < len(header); i += 2 {
+			w.Header().Set(header[i], header[i+1])
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+// answerFirst sends the first bytes of the range and then goes on with next.
+func answerFirst(next func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		var start, end int64
+		_, _ = fmt.Sscanf(req.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, 64*testBlock))
+		w.Header().Set("Content-Length", fmt.Sprint(end-start+1))
+		w.Header().Set("Content-Type", "video/x-matroska")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, "xxxx")
+		w.(http.Flusher).Flush()
+		next(w, req)
+	}
+}
+
+func abort(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
+
+func reset(w http.ResponseWriter, _ *http.Request) {
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err == nil {
+		_ = conn.(*net.TCPConn).SetLinger(0)
+		conn.Close()
+	}
+}
+
+// Whatever a service answers to a spare read, and whatever happens to its
+// connection, the film beside it goes on as if nothing had been asked.
 func TestSpareReadChangesNothingForThePlay(t *testing.T) {
-	hour := "3600"
-	for _, provider := range []string{"realdebrid", "torbox", "alldebrid"} {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nobody := closed.Addr().String()
+	closed.Close()
+	for _, provider := range []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridTorrin, config.DebridAllDebrid, config.DebridPremiumize,
+		config.DebridDebridLink, config.DebridOffcloud, config.DebridDebridge, config.DebridEasyDebrid, config.DebridDebrider} {
 		for _, c := range []struct {
 			name   string
-			answer func(*http.Request) (*http.Response, error)
+			answer http.HandlerFunc
+			host   string
 			pause  time.Duration // for spare reads
 		}{
-			{"served", nil, 0},
-			{"too many requests", answerWith(429, ""), sparePause},
-			{"too many requests, with a time", answerWith(429, "", "Retry-After", hour), time.Hour},
-			{"unavailable", answerWith(503, "busy"), sparePause},
-			{"unavailable, with a time", answerWith(503, "", "Retry-After", hour), time.Hour},
-			{"server error", answerWith(500, ""), sparePause},
-			{"nothing", answerWith(204, ""), sparePause},
-			{"forbidden", answerWith(403, "no"), sparePause},
-			{"not found", answerWith(404, ""), sparePause},
-			{"a page", answerWith(200, "<html>", "Content-Type", "text/html"), sparePause},
-			{"another range", answerWith(206, strings.Repeat("x", testBlock), "Content-Range", fmt.Sprintf("bytes 0-%d/%d", testBlock-1, 64*testBlock)), sparePause},
-			{"cut off", func(req *http.Request) (*http.Response, error) {
-				resp, err := answerWith(206, "x", "Content-Range", fmt.Sprintf("bytes %d-%d/%d", 40*testBlock, 41*testBlock-1, 64*testBlock))(req)
-				resp.ContentLength = -1
-				return resp, err
-			}, sparePause},
-			{"connection refused", func(*http.Request) (*http.Response, error) { return nil, syscall.ECONNREFUSED }, sparePause},
-			{"connection reset", func(*http.Request) (*http.Response, error) { return nil, syscall.ECONNRESET }, sparePause},
+			{name: "served"},
+			{name: "too many requests", answer: answerWith(429, ""), pause: sparePause},
+			{name: "too many requests, with a time", answer: answerWith(429, "", "Retry-After", "3600"), pause: time.Hour},
+			{name: "unavailable", answer: answerWith(503, "busy"), pause: sparePause},
+			{name: "unavailable, with a time", answer: answerWith(503, "", "Retry-After", "3600"), pause: time.Hour},
+			{name: "server error", answer: answerWith(500, ""), pause: sparePause},
+			{name: "nothing", answer: answerWith(204, ""), pause: sparePause},
+			{name: "forbidden", answer: answerWith(403, "no"), pause: sparePause},
+			{name: "not found", answer: answerWith(404, ""), pause: sparePause},
+			{name: "a page", answer: answerWith(200, "<html>", "Content-Type", "text/html"), pause: sparePause},
+			{name: "another range", answer: answerWith(206, strings.Repeat("x", testBlock), "Content-Range", fmt.Sprintf("bytes 0-%d/%d", testBlock-1, 64*testBlock)), pause: sparePause},
+			{name: "cut off", answer: answerFirst(abort), pause: sparePause},
+			{name: "connection reset", answer: reset, pause: sparePause},
+			{name: "connection refused", host: nobody, pause: sparePause},
 		} {
 			t.Run(provider+"/"+c.name, func(t *testing.T) {
+				t.Parallel()
 				r := newSpareRig(t, provider)
 				r.watch(t, 1)
-				if !waitUntil(10*time.Second, func() bool { return len(r.src.f.conns) == 0 }) {
-					t.Fatal("the film does not come to rest")
-				}
-				r.answer = c.answer
+				r.rest(t)
 				link, _ := r.src.f.payload()
 				account := r.provs[link.Provider]
-				before, calls := r.state(t), account.callCount("link")
+				r.answer, r.host = c.answer, c.host
+				before, calls, conns := r.state(t), account.callCount("link"), r.media.conns.Load()
 				buf := make([]byte, testBlock)
 				err := r.src.ReadSpareContext(t.Context(), buf, 40*testBlock)
-				if (err == nil) != (c.answer == nil) || errors.Is(err, core.ErrNotAvailable) {
+				if (err == nil) != (c.pause == 0) || errors.Is(err, core.ErrNotAvailable) || errors.Is(err, context.Canceled) {
 					t.Fatalf("spare read: %v", err)
 				}
 				if err == nil && !bytes.Equal(buf, r.media.data[40*testBlock:41*testBlock]) {
 					t.Fatal("wrong bytes")
 				}
-				if n := r.spare.Load(); n != 1 {
-					t.Errorf("%d requests, want 1", n)
+				sent := int64(1)
+				if c.host != "" {
+					sent = 0
 				}
-				if after := r.state(t); after != before {
-					t.Errorf("the play goes by something else now:\n%s\n%s", before, after)
+				if n := r.spare.Load(); n != sent {
+					t.Errorf("%d requests, want %d", n, sent)
+				}
+				after := r.state(t)
+				if provider == config.DebridTorBox && c.host == "" {
+					if n := r.eng.torBoxMedia.lately("127.0.0.1"); n != 2 {
+						t.Errorf("TorBox counts %d requests, want one of the film and this one", n)
+					}
+				}
+				mine := []string{fmt.Sprintf("rangeTraffic[%d]", fetchSpare), ".sent["}
+				if was, is := without(before, mine...), without(after, mine...); was != is {
+					t.Errorf("changed:\n%s", difference(was, is))
 				}
 				if n := account.callCount("link"); n != calls {
 					t.Errorf("%d new links", n-calls)
 				}
-				if on, _ := r.src.f.lookup(40); on {
-					t.Error("the bytes took a place in the cache")
-				}
-				asked := r.viewer.Load()
 				r.watch(t, 30)
-				if r.viewer.Load() == asked {
-					t.Error("the film was not read")
+				if n := r.viewer.Load(); n != 2 {
+					t.Errorf("%d requests for the film, want 2", n)
+				}
+				if n := r.media.conns.Load() - conns; n != sent {
+					t.Errorf("%d new connections, want %d: the film goes on with its own", n, sent)
 				}
 				// Spare reads keep away for a while.
-				key := r.eng.mediaRoute(link.Provider).key
-				now := r.eng.now()
-				if c.pause == 0 != !r.eng.spare.paused(key, now) || c.pause > 0 && (!r.eng.spare.paused(key, now.Add(c.pause-time.Minute)) || c.pause == sparePause && c.name != "too many requests" && r.eng.spare.paused(key, now.Add(c.pause+time.Minute))) {
-					t.Errorf("spare reads pause until %v, want %v", r.eng.spare.until[key].Sub(now), c.pause)
+				key, now := r.eng.mediaRoute(link.Provider).key, r.eng.now()
+				want := c.pause
+				if provider == config.DebridTorBox && c.name == "too many requests" {
+					want = torBoxHostCooldown // it names no end, and this is the longest one seen
 				}
-				if c.pause > 0 {
-					if err := r.src.ReadSpareContext(t.Context(), buf, 50*testBlock); !errors.Is(err, core.ErrNotAvailable) || r.spare.Load() != 1 {
+				if left := r.eng.spare.until[key].Sub(now); want == 0 && left > 0 || want > 0 && (left > want || left < want-time.Minute) {
+					t.Errorf("spare reads pause for %v, want %v", left, want)
+				}
+				if want > 0 {
+					if err := r.src.ReadSpareContext(t.Context(), buf, 50*testBlock); !errors.Is(err, core.ErrNotAvailable) || r.spare.Load() != sent {
 						t.Errorf("asks again in the pause: %v", err)
 					}
 				}
 			})
 		}
 	}
+}
+
+// difference lists the lines that only one of two states has.
+func difference(a, b string) string {
+	x, y := strings.Split(a, "\n"), strings.Split(b, "\n")
+	var out []string
+	for _, line := range x {
+		if !slices.Contains(y, line) {
+			out = append(out, "- "+line)
+		}
+	}
+	for _, line := range y {
+		if !slices.Contains(x, line) {
+			out = append(out, "+ "+line)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // Nothing is sent while anything speaks against it.
@@ -215,23 +386,33 @@ func TestSpareReadStaysAway(t *testing.T) {
 		"many requests to TorBox": func(r *spareRig, p Payload) {
 			u, _ := url.Parse(p.URL)
 			h := &torBoxMediaHost{changed: make(chan struct{})}
-			for range spareTorBoxRequests {
+			for range spareTorBoxRequests + 1 {
 				h.noteSent(&http.Request{}, time.Now())
 			}
 			r.eng.torBoxMedia.hosts = map[string]*torBoxMediaHost{torBoxMediaHostKey(u): h}
 		},
-		"one free connection": func(r *spareRig, p Payload) {
-			for {
-				limit, _ := r.eng.limit.current(dialAddr(p.URL))
-				if r.eng.gate.busy[dialAddr(p.URL)] == limit-1 {
-					return
-				}
-				r.eng.gate.tryAcquire(dialAddr(p.URL))
-			}
+		"a refusal a moment ago": func(r *spareRig, p Payload) {
+			r.eng.providerMedia.states[config.DebridTorBox].paceUntil = time.Now().Add(time.Minute)
 		},
+		"a refusal that a play has yet to try again": func(r *spareRig, p Payload) {
+			r.eng.providerMedia.states[config.DebridTorBox].retryAt = r.eng.now().Add(-time.Minute)
+		},
+		"a compressed archive": func(r *spareRig, p Payload) { r.src.f.pl.Zip = &ZipMember{Method: 8} },
+		"three connections to the host": func(r *spareRig, p Payload) {
+			r.eng.limit.open[dialAddr(p.URL)] = 2
+		},
+		"seven connections to the service": func(r *spareRig, p Payload) {
+			r.eng.providerMedia.states[config.DebridTorBox].open = providerConnections - spareRoom
+		},
+		"two requests to the host": func(r *spareRig, p Payload) { r.eng.gate.busy[dialAddr(p.URL)] = 2 },
+		"two requests in all":      func(r *spareRig, p Payload) { r.eng.mediaGate.busy[mediaBudget] = 2 },
+		"another one in work":      func(r *spareRig, p Payload) { r.eng.spare.begin(func() {}) },
+		"the end of the server":    func(r *spareRig, p Payload) { r.eng.Close() },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newSpareRig(t, "torbox")
+			r.watch(t, 1)
+			r.rest(t)
 			p, _ := r.src.f.payload()
 			if !r.src.SpareReady() {
 				t.Fatal("not ready without any trouble")
@@ -247,116 +428,148 @@ func TestSpareReadStaysAway(t *testing.T) {
 	}
 }
 
-// A spare read in work ends as soon as another request has to wait for a
-// connection, whether somebody waits for that one or not.
-func TestSpareReadGivesItsConnectionUp(t *testing.T) {
-	r := newSpareRig(t, "realdebrid")
-	started := make(chan struct{})
-	r.answer = func(req *http.Request) (*http.Response, error) {
-		close(started)
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	}
-	before := r.state(t)
-	done := make(chan error, 1)
-	go func() { done <- r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock) }()
-	<-started
+// What happened long ago speaks against nothing.
+func TestSpareReadForgetsATroubledHost(t *testing.T) {
+	r := newSpareRig(t, config.DebridRealDebrid)
 	p, _ := r.src.f.payload()
-	addr := dialAddr(p.URL)
-	limit, _ := r.eng.limit.current(addr)
-	for range limit { // the last one finds no free place
-		release, err := r.eng.gate.acquire(t.Context(), addr, func() bool { return false })
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer release()
-	}
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("spare read: %v", err)
-	}
-	if after := r.state(t); after != before || r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()) {
-		t.Errorf("giving way changed something:\n%s\n%s", before, after)
+	r.eng.backoff.failure(urlHost(p.URL), time.Now())
+	r.eng.backoff.now = func() time.Time { return time.Now().Add(hostDownTTL) }
+	if !r.src.SpareReady() {
+		t.Error("one failure ends spare reads for good")
 	}
 }
 
-// TorBox names no end of its lockout, so spare reads take the longest one seen.
-// The host stays open for the play.
-func TestSpareReadKeepsATorBoxLockoutToItself(t *testing.T) {
-	r := newSpareRig(t, "torbox")
-	r.answer = answerWith(429, "")
-	if err := r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock); err == nil {
-		t.Fatal("the refusal was not one")
+// Any new request ends the read in work before it goes on itself, so a play
+// can have all connections of the host at once and waits for none.
+func TestSpareReadGivesWay(t *testing.T) {
+	inWork := func(t *testing.T) (r *spareRig, addr string, done chan error) {
+		r = newSpareRig(t, config.DebridRealDebrid)
+		r.watch(t, 1)
+		r.rest(t)
+		started := make(chan struct{})
+		r.answer = answerFirst(func(_ http.ResponseWriter, req *http.Request) {
+			close(started)
+			<-req.Context().Done()
+		})
+		done = make(chan error, 1)
+		go func() { done <- r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock) }()
+		<-started
+		p, _ := r.src.f.payload()
+		addr = dialAddr(p.URL)
+		if n := r.open(addr); n != 2 {
+			t.Fatalf("%d connections counted, want the film's and this one", n)
+		}
+		return r, addr, done
 	}
-	p, _ := r.src.f.payload()
-	if u, _ := url.Parse(p.URL); r.eng.torBoxMedia.paused(p.URL, r.eng.now()) {
-		t.Errorf("%s is paused for the play", u.Host)
+	ended := func(t *testing.T, r *spareRig, done chan error) {
+		t.Helper()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("spare read: %v", err)
+		}
+		p, _ := r.src.f.payload()
+		if r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()) {
+			t.Error("giving way counts as a failure")
+		}
 	}
-	if left := r.eng.spare.until[r.eng.mediaRoute(p.Provider).key].Sub(r.eng.now()); left < torBoxHostCooldown-time.Minute {
-		t.Errorf("spare reads ask again in %v", left)
+	t.Run("three more connections", func(t *testing.T) {
+		r, addr, done := inWork(t)
+		mine := []string{"limit.open", "limit.nextDial", "states[: realdebrid].open", "rangeTraffic"}
+		before := without(r.state(t), mine...)
+		var releases []func()
+		for n := range int64(3) {
+			release, err := r.eng.gate.acquire(t.Context(), addr, func() bool { return true })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if open := r.open(addr); open != int(1+n) {
+				t.Fatalf("request %d finds %d connections", n+1, open)
+			}
+			began := time.Now()
+			if err := r.eng.limit.acquire(context.WithValue(t.Context(), fetchModeKey{}, fetchUrgent), addr); err != nil {
+				t.Fatal(err)
+			}
+			if waited := time.Since(began); waited > 100*time.Millisecond {
+				t.Errorf("request %d waited %v for its connection", n+1, waited)
+			}
+			releases = append(releases, release, func() { r.eng.limit.release(addr) })
+		}
+		ended(t, r, done)
+		for _, release := range releases {
+			release()
+		}
+		if after := without(r.state(t), mine...); after != before {
+			t.Errorf("changed:\n%s", difference(before, after))
+		}
+	})
+	for name, enter := range map[string]func(r *spareRig, addr string){
+		"a hedge": func(r *spareRig, addr string) {
+			if release, ok := r.eng.gate.tryAcquire(addr); !ok {
+				t.Error("no place for a hedge")
+			} else {
+				release()
+			}
+		},
+		"a dial": func(r *spareRig, addr string) { _ = r.eng.limit.acquire(t.Context(), "elsewhere:443") },
+		"a pause": func(r *spareRig, addr string) {
+			p, _ := r.src.f.payload()
+			_ = r.eng.pauseMedia(p.Provider, "", 503, time.Minute)
+		},
+		"the end of the film": func(r *spareRig, addr string) { r.src.Close() },
+		"the end of the server": func(r *spareRig, addr string) {
+			r.eng.Close()
+			if n := r.open(addr); n > 1 {
+				t.Errorf("%d connections after the end", n)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, addr, done := inWork(t)
+			enter(r, addr)
+			ended(t, r, done)
+		})
 	}
-	r.watch(t, 1)
+	t.Run("its caller", func(t *testing.T) {
+		r := newSpareRig(t, config.DebridRealDebrid)
+		ctx, cancel := context.WithCancel(t.Context())
+		r.answer = answerFirst(func(_ http.ResponseWriter, req *http.Request) {
+			cancel()
+			<-req.Context().Done()
+		})
+		done := make(chan error, 1)
+		done <- r.src.ReadSpareContext(ctx, make([]byte, 100), 40*testBlock)
+		ended(t, r, done)
+	})
+}
+
+func (r *spareRig) open(addr string) int {
+	r.eng.limit.mu.Lock()
+	defer r.eng.limit.mu.Unlock()
+	return r.eng.limit.open[addr]
 }
 
 // The film's host may send a read on to another one. A spare read goes there
 // only if nothing speaks against that one either.
 func TestSpareReadFollowsNoRedirectToATroubledHost(t *testing.T) {
 	for _, troubled := range []bool{false, true} {
-		r := newSpareRig(t, "realdebrid")
+		r := newSpareRig(t, config.DebridTorBox)
 		p, _ := r.src.f.payload()
 		var there atomic.Int64
-		r.answer = func(req *http.Request) (*http.Response, error) {
-			if req.URL.Host == "other.example" {
-				there.Add(1)
-				return answerWith(206, strings.Repeat("x", 100), "Content-Range", fmt.Sprintf("bytes %d-%d/%d", 40*testBlock, 40*testBlock+99, 64*testBlock))(req)
-			}
-			u, _ := url.Parse(p.URL)
-			return answerWith(302, "", "Location", u.Scheme+"://other.example/film")(req)
-		}
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			there.Add(1)
+			answerWith(206, strings.Repeat("x", 100), "Content-Range", fmt.Sprintf("bytes %d-%d/%d", 40*testBlock, 40*testBlock+99, 64*testBlock))(w, req)
+		}))
+		defer other.Close()
+		host := urlHost(other.URL)
+		r.answer = answerWith(302, "", "Location", other.URL+"/film")
 		if troubled {
-			r.eng.backoff.failure("other.example", time.Now())
+			r.eng.backoff.failure(host, time.Now())
 		}
 		err := r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock)
-		if (err != nil) != troubled || there.Load() == 1 == troubled {
+		if troubled && !errors.Is(err, context.Canceled) || !troubled && err != nil || there.Load() == 1 == troubled {
 			t.Errorf("troubled %v: %v, %d requests there", troubled, err, there.Load())
 		}
 		if r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()) {
 			t.Errorf("troubled %v: spare reads pause", troubled)
 		}
-	}
-}
-
-// The connections to a service are counted for all its hosts. A refused one of
-// a spare read is no evidence there, and the try that ends a pause is not its.
-func TestSpareDialTeachesNothing(t *testing.T) {
-	now := time.Now()
-	e := &Engine{providerMedia: newProviderMediaBudget(), log: slog.New(slog.DiscardHandler), now: func() time.Time { return now }}
-	route := mediaRoute{"test-service", "Test service"}
-	play := context.WithValue(t.Context(), providerMediaKey{}, route)
-	spare := context.WithValue(context.WithValue(play, spareReadKey{}, true), speedDialKey{}, true)
-	calls := 0
-	dial := e.wrapProviderDial(func(context.Context, string, string) (net.Conn, error) {
-		calls++
-		return nil, syscall.ECONNREFUSED
-	})
-	for _, edge := range []string{"edge-a:443", "edge-b:443", "edge-c:443"} {
-		if _, err := dial(spare, "tcp", edge); !errors.Is(err, syscall.ECONNREFUSED) {
-			t.Fatalf("spare dial: %v", err)
-		}
-	}
-	s := e.providerMedia.states[route.key]
-	if len(s.refused)+len(s.edges)+s.open != 0 || !s.retryAt.IsZero() || !s.paceUntil.IsZero() {
-		t.Errorf("spare dials left %+v", s)
-	}
-	for _, edge := range []string{"edge-a:443", "edge-b:443"} {
-		_, _ = dial(play, "tcp", edge)
-	}
-	if s.retryAt.IsZero() {
-		t.Fatal("the refusals of a play count for nothing")
-	}
-	now = now.Add(providerFirstBackoff)
-	s.paceUntil = time.Time{}
-	calls = 0
-	if _, err := dial(spare, "tcp", "edge-a:443"); !errors.Is(err, errSpeedDialBusy) || calls != 0 || s.probing {
-		t.Errorf("a spare read makes the try of a play: %v", err)
 	}
 }

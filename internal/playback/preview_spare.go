@@ -29,24 +29,39 @@ func (m *Manager) SpareReadReady(input string) bool {
 	}
 	defer g.release()
 	src, ok := g.src.(core.SpareReader)
-	if !ok || m.PreviewPlaybackBusy() {
+	return ok && m.playsAreWell(g) && src.SpareReady()
+}
+
+// playsAreWell reports that no play on the server is short of anything, and
+// that the one of g could do without its source for a moment.
+func (m *Manager) playsAreWell(g *generation) bool {
+	reports, ok := g.src.(core.SourceDeliveryReporter)
+	film := mediaBps(g.infoSnapshot(), g.src.Size())
+	if !ok || film <= 0 {
 		return false
 	}
-	now := m.now()
+	delivery, now := reports.SourceDelivery(), m.now()
 	m.mu.Lock()
+	opening := m.pendingN > 0 || m.pendingVersionSwitches > 0
 	sessions := slices.Collect(maps.Values(m.sessions))
 	m.mu.Unlock()
-	return !slices.ContainsFunc(sessions, func(s *session) bool { return s.needsItsSource(now, m.opts.SpeedGrace) }) &&
-		g.sess.playsSmoothly(g, now) && m.sourceOutrunsFilm(g, now) && src.SpareReady()
+	return !opening && !slices.ContainsFunc(sessions, func(s *session) bool { return s.needsItsSource(now) }) &&
+		g.sess.couldWait(g, now, delivery, film)
 }
 
 // needsItsSource reports a play that starts, has just skipped, waits, or did
-// so lately.
-func (s *session) needsItsSource(now time.Time, grace time.Duration) bool {
+// so lately. One without a byte has yet to start, whatever its age.
+func (s *session) needsItsSource(now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed || s.stoppedBySurface || s.awayReleased || !s.stopAt.IsZero() {
+		return false
+	}
 	g := s.cur
-	if g == nil || !s.readAheadHolderLocked() || s.viewerState == "paused" || s.viewerState == "stopped" {
+	if g == nil || s.bytes.Load() == 0 && !s.redirect.delivered() {
+		return true
+	}
+	if s.viewerState == "paused" || s.viewerState == "stopped" {
 		return false
 	}
 	last := g.stallTimes[len(g.stallTimes)-1]
@@ -59,34 +74,28 @@ func (s *session) needsItsSource(now time.Time, grace time.Duration) bool {
 	}
 	s.speedMu.Lock()
 	defer s.speedMu.Unlock()
-	return now.Before(s.genSince.Add(grace)) || now.Before(s.speedSeekAt.Add(grace)) ||
-		s.slowChecks > 0 || !s.slowBlockedSince.IsZero() || s.deliverySlowChecks.slowChecks > 0
+	return now.Before(s.graceUntil) || s.slowChecks > 0 || !s.slowBlockedSince.IsZero() || s.deliverySlowChecks.slowChecks > 0
 }
 
-// playsSmoothly reports a viewer who watches g through Ether. One whose player
-// reads from the service itself has bytes that nobody here can see.
-func (s *session) playsSmoothly(g *generation, now time.Time) bool {
+// couldWait reports a viewer who watches g through Ether from a source that is
+// faster than the film. A player that reads from the service itself has bytes
+// that nobody here can see.
+func (s *session) couldWait(g *generation, now time.Time, delivery core.SourceDelivery, film float64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cur == g && s.readAheadHolderLocked() && s.viewerState == "playing" && now.Sub(s.viewerAt) <= viewerReportGap &&
-		s.viewing.watched >= spareWatched && !s.redirect.delivered()
-}
-
-// sourceOutrunsFilm looks at the last seconds of delivery: what came in the
-// time in which something was asked for. A play whose film is all here for now
-// asks for nothing, which is as good as a fast source.
-func (m *Manager) sourceOutrunsFilm(g *generation, now time.Time) bool {
-	film := mediaBps(g.infoSnapshot(), g.src.Size())
-	evidence, valid := m.speedEvidence(g.sess, g, now)
-	if !valid || film <= 0 || !evidence.hasDelivery {
+	if s.cur != g || !s.readAheadHolderLocked() || s.viewerState != "playing" || now.Sub(s.viewerAt) > viewerReportGap ||
+		s.viewing.watched < spareWatched || s.redirect.delivered() {
 		return false
 	}
-	g.sess.speedMu.Lock()
-	defer g.sess.speedMu.Unlock()
-	base := g.sess.delivery.samples[0]
+	s.speedMu.Lock()
+	defer s.speedMu.Unlock()
+	s.delivery.record(delivery, now)
+	base := s.delivery.samples[0]
 	if now.Sub(base.at) < spareSpeedSpan {
 		return false
 	}
-	bytes, busy := evidence.delivery.Bytes-base.bytes, evidence.delivery.Busy-base.busy
-	return float64(bytes) >= spareSpeed*film*busy.Seconds()
+	// What came in the time in which something was asked for. A play whose
+	// film is all here for now asks for nothing, which is as good as a fast
+	// source; one that waits without asking has a read that waits.
+	return float64(delivery.Bytes-base.bytes) >= spareSpeed*film*(delivery.Busy-base.busy).Seconds()
 }

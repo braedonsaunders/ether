@@ -270,10 +270,10 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	limit := newConnCap(defaultHostConnections)
 	limit.dialGap = 250 * time.Millisecond
 	var owned []*http.Client
-	client := func() *http.Client {
+	client := func(configure func(*http.Transport)) *http.Client {
 		base := newDebridClient(0)
 		t := base.Transport.(*http.Transport)
-		configureStreamingTransport(t, limit, e.wrapProviderDial)
+		configure(t)
 		guard := &safefetch.Guard{Dial: t.DialContext, RequireProxyDNSOrigin: true}
 		guarded := guard.Client(base)
 		owned = append(owned, guarded)
@@ -284,14 +284,19 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 		}
 		return guarded
 	}
+	shared := func(t *http.Transport) { configureStreamingTransport(t, limit, e.wrapProviderDial) }
 	if e.hc == nil {
-		e.hc = client()
+		e.hc = client(shared)
 		e.ownedPrimary = opts.WrapMediaTransport == nil
 	}
 	if e.hedge == nil {
-		e.hedge = client()
+		e.hedge = client(shared)
 		e.ownedHedge = opts.WrapMediaTransport == nil
 	}
+	e.spare.client = client(func(t *http.Transport) {
+		configureStreamingTransport(t, nil, e.dialSpare)
+		t.DisableKeepAlives, t.ForceAttemptHTTP2 = true, false // one request, one connection
+	})
 	e.hcReplay = noRedirect(e.hc)
 	e.hedgeReplay = noRedirect(e.hedge)
 	limit.closeIdle = func() {
@@ -305,6 +310,7 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	limit.log = e.log
 	e.limit = limit
 	e.gate = newHostGate(limit)
+	e.gate.entered, limit.entered = e.spare.giveWay, e.spare.giveWay
 	e.gate.log = e.log
 	if svc != nil {
 		e.mediaGate = newHostGate(limit)
@@ -4604,10 +4610,8 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 	switch {
 	case err == nil:
 		noteCapReadStarted(ctx) // transports without httptrace still bound the initial read
-		if !isSpareRead(ctx) {
-			e.backoff.success(host)
-		}
-	case ctx.Err() == nil && !isSpareRead(ctx):
+		e.backoff.success(host)
+	case ctx.Err() == nil:
 		// A connect, TLS or transport failure, not a cancelled request
 		// (hedge losers and seeks cancel theirs).
 		e.backoff.failure(host, began)

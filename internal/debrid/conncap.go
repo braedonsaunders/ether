@@ -37,6 +37,7 @@ type connCap struct {
 	dialGap  time.Duration
 	reduced  map[string]time.Time // addr -> end of its reduced-cap cooldown
 	freed    chan struct{}        // closed and replaced whenever admission changes
+	entered  func()               // hears of each dial before it is counted
 	waiters  map[string][]*dialWaiter
 }
 
@@ -142,6 +143,9 @@ type dialWaiter struct {
 // Equal-priority dials with the same spacing policy keep FIFO order. Background
 // dials resume after the foreground queue drains; open connections stay put.
 func (c *connCap) acquire(ctx context.Context, addr string) error {
+	if c.entered != nil {
+		c.entered()
+	}
 	if ctx.Value(speedDialKey{}) != nil {
 		return c.trySpeedDial(ctx, addr)
 	}
@@ -331,6 +335,19 @@ func (c *connCap) signalLocked() {
 	c.freed = make(chan struct{})
 }
 
+// spare counts a connection that nobody waits for, if enough stay free beside
+// it. It has no part in the spacing of dials.
+func (c *connCap) spare(addr string) (release func(), ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lim, _ := c.limitLocked(addr)
+	if c.open[addr]+1 > lim-spareRoom || len(c.waiters[addr]) > 0 {
+		return nil, false
+	}
+	c.open[addr]++
+	return func() { c.release(addr) }, true
+}
+
 // Reserve headroom for real reads, including connections in both pools.
 func (c *connCap) hedgeAllowed(addr string) bool {
 	c.mu.Lock()
@@ -370,6 +387,8 @@ type hostGate struct {
 	limit func(addr string) (int, time.Time)
 	now   func() time.Time
 	log   *slog.Logger
+	// entered hears of each request before it is counted.
+	entered func()
 
 	mu         sync.Mutex
 	busy       map[string]int
@@ -425,7 +444,6 @@ type gateWaiter struct {
 	granted bool
 	preempt context.CancelFunc
 	read    gateRead
-	spare   bool // gives way to anyone who waits
 }
 
 type gateReadKey struct{}
@@ -550,6 +568,7 @@ func (g *hostGate) acquire(ctx context.Context, addr string, urgent func() bool,
 	if g == nil || addr == "" {
 		return func() {}, nil
 	}
+	g.enter()
 	began := time.Now()
 	w := &gateWaiter{urgent: urgent, ready: make(chan struct{})}
 	if len(preempt) > 0 {
@@ -572,12 +591,6 @@ func (g *hostGate) acquire(ctx context.Context, addr string, urgent func() bool,
 	g.dispatchLocked(addr)
 	if !w.granted {
 		defer recordCapWait(ctx, began)
-	}
-	for active := range g.active[addr] {
-		if active.spare && !w.granted && active.preempt != nil {
-			active.preempt()
-			active.preempt = nil
-		}
 	}
 	// An admitted warm body must yield too; queue priority alone cannot free
 	// a host whose slots are all occupied by background work.
@@ -658,6 +671,7 @@ func (g *hostGate) tryAcquire(addr string) (func(), bool) {
 	if g == nil || addr == "" {
 		return func() {}, true
 	}
+	g.enter()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lim, _ := g.limit(addr)
@@ -670,31 +684,7 @@ func (g *hostGate) tryAcquire(addr string) (func(), bool) {
 
 // trySpeedTest takes a spare request slot without joining the playback queue.
 func (g *hostGate) trySpeedTest(addr string, stop context.CancelFunc, reserve int) (release func(), spareOnly bool) {
-	return g.trySlot(addr, stop, reserve, false)
-}
-
-// trySpare takes a slot only while another one stays free, and gives it up as
-// soon as any request has to wait.
-func (g *hostGate) trySpare(addr string, stop context.CancelFunc) (release func(), ok bool) {
-	if g == nil {
-		return func() {}, true
-	}
-	release, _ = g.trySlot(addr, stop, 1, true)
-	return release, release != nil
-}
-
-// spare reports that trySpare would find a slot.
-func (g *hostGate) spare(addr string) bool {
-	if g == nil {
-		return true
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	lim, _ := g.limit(addr)
-	return g.busy[addr] < lim-1 && len(g.waiters[addr]) == 0
-}
-
-func (g *hostGate) trySlot(addr string, stop context.CancelFunc, reserve int, spare bool) (release func(), spareOnly bool) {
+	g.enter()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lim, _ := g.limit(addr)
@@ -702,10 +692,27 @@ func (g *hostGate) trySlot(addr string, stop context.CancelFunc, reserve int, sp
 	if busy >= lim-reserve || len(g.waiters[addr]) > 0 {
 		return nil, true
 	}
-	w := &gateWaiter{urgent: func() bool { return false }, preempt: stop, spare: spare}
+	w := &gateWaiter{urgent: func() bool { return false }, preempt: stop}
 	g.busy[addr]++
 	g.trackLocked(addr, w)
 	return g.trackedReleaser(addr, w), busy > 0 || reserve > 0
+}
+
+func (g *hostGate) enter() {
+	if g.entered != nil {
+		g.entered()
+	}
+}
+
+// spare reports that a request nobody waits for would leave enough free places.
+func (g *hostGate) spare(addr string) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lim, _ := g.limit(addr)
+	return g.busy[addr]+1 <= lim-spareRoom && len(g.waiters[addr]) == 0 && g.foreground[addr] == 0
 }
 
 func (g *hostGate) releaser(addr string) func() {

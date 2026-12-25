@@ -55,13 +55,31 @@ func TestSpareReadReady(t *testing.T) {
 		"a player at the service": {func(r *rig) {
 			locked(r.s, func() { r.s.redirect = redirectAttempt{host: "x", confirmed: true} })
 		}, false},
-		"a player on its way there": {func(r *rig) { locked(r.s, func() { r.s.redirect = redirectAttempt{host: "x"} }) }, false},
-		"after a skip":              {func(r *rig) { locked(r.s, func() { r.s.directFillUntil = r.h.clock.Now().Add(time.Second) }) }, false},
-		"after a skip in a conversion": {func(r *rig) {
-			r.s.speedMu.Lock()
-			defer r.s.speedMu.Unlock()
-			r.s.speedSeekAt = r.h.clock.Now().Add(-time.Second)
+		"a player on its way there":    {func(r *rig) { locked(r.s, func() { r.s.redirect = redirectAttempt{host: "x"} }) }, false},
+		"after a skip":                 {func(r *rig) { locked(r.s, func() { r.s.directFillUntil = r.h.clock.Now().Add(time.Second) }) }, false},
+		"after a skip in a conversion": {func(r *rig) { r.s.noteSpeedSeek(r.h.clock.Now(), time.Second) }, false},
+		"after another play's skip": {func(r *rig) {
+			r.other.noteReadPos(1000, 10, r.h.clock.Now(), time.Minute)
+			r.other.noteReadPos(9000, 10, r.h.clock.Now(), time.Minute)
 		}, false},
+		"a source that hangs while nothing is asked for": {func(r *rig) {
+			r.src.set(core.SourceDelivery{})
+			r.g.reads.begin(r.h.clock.Now().Add(-spareBlocked))
+		}, false},
+		"a version being switched": {func(r *rig) {
+			r.h.m.mu.Lock()
+			defer r.h.m.mu.Unlock()
+			r.h.m.pendingVersionSwitches++
+		}, false},
+		"another play without a byte": {func(r *rig) { r.other.bytes.Store(0) }, false},
+		"another one that will never have any": {func(r *rig) {
+			r.other.bytes.Store(0)
+			locked(r.other, func() { r.other.redirect = redirectAttempt{host: "x", confirmed: true} })
+		}, true},
+		"another one that has ended without any": {func(r *rig) {
+			r.other.bytes.Store(0)
+			locked(r.other, func() { r.other.stopAt = r.h.clock.Now() })
+		}, true},
 		"a stall lately": {func(r *rig) {
 			locked(r.s, func() { r.g.stallTimes[2] = r.h.clock.Now().Add(-spareAfter + time.Second) })
 		}, false},
@@ -79,7 +97,7 @@ func TestSpareReadReady(t *testing.T) {
 			defer r.other.speedMu.Unlock()
 			r.other.deliverySlowChecks.slowChecks = 1
 		}, false},
-		"another play that starts": {func(r *rig) { r.other.resetSpeed(r.h.clock.Now(), time.Second) }, false},
+		"another play from a new source": {func(r *rig) { r.other.resetSpeed(r.h.clock.Now(), time.Second) }, false},
 		"another play that is paused": {func(r *rig) {
 			locked(r.other, func() { r.other.viewerState, r.other.exp.stalled = "paused", true })
 		}, true},
@@ -99,6 +117,7 @@ func TestSpareReadReady(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("index fill never finished")
 				}
+				s.bytes.Store(1)
 				locked(s, func() { s.viewerState = "playing" })
 			}
 			r.src = &spareSource{controlledDeliverySource: controlledDeliverySource{MediaSource: r.g.src}}

@@ -29,9 +29,9 @@ func (e *entry) rememberSpeedSample(at time.Time, id string, p Payload) {
 	}
 }
 
-// spareClient asks admit before it follows a redirect to another host.
-func (e *Engine) spareClient(replay bool, admit func(raw string) bool) *http.Client {
-	client := *e.hc
+// checkedHops is hc that asks admit before it follows a redirect.
+func checkedHops(hc *http.Client, replay bool, admit func(raw string) bool) *http.Client {
+	client := *hc
 	redirectPolicy := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if replay || len(via) > 3 {
@@ -175,7 +175,7 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 	if !admit(p.URL) {
 		return r
 	}
-	client := e.spareClient(p.OnReplayEdge, admit)
+	client := checkedHops(e.hc, p.OnReplayEdge, admit)
 	test = e.providerMediaContext(test, id, p.URL)
 	test = e.svc.withProviderLinkDNS(test, p, p.URL)
 	test = context.WithValue(test, speedDialKey{}, true)

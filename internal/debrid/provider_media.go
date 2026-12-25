@@ -178,10 +178,6 @@ func (e *Engine) wrapProviderDial(next dialFunc) dialFunc {
 			now := time.Now()
 			recovery := !s.retryAt.IsZero()
 			paced := now.Before(s.paceUntil)
-			if (recovery || paced) && isSpareRead(ctx) {
-				b.mu.Unlock()
-				return nil, errSpeedDialBusy // the next try belongs to a play
-			}
 			var gap time.Duration
 			if paced {
 				gap = s.next.Sub(now)
@@ -198,7 +194,7 @@ func (e *Engine) wrapProviderDial(next dialFunc) dialFunc {
 				if !bypass {
 					s.open++
 				}
-				if !proxied && !isSpareRead(ctx) {
+				if !proxied {
 					s.edges[edge] = e.now()
 				}
 				b.mu.Unlock()
@@ -255,10 +251,29 @@ func (e *Engine) wrapProviderDial(next dialFunc) dialFunc {
 	}
 }
 
-func (e *Engine) finishProviderDial(ctx context.Context, s *providerDialState, route mediaRoute, edge string, recovery, proxied bool, err error) {
-	if isSpareRead(ctx) {
-		return
+// spare counts a connection that nobody waits for, if the service has refused
+// none lately and enough stay free beside it. The first try after a refusal
+// belongs to a play.
+func (b *providerMediaBudget) spare(route mediaRoute) (release func(), ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.states[route.key]
+	if s == nil {
+		return func() {}, true // no other connection to stay away from
 	}
+	if !s.retryAt.IsZero() || s.probing || time.Now().Before(s.paceUntil) || s.open+1 > providerConnections-spareRoom {
+		return nil, false
+	}
+	s.open++
+	return func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		s.open--
+		b.signalLocked()
+	}, true
+}
+
+func (e *Engine) finishProviderDial(ctx context.Context, s *providerDialState, route mediaRoute, edge string, recovery, proxied bool, err error) {
 	b := e.providerMedia
 	b.mu.Lock()
 	defer b.mu.Unlock()

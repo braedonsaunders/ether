@@ -5,39 +5,57 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/retryafter"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
-// Spare reads: single requests beside a play that nobody waits for. They do not
-// go through the engine's blocks, because a block has retries, new links, other
-// hosts and pauses, all of which belong to the film somebody watches. What a
-// spare read meets is kept here, and only spare reads go by it.
+// Spare reads: single requests beside a play that nobody waits for. A spare
+// read shares nothing with a play that outlives it or that a play waits for.
+// It has a connection of its own, which is closed at its end; it begins only
+// where a play could open more connections beside it; and it ends before any
+// other media request goes on. It does not go through the engine's blocks: a
+// block has retries, new links, other hosts and pauses, all of which belong to
+// the film somebody watches. What a spare read meets is kept here, and only
+// spare reads go by it.
 
 const (
 	spareTimeout = 20 * time.Second
-	sparePause   = 5 * time.Minute // after any failure, unless the service names more
+	spareWatch   = 100 * time.Millisecond // between two looks whether a read in work may go on
+	sparePause   = 5 * time.Minute        // after any failure, unless the service names more
 	// Nobody waits for a spare read, so it keeps to a longer time than a play would.
 	sparePauseLimit = 24 * time.Hour
-	// TorBox shuts everybody out for an hour after too many requests. Spare
-	// reads leave more than half of what it allows to plays and other programs.
-	spareTorBoxRequests = 120
+	// So many connections stay free beside a spare one: a play can open one
+	// more, and a hedge is still allowed.
+	spareRoom = 2
+	// TorBox spaces the requests to a host after so many in a minute, and shuts
+	// everybody out for an hour after too many. Half of the free ones stay.
+	spareTorBoxRequests = torBoxFreeRequests / 2
 )
+
+type spareReads struct {
+	client *http.Client
+
+	mu     sync.Mutex
+	until  map[string]time.Time // pauses by mediaRoute key
+	active *spareLease          // there is one at a time
+}
 
 type spareReadKey struct{}
 
-// isSpareRead reports a request whose outcome must not be noted where a play
-// would go by it.
-func isSpareRead(ctx context.Context) bool { return ctx.Value(spareReadKey{}) == true }
-
-type spareReads struct {
-	mu    sync.Mutex
-	until map[string]time.Time // by mediaRoute key
+// isSpareRead reports a request that plays share nothing with.
+func isSpareRead(ctx context.Context) bool {
+	return ctx.Value(spareReadKey{}) != nil
 }
 
 func (r *spareReads) paused(key string, now time.Time) bool {
@@ -57,34 +75,181 @@ func (r *spareReads) pause(key string, until time.Time) {
 	}
 }
 
+func (r *spareReads) begin(stop context.CancelFunc) *spareLease {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active != nil {
+		return nil
+	}
+	r.active = &spareLease{ends: []func(){stop}}
+	return r.active
+}
+
+func (r *spareReads) working() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active != nil
+}
+
+func (r *spareReads) finish(l *spareLease) {
+	l.end()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.active = nil
+}
+
+// giveWay ends the read in work. When it returns, its connection is closed and
+// no longer counted.
+func (r *spareReads) giveWay() {
+	r.mu.Lock()
+	l := r.active
+	r.mu.Unlock()
+	if l != nil {
+		l.end()
+	}
+}
+
+// spareLease is what one read holds.
+type spareLease struct {
+	sent atomic.Bool // the service has a request
+
+	mu   sync.Mutex
+	over bool
+	ends []func()
+}
+
+// keep has done called at the end, or at once if that has come.
+func (l *spareLease) keep(done func()) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.over {
+		done()
+		return false
+	}
+	l.ends = append(l.ends, done)
+	return true
+}
+
+func (l *spareLease) end() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.over = true
+	for _, done := range l.ends {
+		done()
+	}
+	l.ends = nil
+}
+
+func (l *spareLease) ended() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.over
+}
+
+type spareConn struct {
+	net.Conn
+	release func()
+}
+
+func (c spareConn) Close() error {
+	defer c.release()
+	return c.Conn.Close()
+}
+
+// dialSpare opens the connection of a spare read. Its place is looked for and
+// taken in one step, and given back when the connection closes.
+func (e *Engine) dialSpare(next dialFunc) dialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		l, _ := ctx.Value(spareReadKey{}).(*spareLease)
+		if l == nil {
+			return nil, errSpeedDialBusy
+		}
+		route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
+		release, ok := e.takeSpare(safefetch.OriginalDialAddress(ctx, addr), route)
+		if !ok {
+			l.end()
+			return nil, errSpeedDialBusy
+		}
+		// The transport may go on with a dial whose request has ended.
+		ctx, cancel := context.WithCancel(ctx)
+		if !l.keep(func() { cancel(); release() }) {
+			return nil, context.Canceled
+		}
+		conn, err := next(ctx, network, addr)
+		if err != nil {
+			cancel()
+			release()
+			return nil, err
+		}
+		conn = spareConn{conn, release}
+		if !l.keep(func() { conn.Close() }) {
+			return nil, context.Canceled
+		}
+		return conn, nil
+	}
+}
+
+// takeSpare takes a place for one connection to addr.
+func (e *Engine) takeSpare(addr string, route mediaRoute) (release func(), ok bool) {
+	if !e.gate.spare(addr) || !e.mediaGate.spare(mediaBudget) {
+		return nil, false
+	}
+	host, ok := e.limit.spare(addr)
+	if !ok {
+		return nil, false
+	}
+	provider, ok := e.providerMedia.spare(route)
+	if !ok {
+		host()
+		return nil, false
+	}
+	return sync.OnceFunc(func() { host(); provider() }), true
+}
+
 // spareLink is the link of the file if a spare read may use it now. It changes
 // nothing and asks nobody: a link that has to be renewed is left to a play.
 func (f *remoteFile) spareLink() (Payload, bool) {
 	p, _, expired := f.linkSnapshot()
-	if expired || p.URL == "" || p.IsDirect() || p.IsPluginProvider() || f.e.svc == nil {
+	if expired || p.URL == "" || p.IsDirect() || p.IsPluginProvider() || p.isCompressedZip() || f.e.svc == nil {
 		return p, false
 	}
+	if f.e.svc.expired(p) || !f.currentTorBoxLink(p) || !f.e.svc.safeProviderPayloadLinks(p) {
+		return p, false
+	}
+	return p, f.undisturbed(p)
+}
+
+// undisturbed reports that nothing pauses the account, the host or the file.
+func (f *remoteFile) undisturbed(p Payload) bool {
 	account := f.e.svc.entryByID(p.Provider)
-	if account == nil || account.blocked(f.e.now()) != nil || f.e.svc.expired(p) || !f.currentTorBoxLink(p) || !f.e.svc.safeProviderPayloadLinks(p) {
-		return p, false
-	}
-	return p, f.e.spareHost(p.Provider, p.URL) && f.checkMediaPause(p.Provider, p.URL) == nil
+	return account != nil && account.blocked(f.e.now()) == nil && f.e.spareHost(p.Provider, p.URL) && f.checkMediaPause(p.Provider, p.URL) == nil
 }
 
 // spareHost reports that nothing speaks against a spare read from the host of
-// raw: no pause of any kind, no trouble with the connections to it. A host that
-// is down to one connection has none to spare anyway.
+// raw: no pause of any kind, no trouble with the connections to it.
 func (e *Engine) spareHost(provider, raw string) bool {
 	return !e.spare.paused(e.mediaRoute(provider).key, e.now()) &&
 		e.checkMediaPause(provider, raw) == nil && e.checkBackgroundMediaPause(provider, raw) == nil &&
-		!e.torBoxHostPaused(provider, raw) && !e.backoff.troubled(urlHost(raw)) &&
-		e.torBoxMedia.lately(raw) < spareTorBoxRequests
+		!e.torBoxHostPaused(provider, raw) && !e.backoff.troubled(urlHost(raw))
+}
+
+// spareRoomAt reports that a request to the host of raw would find its place.
+func (e *Engine) spareRoomAt(provider, raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || e.torBoxMedia.lately(torBoxMediaHostKey(u)) > spareTorBoxRequests {
+		return false
+	}
+	release, ok := e.takeSpare(dialAddr(raw), e.mediaRoute(provider))
+	if ok {
+		release()
+	}
+	return ok
 }
 
 // SpareReady implements core.SpareReader.
 func (s *httpSource) SpareReady() bool {
 	link, ok := s.f.spareLink()
-	return ok && s.f.e.mediaGate.spare(mediaBudget) && s.f.e.gate.spare(dialAddr(link.URL))
+	return ok && s.ctx.Err() == nil && s.f.e.ctx.Err() == nil && !s.f.e.spare.working() && s.f.e.spareRoomAt(link.Provider, link.URL)
 }
 
 // ReadSpareContext implements core.SpareReader.
@@ -93,81 +258,115 @@ func (s *httpSource) ReadSpareContext(ctx context.Context, p []byte, off int64) 
 	if off < 0 || len(p) == 0 || off+int64(len(p)) > f.size {
 		return core.ErrNotAvailable
 	}
-	link, ok := f.spareLink()
-	if !ok {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
 		return core.ErrNotAvailable
 	}
-	parent := ctx
+	e.wg.Add(1)
+	e.mu.Unlock()
+	defer e.wg.Done()
 	ctx, cancel := context.WithTimeout(ctx, spareTimeout)
 	defer cancel()
-	var gaveWay atomic.Bool
-	yield := func() { gaveWay.Store(true); cancel() }
-	var releases []func()
-	defer func() {
-		for _, release := range releases {
-			release()
+	lease := e.spare.begin(cancel)
+	if lease == nil {
+		return core.ErrNotAvailable
+	}
+	defer e.spare.finish(lease)
+	// It ends with whatever it belongs to.
+	defer context.AfterFunc(e.ctx, lease.end)()
+	defer context.AfterFunc(s.ctx, lease.end)()
+	link, ok := f.spareLink()
+	if !ok || !e.spareRoomAt(link.Provider, link.URL) {
+		return core.ErrNotAvailable
+	}
+	go func() {
+		tick := time.NewTicker(spareWatch)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if !f.undisturbed(link) {
+					lease.end()
+					return
+				}
+			}
 		}
 	}()
-	take := func(g *hostGate, addr string) bool {
-		release, ok := g.trySpare(addr, yield)
-		if ok {
-			releases = append(releases, release)
-		}
-		return ok
-	}
-	admitted := map[string]bool{}
-	admit := func(raw string) bool {
-		addr := dialAddr(raw)
-		if admitted[addr] {
-			return true
-		}
-		admitted[addr] = addr != "" && e.spareHost(link.Provider, raw) && take(e.gate, addr)
-		if !admitted[addr] {
-			gaveWay.Store(true) // so the refused redirect is no failure
-		}
-		return admitted[addr]
-	}
-	if !take(e.mediaGate, mediaBudget) || !admit(link.URL) {
-		return core.ErrNotAvailable
-	}
-	rctx := core.WithUnattendedMedia(core.WithReadOrigin(ctx, "preview.spare", "thumbnails of the whole film"))
-	rctx = e.svc.withProviderLinkDNS(e.providerMediaContext(rctx, link.Provider, link.URL), link, link.URL)
-	rctx = context.WithValue(rctx, spareReadKey{}, true)
-	rctx = context.WithValue(rctx, speedDialKey{}, true) // a free connection or none
-	rctx = context.WithValue(rctx, fetchModeKey{}, fetchSpare)
-	rctx = context.WithValue(rctx, videoRangeKey{}, true) // a page instead of the film is an error
-	start, end, size := link.wireRange(off, off+int64(len(p))-1)
-	resp, _, err := e.send(rctx, e.spareClient(link.OnReplayEdge, admit), link.URL, start, end, nil)
-	if errors.Is(err, errSpeedDialBusy) {
-		return core.ErrNotAvailable
-	}
-	var named time.Time
+	named, err := e.fetchSpare(ctx, lease, link, p, off)
 	if err == nil {
-		named, err = readSpareBody(resp, p, start, end, size, e.stall, cancel, e.now())
-	} else if refused := (*torBoxHostThrottle)(nil); errors.As(err, &refused) {
-		named = refused.until
+		return nil
 	}
-	if err != nil && (gaveWay.Load() || parent.Err() != nil) {
-		return context.Canceled // it was stopped from here, which says nothing about the service
-	}
-	if err != nil {
-		until := e.now().Add(sparePause)
-		if named.After(until) {
-			until = named
+	if lease.ended() || errors.Is(ctx.Err(), context.Canceled) {
+		// It was stopped from here, which says nothing about the service.
+		if lease.sent.Load() {
+			return context.Canceled
 		}
-		e.spare.pause(e.mediaRoute(link.Provider).key, until)
+		return core.ErrNotAvailable
 	}
+	until := e.now().Add(sparePause)
+	if named.After(until) {
+		until = named
+	}
+	e.spare.pause(e.mediaRoute(link.Provider).key, until)
 	return err
 }
 
-// readSpareBody fills p from the answer if it is the range that was asked for.
-// Else it returns until when the service wants to be left alone, if it says so.
-func readSpareBody(resp *http.Response, p []byte, start, end, size int64, stall time.Duration, stop context.CancelFunc, now time.Time) (named time.Time, err error) {
-	body := newStallBody(resp.Body, stall, stop, func() {})
+// hopTransport tells of each request before it goes out.
+type hopTransport struct {
+	next http.RoundTripper
+	tell func(*http.Request)
+}
+
+func (t hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.tell(req)
+	return t.next.RoundTrip(req)
+}
+
+// fetchSpare sends the one request. With an error it returns until when the
+// service wants to be left alone, if it says so.
+func (e *Engine) fetchSpare(ctx context.Context, lease *spareLease, link Payload, p []byte, off int64) (named time.Time, err error) {
+	ctx = core.WithUnattendedMedia(core.WithReadOrigin(ctx, "preview.spare", "thumbnails of the whole film"))
+	ctx = e.svc.withProviderLinkDNS(e.providerMediaContext(ctx, link.Provider, link.URL), link, link.URL)
+	ctx = context.WithValue(ctx, spareReadKey{}, lease)
+	ctx = context.WithValue(ctx, fetchModeKey{}, fetchSpare)
+	ctx = context.WithValue(ctx, videoRangeKey{}, true) // a page instead of the film is an error
+	torBox := e.mediaRoute(link.Provider).key == config.DebridTorBox
+	start, end, size := link.wireRange(off, off+int64(len(p))-1)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
+	if err != nil {
+		return named, fmt.Errorf("debrid: bad media URL: %w", core.ErrSourceUnavailable)
+	}
+	var hop *http.Request // the latest, as redirects make more
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		lease.sent.Store(true)
+		if torBox {
+			e.torBoxMedia.noteSpare(torBoxMediaHostKey(hop.URL), hop)
+		}
+	}}))
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	req.Header.Set("User-Agent", httpclient.UserAgent())
+	client := checkedHops(e.spare.client, link.OnReplayEdge, func(raw string) bool {
+		if e.spareHost(link.Provider, raw) && e.spareRoomAt(link.Provider, raw) {
+			return true
+		}
+		lease.end() // so the refused redirect is no failure
+		return false
+	})
+	client.Transport = hopTransport{client.Transport, func(req *http.Request) { hop = req }}
+	resp, err := e.doMediaRequest(client, req)
+	if err != nil {
+		return named, fmt.Errorf("debrid: media request: %w: %w", core.ErrSourceUnavailable, err)
+	}
+	body := newStallBody(resp.Body, e.stall, func() { resp.Body.Close() }, func() {})
 	defer body.Close()
 	if resp.StatusCode != http.StatusPartialContent {
-		if after, ok := retryafter.Parse(resp.Header.Get("Retry-After"), now, sparePauseLimit); ok {
-			named = now.Add(after)
+		if after, ok := retryafter.Parse(resp.Header.Get("Retry-After"), e.now(), sparePauseLimit); ok {
+			named = e.now().Add(after)
+		} else if torBox && resp.StatusCode == http.StatusTooManyRequests {
+			named = e.now().Add(torBoxHostCooldown)
 		}
 		return named, fmt.Errorf("debrid: HTTP %d: %w", resp.StatusCode, core.ErrSourceUnavailable)
 	}

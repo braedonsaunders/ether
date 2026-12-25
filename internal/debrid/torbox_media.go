@@ -255,20 +255,31 @@ func (b *torBoxMediaBudget) paused(raw string, now time.Time) bool {
 	return now.Before(b.pauseUntil(torBoxMediaHostKey(u)))
 }
 
-// lately is how many requests raw's host got in the last minute.
-func (b *torBoxMediaBudget) lately(raw string) (n int) {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return 0
-	}
+// lately is how many requests a host got in the last minute.
+func (b *torBoxMediaBudget) lately(host string) (n int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if h := b.hosts[torBoxMediaHostKey(u)]; h != nil {
+	if h := b.hosts[host]; h != nil {
 		for now, i := time.Now(), len(h.sent)-1; i >= 0 && now.Sub(h.sent[i].at) < torBoxRequestWindow; i-- {
 			n++
 		}
 	}
 	return n
+}
+
+// noteSpare counts a request that plays do not wait for.
+func (b *torBoxMediaBudget) noteSpare(host string, req *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.hosts[host]
+	if h == nil {
+		if b.hosts == nil {
+			b.hosts = make(map[string]*torBoxMediaHost)
+		}
+		h = &torBoxMediaHost{changed: make(chan struct{})}
+		b.hosts[host] = h
+	}
+	h.noteSent(req, time.Now())
 }
 
 func (b *torBoxMediaBudget) pauseUntil(host string) time.Time {
@@ -429,12 +440,6 @@ func (t torBoxMediaTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		delay = torBoxHostCooldown
 	}
 	until := now.Add(delay)
-	if isSpareRead(req.Context()) {
-		// Only the reader is told. A play that is served goes on.
-		resp.Body.Close()
-		cancel(nil)
-		return nil, &torBoxHostThrottle{origin: origin, until: until, assumed: !named}
-	}
 	b.mu.Lock()
 	// Sweep can retire a host while a very long request is in flight.
 	// Apply its response to whichever state currently owns the hostname.
@@ -591,7 +596,7 @@ func (e *Engine) doMediaRequest(hc *http.Client, req *http.Request) (*http.Respo
 		return nil, err
 	}
 	client := *hc
-	if route.key == config.DebridTorBox {
+	if route.key == config.DebridTorBox && !isSpareRead(req.Context()) {
 		atConnection := e.ownedPrimary && (hc == e.hc || hc == e.hcReplay || req.Context().Value(speedDialKey{}) != nil) ||
 			e.ownedHedge && (hc == e.hedge || hc == e.hedgeReplay)
 		client = *e.torBoxMedia.client(hc, e.now, atConnection, e.noteMediaRequest)
