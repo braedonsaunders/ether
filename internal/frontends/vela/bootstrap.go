@@ -163,6 +163,10 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 	// Each attempt that is thrown away names the input that moved, so a
 	// bootstrap_changed answer says what kept changing.
 	var stale []string
+	// The last whole Home that was thrown away only because its content moved
+	// on, and the scope of the last attempt.
+	var moved *movedBootstrap
+	var scope string
 	for attempt := 0; attempt < bootstrapAttempts && request.Context().Err() == nil; attempt++ {
 		// A rejected visit's authorization and catalogue reads must not
 		// survive into the replacement visit.
@@ -193,10 +197,11 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 		freshness := i.bootstrapFreshness()
 		screensGeneration := i.screensGeneration()
+		access := bootstrapAccess{viewer: v, token: token, spoilerFree: spoilerFree, plexHomeSwitch: plexHomeSwitchAllowed, liveTV: live, screens: screensGeneration}
 		// Credentials scope the image grants and cursor scope includes the complete
 		// viewer policy. Do not reuse wire responses between refresh families/devices,
 		// certificate-region preferences, or viewer spoiler-free preferences.
-		scope := hashJSON([]any{v, v.DefaultVelaSkinID, dev, token, avatar, spoilerFree, downloads, live, plexHomeSwitchAllowed, r.URL.RequestURI(), i.appearanceDocument().etag, i.livePreviewMode(), i.trailerPlaybackMode(), i.liveEventsAvailable(), i.extrasAvailable(), i.extraPlaybackAvailable(), i.previewAvailable(), i.themeAvailable(), i.capabilitiesRevision(), i.signInMethods(), i.preferredRatingRegions(r), screensGeneration, i.resumeRevision(), screenClient(r), frontend.ScreenPreviewFrom(r.Context())})
+		scope = hashJSON([]any{v, v.DefaultVelaSkinID, dev, token, avatar, spoilerFree, downloads, live, plexHomeSwitchAllowed, r.URL.RequestURI(), i.appearanceDocument().etag, i.livePreviewMode(), i.trailerPlaybackMode(), i.liveEventsAvailable(), i.extrasAvailable(), i.extraPlaybackAvailable(), i.previewAvailable(), i.themeAvailable(), i.capabilitiesRevision(), i.signInMethods(), i.preferredRatingRegions(r), screensGeneration, i.resumeRevision(), screenClient(r), frontend.ScreenPreviewFrom(r.Context())})
 		var before frontend.HomeRevision
 		cacheable := false
 		if hasRevision {
@@ -313,6 +318,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		// If the listing and policy still match, serve the valid visit
 		// without caching it under a revision it may not reflect.
 		revisionMoved := false
+		contentMoved := false
 		publicationMoved := ""
 		refreshRows := retryBootstrap(buildErr)
 		reason := ""
@@ -348,10 +354,12 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				buildErr = sfErr
 			} else if changed := bootstrapInputsChanged(available, freshness, i.bootstrapFreshness(), screensGeneration != i.screensGeneration(), afterSpoilerFree != spoilerFree, i.plexHomeSwitchAllowed(v) != plexHomeSwitchAllowed, i.liveTVAvailable(finalCtx, v) != live); changed != "" {
 				buildErr, reason = frontend.ErrRowViewStale, changed
+				contentMoved = changed == "layout"
 			} else if before != after {
 				revisionMoved = before.Listing != "" && before.Listing == after.Listing && before.Policy == after.Policy
 				if !revisionMoved {
 					buildErr, reason = frontend.ErrRowViewStale, homeRevisionChange(before, after)
+					contentMoved = before.Listing != "" && reason == "home-listing"
 				} else if before.Ranking != after.Ranking || before.Recommendations != after.Recommendations {
 					publicationMoved = "recommendations"
 				}
@@ -361,7 +369,9 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 			buildErr = i.validateBootstrapRows(finalCtx, lease.rows, lease.expires)
 			refreshRows = retryBootstrap(buildErr)
 			if refreshRows {
-				reason = "rows"
+				// movedBootstrapStands tells content that moved during this
+				// check from a row the viewer may no longer see.
+				reason, contentMoved = "rows", true
 			}
 		}
 		until, checks := expiry.Until(), expiry.DeliveryChecks()
@@ -380,10 +390,19 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 		if buildErr == nil && checkGrant && (freshness != i.bootstrapFreshness() || screensGeneration != i.screensGeneration()) {
 			buildErr, reason = frontend.ErrRowViewStale, "viewer-inputs"
+			contentMoved = true
 		}
 		var payload json.RawMessage
-		if buildErr == nil {
-			payload, buildErr = json.Marshal(out)
+		if buildErr == nil || contentMoved {
+			var err error
+			if payload, err = json.Marshal(out); err != nil {
+				buildErr, contentMoved = err, false
+			}
+		}
+		// A Home without a row that failed is better than a newer one that lacks it.
+		if cacheable && (buildErr == nil || contentMoved) && (!dropped || moved == nil || moved.dropped || moved.scope != scope) {
+			moved = &movedBootstrap{scope: scope, access: access, dropped: dropped, entry: &bootstrapEntry{revision: before, freshness: freshness,
+				expires: lease.expires, until: until, checks: checks, payload: payload, rows: lease.rows}}
 		}
 		if pending != nil {
 			if lease.partial || revisionMoved {
@@ -425,14 +444,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		if retryBootstrap(buildErr) {
 			if attempt+1 == bootstrapAttempts && fallback != nil && i.bootstrapEntryLive(fallback) && fallback.checks.Valid(finalCtx) &&
 				i.validateBootstrapRows(finalCtx, fallback.rows, fallback.expires) == nil {
-				ctx := bootstrapReadContext(request.Context())
-				currentViewer, currentToken, authErr := i.viewer(request.WithContext(ctx))
-				current, available, err := source.HomeRevision(ctx, v)
-				sf, sfErr := i.viewerSpoilerFree(ctx, v)
-				if authErr == nil && currentToken == token && reflect.DeepEqual(currentViewer, v) &&
-					err == nil && sfErr == nil && available && current.Policy == fallback.revision.Policy &&
-					sf == spoilerFree && i.plexHomeSwitchAllowed(v) == plexHomeSwitchAllowed && i.liveTVAvailable(ctx, v) == live &&
-					screensGeneration == i.screensGeneration() && sameBootstrapAccess(fallback.freshness, i.bootstrapFreshness()) {
+				if _, ok := i.bootstrapAccessHolds(request, access, fallback); ok {
 					varyLanguage(w)
 					cacheWithRevision(w, r, fallback.payload, fallback.revision.Viewer)
 					return
@@ -461,8 +473,70 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, request)
 		return
 	}
+	// The viewer waits for a Home, and the one just built is whole. It goes out
+	// once, unstored, while only what it lists has moved on; the next opening
+	// builds the current one.
+	if moved != nil && moved.scope == scope && i.movedBootstrapStands(request, moved) {
+		slog.InfoContext(request.Context(), "Vela Home moved on while it was being built and is sent as built", "attempts", bootstrapAttempts, "changed", strings.Join(stale, ","))
+		varyLanguage(w)
+		cacheWithRevision(w, request, moved.entry.payload, moved.entry.revision.Viewer)
+		return
+	}
 	slog.WarnContext(r.Context(), "Vela Home changed while it was being built", "attempts", bootstrapAttempts, "changed", strings.Join(stale, ","))
 	fail(w, &bootstrapChangedError{}, r)
+}
+
+// bootstrapAccess is what decides, beside the revisions of a Home, who may see it.
+type bootstrapAccess struct {
+	viewer                              *frontend.Viewer
+	token                               string
+	spoilerFree, plexHomeSwitch, liveTV bool
+	screens                             uint64
+}
+
+type movedBootstrap struct {
+	scope   string
+	access  bootstrapAccess
+	dropped bool // a row failed and is missing
+	entry   *bootstrapEntry
+}
+
+// bootstrapAccessHolds reads again everything that says who may see a finished
+// Home. Only what the Home lists may differ from the time it was built.
+func (i *instance) bootstrapAccessHolds(request *http.Request, access bootstrapAccess, entry *bootstrapEntry) (frontend.HomeRevision, bool) {
+	source, ok := i.host.Experience.(homeRevisionSource)
+	if !ok {
+		return frontend.HomeRevision{}, false
+	}
+	ctx := bootstrapReadContext(request.Context())
+	v, token, err := i.viewer(request.WithContext(ctx))
+	if err != nil || token != access.token || !reflect.DeepEqual(v, access.viewer) {
+		return frontend.HomeRevision{}, false
+	}
+	current, available, err := source.HomeRevision(ctx, v)
+	// The viewer's own rules are part of Listing as well, but they are limits.
+	if err != nil || !available || current.Policy != entry.revision.Policy || current.ViewerVisibility != entry.revision.ViewerVisibility {
+		return frontend.HomeRevision{}, false
+	}
+	spoilerFree, err := i.viewerSpoilerFree(ctx, v)
+	return current, err == nil && spoilerFree == access.spoilerFree && i.plexHomeSwitchAllowed(v) == access.plexHomeSwitch &&
+		i.liveTVAvailable(ctx, v) == access.liveTV && access.screens == i.screensGeneration() && sameBootstrapAccess(entry.freshness, i.bootstrapFreshness())
+}
+
+// movedBootstrapStands reports whether a Home whose content moved on may still
+// go out. Its rows can be out of date by then, but only for that reason.
+func (i *instance) movedBootstrapStands(request *http.Request, moved *movedBootstrap) bool {
+	ctx := bootstrapReadContext(request.Context())
+	rowsErr := i.validateBootstrapRows(ctx, moved.entry.rows, moved.entry.expires)
+	if rowsErr != nil && !retryBootstrap(rowsErr) {
+		return false
+	}
+	if !i.bootstrapEntryLive(moved.entry) || !moved.entry.checks.Valid(ctx) {
+		return false
+	}
+	// Last, so that a right taken away during the checks above still counts.
+	current, ok := i.bootstrapAccessHolds(request, moved.access, moved.entry)
+	return ok && (rowsErr == nil || current != moved.entry.revision || moved.entry.freshness != i.bootstrapFreshness())
 }
 
 func (i *instance) awaitLiveRows(ctx context.Context, v *frontend.Viewer) {

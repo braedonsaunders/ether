@@ -830,14 +830,15 @@ func TestVelaIdleBootstrap(t *testing.T) {
 
 	// Playback on another device moves the viewer's playhead during every
 	// assembly. With an unchanged Listing the fresh payload is served but not
-	// cached; a moving Listing, or a source without one, is still retried.
+	// cached. A moving Listing is retried and its last whole payload is served
+	// uncached; a source without a Listing cannot say what moved.
 	for _, tc := range []struct {
 		name, listing string
 		churn         bool
 		want          int
 	}{
 		{"playhead only", "listed", false, 200},
-		{"listing moves", "", true, 409},
+		{"listing moves", "", true, 200},
 		{"no listing", "", false, 409},
 	} {
 		inst.bootstraps = nil
