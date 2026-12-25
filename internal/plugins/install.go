@@ -348,6 +348,22 @@ func (m *Manager) fetchSiblings(ctx context.Context, manURL string, manRaw []byt
 	if ref := settingsRef(man.Ether.Settings); ref != "" {
 		paths = append(paths, ref)
 	}
+	for _, sc := range man.Ether.Contributes.Screens {
+		for _, k := range slices.Sorted(maps.Keys(sc.Pages)) {
+			for _, raw := range sc.Pages[k] {
+				if p := strings.TrimSpace(raw); p != "" {
+					paths = append(paths, p)
+				}
+			}
+		}
+	}
+	for _, sf := range man.Ether.Contributes.Surfaces {
+		for _, raw := range sf.Document {
+			if p := strings.TrimSpace(raw); p != "" {
+				paths = append(paths, p)
+			}
+		}
+	}
 	for _, p := range paths {
 		if _, exists := files[p]; exists || unsafePath(p) {
 			continue
