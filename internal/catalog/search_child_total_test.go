@@ -83,6 +83,14 @@ func TestTotalOfEpisodesBySeriesIsTheCountedOne(t *testing.T) {
 	for id := range int64(6) {
 		exec(`INSERT INTO collections_members(spec_id,pos,key) VALUES(1,?,?)`, id, core.ShowKey(5*id+1))
 	}
+	// Files of one library, of episodes that are out and of others.
+	exec(`INSERT INTO local_roots(id,library_id,path,created_at,updated_at) VALUES(1,4,'/files',1,1)`)
+	for id := range int64(60) {
+		show := 1 + id%20
+		exec(`INSERT INTO local_files(id,root_id,relpath,title_key,match_state,created_at,updated_at) VALUES(?,1,?,?,'matched',1,1)`, id+1, fmt.Sprint(id), core.ShowKey(show))
+		exec(`INSERT INTO local_file_episodes(file_id,season,episode) VALUES(?,?,?)`, id+1, 1+rng.IntN(2), 1+rng.IntN(6))
+		exec(`INSERT INTO libraries_catalogue_members(source_id,key) VALUES('local:4',?) ON CONFLICT DO NOTHING`, core.ShowKey(show))
+	}
 	// Before their details are read again, titles have only their keywords.
 	exec(`UPDATE catalog_titles SET enforcement_rating='' WHERE key%3=0`)
 	for _, title := range titles {
@@ -104,7 +112,15 @@ func TestTotalOfEpisodesBySeriesIsTheCountedOne(t *testing.T) {
 		return filters
 	}
 	series := core.Filter{Type: core.TypeEpisode, ExcludeContentRatings: []string{"TV-MA"}}
+	files := func(change func(*core.Filter)) []core.Filter {
+		return all(func(f *core.Filter) { f.CatalogueSources = []string{"local:4"}; change(f) })
+	}
 	scopes := map[string][]core.Filter{
+		"and files": slices.Concat(all(func(*core.Filter) {}), files(func(*core.Filter) {})),
+		"gated and files": slices.Concat(all(func(f *core.Filter) {
+			f.GateShowAired, f.ShowGateCutoff, f.GateNow, f.ExcludeContentRatings = true, now.AddDate(0, 0, -30).Unix(), now.Unix(), []string{"TV-MA"}
+		}), files(func(f *core.Filter) { f.ExcludeContentRatings = []string{"TV-MA"} })),
+		"files":       files(func(*core.Filter) {}),
 		"all":         all(func(*core.Filter) {}),
 		"no TV-MA":    all(func(f *core.Filter) { f.ExcludeContentRatings = []string{"TV-MA", "R"} }),
 		"only TV-PG":  all(func(f *core.Filter) { f.ContentRatings = []string{"TV-PG", "PG"} }),
@@ -163,7 +179,7 @@ func TestTotalOfEpisodesBySeriesIsTheCountedOne(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"all", "no TV-MA", "only TV-PG", "to TV-14", "a label", "not a label", "label and rating", "tags", "episodes", "seasons", "two libraries", "gated episodes"} {
+	for _, name := range []string{"all", "no TV-MA", "only TV-PG", "to TV-14", "a label", "not a label", "label and rating", "tags", "episodes", "seasons", "two libraries", "gated episodes", "and files", "gated and files", "files"} {
 		if grouped[name] == 0 {
 			t.Errorf("%s was never counted by series", name)
 		}
