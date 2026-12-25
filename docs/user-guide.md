@@ -797,8 +797,9 @@ watchlist feed is not copied to Trakt. When Trakt refuses a write, Ether keeps
 the change, tries again on the next sync and shows the error on the viewer's
 profile under **Lists › Watchlist**. When Trakt refuses because the viewer's account is at
 its list limit, that tab says **Your Trakt watchlist is full. Changes are kept
-in Ether.** Ether then stops retrying that viewer's changes: each new change
-is sent once and, if Trakt refuses it, waits. Up to 1,000 adds wait; a
+in Ether.** Ether then stops retrying that viewer's changes: a new add waits
+without being sent, and a removal is sent once and, if Trakt refuses it,
+waits. Up to 1,000 adds wait; a
 removal of a title on Trakt always waits, since it can only free room, and
 removing a title that is only in Ether sends nothing. A later change to the
 same title replaces the waiting one, so removing a title cancels its waiting
@@ -807,8 +808,8 @@ leaves it as it is on Trakt. A removal that waits keeps the next import from
 bringing the title back. A complete import drops waiting removals of titles
 no longer on Trakt and waiting adds of titles already there. When Trakt lists
 a title without a TMDB ID that could be the removed one, the removal keeps
-waiting. The first change
-Trakt accepts, often a removal, clears the message at once, and Ether then
+waiting. The first removal
+Trakt accepts clears the message at once, and Ether then
 sends every waiting change in order, with no restart or setting needed. If
 Trakt refuses one of those again, the message returns and the rest keep
 waiting. A change that fails for another reason waits for the next sync and

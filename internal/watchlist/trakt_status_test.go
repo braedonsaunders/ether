@@ -231,7 +231,7 @@ func TestTraktAccountLimitKeepsChangesInEther(t *testing.T) {
 		t.Fatalf("waiting at the limit = %d, want both adds", n)
 	}
 
-	// While full, each new change is tried once and waits, and nothing is
+	// While full, a new add waits without asking Trakt, and nothing is
 	// retried. Removing a title whose add waits cancels that add: there is
 	// nothing to remove on Trakt.
 	tries := trakt.tries()
@@ -242,8 +242,8 @@ func TestTraktAccountLimitKeepsChangesInEther(t *testing.T) {
 	if result, err = s.Mutate(ctx, u, core.MovieKey(11), true, MembershipWrite); err != nil || !result.TraktPending {
 		t.Fatalf("add at the limit = %+v, %v", result, err)
 	}
-	if trakt.tries() != tries+1 {
-		t.Fatalf("the add was not tried once: %d tries", trakt.tries()-tries)
+	if trakt.tries() != tries {
+		t.Fatalf("Trakt was asked while known to be full: %d tries", trakt.tries()-tries)
 	}
 	if n := pendingTraktWrites(t, s, u.ID); n != 1 {
 		t.Fatalf("waiting at the limit = %d, want the add", n)
@@ -254,7 +254,7 @@ func TestTraktAccountLimitKeepsChangesInEther(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if trakt.tries() != tries+1 || pendingTraktWrites(t, s, u.ID) != 0 {
+	if trakt.tries() != tries || pendingTraktWrites(t, s, u.ID) != 0 {
 		t.Fatalf("retried while full: %d tries, %d waiting", trakt.tries()-tries, pendingTraktWrites(t, s, u.ID))
 	}
 	if !mustStatus(t, s, u.ID).Full {
@@ -353,6 +353,58 @@ func TestTraktFullListResumesAndSendsWaitingChanges(t *testing.T) {
 	}
 	if got := trakt.written(); got[len(got)-1] != fmt.Sprintf("1:%d:true", core.MovieKey(10)) || pendingTraktWrites(t, s, u.ID) != 0 {
 		t.Fatalf("retry after the mark cleared: writes %v, waiting %d", got, pendingTraktWrites(t, s, u.ID))
+	}
+}
+
+// Once the viewer's Trakt watchlist is known to be full, an add goes straight
+// to waiting: Trakt is not asked, for a new title or for one that already
+// waits, and the app is told the change is pending. A removal of a title on
+// Trakt is the change that can clear the mark, so that one is sent.
+func TestTraktFullListAddWaitsWithoutAskingTrakt(t *testing.T) {
+	s, trakt := traktSyncSetup(t, Settings{Enabled: true, Trakt: true, CheckHours: 6})
+	ctx := context.Background()
+	u := &core.User{ID: 1}
+	clock := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s.o.Now = func() time.Time { return clock }
+	importOnlyTitle12(t, s, trakt, u)
+	// The first refused add is how Ether learns that the list is full.
+	trakt.set(nil, traktFull)
+	if _, err := s.Mutate(ctx, u, core.MovieKey(11), true, MembershipWrite); err != nil {
+		t.Fatal(err)
+	}
+	if !mustStatus(t, s, u.ID).Full {
+		t.Fatal("not marked full")
+	}
+	tries := trakt.tries()
+	// Trakt would take every write now; an add still does not ask.
+	trakt.set(nil, nil)
+	for _, key := range []core.RatingKey{core.MovieKey(10), core.MovieKey(11), core.MovieKey(10)} {
+		clock = clock.Add(time.Minute)
+		result, err := s.Mutate(ctx, u, key, true, MembershipWrite)
+		if err != nil || !result.Saved || !result.TraktPending || !result.TraktLinked {
+			t.Fatalf("add of %s while full = %+v, %v", key, result, err)
+		}
+	}
+	if trakt.tries() != tries || !mustStatus(t, s, u.ID).Full || pendingTraktWrites(t, s, u.ID) != 2 {
+		t.Fatalf("adds while full: %d tries, status %+v, %d waiting", trakt.tries()-tries, mustStatus(t, s, u.ID), pendingTraktWrites(t, s, u.ID))
+	}
+	clock = clock.Add(time.Minute)
+	result, err := s.Mutate(ctx, u, core.MovieKey(12), false, MembershipWrite)
+	if err != nil || result.TraktPending {
+		t.Fatalf("removal while full = %+v, %v", result, err)
+	}
+	s.traktFlushes.Wait()
+	// The waiting adds follow in the order of their last press.
+	want := []string{
+		fmt.Sprintf("1:%d:false", core.MovieKey(12)),
+		fmt.Sprintf("1:%d:true", core.MovieKey(11)),
+		fmt.Sprintf("1:%d:true", core.MovieKey(10)),
+	}
+	if got := trakt.written(); !slices.Equal(got, want) {
+		t.Fatalf("writes = %v, want %v", got, want)
+	}
+	if mustStatus(t, s, u.ID).Full || pendingTraktWrites(t, s, u.ID) != 0 {
+		t.Fatalf("after the removal: status %+v, %d waiting", mustStatus(t, s, u.ID), pendingTraktWrites(t, s, u.ID))
 	}
 }
 
@@ -551,7 +603,7 @@ func TestTraktWaitingRemovalDoesNotTakeAnAddSlot(t *testing.T) {
 	}
 	tries := trakt.tries()
 	result, err := s.Mutate(ctx, u, core.MovieKey(10), true, MembershipWrite)
-	if err != nil || !result.TraktPending || trakt.tries() != tries+1 || pendingTraktWrites(t, s, u.ID) != 2 {
+	if err != nil || !result.TraktPending || trakt.tries() != tries || pendingTraktWrites(t, s, u.ID) != 2 {
 		t.Fatalf("new add = %+v, %v, %d tries, %d waiting", result, err, trakt.tries()-tries, pendingTraktWrites(t, s, u.ID))
 	}
 }

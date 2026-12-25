@@ -103,18 +103,18 @@ var traktPendingMax = 1000
 
 // traktQueueRoom reports whether an add of key can wait for the viewer's
 // Trakt watchlist: always while the list is not full or when an add of key
-// already waits, otherwise while fewer than traktPendingMax adds wait.
-func traktQueueRoom(ctx context.Context, tx *sql.Tx, uid int64, key core.RatingKey) (bool, error) {
-	var full bool
-	err := tx.QueryRowContext(ctx, `SELECT list_full FROM watchlist_trakt_status WHERE user_id=?`, uid).Scan(&full)
+// already waits, otherwise while fewer than traktPendingMax adds wait. It
+// also reports whether the list is marked full.
+func traktQueueRoom(ctx context.Context, tx *sql.Tx, uid int64, key core.RatingKey) (room, full bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT list_full FROM watchlist_trakt_status WHERE user_id=?`, uid).Scan(&full)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !full) {
-		return true, nil
+		return true, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var waiting, count int
 	err = tx.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN item_key=? THEN 1 END),COUNT(*) FROM watchlist_trakt_writes WHERE user_id=? AND add_title=1`, key, uid).
 		Scan(&waiting, &count)
-	return err == nil && (waiting > 0 || count < traktPendingMax), err
+	return err == nil && (waiting > 0 || count < traktPendingMax), true, err
 }

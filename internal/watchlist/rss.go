@@ -889,7 +889,7 @@ func (s *Service) replaceFeedSnapshot(ctx context.Context, source string, owner 
 			if !traktTitle(&title) {
 				continue
 			}
-			if room, err := traktQueueRoom(ctx, tx, owner.ID, title.Key); err != nil {
+			if room, _, err := traktQueueRoom(ctx, tx, owner.ID, title.Key); err != nil {
 				return 0, err
 			} else if !room {
 				continue

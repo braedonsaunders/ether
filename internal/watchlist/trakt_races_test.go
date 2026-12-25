@@ -479,7 +479,8 @@ func TestTraktChangeWhileSwitchedOffReplacesTheWaitingOne(t *testing.T) {
 		{"remove then add, list full", []int64{10}, traktFull, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, trakt := liveSetup(t, 5, tc.listed...)
+			// Film 14 is on Trakt: removing it is sent even while full.
+			s, trakt := liveSetup(t, 5, append([]int64{14}, tc.listed...)...)
 			toggle := func(on bool) {
 				t.Helper()
 				if err := s.SaveSettings(context.Background(), Settings{Enabled: true, Trakt: on, CheckHours: 6}); err != nil {
@@ -512,7 +513,7 @@ func TestTraktChangeWhileSwitchedOffReplacesTheWaitingOne(t *testing.T) {
 			}
 			trakt.setRefuse(nil)
 			toggle(true)
-			mustMutate(t, s, 13, true) // clears a full mark
+			mustMutate(t, s, 14, false) // clears a full mark
 			s.traktFlushes.Wait()
 			mustSync(t, s)
 			if n := trakt.sent(core.MovieKey(10), tc.add) - outdated; n != 0 {

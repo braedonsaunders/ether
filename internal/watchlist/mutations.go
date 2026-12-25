@@ -135,7 +135,7 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		}
 	}
 
-	var added bool
+	var added, full bool
 	if add {
 		added, err = s.storeAdd(ctx, tx, u.ID, manualWrite, key, string(raw))
 	} else {
@@ -150,7 +150,8 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		if err := recordOnTrakt(ctx, tx, u.ID, key, true); err != nil {
 			return result, err
 		}
-		room, err := traktQueueRoom(ctx, tx, u.ID, key)
+		var room bool
+		room, full, err = traktQueueRoom(ctx, tx, u.ID, key)
 		if err != nil {
 			return result, err
 		}
@@ -171,6 +172,14 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		if err != nil {
 			return result, err
 		}
+		if add && full && writesOn {
+			// This add is not sent now (see below). It keeps its place among
+			// the waiting changes, which go out oldest attempt first.
+			if _, err := tx.ExecContext(ctx, `UPDATE watchlist_trakt_writes SET last_attempt=? WHERE user_id=? AND item_key=? AND revision=?`,
+				s.o.Now().Unix(), u.ID, key, revision); err != nil {
+				return result, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return result, err
@@ -187,7 +196,14 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	// A change that replaced a waiting one while Trakt watchlists are off
 	// is not sent and not reported as waiting: nothing is tried until they
 	// are on again.
-	if push && writesOn {
+	switch {
+	case !push || !writesOn:
+	case add && full:
+		// The viewer's Trakt watchlist is known to be full: the add waits
+		// without asking Trakt. A removal is sent, as the one change that
+		// can clear the mark.
+		result.TraktLinked, result.TraktPending = true, true
+	default:
 		var pushErr error
 		result.TraktLinked, result.TraktPending, pushErr = s.deliverTraktWrite(ctx, writer, u.ID, key, revision)
 		if pushErr != nil {
@@ -290,9 +306,10 @@ func queueTraktWrite(ctx context.Context, tx *sql.Tx, uid int64, key core.Rating
 // replaces the desired state while the lease keeps the two writes in order.
 //
 // While the viewer's Trakt watchlist is full (Trakt answered HTTP 420), a
-// change that fails stays waiting, add or removal, and is not retried. The
-// first write Trakt takes for the viewer clears the mark and sends what
-// waits (flushTraktWritesLater). Nothing is sent while Trakt watchlists are
+// change that fails stays waiting, add or removal, and is not retried, and
+// Mutate does not send a new add at all. The first write Trakt takes for the
+// viewer, a removal, clears the mark and sends what waits
+// (flushTraktWritesLater). Nothing is sent while Trakt watchlists are
 // off for the household.
 func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid int64, key core.RatingKey, revision string) (linked, pending bool, err error) {
 	if on, err := s.traktWritesOn(ctx); err != nil || !on {
