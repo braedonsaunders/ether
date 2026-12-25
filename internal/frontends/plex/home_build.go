@@ -148,10 +148,15 @@ func (e *homeEntry) use(ctx context.Context, now homeStamp, clock time.Time) (us
 		use.wait = homeOwnPatience
 	}
 	if e.saved {
-		// Nobody can have seen a newer one, so its age alone is no reason to wait. What
-		// the viewer has done since is on a new one only, and that is mostly quicker.
-		use.wait = 0
-		if changedAny(changed, ownHomeInputs) || changedAny(changed, watchedInputs) || e.rowsReady() {
+		// It comes at once when Home is opened for the first time since the start. A new
+		// one is begun by that, and has what is new when Home is opened again. Only for
+		// another layout is it waited for then, however long it takes, and for rows that
+		// were not ready at first, if that brings something.
+		switch use.wait = 0; {
+		case !e.opened.again():
+		case e.oldLayout():
+			use.wait = homeMaxStale
+		case e.opened.rowsReady():
 			use.wait = homeStoredTime
 		}
 	}
@@ -257,10 +262,15 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 			s.writeErr(w, r, err)
 			return true
 		}
-		if _, no := s.homeUse(ctx, last, hard); no != "" {
+		use, no := s.homeUse(ctx, last, hard)
+		if no != "" {
 			last, checked, ask, patience = nil, nil, nil, nil
 			return false
 		}
+		if use.wait > 0 {
+			last.opened.wait()
+		}
+		last.opened.show()
 		s.writeStoredHome(w, r, shown)
 		return true
 	}
@@ -949,6 +959,12 @@ func (s *Server) homePass(ctx context.Context, entry homeEntry, rev frontend.Hom
 	if err != nil {
 		work.err = err
 		return
+	}
+	if savesHome(e.route) {
+		// Another layout than it was begun with has no names for its rows.
+		if names, layout := s.layoutRows(reqmemo.With(reqmemo.Detach(ctx)), pr, e.rows); layout == e.savedLayout {
+			e.layoutRows = names
+		}
 	}
 	s.collectHomeEntryFacts(r, b, e)
 	work.e = e

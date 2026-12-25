@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,6 +76,7 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 		fresh          frontend.PageFreshness
 		viewer         frontend.User
 		rights, layout string
+		rows           map[string]string // what the layout has for each
 		age            time.Duration
 	}
 	franchise := core.CollectionKey(8092)
@@ -109,9 +111,12 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 		{name: "settings, libraries or blocked words", off: func(s *server) { s.rights = "other" }},
 		{name: "a title was hidden", off: func(s *server) { s.rev.ViewerHidden = "1.2" }},
 		{name: "another rule of the viewer", off: func(s *server) { s.rev.ViewerVisibility = "7" }},
-		{name: "another layout", off: func(s *server) { s.layout = "other" }},
-		{name: "a film was watched", off: func(s *server) { s.rev.Viewer = "2.1.1.1.1.1.1.0" }},
-		{name: "something is on the watchlist", off: func(s *server) { s.rev.Viewer = "1.1.1.2.1.1.1.0" }},
+		{name: "another layout with the same rows", off: func(s *server) { s.layout = "other" }, shown: true},
+		{name: "a row was removed", off: func(s *server) { s.layout = "other"; delete(s.rows, "c") }, shown: true, gone: "Fight Collection"},
+		{name: "a row shows something else", off: func(s *server) { s.layout = "other"; s.rows["c"] = "changed" }, shown: true, gone: "Fight Collection"},
+		{name: "none of its rows is left", off: func(s *server) { s.layout = "other"; clear(s.rows) }},
+		{name: "a film was watched", off: func(s *server) { s.rev.Viewer = "2.1.1.1.1.1.1.0" }, shown: true},
+		{name: "something is on the watchlist", off: func(s *server) { s.rev.Viewer = "1.1.1.2.1.1.1.0" }, shown: true},
 		{name: "a month later", off: func(s *server) { s.age = 31 * 24 * time.Hour }},
 		{name: "a day later", off: func(s *server) { s.age = 24 * time.Hour }, shown: true},
 		{name: "it lacked rows", off: func(*server) {}, short: true},
@@ -126,7 +131,7 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 				state := &server{titles: map[core.RatingKey]core.Title{}, cols: map[core.RatingKey]core.Collection{
 					franchise: {Key: franchise, Title: "Fight Collection", Kind: "franchise", Type: core.TypeMovie, ChildCount: 1}},
 					rev:    experience.HomeRevision{ScopedSectionHubs: true, Viewer: "1.1.1.1.1.1.1.0", ViewerVisibility: "1", ViewerHidden: "1.1"},
-					viewer: frontend.User{ID: 3, Username: "kid", MaxContentRating: "PG"}, rights: "rights", layout: "layout"}
+					viewer: frontend.User{ID: 3, Username: "kid", MaxContentRating: "PG"}, rights: "rights", layout: "layout", rows: map[string]string{"a": "first", "c": "second"}}
 				if who == "owner" {
 					state.viewer = ownerUser
 				}
@@ -151,11 +156,17 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 						host.SavedPageInputs = func(context.Context, *frontend.Viewer) (string, string, error) {
 							return state.rights, state.layout, nil
 						}
+						host.ShownRows = func(_ context.Context, _ *frontend.Viewer, ids []string) (map[string]string, string) {
+							return maps.Clone(state.rows), state.layout
+						}
 					})
 					get = func() string {
 						ctx := withRequest(t.Context(), &Request{User: &state.viewer, ClientID: "tv", Format: model.JSON, Product: "Plex Web", Version: version})
 						w := httptest.NewRecorder()
 						f.srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted", nil), "hubs/promoted", func(ctx context.Context, _ *http.Request) homeBuild {
+							if !wholeHome(ctx) {
+								return homeBuild{mc: &model.MediaContainer{}} // it has none of the rows that are built alone
+							}
 							mu.Lock()
 							defer mu.Unlock()
 							if ctx.Value(homeRefreshKey{}) != nil {
@@ -208,7 +219,7 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 				get, stop = start()
 				defer stop()
 				again := get()
-				if shown := strings.Contains(again, "run 1"); shown != tc.shown || shown == (builds > 0) {
+				if shown := strings.Contains(again, "run 1"); shown != tc.shown || !shown && builds == 0 {
 					t.Fatalf("the page of before is shown %t, with %d builds: %s", shown, builds, again)
 				}
 				if tc.shown {
@@ -254,45 +265,82 @@ func TestSavedHomeIsBuiltAnewBehindTheAnswer(t *testing.T) {
 	}
 }
 
-// What the viewer has done since is on a new page only. It is waited for, but not for long.
-func TestSavedHomeWaitsForWhatTheViewerHasDone(t *testing.T) {
+// Nobody waits when Home is opened for the first time after a start: the saved one is shown.
+// What is new is on the next one. After the owner has changed the layout that is so for
+// certain, however long it takes; nothing else is waited for in vain, or not again.
+func TestSavedHomeIsShownAtOnceAndThenTheNewOne(t *testing.T) {
+	const minute = time.Minute
+	type opening struct {
+		at    time.Duration // since the first
+		build int           // the saved one is 1, and those of this start begin with 11
+		after time.Duration
+	}
+	watched := func(h *homeBuildFixture) {
+		h.changeRev(func(rev *experience.HomeRevision) { rev.Viewer = "2.1.1.1.1.1.1.0" })
+	}
 	for _, tc := range []struct {
-		name   string
-		change bool
-		takes  time.Duration
-		build  int
-		took   time.Duration
+		name     string
+		change   func(*homeBuildFixture)
+		layout   string
+		lacks    time.Duration // until then a row is not ready
+		restless bool          // other work of the server ends all the time
+		takes    time.Duration
+		open     []opening
 	}{
-		{"nothing", false, 5 * time.Second, 1, 0},
-		{"a quick build", true, 2 * time.Second, 11, 2 * time.Second},
-		{"a slow build", true, 9 * time.Second, 1, homeStoredTime},
+		{name: "nothing", takes: 2 * time.Second, open: []opening{{0, 1, 0}, {time.Second, 1, 0}, {10 * time.Second, 11, 0}}},
+		{name: "a film was watched", change: watched, takes: 2 * time.Second, open: []opening{{0, 1, 0}, {10 * time.Second, 11, 0}}},
+		{name: "a film was watched, slow", change: watched, takes: 9 * time.Second, open: []opening{{0, 1, 0}, {5 * time.Second, 1, 0}, {10 * time.Second, 11, 0}}},
+		{name: "another layout", layout: "other", takes: 9 * time.Second, open: []opening{{0, 1, 0}, {time.Second, 1, 0}, {5 * time.Second, 11, 4 * time.Second}}},
+		{name: "another layout, slow", layout: "other", takes: 40 * time.Second, open: []opening{{0, 1, 0}, {5 * time.Second, 1, 13 * time.Second}, {30 * time.Second, 11, 10 * time.Second}}},
+		{name: "a row gets ready", lacks: 3 * time.Second, takes: 2 * time.Second, open: []opening{{0, 1, 0}, {5 * time.Second, 12, 2 * time.Second}}},
+		{name: "a row does not get ready", lacks: time.Hour, restless: true, takes: 2 * time.Second,
+			open: []opening{{0, 1, 0}, {5 * time.Second, 1, 2 * time.Second}, {15 * time.Second, 1, 0}, {25 * time.Second, 1, 0}, {2 * minute, 1, 2 * time.Second}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				kept := &keptPages{pages: map[string][]byte{}}
-				for run := range 2 {
+				kept, layout := &keptPages{pages: map[string][]byte{}}, "layout"
+				start := func() *homeBuildFixture {
 					h := newHomeBuildFixture(t)
 					h.srv.mutateHost(func(host *frontend.Host) {
 						host.PersonalHomes = kept
-						host.SavedPageInputs = func(context.Context, *frontend.Viewer) (string, string, error) { return "rights", "layout", nil }
+						host.SavedPageInputs = func(context.Context, *frontend.Viewer) (string, string, error) { return "rights", layout, nil }
+						host.ShownRows = func(context.Context, *frontend.Viewer, []string) (map[string]string, string) {
+							return map[string]string{"row": "as it was"}, layout
+						}
 					})
-					if run == 0 {
-						h.getOnce(t, 15*time.Second)
-						homeQuiet(h.srv)
-						h.srv.Close()
-						continue
-					}
-					h.builds.Store(10)
-					h.takes = tc.takes
-					if tc.change {
-						h.changeRev(func(rev *experience.HomeRevision) { rev.Viewer = "2.1.1.1.1.1.1.0" })
-					}
-					if n, took := h.getOnce(t, 15*time.Second); n != tc.build || took != tc.took {
-						t.Errorf("build %d after %s, want %d after %s", n, took, tc.build, tc.took)
-					}
-					time.Sleep(time.Minute)
-					h.srv.Close()
+					return h
 				}
+				h := start()
+				h.getOnce(t, 15*time.Second)
+				homeQuiet(h.srv)
+				h.srv.Close()
+
+				h = start()
+				defer h.srv.Close()
+				h.builds.Store(10)
+				h.takes = tc.takes
+				if tc.change != nil {
+					tc.change(h)
+				}
+				if tc.layout != "" {
+					layout = tc.layout
+				}
+				if tc.lacks > 0 {
+					h.lacks.Store(true)
+					time.AfterFunc(tc.lacks, func() { h.lacks.Store(false); core.HomeWorkSettled() })
+				}
+				begun := time.Now()
+				for _, o := range tc.open {
+					time.Sleep(time.Until(begun.Add(o.at)))
+					if tc.restless {
+						core.HomeWorkSettled()
+					}
+					if n, took := h.getOnce(t, 15*time.Second); n != o.build || took.Round(time.Second/2) != o.after {
+						t.Errorf("opened after %s: build %d after %s, want %d after %s", o.at, n, took, o.build, o.after)
+					}
+				}
+				h.lacks.Store(false)
+				time.Sleep(minute)
 			})
 		})
 	}

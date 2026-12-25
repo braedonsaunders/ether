@@ -684,6 +684,10 @@ type Host struct {
 	// with each start, so a page that was saved before is compared with these. Nil keeps
 	// no page beyond the end of the server.
 	SavedPageInputs func(context.Context, *Viewer) (rights, layout string, err error)
+	// ShownRows names for each row of a Home that was made before what the owner's layout
+	// has for it now, without its place. One that is not on it any more has no name, and one
+	// that was changed has another. layout is that of SavedPageInputs.
+	ShownRows func(ctx context.Context, viewer *Viewer, ids []string) (names map[string]string, layout string)
 	// StrictViewer reports a viewer with limits or rules of their own, for whom a
 	// change to a title can mean that they may no longer see it. Nil: unknown.
 	StrictViewer func(*Viewer) bool

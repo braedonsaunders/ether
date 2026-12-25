@@ -20,17 +20,35 @@ func (a *App) savedPageInputs(ctx context.Context, viewer *core.Viewer) (rights,
 	if err != nil {
 		return "", "", err
 	}
-	named := func(inputs ...any) (string, error) {
-		sum := sha256.New()
-		if err := json.NewEncoder(sum).Encode(inputs); err != nil {
-			return "", err
-		}
-		return hex.EncodeToString(sum.Sum(nil)), nil
-	}
-	if rights, err = named(a.cfg.Get(), libraries, a.safety.Get(viewer.ID)); err != nil {
+	if rights, err = namedInputs(a.cfg.Get(), libraries, a.safety.Get(viewer.ID)); err != nil {
 		return "", "", err
 	}
-	page, _ := a.personalize.Page(ctx, core.PageHome)
-	layout, err = named(page)
+	layout, err = a.homeLayoutName(ctx)
 	return rights, layout, err
+}
+
+func (a *App) homeLayoutName(ctx context.Context) (string, error) {
+	page, _ := a.personalize.Page(ctx, core.PageHome)
+	return namedInputs(page)
+}
+
+func namedInputs(inputs ...any) (string, error) {
+	sum := sha256.New()
+	if err := json.NewEncoder(sum).Encode(inputs); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+// shownRows is frontend.Host.ShownRows.
+func (a *App) shownRows(ctx context.Context, viewer *core.Viewer, ids []string) (map[string]string, string) {
+	if a.personalize == nil || viewer == nil {
+		return nil, ""
+	}
+	names := a.personalize.ShownHomeRows(ctx, viewer, ids)
+	layout, err := a.homeLayoutName(ctx)
+	if err != nil {
+		return nil, ""
+	}
+	return names, layout
 }

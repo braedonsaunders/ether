@@ -44,6 +44,7 @@ func homeQuiet(s *Server) {
 // homeBuildFixture serves Homes titled with the number of their build, each of
 // which takes takes.
 type homeBuildFixture struct {
+	lacks    atomic.Bool // a row of it is not ready
 	srv      *Server
 	catalog  batchCatalog
 	mu       sync.Mutex // guards what a running build reads
@@ -121,7 +122,7 @@ func (h *homeBuildFixture) getOnce(t *testing.T, limit time.Duration) (build int
 		if h.fail {
 			panic("broken row")
 		}
-		return homeBuild{mc: &model.MediaContainer{Hub: []model.Hub{{HubIdentifier: "row", Title: fmt.Sprintf("build %d.", n), Metadata: []model.Metadata{{RatingKey: core.MovieKey(1).String(), Title: "Film"}}}}}}
+		return homeBuild{partial: h.lacks.Load(), mc: &model.MediaContainer{Hub: []model.Hub{{HubIdentifier: "row", Title: fmt.Sprintf("build %d.", n), Metadata: []model.Metadata{{RatingKey: core.MovieKey(1).String(), Title: "Film"}}}}}}
 	})
 	if _, after, ok := strings.Cut(w.Body.String(), "build "); ok && w.Code == http.StatusOK {
 		fmt.Sscanf(after, "%d.", &build)

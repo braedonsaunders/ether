@@ -367,6 +367,12 @@ func (s *Server) shownNow(r *http.Request, pr *Request, e *homeEntry, now homeSt
 	if !ok {
 		return nil
 	}
+	if slices.Contains(changed, "layout") && savesHome(e.route) {
+		// The owner may have taken rows off it, or changed what they show.
+		if off, rows := s.offLayout(ctx, pr, e), cut.rows; len(off) > 0 {
+			cut.rows = func(id string) bool { return off[id] || rows != nil && rows(id) }
+		}
+	}
 	if over && !ended {
 		build(liveCtx, live)
 	}

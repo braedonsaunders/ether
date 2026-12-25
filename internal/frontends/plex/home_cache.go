@@ -116,11 +116,12 @@ type homeEntry struct {
 	tmpl        *http.Request // the latest request of this shape, detached
 	pr          Request
 	queued      bool
-	flight      *homeWork      // the build behind a response
-	saved       bool           // it is from before the start (home_saved.go)
-	short       *atomic.Uint64 // of a saved one: when a new one could not take its place (noteShort)
-	savedRights string         // the settings, libraries and limits it was built with
+	flight      *homeWork   // the build behind a response
+	saved       bool        // it is from before the start (home_saved.go)
+	opened      *homeOpened // of a saved one: how it was shown since the start
+	savedRights string      // the settings, libraries and limits it was built with
 	savedLayout string
+	layoutRows  map[string]string // what the layout had for each row (frontend.Host.ShownRows)
 }
 
 type homeCache struct {
@@ -300,10 +301,18 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 			s.writeBody(w, r, http.StatusOK, e.body, e.gz, e.offset, e.total)
 			return
 		case shown != nil:
-			if use.renew {
+			switch {
+			case e.oldLayout():
+				// The next opening must have the new layout. It isn't built behind those of
+				// everybody else.
+				if work := s.homeWork(r, shape, rev, hard); work != nil {
+					s.leaveHomeWork(work)
+				}
+			case use.renew:
 				s.queueHomeRefresh(key, e)
 			}
 			perftrace.CacheHit(ctx)
+			e.opened.show()
 			s.writeStoredHome(w, r, shown)
 			return
 		case !head:
@@ -772,7 +781,7 @@ func (s *Server) keepHome(ctx context.Context, e *homeEntry) (no string) {
 		c.mu.Unlock()
 		if whole != nil {
 			use, no := whole.use(ctx, e.hard, s.now())
-			if no != "" || use.wait > homeBriefPatience || whole.partial || whole.outcome != homeComplete || time.Since(whole.builtAt) > homeUnchecked {
+			if no != "" || use.wait > homeBriefPatience && !whole.saved || whole.oldLayout() || whole.partial || whole.outcome != homeComplete || time.Since(whole.builtAt) > homeUnchecked {
 				whole = nil
 			}
 		}
@@ -886,8 +895,8 @@ func (s *Server) refreshHome(key string) {
 	defer func() {
 		c.mu.Lock()
 		if cur := c.entries[key]; cur != nil && cur.flight == flight {
-			if cur.flight = nil; cur == e {
-				e.noteShort(begun)
+			if cur.flight = nil; cur == e && e.opened != nil {
+				e.opened.short.Store(begun + 1)
 			}
 		}
 		c.mu.Unlock()

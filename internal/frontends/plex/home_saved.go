@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // The finished Home of a viewer's app is saved, so that the first one after a start is
@@ -45,6 +46,7 @@ type savedHome struct {
 	Own         string             `json:"own"`
 	Rights      string             `json:"rights"`
 	Layout      string             `json:"layout"`
+	LayoutRows  map[string]string  `json:"layoutRows,omitempty"`
 	KindItems   bool               `json:"pluginItems,omitempty"`
 	Body        string             `json:"body"`
 	Offset      *int               `json:"offset,omitempty"`
@@ -147,7 +149,7 @@ func (s *Server) writeSavedHome(e *homeEntry) {
 	c.mu.Lock()
 	viewer := e.pr.User.ID
 	c.mu.Unlock()
-	saved := savedHome{Version: savedHomeVersion, Hard: e.hard.authorization, Own: e.hard.own, Rights: e.savedRights, Layout: e.savedLayout, KindItems: e.pluginItems,
+	saved := savedHome{Version: savedHomeVersion, Hard: e.hard.authorization, Own: e.hard.own, Rights: e.savedRights, Layout: e.savedLayout, LayoutRows: e.layoutRows, KindItems: e.pluginItems,
 		Body: string(e.body), Offset: e.offset, Total: e.total, BuiltAt: e.builtAt, Until: e.until, Rows: e.rows, Warm: e.warm, Section: e.section,
 		Shows: savedHomeShows{Titles: e.shows.titles, Collections: e.shows.collections, Cards: e.shows.cards, Named: e.shows.named,
 			LiveRows: e.shows.liveRows, Stored: e.shows.stored, Playable: e.shows.playable, UpNext: e.shows.upNext, Unknown: e.shows.unknown}}
@@ -242,7 +244,7 @@ func (s *Server) savedHomeEntry(r *http.Request, pr *Request, shape homeShape, n
 	if now.titles != "" {
 		hard.titles = "saved" // every title is asked for again
 	}
-	e := &homeEntry{key: shape.key, route: shape.route, build: shape.build, hard: hard, saved: true, short: new(atomic.Uint64), body: body, gz: gzipBody(body), offset: saved.Offset, total: saved.Total,
+	e := &homeEntry{key: shape.key, route: shape.route, build: shape.build, hard: hard, saved: true, opened: &homeOpened{layout: layout != saved.Layout}, layoutRows: saved.LayoutRows, body: body, gz: gzipBody(body), offset: saved.Offset, total: saved.Total,
 		builtAt: saved.BuiltAt, usedAt: time.Now(), until: saved.Until, outcome: homeComplete, pluginItems: saved.KindItems, rows: saved.Rows, warm: saved.Warm, section: saved.Section,
 		scope: frontend.SectionHubScopeFrom(ctx), smallHost: frontend.SmallHostHomeRead(ctx), savedRights: saved.Rights, savedLayout: saved.Layout,
 		shows: homeShows{titles: saved.Shows.Titles, collections: saved.Shows.Collections, cards: saved.Shows.Cards, named: saved.Shows.Named,
@@ -260,22 +262,91 @@ func (s *Server) savedHomeEntry(r *http.Request, pr *Request, shape homeShape, n
 	return e
 }
 
-// noteShort remembers that the screen built behind a saved one since epoch could not take
-// its place: some of its rows were still being made.
-func (e *homeEntry) noteShort(epoch uint64) {
-	if e.short != nil {
-		e.short.Store(epoch + 1)
+// homeOpened is how a saved screen was shown since the start.
+type homeOpened struct {
+	layout bool          // the owner has saved another layout since it was built
+	first  atomic.Int64  // when
+	waited atomic.Int64  // when a new one was waited for in vain
+	short  atomic.Uint64 // the epoch, plus one, of a new one that could not take its place
+}
+
+const (
+	// homeSameOpening is how long after the first showing a request is of the same opening:
+	// some apps ask twice.
+	homeSameOpening = 3 * time.Second
+	// homeWaitAgain is how long nobody waits after a wait that brought nothing.
+	homeWaitAgain = time.Minute
+)
+
+func (o *homeOpened) show() {
+	if o != nil {
+		o.first.CompareAndSwap(0, time.Now().UnixNano())
 	}
 }
 
-// rowsReady reports that more of them are there now. Whoever opens Home then waits for the
-// new screen: the saved one has been shown already.
-func (e *homeEntry) rowsReady() bool {
-	if e.short == nil {
-		return false
+func (o *homeOpened) wait() {
+	if o != nil {
+		o.waited.Store(time.Now().UnixNano())
 	}
-	since := e.short.Load()
-	return since != 0 && since != frontend.HomeWorkEpoch()+1
+}
+
+// again reports that Home was opened before, and not just now.
+func (o *homeOpened) again() bool {
+	first := o.first.Load()
+	return first != 0 && time.Since(time.Unix(0, first)) >= homeSameOpening
+}
+
+// rowsReady reports that the screen built behind this one lacked rows, and that more are
+// ready since. That is counted for the whole server and moves all the time after an update,
+// so it is believed once a minute.
+func (o *homeOpened) rowsReady() bool {
+	short := o.short.Load()
+	return short != 0 && short != frontend.HomeWorkEpoch()+1 && time.Since(time.Unix(0, o.waited.Load())) >= homeWaitAgain
+}
+
+// oldLayout reports a saved screen with a layout that the owner has changed since.
+func (e *homeEntry) oldLayout() bool { return e.opened != nil && e.opened.layout }
+
+// layoutRows asks what the layout has now for the rows of a screen.
+func (s *Server) layoutRows(ctx context.Context, pr *Request, rows []string) (names map[string]string, layout string) {
+	source := s.getHost().ShownRows
+	if source == nil {
+		return nil, ""
+	}
+	ids := make([]string, len(rows))
+	for i, id := range rows {
+		ids[i] = producerRowID(id)
+	}
+	of, layout := source(ctx, pr.User, ids)
+	names = make(map[string]string, len(rows))
+	for i, id := range rows {
+		if name := of[ids[i]]; name != "" {
+			names[id] = name
+		}
+	}
+	return names, layout
+}
+
+func producerRowID(id string) string {
+	if id = rowHubID(id); id == movedContinueHubID {
+		return "home.continue"
+	}
+	return id
+}
+
+// offLayout names the rows of a stored screen that are not on the layout now as they were.
+func (s *Server) offLayout(ctx context.Context, pr *Request, e *homeEntry) map[string]bool {
+	names, layout := s.layoutRows(reqmemo.With(reqmemo.Detach(ctx)), pr, e.rows)
+	if layout == e.savedLayout {
+		return nil // what is counted as such is mostly another title in a collection
+	}
+	off := map[string]bool{}
+	for _, id := range e.rows {
+		if name := names[id]; name == "" || name != e.layoutRows[id] {
+			off[id] = true
+		}
+	}
+	return off
 }
 
 func unpackHome(raw []byte) ([]byte, error) {
