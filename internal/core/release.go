@@ -736,6 +736,9 @@ type Resolution struct {
 	CacheTier int `json:"-"`
 	// StagedHealth tracks the remaining health sample for this payload.
 	StagedHealth *StagedHealth `json:"-"`
+	// KeptCopy: this is the copy the title is kept with, taken before anything was
+	// searched. That it has no alternates does not mean that there are none.
+	KeptCopy bool `json:"-"`
 }
 
 // MatchesVersion compares concrete picks and resolver-validated logical slots.
@@ -1045,7 +1048,8 @@ type PlayingCopy struct {
 	LastPlayed time.Time
 }
 
-// ReleaseCacheState describes the indexed local segments for one release.
+// ReleaseCacheState describes the indexed local segments for one release. With files
+// in several parts (SegmentPart) Bytes is of the part that holds most.
 type ReleaseCacheState struct {
 	Bytes, Size int64
 	LastPlayed  time.Time

@@ -106,6 +106,9 @@ func TestKeptNZBPlays(t *testing.T) {
 			if err != nil || res == nil || status["served"] != int64(1) || vault.KeyOf(res.Release) != vault.Key(held.VaultKey) || len(told) != 0 {
 				t.Fatalf("%v, %v, told of %q", err, status, told)
 			}
+			if !res.KeptCopy {
+				t.Error("nothing says that it is the kept copy")
+			}
 			doc, err := nzb.Parse(res.NZB)
 			if err != nil {
 				t.Fatal(err)

@@ -72,7 +72,7 @@ func (s *Service) ownCopy(t *core.Title, rel core.Release) episodeProof {
 	switch {
 	case s.pinnedTo(t, rel):
 		return proofPin
-	case s.keptWith(t, rel):
+	case s.KeptWith(t, rel):
 		return proofKept
 	}
 	return proofNone

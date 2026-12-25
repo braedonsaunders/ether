@@ -179,9 +179,9 @@ func (s *Service) pinnedTo(t *core.Title, rel core.Release) bool {
 	return ok && (sameConsoleSource(pin.Release, rel) || isContent(rel, pin.Release.TorrentInfoHash()) || isContent(rel, pin.Release.ContentID))
 }
 
-// keptWith reports whether t is kept with rel now.
-func (s *Service) keptWith(t *core.Title, rel core.Release) bool {
-	return s.keptContent != nil && isContent(rel, s.keptContent(t.Key))
+// KeptWith reports whether t is kept with rel now, a torrent or an NZB.
+func (s *Service) KeptWith(t *core.Title, rel core.Release) bool {
+	return s.keptContent != nil && t != nil && isContent(rel, s.keptContent(t.Key))
 }
 
 // isContent reports whether rel is the torrent with this info hash, or the NZB with
@@ -276,7 +276,7 @@ func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq co
 		// this names the file there (openVaultResolution).
 		res.Release.FileName = held.FilePath
 	}
-	res.SelectionDetail = keptSelectionDetail
+	res.SelectionDetail, res.KeptCopy = keptSelectionDetail, true
 	return res, 0
 }
 

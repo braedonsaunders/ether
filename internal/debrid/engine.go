@@ -409,11 +409,11 @@ func (e *Engine) tuning() (maxRunBlocks int64, conns int, fixedAhead int64) {
 
 // isStored reports a film that lies on the disk as a whole. It needs nothing from
 // its provider, so a pause there does not keep it from playing. The cache knows how
-// much it holds of a film; asking for every block would be too much for a Play. A
-// release can have two files of one size, as a kept one has a tag of its own
-// (fileTag): the first block tells which is there.
+// much it holds of the film, as a kept file is counted by itself (Payload.cachePart);
+// asking for every block would be too much for a Play. The first block tells whether
+// it is this file.
 func (e *Engine) isStored(releaseID string, p Payload) bool {
-	disk, ok := e.cache.(interface{ ReleaseBytes(string) int64 })
+	disk, ok := e.cache.(core.SegmentPartSize)
 	size := p.streamSize()
 	if !ok || size <= 0 {
 		return false
@@ -422,15 +422,15 @@ func (e *Engine) isStored(releaseID string, p Payload) bool {
 		releaseID = healthKey(p)
 	}
 	blocks := (size + e.block - 1) / e.block
-	tag := p.fileTag()
-	if disk.ReleaseBytes(releaseID) != size+blocks*int64(len(tag)) { // diskPut
+	tag, head := p.fileTag(), core.PartSegment(p.cachePart(), 0)
+	if disk.PartBytes(releaseID, head) != size+blocks*int64(len(tag)) { // diskPut
 		return false
 	}
 	var first []byte
 	if peek, can := e.cache.(segmentPeeker); can {
-		first, _, ok = peek.Peek(releaseID, 0, len(tag))
+		first, _, ok = peek.Peek(releaseID, head, len(tag))
 	} else {
-		first, ok = e.cache.Get(releaseID, 0)
+		first, ok = e.cache.Get(releaseID, head)
 	}
 	return ok && bytes.HasPrefix(first, tag[:])
 }
@@ -1110,6 +1110,7 @@ type remoteFile struct {
 	id       string
 	key      string // its place in Engine.files (engineKey)
 	tag      [8]byte
+	part     int // of the release's cache (Payload.cachePart)
 	size     int64
 	nblocks  int64
 	ctx      context.Context
@@ -1197,7 +1198,7 @@ type remoteFile struct {
 func (e *Engine) newFile(id string, p Payload) *remoteFile {
 	_, conns, _ := e.tuning()
 	size := p.streamSize()
-	f := &remoteFile{e: e, id: id, key: p.engineKey(id), tag: p.fileTag(), size: size, pl: p,
+	f := &remoteFile{e: e, id: id, key: p.engineKey(id), tag: p.fileTag(), part: p.cachePart(), size: size, pl: p,
 		flights: map[int64]*blockFlight{}, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile, Cost: blockMemoryCost}), stored: map[int64]bool{}, failedGen: -1, expiredGen: -1,
 		conns: make(chan struct{}, conns), raSlots: make(chan struct{}, max(1, conns-1)),
 		sustainSlot: make(chan struct{}, 1), yieldSig: make(chan struct{}), rerouteSem: make(chan struct{}, 1)}
@@ -1964,13 +1965,17 @@ func (f *remoteFile) storedInMemoryLocked(idx int64) bool {
 	return f.edges[idx] != nil || f.mem.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil
 }
 
+// segment is the number of block idx in the segment cache. Whatever asks the cache
+// for a block of this file, or stores one, goes by it.
+func (f *remoteFile) segment(idx int64) int { return core.PartSegment(f.part, idx) }
+
 // onDisk reports a block the segment cache still holds. The cache evicts on
 // its own, so a block stored earlier may be gone: ask it when it can say. That
 // can read the disk, so callers must not hold bmu: every read of the file
 // needs it.
 func (f *remoteFile) onDisk(idx int64) bool {
 	if h, ok := f.e.cache.(core.SegmentPresence); ok {
-		return h.Has(f.id, int(idx))
+		return h.Has(f.id, f.segment(idx))
 	}
 	f.bmu.Lock()
 	defer f.bmu.Unlock()
@@ -1994,7 +1999,7 @@ func (f *remoteFile) diskGet(ctx context.Context, idx int64) ([]byte, bool) {
 	if f.e.cache == nil {
 		return nil, false
 	}
-	raw, ok := core.GetCachedSegment(ctx, f.e.cache, f.id, int(idx))
+	raw, ok := core.GetCachedSegment(ctx, f.e.cache, f.id, f.segment(idx))
 	if ctx.Err() != nil {
 		return nil, false
 	}
@@ -2026,7 +2031,7 @@ func (f *remoteFile) diskHas(ctx context.Context, idx int64) bool {
 		_, ok = f.diskGet(ctx, idx)
 		return ok
 	}
-	prefix, size, ok := p.Peek(f.id, int(idx), 8)
+	prefix, size, ok := p.Peek(f.id, f.segment(idx), 8)
 	if !ok || size != 8+f.blockLen(idx) || !bytes.Equal(prefix, f.tag[:]) {
 		f.bmu.Lock()
 		delete(f.stored, idx)
@@ -2044,12 +2049,12 @@ func (f *remoteFile) diskPut(idx int64, data []byte) {
 	if pw, ok := f.e.cache.(core.SegmentPartsWriter); ok {
 		// The cache writes the tag and the block as they are: no joined
 		// copy of each block just to prepend eight bytes.
-		err = pw.PutParts(f.id, int(idx), f.tag[:], data)
+		err = pw.PutParts(f.id, f.segment(idx), f.tag[:], data)
 	} else {
 		buf := make([]byte, 8+len(data))
 		copy(buf, f.tag[:])
 		copy(buf[8:], data)
-		err = f.e.cache.Put(f.id, int(idx), buf)
+		err = f.e.cache.Put(f.id, f.segment(idx), buf)
 	}
 	if err == nil {
 		f.bmu.Lock()
@@ -4847,7 +4852,7 @@ func (s *httpSource) BufferedAhead() int64 {
 		f.bmu.Lock()
 		have := f.inMemoryLocked(idx) || index == nil && f.stored[idx]
 		f.bmu.Unlock()
-		return have || index != nil && index.Listed(f.id, int(idx))
+		return have || index != nil && index.Listed(f.id, f.segment(idx))
 	}
 	idx := last + 1
 	for idx < f.nblocks && known(idx) {

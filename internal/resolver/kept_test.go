@@ -750,6 +750,9 @@ func TestKeptPlay(t *testing.T) {
 				if res == nil {
 					t.Fatalf("no kept play: %s", got)
 				}
+				if !res.KeptCopy {
+					t.Error("nothing says that it is the kept copy")
+				}
 				p, err := debrid.DecodePayload(res.NZB)
 				if err != nil || !p.Held || p.TorrentID != "kept" || !strings.EqualFold(p.InfoHash, hashTop) || p.Path != "/"+setup.path {
 					t.Fatalf("payload %+v %v", p, err)

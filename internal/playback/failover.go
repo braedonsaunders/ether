@@ -1130,7 +1130,8 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		finishOpen := m.velaSelectionStage(ctx, s, "open_and_probe")
 		var alone context.Context
 		cancelOpen := func() {}
-		if auto && !pinned && !fromResume && s.offlineOriginal == nil && boundedStartup(ctx, s.caps) && res.UnverifiedPlaybackFallback && !res.HealthVerified {
+		kept := m.keptCopy(s.title, res)
+		if auto && !kept && !pinned && !fromResume && s.offlineOriginal == nil && boundedStartup(ctx, s.caps) && res.UnverifiedPlaybackFallback && !res.HealthVerified {
 			uncheckedLead = true
 			if m.attemptAllowed(attempt + 1) {
 				alone, cancelOpen = m.unverifiedLeadContext(openCtx, s, res, tried, audioRejected, videoCopyAlternates, verifiedAlternates, capFallbackAttempted, wanted, fallbackLanguage, original)
@@ -1138,7 +1139,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		}
 		var beside func(context.Context) initialRaceOutcome
 		next := withoutTried(res.Alternates, append(slices.Clone(tried), res.Release.ID))
-		if len(next) > 0 && !strictPin && mayRace(next) && m.attemptAllowed(attempt+1) {
+		if len(next) > 0 && !strictPin && !kept && mayRace(next) && m.attemptAllowed(attempt+1) {
 			next = orderInitialAlternates(s, next, videoCopyAlternates, verifiedAlternates, auto)
 			if s.caps.Protocol == "plex" {
 				next = m.plexAudioAlternates(ctx, audioSearch, next)
@@ -1155,7 +1156,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		var g *generation
 		var err error
 		leadInterrupted := false
-		if beside != nil || len(next) == 0 || s.exact || strictPin {
+		if beside != nil || len(next) == 0 || s.exact || strictPin || kept {
 			g, besideLead, leadInterrupted, err = m.openLead(openCtx, s, res, fallback, cached, alone, beside)
 		} else {
 			leadCtx := openCtx
@@ -1328,7 +1329,9 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 				// that remembers it; no wall-clock share of the attempt is
 				// required, so scheduling cannot make the next press repeat
 				// the same stall.
-				if auto && !pinned && !startupArriving(ctx) {
+				// A kept copy is tried before anybody has searched. One that came
+				// too slowly had its time: the next press searches.
+				if auto && !pinned && (kept || !startupArriving(ctx)) {
 					m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
 				}
 				if fallbackGen != nil {

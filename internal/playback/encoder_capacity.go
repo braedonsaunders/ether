@@ -45,7 +45,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	}
 	// A kept copy plays as it was kept: no race to another release, which
 	// could acquire it, while the kept one plays.
-	if heldSource(primary.res) {
+	if m.keptCopy(s.title, primary.res) {
 		return nil
 	}
 	selection, explicit := core.PlaybackSourceDecision(ctx)
