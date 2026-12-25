@@ -2247,7 +2247,13 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 	prefix, scope := e.ownerScopeKey(user, pl)
 	key := fmt.Sprintf("personalize:owner-rows:%p:%s%s%s:%q:%q:%s:%t:%t:%q", e, prefix, scope, scopeKey, placed, pl.seasonalOnly, hc.Now.Format("2006-01-02"), leadRead, wait, preview)
 	page, _ := reqmemo.Do(ctx, key, func() (ownerPage, error) {
-		return e.readOwnerRows(core.WithoutLibraryVisibilityScope(ctx), user, hc, pl, placed, requests, scopeKey, leadRead, wait), nil
+		ctx := core.WithoutLibraryVisibilityScope(ctx)
+		for range ownerReadTries {
+			if page, ok := e.readOwnerRows(ctx, user, hc, pl, slices.Clone(placed), requests, scopeKey, leadRead, wait); ok {
+				return page, nil
+			}
+		}
+		return ownerPage{unread: true}, nil
 	})
 	if page.unread {
 		reportRecommendationPending(ctx)
@@ -2268,7 +2274,14 @@ type ownerPage struct {
 	unread  bool // some could not be read, or not in time
 }
 
-func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.HubContext, pl *pagePlan, placed []string, requests map[string]core.CollectionRowScopes, scopeKey string, leadRead, wait bool) (page ownerPage) {
+// ownerReadTries is how often a page reads its placed rows when they are dropped under it.
+// Each collection that changes drops those of all pages, and after a start one after the
+// other is refreshed.
+const ownerReadTries = 3
+
+// readOwnerRows returns false when the rows were dropped while it read them. What a
+// collection may show to whom can have changed, so it is asked from the beginning.
+func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.HubContext, pl *pagePlan, placed []string, requests map[string]core.CollectionRowScopes, scopeKey string, leadRead, wait bool) (page ownerPage, ok bool) {
 	prefix, scope := e.ownerScopeKey(user, pl)
 	_, viewerScope := e.ownerViewerScope(user, pl)
 	scope += scopeKey
@@ -2290,7 +2303,7 @@ func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.Hub
 		})
 		scope += fmt.Sprintf("|%x", hash.Sum(nil))
 		if len(placed) == 0 {
-			return page
+			return page, true
 		}
 		// Do not reuse a page's earlier rows across collection access or
 		// rule changes. Each source's own entry is named by its revision.
@@ -2315,7 +2328,7 @@ func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.Hub
 			placed = placed[:len(placed)-1]
 			if len(placed) == 0 {
 				e.mu.Unlock()
-				return page
+				return page, true
 			}
 		}
 	}
@@ -2333,7 +2346,7 @@ func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.Hub
 	e.mu.Lock()
 	if e.owner[key] != ent {
 		e.mu.Unlock()
-		return page
+		return page, false
 	}
 	if err == nil && stamp.Revision > ent.published {
 		e.installPublishedOwner(ent, output, stamp, sources, placed)
@@ -2366,6 +2379,10 @@ func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.Hub
 		}
 	}
 	e.mu.Lock()
+	if e.owner[key] != ent {
+		e.mu.Unlock()
+		return page, false
+	}
 	rows, _ := e.standInOwnerRowsLocked(prefix, day, prevDay, viewerScope, placed, sources)
 	page.version = int64(e.ownerVer + e.ownerProgress)
 	e.mu.Unlock()
@@ -2375,7 +2392,7 @@ func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.Hub
 		rows, page.version = filled, -1
 	}
 	page.rows = rows
-	return page
+	return page, true
 }
 
 func (e *Engine) materializedOwnerRows(ctx context.Context, user *core.User, section core.MediaType, placed []string, scopes map[string]core.CollectionRowScopes, model *userModel) ([]*candRow, bool) {
