@@ -131,6 +131,8 @@
   "indexerSites.definitionsUrl",
   "indexerSites.flareSolverrUrl",
   "indexers",
+  "keep",
+  "keep.enabled",
   "liveTV",
   "liveTV.breakScanAllowLarge",
   "liveTV.breakScanDailyBytes",

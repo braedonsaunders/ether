@@ -137,6 +137,8 @@ func libErrStatus(err error) int {
 	switch {
 	case errors.Is(err, core.ErrNotFound):
 		return http.StatusNotFound
+	case errors.Is(err, errKeptList{}):
+		return http.StatusConflict
 	case errors.Is(err, libraries.ErrInvalid):
 		return http.StatusBadRequest
 	case errors.Is(err, libraries.ErrBuiltinLibrary):

@@ -4,7 +4,7 @@
  * watchlists, Look Ahead collections, taste and popularity. Anchored to the
  * real today so the calendar always looks live. Development and tests only.
  */
-import type { CalendarEntry, CalendarViewer } from "../pages/calendar/model";
+import type { CalendarEntry, CalendarViewer, KeptState } from "../pages/calendar/model";
 import { avatarFor, hash, posterFor } from "./data";
 
 const DAY = 86_400_000;
@@ -377,6 +377,27 @@ function onWeekday(base: number, offset: number, weekday: number): number {
   return d + ((weekday - dow + 7) % 7) * DAY;
 }
 
+/** Two shows and four movies are kept; of the aired episodes some are not here. */
+const KEPT_SHOWS = [103, 112];
+const KEPT_MOVIES: Record<number, { kept: KeptState; release: CalendarEntry["release"] }> = {
+  205: { kept: "coming", release: "digital" },
+  207: { kept: "missing", release: "cinema" },
+  209: { kept: "unreleased", release: "digital" },
+  211: { kept: "here", release: "digital" },
+};
+
+function keptEpisode(
+  show: number,
+  date: string,
+  today: string,
+  episode: number,
+): KeptState | undefined {
+  if (!KEPT_SHOWS.includes(show)) return undefined;
+  if (date > today) return "unreleased";
+  if (date === today) return "coming";
+  return episode % 3 === 2 ? "missing" : "here";
+}
+
 function buildEntries(): CalendarEntry[] {
   const today = localToday();
   const todayKey = dayKey(today);
@@ -440,8 +461,9 @@ function buildEntries(): CalendarEntry[] {
         genres: s.genres,
         state: date > todayKey ? "upcoming" : date === todayKey ? "today" : "available",
         badges,
-        reasons: [s.reason],
-        viewers: s.viewers,
+        reasons: KEPT_SHOWS.includes(s.id) ? [s.reason, "kept"] : [s.reason],
+        kept: keptEpisode(s.id, date, todayKey, e),
+        viewers: KEPT_SHOWS.includes(s.id) ? [1, 2, 4] : s.viewers,
         watched,
       });
     }
@@ -473,7 +495,8 @@ function buildEntries(): CalendarEntry[] {
             : m.inCinemas
               ? "unavailable"
               : "available",
-      reasons: [m.reason],
+      reasons: KEPT_MOVIES[m.id] ? [m.reason, "kept"] : [m.reason],
+      ...KEPT_MOVIES[m.id],
       collections: m.collection ? [m.collection] : undefined,
       viewers:
         m.viewers ??
@@ -531,6 +554,7 @@ export function createCalendarMock() {
       const viewer = Number(q.get("viewer") ?? 0);
       const types = q.get("types") ?? "";
       const movies = q.get("movies") ?? "foryou";
+      const only = q.get("kept") === "only";
       const all = buildEntries();
       const entries = all
         .filter((e) => e.date >= from && e.date <= to)
@@ -538,10 +562,12 @@ export function createCalendarMock() {
         .filter((e) =>
           types === "movie" ? e.kind === "movie" : types === "show" ? e.kind !== "movie" : true,
         )
+        .filter((e) => !only || e.kept)
         .filter((e) => {
           if (e.kind !== "movie") return true;
           const r = e.reasons[0];
           if (movies === "hidden") return false;
+          if (only) return true;
           if (movies === "watchlist") return r === "watchlist";
           if (movies === "popular") return r === "popular" || r === "taste";
           return r !== "popular";
@@ -561,6 +587,7 @@ export function createCalendarMock() {
           viewers: VIEWERS,
           entries,
           shows,
+          kept: true,
           generatedAt: new Date().toISOString(),
         },
       };

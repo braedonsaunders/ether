@@ -1194,7 +1194,7 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 			return rejectExecutable()
 		case healthy && verr == nil:
 			res.Healthy = true
-			s.markVerifiedKeys(ctx, s.allVerificationKeys(rel, extraKeys...))
+			s.markVerifiedByOwner(ctx, rel, s.allVerificationKeys(rel, extraKeys...))
 		case verr == nil:
 			res.Reason, definitive = "health: missing articles", true
 		default:
@@ -1223,7 +1223,7 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		case healthy && herr == nil:
 			res.Healthy = true
 			keys := s.allVerificationKeys(rel, extraKeys...)
-			s.markVerifiedKeys(ctx, keys)
+			s.markVerifiedByOwner(ctx, rel, keys)
 			if pin, ok := s.PinFor(titleKey); ok && pin.Fallback && pin.Release.ID == releaseID {
 				// Let the next Auto try the checked preference, even after a restart.
 				s.forgetFailedGrabs(ctx, keys)
@@ -1280,6 +1280,14 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		s.notePin(ctx, titleKey, releaseID, status, reason)
 	}
 	return res, nil
+}
+
+// markVerifiedByOwner notes that the owner's own check of rel passed, for its files too.
+func (s *Service) markVerifiedByOwner(ctx context.Context, rel core.Release, keys []string) {
+	s.markVerifiedKeys(ctx, keys)
+	s.mu.Lock()
+	s.forgetFileMarksLocked(rel.ID)
+	s.mu.Unlock()
 }
 
 // storedCopyRecord is the document read for a stored copy, in the form the

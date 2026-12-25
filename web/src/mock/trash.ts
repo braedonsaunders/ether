@@ -1,6 +1,6 @@
 /**
  * In-memory fake of the TRaSH Guides and Profilarr (Dictionarry) profile
- * imports (/ether/api/releases/trash, /dictionarry and /quality-import).
+ * imports (/ether/api/releases/trash, /dictionarry, /arr and /quality-import).
  * Used by mock mode and the tests; never shipped.
  */
 import type { ImportFormat, QualityImportPlan, StarrApp, TrashProfile } from "../lib/releases";
@@ -450,6 +450,48 @@ const CUSTOM_DB_PROFILES: Record<StarrApp, FakeProfile[]> = {
   ],
 };
 
+/** What a connected Radarr or Sonarr has. */
+const ARR_PROFILES: Record<StarrApp, FakeProfile[]> = {
+  radarr: [
+    {
+      id: "1",
+      name: "HD-1080p",
+      formats: 2,
+      items: [{ name: "Bluray-1080p", allowed: true }, WEB("1080p")],
+      minFormatScore: 0,
+      language: "Original",
+      formatItems: formatItems("radarr", ["LQ", "FreeLeech"]),
+    },
+    {
+      id: "2",
+      name: "Ultra-HD",
+      formats: 1,
+      items: [{ name: "Remux-2160p", allowed: true }, WEB("2160p")],
+      minFormatScore: 0,
+      language: "Original",
+      formatItems: formatItems("radarr", ["LQ"]),
+    },
+    {
+      id: "3",
+      name: "SD",
+      formats: 0,
+      items: [{ name: "SDTV", allowed: true }],
+      minFormatScore: 0,
+      formatItems: {},
+    },
+  ],
+  sonarr: [
+    {
+      id: "1",
+      name: "HD-1080p",
+      formats: 1,
+      items: [{ name: "Bluray-1080p Remux", allowed: true }, WEB("1080p")],
+      minFormatScore: 0,
+      formatItems: formatItems("sonarr", ["LQ"]),
+    },
+  ],
+};
+
 const SOURCE_ORDER = ["remux", "bluray", "webdl", "webrip", "hdtv", "dvd"];
 
 /** "WEBDL-1080p" → ["webdl", 1080]; null for qualities Ether has no equivalent for. */
@@ -552,9 +594,6 @@ function plan(
     warnings.push(
       `Left out ${skipped.join(", ")}: Ether has no equivalent for ${skipped.length === 1 ? "this quality" : "these qualities"}.`,
     );
-  warnings.push(
-    "Upgrade and cutoff settings are left out: Ether picks the best release each time a title plays, so there is nothing to upgrade.",
-  );
   const lost = formats.filter((f) => f.status === "unsupported" || f.status === "missing").length;
   if (lost)
     warnings.push(
@@ -628,15 +667,58 @@ export function createTrashMock() {
     return out;
   }
 
+  function arr(
+    method: string,
+    seg: string[],
+    b: Record<string, unknown>,
+    config: EtherConfig,
+    connections: { id: string; kind: string; name: string; disabled?: boolean }[],
+  ): Reply {
+    const usable = connections.filter((c) => !c.disabled);
+    if (method === "GET" && seg.length === 2) {
+      return ok({ items: usable.map((c) => ({ id: c.id, app: c.kind, name: c.name })) });
+    }
+    const a = app(usable.find((c) => c.id === seg[2])?.kind);
+    if (!a) return fail(404, "not_found", "no such Radarr or Sonarr connection");
+    if (method === "GET" && seg[3] === "profiles") {
+      return ok({ items: ARR_PROFILES[a].map(({ id, name, formats }) => ({ id, name, formats })) });
+    }
+    const planned = (id: string) => {
+      const p = ARR_PROFILES[a].find((x) => x.id === id);
+      return p
+        ? plan(a, p, undefined, config, { id, source: "" })
+        : fail(400, "invalid", "The connection has no such profile.");
+    };
+    const problem = (r: Reply) => (r.body as { error: { message: string } }).error.message;
+    if (seg[3] === "preview") {
+      return ok({
+        items: (b.profiles as string[]).map((id) => {
+          const p = planned(id);
+          return isReply(p) ? { id, error: problem(p) } : { id, plan: p };
+        }),
+      });
+    }
+    const names: string[] = [];
+    for (const { id, name } of b.profiles as { id: string; name: string }[]) {
+      const p = planned(id);
+      if (isReply(p)) return p;
+      config.quality.profiles = [...(config.quality.profiles ?? []), { ...p.profile, name }];
+      names.push(name);
+    }
+    return ok({ names, formatsAdded: 0 });
+  }
+
   function handle(
     method: string,
     seg: string[],
     body: unknown,
     config: EtherConfig,
     q?: URLSearchParams,
+    connections: { id: string; kind: string; name: string; disabled?: boolean }[] = [],
   ): Reply | null {
     if (seg[0] !== "releases") return null;
     const b = (body ?? {}) as Record<string, unknown>;
+    if (seg[1] === "arr") return arr(method, seg, b, config, connections);
     if (method === "GET" && seg[1] === "presets" && seg.length === 2) {
       return ok({ items: structuredClone(PRESETS) });
     }

@@ -13,9 +13,11 @@
 package calendar
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -34,6 +36,7 @@ type Catalog interface {
 	ScheduledShows(ctx context.Context, shows []core.RatingKey, from, until time.Time, limit int) ([]catalog.ScheduleEntry, error)
 	ScheduledPremieres(ctx context.Context, shows []core.RatingKey, from, until time.Time) ([]catalog.ScheduleEntry, error)
 	ScheduledMovies(ctx context.Context, keys []core.RatingKey, from, until time.Time) ([]catalog.ScheduleEntry, error)
+	MovieSchedules(ctx context.Context, keys []core.RatingKey) ([]catalog.ScheduleEntry, error)
 	PopularScheduledMovies(ctx context.Context, from, until time.Time, limit int) ([]catalog.ScheduleEntry, error)
 	CachedGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	RefreshSchedule(ctx context.Context, show core.RatingKey) (next time.Time, err error)
@@ -71,6 +74,8 @@ type Options struct {
 	Watchlisted func(context.Context) (map[int64][]core.RatingKey, error)
 	// LookAheads lists the server-wide Look Ahead collections.
 	LookAheads func(context.Context, time.Time, time.Time, int) ([]LookAhead, error)
+	// Kept is what whoever asks may see of the kept titles; nil for nothing.
+	Kept func(context.Context) Kept
 	// Allowed applies the owner's content policy for a viewer (rating caps,
 	// library restrictions, a show's inherited policy).
 	Allowed func(context.Context, *core.User, *core.Title) bool
@@ -118,6 +123,7 @@ type Service struct {
 
 	mu              sync.Mutex
 	cache           map[string]cached
+	maxEntries      int // of an answer; 0 for the constant
 	cacheGeneration uint64
 	mirror          catalog.CalendarRefreshStatus
 
@@ -173,6 +179,8 @@ type Query struct {
 	// collections and the household's taste), "popular", "watchlist" or
 	// "hidden".
 	Movies string
+	// KeptOnly leaves only what is kept.
+	KeptOnly bool
 	// Location decides which day is "today".
 	Location *time.Location
 }
@@ -186,7 +194,9 @@ type Response struct {
 	Entries []Entry  `json:"entries"`
 	// Shows is how many followed shows the calendar draws from.
 	Shows int `json:"shows"`
-	// Truncated is set when the range held more than maxEntries.
+	// Kept is set when something is kept and who asks may see that.
+	Kept bool `json:"kept,omitempty"`
+	// Truncated is set when the range held more than maxEntries, or may have.
 	Truncated   bool      `json:"truncated,omitempty"`
 	GeneratedAt time.Time `json:"generatedAt"`
 	// Warming is set until the first background pass has mirrored followed
@@ -225,6 +235,7 @@ const (
 	ReasonLookAhead = "lookahead"
 	ReasonTaste     = "taste"
 	ReasonPopular   = "popular"
+	ReasonKept      = "kept"
 )
 
 // Entry is one dated release.
@@ -252,6 +263,11 @@ type Entry struct {
 	State         string   `json:"state"`
 	Badges        []string `json:"badges,omitempty"`
 	Reasons       []string `json:"reasons"`
+	// Kept is how a kept title stands: here, coming, missing or unreleased. It is read
+	// for each answer.
+	Kept string `json:"kept,omitempty"`
+	// Release says which of its dates a kept movie stands at (ReleaseDigital).
+	Release string `json:"release,omitempty"`
 	// Collections names the Look Ahead collections listing a movie.
 	Collections []string `json:"collections,omitempty"`
 	// Viewers are who it is on the calendar for; Watched who has seen it.
@@ -261,8 +277,10 @@ type Entry struct {
 	// AirAt is set for episodes with a precise air time.
 	AirAt *time.Time `json:"airAt,omitempty"`
 
-	released time.Time
-	pop      float64
+	released  time.Time
+	pop       float64
+	followers []int64 // of Viewers, whom it is for also if it is not kept
+	episode   *core.Title
 }
 
 // Badges.
@@ -279,12 +297,16 @@ func (s *Service) Calendar(ctx context.Context, q Query) (*Response, error) {
 	s.WakeUpcoming()
 	now := s.o.Now()
 	q = normalize(q, now)
-	key := q.cacheKey()
+	var kept Kept
+	if s.o.Kept != nil {
+		kept = s.o.Kept(ctx)
+	}
+	key := q.cacheKey() + "|" + strconv.FormatBool(kept != nil)
 	today := now.In(q.Location).Format(time.DateOnly)
 	s.mu.Lock()
 	if c, ok := s.cache[key]; ok && now.Sub(c.at) >= 0 && now.Sub(c.at) < cacheTTL && c.resp.Today == today {
 		s.mu.Unlock()
-		return c.resp, nil
+		return s.withWords(ctx, c.resp, q, kept)
 	}
 	generation, mirror := s.cacheGeneration, s.mirror
 	s.mu.Unlock()
@@ -306,7 +328,7 @@ func (s *Service) Calendar(ctx context.Context, q Query) (*Response, error) {
 		}
 	}
 
-	resp, err := s.build(ctx, q, now)
+	resp, err := s.build(ctx, q, now, kept)
 	if err != nil {
 		return nil, err
 	}
@@ -315,10 +337,15 @@ func (s *Service) Calendar(ctx context.Context, q Query) (*Response, error) {
 		resp.Mirror = &mirror
 	}
 
+	s.remember(key, resp, now, generation)
+	return s.withWords(ctx, resp, q, kept)
+}
+
+func (s *Service) remember(key string, resp *Response, now time.Time, generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if generation != s.cacheGeneration {
-		return resp, nil
+		return
 	}
 	if len(s.cache) >= cacheSize {
 		for k, c := range s.cache {
@@ -328,7 +355,6 @@ func (s *Service) Calendar(ctx context.Context, q Query) (*Response, error) {
 		}
 	}
 	s.cache[key] = cached{at: now, resp: resp}
-	return resp, nil
 }
 
 // Invalidate drops cached calendars.
@@ -372,7 +398,7 @@ func normalize(q Query, now time.Time) Query {
 }
 
 func (q Query) cacheKey() string {
-	return strings.Join([]string{q.From.Format(time.DateOnly), q.To.Format(time.DateOnly), q.Location.String(), q.Types, q.Movies, strconv.FormatInt(q.Viewer, 10)}, "|")
+	return strings.Join([]string{q.From.Format(time.DateOnly), q.To.Format(time.DateOnly), q.Location.String(), q.Types, q.Movies, strconv.FormatInt(q.Viewer, 10), strconv.FormatBool(q.KeptOnly)}, "|")
 }
 
 // dateOf is the calendar date of t in t's location, as midnight UTC: TMDB
@@ -386,6 +412,7 @@ type interest struct {
 	reasons   map[string]bool
 	viewers   map[int64]bool
 	household bool
+	kept      bool // for whoever is in scope, as long as it is
 	// collections is the Look Ahead collections listing a movie.
 	collections []string
 }
@@ -403,7 +430,7 @@ func (in *interest) add(viewer int64, reason string) {
 	}
 }
 
-func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response, error) {
+func (s *Service) build(ctx context.Context, q Query, now time.Time, kept Kept) (*Response, error) {
 	users, err := s.o.Viewers(ctx)
 	if err != nil {
 		return nil, err
@@ -478,19 +505,53 @@ func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response,
 	resp.Shows = len(shows)
 
 	from, until := q.From, q.To.AddDate(0, 0, 1)
+	most := cmp.Or(s.maxEntries, maxEntries)
 	var entries []Entry
+	var keeps KeptTitles
+	if kept != nil {
+		if keeps, err = kept.Titles(ctx, from, until); err != nil {
+			return nil, err
+		}
+		resp.Kept = keeps.Any
+	}
 
-	if q.Types != "movie" && len(showOrder) > 0 {
-		eps, err := s.o.Catalog.ScheduledShows(ctx, showOrder, from, until, maxEntries+1)
+	// What is only kept says nothing of anybody's taste: it stays out of shows.
+	dated := shows
+	var keptOrder []core.RatingKey
+	if len(keeps.Shows) > 0 {
+		dated = maps.Clone(shows)
+		for _, k := range keeps.Shows {
+			in := interest{}
+			if own := shows[k]; own != nil {
+				in = *own
+			} else {
+				keptOrder = append(keptOrder, k)
+			}
+			in.kept = true
+			dated[k] = &in
+		}
+	}
+	if q.KeptOnly {
+		showOrder, keptOrder = nil, keeps.Shows
+	}
+	// Asked apart, so that what is kept takes no room from what is followed.
+	for _, order := range [][]core.RatingKey{showOrder, keptOrder} {
+		if q.Types == "movie" || len(order) == 0 {
+			continue
+		}
+		eps, err := s.o.Catalog.ScheduledShows(ctx, order, from, until, most+1)
 		if err != nil {
 			return nil, err
 		}
-		prem, err := s.o.Catalog.ScheduledPremieres(ctx, showOrder, from, until)
+		if len(eps) > most {
+			eps, resp.Truncated = eps[:most], true
+		}
+		prem, err := s.o.Catalog.ScheduledPremieres(ctx, order, from, until)
 		if err != nil {
 			return nil, err
 		}
 		for _, e := range append(eps, prem...) {
-			in := shows[e.Title.ShowKey]
+			in := dated[e.Title.ShowKey]
 			if in == nil {
 				continue
 			}
@@ -501,6 +562,22 @@ func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response,
 	}
 
 	if q.Types != "show" && q.Movies != "hidden" {
+		// Kept movies stand at one date (KeptDate): their other interests go there too.
+		moved := map[core.RatingKey]*interest{}
+		stands := func(k core.RatingKey, in *interest) bool {
+			if _, ok := keeps.Films[k]; !ok {
+				return false
+			}
+			if in != nil {
+				moved[k] = in
+			}
+			return true
+		}
+		if q.Movies == "foryou" || q.KeptOnly {
+			for k := range keeps.Films {
+				moved[k] = &interest{}
+			}
+		}
 		if q.Movies != "popular" {
 			keys := make([]core.RatingKey, 0, len(movies))
 			for k := range movies {
@@ -534,7 +611,13 @@ func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response,
 			if err != nil {
 				return nil, err
 			}
+			for k, in := range movies {
+				stands(k, in)
+			}
 			for _, e := range got {
+				if stands(e.Title.Key, nil) {
+					continue
+				}
 				if en, ok := s.entry(ctx, e, movies[e.Title.Key], scope, q, now); ok {
 					entries = append(entries, en)
 				}
@@ -546,11 +629,22 @@ func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response,
 				return nil, err
 			}
 			for _, p := range picks {
+				if stands(p.e.Title.Key, p.in) {
+					continue
+				}
 				if en, ok := s.entry(ctx, p.e, p.in, scope, q, now); ok {
 					entries = append(entries, en)
 				}
 			}
 		}
+		at, err := s.keptMovies(ctx, moved, keeps.Films, scope, q, now, from, until)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, at...)
+	}
+	if q.KeptOnly {
+		entries = slices.DeleteFunc(entries, func(e Entry) bool { return !slices.Contains(e.Reasons, ReasonKept) })
 	}
 
 	sort.SliceStable(entries, func(i, j int) bool {
@@ -572,10 +666,11 @@ func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response,
 		}
 		return a.Episode < b.Episode
 	})
-	if len(entries) > maxEntries {
-		entries = entries[:maxEntries]
-		resp.Truncated = true
+	entries, cut, err := fit(ctx, entries, most, q, kept)
+	if err != nil {
+		return nil, err
 	}
+	resp.Truncated = resp.Truncated || cut
 	if err := s.markWatched(ctx, entries); err != nil {
 		return nil, err
 	}
@@ -738,19 +833,22 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 		return Entry{}, false
 	}
 	t := e.Title
-	var viewers []int64
+	var viewers, followers []int64
 	for id, u := range scope {
-		if !in.household && !in.viewers[id] {
+		follows := in.household || in.viewers[id]
+		if !follows && !in.kept || !s.o.Allowed(ctx, u, &t) {
 			continue
 		}
-		if s.o.Allowed(ctx, u, &t) {
-			viewers = append(viewers, id)
+		viewers = append(viewers, id)
+		if follows {
+			followers = append(followers, id)
 		}
 	}
 	if len(viewers) == 0 {
 		return Entry{}, false
 	}
-	sort.Slice(viewers, func(i, j int) bool { return viewers[i] < viewers[j] })
+	slices.Sort(viewers)
+	slices.Sort(followers)
 	air := t.Released.UTC()
 	date := air.Format(time.DateOnly)
 	today := dateOf(now.In(q.Location)).Format(time.DateOnly)
@@ -759,10 +857,11 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 		Overview: t.Summary, Runtime: int(t.Runtime / time.Minute), ContentRating: t.ContentRating,
 		Rating: float64(int(t.Rating*10+0.5)) / 10, Genres: t.Genres, Viewers: viewers,
 		Poster: s.o.Image(t.PosterPath, 342), Backdrop: s.o.Image(t.BackdropPath, 780),
-		released: t.Released, pop: t.Popularity,
+		released: t.Released, pop: t.Popularity, followers: followers,
 	}
 	switch t.Type {
 	case core.TypeEpisode:
+		en.episode = &core.Title{Type: t.Type, EpisodeOrder: t.EpisodeOrder, IDs: t.IDs, Season: t.Season, Episode: t.Episode, AbsoluteEpisode: t.AbsoluteEpisode}
 		en.Kind = KindEpisode
 		if episodeHasAirTime(e) {
 			en.AirAt = &air
@@ -805,23 +904,62 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 	default:
 		return Entry{}, false
 	}
-	switch {
-	case date > today:
-		en.State = StateUpcoming
-	case date == today:
-		en.State = StateToday
-	case e.Playable && en.Kind != KindPremiere:
-		en.State = StateAvailable
-	default:
-		en.State = StateUnavailable
-	}
+	en.State = stateAt(date, today, e.Playable && en.Kind != KindPremiere)
 	for _, r := range []string{ReasonWatching, ReasonWatchlist, ReasonLookAhead, ReasonTaste, ReasonPopular} {
 		if in.reasons[r] {
 			en.Reasons = append(en.Reasons, r)
 		}
 	}
+	if in.kept {
+		en.Reasons = append(en.Reasons, ReasonKept)
+	}
 	en.Collections = in.collections
 	return en, true
+}
+
+func stateAt(date, today string, playable bool) string {
+	switch {
+	case date > today:
+		return StateUpcoming
+	case date == today:
+		return StateToday
+	case playable:
+		return StateAvailable
+	}
+	return StateUnavailable
+}
+
+// keptMovies are the kept movies of films that somebody is to see, each at its one
+// date. That it is not out yet, or only in cinemas, hides none of them: what a viewer
+// may not see does.
+func (s *Service) keptMovies(ctx context.Context, films map[core.RatingKey]*interest, dates map[core.RatingKey]KeptDate, scope map[int64]*core.User, q Query, now, from, until time.Time) ([]Entry, error) {
+	var keys []core.RatingKey
+	for k := range films {
+		if at := dates[k].At; !at.Before(from) && at.Before(until) {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	got, err := s.o.Catalog.MovieSchedules(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	var out []Entry
+	today := dateOf(now.In(q.Location)).Format(time.DateOnly)
+	for _, e := range got {
+		in, at := *films[e.Title.Key], dates[e.Title.Key]
+		in.kept = true
+		en, ok := s.entry(core.WithDetailCollectionPolicy(ctx), e, &in, scope, q, now)
+		if !ok {
+			continue
+		}
+		en.released, en.Date, en.Release = at.At, at.At.UTC().Format(time.DateOnly), at.Release
+		en.State = stateAt(en.Date, today, e.Playable)
+		// Without being kept it is there only for those who may see it before that.
+		en.followers = slices.DeleteFunc(en.followers, func(id int64) bool { return !s.o.Allowed(ctx, scope[id], &e.Title) })
+		out = append(out, en)
+	}
+	return out, nil
 }
 
 // markWatched records which viewers in scope have watched each entry.

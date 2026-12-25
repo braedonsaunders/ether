@@ -7,29 +7,32 @@ import (
 
 // editionPatterns are checked in order; earlier entries win when a release
 // name carries more than one marker ("IMAX Extended" is the Extended cut).
+// cut is whether the film itself is another one, not only its disc or picture
+// (ReleaseCut).
 var editionPatterns = [...]struct {
 	needles []string
 	name    string
+	cut     bool
 }{
-	{[]string{"director's cut", "directors cut", "director cut"}, "Director's Cut"},
-	{[]string{"final cut"}, "Final Cut"},
-	{[]string{"ultimate cut", "ultimate edition"}, "Ultimate Edition"},
-	{[]string{"extended cut", "extended edition", "extended"}, "Extended"},
-	{[]string{"special edition"}, "Special Edition"},
-	{[]string{"anniversary edition"}, "Anniversary Edition"},
-	{[]string{"open matte"}, "Open Matte"},
-	{[]string{"imax enhanced", "imax"}, "IMAX"},
-	{[]string{"unrated cut", "unrated"}, "Unrated"},
-	{[]string{"uncut"}, "Uncut"},
-	{[]string{"remastered"}, "Remastered"},
-	{[]string{"restored", "restoration"}, "Restored"},
-	{[]string{"theatrical cut", "theatrical"}, "Theatrical"},
-	{[]string{"criterion"}, "Criterion"},
-	{[]string{"international cut"}, "International Cut"},
-	{[]string{"european cut"}, "European Cut"},
-	{[]string{"american cut"}, "American Cut"},
-	{[]string{"assembly cut"}, "Assembly Cut"},
-	{[]string{"workprint"}, "Workprint"},
+	{[]string{"director's cut", "directors cut", "director cut"}, "Director's Cut", true},
+	{[]string{"final cut"}, "Final Cut", true},
+	{[]string{"ultimate cut", "ultimate edition"}, "Ultimate Edition", true},
+	{[]string{"extended cut", "extended edition", "extended"}, "Extended", true},
+	{[]string{"special edition"}, "Special Edition", true},
+	{[]string{"anniversary edition"}, "Anniversary Edition", false},
+	{[]string{"open matte"}, "Open Matte", false},
+	{[]string{"imax enhanced", "imax"}, "IMAX", false},
+	{[]string{"unrated cut", "unrated"}, "Unrated", true},
+	{[]string{"uncut"}, "Uncut", true},
+	{[]string{"remastered"}, "Remastered", false},
+	{[]string{"restored", "restoration"}, "Restored", false},
+	{[]string{"theatrical cut", "theatrical"}, "Theatrical", false},
+	{[]string{"criterion"}, "Criterion", false},
+	{[]string{"international cut"}, "International Cut", true},
+	{[]string{"european cut"}, "European Cut", true},
+	{[]string{"american cut"}, "American Cut", true},
+	{[]string{"assembly cut"}, "Assembly Cut", true},
+	{[]string{"workprint"}, "Workprint", false}, // an early copy, as a cinema recording is
 }
 
 // MaxVersionEditions bounds the recognized cuts in a version menu.

@@ -95,6 +95,7 @@ type Config struct {
 	Personalize Personalize `json:"personalize"`
 	Extras      Extras      `json:"extras"`
 	Debrid      Debrid      `json:"debrid"`
+	Keep        Keep        `json:"keep"`
 	// Clients holds owner overrides of the capability registry.
 	Clients ClientCompatibility `json:"clients"`
 	// Database is node-local storage selection (SQLite or PostgreSQL).
@@ -109,6 +110,13 @@ type Config struct {
 // Older configurations default to allowing it.
 type MediUX struct {
 	Disabled bool `json:"disabled"`
+}
+
+// Keep is the switch for kept titles as a whole. Off, nothing new is kept,
+// searched, added or read for them, and Play does not use kept copies. What is
+// kept stays, and stays protected.
+type Keep struct {
+	Enabled bool `json:"enabled"`
 }
 
 // DiscMenus contains the global disc-menu preference and optional runtimes.
@@ -491,8 +499,13 @@ type Indexer struct {
 	// pauses are still respected).
 	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
 	DailyGrabs          int  `json:"dailyGrabs"` // optional personal NZB cap per UTC day; 0 = automatic service limits
-	Priority            int  `json:"priority"`
-	Enabled             bool `json:"enabled"`
+	// KeepDailyGrabs is how many NZBs per UTC day Keep may download here when
+	// UnlimitedDailyLimit is set and no download limit is known, neither
+	// DailyGrabs nor the service's; 0 = DefaultKeepDailyGrabs. Everywhere else
+	// Keep has half of the limit.
+	KeepDailyGrabs int  `json:"keepDailyGrabs,omitempty"`
+	Priority       int  `json:"priority"`
+	Enabled        bool `json:"enabled"`
 	// Categories override; empty uses Newznab defaults (2000 movies, 5000 TV).
 	MovieCategories []int            `json:"movieCategories"`
 	TVCategories    []int            `json:"tvCategories"`
@@ -591,6 +604,9 @@ func IndexerTimeoutProblem(sec int) string {
 	}
 	return ""
 }
+
+// DefaultKeepDailyGrabs is the default of Indexer.KeepDailyGrabs.
+const DefaultKeepDailyGrabs = 100
 
 // IndexerImport is one Prowlarr sync's values for an imported indexer.
 type IndexerImport struct {

@@ -40,6 +40,7 @@ import {
 } from "../sources/form";
 import { FilterRulesEditor, releaseRuleConflict, useRankingRegistry } from "./ReleasePreferences";
 import { CustomFormatsSection, LanguageSection, QualityOrderSection } from "./QualityRanking";
+import { QualityUpgradeSection } from "./QualityUpgrades";
 import {
   formatsJSON,
   mergeCustomFormats,
@@ -412,7 +413,7 @@ function ProfileList({
       const nextErrors = recordErrors(e, `quality.profiles[${index}].`);
       setError(withProfileNames(e, list));
       setErrors(nextErrors);
-      if (nextErrors.name) {
+      if (nextErrors.name || Object.keys(nextErrors).some((f) => f.startsWith("upgrade."))) {
         setDrawerTab("tiers");
       } else if (
         nextErrors.minHeight ||
@@ -672,6 +673,8 @@ function ProfileList({
               )}
 
               <QualityOrderSection draft={draft} patch={patch} />
+
+              <QualityUpgradeSection draft={draft} patch={patch} errors={errors} />
 
               <LanguageSection draft={draft} patch={patch} />
 

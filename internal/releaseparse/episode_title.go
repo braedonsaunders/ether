@@ -56,6 +56,24 @@ func isGenericEpisodeLabel(word string) bool {
 	return false
 }
 
+// GenericEpisodeTitle reports whether title is one that any show can have for an
+// episode: "Pilot", or a chapter's, part's or episode's number alone.
+func GenericEpisodeTitle(title string) bool {
+	labelled := false
+	for _, word := range strings.Fields(NormalizeTitle(title)) {
+		switch {
+		case word == "pilot", word == "chapter", word == "part", word == "pt", isGenericEpisodeLabel(word):
+			labelled = true
+		case partNumbers[word] > 0:
+		default:
+			if _, err := strconv.Atoi(word); err != nil {
+				return false
+			}
+		}
+	}
+	return labelled
+}
+
 // EpisodeTitleMatches rejects an explicitly different episode title between
 // SxxExx and the technical metadata. Unnamed scene releases remain eligible.
 // A title is only extracted when a recognized metadata boundary follows it.
@@ -528,7 +546,8 @@ func episodeSeriesYear(name string) seriesYear {
 	consider(reKoreanSeason.FindStringIndex(spaced))
 	consider(reKoreanEpisode.FindStringIndex(spaced))
 	consider(spanishEpisodeIndexWithRaw(name, spaced))
-	consider(reSeasonOnly.FindStringIndex(spaced))
+	_, season, _ := parseSeasonOnly(normName, spaced)
+	consider([]int{season})
 	consider(reSeasonWord.FindStringIndex(spaced))
 	consider(reOrdinalSeasonWord.FindStringIndex(spaced))
 	consider(reMiniseriesPart.FindStringIndex(spaced))

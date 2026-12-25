@@ -39,6 +39,8 @@ export interface Indexer {
   dailyLimit: number;
   unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
+  /** Keep's NZB downloads per day where unlimitedDailyLimit is set and no download limit is known; 0 or omitted = 100. */
+  keepDailyGrabs?: number;
   /** Per-request HTTP timeout in seconds; 0 or omitted uses the automatic default (30s, or 60s for Prowlarr). */
   timeoutSeconds?: number;
   prowlarrImport?: ProwlarrImportProvenance;
@@ -467,6 +469,7 @@ export interface ConfigResponse {
 
 export interface EtherConfig {
   mediux?: { disabled: boolean };
+  keep?: { enabled: boolean };
   prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,
@@ -918,6 +921,17 @@ export interface QualityProfile {
   customFormatScores?: Record<string, number> | null;
   /** Releases whose custom formats score lower aren't played; null sets none. */
   minCustomFormatScore?: number | null;
+  /** When a kept title's copy is replaced by a better one; playing ignores it. */
+  upgrade?: ProfileUpgrade | null;
+}
+
+/** What is absent has a default; false and 0 count as they are. */
+export interface ProfileUpgrade {
+  allowed?: boolean;
+  /** One of qualityOrder's qualities, for its whole item. */
+  untilQuality?: string;
+  untilScore?: number;
+  minScoreGain?: number;
 }
 
 /** One entry of a quality order: a quality, or a named group ranking equally. */

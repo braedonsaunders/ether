@@ -50,6 +50,9 @@ func (f *fakeCatalog) ScheduledPremieres(_ context.Context, shows []core.RatingK
 func (f *fakeCatalog) ScheduledMovies(_ context.Context, keys []core.RatingKey, from, until time.Time) ([]catalog.ScheduleEntry, error) {
 	return f.window(func(t core.Title) bool { return t.Type == core.TypeMovie && slices.Contains(keys, t.Key) }, from, until), nil
 }
+func (f *fakeCatalog) MovieSchedules(_ context.Context, keys []core.RatingKey) ([]catalog.ScheduleEntry, error) {
+	return f.window(func(t core.Title) bool { return t.Type == core.TypeMovie && slices.Contains(keys, t.Key) }, time.Time{}, day(1).AddDate(10, 0, 0)), nil
+}
 func (f *fakeCatalog) PopularScheduledMovies(_ context.Context, from, until time.Time, limit int) ([]catalog.ScheduleEntry, error) {
 	out := f.window(func(t core.Title) bool { return t.Type == core.TypeMovie && t.Popularity > 0 }, from, until)
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Title.Popularity > out[j].Title.Popularity })

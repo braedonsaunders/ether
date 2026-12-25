@@ -261,17 +261,26 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 
 // MDBListAPIKey returns the configured MDBList credential for server-side list reads.
 func MDBListAPIKey(ctx context.Context, db *sql.DB, sealer config.FieldSealer) string {
-	cfg, err := readSettings(ctx, db, sealer)
+	key, err := ReadMDBListAPIKey(ctx, db, sealer)
 	if err != nil {
 		return ""
 	}
-	if cfg.Provider == "mdblist" {
-		return cfg.APIKey
+	return key
+}
+
+// ReadMDBListAPIKey is MDBListAPIKey for whoever has to tell a credential that is
+// not there from one that could not be read.
+func ReadMDBListAPIKey(ctx context.Context, db *sql.DB, sealer config.FieldSealer) (string, error) {
+	cfg, err := readSettings(ctx, db, sealer)
+	switch {
+	case err != nil:
+		return "", err
+	case cfg.Provider == "mdblist":
+		return cfg.APIKey, nil
+	case cfg.BackupProvider == "mdblist":
+		return cfg.BackupAPIKey, nil
 	}
-	if cfg.BackupProvider == "mdblist" {
-		return cfg.BackupAPIKey
-	}
-	return ""
+	return "", nil
 }
 
 func (s *Service) SaveSettings(ctx context.Context, v Settings) error {

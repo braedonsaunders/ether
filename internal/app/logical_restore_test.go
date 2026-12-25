@@ -174,6 +174,10 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 				if table == "catalog_facet_ids" || table == "catalog_facet_id_queue" {
 					continue
 				}
+				// A restore asks for the kept list to be built again.
+				if table == "keep_list_reads" {
+					continue
+				}
 				if table == "catalog_stats_revision" || table == "catalog_commit_revision" || table == "catalog_commit_pending" || table == "viewer_policy_pending" {
 					continue
 				}
@@ -183,6 +187,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			}
 			if ids := got["catalog_facet_ids"]; !strings.Contains(ids, "|person|7") || !strings.Contains(ids, "|person|8") || got["catalog_facet_id_queue"] != "" {
 				t.Errorf("facet identifiers after restore: %q, queued %q", ids, got["catalog_facet_id_queue"])
+			}
+			if reads := got["keep_list_reads"]; reads != "1|2|0" {
+				t.Errorf("kept list reads after restore = %q, want one more asked and none done", reads)
 			}
 			if after := policyEpoch(t, dst); after <= before || after <= policyEpoch(t, src) {
 				t.Errorf("policy epoch %d after restore; target was %d, source %d", after, before, policyEpoch(t, src))
