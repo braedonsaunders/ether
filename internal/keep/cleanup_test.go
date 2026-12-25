@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Every table of Keep is one from which an account clean-up learns of a torrent that a
@@ -37,7 +38,11 @@ func TestTorrentsOfEveryRecord(t *testing.T) {
 			left[table] = true
 		}
 	}
-	rows := must(db.QueryContext(t.Context(), `SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'keep\_%' ESCAPE '\'`))
+	query := `SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'keep\_%' ESCAPE '\'`
+	if store.DialectOf(db) == store.Postgres {
+		query = `SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename LIKE 'keep\_%' ESCAPE '\'`
+	}
+	rows := must(db.QueryContext(t.Context(), query))
 	defer rows.Close()
 	for rows.Next() {
 		var table string
