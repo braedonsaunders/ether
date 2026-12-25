@@ -226,9 +226,15 @@ type KeptNames struct {
 	Left    map[string]bool // by hash: left by the last title that had it
 	Looking []bool          // by place: named as a title that has no ready copy
 	Unread  bool            // not all names of those titles are known yet
-	// Nameless is how many of those titles nobody knows a name of: what belongs to them
-	// is found by its hash alone.
-	Nameless int
+	Unnamed CleanupUnnamed
+}
+
+// CleanupUnnamed counts the titles that Keep still looks for and that their names do not
+// protect in full: what belongs to one under a name nobody here knows is found by its hash
+// alone.
+type CleanupUnnamed struct {
+	Nameless    int // of these no name is known
+	PartlyNamed int // these may have more than are known
 }
 
 var (
@@ -341,25 +347,25 @@ func (s *Service) cleanupReady(ctx context.Context) error {
 //
 // What Keep has, the pins and the choices are read last. One written between that
 // read and the delete is not locked out.
-func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []ObservedItem, src CleanupSources, claim string, used bool, reading cleanupReading) (uses []CleanupUse, nameless int, err error) {
+func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []ObservedItem, src CleanupSources, claim string, used bool, reading cleanupReading) (uses []CleanupUse, unnamed CleanupUnnamed, err error) {
 	if err := s.cleanupReady(ctx); err != nil {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	e, err := s.cleanupAccount(o.ProviderID)
 	if errors.Is(err, ErrAccountAmbiguous) {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	if err != nil || o.Err != nil || o.Coverage != CoverageComplete || !o.CanShowPresence() || o.whole == nil || !o.whole.complete() ||
 		e.accountFP() != o.CredentialFP || e.config().Kind != o.Kind || claim == "" ||
 		src.DatabaseTime == nil || src.Choices == nil || src.Kept == nil || src.Held == nil || len(o.Rows) > rdListMaxRows {
-		return nil, 0, ErrCleanupUnavailable
+		return nil, unnamed, ErrCleanupUnavailable
 	}
 	at, err := src.DatabaseTime(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	if at.IsZero() {
-		return nil, 0, ErrCleanupUnavailable
+		return nil, unnamed, ErrCleanupUnavailable
 	}
 	// The earlier clock, less a margin: a use ends late, an add ages late.
 	if local := s.now(); local.Before(at) {
@@ -372,27 +378,27 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 		hashes[i], items[i] = r.Hash, KeptItem{r.Hash, o.Display[r].Name, reading.files, reading.goes}
 	}
 	if err := s.cleanupPacers(x, at); err != nil {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	if err := s.cleanupStored(ctx, o.Rows, x, at, claim); err != nil {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	private, err := s.PrivateHashes(ctx, hashes)
 	if err != nil {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	for hash := range private {
 		x.add("", hash, CleanupPrivate)
 	}
 	if !s.cleanupLocal(x) {
-		return nil, 0, errCleanupBusy
+		return nil, unnamed, errCleanupBusy
 	}
 	known, err := src.Kept(ctx, reading.number, items)
 	if err != nil {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	if len(known.Looking) != len(items) {
-		return nil, 0, ErrCleanupUnavailable
+		return nil, unnamed, ErrCleanupUnavailable
 	}
 	for hash := range known.Wanted {
 		x.add("", hash, CleanupWanted)
@@ -406,16 +412,16 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 			past.add("", hash, CleanupKeptBefore)
 		}
 		if err := s.cleanupPast(ctx, o, past); err != nil {
-			return nil, 0, err
+			return nil, unnamed, err
 		}
 	}
 	there := slices.Concat(o.Rows, beside)
 	kept, err := s.cleanupKept(ctx, e, there, src, claim)
 	if err != nil {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	if err := x.choices(ctx, src, hashes); err != nil {
-		return nil, 0, err
+		return nil, unnamed, err
 	}
 	// What another item is beside the kept one, if that is there and finished. Where an
 	// item can have a part of the files only a removal has read both (beside).
@@ -461,9 +467,9 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 		}
 	}
 	if !o.Current() || ctx.Err() != nil {
-		return nil, 0, ErrCleanupUnavailable
+		return nil, unnamed, ErrCleanupUnavailable
 	}
-	return out, known.Nameless, nil
+	return out, known.Unnamed, nil
 }
 
 // cleanupPast finds what Ether once added, opened or remembered: every

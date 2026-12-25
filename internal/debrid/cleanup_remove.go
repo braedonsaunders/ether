@@ -31,13 +31,13 @@ var errCleanupInUse = fmt.Errorf("debrid: the item is in use at the moment: %w",
 // cleanupPreviewLife and for one confirmation that is used (cleanup_confirm.go).
 type CleanupPreview struct {
 	// These never change. A confirmation reads them beside a removal.
-	service  *Service
-	reading  Observation
-	sources  CleanupSources
-	uses     []CleanupUse
-	nameless int
-	expires  time.Time
-	turn     uint64 // of the switch (Service.cleanupTurn)
+	service *Service
+	reading Observation
+	sources CleanupSources
+	uses    []CleanupUse
+	unnamed CleanupUnnamed
+	expires time.Time
+	turn    uint64 // of the switch (Service.cleanupTurn)
 
 	stopped bool // the removals' own: one runs at a time (Service.cleaning)
 	// removes is the reading of Kept that the removals share. It is not the preview's:
@@ -50,9 +50,9 @@ type CleanupPreview struct {
 	used    bool            // one was used: no other is given
 }
 
-// Nameless is how many titles that Keep still looks for have no name to go by, so that an
-// item of theirs is held only when a record names its hash.
-func (p *CleanupPreview) Nameless() int { return p.nameless }
+// Unnamed are the titles whose items may be offered here, because only a record that names
+// their hash holds them.
+func (p *CleanupPreview) Unnamed() CleanupUnnamed { return p.unnamed }
 
 // result is what became of row index; its Outcome is "" while undecided.
 func (p *CleanupPreview) result(index int) CleanupResult {
@@ -130,7 +130,7 @@ func (s *Service) PreviewCleanup(ctx context.Context, providerID string, src Cle
 // can tell whether they are private.
 func (s *Service) previewCleanup(ctx context.Context, o Observation, src CleanupSources, unread map[string]bool, turn uint64) (*CleanupPreview, []CleanupUse, error) {
 	o.Rows = slices.Clone(o.Rows)
-	uses, nameless, err := s.cleanupRows(ctx, o, nil, src, newClaimID(), false, cleanupReading{})
+	uses, unnamed, err := s.cleanupRows(ctx, o, nil, src, newClaimID(), false, cleanupReading{})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -139,7 +139,7 @@ func (s *Service) previewCleanup(ctx context.Context, o Observation, src Cleanup
 			uses[i].add(CleanupPrivate) // for all anybody can tell
 		}
 	}
-	return &CleanupPreview{service: s, reading: o, sources: src, uses: uses, nameless: nameless, turn: turn, results: make([]CleanupResult, len(uses)), expires: s.now().Add(cleanupPreviewLife)}, slices.Clone(uses), nil
+	return &CleanupPreview{service: s, reading: o, sources: src, uses: uses, unnamed: unnamed, turn: turn, results: make([]CleanupResult, len(uses)), expires: s.now().Add(cleanupPreviewLife)}, slices.Clone(uses), nil
 }
 
 // cleanupFiles reads the selected files of a finished item. ErrListIncomplete is a

@@ -47,6 +47,17 @@ func namelessNote(titles int) string {
 	return fmt.Sprintf("%d titles have no name yet; what belongs to them can only be told by its hash", titles)
 }
 
+// partlyNamedNote is namelessNote for titles that may have more names than are known.
+func partlyNamedNote(titles int) string {
+	switch titles {
+	case 0:
+		return ""
+	case 1:
+		return "1 title may have more names than are known yet; what belongs to it under another one can only be told by its hash"
+	}
+	return fmt.Sprintf("%d titles may have more names than are known yet; what belongs to them under another one can only be told by its hash", titles)
+}
+
 // cleanupWhy is what holds an item, in one text.
 func cleanupWhy(reasons []debrid.CleanupReason, more ...string) string {
 	var each []string

@@ -200,7 +200,9 @@ type lastItem struct {
 type anImport struct {
 	key      core.RatingKey
 	stamp    string   // of the row: its record is written anew only with another
+	missing  bool     // it is open: nothing was there for it
 	title    string   // the other server's name of the title
+	named    bool     // which is one (add)
 	names    []uint64 // NameKey of what the torrents of its copies can be called
 	torrents []uint64
 }
@@ -223,8 +225,11 @@ type LookedForItems struct {
 	// Unread: the names of an anime among the titles are not known, so that any item can
 	// be of it. They are being loaded.
 	Unread bool
-	// Nameless is how many of the titles have no name that anybody knows.
-	Nameless int
+	// Nameless is how many of the titles have no name that anybody knows, and PartlyNamed
+	// how many others may have more names than are known here: nobody has read their
+	// details, or only an import tells of them. What belongs to one of these under another
+	// name is found by its hash alone.
+	Nameless, PartlyNamed int
 }
 
 // Of answers for items, in their order. The names of the titles and what an import names are
@@ -283,13 +288,23 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 			l.known[t.Key] = has && known && i < len(titles)
 		}
 	}
-	named := map[core.RatingKey]bool{} // by an import
+	count := func(named bool) {
+		if named {
+			out.PartlyNamed++
+		} else {
+			out.Nameless++
+		}
+	}
 	for _, i := range l.imports {
-		named[i.key] = named[i.key] || i.title != ""
+		if i.key != 0 {
+			called[i.key] = called[i.key] || i.named
+		} else if i.missing { // each is a title of its own, and nobody knows which
+			count(i.named)
+		}
 	}
 	for key := range open {
-		if !l.known[key] && !called[key] && !named[key] {
-			out.Nameless++
+		if key != 0 && !l.known[key] {
+			count(called[key])
 		}
 	}
 	for i, item := range items {
@@ -390,7 +405,7 @@ func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, 
 		}
 		stamp := fmt.Sprint(step, tries, after)
 		if have[id] = l.imports[id]; have[id] == nil || have[id].stamp != stamp {
-			have[id], unread = &anImport{key: rootOf(key), stamp: stamp}, append(unread, id)
+			have[id], unread = &anImport{key: rootOf(key), stamp: stamp, missing: step == ImportMissing}, append(unread, id)
 		}
 		return nil
 	}); err != nil {
@@ -408,7 +423,7 @@ func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, 
 			return err
 		}
 		for _, id := range part {
-			l.add(have[id].title)
+			have[id].named = l.add(have[id].title)
 		}
 	}
 	l.imports = have

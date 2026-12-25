@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,7 +47,7 @@ func newCleanupServer(t *testing.T, hashes ...string) *cleanupServer {
 		Sources: debrid.CleanupSources{
 			DatabaseTime: func(context.Context) (time.Time, error) { return time.Now(), nil },
 			Kept: func(_ context.Context, _ uint64, items []debrid.KeptItem) (debrid.KeptNames, error) {
-				return debrid.KeptNames{Looking: make([]bool, len(items)), Nameless: 3}, nil
+				return debrid.KeptNames{Looking: make([]bool, len(items)), Unnamed: debrid.CleanupUnnamed{Nameless: 3, PartlyNamed: 2}}, nil
 			},
 			Choices: func(context.Context, []string) ([]core.Release, []core.Release, error) {
 				return []core.Release{{InfoHash: cleanupHash(99)}}, nil, nil
@@ -116,9 +117,11 @@ type cleanupPreviewAnswer struct {
 	Complete bool
 	Most     int
 	// What Kept said of titles without a name.
-	Nameless    int
-	NamelessWhy string
-	Totals      map[string]cleanupTotal
+	Nameless       int
+	NamelessWhy    string
+	PartlyNamed    int
+	PartlyNamedWhy string
+	Totals         map[string]cleanupTotal
 }
 
 func (s *cleanupServer) preview() cleanupPreviewAnswer {
@@ -212,7 +215,7 @@ func TestAccountCleanupAPI(t *testing.T) {
 	s.refused("POST", start, `{"account":"other"}`, "account_not_found", 404)
 	preview := s.preview()
 	size := func(n int) cleanupTotal { return cleanupTotal{n, int64(43 * n)} }
-	if want := map[string]cleanupTotal{"all": size(7), "removable": size(5), "used": {}, "kept": size(1), "other": size(1), "spare": size(2)}; !preview.Complete || preview.Nameless != 3 || preview.NamelessWhy != namelessNote(3) || !maps.Equal(preview.Totals, want) {
+	if want := map[string]cleanupTotal{"all": size(7), "removable": size(5), "used": {}, "kept": size(1), "other": size(1), "spare": size(2)}; !preview.Complete || preview.Nameless != 3 || preview.NamelessWhy != namelessNote(3) || preview.PartlyNamed != 2 || preview.PartlyNamedWhy != partlyNamedNote(2) || !maps.Equal(preview.Totals, want) {
 		t.Fatalf("preview %+v", preview)
 	}
 	items := start + "/" + preview.ID
@@ -233,7 +236,7 @@ func TestAccountCleanupAPI(t *testing.T) {
 		s.refused("POST", items+"/confirm", body, "invalid_request", 400)
 	}
 	yes := s.confirm(preview.ID, `[{"index":0,"ask":"remove"},{"index":2,"ask":"last"},{"index":3,"ask":"remove"},{"index":4,"ask":"spare"}]`, 200)
-	if !strings.Contains(yes.Message, " "+namelessNote(3)+". ") || yes.Token == "" || len(yes.Items) != 4 || yes.Items[1].Name != "pack 2" || yes.Totals["all"] != size(4) || yes.Totals["last"] != size(1) || yes.Totals["spare"] != size(1) || yes.Totals["remove"] != size(2) {
+	if !strings.Contains(yes.Message, " "+namelessNote(3)+". "+partlyNamedNote(2)+". ") || yes.Token == "" || len(yes.Items) != 4 || yes.Items[1].Name != "pack 2" || yes.Totals["all"] != size(4) || yes.Totals["last"] != size(1) || yes.Totals["spare"] != size(1) || yes.Totals["remove"] != size(2) {
 		t.Fatalf("confirmation %+v", yes)
 	}
 	if len(s.deleted()) != 0 {
@@ -287,7 +290,7 @@ func TestAccountCleanupSays(t *testing.T) {
 	s := newCleanupServer(t, cleanupHash(0), cleanupHash(1), cleanupHash(1), cleanupHash(1))
 	s.on()
 	preview := s.preview().ID
-	start, end := " will be deleted from Home box. ", " "+namelessNote(3)+". They are backed up first. Each is looked at once more before it goes, now also by the names of its files, and stays if anything can need it."
+	start, end := " will be deleted from Home box. ", " "+namelessNote(3)+". "+partlyNamedNote(2)+". They are backed up first. Each is looked at once more before it goes, now also by the names of its files, and stays if anything can need it."
 	for name, tc := range map[string]struct {
 		items, says string
 		gone        int
@@ -520,6 +523,23 @@ func TestAccountCleanupRefusals(t *testing.T) {
 	}
 }
 
+// settledCleaner tells when somebody begins to wait for the deletes that have left, with what
+// one who cannot wait is told then.
+type settledCleaner struct {
+	accountCleaner
+	asked   chan error
+	settled atomic.Bool
+}
+
+func (c *settledCleaner) CleanupSettled(ctx context.Context) error {
+	gone, stop := context.WithCancel(ctx)
+	stop()
+	c.asked <- c.accountCleaner.CleanupSettled(gone)
+	err := c.accountCleaner.CleanupSettled(ctx)
+	c.settled.Store(true)
+	return err
+}
+
 // What ends a clean-up in the middle: what is left stays, and says so.
 func TestAccountCleanupEnds(t *testing.T) {
 	const all = `[{"index":0,"ask":"remove"},{"index":1,"ask":"remove"},{"index":2,"ask":"remove"}]`
@@ -580,19 +600,26 @@ func TestAccountCleanupEnds(t *testing.T) {
 	})
 	t.Run("switched off while a delete is under way", func(t *testing.T) {
 		s, start := run(t)
+		waits := &settledCleaner{accountCleaner: s.care.cleaner, asked: make(chan error)}
+		s.care.cleaner = waits
 		off := make(chan struct{})
 		s.box.onGone = func(int) {
 			go func() {
 				defer close(off)
 				s.read("PUT", "/debrid/cleanup/setting", `{"enabled":false}`, 200, nil)
+				if !waits.settled.Load() {
+					t.Error("the answer came before that of the delete")
+				}
 			}()
-			for s.svc.Config().AccountCleanup {
-				time.Sleep(time.Millisecond)
-			}
 			select {
-			case <-off:
-				t.Error("the answer came before that of the delete")
-			case <-time.After(50 * time.Millisecond): // an answer that does not wait is there by then
+			case err := <-waits.asked:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("a delete is under way, and nobody has to wait for it: %v", err)
+				}
+			case <-off: // it did not wait
+			}
+			if s.svc.Config().AccountCleanup {
+				t.Error("it waits before it is off")
 			}
 		}
 		left(t, s, start(), "stopped", "", 10)
@@ -824,6 +851,28 @@ func TestAccountCleanupWords(t *testing.T) {
 	for titles, want := range map[int]string{0: "", 1: "1 title has no name yet; what belongs to it can only be told by its hash", 3: "3 titles have no name yet; what belongs to them can only be told by its hash"} {
 		if got := namelessNote(titles); got != want {
 			t.Errorf("%d: %q", titles, got)
+		}
+	}
+	for titles, want := range map[int]string{0: "", 1: "1 title may have more names than are known yet; what belongs to it under another one can only be told by its hash", 3: "3 titles may have more names than are known yet; what belongs to them under another one can only be told by its hash"} {
+		if got := partlyNamedNote(titles); got != want {
+			t.Errorf("%d: %q", titles, got)
+		}
+	}
+	// Of one that may go as the last nobody is told that another copy stays.
+	for _, ask := range []debrid.CleanupAsk{debrid.CleanupAskRemove, debrid.CleanupAskSpare, debrid.CleanupAskLast} {
+		for _, stays := range []bool{false, true} {
+			if got := copyTold(ask, stays); (got == nil) != (stays && ask == debrid.CleanupAskLast) || got != nil && *got != stays {
+				t.Errorf("%s, stays %t: %v", ask, stays, got)
+			}
+		}
+	}
+	const end = " They are backed up first. Each is looked at once more before it goes, now also by the names of its files, and stays if anything can need it."
+	for want, got := range map[string]string{
+		"1 item will be deleted from Home. 1 item may be the last copy there.":                                                                         confirmMessage("Home", 1, 0, 0, 1, 0, 0, debrid.CleanupUnnamed{}),
+		"4 items will be deleted from Home. 1 torrent will have no copy left there. 2 items may be the last copy there. Of 1 item another copy stays.": confirmMessage("Home", 4, 1, 1, 2, 0, 0, debrid.CleanupUnnamed{}),
+	} {
+		if got != want+end {
+			t.Errorf("%q, want %q", got, want+end)
 		}
 	}
 	if got := cleanupWhy([]debrid.CleanupReason{"new", debrid.CleanupPinned}); got != "new; a pin names it" {

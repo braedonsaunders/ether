@@ -863,7 +863,7 @@ func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, reading uin
 	if err != nil {
 		return out, err
 	}
-	out.Looking, out.Unread, out.Nameless = found.Looking, found.Unread, found.Nameless
+	out.Looking, out.Unread, out.Unnamed = found.Looking, found.Unread, debrid.CleanupUnnamed{Nameless: found.Nameless, PartlyNamed: found.PartlyNamed}
 	if out.Wanted, out.Seen, err = s.WantedTorrents(ctx, hashes); err != nil {
 		return out, err
 	}

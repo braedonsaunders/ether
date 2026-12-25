@@ -74,8 +74,9 @@ func (h *Handler) handleCleanupPreview(w http.ResponseWriter, r *http.Request, d
 		return
 	}
 	_, _, totals, _ := snap.list(cleanupQuery{})
-	nameless := snap.preview.Nameless()
-	writeJSON(w, http.StatusCreated, map[string]any{"nameless": nameless, "namelessWhy": namelessNote(nameless), "id": snap.id, "account": snap.provider, "accountName": snap.account, "complete": snap.complete,
+	unnamed := snap.preview.Unnamed()
+	writeJSON(w, http.StatusCreated, map[string]any{"nameless": unnamed.Nameless, "namelessWhy": namelessNote(unnamed.Nameless),
+		"partlyNamed": unnamed.PartlyNamed, "partlyNamedWhy": partlyNamedNote(unnamed.PartlyNamed), "id": snap.id, "account": snap.provider, "accountName": snap.account, "complete": snap.complete,
 		"expiresAt": snap.preview.Expires().UTC(), "totals": totals, "most": debrid.CleanupChoiceMax})
 }
 
@@ -168,7 +169,7 @@ type cleanupChoiceView struct {
 	Size  int64             `json:"size"`
 	Ask   debrid.CleanupAsk `json:"ask"`
 	Used  bool              `json:"used"`
-	// CopyStays: another copy of its torrent is left once the whole choice is gone.
+	// CopyStays: another copy of its torrent is left once the whole choice is gone (copyTold).
 	CopyStays *bool `json:"copyStays,omitempty"`
 	// Of an item that is refused: what keeps it, and that nothing would be left
 	// of its torrent.
@@ -232,15 +233,17 @@ func (h *Handler) handleCleanupConfirm(w http.ResponseWriter, r *http.Request, d
 		return
 	}
 	items := make([]cleanupChoiceView, len(chosen))
-	gone, stays, used, kept := map[string]bool{}, 0, 0, 0
+	gone, stays, last, used, kept := map[string]bool{}, 0, 0, 0, 0
 	copyStays := snap.preview.CopyStays(chosen)
 	totals := map[string]*cleanupTotal{"all": {}, string(debrid.CleanupAskRemove): {}, string(debrid.CleanupAskSpare): {}, string(debrid.CleanupAskLast): {}, "used": {}}
 	for i, c := range chosen {
 		items[i] = view(c)
-		items[i].CopyStays = &copyStays[i]
-		if copyStays[i] {
+		switch items[i].CopyStays = copyTold(c.Ask, copyStays[i]); {
+		case items[i].CopyStays == nil:
+			last++
+		case copyStays[i]:
 			stays++
-		} else {
+		default:
 			gone[items[i].Hash] = true
 		}
 		totals["all"].add(snap.items[c.Row])
@@ -256,17 +259,32 @@ func (h *Handler) handleCleanupConfirm(w http.ResponseWriter, r *http.Request, d
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "expiresAt": expires.UTC(), "account": snap.provider, "accountName": snap.account,
-		"items": items, "totals": totals, "noCopyLeft": len(gone), "message": confirmMessage(snap.account, len(chosen), len(gone), stays, used, kept, snap.preview.Nameless())})
+		"items": items, "totals": totals, "noCopyLeft": len(gone), "message": confirmMessage(snap.account, len(chosen), len(gone), stays, last, used, kept, snap.preview.Unnamed())})
+}
+
+// copyTold is whether the owner is told that another copy stays, nil when nothing is said:
+// before one goes that may be the last, nobody looks whether the other is still there.
+func copyTold(ask debrid.CleanupAsk, stays bool) *bool {
+	if stays && ask == debrid.CleanupAskLast {
+		return nil
+	}
+	return &stays
 }
 
 // confirmMessage says in one text what sending the token back does: of n items, used were
 // used before, of kept Keep had a copy, and another copy of stays is left. gone counts the
-// torrents no copy is left of, nameless is CleanupPreview.Nameless.
-func confirmMessage(account string, n, gone, stays, used, kept, nameless int) string {
+// torrents no copy is left of. last may go as the last copy, and whether they are is not
+// looked at again.
+func confirmMessage(account string, n, gone, stays, last, used, kept int, unnamed debrid.CleanupUnnamed) string {
 	text := fmt.Sprintf("%s will be deleted from %s.", plural(n, "item"), account)
 	switch {
-	case gone > 0:
-		text += fmt.Sprintf(" %s will have no copy left there.", plural(gone, "torrent"))
+	case gone+last > 0:
+		if gone > 0 {
+			text += fmt.Sprintf(" %s will have no copy left there.", plural(gone, "torrent"))
+		}
+		if last > 0 {
+			text += fmt.Sprintf(" %s may be the last copy there.", plural(last, "item"))
+		}
 		if stays > 0 {
 			text += fmt.Sprintf(" Of %s another copy stays.", plural(stays, "item"))
 		}
@@ -281,8 +299,10 @@ func confirmMessage(account string, n, gone, stays, used, kept, nameless int) st
 	if kept > 0 {
 		text += fmt.Sprintf(" Keep had %d of them before.", kept)
 	}
-	if note := namelessNote(nameless); note != "" {
-		text += " " + note + "."
+	for _, note := range []string{namelessNote(unnamed.Nameless), partlyNamedNote(unnamed.PartlyNamed)} {
+		if note != "" {
+			text += " " + note + "."
+		}
 	}
 	return text + " They are backed up first. Each is looked at once more before it goes, now also by the names of its files, and stays if anything can need it."
 }

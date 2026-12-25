@@ -1664,8 +1664,8 @@ the other one counts on.
 | Request | Body | Result |
 | --- | --- | --- |
 | `GET /ether/api/debrid/cleanup/setting` | | `enabled` |
-| `PUT /ether/api/debrid/cleanup/setting` | `enabled` | The same. Off ends every preview, confirmation and clean-up for good, also when it is on again. The answer waits for a delete that has already left. After it nothing is removed and nothing is under way |
-| `POST /ether/api/debrid/cleanup/preview` | `account` | HTTP 201 with an `id`, the `totals`, `most` (how many items one confirmation covers), `nameless` and `namelessWhy`. Reads the account once |
+| `PUT /ether/api/debrid/cleanup/setting` | `enabled` | The same. Off ends every preview, confirmation and clean-up for good, also when it is on again. The answer waits for a delete that has already left. After it nothing more is removed. The state can still say `running` for a moment |
+| `POST /ether/api/debrid/cleanup/preview` | `account` | HTTP 201 with an `id`, the `totals`, `most` (how many items one confirmation covers), `nameless`, `namelessWhy`, `partlyNamed` and `partlyNamedWhy`. Reads the account once |
 | `GET /ether/api/debrid/cleanup/preview/{id}/items` | | The items, from the stored preview |
 | `POST /ether/api/debrid/cleanup/preview/{id}/confirm` | `items` | What would be deleted, and a `token` |
 | `POST /ether/api/debrid/cleanup` | `token` | The confirmation. HTTP 202 with the state of the clean-up |
@@ -1681,7 +1681,10 @@ the other one counts on.
    `nameless` is how many titles Keep still looks for without knowing any name of
    them, and `namelessWhy` says in one sentence what that means. Show it before
    the owner confirms: what belongs to such a title is kept only when a record of
-   Keep has its hash.
+   Keep has its hash. `partlyNamed` is how many others may have more names than
+   are known yet, for one because nobody has opened them since a list brought
+   them, and `partlyNamedWhy` says so. What belongs to such a title under a name
+   that is not known is kept only by its hash too. Show it as well.
 2. `GET preview/{id}/items` lists every item, also those that stay. It takes `q`
    (part of a name), `filter`, `sort` (`size`, `added` or `name`), `order`
    (`desc`, or `asc`), `offset` and `limit` (up to 2,000), and returns `next` when
@@ -1739,7 +1742,9 @@ and is the one that stays.
    `reasons`, `lastCopy`, `notLast` or `notUsed`, and `why` in words.
 
    The answer has the `items`, each with `copyStays` (another copy of its torrent
-   is left once the whole choice is gone), `noCopyLeft` (how many torrents have no
+   is left once the whole choice is gone; it is left out for one that goes with
+   `last` although this preview knows another copy, because nobody looks for that
+   again), `noCopyLeft` (how many torrents have no
    copy left then, those that are there once included), `totals` in all, for each
    `ask` and for `used`, and a `message` with the numbers. Show them. **Nothing was
    removed yet.**
