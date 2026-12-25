@@ -751,6 +751,14 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Nor is the one unnamed track of such a page, in any app: there was nothing to
+	// choose, and the file's first track may be in another language.
+	if playback && channel == "" && body.PlaySessionId == "" && intent.AudioSet && (i.protocol == "emby" || audioFromBody) {
+		source := cmp.Or(version, detailSource, ids.RatingKeyGUID(key))
+		if repeated, _ := i.subtitleLists.recent(v, key, dev.ID, time.Now()).repeats(source, opts.AudioStream, 0); repeated {
+			intent.AudioSet, intent.Options.AudioStream = false, -1
+		}
+	}
 	autoSwitchedRelease := ""
 	capability.Client.ExplicitMaxBitrate = body.ExplicitMaxBitrate || infuseCapped
 	if infuseCapped {
