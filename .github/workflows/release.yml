@@ -1,7 +1,8 @@
 name: Release
 
-# Tag v1.2.3 on main, or v1.2.3-beta.1 on the beta branch for the beta
-# channel, to release. The tagged commit needs green push CI first.
+# Tag v1.2.3 on main or on a stable line (release/1.2.3), or v1.3.0-beta.1 on
+# the beta branch for the beta channel, to release. The tagged commit needs
+# green push CI first.
 # Flow: goreleaser (binaries/tarballs/deb/rpm/docker, draft release) ->
 # macOS DMG (sign+notarise) -> Windows installer + standalone binaries
 # (Azure Artifact Signing via GitHub OIDC; signing failure fails the release)
@@ -101,7 +102,7 @@ jobs:
               sleep 5
             done
             if [ -z "$run" ]; then
-              echo "::error::No push CI run found for release commit $SHA; push it to main (stable) or beta (vX.Y.Z-beta.N) first"
+              echo "::error::No push CI run found for release commit $SHA; push it to main or release/X.Y.Z (stable) or beta (vX.Y.Z-beta.N) first"
               exit 1
             fi
             # gh run watch reads 100 jobs per page. GitHub answered that with
@@ -1126,10 +1127,24 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Promote approved container images
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.goreleaser.outputs.version }}
           CHANNEL: ${{ needs.goreleaser.outputs.channel }}
         run: |
           set -euo pipefail
+          # What both channels offer before this release. A stable release or a
+          # hotfix can come after a beta that is further on: then the beta tag
+          # stays where it is, or its users would go back to an older version.
+          mkdir -p offered
+          gh release view channels --json assets --jq '.assets[].name' > offered/assets.txt
+          for channel in stable beta; do
+            if grep -qx "$channel.json" offered/assets.txt; then
+              gh release download channels --pattern "$channel.json" --dir offered
+            fi
+          done
+          shopt -s nullglob
+          newest=$(go run ./cmd/ether-release-sign newest -version "$VERSION" offered/*.json)
+          echo "newest of both channels: $newest"
           image=ghcr.io/braedonsaunders/ether
           commit=$(git rev-parse HEAD)
           meta=artifacts/goreleaser-dist/artifacts.json
@@ -1156,8 +1171,10 @@ jobs:
           echo "promoting multi-arch $multi"
           promote() { # source digest, tag suffix ("" for the multi-arch tags)
             docker buildx imagetools create --tag "$image:$VERSION$2" "$1"
-            # beta follows the newest release of any kind, so :beta users get stables too.
-            docker buildx imagetools create --tag "$image:beta$2" "$1"
+            # beta follows the highest version of any kind, so :beta users get stables too.
+            if [ "$newest" = true ]; then
+              docker buildx imagetools create --tag "$image:beta$2" "$1"
+            fi
             if [ "$CHANNEL" = stable ]; then
               docker buildx imagetools create --tag "$image:latest$2" "$1"
             fi

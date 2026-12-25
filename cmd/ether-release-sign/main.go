@@ -28,6 +28,10 @@
 //	    Validate (and optionally compile from YAML) index.json and write its
 //	    detached ed25519 signature index.json.sig. Pass -verify -pub <b64|file>
 //	    to verify an existing signed index.
+//
+//	ether-release-sign newest -version 0.4.2 [manifest.json ...]
+//	    Print whether none of the manifests offers a higher version (true or
+//	    false). The release workflow moves the image tag "beta" only then.
 package main
 
 import (
@@ -64,6 +68,8 @@ func main() {
 		err = cmdRenew(os.Args[2:])
 	case "index":
 		err = cmdIndex(os.Args[2:])
+	case "newest":
+		err = cmdNewest(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -77,7 +83,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ether-release-sign <keygen|sign|verify|manifest|renew|index> [flags]  (see package docs)")
+	fmt.Fprintln(os.Stderr, "usage: ether-release-sign <keygen|sign|verify|manifest|renew|index|newest> [flags]  (see package docs)")
 }
 
 func cmdKeygen(args []string) error {
