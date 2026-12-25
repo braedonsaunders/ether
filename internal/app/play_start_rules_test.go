@@ -24,12 +24,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
 // startMedia has a release for every film and episode it is asked for.
@@ -726,6 +728,56 @@ func TestStartAllowedWhenReadingFails(t *testing.T) {
 		}
 		if err := w.startAllowed(ended, w.viewer, title); !errors.Is(err, core.ErrNotFound) || errors.Is(err, context.Canceled) {
 			t.Errorf("%d, a read that fails: %v", key, err)
+		}
+	}
+}
+
+// foreignTMDB knows that a film and a show come from elsewhere, and what they are.
+type foreignTMDB struct{ searchDown }
+
+const foreignFacts = `"id":9301,"status":"Released","original_language":"ko","genres":[{"id":18,"name":"Drama"}],"production_countries":[{"iso_3166_1":"KR","name":"South Korea"}],"origin_country":["KR"]`
+
+func (foreignTMDB) MovieDetails(context.Context, int64) (*tmdb.MovieDetails, error) {
+	var d tmdb.MovieDetails
+	return &d, json.Unmarshal([]byte(`{`+foreignFacts+`,"title":"Far House","release_date":"2001-02-03","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"certification":"PG","type":3}]}]}}`), &d)
+}
+
+func (foreignTMDB) TVDetails(context.Context, int64) (*tmdb.TVDetails, error) {
+	var d tmdb.TVDetails
+	return &d, json.Unmarshal([]byte(`{`+foreignFacts+`,"name":"Far Street","first_air_date":"2001-02-03","content_ratings":{"results":[{"iso_3166_1":"US","rating":"TV-PG"}]}}`), &d)
+}
+
+// Once its details have come a title is asked for as before them, also in the libraries of
+// folders. One of them has it, its country is hidden elsewhere, and the viewer has a highest
+// rating, so nobody can say yes before.
+func TestFolderTitlesStartOnceTheirDetailsCome(t *testing.T) {
+	for _, key := range []core.RatingKey{core.MovieKey(9301), core.EpisodeKey(9301, 1, 1)} {
+		w := newStartWorld(t)
+		of, title := core.TypeMovie, core.Title{Key: key, Type: core.TypeMovie, Title: "Far House"}
+		if key.Kind() == core.KindEpisode {
+			of, title = core.TypeShow, core.Title{Key: key, Type: core.TypeEpisode, Title: "First", ShowKey: core.ShowKey(9301), Season: 1, Episode: 1}
+			if err := w.catalog.UpsertTitle(t.Context(), core.Title{Key: title.ShowKey, Type: core.TypeShow, Title: "Far Street", IDs: core.IDs{TMDB: 9301}}, true); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			title.IDs = core.IDs{TMDB: 9301}
+		}
+		if err := w.catalog.UpsertTitle(t.Context(), title, true); err != nil {
+			t.Fatal(err)
+		}
+		w.folder("Far", of, key)
+		if err := w.catalog.SetLibraryPolicies(t.Context(), catalog.LibraryPolicies{MovieRules: []core.LibraryExclusion{hideForeign("movie", "country")}, ShowRules: []core.LibraryExclusion{hideForeign("show", "country")}}); err != nil {
+			t.Fatal(err)
+		}
+		viewer := &core.User{ID: w.viewer.ID, MaxContentRating: "R"}
+		w.catalog.SetTMDB(searchDown{})
+		before := core.WithLiveApp(reqmemo.With(t.Context()), "vela")
+		if w.foldersList(before, viewer, &title) {
+			t.Fatalf("%d is listed without its details", key)
+		}
+		w.catalog.SetTMDB(foreignTMDB{})
+		if err := w.startAllowed(before, viewer, &title); err != nil {
+			t.Errorf("%d: %v", key, err)
 		}
 	}
 }

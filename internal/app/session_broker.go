@@ -494,14 +494,21 @@ func (a *App) sessionLocalMovie(ctx context.Context, viewer *core.User, key core
 
 // startAllowed asks the rules of the catalogue for a title that is about to play, and for
 // its show. An item of a plugin or of a personal library has none: its library is what
-// admits it. What a library of folders lists for the viewer starts, and details that are
-// missing are fetched before a title is refused for them. A read that fails allows nothing.
+// admits it. Where no rule hides anything, nothing is read. What a library of folders lists
+// for the viewer starts, and details that are missing are fetched before a title is refused
+// for them. A read that fails allows nothing.
 func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Title) error {
 	if a.catalog == nil || title.Key.IsPluginKey() || a.isPersonalLocalKey(title.Key) || a.spikeLibrary != nil && title.Key.Kind() == core.KindLocal {
 		return nil
 	}
+	if !title.Adult && a.catalog.HidesNothing(v) {
+		return nil
+	}
 	rules := frontend.Visibility{Policy: startRules{a}, GetTitle: a.catalog.CachedGet}
-	if rules.Playable(ctx, v, title) || a.foldersList(ctx, v, title) {
+	allowed := func(title *core.Title) bool {
+		return rules.Playable(ctx, v, title) || a.foldersList(ctx, v, title)
+	}
+	if allowed(title) {
 		return nil
 	}
 	judged := title.Key // the rules know films and shows
@@ -512,7 +519,7 @@ func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Titl
 	if known, err := a.catalog.CachedGet(ctx, title.Key); err == nil {
 		title = known // an episode has its show's rating
 	}
-	if rules.Playable(ctx, v, title) {
+	if allowed(title) {
 		return nil
 	}
 	return core.ErrNotFound
@@ -523,7 +530,7 @@ func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Titl
 // only of what it does not have as a file, so one file does not open the whole show.
 func (a *App) foldersList(ctx context.Context, v *core.Viewer, title *core.Title) bool {
 	if title.Key.Kind() == core.KindMovie {
-		films, err := a.viewerLocalMovies(ctx, v, []core.RatingKey{title.Key})
+		films, err := a.viewerLocalMoviesNow(ctx, v, []core.RatingKey{title.Key})
 		_, ok := films[title.Key]
 		return err == nil && ok
 	}
