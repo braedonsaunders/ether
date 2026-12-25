@@ -524,7 +524,10 @@ func (i *instance) browseRoutes() error {
 		}
 		publishMediaHomeRow(r, i.queryResult(items, len(items), 0))
 		frontend.SetHomeBuildStage(r.Context(), "personal views")
-		items = i.prependPersonalViews(r, v, items)
+		items, whole := i.prependPersonalViews(r, v, items)
+		if !whole {
+			tellPartialHome(w)
+		}
 		i.replyItems(w, r, i.queryResult(items, len(items), 0))
 	}
 	rowHandler := func(purpose frontend.RowPurpose, asArray bool) http.HandlerFunc {

@@ -50,6 +50,13 @@ const (
 // shelf load writes one receipt per title and held the first Latest for seconds.
 var personalHandleDelay = 750 * time.Millisecond
 
+// personalListWait is how long after the question a first folder list waits for rows that
+// a finished build still lacks. After that the list has the ones that are ready.
+var personalListWait = 5 * time.Second
+
+// personalListSpare is what is left of a request's time for the answer itself.
+const personalListSpare = time.Second
+
 // The layout stamp invalidates cached folders across Home Designer edits.
 type personalHomeConfig struct {
 	layout string
@@ -136,6 +143,9 @@ type personalCredit struct {
 type personalLoad struct {
 	done chan struct{}
 	turn frontend.HomeTurn
+	// unfinished is what the build has when some of its rows were not ready. It is written
+	// before done closes, and only for those who waited for this build.
+	unfinished []personalShelf
 }
 
 type personalIdentityCache struct {
@@ -320,6 +330,7 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 				if i.personal.loaded == nil {
 					i.personal.loaded = map[string]personalIdentitySlot{}
 				}
+				load.unfinished = shelves
 				var held []personalShelf
 				if mayReuseStalePersonalFolders(v) {
 					held = i.withHeldShelvesLocked(key, gen, shelves)
@@ -1072,14 +1083,61 @@ func (i *instance) withHeldShelvesLocked(key string, gen personalHomeStamp, shel
 // layoutPersonalShelves reads the shelves that define a client's Home layout:
 // the folder list and Emby's HomeSections. Clients keep that list, so a
 // viewer without one waits for the shared build to finish rather than
-// answering without the owner's rows. The request context still bounds the
-// wait. A viewer with a list from an earlier build is answered with it
-// while a newer build runs.
-func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device) []personalShelf {
+// answering without the owner's rows. A viewer with a list from an earlier
+// build is answered with it while a newer build runs.
+//
+// When rows are missing from the finished build, it is asked again once they are
+// ready, for as long as somebody can be expected to wait. Then the list has those
+// that are ready, and whole is false: the app has to be told. It is never refused
+// and never saved like that.
+func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device) (shelves []personalShelf, whole bool) {
 	if shelves, ok := i.previousPersonalShelves(ctx, v, dev); ok {
-		return shelves
+		return shelves, true
 	}
-	return i.loadedPersonalShelvesWithin(ctx, v, dev, 0)
+	begun := time.Now()
+	var ready []personalShelf
+	for {
+		wait := time.Duration(0)
+		if end, ok := ctx.Deadline(); ok {
+			wait = max(time.Until(end)-personalListSpare, time.Millisecond)
+		}
+		shelves, unfinished := i.loadPersonalShelvesWithin(ctx, v, dev, wait)
+		if shelves != nil {
+			return shelves, true
+		}
+		if len(unfinished) > len(ready) {
+			ready = unfinished
+		}
+		if unfinished == nil || !i.awaitUnfinishedShelves(ctx, v, dev, begun.Add(personalListWait)) {
+			return cloneLoaded(ready), false
+		}
+	}
+}
+
+// awaitUnfinishedShelves waits until something that the last build lacked is ready. It
+// reports false when that takes too long.
+func (i *instance) awaitUnfinishedShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device, until time.Time) (ready bool) {
+	key := personalCacheKey(string(i.protocol), v, dev, i.personalConfig())
+	_ = frontend.DuringPublicationWait(ctx, func() error {
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for time.Now().Before(until) {
+			gen := i.personalHomeGeneration(ctx, v.ID)
+			i.personal.mu.Lock()
+			ready = !i.personalLoadPendingLocked(key, gen)
+			i.personal.mu.Unlock()
+			if ready {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-tick.C:
+			}
+		}
+		return nil
+	})
+	return ready
 }
 
 // previousPersonalShelves is the viewer's last shelf list, current or from
@@ -1129,9 +1187,16 @@ func (i *instance) previousPersonalShelves(ctx context.Context, v *frontend.View
 // shelf reads, and returns nil when it has no current one. It waits up to wait
 // for an unfinished build, or until it finishes when wait is zero.
 func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.Viewer, dev frontend.Device, wait time.Duration) []personalShelf {
+	shelves, _ := i.loadPersonalShelvesWithin(ctx, v, dev, wait)
+	return shelves
+}
+
+// loadPersonalShelvesWithin returns also what an unfinished build has that this call
+// waited for.
+func (i *instance) loadPersonalShelvesWithin(ctx context.Context, v *frontend.Viewer, dev frontend.Device, wait time.Duration) (shelves, unfinished []personalShelf) {
 	cfg := i.personalConfig()
 	if v == nil || i.host.Experience == nil || dev.ID == "" {
-		return nil
+		return nil, nil
 	}
 	key := personalCacheKey(string(i.protocol), v, dev, cfg)
 	gen := i.personalHomeGeneration(ctx, v.ID)
@@ -1139,19 +1204,19 @@ func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.
 	if i.personalLoadPendingLocked(key, gen) {
 		i.personal.mu.Unlock()
 		frontend.ReportHomeWorkPending(ctx)
-		return nil
+		return nil, nil
 	}
 	slot, ok := i.personal.loaded[key]
 	ok = ok && !slot.pending
 	if ok && slot.gen == gen && time.Since(slot.at) < personalIdentityTTL {
 		i.personal.mu.Unlock()
-		return cloneLoaded(slot.shelves)
+		return cloneLoaded(slot.shelves), nil
 	}
 	load := i.fillPersonalShelvesLocked(key, gen, cfg, v, dev)
 	done := load.done
 	i.personal.mu.Unlock()
 	if ok && slot.gen == gen {
-		return cloneLoaded(slot.shelves)
+		return cloneLoaded(slot.shelves), nil
 	}
 	waitCtx, cancel := ctx, context.CancelFunc(func() {})
 	if wait > 0 {
@@ -1176,8 +1241,9 @@ func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.
 		i.personal.mu.Unlock()
 		// It was held against the viewer's limits when it ended.
 		if slot.load == done && !slot.pending {
-			return cloneLoaded(slot.shelves)
+			return cloneLoaded(slot.shelves), nil
 		}
+		unfinished = load.unfinished
 	default:
 		i.personal.mu.Lock()
 		if i.personal.inflight[key] == load {
@@ -1189,7 +1255,7 @@ func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.
 		i.personal.mu.Unlock()
 	}
 	frontend.ReportHomeWorkPending(ctx)
-	return nil
+	return nil, unfinished
 }
 
 func (i *instance) rememberLoaded(key string, gen personalHomeStamp, load <-chan struct{}, cfg personalHomeConfig, v *frontend.Viewer, loaded []personalShelf) *personalHomeSave {
@@ -1228,7 +1294,8 @@ func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf per
 	return item
 }
 
-func (i *instance) prependPersonalViews(r *http.Request, v *frontend.Viewer, items []any) []any {
+// prependPersonalViews reports as well whether these are all the viewer's shelves.
+func (i *instance) prependPersonalViews(r *http.Request, v *frontend.Viewer, items []any) (all []any, whole bool) {
 	ctx, dev := r.Context(), device(r)
 	key := personalCacheKey(string(i.protocol), v, dev, i.personalConfig())
 	gen := i.personalHomeGeneration(ctx, v.ID)
@@ -1238,18 +1305,26 @@ func (i *instance) prependPersonalViews(r *http.Request, v *frontend.Viewer, ite
 	// The view list needs folder names and counts, which the identity cache
 	// already holds. A first request without fresh identities still loads Home.
 	shelves := slot.shelves
+	whole = true
 	if !ok || slot.gen != gen || time.Since(slot.at) >= personalIdentityTTL {
-		shelves = i.layoutPersonalShelves(ctx, v, dev)
+		shelves, whole = i.layoutPersonalShelves(ctx, v, dev)
 	}
 	shelves = i.personalViewShelves(r, shelves)
 	if len(shelves) == 0 {
-		return items
+		return items, whole
 	}
 	head := make([]any, 0, len(shelves)+len(items))
 	for _, shelf := range shelves {
 		head = append(head, i.personalFolder(r, v, shelf))
 	}
-	return append(head, items...)
+	return append(head, items...), whole
+}
+
+// tellPartialHome marks an answer that lacks rows which are still being read: nobody may
+// keep it.
+func tellPartialHome(w http.ResponseWriter) {
+	w.Header().Set("X-Ether-Home-Partial", "1")
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 func (i *instance) writePersonalFolder(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, number int64) {
