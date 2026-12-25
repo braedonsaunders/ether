@@ -1460,7 +1460,7 @@ func (c *Catalog) upsertSummaryChunks(ctx context.Context, items []upsertItem, a
 	return c.writeSummaryChunks(ctx, len(items), func(ctx context.Context, start, end int) {
 		titles := make([]savedTitle, 0, end-start)
 		for _, it := range items[start:end] {
-			titles = append(titles, savedTitle{key: it.t.Key, title: it.t.Title, originalTitle: it.t.OriginalTitle, year: it.t.Year, popularity: it.t.Popularity, votes: it.t.VoteCount})
+			titles = append(titles, savedAs(it.t))
 		}
 		c.readTitlesAhead(ctx, titles)
 	}, func(ctx context.Context, start, end int) error {

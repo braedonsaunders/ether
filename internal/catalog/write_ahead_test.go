@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -78,6 +79,32 @@ func TestSyncReadsBeforeItsTurn(t *testing.T) {
 	}
 	if facts, _ := ahead(t.Context(), 0); facts {
 		t.Error("somebody's own write reads everything twice")
+	}
+}
+
+// So does everything that brings titles again behind the server: a sync's pages, and the
+// charts that are read every hour, each with 200 titles.
+func TestListsReadBeforeTheirTurn(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("PostgreSQL has more than one writer")
+	}
+	stored := counterMovies(1, 3, "Harbour")
+	if err := c.upsertMany(t.Context(), stored, upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	for name, write := range map[string]func(context.Context) error{
+		"a page of the sync": func(ctx context.Context) error { return c.upsertMany(ctx, stored, upsertOpts{browsable: true}) },
+		"a chart":            func(ctx context.Context) error { return c.upsertSummaryBatch(ctx, stored, false, false) },
+	} {
+		ctx, stats := store.WithQueryStats(store.WithSQLiteBackgroundWriter(t.Context()))
+		stats.TrackAllStatements()
+		if err := write(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(stats.Statements(), func(s store.StatementStat) bool { return strings.HasPrefix(s.SQL, "SELECT SUM(n) FROM (") }) {
+			t.Errorf("%s reads nothing before its turn", name)
+		}
 	}
 }
 

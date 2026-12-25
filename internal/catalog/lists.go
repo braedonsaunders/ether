@@ -68,7 +68,13 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 		}
 		return err
 	}
-	return c.writeSummaryChunks(ctx, len(titles), nil, write)
+	return c.writeSummaryChunks(ctx, len(titles), func(ctx context.Context, start, end int) {
+		ahead := make([]savedTitle, 0, end-start)
+		for _, t := range titles[start:end] {
+			ahead = append(ahead, savedAs(t))
+		}
+		c.readTitlesAhead(ctx, ahead)
+	}, write)
 }
 
 func limitTitles(items []core.Title, limit int) []core.Title {

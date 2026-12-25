@@ -27,6 +27,10 @@ type savedTitle struct {
 	votes                int // below 0 to leave them
 }
 
+func savedAs(t core.Title) savedTitle {
+	return savedTitle{key: t.Key, title: t.Title, originalTitle: t.OriginalTitle, year: t.Year, popularity: t.Popularity, votes: t.VoteCount}
+}
+
 func (c *Catalog) readTitlesAhead(ctx context.Context, titles []savedTitle) {
 	if len(titles) == 0 || !store.SQLiteBackgroundWriter(ctx) || store.DialectOf(c.db) != store.SQLite {
 		return
