@@ -378,7 +378,7 @@ func (p *scheduleBroadcastPlanner) programme(programme Programme, plannedAt ...t
 			if path == "" {
 				return nil, nil, core.ErrNotAvailable
 			}
-			decoder, err := p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: "reel-" + programme.Item.ReelClipID, InputURL: path, Format: p.format})
+			decoder, err := p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: "reel-" + programme.Item.ReelClipID, InputURL: path, Offset: p.clipOffset(programme), Format: p.format})
 			return decoder, nil, err
 		}
 		if programme.Item.Slate != "" {
@@ -414,6 +414,20 @@ func (p *scheduleBroadcastPlanner) programme(programme Programme, plannedAt ...t
 		return p.openProgrammeSources(ctx, c, programme, plan, plannedAt)
 	}
 	return plan
+}
+
+// clipOffset is where a commercial is by now, for a channel opened in its
+// middle. One that is all but over plays from its beginning until its time is up.
+func (p *scheduleBroadcastPlanner) clipOffset(clip Programme) time.Duration {
+	now := p.s.o.Now()
+	if p.joinAt.After(now) {
+		now = p.joinAt
+	}
+	offset := clip.Offset(now)
+	if clip.End.Sub(clip.Start)-offset < time.Second {
+		return 0
+	}
+	return offset
 }
 
 // movesUpLocked reports that the next programme starts early when there is no copy
