@@ -762,19 +762,30 @@ func (e *Engine) Refresh(ctx context.Context, user *core.User) error {
 	// A taste correction saved just before queues its own background build,
 	// and pages show the generic model while it is pending. Wait for it so
 	// the refreshed viewer's next page uses their rebuilt model.
-	e.mu.Lock()
-	pending := e.flights[user.ID]
-	e.mu.Unlock()
-	if pending != nil {
-		select {
-		case <-pending.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if err := e.waitForQueued(ctx, user.ID); err != nil {
+		return err
 	}
 	e.clearPageModel(user.ID)
 	e.clearPresentation(user.ID)
 	return nil
+}
+
+// waitForQueued waits for the build of a viewer that is on its way, if there is one. The
+// caller's own request counts as a page somebody waits for, so the build must not stand back.
+func (e *Engine) waitForQueued(ctx context.Context, id int64) error {
+	e.mu.Lock()
+	pending := e.flights[id]
+	e.mu.Unlock()
+	if pending == nil {
+		return nil
+	}
+	e.waitForModel(id, pending)
+	select {
+	case <-pending.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Taste returns the viewer's taste profile (from the cached model when

@@ -86,3 +86,32 @@ func usersOf(source any) []core.User {
 	}
 	return nil
 }
+
+// Whoever makes their suggestions anew waits for a build queued just before. That request is
+// itself one somebody waits for: the build must not stand back for it.
+func TestAQueuedBuildDoesNotStandBackForWhoeverWaitsForIt(t *testing.T) {
+	var busy atomic.Bool
+	h := newHarness(t, func(o *Options) { o.ClientBusy = busy.Load })
+	user := core.User{ID: 1, IsOwner: true}
+	h.rebuild(user)
+	busy.Store(true)
+	f := h.e.queueModel(user.ID, false, false, true, h.clock.Now())
+	for stood := false; !stood; runtime.Gosched() {
+		h.e.mu.Lock()
+		stood = f.stoodBack
+		h.e.mu.Unlock()
+	}
+	if err := h.e.waitForQueued(t.Context(), user.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-f.done:
+	default:
+		t.Error("not waited for")
+	}
+	h.e.mu.Lock()
+	defer h.e.mu.Unlock()
+	if !f.waited {
+		t.Error("the build stood back until its limit")
+	}
+}
