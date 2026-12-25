@@ -358,3 +358,33 @@ func TestLibraryListSourceCreationAndRefresh(t *testing.T) {
 	call("POST", fmt.Sprintf("/%d/sync", lib.ID), nil, 202)
 	checkTitles(lib.Sources, selected)
 }
+
+// A list of 5000 new series took a busy PostgreSQL 69 seconds to store, and was given 10.
+// On SQLite the longer limit would keep everybody's saves waiting.
+func TestCatalogueWriteLimitGrowsWithTheList(t *testing.T) {
+	left := func(d store.Dialect, titles int) time.Duration {
+		ctx, cancel := catalogueWriteContext(t.Context(), t.Context(), d, titles)
+		defer cancel()
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("a write that hangs never ends")
+		}
+		return time.Until(deadline).Round(time.Minute)
+	}
+	if few, many, all := left(store.Postgres, 1), left(store.Postgres, 5000), left(store.Postgres, 1_000_000); few > time.Minute || many < 3*time.Minute || all > 15*time.Minute {
+		t.Errorf("limits for 1, 5000 and a million titles: %v, %v, %v", few, many, all)
+	}
+	if limit := left(store.SQLite, 5000); limit != 0 {
+		t.Errorf("SQLite's only writer can be held for %v", limit)
+	}
+	request, leave := context.WithCancel(t.Context())
+	server, stop := context.WithCancel(t.Context())
+	ctx, cancel := catalogueWriteContext(request, server, store.Postgres, 5000)
+	defer cancel()
+	leave()
+	if ctx.Err() != nil {
+		t.Error("the list is thrown away when the viewer who asked for it leaves")
+	}
+	stop()
+	<-ctx.Done()
+}
