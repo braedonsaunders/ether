@@ -214,11 +214,12 @@ it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and s
   apiFetch.mockImplementation(async (url: string) => {
     if (url === "/livetv/sources") {
       return [
-        { id: "src-xt", name: "Infinity Xtream", kind: "xtream", disabled: false },
-        { id: "src-m3u", name: "Backup M3U", kind: "m3u", disabled: false },
-        { id: "src-off", name: "Disabled IPTV", kind: "xtream", disabled: true },
+        { id: "src-xt", name: "Infinity Xtream", kind: "", auth: { type: "xtream" }, disabled: false },
+        { id: "src-m3u", name: "Backup M3U", kind: "", hasPlaylist: true, disabled: false },
+        { id: "src-off", name: "Disabled IPTV", kind: "", auth: { type: "xtream" }, disabled: true },
+        { id: "src-plex", name: "Plex Guide", kind: "plex", disabled: false },
         { id: "src-plug", name: "Plugin Feed", kind: "plugin:community.live-events/channels", disabled: false },
-        { id: "src-guide", name: "XMLTV Only", kind: "guideOnly", disabled: false },
+        { id: "src-guide", name: "XMLTV Only", kind: "guideOnly", hasPlaylist: false, disabled: false },
       ];
     }
     return {};
@@ -246,6 +247,7 @@ it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and s
   expect(await screen.findByText("Infinity Xtream")).toBeInTheDocument();
   expect(screen.getByText("Backup M3U")).toBeInTheDocument();
   expect(screen.queryByText("Disabled IPTV")).toBeNull();
+  expect(screen.queryByText("Plex Guide")).toBeNull();
   expect(screen.queryByText("Plugin Feed")).toBeNull();
   expect(screen.queryByText("XMLTV Only")).toBeNull();
 

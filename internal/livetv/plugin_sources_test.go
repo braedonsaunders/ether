@@ -91,12 +91,22 @@ func TestPluginSourcesCatalogAndPlaybackAuthz(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gotSources, err := s.PluginSources(ctx, []string{m3uSrc.ID, disabledSrc.ID, pluginSrc.ID, "missing"})
+	// Add an inline-uploaded M3U source (PlaylistURL empty, Playlist set); PluginSources must include it.
+	inlineSrc, err := s.ImportSource(ctx, Source{
+		ID:       "iptv-inline",
+		Name:     "Inline M3U",
+		Playlist: "#EXTM3U\n#EXTINF:-1 group-title=\"News\",News 24\nhttp://provider.example/news.ts\n",
+	})
+	if err != nil {
+		t.Fatalf("ImportSource inline: %v", err)
+	}
+
+	gotSources, err := s.PluginSources(ctx, []string{m3uSrc.ID, inlineSrc.ID, disabledSrc.ID, pluginSrc.ID, "missing"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gotSources) != 1 || gotSources[0].ID != m3uSrc.ID {
-		t.Fatalf("expected only [%s], got %+v", m3uSrc.ID, gotSources)
+	if len(gotSources) != 2 || gotSources[0].ID != m3uSrc.ID || gotSources[1].ID != inlineSrc.ID || gotSources[1].Kind != "m3u" {
+		t.Fatalf("expected [%s, %s], got %+v", m3uSrc.ID, inlineSrc.ID, gotSources)
 	}
 	srcJSON, _ := json.Marshal(gotSources)
 	if strings.Contains(string(srcJSON), "supersecret") || strings.Contains(string(srcJSON), up.URL) {

@@ -164,14 +164,20 @@ func isLiveTVRefStreamURL(raw string) bool {
 // IPTV sources (xtream or m3u). Prevents plugin recursion and blocks disabled
 // or guide-only/virtual sources.
 func isGrantableIPTVSource(s *Service, src Source) (string, bool) {
-	if src.Disabled || sourcePluginID(src) != "" || src.Kind == legacyStremioKind {
+	if src.Disabled || sourcePluginID(src) != "" || src.Kind == legacyStremioKind || src.Kind == "plex" {
 		return "", false
+	}
+	if src.Auth != nil && src.Auth.Type == "xtream" {
+		return "xtream", true
 	}
 	kind := s.SourceKindOf(src)
-	if kind != "xtream" && kind != "m3u" {
-		return "", false
+	if kind == "xtream" || kind == "m3u" {
+		return kind, true
 	}
-	return kind, true
+	if src.HasPlaylist && strings.TrimSpace(src.Kind) == "" {
+		return "m3u", true
+	}
+	return "", false
 }
 
 // PluginSources returns sanitized summaries for the requested grantable IPTV

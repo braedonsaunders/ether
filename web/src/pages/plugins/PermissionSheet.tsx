@@ -147,6 +147,30 @@ interface GrantableLiveTVSource {
   kind?: string;
   disabled?: boolean;
   channelCount?: number;
+  auth?: { type?: string };
+  hasPlaylist?: boolean;
+  playlistUrl?: string;
+}
+
+function isGrantableIPTVSource(s: GrantableLiveTVSource): boolean {
+  if (s.disabled) return false;
+  const kind = (s.kind ?? "").trim().toLowerCase();
+  if (
+    kind.startsWith("plugin:") ||
+    kind === "plex" ||
+    kind === "stremio" ||
+    kind === "guideonly" ||
+    kind === "virtual"
+  ) {
+    return false;
+  }
+  return (
+    kind === "xtream" ||
+    kind === "m3u" ||
+    s.auth?.type === "xtream" ||
+    s.hasPlaylist === true ||
+    Boolean(s.playlistUrl)
+  );
 }
 
 export function LiveTVSourceGrantsPicker({
@@ -165,9 +189,7 @@ export function LiveTVSourceGrantsPicker({
       .then((list) => {
         if (!active) return;
         const rows = Array.isArray(list) ? list : [];
-        setSources(
-          rows.filter((s) => !s.disabled && (s.kind === "xtream" || s.kind === "m3u")),
-        );
+        setSources(rows.filter(isGrantableIPTVSource));
         setFailed(false);
       })
       .catch(() => {
