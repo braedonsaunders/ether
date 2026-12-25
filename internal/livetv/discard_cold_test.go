@@ -3,6 +3,7 @@ package livetv
 import (
 	"maps"
 	"testing"
+	"time"
 )
 
 // An encoder start may wait for the graphics card. A failed tune of the same
@@ -34,13 +35,17 @@ func TestRemovingASourceLeavesTheOtherChannelsRunning(t *testing.T) {
 	if _, err := s.ImportSource(t.Context(), Source{ID: "gone", Name: "Gone", Playlist: playlist}); err != nil {
 		t.Fatal(err)
 	}
+	// Without any channel Live TV would go off as a whole.
+	if _, err := s.SaveChannel(t.Context(), filmChannel("own", 2, time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	outputs := map[broadcastKey]*broadcast{}
 	for channel, source := range map[string]string{"theirs": "gone", "other": "stays", "own": ""} {
 		b, err := newBroadcast(t.Context(), &broadcastFakeRunner{}, broadcastFakePlanner{}, smallBroadcastFormat())
 		if err != nil {
 			t.Fatal(err)
 		}
-		b.sourceID = source
+		b.sourceID, b.viewers = source, 1 // an unwatched one may end at any time
 		outputs[broadcastKey{channelID: channel}] = b
 	}
 	s.broadcasts.mu.Lock()
