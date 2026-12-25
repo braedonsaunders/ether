@@ -325,7 +325,8 @@ func (s *Service) PlayStarts() bool {
 }
 
 // KeepSameQuality reports whether the stored profile holds a and b for the same quality
-// (stepInOrder). Two whose names do not say theirs are the same if they say as much: the
+// (stepInOrder), by their names alone: what a search knows besides, as what a probe
+// found in a file, is not asked here. Two whose names do not say theirs are the same if they say as much: the
 // one does not wait for the other (match.next). A kept copy is compared with neither.
 func (s *Service) KeepSameQuality(profile string, a, b core.Release) bool {
 	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
@@ -334,13 +335,17 @@ func (s *Service) KeepSameQuality(profile string, a, b core.Release) bool {
 	}
 	_, x, _ := keepStep(p, a, false)
 	_, y, _ := keepStep(p, b, false)
-	fallsBack := func(core.Release) int { return 0 }
+	rules := func(core.Release) int { return 0 }
 	if slices.ContainsFunc(p.ReleaseRules, func(r core.ReleaseRule) bool { return len(r.Fallback) > 0 }) {
 		if policy, err := releasepolicy.Compile(p.ReleaseRules); err == nil {
-			fallsBack = func(r core.Release) int { return policy.Evaluate(r, releasepolicy.Context{}).Fallback }
+			rules = func(r core.Release) int { return policy.Evaluate(r, releasepolicy.Context{}).Fallback }
 		}
 	}
-	return stepInOrder(p, a, x, fallsBack(a)) == stepInOrder(p, b, y, fallsBack(b))
+	rcfg := s.resolverCfg()
+	step := func(r core.Release, height int) int {
+		return stepInOrder(p, r, height, fallsBack(rules(r), releaseparse.HardSubbed(r.Name), rcfg))
+	}
+	return step(a, x) == step(b, y)
 }
 
 // KeepWithinLimits reports whether a release an add recorded still meets the

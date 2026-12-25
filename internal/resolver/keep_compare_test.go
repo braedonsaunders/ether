@@ -700,7 +700,7 @@ func TestKeepRevision(t *testing.T) {
 // of a search and KeepSameQuality agree, a fallback is below all that is none, and the
 // resolution counts where the order says nothing.
 func TestStepsAreQualities(t *testing.T) {
-	names := []string{"2160p.WEB-DL.HDR.H.265", "2160p.WEB-DL.H.265", "1080p.BluRay.x264", "1080p.WEB-DL.H.264", "1080p.WEBRip.x264", "720p.WEB-DL.H.264", "WEB-DL.H.264", "WEB-DL.H.265", "BluRay.x264"}
+	names := []string{"2160p.WEB-DL.HDR.H.265", "2160p.WEB-DL.H.265", "1080p.BluRay.x264", "1080p.WEB-DL.H.264", "1080p.WEBRip.x264", "720p.WEB-DL.H.264", "WEB-DL.H.264", "WEB-DL.H.265", "BluRay.x264", "HC.1080p.BluRay.x264"}
 	hdr := []core.ReleaseRule{{ID: "r", Name: "HDR", Action: "require", Conditions: []core.ReleaseCondition{{Field: "hdr", Operator: "equals", Value: "hdr10"}}, Fallback: []core.ReleaseCondition{{Field: "protocol", Operator: "equals", Value: "torrent"}}}}
 	q := func(name string) string {
 		r := parsedRow(core.Release{Name: "The.Signal.1999." + name + "-GRP"})
@@ -712,11 +712,11 @@ func TestStepsAreQualities(t *testing.T) {
 		change func(*core.QualityProfile)
 		want   string // the places of names, best first
 	}{
-		{"an order", func(p *core.QualityProfile) { p.QualityOrder = order }, "01|2|34|5|8|67"},
-		{"no order", func(p *core.QualityProfile) { p.QualityOrder = nil }, "01|234|5|8|67"},
-		{"an order that lists little", func(p *core.QualityProfile) { p.QualityOrder = order[1:2] }, "2|01|34|5|8|67"},
-		{"an order and a fallback", func(p *core.QualityProfile) { p.QualityOrder, p.ReleaseRules = order, hdr }, "0|1|2|34|5|8|67"},
-		{"no order and a fallback", func(p *core.QualityProfile) { p.QualityOrder, p.ReleaseRules = nil, hdr }, "0|1|234|5|8|67"},
+		{"an order", func(p *core.QualityProfile) { p.QualityOrder = order }, "01|2|34|5|8|67|9"},
+		{"no order", func(p *core.QualityProfile) { p.QualityOrder = nil }, "01|234|5|8|67|9"},
+		{"an order that lists little", func(p *core.QualityProfile) { p.QualityOrder = order[1:2] }, "2|01|34|5|8|67|9"},
+		{"an order and a fallback", func(p *core.QualityProfile) { p.QualityOrder, p.ReleaseRules = order, hdr }, "0|1|2|34|5|8|67|9"},
+		{"no order and a fallback", func(p *core.QualityProfile) { p.QualityOrder, p.ReleaseRules = nil, hdr }, "0|1|234|5|8|67|9"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testCfg()

@@ -2893,9 +2893,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		langRel := withProbedAudioLanguages(rel, probedLangs)
 		policyResult := policy.Evaluate(langRel, policyContext)
 		hardSubbed := subtitles[rel.ID] || releaseparse.HardSubbed(rel.Name)
-		if rcfg.HardSubtitles != "allow" && hardSubbed {
-			policyResult.Fallback += 100
-		}
+		policyResult.Fallback = fallsBack(policyResult.Fallback, hardSubbed, rcfg)
 		ruleFallback := policyResult.Fallback
 		unverifiedLangs, audioUnverified := classifyAudioVerification(policy, policyContext, &policyResult, profile, t, langRel)
 		if (env.cacheFit || env.descriptorOnly) && audioUnverified {

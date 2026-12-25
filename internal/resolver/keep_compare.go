@@ -221,6 +221,16 @@ func stepInOrder(p core.QualityProfile, rel core.Release, height, fallback int) 
 	return core.ResolutionTier(0, height) + source - unsaid - fallback*fallen
 }
 
+// fallsBack counts what puts a release below all others that the profile takes: the rules of
+// which it meets the fallback alone, and as more than all of those subtitles that are burned
+// in, unless the settings simply allow them.
+func fallsBack(rules int, burnedIn bool, cfg config.Resolver) int {
+	if burnedIn && cfg.HardSubtitles != "allow" {
+		return rules + 100
+	}
+	return rules
+}
+
 // keepRevision counts how often a release was repaired: 1 as it first came, 2
 // for a Proper or Repack or v2, and one more for each number after it.
 func keepRevision(rel core.Release) int {

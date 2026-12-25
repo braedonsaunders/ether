@@ -56,6 +56,7 @@ func TestAsksAllOf(t *testing.T) {
 	policies := map[string]*SourcePolicy{"all": nil, "a": limit("", "a"), "a b": limit("", "a", "b"), "b c": limit("", "b", "c"), "debrid": limit(SourcesDebrid),
 		"Usenet": limit(SourcesUsenet), "debrid from a b": limit(SourcesDebrid, "a", "b"), "not a": rule("a"),
 		"a or debrid": OneOfSourcePolicies(limit("", "a"), limit(SourcesDebrid)), "all or a": OneOfSourcePolicies(nil, limit("", "a")),
+		"a or b": OneOfSourcePolicies(limit("", "a"), limit("", "b")), "debrid from a, or b": OneOfSourcePolicies(limit(SourcesDebrid, "a"), limit("", "b")),
 		"a b, and debrid": NewSourcePolicy(nil, "", &ReleaseSources{Indexers: []string{"a", "b"}}, &ReleaseSources{From: SourcesDebrid})}
 	var sources []IndexerSource
 	for _, id := range []string{"a", "b", "c", "d"} {
@@ -77,7 +78,7 @@ func TestAsksAllOf(t *testing.T) {
 			}
 		}
 	}
-	for _, yes := range [][2]string{{"a b", "a"}, {"a b", "debrid from a b"}, {"a or debrid", "a"}, {"all or a", "a"}, {"a b, and debrid", "debrid from a b"}, {"a b", "a b, and debrid"}} {
+	for _, yes := range [][2]string{{"a b", "a"}, {"a b", "debrid from a b"}, {"a or debrid", "a"}, {"all or a", "a"}, {"a b, and debrid", "debrid from a b"}, {"a b", "a b, and debrid"}, {"a or b", "a b"}, {"a or b", "debrid from a b"}, {"a or b", "a b, and debrid"}, {"debrid from a, or b", "debrid from a b"}} {
 		if !policies[yes[0]].AsksAllOf(policies[yes[1]]) {
 			t.Errorf("%s asks not all of %s", yes[0], yes[1])
 		}

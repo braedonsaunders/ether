@@ -266,6 +266,65 @@ func TestReplacedRoundsLeaveTheMemory(t *testing.T) {
 	}
 }
 
+// All rounds together have so many rows at most, the last one whatever it has; there is one
+// timer while there is a round, and none after the last, nor after the end.
+func TestRoundsAreLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var k keepRounds
+		put := func(title, rows int) {
+			k.put(&keepRound{title: core.MovieKey(int64(title)), at: time.Now(), rows: make([]core.Release, rows)}, k.gen)
+		}
+		has := func(want ...int64) {
+			t.Helper()
+			var got []int64
+			for _, r := range k.last {
+				got = append(got, r.title.TMDB())
+			}
+			if !slices.Equal(got, want) || (k.sweep != nil) != (len(want) > 0) {
+				t.Errorf("%v, a timer %v; want %v", got, k.sweep != nil, want)
+			}
+		}
+		put(1, 4000)
+		put(2, 4000)
+		put(3, 2000)
+		has(1, 2, 3)
+		put(4, 5000)
+		has(3, 4)
+		put(5, keepRoundsRows+1)
+		has(5)
+		time.Sleep(keepRoundTime / 2)
+		put(6, 0)
+		has(6)
+		time.Sleep(keepRoundTime/2 + time.Second)
+		has(6) // the timer of the one before it is over
+		k.drop()
+		has()
+		put(7, 1)
+		k.close()
+		has()
+		put(8, 1)
+		has()
+	})
+}
+
+// A round is no answer for NZBs if none were kept when it was asked, and one with nobody to
+// ask is none that anything is read of.
+func TestRoundsAndWhoWasAsked(t *testing.T) {
+	h := newKindsHouse(t, "rows")
+	q := core.KeepRound{Profile: "all", Now: time.Now()}
+	r := &keepRound{at: q.Now, usenet: false}
+	if h.keepsNZBs() == h.roundServes(r, q, core.SearchRequest{}) {
+		t.Errorf("Usenet is on %v, and it serves %v", h.keepsNZBs(), !h.keepsNZBs())
+	}
+	r.usenet = true
+	if !h.roundServes(r, q, core.SearchRequest{}) {
+		t.Error("one that nobody could be asked for is asked for again at once")
+	}
+	if q.Now = q.Now.Add(nobodyFor); h.roundServes(r, q, core.SearchRequest{}) {
+		t.Error("and never again")
+	}
+}
+
 // The versions of the tests, by the indexers that their profiles may use.
 var versionProfiles = map[string][]string{"tracker": {"tor"}, "special": {"vip"}, "both": {"tor", "vip"}, "nobody": {"gone"}}
 

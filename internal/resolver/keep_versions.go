@@ -22,8 +22,10 @@ const (
 	// keepRoundTime is how long an answer serves the other versions of its title.
 	keepRoundTime = time.Hour
 	// keepRoundsMost is how many titles have one. The versions of a title follow each other,
-	// so the last few are enough. A thousand releases take about 3 MB.
+	// so the last few are enough. A thousand releases take about 3 MB, and all of them have
+	// keepRoundsRows at most; the last title stays whatever it has, for its versions are next.
 	keepRoundsMost = 8
+	keepRoundsRows = 10_000
 )
 
 // keepRound is what the sources had for a title.
@@ -37,6 +39,7 @@ type keepRound struct {
 	coverage   *core.SearchCoverage
 	gather     *core.SearchGather
 	incomplete error
+	usenet     bool // its NZBs were kept too
 }
 
 // keepRounds are those of the last titles, the oldest first. They are no setting's: every
@@ -45,12 +48,25 @@ type keepRounds struct {
 	mu   sync.Mutex
 	last []*keepRound
 	gen  int // changes of the settings
+	// sweep is the one timer, which empties the memory an hour after the last was put there:
+	// before that whoever asks leaves out what is too old. It runs only while there is any.
+	sweep  *time.Timer
+	closed bool
+}
+
+// drops takes those out that out names.
+func (k *keepRounds) drops(out func(*keepRound) bool) {
+	k.last = slices.DeleteFunc(k.last, out)
+	if len(k.last) == 0 && k.sweep != nil {
+		k.sweep.Stop()
+		k.sweep = nil
+	}
 }
 
 func (k *keepRounds) of(title core.RatingKey, now time.Time) (r *keepRound, gen int) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.last = slices.DeleteFunc(k.last, func(r *keepRound) bool { return !now.Before(r.at.Add(keepRoundTime)) })
+	k.drops(func(r *keepRound) bool { return !now.Before(r.at.Add(keepRoundTime)) })
 	if i := slices.IndexFunc(k.last, func(r *keepRound) bool { return r.title == title }); i >= 0 {
 		r = k.last[i]
 	}
@@ -60,32 +76,53 @@ func (k *keepRounds) of(title core.RatingKey, now time.Time) (r *keepRound, gen 
 func (k *keepRounds) put(r *keepRound, gen int) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if gen != k.gen {
+	if gen != k.gen || k.closed {
 		return
 	}
 	k.last = append(slices.DeleteFunc(k.last, func(o *keepRound) bool { return o.title == r.title }), r)
-	if len(k.last) > keepRoundsMost {
+	rows := 0
+	for _, o := range k.last {
+		rows += len(o.rows)
+	}
+	for len(k.last) > 1 && (len(k.last) > keepRoundsMost || rows > keepRoundsRows) {
+		rows -= len(k.last[0].rows)
 		k.last = slices.Delete(k.last, 0, 1)
 	}
-	title, at := r.title, r.at // and not r, which would stay for as long though another took its place
-	time.AfterFunc(keepRoundTime, func() {
+	if k.sweep != nil {
+		k.sweep.Stop()
+	}
+	var sweep *time.Timer
+	sweep = time.AfterFunc(keepRoundTime, func() {
 		k.mu.Lock()
 		defer k.mu.Unlock()
-		k.last = slices.DeleteFunc(k.last, func(o *keepRound) bool { return o.title == title && o.at.Equal(at) })
+		if k.sweep == sweep {
+			k.drops(func(*keepRound) bool { return true })
+		}
 	})
+	k.sweep = sweep
 }
 
+// drop empties the memory: the settings are not what they were.
 func (k *keepRounds) drop() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.last, k.gen = nil, k.gen+1
+	k.gen++
+	k.drops(func(*keepRound) bool { return true })
+}
+
+// close is drop for good.
+func (k *keepRounds) close() {
+	k.drop()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.closed = true
 }
 
 // roundServes reports whether r answers search for the version of q: it began after the
 // version was to be searched for, all that this may ask was asked, and nothing that this
 // goes without can be asked by now.
 func (s *Service) roundServes(r *keepRound, q core.KeepRound, search core.SearchRequest) bool {
-	if r == nil || q.Since.After(r.at) || !r.search.Sources.AsksAllOf(search.Sources) {
+	if r == nil || q.Since.After(r.at) || s.keepsNZBs() && !r.usenet || !r.search.Sources.AsksAllOf(search.Sources) {
 		return false
 	}
 	asked, own := r.search, search.Sources
@@ -96,7 +133,10 @@ func (s *Service) roundServes(r *keepRound, q core.KeepRound, search core.Search
 	if s.missingOf(r, own) == nil {
 		return true
 	}
-	at, _ := r.answers.For(own).Again()
+	var at time.Time
+	if r.answers != nil { // nil: there was nobody to ask
+		at, _ = r.answers.For(own).Again()
+	}
 	if at.IsZero() {
 		at = r.at.Add(nobodyFor)
 	}
@@ -163,7 +203,7 @@ func (s *Service) askRound(ctx context.Context, title core.RatingKey, now time.T
 	ctx, coverage := core.WithSearchCoverage(core.WithoutSearchCoverage(ctx))
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, private := core.WithPrivateHashes(ctx)
-	r := &keepRound{title: title, at: now, search: search, coverage: coverage, gather: gather}
+	r := &keepRound{title: title, at: now, search: search, coverage: coverage, gather: gather, usenet: s.keepsNZBs()}
 	r.rows, r.answers, r.incomplete = s.askForTitle(ctx, search, coverage, gather)
 	r.private = private.Hashes()
 	return r
