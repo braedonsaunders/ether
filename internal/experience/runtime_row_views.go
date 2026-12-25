@@ -185,7 +185,8 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 			}
 			var keys []core.RatingKey
 			want := map[core.RatingKey][]core.RatingKey{}
-			for _, snap := range snaps {
+			asked := map[core.RatingKey]int{} // the row whose titles are asked for
+			for i, snap := range snaps {
 				if snap.Row.Collection == 0 || snap.Placement == frontend.PlacementDetail && core.IsDetailCollectionRow(snap.Row.ID) {
 					continue
 				}
@@ -197,36 +198,54 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 					continue
 				}
 				keys = append(keys, snap.Row.Collection)
-				want[snap.Row.Collection] = w
+				want[snap.Row.Collection], asked[snap.Row.Collection] = w, i
 			}
 			if len(keys) == 0 {
 				return ctx, nil
 			}
-			check := ctx
+			// A title can have left the collection since the rows were saved. Then the row
+			// stays, without it.
 			missing := map[core.RatingKey]map[core.RatingKey]bool{}
-			if slices.ContainsFunc(snaps, func(snap RowViewSnapshot) bool { return snap.saved }) {
-				check = core.WithMissingMembers(ctx, func(collection, title core.RatingKey) {
-					if missing[collection] == nil {
-						missing[collection] = map[core.RatingKey]bool{}
-					}
-					missing[collection][title] = true
+			check := core.WithMissingMembers(ctx, func(collection, title core.RatingKey) {
+				if missing[collection] == nil {
+					missing[collection] = map[core.RatingKey]bool{}
+				}
+				missing[collection][title] = true
+			})
+			leaveOut := func(i int) {
+				gone := missing[snaps[i].Row.Collection]
+				snaps[i].Entries = slices.DeleteFunc(snaps[i].Entries, func(ref core.NeutralEntryRef) bool {
+					key, err := core.ParseRatingKey(ref.ID)
+					return err == nil && gone[key]
 				})
+			}
+			saved := slices.ContainsFunc(snaps, func(snap RowViewSnapshot) bool { return snap.saved })
+			if !saved {
+				check = ctx
 			}
 			cols, matched, err := checker.CheckMembersBatch(check, u, keys, want, rowViewMemberScanLimit)
 			if err != nil {
 				return nil, err
 			}
 			for i := range snaps {
-				gone := missing[snaps[i].Row.Collection]
-				if len(gone) == 0 {
+				collection := snaps[i].Row.Collection
+				first, there := asked[collection]
+				if !saved || !there {
 					continue
 				}
-				// A title has left the collection since. The row stays, without it.
-				snaps[i].Entries = slices.DeleteFunc(snaps[i].Entries, func(ref core.NeutralEntryRef) bool {
-					key, err := core.ParseRatingKey(ref.ID)
-					return err == nil && gone[key]
-				})
-				want[snaps[i].Row.Collection], _ = rowViewMemberKeys(snaps[i].Entries)
+				if i == first {
+					leaveOut(i)
+					want[collection], _ = rowViewMemberKeys(snaps[i].Entries)
+					continue
+				}
+				// Another row of the same collection has titles of its own. They are asked
+				// for by themselves here, and its proof is its own (ValidRow).
+				if w, valid := rowViewMemberKeys(snaps[i].Entries); valid {
+					if _, _, err := checker.CheckMembersBatch(check, u, []core.RatingKey{collection}, map[core.RatingKey][]core.RatingKey{collection: w}, rowViewMemberScanLimit); err != nil {
+						return nil, err
+					}
+					leaveOut(i)
+				}
 			}
 			return context.WithValue(ctx, rowCollectionBatchKey{}, rowCollectionBatchProof{
 				viewer:  u,

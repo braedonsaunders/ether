@@ -114,6 +114,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 		name       string
 		change     func(*testing.T, *world)
 		mixed, col []string // what the rows show
+		other      []string // and another row of the same collection
 		made       int      // rows are made for this opening
 		later      int      // and behind it
 	}{
@@ -126,6 +127,8 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 		}, mixed: without(names(1, 10), "Film 3"), col: names(11, 20)},
 		{name: "a title can't be played now", change: func(_ *testing.T, w *world) { w.unavailable[core.MovieKey(12)] = true }, mixed: names(1, 10), col: without(names(11, 20), "Film 12")},
 		{name: "a title has left the collection", change: func(_ *testing.T, w *world) { delete(w.collections.members, core.MovieKey(12)) }, mixed: names(1, 10), col: without(names(11, 20), "Film 12")},
+		{name: "a title of the second row has left the collection", change: func(_ *testing.T, w *world) { delete(w.collections.members, core.MovieKey(23)) }, mixed: names(1, 10), col: names(11, 20),
+			other: []string{"Film 25", "Film 24", "Film 22", "Film 21", "Film 20", "Film 19", "Film 18", "Film 17", "Film 16"}},
 		{name: "all titles have left the collection", change: func(_ *testing.T, w *world) { clear(w.collections.members) }, mixed: names(1, 10)},
 		{name: "the collection is not theirs any more", change: func(_ *testing.T, w *world) { w.collections.hidden = true }, mixed: names(1, 10)},
 		{name: "a lower limit", change: func(_ *testing.T, w *world) { w.viewer.MaxContentRating = "G" }, made: 1},
@@ -144,7 +147,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 						t.Fatal(err)
 					}
 				}}
-			for i := range 20 {
+			for i := range 25 {
 				key := core.MovieKey(int64(i + 1))
 				w.titles[key] = core.Title{Key: key, Type: core.TypeMovie, Title: fmt.Sprint("Film ", i+1), ContentRating: "G", Released: time.Now().Add(-time.Hour)}
 				w.collections.members[key] = true
@@ -182,7 +185,13 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 					Situation: func(frontend.RowRequest) core.HomeSituation { return core.HomeSituation{Now: now} },
 					Snapshot: func(context.Context, frontend.RowRequest, core.HomeSituation) ([]frontend.Row, error) {
 						made++
-						rows := []frontend.Row{{ID: "mixed", Kind: "taste", Title: "Mixed", Purpose: frontend.RowRecommendation}, {ID: "col", Kind: "collection", Title: "Collection", Purpose: frontend.RowRecommendation, Collection: collection}}
+						rows := []frontend.Row{{ID: "mixed", Kind: "taste", Title: "Mixed", Purpose: frontend.RowRecommendation}, {ID: "col", Kind: "collection", Title: "Collection", Purpose: frontend.RowRecommendation, Collection: collection},
+							{ID: "other", Kind: "collection", Title: "The same in another order", Purpose: frontend.RowRecommendation, Collection: collection}}
+						for i := 25; i > 15; i-- {
+							if title, ok := w.titles[core.MovieKey(int64(i))]; ok {
+								rows[2].Entries = append(rows[2].Entries, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &title})
+							}
+						}
 						for i := range 20 {
 							if title, ok := w.titles[core.MovieKey(int64(i+1))]; ok {
 								rows[i/10].Entries = append(rows[i/10].Entries, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &title})
@@ -238,6 +247,9 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 			shown, pending := open(service)
 			if made != tc.made && tc.later == 0 || pending != (tc.later > 0) {
 				t.Errorf("made %d times for it, want %d; pending %t", made, tc.made, pending)
+			}
+			if tc.other != nil && !slices.Equal(shown["other"], tc.other) {
+				t.Errorf("the other row of the collection: %v, want %v", shown["other"], tc.other)
 			}
 			if tc.mixed != nil && !slices.Equal(shown["mixed"], tc.mixed) || tc.mixed != nil && !slices.Equal(shown["col"], tc.col) {
 				t.Errorf("shown:\n%s\nwant:\n%s\n%s", strings.ReplaceAll(fmt.Sprint(shown), "] ", "]\n"), tc.mixed, tc.col)
