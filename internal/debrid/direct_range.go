@@ -360,9 +360,13 @@ func (f *remoteFile) reserveRequest() int64 {
 // the player asks for no more before the end of his range. Until then the last of
 // them runs alone while connections are free that the film needs.
 func (f *remoteFile) reservePast(ctx context.Context, idx, end int64) {
-	// With one connection none is free. With several viewers a free one belongs to
-	// the one who has less.
-	if limit, _, _ := f.directCapacity(); limit < 2 || f.isRateLimited() || !f.slowConnections() || f.e.directRanges.Load() > 1 {
+	// Where only one connection is allowed none is free, and yet this stays: the
+	// reserve then holds the player's next bytes, and he takes them over with his own
+	// request. Without it read-ahead holds the first 8 MB of his next range, and his
+	// request for the rest can get the only connection before that: the player waited
+	// 15 seconds for one read, in a third of the test's runs.
+	// With several viewers a free connection belongs to the one who has less.
+	if f.isRateLimited() || !f.slowConnections() || f.e.directRanges.Load() > 1 {
 		return
 	}
 	f.bmu.Lock()

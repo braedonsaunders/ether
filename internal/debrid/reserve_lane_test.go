@@ -126,16 +126,17 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 	const mbit = 1e6 / 8
 	for name, tc := range map[string]struct {
 		provider     string
-		connections  int     // the owner's limit, 0 for automatic
-		perConn      float64 // Mbit/s
-		film         float64 // Mbit/s
-		second       bool    // another viewer of the same file
-		apart        bool    // or of another one
-		other        bool    // Ether reads another film ahead on the same host
-		download     bool    // somebody downloads another film from the same host
-		jump         bool    // the player jumps inside the reserve
-		requests     int     // at most
-		keepsReserve bool    // no request ends early, but for the last of each reserve
+		connections  int           // the owner's limit, 0 for automatic
+		perConn      float64       // Mbit/s
+		film         float64       // Mbit/s
+		second       bool          // another viewer of the same file
+		apart        bool          // or of another one
+		other        bool          // Ether reads another film ahead on the same host
+		download     bool          // somebody downloads another film from the same host
+		jump         bool          // the player jumps inside the reserve
+		requests     int           // at most
+		wait         time.Duration // the player's longest for one read
+		keepsReserve bool          // no request ends early, but for the last of each reserve
 	}{
 		"slow connections":                 {provider: "realdebrid", perConn: 14, film: 28, requests: 28},
 		"slow connections, TorBox":         {provider: "torbox", perConn: 14, film: 24, requests: 28},
@@ -144,7 +145,7 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 		"two viewers of two films, TorBox": {provider: "torbox", perConn: 14, film: 16.5, second: true, apart: true, requests: 50},
 		"another film is read ahead":       {provider: "realdebrid", perConn: 14, film: 31, other: true, requests: 40},
 		"another film is downloaded":       {provider: "realdebrid", perConn: 14, film: 28, download: true, requests: 100},
-		"one connection":                   {provider: "realdebrid", connections: 1, perConn: 14, film: 12, requests: 8, keepsReserve: true},
+		"one connection":                   {provider: "realdebrid", connections: 1, perConn: 14, film: 12, requests: 12, wait: time.Second, keepsReserve: true},
 		"connections faster than films":    {provider: "realdebrid", perConn: 60, film: 28, requests: 24, keepsReserve: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -178,6 +179,7 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 					engine.Close()
 					time.Sleep(10 * time.Second) // requests in flight end
 				}()
+				var longest atomic.Int64
 				play := func(id string, from int64) error {
 					opened, err := engine.Open(ctx, id, raw)
 					if err != nil {
@@ -199,7 +201,13 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 						rctx, done := src.WithDirectRange(ctx, from, span)
 						for off := from; off < from+span; off += int64(len(buf)) {
 							window.Observe(off)
-							if n, err := src.ReadAtContext(rctx, buf, off); n != len(buf) {
+							asked := time.Now()
+							n, err := src.ReadAtContext(rctx, buf, off)
+							waited := int64(time.Since(asked))
+							for most := longest.Load(); waited > most && !longest.CompareAndSwap(most, waited); {
+								most = longest.Load()
+							}
+							if n != len(buf) {
 								done()
 								return fmt.Errorf("read %d bytes at %d: %w", n, off, err)
 							}
@@ -279,6 +287,10 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 				defer cdn.mu.Unlock()
 				if err := failed.Load(); err != nil {
 					t.Error(*err)
+				}
+				// The speed on average doesn't show that something else came first.
+				if waited := time.Duration(longest.Load()); tc.wait > 0 && waited > tc.wait {
+					t.Errorf("the player waited %v for one read", waited)
 				}
 				if cdn.requests > tc.requests || tc.keepsReserve && cdn.endedEarly > 2 {
 					t.Errorf("%d requests, %d ended early", cdn.requests, cdn.endedEarly)
