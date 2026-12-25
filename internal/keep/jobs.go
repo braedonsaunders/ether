@@ -544,7 +544,11 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 		return Job{}, fmt.Errorf("keep: job lease expired: %w", ErrStale)
 	}
 	if !s.stepAt.IsZero() && (j.Status == JobQueued || j.Status == JobParked && j.Park == "") {
+		again := j.LooksAgain()
 		j.RetryAt, j.WaitUntil = s.afterWrite(j.RetryAt, at), s.afterWrite(j.WaitUntil, at)
+		if again {
+			j.ResumeRelease = WithAgainAt(j.ResumeRelease, j.WaitUntil)
+		}
 	}
 	if err := validateJob(j, at, current.Adds); err != nil {
 		return Job{}, err
