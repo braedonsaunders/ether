@@ -1049,7 +1049,8 @@ type PlayingCopy struct {
 }
 
 // ReleaseCacheState describes the indexed local segments for one release. With files
-// in several parts (SegmentPart) Bytes is of the part that holds most.
+// in several parts (SegmentPart) Bytes is of the part that holds most. A shared cache does
+// not count them apart: it only never says that one of them is whole.
 type ReleaseCacheState struct {
 	Bytes, Size int64
 	LastPlayed  time.Time

@@ -2,9 +2,11 @@ package segcache
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Two files of one release lie in parts of their own. Each is counted by itself, and
@@ -88,5 +90,88 @@ func TestFilesInPartsOfARelease(t *testing.T) {
 		if n := c.ReleaseBytes("film") + c.PartBytes("film", 0) + c.PartBytes("film", last); n != 0 || c.Has("film", 0) || c.Has("film", last) {
 			t.Errorf("%s: %d bytes are left", name, n)
 		}
+	}
+}
+
+// How much a file has is asked at the start of a Play. In a shared cache that adds rows up
+// only where a release has files in several parts, and finds them by the key.
+func TestPartOfARelease(t *testing.T) {
+	db := store.OpenTest(t)
+	c, err := OpenShared(t.TempDir(), 0, db, "node", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	const size, said = 100, 12345 // what the release's row is made to say
+	one, two := core.PartSegment(5, 0), core.PartSegment(9, 0)
+	for _, tc := range []struct {
+		name  string
+		parts map[int]int // first block of a part: how many
+		want  map[int]int64
+		whole bool // for all that the state says
+	}{
+		{"an ordinary file", map[int]int{0: 3}, map[int]int64{0: said, one: 0}, true},
+		{"a kept one", map[int]int{one: 3}, map[int]int64{one: said, 0: 0, two: 0}, true},
+		{"both", map[int]int{0: 3, one: 2}, map[int]int64{0: 3 * size, one: 2 * size, two: 0}, false},
+		{"two kept ones", map[int]int{one: 1, two: 2}, map[int]int64{one: size, two: 2 * size, 0: 0}, false},
+		{"none", nil, map[int]int64{0: 0, one: 0}, false},
+	} {
+		c.RecordPlay(tc.name, "Film", said)
+		for from, n := range tc.parts {
+			for i := range n {
+				mustPut(t, c, tc.name, from+i, payload(tc.name, i, 0, size))
+			}
+		}
+		if len(tc.parts) > 0 {
+			if _, err := db.ExecContext(t.Context(), `UPDATE segcache_releases SET bytes=? WHERE release_id=?`, said, tc.name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for seg, want := range tc.want {
+			if got := c.PartBytes(tc.name, seg+1); got != want {
+				t.Errorf("%s, part %d: %d bytes, want %d", tc.name, core.SegmentPart(seg), got, want)
+			}
+		}
+		if s := c.ReleaseCacheStates(t.Context(), []string{tc.name})[tc.name]; (s.Bytes >= s.Size) != tc.whole || s.Size != said {
+			t.Errorf("%s: state %+v", tc.name, s)
+		}
+	}
+
+	explain := "EXPLAIN QUERY PLAN "
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if store.DialectOf(db) == store.Postgres {
+		explain = "EXPLAIN "
+		if _, err := tx.ExecContext(t.Context(), `SET LOCAL enable_seqscan = off`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := tx.QueryContext(t.Context(), explain+partBytesSQL, "both", 0, "both", one, "both", "both", 0, one)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		into := make([]any, len(columns))
+		for i := range into {
+			into[i] = new(any)
+		}
+		into[len(into)-1] = &line
+		if err := rows.Scan(into...); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(line + "\n")
+	}
+	if err := rows.Err(); err != nil || plan.Len() == 0 || strings.Contains(plan.String(), "SCAN segcache") || strings.Contains(plan.String(), "Seq Scan") {
+		t.Errorf("%v, not by the key:\n%s", err, plan.String())
 	}
 }
