@@ -610,6 +610,65 @@ func TestThumbnailsInspectorCoverageAndSeekIslands(t *testing.T) {
 	}
 }
 
+// The slots an app is told of are those that a sheet has a frame of its own
+// for, wherever they lie.
+func TestThumbnailsSlots(t *testing.T) {
+	const sec = time.Second
+	duration := 45*time.Minute + 5*sec // 271 slots
+	for _, c := range []struct {
+		name          string
+		frames, times []time.Duration // times are the frames that slots show
+	}{
+		{"none", nil, nil},
+		{"the first", []time.Duration{0}, nil},
+		{"after a resume", []time.Duration{40 * time.Minute, 40*time.Minute + 10*sec, 41 * time.Minute}, nil},
+		{"every 30 seconds", []time.Duration{0, 30 * sec, 60 * sec, 90 * sec}, nil},
+		{"the last", []time.Duration{45 * time.Minute}, nil},
+		{"keyframes beside the grid", []time.Duration{3 * sec, 18 * sec, 20 * sec, 41 * sec}, nil},
+		{"slots that share a keyframe", []time.Duration{2 * sec, 18 * sec, 47 * sec}, []time.Duration{-1, 2 * sec, 18 * sec, 18 * sec, 40 * sec}},
+		{"a frame that no slot shows", []time.Duration{2 * sec, 27 * sec}, []time.Duration{-1, 2 * sec, 18 * sec, -1, 40 * sec}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			th := newTestThumbs(t, &thumbFake{endAt: -1}, nil)
+			th.SetTrickplayFallback("film", fakeJPEG(10, 48))
+			put := func(times []time.Duration, frames ...time.Duration) {
+				th.mu.Lock()
+				defer th.mu.Unlock()
+				e := th.entries["film"]
+				for _, at := range frames {
+					e.frames[at] = fakeJPEG(1, 48)
+				}
+				e.slotTimes = times
+				th.bumpRevisionLocked(e)
+			}
+			check := func(duration time.Duration) {
+				t.Helper()
+				state, _ := th.TrickplayState("film", duration)
+				var want []byte
+				th.mu.Lock()
+				for slot := range core.TrickplayCellCount(duration, th.interval) {
+					if len(th.entries["film"].realFrameLocked(slot)) != 0 {
+						for len(want) <= slot/8 {
+							want = append(want, 0)
+						}
+						want[slot/8] |= 1 << (slot % 8)
+					}
+				}
+				th.mu.Unlock()
+				if !bytes.Equal(state.Slots, want) {
+					t.Errorf("%08b, want %08b", state.Slots, want)
+				}
+			}
+			check(duration)
+			put(c.times, c.frames...)
+			check(duration)
+			put(c.times, 20*time.Minute)
+			check(duration)
+			check(15 * sec) // the title turns out shorter
+		})
+	}
+}
+
 type previewBatchRunner struct {
 	commands []Command
 	failCopy bool

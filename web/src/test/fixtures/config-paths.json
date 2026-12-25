@@ -497,6 +497,7 @@
   "transcode.rtxVideo.sourceMaxHeight",
   "transcode.rtxVideo.targetMaxHeight",
   "transcode.seekPreviews",
+  "transcode.seekPreviewsNearby",
   "transcode.spikeGovernor",
   "transcode.spikeMarginPercent",
   "transcode.tempDir",

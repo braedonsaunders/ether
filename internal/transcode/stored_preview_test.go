@@ -3,6 +3,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/jpeg"
 	"os"
@@ -170,4 +171,110 @@ func TestStoredPreviewReadsTheFilmOnce(t *testing.T) {
 	if got := store.StoredTrickplayIndex(next); got != path || looks != 2 || len(store.storedPaths) != 1 {
 		t.Fatalf("the next playback: index %q, %d reads, %d remembered", got, looks, len(store.storedPaths))
 	}
+}
+
+// localSeekRunner answers each seek in a local file with a frame of its own size.
+type localSeekRunner struct{ seeks int }
+
+func (r *localSeekRunner) Start(Command) (Process, error) { return nil, errors.New("unexpected") }
+
+func (r *localSeekRunner) Run(_ context.Context, cmd Command) error {
+	r.seeks++
+	return jpeg.Encode(cmd.Stdout, image.NewRGBA(image.Rect(0, 0, 8, 8)), nil)
+}
+
+// A place that somebody points at is answered from the stored preview, and
+// nothing is made ahead of time for a local file. The preview can turn up and
+// go away while the file plays: the places stay the same ones.
+func TestStoredPreviewAnswersAPointedPlace(t *testing.T) {
+	const duration = 10 * time.Minute
+	var frame bytes.Buffer
+	if err := jpeg.Encode(&frame, image.NewRGBA(image.Rect(0, 0, 16, 16)), nil); err != nil {
+		t.Fatal(err)
+	}
+	var frames []BIFFrame
+	for at := time.Duration(0); at < duration; at += 2 * time.Second {
+		frames = append(frames, BIFFrame{Time: at, JPEG: frame.Bytes()})
+	}
+	index, err := MarshalBIF(frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	every := bytes.Repeat([]byte{0xff}, 8)
+	every[7] = 0x0f // 60 places
+	type fixture struct {
+		store  *Thumbnails
+		runner *localSeekRunner
+		path   string
+		point  func(slot int) // as a sheet read with a place does, a report of the play before it
+		slots  func() []byte
+	}
+	start := func(t *testing.T) fixture {
+		f := fixture{runner: &localSeekRunner{}, path: filepath.Join(t.TempDir(), "index-sd.bif")}
+		unexpected := func() { t.Error("something was looked for ahead of time") }
+		f.store = NewThumbnails(ThumbOptions{Runner: f.runner, FFmpeg: "ffmpeg", CacheDir: t.TempDir(), OnDemand: true,
+			PreviewInput:  func(_ context.Context, input string) (string, func(), error) { return input, func() {}, nil },
+			StoredPreview: func(string) string { return f.path },
+			Ahead: PreviewAhead{Spacing: 10 * time.Second,
+				MayWork:   func(*core.StreamInfo) bool { unexpected(); return false },
+				HeldParts: func(string) int { unexpected(); return 0 },
+				Held:      func(string) (func(time.Duration) bool, bool) { unexpected(); return nil, false },
+				HeldInput: func(context.Context, string, time.Duration) (string, func(), error) {
+					unexpected()
+					return "", func() {}, errors.New("unexpected")
+				},
+			}})
+		t.Cleanup(func() { _ = f.store.Close() })
+		src := core.TrickplaySource{ReleaseID: "key", InputURL: "http://example.test/video", LocalLifetime: t.Context(), Info: core.MediaInfo{
+			Duration: duration, KeyframesSource: core.KeyframeIndexMKVCues, Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080}}}}
+		f.point = func(slot int) {
+			played := src
+			played.AvailableUntil = time.Minute
+			f.store.EnsureTrickplay(t.Context(), played)
+			for _, req := range []core.TrickplayRequest{{Start: time.Duration(slot) * 10 * time.Second, Slots: 1, Pointed: true},
+				{Start: time.Duration(slot-slot%10) * 10 * time.Second, Slots: 10, Pointed: true}} {
+				asked := src
+				asked.Request = &req
+				f.store.RequestTrickplay(t.Context(), asked)
+				f.store.wg.Wait()
+			}
+		}
+		f.slots = func() []byte { state, _ := f.store.TrickplayState("key", duration); return state.Slots }
+		return f
+	}
+	t.Run("stored from the beginning", func(t *testing.T) {
+		f := start(t)
+		if err := os.WriteFile(f.path, index, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.point(37)
+		if f.runner.seeks != 0 || !bytes.Equal(f.slots(), every) {
+			t.Fatalf("%d seeks in the film, places %x", f.runner.seeks, f.slots())
+		}
+	})
+	t.Run("stored while it plays, and gone again", func(t *testing.T) {
+		f := start(t)
+		f.point(13)
+		if want := []byte{0, 0xfc, 0x0f}; f.runner.seeks != 10 || !bytes.Equal(bytes.TrimRight(f.slots(), "\x00"), want) {
+			t.Fatalf("%d seeks in the film, places %x, want %x", f.runner.seeks, f.slots(), want)
+		}
+		own, _ := f.store.TrickplayFrame("key", 130*time.Second)
+		if err := os.WriteFile(f.path, index, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.point(37)
+		kept, _ := f.store.TrickplayFrame("key", 130*time.Second)
+		if f.runner.seeks != 10 || !bytes.Equal(f.slots(), every) || !bytes.Equal(own, kept) {
+			t.Fatalf("%d seeks in the film, places %x, the frame that was there stays: %v", f.runner.seeks, f.slots(), bytes.Equal(own, kept))
+		}
+		if err := os.Remove(f.path); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := f.store.TrickplayState("key", duration)
+		f.point(52)
+		after, _ := f.store.TrickplayState("key", duration)
+		if f.runner.seeks != 10 || !bytes.Equal(f.slots(), every) || before.Revision != after.Revision {
+			t.Fatalf("%d seeks in the film, places %x, revision %d then %d", f.runner.seeks, f.slots(), before.Revision, after.Revision)
+		}
+	})
 }

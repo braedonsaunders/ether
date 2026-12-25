@@ -1,0 +1,165 @@
+package playback
+
+import (
+	"context"
+	"runtime/debug"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// Previews from bytes that playback has already brought here. Nothing in this
+// file can reach the title's service: every read goes through
+// core.HeldReaderAt.
+
+// HeldParts is a number that changes when more of a title gets here.
+func (m *Manager) HeldParts(input string) int {
+	g := m.generationFor(input)
+	if g == nil || !g.acquire() {
+		return 0
+	}
+	defer g.release()
+	if src, ok := g.src.(core.HeldReaderAt); ok {
+		return src.HeldParts()
+	}
+	return 0
+}
+
+// HeldPreviews returns the question whether the frame for a time (title time)
+// can be made from what is here, or nil when no frame of the title can be. It
+// asks indexes only and reads nothing. busy: a preview somebody asked for is
+// reading the title's setup, so nil says nothing about the title.
+func (m *Manager) HeldPreviews(input string) (has func(at time.Duration) bool, busy bool) {
+	g := m.generationFor(input)
+	if g == nil || !g.acquire() {
+		return nil, false
+	}
+	defer g.release()
+	src, ok := g.src.(core.HeldReaderAt)
+	index := g.previewIndex()
+	if !ok || len(index.points) == 0 {
+		return nil, false
+	}
+	if here, busy := g.heldPreviewHead(src, index); !here {
+		return nil, busy
+	}
+	return func(at time.Duration) bool {
+		off, length, ok := index.heldSpan(at)
+		if !ok || !g.acquire() {
+			return false
+		}
+		defer g.release()
+		return src.HeldFrom(off, length) >= length
+	}, false
+}
+
+// heldSpan is what a frame ahead of time is made from. An MP4 with a sync
+// sample table says how long the frame is. The others get everything up to
+// the next keyframe, as much as one preview may read.
+func (x previewIndex) heldSpan(at time.Duration) (off, length int64, ok bool) {
+	point, end, ok := x.at(at)
+	if !ok {
+		return 0, 0, false
+	}
+	if x.source == core.KeyframeIndexMP4STSS {
+		return point.Offset, int64(point.SampleSize), point.SampleSize > 0 && int64(point.SampleSize) <= previewSpanLimit
+	}
+	return point.Offset, min(end-point.Offset, previewReadBudget), true
+}
+
+// heldPreviewHead reports whether the decoder setup is known, or all here. It
+// does not wait for a preview that is reading it: busy.
+func (g *generation) heldPreviewHead(src core.HeldReaderAt, index previewIndex) (here, busy bool) {
+	switch index.source {
+	case core.KeyframeIndexMP4STSS:
+		return true, false // the title's own headers
+	case core.KeyframeIndexMKVCues, core.KeyframeIndexMP4SIDX:
+	default:
+		return false, false
+	}
+	if g.preview.isOdd() {
+		return false, false
+	}
+	if !g.preview.headMu.TryLock() {
+		return false, true
+	}
+	defer g.preview.headMu.Unlock()
+	limit := min(index.points[0].Offset, indexedHeaderLimit)
+	return g.preview.head != nil || src.HeldFrom(0, limit) >= limit, false
+}
+
+// HeldPreviewInput offers the indexed keyframe at or before at (title time)
+// from what is here. For an MP4 with a sync sample table that is the title's
+// file with only this sample in it, for the others a file of its own, as from
+// IndexedPreviewInput. It returns core.ErrNotAvailable when a part is missing.
+func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+	g := m.generationFor(input)
+	if g == nil || !g.acquire() {
+		return "", nil, core.ErrNotAvailable
+	}
+	defer g.release()
+	reading, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if g.ctx != nil {
+		defer context.AfterFunc(g.ctx, cancel)()
+	}
+	index := g.previewIndex()
+	off, length, ok := index.heldSpan(at)
+	if !ok {
+		return "", nil, core.ErrNotAvailable
+	}
+	if index.source == core.KeyframeIndexMP4STSS {
+		sample, err := readHeldSpan(reading, g, off, length)
+		if err != nil {
+			return "", nil, err
+		}
+		url, _, release, err := m.scopedBackgroundInput(ctx, input, sample, off, previewReadBudget, false, false, false)
+		return url, release, err
+	}
+	clip, err := m.heldPreviewClip(reading, g, index, at)
+	if err != nil {
+		return "", nil, err
+	}
+	return m.newPreviewInput(ctx, input, clip)
+}
+
+// heldPreviewClip is previewClip for a frame nobody has asked for. What it
+// finds out stays with it: these frames come from around the viewer, and an
+// estimate made from them would be wrong for the rest of the title.
+func (m *Manager) heldPreviewClip(ctx context.Context, g *generation, index previewIndex, at time.Duration) (clip []byte, err error) {
+	point, _, _ := index.at(at)
+	off, length, ok := index.heldSpan(at)
+	if !ok || g.preview.isOdd() || !g.preview.headMu.TryLock() {
+		return nil, core.ErrNotAvailable
+	}
+	defer g.preview.headMu.Unlock()
+	defer func() {
+		// As in readPreviewClip: the bytes come from strangers.
+		if cause := recover(); cause != nil {
+			m.log.Error("seek preview layout panicked", "session", g.sess.id, "offset", off, "panic", cause, "stack", string(debug.Stack()))
+			clip, err = nil, errPreviewLayout
+		}
+	}()
+	head, err := g.previewHeadLocked(ctx, index.points[0].Offset, index.source == core.KeyframeIndexMP4SIDX, readHeldSpan)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readHeldSpan(ctx, g, off, length)
+	if err != nil {
+		return nil, err
+	}
+	if clip, _, err = head.clip(data, point.Time); clip == nil && err == nil {
+		err = core.ErrNotAvailable // longer than a preview may read
+	}
+	return clip, err
+}
+
+func readHeldSpan(ctx context.Context, g *generation, off, length int64) ([]byte, error) {
+	src, ok := g.src.(core.HeldReaderAt)
+	if !ok {
+		return nil, core.ErrNotAvailable
+	}
+	buf := make([]byte, length)
+	n, err := src.ReadHeldAtContext(ctx, buf, off)
+	return buf[:n], err
+}

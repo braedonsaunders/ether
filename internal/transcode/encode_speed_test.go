@@ -183,3 +183,24 @@ func TestEncodeSpeedWindowLimits(t *testing.T) {
 		}
 	})
 }
+
+func TestEncodeBehind(t *testing.T) {
+	const second = time.Second
+	f := newEncodeSpeedFixture(core.ProtocolHLS)
+	behind := func(at time.Duration, want bool) {
+		t.Helper()
+		f.now = f.r.started.Add(at)
+		if f.s.m.roomForPreviewAhead(true) == want || f.s.m.roomForPreviewAhead(false) == want {
+			t.Errorf("room for a preview after %s: %v", at, want)
+		}
+	}
+	behind(second, false)
+	f.sample(2*second, 4*second)
+	f.sample(4*second, 8*second)
+	behind(4*second, false)
+	f.sample(6*second, 9*second)
+	behind(6*second, true) // at the first slow sample
+	f.sample(8*second, 13*second)
+	behind(35*second, true)
+	behind(36*second, false)
+}

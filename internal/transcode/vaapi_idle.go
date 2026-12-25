@@ -97,6 +97,13 @@ func (g *calibrationGate) beginEncode() func() {
 	}
 }
 
+// measuring reports whether an analysis has the node to itself.
+func (g *calibrationGate) measuring() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.drained != nil
+}
+
 func (g *calibrationGate) waitIdle(ctx context.Context) (context.Context, func() bool) {
 	return g.waitIdleFor(ctx, true)
 }

@@ -55,16 +55,22 @@ func TestSeekPreviewUsesBoundedHTTPRanges(t *testing.T) {
 	if !strings.Contains(string(help), "-initial_request_size") || !strings.Contains(string(help), "-request_size") {
 		t.Skip("ffmpeg has no bounded HTTP request options")
 	}
-	e.genAt(t, "320x240", "preview.mp4", 10, "-c:v", "libx264", "-g", "24", "-c:a", "aac")
+	e.genAt(t, "1280x720", "preview.mp4", 10, "-vf", "noise=alls=60:allf=t", "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "aac")
 	files := http.FileServer(http.Dir(e.dir))
-	var requested atomic.Int64
+	// FFmpeg's own seeks go in steps. A packet whose size the index tells is
+	// one range, however long it is.
+	const step = 256 << 10
+	var longest atomic.Int64
+	longest.Store(step)
+	var requested, requests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var start, end int64
-		if n, _ := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); n != 2 || end < start || end-start >= 256<<10 {
+		if n, _ := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); n != 2 || end < start || end-start >= longest.Load() {
 			http.Error(w, "preview requires a bounded range", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
 		requested.Add(end - start + 1)
+		requests.Add(1)
 		files.ServeHTTP(w, r)
 	}))
 	defer server.Close()
@@ -113,13 +119,21 @@ func TestSeekPreviewUsesBoundedHTTPRanges(t *testing.T) {
 	targets = append(targets, targets[0]) // Two slots sharing a keyframe read it only once.
 	info.KeyframesSource = core.KeyframeIndexMP4STSS
 	src.Info = *info
+	if want <= 3*step {
+		t.Fatalf("keyframes of %d bytes fit into the steps of a seek", want/3)
+	}
+	longest.Store(previewPacketLimit)
 	requested.Store(0)
+	requests.Store(0)
 	jpegs, err := thumbs.extractPreviews(t.Context(), src, targets)
 	if err != nil || len(jpegs) != len(targets) {
 		t.Fatalf("indexed packet previews: %d JPEGs: %v", len(jpegs), err)
 	}
 	if got := requested.Load(); got != want {
 		t.Fatalf("indexed previews fetched %d bytes, want just the %d sync sample bytes", got, want)
+	}
+	if got := requests.Load(); got != 3 {
+		t.Fatalf("%d requests for three keyframes", got)
 	}
 	for i, frame := range jpegs {
 		if !IsJPEG(frame) {

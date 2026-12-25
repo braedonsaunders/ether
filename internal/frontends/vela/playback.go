@@ -153,6 +153,8 @@ type playSession struct {
 	multiviewTile                            int
 	trickplayCurrent                         trickplayOfferKey
 	trickplayPublished                       trickplayOfferKey
+	trickplayPointed                         int // 1 + the slot somebody last asked for, until it is told
+	trickplayPointedTold                     time.Time
 	trickplayLastPublish                     time.Time
 	trickplayGenerating                      bool
 	trickplayRefreshSeq, trickplayAppliedSeq uint64
@@ -873,6 +875,9 @@ func (s *playSession) publishPlanState(kind string) {
 	if kind == "plan" {
 		s.lastPlanEvent = time.Now()
 		if s.trickplayCurrent != s.trickplayPublished {
+			if s.trickplayPointedReadyLocked() {
+				s.trickplayPointed, s.trickplayPointedTold = 0, s.lastPlanEvent
+			}
 			s.trickplayPublished = s.trickplayCurrent
 			s.trickplayLastPublish = s.lastPlanEvent
 		}

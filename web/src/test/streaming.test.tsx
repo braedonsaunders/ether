@@ -1614,4 +1614,31 @@ describe("Playback", () => {
       },
     });
   });
+
+  it("stores the distance between thumbnails made ahead of time, and greys it out without seek previews", async () => {
+    const { fake } = renderApp("/playback/transcoding");
+    const nearby = await screen.findByRole(
+      "button",
+      { name: "Thumbnails around where you are" },
+      WAIT,
+    );
+    expect(nearby).toHaveTextContent("Every 10 seconds");
+    expect(nearby).toBeEnabled();
+    expect(screen.getByText(/playing always goes first/)).toBeInTheDocument();
+    await choose("Thumbnails around where you are", "Off");
+    expect(nearby).toHaveTextContent("Off");
+
+    const previews = screen.getByRole("switch", { name: "Seek previews" });
+    fireEvent.click(previews);
+    expect(nearby).toBeDisabled();
+    fireEvent.click(previews);
+    expect(nearby).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/transcode")).toHaveLength(1), WAIT);
+    expect(calls(fake, "PUT", "/config/transcode")[0]!.body).toMatchObject({
+      seekPreviews: true,
+      seekPreviewsNearby: 0,
+    });
+  });
 });

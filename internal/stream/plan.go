@@ -183,6 +183,10 @@ func (p *plan) layout() *layout {
 func (p *plan) isVerified(vol int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.isVerifiedLocked(vol)
+}
+
+func (p *plan) isVerifiedLocked(vol int) bool {
 	if p.uniformRAR {
 		return vol < p.rarHead || vol >= p.rarTail
 	}
@@ -242,6 +246,10 @@ func (p *plan) hasRARGap() bool {
 func (p *plan) beforeRARGap(from, to int64) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.beforeRARGapLocked(from, to)
+}
+
+func (p *plan) beforeRARGapLocked(from, to int64) int64 {
 	if !p.rarGap {
 		return to
 	}
@@ -251,6 +259,24 @@ func (p *plan) beforeRARGap(from, to int64) int64 {
 		return to
 	}
 	return min(to, max(from, gap.inner))
+}
+
+// heldPieces maps [from, to) as far as the layout knows it for sure, up to the
+// first volume that a read would have to look at. All in one step: resolving
+// an archive replaces the layout, takes the gap away and makes volumes checked.
+func (p *plan) heldPieces(from, to int64) []piece {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lay == nil {
+		return nil
+	}
+	pieces := p.lay.pieces(from, p.beforeRARGapLocked(from, to)-from)
+	for i, pc := range pieces {
+		if !p.isVerifiedLocked(pc.vol) {
+			return pieces[:i]
+		}
+	}
+	return pieces
 }
 
 func (p *plan) buildLocked(version int) (*layout, error) {

@@ -399,6 +399,24 @@ func (k *kindMediaSource) ReadAtAnalysisContext(ctx context.Context, p []byte, o
 	}
 	return k.ReadAtPrefetchContext(ctx, p, off)
 }
+func (k *kindMediaSource) HeldParts() int {
+	if hr, ok := k.inner.(core.HeldReaderAt); ok {
+		return hr.HeldParts()
+	}
+	return 0
+}
+func (k *kindMediaSource) HeldFrom(off, limit int64) int64 {
+	if hr, ok := k.inner.(core.HeldReaderAt); ok {
+		return hr.HeldFrom(off, limit)
+	}
+	return 0
+}
+func (k *kindMediaSource) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if hr, ok := k.inner.(core.HeldReaderAt); ok {
+		return hr.ReadHeldAtContext(ctx, p, off)
+	}
+	return 0, core.ErrNotAvailable
+}
 func (k *kindMediaSource) BufferedAhead() int64 {
 	if bs, ok := k.inner.(core.BufferedSource); ok {
 		return bs.BufferedAhead()

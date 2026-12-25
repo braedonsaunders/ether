@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/lru"
 )
 
@@ -103,6 +104,54 @@ func (m *Manager) measuredEncodeSpeed(spec runSpec, cmd Command) float64 {
 	return sample.speed
 }
 
+// encodeBehindHold is how long after its last slow sample a conversion still
+// counts as behind.
+const encodeBehindHold = 30 * time.Second
+
+// MayPreviewAhead says whether a preview nobody has asked for may be made
+// beside what this server does now. It takes no place among the conversions,
+// so it counts for nobody who asks how many run or whether one is free.
+//
+// Without a graphics chip there is no room beside any conversion. With one it
+// is the conversions that fall behind, and those of which nobody knows whether
+// they do: live TV, archives, work for others, and any in its first seconds.
+// Downloads and other work in the background are nobody's to wait for. A
+// measurement that waits for a quiet server is: it would come out wrong.
+func (m *Manager) MayPreviewAhead(video *core.StreamInfo) bool {
+	return previewAheadFits(hoststat.SmallMemoryHost(), video) && m.roomForPreviewAhead(m.workingHardwareEncoder())
+}
+
+// previewAheadFits keeps the decoder of a large video, a few hundred MB, off a
+// server with little memory.
+func previewAheadFits(smallHost bool, video *core.StreamInfo) bool {
+	return !smallHost || !largePreviewVideo(video)
+}
+
+func (m *Manager) roomForPreviewAhead(chip bool) bool {
+	if at := m.encodeBehindAt.Load(); at != 0 && m.now().Sub(time.Unix(0, at)) < encodeBehindHold {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || vaapiCalibration.measuring() || m.slotViewers.Len() > 0 || m.livePrepEncodes > 0 || m.transcodeFullLocked("", "") {
+		return false
+	}
+	if !chip {
+		return m.encodingLocked("") == 0
+	}
+	for _, h := range m.slotHolders {
+		if !h.released && h.priority != SlotBackground {
+			return false
+		}
+	}
+	for life := range m.encoders {
+		if (life.encoding.Load() || life.runs.Load() > 0) && !life.speedKnown.Load() {
+			return false
+		}
+	}
+	return true
+}
+
 type encodeSpeedSample struct {
 	at    time.Time
 	speed float64
@@ -164,6 +213,9 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 		sample.ladderSlow = 0
 		return
 	}
+	if s.encoder != nil {
+		s.encoder.speedKnown.Store(true)
+	}
 
 	if speed < ladderWithdrawalSpeed {
 		sample.ladderSlow++
@@ -205,6 +257,7 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 		m.encodeSpeeds = lru.New(lru.Options[encodeSpeedKey, encodeSpeedSample]{MaxEntries: 512})
 	}
 	if speed < slowEncodeSpeed {
+		m.encodeBehindAt.Store(now.UnixNano())
 		sample.slow++
 	} else {
 		sample.slow = 0

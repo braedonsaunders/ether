@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -881,6 +882,24 @@ func TestValidateClusterWeight(t *testing.T) {
 		errs := admin.ValidateConfig(cfg)
 		if len(errs) != 1 || errs[0].Field != "server.clusterWeight" {
 			t.Errorf("weight %d: errs=%v", w, errs)
+		}
+	}
+}
+
+func TestValidateSeekPreviewsNearby(t *testing.T) {
+	cfg := config.Defaults(t.TempDir())
+	if cfg.Transcode.SeekPreviewsNearby != 10 {
+		t.Error("thumbnails around the viewer are not every 10 seconds without a choice")
+	}
+	for _, spacing := range []int{-10, 0, 1, 10, 15, 30, 60, 120} {
+		cfg.Transcode.SeekPreviewsNearby = spacing
+		errs := admin.ValidateConfig(cfg)
+		if slices.Contains([]int{0, 10, 30, 60}, spacing) {
+			if len(errs) != 0 {
+				t.Errorf("%d refused: %v", spacing, errs)
+			}
+		} else if len(errs) != 1 || errs[0].Field != "transcode.seekPreviewsNearby" {
+			t.Errorf("%d: errs=%v", spacing, errs)
 		}
 	}
 }

@@ -512,6 +512,40 @@ export const entries: Record<string, Explain> = {
     },
     related: ["seekPreviews"],
   },
+  seekPreviewsNearby: {
+    get label() {
+      return t("Thumbnails around where you are");
+    },
+    aliases: ["thumbnails", "trickplay", "scrub", "preview spacing", "ahead of time"],
+    config: "transcode.seekPreviewsNearby",
+    get summary() {
+      return t("Makes thumbnails before anyone seeks, from video that has already loaded.");
+    },
+    tier: "more",
+    get what() {
+      return t(
+        "While something plays, Ether makes thumbnails for the parts of the video that are already on the server, one at a time. It never downloads anything for them. With seek previews off, this does nothing.",
+      );
+    },
+    get impact() {
+      return t(
+        "Each thumbnail takes some processor time, and a shorter distance makes more of them. Playing, converting and thumbnails that somebody waits for always go first.",
+      );
+    },
+    get bestFor() {
+      return t("Viewers who often skip back or a little ahead.");
+    },
+    get avoidWhen() {
+      return t("The server is short of processor time.");
+    },
+    get suggestion() {
+      return t("Leave on.");
+    },
+    get default() {
+      return t("Every 10 seconds.");
+    },
+    related: ["seekPreviews"],
+  },
   videoTranscoding: {
     get label() {
       return t("Video transcoding");
