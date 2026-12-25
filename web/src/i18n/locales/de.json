@@ -4966,7 +4966,6 @@
   "m_0a1393cde2ef3d": "Auf {devices}",
   "m_0a141542ab8f97": "Silo unterstützt nur Film- und Serien-Mediatheken.",
   "m_0a1475bc8c5c4f": "Häufigste Auslöser",
-  "m_0a150f168f754c": "Mit jeder Minute beginnen und den Abstand verkürzen, wenn der Server mithält.",
   "m_0a160f4a0850c9": {
     "one": "{count} Livestream",
     "other": "{count} Livestreams"
@@ -15084,6 +15083,7 @@
   "m_1ea18f95f34910": "Titel sortieren",
   "m_1ea1e133924a5d": "Leer lassen, um jeden Indexer zu verwenden.",
   "m_1ea2057b0ceddc": "Aussehen",
+  "m_1ea21a83bc6c27": "Alle 10 Sekunden.",
   "m_1ea2737f485c1a": "Ereignisbus getrennt",
   "m_1ea2b50cf5f57d": "Begrenzt zusätzliche Bandbreite und Verbrauch beim Anbieter für eine beschädigte Version.",
   "m_1ea2ccd81193fa": "Katalog: {name}",

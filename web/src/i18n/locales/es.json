@@ -5068,7 +5068,6 @@
   "m_0a1393cde2ef3d": "En {devices}",
   "m_0a141542ab8f97": "Silo solo admite bibliotecas de películas y series de TV.",
   "m_0a1475bc8c5c4f": "Disparadores más frecuentes",
-  "m_0a150f168f754c": "Empieza con cada minuto y acorta la distancia si el servidor da abasto.",
   "m_0a160f4a0850c9": {
     "many": "{count} transmisiones en vivo",
     "one": "{count} transmisión en vivo",
@@ -15379,6 +15378,7 @@
   "m_1ea18f95f34910": "Ordenar títulos",
   "m_1ea1e133924a5d": "Déjalo vacío para usar todos los indexadores.",
   "m_1ea2057b0ceddc": "Apariencia",
+  "m_1ea21a83bc6c27": "Cada 10 segundos.",
   "m_1ea2737f485c1a": "Bus de eventos desconectado",
   "m_1ea2b50cf5f57d": "Limita el coste adicional de ancho de banda y datos del proveedor si hay una versión dañada.",
   "m_1ea2ccd81193fa": "Catálogo: {name}",

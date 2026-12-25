@@ -4966,7 +4966,6 @@
   "m_0a1393cde2ef3d": "Cihazlar: {devices}",
   "m_0a141542ab8f97": "Silo yalnızca film ve dizi kitaplıklarını destekler.",
   "m_0a1475bc8c5c4f": "En sık tetiklenenler",
-  "m_0a150f168f754c": "Her dakika ile başlayın, sunucu yetişiyorsa aralığı kısaltın.",
   "m_0a160f4a0850c9": {
     "one": "{count} canlı yayın",
     "other": "{count} canlı yayın"
@@ -15072,6 +15071,7 @@
   "m_1ea18f95f34910": "Başlıkları sırala",
   "m_1ea1e133924a5d": "Tüm indeksleyicileri kullanmak için boş bırakın.",
   "m_1ea2057b0ceddc": "Görünüm",
+  "m_1ea21a83bc6c27": "Her 10 saniyede bir.",
   "m_1ea2737f485c1a": "Olay veri yolu bağlantısı kesildi",
   "m_1ea2b50cf5f57d": "Hasarlı bir sürümün kullanabileceği ek bant genişliğini ve sağlayıcı verisini sınırlar.",
   "m_1ea2ccd81193fa": "Katalog: {name}",

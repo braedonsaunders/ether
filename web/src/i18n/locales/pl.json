@@ -5171,7 +5171,6 @@
   "m_0a1393cde2ef3d": "Urządzenia: {devices}",
   "m_0a141542ab8f97": "Silo obsługuje tylko biblioteki filmów i seriali.",
   "m_0a1475bc8c5c4f": "Najczęściej działające wyzwalacze",
-  "m_0a150f168f754c": "Zacznij od co minutę i skróć odstęp, jeśli serwer nadąża.",
   "m_0a160f4a0850c9": {
     "few": "{count} transmisje na żywo",
     "many": "{count} transmisji na żywo",
@@ -15685,6 +15684,7 @@
   "m_1ea18f95f34910": "Sortuj tytuły",
   "m_1ea1e133924a5d": "Zostaw puste, aby używać każdego indeksera.",
   "m_1ea2057b0ceddc": "Wygląd",
+  "m_1ea21a83bc6c27": "Co 10 sekund.",
   "m_1ea2737f485c1a": "Magistrala zdarzeń rozłączona",
   "m_1ea2b50cf5f57d": "Ogranicza ilość dodatkowych danych dostawcy i przepustowości zużytej przez uszkodzone wydanie.",
   "m_1ea2ccd81193fa": "Katalog: {name}",

@@ -868,8 +868,8 @@ func TestValidateClusterWeight(t *testing.T) {
 
 func TestValidateSeekPreviewsNearby(t *testing.T) {
 	cfg := config.Defaults(t.TempDir())
-	if cfg.Transcode.SeekPreviewsNearby != 0 {
-		t.Error("thumbnails ahead of time are on without a choice")
+	if cfg.Transcode.SeekPreviewsNearby != 10 {
+		t.Error("thumbnails around the viewer are not every 10 seconds without a choice")
 	}
 	for _, spacing := range []int{-10, 0, 1, 10, 15, 30, 60, 120} {
 		cfg.Transcode.SeekPreviewsNearby = spacing

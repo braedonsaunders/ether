@@ -570,7 +570,7 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     label: t("Thumbnails around where you are"),
     kind: "select" as const,
     numeric: true,
-    defaultValue: "0",
+    defaultValue: "10",
     options: [
       { value: "0", label: t("Off") },
       { value: "10", label: t("Every 10 seconds") },

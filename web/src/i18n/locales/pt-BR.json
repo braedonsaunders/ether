@@ -5068,7 +5068,6 @@
   "m_0a1393cde2ef3d": "Em {devices}",
   "m_0a141542ab8f97": "O Silo só oferece suporte a bibliotecas de filmes e séries de TV.",
   "m_0a1475bc8c5c4f": "Gatilhos mais disparados",
-  "m_0a150f168f754c": "Comece com a cada minuto e diminua a distância se o servidor der conta.",
   "m_0a160f4a0850c9": {
     "many": "{count} transmissões ao vivo",
     "one": "{count} transmissão ao vivo",
@@ -15383,6 +15382,7 @@
   "m_1ea18f95f34910": "Ordenar títulos",
   "m_1ea1e133924a5d": "Deixe vazio para usar todos os indexadores.",
   "m_1ea2057b0ceddc": "Aparência",
+  "m_1ea21a83bc6c27": "A cada 10 segundos.",
   "m_1ea2737f485c1a": "Barramento de eventos desconectado",
   "m_1ea2b50cf5f57d": "Limita o uso extra de banda e de dados do provedor causado por uma versão danificada.",
   "m_1ea2ccd81193fa": "Catálogo: {name}",

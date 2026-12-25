@@ -5171,7 +5171,6 @@
   "m_0a1393cde2ef3d": "Zařízení: {devices}",
   "m_0a141542ab8f97": "Silo podporuje pouze knihovny filmů a seriálů.",
   "m_0a1475bc8c5c4f": "Nejčastější spouštěče",
-  "m_0a150f168f754c": "Začněte s každou minutou a rozestup zkraťte, pokud server stíhá.",
   "m_0a160f4a0850c9": {
     "few": "{count} živé přenosy",
     "many": "{count} živého přenosu",
@@ -15685,6 +15684,7 @@
   "m_1ea18f95f34910": "Seřadit tituly",
   "m_1ea1e133924a5d": "Ponechte prázdné, aby se použil každý indexer.",
   "m_1ea2057b0ceddc": "Vzhled",
+  "m_1ea21a83bc6c27": "Každých 10 sekund.",
   "m_1ea2737f485c1a": "Sběrnice událostí odpojena",
   "m_1ea2b50cf5f57d": "Omezí dodatečnou kapacitu připojení a data poskytovatele spotřebovaná kvůli poškozenému vydání.",
   "m_1ea2ccd81193fa": "Katalog: {name}",

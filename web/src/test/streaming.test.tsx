@@ -1622,10 +1622,11 @@ describe("Playback", () => {
       { name: "Thumbnails around where you are" },
       WAIT,
     );
-    expect(nearby).toHaveTextContent("Off");
+    expect(nearby).toHaveTextContent("Every 10 seconds");
     expect(nearby).toBeEnabled();
     expect(screen.getByText(/playing always goes first/)).toBeInTheDocument();
-    await choose("Thumbnails around where you are", "Every 30 seconds");
+    await choose("Thumbnails around where you are", "Off");
+    expect(nearby).toHaveTextContent("Off");
 
     const previews = screen.getByRole("switch", { name: "Seek previews" });
     fireEvent.click(previews);
@@ -1637,7 +1638,7 @@ describe("Playback", () => {
     await waitFor(() => expect(calls(fake, "PUT", "/config/transcode")).toHaveLength(1), WAIT);
     expect(calls(fake, "PUT", "/config/transcode")[0]!.body).toMatchObject({
       seekPreviews: true,
-      seekPreviewsNearby: 30,
+      seekPreviewsNearby: 0,
     });
   });
 });

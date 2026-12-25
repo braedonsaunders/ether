@@ -5068,7 +5068,6 @@
   "m_0a1393cde2ef3d": "Sur {devices}",
   "m_0a141542ab8f97": "Silo prend uniquement en charge les bibliothèques de films et de séries TV.",
   "m_0a1475bc8c5c4f": "Déclencheurs les plus fréquents",
-  "m_0a150f168f754c": "Commencez par une miniature par minute, puis réduisez l’intervalle si le serveur suit.",
   "m_0a160f4a0850c9": {
     "many": "{count} flux en direct",
     "one": "{count} flux en direct",
@@ -15379,6 +15378,7 @@
   "m_1ea18f95f34910": "Trier les titres",
   "m_1ea1e133924a5d": "Laisser vide pour utiliser chaque indexeur.",
   "m_1ea2057b0ceddc": "Apparence",
+  "m_1ea21a83bc6c27": "Toutes les 10 secondes.",
   "m_1ea2737f485c1a": "Bus d'événements déconnecté",
   "m_1ea2b50cf5f57d": "Limite le débit et les données du fournisseur consommés en plus par une version endommagée.",
   "m_1ea2ccd81193fa": "Catalogue : {name}",

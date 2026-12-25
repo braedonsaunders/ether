@@ -502,10 +502,10 @@ export const entries: Record<string, Explain> = {
       return t("The server is short of processor time.");
     },
     get suggestion() {
-      return t("Start with every minute, and go shorter if the server keeps up.");
+      return t("Leave on.");
     },
     get default() {
-      return t("Off.");
+      return t("Every 10 seconds.");
     },
     related: ["seekPreviews"],
   },

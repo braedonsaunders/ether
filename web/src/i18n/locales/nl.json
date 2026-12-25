@@ -4966,7 +4966,6 @@
   "m_0a1393cde2ef3d": "Op {devices}",
   "m_0a141542ab8f97": "Silo ondersteunt alleen film- en seriebibliotheken.",
   "m_0a1475bc8c5c4f": "Triggers die het vaakst afgingen",
-  "m_0a150f168f754c": "Begin met elke minuut en kies een kortere afstand als de server het bijhoudt.",
   "m_0a160f4a0850c9": {
     "one": "{count} livestream",
     "other": "{count} livestreams"
@@ -15084,6 +15083,7 @@
   "m_1ea18f95f34910": "Titels sorteren",
   "m_1ea1e133924a5d": "Laat leeg om elke indexer te gebruiken.",
   "m_1ea2057b0ceddc": "Weergave",
+  "m_1ea21a83bc6c27": "Elke 10 seconden.",
   "m_1ea2737f485c1a": "Eventbus verbroken",
   "m_1ea2b50cf5f57d": "Beperkt de extra bandbreedte en het dataverbruik bij de aanbieder door een beschadigde release.",
   "m_1ea2ccd81193fa": "Catalogus: {name}",

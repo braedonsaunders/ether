@@ -5068,7 +5068,6 @@
   "m_0a1393cde2ef3d": "Su {devices}",
   "m_0a141542ab8f97": "Silo supporta solo librerie di film e serie TV.",
   "m_0a1475bc8c5c4f": "Trigger attivati più spesso",
-  "m_0a150f168f754c": "Inizia con ogni minuto e riduci la distanza se il server regge.",
   "m_0a160f4a0850c9": {
     "many": "{count} dirette",
     "one": "{count} diretta",
@@ -15383,6 +15382,7 @@
   "m_1ea18f95f34910": "Ordina i titoli",
   "m_1ea1e133924a5d": "Lascia vuoto per usare tutti gli indexer.",
   "m_1ea2057b0ceddc": "Aspetto",
+  "m_1ea21a83bc6c27": "Ogni 10 secondi.",
   "m_1ea2737f485c1a": "Bus eventi disconnesso",
   "m_1ea2b50cf5f57d": "Contiene la banda aggiuntiva e il consumo di dati del fornitore causati da una versione danneggiata.",
   "m_1ea2ccd81193fa": "Catalogo: {name}",

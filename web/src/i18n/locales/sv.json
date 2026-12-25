@@ -4966,7 +4966,6 @@
   "m_0a1393cde2ef3d": "På {devices}",
   "m_0a141542ab8f97": "Silo stöder bara film- och tv-seriebibliotek.",
   "m_0a1475bc8c5c4f": "Utlösare som löst ut oftast",
-  "m_0a150f168f754c": "Börja med varje minut och välj ett kortare avstånd om servern hinner med.",
   "m_0a160f4a0850c9": {
     "one": "{count} liveström",
     "other": "{count} liveströmmar"
@@ -15084,6 +15083,7 @@
   "m_1ea18f95f34910": "Sortera titlar",
   "m_1ea1e133924a5d": "Lämna tomt för att använda alla indexerare.",
   "m_1ea2057b0ceddc": "Utseende",
+  "m_1ea21a83bc6c27": "Var 10:e sekund.",
   "m_1ea2737f485c1a": "Händelsebuss frånkopplad",
   "m_1ea2b50cf5f57d": "Begränsar hur mycket extra bandbredd och leverantörsdata en skadad utgåva kan kräva.",
   "m_1ea2ccd81193fa": "Katalog: {name}",

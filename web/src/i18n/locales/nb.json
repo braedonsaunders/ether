@@ -4966,7 +4966,6 @@
   "m_0a1393cde2ef3d": "På {devices}",
   "m_0a141542ab8f97": "Silo støtter bare film- og TV-seriebiblioteker.",
   "m_0a1475bc8c5c4f": "Utløsere som slo til oftest",
-  "m_0a150f168f754c": "Start med hvert minutt, og velg kortere avstand hvis serveren holder følge.",
   "m_0a160f4a0850c9": {
     "one": "{count} direktestrøm",
     "other": "{count} direktestrømmer"
@@ -15084,6 +15083,7 @@
   "m_1ea18f95f34910": "Sorter titler",
   "m_1ea1e133924a5d": "La feltet stå tomt for å bruke alle indekserere.",
   "m_1ea2057b0ceddc": "Utseende",
+  "m_1ea21a83bc6c27": "Hvert 10. sekund.",
   "m_1ea2737f485c1a": "Hendelsesbuss frakoblet",
   "m_1ea2b50cf5f57d": "Begrenser ekstra båndbredde og datamengde hos leverandøren som en ødelagt utgivelse kan bruke.",
   "m_1ea2ccd81193fa": "Katalog: {name}",

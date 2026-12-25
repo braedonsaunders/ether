@@ -4966,7 +4966,6 @@
   "m_0a1393cde2ef3d": "Laitteet: {devices}",
   "m_0a141542ab8f97": "Silo tukee vain elokuva- ja TV-sarjakirjastoja.",
   "m_0a1475bc8c5c4f": "Useimmin lauenneet käynnistimet",
-  "m_0a150f168f754c": "Aloita minuutin välein ja lyhennä väliä, jos palvelin pysyy mukana.",
   "m_0a160f4a0850c9": {
     "one": "{count} suora lähetys",
     "other": "{count} suoraa lähetystä"
@@ -15084,6 +15083,7 @@
   "m_1ea18f95f34910": "Lajittele nimikkeet",
   "m_1ea1e133924a5d": "Jätä tyhjäksi, niin kaikki indeksoijat ovat käytössä.",
   "m_1ea2057b0ceddc": "Ulkoasu",
+  "m_1ea21a83bc6c27": "10 sekunnin välein.",
   "m_1ea2737f485c1a": "Tapahtumaväylä katkaistu",
   "m_1ea2b50cf5f57d": "Rajoittaa viallisen julkaisun käyttämää lisäkaistaa ja palveluntarjoajan dataa.",
   "m_1ea2ccd81193fa": "Luettelo: {name}",
