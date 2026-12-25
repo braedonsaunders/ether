@@ -128,7 +128,16 @@ type thumbEntry struct {
 	bytes           int64
 	seq             uint64
 	revision        uint64
+	slots           thumbSlots
 	ahead           aheadFrames
+}
+
+// thumbSlots keeps the bits of core.TrickplayState.Slots for one revision:
+// an app that plays is told of them every second.
+type thumbSlots struct {
+	revision uint64
+	duration time.Duration
+	bits     []byte
 }
 
 // NewThumbnails builds an empty thumbnail store. Call Close on shutdown.
@@ -544,12 +553,13 @@ func (t *Thumbnails) TrickplayState(releaseID string, duration time.Duration) (c
 	state := core.TrickplayState{
 		SampleJPEG:    sample,
 		CoverageUntil: e.coverageUntilLocked(duration),
+		Slots:         e.slotsLocked(duration),
 		Revision:      e.revision,
 		Generating:    t.running[releaseID] != nil,
 	}
 	if told := e.ahead.told; told != nil {
-		// Both together: an app loads its sheets again when either changes.
-		state.CoverageUntil, state.Revision = told.coverage, told.revision
+		// All together: an app loads its sheets again when one changes.
+		state.CoverageUntil, state.Slots, state.Revision = told.coverage, told.slots, told.revision
 	}
 	return state, true
 }
@@ -607,6 +617,7 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 		State: core.TrickplayState{
 			SampleJPEG:    sample,
 			CoverageUntil: e.coverageUntilLocked(duration),
+			Slots:         e.slotsLocked(duration),
 			Revision:      e.revision,
 			Generating:    t.running[releaseID] != nil,
 		},
@@ -709,6 +720,42 @@ func (e *thumbEntry) realFrameLocked(slotIdx int) []byte {
 		}
 	}
 	return found
+}
+
+// slotsLocked marks the slots for which realFrameLocked has a frame, in one
+// walk over the frames. The result is not changed any more.
+func (e *thumbEntry) slotsLocked(duration time.Duration) []byte {
+	if duration <= 0 {
+		duration = e.duration
+	}
+	if e.slots.revision == e.revision && e.slots.duration == duration {
+		return e.slots.bits
+	}
+	count := core.TrickplayCellCount(duration, e.interval)
+	marks := make([]byte, (count+7)/8)
+	mark := func(slot int) {
+		if slot < count {
+			marks[slot/8] |= 1 << (slot % 8)
+		}
+	}
+	for slot, at := range e.slotTimes {
+		if at >= 0 && len(e.frames[at]) != 0 {
+			mark(slot)
+		}
+	}
+	for at, frame := range e.frames {
+		if count == 0 || at < 0 || len(frame) == 0 {
+			continue
+		}
+		if at < e.interval {
+			mark(0) // the first keyframe may come a little later
+		}
+		if slot := int((at + e.interval - 1) / e.interval); slot >= len(e.slotTimes) {
+			mark(slot)
+		}
+	}
+	e.slots = thumbSlots{revision: e.revision, duration: duration, bits: bytes.TrimRight(marks, "\x00")}
+	return e.slots.bits
 }
 
 func (e *thumbEntry) coverageUntilLocked(duration time.Duration) time.Duration {
@@ -963,7 +1010,7 @@ func (t *Thumbnails) generate(ctx context.Context, src core.TrickplaySource) {
 	if len(slotTimes) > 0 {
 		t.mu.Lock()
 		if e, ok := t.entries[src.ReleaseID]; ok {
-			e.slotTimes = slotTimes
+			e.slotTimes, e.slots = slotTimes, thumbSlots{}
 		}
 		t.mu.Unlock()
 	}

@@ -3,6 +3,7 @@ package sessions
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -114,6 +115,60 @@ func TestFindroidColdSheetRespondsWithRequestedTile(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A sheet has its missing thumbnails made, except for a reader who wants only
+// what is there. That one costs the title's source nothing.
+func TestSessionSheetWithoutARequest(t *testing.T) {
+	viewer := &core.Viewer{ID: 7}
+	device := core.Device{ID: "phone"}
+	provider := &pendingSheetTrickplay{jpeg: tinyJPEG(t)}
+	provider.interval, provider.width = 10*time.Second, 8
+	play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "film"}}, Info: core.MediaInfo{
+		Duration: time.Hour, Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}},
+	}}
+	b := &Broker{
+		deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: provider,
+			Playback:     &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}},
+			ActiveViewer: func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+			Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+				return &core.Title{Key: 5}, nil
+			}, Now: time.Now,
+		},
+		sessions: map[string]*brokerSession{"s": {
+			public: frontend.Session{ID: "s", ViewerID: viewer.ID, Item: 5, Protocol: "vela", Device: device}, playID: play.ID, grant: "grant",
+		}},
+	}
+	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}
+	for _, c := range []struct {
+		name    string
+		empty   bool
+		made    bool
+		err     error
+		windows int
+	}{
+		{"nothing there", true, false, core.ErrNotAvailable, 1},
+		{"nothing there, only what is", true, true, core.ErrNotFound, 0},
+		{"some there", false, false, nil, 1},
+		{"some there, only what is", false, true, nil, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			provider.ensured, provider.reads = nil, 1
+			if c.empty {
+				provider.reads = 0
+			}
+			sheet, err := b.SessionTrickplaySheet(t.Context(), access, "s", 8, 2, c.made, nil)
+			if !errors.Is(err, c.err) || err == nil && len(sheet.Body) == 0 {
+				t.Fatalf("%d bytes, %v, want %v", len(sheet.Body), err, c.err)
+			}
+			if len(provider.ensured) != c.windows {
+				t.Fatalf("asked for %d windows, want %d", len(provider.ensured), c.windows)
+			}
+		})
+	}
+	if offer, err := b.SessionTrickplayOffer(t.Context(), access, "s"); err != nil || !offer.OnDemand || len(provider.ensured) != 0 {
+		t.Fatalf("offer %+v, %v, %d windows", offer, err, len(provider.ensured))
 	}
 }
 

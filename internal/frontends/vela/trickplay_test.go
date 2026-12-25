@@ -11,6 +11,7 @@ import (
 	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -125,6 +126,22 @@ func solidJPEG(t *testing.T, w, h int, c color.RGBA) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+type allSessions = frontend.Sessions
+
+type sheetReads struct {
+	allSessions
+	made []bool
+}
+
+func (s *sheetReads) SessionTrickplayOffer(ctx context.Context, a frontend.SessionAccess, id string) (frontend.TrickplayOffer, error) {
+	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplayOffer(ctx, a, id)
+}
+
+func (s *sheetReads) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, id string, width, index int, made bool, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
+	s.made = append(s.made, made)
+	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplaySheet(ctx, a, id, width, index, made, unchanged)
 }
 
 func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
@@ -320,6 +337,9 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	wantInt(tp, "cols", 5)
 	wantInt(tp, "rows", 2)
 	wantInt(tp, "coverageUntilMs", 0)
+	if _, there := tp["slots"]; there || tp["onDemand"] != nil {
+		t.Fatalf("a still of the title counts as a frame, or this server makes frames when asked: %v", tp)
+	}
 	initialRev, _ := tp["revision"].(float64)
 	if initialRev < 1 {
 		t.Fatalf("expected positive revision, got %v", tp["revision"])
@@ -452,6 +472,9 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	}
 	tp2 := snap2["plan"].(map[string]any)["trickplay"].(map[string]any)
 	wantInt(tp2, "coverageUntilMs", 25000)
+	if tp2["slots"] != "Bw==" { // the lowest three bits
+		t.Fatalf("slots = %v, want all three", tp2["slots"])
+	}
 	if rev2, _ := tp2["revision"].(float64); rev2 <= initialRev {
 		t.Fatalf("expected monotonic revision > %v, got %v", initialRev, rev2)
 	}
@@ -471,6 +494,19 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	if res304New := getSheet("tok-1", "dev-1", sheetURL, etag2); res304New.Code != http.StatusNotModified || res304New.Header().Get("X-Ether-Trickplay-Fallback") != "false" {
 		t.Fatalf("new ETag conditional status=%d fb=%q", res304New.Code, res304New.Header().Get("X-Ether-Trickplay-Fallback"))
 	}
+
+	// A sheet can be read without asking for what it lacks. It is the same one.
+	sheets := &sheetReads{allSessions: velaInst.host.Sessions}
+	velaInst.host.Sessions = sheets
+	for _, query := range []string{"", "?made=1"} {
+		if w := getSheet("tok-1", "dev-1", sheetURL+query, ""); w.Code != http.StatusOK || w.Header().Get("ETag") != etag2 {
+			t.Fatalf("%q: status=%d, ETag %s, want %s", query, w.Code, w.Header().Get("ETag"), etag2)
+		}
+	}
+	if !slices.Equal(sheets.made, []bool{false, true}) {
+		t.Fatalf("read with made = %v", sheets.made)
+	}
+	velaInst.host.Sessions = sheets.allSessions
 
 	// 8. Stopping the session invalidates the route even with a matching If-None-Match.
 	w, _ = callJSON("tok-1", "dev-1", "POST", "/vela/v0/sessions/"+sessionID+"/commands", object{

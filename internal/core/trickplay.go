@@ -73,8 +73,11 @@ type TrickplayLease interface {
 type TrickplayState struct {
 	SampleJPEG    []byte
 	CoverageUntil time.Duration
-	Revision      uint64
-	Generating    bool
+	// Slots has a bit for each place on the grid that has a frame of its own,
+	// the lowest bit first, without the zeros at the end. Read only.
+	Slots      []byte
+	Revision   uint64
+	Generating bool
 }
 
 // TrickplaySheetSnapshot captures one sheet's addressable cell JPEGs and

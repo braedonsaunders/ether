@@ -3,6 +3,7 @@ package sessions
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/draw"
@@ -344,11 +345,15 @@ func (b *Broker) buildTrickplayOffer(release string, info core.MediaInfo, interv
 				return offer, false
 			}
 			if previewDemandEnabled(b.deps.Trickplay) {
-				return frontend.DescribeTrickplay(info.Duration, interval, providerWidth)
+				offer, ok := frontend.DescribeTrickplay(info.Duration, interval, providerWidth)
+				offer.OnDemand = ok
+				return offer, ok
 			}
 			return frontend.TrickplayOffer{}, false
 		}
-		return trickplayOfferFromSample(state.SampleJPEG, providerWidth, count, interval, state.CoverageUntil, state.Revision, state.Generating)
+		offer, ok := trickplayOfferFromSample(state.SampleJPEG, providerWidth, count, interval, state.CoverageUntil, state.Revision, state.Generating)
+		offer.Slots, offer.OnDemand = state.Slots, ok && previewDemandEnabled(b.deps.Trickplay)
+		return offer, ok
 	}
 	frame, ok := b.deps.Trickplay.TrickplayFrame(release, 0)
 	if !ok || len(frame) == 0 {
@@ -482,13 +487,22 @@ func (b *Broker) SessionTrickplayOffer(ctx context.Context, a frontend.SessionAc
 }
 
 // SessionTrickplaySheet composes or revalidates one JPEG sheet bound strictly
-// to sessionID and requests just that sheet’s preview window.
-func (b *Broker) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, sessionID string, width, index int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
-	release, info, interval, providerWidth, err := b.sessionTrickplayReady(ctx, a, sessionID, b.sheetTrickplayRequest(width, index, false))
+// to sessionID. It requests just that sheet's preview window, or with made
+// nothing at all.
+func (b *Broker) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, sessionID string, width, index int, made bool, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
+	var request *core.TrickplayRequest
+	if !made {
+		request = b.sheetTrickplayRequest(width, index, false)
+	}
+	release, info, interval, providerWidth, err := b.sessionTrickplayReady(ctx, a, sessionID, request)
 	if err != nil {
 		return frontend.TrickplaySheetResult{}, err
 	}
-	return b.composeTrickplaySheet(release, info, interval, providerWidth, width, index, unchanged)
+	res, err := b.composeTrickplaySheet(release, info, interval, providerWidth, width, index, unchanged)
+	if made && errors.Is(err, core.ErrNotAvailable) {
+		err = core.ErrNotFound // nothing is on its way
+	}
+	return res, err
 }
 
 // TrickplayOffer revalidates the viewer, item, version, and source generation

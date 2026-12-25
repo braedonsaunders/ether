@@ -2,6 +2,7 @@ package vela
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -24,6 +25,8 @@ type trickplayOfferKey struct {
 	count           int
 	cols, rows      int
 	coverageUntilMs int64
+	slots           string
+	onDemand        bool
 	revision        uint64
 }
 
@@ -45,12 +48,14 @@ func trickplayKeyFromOffer(offer frontend.TrickplayOffer) trickplayOfferKey {
 		cols:            offer.Columns,
 		rows:            offer.Rows,
 		coverageUntilMs: coverageUntilMs,
+		slots:           base64.StdEncoding.EncodeToString(offer.Slots),
+		onDemand:        offer.OnDemand,
 		revision:        offer.Revision,
 	}
 }
 
 func (k trickplayOfferKey) wire() object {
-	return object{
+	wire := object{
 		"width":           k.width,
 		"height":          k.height,
 		"intervalMs":      k.intervalMs,
@@ -60,6 +65,13 @@ func (k trickplayOfferKey) wire() object {
 		"coverageUntilMs": k.coverageUntilMs,
 		"revision":        k.revision,
 	}
+	if k.slots != "" {
+		wire["slots"] = k.slots
+	}
+	if k.onDemand {
+		wire["onDemand"] = true
+	}
+	return wire
 }
 
 func (i *instance) trickplayPollEvery() time.Duration {
@@ -255,7 +267,7 @@ func (i *instance) trickplaySheet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	inm := r.Header.Values("If-None-Match")
 	var etag string
-	res, err := tp.SessionTrickplaySheet(r.Context(), i.access(r, v), id, width, index, func(offer frontend.TrickplayOffer) bool {
+	res, err := tp.SessionTrickplaySheet(r.Context(), i.access(r, v), id, width, index, r.URL.Query().Get("made") == "1", func(offer frontend.TrickplayOffer) bool {
 		etag = trickplayETag(id, sourceGen, offer.Revision, offer.Width, index)
 		return etagHeaderMatches(inm, etag)
 	})

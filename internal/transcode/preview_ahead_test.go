@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -889,10 +890,15 @@ func TestAheadTellsAndSavesRarely(t *testing.T) {
 		type told struct {
 			revision uint64
 			coverage time.Duration
+			slots    int
 		}
 		now := func() told {
 			state, _ := r.thumbs.TrickplayState("film", src.Info.Duration)
-			return told{state.Revision, state.CoverageUntil}
+			slots := 0
+			for _, b := range state.Slots {
+				slots += bits.OnesCount8(b)
+			}
+			return told{state.Revision, state.CoverageUntil, slots}
 		}
 		var last told
 		var file os.FileInfo
@@ -926,7 +932,7 @@ func TestAheadTellsAndSavesRarely(t *testing.T) {
 		}
 		// The last frames are told of and saved when the play ends.
 		r.thumbs.CancelTrickplay("film")
-		if r.working() || now() == last || now().coverage != src.Info.Duration || r.saved("film") != 119 {
+		if r.working() || now() == last || now().coverage != src.Info.Duration || now().slots != 119 || r.saved("film") != 119 {
 			t.Errorf("told of %v, %d saved", now(), r.saved("film"))
 		}
 	})
@@ -942,7 +948,8 @@ func TestAheadAskedSheetIsUpToDate(t *testing.T) {
 		r.through()
 		state, _ := r.thumbs.TrickplayState("film", src.Info.Duration)
 		sheet, _ := r.thumbs.TrickplaySheetSnapshot("film", src.Info.Duration, 0, 3)
-		if state.CoverageUntil != 10*time.Second || sheet.State.CoverageUntil != 30*time.Second || sheet.Fallback || sheet.State.Revision == state.Revision {
+		if state.CoverageUntil != 10*time.Second || sheet.State.CoverageUntil != 30*time.Second || sheet.Fallback || sheet.State.Revision == state.Revision ||
+			!bytes.Equal(state.Slots, []byte{1}) || !bytes.Equal(sheet.State.Slots, []byte{7}) {
 			t.Errorf("told of %s in revision %d, a sheet has %s in revision %d", state.CoverageUntil, state.Revision, sheet.State.CoverageUntil, sheet.State.Revision)
 		}
 		if again, _ := r.thumbs.TrickplayState("film", src.Info.Duration); again.Revision != state.Revision {

@@ -177,6 +177,33 @@ admitted an available source under the playback preferences, with no more
 specific selection reason recorded. The message is localized. The reason is
 separate from `rememberedChoice`.
 
+## Scrub thumbnails
+
+`plan.trickplay` describes the sheets of thumbnails for the seek bar.
+`coverageUntilMs` is how far they reach from the start of the title without a
+gap. After a resume or a skip there are thumbnails beyond that. Two optional
+fields tell where they are:
+
+- `slots` is standard base64 of a set of bits, the lowest bit of the first
+  byte first. Bit `n` is set when the thumbnail for `n * intervalMs` has a
+  frame of its own. Zero bytes at the end are left out, and so is the field
+  when no thumbnail has a frame. In a place whose bit is not set, a sheet can
+  show a frame from up to a minute before, a still of the title, or nothing.
+- `onDemand: true` means that Ether makes the missing thumbnails of a sheet
+  when the sheet is read. For a title from the network that reads each of
+  them from its source.
+
+`coverageUntilMs`, `slots` and `revision` always change together. Thumbnails
+made before anyone asks are told at most once a minute.
+
+`GET /vela/v0/sessions/{id}/trickplay/{width}/{sheet}.jpg?made=1` returns the
+sheet with what is there and asks for nothing, also when `onDemand` is true.
+Use it for places whose bit is set. If the sheet has nothing to show, the
+answer is `404 trickplay_unavailable`. Without `made=1` Ether starts on the
+missing thumbnails and answers at once: with what the sheet has so far, or
+with `503 trickplay_pending` and `Retry-After` when that is nothing. The plan
+that follows tells of the new ones. The ETag is the same for both.
+
 ## Switching by bitrate
 
 Send a session command with the current source and seek generations and

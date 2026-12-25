@@ -91,6 +91,7 @@ type aheadFrames struct {
 
 type aheadTold struct {
 	coverage time.Duration
+	slots    []byte
 	revision uint64
 }
 
@@ -482,7 +483,7 @@ func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.Media
 	entry, now := t.entries[key], time.Now()
 	told := entry.ahead.told
 	if told == nil && now.Sub(entry.ahead.announced) < aheadAnnounce {
-		told = &aheadTold{coverage: entry.coverageUntilLocked(0), revision: entry.revision}
+		told = &aheadTold{coverage: entry.coverageUntilLocked(0), slots: entry.slotsLocked(0), revision: entry.revision}
 	}
 	keyframe, stored := previewKeyframeIndex(info.Keyframes, at+start), false
 	for _, mark := range intervalSlots(info.Duration, t.ahead.Spacing) {
