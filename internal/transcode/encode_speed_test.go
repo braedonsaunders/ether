@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"fmt"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -185,68 +186,163 @@ func TestEncodeSpeedWindowLimits(t *testing.T) {
 	})
 }
 
-// A conversion leaves room for previews from a certain speed on, which depends
-// on where it runs. One slow sample counts for half a minute.
-func TestEncodeBehind(t *testing.T) {
+// What a conversion leaves for previews, on the processor and on a graphics
+// chip alike.
+func TestPreviewsBesideAConversion(t *testing.T) {
 	const second = time.Second
+	// measured lets a conversion run at the given speed for two seconds, after
+	// two at twice the speed of its video.
+	measured := func(f *encodeSpeedFixture, speed float64) {
+		f.sample(2*second, 4*second)
+		f.sample(4*second, 8*second)
+		f.sample(6*second, 8*second+time.Duration(speed*float64(2*second)))
+	}
+	hold := func(f *encodeSpeedFixture, at time.Duration) {
+		f.r.paused = true
+		f.observe(at)
+	}
+	resume := func(f *encodeSpeedFixture, at time.Duration) {
+		f.r.paused = false
+		f.observe(at)
+	}
 	for _, c := range []struct {
-		accel string
-		speed float64
-		room  bool
+		name string
+		run  func(f *encodeSpeedFixture)
+		room bool
 	}{
-		{AccelNone, 4, true}, {AccelNone, 1.3, true}, {AccelNone, 1.25, false}, {AccelNone, 1, false}, {AccelNone, 0.5, false},
-		{AccelNVENC, 4, true}, {AccelNVENC, 1.25, true}, {AccelNVENC, 0.95, true}, {AccelNVENC, 0.9, false}, {AccelNVENC, 0.5, false},
+		{"just started", func(f *encodeSpeedFixture) { f.observe(second) }, false},
+		{"one report", func(f *encodeSpeedFixture) { f.sample(2*second, 4*second) }, false},
+		{"4 times", func(f *encodeSpeedFixture) { measured(f, 4) }, true},
+		{"1.3 times", func(f *encodeSpeedFixture) { measured(f, 1.3) }, true},
+		{"1.25 times", func(f *encodeSpeedFixture) { measured(f, 1.25) }, false},
+		{"0.95 times", func(f *encodeSpeedFixture) { measured(f, 0.95) }, false},
+		{"fast again since a moment", func(f *encodeSpeedFixture) {
+			measured(f, 1.25)
+			f.sample(8*second, 20*second)
+			f.sample(34*second, 90*second)
+			f.sample(35500*time.Millisecond, 93*second)
+		}, false},
+		{"fast again for half a minute", func(f *encodeSpeedFixture) {
+			measured(f, 1.25)
+			for at := 8 * second; at <= 36*second; at += 2 * second {
+				f.sample(at, 2*at)
+			}
+		}, true},
+		{"no progress for 4 s", func(f *encodeSpeedFixture) { measured(f, 4); f.observe(10 * second) }, true},
+		{"no progress for longer", func(f *encodeSpeedFixture) { measured(f, 4); f.observe(10*second + 1) }, false},
+		{"reports too far apart", func(f *encodeSpeedFixture) { measured(f, 4); f.sample(12500*time.Millisecond, 40*second) }, false},
+		{"held back and never measured", func(f *encodeSpeedFixture) { f.sample(second, 40*second); hold(f, second) }, true},
+		{"held back for a minute", func(f *encodeSpeedFixture) { measured(f, 1.25); hold(f, 66*second) }, true},
+		{"held back beside a second run of its own", func(f *encodeSpeedFixture) {
+			hold(f, second)
+			f.s.encoder.runs.Store(2)
+		}, false},
+		{"just resumed and never measured", func(f *encodeSpeedFixture) { hold(f, second); resume(f, 60*second) }, false},
+		{"just resumed", func(f *encodeSpeedFixture) { measured(f, 1.3); hold(f, 7*second); resume(f, 60*second) }, true},
+		{"resumed, but without progress", func(f *encodeSpeedFixture) {
+			measured(f, 1.3)
+			hold(f, 7*second)
+			resume(f, 60*second)
+			f.observe(64*second + 1)
+		}, false},
+		{"resumed and slower", func(f *encodeSpeedFixture) {
+			measured(f, 1.3)
+			hold(f, 7*second)
+			resume(f, 60*second)
+			f.sample(61*second, 13*second)
+			f.sample(63*second, 15*second)
+		}, false},
+		{"held back again and again", func(f *encodeSpeedFixture) {
+			// FFmpeg's own figure, since its start, falls below that of the video.
+			at, out := 2*second, 4*second
+			f.sample(at, out)
+			for range 5 {
+				at, out = at+2*second, out+4*second
+				f.sample(at, out)
+				hold(f, at)
+				at += 5 * second
+				resume(f, at)
+				at, out = at+second/2, out+second
+				f.sample(at, out)
+			}
+			if own := float64(out) / float64(at); own > 1 {
+				panic(own)
+			}
+		}, true},
 	} {
-		t.Run(fmt.Sprintf("%s at %g", c.accel, c.speed), func(t *testing.T) {
-			f := newEncodeSpeedFixture(core.ProtocolHLS)
-			f.r.spec.Accel = core.HWAccel{Name: c.accel, Encoders: []string{"h264_nvenc"}}
-			if _, chip := f.r.spec.videoEncoder(); chip != (c.accel != AccelNone) {
-				t.Fatalf("encodes on a chip: %v", chip)
-			}
-			room := func(at time.Duration, want bool) {
-				t.Helper()
-				f.now = f.r.started.Add(at)
-				if f.s.m.roomForPreviewAhead() != want {
-					t.Errorf("room for a preview after %s: %v", at, !want)
+		for _, accel := range []string{AccelNone, AccelNVENC} {
+			t.Run(c.name+", "+accel, func(t *testing.T) {
+				f := newEncodeSpeedFixture(core.ProtocolHLS)
+				f.r.spec.Accel = core.HWAccel{Name: accel, Encoders: []string{"h264_nvenc"}}
+				if _, chip := f.r.spec.videoEncoder(); chip != (accel != AccelNone) {
+					t.Fatalf("encodes on a chip: %v", chip)
 				}
-			}
-			f.sample(2*second, 4*second)
-			f.sample(4*second, 8*second)
-			room(4*second, true)
-			f.sample(6*second, 8*second+time.Duration(c.speed*float64(2*second)))
-			room(6*second, c.room)
-			f.sample(8*second, 30*second)
-			room(35*second, c.room)
-			room(36*second, true)
-		})
+				f.s.encoder = &encoderLifetime{}
+				f.s.encoder.encoding.Store(true)
+				f.s.m.encoders = map[*encoderLifetime]struct{}{f.s.encoder: {}}
+				c.run(f)
+				if got := f.s.m.roomForPreviewAhead(); got != c.room {
+					t.Errorf("room: %v", got)
+				}
+				// Beside another one both must have room.
+				other := &encoderLifetime{}
+				other.encoding.Store(true)
+				f.s.m.encoders[other] = struct{}{}
+				if f.s.m.roomForPreviewAhead() {
+					t.Error("room beside a second one that nobody has measured")
+				}
+				other.pace.held.Store(true)
+				if got := f.s.m.roomForPreviewAhead(); got != c.room {
+					t.Errorf("room beside a second one that is held back: %v", got)
+				}
+			})
+		}
 	}
 }
 
-// An encoder that is held back because it is far enough ahead is not slow,
-// whatever FFmpeg's own figure since its start says.
-func TestHeldEncoderIsNotBehind(t *testing.T) {
+// The time in which an encoder is held back is not its own. Counted, it would
+// look slow and lose quality, also when it was held between two looks.
+func TestEncodeSpeedDropsHeldTime(t *testing.T) {
 	const second = time.Second
-	f := newEncodeSpeedFixture(core.ProtocolHLS)
-	at, out := 2*second, 4*second
-	f.sample(at, out)
-	for range 5 {
-		at, out = at+2*second, out+4*second // twice as fast as it plays
-		f.sample(at, out)
-		f.r.paused = true
-		for range 4 {
-			at += second
-			f.sample(at, out)
-			if !f.s.m.roomForPreviewAhead() {
-				t.Fatalf("no room for a preview after %s, held back", at)
+	for _, seen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("looked at meanwhile %v", seen), func(t *testing.T) {
+			f := newEncodeSpeedFixture(core.ProtocolHLS)
+			proc := &fakeProc{done: make(chan struct{})}
+			f.r.proc, f.r.produced = proc, 1
+			f.s.log, f.s.segDur, f.s.info = slog.New(slog.DiscardHandler), 4*second, f.r.spec.Info
+			f.s.m.opts = defaultOptions()
+			f.s.m.opts.now = func() time.Time { return f.now }
+			f.s.info.Duration, f.s.done = time.Hour, []map[int]bool{{0: true}}
+			throttle := func(maxDone int, held bool) {
+				t.Helper()
+				f.s.mu.Lock()
+				defer f.s.mu.Unlock()
+				f.r.maxDone = maxDone
+				f.s.throttleLocked()
+				if proc.isPaused() != held || f.r.paused != held {
+					t.Fatalf("held back: %v", !held)
+				}
 			}
-		}
-		f.r.paused, f.r.speedSampler = false, encodeSpeedSampler{}
-		at, out = at+second/2, out+second
-		f.sample(at, out)
-	}
-	at, out = at+2*second, out+4*second
-	f.sample(at, out)
-	if own := float64(out) / float64(at); own >= ladderAdmissionSpeed || !f.s.m.roomForPreviewAhead() {
-		t.Errorf("FFmpeg says %.2f times, room: %v", own, f.s.m.roomForPreviewAhead())
+			for at := 2 * second; at <= 20*second; at += 2 * second {
+				f.sample(at, 2*at)
+			}
+			slow := f.r.speedSampler
+			f.now = f.r.started.Add(20100 * time.Millisecond)
+			throttle(1000, true)
+			if seen {
+				f.observe(21 * second)
+			}
+			f.now = f.r.started.Add(21500 * time.Millisecond)
+			throttle(0, false)
+			f.observe(21600 * time.Millisecond)
+			f.sample(22100*time.Millisecond, 41200*time.Millisecond)
+			f.sample(23600*time.Millisecond, 44200*time.Millisecond)
+			if got := f.r.speedSampler; got.slow != slow.slow || got.ladderSlow != slow.ladderSlow {
+				t.Errorf("it looks slow: %+v", got)
+			}
+			f.checkSpeeds(t, 2, 2)
+			f.sample(24100*time.Millisecond, 45200*time.Millisecond)
+			f.checkSpeeds(t, 2, 2)
+		})
 	}
 }

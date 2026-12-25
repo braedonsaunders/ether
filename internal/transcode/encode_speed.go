@@ -3,6 +3,7 @@ package transcode
 import (
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -104,28 +105,43 @@ func (m *Manager) measuredEncodeSpeed(spec runSpec, cmd Command) float64 {
 	return sample.speed
 }
 
-// encodeBehindHold is how long after its last sample below previewRoomSpeed a
-// conversion still counts as one without room for more.
-const encodeBehindHold = 30 * time.Second
+// encodeSlowHold is how long after its last sample below ladderAdmissionSpeed a
+// conversion still counts as one without time to spare.
+const encodeSlowHold = 30 * time.Second
 
-// previewRoomSpeed is the least speed of a conversion that leaves room for a
-// preview. The processor makes the previews, so one that converts there needs
-// time to spare, and one on a graphics chip only has to keep up.
-func previewRoomSpeed(spec runSpec) float64 {
-	if _, chip := spec.videoEncoder(); chip {
-		return slowEncodeSpeed
+// encodePace is what the current run of a conversion says about its time to
+// spare. Session.mu guards the writes.
+type encodePace struct {
+	held   atomic.Bool  // it stands still, as it is far enough ahead
+	fast   atomic.Bool  // its newest measured speed is at least ladderAdmissionSpeed
+	slowAt atomic.Int64 // UnixNano of the last one below that
+}
+
+// begin is for a new run, or none.
+func (p *encodePace) begin() {
+	p.held.Store(false)
+	p.fast.Store(false)
+}
+
+// hasTimeToSpare reports that a preview may be made beside the conversion,
+// whether that runs on the processor or on a graphics chip: previews use both.
+func (l *encoderLifetime) hasTimeToSpare(now time.Time) bool {
+	if l.pace.held.Load() && l.runs.Load() <= 1 { // no other run beside the one that stands still
+		return true
 	}
-	return ladderAdmissionSpeed
+	at := l.pace.slowAt.Load()
+	return l.pace.fast.Load() && (at == 0 || now.Sub(time.Unix(0, at)) >= encodeSlowHold)
 }
 
 // MayPreviewAhead says whether a preview nobody has asked for may be made
 // beside what this server does now. It takes no place among the conversions,
 // so it counts for nobody who asks how many run or whether one is free.
 //
-// There is room beside a conversion that has been measured and is fast enough.
-// There is none beside those of which nobody knows that: live TV, archives, work
-// for others, and any in its first seconds. Downloads and other work in the background are nobody's
-// to wait for. A measurement that waits for a quiet server is: it would come out
+// There is room beside a conversion that is far enough ahead to stand still, or
+// that has been measured and has time to spare. There is none beside those of
+// which nobody knows that: live TV, archives, work for others, and any in its
+// first seconds. Downloads and other work in the background are nobody's to wait
+// for. A measurement that waits for a quiet server is: it would come out
 // wrong.
 func (m *Manager) MayPreviewAhead(video *core.StreamInfo) bool {
 	return previewAheadFits(hoststat.SmallMemoryHost(), video) && m.roomForPreviewAhead()
@@ -138,9 +154,6 @@ func previewAheadFits(smallHost bool, video *core.StreamInfo) bool {
 }
 
 func (m *Manager) roomForPreviewAhead() bool {
-	if at := m.encodeBehindAt.Load(); at != 0 && m.now().Sub(time.Unix(0, at)) < encodeBehindHold {
-		return false
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed || vaapiCalibration.measuring() || m.slotViewers.Len() > 0 || m.livePrepEncodes > 0 {
@@ -152,7 +165,7 @@ func (m *Manager) roomForPreviewAhead() bool {
 		}
 	}
 	for life := range m.encoders {
-		if (life.encoding.Load() || life.runs.Load() > 0) && !life.speedKnown.Load() {
+		if (life.encoding.Load() || life.runs.Load() > 0) && !life.hasTimeToSpare(m.now()) {
 			return false
 		}
 	}
@@ -167,33 +180,44 @@ type encodeSpeedSample struct {
 // Use successive FFmpeg progress reports to measure media produced per second.
 // The cumulative speed includes startup and any time spent paused for the player.
 func (s *Session) observeEncodeSpeedLocked(r *run) {
-	sample := &r.speedSampler
+	sample, pace := &r.speedSampler, new(encodePace)
+	if s.encoder != nil && s.cur == r {
+		pace = &s.encoder.pace
+	}
+	pace.held.Store(r.paused)
+	r.speedWaiting = r.speedWaiting || r.paused
 	if r.speedCommand.Args == nil || r.paused || r.stopped || r.finished || s.cur != r {
 		*sample = encodeSpeedSampler{}
 		return
 	}
-	if r.inputWait != nil && r.inputWait.EncoderInputWaitingForData() {
-		// A boolean observation cannot establish how much of the window was
-		// spent waiting. Drop it even if FFmpeg has sent no new progress.
-		r.speedInputWaiting = true
-		*sample = encodeSpeedSampler{}
-		return
-	}
 	now := s.m.now()
-	if r.speedInputWaiting {
-		// Reports made before we observed recovery can still include source
-		// wait. Start a new window from the first report after this point.
-		r.speedInputReadyAt = now
-		r.speedInputWaiting = false
-	}
 	r.progressMu.Lock()
 	p := r.progress
 	r.progressMu.Unlock()
+	waiting := r.inputWait != nil && r.inputWait.EncoderInputWaitingForData()
+	if r.speedWaiting && !waiting {
+		// Reports made before we observed recovery can still include time in
+		// which it waited for its source or was held back. Start a new window
+		// from the first report after this point.
+		r.speedReadyAt = now
+		r.speedWaiting = false
+		*sample = encodeSpeedSampler{}
+	}
+	if now.Sub(p.Updated) > 2*speedSampleWindow && now.Sub(r.speedReadyAt) > 2*speedSampleWindow {
+		pace.fast.Store(false) // it has come to a stop by itself
+	}
+	if waiting {
+		// A boolean observation cannot establish how much of the window was
+		// spent waiting. Drop it even if FFmpeg has sent no new progress.
+		r.speedWaiting = true
+		*sample = encodeSpeedSampler{}
+		return
+	}
 	if p.Ended || p.Updated.Sub(r.started) < speedSampleWindow || now.Sub(p.Updated) > 2*speedSampleWindow {
 		*sample = encodeSpeedSampler{}
 		return
 	}
-	if p.Frame <= 0 || !p.Updated.After(sample.checkedAt) || !p.Updated.After(r.speedInputReadyAt) {
+	if p.Frame <= 0 || !p.Updated.After(sample.checkedAt) || !p.Updated.After(r.speedReadyAt) {
 		return
 	}
 	key := s.m.encodeSpeedKey(r.spec, r.speedCommand, r.speedReservation)
@@ -218,10 +242,12 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	if speed < 0 || math.IsNaN(speed) || math.IsInf(speed, 0) || elapsed > 3*speedSampleWindow {
 		sample.slow = 0
 		sample.ladderSlow = 0
+		pace.fast.Store(false)
 		return
 	}
-	if s.encoder != nil {
-		s.encoder.speedKnown.Store(true)
+	pace.fast.Store(speed >= ladderAdmissionSpeed)
+	if speed < ladderAdmissionSpeed {
+		pace.slowAt.Store(now.UnixNano())
 	}
 
 	if speed < ladderWithdrawalSpeed {
@@ -262,9 +288,6 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	m.encodeSpeedsMu.Lock()
 	if m.encodeSpeeds == nil {
 		m.encodeSpeeds = lru.New(lru.Options[encodeSpeedKey, encodeSpeedSample]{MaxEntries: 512})
-	}
-	if speed < previewRoomSpeed(r.spec) {
-		m.encodeBehindAt.Store(now.UnixNano())
 	}
 	if speed < slowEncodeSpeed {
 		sample.slow++

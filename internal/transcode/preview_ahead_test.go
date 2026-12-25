@@ -497,7 +497,7 @@ func TestAheadOneFrameAtATime(t *testing.T) {
 // The title in work is in use, though no asked job runs for it.
 func TestAheadTitleStaysInMemory(t *testing.T) {
 	inAheadBubble(t, func(o *ThumbOptions) { o.MaxReleases = 1 }, func(t *testing.T, r *aheadRig) {
-		_, done, ok := r.thumbs.claimAhead("film", time.Minute)
+		_, done, ok := r.thumbs.claimAhead("film", time.Minute, false)
 		if !ok {
 			t.Fatal("no claim")
 		}
@@ -1016,11 +1016,11 @@ func TestRoomForPreviewsAhead(t *testing.T) {
 			t.Cleanup(release)
 		}
 	}
-	session := func(speedKnown bool) func(*testing.T, *Manager) {
+	film := func(hasTime bool) func(*testing.T, *Manager) {
 		return func(_ *testing.T, m *Manager) {
 			life := &encoderLifetime{m: m}
 			life.encoding.Store(true)
-			life.speedKnown.Store(speedKnown)
+			life.pace.held.Store(hasTime)
 			m.encoders = map[*encoderLifetime]struct{}{life: {}}
 		}
 	}
@@ -1032,9 +1032,9 @@ func TestRoomForPreviewsAhead(t *testing.T) {
 	}{
 		{"nothing, without a limit", 0, func(*testing.T, *Manager) {}, true},
 		{"nothing, one place", 1, func(*testing.T, *Manager) {}, true},
-		{"a film that runs faster than it plays", 0, session(true), true},
-		{"a film on the only place", 1, session(true), true},
-		{"a video whose speed nobody knows", 0, session(false), false},
+		{"a film that has time to spare", 0, film(true), true},
+		{"a film on the only place", 1, film(true), true},
+		{"a film that has none", 0, film(false), false},
 		{"a live channel", 0, hold(SlotViewer), false},
 		{"a channel that is made ready", 0, hold(SlotLivePrep), false},
 		{"a download", 0, hold(SlotBackground), true},
@@ -1048,10 +1048,6 @@ func TestRoomForPreviewsAhead(t *testing.T) {
 		{"a check that has the machine to itself", 0, func(t *testing.T, _ *Manager) {
 			_, finish := WaitForIdleAnalysis(t.Context())
 			t.Cleanup(func() { finish() })
-		}, false},
-		{"a film that has no time to spare", 0, func(t *testing.T, m *Manager) {
-			session(true)(t, m)
-			m.encodeBehindAt.Store(m.now().UnixNano())
 		}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1077,36 +1073,20 @@ func TestPreviewAheadFits(t *testing.T) {
 	}
 }
 
-// A conversion counts as one that keeps up only once its speed is measured.
-func TestConversionSpeedKnown(t *testing.T) {
-	const second = time.Second
-	f := newEncodeSpeedFixture(core.ProtocolHLS)
-	life := &encoderLifetime{}
-	life.encoding.Store(true)
-	f.s.encoder, f.s.m.encoders = life, map[*encoderLifetime]struct{}{life: {}}
-	room := func(what string, want bool) {
-		t.Helper()
-		if got := f.s.m.roomForPreviewAhead(); got != want {
-			t.Errorf("%s: %v", what, got)
-		}
-	}
-	room("started", false)
-	f.sample(2*second, 4*second)
-	room("one report", false)
-	f.sample(4*second, 8*second)
-	room("measured", true)
-
+// What one run of a conversion has shown says nothing about the next.
+func TestPaceOfANewRun(t *testing.T) {
 	m := newTestManager(t, newFakeRunner(), config.Transcode{})
 	s := startSession(t, m, transcodeRequest(t, "film"))
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cur == nil || s.encoder.speedKnown.Load() {
-		t.Error("a new run counts as measured")
+	if s.cur == nil || s.encoder.hasTimeToSpare(m.now()) {
+		t.Error("a new run counts as one with time to spare")
 	}
-	s.encoder.speedKnown.Store(true)
+	s.encoder.pace.held.Store(true)
+	s.encoder.pace.fast.Store(true)
 	s.stopCurrentRunLocked()
-	if s.encoder.speedKnown.Load() {
-		t.Error("the speed of a run that has ended still counts")
+	if s.encoder.hasTimeToSpare(m.now()) {
+		t.Error("a run that has ended still counts")
 	}
 }
 

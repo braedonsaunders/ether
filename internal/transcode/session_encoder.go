@@ -234,7 +234,7 @@ func (s *Session) throttleLocked() {
 			err := r.proc.Pause()
 			if err == nil {
 				r.paused = true
-				r.speedSampler = encodeSpeedSampler{}
+				r.speedWaiting = true
 				r.pausedDone = r.maxDone
 				if hasEncoderSeg {
 					r.pausedLead = encoderSeg
@@ -1790,7 +1790,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	r.proc = proc
 	r.trackEncodeSpeed(Command{Args: args, hardwareDevice: spec.Accel.Device, hardwareLoad: spec.hardwareLoad(), hardwareOwner: spec.hardwareOwner, hardwareReservation: spec.hardwareReservation})
 	if s.encoder != nil {
-		s.encoder.speedKnown.Store(false)
+		s.encoder.pace.begin()
 	}
 	if spec.AdaptiveHLS && !spec.FastStart && !s.liveInput && !s.archiveInput &&
 		!s.speculative && s.plan != nil {
@@ -1948,7 +1948,7 @@ func (s *Session) stopCurrentRunLocked() {
 	}
 	s.cur = nil
 	if s.encoder != nil {
-		s.encoder.speedKnown.Store(false)
+		s.encoder.pace.begin()
 	}
 	if r.rtx && enhancementSelected(s.decision) {
 		s.decision.Enhancement.State = "stopped"

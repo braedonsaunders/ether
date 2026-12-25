@@ -48,7 +48,7 @@ type encoderLifetime struct {
 	encoding        atomic.Bool
 	everEncoded     bool
 	runs            atomic.Int32
-	speedKnown      atomic.Bool // the speed of the current run has been measured
+	pace            encodePace
 	multiviewGroup  string
 	viewer          string
 }
