@@ -30,6 +30,12 @@ func (h *harness) season(releases int) *seasonSource {
 	return src
 }
 
+// noSource has no profile have a source to ask.
+func (h *harness) noSource() {
+	h.seasons.sources = map[string][]string{}
+	h.s.SetSeasonSources(func(string) (bool, bool) { return false, true })
+}
+
 // sources is season without a show.
 func (h *harness) sources(releases int) *seasonSource {
 	h.t.Helper()
@@ -192,20 +198,38 @@ func TestSeasonsWaitForOlderServer(t *testing.T) {
 	}
 }
 
-// Only a source that was not there before is told of, and none is at the start.
+// Only a source that a profile could not use before is told of, and none is at the start. A
+// profile with another name can use what one could before, and one with fewer has none that
+// is new.
 func TestSourcesChanged(t *testing.T) {
 	h := newHarness(t)
 	woken := 0
 	defer h.s.OnChange(func(context.Context) { woken++ })()
 	r := Runner{Store: h.s, Seasons: &Seasons{}}
+	type of = map[string][]string
 	for i, step := range []struct {
-		on    []string
-		added bool
-	}{{[]string{"a"}, false}, {[]string{"a", "b"}, true}, {[]string{"b"}, false}, {nil, false}, {[]string{"b"}, true}, {[]string{"b"}, false}} {
+		on         of
+		added, any bool
+	}{
+		{of{"HD": {"a"}}, false, true},
+		{of{"HD": {"a", "b"}}, true, true},
+		{of{"HD": {"b"}}, false, true},
+		{of{"HD": nil}, false, false},
+		{of{"HD": {"b"}}, true, true},
+		{of{"HD": {"b"}, "4K": nil}, false, true},
+		{of{"HD": {"b"}, "4K": {"b"}}, true, true}, // though HD had it
+		{of{"HD": {"b"}, "UHD": {"b"}}, false, true},
+		{of{"HD": {"b"}}, false, true},
+		{of{"HD": {"b"}, "4K": {"b"}}, false, true}, // no title had it yet
+		{of{"HD": {"b"}, "UHD": {"b", "c"}}, true, true},
+	} {
 		before := woken
 		r.SourcesChanged(t.Context(), step.on)
 		if got := r.Seasons.source.Swap(false); got != step.added || (woken > before) != step.added {
 			t.Errorf("%d: added %t, woken %d", i, got, woken-before)
+		}
+		if got := r.Seasons.anySource(); got != step.any {
+			t.Errorf("%d: any %t", i, got)
 		}
 	}
 }

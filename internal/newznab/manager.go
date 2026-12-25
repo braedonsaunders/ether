@@ -296,14 +296,21 @@ func (m *Manager) HasTorrentIndexer() bool {
 func (m *Manager) Serves(p *core.SourcePolicy) (anyone, torrents bool) {
 	for _, cl := range m.Clients() {
 		cfg := cl.Config()
-		if !cfg.Enabled || cfg.OwnLibrary {
-			continue
-		}
-		s := sourceOf(cfg, cl.indexerID())
-		anyone = anyone || p.MayAsk(s)
-		torrents = torrents || cfg.IsTorrent() && p.MayServe(s)
+		anyone = anyone || cfg.Enabled && !cfg.OwnLibrary && p.MayAsk(sourceOf(cfg, cl.indexerID()))
 	}
-	return anyone, torrents
+	return anyone, len(m.TorrentSources(p)) > 0
+}
+
+// TorrentSources are the ids of the enabled indexers that can return torrents and may
+// serve them under p.
+func (m *Manager) TorrentSources(p *core.SourcePolicy) (ids []string) {
+	for _, cl := range m.Clients() {
+		cfg := cl.Config()
+		if s := sourceOf(cfg, cl.indexerID()); cfg.Enabled && !cfg.OwnLibrary && cfg.IsTorrent() && p.MayServe(s) {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
 }
 
 // Remaining returns budget state for every indexer.
