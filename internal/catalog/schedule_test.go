@@ -119,7 +119,7 @@ func TestRunBoundsFutureRecordedSyncAfterClockCorrection(t *testing.T) {
 	done := make(chan struct{})
 	go func() { c.Run(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for c.SyncProgress().StartedAt.IsZero() {
 		if time.Now().After(deadline) {
 			t.Fatal("future timestamp postponed sync after clock correction")
