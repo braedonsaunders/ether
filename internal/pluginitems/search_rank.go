@@ -57,7 +57,7 @@ func (q titleQuery) score(title, sortTitle string, popularity float64) (score fl
 	case q.text != "" && (text == q.text || (q.sort != "" && sort == q.sort)):
 		score, exact = 1, true
 	case q.text != "" && (strings.HasPrefix(text, q.text) || (q.sort != "" && strings.HasPrefix(sort, q.sort))):
-		score = 0.90
+		score = titleStartScore
 	default:
 		words := core.FoldSearchWords(title)
 		switch {
@@ -74,9 +74,16 @@ func (q titleQuery) score(title, sortTitle string, popularity float64) (score fl
 		}
 	}
 	if popularity > 0 {
-		score += 0.08 * min(1, math.Log10(1+popularity)/6)
+		score += popularityScore(popularity)
 	}
 	return score, exact
+}
+
+// titleStartScore is the best score of a name that isn't the query.
+const titleStartScore = 0.90
+
+func popularityScore(popularity float64) float64 {
+	return 0.08 * min(1, math.Log10(1+popularity)/6)
 }
 
 // storedPopularity is COALESCE(positiveRankField(popularity, fans, listeners),0)
@@ -119,6 +126,9 @@ func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy T
 	policy.TitleGenresIndexed, policy.GenresUnknown = s.titleGenresIndexed(ctx), s.genresUnknownIn(ctx, policy.Decl.Key)
 	if q.CollectionID != 0 {
 		return core.StoredPluginSearchRank{}, false, nil
+	}
+	if rank, ok, err := s.commonWordRanks(ctx, q, policy, resumable, global); err != nil || ok {
+		return rank, true, err
 	}
 	tokens := tokenizeSearchQuery(q.Query)
 	if len(tokens) == 0 {

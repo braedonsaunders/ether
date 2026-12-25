@@ -13,6 +13,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 )
 
+// pluginSearchLiveRoom is how many live matches a search page allows for when
+// it reads only the best stored ones.
+const pluginSearchLiveRoom = 50
+
 // StoredPluginSearchRanks supplies a stored FTS rank source plus the bounded
 // live matches of a kind whose search does not expand people or containers.
 func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery,
@@ -69,6 +73,10 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		plan.TabPolicy = tab.ForSearch()
 	}
 	rankPolicy := pluginSearchTitleRankPolicy(ctx, rec, lib, q, viewer)
+	if !global && q.NoTotal && !q.CheapTotal && !q.CountOnly && q.Sort == "" && q.StartAt == 0 && q.AdjacentTo == 0 && q.Limit > 0 {
+		// The page reads as many more as it skips and as live matches may take.
+		plan.Best = 2*max(0, q.Offset) + q.Limit + 1 + pluginSearchLiveRoom
+	}
 	rank, ok, err := c.items.StoredSearchRanks(ctx, plan, rankPolicy, q.Resumable, global)
 	if err != nil || !ok {
 		return rank, nil, ok, err
@@ -98,6 +106,11 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	c.collectPluginSearchOffer(ctx, rec, lib, q, plan)
 	live := c.mergeLiveSearch(ctx, rec, plan, nil)
 	projected, err := c.projectSearchHits(ctx, rec, lib, plan, q, live, 0, nil)
+	if plan.Best > 0 && len(projected) > pluginSearchLiveRoom {
+		// Too many to know that the best stored matches are enough.
+		q.CheapTotal = true
+		return c.StoredPluginSearchRanks(ctx, lib, query, q, viewer)
+	}
 	if err == nil && q.SearchView != "" && q.Sort.IsLastViewed() {
 		err = c.items.LoadTitleHistory(ctx, core.CatalogViewerID(ctx), projected)
 	}
