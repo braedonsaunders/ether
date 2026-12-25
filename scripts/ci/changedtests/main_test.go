@@ -63,9 +63,21 @@ func TestRealTableAndWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keep, err := onPostgres(workflow)
+	keep, chosen, err := onPostgres(workflow)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(chosen) < 2 {
+		t.Errorf("chosen tests of %s: %q", chosenPackage, chosen)
+	}
+	for file, want := range map[string]int{"internal/catalog/store.go": len(chosen), "internal/calendar/calendar.go": 0} {
+		var out strings.Builder
+		if err := run([]string{"postgres"}, strings.NewReader(file+"\n"), &out); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(out.String(), "\t./"+chosenPackage+"\n"); got != want {
+			t.Errorf("%s: %d choices of %s, want %d: %q", file, got, chosenPackage, want, out.String())
+		}
 	}
 	for dir, want := range map[string]bool{"internal/store": true, "internal/app": true, "internal/artwork/service": true, "internal/frontends/plex": true, "internal/admin/sub": true,
 		"internal/catalog": false, "internal/artwork": false, "internal/usenet": false, "internal/storeroom": false} {

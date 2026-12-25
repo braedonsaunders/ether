@@ -11,7 +11,8 @@
 // tab, and the packages. A file belongs to the nearest package above it, so a
 // template or test data counts, too. Packages so large that the Go job splits
 // them run only the tests of their changed test files. "postgres" leaves out the
-// packages the PostgreSQL job doesn't run.
+// packages the PostgreSQL job doesn't run, and takes that job's own choice of tests
+// for internal/catalog, which isn't made for PostgreSQL as a whole.
 //
 // It leaves nothing untested: the small run has every test without the race
 // detector as well. This adds the race detector and PostgreSQL where a pull
@@ -68,15 +69,20 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	keep := func(string) bool { return true }
+	keep, chosen := func(string) bool { return true }, []string(nil)
 	if args[0] == "postgres" {
-		if keep, err = onPostgres(workflow); err != nil {
+		if keep, chosen, err = onPostgres(workflow); err != nil {
 			return err
 		}
 	}
 	lines, err := plan(changed, packages, splitPackages(string(table)), keep, testNames)
 	if err != nil {
 		return err
+	}
+	if slices.ContainsFunc(changed, func(file string) bool { return strings.HasPrefix(file, chosenPackage+"/") }) {
+		for _, pattern := range chosen {
+			lines = append(lines, pattern+"\t./"+chosenPackage)
+		}
 	}
 	for _, line := range lines {
 		fmt.Fprintln(out, line)
@@ -122,39 +128,47 @@ func splitPackages(table string) map[string]bool {
 	return split
 }
 
-// onPostgres reports for a package directory whether the PostgreSQL job runs its
-// tests, all of them: a package it only runs some tests of isn't made for it.
-func onPostgres(workflow []byte) (func(dir string) bool, error) {
+// chosenPackage is the package of which the PostgreSQL job runs only some tests.
+const chosenPackage = "internal/catalog"
+
+// onPostgres reports for a package directory whether the PostgreSQL job runs all of
+// its tests, and the -run patterns of the job for chosenPackage.
+func onPostgres(workflow []byte) (keep func(dir string) bool, chosen []string, err error) {
 	var doc struct {
 		Jobs struct {
 			Postgres struct {
 				Strategy struct {
 					Matrix struct {
 						Package []string
-						Include []struct{ Package string }
+						Include []struct{ Package, Run string }
 					}
 				}
 			}
 		}
 	}
 	if err := yaml.Unmarshal(workflow, &doc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	matrix := doc.Jobs.Postgres.Strategy.Matrix
 	if len(matrix.Package) == 0 {
-		return nil, fmt.Errorf("%s: the PostgreSQL job lists no package", workflowPath)
+		return nil, nil, fmt.Errorf("%s: the PostgreSQL job lists no package", workflowPath)
 	}
 	trees := slices.Clone(matrix.Package)
 	for _, row := range matrix.Include {
-		if row.Package != "catalog" {
+		if "internal/"+row.Package != chosenPackage {
 			trees = append(trees, row.Package)
+		} else if row.Run != "" {
+			chosen = append(chosen, row.Run)
 		}
+	}
+	if len(chosen) == 0 {
+		return nil, nil, fmt.Errorf("%s: the PostgreSQL job chooses no test of %s", workflowPath, chosenPackage)
 	}
 	return func(dir string) bool {
 		return slices.ContainsFunc(trees, func(tree string) bool {
 			return dir == "internal/"+tree || strings.HasPrefix(dir, "internal/"+tree+"/")
 		})
-	}, nil
+	}, chosen, nil
 }
 
 func plan(changed []string, packages, split map[string]bool, keep func(string) bool, names func(file string) ([]string, error)) ([]string, error) {
