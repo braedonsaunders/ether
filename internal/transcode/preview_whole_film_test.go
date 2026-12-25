@@ -17,7 +17,7 @@ type wholeRig struct {
 	busy   map[string]bool // plays that need their source
 	answer func(ctx context.Context, at time.Duration) (asked bool, err error)
 	from   []string // whose link each frame came through
-	asks   int      // whether a play needs its source
+	leaves int      // questions whether the service may be asked
 }
 
 func inWholeBubble(t *testing.T, nearby time.Duration, test func(*testing.T, *wholeRig)) {
@@ -28,7 +28,7 @@ func inWholeBubble(t *testing.T, nearby time.Duration, test func(*testing.T, *wh
 		o.Ahead.SpareReady = func(input string) bool {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.asks++
+			w.leaves++
 			return !w.busy[strings.TrimPrefix(input, "http://127.0.0.1/")]
 		}
 		o.Ahead.SpareInput = func(ctx context.Context, input string, at time.Duration) (string, func(), bool, error) {
@@ -73,8 +73,8 @@ func TestWholeFilm(t *testing.T) {
 		if state, _ := r.thumbs.TrickplayState("film", src.Info.Duration); state.Generating {
 			t.Error("apps must not wait for these")
 		}
-		if r.looks != 0 {
-			t.Errorf("%d looks at what is here", r.looks)
+		if n := r.now().looks; n != 0 {
+			t.Errorf("%d looks at what is here", n)
 		}
 	})
 }
@@ -87,9 +87,11 @@ func TestWholeFilmAfterWhatIsHere(t *testing.T) {
 		r.report(src, 0)
 		r.through()
 		r.made("both", 0, 10, 20, 60, 120, 180)
-		if n := len(r.from); n != 3 {
-			t.Errorf("the service was asked for %d frames, want 3", n)
-		}
+		r.set(func() {
+			if n := len(r.from); n != 3 {
+				t.Errorf("the service was asked for %d frames, want 3", n)
+			}
+		})
 		r.arrive(30, 60)
 		r.through()
 		r.made("more is here", 30)
@@ -103,9 +105,11 @@ func TestWholeFilmWaitsForLeave(t *testing.T) {
 		r.report(src, 0)
 		r.through()
 		r.made("no room")
-		if r.asks != 0 {
-			t.Errorf("%d questions whether the service may be asked", r.asks)
-		}
+		r.set(func() {
+			if r.leaves != 0 {
+				t.Errorf("%d questions whether the service may be asked", r.leaves)
+			}
+		})
 		r.set(func() { r.refused, r.busy["film"] = false, true })
 		r.through()
 		r.made("a play that needs its source")
@@ -227,6 +231,27 @@ func TestWholeFilmGivesWay(t *testing.T) {
 // Leave can come at any moment and go again, so the worker looks often.
 func TestWholeFilmLooksForLeave(t *testing.T) {
 	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		// Something else needs the server while a frame is being made.
+		waits := false
+		r.answer = func(ctx context.Context, _ time.Duration) (bool, error) {
+			r.set(func() { waits = true })
+			<-ctx.Done()
+			return true, ctx.Err()
+		}
+		r.report(r.source("film", 2*time.Minute), 0)
+		r.until("a request", 10*time.Millisecond, func() bool { return waits })
+		r.set(func() { r.refused, r.answer = true, nil })
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		r.made("the one that was cut short", 0)
+		r.set(func() { r.refused = false })
+		time.Sleep(aheadLeave)
+		synctest.Wait()
+		if n := len(r.take()); n != 1 {
+			t.Errorf("%d frames soon after the server had time again, want 1", n)
+		}
+	})
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
 		r.set(func() { r.busy["film"] = true })
 		r.report(r.source("film", time.Minute), 0)
 		time.Sleep(3*aheadLeave + time.Millisecond)
@@ -260,9 +285,11 @@ func TestWholeFilmRest(t *testing.T) {
 		}
 		r.report(r.source("film", 2*time.Minute), 0)
 		r.through()
-		if len(r.began) != 2 || r.began[1].Sub(r.began[0]) != time.Hour+(1+aheadRest)*r.slow {
-			t.Errorf("began at %v", r.began)
-		}
+		r.set(func() {
+			if len(r.began) != 2 || r.began[1].Sub(r.began[0]) != time.Hour+(1+aheadRest)*r.slow {
+				t.Errorf("began at %v", r.began)
+			}
+		})
 	})
 }
 
@@ -284,7 +311,10 @@ func TestWholeFilmOfTwoViewers(t *testing.T) {
 		a, b := viewer("a"), viewer("b")
 		one := func(name string) {
 			t.Helper()
-			r.until("one more frame", 100*time.Millisecond, func() bool { return len(r.from) != 0 })
+			r.until("one more frame", 100*time.Millisecond, func() (more bool) {
+				r.set(func() { more = len(r.from) != 0 })
+				return more
+			})
 			r.set(func() {
 				if r.from[0] != name {
 					t.Errorf("asked through %s, want %s", r.from[0], name)

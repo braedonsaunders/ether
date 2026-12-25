@@ -421,7 +421,11 @@ func (t *Thumbnails) spareWork(key string, title *aheadTitle, viewers []aheadVie
 	t.mu.Lock()
 	on, spacing := t.wholeOnLocked() && title.spareFailed < aheadGiveUp, t.ahead.WholeFilm
 	t.mu.Unlock()
-	if !on || !t.ahead.MayWork(viewers[0].src.Info.Video()) {
+	if !on {
+		return nil
+	}
+	if !t.ahead.MayWork(viewers[0].src.Info.Video()) {
+		t.ahead.barred = true
 		return nil
 	}
 	for _, v := range viewers {
