@@ -550,7 +550,7 @@ func (s Service) SetVersions(ctx context.Context, p Principal, key core.RatingKe
 		}
 		return err
 	}
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+	err := s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		k, err := st.Find(ctx, key, scopeOf(key), AutoSlot)
 		if err != nil {

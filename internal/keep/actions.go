@@ -93,7 +93,7 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 		now = at.Story
 	}
 	var next Job
-	err := s.Store.tx(ctx, func(tx *sql.Tx) (err error) {
+	err := s.Store.personTx(ctx, func(tx *sql.Tx) (err error) {
 		next, err = s.actIn(ctx, tx, key, a, now, ask, p.ID)
 		return err
 	})

@@ -217,7 +217,7 @@ func (s *Store) moveImports(ctx context.Context, m ProfileMove) error {
 		return err
 	}
 	for _, source := range sources {
-		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		if err := s.twice(ctx, s.WithLeaderTx, func(tx *sql.Tx) error {
 			if err := s.lockImport(ctx, tx, source); err != nil {
 				return err
 			}
@@ -232,7 +232,8 @@ func (s *Store) moveImports(ctx context.Context, m ProfileMove) error {
 
 func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 	asked := 0
-	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+	err := s.twice(ctx, s.WithLeaderTx, func(tx *sql.Tx) error { // a save of the settings begins it
+		asked = 0
 		st := s.WithTx(tx)
 		var shows []int64
 		if !m.Renamed { // after a rename there are the sources that there were

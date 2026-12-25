@@ -21,6 +21,11 @@ import (
 // changes only the IDs it locked (byIDs). A writer that changes several
 // routes locks them first (lockRoutes). SQLite serializes writers at BEGIN.
 //
+// This order avoids nearly all cases in which two transactions wait for each other, and not
+// all: with several versions of a title, with hundreds of shows at once, or where a row
+// takes others along as it is deleted. PostgreSQL ends one of the two then. What a person
+// starts is run once more (Store.personTx), and a turn of the leader comes again.
+//
 // A list (keep_lists) is locked before every title, by whoever changes what became
 // of its titles: by a reading, by the leader for one title at a time, by a person
 // for the lists that have a title in ID order (Service.Stop). The rows of

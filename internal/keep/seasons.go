@@ -736,11 +736,12 @@ func (s *Store) reserveSeason(ctx context.Context, season seasonKey, id string, 
 // a search in the background. That one commits only while its server leads,
 // which it asks last: so no two servers start one each within seasonPace.
 func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pressed *core.Title, numbers map[core.RatingKey]core.EpisodeNumber, auto *automaticStart) (kept []seasonEpisode, reserved bool, err error) {
-	begin := s.tx
+	begin := s.personTx
 	if auto != nil {
 		begin = s.WithLeaderTx
 	}
 	err = begin(ctx, func(tx *sql.Tx) error {
+		kept, reserved = nil, false
 		st := s.WithTx(tx)
 		// The start comes before the keeps are read, so an episode that is
 		// missing here was kept after it.
@@ -953,11 +954,12 @@ func (e seasonEnd) unasked() bool {
 // another one has replaced stores and counts nothing.
 func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, end seasonEnd) error {
 	asked := false
-	begin := s.tx
+	begin := s.personTx
 	if end.auto != nil {
 		begin = s.WithLeaderTx
 	}
 	err := begin(ctx, func(tx *sql.Tx) error {
+		asked = false
 		st := s.WithTx(tx)
 		all := end.all()
 		same, err := st.unchanged(ctx, tx, all)

@@ -249,7 +249,7 @@ func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set str
 // confirmLoss confirms the set of the account that account names inside the
 // transaction.
 func (s Service) confirmLoss(ctx context.Context, p Principal, set string, account func(*Store) (string, error)) error {
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+	err := s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		if err := st.lockReadings(ctx); err != nil {
 			return err

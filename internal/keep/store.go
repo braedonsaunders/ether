@@ -671,7 +671,7 @@ func (s *Store) add(ctx context.Context, k Keep, r Reason, batch string) (Keep, 
 	}
 	now := ms(s.now())
 	var out Keep
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
 		got, err := scanKeep(tx.QueryRowContext(ctx, `INSERT INTO keep_titles(title_key,scope,slot,profile,monitor,target_providers,revision,created_at,updated_at)
 VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=excluded.slot RETURNING `+keepColumns,
 			int64(k.TitleKey), k.Scope, k.Slot, k.Profile, monitor, targets, now, now))
@@ -748,7 +748,8 @@ func sameMonitor(saved json.RawMessage, requested string) bool {
 func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error) {
 	var existing Keep
 	taken := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.personTx(ctx, func(tx *sql.Tx) error {
+		taken = false
 		var err error
 		existing, err = scanKeep(tx.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision
  WHERE title_key=? AND scope=? AND slot=? RETURNING `+keepColumns, k.TitleKey, k.Scope, k.Slot))
@@ -877,7 +878,8 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 	if !validReason(r.Reason) {
 		return false, false, fmt.Errorf("keep: unknown reason")
 	}
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
+		removed, deleted, left = false, false, false
 		k, err := lockKeep(ctx, tx, id)
 		if errors.Is(err, ErrNotFound) {
 			return nil
@@ -1388,6 +1390,22 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		s.adds.apply(measured)
 	}
 	return err
+}
+
+// personTx is tx for what a person starts. Where PostgreSQL ends it because it and another
+// one wait for each other, it runs once more: the order of the locks (locks.go) avoids
+// nearly all of that, and this is for the rest. A turn of the leader needs none, for it comes
+// again. So fn begins anew each time, and clears what it collects outside of itself.
+func (s *Store) personTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.twice(ctx, s.tx, fn)
+}
+
+// twice is personTx with another way to begin.
+func (s *Store) twice(ctx context.Context, begin func(context.Context, func(*sql.Tx) error) error, fn func(*sql.Tx) error) error {
+	if _, ok := s.db.(*sql.Tx); ok {
+		return begin(ctx, fn) // it is the caller's to run again
+	}
+	return store.RetryPostgresDeadlock(ctx, func(ctx context.Context) error { return begin(ctx, fn) })
 }
 
 // WithTx uses the caller's transaction for all reads and writes. The caller

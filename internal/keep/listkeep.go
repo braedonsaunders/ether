@@ -351,7 +351,8 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64, seen in
 	if err := s.mayChange(ctx, p, id); err != nil {
 		return 0, err
 	}
-	if err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+	if err := s.Store.personTx(ctx, func(tx *sql.Tx) error {
+		keys = nil
 		st := s.Store.WithTx(tx)
 		if _, err := st.lockList(ctx, id); err != nil {
 			return err
@@ -369,7 +370,9 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64, seen in
 		return 0, ErrListChanged
 	}
 	for _, key := range keys {
+		var did bool
 		err := s.changeLists(ctx, p, func(st *Store) error {
+			did = false
 			l, err := st.lockList(ctx, id)
 			if err != nil {
 				return err
@@ -384,7 +387,7 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64, seen in
 				if _, _, err := st.removeReason(ctx, k.ID, l.left()); err != nil {
 					return err
 				}
-				n++
+				did = true
 			} else if !errors.Is(err, ErrNotFound) {
 				return err
 			}
@@ -399,6 +402,7 @@ func (s Service) LetGoOfLeft(ctx context.Context, p Principal, id int64, seen in
 		if err != nil {
 			return n, err
 		}
+		n += store.BoolInt(did)
 	}
 	return n, nil
 }
@@ -424,6 +428,7 @@ func (s Service) Stop(ctx context.Context, p Principal, key core.RatingKey) (sti
 
 func (s Service) stop(ctx context.Context, p Principal, key core.RatingKey) (stillKept bool, err error) {
 	err = s.changeLists(ctx, p, func(st *Store) error {
+		stillKept = false
 		// The lists before the title (locks.go).
 		lists, err := st.readIDs(ctx, `SELECT id FROM keep_lists WHERE id IN (SELECT list_id FROM keep_list_titles WHERE title_key=?) ORDER BY id`+store.ForUpdate(store.DialectOf(st.pool)), key)
 		if err != nil {
@@ -683,9 +688,9 @@ func (s Service) changeLists(ctx context.Context, p Principal, change func(*Stor
 }
 
 // asOne runs a change of a person's in one transaction, tells of it once, and wakes the
-// leader.
+// leader. change can run twice (personTx).
 func (s Service) asOne(ctx context.Context, change func(*Store) error) error {
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+	err := s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		st.quiet = true
 		if err := change(st); err != nil {

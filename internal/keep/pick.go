@@ -473,7 +473,7 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 // keep as locked, the rows of its versions if it has several, and cur, the job to replace, if any. Before keep/22 there is no
 // candidate list: ErrPending.
 func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, fn func(*Store, *sql.Tx, Keep, []Keep, *Job) error) error {
-	return s.Store.tx(ctx, func(tx *sql.Tx) error {
+	return s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		if ok, err := st.applied(ctx, "keep", 22); err != nil || !ok {
 			return cmp.Or(err, ErrPending)

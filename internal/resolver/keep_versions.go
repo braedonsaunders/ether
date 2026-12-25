@@ -103,19 +103,17 @@ func (k *keepRounds) put(r *keepRound, gen int) {
 }
 
 // drop empties the memory: the settings are not what they were.
-func (k *keepRounds) drop() {
+func (k *keepRounds) drop() { k.end(false) }
+
+// close is drop for good.
+func (k *keepRounds) close() { k.end(true) }
+
+func (k *keepRounds) end(closed bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.gen++
+	k.closed = k.closed || closed
 	k.drops(func(*keepRound) bool { return true })
-}
-
-// close is drop for good.
-func (k *keepRounds) close() {
-	k.drop()
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.closed = true
 }
 
 // roundServes reports whether r answers search for the version of q: it began after the
