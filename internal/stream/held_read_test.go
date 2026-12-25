@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/archive/archivetest"
@@ -68,7 +69,8 @@ func TestHeldReadNeverAsksUsenet(t *testing.T) {
 	close(open)
 	blocked := stall.release
 	stall.release = open
-	c := heldCheck{t, disk, f, openSource(t, quietEngine(t, stall, disk), "film", doc).(*source), data}
+	index := &forgetfulCache{Cache: disk}
+	c := heldCheck{t, disk, f, openSource(t, quietEngine(t, stall, index), "film", doc).(*source), data}
 
 	parts := c.src.HeldParts()
 	c.fetch(10*part, 4*part)
@@ -108,17 +110,21 @@ func TestHeldReadNeverAsksUsenet(t *testing.T) {
 	c.held("thrown out", 10*part, 4*part, 0)
 	c.fetch(26*part, 13*part) // pushes it out of memory as well
 	calls := f.totalCalls()
-	thrownOut := &forgetfulCache{Cache: disk}
-	c.src.e.cache = thrownOut
+	index.stale.Store(true)
 	if n, err := c.src.ReadHeldAtContext(t.Context(), make([]byte, part), 10*part); n != 0 || !errors.Is(err, core.ErrNotAvailable) || f.totalCalls() != calls {
 		t.Errorf("article gone after the index was asked: %d, %v, %d articles", n, err, f.totalCalls()-calls)
 	}
 }
 
-// forgetfulCache has thrown out what its index still names.
-type forgetfulCache struct{ *segcache.Cache }
+// forgetfulCache has thrown out what its index still names, once it is stale.
+type forgetfulCache struct {
+	*segcache.Cache
+	stale atomic.Bool
+}
 
-func (*forgetfulCache) HasIndexedSegment(string, int) bool { return true }
+func (c *forgetfulCache) HasIndexedSegment(id string, slot int) bool {
+	return c.stale.Load() || c.Cache.HasIndexedSegment(id, slot)
+}
 
 func TestHeldReadInArchives(t *testing.T) {
 	t.Run("stored RAR", func(t *testing.T) {
