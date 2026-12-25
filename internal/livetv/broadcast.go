@@ -337,6 +337,7 @@ type broadcast struct {
 	renditions           map[string]*broadcastRendition
 	lastViewer           time.Time
 	providerBacked       bool
+	sourceID             string // the source its channel came from; empty for an own channel
 	closed               bool
 	wg                   sync.WaitGroup
 	prepared             chan broadcastPrepared

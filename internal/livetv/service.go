@@ -586,7 +586,7 @@ func (s *Service) notifySourcesChanged() {
 }
 
 func (s *Service) invalidate(channelID, sourceID string) {
-	s.broadcasts.invalidate(channelID, sourceID != "")
+	s.broadcasts.invalidate(channelID, sourceID)
 	s.mu.Lock()
 	var stale []*session
 	for id, ss := range s.sessions {

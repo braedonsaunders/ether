@@ -396,11 +396,12 @@ func (r *broadcastRegistry) expire(now time.Time) {
 	}
 }
 
-func (r *broadcastRegistry) invalidate(channelID string, all bool) {
+// invalidate ends the outputs of one channel, or of every channel of a source.
+func (r *broadcastRegistry) invalidate(channelID, sourceID string) {
 	r.mu.Lock()
 	var stale []*broadcast
 	for key, b := range r.outputs {
-		if all || key.channelID == channelID {
+		if key.channelID == channelID || sourceID != "" && b.sourceID == sourceID {
 			delete(r.outputs, key)
 			stale = append(stale, b)
 		}

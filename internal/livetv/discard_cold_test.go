@@ -1,6 +1,9 @@
 package livetv
 
-import "testing"
+import (
+	"maps"
+	"testing"
+)
 
 // An encoder start may wait for the graphics card. A failed tune of the same
 // channel must not hold up every other channel meanwhile.
@@ -20,5 +23,36 @@ func TestFailedTuneDoesNotWaitForAnEncoderStart(t *testing.T) {
 	r.discardCold(b)
 	if r.running(key) != nil {
 		t.Error("an unused channel was kept")
+	}
+}
+
+// Removing a source ends its own channels. The others go on: the server's own
+// ones and those of another source.
+func TestRemovingASourceLeavesTheOtherChannelsRunning(t *testing.T) {
+	s := testService(t, Options{})
+	playlist := "#EXTM3U\n#EXTINF:-1 tvg-id=\"news\",News\nhttp://127.0.0.1:1/news.ts\n"
+	if _, err := s.ImportSource(t.Context(), Source{ID: "gone", Name: "Gone", Playlist: playlist}); err != nil {
+		t.Fatal(err)
+	}
+	outputs := map[broadcastKey]*broadcast{}
+	for channel, source := range map[string]string{"theirs": "gone", "other": "stays", "own": ""} {
+		b, err := newBroadcast(t.Context(), &broadcastFakeRunner{}, broadcastFakePlanner{}, smallBroadcastFormat())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.sourceID = source
+		outputs[broadcastKey{channelID: channel}] = b
+	}
+	s.broadcasts.mu.Lock()
+	s.broadcasts.outputs = maps.Clone(outputs)
+	s.broadcasts.mu.Unlock()
+	if err := s.DeleteSource(t.Context(), "gone"); err != nil {
+		t.Fatal(err)
+	}
+	for channel, runs := range map[string]bool{"theirs": false, "other": true, "own": true} {
+		b := outputs[broadcastKey{channelID: channel}]
+		if got := b.ctx.Err() == nil; got != runs {
+			t.Errorf("channel %q runs: %v, want %v", channel, got, runs)
+		}
 	}
 }

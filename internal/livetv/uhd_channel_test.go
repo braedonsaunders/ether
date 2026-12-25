@@ -176,7 +176,7 @@ func TestCancelledOrBusyUHDStartDoesNotTurnUHDOff(t *testing.T) {
 		first := &session{info: SessionInfo{ID: "a", Channel: c}, user: core.User{ID: 1, IsOwner: true}}
 		if err := s.startBroadcast(ctx, first); err == nil {
 			first.broadcast.close()
-			s.broadcasts.invalidate(c.ID, false)
+			s.broadcasts.invalidate(c.ID, "")
 		}
 		cancel()
 		if !s.uhdFailures.last.IsZero() {
