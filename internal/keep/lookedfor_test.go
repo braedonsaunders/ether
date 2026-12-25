@@ -393,7 +393,8 @@ func TestLookedForByName(t *testing.T) {
 // name and of its files and folders. That finds spellings that the list misses.
 func TestLookedForAsASearch(t *testing.T) {
 	w := newOpenWorld(t)
-	stored := map[core.RatingKey]core.Title{core.ShowKey(4): {Type: core.TypeShow, Title: "Mon Été"}, core.ShowKey(5): {Type: core.TypeShow, Title: "２ Mori no Hoshi"}, core.ShowKey(6): {Type: core.TypeShow, Title: "Nuit Été"}, core.ShowKey(7): {Type: core.TypeShow, Title: "Glass Harbour"}}
+	stored := map[core.RatingKey]core.Title{core.ShowKey(4): {Type: core.TypeShow, Title: "Mon Été"}, core.ShowKey(5): {Type: core.TypeShow, Title: "２ Mori no Hoshi"}, core.ShowKey(6): {Type: core.TypeShow, Title: "Nuit Été"}, core.ShowKey(7): {Type: core.TypeShow, Title: "Glass Harbour"},
+		core.ShowKey(8): {Type: core.TypeShow, Title: "Family Evening", ManualType: "show", ManualSearch: "tin rider s01e01 1080p"}}
 	l := &LookedFor{Store: w.s, NameKey: func(name string) string { return name }, Configured: func() map[string]string { return w.conf },
 		Titles: func(_ context.Context, keys []core.RatingKey) (out, shown []core.Title, _ error) {
 			for _, key := range keys {
@@ -434,6 +435,7 @@ func TestLookedForAsASearch(t *testing.T) {
 		{5, LookedForItem{Name: "2 Mori no Hoshi - 07 [1080p]", Goes: true}},
 		{6, LookedForItem{Name: "Nuit.Été4.E01.1080p", Goes: true}},
 		{7, LookedForItem{Name: other, Files: []string{"Glass Harbour (2011)/a.mkv"}}},
+		{8, LookedForItem{Name: "Tin.Rider.S01E04.720p"}}, // by the search words a person gave it
 	} {
 		if got := must(l.Of(t.Context(), 1, []LookedForItem{tc.item})); got.Looking[0] {
 			t.Errorf("nobody keeps show %d yet", tc.show)

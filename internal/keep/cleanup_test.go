@@ -95,8 +95,8 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		}
 	}
 	job(JobQueued, JobAdd, `{"v":1,"source":"s","release":"r","content":"`+string(mixed)+`","waits":"`+hash(90)+` `+hash(17)+`"}`)
-	// The notes of a job count beside its record, the last of each. One that it found no use
-	// of was only seen.
+	// The notes of a job count beside its record, the last of each. Any that it does not wait
+	// for was only seen, whatever became of it.
 	noted := func(record string, notes ...Attempt) {
 		job(JobParked, JobAdd, record)
 		must(db.ExecContext(ctx, `UPDATE keep_jobs SET attempts=? WHERE keep_id=?`, string(must(json.Marshal(notes))), n))
@@ -162,9 +162,10 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		{"wanted, not the one", func() (map[string]bool, error) { return wanted(named(20)) }, nil},
 		{"left", func() (map[string]bool, error) { return s.LeftTorrents(ctx, asked) }, named(31, 33)},
 		{"left, of none", func() (map[string]bool, error) { return s.LeftTorrents(ctx, nil) }, nil},
-		{"seen", func() (map[string]bool, error) { return seen(asked) }, named(25, 27, 35, 36)},
+		{"seen", func() (map[string]bool, error) { return seen(asked) }, named(25, 27, 35, 36, 37, 38)},
 		{"seen, of one", func() (map[string]bool, error) { return seen(named(27)) }, named(27)},
 		{"seen, but it is wanted", func() (map[string]bool, error) { return seen(named(18)) }, nil},
+		{"seen, and refused", func() (map[string]bool, error) { return seen(named(37)) }, named(37)},
 	} {
 		got, err := tc.read()
 		if err != nil || !slices.Equal(slices.Sorted(maps.Keys(got)), tc.want) {

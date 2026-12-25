@@ -55,6 +55,7 @@ func TestFeedTitles(t *testing.T) {
 	listed := core.MovieKey(6)
 	exec(`INSERT INTO catalog_identity_alias(old_key,canonical_key) VALUES(?,?)`, old, show)
 	c.rememberListSummaries([]core.Title{{Key: listed, Type: core.TypeMovie, Title: "Tin Rider"}})
+	exec(`UPDATE catalog_titles SET detail=1`)
 	titles, shown, err := c.AllTitleNames(ctx, []core.RatingKey{old, show, anime, adult, listed, core.ShowKey(99)})
 	if err != nil {
 		t.Fatal(err)
@@ -65,6 +66,17 @@ func TestFeedTitles(t *testing.T) {
 	}
 	if want := map[core.RatingKey]string{old: "Paper Lanterns", show: "Paper Lanterns", anime: "Hoshi", adult: "Paper Lanterns", listed: "Tin Rider"}; !maps.Equal(names, want) || len(titles) != len(want)-1 || len(shown) != 1 || shown[0].Key != listed {
 		t.Errorf("%d titles, %d shown: %v, want %v", len(titles), len(shown), names, want)
+	}
+	// One whose details nobody has read is only shown, until they are: other names come with
+	// them. The search words of one that a person made are read too.
+	exec(`UPDATE catalog_titles SET detail=0,manual_search='tin rider 1080p' WHERE key=?`, film)
+	if titles, shown, err = c.AllTitleNames(ctx, []core.RatingKey{film, show}); err != nil || len(titles) != 1 || titles[0].Key != show || len(shown) != 1 || shown[0].Key != film || shown[0].ManualSearch != "tin rider 1080p" {
+		t.Errorf("without its details: %v %v %v", titles, shown, err)
+	}
+	exec(`UPDATE catalog_titles SET detail=1 WHERE key=?`, film)
+	exec(`INSERT INTO catalog_alt_titles(key,title) VALUES(?,'Lampions')`, film)
+	if titles, shown, err = c.AllTitleNames(ctx, []core.RatingKey{film}); err != nil || len(shown) != 0 || len(titles) != 1 || !slices.Equal(titles[0].AlternativeTitles, []string{"Lampions"}) {
+		t.Errorf("with its details: %v %v %v", titles, shown, err)
 	}
 	if titles, shown, err = c.AllTitleNames(ctx, nil); err != nil || len(titles)+len(shown) != 0 {
 		t.Errorf("of none: %v %v %v", titles, shown, err)
