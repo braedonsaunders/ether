@@ -1059,6 +1059,9 @@ func TestCleanupTooSlowAtTheLastLook(t *testing.T) {
 // When the service took nearly all of the time before the last look, the item is only later.
 func TestCleanupServiceSlow(t *testing.T) {
 	db := store.OpenTest(t)
+	if store.DialectOf(db) == store.Postgres {
+		t.Skip("a connection made under the test's clock cannot be closed after it")
+	}
 	synctest.Test(t, func(t *testing.T) {
 		time.Sleep(time.Until(obsTime)) // the hour of its rows
 		r := newCleanupRig(t, db, config.DebridTorBox, 9815)
