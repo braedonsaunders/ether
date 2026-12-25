@@ -16,7 +16,7 @@ import (
 const postingsAlone = "postings alone"
 
 // A window reads this many ranked postings for each that the page needs, and
-// more where the policy admitted too few.
+// ever more where the policy admits few.
 const (
 	postingWindowSlack = 2
 	postingWindowMin   = 48
@@ -25,7 +25,8 @@ const (
 
 // admittedPostings is renderStoredPostingRanks for the first page on SQLite:
 // each arm's first prefix titles that the policy admits, with a title's best
-// rank and score. ok is false when it can't tell, and the caller asks SQL.
+// rank and score. ok is false on PostgreSQL and before every posting carries
+// its rank, and the caller asks SQL.
 //
 // The policy of a viewer with several libraries is tens of kilobytes. Written
 // into every read of every arm it made a statement of 200 to 450 KB for each
@@ -45,12 +46,7 @@ func (c *Catalog) admittedPostings(ctx context.Context, arms []storedPostingArm,
 	admitted := map[core.RatingKey]bool{}
 	best := map[core.RatingKey]core.TitleSearchKey{}
 	width := max(prefix*postingWindowSlack, postingWindowMin)
-	for round := 0; len(arms) > 0; round++ {
-		if round == 2 {
-			// The policy admits few titles. Only a read with the policy in it
-			// can walk on to the next one.
-			return nil, false, nil
-		}
+	for len(arms) > 0 {
 		lists := make([][]core.TitleSearchKey, len(arms))
 		var unknown []core.RatingKey
 		for i, arm := range arms {

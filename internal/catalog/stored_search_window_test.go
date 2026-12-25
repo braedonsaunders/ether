@@ -115,15 +115,8 @@ func TestAdmittedPostingsAreThoseOfOneStatement(t *testing.T) {
 		t.Fatal("no query reads the names of film series")
 	}
 	for name := range policies {
-		if answered[name] == 0 && name != "few" && name != "none" {
-			t.Errorf("%s: never answered", name)
+		if answered[name] != asked/len(policies) {
+			t.Errorf("%s: %d of %d were answered", name, answered[name], asked/len(policies))
 		}
-	}
-	total := 0
-	for _, n := range answered {
-		total += n
-	}
-	if total == asked {
-		t.Error("a policy that admits few titles was never left to SQL")
 	}
 }
