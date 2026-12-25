@@ -349,61 +349,69 @@ func (s *Store) askAccounts(ctx context.Context) error {
 // with those for which there was no source at all: one can have come while no server was
 // there. With a new source it is also those whose sources could not be asked for a time.
 func (s *Store) askSources(ctx context.Context, at time.Time, isNew bool) error {
-	var same []ProfileMove
-	if err := s.each(ctx, showProfilesSQL, func(rows *sql.Rows) error {
-		var m ProfileMove
-		err := rows.Scan(&m.From)
-		m.To = m.From
-		same = append(same, m)
+	var served []any
+	if err := s.each(ctx, `SELECT DISTINCT profile FROM keep_titles WHERE `+firstShowSQL, func(rows *sql.Rows) error {
+		var profile string
+		err := rows.Scan(&profile)
+		if has, known := s.seasonSources(profile); has && known {
+			served = append(served, profile)
+		}
 		return err
-	}); err != nil {
+	}); err != nil || len(served) == 0 {
 		return err
 	}
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		_, err := s.WithTx(tx).askUnasked(ctx, at, isNew, same)
+		_, err := s.WithTx(tx).askUnasked(ctx, at, isNew, []seasonsOfShows{{`show_key IN (SELECT title_key FROM keep_titles WHERE ` + firstShowSQL + ` AND profile IN (` + marks(len(served)) + `))`, served}})
 		return err
 	})
 }
 
-// showProfilesSQL is the profiles of the kept shows, which are few.
-const showProfilesSQL = `SELECT DISTINCT profile FROM keep_titles WHERE scope='show'`
+// firstShowSQL is the row of keep_titles whose profile the seasons of a show go by. Its further
+// versions have rows too.
+const firstShowSQL = `scope='show' AND slot='` + AutoSlot + `'`
+
+// seasonsOfShows selects rows of keep_seasons and keep_season_searches by their show.
+type seasonsOfShows struct {
+	where string
+	args  []any
+}
 
 // askUnasked is the one rule for which seasons are looked at when it changes who may be
 // asked for them, be it by a source or by another profile: only those that the change can
-// help. They could ask nobody, for good or, with held, for a time; and the profile that
-// their show, which has From, has from then on (To) has a source. It reports how many
-// there are, and then the leader is to be woken.
+// help. The caller names the shows, by their first row, whose profile has a source from now
+// on; of their seasons it is those that could ask nobody, for good or, with held, for a
+// time. It reports how many there are, and then the leader is to be woken.
 //
 // One that was searched often enough stays at rest, and its count goes on: a new source
 // would else be asked for all that a library misses at once. One that waits for a time does
 // so for the first of its episodes: it is looked at if there was nobody to ask for another,
 // which searches nothing before its time. An episode that a person keeps under a profile of
 // its own has a job for that, and does not count here.
-func (s *Store) askUnasked(ctx context.Context, at time.Time, held bool, profiles []ProfileMove) (int, error) {
-	var of []any
-	for _, m := range profiles {
-		if has, _ := s.seasonSources(m.To); has {
-			of = append(of, m.From)
-		}
-	}
-	if len(of) == 0 {
-		return 0, nil
-	}
+func (s *Store) askUnasked(ctx context.Context, at time.Time, held bool, of []seasonsOfShows) (n int, err error) {
 	unasked := `unasked_until<0`
 	if held {
 		unasked = `unasked_until<>0`
 	}
-	shows := `show_key IN (SELECT title_key FROM keep_titles WHERE scope='show' AND profile IN (` + marks(len(of)) + `))`
-	if err := s.lockSearches(ctx, unasked+` AND `+shows, of...); err != nil {
-		return 0, err
+	// One table after the other, for all shows (locks.go).
+	for _, shows := range of {
+		if err := s.lockSearches(ctx, unasked+` AND `+shows.where, shows.args...); err != nil {
+			return 0, err
+		}
 	}
-	where := shows + ` AND (waits=? OR waits IN (?,?,?) AND (EXISTS(SELECT 1 FROM keep_season_searches q WHERE q.show_key=keep_seasons.show_key AND q.season=keep_seasons.season AND q.` + unasked + `) OR ` + neverAskedSQL + `))`
-	n, err := s.askWhere(ctx, at, where, append(slices.Clone(of), SeasonWaitsNoSource, SeasonWaitsDue, SeasonWaitsAccount, SeasonWaitsHeld, ms(at))...)
-	if err != nil {
-		return 0, err
+	for _, shows := range of {
+		where := shows.where + ` AND (waits=? OR waits IN (?,?,?) AND (EXISTS(SELECT 1 FROM keep_season_searches q WHERE q.show_key=keep_seasons.show_key AND q.season=keep_seasons.season AND q.` + unasked + `) OR ` + neverAskedSQL + `))`
+		some, err := s.askWhere(ctx, at, where, append(slices.Clone(shows.args), SeasonWaitsNoSource, SeasonWaitsDue, SeasonWaitsAccount, SeasonWaitsHeld, ms(at))...)
+		if err != nil {
+			return 0, err
+		}
+		n += some
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE `+unasked+` AND `+shows, of...)
-	return n, err
+	for _, shows := range of {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE `+unasked+` AND `+shows.where, shows.args...); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
 }
 
 // neverAskedSQL says that an episode of a season is out and missing, and was part of no

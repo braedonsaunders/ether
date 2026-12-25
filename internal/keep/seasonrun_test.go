@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -978,6 +979,28 @@ func TestTermWithManySeasonsWithoutASource(t *testing.T) {
 		t.Logf("%s: %d seasons wait, %d asked, %d statements, %v", tc.name, shows*seasons, asked, len(stats.Statements()), took)
 		if asked != tc.asked || len(h.searches) != searches {
 			t.Errorf("%s: %d asked, %d searches", tc.name, asked, len(h.searches)-searches)
+		}
+	}
+}
+
+// A source is no help to a season whose show has it only for a further version, nor to one
+// whose profile is gone: neither a term nor a new source has them looked at.
+func TestSourceIsForTheProfileOfTheShow(t *testing.T) {
+	h := newHousehold(t)
+	h.without = map[string]bool{"tv": true}
+	h.keep(1, 1)
+	h.keep(2, 1)
+	keptIn(t, h.s, core.ShowKey(1), []Version{{AutoSlot, "tv"}, {"uhd", "UHD"}})
+	h.work()
+	h.set(2, 0, "Gone")
+	h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "tv", profile != "Gone" })
+	for name, does := range map[string]func(){"a term": h.term, "a new source": func() { h.seasons.SourceAdded() }} {
+		does()
+		h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "tv", profile != "Gone" })
+		before := h.marks()
+		turned(h.seasons.Next(t.Context()))
+		if after := h.marks(); len(after) != 2 || !maps.Equal(after, before) {
+			t.Errorf("%s: %v were %v", name, after, before)
 		}
 	}
 }

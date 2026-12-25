@@ -314,31 +314,42 @@ func TestSeasonWithoutASource(t *testing.T) {
 }
 
 // A lost episode has a job of its own, which may take an NZB, once its season found nothing
-// for it, or while the sources of that can only be asked later. If its profile may take
-// none, the season alone sees to it, whatever others of the household may use.
+// for it, while the sources of that can only be asked later, or where no account takes adds.
+// If its profile may take none, the season alone sees to it, whatever others of the household
+// may use, and the loss is looked at again a day later, not each hour for such a job.
 func TestLostEpisodeThatMayTakeNZBs(t *testing.T) {
-	for _, tc := range []struct{ later, nzbs bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
-		h := newHousehold(t)
-		nameTables(t, h.db)
-		h.packLost(3, 0)
-		h.s.SetUsenetSources(func(string) bool { return tc.nzbs })
-		h.s.IndexList(func() ListAccounts {
-			return ListAccounts{Configured: map[string]string{"rd": "cred", UsenetProvider: "set"}}
-		})
-		h.offers = func(core.ListedEpisode) string { return "" }
-		if tc.later {
-			h.answer = core.SourceHeld
-		}
-		repairs(t, h.s, h.db)
-		h.work()
-		h.clock.db = h.clock.db.Add(time.Hour)
-		h.clock.t = h.clock.db
-		if tc.later {
-			must(h.db.ExecContext(t.Context(), `UPDATE keep_season_searches SET unasked_until=?`, ms(h.clock.db.Add(5*time.Hour))))
-		}
-		repairs(t, h.s, h.db)
-		if got := losses(t, h.s); strings.Count(got, "work") != map[bool]int{true: 3}[tc.nzbs] {
-			t.Errorf("%+v: %s", tc, got)
+	for _, tc := range []struct {
+		name string
+		env  RepairEnv
+	}{{name: "nothing found"}, {name: "later"}, {"no adds", noAdds}} {
+		for _, nzbs := range []bool{true, false} {
+			h := newHousehold(t)
+			nameTables(t, h.db)
+			h.packLost(3, 0)
+			h.s.SetRepairs(tc.env)
+			h.s.SetUsenetSources(func(string) bool { return nzbs })
+			h.s.IndexList(func() ListAccounts {
+				return ListAccounts{Configured: map[string]string{"rd": "cred", UsenetProvider: "set"}}
+			})
+			h.offers = func(core.ListedEpisode) string { return "" }
+			if tc.name == "later" {
+				h.answer = core.SourceHeld
+			}
+			repairs(t, h.s, h.db)
+			h.work()
+			h.clock.db = h.clock.db.Add(time.Hour)
+			h.clock.t = h.clock.db
+			if tc.name == "later" {
+				must(h.db.ExecContext(t.Context(), `UPDATE keep_season_searches SET unasked_until=?`, ms(h.clock.db.Add(5*time.Hour))))
+			}
+			must(h.db.ExecContext(t.Context(), `UPDATE keep_losses SET due=0 WHERE due>0`))
+			repairs(t, h.s, h.db)
+			if got := losses(t, h.s); strings.Count(got, "work") != map[bool]int{true: 3}[nzbs] {
+				t.Errorf("%s, may take NZBs %v: %s", tc.name, nzbs, got)
+			}
+			if next := must(h.s.NextLoss(t.Context())); !nzbs && !next.Equal(h.clock.db.Add(lossRest)) {
+				t.Errorf("%s: looked at again at %v, now it is %v", tc.name, next, h.clock.db)
+			}
 		}
 	}
 }

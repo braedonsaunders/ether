@@ -73,7 +73,7 @@ func (s *Store) SetUsenetSources(of func(profile string) bool) {
 }
 
 // usenetSources reports that for a profile; what the store was not told of does not stand
-// in the way. Whether the household saves NZBs at all is asked beside it.
+// in the way. Whether the household saves NZBs at all is asked beside it (takeNZBs).
 func (s *Store) usenetSources(profile string) bool {
 	s.changes.mu.Lock()
 	of := s.changes.usenet
@@ -231,16 +231,13 @@ func (s *Store) moveImports(ctx context.Context, m ProfileMove) error {
 
 func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 	asked := 0
-	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
+	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
+		var shows []int64
 		if !m.Renamed { // after a rename there are the sources that there were
-			if asked, err = st.askMoved(ctx, m); err != nil {
+			var err error
+			if shows, err = st.readIDs(ctx, `SELECT title_key FROM keep_titles WHERE profile=? AND `+firstShowSQL+` ORDER BY id`+store.ForUpdate(s.dialect()), m.From); err != nil {
 				return err
-			}
-			if asked > 0 {
-				if err := s.notify(ctx, tx); err != nil {
-					return err
-				}
 			}
 		}
 		n, err := changedRows(tx.ExecContext(ctx, moveTitlesSQL(s.dialect()), m.To, m.From))
@@ -273,6 +270,15 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 				}
 			}
 		}
+		// Their seasons last: no row of a title is locked after one of a season (locks.go).
+		if asked, err = st.askMoved(ctx, shows, m.To); err != nil {
+			return err
+		}
+		if asked > 0 {
+			if err := s.notify(ctx, tx); err != nil {
+				return err
+			}
+		}
 		return s.evidence(ctx, tx, "") // of any number of titles: all
 	})
 	if err == nil && asked > 0 {
@@ -281,23 +287,28 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 	return err
 }
 
-// askMoved has the seasons looked at that another profile helps, of the shows that are to
-// get it (askUnasked): what they waited for was said of the one they have still.
-func (s *Store) askMoved(ctx context.Context, m ProfileMove) (int, error) {
+// askMoved has the seasons looked at that another profile helps, of the shows that just got
+// it (askUnasked): what they waited for was said of the one before. A profile that this
+// server does not know yet counts as one with sources: the look finds out.
+func (s *Store) askMoved(ctx context.Context, shows []int64, profile string) (int, error) {
+	if has, _ := s.seasonSources(profile); !has || len(shows) == 0 {
+		return 0, nil
+	}
 	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
 		return 0, err
-	}
-	// The titles are locked before their seasons.
-	if s.dialect() == store.Postgres {
-		if _, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_titles WHERE profile=?`+rowOrder+` FOR UPDATE`, m.From); err != nil {
-			return 0, err
-		}
 	}
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return s.askUnasked(ctx, at, true, []ProfileMove{m})
+	var of []seasonsOfShows
+	if err := inChunks(shows, func(in string, args []any) error {
+		of = append(of, seasonsOfShows{`show_key` + in, args})
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	return s.askUnasked(ctx, at, true, of)
 }
 
 func jsonProfile(name string) string {

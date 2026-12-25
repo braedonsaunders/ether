@@ -406,6 +406,7 @@ func TestMovedProfileAsksItsOwnSeasons(t *testing.T) {
 		{"a show's, for one without a source", "Old", false, true, ""},
 		{"a show's, renamed", "Old", true, false, ""},
 		{"a film's alone", "Films", false, false, ""},
+		{"a further version's", "UHD", false, false, ""}, // the seasons go by the first
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHousehold(t)
@@ -415,6 +416,7 @@ func TestMovedProfileAsksItsOwnSeasons(t *testing.T) {
 			h.set(2, 0, "Old")
 			h.pass(two)
 			must(h.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(9), Profile: "Films"}, owner))
+			keptIn(t, h.s, core.ShowKey(1), []Version{{AutoSlot, "tv"}, {"uhd", "UHD"}})
 			h.work()
 			if h.waits(1, 1) != SeasonWaitsNoSource || h.waits(2, 1) != SeasonWaitsNoSource {
 				t.Fatalf("they wait for %q and %q", h.waits(1, 1), h.waits(2, 1))

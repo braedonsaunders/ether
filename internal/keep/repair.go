@@ -87,7 +87,7 @@ type lossFacts struct {
 	dead     time.Time // until when the torrent is left out on the account (keep_exclusions)
 
 	exact  bool // a pick by hand or a strict pin: it takes no other release
-	takes  bool // some account in use takes adds, or Usenet can have it
+	takes  bool // some account in use takes adds, or it may come as an NZB (takeNZBs)
 	others bool // one besides that which lost it, and it has room
 	// another: it has gone on already. season: the season gets it a release, not a
 	// job of its own (seasonFirst), which follows if ownNext; tried is when the last of
@@ -726,7 +726,11 @@ func (s *Store) anotherMay(ctx context.Context, j Job) (may bool, not string, er
 			return false, "", err
 		}
 		_, others, err := s.takers(ctx, accounts, titles, full)
-		if err != nil || !others && (j.Kind == JobSeason || accounts.Configured[UsenetProvider] == "") {
+		if err != nil {
+			return false, "", err
+		}
+		nzbs, err := s.takeNZBs(ctx, titles, accounts)
+		if err != nil || !others && (j.Kind == JobSeason || !nzbs[j.KeepID]) {
 			return false, "", err
 		}
 		not = t.loss.account
@@ -1157,13 +1161,16 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	usenet := accounts.Configured[UsenetProvider] != ""
+	nzbs, err := s.takeNZBs(ctx, titles, accounts)
+	if err != nil {
+		return false, err
+	}
 	for id, t := range titles {
 		if t.repinned {
 			delete(seasons, id) // a season's search is not for that release
 		}
 	}
-	first, err := s.seasonFirst(ctx, seasons, titles, takes, usenet, now)
+	first, err := s.seasonFirst(ctx, seasons, titles, takes, nzbs, now)
 	if err != nil {
 		return false, err
 	}
@@ -1177,7 +1184,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 		t := titles[id]
 		f := lossFacts{posting: t.loss.cause == lossArticles, bar: t.bar, never: t.never, cannot: t.cannot, working: working[id] || puttingBack, addOpen: adding || open[id], patience: t.patience(), times: t.loss.times, record: record, free: free, room: full[accounts.Configured[t.provider]], unfit: t.loss.why == lossUnfit,
 			proves: s.changes.repairs.Proves == nil || s.changes.repairs.Proves(t.provider), partly: t.partly, dead: dead,
-			exact: t.exact(), takes: takes || usenet, others: others || usenet, another: t.loss.why == lossAnother, season: first[id], ownNext: usenet, tried: t.tried}
+			exact: t.exact(), takes: takes || nzbs[id], others: others || nzbs[id], another: t.loss.why == lossAnother, season: first[id], ownNext: nzbs[id], tried: t.tried}
 		next[id], facts[id] = f.next(now), f
 		if next[id] == (lossNext{}) {
 			ready = append(ready, lossLead{keep: id, unfit: f.unfit, exact: t.exact(), listed: t.listed, at: t.loss.at, id: t.loss.id})
