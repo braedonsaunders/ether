@@ -60,7 +60,7 @@ func TestDebridAccountBackupByRequests(t *testing.T) {
 	read(send("POST", "/auth/local", login, http.StatusOK))
 	token = out.Token
 	send("PUT", "/config/debrid", `{"providers":[{"id":"box","name":"Box","kind":"torbox","apiKey":"test-key","enabled":true}]}`, http.StatusOK)
-	if got := string(send("GET", "/debrid/accounts", "", http.StatusOK)); !strings.Contains(got, `"id":"box"`) || strings.Contains(got, "noBackup") || !strings.Contains(got, `"code":"adds_off"`) {
+	if got := string(send("GET", "/debrid/accounts", "", http.StatusOK)); !strings.Contains(got, `"id":"box"`) || strings.Contains(got, "noBackup") || strings.Contains(got, "noRestore") {
 		t.Fatalf("accounts %s", got)
 	}
 	read(send("POST", "/debrid/backups", `{"account":"box"}`, http.StatusCreated))
