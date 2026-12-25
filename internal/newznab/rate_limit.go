@@ -175,7 +175,9 @@ func (c *Client) recordRateLimit(ctx context.Context, retryAfter string, cause e
 			c.rate.keepUntil = until
 		}
 		c.rate.mu.Unlock()
-		return &core.SourceCooldownError{Account: c.Name(), Until: until, Cause: errors.Join(core.ErrBudgetExhausted, cause)}
+		refused := &core.SourceCooldownError{Account: c.Name(), Until: until, Cause: errors.Join(core.ErrBudgetExhausted, cause)}
+		c.noteRefused(ctx, refused)
+		return refused
 	}
 	if key := c.requestPaceKey(ctx); key != "" {
 		c.hosts.pacer(key).noteThrottle()
@@ -209,7 +211,9 @@ WHERE excluded.retry_at_ns > newznab_account_cooldowns.retry_at_ns`, account.id,
 	if current {
 		c.reportThrottleImpact(ctx, until)
 	}
-	return &core.SourceCooldownError{Account: c.Name(), Until: until, Cause: errors.Join(core.ErrBudgetExhausted, cause)}
+	refused := &core.SourceCooldownError{Account: c.Name(), Until: until, Cause: errors.Join(core.ErrBudgetExhausted, cause)}
+	c.noteRefused(ctx, refused)
+	return refused
 }
 
 func (c *Client) accountCooldown(ctx context.Context) error {

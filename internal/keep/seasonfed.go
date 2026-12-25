@@ -305,8 +305,16 @@ func (f *seasonFacts) join(at []int, found []core.KeepSeasonReview) {
 }
 
 func fedPick(rel core.Release, about Story) Pick {
+	p := FoundPick(rel)
+	p.Episode = about.id()
+	return p
+}
+
+// FoundPick is a torrent that a search or a feed found, as a job that ranks it without its
+// source keeps it: with all that this said of it.
+func FoundPick(rel core.Release) Pick {
 	p := Pick{Version: 1, Source: rel.IndexerID, Release: rel.ID, Content: rel.TorrentInfoHash(), Name: rel.Name, Size: rel.Size, Private: rel.Private,
-		Episode: about.id(), Language: rel.SourceLanguage, Posted: ms(rel.PubDate)}
+		Language: rel.SourceLanguage, Posted: ms(rel.PubDate)}
 	named := releaseparse.Parse(rel.Name).Languages
 	p.Audio = strings.Join(slices.DeleteFunc(slices.Clone(rel.Info.Languages), func(l string) bool { return slices.Contains(named, l) }), ",")
 	target := core.ReleaseTarget{}

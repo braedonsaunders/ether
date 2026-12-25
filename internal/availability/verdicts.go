@@ -407,7 +407,7 @@ func titleDigest(t *core.Title, now time.Time) string {
 		t.Season, t.SeasonTitle, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.EpisodeAirDate, t.PrimaryReleased, t.FirstPublicScreening, t.Runtime, t.Genres,
 		t.Keywords, t.AlternativeTitles, t.ShowAlternativeTitles, t.Countries, t.Language, directors}
 	if t.Type == core.TypeMovie {
-		facts = append(facts, releasepolicy.MoviePublicationFor(t, now))
+		facts = append(facts, t.EnglishTitle, releasepolicy.MoviePublicationFor(t, now))
 	}
 	b, _ := json.Marshal(facts)
 	sum := sha256.Sum256(b)

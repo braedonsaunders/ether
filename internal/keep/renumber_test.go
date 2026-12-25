@@ -188,7 +188,7 @@ func TestJudge(t *testing.T) {
 func TestArrange(t *testing.T) {
 	const now = int64(1_900_000_000_000)
 	row := func(at, to int) step {
-		k := keptRow{keep: int64(at), key: ep(at), hold: 1, seen: 1 - now}
+		k := keptRow{keep: int64(at), title: int64(at), key: ep(at), hold: 1, seen: 1 - now}
 		return step{keptRow: k, to: ep(to), at: 1 - now, marks: true}
 	}
 	runs := func(m step) step { m.running = true; return m }
@@ -1337,11 +1337,12 @@ func TestCheckOfManyEpisodes(t *testing.T) {
 	_, second := w.walk()
 	t.Logf("%d pages, %d statements to fill in, %d without a change", pages, first, second)
 	// Two of a page's statements are about lost copies, and one asks whether a list
-	// wants its titles no more. PostgreSQL locks its rows first, which SQLite does not
-	// need: two more. A few are asked once: which upgrade steps the database has.
-	most, once := 26, 6
+	// wants its titles no more; two ask which titles its rows are of. PostgreSQL locks its
+	// rows first, which SQLite does not need: two more. A few are asked once: which upgrade
+	// steps the database has.
+	most, once := 28, 6
 	if store.DialectOf(w.db) == store.Postgres {
-		most = 28
+		most = 30
 	}
 	if pages != 20 || first > most*pages+once || second > 3*pages || w.reads != 0 || w.stories != 2*pages {
 		t.Errorf("%d pages, %d and %d statements, %d shows read, %d catalogue reads", pages, first, second, w.reads, w.stories)

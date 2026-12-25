@@ -302,7 +302,7 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 	}
 	if err := s.allowAttempt(ctx, admit, origUsername, appName); err != nil {
 		s.app.emitLoginFailed(username, "password", "rate_limited", clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", identityLookupErr(err) // a locked database could not count it, and nobody looked at the password
 	}
 	failed := func(err error, method, reason string) error {
 		if errors.Is(err, identity.ErrNotJudged) {

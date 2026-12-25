@@ -59,8 +59,7 @@ type Pick struct {
 	// offered it (Job.Fed). Language is that of the source's releases
 	// (core.Release.SourceLanguage). Audio has the languages of this one that its name
 	// does not have, with commas between them, and Posted is when it was posted, in
-	// milliseconds. Only feeds say those, but for when an NZB was posted, which the
-	// search says that found it.
+	// milliseconds.
 	Language string `json:"language,omitempty"`
 	Audio    string `json:"audio,omitempty"`
 	Posted   int64  `json:"posted,omitempty"`
@@ -351,7 +350,12 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		}
 	}
 	var next Job
-	err = s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, cur *Job) error {
+	err = s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, versions []Keep, cur *Job) error {
+		if len(versions) > 0 {
+			if _, err := st.givenUp(ctx, tx, k, versions, now); err != nil {
+				return err
+			}
+		}
 		choice, row, episode, err := st.choiceFor(ctx, k, key, token)
 		if err != nil {
 			return err
@@ -381,7 +385,7 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		if err := st.searchAnew(ctx, k.ID, key, now, p.ID); err != nil {
 			return err
 		}
-		return st.recordNow(ctx, HistoryEvent{Title: key, Event: EventPicked, Name: row.Name, Size: row.Size, Actor: p.ID})
+		return st.recordNow(ctx, HistoryEvent{Title: key, Keep: k.ID, Event: EventPicked, Name: row.Name, Size: row.Size, Actor: p.ID})
 	})
 	if err != nil {
 		return "", s.refused(key, err)
@@ -404,7 +408,7 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 		return ErrClosing
 	}
 	defer done()
-	err := s.pickTx(ctx, key, true, func(st *Store, tx *sql.Tx, k Keep, cur *Job) error {
+	err := s.pickTx(ctx, key, true, func(st *Store, tx *sql.Tx, k Keep, _ []Keep, cur *Job) error {
 		j, picked, err := st.latestPick(ctx, k.ID, key)
 		if err != nil {
 			return err
@@ -454,7 +458,7 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 			return err
 		}
 		pick, _ := ParsePick(j.ResumeRelease)
-		return st.recordNow(ctx, HistoryEvent{Title: key, Event: EventPickCleared, Name: pick.Name, Size: pick.Size, Actor: p.ID})
+		return st.recordNow(ctx, HistoryEvent{Title: key, Keep: k.ID, Event: EventPickCleared, Name: pick.Name, Size: pick.Size, Actor: p.ID})
 	})
 	if err != nil {
 		return err
@@ -466,20 +470,23 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 // pickTx runs fn under the keep's lock after Act's checks: the title is
 // kept, has no open add and no queued or running job but a season's, which a
 // pick replaces; unless clearing, no strict pin chooses its release. fn gets the
-// keep as locked and cur, the job to replace, if any. Before keep/22 there is no
+// keep as locked, the rows of its versions if it has several, and cur, the job to replace, if any. Before keep/22 there is no
 // candidate list: ErrPending.
-func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, fn func(*Store, *sql.Tx, Keep, *Job) error) error {
-	return s.Store.tx(ctx, func(tx *sql.Tx) error {
+func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, fn func(*Store, *sql.Tx, Keep, []Keep, *Job) error) error {
+	return s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		if ok, err := st.applied(ctx, "keep", 22); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
-		k, err := st.Find(ctx, key, ScopeTitle, AutoSlot)
+		k, err := st.lockTitle(ctx, key, ScopeTitle)
 		if err != nil {
 			return err
 		}
-		if k, err = lockKeep(ctx, tx, k.ID); err != nil {
-			return err
+		var versions []Keep
+		if k.Several {
+			if versions, err = st.lockVersionRows(ctx, k.ID); err != nil {
+				return err
+			}
 		}
 		if !clearing {
 			if err := st.eligible(ctx, k.ID); err != nil {
@@ -503,7 +510,7 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 		case !errors.Is(err, ErrNotFound):
 			return err
 		}
-		return fn(st, tx, k, cur)
+		return fn(st, tx, k, versions, cur)
 	})
 }
 

@@ -2,6 +2,7 @@ import { Button, Select, Switch } from "@braedonsaunders/appkit-ui";
 import { useId, useState, type ReactNode } from "react";
 import { Disclosure } from "../../components/Disclosure";
 import { MutationError } from "../../components/feedback";
+import { KeepSwitchLink } from "../../components/keep/KeepCard";
 import { t, tn } from "../../i18n";
 import { apiFetch } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
@@ -99,7 +100,12 @@ export function ArrKeep({
   return (
     <div className="space-y-3 border-t border-border pt-4 text-sm">
       <h4 className="font-semibold">{t("Keep titles from {app}", { app })}</h4>
-      {now.off ? <p className="text-warning">{keepOffLine()}</p> : null}
+      {now.off ? (
+        <div>
+          <p className="text-warning">{keepOffLine()}</p>
+          <KeepSwitchLink />
+        </div>
+      ) : null}
       {now.state === "none" ? (
         <>
           <p className="text-fg-muted">

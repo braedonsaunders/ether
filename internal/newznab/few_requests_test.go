@@ -161,7 +161,8 @@ func TestKeepFewRequestsShare(t *testing.T) {
 
 // What a fleet says of a search: who answered, and why nobody could be asked.
 func TestKeepSourceAnswers(t *testing.T) {
-	until := time.Now().Add(time.Hour)
+	began := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC) // of every synctest bubble
+	until := began.Add(time.Hour)
 	refused := func(ctx context.Context) error {
 		core.NoteKeepPolicy(ctx, core.KeepCoverageSignedOut)
 		return nil
@@ -174,6 +175,8 @@ func TestKeepSourceAnswers(t *testing.T) {
 		unasked  bool
 		until    time.Duration // of a source held back
 		held     bool
+		again    time.Duration // when it can be asked, if it did not say so itself
+		near     bool
 		why      string
 	}{
 		{name: "nothing found", charge: true, answered: true},
@@ -187,35 +190,48 @@ func TestKeepSourceAnswers(t *testing.T) {
 			return &searchGapError{until: until, err: ErrIndexerPaused}
 		}, unasked: true, held: true, until: time.Hour},
 		{name: "paused", search: func(context.Context) error { return ErrIndexerPaused }, unasked: true, held: true},
+		{name: "busy", search: func(context.Context) error { return core.ErrIndexerHostBusy }, unasked: true, held: true, again: turnSoon, near: true},
+		{name: "its turn is near", search: func(context.Context) error { return &PacedBusyError{RetryAfter: 50 * time.Second} }, unasked: true, held: true, again: 50 * time.Second, near: true},
+		{name: "its turn is far", search: func(context.Context) error { return &PacedBusyError{RetryAfter: 2 * time.Minute} }, unasked: true, held: true, again: 2 * time.Minute},
+		{name: "busy after a request", search: func(context.Context) error { return core.ErrIndexerHostBusy }, charge: true, again: turnSoon, near: true},
+		{name: "refused by the site", search: func(context.Context) error {
+			return &core.SourceCooldownError{Until: until, Cause: core.ErrBudgetExhausted}
+		}, charge: true, again: time.Hour},
 		{name: "unreachable before it was asked", search: func(context.Context) error { return core.ErrSourceUnavailable }},
 		{name: "failed", search: func(context.Context) error { return core.ErrSourceUnavailable }, charge: true},
 		{name: "in part, with nothing", search: func(ctx context.Context) error { core.NoteSearchIncomplete(ctx); return nil }, charge: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := testConfig("https://site.invalid")
-			cfg.Kind, cfg.Definition, cfg.Protocol = "cardigann", "x", "torrent"
-			b := fewBackend(func(ctx context.Context, reserve func(context.Context, string) error) error {
-				if tc.charge {
-					if err := reserve(ctx, "hit"); err != nil {
-						return err
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testConfig("https://site.invalid")
+				cfg.Kind, cfg.Definition, cfg.Protocol = "cardigann", "x", "torrent"
+				b := fewBackend(func(ctx context.Context, reserve func(context.Context, string) error) error {
+					if tc.charge {
+						if err := reserve(ctx, "hit"); err != nil {
+							return err
+						}
 					}
+					if tc.search != nil {
+						return tc.search(ctx)
+					}
+					return nil
+				})
+				c := New(cfg, nil, Options{Backend: func(config.Indexer) (Backend, error) { return b, nil }})
+				ctx, answers := core.WithSourceAnswers(keepCtx(t.Context()))
+				_, _ = c.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Paper Lanterns", Season: 2})
+				kinds := answers.Refusals()
+				unasked, held, at := answers.Unasked()
+				again, near := answers.Again()
+				if held != tc.held || !at.Equal(again) || near != tc.near {
+					t.Errorf("held %v until %s, again at %s, near %v", held, at, again, near)
 				}
-				if tc.search != nil {
-					return tc.search(ctx)
+				if tc.until != 0 && !at.Equal(until) || tc.until == 0 && (at.IsZero() != (tc.again == 0) || !at.IsZero() && !at.Equal(began.Add(tc.again))) {
+					t.Errorf("again at %s", at)
 				}
-				return nil
+				if answers.Answered() != tc.answered || unasked != tc.unasked || strings.Join(kinds, ",") != tc.why {
+					t.Errorf("answered %v, unasked %v %q", answers.Answered(), unasked, kinds)
+				}
 			})
-			c := New(cfg, nil, Options{Backend: func(config.Indexer) (Backend, error) { return b, nil }})
-			ctx, answers := core.WithSourceAnswers(keepCtx(t.Context()))
-			_, _ = c.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Paper Lanterns", Season: 2})
-			kinds := answers.Refusals()
-			unasked, held, at := answers.Unasked()
-			if held != tc.held || at.IsZero() != (tc.until == 0) || !at.IsZero() && !at.Equal(until) {
-				t.Errorf("held %v until %s", held, at)
-			}
-			if answers.Answered() != tc.answered || unasked != tc.unasked || strings.Join(kinds, ",") != tc.why {
-				t.Errorf("answered %v, unasked %v %q", answers.Answered(), unasked, kinds)
-			}
 		})
 	}
 }
@@ -258,7 +274,7 @@ func TestKeepSourceAnswersShared(t *testing.T) {
 // not one that could not be asked.
 func TestKeepSourceAnswersOutOfTime(t *testing.T) {
 	ctx, answers := core.WithSourceAnswers(keepCtx(t.Context()))
-	_, done := withSourcePart(ctx)
+	_, done := withSourcePart(ctx, core.IndexerSource{})
 	done(context.DeadlineExceeded)
 	if unasked, _, _ := answers.Unasked(); unasked || answers.Answered() {
 		t.Errorf("unasked %v, answered %v", unasked, answers.Answered())
@@ -410,4 +426,41 @@ func (b fewBackend) ResolveTorrent(_ context.Context, r core.Release, _ func(con
 
 func (b fewBackend) FetchNZB(context.Context, core.Release, func(context.Context, string) error) ([]byte, error) {
 	return nil, errors.New("not here")
+}
+
+// A source that hangs until the time of a Keep search is over has failed, whatever kind it
+// is, and is left out after some of those. When the caller has left that says nothing.
+func TestKeepSourceThatHangs(t *testing.T) {
+	for _, kind := range []string{"cardigann", "stremio"} {
+		for _, cause := range []error{core.ErrSearchCeiling, nil} {
+			t.Run(fmt.Sprint(kind, ", ", cause), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					cfg := testConfig("https://site.invalid")
+					cfg.Kind, cfg.Definition, cfg.Protocol = kind, "x", "torrent"
+					asked := 0
+					b := fewBackend(func(ctx context.Context, reserve func(context.Context, string) error) error {
+						if err := reserve(ctx, "hit"); err != nil {
+							return err
+						}
+						asked++
+						<-ctx.Done()
+						return ctx.Err()
+					})
+					c := New(cfg, nil, Options{Backend: func(config.Indexer) (Backend, error) { return b, nil }})
+					for range backgroundBreakerThreshold + 3 {
+						ctx, stop := context.WithTimeoutCause(keepCtx(t.Context()), 30*time.Second, cause)
+						_, _ = c.Search(ctx, core.SearchRequest{Type: core.TypeEpisode, Title: "Paper Lanterns", Season: 2})
+						stop()
+					}
+					want := backgroundBreakerThreshold + 3
+					if cause != nil {
+						want = backgroundBreakerThreshold
+					}
+					if asked != want {
+						t.Errorf("asked %d times, want %d", asked, want)
+					}
+				})
+			})
+		}
+	}
 }

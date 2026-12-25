@@ -74,7 +74,10 @@ func TestActionAct(t *testing.T) {
 				status, outcome, park, ms(until), status, j.ID))
 		}
 	}
-	timed := set(JobParked, JobNoRelease, "", testEpoch.Add(6*time.Hour))
+	timed := func(j Job) { // for long, after many searches
+		set(JobParked, JobNoRelease, "", testEpoch.Add(24*time.Hour))(j)
+		must(db.ExecContext(ctx, `UPDATE keep_jobs SET waiting_since=1,resume_release='{"again":1}' WHERE id=?`, j.ID))
+	}
 	evidence := set(JobParked, JobWaiting, ParkEvidence, Passive)
 	open := func(j Job) {
 		must(db.ExecContext(ctx, `UPDATE keep_jobs SET status='running',owner_node='a',lease_until=? WHERE id=?`, ms(testEpoch.Add(time.Minute)), j.ID))
@@ -124,6 +127,9 @@ func TestActionAct(t *testing.T) {
 			next := jobs[len(jobs)-1]
 			if len(jobs) != 2 || next.Batch != batch || batch == before.Batch || batch == "" || next.Kind != JobRetry || next.Status != JobQueued || wakes != woke+1 {
 				t.Fatalf("replacement %+v from %+v (batch %q, wakes %d)", next, before, batch, wakes-woke)
+			}
+			if _, due := s.rankNow(t, next); !due || !next.WaitingSince.IsZero() || next.ResumeRelease != "" {
+				t.Fatalf("it does not begin anew: %+v", next)
 			}
 			if tc.fresh != (old.Status == JobCancelled) || !tc.fresh && old.Revision != before.Revision {
 				t.Fatalf("old job %+v", old)

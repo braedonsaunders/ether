@@ -2,7 +2,6 @@ package match
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 	"time"
 
@@ -196,6 +195,9 @@ type look struct {
 // a film that waits. With an error only waits is to be relied on.
 func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sending bool, now time.Time) (look, error) {
 	l := look{film: Film{Out: true, Home: true, Search: true}, search: p.Search}
+	if p.several && !exact && p.up == nil && p.Version != nil {
+		l.search = p.searchVersion
+	}
 	fed, ok := j.Fed()
 	if l.fed = ok && !exact; l.fed {
 		l.search = p.again(fed)
@@ -243,16 +245,10 @@ const askedNZBs = 10
 
 // asked is the search a person asked for. What it finds is written down before
 // anything is done with it. An upgrade writes down what is better than its copy, and
-// goes on with that at once: nobody waits for the sources that did not answer.
+// goes on with that. With a look more to come (gaps.go) nothing is written down.
 func (p *pass) asked(j keep.Job) searcher {
 	return func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-		var out core.KeepReview
-		var err error
-		if p.Review != nil {
-			out, err = p.Review(ctx, t, profile)
-		} else {
-			out.Eligible, err = p.Search(ctx, t, profile)
-		}
+		out, err := p.review(ctx, t, profile)
 		v := out.Verdict(err)
 		if p.up != nil {
 			var berr error
@@ -263,13 +259,13 @@ func (p *pass) asked(j keep.Job) searcher {
 		if v != core.KeepReviewComplete && v != core.KeepReviewPartial {
 			return out.Eligible, err
 		}
-		if p.up != nil {
-			err = nil // of the sources that did not answer
-		}
 		var found []keep.Pick
 		torrents, nzbs := 0, 0
 		for _, r := range out.Eligible {
-			f := keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size, Private: r.Private, Language: r.SourceLanguage}
+			if r.Target != nil { // what its source said; the rest is the title's
+				r.Target = &core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs}
+			}
+			f := keep.FoundPick(r)
 			switch {
 			case r.Protocol == core.ProtocolTorrent && torrentHash(f.Content) && torrents < keep.MaxAdds:
 				torrents++
@@ -280,20 +276,16 @@ func (p *pass) asked(j keep.Job) searcher {
 				}
 				nzbs++
 				f.Protocol, f.Content, f.GUID, f.Link = keep.UsenetProtocol, "", later.GUID, later.NZBURL
-				if !r.PubDate.IsZero() {
-					f.Posted = r.PubDate.UnixMilli()
-				}
 			default:
 				continue
 			}
-			if r.Target != nil { // what its source said; the rest is the title's
-				b, jerr := json.Marshal(core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs})
-				if jerr != nil {
-					return nil, jerr
-				}
-				f.Target = string(b)
-			}
 			found = append(found, f)
+		}
+		if len(found) == 0 && looksMore(j, err, p.now) || holdsOff(j, err, p.now) {
+			return out.Eligible, err
+		}
+		if missed(err) {
+			err = core.ErrSourceUnavailable // the job goes by the answer now, and asks nobody again
 		}
 		if nerr := p.Store.NoteAnswer(ctx, j, found); nerr != nil {
 			return nil, nerr
@@ -355,6 +347,9 @@ func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, 
 		}
 		if p.Add != nil && len(d.candidates) > 0 {
 			r = p.execute(step, long, j, t, profile, d, now)
+			if p.took != nil {
+				return *p.took, r, true
+			}
 			if r.Settle != nil || r.Err != nil || r.Verdict != runner.NoRelease && r.Verdict != runner.Exhausted {
 				return d, r, false
 			}

@@ -57,6 +57,9 @@ type Service struct {
 	// HomeWaits are those of the films, as Titles names them, that are in
 	// cinemas and not searched for before they are out at home; optional.
 	HomeWaits func(context.Context, []core.Title) (map[core.RatingKey]HomeWait, error)
+	// NoSources reports whether the settings leave nobody to ask for a title that
+	// is kept with the profile; optional.
+	NoSources func(profile string) bool
 	// Tracks reads the stored probes of files (Media); optional.
 	Tracks func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error)
 	// CatalogTitle, Review and HeldOn serve a candidate review (candidates.go):
@@ -87,6 +90,9 @@ type Service struct {
 	// MaySee is whether a viewer may see a title, whether it can be played yet or not.
 	// Without it nobody can ask for one.
 	MaySee func(ctx context.Context, viewer int64, key core.RatingKey) (bool, error)
+	// VersionsKnown reports that for further versions (VersionStep); nil for yes. Until
+	// then no title gets one.
+	VersionsKnown func(context.Context) (bool, error)
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)
@@ -243,7 +249,7 @@ func (s Service) ConfirmLoss(ctx context.Context, p Principal, provider, set str
 // confirmLoss confirms the set of the account that account names inside the
 // transaction.
 func (s Service) confirmLoss(ctx context.Context, p Principal, set string, account func(*Store) (string, error)) error {
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+	err := s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		if err := st.lockReadings(ctx); err != nil {
 			return err

@@ -151,12 +151,14 @@ func (c *Client) keepAdmission(ctx context.Context, rawURL, kind string) (contex
 		}
 		noteLocalWait(ctx, time.Since(started))
 		if err != nil {
+			c.noteRefused(ctx, err)
 			return ctx, nil, err
 		}
 		if waited {
 			continue
 		}
 		if finish, err = c.reserveRequest(ctx, kind, defaultBudgetLeaseTimeout); err != nil {
+			c.noteRefused(ctx, err)
 			return ctx, nil, err
 		}
 		if hctx, release, err = c.acquireHostPaced(ctx, rawURL, key, true); err == nil {
@@ -166,6 +168,7 @@ func (c *Client) keepAdmission(ctx context.Context, rawURL, kind string) (contex
 			return ctx, nil, refund
 		}
 		if !errors.Is(err, ErrFewRequestsHold) {
+			c.noteRefused(ctx, err)
 			return ctx, nil, err
 		}
 	}
@@ -225,7 +228,7 @@ func (c *Client) keepBackendDeparture(ctx context.Context, rawURL string) (func(
 	start := time.Now()
 	return func(err error, answered bool) error {
 		release()
-		if !answered || ctx.Err() != nil {
+		if !answered || callerLeft(ctx) {
 			br.neutral(tk)
 		} else {
 			c.settleBreaker(ctx, br, tk, err, time.Since(start), false)

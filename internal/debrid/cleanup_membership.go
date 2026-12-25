@@ -186,7 +186,8 @@ type CleanupSources struct {
 	Choices func(ctx context.Context, hashes []string) (pins, choices []core.Release, err error)
 	// Kept says what Keep knows of torrents without an item. While it cannot tell (an
 	// import is under way) it is an error. What takes long to read may be kept from one
-	// question to the next of the same reading, and no longer.
+	// question to the next of the same reading, and no longer. Reading 0 is a preview's
+	// one question: nothing is kept of it, and it holds up no other.
 	Kept func(ctx context.Context, reading uint64, items []KeptItem) (KeptNames, error)
 	// Held is Keep's protection (KeepProtected) for many items at once, in
 	// their order.
@@ -202,8 +203,8 @@ type KeptItem struct {
 	Goes bool
 }
 
-// cleanupReading is one reading of CleanupSources.Kept: a preview, or all removals that
-// follow it. goes: this is a removal, and files are those of the only row that is asked about.
+// cleanupReading is one reading of CleanupSources.Kept: a preview, which is 0, or all removals
+// that follow it. goes: this is a removal, and files are those of the only row that is asked about.
 type cleanupReading struct {
 	number uint64
 	goes   bool

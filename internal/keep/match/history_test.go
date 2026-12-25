@@ -53,9 +53,36 @@ func TestSearchIsTold(t *testing.T) {
 		{"nothing found", func(s *Sources, _ *keep.Job) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
 		}, &keep.HistorySearch{}},
-		{"failed", func(s *Sources, _ *keep.Job) {
+		{"some did not answer", func(s *Sources, _ *keep.Job) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 				return named(1), core.ErrSourceUnavailable
+			}
+		}, &keep.HistorySearch{Found: 1, Name: "Release.0", Size: 100, Why: keep.ChoseBest, Missing: true}},
+		{"some were not asked yet", func(s *Sources, _ *keep.Job) {
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return named(1), &core.KeepGapError{Until: executionTime.Add(time.Second), Near: true, Err: core.ErrSourceUnavailable}
+			}
+		}, nil},
+		{"some were not asked yet, but an account has one", func(s *Sources, _ *keep.Job) {
+			heldItems(s, rankedHash(0))
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return named(1), &core.KeepGapError{Until: executionTime.Add(time.Second), Near: true, Err: core.ErrSourceUnavailable}
+			}
+		}, &keep.HistorySearch{Found: 1, Name: "Release.0", Size: 100, Why: keep.ChoseHeld, Missing: true}},
+		{"all of it refused", func(s *Sources, j *keep.Job) {
+			j.Attempts = []keep.Attempt{{ReleaseID: "r000", Outcome: "refused"}}
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return named(1), core.ErrSourceUnavailable
+			}
+		}, &keep.HistorySearch{Found: 1, Missing: true}},
+		{"some did not answer, and the others have nothing", func(s *Sources, _ *keep.Job) {
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return nil, core.ErrSourceUnavailable
+			}
+		}, &keep.HistorySearch{Missing: true}},
+		{"failed", func(s *Sources, _ *keep.Job) {
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return named(1), errors.New("store")
 			}
 		}, nil},
 	} {

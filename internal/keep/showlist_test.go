@@ -111,7 +111,10 @@ func TestListedShow(t *testing.T) {
 	}{
 		{"it is asked for again", "looking 0/3", func() error { _, err := l.s.askSeason(ctx, first, l.clock.db); return err }},
 		{"it could not be looked at", "waiting 0/3", func() error { return seasons.putOff(ctx, first) }},
-		{"a source is there again", "looking 0/3", func() error { return l.s.askWhere(ctx, l.clock.db, `show_key=? AND season=1`, first.show) }},
+		{"a source is there again", "looking 0/3", func() error {
+			_, err := l.s.askWhere(ctx, l.clock.db, `show_key=? AND season=1`, first.show)
+			return err
+		}},
 		{"nor this time", "waiting 0/3", func() error { return seasons.putOff(ctx, first) }},
 	} {
 		check(t, l.s.tx(ctx, func(tx *sql.Tx) error {

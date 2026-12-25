@@ -429,7 +429,7 @@ func TestSearchErrorCannotClearResume(t *testing.T) {
 	s, j := fixture(t)
 	j.ResumeRelease = Resume{Version: 1, Source: "idx", Release: "previous"}.encode()
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-		return []core.Release{pack}, core.ErrSourceUnavailable
+		return []core.Release{pack}, core.ErrKeepUnranked
 	}
 	r := s.NewPass().Run(t.Context(), j)
 	if r.Verdict != runner.Retry || r.ResumeRelease != "" || r.Publish != nil {
@@ -478,7 +478,7 @@ func TestHeldBackNZBChangesNoVerdict(t *testing.T) {
 		name string
 		want runner.Verdict
 	}{
-		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.Retry}, {"alone", runner.AwaitingAdd},
+		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.AwaitingAdd}, {"alone", runner.AwaitingAdd},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inv := debrid.KeepInventory{ProviderID: "p", Fingerprint: "f"}
@@ -565,5 +565,27 @@ func TestPermanentStepErrors(t *testing.T) {
 				t.Fatalf("error %v, permanent %v, want %v", r.Err, runner.IsPermanent(r.Err), tc.permanent)
 			}
 		})
+	}
+}
+
+// A step that says "matched" brings the copy with it: as a publication, or as the end of its
+// own add. Without one the job goes on. That the title is bound then doneHasACopy asks of
+// every job that ends as done in these tests.
+func TestMatchedBringsACopy(t *testing.T) {
+	publish := func(context.Context, *keep.Store, keep.Job) error { return nil }
+	for _, tc := range []struct {
+		name string
+		r    runner.Result
+		same bool
+	}{
+		{"published", runner.Result{Verdict: runner.Matched, Publish: publish}, true},
+		{"its own add", runner.Result{Verdict: runner.Matched, Settle: &keep.Settlement{}}, true},
+		{"neither", runner.Result{Verdict: runner.Matched}, false},
+		{"nothing found", runner.Result{Verdict: runner.NoRelease}, true},
+	} {
+		got := orUnbound(tc.r)
+		if same := got.Verdict == tc.r.Verdict && got.Err == nil; same != tc.same || !same && (got.Verdict != runner.Retry || !errors.Is(got.Err, errUnbound)) {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
 	}
 }

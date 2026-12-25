@@ -246,9 +246,13 @@ type upgradeAsk struct {
 	no       error
 }
 
-// askUpgrade reads that for the title at key. It asks no provider.
+// askUpgrade reads that for the title at key, of several versions for the first that
+// stands. It asks no provider.
 func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (a upgradeAsk) {
 	k, err := s.Store.Find(ctx, key, ScopeTitle, AutoSlot)
+	if err == nil && k.Several {
+		k, err = s.Store.leadRow(ctx, k.ID)
+	}
 	if err != nil {
 		return upgradeAsk{no: err}
 	}
@@ -401,5 +405,5 @@ ON CONFLICT(keep_id,protocol,content_key) DO UPDATE SET name=excluded.name,why=e
 		b.KeepID, was.Hold.Protocol, was.Hold.ContentKey, was.Name, string(b.Better), ms(at)); err != nil {
 		return err
 	}
-	return s.record(ctx, at, HistoryEvent{Title: b.TitleKey, Event: EventReplaced, Result: string(b.Better), Name: was.Name, Size: was.FileSize})
+	return s.record(ctx, at, HistoryEvent{Title: b.TitleKey, Keep: b.KeepID, Event: EventReplaced, Result: string(b.Better), Name: was.Name, Size: was.FileSize})
 }

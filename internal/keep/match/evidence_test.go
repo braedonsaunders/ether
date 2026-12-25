@@ -235,6 +235,8 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 	}
 	done, moving := debrid.ObservedFinished, debrid.ObservedTransfer
 	gap := &core.KeepGapError{Until: time.Now().Add(time.Hour), Err: core.ErrSourceUnavailable}
+	near := &core.KeepGapError{Until: time.Now().Add(time.Minute), Near: true, Err: core.ErrSourceUnavailable}
+	waited := Resume{Version: 1, Source: "s", Release: "r", Waits: hash(7)}.encode()
 	for _, tc := range []struct {
 		name    string
 		rows    int
@@ -257,9 +259,13 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 		{name: "half-way, by an older record", rows: 4, items: map[int][]debrid.KeepItem{0: items(1, moving), 1: items(maxDetails+1, done)}, old: true, verdict: runner.Retry, want: []int{0, 1}},
 		{name: "more releases than one pass takes", rows: maxCandidates + 3, items: map[int][]debrid.KeepItem{1: items(1, moving), maxCandidates + 1: items(1, done)}, verdict: runner.Retry, want: []int{0, 1, maxCandidates + 1}},
 		{name: "on one of two accounts, the other does not answer", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, moving)}, down: true, verdict: runner.AccountUnreadable, want: []int{0, 1, 2}},
-		{name: "a source is missing", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: gap, verdict: runner.Retry, want: []int{1}},
-		{name: "a source is missing again", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: gap, before: Resume{Version: 1, Source: "s", Release: "r", Waits: hash(7)}.encode(), verdict: runner.Retry, want: []int{1, 7}},
-		{name: "a source is missing, and the cursor is of another list", rows: 3, items: map[int][]debrid.KeepItem{2: items(1, moving)}, search: gap, before: Resume{Version: 1, Source: "s", Release: "r", Offset: 1, Prefix: "x", Waits: hash(7)}.encode(), verdict: runner.Retry, want: []int{2, 7}},
+		{name: "a source is missing", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: gap, verdict: runner.Downloading, want: []int{0, 1}},
+		{name: "a source is missing again", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: gap, before: waited, verdict: runner.Downloading, want: []int{0, 1, 7}},
+		{name: "a source is missing, and the others have nothing", search: gap, before: waited, verdict: runner.AwaitingAdd, want: []int{7}},
+		{name: "a source is missing, and the others have one to add", rows: 1, search: gap, before: waited, verdict: runner.AwaitingAdd, want: []int{0, 7}},
+		{name: "a source is missing for a moment", rows: 2, items: map[int][]debrid.KeepItem{1: items(1, moving)}, search: near, before: waited, verdict: runner.Retry, want: []int{1, 7}},
+		{name: "all sources answer again", rows: 1, before: waited, verdict: runner.AwaitingAdd, want: []int{0}},
+		{name: "a source is missing, and the cursor is of another list", rows: 3, items: map[int][]debrid.KeepItem{2: items(1, moving)}, search: gap, before: Resume{Version: 1, Source: "s", Release: "r", Offset: 1, Prefix: "x", Waits: hash(7)}.encode(), verdict: runner.Retry, want: []int{0, 2, 7}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, j := fixture(t)

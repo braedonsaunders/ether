@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -271,6 +273,7 @@ func TestPluginShelfRestartAcrossClientRoutes(t *testing.T) {
 	a.Close()
 	a = open()
 	put(a, "new", "New Shelf Film", "PG", 1709251200)
+	store.UseTestConnections(t, a.db)
 	release := store.HoldBackgroundWriters(ctx, a.db)
 	t.Cleanup(release)
 	for _, statement := range []string{
@@ -313,9 +316,17 @@ func TestPluginShelfRestartAcrossClientRoutes(t *testing.T) {
 	}
 	unlistedIndexPending = true
 	checkShelfAdmission = true
+	// Plex's Home waits 13 of its 15 seconds for a shelf that is still to be made. A
+	// server makes it beside its pages, and doesn't make the index by that.
+	serve, stop := context.WithCancel(ctx)
+	served := make(chan struct{})
+	go func() { defer close(served); store.ServeOnlineWork(serve, a.db, nil) }()
+	stopServing := sync.OnceFunc(func() { stop(); <-served })
+	t.Cleanup(stopServing)
 	for _, c := range checks {
 		assert("cold with the visibility index held back", c, a, true)
 	}
+	stopServing()
 	if err := store.Migrate(ctx, a.db); err != nil {
 		t.Fatal(err)
 	}

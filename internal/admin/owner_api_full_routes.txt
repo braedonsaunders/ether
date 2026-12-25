@@ -338,6 +338,7 @@ POST /api/kept/{key}/season-candidates
 POST /api/kept/{key}/pick
 DELETE /api/kept/{key}/pick
 POST /api/kept/confirm-loss
+GET /api/kept/profiles
 GET /api/kept-lists
 PUT /api/kept-lists
 PUT /api/kept-lists/asks

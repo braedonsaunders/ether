@@ -134,7 +134,7 @@ func (s *Service) WithVersionEpisodeIdentityPage(ctx context.Context, viewer *co
 			members := s.releaseSetMembersForPage(ctx, t.Key)
 			if len(members) == 0 {
 				entry, found := s.searchEntry(searchCacheKey(req))
-				if !found || !entry.completeForVersionSlots() {
+				if !found || !entry.complete() {
 					continue
 				}
 			}

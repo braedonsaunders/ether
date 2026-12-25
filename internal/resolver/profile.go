@@ -571,6 +571,7 @@ func decideProfile(q config.Quality, caps core.ClientCaps, user *core.User, targ
 	prof.PreferredLanguages = append([]string(nil), prof.PreferredLanguages...)
 	prof.AllowedQualities = append([]string(nil), prof.AllowedQualities...)
 	prof.QualityOrder = config.CloneQualityOrder(prof.QualityOrder)
+	prof.Sources = prof.Sources.Clone()
 	if prof.PluginScores != nil {
 		cloned := make(map[string]json.RawMessage, len(prof.PluginScores))
 		for k, v := range prof.PluginScores {

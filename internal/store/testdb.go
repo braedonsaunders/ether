@@ -524,7 +524,13 @@ func UseTestConnections(t TB, db *sql.DB) {
 		if conns.gate != gate || pool == nil || conns.isClosed() {
 			return true
 		}
+		// One that is just being opened is not idle yet, and may have read the old schema.
 		conns.mu.Lock()
+		for len(conns.opening) > 0 {
+			conns.mu.Unlock()
+			time.Sleep(time.Millisecond)
+			conns.mu.Lock()
+		}
 		idle := len(conns.idle)
 		conns.mu.Unlock()
 		for range idle {

@@ -43,7 +43,7 @@ func TestBindingFileProof(t *testing.T) {
 
 func TestBindingUpgrade(t *testing.T) {
 	ctx := t.Context()
-	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": 14})))
+	db := must(openOlder(ctx, 14))
 	defer db.Close()
 	s := fixedStore(db)
 	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))

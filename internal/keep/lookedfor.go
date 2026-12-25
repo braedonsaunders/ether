@@ -40,12 +40,12 @@ const copiesSQL = `SELECT b.keep_id,b.title_key,b.hold_id IS NOT NULL,b.file_pat
 // one with a job at work, unless that looks for a better copy and has chosen none; one whose
 // pick failed and waits for a person; a show
 // that was not listed yet or is about to be looked at (its look is put off by ShowRetry
-// when it fails); a title without its row; and what a list wants, unless it is known that
+// when it fails), for all its versions; a title without its row; and what a list wants, unless it is known that
 // nothing is begun for it now, or that it is kept.
 var beginsSQL = `SELECT title_key FROM keep_jobs j WHERE status NOT IN ('done','failed','cancelled')
   AND (kind<>'` + string(JobUpgrade) + `' OR resume_release<>'' OR EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=j.keep_id AND d.title_key=j.title_key))
  UNION SELECT title_key FROM keep_jobs j WHERE ` + failedPick + `
- UNION SELECT title_key FROM keep_titles k WHERE scope='show' AND (order_by='' OR look_at IS NULL OR look_at<=?) AND NOT ` + restsSQL("k.id") + `
+ UNION SELECT title_key FROM keep_titles k WHERE scope='show' AND version_of IS NULL AND (order_by='' OR look_at IS NULL OR look_at<=?) AND NOT ` + restsSQL("k.id") + `
  UNION SELECT title_key FROM keep_titles k WHERE scope<>'show' AND NOT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id)
  UNION SELECT title_key FROM keep_list_titles WHERE state NOT IN ('` + strings.Join([]string{string(ListBeyond), string(ListKept), string(ListLeaving), string(ListLeft), string(ListStopped), string(ListBefore)}, `','`) + `')`
 
@@ -57,20 +57,25 @@ func (s *Store) openTitles(ctx context.Context, configured map[string]string, ou
 	if err != nil {
 		return err
 	}
-	rests := map[int64]bool{}
-	if left, err := s.readIDs(ctx, `SELECT DISTINCT keep_id FROM keep_reasons WHERE reason='`+ReasonLeft+`' AND `+restsSQL("keep_reasons.keep_id")); err != nil {
+	// Every version of a title has a row and a state of its own, but the title's reasons are
+	// at its first row (versions.go). That one can stand for no version, and then it looks
+	// for nothing.
+	rests, none := map[int64]bool{}, map[int64]bool{}
+	if err := s.each(ctx, `SELECT id,has_version FROM keep_titles WHERE has_version=0 OR COALESCE(version_of,id) IN (SELECT keep_id FROM keep_reasons WHERE reason='`+ReasonLeft+`') AND `+restsSQL("keep_titles.id"), func(rows *sql.Rows) error {
+		var id int64
+		var stands bool
+		err := rows.Scan(&id, &stands)
+		rests[id], none[id] = stands, !stands
 		return err
-	} else {
-		for _, id := range left {
-			rests[id] = true
-		}
+	}); err != nil {
+		return err
 	}
 	var keep, doubt int64
 	var key core.RatingKey
 	var in Input
 	var ask []int64
 	decide := func() {
-		if key == 0 {
+		if key == 0 || none[keep] {
 			return
 		}
 		switch ok := settled(StateOf(in)); {
@@ -169,8 +174,10 @@ type LookedFor struct {
 	// NameKey is what the names of one torrent agree in: debrid.KeepNameKey.
 	NameKey func(string) string
 
-	mu      sync.Mutex
-	reading uint64 // the one the rest is of
+	// The rest is one reading's, for whoever has the turn.
+	begin   sync.Once
+	turn    chan struct{}
+	reading uint64
 	names   releaseparse.TitleNames
 	known   map[core.RatingKey]bool // titles whose names are all in names
 	called  map[string]bool         // what is in names
@@ -218,13 +225,22 @@ type LookedForItems struct {
 }
 
 // Of answers for items, in their order. The names of the titles and what an import names are
-// read once for a reading, which takes seconds with very many: that is a list which a person
-// is shown, or the removals which that person confirmed. Another reading begins anew. A
-// title without a name, or one that not all names are known of, is asked for each time.
+// read once for a reading, which takes seconds with very many: that is the removals which a
+// person confirmed. Another reading begins anew. A title without a name, or one that not all
+// names are known of, is asked for each time. Reading 0 is a list that a person is shown: it
+// is asked for once, and nobody waits for it, nor it for anybody.
 func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForItem) (out LookedForItems, err error) {
+	if reading == 0 {
+		l = &LookedFor{Store: l.Store, Configured: l.Configured, Titles: l.Titles, Anime: l.Anime, Load: l.Load, NameKey: l.NameKey}
+	}
+	l.begin.Do(func() { l.turn = make(chan struct{}, 1) })
+	select {
+	case l.turn <- struct{}{}:
+		defer func() { <-l.turn }()
+	case <-ctx.Done():
+		return out, ctx.Err()
+	}
 	out = LookedForItems{Looking: make([]bool, len(items)), Imported: make([]bool, len(items))}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.known == nil || reading != l.reading {
 		l.reading, l.names, l.known, l.called = reading, releaseparse.TitleNames{}, map[core.RatingKey]bool{}, map[string]bool{}
 		l.fresh, l.search, l.imports, l.may, l.last = nil, nil, nil, map[string]bool{}, lastItem{}
@@ -272,10 +288,12 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 	return out, ctx.Err()
 }
 
-// add adds what a title is called, and reports whether that is anything.
+// add adds what a title is called, and reports whether that is anything that a name can be
+// compared with: signs alone are not.
 func (l *LookedFor) add(names ...string) (named bool) {
 	for _, name := range names {
-		if name = strings.TrimSpace(name); name == "" {
+		name = strings.TrimSpace(name)
+		if !l.called[name] && releaseparse.NormalizeTitle(name) == "" {
 			continue
 		}
 		named = true

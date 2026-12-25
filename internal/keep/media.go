@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strconv"
@@ -48,7 +49,7 @@ func (s Service) Media(ctx context.Context, keeps []Entry, names map[core.Rating
 			if row.HoldID == 0 {
 				continue
 			}
-			file := MediaKey{k.ID, row.TitleKey}
+			file := MediaKey{row.KeepID, row.TitleKey}
 			if m := namedMedia(row.Hold.Name); m.Height != 0 || m.Source != "" || m.VideoCodec != "" || m.AudioCodec != "" {
 				out[file] = m
 			}
@@ -78,7 +79,7 @@ func (s Service) Media(ctx context.Context, keeps []Entry, names map[core.Rating
 	}
 	for _, k := range keeps {
 		for _, row := range k.Rows {
-			file := MediaKey{k.ID, row.TitleKey}
+			file := MediaKey{row.KeepID, row.TitleKey}
 			for i, target := range files[file] {
 				info, ok := probed[target]
 				size := max(info.FileSize, info.Size)
@@ -95,12 +96,12 @@ func (s Service) Media(ctx context.Context, keeps []Entry, names map[core.Rating
 }
 
 // UpgradeTarget is where a title's bound copy is with what its profile upgrades
-// to; false when that cannot be said now. It asks no provider.
+// to, that of its version; false when that cannot be said now. It asks no provider.
 func (s Service) UpgradeTarget(ctx context.Context, k Keep, row TitleRow) (core.KeepTarget, bool) {
 	if s.Target == nil || s.StoredTitle == nil || row.HoldID == 0 {
 		return core.KeepTarget{}, false
 	}
-	held, err := s.Store.BoundCopy(ctx, k.ID, row.TitleKey)
+	held, err := s.Store.BoundCopy(ctx, row.KeepID, row.TitleKey)
 	if err != nil {
 		return core.KeepTarget{}, false
 	}
@@ -111,7 +112,7 @@ func (s Service) UpgradeTarget(ctx context.Context, k Keep, row TitleRow) (core.
 	if err != nil || t == nil {
 		return core.KeepTarget{}, false
 	}
-	target, err := s.Target(t, k.Profile, held.Name)
+	target, err := s.Target(t, cmp.Or(row.Profile, k.Profile), held.Name)
 	return target, err == nil
 }
 

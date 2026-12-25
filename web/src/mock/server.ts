@@ -105,6 +105,7 @@ import { createTrashMock } from "./trash";
 import { createCacheMock } from "./cache";
 import { createKeptCopyMock, type KeptCopyScene } from "./keptCopy";
 import { createKeptRequestsMock } from "./keptRequests";
+import type { KeptProfileUse } from "../lib/keptProfiles";
 import { KEPT_LIST_COLLECTION, createKeptListsMock, type KeptListScene } from "./keptLists";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
@@ -150,6 +151,8 @@ export interface FakeOptions {
   keptLists?: KeptListScene;
   /** The copy of a kept film or episode. */
   keptCopy?: KeptCopyScene;
+  /** What is kept with each profile. Without it nothing is kept. */
+  keptProfiles?: KeptProfileUse[];
   collectionMemberDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
@@ -4737,7 +4740,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       seg[1] === "catalogue-sources" &&
       seg[3] === "sync" &&
       (decodeURIComponent(seg[2] ?? "").startsWith("arr:") ||
-        decodeURIComponent(seg[2] ?? "").startsWith("iptv:"))
+        decodeURIComponent(seg[2] ?? "").startsWith("iptv:") ||
+        decodeURIComponent(seg[2] ?? "").startsWith("kept"))
     )
       return json({ running: true }, 202);
     if (seg[1] === "catalogue-sources")
@@ -4836,6 +4840,30 @@ export function createFakeServer(opts: FakeOptions = {}) {
               libraries: mockLibs
                 .filter((lib) => ((lib.sources as string[] | undefined) ?? []).includes(id))
                 .map((lib) => ({ id: lib.id, name: lib.name })),
+            };
+          }),
+          ...(
+            [
+              ["kept-here:movie", "Kept movies that are here", 214],
+              ["kept-here:show", "Kept TV shows that are here", 37],
+              ["kept:movie", "Kept movies", 231],
+              ["kept:show", "Kept TV shows", 41],
+            ] as const
+          ).map(([id, name, itemCount]) => {
+            const libraries = mockLibs
+              .filter((lib) => ((lib.sources as string[] | undefined) ?? []).includes(id))
+              .map((lib) => ({ id: lib.id, name: lib.name }));
+            return {
+              id,
+              name,
+              owner: "Keep",
+              group: "kept",
+              pluginId: undefined,
+              mediaTypes: [id.endsWith("show") ? "show" : "movie"],
+              enabled: true,
+              health: libraries.length ? "ok" : "unknown",
+              itemCount: libraries.length ? itemCount : undefined,
+              libraries,
             };
           }),
           {
@@ -6647,6 +6675,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
     );
     if (cached) return json(cached.body, cached.status);
 
+    if (method === "GET" && seg[0] === "kept" && seg[1] === "profiles")
+      return json({ profiles: opts.keptProfiles ?? [] });
     const kept = keptListsMock(method, "/" + seg.join("/"), body, url.searchParams);
     if (kept) return json(kept.body, kept.status);
     const copy = keptCopyMock(method, seg, url.searchParams.has("details"));
@@ -9865,6 +9895,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
           subscription: sub,
         });
       }
+      case "GET /status/keep":
+        return json({
+          name: "keep",
+          value: { ready: { built: true }, adds: { available: true, kinds: ["realdebrid"] } },
+        });
       case "GET /status/catalog-jobs": {
         if (mockRetier) {
           mockRetier.scanned += 1600;

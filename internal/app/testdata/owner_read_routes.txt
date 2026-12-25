@@ -34,6 +34,7 @@ admin/admin.go routes GET /api/kept | read
 admin/admin.go routes GET /api/kept-lists | read
 admin/admin.go routes GET /api/kept-lists/{id}/titles | read
 admin/admin.go routes GET /api/kept-requests | read
+admin/admin.go routes GET /api/kept/profiles | read
 admin/admin.go routes GET /api/kept/{key} | read
 admin/admin.go routes GET /api/kept/{key}/candidates | read
 admin/admin.go routes GET /api/kept/{key}/preview | read

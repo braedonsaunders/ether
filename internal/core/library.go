@@ -41,6 +41,42 @@ func IPTVCatalogueProviderID(id string) (string, bool) {
 	return providerID, ok && providerID != ""
 }
 
+// A library can show what Keep keeps: all of it, or what is here of it. These four
+// are the only sources of the kind; there is one of each for a household.
+const (
+	KeptMovies     = "kept:movie"
+	KeptShows      = "kept:show"
+	KeptMoviesHere = "kept-here:movie"
+	KeptShowsHere  = "kept-here:show"
+)
+
+// KeptCatalogueSource takes a kept source apart: its media type, and whether it is only
+// of what is here. ok is false for any other source.
+func KeptCatalogueSource(id string) (typ MediaType, here, ok bool) {
+	switch id {
+	case KeptMovies, KeptMoviesHere:
+		return TypeMovie, id == KeptMoviesHere, true
+	case KeptShows, KeptShowsHere:
+		return TypeShow, id == KeptShowsHere, true
+	}
+	return "", false, false
+}
+
+func IsKeptCatalogueSource(id string) bool {
+	_, _, ok := KeptCatalogueSource(id)
+	return ok
+}
+
+// WithoutKept is the library without what it has of Keep. some is false when
+// nothing else is in it.
+func (l Library) WithoutKept() (rest Library, some bool) {
+	if !slices.ContainsFunc(l.Sources, IsKeptCatalogueSource) {
+		return l, true
+	}
+	l.Sources = slices.DeleteFunc(slices.Clone(l.Sources), IsKeptCatalogueSource)
+	return l, len(l.Sources) > 0
+}
+
 // LocalCatalogueSourcePrefix identifies catalogue membership from native
 // local files, one source per Local folders library: "local:<library id>".
 // internal/localmedia maintains these rows in libraries_catalogue_members,

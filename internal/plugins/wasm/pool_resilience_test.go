@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -489,94 +490,96 @@ func TestResolvePriorityAndPostWaitExecutionDeadline(t *testing.T) {
 	eng := NewEngine(slog.New(slog.NewTextHandler(&lockedBuffer{}, nil)))
 	defer eng.Close()
 
-	holderEntered := make(chan struct{}, 1)
-	releaseHolder := make(chan struct{})
-	var mu sync.Mutex
-	var order []string
-	var resolveRemaining time.Duration
+	synctest.Test(t, func(t *testing.T) {
+		holderEntered := make(chan struct{}, 1)
+		releaseHolder := make(chan struct{})
+		var mu sync.Mutex
+		var order []string
+		var resolveRemaining time.Duration
 
-	p := &Plugin{
-		id:      "prio-plugin",
-		version: "1.0.0",
-		eng:     eng,
-		lim:     Limits{PoolSize: 1, Deadline: 300 * time.Millisecond},
-		caps:    caps{Handle: true},
-	}
-	p.lim.normalize()
-	p.initPools(func(context.Context) (instance, error) {
-		return &fakeInstance{
-			handleFn: func(ctx context.Context, _ *callState, reqJSON []byte) ([]byte, *Error) {
-				var req Request
-				_ = json.Unmarshal(reqJSON, &req)
-				if req.Path == "/ether/v1/frontend/hold" {
-					holderEntered <- struct{}{}
-					<-releaseHolder
-					return []byte(`{"status":200}`), nil
-				}
-				mu.Lock()
-				order = append(order, req.Path)
-				if req.Path == "/ether/v1/kinds/music/resolve" {
-					if dl, ok := ctx.Deadline(); ok {
-						resolveRemaining = time.Until(dl)
-					}
-				}
-				mu.Unlock()
-				return []byte(`{"status":200}`), nil
-			},
-		}, nil
-	}, func(context.Context) (instance, error) { return &fakeInstance{}, nil })
-	defer p.Close()
-
-	holderDone := make(chan error, 1)
-	go func() {
-		_, err := p.Call(context.Background(), Request{Method: "GET", Path: "/ether/v1/frontend/hold"})
-		holderDone <- err
-	}()
-	<-holderEntered
-
-	// Queue a normal non-resolve waiter first, then a resolve waiter behind it.
-	normalDone := make(chan error, 1)
-	go func() {
-		_, err := p.Call(context.Background(), Request{Method: "GET", Path: "/ether/v1/frontend/next"})
-		normalDone <- err
-	}()
-	for p.PoolStats().Waiting < 1 {
-		time.Sleep(time.Millisecond)
-	}
-
-	resolveDone := make(chan error, 1)
-	go func() {
-		_, err := p.Call(context.Background(), Request{
-			Method:   "POST",
-			Path:     "/ether/v1/kinds/music/resolve",
-			Deadline: 200 * time.Millisecond,
-		})
-		resolveDone <- err
-	}()
-	for p.PoolStats().Waiting < 2 {
-		time.Sleep(time.Millisecond)
-	}
-
-	// Keep the holder busy for > half the resolve's 200ms execution deadline
-	// before releasing, then verify the resolve ran ahead of the normal waiter
-	// AND received a fresh 200ms execution deadline after acquiring the instance.
-	time.Sleep(120 * time.Millisecond)
-	close(releaseHolder)
-
-	for _, ch := range []chan error{holderDone, resolveDone, normalDone} {
-		if err := <-ch; err != nil {
-			t.Fatalf("call failed: %v", err)
+		p := &Plugin{
+			id:      "prio-plugin",
+			version: "1.0.0",
+			eng:     eng,
+			lim:     Limits{PoolSize: 1, Deadline: 300 * time.Millisecond},
+			caps:    caps{Handle: true},
 		}
-	}
+		p.lim.normalize()
+		p.initPools(func(context.Context) (instance, error) {
+			return &fakeInstance{
+				handleFn: func(ctx context.Context, _ *callState, reqJSON []byte) ([]byte, *Error) {
+					var req Request
+					_ = json.Unmarshal(reqJSON, &req)
+					if req.Path == "/ether/v1/frontend/hold" {
+						holderEntered <- struct{}{}
+						<-releaseHolder
+						return []byte(`{"status":200}`), nil
+					}
+					mu.Lock()
+					order = append(order, req.Path)
+					if req.Path == "/ether/v1/kinds/music/resolve" {
+						if dl, ok := ctx.Deadline(); ok {
+							resolveRemaining = time.Until(dl)
+						}
+					}
+					mu.Unlock()
+					return []byte(`{"status":200}`), nil
+				},
+			}, nil
+		}, func(context.Context) (instance, error) { return &fakeInstance{}, nil })
+		defer p.Close()
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(order) != 2 || order[0] != "/ether/v1/kinds/music/resolve" || order[1] != "/ether/v1/frontend/next" {
-		t.Fatalf("execution order = %v, want resolve ahead of normal waiter", order)
-	}
-	if resolveRemaining < 120*time.Millisecond {
-		t.Fatalf("resolve remaining execution deadline = %s after 120ms wait, want fresh ~200ms deadline", resolveRemaining)
-	}
+		holderDone := make(chan error, 1)
+		go func() {
+			_, err := p.Call(context.Background(), Request{Method: "GET", Path: "/ether/v1/frontend/hold"})
+			holderDone <- err
+		}()
+		<-holderEntered
+
+		// Queue a normal non-resolve waiter first, then a resolve waiter behind it.
+		normalDone := make(chan error, 1)
+		go func() {
+			_, err := p.Call(context.Background(), Request{Method: "GET", Path: "/ether/v1/frontend/next"})
+			normalDone <- err
+		}()
+		for p.PoolStats().Waiting < 1 {
+			time.Sleep(time.Millisecond)
+		}
+
+		resolveDone := make(chan error, 1)
+		go func() {
+			_, err := p.Call(context.Background(), Request{
+				Method:   "POST",
+				Path:     "/ether/v1/kinds/music/resolve",
+				Deadline: 200 * time.Millisecond,
+			})
+			resolveDone <- err
+		}()
+		for p.PoolStats().Waiting < 2 {
+			time.Sleep(time.Millisecond)
+		}
+
+		// Keep the holder busy for > half the resolve's 200ms execution deadline
+		// before releasing, then verify the resolve ran ahead of the normal waiter
+		// AND received a fresh 200ms execution deadline after acquiring the instance.
+		time.Sleep(120 * time.Millisecond)
+		close(releaseHolder)
+
+		for _, ch := range []chan error{holderDone, resolveDone, normalDone} {
+			if err := <-ch; err != nil {
+				t.Fatalf("call failed: %v", err)
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(order) != 2 || order[0] != "/ether/v1/kinds/music/resolve" || order[1] != "/ether/v1/frontend/next" {
+			t.Fatalf("execution order = %v, want resolve ahead of normal waiter", order)
+		}
+		if resolveRemaining != 200*time.Millisecond {
+			t.Fatalf("resolve remaining execution deadline = %s after 120ms wait, want fresh 200ms deadline", resolveRemaining)
+		}
+	})
 }
 
 // With the default two instances a job that runs for hours keeps nobody

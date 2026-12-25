@@ -148,7 +148,7 @@ func (s *Service) AddNZB(ctx context.Context, t *core.Title, filename, customNam
 		rel = norm[0]
 	}
 	s.rememberReleases(t, []core.Release{rel})
-	if e, known := s.getAvailability(ctx, int64(t.Key)); known && !e.available {
+	if s.knownUnavailable(ctx, t.Key) {
 		_ = s.forgetAvailability(ctx, t.Key)
 	}
 	s.InvalidateDetailVariants()

@@ -62,6 +62,7 @@ type sourcesFile struct {
 		KeepDailyGrabs      int              `json:"keepDailyGrabs"`
 		Priority            int              `json:"priority"`
 		Enabled             *bool            `json:"enabled"`
+		OnlyWhereChosen     bool             `json:"onlyWhereChosen"`
 		MovieCategories     []int            `json:"movieCategories"`
 		TVCategories        []int            `json:"tvCategories"`
 		KindCategories      map[string][]int `json:"kindCategories"`
@@ -213,7 +214,7 @@ func readSourcesFile(path string) (Config, error) {
 			ID: p.ID, Name: p.Name, URL: p.URL, APIKey: key, Kind: p.Kind, Protocol: p.Protocol,
 			Priority: p.Priority, Enabled: sourceEnabled(p.Enabled), MovieCategories: p.MovieCategories,
 			TVCategories: p.TVCategories, KindCategories: p.KindCategories, DailyLimit: p.DailyLimit, UnlimitedDailyLimit: p.UnlimitedDailyLimit, DailyGrabs: p.DailyGrabs, KeepDailyGrabs: p.KeepDailyGrabs, Language: p.Language,
-			TimeoutSeconds: p.TimeoutSeconds,
+			TimeoutSeconds: p.TimeoutSeconds, OnlyWhereChosen: p.OnlyWhereChosen,
 		})
 	}
 	cfg.ArrIntegrations, err = readArrSourceEntries(file.ArrIntegrations, dir)

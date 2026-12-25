@@ -73,6 +73,32 @@ func NormalizeTitle(s string) string {
 	return strings.Join(stripLeadingArticle(normalizeTitleFields(s)), " ")
 }
 
+// WrittenTitle is NormalizeTitle with the leading article.
+func WrittenTitle(s string) string { return strings.Join(normalizeTitleFields(s), " ") }
+
+var apostrophes = strings.NewReplacer("'", "", "’", "")
+
+// leadingArticle returns the article that NormalizeTitle leaves out, or the initials
+// that the title begins with.
+func leadingArticle(s string) (article, initials string) {
+	letters := strings.FieldsFunc(apostrophes.Replace(strings.ToLower(s)), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	n := 0
+	for n < len(letters) {
+		if r := []rune(letters[n]); len(r) != 1 || !unicode.IsLetter(r[0]) {
+			break
+		}
+		n++
+	}
+	if n > 1 {
+		return "", strings.Join(letters[:n], "")
+	}
+	fields := normalizeTitleFields(s)
+	if len(stripLeadingArticle(fields)) == len(fields) {
+		return "", ""
+	}
+	return fields[0], ""
+}
+
 // collapseDottedInitialisms joins single-letter sequences separated by dots
 // or asterisks ("L.A." -> "LA", "M*A*S*H" -> "MASH", "A.I." -> "AI") so
 // scene release names ("LA.Confidential", "MASH") match punctuated titles.
@@ -340,6 +366,22 @@ func splitNormalAKA(norm string) []string {
 
 // TitlesMatch reports whether two raw titles are the same after normalisation.
 func TitlesMatch(a, b string) bool { return readTitle(a).matches(readTitle(b)) }
+
+// MatchTitles is TitlesMatch, and whether the names that match have the same article
+// too: "The Beast" and "Beast" match and can still be two films.
+func MatchTitles(a, b string) (matches, written bool) {
+	matches = readTitle(a).compare(readTitle(b), &written)
+	return matches, written
+}
+
+// withArticleOf puts the article of title before the first of its names (splitAKA),
+// which has lost it.
+func withArticleOf(title, first string) string {
+	if article, _ := leadingArticle(title); article != "" {
+		return article + " " + first
+	}
+	return first
+}
 
 // TitleAliases returns alternative search query titles for titles with
 // initialisms, explicit subtitles, parenthetical disambiguators or Roman

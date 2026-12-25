@@ -29,6 +29,9 @@ type titleRead struct {
 	// initials has those of the subtitle in its place; nil when there is none for it.
 	initials     *titleRead
 	initialsMade bool
+
+	article, letters string // leadingArticle
+	articleRead      bool
 }
 
 func readTitle(raw string) *titleRead { return &titleRead{raw: raw, norm: NormalizeTitle(raw)} }
@@ -67,7 +70,10 @@ func (t *titleRead) fillMore() {
 	}) && strings.ContainsFunc(t.raw, func(r rune) bool { return unicode.In(r, unicode.Latin) }) {
 		t.dual = readTitles(strings.Split(t.raw, " / "))
 	}
-	t.aka = readTitles(splitNormalAKA(t.norm))
+	if names := splitNormalAKA(t.norm); len(names) > 0 {
+		names[0] = withArticleOf(t.raw, names[0])
+		t.aka = readTitles(names)
+	}
 	if stem := subtitlePrefix(t.raw); stem != "" {
 		t.subtitled = readTitle(stem)
 	}
@@ -112,69 +118,119 @@ func (t *titleRead) fromHangul() *titleRead {
 }
 
 // matches is TitlesMatch.
-func (t *titleRead) matches(o *titleRead) bool {
+func (t *titleRead) matches(o *titleRead) bool { return t.compare(o, nil) }
+
+// compare is MatchTitles. A title can have several names: written, if it is asked for, is
+// set where one matches with its article, and one that matches without is not the last that
+// is looked at then.
+func (t *titleRead) compare(o *titleRead, written *bool) bool {
 	if t.norm == "" || o.norm == "" {
 		return false
 	}
 	if t.norm == o.norm {
-		return true
+		return t.same(o, written)
 	}
 	t.fill()
 	o.fill()
-	if t.canon != "" && t.canon == o.canon {
-		return true
-	}
 	// Titles that differ only in how words are joined are the same title:
 	// K-Pop/KPop, Spider-Man/Spiderman, X-Men/XMen, WALL-E/WALLE, and an
 	// apostrophe written as a dot (JoJo.s/JoJo's). Different words, extra
 	// words and sequel numbers still differ once spaces are removed.
-	if len(t.joined) >= 3 && t.joined == o.joined {
+	if t.canon != "" && t.canon == o.canon || len(t.joined) >= 3 && t.joined == o.joined {
+		return t.same(o, written)
+	}
+	t.fillMore()
+	o.fillMore()
+	more := t.more || o.more
+	if more && t.matchesName(o, written) {
 		return true
 	}
 	// Regional suffix ("The Office US" vs "The Office", "Ghosts (UK)" vs "Ghosts").
 	if t.region != "" && t.region == o.canon || o.region != "" && o.region == t.canon {
-		return true
+		return t.same(o, written)
 	}
-	t.fillMore()
-	o.fillMore()
-	return (t.more || o.more) && t.matchesMore(o)
+	return more && t.matchesStem(o, written)
 }
 
-func (t *titleRead) matchesMore(o *titleRead) bool {
+// same is for two titles that match as they are.
+func (t *titleRead) same(o *titleRead, written *bool) bool {
+	if written != nil && t.sameArticle(o) {
+		*written = true
+	}
+	return true
+}
+
+// sameArticle reports whether two titles that match begin with the same article, or
+// both with none. The initials of "L.A. Confidential" are none, however they are
+// written.
+func (t *titleRead) sameArticle(o *titleRead) bool {
+	for _, title := range []*titleRead{t, o} {
+		if !title.articleRead {
+			title.articleRead = true
+			title.article, title.letters = leadingArticle(title.raw)
+		}
+	}
+	return t.article == o.article && t.letters == "" && o.letters == "" ||
+		t.letters != "" && (t.letters == o.letters || t.letters == o.article) || o.letters != "" && o.letters == t.article
+}
+
+// pairs compares pairs of names until one settles it, which is the first that matches, or
+// with written the first that matches with its article.
+type pairs struct {
+	written *bool
+	found   bool
+}
+
+func (p *pairs) settles(a, b *titleRead) bool {
+	p.found = a.compare(b, p.written) || p.found
+	return p.found && (p.written == nil || *p.written)
+}
+
+// matchesName compares what the titles are called in Latin letters, and each name of those
+// that have several.
+func (t *titleRead) matchesName(o *titleRead, written *bool) bool {
+	is := pairs{written: written}
 	// Compare exact romanisations without relaxing sequel or word identity.
 	if t.cyrillic || o.cyrillic {
 		rt, ro := t.fromRussian(false), o.fromRussian(false)
-		if rt.matches(ro) {
+		if is.settles(rt, ro) {
 			return true
 		}
-		if yt, yo := t.fromRussian(true), o.fromRussian(true); (yt != rt || yo != ro) && yt.matches(yo) {
+		if yt, yo := t.fromRussian(true), o.fromRussian(true); (yt != rt || yo != ro) && is.settles(yt, yo) {
 			return true
 		}
 	}
 	if t.hangul || o.hangul {
 		rt, ro := t.fromHangul(), o.fromHangul()
-		if !t.unRoman && !o.unRoman && rt.matches(ro) {
+		if !t.unRoman && !o.unRoman && is.settles(rt, ro) {
 			return true
 		}
 	}
 	// The parts of a dual title, and AKA dual-title releases
 	// ("Le.Samourai.AKA.The.Godson.1967").
-	if slices.ContainsFunc(t.dual, o.matchesPart) || slices.ContainsFunc(o.dual, t.matchesPart) ||
-		slices.ContainsFunc(t.aka, o.matchesPart) || slices.ContainsFunc(o.aka, t.matches) {
-		return true
+	for _, side := range [][2]*titleRead{{t, o}, {o, t}} {
+		for _, names := range [][]*titleRead{side[0].dual, side[0].aka} {
+			if slices.ContainsFunc(names, func(name *titleRead) bool { return is.settles(name, side[1]) }) {
+				return true
+			}
+		}
 	}
+	return is.found
+}
+
+// matchesStem compares the titles without what one of them has beyond the other.
+func (t *titleRead) matchesStem(o *titleRead, written *bool) bool {
+	is := pairs{written: written}
 	// Explicit subtitle prefix ("Master and Commander: The Far Side of the World"
 	// vs scene release "Master.and.Commander.2003").
-	if t.subtitled != nil && o.subtitled == nil && t.subtitled.matches(o) || o.subtitled != nil && t.subtitled == nil && t.matches(o.subtitled) {
+	if t.subtitled != nil && o.subtitled == nil && is.settles(t.subtitled, o) || o.subtitled != nil && t.subtitled == nil && is.settles(t, o.subtitled) {
 		return true
 	}
 	// A presenter's or creator's possessive credit that the release name
 	// leaves out ("Seol Min-seok's Naked World History" vs
 	// "Naked.World.History.E150", "설민석의 벌거벗은 세계사" vs "벌거벗은 세계사").
-	return t.credited != nil && t.credited.matches(o) || o.credited != nil && t.matches(o.credited)
+	return t.credited != nil && is.settles(t.credited, o) || o.credited != nil && is.settles(t, o.credited) || is.found
 }
-
-func (t *titleRead) matchesPart(part *titleRead) bool { return part.matches(t) }
 
 // matchesSeries is EpisodeSeriesMatches, for the title of a release and the one that is
 // looked for.

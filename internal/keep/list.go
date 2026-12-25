@@ -146,7 +146,7 @@ func (s Service) Query(ctx context.Context, p Principal, q ListQuery, page, limi
 }
 
 func (s *Store) readList(ctx context.Context, out *KeptList, q ListQuery, page, limit int, e Evidence) error {
-	ok, err := s.applied(ctx, "keep", 18, 25)
+	ok, err := s.applied(ctx, "keep", 18, 25, everHeldStep, versionStep)
 	if ok {
 		var done int64
 		_, done, err = s.listReads(ctx)
@@ -227,15 +227,15 @@ func (s *Store) frozenAccounts(ctx context.Context, configured map[string]string
 }
 
 // readKeeps reads the keeps of ids, in that order, the films and the episodes as
-// readPage reads its page. One that is gone is left out, and so is a show nobody
-// keeps any more.
+// readPage reads its page. One that is gone is left out, and so are a show nobody
+// keeps any more and the further versions of a title, which its entry has.
 func (s *Store) readKeeps(ctx context.Context, p *Page, ids []int64, e Evidence) error {
 	if len(ids) == 0 {
 		return nil
 	}
 	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
 	keeps := map[int64]Keep{}
-	err := s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id`+in, func(rows *sql.Rows) error {
+	err := s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE version_of IS NULL AND id`+in, func(rows *sql.Rows) error {
 		k, err := scanKeep(rows)
 		keeps[k.ID] = k
 		return err
@@ -269,6 +269,7 @@ func (s *Store) readKeeps(ctx context.Context, p *Page, ids []int64, e Evidence)
 			}
 			sum := progress.sum()
 			entry.Sum, entry.Warnings, entry.seasons = &sum, progress.warns, progress.seasons
+			entry.here = sum.Held == 0 && progress.here
 		}
 		p.Keeps = append(p.Keeps, entry)
 		found = append(found, id)
@@ -280,5 +281,5 @@ func (s *Store) readKeeps(ctx context.Context, p *Page, ids []int64, e Evidence)
 	if err = s.readReasons(ctx, p, in, args...); err != nil {
 		return err
 	}
-	return s.readPageRows(ctx, p, e, ` WHERE b.keep_id`+in, args...) // a show has none
+	return s.readPageRows(ctx, p, e, found)
 }

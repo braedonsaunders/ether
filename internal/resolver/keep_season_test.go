@@ -163,6 +163,14 @@ func TestKeepSeasonRefusals(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	// Nor is a season asked for with a profile that is gone.
+	got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "gone"}})
+	if err != nil || !errors.Is(got[0].Err, ErrUnknownProfile) {
+		t.Error(got, err)
+	}
+	if _, err := s.SearchSeasonForKeep(t.Context(), lanternEpisode(2, 1), "gone", ""); !errors.Is(err, ErrUnknownProfile) {
+		t.Error(err)
+	}
 	if len(idx.asked) != 0 {
 		t.Errorf("asked %+v", idx.asked)
 	}
@@ -311,6 +319,7 @@ func TestSeasonRankingIsTheEpisodesOwn(t *testing.T) {
 				if err != nil || len(own.Eligible) < 3 || len(own.RuledOut) == 0 {
 					t.Fatal(names(own.Eligible), err)
 				}
+				got[i].Answers = nil // only a search for several profiles says that
 				if !reflect.DeepEqual(got[i].KeepReview, own) || got[i].Err != nil {
 					t.Errorf("episode %d by %s: %v %v\nits own search: %v", e.Title.Episode, e.Profile, names(got[i].Eligible), got[i].Err, names(own.Eligible))
 				}

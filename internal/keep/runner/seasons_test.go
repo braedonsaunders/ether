@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -28,6 +29,12 @@ func (h *harness) season(releases int) *seasonSource {
 	show := h.show(l, 1, longAgo)
 	must(h.db.ExecContext(h.t.Context(), `UPDATE keep_titles SET monitor='{"seasons":"all"}',look_at=0 WHERE id=?`, show.ID))
 	return src
+}
+
+// noSource has no profile have a source to ask.
+func (h *harness) noSource() {
+	h.seasons.sources = map[string][]string{}
+	h.s.SetSeasonSources(func(string) (bool, bool) { return false, true })
 }
 
 // sources is season without a show.
@@ -192,20 +199,38 @@ func TestSeasonsWaitForOlderServer(t *testing.T) {
 	}
 }
 
-// Only a source that was not there before is told of, and none is at the start.
+// Only a source that a profile could not use before is told of, and none is at the start. A
+// profile with another name can use what one could before, and one with fewer has none that
+// is new.
 func TestSourcesChanged(t *testing.T) {
 	h := newHarness(t)
 	woken := 0
 	defer h.s.OnChange(func(context.Context) { woken++ })()
 	r := Runner{Store: h.s, Seasons: &Seasons{}}
+	type of = map[string][]string
 	for i, step := range []struct {
-		on    []string
-		added bool
-	}{{[]string{"a"}, false}, {[]string{"a", "b"}, true}, {[]string{"b"}, false}, {nil, false}, {[]string{"b"}, true}, {[]string{"b"}, false}} {
+		on         of
+		added, any bool
+	}{
+		{of{"HD": {"a"}}, false, true},
+		{of{"HD": {"a", "b"}}, true, true},
+		{of{"HD": {"b"}}, false, true},
+		{of{"HD": nil}, false, false},
+		{of{"HD": {"b"}}, true, true},
+		{of{"HD": {"b"}, "4K": nil}, false, true},
+		{of{"HD": {"b"}, "4K": {"b"}}, true, true}, // though HD had it
+		{of{"HD": {"b"}, "UHD": {"b"}}, false, true},
+		{of{"HD": {"b"}}, false, true},
+		{of{"HD": {"b"}, "4K": {"b"}}, false, true}, // no title had it yet
+		{of{"HD": {"b"}, "UHD": {"b", "c"}}, true, true},
+	} {
 		before := woken
 		r.SourcesChanged(t.Context(), step.on)
 		if got := r.Seasons.source.Swap(false); got != step.added || (woken > before) != step.added {
 			t.Errorf("%d: added %t, woken %d", i, got, woken-before)
+		}
+		if got := r.Seasons.anySource(); got != step.any {
+			t.Errorf("%d: any %t", i, got)
 		}
 	}
 }
@@ -298,4 +323,29 @@ func TestFeedsWakeTheSeasons(t *testing.T) {
 		t.Error("asked again without a page")
 	default:
 	}
+}
+
+// Seasons rest for want of a source, and their profile is removed: the leader goes on with
+// them for the other profile at once, though nothing else happens.
+func TestSeasonGoesOnWithAnotherProfile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		src := h.season(0)
+		must(h.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='Old'`))
+		h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "Old", true })
+		h.start()
+		synctest.Wait() // until everybody sleeps
+		var waits string
+		if err := h.db.QueryRowContext(t.Context(), `SELECT waits FROM keep_seasons`).Scan(&waits); err != nil || waits != keep.SeasonWaitsNoSource || src.searches.Load() != 0 {
+			t.Fatalf("waits for %q after %d searches, %v", waits, src.searches.Load(), err)
+		}
+		if err := h.s.MoveProfiles(t.Context(), []keep.ProfileMove{{From: "Old", To: "HD"}}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-src.begun:
+		case <-time.After(hang):
+			t.Fatal("no search")
+		}
+	})
 }

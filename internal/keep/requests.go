@@ -201,7 +201,7 @@ func (s *Store) requestsReady(ctx context.Context) error {
 	if err := s.listsReady(ctx); err != nil {
 		return err
 	}
-	ok, err := s.applied(ctx, "keep", requestStep, requestIndexStep)
+	ok, err := s.applied(ctx, "keep", requestStep, requestIndexStep, versionStep)
 	if err == nil && !ok {
 		err = ErrPending
 	}
@@ -759,7 +759,7 @@ func (s *Store) keptNow(ctx context.Context, out []Request, e Evidence) error {
 		if q.Profile = k.Profile; k.Sum != nil {
 			q.Kept = k.Sum.Status
 		} else if len(k.Rows) > 0 {
-			q.Kept = k.Rows[0].Status()
+			q.Kept, q.Profile = k.Lead().Status(), k.Rows[0].Profile
 		}
 	}
 	return nil
