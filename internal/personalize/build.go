@@ -261,8 +261,11 @@ func (e *Engine) runModelFlight(ctx context.Context, id int64) (again bool) {
 	requestedAt, corrected := f.requestedAt, f.fresh
 	e.mu.Unlock()
 
-	if id != genericID && !corrected {
-		// All pages need the shared ones, and somebody looks for a correction.
+	e.mu.Lock()
+	needed := id == genericID && (e.models[id] == nil || e.models[id].partial)
+	e.mu.Unlock()
+	if !needed && !corrected {
+		// All pages need the shared ones once, and somebody looks for a correction.
 		ctx = context.WithValue(ctx, givesWayKey{}, &givesWay{left: givesWayAtMost, wanted: func() bool {
 			e.mu.Lock()
 			defer e.mu.Unlock()
@@ -1110,6 +1113,10 @@ func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic, quic
 			}
 			// The release check did not exist yet when the start began this build.
 			readSources(ctx)
+		}
+		if !draft.partial {
+			// The pages have rows now. What takes long comes in between, too.
+			ctx = context.WithValue(ctx, givesWayKey{}, &givesWay{left: givesWayAtMost, wanted: func() bool { return false }})
 		}
 	}
 	rows, err := generate(ctx, b, nil, grow)

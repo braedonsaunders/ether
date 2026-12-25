@@ -1,6 +1,7 @@
 package personalize
 
 import (
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -22,16 +23,33 @@ func TestSuggestionsGiveWayToWhoeverWaitsForAPage(t *testing.T) {
 		defer h.e.mu.Unlock()
 		return h.e.models[id] != nil
 	}
-	<-h.e.ensureModel(genericID).done
-	if !made(genericID) || looked.Load() != 0 {
-		t.Fatalf("the shared suggestions are made %t, and looked %d times for others", made(genericID), looked.Load())
+	// The first ones are what the page waits for. The rest of them stands still.
+	shared := h.e.ensureModel(genericID)
+	for !made(genericID) || looked.Load() == 0 {
+		select {
+		case <-shared.done:
+			t.Fatal("made to the end while somebody waits")
+		default:
+			runtime.Gosched()
+		}
 	}
+	h.e.mu.Lock()
+	first := h.e.models[genericID].first
+	h.e.mu.Unlock()
+	if !first {
+		t.Error("the shared suggestions are not the first ones")
+	}
+	busy.Store(false)
+	<-shared.done
+	busy.Store(true)
+	looked.Store(0)
 	one := h.e.ensureModel(1)
 	for looked.Load() == 0 { // it has begun, and gives way
 		select {
 		case <-one.done:
 			t.Fatal("made while somebody waits")
 		default:
+			runtime.Gosched()
 		}
 	}
 	if made(1) {
