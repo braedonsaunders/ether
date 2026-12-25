@@ -408,6 +408,122 @@ func TestTraktFullListAddWaitsWithoutAskingTrakt(t *testing.T) {
 	}
 }
 
+// While the list is marked full one add a day is still sent, so a viewer who
+// made room on Trakt is out of it without taking anything off: an add within
+// the day waits unasked, the first one after it is sent once, a refusal makes
+// the next one due a day later, and an accepted one clears the mark and
+// sends what waits.
+func TestTraktFullListLetsOneAddADayThrough(t *testing.T) {
+	s, trakt := traktSyncSetup(t, Settings{Enabled: true, Trakt: true, CheckHours: 6})
+	ctx := context.Background()
+	u := &core.User{ID: 1}
+	clock := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s.o.Now = func() time.Time { return clock }
+	add := func(id int64) MutationResult {
+		t.Helper()
+		result, err := s.Mutate(ctx, u, core.MovieKey(id), true, MembershipWrite)
+		if err != nil || !result.Saved {
+			t.Fatalf("add of %d = %+v, %v", id, result, err)
+		}
+		return result
+	}
+	// The refused add sets the mark: the day counts from here.
+	trakt.set(nil, traktFull)
+	add(11)
+	if !mustStatus(t, s, u.ID).Full {
+		t.Fatal("not marked full")
+	}
+	tries := trakt.tries()
+	clock = clock.Add(24*time.Hour - time.Second)
+	if result := add(10); !result.TraktPending || trakt.tries() != tries {
+		t.Fatalf("add within the day = %+v, %d tries", result, trakt.tries()-tries)
+	}
+	// A day after the mark: one add is sent, here a press on a title that
+	// waits. Trakt refuses it, so it waits and the next is due a day later.
+	clock = clock.Add(time.Second)
+	if result := add(10); !result.TraktPending || trakt.tries() != tries+1 {
+		t.Fatalf("add after a day = %+v, %d tries, want 1", result, trakt.tries()-tries)
+	}
+	if result := add(11); !result.TraktPending || trakt.tries() != tries+1 {
+		t.Fatalf("second add after a day = %+v, %d tries, want 1", result, trakt.tries()-tries)
+	}
+	clock = clock.Add(24*time.Hour - time.Second)
+	if result := add(11); !result.TraktPending || trakt.tries() != tries+1 {
+		t.Fatalf("add within a day of the refused one = %+v, %d tries, want 1", result, trakt.tries()-tries)
+	}
+	if !mustStatus(t, s, u.ID).Full || pendingTraktWrites(t, s, u.ID) != 2 {
+		t.Fatalf("after the refused add: status %+v, %d waiting", mustStatus(t, s, u.ID), pendingTraktWrites(t, s, u.ID))
+	}
+	// The viewer made room on Trakt. The next add that is due is taken:
+	// the mark clears and the other waiting add follows.
+	trakt.set(nil, nil)
+	clock = clock.Add(time.Second)
+	if result := add(11); result.TraktPending || !result.TraktLinked {
+		t.Fatalf("add Trakt took = %+v", result)
+	}
+	if st := mustStatus(t, s, u.ID); st.Full || st.WriteError != "" {
+		t.Fatalf("an accepted add left the status %+v", st)
+	}
+	s.traktFlushes.Wait()
+	want := []string{fmt.Sprintf("1:%d:true", core.MovieKey(11)), fmt.Sprintf("1:%d:true", core.MovieKey(10))}
+	if got := trakt.written(); !slices.Equal(got, want) || pendingTraktWrites(t, s, u.ID) != 0 {
+		t.Fatalf("writes = %v, want %v; %d waiting", got, want, pendingTraktWrites(t, s, u.ID))
+	}
+	// A list marked full again starts a new day.
+	trakt.set(nil, traktFull)
+	if _, err := s.Mutate(ctx, u, core.MovieKey(10), false, MembershipWrite); err != nil {
+		t.Fatal(err)
+	}
+	add(10)
+	tries = trakt.tries()
+	clock = clock.Add(24*time.Hour - time.Second)
+	if add(11); trakt.tries() != tries {
+		t.Fatalf("add within a day of the new mark: %d tries", trakt.tries()-tries)
+	}
+}
+
+// Two adds made at the same moment after the day send one request.
+func TestTraktFullListDailyAddIsSentOnce(t *testing.T) {
+	s, trakt := traktSyncSetup(t, Settings{Enabled: true, Trakt: true, CheckHours: 6})
+	ctx := context.Background()
+	u := &core.User{ID: 1}
+	clock := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s.o.Now = func() time.Time { return clock }
+	trakt.set(nil, traktFull)
+	if _, err := s.Mutate(ctx, u, core.MovieKey(11), true, MembershipWrite); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Mutate(ctx, u, core.MovieKey(11), false, MembershipWrite); err != nil {
+		t.Fatal(err)
+	}
+	tries := trakt.tries()
+	clock = clock.Add(24 * time.Hour)
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for _, key := range []core.RatingKey{core.MovieKey(10), core.MovieKey(11)} {
+		go func() {
+			<-start
+			result, err := s.Mutate(ctx, u, key, true, MembershipWrite)
+			if err == nil && !result.TraktPending {
+				err = fmt.Errorf("add of %s on a full list = %+v", key, result)
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := trakt.tries() - tries; got != 1 {
+		t.Fatalf("%d adds were sent, want 1", got)
+	}
+	if !mustStatus(t, s, u.ID).Full || pendingTraktWrites(t, s, u.ID) != 2 {
+		t.Fatalf("status %+v, %d waiting", mustStatus(t, s, u.ID), pendingTraktWrites(t, s, u.ID))
+	}
+}
+
 // A waiting add that meets the limit again sets the mark again; it and the
 // changes after it keep waiting.
 func TestTraktFlushStopsWhenTheListIsFullAgain(t *testing.T) {

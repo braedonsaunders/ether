@@ -19,7 +19,29 @@ CREATE TABLE watchlist_trakt_status(
 	write_error_at INTEGER NOT NULL DEFAULT 0, list_full INTEGER NOT NULL DEFAULT 0
 );
 `)
+	// full_add_at is when the list was marked full or, later, when the last
+	// add was let through to Trakt while it was (traktFullAddDue).
+	store.Register(traktStatusTable, 2, `ALTER TABLE watchlist_trakt_status ADD COLUMN full_add_at INTEGER NOT NULL DEFAULT 0;`)
 	store.RegisterViewerTable(traktStatusTable, traktStatusTable, "user_id", store.ViewerMergeDrop)
+}
+
+// traktFullAddEvery is how often one add is sent to Trakt while the viewer's
+// Trakt watchlist is marked full. It finds out, without knowing Trakt's
+// limit, that the viewer made room on Trakt.
+const traktFullAddEvery = 24 * time.Hour
+
+// traktFullAddDue reports whether an add may be sent to Trakt although the
+// viewer's list is marked full, and takes that turn: at most one add is let
+// through per traktFullAddEvery, counted from the mark or from the last add
+// let through. Of two adds made at once only one gets the turn.
+func traktFullAddDue(ctx context.Context, tx *sql.Tx, uid int64, now time.Time) (bool, error) {
+	res, err := tx.ExecContext(ctx, `UPDATE watchlist_trakt_status SET full_add_at=? WHERE user_id=? AND list_full<>0 AND full_add_at<=?`,
+		now.Unix(), uid, now.Add(-traktFullAddEvery).Unix())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 // traktStatus is the outcome of the last watchlist write Ether sent to a
@@ -69,7 +91,7 @@ func (s *Service) recordTraktWrite(ctx context.Context, userID int64, writeErr e
 		}
 		if err == nil {
 			var res sql.Result
-			res, err = s.db.ExecContext(ctx, `UPDATE watchlist_trakt_status SET write_error='',write_error_at=0,list_full=0
+			res, err = s.db.ExecContext(ctx, `UPDATE watchlist_trakt_status SET write_error='',write_error_at=0,list_full=0,full_add_at=0
 				WHERE user_id=? AND (write_error<>'' OR list_full<>0)`, userID)
 			if err == nil && wasFull {
 				var n int64
@@ -79,9 +101,13 @@ func (s *Service) recordTraktWrite(ctx context.Context, userID int64, writeErr e
 		}
 	case errors.Is(writeErr, core.ErrTraktWatchlistFull):
 		full = true
-		_, err = s.db.ExecContext(ctx, `INSERT INTO watchlist_trakt_status(user_id,write_error,write_error_at,list_full) VALUES(?,?,?,1)
-			ON CONFLICT(user_id) DO UPDATE SET write_error=excluded.write_error,write_error_at=excluded.write_error_at,list_full=1`,
-			userID, writeErr.Error(), s.o.Now().Unix())
+		// The day until the next add is let through counts from the mark; a
+		// refusal while marked leaves it as traktFullAddDue set it.
+		now := s.o.Now().Unix()
+		_, err = s.db.ExecContext(ctx, `INSERT INTO watchlist_trakt_status(user_id,write_error,write_error_at,list_full,full_add_at) VALUES(?,?,?,1,?)
+			ON CONFLICT(user_id) DO UPDATE SET write_error=excluded.write_error,write_error_at=excluded.write_error_at,
+			full_add_at=CASE WHEN watchlist_trakt_status.list_full=0 THEN excluded.full_add_at ELSE watchlist_trakt_status.full_add_at END,list_full=1`,
+			userID, writeErr.Error(), now, now)
 	default:
 		err = s.db.QueryRowContext(ctx, `INSERT INTO watchlist_trakt_status(user_id,write_error,write_error_at) VALUES(?,?,?)
 			ON CONFLICT(user_id) DO UPDATE SET write_error=excluded.write_error,write_error_at=excluded.write_error_at

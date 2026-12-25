@@ -135,7 +135,7 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		}
 	}
 
-	var added, full bool
+	var added, full, fullAddDue bool
 	if add {
 		added, err = s.storeAdd(ctx, tx, u.ID, manualWrite, key, string(raw))
 	} else {
@@ -165,6 +165,11 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 			}
 			push = false
 		}
+		if push && full && writesOn {
+			if fullAddDue, err = traktFullAddDue(ctx, tx, u.ID, s.o.Now()); err != nil {
+				return result, err
+			}
+		}
 	}
 	var revision string
 	if push {
@@ -172,7 +177,7 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		if err != nil {
 			return result, err
 		}
-		if add && full && writesOn {
+		if add && full && writesOn && !fullAddDue {
 			// This add is not sent now (see below). It keeps its place among
 			// the waiting changes, which go out oldest attempt first.
 			if _, err := tx.ExecContext(ctx, `UPDATE watchlist_trakt_writes SET last_attempt=? WHERE user_id=? AND item_key=? AND revision=?`,
@@ -198,10 +203,11 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	// are on again.
 	switch {
 	case !push || !writesOn:
-	case add && full:
+	case add && full && !fullAddDue:
 		// The viewer's Trakt watchlist is known to be full: the add waits
-		// without asking Trakt. A removal is sent, as the one change that
-		// can clear the mark.
+		// without asking Trakt. A removal is sent, as a change that can
+		// clear the mark, and so is one add a day (traktFullAddDue), which
+		// finds out that the viewer made room on Trakt.
 		result.TraktLinked, result.TraktPending = true, true
 	default:
 		var pushErr error
@@ -307,9 +313,10 @@ func queueTraktWrite(ctx context.Context, tx *sql.Tx, uid int64, key core.Rating
 //
 // While the viewer's Trakt watchlist is full (Trakt answered HTTP 420), a
 // change that fails stays waiting, add or removal, and is not retried, and
-// Mutate does not send a new add at all. The first write Trakt takes for the
-// viewer, a removal, clears the mark and sends what waits
-// (flushTraktWritesLater). Nothing is sent while Trakt watchlists are
+// Mutate sends a new add only once a day (traktFullAddDue): the others wait
+// without asking. The first write Trakt takes for the viewer, a removal or
+// that add, clears the mark and sends what waits (flushTraktWritesLater). An
+// add Trakt refuses waits, and the next one is due a day later. Nothing is sent while Trakt watchlists are
 // off for the household.
 func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid int64, key core.RatingKey, revision string) (linked, pending bool, err error) {
 	if on, err := s.traktWritesOn(ctx); err != nil || !on {
