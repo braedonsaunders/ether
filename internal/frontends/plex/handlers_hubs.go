@@ -1473,11 +1473,18 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		})
 		return homeBuild{mc: &mc, served: served, outcome: outcome}
 	}
+	liveRead := !homeWants(ctx, liveRowsID)
+	if !liveRead {
+		var err error
+		if live, liveRead, err = s.liveHomeFirst(ctx, r, count); err != nil {
+			return homeBuild{mc: mc, err: err}
+		}
+	}
 	paintedRows := s.paintHomeRows(ctx, pr, 0, pages, homeRowGroups(ctx, places), prepare)
 	if wholeHome(ctx) {
 		playlist, hasPlaylist = s.playlistsHomePart(ctx, pr, count)
 	}
-	if homeWants(ctx, liveRowsID) {
+	if !liveRead {
 		var err error
 		if live, err = s.liveHomePart(ctx, r, count); err != nil {
 			return homeBuild{mc: mc, err: err}

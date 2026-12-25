@@ -279,6 +279,30 @@ func (s *Server) liveHomePart(ctx context.Context, r *http.Request, count int) (
 	return rows, err
 }
 
+// liveHomeFirst reads the Live now rows before the titles are painted: a few short
+// reads, which a slow screen would otherwise come to when its time is up. They have a
+// quarter of the time. read is false when that was not enough, and liveHomePart tries
+// again behind the titles.
+func (s *Server) liveHomeFirst(ctx context.Context, r *http.Request, count int) (rows []model.Hub, read bool, err error) {
+	part, cancel, keep := ctx, context.CancelFunc(func() {}), func() {}
+	if steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps); steps != nil && !steps.end.IsZero() {
+		all := steps.end.Sub(steps.started)
+		until := steps.end.Add(min(homeCutBefore, all/3) / 2) // as for the last part
+		if quarter := time.Now().Add(all / 4); quarter.Before(until) {
+			until = quarter
+		}
+		part, cancel = context.WithDeadline(ctx, until)
+		part, _, keep = responseexpiry.Fork(part)
+	}
+	defer cancel()
+	rows, err = s.liveHomeRows(r.WithContext(part), count)
+	if part.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	keep()
+	return rows, true, err
+}
+
 // playlistsHomePart is the same for the row of playlists.
 func (s *Server) playlistsHomePart(ctx context.Context, pr *Request, count int) (model.Hub, bool) {
 	part, done, ok := homePart(ctx)
