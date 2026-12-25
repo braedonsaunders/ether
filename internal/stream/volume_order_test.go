@@ -422,6 +422,10 @@ func TestNamesAreTakenBackInAnyOrder(t *testing.T) {
 			if name := pf.Name(); name != "second.rar" {
 				t.Errorf("the name of the second is gone: %s", name)
 			}
+			second.takeBack()
+			if identityOf(pf.file) != was {
+				t.Errorf("a name stays that both have taken back: %s %+v", pf.Name(), pf.file.Info)
+			}
 		} else {
 			second.takeBack()
 			if name := pf.Name(); name != "first.rar" {

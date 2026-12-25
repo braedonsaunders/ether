@@ -183,6 +183,14 @@ func (b *builder) takeBack() {
 			if pf.identifiedBy == b.identified {
 				pf.identify(was.fileIdentitySnapshot)
 				pf.identifiedBy = was.by
+				continue
+			}
+			// Somebody has identified it since. What they would put back is this.
+			for later := pf.identifiedBy; later != nil; later = later.was[pf].by {
+				if later.was[pf].by == b.identified {
+					later.was[pf] = was
+					break
+				}
 			}
 		}
 		b.identified = nil
