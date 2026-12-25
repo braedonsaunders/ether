@@ -178,9 +178,9 @@ func memberGeneration(ctx context.Context, q interface {
 	return n, err
 }
 
-// syncKeptSource writes where the members of a source are not those wanted, or to say
-// that it was compared when nothing has for a while. before is their generation from
-// before wanted was read.
+// syncKeptSource writes where the members of a source, or what is said about them, are not
+// as wanted, and nothing where they are. before is their generation from before wanted was
+// read.
 func (a *App) syncKeptSource(ctx context.Context, id string, wanted []core.RatingKey, before int64, limit time.Duration) (changed bool, err error) {
 	db := store.WorkDB(ctx, a.db)
 	stored, err := a.sourceMembers(ctx, id)
@@ -200,9 +200,10 @@ func (a *App) syncKeptSource(ctx context.Context, id string, wanted []core.Ratin
 	}
 	changed = len(added)+len(removed) > 0
 	var refreshed int64
+	var count int
 	var trouble string
-	_ = db.QueryRowContext(ctx, `SELECT refreshed,last_error FROM libraries_catalogue_state WHERE source_id=?`, id).Scan(&refreshed, &trouble)
-	if !changed && trouble == "" && time.Since(time.Unix(refreshed, 0)) < keptLibraryIdle/2 {
+	_ = db.QueryRowContext(ctx, `SELECT refreshed,item_count,last_error FROM libraries_catalogue_state WHERE source_id=?`, id).Scan(&refreshed, &count, &trouble)
+	if !changed && refreshed > 0 && count == len(wanted) && trouble == "" {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
@@ -212,14 +213,14 @@ func (a *App) syncKeptSource(ctx context.Context, id string, wanted []core.Ratin
 		return false, err
 	}
 	defer tx.Rollback()
+	dialect := store.DialectOf(a.db)
+	if err := store.LockKey(ctx, dialect, tx, "catalogue-members:"+id); err != nil {
+		return false, err
+	}
+	if now, err := memberGeneration(ctx, tx, id); err != nil || now != before {
+		return false, cmp.Or(err, errKeptOvertaken)
+	}
 	if changed {
-		dialect := store.DialectOf(a.db)
-		if err := store.LockKey(ctx, dialect, tx, "catalogue-members:"+id); err != nil {
-			return false, err
-		}
-		if now, err := memberGeneration(ctx, tx, id); err != nil || now != before {
-			return false, cmp.Or(err, errKeptOvertaken)
-		}
 		if err := writeCatalogueKeys(ctx, tx, dialect, id, added, removed); err != nil {
 			return false, err
 		}
@@ -249,12 +250,21 @@ func (a *App) sourceMembers(ctx context.Context, id string) (map[core.RatingKey]
 	return out, rows.Err()
 }
 
-// fillKeptOnce fills the kept sources among ids that no library had yet, for a preview.
-// It does not wait for a comparison that is running.
+// fillKeptOnce compares the kept sources among ids that nobody follows, for a preview:
+// those that no library has now, and those that were not filled yet. It does not wait for a
+// comparison that is running.
 func (a *App) fillKeptOnce(ctx context.Context, ids []string) {
-	ids = slices.DeleteFunc(keptSourcesOf(ids), func(id string) bool {
+	if ids = keptSourcesOf(ids); len(ids) == 0 {
+		return
+	}
+	libs, err := a.libraries.ListCurrent(ctx)
+	if err != nil {
+		a.log.Warn("the kept titles of a library to be were not read", "error", err)
+		return
+	}
+	ids = slices.DeleteFunc(ids, func(id string) bool {
 		var known int
-		return a.db.QueryRowContext(ctx, `SELECT 1 FROM libraries_catalogue_state WHERE source_id=?`, id).Scan(&known) == nil
+		return slices.ContainsFunc(libs, func(lib core.Library) bool { return slices.Contains(lib.Sources, id) }) && a.db.QueryRowContext(ctx, `SELECT 1 FROM libraries_catalogue_state WHERE source_id=?`, id).Scan(&known) == nil
 	})
 	if len(ids) == 0 || !a.keptSyncMu.TryLock() {
 		return
@@ -274,14 +284,14 @@ func withoutKeptLibraries(ctx context.Context) context.Context {
 }
 
 // withoutKept answers for a library of kept titles, by what else it has, where the
-// context asks for that.
+// context asks for that. A library that cannot be read does not have it.
 func (l *libraryProfiles) withoutKept(ctx context.Context, t *core.Title, id core.LibraryID) (in, known bool) {
 	if ctx.Value(withoutKeptKey{}) == nil {
 		return false, false
 	}
 	lib, err := l.app.libraries.Get(ctx, id)
 	if err != nil || !slices.ContainsFunc(lib.Sources, core.IsKeptCatalogueSource) {
-		return false, false
+		return false, err != nil
 	}
 	rest, some := lib.WithoutKept()
 	if some {

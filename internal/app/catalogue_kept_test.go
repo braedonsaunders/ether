@@ -22,6 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -125,12 +126,13 @@ func (w *keptWorld) libraryNow(id core.LibraryID) core.Library {
 	return lib
 }
 
-func (w *keptWorld) shown(ctx context.Context, lib core.Library, f core.Filter) (keys []core.RatingKey) {
+func (w *keptWorld) shown(ctx context.Context, lib core.Library, f core.Filter) []core.RatingKey {
 	w.t.Helper()
-	filter := libraryScopeFilter(lib, f)
-	if f.Type != "" {
-		filter.Type = f.Type
-	}
+	return w.browse(ctx, libraryScopeFilter(lib, f))
+}
+
+func (w *keptWorld) browse(ctx context.Context, filter core.Filter) (keys []core.RatingKey) {
+	w.t.Helper()
 	page, err := w.catalog.Browse(ctx, core.BrowseQuery{Filter: filter, Limit: 50})
 	if err != nil {
 		w.t.Fatal(err)
@@ -197,10 +199,33 @@ func TestKeptLibraryIsAView(t *testing.T) {
 		}
 		return out
 	}
-	made := changes()
+	state := func() (out []string) {
+		t.Helper()
+		for _, id := range []string{core.KeptMovies, core.KeptMoviesHere, core.KeptShowsHere} {
+			var refreshed, count int64
+			var trouble string
+			if err := w.db.QueryRowContext(t.Context(), `SELECT refreshed,item_count,last_error FROM libraries_catalogue_state WHERE source_id=?`, id).Scan(&refreshed, &count, &trouble); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, fmt.Sprint(refreshed, count, trouble))
+		}
+		return out
+	}
+	w.exec(`UPDATE libraries_catalogue_state SET refreshed=1`) // long ago
+	made, said := changes(), state()
 	w.sync()
+	if !slices.Equal(changes(), made) || !slices.Equal(state(), said) {
+		t.Errorf("written though nothing changed: %v, %v", said, state())
+	}
+	w.exec(`UPDATE libraries_catalogue_state SET item_count=9,last_error='no'`)
+	w.sync()
+	for i, now := range state() {
+		if !strings.HasSuffix(now, []string{" 2", " 1", " 1"}[i]) {
+			t.Errorf("source %d says %q", i, now)
+		}
+	}
 	if !slices.Equal(changes(), made) {
-		t.Error("members were written though nothing changed")
+		t.Error("members were written though only their number was wrong")
 	}
 	w.exec(`DELETE FROM libraries_catalogue_members`)
 	w.exec(`INSERT INTO libraries_catalogue_members(source_id,key) VALUES(?,?)`, core.KeptMovies, three)
@@ -383,14 +408,16 @@ func TestKeptLibraryIsLikeEveryOther(t *testing.T) {
 				w.keep(key, true)
 			}
 			owner := core.WithCatalogViewer(t.Context(), &core.User{ID: 1, IsOwner: true})
+			// The release mode is asked for a page of the library, and for titles that
+			// something else found in it.
 			shown := func(ctx context.Context, lib core.Library, f core.Filter) (kept []core.RatingKey) {
 				t.Helper()
-				f.Type = lib.MediaType
-				f, err := a.availability.PagingFilter(ctx, f)
+				scope := libraryScopeFilter(lib, f)
+				f, err := a.availability.PagingFilter(ctx, scope)
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, key := range w.shown(ctx, lib, f) {
+				for _, key := range w.browse(ctx, f) {
 					if key == recent || key == old || key == recentShow || key == oldShow {
 						kept = append(kept, key)
 					}
@@ -407,6 +434,23 @@ func TestKeptLibraryIsLikeEveryOther(t *testing.T) {
 				}
 				a.catalog.ConsoleGateChanged()
 			}
+			found := func(ctx context.Context, lib core.Library) (kept []core.RatingKey) {
+				t.Helper()
+				var titles []core.Title
+				for _, key := range []core.RatingKey{recent, old, recentShow, oldShow} {
+					x, err := a.catalog.CachedTitle(ctx, key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if x.Type == lib.MediaType {
+						titles = append(titles, *x)
+					}
+				}
+				for _, x := range a.availability.FilterDiscovery(core.WithLibraryVisibilityScope(ctx, libraryScopeFilter(lib, core.Filter{})), titles) {
+					kept = append(kept, x.Key)
+				}
+				return kept
+			}
 			wantKeys(t, "Movies", shown(owner, w.libraryNow(core.LibraryMovies), core.Filter{}), tc.films...)
 			wantKeys(t, "TV Shows", shown(owner, w.libraryNow(core.LibraryShows), core.Filter{}), tc.shows...)
 			for _, source := range []string{core.KeptMovies, core.KeptMoviesHere, core.KeptShows, core.KeptShowsHere} {
@@ -416,6 +460,7 @@ func TestKeptLibraryIsLikeEveryOther(t *testing.T) {
 					want = tc.shows
 				}
 				wantKeys(t, source, shown(owner, lib, core.Filter{}), want...)
+				wantKeys(t, source+", found otherwise", found(owner, lib), want...)
 				child := core.WithCatalogViewer(t.Context(), &core.User{ID: 5, MaxContentRating: "PG"})
 				wantKeys(t, source+", for a child", shown(child, lib, core.Filter{MaxContentRating: "PG"}))
 				rec := callLibraryAPI(t, w.h, http.MethodPost, "/", map[string]any{"name": "Horror of " + source, "mediaType": typ, "sources": []string{source},
@@ -466,8 +511,11 @@ func TestKeptSourceOvertaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.exec(`INSERT INTO libraries_catalogue_members(source_id,key) VALUES(?,?)`, core.KeptMovies, core.MovieKey(1))
-	if wrote, err := w.syncKeptSource(ctx, core.KeptMovies, nil, before, time.Minute); wrote || !errors.Is(err, errKeptOvertaken) {
-		t.Fatal(wrote, err)
+	// Whether the members differ from what was read, or only their number.
+	for _, wanted := range [][]core.RatingKey{nil, {core.MovieKey(1)}} {
+		if wrote, err := w.syncKeptSource(ctx, core.KeptMovies, wanted, before, time.Minute); wrote || !errors.Is(err, errKeptOvertaken) {
+			t.Fatal(wanted, wrote, err)
+		}
 	}
 	wantKeys(t, "after", w.members(core.KeptMovies), core.MovieKey(1))
 }
@@ -495,8 +543,9 @@ func TestKeptSourceSyncNow(t *testing.T) {
 	}
 }
 
-// A preview of a source that no library had yet fills it, once: the leader has the rest.
-func TestKeptPreviewFillsOnce(t *testing.T) {
+// A preview reads a source anew while no library has it, and leaves one that a library has
+// to the leader.
+func TestKeptPreviewReadsWhatNobodyFollows(t *testing.T) {
 	w := newKeptWorld(t, config.Catalog{})
 	w.keep(core.MovieKey(1), true)
 	preview := func() {
@@ -508,7 +557,14 @@ func TestKeptPreviewFillsOnce(t *testing.T) {
 	wantKeys(t, "another source", w.members(core.KeptMoviesHere))
 	w.keep(core.MovieKey(2), true)
 	preview()
-	wantKeys(t, "after the second", w.members(core.KeptMovies), core.MovieKey(1))
+	wantKeys(t, "after the second", w.members(core.KeptMovies), core.MovieKey(1), core.MovieKey(2))
+	lib := w.library("Kept", core.TypeMovie, core.KeptMovies)
+	w.keep(core.MovieKey(3), true)
+	preview()
+	wantKeys(t, "with a library", w.members(core.KeptMovies), core.MovieKey(1), core.MovieKey(2))
+	callLibraryAPI(t, w.h, http.MethodDelete, fmt.Sprint("/", lib.ID), nil, http.StatusNoContent)
+	preview()
+	wantKeys(t, "without it again", w.members(core.KeptMovies), core.MovieKey(1), core.MovieKey(2), core.MovieKey(3))
 }
 
 // Saving a library waits for no comparison, and neither does its preview: the leader
@@ -841,6 +897,19 @@ func TestKeptLibraryChangesNoProfile(t *testing.T) {
 			t.Errorf("%d would be kept with %q, want %q", key, got, home)
 		}
 	}
+	// Where a library cannot be read, what playing remembers of it is not asked instead.
+	unread, cancel := context.WithCancel(withoutKeptLibraries(ctx))
+	cancel()
+	all, later := a.libraries, time.Now()
+	other, err := libraries.New(ctx, a.db, libraries.Options{Now: func() time.Time { return later }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.libraries, later = other, later.Add(time.Hour) // it reads them again
+	if in, known := a.libProfiles.withoutKept(unread, &core.Title{Key: film, Type: core.TypeMovie}, films.ID); in || !known {
+		t.Errorf("a library that cannot be read: %t, %t", in, known)
+	}
+	a.libraries = all
 	if got := profile(picked); got != "Of the library" {
 		t.Errorf("a title that was picked for the library is kept with %q", got)
 	}
