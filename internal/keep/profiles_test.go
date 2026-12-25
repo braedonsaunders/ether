@@ -193,7 +193,7 @@ func TestProfileGoneRefusesSeasonSearch(t *testing.T) {
 func TestMoveProfilesAtScale(t *testing.T) {
 	const n = 20_000
 	s, db, _ := newTestStore(t)
-	must(db.ExecContext(t.Context(), `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) INSERT INTO keep_titles(title_key,profile,created_at,updated_at) SELECT ?+i,'HD',0,0 FROM n`, n, int64(core.MovieKey(0))))
+	must(db.ExecContext(t.Context(), `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) INSERT INTO keep_titles(title_key,profile,created_at,updated_at) SELECT CAST(? AS BIGINT)+i,'HD',0,0 FROM n`, n, int64(core.MovieKey(0))))
 	for name, read := range map[string]func() error{
 		"what is kept with each": func() error { _, err := s.ProfileUses(t.Context()); return err },
 		"a turn with nothing to do": func() error {
