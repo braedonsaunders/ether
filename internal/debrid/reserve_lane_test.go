@@ -144,7 +144,7 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 		"two viewers of two films, TorBox": {provider: "torbox", perConn: 14, film: 16.5, second: true, apart: true, requests: 50},
 		"another film is read ahead":       {provider: "realdebrid", perConn: 14, film: 31, other: true, requests: 40},
 		"another film is downloaded":       {provider: "realdebrid", perConn: 14, film: 28, download: true, requests: 100},
-		"one connection":                   {provider: "realdebrid", connections: 1, perConn: 14, film: 12, requests: 12, keepsReserve: true},
+		"one connection":                   {provider: "realdebrid", connections: 1, perConn: 14, film: 12, requests: 8, keepsReserve: true},
 		"connections faster than films":    {provider: "realdebrid", perConn: 60, film: 28, requests: 24, keepsReserve: true},
 	} {
 		t.Run(name, func(t *testing.T) {

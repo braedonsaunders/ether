@@ -360,8 +360,9 @@ func (f *remoteFile) reserveRequest() int64 {
 // the player asks for no more before the end of his range. Until then the last of
 // them runs alone while connections are free that the film needs.
 func (f *remoteFile) reservePast(ctx context.Context, idx, end int64) {
-	// With several viewers a free connection belongs to the one who has less.
-	if f.isRateLimited() || !f.slowConnections() || f.e.directRanges.Load() > 1 {
+	// With one connection none is free. With several viewers a free one belongs to
+	// the one who has less.
+	if limit, _, _ := f.directCapacity(); limit < 2 || f.isRateLimited() || !f.slowConnections() || f.e.directRanges.Load() > 1 {
 		return
 	}
 	f.bmu.Lock()
