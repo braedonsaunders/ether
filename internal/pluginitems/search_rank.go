@@ -102,7 +102,7 @@ func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy T
 		rankArgs = append(rankArgs, bonusArgs...)
 	}
 	if global {
-		score = "MIN(1," + score + ")*0.82"
+		score = fmt.Sprintf("MIN(1,%s)*%v", score, core.PluginSearchDiscount)
 	}
 	return core.StoredPluginSearchRank{
 		SQL: "SELECT " + key + " AS key,ether_search_name_rank(?,i.title,i.year) AS name_rank," +

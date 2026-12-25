@@ -8,6 +8,9 @@ import (
 
 type TitleNameRank = core.TitleNameRank
 
+// PluginSearchScore is a plugin item's score beside films, series and people.
+func PluginSearchScore(score float64) float64 { return core.PluginSearchScore(score) }
+
 const UnmatchedTitleName = core.UnmatchedTitleName
 
 // TitleNameSearch applies the host's whole-title matching rules to candidates

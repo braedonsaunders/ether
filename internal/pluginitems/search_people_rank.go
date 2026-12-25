@@ -56,7 +56,7 @@ func (s *Service) StoredPeopleSearchRanks(ctx context.Context, q SearchQuery, po
 			score = exact
 		}
 		if global {
-			score *= 0.82
+			score *= core.PluginSearchDiscount
 		}
 		arms = append(arms, "SELECT * FROM (SELECT "+key+" AS key,CAST(0 AS INTEGER) AS name_rank,"+
 			"CAST(? AS DOUBLE PRECISION) AS score,"+popularity+" AS popularity FROM plugin_items i WHERE "+where+

@@ -76,3 +76,11 @@ func SearchPluginIndexOrder(t Title) string {
 	return fmt.Sprintf("%s\x01%020d%020d%020d%s", strings.ToLower(t.ParentTitle), t.ParentKey, max(t.Disc, 1),
 		t.ItemIndex, EffectiveSortTitle(t.Title, t.SortTitle))
 }
+
+// PluginSearchScore is a plugin item's score beside the films, series and
+// people of a search in all libraries. In a search of its own library the item
+// keeps its full score.
+func PluginSearchScore(score float64) float64 { return min(1, score) * PluginSearchDiscount }
+
+// PluginSearchDiscount keeps the hundreds of songs called "Home" below Home Alone.
+const PluginSearchDiscount = 0.82

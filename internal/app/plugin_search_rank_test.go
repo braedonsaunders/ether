@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ func TestPluginItemsDoNotLeadASearchByName(t *testing.T) {
 		{Key: core.MovieKey(1), Title: "Home", VoteCount: 4400, Popularity: 8},
 		{Key: core.MovieKey(2), Title: "Home Alone", VoteCount: 13400, Popularity: 120},
 		{Key: core.MovieKey(3), Title: "Home Alone 2: Lost in New York", VoteCount: 11200, Popularity: 60},
+		{Key: core.MovieKey(4), Title: "Harry Potter and the Chamber of Secrets", VoteCount: 22000, Popularity: 90},
 	} {
 		film.Type, film.Released, film.Year = core.TypeMovie, time.Now().Add(-20*365*24*time.Hour), 2005
 		if err := a.catalog.UpsertTitle(ctx, film, true); err != nil {
@@ -60,10 +62,12 @@ func TestPluginItemsDoNotLeadASearchByName(t *testing.T) {
 	}
 	const songs = 150
 	var items []core.KindItem
-	for i := range songs + 1 {
+	for i := range songs + 2 {
 		item := core.KindItem{ID: fmt.Sprint("song-", i), Level: "song", Title: "Home", Year: 2001, Released: 1704067200}
 		if i == songs {
 			item.Title = "Quiet Lanterns"
+		} else if i > songs {
+			item.Title = "Potter Waltz"
 		}
 		items = append(items, item)
 	}
@@ -163,5 +167,27 @@ func TestPluginItemsDoNotLeadASearchByName(t *testing.T) {
 	call(http.MethodGet, fmt.Sprintf("/library/sections/%d/search?query=home", library), "", map[string]string{"X-Plex-Token": "test-owner", "X-Plex-Client-Identifier": "p"}, &section)
 	if n := len(section.MediaContainer.Metadata); n != songs {
 		t.Errorf("Plex finds %d songs in the library, want %d", n, songs)
+	}
+	// Plex sorts by the score of each result. A song whose name starts with the
+	// word does not outrank the film that has it further on.
+	var hubs struct {
+		MediaContainer struct {
+			Hub []struct {
+				Metadata []struct {
+					Title string
+					Score string
+				}
+			}
+		}
+	}
+	call(http.MethodGet, "/hubs/search?query=potter&limit=10", "", map[string]string{"X-Plex-Token": "test-owner", "X-Plex-Client-Identifier": "p"}, &hubs)
+	scores := map[string]float64{}
+	for _, hub := range hubs.MediaContainer.Hub {
+		for _, item := range hub.Metadata {
+			scores[item.Title], _ = strconv.ParseFloat(item.Score, 64)
+		}
+	}
+	if film, song := scores["Harry Potter and the Chamber of Secrets"], scores["Potter Waltz"]; song == 0 || film <= song {
+		t.Errorf("Plex: the film scores %v, the song %v", film, song)
 	}
 }
