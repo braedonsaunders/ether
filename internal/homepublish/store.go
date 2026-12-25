@@ -295,7 +295,7 @@ func encode(artifact Artifact) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	document := store.PackJSONText(raw, storedLimit, decodedLimit)
+	document := store.PackRepeatedJSONText(raw, storedLimit, decodedLimit)
 	if document == "" {
 		return "", fmt.Errorf("Home output %s exceeds storage limit", artifact.Kind)
 	}
