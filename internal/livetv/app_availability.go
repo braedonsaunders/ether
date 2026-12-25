@@ -55,6 +55,7 @@ type appAvailabilityEntry struct {
 	// schedule wasn't ready. It is repeated in the same way.
 	channelWait bool
 	guideSeen   uint64
+	keptState
 }
 
 // coldChannelKey carries a *bool that filterLineup sets when it leaves out a
@@ -275,7 +276,12 @@ func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key app
 	cache := &s.appAvailability
 	cache.mu.Lock()
 	entry := cache.entries[key]
+	first := entry == nil || !entry.keptRead
 	cache.mu.Unlock()
+	var kept *keptShortlist
+	if first && err == nil {
+		kept = s.loadShortlist(ctx, key)
+	}
 	var last *liveOffer
 	if entry == nil && err == nil {
 		// Without the saved answer the viewer gets the one without a memory.
@@ -293,6 +299,14 @@ func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key app
 	value, check, err := s.readAppAvailabilityLocked(u, key, inputs.revision, last, func(work appAvailabilityWork) {
 		cache.enqueueLocked(func() { s.runAvailabilityCheck(ctx, work, nil) })
 	})
+	if entry := cache.entries[key]; first && entry != nil {
+		if !entry.keptRead && kept != nil {
+			entry.kept = kept
+			kept.fill(&entry.availability)
+			value = entry.availability
+		}
+		entry.keptRead = true
+	}
 	if ahead := ctx.Value(preparedAheadKey{}) != nil; check != nil && !ahead && value.homePending() {
 		s.hurryLocked(ctx, appAvailabilityWork{key, cache.entries[key], check, *u})
 	}
@@ -374,7 +388,11 @@ func (s *Service) readAppAvailabilityLocked(u *core.User, key appAudience, revis
 				return pending, nil, core.ErrPreparing
 			}
 		}
-		entry = &appAvailabilityEntry{revision: revision, offer: last, availability: pending}
+		var state keptState
+		if entry != nil {
+			state = entry.keptState
+		}
+		entry = &appAvailabilityEntry{revision: revision, offer: last, availability: pending, keptState: state}
 	}
 	// A selection waiting on a warming guide is checked again when a guide
 	// is published, never on every read: each check that lands moves the
@@ -535,6 +553,12 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 			core.HomeWorkSettled()
 		}
 	}()
+	var keepList *keptShortlist
+	defer func() {
+		if keepList != nil {
+			s.keepShortlist(ctx, key, *keepList)
+		}
+	}()
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	published := entry.availability
@@ -564,6 +588,18 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 				entry.availability.homeRevision = hex.EncodeToString(sum[:])
 			}
 			entry.availability.visible = true
+		}
+	}
+	switch {
+	case err != nil || !homeReady:
+	case partial && !keep && entry.kept != nil:
+		// What a cold guide leaves out may be in the list from before the start.
+		entry.kept.fill(&entry.availability)
+	case !partial:
+		entry.kept, entry.keptRead = nil, true
+		if s.o.Offers != nil && time.Since(entry.keptAt) >= shortlistKeptEvery {
+			list := shortlistOf(entry.availability)
+			keepList, entry.keptAt = &list, time.Now()
 		}
 	}
 	entry.guideWait = partial
