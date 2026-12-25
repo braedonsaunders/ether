@@ -149,8 +149,8 @@ const (
 	SeasonReplaced   = "replaced"   // somebody else's search took its place, and it stored nothing
 )
 
-// UnaskedNoSource is why no source could be asked when none refused: there is
-// none that is switched on, takes what Keep can add and knows the title.
+// UnaskedNoSource is why no source could be asked when none refused: none of those that the
+// settings leave for it knows the title.
 const UnaskedNoSource = "no-source"
 
 // MissingEpisode is an episode a season is searched for: out since Out, or known
@@ -352,7 +352,7 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 		}
 		known = true
 		delete(at, m.Key) // named twice, it is searched for once
-		if !s.profileThere(e.keep.Profile) {
+		if !e.served {
 			continue // nothing is searched for it, and no try counts
 		}
 		w := waits[m.Key]
@@ -379,7 +379,7 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	auto.notBefore = time.Time{}
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.TitleKey].Compare(due[b.keep.TitleKey]) })
 	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
-	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !s.profileThere(e.keep.Profile) }))
+	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served }))
 	return true, err
 }
 
@@ -409,7 +409,8 @@ func (s *Store) withoutCopy(ctx context.Context, kept []seasonEpisode) ([]season
 // One with an answer counts for those it was ranked for, a person's too. One in
 // the background counts only for those that were due: it is a try for each that it
 // was not ranked for or had no answer for, and when it could ask nobody, nothing
-// for anyone. With nothing found and a source missing it is a try too, unless there was
+// for anyone. Neither counts for one whose profile has no source of torrents: a person's can
+// still list NZBs for it. With nothing found and a source missing it is a try too, unless there was
 // one before: such a search is repeated once.
 func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd, same []seasonEpisode, at time.Time) (map[core.RatingKey]SeasonWait, error) {
 	out := map[core.RatingKey]SeasonWait{}
@@ -426,7 +427,7 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 		}
 	}
 	for _, e := range same {
-		if e.reached && end.answered() && (end.auto == nil || end.auto.due(e)) {
+		if e.reached && e.served && end.answered() && (end.auto == nil || end.auto.due(e)) {
 			w := waits[e.keep.TitleKey].settled()
 			out[e.keep.TitleKey] = w.after(!e.lacked || w.Tries > 0, at)
 		}

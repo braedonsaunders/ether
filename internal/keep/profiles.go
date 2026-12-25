@@ -40,6 +40,30 @@ func (s *Store) SetProfiles(there func(string) bool) {
 	s.changes.mu.Unlock()
 }
 
+// SetSeasonSources gives the store what tells whether the settings leave a profile, by its
+// name, a source that can have torrents, which are all that a season is searched for.
+// known is false if there is no profile of that name.
+func (s *Store) SetSeasonSources(of func(profile string) (has, known bool)) {
+	s.changes.mu.Lock()
+	s.changes.sources = of
+	s.changes.mu.Unlock()
+}
+
+// seasonSources is the one answer to whether a season can be searched for titles with the
+// profile, by its name: which sources there are is a question about a profile, and not
+// about the household. known is false while no profile has that name, also when it leads to
+// another one: nothing is searched for its titles before they have that. What the store
+// was not told of does not stand in the way.
+func (s *Store) seasonSources(profile string) (has, known bool) {
+	s.changes.mu.Lock()
+	of := s.changes.sources
+	s.changes.mu.Unlock()
+	if known = s.profileThere(profile); of == nil || !known {
+		return true, known
+	}
+	return of(profile)
+}
+
 // ProfileUses counts what is kept with each profile, by name.
 func (s *Store) ProfileUses(ctx context.Context) (out []ProfileUse, err error) {
 	if ok, err := s.applied(ctx, "keep", 1); err != nil || !ok {
@@ -76,15 +100,6 @@ func (s *Store) profileThere(name string) bool {
 	there := s.changes.profile
 	s.changes.mu.Unlock()
 	return there == nil || there(name)
-}
-
-func (s *Store) profileIsThere(ctx context.Context, keep int64) (bool, error) {
-	var name string
-	err := s.db.QueryRowContext(ctx, `SELECT profile FROM keep_titles WHERE id=?`, keep).Scan(&name)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return s.profileThere(name), err
 }
 
 // ProfilesGone are the uses of names that are no profile's any more.

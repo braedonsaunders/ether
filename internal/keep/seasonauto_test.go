@@ -267,6 +267,43 @@ func TestSeasonAutoOutcomes(t *testing.T) {
 	}
 }
 
+// A person's search of a season counts for the episodes that it could find something for.
+func TestSeasonPressWithoutASource(t *testing.T) {
+	f := newAutoFixture(t)
+	f.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "only Usenet", true })
+	f.profile(2, "only Usenet")
+	f.press(1)
+	if one, two := f.wait(1), f.wait(2); one.Searches != 1 || two.Searches+two.Tries != 0 {
+		t.Errorf("counted %+v and %+v", one, two)
+	}
+}
+
+// Of a season with episodes of two profiles those are left out whose own has no source of
+// torrents, due or beside: they are not asked for and not counted, and are due as before
+// once there is a source.
+func TestSeasonAutoWithoutASource(t *testing.T) {
+	f := newAutoFixture(t)
+	without := true
+	f.s.SetSeasonSources(func(profile string) (bool, bool) { return !without || profile != "only Usenet", true })
+	f.keep(3)
+	f.profile(2, "only Usenet")
+	f.profile(3, "only Usenet")
+	if got := f.auto(2); got.Started || len(f.asked) != 0 {
+		t.Errorf("alone: %+v, asked for %v", got, f.asked)
+	}
+	if got := f.auto(1, 2); !got.Started || !slices.Equal(got.Ranked, seasonEps(1)) || !slices.Equal(got.NotRanked, seasonEps(2)) || len(f.asked) != 1 || !slices.Equal(f.asked[0], []int{1}) {
+		t.Errorf("%+v, asked for %v", got, f.asked)
+	}
+	if one, two := f.wait(1), f.wait(2); one.Searches != 1 || two.Searches+two.Tries != 0 {
+		t.Errorf("counted %+v and %+v", one, two)
+	}
+	without = false
+	f.clock.db = f.clock.db.Add(seasonPace)
+	if got := f.auto(1, 2); !got.Started || !slices.Equal(got.Ranked, seasonEps(2)) || f.wait(2).Searches != 1 {
+		t.Errorf("with a source: %+v, %+v", got, f.wait(2))
+	}
+}
+
 // A search that could ask no source is none of an episode's tries, however
 // often that happens, and is due again when a source can be asked, at the latest
 // after a day. When one can, all the searches are still there.

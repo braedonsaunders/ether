@@ -179,8 +179,11 @@ type seasonEpisode struct {
 	title    *core.Title
 	// ranked and choices are its list as it is stored, empty without one.
 	ranked, choices string
-	reached         bool // the search was ranked for it, be it with nothing found
-	lacked          bool // nothing was found for it, and a source was missing
+	// served: a search in the background can find something for it. Its profile was there
+	// and had a source of torrents when the search began (seasonSources).
+	served  bool
+	reached bool // the search was ranked for it, be it with nothing found
+	lacked  bool // nothing was found for it, and a source was missing
 }
 
 // SeasonCandidates reads the episode's list from its season's last search. It
@@ -749,6 +752,8 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 			if err != nil {
 				return err
 			}
+			has, known := s.seasonSources(e.keep.Profile)
+			e.served = has && known
 			if kept = append(kept, e); pressed != nil && e.keep.TitleKey == pressed.Key {
 				asked = &e
 			}

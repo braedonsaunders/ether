@@ -1163,7 +1163,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 			delete(seasons, id) // a season's search is not for that release
 		}
 	}
-	first, err := s.seasonFirst(ctx, seasons, titles, takes, usenet)
+	first, err := s.seasonFirst(ctx, seasons, titles, takes, usenet, now)
 	if err != nil {
 		return false, err
 	}

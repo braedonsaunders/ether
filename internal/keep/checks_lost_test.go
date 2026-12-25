@@ -293,12 +293,15 @@ func TestSeasonWithoutASource(t *testing.T) {
 			return ListAccounts{Configured: map[string]string{"rd": "cred", UsenetProvider: "set"}}
 		})
 		if h.answer = core.SourceUnused; off {
-			h.seasons.Sources = func() bool { return false }
+			h.sources(func() bool { return false })
 		}
 		sent := len(h.sent)
 		repairs(t, h.s, h.db)
+		if off != (strings.Count(losses(t, h.s), "work") == 3) { // else that takes a search to know
+			t.Fatalf("no source is on %v: %s", off, losses(t, h.s))
+		}
 		h.work()
-		if h.waits(1, 1) != SeasonWaitsNoSource {
+		if !off && h.waits(1, 1) != SeasonWaitsNoSource {
 			t.Fatalf("the season waits for %q", h.waits(1, 1))
 		}
 		h.clock.db = h.clock.db.Add(time.Hour)
@@ -306,6 +309,45 @@ func TestSeasonWithoutASource(t *testing.T) {
 		repairs(t, h.s, h.db)
 		if got := losses(t, h.s); strings.Count(got, "work") != 3 || len(h.sent) != sent {
 			t.Errorf("no source is on %v: %s, sent %v", off, got, h.sent[sent:])
+		}
+	}
+}
+
+// A lost episode whose profile has no source of torrents has its own job at once, which may
+// take an NZB, also where others of its season have one. For those the season goes first.
+func TestLostEpisodeWithoutASourceOfItsOwn(t *testing.T) {
+	for _, tc := range []struct {
+		without []int // the episodes, one of a person's or all
+		own     int   // the jobs of their own
+	}{{[]int{1, 2, 3}, 3}, {[]int{2}, 1}} {
+		h := newHousehold(t)
+		nameTables(t, h.db)
+		h.packLost(3, 0)
+		h.offers = func(core.ListedEpisode) string { return "q:2*" }
+		h.without = map[string]bool{"only Usenet": true}
+		if n := tc.without[0]; tc.own == 1 {
+			h.set(1, n, "only Usenet")
+		} else {
+			h.set(1, 0, "only Usenet")
+		}
+		h.s.IndexList(func() ListAccounts {
+			return ListAccounts{Configured: map[string]string{"rd": "cred", UsenetProvider: "set"}}
+		})
+		searches := len(h.searches)
+		repairs(t, h.s, h.db)
+		for range 2 {
+			h.work()
+			h.clock.db = h.clock.db.Add(time.Hour)
+			h.clock.t = h.clock.db
+			repairs(t, h.s, h.db)
+		}
+		if got := losses(t, h.s); strings.Count(got, "work") != tc.own || strings.Count(got, "ended:") != 3-tc.own || len(h.searches)-searches != min(1, 3-tc.own) {
+			t.Errorf("without a source %v: %s, %d searches", tc.without, got, len(h.searches)-searches)
+		}
+		for _, n := range tc.without {
+			if j := atWork(t, h.s, h.of(1, 1, n).ID); j.Kind != JobPutBack {
+				t.Errorf("episode %d: %+v", n, j)
+			}
 		}
 	}
 }

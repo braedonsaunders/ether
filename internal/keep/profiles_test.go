@@ -311,6 +311,28 @@ func TestSeasonTurnWithoutProfile(t *testing.T) {
 	}
 }
 
+// A name that leads to another profile is no profile's any more: before the titles have the
+// other one nothing is searched for them, and no try counts.
+func TestSeasonTurnBeforeAProfileMoves(t *testing.T) {
+	h := newHousehold(t)
+	h.s.SetSeasonSources(func(name string) (bool, bool) { return true, name != "Old" })
+	h.answersOf = map[string]core.SourceAnswer{"Old": core.SourceFailed} // it is refused
+	k := h.keep(5, 2)
+	h.set(5, 0, "Old")
+	h.work()
+	w := must(h.s.SeasonWaits(t.Context(), k.TitleKey, 1))[core.EpisodeKey(5, 1, 1)]
+	if len(h.searches) != 0 || w.Tries != 0 {
+		t.Errorf("searched %v, %+v", h.searches, w)
+	}
+	check(t, h.s.MoveProfiles(t.Context(), []ProfileMove{{From: "Old", To: "New", Renamed: true}}))
+	h.clock.db = h.clock.db.Add(2 * seasonRetry)
+	h.clock.t = h.clock.db
+	h.work()
+	if len(h.searches) != 1 || h.missing() != 0 {
+		t.Errorf("then searched %v, %d missing", h.searches, h.missing())
+	}
+}
+
 // A title that has a profile in two versions is one title, kept with it as long as any
 // version has it, and one that stands for no version with its first row is not.
 func TestProfileUsesCountTitles(t *testing.T) {

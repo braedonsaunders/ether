@@ -284,8 +284,9 @@ type Store struct {
 
 // changeHook is shared by a store and its transaction views.
 type changeHook struct {
-	repairs RepairEnv         // SetRepairs
-	profile func(string) bool // SetProfiles
+	repairs RepairEnv                      // SetRepairs
+	profile func(string) bool              // SetProfiles
+	sources func(string) (has, known bool) // SetSeasonSources
 	mu      sync.Mutex
 	local   []*func(context.Context)
 	inTx    []*func(context.Context, *sql.Tx) error

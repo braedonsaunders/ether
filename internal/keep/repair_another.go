@@ -67,10 +67,10 @@ func (s *Store) seasonsOf(ctx context.Context, keeps []int64) (map[int64]seasonK
 // job of their own. A season gets torrents alone, by one search for all it misses. So
 // where some account takes them it goes first, and the title's own job, which may
 // take an NZB, follows once the season has searched for it since the loss and has
-// nothing more to do for now, or cannot search because there is no source of torrents
-// to ask. Without Usenet there is only the season, and where
+// nothing more to do for now, or cannot search because the title's profile has no source of
+// torrents, or none that can be asked now. Without Usenet there is only the season, and where
 // there is nothing but Usenet only the title's own job.
-func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, titles map[int64]*lostTitle, takes, usenet bool) (map[int64]bool, error) {
+func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, titles map[int64]*lostTitle, takes, usenet bool, now time.Time) (map[int64]bool, error) {
 	out := map[int64]bool{}
 	for id := range seasons {
 		out[id] = takes || !usenet
@@ -78,18 +78,18 @@ func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, ti
 	if !takes || !usenet || len(seasons) == 0 {
 		return out, nil
 	}
-	noSource := map[seasonKey]bool{}
-	for id, season := range seasons {
-		none, known := noSource[season]
-		if !known {
-			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_seasons WHERE show_key=? AND season=? AND waits=?)`, season.show, season.season, SeasonWaitsNoSource).Scan(&none); err != nil {
-				return nil, err
-			}
-			noSource[season] = none
-		}
-		out[id] = !none
-	}
 	return out, inChunks(slices.Sorted(maps.Keys(seasons)), func(in string, args []any) error {
+		if err := s.each(ctx, `SELECT k.id,k.profile,COALESCE((SELECT q.unasked_until FROM keep_season_candidates c JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season
+ WHERE c.keep_id=k.id AND c.title_key=k.title_key),0) FROM keep_titles k WHERE k.id`+in, func(rows *sql.Rows) error {
+			var id, unasked int64
+			var profile string
+			err := rows.Scan(&id, &profile, &unasked)
+			has, known := s.seasonSources(profile)
+			out[id] = (has || !known) && unasked >= 0 && unasked <= ms(now)
+			return err
+		}, args...); err != nil {
+			return err
+		}
 		// goOn has the counts begin anew when a title goes on.
 		searched, err := s.readIDs(ctx, `SELECT c.keep_id FROM keep_season_candidates c JOIN keep_seasons q ON q.show_key=c.show_key AND q.season=c.season WHERE c.searches>0
  AND q.waits IN ('`+SeasonWaitsDue+`','`+SeasonWaitsRelease+`','`+SeasonWaitsNoSource+`','`+SeasonWaitsSends+`','`+SeasonWaitsAccount+`','`+SeasonWaitsPin+`') AND c.keep_id`+in, args...)

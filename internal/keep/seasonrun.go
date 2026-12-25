@@ -27,8 +27,11 @@ type Seasons struct {
 	AddsOn     func() bool // some account takes an add
 	// Takers are the credentials of the accounts that take adds and can be read,
 	// nil: not known. While they are all full there is no lead (NoRoom).
-	Takers  func() []string
-	Sources func() bool // some source is switched on that can have torrents; nil: yes
+	Takers func() []string
+	// Sources reports whether some profile has a source of torrents; nil: yes. While none
+	// has, a term looks at no season for that. What a season may ask is up to its titles'
+	// profile (Store.SetSeasonSources).
+	Sources func() bool
 	// Known reports whether every live server knows ShowStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
@@ -414,7 +417,6 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		later := t.putOff(ctx, season)
 		return later == nil, errors.Join(err, later)
 	}
-	f.sources = t.Sources == nil || t.Sources()
 	// failed is told of beside what is written, unless the season changed.
 	write := func(at time.Time, waits string, failed error) (bool, error) {
 		st.lookAt, st.waits = at, waits
@@ -508,11 +510,11 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 func (t *Seasons) finds(ctx context.Context, f *seasonFacts) (unread error) {
 	for i := range f.missing {
 		e := &f.missing[i]
-		if at, ok := e.wait.Next(); e.pinned || !ok || at.After(f.now) {
+		if at, ok := e.wait.Next(); e.pinned || e.unserved || !ok || at.After(f.now) {
 			continue
 		}
-		if there, err := t.Store.profileIsThere(ctx, e.KeepID); err != nil || !there {
-			e.find, unread = findsLater, cmp.Or(err, unread) // until a person chooses another one
+		if _, known := t.Store.seasonSources(e.Profile); !known {
+			e.find = findsLater // until it is moved, or a person chooses another one
 			continue
 		}
 		switch ok, err := t.Searchable(ctx, e.TitleKey); {

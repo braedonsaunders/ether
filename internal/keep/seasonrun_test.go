@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // household has kept shows, a leader's term that gets their episodes, and what it
@@ -31,6 +32,8 @@ type household struct {
 	answer core.SourceAnswer
 	// answersOf are how the sources of a profile take part, where these are others (under).
 	answersOf map[string]core.SourceAnswer
+	without   map[string]bool // the profiles that have no source of torrents
+	ranked    []string        // the profiles that each search was for, by episode
 	// ends is how a send ends, "" for a finished item; files whether a torrent
 	// has the episode's.
 	ends  func(release string) string
@@ -78,10 +81,12 @@ func (h *household) term() {
 		}
 		for _, name := range profiles {
 			answer, other := h.answersOf[name]
-			if !other {
+			if h.ranked = append(h.ranked, name); !other {
 				answer = h.answer
 			}
-			core.NoteSourceAnswer(ctx, answer, time.Time{})
+			if !h.without[name] {
+				core.NoteSourceAnswer(ctx, answer, time.Time{})
+			}
 		}
 		first := h.episode[of[0].Title.Key]
 		h.searches = append(h.searches, fmt.Sprint(first.Key.Parent().Parent().TMDB(), "/", first.Season))
@@ -89,7 +94,11 @@ func (h *household) term() {
 		for _, o := range of {
 			e := h.episode[o.Title.Key]
 			r := core.KeepReview{Ranked: true}
-			for _, name := range strings.Fields(h.offers(e)) {
+			offers := h.offers(e)
+			if how, other := h.answersOf[o.Profile]; h.without[o.Profile] || other && how != core.SourceAnswered {
+				offers = ""
+			}
+			for _, name := range strings.Fields(offers) {
 				name, step, _ := strings.Cut(name, ":")
 				var n int
 				fmt.Sscan(strings.Trim(step, "*!"), &n)
@@ -109,9 +118,17 @@ func (h *household) term() {
 		}
 		return out, nil
 	}
+	h.s.SetSeasonSources(func(profile string) (bool, bool) { return !h.without[profile], true })
 	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds }, Takers: func() []string { return []string{"cred"} }, Feeds: h.feeds,
 		Known:      func(context.Context) (bool, error) { return h.known, nil },
 		Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
+}
+
+// sources has the household have a source of torrents, for whatever profile, only while on
+// says so. It holds for this term.
+func (h *household) sources(on func() bool) {
+	h.seasons.Sources = on
+	h.s.SetSeasonSources(func(string) (bool, bool) { return on(), true })
 }
 
 // keep keeps a show with seasons of so many episodes, out for long.
@@ -135,11 +152,19 @@ func (h *household) under(show int64, n int, profile string, answer core.SourceA
 		h.answersOf = map[string]core.SourceAnswer{}
 	}
 	h.answersOf[profile] = answer
+	h.set(show, n, profile)
+}
+
+func (h *household) set(show int64, n int, profile string) {
+	h.t.Helper()
 	first, last := core.EpisodeKey(show, 0, 0), core.EpisodeKey(show+1, 0, 0)-1
 	if n != 0 {
 		first, last = core.EpisodeKey(show, 1, n), core.EpisodeKey(show, 1, n)
 	}
 	must(h.db.ExecContext(h.t.Context(), `UPDATE keep_titles SET profile=? WHERE title_key BETWEEN ? AND ? OR title_key=? AND ?=0`, profile, first, last, core.ShowKey(show), n))
+	if n != 0 { // else the show gives it its own again
+		must(h.db.ExecContext(h.t.Context(), `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,0)`, h.of(show, 1, n).ID, owner2.reason().Reason, owner2.reason().Source))
+	}
 }
 
 // inUse is the one account, by its provider.
@@ -821,7 +846,7 @@ func TestNewSourceStartsOnlyFirstSearches(t *testing.T) {
 			never, restart := n&1 == 0, n&2 != 0 // the source came while no server was there
 			t.Run(fmt.Sprintf("%s, some never had a source %v, restart %v", tc.waits, never, restart), func(t *testing.T) {
 				h, on := newHousehold(t), true
-				h.seasons.Sources = func() bool { return on }
+				h.sources(func() bool { return on })
 				found := h.offers
 				h.offers = func(e core.ListedEpisode) string { return "e1:1" }
 				h.ends = func(string) string { return attemptStalled }
@@ -901,7 +926,7 @@ func TestTermWithManySeasonsThatWait(t *testing.T) {
 	if n := count(); n != shows*seasons || len(h.searches) != 0 || steps != 0 {
 		t.Errorf("%d wait, %d searches, %d steps", n, len(h.searches), steps)
 	}
-	h.seasons.Sources = func() bool { return false }
+	h.sources(func() bool { return false })
 	h.airs(shows, seasons, 2, day(2))
 	h.pass(last)
 	h.work()
@@ -1019,11 +1044,68 @@ func TestSeasonsWhileAllSourcesAreHeld(t *testing.T) {
 	}
 }
 
+// A show whose profile has no source of torrents is not searched for, whatever others of the
+// household have: nobody is asked and nothing counts. Its season says so, and goes on when it
+// gets a source. An episode that a person keeps like that costs its season nothing either.
+func TestSeasonsWithoutSourcesOfTheirOwn(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		alone      bool // it is one episode of three, which a person keeps
+		searches   int  // in thirty days, in which nothing is found
+		waits      string
+		restart    bool
+		searchesTo int // with a source for it
+		missing    int // then, with that of the other show, which rests
+	}{
+		{"a show", false, 0, SeasonWaitsNoSource, false, 1, 1},
+		{"a show, restart", false, 0, SeasonWaitsNoSource, true, 1, 1},
+		{"an episode", true, maxSeasonSearches, SeasonWaitsRelease, false, maxSeasonSearches, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHousehold(t)
+			found := h.offers
+			h.offers = func(core.ListedEpisode) string { return "" }
+			h.without = map[string]bool{"only Usenet": true}
+			k := h.keep(1, 3)
+			if h.set(1, 0, "only Usenet"); tc.alone {
+				h.set(1, 0, "tv")
+				h.set(1, 1, "only Usenet")
+			}
+			other := h.keep(2, 1)
+			h.days(30, k, other)
+			mine := func() (n int) {
+				for _, s := range h.searches {
+					n += store.BoolInt(s == "1/1")
+				}
+				return n
+			}
+			if mine() != tc.searches || len(h.searches) != tc.searches+maxSeasonSearches || slices.Contains(h.ranked, "only Usenet") {
+				t.Errorf("searched %v for %v", h.searches, h.ranked)
+			}
+			if w := must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[core.EpisodeKey(1, 1, 1)]; w.Searches+w.Tries != 0 {
+				t.Errorf("counted %+v", w)
+			}
+			if h.waits(1, 1) != tc.waits {
+				t.Errorf("the season waits for %q", h.waits(1, 1))
+			}
+			if h.offers, h.without = found, nil; tc.restart {
+				h.term()
+			} else {
+				h.seasons.SourceAdded()
+			}
+			h.work()
+			if mine() != tc.searchesTo || h.missing() != tc.missing {
+				t.Errorf("with a source: searched %v, %d missing, waits for %q", h.searches, h.missing(), h.waits(1, 1))
+			}
+		})
+	}
+}
+
 // While no source is switched on nothing is searched, and no account is read.
 func TestSeasonsNoSource(t *testing.T) {
 	h := newHousehold(t)
 	on := false
-	h.seasons.Sources = func() bool { return on }
+	h.sources(func() bool { return on })
 	k := h.keep(1, 3)
 	h.days(3, k)
 	h.want("none", 0, nil, 0, 3)

@@ -196,16 +196,31 @@ func (s *Service) nobodyServes(p *core.SourcePolicy) bool {
 	return !anyone
 }
 
+// keepServes reports whether the settings leave Keep anybody to ask for a title with the
+// stored profile, and anybody who can have torrents. known is false if no profile has that
+// name.
+func (s *Service) keepServes(profile string) (anyone, torrents, known bool) {
+	p, known := core.FindProfile(s.qualityCfg().Profiles, profile)
+	if l, lists := s.indexer.(sourceLister); lists && known {
+		anyone, torrents = l.Serves(s.keepSources(p))
+		return anyone, torrents, true
+	}
+	return true, true, known
+}
+
 // KeepNobodyServes reports whether the settings leave Keep nobody to ask for a title
 // with the stored profile.
 func (s *Service) KeepNobodyServes(profile string) bool {
-	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
-	l, lists := s.indexer.(sourceLister)
-	if !ok || !lists {
-		return false
-	}
-	anyone, torrents := l.Serves(s.keepSources(p))
+	anyone, torrents, _ := s.keepServes(profile)
 	return !torrents && !(anyone && s.keepsNZBs())
+}
+
+// KeepSeasonSources reports whether the settings leave the stored profile a source that
+// Keep can search a season at: one that can have torrents, for a season gets nothing else.
+// known is false if no profile has that name.
+func (s *Service) KeepSeasonSources(profile string) (has, known bool) {
+	_, has, known = s.keepServes(profile)
+	return has, known
 }
 
 // limitsEverybody reports whether p leaves out only what every profile in use does,

@@ -688,22 +688,39 @@ func TestKeepNobodyServes(t *testing.T) {
 		profile, keep *core.ReleaseSources
 		noUsenet      bool // no provider that Keep can save from
 		want          bool
+		noSeason      bool // though somebody may be left, a season is searched at nobody
 	}{
 		{name: "nothing chosen"},
 		{name: "one source", keep: sources("", "tor")},
 		{name: "the one for special things", keep: sources("", "vip")},
-		{name: "Usenet only", keep: sources(core.SourcesUsenet)},
-		{name: "Usenet only without a provider", keep: sources(core.SourcesUsenet), noUsenet: true, want: true},
-		{name: "a deleted indexer", keep: sources("", "gone"), want: true},
-		{name: "the profile takes what Keep does not", profile: sources(core.SourcesUsenet), keep: sources(core.SourcesDebrid), want: true},
-		{name: "the profile alone", profile: sources("", "gone"), want: true},
+		{name: "Usenet only", keep: sources(core.SourcesUsenet), noSeason: true},
+		{name: "Usenet only, by the profile", profile: sources(core.SourcesUsenet), noSeason: true},
+		{name: "one source of NZBs", keep: sources("", "nzb"), noSeason: true},
+		{name: "one of each", keep: sources("", "nzb", "tor")},
+		{name: "Usenet only without a provider", keep: sources(core.SourcesUsenet), noUsenet: true, want: true, noSeason: true},
+		{name: "a deleted indexer", keep: sources("", "gone"), want: true, noSeason: true},
+		{name: "the profile takes what Keep does not", profile: sources(core.SourcesUsenet), keep: sources(core.SourcesDebrid), want: true, noSeason: true},
+		{name: "the profile alone", profile: sources("", "gone"), want: true, noSeason: true},
 	} {
 		h := newSourceHouse(t, nil)
 		h.cfg.Keep = config.Keep{Enabled: true, Versions: []config.KeepVersion{{ID: config.KeepVersionHousehold, Sources: tc.keep}}}
-		h.profile(func(p *core.QualityProfile) { p.Sources = tc.profile })
+		h.profile(func(p *core.QualityProfile) {
+			if p.Name == "1080p" {
+				p.Sources = tc.profile
+			}
+		})
 		h.keepUsenet = func() bool { return !tc.noUsenet }
 		if got := h.KeepNobodyServes("1080p"); got != tc.want {
 			t.Errorf("%s: nobody is left: %v", tc.name, got)
+		}
+		if has, known := h.KeepSeasonSources("1080p"); has == tc.noSeason || !known {
+			t.Errorf("%s: a source for a season: %v, %v", tc.name, has, known)
+		}
+		if has, known := h.KeepSeasonSources("4K"); has == (tc.noSeason && tc.profile == nil) || !known {
+			t.Errorf("%s: a source for a season of another profile: %v, %v", tc.name, has, known)
+		}
+		if _, known := h.KeepSeasonSources("a profile that is gone"); known {
+			t.Errorf("%s: it knows a profile that is gone", tc.name)
 		}
 		if h.KeepNobodyServes("a profile that is gone") {
 			t.Errorf("%s: an unknown profile is nobody's fault", tc.name)
