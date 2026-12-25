@@ -355,6 +355,27 @@ func (f *remoteFile) reserveRequest() int64 {
 	return f.backgroundRun(maxRun)
 }
 
+// reservePast asks for what comes after the player's own requests when they hold
+// block idx, for which the reserve would wait. They end at different times, and
+// the player asks for no more before the end of his range. Until then the last of
+// them runs alone while connections are free that the film needs.
+func (f *remoteFile) reservePast(ctx context.Context, idx, end int64) {
+	// With several viewers a free connection belongs to the one who has less.
+	if f.isRateLimited() || !f.slowConnections() || f.e.directRanges.Load() > 1 {
+		return
+	}
+	f.bmu.Lock()
+	next := idx
+	for next < end && f.flights[next] != nil && f.flights[next].run != nil {
+		next++
+	}
+	open := next > idx && next < end && f.flights[next] == nil && !f.inMemoryLocked(next)
+	f.bmu.Unlock()
+	if open && !f.onDisk(next) {
+		f.startRun(ctx, next, min(f.reserveRequest(), end-next), fetchPrefetch, false)
+	}
+}
+
 // slowConnections reports connections measured to be not clearly faster than
 // the film, so that it takes several of them.
 func (f *remoteFile) slowConnections() bool {
@@ -383,6 +404,7 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 		}
 		idx := next / f.e.block
 		if !f.diskHas(ctx, idx) {
+			f.reservePast(ctx, idx, (end-1)/f.e.block+1)
 			blocks := min(f.reserveRequest(), (end-1)/f.e.block-idx+1)
 			data, err := f.prefetchBlock(ctx, idx, blocks)
 			if errors.Is(err, errRunCancelled) && ctx.Err() == nil {

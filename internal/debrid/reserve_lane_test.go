@@ -292,6 +292,80 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 	}
 }
 
+// The player's own requests end at different times, and he asks for no more
+// before the end of his range. The reserve doesn't wait behind them then: it asks
+// for what comes after them, once, on a connection that would be idle.
+func TestReserveGoesPastThePlayersRequests(t *testing.T) {
+	h := newHarness(t, testBlock, "realdebrid")
+	for _, p := range h.provs {
+		p.files = movieFiles(laneFileSize)
+	}
+	h.cacheEverywhere(testHash)
+	raw, err := h.svc.Acquire(t.Context(), torrentRelease("past"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const mbit = 1e6 / 8
+	for _, tc := range []struct {
+		name  string
+		speed float64 // Mbit/s of one connection, for a film of 28
+		held  int64   // blocks the player's requests hold from block 10 on
+		more  bool    // somebody else plays as well
+		want  int64   // where the reserve asks, 0 for nowhere
+	}{
+		{"behind the last request of a slow line", 14, 4, false, 14},
+		{"nobody holds the block", 14, 0, false, 0},
+		{"one connection is enough", 60, 4, false, 0},
+		{"a free connection is the other viewer's", 14, 4, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cdn := &laneCDN{rate: tc.speed * mbit, pieces: map[int64]bool{}}
+				engine := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: newLaneCache(t), HedgeDelay: -1, HTTPClient: &http.Client{Transport: cdn}})
+				ctx, cancel := context.WithCancel(core.WithReadOrigin(t.Context(), "playback.reserve", "resume"))
+				defer func() {
+					cancel()
+					engine.Close()
+					time.Sleep(10 * time.Second) // requests in flight end
+				}()
+				opened, err := engine.Open(ctx, "past", raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer opened.Close()
+				src := opened.(*httpSource)
+				src.SetPlaybackRate(int64(28 * mbit))
+				f := src.f
+				f.bmu.Lock()
+				f.tput = tc.speed * mbit
+				players := newReserveRun(10)
+				for idx := int64(10); idx < 10+tc.held; idx++ {
+					f.flights[idx] = &blockFlight{run: players, first: 10, done: make(chan struct{})}
+				}
+				f.bmu.Unlock()
+				engine.directRanges.Store(1)
+				if tc.more {
+					engine.directRanges.Store(2)
+				}
+				for range 2 {
+					f.reservePast(ctx, 10, 100)
+				}
+				f.bmu.Lock()
+				defer f.bmu.Unlock()
+				var asked []int64
+				for idx, fl := range f.flights {
+					if fl.reserve != nil && fl.first == idx {
+						asked = append(asked, idx)
+					}
+				}
+				if tc.want == 0 && len(asked) != 0 || tc.want != 0 && (len(asked) != 1 || asked[0] != tc.want) {
+					t.Fatalf("the reserve asks at %v, want %d", asked, tc.want)
+				}
+			})
+		})
+	}
+}
+
 // Blocks that arrive while a direct play takes the reserve back are neither
 // lost nor replaced, and no reader is left waiting.
 func TestReserveTakenBackWhileItsBlocksArrive(t *testing.T) {
