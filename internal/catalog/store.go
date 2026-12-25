@@ -1457,7 +1457,13 @@ func (c *Catalog) upsertSummaryChunks(ctx context.Context, items []upsertItem, a
 	if len(items) == 0 {
 		return c.upsertItems(ctx, nil, after...)
 	}
-	return c.writeSummaryChunks(ctx, len(items), func(ctx context.Context, start, end int) error {
+	return c.writeSummaryChunks(ctx, len(items), func(ctx context.Context, start, end int) {
+		titles := make([]savedTitle, 0, end-start)
+		for _, it := range items[start:end] {
+			titles = append(titles, savedTitle{key: it.t.Key, title: it.t.Title, originalTitle: it.t.OriginalTitle, year: it.t.Year, popularity: it.t.Popularity, votes: it.t.VoteCount})
+		}
+		c.readTitlesAhead(ctx, titles)
+	}, func(ctx context.Context, start, end int) error {
 		var then []func(context.Context, *sql.Tx) error
 		if end == len(items) {
 			then = after

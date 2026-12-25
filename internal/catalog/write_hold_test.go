@@ -94,7 +94,7 @@ func TestProviderBudgetLeavesCatalogueWrites(t *testing.T) {
 	}
 	nested, stopNested := withProviderBudget(spent, time.Hour)
 	defer stopNested()
-	if err := c.writeSummaryChunks(nested, summaryWriteRows+1, func(ctx context.Context, _, _ int) error {
+	if err := c.writeSummaryChunks(nested, summaryWriteRows+1, nil, func(ctx context.Context, _, _ int) error {
 		return ctx.Err()
 	}); err != nil {
 		t.Fatalf("chunked write under nested provider budgets: %v", err)
@@ -109,7 +109,7 @@ func TestProviderBudgetLeavesCatalogueWrites(t *testing.T) {
 // how many each transaction took.
 func writeTitlesOn(t *testing.T, c *Catalog, ctx context.Context, perTitle time.Duration, count int) (sizes []int) {
 	t.Helper()
-	if err := c.writeSummaryChunks(ctx, count, func(ctx context.Context, start, end int) error {
+	if err := c.writeSummaryChunks(ctx, count, nil, func(ctx context.Context, start, end int) error {
 		sizes = append(sizes, end-start)
 		*ctx.Value(writeHeldKey{}).(*time.Duration) += time.Duration(end-start) * perTitle
 		return nil

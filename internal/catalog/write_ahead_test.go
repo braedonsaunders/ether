@@ -1,0 +1,82 @@
+package catalog
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// A chunk of the sync that the disk worked on for long is followed by a rest as long as
+// that. No other write rests, nor a quick one.
+func TestSlowBackgroundWritesRest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Catalog{}
+		background := store.WithSQLiteBackgroundWriter(t.Context())
+		sync := resting(background)
+		for _, v := range []struct {
+			name         string
+			ctx          context.Context
+			worked, rest time.Duration
+		}{
+			{"slow", sync, 3 * time.Second, 3 * time.Second},
+			{"quick", sync, slowChunk, 0},
+			{"a person's", t.Context(), 3 * time.Second, 0},
+			{"another background", background, 3 * time.Second, 0},
+		} {
+			began := time.Now()
+			if err := c.restAfter(v.ctx, v.worked); err != nil || time.Since(began) != v.rest {
+				t.Errorf("%s write: rested %v, %v; want %v", v.name, time.Since(began), err, v.rest)
+			}
+		}
+		stopped, stop := context.WithCancel(sync)
+		stop()
+		if err := c.restAfter(stopped, time.Hour); !errors.Is(err, context.Canceled) {
+			t.Errorf("a rest goes on after its end: %v", err)
+		}
+	})
+}
+
+// Before its turn a sync reads what tells it that a title is as it was. The search's
+// entries of a title are many, and only read when they will move.
+func TestSyncReadsBeforeItsTurn(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("PostgreSQL has more than one writer")
+	}
+	stored := counterMovies(1, 3, "Harbour")
+	if err := c.upsertMany(t.Context(), stored, upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	ahead := func(ctx context.Context, votes int) (facts, search bool) {
+		t.Helper()
+		ctx, stats := store.WithQueryStats(ctx)
+		stats.TrackAllStatements()
+		var titles []savedTitle
+		for _, s := range stored {
+			titles = append(titles, savedTitle{key: s.Key, title: s.Title, year: s.Year, popularity: s.Popularity, votes: s.VoteCount + votes})
+		}
+		titles = append(titles, savedTitle{key: core.MovieKey(999), title: "New"})
+		c.readTitlesAhead(ctx, titles)
+		for _, statement := range stats.Statements() {
+			facts = facts || strings.Contains(statement.SQL, "catalog_release_names")
+			search = search || strings.Contains(statement.SQL, "catalog_search_postings")
+		}
+		return facts, search
+	}
+	background := store.WithSQLiteBackgroundWriter(t.Context())
+	if facts, search := ahead(background, 0); !facts || search {
+		t.Errorf("as they were: read their facts %t, their entries in the search %t", facts, search)
+	}
+	if facts, search := ahead(background, 5000); !facts || !search {
+		t.Errorf("with many more votes: read their facts %t, their entries in the search %t", facts, search)
+	}
+	if facts, _ := ahead(t.Context(), 0); facts {
+		t.Error("somebody's own write reads everything twice")
+	}
+}

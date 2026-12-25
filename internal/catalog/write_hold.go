@@ -227,9 +227,37 @@ func (p *summaryPace) note(titles int, held time.Duration) {
 	p.rows.Store(int64(most))
 }
 
+// slowChunk is what a chunk of the sync takes, reading included, from which on
+// the disk gets a rest after it (restAfter).
+const slowChunk = 50 * time.Millisecond
+
+// restingWriteKey marks a write of the sync, behind which nobody waits. Other background
+// writes can have a person behind them: the details of a page that is open are saved in
+// the same line as those that a refresh brings.
+type restingWriteKey struct{}
+
+func resting(ctx context.Context) context.Context {
+	return context.WithValue(ctx, restingWriteKey{}, true)
+}
+
+// restAfter gives the disk a rest after a chunk of the sync that it worked on for that
+// long. A quick one needs none.
+func (c *Catalog) restAfter(ctx context.Context, worked time.Duration) error {
+	if worked <= slowChunk || ctx.Value(restingWriteKey{}) == nil || store.DialectOf(c.db) != store.SQLite {
+		return nil
+	}
+	if !sleepCtx(ctx, worked) {
+		return ctx.Err()
+	}
+	return nil
+}
+
 // writePaced writes count titles in chunks of at most rows. Before one it calls
-// next, if set.
-func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() error, write func(ctx context.Context, start, end int) error) error {
+// next, if set. On SQLite it then has ahead, if set, read what the chunk needs,
+// which holds nobody up. The sync (resting) rests on a slow disk after each chunk
+// for as long as that worked: the disk is what everybody else waits for, also
+// when nobody waits for the writer.
+func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() error, ahead func(ctx context.Context, start, end int), write func(ctx context.Context, start, end int) error) error {
 	sqlite := store.DialectOf(c.db) == store.SQLite
 	for start, end := 0, 0; start < count; start = end {
 		if next != nil {
@@ -245,16 +273,26 @@ func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() e
 			continue
 		}
 		end = min(start+c.summaryPace.limit(rows), count)
+		began := time.Now()
+		if ahead != nil {
+			ahead(ctx, start, end)
+		}
+		read := time.Since(began)
 		var held time.Duration
 		if err := write(context.WithValue(ctx, writeHeldKey{}, &held), start, end); err != nil {
 			return err
 		}
 		c.summaryPace.note(end-start, held)
+		if end < count {
+			if err := c.restAfter(ctx, read+held); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
-func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(ctx context.Context, start, end int) error) error {
+func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, ahead func(ctx context.Context, start, end int), write func(ctx context.Context, start, end int) error) error {
 	ctx, release := withoutProviderBudget(ctx)
 	defer release()
 	rows := summaryWriteRows
@@ -265,7 +303,7 @@ func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(
 	if small := ctx.Value(chartWriteKey{}) != nil && count <= trendPoolSize; count > 1 && !small {
 		next = func() error { return store.WaitWALBudget(ctx, c.db) }
 	}
-	return c.writePaced(ctx, count, rows, next, write)
+	return c.writePaced(ctx, count, rows, next, ahead, write)
 }
 
 // chartWriteKey marks the write of one trending chart: at most trendPoolSize

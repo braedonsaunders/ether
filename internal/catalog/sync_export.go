@@ -341,6 +341,13 @@ func (w *popWriter) flush(ctx context.Context) error {
 		}
 		return 0
 	})
+	began := time.Now()
+	titles := make([]savedTitle, len(w.pending))
+	for i, u := range w.pending {
+		titles[i] = savedTitle{key: u.key, popularity: u.pop, votes: -1}
+	}
+	w.c.readTitlesAhead(ctx, titles)
+	read := time.Since(began)
 	var started time.Time
 	err := w.c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if started.IsZero() {
@@ -363,9 +370,10 @@ func (w *popWriter) flush(ctx context.Context) error {
 	}
 	w.c.writeGen.Add(1)
 	w.written += len(w.pending)
-	w.limit = nextBatch(w.limit, len(w.pending), time.Since(started), popWriteBatch)
+	held := time.Since(started)
+	w.limit = nextBatch(w.limit, len(w.pending), held, popWriteBatch)
 	w.pending = w.pending[:0]
-	return nil
+	return w.c.restAfter(resting(ctx), read+held)
 }
 
 // promoteKeys makes stored titles browsable that now meet the browse bar
