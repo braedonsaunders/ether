@@ -672,7 +672,8 @@ func (c *Catalog) libraryFacetKeywords(
 		return rows.Err()
 	}
 
-	if upperPrefix := wordRangeEnd(lowerQuery); upperPrefix != "" {
+	if lowerQuery != "" {
+		upperPrefix := wordRangeEnd(lowerQuery)
 		if err := collectSkip(`WITH RECURSIVE d(v) AS (
 			SELECT (SELECT keyword FROM catalog_keywords WHERE keyword >= ? AND keyword < ? ORDER BY keyword ASC LIMIT 1)
 			UNION ALL
