@@ -885,22 +885,29 @@ function LiveTVNow({ detail, onClose }: { detail: PluginDetail; onClose: () => v
         setSource(src);
         if (!src) return;
         const now = new Date();
-        const to = new Date(now.getTime() + 3 * 3600_000);
-        const [channels, guide] = await Promise.all([
-          apiFetch<LiveChannel[]>("/livetv/channels"),
-          apiFetch<Programme[]>(
-            `/livetv/guide?from=${encodeURIComponent(now.toISOString())}&to=${encodeURIComponent(to.toISOString())}`,
-          ).catch(() => [] as Programme[]),
-        ]);
+        const until = new Date(now.getTime() + 3 * 3600_000);
+        const channels = await apiFetch<LiveChannel[]>("/livetv/channels");
+        const mine = channels
+          .filter((c) => c.sourceId === src.id && c.enabled)
+          .sort((a, b) => Number(a.number) - Number(b.number));
+        if (!mine.length) {
+          if (live) setRows([]);
+          return;
+        }
+        const ids = mine
+          .slice(0, 64)
+          .map((c) => c.id)
+          .join(",");
+        const guide = await apiFetch<Programme[]>(
+          `/livetv/guide?from=${encodeURIComponent(now.toISOString())}&until=${encodeURIComponent(until.toISOString())}&channels=${encodeURIComponent(ids)}`,
+          { method: "POST" },
+        ).catch(() => [] as Programme[]);
         const byChannel = new Map<string, Programme[]>();
         for (const p of guide) {
           const list = byChannel.get(p.channelId) ?? [];
           list.push(p);
           byChannel.set(p.channelId, list);
         }
-        const mine = channels
-          .filter((c) => c.sourceId === src.id && c.enabled)
-          .sort((a, b) => Number(a.number) - Number(b.number));
         const out: GuideChannel[] = [];
         for (const c of mine) {
           const progs = (byChannel.get(c.id) ?? []).sort((a, b) => a.start.localeCompare(b.start));
