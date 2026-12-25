@@ -221,3 +221,32 @@ func TestEncodeBehind(t *testing.T) {
 		})
 	}
 }
+
+// An encoder that is held back because it is far enough ahead is not slow,
+// whatever FFmpeg's own figure since its start says.
+func TestHeldEncoderIsNotBehind(t *testing.T) {
+	const second = time.Second
+	f := newEncodeSpeedFixture(core.ProtocolHLS)
+	at, out := 2*second, 4*second
+	f.sample(at, out)
+	for range 5 {
+		at, out = at+2*second, out+4*second // twice as fast as it plays
+		f.sample(at, out)
+		f.r.paused = true
+		for range 4 {
+			at += second
+			f.sample(at, out)
+			if !f.s.m.roomForPreviewAhead() {
+				t.Fatalf("no room for a preview after %s, held back", at)
+			}
+		}
+		f.r.paused, f.r.speedSampler = false, encodeSpeedSampler{}
+		at, out = at+second/2, out+second
+		f.sample(at, out)
+	}
+	at, out = at+2*second, out+4*second
+	f.sample(at, out)
+	if own := float64(out) / float64(at); own >= ladderAdmissionSpeed || !f.s.m.roomForPreviewAhead() {
+		t.Errorf("FFmpeg says %.2f times, room: %v", own, f.s.m.roomForPreviewAhead())
+	}
+}
