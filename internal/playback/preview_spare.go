@@ -21,7 +21,7 @@ const (
 	spareBlocked   = 2 * time.Second  // a read of a play that waits longer is in trouble
 	spareSpeed     = 1.25             // times the film's own rate
 	spareSpeedSpan = 6 * time.Second  // of delivery that says how fast the source is
-	spareGap       = 5 * time.Second  // from one request to the next, whatever title they are for
+	spareGap       = 5 * time.Second  // from one request to the next: 12 a minute for the whole server
 	spareWatch     = 100 * time.Millisecond
 )
 

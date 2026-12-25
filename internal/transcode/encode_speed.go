@@ -104,21 +104,22 @@ func (m *Manager) measuredEncodeSpeed(spec runSpec, cmd Command) float64 {
 	return sample.speed
 }
 
-// encodeBehindHold is how long after its last slow sample a conversion still
-// counts as behind.
+// encodeBehindHold is how long after its last sample below ladderAdmissionSpeed a
+// conversion still counts as one without room for more.
 const encodeBehindHold = 30 * time.Second
 
 // MayPreviewAhead says whether a preview nobody has asked for may be made
 // beside what this server does now. It takes no place among the conversions,
 // so it counts for nobody who asks how many run or whether one is free.
 //
-// Without a graphics chip there is no room beside any conversion. With one it
-// is the conversions that fall behind, and those of which nobody knows whether
-// they do: live TV, archives, work for others, and any in its first seconds.
-// Downloads and other work in the background are nobody's to wait for. A
-// measurement that waits for a quiet server is: it would come out wrong.
+// There is room beside a conversion that has been measured and runs clearly
+// faster than its video, with a graphics chip or without. There is none beside
+// those of which nobody knows that: live TV, archives, work for others, and any
+// in its first seconds. Downloads and other work in the background are nobody's
+// to wait for. A measurement that waits for a quiet server is: it would come out
+// wrong.
 func (m *Manager) MayPreviewAhead(video *core.StreamInfo) bool {
-	return previewAheadFits(hoststat.SmallMemoryHost(), video) && m.roomForPreviewAhead(m.workingHardwareEncoder())
+	return previewAheadFits(hoststat.SmallMemoryHost(), video) && m.roomForPreviewAhead()
 }
 
 // previewAheadFits keeps the decoder of a large video, a few hundred MB, off a
@@ -127,17 +128,14 @@ func previewAheadFits(smallHost bool, video *core.StreamInfo) bool {
 	return !smallHost || !largePreviewVideo(video)
 }
 
-func (m *Manager) roomForPreviewAhead(chip bool) bool {
+func (m *Manager) roomForPreviewAhead() bool {
 	if at := m.encodeBehindAt.Load(); at != 0 && m.now().Sub(time.Unix(0, at)) < encodeBehindHold {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || vaapiCalibration.measuring() || m.slotViewers.Len() > 0 || m.livePrepEncodes > 0 || m.transcodeFullLocked("", "") {
+	if m.closed || vaapiCalibration.measuring() || m.slotViewers.Len() > 0 || m.livePrepEncodes > 0 {
 		return false
-	}
-	if !chip {
-		return m.encodingLocked("") == 0
 	}
 	for _, h := range m.slotHolders {
 		if !h.released && h.priority != SlotBackground {
@@ -256,8 +254,10 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	if m.encodeSpeeds == nil {
 		m.encodeSpeeds = lru.New(lru.Options[encodeSpeedKey, encodeSpeedSample]{MaxEntries: 512})
 	}
-	if speed < slowEncodeSpeed {
+	if speed < ladderAdmissionSpeed {
 		m.encodeBehindAt.Store(now.UnixNano())
+	}
+	if speed < slowEncodeSpeed {
 		sample.slow++
 	} else {
 		sample.slow = 0

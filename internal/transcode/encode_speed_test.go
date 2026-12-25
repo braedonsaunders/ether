@@ -190,7 +190,7 @@ func TestEncodeBehind(t *testing.T) {
 	behind := func(at time.Duration, want bool) {
 		t.Helper()
 		f.now = f.r.started.Add(at)
-		if f.s.m.roomForPreviewAhead(true) == want || f.s.m.roomForPreviewAhead(false) == want {
+		if f.s.m.roomForPreviewAhead() == want {
 			t.Errorf("room for a preview after %s: %v", at, want)
 		}
 	}
@@ -203,4 +203,12 @@ func TestEncodeBehind(t *testing.T) {
 	f.sample(8*second, 13*second)
 	behind(35*second, true)
 	behind(36*second, false)
+
+	// It keeps up, but has no room for more.
+	f.sample(37*second, 50*second)
+	f.sample(39*second, 52600*time.Millisecond) // 1.3 times
+	behind(39*second, false)
+	f.sample(41*second, 55100*time.Millisecond) // 1.25 times
+	behind(41*second, true)
+	behind(71*second, false)
 }

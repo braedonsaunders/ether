@@ -979,9 +979,10 @@ progresses. There are three ways:
   choose otherwise. It never downloads anything for them. For a 4K film on a
   server without a graphics chip that takes about 3 % of one processor core;
   every 30 seconds takes 1 % and every minute half a percent. Playing,
-  converting and thumbnails that someone waits for always go first. Choose a
-  longer distance or **Off** under **Playback > Streams & transcoding**; your
-  choice stays when you update.
+  converting and thumbnails that someone waits for always go first: beside a
+  video that is being converted, Ether makes thumbnails only while that runs
+  clearly faster than the video plays. Choose a longer distance or **Off** under
+  **Playback > Streams & transcoding**; your choice stays when you update.
 - **Thumbnails for the whole video** also makes them for parts that nobody has
   watched yet: one for every minute, those far apart first. It is off unless
   you turn it on, because each one downloads a small piece of the video. A

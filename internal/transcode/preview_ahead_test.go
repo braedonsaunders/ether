@@ -679,7 +679,7 @@ func TestAheadLeavesRoomForConversions(t *testing.T) {
 	m := &Manager{cfg: config.Transcode{}}
 	inAheadBubble(t, func(o *ThumbOptions) {
 		ask := o.Ahead.MayWork
-		o.Ahead.MayWork = func(video *core.StreamInfo) bool { return ask(video) && m.roomForPreviewAhead(false) }
+		o.Ahead.MayWork = func(video *core.StreamInfo) bool { return ask(video) && m.roomForPreviewAhead() }
 	}, func(t *testing.T, r *aheadRig) {
 		convert := func() func() {
 			t.Helper()
@@ -1025,43 +1025,40 @@ func TestRoomForPreviewsAhead(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		name          string
-		limit         int
-		busy          func(*testing.T, *Manager)
-		noChip, chips bool // room without a graphics chip, and with one
+		name  string
+		limit int
+		busy  func(*testing.T, *Manager)
+		room  bool
 	}{
-		{"nothing, without a limit", 0, func(*testing.T, *Manager) {}, true, true},
-		{"nothing, one place", 1, func(*testing.T, *Manager) {}, true, true},
-		{"a film whose speed is known", 0, session(true), false, true},
-		{"a film on the only place", 1, session(true), false, false},
-		{"a video whose speed nobody knows", 0, session(false), false, false},
-		{"a live channel", 0, hold(SlotViewer), false, false},
-		{"a channel that is made ready", 0, hold(SlotLivePrep), false, false},
-		{"a download", 0, hold(SlotBackground), false, true},
+		{"nothing, without a limit", 0, func(*testing.T, *Manager) {}, true},
+		{"nothing, one place", 1, func(*testing.T, *Manager) {}, true},
+		{"a film that runs faster than it plays", 0, session(true), true},
+		{"a film on the only place", 1, session(true), true},
+		{"a video whose speed nobody knows", 0, session(false), false},
+		{"a live channel", 0, hold(SlotViewer), false},
+		{"a channel that is made ready", 0, hold(SlotLivePrep), false},
+		{"a download", 0, hold(SlotBackground), true},
 		{"work for another server", 0, func(t *testing.T, m *Manager) {
 			release, err := m.AcquireRemoteSlot(t.Context(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(release)
-		}, false, false},
+		}, false},
 		{"a check that has the machine to itself", 0, func(t *testing.T, _ *Manager) {
 			_, finish := WaitForIdleAnalysis(t.Context())
 			t.Cleanup(func() { finish() })
-		}, false, false},
-		{"a film that has fallen behind", 0, func(t *testing.T, m *Manager) {
+		}, false},
+		{"a film that has no time to spare", 0, func(t *testing.T, m *Manager) {
 			session(true)(t, m)
 			m.encodeBehindAt.Store(m.now().UnixNano())
-		}, false, false},
+		}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := newTestManager(t, newFakeRunner(), config.Transcode{MaxTranscodes: c.limit})
 			c.busy(t, m)
-			if got := m.roomForPreviewAhead(false); got != c.noChip {
-				t.Errorf("without a chip: %v", got)
-			}
-			if got := m.roomForPreviewAhead(true); got != c.chips {
-				t.Errorf("with a chip: %v", got)
+			if got := m.roomForPreviewAhead(); got != c.room {
+				t.Errorf("room: %v", got)
 			}
 			if c.name == "nothing, without a limit" && !m.MayPreviewAhead(&core.StreamInfo{Width: 1920, Height: 1080}) {
 				t.Error("no room on an idle server")
@@ -1089,7 +1086,7 @@ func TestConversionSpeedKnown(t *testing.T) {
 	f.s.encoder, f.s.m.encoders = life, map[*encoderLifetime]struct{}{life: {}}
 	room := func(what string, want bool) {
 		t.Helper()
-		if got := f.s.m.roomForPreviewAhead(true); got != want {
+		if got := f.s.m.roomForPreviewAhead(); got != want {
 			t.Errorf("%s: %v", what, got)
 		}
 	}
