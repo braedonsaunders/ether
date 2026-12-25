@@ -40,6 +40,7 @@ type RuntimeRowViews struct {
 	Situation           func(frontend.RowRequest) core.HomeSituation
 	Snapshot            func(context.Context, frontend.RowRequest, core.HomeSituation) ([]frontend.Row, error)
 	ScopeLibrary        func(context.Context, *core.User, string) context.Context
+	Saved               *SavedListings // nil keeps none
 }
 
 func (d RuntimeRowViews) placementRevision(ctx context.Context, placement frontend.Placement, viewer *core.User, viewerRevision string) string {
@@ -201,9 +202,31 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 			if len(keys) == 0 {
 				return ctx, nil
 			}
-			cols, matched, err := checker.CheckMembersBatch(ctx, u, keys, want, rowViewMemberScanLimit)
+			check := ctx
+			missing := map[core.RatingKey]map[core.RatingKey]bool{}
+			if slices.ContainsFunc(snaps, func(snap RowViewSnapshot) bool { return snap.saved }) {
+				check = core.WithMissingMembers(ctx, func(collection, title core.RatingKey) {
+					if missing[collection] == nil {
+						missing[collection] = map[core.RatingKey]bool{}
+					}
+					missing[collection][title] = true
+				})
+			}
+			cols, matched, err := checker.CheckMembersBatch(check, u, keys, want, rowViewMemberScanLimit)
 			if err != nil {
 				return nil, err
+			}
+			for i := range snaps {
+				gone := missing[snaps[i].Row.Collection]
+				if len(gone) == 0 {
+					continue
+				}
+				// A title has left the collection since. The row stays, without it.
+				snaps[i].Entries = slices.DeleteFunc(snaps[i].Entries, func(ref core.NeutralEntryRef) bool {
+					key, err := core.ParseRatingKey(ref.ID)
+					return err == nil && gone[key]
+				})
+				want[snaps[i].Row.Collection], _ = rowViewMemberKeys(snaps[i].Entries)
 			}
 			return context.WithValue(ctx, rowCollectionBatchKey{}, rowCollectionBatchProof{
 				viewer:  u,
@@ -547,6 +570,24 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 			situation := d.Situation(snapshotRequest(req))
 			revision, err := d.ListingRevision(ctx, req.Viewer, situation.Now)
 			return context.WithValue(ctx, rowListingSituationKey{}, situation), revision, err
+		}
+	}
+	if d.Saved != nil && d.CachedGetMany != nil {
+		put := options.Build
+		saved := &savedListingRuntime{d: d, options: &options, places: make(chan struct{}, savedListingBuilds), renewed: map[string]bool{}, direct: map[string]bool{},
+			build: func(ctx context.Context, req frontend.RowViewRequest) ([]RowViewSnapshot, string, error) {
+				revision, err := d.rowViewRevision(ctx, req.Viewer)
+				if err != nil {
+					return nil, "", err
+				}
+				rows, err := put(ctx, req) // stale if it has moved by the end
+				return rows, revision, err
+			}}
+		options.Build = func(ctx context.Context, req frontend.RowViewRequest) ([]RowViewSnapshot, error) {
+			if req.Placement != frontend.PlacementHome || req.Protocol != protocol {
+				return put(ctx, req)
+			}
+			return saved.rows(ctx, req)
 		}
 	}
 	return NewRowViewService(options)

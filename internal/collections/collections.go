@@ -1888,6 +1888,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 	var regularWant, upcomingWant []core.RatingKey
 	seenRegular := map[core.RatingKey]bool{}
 	seenUpcoming := map[core.RatingKey]bool{}
+	missing := core.MissingMembers(ctx)
 	var proven []*specRow
 	for _, key := range uniqueKeys {
 		base, _ := s.collectionSection(ctx, key)
@@ -1963,6 +1964,10 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		allInServed := true
 		for _, k := range w {
 			if !inServed[k] {
+				if missing != nil {
+					missing(key, k)
+					continue
+				}
 				allInServed = false
 				break
 			}
@@ -2037,14 +2042,18 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 			}
 			set = prefix
 		}
-		ok := true
+		ok, left := true, 0
 		for _, k := range p.wantList {
-			if !set[k] {
+			if set[k] {
+				left++
+			} else if missing != nil {
+				missing(p.key, k)
+			} else {
 				ok = false
 				break
 			}
 		}
-		matched[p.key] = ok
+		matched[p.key] = ok && left > 0
 	}
 	return cols, matched, nil
 }

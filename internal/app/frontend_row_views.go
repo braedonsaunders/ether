@@ -62,6 +62,14 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 			offers := a.cfg.Read().Frontends["vela"].CapabilitiesRevision
 			return revision + "." + strconv.FormatUint(offers, 10), nil
 		}
+		d.Saved = &experience.SavedListings{Store: a.personalHomeDisk(), Background: a.background.Start,
+			Rights: func(ctx context.Context, viewer *core.User) (string, error) {
+				rights, _, err := a.savedPageInputs(ctx, viewer)
+				return rights, err
+			},
+			Read: func(ctx context.Context) context.Context {
+				return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
+			}}
 		if now := a.fixtureClock(); now != nil {
 			d.Situation = func(req frontend.RowRequest) core.HomeSituation {
 				return situationAt(req, now())

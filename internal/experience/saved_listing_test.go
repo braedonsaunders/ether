@@ -1,0 +1,256 @@
+package experience
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+type listingStore struct {
+	mu   sync.Mutex
+	docs map[string][]byte
+}
+
+func (s *listingStore) LoadPersonalHome(_ context.Context, app string, viewer int64, config string) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.docs[fmt.Sprint(app, viewer, config)], nil
+}
+
+func (s *listingStore) SavePersonalHome(_ context.Context, app string, viewer int64, config string, body []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.docs[fmt.Sprint(app, viewer, config)] = body
+	return nil
+}
+
+func (s *listingStore) PersonalHomeViewers(context.Context) ([]core.User, error) { return nil, nil }
+
+// age makes everything saved older.
+func (s *listingStore) age(t *testing.T, by time.Duration) {
+	t.Helper()
+	for key, body := range s.docs {
+		doc, err := store.UnpackJSONText(string(body), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved savedListing
+		if err := json.Unmarshal(doc, &saved); err != nil {
+			t.Fatal(err)
+		}
+		saved.BuiltAt = saved.BuiltAt.Add(-by)
+		doc, _ = json.Marshal(saved)
+		s.docs[key] = []byte(store.PackJSONText(doc, 1<<20, 1<<20))
+	}
+}
+
+type listingCollections struct {
+	core.Collections
+	members map[core.RatingKey]bool
+	hidden  bool
+}
+
+func (c *listingCollections) CheckMembers(ctx context.Context, u *core.User, key core.RatingKey, want []core.RatingKey, limit int) (*core.Collection, bool, error) {
+	cols, matched, err := c.CheckMembersBatch(ctx, u, []core.RatingKey{key}, map[core.RatingKey][]core.RatingKey{key: want}, limit)
+	return cols[key], matched[key], err
+}
+
+func (c *listingCollections) CheckMembersBatch(ctx context.Context, _ *core.User, keys []core.RatingKey, want map[core.RatingKey][]core.RatingKey, _ int) (map[core.RatingKey]*core.Collection, map[core.RatingKey]bool, error) {
+	cols, matched := map[core.RatingKey]*core.Collection{}, map[core.RatingKey]bool{}
+	for _, key := range keys {
+		if c.hidden {
+			continue
+		}
+		cols[key], matched[key] = &core.Collection{Key: key, Title: "Collection", Type: core.TypeMovie}, true
+		left := 0
+		for _, title := range want[key] {
+			if c.members[title] {
+				left++
+			} else if missing := core.MissingMembers(ctx); missing != nil {
+				missing(key, title)
+			} else {
+				matched[key] = false
+			}
+		}
+		matched[key] = matched[key] && left > 0
+	}
+	return cols, matched, nil
+}
+
+// The rows that Vela showed last are shown again after a start, and a quarter of an hour
+// later. Whatever has changed since is left out of them, one by one, and what says which rows
+// there are makes new ones at once.
+func TestSavedRowsOfVelasHome(t *testing.T) {
+	type world struct {
+		titles      map[core.RatingKey]core.Title
+		unavailable map[core.RatingKey]bool
+		collections *listingCollections
+		viewer      core.User
+		rights      string
+		saved       *listingStore
+		layout      func()
+	}
+	collection := core.SmartKey(5)
+	names := func(from, to int) (out []string) {
+		for i := from; i <= to; i++ {
+			out = append(out, fmt.Sprint("Film ", i))
+		}
+		return out
+	}
+	without := func(all []string, gone string) []string {
+		return slices.DeleteFunc(slices.Clone(all), func(name string) bool { return name == gone })
+	}
+	for _, tc := range []struct {
+		name       string
+		change     func(*testing.T, *world)
+		mixed, col []string // what the rows show
+		made       int      // rows are made for this opening
+		later      int      // and behind it
+	}{
+		{name: "nothing", mixed: names(1, 10), col: names(11, 20)},
+		{name: "a title was deleted", change: func(_ *testing.T, w *world) { delete(w.titles, core.MovieKey(3)) }, mixed: without(names(1, 10), "Film 3"), col: names(11, 20)},
+		{name: "a title got a higher rating", change: func(_ *testing.T, w *world) {
+			title := w.titles[core.MovieKey(3)]
+			title.ContentRating = "R"
+			w.titles[title.Key] = title
+		}, mixed: without(names(1, 10), "Film 3"), col: names(11, 20)},
+		{name: "a title can't be played now", change: func(_ *testing.T, w *world) { w.unavailable[core.MovieKey(12)] = true }, mixed: names(1, 10), col: without(names(11, 20), "Film 12")},
+		{name: "a title has left the collection", change: func(_ *testing.T, w *world) { delete(w.collections.members, core.MovieKey(12)) }, mixed: names(1, 10), col: without(names(11, 20), "Film 12")},
+		{name: "all titles have left the collection", change: func(_ *testing.T, w *world) { clear(w.collections.members) }, mixed: names(1, 10)},
+		{name: "the collection is not theirs any more", change: func(_ *testing.T, w *world) { w.collections.hidden = true }, mixed: names(1, 10)},
+		{name: "a lower limit", change: func(_ *testing.T, w *world) { w.viewer.MaxContentRating = "G" }, made: 1},
+		{name: "fewer libraries", change: func(_ *testing.T, w *world) { w.viewer.AllowedLibraries = []core.LibraryID{core.LibraryShows} }, made: 1},
+		{name: "settings or blocked words", change: func(_ *testing.T, w *world) { w.rights = "other" }, mixed: names(1, 10), col: names(11, 20), made: 1},
+		{name: "another layout", change: func(_ *testing.T, w *world) { w.layout() }, mixed: names(1, 10), col: names(11, 20), made: 1},
+		{name: "half an hour later", change: func(t *testing.T, w *world) { w.saved.age(t, 30*time.Minute) }, mixed: names(1, 10), col: names(11, 20), later: 1},
+		{name: "weeks later", change: func(t *testing.T, w *world) { w.saved.age(t, 20*24*time.Hour) }, mixed: names(1, 10), col: names(11, 20), made: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := rowViewTables(t)
+			w := &world{titles: map[core.RatingKey]core.Title{}, unavailable: map[core.RatingKey]bool{}, collections: &listingCollections{members: map[core.RatingKey]bool{}},
+				viewer: core.User{ID: 7, MaxContentRating: "PG"}, rights: "rights", saved: &listingStore{docs: map[string][]byte{}},
+				layout: func() {
+					if _, err := db.Exec(`INSERT INTO personalize_pages(page,document,revision) VALUES('home','{}',2)`); err != nil {
+						t.Fatal(err)
+					}
+				}}
+			for i := range 20 {
+				key := core.MovieKey(int64(i + 1))
+				w.titles[key] = core.Title{Key: key, Type: core.TypeMovie, Title: fmt.Sprint("Film ", i+1), ContentRating: "G", Released: time.Now().Add(-time.Hour)}
+				w.collections.members[key] = true
+			}
+			var made int
+			var behind sync.WaitGroup
+			now := time.Now()
+			start := func() *RowViewService {
+				options := relayOptions(db, &now, 100, true, nil)
+				options.VelaRowKey = make([]byte, 32)
+				receipts, err := NewReceipts(options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				service, err := NewRuntimeRowViews(RuntimeRowViews{DB: db, Protocol: "vela", Receipts: receipts, Collections: w.collections,
+					Active: func(context.Context, int64) (*core.User, error) { viewer := w.viewer; return &viewer, nil },
+					CachedGet: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+						if title, ok := w.titles[key]; ok {
+							return &title, nil
+						}
+						return nil, core.ErrNotFound
+					},
+					CachedGetMany: func(_ context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+						out := map[core.RatingKey]core.Title{}
+						for _, key := range keys {
+							if title, ok := w.titles[key]; ok {
+								out[key] = title
+							}
+						}
+						return out, nil
+					},
+					CurrentAvailable: func(_ context.Context, batch []core.Title) []core.Title {
+						return slices.DeleteFunc(slices.Clone(batch), func(title core.Title) bool { return w.unavailable[title.Key] })
+					},
+					Situation: func(frontend.RowRequest) core.HomeSituation { return core.HomeSituation{Now: now} },
+					Snapshot: func(context.Context, frontend.RowRequest, core.HomeSituation) ([]frontend.Row, error) {
+						made++
+						rows := []frontend.Row{{ID: "mixed", Kind: "taste", Title: "Mixed", Purpose: frontend.RowRecommendation}, {ID: "col", Kind: "collection", Title: "Collection", Purpose: frontend.RowRecommendation, Collection: collection}}
+						for i := range 20 {
+							if title, ok := w.titles[core.MovieKey(int64(i+1))]; ok {
+								rows[i/10].Entries = append(rows[i/10].Entries, frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &title})
+							}
+						}
+						return rows, nil
+					},
+					Saved: &SavedListings{Store: w.saved,
+						Rights: func(context.Context, *core.User) (string, error) { return w.rights, nil },
+						Background: func(work func(context.Context)) bool {
+							behind.Go(func() { work(context.Background()) })
+							return true
+						},
+						Read: func(ctx context.Context) context.Context { return ctx },
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return service
+			}
+			open := func(service *RowViewService) (shown map[string][]string, pending bool) {
+				t.Helper()
+				ctx, answered := context.WithCancel(reqmemo.With(t.Context()))
+				ctx = frontend.WithHomeWorkPending(ctx, func() { pending = true })
+				device, viewer := core.Device{ID: "phone", Platform: "android"}, w.viewer
+				views, err := service.ListRowViews(ctx, frontend.RowViewRequest{Viewer: &viewer, Device: device, Protocol: "vela", Placement: frontend.PlacementHome})
+				if err != nil {
+					t.Fatal(err)
+				}
+				shown = map[string][]string{}
+				for _, view := range views {
+					page, err := service.ResolveRowView(ctx, frontend.RowViewPageRequest{Viewer: &viewer, Device: device, Protocol: "vela", ID: view.ID, Limit: 50})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, entry := range page.Entries {
+						shown[view.Key] = append(shown[view.Key], entry.Title.Title)
+					}
+				}
+				answered()
+				return shown, pending
+			}
+			if shown, pending := open(start()); made != 1 || pending || len(shown["mixed"]) != 10 || len(shown["col"]) != 10 {
+				t.Fatalf("the first opening: %v, pending %t, made %d times", shown, pending, made)
+			}
+			behind.Wait()
+			if tc.change != nil {
+				tc.change(t, w)
+			}
+			made = 0
+			service := start()
+			shown, pending := open(service)
+			if made != tc.made && tc.later == 0 || pending != (tc.later > 0) {
+				t.Errorf("made %d times for it, want %d; pending %t", made, tc.made, pending)
+			}
+			if tc.mixed != nil && !slices.Equal(shown["mixed"], tc.mixed) || tc.mixed != nil && !slices.Equal(shown["col"], tc.col) {
+				t.Errorf("shown:\n%s\nwant:\n%s\n%s", strings.ReplaceAll(fmt.Sprint(shown), "] ", "]\n"), tc.mixed, tc.col)
+			}
+			behind.Wait()
+			if made != tc.made+tc.later {
+				t.Errorf("made %d times in all, want %d", made, tc.made+tc.later)
+			}
+			// What was made is what the next start shows, as it is.
+			made = 0
+			if _, pending := open(start()); made != 0 || pending {
+				t.Errorf("the start after that: made %d times, pending %t", made, pending)
+			}
+		})
+	}
+}

@@ -74,6 +74,7 @@ type RowViewSnapshot struct {
 	Entries   []core.NeutralEntryRef
 	Truncated bool
 	Revision  string
+	saved     bool // from an earlier listing (savedListing)
 }
 
 type RowViewOptions struct {
