@@ -190,6 +190,40 @@ func (e *Engine) worker(ctx context.Context) {
 	}
 }
 
+type givesWayKey struct{}
+
+// givesWay belongs to one build of a viewer's suggestions.
+type givesWay struct {
+	left   time.Duration
+	wanted func() bool // somebody has come to wait for it
+}
+
+// givesWayAtMost is how long a build waits for others in all. A server where somebody
+// always opens a page has suggestions, too.
+const givesWayAtMost = 2 * time.Minute
+
+// giveWay waits between two steps of a build until nobody waits for a page. Right after an
+// update the suggestions of all who come are made at once, on the processors that their
+// first Homes need.
+func (e *Engine) giveWay(ctx context.Context) {
+	build, _ := ctx.Value(givesWayKey{}).(*givesWay)
+	if build == nil || e.opts.ClientBusy == nil {
+		return
+	}
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for since := time.Now(); e.opts.ClientBusy() && !build.wanted() && build.left > 0; {
+		select {
+		case <-tick.C:
+			now := time.Now()
+			build.left -= now.Sub(since)
+			since = now
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
 func (e *Engine) runModelFlight(ctx context.Context, id int64) (again bool) {
 	e.mu.Lock()
 	queued := e.flights[id]
@@ -224,9 +258,17 @@ func (e *Engine) runModelFlight(ctx context.Context, id int64) (again bool) {
 		return false
 	}
 	f.started, f.again = true, false
-	requestedAt := f.requestedAt
+	requestedAt, corrected := f.requestedAt, f.fresh
 	e.mu.Unlock()
 
+	if id != genericID && !corrected {
+		// All pages need the shared ones, and somebody looks for a correction.
+		ctx = context.WithValue(ctx, givesWayKey{}, &givesWay{left: givesWayAtMost, wanted: func() bool {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			return f.waited || f.fresh
+		}})
+	}
 	ctx = store.WithClientWaiting(ctx, func() bool {
 		e.mu.Lock()
 		defer e.mu.Unlock()
@@ -977,6 +1019,7 @@ func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic, quic
 	if generic {
 		b.taste = buildTaste(tasteInput{userID: user.ID, now: start, loc: e.loc})
 	} else {
+		e.giveWay(ctx)
 		evidence, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
 		in, touched, err := e.gatherTaste(evidence, user)
 		cancel()
@@ -1002,6 +1045,7 @@ func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic, quic
 			if slices.Contains(without, g.kind) {
 				continue
 			}
+			e.giveWay(ctx)
 			stage, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
 			b.ctx = stage
 			made := e.runGenerator(g, b)

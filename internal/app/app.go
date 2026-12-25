@@ -261,6 +261,7 @@ type App struct {
 	settled              chan struct{}         // closed once the start has settled; nil where nothing waits for it
 	keepReaders          func(context.Context) // of SQLite, while nobody asks
 	sqliteReadGate       *store.CatalogueReadGate
+	pageBuilds           atomic.Int64 // Homes that are being built for somebody (beginPageBuild)
 	sqliteBulkAdmission  *semaphore.Weighted
 	sqliteBulkRender     *semaphore.Weighted
 

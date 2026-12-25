@@ -12,10 +12,18 @@ import (
 // beginPageBuild counts a page that Ether is building as a waiting client: the
 // upgrade's copy and the other work after a start give way to it.
 func (a *App) beginPageBuild() func() {
+	a.pageBuilds.Add(1)
 	if a.sqliteReadGate == nil {
-		return func() {}
+		return func() { a.pageBuilds.Add(-1) }
 	}
-	return a.sqliteReadGate.ClientRequest()
+	done := a.sqliteReadGate.ClientRequest()
+	return func() { done(); a.pageBuilds.Add(-1) }
+}
+
+// somebodyWaits reports that a page is being built or read for somebody. On PostgreSQL
+// only the Homes of Plex are counted.
+func (a *App) somebodyWaits() bool {
+	return a.pageBuilds.Load() > 0 || a.sqliteReadGate.ClientBusy()
 }
 
 const (

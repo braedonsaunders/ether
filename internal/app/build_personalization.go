@@ -226,6 +226,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	}
 	personalizeOptions := personalize.Options{
 		Settled:                       a.settled,
+		ClientBusy:                    a.somebodyWaits,
 		FirstModelWait:                firstModelWait,
 		CollectionTitlesWatched:       experience.NewTitleWatchLookup(a.state, a.catalog.CachedGetMany, a.catalog.WatchedTitles, a.catalog.AiredEpisodeTallies),
 		CatalogRegion:                 func() string { return a.cfg.Read().Catalog.Region },

@@ -199,8 +199,11 @@ type Options struct {
 	Ready <-chan struct{}
 	// Settled, when set, holds back what can wait after a start until it is
 	// closed: rebuilding a model that is there, and the ranker's statistics.
-	Settled  <-chan struct{}
-	ColdWait time.Duration // how long a request may wait for the first-ever model (default 1.5s)
+	Settled <-chan struct{}
+	// ClientBusy reports that somebody waits for a page. The suggestions of a viewer that
+	// nobody waits for are made in between. Nil: never.
+	ClientBusy func() bool
+	ColdWait   time.Duration // how long a request may wait for the first-ever model (default 1.5s)
 	// FirstModelWait is how long pages may wait, all together, for the quick
 	// rows of a shared model when there is none at all: the first Home after
 	// an update from a release that stored none. 0 does not wait.
