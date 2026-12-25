@@ -482,7 +482,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	live.exactRelease = relID
 	live.autoRelease = isAuto
 	if !sameSource || pinned {
-		live.sourcePinned = pinned
+		live.sourcePinned, live.runtimePin = pinned, pinned
 	}
 	live.sourceETag = etag
 	live.streamPosition = position

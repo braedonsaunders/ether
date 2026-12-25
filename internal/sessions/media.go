@@ -230,6 +230,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		if !s.opts.DirectPlay && !s.opts.DirectStream {
 			return "", core.ErrNotAvailable
 		}
+		if err := b.restoreRuntimePin(ctx, s); err != nil {
+			return "", err
+		}
 		if b.deps.Transcoder != nil {
 			if s.public.Protocol == "vela" && !s.live {
 				b.rememberVelaMediaGeneration(id)
@@ -1136,6 +1139,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	b.mu.Unlock()
 	if !req.PrepareOnly || s.format != frontend.StreamDirect {
 		b.recordPlaybackDecision(ctx, s.playID, dec, openingDecision)
+	}
+	if !req.PrepareOnly {
+		b.releaseRuntimePin(s)
 	}
 	if b.deliveryWrites != nil {
 		b.queueDeliveryAuthority(s, ps)

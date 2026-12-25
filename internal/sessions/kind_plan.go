@@ -259,6 +259,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		}
 		return frontend.PlayPlan{}, err
 	}
+	tracksPinned := pinned
 	ps, pinned, err = b.pinOriginalRuntime(ctx, &req, ps, dec, pinned)
 	if err != nil {
 		return frontend.PlayPlan{}, err
@@ -275,7 +276,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
 	uploadReservation.Update(plannedUploadDemand(ps.Info, dec), "", planLifetime)
-	b.plans[id] = brokerPlan{uploadReservation: uploadReservation, versionAdmission: admission, request: req, source: ps, decision: dec, created: b.deps.Now(), requested: requested, etag: etag, exactRelease: exactRelease, versionHandle: versionHandle, pinned: pinned, clientCap: clientCap}
+	b.plans[id] = brokerPlan{uploadReservation: uploadReservation, versionAdmission: admission, request: req, source: ps, decision: dec, created: b.deps.Now(), requested: requested, etag: etag, exactRelease: exactRelease, versionHandle: versionHandle, pinned: pinned, runtimePin: pinned && !tracksPinned, clientCap: clientCap}
 	stored = true
 	b.mu.Unlock()
 	direct, remux, transcoding := b.planAlternatives(ps, req)

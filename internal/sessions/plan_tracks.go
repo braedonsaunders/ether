@@ -124,6 +124,51 @@ func (b *Broker) pinOriginalRuntime(ctx context.Context, req *frontend.PlanReque
 	return b.pinRequestedTracks(ctx, req, ps)
 }
 
+// releaseRuntimePin lets another copy take over once a play of the original file has
+// become a conversion. Only the player that reads the file itself needs this very
+// one; held on, a conversion of a copy that is too slow could never step down.
+func (b *Broker) releaseRuntimePin(s *brokerSession) {
+	b.mu.Lock()
+	live := b.sessions[s.public.ID]
+	held := live != nil && live.runtimePin && live.sourcePinned
+	if held {
+		live.sourcePinned, s.sourcePinned = false, false
+	}
+	b.mu.Unlock()
+	if pins, ok := b.deps.Playback.(core.PlaybackRevisionPin); ok && held {
+		pins.UnpinSourceRevision(s.playID)
+	}
+}
+
+// restoreRuntimePin holds the file again for a player that goes back to it. When
+// another copy has taken over, it hears that the file is gone and plans anew.
+func (b *Broker) restoreRuntimePin(ctx context.Context, s *brokerSession) error {
+	if !s.runtimePin || s.sourcePinned {
+		return nil
+	}
+	pins, ok := b.deps.Playback.(core.PlaybackRevisionPin)
+	if !ok {
+		return frontend.ErrSourceGone
+	}
+	if err := pins.PinSourceRevision(ctx, s.playID, s.sourceETag); err != nil {
+		if errors.Is(err, core.ErrSourceChanged) {
+			return frontend.ErrSourceGone
+		}
+		return err
+	}
+	b.mu.Lock()
+	live := b.sessions[s.public.ID]
+	held := live != nil && !live.sourcePinned && live.playID == s.playID
+	if held {
+		live.sourcePinned, s.sourcePinned = true, true
+	}
+	b.mu.Unlock()
+	if !held {
+		pins.UnpinSourceRevision(s.playID)
+	}
+	return nil
+}
+
 // decideTracks decides delivery. When a subtitle the viewer's rules chose
 // (not one the client named) is what makes the start impossible, such as an
 // image subtitle whose burn-in needs a video encode this server or request
