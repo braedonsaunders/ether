@@ -50,12 +50,9 @@ func (d *standbyTestDecoder) Close() error {
 // over, which is where an unadopted standby rests.
 func waitParked(t *testing.T, sb *steadyStandby, read int) {
 	t.Helper()
-	dec := sb.decoder.(*standbyTestDecoder)
-	for deadline := time.Now().Add(2 * time.Second); dec.frames() < read+cap(sb.frames)+1; {
-		if time.Now().After(deadline) {
-			t.Fatal("standby never filled its frame buffer")
-		}
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if got, want := sb.decoder.(*standbyTestDecoder).frames(), read+cap(sb.frames)+1; got != want {
+		t.Fatalf("the standby rests after %d frames, want %d", got, want)
 	}
 }
 
@@ -68,59 +65,64 @@ func newParkedStandby(t *testing.T, ctx context.Context) *steadyStandby {
 	return sb
 }
 
-// closeWithin runs close and reports whether it returned in time. On a hang
-// the planner context is cancelled so the goroutine does not outlive the test.
-func closeWithin(t *testing.T, cancel context.CancelFunc, stop func()) {
+// closeAtOnce runs close, which must wait for nothing. On a hang the planner
+// context is cancelled so the goroutine does not outlive the test.
+func closeAtOnce(t *testing.T, cancel context.CancelFunc, stop func()) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
 		stop()
 		close(done)
 	}()
+	synctest.Wait()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	default:
 		cancel()
 		<-done
-		t.Fatal("close did not return within 2s while the standby's frame buffer was full")
+		t.Fatal("close did not return while the standby's frame buffer was full")
 	}
 }
 
 // Dropping a standby nobody adopted returns at once, though its decoder is
 // parked on a full frame buffer while the broadcast keeps running.
 func TestSteadyStandbyCloseWithFullBuffer(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sb := newParkedStandby(t, ctx)
-	closeWithin(t, cancel, func() { sb.close(nil) })
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sb := newParkedStandby(t, ctx)
+		closeAtOnce(t, cancel, func() { sb.close(nil) })
+	})
 }
 
 // An adopted standby keeps handing out the frames it buffered, and closing
 // it while nobody reads returns at once and ends with an error, never a
 // zero frame.
 func TestSteadyStandbyAdoptedCloseWithFullBuffer(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sb := newParkedStandby(t, ctx)
-	d := sb.adopt()
-	if _, err := d.Next(ctx); err != nil {
-		t.Fatalf("adopted standby: %v", err)
-	}
-	if _, err := d.Next(ctx); err != nil {
-		t.Fatalf("adopted standby after the buffered frame: %v", err)
-	}
-	waitParked(t, sb, 2)
-	closeWithin(t, cancel, func() { d.Close() })
-	for range cap(sb.frames) + 1 {
-		frame, err := d.Next(ctx)
-		if err != nil {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sb := newParkedStandby(t, ctx)
+		d := sb.adopt()
+		if _, err := d.Next(ctx); err != nil {
+			t.Fatalf("adopted standby: %v", err)
 		}
-		if frame.Video == nil {
-			t.Fatal("closed standby returned a zero frame without an error")
+		if _, err := d.Next(ctx); err != nil {
+			t.Fatalf("adopted standby after the buffered frame: %v", err)
 		}
-	}
-	t.Fatal("closed standby kept returning frames")
+		waitParked(t, sb, 2)
+		closeAtOnce(t, cancel, func() { d.Close() })
+		for range cap(sb.frames) + 1 {
+			frame, err := d.Next(ctx)
+			if err != nil {
+				return
+			}
+			if frame.Video == nil {
+				t.Fatal("closed standby returned a zero frame without an error")
+			}
+		}
+		t.Fatal("closed standby kept returning frames")
+	})
 }
 
 func TestWatchStandbyUsesReserveAndSocketHealth(t *testing.T) {
