@@ -85,7 +85,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	// Generous: real ffmpeg work on a busy, race-instrumented CI runner can
 	// take several seconds; a condition that holds returns at once.
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -165,7 +165,8 @@ func TestSessionStartupSegmentsWaitsForLeadingBuffer(t *testing.T) {
 	for name, decision := range decisions {
 		t.Run(name, func(t *testing.T) {
 			fr := newFakeRunner()
-			fr.segDelay = 80 * time.Millisecond
+			gate := make(chan struct{})
+			fr.segGate = gate
 			m := newTestManager(t, fr, config.Transcode{})
 			s := startSession(t, m, core.HLSRequest{
 				SessionID: "startup-buffer-" + name, InputURL: "http://slow/source.mkv",
@@ -174,22 +175,28 @@ func TestSessionStartupSegmentsWaitsForLeadingBuffer(t *testing.T) {
 
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() { done <- get(t, s, 0) }()
+			// Three pieces are one too few for four segments.
+			for range 3 {
+				gate <- struct{}{}
+			}
 			waitFor(t, "first segment", func() bool {
+				_, last := fr.lastProc().isParked()
 				s.mu.Lock()
 				defer s.mu.Unlock()
-				return s.segmentPublishedLocked(0, 0)
+				return last == 2 && s.segmentPublishedLocked(0, 0)
 			})
 			select {
 			case <-done:
 				t.Fatal("first segment was served before the four-segment startup buffer was ready")
-			default:
+			case <-time.After(100 * time.Millisecond): // a right server never comes, however long
 			}
+			close(gate)
 			select {
 			case rec := <-done:
 				if rec.Code != http.StatusOK || !strings.HasPrefix(segText(rec.Body.Bytes()), "segment 0") {
 					t.Fatalf("segment 0: %d %q", rec.Code, rec.Body.String())
 				}
-			case <-time.After(10 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("first segment did not finish after the startup buffer became ready")
 			}
 		})

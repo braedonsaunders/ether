@@ -45,7 +45,7 @@ type fakeRunner struct {
 	starts        [][]string
 	procs         []*fakeProc
 	runFunc       func(ctx context.Context, cmd Command) error
-	segGate       chan struct{} // when set, an HLS run writes each segment only after a receive
+	segGate       chan struct{} // when set, a run writes each segment or chunk only after a receive
 	startError    error
 	noPause       bool // processes cannot be suspended (Windows)
 
@@ -404,6 +404,26 @@ func (p *fakeProc) awaitResume() bool {
 	}
 }
 
+// awaitTurn blocks until the next segment or chunk is due: at the gate, if
+// there is one, and for the delay. It reports false when the process is killed.
+func (p *fakeProc) awaitTurn(delay time.Duration) bool {
+	if p.gate != nil {
+		select {
+		case <-p.kill:
+			p.err = errors.New("signal: killed")
+			return false
+		case <-p.gate:
+		}
+	}
+	select {
+	case <-p.kill:
+		p.err = errors.New("signal: killed")
+		return false
+	case <-time.After(delay):
+		return true
+	}
+}
+
 // isParked reports that the suspended process has stopped writing: the
 // segment it was producing when the pause landed is published.
 func (p *fakeProc) isParked() (bool, int) {
@@ -519,19 +539,8 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 			p.err = errors.New("signal: killed")
 			return
 		}
-		if p.gate != nil {
-			select {
-			case <-p.kill:
-				p.err = errors.New("signal: killed")
-				return
-			case <-p.gate:
-			}
-		}
-		select {
-		case <-p.kill:
-			p.err = errors.New("signal: killed")
+		if !p.awaitTurn(delay) {
 			return
-		case <-time.After(delay):
 		}
 		name := fmt.Sprintf(pattern, n)
 		body := []byte(fmt.Sprintf("segment %d args-ss=%s input=%s", n, argValue(args, "-ss"), argValue(args, "-i")))
@@ -647,11 +656,8 @@ func (p *fakeProc) simulateChunks(cmd Command, delay, gop, end, audioEnd time.Du
 			p.err = errors.New("signal: killed")
 			return
 		}
-		select {
-		case <-p.kill:
-			p.err = errors.New("signal: killed")
+		if !p.awaitTurn(delay) {
 			return
-		case <-time.After(delay):
 		}
 		d := gop
 		if end > 0 && t+d > end {
@@ -801,11 +807,8 @@ func (p *fakeProc) simulateDASH(cmd Command, delay, end time.Duration, hold bool
 			p.err = errors.New("signal: killed")
 			return
 		}
-		select {
-		case <-p.kill:
-			p.err = errors.New("signal: killed")
+		if !p.awaitTurn(delay) {
 			return
-		case <-time.After(delay):
 		}
 		for rep, k := range kinds {
 			payload := []byte(fmt.Sprintf("[rep=%d chunk=%d t=%.3f ss=%s input=%s]", rep, n, t, argValue(args, "-ss"), argValue(args, "-i")))
