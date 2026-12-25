@@ -65,10 +65,16 @@ func (s *Service) LocalUnplayedCounts(ctx context.Context, viewer *core.Viewer, 
 		return &title, nil
 	}
 	seriesShown := make(map[core.RatingKey]bool, len(shows))
+	series := make([]core.Title, 0, len(shows))
 	for _, show := range shows {
-		series, err := vis.GetTitle(ctx, show)
-		seriesShown[show] = err == nil && vis.TitleAllowedContext(ctx, v, series) &&
-			s.sectionOrFilterAllowed(ctx, v, series, s.d.Visibility.SectionFor)
+		if title, err := vis.GetTitle(ctx, show); err == nil && vis.TitleAllowedContext(ctx, v, title) {
+			series = append(series, *title)
+		}
+	}
+	// One question for the page, not one for each series and library.
+	inLibrary := s.sectionOrFilterAllowedBatch(ctx, v, series, s.d.Visibility.SectionFor)
+	for _, title := range series {
+		seriesShown[title.Key] = inLibrary[title.Key]
 	}
 	tallies, err := s.d.AiredEpisodeTallies(ctx, v.ID, shows, s.settledEpisodes(ctx), pending.PendingKeys(v.ID))
 	if err != nil {
