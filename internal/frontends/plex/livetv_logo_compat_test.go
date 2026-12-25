@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/livetv"
@@ -171,27 +170,11 @@ func TestAndroidGuideLogoIsCloudFetchableOnLAN(t *testing.T) {
 	}
 
 	liveSearch := service.Frontend().(frontend.LiveTVSearch)
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		hits, err := liveSearch.SearchLiveTV(context.Background(), &ownerUser, "Owner programme", 10)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !hits.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("search index did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLiveSearch(t, liveSearch, &ownerUser, "Owner programme")
 
 	getReady := func(target string, hdr map[string]string) map[string]any {
 		t.Helper()
 		rec := f.request(t, http.MethodGet, target, hdr)
-		for deadline := time.Now().Add(2 * time.Second); rec.Code == http.StatusServiceUnavailable && time.Now().Before(deadline); {
-			time.Sleep(10 * time.Millisecond)
-			rec = f.request(t, http.MethodGet, target, hdr)
-		}
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", target, rec.Code, rec.Body.String())
 		}
