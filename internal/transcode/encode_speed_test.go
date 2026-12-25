@@ -218,9 +218,9 @@ func TestPreviewsBesideAConversion(t *testing.T) {
 		{"0.95 times", func(f *encodeSpeedFixture) { measured(f, 0.95) }, false},
 		{"fast again since a moment", func(f *encodeSpeedFixture) {
 			measured(f, 1.25)
-			f.sample(8*second, 20*second)
-			f.sample(34*second, 90*second)
-			f.sample(35500*time.Millisecond, 93*second)
+			for at := 8 * second; at <= 34*second; at += 2 * second {
+				f.sample(at, 2*at)
+			}
 		}, false},
 		{"fast again for half a minute", func(f *encodeSpeedFixture) {
 			measured(f, 1.25)

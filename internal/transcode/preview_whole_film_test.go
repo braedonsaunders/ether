@@ -360,9 +360,7 @@ func TestWholeFilmOffEndsItsRead(t *testing.T) {
 		r.until("a frame in work", time.Millisecond, func() bool { r.arrive(20); return r.now().active == 1 })
 		r.thumbs.SetPreviewAhead(10*time.Second, 0)
 		r.through()
-		if len(r.frames("film")) != 2 {
-			t.Errorf("%d frames, want 2", len(r.frames("film")))
-		}
+		r.made("the one in work goes on", 20)
 	})
 }
 
