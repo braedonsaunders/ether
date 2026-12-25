@@ -19,6 +19,8 @@ import (
 type SearchCoverage struct {
 	missingEvidence atomic.Bool
 	incomplete      atomic.Bool
+	// spared is set when an indexer kept its last requests for Play.
+	spared atomic.Bool
 	// gapUntil is the earliest time, in Unix nanoseconds, a gap's indexer
 	// can be asked again; 0 for no gap.
 	gapUntil atomic.Int64
@@ -61,6 +63,18 @@ func NoteSearchIncomplete(ctx context.Context) {
 		c.incomplete.Store(true)
 	}
 }
+
+// NoteSearchSpared marks ctx's search as missing the answer of an indexer that
+// keeps its remaining requests for Play. Play itself can still ask it.
+func NoteSearchSpared(ctx context.Context) {
+	for c := SearchCoverageFrom(ctx); c != nil; c = c.parent {
+		c.spared.Store(true)
+	}
+	NoteSearchIncomplete(ctx)
+}
+
+// Spared reports whether an indexer was left out for Play's sake.
+func (c *SearchCoverage) Spared() bool { return c != nil && c.spared.Load() }
 
 // NoteSearchGap marks ctx's search as missing the answer of an indexer
 // Ether refused without a request (its quota spent, a pause) and that every

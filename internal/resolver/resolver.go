@@ -349,11 +349,14 @@ type searchCacheEntry struct {
 	forgotten       bool
 	incomplete      bool
 	incompleteScope string
-	sharedSearch    bool
-	titlePage       bool
-	pageGather      *core.SearchGather
-	refreshed       time.Time
-	results         []core.Release
+	// spared is set on an incomplete answer without an indexer that keeps its
+	// requests for Play, so that Play asks for itself.
+	spared       bool
+	sharedSearch bool
+	titlePage    bool
+	pageGather   *core.SearchGather
+	refreshed    time.Time
+	results      []core.Release
 	// private holds the private copies the search saw
 	// (core.PrivateHashes), some of which a de-duplication may have
 	// dropped from results.
@@ -528,6 +531,7 @@ type Service struct {
 	reps                 map[string]reputation
 	avail                map[int64]availEntry
 	searchCache          map[string]searchCacheEntry
+	largestNamed         map[string]largestNamed // noteNoLarger; mu
 	seasonReleaseNumbers map[seasonReleaseKey]seasonReleaseNumbers
 	runtimeAllowances    map[runtimeAllowanceKey]bool
 	searchWrites         map[string]*searchWrite
@@ -1825,7 +1829,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		if entry.incompleteScope != "" && (early == nil || entry.incompleteScope != early.shareKey) {
 			return false
 		}
-		if s.activeLiveSearch(key) != nil {
+		if entry.spared && core.AttendedPlay(ctx) || s.activeLiveSearch(key) != nil {
 			return false
 		}
 		if early != nil && playbackSearch(ctx) {
@@ -2002,7 +2006,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 		incomplete, gapUntil := s.searchCoverage(coverage, results)
 		published := s.publishSearchAnswer(searchCtx, ls, searchCacheEntry{
 			req: req, results: results, private: private.Hashes(),
-			incomplete: partial || incomplete || ctx.Err() != nil, gapUntil: gapUntil,
+			incomplete: partial || incomplete || ctx.Err() != nil, spared: coverage.Spared(), gapUntil: gapUntil,
 		})
 		finishLive(published)
 	}

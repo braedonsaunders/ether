@@ -281,6 +281,10 @@ func WithNextEpisodePreparation(ctx context.Context, previous RatingKey, playing
 	return context.WithValue(ctx, nextEpisodePreparationKey{}, nextEpisodePreparation{previous, playing})
 }
 
+// PreparedPatience is how long Play lets the indexers name a larger picture than
+// that of the source which was prepared for it.
+const PreparedPatience = time.Second
+
 // NextEpisodeAllowance is what preparing one episode ahead may cost at the
 // indexers: one search and one NZB (or .torrent file). Every attempt for the
 // episode, from any device, shares it, so repeated progress reports cannot
@@ -288,6 +292,9 @@ func WithNextEpisodePreparation(ctx context.Context, previous RatingKey, playing
 type NextEpisodeAllowance struct {
 	searched, downloaded atomic.Bool
 }
+
+// SearchLeft reports whether the episode's one search is still to be had.
+func (a *NextEpisodeAllowance) SearchLeft() bool { return a != nil && !a.searched.Load() }
 
 // TakeDownload claims the episode's one download. ReturnDownload gives it
 // back when no indexer was asked.

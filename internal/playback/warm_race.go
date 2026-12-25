@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -23,6 +24,7 @@ type warmPlayRace struct {
 	id         identity
 	entry      *warmEntry
 	resolution *core.Resolution
+	weigh      bool // Play weighs resolution like any other: it may not be the best
 	viewer     core.User
 	published  bool
 	winner     atomic.Uint32
@@ -89,6 +91,11 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 	if race == nil {
 		return m.selectInitialSource(ctx, s, profile, admit)
 	}
+	if race.published && race.resolution == nil {
+		// The preparation has ended with a source that isn't the best one known.
+		// Play weighs it like any other.
+		return m.selectInitialSource(ctx, s, profile, admit)
+	}
 	if race.published {
 		// The joined preparation completed while Play was waiting. Keep its
 		// probe and open it under Play's admission rules.
@@ -109,13 +116,28 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		return m.warm[id] == entry && !entry.detailOnly && (entry.openingProven() || entry.probe != nil) &&
 			warmAcceptable(entry, profile, s.caps, original)
 	}
+	searching := time.Now()
 	go func() {
 		select {
 		case <-cold.Done():
 			return
 		case <-entry.done:
 		}
-		if warmReady() && race.winner.CompareAndSwap(warmRacePending, warmRaceWarm) {
+		if !warmReady() {
+			return
+		}
+		if !m.warmLeads(cold, s, entry, false) {
+			// The indexers may still name a better one, for a moment.
+			select {
+			case <-cold.Done():
+				return
+			case <-time.After(time.Until(searching.Add(core.PreparedPatience))):
+			}
+			if !warmReady() || !m.warmLeads(cold, s, entry, true) {
+				return
+			}
+		}
+		if race.winner.CompareAndSwap(warmRacePending, warmRaceWarm) {
 			cancelCold()
 		}
 	}()
@@ -131,6 +153,38 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		return m.selectInitialSource(ctx, s, profile, admit)
 	}
 	return g, err
+}
+
+type preparedLeader interface {
+	PreparedLeads(ctx context.Context, req core.ResolveRequest, prepared *core.Resolution, waited bool) bool
+}
+
+// preparedLeads reports whether Play would choose res itself as things are known
+// now, so that it may start without being weighed again. waited: the indexers had
+// their time to name a better one.
+func (m *Manager) preparedLeads(ctx context.Context, s *session, e *warmEntry, res *core.Resolution, waited bool) bool {
+	if res == nil {
+		return false
+	}
+	if !e.nextEpisode {
+		return true
+	}
+	leader, ok := m.deps.Resolver.(preparedLeader)
+	if !ok || s.isKind() || m.ownerChoiceCovers(s, res.Release.ID) {
+		return true
+	}
+	u := m.effectiveResolveUser(ctx, s.user)
+	req, _, _ := m.sourceSelectionExclusions(ctx, core.ResolveRequest{
+		Title: s.title, Client: s.caps, User: &u, Prefer: s.prefer,
+	}, s.ident.key, "")
+	return leader.PreparedLeads(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), req, res, waited)
+}
+
+func (m *Manager) warmLeads(ctx context.Context, s *session, e *warmEntry, waited bool) bool {
+	m.mu.Lock()
+	res := e.res
+	m.mu.Unlock()
+	return m.preparedLeads(ctx, s, e, res, waited)
 }
 
 func (m *Manager) claimPendingWarm(ctx context.Context, s *session, profile core.QualityProfile) *warmPlayRace {
@@ -173,7 +227,14 @@ waitForCandidate:
 	select {
 	case <-entry.done:
 		if joined && !entry.detailOnly && entry.probe != nil {
-			return &warmPlayRace{published: true}
+			res := entry.res
+			m.mu.Unlock()
+			leads := m.preparedLeads(ctx, s, entry, res, false)
+			m.mu.Lock()
+			if !leads {
+				res = nil
+			}
+			return &warmPlayRace{published: true, resolution: res}
 		}
 		return nil
 	default:
@@ -185,14 +246,18 @@ waitForCandidate:
 		entry.playOpenRacers++
 	}
 	var resolution *core.Resolution
+	weigh := false
 	if entry.opening != nil && (s.exact || entry.openingPinned || !m.preparedSourceCoolingDownLocked(ctx, s.ident.key, s.prefer, entry.opening, m.now())) {
 		snapshot := *entry.opening
 		if snapshot.ProfileIdentity == "" {
 			snapshot.ProfileIdentity = entry.profileKey
 		}
 		resolution = &snapshot
+		m.mu.Unlock()
+		weigh = !m.preparedLeads(ctx, s, entry, resolution, false)
+		m.mu.Lock()
 	}
-	return &warmPlayRace{id: id, entry: entry, resolution: resolution, viewer: entry.resolveViewer}
+	return &warmPlayRace{id: id, entry: entry, resolution: resolution, weigh: weigh, viewer: entry.resolveViewer}
 }
 
 func (e *warmEntry) notifyCandidateChangedLocked() {

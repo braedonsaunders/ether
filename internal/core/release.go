@@ -694,6 +694,9 @@ type Resolution struct {
 	AutoSelectionReason    AutoSelectionReason `json:"autoSelectionReason,omitempty"`
 	SelectionDetail        string              `json:"-"`
 	ProfileIdentity        string              `json:"-"`
+	// PreparedAhead: chosen before anybody pressed Play, by a preparation that may
+	// have known less than Play can find.
+	PreparedAhead bool `json:"-"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
 	// AudioFallbackVersion is the cold language slot admitted with an Auto release.

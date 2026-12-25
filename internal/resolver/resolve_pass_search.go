@@ -53,6 +53,10 @@ func (pass *resolvePass) prepareSearch() passAnswer {
 		pass.early.refreshingProfile = playbackSearch(pass.ctx) && core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly
 		pass.early.disabled = pass.early.disabled || !pass.early.refreshingProfile
 	}
+	if prepared := pass.prepared; prepared != nil && prepared.PreparedAhead && !pass.profileChanged && playbackSearch(pass.ctx) &&
+		core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly {
+		pass.early.ahead = &prepared.Release
+	}
 	pass.early.shareSearch = !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && !pass.hasExclude && !pass.req.PreferredOnly &&
 		playbackSearch(pass.ctx) && core.IsAutoVersionSelector(pass.req.Prefer) && !core.DiscNavigation(pass.ctx) &&
 		!core.PlaybackAudioSearch(pass.ctx).PrefersVerifiedAudio() && !core.PlaybackAudioSearch(pass.ctx).Exhausted()
@@ -100,6 +104,11 @@ func (pass *resolvePass) tryReadySource() passAnswer {
 // tryFeed checks releases the feeds found, before any search.
 func (pass *resolvePass) tryFeed() passAnswer {
 	s := pass.s
+	if core.NextEpisodeDownload(pass.ctx) {
+		// The next episode is prepared with one download. It goes to the best
+		// of all known releases, not to the first one a feed names.
+		return nextStage
+	}
 	if len(pass.discovered) > 0 && !pass.profileChanged {
 		pass.early.arrived(pass.discovered)
 		pass.early.startFeed()
@@ -396,6 +405,27 @@ func (pass *resolvePass) mergeResults() passAnswer {
 		pass.results = withRelease(pass.results, pass.pin.Release)
 	}
 	return nextStage
+}
+
+// tryPreparedAhead starts the source that was prepared for this Play when the
+// indexers had their time and nobody has named one with a larger picture. The
+// search goes on behind it.
+func (pass *resolvePass) tryPreparedAhead() passAnswer {
+	if pass.early.ahead == nil || pass.early.largerNamed() {
+		return nextStage
+	}
+	pass.s.noteNoLarger(pass.search, core.ResolutionTier(0, pass.prepared.Release.Info.Height))
+	if !pass.early.aheadStands {
+		return nextStage // the search has ended, and the whole list decides
+	}
+	res := pass.s.readyAuto(pass.ctx, pass.req, pass.search, pass.profile, pass.prepared, slices.Concat(pass.library, pass.results), pass.discovered, &pass.trace, readyAhead)
+	if res == nil {
+		return nextStage
+	}
+	if pass.req.Prefer != "" {
+		pass.selector, pass.slotRelease = pass.req.Prefer, res.Release.ID
+	}
+	return answered(res, nil)
 }
 
 // rankResults filters and orders the results, refreshing an incomplete

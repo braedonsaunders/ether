@@ -1653,8 +1653,13 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 					if res == nil && reason == core.PrewarmNextEpisode && ctx.Err() == nil {
 						// Nothing Ether knows could be prepared. Look for the
 						// episode once instead of leaving it to Play.
-						if searcher, ok := m.deps.Resolver.(nextEpisodeSearcher); ok && searcher.SearchNextEpisode(ctx, title) {
-							res, err = m.deps.Resolver.Resolve(resolveCtx, req)
+						// The best known copy was left aside for that search, so it
+						// has its turn again also when the search has failed.
+						allowance := core.NextEpisodeAllowanceFrom(ctx)
+						if searcher, ok := m.deps.Resolver.(nextEpisodeSearcher); ok && allowance.SearchLeft() {
+							if searcher.SearchNextEpisode(ctx, title); !allowance.SearchLeft() && ctx.Err() == nil {
+								res, err = m.deps.Resolver.Resolve(resolveCtx, req)
+							}
 						}
 					}
 					if (err != nil || res == nil) && !id.exact && !playProbe && reason == core.PrewarmDetail && caps.BroadcastBitrateKbps == 0 {
@@ -2917,7 +2922,7 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		if race.resolution != nil && isAutoVersionSelector(prefer) &&
 			(!e.originalAudio || e.originalLanguage == strings.TrimSpace(originalLanguage)) &&
 			!m.releaseBlocked(ctx, race.resolution.Release.ID) {
-			return &warmEntry{res: race.resolution, detailPreparation: e.detailPreparation && caps.Protocol == "jellyfin", resolveViewer: race.viewer}
+			return &warmEntry{res: race.resolution, detailPreparation: e.detailPreparation && caps.Protocol == "jellyfin", nextEpisode: e.nextEpisode, resolveViewer: race.viewer}
 		}
 		return nil
 	}

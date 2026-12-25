@@ -80,6 +80,10 @@ func noteSearchMiss(ctx context.Context, err error) {
 		core.NoteSearchGap(ctx, gap.until)
 		return
 	}
+	if errors.Is(err, errSpeculativeShare) {
+		core.NoteSearchSpared(ctx)
+		return
+	}
 	core.NoteSearchIncomplete(ctx)
 }
 

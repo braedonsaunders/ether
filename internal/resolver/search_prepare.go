@@ -63,6 +63,10 @@ type searchPreparation struct {
 	// A prepared source from another profile needs a fresh ranking slate.
 	// Give discovery the full Play startup budget before using partial rows.
 	refreshingProfile bool
+	// ahead is a source prepared before Play that has a smaller picture than this
+	// viewer may have. aheadStands: nobody has named a larger one in time.
+	ahead       *core.Release
+	aheadStands bool
 	// slotOffer names the release a cold version slot would play from the
 	// rows that have arrived, whatever its availability. Its health check
 	// runs while slower indexers finish; slotResults is the snapshot the
@@ -536,6 +540,30 @@ func (p *searchPreparation) discoveryHandoffWindow() time.Duration {
 		return rankedSourceGrace
 	}
 	return discoveryWindow
+}
+
+// largerNamed reports a copy this viewer may have with a larger picture than the
+// source that was prepared.
+func (p *searchPreparation) largerNamed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	tier := core.ResolutionTier(0, p.ahead.Info.Height)
+	return slices.ContainsFunc(p.ranked, func(c candidate) bool { return c.rel.ID != p.ahead.ID && c.pictureTier() > tier })
+}
+
+// aheadResults ends the wait of a Play whose prepared source has a smaller picture
+// than the viewer may have, once the indexers had their time to name a larger one.
+func (p *searchPreparation) aheadResults() []core.Release {
+	if p.ahead == nil || time.Since(p.started) < core.PreparedPatience {
+		return nil
+	}
+	if p.largerNamed() {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.aheadStands = true
+	return append([]core.Release{*p.ahead}, slices.DeleteFunc(slices.Clone(p.all), func(r core.Release) bool { return r.ID == p.ahead.ID })...)
 }
 
 func (p *searchPreparation) readyResults(round *sourceRound) []core.Release {
@@ -1159,7 +1187,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 			}
 			final = searchCacheEntry{
 				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-				incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
+				incomplete: incomplete, incompleteScope: scope, spared: coverage.Spared(), gapUntil: gapUntil,
 			}
 		}
 		if play {
@@ -1221,6 +1249,10 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 			}
 			if len(ready) == 0 {
 				ready = p.unwaitedResults(ctx, round)
+			}
+			if len(ready) == 0 {
+				ready = p.aheadResults()
+				why = "nobody named a larger picture than the prepared one in time"
 			}
 			if len(ready) > 0 {
 				if ctx.Err() != nil {
@@ -1312,7 +1344,7 @@ func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Index
 			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
 			published = p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
 				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-				incomplete: incomplete, gapUntil: gapUntil,
+				incomplete: incomplete, spared: coverage.Spared(), gapUntil: gapUntil,
 			})
 		}
 		p.svc.finishLiveSearch(ls, published)
@@ -1377,6 +1409,9 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 			return p.followPlaySearch(ls, ready), nil
 		}
 		if ready := p.handoffPlayableSlate(ctx, round); len(ready) > 0 {
+			return p.followPlaySearch(ls, ready), nil
+		}
+		if ready := p.aheadResults(); len(ready) > 0 {
 			return p.followPlaySearch(ls, ready), nil
 		}
 		if overdue && (len(results) > 0 || !p.search.AnimeEpisode() || p.search.AnimeNames() == nil) {

@@ -98,6 +98,12 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 				}
 			}
 			res, cached = warm.res, warm.probe
+			if warm.nextEpisode && !recentPlayProbe {
+				// What an app asks for right before Play is chosen by Play's rules.
+				ahead := *res
+				ahead.PreparedAhead = true
+				res = &ahead
+			}
 			if m.titleReleaseRejected(ctx, s.ident.key, res.Release) || m.releaseNeedsStallVerification(s.ident.key, res.Release.ID) {
 				res, cached, probeViewer = nil, nil, nil
 			}
@@ -381,7 +387,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 	// admission rules before asking the resolver for any replacements.
 	race := warmRaceFrom(ctx)
 	racedWarm := res != nil && !fromResume && (ctx.Value(warmOpenWinnerKey{}) != nil ||
-		race != nil && race.resolution != nil && race.resolution.Release.ID == res.Release.ID)
+		race != nil && race.resolution != nil && !race.weigh && race.resolution.Release.ID == res.Release.ID)
 	var preparedFallback *core.Resolution
 	var preparedFacts *probeCache
 	var preparedResume bool

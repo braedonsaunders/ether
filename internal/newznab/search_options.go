@@ -83,6 +83,7 @@ type searchFlight struct {
 	// copies it saw (core.PrivateHashes); all set before done closes.
 	incomplete bool
 	gapUntil   time.Time
+	spared     bool // an indexer kept its requests for Play (core.NoteSearchSpared)
 	private    []string
 	// keep is the leader's coverage when Keep's own refusals were all it
 	// missed (core.SearchCoverage.KeepRefusalsOnly); set before done closes.
@@ -832,7 +833,7 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 				} else if until, gapOnly := coverage.GapOnly(); gapOnly {
 					f.gapUntil = until
 				} else {
-					f.incomplete = coverage.Incomplete()
+					f.incomplete, f.spared = coverage.Incomplete(), coverage.Spared()
 				}
 				f.noteCoverage(ctx)
 				if f.partial = partial.Load(); f.partial {
@@ -943,6 +944,8 @@ func (f *searchFlight) follow(ctx context.Context, arrived func([]core.Release))
 func (f *searchFlight) noteCoverage(ctx context.Context) {
 	if f.keep != nil {
 		core.NoteKeepRefusals(ctx, f.keep)
+	} else if f.spared {
+		core.NoteSearchSpared(ctx)
 	} else if f.incomplete {
 		core.NoteSearchIncomplete(ctx)
 	} else if !f.gapUntil.IsZero() {
