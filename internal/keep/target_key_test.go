@@ -25,6 +25,7 @@ func TestTargetKeyFields(t *testing.T) {
 		"MovieYear":           "same-title",
 		"WantedLanguages":     "ranking", // orders language versions of the same title
 		"OriginalLanguage":    "ranking",
+		"PackTitles":          "ranking",  // orders the files of a pack of several shows, and is not stored
 		"ArchivePassword":     "unstored", // never serialized
 		"AirDate":             "check",    // date evidence for the same episode; selection uses the pick's stored target
 		"ShowYear":            "check",
