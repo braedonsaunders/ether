@@ -9,6 +9,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 type scopedTrackSource struct {
@@ -132,7 +133,7 @@ func (a *App) projectVersionAudio(ctx context.Context, req core.ResolveRequest, 
 			if showSubtitle {
 				subtitle := -1
 				if tracks.Subtitle >= 0 {
-					subtitle = media.Streams[tracks.Subtitle].Index
+					subtitle = media.Streams[transcode.TextSubtitleForClient(media, tracks.Subtitle, req.Client)].Index
 				}
 				v.PreferredSubtitleStream = &subtitle
 			}

@@ -331,19 +331,11 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		}
 	}
-	if b.deps.SelectScopedTracks != nil || b.deps.SelectTracks != nil {
-		var selected core.DecideOptions
-		var terr error
-		if b.deps.SelectScopedTracks != nil {
-			selected, terr = b.deps.SelectScopedTracks(ctx, viewer, s.public.Device, title, ps.Info, planReq.Intent.Options, planReq.Intent.AudioSet, planReq.Intent.SubtitleSet)
-		} else {
-			selected, terr = b.deps.SelectTracks(ctx, viewer, title, ps.Info, planReq.Intent.Options, planReq.Intent.AudioSet, planReq.Intent.SubtitleSet)
-		}
-		if terr != nil {
-			return frontend.PlayPlan{}, terr
-		}
-		planReq.Intent.Options = selected
+	selected, terr := b.selectTracks(ctx, viewer, s.public.Device, planReq.Caps, title, ps.Info, planReq.Intent.Options, planReq.Intent.AudioSet, planReq.Intent.SubtitleSet)
+	if terr != nil {
+		return frontend.PlayPlan{}, terr
 	}
+	planReq.Intent.Options = selected
 	// A carried rule choice can still be dropped by normal admission.
 	planReq.Intent.SubtitleSet = manualSubtitle
 	sourceChosenAt := b.deps.Now()

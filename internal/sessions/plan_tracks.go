@@ -6,6 +6,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 func (b *Broker) selectPlanTracks(ctx context.Context, req *frontend.PlanRequest, title *core.Title, ps *core.PlaySession) error {
@@ -20,13 +21,32 @@ func (b *Broker) selectPlanTracks(ctx context.Context, req *frontend.PlanRequest
 		}
 	}
 	return selectInPickedLanguage(&req.Intent, ps.Info, audioSet, func(opts core.DecideOptions, audioSet bool) (core.DecideOptions, error) {
-		if b.deps.SelectScopedTracks != nil {
-			return b.deps.SelectScopedTracks(ctx, req.Viewer, req.Device, title, ps.Info, opts, audioSet, subtitleSet)
-		} else if b.deps.SelectTracks != nil {
-			return b.deps.SelectTracks(ctx, req.Viewer, title, ps.Info, opts, audioSet, subtitleSet)
-		}
-		return opts, nil
+		return b.selectTracks(ctx, req.Viewer, req.Device, req.Caps, title, ps.Info, opts, audioSet, subtitleSet)
 	})
+}
+
+// selectTracks applies the viewer's preferences to what the client left open.
+func (b *Broker) selectTracks(ctx context.Context, viewer *core.Viewer, device core.Device, caps core.ClientCaps, title *core.Title, info core.MediaInfo, opts core.DecideOptions, audioSet, subtitleSet bool) (core.DecideOptions, error) {
+	asked := opts.SubtitleStream
+	var err error
+	switch {
+	case b.deps.SelectScopedTracks != nil:
+		opts, err = b.deps.SelectScopedTracks(ctx, viewer, device, title, info, opts, audioSet, subtitleSet)
+	case b.deps.SelectTracks != nil:
+		opts, err = b.deps.SelectTracks(ctx, viewer, title, info, opts, audioSet, subtitleSet)
+	default:
+		return opts, nil
+	}
+	if err != nil || subtitleSet && opts.SubtitleStream == asked || opts.SubtitleStream < 0 {
+		return opts, err
+	}
+	for pos, stream := range info.Streams {
+		if stream.Type == "subtitle" && stream.Index == opts.SubtitleStream {
+			opts.SubtitleStream = info.Streams[transcode.TextSubtitleForClient(info, pos, caps)].Index
+			break
+		}
+	}
+	return opts, nil
 }
 
 // pinRequestedTracks binds a plan to the exact source revision when the
