@@ -1470,7 +1470,7 @@ func (s *State) progressChange(ctx context.Context, userID int64, key core.Ratin
 
 // Scrobble marks an item watched: view count increments, offset clears.
 func (s *State) Scrobble(ctx context.Context, userID int64, key core.RatingKey) error {
-	if s.pending != nil {
+	if s.pending != nil && !s.pending.diskRefuses() {
 		return s.queueWatchMark(ctx, userID, key, true, false)
 	}
 	return s.ScrobbleMany(ctx, userID, []core.RatingKey{key})
@@ -1490,7 +1490,7 @@ func (s *State) scrobbleManyAt(ctx context.Context, userID int64, keys []core.Ra
 // Unscrobble marks an item unwatched: view count and offset clear. The
 // user's rating and history log are kept (history is a log, not status).
 func (s *State) Unscrobble(ctx context.Context, userID int64, key core.RatingKey) error {
-	if s.pending != nil {
+	if s.pending != nil && !s.pending.diskRefuses() {
 		return s.queueWatchMark(ctx, userID, key, false, false)
 	}
 	return s.UnscrobbleMany(ctx, userID, []core.RatingKey{key})

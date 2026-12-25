@@ -18,6 +18,9 @@ import (
 // long enough to outlive a player's final request.
 const pendingCapacity = 4096
 
+// pendingDiskRetry is how often a write is tried again that the disk refused.
+const pendingDiskRetry = 5 * time.Second
+
 type pendingWrite struct {
 	progress progressWrite
 	received time.Time
@@ -38,6 +41,7 @@ type pendingWrites struct {
 	work    lifecycle.Activity
 	seq     uint64
 	closed  bool
+	refused bool // the disk refused the last attempt
 	wake    chan struct{}
 	stop    chan struct{}
 	done    chan struct{}
@@ -178,11 +182,34 @@ func (p *pendingWrites) snapshot(user int64, keys []core.RatingKey) map[core.Rat
 	return out
 }
 
-// room reports whether n more writes fit.
+// diskRefuses reports that the disk took no write at the last attempt. A mark is
+// written at once then, so that the app learns whether it is saved. Progress is
+// still held: playback goes on, and the next report replaces it.
+func (p *pendingWrites) diskRefuses() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.refused
+}
+
+func (p *pendingWrites) setDiskRefuses(err error) {
+	p.mu.Lock()
+	changed := p.refused != (err != nil)
+	p.refused = err != nil
+	held := len(p.entries)
+	p.mu.Unlock()
+	switch {
+	case changed && err != nil:
+		p.s.log.Error("state: the disk takes no watch writes; keeping them until it does", "held", held, "err", err)
+	case changed:
+		p.s.log.Info("state: the disk takes watch writes again")
+	}
+}
+
+// room reports whether n more marks can wait here.
 func (p *pendingWrites) room(n int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return !p.closed && len(p.entries)+n <= pendingCapacity
+	return !p.closed && !p.refused && len(p.entries)+n <= pendingCapacity
 }
 
 func (p *pendingWrites) userKeys(user int64) []core.RatingKey {
@@ -270,8 +297,15 @@ func (p *pendingWrites) run() {
 		err := p.apply(ctx, k, w)
 		cancel()
 		if err == nil {
+			p.setDiskRefuses(nil)
 			p.acknowledge(k, w)
 			continue
+		}
+		retry := 100 * time.Millisecond
+		held := store.IsDiskFailure(err)
+		if held {
+			p.setDiskRefuses(err)
+			retry = pendingDiskRetry
 		}
 		if !store.IsWriteContention(err) {
 			p.mu.Lock()
@@ -287,17 +321,17 @@ func (p *pendingWrites) run() {
 					fence.err = err
 					close(fence.done)
 				}
-			} else if current.seq == w.seq {
+			} else if current.seq == w.seq && !held {
 				delete(p.entries, k)
 				p.work.Done()
 			}
 			p.mu.Unlock()
-			if fence == nil {
+			if fence == nil && !held {
 				p.s.log.Warn("state: dropping watch write that cannot be applied", "user", k.user, "key", k.key, "kind", w.kind, "err", err)
 				continue
 			}
 		}
-		timer := time.NewTimer(100 * time.Millisecond)
+		timer := time.NewTimer(retry)
 		select {
 		case <-p.stop:
 			timer.Stop()
@@ -332,7 +366,7 @@ func (p *pendingWrites) close(ctx context.Context) error {
 			return nil
 		}
 		if err := p.apply(ctx, k, w); err != nil {
-			if store.IsWriteContention(err) {
+			if store.IsWriteContention(err) || store.IsDiskFailure(err) {
 				p.s.log.Warn("state: pending watch writes could not be flushed", "err", err)
 				return err
 			}

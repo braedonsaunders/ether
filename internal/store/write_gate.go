@@ -15,10 +15,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"weak"
 
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // SQLite has one writer. Left to SQLite, connections that want to write at
@@ -256,6 +259,23 @@ var errWriteGateTimeout = errors.New("database is locked (waited 10s for this pr
 // whose operation is already scoped to a write.
 func IsWriteContention(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || IsDatabaseWriteContention(err)
+}
+
+// IsDiskFailure reports that the disk refused a write: it is full, read-only or
+// failing. The same write can succeed later.
+func IsDiskFailure(err error) bool {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EROFS) {
+		return true
+	}
+	var failed *sqlite.Error
+	if !errors.As(err, &failed) {
+		return false
+	}
+	switch failed.Code() & 0xff {
+	case sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN:
+		return true
+	}
+	return false
 }
 
 var errWriterWait = errors.New("waiting for a database writer")
