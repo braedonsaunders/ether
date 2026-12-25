@@ -177,6 +177,7 @@ var keepPreSendSentinels = []struct {
 	{"errCleanupBusy", errCleanupBusy, KeepPreSendAbort},
 	{"errCleanupUndecided", errCleanupUndecided, KeepPreSendAbort},
 	// The account restore's own: the matcher makes none of its adds.
+	{"ErrAccountAmbiguous", ErrAccountAmbiguous, KeepPreSendAbort},
 	{"ErrRestoreAccount", ErrRestoreAccount, KeepPreSendAbort},
 	{"ErrRestoreCluster", ErrRestoreCluster, KeepPreSendAbort},
 	{"ErrRestoreDownloads", ErrRestoreDownloads, KeepPreSendAbort},
