@@ -647,6 +647,18 @@ func TestPreviewsAfterTheEnd(t *testing.T) {
 	}
 }
 
+// A video that is converted and sent in one piece is not measured.
+func TestNoPreviewsBesideAConversionInOnePiece(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	if _, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "http-1", InputURL: "http://127.0.0.1/src", Info: httpInfo(),
+		Decision: core.Decision{Kind: core.DecisionTranscode, Container: "mkv"}, Protocol: core.ProtocolHTTP}); err != nil {
+		t.Fatal(err)
+	}
+	if m.roomForPreviewAhead() {
+		t.Error("room before it has started")
+	}
+}
+
 // The time in which an encoder is held back is not its own. Counted, it would
 // look slow and lose quality, also when it was held between two looks.
 func TestEncodeSpeedDropsHeldTime(t *testing.T) {

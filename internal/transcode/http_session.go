@@ -125,6 +125,7 @@ func (m *Manager) startHTTPWithHW(ctx context.Context, req core.HLSRequest, life
 		encoder:         life,
 		sessionInput:    sessionInput{liveInput: req.LiveInput, noVideoTranscode: req.NoVideoTranscode},
 		sessionDelivery: sessionDelivery{changed: make(chan struct{})},
+		sessionEncoding: sessionEncoding{resumeAt: -1, endSeg: -1}, // nothing is stopped for later, nothing at its end
 	}
 	if !life.attach(stub) {
 		return nil, errors.New("transcode: session closed")
