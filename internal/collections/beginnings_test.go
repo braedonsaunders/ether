@@ -78,7 +78,11 @@ func TestBeginningsOfCollections(t *testing.T) {
 			t.Fatal(err)
 		}
 		seedParityCatalogue(t, ctx, cat, &clock, now, size)
-		seedLastForKids(t, ctx, cat, now)
+		others := presenceMembers + 10
+		if size == 5000 {
+			others = commonGenre // only of a common genre the first titles are read alone
+		}
+		seedLastForKids(t, ctx, cat, now, others)
 		svc, err := New(db, cat, slog.Default(), WithLiveTTL(0))
 		if err != nil {
 			t.Fatal(err)
@@ -139,6 +143,11 @@ func TestBeginningsOfCollections(t *testing.T) {
 					}
 				}
 			}
+		}
+		opera, _ := localFacetSpec(facet("Opera"))
+		first, whole, err := svc.firstFacetMembers(reqmemo.With(ctx), opera, presenceMembers)
+		if err != nil || whole != (size < 5000) || !whole && len(first) != presenceMembers {
+			t.Fatalf("%d titles of Opera are looked at first, whole %t: %v", len(first), whole, err)
 		}
 		for _, viewer := range []*core.User{owner, kid, films} {
 			checkMemberProofs(t, ctx, svc, viewer, keys, names)
@@ -231,15 +240,21 @@ func checkMemberProofs(t *testing.T, ctx context.Context, svc *Service, viewer *
 	}
 }
 
+// commonGenre is more titles than a genre has that is read whole.
+const commonGenre = 2100
+
 // seedLastForKids adds a genre whose only title for a child comes after more others than are
 // looked at first.
-func seedLastForKids(t *testing.T, ctx context.Context, cat *catalog.Catalog, now time.Time) {
+func seedLastForKids(t *testing.T, ctx context.Context, cat *catalog.Catalog, now time.Time, others int) {
 	t.Helper()
 	var opera []core.Title
-	for i := range presenceMembers + 10 {
-		id := int64(700000 + i)
+	for i := range others + 1 {
+		id, popularity := int64(700000+i), float64(5000-i)
+		if i >= presenceMembers+10 {
+			popularity = 0
+		}
 		opera = append(opera, core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, IDs: core.IDs{TMDB: id}, Title: fmt.Sprintf("Opera %d", i),
-			Genres: []string{"Opera"}, ContentRating: "R", Popularity: float64(500 - i), Year: 1940, Released: now.AddDate(-86, 0, 0), PosterPath: "/o.jpg"})
+			Genres: []string{"Opera"}, ContentRating: "R", Popularity: popularity, Year: 1940, Released: now.AddDate(-86, 0, 0), PosterPath: "/o.jpg"})
 	}
 	opera[len(opera)-1].ContentRating = "G"
 	if err := cat.UpsertDetailedTitles(ctx, opera); err != nil {
