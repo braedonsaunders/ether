@@ -133,7 +133,10 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		if !adds {
 			waits = []any{SeasonWaitsLead, SeasonWaitsSearch}
 		}
-		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error { return s.WithTx(tx).askWhere(ctx, now, `waits IN (?,?)`, waits...) }); err != nil {
+		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+			_, err := s.WithTx(tx).askWhere(ctx, now, `waits IN (?,?)`, waits...)
+			return err
+		}); err != nil {
 			return false, 0, err
 		}
 		t.begun, t.adds = true, adds

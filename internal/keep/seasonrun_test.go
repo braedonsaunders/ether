@@ -942,6 +942,46 @@ func TestTermWithManySeasonsThatWait(t *testing.T) {
 	}
 }
 
+// Many seasons whose profile has no source wait beside one that has. A term, and a source
+// for the other, leave them as they are: it can help none of them. When their own profile
+// gets one they are all looked at.
+func TestTermWithManySeasonsWithoutASource(t *testing.T) {
+	const shows, seasons = 400, 5
+	h := newHousehold(t)
+	h.offers = func(core.ListedEpisode) string { return "" }
+	of := slices.Repeat([]int{1}, seasons)
+	for show := range int64(shows) {
+		h.keep(show+1, of...)
+	}
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='only Usenet'`))
+	h.without = map[string]bool{"only Usenet": true}
+	h.keep(shows+1, 1)
+	h.work()
+	for _, tc := range []struct {
+		name  string
+		do    func()
+		asked int
+	}{
+		{"a term", h.term, 0},
+		{"a source for the other", func() { h.seasons.SourceAdded() }, 0},
+		{"a source for theirs", func() { h.without = nil; h.seasons.SourceAdded() }, shows * seasons},
+	} {
+		tc.do()
+		before, searches := h.marks(), len(h.searches)
+		ctx, stats := store.WithQueryStats(t.Context())
+		began := time.Now()
+		turned(h.seasons.Next(ctx))
+		took, asked := time.Since(began), 0
+		for season, marks := range h.marks() {
+			asked += store.BoolInt(marks != before[season])
+		}
+		t.Logf("%s: %d seasons wait, %d asked, %d statements, %v", tc.name, shows*seasons, asked, len(stats.Statements()), took)
+		if asked != tc.asked || len(h.searches) != searches {
+			t.Errorf("%s: %d asked, %d searches", tc.name, asked, len(h.searches)-searches)
+		}
+	}
+}
+
 // A search that found nothing for an episode while a source was missing is repeated once,
 // and what the others have is taken at once.
 func TestSeasonsWithASourceMissing(t *testing.T) {

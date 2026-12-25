@@ -213,8 +213,19 @@ func (s *Store) moveImports(ctx context.Context, m ProfileMove) error {
 }
 
 func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
-	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+	asked := 0
+	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) (err error) {
 		st := s.WithTx(tx)
+		if !m.Renamed { // after a rename there are the sources that there were
+			if asked, err = st.askMoved(ctx, m); err != nil {
+				return err
+			}
+			if asked > 0 {
+				if err := s.notify(ctx, tx); err != nil {
+					return err
+				}
+			}
+		}
 		n, err := changedRows(tx.ExecContext(ctx, moveTitlesSQL(s.dialect()), m.To, m.From))
 		if err != nil || n == 0 {
 			return err
@@ -245,28 +256,31 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 				}
 			}
 		}
-		if !m.Renamed {
-			if err := st.askMoved(ctx, m.To); err != nil {
-				return err
-			}
-		}
 		return s.evidence(ctx, tx, "") // of any number of titles: all
 	})
+	if err == nil && asked > 0 {
+		s.wake(ctx) // nothing else tells the leader that these are due
+	}
+	return err
 }
 
-// askMoved has the seasons looked at that rest or wait for a time and have an episode with
-// the profile, which some just got: what they waited for was said of another one.
-func (s *Store) askMoved(ctx context.Context, profile string) error {
-	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonTurnStep); err != nil || !ok {
-		return err
+// askMoved has the seasons looked at that another profile helps, of the shows that are to
+// get it (askUnasked): what they waited for was said of the one they have still.
+func (s *Store) askMoved(ctx context.Context, m ProfileMove) (int, error) {
+	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
+		return 0, err
+	}
+	// The titles are locked before their seasons.
+	if s.dialect() == store.Postgres {
+		if _, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_titles WHERE profile=?`+rowOrder+` FOR UPDATE`, m.From); err != nil {
+			return 0, err
+		}
 	}
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return s.askWhere(ctx, at, `waits IN (?,?,?,?) AND EXISTS(SELECT 1 FROM keep_titles s CROSS JOIN keep_members m CROSS JOIN keep_titles k
- WHERE s.title_key=keep_seasons.show_key AND s.scope='show' AND s.slot='`+AutoSlot+`' AND m.show_id=s.id AND m.season=keep_seasons.season
- AND k.title_key=m.title_key AND k.scope='title' AND k.slot='`+AutoSlot+`' AND k.profile=?)`, SeasonWaitsNoSource, SeasonWaitsDue, SeasonWaitsAccount, SeasonWaitsHeld, profile)
+	return s.askUnasked(ctx, at, true, []ProfileMove{m})
 }
 
 func jsonProfile(name string) string {

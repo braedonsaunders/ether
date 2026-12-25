@@ -380,11 +380,12 @@ func TestSeasonRowsAreLockedInOrder(t *testing.T) {
 
 // A new source beside every other writer of a season's rows, whichever is first: both
 // end. It waits for a row that it writes. What is noted for the episodes it leaves as
-// it is, and does not wait for.
+// it is, and does not wait for. The seasons that the daily walk deletes are of no show
+// that is kept, so it has none of them looked at.
 func TestNewSourceBesideSeasonWriters(t *testing.T) {
 	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
 	for _, by := range seasonWriters() {
-		if by.name == "a new source" {
+		if by.name == "a new source" || by.name == "the daily walk" && by.table == "keep_seasons" {
 			continue
 		}
 		writes := by.table != "keep_season_candidates"

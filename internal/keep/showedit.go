@@ -389,7 +389,7 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 	if turns, err := s.applied(ctx, "keep", seasonTurnStep); err != nil {
 		return err
 	} else if turns {
-		if err := s.askWhere(ctx, at, `show_key=(SELECT title_key FROM keep_titles WHERE id=?)`, id); err != nil {
+		if _, err := s.askWhere(ctx, at, `show_key=(SELECT title_key FROM keep_titles WHERE id=?)`, id); err != nil {
 			return err
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -322,4 +323,29 @@ func TestFeedsWakeTheSeasons(t *testing.T) {
 		t.Error("asked again without a page")
 	default:
 	}
+}
+
+// Seasons rest for want of a source, and their profile is removed: the leader goes on with
+// them for the other profile at once, though nothing else happens.
+func TestSeasonGoesOnWithAnotherProfile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		src := h.season(0)
+		must(h.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='Old'`))
+		h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "Old", true })
+		h.start()
+		synctest.Wait() // until everybody sleeps
+		var waits string
+		if err := h.db.QueryRowContext(t.Context(), `SELECT waits FROM keep_seasons`).Scan(&waits); err != nil || waits != keep.SeasonWaitsNoSource || src.searches.Load() != 0 {
+			t.Fatalf("waits for %q after %d searches, %v", waits, src.searches.Load(), err)
+		}
+		if err := h.s.MoveProfiles(t.Context(), []keep.ProfileMove{{From: "Old", To: "HD"}}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-src.begun:
+		case <-time.After(hang):
+			t.Fatal("no search")
+		}
+	})
 }

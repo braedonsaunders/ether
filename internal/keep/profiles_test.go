@@ -2,6 +2,7 @@ package keep
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -214,6 +215,18 @@ func TestMoveProfilesAtScale(t *testing.T) {
 	if ran := len(stats.Statements()); ran > 20 {
 		t.Errorf("%d statements", ran)
 	}
+	// Shows among them, whose seasons wait for a source, get another profile in as few.
+	must(db.ExecContext(t.Context(), `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400) INSERT INTO keep_titles(title_key,scope,profile,created_at,updated_at) SELECT CAST(? AS BIGINT)+i*CAST(? AS BIGINT),'show',CASE WHEN i<=200 THEN 'Full HD' ELSE 'Other' END,0,0 FROM n`, int64(core.ShowKey(0)), int64(core.ShowKey(1)-core.ShowKey(0))))
+	must(db.ExecContext(t.Context(), `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5) INSERT INTO keep_seasons(show_key,season,waits) SELECT k.title_key,n.i,'source' FROM keep_titles k CROSS JOIN n WHERE k.scope='show'`))
+	ctx, stats = store.WithQueryStats(t.Context())
+	began := time.Now()
+	check(t, s.MoveProfiles(ctx, []ProfileMove{{From: "Full HD", To: "Other"}}))
+	var asked int
+	check(t, db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_seasons WHERE waits=''`).Scan(&asked))
+	t.Logf("another profile for %d titles and 200 shows: %d statements, %v", n, len(stats.Statements()), time.Since(began))
+	if ran := len(stats.Statements()); asked != 1000 || ran > 40 {
+		t.Errorf("%d seasons asked in %d statements", asked, ran)
+	}
 	d := store.DialectOf(db)
 	for _, q := range []planRow{
 		{"titles", "", moveTitlesSQL(d), []any{"B", "A"}},
@@ -377,6 +390,66 @@ func TestSeasonGetsAnotherProfile(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Another profile is told to the seasons that it can help, and to no other: those of the
+// shows that had the old one, if the new one has a source. Who changed any wakes the leader,
+// on this server and by the notice to the others.
+func TestMovedProfileAsksItsOwnSeasons(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		from          string
+		renamed, none bool // whether the new one has no source
+		asked         string
+	}{
+		{"a show's", "Old", false, false, "2/1"},
+		{"a show's, for one without a source", "Old", false, true, ""},
+		{"a show's, renamed", "Old", true, false, ""},
+		{"a film's alone", "Films", false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHousehold(t)
+			h.without = map[string]bool{"tv": true, "Old": true}
+			h.keep(1, 1)
+			two := h.keep(2, 1)
+			h.set(2, 0, "Old")
+			h.pass(two)
+			must(h.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(9), Profile: "Films"}, owner))
+			h.work()
+			if h.waits(1, 1) != SeasonWaitsNoSource || h.waits(2, 1) != SeasonWaitsNoSource {
+				t.Fatalf("they wait for %q and %q", h.waits(1, 1), h.waits(2, 1))
+			}
+			h.without = map[string]bool{"tv": tc.none}
+			before := h.marks()
+			woken, told := 0, 0
+			defer h.s.OnChange(func(context.Context) { woken++ })()
+			defer h.s.OnChangeTx(func(context.Context, *sql.Tx) error { told++; return nil })()
+			check(t, h.s.MoveProfiles(t.Context(), []ProfileMove{{From: tc.from, To: "tv", Renamed: tc.renamed}}))
+			asked := []string{}
+			for season, marks := range h.marks() {
+				if marks != before[season] {
+					asked = append(asked, season)
+				}
+			}
+			if strings.Join(asked, " ") != tc.asked || min(woken, 1) != len(asked) || min(told, 1) != len(asked) {
+				t.Errorf("asked %q, woken %d times, told %d times", asked, woken, told)
+			}
+		})
+	}
+}
+
+// marks are the versions of all seasons, by show and season.
+func (h *household) marks() map[string]int64 {
+	h.t.Helper()
+	out := map[string]int64{}
+	check(h.t, h.s.each(h.t.Context(), `SELECT show_key,season,marks FROM keep_seasons`, func(rows *sql.Rows) error {
+		var show core.RatingKey
+		var season, marks int64
+		err := rows.Scan(&show, &season, &marks)
+		out[fmt.Sprint(show.TMDB(), "/", season)] = marks
+		return err
+	}))
+	return out
 }
 
 // A title that has a profile in two versions is one title, kept with it as long as any
