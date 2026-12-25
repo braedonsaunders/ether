@@ -5,118 +5,121 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
+// slowBody is a provider's answer in held time: each part comes a gap after the one
+// before, and after the last one nothing more. It ends when its request is given up.
+type slowBody struct {
+	ctx   context.Context
+	parts [][]byte
+	gap   time.Duration
+	ends  bool // after the last part, instead of standing still
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	if len(b.parts) == 0 {
+		if b.ends {
+			return 0, io.EOF
+		}
+		<-b.ctx.Done()
+		return 0, b.ctx.Err()
+	}
+	select {
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	case <-time.After(b.gap):
+	}
+	n := copy(p, b.parts[0])
+	if b.parts[0] = b.parts[0][n:]; len(b.parts[0]) == 0 {
+		b.parts = b.parts[1:]
+	}
+	return n, nil
+}
+func (b *slowBody) Close() error { return nil }
+
+// openSlowTap opens a tap on such an answer and returns how long that took.
+func openSlowTap(t *testing.T, ctx context.Context, client *http.Client, body slowBody) (*upstreamTap, time.Duration) {
+	t.Helper()
+	client.Transport = lifecycleTransport(func(r *http.Request) (*http.Response, error) {
+		b := body
+		b.ctx = r.Context()
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: &b, Request: r}, nil
+	})
+	s := testService(t, Options{HTTPClient: client})
+	g := &inputGrant{origin: "http://provider.invalid", headers: http.Header{}, ctx: s.serviceContext()}
+	tap, _, _ := s.inputRelay.taps.acquire("test", "", 0, g)
+	t.Cleanup(func() { tap.close(nil) })
+	began := time.Now()
+	s.openTap(tap, g, "http://provider.invalid/live", http.Header{}, ctx)
+	return tap, time.Since(began)
+}
+
 func TestTapStartupBodyIdleAndCancellation(t *testing.T) {
-	old := relayIOTimeout
-	relayIOTimeout = 40 * time.Millisecond
-	defer func() { relayIOTimeout = old }()
 	for _, prefix := range []string{"", "#EXTM3U\n"} {
 		t.Run(prefix, func(t *testing.T) {
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Write([]byte(prefix))
-				w.(http.Flusher).Flush()
-				<-r.Context().Done()
-			}))
-			defer up.Close()
-			s := testService(t, Options{HTTPClient: up.Client()})
-			u, _ := url.Parse(up.URL)
-			g := &inputGrant{origin: relayOrigin(u), headers: http.Header{}, ctx: s.serviceContext()}
-			tap, _, _ := s.inputRelay.taps.acquire("test", "", 0, g)
-			done := make(chan struct{})
-			go func() { s.openTap(tap, g, up.URL, http.Header{}, context.Background()); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("body sniff or manifest read hung")
-			}
-			tap.close(nil)
+			synctest.Test(t, func(t *testing.T) {
+				body := slowBody{}
+				if prefix != "" {
+					body.parts = [][]byte{[]byte(prefix)}
+				}
+				if _, took := openSlowTap(t, context.Background(), &http.Client{}, body); took != relayIOTimeout {
+					t.Fatalf("gave up on a silent body after %s, want %s", took, relayIOTimeout)
+				}
+			})
 		})
 	}
 }
 
 func TestTapReadDeadlineWakesWithoutProviderBytes(t *testing.T) {
-	tap := &upstreamTap{}
-	tap.cond = sync.NewCond(&tap.mu)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { _, _, err := tap.read(ctx, 0, make([]byte, 188)); done <- err }()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		tap := &upstreamTap{}
+		tap.cond = sync.NewCond(&tap.mu)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		began := time.Now()
+		_, _, err := tap.read(ctx, 0, make([]byte, 188))
+		if took := time.Since(began); !errors.Is(err, context.DeadlineExceeded) || took != 20*time.Millisecond {
+			t.Fatalf("the reader went on for %s: %v", took, err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("cancelled reader remained asleep")
-	}
+	})
 }
 
 func TestTapSlowTransportStreamUsesIdleNotTotalTimeout(t *testing.T) {
-	old := relayIOTimeout
-	relayIOTimeout = 200 * time.Millisecond
-	defer func() { relayIOTimeout = old }()
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		packet := make([]byte, 188)
-		packet[0] = 0x47
+	synctest.Test(t, func(t *testing.T) {
+		body := slowBody{gap: relayIOTimeout - time.Second, ends: true}
 		for range 8 {
-			if _, err := w.Write(packet); err != nil {
-				return
+			packet := make([]byte, 188)
+			packet[0] = 0x47
+			body.parts = append(body.parts, packet)
+		}
+		tap, _ := openSlowTap(t, context.Background(), &http.Client{Timeout: 10 * time.Millisecond}, body)
+		var off int64
+		for off < 8*188 {
+			n, next, err := tap.read(context.Background(), off, make([]byte, 188))
+			off = next
+			if err != nil && err != io.EOF {
+				t.Fatal(err)
 			}
-			w.(http.Flusher).Flush()
-			select {
-			case <-r.Context().Done():
-				return
-			case <-time.After(40 * time.Millisecond):
+			if n == 0 {
+				break
 			}
 		}
-	}))
-	defer up.Close()
-	s := testService(t, Options{HTTPClient: &http.Client{Timeout: 10 * time.Millisecond}})
-	u, _ := url.Parse(up.URL)
-	g := &inputGrant{origin: relayOrigin(u), headers: http.Header{}, ctx: s.serviceContext()}
-	tap, _, _ := s.inputRelay.taps.acquire("slow", "", 0, g)
-	s.openTap(tap, g, up.URL, http.Header{}, context.Background())
-	defer tap.close(nil)
-	var off int64
-	for off < 8*188 {
-		n, next, err := tap.read(context.Background(), off, make([]byte, 188))
-		off = next
-		if err != nil && err != io.EOF {
-			t.Fatal(err)
+		if off != 8*188 {
+			t.Fatalf("lost slow TS bytes: %d", off)
 		}
-		if n == 0 {
-			break
-		}
-	}
-	if off != 8*188 {
-		t.Fatalf("lost slow TS bytes: %d", off)
-	}
+	})
 }
 
 func TestTapOpeningDeadlineIncludesFirstBodyByte(t *testing.T) {
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(200)
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-	}))
-	defer up.Close()
-	s := testService(t, Options{HTTPClient: up.Client()})
-	g := &inputGrant{origin: up.URL, headers: http.Header{}, ctx: s.serviceContext()}
-	tap, _, _ := s.inputRelay.taps.acquire("deadline", "", 0, g)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	done := make(chan struct{})
-	go func() { s.openTap(tap, g, up.URL, http.Header{}, ctx); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("startup deadline ignored after response headers")
-	}
-	tap.close(nil)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, took := openSlowTap(t, ctx, &http.Client{}, slowBody{}); took != 3*time.Second {
+			t.Fatalf("the opening went on for %s after response headers, its limit is 3s", took)
+		}
+	})
 }
