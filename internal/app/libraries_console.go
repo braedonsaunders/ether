@@ -1494,13 +1494,20 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 			if p.Get("ruleVisibility") == "" {
 				policy = policy.ForSearch()
 			}
-			page, err := items.Search(r.Context(), pluginitems.SearchQuery{
+			sq := pluginitems.SearchQuery{
 				Policy: policy, Hidden: hidden, LibraryID: source.ID, CollectionID: collectionID, ScopePolicy: scopePolicy, Query: q, Level: p.Get("level"), Facets: facets, Limit: limit,
 				Sort: p.Get("sort"), Desc: p.Get("desc") == "1", Cursor: p.Get("cursor"),
-			})
+			}
+			page, err := items.Search(r.Context(), sq)
 			if err != nil {
 				libError(w, http.StatusInternalServerError, "Search failed")
 				return
+			}
+			// Nothing stored matches: ask the plugin itself, which knows its
+			// provider's IDs and links. Rule previews stay on the library.
+			if len(page.Items) == 0 && sq.Cursor == "" && p.Get("ruleVisibility") == "" && c.app.pluginsRT != nil {
+				page.Items = c.app.pluginsRT.kindCatalog.LiveSearchItems(r.Context(), lib, sq)
+				page.Total = len(page.Items)
 			}
 			libJSON(w, http.StatusOK, map[string]any{
 				"items": kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
