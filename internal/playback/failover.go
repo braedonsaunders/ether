@@ -182,7 +182,7 @@ func (m *Manager) preparedResolution(ctx context.Context, s *session, profile co
 	}
 	offer := core.PlaybackVersionOffer(ctx, prefer)
 	isSlot := core.IsExplicitVersionSlotSelector(prefer)
-	if res != nil && ((!s.exact && (isSlot || !(continuing && fromResume)) &&
+	if res != nil && ((!s.exact && (isSlot || !(continuing && fromResume) || m.keptCopy(s.title, res)) &&
 		!m.ownerChoiceCovers(s, res.Release.ID) && m.preparedSourceCoolingDown(ctx, s.ident.key, prefer, res)) ||
 		(isSlot && offer.ID != "" && offer.ID != res.Release.ID)) {
 		return nil, nil, false, nil
@@ -1321,6 +1321,10 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			alternates = res.Alternates
 			res, cached, fromResume = nil, nil, false
 			continue
+		}
+		if kept && s.exact && s.ident.automaticVersion && (leadInterrupted || playbackAttemptTimedOut(ctx) && m.ctx.Err() == nil) {
+			// It was remembered as Auto's choice, and Auto is asked again at once.
+			m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
 		}
 		if ctx.Err() != nil {
 			if !s.exact && playbackAttemptTimedOut(ctx) && m.ctx.Err() == nil {
