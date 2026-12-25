@@ -230,9 +230,15 @@ func (t *Thumbnails) settleAhead() (keys []string, more bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
+	// First, because a title may leave while another is saved. That one is
+	// settled the next time.
+	for key, title := range t.ahead.titles {
+		if title.left || t.closed {
+			delete(t.ahead.titles, key)
+		}
+	}
 	for key, entry := range t.entries {
-		title := t.ahead.titles[key]
-		done := title == nil || title.left || t.closed
+		done := t.ahead.titles[key] == nil
 		if entry.ahead.told != nil && (done || now.Sub(entry.ahead.announced) >= aheadAnnounce) {
 			entry.ahead.told, entry.ahead.announced = nil, now
 		}
@@ -246,11 +252,7 @@ func (t *Thumbnails) settleAhead() (keys []string, more bool) {
 			delete(t.ahead.parting, key)
 		}
 	}
-	for key, title := range t.ahead.titles {
-		if title.left || t.closed {
-			delete(t.ahead.titles, key)
-			continue
-		}
+	for key := range t.ahead.titles {
 		keys = append(keys, key)
 	}
 	// Several viewers take turns.

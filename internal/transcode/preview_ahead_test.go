@@ -9,6 +9,7 @@ import (
 	"image/jpeg"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -762,6 +763,26 @@ func TestAheadFramesAreNotLost(t *testing.T) {
 		r.report(src, 20*time.Second)
 		r.through()
 		r.made("lost with their file", 0, 20, 10)
+	})
+	t.Run("the last play ends while another title is saved", func(t *testing.T) {
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			r.arrive(0)
+			r.report(r.source("a", time.Minute), 0)
+			r.report(r.source("b", time.Minute), 0)
+			r.through()
+			r.thumbs.saveMu.Lock()
+			r.thumbs.LeaveTrickplayAhead("a")
+			for saving := false; !saving; runtime.Gosched() {
+				r.thumbs.mu.Lock()
+				saving = r.thumbs.ahead.key == "a"
+				r.thumbs.mu.Unlock()
+			}
+			r.thumbs.LeaveTrickplayAhead("b")
+			r.thumbs.saveMu.Unlock()
+			if r.working() || r.saved("a") != 1 || r.saved("b") != 1 {
+				t.Errorf("saved %d and %d frames, want 1 each", r.saved("a"), r.saved("b"))
+			}
+		})
 	})
 	t.Run("a new play before the worker has settled the last one", func(t *testing.T) {
 		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
