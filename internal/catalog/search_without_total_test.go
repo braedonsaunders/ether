@@ -48,7 +48,7 @@ func TestStoredSearchWithoutTotalGivesTheSamePage(t *testing.T) {
 	for _, query := range []string{"star", "starlight", "the star", "lone", "lone star", "night", "orla quill", "nothing here"} {
 		for _, filters := range [][]core.Filter{all, limited} {
 			for _, extra := range [][]core.Title{nil, live} {
-				for _, at := range []struct{ offset, limit int }{{0, 1}, {0, 10}, {10, 10}, {40, 10}, {80, 10}} {
+				for _, at := range []struct{ offset, limit int }{{0, 1}, {0, 10}, {10, 10}, {30, 10}, {40, 10}, {80, 10}} {
 					read := func(noTotal bool) (core.CanonicalSearchPage, *store.QueryStats) {
 						measured, stats := store.WithQueryStats(core.WithSearchLocalOnly(ctx))
 						page, _, err := c.StoredRootSearchPage(measured, query, types, filters, core.SearchPageOrder{NoTotal: noTotal},
