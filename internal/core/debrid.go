@@ -102,9 +102,9 @@ type ReleaseTarget struct {
 	EpisodeTitle  string   `json:"episodeTitle,omitempty"`
 	ShowTitles    []string `json:"showTitles,omitempty"`
 	SpecialTitles []string `json:"specialTitles,omitempty"`
-	// PackTitles are the show's known titles. They only order the files of a
-	// pack that fit the episode, and are never evidence that a file or release
-	// belongs to the show, so they stay out of stored targets and digests.
+	// PackTitles are the show's known titles. They tell the files of a pack with
+	// several shows apart, and are never evidence that a file or release belongs
+	// to the show, so they stay out of stored targets and digests.
 	PackTitles []string `json:"-"`
 	// AddonSpecialEpisode is the verified IMDb number before catalogue renumbering.
 	AddonSpecialEpisode int `json:"addonSpecialEpisode,omitempty"`
