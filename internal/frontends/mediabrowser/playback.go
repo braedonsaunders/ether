@@ -1554,16 +1554,42 @@ func (i *instance) mediaSourceDTO(id string, media frontend.MediaInfo) map[strin
 	return source
 }
 
+// publishedMediaStreams is what an app may show of a file. The sound of a copy that
+// nobody has read yet is one track without a name: its languages and their order are
+// a guess from the release's name, but an app takes no track at all for no sound.
 func publishedMediaStreams(media frontend.MediaInfo) []frontend.StreamInfo {
 	if media.SyntheticBitrate || media.SyntheticVideoCodec {
 		media = (frontend.ReleaseVariant{Info: media}).DisplayMedia(0)
 	}
-	if !frontend.HideEstimatedAudioTracks(media) {
+	if !media.Estimated || len(media.Streams) == 0 {
 		return media.Streams
 	}
-	return slices.DeleteFunc(slices.Clone(media.Streams), func(stream frontend.StreamInfo) bool {
-		return stream.Type == "audio"
-	})
+	first := slices.IndexFunc(media.Streams, func(stream frontend.StreamInfo) bool { return stream.Type == "audio" })
+	if first >= 0 && !frontend.HideEstimatedAudioTracks(media) {
+		return media.Streams
+	}
+	sound := frontend.StreamInfo{Type: "audio", Default: true}
+	if first >= 0 {
+		sound = media.Streams[first]
+		sound.Language, sound.ImplicitLanguage, sound.Title, sound.Default = "", "", "", true
+	} else {
+		for _, stream := range media.Streams {
+			sound.Index = max(sound.Index, stream.Index+1)
+		}
+	}
+	out := make([]frontend.StreamInfo, 0, len(media.Streams)+1)
+	for n, stream := range media.Streams {
+		switch {
+		case n == first:
+			out = append(out, sound)
+		case stream.Type != "audio":
+			out = append(out, stream)
+		}
+	}
+	if first < 0 {
+		out = append(out, sound)
+	}
+	return out
 }
 
 func (i *instance) mediaStreams(streams []frontend.StreamInfo) []any {
