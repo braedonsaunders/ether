@@ -1158,11 +1158,16 @@ func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.
 		waitCtx, cancel = context.WithTimeout(ctx, wait)
 	}
 	defer cancel()
-	frontend.WaitForHomeBuild(ctx, &load.turn, func() {
-		select {
-		case <-done:
-		case <-waitCtx.Done():
-		}
+	// A person's apps ask for all folders at once. Each that waits gives its place among the
+	// readers back, or they would keep out everybody else and the build they wait for.
+	_ = frontend.DuringPublicationWait(ctx, func() error {
+		frontend.WaitForHomeBuild(ctx, &load.turn, func() {
+			select {
+			case <-done:
+			case <-waitCtx.Done():
+			}
+		})
+		return nil
 	})
 	select {
 	case <-done:

@@ -10,7 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -250,6 +253,39 @@ func TestRestrictedHomeFolderDoesNotReuseRevokedIdentity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An app opens all its folders at once while their shelves are being built. Those that wait
+// keep nobody else from the catalogue, not even for a moment.
+func TestWaitingHomeFoldersHoldNoCatalogueSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newHomeFolderServer(t, Jellyfin{MachineID: "test"}, frontend.Host{})
+		release := s.hold()
+		slot := semaphore.NewWeighted(1)
+		ctx := frontend.WithCatalogueViewerAdmission(t.Context(), func(ctx context.Context, _ int64) (func(), error) {
+			if err := slot.Acquire(ctx, 1); err != nil {
+				return nil, err
+			}
+			return func() { slot.Release(1) }, nil
+		})
+		var wg sync.WaitGroup
+		for id, title := range map[string]string{"home.films": "In Trending Films", "home.series": "In Trending Series"} {
+			wg.Go(func() {
+				w := s.getCtx(ctx, "ada", "/Items?ParentId="+homeFolderID(t, 1, id))
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), title) {
+					t.Errorf("%s = %d %s", id, w.Code, w.Body)
+				}
+			})
+		}
+		synctest.Wait()
+		if !slot.TryAcquire(1) {
+			t.Error("a folder that waits for its shelves holds a place in the catalogue")
+		} else {
+			slot.Release(1)
+		}
+		release()
+		wg.Wait()
+	})
 }
 
 // Bounded Home reads run in a small pool that the shelf build shares.
