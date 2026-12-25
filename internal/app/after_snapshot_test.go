@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,18 +76,36 @@ func TestWorkThatStartsByItselfWaitsForTheCopy(t *testing.T) {
 	<-began
 }
 
+// waitedOn closes waited when somebody first waits for the end of the context.
+type waitedOn struct {
+	context.Context
+	waited chan struct{}
+	once   *sync.Once
+}
+
+func (c waitedOn) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waited) })
+	return c.Context.Done()
+}
+
 // Keep reads whole accounts and rewrites what it knows of them.
 func TestKeepWaitsForTheCopy(t *testing.T) {
 	a := &App{db: copyingDatabase(t), cluster: cluster.NewSolo(cluster.Local{}, nil), log: quietLog()}
 	a.initKeep("")
 	began := make(chan error, 1)
+	ctx := waitedOn{t.Context(), make(chan struct{}), new(sync.Once)}
 	go func() {
-		err := a.keepRunner.Begin(t.Context())
+		err := a.keepRunner.Begin(ctx)
 		if store.UpgradeSnapshotPending(t.Context(), a.db) {
 			err = errors.New("Keep began beside the copy")
 		}
 		began <- err
 	}()
+	select {
+	case <-ctx.waited: // it stands there until the copy is there or ctx ends
+	case err := <-began:
+		t.Fatalf("Keep waited for nothing: %v", err)
+	}
 	if err := store.FinishUpgradeSnapshot(t.Context(), a.db); err != nil {
 		t.Fatal(err)
 	}

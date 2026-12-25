@@ -26,7 +26,7 @@ catalog.hydration.done outside Only cached title metadata is needed.
 catalog.hydration.published outside Keep does not wait for catalogue metadata publication.
 catalog.posterResolver.workers outside Keep does not fetch artwork.
 catalog.searchIndexState.building outside Local namesake SQL does not rebuild the search index.
-catalog.showTurn.taken outside Writes of one series wait for each other, bounded by their context and holding no connection; Keep writes no catalogue seasons.
+catalog.showTurn.taken outside Writes of one series wait for each other, bounded by their context and holding no connection; Keep searches and adds without it, and writes seasons only where it updates a show or an import, in the background.
 catalog.tailState.loaded outside Indexed year checks bypass long-tail search loading.
 catalog.tierMigrationState.wake outside Keep must not start catalogue background work.
 catalogue.refreshResult.done outside Marketplace index fetches and plugin update refreshes do not run in Keep search or release scoring.
