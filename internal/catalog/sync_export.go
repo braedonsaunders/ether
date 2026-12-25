@@ -481,7 +481,10 @@ func (c *Catalog) promoteReleased(ctx context.Context) (int, error) {
 	}
 	if reconsider != "" {
 		// Keep any newer request made while this pass was in flight.
-		if _, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=? AND v=?`, reconsiderReleasedMeta, reconsider); err != nil {
+		if err := c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+			_, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=? AND v=?`, reconsiderReleasedMeta, reconsider)
+			return err
+		}); err != nil {
 			return total, err
 		}
 	}

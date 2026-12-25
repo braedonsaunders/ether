@@ -95,3 +95,34 @@ func TestFirstSyncDoesNotRest(t *testing.T) {
 		t.Error("a later sync does not rest")
 	}
 }
+
+// A database that somebody else holds for longer than SQLite waits does not end a sync:
+// the write is tried again until it is stored, or the sync ends. Other writes report it.
+func TestSyncWritesAgainAfterABusyDatabase(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("PostgreSQL has no such lock")
+	}
+	busy := func(times int) func(context.Context) error {
+		return func(context.Context) error {
+			if times--; times >= 0 {
+				return errors.New("database is locked (5) (SQLITE_BUSY)")
+			}
+			return nil
+		}
+	}
+	if !store.IsDatabaseWriteContention(busy(1)(t.Context())) {
+		t.Fatal("the fixture is no longer a locked database")
+	}
+	if err := c.retryCatalogWrite(untilWritten(t.Context()), busy(2)); err != nil {
+		t.Errorf("a sync's write: %v", err)
+	}
+	if err := c.retryCatalogWrite(t.Context(), busy(1)); err == nil {
+		t.Error("another write hid that the database was locked")
+	}
+	ctx, stop := context.WithCancel(untilWritten(t.Context()))
+	time.AfterFunc(10*time.Millisecond, stop)
+	if err := c.retryCatalogWrite(ctx, busy(1<<30)); !errors.Is(err, context.Canceled) {
+		t.Errorf("after the end of the sync: %v", err)
+	}
+}

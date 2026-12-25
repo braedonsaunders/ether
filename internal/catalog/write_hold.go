@@ -45,8 +45,11 @@ const catalogWriteAttempts = 8
 // until they commit (untilWritten).
 type untilWrittenKey struct{}
 
+// busyWritePause is between two tries of a sync's write on a locked SQLite database.
+const busyWritePause = time.Second
+
 // untilWritten makes every catalogue write under ctx retry an aborted
-// transaction until it commits or ctx ends. A catalogue sync runs so: a
+// transaction until it commits or ctx ends. So does one that found SQLite locked. A catalogue sync runs so: a
 // serialization failure or a deadlock means another writer committed or
 // holds the rows, and the retry waits for it (retryCatalogWrite), so a busy
 // catalogue slows a sync down and never fails it. Every
@@ -80,7 +83,23 @@ func (c *Catalog) retryCatalogWrite(ctx context.Context, write func(context.Cont
 	ctx, release := withoutProviderBudget(ctx)
 	defer release()
 	if store.DialectOf(c.db) != store.Postgres {
-		return store.GiveWayToSaves(ctx, c.db, write)
+		for attempt := 1; ; attempt++ {
+			err := store.GiveWayToSaves(ctx, c.db, write)
+			if err == nil || ctx.Value(untilWrittenKey{}) == nil || !store.IsDatabaseWriteContention(err) || ctx.Err() != nil {
+				return err
+			}
+			// Somebody held the database for longer than SQLite waits, ten seconds.
+			// Nothing of this write is stored. It has waited already, so the pause
+			// is only for the disk.
+			c.abortedWrites.Add(1)
+			if attempt%catalogWriteAttempts == 0 {
+				c.log.Warn("catalog: the database is still locked, retrying", "attempts", attempt, "err", err)
+			}
+			c.log.Debug("catalog: the database was busy, writing again", "attempt", attempt, "err", err)
+			if !sleepCtx(ctx, busyWritePause) {
+				return ctx.Err()
+			}
+		}
 	}
 	nested := ctx.Value(catalogWriteRunKey{}) != nil
 	persistent := ctx.Value(untilWrittenKey{}) != nil

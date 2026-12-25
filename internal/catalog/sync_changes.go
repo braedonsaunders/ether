@@ -214,8 +214,11 @@ func (c *Catalog) syncChangeFeed(ctx context.Context, src changesSource, tv bool
 				day = hole
 			}
 		}
-		_, saveErr = c.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES (?,?), (?,?)
-			ON CONFLICT(k) DO UPDATE SET v=excluded.v`, stateKey, string(rawState), dayKey, day.Format(time.DateOnly))
+		saveErr = c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+			_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES (?,?), (?,?)
+				ON CONFLICT(k) DO UPDATE SET v=excluded.v`, stateKey, string(rawState), dayKey, day.Format(time.DateOnly))
+			return err
+		})
 	} else {
 		saveErr = c.setMeta(ctx, stateKey, string(rawState))
 	}
