@@ -105,15 +105,23 @@ func (c sourceSettings) keepFor(p core.QualityProfile) *core.SourcePolicy {
 	return releasepolicy.Sources(p, c.keep)
 }
 
-// keepSourcesOf is that of one search for titles with these stored profiles.
-func (s *Service) keepSourcesOf(profiles []string) *core.SourcePolicy {
-	var each []*core.SourcePolicy
-	for _, name := range profiles {
-		if p, ok := core.FindProfile(s.qualityCfg().Profiles, name); ok {
-			each = append(each, s.keepSources(p))
+// keepSourcesNow gives who may serve one search for titles with some stored profiles, by
+// the settings as they are now: what becomes of them during the search does not change
+// whom it may ask. A name that is no profile adds nobody.
+func (s *Service) keepSourcesNow() func(profiles ...string) *core.SourcePolicy {
+	stored, c := s.qualityCfg().Profiles, s.sourceCfg()
+	return func(profiles ...string) *core.SourcePolicy {
+		var each []*core.SourcePolicy
+		for _, name := range profiles {
+			if p, ok := core.FindProfile(stored, name); ok {
+				each = append(each, c.keepFor(p))
+			}
 		}
+		if len(each) == 0 {
+			return core.NewSourcePolicy(func(core.IndexerSource) bool { return true }, "nobody")
+		}
+		return core.OneOfSourcePolicies(each...)
 	}
-	return core.OneOfSourcePolicies(each...)
 }
 
 // sourcesFor is who may serve req, by the profile it plays with.

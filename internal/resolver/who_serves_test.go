@@ -763,6 +763,35 @@ func TestSeasonWithoutASourceThatIsNotAllowed(t *testing.T) {
 	}
 }
 
+// Who may be asked for a season is read once, when its search begins: a profile that goes
+// away or changes meanwhile has nobody asked whom it did not allow. A search for a name
+// that is no profile asks nobody.
+func TestSeasonSourcesAreReadOnce(t *testing.T) {
+	for _, change := range []string{"gone", "others allowed"} {
+		h := newSourceHouse(t, func(c *config.Config) { c.Keep.Enabled = true })
+		h.profile(func(p *core.QualityProfile) { p.Sources = sources("", "vip") })
+		h.episodeNumbering = func(context.Context, core.SearchRequest, bool) (core.ReleaseNumbering, error) {
+			h.profile(func(p *core.QualityProfile) {
+				if p.Sources = nil; change == "gone" {
+					p.Name += " of old"
+				}
+			})
+			return core.ReleaseNumbering{}, nil
+		}
+		e := lanternEpisode(2, 1)
+		e.ShowIDs.TMDB = 77
+		h.down = "vip"
+		out, err := h.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: e, Profile: "1080p"}})
+		if whom := h.whom(); err != nil || len(out) != 1 || whom != "vip" || !errors.Is(out[0].Err, core.ErrSourceUnavailable) {
+			t.Errorf("%s: asked %q, %v, %+v", change, whom, err, out)
+		}
+	}
+	h := newSourceHouse(t, nil)
+	if p := h.keepSourcesNow()("a profile that is gone"); p.MayAsk(core.IndexerSource{ID: "tor", Protocol: core.ProtocolTorrent}) {
+		t.Error("a name that is no profile may ask")
+	}
+}
+
 // Keep's setting decides what it takes from a feed and what it puts back.
 func TestKeepSourcesBeyondSearches(t *testing.T) {
 	h := newSourceHouse(t, nil)

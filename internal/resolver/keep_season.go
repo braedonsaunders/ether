@@ -97,7 +97,7 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 	var rows []core.Release
 	var answers *core.SourceAnswers
 	var incomplete error
-	asked := false
+	asked, sources := false, s.keepSourcesNow()
 	// The sources are asked once, by the first episode whose own release has
 	// to be searched for: a season whose episodes are all pinned asks nobody.
 	ask := func() {
@@ -108,7 +108,7 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 		search, coverage := core.WithSearchCoverage(ctx)
 		if s.indexer != nil {
 			req := seasonRequest(t)
-			req.Sources = s.keepSourcesOf(profiles)
+			req.Sources = sources(profiles...)
 			rows, answers, incomplete = s.askInTime(search, req)
 		}
 		incomplete = s.keepVerdict(coverage, gather, answers, incomplete)
@@ -120,7 +120,7 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 		}
 		return s.rankSeasonRows(ctx, e, profile, review, normalizedRows, nil, func() ([]core.Release, error) {
 			ask()
-			own := s.keepSourcesOf([]string{profile})
+			own := sources(profile)
 			if review != nil && answers != nil && answers.Noted() {
 				review.Silent = !answers.For(own).Answered()
 			}
