@@ -59,8 +59,7 @@ type Pick struct {
 	// offered it (Job.Fed). Language is that of the source's releases
 	// (core.Release.SourceLanguage). Audio has the languages of this one that its name
 	// does not have, with commas between them, and Posted is when it was posted, in
-	// milliseconds. Only feeds say those, but for when an NZB was posted, which the
-	// search says that found it.
+	// milliseconds.
 	Language string `json:"language,omitempty"`
 	Audio    string `json:"audio,omitempty"`
 	Posted   int64  `json:"posted,omitempty"`

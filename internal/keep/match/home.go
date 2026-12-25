@@ -2,7 +2,6 @@ package match
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 	"time"
 
@@ -266,7 +265,10 @@ func (p *pass) asked(j keep.Job) searcher {
 		var found []keep.Pick
 		torrents, nzbs := 0, 0
 		for _, r := range out.Eligible {
-			f := keep.Pick{Version: 1, Source: r.IndexerID, Release: r.ID, Content: r.TorrentInfoHash(), Name: r.Name, Size: r.Size, Private: r.Private, Language: r.SourceLanguage}
+			if r.Target != nil { // what its source said; the rest is the title's
+				r.Target = &core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs}
+			}
+			f := keep.FoundPick(r)
 			switch {
 			case r.Protocol == core.ProtocolTorrent && torrentHash(f.Content) && torrents < keep.MaxAdds:
 				torrents++
@@ -277,18 +279,8 @@ func (p *pass) asked(j keep.Job) searcher {
 				}
 				nzbs++
 				f.Protocol, f.Content, f.GUID, f.Link = keep.UsenetProtocol, "", later.GUID, later.NZBURL
-				if !r.PubDate.IsZero() {
-					f.Posted = r.PubDate.UnixMilli()
-				}
 			default:
 				continue
-			}
-			if r.Target != nil { // what its source said; the rest is the title's
-				b, jerr := json.Marshal(core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs})
-				if jerr != nil {
-					return nil, jerr
-				}
-				f.Target = string(b)
 			}
 			found = append(found, f)
 		}
