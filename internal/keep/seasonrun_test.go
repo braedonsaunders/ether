@@ -1148,9 +1148,10 @@ func TestSeasonsWithoutSourcesOfTheirOwn(t *testing.T) {
 	}
 }
 
-// A show's own sources may not answer while those of an episode do that a person keeps
-// under another profile, and that is asked for with it. That is a try for the show's and no
-// search, so that they are asked for again soon, and found once their sources answer.
+// A show's own sources may not answer while those of an episode would that a person keeps
+// under another profile. Those are not asked: that episode has a job of its own. For the
+// show's it is a try and no search, so that they are asked for again soon, and found once
+// their sources answer.
 func TestSeasonWhoseOwnSourcesAreSilent(t *testing.T) {
 	h := newHousehold(t)
 	h.offers = func(e core.ListedEpisode) string { return map[int]string{2: "e1.2:2"}[e.Episode] }
@@ -1158,7 +1159,7 @@ func TestSeasonWhoseOwnSourcesAreSilent(t *testing.T) {
 	h.under(1, 0, "own", core.SourceFailed)
 	h.set(1, 1, "tv")
 	h.days(2, k)
-	if w := must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[core.EpisodeKey(1, 1, 2)]; w.Searches != 0 || w.Tries < 3 || !slices.Contains(h.ranked, "tv") {
+	if w := must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[core.EpisodeKey(1, 1, 2)]; w.Searches != 0 || w.Tries < 3 || slices.Contains(h.ranked, "tv") {
 		t.Errorf("counted %+v for %v", w, h.ranked)
 	}
 	h.answersOf["own"] = core.SourceAnswered

@@ -384,7 +384,11 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	auto.notBefore = time.Time{}
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.TitleKey].Compare(due[b.keep.TitleKey]) })
 	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
-	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served }))
+	// No source is asked for one beside them that is not asked for these too.
+	theirs := func(e seasonEpisode) bool {
+		return slices.ContainsFunc(auto.chosen, func(c seasonEpisode) bool { return c.keep.Profile == e.keep.Profile })
+	}
+	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served || !theirs(e) }))
 	return true, err
 }
 

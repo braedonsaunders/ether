@@ -278,6 +278,37 @@ func TestSeasonPressWithoutASource(t *testing.T) {
 	}
 }
 
+// The search in the background takes along the episodes beside those that are due if they
+// have a profile of these, for that asks no other source. Those of another profile are not
+// asked for an episode that is not due.
+func TestSeasonAutoLeavesOtherProfilesOut(t *testing.T) {
+	f := newAutoFixture(t)
+	f.keep(3)
+	f.profile(3, "4K")
+	if got := f.auto(1); !got.Started || len(f.asked) != 1 || !slices.Equal(f.asked[0], []int{1, 2}) {
+		t.Errorf("%+v, asked for %v", got, f.asked)
+	}
+}
+
+// A person's search is for all of the season. It counts for an episode only if one of its
+// own sources answered.
+func TestSeasonPressWithSilentSources(t *testing.T) {
+	f := newAutoFixture(t)
+	f.profile(2, "4K")
+	review := f.svc.ReviewSeason
+	f.svc.ReviewSeason = func(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+		out, err := review(ctx, episodes)
+		for i, e := range episodes {
+			out[i].Ranked, out[i].Silent = true, e.Profile == "4K"
+		}
+		return out, err
+	}
+	f.press(1)
+	if one, two := f.wait(1), f.wait(2); one.Searches != 1 || two.Searches+two.Tries != 0 {
+		t.Errorf("counted %+v and %+v", one, two)
+	}
+}
+
 // Of a season with episodes of two profiles those are left out whose own has no source of
 // torrents, due or beside: they are not asked for and not counted, and are due as before
 // once there is a source.
