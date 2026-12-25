@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -380,6 +381,28 @@ func (c *Catalog) undecided(ctx context.Context, f *libraryfilter.Filter, t *cor
 	var detail int
 	err := c.db.QueryRowContext(ctx, `SELECT detail FROM catalog_titles WHERE key=?`, int64(t.Key)).Scan(&detail)
 	return err != nil || detail == 0
+}
+
+// FetchMissingDetails fetches the details of a film or a show that never had any. Get does
+// not wait for those of a show with stored episodes, so this does, no longer than a read
+// of a title that is not stored waits.
+func (c *Catalog) FetchMissingDetails(ctx context.Context, key core.RatingKey) {
+	var detail int
+	err := c.db.QueryRowContext(ctx, `SELECT detail FROM catalog_titles WHERE key=?`, int64(key)).Scan(&detail)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) || detail != 0 {
+		return
+	}
+	_, _ = c.Get(ctx, key)
+	if key.Kind() != core.KindShow {
+		return
+	}
+	refresh := showRefreshKey(key.TMDB())
+	c.hydrateMu.Lock()
+	running := c.hydrating[refresh] != nil
+	c.hydrateMu.Unlock()
+	if running {
+		_ = c.hydrate(ctx, refresh, hydrateWait, func(ctx context.Context) error { return c.fetchShowDetails(ctx, key.TMDB()) })
+	}
 }
 
 // strictVisible is visibleWith plus the fail-closed rule for strict viewers.

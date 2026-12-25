@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -28,7 +29,7 @@ func (r openRules) Allowed(u *core.User, t *core.Title) bool { return r.VisibleF
 // limits of their own and to no other. What the catalogue does not hold has no rules.
 func TestStartAllowedByWhatIsKnown(t *testing.T) {
 	ctx := t.Context()
-	down := new(atomic.Bool)
+	down, fetches := new(atomic.Bool), new(atomic.Int32)
 	details := map[string]string{
 		"/movie/11":       `{"id":11,"title":"Quiet Year","release_date":"2001-02-03","status":"Released","genres":[{"id":18,"name":"Drama"}],"release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"certification":"PG","type":3}]}]}}`,
 		"/movie/12":       `{"id":12,"title":"Night House","release_date":"2001-02-03","status":"Released","genres":[{"id":27,"name":"Horror"}],"release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"certification":"PG","type":3}]}]}}`,
@@ -38,6 +39,7 @@ func TestStartAllowedByWhatIsKnown(t *testing.T) {
 		"/tv/22/season/1": `{"id":221,"season_number":1,"episodes":[{"id":2211,"name":"Pilot","season_number":1,"episode_number":1,"air_date":"2001-02-03"}]}`,
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
 		body, ok := details[r.URL.Path]
 		if down.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -57,7 +59,7 @@ func TestStartAllowedByWhatIsKnown(t *testing.T) {
 	limited := map[string]bool{"one with own rules": true, "one with a highest rating": true, "one with some libraries": true}
 
 	film := func(id int64, genres ...string) core.Title {
-		return core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: "Film", IDs: core.IDs{TMDB: id}, Year: 2001, Released: time.Date(2001, 2, 3, 0, 0, 0, 0, time.UTC), Genres: genres}
+		return core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: "Film", IDs: core.IDs{TMDB: id}, Year: 2001, Released: time.Date(2001, 6, 3, 0, 0, 0, 0, time.UTC), Genres: genres}
 	}
 	show := func(id int64, genres ...string) core.Title {
 		x := film(id, genres...)
@@ -100,7 +102,8 @@ func TestStartAllowedByWhatIsKnown(t *testing.T) {
 				down.Store(tc.down)
 				client := tmdb.New("key", quietLog(), tmdb.WithBaseURL(server.URL), tmdb.WithCacheTTL(0), tmdb.WithMaxRetries(0))
 				defer client.Close()
-				c, err := catalog.New(store.OpenTest(t), client, config.Catalog{Language: "en-US", Region: "US"}, quietLog())
+				db := store.OpenTest(t)
+				c, err := catalog.New(db, client, config.Catalog{Language: "en-US", Region: "US"}, quietLog())
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -115,7 +118,11 @@ func TestStartAllowedByWhatIsKnown(t *testing.T) {
 					if x.detailed {
 						x.title.ContentRating = "PG"
 					}
-					if err := c.UpsertTitle(ctx, x.title, x.detailed); err != nil {
+					put := c.UpsertDetailedTitle
+					if !x.detailed {
+						put = func(ctx context.Context, title core.Title) error { return c.UpsertTitle(ctx, title, false) }
+					}
+					if err := put(ctx, x.title); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -124,7 +131,15 @@ func TestStartAllowedByWhatIsKnown(t *testing.T) {
 				if len(tc.rows) > 0 && tc.rows[0].detailed {
 					title.ContentRating = "PG"
 				}
+				// Details that are known have decided, also where they are old.
+				if _, err := db.ExecContext(ctx, `UPDATE catalog_titles SET detail_at=1 WHERE detail=1`); err != nil {
+					t.Fatal(err)
+				}
+				fetches.Store(0)
 				err = a.startAllowed(ctx, viewer, &title)
+				if n := fetches.Load(); n > 0 && len(tc.rows) > 0 && tc.rows[0].detailed && tc.rows[0].title.Key == cmp.Or(title.ShowKey, title.Key) {
+					t.Errorf("%s: fetched %d times", name, n)
+				}
 				want := tc.starts && (tc.limited || !limited[name])
 				if (err == nil) != want || err != nil && !errors.Is(err, core.ErrNotFound) {
 					t.Errorf("%s: %v, want it to start: %v", name, err, want)
