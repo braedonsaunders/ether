@@ -57,6 +57,9 @@ type Deps struct {
 	OnDetailTracks         func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
 	// OnPlayTracks reports the file of a Plex Play as soon as its tracks are known.
 	OnPlayTracks func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
+	// OnPageMeasured runs when the file behind a title's open page has been
+	// measured, so that the page can show it.
+	OnPageMeasured func(*core.Title, *core.User, core.ClientCaps)
 	// NativeProbe, when set, reads stream parameters straight from the
 	// source's container headers before falling back to Transcoder.Probe.
 	// It must return an error unless every decision-relevant field is
@@ -388,6 +391,10 @@ type Manager struct {
 	warm           map[identity]*warmEntry
 	warmRequests   map[warmBudgetKey][]time.Time
 	warmFocus      *lru.Cache[warmViewerDevice, warmForegroundFocus]
+	allowances     map[core.RatingKey]titleAllowance // mu
+	pagesAsked     map[int64][]time.Time             // by viewer; mu
+	pageSlots      chan struct{}                     // pages that may ask an indexer at once
+	pageHold       time.Duration                     // tests; 0 is onDemandWarmHold
 	warmPlayProbes map[identity]int
 	warmMisses     map[identity]time.Time // warm-ups that ended without a source (warmMissTTL)
 
@@ -650,18 +657,19 @@ func New(deps Deps, cfg config.Config, opts Options) (*Manager, error) {
 		deps.HLSLookup = func(id string) (core.HLSSession, bool) { return tr.Session(id) }
 	}
 	m := &Manager{
-		deps:     deps,
-		opts:     opts,
-		log:      deps.Logger.With("component", "playback"),
-		now:      opts.Now,
-		cfg:      cfg,
-		sessions: map[string]*session{},
-		byIdent:  map[identity]*session{},
-		tokens:   map[string]*generation{},
-		flights:  map[flightKey]*flight{},
-		pending:  map[int64]int{},
-		lastCaps: map[int64]core.ClientCaps{},
-		warm:     map[identity]*warmEntry{}, warmRequests: map[warmBudgetKey][]time.Time{}, warmMisses: map[identity]time.Time{},
+		deps:      deps,
+		opts:      opts,
+		log:       deps.Logger.With("component", "playback"),
+		now:       opts.Now,
+		cfg:       cfg,
+		sessions:  map[string]*session{},
+		byIdent:   map[identity]*session{},
+		tokens:    map[string]*generation{},
+		flights:   map[flightKey]*flight{},
+		pending:   map[int64]int{},
+		pageSlots: make(chan struct{}, 2),
+		lastCaps:  map[int64]core.ClientCaps{},
+		warm:      map[identity]*warmEntry{}, warmRequests: map[warmBudgetKey][]time.Time{}, warmMisses: map[identity]time.Time{},
 		livePins:         map[string]int{},
 		progressPins:     map[string]bool{},
 		pinKick:          make(chan struct{}, 1),

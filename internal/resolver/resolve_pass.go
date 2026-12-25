@@ -202,7 +202,7 @@ var resolvePassStages = [...]func(*resolvePass) passAnswer{
 	(*resolvePass).rescueEmptySlate,
 	(*resolvePass).settleEmptySlate,
 	(*resolvePass).orderCandidates,
-	(*resolvePass).aimNextEpisode,
+	(*resolvePass).aimPreparation,
 	(*resolvePass).tryPreferred,
 	(*resolvePass).prepareCandidates,
 	(*resolvePass).tryOptimisticStart,

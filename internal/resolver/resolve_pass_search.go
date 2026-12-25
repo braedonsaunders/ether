@@ -104,8 +104,8 @@ func (pass *resolvePass) tryReadySource() passAnswer {
 // tryFeed checks releases the feeds found, before any search.
 func (pass *resolvePass) tryFeed() passAnswer {
 	s := pass.s
-	if core.NextEpisodeDownload(pass.ctx) {
-		// The next episode is prepared with one download. It goes to the best
+	if core.PreparationDownload(pass.ctx) {
+		// A title is prepared with one download. It goes to the best
 		// of all known releases, not to the first one a feed names.
 		return nextStage
 	}

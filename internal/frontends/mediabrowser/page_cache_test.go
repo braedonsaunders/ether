@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -230,10 +231,31 @@ func TestBrowsePageCacheFollowsFreshness(t *testing.T) {
 
 type cachedDetailWarmSessions struct {
 	baseSessions
+	pageRuntime
 	warmed chan frontend.RatingKey
 }
 
+// pageRuntime is a playback runtime that only hears about opened pages.
+type pageRuntime struct {
+	frontend.SessionRuntime
+	opened *openedPages
+}
+
+func (r pageRuntime) Playback() frontend.Playback { return r.opened }
+
+type openedPages struct {
+	frontend.Playback
+	keys []frontend.RatingKey
+}
+
+func (p *openedPages) OpenPage(viewer int64, _ string, key frontend.RatingKey) {
+	p.keys = append(p.keys, key)
+}
+
 func (s cachedDetailWarmSessions) WarmDetail(_ context.Context, req frontend.PlanRequest) bool {
+	if !req.Intent.ReadTracks {
+		return false // a device that never played here is prepared for no other way
+	}
 	s.warmed <- req.Item
 	return true
 }
@@ -241,6 +263,7 @@ func (s cachedDetailWarmSessions) WarmDetail(_ context.Context, req frontend.Pla
 // Jellyfin Web fetches the detail page again right before Play. A cached copy
 // must still start the play warm-up, without another catalogue read and
 // without changing the response; pages the handler did not warm stay quiet.
+// Every cached page still ends the preparation of the page before it.
 func TestCachedDetailPageStillWarmsPlayback(t *testing.T) {
 	var items atomic.Int64
 	experience := frontendtest.Experience{ItemFunc: func(_ context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
@@ -254,7 +277,8 @@ func TestCachedDetailPageStillWarmsPlayback(t *testing.T) {
 	identity := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
 		return &frontend.Viewer{ID: 1}, nil
 	}}
-	sessions := cachedDetailWarmSessions{warmed: make(chan frontend.RatingKey, 8)}
+	opened := &openedPages{}
+	sessions := cachedDetailWarmSessions{warmed: make(chan frontend.RatingKey, 8), pageRuntime: pageRuntime{opened: opened}}
 	inst, err := (Jellyfin{MachineID: "cache-warm"}).Mount(context.Background(), frontend.Host{
 		Identity: identity, Experience: experience, Sessions: sessions, Capabilities: frontendtest.Capabilities{},
 		PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{Catalog: 1} },
@@ -266,6 +290,7 @@ func TestCachedDetailPageStillWarmsPlayback(t *testing.T) {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodGet, "/Items/"+ids.RatingKeyGUID(key), nil)
 		r.Header.Set("X-Emby-Token", "grant")
+		r.Header.Set("X-Emby-Client", "Jellyfin Android")
 		inst.Handler().ServeHTTP(w, r)
 		return w
 	}
@@ -307,5 +332,9 @@ func TestCachedDetailPageStillWarmsPlayback(t *testing.T) {
 	case got := <-sessions.warmed:
 		t.Fatalf("series detail warmed %d", got)
 	case <-time.After(100 * time.Millisecond):
+	}
+	// The experience service reports the pages it answers itself.
+	if !slices.Equal(opened.keys, []frontend.RatingKey{5, 6}) {
+		t.Fatalf("cached pages opened %v, want 5 and 6", opened.keys)
 	}
 }

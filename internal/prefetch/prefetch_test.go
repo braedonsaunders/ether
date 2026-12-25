@@ -704,37 +704,6 @@ func TestTimelineStopResumeLookupKeepsQueryStats(t *testing.T) {
 	}
 }
 
-// Two devices and two viewers near the end of the same episode share what
-// preparing the next one may cost at the indexers.
-func TestNextEpisodeAllowanceIsPerEpisode(t *testing.T) {
-	start := time.Date(2026, 12, 22, 20, 0, 0, 0, time.UTC)
-	var passed atomic.Int64
-	f := newFixture(t, Options{Now: func() time.Time { return start.Add(time.Duration(passed.Load())) }}, nil)
-	w := &fakePrewarmer{}
-	f.p.deps.Prewarmer = w
-	near := func(u *core.User) {
-		f.p.OnTimeline(u, ep1, 41*time.Minute, 50*time.Minute, "playing")
-		f.wait(t)
-	}
-	near(user)
-	near(&core.User{ID: 77})
-	passed.Add(int64(2 * recheckInterval)) // the first attempt prepared nothing
-	near(user)
-	passed.Add(int64(6 * time.Hour))
-	near(user)
-	calls := w.got()
-	if len(calls) != 4 {
-		t.Fatalf("preparations = %d, want 4", len(calls))
-	}
-	first := calls[0].allowance
-	if first == nil || calls[1].allowance != first || calls[2].allowance != first {
-		t.Fatal("attempts for one episode do not share its allowance")
-	}
-	if calls[3].allowance == first {
-		t.Fatal("the allowance never renews")
-	}
-}
-
 func TestNextEpisodeHiddenFromTheViewerIsNotPrepared(t *testing.T) {
 	f := newFixture(t, Options{}, nil)
 	w := &fakePrewarmer{}

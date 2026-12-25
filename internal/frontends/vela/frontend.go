@@ -340,6 +340,7 @@ type instance struct {
 	aiActive             int
 	warmMu               sync.Mutex
 	warmClients          map[string]negotiatedClient
+	warmPages            map[string]*warmPage // warmMu; by viewer and device
 	warmPending          map[string]bool
 	readMu               sync.Mutex
 	readTickets          map[string]*readTicket

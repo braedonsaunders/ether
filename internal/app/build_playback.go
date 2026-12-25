@@ -62,6 +62,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		AugmentMedia:    a.enrichSubtitles,
 		OnDetailTracks:  a.prepareDetailTracks,
 		OnPlayTracks:    a.beginPlayTracks,
+		OnPageMeasured:  a.notifyPageMeasured,
 		NativeProbe: func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
 			return transcode.ProbeSource(ctx, src, src.Size())
 		},

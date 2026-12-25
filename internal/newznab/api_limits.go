@@ -418,6 +418,11 @@ const (
 // on, while unpromoted speculative work never escapes into playback.
 func usagePurpose(ctx context.Context) string {
 	p := core.IndexerPurpose(ctx)
+	// A title prepared ahead counts toward the share it was allowed from,
+	// until a Play takes the work over.
+	if a := core.PreparationAllowanceFrom(ctx); a != nil && p != core.IndexerPurposeCaps && !core.SpeculativePromoted(ctx) && !core.ExplicitPlay(ctx) {
+		return a.Purpose()
+	}
 	// A detached refill with no viewer waiting must never spend the
 	// viewer's detail allowance, even if its caller retained that tag.
 	if p == core.IndexerPurposeDetail && core.IsUnattendedSearch(ctx) {

@@ -106,3 +106,15 @@ func TestDeviceProfilesPreservePairsAndConditions(t *testing.T) {
 		t.Fatal(empty, err)
 	}
 }
+
+// Only players prepare a title by reading its page; tools read items as well.
+func TestJellyfinPlayer(t *testing.T) {
+	for product, want := range map[string]bool{
+		"Jellyfin Web": true, "Jellyfin Android": true, "Findroid": true, "infuse-direct": true,
+		"Jellyseerr": false, "Jellystat": false, "Jellyfin": false, "": false,
+	} {
+		if JellyfinPlayer(product) != want {
+			t.Errorf("JellyfinPlayer(%q) = %v", product, !want)
+		}
+	}
+}

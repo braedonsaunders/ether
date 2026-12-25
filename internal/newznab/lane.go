@@ -24,7 +24,7 @@ func indexerLane(ctx context.Context) lane.Read {
 		ctx = caller
 	}
 	r := lane.Of(ctx)
-	r.KnownSourcesOnly = core.WarmingUsesKnownSources(ctx) && !core.NextEpisodeDownload(ctx)
+	r.KnownSourcesOnly = core.WarmingUsesKnownSources(ctx) && !core.PreparationDownload(ctx)
 	return r
 }
 
@@ -84,7 +84,7 @@ func grabPermitted(ctx context.Context) bool {
 
 // shareCell is the speculative share speculativeRoom holds a request to.
 func shareCell(ctx context.Context, kind string) lane.Cell {
-	if core.WarmingUsesKnownSources(ctx) && !(kind == "grab" && core.NextEpisodeDownload(ctx)) {
+	if core.WarmingUsesKnownSources(ctx) && !(kind == "grab" && core.PreparationDownload(ctx)) {
 		return lane.ShareNone
 	}
 	switch usagePurpose(ctx) {

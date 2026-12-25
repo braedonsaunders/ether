@@ -551,10 +551,10 @@ func (c *Client) resolveTorrentCached(ctx context.Context, r core.Release) (out 
 	if err := ctx.Err(); err != nil {
 		return r, false, err
 	}
-	if core.WarmingUsesKnownSources(ctx) && !core.NextEpisodeDownload(ctx) {
+	if core.WarmingUsesKnownSources(ctx) && !core.PreparationDownload(ctx) {
 		return r, false, core.ErrForegroundOnly
 	}
-	settle, err := takeNextEpisodeDownload(ctx)
+	settle, err := takePreparationDownload(ctx)
 	if err != nil {
 		return r, false, err
 	}

@@ -1075,6 +1075,10 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return
 		}
 		a.playback.RevealDetail(&core.User{ID: viewer.ID}, device.ID, key)
+	}, openPage: func(viewer *core.Viewer, device core.Device, key core.RatingKey) {
+		if a.playback != nil && viewer != nil {
+			a.playback.OpenPage(viewer.ID, device.ID, key)
+		}
 	}, detail: detail, shelfPolicyGeneration: func(ctx context.Context) (int64, error) {
 		return viewerpolicy.Read(ctx, a.db)
 	}, generation: func(ctx context.Context) (int64, error) {
@@ -1194,6 +1198,7 @@ type surfaceExperience struct {
 	rowViews              *experience.RowViewService
 	rowCandidates         *experience.RowsService
 	revealDetail          func(*core.Viewer, core.Device, core.RatingKey)
+	openPage              func(*core.Viewer, core.Device, core.RatingKey)
 	playability           func(context.Context, frontend.ItemRequest) *bool
 	detail                detailPersonalization
 	generation            func(context.Context) (int64, error)
@@ -1844,6 +1849,7 @@ func (s *surfaceExperience) Item(ctx context.Context, req frontend.ItemRequest) 
 		return detail, nil
 	}
 	if s.revealDetail != nil && core.ColdDetail(ctx, req.Key) {
+		s.openPage(req.Viewer, req.Device, detail.Title.Key)
 		s.revealDetail(req.Viewer, req.Device, detail.Title.Key)
 	}
 	if detail.Title.Key != 0 && s.playability != nil {

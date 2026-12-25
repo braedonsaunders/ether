@@ -762,6 +762,7 @@ func (i *instance) browseRoutes() error {
 			}
 			return
 		}
+		noteDetailPage(r, key)
 		rokuChapters := i.protocol == "jellyfin" && isJellyfinRoku(device(r)) && fieldSet(r)["chapters"]
 		if !rokuChapters && d.Collection == nil && d.Playlist == nil && !mbIsBookItem(d.Title) && (d.Title.Type == "movie" || d.Title.Type == "episode") {
 			if versionID == "" {

@@ -57,8 +57,8 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	return source
 }
 
-// warmCachedDetail repeats warmDetail (or warmVersion) for a detail page
-// served from the browse cache. The handler marked the page only when its
+// warmCachedDetail repeats the page open and warmDetail (or warmVersion) for a
+// detail page served from the browse cache. The handler marked the page only when its
 // own conditions held (a movie or episode, not a book), and the cache key
 // covers the URL, credentials and device, so the same warm-up runs again.
 func (i *instance) warmCachedDetail(r *http.Request, w detailWarm) {
@@ -66,7 +66,10 @@ func (i *instance) warmCachedDetail(r *http.Request, w detailWarm) {
 	if err != nil || v == nil {
 		return
 	}
-	i.startDetailWarm(r, v, w)
+	i.host.OpenPage(v.ID, device(r).ID, w.item)
+	if !w.pageOnly {
+		i.startDetailWarm(r, v, w)
+	}
 }
 
 func (i *instance) startDetailWarm(r *http.Request, viewer *frontend.Viewer, w detailWarm) {
@@ -101,7 +104,10 @@ func (i *instance) warmDetail(r *http.Request, viewer *frontend.Viewer, key fron
 	}
 	warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{
 		Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client,
-		Intent: frontend.PlayIntent{ReadTracks: r.Method == http.MethodGet && fieldSet(r)["mediasources"]},
+		// A Jellyfin item read answers with every field, so players do not name
+		// MediaSources. Request and statistics tools read items too, but play none.
+		Intent: frontend.PlayIntent{ReadTracks: r.Method == http.MethodGet &&
+			(fieldSet(r)["mediasources"] || i.protocol == "jellyfin" && caps.JellyfinPlayer(dev.Client))},
 	})
 }
 

@@ -157,6 +157,18 @@ func (a *App) beginPlayTracks(title *core.Title, user *core.User, caps core.Clie
 	})
 }
 
+// notifyPageMeasured asks an open page to read its title again. Plex pages are
+// told by the frontend that rendered them, and Vela reads such a page again by
+// itself.
+func (a *App) notifyPageMeasured(title *core.Title, viewer *core.User, caps core.ClientCaps) {
+	if a.sessionEvents == nil || caps.Protocol == "plex" || caps.Protocol == "vela" {
+		return
+	}
+	a.background.Start(func(ctx context.Context) {
+		_ = a.sessionEvents.Publish(ctx, frontend.Event{Type: "LibraryChanged", Cause: frontend.EventCauseItemUpdated, ViewerID: viewer.ID, Item: title.Key})
+	})
+}
+
 func (a *App) notifySourceTracks(ctx context.Context, title *core.Title, viewer int64) {
 	if ctx.Err() != nil || a.frontends == nil || a.frontends.registry == nil {
 		return

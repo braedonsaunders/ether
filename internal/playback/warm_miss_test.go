@@ -33,8 +33,9 @@ func TestFailedWarmIsNotRepeatedOnEveryPageOpen(t *testing.T) {
 		t.Fatal("first warm skipped")
 	}
 	waitWarmGone(t, h, id)
-	if got := h.resolver.callCount(); got != 1 {
-		t.Fatalf("resolver calls %d, want 1", got)
+	// Once from what Ether knows, and once more when the viewer has stayed.
+	if got := h.resolver.callCount(); got != 2 {
+		t.Fatalf("resolver calls %d, want 2", got)
 	}
 	for i := 0; i < 5; i++ {
 		h.clock.Advance(time.Minute)
@@ -42,8 +43,8 @@ func TestFailedWarmIsNotRepeatedOnEveryPageOpen(t *testing.T) {
 			t.Fatal("a failed warm-up was repeated on the next page open")
 		}
 	}
-	if got := h.resolver.callCount(); got != 1 {
-		t.Fatalf("resolver calls %d after reopening, want 1", got)
+	if got := h.resolver.callCount(); got != 2 {
+		t.Fatalf("resolver calls %d after reopening, want 2", got)
 	}
 	// The memo expires.
 	h.clock.Advance(warmMissTTL)

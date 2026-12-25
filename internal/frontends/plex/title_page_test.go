@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,7 +40,12 @@ func (s *titlePageTestSource) LookupTitlePage(ctx context.Context, req frontend.
 
 type titlePageTestPlayback struct {
 	*fakePlayback
-	warms atomic.Int64
+	warms  atomic.Int64
+	opened []frontend.RatingKey
+}
+
+func (p *titlePageTestPlayback) OpenPage(_ int64, _ string, key frontend.RatingKey) {
+	p.opened = append(p.opened, key)
 }
 
 func (p *titlePageTestPlayback) Prewarm(context.Context, *frontend.User, frontend.RatingKey, frontend.ClientCaps, frontend.PrewarmOptions) bool {
@@ -150,7 +156,14 @@ func TestTitlePageTriggerAndLeanRefresh(t *testing.T) {
 			t.Fatalf("tools, batches and seasons scheduled %d lookups", got)
 		}
 
+		// The season's own page leaves the page before it. Its episode list may
+		// belong to an episode's page.
+		if n := len(playback.opened); n == 0 || playback.opened[n-1] != bbS1.Key || slices.Index(playback.opened, bbS1.Key) != n-1 {
+			t.Fatalf("pages opened %v, want the season's once and last", playback.opened)
+		}
+
 		headers := []string{"X-Plex-Product", "Plex for Android (TV)", "X-Plex-Client-Identifier", "tv"}
+		opened := playback.warms.Load()
 		if r := f.get(t, movie+detailOptions, headers...); r.Code != http.StatusOK {
 			t.Fatalf("opening page: %d %s", r.Code, r.Body.String())
 		}
@@ -159,12 +172,18 @@ func TestTitlePageTriggerAndLeanRefresh(t *testing.T) {
 			t.Fatalf("page opened %d lookups, want 1", got)
 		}
 		refills, warms := source.refills.Load(), playback.warms.Load()
+		if warms != opened+1 {
+			t.Fatalf("page started %d preparations of its file, want 1", warms-opened)
+		}
 		if r := f.get(t, movie, headers...); r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `videoResolution="720"`) {
 			t.Fatalf("lean refresh did not render the looked-up facts: %d %s", r.Code, r.Body.String())
 		}
 		synctest.Wait()
 		if source.lookups.Load() != 1 || source.refills.Load() != refills || playback.warms.Load() != warms {
 			t.Fatal("lean refresh started a lookup, refill or old warm-up")
+		}
+		if n := len(playback.opened); playback.opened[n-1] != fightClub.Key || playback.opened[n-2] != bbS1.Key {
+			t.Fatalf("pages opened %v; a refresh is not a page", playback.opened)
 		}
 	})
 }

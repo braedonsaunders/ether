@@ -474,12 +474,16 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 							pr.detailRefill = variants.RefillSearchCache(t)
 						}
 					}
-					// Title-page opens warm through their own lookup.
-					warmDetail = !pageHandled
+					// The title page's own lookup reads what is known. This
+					// prepares the file when nothing is.
+					warmDetail = true
 				}
 			}
 			// Live session intent (#32): a single-item detail open.
 			s.recordDetailIntent(ctx, pr, t)
+			if opener, ok := s.playback().(frontend.PageOpener); ok && pr.User != nil && (pageOpen || !pageHandled) {
+				opener.OpenPage(pr.User.ID, pr.ClientID, t.Key)
+			}
 			s.revealDetail(pr, t)
 			// renderTitles uses verified cached GUIDs and queues missing identities.
 			// Remote identity enrichment must not hold detail or Play requests.

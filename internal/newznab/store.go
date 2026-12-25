@@ -451,8 +451,8 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 	}
 	backgroundCategoryHit := kind == "hit" && caller.Value(backgroundCategoryHitKey{}) == c &&
 		!core.ExplicitCachedIndexerSearch(caller)
-	nextEpisodeGrab := kind == "grab" && core.NextEpisodeDownload(caller)
-	if core.WarmingUsesKnownSources(caller) && !backgroundCategoryHit && !nextEpisodeGrab {
+	preparationGrab := kind == "grab" && core.PreparationDownload(caller)
+	if core.WarmingUsesKnownSources(caller) && !backgroundCategoryHit && !preparationGrab {
 		return nil, core.ErrForegroundOnly
 	}
 	manual := core.IndexerPurpose(ctx) == core.IndexerPurposeTest

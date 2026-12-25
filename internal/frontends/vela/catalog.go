@@ -1726,7 +1726,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	if d.CanPlay == nil || *d.CanPlay {
 		frontend.RefillDetailSearch(i.host.Editions, i.host.DetailBursts(&i.detailBursts), v.ID, requestDevice(r).ID, d.Title)
 	}
-	i.warmDetail(r, v, d)
+	if i.warmDetail(r, v, d) && out["mediaSummary"] == nil {
+		frontend.ReportDetailPending(r.Context(), d.Title.Key, "media")
+	}
 	varyLanguage(w)
 	cacheDetail(w, r, out, pending)
 }

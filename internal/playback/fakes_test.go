@@ -797,6 +797,7 @@ func newHarness(t *testing.T, rels []*fakeRelease, ids []string, opts ...harness
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { m.Close() })
+	m.pageHold = 5 * time.Millisecond
 	h.m = m
 	return h
 }

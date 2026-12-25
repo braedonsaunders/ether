@@ -132,7 +132,7 @@ func (w *preparedWorld) fromFeed(_ context.Context, t *core.Title) []core.Releas
 
 func (w *preparedWorld) start(t *testing.T, film bool) {
 	t.Helper()
-	c := &nextEpisodeChain{e1: core.EpisodeKey(1396, 4, 1), e2: core.EpisodeKey(1396, 4, 2), caps: defaultCaps("phone"), allowance: &core.NextEpisodeAllowance{}}
+	c := &nextEpisodeChain{e1: core.EpisodeKey(1396, 4, 1), e2: core.EpisodeKey(1396, 4, 2), caps: defaultCaps("phone")}
 	if film {
 		c.e2 = core.MovieKey(4711)
 	}
@@ -173,6 +173,7 @@ func (w *preparedWorld) start(t *testing.T, film bool) {
 		c.play(t)
 	}
 	w.take()
+	c.h.m.pageHold = time.Millisecond
 }
 
 func (w *preparedWorld) prepare(t *testing.T, film bool) {
@@ -275,6 +276,14 @@ func TestPreparedCopyIsTheOnePlayWouldChoose(t *testing.T) {
 			want:     "Boundary.Bay.S04E02.1080p.WEB-DL.H.264-BIG",
 			prepared: []string{"search big", "search small"},
 			fetches:  true,
+		},
+		"a film's page knows a smaller copy": {
+			world: func() *preparedWorld {
+				return &preparedWorld{indexers: map[string][]string{"one": {"720p", "1080p"}}, feed: "720p"}
+			},
+			film:     true,
+			want:     "Quiet.Harbor.2025.1080p.WEB-DL.H.264-ONE",
+			prepared: []string{"nzb 2-one-1080p", "search one"},
 		},
 		"the one search fails": {
 			world: func() *preparedWorld {

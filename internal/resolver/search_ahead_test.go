@@ -35,9 +35,9 @@ func (i *onceIndexer) Search(ctx context.Context, req core.SearchRequest) ([]cor
 	return []core.Release{withParsed(rel("r-"+req.Title, name, 1500))}, nil
 }
 
-func nextEpisodeSearchContext(ctx context.Context) context.Context {
+func searchAheadContext(ctx context.Context) context.Context {
 	ctx = core.WithUnattendedSearch(core.WithSpeculativeGrabs(core.WithIndexerPurpose(ctx, core.IndexerPurposeWarmup)))
-	return core.WithNextEpisodeAllowance(core.WithCachedIndexerSearch(ctx), &core.NextEpisodeAllowance{})
+	return core.WithPreparationAllowance(core.WithCachedIndexerSearch(ctx), core.NewPreparationAllowance(core.IndexerPurposeWarmup))
 }
 
 func TestNextEpisodeSearchIsNotLostToAnotherShow(t *testing.T) {
@@ -52,25 +52,25 @@ func TestNextEpisodeSearchIsNotLostToAnotherShow(t *testing.T) {
 
 	// The dated names make the first show ask a second time, past its one
 	// question. That is not an empty daily budget.
-	s.SearchNextEpisode(nextEpisodeSearchContext(t.Context()), episode(500, "Evening Desk"))
+	s.SearchAhead(searchAheadContext(t.Context()), episode(500, "Evening Desk"))
 	if want := []string{"Evening Desk daily=false", "Evening Desk daily=true"}; !slices.Equal(idx.asked, want) {
 		t.Fatalf("the dated show asked %v, want %v", idx.asked, want)
 	}
 	idx.asked = nil
 	other := episode(501, "Harbor Lane")
-	if !s.SearchNextEpisode(nextEpisodeSearchContext(t.Context()), other) || len(idx.asked) == 0 || idx.asked[0] != "Harbor Lane daily=false" {
+	if !s.SearchAhead(searchAheadContext(t.Context()), other) || len(idx.asked) == 0 || idx.asked[0] != "Harbor Lane daily=false" {
 		t.Fatalf("another show's search asked %v", idx.asked)
 	}
 
 	// A real pause does not use the search up either.
 	idx.asked = nil
-	third, ctx := episode(502, "Late Ferry"), nextEpisodeSearchContext(t.Context())
+	third, ctx := episode(502, "Late Ferry"), searchAheadContext(t.Context())
 	s.noteSpeculativeBudgetExhausted(core.WithIndexerPurpose(core.WithUnattendedSearch(t.Context()), core.IndexerPurposeWarmup))
-	if s.SearchNextEpisode(ctx, third) || len(idx.asked) != 0 {
+	if s.SearchAhead(ctx, third) || len(idx.asked) != 0 {
 		t.Fatalf("searched during the pause: %v", idx.asked)
 	}
 	clock.add(detailBudgetRetry)
-	if !s.SearchNextEpisode(ctx, third) || len(idx.asked) == 0 {
+	if !s.SearchAhead(ctx, third) || len(idx.asked) == 0 {
 		t.Fatal("the search was lost during the pause")
 	}
 }
