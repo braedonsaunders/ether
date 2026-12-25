@@ -56,6 +56,9 @@ func (a *App) followKept(ctx context.Context, every time.Duration, compare func(
 		defer a.cluster.Subscribe(keptListTopic, heard)()
 		defer a.cluster.Subscribe(cluster.TopicResync, heard)() // changes can have gone unheard
 	}
+	if a.awaitSnapshot(ctx) != nil { // it reads every kept title and writes their libraries
+		return
+	}
 	var failed time.Duration
 	for {
 		err := compare(ctx)

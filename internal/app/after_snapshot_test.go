@@ -114,6 +114,33 @@ func TestKeepWaitsForTheCopy(t *testing.T) {
 	}
 }
 
+// The libraries of kept titles follow the kept list, which waits too.
+func TestKeptLibrariesWaitForTheCopy(t *testing.T) {
+	inner, stop := context.WithCancel(t.Context())
+	a := &App{db: copyingDatabase(t), cluster: cluster.NewSolo(cluster.Local{}, nil), log: quietLog()}
+	beside, done := make(chan bool, 1), make(chan struct{})
+	ctx := waitedOn{inner, make(chan struct{}), new(sync.Once)}
+	go func() {
+		defer close(done)
+		a.followKept(ctx, time.Hour, func(context.Context) error {
+			beside <- store.UpgradeSnapshotPending(t.Context(), a.db)
+			return nil
+		})
+	}()
+	defer func() { stop(); <-done }()
+	select {
+	case <-ctx.waited:
+	case <-beside:
+		t.Fatal("the libraries were compared before anything was waited for")
+	}
+	if err := store.FinishUpgradeSnapshot(t.Context(), a.db); err != nil {
+		t.Fatal(err)
+	}
+	if <-beside {
+		t.Fatal("the libraries were compared beside the copy")
+	}
+}
+
 // What waits for the start to settle waits for the copy, which waits for the
 // start alone.
 func TestStartSettlesAfterTheCopy(t *testing.T) {
