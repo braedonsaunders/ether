@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -70,6 +71,42 @@ func stripLeadingArticle(fields []string) []string {
 // "&" to "and", and drops a leading article, for title comparisons.
 func NormalizeTitle(s string) string {
 	return strings.Join(stripLeadingArticle(normalizeTitleFields(s)), " ")
+}
+
+// WrittenTitle is NormalizeTitle with the leading article.
+func WrittenTitle(s string) string { return strings.Join(normalizeTitleFields(s), " ") }
+
+// sameArticle reports whether two titles that match begin with the same article, or
+// both with none. The initials of "L.A. Confidential" are none, however they are
+// written.
+func sameArticle(a, b string) bool {
+	artA, initialsA := leadingArticle(a)
+	artB, initialsB := leadingArticle(b)
+	return artA == artB && initialsA == "" && initialsB == "" ||
+		initialsA != "" && (initialsA == initialsB || initialsA == artB) || initialsB != "" && initialsB == artA
+}
+
+var apostrophes = strings.NewReplacer("'", "", "’", "")
+
+// leadingArticle returns the article that NormalizeTitle leaves out, or the initials
+// that the title begins with.
+func leadingArticle(s string) (article, initials string) {
+	letters := strings.FieldsFunc(apostrophes.Replace(strings.ToLower(s)), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	n := 0
+	for n < len(letters) {
+		if r := []rune(letters[n]); len(r) != 1 || !unicode.IsLetter(r[0]) {
+			break
+		}
+		n++
+	}
+	if n > 1 {
+		return "", strings.Join(letters[:n], "")
+	}
+	fields := normalizeTitleFields(s)
+	if len(stripLeadingArticle(fields)) == len(fields) {
+		return "", ""
+	}
+	return fields[0], ""
 }
 
 // collapseDottedInitialisms joins single-letter sequences separated by dots
@@ -336,10 +373,26 @@ func splitAKA(s string) []string {
 }
 
 // TitlesMatch reports whether two raw titles are the same after normalisation.
-func TitlesMatch(a, b string) bool {
+func TitlesMatch(a, b string) bool { return titlesMatch(a, b, nil) }
+
+// MatchTitles is TitlesMatch, and whether the names that match have the same article
+// too: "The Beast" and "Beast" match and can still be two films.
+func MatchTitles(a, b string) (matches, written bool) {
+	matches = titlesMatch(a, b, &written)
+	return matches, written
+}
+
+// titlesMatch sets written, if it is asked for, where names match with their articles.
+func titlesMatch(a, b string, written *bool) bool {
+	match := func() bool {
+		if written != nil && sameArticle(a, b) {
+			*written = true
+		}
+		return true
+	}
 	na, nb := NormalizeTitle(a), NormalizeTitle(b)
 	if na != "" && na == nb {
-		return true
+		return match()
 	}
 	if na == "" || nb == "" {
 		return false
@@ -347,27 +400,34 @@ func TitlesMatch(a, b string) bool {
 	ca := strings.Join(canonicalTokens(na), " ")
 	cb := strings.Join(canonicalTokens(nb), " ")
 	if ca != "" && ca == cb {
-		return true
+		return match()
 	}
 	// Titles that differ only in how words are joined are the same title:
 	// K-Pop/KPop, Spider-Man/Spiderman, X-Men/XMen, WALL-E/WALLE, and an
 	// apostrophe written as a dot (JoJo.s/JoJo's). Different words, extra
 	// words and sequel numbers still differ once spaces are removed.
 	if ja, jb := strings.ReplaceAll(na, " ", ""), strings.ReplaceAll(nb, " ", ""); len(ja) >= 3 && ja == jb {
-		return true
+		return match()
+	}
+	// A title can have several names. One that matches as it is written is looked for
+	// only where that was asked.
+	found := false
+	settled := func(a, b string) bool {
+		found = titlesMatch(a, b, written) || found
+		return found && (written == nil || *written)
 	}
 	// Compare exact romanisations without relaxing sequel or word identity.
 	if strings.ContainsAny(a+b, "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя") {
 		for _, foldYo := range []bool{false, true} {
 			ra, rb := transliterateRussian(a, foldYo), transliterateRussian(b, foldYo)
-			if TitlesMatch(ra, rb) {
+			if settled(ra, rb) {
 				return true
 			}
 		}
 	}
 	if containsHangul(a) || containsHangul(b) {
 		ra, rb := transliterateHangul(a), transliterateHangul(b)
-		if !containsHangul(ra) && !containsHangul(rb) && TitlesMatch(ra, rb) {
+		if !containsHangul(ra) && !containsHangul(rb) && settled(ra, rb) {
 			return true
 		}
 	}
@@ -383,7 +443,7 @@ func TitlesMatch(a, b string) bool {
 		}
 		if parts := strings.Split(pair[0], " / "); len(parts) > 1 {
 			for _, part := range parts {
-				if TitlesMatch(part, pair[1]) {
+				if settled(part, pair[1]) {
 					return true
 				}
 			}
@@ -391,49 +451,67 @@ func TitlesMatch(a, b string) bool {
 	}
 	// AKA dual-title releases ("Le.Samourai.AKA.The.Godson.1967").
 	if parts := splitAKA(a); len(parts) > 0 {
-		for _, p := range parts {
-			if TitlesMatch(p, b) {
+		for i, p := range parts {
+			if i == 0 {
+				p = withArticleOf(a, p)
+			}
+			if settled(p, b) {
 				return true
 			}
 		}
 	}
 	if parts := splitAKA(b); len(parts) > 0 {
-		for _, p := range parts {
-			if TitlesMatch(a, p) {
+		for i, p := range parts {
+			if i == 0 {
+				p = withArticleOf(b, p)
+			}
+			if settled(a, p) {
 				return true
 			}
 		}
 	}
+	if found {
+		return true
+	}
 	// Regional suffix ("The Office US" vs "The Office", "Ghosts (UK)" vs "Ghosts").
 	ta, tb := canonicalTokens(na), canonicalTokens(nb)
 	if len(ta) == len(tb)+1 && regionalSuffixes[ta[len(ta)-1]] != "" && strings.Join(ta[:len(ta)-1], " ") == cb {
-		return true
+		return match()
 	}
 	if len(tb) == len(ta)+1 && regionalSuffixes[tb[len(tb)-1]] != "" && strings.Join(tb[:len(tb)-1], " ") == ca {
-		return true
+		return match()
 	}
 	// Explicit subtitle prefix ("Master and Commander: The Far Side of the World"
 	// vs scene release "Master.and.Commander.2003").
 	if pa := subtitlePrefix(a); pa != "" && subtitlePrefix(b) == "" {
-		if TitlesMatch(pa, b) {
+		if settled(pa, b) {
 			return true
 		}
 	}
 	if pb := subtitlePrefix(b); pb != "" && subtitlePrefix(a) == "" {
-		if TitlesMatch(a, pb) {
+		if settled(a, pb) {
 			return true
 		}
 	}
 	// A presenter's or creator's possessive credit that the release name
 	// leaves out ("Seol Min-seok's Naked World History" vs
 	// "Naked.World.History.E150", "설민석의 벌거벗은 세계사" vs "벌거벗은 세계사").
-	if sa := possessiveCreditStem(a); sa != "" && TitlesMatch(sa, b) {
+	if sa := possessiveCreditStem(a); sa != "" && settled(sa, b) {
 		return true
 	}
-	if sb := possessiveCreditStem(b); sb != "" && TitlesMatch(a, sb) {
+	if sb := possessiveCreditStem(b); sb != "" && settled(a, sb) {
 		return true
 	}
-	return false
+	return found
+}
+
+// withArticleOf puts the article of title before the first of its names (splitAKA),
+// which has lost it.
+func withArticleOf(title, first string) string {
+	if article, _ := leadingArticle(title); article != "" {
+		return article + " " + first
+	}
+	return first
 }
 
 // TitleAliases returns alternative search query titles for titles with
@@ -1059,4 +1137,85 @@ func SeriesTitleConflicts(name, want string, countries, aliases []string) bool {
 // EpisodeNumberingUnknown reports that the label carries no episode coordinates.
 func EpisodeNumberingUnknown(info core.ReleaseInfo) bool {
 	return len(info.Seasons) == 0 && len(info.Episodes) == 0 && len(info.AbsoluteEpisodes) == 0 && info.AirDate == "" && !info.FullSeason
+}
+
+// titleForms are the title and what else it can stand for in a release name:
+// its aliases, the parts of a double name, the name without a language or a
+// country behind it, and all of them in Latin letters.
+func titleForms(title string) []string {
+	forms := append([]string{title}, TitleAliases(title)...)
+	if stripped, ok := StripTrailingLanguage(title); ok {
+		forms = append(forms, stripped)
+	}
+	forms = append(forms, strings.Split(title, " / ")...)
+	for _, form := range slices.Clone(forms) {
+		if words := strings.Fields(NormalizeTitle(form)); len(words) > 1 && regionalSuffixes[words[len(words)-1]] != "" {
+			forms = append(forms, strings.Join(words[:len(words)-1], " "))
+		}
+	}
+	for _, form := range slices.Clone(forms) {
+		forms = append(forms, transliterateRussian(form, false), transliterateRussian(form, true), transliterateHangul(form))
+	}
+	return forms
+}
+
+// titleKeys are what a title is looked up by in an index of names: two titles that
+// TitlesMatch takes for the same share one. Sharing one proves nothing.
+func titleKeys(title string) []string {
+	var out []string
+	add := func(words []string) {
+		if key := strings.Join(words, ""); key != "" && !slices.Contains(out, key) {
+			out = append(out, key)
+		}
+	}
+	for _, form := range titleForms(title) {
+		name := NormalizeTitle(form)
+		add(canonicalTokens(name))
+		add(strings.Fields(name)) // "Room One" is "RoomOne", and not "room1"
+	}
+	return out
+}
+
+// FeedKeyRules is the version of what FeedKeys makes of a release. It goes up
+// with every change of that, so that stored keys are made again.
+const FeedKeyRules = 1
+
+// FeedKeys are what a stored release of a feed is looked up by: the IDs its
+// source reports, and the keys of the title it gives, also with the year behind
+// it, which can be a part of the name, and without a number at its end, which can
+// be the season's ("Show Name 2").
+func FeedKeys(r core.Release) (keys []string) {
+	if !r.TitleIDsEchoed {
+		keys = core.FeedIDKeys(r.TitleIDs)
+	}
+	names := []string{r.Info.Title}
+	if r.Info.Title != "" && r.Info.Year > 0 {
+		names = append(names, r.Info.Title+" "+strconv.Itoa(r.Info.Year))
+	}
+	title := strings.TrimSpace(r.Info.Title)
+	name := strings.TrimRight(title, "0123456789")
+	if season, _ := strconv.Atoi(title[len(name):]); season > 1 {
+		// Apart from the name, or behind a letter that is not Latin.
+		if last, _ := utf8.DecodeLastRuneInString(name); last == ' ' || last == '-' || last >= 128 && unicode.IsLetter(last) {
+			names = append(names, strings.TrimRight(name, " -"))
+		}
+	}
+	return appendTitleKeys(keys, names)
+}
+
+// TitleFeedKeys are the keys that a release about a title with these IDs and
+// names can have.
+func TitleFeedKeys(ids core.IDs, names []string) []string {
+	return appendTitleKeys(core.FeedIDKeys(ids), names)
+}
+
+func appendTitleKeys(keys, names []string) []string {
+	for _, name := range names {
+		for _, key := range titleKeys(name) {
+			if !slices.Contains(keys, key) {
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys
 }

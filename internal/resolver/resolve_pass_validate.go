@@ -571,7 +571,7 @@ func (pass *resolvePass) settleFailure() passAnswer {
 	// A capped warm-up did not check every candidate, so it proves nothing.
 	totalMembers := countGroupedMembers(pass.candidates)
 	if !pass.clientRejected && !pass.rescueSkipped && !pass.hasExclude && totalMembers <= maxHealthAttempts && !(core.IsSpeculative(pass.ctx) && totalMembers > speculativeHealthAttempts) && !pass.coverage.Incomplete() {
-		s.setAvailability(pass.ctx, int64(pass.title.Key), false, min(s.cooloff(), failedHealthTTL))
+		s.setUnavailableFor(pass.ctx, int64(pass.title.Key), pass.search.Sources, min(s.cooloff(), failedHealthTTL))
 	}
 	pass.trace.Err = "no healthy candidates"
 	for _, c := range all {

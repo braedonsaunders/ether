@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -69,5 +70,35 @@ func TestIndexerTimeoutProblemMatchesConsoleRange(t *testing.T) {
 		if got := IndexerTimeoutProblem(sec) != ""; got != bad {
 			t.Fatalf("IndexerTimeoutProblem(%d) problem = %v, want %v", sec, got, bad)
 		}
+	}
+}
+
+func TestSourcesFileIndexerKeepDailyGrabs(t *testing.T) {
+	for value, want := range map[string]string{"0": "", "20": "", "-1": "indexers[0].keepDailyGrabs"} {
+		path := filepath.Join(t.TempDir(), "sources.json")
+		if err := os.WriteFile(path, []byte(`{"indexers":[{"id":"i1","url":"https://indexer.example.com","keepDailyGrabs":`+value+`}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := readSourcesFile(path)
+		if want != "" {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %v", value, err)
+			}
+			continue
+		}
+		if err != nil || strconv.Itoa(cfg.Indexers[0].KeepDailyGrabs) != value {
+			t.Errorf("%s: %+v %v", value, cfg.Indexers, err)
+		}
+	}
+}
+
+func TestSourcesFileIndexerOnlyWhereChosen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sources.json")
+	if err := os.WriteFile(path, []byte(`{"indexers":[{"id":"i1","url":"https://one.example.com","onlyWhereChosen":true},{"id":"i2","url":"https://two.example.com"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readSourcesFile(path)
+	if err != nil || !cfg.Indexers[0].OnlyWhereChosen || cfg.Indexers[1].OnlyWhereChosen {
+		t.Fatalf("%+v %v", cfg.Indexers, err)
 	}
 }

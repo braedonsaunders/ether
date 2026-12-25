@@ -193,21 +193,27 @@ func (h *consoleAPI) applyImport(w http.ResponseWriter, r *http.Request) {
 		name = plan.Profile.Name
 	}
 	if err := h.deps.SaveConfig(func(c *config.Config) error { return plan.Apply(c, name) }); err != nil {
-		switch {
-		case errors.Is(err, ErrProfileExists):
-			consoleError(w, http.StatusConflict, "exists", fmt.Sprintf("A profile named %q already exists; choose another name.", name))
-		case errors.Is(err, ErrImportUnusable):
-			consoleError(w, http.StatusBadRequest, "unusable", localizeImportMessage(r, err.Error(), plan.Unusable))
-		case errors.Is(err, ErrImportRejected):
-			consoleError(w, http.StatusBadRequest, "validation", err.Error())
-		default:
-			h.deps.Logger.Error("quality profile import: save failed", "err", err)
-			consoleError(w, http.StatusInternalServerError, "save_failed", "could not save the configuration")
-		}
+		h.importSaveFail(w, r, err, name, plan.Unusable)
 		return
 	}
 	h.deps.Logger.Info("quality profile imported", "name", name, "app", plan.App, "formatsAdded", plan.Added())
 	consoleJSON(w, http.StatusOK, map[string]any{"name": name, "formatsAdded": plan.Added()})
+}
+
+// importSaveFail answers a save that did not go through; name is the profile it
+// was about and unusable the reason its plan gave, if any.
+func (h *consoleAPI) importSaveFail(w http.ResponseWriter, r *http.Request, err error, name, unusable string) {
+	switch {
+	case errors.Is(err, ErrProfileExists):
+		consoleError(w, http.StatusConflict, "exists", fmt.Sprintf("A profile named %q already exists; choose another name.", name))
+	case errors.Is(err, ErrImportUnusable):
+		consoleError(w, http.StatusBadRequest, "unusable", localizeImportMessage(r, err.Error(), unusable))
+	case errors.Is(err, ErrImportRejected):
+		consoleError(w, http.StatusBadRequest, "validation", err.Error())
+	default:
+		h.deps.Logger.Error("quality profile import: save failed", "err", err)
+		consoleError(w, http.StatusInternalServerError, "save_failed", "could not save the configuration")
+	}
 }
 
 // syncQuality runs one imported-profile sync now and reports what changed.
@@ -295,14 +301,7 @@ func (h *consoleAPI) plan(w http.ResponseWriter, r *http.Request, in importReque
 		return QualityImportPlan{}, false
 	}
 	if loaded.parseErr != nil {
-		var entry qualityEntryError
-		if errors.As(loaded.parseErr, &entry) {
-			source, args := entry.message()
-			consoleError(w, http.StatusBadRequest, "invalid", localizeImportMessage(r, entry.Error(), source, args...))
-			return QualityImportPlan{}, false
-		}
-		msg := strings.TrimPrefix(loaded.parseErr.Error(), "quality profile: ")
-		consoleError(w, http.StatusBadRequest, "invalid", strings.ToUpper(msg[:1])+msg[1:]+".")
+		consoleError(w, http.StatusBadRequest, "invalid", importProblem(r, loaded.parseErr))
 		return QualityImportPlan{}, false
 	}
 	imp := loaded.profile
@@ -332,6 +331,17 @@ func (h *consoleAPI) plan(w http.ResponseWriter, r *http.Request, in importReque
 		plan.NoSync = true
 	}
 	return plan, true
+}
+
+// importProblem is why a profile could not be read, as a sentence.
+func importProblem(r *http.Request, err error) string {
+	var entry qualityEntryError
+	if errors.As(err, &entry) {
+		source, args := entry.message()
+		return localizeImportMessage(r, entry.Error(), source, args...)
+	}
+	msg := strings.TrimPrefix(err.Error(), "quality profile: ")
+	return strings.ToUpper(msg[:1]) + msg[1:] + "."
 }
 
 func localizeImportMessage(r *http.Request, fallback, source string, args ...string) string {

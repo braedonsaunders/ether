@@ -140,7 +140,7 @@ func (s *Service) spendTotal(ctx context.Context, receipt *core.BackgroundReceip
 	if kind != headPoll {
 		var feeds []core.ReleaseFeed
 		for _, f := range sources {
-			if f.Supported && selected(budgets.IndexerIDs, f.ID) && (!f.UnlimitedDailyLimit || budgets.CustomBudgets()) {
+			if polled(budgets, f) && (!f.UnlimitedDailyLimit || budgets.CustomBudgets()) {
 				feeds = append(feeds, f)
 			}
 		}
@@ -160,7 +160,7 @@ func (s *Service) headPollsLeft(ctx context.Context, budgets config.Availability
 	midnight := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
 	var left int64
 	for _, f := range sources {
-		if !f.Supported || !selected(budgets.IndexerIDs, f.ID) {
+		if !polled(budgets, f) {
 			continue
 		}
 		st, err := s.feedState(ctx, f)

@@ -736,6 +736,9 @@ type Resolution struct {
 	CacheTier int `json:"-"`
 	// StagedHealth tracks the remaining health sample for this payload.
 	StagedHealth *StagedHealth `json:"-"`
+	// KeptCopy: this is the copy the title is kept with, taken before anything was
+	// searched. That it has no alternates does not mean that there are none.
+	KeptCopy bool `json:"-"`
 }
 
 // MatchesVersion compares concrete picks and resolver-validated logical slots.
@@ -843,10 +846,14 @@ type QualityProfile struct {
 	// MinCustomFormatScore prefers releases whose custom formats (the
 	// owner's and imported ones, not Ether's built-ins, rules or plugins)
 	// reach this score. Lower scores remain playable. nil sets no preference.
-	MinCustomFormatScore *int           `json:"minCustomFormatScore,omitempty"`
-	Name                 string         `json:"name"`
-	Import               *ProfileImport `json:"import,omitempty"` // set on imported, syncable profiles
-	MaxHeight            int            `json:"maxHeight"`        // cap, e.g. 1080
+	MinCustomFormatScore *int `json:"minCustomFormatScore,omitempty"`
+	// Upgrade is when a kept title's copy is replaced; nil is every default.
+	Upgrade *ProfileUpgrade `json:"upgrade,omitempty"`
+	// Sources is where releases may come from; nil is everywhere.
+	Sources   *ReleaseSources `json:"sources,omitempty"`
+	Name      string          `json:"name"`
+	Import    *ProfileImport  `json:"import,omitempty"` // set on imported, syncable profiles
+	MaxHeight int             `json:"maxHeight"`        // cap, e.g. 1080
 	// ConfiguredMaxHeight is MaxHeight as the owner configured it,
 	// before download reshaping or a client's caps clamped the
 	// effective MaxHeight. -1 means the owner set no ceiling ("Any");
@@ -945,6 +952,11 @@ func (p QualityProfile) ComputeSelectionKey() string {
 	// Provenance is not part of the ranking definition: a sync updating
 	// SyncedAt must not change the key that keys resumes and warm entries.
 	p.Import = nil
+	// Nor is what matters for kept titles only: it chooses nothing at Play.
+	p.Upgrade = nil
+	if !p.Sources.Limits() {
+		p.Sources = nil
+	}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return ""
@@ -1041,7 +1053,9 @@ type PlayingCopy struct {
 	LastPlayed time.Time
 }
 
-// ReleaseCacheState describes the indexed local segments for one release.
+// ReleaseCacheState describes the indexed local segments for one release. With files
+// in several parts (SegmentPart) Bytes is of the part that holds most. A shared cache does
+// not count them apart: it only never says that one of them is whole.
 type ReleaseCacheState struct {
 	Bytes, Size int64
 	LastPlayed  time.Time

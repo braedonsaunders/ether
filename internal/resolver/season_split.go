@@ -457,7 +457,7 @@ func (s *Service) keepSeasonSplit(req core.SearchRequest, results []core.Release
 	changed := false
 	var joined []core.Release
 	s.mu.Lock()
-	if e, ok := s.searchCache[key]; ok && !e.forgotten && !write.forgotten {
+	if e, ok := s.searchCache[key]; ok && !e.forgotten && !write.forgotten && e.req.Sources.Covers(req.Sources) {
 		merged := slices.Clone(e.results)
 		for _, rel := range results {
 			if !seasonSplitTarget(rel, req) {
@@ -477,7 +477,7 @@ func (s *Service) keepSeasonSplit(req core.SearchRequest, results []core.Release
 		if changed {
 			e.results = merged
 			s.searchCache[key] = e
-			if e.completeForVersionSlots() {
+			if e.complete() {
 				joined = merged
 			}
 		}

@@ -35,6 +35,8 @@ Back up the shared database and every node's configuration and credential key. *
 
 From 0.2, stop all nodes first and make sure no old node can write to the database, upgrade them together, and check that every node runs the new version before you let viewers back in. Follow the [cluster upgrade runbook](docs/acceptance/upgrade.md).
 
+Set limits on where releases may come from, in quality profiles, for kept titles or at an indexer, once every node runs the new version. An older node doesn't know them and asks every indexer.
+
 ## Going back to an older version
 
 1. Stop every Ether process that uses the database.
@@ -42,3 +44,5 @@ From 0.2, stop all nodes first and make sure no old node can write to the databa
 3. Install the older version and start it.
 
 For SQLite, you can restore a snapshot under **Maintenance › Backups**, but install the older version before the newer one opens the restored database again. For PostgreSQL, restore your dump while all nodes are stopped.
+
+An older version doesn't know the limits on where releases may come from. If you take the current configuration with you instead of the one from the backup, first switch Keep off and disable the indexers that are set to **Only where it is chosen**. An older version doesn't start with a [sources file](docs/hosting.md#mounted-sources) that has `onlyWhereChosen`, so take that out of the file.

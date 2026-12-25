@@ -42,7 +42,7 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 				return errors.New("debrid: preload block was not retained on disk")
 			}
 		}
-		core.ReportDurableSlot(ctx, core.DurableSlot{Index: int(idx), Size: 8 + f.blockLen(idx), Tag: f.tag[:]})
+		core.ReportDurableSlot(ctx, core.DurableSlot{Index: f.segment(idx), Size: 8 + f.blockLen(idx), Tag: f.tag[:]})
 	}
 	return nil
 }

@@ -116,11 +116,12 @@ func TestWishPage(t *testing.T) {
 	ep := core.EpisodeKey(9, 1, 1)
 	direct := must(svc.Keep(ctx, a, ep))
 	j := must(s.Jobs(ctx, direct.ID))[0]
+	var others []Job
 	for n := 1; n <= 3; n++ {
-		job := must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: core.EpisodeKey(9, 1, n), Batch: j.Batch, Kind: JobAdd}))
+		job := episodeJob(t, s, 9, n+1, Job{Batch: j.Batch})
 		job.Status, job.Outcome = JobParked, JobWaiting
 		job.Reason = []string{"", ReasonAwaitingAdd, ReasonPicked, ReasonAccountUnreadable}[n]
-		must(s.UpdateJob(ctx, job))
+		others = append(others, must(s.UpdateJob(ctx, job)))
 	}
 	r := Route{ProviderID: "p", AccountFP: "current", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{Paths: []string{"file"}}, ItemID: "item"}
 	check(t, s.Publish(ctx, j, Hold{ContentKey: "nzb:abc", VaultKey: "key"}, r, Binding{BoundBy: BoundByPick, FilePath: "file"}))
@@ -128,12 +129,14 @@ func TestWishPage(t *testing.T) {
 	must(s.UpdateJob(ctx, j))
 	must(svc.Keep(ctx, a, ep))
 	e := Evidence{Accounts: map[string]string{"p": "current"}, Payload: func(h Hold, b Binding) bool { return h.VaultKey == "key" && b.FilePath == "file" }}
+	// The page lists films and episodes, with the progress of the job
+	// each row shows; a batch across several jobs is read on its own.
 	page := must(svc.List(ctx, a, 0, 1, e))
-	if len(page.Keeps) != 1 || len(page.Keeps[0].Rows) != 3 || page.Counts[State{Kind: NotHeld, Detail: Waiting}] != 3 || page.Batches[j.Batch] != (Progress{Total: 4, Finished: 1}) {
+	if len(page.Keeps) != 1 || page.Keeps[0].ID != direct.ID || len(page.Keeps[0].Rows) != 1 || page.Counts[State{Kind: Ready}] != 1 || page.Batches[j.Batch] != (Progress{Total: 1, Finished: 1}) {
 		t.Fatal(page)
 	}
-	if page.Keeps[0].Rows[0].Active.Reason != ReasonAwaitingAdd {
-		t.Fatal(page)
+	if must(s.BatchProgress(ctx, j.Batch)) != (Progress{Total: 4, Finished: 1}) || must(s.Job(ctx, others[0].ID)).Reason != ReasonAwaitingAdd {
+		t.Fatal("the batch's jobs")
 	}
 	read := func() TitleRow { return must(svc.List(ctx, a, show.ID, 1, e)).Keeps[0].Rows[0] }
 	row := read()
@@ -162,7 +165,7 @@ func TestWishPage(t *testing.T) {
 	if !must(svc.Unkeep(ctx, a, direct.ID)) || len(must(s.AllRoutes(ctx, row.HoldID))) != 2 {
 		t.Fatal("lost routes")
 	}
-	if len(must(s.Page(ctx, show.ID, 10, e)).Keeps) != 0 {
+	if len(must(s.Page(ctx, others[2].KeepID, 10, e)).Keeps) != 0 {
 		t.Fatal("empty page")
 	}
 }
@@ -175,32 +178,31 @@ type lateEntry struct {
 }
 
 func (q lateEntry) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if strings.HasPrefix(query, "SELECT "+keepColumns+" FROM keep_titles") {
+	if strings.HasPrefix(query, "SELECT id FROM keep_titles WHERE id>?") {
 		query = strings.Replace(query, "WHERE id>?", "WHERE id<>? AND id>?", 1)
 		args = append([]any{q.id}, args...)
 	}
 	return q.querier.QueryContext(ctx, query, args...)
 }
 
+// A page has the titles that its opening query saw, with all that belongs to each, and
+// nothing of one that came after it.
 func TestLatePageEntry(t *testing.T) {
-	for _, part := range []string{"reason", "binding"} {
-		t.Run(part, func(t *testing.T) {
-			ctx := t.Context()
-			s, db, _ := newTestStore(t)
-			var middle int64
-			for i := int64(1); i <= 3; i++ {
-				k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(i)}, owner))
-				if i == 2 {
-					middle = k.ID
-				}
-			}
-			if part == "binding" {
-				must(db.ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id=?`, middle))
-			}
-			s.db = lateEntry{s.db, middle}
-			if err := s.readPage(ctx, &Page{}, 0, 3, Evidence{}); !errors.Is(err, ErrStale) {
-				t.Fatalf("late %s: %v", part, err)
-			}
-		})
+	ctx := t.Context()
+	s, _, _ := newTestStore(t)
+	var ids []int64
+	for i := int64(1); i <= 3; i++ {
+		ids = append(ids, must(s.Add(ctx, Keep{TitleKey: core.MovieKey(i)}, owner)).ID)
+	}
+	s.db = lateEntry{s.db, ids[1]}
+	var page Page
+	check(t, s.readPage(ctx, &page, 0, 3, Evidence{}))
+	if len(page.Keeps) != 2 || page.Keeps[0].ID != ids[0] || page.Keeps[1].ID != ids[2] {
+		t.Fatalf("page %+v", page.Keeps)
+	}
+	for _, k := range page.Keeps {
+		if len(k.Rows) != 1 || len(k.Reasons) != 1 {
+			t.Errorf("%d has rows %+v and reasons %+v", k.ID, k.Rows, k.Reasons)
+		}
 	}
 }

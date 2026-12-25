@@ -175,8 +175,11 @@ func (s *Service) precheckVersionSlots(ctx context.Context, req core.ResolveRequ
 		return nil, err
 	}
 	var refill <-chan struct{}
-	if entry, cached := s.searchEntry(key); (!cached || !entry.completeForVersionSlots()) && filled() == 0 && waitCtx.Err() == nil {
-		refill = s.startSearchRefill(req.Title, s.cachedSearchRequest(req.Title), core.IndexerPurposeDetail)
+	sources := s.sourcesFor(ctx, req)
+	if entry, cached := s.searchEntry(key); (!cached || !entry.completeForVersionSlots(sources)) && filled() == 0 && waitCtx.Err() == nil {
+		search := s.cachedSearchRequest(req.Title)
+		search.Sources = sources
+		refill = s.startSearchRefill(req.Title, search, core.IndexerPurposeDetail)
 		if err := watch(refill); err != nil {
 			return nil, err
 		}

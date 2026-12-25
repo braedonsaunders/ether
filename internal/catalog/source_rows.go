@@ -123,7 +123,7 @@ func (c *Catalog) sourceListRows(ctx context.Context, sources []core.MetadataSou
 
 func (c *Catalog) findSourceExternal(ctx context.Context, ids core.IDs, typ core.MediaType, allowUnfiltered bool) (*core.Title, error) {
 	if typ == core.TypeEpisode {
-		return nil, core.ErrNotFound
+		return nil, ErrNoSuchTitle // only TMDB knows episodes by these ids
 	}
 	kinds := []core.MediaType{typ}
 	if typ == "" {
@@ -132,6 +132,7 @@ func (c *Catalog) findSourceExternal(ctx context.Context, ids core.IDs, typ core
 			slices.Reverse(kinds)
 		}
 	}
+	nothing := ErrNoSuchTitle
 	for _, kind := range kinds {
 		for _, source := range c.MetadataSources().Configured() {
 			caps := source.Capabilities()
@@ -139,6 +140,9 @@ func (c *Catalog) findSourceExternal(ctx context.Context, ids core.IDs, typ core
 				continue
 			}
 			refs, err := source.FindByExternal(ctx, ids, kind)
+			if err != nil && !errors.Is(err, core.ErrNotFound) && !errors.Is(err, core.ErrUnsupported) || len(refs) > 0 {
+				nothing = core.ErrNotFound
+			}
 			if err != nil || len(refs) != 1 || refs[0].Source != source.ID() || refs[0].Type != kind || refs[0].ID == "" {
 				continue
 			}
@@ -154,7 +158,7 @@ func (c *Catalog) findSourceExternal(ctx context.Context, ids core.IDs, typ core
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return nil, core.ErrNotFound
+	return nil, nothing
 }
 
 func externalMetadataIDs(source, id string) core.IDs {

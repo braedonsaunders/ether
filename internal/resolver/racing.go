@@ -106,6 +106,7 @@ func (s *Service) Close() error {
 		s.relSets.sweep.Stop()
 	}
 	s.relSets.mu.Unlock()
+	s.keepRounds.close()
 	s.clearVersionPrechecks()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := s.flushBookkeeping(ctx)
@@ -140,12 +141,12 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 			s.rememberExecutableRelease(ctx, r)
 			return
 		}
-		ok, _, err := s.checkHealthCachedKeys(ctx, r.ID, s.allVerificationKeys(r, extraKeys...), nzb)
+		ok, _, err := s.checkHealthCachedKeys(ctx, r.ID, s.checkKeys(r, nzb, extraKeys...), nzb)
 		if ctx.Err() != nil {
 			return
 		}
 		if (!ok && err == nil) || permanentFailure(err) {
-			_ = s.MarkBad(ctx, r.ID, "optimistic background health check failed")
+			_ = s.MarkUnreadable(ctx, r, nzb, "optimistic background health check failed")
 		}
 	}()
 }
@@ -659,7 +660,7 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 				if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
 					// A real check always counts, even when a coarse clock
 					// (Windows) measured it as taking no time.
-					s.markVerifiedKeys(ctx, s.allVerificationKeys(cands[v.index].rel, v.extraContentKeys...))
+					s.markVerifiedKeys(ctx, s.checkKeys(cands[v.index].rel, v.nzb, v.extraContentKeys...))
 					s.noteStartup(cands[v.index].rel, max(v.fetchDuration+v.healthDuration, time.Microsecond))
 				}
 				s.recordReputation(ctx, cands[v.index].rel.Indexer, true)

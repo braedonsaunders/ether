@@ -95,6 +95,7 @@ type Config struct {
 	Personalize Personalize `json:"personalize"`
 	Extras      Extras      `json:"extras"`
 	Debrid      Debrid      `json:"debrid"`
+	Keep        Keep        `json:"keep"`
 	// Clients holds owner overrides of the capability registry.
 	Clients ClientCompatibility `json:"clients"`
 	// Database is node-local storage selection (SQLite or PostgreSQL).
@@ -109,6 +110,37 @@ type Config struct {
 // Older configurations default to allowing it.
 type MediUX struct {
 	Disabled bool `json:"disabled"`
+}
+
+// Keep is the switch for kept titles as a whole. Off, nothing new is kept,
+// searched, added or read for them, and Play does not use kept copies. What is
+// kept stays, and stays protected.
+type Keep struct {
+	Enabled bool `json:"enabled"`
+	// Versions are the versions the household keeps of a title. Today there is
+	// one, KeepVersionHousehold, and without an entry it has the defaults.
+	Versions []KeepVersion `json:"versions,omitempty"`
+}
+
+// KeepVersionHousehold is the id of the version every kept title has.
+const KeepVersionHousehold = "household"
+
+// KeepVersion is one version the household keeps.
+type KeepVersion struct {
+	ID string `json:"id"`
+	// Sources is where its copies may come from, within what the title's quality
+	// profile allows; nil is as the profile.
+	Sources *core.ReleaseSources `json:"sources,omitempty"`
+}
+
+// Sources is where the copies of the household's version may come from.
+func (k Keep) Sources() *core.ReleaseSources {
+	for _, v := range k.Versions {
+		if v.ID == KeepVersionHousehold {
+			return v.Sources
+		}
+	}
+	return nil
 }
 
 // DiscMenus contains the global disc-menu preference and optional runtimes.
@@ -491,8 +523,13 @@ type Indexer struct {
 	// pauses are still respected).
 	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
 	DailyGrabs          int  `json:"dailyGrabs"` // optional personal NZB cap per UTC day; 0 = automatic service limits
-	Priority            int  `json:"priority"`
-	Enabled             bool `json:"enabled"`
+	// KeepDailyGrabs is how many NZBs per UTC day Keep may download here when
+	// UnlimitedDailyLimit is set and no download limit is known, neither
+	// DailyGrabs nor the service's; 0 = DefaultKeepDailyGrabs. Everywhere else
+	// Keep has half of the limit.
+	KeepDailyGrabs int  `json:"keepDailyGrabs,omitempty"`
+	Priority       int  `json:"priority"`
+	Enabled        bool `json:"enabled"`
 	// Categories override; empty uses Newznab defaults (2000 movies, 5000 TV).
 	MovieCategories []int            `json:"movieCategories"`
 	TVCategories    []int            `json:"tvCategories"`
@@ -518,6 +555,11 @@ type Indexer struct {
 	Plugin string `json:"plugin,omitempty"`
 	// OwnLibrary limits a generated plugin row to category searches from its library.
 	OwnLibrary bool `json:"-"`
+	// NZBs marks a generated plugin row whose plugin declares a Usenet source.
+	NZBs bool `json:"-"`
+	// OnlyWhereChosen keeps the indexer to the quality profiles and the Keep
+	// setting that name it (core.ReleaseSources); nobody else asks it.
+	OnlyWhereChosen bool `json:"onlyWhereChosen,omitempty"`
 	// Definition is the installed definition id of a built-in site.
 	Definition string `json:"definition,omitempty"`
 	// Settings are the definition's setting values by name.
@@ -592,6 +634,9 @@ func IndexerTimeoutProblem(sec int) string {
 	return ""
 }
 
+// DefaultKeepDailyGrabs is the default of Indexer.KeepDailyGrabs.
+const DefaultKeepDailyGrabs = 100
+
 // IndexerImport is one Prowlarr sync's values for an imported indexer.
 type IndexerImport struct {
 	// ConnectionKey means the imported gateway uses the Prowlarr connection
@@ -627,6 +672,17 @@ const (
 // a Stremio add-on or a Zilean hash index).
 func (ix Indexer) IsTorrent() bool {
 	return ix.Protocol == "torrent" || ix.IsStremio() || ix.IsZilean() || ix.IsAddon()
+}
+
+// Source is what the rule on who may serve reads of the indexer
+// (core.SourcePolicy).
+func (ix Indexer) Source() core.IndexerSource {
+	s := core.IndexerSource{ID: cmp.Or(ix.ID, ix.Name), Name: ix.Name, OnlyChosen: ix.OnlyWhereChosen,
+		AddOn: ix.IsAddon() || ix.IsStremio(), NZBs: ix.NZBs}
+	if ix.IsTorrent() {
+		s.Protocol = core.ProtocolTorrent
+	}
+	return s
 }
 
 // IsProwlarr recognizes current and legacy Prowlarr imports.
@@ -858,6 +914,9 @@ type Quality struct {
 	// Profiles say how to rank releases. A profile does nothing until a
 	// rule or a default uses it.
 	Profiles []core.QualityProfile `json:"profiles"`
+	// FormerProfiles says what the profiles that were renamed or removed lead to
+	// (SettleFormerProfiles).
+	FormerProfiles []FormerProfile `json:"formerProfiles,omitempty"`
 	// Rules is the one ordered list that decides who gets which profile:
 	// the first matching rule that names a profile picks it, and every
 	// matching rule's limits apply (the strictest wins).

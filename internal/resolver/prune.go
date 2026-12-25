@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"time"
 
@@ -123,6 +124,14 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 		if now.After(e.expires) && (e.available || now.Sub(e.checked) > s.unavailableRetention()) {
 			s.forgetAvailabilityEpochLocked(k)
 			delete(s.avail, k)
+		}
+	}
+	for k, each := range s.limitedAvail {
+		maps.DeleteFunc(each, func(_ string, e availEntry) bool {
+			return now.After(e.expires) && now.Sub(e.checked) > s.unavailableRetention()
+		})
+		if len(each) == 0 {
+			delete(s.limitedAvail, k)
 		}
 	}
 	for k, entry := range s.verified {

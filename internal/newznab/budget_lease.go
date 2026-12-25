@@ -34,6 +34,16 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 		return nil, err
 	}
 	defer tx.Rollback()
+	keepGrab := keepGrabFor(ctx, kind)
+	if keepGrab != nil {
+		// Before the account's lock: whatever the receipt waits for,
+		// playback does not wait with it. The order is receipt, leadership,
+		// budget. Nothing outside this package locks a budget, and nothing
+		// here locks another of those tables after one.
+		if err := keepGrab.receipt.Depart(ctx, tx, ep.id, keepGrab.ids); err != nil {
+			return nil, err
+		}
+	}
 	var local *sqliteBudgetWrites
 	if store.DialectOf(c.db) == store.SQLite {
 		local = &c.cacheWriter.budget
@@ -60,11 +70,17 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 		local.addToSnapshot(ep.id, day, &snap)
 	}
 	if err := check(snap); err != nil {
+		if keepGrab != nil {
+			return nil, err // without its receipt
+		}
 		// Keep the cleanup even if the completed usage exhausts the budget.
 		if commitErr := tx.Commit(); commitErr != nil {
 			return nil, commitErr
 		}
 		return nil, err
+	}
+	if keepGrab != nil {
+		return c.chargeDBKeepGrab(ctx, tx, ep, day, keepGrab)
 	}
 	pending := timeout > 0
 	// Save the charge before HTTP can start, along with its provisional

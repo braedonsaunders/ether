@@ -58,6 +58,7 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	var refusal core.PlaybackRefusal
 	var throttled *core.DebridThrottleError
 	var profile *core.NoProfileReleaseError
+	var sources *core.SourcesError
 	var differentTitles *core.OnlyDifferentTitlesError
 	var copies interface{ OtherCopiesTried() bool }
 	p.OtherCopiesTried = errors.As(err, &copies) && copies.OtherCopiesTried()
@@ -229,6 +230,11 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "timeout", core.CopyCheckTimeoutMessage
 	case errors.Is(err, context.DeadlineExceeded):
 		p.ReasonCode, p.Reason = "timeout", "the source took too long to respond"
+	case errors.As(err, &sources):
+		p.QualityProfile, p.ReasonCode, p.Reason = sources.Profile, "no_release", sources.Error()
+		if sources.Nobody {
+			p.ReasonCode = "no_sources"
+		}
 	case errors.Is(err, core.ErrNoSources), errors.Is(err, core.ErrNoTorrentSources):
 		p.ReasonCode, p.Reason = "no_sources", "No sources are set up to search for this title"
 	case errors.Is(err, core.ErrDownloadPaused):

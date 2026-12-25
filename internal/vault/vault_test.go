@@ -427,3 +427,41 @@ func TestMergePasswordReplacesLegacySealedEmptyTag(t *testing.T) {
 		t.Fatalf("merged password did not open (error: %v)", err)
 	}
 }
+
+func TestReadTorrentFrame(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	v, err := Open(ctx, Options{Dir: t.TempDir(), DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := v.Put(ctx, TorrentRecord(core.Release{InfoHash: strings.Repeat("a", 40), Private: true}, []TorrentFile{{Path: "video", Size: 7}}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFile := func() int64 {
+		t.Helper()
+		rec, crc, err := ReadTorrentFrame(ctx, v, key)
+		var stored int64
+		if e := db.QueryRowContext(ctx, "SELECT crc FROM vault_releases WHERE key=?", key).Scan(&stored); e != nil {
+			t.Fatal(e)
+		}
+		if err != nil || rec.Key != key || rec.Torrent.Files[0].Size != 7 || stored != crc {
+			t.Fatal(rec, crc, stored, err)
+		}
+		return crc
+	}
+	first := checkFile()
+	if err := v.(ReplicaStore).Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if checkFile() != first {
+		t.Fatal("compaction changed the frame")
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE vault_releases SET crc=crc+1 WHERE key=?", key); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadTorrentFrame(ctx, v, key); !errors.Is(err, ErrPayloadMissing) {
+		t.Fatalf("stale checksum: %v", err)
+	}
+}

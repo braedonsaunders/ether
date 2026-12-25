@@ -1,0 +1,154 @@
+{
+  "rows": {
+    "usenet": {
+      "id": "nzb",
+      "kind": "usenet"
+    },
+    "torrent": {
+      "id": "tor",
+      "kind": "torrent"
+    },
+    "special": {
+      "id": "vip",
+      "kind": "torrent",
+      "onlyChosen": true
+    },
+    "addon": {
+      "id": "plugin:a",
+      "kind": "addon"
+    },
+    "nzbs": {
+      "id": "plugin:n",
+      "kind": "addon",
+      "nzbs": true
+    }
+  },
+  "cases": [
+    {
+      "name": "nothing chosen",
+      "limits": [null],
+      "asked": ["usenet", "torrent", "addon", "nzbs"]
+    },
+    {
+      "name": "debrid only",
+      "limits": [
+        {
+          "from": "debrid"
+        }
+      ],
+      "asked": ["torrent", "addon", "nzbs"]
+    },
+    {
+      "name": "Usenet only asks an add-on that says it lists NZBs",
+      "limits": [
+        {
+          "from": "usenet"
+        }
+      ],
+      "asked": ["usenet", "nzbs"]
+    },
+    {
+      "name": "Usenet only asks an add-on that is named",
+      "limits": [
+        {
+          "from": "usenet",
+          "indexers": ["nzb", "plugin:a"]
+        }
+      ],
+      "asked": ["usenet", "addon"]
+    },
+    {
+      "name": "Usenet only of a torrent indexer",
+      "limits": [
+        {
+          "from": "usenet",
+          "indexers": ["tor"]
+        }
+      ],
+      "asked": []
+    },
+    {
+      "name": "one indexer",
+      "limits": [
+        {
+          "indexers": ["nzb"]
+        }
+      ],
+      "asked": ["usenet"]
+    },
+    {
+      "name": "one that serves only where it is chosen",
+      "limits": [
+        {
+          "indexers": ["vip"]
+        }
+      ],
+      "asked": ["special"]
+    },
+    {
+      "name": "one that is gone",
+      "limits": [
+        {
+          "indexers": ["deleted"]
+        }
+      ],
+      "asked": []
+    },
+    {
+      "name": "debrid for the kept copy, both for playing",
+      "limits": [
+        null,
+        {
+          "from": "debrid"
+        }
+      ],
+      "asked": ["torrent", "addon", "nzbs"]
+    },
+    {
+      "name": "the version only narrows",
+      "limits": [
+        {
+          "from": "usenet"
+        },
+        {
+          "from": "debrid"
+        }
+      ],
+      "asked": []
+    },
+    {
+      "name": "the version names the special one",
+      "limits": [
+        null,
+        {
+          "indexers": ["vip", "tor"]
+        }
+      ],
+      "asked": ["torrent", "special"]
+    },
+    {
+      "name": "the version cannot widen a profile's list",
+      "limits": [
+        {
+          "indexers": ["tor"]
+        },
+        {
+          "indexers": ["vip"]
+        }
+      ],
+      "asked": []
+    },
+    {
+      "name": "the add-on is named by the profile, Usenet by the version",
+      "limits": [
+        {
+          "indexers": ["plugin:a"]
+        },
+        {
+          "from": "usenet"
+        }
+      ],
+      "asked": ["addon"]
+    }
+  ]
+}

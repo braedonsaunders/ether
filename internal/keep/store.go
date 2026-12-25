@@ -3,19 +3,19 @@ package keep
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
-	"github.com/jackc/pgx/v5/pgconn"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var (
@@ -25,8 +25,6 @@ var (
 	ErrStale = errors.New("keep: changed since it was read")
 	// ErrAlreadyKept is an Add with settings that differ from the saved keep.
 	ErrAlreadyKept = errors.New("keep: title is already kept with different settings")
-	// ErrSlotConflict is an Update to a slot already used by this title and scope.
-	ErrSlotConflict = errors.New("keep: title is already kept in that slot")
 	// ErrInvalidJob is a job no write may store. Met on a stored job, no
 	// claim can ever succeed: for example a job a late publication took
 	// over the add cap.
@@ -44,10 +42,19 @@ const (
 	ScopeShow  Scope = "show"  // a whole show
 )
 
-// AutoSlot is the version slot a Keep press keeps: the automatic version.
+// scopeOf is what a keep of key covers.
+func scopeOf(key core.RatingKey) Scope {
+	if key.Kind() == core.KindShow {
+		return ScopeShow
+	}
+	return ScopeTitle
+}
+
+// AutoSlot is the slot of a title's first row, which a Keep press makes, and the name of
+// the version it stands for (versions.go).
 const AutoSlot = "auto"
 
-// Keep is one kept title in one slot.
+// Keep is one kept title in one slot, which it has for as long as it is kept.
 type Keep struct {
 	ID              int64
 	TitleKey        core.RatingKey
@@ -59,7 +66,23 @@ type Keep struct {
 	Revision        int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+
+	// Versions are those a title that nobody keeps yet is kept in from now on; nil for
+	// the first one alone, with Profile. One that is kept stays in its own, whoever
+	// keeps it as well. It is not read.
+	Versions []Version
+	// Several says that the title has rows of further versions. Get and Find read it.
+	Several bool
+
+	story Story // the episode a Keep press is for
 }
+
+const (
+	ReasonOwner   = "owner"   // a person; the source is their ID
+	ReasonList    = "list"    // a list; the source is its ID (keep_lists)
+	ReasonLeft    = "left"    // a list that wants it no more, and keeps what is held of it
+	ReasonRequest = "request" // somebody asked and it was approved; the source is who asked
+)
 
 // Reason is why a title is kept.
 type Reason struct {
@@ -91,9 +114,11 @@ const (
 	BoundByDelivery BoundBy = "delivery" // it played
 )
 
-// Binding is a keep's current hold for one title: the kept title, or an
-// episode of a kept show.
+// Binding is a keep's current hold for its title. A show has none.
 type Binding struct {
+	ReleaseID       string      // the chosen release of this file, even when the content is shared
+	proof           *frameProof // only supplied by a fresh file check
+	Unproven        bool        // told once, not stored: articles are denied that may be there
 	KeepID          int64
 	TitleKey        core.RatingKey
 	HoldID          int64 // zero while unbound
@@ -106,6 +131,14 @@ type Binding struct {
 	FileSize        int64
 	BoundBy         BoundBy
 	BoundAt         time.Time
+	// Better comes with the choice of an upgrade: why the copy is better than the one
+	// it replaces. Without it the two were not compared, and the title is only bound
+	// if it has lost its own meanwhile.
+	Better   core.KeepWhy
+	upgrades bool // set by the store from the job
+	// Story comes with a choice: what its file was chosen for. It has to be
+	// what the title is kept for. Reads leave it out (TitleRow.Story).
+	Story Story
 }
 
 // Origin is how a route came to hold a release.
@@ -131,6 +164,9 @@ type Route struct {
 	SeenGeneration int64
 	SeenAt         time.Time
 	UpdatedAt      time.Time
+	// Of a file of an NZB that is being bound (PutRoute, Publish): when it was
+	// checked, and when it is to be again (NextNZBLook).
+	CheckedAt, CheckAgain time.Time
 }
 
 // AccountRead is the last complete reads of one account's list.
@@ -151,7 +187,9 @@ type JobKind string
 const (
 	JobAdd     JobKind = "add"
 	JobRetry   JobKind = "retry"
-	JobPutBack JobKind = "put-back"
+	JobPutBack JobKind = "put-back" // for a lost copy: its torrent (Job.Repairs), or else another release
+	JobSeason  JobKind = "season"   // one release for a season of a kept show (seasonjob.go)
+	JobUpgrade JobKind = "upgrade"  // a better copy in place of the title's own (upgrade.go)
 )
 
 // JobStatus is where a job is in its run.
@@ -178,8 +216,9 @@ type Job struct {
 	Status          JobStatus
 	Outcome         JobOutcome
 	Reason          string
-	Adds            int // adds sent, against the per-job cap
-	Tried           int // releases tried
+	Adds            int  // adds sent, against the per-job cap
+	anew            bool // CountAnew
+	Tried           int  // releases tried
 	Attempts        []Attempt
 	RetryAt         time.Time
 	OwnerNode       string
@@ -187,6 +226,11 @@ type Job struct {
 	ResumeRelease   string
 	WaitUntil       time.Time
 	WaitingSince    time.Time
+	WaitProviderID  string
+	WaitAccountFP   string    // the account blocking this add, independent of the pick
+	Found           bool      // settlement recorded an eligible release its add did not put on an account
+	FlagAt          time.Time // deadline for showing the wait, never a dispatch time
+	SelectionStop   string    // safe reason why the provider needs a file selection
 	// Park says why a passive wait (WaitUntil == Passive) waits: ParkEvidence
 	// or ParkPermanent. It is empty for every other job.
 	Park string
@@ -223,13 +267,59 @@ type Store struct {
 	// gates (AsLeader).
 	leader string
 	epoch  int64
+	// reviews joins concurrent candidate reviews of a title.
+	reviews *reviews
+	// caller holds the evidence keys written in a caller's transaction
+	// (WithTx) until the caller reports Changed after its commit. It lives
+	// and dies with the transaction's views: a rollback leaves nothing.
+	caller *txEvidence
+	// commit, when set by a test, replaces tx.Commit in Store.tx.
+	commit func(*sql.Tx) error
+	// adds holds the add measures, shared by every view (addstats.go).
+	adds *addStats
+	// by is the person who ends what is not only theirs (Service.Stop).
+	by int64
+	// approves is who said yes to the requests that titles are kept for
+	// (Service.AnswerRequest).
+	approves int64
 }
 
 // changeHook is shared by a store and its transaction views.
 type changeHook struct {
-	mu    sync.Mutex
-	local []*func(context.Context)
-	inTx  []*func(context.Context, *sql.Tx) error
+	repairs RepairEnv                      // SetRepairs
+	profile func(string) bool              // SetProfiles
+	sources func(string) (has, known bool) // SetSeasonSources
+	usenet  func(string) bool              // SetUsenetSources
+	mu      sync.Mutex
+	local   []*func(context.Context)
+	inTx    []*func(context.Context, *sql.Tx) error
+	// The evidence hooks hear of committed changes to what the Kept page
+	// reads for Ready, with the keys they touch (EvidenceKeep and its
+	// kin; empty is everything). They are not gated by quiet.
+	evLocal []*func(context.Context, []string)
+	evTx    []*func(context.Context, *sql.Tx, []string) error
+	// owned holds the evidence keys of each transaction Store.tx began,
+	// published once before its commit and applied after it. Every such
+	// transaction is registered, listeners or not, so one begun before a
+	// listener was added is never taken for a caller's. Store.tx removes
+	// it on every path.
+	owned map[*sql.Tx]*txEvidence
+	// accounts reads the configuration for keep_list (IndexList).
+	accounts func() ListAccounts
+	// The list hooks hear of commits that touched kept titles, and of those
+	// that left their rows of keep_list to a full read.
+	listLocal []*func()
+	listLeft  []*func()
+	listShows []*func([]int64)
+	told      atomic.Uint64 // Store.Told
+}
+
+type txEvidence struct {
+	keys []string
+	list listMarks
+	// measures are the add measures the transaction made (addStats),
+	// counted once it commits.
+	measures measures
 }
 
 // NewStore is a Store on db. now may be nil (time.Now).
@@ -237,7 +327,7 @@ func NewStore(db *sql.DB, now func() time.Time) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{pool: db, db: db, now: now, changes: &changeHook{}}
+	return &Store{pool: db, db: db, now: now, changes: &changeHook{}, reviews: &reviews{}, adds: &addStats{}}
 }
 
 // A change is a committed write that creates, replaces, invalidates or
@@ -278,12 +368,141 @@ func (h *changeHook) snapshot() ([]*func(context.Context), []*func(context.Conte
 }
 
 // Changed reports a committed change to the OnChange functions. Callers
-// that wrote through WithTx call it after their own commit; the store's
-// methods call it themselves.
+// that wrote through WithTx call it after their own commit, on the store
+// WithTx returned, which also applies that transaction's evidence; the
+// store's methods call it themselves.
 func (s *Store) Changed(ctx context.Context) {
+	if s.caller != nil && len(s.caller.keys) > 0 {
+		keys := s.caller.keys
+		s.caller.keys = nil
+		s.changes.applyEvidence(ctx, keys)
+	}
+	if s.caller != nil {
+		s.adds.apply(s.caller.measures)
+		s.caller.measures = measures{}
+	}
 	local, _ := s.changes.snapshot()
 	for _, fn := range local {
 		(*fn)(ctx)
+	}
+}
+
+// Evidence keys name what a change touched, for OnEvidence: a keep, a
+// hold, a title (pins), a vault record, or a show for all the episodes it
+// keeps or kept. Empty means everything; so does a show to a server that does
+// not know the key.
+func EvidenceKeep(id int64) string            { return "k:" + strconv.FormatInt(id, 10) }
+func EvidenceHold(id int64) string            { return "h:" + strconv.FormatInt(id, 10) }
+func EvidenceTitle(key core.RatingKey) string { return "t:" + strconv.FormatInt(int64(key), 10) }
+func EvidenceVault(key string) string         { return "v:" + key }
+func EvidenceShow(id int64) string            { return "s:" + strconv.FormatInt(id, 10) }
+
+// OnEvidence adds fn to the functions called, on the writer's goroutine
+// after the commit, with the keys of every committed change to what the
+// Kept page reads for Ready: keeps, bindings, routes, account identity.
+// The runner's own quiet writes are included. fn must not block.
+func (s *Store) OnEvidence(fn func(ctx context.Context, keys []string)) (remove func()) {
+	return subscribe(&s.changes.mu, &s.changes.evLocal, fn)
+}
+
+// OnEvidenceTx adds fn to the functions called inside the writing
+// transaction with the same keys, once per transaction before its commit.
+// An error from fn fails the write.
+func (s *Store) OnEvidenceTx(fn func(ctx context.Context, tx *sql.Tx, keys []string) error) (remove func()) {
+	return subscribe(&s.changes.mu, &s.changes.evTx, fn)
+}
+
+// evidence records that a write on q changed keys. In a transaction
+// Store.tx began, the keys wait for its commit. In a caller's transaction
+// (a WithTx view) they are published at once and applied when the caller
+// reports Changed on that view after its commit. Outside a transaction
+// the write has committed: they are applied now.
+func (s *Store) evidence(ctx context.Context, q querier, keys ...string) error {
+	h := s.changes
+	tx, inTx := q.(*sql.Tx)
+	h.mu.Lock()
+	if p := h.owned[tx]; inTx && p != nil {
+		p.keys = append(p.keys, keys...)
+		h.mu.Unlock()
+		return nil
+	}
+	listened := len(h.evLocal) > 0 || len(h.evTx) > 0
+	h.mu.Unlock()
+	if !listened {
+		return nil
+	}
+	if !inTx {
+		h.applyEvidence(ctx, keys)
+		return nil
+	}
+	if err := h.publishEvidence(ctx, tx, keys); err != nil {
+		return err
+	}
+	if s.caller != nil {
+		s.caller.keys = append(s.caller.keys, keys...)
+	} else {
+		// Not reachable: every transaction is Store.tx's or a view's.
+		h.applyEvidence(ctx, keys)
+	}
+	return nil
+}
+
+// begin starts collecting the evidence of a transaction Store.tx owns.
+func (h *changeHook) begin(tx *sql.Tx, list listMarks) *txEvidence {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.owned == nil {
+		h.owned = map[*sql.Tx]*txEvidence{}
+	}
+	p := &txEvidence{list: list}
+	h.owned[tx] = p
+	return p
+}
+
+// end stops collecting the transaction's evidence.
+func (h *changeHook) end(tx *sql.Tx) {
+	h.mu.Lock()
+	delete(h.owned, tx)
+	h.mu.Unlock()
+}
+
+// peek returns the transaction's keys so far, sorted and without repeats.
+func (h *changeHook) peek(tx *sql.Tx) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p := h.owned[tx]
+	if p == nil || len(p.keys) == 0 {
+		return nil
+	}
+	slices.Sort(p.keys)
+	p.keys = slices.Compact(p.keys)
+	return slices.Clone(p.keys)
+}
+
+func (h *changeHook) snapshotEvidence() ([]*func(context.Context, []string), []*func(context.Context, *sql.Tx, []string) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.evLocal, h.evTx
+}
+
+func (h *changeHook) publishEvidence(ctx context.Context, tx *sql.Tx, keys []string) error {
+	h.mu.Lock()
+	fns := h.evTx
+	h.mu.Unlock()
+	for _, fn := range fns {
+		if err := (*fn)(ctx, tx, keys); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (h *changeHook) applyEvidence(ctx context.Context, keys []string) {
+	h.mu.Lock()
+	fns := h.evLocal
+	h.mu.Unlock()
+	for _, fn := range fns {
+		(*fn)(ctx, keys)
 	}
 }
 
@@ -406,8 +625,12 @@ func nonNil(s []string) []string {
 
 // Add takes the parent lock even on conflict. A concurrent last removal
 // either waits or finishes first, in which case this inserts a new keep.
-// ErrAlreadyKept is returned before adding a reason if the settings differ.
+// ErrAlreadyKept is returned before adding a reason if the settings differ. That
+// of a list is written with what the list says of the title, by the leader (Lists).
 func (s *Store) Add(ctx context.Context, k Keep, r Reason) (Keep, error) {
+	if r.ofList() {
+		return Keep{}, errListsOwn
+	}
 	return s.add(ctx, k, r, "")
 }
 
@@ -429,6 +652,13 @@ func (s *Store) add(ctx context.Context, k Keep, r Reason, batch string) (Keep, 
 		if kind != core.KindShow {
 			return Keep{}, fmt.Errorf("keep: expected a show")
 		}
+		want := ShowPolicy{Policy: Policy{All: true, Future: true}, Feeds: true, Auto: true}
+		if len(k.Monitor) > 0 {
+			if err := json.Unmarshal(k.Monitor, &want); err != nil {
+				return Keep{}, err
+			}
+		}
+		return s.keepShow(ctx, k, want, r, nil)
 	default:
 		return Keep{}, fmt.Errorf("keep: invalid scope")
 	}
@@ -441,7 +671,7 @@ func (s *Store) add(ctx context.Context, k Keep, r Reason, batch string) (Keep, 
 	}
 	now := ms(s.now())
 	var out Keep
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
 		got, err := scanKeep(tx.QueryRowContext(ctx, `INSERT INTO keep_titles(title_key,scope,slot,profile,monitor,target_providers,revision,created_at,updated_at)
 VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=excluded.slot RETURNING `+keepColumns,
 			int64(k.TitleKey), k.Scope, k.Slot, k.Profile, monitor, targets, now, now))
@@ -450,6 +680,13 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 		}
 		if batch == "" && (got.Profile != k.Profile || !sameMonitor(got.Monitor, monitor) || !slices.Equal(got.TargetProviders, k.TargetProviders)) {
 			return ErrAlreadyKept
+		}
+		if k.Slot != AutoSlot { // the reasons are at the first row alone
+			if first, err := s.WithTx(tx).firstRows(ctx, []int64{got.ID}); err != nil {
+				return err
+			} else if first[0] != got.ID {
+				return ErrAlreadyKept
+			}
 		}
 		if got.Scope == ScopeTitle {
 			res, err := tx.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?) ON CONFLICT DO NOTHING`, got.ID, got.TitleKey)
@@ -460,17 +697,34 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 			if err != nil {
 				return err
 			}
-			if n > 0 && batch != "" {
-				// The press is one change: its notification is sent once, below.
-				in := s.WithTx(tx)
-				in.quiet = true
-				if _, err := in.AddJob(ctx, Job{KeepID: got.ID, Kind: JobAdd, Batch: batch}); err != nil {
+			if n == 0 {
+				if err := s.WithTx(tx).keptAs(ctx, got, k.story); err != nil {
+					return err
+				}
+			} else if k.story.Known() {
+				ok, err := s.WithTx(tx).applied(ctx, "keep", renumberStep)
+				if err == nil && ok {
+					_, err = tx.ExecContext(ctx, `UPDATE keep_bindings SET story=? WHERE keep_id=? AND title_key=?`, k.story.id(), got.ID, got.TitleKey)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if n > 0 && len(k.Versions) > 0 {
+				st := s.WithTx(tx)
+				if _, err := st.setVersions(ctx, []int64{got.ID}, k.Versions); err != nil {
+					return err
+				}
+				if got, err = st.Get(ctx, got.ID); err != nil {
 					return err
 				}
 			}
 		}
 		out = got
-		if err := insertReason(ctx, tx, got.ID, r, now); err != nil {
+		if _, err := s.insertReason(ctx, tx, got, r, now, batch); err != nil {
+			return err
+		}
+		if err := s.evidence(ctx, tx, EvidenceKeep(got.ID)); err != nil {
 			return err
 		}
 		return s.notify(ctx, tx)
@@ -493,47 +747,162 @@ func sameMonitor(saved json.RawMessage, requested string) bool {
 // RemoveReason, so a concurrent last removal cannot strand this reason.
 func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error) {
 	var existing Keep
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	taken := false
+	err := s.personTx(ctx, func(tx *sql.Tx) error {
+		taken = false
 		var err error
 		existing, err = scanKeep(tx.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision
  WHERE title_key=? AND scope=? AND slot=? RETURNING `+keepColumns, k.TitleKey, k.Scope, k.Slot))
 		if err != nil {
 			return err
 		}
-		return insertReason(ctx, tx, existing.ID, r, ms(s.now()))
+		if err := s.WithTx(tx).keptAs(ctx, existing, k.story); err != nil {
+			return err
+		}
+		if taken, err = s.insertReason(ctx, tx, existing, r, ms(s.now()), rand.Text()); err != nil || !taken {
+			return err
+		}
+		return s.notify(ctx, tx)
 	})
+	if taken && err == nil {
+		s.wake(ctx)
+	}
 	return existing, err
 }
 
-func insertReason(ctx context.Context, tx *sql.Tx, id int64, r Reason, now int64) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, id, r.Reason, r.Source, now)
+// keptAs refuses a Keep press for the episode now on a title that is kept for
+// another one.
+func (s *Store) keptAs(ctx context.Context, k Keep, now Story) error {
+	was, _, err := s.about(ctx, k.ID, k.TitleKey)
+	if err == nil && was.Other(now) {
+		err = ErrRenumbered
+	}
 	return err
 }
 
-func (k Keep) covers(title core.RatingKey) bool {
-	if k.Scope == ScopeShow {
-		// Allocated keys do not encode ancestry. The caller must verify
-		// those relationships against the catalogue.
-		return k.TitleKey.Kind() == core.KindShow && title.Kind() == core.KindEpisode &&
-			(title.Allocated() || k.TitleKey.Allocated() || title.TMDB() == k.TitleKey.TMDB())
+// insertReason adds r, and has the work begin if nobody wished for the title
+// itself before (takeUp, with batch); a show's begins with its pass. A list that
+// left it has its reason back. taken: work began, or the title has a job that is a
+// person's now, a change to notify of. The keep is locked.
+func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64, batch string) (taken bool, err error) {
+	st := s.WithTx(tx)
+	was, err := st.standing(ctx, k.ID)
+	if err != nil {
+		return false, err
 	}
-	return title != 0 && title == k.TitleKey
+	var back int64
+	if r.Reason == ReasonList {
+		if back, err = changedRows(tx.ExecContext(ctx, `UPDATE keep_reasons SET reason=? WHERE keep_id=? AND reason=? AND source=?`, ReasonList, k.ID, ReasonLeft, r.Source)); err != nil {
+			return false, err
+		}
+	}
+	if back == 0 {
+		n, err := changedRows(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, k.ID, r.Reason, r.Source, now))
+		if err != nil || n == 0 {
+			return false, err
+		}
+	}
+	st.tellList()
+	up, err := st.rerankKeep(ctx, k.ID, k.Scope)
+	if err != nil {
+		return false, err
+	}
+	var all []int64
+	if r.Reason != ReasonMonitor {
+		// Of what its show does not repair by itself a person has it repaired, and
+		// so is a title that a list has again. A show's episodes: changeShow.
+		if all, err = st.allRows(ctx, []int64{k.ID}); err != nil {
+			return false, err
+		}
+		if err := st.lookAgain(ctx, all...); err != nil {
+			return false, err
+		}
+	}
+	if back > 0 {
+		err = st.tellListed(ctx, r, EventListBack, k.TitleKey)
+	} else {
+		err = st.recordKept(ctx, k, r)
+	}
+	switch {
+	case err != nil || r.Reason == ReasonMonitor:
+		return false, err
+	case k.Scope == ScopeShow:
+		return up, nil
+	case !was.own:
+		return true, s.takeUp(ctx, tx, k, batch, was)
+	case batch == "":
+		return up, nil
+	}
+	// Somebody else keeps it already, so nothing more is started for this
+	// person, but what the season does for it, for whichever version, is not the
+	// season's any more.
+	for _, id := range all {
+		j, err := activeJob(ctx, tx, id, k.TitleKey)
+		if err == nil && j.Kind == JobSeason {
+			return true, s.takeUp(ctx, tx, k, batch, was)
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return false, err
+		}
+	}
+	return up, nil
+}
+
+// covers reports whether the keep can have a copy of title and a job for it.
+// A show has neither: each of its episodes is kept by itself (locks.go).
+func (k Keep) covers(title core.RatingKey) bool {
+	return k.Scope == ScopeTitle && title != 0 && title == k.TitleKey
 }
 
 func validReason(reason string) bool {
-	return reason == "owner" || reason == "list" || reason == "monitor" || reason == "request"
+	return reason == ReasonOwner || reason == ReasonList || reason == ReasonLeft || reason == ReasonMonitor || reason == ReasonRequest
 }
 
+// ofList reports whether r is the reason of a list, in either form.
+func (r Reason) ofList() bool { return r.Reason == ReasonList || r.Reason == ReasonLeft }
+
+var errListsOwn = errors.New("keep: the reason of a list changes with the list alone")
+
 // RemoveReason drops the keep with its last reason. Only its former
-// holds are candidates for cleanup. Provider items are never touched.
+// holds are candidates for cleanup. Provider items are never touched. A show
+// without a reason is not kept any more; it goes when a pass has let go of its
+// episodes. A list's reason goes with what the list says of the title.
 func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, error) {
-	if !validReason(r.Reason) {
-		return false, fmt.Errorf("keep: unknown reason")
+	if r.ofList() {
+		return false, errListsOwn
 	}
-	removed := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_titles SET revision=revision WHERE id=?`, id); err != nil {
+	removed, _, err := s.removeReason(ctx, id, r)
+	return removed, err
+}
+
+// removeReason also reports whether r was one of the keep's reasons.
+func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, deleted bool, err error) {
+	left := false // nothing wants it for itself any more, or a show is wanted as others want it
+	if !validReason(r.Reason) {
+		return false, false, fmt.Errorf("keep: unknown reason")
+	}
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
+		removed, deleted, left = false, false, false
+		k, err := lockKeep(ctx, tx, id)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		} else if err != nil {
 			return err
+		}
+		was, err := s.WithTx(tx).standing(ctx, id)
+		if err != nil {
+			return err
+		}
+		var sh showRow // as it was
+		if k.Scope == ScopeShow {
+			st := s.WithTx(tx)
+			err := st.showReady(ctx)
+			if err == nil {
+				sh, err = st.readShow(ctx, id)
+			}
+			if err != nil {
+				return err
+			}
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id=? AND reason=? AND source=?`, id, r.Reason, r.Source)
 		if err != nil {
@@ -542,72 +911,201 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
-		var left int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_reasons WHERE keep_id=?`, id).Scan(&left); err != nil {
+		deleted = true
+		var reasons int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_reasons WHERE keep_id=?`, id).Scan(&reasons); err != nil {
 			return err
 		}
-		if left > 0 {
-			return nil
-		}
-		// Lock the rows the cascade will visit before locking any hold.
-		if store.DialectOf(s.pool) == store.Postgres {
-			if _, err := s.WithTx(tx).lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id=?`, id); err != nil {
+		if reasons > 0 {
+			st := s.WithTx(tx)
+			st.tellList()
+			if _, err := st.rerankKeep(ctx, id, k.Scope); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `SELECT title_key FROM keep_bindings WHERE keep_id=? ORDER BY title_key FOR UPDATE`, id); err != nil {
+			if err := st.recordStopped(ctx, []int64{id}, r, false); err != nil || r.Reason == ReasonMonitor {
 				return err
 			}
+			is, err := st.standing(ctx, id)
+			if err == nil && k.Scope == ScopeShow && is.own {
+				left, err = st.wishesChanged(ctx, sh, r)
+				return err
+			}
+			if err == nil && is.show && was.listed && !is.listed { // it goes by the show's versions from now on
+				err = st.versionsSet(ctx, id, false)
+			}
+			if left = err == nil && was.own && !is.own; !left {
+				return err
+			}
+			if is.show {
+				var all []int64
+				if err = s.leaveToShow(ctx, tx, id); err == nil && is.rests {
+					if all, err = st.allRows(ctx, []int64{id}); err == nil {
+						err = st.lookAgain(ctx, all...)
+					}
+				}
+			} else {
+				err = st.rest(ctx, k)
+			}
+			if err != nil {
+				return err
+			}
+			return s.notify(ctx, tx)
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id=? AND hold_id IS NOT NULL ORDER BY hold_id`, id)
-		if err != nil {
+		if k.Scope == ScopeShow {
+			st := s.WithTx(tx)
+			removed = true
+			st.touchKeep(id) // its row goes at once
+			if err := st.recordStopped(ctx, []int64{id}, r, true); err != nil {
+				return err
+			}
+			return st.showChanged(ctx, id)
+		}
+		if err := s.WithTx(tx).endKeeps(ctx, []int64{id}, r); err != nil {
 			return err
-		}
-		defer rows.Close()
-		var ids []int64
-		for rows.Next() {
-			var h int64
-			if err := rows.Scan(&h); err != nil {
-				return err
-			}
-			ids = append(ids, h)
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		for _, h := range ids {
-			if _, err := tx.ExecContext(ctx, `UPDATE keep_holds SET name=name WHERE id=?`, h); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM keep_titles WHERE id=?`, id); err != nil {
-			return err
-		}
-		for _, h := range ids {
-			if err := removeUnused(ctx, tx, h); err != nil {
-				return err
-			}
 		}
 		removed = true
+		if err := s.evidence(ctx, tx, EvidenceKeep(id)); err != nil {
+			return err
+		}
 		return s.notify(ctx, tx)
 	})
-	if removed && err == nil {
+	if (removed || left) && err == nil {
 		s.wake(ctx)
 	}
-	return removed && err == nil, err
+	return removed && err == nil, deleted && err == nil, err
+}
+
+// endKeeps ends titles whose last reason, r, has gone, in all their versions, with
+// their bindings and jobs, in the caller's transaction, which has locked their first
+// rows in ID order and publishes the change. All of them at once: ended one after the
+// other, the second's jobs would be locked after the first's holds (lockAllOf).
+func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
+	all, err := s.lockAllOf(ctx, ids)
+	if err != nil {
+		return err
+	}
+	if err := s.recordStopped(ctx, ids, r, true); err != nil {
+		return err
+	}
+	return s.endRows(ctx, all)
+}
+
+// endRows deletes rows of titles with all there is of them, which is locked. Their
+// copies stay on the accounts.
+func (s *Store) endRows(ctx context.Context, ids []int64) error {
+	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
+	holds, err := s.readIDs(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id`+in+` AND hold_id IS NOT NULL ORDER BY hold_id`, args...)
+	if err != nil {
+		return err
+	}
+	if err := s.endLosses(ctx, ids); err != nil {
+		return err
+	}
+	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil {
+		return err
+	} else if ok {
+		if err := s.lockSeasonEpisodes(ctx, `keep_id`+in, args...); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_titles WHERE id`+in, args...); err != nil {
+		return err
+	}
+	for _, h := range holds {
+		if err := s.removeUnused(ctx, h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lockAllOf locks what there is of titles whose first rows are locked in ID order: their
+// further rows, and of all of these the jobs, bindings, holds, routes and open losses,
+// each table for all of them before the next (locks.go). It returns the rows. Whoever
+// changes several keeps in turn and may end one of them calls it before the first.
+func (s *Store) lockAllOf(ctx context.Context, titles []int64) (all []int64, err error) {
+	if len(titles) == 0 {
+		return nil, nil
+	}
+	if all, err = s.allRows(ctx, titles); err != nil {
+		return nil, err
+	}
+	if len(all) > len(titles) {
+		if err := s.lockKeeps(ctx, all[len(titles):]); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.lockWork(ctx, all); err != nil {
+		return nil, err
+	}
+	return all, s.lockCopies(ctx, all)
+}
+
+// lockWork locks the jobs and bindings of rows, which are locked.
+func (s *Store) lockWork(ctx context.Context, ids []int64) error {
+	if store.DialectOf(s.pool) != store.Postgres {
+		return nil
+	}
+	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
+	if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, args...); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `SELECT title_key FROM keep_bindings WHERE keep_id`+in+` ORDER BY keep_id,title_key FOR UPDATE`, args...)
+	return err
+}
+
+// lockCopies locks the holds of rows whose bindings are locked, and more, with their
+// routes, and the open losses of the rows.
+func (s *Store) lockCopies(ctx context.Context, ids []int64, more ...int64) error {
+	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
+	holds, err := s.readIDs(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id`+in+` AND hold_id IS NOT NULL`, args...)
+	if err != nil {
+		return err
+	}
+	holds = slices.Compact(slices.Sorted(slices.Values(append(holds, more...))))
+	if err := s.lockHolds(ctx, holds...); err != nil {
+		return err
+	}
+	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
+		return err
+	}
+	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
+		return err
+	}
+	_, err = s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id`+in, args...)
+	return err
 }
 
 // Get returns keep id.
 func (s *Store) Get(ctx context.Context, id int64) (Keep, error) {
-	return scanKeep(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id=?`, id))
+	return scanSeveral(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+severalSQL+` FROM keep_titles WHERE id=?`, id))
 }
+
+const severalSQL = `,EXISTS(SELECT 1 FROM keep_titles vu WHERE vu.title_key=keep_titles.title_key AND vu.scope=keep_titles.scope AND vu.id<>keep_titles.id)`
+
+// scanSeveral scans a keep with severalSQL.
+func scanSeveral(row interface{ Scan(...any) error }) (Keep, error) {
+	several := false
+	k, err := scanKeep(andScan{row, []any{&several}})
+	k.Several = several
+	return k, err
+}
+
+// andScan is a row with more columns than those that its reader asks for.
+type andScan struct {
+	row  interface{ Scan(...any) error }
+	more []any
+}
+
+func (r andScan) Scan(to ...any) error { return r.row.Scan(append(to, r.more...)...) }
 
 // Find returns the keep for a title, scope and slot.
 func (s *Store) Find(ctx context.Context, title core.RatingKey, scope Scope, slot string) (Keep, error) {
-	return scanKeep(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE title_key=? AND scope=? AND slot=?`,
+	return scanSeveral(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+severalSQL+` FROM keep_titles WHERE title_key=? AND scope=? AND slot=?`,
 		int64(title), string(scope), slot))
 }
 
-// List returns every keep, oldest first.
+// List returns every keep, those of further versions too, oldest first.
 func (s *Store) List(ctx context.Context) ([]Keep, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+keepColumns+` FROM keep_titles ORDER BY id`)
 	if err != nil {
@@ -625,9 +1123,9 @@ func (s *Store) List(ctx context.Context) ([]Keep, error) {
 	return out, rows.Err()
 }
 
-// Reasons returns why keep id is kept.
+// Reasons returns why the title of keep id is kept, whichever of its rows that is.
 func (s *Store) Reasons(ctx context.Context, id int64) ([]Reason, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT reason,source FROM keep_reasons WHERE keep_id=? ORDER BY reason,source`, id)
+	rows, err := s.db.QueryContext(ctx, `SELECT reason,source FROM keep_reasons WHERE keep_id=`+titleSQL(`?`)+` ORDER BY reason,source`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -643,12 +1141,13 @@ func (s *Store) Reasons(ctx context.Context, id int64) ([]Reason, error) {
 	return out, rows.Err()
 }
 
-// Update writes k's settings if k.Revision is
+// Update writes the settings of a film or episode if k.Revision is
 // still current, and returns k with its new revision. A writer holding an
-// older revision gets ErrStale.
+// older revision gets ErrStale, and so does one with another slot: a row keeps its own.
+// A show is changed by changeShow alone, and which versions there are by setVersions.
 func (s *Store) Update(ctx context.Context, k Keep) (Keep, error) {
-	if k.Slot == "" {
-		return Keep{}, fmt.Errorf("keep: empty slot")
+	if k.Slot == "" || k.Scope == ScopeShow {
+		return Keep{}, fmt.Errorf("keep: empty slot, or a show")
 	}
 	monitor, targets, err := encodeKeep(k)
 	if err != nil {
@@ -657,16 +1156,9 @@ func (s *Store) Update(ctx context.Context, k Keep) (Keep, error) {
 	now := s.now()
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
-		res, err := tx.ExecContext(ctx, `UPDATE keep_titles SET slot=?,profile=?,monitor=?,target_providers=?,revision=revision+1,updated_at=?
-WHERE id=? AND revision=?`, k.Slot, k.Profile, monitor, targets, ms(now), k.ID, k.Revision)
+		res, err := tx.ExecContext(ctx, `UPDATE keep_titles SET profile=?,monitor=?,target_providers=?,revision=revision+1,updated_at=?
+WHERE id=? AND slot=? AND revision=?`, k.Profile, monitor, targets, ms(now), k.ID, k.Slot, k.Revision)
 		if err != nil {
-			var pgErr *pgconn.PgError
-			var sqliteErr *sqlite.Error
-			// Slot is the only part of a unique key this statement can change.
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "keep_titles_title_key_scope_slot_key" ||
-				errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
-				return ErrSlotConflict
-			}
 			return err
 		}
 		if err := st.revisionCheck(ctx, res, `SELECT 1 FROM keep_titles WHERE id=?`, k.ID); err != nil {
@@ -678,6 +1170,13 @@ WHERE id=? AND revision=?`, k.Slot, k.Profile, monitor, targets, ms(now), k.ID, 
 			return err
 		}
 		if _, err := st.byIDs(ctx, releaseSQL, ids); err != nil {
+			return err
+		}
+		// What its lost copy had nothing for may do now.
+		if err := st.lookAgain(ctx, k.ID); err != nil {
+			return err
+		}
+		if err := s.evidence(ctx, tx, EvidenceKeep(k.ID)); err != nil {
 			return err
 		}
 		return s.notify(ctx, tx)
@@ -723,6 +1222,85 @@ func (s *Store) Routes(ctx context.Context, holdID int64, accounts map[string]st
 	return current, nil
 }
 
+// HeldTorrents returns the names and vault keys, and nothing else, of the
+// torrents that any of titles is bound to and that a present account item
+// holds, by ID. One somebody picked by hand for a
+// title counts only if it is another one's ordinary choice too.
+func (s *Store) HeldTorrents(ctx context.Context, titles []core.RatingKey) ([]Hold, error) {
+	if len(titles) == 0 {
+		return nil, nil
+	}
+	keys, arg := store.IntegerKeyRows(store.DialectOf(s.pool), titles)
+	var out []Hold
+	err := s.each(ctx, `SELECT name,vault_key FROM keep_holds WHERE id IN (SELECT hold_id FROM keep_bindings WHERE title_key IN (`+keys+`) AND bound_by<>'`+string(BoundByPick)+`')
+ AND protocol='torrent' AND vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=keep_holds.id AND status='present') ORDER BY id`, func(rows *sql.Rows) error {
+		var h Hold
+		err := rows.Scan(&h.Name, &h.VaultKey)
+		out = append(out, h)
+		return err
+	}, arg)
+	return out, err
+}
+
+// TorrentHold is the hold of the torrent content that a title is bound to,
+// ErrNotFound without one. picked: only by a pick, which counts for its title
+// alone (HeldTorrents).
+func (s *Store) TorrentHold(ctx context.Context, content string) (h Hold, picked bool, err error) {
+	if h, err = scanHold(s.db.QueryRowContext(ctx, `SELECT `+holdColumns+` FROM keep_holds WHERE protocol=? AND content_key=? AND EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=keep_holds.id)`, core.ProtocolTorrent, content)); err != nil {
+		return Hold{}, false, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=? AND bound_by<>?)`, h.ID, BoundByPick).Scan(&picked)
+	return h, picked, err
+}
+
+// HasNoCopy reports whether the keep has the title and no copy for it, or has lost
+// that.
+func (s *Store) HasNoCopy(ctx context.Context, keepID int64, title core.RatingKey) (bool, error) {
+	lost, err := s.lossesKnown(ctx)
+	if err != nil {
+		return false, err
+	}
+	q := `SELECT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=? AND b.title_key=? AND (b.hold_id IS NULL`
+	if lost {
+		q += ` OR EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.why<>'back')`
+	}
+	var yes bool
+	err = s.db.QueryRowContext(ctx, q+`))`, keepID, title).Scan(&yes)
+	return yes, err
+}
+
+// HeldItems adds to each account's fingerprint the items Keep has bound there
+// for the given torrents, by their hash, whatever the account's list shows now.
+func (s *Store) HeldItems(ctx context.Context, hashes []string) (map[string]map[string][]string, error) {
+	out := map[string]map[string][]string{}
+	for part := range slices.Chunk(hashes, 500) {
+		args := []any{core.ProtocolTorrent, RouteGone}
+		for _, h := range part {
+			args = append(args, h)
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT r.account_fp,h.content_key,r.item_id FROM keep_holds h JOIN keep_routes r ON r.hold_id=h.id
+ WHERE h.protocol=? AND r.item_id<>'' AND r.status<>? AND h.content_key IN (`+marks(len(part))+`) ORDER BY r.item_id`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var fp, hash, id string
+			if err := rows.Scan(&fp, &hash, &id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if out[fp] == nil {
+				out[fp] = map[string][]string{}
+			}
+			out[fp][hash] = append(out[fp][hash], id)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // AllRoutes includes former accounts for inventory and backup.
 func (s *Store) AllRoutes(ctx context.Context, holdID int64) ([]Route, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT hold_id,provider_id,account_fp,selection,item_id,origin,status,misses,seen_generation,seen_at,updated_at FROM keep_routes WHERE hold_id=? ORDER BY provider_id,account_fp,item_id`, holdID)
@@ -766,27 +1344,109 @@ func (s *Store) AccountRead(ctx context.Context, provider, fp string) (AccountRe
 	return a, err
 }
 
+// tx runs fn in a transaction, or in the caller's. A transaction it begins
+// is the one flush point for evidence: the keys its writes touched are
+// published once inside it, before the commit, and applied on this node
+// after the commit.
 func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if tx, ok := s.db.(*sql.Tx); ok {
 		return fn(tx)
 	}
+	// Read before the transaction holds a lock of the database.
+	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}, shows: map[int64]bool{}, seasons: map[core.RatingKey]bool{}, tied: map[int64]bool{}}
+	list.accounts, list.on = s.listAccounts()
 	tx, err := s.pool.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	owned := s.changes.begin(tx, list)
+	defer s.changes.end(tx)
 	if err := fn(tx); err != nil {
 		return err
 	}
-	return tx.Commit()
+	keys := s.changes.peek(tx)
+	if err := s.WithTx(tx).listFlush(ctx, &owned.list, keys); err != nil {
+		return err
+	}
+	if err := s.WithTx(tx).tellCopies(ctx, &owned.list); err != nil {
+		return err
+	}
+	if len(keys) > 0 {
+		if err := s.changes.publishEvidence(ctx, tx, keys); err != nil {
+			return err
+		}
+	}
+	commit := tx.Commit
+	if s.commit != nil {
+		commit = func() error { return s.commit(tx) }
+	}
+	measured := s.changes.committedMeasures(tx)
+	err = commit()
+	// A failed commit may still have committed (the reply was lost): the
+	// keys mark this node as if it had. A mark only makes titles miss.
+	if len(keys) > 0 {
+		s.changes.applyEvidence(ctx, keys)
+	}
+	s.changes.applyList(&owned.list)
+	if err == nil {
+		s.adds.apply(measured)
+	}
+	return err
+}
+
+// personTx is tx for what a person starts. Where PostgreSQL ends it because it and another
+// one wait for each other, it runs once more: the order of the locks (locks.go) avoids
+// nearly all of that, and this is for the rest. A turn of the leader needs none, for it comes
+// again. So fn begins anew each time, and clears what it collects outside of itself.
+func (s *Store) personTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.twice(ctx, s.tx, fn)
+}
+
+// twice is personTx with another way to begin.
+func (s *Store) twice(ctx context.Context, begin func(context.Context, func(*sql.Tx) error) error, fn func(*sql.Tx) error) error {
+	if _, ok := s.db.(*sql.Tx); ok {
+		return begin(ctx, fn) // it is the caller's to run again
+	}
+	return store.RetryPostgresDeadlock(ctx, func(ctx context.Context) error { return begin(ctx, fn) })
 }
 
 // WithTx uses the caller's transaction for all reads and writes. The caller
 // must roll back on error except for a spent add refused by Publish.
+//
+// A caller that owns the transaction makes ONE view, passes it through all
+// its operations, and calls Changed on it once after its commit: the view
+// holds the transaction's evidence until then. A second view of the same
+// transaction holds its own evidence, heard only through its own Changed.
+// The view is used serially, like the transaction: not from concurrent
+// goroutines.
 func (s *Store) WithTx(tx *sql.Tx) *Store {
 	v := *s
+	if s.db != tx {
+		v.caller = &txEvidence{}
+	}
 	v.db = tx
 	return &v
+}
+
+// readView reads in tx, a read-only transaction: it collects no evidence.
+func (s *Store) readView(tx *sql.Tx) *Store {
+	v := *s
+	v.db, v.caller = tx, nil
+	return &v
+}
+
+// lockTitle locks a title, a film, an episode or a show, by its first row and reads it then:
+// so whether it is kept in several versions is as it stays until the end of the transaction.
+func (s *Store) lockTitle(ctx context.Context, title core.RatingKey, scope Scope) (Keep, error) {
+	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_titles SET revision=revision WHERE title_key=? AND scope=? AND slot=?`, int64(title), string(scope), AutoSlot))
+	if err != nil {
+		return Keep{}, err
+	}
+	if n == 0 {
+		return Keep{}, ErrNotFound
+	}
+	return s.Find(ctx, title, scope, AutoSlot)
 }
 
 func lockKeep(ctx context.Context, tx *sql.Tx, id int64) (Keep, error) {

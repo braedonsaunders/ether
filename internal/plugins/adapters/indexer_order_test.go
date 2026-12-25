@@ -142,3 +142,24 @@ func TestSearchManagerHonoursOneOrderAcrossKinds(t *testing.T) {
 		}
 	}
 }
+
+// Only a plugin that declares a Usenet source is known to list NZBs.
+func TestPluginSourceRowsKnowNZBs(t *testing.T) {
+	classed := func(id, class string) plugins.Record {
+		r := sourcePlugin(id, id, true)
+		if class != "" {
+			r.Manifest.Ether.Contributes.Source = &plugins.SourceMeta{Class: class}
+		}
+		return r
+	}
+	rows := adapters.PluginSourceRows([]plugins.Record{classed("n", "usenet"), classed("d", "debrid"), classed("i", "indexer"), classed("u", "")}, nil, false)
+	if len(rows) != 4 {
+		t.Fatalf("%d rows", len(rows))
+	}
+	for _, r := range rows {
+		s := r.Source()
+		if s.NZBs != (r.Plugin == "n") || !s.AddOn || s.ID != "plugin:"+r.Plugin || s.Protocol != core.ProtocolTorrent {
+			t.Errorf("%s: %+v", r.Plugin, s)
+		}
+	}
+}

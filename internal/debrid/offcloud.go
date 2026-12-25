@@ -328,6 +328,9 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 			return nil, errors.New("offcloud: cloud add returned no request id")
 		}
 		id, added, state = out.RequestID, true, out.Status
+		if keepSent(ctx) {
+			state = keepCloudState(out.Status)
+		}
 		// Whether an add of a held hash answers with the existing request
 		// is not known here, so the answer proves nothing about who made it.
 		att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
@@ -339,7 +342,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 	for polls := 0; state != "downloaded" && polls < p.opts.ReadyPolls; polls++ {
 		if polls > 0 || state == "" {
 			var err error
-			if state, err = p.status(ctx, id); err != nil {
+			if state, err = p.addedStatus(ctx, id); err != nil {
 				return nil, err
 			}
 		}
@@ -349,7 +352,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 		if state == "error" || state == "canceled" {
 			logProviderResponse(ctx, p.key, http.StatusOK, state, "cloud download "+state)
 			cleanup(reasonFailedTrial)
-			return nil, fmt.Errorf("offcloud: cloud download %s: %w", state, core.ErrNotCached)
+			return nil, keepEnded(ctx, fmt.Errorf("offcloud: cloud download %s: %w", state, errItemEnded))
 		}
 		if err := sleep(ctx, p.opts.PollInterval); err != nil {
 			return nil, err
@@ -362,13 +365,15 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 		}
 		return nil, pending(id, err)
 	}
-	files, err := p.files(ctx, id)
+	files, err := p.addedFiles(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup(reasonFailedTrial)
+		if !keepUndecided(ctx, err) {
+			cleanup(reasonFailedTrial)
+		}
 		return nil, err
 	}
 	p.list.remember(req.InfoHash, id)
@@ -386,7 +391,7 @@ func (p *offcloud) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	if u := p.recent.take(h.TorrentID, h.FileID, now); u != "" {
 		return DirectLink{URL: u, Size: h.Size, Expires: now.Add(offcloudLinkTTL)}, nil
 	}
-	files, err := p.files(ctx, h.TorrentID)
+	files, err := p.addedFiles(ctx, h.TorrentID)
 	if err != nil {
 		return DirectLink{}, err
 	}
@@ -411,12 +416,16 @@ func (p *offcloud) Link(ctx context.Context, h Handle) (DirectLink, error) {
 }
 
 func (p *offcloud) Remove(ctx context.Context, torrentID string) error {
+	k := p.api.keepKnown() // before the request: this account's
 	if torrentID == "" {
 		return nil
 	}
 	p.list.forget(torrentID)
 	p.recent.forget(torrentID)
 	_, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/remove"}, map[string][]string{"requestIds": {torrentID}})
+	if err == nil || errors.Is(err, ErrGone) {
+		k.forget(ObservedTorrent, torrentID, p.opts.Now())
+	}
 	return err
 }
 

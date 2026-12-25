@@ -53,6 +53,7 @@ func (s arrDownloadSource) Prepare(ctx context.Context, grab arrdownload.Grab) (
 	if err != nil {
 		return arrdownload.Prepared{}, errors.New("The submitted NZB is invalid")
 	}
+	data = nzb.WithoutHints(data) // read before: it can lose the files too incomplete to play
 	if name == "" {
 		name = doc.MetaValue("name")
 		if name == "" && len(doc.Files) > 0 {
