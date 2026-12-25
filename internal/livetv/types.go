@@ -181,7 +181,10 @@ type Channel struct {
 	// Private channels are hidden from every viewer whose policy does not
 	// grant them: a restricted viewer needs it in Channels, an unrestricted
 	// one in Granted. Owners always see them.
-	Private               bool     `json:"private,omitempty"`
+	Private bool `json:"private,omitempty"`
+	// Viewer is the viewer whose own source supplied this channel. Only
+	// that viewer can see or play it; it is always Private as well.
+	Viewer                int64    `json:"viewer,omitempty"`
 	Number                string   `json:"number"`
 	Name                  string   `json:"name"`
 	Kind                  string   `json:"kind"` // virtual or iptv
@@ -347,6 +350,13 @@ type Source struct {
 	// streams. KeptChannelCount is how many there were in total.
 	KeptChannels     []string `json:"keptChannels,omitempty"`
 	KeptChannelCount int      `json:"keptChannelCount,omitempty"`
+	// Viewer is the viewer who added this source on their viewer page; zero
+	// is an owner source. A viewer source supplies Live TV channels for that
+	// viewer only, never VOD or catch-up, and fetches public addresses only.
+	Viewer int64 `json:"viewer,omitempty"`
+	// CappedChannels counts the channels a viewer source left out because
+	// its playlist had more than MaxViewerSourceChannels.
+	CappedChannels int `json:"cappedChannels,omitempty"`
 	// Read-only statistics computed by Sources(); ignored on import.
 	HasPlaylist       bool       `json:"hasPlaylist"`
 	HasGuide          bool       `json:"hasGuide"`
@@ -498,6 +508,9 @@ type Options struct {
 	// Settled, when set, holds back the first plan of the guide refreshes
 	// until it is closed, some time after a start.
 	Settled <-chan struct{}
+	// ViewerSources reports whether the owner lets viewers add their own
+	// IPTV source. Nil or false keeps viewer sources and their channels off.
+	ViewerSources func() bool
 	// WorkAllowed gates the local Live TV worker. Shared lineup reads remain
 	// available on the serving node when media processing is placed elsewhere.
 	WorkAllowed     func() bool

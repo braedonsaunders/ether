@@ -450,7 +450,7 @@ type upstreamTap struct {
 }
 
 func (g *inputGrant) rootTapKey(raw string, headers, mediaHeaders http.Header) string {
-	key := tapKey(g.source+"\x00"+g.policy.pluginID+"\x00"+raw+"\x00"+tapKey("", mediaHeaders), headers)
+	key := tapKey(g.source+"\x00"+g.policy.identity()+"\x00"+raw+"\x00"+tapKey("", mediaHeaders), headers)
 	if g.login != nil {
 		key += "\x00" + g.login.login
 	}

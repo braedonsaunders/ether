@@ -1194,7 +1194,7 @@ func (s *Service) planAutoBackups(ctx context.Context, read queryer, all []Chann
 	// include pairs with distinct non-empty GuideIDs.
 	buckets := map[string][]Channel{}
 	for _, c := range all {
-		if c.Kind != "iptv" || !c.Enabled || c.MergedInto != "" || hasInputMergeRules(c) || disabledSources[c.SourceID] {
+		if c.Kind != "iptv" || !c.Enabled || c.MergedInto != "" || c.Viewer != 0 || hasInputMergeRules(c) || disabledSources[c.SourceID] {
 			continue
 		}
 		if folded := foldDuplicateChannelName(c.sourceName()); folded != "" {

@@ -749,6 +749,8 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 	byName := map[string][]*guideCandidate{}
 	byAlias := map[string][]*guideCandidate{}
 	remoteSources := map[string]bool{}
+	// A viewer's own guide never feeds anyone else's channels.
+	viewerGuides := map[string]bool{}
 	sourceRows, err := s.o.DB.QueryContext(ctx, `SELECT id, data FROM livetv_sources`)
 	if err != nil {
 		return res, err
@@ -762,6 +764,9 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 		}
 		if json.Unmarshal(data, &source) == nil && s.sourceGuideFeatures(source).ReviewedAliases {
 			remoteSources[id] = true
+		}
+		if source.Viewer != 0 {
+			viewerGuides[id] = true
 		}
 	}
 	if err == nil {
@@ -786,6 +791,9 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 			return res, err
 		}
 		if req.AI != "" && req.GuideSourceID != "" && src != req.GuideSourceID {
+			continue
+		}
+		if viewerGuides[src] {
 			continue
 		}
 		st, ok := stats[guideKey{src, id}]
@@ -1209,12 +1217,16 @@ func nextRefresh(src Source, horizon *time.Time) (time.Time, bool) {
 	if len(src.PlexGridRetries) > 0 {
 		next = src.UpdatedAt.Add(minRefreshInterval)
 	}
-	if horizon != nil && (src.GuideURL != "" || src.PlaylistGuide || defaultGuideFeatures(src).Remote) {
+	if horizon != nil && src.Viewer == 0 && (src.GuideURL != "" || src.PlaylistGuide || defaultGuideFeatures(src).Remote) {
 		if h := horizon.Add(-guideHorizonMargin); h.Before(next) {
 			next = h
 		}
 	}
-	if floor := src.UpdatedAt.Add(minRefreshInterval); next.Before(floor) {
+	floor := src.UpdatedAt.Add(minRefreshInterval)
+	if src.Viewer != 0 {
+		floor = src.UpdatedAt.Add(minViewerRefreshHours * time.Hour)
+	}
+	if next.Before(floor) {
 		next = floor
 	}
 	return next.UTC(), true
@@ -1496,7 +1508,7 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 	if err != nil {
 		return src, err
 	}
-	if src.Disabled {
+	if src.Disabled || (src.Viewer != 0 && !s.ViewerSourcesAllowed()) {
 		return src, core.ErrNotAvailable
 	}
 	// Recheck after admission: another node may have completed the refresh
@@ -1571,7 +1583,7 @@ func (s *Service) wakeSourceRefresh() {
 func (s *Service) loadScheduledSources(ctx context.Context) ([]Source, error) {
 	// Only scheduling fields are read; inline uploads can be large.
 	d := store.DialectOf(s.o.DB)
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT id, `+store.JSONText(d, "data", "kind")+`, `+store.JSONText(d, "data", "playlistUrl")+`, `+store.JSONText(d, "data", "guideUrl")+`, `+store.JSONText(d, "data", "playlistGuide")+`, `+store.JSONInt(d, "data", "refreshHours")+`, `+store.JSONText(d, "data", "updatedAt")+`, `+store.JSONText(d, "data", "lastErrorAt")+`, `+store.JSONInt(d, "data", "refreshFailures")+`, `+store.JSONInt(d, "data", "activityRefreshMinutes")+`, `+store.JSONText(d, "data", "plexGridRetries")+` FROM livetv_sources WHERE COALESCE(CAST(`+store.JSONText(d, "data", "disabled")+` AS TEXT), 'false') NOT IN ('true', '1') ORDER BY id`)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT id, `+store.JSONText(d, "data", "kind")+`, `+store.JSONText(d, "data", "playlistUrl")+`, `+store.JSONText(d, "data", "guideUrl")+`, `+store.JSONText(d, "data", "playlistGuide")+`, `+store.JSONInt(d, "data", "refreshHours")+`, `+store.JSONText(d, "data", "updatedAt")+`, `+store.JSONText(d, "data", "lastErrorAt")+`, `+store.JSONInt(d, "data", "refreshFailures")+`, `+store.JSONInt(d, "data", "activityRefreshMinutes")+`, `+store.JSONText(d, "data", "plexGridRetries")+`, `+store.JSONInt(d, "data", "viewer")+` FROM livetv_sources WHERE COALESCE(CAST(`+store.JSONText(d, "data", "disabled")+` AS TEXT), 'false') NOT IN ('true', '1') ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -1580,11 +1592,14 @@ func (s *Service) loadScheduledSources(ctx context.Context) ([]Source, error) {
 	for rows.Next() {
 		var id string
 		var kind, playlist, guide, playlistGuide, updated, failed, gridRetries sql.NullString
-		var hours, failures, activityMinutes sql.NullInt64
-		if rows.Scan(&id, &kind, &playlist, &guide, &playlistGuide, &hours, &updated, &failed, &failures, &activityMinutes, &gridRetries) != nil {
+		var hours, failures, activityMinutes, viewer sql.NullInt64
+		if rows.Scan(&id, &kind, &playlist, &guide, &playlistGuide, &hours, &updated, &failed, &failures, &activityMinutes, &gridRetries, &viewer) != nil {
 			continue
 		}
-		src := Source{ID: id, Kind: kind.String, PlaylistURL: playlist.String, GuideURL: guide.String, PlaylistGuide: playlistGuide.String == "true" || playlistGuide.String == "1", RefreshHours: int(hours.Int64), RefreshFailures: int(failures.Int64)}
+		if viewer.Int64 != 0 && !s.ViewerSourcesAllowed() {
+			continue // viewer sources wait while the owner has them switched off
+		}
+		src := Source{ID: id, Kind: kind.String, PlaylistURL: playlist.String, GuideURL: guide.String, PlaylistGuide: playlistGuide.String == "true" || playlistGuide.String == "1", RefreshHours: int(hours.Int64), RefreshFailures: int(failures.Int64), Viewer: viewer.Int64}
 		src.ActivityRefreshMinutes = int(activityMinutes.Int64)
 		_ = json.Unmarshal([]byte(gridRetries.String), &src.PlexGridRetries)
 		src.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated.String)

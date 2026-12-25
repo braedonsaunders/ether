@@ -838,6 +838,14 @@ export function SourceEditor({
         />
       ) : null}
 
+      {source?.viewer ? (
+        <p className="rounded-xl border border-border bg-bg-subtle p-3 text-sm text-fg-muted">
+          {t(
+            "A viewer added this playlist for themselves, and only they see its channels. You can switch it off, refresh it or remove it. Only they can change it.",
+          )}
+        </p>
+      ) : null}
+
       <div className="flex items-center justify-between gap-4 border-b border-border py-3">
         <span className="text-sm font-medium">{t("Enabled")}</span>
         <Switch

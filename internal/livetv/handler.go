@@ -406,6 +406,11 @@ func (s *Service) ownerHandler(logos channelLogoFetcher, middleware ...func(http
 		}
 		if id := chi.URLParam(r, "id"); id != "" {
 			src.ID = id
+			// The owner may pause or resume a viewer's own source, not edit it.
+			if old, err := s.storedSourceByID(r.Context(), id); err == nil && old.Viewer != 0 && src.Disabled == old.Disabled {
+				ownerResult(w, nil, errViewerSourceOwnerEdit)
+				return
+			}
 		}
 		pending := !s.sourceGuideFeatures(src).Remote && r.URL.Query().Get("pending") == "1" && src.Playlist == "" && src.PlaylistURL == "" && src.Guide == "" && src.GuideURL == ""
 		ctx := r.Context()

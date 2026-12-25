@@ -39,6 +39,23 @@ func (p Policy) Permits(id string, private bool) bool {
 	return slices.Contains(p.Channels, id)
 }
 
+// channelPermitted is the one channel access check for playback, lineups and
+// guides: the viewer's policy, which the owner passes. A channel from a
+// viewer's own source (Viewer set) belongs to that viewer alone: no grant
+// shares it, and the owner sees it only on the console, never in apps.
+func channelPermitted(u *core.User, pol Policy, c Channel) bool {
+	if u == nil {
+		return false
+	}
+	if c.Viewer != 0 {
+		if u.IsOwner && u.ID == 0 {
+			return true // the console's owner view
+		}
+		return u.ID == c.Viewer && !pol.Disabled
+	}
+	return u.IsOwner || pol.Permits(c.ID, c.Private)
+}
+
 // normalize drops duplicates, the channel list of an unrestricted viewer (who
 // sees every public channel) and the grants of a restricted one (whose list
 // already names every channel they see).
@@ -297,10 +314,10 @@ func (s *Service) VisibleTo(ctx context.Context, u *core.User) bool {
 				if !c.Enabled || slices.Contains(c.HiddenApps, app) {
 					continue
 				}
-				if s.sourcePaused(ctx, Channel{SourceID: c.SourceID}) {
+				if s.sourcePaused(ctx, Channel{SourceID: c.SourceID, Viewer: c.Viewer}) {
 					continue
 				}
-				if u.IsOwner || pol.Permits(c.ID, c.Private) {
+				if channelPermitted(u, pol, Channel{ID: c.ID, Private: c.Private, Viewer: c.Viewer}) {
 					return true
 				}
 			}
@@ -326,6 +343,12 @@ func (s *Service) VisibleTo(ctx context.Context, u *core.User) bool {
 		var one int
 		return s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM livetv_channels WHERE `+where+` LIMIT 1`, args...).Scan(&one) == nil
 	}
+	// A viewer's own channels count for that viewer only.
+	viewerCol := store.JSONInt(d, "data", "viewer")
+	if u.ID > 0 && !pol.Disabled && s.ViewerSourcesAllowed() && exists(enabled+" AND "+viewerCol+"=?", u.ID) {
+		return true
+	}
+	enabled += " AND (" + viewerCol + " IS NULL OR " + viewerCol + "=0)"
 	if u.IsOwner {
 		return exists(enabled)
 	}

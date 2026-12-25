@@ -5,15 +5,20 @@ import { useSearchParams } from "react-router-dom";
 import { DragHandle, SortableList } from "../../components/Sortable";
 import { ErrorPanel } from "../../components/feedback";
 import { t, tn } from "../../i18n";
-import { errorMessage } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import { relativeTime } from "../../lib/format";
-import { useInterval } from "../../lib/hooks";
+import { useAsync, useInterval } from "../../lib/hooks";
 import { SourceDrawer } from "../livetv/SourceEditor";
 import { ProviderAccountCard } from "../livetv/SourceGroups";
 import { dayClock, isChannelSource, plexLineupName, tv, type Source } from "../livetv/model";
 import { sourceImportError } from "../livetv/sourceErrors";
+import type { EtherUser } from "../../lib/types";
 
 const STALE_MS = 6 * 60 * 60 * 1000;
+
+/** Viewer names, loaded only when a viewer added a source of their own. */
+const viewerUsers = (wanted: boolean) =>
+  wanted ? api.users().catch(() => [] as EtherUser[]) : Promise.resolve([] as EtherUser[]);
 
 /** The canonical connection editor for provider, playlist and guide sources.
  * Live TV reads and edits the same source records in place over its lineup. */
@@ -24,6 +29,13 @@ export function IPTVProviders() {
   const [refreshing, setRefreshing] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   useInterval(() => setNow(Date.now()), 30_000);
+  // Names for viewers' own sources; the list still works without them.
+  const hasViewerSources = Boolean(sources?.some((s) => s.viewer));
+  const users = useAsync(() => viewerUsers(hasViewerSources), [hasViewerSources]);
+  const viewerName = (id: number) => {
+    const user = users.data?.find((u) => u.id === id);
+    return user?.title || user?.username || t("A viewer");
+  };
 
   const reload = useCallback(async () => {
     try {
@@ -122,6 +134,11 @@ export function IPTVProviders() {
                         <Badge>{t("Priority #{rank}", { rank: channelRank })}</Badge>
                       ) : null}
                       {source.disabled ? <Badge>{t("Disabled")}</Badge> : null}
+                      {source.viewer ? (
+                        <Badge>
+                          {t("{name}'s own source", { name: viewerName(source.viewer) })}
+                        </Badge>
+                      ) : null}
                       <Badge>
                         {source.kind?.startsWith("plugin:")
                           ? t("Plugin source")

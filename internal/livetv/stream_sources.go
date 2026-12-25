@@ -803,6 +803,16 @@ func (s *Service) resolveStreamSource(ctx context.Context, c Channel, src *Strea
 
 var errStreamDestination = fmt.Errorf("%w: stream destination is outside the plugin's network grants", core.ErrNotAvailable)
 
+var errViewerStreamDestination = fmt.Errorf("%w: a viewer's own source can only play public http(s) streams", core.ErrNotAvailable)
+
+// publicOnlyContext drops every grant an outer context may carry, so the
+// guarded transport allows public addresses only.
+func publicOnlyContext(ctx context.Context) context.Context {
+	ctx = safefetch.WithTrustedOriginFor(ctx, "", "")
+	ctx = safefetch.WithTrustedHosts(ctx, nil)
+	return safefetch.WithoutMediaURLPolicy(ctx)
+}
+
 // streamURLPolicy is carried into playback so redirects and playlist
 // resources use the same plugin identity as the initial stream URL.
 type streamURLAuthorizer func(context.Context, string, *url.URL, func() bool) (context.Context, bool, error)
@@ -811,9 +821,33 @@ type streamURLPolicy struct {
 	pluginID  string
 	authorize streamURLAuthorizer
 	allowCDN  func(context.Context, string) bool
+	// publicOnly marks a viewer's own source: every stream request goes
+	// through the guarded transport with no trusted origin or host, so a
+	// viewer's playlist cannot reach the owner's network.
+	publicOnly bool
+}
+
+// guarded reports whether playback requests must use the guarded transport.
+func (p streamURLPolicy) guarded() bool {
+	return p.pluginID != "" || p.publicOnly
+}
+
+// identity keeps guarded and unguarded fetches of the same URL apart in
+// shared upstream taps.
+func (p streamURLPolicy) identity() string {
+	if p.pluginID == "" && p.publicOnly {
+		return "viewer"
+	}
+	return p.pluginID
 }
 
 func (p streamURLPolicy) authorizeURL(ctx context.Context, u *url.URL) (context.Context, bool, error) {
+	if p.pluginID == "" && p.publicOnly {
+		if u == nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return ctx, false, errViewerStreamDestination
+		}
+		return publicOnlyContext(ctx), true, nil
+	}
 	if p.pluginID == "" {
 		return ctx, false, nil
 	}
@@ -843,11 +877,14 @@ func (p streamURLPolicy) authorizeURL(ctx context.Context, u *url.URL) (context.
 }
 
 func (p streamURLPolicy) checkRaw(ctx context.Context, raw string) error {
-	if p.pluginID == "" {
+	if !p.guarded() {
 		return nil
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
+		if p.pluginID == "" {
+			return errViewerStreamDestination
+		}
 		return errStreamDestination
 	}
 	_, _, err = p.authorizeURL(ctx, u)
@@ -877,7 +914,7 @@ func (t streamURLTransport) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 func (s *Service) applyStreamURLPolicy(client *http.Client, policy streamURLPolicy) {
-	if policy.pluginID != "" {
+	if policy.guarded() {
 		client.Transport = streamURLTransport{policy: policy, base: client.Transport, guarded: sourceUserAgentTransport{base: s.pluginStreamClient.Transport}}
 	}
 }
@@ -907,6 +944,7 @@ func (s *Service) streamPolicy(ctx context.Context, c Channel, input StreamSourc
 func (s *Service) loadStreamPolicy(ctx context.Context, c Channel, input StreamSource, requireOwner bool) (streamURLPolicy, error) {
 	var pluginID string
 	var allowCDN func(context.Context, string) bool
+	viewerOwned := c.Viewer != 0
 	if sourceID := streamSourceOwner(c, input); sourceID != "" {
 		src, err := s.storedSourceByID(ctx, sourceID)
 		if err != nil {
@@ -920,12 +958,21 @@ func (s *Service) loadStreamPolicy(ctx context.Context, c Channel, input StreamS
 		if src.Disabled {
 			return streamURLPolicy{}, core.ErrNotAvailable
 		}
+		viewerOwned = viewerOwned || src.Viewer != 0
 		pluginID = sourcePluginID(src)
 		if inputPlugin := livePluginID(input.URL); pluginID != "" && (inputPlugin == "" || inputPlugin == pluginID) {
 			allowCDN = func(ctx context.Context, host string) bool {
 				return s.sourceAllowsPlaybackHost(ctx, sourceID, pluginID, host)
 			}
 		}
+	}
+	if viewerOwned {
+		// A viewer's own playlist never opens the owner's plugins and only
+		// reaches public addresses.
+		if livePluginID(input.URL) != "" || isPluginStreamURL(input.URL) {
+			return streamURLPolicy{}, errViewerStreamDestination
+		}
+		return streamURLPolicy{publicOnly: true}, nil
 	}
 	if pluginID == "" {
 		pluginID = livePluginID(input.URL)

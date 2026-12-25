@@ -481,6 +481,9 @@ func redactSourceAuth(src *Source) {
 // readURLWith fetches a source document with the provider's headers.
 // kind names the document in limit and timeout errors ("playlist" or "guide").
 func (s *Service) readURLWith(ctx context.Context, raw string, max int64, h http.Header, kind string) (string, *url.URL, error) {
+	if viewerFetch(ctx) {
+		max = min(max, maxViewerPlaylistBytes)
+	}
 	rc, err := s.openURL(ctx, raw, h)
 	if err != nil {
 		return "", nil, err
@@ -513,6 +516,27 @@ func (s *Service) documentClient() *http.Client {
 	c := *s.o.HTTPClient
 	c.Timeout = 0
 	return &c
+}
+
+// viewerDocumentClient is documentClient through the public-only guard: a
+// viewer's own source must not reach the owner's network.
+func (s *Service) viewerDocumentClient() *http.Client {
+	c := *s.pluginStreamClient
+	c.Timeout = 0
+	c.Transport = sourceUserAgentTransport{base: c.Transport}
+	return &c
+}
+
+type viewerFetchKey struct{}
+
+// withViewerFetch marks the documents fetched under ctx as a viewer source's.
+func withViewerFetch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, viewerFetchKey{}, true)
+}
+
+func viewerFetch(ctx context.Context) bool {
+	v, _ := ctx.Value(viewerFetchKey{}).(bool)
+	return v
 }
 
 // sourceBody counts a document's bytes for the progress endpoint and cancels
@@ -609,7 +633,12 @@ func (s *Service) openURL(ctx context.Context, raw string, h http.Header) (*sour
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", defaultUserAgent())
 	}
-	res, err := s.documentClient().Do(req)
+	client := s.documentClient()
+	if viewerFetch(ctx) {
+		client = s.viewerDocumentClient()
+		req = req.WithContext(publicOnlyContext(req.Context()))
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		timer.Stop()
 		cancel()
@@ -656,7 +685,11 @@ func (s *Service) readGuide(ctx context.Context, raw string, h http.Header, f gu
 		return XMLGuide{}, err
 	}
 	defer rc.Close()
-	rd, err := maybeGunzip(rc, maxGuideBytes, "guide")
+	max := int64(maxGuideBytes)
+	if viewerFetch(ctx) {
+		max = maxViewerGuideBytes
+	}
+	rd, err := maybeGunzip(rc, max, "guide")
 	if err != nil {
 		return XMLGuide{}, sourceReadFailure(err, "guide")
 	}
@@ -704,6 +737,8 @@ type authEntry struct {
 	// disabled caches a paused source, so channel listings and policy checks
 	// need no database read per channel. forgetSourceAuth clears it.
 	disabled bool
+	// viewer is the viewer who owns this source; zero for the owner's.
+	viewer int64
 }
 
 // The source cache holds each source's settings until a write changes them.
@@ -800,10 +835,16 @@ func (s *Service) sourceConnectionLimit(ctx context.Context, id string) int {
 // A paused source keeps its settings and channels, but its channels are not
 // listed, guided or tuned until it is enabled again.
 func (s *Service) sourcePaused(ctx context.Context, c Channel) bool {
+	if c.Viewer != 0 && !s.ViewerSourcesAllowed() {
+		return true // the owner switched viewer sources off
+	}
 	if c.SourceID == "" {
 		return false
 	}
-	_, err := s.sourceEntry(ctx, c.SourceID)
+	entry, err := s.sourceEntry(ctx, c.SourceID)
+	if err == nil && entry.viewer != 0 && !s.ViewerSourcesAllowed() {
+		return true
+	}
 	if !errors.Is(err, core.ErrNotAvailable) {
 		return false
 	}

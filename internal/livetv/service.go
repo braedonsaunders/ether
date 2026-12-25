@@ -59,6 +59,8 @@ type Service struct {
 
 	pluginStreamClient *http.Client
 	pluginStreamOpen   singleflight.Group
+	// viewerSourceLocks holds one *sync.Mutex per viewer for their own source.
+	viewerSourceLocks sync.Map
 	// recorder runs scheduled recordings; nil when the app supplies no settings.
 	recorder *dvrRuntime
 
@@ -509,6 +511,10 @@ func sourceOrigin(src Source) string {
 
 // ChannelLogoContext scopes a logo fetch to the source that supplied it.
 func (s *Service) ChannelLogoContext(ctx context.Context, c Channel, rawURL string, guide bool) context.Context {
+	if c.Viewer != 0 {
+		// A viewer's own playlist names public logos only.
+		return publicOnlyContext(ctx)
+	}
 	sourceID := c.SourceID
 	if guide {
 		sourceID = guideSource(c)
@@ -533,7 +539,7 @@ func (s *Service) providerArtworkContext(ctx context.Context, sourceID, rawURL s
 		name := providerForInput(entry, StreamSource{ID: sourceID}, nil).provider.SourceName
 		ctx = artwork.WithRemoteSource(ctx, orText(name, sourceID))
 	}
-	if err != nil {
+	if err != nil || entry.viewer != 0 {
 		return safefetch.WithTrustedOriginFor(ctx, "", rawURL)
 	}
 	origin := entry.origin
@@ -1357,10 +1363,15 @@ func (s *Service) saveChannel(ctx context.Context, c Channel, revision *string) 
 			old = prev
 			hasOld = true
 			c.ProviderAdult = old.ProviderAdult
+			// A viewer's own channel stays theirs whatever the edit says.
+			c.Viewer = old.Viewer
 		}
 		if !hasOld || !old.LogoMatched || old.Logo != c.Logo {
 			c.LogoMatched = false
 		}
+	}
+	if c.Viewer != 0 {
+		c.Private = true
 	}
 	// A metadata save must not re-query collections or personal providers.
 	s.virtualGuide.mu.RLock()
@@ -1673,7 +1684,7 @@ func (s *Service) channelPolicy(ctx context.Context, u *core.User, c Channel) (c
 	if c.Personal != nil && (s.o.Picker == nil || (pol.Personal != nil && pol.Personal.Enabled != nil && !*pol.Personal.Enabled)) {
 		return ctx, Policy{}, false
 	}
-	if !u.IsOwner && !pol.Permits(c.ID, c.Private) {
+	if !channelPermitted(u, pol, c) {
 		return ctx, Policy{}, false
 	}
 	return ctx, pol, true
@@ -2441,7 +2452,7 @@ func channelFromSummary(c ChannelSummary) Channel {
 	return Channel{
 		ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, inputsKey: c.inputsKey,
 		PINLocked: c.PINLocked, PINLockedTitles: c.PINLockedTitles,
-		Private: c.Private, Enabled: c.Enabled, Favorite: c.Favorite, HiddenApps: hidden, ShownApps: c.ShownApps,
+		Private: c.Private, Viewer: c.Viewer, Enabled: c.Enabled, Favorite: c.Favorite, HiddenApps: hidden, ShownApps: c.ShownApps,
 		Rating: c.Rating, Logo: c.Logo, SourceID: c.SourceID,
 		GuideID: c.GuideID, GuideSourceID: c.GuideSourceID, Group: c.Group,
 	}
@@ -3078,6 +3089,7 @@ func (s *Service) Sources(ctx context.Context) ([]Source, error) {
 		v.Playlist = ""
 		v.Guide = ""
 		redactSourceAuth(&v)
+		redactViewerSource(&v)
 		out = append(out, v)
 	}
 	if err = rows.Err(); err != nil {
@@ -3155,6 +3167,12 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if !src.PlaybackMode.valid() {
 		return src, fmt.Errorf("invalid playback mode")
 	}
+	// Who owns a source never changes after it is first saved.
+	if old, err := s.storedSourceByID(ctx, src.ID); err == nil {
+		src.Viewer = old.Viewer
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return src, err
+	}
 	if old, err := s.storedSourceByID(ctx, src.ID); err == nil && (src.Disabled || old.Disabled != src.Disabled) {
 		tx, err := s.o.DB.BeginTx(ctx, nil)
 		if err != nil {
@@ -3216,6 +3234,14 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if src.Disabled {
 		return src, core.ErrNotAvailable
 	}
+	if src.Viewer != 0 {
+		if err := limitViewerSource(&src); err != nil {
+			return src, err
+		}
+		ctx = withViewerFetch(ctx)
+	} else {
+		src.CappedChannels = 0
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, refreshBudget)
 	defer cancel()
@@ -3250,6 +3276,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	progress := importProgress(ctx)
 	src.SkippedVOD = 0
 	src.KeptChannels, src.KeptChannelCount = nil, 0
+	src.CappedChannels = 0
 	src.PlaylistGuide = false
 	// Account and groups are what this fetch reports; a source body from the
 	// owner API carries stale read-only copies.
@@ -3257,6 +3284,13 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	fetched, err := kind.Fetch(ctx, s, &src)
 	if err != nil {
 		return src, err
+	}
+	if src.Viewer != 0 {
+		// fetchPlaylistGuide already capped them; this keeps the cap whatever
+		// kind fetched the lineup.
+		var more int
+		fetched.Channels, more = capViewerChannels(fetched.Channels)
+		src.CappedChannels += more
 	}
 	cs, g := fetched.Channels, fetched.Guide
 	if err := s.refreshLogins(ctx, &src, cs); err != nil {
@@ -3690,6 +3724,12 @@ func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Chan
 			c.Logo = previous.Logo
 			c.CustomLogo = true
 			c.LogoMatched = false
+		}
+		if src.Viewer != 0 {
+			// A viewer's own channel stays theirs whatever an edit says.
+			c.Private, c.Viewer = true, src.Viewer
+		} else {
+			c.Viewer = 0
 		}
 		stored = append(stored, c)
 	}

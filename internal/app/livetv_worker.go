@@ -55,6 +55,7 @@ type liveTVWorkRequest struct {
 	Series          bool
 	Direct          *frontend.DirectLiveTarget
 	Quality         frontend.LiveTVPlaybackQuality
+	ViewerSource    *livetv.ViewerSourceInput
 }
 
 func liveTVWorkFor(ctx context.Context, viewer *core.User) liveTVWorkRequest {
@@ -196,6 +197,10 @@ func liveTVFailure(err error) *liveTVWorkFailure {
 	if errors.As(err, &preparing) {
 		return &liveTVWorkFailure{Code: "preparing", Retry: preparing.RetryAfter}
 	}
+	var viewerSource livetv.ViewerSourceError
+	if errors.As(err, &viewerSource) {
+		return &liveTVWorkFailure{Code: "viewer-source", Message: string(viewerSource)}
+	}
 	var tune *livetv.TuneError
 	if errors.As(err, &tune) && (tune.UpstreamStatus != 0 || tune.Code == "no_current_programme" || tune.Code == "programme_could_not_start") {
 		return &liveTVWorkFailure{Code: tune.Code, Stage: tune.Stage, Status: tune.UpstreamStatus, Retry: tune.RetryAfter}
@@ -228,6 +233,8 @@ func (f *liveTVWorkFailure) err() error {
 		return livetv.WorkerUnavailable()
 	case "virtual-dash":
 		return &livetv.VirtualDASHError{Err: core.ErrNotAvailable, Message: f.Message}
+	case "viewer-source":
+		return livetv.ViewerSourceError(f.Message)
 	case "preparing":
 		return &core.PreparingError{Err: core.ErrNotAvailable, RetryAfter: f.Retry}
 	case frontend.PlaybackCapacityCode:
@@ -525,6 +532,15 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 		return nil, liveRecordError(err)
 	case "dvr-replan":
 		return nil, liveRecordError(a.livetv.DVRReplan(ctx, u))
+	case "viewer-source-save":
+		if in.ViewerSource == nil {
+			return nil, core.ErrNotFound
+		}
+		return a.livetv.SaveViewerSource(ctx, u.ID, *in.ViewerSource)
+	case "viewer-source-refresh":
+		return a.livetv.RefreshViewerSource(ctx, u.ID)
+	case "viewer-source-delete":
+		return nil, a.livetv.DeleteViewerSource(ctx, u.ID)
 	case "read-catch-up":
 		in.Access.Viewer = u
 		info, ok := h.(frontend.CatchUpSessionReader).LibraryCatchUpSession(in.Access, in.ID)

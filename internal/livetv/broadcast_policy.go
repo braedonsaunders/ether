@@ -166,7 +166,7 @@ func (s *Service) broadcastTagsAllowed(ctx context.Context, ss *session, tags []
 	if !channelPINAllows(ctx, c, nil) || s.sourcePaused(ctx, c) {
 		return false
 	}
-	if !c.Enabled || c.MergedInto != "" || (!user.IsOwner && !cache.policy.Permits(c.ID, c.Private)) || (c.Personal != nil && (s.o.Picker == nil || (cache.policy.Personal != nil && cache.policy.Personal.Enabled != nil && !*cache.policy.Personal.Enabled))) {
+	if !c.Enabled || c.MergedInto != "" || !channelPermitted(&user, cache.policy, c) || (c.Personal != nil && (s.o.Picker == nil || (cache.policy.Personal != nil && cache.policy.Personal.Enabled != nil && !*cache.policy.Personal.Enabled))) {
 		return false
 	}
 	for _, identity := range tags {
@@ -223,5 +223,5 @@ func (s *Service) audienceAllowed(ctx context.Context, u *core.User, c Channel) 
 	if c.Personal != nil && (s.o.Picker == nil || (pol.Personal != nil && pol.Personal.Enabled != nil && !*pol.Personal.Enabled)) {
 		return false
 	}
-	return u.IsOwner || pol.Permits(c.ID, c.Private)
+	return channelPermitted(u, pol, c)
 }
