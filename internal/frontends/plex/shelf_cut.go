@@ -350,6 +350,11 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 		s.shelfGenerations[generation] = shelfGeneration{scope: scope, path: path, keys: keys, expires: now.Add(shelfKeptFor(hub)).Unix(), items: unique,
 			bytes: len(footprint), serial: s.shelfSerial, hub: hub, presentation: presentation}
 		s.shelfBytes += len(footprint)
+	} else {
+		// The same keys, just read again: what is known about the titles can be new.
+		s.shelfBytes += len(footprint) - old.bytes
+		old.items, old.bytes = unique, len(footprint)
+		s.shelfGenerations[generation] = old
 	}
 	previous := s.shelfCuts[identity].generation
 	s.shelfCuts[identity] = shelfCut{at: now, until: expiry.Until(), checks: expiry.Checks(), generation: generation, revision: viewerRevision, pinned: revision != ""}

@@ -292,6 +292,15 @@ func TestCollectionListIsStoredOnce(t *testing.T) {
 	if n := count(`1=1`); n != 1 {
 		t.Fatalf("one list is stored %d times after 30 marks", n)
 	}
+	// The same titles, but not the same facts about them.
+	f.cols.items[key][0].Title = "Renamed"
+	f.catalog.titles[core.MovieKey(60000)] = f.cols.items[key][0]
+	marks.Add(1)
+	r := f.get(t, path+"?X-Plex-Container-Start=0&X-Plex-Container-Size=10", jsonAccept...)
+	if !strings.Contains(r.Body.String(), `"title":"Renamed"`) || count(`1=1`) != 1 {
+		t.Fatalf("the list does not show the new name: %.900s", r.Body)
+	}
+
 	f.cols.items[key] = f.cols.items[key][1:]
 	marks.Add(1)
 	if first := open(f, 0); first != core.MovieKey(60001).String() || count(`1=1`) != 2 {
