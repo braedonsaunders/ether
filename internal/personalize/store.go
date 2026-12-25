@@ -236,10 +236,10 @@ func (s *sqlStore) shownDays(ctx context.Context, userID int64, since time.Time)
 	defer done()
 	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT item_key, COUNT(DISTINCT day) FROM (
 		SELECT user_id,item_key,day,last_at,kind FROM personalize_item_impressions
-		UNION ALL SELECT user_id,item_key,day,observed_at,kind FROM personalize_home_items
+		UNION ALL SELECT user_id,item_key,day,observed_at,kind FROM personalize_home_items WHERE window_id >= ?
 		) exposures
 		WHERE `+giveWay+` AND user_id = ? AND last_at >= ? AND kind NOT IN (?, ?)
-		GROUP BY item_key`, id, userID, ms(since), KindContinue, KindUpNext)
+		GROUP BY item_key`, homeWindowsSince(since), id, userID, ms(since), KindContinue, KindUpNext)
 	if err != nil {
 		return nil, err
 	}
@@ -284,8 +284,8 @@ func (s *sqlStore) lastSeen(ctx context.Context) (map[int64]time.Time, error) {
 func (s *sqlStore) kindShows(ctx context.Context, since time.Time) (map[int64]map[string]float64, error) {
 	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT user_id, kind, COUNT(DISTINCT day) FROM (
 		SELECT user_id,kind,day,last_at FROM personalize_row_impressions
-		UNION ALL SELECT user_id,kind,day,observed_at FROM personalize_home_rows
-		) exposures WHERE last_at >= ? GROUP BY user_id, kind`, ms(since))
+		UNION ALL SELECT user_id,kind,day,observed_at FROM personalize_home_rows WHERE window_id >= ?
+		) exposures WHERE last_at >= ? GROUP BY user_id, kind`, homeWindowsSince(since), ms(since))
 	if err != nil {
 		return nil, err
 	}
@@ -314,8 +314,8 @@ func (s *sqlStore) surfaceShows(ctx context.Context, since time.Time) (map[int64
 		CASE WHEN hub_id LIKE 'movie.%' THEN 'movies' WHEN hub_id LIKE 'tv.%' THEN 'shows' ELSE 'home' END AS surface,
 		COUNT(DISTINCT day) FROM (
 		SELECT user_id,kind,hub_id,day,last_at FROM personalize_row_impressions
-		UNION ALL SELECT user_id,kind,hub_id,day,observed_at FROM personalize_home_rows
-		) exposures WHERE last_at >= ? GROUP BY user_id, kind, surface`, ms(since))
+		UNION ALL SELECT user_id,kind,hub_id,day,observed_at FROM personalize_home_rows WHERE window_id >= ?
+		) exposures WHERE last_at >= ? GROUP BY user_id, kind, surface`, homeWindowsSince(since), ms(since))
 	if err != nil {
 		return nil, err
 	}

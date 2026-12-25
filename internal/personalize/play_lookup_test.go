@@ -94,7 +94,25 @@ func TestPlayLooksOnlyAtRecentHomes(t *testing.T) {
 	if check() == 0 {
 		t.Fatal("no play came from a Home")
 	}
-	// A Home of last week that cannot be read is in nobody's way.
+	// Nor do the parts of Home's build look at more than they count.
+	show(testNow.Add(-200*24*time.Hour), "no list")
+	since := testNow.Add(-90 * 24 * time.Hour)
+	shown, err := s.shownDays(ctx, 7, testNow.AddDate(0, 0, -30))
+	if err != nil || len(shown) != 20 {
+		t.Fatalf("%d titles shown, %v", len(shown), err)
+	}
+	kinds, err := s.kindShows(ctx, since)
+	if days := kinds[7][KindHiddenGems]; err != nil || days < 4 {
+		t.Fatalf("shown on %v days, %v", days, err)
+	}
+	surfaces, err := s.surfaceShows(ctx, since)
+	if days := surfaces[7][surfaceKey("home", KindHiddenGems)]; err != nil || days != kinds[7][KindHiddenGems] {
+		t.Fatalf("shown on Home on %v days, %v", days, err)
+	}
+	if _, _, err := loadExposure(ctx, h.db, since); err != nil {
+		t.Fatal(err)
+	}
+	// A Home of last week that cannot be read is in no play's way.
 	show(testNow.Add(-7*24*time.Hour), "no list")
 	for i := range 20 {
 		key := movieKey(0, i)
