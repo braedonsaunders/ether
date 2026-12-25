@@ -769,7 +769,7 @@ func TestRestoreTwoOfMany(t *testing.T) {
 			}
 		}
 		if want := map[string]map[string]int{
-			config.DebridRealDebrid: {"add": 2, "select": 2, "wait": 1, "read /user": 4, "read /torrents": 4, "read /torrents/info/{id}": 6},
+			config.DebridRealDebrid: {"add": 2, "select": 2, "wait": 1, "read /user": 4, "read /torrents": 1, "read /torrents/info/{id}": 6},
 			config.DebridAllDebrid:  {"add": 2, "read /v4/user": 3, "read /v4.1/magnet/status": 3, "read /v4.1/magnet/status?id": 2, "read /v4/magnet/files": 2},
 			config.DebridTorBox:     {"add": 2, "read /user/me": 3, "read /queued/getqueued": 1, "read /torrents/mylist": 1, "read /torrents/mylist?id": 4},
 		}[r.kind]; !maps.Equal(asked, want) {
