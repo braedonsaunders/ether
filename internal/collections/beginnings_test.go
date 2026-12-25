@@ -1,0 +1,155 @@
+package collections
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// The beginning of a collection is the beginning of its whole list: for each kind of
+// collection, for viewers with and without limits, and however few of the first members
+// are theirs. What can't be told without the rest is left to the whole list. The work does
+// not follow the size of the collection.
+func TestBeginningsOfCollections(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	owner, kid := &core.User{ID: 1, IsOwner: true}, &core.User{ID: 2, MaxContentRating: "G"}
+	films := &core.User{ID: 3, AllowedLibraries: []core.LibraryID{core.LibraryMovies}}
+	rl := func(field, op string, v any) core.CollectionRule {
+		b, _ := json.Marshal(v)
+		return core.CollectionRule{Field: field, Op: op, Value: b}
+	}
+	spec := func(name, media string, sources []core.CollectionSource, rules ...core.CollectionRule) core.CollectionSpec {
+		return core.CollectionSpec{Name: name, MediaType: media, Sources: sources, Match: "all", Rules: rules, Sort: "popularity", SortDesc: true, Refresh: "daily"}
+	}
+	facet := func(genre string) core.CollectionSpec {
+		s := spec("Genre "+genre, "movie", []core.CollectionSource{{Kind: "catalog"}}, rl("genre", "is", genre))
+		s.LocalOnly = true
+		return s
+	}
+	local := func(name, media string, rules ...core.CollectionRule) core.CollectionSpec {
+		s := spec(name, media, []core.CollectionSource{{Kind: "catalog"}}, rules...)
+		s.LocalOnly = true
+		return s
+	}
+	limited := local("Forty", "movie", rl("year", "gte", 1960))
+	limited.Limit = 40
+	few := local("Seven", "movie", rl("year", "gte", 1960))
+	few.Limit = 7
+	personal := local("For you", "movie", rl("year", "gte", 1960))
+	personal.Sort = "personal"
+	turning := local("Turning", "movie", rl("year", "gte", 1960))
+	turning.Rotate = &core.CollectionRotate{Size: 20, Every: "daily"}
+	unseen := local("Unseen", "movie", rl("year", "gte", 1960), rl("watched", "is", false))
+	byHand := func() core.CollectionSpec {
+		var keys []string
+		for i := range 90 {
+			if i%5 != 0 {
+				keys = append(keys, core.MovieKey(int64(91-i)).String())
+			}
+		}
+		return spec("By hand", "movie", []core.CollectionSource{{Kind: "titles", Keys: keys}})
+	}()
+	byHand.Sort, byHand.SortDesc = "source", false
+	specs := []struct {
+		spec core.CollectionSpec
+		told bool // the beginning can be told
+	}{
+		{facet("Drama"), true}, {facet("Western"), true}, {facet("Nothing"), true}, {local("Old", "movie", rl("year", "lte", 1990)), true}, {local("Shows", "show", rl("year", "gte", 1950)), true},
+		{local("Both", "mixed", rl("year", "gte", 1950)), true}, {limited, true}, {few, true}, {unseen, true}, {byHand, true}, {personal, false}, {turning, false},
+	}
+	read := map[int]int64{}
+	for _, size := range []int{1200, 5000} {
+		ctx := context.Background()
+		db, err := store.OpenMemory(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		clock := now
+		cat, err := catalog.New(db, nil, config.Catalog{Language: "en-US", Region: "US"}, slog.Default(), catalog.WithNow(func() time.Time { return clock }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedParityCatalogue(t, ctx, cat, &clock, now, size)
+		svc, err := New(db, cat, slog.Default(), WithLiveTTL(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		told := map[core.RatingKey]bool{}
+		names := map[core.RatingKey]string{}
+		var keys []core.RatingKey
+		for _, s := range specs {
+			c, err := svc.CreateSpec(ctx, s.spec)
+			if err != nil {
+				t.Fatalf("%s: %v", s.spec.Name, err)
+			}
+			id, err := strconv.ParseInt(c.ID, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := core.SmartKey(id)
+			keys, told[key], names[key] = append(keys, key), s.told, s.spec.Name
+			if s.spec.MediaType == "mixed" {
+				for _, half := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+					part := core.SectionCollectionKey(key, half)
+					keys, told[part], names[part] = append(keys, part), true, s.spec.Name+" "+string(half)
+				}
+			}
+		}
+		for _, viewer := range []*core.User{owner, kid, films} {
+			for _, limit := range []int{1, 13, 39, 500} {
+				windows, err := svc.CollectionSelectionWindows(reqmemo.With(ctx), viewer, keys, limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range keys {
+					name := fmt.Sprintf("%d titles, viewer %d, the first %d of %s", size, viewer.ID, limit, names[key])
+					window, ok := windows[key]
+					if ok != told[key] {
+						t.Errorf("%s: told %t", name, ok)
+					}
+					if !ok {
+						continue
+					}
+					all, handled, err := svc.CollectionSelectionRows(ctx, viewer, key)
+					if err != nil || !handled {
+						t.Fatalf("%s: %v", name, err)
+					}
+					want := all[:min(limit, len(all))]
+					if window.Whole && len(want) != len(all) || !window.Whole && len(all) < limit {
+						t.Errorf("%s: whole %t of %d", name, window.Whole, len(all))
+					}
+					if len(window.Items) != len(want) {
+						t.Errorf("%s: %d titles, want %d", name, len(window.Items), len(want))
+						continue
+					}
+					for i := range want {
+						if window.Items[i].Key != want[i].Key {
+							t.Errorf("%s: title %d is %s, want %s", name, i, window.Items[i].Title, want[i].Title)
+							break
+						}
+					}
+				}
+			}
+		}
+		stats, seen := store.WithQueryStats(reqmemo.With(ctx))
+		if _, err := svc.CollectionSelectionWindows(stats, owner, keys[:2], 13); err != nil {
+			t.Fatal(err)
+		}
+		read[size] = seen.Rows()
+	}
+	if read[5000] > read[1200]+read[1200]/2 {
+		t.Errorf("the beginnings of two genres read %d rows of 1200 titles, and %d of 5000", read[1200], read[5000])
+	}
+	t.Logf("two genres: %v rows", read)
+}

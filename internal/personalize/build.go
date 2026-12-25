@@ -2291,8 +2291,14 @@ func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.Hub
 	}); ok {
 		hash := sha256.New()
 		revisions = make(map[string]string, len(placed))
+		noted := ctx
+		if notes, ok := source.(interface {
+			NoteLayoutRows(context.Context, []string) context.Context
+		}); ok {
+			noted = notes.NoteLayoutRows(ctx, placed)
+		}
 		placed = slices.DeleteFunc(placed, func(id string) bool {
-			version, err := source.LayoutRowInputRevision(ctx, user, id)
+			version, err := source.LayoutRowInputRevision(noted, user, id)
 			if err != nil {
 				page.unread = page.unread || !errors.Is(err, core.ErrNotFound)
 				return true

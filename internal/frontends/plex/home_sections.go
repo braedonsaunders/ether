@@ -798,7 +798,7 @@ func singlePinHomeClient(pr *Request) bool { return plexWebClient(pr) }
 // Plex Web also uses the unpinned single-library form of /hubs/promoted
 // for the library's Recommended tab.
 func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
-	ctx := withStoredPolicy(r.Context())
+	ctx := withHomeWindows(withStoredPolicy(r.Context()))
 	pr := FromContext(ctx)
 	q := r.URL.Query()
 	count := countParam(r, 12)
@@ -1130,6 +1130,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 				if !ok {
 					continue
 				}
+				noteHomeCollections(secCtx, []frontend.Hub{view})
 				if promotedOnly {
 					view.Promoted = true
 				}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -116,6 +117,14 @@ func (s *Service) layoutRowKeys(ctx context.Context, user *core.User, row *specR
 	_, hasScopes := core.CollectionRowScopesFrom(ctx)
 	if !wholePool && core.PublishedCollectionReads(ctx) && !hasScopes && s.plainMemberViewer(user) && s.plainPersistedMembers(row) {
 		return s.mirror.CollectionMemberPrefix(rctx, row.id, rowItems+1)
+	}
+	if _, facet := localFacetSpec(row.spec); facet && !wholePool && !hasScopes && windowed(row.spec) {
+		w, err := s.openBeginning(rctx, row, 2*(rowItems+1))
+		if err != nil {
+			return nil, err
+		}
+		keys, _, err := s.firstMembers(rctx, &w, user, rowItems+1, nil)
+		return keys, err
 	}
 	return s.serve(rctx, row, user, !core.PublishedCollectionReads(ctx))
 }
@@ -256,13 +265,40 @@ func titlesForRowKeys(keys []core.RatingKey, byKey map[core.RatingKey]core.Title
 	return out
 }
 
+// NoteLayoutRows reads the definitions of the rows of a page at once, for
+// LayoutRowInputRevision in the same request.
+func (s *Service) NoteLayoutRows(ctx context.Context, ids []string) context.Context {
+	var numbers []int64
+	for _, id := range ids {
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+			numbers = append(numbers, n)
+		}
+	}
+	rows, err := s.readRowsByIDs(ctx, numbers, true)
+	if err != nil || len(rows) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, notedRowsKey{}, rows)
+}
+
+type notedRowsKey struct{}
+
+func (s *Service) notedRow(ctx context.Context, id string) (*specRow, error) {
+	if rows, ok := ctx.Value(notedRowsKey{}).(map[int64]*specRow); ok {
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil && rows[n] != nil {
+			return rows[n], nil
+		}
+	}
+	return s.rowByID(ctx, id)
+}
+
 // LayoutRowInputRevision identifies the saved definition and its access
 // policy. It does not evaluate rules or open a source.
 func (s *Service) LayoutRowInputRevision(ctx context.Context, user *core.User, id string) (string, error) {
 	if strings.HasPrefix(id, "plugin:") {
 		return id, nil
 	}
-	row, err := s.rowByID(ctx, id)
+	row, err := s.notedRow(ctx, id)
 	if err != nil {
 		return "", err
 	}

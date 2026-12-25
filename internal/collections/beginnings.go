@@ -1,0 +1,187 @@
+package collections
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+)
+
+// windowed reports a collection whose first members can be told without the others: its
+// viewer's rules take members out one by one, and nothing puts them in another order.
+func windowed(sp core.CollectionSpec) bool {
+	_, dynamic := etherSource(sp)
+	return !dynamic && !includesFuture(sp) && sp.Sort != "personal" && !rotatingCollection(sp)
+}
+
+// beginning is the part of a collection's members that has been read. A list of a genre
+// or a studio stands in no table, and of a common genre only the first ones are read.
+type beginning struct {
+	row   *specRow
+	set   *memberSet
+	facet string
+	whole bool // set has all of them
+}
+
+func (s *Service) openBeginning(ctx context.Context, row *specRow, n int) (w beginning, err error) {
+	w.row, w.whole = row, true
+	if facet, ok := localFacetSpec(row.spec); ok {
+		w.facet = facet
+		keys, whole, err := s.firstFacetMembers(ctx, facet, n)
+		w.whole = whole
+		w.set = s.newMemberSet(row.spec, keys, nil, s.now(), row.changedAt, "local-facet")
+		return w, err
+	}
+	w.set, err = s.membersFor(ctx, row, true)
+	return w, err
+}
+
+// firstMembers returns the first limit members that are the viewer's, in the order and
+// under the limit of serve, and whether these are all. keep, if set, takes others out.
+func (s *Service) firstMembers(ctx context.Context, w *beginning, user *core.User, limit int, keep func([]core.RatingKey) []core.RatingKey) (keys []core.RatingKey, whole bool, err error) {
+	keys, whole, err = s.membersOf(ctx, w, user, limit, keep)
+	if err != nil || w.whole || whole || len(keys) == limit {
+		return keys, whole, err
+	}
+	// Too few of those are theirs. The whole list is read once, never in steps.
+	all, err := reqmemo.Do(ctx, fmt.Sprintf("collections:facet:%p:%s", s, w.facet), func() ([]core.RatingKey, error) { return s.facetMembers(ctx, w.facet) })
+	if err != nil {
+		return nil, false, err
+	}
+	w.set, w.whole = s.newMemberSet(w.row.spec, all, nil, s.now(), w.row.changedAt, "local-facet"), true
+	return s.membersOf(ctx, w, user, limit, keep)
+}
+
+// membersOf is firstMembers for what is read of them.
+func (s *Service) membersOf(ctx context.Context, w *beginning, user *core.User, limit int, keep func([]core.RatingKey) []core.RatingKey) (keys []core.RatingKey, whole bool, err error) {
+	most := w.row.spec.Limit // of the members that the viewer may see
+	served := 0
+	for from, n := 0, 2*limit; ; from, n = n, 4*n {
+		part := w.set.keys[min(from, len(w.set.keys)):min(n, len(w.set.keys))]
+		snap, err := s.snapshotForServe(ctx, part, false)
+		if err != nil {
+			return nil, false, err
+		}
+		present := make([]core.RatingKey, 0, len(part))
+		for _, key := range part {
+			if snap.entries[key] != nil {
+				present = append(present, key)
+			}
+		}
+		theirs := s.filterForUserWithStatuses(ctx, present, w.set.personalRules(), user, snap, nil, false)
+		if most > 0 && served+len(theirs) >= most {
+			theirs, whole = theirs[:most-served], true
+		}
+		served += len(theirs)
+		if keep != nil {
+			theirs = keep(theirs)
+		}
+		keys = append(keys, theirs...)
+		read := n >= len(w.set.keys)
+		whole = whole || w.whole && read
+		if len(keys) > limit {
+			return keys[:limit], false, nil
+		}
+		if whole || read || len(keys) == limit {
+			return keys, whole, nil
+		}
+	}
+}
+
+// CollectionSelectionWindows reads the first limit titles of several collections, as
+// CollectionSelectionRows has them, without the rest: a row of Home shows a dozen of what
+// can be thousands. The reads are shared. A collection whose beginning can't be told
+// without the rest is not in the result.
+func (s *Service) CollectionSelectionWindows(ctx context.Context, user *core.User, keys []core.RatingKey, limit int) (map[core.RatingKey]core.CollectionWindow, error) {
+	type asked struct {
+		key     core.RatingKey
+		section core.MediaType
+		window  beginning
+		first   []core.RatingKey
+		whole   bool
+	}
+	var want []*asked
+	var ids []int64
+	for _, key := range keys {
+		if key.Kind() != core.KindSmart || key.IsEphemeral() {
+			continue
+		}
+		base, section := s.collectionSection(ctx, key)
+		want = append(want, &asked{key: key, section: section, window: beginning{}})
+		ids = append(ids, base.TMDB())
+	}
+	rows, err := s.rowsByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	var stored []*specRow
+	theirs := want[:0]
+	for i, a := range want {
+		row := rows[ids[i]]
+		if row == nil || !visible(row, user) || !windowed(row.spec) || a.section != "" && row.spec.MediaType != MediaMixed {
+			continue
+		}
+		a.window.row = row
+		stored = append(stored, row)
+		theirs = append(theirs, a)
+	}
+	if err := s.preloadMembers(ctx, stored); err != nil {
+		return nil, err
+	}
+	var beginnings []core.RatingKey
+	for _, a := range theirs {
+		if a.window, err = s.openBeginning(ctx, a.window.row, 2*limit); err != nil {
+			return nil, err
+		}
+		beginnings = append(beginnings, a.window.set.keys[:min(2*limit, len(a.window.set.keys))]...)
+	}
+	if s.servedEntries(ctx, false) != nil {
+		// firstMembers finds them read.
+		if _, err := s.snapshotForServe(ctx, uniqueKeys(beginnings), false); err != nil {
+			return nil, err
+		}
+	}
+	var shown []core.RatingKey
+	for _, a := range theirs {
+		var keep func([]core.RatingKey) []core.RatingKey
+		if a.section != "" {
+			keep = func(keys []core.RatingKey) []core.RatingKey { return s.sectionKeysFor(ctx, keys, a.section) }
+		}
+		if a.first, a.whole, err = s.firstMembers(ctx, &a.window, user, limit, keep); err != nil {
+			return nil, err
+		}
+		shown = append(shown, a.first...)
+	}
+	titles, err := s.serveMemberTitles(ctx, uniqueKeys(shown), false)
+	if err != nil {
+		return nil, err
+	}
+	byKey := make(map[core.RatingKey]core.Title, len(titles))
+	for _, title := range titles {
+		byKey[title.Key] = title
+	}
+	out := make(map[core.RatingKey]core.CollectionWindow, len(theirs))
+	for _, a := range theirs {
+		items := make([]core.Title, 0, len(a.first))
+		for _, key := range a.first {
+			if title, ok := byKey[key]; ok {
+				items = append(items, title)
+			}
+		}
+		out[a.key] = core.CollectionWindow{Items: items, Whole: a.whole}
+	}
+	return out, nil
+}
+
+func uniqueKeys(keys []core.RatingKey) []core.RatingKey {
+	seen := make(map[core.RatingKey]bool, len(keys))
+	out := make([]core.RatingKey, 0, len(keys))
+	for _, key := range keys {
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	return out
+}

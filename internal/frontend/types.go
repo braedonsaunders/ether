@@ -89,6 +89,7 @@ const (
 // Home hub values stay owned by core. Adapters render hubs through these
 // aliases.
 type Hub = core.Hub
+type CollectionWindow = core.CollectionWindow
 type HubContext = core.HubContext
 type HomeSituation = core.HomeSituation
 

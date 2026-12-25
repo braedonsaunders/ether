@@ -2,9 +2,11 @@ package collections
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -30,6 +32,21 @@ func facetFilter(d store.Dialect, facet string) (string, []any) {
 func (s *Service) facetMembers(ctx context.Context, facet string) ([]core.RatingKey, error) {
 	where, args := facetFilter(store.DialectOf(s.db), facet)
 	return s.mirror.KeysWhere(ctx, where, args, true)
+}
+
+// firstFacetMembers reads at least the first n of facetMembers. whole says that these are
+// all of them.
+func (s *Service) firstFacetMembers(ctx context.Context, facet string, n int) (keys []core.RatingKey, whole bool, err error) {
+	typ, rest, _ := strings.Cut(facet, "|")
+	if field, value, _ := strings.Cut(rest, "|"); field == "genre" {
+		pred, args := store.FoldShadowInSQL(store.DialectOf(s.db), "f.genre", "f.genre_fold", []string{value})
+		if keys, ok, err := s.mirror.MostPopularOfGenre(ctx, typ, pred, args, n); ok || err != nil {
+			return keys, false, err
+		}
+	}
+	// A page asks for it again when the first ones are not its viewer's.
+	keys, err = reqmemo.Do(ctx, fmt.Sprintf("collections:facet:%p:%s", s, facet), func() ([]core.RatingKey, error) { return s.facetMembers(ctx, facet) })
+	return keys, true, err
 }
 
 // facetCount is the number of a local facet collection's members.

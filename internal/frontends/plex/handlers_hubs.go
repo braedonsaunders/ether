@@ -391,7 +391,14 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 	if generated && preview <= 0 && h.PublishedItems != nil {
 		preview = len(h.Items)
 	}
-	if pinned && h.Key != 0 && !h.Key.IsEphemeral() && s.collections() != nil {
+	windowed := false // the page is the beginning of a collection
+	if pinned && !hc.pageItems {
+		var window homeWindow
+		if window, windowed = s.homeWindow(ctx, pr, h, hc.visible); windowed {
+			page, h.More = window.titles, !window.whole
+		}
+	}
+	if !windowed && pinned && h.Key != 0 && !h.Key.IsEphemeral() && s.collections() != nil {
 		if c, err := s.collectionRaw(ctx, pr.User, h.Key); err == nil && !c.Upcoming {
 			size := int(^uint(0) >> 1)
 			if hc.visible > 0 && !hc.pageItems {
@@ -404,7 +411,7 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 			}
 		}
 	}
-	snapshotPending := generation == "" && (pinned || generated) && (!h.More || h.PublishedItems != nil)
+	snapshotPending := !windowed && generation == "" && (pinned || generated) && (!h.More || h.PublishedItems != nil)
 	// Shared rows publish only after the screen's availability batch has
 	// admitted their full membership, including cards beyond the preview.
 	batchSnapshot := snapshotPending && h.Key == 0 && !isWatchlist && !detailCollection && !local && !hc.pageItems
@@ -430,6 +437,9 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 	}
 	if batchSnapshot {
 		page = buildSnapshotItems()
+	} else if windowed {
+		page = s.openableTitlesWith(withShelfMembers(withStoredPolicy(ctx), page), vis, pr.User, page, true)
+		opts.availabilityInSQL = true
 	} else if generation == "" {
 		page = build()
 	} else {
@@ -452,7 +462,7 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 		h.More = true
 	}
 	total := 0
-	frozen := generation != ""
+	frozen := generation != "" || windowed
 	if hc.pageItems {
 		if frozen || isWatchlist {
 			ctx = withShelfMembers(ctx, page)
@@ -477,7 +487,7 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 			page = page[start:end]
 		}
 	}
-	if frozen && canonicalTotal != nil && h.Key.Kind() == frontend.KindSmart && !h.Key.IsEphemeral() {
+	if frozen && !windowed && canonicalTotal != nil && h.Key.Kind() == frontend.KindSmart && !h.Key.IsEphemeral() {
 		if details, err := s.collectionSelectionDetails(ctx, h.Key, page); err == nil {
 			page = details
 		}
@@ -1303,6 +1313,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	}
 	hc := s.hubContext(pr, 0)
 	mc := hubContainer()
+	ctx = withHomeWindows(ctx)
 	var hubs []frontend.Hub
 	outcome := homeComplete
 	if s.recommender() != nil && wholeHome(ctx) {
@@ -1356,6 +1367,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		specs = append(specs, hubSpec{Hub: hub})
 		candidates = append(candidates, hubCandidates(hub)...)
 	}
+	noteHomeCollections(ctx, hubs)
 	for _, spec := range progress {
 		if !spec.membershipChecked {
 			candidates = append(candidates, spec.Items...)

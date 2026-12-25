@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // SnapshotWhere is SnapshotAt for the browsable titles that also satisfy
@@ -134,6 +135,39 @@ func (m *Mirror) KeysWhere(ctx context.Context, predicate string, args []any, by
 		query += ` ORDER BY t.popularity DESC, t.key`
 	}
 	return m.snapshotCandidateKeys(ctx, query, args...)
+}
+
+// genreWalk is how many titles are looked at to find the most popular ones of a genre. A
+// genre with fewer titles is read whole.
+const genreWalk = 2000
+
+// MostPopularOfGenre reads the first n keys that KeysWhere has for the titles of a type
+// with a genre, by popularity, without the others: a common genre is a third of the
+// catalogue, and sorting it reads all of it. genre is the condition on catalog_genres f. ok
+// is false when they can't be found that way, and then the whole genre has to be read.
+func (m *Mirror) MostPopularOfGenre(ctx context.Context, media, genre string, args []any, n int) (keys []core.RatingKey, ok bool, err error) {
+	var found int
+	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_genres f WHERE `+genre+` LIMIT ?) counted`,
+		append(slices.Clone(args), genreWalk+1)...).Scan(&found); ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	} else if err != nil || found <= genreWalk {
+		return nil, false, nil
+	}
+	// The titles in their order, each asked for its genre, until n are found. SQLite would
+	// sort all of them by itself, or start at the genre.
+	hint := ""
+	if store.DialectOf(m.db) != store.Postgres {
+		hint = " INDEXED BY " + titlePopularIndex
+	}
+	keys, err = m.snapshotCandidateKeys(ctx, `SELECT x.key FROM (
+ SELECT t.key,t.popularity FROM catalog_titles t`+hint+` WHERE `+mirrorBrowsableWhere+` AND t.type=? ORDER BY t.popularity DESC,t.key LIMIT ?) x
+WHERE EXISTS (SELECT 1 FROM catalog_genres f WHERE f.key=x.key AND `+genre+`) ORDER BY x.popularity DESC,x.key LIMIT ?`,
+		append(append([]any{media, genreWalk}, args...), n)...)
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	// Without the index, which an update may still build, the genre is read whole.
+	return keys, err == nil && len(keys) == n, nil
 }
 
 // CountWhere counts the browsable titles that satisfy predicate.
