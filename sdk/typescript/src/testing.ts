@@ -162,6 +162,8 @@ export interface MockHostState {
   kinds: Map<string, import("./types.ts").KindItem[]>;
   /** External IDs hidden by mock library Rules, keyed by kind (#615). */
   kindHiddenIds: Map<string, Set<string>>;
+  /** What kinds.delete with keepTouched leaves, by kind. */
+  kindTouchedIds: Map<string, Set<string>>;
   /** Optional custom predicate simulating library Rules + viewer policy (#615). */
   kindPolicyFilter?: (kind: string, item: import("./types.ts").KindItem) => boolean;
   sources: import("./types.ts").SourceCandidate[];
@@ -217,6 +219,7 @@ export function createMockHostClient(initial?: Partial<MockHostState>): MockHost
     collections: initial?.collections ?? [],
     kinds: initial?.kinds ?? new Map(),
     kindHiddenIds: initial?.kindHiddenIds ?? new Map(),
+    kindTouchedIds: initial?.kindTouchedIds ?? new Map(),
     kindPolicyFilter: initial?.kindPolicyFilter,
     sources: initial?.sources ?? [],
     sourceIndexers: initial?.sourceIndexers,
@@ -491,12 +494,15 @@ export function createMockHostClient(initial?: Partial<MockHostState>): MockHost
         state.kinds.set(kind, [...kept.values()]);
         return items.length;
       },
-      delete: (kind, externalIds) => {
-        const drop = new Set(externalIds);
+      delete: (kind, externalIds, opts) => {
+        const touched = opts?.keepTouched ? state.kindTouchedIds.get(kind) : undefined;
+        const kept = externalIds.filter((id) => touched?.has(id));
+        const drop = new Set(externalIds.filter((id) => !touched?.has(id)));
         state.kinds.set(
           kind,
           (state.kinds.get(kind) ?? []).filter((it) => !drop.has(it.id)),
         );
+        return { kept };
       },
       items: (kind, cursor = "", limit = 200) => {
         const all = state.kinds.get(kind) ?? [];

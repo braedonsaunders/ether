@@ -1251,18 +1251,6 @@ func runPerfScaleWithSeed(t *testing.T, name string, scale perfharness.Scale, qu
 		// Plex only exposes the guide to servers with an entitled owner.
 		// Use the matrix's offline Plex account on the serving App only.
 		options.plextvHTTP = &http.Client{Transport: perfMatrixPlexTV{}}
-		cfg, err := config.Open(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = cfg.Update(func(c *config.Config) error {
-			c.Plex.Token, c.Plex.Claimed = "fixture-plex-owner", true
-			return nil
-		})
-		cfg.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
 	}
 	a, err = New(ctx, options)
 	if err != nil {
@@ -1270,6 +1258,14 @@ func runPerfScaleWithSeed(t *testing.T, name string, scale perfharness.Scale, qu
 	}
 	defer a.Close()
 	if live {
+		// Through the App: with PostgreSQL the settings are in the database, and
+		// what config.json says about the account is not read.
+		if err := a.cfg.Update(func(c *config.Config) error {
+			c.Plex.Token, c.Plex.Claimed = "fixture-plex-owner", true
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if err := a.registrar.RefreshOwner(ctx); err != nil {
 			t.Fatalf("%s: refresh fixture Plex subscription: %v", name, err)
 		}

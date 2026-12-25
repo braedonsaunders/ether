@@ -561,14 +561,15 @@ func auc(scores []float64, positive []bool) float64 {
 
 // ---- data and persistence ---------------------------------------------------------
 
-// loadExamples reads the most recent labelled serve items, oldest first.
-func loadExamples(ctx context.Context, db *sql.DB, limit int) ([]rankExample, int, error) {
+// loadExamples reads the most recent labelled serve items, oldest first. What Home
+// showed before since is no example any more (homeRankItem.Expires).
+func loadExamples(ctx context.Context, db *sql.DB, since time.Time, limit int) ([]rankExample, int, error) {
 	rows, err := db.QueryContext(ctx, `SELECT i.first_at, i.user_id, i.surface, i.kind, i.row_pos, i.item_pos, i.baseline, i.fv, i.features,
 		i.label, COALESCE(p.completed, 0), COALESCE(p.abandoned, 0), COALESCE(p.max_fraction, 0), p.id IS NOT NULL
 		FROM personalize_rank_samples i
 		LEFT JOIN personalize_plays p ON p.id = i.play_id AND i.label = 1
-		WHERE i.label IN (0, 1)
-		ORDER BY i.first_at DESC, i.serve_id DESC, i.observation, i.row_pos, i.item_pos LIMIT ?`, limit)
+		WHERE (i.serve_id > 0 OR i.serve_id <= ?) AND i.label IN (0, 1)
+		ORDER BY i.first_at DESC, i.serve_id DESC, i.observation, i.row_pos, i.item_pos LIMIT ?`, -homeWindowsSince(since), limit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -617,12 +618,17 @@ func loadExamples(ctx context.Context, db *sql.DB, limit int) ([]rankExample, in
 	return out, total, nil
 }
 
+// examplesSince is when the oldest example can have been shown.
+func (rs *rankerState) examplesSince(now time.Time) time.Time {
+	return now.Add(-rs.opts.Retention - 24*time.Hour)
+}
+
 type rankOutcomes struct {
 	revision int64
 	labels   int
 }
 
-func readRankOutcomes(ctx context.Context, db *sql.DB) (rankOutcomes, error) {
+func readRankOutcomes(ctx context.Context, db *sql.DB, since time.Time) (rankOutcomes, error) {
 	var o rankOutcomes
 	err := db.QueryRowContext(ctx, `SELECT revision + packed.labels + packed.rewards, o.labels + packed.labels
 	  FROM personalize_ranker_outcomes o CROSS JOIN (
@@ -631,8 +637,8 @@ func readRankOutcomes(ctx context.Context, db *sql.DB) (rankOutcomes, error) {
 	      CASE WHEN p.max_fraction >= 0.5 THEN 8 ELSE 0 END
 	      ELSE 0 END),0) AS rewards
 	    FROM personalize_rank_samples i LEFT JOIN personalize_plays p ON p.id=i.play_id
-	    WHERE i.serve_id<0 AND i.label IN (0,1)
-	  ) packed WHERE o.id=1`).Scan(&o.revision, &o.labels)
+	    WHERE i.serve_id<=? AND i.label IN (0,1)
+	  ) packed WHERE o.id=1`, -homeWindowsSince(since)).Scan(&o.revision, &o.labels)
 	return o, err
 }
 
@@ -685,7 +691,7 @@ func (e *Engine) trainRanker(ctx context.Context, manual bool) error {
 	defer rs.trainMu.Unlock()
 	now := e.now()
 	if !manual {
-		outcomes, err := readRankOutcomes(ctx, rs.db)
+		outcomes, err := readRankOutcomes(ctx, rs.db, rs.examplesSince(now))
 		if err != nil || !rs.shouldTrain(outcomes, now) {
 			return err
 		}
@@ -694,13 +700,13 @@ func (e *Engine) trainRanker(ctx context.Context, manual bool) error {
 	if _, err := finalizeNegatives(ctx, rs.db, now); err != nil {
 		return err
 	}
-	outcomes, err := readRankOutcomes(ctx, rs.db)
+	outcomes, err := readRankOutcomes(ctx, rs.db, rs.examplesSince(now))
 	if err != nil {
 		return err
 	}
 	// Read the revision first. Changes committed during the read or fit
 	// will remain eligible for the next run even if some are fitted here.
-	xs, _, err := loadExamples(ctx, rs.db, rankMaxExamples)
+	xs, _, err := loadExamples(ctx, rs.db, rs.examplesSince(now), rankMaxExamples)
 	if err != nil {
 		return err
 	}

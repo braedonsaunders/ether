@@ -118,6 +118,8 @@ func (s Source) ArtPath(ctx context.Context, req frontend.ArtworkRequest, elemen
 			}
 			member := req
 			member.Item = k
+			// A member its plugin has hidden shows in no list, so not here.
+			ctx := core.WithPluginDiscovery(ctx)
 			// Episodes often only have a still of their own. Use the
 			// normal title selection to inherit the show's poster.
 			want := "poster"

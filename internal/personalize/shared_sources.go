@@ -46,7 +46,11 @@ func (b *builder) sharedBrowseKey(q core.BrowseQuery) string {
 	if f := b.e.opts.CatalogRulesRevision; f != nil && f(&b.user) != 0 {
 		return ""
 	}
-	return fmt.Sprintf("%d:%+v", b.e.libraryCandidateSource().catalogue, q)
+	key := fmt.Sprintf("%d:%+v", b.e.libraryCandidateSource().catalogue, q)
+	if b.library != 0 {
+		key = fmt.Sprintf("library:%+v:%d:%s", b.e.libraryPoolRevision(0, ""), b.library, key)
+	}
+	return key
 }
 
 // policyEpoch is read once per build: one indexed point read.

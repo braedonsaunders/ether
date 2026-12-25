@@ -547,9 +547,13 @@ type Host struct {
 	VirtualPaths       VirtualPaths
 	LibraryScanner     LibraryScanner
 	Sessions           Sessions
-	LastPlayedSource   LastPlayedSourceReader
-	SourceOffers       SourceOffers
-	VersionHandles     VersionHandles
+	// ForwardSession answers a request by the server of the cluster that holds
+	// the playback session with this ID. False without an error: nobody does, or
+	// it belongs to another frontend.
+	ForwardSession   func(http.ResponseWriter, *http.Request, string) (bool, error)
+	LastPlayedSource LastPlayedSourceReader
+	SourceOffers     SourceOffers
+	VersionHandles   VersionHandles
 	// Editions lists locally probed copies of one title. It is empty when the
 	// process has no local media manifest, and it must not search the network.
 	Editions Editions

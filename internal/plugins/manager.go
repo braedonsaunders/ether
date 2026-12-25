@@ -64,6 +64,7 @@ type Backends struct {
 	KindUpsertStats      func(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (KindUpsertResult, error)
 	KindUpsertUndo       func(ctx context.Context, pluginID, kindKey string, items []core.KindItem, snapshotPrevious bool) (KindUpsertUndo, error)
 	KindDelete           func(ctx context.Context, pluginID, kindKey string, externalIDs []string) error
+	KindDeleteUntouched  func(ctx context.Context, pluginID, kindKey string, externalIDs []string) (kept []string, err error)
 	KindItems            func(ctx context.Context, pluginID, kindKey, cursor string, limit int) (core.KindPage, error)
 	KindItemsByID        func(ctx context.Context, pluginID, kindKey string, externalIDs []string) ([]core.KindItem, error)
 	KindItemCount        func(ctx context.Context, pluginID string) (int, error)

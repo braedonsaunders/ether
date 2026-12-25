@@ -71,7 +71,7 @@ func TestJumpAheadOfReserve(t *testing.T) {
 						const from, length = 64 << 20, 32 << 20
 						window := new(core.WarmReadWindow)
 						window.Observe(from)
-						go func() { _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
+						go func() { _, _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
 						time.Sleep(time.Second)
 						pos := from + 1<<20 + behind<<20
 						rctx, done := src.WithDirectRange(ctx, pos, length)

@@ -396,6 +396,10 @@ type BrowseQuery struct {
 	// VoteCountSample reads the ordered popularity window for a rating
 	// threshold. Its rows are for sampling vote counts, not for display.
 	VoteCountSample bool
+	// GenreWindow reads the most popular or newest titles of the filter's
+	// one genre, whatever its case, or of anime, for a row. A genre with few
+	// titles is read from its own index, not searched for in the library.
+	GenreWindow bool
 }
 
 // ListRows asks a key-ordered Browse page for a whole-library export's rows:

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
@@ -15,8 +16,9 @@ import (
 // don't serve as asked (another window, a pinned genre) or whose titles
 // come from chosen libraries (a combined row over some libraries, or one
 // row per library). They are built from the viewer's model rows, owner
-// rows and cached TMDB lists, so a request does no more work than the
-// page asks for, bounded by the row count and MaxRowsPerLibraryRow.
+// rows, cached TMDB lists and short reads of a genre (genre_rows.go), so a
+// request does no more work than the page asks for, bounded by the row
+// count and MaxRowsPerLibraryRow.
 
 // pageRowListLen is how many titles a chart row built for a page reads
 // from a TMDB list per media type.
@@ -80,6 +82,7 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 	batchRecent := ctx.Value(libraryRowFactBatchKey{}) == true || core.LiveApp(ctx) == "vela" || core.LiveApp(ctx) == "plex"
 	var recent map[*rule][]homeRecentWindow
 	var addedRows []*candRow
+	genres := e.genreRows(ctx, user, m)
 	defer func() {
 		out = e.completeShowCounts(completeAddedCounts, out, addedRows)
 	}()
@@ -128,13 +131,20 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 			resolved.Source = core.RowSource{Kind: SourceCollection, Params: map[string]string{"collection": r.seasonalCollection}}
 			fill = &resolved
 		}
-		base := e.pageRowBase(ctx, fill, m, owner, r.Look.HideWatched)
-		if base == nil {
-			continue
+		general := sync.OnceValue(func() *pageRowBase { return e.pageRowBase(ctx, fill, m, owner, r.Look.HideWatched) })
+		baseIn := func(lib core.PageLibrary) *pageRowBase {
+			if base := genres.row(fill.Source, lib); base != nil {
+				return base
+			}
+			return general()
 		}
 		if pl.key != core.PageHome || len(row.Scope.Libraries) == 0 && !row.Scope.PerLibrary {
 			// A library page's rows draw from that library (the assembly's
 			// library gate); a Home row over "any library" is the pool.
+			base := baseIn(pl.shownLibrary(library, section))
+			if base == nil {
+				continue
+			}
 			out = append(out, pageCandRow(r, base, base.items, "", row.ID, e.sourceTitle(row.Source.Kind)))
 			continue
 		}
@@ -147,6 +157,10 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 				if len(scopedLibrary) > 0 && scopedLibrary[0] != 0 && scopedLibrary[0] != lib.ID {
 					continue
 				}
+				base := baseIn(lib)
+				if base == nil {
+					continue
+				}
 				items := e.libraryItems(ctx, base, lib, row.Source.Kind, plugin)
 				if len(items) == 0 {
 					continue
@@ -155,9 +169,15 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 			}
 			continue
 		}
+		var base *pageRowBase
 		var items []candItem
 		seen := map[core.RatingKey]bool{}
 		for _, lib := range libs {
+			own := baseIn(lib)
+			if own == nil {
+				continue
+			}
+			base = own
 			for _, it := range e.libraryItems(ctx, base, lib, row.Source.Kind, plugin) {
 				if !seen[it.t.Key] {
 					seen[it.t.Key] = true
@@ -165,7 +185,7 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 				}
 			}
 		}
-		if base.source == core.RowSourceOwner && base.keepOrder {
+		if len(items) > 0 && base.source == core.RowSourceOwner && base.keepOrder {
 			ordered := make([]candItem, 0, len(items))
 			if base.scoped != nil {
 				for _, title := range base.scoped.Titles {
@@ -383,6 +403,20 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 		c.source = core.RowSourceEngine
 	}
 	return c
+}
+
+// shownLibrary is the library whose page is asked for, or whose part of Home.
+// It has no ID for the whole Home.
+func (pl *pagePlan) shownLibrary(id core.LibraryID, section core.MediaType) core.PageLibrary {
+	if page, _, ok := pl.key.Library(); ok {
+		id = page
+	}
+	lib := pl.libraries[id]
+	lib.ID = id
+	if lib.MediaType == "" {
+		lib.MediaType = section
+	}
+	return lib
 }
 
 // scopeLibraries are the libraries a Home row draws from: the row's own

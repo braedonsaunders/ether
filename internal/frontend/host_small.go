@@ -95,6 +95,9 @@ func SQLPlaceholders(n int) string {
 	return store.Placeholders(n)
 }
 
+// DatabaseBusy reports that err only says another write held the database.
+func DatabaseBusy(err error) bool { return store.IsDatabaseWriteContention(err) }
+
 // PostgresDatabase reports whether db is a PostgreSQL store.
 func PostgresDatabase(db *sql.DB) bool { return store.DialectOf(db) == store.Postgres }
 

@@ -748,7 +748,14 @@ export interface EtherHost {
   /** Content-kind host services (hosted, remote, and mock clients provide them). */
   kinds?: {
     upsert(kind: string, items: import("./types.ts").KindItem[]): MaybePromise<number>;
-    delete(kind: string, externalIds: string[]): MaybePromise<void>;
+    /**
+     * Removes items, with everything in them. Pass `keepTouched: true` when you remove
+     * titles that could still be played: an item stays when any viewer has a favourite, a
+     * rating, a playlist entry or a resume position on it or on something in it. `kept` has
+     * those of `externalIds` that stay. It is missing from an Ether that doesn't know the
+     * option and has removed them all.
+     */
+    delete(kind: string, externalIds: string[], opts?: { keepTouched?: boolean }): MaybePromise<{ kept?: string[] }>;
     items(kind: string, cursor?: string, limit?: number): MaybePromise<import("./types.ts").KindPage>;
     /** Returns the subset of external IDs (max 500) allowed by the library's Rules for the requesting adapter viewer (#615). */
     visible(kind: string, ids: string[], viewerToken?: string): MaybePromise<string[]>;
@@ -885,7 +892,7 @@ interface GlobalEtherBindings {
     };
     kinds?: {
       upsert: (kind: string, items: import("./types.ts").KindItem[]) => { accepted: number } | number;
-      delete: (kind: string, externalIds: string[]) => void;
+      delete: (kind: string, externalIds: string[], opts?: { keepTouched?: boolean }) => { kept?: string[] } | null | void;
       items: (kind: string, cursor?: string, limit?: number) => import("./types.ts").KindPage;
       visible: (kind: string, ids: string[]) => string[];
       browse: (kind: string, query?: import("./types.ts").KindBrowseQuery) => import("./types.ts").KindPage;
@@ -1251,12 +1258,11 @@ export function createHostedClient(): EtherHost {
         const r = callHost<{ accepted: number }>("kinds.upsert", [kind, items]);
         return r?.accepted ?? 0;
       },
-      delete(kind, externalIds) {
-        if (g.ether?.kinds?.delete) {
-          g.ether.kinds.delete(kind, externalIds);
-          return;
-        }
-        callHost("kinds.delete", [kind, externalIds]);
+      delete(kind, externalIds, opts = {}) {
+        const r = g.ether?.kinds?.delete
+          ? g.ether.kinds.delete(kind, externalIds, opts)
+          : callHost<{ kept?: string[] } | null>("kinds.delete", [kind, externalIds, opts]);
+        return r || {};
       },
       items(kind, cursor = "", limit = 200) {
         if (g.ether?.kinds?.items) {
@@ -1652,8 +1658,9 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         const r = await callJson<{ accepted: number }>("POST", `/ether/plugin-host/kinds/${encodeURIComponent(kind)}/upsert`, { items });
         return r?.accepted ?? 0;
       },
-      async delete(kind, externalIds) {
-        await callJson("POST", `/ether/plugin-host/kinds/${encodeURIComponent(kind)}/delete`, { externalIds });
+      async delete(kind, externalIds, opts = {}) {
+        const r = await callJson<{ kept?: string[] }>("POST", `/ether/plugin-host/kinds/${encodeURIComponent(kind)}/delete`, { externalIds, ...opts });
+        return r?.kept ? { kept: r.kept } : {};
       },
       async items(kind, cursor = "", limit = 200) {
         return (await callJson("GET", `/ether/plugin-host/kinds/${encodeURIComponent(kind)}/items?cursor=${encodeURIComponent(cursor)}&limit=${limit}`)) ?? { items: [] };

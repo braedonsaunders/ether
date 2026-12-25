@@ -535,6 +535,13 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 			label = quality.MoreVersionsLabel(pr.RowLocale)
 		}
 		m := buildMediaVariant(t, v, stamp, id, file, label)
+		var previewSession *frontend.PlaySession
+		if ps != nil && ps.Resolution != nil && (id == infoTarget || probedAuto) {
+			previewSession = ps
+		}
+		if v.ID != frontend.MoreVersionsSelector && v.Availability != frontend.VersionUnavailable && s.canAdvertiseVariantPreview(ctx, pr, v.Info, previewSession) {
+			m.Part[0].Indexes = "sd"
+		}
 		if externalFacts.ExternalProbe {
 			m.Part[0].Size = externalFacts.FileSize
 		}

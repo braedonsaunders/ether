@@ -534,6 +534,18 @@ func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core
 	return out, nil
 }
 
+// pluginLibraryRow is the plugin library whose own row hubID names, "plugin:<library>:…",
+// and 0 for any other: a list of a plugin is "plugin:<plugin>/<list>", on any page.
+func pluginLibraryRow(hubID string) core.LibraryID {
+	rest, ok := strings.CutPrefix(hubID, "plugin:")
+	if !ok {
+		return 0
+	}
+	view, _, _ := strings.Cut(rest, ":")
+	id, _ := strconv.ParseInt(view, 10, 64)
+	return core.LibraryID(id)
+}
+
 // editedEtherSpec finds the configured collection for a specific generated
 // shelf. A plain built-in has the same pipeline as Ether's original row.
 func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *pagePlan, row core.HomeRow) *core.CollectionSpec {
@@ -550,9 +562,7 @@ func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *p
 		shelf = src.Param("shelf", shelf)
 		library := row.Library
 		if library == 0 {
-			view, _, _ := strings.Cut(strings.TrimPrefix(row.HubID, "plugin:"), ":")
-			id, _ := strconv.ParseInt(view, 10, 64)
-			library = core.LibraryID(id)
+			library = pluginLibraryRow(row.HubID)
 		}
 		var libraries []core.LibraryID
 		if library != 0 {
@@ -561,6 +571,13 @@ func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *p
 		id = shelfCollectionID(e.shelfPlugin(ctx, pl.page.Key, libraries, shelf), shelf)
 	}
 	sp := cs.EtherRowSpec(ctx, id)
+	if sp != nil && src.Kind != SourceShelf && pluginLibraryRow(row.HubID) != 0 && slices.Equal(sp.ContentScope, []string{"movie", "show"}) {
+		// Films and shows are what a built-in row has unless the owner says otherwise.
+		// In a plugin's library that would leave nothing. Its shelves have a scope of their own.
+		all := *sp
+		all.ContentScope = []string{"all"}
+		sp = &all
+	}
 	if sp == nil || sp.HasUnrestrictedRowContent() && len(sp.Rules)+len(sp.Exclude)+len(sp.ExcludeKeys) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
 		sp.Rotate == nil {
 		return nil

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -26,7 +27,7 @@ func HostShared(path string) (bool, error) {
 		return false, err
 	}
 	defer dir.Close()
-	return storageFor(dir).hostShared, nil
+	return storageOf(dir).hostShared, nil
 }
 
 func hostSharedFilesystem(name string) bool {
@@ -44,7 +45,21 @@ func DeferMediaProbe(path string) (bool, error) {
 		return false, err
 	}
 	defer dir.Close()
-	return storageFor(dir).volatile, nil
+	return storageOf(dir).volatile, nil
+}
+
+// assumedDisk is the folder AssumeDisk named, set before any test runs.
+var assumedDisk string
+
+// AssumeDisk is for the tests of a package. Files below folder count as files on
+// an ordinary disk, also where that is a tmpfs or a container's overlay.
+func AssumeDisk(folder string) { assumedDisk = filepath.Clean(folder) + string(filepath.Separator) }
+
+func storageOf(dir *os.File) storage {
+	if assumedDisk != "" && strings.HasPrefix(dir.Name(), assumedDisk) {
+		return storage{}
+	}
+	return storageFor(dir)
 }
 
 // Only persist the digest. SMB mount sources can include account names.

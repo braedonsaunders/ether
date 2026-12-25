@@ -114,8 +114,9 @@ func (s *lazyStreams) Warm(ctx context.Context, credential string, req frontend.
 	if viewer, err = s.broker.confirmPreview(ctx, viewer, req.Caps, true); err != nil {
 		return
 	}
-	title, err := s.broker.deps.MediaLookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
-	if err != nil || title == nil || title.Key != req.Item || s.broker.titleUnreleased(ctx, title) {
+	liveCtx := core.WithLiveApp(ctx, string(req.Protocol))
+	title, err := s.broker.deps.MediaLookup(liveCtx, viewer, req.Device, req.Item)
+	if err != nil || title == nil || title.Key != req.Item || s.broker.titleUnreleased(ctx, title) || s.broker.startAllowed(liveCtx, viewer, title) != nil {
 		return
 	}
 	// Plan keys and profiles the later Prepare with the broker's caps, not
@@ -212,11 +213,15 @@ func (s *lazyStreams) issueOutput(ctx context.Context, credential string, req fr
 		if viewer, err = confirm(ctx, viewer, req.Caps); err != nil {
 			return "", core.ErrUnauthorized
 		}
-		lookup := s.broker.deps.MediaLookup
+		lookup, starts := s.broker.deps.MediaLookup, true
 		if activeReuse && s.broker.deps.CurrentMediaLookup != nil && s.broker.activeLazyBinding(lazyHash(token), viewer.ID, s.protocol, req.Device.ID) {
-			lookup = s.broker.deps.CurrentMediaLookup
+			lookup, starts = s.broker.deps.CurrentMediaLookup, false
 		}
-		title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
+		liveCtx := core.WithLiveApp(ctx, string(req.Protocol))
+		title, err := lookup(liveCtx, viewer, req.Device, req.Item)
+		if err == nil && title != nil && starts {
+			err = s.broker.startAllowed(liveCtx, viewer, title)
+		}
 		if err != nil || title == nil || title.Key != req.Item || s.broker.titleUnreleased(ctx, title) {
 			if errors.Is(err, core.ErrUnauthorized) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return "", err
@@ -703,19 +708,23 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		lookup := s.broker.deps.MediaLookup
+		lookup, starts := s.broker.deps.MediaLookup, true
 		s.broker.mu.Lock()
 		existingID := s.broker.lazySessions[binding].id
 		s.broker.mu.Unlock()
 		access := frontend.SessionAccess{Viewer: viewer, Device: req.Device, Protocol: s.protocol}
 		if existingID != "" && s.broker.deps.CurrentMediaLookup != nil {
 			if _, _, err := s.broker.access(ctx, access, existingID); err == nil {
-				lookup = s.broker.deps.CurrentMediaLookup
+				lookup, starts = s.broker.deps.CurrentMediaLookup, false
 			}
 		}
-		title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
+		liveCtx := core.WithLiveApp(ctx, string(req.Protocol))
+		title, err := lookup(liveCtx, viewer, req.Device, req.Item)
 		if err == nil && (title == nil || title.Key != req.Item) {
 			err = core.ErrNotFound
+		}
+		if err == nil && starts {
+			err = s.broker.startAllowed(liveCtx, viewer, title)
 		}
 		if err == nil && s.broker.titleUnreleased(ctx, title) {
 			err = &core.UnreleasedError{Title: title.Title, Date: title.Released}

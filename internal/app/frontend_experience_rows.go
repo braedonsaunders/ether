@@ -523,7 +523,14 @@ func (a *App) experienceAdditionalRows(ctx context.Context, req frontend.RowRequ
 	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() && !personalize.PlexMoviesHomeKeysOnly(ctx) {
 		composer.Live = experienceHomeLive{Service: a.livetv}
 	}
-	return composer.Rows(ctx, req)
+	rows, err := composer.Rows(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if row := a.upcomingEventsRow(ctx, req); row != nil {
+		rows = append(rows, *row)
+	}
+	return rows, nil
 }
 
 // experienceHomeFallback loads the viewer's exclusions and asks Experience for

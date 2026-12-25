@@ -141,7 +141,7 @@ func homeRowTileCSS() string {
 		dashed := id[:8] + "-" + id[8:12] + "-" + id[12:16] + "-" + id[16:17]
 		for _, prefix := range []string{compact, dashed} {
 			selectors = append(selectors,
-				fmt.Sprintf(`.homeSectionsContainer .card[data-type="CollectionFolder"][data-id^="%s"]`, prefix),
+				fmt.Sprintf(`.homeSectionsContainer .card:is([data-type="CollectionFolder"],[data-type="Channel"])[data-id^="%s"]`, prefix),
 				fmt.Sprintf(`.homeSectionsContainer .homeLibraryButton[href*="%s"]`, prefix))
 		}
 	}

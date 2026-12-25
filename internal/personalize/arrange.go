@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -923,6 +924,27 @@ func (e *Engine) homeRowEnabled(ctx context.Context, user *core.User, hc core.Hu
 		return defaultLive && id == KindLive && !pl.saved
 	}
 	return p.active(viewer, hc)
+}
+
+// HomeRowOptions returns the options saved on an app-built row Home shows the
+// viewer now.
+func (e *Engine) HomeRowOptions(ctx context.Context, user *core.User, hc core.HubContext, id string) (map[string]string, bool) {
+	ctx = core.WithCatalogViewer(ctx, user)
+	hc.SectionID = 0
+	if hc.Now.IsZero() {
+		hc.Now = e.now()
+	}
+	hc.Now = hc.Now.In(e.loc)
+	viewer := userID(user)
+	row := core.HomeRow{HubID: id, Kind: hubKind(id)}
+	p := e.homeGatePlan(ctx, viewer, row).match(row)
+	if p == nil || !p.active(viewer, hc) {
+		return nil, false
+	}
+	if p.row == nil {
+		return nil, true
+	}
+	return maps.Clone(p.row.Source.Params), true
 }
 
 // LiveDiscoveryEnabled retains the provider's On Now shelf when the legacy

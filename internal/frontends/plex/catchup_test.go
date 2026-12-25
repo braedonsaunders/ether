@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -77,10 +78,22 @@ func TestGoldenCatchUpHubs(t *testing.T) {
 	live.Item.Programme.Item.EpisodeTitle = "Evening Bulletin"
 	f.srv.setLiveTV(live)
 	hubs := "/hubs/sections/2147483646"
-	checkGolden(t, "catchup_section_hubs", f.get(t, hubs, "X-Plex-Platform", "Roku"))
+	// An airing carries its date in the server's own time zone, and the golden
+	// files hold the UTC one.
+	start := live.Item.Programme.Start
+	golden := func(name string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		local, body := start.In(time.Local).Format("2006-01-02"), rec.Body.String()
+		if !strings.Contains(body, local) {
+			t.Fatalf("%s: no airing dated %s: %s", name, local, body)
+		}
+		rec.Body = bytes.NewBufferString(strings.ReplaceAll(body, local, start.UTC().Format("2006-01-02")))
+		checkGolden(t, name, rec)
+	}
+	golden("catchup_section_hubs", f.get(t, hubs, "X-Plex-Platform", "Roku"))
 	live.Item.Watch.ViewOffset = 10 * time.Minute
-	checkGolden(t, "catchup_section_resume_hubs", f.get(t, hubs, jsonAccept...))
-	checkGolden(t, "catchup_section_resume_items", f.get(t, hubs+"/continueWatching/items", jsonAccept...))
+	golden("catchup_section_resume_hubs", f.get(t, hubs, jsonAccept...))
+	golden("catchup_section_resume_items", f.get(t, hubs+"/continueWatching/items", jsonAccept...))
 }
 
 func TestCatchUpSectionPlayback(t *testing.T) {

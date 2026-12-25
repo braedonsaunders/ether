@@ -786,7 +786,7 @@ func (s *Scanner) rootOnline(root Root, rec RootRecord, haveRec bool) (RootStatu
 		st.Reason = "the folder is empty but held files before"
 		return st, false
 	}
-	observed := storageFor(f)
+	observed := storageOf(f)
 	st.DeferMediaProbe = observed.volatile
 	if reason := s.checkStorage(root, f, info, len(names), rec, observed, &st); reason != "" {
 		st.Reason = reason

@@ -30,6 +30,7 @@ const (
 // Keep the existing playback capacity classification across protocol adapters.
 var errHardwareCapacity = fmt.Errorf("graphics processor busy: %w", ErrTooManyTranscodes)
 var errVAAPIUHDDecodeBusy = fmt.Errorf("UHD VA-API decoder busy: %w", errHardwareCapacity)
+var errHardwareHangs = fmt.Errorf("an earlier check of the graphics processor has not ended: %w", errHardwareCapacity)
 var errHardwareCoolingDown = fmt.Errorf("graphics processor recovering after a failure: %w", errHardwareCapacity)
 
 type hardwareLoad struct {
@@ -166,6 +167,22 @@ type hardwareDeviceState struct {
 	used  int
 	until time.Time
 	slots map[hardwareSlotKey]map[*hardwareReservation]struct{}
+	// left is a check that the driver doesn't let go of. While it lives no other check of
+	// the device begins, or they would pile up. Films may still use it.
+	left <-chan struct{}
+}
+
+func (s *hardwareDeviceState) hangs() bool {
+	if s == nil || s.left == nil {
+		return false
+	}
+	select {
+	case <-s.left:
+		s.left = nil
+		return false
+	default:
+		return true
+	}
 }
 
 type hardwareUsage struct {
@@ -341,6 +358,10 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 			state = &hardwareDeviceState{}
 			g.devices[device] = state
 		}
+		if c.hardwareProbe && state.hangs() {
+			g.mu.Unlock()
+			return nil, errHardwareHangs
+		}
 		cooling := time.Until(state.until)
 		used := state.used
 		key := hardwareSlotKey{owner: c.hardwareOwner}
@@ -409,6 +430,13 @@ func (r *hardwareReservation) coolDown() {
 	r.state.until = time.Now().Add(hardwareCooldown)
 	r.gate.mu.Unlock()
 	r.log.Warn("Graphics processor paused after a conversion failed", "device", r.device, "retryAfter", hardwareCooldown)
+}
+
+func (r *hardwareReservation) leaveBehind(gone <-chan struct{}) {
+	r.gate.mu.Lock()
+	r.state.left = gone
+	r.gate.mu.Unlock()
+	r.log.Warn("Graphics processor is not checked again until its driver has ended the last check", "device", r.device)
 }
 
 func (r *hardwareReservation) release() {
@@ -616,6 +644,9 @@ func (r hardwareRunner) Run(ctx context.Context, c Command) (err error) {
 
 func (r hardwareRunner) runReserved(ctx context.Context, c Command, res *hardwareReservation) error {
 	err := r.Runner.Run(ctx, c)
+	if left, ok := errors.AsType[*leftBehind](err); ok && res != nil {
+		res.leaveBehind(left.gone)
+	}
 	if res != nil && err != nil && (errors.Is(context.Cause(ctx), errDownloadStalled) || ctx.Err() == context.DeadlineExceeded || (!c.hardwareProbe && ctx.Err() == nil)) {
 		res.coolDown()
 	}

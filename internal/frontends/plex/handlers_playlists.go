@@ -330,6 +330,7 @@ func (s *Server) queueResumeSource(ctx context.Context, pr *Request, path, raw s
 		if err != nil {
 			return nil, true, err
 		}
+		ctx = s.withHomePins(ctx, pr, q)
 		directory := q.Get("contentDirectoryID")
 		var sec Section
 		var ids []int
@@ -358,7 +359,18 @@ func (s *Server) queueResumeSource(ctx context.Context, pr *Request, path, raw s
 		if path == "/hubs/home/onDeck" && !s.homeContinueEnabled(ctx, pr) {
 			return nil, true, frontend.ErrNotFound
 		}
-		items, state := s.continueExperience(pr).Row(ctx, pr.User, "", plexOnDeckLimit)
+		limit := plexOnDeckLimit
+		if path == "/hubs/home/onDeck" {
+			q, err := url.ParseQuery(raw)
+			if err != nil {
+				return nil, true, err
+			}
+			if ctx = s.withHomePins(ctx, pr, q); leavesOutPlugins(ctx) {
+				limit = 0
+			}
+		}
+		items, state := s.continueExperience(pr).Row(ctx, pr.User, "", limit)
+		items = s.withoutUnpinnedPlugins(ctx, items)
 		matches := func(t *frontend.Title) bool {
 			return isPlayable(t.Type) && (path != "/hubs/home/onDeck" || t.Type == frontend.TypeEpisode)
 		}
@@ -463,6 +475,7 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, for
 				return nil, err
 			}
 		}
+		ctx = s.withHomePins(ctx, pr, q)
 		sections := parseSectionList(q.Get("contentDirectoryID"))
 		var h hubSpec
 		var ok bool

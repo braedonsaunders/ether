@@ -761,6 +761,26 @@ their own rows in Vela. Their row settings show what those rows contain.
 
 More ready-made rows for films and shows are under **Collections › Templates**.
 
+### Show upcoming sports and events on Home
+
+The **Upcoming events** row lists games, fights and other events that have not
+started, soonest first. It shows in Plex, Jellyfin, Emby, Vela and Silo apps.
+Live TV does not have to be on.
+
+1. In **Plugins**, install one that lists live events, such as **Sports**, and
+   turn on the leagues you follow in its settings.
+2. In **Home Screens**, add **Upcoming events** and choose **Days ahead** (up
+   to 14). To shorten the row, enter **Leagues** by name or short name (for
+   example `NFL, UFC`), or turn on **Favourite teams only**.
+3. Choose **Save** and reload your app.
+
+Each card opens a details page with the start time, venue and broadcasters. It
+cannot be played. In Plex the card's name starts with the time, and in
+Jellyfin, Emby and Silo the poster shows it, both in the server's time zone.
+Vela shows it in the time zone of your device. Ether reads the schedule in the background, so the row can take a
+minute to appear the first time. It is hidden when nothing is coming up, and
+from viewers with a content rating limit, because events carry no rating.
+
 ### Put your watchlist on Home
 
 1. Add wanted titles to your Plex Watchlist.
@@ -2293,9 +2313,11 @@ A library's **Rules** tab controls which titles Ether exposes to your apps.
 Add ordered rules that show or hide titles, choose movies, TV, or both, and
 combine conditions with **All** or **Any**. The first matching rule wins, and
 **Everything else** sets what no rule matches. A hidden title leaves browsing,
-search, recommendations and collections. To keep titles out of
-browsing without hiding them from search, set a hide rule to **Hide from
-browsing only**: matching titles leave library browsing, Home and hub rows,
+search, recommendations and collections, and no app can start it. What Vela is
+playing when you add the rule plays on, and so does a stream link that is open;
+an app that asks Ether again for each part of a file can stop there. To keep
+titles out of browsing without hiding them from search, set a hide rule to
+**Hide from browsing only**: matching titles leave library browsing, Home and hub rows,
 recommendations, New Releases, Trending and catalogue collections, but anyone
 can still search for them, open them and play them. For example, **Hide ·
 Country is not United States · Browsing only** keeps discovery to US titles

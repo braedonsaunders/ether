@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -383,6 +384,9 @@ func (c *fakeCatalog) Browse(_ context.Context, q core.BrowseQuery) (core.Page, 
 			continue
 		}
 		if len(f.Genres) > 0 && !overlap(t.Genres, f.Genres) {
+			continue
+		}
+		if f.Anime && !slices.Contains(t.Keywords, "anime") {
 			continue
 		}
 		if f.MinRating > 0 && t.Rating < f.MinRating {

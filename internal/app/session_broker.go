@@ -148,6 +148,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		Coordination:            a.sessionCoordination,
 		OnProfileDiagnostic:     scorecardProfileDiagnostic(a),
 		DB:                      a.db, Cluster: a.clusterNode(), Live: live,
+		ForwardSession:       a.forwardSessionRequest,
 		Logger:               a.log.With("component", "sessions"),
 		Downloads:            a.downloadRemuxer,
 		DecisionTraces:       a.resolver,
@@ -196,6 +197,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			}
 			return a.catalog.StoredTitle(ctx, key)
 		},
+		StartAllowed: a.startAllowed,
 		ContentGuideDecision: func(ctx context.Context, v *core.Viewer, title *core.Title) error {
 			if v == nil || !a.safety.ForUser(v).ContentGuideEnabled {
 				return nil
@@ -450,17 +452,7 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 				continue
 			}
 		}
-		published := false
-		for protocol := range libraryPresentations {
-			if app := core.LiveApp(ctx); app != "" && app != string(protocol) {
-				continue
-			}
-			if _, _, ok := presentLibraryForProtocol(lib.Present, protocol, lib.MediaType); ok {
-				published = true
-				break
-			}
-		}
-		if !published {
+		if !libraryPublished(ctx, lib) {
 			continue
 		}
 		membershipKey := libraryProfileKey(title)
@@ -499,6 +491,107 @@ func (a *App) sessionLocalMovie(ctx context.Context, viewer *core.User, key core
 		}
 	}
 	return nil, nil
+}
+
+// startAllowed asks the rules of the catalogue for a title that is about to play, and for
+// its show. An item of a plugin or of a personal library has none: its library is what
+// admits it. Where no rule hides anything, nothing is read. What a library of folders lists
+// for the viewer starts, and details that are missing are fetched before a title is refused
+// for them. A read that fails allows nothing.
+func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Title) error {
+	if a.catalog == nil || title.Key.IsPluginKey() || a.isPersonalLocalKey(title.Key) || a.spikeLibrary != nil && title.Key.Kind() == core.KindLocal {
+		return nil
+	}
+	if !title.Adult && a.catalog.HidesNothing(v) {
+		return nil
+	}
+	rules := frontend.Visibility{Policy: startRules{a}, GetTitle: a.catalog.CachedGet}
+	allowed := func(title *core.Title) bool {
+		return rules.Playable(ctx, v, title) || a.foldersList(ctx, v, title)
+	}
+	if allowed(title) {
+		return nil
+	}
+	judged := title.Key // the rules know films and shows
+	if title.ShowKey != 0 {
+		judged = title.ShowKey
+	}
+	if !a.catalog.FetchMissingDetails(ctx, judged) {
+		return core.ErrNotFound
+	}
+	if known, err := a.catalog.CachedGet(ctx, title.Key); err == nil {
+		title = known // an episode has its show's rating
+	}
+	if allowed(title) {
+		return nil
+	}
+	return core.ErrNotFound
+}
+
+// foldersList reports whether a library of folders that the viewer may open lists this film
+// or this show, or has this very episode and lists its show. Such a library asks some of the rules
+// only of what it does not have as a file, so one file does not open the whole show.
+func (a *App) foldersList(ctx context.Context, v *core.Viewer, title *core.Title) bool {
+	if title.Key.Kind() == core.KindMovie {
+		films, err := a.viewerLocalMoviesNow(ctx, v, []core.RatingKey{title.Key})
+		_, ok := films[title.Key]
+		return err == nil && ok
+	}
+	show := title.Key
+	if show.Kind() == core.KindEpisode {
+		show = title.ShowKey
+	}
+	if a.libraries == nil || v == nil || show.Kind() != core.KindShow {
+		return false
+	}
+	libs, err := a.libraries.ListCurrent(ctx)
+	if err != nil {
+		return false
+	}
+	ctx = core.WithCatalogViewer(ctx, v)
+	for _, lib := range libs {
+		if !lib.FolderOnly() || lib.Hidden || lib.RulesBroken || !frontend.SectionAllowed(v, int(lib.ID)) || !libraryPublished(ctx, lib) {
+			continue
+		}
+		if title.Key != show {
+			if ok, err := a.catalog.TitleInFilter(ctx, libraryTitleAccessFilter(lib, title.Key), title.Key); err != nil || !ok {
+				continue
+			}
+		}
+		listed := libraryScopeFilter(lib, core.Filter{MaxContentRating: v.MaxContentRating})
+		if listed.Type != "" && listed.Type != core.TypeShow {
+			continue
+		}
+		listed.Type = core.TypeShow
+		if shows, err := a.catalog.LocalLibraryTitles(ctx, listed, []core.RatingKey{show}); err == nil && len(shows) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// libraryPublished reports whether the app of this request shows the library, or any app
+// where the request names none.
+func libraryPublished(ctx context.Context, lib core.Library) bool {
+	for protocol := range libraryPresentations {
+		if app := core.LiveApp(ctx); app != "" && app != string(protocol) {
+			continue
+		}
+		if _, _, ok := presentLibraryForProtocol(lib.Present, protocol, lib.MediaType); ok {
+			return true
+		}
+	}
+	return false
+}
+
+type startRules struct{ app *App }
+
+func (p startRules) Allowed(v *core.User, t *core.Title) bool {
+	return p.AllowedInContext(context.Background(), v, t)
+}
+
+func (p startRules) AllowedInContext(ctx context.Context, v *core.User, t *core.Title) bool {
+	return p.app.catalog.RulesAllow(ctx, v, t)
 }
 
 // Library publication is evaluated separately from mandatory viewer safety.

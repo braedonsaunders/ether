@@ -171,10 +171,10 @@ func TestExplainBrowsabilityAndOwnerIncludes(t *testing.T) {
 	if !c.Visible(context.Background(), &french) || !c.SearchVisibleInScope(context.Background(), &french) {
 		t.Fatal("owner-included title remained hidden from global Visible/SearchVisible")
 	}
-	if !c.VisibleForViewer(inheritedViewer, &french) || !c.DiscoveryVisibleForViewer(inheritedViewer, &french) {
+	if !c.VisibleForViewer(inheritedViewer, &french) || !c.RulesAllow(ctx, inheritedViewer, &french) || !c.DiscoveryVisibleForViewer(inheritedViewer, &french) {
 		t.Fatal("inherited viewer should see owner-included title")
 	}
-	if c.VisibleForViewer(customViewer, &french) || c.DiscoveryVisibleForViewer(customViewer, &french) {
+	if c.VisibleForViewer(customViewer, &french) || c.RulesAllow(ctx, customViewer, &french) || c.DiscoveryVisibleForViewer(customViewer, &french) {
 		t.Fatal("custom viewer rule was bypassed by owner include")
 	}
 	customPage, err := c.Browse(core.WithCatalogViewer(ctx, customViewer), core.BrowseQuery{Filter: core.Filter{Type: core.TypeMovie}, Limit: 10})

@@ -63,24 +63,21 @@ func TestRealTableAndWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keep, chosen, err := onPostgres(workflow)
+	keep, err := onPostgres(workflow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chosen) < 2 {
-		t.Errorf("chosen tests of %s: %q", chosenPackage, chosen)
-	}
-	for file, want := range map[string]int{"internal/catalog/store.go": len(chosen), "internal/calendar/calendar.go": 0} {
+	for file, want := range map[string]int{"internal/catalog/browse_count_test.go": 1, "internal/catalog/store.go": 0, "internal/calendar/calendar.go": 0} {
 		var out strings.Builder
 		if err := run([]string{"postgres"}, strings.NewReader(file+"\n"), &out); err != nil {
 			t.Fatal(err)
 		}
-		if got := strings.Count(out.String(), "\t./"+chosenPackage+"\n"); got != want {
-			t.Errorf("%s: %d choices of %s, want %d: %q", file, got, chosenPackage, want, out.String())
+		if got := strings.Count(out.String(), "\n"); got != want {
+			t.Errorf("%s: %d calls of go test, want %d: %q", file, got, want, out.String())
 		}
 	}
 	for dir, want := range map[string]bool{"internal/store": true, "internal/app": true, "internal/artwork/service": true, "internal/frontends/plex": true, "internal/admin/sub": true,
-		"internal/catalog": false, "internal/artwork": false, "internal/usenet": false, "internal/storeroom": false} {
+		"internal/catalog": true, "internal/artwork": false, "internal/usenet": false, "internal/storeroom": false} {
 		if keep(dir) != want {
 			t.Errorf("PostgreSQL for %s: %v, want %v", dir, !want, want)
 		}
@@ -88,5 +85,22 @@ func TestRealTableAndWorkflow(t *testing.T) {
 	tests, err := testNames("scripts/ci/changedtests/main_test.go")
 	if err != nil || !slices.Contains(tests, "TestRealTableAndWorkflow") || slices.ContainsFunc(tests, func(n string) bool { return !strings.HasPrefix(n, "Test") }) {
 		t.Errorf("tests of this file: %q, %v", tests, err)
+	}
+}
+
+// Nothing with a test database is left out of both PostgreSQL runs, and nothing runs
+// in both.
+func TestPostgresRestIsWhatTheJobLeavesOut(t *testing.T) {
+	t.Chdir("../../..")
+	var out strings.Builder
+	if err := run([]string{"postgres-rest"}, strings.NewReader(""), &out); err != nil {
+		t.Fatal(err)
+	}
+	rest := strings.Fields(out.String())
+	for dir, want := range map[string]bool{"./internal/resolver": true, "./internal/personalize": true, "./internal/frontends/vela": true, "./internal/keep/match": true, "./cmd/ether": true,
+		"./internal/app": false, "./internal/catalog": false, "./internal/state": false, "./internal/frontends/plex": false, "./internal/yenc": false} {
+		if slices.Contains(rest, dir) != want {
+			t.Errorf("%s in the nightly run: %v, want %v", dir, !want, want)
+		}
 	}
 }

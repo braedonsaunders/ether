@@ -700,10 +700,10 @@ func exactVersionOpenError(err error) error {
 		errors.Is(err, core.ErrReleaseIdentity):
 		return err
 	case errors.Is(err, core.ErrNotCached):
-		return &core.PickedVersionError{Uncached: true}
+		return &core.PickedVersionError{Uncached: true, Cause: err}
 	case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrNotAvailable), errors.Is(err, core.ErrSourceChanged),
 		errors.Is(err, core.ErrSourceUnavailable), errors.Is(err, core.ErrReleaseRejected), errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrArchiveUnstreamable):
-		return &core.PickedVersionError{}
+		return &core.PickedVersionError{Cause: err}
 	default:
 		return err
 	}

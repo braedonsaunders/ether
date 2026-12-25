@@ -7,7 +7,9 @@ import (
 	"image/color"
 	"image/jpeg"
 	"os"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -327,4 +329,83 @@ func TestTrickplayBlockedRevisionDoesNotBlockStop(t *testing.T) {
 
 func logicalPreviewKey(id string) string {
 	return core.TrickplayCacheKey(&core.PlaySession{Resolution: &core.Resolution{Release: core.Release{ID: id}}})
+}
+
+// coarseFirstTrickplay publishes a coarse stand-in before the exact frame.
+type coarseFirstTrickplay struct {
+	pendingSheetTrickplay
+	looks      atomic.Int32
+	exactAfter int32
+	dropped    bool // nobody makes the frame
+}
+
+func (p *coarseFirstTrickplay) TrickplayPending(string, int) bool { return !p.dropped }
+
+func (p *coarseFirstTrickplay) TrickplaySheetSnapshot(string, time.Duration, int, int) (core.TrickplaySheetSnapshot, bool) {
+	return core.TrickplaySheetSnapshot{Cells: [][]byte{p.jpeg}, Fallback: p.looks.Add(1) < p.exactAfter, Drawn: true}, true
+}
+
+func streamedPreviewBroker(provider core.TrickplayProvider) (*Broker, *core.PlaySession) {
+	play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "streamed"}},
+		Info: core.MediaInfo{Duration: time.Hour, Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}}
+	return &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: provider, Now: time.Now,
+		Playback: &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}}}}, play
+}
+
+func TestStreamedFrameRequestWaitsForExactFrame(t *testing.T) {
+	at := 95 * time.Second
+	provider := &coarseFirstTrickplay{exactAfter: 3}
+	b, play := streamedPreviewBroker(provider)
+	if !b.SourceTrickplay(t.Context(), play, true, &at) || provider.looks.Load() != 3 {
+		t.Fatalf("returned after %d looks, want the exact frame at look 3", provider.looks.Load())
+	}
+	// Advertising never waits, and neither does a frame that was dropped from a
+	// full queue.
+	provider = &coarseFirstTrickplay{exactAfter: 1 << 30, dropped: true}
+	b, play = streamedPreviewBroker(provider)
+	if !b.SourceTrickplay(t.Context(), play, false, nil) || provider.looks.Load() != 0 {
+		t.Fatalf("advertising looked %d times", provider.looks.Load())
+	}
+	if b.SourceTrickplay(t.Context(), play, true, &at); provider.looks.Load() != 1 {
+		t.Fatalf("a dropped frame was looked for %d times", provider.looks.Load())
+	}
+}
+
+// One playback holds two requests at most, for eight seconds at most, and each
+// ends the moment its app closes it.
+func TestStreamedFrameRequestsHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, play := streamedPreviewBroker(&coarseFirstTrickplay{exactAfter: 1 << 30})
+		at := 95 * time.Second
+		began := time.Now()
+		ask := func(ctx context.Context) <-chan time.Duration {
+			done := make(chan time.Duration, 1)
+			go func() {
+				b.SourceTrickplay(ctx, play, true, &at)
+				done <- time.Since(began)
+			}()
+			synctest.Wait()
+			return done
+		}
+		closing, closed := context.WithCancel(t.Context())
+		first, second := ask(closing), ask(t.Context())
+		if took := <-ask(t.Context()); took != 0 {
+			t.Errorf("a third request was held for %s", took)
+		}
+		time.Sleep(time.Second)
+		closed()
+		if took := <-first; took != time.Second {
+			t.Errorf("a request closed after a second ended after %s", took)
+		}
+		third := ask(t.Context()) // takes the free place
+		if took := <-second; took != streamedPreviewWait {
+			t.Errorf("the second request was held for %s, want %s", took, streamedPreviewWait)
+		}
+		if took := <-third; took != time.Second+streamedPreviewWait {
+			t.Errorf("the request in the free place ended after %s", took)
+		}
+		if len(b.previewWaits) != 0 {
+			t.Errorf("places left behind: %v", b.previewWaits)
+		}
+	})
 }

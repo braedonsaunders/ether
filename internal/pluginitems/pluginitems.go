@@ -992,13 +992,14 @@ func (s *Service) MaxItemsFor(pluginID string) int {
 // KindDelete, KindItems, KindItemsByID and KindItemCount wired to this store (spec §3.6, §12 slice C).
 func (s *Service) KindBackends() plugins.KindBackends {
 	return plugins.KindBackends{
-		KindUpsert:      s.KindUpsert,
-		KindUpsertStats: s.KindUpsertWithStats,
-		KindUpsertUndo:  s.KindUpsertWithUndo,
-		KindDelete:      s.KindDelete,
-		KindItems:       s.KindItems,
-		KindItemsByID:   s.KindItemsByID,
-		KindItemCount:   s.PluginItemCount,
+		KindUpsert:          s.KindUpsert,
+		KindUpsertStats:     s.KindUpsertWithStats,
+		KindUpsertUndo:      s.KindUpsertWithUndo,
+		KindDelete:          s.KindDelete,
+		KindDeleteUntouched: s.KindDeleteUntouched,
+		KindItems:           s.KindItems,
+		KindItemsByID:       s.KindItemsByID,
+		KindItemCount:       s.PluginItemCount,
 	}
 }
 

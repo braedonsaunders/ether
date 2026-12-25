@@ -557,6 +557,21 @@ func (a HostAdapter) KindDelete(ctx context.Context, pluginID, kindKey string, e
 	return mapHostErr(h.KindDelete(ctx, kindKey, externalIDs))
 }
 
+// KindDeleteKeeping is KindDelete with the IDs that stay (plugins.host).
+func (a HostAdapter) KindDeleteKeeping(ctx context.Context, pluginID, kindKey string, externalIDs []string, keepTouched bool) ([]string, error) {
+	h, err := a.host(pluginID)
+	if err != nil {
+		return nil, err
+	}
+	if wh, ok := h.(interface {
+		KindDeleteKeeping(context.Context, string, []string, bool) ([]string, error)
+	}); ok {
+		kept, err := wh.KindDeleteKeeping(ctx, kindKey, externalIDs, keepTouched)
+		return kept, mapHostErr(err)
+	}
+	return nil, mapHostErr(h.KindDelete(ctx, kindKey, externalIDs))
+}
+
 func (a HostAdapter) KindItems(ctx context.Context, pluginID, kindKey, cursor string, limit int) (core.KindPage, error) {
 	h, err := a.host(pluginID)
 	if err != nil {

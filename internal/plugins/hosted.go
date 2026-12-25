@@ -763,10 +763,25 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 		var ids []string
 		if len(args) > 1 {
 			if err := json.Unmarshal(args[1], &ids); err != nil {
-				return nil, &wasm.Fault{Code: "bad_arguments", Message: "kinds.delete takes (kind, ids[])"}
+				return nil, &wasm.Fault{Code: "bad_arguments", Message: "kinds.delete takes (kind, ids[], options?)"}
 			}
 		}
-		return result(nil, b.h.KindDelete(ctx, str(0), ids))
+		opts := struct {
+			KeepTouched bool `json:"keepTouched"`
+		}{}
+		if len(args) > 2 {
+			if err := json.Unmarshal(args[2], &opts); err != nil {
+				return nil, &wasm.Fault{Code: "bad_arguments", Message: "kinds.delete takes (kind, ids[], options?)"}
+			}
+		}
+		wh, ok := b.h.(interface {
+			KindDeleteKeeping(context.Context, string, []string, bool) ([]string, error)
+		})
+		if !ok {
+			return result(nil, b.h.KindDelete(ctx, str(0), ids))
+		}
+		kept, err := wh.KindDeleteKeeping(ctx, str(0), ids, opts.KeepTouched)
+		return result(map[string]any{"kept": append([]string{}, kept...)}, err)
 	case "kinds.items":
 		page, err := b.h.KindItems(ctx, str(0), str(1), int(num(2)))
 		return result(page, err)

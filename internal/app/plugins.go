@@ -724,6 +724,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		KindUpsertStats:            itemsSvc.KindUpsertWithStats,
 		KindUpsertUndo:             itemsSvc.KindUpsertWithUndo,
 		KindDelete:                 itemsSvc.KindDelete,
+		KindDeleteUntouched:        itemsSvc.KindDeleteUntouched,
 		KindItems:                  itemsSvc.KindItems,
 		KindItemsByID:              itemsSvc.KindItemsByID,
 		KindItemCount:              itemsSvc.PluginItemCount,

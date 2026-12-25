@@ -165,7 +165,9 @@ test("mock host kinds, cache and feed kit", async () => {
   const ref = await host.cache!.put("pk-x-recordings", "a.flac", new TextEncoder().encode("bytes"));
   assert.ok(ref.startsWith("blob:"));
   assert.equal(new TextDecoder().decode(await host.cache!.open(ref)), "bytes");
-  await host.kinds!.delete("recordings", ["a"]);
+  host.state.kindTouchedIds.set("recordings", new Set(["a"]));
+  assert.deepEqual(await host.kinds!.delete("recordings", ["a", "b"], { keepTouched: true }), { kept: ["a"] });
+  assert.deepEqual(await host.kinds!.delete("recordings", ["a"]), { kept: [] });
   assert.equal((await host.kinds!.items("recordings")).items.length, 0);
   const feed = parseFeed('<rss><channel><title>T</title><item><title>E</title><guid>g1</guid><enclosure url="https://x/e.mp3"/></item></channel></rss>');
   assert.equal(feed.entries[0]!.audio, "https://x/e.mp3");

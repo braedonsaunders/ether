@@ -10,6 +10,7 @@ const (
 	PurposeContinue       RowPurpose = "continue"
 	PurposeNextUp         RowPurpose = "nextUp"
 	PurposeLive           RowPurpose = "live"
+	PurposeEvents         RowPurpose = "events"         // upcoming live events, drawn as titles
 	PurposeRecentContexts RowPurpose = "recentContexts" // listen: "Jump back in"
 	PurposeLiked          RowPurpose = "liked"          // listen: Liked Songs
 )

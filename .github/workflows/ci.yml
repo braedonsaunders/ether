@@ -1100,16 +1100,27 @@ jobs:
           - package: playback
             shard: playback-q-z
             run: '^Test[^A-P]'
-          # The node-local long-tail index on shared PostgreSQL: a node with no
-          # index yet falls back without errors; each node builds its own.
-          # Include the upcoming-movie browse guards for fractional popularity.
+          # The whole catalogue, not a selection of it: PostgreSQL plans the same
+          # SQL differently, and a fault that only shows there has to be seen
+          # before a release. catalog-rest runs what no other part names.
           - package: catalog
-            run: 'Tail|ClusterNode|^TestUpcomingMoviesOptIn$'
-          # Exercise owner edits and manual titles without the SQLite-only
-          # planner and writer-admission fixtures.
+            shard: catalog-a-c
+            run: '^Test[A-C]'
           - package: catalog
-            shard: catalog-owner-writes
-            run: '^TestManual(TitleIdentityRestores|TitleLockSurvivesProviderRefresh|ShowEpisodeKeysRestore|EpisodeLockSurvivesProviderRefresh)$'
+            shard: catalog-d-h
+            run: '^Test[D-H]'
+          - package: catalog
+            shard: catalog-i-o
+            run: '^Test[I-O]'
+          - package: catalog
+            shard: catalog-p-r
+            run: '^Test[P-R]'
+          - package: catalog
+            shard: catalog-s
+            run: '^TestS'
+          - package: catalog
+            shard: catalog-rest
+            skip: '^Test[A-S]'
           # Plex conformance and request-budget fixtures create fresh schemas.
           # Keep the full suite within the package timeout by splitting it.
           # A-F took 1125 s and G-P 841 s of the cap in run 50543042071.

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -382,6 +383,49 @@ func (c *Catalog) undecided(ctx context.Context, f *libraryfilter.Filter, t *cor
 	return err != nil || detail == 0
 }
 
+// HidesNothing reports whether no rule hides anything from a viewer who opens a title
+// directly: neither the server's rules nor the viewer's own.
+func (c *Catalog) HidesNothing(u *core.User) bool {
+	var id int64
+	if u != nil {
+		id = u.ID
+	}
+	return c.viewerFilter(id, true).Passive()
+}
+
+// FetchMissingDetails fetches the details of a film or a show that never had any, and
+// reports whether they were missing. Get does not wait for those of a film from a list or of
+// a show with stored episodes, so this waits for the fetch that is under way. All of it ends
+// after the time that a read of a title without details has.
+func (c *Catalog) FetchMissingDetails(ctx context.Context, key core.RatingKey) bool {
+	ctx, cancel := context.WithTimeout(ctx, hydrateWait)
+	defer cancel()
+	return c.fetchMissingDetails(ctx, key)
+}
+
+func (c *Catalog) fetchMissingDetails(ctx context.Context, key core.RatingKey) bool {
+	var detail int
+	err := c.db.QueryRowContext(ctx, `SELECT detail FROM catalog_titles WHERE key=?`, int64(key)).Scan(&detail)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) || detail != 0 {
+		return false
+	}
+	_, _ = c.Get(ctx, key)
+	refresh := movieRefreshKey(key.TMDB())
+	if key.Kind() == core.KindShow {
+		refresh = showRefreshKey(key.TMDB())
+	}
+	c.hydrateMu.Lock()
+	running := c.hydrating[refresh]
+	c.hydrateMu.Unlock()
+	if running != nil {
+		select {
+		case <-running.done:
+		case <-ctx.Done():
+		}
+	}
+	return true
+}
+
 // strictVisible is visibleWith plus the fail-closed rule for strict viewers.
 func (c *Catalog) strictVisible(ctx context.Context, f *libraryfilter.Filter, strict bool, t *core.Title) bool {
 	if strict && c.undecided(ctx, f, t) {
@@ -427,6 +471,29 @@ func (c *Catalog) VisibleForViewerContext(ctx context.Context, u *core.User, t *
 	return t != nil && (arrPolicy != policy || c.config().ReleaseMode == config.ModeDigital) &&
 		c.strictOwnedVisible(ctx, arrPolicy, strict, t) &&
 		c.arrLibraryDownloadedForViewer(ctx, t.Key, u)
+}
+
+// RulesAllow asks what VisibleForViewerContext does but for the digital release date: the
+// rules of the catalogue, the server's or the viewer's own, for a title that can be
+// opened directly.
+func (c *Catalog) RulesAllow(ctx context.Context, u *core.User, t *core.Title) bool {
+	if t == nil || t.Adult {
+		return false
+	}
+	var id int64
+	if u != nil {
+		id = u.ID
+	}
+	if !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
+		return true
+	}
+	policy := c.viewerFilter(id, true)
+	strict := c.strictViewer(id, userRestricted(u))
+	if c.strictOwnedVisible(ctx, policy, strict, t) {
+		return true
+	}
+	arrPolicy, _ := policy.ForArrLibrary()
+	return arrPolicy != policy && c.strictOwnedVisible(ctx, arrPolicy, strict, t) && c.arrLibraryDownloadedForViewer(ctx, t.Key, u)
 }
 
 func (c *Catalog) VisibleForLibraryContext(ctx context.Context, f core.Filter, u *core.User, t *core.Title) bool {

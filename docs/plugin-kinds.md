@@ -1867,6 +1867,18 @@ Rules, library grants, and viewer safety policy using the request's
 authenticated viewer (never guest-supplied input), `ResolveSources`, and
 `CachePut` / `CacheOpen` / `CacheDelete` for the per-library blob cache
 (content-addressed `blob:<sha256>` refs; you never name paths).
+
+`kinds.delete(kind, ids)` removes items with everything in them, and any
+viewer's favourite goes with them. When your plugin removes titles that
+could still be played, for example to keep a large catalogue small, call
+`kinds.delete(kind, ids, { keepTouched: true })` (`KindDeleteKeeping` in Go,
+`keep_touched=True` in Python): an item that any viewer has a favourite, a
+rating, a playlist entry or a resume position on stays, with what is in it.
+The answer `{ kept }` lists the IDs of your call that stay, also those that
+stay only because of something in them. An Ether that doesn't know the option
+answers without `kept` and has removed them all. Leave the option out for a
+title whose file is gone: it has to go, whoever has starred it.
+
 A `kinds.browse` query filters with facet maps, any-of groups, field
 presence tests, and text matching that all combine with AND: `facets`
 (any of the listed values per field), `allFacets` (every listed value

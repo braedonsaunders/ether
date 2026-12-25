@@ -881,7 +881,9 @@ func (g *writeGate) held(chunk bool) {
 		frame, more := frames.Next()
 		if strings.Contains(frame.Function, "/ether/internal/") && !strings.Contains(frame.Function, "/ether/internal/store.") {
 			label = frame.Function
-			break
+			if !writesForOthers(label) {
+				break
+			}
 		}
 		if !more {
 			break
@@ -899,6 +901,17 @@ func (g *writeGate) held(chunk bool) {
 		g.logStall(label, started, string(id), pcs[:n])
 	})
 	g.mu.Unlock()
+}
+
+// writesForOthers reports whether function only takes the turn for the job that called
+// it. The log then names the job.
+func writesForOthers(function string) bool {
+	for _, helper := range []string{"WriteChunk", "retryCatalogWrite", "writePaced", "writeSummaryChunks", "(*Catalog).upsert"} {
+		if strings.Contains(function, helper) {
+			return true
+		}
+	}
+	return false
 }
 
 const writerStallThreshold = 30 * time.Second

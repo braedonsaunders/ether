@@ -716,14 +716,19 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 	if !until.After(from) || until.Sub(from) > 7*24*time.Hour {
 		return nil, fmt.Errorf("%w: window", errLiveBadRequest)
 	}
+	guideCtx := r.Context()
+	if programmeID == "" && captured == nil {
+		// The grid. One channel that is held up doesn't keep the others back.
+		guideCtx = frontend.WithGuideInTime(guideCtx)
+	}
 	// Read only the requested channels. Plex can send comma-separated or
 	// repeated grid keys; treating the list as one ID produces an empty guide.
 	var ps []frontend.LiveTVProgramme
 	var err error
 	if gridKey != "" {
-		ps, err = s.svc().liveTV.GuideForChannels(r.Context(), FromContext(r.Context()).User, from, until, strings.Split(gridKey, ","))
+		ps, err = s.svc().liveTV.GuideForChannels(guideCtx, FromContext(r.Context()).User, from, until, strings.Split(gridKey, ","))
 	} else {
-		ps, err = s.svc().liveTV.GuideWindow(r.Context(), FromContext(r.Context()).User, from, until)
+		ps, err = s.svc().liveTV.GuideWindow(guideCtx, FromContext(r.Context()).User, from, until)
 	}
 	if err != nil {
 		return nil, err

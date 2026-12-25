@@ -473,7 +473,13 @@ func (t *Thumbnails) TrickplayFrame(releaseID string, at time.Duration) ([]byte,
 	}
 	t.touchLocked(e)
 	if e.local {
-		frame := e.frames[at-at%t.interval]
+		slot := at - at%t.interval
+		frame := e.frames[slot]
+		if len(frame) == 0 && e.storedLoaded && slot+t.interval >= e.duration {
+			// A stored index can end one frame short of the video. A gap in the
+			// middle is extracted instead.
+			frame = e.frames[slot-t.interval]
+		}
 		return append([]byte(nil), frame...), len(frame) != 0
 	}
 	var best, first time.Duration
@@ -932,6 +938,9 @@ func (t *Thumbnails) generate(ctx context.Context, src core.TrickplaySource) {
 	}()
 	if t.demand {
 		defer t.finishPreviewJob(src)
+		// Reading a stored preview decodes no video, so it must not wait
+		// behind another title's extraction or a starting playback.
+		t.loadStoredPreview(src)
 	}
 	select {
 	case t.sem <- struct{}{}:

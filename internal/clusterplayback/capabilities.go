@@ -2,6 +2,7 @@ package clusterplayback
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -11,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -20,6 +22,7 @@ type capabilityReply struct {
 	Identity     nodewire.Identity
 	Capabilities remotetranscode.Capabilities
 	Supported    bool
+	Refusal      string `json:",omitempty"` // what keeps the request off this server
 	// HardwareEncoder is request-specific, from the real backend plan/probe.
 	HardwareEncoder string `json:",omitempty"`
 }
@@ -59,6 +62,9 @@ func (r *Runtime) capabilitiesHTTP(w http.ResponseWriter, q *http.Request) {
 	}
 	supported := r.o.Eligible(q.Context(), r.o.Self, config.RoleTranscode) == nil && r.supportsBackend(request)
 	reply := capabilityReply{Identity: r.o.Self, Capabilities: r.o.WorkerCapabilities, Supported: supported}
+	if backend, ok := r.o.Encoder.(interface{ DistributedRefusal(core.HLSRequest) string }); !supported && ok {
+		reply.Refusal = backend.DistributedRefusal(request)
+	}
 	if backend, ok := r.o.Encoder.(interface{ DistributedHardwareEncoder(core.HLSRequest) string }); supported && ok {
 		reply.HardwareEncoder = backend.DistributedHardwareEncoder(request)
 	}
@@ -92,7 +98,7 @@ func (r *Runtime) workerCapabilities(ctx context.Context, id nodewire.Identity, 
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnprocessableEntity {
-		return remotetranscode.Capabilities{}, "", remotetranscode.ErrUnsupported
+		return remotetranscode.Capabilities{}, "", unsupported("its server refuses the request")
 	}
 	if response.StatusCode != 200 {
 		return remotetranscode.Capabilities{}, "", ErrDenied
@@ -112,8 +118,11 @@ func (r *Runtime) workerCapabilities(ctx context.Context, id nodewire.Identity, 
 	if len(reply.HardwareEncoder) > 64 {
 		return remotetranscode.Capabilities{}, "", ErrDenied
 	}
-	if !reply.Supported || !remotetranscode.SupportsRequest(q, caps) {
-		return remotetranscode.Capabilities{}, "", remotetranscode.ErrUnsupported
+	if reason := remotetranscode.UnsupportedReason(q, caps); reason != "" {
+		return remotetranscode.Capabilities{}, "", unsupported(reason)
+	}
+	if !reply.Supported {
+		return remotetranscode.Capabilities{}, "", unsupported(cmp.Or(strings.ToValidUTF8(reply.Refusal[:min(len(reply.Refusal), 80)], ""), "its server can't convert this film"))
 	}
 	return intersectCapabilities(caps, r.o.RemoteCapabilities), reply.HardwareEncoder, nil
 }

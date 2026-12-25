@@ -1252,6 +1252,13 @@ func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf per
 		i.jellyfinCollectionFolder(item, shelf.wireID)
 		item["ParentId"] = jellyfinRootID()
 		item["ChildCount"] = shelf.count
+		if shelf.row.Purpose == frontend.RowEvents && showsJellyfinWebPages(device(r).Product) {
+			// It opens a folder of films as a film library, under "Recently Added
+			// Movies". A channel is a plain list under its own name, with upright
+			// cards on Home as well and no button to play all.
+			item["Type"] = "Channel"
+			delete(item, "CollectionType")
+		}
 	}
 	return item
 }
@@ -1704,6 +1711,11 @@ func (i *instance) writePersonalActivity(w http.ResponseWriter, r *http.Request,
 		} else {
 			i.replyItems(w, r, i.queryResult([]any{}, 0, offset))
 		}
+		return
+	}
+	if !latest && shelf.row.Purpose == frontend.RowEvents {
+		// Nothing can be under way in events that have not started.
+		i.replyItems(w, r, i.queryResult([]any{}, 0, offset))
 		return
 	}
 	q := frontend.ItemQuery{Offset: offset, Limit: limit}

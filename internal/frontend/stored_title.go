@@ -234,6 +234,12 @@ type HomeRowLayoutGate interface {
 	HomeRowEnabled(context.Context, *User, HubContext, string) bool
 }
 
+// HomeRowOptionsReader reads the options saved on a home row that is active
+// for a viewer. ok is false when Home does not show the row.
+type HomeRowOptionsReader interface {
+	HomeRowOptions(ctx context.Context, viewer *User, hc HubContext, id string) (options map[string]string, ok bool)
+}
+
 // LiveDiscoveryGate reports whether the Live TV provider can show On Now.
 type LiveDiscoveryGate interface {
 	LiveDiscoveryEnabled(context.Context, *User, HubContext) bool

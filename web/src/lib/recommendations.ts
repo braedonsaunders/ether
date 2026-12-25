@@ -90,6 +90,7 @@ const LIVE_ROW_KINDS = new Set([
   "live-kids",
   "live-music",
   "live-talk",
+  "upcoming-events",
 ]);
 
 export function isLiveRowKind(kind: string): boolean {

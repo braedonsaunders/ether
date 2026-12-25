@@ -171,3 +171,68 @@ func TestStoredPreviewReadsTheFilmOnce(t *testing.T) {
 		t.Fatalf("the next playback: index %q, %d reads, %d remembered", got, looks, len(store.storedPaths))
 	}
 }
+
+func TestStoredPreviewDoesNotWaitForExtraction(t *testing.T) {
+	var frame bytes.Buffer
+	if err := jpeg.Encode(&frame, image.NewRGBA(image.Rect(0, 0, 320, 180)), nil); err != nil {
+		t.Fatal(err)
+	}
+	// The index ends one frame before the video does.
+	var frames []BIFFrame
+	for at := time.Duration(0); at < 2*time.Minute; at += 10 * time.Second {
+		frames = append(frames, BIFFrame{Time: at, JPEG: frame.Bytes()})
+	}
+	full, err := MarshalBIF(frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "index-sd.bif")
+	if err := os.WriteFile(path, full, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewThumbnails(ThumbOptions{Runner: &previewBatchRunner{}, FFmpeg: "ffmpeg", CacheDir: t.TempDir(), OnDemand: true,
+		StoredPreview: func(string) string { return path }})
+	t.Cleanup(func() { _ = store.Close() })
+	store.sem <- struct{}{} // another title holds the only extraction slot
+	t.Cleanup(func() { <-store.sem })
+	src := core.TrickplaySource{ReleaseID: core.LocalTrickplayCachePrefix + "key", InputURL: "http://example.test/video",
+		Info: core.MediaInfo{Duration: 2*time.Minute + 5*time.Second}, LocalLifetime: context.Background()}
+	for _, at := range []time.Duration{70 * time.Second, 0, 124 * time.Second} {
+		src.Request = &core.TrickplayRequest{Start: at, Slots: 1}
+		store.RequestTrickplay(context.Background(), src)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if got, ok := store.TrickplayFrame(src.ReleaseID, at); ok && bytes.Equal(got, frame.Bytes()) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no stored frame at %s while the extraction slot is busy", at)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+// Only the end of the video falls back to the frame before. A gap in the middle
+// has none, so it is extracted.
+func TestStoredPreviewWithAGap(t *testing.T) {
+	var frame bytes.Buffer
+	if err := jpeg.Encode(&frame, image.NewRGBA(image.Rect(0, 0, 16, 9)), nil); err != nil {
+		t.Fatal(err)
+	}
+	store := NewThumbnails(ThumbOptions{Runner: &previewBatchRunner{}, FFmpeg: "ffmpeg", OnDemand: true})
+	t.Cleanup(func() { _ = store.Close() })
+	key := core.LocalTrickplayCachePrefix + "key"
+	store.mu.Lock()
+	entry := store.entryLocked(key)
+	entry.duration, entry.storedLoaded = 65*time.Second, true
+	for _, at := range []time.Duration{0, 10, 20, 40, 50} { // no 30, and none at the end
+		entry.frames[at*time.Second] = frame.Bytes()
+	}
+	store.mu.Unlock()
+	for at, want := range map[time.Duration]bool{25 * time.Second: true, 35 * time.Second: false, 64 * time.Second: true} {
+		if _, ok := store.TrickplayFrame(key, at); ok != want {
+			t.Errorf("frame at %s: %t, want %t", at, ok, want)
+		}
+	}
+}

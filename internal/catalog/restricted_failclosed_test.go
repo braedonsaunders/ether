@@ -91,6 +91,9 @@ func TestRestrictedViewerRulesFailClosedOnUnknownFields(t *testing.T) {
 		if got := c.VisibleForViewer(tc.u, &ti); got != tc.want {
 			t.Fatalf("VisibleForViewer(%d, %d) = %v, want %v", tc.u.ID, ti.Key, got, tc.want)
 		}
+		if got := c.RulesAllow(t.Context(), tc.u, &ti); got != tc.want {
+			t.Fatalf("RulesAllow(%d, %d) = %v, want %v", tc.u.ID, ti.Key, got, tc.want)
+		}
 		if got := c.DiscoveryVisibleForViewer(tc.u, &ti); got != tc.want {
 			t.Fatalf("DiscoveryVisibleForViewer(%d, %d) = %v, want %v", tc.u.ID, ti.Key, got, tc.want)
 		}

@@ -157,6 +157,7 @@ type Title struct {
 	KindPresentation       *KindTitlePresentation `json:"-"`
 	LandscapeCard          bool                   `json:"-"`
 	DateDisplay            string                 `json:"-"`
+	Event                  *TitleEvent            `json:"-"` // set for an upcoming live event
 	// MBItemType is the MediaBrowser (Jellyfin/Emby) item type the owning
 	// kind's presentation declares for KindLevel (MusicAlbum, Audio, Book,
 	// AudioBook, …); empty for catalogue titles and for levels the kind
@@ -449,6 +450,14 @@ func (e *PinnedReleaseError) Unwrap() error {
 	}
 	return e.Cause
 }
+
+// ErrSessionOwnerGone is a playback session whose server does not answer, and
+// ErrNoSessionPeer means that the servers of a cluster have no private
+// connection to each other.
+var (
+	ErrSessionOwnerGone = errors.New("The server that plays this doesn't answer")
+	ErrNoSessionPeer    = errors.New("no private connection to the other servers")
+)
 
 var (
 	ErrNotFound              = errors.New("not found")

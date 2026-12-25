@@ -348,6 +348,14 @@ type recommendationMatch struct {
 	item                      int64
 	at                        int64
 	rank                      int
+	first                     *homeCohort // while the day has no row of its own yet
+}
+
+// homeCohort is how a recommended row was first shown on a day.
+type homeCohort struct {
+	title    string
+	position int
+	at       int64
 }
 
 const liveRecommendationEvidence = `SELECT day, hub_id, app, item_key, kind, observed_at, rank, session_id
@@ -364,13 +372,31 @@ const legacyRecommendationEvidence = `SELECT e.day, e.hub_id, e.app, e.item_key,
   WHERE o.user_id=e.user_id AND o.item_key=e.item_key AND o.observed_at=e.last_at
   AND o.hub_id=e.hub_id AND o.app=e.app)`
 
-func (s *sqlStore) matchRecommendation(ctx context.Context, tx *sql.Tx, p playRecord, keys []core.RatingKey,
+// rowReader is a transaction, or the database outside of one.
+type rowReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// matchRecommendation is the latest showing of a title that a play can have come from.
+// Most plays come from the Home that was just opened, so its last minutes are asked first
+// and all of the window only when they do not have the title: on a slow disk each Home
+// that is read is one wait more.
+func (s *sqlStore) matchRecommendation(ctx context.Context, q rowReader, p playRecord, keys []core.RatingKey,
 	app core.Protocol, fromDay int, historical bool) (recommendationMatch, error) {
+	if !historical {
+		if match, err := s.matchRecommendationSince(ctx, q, p, keys, app, fromDay, false, p.started.Add(-15*time.Minute)); err != nil || match.hub != "" {
+			return match, err
+		}
+	}
+	return s.matchRecommendationSince(ctx, q, p, keys, app, fromDay, historical, p.started.Add(-attributionWindow))
+}
+
+func (s *sqlStore) matchRecommendationSince(ctx context.Context, q rowReader, p playRecord, keys []core.RatingKey,
+	app core.Protocol, fromDay int, historical bool, since time.Time) (recommendationMatch, error) {
 	match := recommendationMatch{recommendationCohort: recommendationCohort{user: p.userID}}
 	if len(keys) == 0 {
 		return match, nil
 	}
-	since := p.started.Add(-attributionWindow)
 	keyArgs := []any{p.userID}
 	for _, key := range keys {
 		keyArgs = append(keyArgs, int64(key))
@@ -388,14 +414,11 @@ func (s *sqlStore) matchRecommendation(ctx context.Context, tx *sql.Tx, p playRe
 		args = append(args, keyArgs...)
 		args = append(args, ms(since), ms(p.started))
 		query += ` UNION ALL SELECT day,hub_id,app,item_key,kind,observed_at,rank,session_id
-		  FROM personalize_home_items WHERE user_id=? AND item_key IN (` + in + `) AND observed_at BETWEEN ? AND ?`
+		  FROM personalize_home_items WHERE user_id=? AND item_key IN (` + in + `) AND observed_at BETWEEN ? AND ? AND window_id>=?`
 		args = append(args, keyArgs...)
-		args = append(args, ms(since), ms(p.started))
+		args = append(args, ms(since), ms(p.started), homeWindowsSince(since))
 	}
-	query = `SELECT m.day,m.hub_id,m.app,m.item_key,m.kind,m.observed_at,m.rank,m.session_id,COALESCE(d.kind,'')
-  FROM (` + query + `) m LEFT JOIN personalize_report_cohorts d
-  ON d.day=m.day AND d.user_id=? AND d.hub_id=m.hub_id AND d.app=m.app`
-	args = append(args, p.userID)
+	query = `SELECT m.day,m.hub_id,m.app,m.item_key,m.kind,m.observed_at,m.rank,m.session_id FROM (` + query + `) m`
 	// An unspecified playback app can match live evidence from any app.
 	// An unrecognized explicit origin matches only the live "other" bucket.
 	// Unknown historical devices are confined to historical reconstruction.
@@ -403,22 +426,50 @@ func (s *sqlStore) matchRecommendation(ctx context.Context, tx *sql.Tx, p playRe
 		query += ` WHERE m.app = ?`
 		args = append(args, recommendationApp(app))
 	}
-	err := tx.QueryRowContext(ctx, query+` ORDER BY m.observed_at DESC,m.rank,m.hub_id,m.app,m.item_key,m.session_id LIMIT 1`, args...).
-		Scan(&match.day, &match.hub, &match.app, &match.item, &match.kind, &match.at, &match.rank, &match.session, &match.cohortKind)
+	err := q.QueryRowContext(ctx, query+` ORDER BY m.observed_at DESC,m.rank,m.hub_id,m.app,m.item_key,m.session_id LIMIT 1`, args...).
+		Scan(&match.day, &match.hub, &match.app, &match.item, &match.kind, &match.at, &match.rank, &match.session)
 	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
+		return match, nil
 	}
-	return match, err
+	if err != nil {
+		return match, err
+	}
+	return match, matchCohort(ctx, q, &match)
+}
+
+// matchCohort looks up whether the row of match counted as recommended on that day. The
+// Homes of a viewer are kept for 400 days: only those of the day are read.
+func matchCohort(ctx context.Context, q rowReader, match *recommendationMatch) error {
+	err := q.QueryRowContext(ctx, `SELECT kind FROM personalize_recommendation_days WHERE day=? AND user_id=? AND hub_id=? AND app=?`,
+		match.day, match.user, match.hub, match.app).Scan(&match.cohortKind)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	// The longest day has 25 hours.
+	first := homeCohort{}
+	err = q.QueryRowContext(ctx, `SELECT kind,title,CASE WHEN home=1 THEN position+1 ELSE 0 END,observed_at FROM personalize_home_rows
+		WHERE user_id=? AND window_id>=? AND day=? AND hub_id=? AND app=? AND recommendation=1
+		ORDER BY observed_at,position,title,kind LIMIT 1`,
+		match.user, homeWindowsSince(fromMS(match.at).Add(-25*time.Hour)), match.day, match.hub, match.app).
+		Scan(&match.cohortKind, &first.title, &first.position, &first.at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err == nil {
+		match.first = &first
+	}
+	return err
 }
 
 func (s *sqlStore) recordRecommendationStart(ctx context.Context, tx *sql.Tx, p *playRecord, match recommendationMatch) error {
 	if match.cohortKind != "" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO personalize_recommendation_days
-		  (day,user_id,hub_id,app,kind,title,position,first_at)
-		  SELECT day,user_id,hub_id,app,kind,title,position,observed_at FROM personalize_home_cohorts
-		  WHERE day=? AND user_id=? AND hub_id=? AND app=?
-		  ON CONFLICT(day,user_id,hub_id,app) DO NOTHING`, match.day, match.user, match.hub, match.app); err != nil {
-			return err
+		if first := match.first; first != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO personalize_recommendation_days
+			  (day,user_id,hub_id,app,kind,title,position,first_at) VALUES (?,?,?,?,?,?,?,?)
+			  ON CONFLICT(day,user_id,hub_id,app) DO NOTHING`, match.day, match.user, match.hub, match.app,
+				match.cohortKind, first.title, first.position, first.at); err != nil {
+				return err
+			}
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE personalize_recommendation_days SET play_id = ?
 			WHERE day = ? AND user_id = ? AND hub_id = ? AND app = ? AND play_id = 0`,
@@ -453,6 +504,13 @@ func (s *sqlStore) countRecommendationStart(ctx context.Context, tx *sql.Tx, at 
 }
 
 func (s *sqlStore) insertDeliveredPlay(ctx context.Context, play deliveredPlay) error {
+	// Positive IDs point to tracked timeline sessions. A delivered start
+	// converts an exposure with an unknown completion and watch duration.
+	p := playRecord{id: -1, userID: play.viewer, started: play.started}
+	match, err := s.matchRecommendation(ctx, store.WorkDB(ctx, s.db), p, attributionKeys(play.key), play.app, 0, false)
+	if err != nil {
+		return err
+	}
 	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -465,13 +523,6 @@ func (s *sqlStore) insertDeliveredPlay(ctx context.Context, play deliveredPlay) 
 	}
 	n, err := res.RowsAffected()
 	if err != nil || n == 0 {
-		return err
-	}
-	// Positive IDs point to tracked timeline sessions. A delivered start
-	// converts an exposure with an unknown completion and watch duration.
-	p := playRecord{id: -1, userID: play.viewer, started: play.started}
-	match, err := s.matchRecommendation(ctx, tx, p, attributionKeys(play.key), play.app, 0, false)
-	if err != nil {
 		return err
 	}
 	if err := s.recordRecommendationStart(ctx, tx, &p, match); err != nil {

@@ -2209,9 +2209,11 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request, 
 	source, err := pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, release, exact)
 	// The mid-stream reopen of the previous copy falls back on any error but
 	// the caller's own cancellation or deadline.
-	if exact && ctx.Err() == nil && err != nil && (mid || versionSourceUnavailable(err)) {
+	if exact && ctx.Err() == nil && err != nil && (mid || pinnedCopyFailed(err)) {
 		if mid {
 			s.log.Info("plex mid-stream cap: previous release failed, applying the declared height", "key", p.key, "release", release, "err", err)
+		} else {
+			s.log.Info("plex: the copy that played before the track change can't be opened, choosing again", "key", p.key, "release", release, "err", openCause(err))
 		}
 		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, fullCaps, "", false)
 	}
@@ -3573,6 +3575,9 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 			writeHTTPError(w, http.StatusServiceUnavailable)
 			return
 		}
+		if s.answeredByOwner(w, r, id) {
+			return
+		}
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -3742,6 +3747,9 @@ func (s *Server) handleTranscodePing(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if e, ok := s.transcodes.get(sanitizeSessionID(r.URL.Query().Get("session"))); !ok || e.userID != FromContext(r.Context()).User.ID {
+		if !ok && s.answeredByOwner(w, r, r.URL.Query().Get("session")) {
+			return
+		}
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}

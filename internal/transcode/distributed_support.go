@@ -13,36 +13,52 @@ import (
 // The same fixed dedicated Manager must be used for preflight and actual start;
 // this is not a promise of future capacity or successful device/process execution.
 func (m *Manager) SupportsDistributedRequest(req core.HLSRequest) bool {
-	return m.supportsDistributedRequestFor(m.hardware(), req)
+	return m.DistributedRefusal(req) == ""
 }
 
-func (m *Manager) supportsDistributedRequestFor(st *hardwareState, req core.HLSRequest) bool {
-	if !ValidDistributedRamp(req) || m == nil || req.RecoveryStart != nil || req.Info.Estimated || len(req.Info.Streams) > 64 || len(req.Info.Chapters) > 128 || req.StartOffset < 0 || req.SegmentDuration < 0 || req.SegmentDuration > time.Minute || req.LiveInput || req.ArchiveInput || req.CopyTimestamps || len(req.SlateText) > 0 || len(req.InputHeaders) > 0 || req.InputLease != nil || !ValidateDistributedKeyframes(req.Info) || !distributedRequestSize(req) {
-		return false
+// DistributedRefusal names what keeps this converter from req, "" when nothing does.
+func (m *Manager) DistributedRefusal(req core.HLSRequest) string {
+	return m.distributedRefusal(m.hardware(), req)
+}
+
+func (m *Manager) distributedRefusal(st *hardwareState, req core.HLSRequest) string {
+	if !ValidDistributedRamp(req) || m == nil || req.RecoveryStart != nil || len(req.Info.Streams) > 64 || len(req.Info.Chapters) > 128 || req.StartOffset < 0 || req.SegmentDuration < 0 || req.SegmentDuration > time.Minute || req.LiveInput || req.ArchiveInput || req.CopyTimestamps || len(req.SlateText) > 0 || len(req.InputHeaders) > 0 || req.InputLease != nil || !ValidateDistributedKeyframes(req.Info) || !distributedRequestSize(req) {
+		return "request shape"
+	}
+	if req.Info.Estimated {
+		return "the film has not been examined yet"
 	}
 	for _, stream := range req.Info.Streams {
 		if stream.External || stream.ExternalURL != "" {
-			return false
+			return "external stream"
 		}
 	}
 	if req.Decision.Kind != core.DecisionRemux && req.Decision.Kind != core.DecisionTranscode || req.Decision.BurnSubtitles || len(req.Decision.AudioFilters) > 0 || !SupportsDistributedEnhancement(req.Decision.Enhancement) {
-		return false
+		return "decision"
 	}
 	m.mu.Lock()
 	cfg, closed := m.cfg, m.closed
 	m.mu.Unlock()
 	if closed || cfg.SpikeGovernor || (cfg.RTXVideo.Mode != "" && cfg.RTXVideo.Mode != "off") {
-		return false
+		return "converter closed or set to enhance video"
 	}
 	if videoOffForRequest(cfg, req) && req.Decision.EncodesVideo(req.Info) {
-		return false
+		return "video conversion is off"
 	}
 	if st == nil {
 		st = m.hardware()
 	}
 	f := st.feat
-	if len(f.muxers) == 0 || len(f.demuxers) == 0 || len(f.decoders) == 0 || len(f.bsfs) == 0 || !f.inputProtocols["http"] || !f.inputProtocols["https"] || !f.inputProtocols["tcp"] || !f.inputProtocols["tls"] {
-		return false
+	for _, need := range []struct {
+		name string
+		have bool
+	}{
+		{"muxers", len(f.muxers) > 0}, {"demuxers", len(f.demuxers) > 0}, {"decoders", len(f.decoders) > 0}, {"bitstream filters", len(f.bsfs) > 0},
+		{"http", f.inputProtocols["http"]}, {"https", f.inputProtocols["https"]}, {"tcp", f.inputProtocols["tcp"]}, {"tls", f.inputProtocols["tls"]},
+	} {
+		if !need.have {
+			return "ffmpeg did not tell of its " + need.name
+		}
 	}
 	input := req.Info.Container
 	switch input {
@@ -54,14 +70,14 @@ func (m *Manager) supportsDistributedRequestFor(st *hardwareState, req core.HLSR
 		input = "mpegts"
 	}
 	if !f.demuxers[input] {
-		return false
+		return "ffmpeg can't read this container"
 	}
 	proto := req.Protocol
 	if proto == "" {
 		proto = core.ProtocolHLS
 	}
 	if proto != core.ProtocolHLS && proto != core.ProtocolDASH && proto != core.ProtocolHTTP {
-		return false
+		return "protocol"
 	}
 	d := req.Decision
 	if v := req.Info.Video(); v == nil {
@@ -96,7 +112,7 @@ func (m *Manager) supportsDistributedRequestFor(st *hardwareState, req core.HLSR
 		d.AudioCodec = "aac"
 	}
 	if d.VideoCopy && (d.ToneMap || (d.ConvertDolbyVision && st.doviTool == "")) {
-		return false
+		return "copied video needs changes"
 	}
 	decisions := []core.Decision{d}
 	if proto != core.ProtocolHTTP {
@@ -117,59 +133,59 @@ func (m *Manager) supportsDistributedRequestFor(st *hardwareState, req core.HLSR
 		// Muxers can auto-insert these BSFs without spelling them in argv.
 		if decision.VideoCopy && decision.Container == ContainerMPEGTS {
 			if v := req.Info.Video(); v != nil && (v.Codec == "h264" || v.Codec == "hevc") && !f.bsfs[v.Codec+"_mp4toannexb"] {
-				return false
+				return "copied video in MPEG-TS"
 			}
 		}
 		if a := findStream(req.Info, decision.AudioStream, "audio"); a != nil && decision.AudioCopy && a.Codec == "aac" && decision.Container == ContainerFMP4 && (req.Info.Container == "mpegts" || req.Info.Container == "aac") && !f.bsfs["aac_adtstoasc"] {
-			return false
+			return "copied AAC sound"
 		}
 		if !distributedMuxCodecs(req.Info, decision) {
-			return false
+			return "codec does not fit the container"
 		}
 		if decision.EncodesVideo(req.Info) {
 			v := req.Info.Video()
 			if v == nil || !distributedDecoder(f, v.Codec) || !f.hasFilter("scale") {
-				return false
+				return "decoder for the video"
 			}
 			codec := decision.VideoCodec
 			if codec == "" {
 				codec = "h264"
 			}
 			if codec != "h264" && codec != "hevc" {
-				return false
+				return "target video codec"
 			}
 			enc, _ := videoEncoder(codec, st.hw, f)
 			// The archived ramp splice proof covers the software H264 clock.
 			// Hardware and HEVC retain their existing steady private contract.
 			if req.Ramp.Segments > 0 && enc != "libx264" {
-				return false
+				return "quick start on a hardware converter"
 			}
 			if !f.hasEncoder(enc) || (codec == "hevc" && enc == "libx264") {
-				return false
+				return "video encoder"
 			}
 		}
 		if a := findStream(req.Info, decision.AudioStream, "audio"); a != nil && !decision.AudioCopy && (!distributedDecoder(f, a.Codec) || !f.hasFilter("aresample")) {
-			return false
+			return "decoder for the sound"
 		}
 		spec := runSpec{Info: req.Info, Decision: decision, Protocol: proto, Start: req.StartOffset, SegDur: req.SegmentDuration, Accel: st.hw, Features: f, Dir: "distributed-plan", Playlist: "index.m3u8", InitName: "init.mp4"}
 		if v := req.Info.Video(); v != nil && !decision.VideoCopy {
 			if planVideo(spec, v).err != nil {
-				return false
+				return "picture size, depth or filters"
 			}
 		}
 		if req.SoftSubtitleStream != nil {
 			if proto == core.ProtocolHTTP {
-				return false
+				return "subtitles over HTTP"
 			}
 			sub := findStream(req.Info, *req.SoftSubtitleStream, "subtitle")
 			if sub == nil || !IsTextSubtitle(sub.Codec) || !distributedDecoder(f, sub.Codec) {
-				return false
+				return "subtitle format"
 			}
 			spec.SoftSubtitlePath = "distributed-plan/subtitle.ass"
 			spec.SoftSubtitleIndex = *req.SoftSubtitleStream
 		}
 		if !distributedCommandSupported(buildArgs(spec), f) {
-			return false
+			return "ffmpeg options"
 		}
 		if req.Ramp.Segments > 0 {
 			rampSpec := spec
@@ -185,7 +201,7 @@ func (m *Manager) supportsDistributedRequestFor(st *hardwareState, req core.HLSR
 				for _, start := range []time.Duration{0, 8 * time.Second} {
 					rampSpec.Start = start
 					if !distributedCommandSupported(buildArgs(rampSpec), f) {
-						return false
+						return "quick start options"
 					}
 				}
 			}
@@ -195,11 +211,11 @@ func (m *Manager) supportsDistributedRequestFor(st *hardwareState, req core.HLSR
 		if spec.Start == 0 {
 			spec.Start = time.Second
 			if !distributedCommandSupported(buildArgs(spec), f) {
-				return false
+				return "seek options"
 			}
 		}
 	}
-	return true
+	return ""
 }
 
 // DistributedHardwareEncoder reports the encoder selected by this Manager's
@@ -212,7 +228,7 @@ func (m *Manager) DistributedHardwareEncoder(req core.HLSRequest) string {
 		return ""
 	}
 	st := m.hardware()
-	if !m.supportsDistributedRequestFor(st, req) {
+	if m.distributedRefusal(st, req) != "" {
 		return ""
 	}
 	encoder, hardware := videoEncoder(req.Decision.VideoCodec, st.hw, st.feat)

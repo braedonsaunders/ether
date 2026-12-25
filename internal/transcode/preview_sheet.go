@@ -3,6 +3,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -113,12 +114,21 @@ func (t *Thumbnails) seekSheetFrame(ctx context.Context, src core.TrickplaySourc
 	if t.indexedPreviewInput != nil {
 		input, closeInput, err := t.indexedPreviewInput(ctx, src.InputURL, at)
 		if err == nil {
-			frame := t.projectedSheetFrame(ctx, input, filter)
+			frame := t.projectedSheetFrame(ctx, input, filter, false)
+			if len(frame) == 0 && ctx.Err() == nil {
+				// Unusual headers need stream discovery. In memory that is free.
+				frame = t.projectedSheetFrame(ctx, input, filter, true)
+			}
 			closeInput()
 			if len(frame) != 0 || ctx.Err() != nil {
 				return frame, false
 			}
+		} else if errors.Is(err, context.Canceled) {
+			return nil, false // the source is gone
 		}
+	}
+	if frame := t.packetSheetFrame(ctx, src, at, filter); len(frame) != 0 || ctx.Err() != nil {
+		return frame, false
 	}
 	input := backgroundReadURL(src.InputURL)
 	if t.previewInput != nil {
@@ -135,6 +145,9 @@ func (t *Thumbnails) seekSheetFrame(ctx context.Context, src core.TrickplaySourc
 	}
 	seek := previewSeek(src.Info.Keyframes, src.Info.KeyframesSource, at, start, previewInputReorders(src.Info))
 	run := func(ranged, headerSeek bool) ([]byte, bool, bool) {
+		if !previewSourceCurrent(ctx, src) {
+			return nil, false, false
+		}
 		args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1"}
 		args = append(args, inputSafetyArgs(input, false)...)
 		if ranged {
@@ -178,7 +191,7 @@ func (t *Thumbnails) seekSheetFrame(ctx context.Context, src core.TrickplaySourc
 
 // Remux just the first video keyframe. The finite clip lets the decoder
 // drain its reorder buffer without fetching more of the original cluster.
-func (t *Thumbnails) projectedSheetFrame(ctx context.Context, input, filter string) []byte {
+func (t *Thumbnails) projectedSheetFrame(ctx context.Context, input, filter string, discover bool) []byte {
 	file, err := os.CreateTemp("", "ether-preview-keyframe-*.mkv")
 	if err != nil {
 		return nil
@@ -189,7 +202,11 @@ func (t *Thumbnails) projectedSheetFrame(ctx context.Context, input, filter stri
 
 	args := []string{"-y", "-nostdin", "-hide_banner", "-loglevel", "error"}
 	args = append(args, inputSafetyArgs(input, false)...)
-	args = append(args, "-threads", "1", "-seekable", "0", "-nofind_stream_info", "-i", input,
+	args = append(args, "-threads", "1", "-seekable", "0")
+	if !discover {
+		args = append(args, "-nofind_stream_info")
+	}
+	args = append(args, "-i", input,
 		"-map", "0:V:0", "-c:v", "copy", "-frames:v", "1", "-f", "matroska", path)
 	started := time.Now()
 	err = t.runner.Run(ctx, Command{Path: t.ffmpegPath(), Args: args, PreviewPriority: true})
@@ -197,18 +214,17 @@ func (t *Thumbnails) projectedSheetFrame(ctx context.Context, input, filter stri
 	if err != nil {
 		return nil
 	}
-	info, err := os.Stat(path)
-	if err != nil || info.Size() == 0 {
-		return nil
-	}
+	return t.decodeSheetClip(ctx, path, filter)
+}
 
-	args = []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1",
+func (t *Thumbnails) decodeSheetClip(ctx context.Context, path, filter string) []byte {
+	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1",
 		"-threads", "1", "-nofind_stream_info", "-i", path, "-map", "0:V:0", "-frames:v", "1", "-vf", filter,
 		"-c:v", "mjpeg", "-threads", "1", "-q:v", strconv.Itoa(t.quality), "-f", "image2pipe", "pipe:1"}
 	var stdout bytes.Buffer
-	started = time.Now()
-	err = t.runner.Run(ctx, Command{Path: t.ffmpegPath(), Args: args, Stdout: &stdout, PreviewPriority: true})
-	t.log.Debug("indexed seek preview decode", "elapsed", time.Since(started), "packetClipBytes", info.Size(), "err", err)
+	started := time.Now()
+	err := t.runner.Run(ctx, Command{Path: t.ffmpegPath(), Args: args, Stdout: &stdout, PreviewPriority: true})
+	t.log.Debug("indexed seek preview decode", "elapsed", time.Since(started), "err", err)
 	if err != nil {
 		return nil
 	}

@@ -2,6 +2,7 @@ package clusterplayback
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/nodewire"
@@ -113,6 +114,45 @@ func restoreOrigin(q *http.Request, u *url.URL, rawURI string) (*http.Request, e
 	clone.Header.Del(deliveryURI)
 	clone.Header.Del(deliveryProtocol)
 	return clone, nil
+}
+
+// CarryRequest adds to header what another server of the cluster needs to see
+// the app's request in as the app has sent it here.
+func CarryRequest(header http.Header, in *http.Request) error {
+	origin, err := captureOrigin(in)
+	if err != nil {
+		return err
+	}
+	uri := in.RequestURI
+	if uri == "" {
+		uri = in.URL.RequestURI()
+	}
+	for _, h := range proxyHeaders {
+		header.Del(h)
+	}
+	header.Set(deliveryOrigin, origin)
+	header.Set(deliveryURI, uri)
+	header.Set(deliveryHop, "1")
+	return nil
+}
+
+// CarriedRequest is the app's request that a server of the cluster carried here.
+// Call it only after that server has proved who it is.
+func CarriedRequest(q *http.Request) (*http.Request, error) {
+	raw := q.Header.Values(deliveryURI)
+	if len(raw) != 1 || len(raw[0]) > 16384 || q.Header.Get(deliveryHop) != "1" {
+		return nil, ErrDenied
+	}
+	u, err := url.ParseRequestURI(raw[0])
+	if err != nil || u.IsAbs() || u.Host != "" || u.Fragment != "" {
+		return nil, ErrDenied
+	}
+	restored, err := restoreOrigin(q, u, raw[0])
+	if err == nil && restored.TLS != nil {
+		// The app did not show the certificate; the server that carries it did.
+		restored.TLS = &tls.ConnectionState{Version: restored.TLS.Version, HandshakeComplete: true}
+	}
+	return restored, err
 }
 
 func (r *Runtime) mediaPeer(ctx context.Context, id nodewire.Identity) bool {

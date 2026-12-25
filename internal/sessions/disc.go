@@ -124,6 +124,11 @@ func (b *Broker) OpenDisc(ctx, lifetime context.Context, req frontend.PlanReques
 		return frontend.DiscSource{}, disc.ErrUnsupported
 	}
 	if warm, ok := b.takeDiscPrewarm(req, start); ok {
+		// It was opened before anybody pressed Play.
+		if err := b.AuthorizeDiscStart(ctx, req); err != nil {
+			warm.Close()
+			return frontend.DiscSource{}, err
+		}
 		return warm, nil
 	}
 	return b.openDiscCold(ctx, lifetime, req, start)
@@ -998,7 +1003,18 @@ func (b *Broker) CachedDiscStart(viewer int64, item frontend.RatingKey, release,
 	return entry.menus.Format, entry.menus.Engine(start)
 }
 
+// AuthorizeDisc is for a disc that is open.
 func (b *Broker) AuthorizeDisc(ctx context.Context, req frontend.PlanRequest) error {
+	return b.authorizeDisc(ctx, req, false)
+}
+
+// AuthorizeDiscStart is for one that is about to open, before anything of it is made: a
+// title that the viewer may not start is answered here, whatever keeps it from them.
+func (b *Broker) AuthorizeDiscStart(ctx context.Context, req frontend.PlanRequest) error {
+	return b.authorizeDisc(ctx, req, true)
+}
+
+func (b *Broker) authorizeDisc(ctx context.Context, req frontend.PlanRequest, start bool) error {
 	v, err := b.viewer(ctx, req.Viewer)
 	if err != nil {
 		return err
@@ -1008,18 +1024,25 @@ func (b *Broker) AuthorizeDisc(ctx context.Context, req frontend.PlanRequest) er
 		return err
 	}
 	lookup := b.deps.CurrentMediaLookup
+	if start {
+		lookup = b.deps.Lookup // fetches details that are missing, as plan does
+	}
 	if lookup == nil {
 		lookup = b.deps.MediaLookup
 	}
 	if lookup == nil {
 		lookup = b.deps.Lookup
 	}
-	title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), v, req.Device, req.Item)
+	ctx = core.WithLiveApp(ctx, string(req.Protocol))
+	title, err := lookup(ctx, v, req.Device, req.Item)
 	if err != nil {
 		return err
 	}
 	if title == nil || title.Key != req.Item || b.titleUnreleased(ctx, title) {
 		return frontend.ErrNotFound
+	}
+	if start {
+		return b.startAllowed(ctx, v, title)
 	}
 	return nil
 }

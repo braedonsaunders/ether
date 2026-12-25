@@ -548,6 +548,7 @@ func (h *HostHandler) kindDelete(w http.ResponseWriter, r *http.Request) {
 	var envelope struct {
 		IDs         []string `json:"ids"`
 		ExternalIDs []string `json:"externalIds"`
+		KeepTouched bool     `json:"keepTouched"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err == nil && (envelope.IDs != nil || envelope.ExternalIDs != nil) {
 		ids = envelope.IDs
@@ -558,10 +559,18 @@ func (h *HostHandler) kindDelete(w http.ResponseWriter, r *http.Request) {
 		writeHostError(w, http.StatusBadRequest, "invalid", `Body must be {"ids": [...]} or a JSON array of item ids`)
 		return
 	}
-	if !h.finishErr(w, h.host.KindDelete(r.Context(), pluginIDOf(r), r.PathValue("kind"), ids)) {
+	var kept []string
+	if wh, ok := h.host.(interface {
+		KindDeleteKeeping(context.Context, string, string, []string, bool) ([]string, error)
+	}); ok {
+		kept, err = wh.KindDeleteKeeping(r.Context(), pluginIDOf(r), r.PathValue("kind"), ids, envelope.KeepTouched)
+	} else {
+		err = h.host.KindDelete(r.Context(), pluginIDOf(r), r.PathValue("kind"), ids)
+	}
+	if !h.finishErr(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kept": append([]string{}, kept...)})
 }
 
 // kindVisible returns the subset of external IDs in {kind} allowed by the

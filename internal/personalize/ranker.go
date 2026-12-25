@@ -677,7 +677,7 @@ func (e *Engine) RankerInsight(ctx context.Context) (core.RankerInsight, error) 
 	if e.rk == nil {
 		return out, nil
 	}
-	outcomes, err := readRankOutcomes(ctx, e.rk.db)
+	outcomes, err := readRankOutcomes(ctx, e.rk.db, e.rk.examplesSince(e.now()))
 	if err != nil {
 		return out, err
 	}

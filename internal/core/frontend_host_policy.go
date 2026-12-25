@@ -17,9 +17,12 @@ type FrontendHostPolicy struct {
 	NativePlaybackCapabilities bool
 	NativeClientFamilies       bool
 	LandscapeThumb             bool
-	SpikeExperience            bool
-	MainListener               bool
-	PublicURL                  bool
-	SharedPrefix               string
-	PasswordConnect            bool
+	// UntimedEventPosters leaves the time off the poster of a live event. The app
+	// writes it itself, in the time zone of the device.
+	UntimedEventPosters bool
+	SpikeExperience     bool
+	MainListener        bool
+	PublicURL           bool
+	SharedPrefix        string
+	PasswordConnect     bool
 }

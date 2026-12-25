@@ -818,6 +818,9 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		return homeBuild{mc: mc}
 	}
 	perDirectory := !directoryList
+	if pinIndependentHome || directoryList || q.Has("pinnedContentDirectoryID") {
+		ctx = s.withHomePins(ctx, pr, q)
+	}
 	shelves := promotedOnly && perDirectory && len(allowedSecs) == 1 && isVideoSection(allowedSecs[0]) && !wantPlaylists && s.wantsCollectionShelves(pr)
 	rawPinned := strings.TrimSpace(q.Get("pinnedContentDirectoryID"))
 	pinned := rawPinned

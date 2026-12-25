@@ -287,6 +287,12 @@ func ReplaceKind(ctx context.Context, db *sql.DB, kind string, at time.Time, art
 }
 
 func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, artifacts []Artifact) (uint64, error) {
+	pack := store.PackRepeatedJSONText
+	if store.DialectOf(db) == store.Postgres {
+		// A server of an older release can stand beside this one, during an update. It
+		// would drop each document that it cannot read and build it again.
+		pack = store.PackJSONText
+	}
 	documents := make([]string, len(artifacts))
 	for i, artifact := range artifacts {
 		payload, err := json.Marshal(artifact.Value)
@@ -297,7 +303,7 @@ func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, 
 		if err != nil {
 			return 0, err
 		}
-		documents[i] = store.PackJSONText(raw, storedLimit, decodedLimit)
+		documents[i] = pack(raw, storedLimit, decodedLimit)
 		if documents[i] == "" {
 			return 0, fmt.Errorf("Home output %s exceeds storage limit", artifact.Kind)
 		}

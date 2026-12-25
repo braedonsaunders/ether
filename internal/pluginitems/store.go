@@ -2509,6 +2509,18 @@ func (s *Service) KindDelete(ctx context.Context, pluginID, kindKey string, exte
 	return s.DeleteItems(ctx, pluginID, kindKey, externalIDs)
 }
 
+// KindDeleteUntouched is KindDelete that leaves what a viewer has touched (touched.go),
+// and says which of externalIDs stay.
+func (s *Service) KindDeleteUntouched(ctx context.Context, pluginID, kindKey string, externalIDs []string) (kept []string, err error) {
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	err = s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true, &kept)
+	return kept, err
+}
+
 // DeleteItems deletes the named externalIDs (and any descendant items) from
 // (pluginID, kindKey), maintaining tallies, FTS, matches and resolutions.
 func (s *Service) DeleteItems(ctx context.Context, pluginID, kindKey string, externalIDs []string) error {
@@ -2517,10 +2529,12 @@ func (s *Service) DeleteItems(ctx context.Context, pluginID, kindKey string, ext
 		return err
 	}
 	defer unlock()
-	return s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true)
+	return s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true, nil)
 }
 
-func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey string, externalIDs []string, bumpGen bool) error {
+// deleteItemsLocked leaves what a viewer has touched when kept is there, for which of
+// externalIDs stay.
+func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey string, externalIDs []string, bumpGen bool, kept *[]string) error {
 	kind, err := s.GetKind(ctx, pluginID, kindKey)
 	if err != nil {
 		return err
@@ -2551,6 +2565,20 @@ func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey strin
 		return err
 	}
 
+	if kept != nil {
+		if err := s.keepTouched(ctx, targets); err != nil {
+			return err
+		}
+		stay := refs[:0:0]
+		for _, ref := range refs {
+			if t, ok := targets[ref]; ok && t.kept {
+				*kept = append(*kept, ref.External())
+				stay = append(stay, ref)
+			}
+		}
+		refs = slices.DeleteFunc(refs, func(ref core.ItemRef) bool { return slices.Contains(stay, ref) })
+		maps.DeleteFunc(targets, func(_ core.ItemRef, t deleteTarget) bool { return t.kept })
+	}
 	ordered := orderDeleteTargets(targets, levelCount)
 
 	// Keep the state update in the last successful transaction, including
@@ -2637,6 +2665,7 @@ type deleteTarget struct {
 	level     string
 	parentRef core.ItemRef
 	recording string
+	kept      bool // for a viewer (keepTouched)
 }
 
 func refsFromDeleteTargets(targets []deleteTarget) []core.ItemRef {

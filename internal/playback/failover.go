@@ -1467,9 +1467,7 @@ func (s *session) pickedVersionUnavailable(cause error, uncached bool) *core.Pic
 	if !uncached {
 		err = s.offer.Unavailable()
 	}
-	if s.offer.ExactChoice {
-		err.Cause = cause
-	}
+	err.Cause = cause
 	return err
 }
 
@@ -2642,16 +2640,22 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 	if !pinned && !mi.Estimated && !mi.DurationEstimated && mi.Duration > 0 && effTitle != nil && !knownDisc && !(s.ident.discNavigation && s.isKind()) {
 		implicitPair := implicitDoubleEpisode(s.title, res.Release, src.Name(), mi.Duration)
 		slotMismatch := implicitPair && m.broadcastSlotMismatch(ctx, s.title, res, src.Name())
+		// Another copy confirmed this episode's length, and the file fits a
+		// same-name show's episode instead. No show-wide length can excuse
+		// that, so the rescues below are skipped.
+		namesakeEpisode := !implicitPair && m.namesakeEpisodeMismatch(ctx, effTitle, res.Release, src.Name(), mi.Duration)
+		m.confirmEpisodeRuntime(effTitle, res.Release, src.Name(), mi.Duration)
 		mismatch := releaseRuntimeMismatch(effTitle, res.Release, src.Name(), mi.Duration, slotMismatch) ||
 			(!res.Release.GrantedLocalFile() && effTitle.Type == core.TypeMovie && m.namesakeRequest(ctx, effTitle) &&
-				!movieRuntimeVariesByEdition(res.Release) && namesakeDurationMismatch(effTitle.Runtime, mi.Duration))
+				!movieRuntimeVariesByEdition(res.Release) && namesakeDurationMismatch(effTitle.Runtime, mi.Duration)) ||
+			namesakeEpisode
 		runtimeAllowed := mismatch && m.runtimeReleaseAllowed(ctx, s.title.Key, res.Release.ID)
 		if runtimeAllowed {
 			mismatch, slotMismatch = false, false
 		}
 		tentative, _ := ctx.Value(tentativeStartupProbeKey{}).(bool)
 		singleEpisode := effTitle.Type == core.TypeEpisode && effTitle.KindLevel == "" &&
-			!namesakeTitleConflict(effTitle, res.Release) && episodeRuntimeCandidate(res.Release, src.Name())
+			!namesakeTitleConflict(effTitle, res.Release) && !namesakeEpisode && episodeRuntimeCandidate(res.Release, src.Name())
 		if singleEpisode && !slotMismatch && !runtimeAllowed {
 			if mismatch && facts != nil && facts.consensusExpected == effTitle.Runtime &&
 				durationsAgree(facts.consensusRuntime, mi.Duration) {
@@ -2725,7 +2729,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 				rt.observeMatch()
 			}
 		} else if rt != nil {
-			eligible := runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration)
+			eligible := !namesakeEpisode && runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration)
 			if eligible {
 				runtimeRelease.RuntimeRejectionDuration = mi.Duration
 			}
@@ -2761,7 +2765,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 			}
 		} else {
 			m.dropGeneration(g)
-			if effTitle.Type == core.TypeEpisode && runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration) {
+			if effTitle.Type == core.TypeEpisode && !namesakeEpisode && runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration) {
 				return nil, &runtimeMismatchError{reason: runtimeReason, cause: errRuntimeMismatchDeferred}
 			}
 			if err := m.rejectRuntimeRelease(ctx, s, runtimeRelease); err != nil {
@@ -3730,6 +3734,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		if unreadable {
 			return nil, pinnedOpenError(cur.res.Release, sourceErr)
 		}
+		if fo.down && !fo.repeatedStalls && !fo.startup && !beforePicture {
+			m.noteFailedDownFailover(s, nil)
+		}
 		return nil, fmt.Errorf("%w: pinned release is still selected", core.ErrNotAvailable)
 	}
 	var pinnedTracks interface {
@@ -3784,6 +3791,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 				})
 			}
 			return nil, fmt.Errorf("release %s: %w", cur.releaseID(), core.ErrVersionUnreadable)
+		}
+		if fo.down && !fo.repeatedStalls && !fo.startup && !beforePicture {
+			m.noteFailedDownFailover(s, nil)
 		}
 		return nil, fmt.Errorf("%w: selected release cannot be replaced", core.ErrNotAvailable)
 	}
@@ -5108,6 +5118,15 @@ func (m *Manager) loadResumeResolution(ctx context.Context, userID int64, key co
 		m.log.Warn("resume lookup failed", "err", err)
 		return nil
 	}
+	// The row names only the newest copy. When another profile chose that one,
+	// this profile's own last copy may still be in memory. Without a row the
+	// title was forgotten, possibly by another node. A copy that failed since
+	// it was replaced waits out its cooldown, also when resuming.
+	if rec != nil && rec.profile != profileKey(profile) {
+		if res := m.resume.otherProfileResolution(userID, key, profile, profileKey(profile), originalLanguage, caps); res != nil && !m.releaseNeedsStallVerification(key, res.Release.ID) && !m.releaseBlocked(ctx, res.Release.ID) && m.resumeSourceAllowed(res.Release) && !m.preparedSourceCoolingDown(ctx, key, "", res) {
+			return res
+		}
+	}
 	if rec == nil || m.releaseNeedsStallVerification(key, rec.releaseID) || m.releaseBlocked(ctx, rec.releaseID) || (!allowOldProfile && rec.profile != profileKey(profile)) || !rememberedOriginalAudioCurrent(profile, rec.originalLanguage, originalLanguage, rec.release) || !offlineSourceFits(rec.release, caps, rec.size, rec.duration) || !m.resumeSourceAllowed(rec.release) || !sourceFitsBitrate(rec.size, rec.duration, 0, caps.ChannelSourceBitrateLimit()) {
 		return nil
 	}
@@ -5343,6 +5362,7 @@ func (m *Manager) forgetOtherResume(request context.Context, userID int64, key c
 	if live := m.resume.livePoint(userID, key); live != nil && live.Release.ID != serving {
 		m.resume.forgetFresh(userID, key)
 	}
+	m.resume.forgetOtherProfiles(func(c otherProfileCopy) bool { return c.key == (resumeKey{userID, key}) })
 	m.beginResumeSave()
 	finish := perftrace.BeginBackgroundWork(request)
 	go func() {

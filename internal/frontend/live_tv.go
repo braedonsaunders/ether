@@ -591,9 +591,16 @@ const (
 	LiveHomeFavourites = core.LiveHomeFavourites
 	LiveHomeForYou     = core.LiveHomeForYou
 	LiveHomeTrending   = core.LiveHomeTrending
+	UpcomingEvents     = core.UpcomingEvents
+
+	UpcomingEventsDays        = core.UpcomingEventsDays
+	UpcomingEventsLeagues     = core.UpcomingEventsLeagues
+	UpcomingEventsFavorites   = core.UpcomingEventsFavorites
+	UpcomingEventsDefaultDays = core.UpcomingEventsDefaultDays
 )
 
-// IsLiveHomeSource reports whether kind identifies a themed Live now row.
+// IsLiveHomeSource reports whether kind identifies a themed Live now row or
+// the Upcoming events row.
 func IsLiveHomeSource(kind string) bool { return core.IsLiveHomeSource(kind) }
 
 // LiveHomeShelves supplies ranked current airings to protocol-specific Home renderers.

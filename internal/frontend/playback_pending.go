@@ -75,3 +75,14 @@ func WritePlaybackPending(w http.ResponseWriter, err error, languages ...string)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": msg}})
 	return true
 }
+
+// SessionServerGoneCode names a playback whose server does not answer now.
+const SessionServerGoneCode = "session_server_unavailable"
+
+// SetSessionServerGone sets the headers of the 503 for a playback whose server
+// does not answer: it may only be restarting, so the app can ask again.
+func SetSessionServerGone(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "2")
+	w.Header().Set("X-Ether-Media-Error", SessionServerGoneCode)
+}

@@ -166,6 +166,9 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	if q.TalliedTotalOnly {
 		bkey += "|tallied-total"
 	}
+	if q.GenreWindow {
+		bkey += "|genre-window"
+	}
 	if q.ListPolicyFacts {
 		facts := c.policyFacts(c.visibilityFor(ctx)) | c.viewerPolicyFacts(ctx) | core.FactHomeRelease
 		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factSet(facts))
@@ -224,6 +227,24 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		hasCnt = false
 	}
 	c.cacheMu.Unlock()
+
+	if items, ok, err := c.genreWindowPage(ctx, q, cfg, nowTS, limit); ok || err != nil {
+		if err != nil {
+			return core.Page{}, err
+		}
+		page := core.Page{Items: items, Total: len(items)}
+		if pageCacheable && c.writeGen.Load() == gen {
+			kept := page
+			kept.Items = make([]core.Title, len(items))
+			for i := range items {
+				kept.Items[i] = cloneTitle(items[i])
+			}
+			c.cacheMu.Lock()
+			c.browseCache.Add(bkey, cachedBrowse{page: kept, gen: gen, minute: minBucket})
+			c.cacheMu.Unlock()
+		}
+		return page, nil
+	}
 
 	if q.Filter.LocalOnly && q.NoTotal {
 		empty, err := c.consoleDomainEmpty(ctx, q.Filter)
@@ -1977,7 +1998,10 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 		args = append(args, condArgs...)
 	}
 	if f.Query != "" {
-		match, matchArgs := c.titleMatch("t.", f.Query)
+		match, matchArgs, isID := c.titleIDMatch("t.", f.Query)
+		if !isID {
+			match, matchArgs = c.titleMatch("t.", f.Query)
+		}
 		conds = append(conds, match)
 		args = append(args, matchArgs...)
 	}

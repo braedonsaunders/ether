@@ -2442,7 +2442,11 @@ func (s *Server) sectionOnDeck(w http.ResponseWriter, r *http.Request, sec Secti
 func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
-	if r.URL.Path == "/hubs/home/onDeck" && !s.homeContinueEnabled(ctx, pr) {
+	home := r.URL.Path == "/hubs/home/onDeck"
+	if home {
+		ctx = s.withHomePins(ctx, pr, r.URL.Query())
+	}
+	if home && !s.homeContinueEnabled(ctx, pr) {
 		mc := libraryContainer()
 		mc.Mixed = model.Ptr(true)
 		mc.SetPage(pr.Start, 0)
@@ -2462,7 +2466,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	}
 	vis := frontend.Visibility{Policy: s.policy()}
 	hideSpecials, seasonExceptions := vis.IndexedSeasonPolicy(ctx)
-	if paged, ok := s.catalog().(frontend.OnDeckPageCatalog); ok && pr.User != nil && !pendingVisible && !customOrder && !seasonExceptions {
+	if paged, ok := s.catalog().(frontend.OnDeckPageCatalog); ok && pr.User != nil && !pendingVisible && !customOrder && !seasonExceptions && !leavesOutPlugins(ctx) {
 		_, size := pr.pageOf(0)
 		filter, _, err := s.plexListingFilter(ctx, pr.User, frontend.Filter{}, "", false)
 		if err != nil {
@@ -2505,7 +2509,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		// empty and still carries the bounded total.
 		start := max(pr.Start, 0)
 		size = max(min(size, plexOnDeckLimit-start), 0)
-		page, err := paged.OnDeckPageSince(ctx, pr.User.ID, start, size, filter, r.URL.Path == "/hubs/home/onDeck", s.onDeckSince())
+		page, err := paged.OnDeckPageSince(ctx, pr.User.ID, start, size, filter, home, s.onDeckSince())
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
@@ -2524,7 +2528,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		}
 		mc := libraryContainer()
 		mc.Mixed = model.Ptr(true)
-		mc.Metadata = s.onDeckItems(ctx, pr, page.Items, state, r.URL.Path == "/hubs/home/onDeck", true)
+		mc.Metadata = s.onDeckItems(ctx, pr, page.Items, state, home, true)
 		if r.URL.Query().Get("includeMeta") == "1" {
 			mc.Meta = &model.Meta{}
 			for _, section := range s.userSections(pr.User) {
@@ -2536,8 +2540,13 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		s.write(w, r, mc)
 		return
 	}
-	items, state := s.continueExperience(pr).Row(ctx, pr.User, "", 200)
-	if r.URL.Path == "/hubs/home/onDeck" {
+	limit := 200
+	if leavesOutPlugins(ctx) {
+		limit = 0 // none: newer plugin titles must not fill the page
+	}
+	items, state := s.continueExperience(pr).Row(ctx, pr.User, "", limit)
+	items = s.withoutUnpinnedPlugins(ctx, items)
+	if home {
 		episodes := items[:0]
 		for _, item := range items {
 			if item.Type == frontend.TypeEpisode {
@@ -2563,7 +2572,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	items = items[start:end]
 	mc := libraryContainer()
 	mc.Mixed = model.Ptr(true)
-	mc.Metadata = s.onDeckItems(ctx, pr, items, state, r.URL.Path == "/hubs/home/onDeck", true)
+	mc.Metadata = s.onDeckItems(ctx, pr, items, state, home, true)
 	if r.URL.Query().Get("includeMeta") == "1" {
 		mc.Meta = &model.Meta{}
 		for _, section := range s.userSections(pr.User) {

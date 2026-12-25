@@ -439,6 +439,9 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				// Ether waits 20 s for the server that refused a read. The player
 				// has nothing to play in that time and loses its patience.
 				s.sourceWaits(true)
+				// The plan follows in the background. Shown here as well, it is done
+				// before the test reads the plan, whichever of the two comes first.
+				s.showSourceWait()
 				for n := range 5 {
 					s.mu.Lock()
 					s.directDelivery.observed = time.Now().Add(-5 * time.Second)

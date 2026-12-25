@@ -620,6 +620,8 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	firstStall := g.stallTimes[0]
 	lastStall := g.stallTimes[len(g.stallTimes)-1]
 	replacementAllowed := s.replaceableLocked(true)
+	beforePicture := s.exp.pictureAt.IsZero() && (!s.caps.NoPlaybackTelemetry || !s.startupReady)
+	slowReplacementAllowed := s.replaceableLocked(hasHLS && s.binding == core.SourceBindingRemembered)
 	repeated := s.cur == g && downs < m.opts.MaxDownFailovers &&
 		s.stallDownAttempts < m.opts.MaxDownFailovers &&
 		!firstStall.IsZero() && now.Sub(firstStall) <= 2*time.Minute &&
@@ -835,6 +837,11 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		)
 	}
 	m.log.Warn("source slower than playback", attrs...)
+	if !slowReplacementAllowed && !beforePicture {
+		// Nothing may take the place of this copy. What was measured still counts.
+		m.noteFailedDownFailover(s, nil)
+		return
+	}
 	stillNeeded := func() bool {
 		s.mu.Lock()
 		active := s.cur == g && !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"

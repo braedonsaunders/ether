@@ -56,6 +56,9 @@ type BrokerDeps struct {
 	MaxPendingStarts int
 	DB               *sql.DB
 	Cluster          clusterbus.Node
+	// ForwardSession answers a request by another server of the cluster. It has
+	// written nothing when it returns an error.
+	ForwardSession   func(w http.ResponseWriter, r *http.Request, node, session string, protocol frontend.Protocol) error
 	SessionHeartbeat time.Duration
 	Logger           *slog.Logger
 	Downloads        core.DownloadRemuxer
@@ -73,6 +76,11 @@ type BrokerDeps struct {
 	// it replaces SelectTracks and must preserve the unscoped behavior.
 	SelectScopedTracks func(context.Context, *core.Viewer, core.Device, *core.Title, core.MediaInfo, core.DecideOptions, bool, bool) (core.DecideOptions, error)
 	Lookup             func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error)
+	// StartAllowed asks the rules of the catalogue, the server's and the viewer's own, for
+	// a title that Lookup or MediaLookup found and that is about to play. It is asked when
+	// playing starts and not again while it goes on. It returns core.ErrNotFound for a title
+	// that the rules hide.
+	StartAllowed func(context.Context, *core.Viewer, *core.Title) error
 	// ContentGuideDecision checks only locally cached guide facts and is used
 	// only for actual playback plans and opens, never for browse visibility.
 	ContentGuideDecision func(context.Context, *core.Viewer, *core.Title) error
@@ -330,6 +338,7 @@ type Broker struct {
 
 	previews            map[string]previewSession
 	storedIndexes       map[string]storedIndex // by playback, guarded by mu
+	previewWaits        map[string]int         // held frame requests by playback, guarded by mu
 	shortMediaMu        sync.Mutex
 	shortMedia          map[string]shortMediaDelivery
 	endedPreviews       map[string]endedPreview
@@ -401,6 +410,7 @@ type Broker struct {
 	localLazyFlights     map[string]capability.Header
 	localLazyFlightsDone chan struct{}
 	xtreamWriteMu        sync.Mutex
+	noPeer               sync.Once
 	xtreamWrites         *store.Outbox[xtreamLeaseKey, xtreamLeaseWrite]
 	deliveryOrder        uint64
 	holdMu               sync.Mutex
@@ -744,6 +754,20 @@ func (b *Broker) titleUnreleased(ctx context.Context, title *core.Title) bool {
 		(b.deps.ArrLibraryDownloaded == nil || !b.deps.ArrLibraryDownloaded(ctx, title.Key))
 }
 
+// startAllowed is the one place that says whether the rules of the catalogue let a title
+// start: for a plan, a disc, a trailer, a source offer and a link that is opened. What a
+// request already opened or asked for is not asked again.
+func (b *Broker) startAllowed(ctx context.Context, viewer *core.Viewer, title *core.Title) error {
+	if b.deps.StartAllowed == nil || core.TitleAdmitted(ctx, viewer, title.Key) {
+		return nil
+	}
+	if err := b.deps.StartAllowed(ctx, viewer, title); err != nil {
+		return err
+	}
+	core.AdmitTitle(ctx, viewer, title.Key)
+	return nil
+}
+
 type waitForPreparationKey struct{}
 
 // WithPreparationCompletion lets an in-process caller join preparation until
@@ -949,7 +973,8 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		}
 		return b.planKind(core.WithLiveApp(ctx, string(req.Protocol)), req, v, clientCap, requested, play, &failureTitle, uploadReservation)
 	}
-	title, err := b.deps.Lookup(core.WithLiveApp(ctx, string(req.Protocol)), v, req.Device, req.Item)
+	appCtx := core.WithLiveApp(ctx, string(req.Protocol))
+	title, err := b.deps.Lookup(appCtx, v, req.Device, req.Item)
 	failureTitle = title
 	if err != nil {
 		if errors.Is(err, core.ErrUnauthorized) {
@@ -959,6 +984,13 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	}
 	if title == nil || title.Key != req.Item {
 		return frontend.PlayPlan{}, core.ErrNotFound
+	}
+	_, opensDisc := ctx.Value(discOpenKey{}).(*discOpenAttempt)
+	_, inDisc := ctx.Value(discSelectionKey{}).(core.KindInput) // which was asked for when it opened
+	if (play || opensDisc || core.PrerollPreparation(ctx)) && !inDisc {
+		if err := b.startAllowed(appCtx, v, title); err != nil {
+			return frontend.PlayPlan{}, err
+		}
 	}
 	if play && b.deps.ContentGuideDecision != nil {
 		if err := b.deps.ContentGuideDecision(ctx, v, title); err != nil {

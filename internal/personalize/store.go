@@ -236,10 +236,10 @@ func (s *sqlStore) shownDays(ctx context.Context, userID int64, since time.Time)
 	defer done()
 	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT item_key, COUNT(DISTINCT day) FROM (
 		SELECT user_id,item_key,day,last_at,kind FROM personalize_item_impressions
-		UNION ALL SELECT user_id,item_key,day,observed_at,kind FROM personalize_home_items
+		UNION ALL SELECT user_id,item_key,day,observed_at,kind FROM personalize_home_items WHERE window_id >= ?
 		) exposures
 		WHERE `+giveWay+` AND user_id = ? AND last_at >= ? AND kind NOT IN (?, ?)
-		GROUP BY item_key`, id, userID, ms(since), KindContinue, KindUpNext)
+		GROUP BY item_key`, homeWindowsSince(since), id, userID, ms(since), KindContinue, KindUpNext)
 	if err != nil {
 		return nil, err
 	}
@@ -284,8 +284,8 @@ func (s *sqlStore) lastSeen(ctx context.Context) (map[int64]time.Time, error) {
 func (s *sqlStore) kindShows(ctx context.Context, since time.Time) (map[int64]map[string]float64, error) {
 	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT user_id, kind, COUNT(DISTINCT day) FROM (
 		SELECT user_id,kind,day,last_at FROM personalize_row_impressions
-		UNION ALL SELECT user_id,kind,day,observed_at FROM personalize_home_rows
-		) exposures WHERE last_at >= ? GROUP BY user_id, kind`, ms(since))
+		UNION ALL SELECT user_id,kind,day,observed_at FROM personalize_home_rows WHERE window_id >= ?
+		) exposures WHERE last_at >= ? GROUP BY user_id, kind`, homeWindowsSince(since), ms(since))
 	if err != nil {
 		return nil, err
 	}
@@ -314,8 +314,8 @@ func (s *sqlStore) surfaceShows(ctx context.Context, since time.Time) (map[int64
 		CASE WHEN hub_id LIKE 'movie.%' THEN 'movies' WHEN hub_id LIKE 'tv.%' THEN 'shows' ELSE 'home' END AS surface,
 		COUNT(DISTINCT day) FROM (
 		SELECT user_id,kind,hub_id,day,last_at FROM personalize_row_impressions
-		UNION ALL SELECT user_id,kind,hub_id,day,observed_at FROM personalize_home_rows
-		) exposures WHERE last_at >= ? GROUP BY user_id, kind, surface`, ms(since))
+		UNION ALL SELECT user_id,kind,hub_id,day,observed_at FROM personalize_home_rows WHERE window_id >= ?
+		) exposures WHERE last_at >= ? GROUP BY user_id, kind, surface`, homeWindowsSince(since), ms(since))
 	if err != nil {
 		return nil, err
 	}
@@ -419,14 +419,11 @@ func (p playRecord) reward() float64 {
 }
 
 func (s *sqlStore) insertPlay(ctx context.Context, p *playRecord, keys []core.RatingKey, app core.Protocol) error {
-	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	p.app = app
+	// Looked up before the writer's turn: on a slow disk this reads for a second
+	// or more, and nobody could save anything meanwhile.
 	if len(keys) > 0 {
-		match, err := s.matchRecommendation(ctx, tx, *p, keys, app, 0, false)
+		match, err := s.matchRecommendation(ctx, store.WorkDB(ctx, s.db), *p, keys, app, 0, false)
 		if err != nil {
 			return err
 		}
@@ -436,6 +433,11 @@ func (s *sqlStore) insertPlay(ctx context.Context, p *playRecord, keys []core.Ra
 			p.kind = match.cohortKind
 		}
 	}
+	tx, err := store.WorkDB(ctx, s.db).BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	err = tx.QueryRowContext(ctx, `INSERT INTO personalize_plays
 		(user_id, item_key, taste_key, hub_id, kind, started_at, updated_at, duration_ms, start_fraction, max_fraction, completed, abandoned, device, daypart, weekend)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
@@ -556,16 +558,19 @@ func (s *sqlStore) replaceOverrides(ctx context.Context, userID int64, os []core
 // ---- retention -------------------------------------------------------------------
 
 // purge applies retention: item impressions older than itemDays days, row
-// impressions and plays older than 400 days. It returns the rows removed.
+// impressions and plays older than 400 days, and what Home showed (pruneHomes).
+// It returns the rows removed.
 func (s *sqlStore) purge(ctx context.Context, now time.Time, itemRetention time.Duration) (int64, error) {
-	var total int64
+	total, err := pruneHomes(ctx, store.WorkDB(ctx, s.db), now)
+	if err != nil {
+		return total, err
+	}
 	cutItems := dayOf(now.Add(-itemRetention), s.loc)
 	cutRows := dayOf(now.AddDate(0, 0, -400), s.loc)
 	for _, st := range []struct {
 		q   string
 		arg any
 	}{
-		{`DELETE FROM personalize_home_impressions WHERE observed_at < ?`, ms(now.AddDate(0, 0, -400))},
 		{`DELETE FROM personalize_item_impressions WHERE day < ?`, cutItems},
 		{`DELETE FROM personalize_row_impressions WHERE day < ?`, cutRows},
 		{`DELETE FROM personalize_recommendation_days WHERE day < ?`, cutRows},

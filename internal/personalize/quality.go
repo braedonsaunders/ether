@@ -77,7 +77,7 @@ func (b *builder) floors() *floors {
 	f := &floors{votes: map[core.MediaType]float64{}, recentPop: map[core.MediaType]float64{}}
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
 		base := priorVotes(typ)
-		pop := b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortPopularity, Desc: true, Limit: 200})
+		pop := b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortPopularity, Desc: true, Limit: 200, VoteCountSample: b.lightFloors})
 		var votes []float64
 		for _, t := range pop {
 			votes = append(votes, float64(t.VoteCount))
@@ -89,7 +89,7 @@ func (b *builder) floors() *floors {
 		}
 		f.votes[typ] = floor
 		var recent []float64
-		for _, t := range b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortReleased, Desc: true, Limit: 400}) {
+		for _, t := range b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortReleased, Desc: true, Limit: 400, ListPolicyFacts: b.lightFloors}) {
 			if !t.Released.IsZero() && !t.Released.After(b.now) && b.now.Sub(t.Released) <= recentDays*24*time.Hour {
 				recent = append(recent, t.Popularity)
 			}

@@ -1113,6 +1113,14 @@ file permissions; they contain both credentials and the credential key. Protect
 the backup directory and any network share accordingly. Encrypting a download
 does not encrypt existing snapshots or older downloads.
 
+### Behind a load balancer
+
+A playback runs on the node that opened it. When a load balancer sends an app to
+another node in between, that node passes the request on to the right one over
+the private connection between the nodes. If you set `ETHER_TRUSTED_PROXIES`, use
+the same value on every node: the node that plays decides with its own list which
+address the app comes from.
+
 ### When a node fails
 
 Plex apps know every node's address. When a node stops or loses its network,

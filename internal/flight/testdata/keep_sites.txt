@@ -118,9 +118,11 @@ livetv.upstreamTap.closedDone outside No live stream, guide or VOD work in torre
 livetv.upstreamTap.opening outside No live stream, guide or VOD work in torrent matching.
 livetv.upstreamTap.raceDone outside No live stream, guide or VOD work in torrent matching.
 livetv.upstreamTap.ready outside No live stream, guide or VOD work in torrent matching.
+livetv.virtualGuideCache.peopleSem outside No live stream, guide or VOD work in torrent matching.
 livetv.virtualGuideCache.prepSem outside No live stream, guide or VOD work in torrent matching.
 livetv.virtualGuideCache.wake outside No live stream, guide or VOD work in torrent matching.
 livetv.virtualGuideFlight.done outside No live stream, guide or VOD work in torrent matching.
+livetv.virtualGuideFlight.wanted outside No live stream, guide or VOD work in torrent matching.
 mediux.Client.reading outside Keep searches do not fetch MediUX artwork or look up shows on MediUX.
 newznab.Client.identityDone quota Account identity usage writer lifecycle.
 newznab.fetchLog.idle outside The NZB download record is written after the grab, outside Keep search.

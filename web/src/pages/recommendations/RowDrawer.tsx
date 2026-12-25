@@ -3121,7 +3121,8 @@ export function RowDrawer({
               {ctx.library === null &&
               source &&
               source.kind !== "collection-cards" &&
-              source.kind !== "picked-by-ether" ? (
+              source.kind !== "picked-by-ether" &&
+              source.kind !== "upcoming-events" ? (
                 <LibrariesSection
                   row={row}
                   source={source}

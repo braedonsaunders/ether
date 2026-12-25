@@ -648,6 +648,9 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 	if live, ok := s.svc().liveTV.(frontend.LiveHomeShelves); ok && s.liveTVEnabled() {
 		soft += "|" + live.LiveHomeRevision(ctx, pr.User)
 	}
+	if schedule, ok := s.liveEventSchedule(); ok {
+		soft += "|" + strconv.FormatUint(schedule.ScheduleRevision(), 36)
+	}
 	if route == continueHomeRoute {
 		// Its cards say how far the viewer has got, also in what they had begun before.
 		hard += homeStampPart("playhead", rev.Viewer)

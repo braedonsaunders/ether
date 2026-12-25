@@ -375,6 +375,10 @@ func TestKindHostMockAndKit(t *testing.T) {
 	if got, err := host.CacheOpen(ctx, ref); err != nil || string(got) != "bytes" {
 		t.Fatalf("cache open: %q %v", got, err)
 	}
+	host.KindTouchedIDs = map[string]map[string]bool{"recordings": {"a": true}}
+	if kept, err := host.KindDeleteKeeping(ctx, "recordings", []string{"a", "b"}, true); err != nil || len(kept) != 1 {
+		t.Fatalf("kept %q, %v", kept, err)
+	}
 	if err := host.KindDelete(ctx, "recordings", []string{"a"}); err != nil {
 		t.Fatal(err)
 	}

@@ -55,6 +55,8 @@ type liveTVWorkRequest struct {
 	Series          bool
 	Direct          *frontend.DirectLiveTarget
 	Quality         frontend.LiveTVPlaybackQuality
+	// Waiting: somebody waits for this guide.
+	Waiting bool `json:",omitempty"`
 }
 
 func liveTVWorkFor(ctx context.Context, viewer *core.User) liveTVWorkRequest {
@@ -444,6 +446,9 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 	case "prune":
 		return a.livetv.Prune(ctx)
 	case "guide":
+		if !in.Waiting {
+			ctx = livetv.ForBackgroundGuide(ctx)
+		}
 		return a.livetv.PlacedGuide(ctx, in.ID)
 	case "viewing":
 		return h.ViewingSessions(), nil
@@ -736,7 +741,7 @@ func (a *App) loadPlacedGuide(ctx context.Context, id string) (livetv.PlacedGuid
 	if !a.liveTVRemote() {
 		return livetv.PlacedGuideSnapshot{}, core.ErrNotAvailable
 	}
-	return callLiveTVWorker[livetv.PlacedGuideSnapshot](ctx, a, "guide", liveTVWorkRequest{ID: id})
+	return callLiveTVWorker[livetv.PlacedGuideSnapshot](ctx, a, "guide", liveTVWorkRequest{ID: id, Waiting: !livetv.IsBackgroundGuide(ctx)})
 }
 
 const liveTVNoticeTopic = "livetv:placement-notice"

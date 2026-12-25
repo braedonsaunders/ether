@@ -264,6 +264,22 @@ function builtinSources(): Omit<PageSource, "available" | "used" | "libraries">[
       look: {},
     },
     {
+      kind: "upcoming-events",
+      title: "Upcoming events",
+      description:
+        "Sports, fights and other events that start soon, soonest first. Needs a plugin that lists live events, such as Sports.",
+      keywords: ["sports", "ppv", "schedule"],
+      group: "live",
+      personal: false,
+      homeOnly: true,
+      look: {},
+      params: [
+        { key: "days", label: "Days ahead", type: "count", default: "7", min: 1, max: 14 },
+        { key: "leagues", label: "Leagues (separate with commas)", type: "text", max: 200 },
+        { key: "favorites", label: "Favourite teams only", type: "bool", default: "false" },
+      ],
+    },
+    {
       kind: "upcoming",
       keywords: genres,
       title: "Upcoming",

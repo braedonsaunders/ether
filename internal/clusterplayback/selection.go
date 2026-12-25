@@ -21,6 +21,24 @@ var (
 // Exhausted counts advisory pool reads, never retirement or release evidence.
 type SelectionError struct {
 	Eligible, Exhausted, Unsupported, Unavailable int
+	// Reason is the rule that kept the request off the last unsupported target.
+	Reason string
+}
+
+// unsupported is ErrUnsupported with the rule that says so.
+type unsupported string
+
+func (unsupported) Unwrap() error { return remotetranscode.ErrUnsupported }
+func (u unsupported) Error() string {
+	return remotetranscode.ErrUnsupported.Error() + ": " + string(u)
+}
+
+func (e *SelectionError) unsupported(err error) {
+	e.Unsupported++
+	var why unsupported
+	if errors.As(err, &why) {
+		e.Reason = string(why)
+	}
 }
 
 func (e *SelectionError) Unwrap() error {
@@ -37,7 +55,11 @@ func (e *SelectionError) Unwrap() error {
 }
 
 func (e *SelectionError) Error() string {
-	return fmt.Sprintf("%s (eligible=%d exhausted=%d unsupported=%d unavailable=%d)", e.Unwrap(), e.Eligible, e.Exhausted, e.Unsupported, e.Unavailable)
+	s := fmt.Sprintf("%s (eligible=%d exhausted=%d unsupported=%d unavailable=%d)", e.Unwrap(), e.Eligible, e.Exhausted, e.Unsupported, e.Unavailable)
+	if e.Reason != "" {
+		s += ": " + e.Reason
+	}
+	return s
 }
 
 // retryTargetCapacity changes an immutable placement operation only after a

@@ -386,7 +386,7 @@ func (run *scanRun) localSampleVolume(f *os.File, volume uint64) bool {
 	if local, ok := run.sampleVolumes[volume]; ok {
 		return local
 	}
-	local := !storageFor(f).volatile
+	local := !storageOf(f).volatile
 	if volume != 0 {
 		if run.sampleVolumes == nil {
 			run.sampleVolumes = make(map[uint64]bool)

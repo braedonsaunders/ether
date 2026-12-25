@@ -2497,6 +2497,26 @@ func (c *KindCatalog) collectPluginSearchOffer(ctx context.Context, rec pluginit
 	})
 }
 
+// LiveSearchItems asks the library's plugin for a query and returns the items
+// it answered that sq's other constraints admit, in the plugin's order. The
+// console uses it when the stored library matched nothing, so a provider's ID
+// or link finds a title there as it does in the apps.
+func (c *KindCatalog) LiveSearchItems(ctx context.Context, lib core.Library, sq pluginitems.SearchQuery) []core.KindItem {
+	if c == nil || c.items == nil || c.mgr == nil || lib.Source != core.LibraryPlugin ||
+		sq.CollectionID != 0 { // a list narrowed to a collection shows its titles only
+		return nil
+	}
+	rec, err := c.kindForLibrary(ctx, lib)
+	if err != nil || !rec.Decl.Browse.LiveSearch || !c.IsPluginLibraryActive(ctx, lib) {
+		return nil
+	}
+	sq.LibraryID = rec.LibraryID
+	if sq.Level != "" && len(sq.Levels) == 0 {
+		sq.Levels = []string{sq.Level}
+	}
+	return c.mergeLiveSearch(ctx, rec, sq, nil)
+}
+
 // mergeLiveSearch keeps the local order, replaces duplicate payloads with
 // current rows and appends remote-only matches in plugin order. Remote refs
 // have already matched the plugin's query, so apply the other SQL constraints
