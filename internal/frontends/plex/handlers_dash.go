@@ -245,7 +245,9 @@ func (s *Server) dashSession(w http.ResponseWriter, r *http.Request) (frontend.D
 	}
 	hs, entry := s.plexMediaSession(r, id)
 	if hs == nil {
-		writeHTTPError(w, http.StatusNotFound)
+		if !s.answeredByOwner(w, r, id) {
+			writeHTTPError(w, http.StatusNotFound)
+		}
 		return nil, 0, nil, false
 	}
 	ds, ok := hs.(frontend.DASHSession)

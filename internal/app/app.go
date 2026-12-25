@@ -353,6 +353,7 @@ type App struct {
 	// (heartbeated; see rolling.go).
 	drainMu     sync.Mutex
 	draining    atomic.Bool
+	carried     carriedSessions
 	drainOwners atomic.Uint32
 	// serving is set once the public listener serves requests and cleared
 	// when Run returns. A full server without a deployment file reports

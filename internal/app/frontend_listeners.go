@@ -327,6 +327,30 @@ func (m *frontendListeners) sharedHandlerOn(path string, listener frontend.Proto
 	return nil
 }
 
+// handlerOf is the mounted handler of one protocol for path, whichever port it
+// serves.
+func (m *frontendListeners) handlerOf(id frontend.Protocol, path string) http.Handler {
+	instance, ok := m.registry.Instance(id)
+	if !ok {
+		return nil
+	}
+	mount, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	m.mu.Lock()
+	var tracker *requestlog.UnauthorizedSummary
+	prefix := ""
+	if running := m.running[id]; running != nil {
+		tracker = running.unauthorized
+		for _, shared := range running.sharedPrefixes {
+			if (path == shared || strings.HasPrefix(path, shared+"/") ||
+				shared == "/emby" && strings.EqualFold(mount, "emby")) && len(shared) > len(prefix) {
+				prefix = shared
+			}
+		}
+	}
+	m.mu.Unlock()
+	return m.observe(id, prefix, instance.Handler(), tracker)
+}
+
 func (m *frontendListeners) sharedHandlerWithPrefix(path, mountPrefix string) http.Handler {
 	m.mu.Lock()
 	var chosen frontend.Protocol

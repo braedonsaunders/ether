@@ -148,6 +148,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		Coordination:            a.sessionCoordination,
 		OnProfileDiagnostic:     scorecardProfileDiagnostic(a),
 		DB:                      a.db, Cluster: a.clusterNode(), Live: live,
+		ForwardSession:       a.forwardSessionRequest,
 		Logger:               a.log.With("component", "sessions"),
 		Downloads:            a.downloadRemuxer,
 		DecisionTraces:       a.resolver,

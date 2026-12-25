@@ -56,6 +56,9 @@ type BrokerDeps struct {
 	MaxPendingStarts int
 	DB               *sql.DB
 	Cluster          clusterbus.Node
+	// ForwardSession answers a request by another server of the cluster. It has
+	// written nothing when it returns an error.
+	ForwardSession   func(w http.ResponseWriter, r *http.Request, node, session string, protocol frontend.Protocol) error
 	SessionHeartbeat time.Duration
 	Logger           *slog.Logger
 	Downloads        core.DownloadRemuxer
@@ -408,6 +411,7 @@ type Broker struct {
 	localLazyFlights     map[string]capability.Header
 	localLazyFlightsDone chan struct{}
 	xtreamWriteMu        sync.Mutex
+	noPeer               sync.Once
 	xtreamWrites         *store.Outbox[xtreamLeaseKey, xtreamLeaseWrite]
 	deliveryOrder        uint64
 	holdMu               sync.Mutex

@@ -447,6 +447,14 @@ func (e *PinnedReleaseError) Unwrap() error {
 	return e.Cause
 }
 
+// ErrSessionOwnerGone is a playback session whose server does not answer, and
+// ErrNoSessionPeer means that the servers of a cluster have no private
+// connection to each other.
+var (
+	ErrSessionOwnerGone = errors.New("The server that plays this doesn't answer")
+	ErrNoSessionPeer    = errors.New("no private connection to the other servers")
+)
+
 var (
 	ErrNotFound              = errors.New("not found")
 	ErrNotAvailable          = errors.New("not available yet")      // no acceptable release exists

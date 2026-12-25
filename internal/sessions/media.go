@@ -1797,6 +1797,13 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 			http.Error(w, "Session replaced", http.StatusConflict)
 			return
 		}
+		if handled, err := b.ForwardSession(w, r, parts[0], protocol); handled {
+			return
+		} else if err != nil {
+			frontend.SetSessionServerGone(w)
+			http.Error(w, core.ErrSessionOwnerGone.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		b.logMasterFailure(r, parts[0], "session unavailable")
 		http.NotFound(w, r)
 		return

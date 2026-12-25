@@ -3605,6 +3605,9 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 			writeHTTPError(w, http.StatusServiceUnavailable)
 			return
 		}
+		if s.answeredByOwner(w, r, id) {
+			return
+		}
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -3774,6 +3777,9 @@ func (s *Server) handleTranscodePing(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if e, ok := s.transcodes.get(sanitizeSessionID(r.URL.Query().Get("session"))); !ok || e.userID != FromContext(r.Context()).User.ID {
+		if !ok && s.answeredByOwner(w, r, r.URL.Query().Get("session")) {
+			return
+		}
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}

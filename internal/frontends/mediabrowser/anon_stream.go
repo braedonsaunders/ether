@@ -516,6 +516,9 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 // re-checked against the session so a forged handle can never select it.
 func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, access frontend.SessionAccess, sessions []frontend.Session, sessionID string, versionScope frontend.VersionScope, version, detailSource string, format frontend.StreamFormat, explicitSession bool) {
 	reqStarted := time.Now()
+	if i.answeredByOwner(w, r, sessionID) {
+		return
+	}
 	if version != "" && i.host.VersionHandles != nil && i.host.VersionHandles.MatchSession(i.identityContext(r), versionScope, version, sessionID) != nil {
 		http.NotFound(w, r)
 		return
