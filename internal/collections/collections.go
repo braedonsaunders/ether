@@ -1626,7 +1626,7 @@ func (s *Service) CollectionSelectionDetails(ctx context.Context, key core.Ratin
 // CheckMembers verifies that key is visible to user and that every key in want
 // belongs to the collection's first scanLimit served items, without hydrating
 // full item metadata (credits, keywords, aired counts).
-func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.RatingKey, want []core.RatingKey, scanLimit int) (*core.Collection, bool, error) {
+func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.RatingKey, want []core.RatingKey, scanLimit int) (col *core.Collection, matched bool, err error) {
 	if len(want) == 0 || scanLimit <= 0 {
 		return nil, false, nil
 	}
@@ -1637,6 +1637,18 @@ func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.Ra
 			wantSet[k] = true
 			wantList = append(wantList, k)
 		}
+	}
+	if missing := core.MissingMembers(ctx); missing != nil && !key.IsEphemeral() && key.Kind() != core.KindSmart {
+		// A network or a franchise strikes out what it has. The rest is not in it.
+		defer func() {
+			if err != nil || col == nil || matched {
+				return
+			}
+			for title := range wantSet {
+				missing(key, title)
+			}
+			matched = len(wantSet) < len(wantList)
+		}()
 	}
 	if key.Kind() == core.KindCollection && core.DetailCollectionPolicy(ctx) {
 		if stored, ok := s.cat.(interface {
