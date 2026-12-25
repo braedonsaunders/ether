@@ -225,6 +225,7 @@ var mixedSections = map[string]map[string]Scope{
 		// The resolver tool is a binary on this node's disk.
 		"resolverCommand": Local,
 		"resolverArgs":    Local,
+		"youtubeClients":  Local,
 		"resolverTimeout": Local,
 	},
 	"usenet": {

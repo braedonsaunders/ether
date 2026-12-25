@@ -482,36 +482,39 @@ type App struct {
 	trackprefs         *trackprefs.Service
 	markers            *markers.Service
 	extras             *extras.Service
-	prerolls           *prerolls.Service
-	pluginContent      *onair.PluginContentCache
-	onair              *onair.Service
-	backups            *backup.Service
-	migration          *migrate.Service
-	safety             *safety.Service
-	updates            *updateState
-	frontends          *frontendRuntime
-	clientLogs         *logfile.ClientLogs
-	clientsDirOnce     sync.Once
-	clientsDir         config.ClientsDirInfo
-	velaOnce           sync.Once
-	velaDist           *veladist.Manager
-	velaSkinsOnce      sync.Once
-	velaSkins          *vela.SkinStore
-	velaSkinHTTP       *http.Client
-	frontendClients    *frontendClients
-	artwork            *artworkservice.Source
-	mediuxOnce         sync.Once
-	mediuxService      *ownerMediUX
-	downloadRemuxer    core.DownloadRemuxer
-	plexMetaMu         sync.Mutex
-	plexMetaClose      func()
-	spikeLibrary       *spike.Library
-	handler            http.Handler
-	consoleHandler     http.Handler
-	front              atomic.Pointer[frontDoor]
-	instanceLock       *instanceLock
-	closers            []func()
-	closeOnce          sync.Once
+	// sideClips is a second extras service for viewers' side clips: the same
+	// yt-dlp fetch and cache code as trailers, in its own folder and log.
+	sideClips       *extras.Service
+	prerolls        *prerolls.Service
+	pluginContent   *onair.PluginContentCache
+	onair           *onair.Service
+	backups         *backup.Service
+	migration       *migrate.Service
+	safety          *safety.Service
+	updates         *updateState
+	frontends       *frontendRuntime
+	clientLogs      *logfile.ClientLogs
+	clientsDirOnce  sync.Once
+	clientsDir      config.ClientsDirInfo
+	velaOnce        sync.Once
+	velaDist        *veladist.Manager
+	velaSkinsOnce   sync.Once
+	velaSkins       *vela.SkinStore
+	velaSkinHTTP    *http.Client
+	frontendClients *frontendClients
+	artwork         *artworkservice.Source
+	mediuxOnce      sync.Once
+	mediuxService   *ownerMediUX
+	downloadRemuxer core.DownloadRemuxer
+	plexMetaMu      sync.Mutex
+	plexMetaClose   func()
+	spikeLibrary    *spike.Library
+	handler         http.Handler
+	consoleHandler  http.Handler
+	front           atomic.Pointer[frontDoor]
+	instanceLock    *instanceLock
+	closers         []func()
+	closeOnce       sync.Once
 	// lateClosers stops services built on first use after startup.
 	lateClosers       lateClosers
 	fallbackItemsOnce sync.Once

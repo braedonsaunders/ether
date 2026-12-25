@@ -1303,6 +1303,7 @@ func (i *instance) routes() {
 	i.route("GET", "/branding/{asset}", i.brandingAsset)
 	i.route("HEAD", "/branding/{asset}", i.brandingAsset)
 	i.route("GET", "/events", i.appearanceEvents)
+	i.route("GET", "/side-clip/{id}", i.sideClip)
 	i.route("GET", "/libraries", i.libraries)
 	i.route("GET", "/libraries/{id}/items", i.libraryItems)
 	i.route("GET", "/libraries/{id}/jump", i.libraryJump)

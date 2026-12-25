@@ -40,6 +40,41 @@ const (
 
 var trailerFallbackHeights = []int{1080, 720, 480, 360}
 
+// youTubeClientArg is yt-dlp's --extractor-args value naming the owner's
+// YouTube player clients (Extras.YouTubeClients), or "" for yt-dlp's own
+// choice. Only plain client names pass, so the value cannot carry other
+// extractor arguments.
+func youTubeClientArg(names []string) string {
+	clients := make([]string, 0, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
+			continue
+		}
+		clients = append(clients, name)
+	}
+	if len(clients) == 0 {
+		return ""
+	}
+	return "youtube:player_client=" + strings.Join(clients, ",")
+}
+
+// extraHeights is the download ladder under a cap: the cap first (the format
+// selector takes the tallest copy at or below it), then the smaller rungs.
+// No cap keeps the trailer ladder.
+func extraHeights(capHeight int) []int {
+	if capHeight <= 0 {
+		return trailerFallbackHeights
+	}
+	heights := []int{capHeight}
+	for _, h := range trailerFallbackHeights {
+		if h < capHeight {
+			heights = append(heights, h)
+		}
+	}
+	return heights
+}
+
 // trailerEntryLimit returns the maximum size of a single cached trailer MP4
 // for a cache cap. The 160 MiB default covers full-length 1080p trailers under
 // the default 512 MiB cache cap, scales with larger caches (cap/4 up to
@@ -105,7 +140,14 @@ func (s *Service) trailerGeneration(e Extra) string {
 		identity, _ = json.Marshal([]any{"plex-discover-v1", e.ParentKey, e.DiscoverKey, e.PublishedAt.UTC()})
 	} else {
 		c := s.cfg()
-		identity, _ = json.Marshal([]any{"split-mux-v1", e.ParentKey, e.Site, e.SiteKey, e.PublishedAt.UTC(), c.ResolverCommand, c.ResolverArgs})
+		parts := []any{"split-mux-v1", e.ParentKey, e.Site, e.SiteKey, e.PublishedAt.UTC(), c.ResolverCommand, c.ResolverArgs}
+		if e.maxHeight > 0 {
+			parts = append(parts, e.maxHeight)
+		}
+		if e.maxSeconds > 0 {
+			parts = append(parts, "first", e.maxSeconds)
+		}
+		identity, _ = json.Marshal(parts)
 	}
 	h := sha256.Sum256(identity)
 	return hex.EncodeToString(h[:])
@@ -837,7 +879,7 @@ func (s *Service) downloadExtra(ctx context.Context, e Extra, stage string, limi
 	softLimit := trailerSoftLimit(limit)
 	runCtx := withRunnerProxy(ctx, runnerProxyConfig{proxy: proxy, policyEnabled: policyEnabled, bypass: bypass})
 	var sizeErr error
-	for _, maxHeight := range trailerFallbackHeights {
+	for _, maxHeight := range extraHeights(e.maxHeight) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -850,6 +892,12 @@ func (s *Service) downloadExtra(ctx context.Context, e Extra, stage string, limi
 		args := make([]string, 0, 24)
 		if proxy != nil {
 			args = append(args, "--proxy", proxy.String())
+		}
+		if clients := youTubeClientArg(cfg.YouTubeClients); clients != "" && e.Site == "YouTube" {
+			args = append(args, "--extractor-args", clients)
+		}
+		if e.maxSeconds > 0 {
+			args = append(args, "--download-sections", fmt.Sprintf("*0-%d", e.maxSeconds))
 		}
 		args = append(args,
 			"--no-playlist", "--no-cache-dir", "--no-progress", "--no-warnings",

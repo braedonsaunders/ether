@@ -1200,6 +1200,32 @@ export const entries: Record<string, Explain> = {
     get default() {
       return t("Empty (yt-dlp default).");
     },
+    related: ["youtubeClients"],
+  },
+  youtubeClients: {
+    get label() {
+      return t("YouTube clients");
+    },
+    aliases: ["yt-dlp", "player client", "not a bot", "sign in to confirm", "brain rot"],
+    config: "extras.youtubeClients",
+    get summary() {
+      return t("Which YouTube apps yt-dlp asks as when it downloads trailers and Vela brain rot clips.");
+    },
+    tier: "expert",
+    get what() {
+      return t(
+        "yt-dlp player clients, tried in order, when Ether downloads a YouTube trailer or a Vela brain rot clip. Each name is a yt-dlp client such as tv_simply, web_embedded or mweb.",
+      );
+    },
+    get impact() {
+      return t("No cost. A name yt-dlp doesn't know is skipped.");
+    },
+    get bestFor() {
+      return t("A server whose YouTube downloads fail with \"Sign in to confirm you're not a bot\".");
+    },
+    get default() {
+      return t("Empty (yt-dlp's own choice).");
+    },
     related: ["resolverCommand"],
   },
   resolverTimeout: {

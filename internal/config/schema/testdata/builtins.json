@@ -1874,6 +1874,17 @@
               "placeholder": "-g, -f, b[ext=mp4]/b, --no-playlist, {url}"
             },
             {
+              "help": {
+                "source": "Leave empty for yt-dlp's own choice. If YouTube asks to confirm you're not a bot, try tv_simply, web_embedded, mweb."
+              },
+              "key": "youtubeClients",
+              "kind": "list",
+              "label": {
+                "source": "YouTube clients"
+              },
+              "placeholder": "tv_simply, web_embedded, mweb"
+            },
+            {
               "key": "resolverTimeout",
               "kind": "duration",
               "label": {
