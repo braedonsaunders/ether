@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -81,6 +82,17 @@ func (p *accountPacer) reserveRead(ctx context.Context, path string, replay bool
 	}
 	w.requests = append(w.requests, keepRead{now, path})
 	return nil
+}
+
+// limited notes a rate limit that an answer names in its body, and is err with the time
+// when it ends, as for the status 429: without one a refusal of Keep's requests would
+// pause Play as well (observe). A paced request gets its own from pacedCall.
+func (p *accountPacer) limited(ctx context.Context, r apiRequest, delay time.Duration, err error) error {
+	until := p.pauseRead(ctx, delay)
+	if r.paced || core.IndexerPurpose(ctx) == core.IndexerPurposeTest {
+		return err
+	}
+	return fmt.Errorf("%w: %w", p.throttleErrorAt(until), err)
 }
 
 func (p *accountPacer) pauseRead(ctx context.Context, delay time.Duration) time.Time {

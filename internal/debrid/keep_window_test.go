@@ -3,11 +3,15 @@ package debrid
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestKeepReadWindow(t *testing.T) {
@@ -108,5 +112,87 @@ func TestKeepReadThrottle(t *testing.T) {
 				t.Fatal(a, err)
 			}
 		})
+	}
+}
+
+// A rate limit that an answer names in its body, and not by its status, pauses the
+// requests of Keep alone too: the error says until when, so no wait is made up for Play.
+func TestKeepLimitInTheBodyLeavesPlayAlone(t *testing.T) {
+	keep, play := keepReadContext(t.Context()), core.WithExplicitPlay(t.Context())
+	for _, tc := range []struct {
+		kind, body, retry string
+		seconds           int
+	}{
+		{"torbox", `{"success":false,"error":"RATE_LIMITED"}`, "", 61},
+		{"torbox", `{"success":false,"error":"COOLDOWN_LIMIT"}`, "600", 600},
+		{"offcloud", `{"error":"Too many requests"}`, "", 60},
+		{"offcloud", `{"error":"rate limit"}`, "120", 120},
+	} {
+		t.Run(tc.kind+tc.retry, func(t *testing.T) {
+			now, limited := time.Unix(1700000000, 0), true
+			p := readAccountFixture(tc.kind, func() time.Time { return now }, func(r *http.Request) (*http.Response, error) {
+				a, err := accountReply(r, 200, tc.retry)
+				if limited {
+					a.StatusCode, a.Body = 400, io.NopCloser(strings.NewReader(tc.body))
+				}
+				return a, err
+			})
+			s, e := &Service{now: func() time.Time { return now }}, newEntry(config.DebridProvider{ID: "account", Kind: tc.kind, APIKey: testKey}, 1)
+			e.p = p
+			if tb, ok := p.(*torBox); ok {
+				e.api = tb.api
+			} else {
+				e.api = p.(*offcloud).api
+			}
+			_, err := p.Account(keep)
+			until := now.Add(time.Duration(tc.seconds) * time.Second)
+			if !errors.Is(err, ErrRateLimited) || !core.SourceRetryAt(err).Equal(until) {
+				t.Errorf("want until %v: %v", until, err)
+			}
+			s.observe(e, err)
+			limited = false
+			if _, err := p.Account(play); err != nil {
+				t.Errorf("Play waits: %v", err)
+			}
+			if _, err := p.Account(keep); !core.SourceRetryAt(err).Equal(until) {
+				t.Errorf("Keep does not wait: %v", err)
+			}
+			// What a Play is told pauses the account, for all.
+			limited = true
+			_, err = p.Account(play)
+			if s.observe(e, err); !core.SourceRetryAt(err).Equal(e.api.retryAt()) || !e.api.retryAt().After(now) {
+				t.Errorf("until %v: %v", e.api.retryAt(), err)
+			}
+			now = now.Add(time.Hour)
+			_, err = p.Account(core.WithIndexerPurpose(play, core.IndexerPurposeTest))
+			if !errors.Is(err, ErrRateLimited) || !core.SourceRetryAt(err).IsZero() {
+				t.Errorf("a test of the settings: %v", err)
+			}
+		})
+	}
+}
+
+// A Keep add on TorBox whose item is asked about too often: a Play may ask at once.
+func TestKeepAddToldToSlowDownLeavesPlayAlone(t *testing.T) {
+	keepWaitForClaims(t)
+	f := newLifecycle(t, config.DebridTorBox, "pending")
+	told := 0
+	intercept(t, f, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/torrents/mylist" || r.URL.Query().Get("id") != "77" {
+			return false
+		}
+		told++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"success":false,"error":"RATE_LIMITED","detail":"slow down","data":null}`)
+		return true
+	})
+	s := keepAll(f.service(store.OpenTest(t), nil))
+	e := s.active()[0]
+	_, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
+	if f.adds.Load() != 1 || told == 0 {
+		t.Fatalf("%d adds, told %d times: %v", f.adds.Load(), told, err)
+	}
+	if until := e.api.retryAt(); until.After(f.clock.now()) {
+		t.Errorf("a Play waits for %s: %v", until.Sub(f.clock.now()), err)
 	}
 }
