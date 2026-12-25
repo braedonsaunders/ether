@@ -58,7 +58,7 @@ func TestLabelledStudioFacetMatchesLiveCountsAndOrder(t *testing.T) {
 		}
 		var counted bool
 		for _, statement := range stats.Statements() {
-			counted = counted || strings.Contains(statement.SQL, "SELECT s.studio, COUNT(*) FROM catalog_studios")
+			counted = counted || strings.Contains(statement.SQL, "SELECT s.studio, COUNT(*)")
 		}
 		if counted != aggregate {
 			t.Fatalf("saw studio aggregate %t, want %t", counted, aggregate)

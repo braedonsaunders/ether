@@ -1861,9 +1861,19 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 	if c.ownerCollectionLabels {
 		keySQL = "CASE WHEN t.show_key<>0 THEN t.show_key ELSE t.key END"
 	}
-	labelConds, labelArgs := c.collectionLabelConds(f, "t.collection_name", keySQL, "t.key", "t.show_key")
+	denied := f
+	denied.IncludeCollectionNames = nil
+	labelConds, labelArgs := c.collectionLabelConds(denied, "t.collection_name", keySQL, "t.key", "t.show_key")
 	conds = append(conds, labelConds...)
 	args = append(args, labelArgs...)
+	if len(f.IncludeCollectionNames) > 0 {
+		// SQLite asks in this order. Few titles carry the label of a share, so
+		// that question spares nearly all of them the longer ones.
+		allowed := core.Filter{IncludeCollectionNames: f.IncludeCollectionNames}
+		labelConds, labelArgs := c.collectionLabelConds(allowed, "t.collection_name", keySQL, "t.key", "t.show_key")
+		conds = append(labelConds, conds...)
+		args = append(labelArgs, args...)
+	}
 	if f.Collection > 0 && len(f.Collections) == 0 {
 		conds = append(conds, "t.collection_id=?")
 		args = append(args, f.Collection)
