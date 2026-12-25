@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -46,7 +47,9 @@ type restoreRig struct {
 	archive               bool     // Real-Debrid: one link for several files
 	cut                   bool     // the listing is not whole
 	otherList, otherQueue string   // rows beside the items
-	hide                  bool     // an added item is not listed or answered for
+	log                   io.Writer
+	name                  string // of the account
+	hide                  bool   // an added item is not listed or answered for
 	adds                  int
 	serial                int // of the last item made
 	deletes               int
@@ -287,8 +290,8 @@ func newRestoreRig(t *testing.T, db *sql.DB, kind string) *restoreRig {
 func (r *restoreRig) start() {
 	info, _ := LookupKind(r.kind)
 	opts := keepReadOptions(r.serve)
-	r.Service = NewService(config.Debrid{RemoveUncached: true, CachedOnly: r.cachedOnly, Providers: []config.DebridProvider{{ID: "account", Kind: r.kind, APIKey: testKey + r.t.Name(), Enabled: true}}},
-		Options{DB: r.db, InstallID: claimTestInstall, Now: func() time.Time { return r.now }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	r.Service = NewService(config.Debrid{RemoveUncached: true, CachedOnly: r.cachedOnly, Providers: []config.DebridProvider{{ID: "account", Kind: r.kind, Name: r.name, APIKey: testKey + r.t.Name(), Enabled: true}}},
+		Options{DB: r.db, InstallID: claimTestInstall, Now: func() time.Time { return r.now }, Logger: slog.New(slog.NewTextHandler(cmp.Or(r.log, io.Discard), &slog.HandlerOptions{Level: slog.LevelDebug})),
 			KeepProtected: func(context.Context, KeepRemoval) (bool, error) { return false, nil },
 			NewProvider: func(cfg config.DebridProvider, o ProviderOptions) (Provider, error) {
 				o.BaseURL, o.HTTPClient, o.ReadyPolls, o.PollInterval = opts.BaseURL, opts.HTTPClient, 1, time.Millisecond
@@ -357,12 +360,12 @@ func TestRestoreOutcomes(t *testing.T) {
 				r.start()
 				run := r.mustBegin()
 				hash := fmt.Sprintf("%040x", 100+i)
-				got, reason, stop := run.Restore(hash, "name")
+				got, reason, stop := run.Restore(hash, "name", true)
 				if got != tc.want || stop != nil || (got == RestoreAdded) != (reason == nil) || r.adds != tc.adds {
 					t.Errorf("%s, reason %v, stop %v, %d adds; want %s", got, reason, stop, r.adds, tc.want)
 				}
 				// Asked again in the same run, nothing is sent.
-				if again, why, _ := run.Restore(strings.ToUpper(hash), "name"); again != tc.want || !errors.Is(why, reason) || r.adds != tc.adds {
+				if again, why, _ := run.Restore(strings.ToUpper(hash), "name", true); again != tc.want || !errors.Is(why, reason) || r.adds != tc.adds {
 					t.Errorf("again %s, %d adds", again, r.adds)
 				}
 				if r.kind == config.DebridRealDebrid && strings.HasPrefix(tc.name, "no main video") && r.items[0].selected != "1,2" {
@@ -412,7 +415,7 @@ func TestRestoreNeverRemoves(t *testing.T) {
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
 		r.uncached = true
 		run := r.mustBegin()
-		if got, _, _ := run.Restore(restoreHash, "name"); got != RestoreUnfinished {
+		if got, _, _ := run.Restore(restoreHash, "name", true); got != RestoreUnfinished {
 			t.Fatal(got)
 		}
 		run.Close()
@@ -438,14 +441,14 @@ func TestRestoreStoresClaimFirst(t *testing.T) {
 			}
 			return 0, ""
 		}
-		if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreAdded || stored != 1 {
+		if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestoreAdded || stored != 1 {
 			t.Fatalf("%s %v %v, %d claims stored at the send", got, reason, stop, stored)
 		}
 		if _, err := r.db.Exec(`ALTER TABLE debrid_claims RENAME COLUMN site TO moved`); err != nil {
 			t.Fatal(err)
 		}
 		r.now = r.now.Add(time.Minute)
-		got, _, stop := run.Restore(strings.Repeat("cd", 20), "name")
+		got, _, stop := run.Restore(strings.Repeat("cd", 20), "name", true)
 		if got != RestoreSkipped || !errors.Is(stop, errRestoreRecord) || r.adds != 1 {
 			t.Errorf("without a claim: %s, stop %v, %d adds", got, stop, r.adds)
 		}
@@ -480,7 +483,7 @@ func TestRestoreClaimWait(t *testing.T) {
 			if play {
 				want = errKeepPlayWaiting
 			}
-			got, _, stop := run.Restore(restoreHash, "name")
+			got, _, stop := run.Restore(restoreHash, "name", true)
 			if got != RestoreSkipped || !errors.Is(stop, want) || r.adds != 0 {
 				t.Errorf("%s %v, %d adds", got, stop, r.adds)
 			}
@@ -501,7 +504,7 @@ func TestRestoreHeldBack(t *testing.T) {
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
 		r.keepBeforeSend = func() { r.keepAdds.set(false, r.kind) }
 		run := r.mustBegin()
-		if got, _, stop := run.Restore(restoreHash, "name"); got != RestoreSkipped || !errors.Is(stop, ErrKeepAddsOff) || r.adds != 0 {
+		if got, _, stop := run.Restore(restoreHash, "name", true); got != RestoreSkipped || !errors.Is(stop, ErrKeepAddsOff) || r.adds != 0 {
 			t.Fatalf("%s %v, %d adds", got, stop, r.adds)
 		}
 		run.Close()
@@ -511,7 +514,7 @@ func TestRestoreHeldBack(t *testing.T) {
 			t.Fatalf("claim %q, %v", state, err)
 		}
 		r.start()
-		if got, reason, stop := r.mustBegin().Restore(restoreHash, "name"); got != RestoreAdded {
+		if got, reason, stop := r.mustBegin().Restore(restoreHash, "name", true); got != RestoreAdded {
 			t.Errorf("the next run: %s %v %v", got, reason, stop)
 		}
 	})
@@ -553,7 +556,7 @@ func TestRestoreAfterCrash(t *testing.T) {
 				}
 				run := r.mustBegin()
 				defer func() { run.Close(); r.now = r.now.Add(10 * time.Minute) }()
-				if got, reason, stop := run.Restore(hash, "name"); got != tc.want || stop != nil || r.adds != tc.adds {
+				if got, reason, stop := run.Restore(hash, "name", true); got != tc.want || stop != nil || r.adds != tc.adds {
 					t.Errorf("%s %v %v, %d adds; want %s, %d", got, reason, stop, r.adds, tc.want, tc.adds)
 				}
 			})
@@ -575,7 +578,7 @@ func TestRestoreReadsAgain(t *testing.T) {
 		first := r.lists
 		for _, hash := range held {
 			r.now = r.now.Add(5 * time.Second) // for the account's pace
-			if got, _, stop := run.Restore(hash, "name"); got != RestorePresent || stop != nil {
+			if got, _, stop := run.Restore(hash, "name", true); got != RestorePresent || stop != nil {
 				t.Fatal(got, stop)
 			}
 		}
@@ -584,21 +587,21 @@ func TestRestoreReadsAgain(t *testing.T) {
 		if r.lists != first {
 			t.Fatalf("%d listings for %d rows", r.lists, len(held))
 		}
-		if got, _, stop := run.Restore(restoreHash, "name"); got != RestorePresent || stop != nil || r.adds != 0 || r.lists == first {
+		if got, _, stop := run.Restore(restoreHash, "name", true); got != RestorePresent || stop != nil || r.adds != 0 || r.lists == first {
 			t.Errorf("row 51: %s %v, %d adds, %d listings", got, stop, r.adds, r.lists)
 		}
 		run.listing.rows, r.cut = restoreListingRows, true
-		if got, _, stop := run.Restore(strings.Repeat("cd", 20), "name"); got != RestoreSkipped || !errors.Is(stop, ErrListIncomplete) || r.adds != 0 {
+		if got, _, stop := run.Restore(strings.Repeat("cd", 20), "name", true); got != RestoreSkipped || !errors.Is(stop, ErrListIncomplete) || r.adds != 0 {
 			t.Errorf("cut listing: %s %v, %d adds", got, stop, r.adds)
 		}
 		r.cut = false
 		r.now = r.now.Add(time.Minute)
-		if got, _, stop := run.Restore(held[0], "name"); got != RestorePresent || stop != nil {
+		if got, _, stop := run.Restore(held[0], "name", true); got != RestorePresent || stop != nil {
 			t.Fatal(got, stop)
 		}
 		users := r.users
 		r.user = "someone else"
-		if got, _, stop := run.Restore(strings.Repeat("ce", 20), "name"); got != RestoreSkipped || !errors.Is(stop, ErrRestoreAccount) || r.adds != 0 || r.users == users {
+		if got, _, stop := run.Restore(strings.Repeat("ce", 20), "name", true); got != RestoreSkipped || !errors.Is(stop, ErrRestoreAccount) || r.adds != 0 || r.users == users {
 			t.Errorf("changed account: %s %v, %d adds", got, stop, r.adds)
 		}
 	})
@@ -610,7 +613,7 @@ func TestRestoreReadsAgain(t *testing.T) {
 func TestRestoreListingLasts(t *testing.T) {
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
 		run := r.mustBegin()
-		if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreAdded || stop != nil {
+		if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestoreAdded || stop != nil {
 			t.Fatal(got, reason, stop)
 		}
 		run.Close()
@@ -621,7 +624,7 @@ func TestRestoreListingLasts(t *testing.T) {
 			e.sem.release()
 		}
 		again := r.goOn(run.Listing())
-		if got, _, stop := again.Restore(restoreHash, "name"); got != RestorePresent || stop != nil || r.adds != 1 || r.lists != lists {
+		if got, _, stop := again.Restore(restoreHash, "name", true); got != RestorePresent || stop != nil || r.adds != 1 || r.lists != lists {
 			t.Fatalf("own add: %s %v, %d adds, %d listings", got, stop, r.adds, r.lists-lists)
 		}
 		again.Close()
@@ -684,7 +687,7 @@ func TestRestoreRequests(t *testing.T) {
 				var got RestoreOutcome
 				var reason error
 				before := run.listing
-				if got, reason, stop = run.Restore(fmt.Sprintf("%040x", 5000+i), "name"); !got.OpenAfter(stop) {
+				if got, reason, stop = run.Restore(fmt.Sprintf("%040x", 5000+i), "name", true); !got.OpenAfter(stop) {
 					if i++; got != RestoreAdded {
 						t.Fatalf("row %d: %s, %v, %v", i, got, reason, stop)
 					}
@@ -741,7 +744,7 @@ func TestRestoreUnread(t *testing.T) {
 					}
 				}
 				r.onFiles = hold // AllDebrid reads no item in an add
-				got, reason, stop := run.Restore(hash, "name")
+				got, reason, stop := run.Restore(hash, "name", true)
 				r.onInfo, r.onFiles = nil, nil
 				if got != RestoreUnread || !got.OpenAfter(stop) || r.adds != adds+1 {
 					t.Fatalf("%s, %v, %v, %d adds", got, reason, stop, r.adds-adds)
@@ -756,7 +759,7 @@ func TestRestoreUnread(t *testing.T) {
 				for _, listing := range []*RestoreListing{run.Listing(), nil} {
 					next := r.goOn(listing)
 					want := map[bool]RestoreOutcome{true: RestoreAdded, false: RestorePresent}[listing != nil]
-					if got, reason, stop := next.Restore(hash, "name"); got != want || stop != nil || r.adds != adds+1 {
+					if got, reason, stop := next.Restore(hash, "name", true); got != want || stop != nil || r.adds != adds+1 {
 						t.Fatalf("next run: %s, %v, %v, %d adds", got, reason, stop, r.adds-adds)
 					}
 					next.Close()
@@ -780,7 +783,7 @@ func TestRestoreRefusals(t *testing.T) {
 	}
 	run.Close()
 	run.Close()
-	if got, _, stop := run.Restore(restoreHash, "name"); got != RestoreSkipped || stop == nil {
+	if got, _, stop := run.Restore(restoreHash, "name", true); got != RestoreSkipped || stop == nil {
 		t.Errorf("after the end: %s %v", got, stop)
 	}
 	lists := r.lists
@@ -819,7 +822,7 @@ func TestRestoreRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	if got, _, stop := run.Restore(restoreHash, "name"); got != RestoreSkipped || !errors.Is(stop, context.Canceled) || r.adds != 0 {
+	if got, _, stop := run.Restore(restoreHash, "name", true); got != RestoreSkipped || !errors.Is(stop, context.Canceled) || r.adds != 0 {
 		t.Errorf("cancelled: %s %v", got, stop)
 	}
 	run.Close()
@@ -858,7 +861,7 @@ func TestRestoreSelectsLater(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					got, reason, end := run.Restore(restoreHash, "name")
+					got, reason, end := run.Restore(restoreHash, "name", true)
 					if got != RestoreChoosing && got != RestoreUnread || !got.OpenAfter(end) || r.adds != 1 || r.selections != 0 || run.Sent() != 1 {
 						t.Fatalf("%s %v %v, %d adds, %d selections", got, reason, end, r.adds, r.selections)
 					}
@@ -877,7 +880,7 @@ func TestRestoreSelectsLater(t *testing.T) {
 						t.Fatalf("the next plan: %v %v", actions, err)
 					}
 					next := r.mustBegin()
-					got, reason, end = next.Restore(restoreHash, "name")
+					got, reason, end = next.Restore(restoreHash, "name", true)
 					if got != RestoreAdded || end != nil || r.adds != 1 || next.Sent() != 0 || r.selections != 1 || r.items[0].selected != want || r.deletes != 0 {
 						t.Fatalf("%s %v %v, %d adds, %d selections of %q", got, reason, end, r.adds, r.selections, r.items[0].selected)
 					}
@@ -946,7 +949,7 @@ func TestRestoreChoiceStaysOpen(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					got, reason, stop := run.Restore(restoreHash, "name")
+					got, reason, stop := run.Restore(restoreHash, "name", true)
 					run.Close()
 					if r.adds != 1 || r.deletes != 0 || (r.selections > 0) != (tc.sent || try == 3) {
 						t.Fatalf("try %d: %d adds, %d deletes, %d selections", try, r.adds, r.deletes, r.selections)
@@ -986,7 +989,7 @@ func TestRestoreOwnDownloading(t *testing.T) {
 	r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
 	r.converting = true
 	run := r.mustBegin()
-	if got, _, stop := run.Restore(restoreHash, "name"); got != RestoreChoosing || stop != nil {
+	if got, _, stop := run.Restore(restoreHash, "name", true); got != RestoreChoosing || stop != nil {
 		t.Fatal(got, stop)
 	}
 	run.Close()
@@ -994,11 +997,93 @@ func TestRestoreOwnDownloading(t *testing.T) {
 	r.converting, r.items[0].state, r.items[0].selected = false, "downloading", "1"
 	for _, listing := range []*RestoreListing{run.Listing(), nil} {
 		next := r.goOn(listing)
-		if got, reason, stop := next.Restore(restoreHash, "name"); got != RestoreUnfinished || !errors.Is(reason, errRestoreUnfinished) || stop != nil || r.adds != 1 || r.selections != 0 {
+		if got, reason, stop := next.Restore(restoreHash, "name", true); got != RestoreUnfinished || !errors.Is(reason, errRestoreUnfinished) || stop != nil || r.adds != 1 || r.selections != 0 {
 			t.Fatalf("%s %v %v, %d adds, %d selections", got, reason, stop, r.adds, r.selections)
 		}
 		next.Close()
 	}
+}
+
+// What was added is not added again, and what was shown as an item to go on with
+// is not added at all: when it is not there any more, the row says so.
+func TestRestoreAddsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		own  bool // a restore has added it before
+		wait time.Duration
+		keep bool // the run goes on with the listing it had
+	}{
+		{"never there", false, 0, false},
+		{"taken away, with the listing it had", true, 0, true},
+		{"taken away, after a long wait", true, time.Hour, false},
+		{"taken away, after a long wait with its listing", true, time.Hour, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
+			r.converting = true
+			var listing *RestoreListing
+			if tc.own {
+				run := r.mustBegin()
+				if got, _, stop := run.Restore(restoreHash, "name", true); got != RestoreChoosing || stop != nil || r.adds != 1 {
+					t.Fatal(got, stop)
+				}
+				run.Close()
+				flushClaims(t, r.claims)
+				if tc.keep {
+					listing = run.Listing()
+				}
+			}
+			adds := r.adds
+			r.items, r.now = nil, r.now.Add(tc.wait)
+			if tc.wait > 0 { // the claims carry the database's clock
+				if _, err := r.db.Exec(`UPDATE debrid_claims SET sent_at=1`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := r.goOn(listing)
+			got, reason, stop := run.Restore(restoreHash, "name", false)
+			if got != RestoreGone || reason == nil || stop != nil || got.OpenAfter(stop) || r.adds != adds {
+				t.Fatalf("%s %v %v, %d adds", got, reason, stop, r.adds-adds)
+			}
+		})
+	}
+}
+
+// Others read the server's log: it names no torrent that a restore puts back, and no key
+// that somebody wrote into the account's name.
+func TestRestoreLogNamesNothing(t *testing.T) {
+	const release = "Paper.Lanterns.2011.1080p"
+	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
+		var log bytes.Buffer
+		r.Service.Close()
+		r.log, r.name = &log, "Mine "+testKey+t.Name()
+		r.start()
+		calls := 0
+		r.onAdd = func(string) (int, string) {
+			if calls++; calls == 2 {
+				return 451, `{"error":"infringing_file","error_code":35}`
+			}
+			return 0, ""
+		}
+		r.blocked = true
+		for _, hash := range []string{restoreHash, strings.Repeat("cd", 20)} {
+			run := r.mustBegin()
+			run.Restore(hash, release, true)
+			run.Close()
+			flushClaims(t, r.claims)
+			r.now = r.now.Add(time.Hour) // the pace of adds
+		}
+		r.Service.Close()
+		said := log.String()
+		if calls != 2 || r.kind != config.DebridRealDebrid && !strings.Contains(said, "debrid provider rejected request") || !strings.Contains(said, "debrid API call") {
+			t.Fatalf("nothing about the requests:\n%s", said)
+		}
+		for _, secret := range []string{restoreHash, strings.Repeat("cd", 20), "Paper", testKey} {
+			if strings.Contains(strings.ToLower(said), strings.ToLower(secret)) {
+				t.Errorf("%q is in the log:\n%s", secret, said)
+			}
+		}
+	})
 }
 
 // Present is said of an item that is there now: a listing kept over a wait
@@ -1031,7 +1116,7 @@ func TestRestorePresentNow(t *testing.T) {
 					r.itemAnswer, want = func(string) (int, string) { return 502, "" }, RestoreSkipped
 				}
 				next := r.goOn(run.Listing())
-				got, reason, stop := next.Restore(hash, "name")
+				got, reason, stop := next.Restore(hash, "name", true)
 				next.Close()
 				if got != want || r.adds != adds || (r.lists > lists) != relists || (stop != nil) != (want == RestoreSkipped) || want == RestoreSkipped && !got.OpenAfter(stop) {
 					t.Fatalf("%s %v %v, %d adds, %d listings", got, reason, stop, r.adds, r.lists-lists)
@@ -1091,7 +1176,7 @@ func TestRestoreLastLook(t *testing.T) {
 					return old()
 				}
 				run := r.mustBegin()
-				got, reason, stop := run.Restore(hash, "name")
+				got, reason, stop := run.Restore(hash, "name", true)
 				undo()
 				run.Close()
 				if sent := r.adds - adds; got != tc.want || !errors.Is(stop, tc.stop) || (sent == 1) != (tc.want == RestoreAdded) {
@@ -1138,7 +1223,7 @@ func TestRestoreTakenByPlay(t *testing.T) {
 				return old()
 			}
 			run := r.mustBegin()
-			got, reason, stop := run.Restore(hash, "name")
+			got, reason, stop := run.Restore(hash, "name", true)
 			if _, waits := RestoreGoesOn(stop, r.now); got != RestoreSkipped || !got.OpenAfter(stop) || !waits || reason == nil || r.adds != adds || !seen && !errors.Is(stop, core.ErrBudgetExhausted) {
 				t.Fatalf("%s %v %v, %d adds", got, reason, stop, r.adds)
 			}
@@ -1147,7 +1232,7 @@ func TestRestoreTakenByPlay(t *testing.T) {
 			flushClaims(t, r.claims)
 			r.now = r.now.Add(time.Hour)
 			next := r.goOn(run.Listing())
-			if got, reason, stop := next.Restore(hash, "name"); got != RestoreAdded || stop != nil || r.adds != adds+1 {
+			if got, reason, stop := next.Restore(hash, "name", true); got != RestoreAdded || stop != nil || r.adds != adds+1 {
 				t.Fatalf("next run: %s %v %v, %d adds", got, reason, stop, r.adds)
 			}
 			next.Close()
@@ -1171,7 +1256,7 @@ func TestRestoreBlockedFolder(t *testing.T) {
 				}
 				for i, later := range []bool{false, true} {
 					run := r.mustBegin()
-					got, reason, stop := run.Restore(restoreHash, "name")
+					got, reason, stop := run.Restore(restoreHash, "name", true)
 					if got != RestoreUnfinished || !errors.Is(reason, ErrBlockedFile) || stop != nil || r.selections != i+1 || r.adds != 1 || r.items[0].selected != "" {
 						t.Errorf("later %t: %s %v %v, %d selections of %q, %d adds", later, got, reason, stop, r.selections, r.items[0].selected, r.adds)
 					}
@@ -1220,7 +1305,7 @@ func TestRestoreInPart(t *testing.T) {
 					}
 					r.converting = true
 					run := r.mustBegin()
-					if got, _, stop := run.Restore(restoreHash, "name"); got != RestoreChoosing || stop != nil {
+					if got, _, stop := run.Restore(restoreHash, "name", true); got != RestoreChoosing || stop != nil {
 						t.Fatal(got, stop)
 					}
 					run.Close()
@@ -1235,7 +1320,7 @@ func TestRestoreInPart(t *testing.T) {
 				adds := r.adds
 				r.itemAnswer = tc.answer
 				run := r.goOn(listing)
-				got, reason, stop := run.Restore(restoreHash, "name")
+				got, reason, stop := run.Restore(restoreHash, "name", true)
 				want := tc.want
 				if own && want == RestorePresent {
 					want = RestoreAdded
@@ -1287,7 +1372,7 @@ func TestRestoreListedStates(t *testing.T) {
 	}
 	run := r.mustBegin()
 	for i, tc := range table {
-		got, reason, stop := run.Restore(hash(i), "name")
+		got, reason, stop := run.Restore(hash(i), "name", true)
 		if actions[hash(i)] != tc.action || got != tc.want || (reason == nil) != (tc.want == RestorePresent) || stop != nil {
 			t.Errorf("%v: action %q, %s %v %v", tc.states, actions[hash(i)], got, reason, stop)
 		}
@@ -1306,14 +1391,14 @@ func TestRestoreTooLarge(t *testing.T) {
 		t.Errorf("action %q, %v", actions[restoreHash], err)
 	}
 	run := r.mustBegin()
-	if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreFailed || reason == nil || stop != nil || r.adds != 0 {
+	if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestoreFailed || reason == nil || stop != nil || r.adds != 0 {
 		t.Errorf("listed: %s %v %v, %d adds", got, reason, stop, r.adds)
 	}
 	r.onAdd = func(hash string) (int, string) {
 		r.items = append(r.items, &restoredItem{id: "701", hash: hash, state: fmt.Sprint(adStatusTooLarge)})
 		return 200, `{"status":"success","data":{"magnets":[{"id":701,"hash":"` + hash + `","ready":false}]}}`
 	}
-	if got, reason, stop := run.Restore(strings.Repeat("ce", 20), "name"); got != RestoreFailed || reason == nil || stop != nil || r.adds != 1 {
+	if got, reason, stop := run.Restore(strings.Repeat("ce", 20), "name", true); got != RestoreFailed || reason == nil || stop != nil || r.adds != 1 {
 		t.Errorf("added: %s %v %v, %d adds", got, reason, stop, r.adds)
 	}
 }
@@ -1332,10 +1417,10 @@ func TestRestoreContradictedRow(t *testing.T) {
 		t.Errorf("action %q, %v", actions[restoreHash], err)
 	}
 	run := r.mustBegin()
-	run.Restore(strings.Repeat("ce", 20), "another") // reads the listing
+	run.Restore(strings.Repeat("ce", 20), "another", true) // reads the listing
 	r.items[0].state, r.adds = "cached", 0
 	run.listing.items = listedRows(o)
-	if got, reason, stop := run.Restore(restoreHash, "name"); got != RestorePresent || stop != nil || r.adds != 0 {
+	if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestorePresent || stop != nil || r.adds != 0 {
 		t.Errorf("%s %v %v, %d adds", got, reason, stop, r.adds)
 	}
 }
@@ -1361,12 +1446,12 @@ func TestRestoreUnknownStateOfAnothersItem(t *testing.T) {
 				r.items = []*restoredItem{{id: "700", hash: restoreHash, state: tc.state, selected: "1"}}
 				r.converting = tc.converting
 				run := r.mustBegin()
-				run.Restore(strings.Repeat("ce", 20), "another") // reads the listing
+				run.Restore(strings.Repeat("ce", 20), "another", true) // reads the listing
 				r.adds, r.selections = 0, 0
 				run.listing.items = map[string]ObservedItem{restoreHash: {Kind: ObservedTorrent, Hash: restoreHash, ID: "700", State: ObservedUnknown}}
 				if first != 0 {
 					r.itemAnswer = func(string) (int, string) { return first, "" }
-					got, reason, stop := run.Restore(restoreHash, "name")
+					got, reason, stop := run.Restore(restoreHash, "name", true)
 					if want := map[int]RestoreOutcome{429: RestoreSkipped, 404: RestoreUnclear}[first]; got != want || reason == nil || got.OpenAfter(stop) != (first == 429) || run.listing.unread[restoreHash] {
 						t.Errorf("without an answer: %s %v %v", got, reason, stop)
 					}
@@ -1374,11 +1459,11 @@ func TestRestoreUnknownStateOfAnothersItem(t *testing.T) {
 					run.Close()
 					r.now = r.now.Add(time.Hour) // the pause is over
 					run = r.mustBegin()
-					run.Restore(strings.Repeat("ce", 20), "another")
+					run.Restore(strings.Repeat("ce", 20), "another", true)
 					r.adds, r.selections = 0, 0
 					run.listing.items = map[string]ObservedItem{restoreHash: {Kind: ObservedTorrent, Hash: restoreHash, ID: "700", State: ObservedUnknown}}
 				}
-				if got, reason, stop := run.Restore(restoreHash, "name"); got != tc.want || !errors.Is(reason, tc.reason) || stop != nil || r.adds+r.selections != 0 {
+				if got, reason, stop := run.Restore(restoreHash, "name", true); got != tc.want || !errors.Is(reason, tc.reason) || stop != nil || r.adds+r.selections != 0 {
 					t.Errorf("%s %v %v, %d adds, %d selections", got, reason, stop, r.adds, r.selections)
 				}
 			})
@@ -1391,7 +1476,7 @@ func TestRestoreUnknownStateOfAQueuedItem(t *testing.T) {
 	r := newRestoreRig(t, store.OpenTest(t), config.DebridTorBox)
 	r.otherQueue = `{"id":700,"type":"torrent","hash":"` + restoreHash + `","name":"name"}`
 	run := r.mustBegin()
-	run.Restore(strings.Repeat("ce", 20), "another") // reads the listing
+	run.Restore(strings.Repeat("ce", 20), "another", true) // reads the listing
 	r.adds = 0
 	row := run.listing.items[restoreHash]
 	if row.Kind != ObservedQueue {
@@ -1399,7 +1484,7 @@ func TestRestoreUnknownStateOfAQueuedItem(t *testing.T) {
 	}
 	row.State = ObservedUnknown
 	run.listing.items[restoreHash] = row
-	if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreUnfinished || stop != nil || r.adds != 0 || run.listing.items[restoreHash].Kind != ObservedQueue {
+	if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestoreUnfinished || stop != nil || r.adds != 0 || run.listing.items[restoreHash].Kind != ObservedQueue {
 		t.Errorf("%s %v %v, %d adds, %+v", got, reason, stop, r.adds, run.listing.items[restoreHash])
 	}
 }
@@ -1438,13 +1523,13 @@ func TestRestoreAlreadyThere(t *testing.T) {
 				}
 				return 400, `{"success":false,"error":"DUPLICATE_ITEM","detail":"exists","data":null}`
 			}
-			got, reason, stop := run.Restore(restoreHash, "name")
+			got, reason, stop := run.Restore(restoreHash, "name", true)
 			if got != tc.want || (reason == nil) != (got == RestorePresent) || stop != nil || r.adds != 1 {
 				t.Fatalf("%s, reason %v, stop %v, %d adds", got, reason, stop, r.adds)
 			}
 			run.Close()
 			// The answer is remembered, and is no wait of the account's.
-			if got, reason, stop := r.mustBegin().Restore(restoreHash, "name"); got != tc.want || stop != nil || r.adds != 1 {
+			if got, reason, stop := r.mustBegin().Restore(restoreHash, "name", true); got != tc.want || stop != nil || r.adds != 1 {
 				t.Errorf("again %s, reason %v, stop %v, %d adds", got, reason, stop, r.adds)
 			}
 		})
@@ -1482,7 +1567,7 @@ func TestRestoreAgreement(t *testing.T) {
 						r.mu.Unlock()
 					}
 					free = kind == config.DebridTorBox || agreed
-					got, reason, stop := run.Restore(restoreHash, "name")
+					got, reason, stop := run.Restore(restoreHash, "name", true)
 					if free && (got != RestoreAdded || r.adds != 1) || !free && (got != RestoreSkipped || !errors.Is(stop, ErrRestoreDownloads) || r.adds != 0) {
 						t.Errorf("%s %v %v, %d adds", got, reason, stop, r.adds)
 					}
@@ -1525,7 +1610,7 @@ func TestRestorePrivate(t *testing.T) {
 				if tc.late != nil {
 					r.onUser = func() { tc.late(hash) }
 				}
-				got, reason, stop := run.Restore(hash, "name")
+				got, reason, stop := run.Restore(hash, "name", true)
 				if got != RestorePrivate || !errors.Is(reason, ErrRestorePrivate) || stop != nil || r.adds != 0 || run.Sent() != 0 {
 					t.Errorf("%s %v %v, %d adds", got, reason, stop, r.adds)
 				}
@@ -1533,7 +1618,7 @@ func TestRestorePrivate(t *testing.T) {
 		}
 		r.onUser = nil
 		run := r.mustBegin()
-		if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreAdded {
+		if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestoreAdded {
 			t.Errorf("a torrent not known as private: %s %v %v", got, reason, stop)
 		}
 	})
@@ -1544,15 +1629,15 @@ func TestRestorePrivate(t *testing.T) {
 func TestRestoreRowFailures(t *testing.T) {
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
 		run := r.mustBegin()
-		if got, reason, stop := run.Restore(strings.Repeat("aa", 20), "Setup.exe"); got != RestoreRefused || !errors.Is(reason, core.ErrReleaseRejected) || stop != nil || r.adds != 0 {
+		if got, reason, stop := run.Restore(strings.Repeat("aa", 20), "Setup.exe", true); got != RestoreRefused || !errors.Is(reason, core.ErrReleaseRejected) || stop != nil || r.adds != 0 {
 			t.Errorf("executable name: %s %v %v", got, reason, stop)
 		}
-		if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreAdded || stop != nil {
+		if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestoreAdded || stop != nil {
 			t.Errorf("the next row: %s %v %v", got, reason, stop)
 		}
 		r.onAdd = func(string) (int, string) { return 429, `{}` }
 		r.now = r.now.Add(time.Minute)
-		if _, _, stop := run.Restore(strings.Repeat("ac", 20), "name"); stop == nil {
+		if _, _, stop := run.Restore(strings.Repeat("ac", 20), "name", true); stop == nil {
 			t.Error("a throttle did not end the run")
 		}
 	})
@@ -1599,7 +1684,7 @@ func TestRestoreBesideOtherContent(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer run.Close()
-			if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreAdded || r.adds != 1 || run.Sent() != 1 {
+			if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestoreAdded || r.adds != 1 || run.Sent() != 1 {
 				t.Errorf("%s %v %v, %d adds", got, reason, stop, r.adds)
 			}
 		})
@@ -1612,11 +1697,11 @@ func TestRestorePaced(t *testing.T) {
 	r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
 	r.entryByID("account").api.now = func() time.Time { return r.now }
 	run := r.mustBegin()
-	if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreAdded || run.Sent() != 1 {
+	if got, reason, stop := run.Restore(restoreHash, "name", true); got != RestoreAdded || run.Sent() != 1 {
 		t.Fatal(got, reason, stop)
 	}
 	next := strings.Repeat("b", 40)
-	got, reason, stop := run.Restore(next, "name")
+	got, reason, stop := run.Restore(next, "name", true)
 	if got != RestoreSkipped || run.Sent() != 1 || r.adds != 1 {
 		t.Fatalf("%s %v %v, %d adds", got, reason, stop, r.adds)
 	}
@@ -1688,7 +1773,7 @@ func TestRestoreWaitsForObstacles(t *testing.T) {
 					r.now = r.now.Add(keepPageLife) // an add asks for the newest page again
 				}
 				tc.set(true)
-				got, reason, stop := run.Restore(hash, "name")
+				got, reason, stop := run.Restore(hash, "name", true)
 				at, waits := RestoreGoesOn(stop, r.now)
 				if got != RestoreSkipped || !got.OpenAfter(stop) || !waits || !at.After(r.now) || r.adds != adds {
 					t.Fatalf("%s, reason %v, stop %v, on at %v (%t), %d adds", got, reason, stop, at, waits, r.adds-adds)
@@ -1697,7 +1782,7 @@ func TestRestoreWaitsForObstacles(t *testing.T) {
 				tc.set(false)
 				r.Service.Close()
 				r.start()
-				if got, reason, stop := r.mustBegin().Restore(hash, "name"); got != RestoreAdded || stop != nil {
+				if got, reason, stop := r.mustBegin().Restore(hash, "name", true); got != RestoreAdded || stop != nil {
 					t.Fatalf("afterwards %s, %v, %v", got, reason, stop)
 				}
 			})

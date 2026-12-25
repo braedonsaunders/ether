@@ -59,6 +59,9 @@ const (
 	// RestoreUnread: the add was answered with an item, and the item could
 	// not be read since. The next run reads it and goes on with it.
 	RestoreUnread RestoreOutcome = "added, not read yet"
+	// RestoreGone: the item that was to be gone on with is not there any
+	// more. Nothing is added in its place.
+	RestoreGone RestoreOutcome = "not there any more"
 	// RestorePrivate: the torrent is known as private; its hash alone does
 	// not bring it back, so nothing was sent.
 	RestorePrivate RestoreOutcome = "private"
@@ -483,10 +486,12 @@ func (r *AccountRestore) sameAccount() error {
 	})
 }
 
-// Restore puts hash back unless the account holds it. reason says why a row
+// Restore puts hash back unless the account holds it. Without add it only
+// goes on with an item that is there: nobody agreed to an add, or a restore
+// has added the item already and it was taken away since. reason says why a row
 // was not restored; stop, when set, ends the run: the account or this
 // server cannot go on, whatever the row.
-func (r *AccountRestore) Restore(hash, name string) (outcome RestoreOutcome, reason, stop error) {
+func (r *AccountRestore) Restore(hash, name string, add bool) (outcome RestoreOutcome, reason, stop error) {
 	hash = strings.ToLower(hash)
 	if err := r.stopped(); err != nil {
 		return RestoreSkipped, nil, err
@@ -503,12 +508,15 @@ func (r *AccountRestore) Restore(hash, name string) (outcome RestoreOutcome, rea
 		}
 	}()
 	if row, ok := r.listing.items[hash]; ok {
-		return r.onAccount(row, name)
+		return r.onAccount(row, name, add)
 	}
 	if err := r.sentLately(r.ctx, hash, ""); errors.Is(err, errRestoreSentLately) {
 		return RestoreUnclear, err, nil
 	} else if err != nil {
 		return RestoreSkipped, nil, err
+	}
+	if !add {
+		return RestoreGone, errKeepItemGone, nil
 	}
 	if err := r.public(r.ctx, hash); errors.Is(err, ErrRestorePrivate) {
 		return RestorePrivate, err, nil
@@ -545,7 +553,7 @@ func (r *AccountRestore) Restore(hash, name string) (outcome RestoreOutcome, rea
 			return RestoreSkipped, err, err
 		}
 		if row, ok := r.listing.items[hash]; ok {
-			return r.onAccount(row, name)
+			return r.onAccount(row, name, add && !rcpt.Sent)
 		}
 	}
 	outcome, reason, stop = r.result(r.outcome(hash, name, rcpt, selected, err))
@@ -583,7 +591,7 @@ func (r *AccountRestore) maySelect(hash string, selected *bool) func(context.Con
 // onAccount answers for a hash the account lists. An item a restore added
 // is read now, and gets its files chosen when they are not; anybody else's
 // is left as it is, and read only when the listing does not know its state.
-func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcome, error, error) {
+func (r *AccountRestore) onAccount(row ObservedItem, name string, add bool) (RestoreOutcome, error, error) {
 	claim := ""
 	if r.selects() && row.State != ObservedFinished && !row.State.Failed() {
 		var err error
@@ -595,7 +603,7 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcom
 	if !sent && row.State != ObservedUnknown {
 		switch {
 		case row.State == ObservedFinished:
-			return r.present(row, name)
+			return r.present(row, name, add)
 		case row.State.Failed():
 			return RestoreFailed, errRestoreFailed, nil
 		case row.State == ObservedAwaitSelection:
@@ -604,6 +612,9 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcom
 		return RestoreUnfinished, errRestoreUnfinished, nil
 	}
 	outcome, err := r.judge(row, name, sent, false, nil)
+	if outcome == RestoreUnclear && errors.Is(err, errKeepItemGone) && !add {
+		return RestoreGone, err, nil
+	}
 	if claim == "" || outcome != RestoreChoosing || r.listing.items[row.Hash].State != ObservedAwaitSelection {
 		return r.result(outcome, err)
 	}
@@ -638,7 +649,7 @@ func keepSelects(kind string) bool { return kind == config.DebridRealDebrid }
 
 // present answers for an item the listing shows as finished, by the item as
 // it is now. Where it is not, the account is read once more.
-func (r *AccountRestore) present(row ObservedItem, name string) (RestoreOutcome, error, error) {
+func (r *AccountRestore) present(row ObservedItem, name string, add bool) (RestoreOutcome, error, error) {
 	got := r.s.LookupKeepItem(r.ctx, r.e.config().ID, r.e.accountFP(), ObservedTorrent, row.ID)
 	switch {
 	case got.Answer == KeepPresent && got.Hash == row.Hash && got.State == ObservedFinished:
@@ -655,7 +666,7 @@ func (r *AccountRestore) present(row ObservedItem, name string) (RestoreOutcome,
 	if err := r.haveListing(); err != nil {
 		return RestoreSkipped, err, err
 	}
-	return r.Restore(row.Hash, name)
+	return r.Restore(row.Hash, name, add)
 }
 
 // result settles a row's outcome with the error its steps ended with.
@@ -757,6 +768,8 @@ func (r *AccountRestore) judge(row ObservedItem, name string, sent, selected boo
 	case got.Answer == KeepUnknown && (unsent || passing(got.Err) || r.stopped() != nil):
 		r.listing.unread[hash] = true
 		return RestoreUnread, got.Err
+	case got.Answer == KeepGone:
+		return RestoreUnclear, cmp.Or(err, errKeepItemGone)
 	}
 	return RestoreUnclear, err
 }

@@ -522,6 +522,16 @@ type providerDiagnostic struct {
 	provider, release, hash string
 }
 
+// diagnosticOf is what the log may say about a request for a torrent: the
+// provider's name without its key, and nothing of the torrent when an account
+// restore asks. What it puts back is the owner's, and others read the log.
+func diagnosticOf(ctx context.Context, log *slog.Logger, cfg config.DebridProvider, release, hash string) providerDiagnostic {
+	if restoresAccount(ctx, nil) {
+		release, hash = "", ""
+	}
+	return providerDiagnostic{log, cleanDiagnostic(displayName(cfg), cfg.APIKey), release, hash}
+}
+
 var diagnosticURL = regexp.MustCompile(`(?i)\b(?:https?|udp|magnet)(?::|%3a)[^\s"']+`)
 var diagnosticCredential = regexp.MustCompile(`(?i)(bearer\s+|(?:api[_-]?key|access[_-]?token|passkey|token|password)\s*(?:[=:]|%3[ad])\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;"']+)`)
 

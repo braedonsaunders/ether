@@ -296,7 +296,7 @@ func (s *Service) publishAccountPause(p *accountPacer, until time.Time, started 
 	}
 	cfg := account.config()
 	if started {
-		s.log.Warn("account asked Ether to slow down", "provider", displayName(cfg), "provider_id", cfg.ID, "retry_at", until)
+		s.log.Warn("account asked Ether to slow down", "provider", cleanDiagnostic(displayName(cfg), cfg.APIKey), "provider_id", cleanDiagnostic(cfg.ID, cfg.APIKey), "retry_at", until)
 		s.emitRateLimited(cfg, until)
 	}
 	s.publishBackoff(backoffEvent{Provider: cfg.ID, State: "rate_limited", Until: until.UnixMilli()})

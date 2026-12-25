@@ -32,6 +32,8 @@ type AccountRestoreRow struct {
 	Filename, Hash, Action, Outcome string
 	// Action is "add", "private", "duplicate" or a debrid.RestoreAction.
 	Reason string // of an action or an outcome that needs one
+	// added: this restore has added it, or found it added by an earlier one.
+	added bool
 }
 
 // canChoose reports a row a restore can do something about.
@@ -39,9 +41,12 @@ func (r AccountRestoreRow) canChoose() bool {
 	return r.Action == "add" || r.Action == string(debrid.RestoreActSelect)
 }
 
+// mayAdd reports a row that was shown as one to add, and was not added yet.
+func (r AccountRestoreRow) mayAdd() bool { return r.Action == "add" && !r.added }
+
 // accountRestorer is one restore run (debrid.AccountRestore).
 type accountRestorer interface {
-	Restore(hash, name string) (outcome debrid.RestoreOutcome, reason, stop error)
+	Restore(hash, name string, add bool) (outcome debrid.RestoreOutcome, reason, stop error)
 	Sent() int
 	// Listing is what a run that goes on starts from.
 	Listing() *debrid.RestoreListing
@@ -254,8 +259,9 @@ func (b *AccountBackups) restore(ctx context.Context, p *restorePreview, chosen 
 	defer run.Close()
 	defer func() { p.sent, p.listing = p.sent+run.Sent(), run.Listing() }()
 	for n, i := range chosen {
-		row := &p.plan.Rows[i]
-		outcome, reason, stop := run.Restore(row.Hash, row.Filename)
+		row, sent := &p.plan.Rows[i], run.Sent()
+		outcome, reason, stop := run.Restore(row.Hash, row.Filename, row.mayAdd())
+		row.added = row.added || run.Sent() > sent || outcome == debrid.RestoreChoosing || outcome == debrid.RestoreUnread
 		row.Outcome, row.Reason = string(outcome), ""
 		if reason != nil {
 			row.Reason = reason.Error()

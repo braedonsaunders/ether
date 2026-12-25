@@ -229,7 +229,7 @@ func (g heldGate) open(ctx context.Context, p Payload, asked func(err error, fai
 	cfg := e.config()
 	octx, cancel := context.WithTimeout(ctx, providerOpTimeout)
 	defer cancel()
-	octx = context.WithValue(octx, diagnosticKey{}, providerDiagnostic{s.log, displayName(cfg), p.Release, g.hash})
+	octx = context.WithValue(octx, diagnosticKey{}, diagnosticOf(octx, s.log, cfg, p.Release, g.hash))
 	octx = withTrackerRedaction(octx, p.Magnet)
 	octx, whole := withKeepWhole(octx)
 	f, dl, err := openHeldItem(octx, e.p, p.TorrentID, g.hash, keepPath(p.Path), p.Size, func(files []File, at int) error {
