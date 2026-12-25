@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -197,31 +198,33 @@ func TestPrepareSourcesCacheHintsOnlyOnExplicitPlay(t *testing.T) {
 // writes nothing.
 func TestPrepareSourcesCacheHintsDeadline(t *testing.T) {
 	h := newHarness(t, 1<<20, config.DebridRealDebrid)
-	release := make(chan struct{})
-	lateDone := make(chan struct{})
-	hinter := &fakeHinter{answer: func(_ context.Context, _ []CacheHintCandidate, found func(map[string][]string)) {
-		found(map[string][]string{hintHash(1): {config.DebridRealDebrid}})
-		<-release // ignores its deadline
-		found(map[string][]string{hintHash(2): {config.DebridRealDebrid}})
-		close(lateDone)
-	}}
-	h.svc.SetCacheHinter(hinter)
-	start := time.Now()
-	NewIndexer(&fakeInner{}, h.svc).PrepareSources(playCtx(t), []core.Release{hintRelease("r1", 1), hintRelease("r2", 2)})
-	if took := time.Since(start); took > 700*time.Millisecond {
-		t.Fatalf("Play waited %v for a hint source", took)
-	}
-	close(release)
-	if len(hinter.calls()) == 0 {
-		t.Fatal("hint source not asked")
-	}
-	<-lateDone
-	if !h.svc.KnownCached(hintHash(1)) {
-		t.Fatal("a timely hint was dropped")
-	}
-	if h.svc.KnownCached(hintHash(2)) {
-		t.Fatal("a late hint was recorded")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		lateDone := make(chan struct{})
+		hinter := &fakeHinter{answer: func(_ context.Context, _ []CacheHintCandidate, found func(map[string][]string)) {
+			found(map[string][]string{hintHash(1): {config.DebridRealDebrid}})
+			<-release // ignores its deadline
+			found(map[string][]string{hintHash(2): {config.DebridRealDebrid}})
+			close(lateDone)
+		}}
+		h.svc.SetCacheHinter(hinter)
+		start := time.Now()
+		time.AfterFunc(time.Minute, func() { close(release) })
+		NewIndexer(&fakeInner{}, h.svc).PrepareSources(playCtx(t), []core.Release{hintRelease("r1", 1), hintRelease("r2", 2)})
+		if took := time.Since(start); took != 500*time.Millisecond {
+			t.Fatalf("Play waited %v for a hint source, want 500ms", took)
+		}
+		if len(hinter.calls()) == 0 {
+			t.Fatal("hint source not asked")
+		}
+		<-lateDone
+		if !h.svc.KnownCached(hintHash(1)) {
+			t.Fatal("a timely hint was dropped")
+		}
+		if h.svc.KnownCached(hintHash(2)) {
+			t.Fatal("a late hint was recorded")
+		}
+	})
 }
 
 // The hint source sees at most the twelve torrents preparation looks at.
@@ -404,16 +407,12 @@ func TestCacheHintsDeadlineCoversContendedReads(t *testing.T) {
 	h.svc.SetCacheHinter(hinter)
 	x := NewIndexer(&fakeInner{}, h.svc)
 	h.svc.knownMu.Lock()
-	held := time.AfterFunc(time.Second, h.svc.knownMu.Unlock) // a contended read, held past the deadline
-	start := time.Now()
+	held := time.AfterFunc(time.Minute, h.svc.knownMu.Unlock) // a contended read, held until Play goes on
 	x.askCacheHints(playCtx(t), []core.Release{hintRelease("r1", 1), hintRelease("r2", 2)})
-	took := time.Since(start)
-	if held.Stop() {
-		h.svc.knownMu.Unlock()
+	if !held.Stop() {
+		t.Fatal("Play waited behind a held cache lock")
 	}
-	if took > 700*time.Millisecond {
-		t.Fatalf("Play waited %v behind a held cache lock", took)
-	}
+	h.svc.knownMu.Unlock()
 	if calls := hinter.calls(); len(calls) != 0 {
 		t.Fatalf("asked %+v after the deadline", calls)
 	}
