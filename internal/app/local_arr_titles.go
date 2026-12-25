@@ -60,22 +60,33 @@ func (a *App) visitLocalArrTitles(ctx context.Context, source, url string, prefi
 	if dialect == store.Postgres {
 		folder += ` COLLATE "C"`
 	}
-	// Legacy records can have only file paths. Their translated paths still
+	// Build UNION branches so PostgreSQL can use arr_titles_folder_scan instead
+	// of falling back to arr_titles_pkey under ORDER BY arr_id LIMIT 16 + OR.
+	// Legacy records can have only file paths; their translated paths still
 	// have to pass the same root check as any other title.
-	conditions := []string{folder + " IS NULL", folder + "=''"}
-	var scope []any
-	seen := map[string]bool{}
+	var branches []string
+	var args []any
+	branches = append(branches, `SELECT source_id,arr_id,key FROM arr_titles WHERE source_id=? AND arr_url=? AND `+folder+` IS NULL`)
+	args = append(args, source, url)
+
+	exactPaths := []string{""}
+	seen := map[string]bool{"": true}
+	type folderRange struct{ lo, hi string }
+	var ranges []folderRange
+	seenRange := map[folderRange]bool{}
 	for _, prefix := range prefixes {
 		prefix = strings.ToLower(normalizeArrPath(prefix))
 		base := strings.TrimSuffix(prefix, "/")
-		conditions = append(conditions, "("+folder+">=? AND "+folder+"<?)")
 		// Slash (0x2f) immediately precedes '0' (0x30) in binary order.
-		scope = append(scope, base+"/", base+"0")
+		rg := folderRange{lo: base + "/", hi: base + "0"}
+		if !seenRange[rg] {
+			seenRange[rg] = true
+			ranges = append(ranges, rg)
+		}
 		// The local root can start inside a series folder, e.g. at a season.
 		for p := prefix; p != "" && p != "/" && !seen[p]; {
 			seen[p] = true
-			conditions = append(conditions, folder+"=?")
-			scope = append(scope, p)
+			exactPaths = append(exactPaths, p)
 			i := strings.LastIndexByte(p, '/')
 			if i <= 0 {
 				break
@@ -83,63 +94,68 @@ func (a *App) visitLocalArrTitles(ctx context.Context, source, url string, prefi
 			p = p[:i]
 		}
 	}
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(exactPaths)), ",")
+	branches = append(branches, `SELECT source_id,arr_id,key FROM arr_titles WHERE source_id=? AND arr_url=? AND `+folder+` IN (`+placeholders+`)`)
+	args = append(args, source, url)
+	for _, p := range exactPaths {
+		args = append(args, p)
+	}
+	for _, rg := range ranges {
+		branches = append(branches, `SELECT source_id,arr_id,key FROM arr_titles WHERE source_id=? AND arr_url=? AND `+folder+`>=? AND `+folder+`<?`)
+		args = append(args, source, url, rg.lo, rg.hi)
+	}
+
 	type title struct {
 		id, key, revision int64
 	}
-	const batchSize = 16
-	var after int64 = -1
-	for {
-		batch, err := func() ([]title, error) {
-			args := append([]any{source, url, after}, scope...)
-			rows, err := a.db.QueryContext(ctx, `SELECT arr_id,key,COALESCE((SELECT revision FROM arr_scan_title_revisions r
-					WHERE r.source_id=arr_titles.source_id AND r.arr_id=arr_titles.arr_id),0)
-				FROM arr_titles
-				WHERE source_id=? AND arr_url=? AND arr_id>? AND (`+strings.Join(conditions, " OR ")+`)
-				ORDER BY arr_id LIMIT 16`, args...)
-			if err != nil {
+	titles, err := func() ([]title, error) {
+		query := `WITH matched AS (` + strings.Join(branches, ` UNION `) + `)
+			SELECT m.arr_id,m.key,COALESCE(r.revision,0)
+			FROM matched m
+			LEFT JOIN arr_scan_title_revisions r ON r.source_id=m.source_id AND r.arr_id=m.arr_id
+			ORDER BY m.arr_id`
+		rows, err := a.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []title
+		for rows.Next() {
+			var t title
+			if err := rows.Scan(&t.id, &t.key, &t.revision); err != nil {
 				return nil, err
 			}
-			defer rows.Close()
-			batch := make([]title, 0, batchSize)
-			for rows.Next() {
-				var t title
-				if err := rows.Scan(&t.id, &t.key, &t.revision); err != nil {
-					return nil, err
-				}
-				batch = append(batch, t)
+			out = append(out, t)
+		}
+		return out, rows.Err()
+	}()
+	if err != nil {
+		return err
+	}
+	for _, t := range titles {
+		if start != nil {
+			reused, err := start(source, t.id, t.revision)
+			if err != nil {
+				return err
 			}
-			return batch, rows.Err()
-		}()
+			if reused {
+				continue
+			}
+		}
+		var data string
+		err := a.db.QueryRowContext(ctx, `SELECT data FROM arr_titles WHERE source_id=? AND arr_id=? AND arr_url=?`, source, t.id, url).Scan(&data)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		for _, t := range batch {
-			after = t.id
-			if start != nil {
-				reused, err := start(source, t.id, t.revision)
-				if err != nil {
-					return err
-				}
-				if reused {
-					continue
-				}
-			}
-			var data string
-			err := a.db.QueryRowContext(ctx, `SELECT data FROM arr_titles WHERE source_id=? AND arr_id=? AND arr_url=?`, source, t.id, url).Scan(&data)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if err := visit(t.key, data); err != nil {
-				return err
-			}
-		}
-		if len(batch) < batchSize {
-			return nil
+		if err := visit(t.key, data); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func (a *App) buildLocalArrIndex(ctx context.Context, root localmedia.Root, skipLink func(string, string, error), writer localmedia.ArrScanWriter) error {
