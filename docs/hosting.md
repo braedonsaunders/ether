@@ -416,8 +416,8 @@ The console displays the environment variable that locks each row.
 
 Under **Sources › Usenet**, **Debrid**, and **Indexers**, mounted rows are
 labelled **From the sources file**. Open **View** to see their settings and
-masked credentials. Lower priority values run first. Mounted indexers share
-one search order with console indexers and plugin sources, and the file fixes
+masked credentials. Lower priority values come first. Mounted indexers share
+one order with console indexers and plugin sources, and the file fixes
 the priority of its rows. Leave gaps between file priorities if you want to
 move other rows between them in the console. Prowlarr continues to sync its
 own indexers. Set its connection in the console or with `ETHER_PROWLARR_URL`

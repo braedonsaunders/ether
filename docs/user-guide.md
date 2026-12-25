@@ -239,8 +239,10 @@ Ether supplies no media, provider accounts or indexer access.
 
 Add and edit Usenet providers, debrid accounts, and Newznab or Torznab indexers
 under **Sources › Usenet**, **Debrid**, and **Indexers**. Each editor shows its
-stable **Source ID** and **Priority**. Lower priorities are tried first, and
-indexers and plugin sources share the same search order. On Usenet providers,
+stable **Source ID** and **Priority**. Providers and accounts with lower
+priorities are tried first. Indexers are all searched together: their priority
+decides between equally good releases, and which indexer a post comes from when
+several list it. Plugin sources share that order. On Usenet providers,
 **Warm connections** uses the Usenet default at zero and disables the warm
 floor for that provider with a negative value. On debrid accounts,
 **Account capacity** uses automatic measurement at zero. On indexers and

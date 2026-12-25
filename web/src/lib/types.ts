@@ -104,7 +104,7 @@ export interface PluginIndexerRow {
 
 /** GET/PUT /indexer-order: the one search order over both kinds of row. */
 export interface IndexerOrder {
-  /** Owner indexer ids and plugin source ids, searched first to last. */
+  /** Owner indexer ids and plugin source ids, by priority. */
   order: string[];
   plugins: PluginIndexerRow[];
   animeOnly?: string[];

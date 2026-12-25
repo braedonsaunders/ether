@@ -1205,11 +1205,13 @@ export const entries: Record<string, Explain> = {
       return t("Priority");
     },
     get summary() {
-      return t("Where this indexer sits in the order; lower numbers are searched first.");
+      return t(
+        "All indexers are searched together. Among equally good releases, lower numbers come first.",
+      );
     },
     get what() {
       return t(
-        "Sets the order sources are searched in; lower numbers go first. Indexers and plugin sources share the same order.",
+        "All indexers are searched together. The order decides between equally good releases, and which indexer a post comes from when several list it. Lower numbers come first. Indexers and plugin sources share the same order.",
       );
     },
   },

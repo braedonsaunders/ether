@@ -828,9 +828,7 @@ export function IndexerList({
                         <div className="space-y-1">
                           <p>
                             {[
-                              i === 0
-                                ? t("Searched first")
-                                : t("Priority {number}", { number: i + 1 }),
+                              t("Priority {number}", { number: i + 1 }),
                               site && ix.url ? hostOf(ix.url) : "",
                               site && def && def.name !== label
                                 ? t("{name} definition", { name: def.name })
@@ -1223,7 +1221,9 @@ export function IndexerList({
                 label={t("Priority")}
                 value={draft.priority}
                 onChange={(priority) => set({ priority })}
-                help={t("Lower numbers are tried first.")}
+                help={t(
+                  "All indexers are searched together. Among equally good releases, lower numbers come first.",
+                )}
               />
               {stremio ? null : (
                 <SettingsSection
