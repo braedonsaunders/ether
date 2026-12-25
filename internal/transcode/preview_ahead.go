@@ -348,6 +348,11 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 	}
 	held := t.ahead.Held(src.InputURL)
 	if held == nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if len(t.running) == 0 { // a frame somebody asked for may be in the way
+			title.looked = look
+		}
 		return 0, false
 	}
 	pick := func() (time.Duration, bool) {
@@ -371,7 +376,10 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 	}
 	defer done()
 	toneMapped := keepsHDR(video)
-	if !t.restorePreview(key, toneMapped) {
+	t.mu.Lock()
+	restored := t.entries[key].previewRestored
+	t.mu.Unlock()
+	if !restored && !t.restorePreview(key, toneMapped) {
 		return 0, false
 	}
 	at, ok := pick() // some may have been on disk
@@ -506,7 +514,6 @@ func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.Media
 func (t *Thumbnails) extractHeldPreview(ctx context.Context, src core.TrickplaySource, at time.Duration) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, t.frameTimeout)
 	defer cancel()
-	defer vaapiCalibration.beginEncode()()
 	input, closeInput, err := t.ahead.HeldInput(ctx, src.InputURL, at)
 	if err != nil {
 		return nil, err

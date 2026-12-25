@@ -995,6 +995,10 @@ func TestRoomForPreviewsAhead(t *testing.T) {
 			}
 			t.Cleanup(release)
 		}, false, false},
+		{"a check that has the machine to itself", 0, func(t *testing.T, _ *Manager) {
+			_, finish := WaitForIdleAnalysis(t.Context())
+			t.Cleanup(func() { finish() })
+		}, false, false},
 		{"a film that has fallen behind", 0, func(t *testing.T, m *Manager) {
 			session(true)(t, m)
 			m.encodeBehindAt.Store(m.now().UnixNano())
@@ -1057,4 +1061,88 @@ func TestConversionSpeedKnown(t *testing.T) {
 	if s.encoder.speedKnown.Load() {
 		t.Error("the speed of a run that has ended still counts")
 	}
+}
+
+// Checks of the hardware and pictures of trailers wait for a server that
+// converts nothing. A frame nobody asked for must not end them.
+func TestAheadEndsNoCheck(t *testing.T) {
+	check, finish := vaapiCalibration.waitIdleFor(t.Context(), false)
+	defer finish()
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		r.arrive(0)
+		r.report(r.source("film", time.Minute), 0)
+		time.Sleep(5 * r.slow)
+		synctest.Wait()
+		if len(r.frames("film")) != 1 {
+			t.Error("no frame")
+		}
+	})
+	if check.Err() != nil {
+		t.Error("a frame ended a check")
+	}
+}
+
+// Where no frame of a title can be made, that is asked once, not again and
+// again while the title is paused.
+func TestAheadLooksOnceWithoutAnyFrame(t *testing.T) {
+	looks, asked := 0, func() {}
+	inAheadBubble(t, func(o *ThumbOptions) {
+		o.Ahead.Held = func(string) func(time.Duration) bool {
+			looks++
+			asked()
+			return nil
+		}
+	}, func(t *testing.T, r *aheadRig) {
+		src := r.source("film", time.Minute)
+		r.report(src, 0)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if looks != 1 {
+			t.Errorf("%d looks while paused, want 1", looks)
+		}
+		r.arrive(0)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if looks != 2 {
+			t.Errorf("%d looks after more has loaded, want 2", looks)
+		}
+		// A frame that somebody asks for keeps the start of the file to itself.
+		// That says nothing about the title.
+		asked = func() {
+			asked = func() {}
+			src := src
+			src.Request = &core.TrickplayRequest{Start: 10 * time.Second, Slots: 1}
+			r.thumbs.RequestTrickplay(context.Background(), src)
+		}
+		r.report(src, 10*time.Second)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if looks != 4 {
+			t.Errorf("%d looks after an asked frame, want 4", looks)
+		}
+	})
+}
+
+// The file of a title changes when it is saved, not with each frame.
+func TestAheadLeavesTheFileAlone(t *testing.T) {
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		src := r.source("film", time.Minute)
+		r.arrive(0)
+		r.report(src, 0)
+		r.through()
+		time.Sleep(aheadSave)
+		r.through()
+		file := r.thumbs.previewFile("film", false)
+		before, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		r.arrive(10)
+		r.through()
+		after, err := os.Stat(file)
+		if err != nil || len(r.frames("film")) != 2 || !after.ModTime().Equal(before.ModTime()) {
+			t.Errorf("%d frames, %v, written at %v, before at %v", len(r.frames("film")), err, after.ModTime(), before.ModTime())
+		}
+	})
 }

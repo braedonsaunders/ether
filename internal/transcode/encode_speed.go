@@ -115,7 +115,8 @@ const encodeBehindHold = 30 * time.Second
 // Without a graphics chip there is no room beside any conversion. With one it
 // is the conversions that fall behind, and those of which nobody knows whether
 // they do: live TV, archives, work for others, and any in its first seconds.
-// Downloads and other work in the background are nobody's to wait for.
+// Downloads and other work in the background are nobody's to wait for. A
+// measurement that waits for a quiet server is: it would come out wrong.
 func (m *Manager) MayPreviewAhead(video *core.StreamInfo) bool {
 	return previewAheadFits(hoststat.SmallMemoryHost(), video) && m.roomForPreviewAhead(m.workingHardwareEncoder())
 }
@@ -132,7 +133,7 @@ func (m *Manager) roomForPreviewAhead(chip bool) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || m.slotViewers.Len() > 0 || m.livePrepEncodes > 0 || m.transcodeFullLocked("", "") {
+	if m.closed || vaapiCalibration.measuring() || m.slotViewers.Len() > 0 || m.livePrepEncodes > 0 || m.transcodeFullLocked("", "") {
 		return false
 	}
 	if !chip {
