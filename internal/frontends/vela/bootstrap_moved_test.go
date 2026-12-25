@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -199,15 +200,37 @@ func TestVelaBootstrapTellsMovedRowsFromForbiddenOnes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			moved := &movedBootstrap{access: bootstrapAccess{viewer: v, token: token, liveTV: i.liveTVAvailable(t.Context(), v), plexHomeSwitch: i.plexHomeSwitchAllowed(v), screens: i.screensGeneration()},
-				entry: &bootstrapEntry{revision: revision, freshness: i.bootstrapFreshness(), expires: time.Now().Add(time.Hour), rows: []frontend.RowViewPageRequest{{ID: "row"}}}}
-			if got := i.movedBootstrapStands(request, moved); got != tc.want {
+			moved := &movedBootstrap{out: object{"rows": []object{{"id": "wire"}}}, plain: map[string]bool{"wire": true}, access: bootstrapAccess{viewer: v, token: token, liveTV: i.liveTVAvailable(t.Context(), v), plexHomeSwitch: i.plexHomeSwitchAllowed(v), screens: i.screensGeneration()},
+				entry: &bootstrapEntry{payload: []byte(`{}`), revision: revision, freshness: i.bootstrapFreshness(), expires: time.Now().Add(time.Hour), rows: []frontend.RowViewPageRequest{{ID: "row"}}}}
+			if got := i.movedBootstrapBody(request, moved) != nil; got != tc.want {
 				t.Fatalf("Home may go out: %v, want %v", got, tc.want)
 			}
 			revision.Policy++
-			if i.movedBootstrapStands(request, moved) {
-				t.Fatal("a Home went out after the policy changed")
+			if i.movedBootstrapBody(request, moved) != nil {
+				t.Fatal("a Home with rows that fail the check went out after titles changed")
 			}
 		})
+	}
+}
+
+func TestRowTellsTitle(t *testing.T) {
+	for _, tc := range []struct {
+		key, kind string
+		want      bool
+	}{
+		{"home.because." + core.MovieKey(4).String(), "because-you-watched", true},
+		{"home.bridge.1", "taste-bridge", true},
+		{"home.franchise.10", "finish-the-franchise", true},
+		{"home.llm.space-films", "llm", true},
+		{"home.llm.space-films", "renamed", true},
+		{"home.custom." + core.MovieKey(5).String(), "renamed", true},
+		{"home.trending", "trending", false},
+		{"home.top10.today", "top-10-today", false},
+		{"home.continue", "continue-watching", false},
+		{"collection:12", "collection:12", false},
+	} {
+		if got := rowTellsTitle(frontend.RowView{Key: tc.key, Kind: tc.kind}); got != tc.want {
+			t.Errorf("%s (%s) tells of a title: %v, want %v", tc.key, tc.kind, got, tc.want)
+		}
 	}
 }
