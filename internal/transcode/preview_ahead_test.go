@@ -160,9 +160,15 @@ func (r *aheadRig) Run(ctx context.Context, cmd Command) error {
 	out := cmd.Args[len(cmd.Args)-1]
 	body := []byte{1}
 	if filepath.Ext(out) == ".jpg" {
-		if r.decode != nil {
-			leave, err := r.decode(r.decodes)
-			if r.decodes++; leave {
+		r.mu.Lock()
+		decode, n := r.decode, r.decodes
+		if decode != nil {
+			r.decodes++
+		}
+		r.mu.Unlock()
+		if decode != nil {
+			leave, err := decode(n)
+			if leave {
 				err = errors.Join(err, os.WriteFile(out, grayJPEG(r.t, 50), 0600))
 			}
 			return err
@@ -197,6 +203,15 @@ func (r *aheadRig) set(change func()) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	change()
+}
+
+// aheadCounts is what the rig has counted. The worker counts on while a test looks.
+type aheadCounts struct{ asks, parts, looks, idles, active, decodes, holds, opened int }
+
+func (r *aheadRig) now() aheadCounts {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return aheadCounts{r.asks, r.parts, r.looks, r.idles, r.active, r.decodes, r.holds, len(r.opened)}
 }
 
 func (r *aheadRig) arrive(at ...int) {
@@ -245,8 +260,8 @@ func (r *aheadRig) until(what string, step time.Duration, done func() bool) {
 func (r *aheadRig) through() {
 	r.t.Helper()
 	synctest.Wait()
-	was := r.idles
-	r.until("the worker to be through", 100*time.Millisecond, func() bool { return r.idles != was })
+	was := r.now().idles
+	r.until("the worker to be through", 100*time.Millisecond, func() bool { return r.now().idles != was })
 }
 
 // request asks for a frame as an app does, and waits for it.
@@ -374,13 +389,13 @@ func TestAheadOffCostsNothing(t *testing.T) {
 		src := r.source("film", 70*time.Second)
 		off := func(what string) {
 			t.Helper()
-			asks, parts, looks := r.asks, r.parts, r.looks
+			asks, parts, looks := r.now().asks, r.now().parts, r.now().looks
 			if r.thumbs.TrickplayAhead() {
 				t.Errorf("%s: wants reports", what)
 			}
 			r.report(src, 0)
-			if r.working() || r.asks != asks || r.parts != parts || r.looks != looks {
-				t.Errorf("%s: worker %v, %d looks", what, r.working(), r.looks-looks)
+			if r.working() || r.now().asks != asks || r.now().parts != parts || r.now().looks != looks {
+				t.Errorf("%s: worker %v, %d looks", what, r.working(), r.now().looks-looks)
 			}
 		}
 		off("off")
@@ -424,7 +439,7 @@ func TestAskedFrameEndsAheadFrame(t *testing.T) {
 		src := r.source("film", time.Minute)
 		keyframesEvery(&src, 20*time.Second)
 		r.report(src, 0)
-		if r.holds != 1 {
+		if r.now().holds != 1 {
 			t.Fatal("no frame in work")
 		}
 		began := time.Now()
@@ -454,14 +469,14 @@ func TestAskedFrameEndsAheadFrame(t *testing.T) {
 		src.Request = &core.TrickplayRequest{Start: 50 * time.Second, Slots: 1}
 		r.thumbs.RequestTrickplay(t.Context(), src)
 		synctest.Wait()
-		looks, asks := r.looks, r.asks
+		looks, asks := r.now().looks, r.now().asks
 		r.arrive(40)
 		src.Request = nil
 		r.report(src, 10*time.Second)
 		r.through()
 		r.made("while an asked frame is made")
-		if r.looks != looks || r.asks != asks {
-			t.Errorf("%d looks and %d questions beside an asked frame", r.looks-looks, r.asks-asks)
+		if r.now().looks != looks || r.now().asks != asks {
+			t.Errorf("%d looks and %d questions beside an asked frame", r.now().looks-looks, r.now().asks-asks)
 		}
 	})
 }
@@ -518,7 +533,7 @@ func TestAheadEndsAtOnce(t *testing.T) {
 						r.through()
 						r.arrive(10)
 						r.set(func() { r.hold = true })
-						r.until("a frame in work", 100*time.Millisecond, func() bool { return r.holds != 0 })
+						r.until("a frame in work", 100*time.Millisecond, func() bool { return r.now().holds != 0 })
 					case "the rest after a frame":
 						time.Sleep(r.slow + time.Millisecond)
 						r.arrive(10)
@@ -628,8 +643,8 @@ func TestAheadFailures(t *testing.T) {
 				keyframesEvery(&src, 10*time.Second)
 				r.report(src, 0)
 				r.through()
-				if n := len(r.frames("film")); n != 0 || r.decodes < 2 {
-					t.Errorf("%d pictures stored after %d decoders", n, r.decodes)
+				if n := len(r.frames("film")); n != 0 || r.now().decodes < 2 {
+					t.Errorf("%d pictures stored after %d decoders", n, r.now().decodes)
 				}
 			})
 		})
@@ -647,11 +662,11 @@ func TestAheadFailures(t *testing.T) {
 			r.report(src, 0)
 			r.through()
 			r.made("four failures, and one that says nothing", 0, 60, 10, 20, 30, 40)
-			looks := r.looks
+			looks := r.now().looks
 			r.arrive(0, 10)
 			r.report(src, 10*time.Second)
 			r.through()
-			if r.looks != looks {
+			if r.now().looks != looks {
 				t.Error("still looks at a title that gives nothing")
 			}
 		})
@@ -678,24 +693,24 @@ func TestAheadLeavesRoomForConversions(t *testing.T) {
 		r.set(func() { r.hold = true })
 		src := r.source("film", time.Minute)
 		r.report(src, 0)
-		if r.holds != 1 || m.VideoEncoderBusy("") || m.EncodingCount() != 0 || m.LocalEncodingCount() != 0 {
-			t.Fatalf("%d in work: counts as %d conversions", r.holds, m.EncodingCount())
+		if r.now().holds != 1 || m.VideoEncoderBusy("") || m.EncodingCount() != 0 || m.LocalEncodingCount() != 0 {
+			t.Fatalf("%d in work: counts as %d conversions", r.now().holds, m.EncodingCount())
 		}
 		release := convert()
 		time.Sleep(aheadWatch)
 		synctest.Wait()
-		if r.active != 0 || len(r.frames("film")) != 0 {
-			t.Errorf("%d in work beside a conversion, %d frames", r.active, len(r.frames("film")))
+		if r.now().active != 0 || len(r.frames("film")) != 0 {
+			t.Errorf("%d in work beside a conversion, %d frames", r.now().active, len(r.frames("film")))
 		}
-		looks, opened := r.looks, len(r.opened)
+		looks, opened := r.now().looks, r.now().opened
 		r.report(src, 10*time.Second)
-		asks := r.asks
+		asks := r.now().asks
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		if r.looks != looks || len(r.opened) != opened {
-			t.Errorf("%d looks, %d tries beside a conversion", r.looks-looks, len(r.opened)-opened)
+		if r.now().looks != looks || r.now().opened != opened {
+			t.Errorf("%d looks, %d tries beside a conversion", r.now().looks-looks, r.now().opened-opened)
 		}
-		if n := r.asks - asks; n > 6 {
+		if n := r.now().asks - asks; n > 6 {
 			t.Errorf("%d questions in a minute without a frame in work", n)
 		}
 		release()
@@ -712,23 +727,23 @@ func TestAheadLooksOnlyForSomethingNew(t *testing.T) {
 		r.arrive(0)
 		r.report(src, 0)
 		r.through()
-		looks, asks := r.looks, r.asks
+		looks, asks := r.now().looks, r.now().asks
 		time.Sleep(time.Hour)
 		synctest.Wait()
-		if r.looks != looks || r.asks != asks {
-			t.Errorf("paused for an hour: %d more looks, %d questions", r.looks-looks, r.asks-asks)
+		if r.now().looks != looks || r.now().asks != asks {
+			t.Errorf("paused for an hour: %d more looks, %d questions", r.now().looks-looks, r.now().asks-asks)
 		}
 		for range 5 {
 			r.report(src, 0)
 		}
 		r.through()
-		if r.looks != looks {
-			t.Errorf("%d looks for the same report", r.looks-looks)
+		if r.now().looks != looks {
+			t.Errorf("%d looks for the same report", r.now().looks-looks)
 		}
 		r.report(src, 10*time.Second)
 		r.through()
-		if r.looks != looks+1 {
-			t.Errorf("%d looks for another position, want 1", r.looks-looks)
+		if r.now().looks != looks+1 {
+			t.Errorf("%d looks for another position, want 1", r.now().looks-looks)
 		}
 		r.arrive(20)
 		r.through()
@@ -737,10 +752,10 @@ func TestAheadLooksOnlyForSomethingNew(t *testing.T) {
 		// Until the index is known nothing is tried.
 		other := r.source("other", time.Minute)
 		other.Info.KeyframesSource = ""
-		looks = r.looks
+		looks = r.now().looks
 		r.report(other, 0)
 		r.through()
-		if r.looks != looks || r.thumbs.frameCount("other") != -1 {
+		if r.now().looks != looks || r.thumbs.frameCount("other") != -1 {
 			t.Error("looked at a title without an index")
 		}
 		r.made("without an index")
@@ -939,7 +954,7 @@ func TestAheadTellsAndSavesRarely(t *testing.T) {
 			if info, err := os.Stat(r.thumbs.previewFile("film", false)); err == nil && (file == nil || !os.SameFile(info, file)) {
 				saves, file = saves+1, info
 			}
-			return r.idles != 0
+			return r.now().idles != 0
 		})
 		took := time.Since(began)
 		if n := len(r.take()); n != 119 {
@@ -1144,9 +1159,9 @@ func TestAheadLooksOnceWithoutAnyFrame(t *testing.T) {
 		// That says nothing about the title, whether it works or not, and also
 		// when it is through before the look is.
 		for n, works := range []bool{true, false} {
-			r.decode = nil
+			r.set(func() { r.decode = nil })
 			if !works {
-				r.decode = func(int) (bool, error) { return false, errors.New("cannot be read") }
+				r.set(func() { r.decode = func(int) (bool, error) { return false, errors.New("cannot be read") } })
 			}
 			before := looks
 			position := time.Duration(n+1) * 10 * time.Second

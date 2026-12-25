@@ -27,8 +27,9 @@ type heldReadSource struct {
 	here     []mp4Range // what the look finds, sorted
 	gone     []mp4Range // of that, thrown out before the read
 	asked    []mp4Range
-	parts    int        // goes up when more gets here
-	fromHere []mp4Range // reads of what is here
+	parts    int         // goes up when more gets here
+	fromHere []mp4Range  // reads of what is here
+	damaged  io.ReaderAt // what is here instead of the file
 }
 
 func (s *heldReadSource) note(p []byte, off int64) {
@@ -75,8 +76,12 @@ func (s *heldReadSource) ReadHeldAtContext(ctx context.Context, p []byte, off in
 			n = max(0, r.start-off)
 		}
 	}
+	var from io.ReaderAt = s.previewReadSource
+	if s.damaged != nil {
+		from = s.damaged
+	}
 	s.mu.Unlock()
-	got, err := s.previewReadSource.ReadAt(p[:n], off)
+	got, err := from.ReadAt(p[:n], off)
 	if n < int64(len(p)) && (err == nil || err == io.EOF) {
 		err = core.ErrNotAvailable
 	}
@@ -88,6 +93,12 @@ func (s *heldReadSource) set(here, gone []mp4Range) {
 	defer s.mu.Unlock()
 	s.here, s.gone, s.asked, s.fromHere = here, gone, nil, nil
 	s.parts++
+}
+
+func (s *heldReadSource) damage(file io.ReaderAt) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.damaged = file
 }
 
 func (s *heldReadSource) take() []mp4Range {
@@ -207,15 +218,14 @@ func TestPreviewAheadNeverAsksTheSource(t *testing.T) {
 			held.set(all, nil)
 			got := ahead("all here", previewTestSlots, previewTestSlots)
 			if c.file != "a.webm" { // VP9 cannot tell
-				sound := held.Reader
 				broken := slices.Clone(file)
 				rand.New(rand.NewPCG(1, 2)).Shuffle(int(fourth-third)/2, func(i, j int) {
 					i, j = int(third)+300+i, int(third)+300+j
 					broken[i], broken[j] = broken[j], broken[i]
 				})
-				held.Reader = bytes.NewReader(broken)
+				held.damage(bytes.NewReader(broken))
 				ahead("one damaged", previewTestSlots, previewTestSlots-1)
-				held.Reader = sound
+				held.damage(nil)
 			}
 
 			asked := transcode.NewThumbnails(options)
@@ -295,7 +305,7 @@ func TestHeldPreviewsTeachNothing(t *testing.T) {
 		for _, key := range info.Keyframes {
 			copy(broken[key.Offset+12:], bytes.Repeat([]byte{0xff}, 40))
 		}
-		held.Reader = bytes.NewReader(broken)
+		held.damage(bytes.NewReader(broken))
 		held.set(all, nil)
 		for slot := range previewTestSlots {
 			if _, _, err := h.m.HeldPreviewInput(t.Context(), input, time.Duration(slot)*2*time.Second); err == nil {
