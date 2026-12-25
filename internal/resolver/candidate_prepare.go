@@ -479,9 +479,15 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 				if ctx.Value(cachedFitReadKey{}) == nil {
 					s.persistWrite(ctx, func(ctx context.Context) error { return s.vault.Touch(ctx, key, true) })
 				}
+				if file, kept := keptNZBFrom(ctx, r); kept {
+					if data, ok := rec.MemberNZB(file); ok {
+						return data, nil
+					}
+					return nil, core.ErrSourceUnavailable
+				}
 				return rec.XML, nil
 			}
-			if s.indexer == nil {
+			if _, kept := keptNZBFrom(ctx, r); kept || s.indexer == nil {
 				if err != nil {
 					return nil, err
 				}
@@ -525,7 +531,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			if ctx.Err() == nil && result.healthChecked && !result.healthCached && result.stagedHealth == nil &&
 				!core.IsOwnerPinnedRelease(ctx, rel.ID) &&
 				(result.err == nil && !result.healthy || permanentFailure(result.err)) {
-				s.noteFailedHealth(rel.ID)
+				s.recordCheckFailed(ctx, rel, result.nzb)
 			}
 		}()
 	}
@@ -553,7 +559,8 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 	if !reserveSpeculativeCheck(ctx) {
 		return validation{err: errHealthBudget, budgetExhausted: true}
 	}
-	if key := vault.KeyOf(rel); !pinned && key != "" && s.vault != nil {
+	_, kept := keptNZBFrom(ctx, rel)
+	if key := vault.KeyOf(rel); !pinned && key != "" && s.vault != nil && !kept {
 		if err := s.verifyVault(ctx, key); err != nil {
 			return validation{err: err}
 		}
@@ -645,7 +652,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			v.err = core.ErrReleaseRejected
 			return v
 		}
-		if !pinned && s.isBadRelease(rel, extraKeys...) {
+		if _, bad := s.badFor(ctx, rel, v.nzb, extraKeys...); bad && !pinned {
 			v.err = core.ErrReleaseRejected
 			return v
 		}
@@ -664,8 +671,8 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			s.con.recent[rel.ID] = recent
 		}
 		s.con.mu.Unlock()
-		verifyKeys := s.allVerificationKeys(rel, extraKeys...)
-		if !pinned && !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.recentlyFailedRelease(rel, extraKeys...) {
+		verifyKeys := s.checkKeys(rel, v.nzb, extraKeys...)
+		if !pinned && !s.recentlyVerifiedKeys(ctx, verifyKeys) && s.failedFor(ctx, rel, v.nzb, extraKeys...) {
 			v.err = core.ErrArticleMissing
 			return v
 		}
@@ -744,7 +751,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 						// A conclusive negative applies to the same NZB even
 						// when discovery ran ahead of the ranked check.
 						s.recordUsenetVerdict(rel, v.nzb, false, core.ErrArticleMissing.Error())
-						s.noteFailedHealth(rel.ID)
+						s.recordCheckFailed(ctx, rel, v.nzb)
 					}
 				}
 				if staged.started() {

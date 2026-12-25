@@ -1,6 +1,6 @@
 import { ChevronRight, Moon } from "lucide-react";
 import { getLocale, t } from "../../i18n";
-import { Badges, EntryArt, StateChip, ViewerStack, entryLabel, wideArt } from "./parts";
+import { Badges, EntryArt, KeptChip, StateChip, ViewerStack, entryLabel, wideArt } from "./parts";
 import { entrySubtitle, stateOn, type CalendarEntry, type CalendarViewer } from "./model";
 
 /** One day's releases in the calendar drawer. */
@@ -68,6 +68,7 @@ export function DayList({
                 ) : null}
                 <span className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5">
                   <StateChip state={state} />
+                  <KeptChip entry={e} />
                   <Badges entry={e} />
                   <ViewerStack entry={e} viewers={viewers} size={22} max={3} />
                 </span>

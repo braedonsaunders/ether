@@ -891,6 +891,21 @@
   },
   {
     "kind": "eventKind",
+    "id": "kept.attention",
+    "owner": "builtin",
+    "label": {
+      "source": "Kept titles need you"
+    },
+    "hint": {
+      "source": "A kept title needs your help, a debrid account is holding kept titles up, or people ask for titles; several titles share one alert."
+    },
+    "order": 168,
+    "meta": {
+      "automatic": true
+    }
+  },
+  {
+    "kind": "eventKind",
     "id": "backup.failed",
     "owner": "builtin",
     "label": {

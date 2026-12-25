@@ -123,7 +123,7 @@ func (p *torBox) acquireFromZip(
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if errors.Is(err, ErrAuth) {
+		if err = keepLinked(ctx, err); errors.Is(err, ErrAuth) || errors.Is(err, errKeepLinkRefused) {
 			return nil, err
 		}
 		return nil, zipErr("could not link zip", err)

@@ -176,8 +176,10 @@ func animeNameForms(name string, season int) []string {
 	if stripped, ok := releaseparse.StripTrailingLanguage(name); ok {
 		forms = append(forms, stripped)
 	}
-	if stripped, ok := stripTrailingSeasonNumber(name, season); ok {
-		forms = append(forms, stripped)
+	if season > 0 {
+		if stripped, ok := releaseparse.StripTrailingSeason(name, season); ok {
+			forms = append(forms, stripped)
+		}
 	}
 	return forms
 }

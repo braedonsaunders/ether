@@ -790,14 +790,23 @@ func (c *Client) rememberNZBRefusal(ctx context.Context, r core.Release, until t
 // accounting while a session connection is reserved during the network call.
 var nzbSessionSlots = semaphore.NewWeighted(4)
 
-func (c *Client) lockNZBGrab(ctx context.Context, id string) (func(), error) {
+// nzbNameLock is held, shared, by whoever downloads an NZB for playback, for
+// every name of the release.
+func (c *Client) nzbNameLock(name string) string { return "nzb-name:" + c.indexerID() + ":" + name }
+
+// lockNZBGrab waits for the grab lock of id only; names are shown with it.
+func (c *Client) lockNZBGrab(ctx context.Context, id string, names ...string) (func(), error) {
 	if c.db == nil || c.vault == nil || store.DialectOf(c.db) != store.Postgres {
 		return nil, nil
 	}
 	if err := acquireSlot(ctx, nzbSessionSlots, 1); err != nil {
 		return nil, err
 	}
-	unlock, err := store.SessionLock(ctx, c.db, "nzb-grab:"+c.indexerID()+":"+id)
+	shown := make([]string, len(names))
+	for i, name := range names {
+		shown[i] = c.nzbNameLock(name)
+	}
+	unlock, err := store.SessionLock(ctx, c.db, "nzb-grab:"+c.indexerID()+":"+id, shown...)
 	if err != nil {
 		nzbSessionSlots.Release(1)
 		return nil, err

@@ -24,13 +24,18 @@ var (
 
 type refillSearchContextKey struct{}
 
+// refillSources is between a title and who is asked in the key of a refill.
+const refillSources = "|sources:"
+
 // RefillSearchCache recovers picker candidates for a viewer's open detail
-// page from already-discovered sources. It never waits for capacity.
+// page from already-discovered sources. It never waits for capacity. The answer is
+// for whoever opens the title, so it asks all that some profile in use may use.
 func (s *Service) RefillSearchCache(title *core.Title) <-chan struct{} {
 	if title == nil || title.Key.IsPluginKey() {
 		return nil
 	}
 	req := s.cachedSearchRequest(title)
+	req.Sources = s.householdSources()
 	if title.IsReleased(s.now()) {
 		if entry, ok := s.searchEntryFor(req); ok {
 			ctx := context.WithValue(s.bgCtx, requestBookkeepingKey{}, true)
@@ -46,7 +51,9 @@ func (s *Service) RefillWarmupSearchCache(title *core.Title) <-chan struct{} {
 	if title == nil || title.Key.IsPluginKey() {
 		return nil
 	}
-	return s.startSearchRefill(title, s.cachedSearchRequest(title), core.IndexerPurposeWarmup)
+	req := s.cachedSearchRequest(title)
+	req.Sources = s.householdSources()
+	return s.startSearchRefill(title, req, core.IndexerPurposeWarmup)
 }
 
 // A real Play can start on a ready source while one discovery fills the
@@ -54,6 +61,9 @@ func (s *Service) RefillWarmupSearchCache(title *core.Title) <-chan struct{} {
 func (s *Service) startSearchRefill(title *core.Title, req core.SearchRequest, purpose string) <-chan struct{} {
 	queryKey := searchCacheKey(req)
 	key := queryKey
+	if policy := req.Sources.Key(); policy != "" {
+		key += refillSources + policy
+	}
 	play := purpose == core.IndexerPurposePlayback
 	if play {
 		key += "/play"
@@ -71,7 +81,7 @@ func (s *Service) startSearchRefill(title *core.Title, req core.SearchRequest, p
 	}
 	if ls := s.activeLiveSearch(queryKey); ls != nil {
 		ls.mu.Lock()
-		running := !ls.done
+		running := !ls.done && ls.req.Sources.Covers(req.Sources)
 		ls.mu.Unlock()
 		if running {
 			return nil
@@ -80,7 +90,7 @@ func (s *Service) startSearchRefill(title *core.Title, req core.SearchRequest, p
 	entry, cached := s.searchEntryFor(req)
 	// An incomplete answer cannot fill the version menu, so it must not
 	// block the detail refill that would complete it.
-	if cached && (play && !entry.incomplete || !play && entry.completeForVersionSlots()) {
+	if cached && (play && !entry.incomplete || !play && entry.completeForVersionSlots(req.Sources)) {
 		return nil
 	}
 	if s.refills == nil {

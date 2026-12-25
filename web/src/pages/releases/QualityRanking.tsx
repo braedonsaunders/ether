@@ -31,6 +31,7 @@ import {
   resolutionGroups,
   withRuleScores,
 } from "../../lib/qualityRanking";
+import { standsFor, withUpgrade } from "../../lib/profileUpgrade";
 import type { QualityItem, QualityProfile, ReleaseRule } from "../../lib/types";
 import { LANGUAGE_TAGS } from "../libraries/browser/CatalogPickers";
 import { REGIONAL_TRACK_TAGS, baseLanguage } from "../setup/language";
@@ -83,11 +84,15 @@ export function QualityOrderSection({ draft, patch }: { draft: QualityProfile; p
   const dropQuality = (i: number, q: string) => {
     const item = order[i]!;
     const rest = item.qualities.filter((x) => x !== q);
-    set(
-      rest.length
-        ? order.map((x, j) => (j === i ? { ...x, qualities: rest } : x))
-        : order.filter((_, j) => j !== i),
-    );
+    if (!rest.length) return set(order.filter((_, j) => j !== i));
+    const row = { ...item, qualities: rest };
+    patch({
+      qualityOrder: order.map((x, j) => (j === i ? row : x)),
+      // The quality to stop at stood for its row, which is still there.
+      ...(draft.upgrade?.untilQuality === q
+        ? withUpgrade(draft, "untilQuality", standsFor(row, draft.maxHeight) ?? rest[0])
+        : {}),
+    });
   };
 
   return (

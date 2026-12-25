@@ -391,6 +391,7 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 		return nil, err
 	}
 	sreq := s.searchRequest(ctx, t)
+	sreq.Sources = s.playSources(profile)
 	req := core.ResolveRequest{Title: t, Client: caps}
 	trace.Profile = profile.Name
 	start := time.Now()
@@ -441,7 +442,7 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 		// New candidates revoke an old negative verdict; they are not yet
 		// health-verified. Let the next Play validate them normally instead
 		// of returning the earlier failure for the rest of its cooloff.
-		if e, known := s.getAvailability(ctx, int64(t.Key)); known && !e.available {
+		if s.knownUnavailable(ctx, t.Key) {
 			if err := s.forgetAvailability(ctx, t.Key); err != nil {
 				s.log.Warn("resolver: clearing stale unavailability failed", "title", t.Key, "err", err)
 			}
@@ -750,6 +751,7 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 	sreqs := make([]core.SearchRequest, len(eps))
 	for i := range eps {
 		sreqs[i] = s.searchRequest(discovery, &eps[i])
+		sreqs[i].Sources = s.playSources(profile)
 	}
 
 	fetched := make([]consoleOnline, len(eps))
@@ -892,7 +894,7 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 		}
 		if len(cands) > 0 {
 			epOut.Winner = cands[0].rel.ID
-			if e, known := s.getAvailability(ctx, int64(ep.Key)); known && !e.available {
+			if s.knownUnavailable(ctx, ep.Key) {
 				_ = s.forgetAvailability(ctx, ep.Key)
 			}
 		}
@@ -1194,7 +1196,7 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 			return rejectExecutable()
 		case healthy && verr == nil:
 			res.Healthy = true
-			s.markVerifiedKeys(ctx, s.allVerificationKeys(rel, extraKeys...))
+			s.markVerifiedByOwner(ctx, rel, s.allVerificationKeys(rel, extraKeys...))
 		case verr == nil:
 			res.Reason, definitive = "health: missing articles", true
 		default:
@@ -1223,7 +1225,7 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		case healthy && herr == nil:
 			res.Healthy = true
 			keys := s.allVerificationKeys(rel, extraKeys...)
-			s.markVerifiedKeys(ctx, keys)
+			s.markVerifiedByOwner(ctx, rel, keys)
 			if pin, ok := s.PinFor(titleKey); ok && pin.Fallback && pin.Release.ID == releaseID {
 				// Let the next Auto try the checked preference, even after a restart.
 				s.forgetFailedGrabs(ctx, keys)
@@ -1280,6 +1282,14 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		s.notePin(ctx, titleKey, releaseID, status, reason)
 	}
 	return res, nil
+}
+
+// markVerifiedByOwner notes that the owner's own check of rel passed, for its files too.
+func (s *Service) markVerifiedByOwner(ctx context.Context, rel core.Release, keys []string) {
+	s.markVerifiedKeys(ctx, keys)
+	s.mu.Lock()
+	s.forgetFileMarksLocked(rel.ID)
+	s.mu.Unlock()
 }
 
 // storedCopyRecord is the document read for a stored copy, in the form the
@@ -1346,6 +1356,7 @@ func (s *Service) Forget(ctx context.Context, t *core.Title) error {
 		}
 	}
 	delete(s.avail, int64(t.Key))
+	delete(s.limitedAvail, int64(t.Key))
 	s.mu.Unlock()
 	s.bgMu.Unlock()
 	if err := s.forgetReleaseSet(ctx, t.Key); err != nil {
@@ -1467,6 +1478,7 @@ func (s *Service) forgetAvailability(ctx context.Context, key core.RatingKey) er
 	s.mu.Lock()
 	s.forgetAvailabilityEpochLocked(int64(key))
 	delete(s.avail, int64(key))
+	delete(s.limitedAvail, int64(key))
 	s.mu.Unlock()
 	if s.db != nil {
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM resolver_availability WHERE rating_key=?`, int64(key)); err != nil {

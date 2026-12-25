@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +33,66 @@ func newTestStore(t *testing.T) (*Store, *sql.DB, *testClock) {
 	db := store.OpenTest(t)
 	clock := &testClock{t: testEpoch, db: testEpoch}
 	return clock.store(db), db, clock
+}
+
+// keptEpisode keeps an episode of the first season of a show.
+// openOlder opens a database whose Keep stopped at a version. Only the columns that tell
+// a title's versions apart are there already: whatever asks who wants a title reads them.
+func openOlder(ctx context.Context, version int) (*sql.DB, error) {
+	db, err := store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": version}))
+	for _, m := range store.MigrationScripts(map[string]int{"keep": version}) {
+		if m.Component != "keep" || m.Version != versionStep && (m.Version != historyVersionStep || version < 26) {
+			continue
+		}
+		statements := m.Statements
+		if err == nil && store.DialectOf(db) == store.Postgres {
+			statements = m.Postgres
+		}
+		for _, statement := range append(statements, fmt.Sprintf(`INSERT INTO schema_migrations(component,version) VALUES('keep',%d)`, m.Version)) {
+			if err == nil {
+				_, err = db.ExecContext(ctx, statement)
+			}
+		}
+	}
+	return db, err
+}
+
+func keptEpisode(t *testing.T, s *Store, show int64, episode int) Keep {
+	t.Helper()
+	return must(s.Add(t.Context(), Keep{TitleKey: core.EpisodeKey(show, 1, episode)}, owner))
+}
+
+// episodeJob is job j of such an episode.
+func episodeJob(t *testing.T, s *Store, show int64, episode int, j Job) Job {
+	t.Helper()
+	k := keptEpisode(t, s, show, episode)
+	j.KeepID, j.TitleKey = k.ID, k.TitleKey
+	if j.Kind == "" {
+		j.Kind = JobAdd
+	}
+	return must(s.AddJob(t.Context(), j))
+}
+
+// A show has no binding and no job of its own: its episodes are kept by
+// themselves.
+func TestShowHoldsNothing(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx := t.Context()
+	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow}, owner))
+	h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashA}))
+	for _, title := range []core.RatingKey{0, show.TitleKey, core.EpisodeKey(9, 1, 1)} {
+		if j, err := s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: title, Kind: JobAdd}); err == nil {
+			t.Errorf("title %d: a job %+v", title, j)
+		}
+		if err := s.Bind(ctx, Binding{KeepID: show.ID, KeepRevision: show.Revision, TitleKey: title, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch}); err == nil {
+			t.Errorf("title %d: bound", title)
+		}
+	}
+	var rows int
+	check(t, db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM keep_bindings)+(SELECT COUNT(*) FROM keep_jobs)`).Scan(&rows))
+	if rows != 0 {
+		t.Fatalf("%d rows of a show", rows)
+	}
 }
 
 // fixedStore opens a store whose clocks both stand at testEpoch.
@@ -119,7 +181,7 @@ func TestKeepRoundTrip(t *testing.T) {
 	} {
 		changed := k
 		change(&changed)
-		if _, err := s.Add(ctx, changed, Reason{Reason: "list"}); !errors.Is(err, ErrAlreadyKept) {
+		if _, err := s.Add(ctx, changed, Reason{Reason: ReasonRequest}); !errors.Is(err, ErrAlreadyKept) {
 			t.Fatalf("add with changed settings: %v", err)
 		}
 	}
@@ -133,7 +195,7 @@ func TestKeepRoundTrip(t *testing.T) {
 	}
 	conflict := k
 	conflict.Slot = other.Slot
-	if _, err := s.Update(ctx, conflict); !errors.Is(err, ErrSlotConflict) {
+	if _, err := s.Update(ctx, conflict); !errors.Is(err, ErrStale) {
 		t.Fatalf("update to occupied slot: %v", err)
 	}
 
@@ -269,11 +331,11 @@ func TestHoldsBindingsRoutesRoundTrip(t *testing.T) {
 func TestRemoveReason(t *testing.T) {
 	s, db, _ := newTestStore(t)
 	ctx := t.Context()
-	a, err := s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow}, owner)
+	a, err := s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 1)}, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a, err = s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow}, Reason{Reason: "list", Source: "top-250"}); err != nil {
+	if a, err = s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 1)}, Reason{Reason: ReasonRequest, Source: "250"}); err != nil {
 		t.Fatal(err)
 	}
 	b, err := s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Slot: "hdr"}, owner)
@@ -291,7 +353,8 @@ func TestRemoveReason(t *testing.T) {
 	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: a.ID, KeepRevision: a.Revision, TitleKey: core.EpisodeKey(1, 1, 1), HoldID: own.ID, BoundBy: BoundByAdd}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: a.ID, KeepRevision: a.Revision, TitleKey: core.EpisodeKey(1, 1, 2), HoldID: shared.ID, BoundBy: BoundByAdd}); err != nil {
+	other := keptEpisode(t, s, 1, 2)
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: other.ID, KeepRevision: other.Revision, TitleKey: other.TitleKey, HoldID: shared.ID, BoundBy: BoundByAdd}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: b.ID, KeepRevision: b.Revision, TitleKey: b.TitleKey, HoldID: shared.ID, BoundBy: BoundByMatch}); err != nil {
@@ -307,11 +370,14 @@ func TestRemoveReason(t *testing.T) {
 	if removed, err := s.RemoveReason(ctx, a.ID, owner); err != nil || removed {
 		t.Fatalf("one reason of two: removed=%v %v", removed, err)
 	}
-	if removed, err := s.RemoveReason(ctx, a.ID, Reason{Reason: "list", Source: "top-250"}); err != nil || !removed {
+	if removed, err := s.RemoveReason(ctx, a.ID, Reason{Reason: ReasonRequest, Source: "250"}); err != nil || !removed {
 		t.Fatalf("last reason: removed=%v %v", removed, err)
 	}
 	if _, err := s.Get(ctx, a.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("keep after its last reason: %v", err)
+	}
+	if !must(s.RemoveReason(ctx, other.ID, owner)) {
+		t.Fatal("the other episode is still kept")
 	}
 	count := func(q string, args ...any) int {
 		var n int
@@ -334,6 +400,67 @@ func TestRemoveReason(t *testing.T) {
 	}
 	if _, err := s.Hold(ctx, shared.ID); err != nil {
 		t.Fatalf("shared hold removed: %v", err)
+	}
+}
+
+// Ending a page of keeps leaves what ending each by itself leaves: a hold
+// another keep binds, or an account still has, stays, and every title's
+// history says that it stopped.
+func TestEndKeepsPage(t *testing.T) {
+	left := map[string]string{}
+	for _, way := range []string{"one at a time", "a page"} {
+		s, db, _ := newTestStore(t)
+		ctx := t.Context()
+		var ids []int64
+		pack := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashA, Name: "Show.S01"}))
+		bind := func(k Keep, h Hold) {
+			check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f"}))
+		}
+		for n := 1; n <= 6; n++ {
+			k := keptEpisode(t, s, 1, n)
+			if n < 6 {
+				ids = append(ids, k.ID)
+			}
+			switch n {
+			case 1, 2, 6: // the last goes on
+				bind(k, pack)
+			case 3: // nothing has it afterwards
+				bind(k, must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashB})))
+			case 4: // on an account
+				h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashOf(4)}))
+				bind(k, h)
+				check(t, s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "i", Origin: OriginMatched, Status: RoutePresent}))
+			}
+			episodeJob(t, s, 1, n, Job{})
+		}
+		must(s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 5), Slot: "second"}, owner)) // still kept
+		if way == "a page" {
+			check(t, s.tx(ctx, func(tx *sql.Tx) error {
+				must(tx.ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id IN (`+marks(len(ids))+`)`, anys(ids)...))
+				return s.WithTx(tx).endKeeps(ctx, ids, owner)
+			}))
+		} else {
+			for _, id := range ids {
+				if !must(s.RemoveReason(ctx, id, owner)) {
+					t.Fatal("not ended", id)
+				}
+			}
+		}
+		rows := snapshot(t, db)
+		check(t, s.each(ctx, `SELECT title_key,event,result,actor FROM keep_history ORDER BY id`, func(r *sql.Rows) error {
+			var key, actor int64
+			var event, result string
+			err := r.Scan(&key, &event, &result, &actor)
+			rows += fmt.Sprintln("history", key, event, result, actor)
+			return err
+		}))
+		left[way] = rows
+		if keeps, holds := len(must(s.List(ctx))), strings.Count(rows, "keep_holds "); keeps != 2 || holds != 2 || strings.Count(rows, "stopped still-kept") != 1 || strings.Count(rows, " stopped ") != 5 {
+			t.Fatalf("%s: %d keeps, %d holds\n%s", way, keeps, holds, rows)
+		}
+	}
+	if left["a page"] != left["one at a time"] {
+		t.Errorf("a page leaves\n%s\none at a time\n%s", left["a page"], left["one at a time"])
 	}
 }
 

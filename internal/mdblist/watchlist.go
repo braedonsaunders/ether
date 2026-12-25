@@ -2,7 +2,9 @@ package mdblist
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -26,10 +28,11 @@ type WatchlistCatalog interface {
 
 // WatchlistSource adapts MDBList's /watchlist/items endpoint to watchlist.Source.
 type WatchlistSource struct {
-	Client   Client
-	Tokens   TokenStore
-	Catalog  WatchlistCatalog
-	OwnerKey func(context.Context, int64) string
+	Client  Client
+	Tokens  TokenStore
+	Catalog WatchlistCatalog
+	// OwnerKey is the household's own key if the viewer may use it, else empty.
+	OwnerKey func(context.Context, int64) (string, error)
 }
 
 type watchlistItem struct {
@@ -61,11 +64,28 @@ func (w *WatchlistSource) apiKeyFor(ctx context.Context, userID int64) (string, 
 		}
 	}
 	if w.OwnerKey != nil {
-		if key := strings.TrimSpace(w.OwnerKey(ctx, userID)); key != "" {
+		key, err := w.OwnerKey(ctx, userID)
+		if err != nil {
+			return "", err
+		}
+		if key = strings.TrimSpace(key); key != "" {
 			return key, nil
 		}
 	}
 	return "", notConnectedError{}
+}
+
+// WatchlistAccount names the viewer's MDBList account by a digest of its key.
+func (w *WatchlistSource) WatchlistAccount(ctx context.Context, userID int64) (account string, connected bool, err error) {
+	key, err := w.apiKeyFor(ctx, userID)
+	if errors.As(err, new(notConnectedError)) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	sum := sha256.Sum256([]byte("mdblist watchlist\x00" + key))
+	return hex.EncodeToString(sum[:16]), true, nil
 }
 
 // Watchlist returns movies and shows on the viewer's MDBList Watchlist.

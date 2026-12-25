@@ -12,6 +12,9 @@ import (
 
 const vodIndexerName = core.XtreamVODIndexerID
 
+// vodSource is the providers' films for the rule on who may serve.
+var vodSource = core.IndexerSource{ID: vodIndexerName, Name: vodIndexerName, Protocol: core.ProtocolHTTP}
+
 func includesIndexer(ctx context.Context, opts core.IndexerSearchOptions, id, name string) bool {
 	contains := func(filters []string) bool {
 		for _, filter := range filters {
@@ -31,7 +34,7 @@ func includesIndexer(ctx context.Context, opts core.IndexerSearchOptions, id, na
 }
 
 func (v *VODIndexer) vodForSearch(ctx context.Context, req core.SearchRequest, opts core.IndexerSearchOptions) *Service {
-	if core.KeepWork(ctx) || req.AttachedOnly || (req.IDs.TMDB <= 0 && req.Year <= 0) ||
+	if core.KeepWork(ctx) || req.AttachedOnly || (req.IDs.TMDB <= 0 && req.Year <= 0) || !req.Sources.MayServe(vodSource) ||
 		!includesIndexer(ctx, opts, vodIndexerName, vodIndexerName) {
 		return nil
 	}

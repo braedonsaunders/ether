@@ -119,6 +119,9 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 			Dictionarry: a.dictionarry,
 			SaveConfig:  a.saveValidated,
 			SyncQuality: syncQuality,
+
+			ArrConnections: a.arrQualityConnections,
+			ReadArrQuality: a.readArrQuality,
 		})
 	}
 

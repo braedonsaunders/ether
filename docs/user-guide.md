@@ -635,6 +635,32 @@ matching TMDB title are left out of the library and counted inline beside the
 source's status, where you can also sync again or jump to the provider in
 **Sources › IPTV**.
 
+### Libraries of kept titles
+
+While Keep is switched on, a library can show what Ether keeps, in every app you
+turn on for it. Open **Libraries › New library** and choose one or more of these
+under **Kept titles**:
+
+- **Kept movies that are here** and **Kept TV shows that are here** show what
+  has a copy, in whichever version. A show is in it with its first episode. A title
+  that a list no longer keeps stays until its copy is gone, and a title whose copy is
+  gone leaves until there is a new one. While an account can't be reached, or a new
+  Usenet provider hasn't been asked yet, everything stays.
+- **Kept movies** and **Kept TV shows** show everything you keep, also what is
+  still looked for.
+
+A show has all its episodes in the library, and what isn't kept of it is streamed
+as usual. The library's rules make a part of it, for example only animation, and
+its name and who may open it are set as for any library.
+
+Such a library follows **New releases** and the limits of each viewer like every
+other: what they hide in Movies and TV Shows is hidden here too. Changes show within
+a minute or so.
+
+Making or deleting such a library keeps nothing and removes nothing. It can't be
+chosen as a list to keep, and a quality rule that names it is used for playing its
+titles, but not for choosing the profile a title is kept with.
+
 ## Console settings supplied by your host
 
 If a setting says it is set by the environment, Ether shows the active
@@ -798,6 +824,48 @@ owner's watchlist only.
 
 For a hand-picked list, create a collection and add it to Home from
 **Where it shows** in the collection editor.
+
+### Kept titles on the calendar
+
+With Keep on, **Calendar** also shows what you keep: the episodes a kept show wants, announced
+seasons and kept movies, for every viewer whose limits allow them. Each says how it stands, beside
+whether it can be played:
+
+- **Here**: an account holds its copy.
+- **On its way**: Ether is looking for it, downloads it or waits, or it just aired.
+- **Missing**: nothing was found, or it needs you.
+- **Not out yet**: not released or not aired.
+
+A kept movie stands at its digital release, or at its cinema date while no other is known.
+Press **Kept** (on a phone under **Filter**) to see nothing else.
+
+### Let people ask for titles
+
+A person asks for a film or a show by adding it to their own watchlist, in whatever app
+they use. You choose for each person what happens then: open the person under **Viewers**,
+then **Lists & alerts**, and look for **What is added to this watchlist**.
+
+- **Do nothing** is what it is at first.
+- **Ask me before it is kept** brings you a request for each title that is added from then
+  on. What was on the watchlist before is not asked for.
+- **Keep it** keeps every title without a question.
+
+Requests wait under **Releases › Pinned**, and **Notifications** can tell you of new ones.
+Nothing is searched for before you say yes. With a yes you can choose another quality
+profile, or only a part of a show. With a no you can leave a word, and the title is not asked
+for again by that person until you choose **Allow again**. If you ended the asking for a
+person and began it again since, what is on their watchlist counts as there before: then
+**Allow again** brings no new request until they take the title off and add it again later.
+
+A person has at most ten open requests; the rest of their watchlist waits its turn. If they
+take a title off the watchlist before you answer, the request goes too, but only after three
+days, when Ether has read the watchlist several times without it. If you change your
+choice for a person, what they asked by then still waits for your answer, unless their
+watchlist now keeps it. While a person is switched off, nothing more is asked for. A name
+marked **cannot see it now** is of somebody who is switched off or whose restrictions leave
+the title out: you can still say yes, but they are not told. People see what became
+of their requests on their own page under **Account**, and hear once that a title is there or
+was refused if they have alerts switched on.
 
 ## Edit settings
 
@@ -1101,6 +1169,34 @@ with the same name become one when they rank alike. When you made them different
 both are kept and the show one gets "(TV)" after its name. Your defaults and
 rules move to **Releases › Rules**.
 
+### Choose where releases come from
+
+Edit a profile and open **Limits**. **May come from** takes **Debrid and Usenet**,
+**Only debrid** or **Only Usenet**, and **Indexers** takes all of them or **Only
+these**. It counts for everything that uses the profile, playing included. What is
+left out is not asked at all, so it costs none of an indexer's daily requests. Copies
+that are there already still play.
+
+Turn on **Only where it is chosen** for an indexer under **Sources › Indexers** (**More
+options**) to use it only for the profiles that name it, and for kept titles if you
+choose it there.
+
+With **Only Usenet**, an add-on is asked only if it says that it lists Usenet releases,
+or if you choose it under **Only these**. If nobody is left to ask, the page says so
+beside the setting.
+
+### Keep titles
+
+**Releases › Profiles › Kept titles** has the owner's switch for Keep, off at first.
+While it is on, the titles you keep get a copy before anybody plays them: Ether looks
+for one, adds it to your debrid account or saves it from Usenet, and gets it again if
+it is lost. Switching it off deletes nothing. Ether stops looking for copies and adding
+them, and plays these titles like any other.
+
+**Keep takes copies from** narrows, for kept titles only, what their quality profile
+allows. With one 4K profile you can keep debrid copies alone and still play from Usenet
+on demand.
+
 ### Let Ether handle Radarr and Sonarr downloads
 
 Open **Integrations › Radarr** or **Sonarr** and manage the connection. Existing
@@ -1118,6 +1214,19 @@ see the titles as available. Watch them through Ether with your Plex client, or
 open the imported links in a player that supports `.strm`.
 [Connection and Docker settings](hosting.md#let-ether-handle-downloads)
 
+### Rename or remove a profile
+
+Rules, defaults and the titles you keep follow a new name. If you remove a profile that
+something uses, Ether asks which one is used instead and says how many kept titles have
+it. They keep their copies, and no search for something better starts: from then on the
+other profile says what is better. Titles still without a copy may be searched for
+with it.
+
+If a profile disappears in another way, for example because older settings were restored,
+**Releases › Profiles** names it at the top, and Ether sends you a notification. Its
+kept titles keep their copies, but nothing is looked for until you choose another
+profile for them there.
+
 ## Import a quality profile
 
 Coming from Radarr, Sonarr, or another guide? Open **Releases › Profiles** and
@@ -1133,8 +1242,9 @@ add before saving:
   TRaSH score set: **Added** formats join the profile's **Custom formats**,
   **Already saved** ones are reused unchanged, and any Ether can't evaluate
   (indexer flags, for example) are listed but left out;
-- what doesn't carry over. Upgrade and cutoff settings don't apply, because
-  Ether picks the best release each time something plays. Qualities with no
+- what doesn't carry over. Upgrade and cutoff settings are imported, but only
+  count for titles you keep, because Ether picks the best release each time
+  something plays. Qualities with no
   streaming equivalent, such as Raw-HD or SDTV, are skipped. Radarr's
   "Original" language rule isn't a hard filter in Ether.
 
@@ -1151,6 +1261,31 @@ import the profile again. The preview refuses a profile whose minimum format sco
 higher than the formats it could import, because no release could ever satisfy
 it.
 
+### Import from Sonarr or Radarr
+
+If Sonarr or Radarr is connected under **Integrations**, choose **Add profile ›
+From Sonarr or Radarr**. Pick the connection and one or more of its quality
+profiles, choose **Preview**, and check each one before you choose **Add
+profile**. One that can't be added says why and is left out.
+
+Ether reads the qualities with their order, groups and cutoff, the upgrade
+settings, the scores, the custom formats that score something in the profile
+and Radarr's profile language. It changes nothing in Sonarr or Radarr.
+
+A custom format is only taken over if Ether can match every condition in it.
+Otherwise it is listed with the reason and left out, because it would match
+other releases than it does there. That applies to indexer flags, Sonarr's
+release type, Radarr's release year, Radarr's quality modifiers other than
+remux, and languages Ether doesn't recognise. The profile is added without
+those formats. Only a profile with no quality Ether can play can't be added.
+
+These profiles aren't kept in sync. If you import one again, you get a second
+profile under another name, and the first stays as you left it. Only the server
+owner can import from a connection.
+
+A profile copied out of Sonarr's or Radarr's API can't be pasted: it names its
+custom formats only by a number of that server.
+
 ### Keep imported profiles in sync
 
 **Releases › Profiles › Keep imported profiles in sync** updates profiles
@@ -1163,10 +1298,36 @@ quality definition and custom format scores exactly, so formats the guide adds
 are added and formats it removes are removed. The shared custom format
 definitions for that profile are updated too; definitions the sync owns and no
 profile uses are removed, while formats you created by hand are left alone.
+The sync also sets the profile's **Better copies for kept titles** again, except
+that off stays off: a profile that replaces no kept copies keeps all four settings.
 Profiles that are not imported, or that could not be fetched completely, are
 not changed. **Sync now** runs the same update immediately, even while the
 automatic sync is off, for owners who prefer to take guide changes when they
 choose.
+
+## Better copies for kept titles
+
+Open a profile under **Releases › Profiles** and look for **Better copies for
+kept titles**. It says when Ether replaces the copy of a title that you keep with
+this profile. Playing doesn't use it.
+
+- **Replace kept copies with better ones** is on unless you switch it off.
+- **Stop at quality**: from this quality on, no higher one is wanted. By default
+  that is the best one in the profile's list.
+- **Go on until score**: Ether keeps looking for a better score until this one is
+  reached. Left empty, it does so only while a better quality is wanted. The score
+  is the one that the profile's **Minimum score** goes by, under **Scoring**.
+- **Smallest gain** is by how much a score has to be higher.
+
+If the quality to stop at is not in the list, for example after an import, the
+profile shows a warning, and nothing is replaced until you choose another one.
+For an imported profile a sync sets all of this again, except that off stays off.
+
+The page of a kept film or episode shows its copy under **Kept copy**, and what
+the profile still wants. **Look for a better copy** searches once. The title
+keeps its copy until a better one is there, and says afterwards whether there was
+one. If Ether may not replace the copy, it says why: you picked it yourself, for
+example. This needs permission to manage Sources.
 
 ## How releases are ranked
 
