@@ -676,6 +676,9 @@ type authCache struct {
 	mu  sync.Mutex
 	gen uint64
 	m   map[string]authEntry
+	// unreadable holds the sources whose stored data can't be opened, because it is
+	// damaged or its key is lost. Each channel asks for its source.
+	unreadable map[string]unreadableSource
 	// loads shares one source read among callers that miss together (a
 	// listing and the viewer availability check it starts), keyed by source
 	// and generation so a read from before a mutation is never joined.
@@ -683,6 +686,15 @@ type authCache struct {
 	// bus tells other cluster nodes which sources changed; nil standalone.
 	bus atomic.Pointer[clusterbus.Invalidator]
 }
+
+type unreadableSource struct {
+	err   error
+	until time.Time
+}
+
+// unreadableFor is how long a source that can't be opened is not asked for again, unless
+// it is written. The key can come back without that.
+const unreadableFor = time.Minute
 
 type authEntry struct {
 	archiveTimezone string
@@ -751,9 +763,11 @@ func (s *Service) dropSourceCache(ids []string, all bool) {
 	c.gen++
 	if all {
 		clear(c.m)
+		clear(c.unreadable)
 	} else {
 		for _, id := range ids {
 			delete(c.m, id)
+			delete(c.unreadable, id)
 		}
 	}
 	c.mu.Unlock()
@@ -776,6 +790,7 @@ func (s *Service) setSourceEntry(id string, e authEntry) {
 		c.m = map[string]authEntry{}
 	}
 	c.m[id] = e
+	delete(c.unreadable, id)
 	c.mu.Unlock()
 	s.bumpHealthRevision()
 	s.notifySourceCacheChanged(id)
@@ -834,7 +849,11 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 	c.mu.Lock()
 	e, ok := c.m[id]
 	gen := c.gen
+	unreadable := c.unreadable[id]
 	c.mu.Unlock()
+	if !ok && s.clockNow().Before(unreadable.until) {
+		return authEntry{}, unreadable.err
+	}
 	if ok {
 		if e.disabled {
 			return authEntry{}, core.ErrNotAvailable
@@ -870,6 +889,16 @@ func (s *Service) loadSourceEntry(ctx context.Context, id string, gen uint64) (a
 		if errors.Is(err, core.ErrNotFound) {
 			src, err = Source{}, nil
 		}
+		if _, unreadable := errors.AsType[*sourceUnreadable](err); unreadable {
+			c.mu.Lock()
+			if c.gen == gen {
+				if c.unreadable == nil {
+					c.unreadable = map[string]unreadableSource{}
+				}
+				c.unreadable[id] = unreadableSource{err, s.clockNow().Add(unreadableFor)}
+			}
+			c.mu.Unlock()
+		}
 		if err != nil {
 			return authEntry{}, err
 		}
@@ -901,6 +930,7 @@ func (s *Service) cacheSourceEntry(id string, gen uint64, e authEntry) authEntry
 		c.m = map[string]authEntry{}
 	}
 	c.m[id] = e
+	delete(c.unreadable, id)
 	if exists && (prev.disabled != e.disabled || !sameAccountHealth(prev.account, e.account)) {
 		s.bumpHealthRevision()
 	}

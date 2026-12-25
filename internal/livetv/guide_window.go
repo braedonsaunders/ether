@@ -802,8 +802,12 @@ LEFT JOIN livetv_source_refresh r ON r.id=q.id`, args...)
 				if raw != nil {
 					src, _, derr := s.decodeSource(raw)
 					if derr != nil {
-						rows.Close()
-						return nil, derr
+						// One that is damaged, or whose key is lost, must not cost the others their
+						// guide. Its own channels get what is stored for them.
+						s.o.Logger.Debug("Live TV guide without a source that can't be opened", "source", id, "err", derr)
+						info.hasAnyGuideChannels = hasGuide
+						out[id] = info
+						continue
 					}
 					if src.ID == "" {
 						src.ID = id

@@ -259,10 +259,17 @@ func (s *Service) storedSourceByID(ctx context.Context, id string) (Source, erro
 		return src, core.ErrNotFound
 	}
 	if err == nil {
-		src, _, err = s.decodeSource(b)
+		if src, _, err = s.decodeSource(b); err != nil {
+			err = &sourceUnreadable{err}
+		}
 	}
 	return src, err
 }
+
+// sourceUnreadable is the error of a stored source that was read and can't be opened.
+type sourceUnreadable struct{ error }
+
+func (e *sourceUnreadable) Unwrap() error { return e.error }
 
 // keepStoredUploads lets an owner edit a source (for example its name or
 // refresh interval) without re-uploading inline files, which GET never returns.
