@@ -256,6 +256,7 @@ func TestAccountRestoreAddsOnce(t *testing.T) {
 		{"sent, and the account could not be read", "add", debrid.RestoreSkipped, false, []bool{true, false}},
 		{"its files are still to be chosen", "add", debrid.RestoreChoosing, true, []bool{true, false}},
 		{"not read yet", "add", debrid.RestoreUnread, true, []bool{true, false}},
+		{"turned away by the account", "add", debrid.RestoreAsked, true, []bool{true, true}},
 		{"an item that was shown", string(debrid.RestoreActSelect), debrid.RestoreSkipped, true, []bool{false, false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

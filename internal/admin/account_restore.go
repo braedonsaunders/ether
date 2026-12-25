@@ -261,6 +261,7 @@ func (b *AccountBackups) restore(ctx context.Context, p *restorePreview, chosen 
 	for n, i := range chosen {
 		row, sent := &p.plan.Rows[i], run.Sent()
 		outcome, reason, stop := run.Restore(row.Hash, row.Filename, row.mayAdd())
+		// Not of an add that the account turned away: that row may be added later.
 		row.added = row.added || run.Sent() > sent || outcome == debrid.RestoreChoosing || outcome == debrid.RestoreUnread
 		row.Outcome, row.Reason = string(outcome), ""
 		if reason != nil {

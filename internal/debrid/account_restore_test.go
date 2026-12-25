@@ -533,9 +533,9 @@ func TestRestoreAfterCrash(t *testing.T) {
 			want  RestoreOutcome
 			adds  int
 		}{
-			{"just sent", time.Second, claimSent, "", false, RestoreUnclear, 0},
-			{"just sent by another login", time.Second, claimSent, "other", false, RestoreUnclear, 0},
-			{"unclear", time.Minute, claimUnclear, "", false, RestoreUnclear, 0},
+			{"just sent", time.Second, claimSent, "", false, RestoreAsked, 0},
+			{"just sent by another login", time.Second, claimSent, "other", false, RestoreAsked, 0},
+			{"unclear", time.Minute, claimUnclear, "", false, RestoreAsked, 0},
 			{"never left", time.Second, claimNotAdded, "", false, RestoreAdded, 1},
 			{"later, missing", keepSendWindow + time.Minute, claimSent, "", false, RestoreAdded, 1},
 			{"later, shown", keepSendWindow + time.Minute, claimSent, "", true, RestorePresent, 0},
@@ -1061,7 +1061,7 @@ func TestRestoreLogNamesNothing(t *testing.T) {
 		calls := 0
 		r.onAdd = func(string) (int, string) {
 			if calls++; calls == 2 {
-				return 451, `{"error":"infringing_file","error_code":35}`
+				return 451, `{"error":"the hash ` + strings.Repeat("cd", 20) + ` of ` + release + ` is not wanted","detail":"` + release + `","error_code":"` + release + `"}`
 			}
 			return 0, ""
 		}
@@ -1153,7 +1153,7 @@ func TestRestoreLastLook(t *testing.T) {
 					t.Fatal(err)
 				}
 				return func() {}
-			}, RestoreUnclear, nil},
+			}, RestoreAsked, nil},
 			{"being acquired through another login", func(hash string) func() {
 				end, err := r.beginAcquire(t.Context(), r.kind, hash)
 				if err != nil {
@@ -1529,6 +1529,9 @@ func TestRestoreAlreadyThere(t *testing.T) {
 			}
 			run.Close()
 			// The answer is remembered, and is no wait of the account's.
+			if tc.want == RestoreUnclear {
+				tc.want = RestoreAsked // until a later listing
+			}
 			if got, reason, stop := r.mustBegin().Restore(restoreHash, "name", true); got != tc.want || stop != nil || r.adds != 1 {
 				t.Errorf("again %s, reason %v, stop %v, %d adds", got, reason, stop, r.adds)
 			}
@@ -1790,6 +1793,55 @@ func TestRestoreWaitsForObstacles(t *testing.T) {
 	})
 }
 
+// An account that answers an add with a limit has not decided its row. Whether the add
+// was taken shows in a listing that is read later: then it is there, or it is sent again.
+func TestRestoreAskedAgain(t *testing.T) {
+	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
+		r.entryByID("account").api.now = func() time.Time { return r.now }
+		for i, taken := range []bool{false, true} {
+			hash, adds := fmt.Sprintf("%040x", 0xe00+i), r.adds
+			r.now = r.now.Add(time.Hour)
+			r.onAdd = func(string) (int, string) { return 429, `{}` }
+			run := r.mustBegin()
+			got, reason, stop := run.Restore(hash, "name", true)
+			if _, waits := RestoreGoesOn(stop, r.now); got != RestoreAsked || !got.OpenAfter(nil) || reason == nil || !waits || r.adds != adds+1 || run.Sent() != 0 {
+				t.Fatalf("limited: %s, %v, %v, %d adds, sent %d", got, reason, stop, r.adds-adds, run.Sent())
+			}
+			run.Close()
+			flushClaims(t, r.claims)
+			r.onAdd = nil
+			// The claims carry the database's clock.
+			if _, err := r.db.Exec(`UPDATE debrid_claims SET sent_at=? WHERE info_hash=?`, r.now.UnixMilli(), hash); err != nil {
+				t.Fatal(err)
+			}
+			if taken {
+				r.items = append(r.items, &restoredItem{id: fmt.Sprint(950 + i), hash: hash, state: r.word(true), selected: "1"})
+			}
+			listing, lists := run.Listing(), r.lists
+			for _, wait := range []time.Duration{keepSendWindow - time.Minute, 2 * time.Minute} {
+				r.now = r.now.Add(wait)
+				run = r.goOn(listing)
+				got, reason, stop = run.Restore(hash, "name", true)
+				listing = run.Listing()
+				run.Close()
+				if wait > 2*time.Minute-1 && r.lists > lists {
+					break
+				}
+				if got != RestoreAsked || stop != nil || r.adds != adds+1 {
+					t.Fatalf("too early: %s, %v, %v, %d adds", got, reason, stop, r.adds-adds)
+				}
+			}
+			want, sent := RestoreAdded, 2
+			if taken {
+				want, sent = RestorePresent, 1
+			}
+			if got != want || stop != nil || r.adds != adds+sent || r.lists == lists {
+				t.Errorf("taken %t: %s, %v, %v, %d adds, %d listings", taken, got, reason, stop, r.adds-adds, r.lists-lists)
+			}
+		}
+	})
+}
+
 // What an add that sent nothing comes to. Only an answer about the torrent
 // decides its row. Everything else leaves it open and ends the run: to go on
 // by itself after a wait, or with an error the owner sees.
@@ -1800,6 +1852,7 @@ func TestRestoreUnsent(t *testing.T) {
 	const waits, stops = "waits", "stops"
 	closed := func(o RestoreOutcome) string { return string(o) }
 	unavailable, refused, private, unclear := closed(RestoreUnavailable), closed(RestoreRefused), closed(RestorePrivate), closed(RestoreUnclear)
+	const asked = "asked"
 	unsent := map[string]struct {
 		err  error
 		want string
@@ -1827,9 +1880,9 @@ func TestRestoreUnsent(t *testing.T) {
 		"errKeepHeld":            {errKeepHeld, unclear},
 		"errKeepHeld until then": {&core.SourceCooldownError{Until: time.Unix(2000000000, 0), Cause: errKeepHeld}, unclear},
 		// An add of the torrent may be out.
-		"errKeepUnconfirmed":   {errKeepUnconfirmed, unclear},
-		"errRDAddUnconfirmed":  {errRDAddUnconfirmed, unclear},
-		"errRestoreSentLately": {errRestoreSentLately, unclear},
+		"errKeepUnconfirmed":   {errKeepUnconfirmed, asked},
+		"errRDAddUnconfirmed":  {errRDAddUnconfirmed, asked},
+		"errRestoreSentLately": {errRestoreSentLately, asked},
 		// Unread, or not possible now.
 		"ErrListIncomplete":         {ErrListIncomplete, waits},
 		"errListUnsettled":          {errListUnsettled, waits},
@@ -1902,6 +1955,10 @@ func TestRestoreUnsent(t *testing.T) {
 		"errStoredRows":           {errStoredRows, stops},
 		"an error without a name": {errors.New("x"), stops},
 	}
+	ofAccount := strings.Fields(`ErrRateLimited ErrDownloadLimit errRDAddPaused errKeepPaced errKeepPlayWaiting errBackgroundUndecided entryPausedError core.ErrDownloadLimit
+		core.ErrDebridAddPaced core.ErrDebridThrottled core.ErrWaitingForSlot core.ErrBudgetExhausted
+		ErrAuth ErrStoredLimit errAddsPaused ErrKeepAddsOff
+		errCleanupBusy errRestoreTaken errKeepClosed errKeepLogin errKeepRefusalWait errKeepTrialStays errKeepDownloadOff errRestoreRecord ErrRestoreAccount ErrRestoreDownloads`)
 	elsewhere := strings.Fields(`
 		ErrAccountsChanged ErrCleanupCluster ErrCleanupImport ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupPins ErrCleanupSlow ErrCleanupUnavailable
 		ErrCleanupUnknownPin ErrHeldUnavailable ErrPlayCacheDeferred ErrProviderMediaRefused ErrRestoreCluster
@@ -1926,11 +1983,37 @@ func TestRestoreUnsent(t *testing.T) {
 				got, reason, stop := run.result(RestoreSkipped, err)
 				_, on := RestoreGoesOn(stop, r.now)
 				is := string(got)
-				if got.OpenAfter(stop) {
+				if got == RestoreAsked && stop == nil {
+					is = asked
+				} else if got.OpenAfter(stop) {
 					is = map[bool]string{true: waits, false: stops}[on]
 				}
 				if is != tc.want || reason == nil || got != RestoreSkipped && stop != nil {
 					t.Errorf("%s (%v): %s, stop %v; want %s", name, err, is, stop, tc.want)
+				}
+				// Of an add that was sent, an answer about the account leaves the row open the
+				// same way. Any other closes it: as one about the torrent where the account
+				// says that it made nothing, as unclear where it does not.
+				account := slices.Contains(ofAccount, name)
+				for outcome, other := range map[KeepOutcome]string{KeepRejected: unavailable, KeepUncertain: unclear} {
+					if outcome == KeepRejected && unanswered(err) {
+						continue // nobody refused it
+					}
+					want := other
+					if account || outcome == KeepRejected && slices.Contains([]string{refused, private, unclear, asked}, tc.want) {
+						want = tc.want
+					}
+					got, reason, stop := run.result(run.outcome(restoreHash, "name", KeepReceipt{Sent: true, Outcome: outcome}, false, err))
+					_, on := RestoreGoesOn(stop, r.now)
+					is := string(got)
+					if got == RestoreAsked && stop == nil {
+						is = asked
+					} else if got.OpenAfter(stop) {
+						is = map[bool]string{true: waits, false: stops}[on]
+					}
+					if is != want || reason == nil || got == RestoreSkipped && outcome != KeepRejected {
+						t.Errorf("sent, %s, %s (%v): %s, stop %v; want %s", outcome, name, err, got, stop, want)
+					}
 				}
 			}
 		}

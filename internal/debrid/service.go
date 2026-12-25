@@ -2681,7 +2681,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	wallStarted := time.Now()
 	var queueDuration, findDuration, claimDuration, readyDuration, selectDuration, linkDuration, recordDuration time.Duration
 	defer func() {
-		s.log.DebugContext(ctx, "debrid acquisition timings", "provider", e.config().ID, "release", base.ReleaseID,
+		s.log.DebugContext(ctx, "debrid acquisition timings", "provider", cleanDiagnostic(e.config().ID, e.config().APIKey), "release", base.ReleaseID,
 			"queue", queueDuration, "lookup", findDuration, "claim", claimDuration,
 			"acquire", readyDuration, "select", selectDuration, "link", linkDuration,
 			"record", recordDuration, "took", time.Since(wallStarted))
