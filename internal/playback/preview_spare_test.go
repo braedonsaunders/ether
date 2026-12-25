@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -37,11 +39,15 @@ type spareReadSource struct {
 	*heldReadSource
 	spared []mp4Range
 	answer func(ctx context.Context) error
+	look   func() // when somebody asks what it has brought
 }
 
 func (*spareReadSource) SpareService() string         { return "service" }
 func (*spareReadSource) SpareReady() (now, ever bool) { return true, true }
-func (*spareReadSource) SourceDelivery() core.SourceDelivery {
+func (s *spareReadSource) SourceDelivery() core.SourceDelivery {
+	if s.look != nil {
+		s.look()
+	}
 	return core.SourceDelivery{Bytes: 1 << 30, Busy: time.Second}
 }
 func (s *spareReadSource) ReadSpareContext(ctx context.Context, p []byte, off int64) error {
@@ -140,6 +146,7 @@ func TestSpareReadReady(t *testing.T) {
 	}
 	mute := func(r *rig) { locked(r.s, func() { r.s.viewerState, r.s.viewerAt = "", time.Time{} }) }
 	check := func(t *testing.T, want bool, kind, change func(r *rig)) {
+		t.Parallel()
 		h := newHarness(t, []*fakeRelease{mkv("A", 80_000_000, 100*time.Second)}, []string{"A"}, func(h *harness, o *Options) { o.SpeedCheckInterval = time.Hour })
 		r := &rig{h: h, s: h.m.lookup(h.prepare(owner, movieKey, "one").ID), other: h.m.lookup(h.prepare(owner, movieKey, "two").ID)}
 		h.m.deps.HLSLookup = func(id string) (core.HLSSession, bool) {
@@ -178,8 +185,17 @@ func TestSpareReadReady(t *testing.T) {
 			kind(r)
 		}
 		change(r)
+		samples := func() (one, two deliveryTracker) {
+			speed(r.s, func() { one = r.s.delivery })
+			speed(r.other, func() { two = r.other.delivery })
+			return one, two
+		}
+		one, two := samples()
 		if got, ever := h.m.SpareReadReady(h.m.InputURL(r.s.id)); got != want || !ever {
 			t.Errorf("ready: %v, want %v; ever: %v", got, want, ever)
+		}
+		if a, b := samples(); a != one || b != two {
+			t.Error("the question changed what the plays have measured")
 		}
 		r.output = nil // the end of the plays needs a whole one
 	}
@@ -352,6 +368,23 @@ func TestSpareReadReady(t *testing.T) {
 			})
 		}
 	}
+	// A paused play is not measured. What its source brought before counts then.
+	for times, well := range map[float64]bool{3: true, 1.1: false} {
+		t.Run(fmt.Sprintf("a play that was paused long ago, its source %v times as fast", times), func(t *testing.T) {
+			check(t, well, nil, func(r *rig) {
+				r.from.set(core.SourceDelivery{Bytes: int64(100 * times * film), Fetches: 20, Busy: 100 * time.Second})
+				locked(r.other, func() { r.other.viewerState, r.other.viewerAt = "paused", r.h.clock.Now().Add(-time.Minute) })
+				speed(r.other, func() { r.other.delivery = deliveryTracker{} })
+				r.other.recordDelivery(core.SourceDelivery{}, r.h.clock.Now().Add(-time.Minute))
+			})
+		})
+	}
+	t.Run("a source that has begun anew", func(t *testing.T) {
+		check(t, false, nil, func(r *rig) {
+			speed(r.s, func() { r.s.delivery = deliveryTracker{} })
+			r.s.recordDelivery(core.SourceDelivery{Bytes: 1 << 50, Fetches: 99, Busy: time.Hour}, r.h.clock.Now().Add(-spareSpeedSpan))
+		})
+	})
 	for state, well := range map[string]bool{"paused": true, "playing": false} {
 		t.Run("a conversion without an encoder, "+state, func(t *testing.T) {
 			check(t, well, nil, func(r *rig) {
@@ -584,6 +617,35 @@ func TestSparePreviewInput(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("lets go of the source when nobody looks at it any more", func(t *testing.T) {
+		h, src, _, _, input := open(t)
+		var reading, looking atomic.Bool
+		looked := make(chan struct{}, 1)
+		src.look = func() {
+			if !reading.Load() {
+				return
+			}
+			looking.Store(true)
+			defer looking.Store(false)
+			select {
+			case looked <- struct{}{}:
+			default:
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		src.answer = func(context.Context) error {
+			reading.Store(true)
+			<-looked
+			return refused
+		}
+		if _, _, _, err := h.m.SparePreviewInput(t.Context(), input, 4*time.Second); !errors.Is(err, refused) {
+			t.Fatal(err)
+		}
+		if looking.Load() {
+			t.Error("it is still looked at")
+		}
+	})
 
 	t.Run("a layout nobody knows", func(t *testing.T) {
 		h, src, _, info, input := open(t)

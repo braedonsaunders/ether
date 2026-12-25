@@ -96,11 +96,11 @@ func (m *Manager) SparePreviewInput(ctx context.Context, input string, at time.D
 		return data, err
 	}
 	index := g.previewIndex()
-	off, length, ok := index.heldSpan(at)
-	if !ok {
-		return "", nil, false, core.ErrNotAvailable
-	}
 	if index.source == core.KeyframeIndexMP4STSS {
+		off, length, ok := index.heldSpan(at)
+		if !ok {
+			return "", nil, false, core.ErrNotAvailable
+		}
 		sample, err := read(reading, g, off, length)
 		if err != nil {
 			return "", nil, asked, err
@@ -108,10 +108,10 @@ func (m *Manager) SparePreviewInput(ctx context.Context, input string, at time.D
 		url, _, release, err = m.scopedBackgroundInput(ctx, input, sample, off, previewReadBudget, false, false, false)
 		return url, release, asked, err
 	}
-	if index.source != core.KeyframeIndexMKVCues && index.source != core.KeyframeIndexMP4SIDX || g.preview.isOdd() {
+	point, end, ok := index.at(at)
+	if !ok || index.source != core.KeyframeIndexMKVCues && index.source != core.KeyframeIndexMP4SIDX || g.preview.isOdd() {
 		return "", nil, false, core.ErrNotAvailable
 	}
-	point, end, _ := index.at(at)
 	clip, err := m.readPreviewClip(reading, g, index, point, end, false, read)
 	if err != nil {
 		return "", nil, asked, err
@@ -133,8 +133,10 @@ func (m *Manager) readSpareSpan(ctx context.Context, input string, g *generation
 		return nil, false, context.Canceled
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	watched := make(chan struct{})
+	defer func() { cancel(); <-watched }() // it looks at the source, which is let go after this
 	go func() {
+		defer close(watched)
 		tick := time.NewTicker(spareWatch)
 		defer tick.Stop()
 		for {
@@ -277,10 +279,11 @@ func (s *session) silent(now time.Time) bool {
 }
 
 // onlyPrepared reports a title that nobody has asked anything of and that
-// reads nothing now. Its first request ends a spare read. The caller holds s.mu.
+// reads nothing now. Its first request ends a spare read. The caller holds s.mu,
+// and s.cur is there.
 func (s *session) onlyPrepared() bool {
 	g := s.cur
-	if !s.preparedOnly || g == nil || s.switchFrom != "" || s.decisionPending.Load() || s.viewerState != "" ||
+	if !s.preparedOnly || s.switchFrom != "" || s.decisionPending.Load() || s.viewerState != "" ||
 		s.firstMediaRequestSeen || s.mediaBytes.Load() != 0 || s.activeReads.Load() != 0 {
 		return false
 	}
@@ -322,11 +325,21 @@ func (s *session) couldWait(g *generation, now time.Time, delivery core.SourceDe
 }
 
 // sourceIsFast reports that the source brought the film faster than it plays.
-// The caller holds s.speedMu.
+// It only looks at the samples that are there. The caller holds s.speedMu.
 func (s *session) sourceIsFast(now time.Time, delivery core.SourceDelivery, film float64) bool {
-	s.delivery.record(delivery, now)
-	base := s.delivery.samples[0]
-	if now.Sub(base.at) < spareSpeedSpan {
+	var base deliverySample // the oldest in the window; without one the whole time counts
+	known := false
+	for _, sample := range s.delivery.samples[:s.delivery.count] {
+		if delivery.Bytes < sample.bytes || delivery.Fetches < sample.fetches || delivery.Busy != 0 && delivery.Busy < sample.busy {
+			continue // of another source
+		}
+		known = true
+		if now.Sub(sample.at) <= speedWindow*time.Second {
+			base = sample
+			break
+		}
+	}
+	if !known || now.Sub(base.at) < spareSpeedSpan {
 		return false
 	}
 	// What came in the time in which something was asked for. A play that has
