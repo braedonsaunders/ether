@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -192,60 +193,59 @@ func TestBlocklistConditionalRefresh(t *testing.T) {
 }
 
 func TestHubLookupPayloadAndSharedDeadline(t *testing.T) {
-	requests := make(chan map[string][]string, 4)
 	for _, verdict := range []string{"dead", "incomplete", "unplayable", "ok", "unknown", "slow"} {
 		t.Run(verdict, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/health/lookup" {
-					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-				}
-				var payload map[string][]string
-				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-					t.Error(err)
-				}
-				requests <- payload
-				if verdict == "slow" {
-					select {
-					case <-r.Context().Done():
-					case <-time.After(400 * time.Millisecond):
+			synctest.Test(t, func(t *testing.T) {
+				requests := make(chan map[string][]string, 4)
+				hub := testTransport(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodPost || r.URL.String() != "http://hub.invalid/api/v1/health/lookup" {
+						t.Errorf("unexpected request %s %s", r.Method, r.URL)
 					}
-					return
+					var payload map[string][]string
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						t.Error(err)
+					}
+					requests <- payload
+					if verdict == "slow" {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					status := verdict
+					if verdict == "incomplete" {
+						status = "dead"
+					}
+					body := fmt.Sprintf(`{"complete":%t,"results":{%q:{"status":%q,"at":null,"dead_on":["example"]}}}`, verdict != "incomplete", wdVector, status)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})
+				cfg := config.EffectiveReleaseHealth{HubURL: "http://hub.invalid", ReleaseHealthDefaults: config.ReleaseHealthDefaults{Lookup: true}}
+				providers := []config.UsenetProvider{{Host: "NEWS.EXAMPLE.NET.", Enabled: true, Password: "secret"}, {Host: "disabled.invalid"}}
+				s := New(func() (config.EffectiveReleaseHealth, []config.UsenetProvider) { return cfg, providers }, &http.Client{Transport: hub}, nil)
+				defer s.Close()
+				ctx := WithLookupBudget(t.Context())
+				start := time.Now()
+				err := s.CheckSearch(ctx, vectorRelease())
+				if blocked := errors.Is(err, ErrBlocked); blocked != (verdict == "dead" || verdict == "unplayable") {
+					t.Fatalf("incorrect lookup decision %v", err)
 				}
-				status := verdict
-				if verdict == "incomplete" {
-					status = "dead"
+				var sent map[string][]string
+				select {
+				case sent = <-requests:
+				default:
+					t.Fatalf("no hub request: %v", err)
 				}
-				fmt.Fprintf(w, `{"complete":%t,"results":{%q:{"status":%q,"at":null,"dead_on":["example"]}}}`, verdict != "incomplete", wdVector, status)
-			}))
-			defer srv.Close()
-			cfg := config.EffectiveReleaseHealth{HubURL: srv.URL, ReleaseHealthDefaults: config.ReleaseHealthDefaults{Lookup: true}}
-			providers := []config.UsenetProvider{{Host: "NEWS.EXAMPLE.NET.", Enabled: true, Password: "secret"}, {Host: "disabled.invalid"}}
-			s := New(func() (config.EffectiveReleaseHealth, []config.UsenetProvider) { return cfg, providers }, srv.Client(), nil)
-			defer s.Close()
-			ctx := WithLookupBudget(t.Context())
-			start := time.Now()
-			err := s.CheckSearch(ctx, vectorRelease())
-			if blocked := errors.Is(err, ErrBlocked); blocked != (verdict == "dead" || verdict == "unplayable") {
-				t.Fatalf("incorrect lookup decision %v", err)
-			}
-			var sent map[string][]string
-			select {
-			case sent = <-requests:
-			case <-time.After(time.Second):
-				t.Fatalf("no hub request: %v", err)
-			}
-			if len(sent) != 2 || !slices.Equal(sent["hosts"], []string{"news.example.net"}) ||
-				!slices.Equal(sent["keys"], searchKeys(vectorRelease(), true)) {
-				t.Fatalf("unexpected lookup payload %v", sent)
-			}
-			if verdict == "slow" {
-				if err := s.CheckSearch(ctx, vectorRelease()); err != nil || time.Since(start) > 350*time.Millisecond {
-					t.Fatalf("lookup failed to fail open within its shared deadline: %v", err)
+				if len(sent) != 2 || !slices.Equal(sent["hosts"], []string{"news.example.net"}) ||
+					!slices.Equal(sent["keys"], searchKeys(vectorRelease(), true)) {
+					t.Fatalf("unexpected lookup payload %v", sent)
 				}
-				if len(requests) != 0 {
-					t.Fatal("exhausted budget still made a request")
+				if verdict == "slow" {
+					if err := s.CheckSearch(ctx, vectorRelease()); err != nil || time.Since(start) != lookupTimeout {
+						t.Fatalf("lookup did not fail open at its shared deadline: %v after %v", err, time.Since(start))
+					}
+					if len(requests) != 0 {
+						t.Fatal("exhausted budget still made a request")
+					}
 				}
-			}
+			})
 		})
 	}
 }
