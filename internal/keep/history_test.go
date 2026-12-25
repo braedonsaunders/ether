@@ -315,6 +315,18 @@ func TestHistorySearches(t *testing.T) {
 		t.Fatalf("%+v", a)
 	}
 
+	// Neither does an automatic job whose record names such a release: that is
+	// no pick, and what the title's history names is what the search chose.
+	auto, waits := pick, ended
+	auto.Reason, waits.Reason = "", ""
+	waits.Status, waits.Outcome = JobParked, JobAddsOff
+	check(t, s.tx(t.Context(), func(tx *sql.Tx) error {
+		return s.WithTx(tx).RecordStep(t.Context(), auto, waits, &HistorySearch{Found: 2, Name: "D"}, clock.db)
+	}))
+	if h := historyOf(t, s, film); len(HistoryAttempts(h)) != before || h[0].Event != EventSearched || h[0].Name != "D" {
+		t.Fatalf("%+v", h[0])
+	}
+
 	// So does another reason or coverage; and of two hidden names nobody
 	// can say that they are one.
 	for _, h := range []HistorySearch{{Name: "A", Why: ChoseBest}, {Name: "A", Why: ChoseNext}, {Name: "A", Why: ChoseNext, Coverage: "tunnel"},
