@@ -186,3 +186,15 @@ func ctxErr(ctx context.Context) error {
 	}
 	return nil
 }
+
+// backoffError is ErrProviderBackoff with the time it ends.
+type backoffError struct {
+	now, until time.Time
+	cause      error
+}
+
+func (e *backoffError) Error() string {
+	return fmt.Sprintf("%v for %s: %v", ErrProviderBackoff, e.until.Sub(e.now).Round(time.Millisecond), e.cause)
+}
+func (e *backoffError) Unwrap() error          { return ErrProviderBackoff }
+func (e *backoffError) PausedUntil() time.Time { return e.until }

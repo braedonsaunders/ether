@@ -1580,6 +1580,9 @@ func releasesFailed(n int, lastErr error, allUncached bool) error {
 		return fmt.Errorf("%w: %d releases failed (last: %w)", core.ErrNotAvailable, n, lastErr)
 	case errors.Is(lastErr, context.DeadlineExceeded):
 		return fmt.Errorf("%w: %d releases failed (last: %v): %w", core.ErrNotAvailable, n, lastErr, context.DeadlineExceeded)
+	case !core.SourcePausedUntil(lastErr).IsZero():
+		// It may be back in a moment (pressAgain).
+		return fmt.Errorf("%w: %d releases failed: %w", core.ErrNotAvailable, n, lastErr)
 	case errors.Is(lastErr, core.ErrSourceUnavailable), errors.Is(lastErr, core.ErrArticleMissing), errors.Is(lastErr, core.ErrArticleCorrupt), errors.Is(lastErr, core.ErrReleaseRejected):
 		return fmt.Errorf("%w: %d releases failed (last: %v): %w", core.ErrNotAvailable, n, lastErr, core.ErrSourceUnavailable)
 	}

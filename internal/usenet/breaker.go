@@ -143,7 +143,7 @@ func (b *breaker) idleAllowed() error {
 		return fmt.Errorf("%w: %v", ErrProviderDisabled, b.authErr)
 	}
 	if now := b.now(); now.Before(b.commandUntil) {
-		return fmt.Errorf("%w for %s: %v", ErrProviderBackoff, b.commandUntil.Sub(now).Round(time.Millisecond), b.lastErr)
+		return &backoffError{now: now, until: b.commandUntil, cause: b.lastErr}
 	}
 	return nil
 }
@@ -164,8 +164,8 @@ func (b *breaker) allowWithWake() (<-chan struct{}, error) {
 	if b.authErr != nil {
 		return nil, fmt.Errorf("%w: %v", ErrProviderDisabled, b.authErr)
 	}
-	if until := b.blockedUntil(); b.now().Before(until) {
-		return nil, fmt.Errorf("%w for %s: %v", ErrProviderBackoff, until.Sub(b.now()).Round(time.Millisecond), b.lastErr)
+	if now, until := b.now(), b.blockedUntil(); now.Before(until) {
+		return nil, &backoffError{now: now, until: until, cause: b.lastErr}
 	}
 	return b.changed, nil
 }

@@ -2118,6 +2118,13 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 				"prepare_to_resolve_ms", openStart.Sub(prepareAt).Milliseconds())
 		}
 		g, err = m.selectInitial(allowStagedHealth(ctx, s), s, profile, admit)
+		if m.pressAgain(ctx, s, openStart, err) {
+			if releaseClaim != nil {
+				releaseClaim() // of a copy admitted in the first round, if any
+			}
+			releaseClaim = func() {}
+			g, err = m.selectInitial(allowStagedHealth(ctx, s), s, profile, admit)
+		}
 	}
 	if os.Getenv("ETHER_TRACE_PLAYBACK") != "" {
 		var relID string
