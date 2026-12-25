@@ -567,8 +567,74 @@ func labelServe(ctx context.Context, db *sql.DB, userID int64, tk core.RatingKey
 	return labelMatchedServe(ctx, db, userID, tk, from, to, hubID, playID, recommendationMatch{})
 }
 
+// labelCandidate is one shown title that a play can have come from.
+type labelCandidate struct {
+	serve, observation int64
+	row, item          int
+	hub, surface       string
+	first, last, key   int64
+	session            string
+}
+
+// labelCandidates are those of a title in the window. None when the play has its label
+// already.
+func labelCandidates(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, userID int64, tk core.RatingKey, from, to time.Time, playID int64, match recommendationMatch) ([]labelCandidate, error) {
+	// What Home showed is kept for 400 days, under the negative number of its window.
+	query := `SELECT i.serve_id, i.observation, i.row_pos, i.item_pos, i.hub_id, i.surface,
+   i.first_at, i.last_at, i.item_key, i.session_id, i.label, i.play_id,
+   COALESCE(NULLIF(i.play_started_at, 0), p.started_at, i.first_at)
+  FROM personalize_rank_samples i
+  LEFT JOIN personalize_plays p ON p.id = i.play_id
+  WHERE i.user_id = ? AND (i.serve_id > 0 OR i.serve_id <= ?) AND i.taste_key = ? AND i.last_at >= ? AND i.first_at <= ? AND i.label IN (?,?,?)`
+	args := []any{userID, -homeWindowsSince(from), int64(tk), ms(from), ms(to), labelPending, labelNegative, labelPlayed}
+	if match.hub != "" {
+		query += ` AND i.app = ?`
+		args = append(args, match.app)
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cs []labelCandidate
+	var latestPlay sql.NullInt64
+	labelled := false
+	for rows.Next() {
+		var c labelCandidate
+		var label int
+		var pid, started int64
+		if err := rows.Scan(&c.serve, &c.observation, &c.row, &c.item, &c.hub, &c.surface, &c.first, &c.last, &c.key, &c.session, &label, &pid, &started); err != nil {
+			return nil, err
+		}
+		if label != labelPlayed {
+			cs = append(cs, c)
+			continue
+		}
+		labelled = labelled || pid == playID
+		if !latestPlay.Valid || started > latestPlay.Int64 {
+			latestPlay = sql.NullInt64{Int64: started, Valid: true}
+		}
+	}
+	if err := rows.Err(); err != nil || labelled {
+		return nil, err
+	}
+	// A distinct play can credit a fresh exposure after the previous play.
+	// A previously credited play already accounts for earlier exposures.
+	if latestPlay.Valid {
+		cs = slices.DeleteFunc(cs, func(c labelCandidate) bool { return c.first <= latestPlay.Int64 })
+	}
+	return cs, nil
+}
+
 func labelMatchedServe(ctx context.Context, db *sql.DB, userID int64, tk core.RatingKey, from, to time.Time,
 	hubID string, playID int64, match recommendationMatch) (bool, error) {
+	// Looked up before the writer's turn as well: most plays label nothing, and on a slow
+	// disk nobody could save anything while the pages come.
+	if cs, err := labelCandidates(ctx, db, userID, tk, from, to, playID, match); err != nil || len(cs) == 0 {
+		return false, err
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -577,65 +643,12 @@ func labelMatchedServe(ctx context.Context, db *sql.DB, userID int64, tk core.Ra
 	if err := store.LockKey(ctx, store.DialectOf(db), tx, fmt.Sprintf("ranker-label:%d:%d", userID, tk)); err != nil {
 		return false, err
 	}
-	query := `SELECT i.serve_id, i.observation, i.row_pos, i.item_pos, i.hub_id, i.surface,
-   i.first_at, i.last_at, i.item_key, i.session_id, i.label, i.play_id,
-   COALESCE(NULLIF(i.play_started_at, 0), p.started_at, i.first_at)
-  FROM personalize_rank_samples i
-  LEFT JOIN personalize_plays p ON p.id = i.play_id
-  WHERE i.user_id = ? AND i.taste_key = ? AND i.last_at >= ? AND i.first_at <= ? AND i.label IN (?,?,?)`
-	args := []any{userID, int64(tk), ms(from), ms(to), labelPending, labelNegative, labelPlayed}
-	if match.hub != "" {
-		query += ` AND i.app = ?`
-		args = append(args, match.app)
-	}
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
+	cs, err := labelCandidates(ctx, tx, userID, tk, from, to, playID, match)
+	if err != nil || len(cs) == 0 {
 		return false, err
-	}
-	type cand struct {
-		serve, observation int64
-		row, item          int
-		hub, surface       string
-		first, last, key   int64
-		session            string
-	}
-	var cs []cand
-	var latestPlay sql.NullInt64
-	alreadyLabelled := false
-	for rows.Next() {
-		var c cand
-		var label int
-		var pid, started int64
-		if err := rows.Scan(&c.serve, &c.observation, &c.row, &c.item, &c.hub, &c.surface, &c.first, &c.last, &c.key, &c.session, &label, &pid, &started); err != nil {
-			rows.Close()
-			return false, err
-		}
-		if label != labelPlayed {
-			cs = append(cs, c)
-			continue
-		}
-		alreadyLabelled = alreadyLabelled || pid == playID
-		if !latestPlay.Valid || started > latestPlay.Int64 {
-			latestPlay = sql.NullInt64{Int64: started, Valid: true}
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	if alreadyLabelled {
-		return false, nil
-	}
-	// A distinct play can credit a fresh exposure after the previous play.
-	// A previously credited play already accounts for earlier exposures.
-	if latestPlay.Valid {
-		cs = slices.DeleteFunc(cs, func(c cand) bool { return c.first <= latestPlay.Int64 })
-	}
-	if len(cs) == 0 {
-		return false, nil
 	}
 	wantSurface := surfaceOfHub(hubID)
-	rank := func(c cand) int {
+	rank := func(c labelCandidate) int {
 		switch {
 		case hubID != "" && c.hub == hubID:
 			return 2

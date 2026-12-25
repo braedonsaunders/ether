@@ -120,6 +120,13 @@ type homeWindow struct {
 	sealed bool
 }
 
+// homeWindowsSince is the first window that can hold what was shown at t. A window is
+// numbered by the time it is recorded, which is never before; the hour is for a clock
+// that was set.
+func homeWindowsSince(t time.Time) int64 {
+	return t.Add(-time.Hour).UnixNano() / int64(homeImpressionWindow)
+}
+
 func (r *recorder) recordHome(imp impression) {
 	key := homeWindowKey{imp.userID, r.now().UnixNano() / int64(homeImpressionWindow)}
 	at := imp.observationTime()
