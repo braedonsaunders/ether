@@ -83,7 +83,7 @@ func seasonEps(numbers ...int) (keys []core.RatingKey) {
 
 func (f *autoFixture) wait(n int) SeasonWait {
 	f.Helper()
-	return must(f.s.SeasonWaits(f.Context(), core.ShowKey(5), 1))[seasonEp(n)]
+	return must(f.s.SeasonWaits(f.Context(), core.ShowKey(5), 1))[must(f.s.Find(f.Context(), seasonEp(n), ScopeTitle, AutoSlot)).ID]
 }
 
 func nothing(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
@@ -287,6 +287,17 @@ func TestSeasonAutoLeavesOtherProfilesOut(t *testing.T) {
 	f.profile(3, "4K")
 	if got := f.auto(1); !got.Started || len(f.asked) != 1 || !slices.Equal(f.asked[0], []int{1, 2}) {
 		t.Errorf("%+v, asked for %v", got, f.asked)
+	}
+}
+
+// That nobody could be asked is so for every episode with that profile, also for one that was
+// not due.
+func TestNobodyToAskForTheSeason(t *testing.T) {
+	f := newAutoFixture(t)
+	f.review, f.part = nothing, core.SourceUnused
+	f.auto(1)
+	if one, two := f.wait(1), f.wait(2); !one.NoSource || !two.NoSource {
+		t.Errorf("%+v and %+v", one, two)
 	}
 }
 
@@ -945,5 +956,19 @@ func TestSeasonSpent(t *testing.T) {
 				t.Errorf("%d searches, %d tries: spent %t, another one %t", searches, tries, w.spent(), more)
 			}
 		}
+	}
+}
+
+// A search ends also what an older server noted of the season: it would go by that again if it
+// led next.
+func TestSearchEndsAnOlderNote(t *testing.T) {
+	w := newTurnWorld(t, 2)
+	w.search(1)
+	w.exec(`UPDATE keep_season_searches SET unasked_until=-1`)
+	w.clock.db = w.clock.db.Add(seasonPace)
+	must(w.svc.SearchSeason(t.Context(), actor(2, "sources.manage"), sxe(1, 1)))
+	var left int64
+	if check(t, w.db.QueryRowContext(t.Context(), `SELECT MIN(unasked_until) FROM keep_season_searches`).Scan(&left)); left != 0 {
+		t.Errorf("%d is left", left)
 	}
 }

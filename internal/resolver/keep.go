@@ -49,24 +49,33 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
 	ranked, err := s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
-		var rows []core.Release
-		var answers *core.SourceAnswers
-		var incomplete error
-		if s.indexer != nil {
-			rows, answers, incomplete = s.askInTime(ctx, search)
-			rows = s.normalizeSearchResults(search, rows)
-			// One source's answer is not the title's.
-			if incomplete == nil && !coverage.Incomplete() && !core.OnlyOneIndexer(ctx) {
-				s.finishSearch(ctx, search, rows, gather)
-			}
-		}
+		rows, answers, incomplete := s.askForTitle(ctx, search, coverage, gather)
 		return rows, func() error { return s.keepVerdict(coverage, gather, answers, incomplete) }
 	})
+	return ranked, s.unjudged(coverage, err)
+}
+
+// unjudged is err of a search, by what coverage says of the title: that the catalogue did
+// not say which film the releases are of is nothing found for now.
+func (s *Service) unjudged(coverage *core.SearchCoverage, err error) error {
 	if errors.Is(err, core.ErrKeepUnranked) && coverage.Unjudged() && !coverage.MissingEvidence() {
-		// The catalogue did not say which film they are of. That is nothing found for now.
-		err = &core.KeepGapError{Until: s.now().Add(nobodyFor), Err: core.ErrSourceUnavailable}
+		return &core.KeepGapError{Until: s.now().Add(nobodyFor), Err: core.ErrSourceUnavailable}
 	}
-	return ranked, err
+	return err
+}
+
+// askForTitle asks the sources for a title, and has its rows as they are ranked. ctx
+// carries coverage and gather. A whole answer is one for Play too.
+func (s *Service) askForTitle(ctx context.Context, search core.SearchRequest, coverage *core.SearchCoverage, gather *core.SearchGather) (rows []core.Release, answers *core.SourceAnswers, incomplete error) {
+	if s.indexer != nil {
+		rows, answers, incomplete = s.askInTime(ctx, search)
+		rows = s.normalizeSearchResults(search, rows)
+		// One source's answer is not the title's.
+		if incomplete == nil && !coverage.Incomplete() && !core.OnlyOneIndexer(ctx) {
+			s.finishSearch(ctx, search, rows, gather)
+		}
+	}
+	return rows, answers, incomplete
 }
 
 const (
@@ -245,7 +254,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		}
 		out = append(out, r)
 		if review != nil {
-			review.Steps = append(review.Steps, ranked[i].keys.position)
+			review.Steps = append(review.Steps, stepInOrder(p, r, ranked[i].keys.height, ranked[i].policy.Fallback))
 		}
 	}
 	if len(out) == 0 && (strict || coverage.Unjudged()) {
@@ -315,27 +324,28 @@ func (s *Service) PlayStarts() bool {
 	return s.plays.now.Load() > 0 || s.now().Sub(time.Unix(0, s.plays.last.Load())) < playOpens
 }
 
-// KeepSameQuality reports whether the stored profile holds a and b for the
-// same quality, by the step a kept copy is compared by (keepStep). Two that its
-// order does not list are at none, and are the same by their resolution. Two whose
-// names do not say it are the same if they say as much: the one does not wait for the
-// other (match.next). A kept copy is compared with neither.
+// KeepSameQuality reports whether the stored profile holds a and b for the same quality
+// (stepInOrder), by their names alone: what a search knows besides, as what a probe
+// found in a file, is not asked here. Two whose names do not say theirs are the same if they say as much: the
+// one does not wait for the other (match.next). A kept copy is compared with neither.
 func (s *Service) KeepSameQuality(profile string, a, b core.Release) bool {
-	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
+	s.cfgMu.RLock()
+	p, ok := core.FindProfile(s.quality.Profiles, profile)
+	policy, rcfg := s.keepFallbacks[p.Name], s.rcfg
+	s.cfgMu.RUnlock()
 	if !ok {
 		return false
 	}
-	x, _, _ := keepStep(p, a, false)
-	y, _, _ := keepStep(p, b, false)
-	if !x.known && !y.known { // no better is known of either
-		return a.Info.Source == b.Info.Source && a.Info.ResolutionTier() == b.Info.ResolutionTier()
+	_, x, _ := keepStep(p, a, false)
+	_, y, _ := keepStep(p, b, false)
+	step := func(r core.Release, height int) int {
+		rules := 0
+		if policy != nil {
+			rules = policy.Evaluate(r, releasepolicy.Context{}).Fallback
+		}
+		return stepInOrder(p, r, height, fallsBack(rules, releaseparse.HardSubbed(r.Name), rcfg))
 	}
-	if x == y && x.known && x.at == 0 {
-		p.QualityOrder = nil
-		x, _, _ = keepStep(p, a, false)
-		y, _, _ = keepStep(p, b, false)
-	}
-	return x.known && x == y
+	return step(a, x) == step(b, y)
 }
 
 // KeepWithinLimits reports whether a release an add recorded still meets the

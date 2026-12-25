@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha1"
 	"database/sql"
@@ -30,6 +31,7 @@ type household struct {
 	// offers is what a search finds, "pack:2* web:1" as in TestNextStep, for an
 	// episode; answer how the source takes part.
 	offers func(core.ListedEpisode) string
+	lists  map[string]string // the same for all episodes, by the profile
 	answer core.SourceAnswer
 	// answersOf are how the sources of a profile take part, where these are others (under).
 	answersOf map[string]core.SourceAnswer
@@ -65,6 +67,13 @@ func newHousehold(t *testing.T) *household {
 	return h
 }
 
+// searched is what the searches of the first season so far say of an episode.
+func (h *household) searched(show int64, episode int) SeasonWait {
+	h.t.Helper()
+	k := must(h.s.Find(h.t.Context(), core.EpisodeKey(show, 1, episode), ScopeTitle, AutoSlot))
+	return must(h.s.SeasonWaits(h.t.Context(), core.ShowKey(show), 1))[k.ID]
+}
+
 // term begins a new term of the leader, which knows nothing of the one before.
 func (h *household) term() {
 	svc := wishes(h.s)
@@ -80,13 +89,17 @@ func (h *household) term() {
 				profiles = append(profiles, o.Profile)
 			}
 		}
+		own := map[string]*core.SourceAnswers{}
 		for _, name := range profiles {
+			alone, by := core.WithSourceAnswers(context.Background())
+			own[name] = by
 			answer, other := h.answersOf[name]
 			if h.ranked = append(h.ranked, name); !other {
 				answer = h.answer
 			}
 			if !h.without[name] {
 				core.NoteSourceAnswer(ctx, answer, time.Time{})
+				core.NoteSourceAnswer(alone, answer, time.Time{})
 			}
 		}
 		first := h.episode[of[0].Title.Key]
@@ -95,12 +108,15 @@ func (h *household) term() {
 		for _, o := range of {
 			e := h.episode[o.Title.Key]
 			how, other := h.answersOf[o.Profile]
-			r := core.KeepReview{Ranked: true, Silent: h.without[o.Profile] || other && how != core.SourceAnswered}
-			offers := h.offers(e)
-			if r.Silent {
-				offers = ""
+			r := core.KeepReview{Ranked: true, Silent: h.without[o.Profile] || other && how != core.SourceAnswered, Answers: own[o.Profile]}
+			found, ok := h.lists[o.Profile]
+			if !ok {
+				found = h.offers(e)
 			}
-			for _, name := range strings.Fields(offers) {
+			if r.Silent {
+				found = ""
+			}
+			for _, name := range strings.Fields(found) {
 				name, step, _ := strings.Cut(name, ":")
 				var n int
 				fmt.Sscan(strings.Trim(step, "*!"), &n)
@@ -396,6 +412,23 @@ func (h *household) missing() (n int) {
 	h.t.Helper()
 	check(h.t, h.db.QueryRowContext(h.t.Context(), `SELECT COUNT(*) FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE k.scope='title' AND b.hold_id IS NULL`).Scan(&n))
 	return n
+}
+
+// has says how many episodes have a copy from each release, by the versions.
+func (h *household) has() string {
+	h.t.Helper()
+	n := map[string]int{}
+	check(h.t, h.s.each(h.t.Context(), `SELECT k.slot,COALESCE((SELECT content_key FROM keep_holds WHERE id=b.hold_id),'') FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id WHERE k.scope='title'`, func(r *sql.Rows) error {
+		var slot, content string
+		err := r.Scan(&slot, &content)
+		n[slot+" "+cmp.Or(h.names[content], "nothing")]++
+		return err
+	}))
+	var out []string
+	for _, k := range slices.Sorted(maps.Keys(n)) {
+		out = append(out, fmt.Sprint(k, " ", n[k]))
+	}
+	return strings.Join(out, ", ")
 }
 
 func (h *household) waits(show int64, season int) string {
@@ -983,14 +1016,15 @@ func TestTermWithManySeasonsWithoutASource(t *testing.T) {
 	}
 }
 
-// A source is no help to a season whose show has it only for a further version, nor to one
-// whose profile is gone: neither a term nor a new source has them looked at.
-func TestSourceIsForTheProfileOfTheShow(t *testing.T) {
+// A source is no help to a season whose show has it only for a version that it is not kept
+// in any more, nor to one whose profile is gone: neither a term nor a new source has them looked at.
+func TestSourceIsForTheVersionsOfTheShow(t *testing.T) {
 	h := newHousehold(t)
 	h.without = map[string]bool{"tv": true}
-	h.keep(1, 1)
+	one := h.keep(1, 1)
 	h.keep(2, 1)
-	keptIn(t, h.s, core.ShowKey(1), []Version{{AutoSlot, "tv"}, {"uhd", "UHD"}})
+	h.versions(one, Version{AutoSlot, "UHD"}, Version{"other", "tv"})
+	h.versions(one, Version{"other", "tv"})
 	h.work()
 	h.set(2, 0, "Gone")
 	h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "tv", profile != "Gone" })
@@ -1101,7 +1135,7 @@ func TestSeasonsWhileAllSourcesAreHeld(t *testing.T) {
 		if at.Sub(began) != time.Duration(i)*seasonPace {
 			t.Errorf("look %d after %v", i, at.Sub(began))
 		}
-		if show := int64(i + 1); h.waits(show, 1) != SeasonWaitsNoSource || must(h.s.SeasonWaits(t.Context(), core.ShowKey(show), 1))[core.EpisodeKey(show, 1, 1)].Tries != 0 {
+		if show := int64(i + 1); h.waits(show, 1) != SeasonWaitsNoSource || h.searched(show, 1).Tries != 0 {
 			t.Errorf("season of show %d waits for %q", show, h.waits(show, 1))
 		}
 	}
@@ -1152,7 +1186,7 @@ func TestSeasonsWithoutSourcesOfTheirOwn(t *testing.T) {
 			if mine() != tc.searches || len(h.searches) != tc.searches+maxSeasonSearches || slices.Contains(h.ranked, "only Usenet") {
 				t.Errorf("searched %v for %v", h.searches, h.ranked)
 			}
-			if w := must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[core.EpisodeKey(1, 1, 1)]; w.Searches+w.Tries != 0 {
+			if w := h.searched(1, 1); w.Searches+w.Tries != 0 {
 				t.Errorf("counted %+v", w)
 			}
 			if h.waits(1, 1) != tc.waits {
@@ -1182,7 +1216,7 @@ func TestSeasonWhoseOwnSourcesAreSilent(t *testing.T) {
 	h.under(1, 0, "own", core.SourceFailed)
 	h.set(1, 1, "tv")
 	h.days(2, k)
-	if w := must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[core.EpisodeKey(1, 1, 2)]; w.Searches != 0 || w.Tries < 3 || slices.Contains(h.ranked, "tv") {
+	if w := h.searched(1, 2); w.Searches != 0 || w.Tries < 3 || slices.Contains(h.ranked, "tv") {
 		t.Errorf("counted %+v for %v", w, h.ranked)
 	}
 	h.answersOf["own"] = core.SourceAnswered
@@ -1565,5 +1599,193 @@ func TestSeasonsNothingKept(t *testing.T) {
 	h.seasons.Known = func(context.Context) (bool, error) { t.Error("asked for the servers"); return true, nil }
 	if did, wait, err := h.seasons.Next(t.Context()); did || wait != 0 || err != nil {
 		t.Errorf("%t, %s, %v", did, wait, err)
+	}
+}
+
+// versions has a show be kept in these, as a person says, and its next pass follow.
+func (h *household) versions(k Keep, of ...Version) {
+	h.t.Helper()
+	check(h.t, wishes(h.s).SetVersions(h.t.Context(), keeper, k.TitleKey, of))
+	h.pass(k)
+}
+
+// A season of a show in several versions is searched for once, and one torrent fills each
+// version that takes it as its best: no version costs a search or an add of its own.
+func TestSeasonsOfVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lists   map[string]string // by profile
+		refused string
+		sent    []string
+		has     string
+	}{
+		{"one pack for all", map[string]string{"HD": "w:1*", "4K": "w:1*", "SD": "w:2*"}, "", []string{"w"}, "auto w 24, small w 24, uhd w 24"},
+		{"the pack that serves most", map[string]string{"HD": "x:1* w:1*", "4K": "w:1*", "SD": "y:2* w:2*"}, "", []string{"w"}, "auto w 24, small w 24, uhd w 24"},
+		{"one version has a better one", map[string]string{"HD": "w:1*", "4K": "r:2* w:1*", "SD": "w:2*"}, "", []string{"r", "w"}, "auto w 24, small w 24, uhd r 24"},
+		{"which is refused", map[string]string{"HD": "w:1*", "4K": "r:2* w:1*", "SD": "w:2*"}, "r", []string{"r", "w"}, "auto w 24, small w 24, uhd w 24"},
+		{"nothing listed for one", map[string]string{"HD": "w:1*", "4K": "", "SD": "w:2*"}, "", []string{"w"}, "auto w 24, small w 24, uhd w 24"},
+	} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, restarts %v", tc.name, restart), func(t *testing.T) {
+				h := newHousehold(t)
+				h.lists = tc.lists
+				h.ends = func(release string) string {
+					if release == tc.refused {
+						return "refused"
+					}
+					return ""
+				}
+				k := h.keep(1, 24)
+				h.versions(k, threeOf...)
+				for did := true; did; {
+					var err error
+					did, _, err = h.seasons.Next(t.Context())
+					check(t, err)
+					did = h.jobs() > 0 || did
+					if restart {
+						h.term()
+					}
+				}
+				slices.Sort(h.sent)
+				if got := h.has(); got != tc.has || !slices.Equal(h.sent, tc.sent) || len(h.searches) != 1 {
+					t.Errorf("%s after %d searches, sent %v; want %s, sent %v", got, len(h.searches), h.sent, tc.has, tc.sent)
+				}
+			})
+		}
+	}
+}
+
+// A version that comes later is searched for once by itself, what the others hold is an
+// offer for it, and from then on each search is for all of them.
+func TestSeasonVersionThatComesLater(t *testing.T) {
+	h := newHousehold(t)
+	h.lists = map[string]string{"tv": "w:1*", "4K": "w:1* r:1*"}
+	k := h.keep(1, 6)
+	h.work()
+	h.versions(k, Version{AutoSlot, "tv"}, Version{"uhd", "4K"})
+	h.clock.db = h.clock.db.Add(time.Hour)
+	h.work()
+	if got := h.has(); got != "auto w 6, uhd w 6" || !slices.Equal(h.sent, []string{"w"}) || len(h.searches) != 2 {
+		t.Errorf("%s after %d searches, sent %v", got, len(h.searches), h.sent)
+	}
+	h.lists = map[string]string{"tv": "", "4K": ""}
+	h.files = func(_ string, e core.ListedEpisode) bool { return e.Episode <= 6 }
+	for n := 7; n <= 8; n++ {
+		h.airs(1, 1, n, h.clock.db.AddDate(0, 0, -30))
+	}
+	h.days(60, k)
+	if n, got := len(h.searches)-2, h.has(); n != 3 || got != "auto nothing 2, auto w 6, uhd nothing 2, uhd w 6" {
+		t.Errorf("%d searches for two that nobody has, %s", n, got)
+	}
+}
+
+// Each version goes by the answers of its own sources, whichever of them came first, while
+// both are searched for at once and when only one is due: what came of the one's is nothing
+// to the other.
+func TestVersionsWaitForTheirOwnSources(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		how   core.SourceAnswer
+		want  string // of the version with these sources
+		again string // and an hour later
+	}{
+		{"answered", core.SourceAnswered, "searched 1, tried 0", "searched 1, tried 0"},
+		{"failed", core.SourceFailed, "searched 0, tried 1", "searched 0, tried 2"},
+		{"held", core.SourceHeld, "searched 0, tried 0, waits 1h0m0s", "searched 0, tried 0, waits 1h0m0s"},
+		{"absent", core.SourceUnused, "searched 0, tried 0, no source", "searched 0, tried 0, no source"},
+	} {
+		for _, slot := range []string{AutoSlot, "uhd"} {
+			t.Run(tc.name+", "+slot, func(t *testing.T) {
+				h := newHousehold(t)
+				h.offers = func(core.ListedEpisode) string { return "" }
+				h.answersOf = map[string]core.SourceAnswer{"HD": core.SourceAnswered, "4K": tc.how}
+				healthy, versions := "uhd", []Version{{AutoSlot, "4K"}, {"uhd", "HD"}}
+				if slot == "uhd" {
+					healthy, versions = AutoSlot, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}
+				}
+				wait := func(slot string) SeasonWait {
+					return must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[versionRow(t, h.s, core.EpisodeKey(1, 1, 1), slot).ID]
+				}
+				says := func() string {
+					w := wait(slot)
+					out := fmt.Sprintf("searched %d, tried %d", w.Searches, w.Tries)
+					if w.NoSource {
+						out += ", no source"
+					} else if !w.Unasked.IsZero() {
+						out += fmt.Sprint(", waits ", w.Unasked.Sub(h.clock.db))
+					}
+					return out
+				}
+				h.versions(h.keep(1, 2), versions...)
+				h.work()
+				before, first := wait(healthy), says()
+				h.clock.db = h.clock.db.Add(time.Hour)
+				h.clock.t = h.clock.db
+				h.work()
+				if first != tc.want || says() != tc.again {
+					t.Errorf("%s, then %s; want %s, then %s", first, says(), tc.want, tc.again)
+				}
+				if want := (SeasonWait{Searches: 1, Searched: before.Searched}); before != want || wait(healthy) != before || before.Searched.IsZero() {
+					t.Errorf("the healthy one %+v, then %+v", before, wait(healthy))
+				}
+			})
+		}
+	}
+}
+
+// A source that is new has a season looked at for a version that no search was for yet.
+func TestNewSourceForAFurtherVersion(t *testing.T) {
+	h := newHousehold(t)
+	h.offers = func(core.ListedEpisode) string { return "" }
+	k := h.keep(1, 2)
+	h.work()
+	asks := func() (n int) {
+		t.Helper()
+		must(h.db.ExecContext(t.Context(), `UPDATE keep_seasons SET waits=?,look_at=NULL`, SeasonWaitsDue))
+		check(t, h.s.askSources(t.Context(), h.clock.db, false))
+		check(t, h.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM keep_seasons WHERE look_at IS NOT NULL`).Scan(&n))
+		return n
+	}
+	if n := asks(); n != 0 {
+		t.Error("looked at, though each was searched for")
+	}
+	h.versions(k, Version{AutoSlot, "tv"}, Version{"uhd", "4K"})
+	if n := asks(); n != 1 {
+		t.Error("not looked at for the second version")
+	}
+	h.s.SetSeasonSources(func(profile string) (bool, bool) { return profile == "4K", true })
+	if n := asks(); n != 1 {
+		t.Error("not looked at if only the second has a source")
+	}
+}
+
+// The limit of a search counts episodes, in however many versions they are missing.
+func TestSeasonLimitCountsEpisodes(t *testing.T) {
+	h := newHousehold(t)
+	h.offers = func(core.ListedEpisode) string { return "" }
+	h.versions(h.keep(1, maxSeasonEpisodes), threeOf...)
+	h.work()
+	var least int
+	check(t, h.db.QueryRowContext(t.Context(), `SELECT MIN(searches) FROM keep_season_candidates`).Scan(&least))
+	if len(h.searches) != 1 || least != 1 {
+		t.Errorf("%d searches, the least for %d", len(h.searches), least)
+	}
+}
+
+// A copy that a further version lost is looked for by that version, and by the season of
+// its episode as that of the first.
+func TestSeasonsOfFurtherVersions(t *testing.T) {
+	w := newShowWorld(t, Policy{All: true}, 3)
+	w.pass(20)
+	keptIn(t, w.s, w.show.TitleKey, threeOf)
+	w.pass(20)
+	var ids []int64
+	for _, version := range []string{AutoSlot, "small", "uhd"} {
+		ids = append(ids, versionRow(t, w.s, sxe(1, 1), version).ID)
+	}
+	of := must(w.s.seasonsOf(t.Context(), ids))
+	want := seasonKey{w.show.TitleKey, 1}
+	if len(of) != 3 || slices.ContainsFunc(ids, func(id int64) bool { return of[id] != want }) {
+		t.Errorf("seasons %+v", of)
 	}
 }

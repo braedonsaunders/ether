@@ -31,6 +31,14 @@ func keptIn(t *testing.T, s *Store, key core.RatingKey, versions []Version) {
 	check(t, Service{Store: s}.SetVersions(t.Context(), keeper, key, versions))
 }
 
+// fails ends the search that a version began with, without a copy.
+func fails(t *testing.T, s *Store, k Keep) {
+	t.Helper()
+	j := activeJobs(t, s, k)[0]
+	j.Status, j.Outcome = JobFailed, JobExhausted
+	must(s.UpdateJob(t.Context(), j))
+}
+
 // versionRow is the row of a title for one of its versions.
 func versionRow(t *testing.T, s *Store, key core.RatingKey, version string) Keep {
 	t.Helper()
@@ -440,6 +448,8 @@ func TestVersionsForTheCalendarAndRequests(t *testing.T) {
 	}
 	is("one", CalendarHere, StatusReady, "4K")
 	keptIn(t, w.s, film, []Version{{AutoSlot, "4K"}, {"small", "SD"}})
+	is("the second is searched for", CalendarComing, StatusLooking, "4K")
+	fails(t, w.s, versionRow(t, w.s, film, "small"))
 	is("the second has no copy", CalendarMissing, StatusWaiting, "4K")
 	w.bind(versionRow(t, w.s, film, "small"), h, true)
 	is("both have one", CalendarHere, StatusReady, "4K")
@@ -700,8 +710,8 @@ func TestVersionTotals(t *testing.T) {
 		}
 		w.exact(name)
 	}
-	state("nothing yet", "waiting", 0, "ready", "uhd not-held/looking")
-	must(w.s.AddJob(ctx, Job{KeepID: uhd.ID, Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
+	state("nothing yet", "looking", 0, "ready", "uhd not-held/looking")
+	fails(t, w.s, uhd)
 	state("nothing found", "waiting", 0, "ready", "uhd needs-you/nothing-added")
 	h := must(w.s.PutHold(ctx, Hold{Protocol: core.ProtocolTorrent, ContentKey: hashOf(50), VaultKey: w.descriptor(50, 5)}))
 	check(t, w.s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "50", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: testEpoch}))
@@ -895,7 +905,9 @@ func TestVersionAlerts(t *testing.T) {
 	o = newOwner(t)
 	film = o.film(1)
 	keptIn(t, o.s, film.TitleKey, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
-	j := must(o.s.AddJob(t.Context(), Job{KeepID: versionRow(t, o.s, film.TitleKey, "uhd").ID, Kind: JobAdd, Status: JobRunning, OwnerNode: "a", LeaseUntil: o.clock.db.Add(90 * time.Second)}))
+	j := activeJobs(t, o.s, versionRow(t, o.s, film.TitleKey, "uhd"))[0]
+	j.Status, j.OwnerNode, j.LeaseUntil = JobRunning, "a", o.clock.db.Add(90*time.Second)
+	j = must(o.s.UpdateJob(t.Context(), j))
 	must(o.s.BeginDispatch(t.Context(), dispatchFor(j, "acct", hashA)))
 	j = must(o.s.Job(t.Context(), j.ID))
 	j.SetSelectionStop(StopPermission)
@@ -1159,7 +1171,7 @@ type statements struct {
 }
 
 func (r *statements) note(query string, args []any) {
-	if strings.Contains(query, "keep_titles vt") || strings.Contains(query, "keep_titles vu") {
+	if strings.Contains(query, "keep_titles vt") || strings.Contains(query, "keep_titles vu") || strings.Contains(query, "keep_titles k CROSS") {
 		r.sent[query] = args
 	}
 }
@@ -1253,6 +1265,21 @@ func checkVersionStatements(t *testing.T, s *Store, db *sql.DB, old bool) {
 		"progress": func(st *Store) error {
 			_, err := st.seasonProgress(ctx, show.TitleKey, map[string]string{"p": "a"})
 			return err
+		},
+		"a title":               func(st *Store) error { _, err := st.Get(ctx, film.ID); return err },
+		"a title by its key":    func(st *Store) error { _, err := st.Find(ctx, film.TitleKey, ScopeTitle, AutoSlot); return err },
+		"its first that stands": func(st *Store) error { _, err := st.leadRow(ctx, film.ID); return err },
+		"who else searches": func(st *Store) error {
+			_, err := st.Searching(ctx, Job{TitleKey: film.TitleKey, KeepID: film.ID})
+			return err
+		},
+		"seasons of titles": func(st *Store) error { _, err := st.seasonsOf(ctx, some); return err },
+		"packs of a show":   func(st *Store) error { _, _, err := st.heldPacks(ctx, seasonKey{show.TitleKey, 1}, sh); return err },
+		"shows of a pack": func(st *Store) error {
+			return st.each(ctx, packShowsSQL+` (?,?)`, func(*sql.Rows) error { return nil }, 1, 2)
+		},
+		"a season never asked for": func(st *Store) error {
+			return st.each(ctx, `SELECT show_key FROM keep_seasons WHERE show_key=? AND `+neverAskedSQL, func(*sql.Rows) error { return nil }, int64(show.TitleKey), 1)
 		},
 		"whose torrent": func(st *Store) error { err := st.seenAgain(ctx, show.ID, 1, nil); return err },
 	} {

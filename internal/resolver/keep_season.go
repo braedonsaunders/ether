@@ -121,8 +121,9 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 		return s.rankSeasonRows(ctx, e, profile, review, normalizedRows, nil, func() ([]core.Release, error) {
 			ask()
 			own := sources(profile)
-			if review != nil && answers != nil && answers.Noted() {
-				review.Silent = !answers.For(own).Answered()
+			if review != nil && answers != nil {
+				review.Answers = answers.For(own)
+				review.Silent = answers.Noted() && !review.Answers.Answered()
 			}
 			if answers != nil && !answers.MissingFor(own) {
 				return rows, nil

@@ -223,6 +223,18 @@ func NoteKeepRefusals(ctx context.Context, c *SearchCoverage) {
 	}
 }
 
+// NoteSourceRefusals is NoteKeepRefusals for what a records of the sources.
+func NoteSourceRefusals(ctx context.Context, a *SourceAnswers) {
+	until, _ := a.Again()
+	for _, kind := range a.Refusals() {
+		if keepCoverageBit(kind, true) != 0 {
+			NoteKeepShare(ctx, kind, until)
+		} else {
+			NoteKeepPolicy(ctx, kind)
+		}
+	}
+}
+
 // ValidKeepCoverage reports whether s is a stored coverage value: known
 // kinds, sorted, each once, joined by commas; or empty.
 func ValidKeepCoverage(s string) bool {

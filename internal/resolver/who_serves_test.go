@@ -34,6 +34,9 @@ type sourceHouse struct {
 	// what another lists has that one's id in sameAs.
 	titles, sameAs map[string]string
 	down           string // an indexer that fails
+	slow           string // one that never answers
+	later          string // one that says to come back in an hour
+	requests       int
 }
 
 type houseTransport func(*http.Request) (*http.Response, error)
@@ -57,6 +60,7 @@ func (h *sourceHouse) note(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.asked[id] = true
+	h.requests++
 }
 
 // whom returns who was asked since the last call, in a fixed order.
@@ -101,6 +105,13 @@ func newSourceHouse(t *testing.T, change func(*config.Config)) *sourceHouse {
 				h.note(id)
 				if h.down == id {
 					return &http.Response{StatusCode: 500, Header: http.Header{}, Request: r, Body: http.NoBody}, nil
+				}
+				if h.slow == id {
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}
+				if h.later == id {
+					return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"3600"}}, Request: r, Body: http.NoBody}, nil
 				}
 				h.mu.Lock()
 				like := cmp.Or(h.sameAs[id], id)

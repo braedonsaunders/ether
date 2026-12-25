@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -32,6 +33,7 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 	if rel.Target != nil && rel.TitleIDs == (core.IDs{}) {
 		rel.TitleIDs = rel.Target.ReportedIDs
 	}
+	rel.Indexer = cmp.Or(rel.Indexer, s.indexerName(rel.IndexerID))
 	rel = askedAsPack(rel)
 	core.NotePrivate(ctx, []core.Release{rel})
 	said := map[string]core.Release{rel.TorrentInfoHash(): rel}
@@ -42,6 +44,18 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 		return nil, nil // the pinned one is this release, and does not fit
 	}
 	return rows, err
+}
+
+// indexerName is what the enabled indexer id is called, by which rules know it.
+func (s *Service) indexerName(id string) string {
+	if dir, ok := s.indexer.(core.IndexerDirectory); ok {
+		for _, ix := range dir.EnabledIndexers() {
+			if ix.IndexerID == id {
+				return ix.Indexer
+			}
+		}
+	}
+	return ""
 }
 
 // sameOffer reports that two releases are one: the same torrent, or what one indexer

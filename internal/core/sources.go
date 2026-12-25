@@ -125,6 +125,26 @@ func (p *SourcePolicy) Key() string {
 	return p.key
 }
 
+// each is a policy for every indexer that p names, that is p for this one alone; none if p
+// names nobody.
+func (p *SourcePolicy) each() (out []*SourcePolicy) {
+	i := slices.IndexFunc(p.limits, func(l ReleaseSources) bool { return len(l.Indexers) > 0 })
+	if i < 0 {
+		return nil
+	}
+	for _, id := range p.limits[i].Indexers {
+		one := &SourcePolicy{refuses: p.refuses, key: p.key + "&" + id}
+		for _, l := range p.limits {
+			if len(l.Indexers) > 0 {
+				l.Indexers = []string{id}
+			}
+			one.limits = append(one.limits, l)
+		}
+		out = append(out, one)
+	}
+	return out
+}
+
 // GobEncode writes Key: what is remembered of a search by its encoded request (a
 // version menu, a ranking) differs with who may serve it.
 func (p *SourcePolicy) GobEncode() ([]byte, error) { return []byte(p.Key()), nil }
@@ -218,4 +238,35 @@ func (p *SourcePolicy) Covers(q *SourcePolicy) bool {
 		return !q.names() // an indexer that is named may serve nobody else
 	}
 	return slices.ContainsFunc(p.oneOf, func(o *SourcePolicy) bool { return o.Covers(q) })
+}
+
+// AsksAllOf is Covers that also compares what the two name: one that may use two
+// indexers asks all that one asks which may use the first.
+func (p *SourcePolicy) AsksAllOf(q *SourcePolicy) bool {
+	switch {
+	case p.Covers(q):
+		return true
+	case p == nil || q == nil:
+		return false
+	case len(q.oneOf) > 0:
+		return !slices.ContainsFunc(q.oneOf, func(o *SourcePolicy) bool { return !p.AsksAllOf(o) })
+	case len(p.oneOf) > 0:
+		if slices.ContainsFunc(p.oneOf, func(o *SourcePolicy) bool { return o.AsksAllOf(q) }) {
+			return true
+		}
+		// Or each indexer that q names is asked by one of them.
+		of := q.each()
+		return len(of) > 0 && !slices.ContainsFunc(of, func(one *SourcePolicy) bool {
+			return !slices.ContainsFunc(p.oneOf, func(o *SourcePolicy) bool { return o.AsksAllOf(one) })
+		})
+	case p.refuses != nil || q.names() && !p.names():
+		return false
+	}
+	// Each limit of p has one of q that is as narrow.
+	return !slices.ContainsFunc(p.limits, func(wide ReleaseSources) bool {
+		return !slices.ContainsFunc(q.limits, func(l ReleaseSources) bool {
+			return (wide.From == "" || wide.From == l.From) && (len(wide.Indexers) == 0 || len(l.Indexers) > 0 &&
+				!slices.ContainsFunc(l.Indexers, func(id string) bool { return !slices.Contains(wide.Indexers, id) }))
+		})
+	})
 }

@@ -3,6 +3,7 @@ package keep
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -190,6 +191,11 @@ func TestSeasonOffers(t *testing.T) {
 		t.Errorf("too late: %v", got)
 	}
 	w.clock.db = made
+	// A list from before says no step of what the profile does not order: that is the lowest.
+	w.exec(`UPDATE keep_season_candidates SET ranked=REPLACE(ranked,',"step":2','')`)
+	if _, f := w.look(1); len(f.missing[1].offers) != 2 || f.missing[1].offers[1].step != math.MinInt || f.missing[1].offers[0].step != 3 {
+		t.Errorf("a list from before: %+v", f.missing[1].offers)
+	}
 	w.exec(`UPDATE keep_bindings SET revision=revision+1 WHERE title_key=?`, sxe(1, 1))
 	w.exec(`UPDATE keep_season_candidates SET ranked='{' WHERE title_key=?`, sxe(1, 3))
 	if got := offers(); !slices.Equal(got, []int{0, 2, 0}) {

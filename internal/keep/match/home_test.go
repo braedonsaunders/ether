@@ -336,6 +336,7 @@ func (w *filmRun) look(after time.Duration) keep.Job {
 	defer func() { stop(); <-done }()
 	for ; ctx.Err() == nil; time.Sleep(5 * time.Millisecond) {
 		if j := w.job(); j.Revision > before.Revision && (j.Status == keep.JobParked && j.WaitUntil.After(w.now) || j.Status == keep.JobDone || j.Status == keep.JobFailed) {
+			doneHasACopy(w.T, w.Sources, j)
 			return j
 		}
 	}
@@ -846,5 +847,41 @@ func TestHomeDay(t *testing.T) {
 	film := &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Released: cinema, HomeReleased: cinema.AddDate(2, 0, 0), HomeReleaseChecked: true}
 	if f := SearchFrom(film, HomeRules{Mode: config.ModeDigital}, cinema.AddDate(1, 0, 1)); !f.Search {
 		t.Errorf("before a new edition: %+v", f)
+	}
+}
+
+// What a person's search found is ranked later without its source, with all that this had
+// said of it: when it was posted, its languages and whose release it is.
+func TestSearchOfFilmKeepsWhatItsSourceSaid(t *testing.T) {
+	w := newFilmRun(t)
+	search, posted := w.Search, time.UnixMilli(1893000000000)
+	w.Search = func(ctx context.Context, title *core.Title, profile string) ([]core.Release, error) {
+		rows, err := search(ctx, title, profile)
+		for i := range rows {
+			rows[i].PubDate, rows[i].TitleIDs = posted, core.IDs{TMDB: 7}
+			rows[i].Info.Languages = append(slices.Clone(rows[i].Info.Languages), "portuguese")
+		}
+		return rows, err
+	}
+	var offered []core.Release
+	inner := w.Offered
+	w.Offered = func(ctx context.Context, title *core.Title, profile string, r core.Release) ([]core.Release, error) {
+		offered = append(offered, r)
+		return inner(ctx, title, profile, r)
+	}
+	w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
+	}
+	w.look(0)
+	w.search()
+	w.look(time.Minute)
+	w.look(7 * time.Hour)
+	if len(offered) == 0 || *w.searches != 1 {
+		t.Fatalf("offered %d, %d searches", len(offered), *w.searches)
+	}
+	for _, r := range offered {
+		if !r.PubDate.Equal(posted) || !slices.Contains(r.Info.Languages, "portuguese") || r.Target == nil || r.Target.ReportedIDs != (core.IDs{TMDB: 7}) {
+			t.Errorf("%s: posted %v, languages %v, target %+v", r.ID, r.PubDate, r.Info.Languages, r.Target)
+		}
 	}
 }

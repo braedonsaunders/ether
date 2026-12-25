@@ -460,6 +460,7 @@ type inflight struct {
 type Service struct {
 	keepUsenet                func() bool                              // Options.KeepUsenet
 	plays                     playStarts                               // for Keep, which gives way to them
+	keepRounds                keepRounds                               // of the titles kept in several versions
 	keepMayFetch              func(core.Release) bool                  // Options.KeepMayFetch
 	keepPrivate               func(context.Context, core.Release) bool // Options.KeepPrivate
 	forgetRejected            func(context.Context, string) (int, error)
@@ -557,9 +558,10 @@ type Service struct {
 	rcfg                 config.Resolver
 	quality              config.Quality // without what matters for kept titles only (withoutUpgrades)
 	keepUpgrades         map[string]*core.ProfileUpgrade
-	keepByName           *FormatScorer // scorer for a kept copy whose size does not count (keepScale)
-	keepBySize           *FormatScorer // and for one whose size does
-	catalogLang          string        // catalogue metadata language ("en-US"): the server's language
+	keepFallbacks        map[string]*releasepolicy.Policy // fallbackRules
+	keepByName           *FormatScorer                    // scorer for a kept copy whose size does not count (keepScale)
+	keepBySize           *FormatScorer                    // and for one whose size does
+	catalogLang          string                           // catalogue metadata language ("en-US"): the server's language
 	debridCachedOnly     bool
 	debridOrder          map[string]int // provider id to its place in the debrid config
 	slowPlaybackPaths    playbackSourcePaths
@@ -870,6 +872,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.cfgMu.Lock()
 	s.rcfg = cfg.Resolver
 	s.quality, s.keepUpgrades = withoutUpgrades(cfg.Quality)
+	s.keepFallbacks = fallbackRules(cfg.Quality)
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly
 	s.debridOrder = make(map[string]int, len(cfg.Debrid.Providers))
@@ -899,6 +902,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	clear(s.recentAutoSelections)
 	s.mu.Unlock()
 	s.InvalidateDetailVariants()
+	s.keepRounds.drop()
 	if changed {
 		s.forgetSourceResults(context.Background())
 	}
@@ -2898,9 +2902,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		langRel := withProbedAudioLanguages(rel, probedLangs)
 		policyResult := policy.Evaluate(langRel, policyContext)
 		hardSubbed := subtitles[rel.ID] || releaseparse.HardSubbed(rel.Name)
-		if rcfg.HardSubtitles != "allow" && hardSubbed {
-			policyResult.Fallback += 100
-		}
+		policyResult.Fallback = fallsBack(policyResult.Fallback, hardSubbed, rcfg)
 		ruleFallback := policyResult.Fallback
 		unverifiedLangs, audioUnverified := classifyAudioVerification(policy, policyContext, &policyResult, profile, t, langRel)
 		if (env.cacheFit || env.descriptorOnly) && audioUnverified {

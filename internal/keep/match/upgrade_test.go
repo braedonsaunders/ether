@@ -252,6 +252,7 @@ func (w *upWorld) run(j keep.Job) keep.Job {
 	for range 20 {
 		j = must(w.Store.Job(ctx, j.ID))
 		if j.Status != keep.JobQueued && j.Status != keep.JobParked && j.Status != keep.JobRunning || j.WaitUntil.After(w.clock) {
+			doneHasACopy(w.T, w.Sources, j)
 			return j
 		}
 		if j.Status == keep.JobRunning { // its step was refused

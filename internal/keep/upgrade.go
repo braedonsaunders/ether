@@ -246,9 +246,13 @@ type upgradeAsk struct {
 	no       error
 }
 
-// askUpgrade reads that for the title at key. It asks no provider.
+// askUpgrade reads that for the title at key, of several versions for the first that
+// stands. It asks no provider.
 func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (a upgradeAsk) {
 	k, err := s.Store.Find(ctx, key, ScopeTitle, AutoSlot)
+	if err == nil && k.Several {
+		k, err = s.Store.leadRow(ctx, k.ID)
+	}
 	if err != nil {
 		return upgradeAsk{no: err}
 	}

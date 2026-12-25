@@ -120,6 +120,7 @@ type showRow struct {
 	// them (versions.go). Its episodes have the same. Only a pass reads them.
 	further []Version
 	none    bool
+	several bool // it is not kept in its profile's version alone
 	gone    bool // there is no such show any more, only its episodes
 }
 
@@ -363,7 +364,7 @@ func (s *Store) findShow(ctx context.Context, key core.RatingKey) (showRow, erro
 }
 
 var (
-	showColumnsSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,has_version=0,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason<>'` + ReasonLeft + `') FROM keep_titles`
+	showColumnsSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,has_version=0,has_version=0 OR EXISTS(SELECT 1 FROM keep_titles vs WHERE vs.version_of=keep_titles.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason<>'` + ReasonLeft + `') FROM keep_titles`
 	showSQL        = showColumnsSQL + ` WHERE scope='show' AND id=?`
 )
 
@@ -384,7 +385,7 @@ func scanShow(row interface{ Scan(...any) error }) (sh showRow, err error) {
 	var monitor, narrowed string
 	var created int64
 	var wished bool
-	err = row.Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.none, &sh.kept, &wished)
+	err = row.Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.none, &sh.several, &sh.kept, &wished)
 	if err == nil {
 		err = json.Unmarshal([]byte(monitor), &sh.policy)
 	}

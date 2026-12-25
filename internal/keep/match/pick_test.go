@@ -72,7 +72,9 @@ func finish(t *testing.T, s Sources, j keep.Job, r runner.Result) keep.Job {
 	}
 	got := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: settled}}, must(s.Store.DatabaseTime(t.Context()))))
 	got.OwnerNode = j.OwnerNode
-	return must(s.Store.UpdateJob(t.Context(), got))
+	got = must(s.Store.UpdateJob(t.Context(), got))
+	doneHasACopy(t, s, got)
+	return got
 }
 
 // A pick adds or binds only its exact release (source, release, content,

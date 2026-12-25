@@ -26,9 +26,9 @@ func (s *Store) seasonsOf(ctx context.Context, keeps []int64) (map[int64]seasonK
 	}
 	shows := map[int64]map[int64]seasonKey{}
 	for part := range slices.Chunk(keeps, 256) {
-		if err := s.each(ctx, `SELECT m.show_id,r.keep_id,sh.title_key,m.season FROM keep_reasons r JOIN keep_titles k ON k.id=r.keep_id
- JOIN keep_titles sh ON sh.id=CAST(r.source AS BIGINT) AND sh.scope='show' JOIN keep_members m ON m.show_id=sh.id AND m.title_key=k.title_key
- WHERE r.reason='monitor' AND r.keep_id IN (`+marks(len(part))+`) AND m.season>0
+		if err := s.each(ctx, `SELECT m.show_id,k.id,sh.title_key,m.season FROM keep_titles k CROSS JOIN keep_reasons r CROSS JOIN keep_titles sh CROSS JOIN keep_members m
+ WHERE k.id IN (`+marks(len(part))+`) AND r.keep_id=COALESCE(k.version_of,k.id) AND r.reason='monitor' AND sh.id=CAST(r.source AS BIGINT) AND sh.scope='show'
+ AND m.show_id=sh.id AND m.title_key=k.title_key AND m.season>0
  AND NOT EXISTS(SELECT 1 FROM keep_seasons q WHERE q.show_key=sh.title_key AND q.season=m.season AND q.waits='`+SeasonWaitsNothing+`')`, func(rows *sql.Rows) error {
 			var show, keep int64
 			var season seasonKey
@@ -97,7 +97,7 @@ func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, ti
 		}
 	}
 	return out, inChunks(both, func(in string, args []any) error {
-		if err := s.each(ctx, `SELECT k.id,k.profile,COALESCE((SELECT `+unaskedSQL+` FROM keep_season_candidates c JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season
+		if err := s.each(ctx, `SELECT k.id,k.profile,COALESCE((SELECT `+unaskedSQL+` FROM keep_season_candidates c
  WHERE c.keep_id=k.id AND c.title_key=k.title_key),0) FROM keep_titles k WHERE k.id`+in, func(rows *sql.Rows) error {
 			var id, unasked int64
 			var profile string

@@ -113,8 +113,10 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 	if k.TitleKey.Kind() != core.KindShow || !validReason(r.Reason) || r.Reason == ReasonMonitor {
 		return Keep{}, errors.New("keep: expected a show and a reason of its own")
 	}
-	woken := false
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	woken, press := false, want
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
+		want := press
+		woken = false
 		st := s.WithTx(tx)
 		if err := st.showReady(ctx); err != nil {
 			return err
@@ -216,7 +218,8 @@ func (s *Store) lockShow(ctx context.Context, where string, args ...any) (showRo
 
 func (s *Store) editShow(ctx context.Context, r Reason, id, revision int64, e ShowEdit) (out Keep, err error) {
 	woken := false
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
+		woken = false
 		st := s.WithTx(tx)
 		sh, err := st.lockShow(ctx, `id=?`, id)
 		if err != nil {
@@ -410,7 +413,8 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 		return false, ErrNotFound
 	}
 	woken := false
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
+		woken, byItself = false, false
 		st := s.WithTx(tx)
 		sh, err := st.lockShow(ctx, `title_key=? AND slot=?`, show, AutoSlot)
 		if err != nil {

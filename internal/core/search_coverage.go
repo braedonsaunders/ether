@@ -57,6 +57,12 @@ func CarrySearchCoverage(dst, src context.Context) context.Context {
 	return dst
 }
 
+// WithoutSearchCoverage returns ctx without its record: what a search under it goes without
+// is noted on none outside.
+func WithoutSearchCoverage(ctx context.Context) context.Context {
+	return context.WithValue(ctx, searchCoverageKey{}, (*SearchCoverage)(nil))
+}
+
 // ErrSearchCeiling is the cause of a deadline that ends a search because the indexers have
 // had their time. An indexer that has not answered by then has failed. With any other
 // cause the caller has left, which says nothing of it.

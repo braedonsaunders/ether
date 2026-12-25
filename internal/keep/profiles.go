@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -216,7 +217,7 @@ func (s *Store) moveImports(ctx context.Context, m ProfileMove) error {
 		return err
 	}
 	for _, source := range sources {
-		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		if err := s.twice(ctx, s.WithLeaderTx, func(tx *sql.Tx) error {
 			if err := s.lockImport(ctx, tx, source); err != nil {
 				return err
 			}
@@ -231,14 +232,18 @@ func (s *Store) moveImports(ctx context.Context, m ProfileMove) error {
 
 func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 	asked := 0
-	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+	err := s.twice(ctx, s.WithLeaderTx, func(tx *sql.Tx) error { // a save of the settings begins it
+		asked = 0
 		st := s.WithTx(tx)
 		var shows []int64
 		if !m.Renamed { // after a rename there are the sources that there were
 			var err error
-			if shows, err = st.readIDs(ctx, `SELECT title_key FROM keep_titles WHERE profile=? AND `+firstShowSQL+` ORDER BY id`+store.ForUpdate(s.dialect()), m.From); err != nil {
+			// All of them, and not the shows alone: they are locked in one order (rowOrder).
+			if shows, err = st.readIDs(ctx, `SELECT CASE WHEN `+showVersionsSQL+` THEN title_key ELSE 0 END FROM keep_titles WHERE profile=?`+rowOrder+store.ForUpdate(s.dialect()), m.From); err != nil {
 				return err
 			}
+			slices.Sort(shows)
+			shows = slices.DeleteFunc(slices.Compact(shows), func(show int64) bool { return show == 0 }) // several versions can have it
 		}
 		n, err := changedRows(tx.ExecContext(ctx, moveTitlesSQL(s.dialect()), m.To, m.From))
 		if err != nil || n == 0 {
@@ -308,7 +313,7 @@ func (s *Store) askMoved(ctx context.Context, shows []int64, profile string) (in
 	}); err != nil {
 		return 0, err
 	}
-	return s.askUnasked(ctx, at, true, of)
+	return s.askUnasked(ctx, at, true, of, []any{profile})
 }
 
 func jsonProfile(name string) string {

@@ -71,6 +71,8 @@ type Keep struct {
 	// the first one alone, with Profile. One that is kept stays in its own, whoever
 	// keeps it as well. It is not read.
 	Versions []Version
+	// Several says that the title has rows of further versions. Get and Find read it.
+	Several bool
 
 	story Story // the episode a Keep press is for
 }
@@ -669,7 +671,7 @@ func (s *Store) add(ctx context.Context, k Keep, r Reason, batch string) (Keep, 
 	}
 	now := ms(s.now())
 	var out Keep
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
 		got, err := scanKeep(tx.QueryRowContext(ctx, `INSERT INTO keep_titles(title_key,scope,slot,profile,monitor,target_providers,revision,created_at,updated_at)
 VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=excluded.slot RETURNING `+keepColumns,
 			int64(k.TitleKey), k.Scope, k.Slot, k.Profile, monitor, targets, now, now))
@@ -746,7 +748,8 @@ func sameMonitor(saved json.RawMessage, requested string) bool {
 func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error) {
 	var existing Keep
 	taken := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err := s.personTx(ctx, func(tx *sql.Tx) error {
+		taken = false
 		var err error
 		existing, err = scanKeep(tx.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision
  WHERE title_key=? AND scope=? AND slot=? RETURNING `+keepColumns, k.TitleKey, k.Scope, k.Slot))
@@ -804,11 +807,11 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 	if err != nil {
 		return false, err
 	}
+	var all []int64
 	if r.Reason != ReasonMonitor {
 		// Of what its show does not repair by itself a person has it repaired, and
 		// so is a title that a list has again. A show's episodes: changeShow.
-		all, err := st.allRows(ctx, []int64{k.ID})
-		if err != nil {
+		if all, err = st.allRows(ctx, []int64{k.ID}); err != nil {
 			return false, err
 		}
 		if err := st.lookAgain(ctx, all...); err != nil {
@@ -831,15 +834,18 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		return up, nil
 	}
 	// Somebody else keeps it already, so nothing more is started for this
-	// person, but what the season does for it is not the season's any more.
-	j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
-	if errors.Is(err, ErrNotFound) || err == nil && j.Kind != JobSeason {
-		return up, nil
+	// person, but what the season does for it, for whichever version, is not the
+	// season's any more.
+	for _, id := range all {
+		j, err := activeJob(ctx, tx, id, k.TitleKey)
+		if err == nil && j.Kind == JobSeason {
+			return true, s.takeUp(ctx, tx, k, batch, was)
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return false, err
+		}
 	}
-	if err != nil {
-		return false, err
-	}
-	return true, s.takeUp(ctx, tx, k, batch, was)
+	return up, nil
 }
 
 // covers reports whether the keep can have a copy of title and a job for it.
@@ -875,7 +881,8 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 	if !validReason(r.Reason) {
 		return false, false, fmt.Errorf("keep: unknown reason")
 	}
-	err = s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.personTx(ctx, func(tx *sql.Tx) error {
+		removed, deleted, left = false, false, false
 		k, err := lockKeep(ctx, tx, id)
 		if errors.Is(err, ErrNotFound) {
 			return nil
@@ -1071,12 +1078,30 @@ func (s *Store) lockCopies(ctx context.Context, ids []int64, more ...int64) erro
 
 // Get returns keep id.
 func (s *Store) Get(ctx context.Context, id int64) (Keep, error) {
-	return scanKeep(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id=?`, id))
+	return scanSeveral(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+severalSQL+` FROM keep_titles WHERE id=?`, id))
 }
+
+const severalSQL = `,EXISTS(SELECT 1 FROM keep_titles vu WHERE vu.title_key=keep_titles.title_key AND vu.scope=keep_titles.scope AND vu.id<>keep_titles.id)`
+
+// scanSeveral scans a keep with severalSQL.
+func scanSeveral(row interface{ Scan(...any) error }) (Keep, error) {
+	several := false
+	k, err := scanKeep(andScan{row, []any{&several}})
+	k.Several = several
+	return k, err
+}
+
+// andScan is a row with more columns than those that its reader asks for.
+type andScan struct {
+	row  interface{ Scan(...any) error }
+	more []any
+}
+
+func (r andScan) Scan(to ...any) error { return r.row.Scan(append(to, r.more...)...) }
 
 // Find returns the keep for a title, scope and slot.
 func (s *Store) Find(ctx context.Context, title core.RatingKey, scope Scope, slot string) (Keep, error) {
-	return scanKeep(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE title_key=? AND scope=? AND slot=?`,
+	return scanSeveral(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+severalSQL+` FROM keep_titles WHERE title_key=? AND scope=? AND slot=?`,
 		int64(title), string(scope), slot))
 }
 
@@ -1370,6 +1395,22 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	return err
 }
 
+// personTx is tx for what a person starts. Where PostgreSQL ends it because it and another
+// one wait for each other, it runs once more: the order of the locks (locks.go) avoids
+// nearly all of that, and this is for the rest. A turn of the leader needs none, for it comes
+// again. So fn begins anew each time, and clears what it collects outside of itself.
+func (s *Store) personTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.twice(ctx, s.tx, fn)
+}
+
+// twice is personTx with another way to begin.
+func (s *Store) twice(ctx context.Context, begin func(context.Context, func(*sql.Tx) error) error, fn func(*sql.Tx) error) error {
+	if _, ok := s.db.(*sql.Tx); ok {
+		return begin(ctx, fn) // it is the caller's to run again
+	}
+	return store.RetryPostgresDeadlock(ctx, func(ctx context.Context) error { return begin(ctx, fn) })
+}
+
 // WithTx uses the caller's transaction for all reads and writes. The caller
 // must roll back on error except for a spent add refused by Publish.
 //
@@ -1393,6 +1434,19 @@ func (s *Store) readView(tx *sql.Tx) *Store {
 	v := *s
 	v.db, v.caller = tx, nil
 	return &v
+}
+
+// lockTitle locks a title, a film, an episode or a show, by its first row and reads it then:
+// so whether it is kept in several versions is as it stays until the end of the transaction.
+func (s *Store) lockTitle(ctx context.Context, title core.RatingKey, scope Scope) (Keep, error) {
+	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_titles SET revision=revision WHERE title_key=? AND scope=? AND slot=?`, int64(title), string(scope), AutoSlot))
+	if err != nil {
+		return Keep{}, err
+	}
+	if n == 0 {
+		return Keep{}, ErrNotFound
+	}
+	return s.Find(ctx, title, scope, AutoSlot)
 }
 
 func lockKeep(ctx context.Context, tx *sql.Tx, id int64) (Keep, error) {

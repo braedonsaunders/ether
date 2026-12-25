@@ -212,7 +212,7 @@ func (s Service) changeImport(ctx context.Context, p Principal, source string, c
 	if err := s.Store.importReady(ctx); err != nil {
 		return err
 	}
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+	err := s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		if err := s.Store.lockImport(ctx, tx, source); err != nil {
 			return err
 		}

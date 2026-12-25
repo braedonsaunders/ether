@@ -964,9 +964,11 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 	var refresh time.Time
 	var storeErr error
 	handled, failed := 0, 0
-	walked, err := w.store.WalkDueJobs(ctx, pageSize, func(j keep.Job) (claimed bool, err error) {
+	ran := map[int64]bool{} // those that ran because they were next
+	// next are the jobs of other versions that the step of j was for as well.
+	visit := func(j keep.Job) (next []keep.Job, claimed bool, err error) {
 		if w.off != nil && w.off() {
-			return false, errOff
+			return nil, false, errOff
 		}
 		// Watch for invalidation from before the claim, so a change that
 		// lands between the claim and the step is still seen.
@@ -977,7 +979,7 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 		w.seams.note("claim")
 		leased, err := w.advance(ctx, j, claim, Result{})
 		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
-			return false, errors.Join(err, ctx.Err())
+			return nil, false, errors.Join(err, ctx.Err())
 		}
 		if err != nil {
 			// The claim refused the job or failed: take it out of what is
@@ -991,7 +993,7 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 			w.seams.note("unblock")
 			found, err := w.store.Unblock(ctx, j.ID, j.Revision)
 			if errors.Is(err, keep.ErrNotLeader) {
-				return false, err
+				return nil, false, err
 			}
 			// A job that left the due index since the page was read
 			// (Unkeep, supersession) is neither: its writer woke us.
@@ -1003,11 +1005,11 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 			case found == keep.StillDue && refused:
 				failed++
 			}
-			return false, nil
+			return nil, false, nil
 		}
 		handled++
 		if leased.Status != keep.JobRunning {
-			return true, nil
+			return nil, true, nil
 		}
 		// This monotonic clock measures local cache age only. All job and
 		// lease deadlines use database time.
@@ -1017,14 +1019,39 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 		}
 		heartbeat := time.NewTicker(renewEvery)
 		defer heartbeat.Stop()
-		err = w.run(ctx, leased, step, invalid, heartbeat.C)
+		err = w.run(ctx, leased, notingStep{step, &next}, invalid, heartbeat.C)
 		if errors.Is(err, keep.ErrNotLeader) {
-			return true, err
+			return nil, true, err
 		}
 		report(ctx, err)
-		return true, ctx.Err()
+		return next, true, ctx.Err()
+	}
+	walked, err := w.store.WalkDueJobs(ctx, pageSize, func(j keep.Job) (bool, error) {
+		if ran[j.ID] {
+			return false, nil // it was due as well, and had its turn; if it is due again the next turn has it
+		}
+		next, claimed, err := visit(j)
+		for _, o := range next {
+			if err == nil {
+				ran[o.ID] = true
+				_, _, err = visit(o)
+			}
+		}
+		return claimed, err
 	})
 	return walked, handled, failed, errors.Join(err, storeErr)
+}
+
+// notingStep notes which jobs go next (Result.Versions).
+type notingStep struct {
+	Step
+	next *[]keep.Job
+}
+
+func (s notingStep) Run(ctx context.Context, j keep.Job) Result {
+	r := s.Step.Run(ctx, j)
+	*s.next = r.Versions
+	return r
 }
 
 // signal is a coalescing broadcast: next returns a channel closed by the

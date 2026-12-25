@@ -217,6 +217,56 @@ func TestSeasonTwoLeaders(t *testing.T) {
 	})
 }
 
+// A season's search writes the rows of all versions in the order in which everybody locks
+// them, by their keeps, though it has the first rows of all titles before the further ones.
+// The second episode was kept after the first had its two versions. Here the other writer
+// has the further version of the first episode and goes on to the second.
+func TestSeasonOfVersionsBesideAnotherWriter(t *testing.T) {
+	w := newRaceWorld(t, newShowWorld(t, Policy{}, 2))
+	for n := 1; n <= 2; n++ {
+		must(w.s.add(w.ctx, Keep{TitleKey: sxe(1, n), Profile: "HD", Versions: []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}}, owner, "press"))
+	}
+	season, first := seasonKey{w.show.TitleKey, 1}, &core.Title{Key: sxe(1, 1), Type: core.TypeEpisode, ShowKey: w.show.TitleKey, Season: 1, Episode: 1}
+	search := func(ctx context.Context) error {
+		kept, reserved, err := w.s.startSeason(ctx, season, "search", first, nil, nil)
+		if err == nil && (len(kept) != 4 || !reserved) {
+			err = fmt.Errorf("%d episodes, %v", len(kept), reserved)
+		}
+		return err
+	}
+	check(t, search(w.ctx))
+	w.clock.db = w.clock.db.Add(time.Hour)
+	lock := func(ctx context.Context, tx *sql.Tx, k Keep) error {
+		return w.s.WithTx(tx).lockSeasonEpisodes(ctx, `keep_id=?`, k.ID)
+	}
+	other := w.begin(func(ctx context.Context, tx *sql.Tx) error {
+		return lock(ctx, tx, versionRow(t, w.s, sxe(1, 1), "uhd"))
+	})
+	searched := w.start(search)
+	check(t, lock(w.ctx, other, versionRow(t, w.s, sxe(1, 2), AutoSlot)))
+	check(t, other.Commit())
+	check(t, <-searched)
+}
+
+// Titles that get another profile are locked in the order of all, a further version of a show
+// after the first rows of films and episodes too, though the seasons of that show are looked
+// at. Here the other writer has a film and goes on to that version.
+func TestMovedProfileBesideAnotherWriter(t *testing.T) {
+	w := newRaceWorld(t, newShowWorld(t, Policy{}, 1))
+	film := core.MovieKey(1)
+	must(w.s.Add(w.ctx, Keep{TitleKey: film, Profile: "Old"}, owner))
+	keptIn(t, w.s, w.show.TitleKey, []Version{{AutoSlot, "HD"}, {"uhd", "Old"}})
+	lock := func(ctx context.Context, tx *sql.Tx, title core.RatingKey, slot string) error {
+		_, err := tx.ExecContext(ctx, `SELECT 1 FROM keep_titles WHERE title_key=? AND slot=? FOR UPDATE`, title, slot)
+		return err
+	}
+	other := w.begin(func(ctx context.Context, tx *sql.Tx) error { return lock(ctx, tx, film, AutoSlot) })
+	moved := w.start(func(ctx context.Context) error { return w.s.MoveProfiles(ctx, []ProfileMove{{From: "Old", To: "New"}}) })
+	check(t, lock(w.ctx, other, w.show.TitleKey, "uhd"))
+	check(t, other.Commit())
+	check(t, <-moved)
+}
+
 // The show is set to do nothing by itself while the add waits for the
 // leadership: it is not sent.
 func TestSeasonAddWaitsForTheLeader(t *testing.T) {
@@ -250,8 +300,8 @@ type seasonWriter struct {
 // seasonTables says for each table which rows a writer has not reached yet, and
 // the first and the last by its primary key.
 var seasonTables = map[string]struct{ untouched, first, last string }{
-	"keep_season_candidates": {`searches=3 AND ranked='x'`, `keep_id=(SELECT MIN(keep_id) FROM keep_season_candidates)`, `keep_id=(SELECT MAX(keep_id) FROM keep_season_candidates)`},
-	"keep_season_searches":   {`unasked_until=5`, `season=1`, `season=2`},
+	"keep_season_candidates": {`searches=3 AND ranked='x' AND unasked_until=5`, `keep_id=(SELECT MIN(keep_id) FROM keep_season_candidates)`, `keep_id=(SELECT MAX(keep_id) FROM keep_season_candidates)`},
+	"keep_season_searches":   {`state='searching'`, `season=1`, `season=2`},
 	"keep_seasons":           {`marks=77 AND seen_at=7`, `season=1`, `season=2`},
 }
 
@@ -289,11 +339,11 @@ func seasonWriters() []seasonWriter {
 			a.to, b.to = b.key, a.key
 			return w.s.apply(ctx, []step{a, b}, testEpoch)
 		}},
-		{"a new source", searches, nil, source},
+		{"a new source", episodes, nil, source},
 		{"the daily walk", searches, func(w *showWorld) { w.exec(`DELETE FROM keep_season_candidates`) }, daily((*Store).pruneSeasons)},
 		{"a new source", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, source},
 		{"an edit", seasons, nil, edit},
-		{"a profile whose titles get another", searches, nil, func(w *showWorld, ctx context.Context) error {
+		{"a profile whose titles get another", episodes, nil, func(w *showWorld, ctx context.Context) error {
 			return w.s.MoveProfiles(ctx, []ProfileMove{{From: w.read().profile, To: "Other"}})
 		}},
 		{"a profile whose titles get another", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, func(w *showWorld, ctx context.Context) error {
@@ -318,9 +368,9 @@ func seasonRows(t *testing.T, writers ...seasonWriter) *showWorld {
 	w := newShowWorld(t, Policy{All: true}, 2, 2)
 	w.pass(50)
 	for season := 1; season <= 2; season++ {
-		w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state,unasked_until) VALUES(?,?,'a',1,?,5)`, w.show.TitleKey, season, SeasonSearching)
+		w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,?,'a',1,?)`, w.show.TitleKey, season, SeasonSearching)
 		k := w.find(sxe(1, season))
-		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,ranked,searches) VALUES(?,?,?,1,1,1,'HD','x',3)`, k.ID, k.TitleKey, w.show.TitleKey)
+		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,ranked,searches,unasked_until) VALUES(?,?,?,1,1,1,'HD','x',3,5)`, k.ID, k.TitleKey, w.show.TitleKey)
 	}
 	w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',marks=77,seen_at=7`)
 	for _, by := range writers {
@@ -382,7 +432,7 @@ func TestSeasonRowsAreLockedInOrder(t *testing.T) {
 }
 
 // A new source beside every other writer of a season's rows, whichever is first: both
-// end. It waits for a row that it writes. What is noted for the episodes it leaves as
+// end. It waits for a row that it writes. That of a season's search it leaves as
 // it is, and does not wait for. The seasons that the daily walk deletes are of no show
 // that is kept, so it has none of them looked at.
 func TestNewSourceBesideSeasonWriters(t *testing.T) {
@@ -391,7 +441,7 @@ func TestNewSourceBesideSeasonWriters(t *testing.T) {
 		if by.name == "a new source" || by.name == "the daily walk" && by.table == "keep_seasons" {
 			continue
 		}
-		writes := by.table != "keep_season_candidates"
+		writes := by.table != "keep_season_searches"
 		for _, sourceFirst := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, %s, source first %t", by.name, by.table, sourceFirst), func(t *testing.T) {
 				w := newRaceWorld(t, seasonRows(t, by))
@@ -504,5 +554,54 @@ func TestSeasonPressAndPage(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A press goes by the versions that the title has once it has the title: here another person
+// chooses other ones while it waits.
+func TestPressWhileVersionsChange(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want []Version
+		do   string // the jobs that a Search begins
+		pick int    // the rows that a pick is given: none if the first one stands for no version
+	}{
+		{"one more", []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}, "auto retry, uhd retry", 2},
+		{"another one", []Version{{"uhd", "4K"}}, "uhd retry", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, film := newRaceWorld(t, newShowWorld(t, Policy{}, 1)), core.MovieKey(1)
+			k := must(w.s.Add(w.ctx, Keep{TitleKey: film, Profile: "HD"}, owner))
+			w.exec(pinsTable)
+			w.exec(`UPDATE keep_jobs SET status='cancelled',due_at=NULL`)
+			meanwhile := func(press func(context.Context) error) error {
+				w.exec(`DELETE FROM keep_titles WHERE id<>? AND title_key=?`, k.ID, film)
+				w.exec(`UPDATE keep_titles SET has_version=1 WHERE id=?`, k.ID)
+				other := w.begin(func(ctx context.Context, tx *sql.Tx) error {
+					if _, err := lockKeep(ctx, tx, k.ID); err != nil {
+						return err
+					}
+					_, err := w.s.WithTx(tx).setVersions(ctx, []int64{k.ID}, tc.want)
+					return err
+				})
+				pressed := w.start(press)
+				check(t, other.Commit())
+				return <-pressed
+			}
+			svc, got := Service{Store: w.s}, 0
+			err := meanwhile(func(ctx context.Context) error {
+				return svc.pickTx(ctx, film, false, func(_ *Store, _ *sql.Tx, _ Keep, versions []Keep, _ *Job) error { got = len(versions); return nil })
+			})
+			if got != tc.pick || errors.Is(err, ErrNotEligible) != (tc.pick == 0) {
+				t.Errorf("a pick is given %d rows, %v", got, err)
+			}
+			check(t, meanwhile(func(ctx context.Context) error {
+				_, err := svc.Act(ctx, keeper, film, ActionSearch)
+				return err
+			}))
+			if got := began(t, w.s, film, 0); got != tc.do {
+				t.Errorf("began %q, want %q", got, tc.do)
+			}
+		})
 	}
 }

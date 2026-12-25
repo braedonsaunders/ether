@@ -44,3 +44,43 @@ func TestSelectionKeyKnowsSources(t *testing.T) {
 		t.Errorf("a profile without sources is written as %s, %v", raw, err)
 	}
 }
+
+// Whoever may ask all that another may never leaves out a source that this one asks.
+func TestAsksAllOf(t *testing.T) {
+	limit := func(from string, ids ...string) *SourcePolicy {
+		return NewSourcePolicy(nil, "", &ReleaseSources{From: from, Indexers: ids})
+	}
+	rule := func(id string) *SourcePolicy {
+		return NewSourcePolicy(func(s IndexerSource) bool { return s.ID == id }, "not "+id)
+	}
+	policies := map[string]*SourcePolicy{"all": nil, "a": limit("", "a"), "a b": limit("", "a", "b"), "b c": limit("", "b", "c"), "debrid": limit(SourcesDebrid),
+		"Usenet": limit(SourcesUsenet), "debrid from a b": limit(SourcesDebrid, "a", "b"), "not a": rule("a"),
+		"a or debrid": OneOfSourcePolicies(limit("", "a"), limit(SourcesDebrid)), "all or a": OneOfSourcePolicies(nil, limit("", "a")),
+		"a or b": OneOfSourcePolicies(limit("", "a"), limit("", "b")), "debrid from a, or b": OneOfSourcePolicies(limit(SourcesDebrid, "a"), limit("", "b")),
+		"a b, and debrid": NewSourcePolicy(nil, "", &ReleaseSources{Indexers: []string{"a", "b"}}, &ReleaseSources{From: SourcesDebrid})}
+	var sources []IndexerSource
+	for _, id := range []string{"a", "b", "c", "d"} {
+		for _, protocol := range []string{ProtocolTorrent, ProtocolUsenet} {
+			for _, only := range []bool{false, true} {
+				sources = append(sources, IndexerSource{ID: id, Protocol: protocol, OnlyChosen: only}, IndexerSource{ID: id, Protocol: protocol, OnlyChosen: only, AddOn: true}, IndexerSource{ID: id, Protocol: protocol, OnlyChosen: only, AddOn: true, NZBs: true})
+			}
+		}
+	}
+	for pn, p := range policies {
+		for qn, q := range policies {
+			if !p.AsksAllOf(q) {
+				continue
+			}
+			for _, s := range sources {
+				if q.MayAsk(s) && !p.MayAsk(s) {
+					t.Errorf("%s does not ask %+v, that %s asks", pn, s, qn)
+				}
+			}
+		}
+	}
+	for _, yes := range [][2]string{{"a b", "a"}, {"a b", "debrid from a b"}, {"a or debrid", "a"}, {"all or a", "a"}, {"a b, and debrid", "debrid from a b"}, {"a b", "a b, and debrid"}, {"a or b", "a b"}, {"a or b", "debrid from a b"}, {"a or b", "a b, and debrid"}, {"debrid from a, or b", "debrid from a b"}} {
+		if !policies[yes[0]].AsksAllOf(policies[yes[1]]) {
+			t.Errorf("%s asks not all of %s", yes[0], yes[1])
+		}
+	}
+}

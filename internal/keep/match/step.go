@@ -74,6 +74,11 @@ type Sources struct {
 	// NoSources reports whether the settings leave nobody to ask for the profile, so that
 	// no search is told of: resolver.KeepNobodyServes. Nil: they never do.
 	NoSources func(profile string) bool
+	// Version is Review for one version of a title that is kept in several: with it their
+	// sources are asked once in a round (resolver.ReviewVersionForKeep). It says as well of
+	// which of the other profiles all sources were asked by that, nil if none was. Without it
+	// each version searches for itself.
+	Version func(context.Context, *core.Title, core.KeepRound) (review core.KeepReview, asked []string, err error)
 	// Better compares a release with the copy that a title is kept with:
 	// resolver.CompareForKeep, and an error while Keep is off. It must not wait: it is
 	// asked under Keep's locks. Without it there are no upgrades.
@@ -150,6 +155,14 @@ type pass struct {
 	lost     Resume     // what the title has lost, for a search of its own beside that (lostFirst)
 	excluded map[keep.OpenContent]keep.Exclusion
 	now      time.Time
+	// several says that the job's title is kept in several versions, of which this one is
+	// that of slot, with profile (versions.go).
+	several       bool
+	slot, profile string
+	others        map[string]bool // keep.OthersHave; per run
+	took          *decision       // the offer that the walk through the candidates ended with
+	steps         map[string]int  // the quality of what the search of this run found, by sameRelease
+	next          []keep.Job      // of the other versions, that this run's search was for as well
 }
 
 // Resume carries source identity across a wait. Next advances through the
@@ -217,6 +230,9 @@ type decision struct {
 	// add or on the title's binding. Neither is cached.
 	gone, uncached bool
 	release        core.Release // what is bound, of an upgrade alone
+	// offers are the copies of the title in torrents that only other versions have
+	// (versions.go), by the torrent, while something better may still be got.
+	offers map[string]decision
 }
 
 func (d decision) publish(ctx context.Context, tx *keep.Store, j keep.Job) error {
@@ -249,6 +265,17 @@ func current(accounts []debrid.KeepInventory) bool {
 	return true
 }
 
+var errUnbound = errors.New("keep: a copy was found and is not bound")
+
+// orUnbound is r. But no job ends as done without a copy that its title is bound to, whatever
+// way led to r: then the job tries again.
+func orUnbound(r runner.Result) runner.Result {
+	if r.Verdict == runner.Matched && r.Publish == nil && r.Settle == nil {
+		return runner.Result{Err: errUnbound, Release: r.Release}
+	}
+	return r
+}
+
 func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if p.invalid {
 		return runner.Result{Err: runner.Permanent(errors.New("keep: incomplete matcher sources"))}
@@ -260,7 +287,10 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	// whatever result it returns (resolve stores it). Registered first, so
 	// it runs after the step-timeout replacement below.
 	var sawPrivate bool
+	p.next = nil
 	defer func() {
+		out = orUnbound(out)
+		out.Versions = p.next
 		if sawPrivate {
 			out.PickPrivate = true
 		}
@@ -297,6 +327,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if err != nil {
 		return runner.Result{Err: err}
 	}
+	p.several, p.slot, p.profile = k.Several, k.Slot, k.Profile
 	key := request{title: j.TitleKey, profile: k.Profile}
 	var prior Resume
 	picked := j.Reason == keep.ReasonPicked
@@ -405,6 +436,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	}
 	p.marked = key.marked
 	p.own, p.unlisted, p.wrong = own, map[keep.OpenContent]bool{}, map[string]bool{}
+	p.others, p.took, p.steps = nil, nil, nil
 	p.job, p.excluded = j, map[keep.OpenContent]keep.Exclusion{}
 	// Picking the copy the title is bound to republishes that hold as it
 	// is (descriptor), on every path of this run.
@@ -473,7 +505,12 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 				return waits
 			}
 		} else if !exact && !sending && p.up == nil { // a season's job takes its own torrent alone
-			if d, found = p.fromHeld(ctx, j, t, k.Profile, now); !found {
+			if follows, err := p.followsOther(ctx, j); err != nil {
+				return runner.Result{Err: err}
+			} else if follows {
+				return runner.Result{Verdict: runner.Downloading, Coverage: j.Coverage}
+			}
+			if d, found = p.fromHeld(ctx, j, t, k.Profile, false, now); !found {
 				// The search has all of its time, however long the look took.
 				again, stopAgain := context.WithTimeout(parent, stepTime)
 				stop()
@@ -509,8 +546,13 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		d.uncached = d.uncached || !l.film.Home                  // it depends on who asked
 		d.uncached = d.uncached || p.lost != (Resume{})          // it depends on the title's loss
 		d.uncached = d.uncached || p.up != nil                   // it depends on the title's copy
+		d.uncached = d.uncached || p.several                     // it depends on its other versions
 		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd {
-			return p.execute(stepCtx, long, j, t, k.Profile, d, now)
+			r := p.execute(stepCtx, long, j, t, k.Profile, d, now)
+			if p.took == nil && !p.lastResort(ctx, j, t, exact, d.result, r, now) {
+				return r
+			}
+			d = *p.took
 		}
 		// Cache decisions, never raw search responses, account links or payloads.
 		// A copy is confirmed for each job: its item may be gone by the next.
@@ -582,7 +624,7 @@ func (p *pass) copyOf(ctx context.Context, j keep.Job, profile string, prior Res
 	}
 	mctx, coverage := core.WithSearchCoverage(ctx)
 	d := p.match(mctx, l.search, t, profile, prior, j.Reason == keep.ReasonPicked, now)
-	if l.waits || l.fed {
+	if l.waits || l.fed || l.told {
 		d.result.Search = nil
 	}
 	d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
@@ -796,6 +838,18 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		}
 		return decision{result: r}
 	}
+	if p.several && !one && p.up == nil && p.Add != nil && len(rows) > 0 {
+		var err error
+		if p.others, err = p.Store.OthersHave(ctx, p.slot, hashes(rows)); err != nil {
+			return decision{result: runner.Result{Err: err}}
+		}
+	}
+	// What only another version has waits for its turn in the walk (next), unless nothing
+	// is before it.
+	offer := func(r core.Release) bool {
+		return p.others[r.TorrentInfoHash()] && r.TorrentInfoHash() != all[0].TorrentInfoHash()
+	}
+	offers := map[string]decision{}
 	matched := func(d decision, r core.Release) decision {
 		if p.boundAs(&d, r, picked); !picked && !p.repairs {
 			chose(r, keep.ChoseHeld)
@@ -827,7 +881,7 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 				}
 				look := probes{prefix: sha256.New(), items: sha256.New()}
 				d, outcome, _ := p.torrent(ctx, t, r, &look, now)
-				return d, outcome == "matched"
+				return d, outcome == "matched" && !offer(r)
 			}
 			if d, ok := p.read(ctx, best); ok {
 				return matched(d, r)
@@ -855,8 +909,13 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 			return decision{result: runner.Result{Err: ctx.Err()}}
 		}
 		d, outcome, err := p.torrent(ctx, t, r, &budget, now)
-		if outcome == "matched" {
+		if outcome == "matched" && !offer(r) {
 			return matched(d, r)
+		} else if outcome == "matched" {
+			offers[r.TorrentInfoHash()] = d
+			continue
+		} else if outcome == "pending" && offer(r) {
+			continue // its add is another version's (OpenAdds)
 		}
 		attempts = append(attempts, keep.Attempt{ReleaseID: r.ID, Outcome: outcome, Content: r.TorrentInfoHash()})
 		if outcome == "pending" {
@@ -913,7 +972,7 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 	default:
 		result.Verdict = runner.AwaitingAdd
 		if p.Add != nil {
-			d.candidates, d.put = all, put
+			d.candidates, d.put, d.offers = all, put, offers
 		}
 		result.ResumeRelease = best.encode()
 	}

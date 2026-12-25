@@ -112,6 +112,9 @@ type Result struct {
 	// Search is the search this step ran, if it answered, for the title's
 	// history: recorded with the result unless BeginDispatch recorded it.
 	Search *keep.HistorySearch
+	// Versions are the jobs of the title's other versions that the step's search was for as
+	// well. They run next, while what it found is at hand.
+	Versions []keep.Job
 }
 
 type action uint8

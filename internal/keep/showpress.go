@@ -84,7 +84,8 @@ func (s Service) PressShow(ctx context.Context, p Principal, key core.RatingKey,
 		return out, ErrNotCatalogued
 	}
 	profile, lacking := s.profile(ctx, p, key)
-	err = s.Store.tx(ctx, func(tx *sql.Tx) error {
+	err = s.Store.personTx(ctx, func(tx *sql.Tx) error {
+		out = KeptShow{}
 		st := s.Store.WithTx(tx)
 		k, err := st.pressShow(ctx, p.reason(), Keep{TitleKey: key, Scope: ScopeShow, Slot: AutoSlot, Profile: profile}, lacking, in, list)
 		if err != nil {

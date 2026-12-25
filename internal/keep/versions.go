@@ -40,8 +40,8 @@ const (
 )
 
 // VersionStep is the version of Keep's schema a server has to know before a title gets a
-// further version.
-const VersionStep = versionIndexStep
+// further version: an older one that leads would take each of its rows for a title.
+const VersionStep = seasonUnaskedStep
 
 func init() {
 	store.Register("keep", versionStep, `
@@ -55,6 +55,20 @@ ALTER TABLE keep_titles ADD COLUMN versions_set INTEGER NOT NULL DEFAULT 0;`)
 type Version struct {
 	ID      string // the household's name for it: its row's slot, AutoSlot for the first
 	Profile string
+}
+
+// keepVersion is the version of a row by its slot, as what is told apart by versions has
+// it: "" for the first, which is what was written down before there were others.
+func keepVersion(slot string) string {
+	if slot == AutoSlot {
+		return ""
+	}
+	return slot
+}
+
+// inRowOrder is rowOrder for the rows of films and episodes.
+func inRowOrder(a, b Keep) int {
+	return cmp.Or(cmp.Compare(store.BoolInt(a.Slot != AutoSlot), store.BoolInt(b.Slot != AutoSlot)), cmp.Compare(a.ID, b.ID))
 }
 
 // titleSQL is the first row of the title whose row an expression names.
@@ -151,12 +165,66 @@ func (s *Store) furtherVersions(ctx context.Context, title int64) ([]Version, er
 	return slices.DeleteFunc(of, func(v Version) bool { return v.ID == AutoSlot }), err
 }
 
+// lockVersionRows are the rows of a title, whose first row is locked, that stand for a
+// version, in their order. They are locked, with their jobs and bindings.
+func (s *Store) lockVersionRows(ctx context.Context, title int64) (rows []Keep, err error) {
+	ids, err := s.allRows(ctx, []int64{title})
+	if err != nil {
+		return nil, err
+	}
+	if err := cmp.Or(s.lockKeeps(ctx, ids[1:]), s.lockWork(ctx, ids)); err != nil {
+		return nil, err
+	}
+	return rows, s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE has_version=1 AND id IN (`+marks(len(ids))+`)`+rowOrder, func(r *sql.Rows) error {
+		k, err := scanKeep(r)
+		rows = append(rows, k)
+		return err
+	}, anys(ids)...)
+}
+
+// leadRow is the first of a title's rows that stands for a version. What is done for one
+// version of a title alone is done for that.
+func (s *Store) leadRow(ctx context.Context, title int64) (Keep, error) {
+	return scanKeep(s.db.QueryRowContext(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE has_version=1 AND id IN (`+rowsSQL(`?`)+`)`+rowOrder+` LIMIT 1`, title))
+}
+
 // versionChange is what setVersions did.
 type versionChange struct {
 	came, went []string // the versions that some title has now, or has no more
-	// missing are the first rows that stand for a version again and found no copy.
+	// missing are the rows that have no copy: the first rows that stand for a version again
+	// and found theirs gone, and the new ones.
 	missing []int64
 	did     bool
+}
+
+// othersHaveSQL are n torrents with the slots of the titles that have a copy of one or an
+// add of it.
+func othersHaveSQL(n int) string {
+	in := ` IN (` + marks(n) + `)`
+	return `SELECT h.content_key,(SELECT vu.slot FROM keep_titles vu WHERE vu.id=b.keep_id) FROM keep_holds h CROSS JOIN keep_bindings b WHERE b.hold_id=h.id AND h.protocol='torrent' AND h.content_key` + in + `
+ UNION SELECT d.content_key,(SELECT vu.slot FROM keep_titles vu WHERE vu.id=d.keep_id) FROM keep_dispatches d WHERE d.content_key` + in
+}
+
+// OthersHave are those of these torrents that Keep has, or gets, for other versions alone:
+// titles have a copy of one or an add of it open, and none of them is in the version of
+// slot. Such a torrent is an offer for that version and nothing it has: it takes it once
+// nothing that is still to be tried is of a higher quality for it. So the versions do not
+// all end with what the first of them found.
+func (s *Store) OthersHave(ctx context.Context, slot string, torrents []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for part := range slices.Chunk(torrents, 256) {
+		if err := s.each(ctx, othersHaveSQL(len(part)), func(rows *sql.Rows) error {
+			var content string
+			var of sql.NullString
+			err := rows.Scan(&content, &of)
+			before, seen := out[content]
+			out[content] = of.String != slot && (before || !seen)
+			return err
+		}, append(anys(part), anys(part)...)...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // setVersions has titles, or a show, by their first rows, be kept in just these
@@ -292,6 +360,8 @@ func (s *Store) setVersions(ctx context.Context, titles []int64, want []Version)
 		if len(ids) != made {
 			return out, ErrStale // something else is kept in that slot
 		}
+		slices.Sort(ids)
+		out.missing = append(out.missing, ids...)
 		// It is for the episode the title is for.
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key,story) SELECT k.id,k.title_key,COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.version_of AND b.title_key=k.title_key),'')
  FROM keep_titles k WHERE k.scope='title' AND k.id IN (`+marks(len(ids))+`)`, anys(ids)...); err != nil {
@@ -480,7 +550,7 @@ func (s Service) SetVersions(ctx context.Context, p Principal, key core.RatingKe
 		}
 		return err
 	}
-	err := s.Store.tx(ctx, func(tx *sql.Tx) error {
+	err := s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
 		k, err := st.Find(ctx, key, scopeOf(key), AutoSlot)
 		if err != nil {
@@ -522,7 +592,7 @@ func (s Service) SetVersions(ctx context.Context, p Principal, key core.RatingKe
 		if len(did.missing) > 0 && is.own {
 			quiet := *st
 			quiet.quiet = true // the press is one change
-			if _, err := quiet.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: rand.Text()}); err != nil {
+			if err := quiet.searchRows(ctx, did.missing, rand.Text()); err != nil {
 				return err
 			}
 		}
@@ -635,4 +705,68 @@ func (s *Store) readVersions(ctx context.Context, sh *showRow, keeps []showKeep)
 func sameVersions(a, b []Version) bool {
 	order := func(a, b Version) int { return cmp.Compare(a.ID, b.ID) }
 	return slices.Equal(slices.SortedFunc(slices.Values(a), order), slices.SortedFunc(slices.Values(b), order))
+}
+
+// VersionJob is a job of another version of a title.
+type VersionJob struct {
+	Job
+	Profile string // of its version
+}
+
+// searchesSQL are the jobs of the other rows of a title that look for a copy: none that has
+// a release of its own to try, that follows a download, or that waits for an account.
+var searchesSQL = `SELECT ` + jobColumns + `,(SELECT vu.profile FROM keep_titles vu WHERE vu.id=j.keep_id) FROM keep_jobs j
+ WHERE j.keep_id IN (SELECT vu.id FROM keep_titles vu WHERE vu.title_key=? AND vu.scope='title' AND vu.id<>?) AND j.status IN ('queued','waiting')
+ AND j.kind IN ('add','retry','put-back') AND j.reason='' AND j.outcome<>'downloading' AND j.park='' AND j.selection_stop='' AND j.wait_account_fp=''
+ AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=j.keep_id) ORDER BY j.id`
+
+// Searching are those jobs for the title of j. One that waits for something else than its
+// next search is there once that wait is over.
+func (s *Store) Searching(ctx context.Context, j Job) (out []VersionJob, _ error) {
+	now, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return out, s.each(ctx, searchesSQL, func(rows *sql.Rows) error {
+		var o VersionJob
+		var err error
+		if o.Job, err = scanJob(andScan{rows, []any{&o.Profile}}); err != nil {
+			return err
+		}
+		searches := o.Outcome == JobNoRelease || o.Outcome == JobExhausted || o.Outcome == JobWaiting
+		if _, repairs := o.Repairs(); !repairs && o.fedOffer() == nil && (searches || o.Due(now)) {
+			out = append(out, o)
+		}
+		return nil
+	}, j.TitleKey, j.KeepID)
+}
+
+// wakeVersionSQL ends the wait of a job for its next search.
+var wakeVersionSQL = `UPDATE keep_jobs AS j SET wait_until=0,retry_at=0,due_at=0,revision=revision+1,updated_at=? WHERE j.id=? AND j.revision=? AND ` + jobWaitsSQL
+
+// WakeVersions has these jobs look for a copy now, and returns those that can, as they are
+// then. One that changed since it was read, or that waits for something else, stays as it is.
+func (s *Store) WakeVersions(ctx context.Context, jobs []VersionJob) (out []Job, _ error) {
+	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
+		now, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return 0, err
+		}
+		out = nil
+		for _, o := range jobs { // in the order of their ids, as jobs are locked
+			if !o.Due(now) {
+				n, err := changedRows(st.db.ExecContext(ctx, wakeVersionSQL, ms(now), o.ID, o.Revision, ms(now)))
+				if err != nil {
+					return 0, err
+				}
+				if n == 0 {
+					continue
+				}
+				o.Revision++
+			}
+			out = append(out, o.Job)
+		}
+		return int64(len(out)), nil
+	})
+	return out, err
 }
