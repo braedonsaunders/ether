@@ -2914,6 +2914,15 @@ func (s *Service) Children(ctx context.Context, viewer *core.Viewer, device core
 // maxRootWindow bounds the prefix read from each library before merging.
 const maxRootWindow = 4000
 
+// rootSource is one library a page across every library reads.
+type rootSource struct {
+	id        string
+	typ       core.MediaType
+	query     frontend.ItemQuery
+	catalogue bool
+	plugin    bool
+}
+
 // rootWindow answers a bounded page across every library (Swiftfin's and
 // Infuse's cross-library "Recently Added"): each library returns only its
 // own requested prefix up to maxRootWindow, from its indexed page. Merging
@@ -3008,13 +3017,6 @@ func (s *Service) rootWindow(ctx context.Context, v *core.User, device core.Devi
 			return s.LibraryItems(ctx, v, device, view, probe)
 		}, addBatch)
 	}
-	type rootSource struct {
-		id        string
-		typ       core.MediaType
-		query     frontend.ItemQuery
-		catalogue bool
-		plugin    bool
-	}
 	var sources []rootSource
 	if s.d.PluginLibraries != nil {
 		views, err := s.storedViews(ctx, v)
@@ -3070,7 +3072,17 @@ func (s *Service) rootWindow(ctx context.Context, v *core.User, device core.Devi
 	// is the root window. Send the absolute offset so the stored episode
 	// reader can seek instead of returning the whole prefix to Go.
 	directOrder := byTime || q.Sort == core.SortKey || q.Sort == core.SortTitle ||
-		q.Sort == core.SortEpisodeSequence || q.Sort == core.SortReleased || q.Sort == core.SortPopularity && q.Desc
+		q.Sort == core.SortEpisodeSequence || q.Sort == core.SortReleased ||
+		q.Desc && (q.Sort == core.SortPopularity || q.Sort == core.SortAdded)
+	if q.SeekOnly {
+		// Too far down to sort the prefix again. The source's own order
+		// differs only in where an ascending list puts titles without the
+		// value; without it the app is told that the list ends here.
+		switch q.Sort {
+		case core.SortAdded, core.SortPopularity, core.SortRating, core.SortYear, core.SortDuration, core.SortContentRating:
+			directOrder = true
+		}
+	}
 	if !scanUnique && len(sources) == 1 && sources[0].catalogue && directOrder && q.MediaBrowserTypes &&
 		q.Recursive && len(q.Types) == 1 && q.Types[0] == core.TypeEpisode &&
 		indexedEpisodeQuery(q) && s.d.StoredEpisodes.HiddenSpecials != nil {
@@ -3081,6 +3093,10 @@ func (s *Service) rootWindow(ctx context.Context, v *core.User, device core.Devi
 		return page, err
 	}
 	if q.SeekOnly {
+		if len(q.Types) == 1 && q.Types[0] == core.TypeEpisode && indexedEpisodeQuery(q) && q.Sort != core.SortRandom && len(sources) > 1 &&
+			!slices.ContainsFunc(sources, func(source rootSource) bool { return !source.catalogue }) {
+			return s.deepRootPage(ctx, v, device, q, sources)
+		}
 		return core.Page{}, core.ErrLibraryPageUnavailable
 	}
 	for _, source := range sources {
