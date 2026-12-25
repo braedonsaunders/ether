@@ -57,3 +57,6 @@ func callProcess(proc *windows.LazyProc, p *os.Process) error {
 	}
 	return nil
 }
+
+// killEncoderGroup does nothing: the job of the guardian ends its encoder with it.
+func killEncoderGroup(int) {}

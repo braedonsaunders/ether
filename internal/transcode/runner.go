@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,8 +85,22 @@ type ExecRunner struct{}
 // A media process has a hard lifetime ceiling even if a caller loses its session.
 const maxProcessLifetime = 24 * time.Hour
 
+// stopPatience is how long Run waits for the end of a program it has stopped. A kill
+// takes a moment. A graphics driver that doesn't let go of its process, or a guardian that
+// stands still, would hold the caller for ever.
+const stopPatience = 10 * time.Second
+
 // Start implements Runner.
 func (ExecRunner) Start(c Command) (Process, error) {
+	p, err := startExec(context.Background(), c)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// startExec starts c. ctx ends only the wait for its beginning.
+func startExec(starting context.Context, c Command) (*execProcess, error) {
 	path, err := exec.LookPath(c.Path)
 	if err != nil {
 		return nil, err
@@ -116,11 +131,11 @@ func (ExecRunner) Start(c Command) (Process, error) {
 	if out == nil {
 		out = io.Discard
 	}
-	writeMu := &sync.Mutex{}
-	output := &encoderOutput{dst: &synchronizedWriter{mu: writeMu, dst: out}, pid: make(chan int, 1)}
+	written := &outputLock{}
+	output := &encoderOutput{dst: &synchronizedWriter{lock: written, dst: out}, pid: make(chan int, 1)}
 	cmd.Stdout = output
 	if c.Stderr != nil {
-		cmd.Stderr = &synchronizedWriter{mu: writeMu, dst: c.Stderr}
+		cmd.Stderr = &synchronizedWriter{lock: written, dst: c.Stderr}
 	}
 	hideWindow(cmd)
 	var releaseMemory func()
@@ -143,7 +158,7 @@ func (ExecRunner) Start(c Command) (Process, error) {
 		return nil, err
 	}
 	control.Close()
-	p := &execProcess{cmd: cmd, lifetime: lifetime, done: make(chan struct{})}
+	p := &execProcess{cmd: cmd, lifetime: lifetime, output: written, patience: stopPatience, done: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(context.Background(), maxProcessLifetime)
 	go func() {
 		defer cancel()
@@ -171,6 +186,8 @@ func (ExecRunner) Start(c Command) (Process, error) {
 		default:
 		}
 		return nil, fmt.Errorf("transcode: encoder guardian failed: %w", p.err)
+	case <-starting.Done():
+		return nil, p.end(starting, c.Path)
 	}
 }
 
@@ -181,14 +198,13 @@ func (ExecRunner) Run(ctx context.Context, c Command) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p, err := (ExecRunner{}).Start(c)
+	p, err := startExec(ctx, c)
 	if err != nil {
 		return err
 	}
 	select {
 	case <-ctx.Done():
-		p.Stop()
-		return ctx.Err()
+		return p.end(ctx, c.Path)
 	case <-p.Done():
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -201,11 +217,13 @@ func (ExecRunner) Run(ctx context.Context, c Command) error {
 type execProcess struct {
 	cmd      *exec.Cmd
 	lifetime *os.File
-	pid      int
+	output   *outputLock
+	pid      int // 0 until it has begun
 	done     chan struct{}
 	state    *os.ProcessState // nil if the guardian could not end yet
 	err      error
 	stopOnce sync.Once
+	patience time.Duration // stopPatience
 	mu       sync.Mutex
 	paused   bool
 }
@@ -237,6 +255,11 @@ func (p *execProcess) Err() error {
 }
 
 func (p *execProcess) Stop() {
+	p.askToEnd()
+	<-p.done
+}
+
+func (p *execProcess) askToEnd() {
 	p.stopOnce.Do(func() {
 		select {
 		case <-p.done:
@@ -246,7 +269,50 @@ func (p *execProcess) Stop() {
 			_ = p.lifetime.Close()
 		}
 	})
-	<-p.done
+}
+
+// leftBehind is returned for a program that the system doesn't let go of. gone is closed
+// if it ever does.
+type leftBehind struct {
+	error
+	gone <-chan struct{}
+}
+
+func (e *leftBehind) Unwrap() error { return e.error }
+
+// end is Stop for a program whose caller must go on, and returns why ctx ended. When the
+// program does not end, the guardian is killed, and with it goes what it started. If the
+// system doesn't let go even then, the program is left behind (leftBehind): nothing that it
+// still writes arrives anywhere.
+func (p *execProcess) end(ctx context.Context, name string) error {
+	p.askToEnd()
+	if p.endsWithin(p.patience) {
+		return ctx.Err()
+	}
+	if p.pid > 0 {
+		killEncoderGroup(p.pid)
+	}
+	if p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	ended := p.endsWithin(p.patience)
+	p.output.close()
+	slog.Warn("transcode: a program did not end when it was stopped", "program", filepath.Base(name), "pid", p.pid, "ended_when_killed", ended)
+	if ended {
+		return ctx.Err()
+	}
+	return &leftBehind{ctx.Err(), p.done}
+}
+
+func (p *execProcess) endsWithin(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 func (p *execProcess) Pause() error {
@@ -299,12 +365,27 @@ func (p *execProcess) Resume() error {
 // Commands frequently combine stdout and stderr into a bytes.Buffer. Preserve
 // os/exec's serialization even though stdout includes a private PID handshake.
 type synchronizedWriter struct {
-	mu  *sync.Mutex
-	dst io.Writer
+	lock *outputLock
+	dst  io.Writer
 }
 
 func (w *synchronizedWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.lock.mu.Lock()
+	defer w.lock.mu.Unlock()
+	if w.lock.closed {
+		return len(p), nil
+	}
 	return w.dst.Write(p)
+}
+
+// outputLock is held while a program's output is passed on. Closed, nothing is any more.
+type outputLock struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (l *outputLock) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
 }

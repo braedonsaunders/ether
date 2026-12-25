@@ -3,12 +3,17 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -82,6 +87,82 @@ func TestEncoderGuardianOutputAndCancellation(t *testing.T) {
 	if err := (ExecRunner{}).Run(ctx, Command{Path: os.Args[0], Args: []string{"-test.run=^TestEncoderLifecycleHelper$"}}); err != context.DeadlineExceeded {
 		t.Fatalf("cancel: %v", err)
 	}
+}
+
+// A guardian that stands still can't be asked to end its program. Whoever runs a program
+// with a limit goes on all the same, and both are gone.
+func TestStoppedProgramEndsWithoutItsGuardian(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a process can't be made to stand still here")
+	}
+	t.Setenv("ETHER_TEST_ENCODER_MODE", "wait")
+	p, err := startExec(t.Context(), Command{Path: os.Args[0], Args: []string{"-test.run=^TestEncoderLifecycleHelper$"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := suspend(p.cmd.Process); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	p.patience = 100 * time.Millisecond
+	for err := error(&leftBehind{}); err != context.Canceled; err = p.end(ctx, "helper") {
+		if t.Context().Err() != nil {
+			t.Fatal("still there")
+		}
+	}
+	program, _ := os.FindProcess(p.pid)
+	for deadline := time.Now().Add(time.Minute); program.Signal(syscall.Signal(0)) == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the program goes on without its guardian")
+		}
+	}
+}
+
+// hangingRunner runs checks that the driver never lets go of.
+type hangingRunner struct {
+	Runner
+	runs int
+	gone chan struct{}
+}
+
+func (r *hangingRunner) Run(ctx context.Context, _ Command) error {
+	r.runs++
+	<-ctx.Done()
+	return (&execProcess{cmd: &exec.Cmd{}, output: &outputLock{}, patience: stopPatience, lifetime: os.NewFile(^uintptr(0), ""), done: r.gone}).end(ctx, "ffmpeg")
+}
+
+// A check whose program never ends gives its place back and says nothing about the card.
+// Nobody starts a second one while the first still lives.
+func TestCheckThatNeverEndsIsLeftBehind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hangs := &hangingRunner{gone: make(chan struct{})}
+		r := hardwareRunner{Runner: hangs, gate: &hardwareCapacity{}, log: slog.New(slog.DiscardHandler)}
+		d := hwDetector{runner: r, ffmpeg: "ffmpeg"}
+		check := func() (time.Duration, error) {
+			start := time.Now()
+			err := d.testRun(t.Context(), testEncodeArgs(AccelVideoToolbox, "h264_videotoolbox"))
+			return time.Since(start), err
+		}
+		if took, err := check(); !errors.Is(err, context.DeadlineExceeded) || took != 20*time.Second+2*stopPatience {
+			t.Fatalf("after %v: %v", took, err)
+		}
+		time.Sleep(time.Hour)
+		if took, err := check(); !endedWithoutAnswer(t.Context(), err) || took != 0 || hangs.runs != 1 {
+			t.Fatalf("beside the one that hangs, after %v, %d runs: %v", took, hangs.runs, err)
+		}
+		// A film may use the card.
+		film := Command{Args: []string{"-c:v", "h264_videotoolbox"}, hardwareTry: true}
+		if res, err := r.gate.acquire(t.Context(), film, r.log); err != nil {
+			t.Fatalf("a film: %v", err)
+		} else {
+			res.release()
+		}
+		close(hangs.gone)
+		if _, err := check(); !errors.Is(err, context.DeadlineExceeded) || hangs.runs != 2 {
+			t.Fatalf("after it has ended, %d runs: %v", hangs.runs, err)
+		}
+	})
 }
 
 // A session/cleanup lock must not be required to stop an owned process. Use the
