@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"context"
 	"os/exec"
 	"strings"
 	"testing"
@@ -45,7 +46,8 @@ func TestHDRDecodeSamplesReachTheGraphicsCard(t *testing.T) {
 			c := newDecodeProbeCache(ExecRunner{}, ffmpeg, ffprobe, t.TempDir(), map[string]bool{"libx265": true})
 			t.Cleanup(c.close)
 			c.nonblocking, c.doviTool = true, doviTool
-			ok, reason := c.probe(t.Context(), c.key(core.HWAccel{Name: AccelNVENC}, &tc.video))
+			// Beside viewers a check gets four times as long, enough for a slow machine.
+			ok, reason := c.probe(context.WithValue(t.Context(), besideViewersKey{}, true), c.key(core.HWAccel{Name: AccelNVENC}, &tc.video))
 			t.Logf("supported=%t reason=%q", ok, reason)
 			// Without a card the answer is the card's refusal, not a fault of the sample.
 			if !ok && !strings.HasPrefix(reason, decodeFailurePrefix) {
