@@ -757,6 +757,9 @@ func (m *ownerMediUX) Apply(ctx context.Context, owner int64, req admin.MediUXAp
 	if !errors.Is(err, core.ErrNotFound) {
 		return nil, mediuxOperationError(err, nil)
 	}
+	if art := m.app.artwork; art.OwnerEnabled != nil && !art.OwnerEnabled() {
+		return nil, mediuxOperationError(artworkservice.ErrOwnerPostersOff, nil)
+	}
 	p, err := m.previewStore.LoadMediUXPreview(ctx, owner, req.PreviewID)
 	if err != nil {
 		return nil, mediuxOperationError(err, nil)
@@ -841,6 +844,8 @@ func addMediuxCredit(wire map[string]any, asset mediux.Asset, parent mediux.Ref,
 
 func mediuxOperationError(err error, conflicts []artworkservice.MediUXConflict) error {
 	switch {
+	case errors.Is(err, artworkservice.ErrOwnerPostersOff):
+		return admin.MediUXHTTPError{Status: http.StatusConflict, Code: "posters_off", Message: "PosterFlow is turned off in Integrations. Ether keeps your own posters only while it is on."}
 	case errors.Is(err, artworkservice.ErrMediUXExpired):
 		return admin.MediUXHTTPError{Status: http.StatusGone, Code: "preview_expired", Message: "This preview expired. Open it again to continue."}
 	case errors.Is(err, artworkservice.ErrMediUXChanged):

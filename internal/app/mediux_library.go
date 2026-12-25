@@ -110,7 +110,7 @@ func (m *ownerMediUX) MediUXLibraryUpdate(ctx context.Context, owner int64, id, 
 		switch action {
 		case "apply":
 			if art.OwnerEnabled != nil && !art.OwnerEnabled() {
-				return nil, core.ErrNotAvailable
+				return nil, mediuxOperationError(artworkservice.ErrOwnerPostersOff, nil)
 			}
 			if m.app.cfg.Read().MediUX.Disabled {
 				return nil, admin.ErrMediUXDisabled
@@ -261,7 +261,7 @@ func (m *ownerMediUX) workMediUXLibrary(ctx context.Context, pace func(context.C
 	case job.Phase == "reverting":
 		err = m.revertMediUXLibrary(ctx, work.Owner, &job)
 	case job.Started && art.OwnerEnabled != nil && !art.OwnerEnabled():
-		err = core.ErrNotAvailable
+		err = artworkservice.ErrOwnerPostersOff
 	default:
 		var finish func()
 		var remote context.Context

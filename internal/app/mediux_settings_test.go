@@ -137,6 +137,20 @@ func TestMediUXIntegrationPausesRemoteWorkAndRetainsArtwork(t *testing.T) {
 		t.Fatalf("preview = %+v, %v", preview, err)
 	}
 	applyBody := fmt.Sprintf(`{"previewId":%q,"assetIds":[%q],"autoSync":true}`, preview.PreviewID, preview.Assets[0].ID)
+	// While the owner's own posters are off, nobody would see the picture. Apply
+	// says so instead of blaming MediUX, and downloads nothing (#2024).
+	posters := func(on bool) {
+		t.Helper()
+		request(http.MethodPut, "/config/posters", fmt.Sprintf(`{"ownerEnabled":%t}`, on), http.StatusOK)
+	}
+	posters(false)
+	if raw := request(http.MethodPost, root+"/apply", applyBody, http.StatusConflict); !bytes.Contains(raw, []byte(`"code":"posters_off"`)) || !bytes.Contains(raw, []byte("PosterFlow")) {
+		t.Fatalf("apply with the owner's posters off: %s", raw)
+	}
+	if transport.imageCalls.Load() != 0 {
+		t.Fatal("a picture was downloaded although it can't be kept")
+	}
+	posters(true)
 	if raw := request(http.MethodPost, root+"/apply", applyBody, http.StatusOK); !bytes.Contains(raw, []byte(`"autoSync":false`)) {
 		t.Fatalf("legacy apply can still enable automatic sync: %s", raw)
 	}
