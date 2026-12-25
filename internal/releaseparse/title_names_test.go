@@ -59,7 +59,8 @@ func TestTitleNames(t *testing.T) {
 	}
 	for name, want := range map[string]bool{
 		"": true, "9f8a7b6c5d4e3f2a1b0c": true, "S01E02.mkv": true, "1080p.x264": true, "0012": true, "Season 01": true, "Season 1": true, "Staffel 2": true,
-		"CD1": true, "Disc 2": true, "Glass.Harbour.S01.1080p": false, "Up.2009.1080p": false, "downloads": false, "Glass Harbour": false,
+		"CD1": true, "Disc 2": true, "Episode 01.mkv": true, "Part 2": true, "Vol. 3": true, "Special 01.mkv": true, "OVA": true, "Track 07": true, "Title 01.mkv": true,
+		"Video.mkv": true, "file1.mkv": true, "Bonus": true, "Extras": true, "Special Glass": false, "Glass.Harbour.S01.1080p": false, "Up.2009.1080p": false, "downloads": false, "Glass Harbour": false,
 	} {
 		if got := SaysNoTitle(name); got != want {
 			t.Errorf("%q: %t", name, got)
