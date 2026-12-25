@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sync"
@@ -82,6 +83,12 @@ func (m *Manager) emitEventContext(ctx context.Context, kind string, s *session,
 			if events.DetailedPlaybackFailure(err) {
 				ev.Session.AttemptOutcome = events.PlaybackStartOutcome("playback", err, s.title, ev.Error, &s.user)
 				ev.Error = ev.Session.AttemptOutcome.Detail
+			}
+			if kind == "error" && ev.Session.AttemptOutcome.State == core.AttemptEmpty &&
+				((ev.Session.Experience != nil && ev.Session.Experience.Pictured) || ev.Session.Watched > 0) {
+				ev.Session.AttemptOutcome.State = core.AttemptFailed
+				ev.Session.AttemptOutcome.Code = "source_unavailable"
+				ev.Session.AttemptOutcome.Detail = cmp.Or(ev.Error, "the media source is temporarily unavailable")
 			}
 		}
 	}
