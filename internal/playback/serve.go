@@ -581,7 +581,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				// client may never repeat. This path does not return a
 				// retryable error, so arm the same bounded recovery the
 				// recoverable path uses: a client that stops requesting
-				// still ends or restarts within two windows (issue #169).
+				// still ends or restarts within four windows (issue #169).
 				m.limitDirectRetry(s, g, at)
 			}
 			if err != nil && !errors.Is(err, errRequireRemux) && ctx.Err() == nil {
@@ -711,6 +711,12 @@ func (m *Manager) limitDirectRetryAfter(s *session, g *generation, at, delay tim
 		return g.retryPending && g.retryEpoch == epoch && !g.retired
 	}
 	go func() {
+		// A film that has begun outlasts three of these windows, as it does a refusal:
+		// another copy is looked for in each, and without one the source may come back.
+		windows := 3
+		if s.mediaBytes.Load() == 0 {
+			windows = 1
+		}
 		// One spent stall grace re-waits in this goroutine rather than
 		// re-arming through limitDirectRetryAfter: capturing one epoch at
 		// arm time keeps the epoch guarantee, so a read that progresses
@@ -729,11 +735,16 @@ func (m *Manager) limitDirectRetryAfter(s *session, g *generation, at, delay tim
 			}
 			g.noteReadFailure(core.ErrSourceUnavailable)
 			ctx, cancel := context.WithTimeout(g.ctx, 25*time.Second)
-			res, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: "media source unavailable", stillNeeded: pending, strictDirect: true, stallRecovery: true})
+			res, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: "media source unavailable", stillNeeded: pending, strictDirect: true, stallRecovery: true, quietFailure: windows > 1})
 			continued := err == nil && res == g && pending()
 			if err != nil && !errors.Is(err, errRequireRemux) && pending() {
-				m.emitEvent("error", s, err)
-				m.Stop(s.id)
+				windows--
+				if continued = windows > 0 && !permanentSourceFailure(g.sourceFailure()); continued {
+					m.log.Info("no other copy; the source may come back", "session", s.id, "release", g.releaseID(), "err", err)
+				} else {
+					m.emitEvent("error", s, err)
+					m.Stop(s.id)
+				}
 			}
 			cancel()
 			if !continued {

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // A TorBox CDN edge can collapse for tens of seconds on a fully cached
@@ -111,6 +113,40 @@ func TestStallReadBudgetContinuationArmsWatchdog(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("stalled session with a silent client never terminated")
+}
+
+// A server that answers with errors for longer than one window: a film that has begun
+// is still there when it serves again, and ends when it doesn't. A broken file ends it
+// at once.
+func TestDirectOutageOfAFilmThatHasBegun(t *testing.T) {
+	const window = 25 * time.Second
+	for _, tc := range []struct {
+		name    string
+		failure error
+		lives   time.Duration
+	}{{"errors", core.ErrSourceUnavailable, 3 * window}, {"a broken file", core.ErrArticleCorrupt, window}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 200000, 100*time.Second)}, []string{"A"})
+				ps := h.prepare(owner, movieKey, "outage")
+				s := h.m.lookup(ps.ID)
+				g := s.current()
+				<-g.indexReady
+				g.src = pausedRetrySource{g.src} // no grace for a stalled read
+				s.mediaBytes.Store(1)
+				g.noteReadFailure(tc.failure)
+				h.m.limitDirectRetryAfter(s, g, 30*time.Second, window)
+				time.Sleep(tc.lives - time.Second)
+				if _, ok := h.m.Session(ps.ID); !ok {
+					t.Fatal("the film ended while its server may still come back")
+				}
+				time.Sleep(2 * time.Second)
+				if _, ok := h.m.Session(ps.ID); ok {
+					t.Fatal("a film without a source goes on")
+				}
+			})
+		})
+	}
 }
 
 // A successful read between the grace windows must retire the watchdog
