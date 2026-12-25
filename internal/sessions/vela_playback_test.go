@@ -103,7 +103,7 @@ func TestVelaPlaybackScopedEventsAcrossNodes(t *testing.T) {
 				if ev.Type != step.kind || ev.PlaybackID != "tune" || ev.SessionID != "public" || ev.Session.Device.ID != "tv" || ev.Session.MediaPath != "" || ev.Session.Device.Client != "" {
 					t.Fatalf("unexpected event %+v", ev)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(mustCome):
 				t.Fatalf("missing %s", step.kind)
 			}
 		}
@@ -192,7 +192,7 @@ func TestVelaPlaybackBrokerLifecycleUsesPublicAndSourceIDs(t *testing.T) {
 				if event.Type != kind || event.SessionID != opened.ID || event.PlaybackID != binding.SourceID || event.Session.Device.ID != binding.DeviceID {
 					t.Fatalf("unexpected %s event %+v for binding %+v", kind, event, binding)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(mustCome):
 				t.Fatalf("missing %s for %+v", kind, binding)
 			}
 		}
@@ -204,7 +204,7 @@ func TestVelaPlaybackBrokerLifecycleUsesPublicAndSourceIDs(t *testing.T) {
 			return b.Report(ctx, access, opened.ID, frontend.Timeline{State: "playing", Position: time.Minute, Sequence: 1})
 		}
 		err = report()
-		for deadline := time.Now().Add(10 * time.Second); errors.Is(err, frontend.ErrSessionBusy) && time.Now().Before(deadline); err = report() {
+		for deadline := time.Now().Add(mustCome); errors.Is(err, frontend.ErrSessionBusy) && time.Now().Before(deadline); err = report() {
 			time.Sleep(time.Millisecond)
 		}
 		if err != nil {
@@ -214,7 +214,7 @@ func TestVelaPlaybackBrokerLifecycleUsesPublicAndSourceIDs(t *testing.T) {
 		if target.item == blockedItem {
 			select {
 			case <-hookEntered:
-			case <-time.After(time.Second):
+			case <-time.After(mustCome):
 				t.Fatal("timeline hook did not start")
 			}
 			b.mu.Lock()
@@ -231,7 +231,7 @@ func TestVelaPlaybackBrokerLifecycleUsesPublicAndSourceIDs(t *testing.T) {
 			close(releaseHook)
 			select {
 			case <-timelineDone:
-			case <-time.After(time.Second):
+			case <-time.After(mustCome):
 				t.Fatal("timeline worker did not finish")
 			}
 			select {

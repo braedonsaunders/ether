@@ -91,7 +91,7 @@ func TestCanceledStreamStartReleasesEncoder(t *testing.T) {
 	}()
 	select {
 	case <-transcoder.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("start did not enter transcoder")
 	}
 	cancel()
@@ -101,7 +101,7 @@ func TestCanceledStreamStartReleasesEncoder(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("start error %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("canceled start did not finish")
 	}
 	if len(transcoder.sessions) != 0 {

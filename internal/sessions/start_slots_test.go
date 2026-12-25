@@ -48,7 +48,7 @@ func TestStreamStartAdmissionIsBoundedAndReleasedOnCancellation(t *testing.T) {
 	}()
 	select {
 	case <-transcoder.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("start did not enter transcoder")
 	}
 	_, err = b.StartStream(ctx, secondAccess, second.ID, frontend.StreamRequest{Format: frontend.StreamDirect})
@@ -66,7 +66,7 @@ func TestStreamStartAdmissionIsBoundedAndReleasedOnCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled start: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("start did not finish")
 	}
 	if len(transcoder.sessions) != 0 {

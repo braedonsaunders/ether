@@ -119,7 +119,7 @@ func TestSiloSampleDurableOutcomes(t *testing.T) {
 	}()
 	select {
 	case <-progress.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("receipt transaction did not enter")
 	}
 	stopped := make(chan error, 1)

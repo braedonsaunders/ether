@@ -111,7 +111,7 @@ func TestLazyLongTransferHeartbeat(t *testing.T) {
 			}()
 			select {
 			case <-pb.started:
-			case <-time.After(5 * time.Second):
+			case <-time.After(mustCome):
 				t.Fatal("transfer did not start")
 			}
 			hash := lazyHash(path[len("/sessions/lazy/") : len(path)-len("/file")])
@@ -119,10 +119,10 @@ func TestLazyLongTransferHeartbeat(t *testing.T) {
 				clock.Add(int64((30 * time.Minute) / time.Millisecond))
 				select {
 				case ticks <- now():
-				case <-time.After(5 * time.Second):
+				case <-time.After(mustCome):
 					t.Fatal("heartbeat stopped")
 				}
-				deadline := time.Now().Add(5 * time.Second)
+				deadline := time.Now().Add(mustCome)
 				for {
 					var expiry int64
 					if err := db.QueryRow(`SELECT expires FROM sessions_lazy_streams WHERE hash=?`, hash).Scan(&expiry); err == nil && expiry >= now().Add(time.Hour).UnixMilli() {
@@ -152,7 +152,7 @@ func TestLazyLongTransferHeartbeat(t *testing.T) {
 				ticks <- now()
 				select {
 				case <-pb.cancelled:
-				case <-time.After(5 * time.Second):
+				case <-time.After(mustCome):
 					t.Fatal("revocation did not cancel transfer")
 				}
 				<-finished
@@ -162,7 +162,7 @@ func TestLazyLongTransferHeartbeat(t *testing.T) {
 				ticks <- now()
 				select {
 				case <-pb.cancelled:
-				case <-time.After(5 * time.Second):
+				case <-time.After(mustCome):
 					t.Fatal("policy change did not cancel transfer")
 				}
 				<-finished
@@ -174,7 +174,7 @@ func TestLazyLongTransferHeartbeat(t *testing.T) {
 				ticks <- now()
 				select {
 				case <-pb.cancelled:
-				case <-time.After(5 * time.Second):
+				case <-time.After(mustCome):
 					t.Fatal("database failure did not cancel transfer")
 				}
 				<-finished
@@ -186,7 +186,7 @@ func TestLazyLongTransferHeartbeat(t *testing.T) {
 				close(pb.release)
 				select {
 				case <-finished:
-				case <-time.After(3 * time.Second):
+				case <-time.After(mustCome):
 					t.Fatal("uncancellable dependency blocked request teardown")
 				}
 				b.mu.Lock()
@@ -207,7 +207,7 @@ func TestLazyLongTransferHeartbeat(t *testing.T) {
 				}
 				select {
 				case <-pb.cancelled:
-				case <-time.After(5 * time.Second):
+				case <-time.After(mustCome):
 					t.Fatal("stopping session did not cancel transfer")
 				}
 				<-finished

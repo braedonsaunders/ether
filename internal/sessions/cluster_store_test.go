@@ -239,7 +239,7 @@ func TestClusterBrokerListsStopsAndOrdersReportsAcrossNodes(t *testing.T) {
 		if event.Command == nil || event.Command.Kind != frontend.CommandPause {
 			t.Fatalf("remote command %+v", event)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("remote command not delivered")
 	}
 	if err := b.Stop(ctx, owner, s.ID); err != nil {

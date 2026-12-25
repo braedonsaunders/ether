@@ -82,7 +82,7 @@ func TestServingRequestWaitsForStalledReader(t *testing.T) {
 	}()
 	select {
 	case <-playback.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("reader did not start")
 	}
 	stopped := make(chan struct{})
@@ -102,7 +102,7 @@ func TestServingRequestWaitsForStalledReader(t *testing.T) {
 	close(playback.release)
 	select {
 	case <-stopped:
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("stop did not return after the reader finished")
 	}
 	select {
@@ -110,7 +110,7 @@ func TestServingRequestWaitsForStalledReader(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("serve status %d", code)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("serve did not return")
 	}
 }

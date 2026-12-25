@@ -211,7 +211,7 @@ func TestLANLazyStreamsBindPeerViewerAndPolicy(t *testing.T) {
 	unlock()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("retry worker did not finish")
 	}
 	if len(pb.Sessions()) != 0 {
@@ -232,7 +232,7 @@ func TestLANLazyStreamsBindPeerViewerAndPolicy(t *testing.T) {
 	}()
 	select {
 	case <-pb.started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(mustCome):
 		close(pb.finish)
 		t.Fatal("new session did not begin serving")
 	}
@@ -273,14 +273,14 @@ func TestLANLazyStreamsBindPeerViewerAndPolicy(t *testing.T) {
 	go func() { broker.Close(ctx); close(closed) }()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(mustCome):
 		unlock()
 		t.Fatal("shutdown did not cancel cleanup worker")
 	}
 	unlock()
 	select {
 	case <-closed:
-	case <-time.After(3 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("shutdown did not finish")
 	}
 	if len(pb.Sessions()) != 0 {

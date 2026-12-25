@@ -48,7 +48,7 @@ func TestCommandAuthorizationAndTargetedDelivery(t *testing.T) {
 			if e.Type != "SessionStarted" {
 				t.Fatalf("initial event %+v", e)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Fatal("missing initial lifecycle event")
 		}
 	}
@@ -75,7 +75,7 @@ func TestCommandAuthorizationAndTargetedDelivery(t *testing.T) {
 		if got.Command == nil || got.Command.Kind != frontend.CommandSeek || got.Command.Position != time.Minute || got.ActorViewerID != viewer.ID {
 			t.Fatalf("command %+v", got)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("missing target command")
 	}
 	select {
@@ -83,7 +83,7 @@ func TestCommandAuthorizationAndTargetedDelivery(t *testing.T) {
 		if got.Command == nil || got.Command.Kind != frontend.CommandSeek {
 			t.Fatalf("device command %+v", got)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("pre-playback socket missed command")
 	}
 	for _, ch := range []<-chan frontend.Event{other, wrongSurface, otherDevice} {
@@ -101,7 +101,7 @@ func TestCommandAuthorizationAndTargetedDelivery(t *testing.T) {
 		if got.Command == nil || got.Command.Kind != frontend.CommandStop || got.ActorViewerID != 1 {
 			t.Fatalf("stop %+v", got)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("missing stop command")
 	}
 	list, err := b.Sessions(ctx, frontend.SessionAccess{Viewer: viewer})

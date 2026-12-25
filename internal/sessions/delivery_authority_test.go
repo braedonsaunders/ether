@@ -65,7 +65,7 @@ func TestExpiredDeliveryAuthorityDoesNotBlockPlayback(t *testing.T) {
 	if _, err = b.StartStream(ctx, frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "silo"}, session.ID, frontend.StreamRequest{Format: frontend.StreamDirect}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(mustCome)
 	var row deliveryAuthority
 	var ok bool
 	for {
@@ -167,7 +167,7 @@ func testDeliveryAuthority(t *testing.T, db *sql.DB) {
 	var original deliveryAuthority
 	var ok bool
 	var err error
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(mustCome)
 	for {
 		original, ok, err = lookupDeliveryAuthority(ctx, db, viewer.ID, int64(item), "jellyfin", device.ID)
 		if err != nil || (ok && original.SessionID == "client-a" && original.ReleaseID != "" && original.Token > 0) || time.Now().After(deadline) {
@@ -188,7 +188,7 @@ func testDeliveryAuthority(t *testing.T, db *sql.DB) {
 	}
 	openStream(first, "client-b")
 	var newer deliveryAuthority
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(mustCome)
 	for {
 		newer, ok, err = lookupDeliveryAuthority(ctx, db, viewer.ID, int64(item), "jellyfin", device.ID)
 		if err != nil || (ok && newer.SessionID == "client-b" && newer.Token > original.Token) || time.Now().After(deadline) {

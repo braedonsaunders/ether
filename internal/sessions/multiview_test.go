@@ -543,7 +543,7 @@ func (l *barrierMultiviewLive) TuneMedia(ctx context.Context, v *core.Viewer, ch
 }
 
 func TestMultiviewParallelTileOpensDoNotSerializeOnDeviceGate(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), mustCome)
 	defer cancel()
 
 	var mu sync.Mutex
@@ -781,7 +781,7 @@ func TestMultiviewCleanupStoppedLiveRetiresIdleTileAndMediaRefreshesGroupTTL(t *
 		if ev.Type != "SessionStopped" || ev.SessionID != s0.ID {
 			t.Fatalf("unexpected event: %+v", ev)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("timed out waiting for SessionStopped on reaped tile 0")
 	}
 

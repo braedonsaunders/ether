@@ -141,13 +141,13 @@ func testXtreamOfflineRoutesThroughRealBroker(t *testing.T, deviceCap int) {
 		cancelHeld()
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Error("held response did not exit")
 		}
 	}()
 	select {
 	case <-pb.started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("file did not start")
 	}
 	livePath := fmt.Sprintf("/xtream/live/%s/%s/%d.m3u8", frontend.XtreamUsername(password), password, channel)

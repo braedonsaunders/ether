@@ -313,7 +313,7 @@ func TestTrickplayBlockedRevisionDoesNotBlockStop(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		close(src.unblock)
 		<-ensured
 		t.Fatal("Stop waited for filesystem revision")

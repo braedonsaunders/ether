@@ -57,7 +57,7 @@ func TestSourceHistoryRealStateAdvancesOnlyOnAcceptedSamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(mustCome)
 	var got *core.PlaybackSourceHistory
 	for time.Now().Before(deadline) {
 		got, err = history.LastSource(ctx, viewer.ID, key)
@@ -78,7 +78,7 @@ func TestSourceHistoryRealStateAdvancesOnlyOnAcceptedSamples(t *testing.T) {
 	}
 	waitCodec := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(mustCome)
 		for time.Now().Before(deadline) {
 			got, err := history.LastSource(ctx, viewer.ID, key)
 			if err != nil {
@@ -273,7 +273,7 @@ func TestSourceHistoryRecordsOnlyAcceptedSamplesAndAuthorizedStop(t *testing.T) 
 			if source.ReleaseID != "actual" {
 				t.Fatalf("opened source: %+v", source)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Fatal("playback start did not record the opened file")
 		}
 		return s
@@ -292,7 +292,7 @@ func TestSourceHistoryRecordsOnlyAcceptedSamplesAndAuthorizedStop(t *testing.T) 
 		if source.ReleaseID != "actual" {
 			t.Fatalf("accepted source: %+v", source)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("accepted source not persisted")
 	}
 	if err := b.Report(ctx, access, session.ID, report); err != nil {
@@ -303,7 +303,7 @@ func TestSourceHistoryRecordsOnlyAcceptedSamplesAndAuthorizedStop(t *testing.T) 
 	}
 	select {
 	case <-history.writes:
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("stop source missing")
 	}
 	session = open()
@@ -334,7 +334,7 @@ func TestSourceHistoryRecordsOnlyAcceptedSamplesAndAuthorizedStop(t *testing.T) 
 		if source.ReleaseID != "barrier" {
 			t.Fatalf("duplicate or unauthorized cleanup wrote history: %+v", source)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("history worker did not reach barrier")
 	}
 }
