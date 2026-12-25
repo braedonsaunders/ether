@@ -2244,10 +2244,11 @@ A library's **Rules** tab controls which titles Ether exposes to your apps.
 Add ordered rules that show or hide titles, choose movies, TV, or both, and
 combine conditions with **All** or **Any**. The first matching rule wins, and
 **Everything else** sets what no rule matches. A hidden title leaves browsing,
-search, recommendations and collections, and no app can start it. What is playing
-when you add the rule plays on. To keep titles out of
-browsing without hiding them from search, set a hide rule to **Hide from
-browsing only**: matching titles leave library browsing, Home and hub rows,
+search, recommendations and collections, and no app can start it. What Vela is
+playing when you add the rule plays on, and so does a stream link that is open;
+an app that asks Ether again for each part of a file can stop there. To keep
+titles out of browsing without hiding them from search, set a hide rule to
+**Hide from browsing only**: matching titles leave library browsing, Home and hub rows,
 recommendations, New Releases, Trending and catalogue collections, but anyone
 can still search for them, open them and play them. For example, **Hide ·
 Country is not United States · Browsing only** keeps discovery to US titles
