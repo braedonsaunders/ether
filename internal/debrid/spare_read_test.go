@@ -104,7 +104,13 @@ func newSpareRig(t *testing.T, provider string, more ...string) *spareRig {
 // rest waits until no read of the film is in work.
 func (r *spareRig) rest(t *testing.T) {
 	t.Helper()
-	if !waitUntil(10*time.Second, func() bool { return len(r.src.f.conns) == 0 && r.eng.mediaGate.idle() && r.eng.gate.idle() }) {
+	if !waitUntil(10*time.Second, func() bool {
+		f := r.src.f
+		f.bmu.Lock()
+		runs := f.runCount
+		f.bmu.Unlock()
+		return runs == 0 && len(f.conns) == 0 && r.eng.mediaGate.idle() && r.eng.gate.idle()
+	}) {
 		t.Fatal("the film does not come to rest")
 	}
 }
@@ -132,10 +138,11 @@ func (r *spareRig) state(t *testing.T) string {
 	t.Helper()
 	p, _ := r.src.f.payload()
 	e, f, account := r.eng, r.src.f, r.eng.svc.entryByID(p.Provider)
-	for _, mu := range []*sync.Mutex{&e.mu, &f.mu, &e.gate.mu, &e.mediaGate.mu, &e.limit.mu, &e.providerMedia.mu, &e.torBoxMedia.mu, &e.backoff.mu, &e.mediaPauseMu, &account.mu} {
+	for _, mu := range []*sync.Mutex{&f.bmu, &e.mu, &f.mu, &e.gate.mu, &e.mediaGate.mu, &e.limit.mu, &e.providerMedia.mu, &e.torBoxMedia.mu, &e.backoff.mu, &e.mediaPauseMu, &account.mu} {
 		mu.Lock()
 		defer mu.Unlock()
 	}
+	_ = r.src.SourceDelivery() // what a read of the film noted last under its own lock
 	var out strings.Builder
 	dump := dumper{out: &out, seen: map[uintptr]bool{}}
 	dump.write("engine", reflect.ValueOf(e).Elem())
