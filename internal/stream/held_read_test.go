@@ -3,6 +3,7 @@ package stream
 import (
 	"bytes"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/archive/archivetest"
@@ -146,8 +147,9 @@ func TestHeldReadInArchives(t *testing.T) {
 }
 
 // While the volumes between the first and the last are still unknown, the
-// layout holds a marker for them. Finding them out replaces the layout and
-// takes the gap away, in one step.
+// layout holds a marker for them, or a guess where their bytes are. Finding
+// them out replaces the layout, takes the gap away and makes them checked, in
+// one step.
 func TestHeldReadWhileAnArchiveIsResolved(t *testing.T) {
 	f := newFakeFetcher()
 	video := mkvBytes(21, 3_000_000)
@@ -164,21 +166,30 @@ func TestHeldReadWhileAnArchiveIsResolved(t *testing.T) {
 		t.Fatal("no gap to resolve")
 	}
 	marked := p.lay
+	guess := &layout{version: known.version, size: known.size, ext: slices.Clone(known.ext)}
+	for i := range guess.ext {
+		guess.ext[i].off++
+	}
+	checked, open := p.verified, make([]bool, len(p.verified))
+	p.uniformRAR = false
 	p.mu.Unlock()
+	want := known.pieces(1_200_000, 100_000)
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
-		for gap := false; ; gap = !gap {
+		for step := 0; ; step = (step + 1) % 4 {
 			select {
 			case <-stop:
 				return
 			default:
 			}
 			p.mu.Lock()
-			if p.rarGap = gap; gap {
-				p.lay = marked
-			} else {
-				p.lay = known
+			p.rarGap, p.lay, p.verified = false, known, checked
+			switch step {
+			case 0:
+				p.rarGap, p.lay = true, marked
+			case 2:
+				p.lay, p.verified = guess, open
 			}
 			p.mu.Unlock()
 		}
@@ -187,10 +198,9 @@ func TestHeldReadWhileAnArchiveIsResolved(t *testing.T) {
 		close(stop)
 		<-stopped
 	}()
-	for range 20_000 {
-		lay, end := p.heldLayout(1_200_000, 1_300_000)
-		if lay == marked && end > 1_200_000 {
-			t.Fatal("the marker for unknown volumes was taken for the video")
+	for range 50_000 {
+		if got := p.heldPieces(1_200_000, 1_300_000); len(got) != 0 && !slices.Equal(got, want) {
+			t.Fatalf("a guess or a marker was taken for the video: %+v, want %+v", got, want)
 		}
 	}
 }

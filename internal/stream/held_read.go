@@ -27,14 +27,7 @@ func (s *source) heldSlots(off, n int64, walk func(heldSlot) bool) {
 		s.plan.encrypted != nil || len(s.plan.sub) > 0 || len(s.plan.spans) > 0 {
 		return
 	}
-	layout, end := s.plan.heldLayout(off, off+min(n, s.plan.size-off))
-	if layout == nil {
-		return
-	}
-	for _, pc := range layout.pieces(off, end-off) {
-		if !s.plan.isVerified(pc.vol) {
-			return
-		}
+	for _, pc := range s.plan.heldPieces(off, off+min(n, s.plan.size-off)) {
 		file := s.plan.vols[pc.vol]
 		next, stop := pc.off, pc.off+pc.n
 		for _, slot := range file.slotsFor(pc.off, pc.n) {
