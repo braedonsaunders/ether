@@ -22,16 +22,15 @@ type heldSlot struct {
 // encrypted and nested archives, unchecked volumes, clips joined in one
 // timeline. walk returns whether to go on.
 func (s *source) heldSlots(off, n int64, walk func(heldSlot) bool) {
-	cache, ok := s.e.cache.(interface{ HasIndexedSegment(string, int) bool })
+	cache, ok := s.e.cache.(core.HeldSegments)
 	if !ok || s.releaseID == "" || s.ctx.Err() != nil || off < 0 || off >= s.plan.size || n <= 0 ||
 		s.plan.encrypted != nil || len(s.plan.sub) > 0 || len(s.plan.spans) > 0 {
 		return
 	}
-	layout := s.plan.layout()
+	layout, end := s.plan.heldLayout(off, off+min(n, s.plan.size-off))
 	if layout == nil {
 		return
 	}
-	end := s.plan.beforeRARGap(off, off+min(n, s.plan.size-off))
 	for _, pc := range layout.pieces(off, end-off) {
 		if !s.plan.isVerified(pc.vol) {
 			return
@@ -66,17 +65,28 @@ func (s *source) HeldFrom(off, limit int64) (n int64) {
 	return n
 }
 
+// HeldParts implements core.HeldReaderAt.
+func (s *source) HeldParts() int {
+	if cache, ok := s.e.cache.(core.HeldSegments); ok {
+		return cache.IndexedSegments(s.releaseID)
+	}
+	return 0
+}
+
 // ReadHeldAtContext implements core.HeldReaderAt. It has no way to a Usenet
 // server: an article that is gone by now ends the read.
 func (s *source) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (n int, err error) {
 	if off >= s.plan.size {
 		return 0, io.EOF
 	}
+	cache, _ := s.e.cache.(core.HeldSegments)
 	s.heldSlots(off, int64(len(p)), func(h heldSlot) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		seg, ok := s.e.cachedSegment(ctx, s.releaseID, h.file.cacheSlot(h.slot), h.file, h.slot)
+		seg, ok := decodeCachedSegment(func(slot int) ([]byte, bool) {
+			return cache.ReadIndexedSegment(s.releaseID, slot)
+		}, h.file.cacheSlot(h.slot), h.file, h.slot)
 		if !ok || h.begin < seg.begin || h.end > seg.end() {
 			return false
 		}

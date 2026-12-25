@@ -242,6 +242,10 @@ func (p *plan) hasRARGap() bool {
 func (p *plan) beforeRARGap(from, to int64) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.beforeRARGapLocked(from, to)
+}
+
+func (p *plan) beforeRARGapLocked(from, to int64) int64 {
 	if !p.rarGap {
 		return to
 	}
@@ -251,6 +255,15 @@ func (p *plan) beforeRARGap(from, to int64) int64 {
 		return to
 	}
 	return min(to, max(from, gap.inner))
+}
+
+// heldLayout returns the layout and the end of what it knows of [from, to).
+// Both belong together: resolving an archive replaces the layout and takes the
+// gap away in one step.
+func (p *plan) heldLayout(from, to int64) (*layout, int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lay, p.beforeRARGapLocked(from, to)
 }
 
 func (p *plan) buildLocked(version int) (*layout, error) {

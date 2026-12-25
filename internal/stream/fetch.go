@@ -1392,7 +1392,13 @@ func encodeSpanRef(target int, s *segData) []byte {
 // slot's range. A rejected entry is a cache miss and a successful fetch
 // replaces it through the normal persistence path.
 func (e *Engine) cachedSegment(ctx context.Context, cacheID string, global int, pf *postedFile, i int) (*segData, bool) {
-	b, ok := core.GetCachedSegment(ctx, e.cache, cacheID, global)
+	return decodeCachedSegment(func(slot int) ([]byte, bool) {
+		return core.GetCachedSegment(ctx, e.cache, cacheID, slot)
+	}, global, pf, i)
+}
+
+func decodeCachedSegment(get func(slot int) ([]byte, bool), global int, pf *postedFile, i int) (*segData, bool) {
+	b, ok := get(global)
 	if !ok {
 		return nil, false
 	}
@@ -1406,7 +1412,7 @@ func (e *Engine) cachedSegment(ctx context.Context, cacheID string, global int, 
 			(target >= pf.segBase+listed && target < pf.cacheSlot(listed)) {
 			return nil, false
 		}
-		b, ok = core.GetCachedSegment(ctx, e.cache, cacheID, target)
+		b, ok = get(target)
 		if !ok {
 			return nil, false
 		}

@@ -18,6 +18,7 @@ func quietEngine(t *testing.T, f core.ArticleFetcher, cache core.SegmentCache) *
 
 type heldCheck struct {
 	t    *testing.T
+	disk *segcache.Cache
 	f    *fakeFetcher
 	src  *source
 	data []byte
@@ -33,7 +34,7 @@ func (c heldCheck) fetch(off, n int64) {
 
 func (c heldCheck) held(what string, off, length, want int64) {
 	c.t.Helper()
-	before := c.f.totalCalls()
+	before, used := c.f.totalCalls(), c.disk.Metrics()
 	if got := c.src.HeldFrom(off, length); got != want {
 		c.t.Errorf("%s: %d bytes held from %d, want %d", what, got, off, want)
 	}
@@ -47,6 +48,9 @@ func (c heldCheck) held(what string, off, length, want int64) {
 	}
 	if n := c.f.totalCalls() - before; n != 0 {
 		c.t.Errorf("%s: %d articles asked for", what, n)
+	}
+	if now := c.disk.Metrics(); now != used {
+		c.t.Errorf("%s: counts as use of the disk cache: %+v, was %+v", what, now, used)
 	}
 }
 
@@ -63,10 +67,14 @@ func TestHeldReadNeverAsksUsenet(t *testing.T) {
 	close(open)
 	blocked := stall.release
 	stall.release = open
-	c := heldCheck{t, f, openSource(t, quietEngine(t, stall, disk), "film", doc).(*source), data}
+	c := heldCheck{t, disk, f, openSource(t, quietEngine(t, stall, disk), "film", doc).(*source), data}
 
+	parts := c.src.HeldParts()
 	c.fetch(10*part, 4*part)
 	waitFor(t, "articles on disk", func() bool { return onDisk(c.src, disk, 10*part, 4*part) })
+	if now := c.src.HeldParts(); now == parts {
+		t.Error("four new articles do not show")
+	}
 	c.held("whole articles", 10*part, 4*part, 4*part)
 	c.held("inside articles", 11*part+7, part, part)
 	c.held("part of it", 12*part+7, 4*part, 2*part-7)
@@ -118,7 +126,7 @@ func TestHeldReadInArchives(t *testing.T) {
 		vols := buildRAR(t, []archivetest.RARFile{{Name: "Film/Film.mkv", Data: video}}, archivetest.RAROptions{Version: 5, VolumeSize: 400_000, NewNumbering: true})
 		doc := postVolumes(t, f, 70_001, vols, newStyle("Film"))
 		disk := openCache(t, 1<<30)
-		c := heldCheck{t, f, openSource(t, quietEngine(t, f, disk), "rar", doc).(*source), video}
+		c := heldCheck{t, disk, f, openSource(t, quietEngine(t, f, disk), "rar", doc).(*source), video}
 		// Volumes that no read has checked are not taken for what they seem.
 		c.held("before any read", 1_500_000, 100_000, 0)
 		for off := int64(0); off < 1_000_000; off += 100_000 {
@@ -131,8 +139,58 @@ func TestHeldReadInArchives(t *testing.T) {
 		f := newFakeFetcher()
 		doc := passwordNZB(postVolumes(t, f, 1009, [][]byte{readFixture(t, "7z-crypto/content.7z")}, func(int) string { return "video.7z" }), "Secret")
 		disk := openCache(t, 1<<30)
-		c := heldCheck{t, f, openSource(t, quietEngine(t, f, disk), "7z", doc).(*source), readFixture(t, "7z-crypto/video.mkv")}
+		c := heldCheck{t, disk, f, openSource(t, quietEngine(t, f, disk), "7z", doc).(*source), readFixture(t, "7z-crypto/video.mkv")}
 		c.fetch(0, 5000)
 		c.held("an encrypted archive", 0, 5000, 0)
 	})
+}
+
+// While the volumes between the first and the last are still unknown, the
+// layout holds a marker for them. Finding them out replaces the layout and
+// takes the gap away, in one step.
+func TestHeldReadWhileAnArchiveIsResolved(t *testing.T) {
+	f := newFakeFetcher()
+	video := mkvBytes(21, 3_000_000)
+	vols := buildRAR(t, []archivetest.RARFile{{Name: "Film/Film.mkv", Data: video}}, archivetest.RAROptions{Version: 5, VolumeSize: 400_000, NewNumbering: true})
+	src := openSource(t, quietEngine(t, f, openCache(t, 1<<30)), "rar", postVolumes(t, f, 70_001, vols, newStyle("Film"))).(*source)
+	if _, err := src.ReadAtPrefetchContext(t.Context(), make([]byte, len(video)), 0); err != nil {
+		t.Fatal(err)
+	}
+	p := src.plan
+	p.mu.Lock()
+	known := p.lay
+	if !p.initRARAnchors() {
+		p.mu.Unlock()
+		t.Fatal("no gap to resolve")
+	}
+	marked := p.lay
+	p.mu.Unlock()
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for gap := false; ; gap = !gap {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			p.mu.Lock()
+			if p.rarGap = gap; gap {
+				p.lay = marked
+			} else {
+				p.lay = known
+			}
+			p.mu.Unlock()
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-stopped
+	}()
+	for range 20_000 {
+		lay, end := p.heldLayout(1_200_000, 1_300_000)
+		if lay == marked && end > 1_200_000 {
+			t.Fatal("the marker for unknown volumes was taken for the video")
+		}
+	}
 }

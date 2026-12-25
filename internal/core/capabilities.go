@@ -141,7 +141,8 @@ type DurablePrefetcher interface {
 
 // HeldReaderAt reads what is already on this server, in memory or in the disk
 // cache. Neither method ever sends a request to the source's service, and
-// bytes that are still on their way do not count.
+// bytes that are still on their way do not count. A read leaves no trace in the
+// caches: it keeps nothing there longer.
 type HeldReaderAt interface {
 	// HeldFrom returns how many of the limit bytes from off on are here in a
 	// row. It asks indexes only, no disk.
@@ -149,6 +150,16 @@ type HeldReaderAt interface {
 	// ReadHeldAtContext fills p as far as its bytes are here. With fewer
 	// bytes it returns an error, ErrNotAvailable where one is missing.
 	ReadHeldAtContext(ctx context.Context, p []byte, off int64) (int, error)
+	// HeldParts is a number that changes when more of the title gets here.
+	HeldParts() int
+}
+
+// HeldSegments is what a source needs of the disk cache to say what is here.
+// All three keep to an index in this server's memory, and none counts as use.
+type HeldSegments interface {
+	HasIndexedSegment(releaseID string, segment int) bool
+	ReadIndexedSegment(releaseID string, segment int) ([]byte, bool)
+	IndexedSegments(releaseID string) int
 }
 
 // HomeCandidateSource exposes the optional HomeCandidatesFor capability.

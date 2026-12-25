@@ -526,6 +526,13 @@ func (s *usenetObservedSource) ReadAtAnalysisContext(ctx context.Context, p []by
 	return n, err
 }
 
+func (s *usenetObservedSource) HeldParts() int {
+	if hr, ok := s.MediaSource.(core.HeldReaderAt); ok {
+		return hr.HeldParts()
+	}
+	return 0
+}
+
 func (s *usenetObservedSource) HeldFrom(off, limit int64) int64 {
 	if hr, ok := s.MediaSource.(core.HeldReaderAt); ok {
 		return hr.HeldFrom(off, limit)

@@ -1,0 +1,51 @@
+package segcache
+
+import "path/filepath"
+
+// localIndex is the cache whose index is in this server's memory, or nil.
+func (c *Cache) localIndex() *Cache {
+	if c.shared != nil {
+		return c.shared.localFallback()
+	}
+	return c
+}
+
+// ReadIndexedSegment returns a segment for which HasIndexedSegment says yes.
+// Unlike Get it does not count as use: order, times and counters stay, so
+// reading for something nobody has asked for keeps nothing here longer. It
+// asks no shared cache, and leaves a damaged file to the next Get.
+func (c *Cache) ReadIndexedSegment(releaseID string, segment int) ([]byte, bool) {
+	if c = c.localIndex(); c == nil {
+		return nil, false
+	}
+	st := c.stripe(releaseID, segment)
+	st.RLock()
+	defer st.RUnlock()
+	c.mu.Lock()
+	var e *entry
+	r := c.rels[releaseID]
+	if r != nil && !c.closed && !c.passThrough {
+		e = r.segs[segment]
+	}
+	if e == nil || e.unverified {
+		c.mu.Unlock()
+		return nil, false
+	}
+	path, size := filepath.Join(r.dir, segName(segment)), e.size
+	c.mu.Unlock()
+	data, err := readSegment(path, size)
+	return data, err == nil
+}
+
+// IndexedSegments counts the segments of a release in the local index.
+func (c *Cache) IndexedSegments(releaseID string) int {
+	if c = c.localIndex(); c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r := c.rels[releaseID]; r != nil {
+		return len(r.segs)
+	}
+	return 0
+}

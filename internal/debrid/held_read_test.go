@@ -59,7 +59,7 @@ func TestHeldReadNeverAsksTheService(t *testing.T) {
 	}
 	held := func(what string, off, length, want int64) {
 		t.Helper()
-		before := asked.Load()
+		before, used := asked.Load(), disk.Metrics()
 		if got := src.HeldFrom(off, length); got != want {
 			t.Errorf("%s: %d bytes held from %d, want %d", what, got, off, want)
 		}
@@ -74,9 +74,16 @@ func TestHeldReadNeverAsksTheService(t *testing.T) {
 		if n := asked.Load() - before; n != 0 {
 			t.Errorf("%s: %d requests to the service", what, n)
 		}
+		if now := disk.Metrics(); now != used {
+			t.Errorf("%s: counts as use of the disk cache: %+v, was %+v", what, now, used)
+		}
 	}
 
+	parts := src.HeldParts()
 	fetch(10, 14)
+	if now := src.HeldParts(); now == parts {
+		t.Error("four new blocks do not show")
+	}
 	held("whole blocks", 10*testBlock, 4*testBlock, 4*testBlock)
 	held("inside blocks", 11*testBlock+7, testBlock, testBlock)
 	held("part of it", 12*testBlock+7, 4*testBlock, 2*testBlock-7)

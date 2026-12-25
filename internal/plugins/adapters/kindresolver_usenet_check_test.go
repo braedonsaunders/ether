@@ -1163,6 +1163,7 @@ func confirmErr(confirm func(context.Context) ([]byte, error)) error {
 type heldUsenetMediaSource struct{ *richUsenetMediaSource }
 
 func (heldUsenetMediaSource) HeldFrom(off, limit int64) int64 { return limit - off }
+func (heldUsenetMediaSource) HeldParts() int                  { return 7 }
 func (heldUsenetMediaSource) ReadHeldAtContext(_ context.Context, p []byte, _ int64) (int, error) {
 	return copy(p, "abc"), core.ErrNotAvailable
 }
@@ -1172,7 +1173,7 @@ func TestObservedSourceKeepsHeldReads(t *testing.T) {
 	recorded := 0
 	record := func(error) { recorded++ }
 	held, ok := wrapObservedMediaSource(heldUsenetMediaSource{&richUsenetMediaSource{id: "r"}}, record).(core.HeldReaderAt)
-	if !ok || held.HeldFrom(4, 10) != 6 {
+	if !ok || held.HeldFrom(4, 10) != 6 || held.HeldParts() != 7 {
 		t.Fatal("wrapper does not pass on what is here")
 	}
 	buf := make([]byte, 5)
