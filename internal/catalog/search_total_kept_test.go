@@ -1,0 +1,81 @@
+package catalog
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// The next page of a search, and the same word again, take the total of the first. It is
+// counted again once a title is written or something that a viewer's rules read has
+// changed, and it is the counted one beside live titles from outside, too.
+func TestTotalOfASearchIsKeptUntilSomethingChanges(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := core.WithSearchLocalOnly(t.Context())
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c.SetNow(func() time.Time { return now })
+	film := func(id int) core.Title {
+		return core.Title{Key: core.MovieKey(int64(id)), Type: core.TypeMovie, Title: fmt.Sprintf("The Pine %d", id), Released: now.AddDate(-1, 0, 0),
+			ContentRating: []string{"PG", "R"}[id%2], CollectionID: int64(60 + id%2), CollectionName: []string{"Forest", "Desert"}[id%2]}
+	}
+	var titles []core.Title
+	for id := range 40 {
+		titles = append(titles, film(id+1))
+	}
+	if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	live := []core.Title{film(3), film(4), {Key: core.MovieKey(9001), Type: core.TypeMovie, Title: "The Pine Elsewhere", Released: now.AddDate(-1, 0, 0)}}
+	label := core.Filter{Type: core.TypeMovie, IncludeCollectionNames: []string{"Forest", "Owner's pick"}}
+	noR := core.Filter{Type: core.TypeMovie, ExcludeContentRatings: []string{"R"}}
+	read := func(f core.Filter, offset int, live []core.Title) (page core.CanonicalSearchPage, counted bool) {
+		t.Helper()
+		stats, seen := store.WithQueryStats(ctx)
+		page, _, err := c.StoredRootSearchPage(stats, "the pine", []core.MediaType{core.TypeMovie}, []core.Filter{f}, core.SearchPageOrder{}, offset, 5, nil, slices.Clone(live), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range seen.Statements() {
+			counted = counted || strings.Contains(stmt.SQL, "THEN 1 END)>0 THEN 1 ELSE 0 END") && !strings.Contains(stmt.SQL, "FROM eligible r WHERE ")
+		}
+		return page, counted
+	}
+	expect := func(what string, f core.Filter, offset int, live []core.Title, want int, wantCounted bool) {
+		t.Helper()
+		page, counted := read(f, offset, live)
+		if page.Total != want || counted != wantCounted {
+			t.Errorf("%s: %d titles, counted %t, want %d, %t", what, page.Total, counted, want, wantCounted)
+		}
+	}
+	for name, f := range map[string]core.Filter{"label": label, "no R": noR} {
+		expect(name+", first page", f, 0, nil, 20, true)
+		expect(name+", second page", f, 5, nil, 20, false)
+		expect(name+", with live titles", f, 0, live[:2], 20+1, false)
+		if fresh, _ := read(f, 0, live[:2]); fresh.Total != 21 {
+			t.Errorf("%s: %d titles", name, fresh.Total)
+		}
+	}
+	// The other viewer's total is another one.
+	expect("nobody's label", core.Filter{Type: core.TypeMovie, IncludeCollectionNames: []string{"Sea"}}, 0, nil, 0, true)
+
+	// An owner's tag lets another film in; the catalogue's own stamp doesn't move for it.
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_owner_tags(key,tag) VALUES(?,'owner''s pick')`, core.MovieKey(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	expect("a new tag", label, 0, nil, 21, true)
+	expect("a new tag, again", label, 5, nil, 21, false)
+	if err := c.UpsertTitle(ctx, film(42), true); err != nil {
+		t.Fatal(err)
+	}
+	expect("a new film", label, 0, nil, 22, true)
+	now = now.Add(2 * time.Minute)
+	expect("two minutes later", label, 0, nil, 22, true)
+}

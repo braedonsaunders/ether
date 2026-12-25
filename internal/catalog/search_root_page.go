@@ -581,21 +581,33 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	var matchedLive []byte
 	var frequency storedFrequencyCount
-	if credits == "" && episodeParents.sql == "" && len(keys) == 0 && anchor == 0 {
+	var slot searchTotalSlot
+	var kept keptSearchTotal
+	keeps, known := false, false
+	if len(pluginRanks) == 0 && len(filters) > 0 {
+		perftrace.CatalogueBranchPhase(ctx, "kept_total")
+		if slot, keeps = c.searchTotalSlot(ctx, query, where, raw, filters); keeps {
+			kept, known = c.keptSearchTotal(slot)
+		}
+	}
+	if known {
+		page.Total, page.ExactTitlePrefix, page.Named = kept.total, kept.exact, kept.named
+	}
+	if !known && credits == "" && episodeParents.sql == "" && len(keys) == 0 && anchor == 0 {
 		perftrace.CatalogueBranchPhase(ctx, "frequency_total")
 		frequency, err = c.readStoredFrequencyTotal(ctx, countArms, liveRanks, filters, &page)
 		if err != nil {
 			return page, err
 		}
 	}
-	if frequency.coverage == "" && episodeParents.sql == "" && len(keys) == 0 && anchor == 0 {
+	if !known && frequency.coverage == "" && episodeParents.sql == "" && len(keys) == 0 && anchor == 0 {
 		perftrace.CatalogueBranchPhase(ctx, "frequency_total")
 		frequency, err = c.readCommonWordTotal(ctx, countArms, liveRanks, filters, postingPolicy, postingPolicyArgs, &page)
 		if err != nil {
 			return page, err
 		}
 	}
-	if frequency.coverage == "" || len(frequency.extras) > 0 || credits != "" || len(pluginRanks) > 0 {
+	if known && len(liveRanks) > 0 || !known && (frequency.coverage == "" || len(frequency.extras) > 0 || credits != "" || len(pluginRanks) > 0) {
 		perftrace.CatalogueBranchPhase(ctx, "exact_total")
 		if frequency.coverage != "" {
 			// Keep covered keys in the extras: a franchise may supply
@@ -632,14 +644,27 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			countSQL += ",COALESCE(" + aggregate + ",'[]')"
 			countArgs = append(countArgs, bound...)
 			dest = append(dest, &matchedLive)
+			if known {
+				// Only which of the live titles are among those counted is missing.
+				countSQL += match + " WHERE " + in
+				countArgs = append(countArgs, bound...)
+			}
 		}
-		countQuery := forManyTitles(admitted("CAST(0 AS DOUBLE PRECISION)", "0.0", "0", "''", "''", "0", true, false) + countSQL + match)
+		countQuery := admitted("CAST(0 AS DOUBLE PRECISION)", "0.0", "0", "''", "''", "0", true, false) + countSQL
+		if !known {
+			countQuery = forManyTitles(countQuery + match)
+		}
 		if err := store.ScanReadWithoutJIT(ctx, db, store.PlanOnce(db, countQuery), countArgs, dest...); err != nil {
 			return page, err
 		}
-		page.Total += count
-		page.ExactTitlePrefix += exact
-		page.Named = page.Named || named != 0
+		if !known {
+			page.Total += count
+			page.ExactTitlePrefix += exact
+			page.Named = page.Named || named != 0
+		}
+	}
+	if keeps && !known {
+		c.keepSearchTotal(ctx, slot, page)
 	}
 	members := frequency.live
 	if members == nil {
