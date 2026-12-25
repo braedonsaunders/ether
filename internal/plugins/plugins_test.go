@@ -811,6 +811,43 @@ func TestFetchSiblingsIncludesRelativeIcon(t *testing.T) {
 	}
 }
 
+func TestFetchSiblingsIncludesScreensAndSurfaces(t *testing.T) {
+	env := newTestEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/screens/sports.json", "/screens/game.json", "/surfaces/scorebug.json":
+			_, _ = w.Write([]byte(`{"schema":1}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	env.m.client = srv.Client()
+	manifest := []byte(`{
+		"id":"com.example.screens",
+		"version":"1.0.0",
+		"name":"Screens",
+		"ether":{
+			"protocol":1,
+			"kind":"extension",
+			"runtime":{"kind":"remote"},
+			"contributes":{
+				"screens":[{"id":"sports","title":"Sports","pages":{"index":"screens/sports.json","game":"screens/game.json","bad":"../escape.json"}}],
+				"surfaces":[{"id":"scorebug","presentation":"playerOverlay","title":"Score","document":"surfaces/scorebug.json"}]
+			}
+		}
+	}`)
+	files := env.m.fetchSiblings(context.Background(), srv.URL+"/manifest.json", manifest, map[string][]byte{}, false)
+	for _, want := range []string{"screens/sports.json", "screens/game.json", "surfaces/scorebug.json"} {
+		if string(files[want]) != `{"schema":1}` {
+			t.Fatalf("missing fetched document %s in %v", want, files)
+		}
+	}
+	if _, ok := files["../escape.json"]; ok {
+		t.Fatal("unsafe path ../escape.json must not be fetched")
+	}
+}
+
 // An adapter-reported failure clears once the plugin answers again, so an
 // add-on without a runtime health check does not show a problem forever.
 func TestSuccessfulCallClearsRecordedFailure(t *testing.T) {
