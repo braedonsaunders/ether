@@ -76,7 +76,7 @@ const (
 	tierPlanPage = 5000
 	// tierBatchMax bounds the rows one removal transaction deletes; the
 	// hold-time rule (nextBatch) shrinks it on a slow disk.
-	tierBatchMax   = 2000
+	tierBatchMax   = titleLockRows
 	tierBatchStart = 500
 	// tierRetry spaces attempts after a failure (a backup that could not be
 	// taken, a database error).

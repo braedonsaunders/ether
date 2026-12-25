@@ -19,8 +19,14 @@ const (
 	// progress (#1730). On a slow disk a title takes seconds, so summaryPace
 	// makes the chunks there smaller.
 	backgroundSummaryRows = 16
-	detailWriteRows       = 2
-	seasonWriteRows       = 8
+	// titleLockRows bounds the titles a transaction writes. PostgreSQL's triggers take
+	// advisory locks for each (its genres, the airing of its series) and hold them until it
+	// commits, and with its own settings the server has room for some ten thousand in all.
+	titleLockRows = 1000
+	// collectionWriteRows is a part of a list there (UpsertCollectionTitlesAt).
+	collectionWriteRows = 256
+	detailWriteRows     = 2
+	seasonWriteRows     = 8
 	// postgresSeasonRows is seasonWriteRows on PostgreSQL. Its writers don't
 	// queue behind each other: a chunk holds its own series only, for about a
 	// tenth of a second. Each chunk works out the dates of the whole series

@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1389,7 +1390,7 @@ type upsertOpts struct {
 	region string
 }
 
-// UpsertCollectionTitles mirrors one source refresh in a single transaction.
+// UpsertCollectionTitles mirrors one source refresh.
 // Call for bounded source refreshes (collection workers or an opened
 // catalogue-source library), never a library-wide sweep on a serving path.
 func (c *Catalog) UpsertCollectionTitles(ctx context.Context, titles []core.Title) error {
@@ -1397,6 +1398,10 @@ func (c *Catalog) UpsertCollectionTitles(ctx context.Context, titles []core.Titl
 }
 
 // UpsertCollectionTitlesAt uses the collection evaluation clock for publication.
+//
+// A list can have thousands of titles. PostgreSQL gets them in parts: a transaction holds
+// up to three advisory locks for each new title until it commits (titleLockRows). A part
+// that fails leaves those before it, which the next refresh finds unchanged.
 func (c *Catalog) UpsertCollectionTitlesAt(ctx context.Context, titles []core.Title, now time.Time) error {
 	if len(titles) == 0 {
 		return nil
@@ -1412,7 +1417,15 @@ func (c *Catalog) UpsertCollectionTitlesAt(ctx context.Context, titles []core.Ti
 	for i, t := range titles {
 		items[i] = upsertItem{t: t, o: upsertOpts{browsable: t.IsReleased(now), preserveDetailed: true}}
 	}
-	return c.upsertTxAt(ctx, items, now, true)
+	if store.DialectOf(c.db) != store.Postgres {
+		return c.upsertTxAt(ctx, items, now, true)
+	}
+	for part := range slices.Chunk(items, collectionWriteRows) {
+		if err := c.upsertTxAt(ctx, part, now, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpsertTitle stores a title (exported for tests/seeders and other components that

@@ -875,12 +875,20 @@ func (m *OnlineMove) replay(ctx context.Context, limit int) (int, error) {
 	}
 }
 
+// moveLiveRows is the most journal entries of a round once PostgreSQL's triggers are on.
+const moveLiveRows = 1000
+
 func (m *OnlineMove) replayRound(ctx context.Context, limit int) (int, error) {
 	if _, err := activeMoveCapture(gateOfDB(ctx, m.src)); err != nil {
 		return 0, err
 	}
 	if limit == 0 {
 		limit = m.o.ReplayRows
+	}
+	if m.phase != movePhaseCopy {
+		// PostgreSQL's triggers are on. They take advisory locks for each title until the
+		// round commits, and the server has room for some ten thousand in all.
+		limit = min(limit, moveLiveRows)
 	}
 	tx := m.tx()
 	// The retry set first, then the journal, in one SQLite snapshot.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,10 +29,19 @@ func (c *Catalog) RecordPlayableEpisode(ctx context.Context, key core.RatingKey,
 }
 
 // RecordPlayableEpisodes records playable evidence for a batch of episodes (and
-// their parent season containers) in a single transaction using bounded
-// set-based SQL statements instead of one transaction per episode.
+// their parent season containers) using bounded set-based SQL statements instead
+// of one transaction per episode. A transaction takes at most
+// titleLockRows of them.
 func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.RatingKey, at time.Time) error {
 	if len(keys) == 0 || at.IsZero() {
+		return nil
+	}
+	if len(keys) > titleLockRows {
+		for part := range slices.Chunk(keys, titleLockRows) {
+			if err := c.RecordPlayableEpisodes(ctx, part, at); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	seen := make(map[core.RatingKey]bool, len(keys)*2)
