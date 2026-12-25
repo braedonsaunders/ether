@@ -7,10 +7,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
+// The database stands still, and a Stop goes on after three seconds at the
+// latest. That limit is what the test is about, so it runs in held time.
 func TestSiloStopBoundsReceiptCleanupWhenDatabaseStalls(t *testing.T) {
+	synctest.Test(t, testSiloStopBoundsReceiptCleanupWhenDatabaseStalls)
+}
+
+func testSiloStopBoundsReceiptCleanupWhenDatabaseStalls(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
 	progress := &sampleProgress{State: state.New(db, state.Options{})}
@@ -23,7 +30,7 @@ func TestSiloStopBoundsReceiptCleanupWhenDatabaseStalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer b.Close(ctx)
+	defer closeInHeldTime(ctx, b)
 	const install = "11111111-1111-4111-8111-111111111111"
 	viewer := &core.Viewer{ID: 1}
 	device := core.Device{ID: "tv"}
@@ -54,7 +61,7 @@ func TestSiloStopBoundsReceiptCleanupWhenDatabaseStalls(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(mustCome):
+	case <-time.After(3 * time.Second):
 		conn.Close()
 		t.Fatal("Stop blocked on receipt cleanup")
 	}

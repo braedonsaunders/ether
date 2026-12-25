@@ -1,11 +1,13 @@
 package sessions
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -53,36 +55,60 @@ func TestProgressiveSubtitleDelivery(t *testing.T) {
 		t.Fatal("ordinary client progressive")
 	}
 	s.caps.Profiles = profiles
-	done := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(done)
-		b.serveProgressiveSubtitle(w, r, s, stream)
-	}))
-	defer server.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", server.URL+"?from_ms=13000", nil)
-	response, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	var data struct {
-		TrackEvents []struct {
-			Text               string
-			StartPositionTicks int64
+	// Held time: a reader that does not listen to the cancellation ends by itself
+	// all the same, four seconds later, when its next sign of life meets the closed
+	// connection.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		response := &appConnection{ResponseRecorder: httptest.NewRecorder(), open: ctx}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.serveProgressiveSubtitle(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "/?from_ms=13000", nil), s, stream)
+		}()
+		synctest.Wait()
+		var data struct {
+			TrackEvents []struct {
+				Text               string
+				StartPositionTicks int64
+			}
 		}
+		if err := json.Unmarshal(response.sent, &data); err != nil {
+			t.Fatalf("%v: %q sent of %q", err, response.sent, response.Body)
+		}
+		if len(data.TrackEvents) != 1 || data.TrackEvents[0].Text != `hello\Nworld` || data.TrackEvents[0].StartPositionTicks != 150000000 {
+			t.Fatalf("%+v", data)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("reader survived cancellation")
+			<-done
+		}
+	})
+}
+
+// appConnection keeps what an app has really been sent so far, and refuses
+// everything once the app has gone.
+type appConnection struct {
+	*httptest.ResponseRecorder
+	open context.Context
+	sent []byte
+}
+
+func (c *appConnection) Write(p []byte) (int, error) {
+	if err := c.open.Err(); err != nil {
+		return 0, err
 	}
-	if err := json.NewDecoder(response.Body).Decode(&data); err != nil {
-		t.Fatal(err)
-	}
-	if len(data.TrackEvents) != 1 || data.TrackEvents[0].Text != `hello\Nworld` || data.TrackEvents[0].StartPositionTicks != 150000000 {
-		t.Fatalf("%+v", data)
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("reader survived cancellation")
-	}
+	return c.ResponseRecorder.Write(p)
+}
+
+func (c *appConnection) WriteString(s string) (int, error) { return c.Write([]byte(s)) }
+
+func (c *appConnection) Flush() {
+	c.ResponseRecorder.Flush()
+	c.sent = bytes.Clone(c.Body.Bytes())
 }

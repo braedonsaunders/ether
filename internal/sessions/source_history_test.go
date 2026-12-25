@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -144,25 +145,36 @@ type cancelableSourceHistory struct{ entered chan struct{} }
 
 func (h *cancelableSourceHistory) BeginSourceSession(context.Context) (int64, error) { return 1, nil }
 func (h *cancelableSourceHistory) RecordLastSource(ctx context.Context, _ int64, _ core.RatingKey, _, _ int64, _ core.PlaybackSourceObservation) error {
+	select {
+	case <-h.entered:
+		return errors.New("asked again after the cancellation")
+	default:
+	}
 	close(h.entered)
 	<-ctx.Done()
 	return ctx.Err()
 }
 
 func TestSourceHistoryWorkerExitsOnCancellation(t *testing.T) {
-	h := &cancelableSourceHistory{entered: make(chan struct{})}
-	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, SourceHistory: h}, historyQueue: make(chan sourceHistorySample, 1)}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); b.runSourceHistory(ctx) }()
-	b.historyQueue <- sourceHistorySample{}
-	<-h.entered
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("history worker did not stop after cancellation")
-	}
+	// Held time: the write has a limit of its own of one second, which would end
+	// a worker that does not listen to the cancellation.
+	synctest.Test(t, func(t *testing.T) {
+		h := &cancelableSourceHistory{entered: make(chan struct{})}
+		b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, SourceHistory: h}, historyQueue: make(chan sourceHistorySample, 1)}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); b.runSourceHistory(ctx) }()
+		b.historyQueue <- sourceHistorySample{}
+		<-h.entered
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("history worker did not stop after cancellation")
+			<-done
+		}
+	})
 }
 
 func (h *stalledSourceHistory) BeginSourceSession(context.Context) (int64, error) { return 1, nil }
