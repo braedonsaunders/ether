@@ -184,7 +184,10 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	}
 
 	result.Saved = add
-	if push {
+	// A change that replaced a waiting one while Trakt watchlists are off
+	// is not sent and not reported as waiting: nothing is tried until they
+	// are on again.
+	if push && writesOn {
 		var pushErr error
 		result.TraktLinked, result.TraktPending, pushErr = s.deliverTraktWrite(ctx, writer, u.ID, key, revision)
 		if pushErr != nil {

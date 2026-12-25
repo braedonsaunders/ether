@@ -1,9 +1,11 @@
 package watchlist
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"testing"
@@ -492,8 +494,19 @@ func TestTraktChangeWhileSwitchedOffReplacesTheWaitingOne(t *testing.T) {
 			}
 			toggle(false)
 			outdated, all := trakt.sent(core.MovieKey(10), tc.add), len(trakt.writes)
-			mustMutate(t, s, 10, !tc.add)
-			mustMutate(t, s, 12, true)
+			var warned bytes.Buffer
+			s.o.Logger = slog.New(slog.NewTextHandler(&warned, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			// Nothing is tried while switched off, so the app is not told
+			// that Trakt is pending and no failed write is logged.
+			if result := mustMutate(t, s, 10, !tc.add); result.TraktPending || result.TraktLinked {
+				t.Errorf("replacing the waiting change while switched off = %+v", result)
+			}
+			if result := mustMutate(t, s, 12, true); result.TraktPending {
+				t.Errorf("an add while switched off = %+v", result)
+			}
+			if warned.Len() != 0 {
+				t.Errorf("changes while switched off logged %s", warned.String())
+			}
 			if n := len(trakt.writes) - all; n != 0 {
 				t.Fatalf("%d writes sent while switched off", n)
 			}
