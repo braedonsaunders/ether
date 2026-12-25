@@ -22,7 +22,7 @@ services:
       - ./media:/media:ro
     restart: unless-stopped
   emby:
-    image: emby/embyserver:4.10.2.0@sha256:7082c63b10a2fcb3805a7eaebba407d5723bc57c085c9f0b29b7d0a702765cc1
+    image: emby/embyserver:4.10.3.0@sha256:b5c1a00316672f54d91fbc96b8e5376d6a06590ddf728fcb7dd59976bbf8bab5
     container_name: prism-emby
     ports: ["0.0.0.0:8097:8096"]
     volumes:
@@ -34,7 +34,7 @@ services:
     restart: unless-stopped
   silo:
     # Digest of the current upstream pre-release omnibus image.
-    image: ghcr.io/silo-server/silo-server:aio@sha256:bd5f1bbd88fc01a7f03f57c4baeadb8a6bcf26d16c90d8c85b92e06351e0e18c
+    image: ghcr.io/silo-server/silo-server:aio@sha256:d9450d037f11b0e22dc9016cd69b6ea50e6e5bb379d4a76609431bcda14bff85
     container_name: prism-silo
     depends_on:
       silo-ffmpeg-seed:
