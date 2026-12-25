@@ -1888,6 +1888,18 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 	var regularWant, upcomingWant []core.RatingKey
 	seenRegular := map[core.RatingKey]bool{}
 	seenUpcoming := map[core.RatingKey]bool{}
+	var proven []*specRow
+	for _, key := range uniqueKeys {
+		base, _ := s.collectionSection(ctx, key)
+		if row := rowsByID[base.TMDB()]; row != nil && base.Kind() == core.KindSmart && !key.IsEphemeral() && visible(row, user) && provable(row, want[key]) {
+			proven = append(proven, row)
+		}
+	}
+	if len(proven) > 1 {
+		if err := s.noteTheFirst(ctx, user, proven); err != nil {
+			return nil, nil, err
+		}
+	}
 	for _, key := range uniqueKeys {
 		base, section := s.collectionSection(ctx, key)
 		w := want[key]

@@ -74,6 +74,29 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 	return s.layoutStoredRow(ctx, user, row)
 }
 
+// LayoutRowsMaterialized reports whether LayoutMaterializedRow serves all of these. One it
+// can't serve sends the whole page another way, and then none of the others is read here.
+func (s *Service) LayoutRowsMaterialized(ctx context.Context, ids []string) bool {
+	for _, id := range ids {
+		if strings.HasPrefix(id, "plugin:") {
+			return false
+		}
+		row, err := s.notedRow(ctx, id)
+		if err != nil && !errors.Is(err, core.ErrNotFound) || err == nil && !materialized(row) {
+			return false
+		}
+	}
+	return true
+}
+
+func materialized(row *specRow) bool {
+	if row.spec.Refresh == RefreshLive || row.partialBuild || row.lastBuilt.IsZero() || row.buildHash == "" {
+		return false
+	}
+	_, dynamic := etherSource(row.spec)
+	return !dynamic && !rowNeedsPluginServing(row.spec)
+}
+
 // LayoutMaterializedRow serves complete, scheduled membership directly. Live
 // and partial collections still use the placed-row refresh path, which can
 // do source work that a client read cannot do.
@@ -81,14 +104,11 @@ func (s *Service) LayoutMaterializedRow(ctx context.Context, user *core.User, id
 	if strings.HasPrefix(id, "plugin:") {
 		return nil, false
 	}
-	row, err := s.rowByID(ctx, id)
+	row, err := s.notedRow(ctx, id)
 	if errors.Is(err, core.ErrNotFound) {
 		return nil, true
 	}
-	if err != nil || row.spec.Refresh == RefreshLive || row.partialBuild || row.lastBuilt.IsZero() || row.buildHash == "" {
-		return nil, false
-	}
-	if _, dynamic := etherSource(row.spec); dynamic || rowNeedsPluginServing(row.spec) {
+	if err != nil || !materialized(row) {
 		return nil, false
 	}
 	if !visible(row, user) {
@@ -266,7 +286,7 @@ func titlesForRowKeys(keys []core.RatingKey, byKey map[core.RatingKey]core.Title
 }
 
 // NoteLayoutRows reads the definitions of the rows of a page at once, for
-// LayoutRowInputRevision in the same request.
+// LayoutRowInputRevision and LayoutMaterializedRow in the same request.
 func (s *Service) NoteLayoutRows(ctx context.Context, ids []string) context.Context {
 	var numbers []int64
 	for _, id := range ids {

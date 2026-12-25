@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"math"
 	"slices"
 	"sort"
@@ -141,17 +142,46 @@ func (m *Mirror) KeysWhere(ctx context.Context, predicate string, args []any, by
 // genre with fewer titles is read whole.
 const genreWalk = 2000
 
-// MostPopularOfGenre reads the first n keys that KeysWhere has for the titles of a type
-// with a genre, by popularity, without the others: a common genre is a third of the
-// catalogue, and sorting it reads all of it. genre is the condition on catalog_genres f. ok
-// is false when they can't be found that way, and then the whole genre has to be read.
-func (m *Mirror) MostPopularOfGenre(ctx context.Context, media, genre string, args []any, n int) (keys []core.RatingKey, ok bool, err error) {
-	var found int
-	if err := m.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM catalog_genres f WHERE `+genre+` LIMIT ?) counted`,
-		append(slices.Clone(args), genreWalk+1)...).Scan(&found); ctx.Err() != nil {
-		return nil, false, ctx.Err()
-	} else if err != nil || found <= genreWalk {
-		return nil, false, nil
+// GenreAsk is a genre of a type: Where is the condition on catalog_genres f.
+type GenreAsk struct {
+	Type  string
+	Where string
+	Args  []any
+}
+
+// genreAsks is how many genres are asked for in one statement.
+const genreAsks = 50
+
+// MostPopularOfGenres reads for each genre the first n keys that KeysWhere has for its
+// titles, by popularity, without the others: a common genre is a third of the catalogue,
+// and sorting it reads all of it. A genre is nil when they can't be found that way, and
+// then the whole genre has to be read.
+func (m *Mirror) MostPopularOfGenres(ctx context.Context, asks []GenreAsk, n int) ([][]core.RatingKey, error) {
+	out := make([][]core.RatingKey, len(asks))
+	for from := 0; from < len(asks); from += genreAsks {
+		to := min(from+genreAsks, len(asks))
+		if err := m.mostPopularOfGenres(ctx, asks[from:to], out[from:to], n); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (m *Mirror) mostPopularOfGenres(ctx context.Context, asks []GenreAsk, out [][]core.RatingKey, n int) error {
+	var parts []string
+	var args []any
+	for i, ask := range asks {
+		parts = append(parts, fmt.Sprintf(`SELECT %d AS ask,(SELECT COUNT(*) FROM (SELECT 1 FROM catalog_genres f WHERE %s LIMIT ?) counted) AS n`, i, ask.Where))
+		args = append(append(args, ask.Args...), genreWalk+1)
+	}
+	var common []int
+	err := m.eachPair(ctx, strings.Join(parts, " UNION ALL "), args, func(ask int, count int64) {
+		if count > genreWalk {
+			common = append(common, ask)
+		}
+	})
+	if err != nil || len(common) == 0 {
+		return ctx.Err()
 	}
 	// The titles in their order, each asked for its genre, until n are found. SQLite would
 	// sort all of them by itself, or start at the genre.
@@ -159,15 +189,44 @@ func (m *Mirror) MostPopularOfGenre(ctx context.Context, media, genre string, ar
 	if store.DialectOf(m.db) != store.Postgres {
 		hint = " INDEXED BY " + titlePopularIndex
 	}
-	keys, err = m.snapshotCandidateKeys(ctx, `SELECT x.key FROM (
- SELECT t.key,t.popularity FROM catalog_titles t`+hint+` WHERE `+mirrorBrowsableWhere+` AND t.type=? ORDER BY t.popularity DESC,t.key LIMIT ?) x
-WHERE EXISTS (SELECT 1 FROM catalog_genres f WHERE f.key=x.key AND `+genre+`) ORDER BY x.popularity DESC,x.key LIMIT ?`,
-		append(append([]any{media, genreWalk}, args...), n)...)
-	if ctx.Err() != nil {
-		return nil, false, ctx.Err()
+	parts, args = parts[:0], args[:0]
+	for _, i := range common {
+		parts = append(parts, fmt.Sprintf(`SELECT %d AS ask,found.key,found.popularity FROM (SELECT x.key,x.popularity FROM (
+ SELECT t.key,t.popularity FROM catalog_titles t%s WHERE %s AND t.type=? ORDER BY t.popularity DESC,t.key LIMIT ?) x
+WHERE EXISTS (SELECT 1 FROM catalog_genres f WHERE f.key=x.key AND %s) ORDER BY x.popularity DESC,x.key LIMIT ?) found`, i, hint, mirrorBrowsableWhere, asks[i].Where))
+		args = append(append(append(args, asks[i].Type, genreWalk), asks[i].Args...), n)
 	}
-	// Without the index, which an update may still build, the genre is read whole.
-	return keys, err == nil && len(keys) == n, nil
+	found := make([][]core.RatingKey, len(asks))
+	err = m.eachPair(ctx, `SELECT ask,key FROM (`+strings.Join(parts, " UNION ALL ")+`) firsts ORDER BY ask,popularity DESC,key`, args, func(ask int, key int64) {
+		found[ask] = append(found[ask], core.RatingKey(key))
+	})
+	if err != nil {
+		// Without the index, which an update may still build, the genres are read whole.
+		return ctx.Err()
+	}
+	for i, keys := range found {
+		if len(keys) == n {
+			out[i] = keys
+		}
+	}
+	return nil
+}
+
+func (m *Mirror) eachPair(ctx context.Context, query string, args []any, each func(int, int64)) error {
+	rows, err := m.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
+		var v int64
+		if err := rows.Scan(&i, &v); err != nil {
+			return err
+		}
+		each(i, v)
+	}
+	return rows.Err()
 }
 
 // CountWhere counts the browsable titles that satisfy predicate.

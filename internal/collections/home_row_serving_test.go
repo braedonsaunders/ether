@@ -53,6 +53,9 @@ func TestMaterializedLayoutRowPreservesViewerMembership(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if e.svc.LayoutRowsMaterialized(e.ctx, []string{created.ID, saved.ID}) || !e.svc.LayoutRowsMaterialized(e.ctx, []string{created.ID, "999999"}) {
+			t.Fatalf("a page with an unbuilt %s source can't be served from stored members, and one with a deleted source can", refresh)
+		}
 		if _, complete := e.svc.LayoutMaterializedRow(e.ctx, owner, saved.ID); complete {
 			t.Fatalf("unbuilt %s source must still use the refresh path", refresh)
 		}

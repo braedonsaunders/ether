@@ -128,6 +128,9 @@ func (s *Service) CollectionSelectionWindows(ctx context.Context, user *core.Use
 	if err := s.preloadMembers(ctx, stored); err != nil {
 		return nil, err
 	}
+	if err := s.noteFirstMembers(ctx, stored, 2*limit); err != nil {
+		return nil, err
+	}
 	var beginnings []core.RatingKey
 	for _, a := range theirs {
 		if a.window, err = s.openBeginning(ctx, a.window.row, 2*limit); err != nil {
@@ -176,11 +179,33 @@ func (s *Service) CollectionSelectionWindows(ctx context.Context, user *core.Use
 // provenMembers is how many of the first members are looked at for the titles of a row.
 const provenMembers = 60
 
+// noteTheFirst reads at once what amongTheFirst asks for each of these collections.
+func (s *Service) noteTheFirst(ctx context.Context, user *core.User, rows []*specRow) error {
+	if err := s.noteFirstMembers(ctx, rows, 2*provenMembers); err != nil || s.servedEntries(ctx, false) == nil {
+		return err
+	}
+	var first []core.RatingKey
+	for _, row := range rows {
+		w, err := s.openBeginning(ctx, row, 2*provenMembers)
+		if err != nil {
+			return err
+		}
+		first = append(first, w.set.keys[:min(2*provenMembers, len(w.set.keys))]...)
+	}
+	_, err := s.snapshotForServe(ctx, uniqueKeys(first), false)
+	return err
+}
+
+func provable(row *specRow, titles []core.RatingKey) bool {
+	_, facet := localFacetSpec(row.spec)
+	return facet && windowed(row.spec) && len(titles) > 0 && len(titles) <= provenMembers
+}
+
 // amongTheFirst reports whether all of these titles are among the first members that the
 // viewer has of a genre, which is where the rows of a page come from. When it says no, only
 // the whole list can tell.
 func (s *Service) amongTheFirst(ctx context.Context, row *specRow, user *core.User, section core.MediaType, titles []core.RatingKey) bool {
-	if _, facet := localFacetSpec(row.spec); !facet || !windowed(row.spec) || len(titles) == 0 || len(titles) > provenMembers {
+	if !provable(row, titles) {
 		return false
 	}
 	w, err := s.openBeginning(ctx, row, 2*provenMembers)

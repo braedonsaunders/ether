@@ -2415,11 +2415,20 @@ func (e *Engine) materializedOwnerRows(ctx context.Context, user *core.User, sec
 	if model != nil {
 		taste = model.taste
 	}
-	var rows []*candRow
-	for _, id := range placed {
-		if strings.HasPrefix(id, seasonalTemplateRef) {
+	if slices.ContainsFunc(placed, func(id string) bool { return strings.HasPrefix(id, seasonalTemplateRef) }) {
+		return nil, false
+	}
+	if notes, ok := reader.(interface {
+		NoteLayoutRows(context.Context, []string) context.Context
+		LayoutRowsMaterialized(context.Context, []string) bool
+	}); ok {
+		ctx = notes.NoteLayoutRows(ctx, placed)
+		if !notes.LayoutRowsMaterialized(ctx, placed) {
 			return nil, false
 		}
+	}
+	var rows []*candRow
+	for _, id := range placed {
 		read := ctx
 		if scope := scopes[id]; scope.Select != nil {
 			read = core.WithCollectionRowScopes(read, scope)

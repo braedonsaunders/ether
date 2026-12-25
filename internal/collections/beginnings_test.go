@@ -71,11 +71,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 	read := map[int]int64{}
 	for _, size := range []int{1200, 5000} {
 		ctx := context.Background()
-		db, err := store.OpenMemory(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer db.Close()
+		db := store.OpenTest(t)
 		clock := now
 		cat, err := catalog.New(db, nil, config.Catalog{Language: "en-US", Region: "US"}, slog.Default(), catalog.WithNow(func() time.Time { return clock }))
 		if err != nil {
@@ -149,6 +145,30 @@ func TestBeginningsOfCollections(t *testing.T) {
 		stats, seen := store.WithQueryStats(reqmemo.With(ctx))
 		if _, err := svc.CollectionSelectionWindows(stats, owner, keys[:2], 13); err != nil {
 			t.Fatal(err)
+		}
+		// A page with more genres asks no more questions.
+		if size == 5000 {
+			var questions [2]int64
+			for i, genres := range []int{2, 6} {
+				var asked []core.RatingKey
+				for n := range genres {
+					c, err := svc.CreateSpec(ctx, facet([]string{"Drama", "Comedy", "Action", "Western", "Horror", "Family"}[n]))
+					if err != nil {
+						t.Fatal(err)
+					}
+					id, _ := strconv.ParseInt(c.ID, 10, 64)
+					asked = append(asked, core.SmartKey(id))
+				}
+				stats, seen := store.WithQueryStats(reqmemo.With(ctx))
+				if _, err := svc.CollectionSelectionWindows(stats, owner, asked, 13); err != nil {
+					t.Fatal(err)
+				}
+				questions[i] = seen.Queries()
+			}
+			t.Logf("questions for 2 and 6 genres: %v", questions)
+			if questions[1] > questions[0]+4 {
+				t.Errorf("6 genres ask %d questions, and 2 ask %d", questions[1], questions[0])
+			}
 		}
 		read[size] = seen.Rows()
 	}
