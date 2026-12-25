@@ -251,6 +251,7 @@ func (p *perfObserver) wrap(surface string, next http.Handler) http.Handler {
 		if perfTestRequest != nil {
 			perfTestRequest(ctx, r)
 		}
+		ctx = core.WithTitleAdmissions(ctx)
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			ctx = core.WithReadRequest(reqmemo.With(ctx))
 			w = reqmemo.Writer(ctx, w)

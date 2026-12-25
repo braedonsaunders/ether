@@ -196,6 +196,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			}
 			return a.catalog.StoredTitle(ctx, key)
 		},
+		StartAllowed: a.startAllowed,
 		ContentGuideDecision: func(ctx context.Context, v *core.Viewer, title *core.Title) error {
 			if v == nil || !a.safety.ForUser(v).ContentGuideEnabled {
 				return nil
@@ -499,6 +500,45 @@ func (a *App) sessionLocalMovie(ctx context.Context, viewer *core.User, key core
 		}
 	}
 	return nil, nil
+}
+
+// startAllowed asks the rules of the catalogue for a title that is about to play, and for
+// its show. An item of a plugin or of a personal library has none: its library is what
+// admits it. As where a title is opened, a film that a library of folders shows the viewer
+// is allowed, as that library asks these rules by itself, details that are missing are
+// fetched before anything is refused, and a show that cannot be read allows nothing.
+func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Title) error {
+	if a.catalog == nil || title.Key.IsPluginKey() || a.isPersonalLocalKey(title.Key) || a.spikeLibrary != nil && title.Key.Kind() == core.KindLocal {
+		return nil
+	}
+	rules := frontend.Visibility{Policy: startRules{a}, GetTitle: a.catalog.CachedGet}
+	if rules.Playable(ctx, v, title) {
+		return nil
+	}
+	local, err := a.viewerLocalMovies(ctx, v, []core.RatingKey{title.Key})
+	if err != nil {
+		return err
+	}
+	if _, ok := local[title.Key]; ok {
+		return nil
+	}
+	if known, err := a.catalog.Get(ctx, title.Key); err == nil {
+		title = known
+	}
+	if rules.GetTitle = a.catalog.Get; rules.Playable(ctx, v, title) {
+		return nil
+	}
+	return core.ErrNotFound
+}
+
+type startRules struct{ app *App }
+
+func (p startRules) Allowed(v *core.User, t *core.Title) bool {
+	return p.AllowedInContext(context.Background(), v, t)
+}
+
+func (p startRules) AllowedInContext(ctx context.Context, v *core.User, t *core.Title) bool {
+	return p.app.catalog.RulesAllow(ctx, v, t)
 }
 
 // Library publication is evaluated separately from mandatory viewer safety.

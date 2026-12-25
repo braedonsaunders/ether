@@ -1572,6 +1572,7 @@ func (s *Service) StoredItem(ctx context.Context, req frontend.ItemRequest) (fro
 			}
 		}
 	}
+	core.AdmitTitle(ctx, v, title.Key)
 	return frontend.ItemDetail{Title: *title}, nil
 }
 
@@ -1728,6 +1729,7 @@ func (s *Service) Item(ctx context.Context, req frontend.ItemRequest) (frontend.
 			}
 		}
 	}
+	core.AdmitTitle(ctx, v, title.Key)
 	d := frontend.ItemDetail{Title: *title}
 	if req.IntroOnly {
 		return d, nil

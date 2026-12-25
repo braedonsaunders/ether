@@ -410,7 +410,11 @@ func (s *Server) pluginAwarePlayable(ctx context.Context, u *frontend.User, t *f
 	if t != nil && s.isExpKindKey(t.Key) {
 		return s.plexMetaRatingAllowed(ctx, u, t)
 	}
-	return s.playableTitle(ctx, u, t)
+	if !s.playableTitle(ctx, u, t) {
+		return false
+	}
+	frontend.AdmitTitle(ctx, u, t.Key)
+	return true
 }
 func (s *Server) availableForViewer(ctx context.Context, u *frontend.User, ts []frontend.Title) []frontend.Title {
 	hasPlugin := false

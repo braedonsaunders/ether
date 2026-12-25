@@ -69,6 +69,12 @@ func WithLiveApp(ctx context.Context, app string) context.Context {
 // (core.WithGuideInTime).
 func WithGuideInTime(ctx context.Context) context.Context { return core.WithGuideInTime(ctx) }
 
+// AdmitTitle records for this request that a viewer may open a title, so that starting it
+// does not ask again. The context key stays owned by core.
+func AdmitTitle(ctx context.Context, viewer *User, key core.RatingKey) {
+	core.AdmitTitle(ctx, viewer, key)
+}
+
 // RequestMemoFrom returns the memo installed by WithRequestMemo.
 func RequestMemoFrom(ctx context.Context) *RequestMemo {
 	if ctx == nil {

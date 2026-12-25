@@ -126,5 +126,6 @@ func (s *Service) ResolveExternal(ctx context.Context, viewer *core.Viewer, _ co
 	if req.Season == nil && result.Type != t.Type {
 		return 0, core.ErrNotFound
 	}
+	core.AdmitTitle(ctx, active, key)
 	return key, nil
 }
