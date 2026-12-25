@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -493,6 +494,9 @@ func TestPreviewsBesideAConversionThatStands(t *testing.T) {
 		if c.r.err = errors.New("failed"); c.room() {
 			t.Error("room after a failure")
 		}
+		if c.s.endSeg, c.s.retryRecovering = -1, true; c.room() {
+			t.Error("room before it is tried again")
+		}
 	})
 	// Without a way to hold it back, a fast encoder is stopped and started again
 	// before anybody can measure it.
@@ -513,6 +517,12 @@ func TestPreviewsBesideAConversionThatStands(t *testing.T) {
 			c.begin(next)
 		}
 	})
+}
+
+// runReplacements end a run only while another one works or is about to start.
+var runReplacements = []string{
+	"startRunAttemptLocked", "promoteAdjacentRungLocked", "cancelAdjacentWarmLocked", "stopHandoffLocked",
+	"stopRunLocked", "stopRunForLocked", // what the places in the table call
 }
 
 // A new place that stops a conversion or holds it back belongs into the table.
@@ -539,10 +549,20 @@ func TestWaysToStandAreAllKnown(t *testing.T) {
 				switch n := n.(type) {
 				case *ast.CallExpr:
 					called, ok := n.Fun.(*ast.SelectorExpr)
-					if !ok || called.Sel.Name != "stopRunForLocked" {
+					if !ok {
 						break
 					}
 					way := fn.Name.Name
+					switch called.Sel.Name {
+					case "stopRunForLocked":
+					case "stopRunLocked", "stopCurrentRunLocked":
+						if !slices.Contains(runReplacements, way) {
+							found[way+": stop"] = true
+						}
+						return true
+					default:
+						return true
+					}
 					if reason, ok := n.Args[0].(*ast.BasicLit); ok {
 						text, _ := strconv.Unquote(reason.Value)
 						way += ": " + text
