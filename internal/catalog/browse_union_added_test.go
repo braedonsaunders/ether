@@ -86,3 +86,55 @@ func TestTitleUnionAddedSeeksEveryDateList(t *testing.T) {
 		t.Fatalf("%d reads of the date index, want 3", reads)
 	}
 }
+
+// Films and series without a date, or with a coming one, are never in "recently
+// added". With thousands of them their rows were read each time.
+func TestTitleUnionLeavesUndatedTitlesOutUnread(t *testing.T) {
+	steps := func(undated int) int64 {
+		c := labelShareFixture(t, 40)
+		labelShareSeries(t, c)
+		if store.DialectOf(c.db) != store.SQLite {
+			t.Skip("SQLite's work")
+		}
+		ctx := t.Context()
+		var titles []core.Title
+		for i := range undated {
+			var released time.Time
+			if i%2 == 0 {
+				released = c.now().Add(time.Duration(i+1) * time.Hour)
+			}
+			titles = append(titles, core.Title{Key: core.MovieKey(int64(50_000 + i)), Type: core.TypeMovie, Title: "Undated", Released: released},
+				core.Title{Key: core.ShowKey(int64(50_000 + i)), Type: core.TypeShow, Title: "Undated", Released: released})
+		}
+		if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.db.ExecContext(ctx, "ANALYZE"); err != nil {
+			t.Fatal(err)
+		}
+		store.CaptureStatementArgs(true)
+		defer store.CaptureStatementArgs(false)
+		measured, stats := store.WithQueryStats(core.WithBoundedItemTotals(ctx))
+		if _, err := c.BrowseTitleUnion(measured, core.BrowseQuery{Sort: core.SortAdded, Desc: true, Limit: 20},
+			[]core.Filter{{Type: core.TypeMovie, KnownAddedDate: true}, {Type: core.TypeShow, KnownAddedDate: true}}); err != nil {
+			t.Fatal(err)
+		}
+		var total int64
+		for _, stmt := range stats.Statements() {
+			if strings.Contains(stmt.SQL, "sort_value") {
+				n, err := store.SQLiteStatementSteps(ctx, c.db, stmt.SQL, stmt.Args[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				total += n
+			}
+		}
+		return total
+	}
+	few, many := steps(20), steps(420)
+	// The date index holds what decides: some steps an entry, not a title's
+	// rules.
+	if many-few > 400*20 {
+		t.Errorf("400 films and 400 series without a date cost %d steps, %d with 20 of each", many, few)
+	}
+}

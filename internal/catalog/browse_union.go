@@ -293,6 +293,10 @@ func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, union titleUnionScopes
 		if where == "" {
 			continue
 		}
+		// Then no title without a date or with a coming one is in the union.
+		dated := !slices.ContainsFunc(union.scopes, func(scope titleUnionCountScope) bool {
+			return (scope.filter.Type == "" || scope.filter.Type == typ) && !scope.filter.KnownAddedDate
+		})
 		col, known, index := "t.released_ts", "t.release_known=1", "catalog_titles_union_movie_added"
 		if typ == core.TypeShow {
 			col, known, index = "t.show_added_ts", "t.show_added_ts<>0", "catalog_titles_union_show_added"
@@ -305,6 +309,10 @@ func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, union titleUnionScopes
 		projection := " AS sort_value, t.sort_title FROM catalog_titles t"
 		plain := prefix + col + projection + c.indexedBy(index) + typeWhere + " AND " + known + " AND " + col + "<=?"
 		plainArgs := append(slices.Clone(args), now.Unix())
+		if typ == core.TypeMovie && dated {
+			ranks = append(ranks, titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: plain, Args: plainArgs}, typ: typ})
+			continue
+		}
 		exceptionValue := "CAST(NULL AS BIGINT)"
 		var exceptionArgs []any
 		// The undated and future-dated titles are a short list read from
@@ -330,10 +338,17 @@ func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, union titleUnionScopes
 			showAdded := c.indexedBy("catalog_titles_union_show_added")
 			// Every listing excludes adult titles, and the index has that
 			// column before the date: without it the read walks the index.
-			keys = "SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.adult=0 AND x.show_added_ts=0" +
-				" UNION ALL SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.adult=0 AND x.show_added_ts>?" +
+			// It holds the release date too, so a series that can't be shown
+			// without one is left out before its row is read.
+			released := ""
+			keyArgs = []any{now.Unix(), now.Unix()}
+			if dated {
+				released = " AND x.release_known=1 AND x.released_ts<=?"
+				keyArgs = []any{now.Unix(), now.Unix(), now.Unix(), now.Unix()}
+			}
+			keys = "SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.adult=0 AND x.show_added_ts=0" + released +
+				" UNION ALL SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.adult=0 AND x.show_added_ts>?" + released +
 				" UNION ALL " + pending
-			keyArgs = append(keyArgs, now.Unix())
 		}
 		// A title can be in more than one of the lists.
 		join := " CROSS JOIN catalog_titles t ON t.key=exception_keys.key"
