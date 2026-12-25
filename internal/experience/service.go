@@ -1124,8 +1124,23 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 	if bounded && q.NoTotal {
 		scanLimit = q.CandidateScanLimit
 	}
+	// The walk below asks every title whether the viewer may see it. Where SQL
+	// can ask first, let it: a share limited to a label that few titles carry
+	// would send the walk through the whole library for one page.
+	walk := q.Filter
+	if !expand && s.d.PageExclusions != nil {
+		ex := s.d.PageExclusions(ctx, v, library.Type)
+		if ex.Err != nil {
+			return core.Page{}, ex.Err
+		}
+		if allowed, fits, none := viewerBrowseFilter(walk, v, ex, library.Type); none {
+			return core.Page{Items: []core.Title{}, TotalExact: true}, nil
+		} else if fits {
+			walk = allowed
+		}
+	}
 	for offset := 0; ; {
-		filter := q.Filter
+		filter := walk
 		if expand {
 			filter = scopedShowFilter(q.Filter, nil)
 		}
