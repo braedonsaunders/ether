@@ -187,6 +187,10 @@ func startExec(starting context.Context, c Command) (*execProcess, error) {
 		}
 		return nil, fmt.Errorf("transcode: encoder guardian failed: %w", p.err)
 	case <-starting.Done():
+		select {
+		case p.pid = <-output.pid:
+		default:
+		}
 		return nil, p.end(starting, c.Path)
 	}
 }
@@ -280,28 +284,41 @@ type leftBehind struct {
 
 func (e *leftBehind) Unwrap() error { return e.error }
 
-// end is Stop for a program whose caller must go on, and returns why ctx ended. When the
-// program does not end, the guardian is killed, and with it goes what it started. If the
-// system doesn't let go even then, the program is left behind (leftBehind): nothing that it
-// still writes arrives anywhere.
+// end is Stop for a program whose caller must go on, and returns why ctx ended. A program
+// that the system doesn't let go of is left behind (leftBehind).
 func (p *execProcess) end(ctx context.Context, name string) error {
 	p.askToEnd()
-	if p.endsWithin(p.patience) {
+	if p.endsWithin(p.patience) || p.force(name) {
 		return ctx.Err()
 	}
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		<-p.done
+		for encoderLives(p.pid) {
+			time.Sleep(10 * time.Second)
+		}
+	}()
+	return &leftBehind{ctx.Err(), gone}
+}
+
+// force kills a program that did not end when it was asked to, and its guardian. It reports
+// whether both are gone. A graphics driver can hold the program all the same; then nothing
+// that it still writes arrives anywhere.
+func (p *execProcess) force(name string) (gone bool) {
 	if p.pid > 0 {
 		killEncoderGroup(p.pid)
 	}
 	if p.cmd.Process != nil {
 		_ = p.cmd.Process.Kill()
 	}
-	ended := p.endsWithin(p.patience)
-	p.output.close()
-	slog.Warn("transcode: a program did not end when it was stopped", "program", filepath.Base(name), "pid", p.pid, "ended_when_killed", ended)
-	if ended {
-		return ctx.Err()
+	gone = p.endsWithin(p.patience)
+	for until := time.Now().Add(p.patience); gone && encoderLives(p.pid); time.Sleep(50 * time.Millisecond) {
+		gone = time.Now().Before(until)
 	}
-	return &leftBehind{ctx.Err(), p.done}
+	p.output.close()
+	slog.Warn("transcode: a program did not end when it was stopped", "program", filepath.Base(name), "pid", p.pid, "ended_when_killed", gone)
+	return gone
 }
 
 func (p *execProcess) endsWithin(d time.Duration) bool {
@@ -379,6 +396,8 @@ func (w *synchronizedWriter) Write(p []byte) (int, error) {
 }
 
 // outputLock is held while a program's output is passed on. Closed, nothing is any more.
+// Closing waits for a write that is under way: whoever runs a program with a limit must
+// give it a writer that doesn't wait for a reader.
 type outputLock struct {
 	mu     sync.Mutex
 	closed bool

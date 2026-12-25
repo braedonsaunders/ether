@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -111,11 +110,54 @@ func TestStoppedProgramEndsWithoutItsGuardian(t *testing.T) {
 			t.Fatal("still there")
 		}
 	}
-	program, _ := os.FindProcess(p.pid)
-	for deadline := time.Now().Add(time.Minute); program.Signal(syscall.Signal(0)) == nil; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the program goes on without its guardian")
+	if encoderLives(p.pid) {
+		t.Fatal("the program goes on without its guardian")
+	}
+}
+
+// The driver can hold a program whose guardian is gone. It is there until it is really gone,
+// also where nobody takes note of its end.
+func TestProgramThatOutlivesItsGuardian(t *testing.T) {
+	program := exec.Command(os.Args[0], "-test.run=^TestEncoderLifecycleHelper$")
+	program.Env = append(os.Environ(), "ETHER_TEST_ENCODER_MODE=wait")
+	if err := program.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reaped := false
+	defer func() {
+		if _ = program.Process.Kill(); !reaped {
+			_ = program.Wait()
 		}
+	}()
+	guardian := exec.Command(os.Args[0], "-test.run=^TestEncoderLifecycleHelper$")
+	guardian.Env = program.Env
+	if err := guardian.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p := &execProcess{cmd: guardian, output: &outputLock{}, pid: program.Process.Pid, patience: 500 * time.Millisecond, done: make(chan struct{})}
+	go func() { _ = guardian.Wait(); close(p.done) }()
+	if !encoderLives(p.pid) {
+		t.Fatal("a program that runs counts as gone")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, left := errors.AsType[*leftBehind](p.end(ctx, "helper")); !left {
+		t.Fatal("a program that outlives its guardian counts as ended")
+	}
+	<-p.done
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+		_ = program.Process.Kill()
+		for deadline := time.Now().Add(time.Minute); encoderLives(p.pid); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("one that was killed counts as there")
+			}
+		}
+	}
+	_ = program.Process.Kill()
+	_ = program.Wait()
+	reaped = true
+	if encoderLives(p.pid) || !p.force("helper") {
+		t.Error("one that is gone counts as there")
 	}
 }
 
@@ -129,7 +171,7 @@ type hangingRunner struct {
 func (r *hangingRunner) Run(ctx context.Context, _ Command) error {
 	r.runs++
 	<-ctx.Done()
-	return (&execProcess{cmd: &exec.Cmd{}, output: &outputLock{}, patience: stopPatience, lifetime: os.NewFile(^uintptr(0), ""), done: r.gone}).end(ctx, "ffmpeg")
+	return (&execProcess{cmd: &exec.Cmd{}, output: &outputLock{}, patience: stopPatience, done: r.gone}).end(ctx, "ffmpeg")
 }
 
 // A check whose program never ends gives its place back and says nothing about the card.
@@ -159,6 +201,7 @@ func TestCheckThatNeverEndsIsLeftBehind(t *testing.T) {
 			res.release()
 		}
 		close(hangs.gone)
+		synctest.Wait()
 		if _, err := check(); !errors.Is(err, context.DeadlineExceeded) || hangs.runs != 2 {
 			t.Fatalf("after it has ended, %d runs: %v", hangs.runs, err)
 		}

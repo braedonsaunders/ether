@@ -60,3 +60,17 @@ func callProcess(proc *windows.LazyProc, p *os.Process) error {
 
 // killEncoderGroup does nothing: the job of the guardian ends its encoder with it.
 func killEncoderGroup(int) {}
+
+// encoderLives reports whether a program that was killed is still there.
+func encoderLives(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return false
+	}
+	defer windows.CloseHandle(h)
+	state, err := windows.WaitForSingleObject(h, 0)
+	return err == nil && state == uint32(windows.WAIT_TIMEOUT)
+}
