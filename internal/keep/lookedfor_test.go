@@ -313,7 +313,7 @@ func TestLookedForByName(t *testing.T) {
 		}
 	}
 	// A file of an item counts as the item does, but for one that says no title.
-	for file, want := range map[string]bool{"A24 Box/Glass Harbour (2011)/a.mkv": true, "x/odd folder/b.mkv": true, "Season 01/S01E02.mkv": false, "Box/Another.Thing.2011.mkv": false} {
+	for file, want := range map[string]bool{"A24 Box/Glass Harbour (2011)/film.mkv": true, "x/odd folder/film.mkv": true, "x/film.mkv": false, "Season 01/S01E02.mkv": false, "Box/Another.Thing.2011.mkv": false} {
 		if got := must(l.Of(ctx, reading, []LookedForItem{{Name: "Elsewhere.Box.1080p", Files: []string{"readme.txt", file}}})); got.Looking[0] != want {
 			t.Errorf("with the file %q: %t", file, got.Looking[0])
 		}
