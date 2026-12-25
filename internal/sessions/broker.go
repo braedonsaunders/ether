@@ -73,6 +73,11 @@ type BrokerDeps struct {
 	// it replaces SelectTracks and must preserve the unscoped behavior.
 	SelectScopedTracks func(context.Context, *core.Viewer, core.Device, *core.Title, core.MediaInfo, core.DecideOptions, bool, bool) (core.DecideOptions, error)
 	Lookup             func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error)
+	// StartAllowed asks the rules of the catalogue, the server's and the viewer's own, for
+	// a title that Lookup or MediaLookup found and that is about to play. It is asked when
+	// playing starts and not again while it goes on. It returns core.ErrNotFound for a title
+	// that the rules hide.
+	StartAllowed func(context.Context, *core.Viewer, *core.Title) error
 	// ContentGuideDecision checks only locally cached guide facts and is used
 	// only for actual playback plans and opens, never for browse visibility.
 	ContentGuideDecision func(context.Context, *core.Viewer, *core.Title) error
@@ -744,6 +749,16 @@ func (b *Broker) titleUnreleased(ctx context.Context, title *core.Title) bool {
 		(b.deps.ArrLibraryDownloaded == nil || !b.deps.ArrLibraryDownloaded(ctx, title.Key))
 }
 
+// startAllowed is the one place that says whether the rules of the catalogue let a title
+// start: for a plan, a disc, a trailer, a source offer and a link that is opened. What a
+// request already opened is not asked again.
+func (b *Broker) startAllowed(ctx context.Context, viewer *core.Viewer, title *core.Title) error {
+	if b.deps.StartAllowed == nil || core.TitleAdmitted(ctx, viewer, title.Key) {
+		return nil
+	}
+	return b.deps.StartAllowed(ctx, viewer, title)
+}
+
 type waitForPreparationKey struct{}
 
 // WithPreparationCompletion lets an in-process caller join preparation until
@@ -959,6 +974,13 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	}
 	if title == nil || title.Key != req.Item {
 		return frontend.PlayPlan{}, core.ErrNotFound
+	}
+	_, opensDisc := ctx.Value(discOpenKey{}).(*discOpenAttempt)
+	_, inDisc := ctx.Value(discSelectionKey{}).(core.KindInput) // which was asked for when it opened
+	if (play || opensDisc || core.PrerollPreparation(ctx)) && !inDisc {
+		if err := b.startAllowed(ctx, v, title); err != nil {
+			return frontend.PlayPlan{}, err
+		}
 	}
 	if play && b.deps.ContentGuideDecision != nil {
 		if err := b.deps.ContentGuideDecision(ctx, v, title); err != nil {

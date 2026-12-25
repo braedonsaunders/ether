@@ -2244,7 +2244,8 @@ A library's **Rules** tab controls which titles Ether exposes to your apps.
 Add ordered rules that show or hide titles, choose movies, TV, or both, and
 combine conditions with **All** or **Any**. The first matching rule wins, and
 **Everything else** sets what no rule matches. A hidden title leaves browsing,
-search, recommendations and collections. To keep titles out of
+search, recommendations and collections, and no app can start it. What is playing
+when you add the rule plays on. To keep titles out of
 browsing without hiding them from search, set a hide rule to **Hide from
 browsing only**: matching titles leave library browsing, Home and hub rows,
 recommendations, New Releases, Trending and catalogue collections, but anyone

@@ -91,6 +91,36 @@ func TestCachedChannelPolicyIsScopedAndLocal(t *testing.T) {
 	}
 }
 
+// A channel is closed to a viewer while a title is on that the library rules hide from
+// them, or an episode of such a show.
+func TestChannelAsksForTheRulesOfItsTitle(t *testing.T) {
+	ctx := t.Context()
+	episode, show := core.EpisodeKey(7, 1, 1), core.ShowKey(7)
+	titles := map[core.RatingKey]*core.Title{episode: {Key: episode, Type: core.TypeEpisode, ShowKey: show}, show: {Key: show, Type: core.TypeShow}}
+	cached := func(_ context.Context, k core.RatingKey) (*core.Title, error) {
+		if titles[k] == nil {
+			return nil, core.ErrNotFound
+		}
+		return titles[k], nil
+	}
+	var hidden core.RatingKey
+	service := testService(t, Options{Catalog: &policyCatalog{titles: titles}, Now: func() time.Time { return time.Unix(100, 0) },
+		Allowed: func(_ context.Context, _ *core.User, title *core.Title) bool { return title.Key != hidden }})
+	channel := testChannel()
+	channel.Items = []Item{{Key: episode, Title: "Episode", DurationMS: 60000}}
+	if _, err := service.SaveChannel(ctx, channel); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.refreshVirtualGuide(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, hidden = range []core.RatingKey{0, episode, show} {
+		if err := service.AllowedChannelCached(ctx, &core.User{ID: 7}, channel.ID, cached); (err == nil) != (hidden == 0) {
+			t.Errorf("%d is hidden: %v", hidden, err)
+		}
+	}
+}
+
 func TestCachedChannelPolicyDeniesBeforeColdGuide(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
