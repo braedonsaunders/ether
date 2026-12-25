@@ -122,6 +122,9 @@ type Layout struct {
 	Container string         `json:"container"` // raw | rar | 7z | split
 	Members   []Member       `json:"members"`
 	Volumes   []VolumeLayout `json:"volumes,omitempty"`
+	// OrderRead: nothing that says the order of the volumes was left unread.
+	// Layouts from before this was kept may hold an order that was guessed.
+	OrderRead bool `json:"orderRead,omitempty"`
 	// FirstArticles are decoded first articles of archive volumes, keyed by
 	// file index, capped by the vault (archive headers only).
 	FirstArticles map[int][]byte `json:"-"`

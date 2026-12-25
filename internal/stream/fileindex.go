@@ -18,12 +18,14 @@ import (
 // ("anchor"); slots between anchors are re-estimated from the nearest anchor
 // before them, so a non-uniform post is corrected as more parts are seen.
 type postedFile struct {
-	record  *release // vault feedback for this posting, independent of disk-cache identity
-	idx     int      // index in nzb.Files
-	file    *nzb.File
-	groups  []string
-	segBase int // global segment number of slot 0 (cache key)
-	defPart func() int64
+	record *release // vault feedback for this posting, independent of disk-cache identity
+	idx    int      // index in nzb.Files
+	file   *nzb.File
+	// identifiedBy said last what file is; guarded by the release's infoMu.
+	identifiedBy *identification
+	groups       []string
+	segBase      int // global segment number of slot 0 (cache key)
+	defPart      func() int64
 
 	mu           sync.RWMutex
 	slots        []slot

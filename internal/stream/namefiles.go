@@ -41,7 +41,11 @@ func (e *Engine) NameFiles(ctx context.Context, releaseID string, nzbData []byte
 		sort.SliceStable(toName, func(i, j int) bool { return toName[i].idx < toName[j].idx })
 		set := rel.loadPar2(ctx, b.prio, b.fo, rel.par2IndexFile())
 		if _, _, err := b.probeObfuscated(ctx, toName, set, nil); err != nil {
+			b.takeBack()
 			return nil, fmt.Errorf("naming pack files: %w", err)
+		}
+		if b.unreadOrder {
+			rel.unreadOrder.Store(true)
 		}
 	}
 	rel.infoMu.Lock()
@@ -113,8 +117,7 @@ func snapshotArchiveOrder(rel *release) archiveRenameSnapshot {
 		orig: make(map[*nzb.File]fileIdentitySnapshot, len(rel.files)),
 	}
 	for _, pf := range rel.files {
-		f := pf.file
-		snap.orig[f] = fileIdentitySnapshot{name: f.Name, info: f.Info, obfuscated: f.Obfuscated}
+		snap.orig[pf.file] = identityOf(pf.file)
 	}
 	for _, s := range nzb.GroupSets(rel.doc.Files) {
 		if len(s.Volumes) >= 2 {
@@ -127,6 +130,63 @@ func snapshotArchiveOrder(rel *release) archiveRenameSnapshot {
 		}
 	}
 	return snap
+}
+
+func identityOf(f *nzb.File) fileIdentitySnapshot {
+	return fileIdentitySnapshot{name: f.Name, info: f.Info, obfuscated: f.Obfuscated}
+}
+
+// identification is what the files one builder identified were before, and by
+// whom.
+type identification struct {
+	was map[*postedFile]identified
+}
+
+type identified struct {
+	fileIdentitySnapshot
+	by *identification
+}
+
+// setFileInfo changes what pf is taken for, and remembers what it was before:
+// see takeBack.
+func (b *builder) setFileInfo(pf *postedFile, change func()) {
+	b.rel.setFileInfo(func() {
+		if b.identified == nil {
+			b.identified = &identification{was: map[*postedFile]identified{}}
+		}
+		if _, ok := b.identified.was[pf]; !ok {
+			b.identified.was[pf] = identified{identityOf(pf.file), pf.identifiedBy}
+		}
+		change()
+		pf.identifiedBy = b.identified
+	})
+}
+
+func (b *builder) identifyFile(pf *postedFile, name string, info nzb.FileInfo, obfuscated bool) {
+	b.setFileInfo(pf, func() { pf.identify(fileIdentitySnapshot{name, info, obfuscated}) })
+}
+
+// identify is called with the release's infoMu held.
+func (pf *postedFile) identify(as fileIdentitySnapshot) {
+	pf.file.Name, pf.file.Info, pf.file.Obfuscated = as.name, as.info, as.obfuscated
+	pf.setName(as.name)
+}
+
+// takeBack undoes what this builder made of the files. One that somebody else has
+// identified since then stays as it is, also when both found the same.
+func (b *builder) takeBack() {
+	b.rel.setFileInfo(func() {
+		if b.identified == nil {
+			return
+		}
+		for pf, was := range b.identified.was {
+			if pf.identifiedBy == b.identified {
+				pf.identify(was.fileIdentitySnapshot)
+				pf.identifiedBy = was.by
+			}
+		}
+		b.identified = nil
+	})
 }
 
 // guardArchiveRename validates post-rename archive sets against snap and cached
@@ -143,6 +203,8 @@ func (b *builder) guardArchiveRename(ctx context.Context, snap archiveRenameSnap
 	}
 	b.rel.infoMu.RUnlock()
 
+	// The heads are in memory: a caller who has gone must not turn off the check.
+	ctx = context.WithoutCancel(ctx)
 	rarVols := make(map[*nzb.File]*archive.RARVolume, len(rarFiles))
 	for _, pf := range rarFiles {
 		seg, ok := b.e.hot.get(segKey{b.rel.digest, pf.segBase})
@@ -167,13 +229,12 @@ func (b *builder) guardArchiveRename(ctx context.Context, snap archiveRenameSnap
 		if !ok {
 			return
 		}
-		if f.Name == o.name && f.Info == o.info && f.Obfuscated == o.obfuscated {
+		if identityOf(f) == o {
 			return
 		}
-		f.Name, f.Info, f.Obfuscated = o.name, o.info, o.obfuscated
 		if pf := byFile[f]; pf != nil {
 			reverted[pf] = true
-			pf.setName(o.name)
+			pf.identify(o)
 		}
 	}
 	nameChanged := func(f *nzb.File) bool {

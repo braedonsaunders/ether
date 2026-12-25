@@ -58,6 +58,7 @@ type release struct {
 	planYield      atomic.Pointer[context.CancelFunc] // ends the background build that holds planGate
 	plan           *plan
 	planErr        error       // permanent rejection, cached
+	unreadOrder    atomic.Bool // a volume that should say its number is lost: the order is a guess
 	invalidatePlan atomic.Bool // a persistent layout failed; rebuild on the next open
 
 	// namedMu serialises NameFiles; named is its result, kept so a later
@@ -239,9 +240,12 @@ func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID str
 				b.e.log.Debug("replanning legacy vault disc layout", "kind", p.kind)
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err // it was not read to the end: the layout may be good
+		}
 		r.saved = nil
 	}
-	p, err := b.build(ctx)
+	p, err := r.runBuild(ctx, b)
 	if probeOnly && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -249,12 +253,32 @@ func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID str
 		err = fmt.Errorf("stream: planner returned no layout: %w", ErrCorrupt)
 	}
 	if err != nil {
-		if IsRejection(err) && ctx.Err() == nil && !probeOnly {
+		if IsRejection(err) && !probeOnly {
 			r.planErr = err
 		}
 		return nil, err
 	}
 	r.plan = p
+	return p, nil
+}
+
+// runBuild builds a plan. Some steps go on without what they can't read. A
+// build that was ended, or that failed for now, may so have named and numbered
+// the files from a part of what they say. The next one must not start from that.
+func (r *release) runBuild(ctx context.Context, b *builder) (*plan, error) {
+	p, err := b.build(ctx)
+	if ended := ctx.Err(); ended != nil && (err == nil || IsRejection(err)) {
+		err = ended // it hasn't seen enough for either
+	}
+	if err != nil {
+		if !IsRejection(err) {
+			b.takeBack()
+		}
+		return nil, err
+	}
+	if b.unreadOrder {
+		r.unreadOrder.Store(true)
+	}
 	return p, nil
 }
 
@@ -276,10 +300,12 @@ type builder struct {
 	// missingOpaqueHeadSet is the leading RAR set when identification observed
 	// a separate provider miss for an opaque file. Its volume is unknown.
 	missingOpaqueHeadSet string
+	identified           *identification // guarded by infoMu
+	unreadOrder          bool            // see release.unreadOrder
 	// Opaque files may be reconsidered after a PAR2 lookup or another probe
 	// wave. Keep confirmed head misses and tail numbering results for this build.
 	missingProbeHeads map[*postedFile]error
-	probedTailNumbers map[slotRef]int
+	probedTailNumbers map[slotRef]tailNumber
 	// memberISOs are the other disc images of the archive planFor just planned,
 	// the further discs of a multi-disc release.
 	memberISOs        []*plan
@@ -853,13 +879,6 @@ func (r *release) fileInfo(pf *postedFile) (string, nzb.FileInfo, bool) {
 	r.infoMu.RLock()
 	defer r.infoMu.RUnlock()
 	return pf.Name(), pf.file.Info, pf.file.Obfuscated
-}
-
-func (r *release) identifyFile(pf *postedFile, name string, info nzb.FileInfo, obfuscated bool) {
-	r.setFileInfo(func() {
-		pf.file.Name, pf.file.Info, pf.file.Obfuscated = name, info, obfuscated
-		pf.setName(name)
-	})
 }
 
 // setFileInfo applies a change to nzb file identification under infoMu.
