@@ -48,7 +48,7 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 	ctx, coverage := core.WithSearchCoverage(ctx)
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
-	return s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	ranked, err := s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		var rows []core.Release
 		var answers *core.SourceAnswers
 		var incomplete error
@@ -62,6 +62,11 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 		}
 		return rows, func() error { return s.keepVerdict(coverage, gather, answers, incomplete) }
 	})
+	if errors.Is(err, core.ErrKeepUnranked) && coverage.Unjudged() && !coverage.MissingEvidence() {
+		// The catalogue did not say which film they are of. That is nothing found for now.
+		err = &core.KeepGapError{Until: s.now().Add(nobodyFor), Err: core.ErrSourceUnavailable}
+	}
+	return ranked, err
 }
 
 const (

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -243,6 +244,12 @@ func TestKeepAsksTMDBWithinLimits(t *testing.T) {
 	}
 	s.movieNamesakeWait, hang = time.Millisecond, true
 	search(0, 1)
+	// For now nothing was found then, and there is a time to look again.
+	_, err := s.SearchForKeep(t.Context(), the, "1080p")
+	var gap *core.KeepGapError
+	if errors.Is(err, core.ErrKeepUnranked) || !errors.As(err, &gap) || gap.Nobody || gap.Near || time.Until(gap.Until) < time.Minute || time.Until(gap.Until) > time.Hour {
+		t.Errorf("nobody can judge them: %v, %+v", err, gap)
+	}
 	s.movieNamesakeWait, hang = time.Minute, false
 	search(5, 4)
 	search(7, 2) // the rest
