@@ -226,3 +226,23 @@ func TestStartAllowedWithoutRules(t *testing.T) {
 		}
 	}
 }
+
+// A no to a title with its details stands: one read shows that nothing is missing, and the
+// rules are not asked again.
+func TestStartAllowedAsksOnceWithDetails(t *testing.T) {
+	c, err := catalog.New(store.OpenTest(t), nil, config.Catalog{Language: "en-US"}, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	title := core.Title{Key: core.MovieKey(12), Type: core.TypeMovie, Title: "Night House", Year: 2001, Released: time.Date(2001, 2, 3, 0, 0, 0, 0, time.UTC), Genres: []string{"Horror"}}
+	if err := c.UpsertDetailedTitle(t.Context(), title); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetLibraryPolicies(t.Context(), catalog.LibraryPolicies{MovieRules: []core.LibraryExclusion{hideGenre("movie", "Horror")}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stats := store.WithQueryStats(t.Context())
+	if err := (&App{catalog: c}).startAllowed(ctx, &core.User{ID: 2}, &title); !errors.Is(err, core.ErrNotFound) || stats.Queries() != 1 {
+		t.Errorf("%v after %d statements", err, stats.Queries())
+	}
+}

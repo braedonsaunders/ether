@@ -663,12 +663,12 @@ func TestEpisodesOfFoldersStart(t *testing.T) {
 			}
 			check(t, w, links)
 			for viewer, plays := range map[*core.User]bool{w.owner(): true, {ID: w.viewer.ID, AllowedLibraries: []core.LibraryID{core.LibraryShows}}: false} {
-				for _, key := range []core.RatingKey{inFolder, other} {
+				for _, key := range []core.RatingKey{inFolder, other, core.ShowKey(9301)} { // the show for its trailer
 					title, err := w.catalog.StoredTitle(t.Context(), key)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := w.startAllowed(t.Context(), viewer, title); (err == nil) != (plays && key == inFolder) {
+					if err := w.startAllowed(t.Context(), viewer, title); (err == nil) != (plays && key != other) {
 						t.Errorf("viewer %d, %d: %v", viewer.ID, key, err)
 					}
 				}

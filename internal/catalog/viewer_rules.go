@@ -393,27 +393,29 @@ func (c *Catalog) HidesNothing(u *core.User) bool {
 	return c.viewerFilter(id, true).Passive()
 }
 
-// FetchMissingDetails fetches the details of a film or a show that never had any. Get
-// does not wait for those of a show with stored episodes, so this waits for the fetch that
-// is under way. All of it ends after the time that a read of a title without details has.
-func (c *Catalog) FetchMissingDetails(ctx context.Context, key core.RatingKey) {
+// FetchMissingDetails fetches the details of a film or a show that never had any, and
+// reports whether they were missing. Get does not wait for those of a film from a list or of
+// a show with stored episodes, so this waits for the fetch that is under way. All of it ends
+// after the time that a read of a title without details has.
+func (c *Catalog) FetchMissingDetails(ctx context.Context, key core.RatingKey) bool {
 	ctx, cancel := context.WithTimeout(ctx, hydrateWait)
 	defer cancel()
-	c.fetchMissingDetails(ctx, key)
+	return c.fetchMissingDetails(ctx, key)
 }
 
-func (c *Catalog) fetchMissingDetails(ctx context.Context, key core.RatingKey) {
+func (c *Catalog) fetchMissingDetails(ctx context.Context, key core.RatingKey) bool {
 	var detail int
 	err := c.db.QueryRowContext(ctx, `SELECT detail FROM catalog_titles WHERE key=?`, int64(key)).Scan(&detail)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) || detail != 0 {
-		return
+		return false
 	}
 	_, _ = c.Get(ctx, key)
-	if key.Kind() != core.KindShow {
-		return
+	refresh := movieRefreshKey(key.TMDB())
+	if key.Kind() == core.KindShow {
+		refresh = showRefreshKey(key.TMDB())
 	}
 	c.hydrateMu.Lock()
-	running := c.hydrating[showRefreshKey(key.TMDB())]
+	running := c.hydrating[refresh]
 	c.hydrateMu.Unlock()
 	if running != nil {
 		select {
@@ -421,6 +423,7 @@ func (c *Catalog) fetchMissingDetails(ctx context.Context, key core.RatingKey) {
 		case <-ctx.Done():
 		}
 	}
+	return true
 }
 
 // strictVisible is visibleWith plus the fail-closed rule for strict viewers.

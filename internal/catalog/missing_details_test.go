@@ -62,11 +62,20 @@ func storeShow(t *testing.T, c *Catalog, id int64, episode bool) core.RatingKey 
 	return core.ShowKey(id)
 }
 
-// Whoever asks waits for the fetch that is under way, and their one time ends every wait: for
-// a film and a show without a row, one with a row, and one with stored episodes.
+// Whoever asks waits for the fetch that is under way, and their one time ends every wait,
+// whatever is stored of the title or remembered from a list. Details that are there, or that
+// cannot be asked for, are not missing.
 func TestFetchMissingDetailsWaitsForOneFetch(t *testing.T) {
 	for name, key := range map[string]func(*testing.T, *Catalog) core.RatingKey{
-		"a film without a row":    func(*testing.T, *Catalog) core.RatingKey { return core.MovieKey(11) },
+		"a film without a row": func(*testing.T, *Catalog) core.RatingKey { return core.MovieKey(11) },
+		"a film from a list": func(t *testing.T, c *Catalog) core.RatingKey {
+			film := core.Title{Key: core.MovieKey(11), Type: core.TypeMovie, Title: "Film", IDs: core.IDs{TMDB: 11}, Released: time.Date(2001, 6, 3, 0, 0, 0, 0, time.UTC)}
+			if err := c.UpsertTitle(t.Context(), film, false); err != nil {
+				t.Fatal(err)
+			}
+			c.rememberListSummaries([]core.Title{film})
+			return film.Key
+		},
 		"a show without a row":    func(*testing.T, *Catalog) core.RatingKey { return core.ShowKey(21) },
 		"a show without episodes": func(t *testing.T, c *Catalog) core.RatingKey { return storeShow(t, c, 21, false) },
 		"a show with episodes":    func(t *testing.T, c *Catalog) core.RatingKey { return storeShow(t, c, 21, true) },
@@ -107,6 +116,10 @@ func TestFetchMissingDetailsWaitsForOneFetch(t *testing.T) {
 			if err := c.db.QueryRowContext(t.Context(), `SELECT detail FROM catalog_titles WHERE key=?`, int64(key)).Scan(&detail); err != nil || detail != 1 {
 				t.Errorf("details %d, %v", detail, err)
 			}
+			asked := p.calls.Load()
+			if c.fetchMissingDetails(t.Context(), key) || c.fetchMissingDetails(ended, core.MovieKey(12)) || p.calls.Load() != asked {
+				t.Error("missing with its details, or where the read fails")
+			}
 		})
 	}
 }
@@ -120,8 +133,11 @@ func TestFetchMissingDetailsWithEveryPlaceTaken(t *testing.T) {
 		c.hydrating[movieRefreshKey(1000+id)] = &hydration{done: make(chan struct{}), published: make(chan struct{})}
 	}
 	c.hydrateMu.Unlock()
-	c.FetchMissingDetails(t.Context(), core.ShowKey(21)) // comes back
-	c.FetchMissingDetails(t.Context(), storeShow(t, c, 22, true))
+	for _, key := range []core.RatingKey{core.MovieKey(11), core.ShowKey(21), storeShow(t, c, 22, true)} {
+		if !c.FetchMissingDetails(t.Context(), key) { // comes back
+			t.Errorf("%d: not missing", key)
+		}
+	}
 	if n := p.calls.Load(); n != 0 {
 		t.Errorf("asked %d times", n)
 	}
