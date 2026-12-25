@@ -87,3 +87,20 @@ func TestRealTableAndWorkflow(t *testing.T) {
 		t.Errorf("tests of this file: %q, %v", tests, err)
 	}
 }
+
+// Nothing with a test database is left out of both PostgreSQL runs, and nothing runs
+// in both.
+func TestPostgresRestIsWhatTheJobLeavesOut(t *testing.T) {
+	t.Chdir("../../..")
+	var out strings.Builder
+	if err := run([]string{"postgres-rest"}, strings.NewReader(""), &out); err != nil {
+		t.Fatal(err)
+	}
+	rest := strings.Fields(out.String())
+	for dir, want := range map[string]bool{"./internal/resolver": true, "./internal/personalize": true, "./internal/frontends/vela": true, "./internal/keep/match": true, "./cmd/ether": true,
+		"./internal/app": false, "./internal/catalog": false, "./internal/state": false, "./internal/frontends/plex": false, "./internal/yenc": false} {
+		if slices.Contains(rest, dir) != want {
+			t.Errorf("%s in the nightly run: %v, want %v", dir, !want, want)
+		}
+	}
+}

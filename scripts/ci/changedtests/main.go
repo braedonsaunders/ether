@@ -13,6 +13,11 @@
 // them run only the tests of their changed test files. "postgres" leaves out the
 // packages the PostgreSQL job doesn't run.
 //
+//	go run ./scripts/ci/changedtests postgres-rest
+//
+// prints just those: every package whose tests open a test database and which the
+// PostgreSQL job leaves out, one per line, for the nightly run.
+//
 // It leaves nothing untested: the small run has every test without the race
 // detector as well. This adds the race detector and PostgreSQL where a pull
 // request works.
@@ -27,9 +32,12 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -49,8 +57,11 @@ func main() {
 }
 
 func run(args []string, in io.Reader, out io.Writer) error {
+	if len(args) == 1 && args[0] == "postgres-rest" {
+		return postgresRest(out)
+	}
 	if len(args) != 1 || args[0] != "race" && args[0] != "postgres" {
-		return errors.New("usage: changedtests race|postgres < changed paths")
+		return errors.New("usage: changedtests race|postgres < changed paths, or changedtests postgres-rest")
 	}
 	var changed []string
 	for scanner := bufio.NewScanner(in); scanner.Scan(); {
@@ -80,6 +91,45 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	}
 	for _, line := range lines {
 		fmt.Fprintln(out, line)
+	}
+	return nil
+}
+
+// opensTestDatabase matches the calls of internal/store that give a test PostgreSQL
+// when ETHER_TEST_POSTGRES is set.
+var opensTestDatabase = regexp.MustCompile(`\bstore\.(OpenMemory|OpenTest|NewTestPostgresTarget)`)
+
+func postgresRest(out io.Writer) error {
+	packages, err := goPackages()
+	if err != nil {
+		return err
+	}
+	workflow, err := os.ReadFile(workflowPath)
+	if err != nil {
+		return err
+	}
+	keep, err := onPostgres(workflow)
+	if err != nil {
+		return err
+	}
+	for _, dir := range slices.Sorted(maps.Keys(packages)) {
+		if keep(dir) {
+			continue
+		}
+		files, err := filepath.Glob(filepath.Join(filepath.FromSlash(dir), "*_test.go"))
+		if err != nil {
+			return err
+		}
+		for _, file := range files {
+			source, err := os.ReadFile(file)
+			if err != nil {
+				return err
+			}
+			if opensTestDatabase.Match(source) {
+				fmt.Fprintln(out, "./"+dir)
+				break
+			}
+		}
 	}
 	return nil
 }

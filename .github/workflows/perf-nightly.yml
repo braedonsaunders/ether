@@ -1,10 +1,15 @@
-name: Nightly full-mirror performance gate
+name: Nightly full-mirror performance gate and PostgreSQL packages
 
 # The per-push gate (ci.yml, performance) compares a 54k and a 540k row
 # library. This one compares a full TMDB mirror (1.28M titles with long-tail
 # detail rows, 1.69M catalogue rows) against a tenth of it. It takes too long
 # for every push, so it measures beta nightly and can also run on demand
 # (docs/performance.md).
+#
+# GitHub starts a schedule only from the default branch's copy of this file. A
+# change here measures nothing at night before that branch has it; until then:
+#
+#	gh workflow run perf-nightly.yml --ref beta -f ref=beta
 on:
   schedule:
     - cron: '17 7 * * *'
@@ -14,6 +19,11 @@ on:
         description: Branch, tag or commit to measure
         required: false
         default: beta
+      only:
+        description: Run only the performance gates, or only the packages on PostgreSQL
+        type: choice
+        options: [both, gates, packages]
+        default: both
 
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.ref || 'beta' }}
@@ -25,6 +35,7 @@ permissions:
 jobs:
   performance-full-mirror:
     name: Full-mirror (1.3M titles) performance gate
+    if: inputs.only != 'packages'
     timeout-minutes: 300
     runs-on: ubuntu-latest
     steps:
@@ -57,6 +68,7 @@ jobs:
   # is an index seek on SQLite can read the catalogue whole there.
   performance-full-mirror-postgres:
     name: Full-mirror (1.3M titles) performance gate on PostgreSQL 14
+    if: inputs.only != 'packages'
     timeout-minutes: 340
     runs-on: ubuntu-latest
     services:
@@ -97,3 +109,61 @@ jobs:
         shell: bash
         run: |
           if [ -f "$RUNNER_TEMP/perf-gate-xlarge-postgres.md" ]; then cat "$RUNNER_TEMP/perf-gate-xlarge-postgres.md" >> "$GITHUB_STEP_SUMMARY"; fi
+
+  # Every package with a test database that ci.yml's PostgreSQL job leaves out, on
+  # the oldest server version Ether supports and on a current one. Per push they
+  # would cost more than they find; before a tag this is started by hand.
+  packages-postgres:
+    name: Packages on PostgreSQL ${{ matrix.postgres }} (${{ matrix.part }})
+    if: inputs.only != 'gates'
+    timeout-minutes: 140
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [14, 17]
+        part: [personalize, resolver, plugins, keep, frontends, rest]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: ether
+          POSTGRES_PASSWORD: ether
+          POSTGRES_DB: ether
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ether -d ether"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || 'beta' }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Stage pinned ffmpeg/ffprobe
+        run: |
+          bash scripts/fetch-ffmpeg.sh linux-amd64
+          echo "$GITHUB_WORKSPACE/dist/ffmpeg/linux-amd64" >> "$GITHUB_PATH"
+      - name: Test on PostgreSQL
+        env:
+          CGO_ENABLED: "0"
+          ETHER_TEST_POSTGRES: postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable
+          PART: ${{ matrix.part }}
+        shell: bash
+        run: |
+          source scripts/ci/checks.sh
+          source scripts/ci/go-test-shards.sh
+          pkgs=$(go_test_postgres_packages "$PART")
+          # shellcheck disable=SC2086 # one argument per package
+          run_ci_check go test -count=1 -timeout 2h $pkgs
+          finish_ci_checks
+      - name: Summarize test failures
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/ci/checks.sh summary

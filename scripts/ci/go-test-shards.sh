@@ -69,3 +69,19 @@ go_test_rest_packages() {
     packages=$(go list ./...) || return 1
     grep -vE '/ether/internal/(app|transcode|playback)($|/)' <<< "$packages" | grep -E "$pattern" | grep -vE "$exclude"
 }
+
+# go_test_postgres_packages PART prints the packages of one part of the nightly
+# PostgreSQL run: together every package with a test database that the PostgreSQL job
+# of ci.yml leaves out. "rest" takes what no other part names.
+go_test_postgres_packages() {
+    local named='^\./internal/(personalize|resolver|plugins|keep|frontends)(/|$)' packages
+    packages=$(go run ./scripts/ci/changedtests postgres-rest) || return 1
+    case "$1" in
+        personalize|resolver|plugins|keep|frontends) grep -E "^\./internal/$1(/|\$)" <<< "$packages" ;;
+        rest) grep -vE "$named" <<< "$packages" ;;
+        *)
+            printf '::error::unknown part of the PostgreSQL run: %s\n' "$1" >&2
+            return 1
+            ;;
+    esac
+}
