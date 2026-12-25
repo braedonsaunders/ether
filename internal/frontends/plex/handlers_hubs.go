@@ -1077,10 +1077,18 @@ func (s *Server) continueHub(ctx context.Context, pr *Request, v cwVariant, sec 
 		// A newer episode from another library must not fill this shelf's page.
 		fetch = s.saferFetchCount(pr.User, plexOnDeckLimit)
 	}
+	leavesOut := v == cwHome && leavesOutPlugins(ctx)
+	if leavesOut {
+		fetch = 0 // no limit: newer plugin titles must not fill the row
+	}
 	picked, _ := reqmemo.Do(ctx, fmt.Sprintf("plex:continue:%p:%d:%s:%d:%t:%d", s, uid, t, fetch, unfiltered, scope.ID), func() (selection, error) {
 		selector := s.continueExperienceForSection(pr, scope)
 		if unfiltered {
 			selector = selector.WithoutFilter()
+		}
+		if leavesOut {
+			items, state := selector.Row(frontend.WithMovieResumeCutoff(ctx, s.onDeckSince()), pr.User, t, fetch)
+			return selection{items: items, state: state}, ctx.Err()
 		}
 		items, state, more := selector.Shelf(frontend.WithMovieResumeCutoff(ctx, s.onDeckSince()), pr.User, t, fetch)
 		return selection{items, state, more}, ctx.Err()
@@ -1089,6 +1097,9 @@ func (s *Server) continueHub(ctx context.Context, pr *Request, v cwVariant, sec 
 	if scope.ID != 0 {
 		// If membership cannot be checked, suppress the shelf.
 		items, _ = s.scopedSectionMembers(frontend.WithCatalogViewer(ctx, pr.User), scope, items)
+	}
+	if leavesOut {
+		items = s.withoutUnpinnedPlugins(ctx, items)
 	}
 	if windowed := s.onDeckWindowed(items, state); len(windowed) < len(items) {
 		// Newest first: the window cut the tail, and the overflow
@@ -1122,7 +1133,7 @@ func (s *Server) continueHub(ctx context.Context, pr *Request, v cwVariant, sec 
 		vis = s.sectionVisibility(ctx, sec)
 	}
 	items = s.visibleTitlesWithCtx(ctx, vis, pr.User, items)
-	if scope.ID != 0 {
+	if scope.ID != 0 || leavesOut {
 		more = len(items) > count
 	}
 	if count > 0 && len(items) > count {
@@ -1281,6 +1292,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	}
 	ctx := withStoredPolicy(r.Context())
 	pr := FromContext(ctx)
+	ctx = s.withHomePins(ctx, pr, q)
 	count := countParam(r, 12)
 	composed := s.designerPageActive()
 	suggestionSlots := s.pageUsesSuggestionSlots(ctx, pr, "home")
@@ -1728,6 +1740,7 @@ func (s *Server) handleContinueWatching(w http.ResponseWriter, r *http.Request) 
 	// built like the rest of Home.
 	s.serveHome(w, r, continueHomeRoute, func(ctx context.Context, r *http.Request) homeBuild {
 		ctx, pr := withStoredPolicy(ctx), FromContext(ctx)
+		ctx = s.withHomePins(ctx, pr, r.URL.Query())
 		if sec.ID != 0 {
 			ctx = withPreferredSections(s.withSectionVisibilityScope(ctx, sec, pr.User), sec.ID)
 		}
@@ -1806,6 +1819,9 @@ func (s *Server) handleContinueWatchingItems(w http.ResponseWriter, r *http.Requ
 	}
 	if sec.ID != 0 {
 		ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
+	}
+	if v != cwSection {
+		ctx = s.withHomePins(ctx, pr, r.URL.Query())
 	}
 	var hs hubSpec
 	if v == cwGlobal {
@@ -1910,6 +1926,7 @@ func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
 		s.handleContinueWatchingItems(w, r.WithContext(ctx), cwHome)
 		return
 	}
+	ctx = s.withHomePins(ctx, pr, q)
 	count := countParam(r, 50)
 	if pr.HasPage {
 		// Assembly assigns candidates across rows based on the requested count.
@@ -2165,6 +2182,12 @@ func (s *Server) findHub(ctx context.Context, pr *Request, id string, sections [
 			variant = cwHome
 		}
 		return s.continueHub(ctx, pr, variant, Section{}, count), true, nil
+	case native == "home.ondeck":
+		if !s.homeContinueEnabled(ctx, pr) {
+			return hubSpec{}, false, nil
+		}
+		rows := s.homeProgressSpecs(ctx, pr, nil, true, count)
+		return rows[len(rows)-1], true, nil
 	case strings.HasPrefix(native, "movie.inprogress.") || strings.HasPrefix(native, "tv.inprogress."):
 		if sec, ok := s.sectionFromHubID(ctx, native); ok && s.canSeeSectionCtx(ctx, pr.User, sec.ID) {
 			ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
