@@ -216,7 +216,9 @@ type cleanupRig struct {
 	left      map[string]bool
 	looking   bool
 	unread    bool
-	ofFile    string   // a file with this ending is of a title without a copy
+	ofFile    string // a file with this ending is of a title without a copy
+	spelled   bool   // so is the item, as only the question before a removal finds
+	seen      map[string]bool
 	asked     []uint64 // the readings Kept was asked in
 	keptErr   error
 	at        int // the ask of the rule at which arrive runs
@@ -467,9 +469,9 @@ func (r *cleanupRig) sources() CleanupSources {
 			r.asked = append(r.asked, reading)
 			looking := make([]bool, len(items))
 			for i := range looking {
-				looking[i] = r.looking || r.ofFile != "" && slices.ContainsFunc(items[i].Files, func(f string) bool { return strings.HasSuffix(f, r.ofFile) })
+				looking[i] = r.looking || r.spelled && items[i].Goes || r.ofFile != "" && slices.ContainsFunc(items[i].Files, func(f string) bool { return strings.HasSuffix(f, r.ofFile) })
 			}
-			return KeptNames{Wanted: r.wanted, Left: r.left, Looking: looking, Unread: r.unread}, r.keptErr
+			return KeptNames{Wanted: r.wanted, Seen: r.seen, Left: r.left, Looking: looking, Unread: r.unread}, r.keptErr
 		},
 	}
 }
@@ -494,7 +496,7 @@ func TestCleanupReasonKinds(t *testing.T) {
 		CleanupPlaying: false, CleanupLeased: false, CleanupAcquiring: false, CleanupPending: false, CleanupOpenClaim: false,
 		CleanupUnclearSend: false, CleanupRemoving: false, CleanupKept: false, CleanupPinned: false, CleanupChosen: false,
 		CleanupStays: false, CleanupImport: false, CleanupRecent: false, CleanupUndated: false, CleanupState: false, CleanupFiles: false, CleanupPrivate: false,
-		CleanupWanted: false, CleanupLooking: false, CleanupUnread: false, CleanupKeptUnread: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
+		CleanupWanted: false, CleanupSeen: false, CleanupLooking: false, CleanupUnread: false, CleanupKeptUnread: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
 	}
 	for why, want := range liftable {
 		if why.Liftable() != want {
@@ -646,6 +648,7 @@ func cleanupCases() []cleanupCase {
 		{"named as a title without a copy", CleanupLooking, nil, func(r *cleanupRig) { r.looking = true }},
 		{"beside an anime whose names are not known", CleanupUnread, nil, func(r *cleanupRig) { r.unread = true }},
 		{"chosen for a kept title", CleanupWanted, nil, func(r *cleanupRig) { r.wanted = map[string]bool{r.hash: true} }},
+		{"looked at by a search", CleanupSeen, nil, func(r *cleanupRig) { r.seen = map[string]bool{r.hash: true} }},
 		{"held by a title once", CleanupKeptBefore, nil, func(r *cleanupRig) { r.left = map[string]bool{r.hash: true} }},
 		{"an import under way", "", ErrCleanupImport, func(r *cleanupRig) { r.keptErr = ErrCleanupImport }},
 		{"pinned torrent without a hash", "", ErrCleanupUnknownPin, func(r *cleanupRig) { r.pins = []core.Release{{Protocol: core.ProtocolTorrent}} }},
@@ -749,6 +752,15 @@ func TestCleanupReadsAnew(t *testing.T) {
 			r.ofFile = ".mkv"
 			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupSkipped || !slices.Contains(res.Reasons, CleanupLooking) || err != nil || r.deletes != 0 {
 				t.Errorf("a file of an open title: %+v %v", res, err)
+			}
+
+			r = newCleanupRig(t, db, kind, 6902+10*i)
+			r.spelled = true
+			if p, _, uses, err = r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil || uses[0].Protected() {
+				t.Fatal("a list asks for each item what only a removal does", uses, err)
+			}
+			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupSkipped || !slices.Contains(res.Reasons, CleanupLooking) || err != nil || r.deletes != 0 {
+				t.Errorf("an open title in another spelling: %+v %v", res, err)
 			}
 		})
 	}

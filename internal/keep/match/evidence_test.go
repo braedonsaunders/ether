@@ -246,9 +246,10 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 		down    bool   // another account cannot be read
 		verdict runner.Verdict
 		want    []int
+		seen    []int // noted beside those as not held
 	}{
-		{name: "nothing there", rows: 3, verdict: runner.AwaitingAdd, want: []int{0}},
-		{name: "another title's", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done)}, verdict: runner.AwaitingAdd, want: []int{0}},
+		{name: "nothing there", rows: 3, verdict: runner.AwaitingAdd, want: []int{0}, seen: []int{1, 2}},
+		{name: "another title's", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done)}, verdict: runner.AwaitingAdd, want: []int{0}, seen: []int{1, 2}},
 		{name: "somebody's download", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, moving), 2: items(1, moving)}, verdict: runner.Downloading, want: []int{0, 1, 2}},
 		{name: "finished, its files not listed", rows: 3, items: map[int][]debrid.KeepItem{2: items(1, done)}, files: debrid.ErrFilesIncomplete, verdict: runner.AwaitingAdd, want: []int{0, 2}},
 		{name: "cannot be read", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done), 2: items(1, done)}, files: debrid.ErrListIncomplete, verdict: runner.AccountUnreadable, want: []int{1, 2}},
@@ -304,7 +305,13 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 					continue
 				}
 				j = must(s.Store.UpdateJob(t.Context(), j))
-				named := must(s.Store.WantedTorrents(t.Context(), asked))
+				named, seen, err := s.Store.WantedTorrents(t.Context(), asked)
+				check(t, err)
+				for _, i := range tc.seen {
+					if !seen[hash(i)] {
+						t.Errorf("%s was looked at: %v", hash(i), seen)
+					}
+				}
 				for _, hash := range want {
 					if !named[hash] {
 						t.Errorf("%s is not named by %s", hash, j.ResumeRelease)

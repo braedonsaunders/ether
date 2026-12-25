@@ -307,4 +307,20 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 	if res := remove(since, i); res.Outcome != debrid.CleanupSkipped || !slices.Contains(res.Reasons, debrid.CleanupLooking) {
 		t.Errorf("its name was learned since the list: %+v", res)
 	}
+
+	// And one in a spelling that only a search takes: the list offers it, and it stays.
+	hash = fresh()
+	box.hashes, box.names[hash] = append(box.hashes, hash), "Mon.Été4.E01.1080p.WEB.h264-GRP"
+	exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,original_title,year,browsable,detail) VALUES(?,'show',8889,'Mon Été','',2011,1,1)`, core.ShowKey(8889))
+	keepAs(episode(core.ShowKey(8889), 1), "auto", "")
+	if since, o, uses, err = a.debrid.PreviewCleanup(ctx, "box", src); err != nil {
+		t.Fatal(err)
+	}
+	i = slices.IndexFunc(o.Rows, func(item debrid.ObservedItem) bool { return item.Hash == hash })
+	if uses[i].Protected() {
+		t.Fatalf("the list finds it by itself now: %q", uses[i].Reasons)
+	}
+	if res := remove(since, i); res.Outcome != debrid.CleanupSkipped || !slices.Contains(res.Reasons, debrid.CleanupLooking) {
+		t.Errorf("a search would take it: %+v", res)
+	}
 }

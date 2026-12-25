@@ -252,16 +252,20 @@ func TestLookedForByName(t *testing.T) {
 		t.Fatal("not an anime")
 	}
 	known, loaded, reads := true, 0, 0
+	listed := map[core.RatingKey]bool{} // only a list showed them
 	l := &LookedFor{Store: s, NameKey: func(name string) string { return name }, Configured: func() map[string]string { return w.conf },
-		Titles: func(_ context.Context, keys []core.RatingKey) (out []core.Title, _ error) {
+		Titles: func(_ context.Context, keys []core.RatingKey) (out, shown []core.Title, _ error) {
 			reads++
 			for _, key := range keys {
 				if title, ok := stored[key]; ok { // nobody knows the ninth
-					title.Key = key
+					if title.Key = key; listed[key] {
+						shown = append(shown, title)
+						continue
+					}
 					out = append(out, title)
 				}
 			}
-			return out, nil
+			return out, shown, nil
 		},
 		Anime: func(*core.Title) ([]string, bool) { return []string{"Forest of Stars"}, known },
 		Load:  func(*core.Title) { loaded++ },
@@ -323,10 +327,21 @@ func TestLookedForByName(t *testing.T) {
 	if got := of("Sister.Falcon.2011"); got.Looking[0] || got.Unread || reads != n+1 {
 		t.Errorf("nobody knows it: %+v, %d reads", got, reads-n)
 	}
-	stored[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: "Sister Falcon"}
-	if got := of("Sister.Falcon.2011"); !got.Looking[0] || reads != n+2 {
-		t.Errorf("its name is known now: %+v, %d reads", got, reads-n)
+	// Nor is one known whose names are empty, or that only a list showed: more can come.
+	stored[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: " "}
+	if got := of("Sister.Falcon.2011"); got.Looking[0] || reads != n+2 {
+		t.Errorf("without a name: %+v, %d reads", got, reads-n)
 	}
+	stored[core.MovieKey(9)], listed[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: "Sister Falcon"}, true
+	if got := of("Sister.Falcon.2011", "Schwester.Falke.2011"); !got.Looking[0] || got.Looking[1] || reads != n+3 {
+		t.Errorf("as a list showed it: %+v, %d reads", got, reads-n)
+	}
+	stored[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: "Sister Falcon", OriginalTitle: "Schwester Falke"}
+	delete(listed, core.MovieKey(9))
+	if got := of("Schwester.Falke.2011"); !got.Looking[0] || reads != n+4 {
+		t.Errorf("all its names are known now: %+v, %d reads", got, reads-n)
+	}
+	n += 2
 	renamed := stored[core.MovieKey(1)]
 	renamed.AlternativeTitles = append(renamed.AlternativeTitles, "Velvet Quarry")
 	stored[core.MovieKey(1)] = renamed
@@ -364,7 +379,57 @@ func TestLookedForByName(t *testing.T) {
 	}
 	w.exec(`DELETE FROM keep_imports`)
 	w.exec(`DELETE FROM keep_titles`)
+	if got := must(l.Of(ctx, reading, []LookedForItem{{Name: "Glass.Harbour.2011.1080p", Goes: true}})); got.Looking[0] {
+		t.Error("it goes, and nothing is kept any more")
+	}
 	if got := of(names...); slices.Contains(got.Looking, true) || slices.Contains(got.Imported, true) {
 		t.Errorf("nothing is kept any more: %+v", got)
+	}
+}
+
+// Before an item goes, what a search would take for an open title is asked too, of its
+// name and of its files and folders. That finds spellings that the list misses.
+func TestLookedForAsASearch(t *testing.T) {
+	w := newOpenWorld(t)
+	stored := map[core.RatingKey]core.Title{core.ShowKey(4): {Type: core.TypeShow, Title: "Mon Été"}, core.ShowKey(5): {Type: core.TypeShow, Title: "Hoshi：Ｐart ２"}}
+	l := &LookedFor{Store: w.s, NameKey: func(name string) string { return name }, Configured: func() map[string]string { return w.conf },
+		Titles: func(_ context.Context, keys []core.RatingKey) (out, shown []core.Title, _ error) {
+			for _, key := range keys {
+				title := stored[key]
+				title.Key = key
+				out = append(out, title)
+			}
+			return out, nil, nil
+		},
+		Anime: func(*core.Title) ([]string, bool) { return nil, true }, Load: func(*core.Title) {},
+	}
+	w.kept(core.EpisodeKey(4, 4, 1), "auto")
+	const spelled, other = "Mon.Été4.E01.1080p", "Another.Thing.2011.1080p"
+	for _, tc := range []struct {
+		name string
+		item LookedForItem
+		want bool
+	}{
+		{"in a list", LookedForItem{Name: spelled}, false},
+		{"it goes", LookedForItem{Name: spelled, Goes: true}, true},
+		{"it goes, asked again", LookedForItem{Name: spelled, Goes: true}, true},
+		{"another", LookedForItem{Name: other, Goes: true}, false},
+		{"another, asked again", LookedForItem{Name: other, Goes: true}, false},
+		{"a file of it", LookedForItem{Name: other, Files: []string{"a/readme.txt", "a/" + spelled + ".mkv"}, Goes: true}, true},
+		{"a folder of it", LookedForItem{Name: other, Files: []string{spelled + "/a.mkv"}, Goes: true}, true},
+		{"no file of it", LookedForItem{Name: other, Files: []string{"Tin.Rider/a.mkv"}, Goes: true}, false},
+	} {
+		if got := must(l.Of(t.Context(), 1, []LookedForItem{tc.item})); got.Looking[0] != tc.want {
+			t.Errorf("%s: %t", tc.name, got.Looking[0])
+		}
+	}
+	// A title that is new since then is asked about too, also by wide digits.
+	folded := LookedForItem{Name: "Hoshi Ｐart 2 - 07 [1080p]", Goes: true}
+	if got := must(l.Of(t.Context(), 1, []LookedForItem{folded})); got.Looking[0] {
+		t.Error("nobody keeps it yet")
+	}
+	w.kept(core.EpisodeKey(5, 1, 1), "auto")
+	if got := must(l.Of(t.Context(), 1, []LookedForItem{folded})); !got.Looking[0] {
+		t.Error("kept since")
 	}
 }

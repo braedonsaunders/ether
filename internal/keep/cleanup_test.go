@@ -95,7 +95,8 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		}
 	}
 	job(JobQueued, JobAdd, `{"v":1,"source":"s","release":"r","content":"`+string(mixed)+`","waits":"`+hash(90)+` `+hash(17)+`"}`)
-	// The notes of a job count beside its record, the last of each.
+	// The notes of a job count beside its record, the last of each. One that it found no use
+	// of was only seen.
 	noted := func(record string, notes ...Attempt) {
 		job(JobParked, JobAdd, record)
 		must(db.ExecContext(ctx, `UPDATE keep_jobs SET attempts=? WHERE keep_id=?`, string(must(json.Marshal(notes))), n))
@@ -138,21 +139,32 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		}
 		return out
 	}
+	wanted := func(hashes []string) (map[string]bool, error) {
+		got, _, err := s.WantedTorrents(ctx, hashes)
+		return got, err
+	}
+	seen := func(hashes []string) (map[string]bool, error) {
+		_, got, err := s.WantedTorrents(ctx, hashes)
+		return got, err
+	}
 	for _, tc := range []struct {
 		name string
 		read func() (map[string]bool, error)
 		want []string
 	}{
-		{"wanted", func() (map[string]bool, error) { return s.WantedTorrents(ctx, asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 26, 28, 29, 39)},
-		{"wanted, of one", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(12)) }, named(12)},
-		{"wanted, of one in both", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(16)) }, named(16)},
-		{"wanted, of one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(18)) }, named(18)},
-		{"wanted, not the one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(37)) }, nil},
-		{"wanted, asked in capitals", func() (map[string]bool, error) { return s.WantedTorrents(ctx, []string{strings.ToUpper(hash(16))}) }, named(16)},
-		{"wanted, of no hash", func() (map[string]bool, error) { return s.WantedTorrents(ctx, []string{""}) }, nil},
-		{"wanted, not the one", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(20)) }, nil},
+		{"wanted", func() (map[string]bool, error) { return wanted(asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 26, 28, 29, 39)},
+		{"wanted, of one", func() (map[string]bool, error) { return wanted(named(12)) }, named(12)},
+		{"wanted, of one in both", func() (map[string]bool, error) { return wanted(named(16)) }, named(16)},
+		{"wanted, of one in the notes", func() (map[string]bool, error) { return wanted(named(18)) }, named(18)},
+		{"wanted, not the one in the notes", func() (map[string]bool, error) { return wanted(named(37)) }, nil},
+		{"wanted, asked in capitals", func() (map[string]bool, error) { return wanted([]string{strings.ToUpper(hash(16))}) }, named(16)},
+		{"wanted, of no hash", func() (map[string]bool, error) { return wanted([]string{""}) }, nil},
+		{"wanted, not the one", func() (map[string]bool, error) { return wanted(named(20)) }, nil},
 		{"left", func() (map[string]bool, error) { return s.LeftTorrents(ctx, asked) }, named(31, 33)},
 		{"left, of none", func() (map[string]bool, error) { return s.LeftTorrents(ctx, nil) }, nil},
+		{"seen", func() (map[string]bool, error) { return seen(asked) }, named(25, 27, 35, 36)},
+		{"seen, of one", func() (map[string]bool, error) { return seen(named(27)) }, named(27)},
+		{"seen, but it is wanted", func() (map[string]bool, error) { return seen(named(18)) }, nil},
 	} {
 		got, err := tc.read()
 		if err != nil || !slices.Equal(slices.Sorted(maps.Keys(got)), tc.want) {

@@ -153,15 +153,16 @@ func (s *Store) openTitles(ctx context.Context, configured map[string]string, ou
 // LookedFor tells by an item's name whether it may be of a title that is not settled, or
 // is being imported. What Keep wrote down of torrents can lack one that such a title would
 // take: an account did not answer, a note gave way to another, an older server wrote less.
-// An account clean-up leaves what may be of such a title alone
-// (releaseparse.TitleNames).
+// An account clean-up leaves what may be of such a title alone. Its list goes by the words
+// of the names (releaseparse.TitleNames), which can miss a spelling that a search takes.
+// So before an item goes, what a search asks is asked too (releaseparse.Said).
 type LookedFor struct {
 	Store *Store
 	// Configured is Evidence.Configured, as it is now.
 	Configured func() map[string]string
-	// Titles are the names of the titles, each under the key that was asked for. One that
-	// is left out is not known, and has none.
-	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
+	// Titles are the names of the titles, each under the key that was asked for. shown are
+	// those that not all names are known of. One that is left out is not known, and has none.
+	Titles func(context.Context, []core.RatingKey) (titles, shown []core.Title, err error)
 	// Anime and Load are those of Feeds, but Anime can go by names that are out of date.
 	Anime func(*core.Title) ([]string, bool)
 	Load  func(*core.Title)
@@ -171,9 +172,20 @@ type LookedFor struct {
 	mu      sync.Mutex
 	reading uint64 // the one the rest is of
 	names   releaseparse.TitleNames
-	titles  map[core.RatingKey][]string // what is in names
-	imports map[int64]*anImport         // by the row
-	may     map[string]bool             // MayName of what a file is called
+	known   map[core.RatingKey]bool // titles whose names are all in names
+	called  map[string]bool         // what is in names
+	fresh   []string                // of that, what is not in search yet
+	search  releaseparse.Titles     // the same for what a search asks
+	imports map[int64]*anImport     // by the row
+	may     map[string]bool         // MayName of what a file is called
+	last    lastItem
+}
+
+// lastItem is the answer of a search for an item that goes. A removal asks twice.
+type lastItem struct {
+	names  string
+	titles int // so many were known
+	is     bool
 }
 
 // anImport is what a row of an import names. It is kept as numbers: a server's files can
@@ -192,6 +204,8 @@ var importSeed = maphash.MakeSeed()
 type LookedForItem struct {
 	Torrent, Name string
 	Files         []string
+	// Goes: it is about to be removed. What a search asks is asked too.
+	Goes bool
 }
 
 // LookedForItems is what LookedFor says of some items.
@@ -206,13 +220,14 @@ type LookedForItems struct {
 // Of answers for items, in their order. The names of the titles and what an import names are
 // read once for a reading, which takes seconds with very many: that is a list which a person
 // is shown, or the removals which that person confirmed. Another reading begins anew. A
-// title without a name is asked for each time.
+// title without a name, or one that not all names are known of, is asked for each time.
 func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForItem) (out LookedForItems, err error) {
 	out = LookedForItems{Looking: make([]bool, len(items)), Imported: make([]bool, len(items))}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.titles == nil || reading != l.reading {
-		l.reading, l.names, l.titles, l.imports, l.may = reading, releaseparse.TitleNames{}, map[core.RatingKey][]string{}, nil, map[string]bool{}
+	if l.known == nil || reading != l.reading {
+		l.reading, l.names, l.known, l.called = reading, releaseparse.TitleNames{}, map[core.RatingKey]bool{}, map[string]bool{}
+		l.fresh, l.search, l.imports, l.may, l.last = nil, nil, nil, map[string]bool{}, lastItem{}
 	}
 	open := map[core.RatingKey]bool{}
 	if err := l.imported(ctx, open, items, &out); err != nil {
@@ -224,25 +239,24 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 	}
 	var ask []core.RatingKey
 	for _, key := range sortedKeys(open) {
-		if len(l.titles[key]) == 0 && key != 0 { // 0: an import that does not know which title it is
+		if !l.known[key] && key != 0 { // 0: an import that does not know which title it is
 			ask = append(ask, key)
 		}
 	}
 	if len(ask) > 0 {
-		titles, err := l.Titles(ctx, ask)
+		titles, shown, err := l.Titles(ctx, ask)
 		if err != nil {
 			return out, err
 		}
-		clear(l.may)
 		feeds := &Feeds{Anime: l.Anime}
-		for _, t := range titles {
+		for i, t := range slices.Concat(titles, shown) {
 			names, known := feeds.names(&t)
-			l.names.Add(names...)
-			if l.titles[t.Key] = names; !known {
+			named := l.add(names...)
+			if !known {
 				out.Unread = true
-				delete(l.titles, t.Key) // it is asked for again
 				l.Load(&t)
 			}
+			l.known[t.Key] = named && known && i < len(titles)
 		}
 	}
 	for i, item := range items {
@@ -250,8 +264,55 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 			break
 		}
 		out.Looking[i] = out.Looking[i] || len(open) > 0 && (releaseparse.SaysNoTitle(item.Name) || l.names.MayName(item.Name) || slices.ContainsFunc(item.Files, l.mayFile))
+		out.Looking[i] = out.Looking[i] || item.Goes && len(open) > 0 && l.searched(item)
 	}
 	return out, ctx.Err()
+}
+
+// add adds what a title is called, and reports whether that is anything.
+func (l *LookedFor) add(names ...string) (named bool) {
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		named = true
+		if !l.called[name] {
+			l.called[name], l.fresh = true, append(l.fresh, name)
+			l.names.Add(name)
+			if len(l.may) > 0 {
+				clear(l.may)
+			}
+		}
+	}
+	return named
+}
+
+// searched reports whether a search for one of the titles would take a release for it that
+// is called as the item, or as one of its files or folders.
+func (l *LookedFor) searched(item LookedForItem) bool {
+	for _, name := range l.fresh {
+		l.search = append(l.search, releaseparse.ReadTitles(name)...)
+		if folded := releaseparse.FoldAnimeWidth(name); folded != name {
+			l.search = append(l.search, releaseparse.ReadTitles(folded)...)
+		}
+	}
+	l.fresh = nil
+	var said releaseparse.Said
+	names, asked := []string{item.Name}, map[string]bool{}
+	for _, file := range item.Files {
+		names = append(names, PathNames(file)...)
+	}
+	for _, name := range names {
+		if !asked[name] {
+			asked[name] = true
+			said.Add(name, releaseparse.Parse(name).Title)
+		}
+	}
+	all := strings.Join(names, "\x00")
+	if l.last.names != all || l.last.titles != len(l.search) {
+		l.last = lastItem{all, len(l.search), said.Of(l.search, releaseparse.SaidAnyway)}
+	}
+	return l.last.is
 }
 
 // mayFile is MayName for a file by its name and its folders. One that says no title says
@@ -312,9 +373,8 @@ func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, 
 			return err
 		}
 		for _, id := range part {
-			l.names.Add(have[id].title)
+			l.add(have[id].title)
 		}
-		clear(l.may)
 	}
 	l.imports = have
 	if len(have) == 0 {

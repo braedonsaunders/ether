@@ -51,16 +51,16 @@ const wantedSQL = `SELECT resume_release,attempts FROM keep_jobs WHERE status IN
 const failedPick = `status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)`
 
 // mayWait are the torrents that a job could wait for by what it noted of its releases
-// (Job.Attempts): those it last saw as unfinished, or could not read. What neither the
-// record nor the notes name is protected by its name as long as the title has no copy
-// (LookedFor).
-func mayWait(notes []byte) (out []string) {
+// (Job.Attempts): those it last saw as unfinished, or could not read. seen are those it
+// found no use of on an account. One can be there since, and may have been found in a way
+// that its name does not tell, such as an indexer's ID.
+func mayWait(notes []byte) (out, seen []string) {
 	if len(notes) == 0 {
-		return nil
+		return nil, nil
 	}
 	var attempts []Attempt
 	if json.Unmarshal(notes, &attempts) != nil {
-		return reTorrent.FindAllString(string(notes), -1)
+		return reTorrent.FindAllString(string(notes), -1), nil
 	}
 	last := map[string]string{}
 	for _, a := range attempts {
@@ -70,15 +70,18 @@ func mayWait(notes []byte) (out []string) {
 		switch outcome {
 		case "pending", "missing", "unreadable":
 			out = append(out, hash)
+		case "not-held":
+			seen = append(seen, hash)
 		}
 	}
-	return out
+	return out, seen
 }
 
-// WantedTorrents are those of hashes that wantedSQL names. Nothing finds a record by its
-// torrent: all are gone through, and for one torrent only those that name it are read. The
-// database would take longer to look through them.
-func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string]bool, error) {
+// WantedTorrents are those of hashes that wantedSQL names, and seen the others that a search
+// of an open job looked at. Nothing finds a record by its torrent: all are gone through, and
+// for one torrent only those that name it are read. The database would take longer to look
+// through them.
+func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (wanted, seen map[string]bool, err error) {
 	asked := make(map[string]bool, len(hashes))
 	one := ""
 	for _, hash := range hashes {
@@ -86,9 +89,9 @@ func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string
 			asked[one] = true
 		}
 	}
-	out := map[string]bool{}
+	wanted, seen = map[string]bool{}, map[string]bool{}
 	if len(asked) == 0 {
-		return out, nil
+		return wanted, seen, nil
 	}
 	var lower []byte
 	names := func(text []byte) bool {
@@ -98,25 +101,32 @@ func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string
 		lower = lowered(lower, text) // a Sonarr or Radarr writes one in capitals
 		return bytes.Contains(lower, []byte(one))
 	}
-	return out, s.each(ctx, wantedSQL, func(rows *sql.Rows) error {
+	take := func(in map[string]bool, found []string) {
+		for _, hash := range found {
+			if hash = strings.ToLower(hash); asked[hash] {
+				in[hash] = true
+			}
+		}
+	}
+	err = s.each(ctx, wantedSQL, func(rows *sql.Rows) error {
 		var record, notes sql.RawBytes
 		if err := rows.Scan(&record, &notes); err != nil {
 			return err
 		}
-		var found []string
 		if names(record) {
-			found = reTorrent.FindAllString(string(record), -1)
+			take(wanted, reTorrent.FindAllString(string(record), -1))
 		}
 		if names(notes) {
-			found = append(found, mayWait(notes)...)
-		}
-		for _, hash := range found {
-			if hash = strings.ToLower(hash); asked[hash] {
-				out[hash] = true
-			}
+			waits, looked := mayWait(notes)
+			take(wanted, waits)
+			take(seen, looked)
 		}
 		return nil
 	})
+	for hash := range wanted {
+		delete(seen, hash)
+	}
+	return wanted, seen, err
 }
 
 // lowered is text with small Latin letters, written over buf.

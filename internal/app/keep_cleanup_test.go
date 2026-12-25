@@ -177,6 +177,14 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 			job("failed", "retry", pick(hash, nil))
 			exec(`UPDATE keep_jobs SET reason='picked' WHERE keep_id=?`, 900+keeps)
 		}},
+		{"a release that an open job had no use for", debrid.CleanupSeen, func(hash, item string) {
+			job("waiting", "retry", `{"v":1,"source":"s","release":"r","waits":"`+strings.Repeat("9", 40)+`"}`)
+			exec(`UPDATE keep_jobs SET attempts=? WHERE keep_id=?`, `[{"release":"r","outcome":"not-held","content":"`+hash+`"}]`, 900+keeps)
+		}},
+		{"one that a job had no use for, which ended", "", func(hash, item string) {
+			job("failed", "retry", "")
+			exec(`UPDATE keep_jobs SET attempts=? WHERE keep_id=?`, `[{"release":"r","outcome":"not-held","content":"`+hash+`"}]`, 900+keeps)
+		}},
 		{"a release of a job that ended", "", func(hash, item string) { job("failed", "retry", pick(hash, nil)) }},
 		{"a download that stalled there", "", func(hash, item string) {
 			exec(`INSERT INTO keep_exclusions(account_fp,content_key,reason,stalled_at,until) VALUES('someone',?,'stalled',1,4102444800000)`, hash)
