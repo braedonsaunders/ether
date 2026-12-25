@@ -58,6 +58,8 @@ func BackgroundDB(db *sql.DB) *sql.DB {
 	return db
 }
 
+const postgresConnMaxLifetime = 30 * time.Minute
+
 func postgresAuxPool(cfg *pgx.ConnConfig, name string, capacity int, opts ...stdlib.OptionOpenDB) *sql.DB {
 	cfg = cfg.Copy()
 	cfg.RuntimeParams["application_name"] += "-" + name
@@ -65,6 +67,7 @@ func postgresAuxPool(cfg *pgx.ConnConfig, name string, capacity int, opts ...std
 	db.SetMaxOpenConns(capacity)
 	db.SetMaxIdleConns(capacity)
 	db.SetConnMaxIdleTime(5 * time.Minute)
+	db.SetConnMaxLifetime(postgresConnMaxLifetime)
 	return db
 }
 
@@ -167,6 +170,7 @@ func OpenPostgresMonitor(rawURL string) (*sql.DB, error) {
 	db := sql.OpenDB(newPGConnector(cfg, nil))
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(postgresConnMaxLifetime)
 	return db, nil
 }
 
@@ -216,6 +220,7 @@ func openPostgres(ctx context.Context, rawURL string, log *slog.Logger, gate Mig
 	db.SetMaxOpenConns(16 - PostgresCatalogueCapacity)
 	db.SetMaxIdleConns(8)
 	db.SetConnMaxIdleTime(5 * time.Minute)
+	db.SetConnMaxLifetime(postgresConnMaxLifetime)
 	if err := preparePostgres(ctx, db, log.With("database", dburl.Redact(rawURL)), gate, progress); err != nil {
 		db.Close()
 		return nil, err
