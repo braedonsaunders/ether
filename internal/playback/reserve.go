@@ -576,6 +576,12 @@ func (m *Manager) prepareSpeedAlternate(g *generation) {
 	if m.config().Cache.DisableSpeculation || g.sess.isKind() {
 		return
 	}
+	g.sess.mu.Lock()
+	canReplace := g.sess.replaceableLocked(g.sess.binding == core.SourceBindingRemembered)
+	g.sess.mu.Unlock()
+	if !canReplace {
+		return
+	}
 	if m.deps.HLSLookup != nil {
 		if hls, ok := m.deps.HLSLookup(g.sess.id); ok && hls != nil && !canSwapToVideoCopy(hls) {
 			return

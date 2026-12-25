@@ -620,6 +620,8 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	firstStall := g.stallTimes[0]
 	lastStall := g.stallTimes[len(g.stallTimes)-1]
 	replacementAllowed := s.replaceableLocked(true)
+	beforePicture := s.exp.pictureAt.IsZero() && (!s.caps.NoPlaybackTelemetry || !s.startupReady)
+	slowReplacementAllowed := s.replaceableLocked(hasHLS && s.binding == core.SourceBindingRemembered)
 	repeated := s.cur == g && downs < m.opts.MaxDownFailovers &&
 		s.stallDownAttempts < m.opts.MaxDownFailovers &&
 		!firstStall.IsZero() && now.Sub(firstStall) <= 2*time.Minute &&
@@ -665,7 +667,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	// A fixed file URL cannot follow a remux switch. Continue sampling
 	// playback delivery even when the client cannot use a replacement.
 	canAdapt := !retryableDirect && downs+misses < m.opts.MaxDownFailovers &&
-		(hasHLS || s.canRestartDirectPlay())
+		(hasHLS || s.canRestartDirectPlay()) && (slowReplacementAllowed || beforePicture)
 	// HLS/DASH can swap inputs at the mapped media position. Direct play
 	// can recover through a new playback decision on restartable clients.
 	if !hasHLS && decision != core.DecisionDirectPlay {
@@ -759,7 +761,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	// prepare another release once the current one shows sustained trouble.
 	replacementAtRisk := eligible && slow >= 2 && bufferKnown && bufferRunway(buffer, ratio) <= 5*time.Second
 	prepareAlternate := !g.historyFailover || replacementAtRisk
-	if canAdapt && prepareAlternate && hasHLS && ok && ratio < 1 {
+	if canAdapt && slowReplacementAllowed && prepareAlternate && hasHLS && ok && ratio < 1 {
 		m.prepareSpeedAlternate(g)
 	}
 	if !eligible || g.historyFailover && hasHLS && !replacementAtRisk {
@@ -768,7 +770,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	// Begin bounded preparation before the buffer is empty. A source slightly
 	// faster than average still needs headroom for bursts, but never switch it
 	// solely for lacking that headroom.
-	if canAdapt && prepareAlternate && hasHLS && !grace && ratio < 1.2 {
+	if canAdapt && slowReplacementAllowed && prepareAlternate && hasHLS && !grace && ratio < 1.2 {
 		m.prepareSpeedAlternate(g)
 	}
 	// A comfortable buffer is direct evidence that recovery can wait, even

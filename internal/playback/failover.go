@@ -3798,6 +3798,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			}
 			return nil, fmt.Errorf("release %s: %w", cur.releaseID(), core.ErrVersionUnreadable)
 		}
+		if fo.down && !fo.repeatedStalls && !fo.startup {
+			m.noteFailedDownFailover(s, nil)
+		}
 		return nil, fmt.Errorf("%w: selected release cannot be replaced", core.ErrNotAvailable)
 	}
 	if failovers >= m.opts.MaxFailovers && !fo.ownerBlocked && !fo.fileRecovery {
