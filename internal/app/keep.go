@@ -34,6 +34,7 @@ func (a *App) initKeep(installID string) {
 	store.IndexList(a.keptAccounts)
 	store.SetProfiles(a.profileLeads)
 	store.SetSeasonSources(func(profile string) (bool, bool) { return a.resolver.KeepSeasonSources(profile) }) // made later
+	store.SetUsenetSources(func(profile string) bool { return a.resolver.KeepTakesNZBs(profile) })
 	store.SetRepairs(keep.RepairEnv{
 		TakesAdds: func(provider string) bool { return a.debrid != nil && a.debrid.KeepTakesAdds(provider) },
 		Takers: func() []string {

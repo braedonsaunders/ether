@@ -313,6 +313,36 @@ func TestSeasonWithoutASource(t *testing.T) {
 	}
 }
 
+// A lost episode has a job of its own, which may take an NZB, once its season found nothing
+// for it, or while the sources of that can only be asked later. If its profile may take
+// none, the season alone sees to it, whatever others of the household may use.
+func TestLostEpisodeThatMayTakeNZBs(t *testing.T) {
+	for _, tc := range []struct{ later, nzbs bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+		h := newHousehold(t)
+		nameTables(t, h.db)
+		h.packLost(3, 0)
+		h.s.SetUsenetSources(func(string) bool { return tc.nzbs })
+		h.s.IndexList(func() ListAccounts {
+			return ListAccounts{Configured: map[string]string{"rd": "cred", UsenetProvider: "set"}}
+		})
+		h.offers = func(core.ListedEpisode) string { return "" }
+		if tc.later {
+			h.answer = core.SourceHeld
+		}
+		repairs(t, h.s, h.db)
+		h.work()
+		h.clock.db = h.clock.db.Add(time.Hour)
+		h.clock.t = h.clock.db
+		if tc.later {
+			must(h.db.ExecContext(t.Context(), `UPDATE keep_season_searches SET unasked_until=?`, ms(h.clock.db.Add(5*time.Hour))))
+		}
+		repairs(t, h.s, h.db)
+		if got := losses(t, h.s); strings.Count(got, "work") != map[bool]int{true: 3}[tc.nzbs] {
+			t.Errorf("%+v: %s", tc, got)
+		}
+	}
+}
+
 // A lost episode whose profile has no source of torrents has its own job at once, which may
 // take an NZB, also where others of its season have one. For those the season goes first.
 func TestLostEpisodeWithoutASourceOfItsOwn(t *testing.T) {
@@ -335,6 +365,9 @@ func TestLostEpisodeWithoutASourceOfItsOwn(t *testing.T) {
 		})
 		searches := len(h.searches)
 		repairs(t, h.s, h.db)
+		if got := losses(t, h.s); strings.Count(got, "work") != tc.own { // before the season was looked at
+			t.Errorf("without a source %v: at first %s", tc.without, got)
+		}
 		for range 2 {
 			h.work()
 			h.clock.db = h.clock.db.Add(time.Hour)

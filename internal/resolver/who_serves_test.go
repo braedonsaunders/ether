@@ -689,18 +689,21 @@ func TestKeepNobodyServes(t *testing.T) {
 		noUsenet      bool // no provider that Keep can save from
 		want          bool
 		noSeason      bool // though somebody may be left, a season is searched at nobody
+		noNZBs        bool // nor can anybody have an NZB
 	}{
 		{name: "nothing chosen"},
-		{name: "one source", keep: sources("", "tor")},
-		{name: "the one for special things", keep: sources("", "vip")},
+		{name: "one source", keep: sources("", "tor"), noNZBs: true},
+		{name: "the one for special things", keep: sources("", "vip"), noNZBs: true},
+		{name: "debrid only", keep: sources(core.SourcesDebrid), noNZBs: true},
+		{name: "debrid only, by the profile", profile: sources(core.SourcesDebrid), noNZBs: true},
 		{name: "Usenet only", keep: sources(core.SourcesUsenet), noSeason: true},
 		{name: "Usenet only, by the profile", profile: sources(core.SourcesUsenet), noSeason: true},
 		{name: "one source of NZBs", keep: sources("", "nzb"), noSeason: true},
 		{name: "one of each", keep: sources("", "nzb", "tor")},
-		{name: "Usenet only without a provider", keep: sources(core.SourcesUsenet), noUsenet: true, want: true, noSeason: true},
-		{name: "a deleted indexer", keep: sources("", "gone"), want: true, noSeason: true},
-		{name: "the profile takes what Keep does not", profile: sources(core.SourcesUsenet), keep: sources(core.SourcesDebrid), want: true, noSeason: true},
-		{name: "the profile alone", profile: sources("", "gone"), want: true, noSeason: true},
+		{name: "Usenet only without a provider", keep: sources(core.SourcesUsenet), noUsenet: true, want: true, noSeason: true, noNZBs: true},
+		{name: "a deleted indexer", keep: sources("", "gone"), want: true, noSeason: true, noNZBs: true},
+		{name: "the profile takes what Keep does not", profile: sources(core.SourcesUsenet), keep: sources(core.SourcesDebrid), want: true, noSeason: true, noNZBs: true},
+		{name: "the profile alone", profile: sources("", "gone"), want: true, noSeason: true, noNZBs: true},
 	} {
 		h := newSourceHouse(t, nil)
 		h.cfg.Keep = config.Keep{Enabled: true, Versions: []config.KeepVersion{{ID: config.KeepVersionHousehold, Sources: tc.keep}}}
@@ -721,6 +724,9 @@ func TestKeepNobodyServes(t *testing.T) {
 		}
 		if _, known := h.KeepSeasonSources("a profile that is gone"); known {
 			t.Errorf("%s: it knows a profile that is gone", tc.name)
+		}
+		if got := h.KeepTakesNZBs("1080p"); got == tc.noNZBs {
+			t.Errorf("%s: it may take NZBs: %v", tc.name, got)
 		}
 		if h.KeepNobodyServes("a profile that is gone") {
 			t.Errorf("%s: an unknown profile is nobody's fault", tc.name)

@@ -231,6 +231,18 @@ func (s *Service) KeepSeasonSources(profile string) (has, known bool) {
 	return has, known
 }
 
+// KeepTakesNZBs reports whether the settings leave the stored profile an indexer whose NZBs
+// Keep can save. For a name that is no profile it says yes, as it is not known.
+func (s *Service) KeepTakesNZBs(profile string) bool {
+	p, known := core.FindProfile(s.qualityCfg().Profiles, profile)
+	l, lists := s.indexer.(sourceLister)
+	if !known || !lists {
+		return true
+	}
+	anyone, _ := l.Serves(releasepolicy.Sources(p, s.sourceCfg().keep, &core.ReleaseSources{From: core.SourcesUsenet}))
+	return anyone && s.keepsNZBs()
+}
+
 // limitsEverybody reports whether p leaves out only what every profile in use does,
 // so that what a search under it did not find is not to be had here.
 func (s *Service) limitsEverybody(p *core.SourcePolicy) bool {

@@ -64,6 +64,23 @@ func (s *Store) seasonSources(profile string) (has, known bool) {
 	return of(profile)
 }
 
+// SetUsenetSources gives the store what tells whether the settings leave a profile, by its
+// name, a source of NZBs that Keep can save.
+func (s *Store) SetUsenetSources(of func(profile string) bool) {
+	s.changes.mu.Lock()
+	s.changes.usenet = of
+	s.changes.mu.Unlock()
+}
+
+// usenetSources reports that for a profile; what the store was not told of does not stand
+// in the way. Whether the household saves NZBs at all is asked beside it.
+func (s *Store) usenetSources(profile string) bool {
+	s.changes.mu.Lock()
+	of := s.changes.usenet
+	s.changes.mu.Unlock()
+	return of == nil || of(profile)
+}
+
 // ProfileUses counts what is kept with each profile, by name.
 func (s *Store) ProfileUses(ctx context.Context) (out []ProfileUse, err error) {
 	if ok, err := s.applied(ctx, "keep", 1); err != nil || !ok {

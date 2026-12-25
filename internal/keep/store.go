@@ -287,6 +287,7 @@ type changeHook struct {
 	repairs RepairEnv                      // SetRepairs
 	profile func(string) bool              // SetProfiles
 	sources func(string) (has, known bool) // SetSeasonSources
+	usenet  func(string) bool              // SetUsenetSources
 	mu      sync.Mutex
 	local   []*func(context.Context)
 	inTx    []*func(context.Context, *sql.Tx) error
