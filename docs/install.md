@@ -879,7 +879,7 @@ scripted deployments; the web flow performs their operations automatically.
 ### Transcode offload and internal certificates
 
 Full-server nodes can optionally offload hardware video transcodes to another
-node in the cluster when **Accept remote transcodes** is enabled on at least one
+node in the cluster when **Accept transcodes from other nodes** is enabled on at least one
 node. While the switch is off on every node, Ether does not create an internal
 certificate authority, bind a private listener, or advertise an internal
 address.
