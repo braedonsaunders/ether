@@ -578,6 +578,7 @@ type App struct {
 	liveAlertScheduler *liveevents.AlertScheduler
 	pluginLiveOnce     sync.Once
 	pluginLive         *PluginLiveService
+	selfService        selfServiceRuntime
 }
 
 func (a *App) fixtureClock() func() time.Time {

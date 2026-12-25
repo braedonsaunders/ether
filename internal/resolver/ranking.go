@@ -545,8 +545,13 @@ func prioritizeOwnerTracksAt(cands []candidate, preferred int) {
 	}) {
 		return
 	}
+	floor := 720
+	if preferred > 0 && preferred < 720 {
+		// Only a viewer's own preferred quality declares a height below HD.
+		floor = 1
+	}
 	atPreferred := func(c candidate) bool {
-		return preferred >= 720 && !c.audioKnownWrong && !c.identityConflict && !c.starved && !c.belowScore && c.langOK && c.rel.Info.Height >= 720 && c.rel.Info.Height <= preferred
+		return preferred > 0 && !c.audioKnownWrong && !c.identityConflict && !c.starved && !c.belowScore && c.langOK && c.rel.Info.Height >= floor && c.rel.Info.Height <= preferred
 	}
 	slices.SortStableFunc(cands, func(a, b candidate) int {
 		if a.identityWeak != b.identityWeak {
@@ -619,10 +624,14 @@ func hybridRangeDecides(lead, peer candidate) bool {
 	return compareCandidates(peer, lead)
 }
 
-// declaredHeight is the height cap the client explicitly declared, 0 when the
-// preferred source height is only a default.
+// declaredHeight is the height cap the client explicitly declared, or the
+// viewer's own preferred quality at any height, 0 when the preferred source
+// height is only a default.
 func declaredHeight(caps core.ClientCaps) int {
 	if caps.ExplicitMaxHeight && caps.PreferredSourceHeight >= 720 {
+		return caps.PreferredSourceHeight
+	}
+	if caps.ViewerPreferredHeight && caps.PreferredSourceHeight > 0 {
 		return caps.PreferredSourceHeight
 	}
 	return 0

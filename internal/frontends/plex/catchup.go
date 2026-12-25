@@ -54,15 +54,21 @@ const catchUpMetadataPrefix = "/library/metadata/"
 func (s *Server) viewerSections(r *http.Request) []Section {
 	pr := FromContext(r.Context())
 	sections := s.browsableSections(r.Context(), pr)
-	if exp := s.exp(); pr.User != nil && pr.User.MaxContentRating != "" {
+	exp := s.exp()
+	// The viewer's own hidden libraries and library order (My settings).
+	layout := pr.User != nil && frontend.ViewerLibraryLayoutActive(r.Context(), exp, pr.User)
+	if pr.User != nil && (pr.User.MaxContentRating != "" || layout) {
 		if views, err := exp.Views(r.Context(), pr.User); err == nil && views != nil {
-			visible := make(map[int]bool, len(views))
-			for _, view := range views {
-				visible[int(view.LibraryID)] = true
+			visible := make(map[int]int, len(views))
+			for i, view := range views {
+				visible[int(view.LibraryID)] = i + 1
 			}
 			sections = slices.DeleteFunc(slices.Clone(sections), func(sec Section) bool {
-				return !visible[sec.ID]
+				return visible[sec.ID] == 0
 			})
+			if layout {
+				slices.SortStableFunc(sections, func(a, b Section) int { return visible[a.ID] - visible[b.ID] })
+			}
 		}
 	}
 	s.defaultSectionLanguages(sections)

@@ -90,6 +90,7 @@ func (c *Catalog) ratingCuts() ratingCuts {
 	c.viewerRules.RLock()
 	for _, v := range c.viewerRules.entries {
 		add(v.document.Exclusions)
+		add(v.hides)
 	}
 	c.viewerRules.RUnlock()
 	return cuts

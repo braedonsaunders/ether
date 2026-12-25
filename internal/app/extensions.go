@@ -19,7 +19,9 @@ import (
 // extensionHandlers keeps optional owner features behind the same LAN, token
 // and CSRF boundaries as the existing admin API.
 func (a *App) extensionHandlers() map[string]http.Handler {
-	m := map[string]http.Handler{"safety/policies": a.safety.Handler(), "safety/viewers": a.viewerSafetyHandler()}
+	// A limit the owner sets here locks that setting on the viewer's My
+	// settings page (see self_service.go).
+	m := map[string]http.Handler{"safety/policies": route.Wrap(a.safety.Handler(), a.selfServiceSafetyLocks), "safety/viewers": a.viewerSafetyHandler()}
 	m["viewer-plex-defaults"] = route.Leaf(a.users.PlexDefaultsHandler())
 	m["simkl"] = simkl.Handler(simkl.HandlerDeps{Device: a.simklDevice, Service: a.simklService, Enabled: a.simklEnabled, Viewer: func(ctx context.Context, id int64) bool {
 		users, err := a.users.Users(ctx)
@@ -63,7 +65,8 @@ func (a *App) extensionHandlers() map[string]http.Handler {
 	}
 	if a.livetv != nil {
 		m["livetv"] = a.livetv.HandlerWithMiddleware(func(local http.Handler) http.Handler {
-			return proxyLiveTVOwner(a, "livetv", local)
+			// Turning Live TV off for a viewer locks it on their My settings.
+			return a.selfServiceLiveTVLocks(proxyLiveTVOwner(a, "livetv", local))
 		})
 	} else if !a.cfg.OperatorPolicy().Allows(operatorpolicy.LiveTV) {
 		m["livetv"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

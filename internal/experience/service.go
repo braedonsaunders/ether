@@ -263,6 +263,13 @@ type ServiceDeps struct {
 	Layout                 core.NeutralHomeLayoutSource
 	RowOffered             func(frontend.Row) bool
 	Protocol               core.Protocol
+	// ViewerLibraryLayout applies a viewer's own library list preference
+	// (libraries they hid, and their order) to Views. It narrows lists only
+	// and never grants access. Optional.
+	ViewerLibraryLayout func(context.Context, *core.User, []frontend.View) []frontend.View
+	// ViewerLibraryLayoutActive reports whether ViewerLibraryLayout changes
+	// anything for the viewer. Optional.
+	ViewerLibraryLayoutActive func(context.Context, *core.User) bool
 	// Favorites manages the stable, per-viewer Favorites playlist mapping.
 	Favorites  func(context.Context, *core.User, core.RatingKey, bool) (bool, error)
 	IsFavorite func(context.Context, *core.User, core.RatingKey) (bool, error)
@@ -624,6 +631,23 @@ func (s *Service) Views(ctx context.Context, viewer *core.Viewer) ([]frontend.Vi
 	if err != nil {
 		return nil, err
 	}
+	views, err := s.allowedViews(ctx, v)
+	if err != nil || s.d.ViewerLibraryLayout == nil || v.IsOwner {
+		return views, err
+	}
+	return s.d.ViewerLibraryLayout(ctx, v, views), nil
+}
+
+// ViewerLibraryLayoutActive reports whether Views hides or reorders any
+// library for this viewer (frontend.ViewerLibraryLayouts).
+func (s *Service) ViewerLibraryLayoutActive(ctx context.Context, viewer *core.User) bool {
+	return s != nil && s.d.ViewerLibraryLayout != nil && s.d.ViewerLibraryLayoutActive != nil &&
+		viewer != nil && !viewer.IsOwner && s.d.ViewerLibraryLayoutActive(ctx, viewer)
+}
+
+// allowedViews lists every library the viewer may open, before their own
+// hidden libraries and order apply.
+func (s *Service) allowedViews(ctx context.Context, v *core.User) ([]frontend.View, error) {
 	if s.d.PluginLibraries != nil {
 		return s.storedViews(ctx, v)
 	}

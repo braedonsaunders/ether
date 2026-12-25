@@ -38,7 +38,7 @@ const viewerCreateSchema = `{
 			"plexBoostDialog":{"type":"string","enum":["","dialogue","night","both"]},
 			"maxBitrateKbps":{"type":"integer","minimum":0},
 			"maxHeight":{"type":"integer","minimum":0},
-			"preferredQuality":{"type":"string","enum":["auto","original","480p","720p","1080p","2160p"]}
+			"preferredQuality":{"type":"string","enum":["auto","original","144p","240p","360p","480p","720p","1080p","1440p","2160p"]}
 		}}
 	}
 }`

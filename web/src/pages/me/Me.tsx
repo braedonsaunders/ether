@@ -41,6 +41,7 @@ import { ConnectApps } from "./ConnectApps";
 import { ReportProblem } from "./ReportProblem";
 import { ProfileEditor } from "../viewers/ProfileEditor";
 import { MyKids } from "./MyKids";
+import { MySettings } from "./MySettings";
 import { PortalTrakt } from "./PortalTrakt";
 import { SeasonalThemes } from "./SeasonalThemes";
 import { WatchTogether } from "./WatchTogether";
@@ -80,6 +81,10 @@ type Viewer = {
   title?: string;
   needsSignInSetup: boolean;
   hasSeasons?: boolean;
+  /** A Kids account: My settings shows fewer settings. */
+  kid?: boolean;
+  /** The server offers My settings. */
+  selfService?: boolean;
 };
 type Approval = { ok: boolean; device?: string; app?: string };
 
@@ -599,6 +604,7 @@ export default function Me() {
                   <SignInMethods base="/me" token={token} grouped />
                 </PortalDisclosure>
                 {!viewer.isOwner ? <YourContactInfo key={token} token={token} /> : null}
+                {!viewer.isOwner && viewer.selfService ? <MySettings token={token} /> : null}
                 <MyKids token={token} />
                 <PortalTrakt token={token} />
                 {viewer.hasSeasons ? <SeasonalThemes token={token} /> : null}

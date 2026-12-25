@@ -68,10 +68,13 @@ export function RatingLimitRow({
   value,
   onChange,
   isOwner,
+  disabled,
 }: {
   value: string;
   onChange: (next: string) => void;
   isOwner?: boolean;
+  /** Read-only, e.g. a viewer's own setting the owner locked. */
+  disabled?: boolean;
 }) {
   return (
     <SettingsRow
@@ -90,7 +93,7 @@ export function RatingLimitRow({
             options={CONTENT_RATINGS}
             ariaLabel={t("Content rating limit")}
             searchable={false}
-            disabled={Boolean(isOwner)}
+            disabled={Boolean(isOwner) || Boolean(disabled)}
             placeholder={t("Select…")}
             selectLabel={t("Select")}
             closeLabel={t("Close")}

@@ -273,6 +273,14 @@ func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request) {
 	if h.deps.HasSeasons != nil && h.deps.HasSeasons(r.Context()) {
 		body["hasSeasons"] = true
 	}
+	// kid hides the "My settings" groups a Kids account may not change; the
+	// server refuses them anyway.
+	if !u.IsOwner && h.deps.IsKidProfile != nil && h.deps.IsKidProfile(u.ID) {
+		body["kid"] = true
+	}
+	if h.deps.SelfService != nil {
+		body["selfService"] = true
+	}
 	writeJSON(w, 200, body)
 }
 func (h *Handler) handleApproveQuickConnect(w http.ResponseWriter, r *http.Request) {

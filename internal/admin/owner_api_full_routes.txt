@@ -195,6 +195,9 @@ GET /api/viewers/{id}/not-interested
 POST /api/viewers/{id}/not-interested/restore
 GET /api/viewers/{id}/recommendation-languages
 PUT /api/viewers/{id}/recommendation-languages
+GET /api/viewers/{id}/self-service
+PUT /api/viewers/{id}/self-service
+GET /api/viewers/{id}/self-service/titles
 GET /api/viewers/{id}/taste
 PUT /api/viewers/{id}/taste/overrides
 

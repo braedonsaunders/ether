@@ -168,8 +168,10 @@ func (r Rules) Validate() error {
 		return errors.New("invalid bitrate preference")
 	}
 	if r.PreferredQuality != "" {
-		values := map[string]int{"auto": 0, "original": 0, "480p": 480, "720p": 720, "1080p": 1080, "2160p": 2160}
-		if height, ok := values[r.PreferredQuality]; !ok || height != r.MaxHeight {
+		// A height cap names its quality. A quality with no cap is a soft
+		// preference: playback favors a copy at or below it and never
+		// converts a taller one just to meet it.
+		if height, ok := QualityHeight(r.PreferredQuality); !ok || (r.MaxHeight != 0 && height != r.MaxHeight) {
 			return errors.New("invalid quality preference")
 		}
 	}
@@ -193,6 +195,38 @@ func (r Rules) Validate() error {
 	}
 	return validateAppearance(r.SubtitleAppearance)
 }
+
+// qualityHeights are the preferred quality values and their heights. Auto
+// and original carry no height.
+var qualityHeights = map[string]int{
+	"auto": 0, "original": 0, "144p": 144, "240p": 240, "360p": 360, "480p": 480,
+	"720p": 720, "1080p": 1080, "1440p": 1440, "2160p": 2160,
+}
+
+// QualityHeight is the height a preferred quality names, 0 for auto and
+// original, and false for a value that is not a preferred quality.
+func QualityHeight(quality string) (int, bool) {
+	height, ok := qualityHeights[quality]
+	return height, ok
+}
+
+// PreferredSourceHeight is the soft source height the viewer's rules ask
+// for: the preferred quality's height when no height cap is set, else 0. A
+// rule with a cap already limits playback through MaxHeight.
+func (r Rules) PreferredSourceHeight() int {
+	if r.MaxHeight != 0 {
+		return 0
+	}
+	height, _ := QualityHeight(r.PreferredQuality)
+	return height
+}
+
+// UpdateViewerRules changes the viewer's own rules with the same
+// compare-and-swap as the single-field setters. The result is validated.
+func (s *Service) UpdateViewerRules(ctx context.Context, user int64, update func(*Rules)) error {
+	return s.updateViewerRules(ctx, user, update)
+}
+
 func (s *Service) PutRules(ctx context.Context, user int64, r Rules) error {
 	if user < 0 {
 		return errors.New("invalid user")

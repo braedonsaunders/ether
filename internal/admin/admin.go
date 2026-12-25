@@ -180,6 +180,7 @@ type Deps struct {
 	ParentGroupKids     func(context.Context) (map[string][]int64, error)
 	ClearProfileHistory func(context.Context, int64) error
 	MyKids              MyKids
+	SelfService         SelfService
 	WatchTogether       WatchTogetherRooms
 	CreateDLNAGuest     func(context.Context) (*core.Viewer, error)
 	LocalIdentity       *identity.Local
@@ -700,6 +701,12 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/profile-photo/{id}/{tag}", h.handleProfilePhoto)
 	api("PUT /api/users/{id}/profile", h.handleOwnerProfile)
 	api("DELETE /api/users/{id}/history", h.handleClearProfileHistory)
+	mux.HandleFunc("GET /api/me/settings", h.handleMySettings)
+	mux.HandleFunc("PUT /api/me/settings", h.handleMySettings)
+	mux.HandleFunc("GET /api/me/settings/titles", h.handleMySettingsTitles)
+	api("GET /api/viewers/{id}/self-service", h.handleViewerSelfService)
+	api("PUT /api/viewers/{id}/self-service", h.handleViewerSelfService)
+	api("GET /api/viewers/{id}/self-service/titles", h.handleViewerSelfServiceTitles)
 	mux.HandleFunc("GET /api/me/content-guide", h.handleMyContentGuide)
 	mux.HandleFunc("PUT /api/me/content-guide", h.handleMyContentGuide)
 	mux.HandleFunc("GET /api/me/kids/{id}/policy", h.handleMyKidPolicy)

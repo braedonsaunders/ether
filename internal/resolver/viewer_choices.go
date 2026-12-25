@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -321,6 +322,15 @@ func (s *Service) ClearViewerChoice(ctx context.Context, userID int64, title *co
 	default:
 		return false, fmt.Errorf("resolver: invalid viewer choice scope %q", scope)
 	}
+	return s.ClearViewerChoiceKeys(ctx, userID, keys)
+}
+
+// ClearViewerChoiceKeys removes a viewer's remembered choices for keys, so
+// those titles go back to Auto. It reports whether any was stored.
+func (s *Service) ClearViewerChoiceKeys(ctx context.Context, userID int64, keys []core.RatingKey) (bool, error) {
+	if s == nil || userID <= 0 {
+		return false, nil
+	}
 	cleared := false
 	for _, k := range keys {
 		s.con.mu.Lock()
@@ -347,6 +357,39 @@ func (s *Service) ClearViewerChoice(ctx context.Context, userID int64, title *co
 	return cleared, nil
 }
 
+// ViewerChoices lists everything a viewer picked, newest first.
+func (s *Service) ViewerChoices(userID int64) []ViewerChoice {
+	if s == nil || userID <= 0 {
+		return nil
+	}
+	var out []ViewerChoice
+	s.con.mu.Lock()
+	for k, vc := range s.con.viewerChoices {
+		if k.userID == userID {
+			vc.UserID, vc.Key = k.userID, k.key
+			out = append(out, vc)
+		}
+	}
+	s.con.mu.Unlock()
+	slices.SortFunc(out, func(a, b ViewerChoice) int {
+		if c := b.ChosenAt.Compare(a.ChosenAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Key, b.Key)
+	})
+	return out
+}
+
+// ViewerChoiceLabel names the version a remembered choice stands for.
+func (s *Service) ViewerChoiceLabel(ctx context.Context, vc ViewerChoice) string {
+	label := VersionProfileLabel(vc.Profile)
+	if vc.Release.ID != "" && (label == "" || releaseparse.DiscSourceLabel(vc.Release, "") != "") {
+		media, _ := s.probedMediaIn(ctx, vc.Release)
+		label = releaseparse.VersionQualityLabel(vc.Release, media)
+	}
+	return label
+}
+
 // ViewerChoiceFor returns the stored choice for (userID, key), if any.
 func (s *Service) ViewerChoiceFor(userID int64, key core.RatingKey) (ViewerChoice, bool) {
 	if s == nil || userID <= 0 || !key.Valid() {
@@ -366,11 +409,7 @@ func (s *Service) ViewerChoiceSummary(ctx context.Context, viewer *core.Viewer, 
 	}
 	if vc, ok := s.ViewerChoiceFor(viewer.ID, title.Key); ok && vc.Scope == "title" && vc.Release.ID != "" {
 		active := !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release)
-		label := VersionProfileLabel(vc.Profile)
-		if label == "" || releaseparse.DiscSourceLabel(vc.Release, "") != "" {
-			media, _ := s.probedMediaIn(ctx, vc.Release)
-			label = releaseparse.VersionQualityLabel(vc.Release, media)
-		}
+		label := s.ViewerChoiceLabel(ctx, vc)
 		return &core.ViewerChoiceSummary{
 			Scope:     "title",
 			Active:    active,

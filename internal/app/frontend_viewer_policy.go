@@ -352,7 +352,10 @@ var (
 )
 
 func (s surfaceViewerPolicy) CanChooseRelease(u *core.User) bool {
-	return s.app != nil && s.app.safety != nil && s.app.safety.CanChooseRelease(u)
+	if s.app == nil || s.app.safety == nil || u == nil {
+		return false
+	}
+	return s.app.safety.CanChooseReleaseWith(u, s.app.selfServiceOwnLimits(u))
 }
 
 func (s surfaceViewerPolicy) ReservePreparedDownload(ctx context.Context, tx *sql.Tx, u *core.User, key core.RatingKey, id string, bytes int64, finish bool) (core.DownloadLimitDecision, error) {

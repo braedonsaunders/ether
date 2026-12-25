@@ -906,24 +906,49 @@ func (s *Service) VideoTranscodingDisabled(u *core.User) bool {
 	return u != nil && s.ForUser(u).VideoTranscodingDisabled
 }
 
+// OwnLimits marks the limits a viewer set for themselves on their own page.
+type OwnLimits struct {
+	Rating  bool // the content rating limit
+	Hours   bool // bedtime or allowed hours
+	Blocked bool // blocked genres and keywords
+}
+
 // CanChooseRelease defaults to adults without viewing restrictions.
 func (s *Service) CanChooseRelease(u *core.User) bool {
+	return s.CanChooseReleaseWith(u, OwnLimits{})
+}
+
+// CanChooseReleaseWith is CanChooseRelease for a viewer who set some limits
+// themselves: those do not count as restrictions. A Kids account's always do.
+func (s *Service) CanChooseReleaseWith(u *core.User, own OwnLimits) bool {
 	if u == nil || u.ID <= 0 {
 		return false
 	}
 	if override := s.Get(u.ID).AllowReleaseChoice; override != nil {
 		return *override
 	}
-	return u.IsOwner || (!u.PlexRestricted && !s.Restricted(u))
+	if s.Get(u.ID).KidProfile {
+		own = OwnLimits{}
+	}
+	return u.IsOwner || (!u.PlexRestricted && !s.restrictedBeyond(u, own))
 }
 
 func (s *Service) Restricted(u *core.User) bool {
+	return s.restrictedBeyond(u, OwnLimits{})
+}
+
+// restrictedBeyond reports whether anything but the viewer's own limits
+// restricts u.
+func (s *Service) restrictedBeyond(u *core.User, own OwnLimits) bool {
 	if u == nil {
 		return true
 	}
 	p := s.ForUser(u)
 	share := s.shareFor(u)
-	return p.Bedtime != nil || len(p.AllowedHours) > 0 || u.MaxContentRating != "" || len(u.AllowedLibraries) > 0 || len(p.BlockedGenres) > 0 || len(p.BlockedKeywords) > 0 ||
+	return !own.Hours && (p.Bedtime != nil || len(p.AllowedHours) > 0) ||
+		!own.Rating && u.MaxContentRating != "" ||
+		!own.Blocked && (len(p.BlockedGenres) > 0 || len(p.BlockedKeywords) > 0) ||
+		len(u.AllowedLibraries) > 0 ||
 		len(p.AllowedTags) > 0 || len(p.ExcludedTags) > 0 || p.HasWatchLimits() || p.ContentGuideEnabled ||
 		share.FilterMovies != "" || share.FilterTelevision != ""
 }

@@ -94,3 +94,24 @@ func TestReleaseChoiceDefaultsAndOverrides(t *testing.T) {
 		t.Fatal("explicit release-choice override did not win")
 	}
 }
+
+func TestReleaseChoiceIgnoresLimitsTheViewerSet(t *testing.T) {
+	s := &Service{policies: map[int64]Policy{
+		4: {Bedtime: &core.Bedtime{Time: "22:00", WakeTime: "07:00"}, BlockedGenres: []string{"Horror"}},
+		5: {KidProfile: true},
+	}}
+	own := OwnLimits{Rating: true, Hours: true, Blocked: true}
+	adult := &core.User{ID: 4, MaxContentRating: "PG"}
+	if !s.CanChooseReleaseWith(adult, own) {
+		t.Fatal("limits the viewer set themselves removed release choice")
+	}
+	if s.CanChooseRelease(adult) || s.CanChooseReleaseWith(adult, OwnLimits{Rating: true, Hours: true}) {
+		t.Fatal("a limit the owner set did not count")
+	}
+	if s.CanChooseReleaseWith(&core.User{ID: 5, MaxContentRating: "PG"}, own) {
+		t.Fatal("a Kids account got release choice")
+	}
+	if s.CanChooseReleaseWith(&core.User{ID: 6, AllowedLibraries: []core.LibraryID{1}}, own) {
+		t.Fatal("a library limit did not count")
+	}
+}

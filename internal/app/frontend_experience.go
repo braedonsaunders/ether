@@ -380,6 +380,9 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	// watchedTitles is set once the experience service below exists; row
 	// layout runs only on requests, after construction.
 	var watchedTitles func(context.Context, *core.User, []core.Title) (map[core.RatingKey]bool, error)
+	// libraryMembers is set with watchedTitles; it answers which catalogue
+	// titles a hidden catalogue library (an "Anime" library) holds.
+	var libraryMembers func(context.Context, core.LibraryID, []core.RatingKey) (map[core.RatingKey]bool, bool, error)
 	var rowOffered func(frontend.Row) bool
 	if protocol == "vela" {
 		rowOffered = func(row frontend.Row) bool {
@@ -394,7 +397,9 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}, Active: func(ctx context.Context, u *core.User) bool {
 		v, e := a.users.ActiveUser(ctx, u.ID)
 		return e == nil && v != nil
-	}, RowOffered: rowOffered, AllowRow: entryPolicy.Row, AllowEntry: entryPolicy.Entry, Layout: func(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+	}, RowOffered: rowOffered, ViewerRowHidden: a.selfServiceRowHidden, ViewerRowsShown: a.selfServiceRowsShown, ViewerHiddenTitles: func(ctx context.Context, v *core.User, titles []core.Title) map[core.RatingKey]bool {
+		return a.selfServiceHiddenTitles(ctx, v, titles, libraryMembers)
+	}, AllowRow: entryPolicy.Row, AllowEntry: entryPolicy.Entry, Layout: func(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
 		sit, ok := ctx.Value(experienceSituationKey{}).(core.HomeSituation)
 		if !ok {
 			return nil, errors.New("experience: missing situation")
@@ -892,6 +897,8 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	deps.LibraryTitles = a.libraryTitles
 	deps.Layout = a.personalize
 	deps.RowOffered = rowOffered
+	deps.ViewerLibraryLayout = a.selfServiceLibraryLayout
+	deps.ViewerLibraryLayoutActive = a.selfServiceLibraryLayoutActive
 	deps.LocalPersonal = a.newLocalPersonal(protocol)
 	if a.playback != nil {
 		pb := a.playback
@@ -1050,6 +1057,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		return nil, err
 	}
 	watchedTitles = service.TitlesWatched
+	libraryMembers = service.LibraryMembers
 	var artworkSource frontend.Artwork
 	if len(artwork) > 0 {
 		artworkSource = artwork[0]

@@ -24,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/selfservice"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
 )
@@ -1110,7 +1111,7 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "no such user")
 		return
 	}
-	previousTitle := u.Title
+	previousTitle, previousRating := u.Title, strings.TrimSpace(u.MaxContentRating)
 	// Languages belong to the viewer's Audio & subtitles rules, which mirror
 	// them onto the user record; this endpoint does not write them.
 	subtitles, audio := slices.Clone(u.SubtitleLanguages), slices.Clone(u.AudioLanguages)
@@ -1146,6 +1147,13 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		if err := h.deps.ProfileDetails.SetProfileDetails(r.Context(), id, &u.Title, nil); err != nil {
 			writeError(w, http.StatusBadGateway, "users_failed", err.Error())
 			return
+		}
+	}
+	// A rating limit the owner sets or changes locks the viewer's own
+	// rating setting, so they cannot undo it from My settings.
+	if h.deps.SelfService != nil && u.MaxContentRating != previousRating && u.MaxContentRating != "" {
+		if err := h.deps.SelfService.OwnerRestricted(context.WithoutCancel(r.Context()), id, selfservice.KeyRating); err != nil {
+			h.log.Warn("self-service: lock rating after owner change", "viewer_id", id, "err", err)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})

@@ -38,7 +38,16 @@ type compiledViewerRules struct {
 	document       ViewerRules
 	browse, search *libraryfilter.Filter
 	revision       int64
+	// hides are the viewer's own hide rules (My settings); see
+	// viewer_hides.go.
+	hides []core.LibraryExclusion
 }
+
+// own reports a viewer whose filter is their own, not the household's.
+func (v compiledViewerRules) own() bool {
+	return v.document.Broken || (v.document.Mode != "inherit" && v.document.Mode != "") || len(v.hides) > 0
+}
+
 type viewerRuleCache struct {
 	sync.RWMutex
 	entries map[int64]compiledViewerRules
@@ -70,27 +79,32 @@ func IsRuleExempt(skip map[string]bool, rule core.LibraryExclusion) bool {
 		skip[RuleIdentity(withMediaType(rule, ""))]
 }
 
-func compileViewerRulesDocument(p ViewerRules, pol LibraryPolicies) (*libraryfilter.Filter, error) {
+// compileViewerRulesDocument compiles a viewer's rules. hides are the
+// viewer's own hide rules: they come first, and a title is hidden when any
+// of them matches, so they can only hide more than the owner's rules do.
+func compileViewerRulesDocument(p ViewerRules, pol LibraryPolicies, hides ...core.LibraryExclusion) (*libraryfilter.Filter, error) {
 	switch p.Mode {
 	case "", "inherit":
-		return libraryfilter.CompileLibraryPolicies(pol.MovieRules, pol.MovieDefault, pol.ShowRules, pol.ShowDefault)
+		movies := append(hidesFor(hides, "movie", len(pol.MovieRules)), pol.MovieRules...)
+		shows := append(hidesFor(hides, "show", len(pol.ShowRules)), pol.ShowRules...)
+		return libraryfilter.CompileLibraryPolicies(movies, pol.MovieDefault, shows, pol.ShowDefault)
 	case "custom":
 		if core.HasLibraryScopedRules(p.Exclusions) {
 			return nil, fmt.Errorf("only library rules can use library scope")
 		}
-		return libraryfilter.CompilePolicy(p.Exclusions, p.VisibilityDefault)
+		return libraryfilter.CompilePolicy(append(hidesFor(hides, "", len(p.Exclusions)), p.Exclusions...), p.VisibilityDefault)
 	case "exempt":
 		skip := map[string]bool{}
 		for _, id := range p.Exemptions {
 			skip[id] = true
 		}
-		movies := make([]core.LibraryExclusion, 0, len(pol.MovieRules))
+		movies := hidesFor(hides, "movie", len(pol.MovieRules))
 		for _, rule := range pol.MovieRules {
 			if !IsRuleExempt(skip, rule) {
 				movies = append(movies, rule)
 			}
 		}
-		shows := make([]core.LibraryExclusion, 0, len(pol.ShowRules))
+		shows := hidesFor(hides, "show", len(pol.ShowRules))
 		for _, rule := range pol.ShowRules {
 			if !IsRuleExempt(skip, rule) {
 				shows = append(shows, rule)
@@ -109,7 +123,7 @@ func (c *Catalog) recompileViewerRules(ctx context.Context, pol LibraryPolicies)
 	defer c.viewerRules.Unlock()
 	entries := make(map[int64]compiledViewerRules, len(c.viewerRules.entries))
 	for id, v := range c.viewerRules.entries {
-		f, err := c.compileViewerRules(ctx, v.document, pol)
+		f, err := c.compileViewerRulesWithHides(ctx, v.document, pol, v.hides)
 		v.document.Broken = false
 		if err != nil || v.invalidJSON {
 			v.document.Broken = true
@@ -124,6 +138,10 @@ func (c *Catalog) recompileViewerRules(ctx context.Context, pol LibraryPolicies)
 }
 
 func (c *Catalog) reloadViewerRules(ctx context.Context) error {
+	hides, err := c.readViewerHides(ctx)
+	if err != nil {
+		return err
+	}
 	rows, err := c.db.QueryContext(ctx, `SELECT viewer_id,document,revision FROM catalog_viewer_rules`)
 	if err != nil {
 		return err
@@ -138,6 +156,10 @@ func (c *Catalog) reloadViewerRules(ctx context.Context) error {
 		if err := rows.Scan(&id, &raw, &v.revision); err != nil {
 			return err
 		}
+		// The revision counts both documents, so cached pages follow
+		// either change.
+		own := hides[id]
+		v.hides, v.revision = own.rules, v.revision+own.revision
 		normalized, _ := core.NormalizeRuleDocument([]byte(raw))
 		err = json.Unmarshal(normalized, &v.document)
 		v.document.Broken = false
@@ -146,7 +168,7 @@ func (c *Catalog) reloadViewerRules(ctx context.Context) error {
 			v.document = ViewerRules{Mode: "custom", VisibilityDefault: "hide"}
 		}
 		if err == nil {
-			v.browse, err = c.compileViewerRules(ctx, v.document, pol)
+			v.browse, err = c.compileViewerRulesWithHides(ctx, v.document, pol, v.hides)
 		}
 		if err != nil {
 			v.document.Broken = true
@@ -158,6 +180,26 @@ func (c *Catalog) reloadViewerRules(ctx context.Context) error {
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	// A viewer with hide rules and no catalogue document of their own
+	// follows the household's rules, with their hides on top.
+	for id, own := range hides {
+		if _, ok := entries[id]; ok {
+			continue
+		}
+		v := compiledViewerRules{
+			document: ViewerRules{Mode: "inherit", Exclusions: []core.LibraryExclusion{}, Exemptions: []string{}},
+			hides:    own.rules,
+			revision: own.revision,
+		}
+		f, err := c.compileViewerRulesWithHides(ctx, v.document, pol, v.hides)
+		if err != nil {
+			v.document.Broken = true
+			c.log.Warn("catalog: broken viewer rules; hiding content until repaired", "viewer_id", id, "err", err)
+			f, _ = libraryfilter.CompilePolicy(nil, "hide")
+		}
+		v.browse, v.search = f, f.ForSearch()
+		entries[id] = v
 	}
 	c.viewerRules.Lock()
 	c.viewerRules.entries = entries
@@ -186,7 +228,13 @@ func ReadViewerRulesInputs(ctx context.Context, tx *sql.Tx) (viewerpolicy.Inputs
 		}
 		viewerpolicy.RulesInputs(in, doc.Exclusions)
 	}
-	return in, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := readViewerHideInputs(ctx, tx, in); err != nil {
+		return nil, err
+	}
+	return in, nil
 }
 
 // PolicyInputs lists what the installed canonical library rules read, and
@@ -306,8 +354,9 @@ func (c *Catalog) viewerFilterForScope(id int64, search, localFolders bool) *lib
 	c.viewerRules.RLock()
 	v, ok := c.viewerRules.entries[id]
 	c.viewerRules.RUnlock()
-	if ok && (v.document.Broken || (v.document.Mode != "inherit" && v.document.Mode != "")) {
-		if search || (localFolders && v.document.Mode == "exempt" && !v.document.Broken) {
+	if ok && v.own() {
+		inherits := v.document.Mode == "inherit" || v.document.Mode == ""
+		if search || (localFolders && (v.document.Mode == "exempt" || inherits) && !v.document.Broken) {
 			return v.search
 		}
 		return v.browse

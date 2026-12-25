@@ -920,6 +920,11 @@ type ClientCaps struct {
 	MultiviewGroup  string                    `json:"multiviewGroup,omitempty"`
 	MultiviewTile   int                       `json:"multiviewTile,omitempty"`
 
+	// ViewerPreferredHeight marks PreferredSourceHeight as the viewer's own
+	// preferred quality: ranking favors a copy at or below it at any height,
+	// SD included, and never converts a taller copy to meet it.
+	ViewerPreferredHeight bool `json:"viewerPreferredHeight,omitempty"`
+
 	// PreferredSourceHeight softly favors a known HD source for a new quality
 	// request. It never constrains eligibility or replaces an active source.
 	PreferredSourceHeight     int    `json:"preferredSourceHeight,omitempty"`

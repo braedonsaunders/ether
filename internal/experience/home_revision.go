@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/selfservice"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -135,10 +136,12 @@ COALESCE((SELECT generation FROM state_playlists_revision WHERE user_id=?),0),
 ` + watchlistRevisionSQL + `,
 COALESCE((SELECT updated_at FROM favorites_mirror WHERE viewer_id=?),0),
 COALESCE((SELECT revision FROM notinterested_revisions WHERE viewer_id=?),0),
-COALESCE((SELECT revision FROM catalog_viewer_rules WHERE viewer_id=?),0),
+COALESCE((SELECT revision FROM catalog_viewer_rules WHERE viewer_id=?),0)+COALESCE((SELECT revision FROM ` + selfservice.Table + ` WHERE viewer_id=?),0),
 COALESCE((SELECT generation FROM viewer_policy_generation WHERE id=1),0)`
 	dest := []any{&rev.Watch.Persisted, &m.Watch, &m.Hidden, &m.Playlists, &m.Watchlist, &m.Favorites, &m.Exclusions, &m.Rules, &rev.Policy}
-	args := []any{id, id, id, id, id, id, id, id}
+	// The viewer's own catalogue rules and their self-service document (hidden
+	// Home rows and libraries) share one counter: both only ever grow.
+	args := []any{id, id, id, id, id, id, id, id, id}
 	if section != nil {
 		dialect := store.DialectOf(db)
 		for i, media := range []string{"movie", "show"} {

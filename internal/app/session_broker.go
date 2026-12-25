@@ -250,9 +250,11 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		ApplyRuleLimits: func(ctx context.Context, caps core.ClientCaps, viewer *core.Viewer, title *core.Title) core.ClientCaps {
 			q := a.cfg.Read().Quality
 			if title != nil {
-				return resolver.ApplyClientRulesForTitle(q, caps, viewer, title, a.membershipFor(ctx, title))
+				caps = resolver.ApplyClientRulesForTitle(q, caps, viewer, title, a.membershipFor(ctx, title))
+			} else {
+				caps = resolver.ApplyClientRulesForMedia(q, caps, viewer, core.MediaAny)
 			}
-			return resolver.ApplyClientRulesForMedia(q, caps, viewer, core.MediaAny)
+			return a.applyViewerPreferredQuality(ctx, caps, viewer)
 		},
 		StreamLimit:         func(v *core.Viewer) int { return playlimits.UserStreamLimit(a.cfg.Read(), v) },
 		RemoteUploadCap:     a.remoteUploadCap,

@@ -1,5 +1,6 @@
 import { useAppOptional } from "../../app-context";
 import { ViewerCatalogRules } from "./ViewerCatalogRules";
+import { ViewerSelfService } from "./ViewerSelfService";
 import {
   Alert,
   AlertDescription,
@@ -400,6 +401,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
         </p>
       ) : null}
       <ViewerCatalogRules key={id} id={id} region={String(config.data?.catalog?.region || "US")} />
+      <ViewerSelfService key={`self-service:${id}`} id={id} />
 
       {users.error ? (
         <ErrorPanel error={users.error} onRetry={() => void users.reload()} />

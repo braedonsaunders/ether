@@ -953,7 +953,7 @@ func (c *Catalog) policyKeyFilter(f core.Filter) core.Filter {
 	c.viewerRules.RLock()
 	v, ok := c.viewerRules.entries[f.CatalogViewerID]
 	c.viewerRules.RUnlock()
-	if ok && v.document.Mode != "inherit" && v.document.Mode != "" {
+	if ok && v.own() {
 		return f
 	}
 	f.CatalogViewerID, f.CatalogRuleRevision = 0, 0

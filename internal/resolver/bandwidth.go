@@ -52,9 +52,11 @@ func favorRequestedSource(cands []candidate, caps core.ClientCaps) {
 	// A quality change may prefer a known HD source that saves decoding work.
 	// This is a soft preference: never promote unknown/SD, ambiguous, starved,
 	// wrong-audio or below-score sources, and never discard a healthy fallback.
-	if caps.PreferredSourceHeight >= 720 {
+	// A viewer's own preferred quality may also ask for SD: then any copy of a
+	// known height at or below it qualifies.
+	if floor := preferredHeightFloor(caps); floor > 0 {
 		suitable := func(c candidate) bool {
-			return c.rel.Info.Height >= 720 && c.rel.Info.Height <= caps.PreferredSourceHeight && !c.identityWeak && !c.identityConflict && !c.audioUnverified && !c.audioKnownWrong && !c.starved && !c.belowScore && c.langOK
+			return c.rel.Info.Height >= floor && c.rel.Info.Height <= caps.PreferredSourceHeight && !c.identityWeak && !c.identityConflict && !c.audioUnverified && !c.audioKnownWrong && !c.starved && !c.belowScore && c.langOK
 		}
 		nonFallbackSuitable := slices.ContainsFunc(cands, func(c candidate) bool { return suitable(c) && !c.fallback })
 		rank := func(c candidate) int {
@@ -71,6 +73,22 @@ func favorRequestedSource(cands []candidate, caps core.ClientCaps) {
 		}
 		sort.SliceStable(cands, func(i, j int) bool { return rank(cands[i]) < rank(cands[j]) })
 	}
+}
+
+// preferredHeightFloor is the lowest source height a preferred height
+// promotes, or 0 when there is no preference to apply. A client's preferred
+// height applies from 720 up, as before; the viewer's own preferred quality
+// applies at any height, and then any known height at or below it counts.
+func preferredHeightFloor(caps core.ClientCaps) int {
+	switch {
+	case caps.PreferredSourceHeight <= 0:
+		return 0
+	case caps.PreferredSourceHeight >= 720:
+		return 720
+	case caps.ViewerPreferredHeight:
+		return 1
+	}
+	return 0
 }
 
 // Move eligible releases ahead of the first release they can overtake,

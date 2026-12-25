@@ -472,7 +472,13 @@ func (s *Service) loadStoredViews(ctx context.Context, v *core.User) ([]frontend
 // and presentation rules as the full library list.
 func (s *Service) View(ctx context.Context, viewer *core.Viewer, id string) (frontend.View, error) {
 	if s.d.PluginLibraries == nil {
-		views, err := s.Views(ctx, viewer)
+		// A library the viewer hid from their own lists still opens.
+		ctx = core.WithCatalogViewer(ctx, viewer)
+		v, err := s.viewer(ctx, viewer)
+		if err != nil {
+			return frontend.View{}, err
+		}
+		views, err := s.allowedViews(ctx, v)
 		if err != nil {
 			return frontend.View{}, err
 		}
