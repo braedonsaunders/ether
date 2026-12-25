@@ -111,9 +111,57 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 	})
 	run("beside the first catalogue sync", func(t *testing.T, s *server) {
 		// The first film may begin long before the sync has ended.
-		s.syncing, s.load = true, 100
-		pass(s, time.Minute)
+		key := vaapiSpeedKey{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "h264_vaapi"}, input: 2160, output: 1080}
+		speed := func() float64 {
+			result, _ := s.cache.measured(key)
+			return result.cpu
+		}
+		stored := func() (n int, cpu float64) {
+			fresh := newVAAPISpeedCacheFor(s.Manager, s.currentHardware())
+			defer fresh.close()
+			fresh.loadStored(t.Context(), s.decode)
+			if entry := fresh.runs[key]; entry != nil {
+				cpu = entry.result.cpu
+			}
+			return len(fresh.runs), cpu
+		}
+		s.syncing, s.load, s.took = true, 100, 2*time.Second
+		pass(s, 2*time.Minute)
 		want(t, s, 6, 6)
+		if n, _ := stored(); speed() != 1.5 || n != 0 {
+			t.Fatalf("%.1fx beside the sync, %d speeds stored for good", speed(), n)
+		}
+		// The sync made the card look slower than it is, and later films share that
+		// speed. It holds until the true one is known, also when that is broken off.
+		s.syncing, s.load, s.took = false, 0, 4*time.Second
+		pass(s, 2*time.Second)
+		opened := s.PlayStarts()
+		pass(s, 2*time.Second)
+		if s.samples != 7 || speed() != 1.5 {
+			t.Fatalf("%.1fx after measurement %d, which a film ended", speed(), s.samples)
+		}
+		s.took = time.Second
+		opened()
+		pass(s, 2*time.Minute)
+		// 4K to 4K on the processor alone is never stored.
+		if n, cpu := stored(); speed() != 3 || n != 4 || cpu != 3 {
+			t.Fatalf("%.1fx after the sync, %d stored, this one with %.1fx", speed(), n, cpu)
+		}
+		samples := s.samples
+		pass(s, time.Hour)
+		want(t, s, 6, samples)
+	})
+	run("the first catalogue sync ends during a slow measurement", func(t *testing.T, s *server) {
+		s.syncing, s.took = true, 4*time.Second
+		pass(s, 2*time.Second)
+		want(t, s, 0, 1)
+		s.syncing = false
+		pass(s, 10*time.Second)
+		s.took = time.Second
+		pass(s, time.Minute) // no ten minutes of rest for what the sync did
+		if known(s) != 6 {
+			t.Fatalf("%d speeds known a minute after the sync", known(s))
+		}
 	})
 	run("a slow answer beside the first catalogue sync", func(t *testing.T, s *server) {
 		s.syncing, s.took = true, 4*time.Second
