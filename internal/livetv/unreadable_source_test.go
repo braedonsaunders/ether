@@ -18,7 +18,7 @@ func TestASourceThatCannotBeOpenedIsAskedForOnce(t *testing.T) {
 	s := testService(t, Options{Now: func() time.Time { return now.Add(time.Duration(passed.Load())) }})
 	ctx := core.WithLiveApp(t.Context(), "plex")
 	for _, id := range []string{"good", "bad"} {
-		if _, err := s.ImportSource(ctx, Source{ID: id, Name: id, Playlist: m3uFixture(id + "1=" + id + " one", id + "2=" + id + " two")}); err != nil {
+		if _, err := s.ImportSource(ctx, Source{ID: id, Name: id, Playlist: m3uFixture(id+"1="+id+" one", id+"2="+id+" two")}); err != nil {
 			t.Fatal(err)
 		}
 	}
