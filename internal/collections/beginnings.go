@@ -2,10 +2,9 @@ package collections
 
 import (
 	"context"
-	"fmt"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // windowed reports a collection whose first members can be told without the others: its
@@ -45,7 +44,7 @@ func (s *Service) firstMembers(ctx context.Context, w *beginning, user *core.Use
 		return keys, whole, err
 	}
 	// Too few of those are theirs. The whole list is read once, never in steps.
-	all, err := reqmemo.Do(ctx, fmt.Sprintf("collections:facet:%p:%s", s, w.facet), func() ([]core.RatingKey, error) { return s.facetMembers(ctx, w.facet) })
+	all, err := s.facetMembers(ctx, w.facet)
 	if err != nil {
 		return nil, false, err
 	}
@@ -172,6 +171,28 @@ func (s *Service) CollectionSelectionWindows(ctx context.Context, user *core.Use
 		out[a.key] = core.CollectionWindow{Items: items, Whole: a.whole}
 	}
 	return out, nil
+}
+
+// provenMembers is how many of the first members are looked at for the titles of a row.
+const provenMembers = 60
+
+// amongTheFirst reports whether all of these titles are among the first members that the
+// viewer has of a genre, which is where the rows of a page come from. When it says no, only
+// the whole list can tell.
+func (s *Service) amongTheFirst(ctx context.Context, row *specRow, user *core.User, section core.MediaType, titles []core.RatingKey) bool {
+	if _, facet := localFacetSpec(row.spec); !facet || !windowed(row.spec) || len(titles) == 0 || len(titles) > provenMembers {
+		return false
+	}
+	w, err := s.openBeginning(ctx, row, 2*provenMembers)
+	if err != nil {
+		return false
+	}
+	var keep func([]core.RatingKey) []core.RatingKey
+	if section != "" {
+		keep = func(keys []core.RatingKey) []core.RatingKey { return s.sectionKeysFor(ctx, keys, section) }
+	}
+	first, _, err := s.firstMembers(ctx, &w, user, provenMembers, keep)
+	return err == nil && !slices.ContainsFunc(titles, func(key core.RatingKey) bool { return !slices.Contains(first, key) })
 }
 
 func uniqueKeys(keys []core.RatingKey) []core.RatingKey {

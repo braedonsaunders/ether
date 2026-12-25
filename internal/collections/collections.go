@@ -1907,6 +1907,20 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		if row == nil || !visible(row, user) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
 			continue
 		}
+		if len(w) > 0 && s.amongTheFirst(ctx, row, user, section, w) {
+			// Everybody who asks this way wants to know whether the viewer may see the
+			// collection, and nothing of what else is in it.
+			c, _ := namedCollection(key, row, section)
+			cols[key] = &c
+			pending = append(pending, pendingSmart{key: key, wantList: w})
+			for _, k := range w {
+				if !seenRegular[k] {
+					seenRegular[k] = true
+					regularWant = append(regularWant, k)
+				}
+			}
+			continue
+		}
 		var served []core.RatingKey
 		var ms *memberSet
 		var cardArt map[core.RatingKey]core.Title

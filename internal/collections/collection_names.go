@@ -31,18 +31,24 @@ func (s *Service) CollectionNames(ctx context.Context, user *core.User, keys []c
 		if row == nil || !visible(row, user) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
 			continue
 		}
-		media := section
-		switch {
-		case row.spec.MediaType == MediaMovie:
-			media = core.TypeMovie
-		case row.spec.MediaType == MediaShow:
-			media = core.TypeShow
-		case media == "" && isPluginMediaType(row.spec.MediaType):
-			media = core.MediaType(row.spec.MediaType)
-		case media == "":
-			continue // only its titles tell
+		if c, ok := namedCollection(key, row, section); ok {
+			out[key] = c
 		}
-		out[key] = core.Collection{Key: key, Title: row.spec.Name, OwnerUserID: row.owner, Type: media}
 	}
 	return out, nil
+}
+
+// namedCollection is what can be said of a collection without its titles. ok is false when
+// only they tell its type.
+func namedCollection(key core.RatingKey, row *specRow, section core.MediaType) (c core.Collection, ok bool) {
+	media := section
+	switch {
+	case row.spec.MediaType == MediaMovie:
+		media = core.TypeMovie
+	case row.spec.MediaType == MediaShow:
+		media = core.TypeShow
+	case media == "" && isPluginMediaType(row.spec.MediaType):
+		media = core.MediaType(row.spec.MediaType)
+	}
+	return core.Collection{Key: key, Title: row.spec.Name, OwnerUserID: row.owner, Type: media}, media != ""
 }

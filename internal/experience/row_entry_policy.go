@@ -198,7 +198,23 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 			if len(batch.keys) == 0 {
 				continue
 			}
-			c, _, err := checker.CheckMembersBatch(batch.ctx, u, batch.keys, nil, 0)
+			// Only who may see the collection is asked here, not what is in it.
+			keys := batch.keys
+			if names, ok := p.Collections.(rowEntryCollectionNames); ok && !core.DetailCollectionPolicy(batch.ctx) {
+				if named, err := names.CollectionNames(batch.ctx, u, keys); err == nil {
+					keys = slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool {
+						c, there := named[key]
+						if there {
+							cols[key] = &c
+						}
+						return there
+					})
+				}
+			}
+			if len(keys) == 0 {
+				continue
+			}
+			c, _, err := checker.CheckMembersBatch(batch.ctx, u, keys, nil, 0)
 			if err != nil {
 				checked = false
 				break
@@ -222,6 +238,10 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		return ctx
 	}
 	return context.WithValue(ctx, rowEntryBatchKey{}, proof)
+}
+
+type rowEntryCollectionNames interface {
+	CollectionNames(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Collection, error)
 }
 
 func (p RowEntryPolicy) Subject(ctx context.Context, u *core.User, kind, id string) bool {

@@ -30,8 +30,11 @@ func facetFilter(d store.Dialect, facet string) (string, []any) {
 // first as the catalogue orders them. The read follows the facet's titles,
 // not the catalogue.
 func (s *Service) facetMembers(ctx context.Context, facet string) ([]core.RatingKey, error) {
-	where, args := facetFilter(store.DialectOf(s.db), facet)
-	return s.mirror.KeysWhere(ctx, where, args, true)
+	// One page asks for the same list for its rows, their cards and their proofs.
+	return reqmemo.Do(ctx, fmt.Sprintf("collections:facet:%p:%s", s, facet), func() ([]core.RatingKey, error) {
+		where, args := facetFilter(store.DialectOf(s.db), facet)
+		return s.mirror.KeysWhere(ctx, where, args, true)
+	})
 }
 
 // firstFacetMembers reads at least the first n of facetMembers. whole says that these are
@@ -40,12 +43,15 @@ func (s *Service) firstFacetMembers(ctx context.Context, facet string, n int) (k
 	typ, rest, _ := strings.Cut(facet, "|")
 	if field, value, _ := strings.Cut(rest, "|"); field == "genre" {
 		pred, args := store.FoldShadowInSQL(store.DialectOf(s.db), "f.genre", "f.genre_fold", []string{value})
-		if keys, ok, err := s.mirror.MostPopularOfGenre(ctx, typ, pred, args, n); ok || err != nil {
-			return keys, false, err
+		first, err := reqmemo.Do(ctx, fmt.Sprintf("collections:facet-first:%p:%s:%d", s, facet, n), func() ([]core.RatingKey, error) {
+			keys, _, err := s.mirror.MostPopularOfGenre(ctx, typ, pred, args, n)
+			return keys, err
+		})
+		if len(first) == n || err != nil {
+			return first, false, err
 		}
 	}
-	// A page asks for it again when the first ones are not its viewer's.
-	keys, err = reqmemo.Do(ctx, fmt.Sprintf("collections:facet:%p:%s", s, facet), func() ([]core.RatingKey, error) { return s.facetMembers(ctx, facet) })
+	keys, err = s.facetMembers(ctx, facet)
 	return keys, true, err
 }
 

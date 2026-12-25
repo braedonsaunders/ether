@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -142,6 +143,9 @@ func TestBeginningsOfCollections(t *testing.T) {
 				}
 			}
 		}
+		for _, viewer := range []*core.User{owner, kid, films} {
+			checkMemberProofs(t, ctx, svc, viewer, keys, names)
+		}
 		stats, seen := store.WithQueryStats(reqmemo.With(ctx))
 		if _, err := svc.CollectionSelectionWindows(stats, owner, keys[:2], 13); err != nil {
 			t.Fatal(err)
@@ -152,4 +156,50 @@ func TestBeginningsOfCollections(t *testing.T) {
 		t.Errorf("the beginnings of two genres read %d rows of 1200 titles, and %d of 5000", read[1200], read[5000])
 	}
 	t.Logf("two genres: %v rows", read)
+}
+
+// checkMemberProofs asks for each collection whether titles from its beginning, from deep
+// inside and from outside are the viewer's, and compares with the whole list.
+func checkMemberProofs(t *testing.T, ctx context.Context, svc *Service, viewer *core.User, keys []core.RatingKey, names map[core.RatingKey]string) {
+	t.Helper()
+	everybody := &core.User{ID: 1, IsOwner: true}
+	for _, key := range keys {
+		all, _, err := svc.CollectionSelectionRows(ctx, viewer, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		theirs := map[core.RatingKey]bool{}
+		for _, title := range all {
+			theirs[title.Key] = true
+		}
+		hidden, _, err := svc.CollectionSelectionRows(ctx, everybody, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hidden = slices.DeleteFunc(hidden, func(title core.Title) bool { return theirs[title.Key] })
+		for name, want := range map[string][]core.Title{
+			"the first":             all[:min(12, len(all))],
+			"some deep inside":      all[max(0, len(all)-12):],
+			"first and last":        slices.Concat(all[:min(3, len(all))], all[max(0, len(all)-3):]),
+			"some they may not see": slices.Concat(all[:min(3, len(all))], hidden[:min(3, len(hidden))]),
+			"one outside":           slices.Concat(all[:min(3, len(all))], []core.Title{{Key: core.MovieKey(99999999)}}),
+		} {
+			ask := make([]core.RatingKey, len(want))
+			yes := len(want) > 0
+			for i, title := range want {
+				ask[i] = title.Key
+				yes = yes && theirs[title.Key]
+			}
+			cols, matched, err := svc.CheckMembersBatch(reqmemo.With(ctx), viewer, []core.RatingKey{key}, map[core.RatingKey][]core.RatingKey{key: ask}, 10000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if matched[key] != yes {
+				t.Errorf("viewer %d, %s of %s: %t, want %t", viewer.ID, name, names[key], matched[key], yes)
+			}
+			if yes && cols[key] == nil {
+				t.Errorf("viewer %d, %s of %s: no collection", viewer.ID, name, names[key])
+			}
+		}
+	}
 }
