@@ -104,8 +104,9 @@ func TestPostgresTitlePolicyBatchSeeksLiveKeys(t *testing.T) {
 
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id=1 AND key=21`)
 	check(false, false)
+	// Nothing carries the label any more, and a share limited to it shows nothing.
 	exec(`DELETE FROM catalog_owner_tags WHERE key=999 AND tag='family'`)
-	check(false, true)
+	check(false, false)
 	exec(`INSERT INTO catalog_owner_tags VALUES (21,'family')`)
 	check(true, true)
 }
