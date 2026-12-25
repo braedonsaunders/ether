@@ -96,6 +96,34 @@ func (i discoveryInstance) RespondDiscovery(_ context.Context, req frontend.Disc
 	return []byte(i.id), true
 }
 
+// discoveryReply asks addr like an app: again each second, as datagrams get lost,
+// until patience is over. "" is no answer. Each call has a socket of its own, so
+// that a late answer to an earlier question is none to this one.
+func discoveryReply(t *testing.T, addr, message string, patience time.Duration) string {
+	t.Helper()
+	conn, err := net.Dial("udp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	buf := make([]byte, 4096)
+	for deadline := time.Now().Add(patience); time.Now().Before(deadline); {
+		if _, err := conn.Write([]byte(message)); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(min(patience, time.Second)))
+		if n, err := conn.Read(buf); err == nil {
+			return string(buf[:n])
+		}
+	}
+	return ""
+}
+
+const (
+	discoveryAnswers = time.Minute            // for an answer that must come
+	discoverySilence = 200 * time.Millisecond // for one that must not
+)
+
 func TestDiscoveryFollowsFrontendMountLifecycle(t *testing.T) {
 	registry := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
 	for _, f := range []discoveryFrontend{{"jellyfin", "jelly"}, {"emby", "emby"}} {
@@ -116,39 +144,19 @@ func TestDiscoveryFollowsFrontendMountLifecycle(t *testing.T) {
 	m.discovery.mu.Lock()
 	addr := m.discovery.conn.LocalAddr().String()
 	m.discovery.mu.Unlock()
-	client, err := net.Dial("udp4", addr)
-	if err != nil {
+	if got := discoveryReply(t, addr, "jelly", discoveryAnswers); got != "jellyfin" {
+		t.Fatalf("jelly response %q", got)
+	}
+	if err := m.stop(context.Background(), "jellyfin"); err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
-	if _, err = client.Write([]byte("jelly")); err != nil {
-		t.Fatal(err)
+	if got := discoveryReply(t, addr, "jelly", discoverySilence); got != "" {
+		t.Fatalf("disabled surface announced: %q", got)
 	}
-	_ = client.SetReadDeadline(time.Now().Add(time.Second))
-	buf := make([]byte, 32)
-	n, err := client.Read(buf)
-	if err != nil || string(buf[:n]) != "jellyfin" {
-		t.Fatalf("jelly response %q %v", buf[:n], err)
+	if got := discoveryReply(t, addr, "emby", discoveryAnswers); got != "emby" {
+		t.Fatalf("emby response %q", got)
 	}
-	if err = m.stop(context.Background(), "jellyfin"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = client.Write([]byte("jelly")); err != nil {
-		t.Fatal(err)
-	}
-	_ = client.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
-	if _, err = client.Read(buf); err == nil {
-		t.Fatal("disabled surface announced")
-	}
-	if _, err = client.Write([]byte("emby")); err != nil {
-		t.Fatal(err)
-	}
-	_ = client.SetReadDeadline(time.Now().Add(time.Second))
-	n, err = client.Read(buf)
-	if err != nil || string(buf[:n]) != "emby" {
-		t.Fatalf("emby response %q %v", buf[:n], err)
-	}
-	if err = m.stop(context.Background(), "emby"); err != nil {
+	if err := m.stop(context.Background(), "emby"); err != nil {
 		t.Fatal(err)
 	}
 	m.discovery.mu.Lock()
@@ -179,27 +187,14 @@ func TestSharedDiscoveryMultiplexesAndUnbinds(t *testing.T) {
 	d.mu.Lock()
 	addr := d.conn.LocalAddr().String()
 	d.mu.Unlock()
-	client, err := net.Dial("udp4", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
 	probe := func(message string, want string) {
 		t.Helper()
-		if _, err := client.Write([]byte(message)); err != nil {
-			t.Fatal(err)
-		}
-		_ = client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		buf := make([]byte, 1024)
-		n, err := client.Read(buf)
+		patience := discoveryAnswers
 		if want == "" {
-			if err == nil {
-				t.Fatalf("unexpected reply %q", buf[:n])
-			}
-			return
+			patience = discoverySilence
 		}
-		if err != nil || string(buf[:n]) != want {
-			t.Fatalf("probe %q got %q %v", message, buf[:n], err)
+		if got := discoveryReply(t, addr, message, patience); got != want {
+			t.Fatalf("probe %q got %q, want %q", message, got, want)
 		}
 	}
 	probe("WHO JELLY", "jelly http://example/jellyfin")
