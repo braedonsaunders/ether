@@ -30,7 +30,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 		return core.CollectionRule{Field: field, Op: op, Value: b}
 	}
 	spec := func(name, media string, sources []core.CollectionSource, rules ...core.CollectionRule) core.CollectionSpec {
-		return core.CollectionSpec{Name: name, MediaType: media, Sources: sources, Match: "all", Rules: rules, Sort: "popularity", SortDesc: true, Refresh: "daily"}
+		return core.CollectionSpec{Name: name, MediaType: media, Sources: sources, Match: "all", Rules: rules, Sort: "popularity", SortDesc: true, Refresh: "daily", BrowseInApps: true}
 	}
 	facet := func(genre string) core.CollectionSpec {
 		s := spec("Genre "+genre, "movie", []core.CollectionSource{{Kind: "catalog"}}, rl("genre", "is", genre))
@@ -65,7 +65,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 		spec core.CollectionSpec
 		told bool // the beginning can be told
 	}{
-		{facet("Drama"), true}, {facet("Western"), true}, {facet("Nothing"), true}, {local("Old", "movie", rl("year", "lte", 1990)), true}, {local("Shows", "show", rl("year", "gte", 1950)), true},
+		{facet("Drama"), true}, {facet("Western"), true}, {facet("Nothing"), true}, {facet("Opera"), true}, {local("Old", "movie", rl("year", "lte", 1990)), true}, {local("Shows", "show", rl("year", "gte", 1950)), true},
 		{local("Both", "mixed", rl("year", "gte", 1950)), true}, {limited, true}, {few, true}, {unseen, true}, {byHand, true}, {personal, false}, {turning, false},
 	}
 	read := map[int]int64{}
@@ -78,6 +78,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 			t.Fatal(err)
 		}
 		seedParityCatalogue(t, ctx, cat, &clock, now, size)
+		seedLastForKids(t, ctx, cat, now)
 		svc, err := New(db, cat, slog.Default(), WithLiveTTL(0))
 		if err != nil {
 			t.Fatal(err)
@@ -141,7 +142,12 @@ func TestBeginningsOfCollections(t *testing.T) {
 		}
 		for _, viewer := range []*core.User{owner, kid, films} {
 			checkMemberProofs(t, ctx, svc, viewer, keys, names)
-			checkPresence(t, ctx, svc, viewer)
+			got := checkPresence(t, ctx, svc, viewer)
+			// A child's only title of Opera stands behind the others of the genre, and there
+			// is none of Western.
+			if !slices.Contains(got, "Genre Drama") || !slices.Contains(got, "Genre Opera") || slices.Contains(got, "Genre Western") == (viewer == kid) {
+				t.Errorf("viewer %d has %v", viewer.ID, got)
+			}
 		}
 		stats, seen := store.WithQueryStats(reqmemo.With(ctx))
 		if _, err := svc.CollectionSelectionWindows(stats, owner, keys[:2], 13); err != nil {
@@ -225,9 +231,25 @@ func checkMemberProofs(t *testing.T, ctx context.Context, svc *Service, viewer *
 	}
 }
 
-// checkPresence asks which collections have anything for the viewer, and compares with those
-// that are counted.
-func checkPresence(t *testing.T, ctx context.Context, svc *Service, viewer *core.User) {
+// seedLastForKids adds a genre whose only title for a child comes after more others than are
+// looked at first.
+func seedLastForKids(t *testing.T, ctx context.Context, cat *catalog.Catalog, now time.Time) {
+	t.Helper()
+	var opera []core.Title
+	for i := range presenceMembers + 10 {
+		id := int64(700000 + i)
+		opera = append(opera, core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, IDs: core.IDs{TMDB: id}, Title: fmt.Sprintf("Opera %d", i),
+			Genres: []string{"Opera"}, ContentRating: "R", Popularity: float64(500 - i), Year: 1940, Released: now.AddDate(-86, 0, 0), PosterPath: "/o.jpg"})
+	}
+	opera[len(opera)-1].ContentRating = "G"
+	if err := cat.UpsertDetailedTitles(ctx, opera); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkPresence asks which collections have anything for the viewer, compares with those
+// that are counted, and returns their names.
+func checkPresence(t *testing.T, ctx context.Context, svc *Service, viewer *core.User) (all []string) {
 	t.Helper()
 	ctx = core.WithPublishedCollectionReads(ctx)
 	for _, typ := range []core.MediaType{"", core.TypeMovie, core.TypeShow} {
@@ -245,6 +267,9 @@ func checkPresence(t *testing.T, ctx context.Context, svc *Service, viewer *core
 			return names
 		}
 		want := there(core.CollectionListOptions{CountOnly: true})
+		if typ == "" {
+			all = want
+		}
 		for name, options := range map[string]core.CollectionListOptions{
 			"any":   {CountOnly: true, ExistsOnly: true},
 			"names": {CountOnly: true, MemberPresenceOnly: true},
@@ -254,4 +279,5 @@ func checkPresence(t *testing.T, ctx context.Context, svc *Service, viewer *core
 			}
 		}
 	}
+	return all
 }

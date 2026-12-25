@@ -56,6 +56,11 @@ func testShareLabelApps(t *testing.T, tagged bool) {
 			t.Fatalf("tag: %+v, %v", tags, err)
 		}
 	}
+	// No title of this collection carries the label.
+	if _, err := a.collections.CreateSpec(ctx, core.CollectionSpec{Name: "Harbour Evenings", MediaType: "movie", Match: "all", Sort: "source", Refresh: "daily", BrowseInApps: true,
+		Sources: []core.CollectionSource{{Kind: "titles", Keys: []string{plain.String(), other.String()}}}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO auth_users(id,plex_id,username,is_owner,active,created_at,updated_at)
 		VALUES(1,101,'owner',1,1,0,0),(2,102,'parent',0,1,0,0),(3,103,'child',0,1,0,0)`); err != nil {
 		t.Fatal(err)
@@ -166,6 +171,12 @@ func testShareLabelApps(t *testing.T, tagged bool) {
 			}
 			if look.names && (!limited && shown == 0 || movies && !strings.Contains(body, "Harbour Label")) {
 				t.Errorf("limited=%v %s doesn't show what it may: %.300s", limited, look.path, body)
+			}
+		}
+		for app, path := range map[string]string{"jellyfin": "/jellyfin/UserViews", "emby": "/emby/UserViews"} {
+			// The folder of the collections is there for who has one with a title.
+			if code, body := call(app, path); code != http.StatusOK || strings.Contains(body, `"boxsets"`) == limited {
+				t.Errorf("limited=%v %s: HTTP %d %.2000s", limited, path, code, body)
 			}
 		}
 		for _, title := range []struct {
