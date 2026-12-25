@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -17,7 +18,22 @@ func (a *App) waitForPreviewCapacity(ctx context.Context) (context.Context, func
 				return nil, nil, err
 			}
 			if !a.playback.PreviewPlaybackBusy() {
-				job, cancel := cancelPreviewWhen(job, a.playback.PreviewPlaybackBusy)
+				job, cancel := context.WithCancel(job)
+				go func() {
+					tick := time.NewTicker(100 * time.Millisecond)
+					defer tick.Stop()
+					for {
+						select {
+						case <-job.Done():
+							return
+						case <-tick.C:
+							if a.playback.PreviewPlaybackBusy() {
+								cancel()
+								return
+							}
+						}
+					}
+				}()
 				return job, func() { cancel(); release() }, nil
 			}
 			release()
@@ -30,49 +46,30 @@ func (a *App) waitForPreviewCapacity(ctx context.Context) (context.Context, func
 	}
 }
 
+// previewsAhead has the worker for previews nobody has asked for make them from
+// what playback has brought here, while nothing else needs the processor.
+func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
+	return transcode.PreviewAhead{
+		Spacing: previewsAheadSpacing(c),
+		MayWork: func(video *core.StreamInfo) bool {
+			return !a.playback.PreviewPlaybackBusy() && a.transcoder.MayPreviewAhead(video)
+		},
+		HeldParts: func(input string) int { return a.playback.HeldParts(input) },
+		Held:      func(input string) func(time.Duration) bool { return a.playback.HeldPreviews(input) },
+		HeldInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+			return a.playback.HeldPreviewInput(ctx, input, at)
+		},
+	}
+}
+
+// previewsAheadSpacing takes any number that is no choice in the settings,
+// as a file written by hand can hold, for off.
 func previewsAheadSpacing(c config.Config) time.Duration {
-	return time.Duration(c.Transcode.SeekPreviewsNearby) * time.Second
-}
-
-func cancelPreviewWhen(job context.Context, busy func() bool) (context.Context, context.CancelFunc) {
-	job, cancel := context.WithCancel(job)
-	go func() {
-		tick := time.NewTicker(100 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-job.Done():
-				return
-			case <-tick.C:
-				if busy() {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	return job, cancel
-}
-
-// previewAheadCapacity admits a preview nobody has asked for. It never waits,
-// and besides a starting play it also leaves the processor to a conversion
-// that has fallen behind.
-func (a *App) previewAheadCapacity(ctx context.Context) (context.Context, func(), error) {
-	return admitPreviewAhead(ctx, func() bool {
-		return a.playback.PreviewPlaybackBusy() || a.transcoder.EncodeBehind()
-	}, a.transcoder.TryBackgroundSlot)
-}
-
-func admitPreviewAhead(ctx context.Context, busy func() bool, slot func(context.Context) (context.Context, func(), error)) (context.Context, func(), error) {
-	if busy() {
-		return nil, nil, transcode.ErrTooManyTranscodes
+	switch n := c.Transcode.SeekPreviewsNearby; n {
+	case 10, 30, 60:
+		return time.Duration(n) * time.Second
 	}
-	job, release, err := slot(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	job, cancel := cancelPreviewWhen(job, busy)
-	return job, func() { cancel(); release() }, nil
+	return 0
 }
 
 func (a *App) previewInput(ctx context.Context, input string) (string, func(), error) {

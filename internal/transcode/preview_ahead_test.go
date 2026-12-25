@@ -13,8 +13,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -43,97 +45,79 @@ func TestAheadOrder(t *testing.T) {
 	}
 }
 
-// aheadRig is a store with a worker that does not really wait: its rests only
-// move the clock on, and with nothing to do it stands still until look.
+// aheadRig is a store with its worker in a bubble of its own time: nothing
+// waits for real, and after synctest.Wait the worker rests or has ended.
 type aheadRig struct {
 	t      *testing.T
 	thumbs *Thumbnails
-	idle   chan struct{} // the worker found nothing to do
-	resume chan struct{}
 
 	mu      sync.Mutex
-	now     time.Time
 	here    map[time.Duration]bool
+	broken  map[time.Duration]bool // cannot be made
+	lost    map[time.Duration]bool // gone between the look and the read
+	refused bool
+	asks    int // whether it may work
+	parts   int // questions how much is here
 	looks   int
+	idles   int // the worker found nothing to do
 	opened  []time.Duration
-	rests   []time.Duration
-	active  int           // runs ahead of time at this moment
-	hold    bool          // the next run waits for its end
-	held    chan struct{} // it does so now
-	broken  map[time.Duration]bool
-	refused bool // no capacity
+	began   []time.Time
+	active  int // runs ahead of time at this moment
+	hold    bool
+	holds   int // runs that wait for their end
 	slow    time.Duration
 }
 
-func newAheadRig(t *testing.T, change func(*ThumbOptions)) *aheadRig {
+func inAheadBubble(t *testing.T, change func(*ThumbOptions), test func(*testing.T, *aheadRig)) {
 	t.Helper()
-	r := &aheadRig{t: t, now: time.Unix(1000, 0), here: map[time.Duration]bool{}, broken: map[time.Duration]bool{},
-		idle: make(chan struct{}), resume: make(chan struct{}), held: make(chan struct{}, 1), slow: time.Second}
-	o := ThumbOptions{Runner: r, FFmpeg: "ffmpeg", OnDemand: true, Logger: testLogger(t), CacheDir: t.TempDir()}
-	o.Ahead = PreviewAhead{
-		Spacing: 10 * time.Second,
-		Capacity: func(ctx context.Context) (context.Context, func(), error) {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			if r.refused {
-				return nil, nil, ErrTooManyTranscodes
-			}
-			return ctx, func() {}, nil
-		},
-		Held: func(string) func(time.Duration) bool {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			r.looks++
-			return func(at time.Duration) bool {
+	synctest.Test(t, func(t *testing.T) {
+		r := &aheadRig{t: t, here: map[time.Duration]bool{}, broken: map[time.Duration]bool{}, lost: map[time.Duration]bool{}, slow: time.Second}
+		o := ThumbOptions{Runner: r, FFmpeg: "ffmpeg", OnDemand: true, Logger: testLogger(t), CacheDir: t.TempDir()}
+		o.Ahead = PreviewAhead{
+			Spacing: 10 * time.Second,
+			MayWork: func(*core.StreamInfo) bool {
 				r.mu.Lock()
 				defer r.mu.Unlock()
-				return r.here[at]
-			}
-		},
-		HeldInput: func(_ context.Context, _ string, at time.Duration) (string, func(), error) {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			r.opened = append(r.opened, at)
-			if r.broken[at] {
-				return "", nil, core.ErrNotAvailable
-			}
-			return "http://127.0.0.1/clip", func() {}, nil
-		},
-	}
-	if change != nil {
-		change(&o)
-	}
-	r.thumbs = r.open(o)
-	return r
-}
-
-func (r *aheadRig) open(o ThumbOptions) *Thumbnails {
-	thumbs := NewThumbnails(o)
-	thumbs.ahead.now = func() time.Time {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return r.now
-	}
-	thumbs.ahead.rest = func(ctx context.Context, d time.Duration, wake <-chan struct{}) {
-		if wake == nil {
-			r.mu.Lock()
-			r.rests = append(r.rests, d)
-			r.now = r.now.Add(d)
-			r.mu.Unlock()
-			return
+				r.asks++
+				return !r.refused
+			},
+			HeldParts: func(string) int {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.parts++
+				return len(r.here)
+			},
+			Held: func(string) func(time.Duration) bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.looks++
+				return func(at time.Duration) bool {
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					return r.here[at]
+				}
+			},
+			HeldInput: func(_ context.Context, _ string, at time.Duration) (string, func(), error) {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.opened, r.began = append(r.opened, at), append(r.began, time.Now())
+				if r.lost[at] {
+					delete(r.here, at)
+				}
+				if r.broken[at] || r.lost[at] {
+					return "", nil, core.ErrNotAvailable
+				}
+				return "http://127.0.0.1/clip", func() {}, nil
+			},
+			Idle: func() { r.set(func() { r.idles++ }) },
 		}
-		select {
-		case r.idle <- struct{}{}:
-		case <-ctx.Done():
-			return
+		if change != nil {
+			change(&o)
 		}
-		select {
-		case <-r.resume:
-		case <-ctx.Done():
-		}
-	}
-	r.t.Cleanup(func() { _ = thumbs.Close() })
-	return thumbs
+		r.thumbs = NewThumbnails(o)
+		defer func() { _ = r.thumbs.Close() }()
+		test(t, r)
+	})
 }
 
 func (*aheadRig) Start(Command) (Process, error) {
@@ -144,27 +128,33 @@ func (r *aheadRig) Run(ctx context.Context, cmd Command) error {
 	if !cmd.PreviewPriority {
 		r.t.Error("a preview ran at an ordinary priority")
 	}
+	ahead := strings.Contains(strings.Join(cmd.Args, " "), "ether-preview-ahead-")
 	r.mu.Lock()
-	if strings.Contains(strings.Join(cmd.Args, " "), "ether-preview-ahead-") {
+	if ahead {
 		if r.active++; r.active > 1 {
 			r.t.Error("two frames ahead of time at once")
 		}
 		defer r.set(func() { r.active-- })
 	}
-	hold := r.hold
-	r.hold = false
-	r.now = r.now.Add(r.slow / 2) // two runs make a frame
+	hold, slow := r.hold, r.slow/2 // two runs make a frame
+	if r.hold = false; hold {
+		r.holds++
+	}
 	r.mu.Unlock()
 	if hold {
-		r.held <- struct{}{}
 		<-ctx.Done()
 		return ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(slow):
 	}
 	out := cmd.Args[len(cmd.Args)-1]
 	body := []byte{1}
 	if filepath.Ext(out) == ".jpg" {
 		body = grayJPEG(r.t, 200)
-		if strings.Contains(strings.Join(cmd.Args, " "), "ether-preview-ahead-") {
+		if ahead {
 			body = grayJPEG(r.t, 50)
 		}
 	}
@@ -189,67 +179,82 @@ func (r *aheadRig) set(change func()) {
 	change()
 }
 
+func (r *aheadRig) arrive(at ...int) {
+	r.set(func() {
+		for _, at := range seconds(at...) {
+			r.here[at] = true
+		}
+	})
+}
+
 func (r *aheadRig) source(key string, duration time.Duration) core.TrickplaySource {
 	return core.TrickplaySource{ReleaseID: key, InputURL: "http://127.0.0.1/" + key, Info: core.MediaInfo{
 		Duration: duration, KeyframesSource: core.KeyframeIndexMKVCues, Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080}}}}
 }
 
-// report is what playback says every ten seconds. It returns once the worker
-// has done what it can.
+// keyframes gives the title one every d.
+func keyframesEvery(src *core.TrickplaySource, d time.Duration) {
+	for at := time.Duration(0); at < src.Info.Duration; at += d {
+		src.Info.Keyframes = append(src.Info.Keyframes, core.KeyframePoint{Time: at, Offset: int64(at)})
+	}
+}
+
+// report is what playback says every ten seconds.
 func (r *aheadRig) report(src core.TrickplaySource, position time.Duration) {
-	r.t.Helper()
 	src.AvailableUntil = position
 	r.thumbs.EnsureTrickplay(context.Background(), src)
-	r.waitIdle()
+	synctest.Wait()
 }
 
-func (r *aheadRig) waitIdle() {
+// through lets the worker go on until it finds nothing to do, once more at
+// least.
+func (r *aheadRig) through() {
 	r.t.Helper()
-	select {
-	case <-r.idle:
-	case <-time.After(10 * time.Second):
-		r.t.Fatal("the worker does not come to rest")
-	}
-}
-
-// waitHeld waits for a run that does not end by itself.
-func (r *aheadRig) waitHeld() {
-	r.t.Helper()
-	select {
-	case <-r.held:
-	case <-time.After(10 * time.Second):
-		r.t.Fatal("nothing runs")
-	}
-}
-
-// look lets a worker at rest look again, and waits for the end of its work.
-func (r *aheadRig) look() {
-	r.t.Helper()
-	r.resume <- struct{}{}
-	r.waitIdle()
-}
-
-// ends waits for the end of the worker, which may still look once more.
-func (r *aheadRig) ends() {
-	r.t.Helper()
-	waitThumbFor(r.t, "the worker to end", func() bool {
-		select {
-		case <-r.idle:
-		case r.resume <- struct{}{}:
-		default:
+	idles := func() (n int) { r.set(func() { n = r.idles }); return n }
+	for was, end := idles(), time.Now().Add(12*time.Hour); idles() == was; time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(end) {
+			r.t.Fatal("the worker does not come to rest")
 		}
-		r.thumbs.mu.Lock()
-		defer r.thumbs.mu.Unlock()
-		return !r.thumbs.ahead.working && len(r.thumbs.ahead.titles) == 0 && r.thumbs.ahead.key == ""
-	})
+	}
+	synctest.Wait()
+}
+
+// request asks for a frame as an app does, and waits for it.
+func (r *aheadRig) request(src core.TrickplaySource, at time.Duration) {
+	src.Request = &core.TrickplayRequest{Start: at, Slots: 1}
+	r.thumbs.RequestTrickplay(context.Background(), src)
+	for !r.thumbs.isIdle(src.ReleaseID) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// working tells whether there is a worker, and checks that one that has ended
+// left nothing behind.
+func (r *aheadRig) working() bool {
+	r.t.Helper()
+	synctest.Wait()
+	r.thumbs.mu.Lock()
+	defer r.thumbs.mu.Unlock()
+	a := &r.thumbs.ahead
+	if !a.working && (len(a.titles) != 0 || len(a.parting) != 0 || a.key != "") {
+		r.t.Errorf("left behind: %d titles, %d to save, %q in work", len(a.titles), len(a.parting), a.key)
+	}
+	return a.working
 }
 
 func (r *aheadRig) take() []time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	opened := r.opened
-	r.opened = nil
+	r.opened, r.began = nil, nil
 	return opened
+}
+
+func (r *aheadRig) made(what string, at ...int) {
+	r.t.Helper()
+	if got, want := r.take(), seconds(at...); !slices.Equal(got, want) {
+		r.t.Errorf("%s: made %v, want %v", what, got, want)
+	}
 }
 
 func (r *aheadRig) frames(key string) map[time.Duration][]byte {
@@ -264,6 +269,28 @@ func (r *aheadRig) frames(key string) map[time.Duration][]byte {
 	return out
 }
 
+// pushOut makes the store drop every title it may from memory.
+func (r *aheadRig) pushOut() {
+	r.thumbs.mu.Lock()
+	defer r.thumbs.mu.Unlock()
+	most := r.thumbs.maxReleases
+	r.thumbs.maxReleases = 0
+	r.thumbs.evictLocked("")
+	r.thumbs.maxReleases = most
+}
+
+// saved counts the frames on disk.
+func (r *aheadRig) saved(key string) int {
+	bif, err := r.thumbs.readPreview(r.thumbs.previewFile(key, false))
+	if err != nil {
+		r.t.Error(err)
+	}
+	if bif == nil {
+		return 0
+	}
+	return bif.Len()
+}
+
 func seconds(at ...int) (out []time.Duration) {
 	for _, s := range at {
 		out = append(out, time.Duration(s)*time.Second)
@@ -272,364 +299,659 @@ func seconds(at ...int) (out []time.Duration) {
 }
 
 func TestAheadMakesWhatIsHere(t *testing.T) {
-	r := newAheadRig(t, nil)
-	src := r.source("film", 3*time.Minute)
-	// A keyframe every 20 s: two marks each show the same one.
-	for at := time.Duration(0); at < src.Info.Duration; at += 20 * time.Second {
-		src.Info.Keyframes = append(src.Info.Keyframes, core.KeyframePoint{Time: at, Offset: int64(at)})
-	}
-	r.report(src, 0)
-	if got := r.take(); len(got) != 0 || r.thumbs.frameCount("film") != -1 {
-		t.Fatalf("made %v of a title that is not here", got)
-	}
-	r.set(func() {
-		for _, at := range seconds(0, 10, 20, 30, 60, 70, 80) {
-			r.here[at] = true
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		src := r.source("film", 3*time.Minute)
+		keyframesEvery(&src, 20*time.Second) // two marks each show the same one
+		r.report(src, 0)
+		if r.thumbs.frameCount("film") != -1 {
+			t.Error("a title takes a place in memory without a frame")
 		}
+		r.made("nothing here")
+		r.arrive(0, 10, 20, 30, 60, 70, 80)
+		r.through()
+		r.set(func() {
+			for i := 1; i < len(r.began); i++ {
+				if rest := r.began[i].Sub(r.began[i-1]) - r.slow; rest < 4*r.slow {
+					t.Errorf("rested %s after a frame that took %s", rest, r.slow)
+				}
+			}
+		})
+		r.made("some here", 0, 60, 20, 80)
+		frames := r.frames("film")
+		for _, at := range seconds(0, 10, 20, 30, 60, 70, 80, 90) {
+			if len(frames[at]) == 0 {
+				t.Errorf("no frame at %s", at)
+			}
+		}
+		if len(frames) != 8 {
+			t.Errorf("%d frames", len(frames))
+		}
+		if state, ok := r.thumbs.TrickplayState("film", src.Info.Duration); !ok || state.Generating {
+			t.Errorf("state %+v, %v: apps must not wait for these", state, ok)
+		}
+		// The next play finds them on disk.
+		_ = r.thumbs.Close()
+		r.thumbs = NewThumbnails(ThumbOptions{Runner: r, FFmpeg: "ffmpeg", OnDemand: true, Logger: testLogger(t), CacheDir: r.thumbs.cacheDir, Ahead: r.thumbs.ahead.PreviewAhead})
+		r.arrive(100)
+		r.report(src, 0)
+		r.through()
+		r.made("the next play", 100)
 	})
-	r.look()
-	if got, want := r.take(), seconds(0, 60, 20, 80); !slices.Equal(got, want) {
-		t.Errorf("made %v, want %v", got, want)
-	}
-	frames := r.frames("film")
-	for _, at := range seconds(0, 10, 20, 30, 60, 70, 80, 90) {
-		if len(frames[at]) == 0 {
-			t.Errorf("no frame at %s", at)
-		}
-	}
-	if len(frames) != 8 {
-		t.Errorf("%d frames", len(frames))
-	}
-	r.mu.Lock()
-	for _, rest := range r.rests {
-		if rest < 4*r.slow {
-			t.Errorf("rested %s after a frame that took %s", rest, r.slow)
-		}
-	}
-	r.mu.Unlock()
-	if state, ok := r.thumbs.TrickplayState("film", src.Info.Duration); !ok || state.Generating {
-		t.Errorf("state %+v, %v: apps must not wait for these", state, ok)
-	}
-
-	// The next play finds them on disk.
-	r.thumbs.CancelTrickplay("film")
-	r.ends()
-	r.set(func() { r.here[100*time.Second] = true })
-	o := ThumbOptions{Runner: r, FFmpeg: "ffmpeg", OnDemand: true, Logger: testLogger(t), CacheDir: r.thumbs.cacheDir, Ahead: r.thumbs.ahead.PreviewAhead}
-	r.thumbs = r.open(o)
-	r.report(src, 0)
-	if got, want := r.take(), seconds(100); !slices.Equal(got, want) {
-		t.Errorf("the next play made %v, want %v", got, want)
-	}
 }
 
 // Whoever has it off pays nothing: no worker, no look at what is here.
 func TestAheadOffCostsNothing(t *testing.T) {
-	r := newAheadRig(t, func(o *ThumbOptions) { o.Ahead.Spacing = 0 })
-	r.set(func() {
-		for _, at := range seconds(0, 10, 20, 30, 40, 50, 60) {
-			r.here[at] = true
+	inAheadBubble(t, func(o *ThumbOptions) { o.Ahead.Spacing = 0 }, func(t *testing.T, r *aheadRig) {
+		r.arrive(0, 10, 20, 30, 40, 50, 60)
+		src := r.source("film", 70*time.Second)
+		off := func(what string) {
+			t.Helper()
+			asks, parts, looks := r.asks, r.parts, r.looks
+			if r.thumbs.TrickplayAhead() {
+				t.Errorf("%s: wants reports", what)
+			}
+			r.report(src, 0)
+			if r.working() || r.asks != asks || r.parts != parts || r.looks != looks {
+				t.Errorf("%s: worker %v, %d looks", what, r.working(), r.looks-looks)
+			}
 		}
+		off("off")
+
+		// On during a play, from the next report on.
+		r.thumbs.SetPreviewAhead(time.Minute)
+		r.report(src, 0)
+		r.through()
+		r.made("every minute", 0, 60)
+		r.thumbs.SetPreviewAhead(30 * time.Second)
+		r.through()
+		r.made("every 30 seconds", 30)
+		r.thumbs.SetPreviewAhead(0)
+		if r.working() || len(r.frames("film")) != 3 {
+			t.Errorf("%d frames after it was switched off, want 3", len(r.frames("film")))
+		}
+		off("off again")
+
+		// Without seek previews the setting does nothing.
+		r.thumbs.SetPreviewEnabled(false)
+		r.thumbs.SetPreviewAhead(10 * time.Second)
+		off("seek previews off")
+		r.thumbs.SetPreviewEnabled(true)
+		r.report(src, 0)
+		r.through()
+		r.made("both on", 10, 20, 40, 50)
+		r.thumbs.SetPreviewEnabled(false)
+		off("seek previews off again")
+
+		// A spacing between the cells of the sheets would make frames nobody finds.
+		r.thumbs.SetPreviewEnabled(true)
+		r.thumbs.SetPreviewAhead(15 * time.Second)
+		off("off the grid")
 	})
-	src := r.source("film", 70*time.Second)
-	off := func(what string) {
-		t.Helper()
-		looks := r.looks
-		if r.thumbs.TrickplayAhead() {
-			t.Errorf("%s: wants reports", what)
-		}
-		r.thumbs.EnsureTrickplay(t.Context(), src)
-		r.thumbs.mu.Lock()
-		working, titles := r.thumbs.ahead.working, len(r.thumbs.ahead.titles)
-		r.thumbs.mu.Unlock()
-		if working || titles != 0 || r.looks != looks {
-			t.Errorf("%s: worker %v, %d titles, %d looks", what, working, titles, r.looks-looks)
-		}
-	}
-	off("off")
-
-	// On during a play, from the next report on.
-	r.thumbs.SetPreviewAhead(time.Minute)
-	r.report(src, 0)
-	if got, want := r.take(), seconds(0, 60); !slices.Equal(got, want) {
-		t.Errorf("every minute: %v, want %v", got, want)
-	}
-	r.thumbs.SetPreviewAhead(30 * time.Second)
-	r.look()
-	if got, want := r.take(), seconds(30); !slices.Equal(got, want) {
-		t.Errorf("every 30 seconds: %v, want %v", got, want)
-	}
-	r.thumbs.SetPreviewAhead(0)
-	r.ends()
-	if n := len(r.frames("film")); n != 3 {
-		t.Errorf("%d frames after it was switched off, want 3", n)
-	}
-	off("off again")
-
-	// Without seek previews the setting does nothing.
-	r.thumbs.SetPreviewEnabled(false)
-	r.thumbs.SetPreviewAhead(10 * time.Second)
-	off("seek previews off")
-	r.thumbs.SetPreviewEnabled(true)
-	r.report(src, 0)
-	if got, want := r.take(), seconds(10, 20, 40, 50); !slices.Equal(got, want) {
-		t.Errorf("both on: %v, want %v", got, want)
-	}
-	r.thumbs.SetPreviewEnabled(false)
-	r.ends()
-	off("seek previews off again")
-
-	// A spacing between the cells of the sheets would make frames nobody finds.
-	r.thumbs.SetPreviewEnabled(true)
-	r.thumbs.SetPreviewAhead(15 * time.Second)
-	off("off the grid")
 }
 
 func TestAskedFrameEndsAheadFrame(t *testing.T) {
-	r := newAheadRig(t, nil)
-	r.set(func() { r.here[0], r.here[10*time.Second], r.hold = true, true, true })
-	src := r.source("film", time.Minute)
-	for at := time.Duration(0); at < src.Info.Duration; at += 20 * time.Second {
-		src.Info.Keyframes = append(src.Info.Keyframes, core.KeyframePoint{Time: at, Offset: int64(at)})
-	}
-	r.thumbs.EnsureTrickplay(t.Context(), src)
-	r.waitHeld()
-	other := r.source("other", time.Minute)
-	other.Request = &core.TrickplayRequest{Start: 20 * time.Second, Slots: 1}
-	r.thumbs.RequestTrickplay(t.Context(), other)
-	waitThumbFor(t, "the asked frame", func() bool { return len(r.frames("other")[20*time.Second]) != 0 && r.thumbs.isIdle("other") })
-	r.waitIdle()
-	// The frame that gave way gets another try, an asked one stays as it is.
-	for _, at := range seconds(10, 30) {
-		src.Request = &core.TrickplayRequest{Start: at, Slots: 1}
-		r.thumbs.RequestTrickplay(t.Context(), src)
-		waitThumbFor(t, "the asked frame", func() bool { return len(r.frames("film")[at]) != 0 && r.thumbs.isIdle("film") })
-	}
-	asked := r.frames("film")
-	if len(asked[0]) == 0 {
-		t.Fatal("an asked frame comes with the one of its minute")
-	}
-	r.take()
-	r.set(func() { r.here[20*time.Second] = true }) // the keyframe that 30 s shows as well
-	r.look()
-	if got, want := r.take(), seconds(20); !slices.Equal(got, want) {
-		t.Errorf("made %v, want %v", got, want)
-	}
-	for at, frame := range r.frames("film") {
-		if was := asked[at]; was != nil && !bytes.Equal(was, frame) {
-			t.Errorf("the asked frame at %s was replaced", at)
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		r.arrive(0, 10)
+		r.set(func() { r.hold = true })
+		src := r.source("film", time.Minute)
+		keyframesEvery(&src, 20*time.Second)
+		r.report(src, 0)
+		if r.holds != 1 {
+			t.Fatal("no frame in work")
 		}
-	}
+		began := time.Now()
+		r.request(r.source("other", time.Minute), 20*time.Second)
+		if took := time.Since(began); took > 5*r.slow || len(r.frames("other")[20*time.Second]) == 0 {
+			t.Errorf("the asked frame took %s", took)
+		}
+		// The frame that gave way gets another try, an asked one stays as it is.
+		r.request(src, 10*time.Second)
+		r.request(src, 30*time.Second)
+		asked := r.frames("film")
+		if len(asked[0]) == 0 || len(asked[30*time.Second]) == 0 {
+			t.Fatal("no asked frames")
+		}
+		r.take()
+		r.arrive(20) // the keyframe that 30 s shows as well
+		r.through()
+		r.made("beside asked frames", 20)
+		for at, frame := range r.frames("film") {
+			if was := asked[at]; was != nil && !bytes.Equal(was, frame) {
+				t.Errorf("the asked frame at %s was replaced", at)
+			}
+		}
 
-	// None starts while an asked one runs or waits.
-	r.set(func() { r.here[40*time.Second], r.hold = true, true })
-	src.Request = &core.TrickplayRequest{Start: 50 * time.Second, Slots: 1}
-	r.thumbs.RequestTrickplay(t.Context(), src)
-	r.waitHeld()
-	r.look()
-	if got := r.take(); len(got) != 0 {
-		t.Errorf("made %v beside an asked frame", got)
-	}
+		// None starts while an asked one runs or waits, and nothing is looked at.
+		r.set(func() { r.hold = true })
+		src.Request = &core.TrickplayRequest{Start: 50 * time.Second, Slots: 1}
+		r.thumbs.RequestTrickplay(t.Context(), src)
+		synctest.Wait()
+		looks, asks := r.looks, r.asks
+		r.arrive(40)
+		src.Request = nil
+		r.report(src, 10*time.Second)
+		r.through()
+		r.made("while an asked frame is made")
+		if r.looks != looks || r.asks != asks {
+			t.Errorf("%d looks and %d questions beside an asked frame", r.looks-looks, r.asks-asks)
+		}
+	})
 }
 
 // There is one worker for the whole server, however many play.
 func TestAheadOneFrameAtATime(t *testing.T) {
-	r := newAheadRig(t, nil)
-	r.set(func() { r.here[0], r.hold = true, true })
-	a, b := r.source("a", time.Minute), r.source("b", time.Minute)
-	r.thumbs.EnsureTrickplay(t.Context(), a)
-	r.waitHeld()
-	for range 3 {
-		r.thumbs.EnsureTrickplay(t.Context(), a)
-		r.thumbs.EnsureTrickplay(t.Context(), b)
-	}
-	time.Sleep(50 * time.Millisecond) // time for a second worker to begin
-	if got := r.take(); len(got) != 1 {
-		t.Errorf("%d frames in work", len(got))
-	}
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		r.arrive(0)
+		r.set(func() { r.hold = true })
+		for range 3 {
+			r.report(r.source("a", time.Minute), 0)
+			r.report(r.source("b", time.Minute), 0)
+		}
+		r.made("two titles", 0)
+	})
 }
 
 // The title in work is in use, though no asked job runs for it.
 func TestAheadTitleStaysInMemory(t *testing.T) {
-	r := newAheadRig(t, func(o *ThumbOptions) { o.MaxReleases = 1 })
-	_, cancel, ok := r.thumbs.claimAhead("film", time.Minute)
-	if !ok {
-		t.Fatal("no claim")
-	}
-	defer cancel()
-	other := r.source("other", time.Minute)
-	other.Request = &core.TrickplayRequest{Slots: 1}
-	r.thumbs.RequestTrickplay(t.Context(), other)
-	waitThumbFor(t, "the asked frame", func() bool { return r.thumbs.isIdle("other") })
-	if r.thumbs.frameCount("film") < 0 {
-		t.Error("another title pushed it out")
-	}
+	inAheadBubble(t, func(o *ThumbOptions) { o.MaxReleases = 1 }, func(t *testing.T, r *aheadRig) {
+		_, done, ok := r.thumbs.claimAhead("film", time.Minute)
+		if !ok {
+			t.Fatal("no claim")
+		}
+		defer done()
+		r.request(r.source("other", time.Minute), 0)
+		if r.thumbs.frameCount("film") < 0 {
+			t.Error("another title pushed it out")
+		}
+	})
 }
 
-func TestAheadEndsWithThePlay(t *testing.T) {
-	for _, c := range []struct {
+// The end of a play, the switch and the end of the server end the worker at
+// once, whatever it does then, and what it made is saved.
+func TestAheadEndsAtOnce(t *testing.T) {
+	for _, how := range []struct {
 		name string
 		end  func(*aheadRig)
 	}{
-		{"last viewer left", func(r *aheadRig) { r.thumbs.CancelTrickplay("film") }},
+		{"last viewer stopped", func(r *aheadRig) { r.thumbs.CancelTrickplay("film") }},
+		{"last viewer lost", func(r *aheadRig) { r.thumbs.LeaveTrickplayAhead("film") }},
 		{"switched off", func(r *aheadRig) { r.thumbs.SetPreviewAhead(0) }},
 		{"seek previews off", func(r *aheadRig) { r.thumbs.SetPreviewEnabled(false) }},
 		{"server ends", func(r *aheadRig) { _ = r.thumbs.Close() }},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			r := newAheadRig(t, nil)
-			r.set(func() { r.here[0] = true })
-			src := r.source("film", time.Minute)
-			r.report(src, 0)
-			r.set(func() { r.here[10*time.Second], r.hold = true, true })
-			r.resume <- struct{}{}
-			r.waitHeld() // the frame in work ends only when it is told to
-			c.end(r)
-			if len(r.thumbs.ahead.wake) == 0 && c.name != "server ends" {
-				t.Error("the worker sleeps on")
-			}
-			r.ends()
-			if got := len(r.frames("film")); got != 1 {
-				t.Errorf("%d frames, want the one from before", got)
-			}
-			files, _ := filepath.Glob(filepath.Join(r.thumbs.cacheDir, "*.bif"))
-			if len(files) != 1 {
-				t.Errorf("%d files: the frames were not saved", len(files))
-			}
-		})
+		for _, when := range []string{"a frame in work", "the rest after a frame", "nothing to do"} {
+			t.Run(how.name+" with "+when, func(t *testing.T) {
+				inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+					r.arrive(0)
+					src := r.source("film", time.Minute)
+					r.report(src, 0)
+					switch when {
+					case "a frame in work":
+						r.through()
+						r.arrive(10)
+						r.set(func() { r.hold = true })
+						for r.holds == 0 {
+							time.Sleep(100 * time.Millisecond)
+							synctest.Wait()
+						}
+					case "the rest after a frame":
+						time.Sleep(r.slow + time.Millisecond)
+						r.arrive(10)
+					default:
+						r.through()
+					}
+					if len(r.frames("film")) != 1 || r.saved("film") != 0 {
+						t.Fatalf("%d frames, %d saved before the end", len(r.frames("film")), r.saved("film"))
+					}
+					began := time.Now()
+					how.end(r)
+					if r.working() || time.Since(began) != 0 {
+						t.Error("the worker goes on")
+					}
+					if len(r.frames("film")) != 1 || r.saved("film") != 1 {
+						t.Errorf("%d frames, %d saved, want the one from before", len(r.frames("film")), r.saved("film"))
+					}
+				})
+			})
+		}
 	}
 	t.Run("source gone", func(t *testing.T) {
-		r := newAheadRig(t, nil)
-		current := true
-		src := r.source("film", time.Minute)
-		src.Current = func() bool {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			return current
-		}
-		r.set(func() { r.here[0] = true })
-		r.report(src, 0)
-		r.take()
-		r.set(func() { current, r.here[10*time.Second] = false, true })
-		r.resume <- struct{}{}
-		// It finds the source gone, then has nothing to do and settles.
-		r.waitIdle()
-		r.ends()
-		if got := r.take(); len(got) != 0 {
-			t.Errorf("made %v from a source that is gone", got)
-		}
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			gone := false
+			src := r.source("film", time.Minute)
+			src.Current = func() bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return !gone
+			}
+			r.arrive(0)
+			r.report(src, 0)
+			r.through()
+			r.take()
+			r.arrive(10)
+			r.set(func() { gone = true })
+			time.Sleep(aheadIdle)
+			if r.working() || r.saved("film") != 1 {
+				t.Errorf("goes on without its source, %d saved", r.saved("film"))
+			}
+			r.made("from a source that is gone")
+		})
 	})
 }
 
 // A frame that cannot be made costs one try in a play and says nothing about
 // the title.
-func TestAheadTriesEachFrameOnce(t *testing.T) {
-	r := newAheadRig(t, nil)
-	r.set(func() { r.here[0], r.here[10*time.Second], r.broken[0] = true, true, true })
-	src := r.source("film", time.Minute)
-	r.report(src, 0)
-	r.look()
-	if got, want := r.take(), seconds(0, 10); !slices.Equal(got, want) {
-		t.Errorf("tried %v, want %v", got, want)
-	}
-	if r.thumbs.TrickplayFailed("film", &core.TrickplayRequest{Slots: 1}) || !r.thumbs.TrickplayAvailable("film") {
-		t.Error("the title counts as failed")
-	}
-	// Without leave to work there is no try at all.
-	r.set(func() { r.here[20*time.Second], r.refused = true, true })
-	r.look()
-	if got := r.take(); len(got) != 0 {
-		t.Errorf("made %v without leave", got)
-	}
-	r.set(func() { r.refused = false })
-	r.look()
-	if got, want := r.take(), seconds(20); !slices.Equal(got, want) {
-		t.Errorf("made %v, want %v", got, want)
-	}
-	// Another play tries again.
-	r.thumbs.CancelTrickplay("film")
-	r.ends()
-	r.set(func() { r.broken = nil })
-	r.report(src, 0)
-	if got, want := r.take(), seconds(0); !slices.Equal(got, want) {
-		t.Errorf("the next play made %v, want %v", got, want)
-	}
+func TestAheadFailures(t *testing.T) {
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		r.arrive(0, 10)
+		r.set(func() { r.broken[0] = true })
+		src := r.source("film", 2*time.Minute)
+		r.report(src, 0)
+		r.through()
+		r.report(src, 10*time.Second)
+		r.through()
+		r.made("one broken", 0, 10)
+		if r.thumbs.TrickplayFailed("film", &core.TrickplayRequest{Slots: 1}) || !r.thumbs.TrickplayAvailable("film") {
+			t.Error("the title counts as failed")
+		}
+		// Gone between the look and the read: when it is here again it is made.
+		r.arrive(20)
+		r.set(func() { r.lost[20*time.Second] = true })
+		r.through()
+		r.made("lost", 20)
+		r.set(func() { clear(r.lost) })
+		r.report(src, 20*time.Second)
+		r.through()
+		r.made("not here again")
+		r.arrive(20)
+		r.through()
+		r.made("here again", 20)
+		// A title that has given frames is not given up.
+		r.set(func() {
+			for at := time.Duration(0); at < src.Info.Duration; at += 10 * time.Second {
+				r.broken[at] = true
+			}
+		})
+		r.arrive(30, 40, 50, 60, 70, 80)
+		r.through()
+		r.made("all broken", 60, 30, 40, 50, 70, 80)
+		// Another play tries again.
+		r.thumbs.CancelTrickplay("film")
+		r.set(func() { clear(r.broken) })
+		r.report(src, 0)
+		r.through()
+		r.made("the next play", 0, 60, 30, 40, 50, 70, 80)
+	})
+	t.Run("nothing works", func(t *testing.T) {
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			for at := range 12 {
+				r.arrive(at * 10)
+				r.set(func() {
+					r.broken[time.Duration(at)*10*time.Second] = at > 1
+					r.lost[time.Duration(at)*10*time.Second] = at < 2
+				})
+			}
+			src := r.source("film", 2*time.Minute)
+			r.report(src, 0)
+			r.through()
+			r.made("four failures, and one that says nothing", 0, 60, 10, 20, 30, 40)
+			looks := r.looks
+			r.arrive(0, 10)
+			r.report(src, 10*time.Second)
+			r.through()
+			if r.looks != looks {
+				t.Error("still looks at a title that gives nothing")
+			}
+		})
+	})
+}
+
+// The conversions decide whether a frame may be made. Without leave nothing is
+// looked at, and a frame in work ends within one look.
+func TestAheadLeavesRoomForConversions(t *testing.T) {
+	m := &Manager{cfg: config.Transcode{}}
+	inAheadBubble(t, func(o *ThumbOptions) {
+		ask := o.Ahead.MayWork
+		o.Ahead.MayWork = func(video *core.StreamInfo) bool { return ask(video) && m.roomForPreviewAhead(false) }
+	}, func(t *testing.T, r *aheadRig) {
+		convert := func() func() {
+			t.Helper()
+			_, release, err := m.AcquireTranscodeSlot(t.Context(), SlotViewer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return release
+		}
+		r.arrive(0)
+		r.set(func() { r.hold = true })
+		src := r.source("film", time.Minute)
+		r.report(src, 0)
+		if r.holds != 1 || m.VideoEncoderBusy("") || m.EncodingCount() != 0 || m.LocalEncodingCount() != 0 {
+			t.Fatalf("%d in work: counts as %d conversions", r.holds, m.EncodingCount())
+		}
+		release := convert()
+		time.Sleep(aheadWatch)
+		synctest.Wait()
+		if r.active != 0 || len(r.frames("film")) != 0 {
+			t.Errorf("%d in work beside a conversion, %d frames", r.active, len(r.frames("film")))
+		}
+		looks, opened := r.looks, len(r.opened)
+		r.report(src, 10*time.Second)
+		asks := r.asks
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if r.looks != looks || len(r.opened) != opened {
+			t.Errorf("%d looks, %d tries beside a conversion", r.looks-looks, len(r.opened)-opened)
+		}
+		if n := r.asks - asks; n > 6 {
+			t.Errorf("%d questions in a minute without a frame in work", n)
+		}
+		release()
+		r.take()
+		r.through()
+		r.made("after the conversion", 0)
+	})
+}
+
+// A look costs something. Without anything new there is none.
+func TestAheadLooksOnlyForSomethingNew(t *testing.T) {
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		src := r.source("film", time.Minute)
+		r.arrive(0)
+		r.report(src, 0)
+		r.through()
+		looks, asks := r.looks, r.asks
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if r.looks != looks || r.asks != asks {
+			t.Errorf("paused for an hour: %d more looks, %d questions", r.looks-looks, r.asks-asks)
+		}
+		for range 5 {
+			r.report(src, 0)
+		}
+		r.through()
+		if r.looks != looks {
+			t.Errorf("%d looks for the same report", r.looks-looks)
+		}
+		r.report(src, 10*time.Second)
+		r.through()
+		if r.looks != looks+1 {
+			t.Errorf("%d looks for another position, want 1", r.looks-looks)
+		}
+		r.arrive(20)
+		r.through()
+		r.made("more here", 0, 20)
+
+		// Until the index is known nothing is tried.
+		other := r.source("other", time.Minute)
+		other.Info.KeyframesSource = ""
+		looks = r.looks
+		r.report(other, 0)
+		r.through()
+		if r.looks != looks || r.thumbs.frameCount("other") != -1 {
+			t.Error("looked at a title without an index")
+		}
+		r.made("without an index")
+		r.report(r.source("other", time.Minute), 0)
+		r.through()
+		r.made("with an index", 0, 20)
+	})
 }
 
 func TestAheadViewersTakeTurns(t *testing.T) {
-	r := newAheadRig(t, func(o *ThumbOptions) { o.MaxReleases = 1 }) // each pushes the other out of memory
-	inputs := map[string]int{}
-	var order []string
-	open := r.thumbs.ahead.HeldInput
-	r.thumbs.ahead.HeldInput = func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
-		inputs[input]++
-		order = append(order, strings.TrimPrefix(input, "http://127.0.0.1/"))
-		return open(ctx, input, at)
-	}
-	r.set(func() { r.refused = true })
-	a, b := r.source("a", time.Minute), r.source("b", time.Minute)
-	r.report(a, 0)
-	r.thumbs.EnsureTrickplay(t.Context(), b)
-	r.set(func() {
-		r.refused = false
-		for _, at := range seconds(0, 10, 20) {
-			r.here[at] = true
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		var order []string
+		open := r.thumbs.ahead.HeldInput
+		r.thumbs.ahead.HeldInput = func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+			order = append(order, strings.TrimPrefix(input, "http://127.0.0.1/"))
+			r.pushOut() // each time the other one
+			return open(ctx, input, at)
+		}
+		r.set(func() { r.refused = true })
+		a, b := r.source("a", time.Minute), r.source("b", time.Minute)
+		r.report(a, 0)
+		r.report(b, 0)
+		r.set(func() { r.refused = false })
+		r.arrive(0, 10, 20)
+		r.through()
+		if len(order) != 6 || order[0] == order[1] || order[2] == order[3] || order[4] == order[5] {
+			t.Errorf("order %v", order)
+		}
+		// Both viewers' frames are there in the end.
+		r.thumbs.CancelTrickplay("a")
+		r.thumbs.CancelTrickplay("b")
+		if r.working() || r.saved("a") != 3 || r.saved("b") != 3 {
+			t.Errorf("saved %d and %d frames", r.saved("a"), r.saved("b"))
 		}
 	})
-	r.look()
-	r.thumbs.mu.Lock()
-	defer r.thumbs.mu.Unlock()
-	if len(order) != 6 || order[0] == order[1] || order[2] == order[3] || order[4] == order[5] {
-		t.Errorf("order %v", order)
-	}
 }
 
-// Every new revision makes apps load their sheets again, and every save
-// writes all frames of the title.
-func TestAheadAnnouncesAndSavesRarely(t *testing.T) {
-	r := newAheadRig(t, nil)
-	r.slow = 5 * time.Second // with its rest a frame takes 25 seconds
-	src := r.source("film", 20*time.Minute-10*time.Second)
-	saves, revisions, last := 0, 0, uint64(0)
-	var file os.FileInfo
-	began := r.now
-	r.set(func() {
-		for at := time.Duration(0); at < src.Info.Duration; at += 10 * time.Second {
-			r.here[at] = true
+// Whatever pushes a title out of memory, and whoever comes back to it, its
+// frames are not lost.
+func TestAheadFramesAreNotLost(t *testing.T) {
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		src := r.source("film", time.Minute)
+		r.arrive(0, 10)
+		r.report(src, 0)
+		r.through()
+		r.pushOut()
+		if r.thumbs.frameCount("film") >= 0 {
+			t.Fatal("still in memory")
 		}
+		synctest.Wait()
+		if n := r.saved("film"); n != 2 {
+			t.Errorf("%d of 2 frames saved when it was pushed out", n)
+		}
+		// The play goes on, and finds them there.
+		r.take()
+		r.arrive(20)
+		r.report(src, 10*time.Second)
+		r.through()
+		r.made("after it was pushed out", 20)
+		if n := len(r.frames("film")); n != 3 {
+			t.Errorf("%d frames in memory, want 3", n)
+		}
+		// Without its file they are made again.
+		r.thumbs.CancelTrickplay("film")
+		synctest.Wait()
+		r.report(src, 0)
+		r.pushOut()
+		if err := os.Remove(r.thumbs.previewFile("film", false)); err != nil {
+			t.Fatal(err)
+		}
+		r.report(src, 20*time.Second)
+		r.through()
+		r.made("lost with their file", 0, 20, 10)
 	})
-	rest := r.thumbs.ahead.rest
-	r.thumbs.ahead.rest = func(ctx context.Context, d time.Duration, wake <-chan struct{}) {
-		if state, ok := r.thumbs.TrickplayState("film", src.Info.Duration); ok && state.Revision != last {
-			revisions, last = revisions+1, state.Revision
+	t.Run("a new play before the worker has settled the last one", func(t *testing.T) {
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			src := r.source("film", time.Minute)
+			r.arrive(0, 10, 20)
+			r.report(src, 0)
+			r.through()
+			before, _ := r.thumbs.TrickplayState("film", src.Info.Duration)
+			// Both under the lock, so that the worker sees only the new play.
+			r.thumbs.mu.Lock()
+			r.thumbs.ahead.leaveLocked("film")
+			r.thumbs.ahead.titles["film"] = &aheadTitle{src: src, tried: map[time.Duration]bool{}}
+			r.thumbs.mu.Unlock()
+			time.Sleep(aheadSave + aheadIdle)
+			synctest.Wait()
+			after, _ := r.thumbs.TrickplayState("film", src.Info.Duration)
+			if r.saved("film") != 3 || after.Revision == before.Revision {
+				t.Errorf("%d of 3 frames saved, told of revision %d after %d", r.saved("film"), after.Revision, before.Revision)
+			}
+		})
+	})
+}
+
+// Every change that apps are told of makes them load their sheets again, and
+// every save writes all frames of the title.
+func TestAheadTellsAndSavesRarely(t *testing.T) {
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		r.slow = 5 * time.Second // with its rest a frame takes 25 seconds
+		src := r.source("film", 20*time.Minute-10*time.Second)
+		for at := range 119 {
+			r.arrive(at * 10)
 		}
-		if files, _ := filepath.Glob(filepath.Join(r.thumbs.cacheDir, "*.bif")); len(files) == 1 {
-			if info, err := os.Stat(files[0]); err == nil && !os.SameFile(info, file) {
+		type told struct {
+			revision uint64
+			coverage time.Duration
+		}
+		now := func() told {
+			state, _ := r.thumbs.TrickplayState("film", src.Info.Duration)
+			return told{state.Revision, state.CoverageUntil}
+		}
+		var last told
+		var file os.FileInfo
+		var at time.Time
+		tellings, saves, began := 0, 0, time.Now()
+		r.report(src, 0)
+		for r.idles == 0 {
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if state := now(); state != last {
+				if state.revision == last.revision {
+					t.Errorf("tells of %s without a new revision", state.coverage)
+				}
+				if tellings > 0 && time.Since(at) < aheadAnnounce {
+					t.Errorf("told again after %s", time.Since(at))
+				}
+				tellings, last, at = tellings+1, state, time.Now()
+			}
+			if info, err := os.Stat(r.thumbs.previewFile("film", false)); err == nil && (file == nil || !os.SameFile(info, file)) {
 				saves, file = saves+1, info
 			}
 		}
-		rest(ctx, d, wake)
+		took := time.Since(began)
+		if n := len(r.take()); n != 119 {
+			t.Fatalf("%d frames", n)
+		}
+		if limit := int(took/time.Minute) + 1; tellings > limit || tellings < limit/3 {
+			t.Errorf("told %d times in %s", tellings, took)
+		}
+		if limit := int(took / (5 * time.Minute)); saves > limit || saves < limit/2 {
+			t.Errorf("%d saves in %s", saves, took)
+		}
+		// The last frames are told of and saved when the play ends.
+		r.thumbs.CancelTrickplay("film")
+		if r.working() || now() == last || now().coverage != src.Info.Duration || r.saved("film") != 119 {
+			t.Errorf("told of %v, %d saved", now(), r.saved("film"))
+		}
+	})
+}
+
+// An app that asks gets what is there, also what it was not told of. A frame
+// that somebody asked for is told of at once, with all the others.
+func TestAheadAskedSheetIsUpToDate(t *testing.T) {
+	inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+		src := r.source("film", time.Minute)
+		r.arrive(0, 10, 20)
+		r.report(src, 0)
+		r.through()
+		state, _ := r.thumbs.TrickplayState("film", src.Info.Duration)
+		sheet, _ := r.thumbs.TrickplaySheetSnapshot("film", src.Info.Duration, 0, 3)
+		if state.CoverageUntil != 10*time.Second || sheet.State.CoverageUntil != 30*time.Second || sheet.Fallback || sheet.State.Revision == state.Revision {
+			t.Errorf("told of %s in revision %d, a sheet has %s in revision %d", state.CoverageUntil, state.Revision, sheet.State.CoverageUntil, sheet.State.Revision)
+		}
+		if again, _ := r.thumbs.TrickplayState("film", src.Info.Duration); again.Revision != state.Revision {
+			t.Error("a sheet makes apps load their sheets again")
+		}
+		r.request(src, 30*time.Second)
+		if state, _ = r.thumbs.TrickplayState("film", src.Info.Duration); state.CoverageUntil != 40*time.Second {
+			t.Errorf("told of %s after an asked frame", state.CoverageUntil)
+		}
+	})
+}
+
+// Who may work beside what, asked of the converter itself.
+func TestRoomForPreviewsAhead(t *testing.T) {
+	hold := func(p SlotPriority) func(*testing.T, *Manager) {
+		return func(t *testing.T, m *Manager) {
+			_, release, err := m.AcquireTranscodeSlot(t.Context(), p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(release)
+		}
 	}
-	r.report(src, 0)
-	took := r.now.Sub(began)
-	frames := len(r.take())
-	if frames != 119 {
-		t.Fatalf("%d frames", frames)
+	session := func(speedKnown bool) func(*testing.T, *Manager) {
+		return func(_ *testing.T, m *Manager) {
+			life := &encoderLifetime{m: m}
+			life.encoding.Store(true)
+			life.speedKnown.Store(speedKnown)
+			m.encoders = map[*encoderLifetime]struct{}{life: {}}
+		}
 	}
-	if limit := int(took/time.Minute) + 1; revisions > limit || revisions < limit/3 {
-		t.Errorf("%d revisions in %s", revisions, took)
+	for _, c := range []struct {
+		name          string
+		limit         int
+		busy          func(*testing.T, *Manager)
+		noChip, chips bool // room without a graphics chip, and with one
+	}{
+		{"nothing, without a limit", 0, func(*testing.T, *Manager) {}, true, true},
+		{"nothing, one place", 1, func(*testing.T, *Manager) {}, true, true},
+		{"a film whose speed is known", 0, session(true), false, true},
+		{"a film on the only place", 1, session(true), false, false},
+		{"a video whose speed nobody knows", 0, session(false), false, false},
+		{"a live channel", 0, hold(SlotViewer), false, false},
+		{"a channel that is made ready", 0, hold(SlotLivePrep), false, false},
+		{"a download", 0, hold(SlotBackground), false, true},
+		{"work for another server", 0, func(t *testing.T, m *Manager) {
+			release, err := m.AcquireRemoteSlot(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(release)
+		}, false, false},
+		{"a film that has fallen behind", 0, func(t *testing.T, m *Manager) {
+			session(true)(t, m)
+			m.encodeBehindAt.Store(m.now().UnixNano())
+		}, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newTestManager(t, newFakeRunner(), config.Transcode{MaxTranscodes: c.limit})
+			c.busy(t, m)
+			if got := m.roomForPreviewAhead(false); got != c.noChip {
+				t.Errorf("without a chip: %v", got)
+			}
+			if got := m.roomForPreviewAhead(true); got != c.chips {
+				t.Errorf("with a chip: %v", got)
+			}
+			if c.name == "nothing, without a limit" && !m.MayPreviewAhead(&core.StreamInfo{Width: 1920, Height: 1080}) {
+				t.Error("no room on an idle server")
+			}
+			m.mu.Lock()
+			m.encoders = nil
+			m.mu.Unlock()
+		})
 	}
-	if limit := int(took / (5 * time.Minute)); saves > limit || saves < limit/2 {
-		t.Errorf("%d saves in %s", saves, took)
+}
+
+func TestPreviewAheadFits(t *testing.T) {
+	hd, uhd := &core.StreamInfo{Width: 1920, Height: 1080}, &core.StreamInfo{Width: 3840, Height: 2160}
+	if !previewAheadFits(true, hd) || previewAheadFits(true, uhd) || !previewAheadFits(false, uhd) {
+		t.Error("a large video fits only a server with enough memory")
 	}
-	// The last frames are told of and saved when the play ends.
-	r.thumbs.CancelTrickplay("film")
-	r.ends()
-	if state, _ := r.thumbs.TrickplayState("film", src.Info.Duration); state.Revision == last {
-		t.Error("the last frames were not told of")
-	}
-	data, _ := filepath.Glob(filepath.Join(r.thumbs.cacheDir, "*.bif"))
-	if bif, err := r.thumbs.readPreview(data[0]); err != nil || bif.Len() != 119 {
-		t.Errorf("saved %v, %v", bif, err)
+}
+
+// A conversion counts as one that keeps up only where its speed is measured.
+func TestConversionSpeedKnown(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		m := newTestManager(t, newFakeRunner(), config.Transcode{})
+		req := transcodeRequest(t, "film")
+		req.LiveInput = live
+		s := startSession(t, m, req)
+		waitFor(t, "the conversion to run", func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return m.encodingLocked("") > 0
+		})
+		s.mu.Lock()
+		running := s.cur != nil
+		s.mu.Unlock()
+		if got := m.roomForPreviewAhead(true); !running || got == live {
+			t.Errorf("live %v, running %v: room %v", live, running, got)
+		}
 	}
 }

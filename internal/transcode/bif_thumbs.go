@@ -129,6 +129,7 @@ type thumbEntry struct {
 	bytes           int64
 	seq             uint64
 	revision        uint64
+	ahead           aheadFrames
 }
 
 // NewThumbnails builds an empty thumbnail store. Call Close on shutdown.
@@ -541,12 +542,17 @@ func (t *Thumbnails) TrickplayState(releaseID string, duration time.Duration) (c
 		return core.TrickplayState{}, false
 	}
 	t.touchLocked(e)
-	return core.TrickplayState{
+	state := core.TrickplayState{
 		SampleJPEG:    sample,
 		CoverageUntil: e.coverageUntilLocked(duration),
 		Revision:      e.revision,
 		Generating:    t.running[releaseID] != nil,
-	}, true
+	}
+	if told := e.ahead.told; told != nil {
+		// Both together: an app loads its sheets again when either changes.
+		state.CoverageUntil, state.Revision = told.coverage, told.revision
+	}
+	return state, true
 }
 
 // TrickplaySheetSnapshot implements core.TrickplayInspector without starting work.
@@ -615,6 +621,11 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 // entryLocked returns (creating if needed) the entry for a release.
 func (t *Thumbnails) entryLocked(releaseID string) *thumbEntry {
 	e, ok := t.entries[releaseID]
+	if e == nil && t.ahead.parting[releaseID] != nil {
+		e, ok = t.ahead.parting[releaseID], true
+		t.entries[releaseID] = e
+		delete(t.ahead.parting, releaseID)
+	}
 	if !ok {
 		e = &thumbEntry{frames: map[time.Duration][]byte{}, interval: t.interval, local: strings.HasPrefix(releaseID, core.LocalTrickplayCachePrefix)}
 		t.entries[releaseID] = e
@@ -630,7 +641,7 @@ func (t *Thumbnails) touchLocked(e *thumbEntry) {
 
 func (t *Thumbnails) bumpRevisionLocked(e *thumbEntry) {
 	t.rev++
-	e.revision = t.rev
+	e.revision, e.ahead.told = t.rev, nil
 }
 
 func (e *thumbEntry) sampleJPEGLocked() []byte {
@@ -788,8 +799,13 @@ func (t *Thumbnails) evictForBytesLocked(keep string, extra int64) bool {
 		if victim == "" {
 			break
 		}
-		total -= t.entries[victim].bytes
+		entry := t.entries[victim]
+		total -= entry.bytes
 		delete(t.entries, victim)
+		if !entry.ahead.unsaved.IsZero() {
+			t.ahead.parting[victim] = entry
+			t.ahead.wakeLocked()
+		}
 	}
 	return total <= t.maxBytes
 }

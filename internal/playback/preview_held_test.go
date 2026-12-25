@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"os/exec"
 	"slices"
-	"sync"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,9 +24,11 @@ import (
 // of any other kind counts as one that asks the service.
 type heldReadSource struct {
 	*previewReadSource
-	here  []mp4Range // what the look finds, sorted
-	gone  []mp4Range // of that, thrown out before the read
-	asked []mp4Range
+	here     []mp4Range // what the look finds, sorted
+	gone     []mp4Range // of that, thrown out before the read
+	asked    []mp4Range
+	parts    int        // goes up when more gets here
+	fromHere []mp4Range // reads of what is here
 }
 
 func (s *heldReadSource) note(p []byte, off int64) {
@@ -56,9 +60,16 @@ func (s *heldReadSource) HeldFrom(off, limit int64) int64 {
 	return 0
 }
 
+func (s *heldReadSource) HeldParts() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.parts
+}
+
 func (s *heldReadSource) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	n := s.HeldFrom(off, int64(len(p)))
 	s.mu.Lock()
+	s.fromHere = append(s.fromHere, mp4Range{off, off + int64(len(p))})
 	for _, r := range s.gone {
 		if r.start < off+n && r.end > off {
 			n = max(0, r.start-off)
@@ -75,7 +86,8 @@ func (s *heldReadSource) ReadHeldAtContext(ctx context.Context, p []byte, off in
 func (s *heldReadSource) set(here, gone []mp4Range) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.here, s.gone, s.asked = here, gone, nil
+	s.here, s.gone, s.asked, s.fromHere = here, gone, nil, nil
+	s.parts++
 }
 
 func (s *heldReadSource) take() []mp4Range {
@@ -98,6 +110,9 @@ func TestPreviewAheadNeverAsksTheSource(t *testing.T) {
 	}
 	video := []string{"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=2:duration=10,noise=alls=40:allf=t"}
 	x264 := []string{"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x264-params", "keyint=4:min-keyint=4:scenecut=0:bframes=2"}
+	large := []string{"-f", "lavfi", "-i", "testsrc2=size=2560x1440:rate=1:duration=10"} // the way of 4K
+	x265 := []string{"-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+		"-x265-params", "log-level=error:keyint=2:min-keyint=2:scenecut=0:hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400"}
 	fragments := []string{"-movflags", "+empty_moov+default_base_moof+global_sidx", "-frag_duration", "2000000"}
 	for _, c := range []struct {
 		name, file string
@@ -107,14 +122,20 @@ func TestPreviewAheadNeverAsksTheSource(t *testing.T) {
 		{"Matroska", "a.mkv", x264, 0},
 		{"Matroska from five seconds on", "a.mkv", slices.Concat(x264, []string{"-output_ts_offset", "5"}), 5 * time.Second},
 		{"WebM", "a.webm", []string{"-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-g", "4", "-keyint_min", "4"}, 0},
+		{"Matroska, large HDR", "hdr.mkv", x265, 0},
+		{"MP4, large HDR", "hdr.mp4", slices.Concat(x265, []string{"-tag:v", "hvc1", "-movflags", "+faststart"}), 0},
 		{"MP4", "a.mp4", slices.Concat(x264, []string{"-movflags", "+faststart"}), 0},
 		{"MP4 from five seconds on", "a.mp4", slices.Concat(x264, []string{"-output_ts_offset", "5", "-movflags", "+faststart"}), 5 * time.Second},
 		{"MP4 in fragments", "a.mp4", slices.Concat(x264, fragments), 0},
 		{"MP4 in fragments from one second on", "a.mp4", slices.Concat(x264, fragments), time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			file := previewFixture(t, ffmpeg, c.file, slices.Concat(video, c.args)...)
-			if c.file != "a.mp4" {
+			pictures := video
+			if strings.HasPrefix(c.file, "hdr") {
+				pictures = large
+			}
+			file := previewFixture(t, ffmpeg, c.file, slices.Concat(pictures, c.args)...)
+			if !strings.HasSuffix(c.file, ".mp4") {
 				file = rearrangeMatroska(t, file, 0, false)
 			}
 			var held *heldReadSource
@@ -127,65 +148,45 @@ func TestPreviewAheadNeverAsksTheSource(t *testing.T) {
 			}
 			options := transcode.ThumbOptions{FFmpeg: ffmpeg, OnDemand: true, Interval: 2 * time.Second, Logger: slog.New(slog.DiscardHandler),
 				PreviewInput: h.m.PreviewInput, IndexedPreviewInput: h.m.IndexedPreviewInput,
-				Ahead: transcode.PreviewAhead{Spacing: 2 * time.Second}}
-			waitQuiet(t, held)
+				Ahead: transcode.PreviewAhead{Spacing: 2 * time.Second, Held: h.m.HeldPreviews, HeldParts: h.m.HeldParts,
+					MayWork: func(*core.StreamInfo) bool { return true }}}
 
-			// The worker is through when a look finds nothing it could make.
-			var mu sync.Mutex
-			var looked time.Time
-			found, opened := false, 0
-			options.Ahead.Held = func(input string) func(time.Duration) bool {
-				held := h.m.HeldPreviews(input)
-				mu.Lock()
-				defer mu.Unlock()
-				looked, found = time.Now(), false
-				if held == nil {
-					return nil
-				}
-				return func(at time.Duration) bool {
-					here := held(at)
-					mu.Lock()
-					defer mu.Unlock()
-					found = found || here
-					return here
+			opened, through := atomic.Int32{}, make(chan struct{}, 1)
+			options.Ahead.Idle = func() {
+				select {
+				case through <- struct{}{}:
+				default:
 				}
 			}
 			options.Ahead.HeldInput = func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
-				mu.Lock()
-				opened++
-				mu.Unlock()
+				opened.Add(1)
 				return h.m.HeldPreviewInput(ctx, input, at)
 			}
 			ahead := func(release string, tries, pictures int) [][]byte {
 				t.Helper()
-				mu.Lock()
-				looked, found, opened = time.Time{}, false, 0
-				mu.Unlock()
+				opened.Store(0)
 				thumbs := transcode.NewThumbnails(options)
-				defer thumbs.Close()
 				thumbs.EnsureTrickplay(t.Context(), core.TrickplaySource{ReleaseID: release, InputURL: input, Info: info})
-				for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(20 * time.Millisecond) {
-					mu.Lock()
-					through := !looked.IsZero() && !found && time.Since(looked) > 300*time.Millisecond
-					mu.Unlock()
-					if through {
-						break
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("%s: the worker does not come to an end", release)
-					}
+				select {
+				case <-through:
+				case <-time.After(5 * time.Minute):
+					t.Fatalf("%s: the worker does not come to an end", release)
+				}
+				_ = thumbs.Close()
+				select {
+				case <-through:
+				default:
 				}
 				snapshot, _ := thumbs.TrickplaySheetSnapshot(release, info.Duration, 0, previewTestSlots)
 				got := 0
-				for _, cell := range snapshot.Cells {
-					if len(cell) != 0 {
+				for slot, cell := range snapshot.Cells {
+					// A sheet fills its gaps with the picture of the minute.
+					if len(cell) != 0 && (slot == 0 || !bytes.Equal(cell, snapshot.Cells[0])) {
 						got++
 					}
 				}
-				mu.Lock()
-				defer mu.Unlock()
-				if got != pictures || opened != tries || got == previewTestSlots && snapshot.Fallback {
-					t.Errorf("%s: %d pictures from %d tries, want %d from %d", release, got, opened, pictures, tries)
+				if n := int(opened.Load()); got != pictures || n != tries || got == previewTestSlots && snapshot.Fallback {
+					t.Errorf("%s: %d pictures from %d tries, want %d from %d", release, got, n, pictures, tries)
 				}
 				if asked := held.take(); len(asked) != 0 {
 					t.Errorf("%s: asked the source for %v", release, asked)
@@ -198,17 +199,24 @@ func TestPreviewAheadNeverAsksTheSource(t *testing.T) {
 			held.set(nil, nil)
 			ahead("nothing here", 0, 0)
 			held.set(all, all)
-			tries := 0
-			if info.KeyframesSource == core.KeyframeIndexMP4STSS {
-				tries = previewTestSlots // its setup comes from the probe; the others read theirs first
-			}
-			ahead("all thrown out after the look", tries, 0)
+			ahead("all thrown out after the look", 4, 0) // then the title is given up
 			held.set([]mp4Range{{0, head}, {third, third + 60}}, nil)
 			ahead("the start of a frame", 0, 0)
 			held.set([]mp4Range{{0, head}, {third, fourth}}, []mp4Range{{third + 60, third + 61}})
 			ahead("thrown out after the look", 1, 0)
 			held.set(all, nil)
 			got := ahead("all here", previewTestSlots, previewTestSlots)
+			if c.file != "a.webm" { // VP9 cannot tell
+				sound := held.Reader
+				broken := slices.Clone(file)
+				rand.New(rand.NewPCG(1, 2)).Shuffle(int(fourth-third)/2, func(i, j int) {
+					i, j = int(third)+300+i, int(third)+300+j
+					broken[i], broken[j] = broken[j], broken[i]
+				})
+				held.Reader = bytes.NewReader(broken)
+				ahead("one damaged", previewTestSlots, previewTestSlots-1)
+				held.Reader = sound
+			}
 
 			asked := transcode.NewThumbnails(options)
 			defer asked.Close()
@@ -227,15 +235,88 @@ func TestPreviewAheadNeverAsksTheSource(t *testing.T) {
 	}
 }
 
-// waitQuiet waits until the start of playback has read what it wants.
-func waitQuiet(t *testing.T, src *heldReadSource) {
-	t.Helper()
-	for quiet := 0; quiet < 10; quiet++ {
-		if len(src.take()) != 0 {
-			quiet = 0
-		}
-		time.Sleep(50 * time.Millisecond)
+// What frames ahead of time look like says nothing about the frames somebody
+// asks for: they all come from around the viewer. And a look at what is here
+// reads nothing.
+func TestHeldPreviewsTeachNothing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test (-short)")
 	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip(err)
+	}
+	file := rearrangeMatroska(t, previewFixture(t, ffmpeg, "a.mkv", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=2:duration=10",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x264-params", "keyint=4:min-keyint=4:scenecut=0"), 0, false)
+	open := func(t *testing.T, file []byte) (*harness, *heldReadSource, core.MediaInfo, string, *generation) {
+		var held *heldReadSource
+		h, _, info, input := playPreviewFixture(t, ffmpeg, file, 0, func(src *previewReadSource) core.MediaSource {
+			held = &heldReadSource{previewReadSource: src}
+			return held
+		})
+		return h, held, info, input, h.m.generationFor(input)
+	}
+	all := []mp4Range{{0, int64(len(file))}}
+
+	t.Run("frames that work", func(t *testing.T) {
+		h, held, info, input, g := open(t, file)
+		held.set(all, nil)
+		look := h.m.HeldPreviews(input)
+		for slot := range previewTestSlots {
+			if at := time.Duration(slot) * 2 * time.Second; !look(at) {
+				t.Errorf("%s is not here", at)
+			}
+		}
+		if len(held.fromHere) != 0 {
+			t.Errorf("a look read %v", held.fromHere)
+		}
+		for slot := range previewTestSlots {
+			_, done, err := h.m.HeldPreviewInput(t.Context(), input, time.Duration(slot)*2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done()
+		}
+		if guess := g.preview.guess(); guess != previewSpanFirst {
+			t.Errorf("the first read for somebody who asks went to %d bytes", guess)
+		}
+		frames := slices.DeleteFunc(slices.Clone(held.fromHere), func(r mp4Range) bool { return r.start < info.Keyframes[0].Offset })
+		if len(frames) != previewTestSlots || len(held.fromHere) != previewTestSlots+1 {
+			t.Errorf("reads %v, want the setup and one for each frame", held.fromHere)
+		}
+	})
+
+	t.Run("frames that cannot be taken out", func(t *testing.T) {
+		broken := slices.Clone(file)
+		h, held, info, input, g := open(t, file)
+		for _, key := range info.Keyframes {
+			copy(broken[key.Offset+12:], bytes.Repeat([]byte{0xff}, 40))
+		}
+		held.Reader = bytes.NewReader(broken)
+		held.set(all, nil)
+		for slot := range previewTestSlots {
+			if _, _, err := h.m.HeldPreviewInput(t.Context(), input, time.Duration(slot)*2*time.Second); err == nil {
+				t.Fatal("a broken frame gave a clip")
+			}
+		}
+		if g.preview.isOdd() {
+			t.Error("frames nobody asked for left the title to container seeks")
+		}
+	})
+
+	t.Run("setup only partly here", func(t *testing.T) {
+		h, held, info, input, _ := open(t, file)
+		first := info.Keyframes[0].Offset
+		held.set([]mp4Range{{0, first - 1}, {first, int64(len(file))}}, nil)
+		for range 3 {
+			if look := h.m.HeldPreviews(input); look != nil && look(4*time.Second) {
+				t.Error("a frame without its setup counts as here")
+			}
+		}
+		if len(held.fromHere) != 0 {
+			t.Errorf("read %v of a setup that is not whole", held.fromHere)
+		}
+	})
 }
 
 // The link of a held MP4 sample has nothing but that sample behind it.
@@ -254,7 +335,6 @@ func TestHeldSampleHasNoWayToTheSource(t *testing.T) {
 		held = &heldReadSource{previewReadSource: src}
 		return held
 	})
-	waitQuiet(t, held)
 	held.set([]mp4Range{{0, int64(len(file))}}, nil)
 	link, done, err := h.m.HeldPreviewInput(t.Context(), input, 4*time.Second)
 	if err != nil {

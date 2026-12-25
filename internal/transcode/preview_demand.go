@@ -439,7 +439,7 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 	}
 	defer func() { closeInputs() }()
 	if t.previewInput != nil {
-		jpegs, err := t.extractPreviewPackets(ctx, src.Info, targets, inputs, dir)
+		jpegs, err := t.extractPreviewPackets(ctx, src.Info, targets, inputs, dir, false)
 		if jpegs != nil {
 			return jpegs, errors.Join(err, ctx.Err())
 		}
@@ -640,7 +640,7 @@ func (t *Thumbnails) decodePreviewClips(ctx context.Context, dir, prefix string,
 	if headerOnly && large && !largePacket && len(copied) > 1 {
 		jpegs, err := t.decodePreviewBatch(ctx, dir, prefix, count, copied, hardware, filter)
 		if err != nil && len(hardware.input) != 0 && ctx.Err() == nil {
-			jpegs, err = t.decodePreviewBatch(ctx, dir, prefix, count, copied, previewDecoder{}, filter)
+			jpegs, err = t.decodePreviewBatch(ctx, dir, prefix, count, copied, hardware.software(), filter)
 		}
 		if err == nil || ctx.Err() != nil {
 			return jpegs, err
@@ -658,7 +658,7 @@ func (t *Thumbnails) decodePreviewClips(ctx context.Context, dir, prefix string,
 		cells := copied[start:min(start+step, len(copied))]
 		frames, err := t.decodePreviews(ctx, dir, prefix, count, cells, hardware, headerOnly, filter)
 		if err != nil && (len(hardware.input) != 0 || headerOnly) && ctx.Err() == nil {
-			frames, err = t.decodePreviews(ctx, dir, prefix, count, cells, previewDecoder{}, false, filter)
+			frames, err = t.decodePreviews(ctx, dir, prefix, count, cells, hardware.software(), false, filter)
 		}
 		decodeErr = errors.Join(decodeErr, err)
 		for _, i := range cells {
@@ -703,6 +703,9 @@ func (t *Thumbnails) decodePreviewTimeline(ctx context.Context, dir, prefix stri
 	if hardware.scale != "" {
 		args = append(args, "-hwaccel_output_format", "vaapi")
 	}
+	if hardware.strict {
+		args = append(args, "-err_detect", "explode")
+	}
 	args = append(args, inputArgs...)
 	args = append(args, "-map", "0:v:0", "-frames:v", strconv.Itoa(count), "-vf", hardware.filter(filter),
 		"-c:v", "mjpeg", "-threads", "1", "-q:v", strconv.Itoa(t.quality), "-fps_mode", "passthrough",
@@ -729,9 +732,15 @@ func (t *Thumbnails) decodePreviewTimeline(ctx context.Context, dir, prefix stri
 
 func (t *Thumbnails) decodePreviews(ctx context.Context, dir, prefix string, count int, copied []int, hardware previewDecoder, headerOnly bool, filter string) ([][]byte, error) {
 	args := []string{"-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1"}
+	if hardware.strict {
+		args = append(args, "-xerror")
+	}
 	args = append(args, hardware.init...)
 	for _, index := range copied {
 		args = append(args, "-threads", "1", "-thread_type", "slice", "-skip_frame", "nokey")
+		if hardware.strict {
+			args = append(args, "-err_detect", "explode")
+		}
 		if headerOnly {
 			args = append(args, "-nofind_stream_info")
 		}
@@ -889,6 +898,13 @@ func (t *Thumbnails) readPreview(path string) (*BIF, error) {
 }
 
 func (t *Thumbnails) persistPreview(key string, toneMapped bool) {
+	t.mu.Lock()
+	entry := t.entries[key]
+	t.mu.Unlock()
+	t.persistEntry(key, entry, toneMapped)
+}
+
+func (t *Thumbnails) persistEntry(key string, entry *thumbEntry, toneMapped bool) {
 	if t.cacheDir == "" {
 		return
 	}
@@ -896,7 +912,6 @@ func (t *Thumbnails) persistPreview(key string, toneMapped bool) {
 	t.saveMu.Lock()
 	defer t.saveMu.Unlock()
 	t.mu.Lock()
-	entry := t.entries[key]
 	frames := make([]BIFFrame, 0, len(entry.frames))
 	for at, frame := range entry.frames {
 		frames = append(frames, BIFFrame{Time: at, JPEG: frame})

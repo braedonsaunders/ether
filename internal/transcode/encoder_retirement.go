@@ -48,6 +48,7 @@ type encoderLifetime struct {
 	encoding        atomic.Bool
 	everEncoded     bool
 	runs            atomic.Int32
+	speedKnown      atomic.Bool // the current run reports how fast it is
 	multiviewGroup  string
 	viewer          string
 }

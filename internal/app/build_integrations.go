@@ -103,13 +103,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 				return a.playback.IndexedPreviewInput(ctx, input, at)
 			},
 			Hardware: a.transcoder.PreviewHardware,
-			Ahead: transcode.PreviewAhead{
-				Spacing: previewsAheadSpacing(cfg), Capacity: a.previewAheadCapacity,
-				Held: func(input string) func(time.Duration) bool { return a.playback.HeldPreviews(input) },
-				HeldInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
-					return a.playback.HeldPreviewInput(ctx, input, at)
-				},
-			},
+			Ahead:    a.previewsAhead(cfg),
 		})
 		a.transcoder.SetSeekPreviewTap(previews)
 		a.cfg.Subscribe(func(c config.Config) {

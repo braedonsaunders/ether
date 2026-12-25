@@ -120,12 +120,6 @@ func (m *Manager) AcquireTranscodeSlot(ctx context.Context, p SlotPriority) (con
 	return m.acquirePrioritySlot(ctx, p, true)
 }
 
-// TryBackgroundSlot is AcquireTranscodeSlot for background work that comes
-// back later instead of waiting for its turn.
-func (m *Manager) TryBackgroundSlot(ctx context.Context) (context.Context, func(), error) {
-	return m.acquirePrioritySlot(ctx, SlotBackground, false)
-}
-
 func (m *Manager) acquirePrioritySlot(ctx context.Context, p SlotPriority, wait bool) (jobCtx context.Context, release func(), err error) {
 	jobCtx, _, release, err = m.acquirePrioritySlotForGroup(ctx, p, wait, "")
 	return jobCtx, release, err

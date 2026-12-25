@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/lru"
 )
 
@@ -107,11 +108,46 @@ func (m *Manager) measuredEncodeSpeed(spec runSpec, cmd Command) float64 {
 // counts as behind.
 const encodeBehindHold = 30 * time.Second
 
-// EncodeBehind reports whether a video conversion that somebody watches ran
-// slower than its video just now. Work that can wait leaves it the processor.
-func (m *Manager) EncodeBehind() bool {
-	at := m.encodeBehindAt.Load()
-	return at != 0 && m.now().Sub(time.Unix(0, at)) < encodeBehindHold
+// MayPreviewAhead says whether a preview nobody has asked for may be made
+// beside what this server does now. It takes no place among the conversions,
+// so it counts for nobody who asks how many run or whether one is free.
+//
+// Without a graphics chip there is no room beside any conversion. With one it
+// is the conversions that fall behind, and those of which nobody knows whether
+// they do: live TV, archives, FFmpeg's first seconds and work for others.
+func (m *Manager) MayPreviewAhead(video *core.StreamInfo) bool {
+	return previewAheadFits(hoststat.SmallMemoryHost(), video) && m.roomForPreviewAhead(m.workingHardwareEncoder())
+}
+
+// previewAheadFits keeps the decoder of a large video, a few hundred MB, off a
+// server with little memory.
+func previewAheadFits(smallHost bool, video *core.StreamInfo) bool {
+	return !smallHost || !largePreviewVideo(video)
+}
+
+func (m *Manager) roomForPreviewAhead(chip bool) bool {
+	if at := m.encodeBehindAt.Load(); at != 0 && m.now().Sub(time.Unix(0, at)) < encodeBehindHold {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.slotViewers.Len() > 0 || m.livePrepEncodes > 0 || m.transcodeFullLocked("", "") {
+		return false
+	}
+	if !chip {
+		return m.encodingLocked("") == 0
+	}
+	for _, h := range m.slotHolders {
+		if !h.released && h.priority != SlotBackground {
+			return false
+		}
+	}
+	for life := range m.encoders {
+		if (life.encoding.Load() || life.runs.Load() > 0) && !life.speedKnown.Load() {
+			return false
+		}
+	}
+	return true
 }
 
 type encodeSpeedSample struct {

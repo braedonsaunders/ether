@@ -1,12 +1,9 @@
 package transcode
 
 import (
-	"context"
-	"errors"
 	"testing"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -193,8 +190,8 @@ func TestEncodeBehind(t *testing.T) {
 	behind := func(at time.Duration, want bool) {
 		t.Helper()
 		f.now = f.r.started.Add(at)
-		if got := f.s.m.EncodeBehind(); got != want {
-			t.Errorf("behind after %s: %v", at, got)
+		if f.s.m.roomForPreviewAhead(true) == want || f.s.m.roomForPreviewAhead(false) == want {
+			t.Errorf("room for a preview after %s: %v", at, want)
 		}
 	}
 	behind(second, false)
@@ -206,23 +203,4 @@ func TestEncodeBehind(t *testing.T) {
 	f.sample(8*second, 13*second)
 	behind(35*second, true)
 	behind(36*second, false)
-}
-
-func TestTryBackgroundSlotDoesNotWait(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	m := &Manager{cfg: config.Transcode{MaxTranscodes: 1}}
-	_, release, err := m.TryBackgroundSlot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := m.TryBackgroundSlot(ctx); !errors.Is(err, ErrTooManyTranscodes) {
-		t.Errorf("second place: %v", err)
-	}
-	release()
-	if _, release, err := m.TryBackgroundSlot(ctx); err != nil {
-		t.Error(err)
-	} else {
-		release()
-	}
 }
