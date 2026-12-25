@@ -416,6 +416,9 @@ type Options struct {
 	// SnapshotFiles are stored with a SQLite pre-migrate snapshot (the
 	// settings and credential key matching the database), if one is taken.
 	SnapshotFiles []SnapshotFile
+	// Version is the release that opens the database. A pre-migrate snapshot
+	// says that it is from before the update to it.
+	Version string
 	// Progress, when set, hears what opening is doing: the pre-migrate
 	// snapshot and each pending migration (for a startup status page).
 	Progress func(Progress)
@@ -580,7 +583,7 @@ func openSQLiteWithLog(ctx context.Context, path string, log *slog.Logger, files
 }
 
 func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql.DB, error) {
-	log, files, progress := opts.Logger, opts.SnapshotFiles, opts.Progress
+	log, files, progress := opts.Logger, withSnapshotUpdate(opts.SnapshotFiles, opts.Version), opts.Progress
 	if log == nil {
 		log = storeLog()
 	}
@@ -711,6 +714,9 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			// Best effort: a full disk or read-only directory must not stop
 			// the server from starting.
 			log.Warn("store: could not snapshot the database before migrating", "path", path+PreMigrateSuffix, "err", err)
+			if !ok {
+				snapshotMissing(path, opts.Version, err, nil)
+			}
 		} else if ok {
 			log.Info("store: snapshot taken before applying database migrations", "path", path+PreMigrateSuffix)
 		}

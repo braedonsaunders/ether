@@ -803,6 +803,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	backgroundUpgrade := !a.restoreApplied() && (opts.clusterSetup == nil || !opts.clusterSetup.move.opening())
 	storeOptions := serverStoreOptions(backgroundUpgrade)
+	storeOptions.Version = opts.Version
 	storeOptions.DataDir, storeOptions.Driver, storeOptions.URL = opts.DataDir, dbCfg.Driver, dbCfg.URL
 	storeOptions.Logger, storeOptions.MigrationGate = a.log.With("component", "store"), gate
 	storeOptions.SnapshotFiles, storeOptions.Progress = snapshotFiles, a.storeProgress

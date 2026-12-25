@@ -97,6 +97,9 @@ func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time
 	}
 	dst := path + PreMigrateSuffix
 	removeOlderPreMigrate(dst)
+	if st, err := os.Stat(path + preMigrateMissing); err == nil && now.Sub(st.ModTime()) > PreMigrateMaxAge {
+		_ = os.Remove(path + preMigrateMissing)
+	}
 	st, err := os.Stat(dst)
 	if err != nil || now.Sub(st.ModTime()) <= PreMigrateMaxAge {
 		return
@@ -271,7 +274,9 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 		return false, err
 	}
 	dst := path + PreMigrateSuffix
-	if _, err := os.Stat(dst + preMigrateIncomplete); err == nil {
+	// The marker of an update that went well only waits for the full check. The next
+	// update takes a snapshot of its own.
+	if state, err := os.ReadFile(dst + preMigrateIncomplete); !errors.Is(err, fs.ErrNotExist) && string(state) != migrationScanPending {
 		if _, err := os.Stat(dst); err == nil {
 			return false, nil // keep the snapshot from before the failed run
 		}
@@ -327,8 +332,10 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 		compact := false
 		if st, err := livestat.Stat(path); err == nil && snapshotVolumeShort(path, st.Size()) {
 			compact = true
-			_ = os.Remove(dst)
-			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+			if _, free, err := withoutOlder(dst)(filepath.Dir(dst)); err != nil || free >= st.Size()+snapshotFreeReserve {
+				_ = os.Remove(dst)
+				_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+			}
 		}
 		// SQLite needs an absent or empty target. Create it with private
 		// permissions since it holds the same credentials as the database.
@@ -445,6 +452,7 @@ func publishPreMigrate(dst string, files []SnapshotFile, staged bool, marker []b
 	if err := atomicfile.Write(dst+preMigrateIncomplete, marker, 0o600); err != nil {
 		return true, err
 	}
+	_ = os.Remove(strings.TrimSuffix(dst, PreMigrateSuffix) + preMigrateMissing)
 	return true, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,8 @@ type fencedSnapshot struct {
 	gone    chan struct{}                 // closed when the fence comes down
 	mu      sync.Mutex                    // one copier
 	hold    *sql.DB
+	// copyFile takes the place of the copy in a test of a disk that fails.
+	copyFile func(tmp string) error
 }
 
 func newFencedSnapshot(path, mark string) *fencedSnapshot {
@@ -334,13 +337,21 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 		var short bool
 		short, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
 		if short {
-			_ = os.Remove(dst)
-			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
-			_, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
+			if _, helps := fencedSnapshotSpace(tmp, wal, st.Size(), budget, withoutOlder(dst)); helps == nil {
+				_ = os.Remove(dst)
+				_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+				_, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
+			}
 		}
 	}
 	if err == nil {
-		RunUpgradeIO(func() { err = f.copy(ctx, tmp, yield) })
+		RunUpgradeIO(func() {
+			if f.copyFile != nil {
+				err = f.copyFile(tmp)
+				return
+			}
+			err = f.copy(ctx, tmp, yield)
+		})
 	}
 	published := false
 	if err == nil {
@@ -352,8 +363,10 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 	}
 	if err != nil && !published {
 		_ = os.Remove(tmp)
-		_ = os.RemoveAll(dst + PreMigrateFilesSuffix + ".tmp")
-		_ = os.Remove(dst + preMigrateIncomplete)
+		staged := dst + PreMigrateFilesSuffix + ".tmp"
+		version := readSnapshotUpdate(filepath.Join(staged, preMigrateUpdateFile)).Version
+		_ = os.RemoveAll(staged)
+		snapshotMissing(f.path, version, err, marker)
 		storeLog().Warn("store: could not keep a copy of the database from before this upgrade; the upgrade continues without one",
 			"path", dst, "err", err)
 	} else {

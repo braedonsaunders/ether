@@ -103,7 +103,7 @@ func copyCheckpointedSnapshot(ctx context.Context, db *sql.DB, path, tmp string,
 		return "background", image, err
 	}
 	if snapshotVolumeShort(tmp, st.Size()) {
-		return "", "", errors.New("insufficient space for a full file copy")
+		return "", "", fmt.Errorf("%w for a full file copy", errSnapshotSpace)
 	}
 	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -151,7 +151,7 @@ func fencedSnapshotSpace(dst, wal string, size, budget int64, usage func(string)
 				return false, nil
 			}
 			if free < reserve {
-				return false, fmt.Errorf("insufficient space for the upgrade WAL (%d bytes free, %d bytes of headroom needed)", free, reserve)
+				return false, fmt.Errorf("%w for the upgrade WAL (%d bytes free, %d bytes of headroom needed)", errSnapshotSpace, free, reserve)
 			}
 			reserve = 0
 		}
@@ -161,7 +161,7 @@ func fencedSnapshotSpace(dst, wal string, size, budget int64, usage func(string)
 		return false, nil
 	}
 	if free < size || free-size < snapshotFreeReserve+reserve {
-		return true, fmt.Errorf("insufficient space for the upgrade snapshot (%d bytes free, %d bytes for the copy, %d bytes of WAL headroom and %d bytes of free space needed)", free, size, reserve, snapshotFreeReserve)
+		return true, fmt.Errorf("%w for the upgrade snapshot (%d bytes free, %d bytes for the copy, %d bytes of WAL headroom and %d bytes of free space needed)", errSnapshotSpace, free, size, reserve, snapshotFreeReserve)
 	}
 	return false, nil
 }
