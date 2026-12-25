@@ -170,16 +170,20 @@ func ProfileRefusal(err error) string {
 	return ""
 }
 
-// moveProfiles gives kept titles the profile that took the place of theirs, after a
-// save. later: it could not be done now, and Keep's leader does it.
-func (h *Handler) moveProfiles() (later bool) {
-	st := h.keepStore()
-	if st == nil {
-		return false
+// Follow gives kept titles the profile that took the place of theirs, after a save that
+// left c. With an error it could not be done now, and Keep's leader does it.
+func (n ProfileNames) Follow(c config.Config) error {
+	if n.Store == nil {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), profileUseTime)
 	defer cancel()
-	if err := st.MoveProfiles(ctx, ProfileMoves(h.deps.Config.Read())); err != nil {
+	return n.Store.MoveProfiles(ctx, ProfileMoves(c))
+}
+
+// moveProfiles is Follow after a save of the settings. later: Keep's leader does it.
+func (h *Handler) moveProfiles() (later bool) {
+	if err := (ProfileNames{Store: h.keepStore()}).Follow(h.deps.Config.Read()); err != nil {
 		h.log.Warn("admin: kept titles get their new profile later", "err", err)
 		return true
 	}

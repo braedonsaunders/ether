@@ -94,3 +94,25 @@ func TestImportedProfileNameComesBack(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Such a save has the kept titles follow a rename at once, as one of the settings does.
+func TestImportedRenameIsFollowed(t *testing.T) {
+	a := newKeptApp(t)
+	ctx, s := t.Context(), a.keepRunner.Store
+	name := a.cfg.Read().Quality.Profiles[0].Name
+	k, err := s.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1), Profile: name}, keep.Reason{Reason: "owner", Source: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.saveValidated(func(c *config.Config) error {
+		c.Quality.Profiles[0].Name = "Other"
+		c.Quality.Rules, c.Quality.Default, c.Quality.DefaultAway = nil, "Other", ""
+		c.Quality.FormerProfiles = []config.FormerProfile{{From: name, To: "Other", Renamed: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if k, err = s.Get(ctx, k.ID); err != nil || k.Profile != "Other" {
+		t.Errorf("%q, %v", k.Profile, err)
+	}
+}

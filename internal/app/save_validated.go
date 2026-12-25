@@ -14,15 +14,22 @@ import (
 // validation as an owner's config save and saves the result. Update applies
 // mutate again to settings another node changed meanwhile, so mutate must
 // only edit its argument. A name of a quality profile that comes or goes is settled
-// in the same write (admin.ProfileNames).
+// in the same write (admin.ProfileNames), and what is kept follows it at once.
 func (a *App) saveValidated(mutate func(*config.Config) error) error {
-	err := admin.ProfileNames{Store: a.keepRunner.Store}.Save(func(counts *admin.ProfileCounts) error {
+	names := admin.ProfileNames{Store: a.keepRunner.Store}
+	err := names.Save(func(counts *admin.ProfileCounts) error {
 		return a.trySaveValidated(counts, mutate)
 	})
 	if words := admin.ProfileRefusal(err); words != "" {
 		return fmt.Errorf("%w: %s", resolver.ErrImportRejected, words)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if err := names.Follow(a.cfg.Read()); err != nil {
+		a.log.Warn("settings: kept titles get their new profile later", "err", err)
+	}
+	return nil
 }
 
 func (a *App) trySaveValidated(counts *admin.ProfileCounts, mutate func(*config.Config) error) error {
