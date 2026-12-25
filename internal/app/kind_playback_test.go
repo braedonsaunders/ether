@@ -493,7 +493,8 @@ func (s heldKindSource) ReadHeldAtContext(_ context.Context, p []byte, off int64
 	return bytes.NewReader(s.data).ReadAt(p, off)
 }
 
-func (heldKindSource) SpareReady() bool { return true }
+func (heldKindSource) SpareService() string { return "service" }
+func (heldKindSource) SpareReady() bool     { return true }
 func (s heldKindSource) ReadSpareContext(_ context.Context, p []byte, off int64) error {
 	_, err := bytes.NewReader(s.data).ReadAt(p, off)
 	return err
@@ -515,11 +516,11 @@ func TestKindSourceKeepsHeldReads(t *testing.T) {
 		t.Fatalf("%d ordinary reads", hits)
 	}
 	spare := wrapped.(core.SpareReader)
-	if err := spare.ReadSpareContext(t.Context(), buf, 1); err != nil || string(buf) != "123" || !spare.SpareReady() {
+	if err := spare.ReadSpareContext(t.Context(), buf, 1); err != nil || string(buf) != "123" || !spare.SpareReady() || spare.SpareService() != "service" {
 		t.Fatalf("spare read: %q %v", buf, err)
 	}
 	media.MediaSource = inner
-	if spare := wrapKindMediaSource(media, "other").(core.SpareReader); spare.SpareReady() || !errors.Is(spare.ReadSpareContext(t.Context(), buf, 1), core.ErrNotAvailable) {
+	if spare := wrapKindMediaSource(media, "other").(core.SpareReader); spare.SpareReady() || spare.SpareService() != "" || !errors.Is(spare.ReadSpareContext(t.Context(), buf, 1), core.ErrNotAvailable) {
 		t.Fatal("a source without spare reads has them")
 	}
 	plain := wrapKindMediaSource(media, "other").(core.HeldReaderAt)

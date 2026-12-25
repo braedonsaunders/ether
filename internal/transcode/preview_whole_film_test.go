@@ -1,0 +1,292 @@
+package transcode
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// wholeRig is a store that may ask the service of what plays.
+type wholeRig struct {
+	*aheadRig
+	busy   map[string]bool // plays that need their source
+	answer func(ctx context.Context, at time.Duration) (asked bool, err error)
+	from   []string // whose link each frame came through
+}
+
+func inWholeBubble(t *testing.T, nearby time.Duration, test func(*testing.T, *wholeRig)) {
+	t.Helper()
+	w := &wholeRig{busy: map[string]bool{}}
+	inAheadBubble(t, func(o *ThumbOptions) {
+		o.Ahead.Spacing, o.Ahead.WholeFilm = nearby, time.Minute
+		o.Ahead.SpareReady = func(input string) bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return !w.busy[strings.TrimPrefix(input, "http://127.0.0.1/")]
+		}
+		o.Ahead.SpareInput = func(ctx context.Context, input string, at time.Duration) (string, func(), bool, error) {
+			w.mu.Lock()
+			w.opened, w.began = append(w.opened, at), append(w.began, time.Now())
+			w.from = append(w.from, strings.TrimPrefix(input, "http://127.0.0.1/"))
+			answer := w.answer
+			w.mu.Unlock()
+			if answer != nil {
+				if asked, err := answer(ctx, at); err != nil {
+					return "", nil, asked, err
+				}
+			}
+			return "http://127.0.0.1/clip", func() {}, true, nil
+		}
+	}, func(t *testing.T, r *aheadRig) {
+		w.aheadRig = r
+		test(t, w)
+	})
+}
+
+func minutes(at ...int) (out []int) {
+	for _, m := range at {
+		out = append(out, m*60)
+	}
+	return out
+}
+
+func TestWholeFilm(t *testing.T) {
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		if !r.thumbs.TrickplayAhead() {
+			t.Error("wants no reports")
+		}
+		r.arrive(0, 10, 60) // without the other setting that says nothing
+		src := r.source("film", 16*time.Minute)
+		r.report(src, 7*time.Minute)
+		r.through()
+		r.made("the whole film", minutes(10, 0, 5, 15, 7, 8, 6, 9, 4, 11, 3, 12, 2, 13, 1, 14)...)
+		if bif, ok := r.thumbs.TrickplayBIF("film"); !ok || len(bif) == 0 {
+			t.Error("no index although each minute has a frame")
+		}
+		if state, _ := r.thumbs.TrickplayState("film", src.Info.Duration); state.Generating {
+			t.Error("apps must not wait for these")
+		}
+		if r.looks != 0 {
+			t.Errorf("%d looks at what is here", r.looks)
+		}
+	})
+}
+
+// What is here costs nothing, so it goes first.
+func TestWholeFilmAfterWhatIsHere(t *testing.T) {
+	inWholeBubble(t, 10*time.Second, func(t *testing.T, r *wholeRig) {
+		r.arrive(0, 10, 20)
+		src := r.source("film", 4*time.Minute)
+		r.report(src, 0)
+		r.through()
+		r.made("both", 0, 10, 20, 60, 120, 180)
+		if n := len(r.from); n != 3 {
+			t.Errorf("the service was asked for %d frames, want 3", n)
+		}
+		r.arrive(30, 60)
+		r.through()
+		r.made("more is here", 30)
+	})
+}
+
+func TestWholeFilmWaitsForLeave(t *testing.T) {
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		src := r.source("film", 2*time.Minute)
+		r.set(func() { r.refused = true })
+		r.report(src, 0)
+		r.through()
+		r.made("no room")
+		r.set(func() { r.refused, r.busy["film"] = false, true })
+		r.through()
+		r.made("a play that needs its source")
+		r.set(func() { r.busy["film"] = false })
+		r.through()
+		r.made("both free", 0, 60)
+	})
+	for name, change := range map[string]func(*wholeRig){
+		"switched off":      func(r *wholeRig) { r.thumbs.SetPreviewAhead(0, 0) },
+		"off the grid":      func(r *wholeRig) { r.thumbs.SetPreviewAhead(0, 65*time.Second) },
+		"seek previews off": func(r *wholeRig) { r.thumbs.SetPreviewEnabled(false) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+				change(r)
+				r.report(r.source("film", 2*time.Minute), 0)
+				if r.working() || r.thumbs.TrickplayAhead() {
+					t.Error("still at work")
+				}
+				r.made(name)
+			})
+		})
+	}
+}
+
+// The service is asked twice for a mark at most, and no more for a film that
+// gave nothing four times in a row.
+func TestWholeFilmGivesUp(t *testing.T) {
+	refused := errors.New("refused")
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		r.answer = func(context.Context, time.Duration) (bool, error) { return true, refused }
+		src := r.source("film", 6*time.Minute)
+		r.report(src, 0)
+		r.through()
+		r.made("four in a row", minutes(0, 5, 1, 2)...)
+		r.report(src, time.Minute)
+		r.through()
+		r.made("over in this play")
+		r.thumbs.CancelTrickplay("film")
+		r.report(src, 0)
+		r.through()
+		r.made("the next play", minutes(0, 5, 1, 2)...)
+	})
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		r.answer = func(_ context.Context, at time.Duration) (bool, error) {
+			if at == 2*time.Minute || at == 0 {
+				return true, refused
+			}
+			return true, nil
+		}
+		r.report(r.source("film", 4*time.Minute), 0)
+		r.through()
+		r.made("a second try at the end", minutes(0, 1, 2, 3, 0, 2)...)
+	})
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		asked := true
+		r.answer = func(_ context.Context, at time.Duration) (bool, error) {
+			if at == 0 {
+				return asked, context.Canceled
+			}
+			return true, nil
+		}
+		r.set(func() { asked = false })
+		r.report(r.source("film", 2*time.Minute), 0)
+		time.Sleep(10*aheadIdle + time.Second)
+		synctest.Wait()
+		if got := r.take(); len(got) < 5 {
+			t.Errorf("gave way before it asked, and tried %d times only", len(got))
+		}
+		r.set(func() { asked = true })
+		r.through()
+		r.through()
+		r.through()
+		r.made("gave way twice", minutes(0, 1, 0)...)
+	})
+}
+
+// Who asks for a frame waits for no other, and the request that was cut short
+// for him counts.
+func TestWholeFilmGivesWay(t *testing.T) {
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		waits := 0
+		r.answer = func(ctx context.Context, at time.Duration) (bool, error) {
+			r.set(func() { waits++ })
+			<-ctx.Done()
+			return true, ctx.Err()
+		}
+		src := r.source("film", 3*time.Minute)
+		r.report(src, 0)
+		r.until("a request", 10*time.Millisecond, func() bool { return waits == 1 })
+		began := time.Now()
+		r.request(src, 2*time.Minute)
+		if took := time.Since(began); took > r.slow+10*time.Millisecond {
+			t.Errorf("who asked waited %s", took)
+		}
+		r.until("the next request", 10*time.Millisecond, func() bool { return waits == 2 })
+		r.set(func() { r.refused = true })
+		time.Sleep(aheadWatch)
+		synctest.Wait()
+		r.set(func() { r.refused, r.answer = false, nil })
+		r.through()
+		r.made("each cut short once", minutes(0, 1, 0, 1)...)
+	})
+}
+
+// Leave can come at any moment and go again, so the worker looks often.
+func TestWholeFilmLooksForLeave(t *testing.T) {
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		r.set(func() { r.busy["film"] = true })
+		r.report(r.source("film", time.Minute), 0)
+		time.Sleep(3*aheadLeave + time.Millisecond)
+		r.set(func() { r.busy["film"] = false })
+		time.Sleep(aheadLeave)
+		synctest.Wait()
+		if n := len(r.take()); n != 1 {
+			t.Errorf("%d frames soon after it had leave, want 1", n)
+		}
+	})
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		r.answer = func(context.Context, time.Duration) (bool, error) { return false, context.Canceled }
+		r.report(r.source("film", time.Minute), 0)
+		time.Sleep(time.Millisecond) // its arrival cuts the first rest short
+		synctest.Wait()
+		r.take()
+		time.Sleep(3 * aheadLeave)
+		synctest.Wait()
+		if n := len(r.take()); n != 3 {
+			t.Errorf("gave way, and tried %d times more, want 3", n)
+		}
+	})
+}
+
+// Waiting for the service is no work: the server rests for the decoder alone.
+func TestWholeFilmRest(t *testing.T) {
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		r.answer = func(context.Context, time.Duration) (bool, error) {
+			time.Sleep(time.Hour)
+			return true, nil
+		}
+		r.report(r.source("film", 2*time.Minute), 0)
+		r.through()
+		if len(r.began) != 2 || r.began[1].Sub(r.began[0]) != time.Hour+(1+aheadRest)*r.slow {
+			t.Errorf("began at %v", r.began)
+		}
+	})
+}
+
+// Two viewers of one copy: the frames come through the one whose play is well,
+// and neither ends them for the other.
+func TestWholeFilmOfTwoViewers(t *testing.T) {
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		gone := map[string]bool{}
+		viewer := func(name string) core.TrickplaySource {
+			src := r.source("film", 6*time.Minute)
+			src.InputURL = "http://127.0.0.1/" + name
+			src.Current = func() bool {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				return !gone[name]
+			}
+			return src
+		}
+		a, b := viewer("a"), viewer("b")
+		one := func(name string) {
+			t.Helper()
+			r.until("one more frame", 100*time.Millisecond, func() bool { return len(r.from) != 0 })
+			r.set(func() {
+				if r.from[0] != name {
+					t.Errorf("asked through %s, want %s", r.from[0], name)
+				}
+				r.from = nil
+			})
+		}
+		r.set(func() { r.busy["a"], r.busy["b"] = true, true })
+		r.report(b, 0)
+		r.report(a, 0)
+		r.set(func() { delete(r.busy, "b") })
+		one("b") // a, who came last, is paused
+		r.set(func() { delete(r.busy, "a") })
+		one("a")
+		r.set(func() { gone["a"] = true })
+		one("b")
+		r.set(func() { gone["b"] = true })
+		time.Sleep(aheadIdle)
+		if r.working() {
+			t.Error("goes on without a viewer")
+		}
+	})
+}

@@ -272,6 +272,12 @@ type HTTPSession interface {
 	ServeHTTP(w http.ResponseWriter, r *http.Request)
 }
 
+// SeekTracker is a conversion that says when it last began to read its source
+// at another place.
+type SeekTracker interface {
+	SeekAt() time.Time
+}
+
 // HLSSession is one running ffmpeg remux or transcode producing HLS (or
 // DASH; see DASHSession).
 type HLSSession interface {

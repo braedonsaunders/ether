@@ -40,9 +40,9 @@ type spareRig struct {
 	play   func(w http.ResponseWriter, req *http.Request) (answered bool) // sees the film's own requests
 }
 
-func newSpareRig(t *testing.T, provider string) *spareRig {
+func newSpareRig(t *testing.T, provider string, more ...string) *spareRig {
 	t.Helper()
-	h := newHarness(t, 64*testBlock, provider)
+	h := newHarness(t, 64*testBlock, append([]string{provider}, more...)...)
 	h.cacheEverywhere(testHash)
 	r := &spareRig{engineRig: &engineRig{harness: h, inner: &fakeInner{}, rel: torrentRelease("rel-e")}}
 	r.media.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -271,18 +271,20 @@ func TestSpareReadChangesNothingForThePlay(t *testing.T) {
 		}{
 			{name: "served"},
 			{name: "too many requests", answer: answerWith(429, ""), pause: sparePause},
+			{name: "too many requests, with a short time", answer: answerWith(429, "", "Retry-After", "1"), pause: sparePause},
 			{name: "too many requests, with a time", answer: answerWith(429, "", "Retry-After", "3600"), pause: time.Hour},
 			{name: "unavailable", answer: answerWith(503, "busy"), pause: sparePause},
 			{name: "unavailable, with a time", answer: answerWith(503, "", "Retry-After", "3600"), pause: time.Hour},
-			{name: "server error", answer: answerWith(500, ""), pause: sparePause},
-			{name: "nothing", answer: answerWith(204, ""), pause: sparePause},
-			{name: "forbidden", answer: answerWith(403, "no"), pause: sparePause},
-			{name: "not found", answer: answerWith(404, ""), pause: sparePause},
-			{name: "a page", answer: answerWith(200, "<html>", "Content-Type", "text/html"), pause: sparePause},
-			{name: "another range", answer: answerWith(206, strings.Repeat("x", testBlock), "Content-Range", fmt.Sprintf("bytes 0-%d/%d", testBlock-1, 64*testBlock)), pause: sparePause},
-			{name: "cut off", answer: answerFirst(abort), pause: sparePause},
-			{name: "connection reset", answer: reset, pause: sparePause},
-			{name: "connection refused", host: nobody, pause: sparePause},
+			{name: "server error", answer: answerWith(500, ""), pause: spareRetry},
+			{name: "nothing", answer: answerWith(204, ""), pause: spareRetry},
+			{name: "forbidden", answer: answerWith(403, "no"), pause: spareRetry},
+			{name: "not found", answer: answerWith(404, ""), pause: spareRetry},
+			{name: "a page", answer: answerWith(200, "<html>", "Content-Type", "text/html"), pause: spareRetry},
+			{name: "another range", answer: answerWith(206, strings.Repeat("x", testBlock), "Content-Range", fmt.Sprintf("bytes 0-%d/%d", testBlock-1, 64*testBlock)), pause: spareRetry},
+			{name: "cut off", answer: answerFirst(abort), pause: spareRetry},
+			{name: "a time beside another answer", answer: answerWith(403, "", "Retry-After", "600"), pause: 10 * time.Minute},
+			{name: "connection reset", answer: reset, pause: spareRetry},
+			{name: "connection refused", host: nobody, pause: spareRetry},
 		} {
 			t.Run(provider+"/"+c.name, func(t *testing.T) {
 				t.Parallel()
@@ -334,7 +336,7 @@ func TestSpareReadChangesNothingForThePlay(t *testing.T) {
 				if provider == config.DebridTorBox && c.name == "too many requests" {
 					want = torBoxHostCooldown // it names no end, and this is the longest one seen
 				}
-				if left := r.eng.spare.until[key].Sub(now); want == 0 && left > 0 || want > 0 && (left > want || left < want-time.Minute) {
+				if left := r.eng.spare.pauses[key].until.Sub(now); want == 0 && left > 0 || want > 0 && (left > want || left < want-20*time.Second) {
 					t.Errorf("spare reads pause for %v, want %v", left, want)
 				}
 				if want > 0 {
@@ -845,6 +847,46 @@ func TestSpareReadsInTorBoxMinute(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestSpareReadPauses(t *testing.T) {
+	const no = 7 * time.Minute
+	var r spareReads
+	now := time.Unix(1000, 0)
+	for i, c := range []struct {
+		served bool
+		no     time.Duration
+		want   time.Duration
+	}{
+		{want: spareRetry}, {want: 2 * spareRetry}, {want: 4 * spareRetry}, {want: 8 * spareRetry}, {want: sparePause}, {want: sparePause},
+		{no: no, want: no}, {want: sparePause},
+		{served: true}, {want: spareRetry},
+		{served: true}, {no: no, want: no}, {want: spareRetry},
+	} {
+		if c.served {
+			r.served("a")
+		} else {
+			r.failed("a", now, c.no)
+		}
+		if c.want > 0 && !r.paused("a", now.Add(c.want-1)) || r.paused("a", now.Add(c.want)) || r.paused("b", now) {
+			t.Errorf("%d: until %v, want %v", i, r.pauses["a"].until.Sub(now), c.want)
+		}
+		now = now.Add(c.want)
+	}
+}
+
+// All accounts of a service come from this server's one address.
+func TestSpareService(t *testing.T) {
+	r := newSpareRig(t, config.DebridRealDebrid, config.DebridRealDebrid, config.DebridTorBox)
+	want := r.src.SpareService()
+	for id, same := range map[string]bool{config.DebridRealDebrid + "-1": true, config.DebridTorBox + "-2": false} {
+		r.src.f.mu.Lock()
+		r.src.f.pl.Provider = id
+		r.src.f.mu.Unlock()
+		if got := r.src.SpareService(); want == "" || (got == want) != same {
+			t.Errorf("%s: %q beside %q", id, got, want)
+		}
 	}
 }
 

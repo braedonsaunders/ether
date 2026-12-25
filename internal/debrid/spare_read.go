@@ -33,7 +33,8 @@ import (
 const (
 	spareTimeout = 20 * time.Second
 	spareWatch   = 100 * time.Millisecond // between two looks whether a read in work may go on
-	sparePause   = 5 * time.Minute        // after any failure, unless the service names more
+	sparePause   = 5 * time.Minute        // after the service has said no, unless it names more
+	spareRetry   = 30 * time.Second       // after any other failure, twice as long after each up to sparePause
 	// Nobody waits for a spare read, so it keeps to a longer time than a play would.
 	sparePauseLimit = 24 * time.Hour
 	// So many places stay with the plays beside a spare read: a play can send
@@ -49,8 +50,13 @@ type spareReads struct {
 
 	active atomic.Pointer[spareLease] // there is one at a time
 
-	mu    sync.Mutex
-	until map[string]time.Time // pauses by mediaRoute key
+	mu     sync.Mutex
+	pauses map[string]sparePauses // by mediaRoute key
+}
+
+type sparePauses struct {
+	until time.Time
+	last  time.Duration // since the latest good read
 }
 
 type spareReadKey struct{}
@@ -63,18 +69,29 @@ func isSpareRead(ctx context.Context) bool {
 func (r *spareReads) paused(key string, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return now.Before(r.until[key])
+	return now.Before(r.pauses[key].until)
 }
 
-func (r *spareReads) pause(key string, until time.Time) {
+// failed keeps spare reads away for a while. no is how long the service itself
+// wants to be left alone, 0 when the read failed in another way.
+func (r *spareReads) failed(key string, now time.Time, no time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.until == nil {
-		r.until = make(map[string]time.Time)
+	if r.pauses == nil {
+		r.pauses = make(map[string]sparePauses)
 	}
-	if until.After(r.until[key]) {
-		r.until[key] = until
+	p := r.pauses[key]
+	if no == 0 {
+		p.last = min(max(2*p.last, spareRetry), sparePause)
 	}
+	p.until = now.Add(max(no, p.last))
+	r.pauses[key] = p
+}
+
+func (r *spareReads) served(key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.pauses, key)
 }
 
 func (r *spareReads) begin(stop context.CancelFunc) *spareLease {
@@ -278,6 +295,12 @@ func (e *Engine) spareRoomAt(provider, raw string) bool {
 	return ok
 }
 
+// SpareService implements core.SpareReader.
+func (s *httpSource) SpareService() string {
+	link, _, _ := s.f.linkSnapshot()
+	return s.f.e.mediaRoute(link.Provider).key
+}
+
 // SpareReady implements core.SpareReader.
 func (s *httpSource) SpareReady() bool {
 	link, ok := s.f.spareLink()
@@ -333,8 +356,10 @@ func (s *httpSource) ReadSpareContext(ctx context.Context, p []byte, off int64) 
 			}
 		}
 	}()
-	named, err := e.fetchSpare(ctx, lease, link, p, off)
+	service := e.mediaRoute(link.Provider).key
+	no, err := e.fetchSpare(ctx, lease, link, p, off)
 	if err == nil {
+		e.spare.served(service)
 		return nil
 	}
 	if lease.ended() || errors.Is(ctx.Err(), context.Canceled) {
@@ -344,11 +369,7 @@ func (s *httpSource) ReadSpareContext(ctx context.Context, p []byte, off int64) 
 		}
 		return core.ErrNotAvailable
 	}
-	until := e.now().Add(sparePause)
-	if named.After(until) {
-		until = named
-	}
-	e.spare.pause(e.mediaRoute(link.Provider).key, until)
+	e.spare.failed(service, e.now(), no)
 	return err
 }
 
@@ -363,9 +384,9 @@ func (t hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.next.RoundTrip(req)
 }
 
-// fetchSpare sends the one request. With an error it returns until when the
-// service wants to be left alone, if it says so.
-func (e *Engine) fetchSpare(ctx context.Context, lease *spareLease, link Payload, p []byte, off int64) (named time.Time, err error) {
+// fetchSpare sends the one request. With an error it returns how long the
+// service wants to be left alone, 0 if it did not say no.
+func (e *Engine) fetchSpare(ctx context.Context, lease *spareLease, link Payload, p []byte, off int64) (no time.Duration, err error) {
 	ctx = core.WithUnattendedMedia(core.WithReadOrigin(ctx, "preview.spare", "thumbnails of the whole film"))
 	ctx = e.svc.withProviderLinkDNS(e.providerMediaContext(ctx, link.Provider, link.URL), link, link.URL)
 	ctx = context.WithValue(ctx, spareReadKey{}, lease)
@@ -375,7 +396,7 @@ func (e *Engine) fetchSpare(ctx context.Context, lease *spareLease, link Payload
 	start, end, size := link.wireRange(off, off+int64(len(p))-1)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
 	if err != nil {
-		return named, fmt.Errorf("debrid: bad media URL: %w", core.ErrSourceUnavailable)
+		return no, fmt.Errorf("debrid: bad media URL: %w", core.ErrSourceUnavailable)
 	}
 	var hop *http.Request // the latest, as redirects make more
 	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
@@ -396,21 +417,25 @@ func (e *Engine) fetchSpare(ctx context.Context, lease *spareLease, link Payload
 	client.Transport = hopTransport{client.Transport, func(req *http.Request) { hop = req }}
 	resp, err := e.doMediaRequest(client, req)
 	if err != nil {
-		return named, fmt.Errorf("debrid: media request: %w: %w", core.ErrSourceUnavailable, err)
+		return no, fmt.Errorf("debrid: media request: %w: %w", core.ErrSourceUnavailable, err)
 	}
 	body := newStallBody(resp.Body, e.stall, func() { resp.Body.Close() }, func() {})
 	defer body.Close()
 	if resp.StatusCode != http.StatusPartialContent {
-		if after, ok := retryafter.Parse(resp.Header.Get("Retry-After"), e.now(), sparePauseLimit); ok {
-			named = e.now().Add(after)
-		} else if torBox && resp.StatusCode == http.StatusTooManyRequests {
-			named = e.now().Add(torBoxHostCooldown)
+		after, named := retryafter.Parse(resp.Header.Get("Retry-After"), e.now(), sparePauseLimit)
+		switch {
+		case named:
+			no = max(after, sparePause)
+		case torBox && resp.StatusCode == http.StatusTooManyRequests:
+			no = torBoxHostCooldown
+		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable:
+			no = sparePause
 		}
-		return named, fmt.Errorf("debrid: HTTP %d: %w", resp.StatusCode, core.ErrSourceUnavailable)
+		return no, fmt.Errorf("debrid: HTTP %d: %w", resp.StatusCode, core.ErrSourceUnavailable)
 	}
 	if err := checkPartialResponse(resp, start, end, size); err != nil {
-		return named, err
+		return no, err
 	}
 	_, err = io.ReadFull(body, p)
-	return named, err
+	return no, err
 }

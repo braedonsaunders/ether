@@ -142,7 +142,10 @@ func (m *Manager) previewClip(ctx context.Context, g *generation, at time.Durati
 	if !ok {
 		return nil, core.ErrNotAvailable
 	}
-	clip, err := m.readPreviewClip(ctx, g, point, end, index.points[0].Offset, index.source == core.KeyframeIndexMP4SIDX)
+	// The debrid cache fetches whole blocks, so the rest of the last one costs
+	// nothing and often holds the end of a longer frame.
+	blocks := g.res != nil && debrid.IsPayload(g.res.NZB)
+	clip, err := m.readPreviewClip(ctx, g, index, point, end, blocks, m.readPreviewSpan)
 	if errors.Is(err, errPreviewLayout) {
 		g.preview.noteOdd()
 		m.log.Debug("seek preview frame left to a container seek", "session", g.sess.id, "at", at, "offset", point.Offset)
@@ -150,7 +153,10 @@ func (m *Manager) previewClip(ctx context.Context, g *generation, at time.Durati
 	return clip, err
 }
 
-func (m *Manager) readPreviewClip(ctx context.Context, g *generation, point IndexPoint, end, first int64, mp4 bool) (clip []byte, err error) {
+// previewReader reads one range. With an error it returns what came before it.
+type previewReader func(ctx context.Context, g *generation, off, length int64) ([]byte, error)
+
+func (m *Manager) readPreviewClip(ctx context.Context, g *generation, index previewIndex, point IndexPoint, end int64, blocks bool, read previewReader) (clip []byte, err error) {
 	started := time.Now()
 	// The bytes come from strangers. A layout nobody has thought of costs a
 	// picture, not the server.
@@ -160,23 +166,20 @@ func (m *Manager) readPreviewClip(ctx context.Context, g *generation, point Inde
 			clip, err = nil, errPreviewLayout
 		}
 	}()
-	head, err := m.readPreviewHead(ctx, g, first, mp4)
+	head, err := g.readPreviewHead(ctx, index, read)
 	if err != nil {
 		return nil, err
 	}
 	limit := min(end-point.Offset, previewReadBudget)
 	guess := g.preview.guess()
 	need := previewNeed{end: guess}
-	blocks := g.res != nil && debrid.IsPayload(g.res.NZB)
 	var data []byte
 	for reads := 1; reads <= 2; reads++ {
 		stop := point.Offset + need.end
 		if blocks {
-			// The debrid cache fetches whole blocks, so the rest of the last
-			// one costs nothing and often holds the end of a longer frame.
 			stop += (firstReadAlign - stop%firstReadAlign) % firstReadAlign
 		}
-		more, readErr := m.readPreviewSpan(ctx, g, point.Offset+int64(len(data)), min(stop-point.Offset, limit)-int64(len(data)))
+		more, readErr := read(ctx, g, point.Offset+int64(len(data)), min(stop-point.Offset, limit)-int64(len(data)))
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -227,13 +230,13 @@ func (m *Manager) readPreviewSpan(ctx context.Context, g *generation, off, lengt
 	return out.Bytes(), errors.Join(rerr, werr)
 }
 
-func (m *Manager) readPreviewHead(ctx context.Context, g *generation, first int64, mp4 bool) (*previewHead, error) {
+func (g *generation) readPreviewHead(ctx context.Context, index previewIndex, read previewReader) (*previewHead, error) {
 	g.preview.headMu.Lock()
 	defer g.preview.headMu.Unlock()
-	return g.previewHeadLocked(ctx, first, mp4, m.readPreviewSpan)
+	return g.previewHeadLocked(ctx, index.points[0].Offset, index.source == core.KeyframeIndexMP4SIDX, read)
 }
 
-func (g *generation) previewHeadLocked(ctx context.Context, first int64, mp4 bool, read func(ctx context.Context, g *generation, off, length int64) ([]byte, error)) (*previewHead, error) {
+func (g *generation) previewHeadLocked(ctx context.Context, first int64, mp4 bool, read previewReader) (*previewHead, error) {
 	if g.preview.head != nil {
 		return g.preview.head, nil
 	}

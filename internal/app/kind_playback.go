@@ -417,6 +417,12 @@ func (k *kindMediaSource) ReadHeldAtContext(ctx context.Context, p []byte, off i
 	}
 	return 0, core.ErrNotAvailable
 }
+func (k *kindMediaSource) SpareService() string {
+	if sr, ok := k.inner.(core.SpareReader); ok {
+		return sr.SpareService()
+	}
+	return ""
+}
 func (k *kindMediaSource) SpareReady() bool {
 	sr, ok := k.inner.(core.SpareReader)
 	return ok && sr.SpareReady()

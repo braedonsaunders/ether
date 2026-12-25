@@ -59,6 +59,10 @@ func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 		HeldInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 			return a.playback.HeldPreviewInput(ctx, input, at)
 		},
+		SpareReady: func(input string) bool { return a.playback.SpareReadReady(input) },
+		SpareInput: func(ctx context.Context, input string, at time.Duration) (string, func(), bool, error) {
+			return a.playback.SparePreviewInput(ctx, input, at)
+		},
 	}
 }
 

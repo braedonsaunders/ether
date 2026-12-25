@@ -1,15 +1,18 @@
 package playback
 
 import (
+	"context"
+	"errors"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Previews of parts that nobody has watched ask the film's service beside the
-// play. They wait until every play on the server is well and this one has
+// play. They wait until every play from this service is well and this one has
 // shown that its source is faster than the film.
 
 const (
@@ -18,7 +21,35 @@ const (
 	spareBlocked   = 2 * time.Second  // a read of a play that waits longer is in trouble
 	spareSpeed     = 1.25             // times the film's own rate
 	spareSpeedSpan = 6 * time.Second  // of delivery that says how fast the source is
+	spareGap       = 5 * time.Second  // from one request to the next, whatever title they are for
+	spareWatch     = 100 * time.Millisecond
 )
+
+// sparePace spaces the requests of all titles.
+type sparePace struct {
+	mu   sync.Mutex
+	last time.Time
+	gap  time.Duration
+}
+
+func (p *sparePace) wait(ctx context.Context) error {
+	p.mu.Lock()
+	timer := time.NewTimer(time.Until(p.last.Add(p.gap)))
+	p.mu.Unlock()
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (p *sparePace) began() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.last = time.Now()
+}
 
 // SpareReadReady reports that nothing on this server would miss one request to
 // the service of the title behind input. Ask again before each.
@@ -32,57 +63,180 @@ func (m *Manager) SpareReadReady(input string) bool {
 	return ok && m.playsAreWell(g) && src.SpareReady()
 }
 
-// playsAreWell reports that every play on the server is proved well, and that
+// SparePreviewInput offers the indexed keyframe at or before at (title time) as
+// HeldPreviewInput does, and asks the title's service for what is not here:
+// once for the frame, once more when that was too short, and for the title's
+// setup if nobody has read it yet. Each request keeps the pace and is sent only
+// while SpareReadReady. asked reports that one was sent. The error is
+// context.Canceled when the reads gave way to something else.
+func (m *Manager) SparePreviewInput(ctx context.Context, input string, at time.Duration) (url string, release func(), asked bool, err error) {
+	g := m.generationFor(input)
+	if g == nil || !g.acquire() {
+		return "", nil, false, core.ErrNotAvailable
+	}
+	defer g.release()
+	reading, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if g.ctx != nil {
+		defer context.AfterFunc(g.ctx, cancel)()
+	}
+	read := func(ctx context.Context, g *generation, off, length int64) ([]byte, error) {
+		if held, ok := g.src.(core.HeldReaderAt); ok && held.HeldFrom(off, length) >= length {
+			if data, err := readHeldSpan(ctx, g, off, length); err == nil {
+				return data, nil
+			}
+		}
+		data, sent, err := m.readSpareSpan(ctx, input, g, off, length)
+		asked = asked || sent
+		return data, err
+	}
+	index := g.previewIndex()
+	off, length, ok := index.heldSpan(at)
+	if !ok {
+		return "", nil, false, core.ErrNotAvailable
+	}
+	if index.source == core.KeyframeIndexMP4STSS {
+		sample, err := read(reading, g, off, length)
+		if err != nil {
+			return "", nil, asked, err
+		}
+		url, _, release, err = m.scopedBackgroundInput(ctx, input, sample, off, previewReadBudget, false, false, false)
+		return url, release, asked, err
+	}
+	if index.source != core.KeyframeIndexMKVCues && index.source != core.KeyframeIndexMP4SIDX || g.preview.isOdd() {
+		return "", nil, false, core.ErrNotAvailable
+	}
+	point, end, _ := index.at(at)
+	clip, err := m.readPreviewClip(reading, g, index, point, end, false, read)
+	if err != nil {
+		return "", nil, asked, err
+	}
+	url, release, err = m.newPreviewInput(ctx, input, clip)
+	return url, release, asked, err
+}
+
+// readSpareSpan is one request to the title's service.
+func (m *Manager) readSpareSpan(ctx context.Context, input string, g *generation, off, length int64) (data []byte, sent bool, err error) {
+	src, ok := g.src.(core.SpareReader)
+	if !ok {
+		return nil, false, core.ErrNotAvailable
+	}
+	if err := m.sparePace.wait(ctx); err != nil {
+		return nil, false, err
+	}
+	if !m.SpareReadReady(input) {
+		return nil, false, context.Canceled
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		tick := time.NewTicker(spareWatch)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if !m.playsAreWell(g) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	g.backgroundRequests.Add(1)
+	defer g.backgroundRequests.Add(-1)
+	m.sparePace.began()
+	data = make([]byte, length)
+	began := time.Now()
+	err = src.ReadSpareContext(ctx, data, off)
+	m.log.Debug("spare read", "release", g.releaseID(), "offset", off, "bytes", length, "elapsed", time.Since(began), "err", err)
+	switch {
+	case errors.Is(err, core.ErrNotAvailable):
+		return nil, false, context.Canceled // something else was quicker
+	case err != nil:
+		return nil, true, err
+	}
+	g.backgroundReadBytes.Add(length)
+	return data, true, nil
+}
+
+// playsAreWell reports that every play from the service of g is well, and that
 // the one of g could do without its source for a moment.
 func (m *Manager) playsAreWell(g *generation) bool {
-	reports, ok := g.src.(core.SourceDeliveryReporter)
-	film := mediaBps(g.infoSnapshot(), g.src.Size())
-	if !ok || film <= 0 {
+	src, ok := g.src.(core.SpareReader)
+	delivery, film, measured := g.sourceSpeed()
+	if !ok || !measured {
 		return false
 	}
-	delivery, now := reports.SourceDelivery(), m.now()
+	service, now := src.SpareService(), m.now()
 	m.mu.Lock()
-	// How a viewer of Live TV fares cannot be seen from here.
-	unknown := m.pendingN > 0 || m.pendingVersionSwitches > 0 || len(m.externalGroups) > 0
+	// What a play that is being opened will read from is not known yet.
+	opening := m.pendingN > 0 || m.pendingVersionSwitches > 0 || m.standbyActive > 0
 	sessions := slices.Collect(maps.Values(m.sessions))
 	m.mu.Unlock()
-	return !unknown && !slices.ContainsFunc(sessions, func(s *session) bool { return !m.isWell(s, now) }) &&
+	return !opening && !slices.ContainsFunc(sessions, func(s *session) bool { return !m.isWell(s, service, now) }) &&
 		g.sess.couldWait(g, now, delivery, film)
 }
 
-// isWell reports that a play has ended, or that everything that can be seen of
-// it says that it runs: its player reports, got its film from here for a while,
-// has not just skipped, and waits for nothing. What cannot be seen is not well.
-func (m *Manager) isWell(s *session, now time.Time) bool {
+// sourceSpeed is what the source has brought so far and the film's own rate.
+func (g *generation) sourceSpeed() (delivery core.SourceDelivery, film float64, measured bool) {
+	reports, ok := g.src.(core.SourceDeliveryReporter)
+	if film = mediaBps(g.infoSnapshot(), g.src.Size()); !ok || film <= 0 {
+		return delivery, film, false
+	}
+	return reports.SourceDelivery(), film, true
+}
+
+// isWell reports that a play has ended or not begun, reads from another
+// service, or runs: it got its film from here for a while, has not just skipped,
+// and waits for nothing. A player that says nothing is judged by its reads.
+func (m *Manager) isWell(s *session, service string, now time.Time) bool {
 	var output core.HLSSession
 	if m.deps.HLSLookup != nil {
 		output, _ = m.deps.HLSLookup(s.id)
 	}
 	var skipped time.Time // by the encoder, which reads elsewhere from then on
-	if output != nil {
-		buffer, ok := output.(core.RecoveryBufferSource)
-		if !ok {
-			return false
-		}
-		skipped = buffer.RecoveryBuffer().SeekAt
+	switch output := output.(type) {
+	case core.RecoveryBufferSource:
+		skipped = output.RecoveryBuffer().SeekAt
+	case core.SeekTracker:
+		skipped = output.SeekAt()
+	}
+	g := s.current()
+	var delivery core.SourceDelivery
+	var film float64
+	var elsewhere, measured bool
+	if g != nil {
+		src, ok := g.src.(core.SpareReader)
+		elsewhere = !ok || src.SpareService() != service
+		delivery, film, measured = g.sourceSpeed()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.stoppedBySurface || s.awayReleased || !s.stopAt.IsZero() {
 		return true
 	}
-	g := s.cur
-	if g == nil || s.preparedOnly || s.switchFrom != "" || s.decisionPending.Load() || s.failingOver.Load() || s.directBitrateRestart.Load() {
+	if g == nil || s.cur != g {
 		return false
 	}
-	if s.viewerState != "playing" && s.viewerState != "paused" || now.Sub(s.viewerAt) > viewerReportGap || s.viewing.watched < spareWatched {
+	if elsewhere || s.onlyPrepared() {
+		return true
+	}
+	if s.preparedOnly || s.switchFrom != "" || s.decisionPending.Load() || s.failingOver.Load() || s.directBitrateRestart.Load() ||
+		s.requiresRemux || s.inputFailureReason != "" {
+		return false
+	}
+	silent := s.silent(now)
+	if silent && now.Sub(s.startedAt) < spareWatched ||
+		!silent && (s.viewerState != "playing" && s.viewerState != "paused" || s.viewing.watched < spareWatched) {
 		return false
 	}
 	// A player that reads from the service itself has bytes nobody here can see.
 	if s.mediaBytes.Load() == 0 || s.redirect.pending() || s.redirect.delivered() {
 		return false
 	}
-	if output == nil && s.decision != core.DecisionDirectPlay {
+	if output == nil && s.decision != core.DecisionDirectPlay && s.viewerState != "paused" {
 		return false
 	}
 	if now.Before(skipped.Add(m.opts.SpeedGrace)) || now.Before(s.directFillUntil) || s.exp.loading(now, s.exp.lastPos) {
@@ -97,6 +251,9 @@ func (m *Manager) isWell(s *session, now time.Time) bool {
 	}
 	s.speedMu.Lock()
 	defer s.speedMu.Unlock()
+	if silent && measured && !s.sourceIsFast(now, delivery, film) {
+		return false
+	}
 	if read := g.reads.oldest(now); read != nil {
 		// A direct read that does not go on where the last one ended is a skip
 		// that has nothing yet.
@@ -106,6 +263,29 @@ func (m *Manager) isWell(s *session, now time.Time) bool {
 	}
 	return !now.Before(s.graceUntil) && s.encoderSlowChecks == 0 &&
 		s.slowChecks == 0 && s.slowBlockedSince.IsZero() && s.deliverySlowChecks.slowChecks == 0 && s.deliverySlowChecks.slowBlockedSince.IsZero()
+}
+
+// silent reports a play whose player has not said lately how it fares. The
+// caller holds s.mu.
+func (s *session) silent(now time.Time) bool {
+	return now.Sub(s.viewerAt) > viewerReportGap
+}
+
+// onlyPrepared reports a title that nobody has asked anything of and that
+// reads nothing now. Its first request ends a spare read. The caller holds s.mu.
+func (s *session) onlyPrepared() bool {
+	g := s.cur
+	if !s.preparedOnly || g == nil || s.switchFrom != "" || s.decisionPending.Load() || s.viewerState != "" ||
+		s.firstMediaRequestSeen || s.mediaBytes.Load() != 0 || s.activeReads.Load() != 0 {
+		return false
+	}
+	select {
+	case <-g.indexReady:
+	default:
+		return false
+	}
+	reports, ok := g.src.(core.SourceDeliveryReporter)
+	return !(ok && reports.SourceDelivery().InFlight > 0) && g.reads.none() && g.backgroundRequests.Load() == 0 && !s.warm.reading()
 }
 
 // retries reports a direct read that failed and is about to be tried again.
@@ -119,11 +299,17 @@ func (g *generation) retries() bool {
 func (s *session) couldWait(g *generation, now time.Time, delivery core.SourceDelivery, film float64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cur != g || !s.readAheadHolderLocked() || s.viewerState != "playing" {
+	if s.cur != g || !s.readAheadHolderLocked() || s.viewerState != "playing" && (s.viewerState == "paused" || !s.silent(now)) {
 		return false
 	}
 	s.speedMu.Lock()
 	defer s.speedMu.Unlock()
+	return s.sourceIsFast(now, delivery, film)
+}
+
+// sourceIsFast reports that the source brought the film faster than it plays.
+// The caller holds s.speedMu.
+func (s *session) sourceIsFast(now time.Time, delivery core.SourceDelivery, film float64) bool {
 	s.delivery.record(delivery, now)
 	base := s.delivery.samples[0]
 	if now.Sub(base.at) < spareSpeedSpan {

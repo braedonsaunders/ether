@@ -38,7 +38,8 @@ func TestAheadOrder(t *testing.T) {
 	}{
 		{"nothing", nil, nil, 0},
 		{"whole minutes first", sec(0, 10, 20, 30, 40, 50, 60, 70, 120), sec(0, 60, 120, 10, 20, 30, 40, 50, 70), 0},
-		{"nearest first, behind the viewer too", sec(0, 60, 120, 180, 240), sec(120, 180, 60, 240, 0), 130 * time.Second},
+		{"nearest first, behind the viewer too", sec(60, 120, 180, 240), sec(120, 180, 60, 240), 130 * time.Second},
+		{"tenth minutes, then fifth ones", sec(0, 60, 300, 310, 540, 600, 900, 1200), sec(600, 0, 1200, 300, 900, 540, 60, 310), 500 * time.Second},
 		{"in front at the same distance", sec(100, 110, 130, 140), sec(130, 110, 140, 100), 120 * time.Second},
 	} {
 		got := slices.Clone(c.missing)
@@ -385,14 +386,14 @@ func TestAheadOffCostsNothing(t *testing.T) {
 		off("off")
 
 		// On during a play, from the next report on.
-		r.thumbs.SetPreviewAhead(time.Minute)
+		r.thumbs.SetPreviewAhead(time.Minute, 0)
 		r.report(src, 0)
 		r.through()
 		r.made("every minute", 0, 60)
-		r.thumbs.SetPreviewAhead(30 * time.Second)
+		r.thumbs.SetPreviewAhead(30*time.Second, 0)
 		r.through()
 		r.made("every 30 seconds", 30)
-		r.thumbs.SetPreviewAhead(0)
+		r.thumbs.SetPreviewAhead(0, 0)
 		if r.working() || len(r.frames("film")) != 3 {
 			t.Errorf("%d frames after it was switched off, want 3", len(r.frames("film")))
 		}
@@ -400,7 +401,7 @@ func TestAheadOffCostsNothing(t *testing.T) {
 
 		// Without seek previews the setting does nothing.
 		r.thumbs.SetPreviewEnabled(false)
-		r.thumbs.SetPreviewAhead(10 * time.Second)
+		r.thumbs.SetPreviewAhead(10*time.Second, 0)
 		off("seek previews off")
 		r.thumbs.SetPreviewEnabled(true)
 		r.report(src, 0)
@@ -411,7 +412,7 @@ func TestAheadOffCostsNothing(t *testing.T) {
 
 		// A spacing between the cells of the sheets would make frames nobody finds.
 		r.thumbs.SetPreviewEnabled(true)
-		r.thumbs.SetPreviewAhead(15 * time.Second)
+		r.thumbs.SetPreviewAhead(15*time.Second, 0)
 		off("off the grid")
 	})
 }
@@ -502,7 +503,7 @@ func TestAheadEndsAtOnce(t *testing.T) {
 	}{
 		{"last viewer stopped", func(r *aheadRig) { r.thumbs.CancelTrickplay("film") }},
 		{"last viewer lost", func(r *aheadRig) { r.thumbs.LeaveTrickplayAhead("film") }},
-		{"switched off", func(r *aheadRig) { r.thumbs.SetPreviewAhead(0) }},
+		{"switched off", func(r *aheadRig) { r.thumbs.SetPreviewAhead(0, 0) }},
 		{"seek previews off", func(r *aheadRig) { r.thumbs.SetPreviewEnabled(false) }},
 		{"server ends", func(r *aheadRig) { _ = r.thumbs.Close() }},
 	} {
@@ -886,7 +887,7 @@ func TestAheadFramesAreNotLost(t *testing.T) {
 			// Both under the lock, so that the worker sees only the new play.
 			r.thumbs.mu.Lock()
 			r.thumbs.ahead.leaveLocked("film")
-			r.thumbs.ahead.titles["film"] = &aheadTitle{src: src, tried: map[time.Duration]bool{}}
+			r.thumbs.ahead.titles["film"] = &aheadTitle{viewers: []aheadViewer{{src: src}}, tried: map[time.Duration]bool{}}
 			r.thumbs.mu.Unlock()
 			time.Sleep(aheadSave + aheadIdle)
 			synctest.Wait()

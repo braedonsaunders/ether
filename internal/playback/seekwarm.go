@@ -239,6 +239,12 @@ func (m *Manager) WarmInput(inputURL string, from, to time.Duration) {
 	m.startWarmRange(g, "playback.seekwarm", "encoder GOP", from, to, lo, hi)
 }
 
+func (w *warmState) reading() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.active
+}
+
 // warmGenerationOpening prefetches a bounded opening byte span starting at
 // offset 0 as soon as a generation is adopted for interactive playback,
 // overlapping segment 0 retrieval with the decision -> start.m3u8 round trip.

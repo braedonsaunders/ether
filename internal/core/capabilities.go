@@ -156,6 +156,9 @@ type HeldReaderAt interface {
 
 // SpareReader reads a source beside a play, for work that nobody waits for.
 type SpareReader interface {
+	// SpareService names the service that the source reads from now. Titles of
+	// one service share its connections, whatever account they are from.
+	SpareService() string
 	// SpareReady reports that ReadSpareContext would send its request now. It
 	// asks nobody and changes nothing.
 	SpareReady() bool
