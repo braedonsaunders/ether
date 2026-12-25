@@ -40,12 +40,31 @@ func planLiveSearch(r *http.Request, q frontend.ItemQuery) liveSearchSources {
 	}
 }
 
-func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, token, query string, sources liveSearchSources) []any {
+// liveSearchFound is what Live TV adds to a search. unnamed are the programmes
+// whose shown name is not what was typed: the guide also finds a programme by
+// the name of its episode and by its description.
+type liveSearchFound struct {
+	named, unnamed []any
+}
+
+// holdsSearchWords reports whether name holds every word of the query, each at
+// the start of a word or all of them run together.
+func holdsSearchWords(name, query string) bool {
+	have, want := frontend.FoldSearchWords(name), frontend.FoldSearchWords(query)
+	if strings.Contains(strings.Join(have, ""), strings.Join(want, "")) {
+		return true
+	}
+	return !slices.ContainsFunc(want, func(word string) bool {
+		return !slices.ContainsFunc(have, func(in string) bool { return strings.HasPrefix(in, word) })
+	})
+}
+
+func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, token, query string, sources liveSearchSources) liveSearchFound {
+	var out liveSearchFound
 	if sources == (liveSearchSources{}) {
-		return nil
+		return out
 	}
 	ctx := r.Context()
-	var out []any
 	var results frontend.LiveSearchResults
 	if search, ok := i.host.LiveTV.(frontend.LiveTVSearch); ok && (sources.channels || sources.programmes) {
 		found, err := search.SearchLiveTV(ctx, viewer, query, liveSearchLimit)
@@ -58,7 +77,7 @@ func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, tok
 	if sources.channels {
 		for _, c := range results.Channels {
 			if dto, ok := i.channelDTO(r, token, frontend.LiveChannel{ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, Logo: c.Logo, Rating: c.Rating, Group: c.Group}); ok {
-				out = append(out, dto)
+				out.named = append(out.named, dto)
 			}
 		}
 	}
@@ -66,7 +85,7 @@ func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, tok
 		page, err := lib.CatchUpItems(ctx, viewer, frontend.CatchUpQuery{Search: query, Limit: liveSearchLimit})
 		if err == nil {
 			for _, item := range page.Items {
-				out = append(out, i.catchUpDTO(r, item, token))
+				out.named = append(out.named, i.catchUpDTO(r, item, token))
 			}
 		} else {
 			i.logSearchSourceFailure("catch-up", err)
@@ -75,7 +94,11 @@ func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, tok
 	if sources.programmes {
 		for _, p := range results.Programmes {
 			if dto, ok := i.programmeDTO(r, token, frontend.LiveProgramme{ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, EpisodeTitle: p.Item.EpisodeTitle, ShowTitle: p.Item.ShowTitle, Genres: p.Item.Genres, MediaType: p.Item.MediaType, Season: p.Item.Season, Episode: p.Item.Episode}, frontend.LiveChannel{}); ok {
-				out = append(out, dto)
+				if holdsSearchWords(p.Item.Title, query) {
+					out.named = append(out.named, dto)
+				} else {
+					out.unnamed = append(out.unnamed, dto)
+				}
 			}
 		}
 	}

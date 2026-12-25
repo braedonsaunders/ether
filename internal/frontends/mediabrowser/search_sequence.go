@@ -17,18 +17,25 @@ import (
 const (
 	searchPeoplePool        = 100
 	searchPeopleSuggestions = 4
+	// Programmes of the guide whose shown name is not what was typed come after
+	// this many titles: behind the films and series meant, on the first page.
+	searchUnnamedAfter = 5
 )
 
-// A mixed result has four consecutive sections: live, exact titles, people,
-// and remaining titles. The two title sections share one contiguous source
-// range, so there is only one title page to render.
+// A mixed result has these consecutive sections: live, exact titles, people,
+// further titles, programmes found by another text than their name (unnamed),
+// and the remaining titles. The title sections share one contiguous source
+// range, so there is only one title page to render. A request that names types
+// has no unnamed section: its programmes are all in live.
 type searchSequencePage struct {
-	live    []any
-	titles  []frontend.Title
-	people  []frontend.PersonDetail
-	exact   int
-	total   int
-	pending bool
+	live      []any
+	titles    []frontend.Title
+	people    []frontend.PersonDetail
+	unnamed   []any
+	exact     int // the people come before this title of the page
+	unnamedAt int // the unnamed programmes come before this one
+	total     int
+	pending   bool
 }
 
 func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token, term string, q frontend.ItemQuery, hints, personsEndpoint bool) {
@@ -50,16 +57,20 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 	people := i.renderSearchPeople(r, page.people, hints)
 	if hints {
 		perftrace.CataloguePhase(r.Context(), "search_hints_artwork")
-		for _, raw := range page.live {
-			if dto, ok := raw.(map[string]any); ok {
-				dto["ItemId"] = dto["Id"]
+		for _, section := range [][]any{page.live, page.unnamed} {
+			for _, raw := range section {
+				if dto, ok := raw.(map[string]any); ok {
+					dto["ItemId"] = dto["Id"]
+				}
 			}
 		}
 		titles := i.titleSearchHints(r, page.titles)
 		items := append([]any{}, page.live...)
 		items = append(items, titles[:page.exact]...)
 		items = append(items, people...)
-		items = append(items, titles[page.exact:]...)
+		items = append(items, titles[page.exact:page.unnamedAt]...)
+		items = append(items, page.unnamed...)
+		items = append(items, titles[page.unnamedAt:]...)
 		if r.Context().Err() != nil {
 			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 			return
@@ -68,9 +79,9 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 		i.replyItems(w, r, map[string]any{"SearchHints": items, "TotalRecordCount": page.total})
 		return
 	}
-	titles := i.renderTitlePage(r, v, page.titles, 0, "", page.exact, people)
+	titles := i.renderTitlePage(r, v, page.titles, 0, "", titlePageInsert{page.exact, people}, titlePageInsert{page.unnamedAt, page.unnamed})
 	items := append(page.live, titles...)
-	i.replyItems(w, r, i.queryResult(items, page.total+len(titles)-len(page.titles)-len(people), q.Offset))
+	i.replyItems(w, r, i.queryResult(items, page.total+len(titles)-len(page.titles)-len(people)-len(page.unnamed), q.Offset))
 }
 
 func searchHintsPhase(ctx context.Context, hints bool, phase string) {
@@ -104,10 +115,10 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		(q.Favorite == nil || !*q.Favorite) && (!hints || queryBool(r, "IncludePeople", true))
 	ctx := r.Context()
 	includeMedia := !hints || queryBool(r, "IncludeMedia", true)
-	var liveRead <-chan []any
+	var liveRead <-chan liveSearchFound
 	if includeMedia && !personsEndpoint && !onlyPeople {
 		sources := planLiveSearch(r, q)
-		liveRead = startSearchSequenceRead(ctx, hints, "search_hints_live", func(ctx context.Context) []any {
+		liveRead = startSearchSequenceRead(ctx, hints, "search_hints_live", func(ctx context.Context) liveSearchFound {
 			return i.liveSearchItems(r.WithContext(ctx), v, token, term, sources)
 		})
 	}
@@ -167,7 +178,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		resultRead = startTitles(first)
 	}
 	var people []frontend.PersonDetail
-	var live []any
+	var live, unnamed []any
 	if peopleRead != nil {
 		searchHintsPhase(ctx, hints, "search_hints_wait_people")
 		people = frontend.ReadSearchResult(ctx, peopleRead)
@@ -179,7 +190,11 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	}
 	if liveRead != nil {
 		searchHintsPhase(ctx, hints, "search_hints_wait_live")
-		live = frontend.ReadSearchResult(ctx, liveRead)
+		found := frontend.ReadSearchResult(ctx, liveRead)
+		live, unnamed = found.named, found.unnamed
+		if len(q.Types) > 0 || len(q.UnservedTypes) > 0 || !includeMedia {
+			live, unnamed = append(live, unnamed...), nil
+		}
 	}
 	if !includeMedia || liveSearchTypesOnly(r) {
 		page.live = paging.Slice(live, start, end-start)
@@ -191,8 +206,9 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	// Read the union of the title ranges for people before or after the
 	// exact matches. The returned rank supplies the actual insertion point.
 	titlePosition := func(position, exact int) int {
-		personStart := len(live) + exact
-		return max(0, position-len(live)-min(len(people), max(0, position-personStart)))
+		position = max(0, position-len(live))
+		position -= min(len(people), max(0, position-exact))
+		return position - min(len(unnamed), max(0, position-max(exact, searchUnnamedAfter)))
 	}
 	titleQuery := q
 	from, to := titlePosition(start, 0), titlePosition(end, end)
@@ -237,7 +253,12 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		page.titles = paging.Slice(result.Page.Items, max(0, titleStart-titleQuery.Offset), titleEnd-titleStart)
 	}
 	page.exact = min(len(page.titles), max(0, exact-titleStart))
-	page.total = len(live) + len(people) + result.Page.Total
+	unnamedAfter := min(max(exact, searchUnnamedAfter), max(exact, result.Page.Total))
+	unnamedStart := len(live) + len(people) + unnamedAfter
+	from = max(start, unnamedStart)
+	page.unnamed = paging.Slice(unnamed, from-unnamedStart, max(0, end-from))
+	page.unnamedAt = min(len(page.titles), max(page.exact, unnamedAfter-titleStart))
+	page.total = len(live) + len(people) + len(unnamed) + result.Page.Total
 	return page, nil
 }
 

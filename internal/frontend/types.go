@@ -177,9 +177,10 @@ const (
 	MP4InterleaveRemuxReason = core.MP4InterleaveRemuxReason
 )
 
-func IsLastViewedSort(raw string) bool { return core.IsLastViewedSort(raw) }
-func TitleSortKey(s string) string     { return core.TitleSortKey(s) }
-func FoldSortTitle(s string) string    { return core.FoldSortTitle(s) }
+func IsLastViewedSort(raw string) bool  { return core.IsLastViewedSort(raw) }
+func TitleSortKey(s string) string      { return core.TitleSortKey(s) }
+func FoldSortTitle(s string) string     { return core.FoldSortTitle(s) }
+func FoldSearchWords(s string) []string { return core.FoldSearchWords(s) }
 func EffectiveSortTitle(title, explicit string) string {
 	return core.EffectiveSortTitle(title, explicit)
 }

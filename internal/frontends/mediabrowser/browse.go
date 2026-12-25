@@ -1351,7 +1351,7 @@ func (i *instance) pageWithCount(w http.ResponseWriter, r *http.Request, v *fron
 	if !beginItemPage(w, r) {
 		return
 	}
-	items := i.renderTitlePage(r, v, page.Items, anchor, version, 0, nil)
+	items := i.renderTitlePage(r, v, page.Items, anchor, version)
 	total := max(page.Total+len(items)-len(page.Items), len(items))
 	if count != nil && !*count || !queryBool(r, "EnableTotalRecordCount", true) {
 		total = 0
@@ -1363,9 +1363,19 @@ func (i *instance) pageWithCount(w http.ResponseWriter, r *http.Request, v *fron
 	i.replyItems(w, r, result)
 }
 
-func (i *instance) renderTitlePage(r *http.Request, v *frontend.Viewer, titles []frontend.Title, anchor frontend.RatingKey, version string, insertAt int, insert []any) []any {
+// titlePageInsert puts other items before title at of a page, or at its end.
+type titlePageInsert struct {
+	at    int
+	items []any
+}
+
+func (i *instance) renderTitlePage(r *http.Request, v *frontend.Viewer, titles []frontend.Title, anchor frontend.RatingKey, version string, inserts ...titlePageInsert) []any {
 	if len(titles) == 0 {
-		return append([]any{}, insert...)
+		items := []any{}
+		for _, insert := range inserts {
+			items = append(items, insert.items...)
+		}
+		return items
 	}
 	r = withJellyfinListFiles(withBrowseMemo(withListMediaEstimate(withSeriesStudioCache(r))))
 	keys := make([]frontend.RatingKey, 0, len(titles))
@@ -1425,8 +1435,10 @@ func (i *instance) renderTitlePage(r *http.Request, v *frontend.Viewer, titles [
 	images := i.gridListImages(r, titles)
 	perftrace.CataloguePhase(r.Context(), "render")
 	for idx, title := range titles {
-		if idx == insertAt {
-			items = append(items, insert...)
+		for _, insert := range inserts {
+			if idx == insert.at {
+				items = append(items, insert.items...)
+			}
 		}
 		editions := rankedEditions[title.Key]
 		if rankedEditions == nil && !mbIsBookItem(title) {
@@ -1482,8 +1494,10 @@ func (i *instance) renderTitlePage(r *http.Request, v *frontend.Viewer, titles [
 		applyRowCounts(r, item, title)
 		items = append(items, item)
 	}
-	if insertAt == len(titles) {
-		items = append(items, insert...)
+	for _, insert := range inserts {
+		if insert.at == len(titles) {
+			items = append(items, insert.items...)
+		}
 	}
 	return items
 }
