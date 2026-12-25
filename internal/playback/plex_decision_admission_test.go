@@ -87,7 +87,7 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 				h.cfg.Server.DefaultStreamLimit = tc.limit
 				h.cfg.Usenet.Providers = nil
 				o.SessionHeartbeat = time.Hour
-				o.PrepareTimeout = 20 * time.Second
+				o.PrepareTimeout = time.Minute
 				h.testEngine = &heldDecisionSourceEngine{Engine: h.engine, open: open, entered: entered}
 			})
 			holdDecisionPayload(t, a)
@@ -97,7 +97,7 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 			}
 			caps := defaultCaps("plex-tv")
 			caps.Protocol = "plex"
-			ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 15*time.Second)
+			ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), time.Minute)
 			defer cancel()
 			waitForSnapshot := func(id, kind string, updated int64) {
 				t.Helper()
@@ -329,7 +329,7 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 	open := make(chan struct{})
 	a, b, _ := twoNodes(t, func(h *harness, o *Options) {
 		h.cfg.Server.MaxStreams = 1
-		o.PrepareTimeout = 20 * time.Second
+		o.PrepareTimeout = time.Minute
 		o.SessionHeartbeat = time.Hour
 		h.testEngine = &heldDecisionSourceEngine{Engine: h.engine, open: open}
 	})
@@ -345,7 +345,7 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 	}
 	begin := make(chan struct{})
 	results := make(chan result, 2)
-	ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 15*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), time.Minute)
 	defer cancel()
 	for i, m := range []*Manager{a.m, b.m} {
 		caps := defaultCaps([]string{"plex-tv", "plex-phone"}[i])

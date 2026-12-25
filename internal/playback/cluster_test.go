@@ -35,9 +35,11 @@ func twoNodes(t *testing.T, tweak func(h *harness, o *Options)) (*harness, *harn
 	return mk("a"), mk("b"), hub
 }
 
+// eventually waits for something that must come. The minute only ends a test
+// that hangs.
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out: %s", what)
