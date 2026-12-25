@@ -300,26 +300,20 @@ func TestIOSHomeKeepsReadyHeroAndTrending(t *testing.T) {
 	}
 }
 
+// brokenCollectionRows holds each read until release and fails it then.
 type brokenCollectionRows struct {
-	calls atomic.Int32
-	stall time.Duration
-	err   error
+	started, ended atomic.Int32
+	release        chan struct{}
 }
 
-func (b *brokenCollectionRows) HomeRowsFor(ctx context.Context, _ *core.User, _ core.HubContext) ([]core.CollectionRow, error) {
-	b.calls.Add(1)
-	if b.stall > 0 {
-		select {
-		case <-time.After(b.stall):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+func (b *brokenCollectionRows) LayoutRow(ctx context.Context, _ *core.User, _ core.HubContext, _ string) (*core.CollectionRow, error) {
+	b.started.Add(1)
+	defer b.ended.Add(1)
+	select {
+	case <-b.release:
+	case <-ctx.Done():
 	}
-	return nil, b.err
-}
-
-func (b *brokenCollectionRows) LayoutRow(context.Context, *core.User, core.HubContext, string) (*core.CollectionRow, error) {
-	return nil, b.err
+	return nil, errors.New("broken collection")
 }
 
 func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
@@ -335,13 +329,14 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 		title.Popularity = 100
 		f.catalog.titles[title.Key] = title
 	}
-	broken := &brokenCollectionRows{stall: 2 * time.Second, err: errors.New("broken collection")}
+	broken := &brokenCollectionRows{release: make(chan struct{})}
 	e, err := personalize.New(personalize.Options{
 		DB:            discoveryDB(t),
 		Catalog:       f.catalog,
 		State:         f.srv.state(),
 		Collections:   broken,
-		SourceTimeout: 80 * time.Millisecond,
+		Now:           func() time.Time { return fixedNow },
+		SourceTimeout: time.Minute, // a page that waited for the row would come after it
 		RefreshEvery:  -1,
 		FlushEvery:    time.Hour,
 	})
@@ -349,6 +344,19 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	home, err := e.PageDocument(t.Context(), core.PageHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := home.Page
+	page.Rows = append(page.Rows, core.Row{
+		Name:      "Broken",
+		Source:    core.RowSource{Kind: core.RowSourceCollection, Params: map[string]string{"collection": "broken"}},
+		Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1},
+	})
+	if _, err := e.SavePage(t.Context(), page); err != nil {
+		t.Fatal(err)
+	}
 	f.srv.setRecommender(e)
 	if err := e.Rebuild(context.Background(), &ownerUser); err != nil {
 		t.Fatal(err)
@@ -357,16 +365,30 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 	headers := []string{"Accept", "application/json", "X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "SHIELD Android TV"}
 	for _, path := range []string{"/hubs", "/hubs/promoted"} {
 		res := f.get(t, path, headers...)
-		rows := hubRows(t, res.Body.Bytes())
-		if len(rows) == 0 {
+		if rows := hubRows(t, res.Body.Bytes()); len(rows) == 0 {
 			t.Fatalf("%s returned empty hubs when collection was broken", path)
 		}
 	}
-	// Wait for the background owner-row attempt to finish (bounded by SourceTimeout=80ms),
-	// then verify repeated /hubs and /hubs/promoted calls are served from cache without
-	// re-invoking HomeRowsFor.
-	time.Sleep(150 * time.Millisecond)
-	callsAfterFirst := broken.calls.Load()
+	if n := broken.ended.Load(); n != 0 {
+		t.Fatalf("the pages came only after %d reads of the broken collection", n)
+	}
+	// The pages asked for the row in the background. Once that has failed, further
+	// pages come from what is there and don't ask again. The channel is taken while
+	// the reads are still held: there is none any more when they are done.
+	idle := e.BackgroundIdle()
+	if idle == nil {
+		t.Fatal("no page asked for the broken collection")
+	}
+	close(broken.release)
+	select {
+	case <-idle:
+	case <-time.After(time.Minute):
+		t.Fatal("the background reads never ended")
+	}
+	if broken.started.Load() == 0 {
+		t.Fatal("no page asked for the broken collection")
+	}
+	callsAfterFirst := broken.started.Load()
 	for i := 0; i < 3; i++ {
 		for _, path := range []string{"/hubs", "/hubs/promoted"} {
 			rows := hubRows(t, f.get(t, path, headers...).Body.Bytes())
@@ -375,8 +397,8 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 			}
 		}
 	}
-	if got := broken.calls.Load(); got != callsAfterFirst {
-		t.Fatalf("HomeRowsFor called %d times on cached hubs, want %d", got, callsAfterFirst)
+	if got := broken.started.Load(); got != callsAfterFirst {
+		t.Fatalf("the broken collection was read %d times for cached hubs, want %d", got, callsAfterFirst)
 	}
 }
 
