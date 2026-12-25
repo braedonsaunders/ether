@@ -57,6 +57,8 @@ func (f *fakeRestore) Sent() int { return f.sent }
 
 func (f *fakeRestore) Selected() int { return 0 }
 
+func (f *fakeRestore) Asked() int { return 0 }
+
 func (f *fakeRestore) Listing() *debrid.RestoreListing { return f.listing }
 
 func (f *fakeRestore) Close() { f.closed++ }

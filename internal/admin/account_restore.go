@@ -50,6 +50,7 @@ type accountRestorer interface {
 	Restore(hash, name string, add bool) (outcome debrid.RestoreOutcome, reason, stop error)
 	// Sent counts the adds that left, Selected the choices of files.
 	Sent() int
+	Asked() int
 	Selected() int
 	// Listing is what a run that goes on starts from.
 	Listing() *debrid.RestoreListing
@@ -93,8 +94,9 @@ type restoreStep struct {
 	index int
 	row   AccountRestoreRow
 	// sent: an add left. selected: a choice of files left, or may have.
-	sent, selected bool
-	open           bool // the next run goes on with the row
+	// asked: an add left whose row is not decided (debrid.RestoreAsked).
+	sent, selected, asked bool
+	open                  bool // the next run goes on with the row
 }
 
 func (b *AccountBackups) restoreAccount(ctx context.Context, provider string) (debrid.Observation, map[string]debrid.RestoreAction, error) {
@@ -363,6 +365,7 @@ func (b *AccountBackups) restore(ctx context.Context, p *restorePreview, chosen 
 	defer func() { p.sent, p.listing = p.sent+run.Sent(), run.Listing() }()
 	for n, i := range chosen {
 		row, sent, selected := &p.plan.Rows[i], run.Sent(), run.Selected()
+		asked := run.Asked()
 		outcome, reason, stop := run.Restore(row.Hash, row.Filename, row.mayAdd())
 		// Not of an add that the account turned away: that row may be added later.
 		row.added = row.added || run.Sent() > sent || outcome == debrid.RestoreChoosing || outcome == debrid.RestoreUnread
@@ -372,7 +375,7 @@ func (b *AccountBackups) restore(ctx context.Context, p *restorePreview, chosen 
 		}
 		open := outcome.OpenAfter(stop)
 		if each != nil {
-			if err := each(restoreStep{index: i, row: *row, sent: run.Sent() > sent, selected: run.Selected() > selected, open: open}); err != nil {
+			if err := each(restoreStep{index: i, row: *row, sent: run.Sent() > sent, selected: run.Selected() > selected, asked: run.Asked() > asked, open: open}); err != nil {
 				if open {
 					left = append(left, i)
 				}

@@ -300,7 +300,8 @@ type accountRestoreView struct {
 	// GoesOnAt is when a waiting restore runs again.
 	GoesOnAt time.Time `json:"goesOnAt,omitzero"`
 	Chosen   int       `json:"chosen,omitempty"`
-	// Sent counts adds that left. Remaining rows are not decided. Both are
+	// Sent counts adds that left, without those that ended with an answer about
+	// the account. Remaining rows are not decided. Both are
 	// there only when they are known.
 	Sent      *int           `json:"sent,omitempty"`
 	Remaining *int           `json:"remaining,omitempty"`
@@ -322,6 +323,9 @@ func restoreView(s restoreStatus) accountRestoreView {
 		out.Message = "No restore is running, and none has run since the server started."
 	case restoreInterrupted:
 		out.Message = "The server ended while this restore ran, and it does not go on by itself. The audit log lists what was recorded; the last request before the end may be missing. Make a new plan to put back the rest."
+	}
+	if p := out.Error; p != nil && p.Code == "account_failed" {
+		p.Message = "The restore ended with an error. The rows that are left say why."
 	}
 	if s.counted {
 		out.Sent, out.Remaining, out.Outcomes = &s.sent, &s.remaining, map[string]int{}

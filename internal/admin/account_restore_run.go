@@ -443,13 +443,15 @@ func (d *DebridAccounts) wait(r *restoreRun, from, to restoreState, goesOn time.
 }
 
 // end settles a restore and offers what it left. When the server ends it,
-// its note stays: the next start of the server tells of it.
+// its note stays: the next start of the server tells of it. Others read the log, and an
+// error can say what the service said of a torrent: the log has its code alone. The rows
+// that are left have the reason.
 func (d *DebridAccounts) end(r *restoreRun, p restorePreview, server bool, err error) {
 	if !server {
 		d.unmark() // before another restore can begin and write its own
 	}
 	if state, err, left := d.settle(r, p, server, err); state == restoreFailed {
-		d.log.Warn("Account restore ended early", "component", "admin", "provider", r.account, "left", left, "err", err)
+		d.log.Warn("Account restore ended early", "component", "admin", "provider", r.account, "left", left, "code", problemOf(err).Code)
 	}
 }
 
@@ -502,7 +504,7 @@ func (d *DebridAccounts) asked(ctx context.Context, access Access, r *restoreRun
 	}
 	before, known := r.logged[i]
 	added := row.Outcome == string(debrid.RestoreAdded)
-	tell := step.sent || step.selected || before != row.Outcome && (known || added)
+	tell := step.sent || step.asked || step.selected || before != row.Outcome && (known || added)
 	account := r.account
 	d.mu.Unlock()
 	if !tell {
@@ -512,7 +514,7 @@ func (d *DebridAccounts) asked(ctx context.Context, access Access, r *restoreRun
 	switch {
 	case added:
 		label = "Put a torrent back on a debrid account"
-	case !step.sent && step.selected:
+	case !step.sent && !step.asked && step.selected:
 		label = "Chose the files of a torrent on a debrid account"
 	}
 	// Strings always encode.

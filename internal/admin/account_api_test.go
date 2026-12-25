@@ -493,7 +493,8 @@ func TestAccountAPIGoesOn(t *testing.T) {
 }
 
 // The server ends while an add is on its way. The next start says so, knows
-// what is back, and does not send the unanswered add again.
+// what is back, and does not send the unanswered add again as long as no list is late
+// enough to show it.
 func TestAccountAPIRestart(t *testing.T) {
 	db, dir := store.OpenTest(t), t.TempDir()
 	at := time.Now().Add(-time.Hour) // stands still, so the add stays a recent one
@@ -534,8 +535,13 @@ func TestAccountAPIRestart(t *testing.T) {
 		t.Fatalf("plan after the restart %+v", plan.Rows)
 	}
 	s.call("POST", "/debrid/restore", `{"token":"`+plan.Token+`","rows":[1]}`, 202)
-	if got := s.until("finished", "failed"); got.State != "finished" || got.Sent != 0 || got.Outcomes["unclear"] != 1 {
+	// It waits for a list that is late enough to show the first add.
+	if got := s.until("waiting", "finished", "failed"); got.State != "waiting" || got.Sent != 0 || got.Remaining != 1 || got.Outcomes["asked, not clear yet"] != 1 {
 		t.Fatalf("second restore %+v", got)
+	}
+	s.call("POST", "/debrid/restore/stop", "", 200)
+	if got := s.until("stopped", "finished", "failed"); got.State != "stopped" {
+		t.Fatalf("second restore, stopped: %+v", got)
 	}
 	if box.adds[accountGone] != 1 || box.adds[accountHeld] != 1 {
 		t.Errorf("adds %v", box.adds)
@@ -546,7 +552,7 @@ func TestAccountAPIRestart(t *testing.T) {
 	box.noDelete(t)
 	s.end()
 	if got := startAccountServer(t, db, dir, box).call("GET", "/debrid/restore", "", 200); got.State != "none" {
-		t.Errorf("a finished restore left %+v", got)
+		t.Errorf("a stopped restore left %+v", got)
 	}
 }
 
@@ -694,6 +700,7 @@ func TestAccountAPIOwnerOnly(t *testing.T) {
 type stepRestore struct {
 	steps          *[]restoreAnswer
 	sent, selected int
+	asked          int
 	choose         bool // an answer comes from a choice of files, not an add
 }
 
@@ -706,6 +713,9 @@ func (f *stepRestore) Restore(string, string, bool) (debrid.RestoreOutcome, erro
 	if len(a.outcome) > 100 {
 		f.sent++
 	}
+	if a.outcome == debrid.RestoreAsked {
+		f.asked++
+	}
 	*f.steps = (*f.steps)[1:]
 	if f.choose {
 		f.selected++
@@ -713,6 +723,7 @@ func (f *stepRestore) Restore(string, string, bool) (debrid.RestoreOutcome, erro
 	return a.outcome, a.reason, a.stop
 }
 func (f *stepRestore) Sent() int                       { return f.sent }
+func (f *stepRestore) Asked() int                      { return f.asked }
 func (f *stepRestore) Selected() int                   { return f.selected }
 func (f *stepRestore) Listing() *debrid.RestoreListing { return nil }
 func (f *stepRestore) Close()                          {}
@@ -820,6 +831,7 @@ func (r *runRig) refuse(token string, want error, rows ...int) {
 var (
 	accountWait = restoreAnswer{debrid.RestoreSkipped, core.ErrWaitingForSlot, core.ErrWaitingForSlot}
 	accountOff  = restoreAnswer{debrid.RestoreSkipped, debrid.ErrKeepAddsOff, debrid.ErrKeepAddsOff}
+	accountSaid = errors.New("the service said something of " + accountGone)
 )
 
 // A restore goes on through its waits, ends on what lasts, and can be gone
@@ -837,6 +849,7 @@ func TestAccountRestoreRun(t *testing.T) {
 		{"at once", nil, 0, restoreFinished, nil, 0, 0},
 		{"after waits", []restoreAnswer{accountWait, accountWait}, 0, restoreFinished, nil, 2, 0},
 		{"adds switched off", []restoreAnswer{accountWait, accountOff}, 0, restoreFailed, debrid.ErrKeepAddsOff, 1, 2},
+		{"an error with the service's words", []restoreAnswer{accountWait, {debrid.RestoreSkipped, accountSaid, accountSaid}}, 0, restoreFailed, accountSaid, 1, 2},
 		{"nothing ever changes", slices.Repeat([]restoreAnswer{accountWait}, 1000), 0, restoreFailed, errRestoreIdle, restoreIdleRuns, 2},
 		{"stopped while it waits", slices.Repeat([]restoreAnswer{accountWait}, 1000), 3, restoreStopped, nil, 3, 2},
 	} {
@@ -861,7 +874,7 @@ func TestAccountRestoreRun(t *testing.T) {
 			}
 			r.accept(r.plan(), 0, 1)
 			(<-r.work)()
-			if said := log.String(); strings.Contains(said, "ended early") != (tc.state == restoreFailed) || strings.Contains(said, "provider=account ") || strings.Contains(said, accountGone) {
+			if said := log.String(); strings.Contains(said, "ended early") != (tc.state == restoreFailed) || strings.Contains(said, "provider=account ") || strings.Contains(said, accountGone) || tc.state == restoreFailed && !strings.Contains(said, "code="+problemOf(tc.err).Code) {
 				t.Errorf("the log: %s", said)
 			}
 			got := r.Status()
@@ -1272,6 +1285,15 @@ func TestAccountRestoreRecords(t *testing.T) {
 		(<-r.work)()
 		if got := labels(r); !slices.Equal(got, []string{"Chose the files of a torrent on a debrid account: unfinished"}) {
 			t.Errorf("%q", got)
+		}
+	})
+	t.Run("an add that is not decided", func(t *testing.T) {
+		r := newRunRig(t, accountGone)
+		r.steps = []restoreAnswer{{debrid.RestoreAsked, debrid.ErrRateLimited, debrid.ErrRateLimited}}
+		r.accept(r.plan(), 0)
+		(<-r.work)()
+		if got := labels(r); !slices.Equal(got, []string{"Asked a debrid account for a torrent: asked, not clear yet", "Put a torrent back on a debrid account: added"}) || r.Status().state != restoreFinished {
+			t.Errorf("%q, %+v", got, r.Status())
 		}
 	})
 	t.Run("not when nothing was sent", func(t *testing.T) {
