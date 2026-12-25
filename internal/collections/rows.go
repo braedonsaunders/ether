@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -318,10 +319,16 @@ type sharedTitles struct {
 // definitions, the first titles of their genres and networks, and those titles. A page has
 // dozens of rows, and each asked five questions of its own. What can't be read here, or not
 // within limit, LayoutRow reads for itself.
-func (s *Service) ShareLayoutRows(ctx context.Context, limit time.Duration, user *core.User, ids []string) context.Context {
+func (s *Service) ShareLayoutRows(ctx context.Context, limit time.Duration, user *core.User, ids []string) (shared context.Context) {
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
+	defer func() {
+		if v := recover(); v != nil {
+			s.log.Error("collections: reading the rows of a page together panicked", "panic", v, "stack", string(debug.Stack()))
+			shared = ctx
+		}
+	}()
 	read, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	rows, _ := s.NoteLayoutRows(read, ids).Value(notedRowsKey{}).(map[int64]*specRow)
@@ -356,14 +363,14 @@ func (s *Service) ShareLayoutRows(ctx context.Context, limit time.Duration, user
 	if err != nil {
 		return ctx
 	}
-	shared := sharedTitles{asked: make(map[core.RatingKey]bool, len(shown)), byKey: make(map[core.RatingKey]core.Title, len(titles))}
+	cards := sharedTitles{asked: make(map[core.RatingKey]bool, len(shown)), byKey: make(map[core.RatingKey]core.Title, len(titles))}
 	for _, key := range shown {
-		shared.asked[key] = true
+		cards.asked[key] = true
 	}
 	for _, title := range titles {
-		shared.byKey[title.Key] = title
+		cards.byKey[title.Key] = title
 	}
-	return context.WithValue(ctx, sharedTitlesKey{}, shared)
+	return context.WithValue(ctx, sharedTitlesKey{}, cards)
 }
 
 func sharedRowTitles(ctx context.Context, keys []core.RatingKey) ([]core.Title, bool) {

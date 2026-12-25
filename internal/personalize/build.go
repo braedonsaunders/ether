@@ -2191,7 +2191,11 @@ func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc
 	e.mu.Unlock()
 	noted := ctx
 	if shared, ok := e.opts.Collections.(sharedLayoutRows); ok && len(missing) > 1 {
-		ctx = shared.ShareLayoutRows(ctx, pageRowsWait, user, missing)
+		left := pageRowsWait
+		if limited {
+			left = time.Until(pageRowsUntil(ctx)) // the rows have what is left of it
+		}
+		ctx = shared.ShareLayoutRows(ctx, left, user, missing)
 		noted = ctx // it has their definitions
 	} else if notes, ok := reader.(interface {
 		NoteLayoutRows(context.Context, []string) context.Context
@@ -2261,6 +2265,12 @@ const (
 	pageRowsWait = 2500 * time.Millisecond
 )
 
+// pageRowsUntil is when the rows of this page have had their time.
+func pageRowsUntil(ctx context.Context) time.Time {
+	until, _ := reqmemo.Do(ctx, "personalize:page-rows-until", func() (time.Time, error) { return time.Now().Add(pageRowsWait), nil })
+	return until
+}
+
 // readPageRows reads the rows of a page, the first ones first. unread reports
 // that some could not be read, or not in time. A row that is gone or empty is
 // neither read nor unread.
@@ -2269,9 +2279,8 @@ func readPageRows(ctx context.Context, limited bool, ids []string, load func(con
 		return nil, false
 	}
 	if limited {
-		until, _ := reqmemo.Do(ctx, "personalize:page-rows-until", func() (time.Time, error) { return time.Now().Add(pageRowsWait), nil })
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, until)
+		ctx, cancel = context.WithDeadline(ctx, pageRowsUntil(ctx))
 		defer cancel()
 	}
 	jobs := make(chan string, len(ids))
@@ -2649,7 +2658,8 @@ func (e *Engine) fetchOwnerRows(ctx context.Context, key string, sources ownerSo
 	results := make(chan fetchedOwnerRow, pending)
 	of := core.WithCatalogViewer(ctx, user)
 	if shared, ok := e.opts.Collections.(sharedLayoutRows); ok && pending > 1 {
-		of = shared.ShareLayoutRows(of, e.opts.SourceTimeout, user, due)
+		// Not for long: a slow one must not hold the others, as below.
+		of = shared.ShareLayoutRows(of, pageRowsWait, user, due)
 	}
 	var workers sync.WaitGroup
 	for range min(4, pending) {
