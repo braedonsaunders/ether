@@ -2827,7 +2827,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			}
 			continue
 		}
-		if !s.ChannelSourceAllowed(ctx, sizedForEpisode(rel), req.Client, t) {
+		// A release that may not come from its source is left out for that below: a
+		// channel could not have it at any bitrate.
+		if env.sourceRejection(req, rel, results[ri].ID) == "" && !s.ChannelSourceAllowed(ctx, sizedForEpisode(rel), req.Client, t) {
 			clientRejected = true
 			ct.Rejected, ct.Reason = true, (*core.ChannelSourceLimitError)(nil).Error()
 			if in.identityReason == "" && in.metadata.reason == "" && !slices.Contains(req.Exclude, rel.ID) && !env.exclusions.MatchesContent(rel) &&

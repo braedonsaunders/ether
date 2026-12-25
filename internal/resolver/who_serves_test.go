@@ -530,12 +530,15 @@ func TestNobodyMayServe(t *testing.T) {
 		fed     string // the indexer whose feed lists the title
 		nobody  bool
 		asked   string
+		channel bool // for a channel, whose bitrate the listed release exceeds
 	}{
 		{name: "nobody", sources: sources(core.SourcesUsenet, "tor"), nobody: true},
 		{name: "asked, and nothing found", sources: sources(core.SourcesUsenet), asked: "nzb"},
 		{name: "nothing chosen, and everybody is special", special: true, nobody: true},
 		{name: "nobody, and a feed of another", sources: sources(core.SourcesUsenet, "tor"), fed: "nzb", nobody: true},
 		{name: "everybody is special, and a feed", special: true, fed: "tor", nobody: true},
+		{name: "a channel, nobody, and a feed of another", sources: sources(core.SourcesUsenet, "tor"), fed: "nzb", nobody: true, channel: true},
+		{name: "a channel, and a feed of another", sources: sources(core.SourcesUsenet), fed: "tor", asked: "nzb", channel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newSourceHouse(t, nil)
@@ -548,11 +551,18 @@ func TestNobodyMayServe(t *testing.T) {
 			if tc.fed != "" {
 				r := rel("fed", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP", 8000)
 				r.IndexerID, r.Indexer = tc.fed, tc.fed
+				if tc.fed == "tor" {
+					r.Protocol, r.InfoHash = core.ProtocolTorrent, fmt.Sprintf("%040x", 7)
+				}
 				h.fed = []core.Release{r}
 			}
 			h.profile(func(p *core.QualityProfile) { p.Sources = tc.sources })
 			ctx := core.WithExplicitPlay(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback))
-			_, err := h.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+			caps := webCaps()
+			if tc.channel {
+				caps.BroadcastBitrateKbps, caps.MaxBitrateKbps = 6000, 6000
+			}
+			_, err := h.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: caps})
 			var said *core.SourcesError
 			if !errors.As(err, &said) || said.Nobody != tc.nobody || said.Profile != "1080p" || h.whom() != tc.asked {
 				t.Fatalf("said %v", err)
