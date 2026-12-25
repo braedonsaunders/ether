@@ -832,6 +832,10 @@ func (s *Service) storeBuild(ctx context.Context, pb *pendingBuild) (*memberSet,
 			if errors.Is(err, errIncompleteBuild) && pluginAddonID(row.spec) == "" {
 				s.log.Warn("collections: kept the saved build", "id", row.publicID(), "warnings", res.warnings)
 			}
+			if errors.Is(err, errIncompleteBuild) && res.keepWhy != "" && !row.lastBuilt.IsZero() {
+				s.saveWarnings(ctx, row, res.warnings)
+				err = &keptBuildError{why: res.keepWhy}
+			}
 			return nil, err
 		}
 		if res.changePos > 0 {

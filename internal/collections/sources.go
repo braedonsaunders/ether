@@ -2,8 +2,11 @@ package collections
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -14,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
 // maxRemoteLookupsPerRun bounds uncached external-ID and detail lookups in a
@@ -32,6 +36,7 @@ type sourceResult struct {
 	warnings    []string
 	incomplete  bool
 	partialList string
+	keepWhy     string // see buildResult.keepWhy
 	// assured lists, per title, the rules TMDB guaranteed when the rules
 	// were pushed into this source's discover query.
 	assured map[core.RatingKey][]*rule
@@ -510,41 +515,88 @@ func (s *Service) localFallbackTMDBKey(ctx context.Context, r extRef) core.Ratin
 	return cand
 }
 
-func (s *Service) lookupEpisodeShow(ctx context.Context, imdbID string) *core.Title {
+// lookupEpisodeShow and lookupExternal report with no title whether that is a
+// definite answer (see noSuchTitle).
+func (s *Service) lookupEpisodeShow(ctx context.Context, imdbID string) (*core.Title, bool) {
 	if typed, ok := s.cat.(interface {
 		ByExternalIDForType(context.Context, string, string, core.MediaType) (*core.Title, error)
 	}); ok {
-		if show, err := typed.ByExternalIDForType(ctx, "imdb", imdbID, core.TypeShow); err == nil && show != nil {
-			return show
+		show, showErr := typed.ByExternalIDForType(ctx, "imdb", imdbID, core.TypeShow)
+		if showErr == nil && show != nil {
+			return show, false
 		}
-		if ep, err := typed.ByExternalIDForType(ctx, "imdb", imdbID, core.TypeEpisode); err == nil && ep != nil && ep.ShowKey.Kind() == core.KindShow {
+		ep, epErr := typed.ByExternalIDForType(ctx, "imdb", imdbID, core.TypeEpisode)
+		if epErr == nil && ep != nil && ep.ShowKey.Kind() == core.KindShow {
 			if show, gerr := s.cat.Get(ctx, ep.ShowKey); gerr == nil && show != nil {
-				return show
+				return show, false
 			}
 		}
+		return nil, noSuchTitle(showErr) && noSuchTitle(epErr)
 	}
-	return nil
+	return nil, false
 }
 
-func (s *Service) lookupExternal(ctx context.Context, source, id, wantType string) *core.Title {
+// noSuchTitle reports a definite answer that there is no title with an id,
+// unlike a title that Ether hides, an error or no answer.
+func noSuchTitle(err error) bool { return errors.Is(err, catalog.ErrNoSuchTitle) }
+
+// goneFromTMDB is noSuchTitle for a title asked for by its TMDB id.
+func goneFromTMDB(err error) bool {
+	var he *tmdb.HTTPError
+	return errors.As(err, &he) && he.StatusCode == http.StatusNotFound
+}
+
+func (s *Service) lookupExternal(ctx context.Context, source, id, wantType string) (*core.Title, bool) {
 	if typed, ok := s.cat.(interface {
 		ByExternalIDForType(context.Context, string, string, core.MediaType) (*core.Title, error)
 	}); ok && (wantType == "movie" || wantType == "show") {
-		if t, err := typed.ByExternalIDForType(ctx, source, id, core.MediaType(wantType)); err == nil && t != nil {
-			return t
+		t, err := typed.ByExternalIDForType(ctx, source, id, core.MediaType(wantType))
+		if err == nil && t != nil {
+			return t, false
 		}
 		if source == "imdb" && wantType == "show" {
 			return s.lookupEpisodeShow(ctx, id)
 		}
-		return nil
+		return nil, noSuchTitle(err)
 	}
-	if t, err := s.cat.ByExternalID(ctx, source, id); err == nil && t != nil && (t.Type == core.TypeMovie || t.Type == core.TypeShow) && (wantType == "" || string(t.Type) == wantType) {
-		return t
+	t, err := s.cat.ByExternalID(ctx, source, id)
+	if err == nil && t != nil && (t.Type == core.TypeMovie || t.Type == core.TypeShow) && (wantType == "" || string(t.Type) == wantType) {
+		return t, false
 	}
 	if source == "imdb" && (wantType == "show" || wantType == "") {
-		return s.lookupEpisodeShow(ctx, id)
+		show, definite := s.lookupEpisodeShow(ctx, id)
+		return show, definite && noSuchTitle(err)
 	}
-	return nil
+	return nil, noSuchTitle(err)
+}
+
+// missFor is how long a definite "no such title" is believed. Without it such
+// titles use up the lookups of every build, and a long list is never matched.
+const missFor = 7 * 24 * time.Hour
+
+// missSource marks the rows of collections_external with key 0. Their ext is
+// everything the list says about the title, so another list that knows more
+// about it asks again.
+const missSource = "none"
+
+// The hash keeps the key of the row short however long a title is.
+func missID(r extRef) string {
+	sum := sha256.Sum256([]byte(refID(r)))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Service) knownMiss(ctx context.Context, id string) bool {
+	var known bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM collections_external WHERE source=? AND ext=? AND key=0 AND at>?)`,
+		missSource, id, s.now().Add(-missFor).Unix()).Scan(&known)
+	return err == nil && known
+}
+
+func (s *Service) rememberMiss(ctx context.Context, id string) {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO collections_external(source,ext,key,at) VALUES(?,?,0,?)
+		ON CONFLICT(source,ext) DO UPDATE SET at=excluded.at`, missSource, id, s.now().Unix()); err != nil {
+		s.log.Debug("collections: remember a missing title", "err", err)
+	}
 }
 
 // resolveRef maps one external item to a rating key. allowPage reserves a
@@ -629,6 +681,13 @@ func (s *Service) resolveRef(ctx context.Context, source string, r extRef, allow
 	if key := s.localFallbackTMDBKey(ctx, r); key != 0 {
 		return remember(key), false
 	}
+	miss := missID(r)
+	if s.knownMiss(ctx, miss) {
+		return tmdbRatingKey(r.FallbackID, r.Type), false
+	}
+	// asked: something was looked up; definite: every answer was.
+	asked, definite := false, true
+	answered := func(sure bool) { asked, definite = true, definite && sure }
 	remoteReserved := false
 	needRemote := func() bool {
 		if remoteReserved {
@@ -644,25 +703,31 @@ func (s *Service) resolveRef(ctx context.Context, source string, r extRef, allow
 		if !needRemote() {
 			return 0, true
 		}
-		if t := s.lookupExternal(ctx, "imdb", r.IMDB, r.Type); t != nil {
+		t, sure := s.lookupExternal(ctx, "imdb", r.IMDB, r.Type)
+		if t != nil {
 			return remember(t.Key), false
 		}
+		answered(sure)
 	}
 	if r.TVDB > 0 {
 		if !needRemote() {
 			return 0, true
 		}
-		if t := s.lookupExternal(ctx, "tvdb", strconv.FormatInt(r.TVDB, 10), r.Type); t != nil {
+		t, sure := s.lookupExternal(ctx, "tvdb", strconv.FormatInt(r.TVDB, 10), r.Type)
+		if t != nil {
 			return remember(t.Key), false
 		}
+		answered(sure)
 	}
 	if r.Title != "" && s.api.configured() {
 		if !needRemote() {
 			return 0, true
 		}
-		if key := s.searchExact(ctx, r); key != 0 {
+		key, sure := s.searchExact(ctx, r)
+		if key != 0 {
 			return remember(key), false
 		}
+		answered(sure)
 	}
 	if r.Slug != "" && source == "letterboxdList" {
 		if !allowPage() {
@@ -675,6 +740,10 @@ func (s *Service) resolveRef(ctx context.Context, source string, r extRef, allow
 			}
 			return remember(core.MovieKey(id)), false
 		}
+		answered(errors.Is(err, errUnresolved) || errors.Is(err, errHTTPNotFound))
+	}
+	if asked && definite {
+		s.rememberMiss(ctx, miss)
 	}
 	if key := tmdbRatingKey(r.FallbackID, r.Type); key != 0 {
 		return key, false
@@ -683,7 +752,9 @@ func (s *Service) resolveRef(ctx context.Context, source string, r extRef, allow
 }
 
 // searchExact finds a title on TMDB by exact (normalised) title and year.
-func (s *Service) searchExact(ctx context.Context, r extRef) core.RatingKey {
+// With no title it reports whether every search was answered.
+func (s *Service) searchExact(ctx context.Context, r extRef) (core.RatingKey, bool) {
+	answered := true
 	kinds := []string{"movie"}
 	switch r.Type {
 	case "show":
@@ -703,6 +774,7 @@ func (s *Service) searchExact(ctx context.Context, r extRef) core.RatingKey {
 		}
 		var res tmdbPage
 		if err := s.api.get(ctx, "/search/"+kind, q, &res); err != nil {
+			answered = false
 			continue
 		}
 		for _, it := range res.Results {
@@ -719,12 +791,12 @@ func (s *Service) searchExact(ctx context.Context, r extRef) core.RatingKey {
 				}
 			}
 			if kind == "tv" {
-				return core.ShowKey(it.ID)
+				return core.ShowKey(it.ID), false
 			}
-			return core.MovieKey(it.ID)
+			return core.MovieKey(it.ID), false
 		}
 	}
-	return 0
+	return 0, answered
 }
 
 // titlesFor returns catalogue titles for keys, from the mirror,
@@ -780,6 +852,9 @@ func (s *Service) titlesForBounded(ctx context.Context, keys []core.RatingKey, a
 	for _, k := range catKeys {
 		t, ok := have[k]
 		if !ok {
+			if s.knownMiss(ctx, k.String()) {
+				continue
+			}
 			if allowRemote != nil && !allowRemote() {
 				deferred[k] = true
 				continue
@@ -812,6 +887,9 @@ func (s *Service) titlesForBounded(ctx context.Context, keys []core.RatingKey, a
 				defer func() { <-sem }()
 				t, err := s.cat.Get(ctx, k)
 				if err != nil || t == nil {
+					if goneFromTMDB(err) {
+						s.rememberMiss(ctx, k.String())
+					}
 					return
 				}
 				mu.Lock()

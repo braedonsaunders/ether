@@ -4,6 +4,7 @@ import (
 	"context"
 	"hash/fnv"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -274,6 +275,9 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		perAddonLimit = defaultMaxPluginBuildsPerTick
 	}
 	addonBuilds := map[string]int{}
+	// A long list takes minutes: the other collections go first.
+	deadlines = slices.Clone(deadlines)
+	slices.SortStableFunc(deadlines, func(a, b collectionDeadline) int { return longListTurn(rows[a.id]) - longListTurn(rows[b.id]) })
 	built := 0
 	attempted := false
 	for _, deadline := range deadlines {
@@ -360,6 +364,13 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		s.recordScan(next)
 	}
 	return built
+}
+
+func longListTurn(row *specRow) int {
+	if row != nil && longListSource(row.spec) {
+		return 1
+	}
+	return 0
 }
 
 func (s *Service) due(row *specRow) bool {
