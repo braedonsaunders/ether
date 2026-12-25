@@ -12,8 +12,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
 
-// The saved Home page and Continue Watching reach the Plex apps that show the
-// saved page whichever libraries the viewer pinned.
+// The saved Home page and Continue Watching reach every official Plex app
+// whichever libraries the viewer pinned.
 func TestHomeDoesNotRequirePins(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture()
@@ -80,7 +80,8 @@ func TestHomeDoesNotRequirePins(t *testing.T) {
 
 	for _, product := range []string{
 		"Plex Web", "Plex Desktop", "Plex for iOS", "Plex for Android (Mobile)", "Plex for Apple TV",
-		"Plex for Android (TV)", "Plex for Fire TV",
+		"Plex for Android (TV)", "Plex for Fire TV", "Plex for Roku", "Plex for Samsung", "Plex for LG",
+		"Plex for Vizio", "Plex for Xbox", "Plex for PlayStation 5",
 	} {
 		t.Run(product, func(t *testing.T) {
 			pageOnly(product, "/hubs/sections/2?count=12")

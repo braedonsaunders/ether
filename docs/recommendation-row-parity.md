@@ -39,11 +39,11 @@ title and ordered contents. The test is unit-level and performs no network I/O.
   Home rows from the first accessible pinned library, with empty results
   for the other directories in that list. Library Recommended remains a
   separate page. Pins do not decide which Home rows or Continue Watching
-  titles Plex Web, desktop, mobile, Apple TV, Android TV and Fire TV
-  receive; only an unscoped one-row-per-library row follows them. Continue
-  Watching for a single directory without a pin list is Home only in Plex
-  Web and desktop; elsewhere it stays with that library until the app's
-  requests have been seen. Roku and the smart TV apps still follow the pins.
+  titles the official Plex apps receive, Roku and smart TVs included; only an
+  unscoped one-row-per-library row follows them. Continue Watching for a
+  single directory without a pin list is Home only in Plex Web and desktop;
+  elsewhere it stays with that library until the app's requests have been
+  seen.
   An app may send nothing to a server with no pinned
   library (Plex Web does this), so at least one Ether library must stay
   pinned there. When a client requests Continue Watching separately, it owns

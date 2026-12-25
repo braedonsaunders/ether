@@ -1276,7 +1276,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	q := r.URL.Query()
 	if strings.TrimSpace(q.Get("contentDirectoryID")) != "" ||
 		(q.Has("contentDirectoryID") || q.Has("pinnedContentDirectoryID")) &&
-			designerHomeClient(FromContext(r.Context())) && s.designerPageActive() {
+			savedHomeClient(FromContext(r.Context())) && s.designerPageActive() {
 		return s.buildScopedHomeHubs(r, promotedOnly)
 	}
 	ctx := withStoredPolicy(r.Context())
@@ -1746,7 +1746,7 @@ const continueHomeRoute = "hubs/continueWatching"
 // covers every library the viewer can open, so pins do not narrow it.
 func (s *Server) homeContinueDirectory(r *http.Request, pr *Request) string {
 	q := r.URL.Query()
-	if designerHomeClient(pr) && s.designerPageActive() && homeContinueRequest(pr, q) {
+	if savedHomeClient(pr) && s.designerPageActive() && homeContinueRequest(pr, q) {
 		return ""
 	}
 	return q.Get("contentDirectoryID")
