@@ -697,7 +697,9 @@ export interface EtherHost {
      * Sanitized imported channels with opaque `livetv-ref://<sourceId>/ch:<id>`
      * streamRefs from a granted IPTV source, sorted by ID with cursor paging.
      *
-     * Adult channels require the owner's adult-channel grant toggle. v1
+     * Adult channels require the owner's adult-channel grant toggle.
+     * Source- or group-level rating rules may also omit unrated channels when
+     * the owner configured those rules to apply to unrated content. v1
      * limitations: referenced channel backup inputs are not used yet, and
      * revoking a grant takes effect on the next tune.
      */

@@ -290,13 +290,17 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 
 	out := make([]PluginChannelInfo, 0, len(eligible))
 	for _, ch := range eligible {
+		logo := ch.Logo
+		if liveTVLogoUsesSourceHost(src, logo) {
+			logo = ""
+		}
 		out = append(out, PluginChannelInfo{
 			ID:        ch.ID,
 			SourceID:  sourceID,
 			Name:      ch.Name,
 			Group:     ch.Group,
 			Number:    ch.Number,
-			Logo:      ch.Logo,
+			Logo:      logo,
 			GuideID:   ch.GuideID,
 			TvgName:   ch.TvgName,
 			Adult:     s.channelIsAdultForPlugin(ch, src),
@@ -312,6 +316,59 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 		page.NextCursor = out[len(out)-1].ID
 	}
 	return page, nil
+}
+
+// liveTVLogoUsesSourceHost reports whether a channel logo is served from the
+// configured playlist or Xtream server. Those URLs may include the provider's
+// login in the path, so exposing them as artwork can leak credentials.
+func liveTVLogoUsesSourceHost(src Source, logo string) bool {
+	logoHost := liveTVURLHostname(logo)
+	if logoHost == "" {
+		return false
+	}
+	if liveTVURLHostname(src.PlaylistURL) == logoHost {
+		return true
+	}
+	if src.Auth != nil && liveTVURLHostname(src.Auth.Server) == logoHost {
+		return true
+	}
+	for _, login := range src.Logins {
+		if liveTVURLHostname(login.PlaylistURL) == logoHost {
+			return true
+		}
+	}
+	return false
+}
+
+func liveTVURLHostname(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+}
+
+// LiveTVRefTargetsAdult reports whether rawRef is a livetv-ref:// pointing at
+// a channel that counts as adult on its grantable IPTV source. Used during
+// plugin channel import so ProviderAdult propagates even when the plugin emits
+// the channel in an ordinary group or omits an explicit adult flag.
+func (s *Service) LiveTVRefTargetsAdult(ctx context.Context, rawRef string) bool {
+	targetSourceID, entryID, ok := ParseLiveTVRefURL(rawRef)
+	if !ok || !strings.HasPrefix(entryID, "ch:") {
+		return false
+	}
+	targetSrc, err := s.storedSourceByID(ctx, targetSourceID)
+	if err != nil {
+		return false
+	}
+	if _, ok := isGrantableIPTVSource(s, targetSrc); !ok {
+		return false
+	}
+	ch, err := s.Channel(ctx, entryID[3:])
+	if err != nil || ch.SourceID != targetSourceID {
+		return false
+	}
+	return s.channelIsAdultForPlugin(ch, targetSrc)
 }
 
 // resolveLiveTVRef resolves an opaque livetv-ref://<targetSourceID>/ch:<id>
@@ -363,6 +420,13 @@ func (s *Service) resolveLiveTVRef(ctx context.Context, c Channel, targetSourceI
 		return "", nil, "", nil, core.ErrNotAvailable
 	}
 	if s.channelRestrictedForPlugin(ctx, ch, targetSrc, includeAdult) {
+		return "", nil, "", nil, core.ErrNotAvailable
+	}
+	// The owner's adult grant only lets the plugin import the channel. Carry
+	// that classification onto the plugin-owned channel so viewer age limits
+	// still apply when it is listed or tuned. Recheck here as a target may have
+	// become adult after the plugin channel was last refreshed.
+	if s.channelIsAdultForPlugin(ch, targetSrc) && !s.adultChannel(ctx, c) {
 		return "", nil, "", nil, core.ErrNotAvailable
 	}
 

@@ -162,6 +162,7 @@ func TestLiveTVChannelSourceImportGuideAndLazyStreamOpen(t *testing.T) {
 						"number": 42,
 						"group": "Movies",
 						"logo": "https://cdn.example/scifi.png",
+						"adult": true,
 						"streams": [
 							{"id": "scifi-primary", "name": "Primary CDN"},
 							{"openId": "scifi-backup", "name": "Backup Open"}
@@ -214,6 +215,9 @@ func TestLiveTVChannelSourceImportGuideAndLazyStreamOpen(t *testing.T) {
 	ch := channels[0]
 	if ch.Name != "Sci-Fi 24/7" || ch.Number != "42" || ch.Group != "Movies" {
 		t.Fatalf("unexpected channel metadata: %+v", ch)
+	}
+	if !ch.ProviderAdult {
+		t.Fatal("expected imported channel to retain the plugin's adult classification")
 	}
 	if len(ch.StreamSources) != 2 {
 		t.Fatalf("expected 2 stream sources, got %+v", ch.StreamSources)
@@ -642,5 +646,191 @@ func TestLiveTVAdapterStreamRefGrantEnforcement(t *testing.T) {
 	ss := channels[0].StreamSources[0]
 	if ss.URL != "livetv-ref://iptv-a/ch:101" || ss.AuthSourceID != "iptv-a" {
 		t.Fatalf("unexpected stream source: %+v", ss)
+	}
+}
+
+func TestLiveTVPluginChannelInheritsAdultFromRefAndBlocksAgeLimitedViewer(t *testing.T) {
+	ctx := context.Background()
+	h := newLiveTVTestHarness(t)
+
+	iptvSrc, err := h.tv.ImportSource(ctx, livetv.Source{
+		ID:        "iptv-adult",
+		Name:      "Household IPTV",
+		HideAdult: false,
+		Playlist: strings.Join([]string{
+			"#EXTM3U",
+			`#EXTINF:-1 tvg-id="adult1" group-title="Adult",Adult Feed`,
+			"http://provider.example/adult.ts",
+			`#EXTINF:-1 tvg-id="reg1" group-title="General",Regular Feed`,
+			"http://provider.example/regular.ts",
+		}, "\n"),
+	})
+	if err != nil {
+		t.Fatalf("ImportSource upstream: %v", err)
+	}
+
+	upstream, err := h.tv.SourceChannels(ctx, iptvSrc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adultCh, regularCh livetv.Channel
+	for _, ch := range upstream {
+		switch ch.Name {
+		case "Adult Feed":
+			adultCh = ch
+		case "Regular Feed":
+			regularCh = ch
+		}
+	}
+	if adultCh.ID == "" || !adultCh.ProviderAdult {
+		t.Fatalf("expected adult upstream channel with ProviderAdult=true, got %+v", adultCh)
+	}
+	if regularCh.ID == "" || regularCh.ProviderAdult {
+		t.Fatalf("expected regular upstream channel with ProviderAdult=false, got %+v", regularCh)
+	}
+
+	man := map[string]any{
+		"id":      "community.livetv.adultref",
+		"version": "1.0.0",
+		"name":    "Live Events Reader",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "livetv_source",
+			"summary":      "Uses granted IPTV sources",
+			"capabilities": []string{"livetv_channels"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions":  map[string]any{"livetv": "read"},
+			"contributes":  map[string]any{"channels": map[string]any{"refresh": "30m", "test": true}},
+		},
+	}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := h.mgr.PreviewInstall(ctx, plugins.Source{
+		Kind:     "studio",
+		Manifest: raw,
+		Files:    map[string][]byte{"plugin.js": []byte("// adult ref reader")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := h.mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	includeAdult := true
+	if err := h.mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:      []string{iptvSrc.ID},
+		LiveTVIncludeAdult: &includeAdult,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.rt.routes["/ether/channels.json"] = func(plugins.Request) (plugins.Response, error) {
+		payload, err := json.Marshal(map[string]any{
+			"channels": []map[string]any{
+				{
+					"id":     "late-night",
+					"name":   "Late Night Relay",
+					"number": 500,
+					"group":  "Late Night",
+					"streams": []map[string]any{
+						{"name": "Relay", "streamRef": "livetv-ref://" + iptvSrc.ID + "/ch:" + adultCh.ID},
+					},
+				},
+				{
+					"id":     "switch-later",
+					"name":   "Switch Later Relay",
+					"number": 501,
+					"group":  "General",
+					"streams": []map[string]any{
+						{"name": "Relay", "streamRef": "livetv-ref://" + iptvSrc.ID + "/ch:" + regularCh.ID},
+					},
+				},
+			},
+		})
+		if err != nil {
+			return plugins.Response{}, err
+		}
+		return plugins.Response{Status: 200, Body: payload}, nil
+	}
+
+	kindID := "plugin:" + rec.ID + "/channels"
+	pluginSrc, err := h.tv.ImportSource(ctx, livetv.Source{Name: "Events", Kind: kindID, PlaylistURL: kindID})
+	if err != nil {
+		t.Fatalf("ImportSource plugin: %v", err)
+	}
+	pluginChannels, err := h.tv.SourceChannels(ctx, pluginSrc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pluginAdultCh, pluginLaterCh livetv.Channel
+	for _, ch := range pluginChannels {
+		switch ch.Name {
+		case "Late Night Relay":
+			pluginAdultCh = ch
+		case "Switch Later Relay":
+			pluginLaterCh = ch
+		}
+	}
+	if pluginAdultCh.ID == "" || !pluginAdultCh.ProviderAdult {
+		t.Fatalf("expected plugin channel referencing adult target to inherit ProviderAdult=true, got %+v", pluginAdultCh)
+	}
+	if pluginLaterCh.ID == "" || pluginLaterCh.ProviderAdult {
+		t.Fatalf("expected plugin channel referencing regular target to start non-adult, got %+v", pluginLaterCh)
+	}
+
+	limited := &core.User{ID: 2, MaxContentRating: "TV-PG"}
+	listed, err := h.tv.AllowedChannels(ctx, limited)
+	if err != nil {
+		t.Fatalf("AllowedChannels(limited): %v", err)
+	}
+	for _, ch := range listed {
+		if ch.ID == pluginAdultCh.ID {
+			t.Fatalf("age-limited viewer saw adult plugin channel in AllowedChannels: %+v", ch)
+		}
+	}
+	byID, err := h.tv.AllowedChannelsForIDs(ctx, limited, []string{pluginAdultCh.ID})
+	if err != nil || len(byID) != 0 {
+		t.Fatalf("AllowedChannelsForIDs(limited) = %+v (%v), want empty", byID, err)
+	}
+	if _, err := h.tv.AllowedChannel(ctx, limited, pluginAdultCh.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("AllowedChannel(limited) err = %v, want ErrNotFound", err)
+	}
+	if _, err := h.tv.Tune(ctx, limited, pluginAdultCh.ID, core.ClientCaps{ClientID: "limited-1"}); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("Tune(limited) err = %v, want ErrUnauthorized", err)
+	}
+
+	unrestricted := &core.User{ID: 1}
+	allowedOwner, err := h.tv.AllowedChannelsForIDs(ctx, unrestricted, []string{pluginAdultCh.ID})
+	if err != nil || len(allowedOwner) != 1 || allowedOwner[0].ID != pluginAdultCh.ID {
+		t.Fatalf("AllowedChannelsForIDs(unrestricted) = %+v (%v), want [%s]", allowedOwner, err, pluginAdultCh.ID)
+	}
+	resolved, _, err := h.tv.ResolveStreamSource(ctx, pluginAdultCh, pluginAdultCh.StreamSources[0])
+	if err != nil || resolved != "http://provider.example/adult.ts" {
+		t.Fatalf("ResolveStreamSource(adult relay) = (%q, %v), want adult URL", resolved, err)
+	}
+
+	// Regular target starts open, then becomes adult on refresh without refreshing the plugin channel.
+	if u, _, err := h.tv.ResolveStreamSource(ctx, pluginLaterCh, pluginLaterCh.StreamSources[0]); err != nil || u != "http://provider.example/regular.ts" {
+		t.Fatalf("ResolveStreamSource(regular relay) = (%q, %v), want regular URL", u, err)
+	}
+	if _, err := h.tv.ImportSource(ctx, livetv.Source{
+		ID:        iptvSrc.ID,
+		Name:      "Household IPTV",
+		HideAdult: false,
+		Playlist: strings.Join([]string{
+			"#EXTM3U",
+			`#EXTINF:-1 tvg-id="adult1" group-title="Adult",Adult Feed`,
+			"http://provider.example/adult.ts",
+			`#EXTINF:-1 tvg-id="reg1" group-title="Adult",Regular Feed`,
+			"http://provider.example/regular.ts",
+		}, "\n"),
+	}); err != nil {
+		t.Fatalf("ImportSource upstream reclassify: %v", err)
+	}
+	if _, _, err := h.tv.ResolveStreamSource(ctx, pluginLaterCh, pluginLaterCh.StreamSources[0]); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("ResolveStreamSource(target turned adult) err = %v, want ErrNotAvailable", err)
 	}
 }

@@ -1719,7 +1719,9 @@ type Host interface {
 	// exposed, including disabled channels when IncludeDisabled is set. Excluded
 	// provider groups and viewer-restricted channels (private, PIN-locked,
 	// age-rated, or adult without the owner's Grants.LiveTVIncludeAdult toggle)
-	// are omitted and refused at tune time.
+	// are omitted and refused at tune time. A source- or group-level rating rule
+	// can also exclude unrated channels when the owner configured it to apply to
+	// unrated content.
 	//
 	// v1 limitations: a referenced channel's own backup inputs are not used yet
 	// (only its first enabled HTTP(S) input is opened), and revoking a grant

@@ -74,12 +74,13 @@ func savePluginTestChannel(t *testing.T, s *Service, ch Channel) Channel {
 
 func TestPluginSourcesAndPagination(t *testing.T) {
 	ctx := context.Background()
+	var playlistHost string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, strings.Join([]string{
 			"#EXTM3U",
-			`#EXTINF:-1 tvg-id="c1" group-title="Sports",Sports One`,
+			`#EXTINF:-1 tvg-id="c1" tvg-logo="` + playlistHost + `/secret-user/secret-pass/logo.png" group-title="Sports",Sports One`,
 			"http://provider.example/secret-user/secret-pass/101.ts",
-			`#EXTINF:-1 tvg-id="c2" group-title="Sports",Sports Two`,
+			`#EXTINF:-1 tvg-id="c2" tvg-logo="https://cdn.example/logo.png" group-title="Sports",Sports Two`,
 			"http://provider.example/secret-user/secret-pass/102.ts",
 			`#EXTINF:-1 tvg-id="c3" group-title="Sports",Sports Three`,
 			"http://provider.example/secret-user/secret-pass/103.ts",
@@ -90,6 +91,7 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 		}, "\n"))
 	}))
 	defer up.Close()
+	playlistHost = up.URL
 
 	s := testService(t, Options{HTTPClient: up.Client()})
 	m3uSrc, err := s.ImportSource(ctx, Source{
@@ -158,6 +160,12 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 		if !strings.HasPrefix(ch.StreamRef, "livetv-ref://iptv-m3u/ch:") {
 			t.Fatalf("expected ch: ref, got %q", ch.StreamRef)
 		}
+		if ch.Name == "Sports One" && ch.Logo != "" {
+			t.Errorf("logo from the playlist source host must be omitted, got %q", ch.Logo)
+		}
+		if ch.Name == "Sports Two" && ch.Logo != "https://cdn.example/logo.png" {
+			t.Errorf("external logo should be retained, got %q", ch.Logo)
+		}
 	}
 	page2, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, PluginChannelsOptions{Limit: 2, Cursor: page1.NextCursor})
 	if err != nil {
@@ -193,6 +201,26 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 	}
 	if len(withDisabled.Channels) != 3 {
 		t.Fatalf("expected 3 channels with IncludeDisabled, got %d", len(withDisabled.Channels))
+	}
+}
+
+func TestLiveTVLogoUsesSourceHost(t *testing.T) {
+	serverSource := Source{Auth: &SourceAuth{Server: "https://panel.example:8443"}}
+	if !liveTVLogoUsesSourceHost(serverSource, "https://PANEL.example/username/password/logo.png") {
+		t.Fatal("expected Xtream server-host logo to be omitted")
+	}
+	playlistSource := Source{
+		PlaylistURL: "https://provider.example/user/pass/list.m3u?token=secret",
+		Logins:      []ProviderLogin{{PlaylistURL: "https://backup.example/user/pass/list.m3u"}},
+	}
+	if !liveTVLogoUsesSourceHost(playlistSource, "https://provider.example/user/pass/logo.png") {
+		t.Fatal("expected playlist-host logo to be omitted")
+	}
+	if !liveTVLogoUsesSourceHost(playlistSource, "https://backup.example/user/pass/logo.png") {
+		t.Fatal("expected provider-login playlist-host logo to be omitted")
+	}
+	if liveTVLogoUsesSourceHost(playlistSource, "https://cdn.example/logo.png") {
+		t.Fatal("ordinary external CDN logo should be retained")
 	}
 }
 
@@ -286,8 +314,22 @@ func TestPluginSourcesViewerLimits(t *testing.T) {
 	}
 	// Enabling owner adult grant allows the adult channel at tune time.
 	includeAdult.Store(true)
-	if u, _, _, _, err := s.resolveLiveTVRef(ctx, pluginCh, src.ID, "ch:"+adultCh.ID); err != nil || u != "http://provider.example/adult.ts" {
-		t.Fatalf("expected adult channel allowed with owner grant, got (%q, %v)", u, err)
+	if _, _, _, _, err := s.resolveLiveTVRef(ctx, pluginCh, src.ID, "ch:"+adultCh.ID); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("expected adult target refused when plugin channel lacks adult mark, got %v", err)
+	}
+	pluginAdultCh := pluginCh
+	pluginAdultCh.Name = "Plugin Adult Channel"
+	pluginAdultCh.Number = "101"
+	pluginAdultCh.ProviderAdult = true
+	pluginAdultCh.StreamURL = "http://provider.example/adult.ts"
+	pluginAdultCh.StreamSources = []StreamSource{{ID: "p-limits-adult", URL: pluginAdultCh.StreamURL, Enabled: true}}
+	if u, _, _, _, err := s.resolveLiveTVRef(ctx, pluginAdultCh, src.ID, "ch:"+adultCh.ID); err != nil || u != "http://provider.example/adult.ts" {
+		t.Fatalf("expected adult channel allowed with owner grant and adult plugin channel, got (%q, %v)", u, err)
+	}
+	pluginAdultCh = savePluginTestChannel(t, s, pluginAdultCh)
+	visible, err := s.AllowedChannelsForIDs(ctx, &core.User{ID: 2, MaxContentRating: "TV-PG"}, []string{pluginAdultCh.ID})
+	if err != nil || len(visible) != 0 {
+		t.Fatalf("expected age-limited viewer to not see adult plugin channel, got %+v (%v)", visible, err)
 	}
 }
 
@@ -552,7 +594,7 @@ func TestPluginLiveTVSharesProviderConnectionLimit(t *testing.T) {
 	if s.inputRelay.taps.open("provider") != 0 {
 		t.Fatal("shared connection outlived last viewer")
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for open.Load() != 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}

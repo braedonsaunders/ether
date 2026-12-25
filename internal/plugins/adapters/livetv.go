@@ -198,6 +198,16 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 			continue
 		}
 
+		providerAdult := raw.Adult
+		if !providerAdult && s != nil {
+			for _, st := range streams {
+				if s.LiveTVRefTargetsAdult(ctx, st.URL) {
+					providerAdult = true
+					break
+				}
+			}
+		}
+
 		ch := livetv.Channel{
 			ID:             chID,
 			SourceID:       src.ID,
@@ -210,6 +220,7 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 			Group:          group,
 			GuideID:        guideID,
 			Rating:         rating,
+			ProviderAdult:  providerAdult,
 			StreamURL:      streams[0].URL,
 			StreamSources:  streams,
 		}
@@ -516,6 +527,7 @@ type pluginChannel struct {
 	TvgID         string              `json:"tvgId"`
 	Rating        string              `json:"rating"`
 	ContentRating string              `json:"contentRating"`
+	Adult         bool                `json:"adult"`
 	StreamURL     string              `json:"streamUrl"`
 	StreamRef     string              `json:"streamRef"`
 	URL           string              `json:"url"`
@@ -526,13 +538,13 @@ type pluginChannel struct {
 }
 
 type pluginStreamInput struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Title    string `json:"title"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Title     string `json:"title"`
 	URL       string `json:"url"`
 	StreamRef string `json:"streamRef"`
 	OpenID    string `json:"openId"`
-	Priority int    `json:"priority"`
+	Priority  int    `json:"priority"`
 }
 
 type pluginProgramme struct {

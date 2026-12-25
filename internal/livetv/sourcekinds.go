@@ -75,13 +75,13 @@ type OnDemandRefreshKind interface {
 
 // KindRegistry holds the Live TV source kinds. Safe for concurrent use.
 type KindRegistry struct {
-	mu              sync.RWMutex
-	kinds           map[string]SourceKind
-	order           []string
+	mu                     sync.RWMutex
+	kinds                  map[string]SourceKind
+	order                  []string
 	streamAuthorize        streamURLAuthorizer
 	pluginLiveTVAuthorizer func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool)
 	streamOpener           func(ctx context.Context, c Channel, src StreamSource) (OpenedStream, error)
-	streamExpander  func(ctx context.Context, s *Service, c Channel, src StreamSource) ([]StreamSource, map[string]Programme, *Programme, bool, error)
+	streamExpander         func(ctx context.Context, s *Service, c Channel, src StreamSource) ([]StreamSource, map[string]Programme, *Programme, bool, error)
 }
 
 // NewKindRegistry returns a registry holding the built-in kinds.
