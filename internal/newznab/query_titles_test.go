@@ -339,3 +339,17 @@ func TestRescueAttemptsKeepAlternativeEpisodeQueriesBeforeSeasonPacks(t *testing
 		}
 	}
 }
+
+func TestRescueHyphenVariantsUseOnlySpareAliasSlots(t *testing.T) {
+	req := core.SearchRequest{Title: "Nord-Süd"}
+	for _, tc := range []struct{ alts, want []string }{
+		{nil, []string{"Nord Süd", "NordSüd"}},
+		{[]string{"North South"}, []string{"North South", "Nord Süd"}},
+		{[]string{"North South", "Sur y Norte"}, []string{"North South", "Sur y Norte"}},
+	} {
+		req.AlternativeTitles = tc.alts
+		if got := rescueAlternativeTitles(req, []string{req.Title}); !slices.Equal(got, tc.want) {
+			t.Errorf("aliases %q: got %q, want %q", tc.alts, got, tc.want)
+		}
+	}
+}

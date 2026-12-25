@@ -14,13 +14,14 @@ func (c *Catalog) applyTranslatedNames(t *core.Title, translations *tmdb.Transla
 	cfg := c.config()
 	requestedLanguage, wantCountry, _ := strings.Cut(strings.TrimSpace(cfg.Language), "-")
 	wantLanguage := tmdb.MetadataLanguage(requestedLanguage)
-	var preferred []string
+	var preferred, regional []string
 	best, bestScore := "", -1
 	if translations != nil {
 		// Non-nil, even with no matching translation: replace stale aliases.
 		preferred = []string{}
 		for _, tr := range translations.Translations {
-			if !strings.EqualFold(tmdb.MetadataLanguage(tr.Language), wantLanguage) {
+			sameLanguage := strings.EqualFold(tmdb.MetadataLanguage(tr.Language), wantLanguage)
+			if !sameLanguage && (cfg.Region == "" || !strings.EqualFold(tr.Country, cfg.Region)) {
 				continue
 			}
 			name := strings.TrimSpace(tr.Data.Title)
@@ -28,6 +29,12 @@ func (c *Catalog) applyTranslatedNames(t *core.Title, translations *tmdb.Transla
 				name = strings.TrimSpace(tr.Data.Name)
 			}
 			if name == "" || len(name) > maxAltTitleLen {
+				continue
+			}
+			// A release may use the local market title even when the owner
+			// browses the catalog in another language.
+			if !sameLanguage {
+				regional = append(regional, name)
 				continue
 			}
 			preferred = append(preferred, name)
@@ -51,6 +58,7 @@ func (c *Catalog) applyTranslatedNames(t *core.Title, translations *tmdb.Transla
 	} else {
 		t.EnglishTitle = ""
 	}
+	preferred = append(preferred, regional...)
 	if alts != nil && cfg.Region != "" {
 		for _, list := range [][]tmdb.AltTitle{alts.Titles, alts.Results} {
 			for _, alt := range list {

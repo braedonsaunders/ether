@@ -2899,8 +2899,27 @@ func rescueAlternativeTitles(req core.SearchRequest, existing []string) []string
 		addCand(alt)
 	}
 	out := append(latin, other...)
-	if len(out) > 2 {
-		out = out[:2]
+	if len(out) >= 2 {
+		return out[:2]
+	}
+	// Some indexers treat a hyphen as part of the word. Use only spare
+	// rescue slots for spellings that the release matcher already accepts.
+	for _, title := range append(slices.Clone(existing), out...) {
+		if !strings.Contains(title, "-") {
+			continue
+		}
+		for _, sep := range []string{" ", ""} {
+			variant := cleanSearchTitle(strings.ReplaceAll(title, "-", sep))
+			key := strings.ToLower(variant)
+			if seen[key] || releaseparse.TitleTooGeneric(variant) || !releaseparse.TitlesMatch(title, variant) {
+				continue
+			}
+			seen[key] = true
+			out = append(out, variant)
+			if len(out) == 2 {
+				return out
+			}
+		}
 	}
 	return out
 }
