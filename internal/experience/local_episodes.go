@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -74,20 +75,28 @@ func (s *Service) localEpisodesMany(ctx context.Context, viewer *core.Viewer, ke
 	// One question for all of them, not one for each series and library.
 	inLibrary := s.sectionOrFilterAllowedBatch(ctx, v, series, s.d.Visibility.SectionFor)
 	// The checks s.visible makes per episode, with availability judged for
-	// all of them at once.
+	// all of them at once. Their stored facts are read once, too: a viewer with
+	// a share label would ask the database for each episode and its series.
+	evidence := slices.Clone(series)
+	for _, show := range shows {
+		if inLibrary[show] {
+			evidence = append(evidence, pages[show].Items...)
+		}
+	}
+	checked := s.preparePageVisibility(ctx, v, evidence)
 	var candidates []core.Title
 	for _, show := range shows {
 		for _, title := range pages[show].Items {
 			if title.Type != core.TypeEpisode {
 				continue
 			}
-			if inLibrary[show] && vis.Playable(ctx, v, &title) {
+			if inLibrary[show] && vis.Playable(checked, v, &title) {
 				candidates = append(candidates, title)
 			}
 		}
 	}
 	shown := make(map[core.RatingKey]bool, len(candidates))
-	for _, title := range vis.Available(ctx, v, candidates) {
+	for _, title := range vis.Available(checked, v, candidates) {
 		shown[title.Key] = true
 	}
 	for _, key := range keys {
