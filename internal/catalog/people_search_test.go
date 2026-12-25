@@ -3,6 +3,8 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -376,5 +378,47 @@ SELECT * FROM (SELECT ` + cols + `, cr.person_tmdb, cr.kind, cr.ord, cr.role FRO
 				t.Fatalf("%s performed full scan (%s): %s", q.name, forbidden, plan)
 			}
 		}
+	}
+}
+
+// The people of a letter are kept for the next question, and found anew as soon
+// as the catalogue has written one.
+func TestPeopleOfOneLetterAreKeptUntilAWrite(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	add := func(id int64, name string) {
+		t.Helper()
+		if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: fmt.Sprint("Film ", id), Released: c.now().Add(-48 * time.Hour),
+			Cast: []core.Person{{Name: name, TMDB: 100 + id}}}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	find := func(query string) (names []string, reads int) {
+		t.Helper()
+		measured, stats := store.WithQueryStats(ctx)
+		people, err := c.matchPeople(measured, namematch.Parse(query), 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, person := range people {
+			names = append(names, person.Name)
+		}
+		return names, len(stats.Statements())
+	}
+	add(1, "Quentin Alder")
+	first, _ := find("q")
+	again, reads := find("q")
+	if len(first) != 1 || !slices.Equal(first, again) || reads != 0 {
+		t.Fatalf("found %v, then %v with %d reads", first, again, reads)
+	}
+	add(2, "Quinn Birch")
+	if names, _ := find("q"); len(names) != 2 {
+		t.Fatalf("after a write: %v", names)
+	}
+	if _, reads := find("quen"); reads == 0 {
+		t.Fatal("a longer name was read from nowhere")
+	}
+	if _, reads := find("quen"); reads == 0 {
+		t.Fatal("a longer name was kept")
 	}
 }

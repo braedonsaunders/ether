@@ -86,6 +86,47 @@ func (m scoredPersonMatch) exactOrNear() bool {
 	return m.tier >= personTierNearExact
 }
 
+// keptPeople holds the people found for the shortest queries. The names index
+// weighs every name that begins with the letter, a hundred thousand of them for
+// "m", and everybody who types a name begins with one. They hold as long as a
+// list's total does (cachedCount): until a title is written, for a minute at most.
+type keptPeople struct {
+	mu sync.Mutex
+	m  map[string]keptPeopleMatches
+}
+
+type keptPeopleMatches struct {
+	gen     uint64
+	minute  int64
+	matches []scoredPersonMatch
+}
+
+const (
+	keptPeopleRunes = 3
+	maxKeptPeople   = 256
+)
+
+func (k *keptPeople) read(key string, gen uint64, minute int64, load func() ([]scoredPersonMatch, error)) ([]scoredPersonMatch, error) {
+	k.mu.Lock()
+	kept, ok := k.m[key]
+	k.mu.Unlock()
+	if ok && kept.gen == gen && kept.minute == minute {
+		return kept.matches, nil
+	}
+	matches, err := load()
+	if err != nil {
+		return nil, err
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.m == nil || len(k.m) >= maxKeptPeople {
+		k.m = map[string]keptPeopleMatches{}
+	}
+	// With the stamps from before the read: what was written meanwhile ends it.
+	k.m[key] = keptPeopleMatches{gen: gen, minute: minute, matches: matches}
+	return matches, nil
+}
+
 func foldPersonQueryTerm(s string) string { return namematch.Fold(s) }
 
 // matchPeople ranks both probes before applying the caller's limit.
@@ -97,7 +138,12 @@ func (c *Catalog) matchPeople(ctx context.Context, terms namematch.Terms, limit 
 	memo := core.SearchMemoFrom(ctx)
 	key := "people:ranked:" + strconv.Itoa(fetchLimit) + "\x00" + terms.IndexText()
 	load := sync.OnceValues(func() ([]scoredPersonMatch, error) {
-		return c.readPeopleMatches(ctx, terms, fetchLimit)
+		if utf8.RuneCountInString(terms.Joined) > keptPeopleRunes {
+			return c.readPeopleMatches(ctx, terms, fetchLimit)
+		}
+		return c.shortNameMatches.read(key, c.writeGen.Load(), c.minuteBucket(), func() ([]scoredPersonMatch, error) {
+			return c.readPeopleMatches(ctx, terms, fetchLimit)
+		})
 	})
 	if memo != nil {
 		load = memo.LoadOrStore(key, load).(func() ([]scoredPersonMatch, error))
