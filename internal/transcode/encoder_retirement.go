@@ -48,7 +48,6 @@ type encoderLifetime struct {
 	encoding        atomic.Bool
 	everEncoded     bool
 	runs            atomic.Int32
-	pace            encodePace
 	multiviewGroup  string
 	viewer          string
 }

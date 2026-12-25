@@ -1016,12 +1016,11 @@ func TestRoomForPreviewsAhead(t *testing.T) {
 			t.Cleanup(release)
 		}
 	}
-	film := func(hasTime bool) func(*testing.T, *Manager) {
+	film := func(speed float64) func(*testing.T, *Manager) {
 		return func(_ *testing.T, m *Manager) {
-			life := &encoderLifetime{m: m}
-			life.encoding.Store(true)
-			life.pace.held.Store(hasTime)
-			m.encoders = map[*encoderLifetime]struct{}{life: {}}
+			c := newConversion(AccelNone)
+			c.measured(speed)
+			m.encoders = c.s.m.encoders
 		}
 	}
 	for _, c := range []struct {
@@ -1032,9 +1031,9 @@ func TestRoomForPreviewsAhead(t *testing.T) {
 	}{
 		{"nothing, without a limit", 0, func(*testing.T, *Manager) {}, true},
 		{"nothing, one place", 1, func(*testing.T, *Manager) {}, true},
-		{"a film that has time to spare", 0, film(true), true},
-		{"a film on the only place", 1, film(true), true},
-		{"a film that has none", 0, film(false), false},
+		{"a film that has time to spare", 0, film(1.3), true},
+		{"a film on the only place", 1, film(1.3), true},
+		{"a film that has none", 0, film(1.2), false},
 		{"a live channel", 0, hold(SlotViewer), false},
 		{"a channel that is made ready", 0, hold(SlotLivePrep), false},
 		{"a download", 0, hold(SlotBackground), true},
@@ -1070,23 +1069,6 @@ func TestPreviewAheadFits(t *testing.T) {
 	hd, uhd := &core.StreamInfo{Width: 1920, Height: 1080}, &core.StreamInfo{Width: 3840, Height: 2160}
 	if !previewAheadFits(true, hd) || previewAheadFits(true, uhd) || !previewAheadFits(false, uhd) {
 		t.Error("a large video fits only a server with enough memory")
-	}
-}
-
-// What one run of a conversion has shown says nothing about the next.
-func TestPaceOfANewRun(t *testing.T) {
-	m := newTestManager(t, newFakeRunner(), config.Transcode{})
-	s := startSession(t, m, transcodeRequest(t, "film"))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cur == nil || s.encoder.hasTimeToSpare(m.now()) {
-		t.Error("a new run counts as one with time to spare")
-	}
-	s.encoder.pace.held.Store(true)
-	s.encoder.pace.fast.Store(true)
-	s.stopCurrentRunLocked()
-	if s.encoder.hasTimeToSpare(m.now()) {
-		t.Error("a run that has ended still counts")
 	}
 }
 

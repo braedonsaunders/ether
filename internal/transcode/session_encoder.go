@@ -1789,9 +1789,6 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	s.preparationLocked("encoder-start", r.track)
 	r.proc = proc
 	r.trackEncodeSpeed(Command{Args: args, hardwareDevice: spec.Accel.Device, hardwareLoad: spec.hardwareLoad(), hardwareOwner: spec.hardwareOwner, hardwareReservation: spec.hardwareReservation})
-	if s.encoder != nil {
-		s.encoder.pace.begin()
-	}
 	if spec.AdaptiveHLS && !spec.FastStart && !s.liveInput && !s.archiveInput &&
 		!s.speculative && s.plan != nil {
 		r.openingSpeedKey = s.hdrBurnInOpeningSpeedKey(r.spec, runHW, s.plan.Dur(seg))
@@ -1947,9 +1944,6 @@ func (s *Session) stopCurrentRunLocked() {
 		s.log.Info("ffmpeg run", "event", "stop", "reason", reason, "run", r.seq, "segment", r.startSeg, "maxDone", r.maxDone, "playhead", s.lastReq, "oldest", s.oldestFetchLocked())
 	}
 	s.cur = nil
-	if s.encoder != nil {
-		s.encoder.pace.begin()
-	}
 	if r.rtx && enhancementSelected(s.decision) {
 		s.decision.Enhancement.State = "stopped"
 		s.decision.Enhancement.Reason = "enhancement run stopped"
