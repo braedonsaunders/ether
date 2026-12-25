@@ -67,6 +67,10 @@ func TestSomebodyWaitingPassesGuidesMadeInTheBackground(t *testing.T) {
 		if _, _, err := s.withWarmVirtual(t.Context(), append(stuck, ordinary)); err != nil {
 			t.Fatal(err)
 		}
+		// A recording plan waits for them, but nobody waits for it.
+		plan, stop := context.WithCancel(ForBackgroundGuide(t.Context()))
+		defer stop()
+		go s.withVirtualGuide(plan, stuck) //nolint:errcheck // it ends with plan
 		synctest.Wait()
 		if n := catalog.active.Load(); n != guidePrepPlaces {
 			t.Fatalf("%d guides are made in the background, want %d", n, guidePrepPlaces)
@@ -93,6 +97,20 @@ func TestSomebodyWaitingPassesGuidesMadeInTheBackground(t *testing.T) {
 		scanned := 0
 		if err := s.ScanGuide(core.WithGuideInTime(t.Context()), &core.User{IsOwner: true}, []Channel{stuck[0], ordinary}, began, began.Add(2*time.Hour), time.Time{}, false, func(p Programme) error { scanned++; return nil }); err != nil || scanned != len(ps) {
 			t.Errorf("the same page by page: %d programmes, %v", scanned, err)
+		}
+
+		// The schedule before is shown while a new one is made, but not to a viewer
+		// with an age limit.
+		s.virtualGuide.mu.Lock()
+		before := *s.virtualGuide.entries["ordinary"]
+		before.epoch--
+		s.virtualGuide.entries["stuck-0"] = &before
+		s.virtualGuide.mu.Unlock()
+		for _, viewer := range []*core.User{{IsOwner: true}, {ID: 5, MaxContentRating: "PG"}} {
+			ready, err := s.showableGuides(t.Context(), viewer, []Channel{stuck[0], stuck[1]})
+			if err != nil || ready["stuck-1"] || ready["stuck-0"] != viewer.IsOwner {
+				t.Errorf("age limit %q: %v, %v", viewer.MaxContentRating, ready, err)
+			}
 		}
 
 		// What many people wait for has a limit too, and one channel takes one place.
