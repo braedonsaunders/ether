@@ -186,6 +186,7 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 	where string,
 	args []any,
 ) ([]core.CatalogFacetCollection, bool, error) {
+	where = forManyTitles(where)
 	d := store.DialectOf(c.db)
 	isPG := d == store.Postgres
 	lowerQuery := strings.ToLower(rawQuery)
@@ -977,6 +978,7 @@ func (c *Catalog) hydrateLibraryFacetPeopleSamples(
 	where string,
 	whereArgs []any,
 ) error {
+	where = forManyTitles(where)
 	if len(items) == 0 {
 		return nil
 	}

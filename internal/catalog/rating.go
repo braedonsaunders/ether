@@ -154,6 +154,40 @@ func adultKeywordsExistsSQL(keyExpr string) string {
 		` OR (SELECT COUNT(DISTINCT LOWER(ak.keyword)) FROM catalog_keywords ak WHERE ak.key=` + keyExpr + ` AND LOWER(ak.keyword) IN (` + leaningAdultSQLList + `))>=2)`
 }
 
+const adultKeywordsProbe = "(EXISTS (SELECT 1 FROM catalog_keywords ak WHERE ak.key="
+
+// adultKeySetSQL finds the titles of adultKeywordsExistsSQL from the index of the
+// lowered keywords, once for the whole question.
+func adultKeySetSQL(keyExpr string) string {
+	return `(` + keyExpr + ` IN (SELECT ak.key FROM catalog_keywords ak WHERE LOWER(ak.keyword) IN (` + strongAdultSQLList + `)` +
+		` UNION ALL SELECT ak.key FROM catalog_keywords ak WHERE LOWER(ak.keyword) IN (` + leaningAdultSQLList + `)` +
+		` GROUP BY ak.key HAVING COUNT(DISTINCT LOWER(ak.keyword))>=2))`
+}
+
+// forManyTitles is where for a question that reads very many titles, as a total
+// or a facet does. The keywords of an adult title are probed twice for every
+// title without a rating, which is most of what a total costs a viewer with
+// limits. There they are collected once: a few thousand keys.
+func forManyTitles(where string) string {
+	var out strings.Builder
+	for {
+		before, rest, found := strings.Cut(where, adultKeywordsProbe)
+		out.WriteString(before)
+		if !found {
+			return out.String()
+		}
+		key, _, _ := strings.Cut(rest, " AND ")
+		probe := strings.TrimPrefix(adultKeywordsExistsSQL(key), adultKeywordsProbe)
+		if after, same := strings.CutPrefix(rest, probe); same {
+			out.WriteString(adultKeySetSQL(key))
+			where = after
+		} else {
+			out.WriteString(adultKeywordsProbe)
+			where = rest
+		}
+	}
+}
+
 // sqlBlockUncertifiedAdult excludes uncertified adult/soft-core titles
 // (persisted 'XXX' or pre-refresh uncertified adult-keyword rows) whenever a
 // viewer has any content-rating filter active.

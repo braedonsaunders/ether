@@ -633,7 +633,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			countArgs = append(countArgs, bound...)
 			dest = append(dest, &matchedLive)
 		}
-		countQuery := admitted("CAST(0 AS DOUBLE PRECISION)", "0.0", "0", "''", "''", "0", true, false) + countSQL + match
+		countQuery := forManyTitles(admitted("CAST(0 AS DOUBLE PRECISION)", "0.0", "0", "''", "''", "0", true, false) + countSQL + match)
 		if err := store.ScanReadWithoutJIT(ctx, db, store.PlanOnce(db, countQuery), countArgs, dest...); err != nil {
 			return page, err
 		}
