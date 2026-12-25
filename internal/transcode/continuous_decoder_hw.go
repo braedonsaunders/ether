@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -358,8 +359,10 @@ var errLiveHardware = errors.New("transcode: live hardware decoder or video filt
 const liveProcessFault = "The graphics hardware could not resize or process this video"
 
 // cardFault reports a failure that others would meet with the card as well.
+// A card that is short of memory is. The fault must have been told.
 func (d *continuousDecoder) cardFault() bool {
-	return d.faultReason != "" && (d.faultReason != liveProcessFault || d.decodeDeviceFault.Load())
+	return d.faultReason != "" && (d.faultReason != liveProcessFault || d.decodeDeviceFault.Load() ||
+		strings.Contains(strings.ToLower(d.faultLine), "cannot allocate memory"))
 }
 
 // Stderr is read by FFmpeg's process waiter. Signal without waiting for any
@@ -382,6 +385,9 @@ func liveHardwareFault(line string) string {
 	return ""
 }
 
+// sourceMetadata is a line of what a source says about itself, such as a channel's name.
+var sourceMetadata = regexp.MustCompile(`^\s+[\w-]+\s*: |^[\w-]+\s+: `)
+
 // said is what ffmpeg wrote about its failure. The first failing line may not be in the
 // last ones yet: whoever reads the pictures hears of it before it is stored.
 func (d *continuousDecoder) said() string {
@@ -389,13 +395,22 @@ func (d *continuousDecoder) said() string {
 	if i := slices.Index(d.args, "-i"); i >= 0 && i+1 < len(d.args) {
 		input = d.args[i+1]
 	}
+	text := d.stderr.String()
+	select {
+	case <-d.hardwareFault:
+		text += "\n" + (redactingRunner{input: input}).redact(d.faultLine)
+	default: // it may still be written
+	}
 	var lines []string
-	for line := range strings.Lines(d.stderr.String() + "\n" + (redactingRunner{input: input}).redact(d.faultLine)) {
+	for line := range strings.Lines(text) {
+		if sourceMetadata.MatchString(line) {
+			continue
+		}
 		line = strings.TrimSpace(line)
 		l := strings.ToLower(line)
 		if !slices.ContainsFunc([]string{"error", "fail", "impossible", "invalid", "unsupported", "not supported", "cannot", "could not", "no such", "not implemented"}, func(word string) bool { return strings.Contains(l, word) }) ||
 			slices.Contains(lines, line) {
-			continue // what the source says about itself, such as its name
+			continue
 		}
 		lines = append(lines, line)
 	}

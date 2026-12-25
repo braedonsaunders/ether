@@ -36,7 +36,8 @@ func TestLiveHardwareFaultTellsWhatFFmpegSaid(t *testing.T) {
 		stderr, said string
 		failed       bool // the card, for everybody
 	}{
-		"this picture": {"    service_name    : Channel Five\n[in#0] Opening 'http://tv.example/live/user/secret/5.ts' failed once\nImpossible to convert between the formats supported by the filter 'Parsed_scale_cuda_0' and the filter 'auto_scale_0'\n[vf#0:0] Error reinitializing filters!", "Parsed_scale_cuda_0", false},
+		"this picture": {"    service_name    : Channel Five Error\n[in#0] Opening 'http://tv.example/live/user/secret/5.ts' failed once\nImpossible to convert between the formats supported by the filter 'Parsed_scale_cuda_0' and the filter 'auto_scale_0'\n[vf#0:0] Error reinitializing filters!", "Parsed_scale_cuda_0", false},
+		"no memory":    {"[vf#0:0] Error while filtering: Cannot allocate memory", "Cannot allocate memory", true},
 		"the card":     {"[h264] Device setup failed for decoder on input stream #0:0: Cannot allocate memory", "Cannot allocate memory", true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -45,22 +46,13 @@ func TestLiveHardwareFaultTellsWhatFFmpegSaid(t *testing.T) {
 			m := newTestManager(t, fr, config.Transcode{HWAccel: "auto"}, WithEvents(bus))
 			var log lockedBuffer
 			m.log = slog.New(slog.NewTextHandler(&log, nil))
-			st := *m.hardware()
-			st.hw = core.HWAccel{Name: AccelNVENC, Encoders: []string{"h264_nvenc"}}
-			st.feat.hwaccels = map[string]bool{"cuda": true}
-			st.feat.filters = map[string]bool{"hwdownload": true, "scale_cuda": true}
-			st.feat.decode = nil
-			m.state.Store(&st)
+			st := cudaState(m)
+			m.state.Store(st)
 			hw := st.hw
 			m.runner = talkingRunner{fr, tc.stderr}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			state := &LiveDecodeState{}
-			dec, err := m.StartDecoder(ctx, DecoderRequest{
-				SessionID: "channel", InputURL: "http://127.0.0.1:1/grant/secret", InputFormat: "mpegts", Live: true, LiveDecode: state,
-				Format:     RawFormat{Width: 1280, Height: 720, FPSNum: 25, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"},
-				InputVideo: &core.StreamInfo{Type: "video", Codec: "h264", PixelFormat: "yuv420p", Width: 1920, Height: 1080, FrameRate: 25},
-			})
+			dec, err := m.StartDecoder(ctx, cudaChannel())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -82,6 +74,36 @@ func TestLiveHardwareFaultTellsWhatFFmpegSaid(t *testing.T) {
 				t.Errorf("the card counts as failed: %t", failed)
 			}
 		})
+	}
+}
+
+// A run can end while ffmpeg still writes. The failing line belongs to its writer until
+// the fault is told.
+func TestLiveHardwareFaultIsReadOnceItIsTold(t *testing.T) {
+	d := &continuousDecoder{continuousProcess: &continuousProcess{stderr: newTailBuffer(4)}, hardwareFault: make(chan struct{}), faultLine: "Error while filtering: Invalid argument"}
+	if said := d.said(); said != "" {
+		t.Errorf("read before it was told: %q", said)
+	}
+	close(d.hardwareFault)
+	if said := d.said(); said != d.faultLine {
+		t.Errorf("said %q", said)
+	}
+}
+
+func cudaState(m *Manager) *hardwareState {
+	st := *m.hardware()
+	st.hw = core.HWAccel{Name: AccelNVENC, Encoders: []string{"h264_nvenc"}}
+	st.feat.hwaccels = map[string]bool{"cuda": true}
+	st.feat.filters = map[string]bool{"hwdownload": true, "scale_cuda": true}
+	st.feat.decode = nil
+	return &st
+}
+
+func cudaChannel() DecoderRequest {
+	return DecoderRequest{
+		SessionID: "channel", InputURL: "http://127.0.0.1:1/grant/secret", InputFormat: "mpegts", Live: true, LiveDecode: &LiveDecodeState{},
+		Format:     RawFormat{Width: 1280, Height: 720, FPSNum: 25, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"},
+		InputVideo: &core.StreamInfo{Type: "video", Codec: "h264", PixelFormat: "yuv420p", Width: 1920, Height: 1080, FrameRate: 25},
 	}
 }
 
