@@ -8,6 +8,9 @@ it("turns the heart-is-watchlist choice on, off by default", async () => {
   const save = vi.fn(async () => ({}));
   render(<HeartWatchlist load={async () => ({ enabled: false })} save={save} />);
   const toggle = await screen.findByRole("switch", { name: "My heart is my watchlist" });
+  // The card is named after where it applies; the name of the choice stands once, on its row.
+  expect(screen.getByText("Heart in Jellyfin and Emby")).toBeInTheDocument();
+  expect(screen.getAllByText("My heart is my watchlist")).toHaveLength(1);
   await waitFor(() => expect(toggle).not.toBeDisabled());
   expect(toggle).not.toBeChecked();
   fireEvent.click(toggle);

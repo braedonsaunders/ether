@@ -825,7 +825,8 @@ replaces one that already waits, and no other change is kept for Trakt.
 
 **My heart is my watchlist** is a per-viewer switch, off by default. Viewers
 turn it on at **/ether/me**; the owner sets it on the viewer's profile under
-**Lists › Watchlist**. While it is on, in Infuse, Jellyfin Web, Jellyfin for
+**Lists › Watchlist**. On both pages it is on the **Heart in Jellyfin and
+Emby** card. While it is on, in Infuse, Jellyfin Web, Jellyfin for
 Android TV and other Jellyfin or Emby apps, the heart on a film or series adds
 it to or removes it from that viewer's Ether watchlist, and the heart on a
 season or episode does the same for its series. Hearts and favourites lists in

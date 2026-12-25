@@ -43,7 +43,7 @@ export function HeartWatchlist({ load, save }: Props) {
     }
   }
   return (
-    <SettingsSection title={t("My heart is my watchlist")}>
+    <SettingsSection title={t("Heart in Jellyfin and Emby")}>
       <SettingsRow
         setting="heart-is-watchlist"
         title={t("My heart is my watchlist")}
