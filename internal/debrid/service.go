@@ -2356,7 +2356,7 @@ func (s *Service) followQueuedOn(ctx context.Context, e *entry, q queuedDownload
 	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, providerOpTimeout)
 	defer cancel()
-	ctx = context.WithValue(ctx, diagnosticKey{}, providerDiagnostic{s.log, displayName(e.config()), q.release, q.hash})
+	ctx = context.WithValue(ctx, diagnosticKey{}, diagnosticOf(ctx, s.log, e.config(), q.release, q.hash))
 	st, err := follower.followQueuedTorrent(ctx, q.hash, q.queuedHash, q.queuedID)
 	key := e.config().APIKey
 	scrubProviderError(ctx, &err, key)
@@ -2729,7 +2729,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	ctx = context.WithValue(ctx, diagnosticKey{}, providerDiagnostic{s.log, displayName(e.config()), base.Release, base.InfoHash})
+	ctx = context.WithValue(ctx, diagnosticKey{}, diagnosticOf(ctx, s.log, e.config(), base.Release, base.InfoHash))
 	ctx = withTrackerRedaction(ctx, base.Magnet)
 	cfg := s.Config()
 	hash := base.InfoHash
@@ -3155,7 +3155,8 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	if errors.Is(err, errAddNameSkipped) {
 		// No add was sent: says nothing about the torrent.
-		s.log.Debug("debrid add skipped by release name", "provider", cleanDiagnostic(displayName(e.config()), e.config().APIKey), "release", cleanDiagnostic(base.Release, e.config().APIKey), "entry", skipEntry)
+		d := diagnosticOf(ctx, s.log, e.config(), base.Release, "")
+		s.log.Debug("debrid add skipped by release name", "provider", d.provider, "release", cleanDiagnostic(d.release, e.config().APIKey), "entry", skipEntry)
 		return Payload{}, fmt.Errorf("%s: %w", displayName(e.config()), err)
 	}
 	observe(err)
@@ -3590,7 +3591,7 @@ func (s *Service) relinkWithValidation(ctx context.Context, e *entry, p Payload,
 		}
 	}
 	lctx, cancel := context.WithTimeout(ctx, timeout)
-	lctx = context.WithValue(lctx, diagnosticKey{}, providerDiagnostic{s.log, displayName(e.config()), p.Release, p.InfoHash})
+	lctx = context.WithValue(lctx, diagnosticKey{}, diagnosticOf(ctx, s.log, e.config(), p.Release, p.InfoHash))
 	lctx = withTrackerRedaction(lctx, p.Magnet)
 	start := s.now()
 	dl, err := e.link(lctx, p.handle())
@@ -3645,7 +3646,8 @@ func (s *Service) blockedFile(ctx context.Context, e *entry, hash, torrentID str
 		cancel()
 		s.claimRemoval(e, torrentID, snap, removed)
 	}
-	s.log.Info("debrid provider blocks file", "provider", displayName(e.config()), "hash", hash)
+	d := diagnosticOf(ctx, s.log, e.config(), "", hash)
+	s.log.Info("debrid provider blocks file", "provider", d.provider, "hash", d.hash)
 }
 
 // rememberedAnswers returns e's own remembered answers for hashes, the
@@ -3751,7 +3753,7 @@ func (s *Service) Test(ctx context.Context, cfg config.DebridProvider) error {
 		return err
 	}
 	if a.Warning != "" {
-		s.log.Warn("debrid upstreams in cooldown", "provider", displayName(cfg), "detail", a.Warning)
+		s.log.Warn("debrid upstreams in cooldown", "provider", cleanDiagnostic(displayName(cfg), cfg.APIKey), "detail", cleanDiagnostic(a.Warning, cfg.APIKey))
 	}
 	s.emitAccountQuotaEvents(cfg, a)
 	if !a.Premium {

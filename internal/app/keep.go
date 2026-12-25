@@ -618,7 +618,7 @@ func (a *App) keepProtectedItems(ctx context.Context, items []debrid.KeepRemoval
 // cleanupSources is what an account clean-up asks this server before an item goes. Every
 // question is answered from what is stored at that moment.
 func (a *App) cleanupSources() debrid.CleanupSources {
-	looked := &keep.LookedFor{Store: a.keepRunner.Store, Titles: a.catalog.FeedTitles, Stored: a.catalog.StoredTitle, Anime: a.resolver.KeepAnimeNames, Load: a.resolver.LoadAnimeNames, NameKey: debrid.KeepNameKey}
+	looked := &keep.LookedFor{Store: a.keepRunner.Store, Configured: a.keepConfigured, Titles: a.catalog.AllTitleNames, Anime: a.resolver.AnimeNamesHeld, Load: a.resolver.LoadAnimeNames, NameKey: debrid.KeepNameKey}
 	kept := func(ctx context.Context, hashes, names []string) (debrid.KeptNames, error) {
 		return a.keepNames(ctx, looked, hashes, names)
 	}
@@ -730,13 +730,18 @@ func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, hashes, nam
 	} else if len(under) > 0 {
 		return out, a.importsInTheWay(under)
 	}
-	if out.Looking, err = looked.Of(ctx, names); errors.Is(err, keep.ErrNamesUnread) {
-		return out, fmt.Errorf("%w: %w: %w", debrid.ErrCleanupUnavailable, err, core.ErrWaitingForSlot) // it passes by itself
-	} else if err != nil {
+	found, err := looked.Of(ctx, hashes, names)
+	if err != nil {
 		return out, err
 	}
+	out.Looking, out.Unread = found.Looking, found.Unread
 	if out.Wanted, err = s.WantedTorrents(ctx, hashes); err != nil {
 		return out, err
+	}
+	for i, hash := range hashes {
+		if found.Imported[i] {
+			out.Wanted[hash] = true
+		}
 	}
 	out.Left, err = s.LeftTorrents(ctx, hashes)
 	return out, err

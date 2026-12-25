@@ -449,7 +449,7 @@ func (d *DebridAccounts) end(r *restoreRun, p restorePreview, server bool, err e
 		d.unmark() // before another restore can begin and write its own
 	}
 	if state, err, left := d.settle(r, p, server, err); state == restoreFailed {
-		d.log.Warn("Account restore ended early", "component", "admin", "provider", r.provider, "left", left, "err", err)
+		d.log.Warn("Account restore ended early", "component", "admin", "provider", r.account, "left", left, "err", err)
 	}
 }
 
@@ -528,7 +528,7 @@ func (d *DebridAccounts) asked(ctx context.Context, access Access, r *restoreRun
 		d.audit.Record(entry) // the log's own writer may still manage
 	}
 	if err != nil {
-		d.log.Warn("An account restore could not write to the audit log", "component", "admin", "provider", r.provider, "err", err)
+		d.log.Warn("An account restore could not write to the audit log", "component", "admin", "provider", r.account, "err", err)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()

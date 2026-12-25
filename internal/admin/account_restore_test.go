@@ -32,14 +32,20 @@ type restoreAnswer struct {
 type fakeRestore struct {
 	answers map[string]restoreAnswer
 	asked   []string
+	adding  []bool // whether each may be added
+	quiet   bool   // nothing is sent for a row
+	sent    int
 	closed  int
 	agreed  []bool // of each run
 	listing *debrid.RestoreListing
 	started []*debrid.RestoreListing // what each run began with
 }
 
-func (f *fakeRestore) Restore(hash, _ string) (debrid.RestoreOutcome, error, error) {
-	f.asked = append(f.asked, hash)
+func (f *fakeRestore) Restore(hash, _ string, add bool) (debrid.RestoreOutcome, error, error) {
+	f.asked, f.adding = append(f.asked, hash), append(f.adding, add)
+	if !f.quiet {
+		f.sent++
+	}
 	a, ok := f.answers[hash]
 	if !ok {
 		a.outcome = debrid.RestoreAdded
@@ -47,7 +53,7 @@ func (f *fakeRestore) Restore(hash, _ string) (debrid.RestoreOutcome, error, err
 	return a.outcome, a.reason, a.stop
 }
 
-func (f *fakeRestore) Sent() int { return len(f.asked) }
+func (f *fakeRestore) Sent() int { return f.sent }
 
 func (f *fakeRestore) Selected() int { return 0 }
 
@@ -239,6 +245,45 @@ func TestAccountRestoreDuplicates(t *testing.T) {
 	}
 	if plan, err = b.Plan(ctx, id, "account"); err != nil || plan.Rows[0].Action != "private" || plan.Rows[1].Action != "duplicate" || plan.Token != "" {
 		t.Fatal(plan, err)
+	}
+}
+
+// A row is added at most once, through all waits, and only when its plan said so.
+func TestAccountRestoreAddsOnce(t *testing.T) {
+	hash := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		name, action string
+		first        debrid.RestoreOutcome
+		quiet        bool   // nothing was sent
+		want         []bool // whether it may be added, each time
+	}{
+		{"nothing was sent", "add", debrid.RestoreSkipped, true, []bool{true, true}},
+		{"sent, and the account could not be read", "add", debrid.RestoreSkipped, false, []bool{true, false}},
+		{"its files are still to be chosen", "add", debrid.RestoreChoosing, true, []bool{true, false}},
+		{"not read yet", "add", debrid.RestoreUnread, true, []bool{true, false}},
+		{"an item that was shown", string(debrid.RestoreActSelect), debrid.RestoreSkipped, true, []bool{false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, ctx, _, now, f, id := restoreFixture(t, hash)
+			plan, err := b.Plan(ctx, id, "account")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.mu.Lock()
+			for _, p := range b.plans {
+				p.plan.Rows[0].Action = tc.action
+			}
+			b.mu.Unlock()
+			f.answers[hash] = restoreAnswer{outcome: tc.first, stop: &core.SourceCooldownError{Account: "account", Until: now.Add(time.Minute), Cause: debrid.ErrRateLimited}}
+			f.quiet = tc.quiet
+			got, err := b.Apply(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0}})
+			if err != nil || got.Remaining != 1 {
+				t.Fatalf("%+v %v", got, err)
+			}
+			if _, err = b.Apply(ctx, got.Token, AccountRestoreChoice{}); err != nil || !slices.Equal(f.adding, tc.want) {
+				t.Errorf("may be added: %v, want %v (%v)", f.adding, tc.want, err)
+			}
+		})
 	}
 }
 

@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -696,7 +697,7 @@ type stepRestore struct {
 	choose         bool // an answer comes from a choice of files, not an add
 }
 
-func (f *stepRestore) Restore(string, string) (debrid.RestoreOutcome, error, error) {
+func (f *stepRestore) Restore(string, string, bool) (debrid.RestoreOutcome, error, error) {
 	if len(*f.steps) == 0 {
 		f.sent++
 		return debrid.RestoreAdded, nil, nil
@@ -842,6 +843,8 @@ func TestAccountRestoreRun(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRunRig(t, accountGone, accountHeld)
 			r.steps = tc.steps
+			var log bytes.Buffer // others read it
+			r.log = slog.New(slog.NewTextHandler(&log, nil))
 			waits, pause := 0, r.pause
 			r.pause = func(ctx context.Context, wait time.Duration) error {
 				waits++
@@ -858,6 +861,9 @@ func TestAccountRestoreRun(t *testing.T) {
 			}
 			r.accept(r.plan(), 0, 1)
 			(<-r.work)()
+			if said := log.String(); strings.Contains(said, "ended early") != (tc.state == restoreFailed) || strings.Contains(said, "provider=account ") || strings.Contains(said, accountGone) {
+				t.Errorf("the log: %s", said)
+			}
 			got := r.Status()
 			if got.state != tc.state || !errors.Is(got.err, tc.err) || waits != tc.waits || got.remaining != tc.left || (got.token != "") != (tc.left > 0) {
 				t.Fatalf("%+v after %d waits", got, waits)

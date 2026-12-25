@@ -2,110 +2,324 @@ package keep
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
-	"errors"
+	"fmt"
+	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// An item's name is of a title by any name of that, whatever a release puts around it. A
-// film's year may differ by one, and what is in doubt counts.
-func TestLookedForByName(t *testing.T) {
+const storedRelease = `INSERT INTO vault_releases(key,kind,name,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info) VALUES(?,?,'n','t',0,0,0,0,0,0,'',0,0,7,'','',0,0,0,'','{}')`
+
+// openWorld has titles with copies as every part of the server writes them.
+type openWorld struct {
+	t    *testing.T
+	s    *Store
+	db   *sql.DB
+	n    int64
+	conf map[string]string
+}
+
+func newOpenWorld(t *testing.T) *openWorld {
 	s, db, _ := newTestStore(t)
-	ctx := t.Context()
+	w := &openWorld{t: t, s: s, db: db, conf: map[string]string{"p": "cred", UsenetProvider: "set"}}
+	w.exec(`CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
+ pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`)
+	w.exec(`INSERT INTO keep_identities(provider_id,credential_fp,account_fp) VALUES('p','cred','acct'),('old','cred','acct')`)
+	return w
+}
+
+func (w *openWorld) exec(query string, args ...any) {
+	w.t.Helper()
+	must(w.db.ExecContext(w.t.Context(), query, args...))
+}
+
+// kept keeps a title without a copy.
+func (w *openWorld) kept(key core.RatingKey, slot string) int64 {
+	w.t.Helper()
+	w.n++
+	w.exec(`INSERT INTO keep_titles(id,title_key,slot,created_at,updated_at) VALUES(?,?,?,0,0)`, w.n, key, slot)
+	w.exec(`INSERT INTO keep_reasons(keep_id,reason,created_at) VALUES(?,'owner',0)`, w.n)
+	w.exec(`INSERT INTO keep_bindings(keep_id,title_key,file_path,payload_crc,release_id) VALUES(?,?,'a.mkv',7,'r')`, w.n, key)
+	return w.n
+}
+
+// has gives a kept title a copy that is ready.
+func (w *openWorld) has(id int64) int64 {
+	w.t.Helper()
+	hash := fmt.Sprintf("%040x", 0xaa0000+id)
+	w.exec(`INSERT INTO keep_holds(id,protocol,content_key,vault_key,created_at) VALUES(?,'torrent',?,?,0)`, id, hash, "bt:"+hash)
+	w.exec(storedRelease, "bt:"+hash, "torrent")
+	w.exec(`INSERT INTO keep_routes(hold_id,provider_id,account_fp,selection,item_id,origin,status,updated_at) VALUES(?,'p','acct','{"all":true}',?,'matched','present',0)`, id, fmt.Sprint(id))
+	w.exec(`UPDATE keep_bindings SET hold_id=? WHERE keep_id=?`, id, id)
+	return id
+}
+
+func (w *openWorld) posted(id int64) int64 {
+	w.t.Helper()
+	key := fmt.Sprintf("%064x", id)
+	w.exec(`INSERT INTO keep_holds(id,protocol,content_key,vault_key,created_at) VALUES(?,'usenet',?,?,0)`, id, key, key)
+	w.exec(storedRelease, key, "usenet")
+	w.exec(`INSERT INTO vault_members(key,member,season,episode,size,file_sum) VALUES(?,0,0,0,1,7)`, key)
+	w.exec(`INSERT INTO keep_routes(hold_id,provider_id,account_fp,checked_set,selection,item_id,origin,status,updated_at) VALUES(?,' usenet','set','set','{"paths":["a.mkv"]}',?,'matched','present',0)`, id, NZBItem("a.mkv"))
+	w.exec(`UPDATE keep_bindings SET hold_id=? WHERE keep_id=?`, id, id)
+	return id
+}
+
+func (w *openWorld) open() map[core.RatingKey]bool {
+	w.t.Helper()
+	out := map[core.RatingKey]bool{}
+	check(w.t, w.s.openTitles(w.t.Context(), w.conf, out))
+	return out
+}
+
+// A title is open unless its state is one of two, and that state is the one its page shows:
+// StateOf's. A new state is open.
+func TestOpenTitles(t *testing.T) {
+	left := func(w *openWorld, id int64) {
+		w.exec(`UPDATE keep_reasons SET reason=?,source='l' WHERE keep_id=?`, ReasonLeft, id)
+	}
+	film := func(set func(w *openWorld, id int64)) func(*openWorld) {
+		return func(w *openWorld) { set(w, w.kept(core.MovieKey(1), "auto")) }
+	}
+	ready := func(set func(w *openWorld, id int64)) func(*openWorld) {
+		return film(func(w *openWorld, id int64) { set(w, w.has(id)) })
+	}
+	route := func(set string) func(*openWorld) {
+		return ready(func(w *openWorld, id int64) { w.exec(`UPDATE keep_routes SET ` + set) })
+	}
+	pin := func(release, status string) func(*openWorld) {
+		return ready(func(w *openWorld, id int64) {
+			w.exec(`INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at,last_status) VALUES(?,?,'{}',0,?)`, core.MovieKey(1), release, status)
+		})
+	}
+	job := func(kind JobKind, status, resume string) func(*openWorld) {
+		return ready(func(w *openWorld, id int64) {
+			w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,resume_release,created_at,updated_at) VALUES(?,?,1,1,?,?,?,0,0)`, id, core.MovieKey(1), kind, status, resume)
+		})
+	}
+	show := func(set string, also func(*openWorld)) func(*openWorld) {
+		return func(w *openWorld) {
+			w.exec(`INSERT INTO keep_titles(id,title_key,scope,order_by,look_at,created_at,updated_at) VALUES(900,?,'show','tmdb',?,0,0)`, core.ShowKey(1), ms(testEpoch.Add(time.Hour)))
+			w.exec(`INSERT INTO keep_reasons(keep_id,reason,created_at) VALUES(900,'owner',0)`)
+			w.has(w.kept(core.EpisodeKey(1, 1, 1), "auto"))
+			if set != "" {
+				w.exec(`UPDATE keep_titles SET ` + set + ` WHERE id=900`)
+			}
+			if also != nil {
+				also(w)
+			}
+		}
+	}
+	type row struct {
+		open bool
+		set  func(*openWorld)
+		// own: it is open for more than the state of a title.
+		own bool
+	}
+	cases := map[string]row{
+		"ready":                             {false, ready(func(*openWorld, int64) {}), false},
+		"without a copy":                    {true, film(func(*openWorld, int64) {}), false},
+		"on an account that is not set up":  {true, route(`provider_id='old'`), false},
+		"on another account of the service": {true, route(`account_fp='before'`), false},
+		"with its file":                     {false, route(`selection='{"paths":["a.mkv","b.mkv"]}'`), false},
+		"without its file":                  {true, route(`selection='{"paths":["b.mkv"]}'`), false},
+		"without any file":                  {true, route(`selection='{}'`), false},
+		"cached":                            {false, route(`status='cached'`), false},
+		"downloading":                       {true, route(`status='pending'`), false},
+		"failed":                            {true, route(`status='failed'`), false},
+		"gone":                              {true, route(`status='gone'`), false},
+		"in a state nobody knows":           {true, route(`status='new'`), false},
+		"gone there, and here": {false, ready(func(w *openWorld, id int64) {
+			w.exec(`INSERT INTO keep_routes(hold_id,provider_id,account_fp,selection,item_id,origin,status,updated_at) SELECT hold_id,'old',account_fp,selection,item_id,origin,'gone',0 FROM keep_routes`)
+		}), false},
+		"nothing stored of it": {true, ready(func(w *openWorld, _ int64) { w.exec(`DELETE FROM vault_releases`) }), false},
+		"another file stored":  {true, ready(func(w *openWorld, _ int64) { w.exec(`UPDATE vault_releases SET crc=8`) }), false},
+		"dead":                 {true, ready(func(w *openWorld, _ int64) { w.exec(`UPDATE vault_releases SET dead=1`) }), false},
+		"with another number": {true, ready(func(w *openWorld, _ int64) {
+			w.exec(`UPDATE keep_bindings SET renumbered_revision=revision,renumbered_at=1`)
+		}), false},
+		"pinned":                          {false, pin("r", ""), false},
+		"pinned to another release":       {true, pin("x", ""), false},
+		"its pin cannot be had":           {true, pin("r", "unavailable"), false},
+		"a second version without a copy": {true, ready(func(w *openWorld, _ int64) { w.kept(core.MovieKey(1), "uhd") }), false},
+		"a second version with one":       {false, ready(func(w *openWorld, _ int64) { w.has(w.kept(core.MovieKey(1), "uhd")) }), false},
+		"an NZB":                          {false, film(func(w *openWorld, id int64) { w.posted(id) }), false},
+		"an NZB with an article missing":  {true, film(func(w *openWorld, id int64) { w.posted(id); w.exec(`UPDATE keep_routes SET first_miss_at=1`) }), false},
+		"an NZB missed by the providers before": {false, film(func(w *openWorld, id int64) {
+			w.posted(id)
+			w.exec(`UPDATE keep_routes SET first_miss_at=1,checked_set='before'`)
+		}), false},
+		"an NZB on other providers":           {true, film(func(w *openWorld, id int64) { w.posted(id); w.exec(`UPDATE keep_routes SET account_fp='before'`) }), false},
+		"it left its list, without a copy":    {false, film(left), false},
+		"it left its list, with one":          {false, ready(left), false},
+		"it left its list and is downloading": {true, ready(func(w *openWorld, id int64) { left(w, id); w.exec(`UPDATE keep_routes SET status='pending'`) }), false},
+		"it left its list, and a person wants it": {true, film(func(w *openWorld, id int64) {
+			left(w, id)
+			w.exec(`INSERT INTO keep_reasons(keep_id,reason,created_at) VALUES(?,'request',0)`, id)
+		}), false},
+		"it left its list, and another list wants": {true, film(func(w *openWorld, id int64) {
+			left(w, id)
+			w.exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,'m',0)`, id, ReasonList)
+		}), false},
+
+		"a better copy is looked for": {false, job(JobUpgrade, "queued", ""), false},
+		"a better copy is chosen":     {true, job(JobUpgrade, "queued", `{"v":1}`), true},
+		"a job at work beside a copy": {true, job(JobRetry, "waiting", ""), true},
+		"a job that nobody knows":     {true, job(JobRetry, "new", ""), true},
+		"a job that ended":            {false, job(JobRetry, "failed", ""), false},
+
+		"a show with its episodes":              {false, show(``, nil), false},
+		"a show nobody listed":                  {true, show(`order_by=''`, nil), true},
+		"a show without a time to look":         {true, show(`look_at=NULL`, nil), true},
+		"a show that is due":                    {true, show(fmt.Sprintf(`look_at=%d`, ms(testEpoch)), nil), true},
+		"a show whose look failed":              {true, show(fmt.Sprintf(`look_at=%d`, ms(testEpoch.Add(ShowRetry))), nil), true},
+		"a show due that nothing wants":         {false, show(`look_at=0`, func(w *openWorld) { left(w, 900) }), false},
+		"a show one of whose episodes has none": {true, show(``, func(w *openWorld) { w.kept(core.EpisodeKey(1, 1, 2), "auto") }), false},
+		"a title without its row":               {true, func(w *openWorld) { w.kept(core.MovieKey(1), "auto"); w.exec(`DELETE FROM keep_bindings`) }, true},
+	}
+	for state, open := range map[ListState]bool{ListWaiting: true, ListAsking: true, "new": true, ListBeyond: false, ListKept: false, ListLeaving: false, ListLeft: false, ListStopped: false, ListBefore: false} {
+		cases["on a list, "+string(state)] = row{open, func(w *openWorld) {
+			w.exec(`INSERT INTO keep_lists(id,source,policy,created_at) VALUES(1,'l','{}',0)`)
+			w.exec(`INSERT INTO keep_list_titles(list_id,title_key,place,state) VALUES(1,?,1,?)`, core.MovieKey(1), state)
+		}, true}
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := newOpenWorld(t)
+			tc.set(w)
+			open := w.open()
+			if (len(open) == 1) != tc.open || len(open) > 1 || tc.open && !open[core.MovieKey(1)] && !open[core.ShowKey(1)] {
+				t.Errorf("open: %v, want %t", open, tc.open)
+			}
+			page := must(w.s.Page(t.Context(), 0, 50, Evidence{Configured: w.conf}))
+			shown := true
+			for _, k := range page.Keeps {
+				for _, r := range k.Rows {
+					shown = shown && settled(r.State)
+				}
+			}
+			if !tc.own && shown == tc.open {
+				t.Errorf("its page has it settled: %t (%+v)", shown, page.Counts)
+			}
+		})
+	}
+	for _, made := range []State{{}, {Kind: 77}, {Kind: Ready, Detail: 99}, {Kind: Ready, Need: 99}, {Kind: NotHeld, Detail: 99}, {Kind: NeedsYou}} {
+		if settled(made) {
+			t.Errorf("%+v is settled", made)
+		}
+	}
+	// What StateOf goes by is read in openTitles too, or it cannot make a title Ready there.
+	// A field that is new has to be looked at for that.
+	var fields []string
+	for i := range reflect.TypeFor[Input]().NumField() {
+		fields = append(fields, reflect.TypeFor[Input]().Field(i).Name)
+	}
+	if want := []string{"Bound", "Routes", "Job", "Pin", "Payload", "Losses", "Repair", "Unconfirmed", "Renumbered", "Rests"}; !slices.Equal(fields, want) {
+		t.Errorf("Input has %v: does openTitles see what makes a title no longer ready?", fields)
+	}
+}
+
+// Whose name says of a title that is open, whoever it is known to.
+func TestLookedForByName(t *testing.T) {
+	w := newOpenWorld(t)
+	s, ctx := w.s, t.Context()
 	stored := map[core.RatingKey]core.Title{
 		core.MovieKey(1): {Type: core.TypeMovie, Title: "Glass Harbour", OriginalTitle: "Hafen aus Glas", AlternativeTitles: []string{"Port de verre"}, Year: 2011},
-		core.MovieKey(2): {Type: core.TypeMovie, Title: "Tin Rider 2061", Year: 2014},
-		core.MovieKey(3): {Type: core.TypeMovie, Title: "Undated Kestrel"},
-		core.MovieKey(7): {Type: core.TypeMovie, Title: "Paper Comet 1987", Year: 2014},
 		core.ShowKey(4):  {Type: core.TypeShow, Title: "Copper & Moss", Year: 2003},
-		core.ShowKey(5):  {Type: core.TypeShow, Title: "Hoshi no Mori", Year: 2015},
+		core.ShowKey(5):  {Type: core.TypeShow, Title: "Hoshi no Mori", Year: 2015, Genres: []string{"Animation"}, Language: "ja"},
+		core.MovieKey(6): {Type: core.TypeMovie, Title: "Another Thing", Year: 2011},
+	}
+	if anime := stored[core.ShowKey(5)]; !anime.IsAnime() {
+		t.Fatal("not an anime")
 	}
 	known, loaded, reads := true, 0, 0
-	l := &LookedFor{Store: s, NameKey: func(name string) string { return name },
+	l := &LookedFor{Store: s, NameKey: func(name string) string { return name }, Configured: func() map[string]string { return w.conf },
 		Titles: func(_ context.Context, keys []core.RatingKey) (out []core.Title, _ error) {
 			reads++
 			for _, key := range keys {
-				if title, ok := stored[key]; ok && key != core.MovieKey(3) {
+				if title, ok := stored[key]; ok { // nobody knows the ninth
 					title.Key = key
 					out = append(out, title)
 				}
 			}
 			return out, nil
 		},
-		// The feeds have no use for the third one, and nobody knows the ninth.
-		Stored: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
-			if title, ok := stored[key]; ok {
-				title.Key = core.MovieKey(33)
-				return &title, nil
-			}
-			return nil, core.ErrNotFound
-		},
 		Anime: func(*core.Title) ([]string, bool) { return []string{"Forest of Stars"}, known },
 		Load:  func(*core.Title) { loaded++ },
 	}
-	for _, name := range []string{"Glass.Harbour.2011.1080p", "x"} {
-		if got, err := l.Of(ctx, []string{name}); err != nil || got[0] || reads != 0 {
-			t.Errorf("nothing is kept: %v %v, %d reads", got, err, reads)
-		}
+	const torrent = "c0dec0dec0dec0dec0dec0dec0dec0dec0dec0de"
+	of := func(names ...string) LookedForItems {
+		t.Helper()
+		torrents := make([]string, len(names))
+		torrents[len(names)-1] = torrent
+		return must(l.Of(ctx, torrents, names))
 	}
-	anime := stored[core.ShowKey(5)]
-	anime.Genres, anime.Language = []string{"Animation"}, "ja"
-	if !anime.IsAnime() {
-		t.Fatal("not an anime")
+	if got := of("Glass.Harbour.2011.1080p", "x264", ""); slices.Contains(got.Looking, true) || reads != 0 {
+		t.Errorf("nothing is kept: %+v, %d reads", got, reads)
 	}
-	stored[core.ShowKey(5)] = anime
-	for _, key := range []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3), core.MovieKey(7), core.EpisodeKey(4, 2, 1), core.EpisodeKey(5, 1, 1), core.MovieKey(9)} {
-		must(s.Add(ctx, Keep{TitleKey: key}, owner))
+	for _, key := range []core.RatingKey{core.MovieKey(1), core.EpisodeKey(4, 2, 1), core.EpisodeKey(5, 1, 1), core.MovieKey(9)} {
+		w.kept(key, "auto")
 	}
-	must(db.ExecContext(ctx, `INSERT INTO keep_imports(source,item,title_key,by_id,step,detail,created_at) VALUES('s',1,?,1,?,?,0)`, core.MovieKey(8), ImportMissing,
-		string(must(json.Marshal(ImportTitle{Name: "Lowland Signal", Year: 1988, Copies: []ImportCopy{{Name: "lls-xv1d", From: []string{`D:\get\odd-folder-77\a.mkv`}}}})))))
+	imported := func(id int64, title ImportTitle) {
+		w.exec(`INSERT INTO keep_imports(id,source,item,title_key,by_id,step,detail,created_at) VALUES(?,'s',?,0,1,?,?,0)`, id, id, ImportMissing, string(must(json.Marshal(title))))
+	}
+	imported(1, ImportTitle{Name: "Lowland Signal", Year: 1988, Copies: []ImportCopy{{Name: "lls-xv1d", From: []string{`D:\library\odd folder\Season 01\a.mkv`, "/downloads/one more/b.mkv"}}}})
 	known = false
-	if _, err := l.Of(ctx, []string{"a"}); !errors.Is(err, ErrNamesUnread) || loaded != 1 {
-		t.Errorf("an anime whose names are not known: %v, loaded %d times", err, loaded)
+	if got := of("Another.Thing.2011.1080p"); !got.Unread || got.Looking[0] || loaded != 1 {
+		t.Errorf("an anime whose names are not known: %+v, loaded %d times", got, loaded)
 	}
 	known = true
 	cases := []struct {
 		name string
 		want bool
 	}{
-		{"Glass.Harbour.2011.1080p.BluRay.x264-GRP", true}, {"Glass.Harbour.2012.1080p", true}, {"Glass.Harbour.2010.1080p", true}, {"Glass.Harbour.1080p.WEB", true},
-		{"Glass.Harbour.2013.1080p", false}, {"Glass.Harbour.1975.DVDRip", false}, {"Glass Harbour", true}, {"Glass.Harbour.Two.2011.1080p", false},
-		{"Hafen.aus.Glas.2011.German.1080p", true}, {"[Grp] Port de verre (2011) [1080p].mkv", true},
-		{"Tin.Rider.2061.2014.2160p", true}, {"Tin.Rider.2061.1080p", true}, {"Tin.Rider.2014.2160p", false},
-		{"Paper.Comet.1987.1080p", true}, {"Paper.Comet.1987.2014.1080p", true}, {"Paper.Comet.2014.1080p", false},
-		{"Undated.Kestrel.1955.1080p", true},
-		{"Copper.and.Moss.S01E02.1080p", true}, {"Copper & Moss Season 1-4 Complete", true}, {"Copper.and.Moss.2021.S01", true},
-		{"Hoshi no Mori - 07 [1080p]", true}, {"[Grp] Forest of Stars - 07 [1080p].mkv", true},
-		{"Lowland.Signal.1989.1080p", true}, {"Lowland.Signal.1995.1080p", false}, {"lls-xv1d", true}, {"odd-folder-77", true},
+		{"Glass.Harbour.1975.DVDRip", true}, {"Hafen.aus.Glas.2011.German.1080p", true}, {"[Grp] Port de verre (2011) [1080p].mkv", true},
+		{"Copper.and.Moss.S01E02.1080p", true}, {"Hoshi no Mori - 07 [1080p]", true}, {"[Grp] Forest of Stars - 07 [1080p].mkv", true},
+		{"Lowland.Signal.1995.1080p", true}, {"lls-xv1d", true}, {"odd folder", true}, {"one more", true}, {"a.mkv", true}, {"library", false}, {"downloads", false},
 		{"", true}, {"9f8a7b6c5d4e3f2a1b0c", true}, {"S01E02.mkv", true},
-		{"Another.Thing.2011.1080p", false}, {"Another.Thing.S01E01.1080p", false},
+		{"Another.Thing.2011.1080p", false}, {"Another.Thing.S01E01.1080p", false}, {"Up.2009.1080p", false},
 	}
 	names := make([]string, len(cases))
 	for i, tc := range cases {
 		names[i] = tc.name
 	}
-	got := must(l.Of(ctx, names))
+	got := of(names...)
 	for i, tc := range cases {
-		if got[i] != tc.want {
-			t.Errorf("%q: %t, want %t", tc.name, got[i], tc.want)
+		if got.Looking[i] != tc.want {
+			t.Errorf("%q: %t, want %t", tc.name, got.Looking[i], tc.want)
 		}
 	}
 	// One by one the names are not read again, and a title that comes since is.
 	n := reads
-	if got := must(l.Of(ctx, []string{"Glass.Harbour.2011.1080p"})); !got[0] || reads != n {
-		t.Errorf("alone: %v, %d more reads", got, reads-n)
+	if got := of("Glass.Harbour.2011.1080p"); !got.Looking[0] || got.Unread || reads != n {
+		t.Errorf("alone: %+v, %d more reads", got, reads-n)
 	}
-	stored[core.MovieKey(6)] = core.Title{Type: core.TypeMovie, Title: "Another Thing", Year: 2011}
-	must(s.Add(ctx, Keep{TitleKey: core.MovieKey(6)}, owner))
-	if got := must(l.Of(ctx, []string{"Another.Thing.2011.1080p"})); !got[0] || reads != n+1 {
-		t.Errorf("kept since: %v, %d more reads", got, reads-n)
+	w.kept(core.MovieKey(6), "auto")
+	if got := of("Another.Thing.2011.1080p"); !got.Looking[0] || reads != n+1 {
+		t.Errorf("kept since: %+v, %d more reads", got, reads-n)
 	}
-	must(db.ExecContext(ctx, `DELETE FROM keep_titles`))
-	must(db.ExecContext(ctx, `DELETE FROM keep_imports`))
-	if got := must(l.Of(ctx, names)); slices.Contains(got, true) {
-		t.Errorf("nothing is kept any more: %v", got)
+	// An import's record is read when it is new, and again when its row says that it was
+	// written anew.
+	w.exec(`UPDATE keep_imports SET detail='{'`)
+	if got := of("lls-xv1d"); !got.Looking[0] || got.Imported[0] {
+		t.Errorf("read before: %+v", got)
+	}
+	w.exec(`UPDATE keep_imports SET tries=1,detail=?`, string(must(json.Marshal(ImportTitle{Name: "Lowland Signal", Copies: []ImportCopy{{Hash: "C0DEC0DEC0DEC0DEC0DEC0DEC0DEC0DEC0DEC0DE"}}}))))
+	if got := of("Thing.One.2011"); got.Looking[0] || !got.Imported[0] {
+		t.Errorf("a torrent named since: %+v", got)
+	}
+	w.exec(`INSERT INTO keep_imports(id,source,item,by_id,step,detail,created_at) VALUES(2,'s',2,1,?,'{',0)`, ImportMissing)
+	if _, err := l.Of(ctx, []string{""}, []string{"a"}); err == nil {
+		t.Error("a record that cannot be read holds nothing back")
+	}
+	w.exec(`DELETE FROM keep_imports`)
+	w.exec(`DELETE FROM keep_titles`)
+	if got := of(names...); slices.Contains(got.Looking, true) || slices.Contains(got.Imported, true) {
+		t.Errorf("nothing is kept any more: %+v", got)
 	}
 }

@@ -30,14 +30,17 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 	}
 	a.debrid.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{{ID: "box", Kind: config.DebridTorBox, Enabled: true, APIKey: "test-key"}}})
 
+	exec(`INSERT INTO keep_identities(provider_id,credential_fp,account_fp) VALUES('box',?,'someone')`, a.debrid.KeepCredentials()["box"])
+
 	const other = "998" // an id the account does not list
 	hold := func(hash, item, status string) (id int64) {
 		t.Helper()
-		exec(`INSERT INTO keep_holds(protocol,content_key,created_at) VALUES('torrent',?,1)`, hash)
+		exec(`INSERT INTO keep_holds(protocol,content_key,vault_key,created_at) VALUES('torrent',?,?,1)`, hash, "bt:"+hash)
+		exec(`INSERT INTO vault_releases(key,kind,name,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info) VALUES(?,'torrent','n','t',0,0,0,0,0,0,'',0,0,7,'','',0,0,0,'','{}')`, "bt:"+hash)
 		if err := a.db.QueryRowContext(ctx, `SELECT id FROM keep_holds WHERE content_key=?`, hash).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
-		exec(`INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,origin,status,updated_at) VALUES(?,'box','someone',?,'matched',?,1)`, id, item, status)
+		exec(`INSERT INTO keep_routes(hold_id,provider_id,account_fp,selection,item_id,origin,status,updated_at) VALUES(?,'box','someone','{"all":true}',?,'matched',?,1)`, id, item, status)
 		return id
 	}
 	keeps, torrents := int64(0), 0
@@ -52,7 +55,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 		exec(`INSERT INTO keep_titles(id,title_key,slot,profile,created_at,updated_at) VALUES(?,?,?,'HD',0,0)`, keeps, key, slot)
 		exec(`INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?)`, keeps, key)
 		if status != "" {
-			exec(`UPDATE keep_bindings SET hold_id=? WHERE keep_id=?`, hold(fresh(), other, status), keeps)
+			exec(`UPDATE keep_bindings SET hold_id=?,file_path='a.mkv',payload_crc=7 WHERE keep_id=?`, hold(fresh(), other, status), keeps)
 		}
 		return keeps
 	}
@@ -85,7 +88,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 		{"a job that failed", true, func(film, _ core.RatingKey) { job(keepAs(film, "auto", ""), film, "retry", "failed", "") }},
 		{"a job beside a copy", true, func(film, _ core.RatingKey) { job(keepAs(film, "auto", "present"), film, "retry", "queued", "") }},
 		{"a copy that was lost", true, func(film, _ core.RatingKey) {
-			id := keepAs(film, "auto", "present")
+			id := keepAs(film, "auto", "gone")
 			exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,at,cause) SELECT keep_id,hold_id,'someone',1,'gone' FROM keep_bindings WHERE keep_id=?`, id)
 		}},
 		{"a copy that is gone and nobody noted", true, func(film, _ core.RatingKey) { keepAs(film, "auto", "gone") }},
@@ -112,7 +115,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 			imported(film, 0, `{"on":true,"copies":[{"hash":"`+fresh()+`","size":5}]}`)
 		}},
 		{"imported, not monitored", true, func(_, show core.RatingKey) { imported(show, 0, `{"show":true}`) }},
-		{"imported, could not be bound", true, func(film, _ core.RatingKey) { imported(film, 10, `{`) }},
+		{"imported, could not be bound", true, func(film, _ core.RatingKey) { imported(film, 10, `{"name":"Somewhere"}`) }},
 		{"a list wants it", true, func(film, _ core.RatingKey) { list(film, keep.ListWaiting) }},
 		{"a list that waits for a yes", true, func(_, show core.RatingKey) { list(show, keep.ListAsking) }},
 		{"a better copy is chosen", true, func(film, _ core.RatingKey) {
@@ -141,6 +144,18 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 		{"a copy that was lost and is back", false, func(film, _ core.RatingKey) {
 			id := keepAs(film, "auto", "present")
 			exec(`INSERT INTO keep_losses(keep_id,hold_id,account_fp,at,cause,why) SELECT keep_id,hold_id,'someone',1,'gone','back' FROM keep_bindings WHERE keep_id=?`, id)
+		}},
+		{"it left its list and another wants it", true, func(film, _ core.RatingKey) {
+			exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,'left','l',0),(?,'list','m',0)`, keepAs(film, "auto", ""), keeps)
+		}},
+		{"it left its list and nothing wants it", false, func(film, _ core.RatingKey) {
+			exec(`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,'left','l',0)`, keepAs(film, "auto", ""))
+		}},
+		{"a copy on an account that is not set up", true, func(film, _ core.RatingKey) {
+			exec(`UPDATE keep_routes SET account_fp='before' WHERE hold_id=(SELECT hold_id FROM keep_bindings WHERE keep_id=?)`, keepAs(film, "auto", "present"))
+		}},
+		{"a copy without its file", true, func(film, _ core.RatingKey) {
+			exec(`UPDATE keep_routes SET selection='{"paths":["b.mkv"]}' WHERE hold_id=(SELECT hold_id FROM keep_bindings WHERE keep_id=?)`, keepAs(film, "auto", "present"))
 		}},
 		{"a list that has let it go", false, func(film, _ core.RatingKey) { list(film, keep.ListBeyond) }},
 		{"not kept", false, func(core.RatingKey, core.RatingKey) {}},
@@ -204,7 +219,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 				case "another title, as another item":
 					keeps++
 					exec(`INSERT INTO keep_titles(id,title_key,profile,created_at,updated_at) VALUES(?,?,'HD',0,0)`, keeps, core.MovieKey(int64(9000+n)))
-					exec(`INSERT INTO keep_bindings(keep_id,title_key,hold_id) VALUES(?,?,?)`, keeps, core.MovieKey(int64(9000+n)), hold(hash, other, "present"))
+					exec(`INSERT INTO keep_bindings(keep_id,title_key,hold_id,file_path,payload_crc) VALUES(?,?,?,'a.mkv',7)`, keeps, core.MovieKey(int64(9000+n)), hold(hash, other, "present"))
 					r.want = debrid.CleanupKept
 				}
 				box.hashes = append(box.hashes, hash)

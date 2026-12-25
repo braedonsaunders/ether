@@ -19,6 +19,7 @@ func TestTorrentsOfEveryRecord(t *testing.T) {
 	where := map[string][]string{
 		"by the item (ItemsProtected)":                           {"keep_holds", "keep_routes", "keep_bindings", "keep_dispatches", "keep_jobs"},
 		"by the hash (WantedTorrents)":                           {"keep_jobs"},
+		"by the torrents of an import (LookedFor)":               {"keep_imports"},
 		"by the hash (LeftTorrents)":                             {"keep_holds", "keep_replaced"},
 		"none meanwhile (Importing)":                             {"keep_imports"},
 		"by the name (LookedFor)":                                {"keep_bindings", "keep_titles", "keep_list_titles", "keep_imports"},
@@ -109,9 +110,6 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 	job(JobFailed, JobRetry, pick(20).Encode())
 	job(JobDone, JobRetry, pick(21).Encode())
 	job(JobCancelled, JobRetry, pick(22).Encode())
-	// An import's title names its torrents, in the server's spelling.
-	must(db.ExecContext(ctx, `INSERT INTO keep_imports(source,item,by_id,step,detail,created_at) VALUES('s',1,1,?,?,0),('s',2,1,?,?,0)`,
-		ImportMissing, string(must(json.Marshal(ImportTitle{Copies: []ImportCopy{{Hash: strings.ToUpper(hash(15))}}}))), ImportConfirmed, string(must(json.Marshal(ImportTitle{Copies: []ImportCopy{{Hash: hash(24)}}})))))
 	// A pick that failed is the title's until a person clears it or another job follows.
 	job(JobFailed, JobRetry, pick(14).Encode())
 	must(db.ExecContext(ctx, `UPDATE keep_jobs SET reason=? WHERE keep_id=?`, ReasonPicked, n))
@@ -145,9 +143,8 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		read func() (map[string]bool, error)
 		want []string
 	}{
-		{"wanted", func() (map[string]bool, error) { return s.WantedTorrents(ctx, asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 24, 26, 28, 29, 39)},
+		{"wanted", func() (map[string]bool, error) { return s.WantedTorrents(ctx, asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 26, 28, 29, 39)},
 		{"wanted, of one", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(12)) }, named(12)},
-		{"wanted, of one in capitals", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(15)) }, named(15)},
 		{"wanted, of one in both", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(16)) }, named(16)},
 		{"wanted, of one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(18)) }, named(18)},
 		{"wanted, not the one in the notes", func() (map[string]bool, error) { return s.WantedTorrents(ctx, named(37)) }, nil},

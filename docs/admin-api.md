@@ -1498,8 +1498,9 @@ for about four hours.
 
 An outcome is `pending`, `added`, `present`, `unfinished`, `unavailable`,
 `partial`, `refused`, `private`, `failed`, `unclear`, `waiting for its files`,
-`files still to be chosen` or `added, not read yet`. Show one you do not know as
-it is. `unclear` means that an add was sent and its answer never came. It is sent
+`files still to be chosen`, `added, not read yet` or `not there any more`. Show one
+you do not know as it is. A restore adds a row at most once: when the item it was to
+go on with was taken away meanwhile, the row ends with `not there any more`. `unclear` means that an add was sent and its answer never came. It is sent
 again only once a later list of the account shows the torrent missing. `partial`, also
 as an `action`, means that the account holds the torrent finished, but with only part of
 its files. Nothing is sent for it, since Real-Debrid takes no second choice of files: remove

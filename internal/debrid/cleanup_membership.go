@@ -35,6 +35,8 @@ const (
 	CleanupWanted CleanupReason = "chosen for a kept title"
 	// CleanupLooking: by its name it may be of a title that Keep has no ready copy of.
 	CleanupLooking CleanupReason = "Keep is still looking for its title"
+	// CleanupUnread: any item may be of a title whose names are being loaded.
+	CleanupUnread CleanupReason = "the names of an anime that Keep still looks for are not loaded yet"
 	// CleanupPrivate: its hash alone would not bring it back.
 	CleanupPrivate CleanupReason = "private"
 	CleanupRecent  CleanupReason = "recently added"
@@ -193,6 +195,7 @@ type KeptNames struct {
 	Wanted  map[string]bool // by hash: named for a title that is to have it
 	Left    map[string]bool // by hash: left by the last title that had it
 	Looking []bool          // by place: named as a title that has no ready copy
+	Unread  bool            // not all names of those titles are known yet
 }
 
 var (
@@ -347,6 +350,8 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 		out[i] = x.use(r)
 		if known.Looking[i] {
 			out[i].add(CleanupLooking)
+		} else if known.Unread {
+			out[i].add(CleanupUnread)
 		}
 		if !cleanupTarget(e, r) || o.Contradicted(r) {
 			out[i].add(CleanupState)

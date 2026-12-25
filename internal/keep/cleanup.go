@@ -38,15 +38,14 @@ CREATE INDEX keep_replaced_content ON keep_replaced(content_key) WHERE protocol=
 var reTorrent = regexp.MustCompile(`(?i)\b[0-9a-f]{40}\b`)
 
 // wantedSQL are the records that name a torrent some title is to have: those of the open
-// jobs, a pick that failed, which stays the title's until a person clears it, and those of
-// the titles of an import, however far it is: one goes on between two questions.
+// jobs, and a pick that failed, which stays the title's until a person clears it. Those that
+// an import names are LookedFor's to tell, which reads each of its records once.
 //
 // A pass of a job writes down which torrents on an account it may still bind ("waits",
 // match.Resume), as far as it saw them. What the job noted of its releases counts beside
 // that (mayWait).
 const wantedSQL = `SELECT resume_release,attempts FROM keep_jobs WHERE status IN ('queued','running','waiting')
- UNION ALL SELECT resume_release,'' FROM keep_jobs j WHERE status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)
- UNION ALL SELECT detail,'' FROM keep_imports`
+ UNION ALL SELECT resume_release,'' FROM keep_jobs j WHERE status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)`
 
 // mayWait are the torrents that a job could wait for by what it noted of its releases
 // (Job.Attempts): those it last saw as unfinished, or could not read. What neither the
@@ -172,9 +171,9 @@ type ImportUnderWay struct {
 // Importing are the imports that may still find a title's copy on an account. One knows
 // many by a name or a link alone, and those it has not read yet not at all, so meanwhile
 // any item can be one of them. A title nothing of which was there, or whose copies could
-// not be bound (ImportMissing), is protected by its torrents (wantedSQL) and its names
-// (LookedFor). An import that nobody confirmed is over after a week, also while Keep is
-// off and nobody forgets it (forgetImports).
+// not be bound (ImportMissing), is protected by its torrents and its names (LookedFor). An
+// import that nobody confirmed is over after a week, also while Keep is off and nobody
+// forgets it (forgetImports).
 func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
