@@ -46,7 +46,7 @@ var errChosenSourceTooSlow = errors.New("the source is too slow to play the vers
 // checkStartupStarvation gives a blocked startup read a recovery window.
 // Once armed, the deadline belongs to the playback session: encoder retries,
 // short gaps between reads and provisional selections cannot renew it.
-func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.RecoveryBuffer, blocked time.Duration, now time.Time, epoch uint64) bool {
+func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.RecoveryBuffer, read *sourceRead, blocked time.Duration, now time.Time, epoch uint64) bool {
 	s.mu.Lock()
 	if s.closed || s.cur != g {
 		s.mu.Unlock()
@@ -72,6 +72,9 @@ func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.Recov
 	}
 	s.startupRecovering = true
 	s.mu.Unlock()
+	if blocked >= startupStallEvidence {
+		m.noteUnansweredRead(g, read)
+	}
 
 	m.mu.Lock()
 	if m.closed {

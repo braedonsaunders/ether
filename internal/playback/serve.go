@@ -1064,6 +1064,9 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			if n > 0 && meter && g.sess.current() == g {
 				m.noteStalledRangeRead(g, pos, int64(n))
 			}
+			if n == 0 && meter && ctx.Err() == nil && unanswered(err) {
+				m.noteUnansweredRead(g, &sourceRead{offset: pos, length: want})
+			}
 			if n > 0 && meter && g.sess.isRegistered() && g.sess.current() == g {
 				now := m.now()
 				// An encoder can open several overlapping HTTP ranges in

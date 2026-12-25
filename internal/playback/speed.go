@@ -598,7 +598,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	}
 	blocked := evidence.blocked
 	if (tracksSeeks || (!hasHLS && decision == core.DecisionDirectPlay)) &&
-		m.checkStartupStarvation(s, g, recovery, blocked, now, startupEpoch) {
+		m.checkStartupStarvation(s, g, recovery, evidence.pending, blocked, now, startupEpoch) {
 		return
 	}
 	m.noteTimelineStall(s, now)

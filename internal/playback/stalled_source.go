@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -65,6 +66,22 @@ func (m *Manager) recoverStalledRead(s *session, g *generation, hls core.HLSSess
 	}
 }
 
+// noteUnansweredRead keeps the place of a read that its host never answered, so
+// that the next play asks for that place before it takes the copy again. A play
+// that has not begun, or whose copy may not be replaced, ends before the slower
+// watch over a running play would notice.
+func (m *Manager) noteUnansweredRead(g *generation, read *sourceRead) {
+	if read != nil && g.waitsSilently() {
+		m.rememberStalledRead(g, read)
+	}
+}
+
+// unanswered reports an error that says only that the time to answer ran out.
+func unanswered(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
+}
+
 func (m *Manager) rememberStalledRead(g *generation, read *sourceRead) {
 	if read.length <= 0 {
 		return
@@ -93,6 +110,7 @@ func (m *Manager) clearStalledRangeLocked(key stalledReleaseKey, span stalledFil
 	delete(m.stalledRanges[key], span)
 	if len(m.stalledRanges[key]) == 0 {
 		delete(m.stalledRanges, key)
+		delete(m.stalledChecked, key)
 	}
 }
 
@@ -118,7 +136,7 @@ func (m *Manager) noteStalledRangeRead(g *generation, offset, length int64) {
 	}
 }
 
-func (m *Manager) verifyStalledRanges(ctx context.Context, g *generation) error {
+func (m *Manager) verifyStalledRanges(parent context.Context, g *generation) error {
 	key := stalledReleaseKey{g.sess.ident.key, g.releaseID()}
 	m.stalledMu.Lock()
 	pending := make(map[stalledFileRange]uint64, len(m.stalledRanges[key]))
@@ -127,14 +145,29 @@ func (m *Manager) verifyStalledRanges(ctx context.Context, g *generation) error 
 			pending[span] = version
 		}
 	}
+	checked, failed := m.stalledChecked[key]
 	m.stalledMu.Unlock()
 	if len(pending) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	// One start can come to the same copy twice: as the copy it was bound to, and
+	// then as the best one there is. Its time is too short to wait twice.
+	if failed && m.now().Sub(checked) < core.PlayStartBudget {
+		return core.ErrSourceUnavailable
+	}
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	for span, version := range pending {
 		if _, err := m.trialSourceRange(ctx, g, span.offset, span.length); err != nil {
+			if parent.Err() == nil {
+				m.stalledMu.Lock()
+				if m.stalledChecked == nil {
+					m.stalledChecked = make(map[stalledReleaseKey]time.Time)
+				}
+				m.stalledChecked[key] = m.now()
+				m.stalledMu.Unlock()
+				m.log.Info("a copy that stopped answering still doesn't answer", "release", g.releaseID(), "offset", span.offset)
+			}
 			return errors.Join(core.ErrSourceUnavailable, err)
 		}
 		m.stalledMu.Lock()

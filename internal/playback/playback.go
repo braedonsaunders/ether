@@ -322,6 +322,7 @@ type Manager struct {
 	stalledMu         sync.Mutex
 	stalledRanges     map[stalledReleaseKey]map[stalledFileRange]uint64
 	stalledVersion    uint64
+	stalledChecked    map[stalledReleaseKey]time.Time // last check that got no answer
 	subtitleScheduled map[string]bool
 	subtitleRunning   bool
 	channelWarmActive int
