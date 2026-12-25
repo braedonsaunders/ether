@@ -73,10 +73,8 @@ func headerSentence(locale, text, value string) string {
 }
 
 // formatMicroHeader joins the parts that exist, e.g.
-// "96% Match · Directed by Denis Villeneuve · Ends at 10:45 PM". zone is where
-// the viewer is. When it is nil the finish time is left out: the server's own
-// zone is wrong for a viewer in another country, and apps that show a finish
-// time read it off the device's clock.
+// "96% Match · Directed by Denis Villeneuve · Ends at 10:45 PM", the finish time
+// as a clock in zone shows it.
 func formatMicroHeader(mr core.MicroReason, reason tasteReason, locale string, zone *time.Location, h24 bool) string {
 	var parts []string
 	add := func(text, value string) {
@@ -90,7 +88,7 @@ func formatMicroHeader(mr core.MicroReason, reason tasteReason, locale string, z
 	if reason.text != "" {
 		add(reason.text, reason.value)
 	}
-	if mr.HasEnd && zone != nil {
+	if mr.HasEnd {
 		add(textEndsAt, formatClock(mr.EndsAt.In(zone), h24))
 	}
 	return strings.Join(parts, " · ")
@@ -106,14 +104,22 @@ func (e *Engine) headerLocale(reader string) string {
 	return rowtext.Locale(cmp.Or(reader, server))
 }
 
-// headerClock24 follows the region of the client's language ("pl" is Poland).
-// The owner's format is for clients that name no language.
+// headerClock24 is the owner's "Finish time format" when they chose one. Left to
+// the language, it follows the region of the client's ("pl" is Poland), then the
+// server's.
 func (e *Engine) headerClock24(reader string) bool {
+	style := ""
+	if e.opts.ClockFormat != nil {
+		style = strings.TrimSpace(e.opts.ClockFormat())
+	}
+	if style == "12h" || style == "24h" {
+		return clockIs24h(style)
+	}
 	tags, _, err := language.ParseAcceptLanguage(strings.ReplaceAll(reader, "_", "-"))
 	if err == nil && len(tags) > 0 {
 		if region, confidence := tags[0].Region(); confidence != language.No {
 			return clockIs24h("und-" + region.String())
 		}
 	}
-	return e.clock24()
+	return clockIs24h(style)
 }

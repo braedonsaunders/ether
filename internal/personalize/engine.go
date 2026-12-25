@@ -186,7 +186,7 @@ type Options struct {
 	// Language is the server's language, for clients that name none.
 	Language func() string
 	// ViewerZone is where a viewer is, or nil when nobody said. The decision
-	// header names a finish time only for a known zone.
+	// header then names the finish time in the server's zone.
 	ViewerZone func(*core.User) *time.Location
 
 	ModelTTL        time.Duration // rebuild an active viewer's model after this (default 3h)

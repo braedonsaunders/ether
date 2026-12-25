@@ -18,8 +18,8 @@ import (
 // model is still thin get no percentage rather than a fake one, and the
 // scale tops out at 98 so not everything is "99% Match". The finish time
 // is now + remaining runtime (resume-aware; a show's runtime is its
-// episode runtime), shown only for a viewer whose time zone is set. The
-// language and clock are the viewer's: see microreason_locale.go.
+// episode runtime), in the viewer's time zone if one is set and in the server's
+// otherwise. The language is the viewer's: see microreason_locale.go.
 
 // matchConfidence is the taste confidence below which no percentage is
 // shown: the model does not know the viewer well enough yet.
@@ -68,9 +68,11 @@ func (e *Engine) MicroReason(ctx context.Context, user *core.User, t *core.Title
 		mr.EndsAt = now.Add(rem)
 		mr.HasEnd = true
 	}
-	var zone *time.Location
+	zone := e.loc
 	if e.opts.ViewerZone != nil {
-		zone = e.opts.ViewerZone(user)
+		if set := e.opts.ViewerZone(user); set != nil {
+			zone = set
+		}
 	}
 	mr.Header = formatMicroHeader(mr, reason, locale, zone, e.headerClock24(reader))
 	return mr
@@ -213,14 +215,6 @@ func (e *Engine) nextEpisodeRuntime(ctx context.Context, user *core.User, show *
 		return runtime
 	}
 	return 0
-}
-
-func (e *Engine) clock24() bool {
-	style := ""
-	if e.opts.ClockFormat != nil {
-		style = strings.TrimSpace(e.opts.ClockFormat())
-	}
-	return clockIs24h(style)
 }
 
 // clockIs24h interprets a style ("12h"/"24h") or a locale ("en-GB").

@@ -9,8 +9,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// The header is in the client's language, and names a finish time only in the
-// viewer's own zone, never in the server's.
+// The header is in the client's language, and names the finish time in the viewer's
+// zone, or in the server's when none is set. The owner's clock goes before the region.
 func TestMicroReasonHeaderFollowsTheViewer(t *testing.T) {
 	now := time.Date(2026, 10, 14, 20, 5, 0, 0, time.UTC)
 	warsaw, err := time.LoadLocation("Europe/Warsaw")
@@ -38,13 +38,14 @@ func TestMicroReasonHeaderFollowsTheViewer(t *testing.T) {
 	for _, c := range []struct {
 		name, reader, server, clock string
 		zone                        *time.Location
-		reason, end                 string // end "" = no finish time
+		reason, end                 string
 	}{
-		{"zone unknown", "en-US", "en-US", "", nil, "Directed by Vera Villeneuve", ""},
-		{"Polish, zone unknown", "pl", "en-US", "", nil, "Reżyseria: Vera Villeneuve", ""},
-		{"Polish in Poland", "pl-PL,pl;q=0.9,en;q=0.8", "en-US", "12h", warsaw, "Reżyseria: Vera Villeneuve", "Koniec o 23:45"},
+		{"zone unknown", "en-US", "en-US", "", nil, "Directed by Vera Villeneuve", "Ends at 9:45 PM"},
+		{"Polish, zone unknown", "pl", "en-US", "", nil, "Reżyseria: Vera Villeneuve", "Koniec o 21:45"},
+		{"Polish in Poland", "pl-PL,pl;q=0.9,en;q=0.8", "en-US", "12h", warsaw, "Reżyseria: Vera Villeneuve", "Koniec o 11:45 PM"},
 		{"bare language", "pl", "en-US", "", warsaw, "Reżyseria: Vera Villeneuve", "Koniec o 23:45"},
-		{"American on a 24-hour server", "en_US", "pl-PL", "24h", warsaw, "Directed by Vera Villeneuve", "Ends at 11:45 PM"},
+		{"American on a 24-hour server", "en_US", "pl-PL", "24h", warsaw, "Directed by Vera Villeneuve", "Ends at 23:45"},
+		{"American, clock left to the language", "en_US", "pl-PL", "pl-PL", warsaw, "Directed by Vera Villeneuve", "Ends at 11:45 PM"},
 		{"client names no language", "", "pl-PL", "24h", warsaw, "Reżyseria: Vera Villeneuve", "Koniec o 23:45"},
 		{"no Hungarian text yet", "hu-HU", "en-US", "", warsaw, "Directed by Vera Villeneuve", "Ends at 23:45"},
 	} {
