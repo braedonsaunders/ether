@@ -34,7 +34,10 @@ const lookRequests = 4
 // elsewhere; nothing looks for it here. No account is listed. Whatever is not
 // sure, or takes too long, is left to the search: false says nothing about the
 // title, and nothing of it is remembered.
-func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, profile string, now time.Time) (decision, bool) {
+//
+// That is what episodes in the version of the job hold. With others it is what other
+// versions alone have (keep.OthersHave), which is no more than an offer.
+func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, profile string, others bool, now time.Time) (decision, bool) {
 	show := t.EpisodeShowKey()
 	if p.RankHeld == nil || p.Episodes == nil || show == 0 {
 		return decision{}, false
@@ -45,6 +48,12 @@ func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, profile 
 	held, err := p.heldBy(ctx, show)
 	if err != nil || len(held) == 0 {
 		return decision{}, false
+	}
+	if p.several {
+		of, err := p.Store.OthersHave(ctx, p.slot, hashes(held))
+		if held = slices.DeleteFunc(held, func(r core.Release) bool { return of[r.TorrentInfoHash()] != others }); err != nil || len(held) == 0 {
+			return decision{}, false
+		}
 	}
 	// The first load reads no account, and the whole pass goes on with it. One
 	// that is to be read again is left to the search.

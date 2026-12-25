@@ -12,6 +12,7 @@ type state int
 
 const (
 	canGo    state = iota
+	there          // another version of the title has it, or gets it: no add of its own
 	waits          // until a known time, and its quality is worth the wait
 	unproven       // only without a proof that it is whole
 	notNow         // not taken now, and nothing lesser waits for it
@@ -30,6 +31,9 @@ type choice struct {
 // quality, the best that can go is taken; if none can and one is waited for,
 // nothing lesser is taken either; else the best without proof. again is the
 // earliest time one of the others may be taken.
+//
+// What another version has goes before the others of its quality, for it costs no add. It
+// is taken once none of a higher one can go now: a better one can come by an upgrade.
 func next(all []choice) (take int, again time.Time) {
 	for _, c := range all {
 		if (c.state == waits || c.state == notNow) && !c.until.IsZero() {
@@ -50,6 +54,9 @@ func next(all []choice) (take int, again time.Time) {
 			continue
 		}
 		seen[c.quality] = true
+		if take = best(c.quality, there); take >= 0 {
+			return take, again
+		}
 		if take = best(c.quality, canGo); take >= 0 {
 			return take, again
 		}
@@ -68,13 +75,14 @@ func next(all []choice) (take int, again time.Time) {
 // release at all that Keep could take.
 func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.Time) (all []choice, nzbs, eligible bool) {
 	all = make([]choice, len(candidates))
+	same := p.sameQuality()
 	var kinds []int // the best candidate of each quality
 	for i, rel := range candidates {
 		c := &all[i]
 		c.quality = i
-		if p.Usenet != nil {
+		if same != nil {
 			for _, k := range kinds {
-				if p.Usenet.SameQuality(w.profile, candidates[k], rel) {
+				if same(w.profile, candidates[k], rel) {
 					c.quality = k
 					break
 				}
@@ -102,6 +110,10 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 		}
 		held := keep.HeldUntil(j.Attempts, rel.ID, hash, now)
 		learned, known := w.learned[i]
+		if _, has := w.offers[hash]; has || p.others[hash] && len(w.open[hash]) > 0 && !known {
+			c.state = there // not if it was tried and its account cannot be read
+			continue
+		}
 		behind := usenet && keep.Unproven(j.Attempts, rel.ID) && j.Reason != keep.ReasonPicked
 		switch {
 		case !held.IsZero() && usenet && !behind:

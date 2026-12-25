@@ -195,6 +195,9 @@ type look struct {
 // a film that waits. With an error only waits is to be relied on.
 func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sending bool, now time.Time) (look, error) {
 	l := look{film: Film{Out: true, Home: true, Search: true}, search: p.Search}
+	if p.several && !exact && p.up == nil && p.Version != nil {
+		l.search = p.searchVersion
+	}
 	fed, ok := j.Fed()
 	if l.fed = ok && !exact; l.fed {
 		l.search = p.again(fed)
@@ -245,13 +248,7 @@ const askedNZBs = 10
 // goes on with that. With a look more to come (gaps.go) nothing is written down.
 func (p *pass) asked(j keep.Job) searcher {
 	return func(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-		var out core.KeepReview
-		var err error
-		if p.Review != nil {
-			out, err = p.Review(ctx, t, profile)
-		} else {
-			out.Eligible, err = p.Search(ctx, t, profile)
-		}
+		out, err := p.review(ctx, t, profile)
 		v := out.Verdict(err)
 		if p.up != nil {
 			var berr error

@@ -47,7 +47,7 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
+	w := walk{stopped: stopped, open: open, offers: d.offers, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
 	for {
 		r, on := p.try(ctx, long, j, t, d, &w, now)
 		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.nzbs() {
@@ -92,6 +92,7 @@ var errPassedOver = errors.New("keep: every account that could take the release 
 type walk struct {
 	profile  string
 	stopped  map[keep.OpenContent]bool // other titles' adds stopped at their file selection
+	offers   map[string]decision       // decision.offers
 	open     map[string][]string       // torrents with an open add and its accounts, stopped ones aside
 	rooms    rooms
 	learned  map[int]time.Time // the candidates that cannot be taken now, and when again if that is known
@@ -211,6 +212,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 			chosen.Why = keep.ChoseNext
 		}
 		r.Search = &chosen
+	}
+	if d, ok := w.offers[rel.InfoHash]; ok && !usenet && all[i].state == there {
+		return p.take(d, rel, r), false
 	}
 	refusal := keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.InfoHash}
 	if i != 0 {
