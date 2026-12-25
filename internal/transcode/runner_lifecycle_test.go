@@ -11,9 +11,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 func TestEncoderLifecycleHelper(t *testing.T) {
@@ -95,23 +98,33 @@ func TestStoppedProgramEndsWithoutItsGuardian(t *testing.T) {
 		t.Skip("a process can't be made to stand still here")
 	}
 	t.Setenv("ETHER_TEST_ENCODER_MODE", "wait")
-	p, err := startExec(t.Context(), Command{Path: os.Args[0], Args: []string{"-test.run=^TestEncoderLifecycleHelper$"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := suspend(p.cmd.Process); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	p.patience = 100 * time.Millisecond
-	for err := error(&leftBehind{}); err != context.Canceled; err = p.end(ctx, "helper") {
-		if t.Context().Err() != nil {
-			t.Fatal("still there")
+	for name, stop := range map[string]func(*execProcess) error{
+		"its time is up": func(p *execProcess) error {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if err := p.end(ctx); err != context.Canceled {
+				return fmt.Errorf("said %v", err)
+			}
+			return nil
+		},
+		"a film stops it": func(p *execProcess) error { p.Stop(); return nil },
+	} {
+		p, err := startExec(t.Context(), Command{Path: os.Args[0], Args: []string{"-test.run=^TestEncoderLifecycleHelper$"}})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if encoderLives(p.pid) {
-		t.Fatal("the program goes on without its guardian")
+		if err := suspend(p.cmd.Process); err != nil {
+			t.Fatal(err)
+		}
+		p.patience = time.Second
+		if err := stop(p); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		for deadline := time.Now().Add(time.Minute); encoderLives(p.pid); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the program goes on without its guardian", name)
+			}
+		}
 	}
 }
 
@@ -141,7 +154,7 @@ func TestProgramThatOutlivesItsGuardian(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, left := errors.AsType[*leftBehind](p.end(ctx, "helper")); !left {
+	if _, left := errors.AsType[*leftBehind](p.end(ctx)); !left {
 		t.Fatal("a program that outlives its guardian counts as ended")
 	}
 	<-p.done
@@ -156,8 +169,71 @@ func TestProgramThatOutlivesItsGuardian(t *testing.T) {
 	_ = program.Process.Kill()
 	_ = program.Wait()
 	reaped = true
-	if encoderLives(p.pid) || !p.force("helper") {
+	if encoderLives(p.pid) || !p.force() {
 		t.Error("one that is gone counts as there")
+	}
+}
+
+// heldRunner starts a first conversion that the driver never lets go of.
+type heldRunner struct {
+	*fakeRunner
+	held atomic.Pointer[execProcess]
+}
+
+type heldProcess struct {
+	Process
+	held *execProcess
+}
+
+func (p heldProcess) Done() <-chan struct{} { return p.held.Done() }
+func (p heldProcess) Err() error            { return p.held.Err() }
+func (p heldProcess) Stop()                 { p.held.Stop(); p.Process.Stop() }
+
+func (r *heldRunner) Start(cmd Command) (Process, error) {
+	p, err := r.fakeRunner.Start(cmd)
+	held := &execProcess{cmd: &exec.Cmd{}, output: &outputLock{}, patience: 50 * time.Millisecond, done: make(chan struct{})}
+	if err != nil || !r.held.CompareAndSwap(nil, held) {
+		return p, err
+	}
+	return heldProcess{p, held}, nil
+}
+
+// A conversion that never ends holds neither its viewer, who jumps to another place in the
+// film, nor its places on the card and in the count of conversions.
+func TestConversionThatNeverEndsHoldsNobody(t *testing.T) {
+	fr := &heldRunner{fakeRunner: newFakeRunner()}
+	m := newTestManager(t, fr.fakeRunner, config.Transcode{HWAccel: "auto", MaxTranscodes: 1})
+	guarded := m.runner.(hardwareRunner)
+	guarded.Runner = fr
+	m.runner = guarded
+	s := startSession(t, m, transcodeRequest(t, "held"))
+	if r := get(t, s, 0); r.Code != 200 {
+		t.Fatalf("segment 0: %d %s", r.Code, r.Body.String())
+	}
+	if r := get(t, s, 60); r.Code != 200 {
+		t.Fatalf("after a jump: %d %s", r.Code, r.Body.String())
+	}
+	held := fr.held.Load()
+	select {
+	case <-held.Done():
+	case <-time.After(time.Minute):
+		t.Fatal("the old conversion was never given up")
+	}
+	if held.Err() != errLeftBehind {
+		t.Errorf("it ended with %v", held.Err())
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	film := Command{Args: []string{"-c:v", "h264_videotoolbox"}, hardwareLoad: hardwareLoad{width: 3840, height: 2160}}
+	res, err := guarded.gate.acquire(t.Context(), film, guarded.log)
+	if err != nil {
+		t.Fatalf("its place on the card: %v", err)
+	}
+	res.release()
+	next := startSession(t, m, transcodeRequest(t, "next"))
+	if r := get(t, next, 0); r.Code != 200 {
+		t.Fatalf("the next viewer: %d %s", r.Code, r.Body.String())
 	}
 }
 
@@ -171,7 +247,7 @@ type hangingRunner struct {
 func (r *hangingRunner) Run(ctx context.Context, _ Command) error {
 	r.runs++
 	<-ctx.Done()
-	return (&execProcess{cmd: &exec.Cmd{}, output: &outputLock{}, patience: stopPatience, done: r.gone}).end(ctx, "ffmpeg")
+	return (&execProcess{cmd: &exec.Cmd{}, output: &outputLock{}, patience: stopPatience, done: r.gone}).end(ctx)
 }
 
 // A check whose program never ends gives its place back and says nothing about the card.

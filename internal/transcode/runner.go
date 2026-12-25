@@ -158,7 +158,7 @@ func startExec(starting context.Context, c Command) (*execProcess, error) {
 		return nil, err
 	}
 	control.Close()
-	p := &execProcess{cmd: cmd, lifetime: lifetime, output: written, patience: stopPatience, done: make(chan struct{})}
+	p := &execProcess{name: c.Path, cmd: cmd, lifetime: lifetime, output: written, patience: stopPatience, done: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(context.Background(), maxProcessLifetime)
 	go func() {
 		defer cancel()
@@ -169,12 +169,12 @@ func startExec(starting context.Context, c Command) (*execProcess, error) {
 		}
 	}()
 	go func() {
-		p.state, p.err = wait()
+		state, err := wait()
 		if releaseMemory != nil {
 			releaseMemory()
 		}
 		lifetime.Close()
-		close(p.done)
+		p.finish(state, err)
 	}()
 	select {
 	case p.pid = <-output.pid:
@@ -191,7 +191,7 @@ func startExec(starting context.Context, c Command) (*execProcess, error) {
 		case p.pid = <-output.pid:
 		default:
 		}
-		return nil, p.end(starting, c.Path)
+		return nil, p.end(starting)
 	}
 }
 
@@ -208,7 +208,7 @@ func (ExecRunner) Run(ctx context.Context, c Command) error {
 	}
 	select {
 	case <-ctx.Done():
-		return p.end(ctx, c.Path)
+		return p.end(ctx)
 	case <-p.Done():
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -219,17 +219,19 @@ func (ExecRunner) Run(ctx context.Context, c Command) error {
 }
 
 type execProcess struct {
-	cmd      *exec.Cmd
-	lifetime *os.File
-	output   *outputLock
-	pid      int // 0 until it has begun
-	done     chan struct{}
-	state    *os.ProcessState // nil if the guardian could not end yet
-	err      error
-	stopOnce sync.Once
-	patience time.Duration // stopPatience
-	mu       sync.Mutex
-	paused   bool
+	cmd                    *exec.Cmd
+	lifetime               *os.File
+	output                 *outputLock
+	pid                    int // 0 until it has begun
+	done                   chan struct{}
+	state                  *os.ProcessState // nil if the guardian could not end yet
+	err                    error
+	stopOnce               sync.Once
+	name                   string
+	finishOnce, stopForced sync.Once
+	patience               time.Duration // stopPatience
+	mu                     sync.Mutex
+	paused                 bool
 }
 
 func (p *execProcess) Done() <-chan struct{} { return p.done }
@@ -258,9 +260,33 @@ func (p *execProcess) Err() error {
 	return p.err
 }
 
+// Stop doesn't wait for ever either: the viewer waits for it with a seek or another
+// quality, and the places of the conversion are given back when it is over.
 func (p *execProcess) Stop() {
 	p.askToEnd()
+	if p.endsWithin(p.patience) {
+		return
+	}
+	p.stopForced.Do(func() {
+		p.kill()
+		ended := p.endsWithin(p.patience)
+		p.output.close()
+		slog.Warn("transcode: a conversion did not end when it was stopped; its place is free again", "program", filepath.Base(p.name), "pid", p.pid,
+			"guardian_ended", ended, "still_there", encoderLives(p.pid))
+		if !ended {
+			p.finish(nil, errLeftBehind)
+		}
+	})
 	<-p.done
+}
+
+var errLeftBehind = errors.New("transcode: the program did not end when it was killed")
+
+func (p *execProcess) finish(state *os.ProcessState, err error) {
+	p.finishOnce.Do(func() {
+		p.state, p.err = state, err
+		close(p.done)
+	})
 }
 
 func (p *execProcess) askToEnd() {
@@ -286,9 +312,9 @@ func (e *leftBehind) Unwrap() error { return e.error }
 
 // end is Stop for a program whose caller must go on, and returns why ctx ended. A program
 // that the system doesn't let go of is left behind (leftBehind).
-func (p *execProcess) end(ctx context.Context, name string) error {
+func (p *execProcess) end(ctx context.Context) error {
 	p.askToEnd()
-	if p.endsWithin(p.patience) || p.force(name) {
+	if p.endsWithin(p.patience) || p.force() {
 		return ctx.Err()
 	}
 	gone := make(chan struct{})
@@ -305,20 +331,24 @@ func (p *execProcess) end(ctx context.Context, name string) error {
 // force kills a program that did not end when it was asked to, and its guardian. It reports
 // whether both are gone. A graphics driver can hold the program all the same; then nothing
 // that it still writes arrives anywhere.
-func (p *execProcess) force(name string) (gone bool) {
+func (p *execProcess) force() (gone bool) {
+	p.kill()
+	gone = p.endsWithin(p.patience)
+	for until := time.Now().Add(p.patience); gone && encoderLives(p.pid); time.Sleep(50 * time.Millisecond) {
+		gone = time.Now().Before(until)
+	}
+	p.output.close()
+	slog.Warn("transcode: a program did not end when it was stopped", "program", filepath.Base(p.name), "pid", p.pid, "ended_when_killed", gone)
+	return gone
+}
+
+func (p *execProcess) kill() {
 	if p.pid > 0 {
 		killEncoderGroup(p.pid)
 	}
 	if p.cmd.Process != nil {
 		_ = p.cmd.Process.Kill()
 	}
-	gone = p.endsWithin(p.patience)
-	for until := time.Now().Add(p.patience); gone && encoderLives(p.pid); time.Sleep(50 * time.Millisecond) {
-		gone = time.Now().Before(until)
-	}
-	p.output.close()
-	slog.Warn("transcode: a program did not end when it was stopped", "program", filepath.Base(name), "pid", p.pid, "ended_when_killed", gone)
-	return gone
 }
 
 func (p *execProcess) endsWithin(d time.Duration) bool {
