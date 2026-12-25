@@ -3,7 +3,7 @@ import { Check, Moon, Star } from "lucide-react";
 import { formatRating } from "../../lib/contentRatings";
 import { fixed } from "../../lib/format";
 import { t } from "../../i18n";
-import { Badges, EntryArt, KindIcon, StateChip, ViewerStack, entryLabel } from "./parts";
+import { Badges, EntryArt, KeptChip, KindIcon, StateChip, ViewerStack, entryLabel } from "./parts";
 import {
   REASON_LABEL,
   addDays,
@@ -173,6 +173,7 @@ function Row({
         ) : null}
         <span className="mt-auto flex flex-wrap items-center gap-2 pt-1">
           <StateChip state={state} />
+          <KeptChip entry={entry} />
           {why ? <span className="truncate text-[11px] text-fg-subtle">{why}</span> : null}
         </span>
       </span>

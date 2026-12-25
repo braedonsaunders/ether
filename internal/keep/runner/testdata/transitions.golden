@@ -11,7 +11,7 @@ waiting/-/ok/due              L . X . . . . . . . . . . . .
 waiting/-/ok/later            . . X . . . . . . . . . . . .
 waiting/-/stale/due           X . X . . . . . . . . . . . .
 waiting/-/stale/later         X . X . . . . . . . . . . . .
-running/ours/ok/-             . L X . Q D W B U- A I P S A- V
+running/ours/ok/-             . L X . Q D W B U A I P S A- V
 running/ours/stale/-          X X X . Q X X X X X X X X X X
 running/other/ok/-            . . . . . . . . . . . . . . .
 running/other/stale/-         . . . . . . . . . . . . . . .

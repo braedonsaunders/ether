@@ -81,6 +81,10 @@ var (
 	// AllDebrid MAGNET_TOO_LARGE, Debrid-Link torrentTooBig). Another
 	// provider may still serve it, and it is not a provider outage.
 	ErrTooLarge = fmt.Errorf("debrid: torrent exceeds provider size limit: %w", core.ErrNotCached)
+	// errItemEnded is core.ErrNotCached for an item that ended in an error:
+	// it can serve nothing, but the provider did not say whether it has the
+	// torrent cached.
+	errItemEnded error = itemEndedError{}
 	// errProviderZipped is a torrent that the provider only holds collapsed
 	// into a single server-side zip archive instead of its individual files.
 	// Another provider may still hold the unzipped files.
@@ -180,6 +184,11 @@ func pending(torrentID string, err error) error {
 	return &pendingError{torrentID: torrentID, err: err}
 }
 
+type itemEndedError struct{}
+
+func (itemEndedError) Error() string { return core.ErrNotCached.Error() }
+func (itemEndedError) Unwrap() error { return core.ErrNotCached }
+
 // pendingTorrent is the torrent id a pendingError names, or "".
 func pendingTorrent(err error) string {
 	var pe *pendingError
@@ -237,6 +246,9 @@ type AcquireRequest struct {
 	// matched the release): a provider answers errAddNameSkipped instead of
 	// sending an add request. A torrent already on the account is used.
 	skipAdd bool
+	// leftover is a listed item Keep may not use (errKeepLeftover): what is
+	// remembered of it is not looked up again.
+	leftover string
 	// claims records each add this request sends (claims.go); nil records
 	// nothing.
 	claims *claimScope
@@ -449,15 +461,20 @@ func kindLabel(kind string) (string, bool) {
 // ---------------------------------------------------------------------------
 // HTTP plumbing shared by providers.
 
+// maxAPIResponse is how much of an answer is read when its request sets no
+// limit of its own.
+const maxAPIResponse = 32 << 20
+
 var errAPIResponseTooLarge = errors.New("debrid: provider response exceeded its byte budget")
 
 // apiRequest is one provider API call.
 type apiRequest struct {
 	slot             admission
 	dispatched       *bool
-	wroteRequest     func()             // optional observation of a successful request write
-	maxResponseBytes int64              // optional endpoint-specific response limit
-	classify429      func([]byte) error // optional account quota errors that share HTTP 429 with API throttling
+	wroteRequest     func()                 // optional observation of a successful request write
+	maxResponseBytes int64                  // optional endpoint-specific response limit
+	classify429      func([]byte) error     // optional account quota errors that share HTTP 429 with API throttling
+	statesEmpty      func(http.Header) bool // optional: the headers of a 204 state an empty list
 	retryDelay       *time.Duration
 	reply            *apiReply // when set, receives the response status, headers and body
 	pace             *accountPacer
@@ -470,6 +487,7 @@ type apiRequest struct {
 	body             io.Reader  // raw body (with contentType)
 	ctype            string
 	hash             string // the add's info hash, for Real-Debrid decline tracking
+	strict           bool   // the answer is read by one of Keep's readers (keepReading)
 }
 
 // writeTorrentFile attaches the original metainfo using a fixed filename.
@@ -502,6 +520,22 @@ type diagnosticKey struct{}
 type providerDiagnostic struct {
 	log                     *slog.Logger
 	provider, release, hash string
+	restore                 bool // of an account restore
+}
+
+// logCode is a provider's code that can be nothing else.
+var logCode = regexp.MustCompile(`^(?:[A-Za-z_]{1,32}|\d{1,6})$`)
+
+// diagnosticOf is what the log may say about a request for a torrent: the
+// provider's name without its key, and nothing of the torrent when an account
+// restore asks, nor what the provider says, which can name it. What it puts back is the
+// owner's, and others read the log.
+func diagnosticOf(ctx context.Context, log *slog.Logger, cfg config.DebridProvider, release, hash string) providerDiagnostic {
+	restore := restoresAccount(ctx, nil)
+	if restore {
+		release, hash = "", ""
+	}
+	return providerDiagnostic{log, cleanDiagnostic(displayName(cfg), cfg.APIKey), release, hash, restore}
 }
 
 var diagnosticURL = regexp.MustCompile(`(?i)\b(?:https?|udp|magnet)(?::|%3a)[^\s"']+`)
@@ -717,6 +751,12 @@ func logProviderResponse(ctx context.Context, key string, status int, code, msg 
 		return
 	}
 	clean := func(s string) string { return cleanProviderDiagnostic(ctx, s, key) }
+	if d.restore {
+		msg = ""
+		if !logCode.MatchString(code) {
+			code = ""
+		}
+	}
 	if code == "" {
 		code = fmt.Sprintf("HTTP %d", status)
 	}
@@ -800,7 +840,10 @@ func lastCheck(ctx context.Context, r apiRequest, class string) error {
 			*r.dispatched = true
 		}
 	}
-	return guardRemove(ctx)
+	if class == "delete" {
+		return guardRemove(ctx)
+	}
+	return guardRemovalRead(ctx)
 }
 
 // call performs an API request and returns the status and body. Errors
@@ -823,7 +866,11 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 				"took", time.Since(start), "ok", callErr == nil)
 		}()
 	}
+	keepWholeOf(ctx).ask()
 	if err := core.SpendBackground(ctx, "debrid", base, 1); err != nil {
+		return 0, nil, err
+	}
+	if err := SpendKeepRequest(ctx); err != nil {
 		return 0, nil, err
 	}
 	u := base + r.path
@@ -926,6 +973,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if err := lastCheck(ctx, r, class); err != nil {
 		return 0, nil, err
 	}
+	keepReading(ctx, r, class)
 	client := *hc
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resource := "debrid"
@@ -938,6 +986,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		if cause := context.Cause(req.Context()); cause != nil && ctx.Err() == nil {
 			return 0, nil, cause
 		}
+		keepWholeOf(ctx).fail()
 		return 0, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
 	defer resp.Body.Close()
@@ -955,15 +1004,33 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.retryDelay != nil {
 		*r.retryDelay = delay
 	}
-	if resp.StatusCode == http.StatusTooManyRequests && r.classify429 != nil {
-		if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
-			if quota := r.classify429(body); quota != nil {
-				return resp.StatusCode, nil, quota
-			}
+	// Keep readings need a whole JSON body on every status, including a
+	// provider's definitive answer that an item is gone.
+	whole := keepWholeOf(ctx)
+	if resp.StatusCode >= http.StatusInternalServerError {
+		whole.fail()
+	}
+	readBody := func(limit int64) ([]byte, error) {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+		stated := resp.StatusCode == http.StatusNoContent && r.statesEmpty != nil && r.statesEmpty(resp.Header)
+		if whole != nil {
+			// One over the caller's own bound is no answer of the reading: the
+			// caller asks for less instead, or has an error.
+			over := err == nil && r.maxResponseBytes > 0 && int64(len(data)) > r.maxResponseBytes
+			whole.grade(resp.StatusCode, data, err != nil || int64(len(data)) == limit, stated || over)
 		}
+		return data, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable && delay > 0 &&
 		(pace == nil || pace.kind != config.DebridDebridge) {
+		classify := resp.StatusCode == http.StatusTooManyRequests && r.classify429 != nil
+		if classify || whole != nil {
+			if body, err := readBody(4096); err == nil && classify {
+				if quota := r.classify429(body); quota != nil {
+					return resp.StatusCode, nil, quota
+				}
+			}
+		}
 		limited := &rateLimitError{retryAfter: delay}
 		if pace != nil {
 			pace.noteLimit(true)
@@ -979,12 +1046,17 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.reply != nil {
 		*r.reply = apiReply{status: resp.StatusCode, header: resp.Header}
 	}
-	limit := int64(32 << 20)
+	limit := int64(maxAPIResponse)
+	removes := class == "delete"
+	keep := keepSent(ctx) || whole != nil || removes // Keep takes no answer that was cut, and no removal does
 	if r.maxResponseBytes > 0 {
 		limit = r.maxResponseBytes + 1
+	} else if keep {
+		limit++
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	data, err := readBody(limit)
 	if err != nil {
+		whole.fail()
 		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
 	if r.maxResponseBytes > 0 && int64(len(data)) > r.maxResponseBytes {
@@ -992,6 +1064,19 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	}
 	if r.reply != nil {
 		r.reply.size, r.reply.body = int64(len(data)), data
+	}
+	cut := keep && r.maxResponseBytes == 0 && int64(len(data)) == limit
+	if cut || resp.StatusCode == http.StatusPartialContent && (removes || keepUnread(ctx, r, class)) {
+		if r.reply != nil {
+			r.reply.body = nil // proves nothing
+		}
+		if claimed {
+			return resp.StatusCode, nil, fmt.Errorf("debrid: the add's answer came in part: %w", ErrTransport)
+		}
+		if removes {
+			return resp.StatusCode, nil, fmt.Errorf("debrid: the removal's answer came in part: %w", ErrTransport)
+		}
+		return resp.StatusCode, nil, fmt.Errorf("debrid: the answer came in part: %w", ErrListIncomplete)
 	}
 	return resp.StatusCode, data, nil
 }
@@ -1790,12 +1875,15 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 			// Absolute anime numbers are authoritative file identities. Never let
 			// a parent pack's episode range or the single-file fallback override one.
 			if len(baseInfo.AbsoluteEpisodes) > 0 {
-				if (len(fileSeasons) == 0 || len(fileSeasons) == 1 && fileSeasons[0] == cand.Season) && releaseparse.EpisodeMatchesAbsolute(baseInfo, target.AbsoluteEpisode) {
+				if (len(fileSeasons) == 0 || slices.Contains(fileSeasons, cand.Season)) && releaseparse.EpisodeMatchesAbsolute(baseInfo, target.AbsoluteEpisode) {
 					return f, nil
 				}
 				// In an explicitly numbered season folder, a bare file number is
-				// local to that season (the folder supplies the missing Sxx).
-				if len(fileSeasons) == 1 && fileSeasons[0] == cand.Season && releaseparse.EpisodeMatchesAbsolute(baseInfo, cand.Episode) {
+				// local to that season (the folder supplies the missing Sxx). In a
+				// pack of several it is season 1's: from the start of the show the
+				// number is the same.
+				local := len(fileSeasons) == 1 || cand.Season == 1 && target.AbsoluteEpisode == 0
+				if local && slices.Contains(fileSeasons, cand.Season) && releaseparse.EpisodeMatchesAbsolute(baseInfo, cand.Episode) {
 					return f, nil
 				}
 				continue

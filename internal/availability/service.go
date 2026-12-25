@@ -85,6 +85,8 @@ type Deps struct {
 	// ReportSeasonRevisit tells the leader that a followed season's next
 	// look was scheduled on this node (WakeSeasonRevisits there).
 	ReportSeasonRevisit func(context.Context)
+	// FeedsBrought is told once in a cycle in which feeds listed new rows.
+	FeedsBrought func(context.Context)
 	// Pace is the least time between two background requests to one
 	// indexer (zero: no spacing), keeping feed and verification traffic paced.
 	Pace time.Duration
@@ -115,6 +117,7 @@ type Service struct {
 	runMu                sync.Mutex
 	wake                 chan struct{}
 	cacheSeeded          bool
+	rowLimit             int // retainedRows, smaller in tests
 	discoveryDemand      atomic.Bool
 	discoveryReport      atomic.Int64
 	hasGateTable         bool
@@ -167,6 +170,7 @@ func New(d Deps) (*Service, error) {
 		now:          d.Now,
 		log:          d.Logger,
 		verdictQueue: verdictQueue{behind: true},
+		rowLimit:     retainedRows,
 		wake:         make(chan struct{}, 1),
 		revisitWake:  make(chan struct{}, 1),
 	}
@@ -593,6 +597,18 @@ func (s *Service) settled() bool {
 	}
 }
 
+// polled reports whether a feed is read while the household watches its feeds: it has
+// recent releases, and is one of those that were chosen.
+func polled(cfg config.Availability, f core.ReleaseFeed) bool {
+	return f.Supported && selected(cfg.IndexerIDs, f.ID)
+}
+
+// PolledFeeds are the feeds that are read while the household watches its feeds.
+func (s *Service) PolledFeeds() []core.ReleaseFeed {
+	cfg := s.cfg().Availability
+	return slices.DeleteFunc(slices.Clone(s.feedSources()), func(f core.ReleaseFeed) bool { return !polled(cfg, f) })
+}
+
 func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	if !s.runMu.TryLock() {
 		return nil
@@ -603,6 +619,15 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	verify := seedDiscovery || s.settled()
 	seedDiscovery = s.discoveryDemand.Swap(false) || seedDiscovery
 	_, cfg := s.discoverySnap()
+	// Before anything can take the place of an old row.
+	ready, err := s.keyRows(ctx)
+	if err != nil && !benign(err) {
+		s.log.Warn("retained releases were not indexed", "error", err)
+	}
+	if seedDiscovery && !ready {
+		s.discoveryDemand.Store(true) // in the next cycle
+		seedDiscovery = false
+	}
 	if seedDiscovery && !s.cacheSeeded {
 		s.backfillConsoleEvidence(ctx)
 		if err := s.seedCached(ctx); err != nil {
@@ -610,7 +635,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 		s.cacheSeeded = true
 	}
-	if cfg.Monitor {
+	if cfg.Monitor && ready {
 		live := s.budgets()
 		feeds := s.feedSources()
 		type due struct {
@@ -620,7 +645,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 		var work []due
 		for _, f := range feeds {
-			if !f.Supported || !selected(cfg.IndexerIDs, f.ID) {
+			if !polled(cfg, f) {
 				continue
 			}
 			st, err := s.feedState(ctx, f)
@@ -641,6 +666,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 				work = append(work, due{f, st.checked, scheduled})
 			}
 		}
+		began := s.now().Unix()
 		sort.SliceStable(work, func(i, j int) bool { return work[i].at < work[j].at })
 		for _, w := range work {
 			if ctx.Err() != nil {
@@ -660,6 +686,11 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 					continue // A paused indexer must not starve other feeds.
 				}
 				s.log.Warn("release feed sync failed", "source", w.f.Name, "error", err)
+			}
+		}
+		if len(work) > 0 {
+			if err := s.tellBrought(ctx, began); err != nil && !benign(err) {
+				s.log.Warn("what feeds brought was not told of", "error", err)
 			}
 		}
 	}

@@ -55,6 +55,7 @@ var sectionScopes = map[string]Scope{
 	"remuxdb":         Shared,
 	"telemetry":       Shared, // one collector for the cluster
 	"personalize":     Shared,
+	"keep":            Shared, // one kept list and one leader for the cluster
 	"clients":         Shared,
 	"setupComplete":   Shared,
 	"subtitles":       Shared,
@@ -254,6 +255,7 @@ var mixedSections = map[string]map[string]Scope{
 		"providers":                   Shared,
 		"cachedOnly":                  Shared,
 		"removeUncached":              Shared,
+		"accountCleanup":              Shared,
 		"realDebridAddSpacingSeconds": Shared,
 		"realDebridSkipAddNames":      Shared,
 		// Range-request tuning follows this node's network.

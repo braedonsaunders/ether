@@ -337,7 +337,8 @@ export interface CatalogueSource {
   id: string;
   name: string;
   owner: string;
-  group: "builtin" | "plugin" | "stremio" | "arr" | "iptv" | "list" | "collection" | "folder";
+  group:
+    "builtin" | "plugin" | "stremio" | "arr" | "iptv" | "list" | "collection" | "folder" | "kept";
   descriptor?: SourceDescriptor;
   parameters?: Source;
   integrationId?: string;

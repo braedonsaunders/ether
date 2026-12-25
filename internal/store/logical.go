@@ -224,6 +224,12 @@ func ExportSelectedLogical(ctx context.Context, db *sql.DB, w io.Writer, keep ma
 	return writeLogicalSnapshot(ctx, tx, d, tables, w, nil)
 }
 
+// BeginSnapshot starts a transaction whose reads all see the database as it was
+// at the first of them.
+func BeginSnapshot(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+	return beginLogicalSnapshot(ctx, db, DialectOf(db))
+}
+
 func beginLogicalSnapshot(ctx context.Context, db *sql.DB, d Dialect) (*sql.Tx, error) {
 	opts := &sql.TxOptions{ReadOnly: true}
 	if d == Postgres {
@@ -313,12 +319,38 @@ func generatedColumns(ctx context.Context, q queryer, d Dialect, table string) (
 	return out, rows.Err()
 }
 
+// ownParentsFirst orders a table that refers to itself by its primary key: a row is made
+// after the one it names, and the import, which inserts in batches, needs that one first.
+// PostgreSQL returns a row that was updated since after those.
+func ownParentsFirst(ctx context.Context, q queryer, d Dialect, table string) (string, error) {
+	parents, err := parentTables(ctx, q, d, table)
+	if err != nil || !slices.Contains(parents, table) {
+		return "", err
+	}
+	var key []string
+	if d == Postgres {
+		key, err = postgresPrimaryKey(ctx, q, table)
+	} else {
+		var names string
+		err = q.QueryRowContext(ctx, `SELECT COALESCE(group_concat(name),'') FROM (SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk)`, table).Scan(&names)
+		key = strings.Split(names, ",")
+	}
+	for i, name := range key {
+		key[i] = quoteIdent(name)
+	}
+	return ` ORDER BY ` + strings.Join(key, ","), err
+}
+
 func exportTable(ctx context.Context, tx *sql.Tx, enc *json.Encoder, d Dialect, table, source string, repairs *moveRepairs) (int64, error) {
 	generated, err := generatedColumns(ctx, tx, d, table)
 	if err != nil {
 		return 0, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT * FROM `+quoteIdent(source))
+	order, err := ownParentsFirst(ctx, tx, d, table)
+	if err != nil {
+		return 0, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT * FROM `+quoteIdent(source)+order)
 	if err != nil {
 		return 0, err
 	}

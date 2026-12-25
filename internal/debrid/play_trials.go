@@ -249,12 +249,19 @@ func (s *Service) trackPlayTrial(ctx context.Context, e *entry, p Payload) bool 
 }
 
 func (s *Service) reusePlayTrial(ctx context.Context, p Payload, added bool) bool {
+	// A held payload is not a trial and takes up nothing: Keep decides
+	// what happens to its item.
+	if p.Held {
+		return true
+	}
 	owner, _ := ctx.Value(playTrialsKey{}).(*PlayTrials)
 	key := leaseKey{p.Provider, p.TorrentID}
 	account := s.accountOf(p.Provider)
 	s.playTrialsMu.Lock()
 	defer s.playTrialsMu.Unlock()
-	s.takeUpLocked(removalKey{account, p.TorrentID})
+	if p.TorrentID != "" && !s.takeUpOpenLocked(p.Kind, account, p.TorrentID, false) {
+		return false
+	}
 	if trial := s.playTrials[key]; trial != nil {
 		if trial.removing {
 			return false

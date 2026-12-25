@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -203,4 +205,74 @@ func TestSessionUnlockKeepsAccountingAfterCancellation(t *testing.T) {
 		}
 	}
 	t.Fatalf("lock holder census: %+v", census.Origins())
+}
+
+// The names shown with a session lock are there for SessionLocked while it is
+// held, and nobody waits for them.
+func TestSessionLockShows(t *testing.T) {
+	ctx := t.Context()
+	db := OpenTest(t)
+	if DialectOf(db) != Postgres {
+		t.Skip("PostgreSQL not configured")
+	}
+	id := t.Name() + strconv.FormatInt(time.Now().UnixNano(), 36)
+	a, b, name, other := id+"a", id+"b", id+"name", id+"other"
+	seen := func(want ...string) {
+		t.Helper()
+		for _, key := range []string{a, b, name, other} {
+			if got, err := SessionLocked(ctx, db, []string{key}); err != nil || got != slices.Contains(want, key) {
+				t.Errorf("%s: %v, %v, want %v", strings.TrimPrefix(key, id), got, err, want)
+			}
+		}
+	}
+	first, acquired, err := sessionLock(ctx, db, a, false, name)
+	if !acquired || err != nil {
+		t.Fatal(acquired, err)
+	}
+	seen(a, name)
+	if _, acquired, err := sessionLock(ctx, db, a, false, other); acquired || err != nil {
+		t.Fatalf("a held key: %v, %v", acquired, err)
+	}
+	seen(a, name) // without the key no name either
+	second, acquired, err := sessionLock(ctx, db, b, false, name, other)
+	if !acquired || err != nil {
+		t.Fatalf("another key with the same name: %v, %v", acquired, err)
+	}
+	seen(a, b, name, other)
+	first()
+	seen(b, name, other)
+	second()
+	seen()
+}
+
+// SessionLocked sees a lock held in any session, by its key alone, and takes
+// none. The keys cover both signs of their 64-bit hash.
+func TestSessionLocked(t *testing.T) {
+	ctx := t.Context()
+	db := OpenTest(t)
+	schema := t.Name() + strconv.FormatInt(time.Now().UnixNano(), 36)
+	held := map[bool]bool{}
+	for i := 0; len(held) < 2; i++ {
+		key := schema + ":" + strconv.Itoa(i)
+		held[lockHash(key) < 0] = true
+		unlock, err := SessionLock(ctx, db, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			keys []string
+			want bool
+		}{{nil, false}, {[]string{schema}, false}, {[]string{key}, true}, {[]string{schema, key}, true}} {
+			if got, err := SessionLocked(ctx, db, tc.keys); err != nil || got != (tc.want && DialectOf(db) == Postgres) {
+				t.Errorf("%v: %v, %v", tc.keys, got, err)
+			}
+		}
+		if unlock == nil {
+			return // SQLite
+		}
+		unlock()
+		if got, err := SessionLocked(ctx, db, []string{key}); got || err != nil {
+			t.Errorf("after the unlock: %v, %v", got, err)
+		}
+	}
 }

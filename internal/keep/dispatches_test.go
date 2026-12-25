@@ -503,6 +503,8 @@ func TestItemProtected(t *testing.T) {
 		return ItemRef{ProviderID: provider, CredentialFP: credential, OnAccount: []string{provider}, Configured: configured}
 	}
 	with := func(r ItemRef, f func(*ItemRef)) ItemRef { f(&r); return r }
+	var all []ItemRef
+	var want []bool
 	for _, tc := range []struct {
 		name string
 		ref  ItemRef
@@ -529,14 +531,27 @@ func TestItemProtected(t *testing.T) {
 		{"bound route, another account", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.ItemID = "R2" }), false},
 		{"bound route, another account, configuration unknown", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.ItemID, r.Configured = "R2", nil }), true},
 		{"bound route, another key on its account", with(ItemRef{ProviderID: "rd-1", OnAccount: []string{"rd-1", "ad-1"}, Configured: configured}, func(r *ItemRef) { r.ItemID = "R2" }), true},
+		{"another copy's dispatch", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashA, "COPY", true }), false},
+		{"this item's dispatch by content", with(on("rd-1", "cred-acct"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashA, "DITEM", true }), true},
+		{"a dispatch that names no item yet", with(on("tb-1", "cred-tb"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashC, "COPY", true }), true},
+		{"another copy's bound route", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashD, "COPY", true }), false},
+		{"this item's bound route by content", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.InfoHash, r.ItemID, r.ThisItem = hashD, "R2", true }), true},
 		{"unbound route", with(on("ad-1", "cred-ad"), func(r *ItemRef) { r.ItemID, r.InfoHash = "LOOSE", "ffffffffffffffffffffffffffffffffffffffff" }), false},
 		{"nothing", with(on("rd-1", "cred-acct"), func(r *ItemRef) {
 			r.ItemID, r.QueueID, r.InfoHash = "NONE", "NONE", "1111111111111111111111111111111111111111"
 		}), false},
 	} {
+		all, want = append(all, tc.ref), append(want, tc.want)
 		if got, err := s.ItemProtected(ctx, tc.ref); err != nil || got != tc.want {
 			t.Errorf("%s: %v %v, want %v", tc.name, got, err, tc.want)
 		}
+	}
+	// Together, over more than one statement, every item gets the same answer.
+	for range 2 {
+		all, want = append(all, all...), append(want, want...)
+	}
+	if got, err := s.ItemsProtected(ctx, all); err != nil || len(all) <= protectedItems || !slices.Equal(got, want) {
+		t.Errorf("together: %v %v, want %v", got, err, want)
 	}
 	for _, bad := range []ItemRef{{ItemID: "DITEM"}, {ProviderID: "rd-1", OnAccount: []string{""}, ItemID: "DITEM"}, {ProviderID: "rd-1"}} {
 		if _, err := s.ItemProtected(ctx, bad); err == nil {
@@ -676,14 +691,22 @@ func TestDispatchPlans(t *testing.T) {
 	ref := ItemRef{ClaimID: "other", ProviderID: "rd-2", CredentialFP: "cred-acct", InfoHash: hashA, ItemID: "SHARED", QueueID: "ITEM",
 		OnAccount: []string{"rd-2", "rd-1"}, Configured: []string{"rd-1", "rd-2"}}
 	refQuery, refArgs := itemProtectedSQL(ref)
+	refQuery = `SELECT ` + refQuery
 	unknown := ref
 	unknown.Configured = nil
 	unknownQuery, unknownArgs := itemProtectedSQL(unknown)
+	unknownQuery = `SELECT ` + unknownQuery
 	noHash := ref
 	noHash.InfoHash = ""
 	noHashQuery, noHashArgs := itemProtectedSQL(noHash)
+	noHashQuery = `SELECT ` + noHashQuery
 	protectedIndexes := "keep_dispatches_item&keep_dispatches_queue&keep_routes_by_item&keep_bindings_hold"
+	exact := unknown
+	exact.ThisItem = true
+	exactQuery, exactArgs := itemProtectedSQL(exact)
+	exactQuery = `SELECT ` + exactQuery
 	plans := []planRow{
+		{"this item protected, configuration unknown", protectedIndexes, exactQuery, exactArgs},
 		{"item protected", protectedIndexes, refQuery, refArgs},
 		{"item protected, configuration unknown", protectedIndexes, unknownQuery, unknownArgs},
 		{"item protected, no hash", protectedIndexes + "&keep_jobs_adopting", noHashQuery, noHashArgs},
@@ -1015,25 +1038,56 @@ func TestRouteIndexAfterListening(t *testing.T) {
 	checkIndexAfterListening(t, 5, "keep_routes_by_item")
 }
 
-func checkIndexAfterListening(t *testing.T, version int, index string) {
+// checkIndexAfterListening holds a step to building index, and to dropping gone,
+// after the server listens.
+func checkIndexAfterListening(t *testing.T, version int, index string, gone ...string) {
 	t.Helper()
 	for _, m := range store.MigrationScripts(map[string]int{"keep": 3}) {
 		if m.Component != "keep" || m.Version != version {
 			continue
 		}
-		for _, tc := range []struct {
-			name       string
-			statements []string
-			deferred   bool
-		}{
-			{"sqlite", m.Statements, m.IndexOnly},
-			{"postgres", m.Postgres, m.PostgresDeferred},
-		} {
-			if !tc.deferred || len(tc.statements) != 1 || !strings.Contains(tc.statements[0], "CREATE INDEX "+index+" ") {
-				t.Errorf("%s: want only the deferred %s index, got %v (deferred %t)", tc.name, index, tc.statements, tc.deferred)
+		builds := func(statements []string) bool {
+			if len(statements) != 1+len(gone) || !strings.Contains(statements[0], "CREATE INDEX "+index+" ") {
+				return false
 			}
+			for i, name := range gone {
+				if statements[1+i] != "DROP INDEX IF EXISTS "+name {
+					return false
+				}
+			}
+			return true
+		}
+		if !m.IndexOnly || !builds(m.Statements) {
+			t.Errorf("sqlite: want only the deferred %s index, got %v (deferred %t)", index, m.Statements, m.IndexOnly)
+		}
+		// PostgreSQL splits a step that also drops: nothing of it is left
+		// to run before listening.
+		if len(gone) != 0 && len(m.Postgres) != 0 || len(gone) == 0 && (!m.PostgresDeferred || !builds(m.Postgres)) {
+			t.Errorf("postgres: want only the deferred %s index, got %v (deferred %t)", index, m.Postgres, m.PostgresDeferred)
 		}
 		return
 	}
 	t.Fatalf("missing keep/%d index %s", version, index)
+}
+
+// The release-derived fields a dispatch can record, one at a time.
+func TestValidRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hash string
+		size int64
+		want bool
+	}{
+		{"valid", hashA, 9, true},
+		{"unknown size zero", hashA, 0, true},
+		{"upper-case hash", strings.ToUpper(hashA), 9, true},
+		{"negative size", hashA, -1, false},
+		{"short hash", hashA[:39], 9, false},
+		{"not hex", strings.Repeat("z", 40), 9, false},
+		{"no hash", "", 9, false},
+	} {
+		if got := ValidRelease(tc.hash, tc.size); got != tc.want {
+			t.Errorf("%s: %v", tc.name, got)
+		}
+	}
 }

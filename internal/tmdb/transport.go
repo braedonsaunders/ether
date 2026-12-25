@@ -586,7 +586,7 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 				he := parseHTTPError(resp.StatusCode, b)
 				if resp.StatusCode == http.StatusNotFound {
 					c.logAttempt(ctx, start, "tmdb: request", path, attempt+1, resp.StatusCode, 0, he)
-					return nil, "", false, fmt.Errorf("%w: %v", core.ErrNotFound, he)
+					return nil, "", false, fmt.Errorf("%w: %w", core.ErrNotFound, he)
 				}
 				if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 					lastErr = he
