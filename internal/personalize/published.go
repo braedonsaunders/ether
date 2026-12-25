@@ -494,7 +494,13 @@ func (e *Engine) installPublishedOwner(ent *ownerEntry, output outputOwnerRows, 
 	}
 }
 
-func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSources, user *core.User, hc core.HubContext, ent *ownerEntry, placed []string) {
+// ownerBuildsAtOnce is how many viewers' rows are read behind pages that have all of theirs.
+const ownerBuildsAtOnce = 2
+
+// refreshOwnerPublication reads the placed rows that are due and publishes all of them.
+// page tells what the page before it shows, and wanted is closed when
+// somebody waits for the end of this.
+func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSources, user *core.User, hc core.HubContext, ent *ownerEntry, placed []string, page func() shownOwnerRows, wanted <-chan struct{}) {
 	defer func() {
 		e.mu.Lock()
 		ent.loading = false
@@ -507,6 +513,20 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 	e.mu.Lock()
 	first := ent.published == 0
 	e.mu.Unlock()
+	onPage := page()
+	reads := homeBuildDB(e.ctx, onPage.lacking)
+	if !onPage.lacking {
+		// Nobody waits for these: after a start they would stand in the way of everybody
+		// who opens Home now.
+		select {
+		case e.ownerSlots <- struct{}{}:
+			defer func() { <-e.ownerSlots }()
+		case <-wanted:
+			reads = homeBuildDB(e.ctx, true)
+		case <-e.ctx.Done():
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(homeBuildDB(e.ctx, first), e.opts.BuildTimeout)
 	defer cancel()
 	unlock, acquired, err := store.TrySessionLock(ctx, e.opts.DB, "home-owner:"+durableKey)
@@ -561,7 +581,7 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		return n
 	}
 	before := served()
-	e.fetchOwnerRows(key, sources, user, hc, ent, placed)
+	e.fetchOwnerRows(reads, key, sources, user, hc, ent, placed, onPage.rows)
 	if served() > before {
 		core.HomeWorkSettled() // for the pages that did not get all rows in time
 	}
