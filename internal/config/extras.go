@@ -27,6 +27,11 @@ type Extras struct {
 	// substituted; the command always runs without a shell. Empty uses a
 	// yt-dlp-compatible default ("-g -f b[ext=mp4]/b --no-playlist {url}").
 	ResolverArgs []string `json:"resolverArgs,omitempty"`
+	// YouTubeClients are the yt-dlp player clients asked, in order, when a
+	// trailer or a Vela brain rot clip is downloaded from YouTube (for
+	// example tv_simply or web_embedded), for servers whose address YouTube
+	// asks to "confirm you're not a bot". Empty keeps yt-dlp's own choice.
+	YouTubeClients []string `json:"youtubeClients,omitempty"`
 	// ResolverTimeout bounds one resolver invocation (default 20s).
 	ResolverTimeout Duration `json:"resolverTimeout,omitempty"`
 	// PrewarmBytes is how much of the feature to pre-buffer while a

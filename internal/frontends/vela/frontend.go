@@ -1303,6 +1303,7 @@ func (i *instance) routes() {
 	i.route("GET", "/branding/{asset}", i.brandingAsset)
 	i.route("HEAD", "/branding/{asset}", i.brandingAsset)
 	i.route("GET", "/events", i.appearanceEvents)
+	i.route("GET", "/side-clip/{id}", i.sideClip)
 	i.route("GET", "/libraries", i.libraries)
 	i.route("GET", "/libraries/{id}/items", i.libraryItems)
 	i.route("GET", "/libraries/{id}/jump", i.libraryJump)
@@ -1394,6 +1395,10 @@ func (i *instance) routes() {
 	i.route("POST", "/playlists/import/{id}/save", i.savePlaylistImport)
 	i.route("POST", "/playlists/import/{id}/retry", i.retryPlaylistImport)
 	i.route("GET", "/recent", i.recentPlayContexts)
+	if i.host.AppSettings != nil {
+		i.route("GET", "/app-settings", i.appSettings)
+		i.route("PUT", "/app-settings", i.appSettings)
+	}
 	if i.host.ViewerReports != nil {
 		i.route("GET", "/reports", i.releaseReports)
 		i.route("POST", "/reports", i.releaseReports)
@@ -1518,6 +1523,7 @@ func (i *instance) capabilitiesForLive(live bool) object {
 	caps["features"].(object)["discMenus"] = discFeature
 	caps["features"].(object)["adaptiveHLS"] = object{"available": adaptive, "serverHandoff": adaptive}
 	caps["features"].(object)["releaseReports"] = f(i.host.ViewerReports != nil)
+	caps["features"].(object)["appSettings"] = f(i.host.AppSettings != nil)
 	caps["features"].(object)["notInterested"] = object{"available": preferencesAvailable, "thumbsUp": preferencesAvailable}
 	if plexAvail {
 		caps["plexAccountSignIn"] = true

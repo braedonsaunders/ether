@@ -1316,6 +1316,15 @@ export const EXTRAS: FieldGroup[] = localized(() => [
           "Leave empty for the yt-dlp default. {url}, {site}, {key} and {id} are filled in; no shell is used.",
         ),
       },
+      {
+        key: "youtubeClients",
+        label: t("YouTube clients"),
+        kind: "list",
+        placeholder: "tv_simply, web_embedded, mweb",
+        help: t(
+          "Leave empty for yt-dlp's own choice. If YouTube asks to confirm you're not a bot, try tv_simply, web_embedded, mweb.",
+        ),
+      },
       { key: "resolverTimeout", label: t("Give up after"), kind: "duration" },
       {
         key: "trailerCacheMaxBytes",

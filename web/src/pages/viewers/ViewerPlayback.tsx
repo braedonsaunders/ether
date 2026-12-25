@@ -9,6 +9,7 @@ import { t } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
 import type { Viewer } from "../../lib/contract";
 import { useAsync } from "../../lib/hooks";
+import { ViewerAppSettings } from "./ViewerAppSettings";
 import { ViewerRecommendationLanguages } from "./ViewerRecommendationLanguages";
 import { FromPlexDefaults } from "./FromPlexDefaults";
 import {
@@ -167,6 +168,8 @@ export function ViewerPlayback({ viewer }: { viewer: Viewer }) {
           </ul>
         )}
       </Section>
+
+      <ViewerAppSettings key={`app-settings:${id}`} id={id} />
 
       <SaveBar
         dirty={dirty}

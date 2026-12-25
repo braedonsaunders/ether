@@ -113,6 +113,29 @@ func (a *App) buildExtras() {
 		Downloader: dl,
 	})
 	a.closers = append(a.closers, a.extras.Close)
+	// Side clips (a viewer's looping gameplay video beside a title) reuse the
+	// trailer cache code in a separate folder, so neither evicts the other and
+	// their log lines carry their own component.
+	if cacheDir != "" {
+		a.sideClips = extras.New(extras.Options{
+			OperatorPolicy: a.cfg.OperatorPolicy(),
+			TrailerTools: func() (string, string) {
+				if a.transcoder != nil {
+					return a.transcoder.FFmpegPath(), a.transcoder.FFprobePath()
+				}
+				cfg := a.cfg.Read().Transcode
+				ffmpeg, ffprobe, _ := transcode.FindMediaTools(cfg.FFmpegPath, cfg.FFprobePath)
+				return ffmpeg, ffprobe
+			},
+			CacheDir:     filepath.Join(filepath.Dir(cacheDir), "side-clips"),
+			Config:       func() config.Extras { return extras.SideClipConfig(a.cfg.Read().Extras) },
+			Logger:       a.log,
+			LogComponent: "side-clips",
+			ToolsDir:     filepath.Join(a.opts.DataDir, "tools"),
+			Downloader:   dl,
+		})
+		a.closers = append(a.closers, a.sideClips.Close)
+	}
 	if reason := a.extras.DisabledReason(); reason != "" {
 		a.log.Info("extras off", "reason", reason)
 	} else {

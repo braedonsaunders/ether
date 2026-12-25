@@ -51,6 +51,7 @@ func addMatrixVelaCoverage(c *Client) {
 			h.Set("X-Vela-Device-Id", h.Get("X-Vela-Device-Id")+"-scratch")
 			h.Set("Authorization", "Bearer "+vars["velaScratchAccess"])
 		}},
+		{Name: "save app settings", Class: classState, Method: http.MethodPut, Path: "/app-settings", Body: `{"settings":{"autoplayNext":true}}`},
 		{Name: "clear movie version choice", Class: classState, Method: http.MethodDelete, Path: "/titles/{velaMovie}/versions/choice", Body: `{"scope":"title"}`},
 		{Name: "appearance events", Class: classStatic, Path: "/events", Stream: time.Minute, Accept: func(body []byte) bool {
 			return strings.Contains(string(body), "event: appearance")

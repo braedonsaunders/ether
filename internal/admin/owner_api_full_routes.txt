@@ -182,6 +182,8 @@ POST /api/users/{id}/resume
 POST /api/users/{id}/signout
 GET /api/viewers
 GET /api/viewers/{id}
+GET /api/viewers/{id}/app-settings
+PUT /api/viewers/{id}/app-settings
 GET /api/viewers/{id}/catalog-rules
 PUT /api/viewers/{id}/catalog-rules
 GET /api/viewers/{id}/contact-info

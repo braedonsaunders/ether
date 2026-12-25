@@ -455,6 +455,7 @@ export function SchemaField(props: {
   const external =
     props.path === "extras.resolverCommand" ||
     props.path === "extras.resolverArgs" ||
+    props.path === "extras.youtubeClients" ||
     props.path === "transcode.ffmpegPath" ||
     props.path === "transcode.ffprobePath" ||
     props.path === "transcode.rtxVideo.executablePath";

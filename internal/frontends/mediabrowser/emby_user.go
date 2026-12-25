@@ -16,8 +16,11 @@ func (i *instance) embyUserDTO(user map[string]any) {
 	}
 	if cfg, ok := user["Configuration"].(map[string]any); ok {
 		// ShowButton is Emby's skip-intro control. None tells the client not to
-		// skip even when MediaSegments carries intro and credits ranges.
-		cfg["IntroSkipMode"] = "ShowButton"
+		// skip even when MediaSegments carries intro and credits ranges. The
+		// viewer's app settings may already have set it (applyAppSettings).
+		if _, set := cfg["IntroSkipMode"]; !set {
+			cfg["IntroSkipMode"] = "ShowButton"
+		}
 		cfg["ResumeRewindSeconds"] = 0
 		if latest, ok := cfg["HidePlayedInLatest"]; ok {
 			cfg["HidePlayedInMoreLikeThis"] = latest

@@ -1998,6 +1998,18 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 placeholder: "-g, -f, b[ext=mp4]/b, --no-playlist, {url}",
               },
               {
+                key: "youtubeClients",
+                label: {
+                  source: "YouTube clients",
+                },
+                help: {
+                  source:
+                    "Leave empty for yt-dlp's own choice. If YouTube asks to confirm you're not a bot, try tv_simply, web_embedded, mweb.",
+                },
+                kind: "list",
+                placeholder: "tv_simply, web_embedded, mweb",
+              },
+              {
                 key: "resolverTimeout",
                 label: {
                   source: "Give up after",

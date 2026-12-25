@@ -339,6 +339,9 @@ func (i *instance) userDTO(r *http.Request, v *frontend.Viewer) map[string]any {
 	if i.protocol == "emby" {
 		defer i.embyUserDTO(result)
 	}
+	// Runs before embyUserDTO, which keeps the IntroSkipMode set here, and
+	// after the owner's bitrate cap below, which it never raises.
+	defer i.applyAppSettings(r.Context(), v, policy, configuration)
 	if len(v.AudioLanguages) > 0 {
 		configuration["AudioLanguagePreference"] = v.AudioLanguages[0]
 		configuration["PlayDefaultAudioTrack"] = false

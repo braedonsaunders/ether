@@ -420,6 +420,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	requestMaxWidth, requestMaxHeight := caps.VideoMaxDimensions(r.URL.Query())
 	requestMaxWidth = caps.TighterVideoSize(requestMaxWidth, body.MaxWidth)
 	requestMaxHeight = caps.TighterVideoSize(requestMaxHeight, body.MaxHeight)
+	if limit := i.appStreamingCap(r.Context(), v); limit > 0 && (body.DeviceProfile.MaxStreamingBitrate == 0 || limit < body.DeviceProfile.MaxStreamingBitrate) {
+		// The viewer's Wi-Fi streaming quality from their app settings holds
+		// every client to it, like the owner's caps.
+		body.DeviceProfile.MaxStreamingBitrate = limit
+	}
 	bitrate := body.DeviceProfile.MaxStreamingBitrate
 	infuseBitrateCapped := bitrate > 0 && bitrate < infuseOriginalBitrate
 	infuseQuality := infusePlayback && (infuseBitrateCapped || requestMaxWidth > 0 || requestMaxHeight > 0)

@@ -241,6 +241,7 @@ func Builtins() []Builtin {
 			}, More: []Field{
 				{Key: "resolverCommand", Label: extend.T("Resolver command"), Kind: KindText, Help: extend.T("Command that turns a trailer page into a stream."), Placeholder: "yt-dlp", Wide: true},
 				{Key: "resolverArgs", Label: extend.T("Arguments"), Kind: KindList, Help: extend.T("Leave empty for the yt-dlp default. {url}, {site}, {key} and {id} are filled in; no shell is used."), Placeholder: "-g, -f, b[ext=mp4]/b, --no-playlist, {url}"},
+				{Key: "youtubeClients", Label: extend.T("YouTube clients"), Kind: KindList, Help: extend.T("Leave empty for yt-dlp's own choice. If YouTube asks to confirm you're not a bot, try tv_simply, web_embedded, mweb."), Placeholder: "tv_simply, web_embedded, mweb"},
 				{Key: "resolverTimeout", Label: extend.T("Give up after"), Kind: KindDuration},
 				{Key: "prewarmBytes", Label: extend.T("Pre-buffer the feature"), Kind: KindBytes, Help: extend.T("Buffered while the trailer plays, 32–64 MiB. 0 uses 48 MiB."), Unit: extend.Text{Source: "MiB"}},
 			}},

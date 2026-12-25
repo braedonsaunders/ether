@@ -76,6 +76,7 @@ admin/admin.go routes GET /api/users | read
 admin/admin.go routes GET /api/users/{id} | read
 admin/admin.go routes GET /api/users/{id}/devices | read
 admin/admin.go routes GET /api/users/{id}/identities | read
+admin/admin.go routes GET /api/viewers/{id}/app-settings | read
 admin/admin.go routes GET /api/viewers/{id}/apps | read
 admin/admin.go routes GET /api/viewers/{id}/contact-info | read
 admin/admin.go routes GET /api/viewers/{id}/default-vela-skin | read
