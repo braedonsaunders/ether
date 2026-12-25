@@ -214,6 +214,7 @@ type cleanupRig struct {
 	choices   []core.Release
 	wanted    map[string]bool // hashes Keep names (CleanupSources.Kept)
 	left      map[string]bool
+	looking   bool
 	keptErr   error
 	at        int // the ask of the rule at which arrive runs
 	asks      int
@@ -459,8 +460,12 @@ func (r *cleanupRig) sources() CleanupSources {
 			}
 			return r.pins, r.choices, nil
 		},
-		Kept: func(context.Context, []string) (map[string]bool, map[string]bool, error) {
-			return r.wanted, r.left, r.keptErr
+		Kept: func(_ context.Context, _, names []string) (KeptNames, error) {
+			looking := make([]bool, len(names))
+			for i := range looking {
+				looking[i] = r.looking
+			}
+			return KeptNames{r.wanted, r.left, looking}, r.keptErr
 		},
 	}
 }
@@ -485,7 +490,7 @@ func TestCleanupReasonKinds(t *testing.T) {
 		CleanupPlaying: false, CleanupLeased: false, CleanupAcquiring: false, CleanupPending: false, CleanupOpenClaim: false,
 		CleanupUnclearSend: false, CleanupRemoving: false, CleanupKept: false, CleanupPinned: false, CleanupChosen: false,
 		CleanupStays: false, CleanupImport: false, CleanupRecent: false, CleanupUndated: false, CleanupState: false, CleanupFiles: false, CleanupPrivate: false,
-		CleanupWanted: false, CleanupKeptUnread: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
+		CleanupWanted: false, CleanupLooking: false, CleanupKeptUnread: false, CleanupKeptCopy: true, CleanupUsedBefore: true, CleanupKeptBefore: true,
 	}
 	for why, want := range liftable {
 		if why.Liftable() != want {
@@ -634,6 +639,7 @@ func cleanupCases() []cleanupCase {
 		{"pin", CleanupPinned, nil, func(r *cleanupRig) { r.pins = []core.Release{{InfoHash: strings.ToUpper(r.hash)}} }},
 		{"pin by magnet", CleanupPinned, nil, func(r *cleanupRig) { r.pins = []core.Release{{MagnetURL: bareMagnet(r.hash)}} }},
 		{"owner choice", CleanupChosen, nil, func(r *cleanupRig) { r.choices = []core.Release{{InfoHash: r.hash}} }},
+		{"named as a title without a copy", CleanupLooking, nil, func(r *cleanupRig) { r.looking = true }},
 		{"chosen for a kept title", CleanupWanted, nil, func(r *cleanupRig) { r.wanted = map[string]bool{r.hash: true} }},
 		{"held by a title once", CleanupKeptBefore, nil, func(r *cleanupRig) { r.left = map[string]bool{r.hash: true} }},
 		{"an import under way", "", ErrCleanupImport, func(r *cleanupRig) { r.keptErr = ErrCleanupImport }},

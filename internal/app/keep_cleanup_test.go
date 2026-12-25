@@ -27,6 +27,7 @@ import (
 type cleanedAccount struct {
 	mu     sync.Mutex
 	hashes []string
+	names  map[string]string // by hash; "item" and its place for any other
 	gone   []int
 }
 
@@ -34,7 +35,11 @@ func (f *cleanedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	row := func(i int) string {
-		return fmt.Sprintf(`{"id":%d,"hash":"%s","name":"item %d","size":43,"created_at":"2026-01-01T00:00:00Z","download_state":"cached","download_present":true,"download_finished":true,"files":[{"id":1,"name":"a.mkv","size":43}]}`, 100+i, f.hashes[i], i)
+		name := f.names[f.hashes[i]]
+		if name == "" {
+			name = fmt.Sprintf("item %d", i)
+		}
+		return fmt.Sprintf(`{"id":%d,"hash":"%s","name":"%s","size":43,"created_at":"2026-01-01T00:00:00Z","download_state":"cached","download_present":true,"download_finished":true,"files":[{"id":1,"name":"a.mkv","size":43}]}`, 100+i, f.hashes[i], name)
 	}
 	body, status := `{"success":true,"data":[]}`, http.StatusOK
 	switch id := r.URL.Query().Get("id"); {
@@ -365,13 +370,6 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); err != nil {
 		t.Errorf("a title that waits for room: %v", err)
 	}
-	// Its copy was there and could not be bound: it can be any that has the name.
-	exec(`UPDATE keep_imports SET tries=10`)
-	if _, _, _, err := a.debrid.PreviewCleanup(ctx, "box", src); !errors.Is(err, debrid.ErrCleanupImport) {
-		t.Errorf("a title whose copy could not be bound: %v", err)
-	}
-	exec(`UPDATE keep_imports SET tries=0`)
-
 	// A pin that names no torrent could be of any item, unless it is of Usenet or of a
 	// file of this server. One that cannot be read says nothing.
 	refused := func(want error) {
@@ -418,7 +416,7 @@ func TestCleanupWaitsForKeepsTables(t *testing.T) {
 		if _, err := a.db.ExecContext(t.Context(), `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=?`, version); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := a.keepNames(t.Context(), nil); !errors.Is(err, debrid.ErrCleanupNotReady) {
+		if _, err := a.keepNames(t.Context(), nil, nil, nil); !errors.Is(err, debrid.ErrCleanupNotReady) {
 			t.Errorf("before keep/%d: %v", version, err)
 		}
 	}

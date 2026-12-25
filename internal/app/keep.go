@@ -618,7 +618,11 @@ func (a *App) keepProtectedItems(ctx context.Context, items []debrid.KeepRemoval
 // cleanupSources is what an account clean-up asks this server before an item goes. Every
 // question is answered from what is stored at that moment.
 func (a *App) cleanupSources() debrid.CleanupSources {
-	return debrid.CleanupSources{DatabaseTime: a.keepRunner.Store.DatabaseTime, Kept: a.keepNames, Choices: a.cleanupChoices, Held: a.keepProtectedItems}
+	looked := &keep.LookedFor{Store: a.keepRunner.Store, Titles: a.catalog.FeedTitles, Stored: a.catalog.StoredTitle, Anime: a.resolver.KeepAnimeNames, Load: a.resolver.LoadAnimeNames, NameKey: debrid.KeepNameKey}
+	kept := func(ctx context.Context, hashes, names []string) (debrid.KeptNames, error) {
+		return a.keepNames(ctx, looked, hashes, names)
+	}
+	return debrid.CleanupSources{DatabaseTime: a.keepRunner.Store.DatabaseTime, Kept: kept, Choices: a.cleanupChoices, Held: a.keepProtectedItems}
 }
 
 // cleanupChoices are the pins and the choices of viewers for an account clean-up
@@ -712,25 +716,30 @@ func (a *App) importsInTheWay(under []keep.ImportUnderWay) error {
 
 // keepNames is what Keep's records say of torrents without an item
 // (CleanupSources.Kept). They are written whether Keep is on or off.
-func (a *App) keepNames(ctx context.Context, hashes []string) (wanted, left map[string]bool, err error) {
+func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, hashes, names []string) (out debrid.KeptNames, err error) {
 	for _, version := range []int{18, keep.ImportStep, keep.CleanupStep} { // 18: keep_jobs_latest
 		if ready, err := store.Applied(ctx, a.db, "keep", version); err != nil {
-			return nil, nil, err
+			return out, err
 		} else if !ready {
-			return nil, nil, debrid.ErrCleanupNotReady
+			return out, debrid.ErrCleanupNotReady
 		}
 	}
 	s := a.keepRunner.Store
 	if under, err := s.Importing(ctx); err != nil {
-		return nil, nil, err
+		return out, err
 	} else if len(under) > 0 {
-		return nil, nil, a.importsInTheWay(under)
+		return out, a.importsInTheWay(under)
 	}
-	if wanted, err = s.WantedTorrents(ctx, hashes); err != nil {
-		return nil, nil, err
+	if out.Looking, err = looked.Of(ctx, names); errors.Is(err, keep.ErrNamesUnread) {
+		return out, fmt.Errorf("%w: %w: %w", debrid.ErrCleanupUnavailable, err, core.ErrWaitingForSlot) // it passes by itself
+	} else if err != nil {
+		return out, err
 	}
-	left, err = s.LeftTorrents(ctx, hashes)
-	return wanted, left, err
+	if out.Wanted, err = s.WantedTorrents(ctx, hashes); err != nil {
+		return out, err
+	}
+	out.Left, err = s.LeftTorrents(ctx, hashes)
+	return out, err
 }
 
 func (a *App) keepReconcile() *runner.Reconcile {
