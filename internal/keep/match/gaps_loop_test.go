@@ -270,6 +270,33 @@ func TestASourceThatHangsIsLeftOut(t *testing.T) {
 	})
 }
 
+// A season whose only source is left out after failures costs no request, and its search
+// says that nobody could be asked.
+func TestSeasonOfAPausedSource(t *testing.T) {
+	inBubble(t, "", func(t *testing.T, s Sources, _ keep.Job) {
+		sources := &tenSources{asked: map[string]int{}, down: map[string]int{"three": http.StatusInternalServerError}, only: &core.ReleaseSources{Indexers: []string{"three"}}}
+		res := sources.search(t, s)
+		episode := func(n int) core.KeepSeasonEpisode {
+			return core.KeepSeasonEpisode{Profile: "1080p", Title: &core.Title{Key: core.EpisodeKey(7, n, 1), Type: core.TypeEpisode, IDs: core.IDs{TMDB: 7}, ShowTitle: "Harbour", Season: n, Episode: 1}}
+		}
+		for n := 1; ; n++ {
+			before := sources.count("three")
+			ctx, answers := core.WithSourceAnswers(core.WithFewRequests(t.Context()))
+			_, err := res.ReviewSeasonForKeep(ctx, []core.KeepSeasonEpisode{episode(n)})
+			check(t, err)
+			if unasked, held, until := answers.Unasked(); unasked {
+				if !held || !until.IsZero() || sources.count("three") != before || n < 3 {
+					t.Errorf("season %d: held %v until %v, %d requests", n, held, until, sources.count("three")-before)
+				}
+				return
+			}
+			if n == 20 {
+				t.Fatal("it is never left out")
+			}
+		}
+	})
+}
+
 // With one source that refuses whoever asks it for an hour, thirty days of searches for a
 // title without a release are at most two for each one there is when all sources answer,
 // and no source gets more than twice the requests.

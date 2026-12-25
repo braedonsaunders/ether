@@ -53,9 +53,8 @@ type Seasons struct {
 	// What only this term knows. Without it a lead or a search is tried once more
 	// than needed.
 	begun    bool
-	adds     bool      // as the last turn found it
-	frozen   []string  // the accounts that were
-	noSearch time.Time // until then no source can be asked
+	adds     bool     // as the last turn found it
+	frozen   []string // the accounts that were
 	served   map[core.RatingKey]int
 	turns    int
 	upgrades upgradeTurn
@@ -71,8 +70,6 @@ const (
 	// seasonListLeads is how many of them shows can have that only lists want, so
 	// that people do not wait for the downloads of lists.
 	seasonListLeads = 4
-	// searchRest is how long none is searched once a search could ask nobody.
-	searchRest = 10 * time.Minute
 	// freshFor is how long a season with a new episode comes before the others.
 	freshFor = 14 * 24 * time.Hour
 	// seasonRetry is when a season is looked at again that could not be read or
@@ -142,7 +139,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		if err := s.askSources(ctx, now, true); err != nil {
 			return false, 0, err
 		}
-		t.source, t.noSearch = false, time.Time{}
+		t.source = false
 	}
 	more, unheard := t.readHints(ctx, now)
 	unheard = errors.Join(unheard, t.hintCopies(ctx, now), t.sweep(ctx, now))
@@ -255,9 +252,6 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	}
 	if season != nil {
 		until, err := s.paced(ctx, now)
-		if t.noSearch.After(until) {
-			until = t.noSearch
-		}
 		if err != nil {
 			return nil, "", next, err
 		}
@@ -553,10 +547,7 @@ func (t *Seasons) search(ctx context.Context, st seasonState, f seasonFacts, kee
 	case failed != nil:
 		return write(now.Add(seasonRetry), SeasonWaitsRetry, failed)
 	case found.Started:
-		if found.Outcome == SeasonUnasked {
-			t.noSearch = now.Add(searchRest)
-		}
-		return true, nil
+		return true, nil // one that could ask nobody waits by itself (unaskedUntil)
 	}
 	// It was not its time: the household's, or somebody searched it meanwhile.
 	if until, err := t.Store.paced(ctx, now); err != nil || until.After(now) {

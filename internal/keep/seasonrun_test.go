@@ -29,6 +29,8 @@ type household struct {
 	// episode; answer how the source takes part.
 	offers func(core.ListedEpisode) string
 	answer core.SourceAnswer
+	// answersOf are how the sources of a profile take part, where these are others (under).
+	answersOf map[string]core.SourceAnswer
 	// ends is how a send ends, "" for a finished item; files whether a torrent
 	// has the episode's.
 	ends  func(release string) string
@@ -68,7 +70,19 @@ func (h *household) term() {
 		return &core.Title{Key: key, Type: core.TypeEpisode, IDs: e.IDs, ShowTitle: "Harbour", Season: e.Season, Episode: e.Episode, Released: e.AirDate}, nil
 	}
 	svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode) (out []core.KeepSeasonReview, _ error) {
-		core.NoteSourceAnswer(ctx, h.answer, time.Time{})
+		var profiles []string
+		for _, o := range of {
+			if !slices.Contains(profiles, o.Profile) {
+				profiles = append(profiles, o.Profile)
+			}
+		}
+		for _, name := range profiles {
+			answer, other := h.answersOf[name]
+			if !other {
+				answer = h.answer
+			}
+			core.NoteSourceAnswer(ctx, answer, time.Time{})
+		}
 		first := h.episode[of[0].Title.Key]
 		h.searches = append(h.searches, fmt.Sprint(first.Key.Parent().Parent().TMDB(), "/", first.Season))
 		h.at = append(h.at, h.clock.db)
@@ -111,6 +125,21 @@ func (h *household) keep(show int64, seasons ...int) Keep {
 	k := must(wishes(h.s).KeepShow(h.t.Context(), keeper, core.ShowKey(show), nil))
 	h.pass(k)
 	return k
+}
+
+// under gives a show, or the one episode n of its first season, another profile, whose
+// sources take part so.
+func (h *household) under(show int64, n int, profile string, answer core.SourceAnswer) {
+	h.t.Helper()
+	if h.answersOf == nil {
+		h.answersOf = map[string]core.SourceAnswer{}
+	}
+	h.answersOf[profile] = answer
+	first, last := core.EpisodeKey(show, 0, 0), core.EpisodeKey(show+1, 0, 0)-1
+	if n != 0 {
+		first, last = core.EpisodeKey(show, 1, n), core.EpisodeKey(show, 1, n)
+	}
+	must(h.db.ExecContext(h.t.Context(), `UPDATE keep_titles SET profile=? WHERE title_key BETWEEN ? AND ? OR title_key=? AND ?=0`, profile, first, last, core.ShowKey(show), n))
 }
 
 // inUse is the one account, by its provider.
@@ -919,6 +948,74 @@ func TestSeasonsWithASourceMissing(t *testing.T) {
 				t.Errorf("%d more searches", len(h.searches)-n)
 			}
 		})
+	}
+}
+
+// A season whose own sources cannot be asked waits by itself. One under another profile is
+// searched in its turn, however many of the first kind come before it.
+func TestSeasonsOfAnotherProfileGoOn(t *testing.T) {
+	for _, before := range []int64{1, 6} {
+		t.Run(fmt.Sprint(before, " before it"), func(t *testing.T) {
+			h := newHousehold(t)
+			for show := range before {
+				h.airs(show+1, 1, 1, day(20)) // the newer ones first
+				must(wishes(h.s).KeepShow(t.Context(), keeper, core.ShowKey(show+1), nil))
+				h.pass(must(h.s.Find(t.Context(), core.ShowKey(show+1), ScopeShow, AutoSlot)))
+				h.under(show+1, 0, "one source", core.SourceHeld)
+			}
+			h.keep(9, 1)
+			began := h.clock.db
+			for end := began.Add(50 * time.Minute); ; {
+				wait := h.work()
+				if wait == 0 || h.clock.db.Add(wait).After(end) {
+					break
+				}
+				h.clock.db = h.clock.db.Add(wait)
+				h.clock.t = h.clock.db
+			}
+			i := slices.Index(h.searches, "9/1")
+			if i != int(before) || h.at[i].Sub(began) != time.Duration(before)*seasonPace {
+				t.Fatalf("searched %v at %v", h.searches, h.at)
+			}
+			if len(h.searches) != int(before)+1 || h.missing() != int(before) {
+				t.Errorf("searched %v, %d missing", h.searches, h.missing())
+			}
+		})
+	}
+}
+
+// Where no source of the household can be asked, every season in line has one look, the
+// pace between them, and waits by itself then. None of these looks counts, and once the
+// sources are back each season is searched.
+func TestSeasonsWhileAllSourcesAreHeld(t *testing.T) {
+	const shows = 5
+	h := newHousehold(t)
+	h.answer = core.SourceHeld
+	for show := range int64(shows) {
+		h.keep(show+1, 1)
+	}
+	began := h.clock.db
+	next := func() { h.clock.db = h.clock.db.Add(h.work()); h.clock.t = h.clock.db }
+	for h.clock.db.Before(began.Add(unaskedHeld)) {
+		next()
+	}
+	if len(h.searches) != shows || len(h.sent) != 0 {
+		t.Fatalf("searched %v in the first hour, sent %v", h.searches, h.sent)
+	}
+	for i, at := range h.at {
+		if at.Sub(began) != time.Duration(i)*seasonPace {
+			t.Errorf("look %d after %v", i, at.Sub(began))
+		}
+		if show := int64(i + 1); h.waits(show, 1) != SeasonWaitsNoSource || must(h.s.SeasonWaits(t.Context(), core.ShowKey(show), 1))[core.EpisodeKey(show, 1, 1)].Tries != 0 {
+			t.Errorf("season of show %d waits for %q", show, h.waits(show, 1))
+		}
+	}
+	h.answer = core.SourceAnswered
+	for h.missing() > 0 && h.clock.db.Before(began.Add(3*unaskedHeld)) {
+		next()
+	}
+	if len(h.searches) != 2*shows || h.missing() != 0 {
+		t.Errorf("searched %v, %d missing", h.searches, h.missing())
 	}
 }
 
