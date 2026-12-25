@@ -3,6 +3,7 @@ package subtitles
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -24,7 +25,8 @@ const (
 )
 
 // automaticDownload plays a title for a viewer who reads English and Polish.
-// OpenSubtitles has a plain English file; polish answers for the Polish one.
+// OpenSubtitles has a plain English file; polish answers for the Polish one. It
+// lists a second file for another release in each language. more adds providers.
 type automaticDownload struct {
 	links    atomic.Int64
 	attached map[string]string // language -> stored SubRip
@@ -33,7 +35,7 @@ type automaticDownload struct {
 	err      error
 }
 
-func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc) *automaticDownload {
+func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc, more ...PluginProvider) *automaticDownload {
 	t.Helper()
 	out := &automaticDownload{attached: map[string]string{}, budget: NewAutomaticBudget(store.OpenTest(t))}
 	p := automaticFixture()
@@ -46,10 +48,13 @@ func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc) *a
 		if lang == "pl" {
 			id = automaticPolishFile
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"attributes": map[string]any{
-			"language": lang, "release": p.Release, "fps": fps,
-			"files": []any{map[string]any{"file_id": id, "file_name": "subtitle.srt"}},
-		}}}})
+		entry := func(release string, id int) map[string]any {
+			return map[string]any{"attributes": map[string]any{
+				"language": lang, "release": release, "fps": fps,
+				"files": []any{map[string]any{"file_id": id, "file_name": "subtitle.srt"}},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{entry(p.Release, id), entry("Show.S01E02.WEB.Other", id+100)}})
 	})
 	mux.HandleFunc("/download", func(w http.ResponseWriter, r *http.Request) {
 		out.links.Add(1)
@@ -71,6 +76,9 @@ func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc) *a
 		Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: srv.URL,
 		Logger: slog.New(slog.NewTextHandler(&out.log, nil)),
 	})
+	for _, provider := range more {
+		svc.RegisterPluginProvider(provider)
+	}
 	out.err = svc.RunAutomatic(t.Context(), out.budget, AutomaticTarget{
 		Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
 		Attach: func(_ context.Context, _ AutomaticPlayback, st core.StreamInfo) error {
@@ -126,6 +134,257 @@ func TestAutomaticLogsWhyADownloadFailed(t *testing.T) {
 			paused, err := got.budget.openSubtitlesPaused(t.Context(), time.Now())
 			if err != nil || paused != tc.paused {
 				t.Errorf("paused = %v, %v", paused, err)
+			}
+		})
+	}
+}
+
+// fallbackProvider is a plugin with a file in lang for a nearby release. With
+// hash its file is the first match, and with err the download fails.
+type fallbackProvider struct {
+	lang      string
+	hash      bool
+	err       error
+	downloads int
+}
+
+func (*fallbackProvider) ID() string { return "fallback" }
+
+func (p *fallbackProvider) Search(_ context.Context, _ *core.Title, lang, _ string, _ int64) ([]Candidate, error) {
+	if lang != p.lang {
+		return nil, nil
+	}
+	return []Candidate{{FileID: 33, Language: lang, Release: "Show.S01E02.720p.HDTV", Provider: "Fallback", ProviderID: "fallback", PluginID: "fallback", HashMatch: p.hash}}, nil
+}
+
+func (*fallbackProvider) Pick(ctx context.Context, _ *core.Title, _ Candidate) (context.Context, error) {
+	return ctx, nil
+}
+
+func (p *fallbackProvider) Download(context.Context, Candidate) ([]byte, error) {
+	p.downloads++
+	return []byte("1\n00:00:01,000 --> 00:00:02,000\nZapas\n"), p.err
+}
+
+func TestAutomaticTriesTheNextProviderAfterAFailedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"refused", http.StatusForbidden, ""},
+		{"rate limit", http.StatusTooManyRequests, ""},
+		{"unreadable", http.StatusOK, "<html>Sorry</html>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := &fallbackProvider{lang: "pl"}
+			got := runAutomaticDownload(t, 0, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}, next)
+			if got.err != nil || !strings.Contains(got.attached["pl"], "Zapas") || next.downloads != 1 {
+				t.Fatalf("attached %q, downloads %d, err %v\n%s", got.attached, next.downloads, got.err, got.log.String())
+			}
+			// One English and one Polish link: OpenSubtitles lists a
+			// second Polish file, which is not asked for.
+			if got.links.Load() != 2 || !strings.Contains(got.log.String(), "automatic subtitle failed") {
+				t.Errorf("links %d\n%s", got.links.Load(), got.log.String())
+			}
+			status, err := got.budget.Status(t.Context(), 1, episode.Key, "pl")
+			if err != nil || status.Status != "attached" || !status.Spent {
+				t.Errorf("status %+v, %v", status, err)
+			}
+		})
+	}
+}
+
+// The app holds the address of the offered file. When that file fails, the next
+// provider's file is served there.
+func TestOfferServesTheNextProviderAfterAFailedFile(t *testing.T) {
+	ctx := t.Context()
+	var log strings.Builder
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	p, src := automaticFixture(), PreparedTrackSource{ReleaseID: "copy"}
+	p.Languages = []string{"pl"}
+	mux.HandleFunc("/subtitles", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"attributes": map[string]any{
+			"language": "pl", "release": p.Release, "files": []any{map[string]any{"file_id": automaticPolishFile, "file_name": "subtitle.srt"}},
+		}}}})
+	})
+	mux.HandleFunc("/download", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"link": srv.URL + "/refused", "remaining": 5})
+	})
+	svc := New(Options{
+		Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: srv.URL,
+		Logger: slog.New(slog.NewTextHandler(&log, nil)),
+	})
+	svc.RegisterPluginProvider(&fallbackProvider{lang: "pl"})
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	start := func(work func(context.Context)) bool { go work(ctx); return true }
+	offers := svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(10*time.Second))
+	if len(offers) != 1 {
+		t.Fatalf("offers %+v", offers)
+	}
+	r, _, err := svc.OpenPreparedTrack(ctx, start, budget, p.Viewer, p.Title.Key, "play", src, offers[0].ExternalURL, "srt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if text, err := io.ReadAll(r); err != nil || !strings.Contains(string(text), "Zapas") {
+		t.Fatalf("text %q, %v\n%s", text, err, log.String())
+	}
+	// The replacement has its own ID, and the offer keeps leading to it.
+	actual := matchProviderLanguage(searchLanguages("pl"), "pl").actual
+	if s, own := svc.cached(cacheID(p.Title, actual, automaticPolishFile), "srt"), svc.cached(cacheID(p.Title, actual, 33), "srt"); s || !own {
+		t.Errorf("stored under the failed file's ID: %v, under its own: %v", s, own)
+	}
+	again, _, err := svc.OpenPreparedTrack(ctx, start, budget, p.Viewer, p.Title.Key, "next play", src, offers[0].ExternalURL, "srt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if text, err := io.ReadAll(again); err != nil || !strings.Contains(string(text), "Zapas") {
+		t.Errorf("second read %q, %v", text, err)
+	}
+	if later := svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(10*time.Second)); len(later) != 1 || later[0].ExternalURL != offers[0].ExternalURL {
+		t.Errorf("the offer changed its address: %+v", later)
+	}
+	status, err := budget.Status(ctx, p.Viewer, p.Title.Key, "pl")
+	if err != nil || status.Status != "attached" || !strings.Contains(log.String(), "404 Not Found") {
+		t.Fatalf("status %+v, %v\n%s", status, err, log.String())
+	}
+}
+
+// brokenProvider's first match fails while OpenSubtitles asks for a pause.
+type brokenProvider struct {
+	fallbackProvider
+	budget *AutomaticBudget
+}
+
+func (p *brokenProvider) Download(ctx context.Context, _ Candidate) ([]byte, error) {
+	if err := p.budget.Pause(ctx, time.Now().Add(time.Hour)); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("broken file")
+}
+
+func TestFallbackKeepsAnOpenSubtitlesPause(t *testing.T) {
+	for _, offered := range []bool{false, true} {
+		t.Run(map[bool]string{false: "look-up", true: "offer"}[offered], func(t *testing.T) {
+			ctx := t.Context()
+			var log strings.Builder
+			links := atomic.Int64{}
+			p, src := automaticFixture(), PreparedTrackSource{ReleaseID: "copy"}
+			p.Languages = []string{"pl"}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/download" {
+					links.Add(1)
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"attributes": map[string]any{
+					"language": "pl", "release": p.Release, "files": []any{map[string]any{"file_id": automaticPolishFile, "file_name": "subtitle.srt"}},
+				}}}})
+			}))
+			defer srv.Close()
+			svc := New(Options{Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: srv.URL, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+			budget := NewAutomaticBudget(store.OpenTest(t))
+			svc.RegisterPluginProvider(&brokenProvider{fallbackProvider{lang: "pl", hash: true}, budget})
+			if offered {
+				start := func(work func(context.Context)) bool { go work(ctx); return true }
+				offers := svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(10*time.Second))
+				if len(offers) != 1 {
+					t.Fatalf("offers %+v", offers)
+				}
+				r, _, err := svc.OpenPreparedTrack(ctx, start, budget, p.Viewer, p.Title.Key, "play", src, offers[0].ExternalURL, "srt")
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Close()
+			} else {
+				_ = svc.RunAutomatic(ctx, budget, AutomaticTarget{
+					Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
+					Attach:  func(context.Context, AutomaticPlayback, core.StreamInfo) error { return nil },
+				})
+			}
+			if !strings.Contains(log.String(), "broken file") || links.Load() != 0 {
+				t.Fatalf("asked OpenSubtitles %d times during its pause\n%s", links.Load(), log.String())
+			}
+		})
+	}
+}
+
+// attemptRow is what the budget keeps of a title's German subtitle.
+type attemptRow struct {
+	status          string
+	spent, failures int64
+	retry           time.Time
+}
+
+func (f *refusingService) row() attemptRow {
+	var row attemptRow
+	var retry int64
+	if err := f.budget.db.QueryRowContext(f.t.Context(), `SELECT status,spent,failures,retry_at FROM subtitles_auto_attempts WHERE viewer_id=1 AND rating_key=? AND language='de'`,
+		int64(episode.Key)).Scan(&row.status, &row.spent, &row.failures, &retry); err != nil {
+		f.t.Fatal(err)
+	}
+	row.retry = time.UnixMilli(retry)
+	return row
+}
+
+// OpenSubtitles refuses and the next provider has the file: the title has its
+// subtitle, and its row keeps nothing of the refusal.
+func TestNoRefusalIsStoredWhenTheNextProviderSucceeds(t *testing.T) {
+	for name, answer := range map[string]func(*refusingService, http.ResponseWriter){"unavailable": status(503), "too many requests": status(429), "limit of the day": usedUp} {
+		t.Run(name, func(t *testing.T) {
+			f, next := newRefusingService(t, answer), &fallbackProvider{lang: "de"}
+			svc := f.service()
+			svc.RegisterPluginProvider(next)
+			f.open(svc, episode.Key)
+			if f.downloads.Load() != 1 || next.downloads != 1 || f.attached != 1 {
+				t.Fatalf("%d requests, %d from the next provider, %d attached", f.downloads.Load(), next.downloads, f.attached)
+			}
+			if row := f.row(); row.status != "attached" || row.spent != 1 || row.failures != automaticUnknownOutcome {
+				t.Fatalf("row %+v", row)
+			}
+			f.now = f.now.Add(7 * 24 * time.Hour)
+			f.open(svc, episode.Key)
+			if f.downloads.Load() != 1 || next.downloads != 1 || f.attached != 2 {
+				t.Fatalf("asked again: %d requests, %d from the next provider, %d attached", f.downloads.Load(), next.downloads, f.attached)
+			}
+		})
+	}
+}
+
+// No file of an attempt works. Its row is the one that a lone failure leaves: of
+// the refusal when there was one, before or after a file that could not be read.
+func TestFailedFilesOfOneAttemptAreSettledOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answer   func(*refusingService, http.ResponseWriter)
+		first    bool // the file that cannot be read is the first match
+		status   string
+		refusals int64
+	}{
+		{"refused, then unreadable", status(503), false, "quota", 1},
+		{"unreadable, then refused", status(503), true, "quota", 1},
+		{"limit of the day, then unreadable", usedUp, false, "quota", 1},
+		{"no permission, then unreadable", status(403), false, "error", 0},
+		{"unreadable, then a broken line", broken, true, "error", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, next := newRefusingService(t, tc.answer), &fallbackProvider{lang: "de", hash: tc.first, err: errors.New("broken file")}
+			svc := f.service()
+			svc.RegisterPluginProvider(next)
+			f.open(svc, episode.Key)
+			if f.downloads.Load() != 1 || next.downloads != 1 || f.attached != 0 {
+				t.Fatalf("%d requests, %d from the next provider, %d attached", f.downloads.Load(), next.downloads, f.attached)
+			}
+			alone := newRefusingService(t, tc.answer)
+			alone.open(alone.service(), episode.Key)
+			row := f.row()
+			if row != alone.row() || row.status != tc.status || row.failures%automaticUnknownOutcome != tc.refusals {
+				t.Fatalf("row %+v, of the lone failure %+v", row, alone.row())
 			}
 		})
 	}
