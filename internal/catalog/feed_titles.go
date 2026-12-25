@@ -13,11 +13,58 @@ import (
 // an anime show its episode order. It takes four queries for each 200 keys and one
 // for each such show, asks no metadata provider and leaves out what is for adults.
 func (c *Catalog) FeedTitles(ctx context.Context, keys []core.RatingKey) (out []core.Title, err error) {
-	db := store.WorkDB(ctx, c.db)
+	return c.namedTitles(ctx, keys, false)
+}
+
+// AllTitleNames is FeedTitles for a question that no kept title may be left out of: with what is
+// for adults, and each title under the key it was asked for, also when it was matched to
+// another one since. The order of the episodes is not read.
+func (c *Catalog) AllTitleNames(ctx context.Context, keys []core.RatingKey) ([]core.Title, error) {
+	now, err := c.ResolveTitleAliases(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	asked, of := make([]core.RatingKey, 0, len(keys)), map[core.RatingKey][]core.RatingKey{}
+	for _, key := range keys {
+		to := cmp.Or(now[key], key)
+		if of[to] == nil {
+			asked = append(asked, to)
+		}
+		of[to] = append(of[to], key)
+	}
+	titles, err := c.namedTitles(ctx, asked, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Title, 0, len(keys))
+	for _, t := range titles {
+		keys := of[t.Key]
+		delete(of, t.Key)
+		for _, key := range keys {
+			t.Key = key
+			out = append(out, t)
+		}
+	}
+	for to, keys := range of { // without a row, as a list or a search showed it
+		if t, ok := c.summaryTitle(to); ok {
+			for _, key := range keys {
+				t.Key = key
+				out = append(out, t)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (c *Catalog) namedTitles(ctx context.Context, keys []core.RatingKey, all bool) (out []core.Title, err error) {
+	db, visible := store.WorkDB(ctx, c.db), `adult=0 AND `
+	if all {
+		visible = ``
+	}
 	for part := range store.Chunks(keys, 200) {
 		at := map[core.RatingKey]*core.Title{}
 		where, args := c.keyMembership("key", false, part)
-		rows, err := db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb,tvdb,title,original_title,english_title,year,language FROM catalog_titles WHERE adult=0 AND `+where, args...)
+		rows, err := db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb,tvdb,title,original_title,english_title,year,language FROM catalog_titles WHERE `+visible+where, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -68,7 +115,7 @@ func (c *Catalog) FeedTitles(ctx context.Context, keys []core.RatingKey) (out []
 				continue
 			}
 			delete(at, key) // once
-			if t.Type == core.TypeShow && t.IsAnime() {
+			if !all && t.Type == core.TypeShow && t.IsAnime() {
 				order, err := c.effectiveEpisodeOrder(ctx, t)
 				if err != nil {
 					return nil, err

@@ -194,6 +194,23 @@ func (s *Service) KeepAnimeNames(t *core.Title) (names []string, known bool) {
 	return names, loaded != 0
 }
 
+// AnimeNamesHeld is KeepAnimeNames for a question that must miss no name: in every order of
+// the episodes, since the names do not depend on it, with those of its films and specials, and from a map that is out of date or
+// was only read from the disk. known is false when there is no map at all.
+func (s *Service) AnimeNamesHeld(t *core.Title) (names []string, known bool) {
+	cached, ok := s.animeIDs.(interface {
+		EntriesCached(core.SearchRequest) ([]animemap.Entry, uint64)
+	})
+	if !ok || t == nil {
+		return nil, s.animeIDs == nil
+	}
+	entries, loaded := cached.EntriesCached(core.SearchRequest{Type: core.TypeEpisode, IDs: t.IDs, Anime: true, Season: 1, Episode: 1})
+	for _, e := range entries {
+		names = append(names, e.Names...)
+	}
+	return names, loaded != 0
+}
+
 // KnownForKeep is rel, a torrent that somebody else says is t's, as a row for t: with
 // t's own target, by which its file is chosen, unless its name is another season's. The profile has no say in it: nobody
 // chooses it, it is there. ok is false if a block or a strict pin keeps it from the

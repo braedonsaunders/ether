@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"maps"
 	"slices"
 	"testing"
 
@@ -46,5 +47,25 @@ func TestFeedTitles(t *testing.T) {
 	}
 	if a := got[anime]; !a.IsAnime() || a.EnglishTitle != "Star Town" || a.EpisodeOrder.Normalized() != tmdbAired {
 		t.Errorf("the anime is %+v", a)
+	}
+
+	// For all of them: also what is for adults, what was matched to another title since,
+	// and what only a list has shown.
+	old, _ := core.AllocatedKey(core.KindShow, 7)
+	listed := core.MovieKey(6)
+	exec(`INSERT INTO catalog_identity_alias(old_key,canonical_key) VALUES(?,?)`, old, show)
+	c.rememberListSummaries([]core.Title{{Key: listed, Type: core.TypeMovie, Title: "Tin Rider"}})
+	if titles, err = c.AllTitleNames(ctx, []core.RatingKey{old, show, anime, adult, listed, core.ShowKey(99)}); err != nil {
+		t.Fatal(err)
+	}
+	names := map[core.RatingKey]string{}
+	for _, title := range titles {
+		names[title.Key] = title.Title
+	}
+	if want := map[core.RatingKey]string{old: "Paper Lanterns", show: "Paper Lanterns", anime: "Hoshi", adult: "Paper Lanterns", listed: "Tin Rider"}; !maps.Equal(names, want) || len(titles) != len(want) {
+		t.Errorf("%d titles: %v, want %v", len(titles), names, want)
+	}
+	if titles, err = c.AllTitleNames(ctx, nil); err != nil || len(titles) != 0 {
+		t.Errorf("of none: %v %v", titles, err)
 	}
 }

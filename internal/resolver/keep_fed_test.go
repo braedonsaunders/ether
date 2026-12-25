@@ -151,6 +151,8 @@ type loadingAnimeMap struct {
 	t       *testing.T
 	entries []animemap.Entry
 	loaded  uint64
+	// fromDisk: it is out of date, or was only read from the disk.
+	fromDisk bool
 }
 
 func (m *loadingAnimeMap) Lookup(context.Context, core.SearchRequest, string) (int64, int, bool, error) {
@@ -159,6 +161,16 @@ func (m *loadingAnimeMap) Lookup(context.Context, core.SearchRequest, string) (i
 }
 
 func (m *loadingAnimeMap) EntriesMemory(core.SearchRequest) ([]animemap.Entry, uint64) {
+	if m.fromDisk {
+		return nil, 0
+	}
+	return m.entries, m.loaded
+}
+
+func (m *loadingAnimeMap) EntriesCached(req core.SearchRequest) ([]animemap.Entry, uint64) {
+	if req.EpisodeOrder.Normalized() != (core.EpisodeOrder{}).Normalized() {
+		m.t.Errorf("asked in the order %+v", req.EpisodeOrder)
+	}
 	return m.entries, m.loaded
 }
 
@@ -183,6 +195,16 @@ func TestRankFedForKeepAnime(t *testing.T) {
 		{Names: []string{"Hoshi Kai Part 2"}, Kind: "TV", Season: 2, Offset: 10, EpisodeCount: 11},
 		{Names: []string{"Hoshi the Film"}, Kind: "MOVIE", Season: 0},
 	}
+	m.fromDisk = true
+	show.EpisodeOrder = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: "dvd"}
+	if got, known := s.AnimeNamesHeld(show); len(got) != 6 || !known {
+		t.Errorf("names %+v, known %v, of a show in another order and a map from the disk", got, known)
+	}
+	m.loaded, show.EpisodeOrder = 0, core.EpisodeOrder{}
+	if _, known := s.AnimeNamesHeld(show); known {
+		t.Error("names are known without a map")
+	}
+	m.loaded, m.fromDisk = 1, false
 	want := []string{"Hoshi", "Hoshi no Machi", "Hoshi Kai", "Hoshi no Machi", "Hoshi Kai Part 2"}
 	if got, known := s.KeepAnimeNames(show); !slices.Equal(got, want) || !known {
 		t.Errorf("names %+v, want %+v", got, want)
