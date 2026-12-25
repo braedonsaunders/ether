@@ -44,6 +44,7 @@ func TestTrackChangeRestartKeepsWatchedRelease(t *testing.T) {
 		{name: "usenet server down", err: errors.New("nntp 400 down"), want: "rel-other"},
 		{name: "nothing of the watched release arrives", err: core.ErrPlaybackSourceTimeout, want: "rel-other"},
 		{name: "nothing of the watched release arrives, told by playback", err: fmt.Errorf("%w: 1 releases failed (last: %w)", core.ErrNotAvailable, core.ErrPlaybackSourceTimeout), want: "rel-other"},
+		{name: "the check of the watched release gets no answer", err: context.DeadlineExceeded, want: "rel-other"},
 		{name: "watched release still arrives", err: core.ErrPlaybackSourceArriving},
 		{name: "watched release still arrives, told by playback", err: fmt.Errorf("%w: 1 releases failed (last: %w)", core.ErrNotAvailable, core.ErrPlaybackSourceArriving)},
 		{name: "database busy", err: errors.New("database is locked")},

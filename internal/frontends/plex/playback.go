@@ -2231,6 +2231,9 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request, 
 			s.log.Info("plex: the copy that played before the track change can't be opened, choosing again", "key", p.key, "release", release, "err", openCause(err))
 		}
 		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, fullCaps, "", false)
+		if err == nil && !mid {
+			s.leavePinned(s.playIdentityFor(pr, p.key), source)
+		}
 	}
 	if err != nil {
 		s.reportPlaybackFailure(ctx, pr, &p, t, err)

@@ -82,6 +82,28 @@ func unanswered(err error) bool {
 	return errors.Is(err, errDirectReadDeadline) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
 }
 
+// noteUnansweredStart sets a copy aside for the next automatic choice when a press of
+// Play that was bound to it ran out of time and nothing of it arrived. The choice that
+// follows would ask the same silent server again. When there is no other copy it is
+// taken all the same.
+func (m *Manager) noteUnansweredStart(ctx context.Context, s *session, err error) {
+	var picked *core.PickedVersionError
+	if errors.As(err, &picked) && picked.Cause != nil {
+		err = picked.Cause
+	}
+	if !s.exact || s.prefer == "" || !core.ExplicitPlay(ctx) || errors.Is(ctx.Err(), context.Canceled) || m.ctx.Err() != nil ||
+		startupArriving(ctx) || errors.Is(err, core.ErrPlaybackSourceArriving) || transientDatabaseOpen(err) ||
+		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, core.ErrPlaybackSourceTimeout) {
+		return
+	}
+	for _, other := range []error{core.ErrPreparing, core.ErrStreamLimit, core.ErrJobsBusy} {
+		if errors.Is(err, other) {
+			return // says nothing about the copy
+		}
+	}
+	m.noteTransientAttemptFailure(s.ident.key, s.title, &core.Resolution{Release: core.Release{ID: s.prefer}}, err)
+}
+
 func (m *Manager) rememberStalledRead(g *generation, read *sourceRead) {
 	if read.length <= 0 {
 		return

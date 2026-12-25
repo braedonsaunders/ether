@@ -26,7 +26,25 @@ type silentServer struct {
 	givesUp bool // the reader ends its wait by itself, before the play is given up
 	debrid  bool // a debrid provider's server, not a Usenet one
 	asked   atomic.Int32
+	checked atomic.Int32 // checks of the first copy before it is opened
 	waiting chan struct{}
+}
+
+func (s *silentServer) Check(ctx context.Context, nzb []byte) (bool, error) {
+	return s.CheckRelease(ctx, string(nzb), nzb)
+}
+
+// CheckRelease asks the server for some articles of the copy.
+func (s *silentServer) CheckRelease(ctx context.Context, id string, _ []byte) (bool, error) {
+	if id != "first" {
+		return true, nil
+	}
+	s.checked.Add(1)
+	if s.silent.Load() {
+		<-ctx.Done()
+		return false, ctx.Err()
+	}
+	return true, nil
 }
 
 type silentSource struct {
@@ -80,17 +98,19 @@ func TestPlexLeavesACopyWhoseServerWentSilent(t *testing.T) {
 		name            string
 		givesUp, debrid bool
 		watched         bool // the watch over the play runs
+		checks          bool // copies are checked before they are opened
 	}{
-		{"playback stops waiting", false, false, true},
-		{"the reader stops waiting", true, false, true},
-		{"a debrid server, and playback stops waiting", false, true, true},
-		{"a debrid server, and the read runs out of time", false, true, false},
+		{"playback stops waiting", false, false, true, false},
+		{"the reader stops waiting", true, false, true, false},
+		{"a debrid server, and playback stops waiting", false, true, true, false},
+		{"a debrid server, and the read runs out of time", false, true, false, false},
+		{"the check before the start gets no answer either", false, false, true, true},
 	} {
-		t.Run(c.name, func(t *testing.T) { leavesSilentCopy(t, c.givesUp, c.debrid, c.watched) })
+		t.Run(c.name, func(t *testing.T) { leavesSilentCopy(t, c.givesUp, c.debrid, c.watched, c.checks) })
 	}
 }
 
-func leavesSilentCopy(t *testing.T, givesUp, debrid, watched bool) {
+func leavesSilentCopy(t *testing.T, givesUp, debrid, watched, checked bool) {
 	host := &silentServer{givesUp: givesUp, debrid: debrid, waiting: make(chan struct{}, 1)}
 	var ahead atomic.Int64
 	checks := 50 * time.Millisecond
@@ -107,7 +127,12 @@ func leavesSilentCopy(t *testing.T, givesUp, debrid, watched bool) {
 	if debrid {
 		first.Protocol, second.Protocol = core.ProtocolTorrent, core.ProtocolTorrent
 	}
-	rs := resolver.New(&issue94Indexer{[]core.Release{first, second}}, nil, nil, cfg, resolver.Options{})
+	var health core.HealthChecker
+	if checked {
+		health = host
+	}
+	now := func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+	rs := resolver.New(&issue94Indexer{[]core.Release{first, second}}, health, nil, cfg, resolver.Options{Now: now})
 	defer rs.Close()
 	f := newFixture(func(d *testServerDeps) {
 		setDepsConfig(d, func() config.Config { return cfg })
@@ -127,7 +152,7 @@ func leavesSilentCopy(t *testing.T, givesUp, debrid, watched bool) {
 		},
 	}, cfg, playback.Options{DataDir: t.TempDir(), SessionSurface: func(string) string { return "" },
 		SpeedCheckInterval: checks, DirectReadBudget: 5 * time.Second,
-		Now: func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }})
+		Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +198,8 @@ func leavesSilentCopy(t *testing.T, givesUp, debrid, watched bool) {
 		query := url.Values{"path": {path}, "mediaIndex": {"0"}, "partIndex": {"0"}, "session": {session}, "protocol": {"http"}, "hasMDE": {"1"},
 			"directPlay": {"1"}, "directStream": {"1"}, "offset": {fmt.Sprint(offset)}}
 		code, body, _ := request(session, http.MethodGet, "/video/:/transcode/universal/decision?"+query.Encode())
-		if answer := string(body); code != http.StatusOK || !strings.Contains(answer, `directPlayDecisionCode="1000"`) && !strings.Contains(answer, `mdeDecisionCode="1000"`) {
+		if answer := string(body); code != http.StatusOK || !strings.Contains(answer, `directPlayDecisionCode="1000"`) && !strings.Contains(answer, `mdeDecisionCode="1000"`) &&
+			!(checked && strings.Contains(answer, `transcodeDecisionCode="1001"`)) { // not checked to the end yet
 			t.Fatalf("%s: the original file does not play: %d\n%s", session, code, body)
 		}
 		if ps, ok := mgr.SessionFor(ownerUser.ID, "tv", fightClub.Key); !ok || ps.Resolution.Release.ID != release {

@@ -51,6 +51,7 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		if err == nil || errors.Is(err, core.ErrNoCopyFound) {
 			return
 		}
+		m.noteUnansweredStart(ctx, s, err)
 		s.mu.Lock()
 		binding := s.binding
 		s.mu.Unlock()

@@ -1211,6 +1211,9 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 		}
 		started := s.now()
 		ps, err := s.prepareForRelease(ctx, pr.User, key, caps, "", false)
+		if err == nil && pinned {
+			s.leavePinned(ik, ps)
+		}
 		if s.log != nil {
 			s.log.Info("plex: auto play prepared", "key", key, "explicit_play", explicit,
 				"cache_hints_eligible", explicit, "prepare_ms", s.now().Sub(started).Milliseconds(), "ok", err == nil)
