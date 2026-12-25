@@ -27,17 +27,21 @@ func (m *Manager) HeldParts(input string) int {
 
 // HeldPreviews returns the question whether the frame for a time (title time)
 // can be made from what is here, or nil when no frame of the title can be. It
-// asks indexes only and reads nothing.
-func (m *Manager) HeldPreviews(input string) func(at time.Duration) bool {
+// asks indexes only and reads nothing. busy: a preview somebody asked for is
+// reading the title's setup, so nil says nothing about the title.
+func (m *Manager) HeldPreviews(input string) (has func(at time.Duration) bool, busy bool) {
 	g := m.generationFor(input)
 	if g == nil || !g.acquire() {
-		return nil
+		return nil, false
 	}
 	defer g.release()
 	src, ok := g.src.(core.HeldReaderAt)
 	index := g.previewIndex()
-	if !ok || len(index.points) == 0 || !g.heldPreviewHead(src, index) {
-		return nil
+	if !ok || len(index.points) == 0 {
+		return nil, false
+	}
+	if here, busy := g.heldPreviewHead(src, index); !here {
+		return nil, busy
 	}
 	return func(at time.Duration) bool {
 		off, length, ok := index.heldSpan(at)
@@ -46,7 +50,7 @@ func (m *Manager) HeldPreviews(input string) func(at time.Duration) bool {
 		}
 		defer g.release()
 		return src.HeldFrom(off, length) >= length
-	}
+	}, false
 }
 
 // heldSpan is what a frame ahead of time is made from. An MP4 with a sync
@@ -64,21 +68,24 @@ func (x previewIndex) heldSpan(at time.Duration) (off, length int64, ok bool) {
 }
 
 // heldPreviewHead reports whether the decoder setup is known, or all here. It
-// does not wait for a preview that is reading it.
-func (g *generation) heldPreviewHead(src core.HeldReaderAt, index previewIndex) bool {
+// does not wait for a preview that is reading it: busy.
+func (g *generation) heldPreviewHead(src core.HeldReaderAt, index previewIndex) (here, busy bool) {
 	switch index.source {
 	case core.KeyframeIndexMP4STSS:
-		return true // the title's own headers
+		return true, false // the title's own headers
 	case core.KeyframeIndexMKVCues, core.KeyframeIndexMP4SIDX:
 	default:
-		return false
+		return false, false
 	}
-	if g.preview.isOdd() || !g.preview.headMu.TryLock() {
-		return false
+	if g.preview.isOdd() {
+		return false, false
+	}
+	if !g.preview.headMu.TryLock() {
+		return false, true
 	}
 	defer g.preview.headMu.Unlock()
 	limit := min(index.points[0].Offset, indexedHeaderLimit)
-	return g.preview.head != nil || src.HeldFrom(0, limit) >= limit
+	return g.preview.head != nil || src.HeldFrom(0, limit) >= limit, false
 }
 
 // HeldPreviewInput offers the indexed keyframe at or before at (title time)

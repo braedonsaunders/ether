@@ -91,7 +91,7 @@ func inAheadBubble(t *testing.T, change func(*ThumbOptions), test func(*testing.
 				r.parts++
 				return len(r.here)
 			},
-			Held: func(string) func(time.Duration) bool {
+			Held: func(string) (func(time.Duration) bool, bool) {
 				r.mu.Lock()
 				defer r.mu.Unlock()
 				r.looks++
@@ -99,7 +99,7 @@ func inAheadBubble(t *testing.T, change func(*ThumbOptions), test func(*testing.
 					r.mu.Lock()
 					defer r.mu.Unlock()
 					return r.here[at]
-				}
+				}, false
 			},
 			HeldInput: func(_ context.Context, _ string, at time.Duration) (string, func(), error) {
 				r.mu.Lock()
@@ -813,6 +813,7 @@ func TestAheadFramesAreNotLost(t *testing.T) {
 			r.through()
 			r.made("at first", 0, 10)
 			r.pushOut()
+			r.report(r.source("film", time.Minute), 10*time.Second)
 			r.through()
 			r.made("after they were lost", 0, 10)
 		})
@@ -1103,12 +1104,11 @@ func TestAheadEndsNoCheck(t *testing.T) {
 // Where no frame of a title can be made, that is asked once, not again and
 // again while the title is paused.
 func TestAheadLooksOnceWithoutAnyFrame(t *testing.T) {
-	looks, asked := 0, func() {}
+	looks, asked := 0, func() bool { return false }
 	inAheadBubble(t, func(o *ThumbOptions) {
-		o.Ahead.Held = func(string) func(time.Duration) bool {
+		o.Ahead.Held = func(string) (func(time.Duration) bool, bool) {
 			looks++
-			asked()
-			return nil
+			return nil, asked()
 		}
 	}, func(t *testing.T, r *aheadRig) {
 		src := r.source("film", time.Minute)
@@ -1125,34 +1125,31 @@ func TestAheadLooksOnceWithoutAnyFrame(t *testing.T) {
 			t.Errorf("%d looks after more has loaded, want 2", looks)
 		}
 		// A frame that somebody asks for keeps the start of the file to itself.
-		// That says nothing about the title.
-		asked = func() {
-			asked = func() {}
-			src := src
-			src.Request = &core.TrickplayRequest{Start: 10 * time.Second, Slots: 1}
-			r.thumbs.RequestTrickplay(context.Background(), src)
-		}
-		r.report(src, 10*time.Second)
-		time.Sleep(time.Minute)
-		synctest.Wait()
-		if looks != 4 {
-			t.Errorf("%d looks after an asked frame, want 4", looks)
-		}
-		// The same when that frame is through before the look is.
-		asked = func() {
-			asked = func() {}
-			src := src
-			src.Request = &core.TrickplayRequest{Start: 20 * time.Second, Slots: 1}
-			r.thumbs.RequestTrickplay(context.Background(), src)
-			for !r.thumbs.isIdle("film") {
-				time.Sleep(time.Second)
+		// That says nothing about the title, whether it works or not, and also
+		// when it is through before the look is.
+		for n, works := range []bool{true, false} {
+			r.decode = nil
+			if !works {
+				r.decode = func(int) (bool, error) { return false, errors.New("cannot be read") }
 			}
-		}
-		r.report(src, 20*time.Second)
-		time.Sleep(time.Minute)
-		synctest.Wait()
-		if looks != 6 {
-			t.Errorf("%d looks after an asked frame that was quick, want 6", looks)
+			before := looks
+			position := time.Duration(n+1) * 10 * time.Second
+			asked = func() bool {
+				asked = func() bool { return false }
+				src := src
+				src.Request = &core.TrickplayRequest{Start: position, Slots: 1}
+				r.thumbs.RequestTrickplay(context.Background(), src)
+				for !r.thumbs.isIdle("film") {
+					time.Sleep(time.Second)
+				}
+				return true
+			}
+			r.report(src, position)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if got := looks - before; got != 2 || (len(r.frames("film")[position]) != 0) != works {
+				t.Errorf("the asked frame works %v: %d looks, want 2, %d frames", works, got, len(r.frames("film")))
+			}
 		}
 	})
 }

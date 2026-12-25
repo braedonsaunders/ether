@@ -39,8 +39,9 @@ type PreviewAhead struct {
 	// HeldParts is a cheap number that changes when more of a title gets here.
 	HeldParts func(input string) int
 	// Held returns the question whether the frame for a time can be made from
-	// what is already here, or nil when no frame of the title can be.
-	Held func(input string) func(at time.Duration) bool
+	// what is already here, or nil when no frame of the title can be. busy: a
+	// frame somebody asked for is in the way, so nil says nothing.
+	Held func(input string) (has func(at time.Duration) bool, busy bool)
 	// HeldInput offers the keyframe for a time from what is already here.
 	HeldInput func(ctx context.Context, input string, at time.Duration) (string, func(), error)
 	// Idle hears each time that the worker found nothing to do.
@@ -78,7 +79,6 @@ type aheadLook struct {
 	position time.Duration
 	parts    int
 	spacing  time.Duration
-	revision uint64 // a frame somebody asked for may have been in the way
 }
 
 // aheadFrames is what a title keeps of the frames made ahead of time until
@@ -337,9 +337,6 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 	}
 	src, last, gaveUp := title.src, title.looked, title.failed >= aheadGiveUp && !title.worked
 	look := aheadLook{input: src.InputURL, position: title.position, spacing: t.ahead.Spacing}
-	if entry := t.entries[key]; entry != nil {
-		look.revision = entry.revision
-	}
 	t.mu.Unlock()
 	if !t.aheadCurrent(key, title, src) || asked || gaveUp || src.Info.KeyframesSource == "" {
 		return 0, false
@@ -351,11 +348,13 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 	if look.parts = t.ahead.HeldParts(src.InputURL); look == last || !t.ahead.MayWork(video) {
 		return 0, false
 	}
-	held := t.ahead.Held(src.InputURL)
+	held, busy := t.ahead.Held(src.InputURL)
 	if held == nil {
 		t.mu.Lock()
-		title.looked = look
-		t.mu.Unlock()
+		defer t.mu.Unlock()
+		if !busy {
+			title.looked = look
+		}
 		return 0, false
 	}
 	pick := func() (time.Duration, bool) {
@@ -400,7 +399,7 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 	}
 	if len(frame) == 0 {
 		// What is no longer here says nothing about the frame.
-		if held = t.ahead.Held(src.InputURL); held == nil || !held(at) {
+		if held, _ = t.ahead.Held(src.InputURL); held == nil || !held(at) {
 			return took, true
 		}
 	}

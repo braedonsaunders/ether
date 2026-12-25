@@ -261,7 +261,10 @@ func TestHeldPreviewsTeachNothing(t *testing.T) {
 	t.Run("frames that work", func(t *testing.T) {
 		h, held, info, input, g := open(t, file)
 		held.set(all, nil)
-		look := h.m.HeldPreviews(input)
+		look, busy := h.m.HeldPreviews(input)
+		if look == nil || busy {
+			t.Fatalf("nothing is here, busy %v", busy)
+		}
 		for slot := range previewTestSlots {
 			if at := time.Duration(slot) * 2 * time.Second; !look(at) {
 				t.Errorf("%s is not here", at)
@@ -304,13 +307,26 @@ func TestHeldPreviewsTeachNothing(t *testing.T) {
 		}
 	})
 
+	t.Run("beside one that somebody asked for", func(t *testing.T) {
+		h, held, _, input, g := open(t, file)
+		held.set(all, nil)
+		g.preview.headMu.Lock()
+		if look, busy := h.m.HeldPreviews(input); look != nil || !busy {
+			t.Errorf("a look while the setup is being read: %v, busy %v", look != nil, busy)
+		}
+		g.preview.headMu.Unlock()
+		if look, busy := h.m.HeldPreviews(input); look == nil || busy {
+			t.Errorf("a look afterwards: %v, busy %v", look != nil, busy)
+		}
+	})
+
 	t.Run("setup only partly here", func(t *testing.T) {
 		h, held, info, input, _ := open(t, file)
 		first := info.Keyframes[0].Offset
 		held.set([]mp4Range{{0, first - 1}, {first, int64(len(file))}}, nil)
 		for range 3 {
-			if look := h.m.HeldPreviews(input); look != nil && look(4*time.Second) {
-				t.Error("a frame without its setup counts as here")
+			if look, busy := h.m.HeldPreviews(input); busy || look != nil && look(4*time.Second) {
+				t.Errorf("a frame without its setup counts as here, busy %v", busy)
 			}
 		}
 		if len(held.fromHere) != 0 {
