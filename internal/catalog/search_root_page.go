@@ -586,7 +586,8 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	keeps, known := false, false
 	if len(pluginRanks) == 0 && len(filters) > 0 {
 		perftrace.CatalogueBranchPhase(ctx, "kept_total")
-		if slot, keeps = c.searchTotalSlot(ctx, query, where, raw, filters); keeps {
+		counted := []storedLexemeRankSource{storedSource, {sql: "hits", args: []any{string(raw)}}, {sql: credits, args: append(slices.Clone(creditArgs), creditYear)}, episodeParents}
+		if slot, keeps = c.searchTotalSlot(ctx, query, where, counted, filters); keeps {
 			kept, known = c.keptSearchTotal(slot)
 		}
 	}

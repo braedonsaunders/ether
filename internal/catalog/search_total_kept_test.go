@@ -79,3 +79,34 @@ func TestTotalOfASearchIsKeptUntilSomethingChanges(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	expect("two minutes later", label, 0, nil, 22, true)
 }
+
+// Vela's search for series also counts those with an episode of that name. The same word
+// and rules in another search have another total, whichever is asked first.
+func TestKeptTotalIsThatOfTheSameLists(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		c := newChunkTestCatalog(t)
+		ctx := core.WithSearchLocalOnly(t.Context())
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		c.SetNow(func() time.Time { return now })
+		aired := now.AddDate(-1, 0, 0)
+		show := func(id int64, name string) core.Title {
+			return core.Title{Key: core.ShowKey(id), Type: core.TypeShow, Title: name, Released: aired, LastAirDate: aired}
+		}
+		if err := c.upsertMany(ctx, []core.Title{show(1, "Harbour"), show(2, "Elsewhere"),
+			{Key: core.EpisodeKey(2, 1, 1), Type: core.TypeEpisode, ShowKey: core.ShowKey(2), Season: 1, Episode: 1, Title: "Harbour", Released: aired}},
+			upsertOpts{detail: true, browsable: true}); err != nil {
+			t.Fatal(err)
+		}
+		for _, parents := range []bool{first, !first, first} {
+			page, _, err := c.StoredRootSearchPage(ctx, "harbour", []core.MediaType{core.TypeShow}, []core.Filter{{Type: core.TypeShow}},
+				core.SearchPageOrder{MatchEpisodeParents: parents}, 0, 5, nil, nil, nil, nil)
+			want := 1
+			if parents {
+				want = 2
+			}
+			if err != nil || page.Total != want {
+				t.Errorf("episodes' series %t, asked first %t: %d titles, %v, want %d", parents, first, page.Total, err, want)
+			}
+		}
+	}
+}

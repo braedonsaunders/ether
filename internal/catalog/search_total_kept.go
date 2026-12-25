@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"strconv"
 	"sync"
 
@@ -40,9 +41,10 @@ type searchTotalSlot struct {
 	want keptSearchTotal // the stamps it has now
 }
 
-// searchTotalSlot names a search by its words and hits, and by the rules as they are
-// written into the question. ok is false when its total can't be kept.
-func (c *Catalog) searchTotalSlot(ctx context.Context, query, policy string, hits []byte, filters []core.Filter) (slot searchTotalSlot, ok bool) {
+// searchTotalSlot names a search by all that is counted: the lists of hits with their bound
+// values, as they are written into the question, and the rules. Two searches for the same
+// word can count different lists. ok is false when its total can't be kept.
+func (c *Catalog) searchTotalSlot(ctx context.Context, query, policy string, counted []storedLexemeRankSource, filters []core.Filter) (slot searchTotalSlot, ok bool) {
 	rules, err := viewerpolicy.Read(ctx, c.metadataReader(ctx))
 	if err != nil || rules <= 0 {
 		return slot, false
@@ -56,7 +58,12 @@ func (c *Catalog) searchTotalSlot(ctx context.Context, query, policy string, hit
 		hash.Write([]byte(text))
 	}
 	part(query)
-	part(string(hits))
+	for _, source := range counted {
+		part(source.sql)
+		for _, arg := range source.args {
+			part(fmt.Sprintf("%T %v", arg, arg))
+		}
+	}
 	part(policy)
 	part(responseexpiry.Partition(ctx))
 	part(strconv.FormatBool(core.CatalogViewerRestricted(ctx)))
