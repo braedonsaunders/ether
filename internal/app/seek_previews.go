@@ -61,7 +61,7 @@ func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 		HeldInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 			return a.playback.HeldPreviewInput(ctx, input, at)
 		},
-		SpareReady: func(input string) bool { return a.playback.SpareReadReady(input) },
+		SpareReady: func(input string) (now, ever bool) { return a.playback.SpareReadReady(input) },
 		SpareInput: func(ctx context.Context, input string, at time.Duration) (string, func(), bool, error) {
 			return a.playback.SparePreviewInput(ctx, input, at)
 		},
@@ -79,8 +79,9 @@ func previewsAheadSpacing(c config.Config) time.Duration {
 }
 
 func previewsWholeFilm(c config.Config) time.Duration {
-	if c.Transcode.SeekPreviewsWholeFilm == 1 {
-		return time.Minute
+	switch n := c.Transcode.SeekPreviewsWholeFilm; n {
+	case 1, 2, 5:
+		return time.Duration(n) * time.Minute
 	}
 	return 0
 }

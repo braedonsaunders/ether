@@ -591,6 +591,8 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     options: [
       { value: "0", label: t("Off") },
       { value: "1", label: t("Every minute") },
+      { value: "2", label: t("Every 2 minutes") },
+      { value: "5", label: t("Every 5 minutes") },
     ],
     help: t(
       "Also makes thumbnails for parts nobody has watched yet. Each one downloads a small piece of the video, and playing always goes first.",

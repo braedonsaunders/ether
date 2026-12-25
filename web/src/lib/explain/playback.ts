@@ -558,12 +558,12 @@ export const entries: Record<string, Explain> = {
     tier: "more",
     get what() {
       return t(
-        "While something plays from a debrid service, Ether also downloads single pictures from the rest of the video, one every few seconds. Pictures far apart come first, so seeking soon shows something everywhere. With seek previews off, this does nothing.",
+        "While something plays from a debrid service, Ether also downloads single pictures from the rest of the video, one every few seconds. Pictures far apart come first, so seeking soon shows something everywhere. With seek previews off, this does nothing. It works while the video plays through Ether, and not when several Ether servers work as a cluster.",
       );
     },
     get impact() {
       return t(
-        "A two-hour film takes about 120 small downloads, together a few hundred megabytes. Each one counts as a request to the service. Playing always goes first.",
+        "With one every minute, a two-hour film takes about 120 small downloads, together a few hundred megabytes. Each one counts as a request to the service. Playing always goes first.",
       );
     },
     get bestFor() {

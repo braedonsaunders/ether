@@ -52,8 +52,8 @@ type PreviewAhead struct {
 	// functions below.
 	WholeFilm time.Duration
 	// SpareReady says whether the service behind input may be asked now for
-	// something nobody waits for.
-	SpareReady func(input string) bool
+	// something nobody waits for, and whether it ever may.
+	SpareReady func(input string) (now, ever bool)
 	// SpareInput is HeldInput for what is not here. It keeps a pace of its own.
 	// asked reports that the service got a request. The error is
 	// context.Canceled when it gave way.
@@ -72,6 +72,7 @@ type previewAhead struct {
 	barred  bool // the service has a frame that it may not be asked for now; the worker's own
 	turns   uint64
 	key     string             // the title in work, which stays in memory
+	spare   bool               // the frame in work comes from the title's service
 	cancel  context.CancelFunc // ends the frame in work
 	wake    chan struct{}      // something ended or began
 }
@@ -183,6 +184,9 @@ func (t *Thumbnails) SetPreviewAhead(spacing, wholeFilm time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.ahead.Spacing, t.ahead.WholeFilm = spacing, wholeFilm
+	if t.ahead.spare && !t.wholeOnLocked() {
+		t.ahead.yieldLocked()
+	}
 	if !t.aheadOnLocked() {
 		t.ahead.leaveAllLocked()
 	}
@@ -340,7 +344,7 @@ func aheadOrder(missing []time.Duration, position time.Duration) {
 }
 
 // aheadMissing lists the marks without a frame, a spacing apart, that skip does
-// not leave out, in the order of their turns.
+// not leave out.
 func (t *Thumbnails) aheadMissing(key string, title *aheadTitle, v aheadViewer, spacing time.Duration, skip func(at time.Duration) bool) []time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -360,7 +364,6 @@ func (t *Thumbnails) aheadMissing(key string, title *aheadTitle, v aheadViewer, 
 			missing = append(missing, at)
 		}
 	}
-	aheadOrder(missing, v.position)
 	return missing
 }
 
@@ -400,6 +403,7 @@ func (t *Thumbnails) heldWork(key string, title *aheadTitle, v aheadViewer) *ahe
 	}
 	w := &aheadWork{aheadViewer: v, pick: func() (time.Duration, bool) {
 		missing := t.aheadMissing(key, title, v, look.spacing, func(at time.Duration) bool { return title.tried[at] })
+		aheadOrder(missing, v.position)
 		if index := slices.IndexFunc(missing, held); index >= 0 {
 			return missing[index], true
 		}
@@ -420,31 +424,39 @@ func (t *Thumbnails) heldWork(key string, title *aheadTitle, v aheadViewer) *ahe
 func (t *Thumbnails) spareWork(key string, title *aheadTitle, viewers []aheadViewer) *aheadWork {
 	t.mu.Lock()
 	on, spacing := t.wholeOnLocked() && title.spareFailed < aheadGiveUp, t.ahead.WholeFilm
+	entry := t.entries[key]
+	restored := entry != nil && entry.previewRestored
 	t.mu.Unlock()
 	if !on {
 		return nil
 	}
-	if !t.ahead.MayWork(viewers[0].src.Info.Video()) {
-		t.ahead.barred = true
-		return nil
-	}
 	for _, v := range viewers {
-		w := &aheadWork{aheadViewer: v, spare: true, pick: func() (time.Duration, bool) {
-			missing := t.aheadMissing(key, title, v, spacing, func(at time.Duration) bool { return title.tried[at] || title.asked[at] >= aheadAsks })
+		missing := func() []time.Duration {
+			return t.aheadMissing(key, title, v, spacing, func(at time.Duration) bool { return title.tried[at] || title.asked[at] >= aheadAsks })
+		}
+		if len(missing()) == 0 {
+			continue
+		}
+		now, ever := t.ahead.SpareReady(v.src.InputURL)
+		if !ever {
+			continue
+		}
+		if !now || !t.ahead.MayWork(v.src.Info.Video()) {
+			// That changes soon. What is on disk may be all there is to make.
+			t.ahead.barred = t.ahead.barred || restored
+			continue
+		}
+		return &aheadWork{aheadViewer: v, spare: true, pick: func() (time.Duration, bool) {
+			missing := missing()
 			if len(missing) == 0 {
 				return 0, false
 			}
+			aheadOrder(missing, v.position)
 			// Second tries come last.
 			return slices.MinFunc(missing, func(a, b time.Duration) int { return cmp.Compare(title.asked[a], title.asked[b]) }), true
 		}, open: func(ctx context.Context, at time.Duration) (string, func(), bool, error) {
 			return t.ahead.SpareInput(ctx, v.src.InputURL, at)
 		}}
-		if _, ok := w.pick(); ok {
-			if t.ahead.SpareReady(v.src.InputURL) {
-				return w
-			}
-			t.ahead.barred = true
-		}
 	}
 	return nil
 }
@@ -477,7 +489,7 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 	}
 	// Only now the title takes a place in memory.
 	src := work.src
-	ctx, done, ok := t.claimAhead(key, src.Info.Duration)
+	ctx, done, ok := t.claimAhead(key, src.Info.Duration, work.spare)
 	if !ok {
 		return 0, false
 	}
@@ -533,7 +545,7 @@ func (t *Thumbnails) aheadCurrent(key string, title *aheadTitle, src core.Trickp
 }
 
 // claimAhead takes the title into work unless somebody waits for a frame.
-func (t *Thumbnails) claimAhead(key string, duration time.Duration) (ctx context.Context, done func(), ok bool) {
+func (t *Thumbnails) claimAhead(key string, duration time.Duration, spare bool) (ctx context.Context, done func(), ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.aheadOnLocked() || len(t.running) > 0 {
@@ -544,13 +556,13 @@ func (t *Thumbnails) claimAhead(key string, duration time.Duration) (ctx context
 		t.updatePreviewDurationLocked(key, entry, duration)
 	}
 	ctx, cancel := context.WithCancel(t.ctx)
-	t.ahead.key, t.ahead.cancel = key, cancel
+	t.ahead.key, t.ahead.spare, t.ahead.cancel = key, spare, cancel
 	t.evictLocked(key)
 	return ctx, func() {
 		cancel()
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		t.ahead.key, t.ahead.cancel = "", nil
+		t.ahead.key, t.ahead.spare, t.ahead.cancel = "", false, nil
 	}, true
 }
 
@@ -589,9 +601,6 @@ func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.Media
 	if spare {
 		failed = &title.spareFailed
 	}
-	if *failed++; len(frame) != 0 {
-		*failed, title.worked = 0, true
-	}
 	var start time.Duration
 	if info.FormatStartTime != nil {
 		start = *info.FormatStartTime
@@ -619,6 +628,9 @@ func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.Media
 		} else {
 			title.tried[mark] = true
 		}
+	}
+	if *failed++; len(frame) != 0 && len(entry.frames[at]) != 0 { // or there was no room for it
+		*failed, title.worked = 0, true
 	}
 	if !stored {
 		return

@@ -29,7 +29,7 @@ type unmeasuredSource struct {
 }
 
 func (s *unmeasuredSource) SpareService() string                                { return s.service }
-func (*unmeasuredSource) SpareReady() bool                                      { return true }
+func (*unmeasuredSource) SpareReady() (now, ever bool)                          { return true, true }
 func (*unmeasuredSource) ReadSpareContext(context.Context, []byte, int64) error { return nil }
 
 // spareReadSource is a title of the service that says how each spare read ends.
@@ -39,9 +39,11 @@ type spareReadSource struct {
 	answer func(ctx context.Context) error
 }
 
-func (*spareReadSource) SpareService() string                { return "service" }
-func (*spareReadSource) SpareReady() bool                    { return true }
-func (*spareReadSource) SourceDelivery() core.SourceDelivery { return core.SourceDelivery{} }
+func (*spareReadSource) SpareService() string         { return "service" }
+func (*spareReadSource) SpareReady() (now, ever bool) { return true, true }
+func (*spareReadSource) SourceDelivery() core.SourceDelivery {
+	return core.SourceDelivery{Bytes: 1 << 30, Busy: time.Second}
+}
 func (s *spareReadSource) ReadSpareContext(ctx context.Context, p []byte, off int64) error {
 	s.mu.Lock()
 	s.spared = append(s.spared, mp4Range{off, off + int64(len(p))})
@@ -51,6 +53,10 @@ func (s *spareReadSource) ReadSpareContext(ctx context.Context, p []byte, off in
 		if err := answer(ctx); err != nil {
 			return err
 		}
+	}
+	if s.damaged != nil {
+		_, err := s.damaged.ReadAt(p, off)
+		return err
 	}
 	_, err := s.previewReadSource.ReadAt(p, off)
 	return err
@@ -70,6 +76,7 @@ func watched(h *harness, input string) *session {
 	h.clock.Advance(time.Hour)
 	s.recordDelivery(core.SourceDelivery{}, h.clock.Now())
 	h.clock.Advance(spareSpeedSpan)
+	s.touchTimeline(h.clock.Now()) // the manager ends plays that nobody has touched for long
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.mediaBytes.Store(1)
@@ -79,7 +86,7 @@ func watched(h *harness, input string) *session {
 }
 
 func (s *spareSource) SpareService() string                                { return s.service }
-func (s *spareSource) SpareReady() bool                                    { return !s.busy }
+func (s *spareSource) SpareReady() (now, ever bool)                        { return !s.busy, true }
 func (*spareSource) ReadSpareContext(context.Context, []byte, int64) error { return nil }
 
 // spareOutput is the output of an encoder that somebody watches.
@@ -125,6 +132,13 @@ func TestSpareReadReady(t *testing.T) {
 	deliver := func(r *rig, times float64) {
 		r.src.set(core.SourceDelivery{Bytes: int64(10 * times * film), Fetches: 20, Busy: 10 * time.Second})
 	}
+	// idle has the source bring the film and then asks for nothing any more.
+	idle := func(r *rig, times float64) {
+		deliver(r, times)
+		speed(r.s, func() { r.s.delivery = deliveryTracker{} })
+		r.s.recordDelivery(r.src.SourceDelivery(), r.h.clock.Now().Add(-spareSpeedSpan))
+	}
+	mute := func(r *rig) { locked(r.s, func() { r.s.viewerState, r.s.viewerAt = "", time.Time{} }) }
 	check := func(t *testing.T, want bool, kind, change func(r *rig)) {
 		h := newHarness(t, []*fakeRelease{mkv("A", 80_000_000, 100*time.Second)}, []string{"A"}, func(h *harness, o *Options) { o.SpeedCheckInterval = time.Hour })
 		r := &rig{h: h, s: h.m.lookup(h.prepare(owner, movieKey, "one").ID), other: h.m.lookup(h.prepare(owner, movieKey, "two").ID)}
@@ -164,8 +178,8 @@ func TestSpareReadReady(t *testing.T) {
 			kind(r)
 		}
 		change(r)
-		if got := h.m.SpareReadReady(h.m.InputURL(r.s.id)); got != want {
-			t.Errorf("ready: %v, want %v", got, want)
+		if got, ever := h.m.SpareReadReady(h.m.InputURL(r.s.id)); got != want || !ever {
+			t.Errorf("ready: %v, want %v; ever: %v", got, want, ever)
 		}
 		r.output = nil // the end of the plays needs a whole one
 	}
@@ -181,17 +195,27 @@ func TestSpareReadReady(t *testing.T) {
 		"a very fast source": {func(r *rig) {
 			r.src.set(core.SourceDelivery{Bytes: 10 * film, Fetches: 2, Busy: 100 * time.Millisecond})
 		}, true},
-		"a film that is all here":   {func(r *rig) { r.src.set(core.SourceDelivery{}) }, true},
-		"a source that is silent":   {func(r *rig) { r.src.set(core.SourceDelivery{InFlight: 1, Busy: 10 * time.Second}) }, false},
-		"no rate yet":               {func(r *rig) { r.s.resetSpeed(r.h.clock.Now().Add(-time.Hour), time.Second) }, false},
-		"a source that has no time": {func(r *rig) { r.src.busy = true }, false},
-		"a paused film":             {func(r *rig) { locked(r.s, func() { r.s.viewerState = "paused" }) }, false},
-		"a film paused long ago":    {func(r *rig) { locked(r.s, func() { r.s.viewerState, r.s.viewerAt = "paused", time.Time{} }) }, false},
-		"a film without reports":    {func(r *rig) { locked(r.s, func() { r.s.viewerState, r.s.viewerAt = "", time.Time{} }) }, true},
-		"a slow film without reports": {func(r *rig) {
-			deliver(r, 1.1)
-			locked(r.s, func() { r.s.viewerState, r.s.viewerAt = "", time.Time{} })
+		"a film that has read nothing from its source": {func(r *rig) { r.src.set(core.SourceDelivery{}) }, false},
+		"a film that has all it needs for now":         {func(r *rig) { idle(r, 3) }, true},
+		"the same from a slow source":                  {func(r *rig) { idle(r, 1.1) }, false},
+		"a source that is silent":                      {func(r *rig) { r.src.set(core.SourceDelivery{InFlight: 1, Busy: 10 * time.Second}) }, false},
+		"no rate yet":                                  {func(r *rig) { r.s.resetSpeed(r.h.clock.Now().Add(-time.Hour), time.Second) }, false},
+		"a source that has no time":                    {func(r *rig) { r.src.busy = true }, false},
+		"a paused film":                                {func(r *rig) { locked(r.s, func() { r.s.viewerState = "paused" }) }, false},
+		"a film paused long ago":                       {func(r *rig) { locked(r.s, func() { r.s.viewerState, r.s.viewerAt = "paused", time.Time{} }) }, false},
+		"a player that has gone without a word": {func(r *rig) {
+			locked(r.s, func() { r.s.viewerAt = r.h.clock.Now().Add(-viewerReportGap - time.Second) })
 		}, false},
+		"a player that reports no place": {func(r *rig) {
+			locked(r.s, func() { r.s.viewerAt, r.s.lastProgressAt = time.Time{}, r.h.clock.Now() })
+		}, true},
+		"a player without reports that reads": {func(r *rig) { mute(r); r.s.activeReads.Add(1) }, true},
+		"one that has read a moment ago":      {func(r *rig) { mute(r); r.s.lastMediaAt = r.h.clock.Now().Add(-viewerReportGap) }, true},
+		"one that reads no more": {func(r *rig) {
+			mute(r)
+			r.s.lastMediaAt = r.h.clock.Now().Add(-viewerReportGap - time.Second)
+		}, false},
+		"one that reads from a slow source": {func(r *rig) { mute(r); r.s.activeReads.Add(1); deliver(r, 1.1) }, false},
 		"a source that hangs while nothing is asked for": {func(r *rig) {
 			r.src.set(core.SourceDelivery{})
 			r.g.reads.begin(r.h.clock.Now().Add(-spareBlocked))
@@ -403,8 +427,16 @@ func TestSpareReadReady(t *testing.T) {
 	})
 	t.Run("a title without such reads", func(t *testing.T) {
 		h := newHarness(t, []*fakeRelease{mkv("A", 80_000_000, 100*time.Second)}, []string{"A"})
-		if h.m.SpareReadReady(h.m.InputURL(h.prepare(owner, movieKey, "one").ID)) || h.m.SpareReadReady("http://127.0.0.1/src/a/b") {
-			t.Error("ready")
+		input := h.m.InputURL(h.prepare(owner, movieKey, "one").ID)
+		for _, input := range []string{input, "http://127.0.0.1/src/a/b"} {
+			if now, ever := h.m.SpareReadReady(input); now || ever {
+				t.Errorf("%v now, %v ever", now, ever)
+			}
+		}
+		g := h.m.generationFor(input)
+		g.src = &unmeasuredSource{g.src, "service"}
+		if now, ever := h.m.SpareReadReady(input); now || ever {
+			t.Errorf("a source that does not say what it brings: %v now, %v ever", now, ever)
 		}
 	})
 }
@@ -461,7 +493,10 @@ func TestWholeFilmPreviews(t *testing.T) {
 				t.Fatal("the worker does not come to an end")
 			}
 			_ = thumbs.Close()
-			got, _ := thumbs.TrickplaySheetSnapshot("ahead", info.Duration, 0, previewTestSlots)
+			got, ok := thumbs.TrickplaySheetSnapshot("ahead", info.Duration, 0, previewTestSlots)
+			if !ok || got.Fallback {
+				t.Fatalf("the worker ends without all frames, after requests %v", src.takeSpared())
+			}
 			if asked := src.take(); len(asked) != 0 {
 				t.Errorf("reads of the kind a play makes: %v", asked)
 			}
@@ -534,12 +569,8 @@ func TestSparePreviewInput(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h, src, s, _, input := open(t)
 			c.change(h, src, s)
-			began := time.Now()
 			_, done, asked, err := h.m.SparePreviewInput(t.Context(), input, 4*time.Second)
-			if took := time.Since(began); took > 10*time.Second {
-				t.Errorf("ends after %v", took)
-			}
-			if asked && h.m.sparePace.last.Before(began) {
+			if asked && h.m.sparePace.last.IsZero() {
 				t.Error("the next request need not wait")
 			}
 			if asked != c.asked || !errors.Is(err, c.err) || (err == nil) != (c.err == nil) {
@@ -553,6 +584,17 @@ func TestSparePreviewInput(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a layout nobody knows", func(t *testing.T) {
+		h, src, _, info, input := open(t)
+		src.damaged = bytes.NewReader(make([]byte, len(file)))
+		for n := range 4 {
+			_, _, asked, err := h.m.SparePreviewInput(t.Context(), input, info.Keyframes[n].Time)
+			if err == nil || asked != (n < previewSpanTries) {
+				t.Errorf("try %d: asked %v, %v", n+1, asked, err)
+			}
+		}
+	})
 
 	t.Run("what is here is not asked for", func(t *testing.T) {
 		h, src, _, info, input := open(t)

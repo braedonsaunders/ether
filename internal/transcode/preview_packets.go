@@ -38,7 +38,7 @@ type previewPacket struct {
 func indexedPreviewVideo(info core.MediaInfo) *core.StreamInfo {
 	video := info.Video()
 	if info.KeyframesSource != core.KeyframeIndexMP4STSS || len(info.Keyframes) == 0 ||
-		info.Keyframes[0].SampleSize == 0 || video == nil || video.PreviewDecoderConfig == "" ||
+		info.Keyframes[0].SampleSize == 0 || video == nil || video.Codec != "h264" && video.Codec != "hevc" || video.PreviewDecoderConfig == "" ||
 		video.Rotation != nil && *video.Rotation != 0 ||
 		video.SampleAspectRatio != "" && video.SampleAspectRatio != "1:1" ||
 		video.Width <= 0 || video.Height <= 0 || video.Width > 4096 || video.Height > 2160 ||

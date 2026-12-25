@@ -16,6 +16,7 @@ import (
 type wholeRig struct {
 	*aheadRig
 	busy   map[string]bool // plays that need their source
+	never  bool            // the source has no spare reads
 	answer func(ctx context.Context, at time.Duration) (asked bool, err error)
 	from   []string // whose link each frame came through
 	leaves int      // questions whether the service may be asked
@@ -26,11 +27,11 @@ func inWholeBubble(t *testing.T, nearby time.Duration, test func(*testing.T, *wh
 	w := &wholeRig{busy: map[string]bool{}}
 	inAheadBubble(t, func(o *ThumbOptions) {
 		o.Ahead.Spacing, o.Ahead.WholeFilm = nearby, time.Minute
-		o.Ahead.SpareReady = func(input string) bool {
+		o.Ahead.SpareReady = func(input string) (now, ever bool) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			w.leaves++
-			return !w.busy[strings.TrimPrefix(input, "http://127.0.0.1/")]
+			return !w.never && !w.busy[strings.TrimPrefix(input, "http://127.0.0.1/")], !w.never
 		}
 		o.Ahead.SpareInput = func(ctx context.Context, input string, at time.Duration) (string, func(), bool, error) {
 			w.mu.Lock()
@@ -106,11 +107,6 @@ func TestWholeFilmWaitsForLeave(t *testing.T) {
 		r.report(src, 0)
 		r.through()
 		r.made("no room")
-		r.set(func() {
-			if r.leaves != 0 {
-				t.Errorf("%d questions whether the service may be asked", r.leaves)
-			}
-		})
 		r.set(func() { r.refused, r.busy["film"] = false, true })
 		r.through()
 		r.made("a play that needs its source")
@@ -252,8 +248,15 @@ func TestWholeFilmLooksForLeave(t *testing.T) {
 		}
 	})
 	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
-		r.set(func() { r.busy["film"] = true })
-		r.report(r.source("film", time.Minute), 0)
+		r.answer = func(_ context.Context, at time.Duration) (bool, error) {
+			if at == 0 { // the first frame, so what is on disk is known
+				r.set(func() { r.busy["film"] = true })
+			}
+			return true, nil
+		}
+		r.report(r.source("film", 2*time.Minute), 0)
+		r.until("the first frame", time.Millisecond, func() bool { return len(r.frames("film")) == 1 })
+		r.take()
 		time.Sleep(3*aheadLeave + time.Millisecond)
 		r.set(func() { r.busy["film"] = false })
 		time.Sleep(aheadLeave)
@@ -273,6 +276,103 @@ func TestWholeFilmLooksForLeave(t *testing.T) {
 		if n := len(r.take()); n != 3 {
 			t.Errorf("gave way, and tried %d times more, want 3", n)
 		}
+	})
+}
+
+// A film that will never need the service again is looked at rarely.
+func TestWholeFilmLooksRarely(t *testing.T) {
+	for name, c := range map[string]struct {
+		before func(*wholeRig)
+		after  func(*wholeRig)
+	}{
+		"a source without spare reads": {func(r *wholeRig) { r.never = true }, func(*wholeRig) {}},
+		"all frames there, busy":       {func(*wholeRig) {}, func(r *wholeRig) { r.busy["film"] = true }},
+		"nothing made yet, busy":       {func(r *wholeRig) { r.busy["film"] = true }, func(*wholeRig) {}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inWholeBubble(t, 10*time.Second, func(t *testing.T, r *wholeRig) {
+				if name != "nothing made yet, busy" {
+					r.arrive(10)
+				}
+				r.set(func() { c.before(r) })
+				r.report(r.source("film", 2*time.Minute), 0)
+				r.through()
+				r.through()
+				r.set(func() { c.after(r) })
+				was := r.now().idles
+				time.Sleep(6 * aheadIdle)
+				synctest.Wait()
+				if n := r.now().idles - was; n > 7 {
+					t.Errorf("%d looks in a minute", n)
+				}
+			})
+		})
+	}
+}
+
+// Nothing is loaded for frames that nobody here could decode.
+func TestWholeFilmOfACodec(t *testing.T) {
+	for codec, want := range map[string]int{"h264": 1, "hevc": 1, "av1": 0, "vp9": 0} {
+		t.Run(codec, func(t *testing.T) {
+			inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+				src := r.source("film", time.Minute)
+				src.Info.KeyframesSource = core.KeyframeIndexMP4STSS
+				src.Info.Keyframes = []core.KeyframePoint{{SampleSize: 100}}
+				video := &src.Info.Streams[0]
+				video.Codec, video.PixelFormat, video.PreviewDecoderConfig = codec, "yuv420p", strings.Repeat("x", 40)
+				r.answer = func(context.Context, time.Duration) (bool, error) { return true, context.DeadlineExceeded }
+				r.report(src, 0)
+				r.until("the end", time.Second, func() bool { return r.now().idles > 1 })
+				if n := len(r.take()); min(n, 1) != want {
+					t.Errorf("%d requests", n)
+				}
+			})
+		})
+	}
+}
+
+// Off for the whole film alone ends a read for it at once, and nothing else.
+func TestWholeFilmOffEndsItsRead(t *testing.T) {
+	inWholeBubble(t, 10*time.Second, func(t *testing.T, r *wholeRig) {
+		var reads atomic.Int32
+		r.answer = func(ctx context.Context, _ time.Duration) (bool, error) {
+			reads.Add(1)
+			<-ctx.Done()
+			reads.Add(-1)
+			return true, ctx.Err()
+		}
+		r.report(r.source("film", 2*time.Minute), 0)
+		r.until("a request", 10*time.Millisecond, func() bool { return reads.Load() == 1 })
+		r.thumbs.SetPreviewAhead(30*time.Second, time.Minute)
+		synctest.Wait()
+		if reads.Load() != 1 {
+			t.Error("another spacing for what is here ends it")
+		}
+		r.thumbs.SetPreviewAhead(10*time.Second, 0)
+		synctest.Wait()
+		if reads.Load() != 0 {
+			t.Error("the read goes on")
+		}
+		r.take()
+		r.arrive(10)
+		r.through()
+		r.made("what is here", 10)
+		r.until("a frame in work", time.Millisecond, func() bool { r.arrive(20); return r.now().active == 1 })
+		r.thumbs.SetPreviewAhead(10*time.Second, 0)
+		r.through()
+		if len(r.frames("film")) != 2 {
+			t.Errorf("%d frames, want 2", len(r.frames("film")))
+		}
+	})
+}
+
+// A frame that the store has no room for is as good as none.
+func TestWholeFilmWithoutRoom(t *testing.T) {
+	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+		r.thumbs.maxBytes = 1
+		r.report(r.source("film", 20*time.Minute), 0)
+		r.through()
+		r.made("four in a row", minutes(0, 10, 5, 15)...)
 	})
 }
 

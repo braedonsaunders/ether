@@ -296,11 +296,14 @@ func TestSpareReadChangesNothingForThePlay(t *testing.T) {
 			t.Run(provider+"/"+c.name, func(t *testing.T) {
 				t.Parallel()
 				r := newSpareRig(t, provider)
+				now := time.Now()
+				r.eng.now = func() time.Time { return now }
 				r.watch(t, 1)
 				r.rest(t)
 				link, _ := r.src.f.payload()
 				account := r.provs[link.Provider]
 				r.answer, r.host = c.answer, c.host
+				stats := r.eng.Stats()
 				before, calls, conns := r.state(t), account.callCount("link"), r.media.conns.Load()
 				buf := make([]byte, testBlock)
 				err := r.src.ReadSpareContext(t.Context(), buf, 40*testBlock)
@@ -323,7 +326,11 @@ func TestSpareReadChangesNothingForThePlay(t *testing.T) {
 						t.Errorf("TorBox counts %d requests, want one of the film and this one", n)
 					}
 				}
-				mine := []string{fmt.Sprintf("rangeTraffic[%d]", fetchSpare), ".sent["}
+				mine := []string{fmt.Sprintf("rangeTraffic[%d]", fetchSpare), ".sent[", ".stats.bytes", ".stats.providerBytes"}
+				got := map[string]int64{"served": testBlock, "cut off": 4}[c.name]
+				if n, m := r.eng.Stats().BytesFetched-stats.BytesFetched, r.eng.Stats().ProviderBytes[link.Provider]-stats.ProviderBytes[link.Provider]; n != got || m != got {
+					t.Errorf("%d bytes counted and %d for the account, want %d", n, m, got)
+				}
 				if was, is := without(before, mine...), without(after, mine...); was != is {
 					t.Errorf("changed:\n%s", difference(was, is))
 				}
@@ -338,12 +345,12 @@ func TestSpareReadChangesNothingForThePlay(t *testing.T) {
 					t.Errorf("%d new connections, want %d: the film goes on with its own", n, sent)
 				}
 				// Spare reads keep away for a while.
-				key, now := r.eng.mediaRoute(link.Provider).key, r.eng.now()
+				key := r.eng.mediaRoute(link.Provider).key
 				want := c.pause
 				if provider == config.DebridTorBox && c.name == "too many requests" {
 					want = torBoxHostCooldown // it names no end, and this is the longest one seen
 				}
-				if left := r.eng.spare.pauses[key].until.Sub(now); want == 0 && left > 0 || want > 0 && (left > want || left < want-20*time.Second) {
+				if left := max(0, r.eng.spare.pauses[key].until.Sub(now)); left != want {
 					t.Errorf("spare reads pause for %v, want %v", left, want)
 				}
 				if want > 0 {
@@ -373,8 +380,20 @@ func difference(a, b string) string {
 	return strings.Join(out, "\n")
 }
 
+func (r *spareRig) ready() bool {
+	now, ever := r.src.SpareReady()
+	return now && ever
+}
+
 // Nothing is sent while anything speaks against it.
 func TestSpareReadStaysAway(t *testing.T) {
+	// Nor does what other services are asked for keep one away.
+	free := newSpareRig(t, "torbox")
+	free.eng.mediaGate.busy[mediaBudget] = defaultConnections
+	if !free.ready() || free.src.ReadSpareContext(t.Context(), make([]byte, 100), 0) != nil {
+		t.Error("requests to other services are in its way")
+	}
+	free.eng.mediaGate.busy[mediaBudget] = 0
 	for name, trouble := range map[string]func(r *spareRig, p Payload){
 		"a pause of the file": func(r *spareRig, p Payload) {
 			f := r.src.f
@@ -424,7 +443,6 @@ func TestSpareReadStaysAway(t *testing.T) {
 			r.eng.providerMedia.states[config.DebridTorBox].requests = providerConnections - spareRoom
 		},
 		"two requests to the host": func(r *spareRig, p Payload) { r.eng.gate.busy[dialAddr(p.URL)] = 2 },
-		"two requests in all":      func(r *spareRig, p Payload) { r.eng.mediaGate.busy[mediaBudget] = 2 },
 		"another one in work":      func(r *spareRig, p Payload) { r.eng.spare.begin(func() {}) },
 		"the end of the server":    func(r *spareRig, p Payload) { r.eng.Close() },
 		"the end of the film":      func(r *spareRig, p Payload) { r.src.Close() },
@@ -439,12 +457,13 @@ func TestSpareReadStaysAway(t *testing.T) {
 			r.watch(t, 1)
 			r.rest(t)
 			p, _ := r.src.f.payload()
-			if !r.src.SpareReady() {
+			if !r.ready() {
 				t.Fatal("not ready without any trouble")
 			}
 			trouble(r, p)
-			if r.src.SpareReady() {
-				t.Error("says it is ready")
+			never := name == "a direct link" || name == "a compressed archive" || name == "other servers that play"
+			if now, ever := r.src.SpareReady(); now || ever == never {
+				t.Errorf("says it is ready: %v now, %v ever", now, ever)
 			}
 			if err := r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock); !errors.Is(err, core.ErrNotAvailable) || r.spare.Load() != 0 {
 				t.Errorf("%v after %d requests", err, r.spare.Load())
@@ -459,7 +478,7 @@ func TestSpareReadForgetsATroubledHost(t *testing.T) {
 	p, _ := r.src.f.payload()
 	r.eng.backoff.failure(urlHost(p.URL), time.Now())
 	r.eng.backoff.now = func() time.Time { return time.Now().Add(hostDownTTL) }
-	if !r.src.SpareReady() {
+	if !r.ready() {
 		t.Error("one failure ends spare reads for good")
 	}
 }
@@ -535,7 +554,7 @@ func TestSpareReadLeavesEveryConnection(t *testing.T) {
 	if n := r.open(addr); n != 2 {
 		t.Fatalf("%d connections counted, want the film's and this one", n)
 	}
-	mine := []string{"limit.open", "limit.nextDial", "states[: realdebrid].open", "rangeTraffic"}
+	mine := []string{"limit.open", "limit.nextDial", "states[: realdebrid].open", "rangeTraffic", ".stats.bytes", ".stats.providerBytes"}
 	before := without(r.state(t), mine...)
 	var releases []func()
 	for n := range 3 {
@@ -589,14 +608,12 @@ func TestSpareReadGivesWay(t *testing.T) {
 		}},
 		"a second try":  {play: film, first: func(_ *spareRig, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }},
 		"a second read": {play: film, first: func(_ *spareRig, w http.ResponseWriter, req *http.Request) { answerFirst(abort)(w, req) }},
-		"a hedge": {play: film, first: func(r *spareRig, _ http.ResponseWriter, req *http.Request) {
-			<-req.Context().Done()
-		}},
+		"a hedge":       {play: film, first: func(_ *spareRig, w http.ResponseWriter, req *http.Request) { reset(w, req) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := watchedRig(t, config.DebridRealDebrid)
 			if name == "a hedge" {
-				r.eng.delay = 500 * time.Millisecond
+				r.eng.delay = time.Hour // so it follows on the failure of the first
 			}
 			other := httptest.NewServer(r.media.Config.Handler)
 			defer other.Close()

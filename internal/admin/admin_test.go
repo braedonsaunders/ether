@@ -909,7 +909,7 @@ func TestValidateSeekPreviewsWholeFilm(t *testing.T) {
 	if cfg.Transcode.SeekPreviewsWholeFilm != 0 {
 		t.Error("Ether downloads for thumbnails without a choice")
 	}
-	for minutes, valid := range map[int]bool{-1: false, 0: true, 1: true, 2: false, 60: false} {
+	for minutes, valid := range map[int]bool{-1: false, 0: true, 1: true, 2: true, 3: false, 5: true, 60: false} {
 		cfg.Transcode.SeekPreviewsWholeFilm = minutes
 		if errs := admin.ValidateConfig(cfg); valid && len(errs) != 0 || !valid && (len(errs) != 1 || errs[0].Field != "transcode.seekPreviewsWholeFilm") {
 			t.Errorf("%d: errs=%v", minutes, errs)

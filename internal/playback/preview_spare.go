@@ -52,15 +52,20 @@ func (p *sparePace) began() {
 }
 
 // SpareReadReady reports that nothing on this server would miss one request to
-// the service of the title behind input. Ask again before each.
-func (m *Manager) SpareReadReady(input string) bool {
+// the service of the title behind input, and whether that can ever be. Ask again
+// before each.
+func (m *Manager) SpareReadReady(input string) (now, ever bool) {
 	g := m.generationFor(input)
 	if g == nil || !g.acquire() {
-		return false
+		return false, false
 	}
 	defer g.release()
 	src, ok := g.src.(core.SpareReader)
-	return ok && m.playsAreWell(g) && src.SpareReady()
+	if _, reports := g.src.(core.SourceDeliveryReporter); !ok || !reports {
+		return false, false
+	}
+	now, ever = src.SpareReady()
+	return now && m.playsAreWell(g), ever
 }
 
 // SparePreviewInput offers the indexed keyframe at or before at (title time) as
@@ -124,7 +129,7 @@ func (m *Manager) readSpareSpan(ctx context.Context, input string, g *generation
 	if err := m.sparePace.wait(ctx); err != nil {
 		return nil, false, err
 	}
-	if !m.SpareReadReady(input) {
+	if now, _ := m.SpareReadReady(input); !now {
 		return nil, false, context.Canceled
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -251,7 +256,7 @@ func (m *Manager) isWell(s *session, service string, now time.Time) bool {
 	}
 	s.speedMu.Lock()
 	defer s.speedMu.Unlock()
-	if silent && !s.sourceIsFast(now, delivery, film) {
+	if silent && delivery.Busy > 0 && !s.sourceIsFast(now, delivery, film) {
 		return false
 	}
 	if read := g.reads.oldest(now); read != nil {
@@ -268,7 +273,7 @@ func (m *Manager) isWell(s *session, service string, now time.Time) bool {
 // silent reports a play whose player has not said lately how it fares. The
 // caller holds s.mu.
 func (s *session) silent(now time.Time) bool {
-	return now.Sub(s.viewerAt) > viewerReportGap
+	return now.Sub(s.viewerAt) > viewerReportGap && now.Sub(s.lastProgressAt) > viewerReportGap
 }
 
 // onlyPrepared reports a title that nobody has asked anything of and that
@@ -295,11 +300,20 @@ func (g *generation) retries() bool {
 	return g.retryPending
 }
 
-// couldWait reports that g plays from a source that is faster than the film.
+// couldWait reports that somebody watches g, and that its source is faster than
+// the film. A player that has told how it fares and no longer does is gone; one
+// that never tells anything has to ask for its film.
 func (s *session) couldWait(g *generation, now time.Time, delivery core.SourceDelivery, film float64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cur != g || !s.readAheadHolderLocked() || s.viewerState != "playing" && (s.viewerState == "paused" || !s.silent(now)) {
+	if s.cur != g || !s.readAheadHolderLocked() {
+		return false
+	}
+	if s.viewerState != "" || !s.viewerAt.IsZero() {
+		if s.viewerState != "playing" || s.silent(now) {
+			return false
+		}
+	} else if s.activeReads.Load() == 0 && now.Sub(s.lastMediaAt) > viewerReportGap {
 		return false
 	}
 	s.speedMu.Lock()
@@ -315,8 +329,12 @@ func (s *session) sourceIsFast(now time.Time, delivery core.SourceDelivery, film
 	if now.Sub(base.at) < spareSpeedSpan {
 		return false
 	}
-	// What came in the time in which something was asked for. A play whose
-	// film is all here for now asks for nothing, which is as good as a fast
-	// source; one that waits without asking has a read that waits.
-	return float64(delivery.Bytes-base.bytes) >= spareSpeed*film*(delivery.Busy-base.busy).Seconds()
+	// What came in the time in which something was asked for. A play that has
+	// all it needs for now asks for nothing: then the whole time counts. One
+	// that waits without asking has a read that waits.
+	bytes, busy := delivery.Bytes-base.bytes, delivery.Busy-base.busy
+	if busy <= 0 {
+		bytes, busy = delivery.Bytes, delivery.Busy
+	}
+	return bytes > 0 && float64(bytes) >= spareSpeed*film*busy.Seconds()
 }

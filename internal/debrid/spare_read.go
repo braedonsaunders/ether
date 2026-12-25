@@ -232,16 +232,14 @@ func (e *Engine) dialSpare(next dialFunc) dialFunc {
 // with take takes it.
 func (e *Engine) spareSlot(addr string, route mediaRoute, take bool) (release func(), ok bool) {
 	var host, provider func()
-	ok = e.mediaGate.spare(mediaBudget, func() bool {
-		return e.gate.spare(addr, func() bool {
-			if host, ok = e.limit.spare(addr, take); !ok {
-				return false
-			}
-			if provider, ok = e.providerMedia.spare(route, take); !ok {
-				host()
-			}
-			return ok
-		})
+	ok = e.gate.spare(addr, func() bool {
+		if host, ok = e.limit.spare(addr, take); !ok {
+			return false
+		}
+		if provider, ok = e.providerMedia.spare(route, take); !ok {
+			host()
+		}
+		return ok
 	})
 	if !ok {
 		return nil, false
@@ -253,16 +251,19 @@ func (e *Engine) spareSlot(addr string, route mediaRoute, take bool) (release fu
 // nothing and asks nobody: a link that has to be renewed is left to a play.
 func (f *remoteFile) spareLink() (Payload, bool) {
 	p, _, expired := f.linkSnapshot()
-	if f.e.svc == nil || f.e.svc.clusterNode() != nil { // plays on the other servers are out of sight
-		return p, false
-	}
-	if expired || p.URL == "" || p.IsDirect() || p.IsPluginProvider() || p.isCompressedZip() {
+	if !f.givesSpare(p) || expired || p.URL == "" {
 		return p, false
 	}
 	if f.e.svc.expired(p) || !f.currentTorBoxLink(p) || !f.e.svc.safeProviderPayloadLinks(p) {
 		return p, false
 	}
 	return p, f.undisturbed(p)
+}
+
+// givesSpare reports that spare reads can ever serve the film. In a cluster the
+// plays on the other servers are out of sight.
+func (f *remoteFile) givesSpare(p Payload) bool {
+	return f.e.svc != nil && f.e.svc.clusterNode() == nil && !p.IsDirect() && !p.IsPluginProvider() && !p.isCompressedZip()
 }
 
 // undisturbed reports that nothing pauses the account, the host or the file.
@@ -296,9 +297,9 @@ func (s *httpSource) SpareService() string {
 }
 
 // SpareReady implements core.SpareReader.
-func (s *httpSource) SpareReady() bool {
+func (s *httpSource) SpareReady() (now, ever bool) {
 	link, ok := s.f.spareLink()
-	return ok && s.ctx.Err() == nil && s.f.e.spare.active.Load() == nil && s.f.e.spareRoomAt(link.Provider, link.URL)
+	return ok && s.ctx.Err() == nil && s.f.e.spare.active.Load() == nil && s.f.e.spareRoomAt(link.Provider, link.URL), s.f.givesSpare(link)
 }
 
 // ReadSpareContext implements core.SpareReader.
@@ -429,6 +430,8 @@ func (e *Engine) fetchSpare(ctx context.Context, lease *spareLease, link Payload
 	if err := checkPartialResponse(resp, start, end, size); err != nil {
 		return no, err
 	}
-	_, err = io.ReadFull(body, p)
+	n, err := io.ReadFull(body, p)
+	e.stats.bytes.Add(int64(n))
+	e.stats.addProviderBytes(link.Provider, int64(n))
 	return no, err
 }

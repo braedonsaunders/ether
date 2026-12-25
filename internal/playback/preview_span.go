@@ -147,7 +147,6 @@ func (m *Manager) previewClip(ctx context.Context, g *generation, at time.Durati
 	blocks := g.res != nil && debrid.IsPayload(g.res.NZB)
 	clip, err := m.readPreviewClip(ctx, g, index, point, end, blocks, m.readPreviewSpan)
 	if errors.Is(err, errPreviewLayout) {
-		g.preview.noteOdd()
 		m.log.Debug("seek preview frame left to a container seek", "session", g.sess.id, "at", at, "offset", point.Offset)
 	}
 	return clip, err
@@ -164,6 +163,9 @@ func (m *Manager) readPreviewClip(ctx context.Context, g *generation, index prev
 		if cause := recover(); cause != nil {
 			m.log.Error("seek preview layout panicked", "session", g.sess.id, "offset", point.Offset, "panic", cause, "stack", string(debug.Stack()))
 			clip, err = nil, errPreviewLayout
+		}
+		if errors.Is(err, errPreviewLayout) {
+			g.preview.noteOdd()
 		}
 	}()
 	head, err := g.readPreviewHead(ctx, index, read)

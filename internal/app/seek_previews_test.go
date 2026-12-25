@@ -20,7 +20,7 @@ func TestPreviewsAheadSpacing(t *testing.T) {
 
 func TestPreviewsWholeFilm(t *testing.T) {
 	var c config.Config
-	for minutes, want := range map[int]time.Duration{0: 0, 1: time.Minute, -1: 0, 2: 0, 60: 0} {
+	for minutes, want := range map[int]time.Duration{0: 0, 1: time.Minute, 2: 2 * time.Minute, 5: 5 * time.Minute, -1: 0, 3: 0, 60: 0} {
 		c.Transcode.SeekPreviewsWholeFilm = minutes
 		if got := previewsWholeFilm(c); got != want {
 			t.Errorf("%d in the file: %s, want %s", minutes, got, want)

@@ -1025,7 +1025,8 @@ type Transcode struct {
 	SeekPreviewsNearby int `json:"seekPreviewsNearby"`
 
 	// SeekPreviewsWholeFilm is the minutes between the previews made of parts
-	// that nobody has watched, each with a download of its own: 0 (off) or 1.
+	// that nobody has watched, each with a download of its own: 0 (off), 1, 2
+	// or 5.
 	SeekPreviewsWholeFilm int `json:"seekPreviewsWholeFilm"`
 
 	SeekPreviews        bool   `json:"seekPreviews"`
