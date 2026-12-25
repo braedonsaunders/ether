@@ -241,14 +241,15 @@ func TestSpareReadReady(t *testing.T) {
 		"direct, through Ether after a try at the service": {func(r *rig) {
 			locked(r.other, func() { r.other.redirect = redirectAttempt{host: "x", relay: true} })
 		}, true},
-		"remux":                          {converted(core.DecisionRemux), true},
-		"transcode":                      {converted(core.DecisionTranscode), true},
-		"remux in one piece":             {func(r *rig) { converted(core.DecisionRemux)(r); r.http = true }, true},
-		"transcode in one piece":         {func(r *rig) { converted(core.DecisionTranscode)(r); r.http = true }, true},
-		"at the service":                 {redirected(true), false},
-		"on its way to the service":      {redirected(false), false},
-		"at the service with some bytes": {func(r *rig) { redirected(true)(r); r.other.mediaBytes.Store(1) }, false},
-		"a version switch":               {func(r *rig) { locked(r.other, func() { r.other.switchFrom = "x" }) }, false},
+		"remux":                            {converted(core.DecisionRemux), true},
+		"transcode":                        {converted(core.DecisionTranscode), true},
+		"remux in one piece":               {func(r *rig) { converted(core.DecisionRemux)(r); r.http = true }, true},
+		"transcode in one piece":           {func(r *rig) { converted(core.DecisionTranscode)(r); r.http = true }, true},
+		"at the service":                   {redirected(true), false},
+		"on its way to the service":        {redirected(false), false},
+		"on its way there with some bytes": {func(r *rig) { redirected(false)(r); r.other.mediaBytes.Store(1) }, false},
+		"at the service with some bytes":   {func(r *rig) { redirected(true)(r); r.other.mediaBytes.Store(1) }, false},
+		"a version switch":                 {func(r *rig) { locked(r.other, func() { r.other.switchFrom = "x" }) }, false},
 	}
 	states := map[string]struct {
 		change func(r *rig)
@@ -382,7 +383,9 @@ func TestSpareReadReady(t *testing.T) {
 		t.Run("prepared only, "+name, func(t *testing.T) {
 			check(t, c.ready, func(r *rig) {
 				r.other.mediaBytes.Store(0)
-				locked(r.other, func() { r.other.preparedOnly, r.other.viewerState, r.other.viewing.watched = true, "", 0 })
+				locked(r.other, func() {
+					r.other.preparedOnly, r.other.viewerState, r.other.viewerAt, r.other.viewing.watched = true, "", time.Time{}, 0
+				})
 			}, func(r *rig) { locked(r.other, func() { c.change(r) }) })
 		})
 	}
