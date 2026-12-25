@@ -29,6 +29,33 @@ func (e *entry) rememberSpeedSample(at time.Time, id string, p Payload) {
 	}
 }
 
+// spareClient asks admit before it follows a redirect to another host.
+func (e *Engine) spareClient(replay bool, admit func(raw string) bool) *http.Client {
+	client := *e.hc
+	redirectPolicy := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if replay || len(via) > 3 {
+			return http.ErrUseLastResponse
+		}
+		if req.URL.User != nil || (req.URL.Scheme != "https" && req.URL.Scheme != "http") ||
+			(via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https") {
+			return http.ErrUseLastResponse
+		}
+		if redirectPolicy != nil {
+			if err := redirectPolicy(req, via); err != nil {
+				return err
+			}
+		}
+		if !admit(req.URL.String()) {
+			return http.ErrUseLastResponse
+		}
+		// A signed playback URL can appear as Go's default Referer.
+		req.Header.Del("Referer")
+		return nil
+	}
+	return &client
+}
+
 // SpeedTest reads one range from a previously played file through the
 // existing CDN transport and admission gate. It never adds a torrent.
 func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expected ...config.DebridProvider) speedtest.Result {
@@ -148,28 +175,7 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 	if !admit(p.URL) {
 		return r
 	}
-	client := *e.hc
-	redirectPolicy := client.CheckRedirect
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if p.OnReplayEdge || len(via) > 3 {
-			return http.ErrUseLastResponse
-		}
-		if req.URL.User != nil || (req.URL.Scheme != "https" && req.URL.Scheme != "http") ||
-			(via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https") {
-			return http.ErrUseLastResponse
-		}
-		if redirectPolicy != nil {
-			if err := redirectPolicy(req, via); err != nil {
-				return err
-			}
-		}
-		if !admit(req.URL.String()) {
-			return http.ErrUseLastResponse
-		}
-		// A signed playback URL can appear as Go's default Referer.
-		req.Header.Del("Referer")
-		return nil
-	}
+	client := e.spareClient(p.OnReplayEdge, admit)
 	test = e.providerMediaContext(test, id, p.URL)
 	test = e.svc.withProviderLinkDNS(test, p, p.URL)
 	test = context.WithValue(test, speedDialKey{}, true)
@@ -188,7 +194,7 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 	})
 	fileSize := p.streamSize()
 	from, to, size := p.wireRange(fileSize/8, fileSize-1)
-	resp, _, err := e.send(test, &client, p.URL, from, to, nil)
+	resp, _, err := e.send(test, client, p.URL, from, to, nil)
 	var bytes int64
 	var readers int
 	var hostThrottle *torBoxHostThrottle

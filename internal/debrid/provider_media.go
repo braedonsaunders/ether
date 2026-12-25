@@ -178,6 +178,10 @@ func (e *Engine) wrapProviderDial(next dialFunc) dialFunc {
 			now := time.Now()
 			recovery := !s.retryAt.IsZero()
 			paced := now.Before(s.paceUntil)
+			if (recovery || paced) && isSpareRead(ctx) {
+				b.mu.Unlock()
+				return nil, errSpeedDialBusy // the next try belongs to a play
+			}
 			var gap time.Duration
 			if paced {
 				gap = s.next.Sub(now)
@@ -194,7 +198,7 @@ func (e *Engine) wrapProviderDial(next dialFunc) dialFunc {
 				if !bypass {
 					s.open++
 				}
-				if !proxied {
+				if !proxied && !isSpareRead(ctx) {
 					s.edges[edge] = e.now()
 				}
 				b.mu.Unlock()
@@ -252,6 +256,9 @@ func (e *Engine) wrapProviderDial(next dialFunc) dialFunc {
 }
 
 func (e *Engine) finishProviderDial(ctx context.Context, s *providerDialState, route mediaRoute, edge string, recovery, proxied bool, err error) {
+	if isSpareRead(ctx) {
+		return
+	}
 	b := e.providerMedia
 	b.mu.Lock()
 	defer b.mu.Unlock()

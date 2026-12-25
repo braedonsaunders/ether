@@ -425,6 +425,7 @@ type gateWaiter struct {
 	granted bool
 	preempt context.CancelFunc
 	read    gateRead
+	spare   bool // gives way to anyone who waits
 }
 
 type gateReadKey struct{}
@@ -572,6 +573,12 @@ func (g *hostGate) acquire(ctx context.Context, addr string, urgent func() bool,
 	if !w.granted {
 		defer recordCapWait(ctx, began)
 	}
+	for active := range g.active[addr] {
+		if active.spare && !w.granted && active.preempt != nil {
+			active.preempt()
+			active.preempt = nil
+		}
+	}
 	// An admitted warm body must yield too; queue priority alone cannot free
 	// a host whose slots are all occupied by background work.
 	if !w.granted && urgent() && !g.heldLocked(addr, w) {
@@ -663,6 +670,20 @@ func (g *hostGate) tryAcquire(addr string) (func(), bool) {
 
 // trySpeedTest takes a spare request slot without joining the playback queue.
 func (g *hostGate) trySpeedTest(addr string, stop context.CancelFunc, reserve int) (release func(), spareOnly bool) {
+	return g.trySlot(addr, stop, reserve, false)
+}
+
+// trySpare takes a slot only while another one stays free, and gives it up as
+// soon as any request has to wait.
+func (g *hostGate) trySpare(addr string, stop context.CancelFunc) (release func(), ok bool) {
+	if g == nil {
+		return func() {}, true
+	}
+	release, _ = g.trySlot(addr, stop, 1, true)
+	return release, release != nil
+}
+
+func (g *hostGate) trySlot(addr string, stop context.CancelFunc, reserve int, spare bool) (release func(), spareOnly bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lim, _ := g.limit(addr)
@@ -670,7 +691,7 @@ func (g *hostGate) trySpeedTest(addr string, stop context.CancelFunc, reserve in
 	if busy >= lim-reserve || len(g.waiters[addr]) > 0 {
 		return nil, true
 	}
-	w := &gateWaiter{urgent: func() bool { return false }, preempt: stop}
+	w := &gateWaiter{urgent: func() bool { return false }, preempt: stop, spare: spare}
 	g.busy[addr]++
 	g.trackLocked(addr, w)
 	return g.trackedReleaser(addr, w), busy > 0 || reserve > 0

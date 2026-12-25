@@ -120,7 +120,7 @@ type Engine struct {
 	hc                       *http.Client
 	hedge                    *http.Client
 	ownedPrimary, ownedHedge bool
-	rangeTraffic             [fetchSpeedProbe + 1]mediaRangeTraffic
+	rangeTraffic             [fetchSpare + 1]mediaRangeTraffic
 	log                      *slog.Logger
 	now                      func() time.Time
 	delay                    time.Duration
@@ -139,6 +139,7 @@ type Engine struct {
 	directRanges    atomic.Int32 // open direct responses using the shared media budget
 	backgroundRange chan struct{}
 	backgroundNext  time.Time // guarded by backgroundRange
+	spare           spareReads
 	backoff         *hostBackoff
 
 	// hcReplay and hedgeReplay refuse redirects: media reads whose link
@@ -962,6 +963,7 @@ const (
 	fetchMetadata                   // container index/metadata reads: single-conn, no hedge
 	fetchEdgeProbe
 	fetchSpeedProbe
+	fetchSpare
 )
 
 func (m fetchMode) String() string {
@@ -980,6 +982,8 @@ func (m fetchMode) String() string {
 		return "edge-probe"
 	case fetchSpeedProbe:
 		return "speed-probe"
+	case fetchSpare:
+		return "spare"
 	}
 	return "unknown"
 }
@@ -4600,8 +4604,10 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 	switch {
 	case err == nil:
 		noteCapReadStarted(ctx) // transports without httptrace still bound the initial read
-		e.backoff.success(host)
-	case ctx.Err() == nil:
+		if !isSpareRead(ctx) {
+			e.backoff.success(host)
+		}
+	case ctx.Err() == nil && !isSpareRead(ctx):
 		// A connect, TLS or transport failure, not a cancelled request
 		// (hedge losers and seeks cancel theirs).
 		e.backoff.failure(host, began)

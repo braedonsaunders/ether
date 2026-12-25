@@ -417,6 +417,12 @@ func (k *kindMediaSource) ReadHeldAtContext(ctx context.Context, p []byte, off i
 	}
 	return 0, core.ErrNotAvailable
 }
+func (k *kindMediaSource) ReadSpareContext(ctx context.Context, p []byte, off int64) error {
+	if sr, ok := k.inner.(core.SpareReader); ok {
+		return sr.ReadSpareContext(ctx, p, off)
+	}
+	return core.ErrNotAvailable
+}
 func (k *kindMediaSource) BufferedAhead() int64 {
 	if bs, ok := k.inner.(core.BufferedSource); ok {
 		return bs.BufferedAhead()

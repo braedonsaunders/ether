@@ -154,6 +154,16 @@ type HeldReaderAt interface {
 	HeldParts() int
 }
 
+// SpareReader reads a source beside a play, for work that nobody waits for.
+type SpareReader interface {
+	// ReadSpareContext fills p with one request to the source's service, on a
+	// connection that nothing else wants. It has no second try, and whatever
+	// the service answers changes nothing for a play: not its link, not how
+	// many connections it may open, not when it may ask again. The error is
+	// ErrNotAvailable when nothing was sent.
+	ReadSpareContext(ctx context.Context, p []byte, off int64) error
+}
+
 // HeldSegments is what a source needs of the disk cache to say what is here.
 // All three keep to an index in this server's memory, and none counts as use.
 type HeldSegments interface {

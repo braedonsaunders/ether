@@ -413,6 +413,12 @@ func (t torBoxMediaTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		delay = torBoxHostCooldown
 	}
 	until := now.Add(delay)
+	if isSpareRead(req.Context()) {
+		// Only the reader is told. A play that is served goes on.
+		resp.Body.Close()
+		cancel(nil)
+		return nil, &torBoxHostThrottle{origin: origin, until: until, assumed: !named}
+	}
 	b.mu.Lock()
 	// Sweep can retire a host while a very long request is in flight.
 	// Apply its response to whichever state currently owns the hostname.
