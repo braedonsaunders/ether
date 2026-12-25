@@ -319,13 +319,16 @@ func (m *Manager) channelCheckLoop(ctx context.Context, path string) {
 		}
 		if id.hardware != "" && (id != settled || retest) {
 			settled = id
+			before := m.channelCheck.result.Load()
 			if m.settleChannelCheck(ctx, path, id, retest) {
+				unanswered := retest && m.channelCheck.result.Load() == before
 				retest, m.channelCheck.pressed = false, false
 				if held := channelCheckHeld(path, id); held > 0 {
 					again = time.Now().Add(held)
-				} else if c, _ := m.ChannelCapability(); m.channelVerdict() == ChannelInDoubt || !c.UHDChecked() {
+				} else if c, _ := m.ChannelCapability(); unanswered || m.channelVerdict() == ChannelInDoubt || !c.UHDChecked() {
 					// Something disturbed the check. Try later rather than keep an
-					// answer that cannot be right, or none about 4K.
+					// answer that cannot be right, none about 4K, or the old one after
+					// a Re-test.
 					again = time.Now().Add(min(channelRecheckAfter<<min(repeats, 6), channelRecheckMost))
 					repeats++
 				}

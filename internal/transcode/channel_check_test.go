@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -375,13 +377,21 @@ func TestBusyServerIsMeasuredRarely(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "channel-capability.json")
 		begin := time.Now()
-		var at []time.Duration
+		var mu sync.Mutex
+		var checks []time.Duration
+		checked := func() []time.Duration {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(checks)
+		}
 		start := func(release string) func() {
 			_, _, stop := watchedCheck(t, path, func(m *Manager) {
 				fakeIdentity(m, channelIdentity{hardware: "card", check: release + "/nvenc"})
 				m.opts.cpuLoad = func() float64 { return 100 }
 				m.channelCheck.measure = func(context.Context) (ChannelCapability, error) {
-					at = append(at, time.Since(begin))
+					mu.Lock()
+					checks = append(checks, time.Since(begin))
+					mu.Unlock()
 					c := storedCheck(9, "")
 					c.uhdDoubt = "1.1x at 4K"
 					return c, nil
@@ -391,11 +401,13 @@ func TestBusyServerIsMeasuredRarely(t *testing.T) {
 		}
 		stop := start("release 1")
 		time.Sleep(6 * time.Hour)
+		at := checked()
 		if len(at) < 2 || len(at) > 5 || at[0] < channelBusyPatience {
 			t.Errorf("checked at %v", at)
 		}
 		time.Sleep(3 * 24 * time.Hour)
 		stop()
+		at = checked()
 		for i := 1; i < len(at); i++ {
 			if gap := at[i] - at[i-1]; gap < channelRecheckAfter || i > 7 && gap < channelRecheckMost {
 				t.Errorf("check %d came %v after the one before", i+1, gap)
@@ -468,6 +480,40 @@ func TestNoChannelCheckWhileSomebodyWatches(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A Re-test without an answer is made up for after its rest. The old answer serves
+// until then.
+func TestAnUnfinishedRetestIsMadeUpFor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, set, stop := watchedCheck(t, filepath.Join(t.TempDir(), "channel-capability.json"), func(m *Manager) {
+			m.channelCheck.measure = func(context.Context) (ChannelCapability, error) {
+				switch m.channelCheck.runs.Load() {
+				case 1:
+					return withUHD(storedCheck(8, ""), 2.2), nil
+				case 2:
+					return ChannelCapability{}, errors.New("no space left on device")
+				}
+				return withUHD(storedCheck(5, ""), 2.2), nil
+			}
+		})
+		defer stop()
+		speed := func() float64 {
+			c, _ := m.ChannelCapability()
+			_, speed := c.Judge("h264", 1080)
+			return speed
+		}
+		time.Sleep(time.Minute)
+		set(channelIdentity{hardware: "card", check: "release 1/nvenc", epoch: 1})
+		time.Sleep(time.Minute)
+		if got := speed(); got != 8 || m.channelCheck.runs.Load() != 2 {
+			t.Errorf("after a failed Re-test: %v, %d checks", got, m.channelCheck.runs.Load())
+		}
+		time.Sleep(3 * 24 * time.Hour)
+		if got := speed(); got != 5 || m.channelCheck.runs.Load() != 3 {
+			t.Errorf("days later: %v, %d checks", got, m.channelCheck.runs.Load())
+		}
+	})
 }
 
 // Where somebody presses Play again and again the check keeps asking for its turn
