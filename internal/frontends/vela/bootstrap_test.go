@@ -166,6 +166,45 @@ func TestVelaBootstrapReusesRestrictedHeadAfterLiveTVSettles(t *testing.T) {
 	}
 }
 
+type awaitedLiveRows struct {
+	frontendtest.LiveTV
+	await func()
+}
+
+func (l awaitedLiveRows) AwaitHomeRows(context.Context, *frontend.User) { l.await() }
+
+// After a start it takes a moment to know what is on. That moment is waited for, and the
+// page is built once.
+func TestVelaBootstrapIsBuiltOnceItsLiveRowsAreKnown(t *testing.T) {
+	ctx := t.Context()
+	revision := frontend.HomeRevision{Viewer: "viewer", Listing: "home.", Policy: 1}
+	builds := 0
+	mounted, err := (Frontend{DB: store.OpenTest(t), ReplayKey: make([]byte, 32)}).Mount(ctx, frontend.Host{
+		Identity: restrictedBootstrapIdentity{}, Sessions: frontendtest.Sessions{},
+		Experience: bootstrapRevisionExperience{revision: &revision, Experience: frontendtest.Experience{
+			RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
+				builds++
+				revision.Listing = "home.what is on" // it is known by the end of the first build
+				return nil, nil
+			},
+		}},
+		LiveTV: awaitedLiveRows{LiveTV: frontendtest.LiveTV{VisibleToFunc: func(context.Context, *frontend.User) bool { return true }},
+			await: func() { revision.Listing = "home.what is on" }},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mounted.Close(context.Background()) })
+	req := httptest.NewRequest(http.MethodGet, "/vela/v0/bootstrap", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("X-Vela-Device-Id", "device")
+	w := httptest.NewRecorder()
+	mounted.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK || builds != 1 {
+		t.Errorf("HTTP %d, built %d times", w.Code, builds)
+	}
+}
+
 func TestVelaBootstrapRetainsRestrictedHeadAfterPublicationDuringAssembly(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

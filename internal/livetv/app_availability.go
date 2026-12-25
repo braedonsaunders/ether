@@ -241,6 +241,24 @@ func (s *Service) WaitForAppAvailability(ctx context.Context, u *core.User) erro
 	}
 }
 
+// AwaitHomeSelection waits for the check that says which live rows u gets on the Home of
+// the app of ctx, while none has said so yet. A page that is built meanwhile would be
+// built again as soon as it is known. It doesn't wait for a guide that is still warming.
+func (s *Service) AwaitHomeSelection(ctx context.Context, u *core.User) {
+	if u == nil {
+		return
+	}
+	value, check, err := s.readAppAvailability(ctx, u, availabilityAudience(ctx, u))
+	if err != nil || check == nil || !value.homePending() {
+		return
+	}
+	select {
+	case <-check.done:
+	case <-ctx.Done():
+	case <-s.appAvailabilityDone:
+	}
+}
+
 // homePrepareRetry is how often PrepareHome looks whether a guide that was still
 // warming is ready.
 const homePrepareRetry = time.Second

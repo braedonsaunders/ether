@@ -189,6 +189,36 @@ func TestAppAvailabilityOffersLiveTVUntilViewerCheckCompletes(t *testing.T) {
 	}
 }
 
+// A page that needs to know its live rows waits for the check that is on its way, and is
+// not held up once they are known, nor when it is given up.
+func TestAwaitHomeSelection(t *testing.T) {
+	now := time.Date(2026, 2, 19, 12, 0, 0, 0, time.UTC)
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	channel, err := s.SaveChannel(t.Context(), Channel{ID: "news", Name: "News", Number: "1", Kind: "iptv", Enabled: true,
+		GuideID: "news-guide", GuideSourceID: "guide", StreamURL: "https://example.invalid/news"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertRatedCatchUpProgramme(t, s, channel, "Current news", "PG", now.Add(-time.Hour), 2*time.Hour)
+	ctx := core.WithLiveApp(t.Context(), "vela")
+	owner := &core.User{ID: 7, IsOwner: true}
+	unblock := make(chan struct{})
+	holdAppAvailability(s, unblock)
+	given, cancel := context.WithCancel(ctx)
+	cancel()
+	s.AwaitHomeSelection(given, owner)
+	if value := s.appAvailabilityFor(reqmemo.With(ctx), owner); !value.homePending() {
+		t.Fatal("the check is not held")
+	}
+	close(unblock)
+	s.AwaitHomeSelection(ctx, owner)
+	if value := s.appAvailabilityFor(reqmemo.With(ctx), owner); value.homePending() || len(value.homeIDs) != 1 {
+		t.Errorf("after the wait: pending %t, channels %v", value.homePending(), value.homeIDs)
+	}
+	s.AwaitHomeSelection(given, owner) // known: nothing to wait for
+	s.AwaitHomeSelection(ctx, nil)
+}
+
 // holdAppAvailability keeps both workers from their next check until unblock is closed.
 func holdAppAvailability(s *Service, unblock <-chan struct{}) {
 	c := &s.appAvailability

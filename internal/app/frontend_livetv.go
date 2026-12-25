@@ -875,6 +875,14 @@ func (s surfaceLiveTV) VisibleTo(ctx context.Context, u *frontend.User) bool {
 	return visible
 }
 
+// AwaitHomeRows waits until it is known which live rows a viewer's Home has, when that is
+// being worked out for the first time since the start.
+func (s surfaceLiveTV) AwaitHomeRows(ctx context.Context, u *frontend.User) {
+	if s.appsOffered() {
+		s.app.livetv.AwaitHomeSelection(s.withApp(ctx), u)
+	}
+}
+
 func (s surfaceLiveTV) VisibleToMany(ctx context.Context, viewers []*frontend.Viewer) map[int64]bool {
 	if !s.appsOffered() {
 		return nil

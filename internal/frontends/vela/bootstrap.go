@@ -28,6 +28,10 @@ type bootstrapChangedError struct{}
 
 func (*bootstrapChangedError) Error() string { return "bootstrap changed during assembly" }
 
+// liveRowsWait is how long a page waits at most to know its live rows before it is built.
+// That takes some hundredths of a second, and without it the page is built twice.
+const liveRowsWait = time.Second
+
 const bootstrapTTL = 2 * time.Minute
 const bootstrapBytes = 8 << 20
 
@@ -170,6 +174,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		plexHomeSwitchAllowed := i.plexHomeSwitchAllowed(v)
+		i.awaitLiveRows(r.Context(), v)
 		live := i.liveTVAvailable(r.Context(), v)
 		r = r.WithContext(context.WithValue(r.Context(), liveTVCapabilityKey{}, live))
 		downloads := i.downloadsFeature(r.Context(), v)
@@ -433,6 +438,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			slog.DebugContext(finalCtx, "Vela bootstrap is built again", "why", cmp.Or(reason, "assembly"), "attempt", attempt+1)
 			stale = append(stale, cmp.Or(reason, "assembly"))
 			refresh = refresh || refreshRows
 			continue
@@ -457,6 +463,21 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.WarnContext(r.Context(), "Vela Home changed while it was being built", "attempts", bootstrapAttempts, "changed", strings.Join(stale, ","))
 	fail(w, &bootstrapChangedError{}, r)
+}
+
+func (i *instance) awaitLiveRows(ctx context.Context, v *frontend.Viewer) {
+	source, ok := i.host.LiveTV.(interface {
+		AwaitHomeRows(context.Context, *frontend.User)
+	})
+	if !ok || v == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, liveRowsWait)
+	defer cancel()
+	_ = frontend.DuringPublicationWait(ctx, func() error {
+		source.AwaitHomeRows(ctx, v)
+		return nil
+	})
 }
 
 // bootstrapInputsChanged names the inputs that moved between the start and
