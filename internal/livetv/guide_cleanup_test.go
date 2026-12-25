@@ -5,8 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
@@ -314,103 +314,122 @@ func TestRemovedGuideGoesAfterRestart(t *testing.T) {
 // not too large. Any other writes nothing until the log is cut, and stops when its own
 // time is over.
 func TestGuideImportWaitsForTheLog(t *testing.T) {
-	// The log has some 80 MB.
-	small := guideLogRule{wait: 20 * time.Millisecond, most: guideImportLogMost}
-	large := guideLogRule{wait: 20 * time.Millisecond, most: 70 << 20}
+	small := guideLogRule{wait: guideImportLogWait, most: guideImportLogMost}
+	large := guideLogRule{wait: guideImportLogWait, most: 1} // any log is too large
 	first := func(r guideLogRule) guideLogRule { r.first = true; return r }
-	for name, tc := range map[string]struct {
-		announced bool
-		rule      guideLogRule
-		cut       bool // the log is cut at last
-		over      bool // the import's own time ends before
-	}{
-		"beside a backup":                       {announced: true, rule: small},
-		"beside a backup, too large":            {announced: true, rule: large, cut: true},
-		"a first guide":                         {rule: first(small)},
-		"a first guide, too large":              {rule: first(large), cut: true},
-		"a first guide, too large for its time": {rule: first(large), over: true},
-		"until the log is cut":                  {rule: small, cut: true},
-		"until its time is over":                {rule: small, over: true},
-		"not when it ended":                     {},
-	} {
-		t.Run(name, func(t *testing.T) {
-			ctx := store.WithSQLiteBackgroundWriter(t.Context())
-			db, err := store.Open(ctx, t.TempDir())
-			if err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := store.WithSQLiteBackgroundWriter(t.Context())
+		db, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		s := testService(t, Options{DB: db})
+		reader, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Rollback()
+		var n int
+		if err := reader.QueryRowContext(ctx, storedProgrammes).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `CREATE TABLE test_log AS SELECT zeroblob(66*1024*1024) AS filler`); err != nil {
+			t.Fatal(err)
+		}
+		short, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if store.WaitWALBudget(short, db) == nil {
+			t.Fatal("the log is not held")
+		}
+
+		const programmes = 3 * guideImportBatch
+		type importing struct {
+			name string
+			stop context.CancelFunc
+			size func() int
+			done chan error
+		}
+		start := func(name string, rule guideLogRule) importing {
+			t.Helper()
+			if _, err := db.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES(?,'{}')`, name); err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
-			if tc.announced {
-				defer store.BeginLongRead(db, "test")()
-			}
-			reader, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reader.Rollback()
-			var n int
-			if err := reader.QueryRowContext(ctx, storedProgrammes).Scan(&n); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(ctx, `CREATE TABLE test_log AS SELECT zeroblob(80*1024*1024) AS filler`); err != nil {
-				t.Fatal(err)
-			}
-			short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-			defer cancel()
-			if store.WaitWALBudget(short, db) == nil {
-				t.Fatal("the log is not held")
-			}
-			s := testService(t, Options{DB: db})
-			if _, err := db.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES('new','{}')`); err != nil {
-				t.Fatal(err)
-			}
-			rows := make([]int64, 3*guideImportBatch)
-			for i := range rows {
-				rows[i] = int64(i)
-			}
-			var wrote atomic.Bool
 			own, stop := context.WithCancel(ctx)
-			defer stop()
-			write, size := s.sqliteGuideWriter(own, "new", tc.rule)
-			done := make(chan error, 1)
+			t.Cleanup(stop)
+			write, size := s.sqliteGuideWriter(own, name, rule)
+			im := importing{name, stop, size, make(chan error, 1)}
 			go func() {
-				done <- writeGuideRows(write, size, rows, func(tx *sql.Tx, rows []int64) error {
-					wrote.Store(true)
-					var args []any
-					for _, at := range rows {
-						args = append(args, "new", "ch", at, at+1, "{}")
-					}
-					_, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES `+batchValues("(?,?,?,?,?)", len(rows)), args...)
+				im.done <- writeGuideRows(write, size, make([]struct{}, programmes), func(tx *sql.Tx, rows []struct{}) error {
+					_, err := tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data)
+						WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?2)
+						SELECT ?1,'ch',i+(SELECT COUNT(*) FROM livetv_programmes WHERE source_id=?1),0,'{}' FROM n`, name, len(rows))
 					return err
 				}, nil)
 			}()
-			if tc.cut || tc.over {
-				time.Sleep(2500 * time.Millisecond) // over more than one look
-				if wrote.Load() {
-					t.Error("the import writes while the log waits to be cut")
-				}
+			return im
+		}
+		stored := func(im importing, want int) {
+			t.Helper()
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM livetv_programmes WHERE source_id=?`, im.name).Scan(&n); err != nil || n != want {
+				t.Errorf("%s: %d programmes stored, want %d (%v)", im.name, n, want, err)
 			}
-			if tc.over {
-				stop()
-				if err := <-done; !errors.Is(err, context.Canceled) || wrote.Load() {
-					t.Fatalf("out of time it wrote %t, %v", wrote.Load(), err)
-				}
-				return
+		}
+		// Whoever may write on does so after its wait, in small batches.
+		goesOn := func(im importing) {
+			t.Helper()
+			if err := <-im.done; err != nil {
+				t.Errorf("%s: %v", im.name, err)
 			}
-			if tc.cut {
-				_ = reader.Rollback()
+			if im.size() > guideImportStartRows {
+				t.Errorf("%s: batches of %d", im.name, im.size())
 			}
-			if err := <-done; err != nil {
-				t.Fatal(err)
+			stored(im, programmes)
+		}
+		outOfTime := func(im importing) {
+			t.Helper()
+			im.stop()
+			if err := <-im.done; !errors.Is(err, context.Canceled) {
+				t.Errorf("%s: %v when its time was over", im.name, err)
 			}
-			if tc.rule.wait > 0 && !tc.cut && size() > guideImportStartRows {
-				t.Errorf("batches of %d beside a backup", size())
+			stored(im, 0)
+		}
+
+		ended := start("not when it ended", guideLogRule{})
+		if err := <-ended.done; err != nil {
+			t.Error(err)
+		}
+		stored(ended, programmes)
+		end := store.BeginLongRead(db, "test")
+		goesOn(start("beside a backup", small))
+		backupLarge := start("beside a backup, too large", large)
+		time.Sleep(20 * time.Minute)
+		outOfTime(backupLarge)
+		end()
+
+		over := start("a refresh out of time", small)
+		firstOver := start("a first guide, too large, out of time", first(large))
+		refresh := start("a refresh", small)
+		firstLarge := start("a first guide, too large", first(large))
+		began := time.Now()
+		goesOn(start("a first guide", first(small)))
+		if waited := time.Since(began); waited < guideImportLogWait {
+			t.Errorf("a first guide waited only %s", waited)
+		}
+		time.Sleep(20 * time.Minute)
+		outOfTime(over)
+		outOfTime(firstOver)
+		stored(refresh, 0)
+		stored(firstLarge, 0)
+
+		_ = reader.Rollback() // the log is cut
+		for _, im := range []importing{refresh, firstLarge} {
+			if err := <-im.done; err != nil {
+				t.Errorf("%s: %v", im.name, err)
 			}
-			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM livetv_programmes`).Scan(&n); err != nil || n != len(rows) {
-				t.Fatalf("%d of %d programmes stored, %v", n, len(rows), err)
-			}
-		})
-	}
+			stored(im, programmes)
+		}
+	})
 }
 
 // A refresh that is stopped before it is through has not worked for nothing: the next
