@@ -2,6 +2,7 @@ package admin_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/keep"
 )
@@ -36,6 +37,33 @@ func TestKeptVersions(t *testing.T) {
 	}
 	if e := got["history"].([]any)[0].(map[string]any); e["event"] != keep.EventVersionOn || e["version"] != "uhd" {
 		t.Errorf("the newest event %v", e)
+	}
+	// Whom its own profile leaves to ask is each version's own question, and the last
+	// search names the version it was for.
+	var further int64
+	if err := f.db.QueryRowContext(t.Context(), `SELECT id FROM keep_titles WHERE title_key=? AND version_of IS NOT NULL`, f.waiting).Scan(&further); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.st.AddJob(t.Context(), keep.Job{KeepID: further, Kind: keep.JobAdd}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='waiting',outcome='no-release',reason='' WHERE title_key=?`, f.waiting); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"", "uhd"} {
+		if _, err := f.db.ExecContext(t.Context(), `INSERT INTO keep_history(title_key,event,result,at,first_at,detail,times,version) VALUES(?,?,'no-release',?,1000,'{}',1,?)`, int64(f.waiting), keep.EventSearched, time.Now().Add(time.Hour).UnixMilli()+int64(len(version)), version); err != nil {
+			t.Fatal(err)
+		}
+		f.svc.NoSources = func(profile string) bool { return (profile == "4K") == (version == "uhd") }
+		got := f.call("owner", "GET", path, 200)
+		for i, row := range first(got)["titles"].([]any) {
+			if row := row.(map[string]any); row["state"] != "not-held/no-release" || (row["noSources"] == true) != ((i == 1) == (version == "uhd")) {
+				t.Errorf("%q has nobody to ask, title %d: %v, %v", version, i, row["state"], row["noSources"])
+			}
+		}
+		if s := got["search"].(map[string]any); version == "" && s["version"] != nil || version != "" && s["version"] != version {
+			t.Errorf("the last search was for %q: %v", version, s)
+		}
 	}
 	if now := len(f.call("owner", "GET", "", 200)["keeps"].([]any)); now != listed {
 		t.Errorf("the page has %d keeps, had %d", now, listed)

@@ -542,6 +542,9 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 				if e.Detail.Missing {
 					search["sourceMissing"] = true
 				}
+				if e.Version != "" {
+					search["version"] = e.Version
+				}
 				out["search"] = search
 			}
 		}
@@ -644,7 +647,6 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		}
 		keptTime(entry, "createdAt", k.CreatedAt)
 		titles := []any{}
-		noSources := h.deps.Kept.NoSources != nil && h.deps.Kept.NoSources(k.Profile)
 		for _, row := range k.Rows {
 			title := keptRow(row, details, accounts)
 			if row.Version != "" {
@@ -677,7 +679,7 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 					title["upgrade"] = upgrade
 				}
 			}
-			if noSources && (row.State == keep.State{Kind: keep.NotHeld, Detail: keep.NoRelease}) {
+			if nobody := h.deps.Kept.NoSources; nobody != nil && (row.State == keep.State{Kind: keep.NotHeld, Detail: keep.NoRelease}) && nobody(cmp.Or(row.Profile, k.Profile)) {
 				title["noSources"] = true
 			}
 			titles = append(titles, title)

@@ -361,7 +361,7 @@ the job waits after its add of a found release did not reach an account,
 for example because the account was full or adds were paced; that is not
 the same as `not-held/no-release` (a search found nothing). `noSources` is true
 beside that state when the [settings](#where-releases-may-come-from) leave nobody to
-ask for the title's profile.
+ask for the title's profile, or for that of the version it stands for.
 `not-held/adds-off` means this server does not add for the title.
 `not-held/left` means that a title that has `left` has no copy that plays, because it went
 or is not the right one: nothing comes in its place, and it is no problem.
@@ -580,7 +580,8 @@ does not wait: its job is over, and `adds-off`, `awaiting-add`, `account-unreada
 `selection-stopped` or `exhausted` says why.
 
 `search` is there once a search was recorded: the last one's `at`, `found`
-and `result`.
+and `result`, and its `version` when it was for a further version of the title. A turn
+in which the settings leave nobody to ask is none.
 
 Later versions add kinds and results: show one you do not know as it is. The
 lists show a title's newest 100 events. They stay while the title is kept;
