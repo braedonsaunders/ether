@@ -358,8 +358,10 @@ func (s *Service) storedVerdicts(ctx context.Context, policy string, pairs []fee
 		return out
 	}
 	encoded, _ := json.Marshal(args)
+	// CROSS JOIN fixes the order: without statistics SQLite reads every verdict
+	// of the policy and goes through the list once for each.
 	query := `SELECT v.rating_key,v.release_id,v.digest,v.reason FROM json_each(?) AS k
-		JOIN availability_verdicts v ON v.rating_key=json_extract(k.value,'$[0]')
+		CROSS JOIN availability_verdicts v ON v.rating_key=json_extract(k.value,'$[0]')
 		AND v.release_id=json_extract(k.value,'$[1]') AND v.digest=json_extract(k.value,'$[2]')
 		WHERE v.policy=?`
 	if store.DialectOf(s.db) == store.Postgres {
