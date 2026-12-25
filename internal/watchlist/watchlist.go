@@ -1050,6 +1050,12 @@ func (s *Service) checkTitle(ctx context.Context, cfg Settings, userID int64, po
 	wasAvailable := !it.AvailableAt.IsZero()
 	res, e := s.resolve(ctx, cfg, resolveUser, resolveTitle)
 	now := s.o.Now().Unix()
+	if errors.Is(e, core.ErrForegroundOnly) {
+		if _, err := s.db.ExecContext(ctx, `UPDATE watchlist_items SET checked=? WHERE user_id=? AND item_key=?`, now, userID, t.Key); err != nil {
+			return err
+		}
+		return nil
+	}
 	// Transient resolver failures do not establish that a stream is absent.
 	if e != nil && !errors.Is(e, core.ErrNotAvailable) {
 		if cfg.CheckHours == 0 {
