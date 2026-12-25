@@ -114,7 +114,7 @@ func (c *Catalog) waitForPublication(ctx context.Context, refreshKey string, fet
 		if h == nil {
 			return coldPublicationError(wait.Err())
 		}
-		return waitForRows(ctx, h)
+		return waitForRows(ctx, wait, h)
 	})
 }
 
@@ -122,9 +122,8 @@ func (c *Catalog) waitForPublication(ctx context.Context, refreshKey string, fet
 // stored already, as those of a very long season on a slow database.
 const publicationWriteWait = 10 * time.Second
 
-func waitForRows(ctx context.Context, h *hydration) error {
-	wait, cancel := context.WithTimeout(ctx, core.ColdPublicationWait(ctx))
-	defer cancel()
+// waitForRows waits for h until wait ends, and for its rows a little longer.
+func waitForRows(ctx, wait context.Context, h *hydration) error {
 	err := waitForHydration(wait, h)
 	if errors.Is(err, core.ErrDetailPending) && ctx.Err() == nil && h.writing.Load() {
 		// Only the database is left. A page a moment later is better than none.

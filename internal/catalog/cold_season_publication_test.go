@@ -654,7 +654,9 @@ func TestFirstOpeningWaitsForRowsBeingStored(t *testing.T) {
 				}
 				time.AfterFunc(tc.takes, func() { close(h.published) })
 				began := time.Now()
-				err := waitForRows(t.Context(), h)
+				wait, cancel := context.WithTimeout(t.Context(), core.ColdPublicationWait(t.Context()))
+				defer cancel()
+				err := waitForRows(t.Context(), wait, h)
 				if (err == nil) != tc.shown || !tc.shown && !errors.Is(err, core.ErrDetailPending) {
 					t.Fatalf("after %v: %v", time.Since(began), err)
 				}
