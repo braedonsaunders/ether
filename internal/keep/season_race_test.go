@@ -248,6 +248,25 @@ func TestSeasonOfVersionsBesideAnotherWriter(t *testing.T) {
 	check(t, <-searched)
 }
 
+// Titles that get another profile are locked in the order of all, a further version of a show
+// after the first rows of films and episodes too, though the seasons of that show are looked
+// at. Here the other writer has a film and goes on to that version.
+func TestMovedProfileBesideAnotherWriter(t *testing.T) {
+	w := newRaceWorld(t, newShowWorld(t, Policy{}, 1))
+	film := core.MovieKey(1)
+	must(w.s.Add(w.ctx, Keep{TitleKey: film, Profile: "Old"}, owner))
+	keptIn(t, w.s, w.show.TitleKey, []Version{{AutoSlot, "HD"}, {"uhd", "Old"}})
+	lock := func(ctx context.Context, tx *sql.Tx, title core.RatingKey, slot string) error {
+		_, err := tx.ExecContext(ctx, `SELECT 1 FROM keep_titles WHERE title_key=? AND slot=? FOR UPDATE`, title, slot)
+		return err
+	}
+	other := w.begin(func(ctx context.Context, tx *sql.Tx) error { return lock(ctx, tx, film, AutoSlot) })
+	moved := w.start(func(ctx context.Context) error { return w.s.MoveProfiles(ctx, []ProfileMove{{From: "Old", To: "New"}}) })
+	check(t, lock(w.ctx, other, w.show.TitleKey, "uhd"))
+	check(t, other.Commit())
+	check(t, <-moved)
+}
+
 // The show is set to do nothing by itself while the add waits for the
 // leadership: it is not sent.
 func TestSeasonAddWaitsForTheLeader(t *testing.T) {

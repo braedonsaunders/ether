@@ -237,11 +237,12 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 		var shows []int64
 		if !m.Renamed { // after a rename there are the sources that there were
 			var err error
-			if shows, err = st.readIDs(ctx, `SELECT title_key FROM keep_titles WHERE profile=? AND `+showVersionsSQL+rowOrder+store.ForUpdate(s.dialect()), m.From); err != nil {
+			// All of them, and not the shows alone: they are locked in one order (rowOrder).
+			if shows, err = st.readIDs(ctx, `SELECT CASE WHEN `+showVersionsSQL+` THEN title_key ELSE 0 END FROM keep_titles WHERE profile=?`+rowOrder+store.ForUpdate(s.dialect()), m.From); err != nil {
 				return err
 			}
 			slices.Sort(shows)
-			shows = slices.Compact(shows) // several versions can have it
+			shows = slices.DeleteFunc(slices.Compact(shows), func(show int64) bool { return show == 0 }) // several versions can have it
 		}
 		n, err := changedRows(tx.ExecContext(ctx, moveTitlesSQL(s.dialect()), m.To, m.From))
 		if err != nil || n == 0 {
