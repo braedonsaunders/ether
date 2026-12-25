@@ -1,6 +1,6 @@
 name: Release
 
-# Tag v1.2.3 on main or on a stable line (release/1.2.3), or v1.3.0-beta.1 on
+# Tag v1.2.3 on main or on a stable line (stable/1.2.3), or v1.3.0-beta.1 on
 # the beta branch for the beta channel, to release. The tagged commit needs
 # green push CI first.
 # Flow: goreleaser (binaries/tarballs/deb/rpm/docker, draft release) ->
@@ -102,7 +102,7 @@ jobs:
               sleep 5
             done
             if [ -z "$run" ]; then
-              echo "::error::No push CI run found for release commit $SHA; push it to main or release/X.Y.Z (stable) or beta (vX.Y.Z-beta.N) first"
+              echo "::error::No push CI run found for release commit $SHA; push it to main or stable/X.Y.Z or beta (vX.Y.Z-beta.N) first"
               exit 1
             fi
             # gh run watch reads 100 jobs per page. GitHub answered that with

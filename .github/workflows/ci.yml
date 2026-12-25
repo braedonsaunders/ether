@@ -2,10 +2,11 @@ name: CI
 
 on:
   push:
-    # main and release/X.Y.Z carry stable releases, beta vX.Y.Z-beta.N releases.
+    # main and stable/X.Y.Z carry stable releases, beta vX.Y.Z-beta.N releases.
     # A tag needs push CI on its exact commit, and every release commit
     # carries release-notes/*.md, so release notes still run CI.
-    branches: [main, beta, 'release/**']
+    # Not release/X.Y.Z: zizmor takes such a name for a workflow that publishes.
+    branches: [main, beta, 'stable/**']
     paths-ignore:
       - 'README.md'
       - 'CONTRIBUTING.md'
