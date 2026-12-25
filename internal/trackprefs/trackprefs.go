@@ -724,13 +724,49 @@ func memoryRank(t trackmatch.EffectiveTrack, memory *Choice) int {
 	return rank
 }
 
+// untaggedOriginal is the position of the one main audio track without a language
+// in a file whose other tracks name theirs, and none of them the title's original
+// one: it is the original then. With two such tracks nobody can say, and it is -1.
+func untaggedOriginal(streams []core.StreamInfo, original string) int {
+	if original == "" {
+		return -1
+	}
+	untagged := -1
+	for i, t := range streams {
+		if t.Type != "audio" {
+			continue
+		}
+		effective := trackmatch.Describe(t)
+		switch {
+		case effective.Role != langtag.RoleMain:
+		case effective.LanguageRank(original) > 0:
+			return -1
+		case effective.Language() != "":
+		case untagged >= 0:
+			return -1
+		default:
+			untagged = i
+		}
+	}
+	return untagged
+}
+
 func pick(streams []core.StreamInfo, kind string, want []string, style string, forcedOnly bool, memory *Choice, original string) int {
 	best, score := -1, math.MinInt
+	unnamed := -1
+	if kind == "audio" {
+		unnamed = untaggedOriginal(streams, original)
+	}
 	for i, t := range streams {
 		if t.Type != kind {
 			continue
 		}
 		effective := trackmatch.Describe(t)
+		remembered := memoryRank(effective, memory)
+		if i == unnamed {
+			effective.Languages = []string{original}
+			remembered = max(remembered, memoryRank(effective, memory))
+		}
 		if forcedOnly && !effective.Partial {
 			continue
 		}
@@ -745,7 +781,6 @@ func pick(streams []core.StreamInfo, kind string, want []string, style string, f
 		}
 		// A release's default flag cannot make an unrelated language a
 		// viewer preference. Audio may fall back; unwanted subtitles stay off.
-		remembered := memoryRank(effective, memory)
 		if kind == "subtitle" && matched == 0 && remembered == 0 {
 			continue
 		}

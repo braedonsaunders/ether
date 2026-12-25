@@ -551,6 +551,48 @@ func TestPickPenalizesCommentaryAndVisualImpaired(t *testing.T) {
 	}
 }
 
+// A film whose original audio is the only track without a language, between dubs
+// that name theirs.
+func TestUntaggedTrackIsTheOriginal(t *testing.T) {
+	tr := true
+	audio := func(languages ...string) (out []core.StreamInfo) {
+		for _, l := range languages {
+			out = append(out, core.StreamInfo{Type: "audio", Language: l})
+		}
+		return out
+	}
+	dubs := audio("cze", "ger", "", "spa", "jpn")
+	dubs[0].Default = true
+	commentary := audio("ger", "", "")
+	commentary[2].Commentary = &tr
+	for _, tc := range []struct {
+		name     string
+		streams  []core.StreamInfo
+		want     []string
+		original string
+		memory   *Choice
+		pick     int
+	}{
+		{"first choice", dubs, []string{"en", "ja"}, "en", nil, 2},
+		{"only choice", dubs, []string{"en"}, "en", nil, 2},
+		{"a dub is wanted more", dubs, []string{"ja", "en"}, "en", nil, 4},
+		{"no wanted language is there", dubs, []string{"fr"}, "en", nil, 2},
+		{"no wish at all keeps the default", dubs, nil, "en", nil, 0},
+		{"another original", dubs, []string{"en", "ja"}, "ko", nil, 4},
+		{"original unknown", dubs, []string{"en", "ja"}, "", nil, 4},
+		{"the choice for this title", dubs, []string{"en"}, "en", &Choice{Language: "de"}, 1},
+		{"chosen before without a name", dubs, []string{"ja"}, "en", &Choice{}, 2},
+		{"chosen before with its name", dubs, []string{"ja"}, "en", &Choice{Language: "en"}, 2},
+		{"the original is tagged", audio("", "jpn", "eng"), []string{"en"}, "en", nil, 2},
+		{"two without a language", audio("jpn", "", ""), []string{"en", "ja"}, "en", nil, 0},
+		{"commentary has none either", commentary, []string{"en"}, "en", nil, 1},
+	} {
+		if got := pick(tc.streams, "audio", tc.want, "", false, tc.memory, tc.original); got != tc.pick {
+			t.Errorf("%s: track %d, want %d", tc.name, got, tc.pick)
+		}
+	}
+}
+
 // The When Evil Lurks remux an English viewer got: Spanish original,
 // Italian dub flagged default, and the only English audio is a commentary.
 // The commentary must not play as the film's audio, and the original beats
