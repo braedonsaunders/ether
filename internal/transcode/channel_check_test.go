@@ -144,7 +144,7 @@ func TestBusyServerKeepsOnlyAPassedCheck(t *testing.T) {
 			m.log = slog.New(slog.DiscardHandler)
 			m.opts.cpuLoad = func() float64 { return tc.load }
 			m.channelCheck.measure = func(context.Context) (ChannelCapability, error) { return storedCheck(tc.speed, ""), nil }
-			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Hour)
 			defer cancel()
 			_, err := m.measureChannels(ctx, func() bool { return true }, func(ChannelCapability) {})
 			if kept := err == nil; kept != tc.kept {
@@ -299,6 +299,18 @@ func TestChannelCheckWaitsForAnUpgrade(t *testing.T) {
 	})
 }
 
+// watchedCheck starts the check of a server on its own disk.
+func watchedCheck(t *testing.T, path string, prepare func(*Manager)) (m *Manager, set func(channelIdentity), stop func()) {
+	m, _, _ = ledgerManager(8)
+	m.log = slog.New(slog.DiscardHandler)
+	set = fakeIdentity(m, channelIdentity{hardware: "card", check: "release 1/nvenc"})
+	m.channelCheck.measure = func(context.Context) (ChannelCapability, error) { return withUHD(storedCheck(8, ""), 2.2), nil }
+	prepare(m)
+	ctx, cancel := context.WithCancel(t.Context())
+	m.StartChannelCheck(ctx, path)
+	return m, set, func() { cancel(); synctest.Wait() }
+}
+
 // A slow or failed 4K part on a busy server is no answer. 1080p counts at once,
 // and 4K is measured again.
 func TestBusyServerMeasuresUHDAgain(t *testing.T) {
@@ -306,60 +318,48 @@ func TestBusyServerMeasuresUHDAgain(t *testing.T) {
 		name     string
 		load     float64
 		doubt    string
-		earlier  bool // an older release already found 4K fast
-		meantime bool // 4K is known while the check repeats
+		meantime bool // 4K is known before the check repeats
 		runs     int64
 	}{
-		{"slow while busy", 100, "1.1x at 4K", false, false, 2},
-		{"failed while busy", 100, "hevc_nvenc: out of memory", false, false, 2},
-		{"slow while busy, after an older pass", 100, "1.1x at 4K", true, true, 2},
-		{"slow while quiet", 5, "1.1x at 4K", false, true, 1},
-		{"a hard limit while busy", 100, "", false, true, 1},
+		{"slow while busy", 100, "1.1x at 4K", false, 2},
+		{"failed while busy", 100, "hevc_nvenc: out of memory", false, 2},
+		{"slow while quiet", 5, "1.1x at 4K", true, 1},
+		{"a hard limit while busy", 100, "", true, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "channel-capability.json")
-				if tc.earlier {
-					if err := WriteCapabilityCache(path, channelCheckFormat, fmt.Sprintf("card/channel-%d", channelCheckVersion), withUHD(storedCheck(9, "release 1"), 2.4)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				m, _, _ := ledgerManager(8)
-				m.log = slog.New(slog.DiscardHandler)
 				var quiet atomic.Bool
-				m.opts.cpuLoad = func() float64 {
-					if quiet.Load() {
-						return 5
+				m, _, stop := watchedCheck(t, path, func(m *Manager) {
+					m.opts.cpuLoad = func() float64 {
+						if quiet.Load() {
+							return 5
+						}
+						return tc.load
 					}
-					return tc.load
-				}
-				id := channelIdentity{hardware: "card", check: "release 2"}
-				m.channelCheck.identity = func() channelIdentity { return id }
-				m.channelCheck.measure = func(context.Context) (ChannelCapability, error) {
-					c := storedCheck(9, "")
-					if m.channelCheck.runs.Load() == 1 {
-						c.uhdDoubt = tc.doubt
-						return c, nil
+					m.channelCheck.measure = func(context.Context) (ChannelCapability, error) {
+						c := storedCheck(9, "")
+						if m.channelCheck.runs.Load() == 1 {
+							c.uhdDoubt = tc.doubt
+							return c, nil
+						}
+						return withUHD(c, 2.3), nil
 					}
-					return withUHD(c, 2.3), nil
-				}
-				done := make(chan bool)
-				go func() { done <- m.settleChannelCheck(t.Context(), path, id, false) }()
-				synctest.Wait()
+				})
+				defer stop()
+				time.Sleep(channelBusyPatience + time.Minute)
 				c, ok := m.ChannelCapability()
 				if verdict, _ := c.Judge("h264", 1080); !ok || verdict != ChannelFast || c.UHDChecked() != tc.meantime {
 					t.Errorf("in the meantime: %+v", c)
 				}
-				if verdict, _ := c.Judge("hevc", 2160); (verdict == ChannelFast) != tc.earlier {
+				if verdict, _ := c.Judge("hevc", 2160); verdict == ChannelFast {
 					t.Errorf("in the meantime 4K is judged %v", verdict)
 				}
 				quiet.Store(true)
-				if !<-done || m.channelCheck.runs.Load() != tc.runs {
-					t.Fatalf("%d checks, want %d", m.channelCheck.runs.Load(), tc.runs)
-				}
+				time.Sleep(channelRecheckAfter)
 				_, stored, err := ReadCapabilityCache[ChannelCapability](path, channelCheckFormat)
-				if err != nil || !stored.UHDChecked() || stored.Checked != "release 2" {
-					t.Fatalf("stored %+v, %v", stored, err)
+				if err != nil || !stored.UHDChecked() || stored.Checked != "release 1/nvenc" || m.channelCheck.runs.Load() != tc.runs {
+					t.Fatalf("stored %+v, %v after %d checks, want %d", stored, err, m.channelCheck.runs.Load(), tc.runs)
 				}
 				if verdict, _ := stored.Judge("hevc", 2160); (verdict == ChannelFast) != (tc.runs == 2) {
 					t.Errorf("4K ends as %v", verdict)
@@ -369,91 +369,102 @@ func TestBusyServerMeasuresUHDAgain(t *testing.T) {
 	}
 }
 
-// A server that other programs keep busy keeps its 1080p answer and stops trying
-// for now.
-func TestNeverQuietServerStopsMeasuringUHD(t *testing.T) {
+// A server that other programs always keep busy is measured after an hour, then
+// again after ten minutes at the soonest and more and more rarely.
+func TestBusyServerIsMeasuredRarely(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "channel-capability.json")
-		m, _, _ := ledgerManager(8)
-		m.log = slog.New(slog.DiscardHandler)
-		m.opts.cpuLoad = func() float64 { return 100 }
-		id := channelIdentity{hardware: "card", check: "release 1"}
-		m.channelCheck.identity = func() channelIdentity { return id }
-		m.channelCheck.measure = func(context.Context) (ChannelCapability, error) {
-			c := storedCheck(9, "")
-			c.uhdDoubt = "1.1x at 4K"
-			return c, nil
+		begin := time.Now()
+		var at []time.Duration
+		start := func(release string) func() {
+			_, _, stop := watchedCheck(t, path, func(m *Manager) {
+				fakeIdentity(m, channelIdentity{hardware: "card", check: release + "/nvenc"})
+				m.opts.cpuLoad = func() float64 { return 100 }
+				m.channelCheck.measure = func(context.Context) (ChannelCapability, error) {
+					at = append(at, time.Since(begin))
+					c := storedCheck(9, "")
+					c.uhdDoubt = "1.1x at 4K"
+					return c, nil
+				}
+			})
+			return stop
 		}
-		if !m.settleChannelCheck(t.Context(), path, id, false) || m.channelCheck.runs.Load() != uhdTries {
-			t.Fatalf("%d checks, want %d", m.channelCheck.runs.Load(), uhdTries)
+		stop := start("release 1")
+		time.Sleep(6 * time.Hour)
+		if len(at) < 2 || len(at) > 5 || at[0] < channelBusyPatience {
+			t.Errorf("checked at %v", at)
+		}
+		time.Sleep(3 * 24 * time.Hour)
+		stop()
+		for i := 1; i < len(at); i++ {
+			if gap := at[i] - at[i-1]; gap < channelRecheckAfter || i > 7 && gap < channelRecheckMost {
+				t.Errorf("check %d came %v after the one before", i+1, gap)
+			}
+		}
+		if len(at) > 18 || at[len(at)-1] < 2*24*time.Hour {
+			t.Errorf("checked at %v", at)
 		}
 		if _, stored, err := ReadCapabilityCache[ChannelCapability](path, channelCheckFormat); err != nil || stored.UHDChecked() || len(stored.Tiers) != 1 {
-			t.Fatalf("stored %+v, %v", stored, err)
+			t.Errorf("stored %+v, %v", stored, err)
 		}
 	})
 }
 
-// Someone is always watching. After a minute the check runs beside them, at low
-// priority. A pass counts, a poor result is tried again later.
-func TestChannelCheckEndsBesideViewers(t *testing.T) {
-	for name, tc := range map[string]struct {
-		uhd      float64
-		starting string // how a film starts during the first try
-		runs     int64
-	}{
-		"fast enough":                  {2.2, "", 1},
-		"a film starts":                {2.2, "converted", 2},
-		"a film starts as the file is": {2.2, "original", 2},
-		"slow beside viewers":          {1.1, "", 2},
-	} {
-		t.Run(name, func(t *testing.T) {
+// Nothing is measured while somebody watches. A running check ends when a film
+// begins, converted or not, and rests. The owner's Re-test runs
+// beside viewers, after a minute without a quiet moment.
+func TestNoChannelCheckWhileSomebodyWatches(t *testing.T) {
+	for _, how := range []string{"converted", "original"} {
+		t.Run(how, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				path := filepath.Join(t.TempDir(), "channel-capability.json")
-				m, _, _ := ledgerManager(8)
-				m.log = slog.New(slog.DiscardHandler)
-				m.opts.hardwareProbeIdle = func() bool { return false }
-				fakeIdentity(m, channelIdentity{hardware: "card", check: "release 1"})
-				begin := time.Now()
-				var opening atomic.Bool
-				m.channelCheck.measure = func(ctx context.Context) (ChannelCapability, error) {
-					if opening.Load() {
-						t.Error("the check ran while a film was being opened")
-					}
-					if !besideViewers(ctx) || time.Since(begin) < quietPatience {
-						t.Errorf("the check ran beside viewers after %v without care", time.Since(begin))
-					}
-					c := storedCheck(8, "")
-					if m.channelCheck.runs.Load() == 1 {
-						if tc.starting != "" {
-							if tc.starting == "original" {
-								opened := m.PlayStarts()
-								time.AfterFunc(time.Minute, func() { opening.Store(false); opened() })
-								opening.Store(true)
-							} else {
-								vaapiCalibration.beginEncode()()
+				var watching atomic.Bool
+				watching.Store(true)
+				m, set, stop := watchedCheck(t, filepath.Join(t.TempDir(), "channel-capability.json"), func(m *Manager) {
+					m.opts.hardwareProbeIdle = func() bool { return !watching.Load() }
+					m.channelCheck.measure = func(ctx context.Context) (ChannelCapability, error) {
+						if m.channelCheck.runs.Load() == 1 {
+							switch how {
+							case "converted":
+								defer vaapiCalibration.beginEncode()()
+							case "original":
+								defer m.PlayStarts()()
 							}
-							if ctx.Err() == nil {
-								t.Error("a film that starts does not end the check")
+							select {
+							case <-ctx.Done():
+							case <-time.After(time.Minute):
+								t.Error("the check goes on")
 							}
-							return c, ctx.Err()
+							return ChannelCapability{}, ctx.Err()
 						}
-						if tc.uhd < ChannelSpeedNeeded {
-							c.uhdDoubt = "1.1x at 4K"
-							return c, nil
-						}
+						return withUHD(storedCheck(8, ""), 2.2), nil
 					}
-					return withUHD(c, 2.2), nil
+				})
+				defer stop()
+				time.Sleep(7 * 24 * time.Hour)
+				if n := m.channelCheck.runs.Load(); n != 0 {
+					t.Fatalf("%d checks while somebody watched", n)
 				}
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				m.StartChannelCheck(ctx, path)
-				time.Sleep(20 * time.Minute)
-				c, ok := m.ChannelCapability()
-				if verdict, _ := c.Judge("hevc", 2160); !ok || verdict != ChannelFast || m.channelCheck.runs.Load() != tc.runs {
-					t.Fatalf("after 20 minutes: %+v, %d checks, want %d", c, m.channelCheck.runs.Load(), tc.runs)
+				watching.Store(false)
+				time.Sleep(channelCheckWait + 5*time.Second)
+				watching.Store(false)
+				time.Sleep(channelRecheckAfter - channelCheckWait - 10*time.Second)
+				if n := m.channelCheck.runs.Load(); n != 1 {
+					t.Fatalf("%d checks, and the first was disturbed", n)
 				}
-				cancel()
-				synctest.Wait()
+				time.Sleep(2 * channelCheckWait)
+				if c, _ := m.ChannelCapability(); !c.UHDChecked() || m.channelCheck.runs.Load() != 2 {
+					t.Fatalf("after the rest: %+v, %d checks", c, m.channelCheck.runs.Load())
+				}
+				watching.Store(true)
+				set(channelIdentity{hardware: "card", check: "release 1/nvenc", epoch: 1})
+				time.Sleep(quietPatience - time.Second)
+				if n := m.channelCheck.runs.Load(); n != 2 {
+					t.Fatalf("%d checks beside a viewer at once", n)
+				}
+				time.Sleep(channelCheckWait + 5*time.Second)
+				if n := m.channelCheck.runs.Load(); n != 3 {
+					t.Fatalf("%d checks after Re-test, want 3", n)
+				}
 			})
 		})
 	}
@@ -465,7 +476,6 @@ func TestChannelCheckKeepsAskingWhileFilmsStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, _, _ := ledgerManager(8)
 		m.log = slog.New(slog.DiscardHandler)
-		m.opts.hardwareProbeIdle = func() bool { return false }
 		fakeIdentity(m, channelIdentity{hardware: "card", check: "release 1"})
 		m.channelCheck.measure = func(context.Context) (ChannelCapability, error) { return withUHD(storedCheck(8, ""), 2.2), nil }
 		ctx, cancel := context.WithCancel(t.Context())
@@ -503,7 +513,7 @@ func TestUnfinishedChannelCheckIsRepeated(t *testing.T) {
 		defer cancel()
 		m.StartChannelCheck(ctx, filepath.Join(t.TempDir(), "channel-capability.json"))
 		time.Sleep(3 * 24 * time.Hour)
-		if n := m.channelCheck.runs.Load(); n < 5*4 || n > 20*4 {
+		if n := m.channelCheck.runs.Load(); n < 10 || n > 20 {
 			t.Fatalf("%d tries in three days", n)
 		}
 		works.Store(true)
