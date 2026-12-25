@@ -245,6 +245,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	storedArms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm)
 	countArms := consolidateSingleTermPostings(parseSearchQuery(query), rootNameArms(storedArms))
 	storedArms = childArmsBelowRoots(storedArms)
+	if storedArms, countArms, err = c.seekRootPostings(ctx, storedArms, countArms); err != nil {
+		return page, err
+	}
 	storedSource := c.renderStoredPostingRanks(ctx, countArms, "", nil, 0, true)
 	var postingPolicy string
 	var postingPolicyArgs []any

@@ -29,6 +29,9 @@ type storedPostingArm struct {
 	// for them alone).
 	rootNames bool
 	child     bool
+	// roots: the arm asks for films and shows, and nearly all of its list is
+	// seasons and episodes (seekRootPostings).
+	roots bool
 }
 
 // storedArmFilter is what an arm asks of each posting beyond its gram. It
@@ -936,6 +939,23 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 		tailSQL := strings.Join(tailWhere, " AND ")
 		columns := "SELECT " + key + " AS key," + name + " AS name_rank," + score + " AS score"
 		gramPred, gramBind := arm.gramWhere("p")
+		if arm.roots {
+			list := storedPostingDriver(arm)
+			roots := "SELECT * FROM (" + columns + " FROM (" + rootPostings + ") p" + join + " WHERE " + tailSQL
+			args = append(args, list, list, list)
+			args = append(args, tailArgs...)
+			if arm.gramEnd != "" {
+				inRange, bind := arm.gramWhere("x")
+				roots += " AND EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=p.key AND " + inRange + " LIMIT 1 OFFSET 0)"
+				args = append(args, bind...)
+			}
+			if !count && prefix > 0 {
+				roots += " ORDER BY score DESC,key LIMIT ?"
+				args = append(args, prefix)
+			}
+			chunks = append(chunks, roots+") AS posting_roots")
+			continue
+		}
 		if count || prefix <= 0 {
 			args = append(args, gramBind...)
 			args = append(args, tailArgs...)
