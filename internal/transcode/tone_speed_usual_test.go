@@ -96,9 +96,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		s.decode.running = true // finds out how the card converts HDR
 		pass(s, time.Hour)
 		want(t, s, 0, 0)
-		s.decode.running, s.syncing = false, true
-		pass(s, time.Hour)
-		s.syncing, s.upgrading = false, true
+		s.decode.running, s.upgrading = false, true
 		pass(s, time.Hour)
 		s.upgrading = false
 		limit := debug.SetMemoryLimit(usualMemory - 1)
@@ -110,6 +108,30 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		want(t, s, 6, 6)
 		pass(s, time.Hour)
 		want(t, s, 6, 6)
+	})
+	run("beside the first catalogue sync", func(t *testing.T, s *server) {
+		// The first film may begin long before the sync has ended.
+		s.syncing, s.load = true, 100
+		pass(s, time.Minute)
+		want(t, s, 6, 6)
+	})
+	run("a slow answer beside the first catalogue sync", func(t *testing.T, s *server) {
+		s.syncing, s.took = true, 4*time.Second
+		pass(s, 5*time.Minute)
+		want(t, s, 0, 2) // says nothing about the card
+		s.syncing, s.took = false, time.Second
+		pass(s, time.Minute) // measured again at once, not after its rest
+		want(t, s, 6, 8)
+	})
+	run("a slow server is known as one after the sync", func(t *testing.T, s *server) {
+		s.syncing, s.took = true, 4*time.Second
+		pass(s, 5*time.Minute)
+		s.syncing = false
+		pass(s, 5*time.Minute)
+		info := mustParse(t, "mkv_hevc_hdr10.json")
+		if height, _ := vaapiToneMapCapForState(s.currentHardware(), info, core.Decision{ToneMap: true, VideoCodec: "h264", MaxHeight: 1080}); height == 0 || height > 720 {
+			t.Fatalf("a card that is too slow may play HDR at %dp", height)
+		}
 	})
 	run("after an update", func(t *testing.T, s *server) {
 		// The rows of the version before get their new keys after the first read.

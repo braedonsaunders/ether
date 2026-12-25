@@ -18,6 +18,7 @@ type usualSpeeds struct {
 	waited  int    // passes spent waiting for the processor
 	waits   string // the reason in the log
 	rests   map[vaapiSpeedKey]usualRest
+	synced  bool // the first catalogue sync was seen running
 }
 
 // usualRest puts off a speed that could not be measured, longer each time.
@@ -54,7 +55,12 @@ func (c *vaapiSpeedCache) wantUsual() {
 
 // nextUsual is the next of these speeds to measure, if one is missing.
 func (c *vaapiSpeedCache) nextUsual() (vaapiSpeedKey, bool) {
+	syncing := c.firstSyncRuns()
 	c.mu.Lock()
+	if c.usual.synced && !syncing {
+		clear(c.usual.rests) // it was in the way; now an answer counts
+	}
+	c.usual.synced = syncing
 	keys, running := c.usual.keys, c.usual.running
 	c.mu.Unlock()
 	if running {
@@ -87,13 +93,18 @@ func (e *vaapiSpeedEntry) finished() bool {
 	}
 }
 
+// firstSyncRuns reports a new server's first catalogue sync. The measurement does not
+// wait for it: it can take an hour, and the first film comes sooner. It counts as other
+// work that holds the processor, so only a sufficient speed is kept.
+func (c *vaapiSpeedCache) firstSyncRuns() bool {
+	return c.m.opts.firstSync != nil && c.m.opts.firstSync()
+}
+
 // usualWaitsFor says why a measurement that nobody waits for may not begin now.
 func (c *vaapiSpeedCache) usualWaitsFor() string {
 	switch m := c.m; {
 	case !m.channelCheckAllowed():
 		return "the database is being updated"
-	case m.opts.firstSync != nil && m.opts.firstSync():
-		return "the first catalogue sync runs"
 	case hoststat.OptionalMemoryLimit() < usualMemory:
 		return "Ether may not use enough memory"
 	}
@@ -128,7 +139,7 @@ func (c *vaapiSpeedCache) checkUsual() {
 		c.usualWaits(reason)
 		return
 	}
-	if c.m.busyForCheck() {
+	if c.m.busyForCheck() && !c.firstSyncRuns() {
 		c.mu.Lock()
 		c.usual.waited++
 		waits := c.usual.waited < usualWaitsMost
@@ -177,7 +188,7 @@ func (c *vaapiSpeedCache) measureUsual(key vaapiSpeedKey) {
 		return
 	}
 	// The wait may have been long.
-	busy, reason := m.busyForCheck(), c.usualWaitsFor()
+	busy, reason := m.busyForCheck() || c.firstSyncRuns(), c.usualWaitsFor()
 	if reason != "" || !m.currentHardwareContains(c.state()) {
 		endTurn()
 		finish()
@@ -198,7 +209,7 @@ func (c *vaapiSpeedCache) measureUsual(key vaapiSpeedKey) {
 		return
 	}
 	// Other work can only lower the speed: a pass counts, a poor result does not.
-	busy = busy || c.usualWaitsFor() != ""
+	busy = busy || c.firstSyncRuns() || c.usualWaitsFor() != ""
 	if err == nil && busy && !result.realTime(false) {
 		err = fmt.Errorf("%.2fx on the processor and %.2fx on the card beside other work", result.cpu, result.gpu)
 	}
