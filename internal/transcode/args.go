@@ -480,12 +480,13 @@ func appendSoftSubtitleOutput(args []string, s runSpec) []string {
 // leaves its HDR10 or SDR base as it is, byte for byte. HEVC carries the layer in
 // NAL units of two types of its own. dovi_rpu also reads all the others, and refuses
 // every keyframe of a film whose buffering period names a decoder model that its
-// SPS does not have (#1941): then no segment ever begins. Only Matroska needs it
-// all the same, whose muxer would go on writing the Dolby Vision record.
-func stripDolbyVisionFilter(container string, v *core.StreamInfo) string {
+// SPS does not have (#1941): then no segment ever begins. Only a whole Matroska file
+// needs it all the same, whose muxer would go on writing the Dolby Vision record; from
+// a header of its own Ether takes the record out (stripMatroskaDolbyVision).
+func stripDolbyVisionFilter(s runSpec, v *core.StreamInfo) string {
 	const units = "filter_units=remove_types=62|63"
 	switch {
-	case v.Codec == "hevc" && container != ContainerMatroska:
+	case v.Codec == "hevc" && (s.Decision.Container != ContainerMatroska || s.matroskaHeaderFile()):
 		return units
 	case v.DolbyVisionProfile == 7:
 		// Older versions of dovi_rpu remove the trailing RPU only.
@@ -960,7 +961,7 @@ func buildCodecArgs(s runSpec) []string {
 				mp4Sets = ""
 			}
 			if d.StripDolbyVision {
-				filter := stripDolbyVisionFilter(d.Container, v)
+				filter := stripDolbyVisionFilter(s, v)
 				if ps := matroskaCopyParameterSets(d, v); ps != "" {
 					filter += "," + ps
 				}

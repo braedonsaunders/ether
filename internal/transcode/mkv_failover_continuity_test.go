@@ -187,7 +187,7 @@ func TestMatroskaHLSRepeatsParameterSetsInBand(t *testing.T) {
 	copyFMP4.Container = ContainerFMP4
 	mustNotContain(t, buildArgs(baseSpec(info, copyFMP4)), "mp4toannexb", "dump_extra")
 
-	// The profile 7 base-layer chain is unchanged; parameter sets follow it.
+	// The parameter sets follow the profile 7 base layer.
 	dv := mustParse(t, "mkv_dv_p8.json")
 	dv.Video().HEVCParameterSets = true
 	dv.Video().DolbyVisionProfile = 7
@@ -195,7 +195,7 @@ func TestMatroskaHLSRepeatsParameterSetsInBand(t *testing.T) {
 	caps := appleTV
 	caps.HLSContainers = []string{ContainerMatroska}
 	d := Decide(dv, caps, allow(), Policy{})
-	mustContain(t, buildArgs(baseSpec(dv, d)), "-c:v copy -bsf:v dovi_rpu=strip=1,filter_units=remove_types=62|63,hevc_mp4toannexb")
+	mustContain(t, buildArgs(baseSpec(dv, d)), "-c:v copy -bsf:v filter_units=remove_types=62|63,hevc_mp4toannexb")
 
 	encode := core.Decision{Kind: core.DecisionTranscode, Container: ContainerMatroska, VideoCodec: "hevc", MaxHeight: 1080, AudioStream: 1, AudioCopy: true}
 	args := buildArgs(baseSpec(info, encode))

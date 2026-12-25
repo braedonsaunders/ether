@@ -2,9 +2,12 @@ package transcode
 
 import (
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -76,5 +79,81 @@ func TestStripDolbyVisionKeepsEveryKeyframe(t *testing.T) {
 		if bytes.Contains([]byte(left), []byte{0, 0, 1, rpu << 1, 1}) {
 			t.Errorf("%s: the Dolby Vision layer is still there", container)
 		}
+	}
+	// Plex on Android gets Matroska with a header of its own.
+	probed, err := e.m.Probe(t.Context(), e.url("layer.mkv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := probed.Video()
+	v.DolbyVision, v.DolbyVisionProfile, v.DolbyVisionCompatibilityID = true, 8, 1
+	hs, err := e.m.StartHLS(t.Context(), core.HLSRequest{SessionID: "it-dv-matroska", InputURL: e.url("layer.mkv"), Info: *probed,
+		Decision: core.Decision{Kind: core.DecisionRemux, Container: ContainerMatroska, VideoCopy: true, AudioStream: -1, SubtitleStream: -1, StripDolbyVision: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	played := filepath.Join(e.dir, "played.mkv")
+	if err := os.WriteFile(played, append(fetch(t, hs, InitSegment), fetch(t, hs, 0)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if flags := run(e.ffprobe, "-v", "error", "-show_entries", "packet=flags", "-of", "csv=p=0", played); !strings.HasPrefix(flags, "K") {
+		t.Errorf("Matroska does not begin with a keyframe: %q", flags)
+	}
+}
+
+// The header loses its Dolby Vision record and nothing else: every other element
+// keeps its place, and the checksum of the tracks fits again.
+func TestMatroskaHeaderLosesItsDolbyVisionRecord(t *testing.T) {
+	record := func(kind string) []byte {
+		return rawElement(mkvAddMapping, rawElement(0x41a4, []byte("Dolby Vision configuration")), rawElement(mkvAddIDType, []byte(kind)), rawElement(mkvAddIDExtra, make([]byte, 24)))
+	}
+	header := func(kinds ...string) []byte {
+		entry := [][]byte{rawUint(0xd7, 1), rawElement(0x86, []byte("V_MPEGH/ISO/HEVC"))}
+		for _, kind := range kinds {
+			entry = append(entry, record(kind))
+		}
+		entry = append(entry, rawElement(0xe0, rawUint(0xb0, 3840)))
+		rest := bytes.Join([][]byte{rawElement(mkvTrackEntry, entry...), rawElement(mkvTrackEntry, rawUint(0xd7, 2))}, nil)
+		sum := binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(rest))
+		tracks := rawElement(mkvTracks, rawElement(mkvCRC32, sum), rest)
+		return slices.Concat(rawElement(0x1a45dfa3, rawUint(0x4286, 1)), []byte{0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, rawElement(0x1549a966, rawUint(0x2ad7b1, 1e6)), tracks)
+	}
+	for _, tc := range []struct {
+		kinds []string
+		want  bool
+	}{{nil, false}, {[]string{"hdr1"}, false}, {[]string{"dvcC"}, true}, {[]string{"dvvC", "hdr1", "hvcE"}, true}} {
+		before := header(tc.kinds...)
+		after := bytes.Clone(before)
+		found, err := voidDolbyVisionRecords(after)
+		if err != nil || found != tc.want || len(after) != len(before) {
+			t.Fatalf("%v: found %v, %d of %d bytes, %v", tc.kinds, found, len(after), len(before), err)
+		}
+		if !tc.want {
+			if !bytes.Equal(before, after) {
+				t.Errorf("%v: changed a header without the record", tc.kinds)
+			}
+			continue
+		}
+		for _, gone := range []string{"dvcC", "dvvC", "hvcE", "Dolby"} {
+			// What is not Dolby's stays with its name.
+			if bytes.Count(after, []byte(gone)) > 0 && !(gone == "Dolby" && slices.Contains(tc.kinds, "hdr1")) {
+				t.Errorf("%v: %s is still there", tc.kinds, gone)
+			}
+		}
+		if slices.Contains(tc.kinds, "hdr1") && !bytes.Contains(after, []byte("hdr1")) {
+			t.Errorf("%v: another record is gone", tc.kinds)
+		}
+		at := bytes.Index(after, []byte{0x16, 0x54, 0xae, 0x6b})
+		_, body, _, err := ebmlElement(bytes.NewReader(after), int64(at), int64(len(after)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := binary.LittleEndian.Uint32(after[body+2:]), crc32.ChecksumIEEE(after[body+6:]); got != want {
+			t.Errorf("%v: checksum %08x, want %08x", tc.kinds, got, want)
+		}
+	}
+	whole := header("dvcC")
+	if _, err := voidDolbyVisionRecords(whole[:len(whole)-20]); err == nil {
+		t.Error("a header that ends early is no header")
 	}
 }

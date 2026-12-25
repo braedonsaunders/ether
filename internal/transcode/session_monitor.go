@@ -562,6 +562,10 @@ func (s *Session) noteInitLocked(r *run, t int) error {
 	if err != nil {
 		return nil
 	}
+	if err := r.stripMatroskaDolbyVision(filepath.Join(s.dir, rel)); err != nil {
+		// Most players play on with the record there. A start is worth more.
+		s.log.Warn("the Matroska header keeps its Dolby Vision record", "run", r.seq, "err", err)
+	}
 	if err := s.holdInitEditsLocked(r, t, rel); err != nil {
 		return err
 	}

@@ -540,6 +540,7 @@ type run struct {
 	planEnd            int       // first segment NOT produced by this run (mode change); -1 none
 	track              int       // session track (HLS rung / DASH video rep) encoded
 	dvInit             dv81Init  // profile conversion state owned by the output watcher
+	headerStripped     bool      // Matroska header without its Dolby Vision record
 	initConfigured     bool      // fMP4 init checked (and completed) for decoder configuration
 	initHeld           bool      // fMP4 init waits for its first audio frame (logged once)
 
