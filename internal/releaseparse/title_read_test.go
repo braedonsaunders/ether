@@ -16,21 +16,22 @@ func TestTitlesReadOnce(t *testing.T) {
 		{"Glass Harbour II", "Glass Harbour 2", yes}, {"Seven", "7", yes}, {"Seven Harbours", "7 Harbours", no}, {"Harbour Seven", "Harbour 7", yes}, {"Eighty-Six", "86", yes}, {"Harbour V", "Harbour 5", yes}, {"V", "5", no},
 		{"Moss Part One", "Moss Pt 1", yes}, {"Mister Moss", "Mr. Moss", no}, {"Dear Mister Moss", "Dear Mr. Moss", yes},
 		// Words that are joined or not.
-		{"Moss-Man", "MossMan", yes}, {"M.O.S.S.", "MOSS", yes}, {"M*O*S*S", "Moss", yes}, {"L.A. Harbour", "LA Harbour", yes}, {"U P", "Up", yes}, {"Copper & Moss", "Copper and Moss", yes}, {"Room One", "RoomOne", yes}, {"Room One", "Room1", no},
+		{"Moss-Man", "MossMan", yes}, {"M.O.S.S.", "MOSS", yes}, {"M*O*S*S", "Moss", yes}, {"L.A. Harbour", "LA Harbour", yes}, {"U P", "Up", yes}, {"Copper & Moss", "Copper and Moss", yes}, {"Room One", "RoomOne", yes}, {"Room One", "Room1", no}, {"A 1", "A1", no}, {"AB 1", "AB1", yes},
 		// A country.
 		{"The Harbour (UK)", "The Harbour", yes}, {"Harbour US", "Harbour USA", no}, {"Harbour UK", "Harbour US", no}, {"US", "Harbour US", no}, {"Harbour II US", "Harbour 2", yes},
 		// Two names in one.
-		{"Glass Harbour AKA The Paper Moon", "Paper Moon", yes}, {"Glass.Harbour.A.K.A.Paper.Moon", "Glass Harbour", yes}, {"Glass Harbour AKA Paper Moon", "Paper Moon AKA Tin Rider", yes}, {"Glass Harbour AKA Paper Moon", "Tin Rider", no},
-		{"Стеклянная гавань / Glass Harbour", "Glass Harbour", yes}, {"Стеклянная гавань / Glass Harbour", "Стеклянная гавань", yes}, {"Glass / Harbour", "Glass", no}, {"Glass / Harbour", "Glass Harbour", yes}, {"星の森 / Forest of Stars", "Forest of Stars", yes}, {"Стеклянная / гавань", "гавань", no},
+		{"Glass Harbour AKA The Paper Moon", "Paper Moon", yes}, {"Glass.Harbour.A.K.A.Paper.Moon", "Glass Harbour", yes}, {"Glass Harbour AKA Paper Moon", "Paper Moon AKA Tin Rider", yes}, {"Glass Harbour AKA Paper Moon", "Tin Rider", no}, {"Glass Harbour A K A Paper Moon", "Glass Harbour", yes},
+		{"Стеклянная гавань / Glass Harbour", "Glass Harbour", yes}, {"Стеклянная гавань / Glass Harbour", "Стеклянная гавань", yes}, {"Glass / Harbour", "Glass", no}, {"Glass / Harbour", "Glass Harbour", yes}, {"星の森 / Forest of Stars", "Forest of Stars", yes}, {"Стеклянная / гавань", "гавань", no}, {"나무 바다 / Tree Sea", "Tree Sea", yes}, {"ガラス / Glass", "Glass", yes}, {"の / Glass", "Glass", yes},
 		// Other letters.
-		{"Марс", "Mars", yes}, {"Ёлка", "Елка", yes}, {"Ёлка", "Yolka", yes}, {"Ёлка", "Elka", yes}, {"Ёлка", "Yelka", no}, {"Марс 2", "Mars II", yes}, {"Марс 2", "Mars", no}, {"Hafen für Glas", "Hafen fur Glas", yes},
-		{"나무 바다", "Namu Bada", yes}, {"나무 바다", "나무바다", yes}, {"나무 바다", "Namu", no}, {"ㄱ", "g", no},
+		{"Марс", "Mars", yes}, {"Ёлка", "Елка", yes}, {"Ёлка", "Yolka", yes}, {"Ёлка", "Elka", yes}, {"Ёлка", "Yelka", no}, {"Марс 2", "Mars II", yes}, {"Марс 2", "Mars", no}, {"Hafen für Glas", "Hafen fur Glas", yes}, {"Йолка", "Ёлка", yes}, {"ъ", "ь", no}, {"ъ", "Mars", no},
+		{"나무 바다", "Namu Bada", yes}, {"나무 바다", "나무바다", yes}, {"나무 바다", "Namu", no}, {"ㄱ", "g", no}, {"나무 ㄱ", "Namu ㄱ", no}, {"한국어", "한구거", yes}, {"나무 Bada", "Namu 바다", yes},
 		// What stands before or behind the name.
-		{"Commander Moss or: How the Harbour Froze", "Commander Moss", yes}, {"Moss or (The Harbour)", "Moss", no}, {"Commander Moss: The Harbour", "Commander Moss", no}, {"Commander Moss or: One", "Commander Moss or: Two", no},
+		{"Commander Moss or: How the Harbour Froze", "Commander Moss", yes}, {"Moss or (The Harbour)", "Moss", no}, {"Commander Moss or (The Harbour)", "Commander Moss", yes}, {"Commander Moss: The Harbour", "Commander Moss", no}, {"Commander Moss or: One", "Commander Moss or: Two", no},
 		{"Tom Kestrel's Paper Harbour", "Paper Harbour", yes}, {"tom kestrel's Paper Harbour", "Paper Harbour", no}, {"The Kestrel's Paper Harbour", "Paper Harbour", no}, {"Tom Kestrel's Moss", "Moss", no}, {"Tom Kestrel’s Paper Harbour", "Ann Moss's Paper Harbour", yes},
+		{"김나무의 푸른바다 여행", "푸른바다 여행", yes}, {"당신의 푸른바다 여행", "푸른바다 여행", no},
 		// The initials of a subtitle.
 		{"Copper & Moss: Old Harbour Patrol", "Copper and Moss OHP", series}, {"Copper & Moss: Old Harbour Patrol", "Copper & Moss: OHP", series}, {"Copper & Moss: Harbour Patrol", "Copper and Moss HP", no}, {"Copper & Moss: Old Harbour Patrol", "Copper and Moss", no},
-		{"Copper: 2 Harbour Patrol", "Copper 2HP", no}, {"Марс: Old Harbour Patrol", "Mars OHP", series}, {"Tom Kestrel's Copper Moss: Old Harbour Patrol", "Copper Moss OHP", series},
+		{"Copper: 2 Harbour Patrol", "Copper 2HP", no}, {"Copper: Альфа Бета Гамма", "Copper", no}, {"Марс: Old Harbour Patrol", "Mars OHP", series}, {"Tom Kestrel's Copper Moss: Old Harbour Patrol", "Copper Moss OHP", series},
 	}
 	for _, tc := range pairs {
 		for _, way := range [][2]string{{tc.a, tc.b}, {tc.b, tc.a}} {

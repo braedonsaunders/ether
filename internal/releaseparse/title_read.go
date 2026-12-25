@@ -7,20 +7,25 @@ import (
 )
 
 // titleRead is a title with what TitlesMatch compares of it, each made once. So one title
-// can be compared with very many. It is not safe for concurrent use.
+// can be compared with very many. Comparing fills it in, also as the other side, and so one
+// must stay with one goroutine.
 type titleRead struct {
 	raw, norm string
-	filled    bool // what follows is there
+	// filled and filledMore: what follows is there. The second part is not needed for most
+	// pairs that match.
+	filled, filledMore bool
 
 	canon, joined string // the canonical words with a space between, and norm without
 	region        string // canon without the country at its end, "" without one
+
 	// more: there is anything of the rest, which few titles have.
 	more, cyrillic, hangul bool
 	dual, aka              []*titleRead // the parts of a double name
 	subtitled, credited    *titleRead   // without an alternate title behind it, or a person's name before it
 
-	latin [2]*titleRead // from Russian; the second one writes yo as e
-	roman *titleRead    // from Hangul
+	latin   [2]*titleRead // from Russian; the second one writes yo as e
+	roman   *titleRead    // from Hangul
+	unRoman bool          // which leaves letters of it that are no syllables
 	// initials has those of the subtitle in its place; nil when there is none for it.
 	initials     *titleRead
 	initialsMade bool
@@ -47,6 +52,13 @@ func (t *titleRead) fill() {
 	if last := len(words) - 1; last > 0 && regionalSuffixes[words[last]] != "" {
 		t.region = strings.Join(words[:last], " ")
 	}
+}
+
+func (t *titleRead) fillMore() {
+	if t.filledMore {
+		return
+	}
+	t.filledMore = true
 	t.cyrillic, t.hangul = strings.ContainsAny(t.raw, russianLetters), containsHangul(t.raw)
 	// Tracker dual titles pair a non-Latin original (Cyrillic/Hangul/CJK) with
 	// a Latin title. Keep slashes in ordinary titles ("Face / Off") meaningful.
@@ -55,7 +67,7 @@ func (t *titleRead) fill() {
 	}) && strings.ContainsFunc(t.raw, func(r rune) bool { return unicode.In(r, unicode.Latin) }) {
 		t.dual = readTitles(strings.Split(t.raw, " / "))
 	}
-	t.aka = readTitles(splitAKA(t.raw))
+	t.aka = readTitles(splitNormalAKA(t.norm))
 	if stem := subtitlePrefix(t.raw); stem != "" {
 		t.subtitled = readTitle(stem)
 	}
@@ -94,6 +106,7 @@ func (t *titleRead) fromHangul() *titleRead {
 		if roman := transliterateHangul(t.raw); roman != t.raw {
 			t.roman = readTitle(roman)
 		}
+		t.unRoman = containsHangul(t.roman.raw)
 	}
 	return t.roman
 }
@@ -122,6 +135,8 @@ func (t *titleRead) matches(o *titleRead) bool {
 	if t.region != "" && t.region == o.canon || o.region != "" && o.region == t.canon {
 		return true
 	}
+	t.fillMore()
+	o.fillMore()
 	return (t.more || o.more) && t.matchesMore(o)
 }
 
@@ -138,9 +153,7 @@ func (t *titleRead) matchesMore(o *titleRead) bool {
 	}
 	if t.hangul || o.hangul {
 		rt, ro := t.fromHangul(), o.fromHangul()
-		rt.fill()
-		ro.fill()
-		if !rt.hangul && !ro.hangul && rt.matches(ro) {
+		if !t.unRoman && !o.unRoman && rt.matches(ro) {
 			return true
 		}
 	}

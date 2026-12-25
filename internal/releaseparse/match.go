@@ -308,8 +308,10 @@ func possessiveCreditStem(raw string) string {
 
 // splitAKA splits a title on whole-word "AKA" or "A.K.A." into its
 // alternative names, or returns nil when no AKA separator is present.
-func splitAKA(s string) []string {
-	norm := NormalizeTitle(s)
+func splitAKA(s string) []string { return splitNormalAKA(NormalizeTitle(s)) }
+
+// splitNormalAKA is splitAKA for a title that NormalizeTitle has been over.
+func splitNormalAKA(norm string) []string {
 	fields := strings.Fields(norm)
 	var parts []string
 	start := 0
