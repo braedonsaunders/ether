@@ -327,10 +327,12 @@ func TestTrickplayBlockedRevisionDoesNotBlockStop(t *testing.T) {
 
 type aheadTrickplay struct {
 	memTrickplay
-	on bool
+	on   bool
+	left []string
 }
 
-func (m *aheadTrickplay) TrickplayAhead() bool { return m.on }
+func (m *aheadTrickplay) TrickplayAhead() bool           { return m.on }
+func (m *aheadTrickplay) LeaveTrickplayAhead(key string) { m.left = append(m.left, key) }
 
 type localPreviewPlayback struct {
 	*fakePlayback
@@ -380,8 +382,10 @@ func TestTimelineFollowsPlayForPreviewsAhead(t *testing.T) {
 			if raw.ensured[1].Current() {
 				t.Error("the source still counts as playing")
 			}
-			if protocol != "plex" && len(raw.canceled) != 1 { // Plex applies its own idle rule
-				t.Errorf("left %d times", len(raw.canceled))
+			// Plex applies its own idle rule to the frames somebody asked for.
+			// Without a "stopped" that never comes.
+			if want := map[bool]int{true: 1}; len(raw.canceled) != want[protocol != "plex"] || len(raw.left) != want[protocol == "plex"] {
+				t.Errorf("ended %v, left %v", raw.canceled, raw.left)
 			}
 			s.trickplay = nil
 			play.sessions["play"], b.sessions["s"] = source, s

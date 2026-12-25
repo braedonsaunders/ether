@@ -104,6 +104,9 @@ func (p *borrowed) TrickplayAhead() bool {
 	return ok && ahead.TrickplayAhead()
 }
 
+// Consumers leave by releasing their lease.
+func (p *borrowed) LeaveTrickplayAhead(string) {}
+
 func (p *borrowed) TrickplayFailed(id string, request *core.TrickplayRequest) bool {
 	failures, ok := p.TrickplayProvider.(core.TrickplayFailures)
 	return ok && failures.TrickplayFailed(id, request)
@@ -180,6 +183,8 @@ func (l *lease) Release(cancelIfIdle bool) {
 		delete(o.holders, l.release)
 		if cancelIfIdle {
 			o.cancel(l.release)
+		} else if ahead, ok := o.backend.(core.TrickplayAhead); ok {
+			ahead.LeaveTrickplayAhead(l.release)
 		}
 	}
 }
