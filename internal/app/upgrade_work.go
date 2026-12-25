@@ -194,10 +194,11 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 		if err := a.catalog.LoadTitleIndexes(ctx); err != nil && ctx.Err() == nil {
 			a.log.Warn("catalog: read the title indexes", "err", err)
 		}
-		if !repaired && !upgrading && !a.upgradeSpacePending.Load() {
+		if !repaired && !upgrading {
 			// The schema is the one this release describes: the indexes
 			// the database should have and lacks are rebuilt, on every
-			// start, as on PostgreSQL (runDeferredPostgresIndexes).
+			// start, as on PostgreSQL (runDeferredPostgresIndexes). The
+			// space of the upgrade can wait: they take some of it.
 			repaired = true
 			a.repairMissingIndexes()
 		}

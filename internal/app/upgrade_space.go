@@ -38,7 +38,6 @@ func (a *App) prepareUpgradeSpace(ctx context.Context, path string) {
 		return
 	}
 	a.upgradeSpacePending.Store(true)
-	store.SuspendSQLiteMmapForUpgrade(a.db, true)
 	// A small marker keeps reclamation due after a restart even when disk
 	// pressure prevented a pre-upgrade backup from being written.
 	if err != nil {
@@ -61,7 +60,6 @@ func (a *App) releaseUpgradeSpace(ctx context.Context, path string) error {
 		// Keep the durable marker until conversion, but allow the delayed
 		// integrity check and the owner's explicit compaction to proceed.
 		a.upgradeSpacePending.Store(false)
-		store.SuspendSQLiteMmapForUpgrade(a.db, false)
 		a.publishDashboard()
 		return nil
 	}
@@ -69,6 +67,9 @@ func (a *App) releaseUpgradeSpace(ctx context.Context, path string) error {
 	if _, err := store.ReleaseFreePages(store.MaintenanceWrite(ctx), a.db); err != nil {
 		return err
 	}
+	// Windows does not shorten a file that is mapped into memory. Returning the pages can
+	// take weeks, so the map goes only now that they are returned.
+	store.SuspendSQLiteMmapForUpgrade(a.db, true)
 	checkpointed, err := store.CheckpointUpgradeSpace(ctx, a.db, path)
 	if err != nil || !checkpointed {
 		return err
