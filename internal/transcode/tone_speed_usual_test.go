@@ -151,6 +151,27 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		pass(s, time.Hour)
 		want(t, s, 6, samples)
 	})
+	run("a film asks beside the first catalogue sync", func(t *testing.T, s *server) {
+		// What a film asked for is measured in the first moment without viewers.
+		key := vaapiSpeedKey{vaapiToneKey: vaapiToneKey{source: rangeHLG, encoder: "h264_vaapi"}, input: 2160, output: 720}
+		s.syncing, s.took = true, 4*time.Second
+		s.cache.demand(key)
+		pass(s, time.Minute)
+		if result, ok := s.cache.measured(key); !ok || result.cpu != 0.75 {
+			t.Fatalf("measured %.2fx beside the sync (%t)", result.cpu, ok)
+		}
+		s.syncing, s.took = false, time.Second
+		pass(s, 2*time.Minute)
+		if result, _ := s.cache.measured(key); result.cpu != 3 {
+			t.Fatalf("%.2fx is still what the sync left of it", result.cpu)
+		}
+		fresh := newVAAPISpeedCacheFor(s.Manager, s.currentHardware())
+		defer fresh.close()
+		fresh.loadStored(t.Context(), s.decode)
+		if entry := fresh.runs[key]; entry == nil || entry.result.cpu != 3 {
+			t.Fatalf("stored for good: %+v", entry)
+		}
+	})
 	run("the first catalogue sync ends during a slow measurement", func(t *testing.T, s *server) {
 		s.syncing, s.took = true, 4*time.Second
 		pass(s, 2*time.Second)

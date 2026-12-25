@@ -319,7 +319,9 @@ func (c *vaapiSpeedCache) demandLocked(key vaapiSpeedKey, sessionDemand bool) (v
 				finish()
 				return
 			}
+			beside := c.firstSyncRuns()
 			result, failure := c.benchmark(ctx, key, method, revision)
+			beside = c.firstSyncRuns() || beside
 			if !finish() {
 				// Preemption is neither a failed benchmark nor a measurement.
 				// Retry this same pending entry on the next idle interval.
@@ -331,6 +333,9 @@ func (c *vaapiSpeedCache) demandLocked(key vaapiSpeedKey, sessionDemand bool) (v
 			}
 			c.mu.Lock()
 			entry.result = result
+			if beside && !result.incomplete {
+				c.measuredBesideLocked(key)
+			}
 			if result.incomplete {
 				entry.retryDelay = min(vaapiRetryMax, max(vaapiRetryMin, 2*retryDelay))
 				entry.retryAt = c.m.now().Add(entry.retryDelay)
@@ -347,7 +352,7 @@ func (c *vaapiSpeedCache) demandLocked(key vaapiSpeedKey, sessionDemand bool) (v
 			if result.incomplete {
 				return
 			}
-			if (failure == nil || result.cpu > 0 && result.gpu > 0) &&
+			if !beside && (failure == nil || result.cpu > 0 && result.gpu > 0) &&
 				(result.method != "" || result.cpuScale) {
 				c.saveMeasurement(key, result)
 			}

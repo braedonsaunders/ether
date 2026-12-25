@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/hoststat"
@@ -104,6 +105,18 @@ func (e *vaapiSpeedEntry) finished() bool {
 // sync has ended.
 func (c *vaapiSpeedCache) firstSyncRuns() bool {
 	return c.m.opts.firstSync != nil && c.m.opts.firstSync()
+}
+
+// measuredBesideLocked has a speed measured once more when the first catalogue sync has
+// ended, also one that a film asked for.
+func (c *vaapiSpeedCache) measuredBesideLocked(key vaapiSpeedKey) {
+	if c.usual.beside == nil {
+		c.usual.beside = make(map[vaapiSpeedKey]bool)
+	}
+	c.usual.beside[key] = true
+	if !slices.Contains(c.usual.keys, key) {
+		c.usual.keys = append(c.usual.keys, key)
+	}
 }
 
 // usualWaitsFor says why a measurement that nobody waits for may not begin now.
@@ -230,10 +243,7 @@ func (c *vaapiSpeedCache) measureUsual(key vaapiSpeedKey) {
 		}
 		delete(c.usual.beside, key)
 		if syncing || still {
-			if c.usual.beside == nil {
-				c.usual.beside = make(map[vaapiSpeedKey]bool)
-			}
-			c.usual.beside[key] = true
+			c.measuredBesideLocked(key)
 		}
 		c.mu.Unlock()
 		m.hardwareSpeedRevision.Add(1)
