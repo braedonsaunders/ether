@@ -125,6 +125,8 @@ type personalIdentitySlot struct {
 	// list and only answer reads of one folder (heldPersonalShelves).
 	pending bool
 	epoch   uint64
+	// unfinished is what such a load has, for a first folder list that can't wait longer.
+	unfinished []personalShelf
 }
 
 type personalCredit struct {
@@ -143,9 +145,6 @@ type personalCredit struct {
 type personalLoad struct {
 	done chan struct{}
 	turn frontend.HomeTurn
-	// unfinished is what the build has when some of its rows were not ready. It is written
-	// before done closes, and only for those who waited for this build.
-	unfinished []personalShelf
 }
 
 type personalIdentityCache struct {
@@ -330,12 +329,11 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 				if i.personal.loaded == nil {
 					i.personal.loaded = map[string]personalIdentitySlot{}
 				}
-				load.unfinished = shelves
 				var held []personalShelf
 				if mayReuseStalePersonalFolders(v) {
 					held = i.withHeldShelvesLocked(key, gen, shelves)
 				}
-				i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, load: done, shelves: held, pending: true, epoch: epoch}
+				i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, load: done, shelves: held, pending: true, epoch: epoch, unfinished: shelves}
 				i.personal.mu.Unlock()
 				return nil
 			}
@@ -1108,10 +1106,18 @@ func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer
 		if len(unfinished) > len(ready) {
 			ready = unfinished
 		}
-		if unfinished == nil || !i.awaitUnfinishedShelves(ctx, v, dev, begun.Add(personalListWait)) {
+		if len(unfinished) == 0 && !i.unfinishedLoad(ctx, v, dev) || !i.awaitUnfinishedShelves(ctx, v, dev, begun.Add(personalListWait)) {
 			return cloneLoaded(ready), false
 		}
 	}
+}
+
+// unfinishedLoad reports that the last load lacked something that is still being read.
+func (i *instance) unfinishedLoad(ctx context.Context, v *frontend.Viewer, dev frontend.Device) bool {
+	key, gen := personalCacheKey(string(i.protocol), v, dev, i.personalConfig()), i.personalHomeGeneration(ctx, v.ID)
+	i.personal.mu.Lock()
+	defer i.personal.mu.Unlock()
+	return i.personalLoadPendingLocked(key, gen)
 }
 
 // awaitUnfinishedShelves waits until something that the last build lacked is ready. It
@@ -1191,8 +1197,8 @@ func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.
 	return shelves
 }
 
-// loadPersonalShelvesWithin returns also what an unfinished build has that this call
-// waited for.
+// loadPersonalShelvesWithin returns also what an unfinished build has: the one that this
+// call waited for, or the last one while nothing it lacked is ready.
 func (i *instance) loadPersonalShelvesWithin(ctx context.Context, v *frontend.Viewer, dev frontend.Device, wait time.Duration) (shelves, unfinished []personalShelf) {
 	cfg := i.personalConfig()
 	if v == nil || i.host.Experience == nil || dev.ID == "" {
@@ -1202,9 +1208,10 @@ func (i *instance) loadPersonalShelvesWithin(ctx context.Context, v *frontend.Vi
 	gen := i.personalHomeGeneration(ctx, v.ID)
 	i.personal.mu.Lock()
 	if i.personalLoadPendingLocked(key, gen) {
+		unfinished = i.personal.loaded[key].unfinished
 		i.personal.mu.Unlock()
 		frontend.ReportHomeWorkPending(ctx)
-		return nil, nil
+		return nil, unfinished
 	}
 	slot, ok := i.personal.loaded[key]
 	ok = ok && !slot.pending
@@ -1243,7 +1250,9 @@ func (i *instance) loadPersonalShelvesWithin(ctx context.Context, v *frontend.Vi
 		if slot.load == done && !slot.pending {
 			return cloneLoaded(slot.shelves), nil
 		}
-		unfinished = load.unfinished
+		if slot.load == done {
+			unfinished = slot.unfinished
+		}
 	default:
 		i.personal.mu.Lock()
 		if i.personal.inflight[key] == load {

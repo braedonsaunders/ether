@@ -47,6 +47,10 @@ func TestFirstFolderListOfUnfinishedRows(t *testing.T) {
 				if !late {
 					continue
 				}
+				// Asked again at once, it is as good as before.
+				if w := s.get(viewer, "/UserViews"); !strings.Contains(w.Body.String(), "Trending Films") || w.Header().Get("X-Ether-Home-Partial") != "1" {
+					t.Errorf("%T, %s: asked again: %.300s", surface, viewer, w.Body.String())
+				}
 				s.setRows(false, films, series)
 				frontend.HomeWorkSettled()
 				if w := s.get(viewer, "/UserViews"); !strings.Contains(w.Body.String(), "Trending Series") || w.Header().Get("X-Ether-Home-Partial") != "" {
