@@ -12,7 +12,13 @@ import { isSourceComplete, newSourceFromDescriptor } from "../../lib/rules";
 import { useStreamEvent } from "../../lib/stream";
 import { MenuItem } from "../plugins/MenuItem";
 import { librariesApi, type CatalogueSource, type CollectionSource, type Library } from "./api";
-import { LibrarySourceIcon, SourceIcon, iptvStatusLabel, sourceLabel } from "./CatalogueSources";
+import {
+  LibrarySourceIcon,
+  SourceIcon,
+  iptvStatusLabel,
+  keptSourceStatus,
+  sourceLabel,
+} from "./CatalogueSources";
 import {
   FolderSourceBrowserBody,
   FolderSourceBrowserFooter,
@@ -143,6 +149,7 @@ export function LibrarySourcesTab({
               .map((id) => {
                 const source = attached.find((entry) => entry.id === id);
                 const iptv = source?.group === "iptv";
+                const kept = source?.group === "kept";
                 const manageHref = iptv
                   ? source.integrationId
                     ? `/sources/iptv?source=${encodeURIComponent(source.integrationId)}`
@@ -153,12 +160,14 @@ export function LibrarySourcesTab({
                       ? "/services/tmdb"
                       : "/services/overview";
                 const label = source ? sourceLabel(source) : t("Source");
-                const unavailable = !source || source.enabled === false;
+                const unavailable = !source || (source.enabled === false && !kept);
                 const details = iptv
                   ? iptvStatusLabel(source, library.mediaType)
-                  : source
-                    ? pickerDescription(source, library.mediaType)
-                    : "";
+                  : kept
+                    ? keptSourceStatus(source)
+                    : source
+                      ? pickerDescription(source, library.mediaType)
+                      : "";
                 const description = [unavailable ? t("Unavailable") : "", details]
                   .filter(Boolean)
                   .join(" · ");
@@ -198,34 +207,36 @@ export function LibrarySourcesTab({
                           }
                         >
                           <div role="menu" aria-label={label}>
-                            {iptv || source?.parameters ? (
+                            {iptv || kept || source?.parameters ? (
                               <MenuItem
                                 icon={<RefreshCw size={14} />}
                                 label={source.health === "loading" ? t("Syncing…") : t("Sync now")}
                                 disabled={source.health === "loading" || (iptv && !source.enabled)}
                                 onClick={() =>
                                   void mutate(async () => {
-                                    if (iptv) await librariesApi.syncCatalogueSource(id);
+                                    if (iptv || kept) await librariesApi.syncCatalogueSource(id);
                                     else await librariesApi.sync(library.id);
                                     await registry.reload();
                                   })
                                 }
                               />
                             ) : null}
-                            <MenuItem
-                              icon={<ExternalLink size={14} />}
-                              label={
-                                iptv
-                                  ? t("Manage in IPTV")
-                                  : source?.pluginId
-                                    ? t("Manage {app}", { app: source.owner })
-                                    : t("Manage in Integrations")
-                              }
-                              onClick={() => {
-                                setMenuID(null);
-                                navigate(manageHref);
-                              }}
-                            />
+                            {kept ? null : (
+                              <MenuItem
+                                icon={<ExternalLink size={14} />}
+                                label={
+                                  iptv
+                                    ? t("Manage in IPTV")
+                                    : source?.pluginId
+                                      ? t("Manage {app}", { app: source.owner })
+                                      : t("Manage in Integrations")
+                                }
+                                onClick={() => {
+                                  setMenuID(null);
+                                  navigate(manageHref);
+                                }}
+                              />
+                            )}
                             {id !== fixed ? (
                               <MenuItem
                                 icon={<Trash2 size={14} />}

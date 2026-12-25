@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/tvdb"
@@ -118,6 +120,7 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 			return
 		}
 	}
+	out = append(out, c.app.keptCatalogueSources(libs)...)
 	out = append(out, libraryCatalogueSources(libs, picker)...)
 	if !picker {
 		out = append(out, c.app.iptvAttachedSources(r.Context(), libs, out)...)
@@ -362,11 +365,18 @@ func (c *librariesConsole) handleCatalogueSourceSync(w http.ResponseWriter, r *h
 		libError(w, 503, "Catalogue unavailable")
 		return
 	}
-	if _, err := c.app.db.ExecContext(r.Context(), `UPDATE libraries_catalogue_state SET refreshed=0 WHERE source_id=?`, id); err != nil {
+	if core.IsKeptCatalogueSource(id) {
+		if err := c.app.syncKeptSources(r.Context(), id); errors.Is(err, keep.ErrPending) {
+			libError(w, 503, "Keep has not read its list yet. Try again in a few minutes.")
+			return
+		} else if err != nil {
+			libError(w, 502, err.Error())
+			return
+		}
+	} else if _, err := c.app.db.ExecContext(r.Context(), `UPDATE libraries_catalogue_state SET refreshed=0 WHERE source_id=?`, id); err != nil {
 		libError(w, 500, "Could not refresh source")
 		return
-	}
-	if err := c.app.catalog.BrowseSourceLibrary(withForceCatalogueSync(r.Context()), []string{id}); err != nil {
+	} else if err := c.app.catalog.BrowseSourceLibrary(withForceCatalogueSync(r.Context()), []string{id}); err != nil {
 		libError(w, 502, err.Error())
 		return
 	}

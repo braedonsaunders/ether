@@ -61,6 +61,7 @@ type showProgress struct {
 	// Of any episode: a copy is on no account in use and nothing puts it back by
 	// itself (lossTurnSQL); one is on its way; a job is at work.
 	lost, downloading, looking bool
+	here                       bool // there is a copy of one, in any version (TitleRow.Plays)
 }
 
 // showProgress reads it. A copy counts that is on one of the accounts, which are the
@@ -133,10 +134,12 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 			e.copied = 0
 			if c, ok := copies[e.hold][NZBItem(e.file)]; ok && c.unconfirmed {
 				unsure = true // it is looked at again, and waits for that
+				all.here = all.here || c.Moved
 			} else if ok && !c.gone {
 				e.copied = 2
 			}
 		}
+		all.here = all.here || e.copied == 2
 		all.downloading = all.downloading || e.at == JobDownloading || e.copied == 1
 		gone := e.held != 0 && e.copied == 0 && e.at == JobNone && !unsure
 		all.looking = all.looking || e.at == JobLooking || e.at == JobLookingAnother || gone && e.loss == lossTurn

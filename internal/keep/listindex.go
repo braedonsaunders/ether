@@ -17,8 +17,9 @@ import (
 )
 
 // keep_list has one row for each listed film or episode keep (Listed) and for
-// each kept show: what the kept list searches, filters, sorts and counts by. It is an index and
-// nothing else reads it. What a row of the page says is read again from its sources
+// each kept show: what the kept list searches, filters, sorts and counts by. It is an index:
+// besides the list only the libraries of kept titles read it (LibraryTitles), for what
+// is here. What a row of the page says is read again from its sources
 // (readRows), so a row here that is behind can misplace a title for a
 // moment and never says anything wrong of it.
 //
@@ -481,11 +482,23 @@ func (s *Store) listRows(ctx context.Context, keeps []Entry, a ListAccounts) (ma
 	return out, nil
 }
 
+const (
+	// showStateHeld begins the state of a show's row, with how many episodes it holds.
+	showStateHeld = "show %d"
+	// stateHere ends the state of a row whose status, or number of episodes, does not say
+	// that there is a copy: another version misses one, or it is one that TitleRow.Plays
+	// counts and the page does not.
+	stateHere = " here"
+)
+
 // showRow is the row of a show. Its state has the numbers the page shows: when they
 // change the list did (OnListChange). Its episodes' files have no one quality, size
 // or service.
 func (k Entry) showRow(t core.Title) listRow {
-	r := listRow{state: fmt.Sprintf("show %d/%d %d", k.Sum.Held, k.Sum.Wanted, k.Warnings), status: k.Sum.Status, warning: store.BoolInt(k.Warnings > 0), keptAt: ms(k.CreatedAt), title: sortTitle(t)}
+	r := listRow{state: fmt.Sprintf(showStateHeld+"/%d %d", k.Sum.Held, k.Sum.Wanted, k.Warnings), status: k.Sum.Status, warning: store.BoolInt(k.Warnings > 0), keptAt: ms(k.CreatedAt), title: sortTitle(t)}
+	if k.here {
+		r.state += stateHere
+	}
 	words := searchWords(t.Title)
 	if t.Year != 0 {
 		words = append(words, strconv.Itoa(t.Year))
@@ -506,6 +519,9 @@ func (k Entry) listRow(t core.Title, services []ListService) listRow {
 		r.warning = max(r.warning, store.BoolInt(v.Warning != ""))
 	}
 	r.state = strings.Join(states, "\n")
+	if r.status != StatusReady && slices.ContainsFunc(k.Rows, TitleRow.Plays) {
+		r.state += stateHere
+	}
 	words := []string{t.ShowTitle, t.Title}
 	if t.Year != 0 {
 		words = append(words, strconv.Itoa(t.Year))

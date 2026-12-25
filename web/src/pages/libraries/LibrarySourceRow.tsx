@@ -4,7 +4,12 @@ import { useId, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { t } from "../../i18n";
 import { textOf } from "../../lib/extend";
-import { iptvSourceCounts, iptvStatusLabel, sourceOwner } from "./CatalogueSources";
+import {
+  iptvSourceCounts,
+  iptvStatusLabel,
+  keptSourceAbout,
+  sourceOwner,
+} from "./CatalogueSources";
 import type { CatalogueSource } from "./api";
 
 export function LibrarySourceRow({
@@ -98,6 +103,7 @@ export function pickerDescription(source: CatalogueSource, mediaType?: string) {
   if (source.group === "builtin" && source.enabled === false) return t("Manage in Integrations");
   if (source.group === "collection") return t("Choose a collection");
   if (source.group === "arr") return source.mediaTypes[0] === "show" ? t("TV shows") : t("Movies");
+  if (source.group === "kept") return keptSourceAbout(source);
   if (source.group === "iptv") {
     return iptvSourceCounts(source, mediaType)
       ? iptvStatusLabel(source, mediaType)

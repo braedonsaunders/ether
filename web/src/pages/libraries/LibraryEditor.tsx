@@ -182,7 +182,13 @@ export function NewLibraryDrawer({
         kinds={kinds}
         allTitles={step === "all"}
         initialName={
-          selected?.group === "arr" || selected?.group === "iptv" ? sourceName(selected) : undefined
+          selected?.group === "kept"
+            ? selected.mediaTypes[0] === "show"
+              ? t("Kept TV shows")
+              : t("Kept movies")
+            : selected?.group === "arr" || selected?.group === "iptv"
+              ? sourceName(selected)
+              : undefined
         }
         mediaType={defaultMediaType}
         onBack={() => setStep("narrow")}
