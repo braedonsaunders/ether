@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -651,6 +652,9 @@ func TestTestersUnredactAndReport(t *testing.T) {
 type fakeUsers struct {
 	mu    sync.Mutex
 	users []core.User
+	// beforeSave stands in for a change that lands between a request's read
+	// and its save.
+	beforeSave func(*core.User)
 }
 
 func (f *fakeUsers) Users(context.Context) ([]core.User, error) {
@@ -659,15 +663,59 @@ func (f *fakeUsers) Users(context.Context) ([]core.User, error) {
 	return append([]core.User(nil), f.users...), nil
 }
 func (f *fakeUsers) UpdateUser(_ context.Context, u core.User) error {
+	return f.save(u, true)
+}
+func (f *fakeUsers) UpdateUserLimits(_ context.Context, u core.User) error {
+	return f.save(u, false)
+}
+func (f *fakeUsers) save(u core.User, libraries bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for i := range f.users {
 		if f.users[i].ID == u.ID {
+			if f.beforeSave != nil {
+				f.beforeSave(&f.users[i])
+			}
+			if !libraries {
+				u.AllowedLibraries = f.users[i].AllowedLibraries
+			}
 			f.users[i] = u
 			return nil
 		}
 	}
 	return core.ErrNotFound
+}
+
+// A save that does not name the libraries must not write the list it read.
+func TestUpdateUserSavesLibrariesOnlyWhenNamed(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		code       int
+		want       []core.LibraryID
+	}{
+		{"not named", `{"streamLimit":2}`, 200, []core.LibraryID{1, 2}},
+		{"every library", `{"streamLimit":2,"allowedLibraries":[]}`, 200, nil},
+		{"null", `{"streamLimit":2,"allowedLibraries":null}`, 200, nil},
+		{"one library", `{"streamLimit":2,"allowedLibraries":[3]}`, 200, []core.LibraryID{3}},
+		{"not a list", `{"streamLimit":2,"allowedLibraries":"3"}`, 400, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newStore(t, nil)
+			us := &fakeUsers{
+				users:      []core.User{{ID: 7, Username: "kid", Title: "Kid"}},
+				beforeSave: func(u *core.User) { u.AllowedLibraries = []core.LibraryID{1, 2} },
+			}
+			h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store), Users: us})
+			rec := serve(h, req(http.MethodPatch, "/ether/api/users/7", tc.body))
+			if rec.Code != tc.code {
+				t.Fatalf("update user: %d %s", rec.Code, rec.Body)
+			}
+			got := us.users[0]
+			if !slices.Equal(got.AllowedLibraries, tc.want) || tc.code == 200 && (got.StreamLimit != 2 || got.Username != "kid") {
+				t.Fatalf("saved %+v, want libraries %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestUsersEndpoints(t *testing.T) {

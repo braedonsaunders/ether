@@ -780,6 +780,11 @@ type User struct {
 	AllowedLibraries  []LibraryID `json:"allowedLibraries"` // empty = all libraries (§1.4)
 }
 
+// StoredAllLibraries is the auth_users.allowed_libraries value for a viewer the
+// owner gave every library. An empty list there means Ether adds no
+// restriction, so the libraries shared with the viewer on plex.tv apply.
+const StoredAllLibraries = `"all"`
+
 // ClientCaps is what a Plex client can play, derived from X-Plex-* headers,
 // the client profile and its declared limits.
 // SupportsImageSubtitleWindow checks the Vela client's bitmap declaration.

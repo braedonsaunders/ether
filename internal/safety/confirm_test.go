@@ -75,6 +75,40 @@ func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	}
 }
 
+// Playback reads the viewer's libraries itself, so it must agree with the
+// viewer record when the owner opens every library over a plex.tv share.
+func TestConfirmPlaybackOpensAllLibrariesOverPlexShare(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	users, err := auth.New(ctx, db, auth.Options{Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := users.SyncFriends(ctx, []plextv.Friend{{PlexID: 9, Username: "friend", Token: "friend-token", Sections: []string{"1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	friend, err := users.Authenticate(ctx, "friend-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := *friend
+	all.AllowedLibraries = nil
+	if err := users.UpdateUser(ctx, all); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := policy.ConfirmPlayback(ctx, friend, false, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh.AllowedLibraries) != 0 {
+		t.Fatalf("playback still limited to %v", fresh.AllowedLibraries)
+	}
+}
+
 func TestUnrestrictedConfirmSkipsStartupWrite(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.Open(ctx, t.TempDir())

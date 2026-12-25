@@ -107,10 +107,14 @@ type Sessions interface {
 }
 
 // UserStore is the user-administration surface (satisfied by core.Auth
-// implementations; only the two admin methods are required here).
+// implementations; only the admin methods are required here).
 type UserStore interface {
 	Users(ctx context.Context) ([]core.User, error)
+	// UpdateUser saves the settings including the libraries; an empty list
+	// opens every library.
 	UpdateUser(ctx context.Context, u core.User) error
+	// UpdateUserLimits saves the settings and leaves the libraries as stored.
+	UpdateUserLimits(ctx context.Context, u core.User) error
 }
 
 // StatusFunc returns a JSON-able status blob for a dashboard card. It may

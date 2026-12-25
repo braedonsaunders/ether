@@ -216,9 +216,12 @@ func readFreshPlayback(ctx context.Context, db *sql.DB, u *core.User) (*core.Use
 	out.MaxContentRating = rating
 	var sections []core.LibraryID
 	var plex []int
-	_ = json.Unmarshal([]byte(allowed), &sections)
+	allLibraries := allowed == core.StoredAllLibraries
+	if !allLibraries {
+		_ = json.Unmarshal([]byte(allowed), &sections)
+	}
 	_ = json.Unmarshal([]byte(plexSecs), &plex)
-	if len(sections) == 0 && len(plex) > 0 && !out.IsOwner {
+	if len(sections) == 0 && !allLibraries && len(plex) > 0 && !out.IsOwner {
 		// Plex section id == LibraryID.
 		for _, sec := range plex {
 			sections = append(sections, core.LibraryID(sec))
