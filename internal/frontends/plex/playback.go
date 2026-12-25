@@ -476,7 +476,19 @@ func (p playRequest) normalizedSettings() playRequest {
 	p.subNamed = false
 	p.coldSubtitleOff = false
 	p.restartEncoder = false
+	p.opts.ServerHLS = false // says who chose the stream, not which one
 	return p
+}
+
+// followsServerStream reports a start that asks for the stream which Ether answered to
+// an app that allows the original. That the start itself no longer names the original
+// is not the app's setting.
+func (p *playRequest) followsServerStream(expected playRequest, entry *transcodeEntry) bool {
+	if p.opts.DirectPlay || entry == nil || entry.key != p.key {
+		return false
+	}
+	return expected.opts.ServerHLS || expected.opts.DirectPlay && entry.opts.PreferHLSCopyContainer != "" &&
+		entry.decision.Kind == frontend.DecisionRemux && entry.decision.Container == entry.opts.PreferHLSCopyContainer
 }
 
 // sameSettings compares playback controls, excluding the seek position (DASH
@@ -3151,6 +3163,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 			"maxBitrateKbps", p.opts.MaxBitrateKbps, "priorMaxBitrateKbps", expected.opts.MaxBitrateKbps,
 			"maxHeight", p.opts.MaxHeight, "priorMaxHeight", expected.opts.MaxHeight,
 			"burnSubtitles", p.opts.BurnSubtitles, "priorBurnSubtitles", expected.opts.BurnSubtitles)
+		p.opts.ServerHLS = p.followsServerStream(expected, entry)
 		// A client can change quality or tracks in start itself, without a
 		// preceding decision request. Reapply the normal policy and decision
 		// path before deciding whether a running encoder can be reused.
