@@ -1045,7 +1045,8 @@ type PlayingCopy struct {
 	LastPlayed time.Time
 }
 
-// ReleaseCacheState describes the indexed local segments for one release.
+// ReleaseCacheState describes the indexed local segments for one release. With files
+// in several parts (SegmentPart) Bytes is of the part that holds most.
 type ReleaseCacheState struct {
 	Bytes, Size int64
 	LastPlayed  time.Time

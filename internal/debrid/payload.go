@@ -14,6 +14,7 @@ package debrid
 import (
 	"bytes"
 	"crypto/sha1"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -240,12 +241,26 @@ func (p Payload) handle() Handle {
 // every ordinary payload of a release shares one, whose link may move to
 // another item. A held payload's link never does, so it shares a file only
 // with payloads of the same recorded file. Cached blocks are shared by
-// release and fileTag.
+// release, cachePart and fileTag.
 func (p Payload) engineKey(id string) string {
 	if !p.Held {
 		return id
 	}
 	return strings.Join([]string{id, "held", p.Provider, p.HeldAccount, p.TorrentID, keepPath(p.Path)}, "\x00")
+}
+
+// cachePart is the part of its release's cache that the file's blocks are in
+// (core.SegmentPart). A kept file has one of its own, by its tag: an ordinary play of
+// the release stores its file under the same block numbers, and asked whether a block
+// is there the cache knows no tags. Other files stay in part 0, where they have always
+// been. Two kept files could share a part, once in a million: the tags still tell
+// their blocks apart.
+func (p Payload) cachePart() int {
+	if !p.Held {
+		return 0
+	}
+	tag := p.fileTag()
+	return max(1, int(binary.BigEndian.Uint32(tag[:4])>>12))
 }
 
 // fileTag identifies the file independently of the provider (base name and

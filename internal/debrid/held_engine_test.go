@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -282,7 +281,8 @@ func TestHeldBlocksAreItsOwn(t *testing.T) {
 						if !bytes.Equal(got, s.m.data) {
 							t.Fatalf("stream %d has another file's bytes", i+1)
 						}
-						if i > 0 && s.m.requests.Load() > asked && tc.same && store == "disk" {
+						// Both stay on the disk, each in a part of its own.
+						if i > 0 && s.m.requests.Load() > asked && (tc.same || i == 2) && store == "disk" {
 							t.Errorf("stream %d is fetched again", i+1)
 						}
 					}
@@ -300,25 +300,30 @@ func TestOrdinaryFileTagUnchanged(t *testing.T) {
 	}
 }
 
-// A film that was stored whole before it was kept is not there under the kept
-// file's tag: a kept play still learns of the account's pause at once.
-func TestHeldFilmStoredUnderAnotherTag(t *testing.T) {
+// A film that was stored whole before it was kept is not there as the kept file: a
+// kept play still learns of the account's pause at once, also when it has read the
+// beginning. So it is the other way round.
+func TestHeldFilmStoredAsAnotherFile(t *testing.T) {
 	s, cache := NewService(config.Debrid{}, Options{}), newMemCache()
 	e := NewEngine(s, EngineOptions{Inner: &fakeInner{}, Cache: cache, BlockSize: testBlock, Logger: s.log})
 	defer e.Close()
 	ordinary := Payload{InfoHash: testHash, TorrentID: "1", Path: "A/Film.mkv", Size: 2*testBlock + 10}
 	held := ordinary
 	held.Held = true
-	for _, stored := range []Payload{ordinary, held} {
-		tag := stored.fileTag()
-		for i, n := range []int{testBlock, testBlock, 10} {
-			if err := cache.Put("rel", i, append(slices.Clone(tag[:]), make([]byte, n)...)); err != nil {
-				t.Fatal(err)
-			}
+	for i, id := range []string{"ordinary first", "kept first"} {
+		first, second := ordinary, held
+		if i == 1 {
+			first, second = held, ordinary
 		}
-		for _, p := range []Payload{ordinary, held} {
-			if got := e.isStored("rel", p); got != (p.Held == stored.Held) {
-				t.Errorf("held %t, stored as held %t: %t", p.Held, stored.Held, got)
+		for blocks := 1; blocks <= 6; blocks++ {
+			p, at := first, blocks-1
+			if blocks > 3 {
+				p, at = second, blocks-4
+			}
+			f := e.newFile(id, p)
+			f.diskPut(int64(at), make([]byte, f.blockLen(int64(at))))
+			if one, other := e.isStored(id, first), e.isStored(id, second); one != (blocks >= 3) || other != (blocks == 6) {
+				t.Errorf("%s, %d blocks: whole %t, and the other file %t", id, blocks, one, other)
 			}
 		}
 	}

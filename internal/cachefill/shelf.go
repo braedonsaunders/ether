@@ -60,6 +60,17 @@ func (s shelfSnapshot) usage() (allocated int64, titles int) {
 	return allocated, titles
 }
 
+// filledBytes is what the cache has in the part of the release that the slots are in
+// (core.SegmentPart). The copy a title is kept with can lie there beside this one.
+func (m *Manager) filledBytes(id string, slots map[int]core.DurableSlot) int64 {
+	if c, ok := m.deps.Cache.(core.SegmentPartSize); ok {
+		for index := range slots {
+			return c.PartBytes(id, index)
+		}
+	}
+	return m.deps.Cache.ReleaseBytes(id)
+}
+
 type slotPeeker interface {
 	Peek(string, int, int) ([]byte, int64, bool)
 }

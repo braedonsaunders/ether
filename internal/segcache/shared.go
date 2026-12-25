@@ -830,6 +830,18 @@ func (s *sharedCache) releaseBytes(id string) int64 {
 	return n
 }
 
+// partBytes reads the rows of one part of the release, so it is asked only where that
+// matters (Cache.PartBytes).
+func (s *sharedCache) partBytes(id string, seg int) int64 {
+	ctx, cancel := s.context()
+	defer cancel()
+	part := core.SegmentPart(seg)
+	var n int64
+	s.log(s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size),0) FROM segcache_segments WHERE release_id=? AND segment>=? AND segment<?`,
+		id, core.PartSegment(part, 0), core.PartSegment(part+1, 0)).Scan(&n))
+	return n
+}
+
 func (s *sharedCache) releaseCacheStates(ctx context.Context, ids []string) map[string]core.ReleaseCacheState {
 	out := make(map[string]core.ReleaseCacheState, len(ids))
 	for batch := range slices.Chunk(ids, 500) {
@@ -849,8 +861,12 @@ func (s *sharedCache) readReleaseCacheStates(ctx context.Context, ids []string, 
 	if store.DialectOf(s.db) == store.Postgres {
 		idsSQL = `SELECT jsonb_array_elements_text(CAST(? AS jsonb))`
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT release_id,bytes,size,played FROM segcache_releases
-		WHERE release_id IN (`+idsSQL+`)`, string(encoded))
+	// With files in several parts (core.SegmentPart) the bytes together do not say
+	// that one of them is whole. Counting each would read all their rows.
+	rows, err := s.db.QueryContext(ctx, `SELECT release_id,bytes,size,played,
+		CASE WHEN EXISTS(SELECT 1 FROM segcache_segments s WHERE s.release_id=r.release_id AND s.segment>=?)
+			AND EXISTS(SELECT 1 FROM segcache_segments s WHERE s.release_id=r.release_id AND s.segment<?) THEN 1 ELSE 0 END
+		FROM segcache_releases r WHERE release_id IN (`+idsSQL+`)`, core.PartSegment(1, 0), core.PartSegment(1, 0), string(encoded))
 	if err != nil {
 		return err
 	}
@@ -858,9 +874,13 @@ func (s *sharedCache) readReleaseCacheStates(ctx context.Context, ids []string, 
 	for rows.Next() {
 		var id string
 		var played int64
+		var parts bool
 		var state core.ReleaseCacheState
-		if err := rows.Scan(&id, &state.Bytes, &state.Size, &played); err != nil {
+		if err := rows.Scan(&id, &state.Bytes, &state.Size, &played, &parts); err != nil {
 			return err
+		}
+		if parts && state.Size > 0 {
+			state.Bytes = min(state.Bytes, state.Size-1)
 		}
 		if played > 0 {
 			state.LastPlayed = time.Unix(played, 0)

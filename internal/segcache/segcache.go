@@ -187,6 +187,7 @@ type release struct {
 	segs             map[int]*entry
 	head, tail       *entry
 	bytes            int64
+	parts            map[int]int64 // of bytes, those outside part 0 (core.SegmentPart); nil without any
 	lastUsed         int64
 	deleting         map[int]int // count of in-flight unlinks per key; never rediscover before unlink completes
 	unlinkGeneration uint64      // detects unlinks during an unlocked stat
@@ -816,6 +817,58 @@ func (c *Cache) ReleaseBytes(releaseID string) int64 {
 	return 0
 }
 
+// PartBytes reports how many bytes of a release are cached in the part that a segment
+// is in (core.SegmentPart).
+func (c *Cache) PartBytes(releaseID string, segment int) int64 {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.PartBytes(releaseID, segment)
+		}
+		return c.shared.partBytes(releaseID, segment)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r := c.rels[releaseID]; r != nil {
+		return r.part(core.SegmentPart(segment))
+	}
+	return 0
+}
+
+// count adds n bytes of a segment to the release.
+func (r *release) count(seg int, n int64) {
+	r.bytes += n
+	part := core.SegmentPart(seg)
+	if part == 0 {
+		return
+	}
+	if r.parts == nil {
+		r.parts = map[int]int64{}
+	}
+	if r.parts[part] += n; r.parts[part] == 0 {
+		delete(r.parts, part)
+	}
+}
+
+func (r *release) part(part int) int64 {
+	if part != 0 {
+		return r.parts[part]
+	}
+	n := r.bytes
+	for _, other := range r.parts {
+		n -= other
+	}
+	return n
+}
+
+// fullest is what the part has that holds most.
+func (r *release) fullest() int64 {
+	n := r.part(0)
+	for _, other := range r.parts {
+		n = max(n, other)
+	}
+	return n
+}
+
 // ReleaseCached reports, from memory, whether any segment of releaseID is
 // cached. known is false when the answer could be wrong: before a local
 // cache finishes its startup disk accounting, and always for a shared cache,
@@ -882,7 +935,7 @@ func (c *Cache) ReleaseCacheStates(ctx context.Context, ids []string) map[string
 	if indexed {
 		for _, id := range ids {
 			if r := c.rels[id]; r != nil && r.bytes > 0 {
-				out[id] = core.ReleaseCacheState{Bytes: r.bytes, Size: r.experience.Size, LastPlayed: r.experience.LastPlayed}
+				out[id] = core.ReleaseCacheState{Bytes: r.fullest(), Size: r.experience.Size, LastPlayed: r.experience.LastPlayed}
 			}
 		}
 	}
@@ -920,18 +973,19 @@ func (c *Cache) peekReleaseDisk(ctx context.Context, id string) core.ReleaseCach
 		return core.ReleaseCacheState{}
 	}
 	defer f.Close()
-	var bytes int64
+	var parts release
 	for ctx.Err() == nil {
 		entries, err := f.ReadDir(32)
 		for _, de := range entries {
 			if ctx.Err() != nil {
 				return core.ReleaseCacheState{}
 			}
-			if _, ok := parseSegName(de.Name()); !ok || !de.Type().IsRegular() {
+			seg, ok := parseSegName(de.Name())
+			if !ok || !de.Type().IsRegular() {
 				continue
 			}
 			if info, err := de.Info(); err == nil && info.Size() >= headerSize {
-				bytes += info.Size() - headerSize
+				parts.count(seg, info.Size()-headerSize)
 			}
 		}
 		if err == io.EOF {
@@ -945,7 +999,7 @@ func (c *Cache) peekReleaseDisk(ctx context.Context, id string) core.ReleaseCach
 	if b, err := os.ReadFile(filepath.Join(dir, "experience.json")); err == nil {
 		_ = json.Unmarshal(b, &history)
 	}
-	return core.ReleaseCacheState{Bytes: bytes, Size: history.Size, LastPlayed: history.LastPlayed}
+	return core.ReleaseCacheState{Bytes: parts.fullest(), Size: history.Size, LastPlayed: history.LastPlayed}
 }
 
 // SetBudget changes the budget (<=0 = unlimited) and evicts immediately if
@@ -1301,7 +1355,7 @@ func (c *Cache) insertLocked(r *release, seg int, size, nowNs int64) {
 	e := r.segs[seg]
 	if e != nil {
 		c.used -= e.size
-		r.bytes -= e.size
+		r.count(seg, -e.size)
 		c.listOf(e).remove(e)
 		r.removeEntry(e)
 	} else {
@@ -1315,7 +1369,7 @@ func (c *Cache) insertLocked(r *release, seg int, size, nowNs int64) {
 	e.unverified = false
 	e.parked = false
 	c.used += size
-	r.bytes += size
+	r.count(seg, size)
 	r.lastUsed = max(r.lastUsed, nowNs)
 	if nowNs > 0 {
 		ts := time.Unix(0, nowNs)
@@ -1340,7 +1394,7 @@ func (c *Cache) dropLocked(e *entry) {
 	delete(e.rel.segs, e.seg)
 	c.used -= e.size
 	c.roomUnlinkBytes += e.size
-	e.rel.bytes -= e.size
+	e.rel.count(e.seg, -e.size)
 	c.segCount--
 	c.publishRoomLocked()
 }
