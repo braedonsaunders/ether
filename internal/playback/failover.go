@@ -4524,7 +4524,15 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			} else if s.offer.Release.ID != "" && core.SourceRetryAt(lastErr).IsZero() {
 				lastErr = s.offer.Unavailable()
 			} else if lastErr == nil {
-				lastErr = core.ErrNotAvailable
+				if !fo.startup {
+					if sourceErr != nil && !errors.Is(sourceErr, context.Canceled) {
+						lastErr = sourceErr
+					} else {
+						lastErr = fmt.Errorf("%s: %w", cmp.Or(fo.reason, "playback recovery failed"), core.ErrSourceUnavailable)
+					}
+				} else {
+					lastErr = core.ErrNotAvailable
+				}
 			}
 			if fo.quietFailure {
 				log.Debug("failover found no working release", "err", lastErr)
