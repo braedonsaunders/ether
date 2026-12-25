@@ -401,10 +401,12 @@ type Manager struct {
 	// by warm-ups (onDemandWarmAdmit); lazily created under mu.
 	onDemandWarmAt      map[int64]time.Time
 	onDemandWarmByAddon map[string][]time.Time
-	stalePrefers        map[stalePreferKey]stalePreference         // picked releases that fell back (stalePreferTTL)
-	audioFallbacks      map[audioFallbackKey]time.Time             // releases accepted as audio fallback after exhausting candidates (audioFallbackTTL)
-	namesake            *lru.Cache[core.RatingKey, namesakeAnswer] // cached namesake lookups (namesake.go)
-	probedRuntimes      map[core.RatingKey]probedRuntime           // probed runtimes overriding stale metadata (namesake.go)
+	stalePrefers        map[stalePreferKey]stalePreference                  // picked releases that fell back (stalePreferTTL)
+	audioFallbacks      map[audioFallbackKey]time.Time                      // releases accepted as audio fallback after exhausting candidates (audioFallbackTTL)
+	namesake            *lru.Cache[core.RatingKey, namesakeAnswer]          // cached namesake lookups (namesake.go)
+	namesakeEpisodes    *lru.Cache[core.RatingKey, namesakeEpisodeAnswer]   // cached same-name episode runtimes (namesake.go)
+	confirmedEpisodes   *lru.Cache[core.RatingKey, confirmedEpisodeRuntime] // episodes whose catalogue length another copy confirmed (namesake.go)
+	probedRuntimes      map[core.RatingKey]probedRuntime                    // probed runtimes overriding stale metadata (namesake.go)
 	episodeRuntimes     map[core.RatingKey]episodeRuntimeObservation
 
 	pinReconcileMu sync.Mutex // serializes reconciliation through resume and payload cleanup
