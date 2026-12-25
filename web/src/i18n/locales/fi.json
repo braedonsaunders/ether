@@ -347,6 +347,7 @@
   "m_00c14f264d9c1e": "Lisäosan {name} taustatehtävä epäonnistui useammin kuin kerran.",
   "m_00c1a960e10aa4": "Kalliovakaa",
   "m_00c260838454a0": "Uudet versiot tulevat palvelimille vähitellen. Tämä asentuu itsestään ajan {time} jälkeen yöllä, kun kukaan ei katso.",
+  "m_00c2b6854f2e01": "Kopioi asetukset käyttäjältä…",
   "m_00c2b6d888bb74": "Tämä tallenne ei ole enää saatavilla. Aloita uusi tallennus.",
   "m_00c2d32601c897": "Tuomio",
   "m_00c328b142201f": "Kohde",
@@ -585,6 +586,10 @@
   "m_012fbd39f26d5d": "Kirjasi jokaisen ajon",
   "m_013085e3ac1ef6": "Selain · {platform}",
   "m_0130b1fa48be24": "Tämä liitännäinen tulee ulkoisesta osoitteesta, eikä sitä ole tarkistettu Etherin luetteloon. Asenna se vain, jos luotat sen tekijään.",
+  "m_01322ddc496f85": {
+    "one": "Jatketaanko {count} katselijan käyttöä?",
+    "other": "Jatketaanko {count} katselijan käyttöä?"
+  },
   "m_0132a8ffce0214": "Juhlapäivä sekä sitä edeltävä ja seuraava päivä",
   "m_0132c3a6cc5e93": "Tämän kirjaston julistekorttien muoto sovelluksissa.",
   "m_0135cafb04fed1": "Ladataan kirjastojen välimuisteja",
@@ -1148,6 +1153,10 @@
   "m_0253e1d5d02e1c": "Odotetaan, että Ether palaa…",
   "m_02551559011b7c": "Syötetulokset",
   "m_025518f93d18be": "Hitaat tai epätasaiset palveluntarjoajat tai suuren bittinopeuden nimikkeet, joiden toisto pysähtelee.",
+  "m_0255c39f7c3183": {
+    "one": "{count} katselija valittu",
+    "other": "{count} katselijaa valittu"
+  },
   "m_02564dad02cd01": "Tälle katsojalle ei nyt ole mitään.",
   "m_0256c612d363b3": "Tunnisteen fontti",
   "m_025788feadfaf4": "Hieman",
@@ -5835,6 +5844,7 @@
   "m_0bdc35cd93febe": "Koneet, joissa on useita grafiikkalaitteita ja Ether valitsee väärän.",
   "m_0bdcc953ae29cd": "Tallenna asetukset",
   "m_0bdd86dac209e6": "Missä nimike on tuotettu",
+  "m_0bde5c9b3c7db1": "{done}/{total}",
   "m_0bde8a507ea480": "Ether lähettää JSON-POST-pyynnön, jossa on kind, title, message ja at. Voit halutessasi lisätä Bearer-tokenin. Vain HTTP 2xx -vastaukset lasketaan hyväksytyiksi.",
   "m_0bde91468fa2cf": "Plugin-paketti (.etherpkg tai .zip) tietokoneeltasi",
   "m_0bdfc62977f9d0": "Sovellukset",
@@ -6119,6 +6129,7 @@
   "m_0c7eed91df4e91": "Lähdekatselijan Plex-token",
   "m_0c7f3173be57f4": "Mitä Etherin pitäisi tehdä?",
   "m_0c7f88046b8948": "Kaikki tekijät",
+  "m_0c7fc768d5a4db": "He voivat taas kirjautua sisään ja katsella.",
   "m_0c80f61b732d11": "Levyvälimuisti",
   "m_0c80f7495340c5": "Piilota myös tämä rivi",
   "m_0c823bbecb1380": "Vaihtuvat juhlapäivät (pääsiäinen, ramadan, diwali…) lasketaan vuosittain.",
@@ -10625,6 +10636,7 @@
   "m_15924e6befaa70": "Vain näkymä muuttuu. Tietoja ei poisteta.",
   "m_1592a45425b66b": "Miten Ether voi auttaa?",
   "m_1592f440f11794": "näkyvissä {total} joukosta",
+  "m_1592fdc08b191f": "Valitut katselijat",
   "m_159310a0fa00a0": "Avaa käyttöönotto",
   "m_15933a58c2e60f": "Torrent-lataukset",
   "m_15935bc6880be6": "Näytetään välilehtipalkissa kirjaston {name} yläreunassa Velassa.",
@@ -10849,6 +10861,7 @@
     "other": "Luotiin {count} kokoelmaa ({skipped} oli jo olemassa)."
   },
   "m_1602dbcba0275a": "Kaikki sitä käyttävä odottaa sitä.",
+  "m_16031223458925": "Tämä kirjaa heidät ulos kaikista sovelluksista ja laitteista. He voivat kirjautua uudelleen.",
   "m_1603d1a94ac714": "Välityspalvelinsääntöä ei voitu tallentaa.",
   "m_1604546e6e5a86": "Tietokannan yhteyslinkki",
   "m_160642dd8f2256": "Cinemeta käyttää mukautettua päätepistettä ({variable}): {url}",
@@ -11087,6 +11100,10 @@
   "m_167f848c16cc0c": "Ota käyttöön, jos käytät muutenkin tekstitystä. Jätä pois päältä, jos katsot dubattua sisältöä.",
   "m_1680728c76fed2": "Mittasi, kauanko jokaisen toiston käynnistyminen kesti",
   "m_168106ff85a6aa": "Lisäosa ei pyytänyt enempää.",
+  "m_168157e0b803f6": {
+    "one": "Keskeytetäänkö {count} katselijan käyttö?",
+    "other": "Keskeytetäänkö {count} katselijan käyttö?"
+  },
   "m_16821abd8a46a1": "Toisto palautti HTTP {code}.",
   "m_16828d630bdc49": "Lähetä Etherin koko historia tälle palvelimelle",
   "m_1682b7347f70bf": "Tiedoston haku",
@@ -11124,6 +11141,10 @@
   "m_1695108021c9c2": "Korkein tarkkuus",
   "m_1695218d1e5996": "Plex-opas",
   "m_1695a58d49a8c4": "Luonnostellaan…",
+  "m_1695e84f8aee53": {
+    "one": "Kirjataanko {count} katselija ulos kaikkialta?",
+    "other": "Kirjataanko {count} katselijaa ulos kaikkialta?"
+  },
   "m_1696efbdefa5ad": "Toiston lisät",
   "m_169791d09d5eb5": "Vain pakotetut raidat",
   "m_1697a15b72ec13": "Kaikki muu",
@@ -11182,6 +11203,10 @@
   "m_16af1c381e0a96": "Vikasiirto",
   "m_16b03fbbab13d1": "Sovellus ilmoitti, mitä se voi toistaa",
   "m_16b047a48c80fb": "Ohita ne",
+  "m_16b0cb5e377338": {
+    "one": "Kopioidaanko käyttäjän {source} asetukset {count} katselijalle?",
+    "other": "Kopioidaanko käyttäjän {source} asetukset {count} katselijalle?"
+  },
   "m_16b0f4058d2cff": {
     "one": "{count} sivusto estetty",
     "other": "{count} sivustoa estetty"
@@ -11923,6 +11948,7 @@
   "m_181f8a144e86ee": "Keskitä",
   "m_181fd8f723835a": "Etherin käyttö samoja tiedostoja käyttävän Plex-palvelimen rinnalla.",
   "m_182090187c7233": "Poista tyyli",
+  "m_1820961113fcab": "Valitse kaikki tämän luettelon katselijat",
   "m_1820f580ce2ee6": "Hae tarkastuslokista",
   "m_1821634b37b328": "Keskeytä {name}",
   "m_18216573f3bae8": "Sääntöjen näyttämät",
@@ -13484,6 +13510,7 @@
   "m_1b4edcf347bcbd": "Poista kansio",
   "m_1b4ef055d4ad05": "Hallitse tietokantoja…",
   "m_1b4f4d317e8967": "Kuuntelee erillisessä portissa {port}. /vela on poistettu käytöstä Etherin pääportissa.",
+  "m_1b5030263e4709": "{failed}/{total} katselijaa jäi muuttamatta",
   "m_1b503bd8470544": "Toiset maailmat",
   "m_1b50d049335039": "Lisää katselija",
   "m_1b51bac0d03b99": "Lisää muutaman sekunnin ennen katselijan ensimmäistä kuvaa. Palvelin piirtää leikkeen ja tallentaa sen välimuistiin.",
@@ -13882,6 +13909,7 @@
   "m_1c322a3b72b81f": "Välilehden nimi",
   "m_1c323c81556ead": "Pyyntöä ei voitu suorittaa loppuun.",
   "m_1c332baf65e1a8": "Kulta",
+  "m_1c339c52d695cc": "Heidän suoratoistorajansa, ikärajansa, kirjastonsa, lapsilukkonsa, ääni- ja tekstitysvalintansa sekä suoran TV:n käyttöoikeutensa korvataan käyttäjän {source} asetuksilla.",
   "m_1c34609f53db43": "Verkko",
   "m_1c346a442a83ca": "0 = automaattinen. Laskee tiedostot, ei elokuvadataa.",
   "m_1c34b0595b5c2f": "Päivässä",
@@ -14537,6 +14565,7 @@
   "m_1d84e5e6137f31": "A–Ö",
   "m_1d85c00d691f28": "Vanhene käyttämättömänä",
   "m_1d85db24be65ea": "Valinnainen ”Your Watchlist” -RSS-osoite plex.tv:stä omistajan seurantalistalle.",
+  "m_1d8618610cd529": "Heidän historiansa, aloitusnäkymänsä ja asetuksensa säilyvät, mutta he eivät voi katsoa mitään ennen kuin sallit käytön uudelleen.",
   "m_1d863770e0e7b5": "Polku Etherissä",
   "m_1d866f70e40651": "Parhaan elokuvan Oscarin voittaneet elokuvat, päivitetään MDBLististä.",
   "m_1d88053cf87051": "Muunnos toimii jo.",
@@ -14780,6 +14809,10 @@
   "m_1dfe960eaa6224": "Kenttä",
   "m_1dfeae463f6cd7": "Testaa päätepiste",
   "m_1dfed709501755": "Poistaa kirjaston konsolista ja sovelluksista. Media, nimikkeet ja katseluhistoria säilyvät. Vain kirjaston määritelmä poistetaan.",
+  "m_1dff69b0a6ae72": {
+    "one": "Valitse katselija malliksi. Hänen suoratoistorajansa, ikärajansa, sallitut kirjastonsa, lapsilukkonsa, ääni- ja tekstitysvalintansa sekä suoran TV:n käyttöoikeutensa kopioidaan {count} valitulle katselijalle. Kirjautuminen, katseluhistoria ja maku pysyvät ennallaan.",
+    "other": "Valitse katselija malliksi. Hänen suoratoistorajansa, ikärajansa, sallitut kirjastonsa, lapsilukkonsa, ääni- ja tekstitysvalintansa sekä suoran TV:n käyttöoikeutensa kopioidaan {count} valitulle katselijalle. Kirjautuminen, katseluhistoria ja maku pysyvät ennallaan."
+  },
   "m_1e0129fab055e5": "Pidä konsoli portissa, jota et avaa verkon ulkopuolelle, samalla kun sovellukset käyttävät pääporttia.",
   "m_1e01752135d2e4": "Aloitetaanko vaiheittainen päivitys?",
   "m_1e022b1ebc7a4f": "Käyttöön otettu suunta alkaa tästä hetkestä. Aiempaa historiaa ei kopioida.",

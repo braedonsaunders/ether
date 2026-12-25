@@ -347,6 +347,7 @@
   "m_00c14f264d9c1e": "En baggrundsopgave i pluginnet {name} fejlede mere end én gang.",
   "m_00c1a960e10aa4": "Bundsolid",
   "m_00c260838454a0": "Nye versioner når ud til serverne lidt ad gangen. Denne installeres af sig selv efter {time}, om natten, når ingen ser noget.",
+  "m_00c2b6854f2e01": "Kopiér indstillinger fra…",
   "m_00c2b6d888bb74": "Denne optagelse er ikke længere tilgængelig. Start en ny.",
   "m_00c2d32601c897": "Vurdering",
   "m_00c328b142201f": "Til",
@@ -585,6 +586,10 @@
   "m_012fbd39f26d5d": "Registrerede hver kørsel",
   "m_013085e3ac1ef6": "Browser · {platform}",
   "m_0130b1fa48be24": "Dette plugin kommer fra en ekstern adresse og er ikke gennemgået til Ether-kataloget. Installer det kun, hvis du stoler på udvikleren.",
+  "m_01322ddc496f85": {
+    "one": "Genoptag adgang for {count} seer?",
+    "other": "Genoptag adgang for {count} seere?"
+  },
   "m_0132a8ffce0214": "Festdagen samt dagen før og efter",
   "m_0132c3a6cc5e93": "Formen på bibliotekets plakatkort i apps.",
   "m_0135cafb04fed1": "Indlæser bibliotekscacher",
@@ -1148,6 +1153,10 @@
   "m_0253e1d5d02e1c": "Venter på, at Ether kommer tilbage…",
   "m_02551559011b7c": "Feedresultater",
   "m_025518f93d18be": "Langsomme eller ustabile udbydere, eller titler med høj bitrate, der går i stå.",
+  "m_0255c39f7c3183": {
+    "one": "{count} seer valgt",
+    "other": "{count} seere valgt"
+  },
   "m_02564dad02cd01": "Intet for denne seer lige nu.",
   "m_0256c612d363b3": "Etiketskrifttype",
   "m_025788feadfaf4": "Lidt",
@@ -5835,6 +5844,7 @@
   "m_0bdc35cd93febe": "Maskiner med mere end én grafikenhed, hvor Ether vælger den forkerte.",
   "m_0bdcc953ae29cd": "Gem indstillinger",
   "m_0bdd86dac209e6": "Hvor titlen er produceret",
+  "m_0bde5c9b3c7db1": "{done} af {total}",
   "m_0bde8a507ea480": "Ether sender en JSON-POST med kind, title, message og at. Tilføj eventuelt et bearer-token. Kun HTTP 2xx-svar tæller som accepteret.",
   "m_0bde91468fa2cf": "En .etherpkg- eller .zip-pluginpakke fra din computer",
   "m_0bdfc62977f9d0": "Apps",
@@ -6119,6 +6129,7 @@
   "m_0c7eed91df4e91": "Kildeseerens Plex-token",
   "m_0c7f3173be57f4": "Hvad skal Ether gøre?",
   "m_0c7f88046b8948": "Alle medvirkende",
+  "m_0c7fc768d5a4db": "De kan logge ind og se med igen.",
   "m_0c80f61b732d11": "Diskcache",
   "m_0c80f7495340c5": "Skjul også denne række",
   "m_0c823bbecb1380": "Datoer, der varierer (påske, ramadan, diwali …), beregnes hvert år.",
@@ -10625,6 +10636,7 @@
   "m_15924e6befaa70": "Kun visningen ændres. Ingen data slettes.",
   "m_1592a45425b66b": "Hvordan kan Ether hjælpe?",
   "m_1592f440f11794": "synlige af {total}",
+  "m_1592fdc08b191f": "Valgte seere",
   "m_159310a0fa00a0": "Åbn opsætning",
   "m_15933a58c2e60f": "Torrent-downloads",
   "m_15935bc6880be6": "Vises i fanelinjen øverst i {name} i Vela.",
@@ -10849,6 +10861,7 @@
     "other": "Oprettede {count} samlinger ({skipped} findes allerede)."
   },
   "m_1602dbcba0275a": "Alt, der bruger den, venter på den.",
+  "m_16031223458925": "Dette logger dem ud af alle apps og enheder. De kan logge ind igen.",
   "m_1603d1a94ac714": "Proxyreglen kunne ikke gemmes.",
   "m_1604546e6e5a86": "Forbindelseslink til databasen",
   "m_160642dd8f2256": "Cinemeta bruger et brugerdefineret slutpunkt ({variable}): {url}",
@@ -11087,6 +11100,10 @@
   "m_167f848c16cc0c": "Slå til, hvis du alligevel bruger undertekster. Lad være slået fra, hvis du foretrækker dubbing.",
   "m_1680728c76fed2": "Målte, hvor lang tid hver afspilning tog om at starte",
   "m_168106ff85a6aa": "Pluginet bad ikke om mere.",
+  "m_168157e0b803f6": {
+    "one": "Sæt adgang på pause for {count} seer?",
+    "other": "Sæt adgang på pause for {count} seere?"
+  },
   "m_16821abd8a46a1": "Streamen returnerede HTTP {code}.",
   "m_16828d630bdc49": "Send Ethers fulde historik til denne server",
   "m_1682b7347f70bf": "Finder en fil",
@@ -11124,6 +11141,10 @@
   "m_1695108021c9c2": "Højeste opløsning",
   "m_1695218d1e5996": "Plex-guide",
   "m_1695a58d49a8c4": "Laver udkast …",
+  "m_1695e84f8aee53": {
+    "one": "Log {count} seer ud overalt?",
+    "other": "Log {count} seere ud overalt?"
+  },
   "m_1696efbdefa5ad": "Ekstra til afspilning",
   "m_169791d09d5eb5": "Kun tvungne spor",
   "m_1697a15b72ec13": "Alt andet",
@@ -11182,6 +11203,10 @@
   "m_16af1c381e0a96": "Failover",
   "m_16b03fbbab13d1": "Appen meldte, hvad den kan afspille",
   "m_16b047a48c80fb": "Spring dem over",
+  "m_16b0cb5e377338": {
+    "one": "Kopiér indstillingerne fra {source} til {count} seer?",
+    "other": "Kopiér indstillingerne fra {source} til {count} seere?"
+  },
   "m_16b0f4058d2cff": {
     "one": "{count} websted blokeret",
     "other": "{count} websteder blokeret"
@@ -11923,6 +11948,7 @@
   "m_181f8a144e86ee": "Centrer",
   "m_181fd8f723835a": "At køre Ether ved siden af en Plex-server, der bruger de samme filer.",
   "m_182090187c7233": "Slet stil",
+  "m_1820961113fcab": "Vælg alle seere på denne liste",
   "m_1820f580ce2ee6": "Søg i revisionsloggen",
   "m_1821634b37b328": "Sæt {name} på pause",
   "m_18216573f3bae8": "Vist af regler",
@@ -13484,6 +13510,7 @@
   "m_1b4edcf347bcbd": "Fjern mappe",
   "m_1b4ef055d4ad05": "Administrer databaser…",
   "m_1b4f4d317e8967": "Lytter på dedikeret port {port}. /vela er slået fra på Ethers hovedport.",
+  "m_1b5030263e4709": "{failed} af {total} seere blev ikke ændret",
   "m_1b503bd8470544": "Andre verdener",
   "m_1b50d049335039": "Tilføj seer",
   "m_1b51bac0d03b99": "Tilføjer nogle sekunder, før seeren ser det første billede. Klippet tegnes og gemmes i cachen på serveren.",
@@ -13882,6 +13909,7 @@
   "m_1c322a3b72b81f": "Fanenavn",
   "m_1c323c81556ead": "Anmodningen kunne ikke gennemføres.",
   "m_1c332baf65e1a8": "Guld",
+  "m_1c339c52d695cc": "Deres streamgrænse, aldersgrænse, biblioteker, forældrekontrol, lyd- og undertekstvalg samt adgang til live-tv erstattes med indstillingerne fra {source}.",
   "m_1c34609f53db43": "Netværk",
   "m_1c346a442a83ca": "0 = automatisk. Tæller filer, ikke filmdata.",
   "m_1c34b0595b5c2f": "Pr. dag",
@@ -14537,6 +14565,7 @@
   "m_1d84e5e6137f31": "A–Å",
   "m_1d85c00d691f28": "Udløb efter inaktivitet",
   "m_1d85db24be65ea": "Valgfri RSS-URL “Your Watchlist” fra plex.tv til ejerens overvågningsliste.",
+  "m_1d8618610cd529": "De beholder deres historik, startside og indstillinger, men kan ikke se noget, før du genoptager adgangen.",
   "m_1d863770e0e7b5": "Sti i Ether",
   "m_1d866f70e40651": "Film, der har vundet en Oscar for bedste film, opdateret via MDBList.",
   "m_1d88053cf87051": "Konvertering virker allerede.",
@@ -14780,6 +14809,10 @@
   "m_1dfe960eaa6224": "Felt",
   "m_1dfeae463f6cd7": "Test endpoint",
   "m_1dfed709501755": "Fjerner biblioteket fra konsollen og apps. Medier, titler og seerhistorik bevares. Kun selve biblioteksdefinitionen fjernes.",
+  "m_1dff69b0a6ae72": {
+    "one": "Vælg en seer som skabelon. Deres streamgrænse, aldersgrænse, tilladte biblioteker, forældrekontrol, lyd- og undertekstvalg samt adgang til live-tv kopieres til den {count} valgte seer. Login, afspilningshistorik og smag forbliver uændrede.",
+    "other": "Vælg en seer som skabelon. Deres streamgrænse, aldersgrænse, tilladte biblioteker, forældrekontrol, lyd- og undertekstvalg samt adgang til live-tv kopieres til de {count} valgte seere. Login, afspilningshistorik og smag forbliver uændrede."
+  },
   "m_1e0129fab055e5": "Hold konsollen på en port, du ikke åbner udefra, mens apps bruger hovedporten.",
   "m_1e01752135d2e4": "Start rullende opdatering?",
   "m_1e022b1ebc7a4f": "Når du slår en retning til, gælder den fra nu. Tidligere historik kopieres ikke.",

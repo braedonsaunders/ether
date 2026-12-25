@@ -352,6 +352,7 @@
   "m_00c14f264d9c1e": "Una tarea en segundo plano del plugin {name} falló más de una vez.",
   "m_00c1a960e10aa4": "A prueba de todo",
   "m_00c260838454a0": "Las versiones nuevas llegan a los servidores poco a poco. Esta se instalará sola después del {time}, de noche, cuando nadie esté viendo nada.",
+  "m_00c2b6854f2e01": "Copiar ajustes de…",
   "m_00c2b6d888bb74": "Esta grabación ya no está disponible. Inicia una nueva.",
   "m_00c2d32601c897": "Veredicto",
   "m_00c328b142201f": "Para",
@@ -594,6 +595,11 @@
   "m_012fbd39f26d5d": "Registró cada ejecución",
   "m_013085e3ac1ef6": "Navegador · {platform}",
   "m_0130b1fa48be24": "Este plugin procede de una dirección externa y no se ha revisado para el catálogo de Ether. Instálalo solo si confías en su autor.",
+  "m_01322ddc496f85": {
+    "one": "¿Reanudar el acceso de {count} espectador?",
+    "many": "¿Reanudar el acceso de {count} espectadores?",
+    "other": "¿Reanudar el acceso de {count} espectadores?"
+  },
   "m_0132a8ffce0214": "El día de la fiesta, el anterior y el siguiente",
   "m_0132c3a6cc5e93": "Forma de las imágenes de los títulos de esta biblioteca en las aplicaciones.",
   "m_0135cafb04fed1": "Cargando cachés de bibliotecas",
@@ -1169,6 +1175,11 @@
   "m_0253e1d5d02e1c": "Esperando a que Ether vuelva…",
   "m_02551559011b7c": "Resultados de feeds",
   "m_025518f93d18be": "Para proveedores lentos o irregulares, o títulos con una tasa de bits alta que se detienen.",
+  "m_0255c39f7c3183": {
+    "one": "{count} espectador seleccionado",
+    "many": "{count} espectadores seleccionados",
+    "other": "{count} espectadores seleccionados"
+  },
   "m_02564dad02cd01": "Nada para este espectador ahora mismo.",
   "m_0256c612d363b3": "Fuente de la etiqueta",
   "m_025788feadfaf4": "Leve",
@@ -5951,6 +5962,7 @@
   "m_0bdc35cd93febe": "Equipos con varios dispositivos gráficos en los que Ether selecciona el incorrecto.",
   "m_0bdcc953ae29cd": "Guardar ajustes",
   "m_0bdd86dac209e6": "Dónde se produjo el título",
+  "m_0bde5c9b3c7db1": "{done} de {total}",
   "m_0bde8a507ea480": "Ether envía un POST JSON con kind, title, message y at. Opcionalmente, añade un token Bearer. Solo las respuestas HTTP 2xx cuentan como aceptadas.",
   "m_0bde91468fa2cf": "Un paquete de plugin .etherpkg o .zip de tu ordenador",
   "m_0bdfc62977f9d0": "Aplicaciones",
@@ -6242,6 +6254,7 @@
   "m_0c7eed91df4e91": "Token de Plex del espectador de origen",
   "m_0c7f3173be57f4": "¿Qué debería hacer Ether?",
   "m_0c7f88046b8948": "Todos los créditos",
+  "m_0c7fc768d5a4db": "Pueden volver a iniciar sesión y ver contenido.",
   "m_0c80f61b732d11": "Caché en disco",
   "m_0c80f7495340c5": "Ocultar también esta fila",
   "m_0c823bbecb1380": "Las fechas variables (Pascua, Ramadán, Diwali…) se calculan cada año.",
@@ -10843,6 +10856,7 @@
   "m_15924e6befaa70": "Solo cambia lo que se muestra. Los datos se conservan.",
   "m_1592a45425b66b": "¿Cómo puede ayudarte Ether?",
   "m_1592f440f11794": "visibles de {total}",
+  "m_1592fdc08b191f": "Espectadores seleccionados",
   "m_159310a0fa00a0": "Abrir configuración",
   "m_15933a58c2e60f": "Descargas torrent",
   "m_15935bc6880be6": "Se muestra en la barra de pestañas en la parte superior de {name} en Vela.",
@@ -11071,6 +11085,7 @@
     "other": "Se crearon {count} colecciones ({skipped} ya existentes)."
   },
   "m_1602dbcba0275a": "Todo lo que lo usa tiene que esperarlo.",
+  "m_16031223458925": "Esto cierra su sesión en todas las aplicaciones y dispositivos. Pueden volver a iniciar sesión.",
   "m_1603d1a94ac714": "No se pudo guardar la regla de proxy.",
   "m_1604546e6e5a86": "Enlace de conexión a la base de datos",
   "m_160642dd8f2256": "Cinemeta usa un punto de conexión personalizado ({variable}): {url}",
@@ -11312,6 +11327,11 @@
   "m_167f848c16cc0c": "Actívalo si ya usas subtítulos. Déjalo desactivado si dependes de los doblajes.",
   "m_1680728c76fed2": "Midió cuánto tardó en empezar cada reproducción",
   "m_168106ff85a6aa": "El plugin no pidió más.",
+  "m_168157e0b803f6": {
+    "one": "¿Pausar el acceso de {count} espectador?",
+    "many": "¿Pausar el acceso de {count} espectadores?",
+    "other": "¿Pausar el acceso de {count} espectadores?"
+  },
   "m_16821abd8a46a1": "El stream devolvió HTTP {code}.",
   "m_16828d630bdc49": "Enviar todo el historial de Ether a este servidor",
   "m_1682b7347f70bf": "Búsqueda de archivo",
@@ -11350,6 +11370,11 @@
   "m_1695108021c9c2": "Resolución máxima",
   "m_1695218d1e5996": "Guía de Plex",
   "m_1695a58d49a8c4": "Redactando…",
+  "m_1695e84f8aee53": {
+    "one": "¿Cerrar la sesión de {count} espectador en todas partes?",
+    "many": "¿Cerrar la sesión de {count} espectadores en todas partes?",
+    "other": "¿Cerrar la sesión de {count} espectadores en todas partes?"
+  },
   "m_1696efbdefa5ad": "Extras de reproducción",
   "m_169791d09d5eb5": "Solo pistas forzadas",
   "m_1697a15b72ec13": "Todo lo demás",
@@ -11409,6 +11434,11 @@
   "m_16af1c381e0a96": "Conmutación por error",
   "m_16b03fbbab13d1": "La aplicación indicó qué puede reproducir",
   "m_16b047a48c80fb": "Saltarlos",
+  "m_16b0cb5e377338": {
+    "one": "¿Copiar los ajustes de {source} a {count} espectador?",
+    "many": "¿Copiar los ajustes de {source} a {count} espectadores?",
+    "other": "¿Copiar los ajustes de {source} a {count} espectadores?"
+  },
   "m_16b0f4058d2cff": {
     "many": "{count} sitios bloqueados",
     "one": "{count} sitio bloqueado",
@@ -12167,6 +12197,7 @@
   "m_181f8a144e86ee": "Centrar",
   "m_181fd8f723835a": "Usar Ether junto a un servidor Plex que usa los mismos archivos.",
   "m_182090187c7233": "Eliminar estilo",
+  "m_1820961113fcab": "Seleccionar todos los espectadores de esta lista",
   "m_1820f580ce2ee6": "Buscar en el registro de auditoría",
   "m_1821634b37b328": "Pausar {name}",
   "m_18216573f3bae8": "Visibles por reglas",
@@ -13753,6 +13784,7 @@
   "m_1b4edcf347bcbd": "Quitar carpeta",
   "m_1b4ef055d4ad05": "Gestionar bases de datos…",
   "m_1b4f4d317e8967": "Escuchando en el puerto dedicado {port}. /vela está desactivado en el puerto principal de Ether.",
+  "m_1b5030263e4709": "No se cambiaron {failed} de {total} espectadores",
   "m_1b503bd8470544": "Otros mundos",
   "m_1b50d049335039": "Agregar espectador",
   "m_1b51bac0d03b99": "Añade unos segundos antes de que el espectador vea el programa. El servidor genera y guarda el clip.",
@@ -14156,6 +14188,7 @@
   "m_1c322a3b72b81f": "Etiqueta de la pestaña",
   "m_1c323c81556ead": "La solicitud no se pudo completar.",
   "m_1c332baf65e1a8": "Oro",
+  "m_1c339c52d695cc": "Su límite de reproducciones, límite de clasificación, bibliotecas, control parental, opciones de audio y subtítulos y acceso a TV en directo se sustituyen por los de {source}.",
   "m_1c34609f53db43": "Red",
   "m_1c346a442a83ca": "0 = automático. Cuenta archivos, no datos de películas.",
   "m_1c34b0595b5c2f": "Por día",
@@ -14821,6 +14854,7 @@
   "m_1d84e5e6137f31": "A–Z",
   "m_1d85c00d691f28": "Caducar tras inactividad",
   "m_1d85db24be65ea": "URL RSS opcional de «Your Watchlist» en plex.tv para la lista de seguimiento del propietario.",
+  "m_1d8618610cd529": "Conservan su historial, su inicio y sus ajustes, pero no pueden ver nada hasta que reanudes el acceso.",
   "m_1d863770e0e7b5": "Ruta en Ether",
   "m_1d866f70e40651": "Películas ganadoras del Óscar a la mejor película, actualizadas desde MDBList.",
   "m_1d88053cf87051": "La conversión ya funciona.",
@@ -15069,6 +15103,11 @@
   "m_1dfe960eaa6224": "Campo",
   "m_1dfeae463f6cd7": "Probar endpoint",
   "m_1dfed709501755": "Quita la biblioteca de la consola y de las aplicaciones. Se conservan los archivos de contenido, los títulos y el historial. Solo se elimina la definición de la biblioteca.",
+  "m_1dff69b0a6ae72": {
+    "one": "Elige un espectador como plantilla. Su límite de reproducciones, límite de clasificación, bibliotecas permitidas, control parental, opciones de audio y subtítulos y acceso a TV en directo se copian al {count} espectador seleccionado. El inicio de sesión, el historial de reproducción y los gustos se mantienen intactos.",
+    "many": "Elige un espectador como plantilla. Su límite de reproducciones, límite de clasificación, bibliotecas permitidas, control parental, opciones de audio y subtítulos y acceso a TV en directo se copian a los {count} espectadores seleccionados. El inicio de sesión, el historial de reproducción y los gustos se mantienen intactos.",
+    "other": "Elige un espectador como plantilla. Su límite de reproducciones, límite de clasificación, bibliotecas permitidas, control parental, opciones de audio y subtítulos y acceso a TV en directo se copian a los {count} espectadores seleccionados. El inicio de sesión, el historial de reproducción y los gustos se mantienen intactos."
+  },
   "m_1e0129fab055e5": "Para mantener la consola en un puerto privado mientras las aplicaciones usan el principal.",
   "m_1e01752135d2e4": "¿Iniciar actualización gradual?",
   "m_1e022b1ebc7a4f": "Al activar una dirección, empieza desde ahora. No se copia el historial anterior.",

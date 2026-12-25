@@ -352,6 +352,7 @@
   "m_00c14f264d9c1e": "Uma tarefa em segundo plano do plugin {name} falhou mais de uma vez.",
   "m_00c1a960e10aa4": "À prova de tudo",
   "m_00c260838454a0": "Novas versões chegam aos servidores aos poucos. Esta será instalada sozinha depois de {time}, à noite, quando ninguém estiver assistindo.",
+  "m_00c2b6854f2e01": "Copiar configurações de…",
   "m_00c2b6d888bb74": "Esta gravação não está mais disponível. Inicie uma nova.",
   "m_00c2d32601c897": "Veredito",
   "m_00c328b142201f": "Para",
@@ -594,6 +595,11 @@
   "m_012fbd39f26d5d": "Registrou cada execução",
   "m_013085e3ac1ef6": "Navegador · {platform}",
   "m_0130b1fa48be24": "Este plugin vem de um endereço externo e não foi revisado para o catálogo do Ether. Instale-o apenas se confiar no autor.",
+  "m_01322ddc496f85": {
+    "one": "Retomar o acesso de {count} espectador?",
+    "many": "Retomar o acesso de {count} espectadores?",
+    "other": "Retomar o acesso de {count} espectadores?"
+  },
   "m_0132a8ffce0214": "O dia do festival, a véspera e o dia seguinte",
   "m_0132c3a6cc5e93": "Formato da capa dos títulos desta biblioteca nos aplicativos.",
   "m_0135cafb04fed1": "Carregando caches das bibliotecas",
@@ -1169,6 +1175,11 @@
   "m_0253e1d5d02e1c": "Aguardando o Ether voltar…",
   "m_02551559011b7c": "Resultados dos feeds",
   "m_025518f93d18be": "Provedores lentos ou instáveis, ou títulos de alta taxa de bits que travam.",
+  "m_0255c39f7c3183": {
+    "one": "{count} espectador selecionado",
+    "many": "{count} espectadores selecionados",
+    "other": "{count} espectadores selecionados"
+  },
   "m_02564dad02cd01": "Nada para este espectador agora.",
   "m_0256c612d363b3": "Fonte do rótulo",
   "m_025788feadfaf4": "Leve",
@@ -5951,6 +5962,7 @@
   "m_0bdc35cd93febe": "Equipamentos com mais de um dispositivo gráfico, quando o Ether escolhe o errado.",
   "m_0bdcc953ae29cd": "Salvar configurações",
   "m_0bdd86dac209e6": "Onde o título foi produzido",
+  "m_0bde5c9b3c7db1": "{done} de {total}",
   "m_0bde8a507ea480": "O Ether envia um POST JSON com kind, title, message e at. Opcionalmente, adicione um token Bearer. Somente respostas HTTP 2xx contam como aceitas.",
   "m_0bde91468fa2cf": "Um pacote de plugin .etherpkg ou .zip do seu computador",
   "m_0bdfc62977f9d0": "Aplicativos",
@@ -6242,6 +6254,7 @@
   "m_0c7eed91df4e91": "Token do Plex do espectador de origem",
   "m_0c7f3173be57f4": "O que o Ether deve fazer?",
   "m_0c7f88046b8948": "Todos os créditos",
+  "m_0c7fc768d5a4db": "Eles podem entrar e assistir novamente.",
   "m_0c80f61b732d11": "Cache em disco",
   "m_0c80f7495340c5": "Ocultar esta fileira também",
   "m_0c823bbecb1380": "As datas de feriados móveis (Páscoa, Ramadã, Diwali…) são calculadas todo ano.",
@@ -10843,6 +10856,7 @@
   "m_15924e6befaa70": "Só muda o que aparece. Os dados são mantidos.",
   "m_1592a45425b66b": "Como o Ether pode ajudar?",
   "m_1592f440f11794": "visíveis de {total}",
+  "m_1592fdc08b191f": "Espectadores selecionados",
   "m_159310a0fa00a0": "Abrir configuração",
   "m_15933a58c2e60f": "Downloads torrent",
   "m_15935bc6880be6": "Exibido na barra de abas no topo de {name} no Vela.",
@@ -11071,6 +11085,7 @@
     "other": "{count} coleções criadas ({skipped} já existentes)."
   },
   "m_1602dbcba0275a": "Tudo o que o usa precisa esperar por ele.",
+  "m_16031223458925": "Isso os desconecta de todos os apps e dispositivos. Eles podem entrar novamente.",
   "m_1603d1a94ac714": "Não foi possível salvar a regra de proxy.",
   "m_1604546e6e5a86": "Link de conexão com o banco de dados",
   "m_160642dd8f2256": "Cinemeta usa um endpoint personalizado ({variable}): {url}",
@@ -11312,6 +11327,11 @@
   "m_167f848c16cc0c": "Ative se você já usa legendas. Desative se depender de dublagem.",
   "m_1680728c76fed2": "Mediu quanto tempo cada reprodução levou para começar",
   "m_168106ff85a6aa": "O plugin não pediu mais.",
+  "m_168157e0b803f6": {
+    "one": "Pausar o acesso de {count} espectador?",
+    "many": "Pausar o acesso de {count} espectadores?",
+    "other": "Pausar o acesso de {count} espectadores?"
+  },
   "m_16821abd8a46a1": "O stream retornou HTTP {code}.",
   "m_16828d630bdc49": "Enviar todo o histórico do Ether para este servidor",
   "m_1682b7347f70bf": "Localizando um arquivo",
@@ -11350,6 +11370,11 @@
   "m_1695108021c9c2": "Maior resolução",
   "m_1695218d1e5996": "Guia do Plex",
   "m_1695a58d49a8c4": "Rascunhando…",
+  "m_1695e84f8aee53": {
+    "one": "Desconectar {count} espectador de todos os lugares?",
+    "many": "Desconectar {count} espectadores de todos os lugares?",
+    "other": "Desconectar {count} espectadores de todos os lugares?"
+  },
   "m_1696efbdefa5ad": "Extras de reprodução",
   "m_169791d09d5eb5": "Somente faixas forçadas",
   "m_1697a15b72ec13": "Todo o resto",
@@ -11409,6 +11434,11 @@
   "m_16af1c381e0a96": "Failover",
   "m_16b03fbbab13d1": "O aplicativo informou o que pode reproduzir",
   "m_16b047a48c80fb": "Omitir",
+  "m_16b0cb5e377338": {
+    "one": "Copiar as configurações de {source} para {count} espectador?",
+    "many": "Copiar as configurações de {source} para {count} espectadores?",
+    "other": "Copiar as configurações de {source} para {count} espectadores?"
+  },
   "m_16b0f4058d2cff": {
     "many": "{count} sites bloqueados",
     "one": "{count} site bloqueado",
@@ -12167,6 +12197,7 @@
   "m_181f8a144e86ee": "Centralizar",
   "m_181fd8f723835a": "Usar o Ether ao lado de um servidor Plex com os mesmos arquivos.",
   "m_182090187c7233": "Excluir estilo",
+  "m_1820961113fcab": "Selecionar todos os espectadores desta lista",
   "m_1820f580ce2ee6": "Pesquisar no registro de auditoria",
   "m_1821634b37b328": "Pausar {name}",
   "m_18216573f3bae8": "Exibidos pelas regras",
@@ -13757,6 +13788,7 @@
   "m_1b4edcf347bcbd": "Remover pasta",
   "m_1b4ef055d4ad05": "Gerenciar bancos de dados…",
   "m_1b4f4d317e8967": "Escutando na porta dedicada {port}. /vela está desativado na porta principal do Ether.",
+  "m_1b5030263e4709": "{failed} de {total} espectadores não foram alterados",
   "m_1b503bd8470544": "Outros mundos",
   "m_1b50d049335039": "Adicionar espectador",
   "m_1b51bac0d03b99": "Acrescenta alguns segundos antes de mostrar o programa. O servidor produz o clipe e o guarda em cache.",
@@ -14160,6 +14192,7 @@
   "m_1c322a3b72b81f": "Rótulo da aba",
   "m_1c323c81556ead": "A solicitação não pôde ser concluída.",
   "m_1c332baf65e1a8": "Ouro",
+  "m_1c339c52d695cc": "O limite de transmissões, o limite de classificação, as bibliotecas, o controle parental, as escolhas de áudio e legendas e o acesso à TV ao vivo são substituídos pelos de {source}.",
   "m_1c34609f53db43": "Rede",
   "m_1c346a442a83ca": "0 = automático. Conta arquivos, não dados de filmes.",
   "m_1c34b0595b5c2f": "Por dia",
@@ -14825,6 +14858,7 @@
   "m_1d84e5e6137f31": "A–Z",
   "m_1d85c00d691f28": "Expirar após inatividade",
   "m_1d85db24be65ea": "URL RSS opcional “Your Watchlist” de plex.tv para a lista para assistir do proprietário.",
+  "m_1d8618610cd529": "Eles mantêm o histórico, o Início e as configurações, mas não podem assistir até você retomar o acesso.",
   "m_1d863770e0e7b5": "Caminho no Ether",
   "m_1d866f70e40651": "Filmes que ganharam o Oscar de melhor filme, atualizados pelo MDBList.",
   "m_1d88053cf87051": "A conversão já está funcionando.",
@@ -15073,6 +15107,11 @@
   "m_1dfe960eaa6224": "Campo",
   "m_1dfeae463f6cd7": "Testar endpoint",
   "m_1dfed709501755": "Remove a biblioteca do console e dos aplicativos. A mídia, os títulos e o histórico são mantidos. Apenas a definição da biblioteca é removida.",
+  "m_1dff69b0a6ae72": {
+    "one": "Escolha um espectador para usar como modelo. O limite de transmissões, o limite de classificação, as bibliotecas permitidas, o controle parental, as escolhas de áudio e legendas e o acesso à TV ao vivo são copiados para o {count} espectador selecionado. Login, histórico de reprodução e gostos permanecem como estão.",
+    "many": "Escolha um espectador para usar como modelo. O limite de transmissões, o limite de classificação, as bibliotecas permitidas, o controle parental, as escolhas de áudio e legendas e o acesso à TV ao vivo são copiados para os {count} espectadores selecionados. Login, histórico de reprodução e gostos permanecem como estão.",
+    "other": "Escolha um espectador para usar como modelo. O limite de transmissões, o limite de classificação, as bibliotecas permitidas, o controle parental, as escolhas de áudio e legendas e o acesso à TV ao vivo são copiados para os {count} espectadores selecionados. Login, histórico de reprodução e gostos permanecem como estão."
+  },
   "m_1e0129fab055e5": "Para manter o console em uma porta privada enquanto os aplicativos usam a principal.",
   "m_1e01752135d2e4": "Iniciar atualização contínua?",
   "m_1e022b1ebc7a4f": "Ativar uma direção vale a partir de agora. O histórico anterior não é copiado.",

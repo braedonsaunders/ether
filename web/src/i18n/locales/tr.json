@@ -347,6 +347,7 @@
   "m_00c14f264d9c1e": "{name} eklentisinin bir arka plan görevi birden fazla kez başarısız oldu.",
   "m_00c1a960e10aa4": "Kaya gibi sağlam",
   "m_00c260838454a0": "Yeni sürümler sunuculara yavaş yavaş ulaşır. Bu sürüm {time} sonrasında, gece kimse izlemediğinde kendiliğinden yüklenecek.",
+  "m_00c2b6854f2e01": "Ayarları şuradan kopyala…",
   "m_00c2b6d888bb74": "Bu kayıt artık kullanılamıyor. Yeni bir kayıt başlatın.",
   "m_00c2d32601c897": "Karar",
   "m_00c328b142201f": "Hedef",
@@ -585,6 +586,10 @@
   "m_012fbd39f26d5d": "Her çalıştırmayı kaydetti",
   "m_013085e3ac1ef6": "Tarayıcı · {platform}",
   "m_0130b1fa48be24": "Bu eklenti harici bir adresten gelir ve Ether kataloğu için incelenmemiştir. Yalnızca yazarına güveniyorsanız yükleyin.",
+  "m_01322ddc496f85": {
+    "one": "{count} izleyicinin erişimi sürdürülsün mü?",
+    "other": "{count} izleyicinin erişimi sürdürülsün mü?"
+  },
   "m_0132a8ffce0214": "Bayram günü ile önceki ve sonraki gün",
   "m_0132c3a6cc5e93": "Bu kitaplığın uygulamalardaki kartlarının şekli.",
   "m_0135cafb04fed1": "Kütüphane önbellekleri yükleniyor",
@@ -1148,6 +1153,10 @@
   "m_0253e1d5d02e1c": "Ether'in geri gelmesi bekleniyor…",
   "m_02551559011b7c": "Akış sonuçları",
   "m_025518f93d18be": "Yavaş veya dengesiz sağlayıcılar ya da oynatırken takılan yüksek bit hızlı içerikler.",
+  "m_0255c39f7c3183": {
+    "one": "{count} izleyici seçildi",
+    "other": "{count} izleyici seçildi"
+  },
   "m_02564dad02cd01": "Şu anda bu izleyici için bir şey yok.",
   "m_0256c612d363b3": "Etiket yazı tipi",
   "m_025788feadfaf4": "Hafif",
@@ -5835,6 +5844,7 @@
   "m_0bdc35cd93febe": "Ether’in yanlışını seçtiği birden fazla grafik aygıtı bulunan bilgisayarlar.",
   "m_0bdcc953ae29cd": "Ayarları kaydet",
   "m_0bdd86dac209e6": "İçeriğin yapıldığı yer",
+  "m_0bde5c9b3c7db1": "{done}/{total}",
   "m_0bde8a507ea480": "Ether; kind, title, message ve at alanlarını içeren bir JSON POST gönderir. İsteğe bağlı olarak bir bearer belirteci ekleyin. Yalnızca HTTP 2xx yanıtları kabul edilmiş sayılır.",
   "m_0bde91468fa2cf": "Bilgisayarınızdan bir .etherpkg veya .zip eklenti paketi",
   "m_0bdfc62977f9d0": "Uygulamalar",
@@ -6113,6 +6123,7 @@
   "m_0c7eed91df4e91": "Kaynak izleyicinin Plex belirteci",
   "m_0c7f3173be57f4": "Ether ne yapsın?",
   "m_0c7f88046b8948": "Tüm katkılar",
+  "m_0c7fc768d5a4db": "Yeniden oturum açıp izleyebilirler.",
   "m_0c80f61b732d11": "Disk önbelleği",
   "m_0c80f7495340c5": "Bu satırı da gizle",
   "m_0c823bbecb1380": "Tarihi değişen bayramların (Paskalya, Ramazan, Diwali…) tarihleri her yıl hesaplanır.",
@@ -10616,6 +10627,7 @@
   "m_15924e6befaa70": "Yalnızca görünüm değişir. Veri silinmez.",
   "m_1592a45425b66b": "Ether nasıl yardımcı olabilir?",
   "m_1592f440f11794": "görünen / toplam {total}",
+  "m_1592fdc08b191f": "Seçili izleyiciler",
   "m_159310a0fa00a0": "Kurulumu aç",
   "m_15933a58c2e60f": "Torrent indirmeleri",
   "m_15935bc6880be6": "Vela’da {name} kitaplığının üst kısmındaki sekme çubuğunda gösterilir.",
@@ -10840,6 +10852,7 @@
     "other": "{count} koleksiyon oluşturuldu ({skipped} zaten mevcut)."
   },
   "m_1602dbcba0275a": "Onu kullanan her şey onu bekler.",
+  "m_16031223458925": "Bu işlem tüm uygulama ve cihazlardaki oturumlarını kapatır. Yeniden oturum açabilirler.",
   "m_1603d1a94ac714": "Proxy kuralı kaydedilemedi.",
   "m_1604546e6e5a86": "Veritabanı bağlantı adresi",
   "m_160642dd8f2256": "Cinemeta özel bir uç nokta ({variable}) kullanıyor: {url}",
@@ -11078,6 +11091,10 @@
   "m_167f848c16cc0c": "Zaten altyazı kullanıyorsanız açın. Dublajla izliyorsanız kapalı bırakın.",
   "m_1680728c76fed2": "Her oynatmanın başlamasının ne kadar sürdüğünü ölçtü",
   "m_168106ff85a6aa": "Eklenti daha fazlasını istemedi.",
+  "m_168157e0b803f6": {
+    "one": "{count} izleyicinin erişimi duraklatılsın mı?",
+    "other": "{count} izleyicinin erişimi duraklatılsın mı?"
+  },
   "m_16821abd8a46a1": "Akış HTTP {code} döndürdü.",
   "m_16828d630bdc49": "Ether'in tüm geçmişini bu sunucuya gönder",
   "m_1682b7347f70bf": "Dosya bulma",
@@ -11115,6 +11132,10 @@
   "m_1695108021c9c2": "En yüksek çözünürlük",
   "m_1695218d1e5996": "Plex rehberi",
   "m_1695a58d49a8c4": "Taslak oluşturuluyor…",
+  "m_1695e84f8aee53": {
+    "one": "{count} izleyicinin her yerde oturumu kapatılsın mı?",
+    "other": "{count} izleyicinin her yerde oturumu kapatılsın mı?"
+  },
   "m_1696efbdefa5ad": "Oynatma ekstraları",
   "m_169791d09d5eb5": "Yalnızca zorunlu parçalar",
   "m_1697a15b72ec13": "Diğer her şey",
@@ -11173,6 +11194,10 @@
   "m_16af1c381e0a96": "Yük devretme",
   "m_16b03fbbab13d1": "Uygulama neleri oynatabildiğini bildirdi",
   "m_16b047a48c80fb": "Atla",
+  "m_16b0cb5e377338": {
+    "one": "{source} kullanıcısının ayarları {count} izleyiciye kopyalansın mı?",
+    "other": "{source} kullanıcısının ayarları {count} izleyiciye kopyalansın mı?"
+  },
   "m_16b0f4058d2cff": {
     "one": "{count} site engellendi",
     "other": "{count} site engellendi"
@@ -11911,6 +11936,7 @@
   "m_181f8a144e86ee": "Ortala",
   "m_181fd8f723835a": "Ether'i aynı dosyaları kullanan bir Plex sunucusunun yanında çalıştırmak.",
   "m_182090187c7233": "Stili sil",
+  "m_1820961113fcab": "Bu listedeki tüm izleyicileri seç",
   "m_1820f580ce2ee6": "Denetim günlüğünde ara",
   "m_1821634b37b328": "{name} öğesini duraklat",
   "m_18216573f3bae8": "Kurallarla gösterilenler",
@@ -13472,6 +13498,7 @@
   "m_1b4edcf347bcbd": "Klasörü kaldır",
   "m_1b4ef055d4ad05": "Veritabanlarını yönet…",
   "m_1b4f4d317e8967": "Özel port {port} dinleniyor. /vela, Ether ana portunda kapalı.",
+  "m_1b5030263e4709": "{total} izleyiciden {failed} tanesi değiştirilmedi",
   "m_1b503bd8470544": "Başka dünyalar",
   "m_1b50d049335039": "İzleyici ekle",
   "m_1b51bac0d03b99": "İlk görüntüyü birkaç saniye geciktirir. Klip sunucu tarafından oluşturulur ve önbelleğe alınır.",
@@ -13870,6 +13897,7 @@
   "m_1c322a3b72b81f": "Sekme etiketi",
   "m_1c323c81556ead": "İstek tamamlanamadı.",
   "m_1c332baf65e1a8": "Altın",
+  "m_1c339c52d695cc": "Yayın sınırları, yaş derecelendirme sınırları, kitaplıkları, ebeveyn denetimleri, ses ve altyazı tercihleri ile Canlı TV erişimleri {source} kullanıcısınınkilerle değiştirilir.",
   "m_1c34609f53db43": "Ağ",
   "m_1c346a442a83ca": "0 = otomatik. Film verisini değil, dosyaları sayar.",
   "m_1c34b0595b5c2f": "Günlük",
@@ -14525,6 +14553,7 @@
   "m_1d84e5e6137f31": "A–Z",
   "m_1d85c00d691f28": "Hareketsizlikten sonra süresi dolsun",
   "m_1d85db24be65ea": "Sunucu sahibinin izleme listesi için plex.tv'den isteğe bağlı “Your Watchlist” RSS URL'si.",
+  "m_1d8618610cd529": "Geçmişleri, Ana Sayfaları ve ayarları korunur, ancak siz erişimi sürdürene kadar izleyemezler.",
   "m_1d863770e0e7b5": "Ether içindeki yol",
   "m_1d866f70e40651": "En İyi Film Oscar’ını kazanan filmler, MDBList üzerinden güncellenir.",
   "m_1d88053cf87051": "Dönüştürme zaten çalışıyor.",
@@ -14768,6 +14797,10 @@
   "m_1dfe960eaa6224": "Alan",
   "m_1dfeae463f6cd7": "Uç noktayı test et",
   "m_1dfed709501755": "Kitaplığı konsoldan ve uygulamalardan kaldırır. Medya, kitaplıktaki içerikler ve izleme geçmişi korunur. Yalnızca kitaplığın kendi tanımı silinir.",
+  "m_1dff69b0a6ae72": {
+    "one": "Şablon olarak kullanılacak bir izleyici seçin. Yayın sınırı, yaş derecelendirme sınırı, izin verilen kitaplıklar, ebeveyn denetimleri, ses ve altyazı tercihleri ile Canlı TV erişimi seçili {count} izleyiciye kopyalanır. Oturum açma, izleme geçmişi ve zevkler olduğu gibi kalır.",
+    "other": "Şablon olarak kullanılacak bir izleyici seçin. Yayın sınırı, yaş derecelendirme sınırı, izin verilen kitaplıklar, ebeveyn denetimleri, ses ve altyazı tercihleri ile Canlı TV erişimi seçili {count} izleyiciye kopyalanır. Oturum açma, izleme geçmişi ve zevkler olduğu gibi kalır."
+  },
   "m_1e0129fab055e5": "Uygulamalar ana bağlantı noktasını kullanırken konsolu dışarıya açmadığınız bir bağlantı noktasında tutmak için.",
   "m_1e01752135d2e4": "Kademeli güncelleme başlatılsın mı?",
   "m_1e022b1ebc7a4f": "Bir yönü açtığınızda senkronizasyon şu andan itibaren başlar. Geçmiş kopyalanmaz.",

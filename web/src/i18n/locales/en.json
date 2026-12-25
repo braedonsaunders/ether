@@ -347,6 +347,7 @@
   "m_00c14f264d9c1e": "A background task of the {name} plugin failed more than once.",
   "m_00c1a960e10aa4": "Rock solid",
   "m_00c260838454a0": "New releases reach servers a few at a time. This one installs on its own after {time}, at night once nobody is watching.",
+  "m_00c2b6854f2e01": "Copy settings from…",
   "m_00c2b6d888bb74": "This recording is no longer available. Start a new one.",
   "m_00c2d32601c897": "Verdict",
   "m_00c328b142201f": "For",
@@ -585,6 +586,10 @@
   "m_012fbd39f26d5d": "Recorded each run",
   "m_013085e3ac1ef6": "Browser · {platform}",
   "m_0130b1fa48be24": "This plugin comes from an external address and has not been reviewed for the Ether catalogue. Install it only if you trust its author.",
+  "m_01322ddc496f85": {
+    "one": "Resume access for {count} viewer?",
+    "other": "Resume access for {count} viewers?"
+  },
   "m_0132a8ffce0214": "The festival and a day either side",
   "m_0132c3a6cc5e93": "The shape of this library's poster cards in apps.",
   "m_0135cafb04fed1": "Loading library caches",
@@ -1148,6 +1153,10 @@
   "m_0253e1d5d02e1c": "Waiting for Ether to come back…",
   "m_02551559011b7c": "Feed results",
   "m_025518f93d18be": "Providers that are slow or uneven, or high-bitrate titles that stall.",
+  "m_0255c39f7c3183": {
+    "one": "{count} viewer selected",
+    "other": "{count} viewers selected"
+  },
   "m_02564dad02cd01": "Nothing for this viewer right now.",
   "m_0256c612d363b3": "Label font",
   "m_025788feadfaf4": "Mild",
@@ -5839,6 +5848,7 @@
   "m_0bdc35cd93febe": "Machines with more than one graphics device, where Ether picks the wrong one.",
   "m_0bdcc953ae29cd": "Save settings",
   "m_0bdd86dac209e6": "Where the title was made",
+  "m_0bde5c9b3c7db1": "{done} of {total}",
   "m_0bde8a507ea480": "Ether sends a JSON POST with kind, title, message and at. Optionally add a bearer token. Only HTTP 2xx responses count as accepted.",
   "m_0bde91468fa2cf": "A .etherpkg or .zip plugin package from your computer",
   "m_0bdfc62977f9d0": "Apps",
@@ -6123,6 +6133,7 @@
   "m_0c7eed91df4e91": "Source viewer’s Plex token",
   "m_0c7f3173be57f4": "What should Ether do?",
   "m_0c7f88046b8948": "Every credit",
+  "m_0c7fc768d5a4db": "They can sign in and watch again.",
   "m_0c80f61b732d11": "Disk cache",
   "m_0c80f7495340c5": "Hide this row too",
   "m_0c823bbecb1380": "Moving dates (Easter, Ramadan, Diwali…) are worked out every year.",
@@ -10632,6 +10643,7 @@
   "m_15924e6befaa70": "Only the display changes; no data is deleted.",
   "m_1592a45425b66b": "How can Ether help?",
   "m_1592f440f11794": "visible of {total}",
+  "m_1592fdc08b191f": "Selected viewers",
   "m_159310a0fa00a0": "Open setup",
   "m_15933a58c2e60f": "Torrent downloads",
   "m_15935bc6880be6": "Shown in the tab bar at the top of {name} in Vela.",
@@ -10856,6 +10868,7 @@
     "other": "Created {count} collections ({skipped} already present)."
   },
   "m_1602dbcba0275a": "Anything that uses it waits for it.",
+  "m_16031223458925": "This signs them out of every app and device. They can sign in again.",
   "m_1603d1a94ac714": "Could not save the proxy rule.",
   "m_1604546e6e5a86": "Database connection link",
   "m_160642dd8f2256": "Cinemeta uses a custom endpoint ({variable}): {url}",
@@ -11094,6 +11107,10 @@
   "m_167f848c16cc0c": "Turn it on if you use subtitles anyway; leave it off if you rely on dubs.",
   "m_1680728c76fed2": "Measured how long each Play took to start",
   "m_168106ff85a6aa": "The plugin didn't ask for more.",
+  "m_168157e0b803f6": {
+    "one": "Pause access for {count} viewer?",
+    "other": "Pause access for {count} viewers?"
+  },
   "m_16821abd8a46a1": "The stream returned HTTP {code}.",
   "m_16828d630bdc49": "Send Ether's full history to this server",
   "m_1682b7347f70bf": "Finding a file",
@@ -11131,6 +11148,10 @@
   "m_1695108021c9c2": "Highest resolution",
   "m_1695218d1e5996": "Plex guide",
   "m_1695a58d49a8c4": "Drafting…",
+  "m_1695e84f8aee53": {
+    "one": "Sign {count} viewer out everywhere?",
+    "other": "Sign {count} viewers out everywhere?"
+  },
   "m_1696efbdefa5ad": "Playback extras",
   "m_169791d09d5eb5": "Forced tracks only",
   "m_1697a15b72ec13": "Everything else",
@@ -11189,6 +11210,10 @@
   "m_16af1c381e0a96": "Failover",
   "m_16b03fbbab13d1": "The app said what it can play",
   "m_16b047a48c80fb": "Skip them",
+  "m_16b0cb5e377338": {
+    "one": "Copy {source}'s settings to {count} viewer?",
+    "other": "Copy {source}'s settings to {count} viewers?"
+  },
   "m_16b0f4058d2cff": {
     "one": "{count} site blocked",
     "other": "{count} sites blocked"
@@ -11933,6 +11958,7 @@
   "m_181f8a144e86ee": "Align center",
   "m_181fd8f723835a": "Running Ether beside a Plex server that uses the same files.",
   "m_182090187c7233": "Delete style",
+  "m_1820961113fcab": "Select every viewer in this list",
   "m_1820f580ce2ee6": "Search the audit log",
   "m_1821634b37b328": "Pause {name}",
   "m_18216573f3bae8": "Shown by rules",
@@ -13499,6 +13525,7 @@
   "m_1b4edcf347bcbd": "Remove folder",
   "m_1b4ef055d4ad05": "Manage databases…",
   "m_1b4f4d317e8967": "Listening on dedicated port {port}. /vela is turned off on Ether's main port.",
+  "m_1b5030263e4709": "{failed} of {total} viewers weren't changed",
   "m_1b503bd8470544": "Other Worlds",
   "m_1b50d049335039": "Add viewer",
   "m_1b51bac0d03b99": "Adds a few seconds before the viewer's first picture, and the clip is drawn and cached by the server.",
@@ -13897,6 +13924,7 @@
   "m_1c322a3b72b81f": "Tab label",
   "m_1c323c81556ead": "The request could not be completed.",
   "m_1c332baf65e1a8": "Gold",
+  "m_1c339c52d695cc": "Their stream limit, rating limit, libraries, parental controls, audio and subtitle choices and Live TV access are replaced with {source}'s.",
   "m_1c34609f53db43": "Network",
   "m_1c346a442a83ca": "0 = automatic. Counts files, not movie data.",
   "m_1c34b0595b5c2f": "Per day",
@@ -14555,6 +14583,7 @@
   "m_1d84e5e6137f31": "A–Z",
   "m_1d85c00d691f28": "Expire after inactivity",
   "m_1d85db24be65ea": "Optional “Your Watchlist” RSS URL from plex.tv for the owner's watchlist.",
+  "m_1d8618610cd529": "They keep their history, Home and settings, but can't watch until you resume access.",
   "m_1d863770e0e7b5": "Path in Ether",
   "m_1d866f70e40651": "Films that won Best Picture at the Oscars, updated from MDBList.",
   "m_1d88053cf87051": "Conversion already works.",
@@ -14798,6 +14827,10 @@
   "m_1dfe960eaa6224": "Field",
   "m_1dfeae463f6cd7": "Test endpoint",
   "m_1dfed709501755": "Takes the library out of the console and the apps. Media, the titles it held and watch history are kept; only the library's own definition is removed.",
+  "m_1dff69b0a6ae72": {
+    "one": "Pick a viewer to use as the template. Their stream limit, rating limit, allowed libraries, parental controls, audio and subtitle choices and Live TV access are copied to the {count} selected viewer. Sign-in, watch history and taste stay as they are.",
+    "other": "Pick a viewer to use as the template. Their stream limit, rating limit, allowed libraries, parental controls, audio and subtitle choices and Live TV access are copied to the {count} selected viewers. Sign-in, watch history and taste stay as they are."
+  },
   "m_1e0129fab055e5": "Keeping the console on a port you do not expose, while apps use the main port.",
   "m_1e01752135d2e4": "Start rolling update?",
   "m_1e022b1ebc7a4f": "Turning a direction on starts from now. Past history isn't copied.",

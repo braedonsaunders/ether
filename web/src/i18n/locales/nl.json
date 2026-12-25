@@ -347,6 +347,7 @@
   "m_00c14f264d9c1e": "Een achtergrondtaak van de plug-in {name} is meer dan eens mislukt.",
   "m_00c1a960e10aa4": "Rotsvast",
   "m_00c260838454a0": "Nieuwe versies bereiken servers stukje bij beetje. Deze wordt na {time} vanzelf geïnstalleerd, ’s nachts zodra niemand kijkt.",
+  "m_00c2b6854f2e01": "Instellingen kopiëren van…",
   "m_00c2b6d888bb74": "Deze opname is niet meer beschikbaar. Start een nieuwe opname.",
   "m_00c2d32601c897": "Oordeel",
   "m_00c328b142201f": "Voor",
@@ -585,6 +586,10 @@
   "m_012fbd39f26d5d": "Elke uitvoering vastgelegd",
   "m_013085e3ac1ef6": "Browser · {platform}",
   "m_0130b1fa48be24": "Deze plugin komt van een extern adres en is niet gecontroleerd voor de Ether-catalogus. Installeer hem alleen als je de maker vertrouwt.",
+  "m_01322ddc496f85": {
+    "one": "Toegang hervatten voor {count} kijker?",
+    "other": "Toegang hervatten voor {count} kijkers?"
+  },
   "m_0132a8ffce0214": "De feestdag en de dag ervoor en erna",
   "m_0132c3a6cc5e93": "De vorm van de posterkaarten van deze bibliotheek in apps.",
   "m_0135cafb04fed1": "Bibliotheekcaches laden",
@@ -1148,6 +1153,10 @@
   "m_0253e1d5d02e1c": "Wachten tot Ether terug is…",
   "m_02551559011b7c": "Feedresultaten",
   "m_025518f93d18be": "Trage of wisselvallige aanbieders, of titels met een hoge bitsnelheid die vastlopen.",
+  "m_0255c39f7c3183": {
+    "one": "{count} kijker geselecteerd",
+    "other": "{count} kijkers geselecteerd"
+  },
   "m_02564dad02cd01": "Nu niets voor deze kijker.",
   "m_0256c612d363b3": "Labellettertype",
   "m_025788feadfaf4": "Licht",
@@ -5835,6 +5844,7 @@
   "m_0bdc35cd93febe": "Machines met meer dan één grafisch apparaat waarop Ether het verkeerde kiest.",
   "m_0bdcc953ae29cd": "Instellingen opslaan",
   "m_0bdd86dac209e6": "Waar de titel is gemaakt",
+  "m_0bde5c9b3c7db1": "{done} van {total}",
   "m_0bde8a507ea480": "Ether verstuurt een JSON-POST met kind, title, message en at. Voeg eventueel een bearer-token toe. Alleen HTTP 2xx-antwoorden tellen als geaccepteerd.",
   "m_0bde91468fa2cf": "Een .etherpkg- of .zip-pluginpakket van je computer",
   "m_0bdfc62977f9d0": "Apps",
@@ -6119,6 +6129,7 @@
   "m_0c7eed91df4e91": "Plex-token van de brongebruiker",
   "m_0c7f3173be57f4": "Wat moet Ether doen?",
   "m_0c7f88046b8948": "Alle vermeldingen",
+  "m_0c7fc768d5a4db": "Ze kunnen zich weer aanmelden en kijken.",
   "m_0c80f61b732d11": "Schijfcache",
   "m_0c80f7495340c5": "Deze rij ook verbergen",
   "m_0c823bbecb1380": "De datums van variabele feestdagen (Pasen, Ramadan, Diwali…) worden elk jaar berekend.",
@@ -10625,6 +10636,7 @@
   "m_15924e6befaa70": "Alleen de weergave verandert. Er worden geen gegevens gewist.",
   "m_1592a45425b66b": "Hoe kan Ether helpen?",
   "m_1592f440f11794": "zichtbaar van {total}",
+  "m_1592fdc08b191f": "Geselecteerde kijkers",
   "m_159310a0fa00a0": "Instelling openen",
   "m_15933a58c2e60f": "Torrent-downloads",
   "m_15935bc6880be6": "Wordt getoond in de tabbladbalk bovenaan {name} in Vela.",
@@ -10849,6 +10861,7 @@
     "other": "{count} collecties aangemaakt ({skipped} al aanwezig)."
   },
   "m_1602dbcba0275a": "Alles wat het gebruikt, moet erop wachten.",
+  "m_16031223458925": "Hiermee worden ze op alle apps en apparaten afgemeld. Ze kunnen zich opnieuw aanmelden.",
   "m_1603d1a94ac714": "De proxyregel kon niet worden opgeslagen.",
   "m_1604546e6e5a86": "Verbindingslink voor de database",
   "m_160642dd8f2256": "Cinemeta gebruikt een aangepast eindpunt ({variable}): {url}",
@@ -11087,6 +11100,10 @@
   "m_167f848c16cc0c": "Zet aan als je toch al ondertitels gebruikt. Laat uit als je nagesynchroniseerde inhoud kiest.",
   "m_1680728c76fed2": "Gemeten hoe lang elke afspeelactie nodig had om te starten",
   "m_168106ff85a6aa": "De plugin heeft niet om meer gevraagd.",
+  "m_168157e0b803f6": {
+    "one": "Toegang pauzeren voor {count} kijker?",
+    "other": "Toegang pauzeren voor {count} kijkers?"
+  },
   "m_16821abd8a46a1": "De stream gaf HTTP {code} terug.",
   "m_16828d630bdc49": "Volledige geschiedenis van Ether naar deze server sturen",
   "m_1682b7347f70bf": "Bestand zoeken",
@@ -11124,6 +11141,10 @@
   "m_1695108021c9c2": "Hoogste resolutie",
   "m_1695218d1e5996": "Plex-gids",
   "m_1695a58d49a8c4": "Concept maken…",
+  "m_1695e84f8aee53": {
+    "one": "{count} kijker overal afmelden?",
+    "other": "{count} kijkers overal afmelden?"
+  },
   "m_1696efbdefa5ad": "Extra's voor afspelen",
   "m_169791d09d5eb5": "Alleen geforceerde sporen",
   "m_1697a15b72ec13": "Al het andere",
@@ -11182,6 +11203,10 @@
   "m_16af1c381e0a96": "Failover",
   "m_16b03fbbab13d1": "De app meldde wat die kan afspelen",
   "m_16b047a48c80fb": "Overslaan",
+  "m_16b0cb5e377338": {
+    "one": "Instellingen van {source} kopiëren naar {count} kijker?",
+    "other": "Instellingen van {source} kopiëren naar {count} kijkers?"
+  },
   "m_16b0f4058d2cff": {
     "one": "{count} site geblokkeerd",
     "other": "{count} sites geblokkeerd"
@@ -11923,6 +11948,7 @@
   "m_181f8a144e86ee": "Centreren",
   "m_181fd8f723835a": "Ether gebruiken naast een Plex-server met dezelfde bestanden.",
   "m_182090187c7233": "Stijl verwijderen",
+  "m_1820961113fcab": "Alle kijkers in deze lijst selecteren",
   "m_1820f580ce2ee6": "Zoeken in het auditlogboek",
   "m_1821634b37b328": "{name} pauzeren",
   "m_18216573f3bae8": "Getoond door regels",
@@ -13484,6 +13510,7 @@
   "m_1b4edcf347bcbd": "Map verwijderen",
   "m_1b4ef055d4ad05": "Databases beheren…",
   "m_1b4f4d317e8967": "Luistert op eigen poort {port}. /vela is uitgeschakeld op de hoofdpoort van Ether.",
+  "m_1b5030263e4709": "{failed} van {total} kijkers zijn niet gewijzigd",
   "m_1b503bd8470544": "Andere werelden",
   "m_1b50d049335039": "Kijker toevoegen",
   "m_1b51bac0d03b99": "Voegt enkele seconden toe voordat de kijker beeld krijgt. De server maakt de clip en bewaart die in de cache.",
@@ -13882,6 +13909,7 @@
   "m_1c322a3b72b81f": "Tabbladlabel",
   "m_1c323c81556ead": "Het verzoek kon niet worden voltooid.",
   "m_1c332baf65e1a8": "Goud",
+  "m_1c339c52d695cc": "Hun streamlimiet, leeftijdsgrens, bibliotheken, ouderlijk toezicht, audio- en ondertitelkeuzes en Live TV-toegang worden vervangen door die van {source}.",
   "m_1c34609f53db43": "Netwerk",
   "m_1c346a442a83ca": "0 = automatisch. Telt bestanden, niet filmgegevens.",
   "m_1c34b0595b5c2f": "Per dag",
@@ -14537,6 +14565,7 @@
   "m_1d84e5e6137f31": "A–Z",
   "m_1d85c00d691f28": "Laten verlopen na inactiviteit",
   "m_1d85db24be65ea": "Optionele RSS-URL ‘Your Watchlist’ van plex.tv voor de watchlist van de eigenaar.",
+  "m_1d8618610cd529": "Ze behouden hun geschiedenis, startpagina en instellingen, maar kunnen niet kijken totdat je de toegang hervat.",
   "m_1d863770e0e7b5": "Pad in Ether",
   "m_1d866f70e40651": "Films die de Oscar voor beste film wonnen, bijgewerkt via MDBList.",
   "m_1d88053cf87051": "Converteren werkt al.",
@@ -14780,6 +14809,10 @@
   "m_1dfe960eaa6224": "Veld",
   "m_1dfeae463f6cd7": "Endpoint testen",
   "m_1dfed709501755": "Haalt de bibliotheek uit de console en apps. Media, titels en kijkgeschiedenis blijven bewaard. Alleen de definitie van de bibliotheek wordt verwijderd.",
+  "m_1dff69b0a6ae72": {
+    "one": "Kies een kijker als sjabloon. De streamlimiet, leeftijdsgrens, toegestane bibliotheken, ouderlijk toezicht, audio- en ondertitelkeuzes en Live TV-toegang worden gekopieerd naar de {count} geselecteerde kijker. Aanmelden, kijkgeschiedenis en smaak blijven ongewijzigd.",
+    "other": "Kies een kijker als sjabloon. De streamlimiet, leeftijdsgrens, toegestane bibliotheken, ouderlijk toezicht, audio- en ondertitelkeuzes en Live TV-toegang worden gekopieerd naar de {count} geselecteerde kijkers. Aanmelden, kijkgeschiedenis en smaak blijven ongewijzigd."
+  },
   "m_1e0129fab055e5": "Houd de console op een poort die je niet van buitenaf bereikbaar maakt, terwijl apps de hoofdpoort gebruiken.",
   "m_1e01752135d2e4": "Gefaseerde update starten?",
   "m_1e022b1ebc7a4f": "Een richting aanzetten werkt vanaf nu. Eerdere geschiedenis wordt niet gekopieerd.",

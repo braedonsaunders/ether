@@ -1,5 +1,14 @@
 import { ConsoleAvatar } from "../../components/ConsoleImage";
-import { Button, EmptyState, Input, Select, Skeleton, cn, toast } from "@braedonsaunders/appkit-ui";
+import {
+  Button,
+  Checkbox,
+  EmptyState,
+  Input,
+  Select,
+  Skeleton,
+  cn,
+  toast,
+} from "@braedonsaunders/appkit-ui";
 import { useState } from "react";
 import {
   ArrowDown,
@@ -34,6 +43,7 @@ import { useAsync, useMediaQuery } from "../../lib/hooks";
 import type { EtherUser } from "../../lib/types";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { isActiveViewer, isPlexSource, KidBadge, LifecycleBadges, lifecycleOf } from "./lifecycle";
+import { BulkViewerBar } from "./BulkViewers";
 import { ViewerGroups } from "./ViewerGroups";
 import { AddViewerDrawer } from "./ManageViewers";
 import { ImportPlexViewersDrawer } from "./ImportPlexViewersDrawer";
@@ -207,6 +217,10 @@ function People() {
   const state = useAsync(() => loadViewers(true), []);
   // Limits come from the user records; the list still works without them.
   const users = useAsync(() => api.users().catch(() => [] as EtherUser[]), []);
+  // Bulk actions are the owner's, on a screen wide enough for the checkboxes.
+  const administrator = Boolean(useAppOptional()?.boot.admins);
+  const canSelect = !isPhone && !administrator;
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const byId = new Map((users.data ?? []).map((u) => [u.id, u]));
   const viewers = state.data ?? [];
   const isPaused = (v: Viewer) => lifecycleOf(v).paused;
@@ -236,6 +250,21 @@ function People() {
         ]
       : []),
   ];
+  const selectable = filtered.filter((v) => !v.isOwner);
+  const selected = viewers.filter((v) => selectedIds.has(v.id));
+  const allSelected = selectable.length > 0 && selectable.every((v) => selectedIds.has(v.id));
+  const toggle = (id: number) =>
+    setSelectedIds((ids) => {
+      const next = new Set(ids);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  const toggleAll = () =>
+    setSelectedIds(allSelected ? new Set() : new Set(selectable.map((v) => v.id)));
+  const reload = () => {
+    void state.reload();
+    void users.reload();
+  };
   const phoneFilterActive =
     status !== "active" ||
     sort?.key !== DEFAULT_PEOPLE_SORT.key ||
@@ -401,6 +430,13 @@ function People() {
         </div>
       ) : (
         <div className={isPhone ? undefined : "paged-table-results"}>
+          {canSelect && selected.length > 0 && (
+            <BulkViewerBar
+              selected={selected}
+              onClear={() => setSelectedIds(new Set())}
+              onChange={reload}
+            />
+          )}
           <PagedTable<Viewer>
             rows={filtered}
             rowKey={(v) => String(v.id)}
@@ -420,6 +456,32 @@ function People() {
             }
             labels={pagedTableLabels({ searchPlaceholder: t("Search viewers…") })}
             columns={[
+              ...(canSelect
+                ? [
+                    {
+                      key: "select",
+                      header: (
+                        <Checkbox
+                          aria-label={t("Select every viewer in this list")}
+                          checked={allSelected}
+                          disabled={selectable.length === 0}
+                          onChange={toggleAll}
+                        />
+                      ),
+                      mobileRole: "hide" as const,
+                      cell: (v: Viewer) =>
+                        v.isOwner ? null : (
+                          <Checkbox
+                            aria-label={t("Select {name}", { name: viewerName(v) })}
+                            checked={selectedIds.has(v.id)}
+                            onChange={() => toggle(v.id)}
+                            // Ticking the box doesn't open the viewer like the row does.
+                            onClick={(e) => e.stopPropagation()}
+                          />
+                        ),
+                    },
+                  ]
+                : []),
               {
                 key: "name",
                 header: t("Viewer"),
