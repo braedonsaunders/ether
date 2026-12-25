@@ -190,6 +190,7 @@ func (t *Thumbnails) SetPreviewAhead(spacing, wholeFilm time.Duration) {
 	if !t.aheadOnLocked() {
 		t.ahead.leaveAllLocked()
 	}
+	t.ahead.wakeLocked()
 }
 
 // LeaveTrickplayAhead says that nobody plays the title any more. Frames that
@@ -615,7 +616,11 @@ func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.Media
 	if t.heldOnLocked() {
 		spacing = t.ahead.Spacing // whole minutes are among its marks
 	}
-	for _, mark := range intervalSlots(info.Duration, spacing) {
+	marks := intervalSlots(info.Duration, spacing)
+	if !slices.Contains(marks, at) { // the spacing has changed meanwhile
+		marks = append(marks, at)
+	}
+	for _, mark := range marks {
 		if mark != at && (keyframe < 0 || previewKeyframeIndex(info.Keyframes, mark+start) != keyframe) {
 			continue
 		}

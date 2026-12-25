@@ -364,6 +364,54 @@ func TestWholeFilmOffEndsItsRead(t *testing.T) {
 	})
 }
 
+// A frame in work when the spacing changes is kept, and the new spacing holds at
+// once.
+func TestWholeFilmAnotherSpacing(t *testing.T) {
+	for _, nearby := range []bool{false, true} {
+		inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
+			set := func(wide bool) {
+				near, whole := time.Duration(0), time.Minute
+				if wide {
+					whole = 5 * time.Minute
+				}
+				if nearby {
+					near, whole = whole, 0
+				}
+				r.thumbs.SetPreviewAhead(near, whole)
+			}
+			if nearby {
+				for m := range 7 {
+					r.arrive(m * 60)
+				}
+			}
+			set(false)
+			r.report(r.source("film", 7*time.Minute), 0)
+			r.until("the third frame", time.Millisecond, func() bool {
+				return len(r.frames("film")) == 2 && r.now().active == 1
+			})
+			set(true)
+			r.through()
+			r.made("the one in work", minutes(0, 5, 1)...)
+			if len(r.frames("film")) != 3 {
+				t.Errorf("%d frames, want 3", len(r.frames("film")))
+			}
+			r.thumbs.mu.Lock()
+			if title := r.thumbs.ahead.titles["film"]; title.failed+title.spareFailed != 0 {
+				t.Error("it counts as failed")
+			}
+			r.thumbs.mu.Unlock()
+			set(false)
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			if r.now().active != 1 {
+				t.Error("the worker sleeps on")
+			}
+			r.through()
+			r.made("the others", minutes(2, 3, 4, 6)...)
+		})
+	}
+}
+
 // A frame that the store has no room for is as good as none.
 func TestWholeFilmWithoutRoom(t *testing.T) {
 	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
