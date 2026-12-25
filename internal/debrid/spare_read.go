@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -46,9 +47,10 @@ const (
 type spareReads struct {
 	client *http.Client
 
-	mu     sync.Mutex
-	until  map[string]time.Time // pauses by mediaRoute key
-	active *spareLease          // there is one at a time
+	active atomic.Pointer[spareLease] // there is one at a time
+
+	mu    sync.Mutex
+	until map[string]time.Time // pauses by mediaRoute key
 }
 
 type spareReadKey struct{}
@@ -76,36 +78,48 @@ func (r *spareReads) pause(key string, until time.Time) {
 }
 
 func (r *spareReads) begin(stop context.CancelFunc) *spareLease {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.active != nil {
+	l := &spareLease{ends: []func(){stop}}
+	if !r.active.CompareAndSwap(nil, l) {
 		return nil
 	}
-	r.active = &spareLease{ends: []func(){stop}}
-	return r.active
-}
-
-func (r *spareReads) working() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.active != nil
+	return l
 }
 
 func (r *spareReads) finish(l *spareLease) {
 	l.end()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.active = nil
+	r.active.Store(nil)
 }
 
-// giveWay ends the read in work. When it returns, its connection is closed and
-// no longer counted.
+// giveWay ends the read in work. When it returns, its connection is closed, and
+// nothing of the read is or will be counted.
 func (r *spareReads) giveWay() {
-	r.mu.Lock()
-	l := r.active
-	r.mu.Unlock()
-	if l != nil {
+	if l := r.active.Load(); l != nil {
 		l.end()
+	}
+}
+
+// playTransport is around every transport but that of spare reads, so that each
+// request and each hop of one ends the spare read before it goes out.
+type playTransport struct {
+	next    http.RoundTripper
+	giveWay func()
+}
+
+func endsSpare(hc *http.Client, giveWay func()) *http.Client {
+	client := *hc
+	client.Transport = playTransport{cmp.Or(hc.Transport, defaultMediaTransport), giveWay}
+	return &client
+}
+
+func (t playTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.giveWay()
+	return t.next.RoundTrip(req)
+}
+
+// CloseIdleConnections is what http.Client looks for.
+func (t playTransport) CloseIdleConnections() {
+	if next, ok := t.next.(interface{ CloseIdleConnections() }); ok {
+		next.CloseIdleConnections()
 	}
 }
 
@@ -179,7 +193,7 @@ func (e *Engine) dialSpare(next dialFunc) dialFunc {
 			return nil, errSpeedDialBusy
 		}
 		route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
-		release, ok := l.take(func() (func(), bool) { return e.takeSpare(safefetch.OriginalDialAddress(ctx, addr), route) })
+		release, ok := l.take(func() (func(), bool) { return e.spareSlot(safefetch.OriginalDialAddress(ctx, addr), route, true) })
 		if !ok {
 			l.end()
 			return nil, errSpeedDialBusy
@@ -203,15 +217,16 @@ func (e *Engine) dialSpare(next dialFunc) dialFunc {
 	}
 }
 
-// takeSpare takes a place for one connection to addr.
-func (e *Engine) takeSpare(addr string, route mediaRoute) (release func(), ok bool) {
+// spareSlot reports whether there is a place for one connection to addr, and
+// with take takes it.
+func (e *Engine) spareSlot(addr string, route mediaRoute, take bool) (release func(), ok bool) {
 	var host, provider func()
 	ok = e.mediaGate.spare(mediaBudget, func() bool {
 		return e.gate.spare(addr, func() bool {
-			if host, ok = e.limit.spare(addr); !ok {
+			if host, ok = e.limit.spare(addr, take); !ok {
 				return false
 			}
-			if provider, ok = e.providerMedia.spare(route); !ok {
+			if provider, ok = e.providerMedia.spare(route, take); !ok {
 				host()
 			}
 			return ok
@@ -227,7 +242,10 @@ func (e *Engine) takeSpare(addr string, route mediaRoute) (release func(), ok bo
 // nothing and asks nobody: a link that has to be renewed is left to a play.
 func (f *remoteFile) spareLink() (Payload, bool) {
 	p, _, expired := f.linkSnapshot()
-	if expired || p.URL == "" || p.IsDirect() || p.IsPluginProvider() || p.isCompressedZip() || f.e.svc == nil {
+	if f.e.svc == nil || f.e.svc.clusterNode() != nil { // plays on the other servers are out of sight
+		return p, false
+	}
+	if expired || p.URL == "" || p.IsDirect() || p.IsPluginProvider() || p.isCompressedZip() {
 		return p, false
 	}
 	if f.e.svc.expired(p) || !f.currentTorBoxLink(p) || !f.e.svc.safeProviderPayloadLinks(p) {
@@ -256,17 +274,14 @@ func (e *Engine) spareRoomAt(provider, raw string) bool {
 	if err != nil || u.Host == "" || e.torBoxMedia.lately(torBoxMediaHostKey(u)) > spareTorBoxRequests {
 		return false
 	}
-	release, ok := e.takeSpare(dialAddr(raw), e.mediaRoute(provider))
-	if ok {
-		release()
-	}
+	_, ok := e.spareSlot(dialAddr(raw), e.mediaRoute(provider), false)
 	return ok
 }
 
 // SpareReady implements core.SpareReader.
 func (s *httpSource) SpareReady() bool {
 	link, ok := s.f.spareLink()
-	return ok && s.ctx.Err() == nil && s.f.e.ctx.Err() == nil && !s.f.e.spare.working() && s.f.e.spareRoomAt(link.Provider, link.URL)
+	return ok && s.ctx.Err() == nil && s.f.e.ctx.Err() == nil && s.f.e.spare.active.Load() == nil && s.f.e.spareRoomAt(link.Provider, link.URL)
 }
 
 // ReadSpareContext implements core.SpareReader.
@@ -293,11 +308,17 @@ func (s *httpSource) ReadSpareContext(ctx context.Context, p []byte, off int64) 
 	// It ends with whatever it belongs to.
 	defer context.AfterFunc(e.ctx, lease.end)()
 	defer context.AfterFunc(s.ctx, lease.end)()
+	if e.ctx.Err() != nil || s.ctx.Err() != nil {
+		return core.ErrNotAvailable
+	}
 	link, ok := f.spareLink()
 	if !ok || !e.spareRoomAt(link.Provider, link.URL) {
 		return core.ErrNotAvailable
 	}
+	watched := make(chan struct{})
+	defer func() { cancel(); <-watched }()
 	go func() {
+		defer close(watched)
 		tick := time.NewTicker(spareWatch)
 		defer tick.Stop()
 		for {

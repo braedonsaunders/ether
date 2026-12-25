@@ -32,8 +32,8 @@ func (m *Manager) SpareReadReady(input string) bool {
 	return ok && m.playsAreWell(g) && src.SpareReady()
 }
 
-// playsAreWell reports that no play on the server is short of anything, and
-// that the one of g could do without its source for a moment.
+// playsAreWell reports that every play on the server is proved well, and that
+// the one of g could do without its source for a moment.
 func (m *Manager) playsAreWell(g *generation) bool {
 	reports, ok := g.src.(core.SourceDeliveryReporter)
 	film := mediaBps(g.infoSnapshot(), g.src.Size())
@@ -42,49 +42,84 @@ func (m *Manager) playsAreWell(g *generation) bool {
 	}
 	delivery, now := reports.SourceDelivery(), m.now()
 	m.mu.Lock()
-	opening := m.pendingN > 0 || m.pendingVersionSwitches > 0
+	// How a viewer of Live TV fares cannot be seen from here.
+	unknown := m.pendingN > 0 || m.pendingVersionSwitches > 0 || len(m.externalGroups) > 0
 	sessions := slices.Collect(maps.Values(m.sessions))
 	m.mu.Unlock()
-	return !opening && !slices.ContainsFunc(sessions, func(s *session) bool { return s.needsItsSource(now) }) &&
+	return !unknown && !slices.ContainsFunc(sessions, func(s *session) bool { return !m.isWell(s, now) }) &&
 		g.sess.couldWait(g, now, delivery, film)
 }
 
-// needsItsSource reports a play that starts, has just skipped, waits, or did
-// so lately. One without a byte has yet to start, whatever its age.
-func (s *session) needsItsSource(now time.Time) bool {
+// isWell reports that a play has ended, or that everything that can be seen of
+// it says that it runs: its player reports, got its film from here for a while,
+// has not just skipped, and waits for nothing. What cannot be seen is not well.
+func (m *Manager) isWell(s *session, now time.Time) bool {
+	var output core.HLSSession
+	if m.deps.HLSLookup != nil {
+		output, _ = m.deps.HLSLookup(s.id)
+	}
+	var skipped time.Time // by the encoder, which reads elsewhere from then on
+	if output != nil {
+		buffer, ok := output.(core.RecoveryBufferSource)
+		if !ok {
+			return false
+		}
+		skipped = buffer.RecoveryBuffer().SeekAt
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.stoppedBySurface || s.awayReleased || !s.stopAt.IsZero() {
-		return false
-	}
-	g := s.cur
-	if g == nil || s.bytes.Load() == 0 && !s.redirect.delivered() {
 		return true
 	}
-	if s.viewerState == "paused" || s.viewerState == "stopped" {
+	g := s.cur
+	if g == nil || s.preparedOnly || s.switchFrom != "" || s.decisionPending.Load() || s.failingOver.Load() || s.directBitrateRestart.Load() {
+		return false
+	}
+	if s.viewerState != "playing" && s.viewerState != "paused" || now.Sub(s.viewerAt) > viewerReportGap || s.viewing.watched < spareWatched {
+		return false
+	}
+	// A player that reads from the service itself has bytes nobody here can see.
+	if s.mediaBytes.Load() == 0 || s.redirect.pending() || s.redirect.delivered() {
+		return false
+	}
+	if output == nil && s.decision != core.DecisionDirectPlay {
+		return false
+	}
+	if now.Before(skipped.Add(m.opts.SpeedGrace)) || now.Before(s.directFillUntil) || s.exp.loading(now, s.exp.lastPos) {
 		return false
 	}
 	last := g.stallTimes[len(g.stallTimes)-1]
-	if s.viewerState == "buffering" || !s.exp.bufferingSince.IsZero() || s.exp.stalled || !last.IsZero() && now.Sub(last) < spareAfter ||
-		now.Before(s.directFillUntil) || g.deadRead.Load() != nil {
-		return true
+	if !s.exp.bufferingSince.IsZero() || s.exp.stalled || now.Before(last.Add(spareAfter)) || now.Before(s.clientLinkStallAt.Add(spareAfter)) {
+		return false
 	}
-	if read := g.reads.oldest(now); read != nil && now.Sub(read.start) >= spareBlocked {
-		return true
+	if g.deadRead.Load() != nil || g.deadReadAttempt.Load() != nil || g.backgroundFailover.Load() || g.retries() {
+		return false
 	}
 	s.speedMu.Lock()
 	defer s.speedMu.Unlock()
-	return now.Before(s.graceUntil) || s.slowChecks > 0 || !s.slowBlockedSince.IsZero() || s.deliverySlowChecks.slowChecks > 0
+	if read := g.reads.oldest(now); read != nil {
+		// A direct read that does not go on where the last one ended is a skip
+		// that has nothing yet.
+		if now.Sub(read.start) >= spareBlocked || output == nil && s.expectPos >= 0 && read.length > 0 && read.offset != s.expectPos {
+			return false
+		}
+	}
+	return !now.Before(s.graceUntil) && s.encoderSlowChecks == 0 &&
+		s.slowChecks == 0 && s.slowBlockedSince.IsZero() && s.deliverySlowChecks.slowChecks == 0 && s.deliverySlowChecks.slowBlockedSince.IsZero()
 }
 
-// couldWait reports a viewer who watches g through Ether from a source that is
-// faster than the film. A player that reads from the service itself has bytes
-// that nobody here can see.
+// retries reports a direct read that failed and is about to be tried again.
+func (g *generation) retries() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.retryPending
+}
+
+// couldWait reports that g plays from a source that is faster than the film.
 func (s *session) couldWait(g *generation, now time.Time, delivery core.SourceDelivery, film float64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cur != g || !s.readAheadHolderLocked() || s.viewerState != "playing" || now.Sub(s.viewerAt) > viewerReportGap ||
-		s.viewing.watched < spareWatched || s.redirect.delivered() {
+	if s.cur != g || !s.readAheadHolderLocked() || s.viewerState != "playing" {
 		return false
 	}
 	s.speedMu.Lock()

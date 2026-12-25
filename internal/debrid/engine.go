@@ -293,6 +293,7 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 		e.hedge = client(shared)
 		e.ownedHedge = opts.WrapMediaTransport == nil
 	}
+	e.hc, e.hedge = endsSpare(e.hc, e.spare.giveWay), endsSpare(e.hedge, e.spare.giveWay)
 	e.spare.client = client(func(t *http.Transport) {
 		configureStreamingTransport(t, nil, e.dialSpare)
 		t.DisableKeepAlives, t.ForceAttemptHTTP2 = true, false // one request, one connection
@@ -310,7 +311,7 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	limit.log = e.log
 	e.limit = limit
 	e.gate = newHostGate(limit)
-	e.gate.entered, limit.entered = e.spare.giveWay, e.spare.giveWay
+	limit.entered = e.spare.giveWay
 	e.gate.log = e.log
 	if svc != nil {
 		e.mediaGate = newHostGate(limit)
@@ -4176,6 +4177,7 @@ fileAdmission:
 		if hedged || warmReleased != nil {
 			return
 		}
+		e.spare.giveWay() // or its connection counts against the hedge
 		if ctx.Err() != nil || !e.limit.hedgeAllowed(dialAddr(u)) {
 			hedged = true
 			return

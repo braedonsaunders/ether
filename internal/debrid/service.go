@@ -3158,6 +3158,7 @@ func (s *Service) setMediaPauseHooks(e *Engine) {
 	s.mediaEngine = e
 	s.mediaPaused = e.checkMediaPause
 	s.mediaPause = e.pauseMedia
+	s.direct.spare.Store(&e.spare)
 	s.mediaPausedMu.Unlock()
 }
 

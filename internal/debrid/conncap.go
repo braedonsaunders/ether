@@ -335,15 +335,19 @@ func (c *connCap) signalLocked() {
 	c.freed = make(chan struct{})
 }
 
-// spare counts a connection that nobody waits for, if the host still sees one
-// less than it may. An idle one counts here: it is open. The connection has no
-// part in the spacing of dials.
-func (c *connCap) spare(addr string) (release func(), ok bool) {
+// spare reports whether the host would still see one connection less than it
+// may beside one that nobody waits for, and with take counts that one. An idle
+// connection counts here: it is open. The new one has no part in the spacing of
+// dials.
+func (c *connCap) spare(addr string, take bool) (release func(), ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	lim, _ := c.limitLocked(addr)
 	if c.open[addr]+1 > lim-1 || len(c.waiters[addr]) > 0 {
 		return nil, false
+	}
+	if !take {
+		return func() {}, true
 	}
 	c.open[addr]++
 	return func() { c.release(addr) }, true
@@ -388,8 +392,6 @@ type hostGate struct {
 	limit func(addr string) (int, time.Time)
 	now   func() time.Time
 	log   *slog.Logger
-	// entered hears of each request before it is counted.
-	entered func()
 
 	mu         sync.Mutex
 	busy       map[string]int
@@ -569,7 +571,6 @@ func (g *hostGate) acquire(ctx context.Context, addr string, urgent func() bool,
 	if g == nil || addr == "" {
 		return func() {}, nil
 	}
-	g.enter()
 	began := time.Now()
 	w := &gateWaiter{urgent: urgent, ready: make(chan struct{})}
 	if len(preempt) > 0 {
@@ -672,7 +673,6 @@ func (g *hostGate) tryAcquire(addr string) (func(), bool) {
 	if g == nil || addr == "" {
 		return func() {}, true
 	}
-	g.enter()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lim, _ := g.limit(addr)
@@ -685,7 +685,6 @@ func (g *hostGate) tryAcquire(addr string) (func(), bool) {
 
 // trySpeedTest takes a spare request slot without joining the playback queue.
 func (g *hostGate) trySpeedTest(addr string, stop context.CancelFunc, reserve int) (release func(), spareOnly bool) {
-	g.enter()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lim, _ := g.limit(addr)
@@ -697,12 +696,6 @@ func (g *hostGate) trySpeedTest(addr string, stop context.CancelFunc, reserve in
 	g.busy[addr]++
 	g.trackLocked(addr, w)
 	return g.trackedReleaser(addr, w), busy > 0 || reserve > 0
-}
-
-func (g *hostGate) enter() {
-	if g.entered != nil {
-		g.entered()
-	}
 }
 
 // spare calls take, before any other request can come, if enough places are

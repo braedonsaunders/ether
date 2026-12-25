@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -31,9 +32,11 @@ type spareRig struct {
 	src    *httpSource
 	answer http.HandlerFunc // of spare reads, nil: as the film's own reads
 	host   string           // where spare reads go instead
+	other  string           // another host of the service
 	link   string           // of the film at the test's server, if it has another one
 	spare  atomic.Int64
 	viewer atomic.Int64
+	play   func(w http.ResponseWriter, req *http.Request) (answered bool) // sees the film's own requests
 }
 
 func newSpareRig(t *testing.T, provider string) *spareRig {
@@ -50,6 +53,9 @@ func newSpareRig(t *testing.T, provider string) *spareRig {
 			}
 		} else {
 			r.viewer.Add(1)
+			if r.play != nil && r.play(w, req) {
+				return
+			}
 		}
 		r.media.serve(w, req)
 	})
@@ -411,6 +417,12 @@ func TestSpareReadStaysAway(t *testing.T) {
 		"two requests in all":      func(r *spareRig, p Payload) { r.eng.mediaGate.busy[mediaBudget] = 2 },
 		"another one in work":      func(r *spareRig, p Payload) { r.eng.spare.begin(func() {}) },
 		"the end of the server":    func(r *spareRig, p Payload) { r.eng.Close() },
+		"the end of the film":      func(r *spareRig, p Payload) { r.src.Close() },
+		"other servers that play": func(r *spareRig, p Payload) {
+			r.eng.svc.clusterMu.Lock()
+			defer r.eng.svc.clusterMu.Unlock()
+			r.eng.svc.node = clusterbus.NewHub().Node("a")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newSpareRig(t, "torbox")
@@ -442,97 +454,200 @@ func TestSpareReadForgetsATroubledHost(t *testing.T) {
 	}
 }
 
-// Any new request ends the read in work before it goes on itself, so a play
-// can have all connections of the host at once and waits for none.
-func TestSpareReadGivesWay(t *testing.T) {
-	inWork := func(t *testing.T) (r *spareRig, addr string, done chan error) {
-		r = newSpareRig(t, config.DebridRealDebrid)
-		r.watch(t, 1)
-		r.rest(t)
-		started := make(chan struct{})
-		r.answer = answerFirst(func(_ http.ResponseWriter, req *http.Request) {
-			close(started)
-			<-req.Context().Done()
-		})
-		done = make(chan error, 1)
-		go func() { done <- r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock) }()
-		<-started
-		p, _ := r.src.f.payload()
-		addr = dialAddr(p.URL)
-		if n := r.open(addr); n != 2 {
-			t.Fatalf("%d connections counted, want the film's and this one", n)
-		}
-		return r, addr, done
-	}
-	ended := func(t *testing.T, r *spareRig, done chan error) {
-		t.Helper()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Errorf("spare read: %v", err)
-		}
-		p, _ := r.src.f.payload()
-		if r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()) {
-			t.Error("giving way counts as a failure")
-		}
-	}
-	t.Run("three more connections", func(t *testing.T) {
-		r, addr, done := inWork(t)
-		mine := []string{"limit.open", "limit.nextDial", "states[: realdebrid].open", "rangeTraffic"}
-		before := without(r.state(t), mine...)
-		var releases []func()
-		for n := range int64(3) {
-			release, err := r.eng.gate.acquire(t.Context(), addr, func() bool { return true })
-			if err != nil {
-				t.Fatal(err)
-			}
-			if open := r.open(addr); open != int(1+n) {
-				t.Fatalf("request %d finds %d connections", n+1, open)
-			}
-			began := time.Now()
-			if err := r.eng.limit.acquire(context.WithValue(t.Context(), fetchModeKey{}, fetchUrgent), addr); err != nil {
-				t.Fatal(err)
-			}
-			if waited := time.Since(began); waited > 100*time.Millisecond {
-				t.Errorf("request %d waited %v for its connection", n+1, waited)
-			}
-			releases = append(releases, release, func() { r.eng.limit.release(addr) })
-		}
-		ended(t, r, done)
-		for _, release := range releases {
-			release()
-		}
-		if after := without(r.state(t), mine...); after != before {
-			t.Errorf("changed:\n%s", difference(before, after))
-		}
+// begin starts a spare read that goes on until something ends it.
+func (r *spareRig) begin(t *testing.T) (done chan error) {
+	started := make(chan struct{})
+	r.answer = answerFirst(func(_ http.ResponseWriter, req *http.Request) {
+		close(started)
+		<-req.Context().Done()
 	})
-	for name, enter := range map[string]func(r *spareRig, addr string){
-		"a hedge": func(r *spareRig, addr string) {
-			if release, ok := r.eng.gate.tryAcquire(addr); !ok {
-				t.Error("no place for a hedge")
-			} else {
-				release()
+	done = make(chan error, 1)
+	go func() {
+		done <- r.src.ReadSpareContext(context.WithoutCancel(t.Context()), make([]byte, 100), 40*testBlock)
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("the spare read ends before anything ends it: %v", err)
+	}
+	return done
+}
+
+// gone reports that nothing is left of the spare read, neither its connection
+// nor its place.
+func (r *spareRig) gone() bool {
+	l := r.eng.spare.active.Load()
+	return l == nil || l.ended()
+}
+
+func (r *spareRig) ended(t *testing.T, done chan error) {
+	t.Helper()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("spare read: %v", err)
+	}
+	p, _ := r.src.f.payload()
+	if r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()) {
+		t.Error("giving way counts as a failure")
+	}
+}
+
+func watchedRig(t *testing.T, provider string) (r *spareRig, addr string) {
+	r = newSpareRig(t, provider)
+	r.watch(t, 1)
+	r.rest(t)
+	p, _ := r.src.f.payload()
+	return r, dialAddr(p.URL)
+}
+
+// neverWaits fails the test when somebody waits for its end, or for anything
+// else beside that.
+type neverWaits struct {
+	context.Context
+	t *testing.T
+}
+
+func (c neverWaits) Done() <-chan struct{} {
+	c.t.Error("it waits")
+	return c.Context.Done()
+}
+
+// A dial ends the read in work before it goes on itself, so a play can have all
+// connections of the host at once and waits for none.
+func TestSpareReadLeavesEveryConnection(t *testing.T) {
+	r, addr := watchedRig(t, config.DebridRealDebrid)
+	done := r.begin(t)
+	if n := r.open(addr); n != 2 {
+		t.Fatalf("%d connections counted, want the film's and this one", n)
+	}
+	mine := []string{"limit.open", "limit.nextDial", "states[: realdebrid].open", "rangeTraffic"}
+	before := without(r.state(t), mine...)
+	var releases []func()
+	for n := range 3 {
+		release, err := r.eng.gate.acquire(neverWaits{t.Context(), t}, addr, func() bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.eng.limit.acquire(context.WithValue(neverWaits{t.Context(), t}, fetchModeKey{}, fetchUrgent), addr); err != nil {
+			t.Fatal(err)
+		}
+		if open := r.open(addr); open != 2+n {
+			t.Fatalf("%d connections after dial %d", open, n+1)
+		}
+		releases = append(releases, release, func() { r.eng.limit.release(addr) })
+	}
+	r.ended(t, done)
+	for _, release := range releases {
+		release()
+	}
+	if after := without(r.state(t), mine...); after != before {
+		t.Errorf("changed:\n%s", difference(before, after))
+	}
+}
+
+// When a request of a play is on its way, whatever it is for, nothing of a
+// spare read is left.
+func TestSpareReadGivesWay(t *testing.T) {
+	film := func(t *testing.T, r *spareRig) { r.watch(t, 20) }
+	for name, c := range map[string]struct {
+		play func(t *testing.T, r *spareRig)
+		// first answers the first request of the play. The spare read is there
+		// from then on, or from before the play if there is no first.
+		first func(r *spareRig, w http.ResponseWriter, req *http.Request)
+	}{
+		"a read of the film": {play: film},
+		"a look at another host of the service": {play: func(t *testing.T, r *spareRig) {
+			p, _ := r.src.f.payload()
+			if got := r.eng.probeLink(t.Context(), p.URL, 0, 64*testBlock); got != probeApproved {
+				t.Errorf("the look says %v", got)
 			}
-		},
-		"a dial": func(r *spareRig, addr string) { _ = r.eng.limit.acquire(t.Context(), "elsewhere:443") },
-		"a pause": func(r *spareRig, addr string) {
+		}},
+		"an archive": {play: func(t *testing.T, r *spareRig) {
+			p, _ := r.src.f.payload()
+			client := providerMediaClient(r.eng.torBoxMedia.client(r.eng.hc, r.eng.now, false, nil), "key", "")
+			if _, err := newHTTPZipReaderAt(t.Context(), client, p.URL, 64*testBlock); err != nil {
+				t.Error(err)
+			}
+		}},
+		"a hop to another host": {play: film, first: func(r *spareRig, w http.ResponseWriter, req *http.Request) {
+			http.Redirect(w, req, r.other+req.URL.RequestURI(), http.StatusFound)
+		}},
+		"a second try":  {play: film, first: func(_ *spareRig, w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }},
+		"a second read": {play: film, first: func(_ *spareRig, w http.ResponseWriter, req *http.Request) { answerFirst(abort)(w, req) }},
+		"a hedge": {play: film, first: func(r *spareRig, _ http.ResponseWriter, req *http.Request) {
+			<-req.Context().Done()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := watchedRig(t, config.DebridRealDebrid)
+			if name == "a hedge" {
+				r.eng.delay = 500 * time.Millisecond
+			}
+			other := httptest.NewServer(r.media.Config.Handler)
+			defer other.Close()
+			r.other = other.URL
+			var done chan error
+			var lease *spareLease
+			requests, begins := 0, 1
+			if c.first == nil {
+				begins = 0
+				done = r.begin(t)
+			}
+			var mu sync.Mutex
+			r.play = func(w http.ResponseWriter, req *http.Request) bool {
+				mu.Lock()
+				requests++
+				n := requests
+				if n == begins {
+					lease = r.eng.spare.begin(func() {})
+				}
+				mu.Unlock()
+				if n == begins {
+					c.first(r, w, req)
+					return true
+				}
+				if !r.gone() {
+					t.Error("a spare read is still in work")
+				}
+				if there := "http://"+req.Host == r.other; there != (name == "a hop to another host") {
+					t.Errorf("the request goes to %s", req.Host)
+				}
+				return false
+			}
+			c.play(t, r)
+			mu.Lock()
+			defer mu.Unlock()
+			if requests != 1+begins {
+				t.Errorf("%d requests of the play", requests)
+			}
+			if done != nil {
+				r.ended(t, done)
+			} else if lease == nil || !lease.ended() {
+				t.Error("the spare read goes on")
+			}
+		})
+	}
+	for name, c := range map[string]func(t *testing.T, r *spareRig, addr string){
+		"a pause": func(_ *testing.T, r *spareRig, _ string) {
 			p, _ := r.src.f.payload()
 			_ = r.eng.pauseMedia(p.Provider, "", 503, time.Minute)
 		},
-		"the end of the film": func(r *spareRig, addr string) { r.src.Close() },
-		"the end of the server": func(r *spareRig, addr string) {
+		"the end of the film": func(_ *testing.T, r *spareRig, _ string) { r.src.Close() },
+		"the end of the server": func(t *testing.T, r *spareRig, addr string) {
 			r.eng.Close()
-			if n := r.open(addr); n > 1 {
+			if n := r.open(addr); n > 1 || !r.gone() {
 				t.Errorf("%d connections after the end", n)
 			}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r, addr, done := inWork(t)
-			enter(r, addr)
-			ended(t, r, done)
+			r, addr := watchedRig(t, config.DebridRealDebrid)
+			done := r.begin(t)
+			c(t, r, addr)
+			r.ended(t, done)
 		})
 	}
 	t.Run("its caller", func(t *testing.T) {
-		r := newSpareRig(t, config.DebridRealDebrid)
+		r, _ := watchedRig(t, config.DebridRealDebrid)
 		ctx, cancel := context.WithCancel(t.Context())
 		r.answer = answerFirst(func(_ http.ResponseWriter, req *http.Request) {
 			cancel()
@@ -540,8 +655,109 @@ func TestSpareReadGivesWay(t *testing.T) {
 		})
 		done := make(chan error, 1)
 		done <- r.src.ReadSpareContext(ctx, make([]byte, 100), 40*testBlock)
-		ended(t, r, done)
+		r.ended(t, done)
 	})
+}
+
+// Every client that the engine sends requests with ends a spare read, whoever
+// adds one.
+func TestEveryTransportEndsASpareRead(t *testing.T) {
+	r := newSpareRig(t, config.DebridTorBox)
+	r.eng.svc.direct.init()
+	found := 0
+	seen := map[uintptr]bool{}
+	var look func(name string, v reflect.Value)
+	look = func(name string, v reflect.Value) {
+		if v.Type() == reflect.TypeFor[spareReads]() {
+			return
+		}
+		if v.Type() == reflect.TypeFor[http.Client]() {
+			found++
+			if got := v.FieldByName("Transport").Elem(); !got.IsValid() || got.Type() != reflect.TypeFor[playTransport]() {
+				t.Errorf("%s has another transport", name)
+			}
+			return
+		}
+		if v.Type() == reflect.TypeFor[http.Transport]() {
+			t.Errorf("%s is a transport of its own", name)
+			return
+		}
+		switch v.Kind() {
+		case reflect.Pointer:
+			if !v.IsNil() && !seen[v.Pointer()] {
+				seen[v.Pointer()] = true
+				look(name, v.Elem())
+			}
+		case reflect.Interface:
+			if !v.IsNil() {
+				look(name, v.Elem())
+			}
+		case reflect.Struct:
+			if v.Type().PkgPath() != reflect.TypeFor[Engine]().PkgPath() || v.Type() == reflect.TypeFor[Service]() || v.Type() == reflect.TypeFor[remoteFile]() {
+				return
+			}
+			for i := range v.NumField() {
+				look(name+"."+v.Type().Field(i).Name, v.Field(i))
+			}
+		case reflect.Slice, reflect.Array:
+			for i := range v.Len() {
+				look(name, v.Index(i))
+			}
+		case reflect.Map:
+			for it := v.MapRange(); it.Next(); {
+				look(name, it.Value())
+			}
+		}
+	}
+	look("engine", reflect.ValueOf(r.eng).Elem())
+	look("direct", reflect.ValueOf(&r.eng.svc.direct).Elem())
+	if found != 7 {
+		t.Errorf("%d clients, want four of the engine and three for direct links", found)
+	}
+	// Those for direct links belong to the service and know the engine later.
+	lease := r.eng.spare.begin(func() {})
+	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
+	_, _ = r.eng.svc.direct.primary.Transport.RoundTrip(req)
+	if !lease.ended() {
+		t.Error("a direct link does not end a spare read")
+	}
+}
+
+// A connection that comes late, after the read has given way, is neither opened
+// nor counted, and one that is being opened is not counted any more.
+func TestSpareReadIsNotCountedAfterItGaveWay(t *testing.T) {
+	const addr = "host.example:443"
+	r := newSpareRig(t, config.DebridRealDebrid)
+	dial := func(l *spareLease, next dialFunc) error {
+		ctx := context.WithValue(t.Context(), spareReadKey{}, l)
+		conn, err := r.eng.dialSpare(next)(ctx, "tcp", addr)
+		if err == nil {
+			conn.Close()
+		}
+		return err
+	}
+	l := r.eng.spare.begin(func() {})
+	if err := dial(l, func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if n := r.open(addr); n != 1 {
+			t.Errorf("%d connections counted while it is opened", n)
+		}
+		r.eng.spare.giveWay()
+		if n := r.open(addr); n != 0 || ctx.Err() == nil {
+			t.Errorf("%d connections counted after it gave way, dial goes on: %v", n, ctx.Err() == nil)
+		}
+		ours, theirs := net.Pipe()
+		theirs.Close()
+		return ours, nil
+	}); err == nil {
+		t.Error("the connection is used")
+	}
+	if err := dial(l, func(context.Context, string, string) (net.Conn, error) {
+		t.Error("a late dial goes out")
+		return nil, errors.New("no")
+	}); err == nil || r.open(addr) != 0 {
+		t.Errorf("late dial: %v, %d connections", err, r.open(addr))
+	}
+	r.eng.spare.finish(l)
 }
 
 func (r *spareRig) open(addr string) int {
@@ -595,7 +811,7 @@ func TestSpareReadRoom(t *testing.T) {
 				if busy+idle > 0 {
 					c.open[addr], e.gate.busy[addr] = busy+idle, busy
 				}
-				release, ok := e.takeSpare(addr, mediaRoute{})
+				release, ok := e.spareSlot(addr, mediaRoute{}, true)
 				if want := slices.Contains(room, [2]int{busy, idle}); ok != want {
 					t.Errorf("limit %d, %d busy and %d idle: %v, want %v", limit, busy, idle, ok, want)
 				}

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -64,6 +65,7 @@ type directClients struct {
 	primary *http.Client
 	hedge   *http.Client
 	open    *http.Client
+	spare   atomic.Pointer[spareReads] // of the engine
 }
 
 func (d *directClients) init() {
@@ -96,7 +98,11 @@ func (d *directClients) init() {
 				return egress.ProxyFunc(cap)(req)
 			}
 			base.CheckRedirect = dropHeadersAcrossOrigins
-			return g.Client(base)
+			return endsSpare(g.Client(base), func() {
+				if spare := d.spare.Load(); spare != nil {
+					spare.giveWay()
+				}
+			})
 		}
 		d.primary, d.hedge, d.open = mk(false), mk(false), mk(true)
 	})
