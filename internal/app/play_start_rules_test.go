@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,8 +25,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/libraries"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/safety"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // startMedia has a release for every film and episode it is asked for.
@@ -57,11 +64,19 @@ type startWorld struct {
 	silo   map[core.RatingKey]string // the file of a title, as its page gave it
 	siloID string
 	asked  int
+	plexID int64 // a viewer from Plex, who is not the owner
 }
+
+const startPlexToken = "start-plex-viewer"
 
 func newStartWorld(t *testing.T) *startWorld {
 	t.Helper()
 	ctx := t.Context()
+	dialect := store.SQLite
+	if os.Getenv(store.TestPostgresEnv) != "" {
+		t.Setenv(config.DatabaseURLEnv, clusterSchemaURL(t))
+		dialect = store.Postgres
+	}
 	dir := t.TempDir()
 	cfg, err := config.Open(dir)
 	if err != nil {
@@ -93,6 +108,9 @@ func newStartWorld(t *testing.T) *startWorld {
 		t.Fatal(err)
 	}
 	t.Cleanup(a.Close)
+	if got := store.DialectOf(a.db); got != dialect {
+		t.Fatalf("the database is %v, want %v", got, dialect)
+	}
 	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "test-owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -111,10 +129,24 @@ func newStartWorld(t *testing.T) *startWorld {
 	if w.viewer, err = a.users.ActiveUser(ctx, id); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.users.SyncFriends(ctx, []plextv.Friend{{PlexID: 730, Username: "plex viewer", Token: startPlexToken, AllLibs: true}}); err != nil {
+		t.Fatal(err)
+	}
+	friend := a.users.ActivePlexUserByPlexID(730)
+	if friend == nil || friend.IsOwner {
+		t.Fatal("no viewer from Plex")
+	}
+	w.plexID = friend.ID
 	w.server = httptest.NewServer(a.Handler())
 	t.Cleanup(w.server.Close)
 	a.frontends.start(ctx, w.server.Listener.Addr())
 	t.Cleanup(a.frontends.stop)
+	if err := a.frontends.control.PutSettings(ctx, "dlna", frontend.Settings{"viewerId": float64(id), "discovery": false}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.frontends.control.Toggle(ctx, "dlna", true); err != nil {
+		t.Fatal(err)
+	}
 	grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +169,10 @@ func startIMDb(key core.RatingKey) string { return fmt.Sprintf("tt%07d", key.TMD
 
 func (w *startWorld) title(key core.RatingKey, name, genre string) {
 	w.t.Helper()
-	x := core.Title{Key: key, Title: name, Year: 2001, Released: time.Date(2001, 2, 3, 0, 0, 0, 0, time.UTC), Runtime: 90 * time.Minute, Genres: []string{genre}, Language: "en"}
+	x := core.Title{Key: key, Title: name, Year: 2001, Released: time.Date(2001, 2, 3, 0, 0, 0, 0, time.UTC), Runtime: 90 * time.Minute, Language: "en"}
+	if genre != "" {
+		x.Genres = []string{genre}
+	}
 	x.HomeReleased, x.HomeReleaseChecked = x.Released, true
 	switch key.Kind() {
 	case core.KindMovie:
@@ -268,11 +303,32 @@ func (w *startWorld) jellyfin(key core.RatingKey) (int, string) {
 	return w.call(http.MethodPost, "/jellyfin/Items/"+ids.RatingKeyGUID(key)+"/PlaybackInfo", `{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","Container":"mp4","VideoCodec":"h264","AudioCodec":"aac"}]}}`, w.jellyfinHeaders())
 }
 
-// plex presses Play as the server's owner.
-func (w *startWorld) plex(key core.RatingKey) (int, string) {
+// plex presses Play as who has the token: the server's owner or a viewer.
+func (w *startWorld) plex(token string, key core.RatingKey) (int, string) {
 	w.asked++
-	return w.call(http.MethodGet, fmt.Sprintf("/video/:/transcode/universal/decision?path=/library/metadata/%s&session=start-%d&directPlay=1&directStream=1", key, w.asked), "",
-		map[string]string{"X-Plex-Token": "test-owner", "X-Plex-Client-Identifier": "dev-plex-" + strconv.Itoa(w.asked), "X-Plex-Product": "Plex Web", "Accept": "application/json"})
+	code, body := w.call(http.MethodGet, fmt.Sprintf("/video/:/transcode/universal/decision?path=/library/metadata/%s&session=start-%d&directPlay=1&directStream=1", key, w.asked), "",
+		map[string]string{"X-Plex-Token": token, "X-Plex-Client-Identifier": "dev-plex-" + strconv.Itoa(w.asked), "X-Plex-Product": "Plex Web", "Accept": "application/json"})
+	if code == http.StatusOK && !strings.Contains(body, `"Part"`) {
+		code = http.StatusNotFound // Plex says no in an answer of its own
+	}
+	return code, strings.ReplaceAll(body, fmt.Sprintf("start-%d", w.asked), "SESSION")
+}
+
+// dlna looks a title up as a television does and opens the address it is given.
+func (w *startWorld) dlna(key core.RatingKey) (int, string) {
+	w.t.Helper()
+	code, body := w.call(http.MethodPost, "/dlna/ContentDirectory/control", `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:Browse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><ObjectID>item:`+strconv.FormatInt(int64(key), 10)+`@0</ObjectID><BrowseFlag>BrowseMetadata</BrowseFlag><Filter>*</Filter><StartingIndex>0</StartingIndex><RequestedCount>1</RequestedCount><SortCriteria></SortCriteria></u:Browse></s:Body></s:Envelope>`,
+		map[string]string{"SOAPACTION": `"urn:schemas-upnp-org:service:ContentDirectory:1#Browse"`, "Content-Type": "text/xml; charset=utf-8"})
+	if code != http.StatusOK {
+		return code, body
+	}
+	_, resource, _ := strings.Cut(html.UnescapeString(body), "<res ")
+	_, address, _ := strings.Cut(resource, ">")
+	address, _, ok := strings.Cut(address, "</res>")
+	if !ok {
+		return http.StatusNotFound, "no address"
+	}
+	return w.call(http.MethodGet, address, "", map[string]string{"Range": "bytes=0-9"})
 }
 
 func (w *startWorld) velaDownload(key core.RatingKey) (int, string) {
@@ -321,8 +377,10 @@ func (w *startWorld) link(key core.RatingKey) string {
 
 func (w *startWorld) blockGenre(genre string) {
 	w.t.Helper()
-	if err := w.safety.Put(w.t.Context(), w.viewer.ID, safety.Policy{BlockedGenres: []string{genre}}); err != nil {
-		w.t.Fatal(err)
+	for _, id := range []int64{w.viewer.ID, w.plexID} {
+		if err := w.safety.Put(w.t.Context(), id, safety.Policy{BlockedGenres: []string{genre}}); err != nil {
+			w.t.Fatal(err)
+		}
 	}
 }
 
@@ -339,10 +397,53 @@ func (w *startWorld) hide(whose string) {
 	if whose == "the server's" {
 		err = w.catalog.SetLibraryPolicies(w.t.Context(), catalog.LibraryPolicies{MovieRules: []core.LibraryExclusion{films}, ShowRules: []core.LibraryExclusion{shows}})
 	} else {
-		err = w.catalog.PutViewerRules(w.t.Context(), w.viewer.ID, catalog.ViewerRules{Mode: "custom", VisibilityDefault: "show", Exclusions: []core.LibraryExclusion{films, shows}})
+		for _, id := range []int64{w.viewer.ID, w.plexID} {
+			err = errors.Join(err, w.catalog.PutViewerRules(w.t.Context(), id, catalog.ViewerRules{Mode: "custom", VisibilityDefault: "show", Exclusions: []core.LibraryExclusion{films, shows}}))
+		}
 	}
 	if err != nil {
 		w.t.Fatal(err)
+	}
+}
+
+// startWay is one way to start a title.
+type startWay struct {
+	name  string
+	start func(core.RatingKey) (int, string)
+	films bool // has no episodes
+	page  bool // opens the title before it plays
+}
+
+const startDisc = "Vela, the menu of a disc"
+
+// ways are the ways in which a viewer who is not the owner starts a title.
+func (w *startWorld) ways(links map[core.RatingKey]string) []startWay {
+	return []startWay{
+		{"Vela", func(key core.RatingKey) (int, string) { return w.velaPlay(key, "") }, false, false},
+		{"Vela, the next one", func(key core.RatingKey) (int, string) { return w.velaPlay(key, `,"queued":true`) }, false, false},
+		{startDisc, w.disc, false, false},
+		{"Silo", w.siloPlay, false, false},
+		{"Stremio, by TMDB", func(key core.RatingKey) (int, string) { return w.stremio(key, fmt.Sprintf("tmdb:%d", key.TMDB()), nil) }, true, true},
+		{"Stremio, by IMDb", func(key core.RatingKey) (int, string) {
+			id := startIMDb(key)
+			if key.Kind() == core.KindEpisode {
+				id += fmt.Sprintf(":%d:%d", key.Season(), key.Episode())
+			}
+			return w.stremio(key, id, nil)
+		}, false, true},
+		{"Stremio, by Ether's own id", func(key core.RatingKey) (int, string) { return w.stremio(key, "ether:"+key.String(), nil) }, false, false},
+		{"Stremio in a browser", func(key core.RatingKey) (int, string) {
+			return w.stremio(key, "ether:"+key.String(), map[string]string{"Origin": "https://web.stremio.com"})
+		}, false, false},
+		{"a link from before", func(key core.RatingKey) (int, string) {
+			return w.call(http.MethodGet, links[key], "", map[string]string{"Range": "bytes=0-9"})
+		}, false, false},
+		{"Jellyfin", w.jellyfin, false, true},
+		{"Xtream", w.xtream, false, true},
+		{"Plex", func(key core.RatingKey) (int, string) { return w.plex(startPlexToken, key) }, false, true},
+		{"DLNA", w.dlna, false, true},
+		{"a copy for Vela", w.velaDownload, false, true},
+		{"a copy for Jellyfin", w.jellyfinDownload, false, true},
 	}
 }
 
@@ -371,42 +472,14 @@ func TestStartingAsksForTheRules(t *testing.T) {
 			w.blockGenre("Western")
 			if whose == "the server's" {
 				for _, of := range [][2]core.RatingKey{{hidden, fine}, {hiddenEpisode, fineEpisode}} {
-					code, body := w.plex(of[0])
-					fineCode, fineBody := w.plex(of[1])
-					if strings.Contains(body, `"Part"`) || fineCode != http.StatusOK || !strings.Contains(fineBody, `"Part"`) {
-						t.Errorf("Plex, %d: %d %.200s, and %d: %d %.200s", of[0], code, body, of[1], fineCode, fineBody)
+					code, body := w.plex("test-owner", of[0])
+					fineCode, fineBody := w.plex("test-owner", of[1])
+					if code != http.StatusNotFound || fineCode != http.StatusOK {
+						t.Errorf("Plex, the owner, %d: %d %.200s, and %d: %d %.200s", of[0], code, body, of[1], fineCode, fineBody)
 					}
 				}
 			}
-			for _, by := range []struct {
-				name  string
-				start func(core.RatingKey) (int, string)
-				films bool // has no episodes
-			}{
-				{"Vela", func(key core.RatingKey) (int, string) { return w.velaPlay(key, "") }, false},
-				{"Vela, the next one", func(key core.RatingKey) (int, string) { return w.velaPlay(key, `,"queued":true`) }, false},
-				{"Vela, the menu of a disc", w.disc, false},
-				{"Silo", w.siloPlay, false},
-				{"Stremio, by TMDB", func(key core.RatingKey) (int, string) { return w.stremio(key, fmt.Sprintf("tmdb:%d", key.TMDB()), nil) }, true},
-				{"Stremio, by IMDb", func(key core.RatingKey) (int, string) {
-					id := startIMDb(key)
-					if key.Kind() == core.KindEpisode {
-						id += fmt.Sprintf(":%d:%d", key.Season(), key.Episode())
-					}
-					return w.stremio(key, id, nil)
-				}, false},
-				{"Stremio, by Ether's own id", func(key core.RatingKey) (int, string) { return w.stremio(key, "ether:"+key.String(), nil) }, false},
-				{"Stremio in a browser", func(key core.RatingKey) (int, string) {
-					return w.stremio(key, "ether:"+key.String(), map[string]string{"Origin": "https://web.stremio.com"})
-				}, false},
-				{"a link from before", func(key core.RatingKey) (int, string) {
-					return w.call(http.MethodGet, links[key], "", map[string]string{"Range": "bytes=0-9"})
-				}, false},
-				{"Jellyfin", w.jellyfin, false},
-				{"Xtream", w.xtream, false},
-				{"a copy for Vela", w.velaDownload, false},
-				{"a copy for Jellyfin", w.jellyfinDownload, false},
-			} {
+			for _, by := range w.ways(links) {
 				for _, of := range [][3]core.RatingKey{{hidden, blocked, fine}, {hiddenEpisode, blockedEpisode, fineEpisode}} {
 					if by.films && of[0].Kind() == core.KindEpisode {
 						continue
@@ -417,7 +490,7 @@ func TestStartingAsksForTheRules(t *testing.T) {
 						t.Errorf("%s, %d: %d %.200s, want as for a blocked one: %d %.200s", by.name, of[0], code, body, wantCode, wantBody)
 					}
 					// None of them is a disc, so there the ordinary one says that.
-					if fineCode, fineBody := by.start(of[2]); by.name == "Vela, the menu of a disc" && (fineCode == http.StatusNotFound || fineBody == wantBody) || by.name != "Vela, the menu of a disc" && fineCode >= 400 {
+					if fineCode, fineBody := by.start(of[2]); by.name == startDisc && (fineCode == http.StatusNotFound || fineBody == wantBody) || by.name != startDisc && fineCode >= 400 {
 						t.Errorf("%s, %d: %d %.200s", by.name, of[2], fineCode, fineBody)
 					}
 				}
@@ -483,4 +556,176 @@ func (w *startWorld) plain(body string, key core.RatingKey) string {
 		}
 	}
 	return strings.NewReplacer(ids.RatingKeyGUID(key), "ID", key.String(), "ID").Replace(body)
+}
+
+// folder makes a library of folders, shown in every app, that has a file of each of these titles.
+func (w *startWorld) folder(name string, of core.MediaType, keys ...core.RatingKey) core.LibraryID {
+	w.t.Helper()
+	ctx, media := w.t.Context(), w.localMediaService()
+	lib, err := w.libraries.Create(ctx, name, of, nil, "show", libraries.DefaultCataloguePresentations(of), libraries.WithCatalogueSources([]string{}))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	dir := w.t.TempDir()
+	root, err := media.CreateRoot(ctx, lib.ID, dir)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	for _, key := range keys {
+		file, added := filepath.Join(name, key.String()+".mp4"), time.Now().Add(-time.Hour).Truncate(time.Second)
+		body := bytes.Repeat([]byte("0123456789abcdef"), 1<<19)
+		writeTimedFixtureFile(w.t, dir, file, body, added)
+		if err := media.ApplyChanges(ctx, root.ID, []localmedia.Change{{Op: localmedia.OpAdded, Entry: localmedia.Entry{RelPath: file, Size: int64(len(body)), ModTime: added, Kind: localmedia.KindVideo}}}); err != nil {
+			w.t.Fatal(err)
+		}
+		found := localmedia.Proposal{RelPath: file, Kind: "movie", Confidence: 1, Source: "parse+search"}
+		if key.Kind() == core.KindEpisode {
+			found.Kind, found.Season, found.Episodes = "episode", key.Season(), []int{key.Episode()}
+		}
+		found.Candidates = []localmedia.Candidate{{TMDB: key.TMDB(), Title: name, Year: 2001, Kind: found.Kind, Score: 1}}
+		if err := media.ApplyProposals(ctx, root.ID, []localmedia.Proposal{found}); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	w.publishLibrarySections()
+	return lib.ID
+}
+
+func (w *startWorld) owner() *core.User {
+	w.t.Helper()
+	owner, err := w.users.Owner(w.t.Context())
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return owner
+}
+
+// foreign says where the show or film comes from.
+func (w *startWorld) foreign(key core.RatingKey) {
+	w.t.Helper()
+	x, err := w.catalog.StoredTitle(w.t.Context(), key)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	x.Countries, x.Language = []string{"KR"}, "ko"
+	if err := w.catalog.UpsertDetailedTitle(w.t.Context(), *x); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// hideForeign hides what is not from here, which a library of folders does not ask of its files.
+func hideForeign(media, field string) core.LibraryExclusion {
+	value := map[string]string{"country": `["US"]`, "language": `["en"]`}[field]
+	return core.LibraryExclusion{Action: "hide", MediaType: media, Match: "all", Rules: []core.CollectionRule{{Field: field, Op: "notIn", Value: json.RawMessage(value)}}}
+}
+
+// A library of folders lists its own files also where a rule hides their country or their
+// language, and what it lists starts: this episode, and not the others of its show.
+func TestEpisodesOfFoldersStart(t *testing.T) {
+	inFolder, other := core.EpisodeKey(9301, 1, 1), core.EpisodeKey(9301, 1, 2)
+	check := func(t *testing.T, w *startWorld, links map[core.RatingKey]string) {
+		t.Helper()
+		for _, by := range w.ways(links) {
+			if by.films || links == nil && by.name == "a link from before" {
+				continue
+			}
+			if !by.page { // which asks the rules without the library, and says no
+				if code, body := by.start(inFolder); by.name == startDisc && code == http.StatusNotFound || by.name != startDisc && code >= 400 {
+					t.Errorf("%s, in the folder: %d %.200s", by.name, code, body)
+				}
+			}
+			if code, body := by.start(other); code < 400 {
+				t.Errorf("%s, not in the folder: %d %.200s", by.name, code, body)
+			}
+		}
+	}
+	world := func(t *testing.T, genre string) *startWorld {
+		w := newStartWorld(t)
+		w.title(core.ShowKey(9301), "Far Street", genre)
+		w.title(inFolder, "First", "")
+		w.title(other, "Second", "")
+		return w
+	}
+	for _, field := range []string{"country", "language"} {
+		t.Run("hidden by "+field, func(t *testing.T) {
+			w := world(t, "Drama")
+			w.foreign(core.ShowKey(9301))
+			w.folder("Far Street", core.TypeShow, inFolder)
+			links := map[core.RatingKey]string{}
+			for _, key := range []core.RatingKey{inFolder, other} {
+				links[key] = w.link(key)
+				w.siloPage(key)
+			}
+			if err := w.catalog.SetLibraryPolicies(t.Context(), catalog.LibraryPolicies{ShowRules: []core.LibraryExclusion{hideForeign("show", field)}}); err != nil {
+				t.Fatal(err)
+			}
+			check(t, w, links)
+			for viewer, plays := range map[*core.User]bool{w.owner(): true, {ID: w.viewer.ID, AllowedLibraries: []core.LibraryID{core.LibraryShows}}: false} {
+				for _, key := range []core.RatingKey{inFolder, other} {
+					title, err := w.catalog.StoredTitle(t.Context(), key)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := w.startAllowed(t.Context(), viewer, title); (err == nil) != (plays && key == inFolder) {
+						t.Errorf("viewer %d, %d: %v", viewer.ID, key, err)
+					}
+				}
+			}
+			if code, body := w.plex("test-owner", other); code != http.StatusNotFound {
+				t.Errorf("the owner, not in the folder: %d %.200s", code, body)
+			}
+		})
+	}
+	t.Run("a viewer with that library alone, its details out of reach", func(t *testing.T) {
+		w := world(t, "") // so the rule cannot be decided
+		lib := w.folder("Far Street", core.TypeShow, inFolder)
+		for _, key := range []core.RatingKey{inFolder, other} {
+			w.siloPage(key)
+		}
+		if err := w.catalog.SetLibraryPolicies(t.Context(), catalog.LibraryPolicies{ShowRules: []core.LibraryExclusion{hideGenre("show", "Horror")}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []int64{w.viewer.ID, w.plexID} {
+			viewer, err := w.users.ActiveUser(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			viewer.AllowedLibraries = []core.LibraryID{lib}
+			if err := w.users.UpdateUser(t.Context(), *viewer); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(t, w, nil)
+	})
+}
+
+// A read that fails allows nothing, and the answer is that there is no such title: an
+// app that is told of a failure asks again and again.
+func TestStartAllowedWhenReadingFails(t *testing.T) {
+	w := newStartWorld(t)
+	film, episode := core.MovieKey(9301), core.EpisodeKey(9301, 1, 1)
+	w.title(film, "Far House", "Drama")
+	w.title(core.ShowKey(9301), "Far Street", "Drama")
+	w.title(episode, "First", "")
+	w.foreign(film)
+	w.foreign(core.ShowKey(9301))
+	w.folder("Far House", core.TypeMovie, film)
+	w.folder("Far Street", core.TypeShow, episode)
+	if err := w.catalog.SetLibraryPolicies(t.Context(), catalog.LibraryPolicies{MovieRules: []core.LibraryExclusion{hideForeign("movie", "country")}, ShowRules: []core.LibraryExclusion{hideForeign("show", "country")}}); err != nil {
+		t.Fatal(err)
+	}
+	ended, end := context.WithCancel(t.Context())
+	end()
+	for _, key := range []core.RatingKey{film, episode} {
+		title, err := w.catalog.StoredTitle(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.startAllowed(t.Context(), w.viewer, title); err != nil {
+			t.Errorf("%d does not start: %v", key, err)
+		}
+		if err := w.startAllowed(ended, w.viewer, title); !errors.Is(err, core.ErrNotFound) || errors.Is(err, context.Canceled) {
+			t.Errorf("%d, a read that fails: %v", key, err)
+		}
+	}
 }

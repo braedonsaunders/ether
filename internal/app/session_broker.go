@@ -451,17 +451,7 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 				continue
 			}
 		}
-		published := false
-		for protocol := range libraryPresentations {
-			if app := core.LiveApp(ctx); app != "" && app != string(protocol) {
-				continue
-			}
-			if _, _, ok := presentLibraryForProtocol(lib.Present, protocol, lib.MediaType); ok {
-				published = true
-				break
-			}
-		}
-		if !published {
+		if !libraryPublished(ctx, lib) {
 			continue
 		}
 		membershipKey := libraryProfileKey(title)
@@ -504,31 +494,78 @@ func (a *App) sessionLocalMovie(ctx context.Context, viewer *core.User, key core
 
 // startAllowed asks the rules of the catalogue for a title that is about to play, and for
 // its show. An item of a plugin or of a personal library has none: its library is what
-// admits it. As where a title is opened, a film that a library of folders shows the viewer
-// is allowed, as that library asks these rules by itself, details that are missing are
-// fetched before anything is refused, and a show that cannot be read allows nothing.
+// admits it. What a library of folders lists for the viewer starts, and details that are
+// missing are fetched before a title is refused for them. A read that fails allows nothing.
 func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Title) error {
 	if a.catalog == nil || title.Key.IsPluginKey() || a.isPersonalLocalKey(title.Key) || a.spikeLibrary != nil && title.Key.Kind() == core.KindLocal {
 		return nil
 	}
 	rules := frontend.Visibility{Policy: startRules{a}, GetTitle: a.catalog.CachedGet}
+	if rules.Playable(ctx, v, title) || a.foldersList(ctx, v, title) {
+		return nil
+	}
+	judged := title.Key // the rules know films and shows
+	if title.ShowKey != 0 {
+		judged = title.ShowKey
+	}
+	a.catalog.FetchMissingDetails(ctx, judged)
+	if known, err := a.catalog.CachedGet(ctx, title.Key); err == nil {
+		title = known // an episode has its show's rating
+	}
 	if rules.Playable(ctx, v, title) {
 		return nil
 	}
-	local, err := a.viewerLocalMovies(ctx, v, []core.RatingKey{title.Key})
-	if err != nil {
-		return err
-	}
-	if _, ok := local[title.Key]; ok {
-		return nil
-	}
-	if known, err := a.catalog.Get(ctx, title.Key); err == nil {
-		title = known
-	}
-	if rules.GetTitle = a.catalog.Get; rules.Playable(ctx, v, title) {
-		return nil
-	}
 	return core.ErrNotFound
+}
+
+// foldersList reports whether a library of folders that the viewer may open lists this
+// film, or has this very episode and lists its show. Such a library asks some of the rules
+// only of what it does not have as a file, so one file does not open the whole show.
+func (a *App) foldersList(ctx context.Context, v *core.Viewer, title *core.Title) bool {
+	if title.Key.Kind() == core.KindMovie {
+		films, err := a.viewerLocalMovies(ctx, v, []core.RatingKey{title.Key})
+		_, ok := films[title.Key]
+		return err == nil && ok
+	}
+	if a.libraries == nil || v == nil || title.Key.Kind() != core.KindEpisode || title.ShowKey == 0 {
+		return false
+	}
+	libs, err := a.libraries.ListCurrent(ctx)
+	if err != nil {
+		return false
+	}
+	ctx = core.WithCatalogViewer(ctx, v)
+	for _, lib := range libs {
+		if !lib.FolderOnly() || lib.Hidden || lib.RulesBroken || !frontend.SectionAllowed(v, int(lib.ID)) || !libraryPublished(ctx, lib) {
+			continue
+		}
+		if ok, err := a.catalog.TitleInFilter(ctx, libraryTitleAccessFilter(lib, title.Key), title.Key); err != nil || !ok {
+			continue
+		}
+		listed := libraryScopeFilter(lib, core.Filter{MaxContentRating: v.MaxContentRating})
+		if listed.Type != "" && listed.Type != core.TypeShow {
+			continue
+		}
+		listed.Type = core.TypeShow
+		if shows, err := a.catalog.LocalLibraryTitles(ctx, listed, []core.RatingKey{title.ShowKey}); err == nil && len(shows) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// libraryPublished reports whether the app of this request shows the library, or any app
+// where the request names none.
+func libraryPublished(ctx context.Context, lib core.Library) bool {
+	for protocol := range libraryPresentations {
+		if app := core.LiveApp(ctx); app != "" && app != string(protocol) {
+			continue
+		}
+		if _, _, ok := presentLibraryForProtocol(lib.Present, protocol, lib.MediaType); ok {
+			return true
+		}
+	}
+	return false
 }
 
 type startRules struct{ app *App }
