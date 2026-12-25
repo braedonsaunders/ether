@@ -74,34 +74,43 @@ func (p *pgsIndex) clusterWindow(ctx context.Context, src io.ReaderAt, size int6
 }
 
 func (p *pgsIndex) readClusterRun(ctx context.Context, src io.ReaderAt, size, start, end int64, from, until, origin time.Duration) ([]byte, error) {
-	s := nativeSource{ctx: ctx, src: src, size: size, head: p.head, left: nativeReadBudget / 4}
-	reader := blockReader{ctx: ctx, src: src, size: size, head: p.head, track: p.track, frame: p.frame}
-	reader.rawLeft.Store(nativeReadBudget / 4)
-	headers := pgsHeaderReader{source: &s}
 	var sup bytes.Buffer
-	for off := start; off < end; {
-		id, body, length, err := ebmlElement(&headers, off, end)
-		if err != nil {
-			return nil, err
-		}
-		if (off == start && id != mkvCluster) || length < 0 || length > end-body {
-			return nil, errNoSubtitleIndex
-		}
-		stop := body + length
-		if id == mkvCluster {
-			if err := p.readCluster(&headers, &reader, body, stop, from, until, origin, &sup); err != nil {
-				return nil, err
-			}
-		}
-		off = stop
-	}
-	if err := ctx.Err(); err != nil {
+	err := p.eachClusterPacket(ctx, src, size, start, end, from, until, func(packet []byte, _ uint64, at time.Duration) error {
+		return appendSUPPacket(&sup, packet, at-origin)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return sup.Bytes(), nil
 }
 
-func (p *pgsIndex) readCluster(headers *pgsHeaderReader, reader *blockReader, start, end int64, from, until, origin time.Duration, sup *bytes.Buffer) error {
+// eachClusterPacket hands over the track's packets that begin in a time range,
+// from a run of clusters.
+func (p *pgsIndex) eachClusterPacket(ctx context.Context, src io.ReaderAt, size, start, end int64, from, until time.Duration, emit func(packet []byte, duration uint64, at time.Duration) error) error {
+	s := nativeSource{ctx: ctx, src: src, size: size, head: p.head, left: nativeReadBudget / 4}
+	reader := blockReader{ctx: ctx, src: src, size: size, head: p.head, track: p.track, frame: p.frame}
+	reader.rawLeft.Store(nativeReadBudget / 4)
+	headers := pgsHeaderReader{source: &s}
+	for off := start; off < end; {
+		id, body, length, err := ebmlElement(&headers, off, end)
+		if err != nil {
+			return err
+		}
+		if (off == start && id != mkvCluster) || length < 0 || length > end-body {
+			return errNoSubtitleIndex
+		}
+		stop := body + length
+		if id == mkvCluster {
+			if err := p.readCluster(&headers, &reader, body, stop, from, until, emit); err != nil {
+				return err
+			}
+		}
+		off = stop
+	}
+	return ctx.Err()
+}
+
+func (p *pgsIndex) readCluster(headers *pgsHeaderReader, reader *blockReader, start, end int64, from, until time.Duration, emit func([]byte, uint64, time.Duration) error) error {
 	var hasTimestamp bool
 	var stamp int64
 	for off := start; off < end; {
@@ -137,11 +146,11 @@ func (p *pgsIndex) readCluster(headers *pgsHeaderReader, reader *blockReader, st
 			}
 			at := time.Duration((stamp + rel) * int64(p.scale))
 			if matches && at >= from && at < until {
-				packet, _, err := reader.block(off)
+				packet, duration, err := reader.block(off)
 				if err != nil {
 					return err
 				}
-				if err := appendSUPPacket(sup, packet, at-origin); err != nil {
+				if err := emit(packet, duration, at); err != nil {
 					return err
 				}
 			}

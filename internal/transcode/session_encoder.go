@@ -162,6 +162,9 @@ func (s *Session) throttleLocked() {
 			resumeLead = limit
 		}
 		if s.resumeAt >= 0 && s.endSeg < 0 && ((!paused && s.resumeAt-playhead <= resumeLead) || openDemand) && !s.closed {
+			if s.burn != nil && s.burn.startDue == s.resumeAt+1 {
+				return // it starts when the source may be asked for its lines again
+			}
 			at := s.resumeAt
 			s.log.Debug("throttle: restarting ffmpeg", "segment", at)
 			if err := s.startRunForLocked(at, false, "throttle resume"); err != nil {
@@ -748,6 +751,21 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if !s.adaptiveHLS && !s.pauseReleased {
 		s.encoder.decisionEncoding(s.decision.EncodesVideo(s.info))
 	}
+	joinsBurn := warm == nil && s.joinsBurnLocked(seg)
+	keepSlot := joinsBurn && s.adaptiveHLS && !s.pauseReleased && s.encoder.holdsVideoSlot()
+	if keepSlot {
+		// Another viewer waiting for a slot must not take it from a film that
+		// only changes its subtitle script.
+		s.encoder.encoding.Store(true)
+		defer func() {
+			s.encoder.encoding.Store(false)
+			if s.encoder.runs.Load() == 0 {
+				s.m.mu.Lock()
+				s.m.notifySlotsLocked()
+				s.m.mu.Unlock()
+			}
+		}()
+	}
 	// Software renditions can briefly overlap while the replacement publishes.
 	// Hardware handoffs drain first, even when there is spare device capacity.
 	hw := s.hardware()
@@ -1051,7 +1069,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		s.releaseContinuationLocked()
 	}
 	pinned := s.encodeQualityPinnedLocked(s.wantTrack)
-	autoQuality := warm == nil && !pinned && s.autoEncodeQuality && s.canChangeEncodeQualityLocked(s.wantTrack, seg, rp.planEnd)
+	autoQuality := warm == nil && !pinned && !joinsBurn && s.autoEncodeQuality && s.canChangeEncodeQualityLocked(s.wantTrack, seg, rp.planEnd)
 	if !s.forceCPU && !enhancementSelected(spec.Decision) {
 		failed := maps.Clone(s.gpuFailover.failed)
 		if len(busy) > 0 || len(failedRungRoutes) > 0 {
@@ -1165,7 +1183,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		contended := len(busy) > 0 || len(capacityBusy) > 0
 		unmeasuredOpening := speed == 0 && s.allowUnmeasuredH264Opening && s.wantTrack == 0 && seg == s.startupSegment &&
 			!s.playbackDelivered && !s.replacementInput && !hardwareRecovery && !contended && warm == nil
-		if !unmeasuredOpening && !softwareEncodeFits(spec, speed) {
+		if !unmeasuredOpening && !joinsBurn && !softwareEncodeFits(spec, speed) {
 			if !autoQuality {
 				return s.continuationErrorLocked(seg, softwarePlaybackRefusal(spec, speed))
 			}
@@ -1189,6 +1207,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		s.fitRunRateLocked(s.wantTrack, seg, &adjusted)
 		spec.Rate, rp.planEnd = adjusted.rate, adjusted.planEnd
 	}
+	s.planTextBurnLocked(&spec, &rp, seg, warm != nil)
 	var dr *dashRun
 	if s.isDASH() {
 		spec.Dir = filepath.Join(s.dir, fmt.Sprintf("run-%d", runID))
@@ -1203,6 +1222,9 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			// the plan's boundaries so every rendition shares the MPD's
 			// SegmentTimeline.
 			end := s.total
+			if rp.planEnd >= 0 {
+				end = min(end, rp.planEnd)
+			}
 			if end-seg > maxForcedKeySegments {
 				end = seg + maxForcedKeySegments
 				rp.planEnd = end
@@ -1393,7 +1415,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if warm == nil && s.adaptiveHLS && encoding {
 		// Reserve under the same manager lock that admits other viewers.
 		// runWork takes over the charge until the process and stop fence drain.
-		if !resuming {
+		if !resuming && !keepSlot {
 			if err := s.reserveMediaRunLocked(ctx, sequence, seg, demand); err != nil {
 				return err
 			}
@@ -1437,6 +1459,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		defer cancelStart()
 	}
 	rtxConfig, runDir, inputLease := s.rtxConfig, s.dir, s.inputLease
+	burnTrack := s.burn
 	var stopping <-chan struct{}
 	if s.encoder != nil {
 		stopping = s.encoder.cancel
@@ -1506,17 +1529,22 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if err == nil {
 		spec.InputScopeHeaders, err = encoderScopeHeaders(inputLease, spec.Input)
 	}
+	burnReadTimeout := s.m.opts.stallTimeout
+	if burnReadTimeout <= 0 && spec.Protocol == core.ProtocolDASH {
+		burnReadTimeout = min(s.m.opts.manifestWait, s.m.opts.segmentTimeout) / 2
+	}
 	if err == nil && spec.embeddedTextBurn() != nil {
 		preloadCtx, cancel := cancelOnStop(ctx, stopping)
 		source := r.releaseID
 		if spec.ArchiveInput {
 			source = "" // The archive range is only part of the release.
 		}
-		readTimeout := s.m.opts.stallTimeout
-		if readTimeout <= 0 && spec.Protocol == core.ProtocolDASH {
-			readTimeout = min(s.m.opts.manifestWait, s.m.opts.segmentTimeout) / 2
+		if err = s.burnRefusal(burnTrack); err == nil || spec.burn == nil {
+			err = s.m.prepareTextBurn(preloadCtx, &spec, runHW.ffmpeg, spec.SubtitleDir, source, burnReadTimeout, inputLease)
 		}
-		err = s.m.prepareTextBurn(preloadCtx, &spec, runHW.ffmpeg, spec.SubtitleDir, source, readTimeout, inputLease)
+		if err != nil {
+			err = s.burnRefused(preloadCtx, burnTrack, r, &spec, demand, err)
+		}
 		cancel()
 	}
 	if err == nil {
@@ -1655,6 +1683,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	s.encoder.fenceProcess(proc, work[2])
 	err = redactScopedCommandError(err, spec)
 	s.mu.Lock()
+	s.noteBurnScriptLocked(burnTrack, &spec)
 	if s.starting == starting {
 		s.starting = nil
 		s.cancelStarting = nil
@@ -1680,6 +1709,13 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		}
 		if ownershipErr != nil {
 			return ownershipErr
+		}
+		var linesWait *burnWaitError
+		if errors.As(err, &linesWait) || joinsBurn && errors.Is(err, errSoftwareEncoderBusy) {
+			if warm == nil {
+				s.resumeAt = seg
+			}
+			return err
 		}
 		if errors.Is(err, errSoftwareEncoderBusy) {
 			return err
@@ -1804,6 +1840,12 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	}
 	s.cur = r
 	started = true
+	if s.burn != nil {
+		s.burn.joinAt, s.burn.joinTrack = 0, r.track
+		if spec.TextBurnPath != "" && r.planEnd > 0 {
+			s.burn.joinAt = r.planEnd
+		}
+	}
 	// A previous run's EOF does not bound the replacement. The copy of a
 	// short title can finish before a governor clamp restarts at an earlier
 	// segment, and a DASH seek can end on an empty trailing fragment. The
@@ -1854,6 +1896,11 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	s.noteEncoder(true, spec, args)
 	s.watchers.Add(1)
 	go s.watch(r, stderr)
+	if burnTrack != nil && spec.TextBurnPath != "" && r.planEnd > 0 {
+		if work, err := s.encoder.reserve(1); err == nil {
+			go s.readBurnAhead(r, burnTrack, work[0], burnReadTimeout, inputLease)
+		}
+	}
 	s.broadcastLocked()
 	return nil
 }

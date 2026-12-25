@@ -173,6 +173,7 @@ type sessionInput struct {
 	textSubtitleStreams    []int
 	textSubtitleSource     string
 	seekableTextSubtitles  bool
+	burn                   *burnTrack // the text track burned into the picture
 	softSubtitleStream     *int
 	softSubtitleInputIndex int
 	rtxConfig              config.RTXVideo

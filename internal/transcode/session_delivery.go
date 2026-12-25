@@ -516,6 +516,19 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 						"producer_next", s.cur.next(), "request_ms", time.Since(waitStart).Milliseconds())
 				}
 				if err := s.tryStartRunWithDemandLocked(waitCtx, seekSegment, s.failures > 0, why); err != nil {
+					var linesWait *burnWaitError
+					if errors.As(err, &linesWait) {
+						// The run comes by itself in a few seconds, with or
+						// without its subtitle lines.
+						restarts--
+						changed := s.changed
+						s.mu.Unlock()
+						select {
+						case <-changed:
+						case <-waitCtx.Done():
+						}
+						continue
+					}
 					s.mu.Unlock()
 					switch {
 					case waitCtx.Err() != nil:

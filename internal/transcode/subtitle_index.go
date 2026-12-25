@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"bytes"
+	"cmp"
 	"compress/zlib"
 	"context"
 	"encoding/binary"
@@ -513,6 +514,7 @@ type blockReader struct {
 	segStart int64
 	track    uint64
 	frame    frameDecoding
+	readers  int // block reads in flight; 0 = subtitleIndexReaders
 
 	mu        sync.Mutex
 	headers   map[int64]int64    // cluster position -> header length
@@ -571,7 +573,7 @@ func (r *blockReader) readAll(lines []indexedLine, rawLimit, decodedLimit int64)
 		firstErr error
 		decoded  atomic.Int64
 	)
-	readers := subtitleIndexReaders
+	readers := cmp.Or(r.readers, subtitleIndexReaders)
 	if core.IsSubtitleRead(ctx) {
 		readers = 2
 	}

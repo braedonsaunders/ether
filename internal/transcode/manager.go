@@ -87,6 +87,7 @@ type options struct {
 	now            func() time.Time
 	restartAhead   time.Duration
 	maxAhead       time.Duration
+	burnRest       time.Duration // between two tries for refused subtitle lines
 	keepBehind     time.Duration
 	pollInterval   time.Duration
 	segmentURI     func(n int, container string) string
@@ -131,6 +132,7 @@ func defaultOptions() options {
 		httpWriteTimeout: 0,
 		restartAhead:     24 * time.Second,
 		maxAhead:         2 * time.Minute,
+		burnRest:         burnRest,
 		keepBehind:       3 * time.Minute,
 		pollInterval:     150 * time.Millisecond,
 		segmentURI:       SegmentName,
@@ -225,6 +227,8 @@ func withDeviceProber(stat func(string) bool, render func() []string, vendor fun
 		o.gpuVendor = vendor
 	}
 }
+
+func withBurnRest(d time.Duration) Option { return func(o *options) { o.burnRest = d } }
 
 // WithIdleTimeout sets how long an unrequested session lives (default 2m).
 func WithIdleTimeout(d time.Duration) Option { return func(o *options) { o.idleTimeout = d } }

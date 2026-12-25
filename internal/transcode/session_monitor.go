@@ -1164,7 +1164,7 @@ func (s *Session) finish(r *run) {
 				// ahead of the playhead; declaring EOF there drops the rest
 				// of the title.
 				log.Debug("ffmpeg finished at plan boundary; chaining", "segment", r.planEnd, "playhead", s.lastReq)
-				if err := s.startRunForLocked(r.planEnd, false, "plan boundary exit"); err != nil {
+				if err := s.startRunForLocked(r.planEnd, false, "plan boundary exit"); err != nil && s.resumeAt < 0 {
 					s.failErr = err
 				}
 				return

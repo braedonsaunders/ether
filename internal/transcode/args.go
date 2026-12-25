@@ -52,9 +52,11 @@ type runSpec struct {
 	// filter failed to start on this session's source record.
 	KeepSourceRecord    bool
 	TextSubtitlePaths   map[int]string
-	TextBurnPath        string // standalone local track for the subtitles filter
-	TextBurnFonts       string // local directory containing the track's attached fonts
-	SubtitleDir         string // session directory holding normalized external subtitles
+	TextBurnPath        string       // standalone local track for the subtitles filter
+	TextBurnFonts       string       // local directory containing the track's attached fonts
+	JoinedRuns          bool         // the session is encoded in several runs that have to join unnoticed
+	burn                *burnStretch // the lines TextBurnPath has to hold; nil = the whole track
+	SubtitleDir         string       // session directory holding normalized external subtitles
 	SoftSubtitlePath    string
 	SoftSubtitleIndex   int
 	LoopInput           bool
@@ -319,9 +321,8 @@ func buildArgs(s runSpec) []string {
 	if s.Decision.Container == ContainerMPEGTS {
 		var segmentOptions []string
 		if s.Decision.EncodesVideo(s.Info) && s.Decision.AudioCopy && !s.LiveInput && !s.LoopInput && !s.RTXTimeline && s.ChunkDir == "" && len(s.KeyTimes) == 0 && (!s.AuthoredTimeline || s.RampClock) {
-			if encoder, _ := s.videoEncoder(); encoder == "h264_nvenc" {
-				_, _, reorder := nvencFramePlan(s)
-				if reorder == 0 {
+			if encoder, _ := s.videoEncoder(); encoder == "h264_nvenc" || s.joinsWithoutReorder() {
+				if h264ReorderFrames(s) == 0 {
 					// With no video reorder, negative copied-audio priming
 					// otherwise shifts only the initial child muxer's clock.
 					// Keep the planned zero-reorder clock on every run.
@@ -1208,7 +1209,7 @@ func hlsEncodedClockLead(s runSpec) time.Duration {
 		return 0
 	}
 	encoder, _ := s.videoEncoder()
-	if encoder != "libx264" && encoder != "h264_nvenc" {
+	if encoder != "libx264" && encoder != "h264_nvenc" && !s.joinsWithoutReorder() {
 		return 0
 	}
 	if s.RampClock {
@@ -1232,7 +1233,7 @@ func hlsAudioPreroll(s runSpec) (float64, bool) {
 		return 0, false
 	}
 	enc, _ := s.videoEncoder()
-	if enc != "libx264" || hlsOutputFPS(s) <= 0 {
+	if enc != "libx264" && !s.joinsWithoutReorder() || hlsOutputFPS(s) <= 0 {
 		return 0, false
 	}
 	rate := float64(decisionAudioRate(s.Decision))
@@ -1343,8 +1344,7 @@ func hlsAudioRestartCut(s runSpec) float64 {
 	if s.RampClock {
 		clockSpec.FastStart = false
 	}
-	_, _, _, delay := x264FramePlan(clockSpec)
-	return hlsGridVideoStart(s, fps) - float64(delay)/fps
+	return hlsGridVideoStart(s, fps) - float64(h264ReorderFrames(clockSpec))/fps
 }
 
 // hlsRestartLead retains the planned H264 mux clock across restarts.
@@ -1365,7 +1365,7 @@ func hlsRestartLead(s runSpec) time.Duration {
 		return 0
 	}
 	enc, _ := s.videoEncoder()
-	if enc != "libx264" && enc != "h264_nvenc" {
+	if enc != "libx264" && enc != "h264_nvenc" && !s.joinsWithoutReorder() {
 		return 0
 	}
 	if enc == "h264_nvenc" && s.Decision.Container != ContainerMPEGTS {
@@ -1382,8 +1382,25 @@ func hlsRestartLead(s runSpec) time.Duration {
 	if s.FastStart {
 		clockSpec.FastStart = false
 	}
-	delay := h264ReorderFrames(clockSpec)
-	return time.Duration(math.Round(float64(delay) / fps * float64(time.Second)))
+	delay := float64(h264ReorderFrames(clockSpec)) / fps
+	if s.joinsWithoutReorder() && encodedAudio {
+		// Without reordering the encoder's priming is what shifts the clock
+		// of a run that begins at zero.
+		delay = 1024 / float64(decisionAudioRate(s.Decision))
+	}
+	return time.Duration(math.Round(delay * float64(time.Second)))
+}
+
+// joinsWithoutReorder reports a run of a session that is encoded in several
+// joined runs, on an encoder whose B-frame delay isn't planned here: a graphics
+// card's, or any for HEVC. It then encodes without B-frames, so that every run
+// has the same clock.
+func (s runSpec) joinsWithoutReorder() bool {
+	if !s.JoinedRuns || s.AdaptiveHLS || !s.Decision.EncodesVideo(s.Info) {
+		return false
+	}
+	enc, _ := s.videoEncoder()
+	return enc != "libx264"
 }
 
 // hlsNVENCPreroll retains the copied audio preceding an NVENC TS boundary.
@@ -1391,7 +1408,7 @@ func hlsRestartLead(s runSpec) time.Duration {
 // sees it. The same planned lead bounds input preroll and the audio cutoff.
 func hlsNVENCPreroll(s runSpec) time.Duration {
 	enc, _ := s.videoEncoder()
-	if enc != "h264_nvenc" {
+	if _, encodedAudio := hlsAudioPreroll(s); enc != "h264_nvenc" || encodedAudio {
 		return 0
 	}
 	return hlsRestartLead(s)
@@ -1539,7 +1556,7 @@ func nvencFramePlan(s runSpec) (preset string, bframes, reorder int) {
 	if s.LowLatencyRung {
 		preset = "p2"
 	}
-	if s.Decision.H264Level > 0 || s.LowLatencyRung {
+	if s.Decision.H264Level > 0 || s.LowLatencyRung || s.JoinedRuns {
 		bframes = 0
 	}
 	return preset, bframes, bframes
@@ -1557,6 +1574,9 @@ func nvencBFrames(args []string) int {
 }
 
 func h264ReorderFrames(s runSpec) int {
+	if s.joinsWithoutReorder() {
+		return 0
+	}
 	enc, _ := s.videoEncoder()
 	if enc == "h264_nvenc" {
 		_, _, delay := nvencFramePlan(s)
@@ -2325,6 +2345,9 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 				params += ":bframes=4:b-pyramid=1"
 			}
 		}
+		if s.joinsWithoutReorder() {
+			params += ":open-gop=0:bframes=0"
+		}
 		if s.LiveInput && !s.AdaptiveHLS {
 			// Publish independent cuts without waiting for the VOD lookahead.
 			params += ":open-gop=0"
@@ -2480,8 +2503,9 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 	liveToneMap := s.LiveInput && strings.HasSuffix(enc, "_vaapi") && pic.tonemap && s.Info.Video() != nil && s.Info.Video().FrameRate > 30
 	if liveToneMap || s.LiveInput && enc == "h264_vaapi" && PreferH264LiveRelay(s.Accel, s.Info, pic.tonemap) {
 		e = append(e, "-bf", "0")
-	} else if s.AdaptiveHLS && enc != "libx264" && enc != "libx265" {
-		// Hardware presets can choose different reordering between rungs.
+	} else if (s.AdaptiveHLS || s.joinsWithoutReorder()) && enc != "libx264" && enc != "libx265" {
+		// Hardware presets can choose different reordering between rungs, and
+		// between two runs that have to join.
 		e = append(e, "-bf", "0")
 	}
 	// Tag the output colours. Not with GPU frames: the hardware filters set
