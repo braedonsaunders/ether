@@ -33,6 +33,8 @@ const (
 	CleanupImport      CleanupReason = "pending import"
 	// CleanupWanted: Keep is about to take it for a title.
 	CleanupWanted CleanupReason = "chosen for a kept title"
+	// CleanupLooking: by its name it may be of a title that Keep has no ready copy of.
+	CleanupLooking CleanupReason = "Keep is still looking for its title"
 	// CleanupPrivate: its hash alone would not bring it back.
 	CleanupPrivate CleanupReason = "private"
 	CleanupRecent  CleanupReason = "recently added"
@@ -177,13 +179,20 @@ type CleanupSources struct {
 	// by itself, so one that names no hash is left out on purpose: it stops no
 	// clean-up.
 	Choices func(ctx context.Context, hashes []string) (pins, choices []core.Release, err error)
-	// Kept says which of the hashes Keep names without an item: wanted for a
-	// title that is to have it, and left by the last title that had it. While it
-	// cannot tell (an import is under way) it is an error.
-	Kept func(ctx context.Context, hashes []string) (wanted, left map[string]bool, err error)
+	// Kept says what Keep knows of torrents without an item, given their hashes and,
+	// in the same order, the names of their items. While it cannot tell (an import is
+	// under way) it is an error.
+	Kept func(ctx context.Context, hashes, names []string) (KeptNames, error)
 	// Held is Keep's protection (KeepProtected) for many items at once, in
 	// their order.
 	Held func(ctx context.Context, items []KeepRemoval) ([]bool, error)
+}
+
+// KeptNames is what Keep knows of torrents without an item.
+type KeptNames struct {
+	Wanted  map[string]bool // by hash: named for a title that is to have it
+	Left    map[string]bool // by hash: left by the last title that had it
+	Looking []bool          // by place: named as a title that has no ready copy
 }
 
 var (
@@ -278,18 +287,21 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	}
 	at = at.Add(-cleanupClockMargin)
 	x := newCleanupIndex(o.Rows)
-	hashes := make([]string, len(o.Rows))
+	hashes, names := make([]string, len(o.Rows)), make([]string, len(o.Rows))
 	for i, r := range o.Rows {
-		hashes[i] = r.Hash
+		hashes[i], names[i] = r.Hash, o.Display[r].Name
 	}
 	if err := x.choices(ctx, src, hashes); err != nil {
 		return nil, err
 	}
-	wanted, left, err := src.Kept(ctx, hashes)
+	known, err := src.Kept(ctx, hashes, names)
 	if err != nil {
 		return nil, err
 	}
-	for hash := range wanted {
+	if len(known.Looking) != len(names) {
+		return nil, ErrCleanupUnavailable
+	}
+	for hash := range known.Wanted {
 		x.add("", hash, CleanupWanted)
 	}
 	if err := s.cleanupPacers(x, at); err != nil {
@@ -309,7 +321,7 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 		return nil, errCleanupBusy
 	}
 	past := newCleanupIndex(o.Rows)
-	for hash := range left {
+	for hash := range known.Left {
 		past.add("", hash, CleanupKeptBefore)
 	}
 	if err := s.cleanupPast(ctx, o, past); err != nil {
@@ -333,6 +345,9 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	out := make([]CleanupUse, len(o.Rows))
 	for i, r := range o.Rows {
 		out[i] = x.use(r)
+		if known.Looking[i] {
+			out[i].add(CleanupLooking)
+		}
 		if !cleanupTarget(e, r) || o.Contradicted(r) {
 			out[i].add(CleanupState)
 		}

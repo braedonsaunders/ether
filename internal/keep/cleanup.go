@@ -49,11 +49,10 @@ const wantedSQL = `SELECT resume_release,attempts FROM keep_jobs WHERE status IN
  UNION ALL SELECT detail,'' FROM keep_imports`
 
 // mayWait are the torrents that a job could wait for by what it noted of its releases
-// (Job.Attempts): those it last saw as unfinished, or could not read. The record cannot
-// name one of an account that did not answer. A record that names none may be from before
-// it named any, and then one noted as not held may be there, its files unknown at the time.
-// So a title's releases that are not its own stay too, as long as it looks for one.
-func mayWait(record, notes []byte) (out []string) {
+// (Job.Attempts): those it last saw as unfinished, or could not read. What neither the
+// record nor the notes name is protected by its name as long as the title has no copy
+// (LookedFor).
+func mayWait(notes []byte) (out []string) {
 	if len(notes) == 0 {
 		return nil
 	}
@@ -69,10 +68,6 @@ func mayWait(record, notes []byte) (out []string) {
 		switch outcome {
 		case "pending", "missing", "unreadable":
 			out = append(out, hash)
-		case "not-held":
-			if !bytes.Contains(record, []byte(`"waits"`)) {
-				out = append(out, hash)
-			}
 		}
 	}
 	return out
@@ -98,13 +93,7 @@ func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string
 		if len(hashes) != 1 {
 			return true
 		}
-		lower = lower[:0]
-		for _, c := range text { // a Sonarr or Radarr writes one in capitals
-			if 'A' <= c && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			lower = append(lower, c)
-		}
+		lower = lowered(lower, text) // a Sonarr or Radarr writes one in capitals
 		return bytes.Contains(lower, []byte(one))
 	}
 	return out, s.each(ctx, wantedSQL, func(rows *sql.Rows) error {
@@ -117,7 +106,7 @@ func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string
 			found = reTorrent.FindAllString(string(record), -1)
 		}
 		if names(notes) {
-			found = append(found, mayWait(record, notes)...)
+			found = append(found, mayWait(notes)...)
 		}
 		for _, hash := range found {
 			if hash = strings.ToLower(hash); asked[hash] {
@@ -126,6 +115,18 @@ func (s *Store) WantedTorrents(ctx context.Context, hashes []string) (map[string
 		}
 		return nil
 	})
+}
+
+// lowered is text with small Latin letters, written over buf.
+func lowered(buf, text []byte) []byte {
+	buf = buf[:0]
+	for _, c := range text {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf = append(buf, c)
+	}
+	return buf
 }
 
 func leftSQL(n int) string {
@@ -169,12 +170,11 @@ type ImportUnderWay struct {
 }
 
 // Importing are the imports that may still find a title's copy on an account. One knows
-// many by a name or a link alone, and those it has not read yet not at all, so until it is
-// done any item can be one of them. A title nothing of which was there (ImportMissing)
-// waits for room and is looked for once more then. Its torrents are known (wantedSQL), but
-// a copy without one is found by a name, so such a title counts too, as does one whose
-// copies could not be bound (importTurns) and may be there. An import that nobody confirmed is over after a week, also while Keep is off
-// and nobody forgets it (forgetImports).
+// many by a name or a link alone, and those it has not read yet not at all, so meanwhile
+// any item can be one of them. A title nothing of which was there, or whose copies could
+// not be bound (ImportMissing), is protected by its torrents (wantedSQL) and its names
+// (LookedFor). An import that nobody confirmed is over after a week, also while Keep is
+// off and nobody forgets it (forgetImports).
 func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
@@ -182,7 +182,7 @@ func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 	}
 	var out []ImportUnderWay
 	err = s.each(ctx, `SELECT source,MIN(step),MIN(CASE WHEN step=? AND detail LIKE '%"stopped":true%' THEN 1 ELSE 0 END) FROM keep_imports
- WHERE step IN (?,?,?) AND created_at>=? OR step IN (?,?) OR step=? AND tries>=? GROUP BY source ORDER BY source`, func(rows *sql.Rows) error {
+ WHERE step IN (?,?,?) AND created_at>=? OR step IN (?,?) GROUP BY source ORDER BY source`, func(rows *sql.Rows) error {
 		var i ImportUnderWay
 		var step, stopped int
 		err := rows.Scan(&i.Source, &step, &stopped)
@@ -198,26 +198,6 @@ func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 		}
 		out = append(out, i)
 		return err
-	}, ImportKept, ImportRead, ImportHistory, ImportReady, ms(now.Add(-importForget)), ImportConfirmed, ImportKept, ImportMissing, importTurns)
-	if err != nil {
-		return nil, err
-	}
-	err = s.each(ctx, `SELECT source,detail FROM keep_imports WHERE step=? AND tries<? ORDER BY source`, func(rows *sql.Rows) error {
-		i := ImportUnderWay{State: ImportRuns}
-		var detail sql.RawBytes
-		if err := rows.Scan(&i.Source, &detail); err != nil || slices.ContainsFunc(out, func(o ImportUnderWay) bool { return o.Source == i.Source }) {
-			return err
-		}
-		var t ImportTitle
-		if err := json.Unmarshal(detail, &t); err != nil || slices.ContainsFunc(t.Copies, ImportCopy.named) {
-			out = append(out, i) // one that cannot be read may name any
-		}
-		return nil
-	}, ImportMissing, importTurns)
+	}, ImportKept, ImportRead, ImportHistory, ImportReady, ms(now.Add(-importForget)), ImportConfirmed, ImportKept)
 	return out, err
-}
-
-// named reports whether the copy is looked for by a name alone (match.Finder).
-func (c ImportCopy) named() bool {
-	return !reTorrent.MatchString(c.Hash) && c.Size > 0 && (c.Name != "" || len(c.From) > 0)
 }

@@ -93,6 +93,7 @@ type rootNames struct {
 type showNames struct {
 	keys []string
 	all  bool
+	year int // a film's, 0 for a show
 }
 
 // FeedsRead says that feeds brought rows.
@@ -598,7 +599,11 @@ func (h *rootNames) read(ctx context.Context, feeds *Feeds, roots []core.RatingK
 		}
 		for _, title := range titles {
 			names, known := feeds.names(&title)
-			next[title.Key] = showNames{releaseparse.TitleFeedKeys(title.IDs, names), known}
+			of := showNames{keys: releaseparse.TitleFeedKeys(title.IDs, names), all: known}
+			if title.Type == core.TypeMovie {
+				of.year = title.Year
+			}
+			next[title.Key] = of
 		}
 	}
 	if h.shows = next; all {

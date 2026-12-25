@@ -201,7 +201,7 @@ func (f *Finder) findCopy(ctx context.Context, out *foundCopies, t *core.Title, 
 // nearest are the torrents under the first name of a path, from the file up, that an
 // account lists.
 func (f *Finder) nearest(from string) []string {
-	for _, name := range pathNames(from) {
+	for _, name := range keep.PathNames(from) {
 		if out := f.named(name); len(out) > 0 {
 			return out
 		}
@@ -222,18 +222,6 @@ func (f *Finder) named(name string) (out []string) {
 	if len(out) > maxNamed {
 		return nil
 	}
-	return out
-}
-
-// pathNames are what a torrent can be called whose file is at p: the file itself, or any
-// folder above it.
-func pathNames(p string) (out []string) {
-	for _, name := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
-		if name = strings.TrimSpace(name); name != "" && !strings.HasSuffix(name, ":") {
-			out = append(out, name)
-		}
-	}
-	slices.Reverse(out)
 	return out
 }
 
