@@ -337,105 +337,7 @@ func splitAKA(s string) []string {
 }
 
 // TitlesMatch reports whether two raw titles are the same after normalisation.
-func TitlesMatch(a, b string) bool {
-	na, nb := NormalizeTitle(a), NormalizeTitle(b)
-	if na != "" && na == nb {
-		return true
-	}
-	if na == "" || nb == "" {
-		return false
-	}
-	ca := strings.Join(canonicalTokens(na), " ")
-	cb := strings.Join(canonicalTokens(nb), " ")
-	if ca != "" && ca == cb {
-		return true
-	}
-	// Titles that differ only in how words are joined are the same title:
-	// K-Pop/KPop, Spider-Man/Spiderman, X-Men/XMen, WALL-E/WALLE, and an
-	// apostrophe written as a dot (JoJo.s/JoJo's). Different words, extra
-	// words and sequel numbers still differ once spaces are removed.
-	if ja, jb := strings.ReplaceAll(na, " ", ""), strings.ReplaceAll(nb, " ", ""); len(ja) >= 3 && ja == jb {
-		return true
-	}
-	// Compare exact romanisations without relaxing sequel or word identity.
-	if strings.ContainsAny(a+b, "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя") {
-		for _, foldYo := range []bool{false, true} {
-			ra, rb := transliterateRussian(a, foldYo), transliterateRussian(b, foldYo)
-			if TitlesMatch(ra, rb) {
-				return true
-			}
-		}
-	}
-	if containsHangul(a) || containsHangul(b) {
-		ra, rb := transliterateHangul(a), transliterateHangul(b)
-		if !containsHangul(ra) && !containsHangul(rb) && TitlesMatch(ra, rb) {
-			return true
-		}
-	}
-	// Tracker dual titles pair a non-Latin original (Cyrillic/Hangul/CJK) with
-	// a Latin title. Keep slashes in ordinary titles ("Face / Off") meaningful.
-	isNonLatinDual := func(r rune) bool {
-		return unicode.In(r, unicode.Cyrillic, unicode.Hangul, unicode.Han, unicode.Hiragana, unicode.Katakana)
-	}
-	for _, pair := range [][2]string{{a, b}, {b, a}} {
-		if !strings.ContainsFunc(pair[0], isNonLatinDual) ||
-			!strings.ContainsFunc(pair[0], func(r rune) bool { return unicode.In(r, unicode.Latin) }) {
-			continue
-		}
-		if parts := strings.Split(pair[0], " / "); len(parts) > 1 {
-			for _, part := range parts {
-				if TitlesMatch(part, pair[1]) {
-					return true
-				}
-			}
-		}
-	}
-	// AKA dual-title releases ("Le.Samourai.AKA.The.Godson.1967").
-	if parts := splitAKA(a); len(parts) > 0 {
-		for _, p := range parts {
-			if TitlesMatch(p, b) {
-				return true
-			}
-		}
-	}
-	if parts := splitAKA(b); len(parts) > 0 {
-		for _, p := range parts {
-			if TitlesMatch(a, p) {
-				return true
-			}
-		}
-	}
-	// Regional suffix ("The Office US" vs "The Office", "Ghosts (UK)" vs "Ghosts").
-	ta, tb := canonicalTokens(na), canonicalTokens(nb)
-	if len(ta) == len(tb)+1 && regionalSuffixes[ta[len(ta)-1]] != "" && strings.Join(ta[:len(ta)-1], " ") == cb {
-		return true
-	}
-	if len(tb) == len(ta)+1 && regionalSuffixes[tb[len(tb)-1]] != "" && strings.Join(tb[:len(tb)-1], " ") == ca {
-		return true
-	}
-	// Explicit subtitle prefix ("Master and Commander: The Far Side of the World"
-	// vs scene release "Master.and.Commander.2003").
-	if pa := subtitlePrefix(a); pa != "" && subtitlePrefix(b) == "" {
-		if TitlesMatch(pa, b) {
-			return true
-		}
-	}
-	if pb := subtitlePrefix(b); pb != "" && subtitlePrefix(a) == "" {
-		if TitlesMatch(a, pb) {
-			return true
-		}
-	}
-	// A presenter's or creator's possessive credit that the release name
-	// leaves out ("Seol Min-seok's Naked World History" vs
-	// "Naked.World.History.E150", "설민석의 벌거벗은 세계사" vs "벌거벗은 세계사").
-	if sa := possessiveCreditStem(a); sa != "" && TitlesMatch(sa, b) {
-		return true
-	}
-	if sb := possessiveCreditStem(b); sb != "" && TitlesMatch(a, sb) {
-		return true
-	}
-	return false
-}
+func TitlesMatch(a, b string) bool { return readTitle(a).matches(readTitle(b)) }
 
 // TitleAliases returns alternative search query titles for titles with
 // initialisms, explicit subtitles, parenthetical disambiguators or Roman
@@ -1010,26 +912,7 @@ func SeriesRegionConflicts(releaseTitle, wantTitle string, countries []string) b
 // EpisodeSeriesMatches uses the ordinary title matcher and accepts an
 // initialism for a series' explicit subtitle (Law & Order: SVU).
 func EpisodeSeriesMatches(name, want string) bool {
-	return TitlesMatch(name, want) || subtitleInitialismMatches(name, want) || subtitleInitialismMatches(want, name)
-}
-
-func subtitleInitialismMatches(name, want string) bool {
-	stem, subtitle, ok := strings.Cut(want, ":")
-	if !ok {
-		return false
-	}
-	words := strings.Fields(NormalizeTitle(subtitle))
-	if len(words) < 3 {
-		return false
-	}
-	var initials strings.Builder
-	for _, word := range words {
-		if word[0] < 'a' || word[0] > 'z' {
-			return false
-		}
-		initials.WriteByte(word[0])
-	}
-	return TitlesMatch(name, stem+" "+initials.String())
+	return readTitle(name).matchesSeries(readTitle(want))
 }
 
 // SeriesTitleUnknown reports that a parsed label cannot identify a series.
