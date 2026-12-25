@@ -126,6 +126,9 @@ export function PluginSetup({
           ? { status: "ok", durationMs: Date.now() - started, message: res.message }
           : { status: "fail", message: res.message || t("Test failed") },
       );
+      if (res.ok) {
+        setOptions(await loadPluginStaticOptions(id, schema, locale));
+      }
       await onDetail();
     } catch (e) {
       setTest({ status: "fail", message: errorMessage(e) });
@@ -140,6 +143,7 @@ export function PluginSetup({
         method: "PUT",
         body: JSON.stringify(next),
       });
+      setOptions(await loadPluginStaticOptions(id, schema, locale));
       await onDetail();
       toast.success(t("Access updated"));
       onChanged();

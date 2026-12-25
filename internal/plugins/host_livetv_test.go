@@ -137,13 +137,40 @@ func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
 		t.Fatal("expected AllowsLiveTVSource(src-b) == false")
 	}
 
-	// Client route paths are rejected.
-	clientCtx := WithCallContext(ctx, "/stream/tv/123.json", "")
-	if _, err := h.LiveTVSources(clientCtx); !errors.Is(err, ErrPermissionDenied) {
-		t.Fatalf("expected client route denial for LiveTVSources, got %v", err)
+	// Route gating: LiveTVSources allowed on owner/options/view/live/sync/test/configure routes, denied on client routes.
+	for _, p := range []string{
+		"/ether/options/selectedGroups?q=sp",
+		"/ether/view/overview",
+		"/ether/v1/live/events/events",
+		"/ether/channels.json",
+		"/ether/test",
+		"/ether/configure",
+	} {
+		if _, err := h.LiveTVSources(WithCallContext(ctx, p, "")); err != nil {
+			t.Fatalf("expected LiveTVSources allowed on %q, got %v", p, err)
+		}
 	}
-	if _, err := h.LiveTVChannels(clientCtx, "src-a", LiveTVChannelsOptions{}); !errors.Is(err, ErrPermissionDenied) {
-		t.Fatalf("expected client route denial for LiveTVChannels, got %v", err)
+	for _, p := range []string{"/stream/tv/123.json", "/ether/v1/frontend/browse", "/ether/health"} {
+		if _, err := h.LiveTVSources(WithCallContext(ctx, p, "")); !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("expected LiveTVSources denied on %q, got %v", p, err)
+		}
+	}
+
+	// Route gating: LiveTVChannels allowed on sync/live/test/job routes, denied on options/view/client routes.
+	for _, p := range []string{
+		"/ether/channels.json",
+		"/ether/v1/live/events/events",
+		"/ether/test",
+		"/ether/job/sync",
+	} {
+		if _, err := h.LiveTVChannels(WithCallContext(ctx, p, ""), "src-a", LiveTVChannelsOptions{}); err != nil {
+			t.Fatalf("expected LiveTVChannels allowed on %q, got %v", p, err)
+		}
+	}
+	for _, p := range []string{"/ether/options/selectedGroups", "/ether/view/overview", "/stream/tv/123.json"} {
+		if _, err := h.LiveTVChannels(WithCallContext(ctx, p, ""), "src-a", LiveTVChannelsOptions{}); !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("expected LiveTVChannels denied on %q, got %v", p, err)
+		}
 	}
 
 	// Non-client call returns only granted source and sanitized channels.

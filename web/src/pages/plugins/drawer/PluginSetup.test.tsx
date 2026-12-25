@@ -211,6 +211,7 @@ it("draws multiSelect chips from static, runtime, and search options and saves s
 });
 
 it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and saves grants", async () => {
+  let granted = false;
   apiFetch.mockImplementation(async (url: string) => {
     if (url === "/livetv/sources") {
       return [
@@ -221,6 +222,31 @@ it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and s
         { id: "src-plug", name: "Plugin Feed", kind: "plugin:community.live-events/channels", disabled: false },
         { id: "src-guide", name: "XMLTV Only", kind: "guideOnly", hasPlaylist: false, disabled: false },
       ];
+    }
+    if (url === "/plugins/community.live-events/settings?locale=en") {
+      return {
+        settings: { selectedGroups: [] },
+        schema: {
+          groups: [
+            {
+              id: "groups",
+              title: "Channel groups",
+              fields: [
+                { key: "selectedGroups", kind: "multiSelect", label: "Included groups" },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (url.startsWith("/plugins/community.live-events/options/selectedGroups")) {
+      return {
+        options: granted ? [{ value: "USA | Sports", label: "USA | Sports" }] : [],
+      };
+    }
+    if (url === "/plugins/community.live-events/grants") {
+      granted = true;
+      return {};
     }
     return {};
   });
@@ -251,10 +277,18 @@ it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and s
   expect(screen.queryByText("Plugin Feed")).toBeNull();
   expect(screen.queryByText("XMLTV Only")).toBeNull();
 
+  // Wait for initial settings load so schema is populated before toggling grants.
+  expect(await screen.findByText("Included groups")).toBeInTheDocument();
+  apiFetch.mockClear();
+
   fireEvent.click(screen.getByRole("button", { name: "Infinity Xtream" }));
   await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
   expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
     method: "PUT",
     body: JSON.stringify({ livetvSources: ["src-xt"] }),
   });
+  expect(apiFetch).toHaveBeenCalledWith(
+    "/plugins/community.live-events/options/selectedGroups?locale=en",
+    expect.objectContaining({ method: "POST" }),
+  );
 });

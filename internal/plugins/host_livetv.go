@@ -5,13 +5,41 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 )
 
 const liveTVRefPrefix = "livetv-ref://"
 
+func liveTVSourcesAllowedPath(p string) bool {
+	p, _, _ = strings.Cut(strings.TrimSpace(p), "?")
+	if p == "" || wasm.LiveTVSyncPath(p) {
+		return true
+	}
+	return p == "/ether/options" || strings.HasPrefix(p, "/ether/options/") ||
+		p == "/ether/view" || strings.HasPrefix(p, "/ether/view/") ||
+		p == "/ether/configure" || p == "/ether/test" || p == "/ether/event" ||
+		strings.HasPrefix(p, "/ether/v1/live/") ||
+		strings.HasPrefix(p, "/ether/job/") ||
+		strings.HasPrefix(p, "/ether/action/") ||
+		strings.HasPrefix(p, "/ether/v1/flow-actions/")
+}
+
+func liveTVChannelsAllowedPath(p string) bool {
+	p, _, _ = strings.Cut(strings.TrimSpace(p), "?")
+	if p == "" || wasm.LiveTVSyncPath(p) {
+		return true
+	}
+	return p == "/ether/test" || p == "/ether/event" ||
+		strings.HasPrefix(p, "/ether/v1/live/") ||
+		strings.HasPrefix(p, "/ether/job/") ||
+		strings.HasPrefix(p, "/ether/action/") ||
+		strings.HasPrefix(p, "/ether/v1/flow-actions/")
+}
+
 func (h *host) LiveTVSources(ctx context.Context) ([]GrantedLiveTVSource, error) {
-	if isClientRequestPath(callPathFromContext(ctx)) {
-		return nil, fmt.Errorf("%w: livetv.sources requires a non-client route", ErrPermissionDenied)
+	if !liveTVSourcesAllowedPath(callPathFromContext(ctx)) {
+		return nil, fmt.Errorf("%w: livetv.sources is not allowed on this route", ErrPermissionDenied)
 	}
 	r, g, err := h.record(ctx)
 	if err != nil {
@@ -51,8 +79,8 @@ func (h *host) LiveTVSources(ctx context.Context) ([]GrantedLiveTVSource, error)
 }
 
 func (h *host) LiveTVChannels(ctx context.Context, sourceID string, opts LiveTVChannelsOptions) ([]GrantedLiveTVChannel, error) {
-	if isClientRequestPath(callPathFromContext(ctx)) {
-		return nil, fmt.Errorf("%w: livetv.channels requires a non-client route", ErrPermissionDenied)
+	if !liveTVChannelsAllowedPath(callPathFromContext(ctx)) {
+		return nil, fmt.Errorf("%w: livetv.channels is not allowed on this route", ErrPermissionDenied)
 	}
 	r, g, err := h.record(ctx)
 	if err != nil {
