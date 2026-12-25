@@ -298,7 +298,7 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		// The first removal reads the names anew. It takes seconds with very many titles,
 		// which neither the account nor the last check is to wait for.
 		number := s.cleanupReads.Add(1)
-		if _, err := p.sources.Kept(ctx, number, []KeptItem{{Hash: item.Hash, Name: o.Display[item].Name}}); err != nil {
+		if _, err := p.sources.Kept(ctx, number, []KeptItem{{Hash: item.Hash, Name: o.Display[item].Name, Goes: true}}); err != nil {
 			return res, err
 		}
 		p.removes = number
@@ -359,7 +359,7 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		a = s.cleanupAttempt(e, item, newClaimID())
 		a.shown = &shownItem{display: o.Display[item]}
 		a.confirmed = func(ctx context.Context) bool {
-			uses, err := s.cleanupRows(ctx, check, beside, p.sources, a.id, cleanupReading{p.removes, paths})
+			uses, err := s.cleanupRows(ctx, check, beside, p.sources, a.id, cleanupReading{p.removes, true, paths})
 			if errors.Is(cmp.Or(ctx.Err(), err), context.DeadlineExceeded) && caller.Err() == nil {
 				failed = ErrCleanupSlow // nothing is asked of the provider there
 				return false

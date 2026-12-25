@@ -733,14 +733,14 @@ func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, reading uin
 	}
 	hashes, asked := make([]string, len(items)), make([]keep.LookedForItem, len(items))
 	for i, item := range items {
-		hashes[i], asked[i] = item.Hash, keep.LookedForItem{Torrent: item.Hash, Name: item.Name, Files: item.Files}
+		hashes[i], asked[i] = item.Hash, keep.LookedForItem{Torrent: item.Hash, Name: item.Name, Files: item.Files, Goes: item.Goes}
 	}
 	found, err := looked.Of(ctx, reading, asked)
 	if err != nil {
 		return out, err
 	}
 	out.Looking, out.Unread = found.Looking, found.Unread
-	if out.Wanted, err = s.WantedTorrents(ctx, hashes); err != nil {
+	if out.Wanted, out.Seen, err = s.WantedTorrents(ctx, hashes); err != nil {
 		return out, err
 	}
 	for i, hash := range hashes {

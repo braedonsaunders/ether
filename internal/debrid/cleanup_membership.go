@@ -33,6 +33,9 @@ const (
 	CleanupImport      CleanupReason = "pending import"
 	// CleanupWanted: Keep is about to take it for a title.
 	CleanupWanted CleanupReason = "chosen for a kept title"
+	// CleanupSeen: a search of a job that is still open looked at it and could not use it. By
+	// its record it may be of the title in a way that no name tells.
+	CleanupSeen CleanupReason = "a search that still goes on looked at it"
 	// CleanupLooking: by its name it may be of a title that Keep has no ready copy of.
 	CleanupLooking CleanupReason = "Keep is still looking for its title"
 	// CleanupUnread: any item may be of a title whose names are being loaded.
@@ -194,18 +197,23 @@ type CleanupSources struct {
 type KeptItem struct {
 	Hash, Name string
 	Files      []string // the paths of its files, where they were read
+	// Goes: it is about to be removed. Its names are asked in the way that finds most, which
+	// is too slow for a whole list.
+	Goes bool
 }
 
 // cleanupReading is one reading of CleanupSources.Kept: a preview, or all removals that
-// follow it. files are those of the only row that is asked about.
+// follow it. goes: this is a removal, and files are those of the only row that is asked about.
 type cleanupReading struct {
 	number uint64
+	goes   bool
 	files  []string
 }
 
 // KeptNames is what Keep knows of torrents without an item.
 type KeptNames struct {
 	Wanted  map[string]bool // by hash: named for a title that is to have it
+	Seen    map[string]bool // by hash: a search that is not over looked at it
 	Left    map[string]bool // by hash: left by the last title that had it
 	Looking []bool          // by place: named as a title that has no ready copy
 	Unread  bool            // not all names of those titles are known yet
@@ -305,7 +313,7 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	x := newCleanupIndex(o.Rows)
 	hashes, items := make([]string, len(o.Rows)), make([]KeptItem, len(o.Rows))
 	for i, r := range o.Rows {
-		hashes[i], items[i] = r.Hash, KeptItem{r.Hash, o.Display[r].Name, reading.files}
+		hashes[i], items[i] = r.Hash, KeptItem{r.Hash, o.Display[r].Name, reading.files, reading.goes}
 	}
 	if err := x.choices(ctx, src, hashes); err != nil {
 		return nil, err
@@ -319,6 +327,9 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	}
 	for hash := range known.Wanted {
 		x.add("", hash, CleanupWanted)
+	}
+	for hash := range known.Seen {
+		x.add("", hash, CleanupSeen)
 	}
 	if err := s.cleanupPacers(x, at); err != nil {
 		return nil, err

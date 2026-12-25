@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // TitleNames tells whether a torrent or a file may be of one of some titles, by its name.
@@ -66,7 +67,12 @@ func (t *TitleNames) MayName(name string) bool {
 		}
 	}
 	// "Name" for "Name and the Rest", and "Name Trilogy" for each of its films.
-	for _, form := range latinForms(Parse(name).Title) {
+	title := Parse(name).Title
+	forms := latinForms(title)
+	if of := readTitle(title).withInitials(); of != nil {
+		forms = append(forms, of.raw)
+	}
+	for _, form := range forms {
 		words := stripLeadingArticle(normalizeTitleFields(form))
 		for _, start := range [][]string{words, beforeCollection(words)} {
 			if !TitleTooGeneric(strings.Join(start, " ")) && (t.begins(start) || t.begins(plainWords(start))) {
@@ -194,7 +200,8 @@ func plainWords(words []string) []string {
 }
 
 // separateWords cuts what is written together: each letter of a script that puts nothing
-// between words, and the number behind a name ("Name01").
+// between words, and the number behind a name ("Name01") or behind a letter that is
+// not Latin.
 func separateWords(words []string) []string {
 	var out []string
 	for _, word := range words {
@@ -206,11 +213,12 @@ func separateWords(words []string) []string {
 			start, letters = at, 0
 		}
 		for i, r := range word {
+			last, _ := utf8.DecodeLastRuneInString(word[:i])
 			switch {
 			case unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, unicode.Thai):
 				cut(i)
 				cut(i + len(string(r)))
-			case unicode.IsDigit(r) && letters > 3:
+			case unicode.IsDigit(r) && (letters > 3 || last >= utf8.RuneSelf && last != utf8.RuneError):
 				cut(i)
 			case unicode.IsLetter(r):
 				letters++

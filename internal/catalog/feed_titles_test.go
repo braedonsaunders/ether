@@ -55,17 +55,18 @@ func TestFeedTitles(t *testing.T) {
 	listed := core.MovieKey(6)
 	exec(`INSERT INTO catalog_identity_alias(old_key,canonical_key) VALUES(?,?)`, old, show)
 	c.rememberListSummaries([]core.Title{{Key: listed, Type: core.TypeMovie, Title: "Tin Rider"}})
-	if titles, err = c.AllTitleNames(ctx, []core.RatingKey{old, show, anime, adult, listed, core.ShowKey(99)}); err != nil {
+	titles, shown, err := c.AllTitleNames(ctx, []core.RatingKey{old, show, anime, adult, listed, core.ShowKey(99)})
+	if err != nil {
 		t.Fatal(err)
 	}
 	names := map[core.RatingKey]string{}
-	for _, title := range titles {
+	for _, title := range slices.Concat(titles, shown) {
 		names[title.Key] = title.Title
 	}
-	if want := map[core.RatingKey]string{old: "Paper Lanterns", show: "Paper Lanterns", anime: "Hoshi", adult: "Paper Lanterns", listed: "Tin Rider"}; !maps.Equal(names, want) || len(titles) != len(want) {
-		t.Errorf("%d titles: %v, want %v", len(titles), names, want)
+	if want := map[core.RatingKey]string{old: "Paper Lanterns", show: "Paper Lanterns", anime: "Hoshi", adult: "Paper Lanterns", listed: "Tin Rider"}; !maps.Equal(names, want) || len(titles) != len(want)-1 || len(shown) != 1 || shown[0].Key != listed {
+		t.Errorf("%d titles, %d shown: %v, want %v", len(titles), len(shown), names, want)
 	}
-	if titles, err = c.AllTitleNames(ctx, nil); err != nil || len(titles) != 0 {
-		t.Errorf("of none: %v %v", titles, err)
+	if titles, shown, err = c.AllTitleNames(ctx, nil); err != nil || len(titles)+len(shown) != 0 {
+		t.Errorf("of none: %v %v %v", titles, shown, err)
 	}
 }

@@ -288,13 +288,19 @@ func (e *entry) addAccepted() {
 	e.mu.Unlock()
 }
 
+// cleanName is the account's name for a message, without a key that somebody wrote into it.
+func (e *entry) cleanName() string {
+	cfg := e.config()
+	return cleanDiagnostic(displayName(cfg), cfg.APIKey)
+}
+
 // addsPaused reports a pause on new torrents as not cached for now: the
 // release is skipped on this provider without marking it.
 func (e *entry) addsPaused(now time.Time) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if now.Before(e.addsUntil) {
-		return fmt.Errorf("debrid provider %q is not adding torrents until %s: %w", displayName(e.config()), e.addsUntil.Format(time.Kitchen), errAddsPaused)
+		return fmt.Errorf("debrid provider %q is not adding torrents until %s: %w", e.cleanName(), e.addsUntil.Format(time.Kitchen), errAddsPaused)
 	}
 	return nil
 }
@@ -584,9 +590,9 @@ func (e *entry) blocked(now time.Time) error {
 		if e.state == "auth_failed" {
 			// Keep the cause classifiable: playback tells the viewer the
 			// key was rejected rather than that nothing was found.
-			return fmt.Errorf("debrid provider %q paused until %s (%s): %w", displayName(e.config()), e.until.Format(time.Kitchen), e.lastError, ErrAuth)
+			return fmt.Errorf("debrid provider %q paused until %s (%s): %w", e.cleanName(), e.until.Format(time.Kitchen), e.lastError, ErrAuth)
 		}
-		return &entryPausedError{e.until, fmt.Sprintf("debrid provider %q paused until %s (%s)", displayName(e.config()), e.until.Format(time.Kitchen), e.lastError)}
+		return &entryPausedError{e.until, fmt.Sprintf("debrid provider %q paused until %s (%s)", e.cleanName(), e.until.Format(time.Kitchen), e.lastError)}
 	}
 	return nil
 }

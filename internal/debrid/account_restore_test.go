@@ -2161,3 +2161,22 @@ func TestRestoreUnsent(t *testing.T) {
 		}
 	}
 }
+
+// What an account that is left alone says of itself goes to a person: without the key that
+// somebody wrote into its name.
+func TestPausedNamesNoKey(t *testing.T) {
+	const key = "4f8c1b7a9d2e6035"
+	e := newEntry(config.DebridProvider{ID: "account", Name: "box " + key, APIKey: key, Enabled: true}, 1)
+	now := time.Now()
+	e.until, e.addsUntil, e.lastError = now.Add(time.Hour), now.Add(time.Hour), "refused"
+	for _, state := range []string{"auth_failed", "backoff", "adds"} {
+		e.state = state
+		err := e.blocked(now)
+		if state == "adds" {
+			err = e.addsPaused(now)
+		}
+		if err == nil || strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "box") {
+			t.Errorf("%s: %v", state, err)
+		}
+	}
+}

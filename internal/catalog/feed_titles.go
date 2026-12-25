@@ -18,11 +18,12 @@ func (c *Catalog) FeedTitles(ctx context.Context, keys []core.RatingKey) (out []
 
 // AllTitleNames is FeedTitles for a question that no kept title may be left out of: with what is
 // for adults, and each title under the key it was asked for, also when it was matched to
-// another one since. The order of the episodes is not read.
-func (c *Catalog) AllTitleNames(ctx context.Context, keys []core.RatingKey) ([]core.Title, error) {
+// another one since. shown are those without a row, by the names a list or a search showed
+// them with, which are not all. The order of the episodes is not read.
+func (c *Catalog) AllTitleNames(ctx context.Context, keys []core.RatingKey) (out, shown []core.Title, err error) {
 	now, err := c.ResolveTitleAliases(ctx, keys)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	asked, of := make([]core.RatingKey, 0, len(keys)), map[core.RatingKey][]core.RatingKey{}
 	for _, key := range keys {
@@ -34,9 +35,8 @@ func (c *Catalog) AllTitleNames(ctx context.Context, keys []core.RatingKey) ([]c
 	}
 	titles, err := c.namedTitles(ctx, asked, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]core.Title, 0, len(keys))
 	for _, t := range titles {
 		keys := of[t.Key]
 		delete(of, t.Key)
@@ -45,15 +45,15 @@ func (c *Catalog) AllTitleNames(ctx context.Context, keys []core.RatingKey) ([]c
 			out = append(out, t)
 		}
 	}
-	for to, keys := range of { // without a row, as a list or a search showed it
+	for to, keys := range of {
 		if t, ok := c.summaryTitle(to); ok {
 			for _, key := range keys {
 				t.Key = key
-				out = append(out, t)
+				shown = append(shown, t)
 			}
 		}
 	}
-	return out, nil
+	return out, shown, nil
 }
 
 func (c *Catalog) namedTitles(ctx context.Context, keys []core.RatingKey, all bool) (out []core.Title, err error) {
