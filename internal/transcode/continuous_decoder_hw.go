@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,12 +37,21 @@ func (s *LiveDecodeState) FallbackReason() string {
 	return ""
 }
 
-func (m *Manager) liveDecodeFallback(r DecoderRequest, reason string) bool {
+// liveDecodeFallback puts r's source on the processor. said is what ffmpeg wrote about
+// hw, without addresses and paths, if it did.
+func (m *Manager) liveDecodeFallback(r DecoderRequest, hw core.HWAccel, reason, said string) bool {
 	if !r.LiveDecode.fallback.CompareAndSwap(nil, &reason) {
 		return false
 	}
 	if m.log != nil {
-		m.log.Warn("Live TV switched video input to the CPU", "session", r.SessionID, "hardware", m.hardware().hw.Name, "reason", reason)
+		args := []any{"session", r.SessionID, "hardware", hw.Name, "reason", reason}
+		if said != "" {
+			args = append(args, "ffmpeg", said)
+		}
+		if source := sourceVideoFacts(r.InputVideo); source != "" {
+			args = append(args, "source", source)
+		}
+		m.log.Warn("Live TV switched video input to the CPU", args...)
 	}
 	return true
 }
@@ -304,6 +314,7 @@ func (m *Manager) openLiveDecoder(st *hardwareState, ctx context.Context, r Deco
 			} else {
 				reason = "The graphics hardware video reader could not start"
 				state.failover.reject(candidate.hw, reason)
+				state.failover.diag = liveDecodeDiagnostics(r, nil, err.Error())
 			}
 		}
 		if trial.hardware != nil {
@@ -321,7 +332,11 @@ func (m *Manager) openLiveDecoder(st *hardwareState, ctx context.Context, r Deco
 			state.softwareCodec = codec
 		} else {
 			if !busy && cached.hardware == nil {
-				m.liveDecodeFallback(r, reason)
+				from := state.failover.from
+				if from.Name == "" {
+					from = st.hw
+				}
+				m.liveDecodeFallback(r, from, reason, state.failover.diag.ffmpegError)
 			}
 			state.failover.emit(m, r.SessionID, st.hw, cpu, "software_decode")
 		}
@@ -339,6 +354,14 @@ func (m *Manager) openLiveDecoder(st *hardwareState, ctx context.Context, r Deco
 
 var errLiveHardware = errors.New("transcode: live hardware decoder or video filter failed")
 
+// liveProcessFault is about one picture: the card decodes it, and a filter can't take it.
+const liveProcessFault = "The graphics hardware could not resize or process this video"
+
+// cardFault reports a failure that others would meet with the card as well.
+func (d *continuousDecoder) cardFault() bool {
+	return d.faultReason != "" && (d.faultReason != liveProcessFault || d.decodeDeviceFault.Load())
+}
+
 // Stderr is read by FFmpeg's process waiter. Signal without waiting for any
 // socket, frame consumer, log handler, or process exit.
 func liveHardwareFault(line string) string {
@@ -353,10 +376,41 @@ func liveHardwareFault(line string) string {
 	for _, failure := range []string{"impossible to convert between the formats", "error reinitializing filters",
 		"failed to transfer data to output frame", "error while filtering", "failed to download frame"} {
 		if strings.Contains(l, failure) {
-			return "The graphics hardware could not resize or process this video"
+			return liveProcessFault
 		}
 	}
 	return ""
+}
+
+// said is what ffmpeg wrote about its failure. The first failing line may not be in the
+// last ones yet: whoever reads the pictures hears of it before it is stored.
+func (d *continuousDecoder) said() string {
+	input := ""
+	if i := slices.Index(d.args, "-i"); i >= 0 && i+1 < len(d.args) {
+		input = d.args[i+1]
+	}
+	var lines []string
+	for line := range strings.Lines(d.stderr.String() + "\n" + (redactingRunner{input: input}).redact(d.faultLine)) {
+		line = strings.TrimSpace(line)
+		l := strings.ToLower(line)
+		if !slices.ContainsFunc([]string{"error", "fail", "impossible", "invalid", "unsupported", "not supported", "cannot", "could not", "no such", "not implemented"}, func(word string) bool { return strings.Contains(l, word) }) ||
+			slices.Contains(lines, line) {
+			continue // what the source says about itself, such as its name
+		}
+		lines = append(lines, line)
+	}
+	return liveDecodeDiagnostics(DecoderRequest{}, nil, strings.Join(lines, "\n")).ffmpegError
+}
+
+func liveDecodeDiagnostics(r DecoderRequest, args []string, said string) fallbackDiagnostics {
+	return fallbackDiagnosticsFor(runSpec{Info: core.MediaInfo{Streams: liveSourceStreams(r)}}, args, said)
+}
+
+func liveSourceStreams(r DecoderRequest) []core.StreamInfo {
+	if r.InputVideo == nil {
+		return nil
+	}
+	return []core.StreamInfo{*r.InputVideo}
 }
 
 // Before the first picture, reopen the same grant with fresh sockets and
@@ -399,7 +453,7 @@ func (d *liveHardwareDecoder) Next(ctx context.Context) (RawFrame, error) {
 		}
 		state := d.request.LiveDecode
 		if dec.unsupportedHardwareDecode() {
-			d.manager.liveDecodeFallback(d.request, unsupportedDecodeReason)
+			d.manager.liveDecodeFallback(d.request, d.accel, unsupportedDecodeReason, dec.said())
 			// Once frames have been delivered, a channel can change codec.
 			// The initial source metadata may no longer describe the failure.
 			if !d.delivered {
@@ -413,11 +467,16 @@ func (d *liveHardwareDecoder) Next(ctx context.Context) (RawFrame, error) {
 		} else {
 			state.mu.Lock()
 			state.failover.reject(d.accel, reason)
+			state.failover.diag = liveDecodeDiagnostics(d.request, dec.args, dec.said())
 			state.mu.Unlock()
-			if errors.Is(err, errLiveHardware) && dec.faultReason != "" {
+			// One channel's picture must not take the card away from every film.
+			fault := errors.Is(err, errLiveHardware)
+			if fault && dec.cardFault() {
 				d.manager.RecordHardwareFailure(d.accel)
 			}
-			coolDownHardwareProcess(dec.proc)
+			if !fault || dec.cardFault() {
+				coolDownHardwareProcess(dec.proc)
+			}
 		}
 		if d.delivered {
 			dec.cancel()
@@ -481,7 +540,7 @@ func (d *liveHardwareDecoder) RetrySlowLiveVideo() (requested, hardwareTrial boo
 		state.tryHardware = dec.liveSpeedKey
 		return true, true
 	}
-	if !d.manager.liveDecodeFallback(d.request, slowLiveDecodeReason) {
+	if !d.manager.liveDecodeFallback(d.request, d.accel, slowLiveDecodeReason, "") {
 		return false, false
 	}
 	d.manager.liveDecodeSpeeds.remember(dec.liveSpeedKey)

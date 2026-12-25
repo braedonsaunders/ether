@@ -41,6 +41,8 @@ type continuousDecoder struct {
 	hardwareFault     chan struct{}
 	faultOnce         sync.Once
 	faultReason       string // published by closing hardwareFault
+	faultLine         string // ffmpeg's own, published with it
+	args              []string
 	decodeUnsupported atomic.Bool
 	decodeDeviceFault atomic.Bool
 	videoStarved      atomic.Bool
@@ -174,7 +176,7 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	// ahead of the sockets by its own queues, so stamps may lead pictures by
 	// dozens; the queue holds far more than that.
 	pts := make(chan time.Duration, 4096)
-	d := &continuousDecoder{videoRoute: core.HWAccel{Name: AccelNone}}
+	d := &continuousDecoder{videoRoute: core.HWAccel{Name: AccelNone}, args: args}
 	if library != nil {
 		d.libraryRoute = library.route
 	}
@@ -213,7 +215,7 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			}
 			if reason != "" {
 				d.faultOnce.Do(func() {
-					d.faultReason = reason
+					d.faultReason, d.faultLine = reason, line
 					close(d.hardwareFault)
 				})
 			}
