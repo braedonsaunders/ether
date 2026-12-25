@@ -199,6 +199,7 @@ type cleanupRig struct {
 	status    int    // of a delete's answer, when not 0
 	failing   bool   // the provider answers nothing
 	refused   string // the answer to anything
+	retry     string // and its Retry-After: it is too many requests
 	slots     int
 	missing   bool           // the item is no longer there
 	copies    []*cleanupCopy // more items of the same torrent, listed after it
@@ -387,7 +388,7 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 			return 502, ""
 		}
 		if r.refused != "" {
-			return 401, r.refused
+			return map[bool]int{true: 401, false: 429}[r.retry == ""], r.refused
 		}
 		status, body := answer()
 		if r.missing && (strings.HasSuffix(path, "/"+r.id) || q.URL.Query().Get("id") == r.id) {
@@ -400,6 +401,14 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 			return 206, body
 		}
 		return status, body
+	})
+	sent := opts.HTTPClient.Transport
+	opts.HTTPClient.Transport = roundTripFunc(func(q *http.Request) (*http.Response, error) {
+		answer, err := sent.RoundTrip(q)
+		if err == nil && r.retry != "" {
+			answer.Header.Set("Retry-After", r.retry)
+		}
+		return answer, err
 	})
 	info, _ := LookupKind(kind)
 	var cfgs []config.DebridProvider
@@ -937,6 +946,21 @@ func TestCleanupRefusedAtTheLastRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res, err := p.RemoveConfirmed(t.Context(), 0, true); !errors.Is(err, ErrAuth) || res.Outcome != CleanupNotSent || r.deletes != 0 {
+		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
+	}
+}
+
+// So does a pause, and what it names is when to go on.
+func TestCleanupPausedAtTheLastRead(t *testing.T) {
+	r := newCleanupRig(t, store.OpenTest(t), config.DebridAllDebrid, 9840)
+	r.at, r.arrive = 2, func() {
+		r.refused, r.retry = `{"status":"error","error":{"code":"RATE_LIMITED","message":"x"}}`, "1800"
+	}
+	p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupLater || !res.After.After(obsTime.Add(20*time.Minute)) || r.deletes != 0 {
 		t.Errorf("%+v %v, %d deletes", res, err, r.deletes)
 	}
 }

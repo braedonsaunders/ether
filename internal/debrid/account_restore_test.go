@@ -1386,6 +1386,24 @@ func TestRestoreUnknownStateOfAnothersItem(t *testing.T) {
 	}
 }
 
+// One that TorBox has in its queue is asked for there: its list of torrents lacks it.
+func TestRestoreUnknownStateOfAQueuedItem(t *testing.T) {
+	r := newRestoreRig(t, store.OpenTest(t), config.DebridTorBox)
+	r.otherQueue = `{"id":700,"type":"torrent","hash":"` + restoreHash + `","name":"name"}`
+	run := r.mustBegin()
+	run.Restore(strings.Repeat("ce", 20), "another") // reads the listing
+	r.adds = 0
+	row := run.listing.items[restoreHash]
+	if row.Kind != ObservedQueue {
+		t.Fatalf("%+v", row)
+	}
+	row.State = ObservedUnknown
+	run.listing.items[restoreHash] = row
+	if got, reason, stop := run.Restore(restoreHash, "name"); got != RestoreUnfinished || stop != nil || r.adds != 0 || run.listing.items[restoreHash].Kind != ObservedQueue {
+		t.Errorf("%s %v %v, %d adds, %+v", got, reason, stop, r.adds, run.listing.items[restoreHash])
+	}
+}
+
 // Without a main video the item is wanted whole, but only of a list that is complete.
 func TestRestoreChoosesOfAWholeList(t *testing.T) {
 	files := []File{{ID: "1", Path: "a.iso"}, {ID: "2"}}
