@@ -52,6 +52,16 @@ describe("setup language choice", () => {
     expect(rules.preferOriginal).toBe(false);
   });
 
+  it("turns subtitles on in the first setup, but not on a restored server", () => {
+    const choice = { ...freshHouseholdLanguage(["nl-NL"]), audio: "nl", subtitle: "nl" };
+    const fields = { audio: true, subtitle: true, firstSetup: true };
+    const mode = (stored: string[]) =>
+      projectHouseholdRules(normalizeRules({ subtitleLanguages: stored }), choice, fields)
+        .subtitleMode;
+    expect(mode([])).toBe("foreign-only");
+    expect(mode(["nl"])).toBe("off");
+  });
+
   it("ranks original audio first only when that option is chosen", () => {
     const existing = normalizeRules({ audioLanguages: ["en"], subtitleLanguages: ["en"] });
     const original = projectHouseholdRules(existing, {

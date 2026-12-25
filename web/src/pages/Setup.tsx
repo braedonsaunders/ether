@@ -1258,7 +1258,11 @@ export default function Setup() {
               await apiFetch<Partial<StreamRules>>("/stream-preferences/0", {
                 method: "PUT",
                 body: JSON.stringify(
-                  projectHouseholdRules(rules, languageChoice, { audio, subtitle }),
+                  projectHouseholdRules(rules, languageChoice, {
+                    audio,
+                    subtitle,
+                    firstSetup: !base.setupComplete,
+                  }),
                 ),
               }),
             );
