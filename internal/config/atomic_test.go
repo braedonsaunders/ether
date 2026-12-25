@@ -146,7 +146,7 @@ func TestStoreUpdateDoesNotBlockReadersDuringSave(t *testing.T) {
 
 	select {
 	case <-readDone:
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(time.Minute): // the save ends only after the read
 		close(releaseSave)
 		<-updateErr
 		t.Fatal("Read/Get blocked while Update was writing config.json")
