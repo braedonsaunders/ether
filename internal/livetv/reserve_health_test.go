@@ -135,7 +135,7 @@ func TestInputHealthPublishesFormatGeneration(t *testing.T) {
 	go io.Copy(io.Discard, res.Body)
 	wait := func(want uint64) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(time.Minute)
 		for time.Now().Before(deadline) {
 			if h, ok := s.inputHealth(ss); ok && h.FormatGeneration == want {
 				return

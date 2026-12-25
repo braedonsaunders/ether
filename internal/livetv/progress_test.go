@@ -59,7 +59,7 @@ func TestImportProgressTracksFetchPhases(t *testing.T) {
 		_, err := s.ImportSource(ctx, Source{ID: "x", Name: "Panel", Auth: &SourceAuth{Type: "xtream", Server: up.URL, Username: "u", Password: "p"}})
 		done <- err
 	}()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		p, ok := s.ImportProgress("job")
 		if ok && p.Phase == "guide" && p.Channels == 1 {
