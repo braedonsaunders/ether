@@ -89,11 +89,16 @@ func (s *sqlTokens) statement(verb string) statementKind {
 		effect |= mutates
 	case "PRAGMA":
 		// PASSIVE checkpoints run beside writers. The explicit TRUNCATE
-		// checkpoint takes SQLite's writer lock and needs the Go gate too.
+		// checkpoint and the return of free pages take SQLite's writer lock
+		// and need the Go gate too.
 		pragma := *s
-		if strings.EqualFold(pragma.next(), "wal_checkpoint") && pragma.next() == "(" &&
-			strings.EqualFold(pragma.next(), "TRUNCATE") && pragma.next() == ")" {
+		switch name := pragma.next(); {
+		case strings.EqualFold(name, "incremental_vacuum"):
 			effect |= sqliteWriter
+		case strings.EqualFold(name, "wal_checkpoint"):
+			if pragma.next() == "(" && strings.EqualFold(pragma.next(), "TRUNCATE") && pragma.next() == ")" {
+				effect |= sqliteWriter
+			}
 		}
 	}
 	if s.writes != nil && effect&mutates != 0 {
