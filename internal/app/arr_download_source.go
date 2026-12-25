@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -326,7 +327,6 @@ func (s arrDownloadSource) Pin(ctx context.Context, connection string, files []a
 	if err != nil {
 		return errors.New("Ether could not match the grabbed release to its catalogue")
 	}
-	const note = "Grabbed by Radarr or Sonarr"
 	pinned := map[core.RatingKey]bool{}
 	for i, rel := range candidates {
 		for _, title := range matches[i] {
@@ -334,12 +334,12 @@ func (s arrDownloadSource) Pin(ctx context.Context, connection string, files []a
 				continue
 			}
 			if p, ok := s.app.resolver.PinFor(title.Key); ok {
-				if p.Note != note || (p.Fallback && reflect.DeepEqual(p.Release, rel)) {
+				if p.Note != resolver.ArrPinNote || (p.Fallback && reflect.DeepEqual(p.Release, rel)) {
 					pinned[title.Key] = true
 					continue
 				}
 			}
-			if _, err := s.app.resolver.PinWithFallback(ctx, title.Key, title.Title, rel, note, true); err != nil {
+			if _, err := s.app.resolver.PinWithFallback(ctx, title.Key, title.Title, rel, resolver.ArrPinNote, true); err != nil {
 				return errors.New("Ether could not save the grabbed release as preferred")
 			}
 			pinned[title.Key] = true

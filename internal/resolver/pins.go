@@ -59,6 +59,12 @@ type Pin struct {
 	BlocklistRemoved bool `json:"blocklistRemoved,omitempty"`
 }
 
+// ArrPinNote marks the pin of a release that Radarr or Sonarr has grabbed. Nobody
+// looked at that copy, so it passes no rule that only the owner may overrule.
+const ArrPinNote = "Grabbed by Radarr or Sonarr"
+
+func (p Pin) byArr() bool { return p.Fallback && p.Note == ArrPinNote }
+
 func pinnableKey(k core.RatingKey) bool {
 	return k.Valid() && (k.Kind() == core.KindMovie || k.Kind() == core.KindEpisode)
 }

@@ -391,7 +391,10 @@ func (pass *resolvePass) resolveOwnerPin() (*core.Resolution, error) {
 	// A stored pin already has the complete source. Do not search, rescue,
 	// race other releases or return alternates for automatic failover.
 	var pinRelease core.Release
-	reason := releasepolicy.MoviePublicationFor(pass.title, s.now()).Reject(pass.pin.Release)
+	reason := ""
+	if pass.pin.byArr() {
+		reason = releasepolicy.MoviePublicationFor(pass.title, s.now()).Reject(pass.pin.Release)
+	}
 	if reason == "" {
 		sreq := s.numberedRequest(pass.ctx, s.searchRequest(pass.ctx, pass.title), true)
 		sreq = s.withBroadcastEpisodes(pass.ctx, sreq, []core.Release{pass.pin.Release})

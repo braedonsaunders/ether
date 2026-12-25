@@ -2621,13 +2621,17 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting)
 	qualityComparison := route != nil && route.qualityFallback != nil
 	autoMeasuredHeight := autoRankUsesMeasuredHeight(ctx, env, menu, req)
+	pin, hasPin := s.PinFor(t.Key)
+	ownerVouches := hasPin && !pin.byArr()
 	for ri, rel := range results {
 		if env.skipPreference != "" && rel.ID == env.skipPreference {
 			// The preference attempt already traced this release.
 			continue
 		}
 		pinned := (pinID != "" && rel.ID == pinID) || (env.consolePin != nil && sameConsoleSource(rel, *env.consolePin))
-		if reason := inputs[ri].identityReason; reason == releasepolicy.PostedBeforeScreening || reason == releasepolicy.PostedBeforeHomeRelease {
+		// The dates can be wrong or missing, for example for a regional film. The
+		// owner's pin says that this copy is real; a grab of Radarr doesn't.
+		if reason := inputs[ri].identityReason; !(pinned && ownerVouches) && (reason == releasepolicy.PostedBeforeScreening || reason == releasepolicy.PostedBeforeHomeRelease) {
 			if trace != nil {
 				ct := pinCandidateTrace(rel)
 				ct.Rejected, ct.Reason, ct.Pinned = true, reason, pinned
