@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // rowItems is how many titles a collection row carries per media type.
@@ -67,7 +69,7 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 	if strings.HasPrefix(strings.TrimSpace(id), "plugin:") {
 		return s.pluginListRow(ctx, user, id)
 	}
-	row, err := s.rowByID(ctx, id)
+	row, err := s.notedRow(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -127,6 +129,9 @@ func (s *Service) layoutStoredRow(ctx context.Context, user *core.User, row *spe
 		return nil, err
 	}
 	return buildLayoutRow(ctx, row, keys, func(ctx context.Context, keys []core.RatingKey) ([]core.Title, error) {
+		if titles, ok := sharedRowTitles(ctx, keys); ok {
+			return titles, nil
+		}
 		return s.memberTitles(ctx, keys, false)
 	})
 }
@@ -302,6 +307,72 @@ func (s *Service) NoteLayoutRows(ctx context.Context, ids []string) context.Cont
 }
 
 type notedRowsKey struct{}
+
+type sharedTitlesKey struct{}
+type sharedTitles struct {
+	asked map[core.RatingKey]bool
+	byKey map[core.RatingKey]core.Title
+}
+
+// ShareLayoutRows reads together what LayoutRow reads for each of these rows: their
+// definitions, the first titles of their genres and networks, and those titles. A page has
+// dozens of rows, and each asked five questions of its own. What can't be read here, or not
+// within limit, LayoutRow reads for itself.
+func (s *Service) ShareLayoutRows(ctx context.Context, limit time.Duration, user *core.User, ids []string) context.Context {
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
+	read, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	rows, _ := s.NoteLayoutRows(read, ids).Value(notedRowsKey{}).(map[int64]*specRow)
+	if len(rows) == 0 {
+		return ctx
+	}
+	ctx = context.WithValue(ctx, notedRowsKey{}, rows)
+	var facets []*specRow
+	for _, row := range rows {
+		if _, facet := localFacetSpec(row.spec); facet && windowed(row.spec) && visible(row, user) {
+			facets = append(facets, row)
+		}
+	}
+	if len(facets) < 2 {
+		return ctx
+	}
+	windows, err := s.openFirst(read, facets, 2*(rowItems+1))
+	if err != nil {
+		return ctx
+	}
+	var shown []core.RatingKey
+	for i, row := range facets {
+		keys, _, err := s.firstMembers(read, &windows[i], user, rowItems+1, nil)
+		if err != nil {
+			return ctx
+		}
+		page, _ := rowPageKeys(keys, row.spec.MediaType)
+		shown = append(shown, page...)
+	}
+	shown = uniqueKeys(shown)
+	titles, err := s.memberTitles(read, shown, false)
+	if err != nil {
+		return ctx
+	}
+	shared := sharedTitles{asked: make(map[core.RatingKey]bool, len(shown)), byKey: make(map[core.RatingKey]core.Title, len(titles))}
+	for _, key := range shown {
+		shared.asked[key] = true
+	}
+	for _, title := range titles {
+		shared.byKey[title.Key] = title
+	}
+	return context.WithValue(ctx, sharedTitlesKey{}, shared)
+}
+
+func sharedRowTitles(ctx context.Context, keys []core.RatingKey) ([]core.Title, bool) {
+	shared, ok := ctx.Value(sharedTitlesKey{}).(sharedTitles)
+	if !ok || slices.ContainsFunc(keys, func(key core.RatingKey) bool { return !shared.asked[key] }) {
+		return nil, false
+	}
+	return titlesForRowKeys(keys, shared.byKey), true
+}
 
 func (s *Service) notedRow(ctx context.Context, id string) (*specRow, error) {
 	if rows, ok := ctx.Value(notedRowsKey{}).(map[int64]*specRow); ok {

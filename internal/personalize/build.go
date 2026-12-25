@@ -2096,6 +2096,11 @@ type publishedLayoutRows interface {
 	LayoutPublishedRow(context.Context, *core.User, core.HubContext, string) (*core.CollectionRow, error)
 }
 
+// sharedLayoutRows reads once what the rows of a page have in common.
+type sharedLayoutRows interface {
+	ShareLayoutRows(context.Context, time.Duration, *core.User, []string) context.Context
+}
+
 type publishedHomeRows interface {
 	HomeRowsFor(context.Context, *core.User, core.HubContext) ([]core.CollectionRow, error)
 }
@@ -2132,6 +2137,9 @@ func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc
 		if _, have := existing[id]; !have && indexed && !strings.HasPrefix(id, seasonalTemplateRef) && !strings.HasPrefix(id, "plugin:") {
 			missing = append(missing, id)
 		}
+	}
+	if shared, ok := e.opts.Collections.(sharedLayoutRows); ok && len(missing) > 1 {
+		ctx = shared.ShareLayoutRows(ctx, pageRowsWait, user, missing)
 	}
 	read, unread := readPageRows(ctx, limited, missing, func(ctx context.Context, id string) (*core.CollectionRow, error) {
 		// The build behind this page reads the same rows. Take what it has.
@@ -2466,14 +2474,16 @@ type fetchedOwnerRow struct {
 	err   error
 }
 
-func (e *Engine) readOwnerRow(user *core.User, hc core.HubContext, id string, scopes core.CollectionRowScopes) (res fetchedOwnerRow) {
+// readOwnerRow reads one placed row. of is the context of the engine, with what the rows of
+// the page have in common.
+func (e *Engine) readOwnerRow(of context.Context, user *core.User, hc core.HubContext, id string, scopes core.CollectionRowScopes) (res fetchedOwnerRow) {
 	res.id, res.scope = id, scopes.CacheKey
 	defer func() {
 		if v := recover(); v != nil {
 			res.err = fmt.Errorf("owner row panicked: %v", v)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(core.WithCatalogViewer(e.ctx, user), e.opts.SourceTimeout)
+	ctx, cancel := context.WithTimeout(of, e.opts.SourceTimeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		res.err = err
@@ -2496,12 +2506,14 @@ func (e *Engine) fetchOwnerRows(key string, sources ownerSources, user *core.Use
 	day := hc.Now.Format("2006-01-02")
 	now := e.now()
 	jobs := make(chan string, len(placed))
+	var due []string
 	scopes := sources.scopes
 	// A source another page read today is not read again until it is due.
 	for _, id := range placed {
 		src := e.ownerGood[sources.key(id)]
 		if !now.Before(src.nextRetry) || src.day != day {
 			jobs <- id
+			due = append(due, id)
 		}
 	}
 	close(jobs)
@@ -2511,11 +2523,15 @@ func (e *Engine) fetchOwnerRows(key string, sources ownerSources, user *core.Use
 	// while another worker is still waiting on a slow source.
 	pending := len(jobs)
 	results := make(chan fetchedOwnerRow, pending)
+	of := core.WithCatalogViewer(e.ctx, user)
+	if shared, ok := e.opts.Collections.(sharedLayoutRows); ok && pending > 1 {
+		of = shared.ShareLayoutRows(of, e.opts.SourceTimeout, user, due)
+	}
 	var workers sync.WaitGroup
 	for range min(4, pending) {
 		workers.Go(func() {
 			for id := range jobs {
-				results <- e.readOwnerRow(user, hc, id, scopes[id])
+				results <- e.readOwnerRow(of, user, hc, id, scopes[id])
 			}
 		})
 	}

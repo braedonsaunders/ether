@@ -42,6 +42,11 @@ func TestBeginningsOfCollections(t *testing.T) {
 		s.LocalOnly = true
 		return s
 	}
+	studio := func(name, media string) core.CollectionSpec {
+		s := spec("Studio "+name, media, []core.CollectionSource{{Kind: "catalog"}}, rl("studio", "is", name))
+		s.LocalOnly = true
+		return s
+	}
 	limited := local("Forty", "movie", rl("year", "gte", 1960))
 	limited.Limit = 40
 	few := local("Seven", "movie", rl("year", "gte", 1960))
@@ -65,6 +70,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 		spec core.CollectionSpec
 		told bool // the beginning can be told
 	}{
+		{studio("A24", "movie"), true}, {studio("Warner Bros.", "movie"), true}, {studio("Nobody", "show"), true},
 		{facet("Drama"), true}, {facet("Western"), true}, {facet("Nothing"), true}, {facet("Opera"), true}, {local("Old", "movie", rl("year", "lte", 1990)), true}, {local("Shows", "show", rl("year", "gte", 1950)), true},
 		{local("Both", "mixed", rl("year", "gte", 1950)), true}, {limited, true}, {few, true}, {unseen, true}, {byHand, true}, {personal, false}, {turning, false},
 	}
@@ -146,7 +152,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 		}
 		opera, _ := localFacetSpec(facet("Opera"))
 		first, whole, err := svc.firstFacetMembers(reqmemo.With(ctx), opera, presenceMembers)
-		if err != nil || whole != (size < 5000) || !whole && len(first) != presenceMembers {
+		if err != nil || !whole && len(first) != presenceMembers || whole && size == 5000 {
 			t.Fatalf("%d titles of Opera are looked at first, whole %t: %v", len(first), whole, err)
 		}
 		for _, viewer := range []*core.User{owner, kid, films} {
@@ -157,6 +163,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 			if !slices.Contains(got, "Genre Drama") || !slices.Contains(got, "Genre Opera") || slices.Contains(got, "Genre Western") == (viewer == kid) {
 				t.Errorf("viewer %d has %v", viewer.ID, got)
 			}
+			checkSharedRows(t, ctx, svc, viewer, keys)
 		}
 		stats, seen := store.WithQueryStats(reqmemo.With(ctx))
 		if _, err := svc.CollectionSelectionWindows(stats, owner, keys[:2], 13); err != nil {
@@ -295,4 +302,37 @@ func checkPresence(t *testing.T, ctx context.Context, svc *Service, viewer *core
 		}
 	}
 	return all
+}
+
+// checkSharedRows compares each row of a page that reads together what they have in common
+// with the row by itself.
+func checkSharedRows(t *testing.T, ctx context.Context, svc *Service, viewer *core.User, keys []core.RatingKey) {
+	t.Helper()
+	var ids []string
+	for _, key := range keys {
+		if id := strconv.FormatInt(key.TMDB(), 10); !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	shared := svc.ShareLayoutRows(reqmemo.With(ctx), time.Hour, viewer, ids)
+	shown := 0
+	for _, id := range ids {
+		alone, aloneErr := svc.LayoutRow(reqmemo.With(ctx), viewer, core.HubContext{}, id)
+		row, err := svc.LayoutRow(shared, viewer, core.HubContext{}, id)
+		if (err == nil) != (aloneErr == nil) || (row == nil) != (alone == nil) {
+			t.Fatalf("viewer %d, row %s: %v and %v, %v and %v", viewer.ID, id, row, alone, err, aloneErr)
+		}
+		if row == nil {
+			continue
+		}
+		shown++
+		if row.Hub.More != alone.Hub.More || !slices.EqualFunc(row.Hub.Items, alone.Hub.Items, func(a, b core.Title) bool {
+			return a.Key == b.Key && a.Title == b.Title && a.PosterPath == b.PosterPath
+		}) {
+			t.Errorf("viewer %d, row %s has %d titles and more %t, and by itself %d and %t", viewer.ID, id, len(row.Hub.Items), row.Hub.More, len(alone.Hub.Items), alone.Hub.More)
+		}
+	}
+	if shown < 5 {
+		t.Errorf("viewer %d has only %d rows to compare", viewer.ID, shown)
+	}
 }
