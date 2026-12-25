@@ -126,7 +126,7 @@ func TestSpareReadChangesNothingForThePlay(t *testing.T) {
 			{"forbidden", answerWith(403, "no"), sparePause},
 			{"not found", answerWith(404, ""), sparePause},
 			{"a page", answerWith(200, "<html>", "Content-Type", "text/html"), sparePause},
-			{"another range", answerWith(206, "xx", "Content-Range", "bytes 0-1/2"), sparePause},
+			{"another range", answerWith(206, strings.Repeat("x", testBlock), "Content-Range", fmt.Sprintf("bytes 0-%d/%d", testBlock-1, 64*testBlock)), sparePause},
 			{"cut off", func(req *http.Request) (*http.Response, error) {
 				resp, err := answerWith(206, "x", "Content-Range", fmt.Sprintf("bytes %d-%d/%d", 40*testBlock, 41*testBlock-1, 64*testBlock))(req)
 				resp.ContentLength = -1
@@ -189,8 +189,14 @@ func TestSpareReadChangesNothingForThePlay(t *testing.T) {
 // Nothing is sent while anything speaks against it.
 func TestSpareReadStaysAway(t *testing.T) {
 	for name, trouble := range map[string]func(r *spareRig, p Payload){
-		"a pause of the file":        func(r *spareRig, p Payload) { _ = r.src.f.pauseMedia(p.Provider, p.URL, 503, time.Minute) },
-		"a pause of the service":     func(r *spareRig, p Payload) { _ = r.eng.pauseMedia(p.Provider, "", 503, time.Minute) },
+		"a pause of the file": func(r *spareRig, p Payload) {
+			f := r.src.f
+			f.mediaPauseKey, f.mediaPause = mediaPauseKey(p.Provider, p.URL), mediaPause{until: r.eng.now().Add(time.Minute)}
+		},
+		"a pause of the service": func(r *spareRig, p Payload) {
+			r.src.f.mediaHealthyKey = mediaPauseKey(p.Provider, p.URL) // the play itself may go on
+			_ = r.eng.pauseMedia(p.Provider, "", 503, time.Minute)
+		},
 		"a pause of background work": func(r *spareRig, p Payload) { _ = r.eng.pauseBackgroundMedia(p.Provider, p.URL, 503, time.Minute) },
 		"a pause of the account": func(r *spareRig, p Payload) {
 			account := r.eng.svc.entryByID(p.Provider)
@@ -202,6 +208,10 @@ func TestSpareReadStaysAway(t *testing.T) {
 		"fewer connections":   func(r *spareRig, p Payload) { r.eng.reduceHostCap(p.URL) },
 		"an expired link":     func(r *spareRig, p Payload) { r.src.f.markLinkExpired(r.src.f.gen) },
 		"a direct link":       func(r *spareRig, p Payload) { r.src.f.pl.Kind = KindHTTP },
+		"a pause of the TorBox host": func(r *spareRig, p Payload) {
+			u, _ := url.Parse(p.URL)
+			r.eng.torBoxMedia.hosts = map[string]*torBoxMediaHost{torBoxMediaHostKey(u): {pausedUntil: r.eng.now().Add(time.Minute), changed: make(chan struct{})}}
+		},
 		"many requests to TorBox": func(r *spareRig, p Payload) {
 			u, _ := url.Parse(p.URL)
 			h := &torBoxMediaHost{changed: make(chan struct{})}
@@ -344,6 +354,7 @@ func TestSpareDialTeachesNothing(t *testing.T) {
 		t.Fatal("the refusals of a play count for nothing")
 	}
 	now = now.Add(providerFirstBackoff)
+	s.paceUntil = time.Time{}
 	calls = 0
 	if _, err := dial(spare, "tcp", "edge-a:443"); !errors.Is(err, errSpeedDialBusy) || calls != 0 || s.probing {
 		t.Errorf("a spare read makes the try of a play: %v", err)

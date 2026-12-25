@@ -69,7 +69,7 @@ func (s *session) playsSmoothly(g *generation, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.cur == g && s.readAheadHolderLocked() && s.viewerState == "playing" && now.Sub(s.viewerAt) <= viewerReportGap &&
-		s.viewing.watched >= spareWatched && !s.redirect.delivered() && !s.redirect.pending()
+		s.viewing.watched >= spareWatched && !s.redirect.delivered()
 }
 
 // sourceOutrunsFilm looks at the last seconds of delivery: what came in the

@@ -72,12 +72,12 @@ func (f *remoteFile) spareLink() (Payload, bool) {
 }
 
 // spareHost reports that nothing speaks against a spare read from the host of
-// raw: no pause of any kind, no trouble with the connections to it.
+// raw: no pause of any kind, no trouble with the connections to it. A host that
+// is down to one connection has none to spare anyway.
 func (e *Engine) spareHost(provider, raw string) bool {
-	_, reduced := e.limit.current(dialAddr(raw))
 	return !e.spare.paused(e.mediaRoute(provider).key, e.now()) &&
 		e.checkMediaPause(provider, raw) == nil && e.checkBackgroundMediaPause(provider, raw) == nil &&
-		!e.torBoxHostPaused(provider, raw) && !e.backoff.troubled(urlHost(raw)) && reduced.IsZero() &&
+		!e.torBoxHostPaused(provider, raw) && !e.backoff.troubled(urlHost(raw)) &&
 		e.torBoxMedia.lately(raw) < spareTorBoxRequests
 }
 
