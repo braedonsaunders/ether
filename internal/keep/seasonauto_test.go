@@ -958,3 +958,17 @@ func TestSeasonSpent(t *testing.T) {
 		}
 	}
 }
+
+// A search ends also what an older server noted of the season: it would go by that again if it
+// led next.
+func TestSearchEndsAnOlderNote(t *testing.T) {
+	w := newTurnWorld(t, 2)
+	w.search(1)
+	w.exec(`UPDATE keep_season_searches SET unasked_until=-1`)
+	w.clock.db = w.clock.db.Add(seasonPace)
+	must(w.svc.SearchSeason(t.Context(), actor(2, "sources.manage"), sxe(1, 1)))
+	var left int64
+	if check(t, w.db.QueryRowContext(t.Context(), `SELECT MIN(unasked_until) FROM keep_season_searches`).Scan(&left)); left != 0 {
+		t.Errorf("%d is left", left)
+	}
+}

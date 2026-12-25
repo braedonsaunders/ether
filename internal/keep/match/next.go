@@ -13,7 +13,7 @@ type state int
 const (
 	canGo    state = iota
 	there          // another version of the title has it, or gets it: no add of its own
-	waits          // until a known time, and its quality is worth the wait
+	waits          // until a known time, and its quality is worth the wait, but for what is there
 	unproven       // only without a proof that it is whole
 	notNow         // not taken now, and nothing lesser waits for it
 	spent          // never by this job
@@ -33,7 +33,8 @@ type choice struct {
 // earliest time one of the others may be taken.
 //
 // What another version has goes before the others of its quality, for it costs no add. It
-// is taken once none of a higher one can go now: a better one can come by an upgrade.
+// is taken once none of a higher one can go now, also while one of those is waited for: a
+// better one can come by an upgrade.
 func next(all []choice) (take int, again time.Time) {
 	for _, c := range all {
 		if (c.state == waits || c.state == notNow) && !c.until.IsZero() {
@@ -48,7 +49,7 @@ func next(all []choice) (take int, again time.Time) {
 		}
 		return -1
 	}
-	seen := map[int]bool{}
+	seen, waited := map[int]bool{}, false
 	for _, c := range all {
 		if seen[c.quality] {
 			continue
@@ -57,11 +58,14 @@ func next(all []choice) (take int, again time.Time) {
 		if take = best(c.quality, there); take >= 0 {
 			return take, again
 		}
+		if waited {
+			continue
+		}
 		if take = best(c.quality, canGo); take >= 0 {
 			return take, again
 		}
-		if best(c.quality, waits) >= 0 {
-			return -1, again
+		if waited = best(c.quality, waits) >= 0; waited {
+			continue // only for what is there
 		}
 		if take = best(c.quality, unproven); take >= 0 {
 			return take, again

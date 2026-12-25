@@ -50,8 +50,7 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	w := walk{stopped: stopped, open: open, offers: d.offers, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
 	for {
 		r, on := p.try(ctx, long, j, t, d, &w, now)
-		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.nzbs() {
-			// No account takes a torrent. An NZB needs none.
+		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.withoutAdd(p.nzbs()) { // no account takes a torrent
 			w.off, on = &r, true
 		}
 		if !on {
@@ -76,6 +75,10 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 		}
 	}
 }
+
+// withoutAdd reports whether there can be something for the title that needs no account to
+// take an add now: an NZB, or what another version of it has.
+func (p *pass) withoutAdd(nzbs bool) bool { return nzbs || len(p.others) > 0 }
 
 // unreadHolds is how long an account that cannot be read keeps a title from an
 // NZB: a finished copy may be there.
@@ -316,7 +319,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 				continue
 			}
 			r.Verdict, r.Err, r.Found = runner.Retry, &core.SourceCooldownError{Until: until, Cause: core.ErrDownloadLimit}, rel.ID
-			if p.nameFull(&r, w); nzbs {
+			if p.nameFull(&r, w); p.withoutAdd(nzbs) {
 				w.off = &r
 				return r, true
 			}
@@ -426,9 +429,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 					break
 				}
 			}
-			if nzbs {
+			if p.withoutAdd(nzbs) {
 				// The account is paused, and nothing was sent. The torrents wait
-				// for it as they do. NZBs need no account.
+				// for it as they do.
 				w.off = &r
 				return r, true
 			}

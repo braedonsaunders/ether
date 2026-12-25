@@ -567,3 +567,25 @@ func TestPermanentStepErrors(t *testing.T) {
 		})
 	}
 }
+
+// A step that says "matched" brings the copy with it: as a publication, or as the end of its
+// own add. Without one the job goes on. That the title is bound then doneHasACopy asks of
+// every job that ends as done in these tests.
+func TestMatchedBringsACopy(t *testing.T) {
+	publish := func(context.Context, *keep.Store, keep.Job) error { return nil }
+	for _, tc := range []struct {
+		name string
+		r    runner.Result
+		same bool
+	}{
+		{"published", runner.Result{Verdict: runner.Matched, Publish: publish}, true},
+		{"its own add", runner.Result{Verdict: runner.Matched, Settle: &keep.Settlement{}}, true},
+		{"neither", runner.Result{Verdict: runner.Matched}, false},
+		{"nothing found", runner.Result{Verdict: runner.NoRelease}, true},
+	} {
+		got := orUnbound(tc.r)
+		if same := got.Verdict == tc.r.Verdict && got.Err == nil; same != tc.same || !same && (got.Verdict != runner.Retry || !errors.Is(got.Err, errUnbound)) {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+	}
+}

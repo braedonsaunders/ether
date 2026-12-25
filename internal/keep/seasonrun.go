@@ -484,7 +484,7 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		if err != nil {
 			return false, errors.Join(failed, err)
 		}
-		st.noteRead(step.content, step.keeps, got, failed != nil, gone, now)
+		st.noteRead(step.content, step.keeps, f.missing, got, failed != nil, gone, now)
 		return write(now, "", failed)
 	case stepLead:
 		if may != SeasonWaitsLead {

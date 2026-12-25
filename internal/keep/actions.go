@@ -113,14 +113,11 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 // (askUpgrade), both for a Search. It returns the first job that it began.
 func (s Service) actIn(ctx context.Context, tx *sql.Tx, key core.RatingKey, a Action, now Story, ask upgradeAsk, by int64) (next Job, err error) {
 	st := s.Store.WithTx(tx)
-	k, err := st.Find(ctx, key, ScopeTitle, AutoSlot)
+	k, err := st.lockTitle(ctx, key, ScopeTitle)
 	if err != nil {
 		return Job{}, err
 	}
 	if err := s.profileGone(k); err != nil && !k.Several {
-		return Job{}, err
-	}
-	if _, err := lockKeep(ctx, tx, k.ID); err != nil {
 		return Job{}, err
 	}
 	if k.Several {

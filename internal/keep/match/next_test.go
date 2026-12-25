@@ -1,6 +1,7 @@
 package match
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -9,7 +10,7 @@ import (
 // qualities, against the rule said the long way.
 func TestNext(t *testing.T) {
 	at := func(i int) time.Time { return executionTime.Add(time.Duration(9-i) * time.Hour) }
-	states := []state{canGo, waits, unproven, notNow, spent}
+	states := []state{canGo, there, waits, unproven, notNow, spent}
 	var walk func(all []choice, left int)
 	walk = func(all []choice, left int) {
 		take, again := next(all)
@@ -19,22 +20,31 @@ func TestNext(t *testing.T) {
 				wantAgain = sooner(wantAgain, c.until)
 			}
 		}
-		// The candidate that is taken: nothing of a better quality can go, is
+		// The candidate that is taken: nothing of a better quality is there, can go, is
 		// waited for or can be had without proof, and nothing of its own
-		// quality is preferred to it.
+		// quality is preferred to it. For one that is there nothing counts from the
+		// quality on that is waited for.
 		first := map[int]int{}
 		for i, c := range all {
 			if _, ok := first[c.quality]; !ok {
 				first[c.quality] = i
 			}
 		}
+		waited := len(all) // the first that is waited for, and not passed by for one of its quality that can go
+		for _, c := range all {
+			if c.state == waits && !slices.ContainsFunc(all, func(o choice) bool { return o.quality == c.quality && (o.state == canGo || o.state == there) }) {
+				waited = min(waited, first[c.quality])
+			}
+		}
 		for i, c := range all {
-			ok := c.state == canGo || c.state == unproven
+			ok := c.state == canGo || c.state == there || c.state == unproven
 			for k, o := range all {
 				better, same := first[o.quality] < first[c.quality], o.quality == c.quality
 				switch {
-				case better && (o.state == canGo || o.state == waits || o.state == unproven),
+				case c.state == there && o.state != there && first[o.quality] >= waited:
+				case better && (o.state == there || o.state == canGo || o.state == waits || o.state == unproven),
 					same && k < i && o.state == c.state,
+					same && c.state != there && o.state == there,
 					same && c.state == unproven && (o.state == canGo || o.state == waits):
 					ok = false
 				}
@@ -53,7 +63,7 @@ func TestNext(t *testing.T) {
 			return
 		}
 		for _, s := range states {
-			for q := range 2 {
+			for q := range 3 {
 				c := choice{state: s, quality: q}
 				if s == waits || s == notNow {
 					c.until = at(len(all))

@@ -557,9 +557,10 @@ type Service struct {
 	rcfg                 config.Resolver
 	quality              config.Quality // without what matters for kept titles only (withoutUpgrades)
 	keepUpgrades         map[string]*core.ProfileUpgrade
-	keepByName           *FormatScorer // scorer for a kept copy whose size does not count (keepScale)
-	keepBySize           *FormatScorer // and for one whose size does
-	catalogLang          string        // catalogue metadata language ("en-US"): the server's language
+	keepFallbacks        map[string]*releasepolicy.Policy // fallbackRules
+	keepByName           *FormatScorer                    // scorer for a kept copy whose size does not count (keepScale)
+	keepBySize           *FormatScorer                    // and for one whose size does
+	catalogLang          string                           // catalogue metadata language ("en-US"): the server's language
 	debridCachedOnly     bool
 	debridOrder          map[string]int // provider id to its place in the debrid config
 	slowPlaybackPaths    playbackSourcePaths
@@ -870,6 +871,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.cfgMu.Lock()
 	s.rcfg = cfg.Resolver
 	s.quality, s.keepUpgrades = withoutUpgrades(cfg.Quality)
+	s.keepFallbacks = fallbackRules(cfg.Quality)
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly
 	s.debridOrder = make(map[string]int, len(cfg.Debrid.Providers))

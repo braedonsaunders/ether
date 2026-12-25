@@ -88,11 +88,12 @@ type seasonSend struct {
 	// a send.
 	Until   int64 `json:"until,omitempty"`
 	Account bool  `json:"account,omitempty"`
-	// Keeps are those whose lead found that it has no file for them: so it has none for
-	// their episode in any version. Unfit are by version (keepVersion) those that it was
+	// Keeps are those whose lead found that it has no file for them, and Episodes theirs: it
+	// has none for these in any version (noteAbsent). Unfit are by version (keepVersion) those that it was
 	// nothing for by the rules of that. Both count until KeepsUntil. After releaseLeads of
 	// them it is nothing for anybody, or for anybody in that version.
 	Keeps      []int64            `json:"keeps,omitempty"`
+	Episodes   []core.RatingKey   `json:"episodes,omitempty"`
 	Unfit      map[string][]int64 `json:"unfit,omitempty"`
 	KeepsUntil int64              `json:"keepsUntil,omitempty"`
 }
@@ -104,10 +105,12 @@ func (t seasonSend) says(now time.Time) bool {
 
 // seasonRead is what the readings of a torrent that is held said.
 type seasonRead struct {
-	Content string  `json:"content"`
-	Useless bool    `json:"useless,omitempty"` // for anybody
-	Keeps   []int64 `json:"keeps,omitempty"`   // it has no file for these, and so for their episodes
-	Unfit   []int64 `json:"unfit,omitempty"`   // these may not have it, by the rules of their version
+	Content string `json:"content"`
+	Useless bool   `json:"useless,omitempty"` // for anybody
+	// It has no file for Keeps, and so none for Episodes in any version (noteAbsent).
+	Keeps    []int64          `json:"keeps,omitempty"`
+	Episodes []core.RatingKey `json:"episodes,omitempty"`
+	Unfit    []int64          `json:"unfit,omitempty"` // these may not have it, by the rules of their version
 	// Unsure are those of whom nobody could tell, the one asked for longest ago
 	// first, and Unclear how many readings said so of somebody since none did.
 	// They are not asked for again before Again.
@@ -442,7 +445,7 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 	return s.changeSeasons(ctx, at, func(st *seasonState) {
 		st.reads, st.misses, st.rests = nil, 0, time.Time{}
 		for i := range st.sends {
-			st.sends[i].Keeps, st.sends[i].Unfit, st.sends[i].KeepsUntil = nil, nil, 0
+			st.sends[i].Keeps, st.sends[i].Episodes, st.sends[i].Unfit, st.sends[i].KeepsUntil = nil, nil, nil, 0
 		}
 		if counts {
 			st.searched = time.Time{}

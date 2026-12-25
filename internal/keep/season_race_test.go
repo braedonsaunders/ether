@@ -556,3 +556,52 @@ func TestSeasonPressAndPage(t *testing.T) {
 		}
 	}
 }
+
+// A press goes by the versions that the title has once it has the title: here another person
+// chooses other ones while it waits.
+func TestPressWhileVersionsChange(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want []Version
+		do   string // the jobs that a Search begins
+		pick int    // the rows that a pick is given: none if the first one stands for no version
+	}{
+		{"one more", []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}, "auto retry, uhd retry", 2},
+		{"another one", []Version{{"uhd", "4K"}}, "uhd retry", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, film := newRaceWorld(t, newShowWorld(t, Policy{}, 1)), core.MovieKey(1)
+			k := must(w.s.Add(w.ctx, Keep{TitleKey: film, Profile: "HD"}, owner))
+			w.exec(pinsTable)
+			w.exec(`UPDATE keep_jobs SET status='cancelled',due_at=NULL`)
+			meanwhile := func(press func(context.Context) error) error {
+				w.exec(`DELETE FROM keep_titles WHERE id<>? AND title_key=?`, k.ID, film)
+				w.exec(`UPDATE keep_titles SET has_version=1 WHERE id=?`, k.ID)
+				other := w.begin(func(ctx context.Context, tx *sql.Tx) error {
+					if _, err := lockKeep(ctx, tx, k.ID); err != nil {
+						return err
+					}
+					_, err := w.s.WithTx(tx).setVersions(ctx, []int64{k.ID}, tc.want)
+					return err
+				})
+				pressed := w.start(press)
+				check(t, other.Commit())
+				return <-pressed
+			}
+			svc, got := Service{Store: w.s}, 0
+			err := meanwhile(func(ctx context.Context) error {
+				return svc.pickTx(ctx, film, false, func(_ *Store, _ *sql.Tx, _ Keep, versions []Keep, _ *Job) error { got = len(versions); return nil })
+			})
+			if got != tc.pick || errors.Is(err, ErrNotEligible) != (tc.pick == 0) {
+				t.Errorf("a pick is given %d rows, %v", got, err)
+			}
+			check(t, meanwhile(func(ctx context.Context) error {
+				_, err := svc.Act(ctx, keeper, film, ActionSearch)
+				return err
+			}))
+			if got := began(t, w.s, film, 0); got != tc.do {
+				t.Errorf("began %q, want %q", got, tc.do)
+			}
+		})
+	}
+}

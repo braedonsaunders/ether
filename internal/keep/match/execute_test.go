@@ -57,7 +57,9 @@ func settle(t *testing.T, s Sources, j keep.Job, r runner.Result) keep.Job {
 		t.Fatalf("expected settlement, got %+v", r)
 	}
 	must(s.Store.SettleDispatch(t.Context(), keep.Settler{Node: j.OwnerNode, Owner: j}, *r.Settle, runner.Continuation(r)))
-	return must(s.Store.Job(t.Context(), j.ID))
+	j = must(s.Store.Job(t.Context(), j.ID))
+	doneHasACopy(t, s, j)
+	return j
 }
 
 func TestExecuteReceipt(t *testing.T) {

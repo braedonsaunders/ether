@@ -336,6 +336,7 @@ func (w *filmRun) look(after time.Duration) keep.Job {
 	defer func() { stop(); <-done }()
 	for ; ctx.Err() == nil; time.Sleep(5 * time.Millisecond) {
 		if j := w.job(); j.Revision > before.Revision && (j.Status == keep.JobParked && j.WaitUntil.After(w.now) || j.Status == keep.JobDone || j.Status == keep.JobFailed) {
+			doneHasACopy(w.T, w.Sources, j)
 			return j
 		}
 	}

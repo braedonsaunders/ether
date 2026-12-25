@@ -478,16 +478,12 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 		if ok, err := st.applied(ctx, "keep", 22); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
-		k, err := st.Find(ctx, key, ScopeTitle, AutoSlot)
+		k, err := st.lockTitle(ctx, key, ScopeTitle)
 		if err != nil {
 			return err
 		}
-		several := k.Several
-		if k, err = lockKeep(ctx, tx, k.ID); err != nil {
-			return err
-		}
 		var versions []Keep
-		if several {
+		if k.Several {
 			if versions, err = st.lockVersionRows(ctx, k.ID); err != nil {
 				return err
 			}

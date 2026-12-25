@@ -1,10 +1,12 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -361,7 +363,8 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 			if !fresh {
 				continue
 			}
-			o := seasonOffered{step: row.Step, pack: r.Pack != nil, onAccount: r.Held == HeldYes, pick: Pick{Version: 1, Source: r.Indexer, Release: row.Release,
+			// No step is 0 any more: lists from before have it for what the profile does not order.
+			o := seasonOffered{step: cmp.Or(row.Step, math.MinInt), pack: r.Pack != nil, onAccount: r.Held == HeldYes, pick: Pick{Version: 1, Source: r.Indexer, Release: row.Release,
 				Content: r.Content, Target: c.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: list.Episode, Language: r.Language}}
 			if r.Raw != "" {
 				o.pick.Name = r.Raw

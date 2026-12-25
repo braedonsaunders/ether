@@ -265,6 +265,17 @@ func current(accounts []debrid.KeepInventory) bool {
 	return true
 }
 
+var errUnbound = errors.New("keep: a copy was found and is not bound")
+
+// orUnbound is r. But no job ends as done without a copy that its title is bound to, whatever
+// way led to r: then the job tries again.
+func orUnbound(r runner.Result) runner.Result {
+	if r.Verdict == runner.Matched && r.Publish == nil && r.Settle == nil {
+		return runner.Result{Err: errUnbound, Release: r.Release}
+	}
+	return r
+}
+
 func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if p.invalid {
 		return runner.Result{Err: runner.Permanent(errors.New("keep: incomplete matcher sources"))}
@@ -278,6 +289,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	var sawPrivate bool
 	p.next = nil
 	defer func() {
+		out = orUnbound(out)
 		out.Versions = p.next
 		if sawPrivate {
 			out.PickPrivate = true

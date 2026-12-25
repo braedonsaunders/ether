@@ -484,31 +484,33 @@ func TestCopyOfAnotherVersion(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		first, second []ranked
-		refused       []int
+		remux         error // what an add of it says
 		has           string
 		adds          int
 	}{
 		{"only the WebDL is there", []ranked{{web, 1}}, []ranked{{web, 1}}, nil, "2, 2", 1},
 		{"both are there", []ranked{{web, 1}}, []ranked{{remux, 2}, {web, 1}}, nil, "2, 1", 2},
-		{"the remux is refused", []ranked{{web, 1}}, []ranked{{remux, 2}, {web, 1}}, []int{remux}, "2, 2", 1},
+		{"the remux is refused", []ranked{{web, 1}}, []ranked{{remux, 2}, {web, 1}}, debrid.ErrBlockedHash, "2, 2", 1},
+		{"adds are off", []ranked{{web, 1}}, []ranked{{remux, 2}, {web, 1}}, debrid.ErrKeepAddsOff, "2, 2", 1},
+		{"the account is paused", []ranked{{web, 1}}, []ranked{{remux, 2}, {web, 1}}, core.ErrDownloadPaused, "2, 2", 1},
 		{"another one of the same quality", []ranked{{web, 1}}, []ranked{{other, 1}, {web, 1}}, nil, "2, 2", 1},
 		{"its own is worse", []ranked{{web, 1}}, []ranked{{web, 2}, {other, 1}}, nil, "2, 2", 1},
-		{"not in its list, whose one is refused", []ranked{{web, 1}}, []ranked{{remux, 2}}, []int{remux}, "2, waiting exhausted", 1},
+		{"not in its list, whose one is refused", []ranked{{web, 1}}, []ranked{{remux, 2}}, debrid.ErrBlockedHash, "2, waiting exhausted", 1},
 	} {
 		for _, order := range [][]string{{keep.AutoSlot, "b"}, {"b", keep.AutoSlot}} {
 			t.Run(tc.name+"/"+order[0], func(t *testing.T) {
 				w := newVersions(t, keep.AutoSlot, "b")
 				w.lists = map[string][]ranked{profileOf(order[0]): tc.first, profileOf(order[1]): tc.second}
 				w.add = func(r core.Release) error {
-					if slices.ContainsFunc(tc.refused, func(n int) bool { return w.release(n).ID == r.ID }) {
-						return debrid.ErrBlockedHash
+					if w.release(remux).ID == r.ID {
+						return tc.remux
 					}
 					return nil
 				}
 				w.names = order // the first has its copy before the second begins
 				w.work()
 				w.is(tc.has, 1, tc.adds)
-				if w.tried != tc.adds+len(tc.refused) {
+				if tried := w.tried - tc.adds; tried > 1 || (tried == 1) != (tc.remux != nil) {
 					t.Errorf("%d adds were tried", w.tried)
 				}
 			})
@@ -724,5 +726,49 @@ func TestSearchOfFilmInVersions(t *testing.T) {
 	}
 	if all(30 * day); *w.searches != 4 {
 		t.Errorf("out at home: %d searches", *w.searches)
+	}
+}
+
+// A film that waits for its release at home goes on with what a person's search found. What
+// its other version has by then is bound for it as well.
+func TestWaitingFilmTakesTheCopyThatIsThere(t *testing.T) {
+	w := newFilmRun(t)
+	items := map[string][]debrid.KeepItem{}
+	a := w.Inventories(t.Context())[0]
+	a.Items, a.Files = items, func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepFile{file("Paper.Harbour.mkv")}, nil
+	}
+	a.Refresh = func(context.Context) debrid.KeepInventory { return a }
+	w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+	service := keep.Service{Store: w.Store}
+	check(t, service.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, w.key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}))
+	job := func(version string) keep.Job {
+		k := must(w.Store.Find(t.Context(), w.key, keep.ScopeTitle, version))
+		jobs := must(w.Store.Jobs(t.Context(), k.ID))
+		return jobs[len(jobs)-1]
+	}
+	for _, version := range []string{keep.AutoSlot, "uhd"} {
+		follow(t, w.Sources, job(version))
+	}
+	w.search()
+	w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, core.ErrDownloadPaused
+	}
+	if j := follow(t, w.Sources, job("uhd")); j.Status != keep.JobParked {
+		t.Fatalf("it did not come to wait: %+v", j)
+	}
+	w.answer = func(q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		if q.Release.ID == "r000" {
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrBlockedHash
+		}
+		items[q.Release.InfoHash] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+	}
+	if j := follow(t, w.Sources, job(keep.AutoSlot)); j.Status != keep.JobDone {
+		t.Fatalf("the first has none: %+v", j)
+	}
+	w.now = w.now.Add(7 * time.Hour)
+	if j := follow(t, w.Sources, job("uhd")); j.Status != keep.JobDone || bound(t, w.Sources, j) != "r001" || len(w.sent) != 4 {
+		t.Errorf("%+v is bound to %q, sent %v", j, bound(t, w.Sources, j), w.sent)
 	}
 }

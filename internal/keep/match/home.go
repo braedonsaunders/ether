@@ -347,6 +347,9 @@ func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, 
 		}
 		if p.Add != nil && len(d.candidates) > 0 {
 			r = p.execute(step, long, j, t, profile, d, now)
+			if p.took != nil {
+				return *p.took, r, true
+			}
 			if r.Settle != nil || r.Err != nil || r.Verdict != runner.NoRelease && r.Verdict != runner.Exhausted {
 				return d, r, false
 			}

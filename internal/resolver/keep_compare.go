@@ -30,6 +30,22 @@ func withoutUpgrades(q config.Quality) (config.Quality, map[string]*core.Profile
 	return q, upgrades
 }
 
+// fallbackRules are by profile the rules of those that have one with a fallback, compiled
+// once for all that KeepSameQuality compares.
+func fallbackRules(q config.Quality) map[string]*releasepolicy.Policy {
+	rules := map[string]*releasepolicy.Policy{}
+	for _, p := range q.Profiles {
+		p, _ = core.FindProfile(q.Profiles, p.Name) // of two with one name the first counts
+		if rules[p.Name] != nil || !slices.ContainsFunc(p.ReleaseRules, func(r core.ReleaseRule) bool { return len(r.Fallback) > 0 }) {
+			continue
+		}
+		if policy, err := releasepolicy.Compile(p.ReleaseRules); err == nil {
+			rules[p.Name] = policy
+		}
+	}
+	return rules
+}
+
 // keepProfile is a stored profile with its upgrade settings. The caller holds
 // cfgMu.
 func (s *Service) keepProfile(name string) (core.QualityProfile, bool) {

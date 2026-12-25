@@ -1433,6 +1433,19 @@ func (s *Store) readView(tx *sql.Tx) *Store {
 	return &v
 }
 
+// lockTitle locks a title, a film, an episode or a show, by its first row and reads it then:
+// so whether it is kept in several versions is as it stays until the end of the transaction.
+func (s *Store) lockTitle(ctx context.Context, title core.RatingKey, scope Scope) (Keep, error) {
+	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_titles SET revision=revision WHERE title_key=? AND scope=? AND slot=?`, int64(title), string(scope), AutoSlot))
+	if err != nil {
+		return Keep{}, err
+	}
+	if n == 0 {
+		return Keep{}, ErrNotFound
+	}
+	return s.Find(ctx, title, scope, AutoSlot)
+}
+
 func lockKeep(ctx context.Context, tx *sql.Tx, id int64) (Keep, error) {
 	return scanKeep(tx.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision WHERE id=? RETURNING `+keepColumns, id))
 }

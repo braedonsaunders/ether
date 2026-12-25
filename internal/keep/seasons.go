@@ -806,7 +806,8 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 		}
 		set, args := `search_id=?,started_at=?,state=?`, []any{id, ms(start), SeasonSearching}
 		if counts {
-			set, args = set+`,automatic=?`, append(args, store.BoolInt(auto != nil))
+			// Nobody reads unasked_until of the season any more but an older server.
+			set, args = set+`,automatic=?,unasked_until=0`, append(args, store.BoolInt(auto != nil))
 			if auto != nil {
 				set, args = set+`,auto_started_at=?`, append(args, ms(start))
 			}

@@ -181,21 +181,43 @@ func (f seasonFacts) bars(t seasonSend, e missingEpisode) bool {
 		return t.Refused
 	}
 	own := t.Unfit[e.version]
-	n, seen := len(t.Keeps)+len(own), map[core.RatingKey]bool{}
-	for _, o := range f.missing {
-		if slices.Contains(t.Keeps, o.KeepID) {
-			n -= store.BoolInt(seen[o.TitleKey])
-			seen[o.TitleKey] = true
+	absent, more := f.absent(t.Keeps, t.Episodes)
+	return len(absent)+more+len(own) >= releaseLeads || absent[e.TitleKey] || slices.Contains(own, e.KeepID)
+}
+
+// noteAbsent notes that a torrent has no file for the episode of keep.
+func noteAbsent(keeps *[]int64, episodes *[]core.RatingKey, keep int64, episode core.RatingKey) {
+	if !slices.Contains(*episodes, episode) {
+		*keeps, *episodes = append(*keeps, keep), append(*episodes, episode)
+	}
+}
+
+// absent are the episodes that a torrent has no file for, by what noteAbsent wrote. The
+// first of keeps can be from before it named the episodes: these are told by who misses one
+// now, and more are those of them that nobody can tell.
+func (f seasonFacts) absent(keeps []int64, episodes []core.RatingKey) (of map[core.RatingKey]bool, more int) {
+	of = map[core.RatingKey]bool{}
+	for _, episode := range episodes {
+		of[episode] = true
+	}
+	for _, id := range keeps[:max(0, len(keeps)-len(episodes))] {
+		if i := slices.IndexFunc(f.missing, func(o missingEpisode) bool { return o.KeepID == id }); i >= 0 {
+			of[f.missing[i].TitleKey] = true
+		} else {
+			more++
 		}
 	}
-	return n >= releaseLeads || seen[e.TitleKey] || slices.Contains(own, e.KeepID)
+	return of, more
 }
 
 // lacks reports whether the torrent, which is held, is known to have nothing for e.
 func (f seasonFacts) lacks(e missingEpisode, content string) bool {
 	t := f.read(content)
-	return t.Until > ms(f.now) && (t.Useless || slices.Contains(t.Unfit, e.KeepID) ||
-		slices.ContainsFunc(f.missing, func(o missingEpisode) bool { return o.TitleKey == e.TitleKey && slices.Contains(t.Keeps, o.KeepID) }))
+	if t.Until <= ms(f.now) {
+		return false
+	}
+	absent, _ := f.absent(t.Keeps, t.Episodes)
+	return t.Useless || slices.Contains(t.Unfit, e.KeepID) || absent[e.TitleKey]
 }
 
 // takes reports whether e is to be bound to a torrent that is held, if that has it. One
@@ -565,11 +587,11 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 		case what == EndEpisode:
 			t := st.send(l.Content)
 			if t.KeepsUntil <= ms(now) {
-				t.Keeps, t.Unfit = nil, nil
+				t.Keeps, t.Episodes, t.Unfit = nil, nil, nil
 			}
 			t.KeepsUntil = ms(now.Add(nothingFor))
 			if slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.Outcome == AttemptNoFile && a.Content == l.Content }) {
-				t.Keeps = append(t.Keeps, j.KeepID)
+				noteAbsent(&t.Keeps, &t.Episodes, j.KeepID, j.TitleKey)
 				break
 			}
 			if t.Unfit == nil {
@@ -615,9 +637,9 @@ func (st *seasonState) count(missing, held, all []int64, now time.Time) {
 }
 
 // noteRead notes what the reading of a held torrent for the episodes keeps said,
-// or that it failed. gone are those that may not be bound any more, of which it
-// says nothing.
-func (st *seasonState) noteRead(content string, keeps []int64, got map[int64]Filled, failed bool, gone []int64, now time.Time) {
+// or that it failed. missing are the episodes they are of, and gone those that may not be
+// bound any more, of which it says nothing.
+func (st *seasonState) noteRead(content string, keeps []int64, missing []missingEpisode, got map[int64]Filled, failed bool, gone []int64, now time.Time) {
 	i := slices.IndexFunc(st.reads, func(t seasonRead) bool { return t.Content == content })
 	if i < 0 {
 		i = len(st.reads)
@@ -637,9 +659,11 @@ func (st *seasonState) noteRead(content string, keeps []int64, got map[int64]Fil
 		case f == FilledUseless:
 			t.Useless = true
 		case slices.Contains(gone, id):
-		case f == FilledAbsent && !slices.Contains(t.Keeps, id):
-			t.Keeps = append(t.Keeps, id)
-		case f != FilledAbsent && !slices.Contains(t.Unfit, id):
+		case f == FilledAbsent:
+			if i := slices.IndexFunc(missing, func(e missingEpisode) bool { return e.KeepID == id }); i >= 0 {
+				noteAbsent(&t.Keeps, &t.Episodes, id, missing[i].TitleKey)
+			}
+		case !slices.Contains(t.Unfit, id):
 			t.Unfit = append(t.Unfit, id)
 		}
 	}

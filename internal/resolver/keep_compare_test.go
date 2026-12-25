@@ -764,3 +764,27 @@ func TestStepsAreQualities(t *testing.T) {
 		})
 	}
 }
+
+// The rules of a profile are those of the settings now, compiled with them and not for each
+// comparison.
+func TestFallbackRulesFollowTheSettings(t *testing.T) {
+	cfg := testCfg()
+	hdr := core.ReleaseRule{ID: "r", Name: "HDR", Action: "require", Conditions: []core.ReleaseCondition{{Field: "hdr", Operator: "equals", Value: "hdr10"}}, Fallback: []core.ReleaseCondition{{Field: "protocol", Operator: "equals", Value: "torrent"}}}
+	cfg.Quality.Profiles = []core.QualityProfile{{Name: "p", ReleaseRules: []core.ReleaseRule{hdr}}, {Name: "plain"}, {Name: "plain", ReleaseRules: []core.ReleaseRule{hdr}}}
+	s := New(nil, nil, nil, cfg, Options{})
+	t.Cleanup(func() { _ = s.Close() })
+	row := func(name string) core.Release {
+		return parsedRow(core.Release{ID: name, Name: "The.Signal.1999." + name + "-GRP", Protocol: core.ProtocolTorrent, Size: 8e9})
+	}
+	same := func(profile string) bool {
+		return s.KeepSameQuality(profile, row("2160p.WEB-DL.HDR.H.265"), row("2160p.WEB-DL.H.265"))
+	}
+	policy := s.keepFallbacks["p"]
+	if same("p") || !same("plain") || policy == nil || s.keepFallbacks["p"] != policy || len(s.keepFallbacks) != 1 {
+		t.Errorf("with the rule %v, without %v, %d compiled", same("p"), same("plain"), len(s.keepFallbacks))
+	}
+	cfg.Quality.Profiles = []core.QualityProfile{{Name: "p"}}
+	if s.UpdateConfig(cfg); !same("p") {
+		t.Error("the rule is gone, and still counts")
+	}
+}
