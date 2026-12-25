@@ -26,6 +26,14 @@ CREATE TABLE mediabrowser_personal_home (
 );`)
 }
 
+const (
+	savedPlexHomes = "plex-home" // the finished Homes of Plex apps
+	// savedPlexHomesKept is how many of them a viewer has at most, and savedPlexHomeAge
+	// how old they get. An older one is never shown.
+	savedPlexHomesKept = 6
+	savedPlexHomeAge   = 8 * 24 * time.Hour
+)
+
 type personalHomeDisk struct{ app *App }
 
 type personalHomeKey struct {
@@ -188,6 +196,15 @@ WHERE mediabrowser_personal_home.body<>excluded.body`,
 WHERE protocol=? AND viewer_id=? AND substr(config, 1, length(?))=? AND config<>?`,
 		key.protocol, key.viewerID, key.prefix, key.prefix, write.config); err != nil {
 		return err
+	}
+	if key.protocol == savedPlexHomes {
+		// An app has a page of its own for each of its versions.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM mediabrowser_personal_home
+WHERE protocol=? AND viewer_id=? AND (updated_ms<? OR config NOT IN (
+ SELECT config FROM mediabrowser_personal_home WHERE protocol=? AND viewer_id=? ORDER BY updated_ms DESC, config LIMIT ?))`,
+			key.protocol, key.viewerID, write.at-savedPlexHomeAge.Milliseconds(), key.protocol, key.viewerID, savedPlexHomesKept); err != nil {
+			return err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err

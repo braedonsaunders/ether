@@ -125,7 +125,7 @@ func (e *homeEntry) use(ctx context.Context, now homeStamp, clock time.Time) (us
 		return homeUse{asIs: true, renew: age >= homeRefreshAfter}, ""
 	}
 	titles := e.hard.titles != now.titles
-	loss := now.titles == "" && changedAny(changed, lossHomeInputs)
+	loss := now.titles == "" && (e.saved || changedAny(changed, lossHomeInputs))
 	switch {
 	case e.hard.rights != now.rights || changedAny(changed, strictHomeInputs):
 		return use, "rights"
@@ -147,10 +147,18 @@ func (e *homeEntry) use(ctx context.Context, now homeStamp, clock time.Time) (us
 	if age > homeUnchecked {
 		use.wait = homeOwnPatience
 	}
+	if e.saved {
+		// Nobody can have seen a newer one, so its age alone is no reason to wait. What
+		// the viewer has done since is on a new one only, and that is mostly quicker.
+		use.wait = 0
+		if changedAny(changed, ownHomeInputs) || changedAny(changed, watchedInputs) {
+			use.wait = homeStoredTime
+		}
+	}
 	use.asIs = use.wait == 0 && !titles && !loss && !expired
 	// A film that a plugin takes out of its lists can still be played, so the check
 	// leaves it on the stored screen.
-	use.renew = age >= homeRefreshAfter || expired && !e.late || slices.Contains(changed, "plugin sync")
+	use.renew = e.saved || age >= homeRefreshAfter || expired && !e.late || slices.Contains(changed, "plugin sync")
 	return use, ""
 }
 
@@ -899,6 +907,10 @@ func (s *Server) runHomeWork(ctx context.Context, work *homeWork, entry homeEntr
 func (s *Server) homePass(ctx context.Context, entry homeEntry, rev frontend.HomeRevision) (work homeResult) {
 	work.submitRatings = func() {}
 	pr := FromContext(ctx)
+	if savesHome(entry.route) {
+		// Read before the build: what changes from now on is not what it was built with.
+		entry.savedRights, entry.savedLayout = s.savedHomeInputs(reqmemo.With(reqmemo.Detach(ctx)), pr)
+	}
 	buildCtx, expiry, cacheable := s.getHost().TrackBrowseExpiry(withSectionHubGateRevision(ctx, rev))
 	r := entry.tmpl.WithContext(buildCtx)
 	b := s.buildHomeScreen(r, entry.build)

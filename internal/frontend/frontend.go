@@ -679,6 +679,11 @@ type Host struct {
 	BrowseBoundary     func(context.Context, time.Time) (time.Time, error)
 	ObserveLineupBuild func(context.Context, func(context.Context) error) error
 	PageFreshness      func() PageFreshness
+	// SavedPageInputs names the settings, the libraries and the viewer's limits by what
+	// they are, and the saved layout of Home. The counters of PageFreshness begin anew
+	// with each start, so a page that was saved before is compared with these. Nil keeps
+	// no page beyond the end of the server.
+	SavedPageInputs func(context.Context, *Viewer) (rights, layout string, err error)
 	// StrictViewer reports a viewer with limits or rules of their own, for whom a
 	// change to a title can mean that they may no longer see it. Nil: unknown.
 	StrictViewer func(*Viewer) bool
@@ -717,8 +722,8 @@ func (h Host) Origin(r *http.Request) (clientnet.RequestOrigin, bool) {
 	return clientnet.Origin(r)
 }
 
-// PersonalHomeStore persists one viewer's personalized library list.
-// The body is an opaque JSON document owned by the Media Browser frontend.
+// PersonalHomeStore persists what a frontend shows a viewer first after a start.
+// The body is an opaque JSON document owned by that frontend.
 type PersonalHomeStore interface {
 	LoadPersonalHome(ctx context.Context, protocol string, viewerID int64, config string) ([]byte, error)
 	SavePersonalHome(ctx context.Context, protocol string, viewerID int64, config string, body []byte) error

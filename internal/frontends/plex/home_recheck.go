@@ -363,7 +363,7 @@ func (s *Server) shownNow(r *http.Request, pr *Request, e *homeEntry, now homeSt
 	if ended {
 		build(liveCtx, live)
 	}
-	cut, over, ok := s.cutNow(ctx, pr, e, limited, changedAny(changed, lossHomeInputs))
+	cut, over, ok := s.cutNow(ctx, pr, e, limited, e.saved || changedAny(changed, lossHomeInputs))
 	if !ok {
 		return nil
 	}
@@ -453,7 +453,7 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 			rows[id] = true
 		}
 	}
-	old := time.Since(e.builtAt) > homeUnchecked
+	old := e.saved || time.Since(e.builtAt) > homeUnchecked
 	// On a cold disk each of these takes a second or more, and somebody waits.
 	var titles, airings sync.WaitGroup
 	var ended []homeAiring
@@ -468,10 +468,18 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 		var collections errgroup.Group
 		collections.SetLimit(4)
 		theirs := make(map[frontend.RatingKey]*bool, len(e.shows.collections))
+		headers := s.collectionHeaders(ctx, pr.User, e.shows.collections)
 		for key, name := range e.shows.collections {
 			ok := new(bool)
 			theirs[key] = ok
-			collections.Go(func() error { *ok = s.allowedCollection(ctx, pr.User, key, name); return nil })
+			collections.Go(func() error {
+				var read *frontend.Collection
+				if c, there := headers[key]; there {
+					read = &c
+				}
+				*ok = s.allowedCollection(ctx, pr.User, key, name, read)
+				return nil
+			})
 		}
 		titles.Wait()
 		_ = collections.Wait()
@@ -498,7 +506,11 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 				cards[key.String()] = true
 			}
 		}
+		headers := s.collectionHeaders(ctx, pr.User, e.shows.collections)
 		for key := range e.shows.collections {
+			if _, there := headers[key]; there {
+				continue
+			}
 			if c, err := s.collectionRaw(ctx, pr.User, key); c == nil && (err == nil || errors.Is(err, frontend.ErrNotFound)) {
 				leave(key)
 			}
@@ -572,10 +584,30 @@ func (s *Server) airingsOver(ctx context.Context, u *frontend.User, airings []ho
 	return over, true
 }
 
+// collectionHeaders reads the names of the collections that the viewer may see, all at once.
+// Each of them can hold thousands of titles, which need not be read for that: those on the
+// screen are asked for themselves. One that is not among them has to be read.
+func (s *Server) collectionHeaders(ctx context.Context, u *frontend.User, names map[frontend.RatingKey]string) map[frontend.RatingKey]frontend.Collection {
+	source, ok := s.collections().(interface {
+		CollectionNames(context.Context, *frontend.User, []frontend.RatingKey) (map[frontend.RatingKey]frontend.Collection, error)
+	})
+	if !ok || len(names) == 0 {
+		return nil
+	}
+	headers, err := source.CollectionNames(ctx, u, slices.Collect(maps.Keys(names)))
+	if err != nil {
+		return nil
+	}
+	return headers
+}
+
 // allowedCollection reports whether the viewer may see a collection, and it still
-// has the name it had.
-func (s *Server) allowedCollection(ctx context.Context, u *frontend.User, key frontend.RatingKey, name string) bool {
-	c, err := s.collectionRaw(ctx, u, key)
+// has the name it had. c is its header, if that is read already.
+func (s *Server) allowedCollection(ctx context.Context, u *frontend.User, key frontend.RatingKey, name string, c *frontend.Collection) bool {
+	var err error
+	if c == nil {
+		c, err = s.collectionRaw(ctx, u, key)
+	}
 	if err != nil || c == nil || c.Title != name || !s.visibilityCtx(ctx).CollectionAllowed(u, c) {
 		return false
 	}

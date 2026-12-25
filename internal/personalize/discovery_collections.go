@@ -539,6 +539,22 @@ func (c *reviewCollections) CollectionSelectionRows(ctx context.Context, u *core
 	return nil, false, nil
 }
 
+func (c *reviewCollections) CollectionNames(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Collection, error) {
+	source, ok := c.base.(interface {
+		CollectionNames(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Collection, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	plain := make([]core.RatingKey, 0, len(keys))
+	for _, key := range keys {
+		if _, _, review := reviewCollectionParts(key); !review {
+			plain = append(plain, key)
+		}
+	}
+	return source.CollectionNames(ctx, u, plain)
+}
+
 func (c *reviewCollections) CollectionSelectionDetails(ctx context.Context, key core.RatingKey, items []core.Title) ([]core.Title, error) {
 	if _, _, review := reviewCollectionParts(key); review {
 		return items, nil

@@ -117,6 +117,9 @@ type homeEntry struct {
 	pr          Request
 	queued      bool
 	flight      *homeWork // the build behind a response
+	saved       bool      // it is from before the start (home_saved.go)
+	savedRights string    // the settings, libraries and limits it was built with
+	savedLayout string
 }
 
 type homeCache struct {
@@ -132,6 +135,9 @@ type homeCache struct {
 	line           []*homeWork          // those that wait for one, in order
 	short          map[string]shortHome // the screens that lack rows, by key
 	refreshRunning bool
+	saved          map[string]time.Time     // when the screens were saved last, by key
+	unsaved        map[string]bool          // those that are newer than what is saved
+	restored       map[string]chan struct{} // those that were asked for since the start
 }
 
 func newHomeCache() *homeCache {
@@ -141,6 +147,9 @@ func newHomeCache() *homeCache {
 		builds:   make(map[string]*homeWork),
 		building: make(map[*homeWork]bool),
 		short:    make(map[string]shortHome),
+		saved:    make(map[string]time.Time),
+		unsaved:  make(map[string]bool),
+		restored: make(map[string]chan struct{}),
 	}
 }
 
@@ -244,7 +253,11 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	c.mu.Lock()
 	e := c.entries[key]
 	c.mu.Unlock()
-	shape := homeShape{key: key, route: route, build: build, last: e}
+	shape := homeShape{key: key, route: route, build: build}
+	if e == nil && !head {
+		e = s.savedHomeEntry(r, pr, shape, hard)
+	}
+	shape.last = e
 	if e != nil {
 		use, no := s.homeUse(ctx, e, hard)
 		if no == "" {
@@ -262,7 +275,13 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 			shown = e
 		case !head:
 			shape.checked = s.checkHome(r, e, hard)
-			late := time.NewTimer(homeCheckPatience)
+			patience := homeCheckPatience
+			if e.saved {
+				// Right after a start a build takes many times longer than the check, and
+				// would only slow it down.
+				patience = homeStoredTime
+			}
+			late := time.NewTimer(patience)
 			defer late.Stop()
 			select {
 			case shown = <-shape.checked:
@@ -562,6 +581,7 @@ func (s *Server) homeRecommendationRevision(viewerID int64) uint64 {
 
 type homeStamp struct {
 	authorization    string
+	own              string // the part of rights that is the viewer's own, and not counted
 	rights           string // the part of it that says what the viewer may or wants to see
 	titles           string // for a viewer with limits: moves with every change to a title anywhere
 	recommendations  uint64
@@ -627,8 +647,8 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 		homeStampPart("settings", config) + homeStampPart("libraries", libs) + homeStampPart("library contents", contents) + homeStampPart("restricted", restricted) +
 		homeStampPart("delegated", pr.User.Delegated) + homeStampPart("account", string(userJSON)) + homeStampPart("sections", gateHard) + homeStampPart("withdrawn", withdrawn) + own +
 		homeStampPart("grants", grants) + homeStampPart("accounts", accounts) + homeStampPart("safety", safety) + homeStampPart("episode order", episodeOrder)
-	rights := fmt.Sprintf("%t|%t|%s|%q|%q|%q|%d|%d|%d|%d|%d", restricted, pr.User.Delegated, userJSON, rev.ViewerVisibility, rev.ViewerHidden,
-		rev.SectionGatePolicy, grants, accounts, safety, libs, config)
+	ownRights := fmt.Sprintf("%t|%t|%s|%q|%q|%q", restricted, pr.User.Delegated, userJSON, rev.ViewerVisibility, rev.ViewerHidden, rev.SectionGatePolicy)
+	rights := fmt.Sprintf("%s|%d|%d|%d|%d|%d", ownRights, grants, accounts, safety, libs, config)
 	var titles string
 	if strict := s.getHost().StrictViewer; restricted || strict != nil && strict(pr.User) {
 		// A title that changed anywhere may be one they must no longer see, and
@@ -659,7 +679,7 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 	if recommendations == 0 {
 		recommendations = s.homeRecommendationRevision(pr.User.ID)
 	}
-	stamp := homeStamp{authorization: hard, rights: rights, titles: titles, kindSync: kindSync, recommendations: recommendations}
+	stamp := homeStamp{authorization: hard, own: ownRights, rights: rights, titles: titles, kindSync: kindSync, recommendations: recommendations}
 	if section && !rev.ScopedSectionHubs {
 		stamp.sectionCatalogue = catalog
 	}
@@ -709,6 +729,9 @@ func (s *Server) storeHome(ctx context.Context, e *homeEntry) bool {
 	c.mu.Unlock()
 	behind := e.flight != nil
 	no := s.keepHome(ctx, e) // others may change it from now on
+	if no == "" {
+		s.wg.Go(func() { s.saveHome(e) })
+	}
 	if s.log.Enabled(ctx, slog.LevelDebug) {
 		args := []any{"route", e.route, "rows", len(e.rows), "bytes", len(e.body), "unfinished", e.partial, "behind", behind}
 		if last != nil {

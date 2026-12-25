@@ -987,6 +987,7 @@ func (s *Server) Close() error {
 		s.notifier.close()
 		s.restartHLS.close()
 		s.wg.Wait()
+		s.saveLastHomes()
 		s.drainShelves()
 		s.clearOwnDecisionArms()
 		if s.queues != nil {
