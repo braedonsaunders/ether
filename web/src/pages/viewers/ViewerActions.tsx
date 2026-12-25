@@ -210,6 +210,16 @@ export function ViewerActions({
       icon: Gauge,
       onSelect: () => navigate(`/activity/experience?viewer=${id}`),
     },
+    ...(!administrator && !viewer.isOwner
+      ? [
+          {
+            key: "viewer-page",
+            label: t("Open viewer page"),
+            icon: ExternalLink,
+            onSelect: () => window.open(`/ether/me?as=${id}`, "_blank", "noopener"),
+          } satisfies ContextMenuEntry,
+        ]
+      : []),
     ...(canSeeContact || canMarkKid
       ? [{ key: "sep-profile", separator: true } satisfies ContextMenuEntry]
       : []),

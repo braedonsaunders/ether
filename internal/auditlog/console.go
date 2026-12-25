@@ -89,6 +89,12 @@ func ConsoleEntry(req ConsoleRequest) (Entry, bool) {
 			label = "Unlinked a directory account"
 		}
 	}
+	if route == "/api/viewers/{id}/me-session" {
+		label = "Opened a viewer's viewer page"
+		if req.Method == http.MethodDelete {
+			label = "Closed a viewer's viewer page"
+		}
+	}
 	if label == "" {
 		return Entry{}, false
 	}

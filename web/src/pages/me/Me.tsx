@@ -13,7 +13,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Loader2 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { HeaderTabs } from "../../components/PageHeader";
 import {
@@ -47,7 +47,58 @@ import { WatchTogether } from "./WatchTogether";
 import SignInMethods, { MIN_LOCAL_PASSWORD } from "./SignInMethods";
 
 const SESSION_KEY = "ether.viewerPortal";
+/** Set while this tab shows a viewer's page that the server owner opened. */
+const OWNER_VIEW_KEY = "ether.viewerPortal.ownerView";
+/** The owner's console session (lib/api.ts), only read to open a viewer page. */
+const ADMIN_SESSION_KEY = "ether-admin-session";
 const CODE_LENGTH = 6;
+const STARTUP_POLL_MS = 3000;
+
+type OwnerView = { id: number; name: string };
+
+function readOwnerView(): OwnerView | null {
+  try {
+    const view = JSON.parse(sessionStorage.getItem(OWNER_VIEW_KEY) ?? "null") as OwnerView | null;
+    return view && typeof view.id === "number" ? view : null;
+  } catch {
+    return null;
+  }
+}
+
+function adminSession(): string {
+  try {
+    return localStorage.getItem(ADMIN_SESSION_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function ownerViewRequest(id: number, method: "POST" | "DELETE", body: unknown) {
+  return fetch(`/ether/api/viewers/${id}/me-session`, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Ether-Request": "1",
+      "X-Ether-Admin-Token": adminSession(),
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+/** False while Ether is still starting or can't be reached. */
+async function etherReady(): Promise<boolean> {
+  try {
+    const res = await fetch("/ether/api/startup-status", {
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return false;
+    const status = (await res.json()) as { ready?: boolean } | null;
+    return status?.ready !== false;
+  } catch {
+    return false;
+  }
+}
 
 function portalTabs() {
   return [
@@ -200,7 +251,21 @@ export default function Me() {
   const navigate = useNavigate();
   const tabs = portalTabs();
   const activeTab = tabs.find(({ key }) => location.pathname === `/me/${key}`) ?? tabs[0]!;
-  const [token, setToken] = useState(() => sessionStorage.getItem(SESSION_KEY) ?? "");
+  const [asViewer] = useState(() => {
+    const id = Number(new URLSearchParams(location.search).get("as"));
+    return Number.isSafeInteger(id) && id > 0 ? id : 0;
+  });
+  const [tvFlow] = useState(() => Boolean(new URLSearchParams(location.search).get("code")));
+  const [token, setToken] = useState(() =>
+    asViewer ? "" : (sessionStorage.getItem(SESSION_KEY) ?? ""),
+  );
+  const [ownerView, setOwnerView] = useState<OwnerView | null>(() =>
+    asViewer ? null : readOwnerView(),
+  );
+  const [opening, setOpening] = useState(asViewer > 0);
+  const [starting, setStarting] = useState(false);
+  const [viewerStarting, setViewerStarting] = useState(false);
+  const [viewerAttempt, setViewerAttempt] = useState(0);
   const [editingProfile, setEditingProfile] = useState(false);
   const [viewer, setViewer] = useState<Viewer | null>(null);
   const [methods, setMethods] = useState<Method[] | null>(null);
@@ -244,27 +309,84 @@ export default function Me() {
     }
   }, []);
 
+  // The server owner opened this viewer's page from the console (?as=<id>).
   useEffect(() => {
+    if (!asViewer) return;
+    const params = new URLSearchParams(location.search);
+    params.delete("as");
+    const search = params.toString();
+    void navigate(
+      { pathname: location.pathname, search: search ? `?${search}` : "" },
+      { replace: true },
+    );
+    sessionStorage.removeItem(SESSION_KEY);
+    sessionStorage.removeItem(OWNER_VIEW_KEY);
+    if (!adminSession()) {
+      setOpening(false);
+      setError(t("Sign in to the console first, then open the viewer page again."));
+      return;
+    }
     let stop = false;
-    fetch("/ether/api/bootstrap", {
-      headers: { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
-    })
-      .then((res) => (res.ok ? (res.json() as Promise<Bootstrap>) : null))
-      .then((boot) => {
+    ownerViewRequest(asViewer, "POST", {})
+      .then(async (res) => {
+        if (!res.ok) throw new Error(String(res.status));
+        return (await res.json()) as { token: string; name?: string };
+      })
+      .then((result) => {
         if (stop) return;
-        const offered = (boot?.viewerSignInMethods ?? boot?.signInMethods ?? []).filter(
-          (item): item is Method => item === "local" || item === "plex",
-        );
-        setMethods(offered);
-        setMethod(offered.includes("plex") ? "plex" : "local");
+        const view = { id: asViewer, name: result.name ?? "" };
+        sessionStorage.setItem(SESSION_KEY, result.token);
+        sessionStorage.setItem(OWNER_VIEW_KEY, JSON.stringify(view));
+        setOwnerView(view);
+        setToken(result.token);
       })
       .catch(() => {
-        if (!stop) {
-          setMethods([]);
-        }
+        if (!stop) setError(t("The viewer page couldn't be opened. Try again from the console."));
+      })
+      .finally(() => {
+        if (!stop) setOpening(false);
       });
     return () => {
       stop = true;
+    };
+    // Runs once: the ?as parameter is read when the page opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // While Ether starts, bootstrap fails or is not ready yet: wait and ask
+  // again instead of saying there is no way to sign in.
+  useEffect(() => {
+    let stop = false;
+    let timer: number | undefined;
+    async function load() {
+      let boot: Bootstrap | null = null;
+      try {
+        const res = await fetch("/ether/api/bootstrap", {
+          headers: { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" },
+        });
+        if (res.ok) boot = (await res.json()) as Bootstrap;
+      } catch {
+        boot = null;
+      }
+      if (stop) return;
+      const offered = (boot?.viewerSignInMethods ?? boot?.signInMethods ?? []).filter(
+        (item): item is Method => item === "local" || item === "plex",
+      );
+      if (!boot || (offered.length === 0 && !(await etherReady()))) {
+        if (stop) return;
+        setStarting(true);
+        timer = window.setTimeout(() => void load(), STARTUP_POLL_MS);
+        return;
+      }
+      if (stop) return;
+      setStarting(false);
+      setMethods(offered);
+      setMethod(offered.includes("plex") ? "plex" : "local");
+    }
+    void load();
+    return () => {
+      stop = true;
+      window.clearTimeout(timer);
     };
   }, []);
 
@@ -274,24 +396,44 @@ export default function Me() {
       return;
     }
     let stop = false;
+    let timer: number | undefined;
     request<Viewer>("", token)
       .then((v) => {
-        if (!stop) setViewer(v);
+        if (stop) return;
+        setViewerStarting(false);
+        setViewer(v);
       })
-      .catch((err) => {
+      .catch(async (err) => {
         if (stop) return;
         if (err instanceof PortalError && err.code === "unauthorized") {
           sessionStorage.removeItem(SESSION_KEY);
+          sessionStorage.removeItem(OWNER_VIEW_KEY);
           setToken("");
-          setError(t("Your session has expired. Sign in again."));
+          setError(
+            ownerView
+              ? t("This viewer page session has ended. Open it again from the console.")
+              : t("Your session has expired. Sign in again."),
+          );
+          setOwnerView(null);
           return;
         }
+        const ready = await etherReady();
+        if (stop) return;
+        if (!ready) {
+          setViewerStarting(true);
+          timer = window.setTimeout(() => setViewerAttempt((n) => n + 1), STARTUP_POLL_MS);
+          return;
+        }
+        setViewerStarting(false);
         setError(t("The request could not be completed. Try again."));
       });
     return () => {
       stop = true;
+      window.clearTimeout(timer);
     };
-  }, [token]);
+    // ownerView only picks the message; a new token or attempt reloads.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, viewerAttempt]);
 
   useEffect(() => {
     if (viewer && !approved) codeRef.current?.focus();
@@ -408,7 +550,8 @@ export default function Me() {
   const localOn = methods?.includes("local") ?? false;
   const plexOn = methods?.includes("plex") ?? false;
   const inviting = Boolean(inviteSecret);
-  const settingUp = !inviting && Boolean(token && viewer?.needsSignInSetup);
+  // The password is the viewer's to choose, so the owner's view skips that step.
+  const settingUp = !inviting && !ownerView && Boolean(token && viewer?.needsSignInSetup);
   const signedIn = !inviting && !settingUp && Boolean(token && viewer);
   const detail = approved ? approvalDetail(approved.device ?? "", approved.app ?? "") : "";
   const heading = inviting
@@ -417,16 +560,32 @@ export default function Me() {
       : t("You're invited")
     : settingUp
       ? t("Choose your password")
-      : t("Approve a TV");
+      : tvFlow
+        ? t("Approve a TV")
+        : t("Sign in to Ether");
   const subheading = inviting
     ? inviteUnavailable
       ? ""
       : t("You were invited to watch on this server. Accept to create your account.")
     : settingUp
       ? t("You'll use it to sign in here and in the Jellyfin and Emby apps.")
-      : t("Sign in, then enter the code shown on your TV.");
+      : tvFlow
+        ? t("Sign in, then enter the code shown on your TV.")
+        : t("Your viewer page: settings, devices and watch history.");
+  const pageTitle = inviting || settingUp || tvFlow ? heading : t("Sign in");
+
+  function closeOwnerView() {
+    signOut();
+    setMessage(t("Viewer page closed. You can close this tab."));
+  }
 
   function signOut() {
+    if (ownerView) {
+      // End the owner's session on the server too; it would end by itself soon.
+      void ownerViewRequest(ownerView.id, "DELETE", { token }).catch(() => undefined);
+      sessionStorage.removeItem(OWNER_VIEW_KEY);
+      setOwnerView(null);
+    }
     sessionStorage.removeItem(SESSION_KEY);
     setToken("");
     setEditingProfile(false);
@@ -440,7 +599,7 @@ export default function Me() {
 
   useRouteDocumentTitle({
     matched: true,
-    parts: signedIn ? [activeTab.label, t("Viewer portal")] : [heading],
+    parts: signedIn ? [activeTab.label, t("Viewer portal")] : [pageTitle],
   });
 
   if (signedIn && viewer) {
@@ -449,6 +608,12 @@ export default function Me() {
         {skinArtBase ? <SkinPortalArt key={skinArtBase} base={skinArtBase} /> : null}
         {viewer.hasSeasons ? <SeasonLayer portalToken={token} /> : null}
         <div className="relative z-10 mx-auto w-full max-w-2xl">
+          {ownerView ? (
+            <OwnerViewBar
+              name={viewer.title || viewer.username || ownerView.name}
+              onClose={closeOwnerView}
+            />
+          ) : null}
           <header className="rounded-t-xl border border-border bg-surface px-4 pt-4 sm:px-5">
             <div className="mb-2 flex items-center justify-between gap-3">
               <div className="min-w-0 space-y-2">
@@ -632,6 +797,12 @@ export default function Me() {
     <main className="grid min-h-screen place-items-center bg-bg-subtle p-4">
       {skinArtBase ? <SkinPortalArt key={skinArtBase} base={skinArtBase} /> : null}
       <div className="relative z-10 w-full max-w-2xl space-y-6">
+        {ownerView && token ? (
+          <OwnerViewBar
+            name={viewer?.title || viewer?.username || ownerView.name}
+            onClose={closeOwnerView}
+          />
+        ) : null}
         <Card className="mx-auto w-full max-w-md space-y-6 p-5 shadow-lg sm:p-7">
           <EtherLogo className="mx-auto w-40" />
           <div className="space-y-1 text-center">
@@ -677,7 +848,11 @@ export default function Me() {
             </div>
           ) : settingUp && viewer ? (
             methods === null ? (
-              <p role="status">{t("Loading…")}</p>
+              starting ? (
+                <StartingNotice />
+              ) : (
+                <p role="status">{t("Loading…")}</p>
+              )
             ) : !localOn && !plexOn ? (
               <ContactOwnerHint
                 text={t("No sign-in method is available. Contact the server owner.")}
@@ -695,11 +870,19 @@ export default function Me() {
                 }}
               />
             )
+          ) : opening ? (
+            <p role="status" className="text-center text-sm text-fg-muted">
+              {t("Loading…")}
+            </p>
           ) : !token ? (
             methods == null ? (
-              <p role="status" className="text-center text-sm text-fg-muted">
-                {t("Loading…")}
-              </p>
+              starting ? (
+                <StartingNotice />
+              ) : (
+                <p role="status" className="text-center text-sm text-fg-muted">
+                  {t("Loading…")}
+                </p>
+              )
             ) : !localOn && !plexOn ? (
               <ContactOwnerHint
                 text={t("No sign-in method is available. Contact the server owner.")}
@@ -744,6 +927,9 @@ export default function Me() {
                     <Button type="submit" className="w-full" disabled={busy}>
                       {t("Sign in")}
                     </Button>
+                    <p className="text-center text-xs text-fg-muted">
+                      {t("Use the same username and password as your Jellyfin or Emby apps.")}
+                    </p>
                   </form>
                 ) : null}
                 {method === "plex" && plexOn ? (
@@ -756,6 +942,9 @@ export default function Me() {
                     >
                       {t("Sign in with Plex")}
                     </Button>
+                    <p className="text-center text-xs text-fg-muted">
+                      {t("Use the Plex account this server is shared with.")}
+                    </p>
                     {pinURL ? (
                       <p className="text-center text-sm">
                         <a href={pinURL} target="_blank" rel="noreferrer">
@@ -771,6 +960,8 @@ export default function Me() {
             <Button type="button" variant="outline" onClick={() => window.location.reload()}>
               {t("Try again")}
             </Button>
+          ) : viewerStarting ? (
+            <StartingNotice />
           ) : (
             <p role="status">{t("Loading…")}</p>
           )}
@@ -966,6 +1157,42 @@ function FirstPassword({
           ) : null}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/** Ether is still starting; the page asks again by itself. */
+function StartingNotice() {
+  return (
+    <p
+      role="status"
+      className="flex items-center justify-center gap-2 text-center text-sm text-fg-muted"
+    >
+      <Loader2 size={16} aria-hidden="true" className="shrink-0 animate-spin" />
+      {t("Ether is starting. This page continues by itself in a moment.")}
+    </p>
+  );
+}
+
+/** Shown while the server owner looks at a viewer's page as that viewer. */
+function OwnerViewBar({ name, onClose }: { name: string; onClose: () => void }) {
+  return (
+    <div
+      role="status"
+      className="mb-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-warning bg-warning-subtle px-4 py-2 text-sm text-fg"
+    >
+      <span>
+        {t("You're viewing {name}'s viewer page as the server owner. Changes apply to them.", {
+          name,
+        })}
+      </span>
+      <button
+        type="button"
+        className="font-medium underline underline-offset-2 hover:text-fg max-md:inline-flex max-md:min-h-10 max-md:items-center"
+        onClick={onClose}
+      >
+        {t("Close")}
+      </button>
     </div>
   );
 }

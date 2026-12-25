@@ -87,7 +87,8 @@ describe("resolveRouteTitle", () => {
     expect(titleFor("/p/dev.example/wrapped")).toBe("Ether Wrapped — Home");
     expect(titleFor("/p/other.plugin/custom")).toBe("custom — Home");
     expect(titleFor("/setup")).toBe("Setup — Home");
-    expect(titleFor("/me")).toBe("Approve a TV — Home");
+    expect(titleFor("/me")).toBe("Sign in — Home");
+    expect(titleFor("/me", "?code=ABC123")).toBe("Approve a TV — Home");
     expect(titleFor("/mcp/authorize")).toBe("Connect an AI app — Home");
     expect(titleFor("/does-not-exist")).toBe("Not found — Home");
     expect(titleFor("/does-not-exist", "", true)).toBe("Home");
@@ -133,7 +134,7 @@ describe("document.title integration", () => {
 
     const portal = renderApp("/me");
     await settleUi(() => {
-      expect(document.title).toBe("Approve a TV — Ether");
+      expect(document.title).toBe("Sign in — Ether");
     });
     portal.unmount();
 

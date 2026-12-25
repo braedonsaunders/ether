@@ -130,7 +130,12 @@ function ConnectAppsSession({
   const activePending = selectedApp ? (adapters[selectedApp]?.pending ?? []) : [];
   return (
     <>
-      <SettingsSection title={t("Connect apps")}>
+      <SettingsSection
+        title={t("Connect apps")}
+        description={t(
+          "Use your own username and password in Jellyfin and Emby, or create a connection: a separate password for one device that you can revoke under Devices.",
+        )}
+      >
         {visibleApps.length > 0 ? (
           <ul className="divide-y divide-border">
             {visibleApps.map((id) => {
@@ -241,6 +246,11 @@ function ConnectAppsSession({
         ) : connection ? (
           <div className="min-w-0 space-y-5">
             <p className="text-sm text-fg-muted">{t("This secret is shown only once.")}</p>
+            <p className="text-sm text-fg-muted">
+              {t(
+                "This password works only on the device you set up. Your own password keeps working.",
+              )}
+            </p>
             <ConnectionField label={t("Server URL")} value={connection.url} />
             {connection.username && (
               <ConnectionField label={t("Username")} value={connection.username} />

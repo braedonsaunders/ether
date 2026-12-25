@@ -383,7 +383,8 @@ export function resolveRouteTitle(
   const path = normalizePath(pathname);
   const query = new URLSearchParams(search);
 
-  if (path === "/me") return { matched: true, parts: [t("Approve a TV")] };
+  if (path === "/me")
+    return { matched: true, parts: [query.get("code") ? t("Approve a TV") : t("Sign in")] };
   if (path === "/setup") return { matched: true, parts: [t("Setup")] };
   if (path === "/mcp/authorize") return { matched: true, parts: [t("Connect an AI app")] };
 

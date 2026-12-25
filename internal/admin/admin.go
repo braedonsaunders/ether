@@ -738,6 +738,8 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("DELETE /api/auth/session", h.limitAuth(h.handleSessionDelete))
 
 	api("POST /api/viewers/{id}/quickconnect", h.handleOwnerQuickConnect)
+	api("POST /api/viewers/{id}/me-session", h.handleOwnerViewerPage)
+	api("DELETE /api/viewers/{id}/me-session", h.handleOwnerViewerPage)
 	api("GET /api/viewers/{id}/not-interested", h.ownerNotInterested)
 	api("POST /api/viewers/{id}/not-interested/restore", h.ownerNotInterested)
 	api("GET /api/viewers/{id}/favorite-episode-alert", h.ownerFavoriteEpisodeAlert)

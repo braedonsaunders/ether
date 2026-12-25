@@ -417,3 +417,85 @@ it("supports URL-backed subtab selection and keyboard focus movement", async () 
   expect(screen.getByRole("heading", { name: "Sign-in methods" })).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "Your contact info" })).toBeInTheDocument();
 });
+
+it("calls the signed-out page Sign in and explains each method", async () => {
+  vi.stubGlobal("fetch", portalFetch());
+  renderPortal();
+  expect(await screen.findByRole("heading", { name: "Sign in to Ether" })).toBeInTheDocument();
+  expect(screen.getByText("Use the Plex account this server is shared with.")).toBeInTheDocument();
+  await choosePassword();
+  expect(
+    screen.getByText("Use the same username and password as your Jellyfin or Emby apps."),
+  ).toBeInTheDocument();
+});
+
+it("keeps Approve a TV when a TV code is in the link", async () => {
+  vi.stubGlobal("fetch", portalFetch());
+  renderPortal("/me?code=ABC123");
+  expect(await screen.findByRole("heading", { name: "Approve a TV" })).toBeInTheDocument();
+});
+
+it("waits for Ether to start instead of saying there is no sign-in method", async () => {
+  let ready = false;
+  vi.stubGlobal(
+    "fetch",
+    portalFetch((url) => {
+      if (url.endsWith("/startup-status")) return new Response(JSON.stringify({ ready }));
+      if (url.endsWith("/bootstrap") && !ready) return new Response("", { status: 503 });
+    }),
+  );
+  renderPortal();
+  expect(
+    await screen.findByText("Ether is starting. This page continues by itself in a moment."),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByText("No sign-in method is available. Contact the server owner."),
+  ).not.toBeInTheDocument();
+  ready = true;
+  expect(
+    await screen.findByRole("radio", { name: "Sign in with Plex" }, { timeout: 5000 }),
+  ).toBeChecked();
+}, 10000);
+
+it("opens a viewer's page for the server owner and closes it", async () => {
+  localStorage.setItem("ether-admin-session", "owner-session");
+  const fetchMock = portalFetch((url, init) => {
+    if (url.endsWith("/viewers/7/me-session")) {
+      expect((init?.headers as Record<string, string>)["X-Ether-Admin-Token"]).toBe(
+        "owner-session",
+      );
+      const body =
+        init?.method === "DELETE" ? { ok: true } : { token: "owner-view", name: "Alice" };
+      return new Response(JSON.stringify(body));
+    }
+    if (url.endsWith("/ether/api/me")) {
+      expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer owner-view");
+      return new Response(
+        JSON.stringify({ id: 7, username: "alice", title: "Alice", needsSignInSetup: true }),
+      );
+    }
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    renderPortal("/me?as=7");
+    expect(
+      await screen.findByText(
+        "You're viewing Alice's viewer page as the server owner. Changes apply to them.",
+      ),
+    ).toBeInTheDocument();
+    // This viewer has not chosen a password yet; that is not the owner's to do.
+    expect(screen.queryByLabelText("New password")).not.toBeInTheDocument();
+    expect(sessionStorage.getItem("ether.viewerPortal")).toBe("owner-view");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(
+      await screen.findByText("Viewer page closed. You can close this tab."),
+    ).toBeInTheDocument();
+    expect(sessionStorage.getItem("ether.viewerPortal")).toBeNull();
+    const close = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/viewers/7/me-session") && init?.method === "DELETE",
+    );
+    expect(JSON.parse(String(close?.[1]?.body))).toEqual({ token: "owner-view" });
+  } finally {
+    localStorage.removeItem("ether-admin-session");
+  }
+});

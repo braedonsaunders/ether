@@ -419,7 +419,9 @@ func (g *Grants) resolve(ctx context.Context, surface, credential string, requir
 	copyViewer.IsOwner = row.owner == 1
 	viewer = &copyViewer
 	window := int64((30 * time.Second).Milliseconds())
-	if now-lastUsed >= window || expires < now+g.ttl.Milliseconds()-window {
+	// A viewer page session the owner opened keeps its fixed end.
+	fixed := surface == "viewer-portal" && row.device.Client == OwnerViewClient
+	if !fixed && (now-lastUsed >= window || expires < now+g.ttl.Milliseconds()-window) {
 		// Sliding expiry is bookkeeping. Queue it for the coalescing
 		// drainer so a valid grant never waits on the SQLite writer (#648).
 		g.enqueueTouch(

@@ -213,7 +213,8 @@ func Permission(method, pattern string) string {
 		for _, part := range strings.Split(tail, "/") {
 			switch part {
 			case "apps", "settings", "api-keys", "password", "profile-pin", "profile", "history", "invite", "identities",
-				"xtream", "dlna", "local", "trakt", "plex-watch", "merge", "import-plex", "match-plex", "skins", "sign-in-providers", "directory-account", "contact-info":
+				"xtream", "dlna", "local", "trakt", "plex-watch", "merge", "import-plex", "match-plex", "skins", "sign-in-providers", "directory-account", "contact-info",
+				"me-session":
 				return OwnerOnly
 			}
 		}

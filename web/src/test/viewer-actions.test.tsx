@@ -194,6 +194,15 @@ describe("Viewer Actions menu", () => {
     expect(calls(fake, "PUT", "/stream-preferences/2")).toHaveLength(1);
   });
 
+  it("opens the viewer's viewer page in a new tab", async () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    renderApp("/viewers/2/overview");
+    await openActions();
+    await pick("Open viewer page");
+    expect(open).toHaveBeenCalledWith("/ether/me?as=2", "_blank", "noopener");
+    open.mockRestore();
+  });
+
   it("hides pause, remove, merge, invite and copy on the owner's page", async () => {
     renderApp("/viewers/1/overview");
     await openActions();
@@ -204,6 +213,7 @@ describe("Viewer Actions menu", () => {
     expect(
       screen.queryByRole("menuitem", { name: "Copy settings from another viewer" }),
     ).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Open viewer page" })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Reset password" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Approve a TV code" })).toBeInTheDocument();
   });
