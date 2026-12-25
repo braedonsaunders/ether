@@ -53,9 +53,19 @@ const (
 	// took longer, with its reading ahead, is followed by a pause as long as
 	// itself: on a slow disk the steps are what everything else waits for.
 	vacuumStepPause = 5 * time.Millisecond
-	// vacuumGiveWay is how long a step waits for somebody who opens a page, or
-	// watches. After that it goes on, one small step at a time.
-	vacuumGiveWay = time.Minute
+	// vacuumQuiet is how long nobody has asked for anything, or watched, when the
+	// server counts as quiet. An app that is open asks every few seconds.
+	vacuumQuiet = 2 * time.Minute
+	// vacuumGiveWay is how long a step waits for that. After it one step goes on
+	// beside people, of vacuumWatchedPages at most.
+	vacuumGiveWay      = time.Minute
+	vacuumWatchedPages = 32
+	// vacuumLookPages is after how many pages a step looks whether it has to end.
+	vacuumLookPages = 4
+	// A step that held the writer for longer than vacuumSlow, for all its care, met a
+	// disk that something else keeps busy. The next one follows after vacuumRest.
+	vacuumSlow = time.Second
+	vacuumRest = 10 * time.Minute
 )
 
 // SQLiteAutoVacuum reports how an SQLite database releases unused pages.
@@ -87,32 +97,63 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 		if free <= vacuumSlackPages {
 			return released, nil
 		}
-		if err := awaitQuiet(ctx, db, vacuumGiveWay); err != nil {
+		quiet, err := awaitQuiet(ctx, db, vacuumQuiet, vacuumGiveWay)
+		if err != nil {
 			return released, err
 		}
-		step := min(free-vacuumSlackPages, int64(ChunkRows(paced, vacuumStepPages)))
+		most := vacuumStepPages
+		if !quiet {
+			most = vacuumWatchedPages
+		}
+		step := min(free-vacuumSlackPages, int64(ChunkRows(paced, most)))
 		began := time.Now()
 		ahead.read(ctx, step)
+		var turn time.Time
+		var done int64
 		// In the queue of the writers, behind everybody else. By itself the PRAGMA
 		// takes SQLite's lock beside it, and whoever had the turn waited for that.
-		err := RunChunkTx(ctx, db, func(tx *sql.Tx) error {
-			turn := time.Now()
-			// incremental_vacuum returns no rows but must be stepped to run;
-			// Exec steps it to completion.
-			_, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, step))
-			held(time.Since(turn))
+		err = RunChunkTx(ctx, db, func(tx *sql.Tx) error {
+			turn = time.Now()
+			var err error
+			done, err = vacuumStep(ctx, tx, step, func() bool {
+				return time.Since(turn) >= chunkTarget || gateOfDB(ctx, db).clientBusy()
+			})
+			// What the whole step would have taken sets the size of the next.
+			held(time.Since(turn) * time.Duration(step) / time.Duration(max(done, 1)))
 			return err
 		})
 		if err != nil {
 			return released, fmt.Errorf("incremental vacuum: %w", err)
 		}
-		released += step
+		released += done
+		pause := max(vacuumStepPause, time.Since(began))
+		if time.Since(turn) > vacuumSlow {
+			pause = vacuumRest
+		}
 		select {
 		case <-ctx.Done():
 			return released, ctx.Err()
-		case <-time.After(max(vacuumStepPause, time.Since(began))):
+		case <-time.After(pause):
 		}
 	}
+}
+
+// vacuumStep returns up to step free pages, and fewer when enough says so. It asks after
+// every few pages: a statement that has begun can't be stopped, and on a busy disk each
+// page can take long.
+func vacuumStep(ctx context.Context, tx *sql.Tx, step int64, enough func() bool) (done int64, err error) {
+	for done < step {
+		pages := min(vacuumLookPages, step-done)
+		// incremental_vacuum returns no rows but must be stepped to run;
+		// Exec steps it to completion.
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, pages)); err != nil {
+			return done, err
+		}
+		if done += pages; enough() {
+			break
+		}
+	}
+	return done, nil
 }
 
 // vacuumReader reads what the next step needs, so that it finds the pages in memory. The

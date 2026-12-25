@@ -479,3 +479,84 @@ func TestUpgradeSpaceThrottlesScratchRearms(t *testing.T) {
 		t.Fatal("the scratch transaction could not retry at the interval boundary")
 	}
 }
+
+// A step of the giving back ends when a person asks, or when it has held the writer long
+// enough, and not only when all its pages are done. Two of them took 1.3 and 3.5 s on a disk
+// that another program kept busy. What it has done by then stays done.
+func TestReleaseFreePagesStepEndsEarly(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE space_test_t(id INTEGER PRIMARY KEY, v BLOB);
+		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<900) INSERT INTO space_test_t SELECT i, randomblob(3000) FROM n;
+		DELETE FROM space_test_t WHERE id%3<>0;`); err != nil {
+		t.Fatal(err)
+	}
+	free := func() (n int64) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for _, tc := range []struct{ step, looks, want int64 }{{100, 1, vacuumLookPages}, {100, 3, 3 * vacuumLookPages}, {10, 99, 10}} {
+		before, looks, done := free(), int64(0), int64(0)
+		if err := RunChunkTx(ctx, db, func(tx *sql.Tx) error {
+			var err error
+			done, err = vacuumStep(ctx, tx, tc.step, func() bool { looks++; return looks >= tc.looks })
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if went := before - free(); done != tc.want || went != tc.want {
+			t.Errorf("a step of %d pages that is told to end at look %d says %d and returned %d, want %d", tc.step, tc.looks, done, went, tc.want)
+		}
+	}
+	var state string
+	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&state); err != nil || state != "ok" {
+		t.Fatal(state, err)
+	}
+}
+
+// Between two questions of an open app nobody asks, and yet somebody is there.
+func TestAwaitQuietCountsTheLastRequest(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	gate, clients := gateOfDB(ctx, db), &CatalogueReadGate{}
+	gate.clients.Store(clients)
+	quiet := func() bool {
+		t.Helper()
+		quiet, err := awaitQuiet(ctx, db, time.Hour, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return quiet
+	}
+	if !quiet() {
+		t.Error("a server that nobody has asked anything is not quiet")
+	}
+	answered := clients.ClientRequest()
+	if quiet() || !gate.clientBusy() {
+		t.Error("a request is not seen while it runs")
+	}
+	answered()
+	if quiet() || gate.clientBusy() {
+		t.Error("a request that was answered just now does not count")
+	}
+	clients.lastClient.Store(time.Now().Add(-2 * time.Hour).UnixNano())
+	if !quiet() {
+		t.Error("a request of two hours ago still counts")
+	}
+	watching := true
+	SetViewers(ctx, db, func() bool { return watching })
+	if quiet() {
+		t.Error("somebody who watches does not count")
+	}
+}

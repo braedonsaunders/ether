@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type catalogueReadGateKey struct{}
@@ -26,6 +27,7 @@ const (
 // statements have priority above that share and keep capacity bulk cannot use.
 type CatalogueReadGate struct {
 	clients            atomic.Int64
+	lastClient         atomic.Int64 // when the last one was answered, in nanoseconds
 	db                 *sql.DB
 	primary            *sql.DB
 	mu                 sync.Mutex
@@ -257,7 +259,15 @@ func (g *CatalogueReadGate) acquireStatement(ctx context.Context, class catalogu
 // integrity check) sees it even when the pool is full.
 func (g *CatalogueReadGate) ClientRequest() func() {
 	g.clients.Add(1)
-	return func() { g.clients.Add(-1) }
+	return func() {
+		g.lastClient.Store(time.Now().UnixNano())
+		g.clients.Add(-1)
+	}
+}
+
+// clientSince reports whether a client asks now, or did within the last d.
+func (g *CatalogueReadGate) clientSince(d time.Duration) bool {
+	return g.ClientBusy() || g != nil && time.Since(time.Unix(0, g.lastClient.Load())) < d
 }
 
 func (g *CatalogueReadGate) ClientBusy() bool {

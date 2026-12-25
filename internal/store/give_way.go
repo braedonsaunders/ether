@@ -156,23 +156,29 @@ func GiveWay(ctx context.Context, db *sql.DB, limit time.Duration) error {
 	return ctx.Err()
 }
 
-// awaitQuiet waits while a client waits for a page or somebody watches, but not longer
-// than limit.
-func awaitQuiet(ctx context.Context, db *sql.DB, limit time.Duration) error {
+// awaitQuiet waits until nobody has asked for a page for as long as still, nor watches, but
+// not longer than limit. quiet is whether that came true.
+func awaitQuiet(ctx context.Context, db *sql.DB, still, limit time.Duration) (quiet bool, err error) {
 	gate := gateOfDB(ctx, db)
 	if gate == nil {
-		return ctx.Err()
+		return true, ctx.Err()
 	}
 	busy := func() bool {
 		watching := gate.watching.Load()
-		return gate.clients.Load().ClientBusy() || watching != nil && (*watching)()
+		return gate.clients.Load().clientSince(still) || watching != nil && (*watching)()
 	}
-	for end := time.Now().Add(limit); busy() && time.Now().Before(end); {
+	for end := time.Now().Add(limit); busy(); {
+		if !time.Now().Before(end) {
+			return false, ctx.Err()
+		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		case <-time.After(10 * giveWayPoll):
 		}
 	}
-	return ctx.Err()
+	return true, ctx.Err()
 }
+
+// clientBusy reports whether a client waits for a page now.
+func (g *writeGate) clientBusy() bool { return g != nil && g.clients.Load().ClientBusy() }
