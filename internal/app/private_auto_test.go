@@ -611,7 +611,8 @@ func TestBuildClusterPlaybackExplicitFullDeploymentKeepsBaseOptions(t *testing.T
 	})
 
 	// Explicit full deployment must preserve base options: no full-server offload,
-	// no sharedRemoteEncoder, no RoleTranscode in runtime roles, no LocalRecovery.
+	// no sharedRemoteEncoder, no RoleTranscode in runtime roles. Only the way out
+	// of a lost conversion server is there, as in every cluster.
 	verifier := clusterplayback.NewVerifier()
 	ledger, err := placement.New(db, placement.Options{AuthorityReady: a.privateClockReady, MaxSessions: 64, MaxLease: 10 * time.Minute, LockTimeout: 3 * time.Second}, verifier)
 	if err != nil {
@@ -631,8 +632,11 @@ func TestBuildClusterPlaybackExplicitFullDeploymentKeepsBaseOptions(t *testing.T
 	if o.Encoder != nil || a.deployment.sharedEncoder != nil {
 		t.Fatalf("explicit full wired shared remote encoder (o.Encoder=%v shared=%v), want nil", o.Encoder != nil, a.deployment.sharedEncoder != nil)
 	}
-	if o.LocalRecovery != nil || o.LocalAccepting != nil || o.LocalBusy != nil {
-		t.Fatalf("explicit full wired offload callbacks (recovery=%v accepting=%v busy=%v), want all nil", o.LocalRecovery != nil, o.LocalAccepting != nil, o.LocalBusy != nil)
+	if o.LocalAccepting != nil || o.LocalBusy != nil {
+		t.Fatalf("explicit full wired offload callbacks (accepting=%v busy=%v), want both nil", o.LocalAccepting != nil, o.LocalBusy != nil)
+	}
+	if o.LocalRecovery == nil {
+		t.Fatal("a film ends when its conversion server is lost")
 	}
 	if o.Decide == nil {
 		t.Fatal("explicit full Decide = nil, want local transcoder Decide")
