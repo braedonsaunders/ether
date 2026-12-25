@@ -104,7 +104,7 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
-		if sqliteReadGate != nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) || mediaBrowserProgrammeList(surface, r) || (surface == "plex" && plexEnrichmentReadRoute(r))) {
+		if sqliteReadGate != nil && asksForPage(surface, r) {
 			defer sqliteReadGate.ClientRequest()()
 		}
 		if mediaBrowserProgrammeList(surface, r) {
@@ -230,6 +230,13 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			}
 		}
 	})
+}
+
+// asksForPage tells the requests of an app that somebody waits for from its pictures,
+// streams and event connections.
+func asksForPage(surface string, r *http.Request) bool {
+	return r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) ||
+		mediaBrowserProgrammeList(surface, r) || surface == "plex" && plexEnrichmentReadRoute(r)
 }
 
 func plexEnrichmentReadRoute(r *http.Request) bool {

@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"net/http"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -20,10 +22,24 @@ func (a *App) beginPageBuild() func() {
 	return func() { done(); a.pageBuilds.Add(-1) }
 }
 
-// somebodyWaits reports that a page is being built or read for somebody. On PostgreSQL
-// only the Homes of Plex are counted.
+// countAsking counts the requests of an app that somebody sits in front of as pages that
+// are built, from their beginning to their end. On PostgreSQL nothing else sees them.
+func countAsking(surface string, pages *atomic.Int64, next http.Handler) http.Handler {
+	if pages == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if asksForPage(surface, r) {
+			pages.Add(1)
+			defer pages.Add(-1)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// somebodyWaits reports that a page is being built or read for somebody.
 func (a *App) somebodyWaits() bool {
-	return a.pageBuilds.Load() > 0 || a.sqliteReadGate.ClientBusy()
+	return a.pageBuilds.Load() > 0 || a.sqliteReadGate.ClientBusy() || frontend.HomeBuildsUnderWay()
 }
 
 const (
