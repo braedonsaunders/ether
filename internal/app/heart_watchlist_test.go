@@ -234,14 +234,22 @@ func TestHeartWatchlistMapsSeasonsAndEpisodesToTheirSeries(t *testing.T) {
 	if err != nil || !all || len(keys) != 1 || keys[0] != series.Key {
 		t.Fatalf("watchlist after episode and season hearts = %v %v %v", keys, all, err)
 	}
-	got, err := h.hasMany(ctx, owner, []core.RatingKey{episode, season, series.Key, core.MovieKey(9)}, func(keys []core.RatingKey) (map[core.RatingKey]bool, error) {
-		if len(keys) != 1 || keys[0] != core.MovieKey(9) {
+	// A film that is not listed is answered from the watchlist too; only a
+	// key the heart does not cover, here a collection, is asked of favourites.
+	collection := core.RatingKey(int64(core.KindCollection)*1_000_000_000_000_000 + 5)
+	asked := 0
+	got, err := h.hasMany(ctx, owner, []core.RatingKey{episode, season, series.Key, core.MovieKey(9), collection}, func(keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+		asked++
+		if len(keys) != 1 || keys[0] != collection {
 			t.Fatalf("favourites asked for %v", keys)
 		}
-		return map[core.RatingKey]bool{core.MovieKey(9): false}, nil
+		return map[core.RatingKey]bool{collection: true}, nil
 	})
-	if err != nil || !got[episode] || !got[season] || !got[series.Key] {
+	if err != nil || !got[episode] || !got[season] || !got[series.Key] || got[core.MovieKey(9)] || !got[collection] {
 		t.Fatalf("hasMany = %v %v", got, err)
+	}
+	if asked != 1 {
+		t.Fatalf("favourites asked %d times, want once", asked)
 	}
 	if handled, yes, err := h.has(ctx, owner, episode); !handled || !yes || err != nil {
 		t.Fatalf("episode state follows the series: %v %v %v", handled, yes, err)
@@ -254,7 +262,7 @@ func TestHeartWatchlistMapsSeasonsAndEpisodesToTheirSeries(t *testing.T) {
 	}
 
 	// Plugin items, collections and other surfaces keep favourites.
-	for _, key := range []core.RatingKey{core.RatingKey(int64(core.KindCollection)*1_000_000_000_000_000 + 5)} {
+	for _, key := range []core.RatingKey{collection} {
 		if handled, _ := h.set(ctx, owner, key, true); handled {
 			t.Fatalf("%s went to the watchlist", key)
 		}
