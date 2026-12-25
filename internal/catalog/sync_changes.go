@@ -33,6 +33,10 @@ type changesSource interface {
 // The per-pass budget also defines the stride of already saved cursors.
 const changesSplitPages = 500
 const changesMaxPages = 1000
+
+// changesEmptyPages is how many pages without edits in a row are read before the last
+// one is asked for.
+const changesEmptyPages = 3
 const changedTitlesPerPass = 250
 
 type personChangesSource interface {
@@ -163,8 +167,9 @@ func (c *Catalog) syncChangeFeed(ctx context.Context, src changesSource, tv bool
 	var ids []int64
 	var feedErr error
 	var next *changeCursor
+	var hole time.Time
 	if state.Next != nil || !since.IsZero() {
-		ids, next, feedErr = c.changedIDs(ctx, src, tv, since, today, state.Next)
+		ids, next, hole, feedErr = c.changedIDs(ctx, src, tv, since, today, state.Next)
 	}
 	if feedErr != nil && invalid != nil {
 		// Keep the original active checkpoint until the replay can save
@@ -201,6 +206,13 @@ func (c *Catalog) syncChangeFeed(ctx context.Context, src changesSource, tv bool
 			// Replace an impossible future baseline along with the first
 			// valid continuation so the next pass can use it.
 			day = since
+		} else if again := today.AddDate(0, 0, -1); !hole.IsZero() && again.After(since) {
+			// TMDB left out a page in the middle. Read that day once more, but
+			// never stay more than a day behind for it.
+			day = again
+			if hole.After(again) {
+				day = hole
+			}
 		}
 		_, saveErr = c.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES (?,?), (?,?)
 			ON CONFLICT(k) DO UPDATE SET v=excluded.v`, stateKey, string(rawState), dayKey, day.Format(time.DateOnly))
@@ -248,7 +260,11 @@ func (cur changeCursor) valid(since, today time.Time) bool {
 // changedIDs reads inclusive UTC windows. It returns a continuation only
 // after collecting every page up to that point; an error leaves the previous
 // continuation safe to replay.
-func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, since, today time.Time, resume *changeCursor) ([]int64, *changeCursor, error) {
+//
+// TMDB answers some pages it announces with nothing, most often the last ones, and
+// counts fewer pages while a day is read. That is the end of the list, not a failure.
+// When more follows after such a page, hole is the first day of its window.
+func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, since, today time.Time, resume *changeCursor) (_ []int64, _ *changeCursor, hole time.Time, _ error) {
 	seen := map[int64]bool{}
 	var ids []int64
 	readPage := func(start, end time.Time, page int) (*tmdb.Paged[tmdb.ChangedID], error) {
@@ -266,6 +282,12 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 	}
 	var readWindow func(time.Time, time.Time, int, int, *tmdb.Paged[tmdb.ChangedID]) (*changeCursor, error)
 	readWindow = func(start, end time.Time, firstPage, total int, first *tmdb.Paged[tmdb.ChangedID]) (*changeCursor, error) {
+		empty, inRow, reported := 0, 0, 0 // the first page without edits, how many follow each other, and its own count
+		looked := false                   // at the last page
+		note := func(msg string) {
+			c.log.Warn(msg, "tv", tv, "start", start.Format(time.DateOnly), "end", end.Format(time.DateOnly),
+				"empty_page", empty, "reported_pages", reported, "highest_reported", total)
+		}
 		for page := firstPage; ; page++ {
 			res := first
 			first = nil
@@ -285,8 +307,19 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 				}
 			}
 			total = max(total, res.TotalPages)
-			if len(res.Results) == 0 && (page > 1 || total > 1) {
-				return nil, fmt.Errorf("catalog: empty TMDB changes page %d of %d for %s..%s", page, total, start.Format(time.DateOnly), end.Format(time.DateOnly))
+			switch {
+			case len(res.Results) == 0 && page == 1 && total > 1:
+				return nil, fmt.Errorf("catalog: empty TMDB changes page 1 of %d, tv=%t, for %s..%s", total, tv, start.Format(time.DateOnly), end.Format(time.DateOnly))
+			case len(res.Results) == 0 && page > 1:
+				if inRow++; inRow == 1 {
+					empty, reported = page, res.TotalPages
+				}
+			case inRow > 0:
+				inRow = 0
+				if hole.IsZero() {
+					hole = start
+				}
+				note("catalog: TMDB left out changes, some edits may be missing")
 			}
 			if total > changesSplitPages && start.Before(end) {
 				days := int(end.Sub(start) / (24 * time.Hour))
@@ -304,7 +337,21 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 					ids = append(ids, ch.ID)
 				}
 			}
+			if inRow >= changesEmptyPages && !looked && page < total {
+				// Dozens can follow. The last page tells whether anything does.
+				looked = true
+				last, err := readPage(start, end, total)
+				if err != nil && !tmdb.IsInvalidPage(err) {
+					return nil, err
+				}
+				if err != nil || len(last.Results) == 0 {
+					page = total
+				}
+			}
 			if page >= total {
+				if inRow > 0 {
+					note("catalog: TMDB has fewer pages of changes than it said")
+				}
 				return nil, nil
 			}
 			if page-firstPage+1 == changesMaxPages {
@@ -327,7 +374,7 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 				// day. An out-of-range page alone cannot confirm shrinkage.
 				first, err := readPage(day, day, 1)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, hole, err
 				}
 				if first.TotalPages < total {
 					firstPage, total, replay = 1, 0, first
@@ -336,10 +383,10 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 		}
 		next, err := readWindow(day, day, firstPage, total, replay)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, hole, err
 		}
 		if next != nil {
-			return ids, next, nil
+			return ids, next, hole, nil
 		}
 		since = day.AddDate(0, 0, 1)
 	}
@@ -351,14 +398,14 @@ func (c *Catalog) changedIDs(ctx context.Context, src changesSource, tv bool, si
 		}
 		next, err := readWindow(start, end, 1, 0, nil)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, hole, err
 		}
 		if next != nil {
-			return ids, next, nil
+			return ids, next, hole, nil
 		}
 		start = end.AddDate(0, 0, 1)
 	}
-	return ids, nil, nil
+	return ids, nil, hole, nil
 }
 
 // refreshChanged refetches the changed ids the mirror holds.

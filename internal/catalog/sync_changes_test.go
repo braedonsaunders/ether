@@ -85,7 +85,7 @@ func TestChangeFeedSplitsBeforePageLimit(t *testing.T) {
 		t.Fatalf("unexpected request %s..%s page %d", lo, hi, page)
 		return nil, nil
 	})
-	ids, next, err := c.changedIDs(t.Context(), src, true, start, end, nil)
+	ids, next, _, err := c.changedIDs(t.Context(), src, true, start, end, nil)
 	if err != nil || next != nil || len(ids) != 1001 {
 		t.Fatalf("got %d IDs, next %+v, err %v", len(ids), next, err)
 	}
@@ -115,9 +115,64 @@ func TestChangeFeedKeepsOtherPageFailuresRetryable(t *testing.T) {
 			}
 			return changesPage(page, 600, int64(page)), nil
 		})
-		ids, next, err := c.changedIDs(t.Context(), src, false, day, day, nil)
+		ids, next, _, err := c.changedIDs(t.Context(), src, false, day, day, nil)
 		if !errors.Is(err, tc.err) || next != nil || len(ids) != 0 {
 			t.Fatalf("page %d error %v returned %d IDs, next %+v, err %v", tc.page, tc.err, len(ids), next, err)
 		}
+	}
+}
+
+// TMDB answers some of the pages it announces with nothing (#2020). Those at the end are
+// the end of the list. One in the middle keeps what is there, and its day is read once
+// more. None of them ends the sync, only a missing beginning does.
+func TestChangeFeedTakesEmptyPages(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	yesterday := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	today, since := yesterday.AddDate(0, 0, 1), yesterday.AddDate(0, 0, -3)
+	for _, tc := range []struct {
+		name     string
+		empty    func(page int) bool
+		total    func(page int) int
+		ids      int
+		requests int
+		day      time.Time // the next pass begins here; zero: nothing is saved
+	}{
+		{"the last pages", func(p int) bool { return p >= 17 }, func(int) int { return 19 }, 16, 19, today},
+		{"most of them", func(p int) bool { return p >= 35 }, func(int) int { return 85 }, 34, 38, today},
+		{"fewer than at first", func(p int) bool { return p > 31 }, func(p int) int { return 33 - p/20 }, 31, 33, today},
+		{"one in the middle", func(p int) bool { return p == 7 }, func(int) int { return 12 }, 11, 12, yesterday},
+		{"many in the middle", func(p int) bool { return p > 3 && p < 40 }, func(int) int { return 40 }, 4, 41, yesterday},
+		{"the first", func(p int) bool { return p == 1 }, func(int) int { return 12 }, 0, 1, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dayKey, stateKey := "test_day "+tc.name, "test_state "+tc.name
+			if err := c.setMeta(t.Context(), dayKey, since.Format(time.DateOnly)); err != nil {
+				t.Fatal(err)
+			}
+			requests := 0
+			src := changesPageFunc(func(_, _ time.Time, page int) (*tmdb.Paged[tmdb.ChangedID], error) {
+				requests++
+				res := changesPage(page, tc.total(page), int64(page))
+				if tc.empty(page) {
+					res.Results = nil
+				}
+				return res, nil
+			})
+			read := 0
+			err := c.syncChangeFeed(t.Context(), src, false, today, dayKey, stateKey, func(_ context.Context, ids []int64) (refreshResult, error) {
+				read = len(ids)
+				return nil, nil
+			})
+			if want := tc.day.IsZero(); (err != nil) != want || read != tc.ids || requests != tc.requests {
+				t.Fatalf("%d IDs of %d requests, %v", read, requests, err)
+			}
+			want := tc.day
+			if want.IsZero() {
+				want = since
+			}
+			if got := c.getMeta(t.Context(), dayKey); got != want.Format(time.DateOnly) {
+				t.Fatalf("the next pass begins on %s, not on %s", got, want.Format(time.DateOnly))
+			}
+		})
 	}
 }
