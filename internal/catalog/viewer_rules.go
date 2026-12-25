@@ -429,6 +429,29 @@ func (c *Catalog) VisibleForViewerContext(ctx context.Context, u *core.User, t *
 		c.arrLibraryDownloadedForViewer(ctx, t.Key, u)
 }
 
+// RulesAllow asks what VisibleForViewerContext does but for the digital release date: the
+// rules of the catalogue, the server's or the viewer's own, for a title that can be
+// opened directly.
+func (c *Catalog) RulesAllow(ctx context.Context, u *core.User, t *core.Title) bool {
+	if t == nil || t.Adult {
+		return false
+	}
+	var id int64
+	if u != nil {
+		id = u.ID
+	}
+	if !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
+		return true
+	}
+	policy := c.viewerFilter(id, true)
+	strict := c.strictViewer(id, userRestricted(u))
+	if c.strictOwnedVisible(ctx, policy, strict, t) {
+		return true
+	}
+	arrPolicy, _ := policy.ForArrLibrary()
+	return arrPolicy != policy && c.strictOwnedVisible(ctx, arrPolicy, strict, t) && c.arrLibraryDownloadedForViewer(ctx, t.Key, u)
+}
+
 func (c *Catalog) VisibleForLibraryContext(ctx context.Context, f core.Filter, u *core.User, t *core.Title) bool {
 	var id int64
 	if u != nil {
