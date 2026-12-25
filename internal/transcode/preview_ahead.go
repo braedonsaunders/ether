@@ -69,7 +69,6 @@ type previewAhead struct {
 	titles  map[string]*aheadTitle
 	parting map[string]*thumbEntry // out of memory but for frames that are not on disk yet
 	working bool
-	barred  bool // the service has a frame that it may not be asked for now; the worker's own
 	turns   uint64
 	key     string             // the title in work, which stays in memory
 	spare   bool               // the frame in work comes from the title's service
@@ -238,12 +237,13 @@ func (t *Thumbnails) makeAhead() {
 			t.restAhead(left)
 			continue
 		}
-		t.ahead.barred = false
-		took, made := time.Duration(0), false
+		took, made, barred := time.Duration(0), false, false
 		for _, key := range keys {
-			if took, made = t.aheadFrame(key); made {
+			var wait bool
+			if took, made, wait = t.aheadFrame(key); made {
 				break
 			}
+			barred = barred || wait
 		}
 		if made {
 			rested = time.Now().Add(aheadRest * took)
@@ -252,7 +252,7 @@ func (t *Thumbnails) makeAhead() {
 		if t.ahead.Idle != nil {
 			t.ahead.Idle()
 		}
-		if t.ahead.barred {
+		if barred {
 			t.restAhead(aheadLeave)
 		} else {
 			t.restAhead(aheadIdle)
@@ -424,15 +424,16 @@ func (t *Thumbnails) heldWork(key string, title *aheadTitle, v aheadViewer) *ahe
 }
 
 // spareWork finds a frame that the title's service may be asked for now. Any
-// of the viewers will do, as long as the play is well.
-func (t *Thumbnails) spareWork(key string, title *aheadTitle, viewers []aheadViewer) *aheadWork {
+// of the viewers will do, as long as the play is well. barred reports one that
+// it may not be asked for just now.
+func (t *Thumbnails) spareWork(key string, title *aheadTitle, viewers []aheadViewer) (work *aheadWork, barred bool) {
 	t.mu.Lock()
 	on, spacing := t.wholeOnLocked() && title.spareFailed < aheadGiveUp, t.ahead.WholeFilm
 	entry := t.entries[key]
 	restored := entry != nil && entry.previewRestored
 	t.mu.Unlock()
 	if !on {
-		return nil
+		return nil, false
 	}
 	for _, v := range viewers {
 		missing := func() []time.Duration {
@@ -447,7 +448,7 @@ func (t *Thumbnails) spareWork(key string, title *aheadTitle, viewers []aheadVie
 		}
 		if !now || !t.ahead.MayWork(v.src.Info.Video()) {
 			// That changes soon. What is on disk may be all there is to make.
-			t.ahead.barred = t.ahead.barred || restored
+			barred = restored
 			continue
 		}
 		return &aheadWork{aheadViewer: v, spare: true, pick: func() (time.Duration, bool) {
@@ -460,42 +461,43 @@ func (t *Thumbnails) spareWork(key string, title *aheadTitle, viewers []aheadVie
 			return slices.MinFunc(missing, func(a, b time.Duration) int { return cmp.Compare(title.asked[a], title.asked[b]) }), true
 		}, open: func(ctx context.Context, at time.Duration) (string, func(), bool, error) {
 			return t.ahead.SpareInput(ctx, v.src.InputURL, at)
-		}}
+		}}, barred
 	}
-	return nil
+	return nil, barred
 }
 
 // aheadFrame makes one frame of a title, from what is here if there is one.
-// ok is false when there was nothing to do, or no leave to do it.
-func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
+// ok is false when there was nothing to do, or no leave to do it. barred is as
+// for spareWork.
+func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok, barred bool) {
 	t.mu.Lock()
 	title, asked := t.ahead.titles[key], len(t.running) > 0
 	if title == nil || title.left || asked || title.failed >= aheadGiveUp && !title.worked {
 		t.mu.Unlock()
-		return 0, false
+		return 0, false, false
 	}
 	viewers := slices.Clone(title.viewers)
 	t.mu.Unlock()
 	viewers = slices.DeleteFunc(viewers, func(v aheadViewer) bool { return !t.aheadCurrent(key, title, v.src) })
 	if len(viewers) == 0 {
-		return 0, false
+		return 0, false, false
 	}
 	info := viewers[0].src.Info
 	if info.KeyframesSource == "" || info.KeyframesSource == core.KeyframeIndexMP4STSS && indexedPreviewVideo(info) == nil {
-		return 0, false // only a seek in the container could make these
+		return 0, false, false // only a seek in the container could make these
 	}
 	work := t.heldWork(key, title, viewers[0])
 	if work == nil {
-		work = t.spareWork(key, title, viewers)
+		work, barred = t.spareWork(key, title, viewers)
 	}
 	if work == nil {
-		return 0, false
+		return 0, false, barred
 	}
 	// Only now the title takes a place in memory.
 	src := work.src
 	ctx, done, ok := t.claimAhead(key, src.Info.Duration, work.spare)
 	if !ok {
-		return 0, false
+		return 0, false, barred
 	}
 	defer done()
 	video := src.Info.Video()
@@ -504,11 +506,11 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 	restored := t.entries[key].previewRestored
 	t.mu.Unlock()
 	if !restored && !t.restorePreview(key, toneMapped) {
-		return 0, false
+		return 0, false, barred
 	}
 	at, ok := work.pick() // some may have been on disk
 	if !ok || !t.ahead.MayWork(video) {
-		return 0, false
+		return 0, false, barred
 	}
 	ctx, stop := t.watchAhead(ctx, video)
 	defer stop()
@@ -520,17 +522,16 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 			title.asked[at]++
 			t.mu.Unlock()
 		}
-		t.ahead.barred = work.spare
-		return 0, false // it gave way, and may try again
+		return 0, false, work.spare // it gave way, and may try again
 	}
 	if len(frame) == 0 && !work.spare {
 		// What is no longer here says nothing about the frame.
 		if held, _ := t.ahead.Held(src.InputURL); held == nil || !held(at) {
-			return took, true
+			return took, true, false
 		}
 	}
 	t.publishAhead(key, title, src.Info, at, frame, toneMapped, work.spare)
-	return took, true
+	return took, true, false
 }
 
 // aheadCurrent forgets a viewer whose source is gone. With the last one the

@@ -20,7 +20,6 @@ type wholeRig struct {
 	never  bool            // the source has no spare reads
 	answer func(ctx context.Context, at time.Duration) (asked bool, err error)
 	from   []string // whose link each frame came through
-	leaves int      // questions whether the service may be asked
 }
 
 func inWholeBubble(t *testing.T, nearby time.Duration, test func(*testing.T, *wholeRig)) {
@@ -31,7 +30,6 @@ func inWholeBubble(t *testing.T, nearby time.Duration, test func(*testing.T, *wh
 		o.Ahead.SpareReady = func(input string) (now, ever bool) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.leaves++
 			return !w.never && !w.busy[strings.TrimPrefix(input, "http://127.0.0.1/")], !w.never
 		}
 		o.Ahead.SpareInput = func(ctx context.Context, input string, at time.Duration) (string, func(), bool, error) {
