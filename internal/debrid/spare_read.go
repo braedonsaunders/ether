@@ -39,9 +39,9 @@ const (
 	// So many places stay with the plays beside a spare read: a play can send
 	// one more request, and a hedge.
 	spareRoom = 2
-	// TorBox spaces the requests to a host after so many in a minute, and shuts
-	// everybody out for an hour after too many. Half of the free ones stay.
-	spareTorBoxRequests = torBoxFreeRequests / 2
+	// TorBox shuts everybody out for an hour after 300 requests in a minute.
+	// Plays send 270 at most, and only below this number a spare read begins.
+	spareTorBoxRequests = 120
 )
 
 type spareReads struct {
@@ -271,7 +271,7 @@ func (e *Engine) spareHost(provider, raw string) bool {
 // spareRoomAt reports that a request to the host of raw would find its place.
 func (e *Engine) spareRoomAt(provider, raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || e.torBoxMedia.lately(torBoxMediaHostKey(u)) > spareTorBoxRequests {
+	if err != nil || u.Host == "" || e.torBoxMedia.lately(torBoxMediaHostKey(u)) >= spareTorBoxRequests {
 		return false
 	}
 	_, ok := e.spareSlot(dialAddr(raw), e.mediaRoute(provider), false)

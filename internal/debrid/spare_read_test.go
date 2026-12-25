@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
@@ -392,7 +393,7 @@ func TestSpareReadStaysAway(t *testing.T) {
 		"many requests to TorBox": func(r *spareRig, p Payload) {
 			u, _ := url.Parse(p.URL)
 			h := &torBoxMediaHost{changed: make(chan struct{})}
-			for range spareTorBoxRequests + 1 {
+			for range spareTorBoxRequests {
 				h.noteSent(&http.Request{}, time.Now())
 			}
 			r.eng.torBoxMedia.hosts = map[string]*torBoxMediaHost{torBoxMediaHostKey(u): h}
@@ -790,6 +791,60 @@ func TestSpareReadFollowsNoRedirectToATroubledHost(t *testing.T) {
 		if r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()) {
 			t.Errorf("troubled %v: spare reads pause", troubled)
 		}
+	}
+}
+
+// TorBox counts all requests of a minute. Plays wait for their gap after as many
+// of their own as without spare reads, and spare reads stay away when there are
+// many of any kind.
+func TestSpareReadsInTorBoxMinute(t *testing.T) {
+	const host = "nexus-001.wnam.tb-cdn.io"
+	for _, c := range []struct {
+		plays, spare int
+		gap          bool // before the next request of a play
+		begins       bool // a spare read
+	}{
+		{0, 0, false, true}, {29, 0, false, true}, {30, 0, false, true}, {31, 0, true, true}, {119, 0, true, true}, {120, 0, true, false},
+		{0, 12, false, true}, {29, 12, false, true}, {30, 12, false, true}, {31, 12, true, true}, {107, 12, true, true}, {108, 12, true, false}, {119, 12, true, false}, {120, 12, true, false},
+	} {
+		t.Run(fmt.Sprintf("%d and %d spare", c.plays, c.spare), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				limit := newConnCap(4)
+				e := &Engine{limit: limit, gate: newHostGate(limit), providerMedia: newProviderMediaBudget(), now: time.Now}
+				play, _ := http.NewRequest(http.MethodGet, "https://"+host+"/film", nil)
+				spare := play.WithContext(context.WithValue(t.Context(), spareReadKey{}, &spareLease{}))
+				ask := func() time.Duration {
+					began := time.Now()
+					if _, err := e.torBoxMedia.admit(play, host, "", time.Now); err != nil {
+						t.Fatal(err)
+					}
+					return time.Since(began)
+				}
+				for range c.spare {
+					e.torBoxMedia.noteSpare(host, spare)
+				}
+				for range c.plays {
+					ask()
+				}
+				if n := e.torBoxMedia.lately(host); n != c.plays+c.spare {
+					t.Fatalf("%d requests in the minute", n)
+				}
+				if got := e.spareRoomAt("", "https://"+host+"/film"); got != c.begins {
+					t.Errorf("a spare read begins: %v, want %v", got, c.begins)
+				}
+				want := time.Duration(0)
+				if c.gap {
+					want = torBoxRequestGap
+				}
+				if got := ask(); got != want {
+					t.Errorf("the next request of a play waits %v, want %v", got, want)
+				}
+				time.Sleep(torBoxRequestWindow)
+				if !e.spareRoomAt("", "https://"+host+"/film") || ask() != 0 {
+					t.Error("not forgotten after a minute")
+				}
+			})
+		})
 	}
 }
 
