@@ -70,6 +70,7 @@ type Preview struct {
 	ReviewFingerprint    string   `json:"reviewFingerprint"`
 	NeedsViewers         bool     `json:"needsViewers"`
 	NeedsFolders         bool     `json:"needsFolders"`
+	NeedsLiveTVSources   bool     `json:"needsLiveTVSources,omitempty"`
 	NeedsOperatorHosts   bool     `json:"needsOperatorHosts,omitempty"`
 	LocalHosts           []string `json:"localHosts,omitempty"`
 	PendingOperatorHosts []string `json:"pendingOperatorHosts,omitempty"`
@@ -742,6 +743,7 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 	p.ListItems = m.ListItemsGrant(man.ID, man)
 	p.DurableQuota = m.grantedDurableQuota(man)
 	p.PermissionLines, p.NeedsViewers, p.NeedsFolders = PermissionSheet(man)
+	p.NeedsLiveTVSources = DeclaresLiveTVRead(man)
 	p.LocalHosts = DeclaredLocalHosts(man)
 	if err := p.resolve(); err != nil {
 		return nil, err

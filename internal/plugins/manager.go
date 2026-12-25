@@ -104,6 +104,10 @@ type Backends struct {
 	AIComplete func(ctx context.Context, req AICompleteBackendRequest) (string, error)
 	// MediaProbe probes container metadata for a PlayableSource (#712).
 	MediaProbe func(ctx context.Context, pluginID string, src core.PlayableSource) (core.MediaProbeResult, error)
+	// LiveTVSources and LiveTVChannels expose sanitized metadata and opaque
+	// stream references for owner-granted IPTV sources.
+	LiveTVSources  func(ctx context.Context, sourceIDs []string, includeAdult bool) ([]GrantedLiveTVSource, error)
+	LiveTVChannels func(ctx context.Context, sourceID string, includeAdult bool, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error)
 }
 
 // Deps are the plugin host's explicit dependencies.
@@ -552,6 +556,9 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 		}
 		g.OperatorHosts = normalized
 	}
+	if g.LiveTVSources != nil {
+		g.LiveTVSources = normalizeGrantIDs(g.LiveTVSources)
+	}
 	dropped, err := m.store.saveGrants(ctx, r, &g, r.Manifest, false, nil)
 	if err != nil {
 		return err
@@ -567,6 +574,46 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 
 // HostFor returns the host-services handle for one plugin (SPEC §5.1.5).
 func (m *Manager) HostFor(pluginID string) Host { return &host{m: m, plugin: pluginID} }
+
+// LiveTVGrantFor reports whether pluginID is currently enabled, declares
+// permissions.livetv: "read", has not had "livetv" revoked, and holds an
+// active owner grant for sourceID, along with whether the owner allowed adult
+// channels for this plugin.
+func (m *Manager) LiveTVGrantFor(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool) {
+	sourceID = strings.TrimSpace(sourceID)
+	if m == nil || pluginID == "" || sourceID == "" || m.settingsQuarantined(pluginID) {
+		return false, false
+	}
+	r, g, err := m.store.hostAccess(ctx, pluginID)
+	if err != nil || !r.Enabled || !DeclaresLiveTVRead(r.Manifest) || g.revoked("livetv") {
+		return false, false
+	}
+	if !g.liveTVSourceGranted(sourceID) {
+		return false, false
+	}
+	return true, g.liveTVIncludeAdult()
+}
+
+// AllowsLiveTVSource reports whether pluginID holds an active owner grant for
+// sourceID.
+func (m *Manager) AllowsLiveTVSource(ctx context.Context, pluginID, sourceID string) bool {
+	allowed, _ := m.LiveTVGrantFor(ctx, pluginID, sourceID)
+	return allowed
+}
+
+func normalizeGrantIDs(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		clean := strings.TrimSpace(raw)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
+}
 
 // TextResolver resolves a plugin string for a locale, falling back to en.
 func (m *Manager) TextResolver() extend.TextResolver {

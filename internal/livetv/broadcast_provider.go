@@ -861,12 +861,8 @@ func (s *Service) linkSteadySource(ctx context.Context, c Channel, src StreamSou
 }
 
 func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src StreamSource, reservation string, lead time.Duration, direct *directStreamState, cached *cachedManifest, admission context.Context) (*steadyLink, error) {
-	account := providerSourceID(c, src)
-	release, err := s.trackBroadcastProvider(account, c.ID, reservation)
-	if err != nil {
-		return nil, err
-	}
 	var ss *session
+	var release func()
 	linked := false
 	defer func() {
 		if !linked {
@@ -874,7 +870,9 @@ func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src 
 				s.revokeInput(ss)
 				ss.cancel()
 			}
-			release()
+			if release != nil {
+				release()
+			}
 		}
 	}()
 	var resolved string
@@ -909,6 +907,12 @@ func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src 
 		if cached != nil && cached.isMaster && cached.raw == resolved {
 			manifest = cached
 		}
+	}
+	account := providerSourceID(c, src)
+	var err error
+	release, err = s.trackBroadcastProvider(account, c.ID, reservation)
+	if err != nil {
+		return nil, err
 	}
 	inputCtx, cancel := context.WithCancel(s.serviceContext())
 	ss = &session{ctx: inputCtx, cancel: cancel, info: SessionInfo{ID: reservation, Channel: c}, ephemeral: ephemeral, direct: direct, sniffedManifest: manifest, inputSource: src, inputURL: resolved, inputHeaders: headers}

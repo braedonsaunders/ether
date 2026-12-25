@@ -12,6 +12,7 @@ import { ApiError, apiFetch, errorMessage } from "../../../lib/api";
 import { SchemaGroups } from "../../settings/SchemaForm";
 import {
   FolderGrantsPicker,
+  LiveTVSourceGrantsPicker,
   LocalHostGrantsPicker,
   OperatorHostGrantsPicker,
   ViewerGrantsPicker,
@@ -125,6 +126,9 @@ export function PluginSetup({
           ? { status: "ok", durationMs: Date.now() - started, message: res.message }
           : { status: "fail", message: res.message || t("Test failed") },
       );
+      if (res.ok) {
+        setOptions(await loadPluginStaticOptions(id, schema, locale));
+      }
       await onDetail();
     } catch (e) {
       setTest({ status: "fail", message: errorMessage(e) });
@@ -139,6 +143,7 @@ export function PluginSetup({
         method: "PUT",
         body: JSON.stringify(next),
       });
+      setOptions(await loadPluginStaticOptions(id, schema, locale));
       await onDetail();
       toast.success(t("Access updated"));
       onChanged();
@@ -171,7 +176,10 @@ export function PluginSetup({
   const grants = detail.permissions.grants ?? {};
   const revoked = new Set(grants.revoked ?? []);
   const grantItems = buildGrantItems(detail).filter((g) => g.revocable);
-  const access = detail.permissions.needsViewers || detail.permissions.needsFolders;
+  const access =
+    detail.permissions.needsViewers ||
+    detail.permissions.needsFolders ||
+    detail.permissions.needsLiveTVSources;
   const showOperatorHosts =
     detail.permissions.needsOperatorHosts || (grants.operatorHosts?.length ?? 0) > 0;
   const canReachLocalHosts = detail.manifest.ether?.runtime?.kind !== "data";
@@ -264,6 +272,16 @@ export function PluginSetup({
             <FolderGrantsPicker
               value={grants.folders ?? []}
               onChange={(f) => void updateGrants({ ...grants, folders: f })}
+            />
+          ) : null}
+          {detail.permissions.needsLiveTVSources ? (
+            <LiveTVSourceGrantsPicker
+              value={grants.livetvSources ?? []}
+              onChange={(livetvSources) => void updateGrants({ ...grants, livetvSources })}
+              includeAdult={Boolean(grants.livetvIncludeAdult)}
+              onChangeIncludeAdult={(livetvIncludeAdult) =>
+                void updateGrants({ ...grants, livetvIncludeAdult })
+              }
             />
           ) : null}
           {showOperatorHosts ? (
