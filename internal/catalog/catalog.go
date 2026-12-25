@@ -251,6 +251,7 @@ type Catalog struct {
 	tallySnapshot         tallySnapshot    // guarded by cacheMu
 	localMediaNodeID      string
 	ownerCollectionLabels bool
+	commonWordTitles      int // see minCommonWordTitles
 	libraryMembership     libraryMembershipCache
 	networkPresenceMemo   networkPresenceCache
 	playbackPins          atomic.Pointer[func(core.RatingKey) bool]

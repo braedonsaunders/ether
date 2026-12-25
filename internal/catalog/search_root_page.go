@@ -585,7 +585,14 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			return page, err
 		}
 	}
-	if frequency.coverage == "" || len(frequency.extras) > 0 || len(pluginRanks) > 0 {
+	if frequency.coverage == "" && episodeParents.sql == "" && len(keys) == 0 && anchor == 0 {
+		perftrace.CatalogueBranchPhase(ctx, "frequency_total")
+		frequency, err = c.readCommonWordTotal(ctx, countArms, liveRanks, filters, postingPolicy, postingPolicyArgs, &page)
+		if err != nil {
+			return page, err
+		}
+	}
+	if frequency.coverage == "" || len(frequency.extras) > 0 || credits != "" || len(pluginRanks) > 0 {
 		perftrace.CatalogueBranchPhase(ctx, "exact_total")
 		if frequency.coverage != "" {
 			// Keep covered keys in the extras: a franchise may supply
