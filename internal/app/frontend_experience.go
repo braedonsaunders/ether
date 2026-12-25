@@ -1524,7 +1524,7 @@ func (s *surfaceExperience) ItemArtworkPage(ctx context.Context, viewer *core.Vi
 				}
 			}
 			if len(pluginMembers) > 0 && s.pluginLibs != nil {
-				pivs, err := s.pluginLibs.ItemsMany(core.WithNoContainerExpand(ctx), pluginMembers)
+				pivs, err := s.pluginLibs.ItemsMany(core.WithPluginDiscovery(core.WithNoContainerExpand(ctx)), pluginMembers)
 				if err == nil {
 					titles := make(map[core.RatingKey]*core.Title, len(pluginMembers))
 					for _, key := range pluginMembers {
