@@ -527,9 +527,11 @@ func TestURIPath(t *testing.T) {
 }
 
 func TestPhotoTranscode(t *testing.T) {
-	var hits atomic.Int32
+	var brad atomic.Int32 // Ether also reads the backdrop, for its colours, when it likes
 	tmdb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/brad.jpg") {
+			brad.Add(1)
+		}
 		if strings.Contains(r.URL.Path, "missing") {
 			http.NotFound(w, r)
 			return
@@ -561,10 +563,9 @@ func TestPhotoTranscode(t *testing.T) {
 		t.Fatalf("tmdb url: %q", rec.Body.String())
 	}
 	// Cached.
-	before := hits.Load()
 	f.get(t, "/photo/:/transcode?width=180&url="+urlEsc(tmdb.URL+"/t/p/original/brad.jpg"))
-	if hits.Load() != before {
-		t.Fatal("not cached")
+	if n := brad.Load(); n != 1 {
+		t.Fatalf("fetched %d times", n)
 	}
 	// Not an open proxy.
 	if rec := f.get(t, "/photo/:/transcode?url="+urlEsc("http://169.254.169.254/latest/meta-data")); rec.Code != http.StatusForbidden {
