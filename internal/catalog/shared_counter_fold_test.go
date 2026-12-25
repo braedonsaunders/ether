@@ -215,13 +215,20 @@ func assertCountersExact(t *testing.T, c *Catalog, before counterRead, movies in
 	if store.DialectOf(c.db) != store.Postgres {
 		return
 	}
+	// The catalogue folds behind its writers too. Rows that such a fold has in its hands
+	// are passed over by ours, and are gone when it commits.
 	for _, queue := range []string{"catalog_section_hub_pending", "catalog_search_frequency_delta"} {
-		var left int
-		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+queue).Scan(&left); err != nil {
-			t.Fatal(err)
-		}
-		if left != 0 {
-			t.Fatalf("%d committed rows left in %s after the folds", left, queue)
+		for deadline := time.Now().Add(time.Minute); ; time.Sleep(10 * time.Millisecond) {
+			var left int
+			if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+queue).Scan(&left); err != nil {
+				t.Fatal(err)
+			}
+			if left == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d committed rows left in %s after the folds", left, queue)
+			}
 		}
 	}
 	// Spellings follow the folded counts exactly.
