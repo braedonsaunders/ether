@@ -254,6 +254,17 @@ func (s *StreamSources) HasTorrentIndexer() bool {
 	return s.HasEnabledPlugins(ctx)
 }
 
+// Serves reports whether p leaves anybody to ask, and anybody who can return
+// torrents. Plugins are among the wrapped indexer's rows.
+func (s *StreamSources) Serves(p *core.SourcePolicy) (anyone, torrents bool) {
+	if l, ok := s.inner.(interface {
+		Serves(*core.SourcePolicy) (bool, bool)
+	}); ok {
+		return l.Serves(p)
+	}
+	return true, true
+}
+
 // ResolveTorrent implements debrid.TorrentResolver.
 func (s *StreamSources) ResolveTorrent(ctx context.Context, r core.Release) (core.Release, error) {
 	if r.InfoHash != "" {
@@ -370,6 +381,7 @@ func (s *StreamSources) LocalFileReleases(ctx context.Context, req core.SearchRe
 	if req.AttachedOnly {
 		return files, manualErr == nil && ctx.Err() == nil
 	}
+	req.Sources = nil // a file of the owner's is there already
 	ids, complete := s.folderPluginIDs(ctx)
 	complete = complete && manualErr == nil
 	if len(ids) == 0 {
@@ -1068,21 +1080,29 @@ func (s *StreamSources) spendSearch(ctx context.Context, rec plugins.Record, res
 	s.mu.Lock()
 	now := s.now()
 	u := s.usageForLocked(rec.ID)
-	full := func(times []time.Time, pending, share int) bool {
+	full := func(times []time.Time, pending, share, day int) bool {
 		hourly := countSince(times, now.Add(-time.Hour)) + pending
 		return lim.SearchPerHour > 0 && hourly >= lim.SearchPerHour/share ||
 			lim.Searches > 0 && hourly >= lim.Searches/share ||
-			lim.DailySearches > 0 && len(times)+pending >= lim.DailySearches/share
+			lim.DailySearches > 0 && len(times)+pending >= day
 	}
 	u.searchTimes = pruneTimes(u.searchTimes, now.Add(-24*time.Hour))
 	u.keepSearchTimes = pruneTimes(u.keepSearchTimes, now.Add(-24*time.Hour))
-	if full(u.searchTimes, u.pendingSearches, 1) {
+	if full(u.searchTimes, u.pendingSearches, 1, lim.DailySearches) {
 		s.mu.Unlock()
 		return core.ErrBudgetExhausted
 	}
-	if keep && full(u.keepSearchTimes, u.pendingKeep, 2) {
-		// Only Keep's half is spent; playback is still answered.
-		until := keepHalfFreeAt(u.keepSearchTimes, lim, now)
+	day := lim.DailySearches / 2
+	if core.FewRequests(ctx) {
+		if day = lim.DailySearches / 4; day == 0 && lim.DailySearches > 0 {
+			// Its share is nothing on any day.
+			s.mu.Unlock()
+			return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: core.ErrBudgetExhausted}
+		}
+	}
+	if keep && full(u.keepSearchTimes, u.pendingKeep, 2, day) {
+		// Only Keep's share is spent; playback is still answered.
+		until := keepShareFreeAt(u.keepSearchTimes, lim, day, now)
 		s.mu.Unlock()
 		return &core.KeepShareError{Kind: core.KeepCoverageSourceShare, Until: until, Err: core.ErrBudgetExhausted}
 	}
@@ -1175,14 +1195,13 @@ func parseLimits(man plugins.Manifest) sourceLimits {
 	return lim
 }
 
-// keepHalfFreeAt is when enough of Keep's searches leave their windows for
-// Keep's half of every declared limit to have room again; zero when that
-// cannot be told (searches still pending).
-func keepHalfFreeAt(times []time.Time, lim sourceLimits, now time.Time) time.Time {
+// keepShareFreeAt is when enough of Keep's searches leave their windows for
+// Keep's half of every hourly limit, and for day, its share of the daily one,
+// to have room again; zero when that cannot be told (searches still pending).
+func keepShareFreeAt(times []time.Time, lim sourceLimits, day int, now time.Time) time.Time {
 	var at time.Time
-	room := func(window time.Duration, limit int) {
-		half := limit / 2
-		if half <= 0 {
+	room := func(window time.Duration, share int) {
+		if share <= 0 {
 			return
 		}
 		var in []time.Time
@@ -1191,18 +1210,18 @@ func keepHalfFreeAt(times []time.Time, lim sourceLimits, now time.Time) time.Tim
 				in = append(in, t)
 			}
 		}
-		if len(in) < half {
+		if len(in) < share {
 			return
 		}
 		slices.SortFunc(in, func(a, b time.Time) int { return a.Compare(b) })
 		// The window counts a search until strictly after it has aged out.
-		if free := in[len(in)-half].Add(window + time.Second); free.After(at) {
+		if free := in[len(in)-share].Add(window + time.Second); free.After(at) {
 			at = free
 		}
 	}
-	room(time.Hour, lim.SearchPerHour)
-	room(time.Hour, lim.Searches)
-	room(24*time.Hour, lim.DailySearches)
+	room(time.Hour, lim.SearchPerHour/2)
+	room(time.Hour, lim.Searches/2)
+	room(24*time.Hour, day)
 	return at
 }
 

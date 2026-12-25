@@ -39,6 +39,8 @@ export interface Indexer {
   dailyLimit: number;
   unlimitedDailyLimit?: boolean;
   dailyGrabs: number;
+  /** Keep's NZB downloads per day where unlimitedDailyLimit is set and no download limit is known; 0 or omitted = 100. */
+  keepDailyGrabs?: number;
   /** Per-request HTTP timeout in seconds; 0 or omitted uses the automatic default (30s, or 60s for Prowlarr). */
   timeoutSeconds?: number;
   prowlarrImport?: ProwlarrImportProvenance;
@@ -57,6 +59,8 @@ export interface Indexer {
   kind?: IndexerKind | "";
   /** Keep a Stremio add-on's own result order instead of profile re-ranking. */
   useAddonOrder?: boolean;
+  /** Only the quality profiles and the Keep setting that name it may ask it. */
+  onlyWhereChosen?: boolean;
   /** Installed definition id of a built-in site. */
   definition?: string;
   /** A built-in site's setting values by name. */
@@ -465,8 +469,23 @@ export interface ConfigResponse {
   streamLimit?: { effective: number; usenetConnections: number };
 }
 
+/** Where releases may come from; without a field nothing is left out. */
+export interface ReleaseSources {
+  from?: "debrid" | "usenet";
+  /** The ids of the only indexers that may be asked. */
+  indexers?: string[];
+}
+
+/** One version the household keeps; "household" is the one every kept title has. */
+export interface KeepVersion {
+  id: string;
+  /** Where its copies come from, within what the title's profile allows. */
+  sources?: ReleaseSources | null;
+}
+
 export interface EtherConfig {
   mediux?: { disabled: boolean };
+  keep?: { enabled: boolean; versions?: KeepVersion[] | null };
   prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,
@@ -663,6 +682,11 @@ export interface EtherConfig {
   };
   quality: {
     profiles: QualityProfile[] | null;
+    /**
+     * What the profiles that were renamed or removed lead to. A save adds the ones it takes
+     * away; the server gives kept titles the other name and says itself what was a rename.
+     */
+    formerProfiles?: { from: string; to: string; renamed?: boolean }[] | null;
     /** The ordered rule list: the only place that decides who gets which profile. */
     rules: QualityRule[] | null;
     /** The profile when no rule picks one. */
@@ -918,6 +942,19 @@ export interface QualityProfile {
   customFormatScores?: Record<string, number> | null;
   /** Releases whose custom formats score lower aren't played; null sets none. */
   minCustomFormatScore?: number | null;
+  /** When a kept title's copy is replaced by a better one; playing ignores it. */
+  upgrade?: ProfileUpgrade | null;
+  /** Where releases may come from, for everything that uses the profile. */
+  sources?: ReleaseSources | null;
+}
+
+/** What is absent has a default; false and 0 count as they are. */
+export interface ProfileUpgrade {
+  allowed?: boolean;
+  /** One of qualityOrder's qualities, for its whole item. */
+  untilQuality?: string;
+  untilScore?: number;
+  minScoreGain?: number;
 }
 
 /** One entry of a quality order: a quality, or a named group ranking equally. */

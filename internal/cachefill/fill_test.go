@@ -420,6 +420,24 @@ func TestShelfRotatesToNewHigherRankedTitles(t *testing.T) {
 		t.Fatal("rotation should not delete cached bytes")
 	}
 }
+
+// The copy a title is kept with lies in a part of its own. It is no overhead of the
+// source that is filled beside it.
+func TestFillBesideAKeptCopy(t *testing.T) {
+	m, _, eng, _ := harness(t)
+	for _, title := range m.deps.Catalog.(catalogFake).items {
+		if err := eng.cache.Put(fmt.Sprint(title.Key), core.PartSegment(1, 0), make([]byte, minOverhead+1<<20)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.pass(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s := m.Status(); s.Ready != 2 {
+		t.Fatalf("%+v", s)
+	}
+}
+
 func TestPauseSurvivesRestart(t *testing.T) {
 	m, _, eng, _ := harness(t)
 	if err := m.Pause(true); err != nil {

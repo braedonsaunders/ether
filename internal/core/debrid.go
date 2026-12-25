@@ -17,6 +17,14 @@ import (
 // leave (keep.DispatchSendBound).
 const DebridProviderTimeout = 45 * time.Second
 
+// KeepSendWindow is how long after a Keep add request the provider layer
+// refuses another Keep add of the same hash to the same provider (debrid's
+// send window: one provider operation and two one-minute list refreshes).
+// Keep sends a release again after an unconfirmed miss only from a reading
+// begun this long, plus keep.DispatchReadAfter, after the send, so a
+// restart that loses the in-memory guard cannot send inside it.
+const KeepSendWindow = 3 * time.Minute
+
 // Release protocols (Release.Protocol).
 const (
 	ProtocolUsenet  = ""        // the zero value: an NZB from a Newznab indexer
@@ -315,6 +323,36 @@ var ErrNoSources = fmt.Errorf("no indexers to search: %w", ErrNotAvailable)
 // Usenet provider) but no enabled indexer returns torrents (Torznab, a
 // Stremio addon or a torrent built-in site).
 var ErrNoTorrentSources = fmt.Errorf("debrid has no torrent indexer to search: %w", ErrNoSources)
+
+// SourcesError reports that a title has no copy where the settings say its releases
+// may come from (ReleaseSources and plain release rules). Nobody says that they leave
+// no source to ask at all, which is a matter of setup.
+type SourcesError struct {
+	Profile string
+	Nobody  bool
+}
+
+// SourcesNobodyMessage and SourcesNoCopyMessage are what the owner reads of a
+// SourcesError, SourcesViewerMessage is what a viewer does.
+const (
+	SourcesNobodyMessage = "No source is set up that the quality profile may use"
+	SourcesNoCopyMessage = "The sources that the quality profile may use have no copy"
+	SourcesViewerMessage = "No copy was found where this title may come from."
+)
+
+func (e *SourcesError) Error() string {
+	if e.Nobody {
+		return SourcesNobodyMessage
+	}
+	return SourcesNoCopyMessage
+}
+
+func (e *SourcesError) Unwrap() error {
+	if e.Nobody {
+		return ErrNoSources
+	}
+	return ErrNoCopyFound
+}
 
 // ErrDebridAuth is a debrid service rejecting the configured API key (or an
 // account that cannot use the API). A configuration problem, never a

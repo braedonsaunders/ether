@@ -239,10 +239,11 @@ func (p *torBox) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retEr
 		return nil, err
 	}
 	if core.KeepWork(ctx) && r.path == "/queued/getqueued" && status/100 == 2 {
-		if raw := bytes.TrimSpace(body); len(raw) == 0 || bytes.Equal(raw, []byte("null")) || bytes.Equal(raw, []byte("[]")) {
-			// An explicit empty queue; nil is kept for an envelope that
-			// carries no data field.
+		switch raw := bytes.TrimSpace(body); {
+		case bytes.Equal(raw, []byte("[]")):
 			return json.RawMessage("[]"), nil
+		case len(raw) == 0 || bytes.Equal(raw, []byte("null")):
+			return nil, nil // no queue in the answer: keepTorBoxQueue refuses it
 		}
 	}
 	var env tbEnvelope
@@ -606,6 +607,10 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/torrents/createtorrent", body: &body, ctype: mw.FormDataContentType(), reply: &reply})
 		createdBy = torBoxCreateAnswered(reply.header)
 		if errors.Is(err, errDuplicateTorrent) {
+			if kerr := keepUnnamed(ctx, err); kerr != nil {
+				att.fail(errDuplicateTorrent)
+				return nil, kerr
+			}
 			// The account may contain an item added by another app/node.
 			// Only this collision needs a fresh account-wide hash lookup;
 			// never identify it by a similar title or delete the existing item.
@@ -652,6 +657,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				return nil, fmt.Errorf("torbox: unreadable create answer: %w", ErrTransport)
 			}
 			tid, qid := tbID(out.TorrentID), tbID(out.QueuedID)
+			if keepSent(ctx) {
+				tid, qid = keepTBID(out.TorrentID), keepTBID(out.QueuedID)
+				if out.Hash != "" && !strings.EqualFold(out.Hash, req.InfoHash) {
+					tid, qid = "", "" // another torrent's
+				}
+			}
 			switch {
 			case (tid == "") == (qid == ""):
 				att.ack(claimAnswer{})
@@ -688,13 +699,20 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
 	}()
 	proved := !added
+	var unread error // the last answer of a Keep add that decided nothing
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
-		if t, err = p.torrent(ctx, id); err != nil {
+		var failed bool
+		unread = nil
+		if t, failed, err = p.addedTorrent(ctx, id, req.InfoHash); err != nil {
 			if errors.Is(err, ErrGone) {
 				p.forgetKnown(id)
 			}
-			if !added || !errors.Is(err, ErrGone) {
+			odd := errors.Is(err, errKeepLookupAnswer) || errors.Is(err, ErrListIncomplete)
+			if !added || !errors.Is(err, ErrGone) && !odd {
 				return nil, err
+			}
+			if odd {
+				unread = err // a new torrent may not be listed yet
 			}
 		} else {
 			created = created || added && !vetoed && t.createdSince(createdBy)
@@ -704,6 +722,10 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				proved = true
 				att.prove(t.createdProof(createdBy, vetoed))
 			}
+			if failed {
+				cleanup(reasonFailedTrial)
+				return nil, fmt.Errorf("torbox: torrent is %s: %w", t.DownloadState, errKeepItemFailed)
+			}
 			if t.DownloadPresent || t.DownloadFinished {
 				break
 			}
@@ -711,6 +733,9 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		if err = sleep(ctx, p.opts.PollInterval); err != nil {
 			return nil, err
 		}
+	}
+	if unread != nil {
+		return nil, unread
 	}
 	if t == nil || !(t.DownloadPresent || t.DownloadFinished) {
 		err := fmt.Errorf("torbox: torrent is not ready: %w", core.ErrNotCached)
@@ -721,6 +746,9 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 	}
 	files := make([]File, 0, len(t.Files))
 	for _, f := range t.Files {
+		if keepSent(ctx) && f.Zipped {
+			f.Size = 0 // as keepFiles gives it
+		}
 		files = append(files, File{ID: f.ID.String(), Path: f.Name, Size: f.Size, MIMEType: f.MIMEType})
 	}
 	// If TorBox already cached this 100+-file torrent as a single server-side
@@ -728,7 +756,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 	// requests (Central Directory + chosen member's Local File Header) so the
 	// named member can be streamed directly; fall back to errProviderZipped
 	// only when the zip or chosen member cannot be streamed (#667, #709).
-	if len(t.Files) == 1 && t.Files[0].Zipped {
+	if !keepSent(ctx) && len(t.Files) == 1 && t.Files[0].Zipped {
 		acq, err := p.acquireFromZip(ctx, req, id, t.Name, t.Files[0], files, added, cleanup)
 		if acq != nil {
 			acq.maybeHeld = added && !created
@@ -737,7 +765,9 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup(reasonFailedTrial)
+		if !keepUndecided(ctx, err) {
+			cleanup(reasonFailedTrial)
+		}
 		return nil, err
 	}
 	p.rememberKnown(req.InfoHash, id)
@@ -769,6 +799,11 @@ func (p *torBox) requestDL(ctx context.Context, torrentID, fileID string, size i
 		p.forgetKnown(torrentID)
 		return DirectLink{}, fmt.Errorf("torbox: requestdl returned no link: %w", ErrGone)
 	}
+	return p.directLink(link, size)
+}
+
+// directLink is TorBox's link answer without the account's token in it.
+func (p *torBox) directLink(link string, size int64) (DirectLink, error) {
 	dl := DirectLink{URL: link, Size: size, Expires: p.opts.Now().Add(torBoxLinkTTL)}
 	if providerCredentialEcho(p.key, link) && fixedAPIHost(p.opts.BaseURL) == fixedAPIHost(torBoxBase) {
 		if stripped, ok := torBoxTokenSlot(link, p.key, ""); ok && guardProviderURL(p.key, stripped, true) == nil {
@@ -783,6 +818,7 @@ func (p *torBox) requestDL(ctx context.Context, torrentID, fileID string, size i
 }
 
 func (p *torBox) Remove(ctx context.Context, torrentID string) error {
+	k := p.api.keepKnown() // before the request: this account's
 	if torrentID == "" {
 		return nil
 	}
@@ -796,6 +832,9 @@ func (p *torBox) Remove(ctx context.Context, torrentID string) error {
 	}
 	body, _ := json.Marshal(map[string]any{"torrent_id": idv, "operation": "delete"})
 	_, err = p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/controltorrent", body: bytes.NewReader(body), ctype: "application/json"})
+	if err == nil || errors.Is(err, ErrGone) {
+		k.forget(ObservedTorrent, torrentID, p.opts.Now())
+	}
 	return err
 }
 

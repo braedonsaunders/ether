@@ -395,7 +395,7 @@ func (s *Service) storedVerdicts(ctx context.Context, policy string, pairs []fee
 }
 
 // titleDigest covers the title facts release matching and the quality
-// policy read: identity, names, year and dates, runtime (size sanity),
+// policy read: identity, names (the season's too), year and dates, runtime (size sanity),
 // languages, genres and keywords (anime), countries and directors.
 // Popularity and artwork churn do not invalidate a verdict.
 func titleDigest(t *core.Title, now time.Time) string {
@@ -404,10 +404,10 @@ func titleDigest(t *core.Title, now time.Time) string {
 		directors[i] = d.Name
 	}
 	facts := []any{t.Key, t.Type, t.IDs, t.ShowKey, t.ShowIDs, t.ShowTitle, t.ShowOriginalTitle, t.ShowYear,
-		t.Season, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.PrimaryReleased, t.FirstPublicScreening, t.Runtime, t.Genres,
+		t.Season, t.SeasonTitle, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.EpisodeAirDate, t.PrimaryReleased, t.FirstPublicScreening, t.Runtime, t.Genres,
 		t.Keywords, t.AlternativeTitles, t.ShowAlternativeTitles, t.Countries, t.Language, directors}
 	if t.Type == core.TypeMovie {
-		facts = append(facts, releasepolicy.MoviePublicationFor(t, now))
+		facts = append(facts, t.EnglishTitle, releasepolicy.MoviePublicationFor(t, now))
 	}
 	b, _ := json.Marshal(facts)
 	sum := sha256.Sum256(b)

@@ -140,6 +140,9 @@ func (s *QualitySyncer) Sync(ctx context.Context) (QualitySyncReport, error) {
 		if len(plan.Skipped) > 0 {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: %s", prof.Name, skippedQualitiesWarning(plan.Skipped)))
 		}
+		if plan.CutoffWarning != "" {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: %s", prof.Name, plan.CutoffWarning))
+		}
 		if plan.MinimumWarning != "" {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: %s", prof.Name, plan.MinimumWarning))
 		}

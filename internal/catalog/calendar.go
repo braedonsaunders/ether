@@ -174,6 +174,20 @@ func (c *Catalog) ScheduledMovies(ctx context.Context, keys []core.RatingKey, fr
 	return c.scheduleEntries(ctx, items)
 }
 
+// MovieSchedules returns the given movies whatever their dates.
+func (c *Catalog) MovieSchedules(ctx context.Context, keys []core.RatingKey) ([]ScheduleEntry, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	member, args := c.keyMembership("key", false, keys)
+	items, err := c.scheduleRows(ctx, `SELECT `+titleCols+` FROM catalog_titles
+		WHERE type='movie' AND adult=0 AND `+member, args...)
+	if err != nil {
+		return nil, err
+	}
+	return c.scheduleEntries(ctx, items)
+}
+
 // PopularScheduledMovies returns the most popular mirrored movies released
 // in [from, until), most popular first.
 func (c *Catalog) PopularScheduledMovies(ctx context.Context, from, until time.Time, limit int) ([]ScheduleEntry, error) {
@@ -391,6 +405,9 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) (nex
 		return time.Time{}, nil
 	}
 
+	if show.TMDB() == 0 {
+		return time.Time{}, nil // TMDB does not have it
+	}
 	t, err := c.getShow(ctx, show.TMDB())
 	if err != nil {
 		return time.Time{}, err

@@ -370,8 +370,9 @@ func (c laneCache) Put(id string, seg int, data []byte) error {
 	if len(data)-tag == testBlock {
 		block = testBlock
 	}
+	at := int64(seg - core.PartSegment(core.SegmentPart(seg), 0))
 	for i, b := range data[tag:] {
-		if b != laneByte(int64(seg)*int64(block)+int64(i)) {
+		if b != laneByte(at*int64(block)+int64(i)) {
 			c.t.Errorf("wrong bytes for block %d in the cache", seg)
 			break
 		}
@@ -391,7 +392,7 @@ func (c laneCache) Get(id string, seg int) ([]byte, bool) {
 	}
 	data := append(kept[:8:8], make([]byte, n)...)
 	for i := range data[8:] {
-		data[8+i] = laneByte(int64(seg)*block + int64(i))
+		data[8+i] = laneByte(int64(seg-core.PartSegment(core.SegmentPart(seg), 0))*block + int64(i))
 	}
 	return data, true
 }

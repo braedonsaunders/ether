@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Artwork } from "../../../components/Artwork";
 import { ErrorPanel } from "../../../components/feedback";
+import { WatchlistKeeping } from "../../../components/kept-lists/WatchlistKeeping";
 import { Section } from "../../../components/layout";
 import { t, tx } from "../../../i18n";
 import { apiFetch, errorMessage } from "../../../lib/api";
@@ -171,6 +172,7 @@ export function ViewerWatchlist({ viewerId }: { viewerId: number }) {
           {t("Availability check incomplete")}
         </p>
       ) : null}
+      <WatchlistKeeping key={viewerId} source={`watchlist:${viewerId}`} />
       {items.error ? (
         <ErrorPanel error={items.error} onRetry={() => void items.reload()} />
       ) : !items.data ? (

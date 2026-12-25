@@ -17,6 +17,7 @@ func (s *Service) ReleaseChoices(ctx context.Context, req core.ResolveRequest, l
 		return nil, nil
 	}
 	sreq := s.cachedSearchRequest(t)
+	sreq.Sources = s.sourcesFor(ctx, req)
 	var results []core.Release
 	entry, found := s.searchEntryFor(sreq)
 	if found {
@@ -25,13 +26,14 @@ func (s *Service) ReleaseChoices(ctx context.Context, req core.ResolveRequest, l
 	// known reports that the title's release set is known: its search has
 	// completed. A Plex list then ranks every member (MenuRank); before
 	// that only the members that lead the order whatever the search finds.
-	known := found && entry.completeForVersionSlots()
+	known := found && entry.completeForVersionSlots(sreq.Sources)
 	var searchErr error
 	// Keep the previous results when a partial search or an unavailable
 	// indexer does not return them again.
 	if live {
 		ctx = core.WithIndexerPurpose(core.WithoutLocalResponse(ctx), core.IndexerPurposeDetail)
 		query := s.searchRequest(ctx, t)
+		query.Sources = sreq.Sources
 		var fresh []core.Release
 		// The detail budget only permits live indexer work on a fresh
 		// search. The Plex handler rate-limits this explicit request.
@@ -274,6 +276,7 @@ func (s *Service) CheckReleaseChoice(ctx context.Context, req core.ResolveReques
 		return core.ErrVersionUnavailable
 	}
 	sreq := s.cachedSearchRequest(req.Title)
+	sreq.Sources = s.playSources(dec.profile)
 	results, _ := s.peekSearchCacheFor(sreq)
 	results = withRelease(results, release)
 	if isNativeLocalFile(release) {

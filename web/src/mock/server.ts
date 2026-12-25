@@ -103,6 +103,10 @@ import { createQualityMock } from "./quality";
 import { createSitesMock } from "./sites";
 import { createTrashMock } from "./trash";
 import { createCacheMock } from "./cache";
+import { createKeptCopyMock, type KeptCopyScene } from "./keptCopy";
+import { createKeptRequestsMock } from "./keptRequests";
+import type { KeptProfileUse } from "../lib/keptProfiles";
+import { KEPT_LIST_COLLECTION, createKeptListsMock, type KeptListScene } from "./keptLists";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
 import { createLiveTVMock } from "./livetv";
@@ -143,6 +147,12 @@ export interface FakeOptions {
   collectionBulkDemo?: boolean;
   collectionRowsDemo?: boolean;
   collectionBuildDemo?: boolean;
+  /** Lists whose titles are kept, with a collection to keep. */
+  keptLists?: KeptListScene;
+  /** The copy of a kept film or episode. */
+  keptCopy?: KeptCopyScene;
+  /** What is kept with each profile. Without it nothing is kept. */
+  keptProfiles?: KeptProfileUse[];
   collectionMemberDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
@@ -1321,6 +1331,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
   );
   const sites = createSitesMock();
   const preloadPreview = previewParams.get("preloadPreview");
+  const keptListsMock = createKeptListsMock(opts.keptLists);
+  const keptCopyMock = createKeptCopyMock(opts.keptCopy);
+  const keptRequestsMock = createKeptRequestsMock(opts.keptLists === "requests");
   const cacheMock = createCacheMock(
     opts.cacheRestart,
     (key) => byKey.get(String(key))?.title,
@@ -1824,6 +1837,19 @@ export function createFakeServer(opts: FakeOptions = {}) {
       }
     });
   const demoBuildItems = new Map<string, TitleCard[]>();
+  if (opts.keptLists) {
+    const spec = normalizeSpec({
+      id: KEPT_LIST_COLLECTION,
+      name: "Westerns",
+      sources: [{ kind: "mdblist", url: "https://mdblist.com/lists/demo/westerns" }],
+      refresh: "daily",
+      sort: "source",
+      lastBuiltAt: new Date(Date.now() - 3 * 3600_000).toISOString(),
+    });
+    const { items } = evaluate(spec);
+    demoBuildItems.set(KEPT_LIST_COLLECTION, items);
+    state.collections.push({ ...spec, itemCount: items.length });
+  }
   if (opts.collectionBuildDemo) {
     for (const [id, name] of [
       ["festival-picks", "Festival Picks"],
@@ -3549,6 +3575,67 @@ export function createFakeServer(opts: FakeOptions = {}) {
     } as Record<string, unknown>,
   };
   const mockArrTitles = new Set<string>();
+  /** How far Keep is with the titles of a connection; each question brings it on. */
+  const mockArrKeep = new Map<string, "reading" | "ready" | "running">();
+  function arrKeep(row: { id: string; kind: string }, method: string, to?: string) {
+    const { config } = state;
+    const was = mockArrKeep.get(row.id);
+    if (method === "DELETE") mockArrKeep.delete(row.id);
+    else if (method === "POST") mockArrKeep.set(row.id, to === "confirm" ? "running" : "reading");
+    else if (was === "reading") mockArrKeep.set(row.id, "ready");
+    else if (was === "running") mockArrKeep.delete(row.id);
+    const step = (method === "GET" && was) || mockArrKeep.get(row.id) || "none";
+    const show = row.kind === "sonarr";
+    const answer = { state: step, titles: 0, read: 0, films: 0, shows: 0, episodes: 0, files: 0 };
+    const rest = {
+      disk: 0,
+      unwanted: 0,
+      kept: 0,
+      unmonitored: 0,
+      idle: 0,
+      unrecognized: 0,
+      unknown: 0,
+    };
+    if (step === "none") return { ...answer, ...rest };
+    const noAdds = (config.debrid?.providers ?? []).every((d) => !d.enabled);
+    if (step === "running")
+      return {
+        ...answer,
+        ...rest,
+        titles: 420,
+        read: 420,
+        waits: 3,
+        waitsFor: ["Real-Debrid"],
+        noAdds,
+      };
+    if (step !== "ready") return { ...answer, ...rest, titles: 420, read: 180 };
+    return {
+      ...answer,
+      titles: 420,
+      read: 420,
+      ...(show ? { shows: 390, episodes: 4210 } : { films: 390 }),
+      unmonitored: 8,
+      idle: 9,
+      unrecognized: 1,
+      files: 371,
+      disk: 6,
+      unwanted: 8,
+      kept: 12,
+      noAdds,
+      profiles: [
+        { id: 1, name: "HD-1080p", titles: 300, profile: "1080p" },
+        { id: 2, name: "Ultra-HD", titles: 98 },
+      ],
+      choices: (config.quality.profiles ?? []).map((p) => p.name),
+      unknown: 1,
+      leftOut: [
+        show
+          ? { name: "Harbour Lights", year: 2019, why: "unknown", episodes: ["S01E09"], of: 3 }
+          : { name: "Glass Harbour", year: 2019, why: "unknown" },
+      ],
+      cut: ["Offcloud"],
+    };
+  }
   const arrDemoTitle = opts.arrDemo ? catalog.find((title) => title.type === "movie") : undefined;
   const mockArr: {
     id: string;
@@ -4536,6 +4623,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (seg[0] === "arr-integrations") {
       const id = seg[1];
       const stored = mockArr.find((row) => row.id === id);
+      if (stored && seg[2] === "keep") return json(arrKeep(stored, method, seg[3]));
       if (method === "GET") return json(mockArr);
       if (method === "POST" && id === "options") {
         return json({
@@ -4652,7 +4740,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       seg[1] === "catalogue-sources" &&
       seg[3] === "sync" &&
       (decodeURIComponent(seg[2] ?? "").startsWith("arr:") ||
-        decodeURIComponent(seg[2] ?? "").startsWith("iptv:"))
+        decodeURIComponent(seg[2] ?? "").startsWith("iptv:") ||
+        decodeURIComponent(seg[2] ?? "").startsWith("kept"))
     )
       return json({ running: true }, 202);
     if (seg[1] === "catalogue-sources")
@@ -4751,6 +4840,30 @@ export function createFakeServer(opts: FakeOptions = {}) {
               libraries: mockLibs
                 .filter((lib) => ((lib.sources as string[] | undefined) ?? []).includes(id))
                 .map((lib) => ({ id: lib.id, name: lib.name })),
+            };
+          }),
+          ...(
+            [
+              ["kept-here:movie", "Kept movies that are here", 214],
+              ["kept-here:show", "Kept TV shows that are here", 37],
+              ["kept:movie", "Kept movies", 231],
+              ["kept:show", "Kept TV shows", 41],
+            ] as const
+          ).map(([id, name, itemCount]) => {
+            const libraries = mockLibs
+              .filter((lib) => ((lib.sources as string[] | undefined) ?? []).includes(id))
+              .map((lib) => ({ id: lib.id, name: lib.name }));
+            return {
+              id,
+              name,
+              owner: "Keep",
+              group: "kept",
+              pluginId: undefined,
+              mediaTypes: [id.endsWith("show") ? "show" : "movie"],
+              enabled: true,
+              health: libraries.length ? "ok" : "unknown",
+              itemCount: libraries.length ? itemCount : undefined,
+              libraries,
             };
           }),
           {
@@ -6562,6 +6675,15 @@ export function createFakeServer(opts: FakeOptions = {}) {
     );
     if (cached) return json(cached.body, cached.status);
 
+    if (method === "GET" && seg[0] === "kept" && seg[1] === "profiles")
+      return json({ profiles: opts.keptProfiles ?? [] });
+    const kept = keptListsMock(method, "/" + seg.join("/"), body, url.searchParams);
+    if (kept) return json(kept.body, kept.status);
+    const copy = keptCopyMock(method, seg, url.searchParams.has("details"));
+    if (copy) return json(copy.body, copy.status);
+    const asked = keptRequestsMock(method, "/" + seg.join("/"), body, url.searchParams);
+    if (asked) return json(asked.body, asked.status);
+
     const site = sites.handle(method, seg, body, state.config);
     if (site) return json(site.body, site.status);
 
@@ -6596,7 +6718,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     const tvr = liveTV.handle(method, seg, q, body);
     if (tvr) return json(tvr.body, tvr.status);
 
-    const tr = trash.handle(method, seg, body, state.config, q);
+    const tr = trash.handle(method, seg, body, state.config, q, mockArr);
     if (tr) return json(tr.body, tr.status);
 
     const qm = qualityMock.handle(
@@ -9773,6 +9895,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
           subscription: sub,
         });
       }
+      case "GET /status/keep":
+        return json({
+          name: "keep",
+          value: { ready: { built: true }, adds: { available: true, kinds: ["realdebrid"] } },
+        });
       case "GET /status/catalog-jobs": {
         if (mockRetier) {
           mockRetier.scanned += 1600;

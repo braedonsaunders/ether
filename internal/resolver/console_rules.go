@@ -59,6 +59,7 @@ func (h *consoleAPI) previewRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sreq = h.s.searchRequest(ctx, title)
+		sreq.Sources = h.s.playSources(in.Profile)
 		req := core.ResolveRequest{Title: title}
 		results, _, err = h.s.consoleCandidates(ctx, req, &sreq, in.Profile, SearchOptions{}, nil)
 		if err != nil {

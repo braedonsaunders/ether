@@ -316,6 +316,8 @@ func mergeProwlarrIndexer(old, fresh config.Indexer) config.Indexer {
 	fresh.Language = old.Language
 	fresh.KindCategories = old.KindCategories
 	fresh.TimeoutSeconds = old.TimeoutSeconds
+	fresh.KeepDailyGrabs = old.KeepDailyGrabs
+	fresh.OnlyWhereChosen = old.OnlyWhereChosen
 	return fresh
 }
 

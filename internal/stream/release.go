@@ -30,6 +30,7 @@ type release struct {
 	feedbackMu   sync.Mutex // orders health writes from concurrent reads
 
 	saved       *vault.Layout
+	yield       func() bool // set for LearnLayout: asked before every article
 	e           *Engine
 	digest      string
 	doc         *nzb.NZB
@@ -94,6 +95,7 @@ func newRelease(e *Engine, digest string, doc *nzb.NZB) *release {
 			r.postings = append(r.postings, pf)
 		}
 	}
+	r.targetMember()
 	r.indexArticleCheckNames()
 	r.archivePlanLocked()
 	return r
@@ -248,6 +250,9 @@ func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID str
 	if err == nil && (p == nil || p.layout() == nil) {
 		err = fmt.Errorf("stream: planner returned no layout: %w", ErrCorrupt)
 	}
+	if want, ok := r.doc.MemberHint(); err == nil && ok && p.memberName() != want.Name {
+		err = fmt.Errorf("stream: another file than the one asked for: %w", ErrNoPlayableFile)
+	}
 	if err != nil {
 		if IsRejection(err) && ctx.Err() == nil && !probeOnly {
 			r.planErr = err
@@ -362,10 +367,12 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 	}
 	// A season held in archives (an nzb.MetaEpisode hint) may list the sets
 	// of other episodes too: one of them being broken or protected says
-	// nothing about the wanted episode's set, so every set is tried.
+	// nothing about the wanted episode's set, so every set is tried. So it is
+	// for a file that is named (nzb.MetaMember).
 	_, hinted := b.rel.doc.EpisodeHint()
 	_, movieHinted := b.rel.doc.MovieHint()
-	hinted = hinted || movieHinted || (nonVideo && !hint.ExplicitFile)
+	member, named := b.rel.doc.MemberHint()
+	hinted = hinted || movieHinted || named || (nonVideo && !hint.ExplicitFile)
 	hinted = hinted && len(cands) > 1
 	if !hinted {
 		if err := b.archiveGap(cands[0]); err != nil {
@@ -413,6 +420,9 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 			// A disc image, plain, split or inside an archive: play its
 			// main feature, not the image. Further discs of the release join it.
 			p, err = b.expandISO(ctx, p, b.isoSiblings(cands, i))
+		}
+		if err == nil && named && p.memberName() != member.Name {
+			err = fmt.Errorf("%w: another file than the one asked for", ErrNoPlayableFile)
 		}
 		if err == nil {
 			if !nonVideo && p.disc == nil && p.kind == kindPlain && len(p.vols) == 1 {

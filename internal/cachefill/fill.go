@@ -1110,7 +1110,7 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 		m.mu.Lock()
 		m.status.Fetched = off
 		m.mu.Unlock()
-		if m.deps.Cache.ReleaseBytes(res.Release.ID) > overheadLimit {
+		if m.deps.Cache.ReleaseBytes(res.Release.ID) > overheadLimit && m.filledBytes(res.Release.ID, slots) > overheadLimit {
 			return sourceFailure{"space", errors.New("source overhead exceeded its reservation")}
 		}
 		if rate := m.deps.Config().PreloadRateMiB; rate > 0 {

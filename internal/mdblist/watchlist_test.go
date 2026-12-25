@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -24,7 +25,7 @@ func TestWatchlistSourceDecodesMoviesAndShows(t *testing.T) {
 
 	src := &WatchlistSource{
 		Client:   Client{BaseURL: srv.URL, HTTP: srv.Client()},
-		OwnerKey: func(context.Context, int64) string { return "test-mdblist-key" },
+		OwnerKey: func(context.Context, int64) (string, error) { return "test-mdblist-key", nil },
 	}
 	got, err := src.Watchlist(context.Background(), 1, 100)
 	if err != nil {
@@ -64,7 +65,7 @@ func TestWatchlistSourceDecodesItemsEnvelopeAndNotConnected(t *testing.T) {
 
 	src := &WatchlistSource{
 		Client:   Client{BaseURL: srv.URL, HTTP: srv.Client()},
-		OwnerKey: func(context.Context, int64) string { return "k" },
+		OwnerKey: func(context.Context, int64) (string, error) { return "k", nil },
 	}
 	got, err := src.Watchlist(context.Background(), 1, 50)
 	if err != nil {
@@ -72,5 +73,37 @@ func TestWatchlistSourceDecodesItemsEnvelopeAndNotConnected(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Key != core.MovieKey(550) {
 		t.Fatalf("got = %+v, want 1 deduplicated movie", got)
+	}
+}
+
+func TestWatchlistAccount(t *testing.T) {
+	key, unread := "", error(nil)
+	src := &WatchlistSource{OwnerKey: func(context.Context, int64) (string, error) { return key, unread }}
+	read := func() (string, bool) {
+		t.Helper()
+		account, connected, err := src.WatchlistAccount(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return account, connected
+	}
+	if _, connected := read(); connected {
+		t.Fatal("connected without a key")
+	}
+	key = "first-key"
+	first, connected := read()
+	if again, _ := read(); !connected || again != first || strings.Contains(first, key) {
+		t.Fatalf("account %q, connected %v", first, connected)
+	}
+	key = "second-key"
+	if second, _ := read(); second == first {
+		t.Fatal("another key has the same account")
+	}
+	unread = errors.New("unreadable")
+	if _, connected, err := src.WatchlistAccount(t.Context(), 1); !errors.Is(err, unread) || connected {
+		t.Fatalf("a key that cannot be read: %v, %v", connected, err)
+	}
+	if _, err := src.WatchlistSnapshot(t.Context(), 1); !errors.Is(err, unread) {
+		t.Fatalf("a snapshot without the key: %v", err)
 	}
 }

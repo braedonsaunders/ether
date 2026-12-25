@@ -2083,6 +2083,11 @@ func (c *Catalog) getOrStored(ctx context.Context, key core.RatingKey, allowUnfi
 	return t, err
 }
 
+// ErrNoSuchTitle is the ErrNotFound of ByExternalID and ByExternalIDForType
+// when TMDB and every other configured source answered and none has the title.
+// A title that is hidden, or a source that failed, gives another error.
+var ErrNoSuchTitle = fmt.Errorf("no metadata source has this title: %w", core.ErrNotFound)
+
 func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.MediaType, allowUnfiltered bool) (*core.Title, error) {
 	source = strings.ToLower(strings.TrimSpace(source))
 	id = strings.TrimSpace(id)
@@ -2124,12 +2129,22 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 		return c.getOrStored(ctx, items[0].Key, allowUnfiltered)
 	}
 	fromSource, sourceErr := c.findSourceExternal(ctx, externalMetadataIDs(source, id), typ, allowUnfiltered)
-	if !errors.Is(sourceErr, core.ErrNotFound) || !c.TMDBConfigured() {
+	if !errors.Is(sourceErr, core.ErrNotFound) {
 		return fromSource, sourceErr
 	}
+	if !c.TMDBConfigured() {
+		return nil, core.ErrNotFound
+	}
 	found, err := c.tmdb().FindByExternalID(ctx, source, id)
-	if err != nil {
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
 		return nil, err
+	}
+	if found == nil {
+		found = &tmdb.FindResult{}
+	}
+	nothing := ErrNoSuchTitle
+	if !errors.Is(sourceErr, ErrNoSuchTitle) {
+		nothing = core.ErrNotFound // TMDB has none, another source did not answer
 	}
 	pickMovie := func() (*core.Title, bool, error) {
 		if len(found.MovieResults) == 0 {
@@ -2167,7 +2182,7 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 		if res, ok, err := pickMovie(); ok {
 			return res, err
 		}
-		return nil, core.ErrNotFound
+		return nil, nothing
 	case core.TypeShow:
 		if res, ok, err := pickTV(); ok {
 			return res, err
@@ -2177,12 +2192,12 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 				return c.getOrStored(ctx, core.ShowKey(e.ShowID), allowUnfiltered)
 			}
 		}
-		return nil, core.ErrNotFound
+		return nil, nothing
 	case core.TypeEpisode:
 		if res, ok, err := pickEpisode(); ok {
 			return res, err
 		}
-		return nil, core.ErrNotFound
+		return nil, nothing
 	}
 	if source == "tvdb" || source == "tvdb_id" {
 		if res, ok, err := pickTV(); ok {
@@ -2202,7 +2217,7 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 	if res, ok, err := pickEpisode(); ok {
 		return res, err
 	}
-	return nil, core.ErrNotFound
+	return nil, nothing
 }
 
 // Apply the same release rule to remote lists and cached responses as SQL reads.

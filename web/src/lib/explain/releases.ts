@@ -625,6 +625,21 @@ export const entries: Record<string, Explain> = {
       );
     },
   },
+  "profile-upgrade-score": {
+    get label() {
+      return t("Go on until score");
+    },
+    get summary() {
+      return t(
+        "Keep looking for a better score until this one is reached. Empty: only while a better quality is wanted.",
+      );
+    },
+    get what() {
+      return t(
+        "A release has the sum of the scores that the profile gives its custom formats, under Scoring. Here only the formats you created or imported count, as for the minimum score there. Ether's own formats, Prefer rules and plugins do not.",
+      );
+    },
+  },
   // ---- Object fields: one rule (drawer) ---------------------------------------
   "rule-position": {
     get label() {

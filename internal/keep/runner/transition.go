@@ -1,9 +1,7 @@
 package runner
 
 import (
-	"encoding/json"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -24,11 +22,15 @@ const (
 	Downloading
 	Unreleased
 	AwaitingAdd
+	NoRelease
+	AddsOff
 	AccountUnreadable
 	Picked
 	Unverified
 	Exhausted
-	Refused // a remembered refusal, without a send
+	Refused    // a remembered refusal, without a send
+	Renumbered // the title's key is another episode's now, or nobody's
+	verdicts   // how many there are
 )
 
 // Permanent marks a step error that only a change or an owner action can
@@ -57,21 +59,59 @@ func IsPermanent(err error) bool {
 // Result carries only new verdicts. ResumeRelease is opaque to the runner.
 // Publish receives the latest leased revision after any renewals.
 type Result struct {
-	Verdict       Verdict
-	Attempts      []keep.Attempt
-	ResumeRelease string
-	ReleaseDate   time.Time
-	Err           error
-	Publish       Publication
+	Verdict        Verdict
+	Attempts       []keep.Attempt
+	ResumeRelease  string
+	ReleaseDate    time.Time
+	WaitProviderID string
+	WaitAccountFP  string
+	SelectionStop  string
+	// StopUntil, with a SelectionStop, is when the title is tried again;
+	// zero waits for evidence only.
+	StopUntil time.Time
+	Err       error
+	// Source is when a source can be asked that the step's search went without, zero
+	// for none or if nobody knows (lookAgain).
+	Source time.Time
+	// Holds is set when the step did nothing with what it found: that source only waits
+	// for its turn, which is near.
+	Holds bool
+	// Nobody is set when no source answered the step's search at all.
+	Nobody  bool
+	Publish Publication
 	// Coverage lists, sorted and comma-joined, the Keep refusals the
 	// search met (core.KeepCoverage kinds). A verdict records it.
 	Coverage string
 	// Release drops temporary local resources after commit, rollback or cancellation.
 	Release func()
+	// Goes: the job does not end with its adds, there are NZBs. Full: it ends,
+	// its history cannot take what became of the release.
+	Goes, Full bool
+	// Unread: an account cannot be read, and the job went on with an NZB.
+	Unread bool
+	// Found names the eligible release execution selected whose add did
+	// not put it on an account, FoundContent its info hash. Settlement
+	// records it unless spent.
+	Found, FoundContent string
+	// PickPrivate reports that the pass saw a picked job's release as
+	// private (the review or any sighting): resolve stores the pick as
+	// private whatever else the result carries.
+	PickPrivate bool
+	// NoRoom: every account that takes adds is full, and until when. With a
+	// Settle of an add that was refused for that, the account it went to counts.
+	// Of an add that another account did not take also, and of a season's job: a
+	// full one was not asked, and until when.
+	NoRoom time.Time
+	// Anew: the job begins to wait for room, and its adds are counted anew
+	// (keep.Job.CountAnew).
+	Anew bool
 	// Settle settles the step's open dispatch, in place of Publish: the
 	// runner applies it and the job's continuation (Continuation) in one
 	// transaction, keep.SettleDispatch, under the job's latest lease.
 	Settle *keep.Settlement
+	// Search is the search this step ran, if it answered, for the title's
+	// history: recorded with the result unless BeginDispatch recorded it.
+	Search *keep.HistorySearch
 }
 
 type action uint8
@@ -93,6 +133,15 @@ type event struct {
 	current bool
 	result  Result
 	jitter  float64 // [0,1)
+	// Of a season's job, an upgrade and one that tries what the feeds brought: it has
+	// an add open once this is stored. Of a season's: the reason that the one a
+	// settlement closed ended for (keep.Settled.EndedBy).
+	adding  bool
+	endedBy string
+	// Only lists want the title: finding no release makes it wait longer.
+	listOnly bool
+	unsent   bool // a settlement of an add of which nothing was sent
+	full     bool // a settlement after which the title waits for an account with room
 }
 
 // transition returns the replacement for this same job, or false if the
@@ -117,13 +166,24 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 		return j, false
 	} else if !e.current || e.action == cancel {
 		j.Status = keep.JobCancelled
+		j.SetAccountWait("", "", e.now, time.Time{})
+		j.SetSelectionStop("")
 	} else {
 		switch e.action {
 		case claim:
 			if running || e.node == "" || j.RetryAt.After(e.now) || j.Status == keep.JobParked && j.WaitUntil.After(e.now) {
 				return j, false
 			}
-			j.Status, j.OwnerNode = keep.JobRunning, e.node
+			if j.Kind == keep.JobSeason && !e.adding && !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)) {
+				// Its time is over: nothing is sent now that was not before.
+				j.EndSeason(keep.EndOf(keep.Attempt{}, "", e.now))
+				break
+			}
+			if j.Kind == keep.JobUpgrade && !e.adding && !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)) {
+				j.EndUpgrade()
+				break
+			}
+			j.Status, j.OwnerNode, j.Found = keep.JobRunning, e.node, false
 			j.LeaseUntil = e.now.Add(lease)
 			return j, true
 		case renew:
@@ -143,7 +203,7 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 // (the step's result; empty for reconciliation) with the verdict the
 // settlement implies. A bind ends the job; a row still open keeps it
 // waiting until exactly the row's next reading; a closed row lets it go on
-// at once (the charge is its progress); a release keeps r's verdict. The
+// at once unless every account is full; a release keeps r's verdict. The
 // owner's inline settlement and reconciliation both use it. SettleDispatch
 // preserves selection waits and makes the job due for adoption or a
 // newly actionable selection after reconciliation.
@@ -155,12 +215,34 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 			r.Coverage = j.Coverage
 		}
 		until := s.ReadAt
+		full := s.Decision.Action == keep.DispatchClose && r.Settle != nil && !r.Settle.FullUntil.IsZero() && s.Full && !r.NoRoom.IsZero()
 		switch a := s.Decision.Action; a {
 		case keep.DispatchBind:
 			r.Verdict = Matched
 		case keep.DispatchFollow, keep.DispatchResume:
 			r.Verdict = Downloading
 		case keep.DispatchWait, keep.DispatchClose:
+			if a == keep.DispatchClose && r.Settle != nil && !r.Settle.FullUntil.IsZero() {
+				at := r.NoRoom
+				if !s.Full || at.IsZero() {
+					at, r.NoRoom = r.Settle.FullUntil, time.Time{}
+				}
+				r.Err = &core.SourceCooldownError{Until: at, Cause: core.ErrDownloadLimit}
+				switch {
+				case s.Full && (r.Goes || r.NoRoom.IsZero()):
+					until = now // another account may take it now, or an NZB
+				case !s.Full && !r.Goes && j.Adds >= keep.MaxAdds:
+					r.Verdict = Exhausted // it was charged, before keep/46
+				}
+				break
+			}
+			if a == keep.DispatchClose && r.Settle != nil && !r.NoRoom.IsZero() && j.Kind != keep.JobSeason && !r.Goes && j.CountsAnew() {
+				// The last of its adds, and a full account was not asked. The title
+				// waits for that from here on: there may be room before the next step.
+				until, r.Anew = r.NoRoom, true
+				r.Verdict, r.Err = Retry, &core.SourceCooldownError{Until: until, Cause: core.ErrDownloadLimit}
+				break
+			}
 			r.Verdict, r.Err = Retry, nil
 			if a == keep.DispatchWait && s.Unreadable {
 				r.Verdict = AccountUnreadable
@@ -169,9 +251,15 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 				until = now
 			}
 		}
-		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r})
+		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r, endedBy: s.EndedBy, listOnly: s.ListOnly,
+			unsent: s.Decision.Action == keep.DispatchRelease, full: full || r.Anew, adding: s.Decision.Action != keep.DispatchBind && s.Decision.Action != keep.DispatchClose && s.Decision.Action != keep.DispatchRelease})
 		if !ok {
 			return keep.Job{}, keep.ErrStale
+		}
+		if _, fed := j.Fed(); fed {
+			if _, fed = next.Fed(); !fed {
+				return next, nil // it waits on as before (keep.Job.WaitOn)
+			}
 		}
 		if next.Status == keep.JobParked && next.Park == "" && !until.IsZero() {
 			next.RetryAt, next.WaitUntil = time.Time{}, until
@@ -180,64 +268,59 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 	}
 }
 
-// A retry may move an exact pick's probe cursor, never its identity.
-func samePick(old, next string) bool {
-	type identity struct {
-		Version         int `json:"v"`
-		Source, Release string
-	}
-	var a, b identity
-	return json.Unmarshal([]byte(old), &a) == nil && json.Unmarshal([]byte(next), &b) == nil && a.Version == 1 && a.Source != "" && a.Release != "" && a == b
-}
-
 func resolve(j keep.Job, e event) keep.Job {
 	r := e.result
-	if len(r.Attempts) > 0 {
-		last := map[string]string{}
-		for _, a := range j.Attempts {
-			last[a.ReleaseID] = a.Outcome
-		}
-		j.Attempts = slices.Clone(j.Attempts)
-		// Keep the immutable prefix, including any add receipts. Saturating
-		// bounds the diagnostic log without pruning evidence of ownership.
-		const historyLimit = 256
-		for _, a := range r.Attempts {
-			// A refusal spends the candidate even when the note log is full.
-			if len(j.Attempts) >= historyLimit && a.Outcome != "refused" {
-				continue
-			}
-			if last[a.ReleaseID] == a.Outcome {
-				continue
-			}
-			if _, ok := last[a.ReleaseID]; !ok {
-				j.Tried++
-			}
-			last[a.ReleaseID] = a.Outcome
-			j.Attempts = append(j.Attempts, a)
-		}
+	if r.Settle == nil { // the settlement has noted them (Settlement.Notes)
+		j = keep.NoteAttempts(j, r.Attempts, e.now)
 	}
-	picked := j.Reason == keep.ReasonPicked
-	if picked && r.ResumeRelease != "" && samePick(j.ResumeRelease, r.ResumeRelease) {
-		j.ResumeRelease = r.ResumeRelease
+	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found, r.FoundContent)
+	_, fed := j.Fed()
+	if fed && !goesOn(j, e) {
+		if e.action == finish && (r.Verdict == NoRelease || r.Verdict == Exhausted && j.Adds < keep.MaxAdds) {
+			j.RefuseFed(e.now) // the step went through all of the offer
+		}
+		if j.Adds < keep.MaxAdds || r.Goes || e.full {
+			if j.WaitOn(); r.Anew {
+				j.CountAnew()
+			}
+			return j
+		}
+		r.Verdict, r.Err, r.SelectionStop = Exhausted, nil, "" // its adds are spent, as any job's
 	}
-	if !picked {
+	searched, _ := j.NextSearch(e.listOnly, r.Nobody, e.now)
+	before := j
+	picked, season, upgrade := j.Reason == keep.ReasonPicked, j.Kind == keep.JobSeason, j.Kind == keep.JobUpgrade
+	if upgrade {
+		r.WaitProviderID, r.WaitAccountFP = "", "" // the title waits for nothing
+	}
+	_, repairs := j.Repairs()
+	if picked || season || repairs {
+		// A retry may move an exact pick's probe cursor, never its identity;
+		// private is sticky (keep.NextPick).
+		j.ResumeRelease = keep.NextPick(j.ResumeRelease, r.ResumeRelease, r.PickPrivate)
+	} else if !fed { // else the record is that of its wait
 		// A definitive search supersedes the previous automatic choice.
 		// A transient wait can resume where the last search stopped.
+		record := j.ResumeRelease
 		switch {
-		case r.Verdict == Unreleased:
+		case r.Verdict == Unreleased || r.Verdict == NoRelease:
 			j.ResumeRelease = ""
 		case r.Verdict == AwaitingAdd || r.ResumeRelease != "":
 			j.ResumeRelease = r.ResumeRelease
 		}
+		j.ResumeRelease = keep.WithAgainAt(keep.KeepAnswer(record, j.ResumeRelease), keep.AgainAt(record))
 	}
-	wasDownloading := j.Outcome == keep.JobDownloading
+	wasDownloading, foundNone := j.Outcome == keep.JobDownloading, j.Outcome == keep.JobNoRelease
 	prior := j.Reason
 	j.Status, j.Outcome, j.Reason = keep.JobParked, keep.JobWaiting, ""
 	j.RetryAt, j.WaitUntil = time.Time{}, time.Time{}
 	since := j.WaitingSince
+	if foundNone != (r.Verdict == NoRelease) {
+		since = time.Time{} // it was counted from another kind of wait
+	}
 	j.WaitingSince = time.Time{}
 	switch r.Verdict {
-	case Matched, Unreleased, Unverified, AwaitingAdd, Picked, Downloading, Exhausted:
+	case Matched, Unreleased, Unverified, AwaitingAdd, NoRelease, AddsOff, Picked, Downloading, Exhausted:
 		// A verdict states what its search covered; a retry keeps the last.
 		j.Coverage = r.Coverage
 	}
@@ -257,11 +340,22 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.WaitUntil, j.Park = keep.Passive, keep.ParkEvidence
 	case Exhausted:
 		j.Outcome = keep.JobExhausted
-		if j.Adds >= keep.MaxAdds {
+		if r.Full || j.Adds >= keep.MaxAdds && !r.Goes {
 			j.Status = keep.JobFailed
 		} else {
 			j.WaitUntil = e.now.Add(24 * time.Hour)
 		}
+	case NoRelease, AddsOff:
+		j.Outcome = keep.JobNoRelease
+		if r.Verdict == AddsOff {
+			j.Outcome = keep.JobAddsOff
+		}
+		wait := 6 * time.Hour
+		if r.Verdict == NoRelease {
+			j.WaitingSince = searched
+			wait = keep.NoReleaseWait(e.listOnly, searched, e.now)
+		}
+		j.WaitUntil = e.now.Add(wait)
 	case AwaitingAdd, Picked:
 		j.Reason = keep.ReasonAwaitingAdd
 		if r.Verdict == Picked {
@@ -270,6 +364,19 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case Refused:
 		j.WaitUntil = e.now
+		if r.Unread {
+			j.Reason, j.WaitingSince = keep.ReasonAccountUnreadable, since // it still cannot be read
+		}
+		// A hold can have ended while the step ran: then it is tried at once.
+		if j.Found && keep.HeldUntil(j.Attempts, r.Found, r.FoundContent, time.Time{}).IsZero() {
+			// The refusal could not be recorded (attemptNotes), so the same
+			// release would be asked again.
+			j.WaitUntil = e.now.Add(24 * time.Hour)
+		}
+	case Renumbered:
+		// Without a reason: a server from before keep/30 can lead next, and
+		// it closes a job with one it does not know.
+		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case Downloading:
 		if since.IsZero() || !wasDownloading {
 			since = e.now
@@ -278,9 +385,9 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.Outcome = keep.JobDownloading
 		j.WaitUntil = e.now.Add(keep.FollowDelay(e.now.Sub(since), e.jitter))
 	default:
-		if r.Verdict == AccountUnreadable {
+		if r.Verdict == AccountUnreadable || r.Unread {
 			j.Reason = keep.ReasonAccountUnreadable
-		} else if errors.Is(r.Err, core.ErrWaitingForSlot) {
+		} else if r.WaitAccountFP == "" && errors.Is(r.Err, core.ErrWaitingForSlot) {
 			j.Reason = keep.ReasonWaitingForSlot
 		}
 		if since.IsZero() || !picked && prior != j.Reason {
@@ -300,8 +407,193 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.WaitUntil = e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		}
 	}
-	if picked && j.Status == keep.JobParked {
+	if !picked && !upgrade && j.Status == keep.JobParked && j.Outcome == keep.JobWaiting && j.Reason == "" && r.WaitAccountFP == "" && keep.NZBsTried(j.Attempts) >= keep.NZBFlag {
+		// The title asks for its owner, and the job goes on as it would.
+		j.Outcome = keep.JobExhausted
+	}
+	if (picked || repairs) && (r.Verdict == Refused || r.Verdict == Exhausted || r.Verdict == NoRelease || r.Verdict != Matched && pickSpent(j)) {
+		// A pick that cannot be had ends: refused, spent (a charged
+		// refusal, a failed send or a definite miss settled for it), out of
+		// sends, or gone from a complete search. It never moves to another
+		// release and is not searched again on a timer. Nor does a release that is
+		// put back: when it is tried again its loss says (keep.RepairTorrent).
+		j.Status, j.Outcome = keep.JobFailed, keep.JobExhausted
+		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
+	}
+	if repairs && !e.adding && j.Status == keep.JobParked && !r.NoRoom.IsZero() {
+		j.RepairWithoutRoom(r.NoRoom)
+	}
+	if repairs && !e.adding && j.Status == keep.JobParked && (j.Sent() || j.Park != "" || !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait))) {
+		// A repair sends once, whatever became of that, and waits a day at most
+		// where nothing says until when. Else the other titles of its torrent
+		// would wait with it for good: its loss is looked at again by the clock.
+		j.Status, j.Outcome, j.Reason = keep.JobFailed, keep.JobExhausted, ""
+		j.RetryAt, j.WaitUntil, j.WaitingSince, j.Park = time.Time{}, time.Time{}, time.Time{}, ""
+	}
+	if season {
+		if what, until, over := seasonEnd(j, e); over {
+			j.EndSeason(what, until)
+			return j
+		}
+	}
+	if upgrade && upgradeEnds(j, e) {
+		if _, last := before.NextSearch(false, false, e.now); !lookAgain(&j, e, last) {
+			j.EndUpgrade()
+			return j
+		}
+		j.Outcome, j.WaitingSince = keep.JobWaiting, time.Time{}
+		return j
+	}
+	j.StopSelection(r.SelectionStop, r.StopUntil)
+	switch {
+	case r.Holds:
+		_, next := before.NextSearch(e.listOnly, false, e.now)
+		lookAgain(&j, e, next)
+	case e.adding || picked || j.Status != keep.JobParked:
+	case r.Verdict == Retry && !j.RetryAt.IsZero(), r.Verdict == AddsOff, r.Verdict == NoRelease, r.Verdict == Unreleased, r.Verdict == Unverified, r.Verdict == Exhausted, r.Verdict == AwaitingAdd, j.Park != "":
+		lookAgain(&j, e, later(j.RetryAt, j.WaitUntil))
+	}
+	if r.Anew && j.Status == keep.JobParked {
+		j.CountAnew()
+	}
+	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
+	if picked && (j.Status == keep.JobParked || j.Status == keep.JobFailed) {
 		j.Reason = keep.ReasonPicked
 	}
+	if last := j.CreatedAt.Add(keep.SeasonJobWait); (season || upgrade) && !e.adding && j.Status == keep.JobParked && (j.WaitUntil.After(last) || j.RetryAt.After(last)) {
+		// It is claimed once more then, whatever it waits for, and ends.
+		j.Park, j.WaitUntil = "", last
+		if j.RetryAt.After(last) {
+			j.RetryAt = last
+		}
+	}
 	return j
+}
+
+// goesOn reports whether a job that tries what the feeds brought (keep.Job.Fed) is
+// still at it: it has a copy or an add open, or its step was refused a release, or
+// sent one in vain, and there can be another. After anything else it waits on as
+// before the try, which ends as well with an add that a reading saw end later, and
+// when no account is left with room: the leader sees to that.
+func goesOn(j keep.Job, e event) bool {
+	switch r := e.result; {
+	case e.adding, r.Verdict == Matched:
+		return true
+	case e.action == settle:
+		return !e.unsent && !e.full && (r.Settle != nil || j.Adds >= keep.MaxAdds)
+	case r.Verdict == Refused:
+		return !j.Found || !keep.HeldUntil(j.Attempts, r.Found, r.FoundContent, time.Time{}).IsZero()
+	}
+	return false
+}
+
+// seasonEnd is the one rule for how a season's job ends, what that is about and
+// until when. It goes on while an add of it is open. Without one it is over once
+// it has sent its release, whatever became of that, once the release cannot be
+// had or its title cannot use it, and SeasonJobWait after it was made. With a full
+// account that was not asked (NoRoom) that is about the room.
+func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over bool) {
+	r := e.result
+	if r.Verdict == Matched || e.adding {
+		return "", time.Time{}, false
+	}
+	last, _ := j.LastAttempt()
+	switch {
+	case !r.NoRoom.IsZero():
+		return keep.EndNoRoom, r.NoRoom, true
+	case j.Sent():
+	case r.Verdict == Unreleased, r.Verdict == Renumbered, IsPermanent(r.Err) && r.SelectionStop == "":
+		return keep.EndNothing, time.Time{}, true
+	case r.Verdict == NoRelease, r.Verdict == Refused, r.Verdict == Exhausted, r.Verdict == AwaitingAdd, pickSpent(j), last.Holds(e.now):
+	case !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)):
+		last = keep.Attempt{} // it has waited long enough
+	default:
+		return "", time.Time{}, false
+	}
+	what, until = keep.EndOf(last, e.endedBy, e.now)
+	return what, until, true
+}
+
+// lookAgain is the one rule for a source that was missing when a step ended with nothing
+// to go on with, for a job that is looked at next at that time. It has j wait for the one
+// look of its round (keep.Job.MayLook), spread a little so that titles do not wake
+// together. Without a look to come the round is over, and the record says no more of it.
+// It is not over for a title that waits for room, for adds or for an account: that can be
+// woken before its time, and has found something.
+func lookAgain(j *keep.Job, e event, next time.Time) bool {
+	at := e.result.Source
+	switch {
+	case j.Status == keep.JobParked && j.Park == "" && j.MayLook(at, next, e.now):
+		d := max(0, at.Sub(e.now))
+		at = e.now.Add(d + time.Duration(e.jitter*float64(min(d/32, 5*time.Minute)+time.Second)))
+		if at.After(next) {
+			at = next
+		}
+		j.RetryAt, j.WaitUntil = time.Time{}, at
+	case j.Park == "" && (e.result.Verdict == Retry || e.result.Verdict == AddsOff):
+		return false
+	default:
+		at = time.Time{}
+	}
+	j.ResumeRelease = keep.WithAgainAt(j.ResumeRelease, at)
+	return !at.IsZero()
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// upgradeEnds is the one rule for when an upgrade is over without a copy. It goes on
+// while an add of it is open, and else for a day (keep.SeasonJobWait) while there is
+// something left to try or to follow: a release was refused, one is on its way for
+// another title, a source or an account did not answer. Anything else is an answer.
+// It never waits for room; with every account full it goes on only to NZBs.
+func upgradeEnds(j keep.Job, e event) bool {
+	r := e.result
+	switch {
+	case r.Verdict == Matched, e.adding:
+		return false
+	case IsPermanent(r.Err), !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)):
+		return true
+	case !r.NoRoom.IsZero() && (e.action == finish || !r.Goes):
+		return true
+	}
+	switch r.Verdict {
+	case Retry, Refused, Downloading, AccountUnreadable:
+		return false
+	}
+	return true
+}
+
+// SearchSaid is the search of a step with result r for the history, nil without one. next
+// is the job after it: of an upgrade that is over and had found something better, it has why
+// that came to nothing.
+func SearchSaid(next keep.Job, r Result) *keep.HistorySearch {
+	if r.Search == nil || next.Kind != keep.JobUpgrade || next.Status != keep.JobFailed {
+		return r.Search
+	}
+	said := *r.Search
+	switch {
+	case r.SelectionStop != "":
+		said.Ended = string(keep.JobSelectionStopped)
+	case r.Verdict == AddsOff:
+		said.Ended = string(keep.JobAddsOff)
+	case r.Verdict == AwaitingAdd:
+		said.Ended = keep.ReasonAwaitingAdd
+	case r.Verdict == AccountUnreadable || r.Unread:
+		said.Ended = keep.ReasonAccountUnreadable
+	default:
+		said.Ended = string(keep.JobExhausted)
+	}
+	return &said
+}
+
+// pickSpent reports whether the exact release of job j has a spent attempt
+// (keep.Spent).
+func pickSpent(j keep.Job) bool {
+	p, ok := keep.ParsePick(j.ResumeRelease)
+	return ok && keep.Spent(j.Attempts, p.Release, p.Content)
 }

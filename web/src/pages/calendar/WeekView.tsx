@@ -1,12 +1,14 @@
 import { cn } from "@braedonsaunders/appkit-ui";
 import { Check, Moon } from "lucide-react";
 import { t, tn } from "../../i18n";
-import { Badges, EntryArt, KindIcon, ViewerStack, entryLabel } from "./parts";
+import { Badges, EntryArt, KeptIcon, KindIcon, ViewerStack, entryLabel } from "./parts";
 import {
+  KEPT_META,
   STATE_META,
   addDays,
   episodeCode,
   formatDay,
+  releaseLabel,
   stateOn,
   type CalendarEntry,
   type CalendarViewer,
@@ -133,7 +135,7 @@ function Tile({
           {entry.kind === "episode"
             ? episodeCode(entry)
             : entry.kind === "movie"
-              ? t("Movie")
+              ? releaseLabel(entry) || t("Movie")
               : t("Season {number}", { number: entry.season ?? 0 })}
         </span>
       </span>
@@ -154,6 +156,12 @@ function Tile({
             {meta.label}
           </span>
         </span>
+        {entry.kept ? (
+          <span className="flex min-w-0 max-w-full items-center gap-1 text-[11px] font-medium text-fg-muted">
+            <KeptIcon state={entry.kept} />
+            <span className="min-w-0 [overflow-wrap:anywhere]">{KEPT_META[entry.kept].label}</span>
+          </span>
+        ) : null}
         <ViewerStack entry={entry} viewers={viewers} size={18} max={3} className="shrink-0" />
       </span>
     </button>

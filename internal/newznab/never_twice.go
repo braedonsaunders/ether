@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -86,6 +87,7 @@ func (c *Client) keptByAliases(ctx context.Context, known vault.AliasOutcomes, r
 		if dir := c.legacyDir(); dir != "" {
 			for _, id := range legacy {
 				if body, err := os.ReadFile(filepath.Join(dir, id+".nzb")); err == nil && len(body) > 0 {
+					body = nzb.WithoutHints(body)
 					if err := c.keepNZB(ctx, r, body); errors.Is(err, core.ErrNotMediaFile) {
 						return nil, err
 					}

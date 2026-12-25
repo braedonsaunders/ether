@@ -55,6 +55,9 @@ func (s *Service) EditMembers(ctx context.Context, id string, add, remove, resto
 	if err := s.prepareUpdate(ctx, row, &sp); err != nil {
 		return nil, err
 	}
+	if err := s.MayChange(ctx, row.id); err != nil {
+		return nil, err
+	}
 	if err := s.saveMemberEdit(ctx, row, sp, removed); err != nil {
 		return nil, err
 	}
