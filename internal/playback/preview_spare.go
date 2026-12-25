@@ -327,21 +327,14 @@ func (s *session) couldWait(g *generation, now time.Time, delivery core.SourceDe
 // sourceIsFast reports that the source brought the film faster than it plays.
 // It only looks at the samples that are there. The caller holds s.speedMu.
 func (s *session) sourceIsFast(now time.Time, delivery core.SourceDelivery, film float64) bool {
-	var base deliverySample // the oldest in the window; without one the whole time counts
-	known := false
-	for _, sample := range s.delivery.samples[:s.delivery.count] {
-		if delivery.Bytes < sample.bytes || delivery.Fetches < sample.fetches || delivery.Busy != 0 && delivery.Busy < sample.busy {
-			continue // of another source
-		}
-		known = true
-		if now.Sub(sample.at) <= speedWindow*time.Second {
-			base = sample
-			break
-		}
-	}
-	if !known || now.Sub(base.at) < spareSpeedSpan {
+	samples := s.delivery.samples[:s.delivery.count]
+	first := slices.IndexFunc(samples, func(b deliverySample) bool { // else of another source
+		return delivery.Bytes >= b.bytes && delivery.Fetches >= b.fetches && (delivery.Busy == 0 || delivery.Busy >= b.busy)
+	})
+	if first < 0 || now.Sub(samples[first].at) < spareSpeedSpan {
 		return false
 	}
+	base := samples[first]
 	// What came in the time in which something was asked for. A play that has
 	// all it needs for now asks for nothing: then the whole time counts. One
 	// that waits without asking has a read that waits.

@@ -214,11 +214,15 @@ func TestSpareReadReady(t *testing.T) {
 		"a film that has read nothing from its source": {func(r *rig) { r.src.set(core.SourceDelivery{}) }, false},
 		"a film that has all it needs for now":         {func(r *rig) { idle(r, 3) }, true},
 		"the same from a slow source":                  {func(r *rig) { idle(r, 1.1) }, false},
-		"a source that is silent":                      {func(r *rig) { r.src.set(core.SourceDelivery{InFlight: 1, Busy: 10 * time.Second}) }, false},
-		"no rate yet":                                  {func(r *rig) { r.s.resetSpeed(r.h.clock.Now().Add(-time.Hour), time.Second) }, false},
-		"a source that has no time":                    {func(r *rig) { r.src.busy = true }, false},
-		"a paused film":                                {func(r *rig) { locked(r.s, func() { r.s.viewerState = "paused" }) }, false},
-		"a film paused long ago":                       {func(r *rig) { locked(r.s, func() { r.s.viewerState, r.s.viewerAt = "paused", time.Time{} }) }, false},
+		"a source measured for a short time": {func(r *rig) {
+			speed(r.s, func() { r.s.delivery = deliveryTracker{} })
+			r.s.recordDelivery(core.SourceDelivery{}, r.h.clock.Now().Add(-spareSpeedSpan+time.Second))
+		}, false},
+		"a source that is silent":   {func(r *rig) { r.src.set(core.SourceDelivery{InFlight: 1, Busy: 10 * time.Second}) }, false},
+		"no rate yet":               {func(r *rig) { r.s.resetSpeed(r.h.clock.Now().Add(-time.Hour), time.Second) }, false},
+		"a source that has no time": {func(r *rig) { r.src.busy = true }, false},
+		"a paused film":             {func(r *rig) { locked(r.s, func() { r.s.viewerState = "paused" }) }, false},
+		"a film paused long ago":    {func(r *rig) { locked(r.s, func() { r.s.viewerState, r.s.viewerAt = "paused", time.Time{} }) }, false},
 		"a player that has gone without a word": {func(r *rig) {
 			locked(r.s, func() { r.s.viewerAt = r.h.clock.Now().Add(-viewerReportGap - time.Second) })
 		}, false},
