@@ -57,7 +57,12 @@ func (a *App) buildAvailability(upgradeState func() availability.FeedUpgradeStat
 			return a.indexers.Search(ctx, req)
 		}), Active: a.somebodyWatches,
 		VerifyContext: a.playback.AvailabilityVerifyContext,
-		Seal:          func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
+		EpisodesPlayable: func(keys []core.RatingKey) {
+			if a.cachefill != nil {
+				a.cachefill.NotePlayable(keys)
+			}
+		},
+		Seal: func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
 		Open: func(raw string) (string, error) {
 			b, e := a.cfg.Unseal("availability-release", raw)
 			return string(b), e

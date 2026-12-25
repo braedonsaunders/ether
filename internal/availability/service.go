@@ -91,6 +91,9 @@ type Deps struct {
 	// Async enables resumable admission of retained evidence for a new gate policy.
 	Async     bool
 	Clustered bool
+	// EpisodesPlayable receives the episodes a gate change made playable.
+	// It is called synchronously after the gate commit and must not block.
+	EpisodesPlayable func([]core.RatingKey)
 }
 
 type Service struct {
