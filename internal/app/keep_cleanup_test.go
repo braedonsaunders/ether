@@ -416,7 +416,7 @@ func TestCleanupWaitsForKeepsTables(t *testing.T) {
 		if _, err := a.db.ExecContext(t.Context(), `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=?`, version); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.keepNames(t.Context(), nil, nil, nil); !errors.Is(err, debrid.ErrCleanupNotReady) {
+		if _, err := a.keepNames(t.Context(), nil, 0, nil); !errors.Is(err, debrid.ErrCleanupNotReady) {
 			t.Errorf("before keep/%d: %v", version, err)
 		}
 	}

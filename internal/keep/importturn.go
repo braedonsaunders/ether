@@ -228,7 +228,7 @@ func (i *Imports) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		}
 	}
 	if now.Sub(i.forgotten).Abs() >= importForgets {
-		if err := s.forgetImports(ctx, now.Add(-importForget)); err != nil {
+		if err := s.forgetImports(ctx, now); err != nil {
 			return false, 0, err
 		}
 		i.forgotten = now
@@ -342,16 +342,23 @@ func (s *Store) importTx(ctx context.Context, r importRow, do func(*Store) error
 	})
 }
 
-// forgetImports drops what was read before then and never confirmed.
-func (s *Store) forgetImports(ctx context.Context, before time.Time) error {
-	const old = ` FROM keep_imports WHERE step<=? AND created_at<?`
+// importOver is the one rule for an import that nobody confirmed in time, a condition on
+// its rows with the arguments of overBy: it is no longer there for whoever looks or wants
+// to confirm it, a clean-up does not wait for it, and it is dropped.
+const importOver = `(step<=? AND created_at<?)`
+
+func overBy(now time.Time) []any { return []any{ImportReady, ms(now.Add(-importForget))} }
+
+// forgetImports drops those that are over.
+func (s *Store) forgetImports(ctx context.Context, now time.Time) error {
+	const old = ` FROM keep_imports WHERE ` + importOver
 	var sources []string
 	if err := s.each(ctx, `SELECT DISTINCT source`+old, func(rows *sql.Rows) error {
 		var source string
 		err := rows.Scan(&source)
 		sources = append(sources, source)
 		return err
-	}, ImportReady, ms(before)); err != nil {
+	}, overBy(now)...); err != nil {
 		return err
 	}
 	for _, source := range sources {
@@ -359,7 +366,7 @@ func (s *Store) forgetImports(ctx context.Context, before time.Time) error {
 			if err := s.lockImport(ctx, tx, source); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `DELETE`+old+` AND source=?`, ImportReady, ms(before), source)
+			_, err := tx.ExecContext(ctx, `DELETE`+old+` AND source=?`, append(overBy(now), source)...)
 			return err
 		}); err != nil {
 			return err

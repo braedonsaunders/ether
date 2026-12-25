@@ -292,7 +292,7 @@ func (s Service) ConfirmImport(ctx context.Context, p Principal, source string, 
 	}
 	return s.changeImport(ctx, p, source, func(st *Store, now time.Time) error {
 		var unread, ready int
-		if err := st.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN step<? THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN step=? THEN 1 ELSE 0 END),0) FROM keep_imports WHERE source=?`, ImportReady, ImportReady, source).Scan(&unread, &ready); err != nil {
+		if err := st.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN step<? THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN step=? THEN 1 ELSE 0 END),0) FROM keep_imports WHERE source=? AND NOT `+importOver, append([]any{ImportReady, ImportReady, source}, overBy(now)...)...).Scan(&unread, &ready); err != nil {
 			return err
 		}
 		switch {
@@ -401,7 +401,7 @@ func (s Service) Import(ctx context.Context, p Principal, source string) (out Im
 		if err != nil {
 			return err
 		}
-		if err := st.each(ctx, `SELECT step,COUNT(*),SUM(CASE WHEN after_at>? THEN 1 ELSE 0 END) FROM keep_imports WHERE source=? GROUP BY step`, func(rows *sql.Rows) error {
+		if err := st.each(ctx, `SELECT step,COUNT(*),SUM(CASE WHEN after_at>? THEN 1 ELSE 0 END) FROM keep_imports WHERE source=? AND NOT `+importOver+` GROUP BY step`, func(rows *sql.Rows) error {
 			var step, n, waits int
 			err := rows.Scan(&step, &n, &waits)
 			out.Titles += n
@@ -412,7 +412,7 @@ func (s Service) Import(ctx context.Context, p Principal, source string) (out Im
 			out.Running = out.Running || step > ImportReady
 			out.Ready = step == ImportReady && out.Titles == n
 			return err
-		}, ms(now), source); err != nil {
+		}, append([]any{ms(now), source}, overBy(now)...)...); err != nil {
 			return err
 		}
 		if out.Titles == 0 {

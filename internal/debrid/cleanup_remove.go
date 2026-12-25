@@ -32,6 +32,9 @@ type CleanupPreview struct {
 	sources CleanupSources
 	uses    []CleanupUse
 	stopped bool
+	// removes is the reading of Kept that the removals share. It is not the preview's:
+	// what was learned while a person looked at that counts.
+	removes uint64
 
 	mu      sync.Mutex
 	results []CleanupResult // of the rows already decided
@@ -105,7 +108,7 @@ func (s *Service) PreviewCleanup(ctx context.Context, providerID string, src Cle
 
 func (s *Service) previewCleanup(ctx context.Context, o Observation, src CleanupSources) (*CleanupPreview, []CleanupUse, error) {
 	o.Rows = slices.Clone(o.Rows)
-	uses, err := s.cleanupRows(ctx, o, nil, src, newClaimID())
+	uses, err := s.cleanupRows(ctx, o, nil, src, newClaimID(), cleanupReading{number: s.cleanupReads.Add(1)})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -291,6 +294,15 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		skip(use)
 		return res, nil
 	}
+	if p.removes == 0 {
+		// The first removal reads the names anew. It takes seconds with very many titles,
+		// which neither the account nor the last check is to wait for.
+		number := s.cleanupReads.Add(1)
+		if _, err := p.sources.Kept(ctx, number, []KeptItem{{Hash: item.Hash, Name: o.Display[item].Name}}); err != nil {
+			return res, err
+		}
+		p.removes = number
+	}
 	current := func() bool {
 		return o.Current() && s.entryByID(o.ProviderID) == e && e.accountFP() == o.CredentialFP && !s.closing()
 	}
@@ -339,11 +351,15 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		defer cancel()
 		check := o
 		check.Rows = []ObservedItem{item}
+		paths := make([]string, len(files))
+		for i, f := range files {
+			paths[i] = f.Path
+		}
 		var failed error
 		a = s.cleanupAttempt(e, item, newClaimID())
 		a.shown = &shownItem{display: o.Display[item]}
 		a.confirmed = func(ctx context.Context) bool {
-			uses, err := s.cleanupRows(ctx, check, beside, p.sources, a.id)
+			uses, err := s.cleanupRows(ctx, check, beside, p.sources, a.id, cleanupReading{p.removes, paths})
 			if errors.Is(cmp.Or(ctx.Err(), err), context.DeadlineExceeded) && caller.Err() == nil {
 				failed = ErrCleanupSlow // nothing is asked of the provider there
 				return false

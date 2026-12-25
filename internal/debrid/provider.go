@@ -520,16 +520,22 @@ type diagnosticKey struct{}
 type providerDiagnostic struct {
 	log                     *slog.Logger
 	provider, release, hash string
+	restore                 bool // of an account restore
 }
+
+// logCode is a provider's code that can be nothing else.
+var logCode = regexp.MustCompile(`^(?:[A-Za-z_]{1,32}|\d{1,6})$`)
 
 // diagnosticOf is what the log may say about a request for a torrent: the
 // provider's name without its key, and nothing of the torrent when an account
-// restore asks. What it puts back is the owner's, and others read the log.
+// restore asks, nor what the provider says, which can name it. What it puts back is the
+// owner's, and others read the log.
 func diagnosticOf(ctx context.Context, log *slog.Logger, cfg config.DebridProvider, release, hash string) providerDiagnostic {
-	if restoresAccount(ctx, nil) {
+	restore := restoresAccount(ctx, nil)
+	if restore {
 		release, hash = "", ""
 	}
-	return providerDiagnostic{log, cleanDiagnostic(displayName(cfg), cfg.APIKey), release, hash}
+	return providerDiagnostic{log, cleanDiagnostic(displayName(cfg), cfg.APIKey), release, hash, restore}
 }
 
 var diagnosticURL = regexp.MustCompile(`(?i)\b(?:https?|udp|magnet)(?::|%3a)[^\s"']+`)
@@ -745,6 +751,12 @@ func logProviderResponse(ctx context.Context, key string, status int, code, msg 
 		return
 	}
 	clean := func(s string) string { return cleanProviderDiagnostic(ctx, s, key) }
+	if d.restore {
+		msg = ""
+		if !logCode.MatchString(code) {
+			code = ""
+		}
+	}
 	if code == "" {
 		code = fmt.Sprintf("HTTP %d", status)
 	}

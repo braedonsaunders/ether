@@ -45,7 +45,10 @@ var reTorrent = regexp.MustCompile(`(?i)\b[0-9a-f]{40}\b`)
 // match.Resume), as far as it saw them. What the job noted of its releases counts beside
 // that (mayWait).
 const wantedSQL = `SELECT resume_release,attempts FROM keep_jobs WHERE status IN ('queued','running','waiting')
- UNION ALL SELECT resume_release,'' FROM keep_jobs j WHERE status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)`
+ UNION ALL SELECT resume_release,'' FROM keep_jobs j WHERE ` + failedPick
+
+// failedPick is a job j whose release a person picked and that waits for that person now.
+const failedPick = `status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)`
 
 // mayWait are the torrents that a job could wait for by what it noted of its releases
 // (Job.Attempts): those it last saw as unfinished, or could not read. What neither the
@@ -172,8 +175,8 @@ type ImportUnderWay struct {
 // many by a name or a link alone, and those it has not read yet not at all, so meanwhile
 // any item can be one of them. A title nothing of which was there, or whose copies could
 // not be bound (ImportMissing), is protected by its torrents and its names (LookedFor). An
-// import that nobody confirmed is over after a week, also while Keep is off and nobody
-// forgets it (forgetImports).
+// import that nobody confirmed is over after a week (importOver), also while Keep is off and
+// nobody forgets it.
 func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
@@ -181,7 +184,7 @@ func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 	}
 	var out []ImportUnderWay
 	err = s.each(ctx, `SELECT source,MIN(step),MIN(CASE WHEN step=? AND detail LIKE '%"stopped":true%' THEN 1 ELSE 0 END) FROM keep_imports
- WHERE step IN (?,?,?) AND created_at>=? OR step IN (?,?) GROUP BY source ORDER BY source`, func(rows *sql.Rows) error {
+ WHERE step<>? AND NOT `+importOver+` GROUP BY source ORDER BY source`, func(rows *sql.Rows) error {
 		var i ImportUnderWay
 		var step, stopped int
 		err := rows.Scan(&i.Source, &step, &stopped)
@@ -197,6 +200,6 @@ func (s *Store) Importing(ctx context.Context) ([]ImportUnderWay, error) {
 		}
 		out = append(out, i)
 		return err
-	}, ImportKept, ImportRead, ImportHistory, ImportReady, ms(now.Add(-importForget)), ImportConfirmed, ImportKept)
+	}, append([]any{ImportKept, ImportMissing}, overBy(now)...)...)
 	return out, err
 }

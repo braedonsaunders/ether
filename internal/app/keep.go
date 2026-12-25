@@ -616,11 +616,12 @@ func (a *App) keepProtectedItems(ctx context.Context, items []debrid.KeepRemoval
 }
 
 // cleanupSources is what an account clean-up asks this server before an item goes. Every
-// question is answered from what is stored at that moment.
+// question is answered from what is stored at that moment, but for what LookedFor keeps for
+// one reading.
 func (a *App) cleanupSources() debrid.CleanupSources {
 	looked := &keep.LookedFor{Store: a.keepRunner.Store, Configured: a.keepConfigured, Titles: a.catalog.AllTitleNames, Anime: a.resolver.AnimeNamesHeld, Load: a.resolver.LoadAnimeNames, NameKey: debrid.KeepNameKey}
-	kept := func(ctx context.Context, hashes, names []string) (debrid.KeptNames, error) {
-		return a.keepNames(ctx, looked, hashes, names)
+	kept := func(ctx context.Context, reading uint64, items []debrid.KeptItem) (debrid.KeptNames, error) {
+		return a.keepNames(ctx, looked, reading, items)
 	}
 	return debrid.CleanupSources{DatabaseTime: a.keepRunner.Store.DatabaseTime, Kept: kept, Choices: a.cleanupChoices, Held: a.keepProtectedItems}
 }
@@ -716,7 +717,7 @@ func (a *App) importsInTheWay(under []keep.ImportUnderWay) error {
 
 // keepNames is what Keep's records say of torrents without an item
 // (CleanupSources.Kept). They are written whether Keep is on or off.
-func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, hashes, names []string) (out debrid.KeptNames, err error) {
+func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, reading uint64, items []debrid.KeptItem) (out debrid.KeptNames, err error) {
 	for _, version := range []int{18, keep.ImportStep, keep.CleanupStep} { // 18: keep_jobs_latest
 		if ready, err := store.Applied(ctx, a.db, "keep", version); err != nil {
 			return out, err
@@ -730,7 +731,11 @@ func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, hashes, nam
 	} else if len(under) > 0 {
 		return out, a.importsInTheWay(under)
 	}
-	found, err := looked.Of(ctx, hashes, names)
+	hashes, asked := make([]string, len(items)), make([]keep.LookedForItem, len(items))
+	for i, item := range items {
+		hashes[i], asked[i] = item.Hash, keep.LookedForItem{Torrent: item.Hash, Name: item.Name, Files: item.Files}
+	}
+	found, err := looked.Of(ctx, reading, asked)
 	if err != nil {
 		return out, err
 	}

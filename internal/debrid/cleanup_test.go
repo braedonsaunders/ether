@@ -216,6 +216,8 @@ type cleanupRig struct {
 	left      map[string]bool
 	looking   bool
 	unread    bool
+	ofFile    string   // a file with this ending is of a title without a copy
+	asked     []uint64 // the readings Kept was asked in
 	keptErr   error
 	at        int // the ask of the rule at which arrive runs
 	asks      int
@@ -461,10 +463,11 @@ func (r *cleanupRig) sources() CleanupSources {
 			}
 			return r.pins, r.choices, nil
 		},
-		Kept: func(_ context.Context, _, names []string) (KeptNames, error) {
-			looking := make([]bool, len(names))
+		Kept: func(_ context.Context, reading uint64, items []KeptItem) (KeptNames, error) {
+			r.asked = append(r.asked, reading)
+			looking := make([]bool, len(items))
 			for i := range looking {
-				looking[i] = r.looking
+				looking[i] = r.looking || r.ofFile != "" && slices.ContainsFunc(items[i].Files, func(f string) bool { return strings.HasSuffix(f, r.ofFile) })
 			}
 			return KeptNames{Wanted: r.wanted, Left: r.left, Looking: looking, Unread: r.unread}, r.keptErr
 		},
@@ -709,6 +712,48 @@ func TestCleanupOutcomes(t *testing.T) {
 	}
 }
 
+// What takes long to read of Keep's titles is read once for a list, and once more for the
+// removals that follow it: what was learned between the two counts. Before a removal the
+// files that were read anyway are asked about too.
+func TestCleanupReadsAnew(t *testing.T) {
+	db := store.OpenTest(t)
+	for i, kind := range cleanupKinds {
+		t.Run(kind, func(t *testing.T) {
+			r := newCleanupRig(t, db, kind, 6900+10*i)
+			r.copies = []*cleanupCopy{{id: fmt.Sprint(6905 + 10*i), state: r.state, added: r.added}}
+			p, _, uses, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+			if err != nil || len(uses) != 2 || len(r.asked) != 1 {
+				t.Fatal(uses, r.asked, err)
+			}
+			for i := range uses {
+				if res, err := p.RemoveConfirmed(t.Context(), i, true); res.Outcome != CleanupRemoved || err != nil {
+					t.Fatalf("%+v %v", res, err)
+				}
+			}
+			list, removals := r.asked[0], r.asked[1:]
+			if len(removals) != 5 || removals[0] == list || len(slices.Compact(removals)) != 1 {
+				t.Errorf("asked in the readings %v", r.asked)
+			}
+
+			if _, _, _, err = r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil {
+				t.Fatal(err)
+			}
+			if last := r.asked[len(r.asked)-1]; last == list || last == removals[0] {
+				t.Error("two lists share a reading")
+			}
+
+			r = newCleanupRig(t, db, kind, 6901+10*i)
+			if p, _, uses, err = r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil || uses[0].Protected() {
+				t.Fatal(uses, err)
+			}
+			r.ofFile = ".mkv"
+			if res, err := p.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupSkipped || !slices.Contains(res.Reasons, CleanupLooking) || err != nil || r.deletes != 0 {
+				t.Errorf("a file of an open title: %+v %v", res, err)
+			}
+		})
+	}
+}
+
 // What passes by itself, met at any step before the delete leaves, leaves
 // the row and the preview as they were: the next try removes the item.
 func TestCleanupLater(t *testing.T) {
@@ -805,7 +850,7 @@ func TestCleanupQueries(t *testing.T) {
 		}
 		ctx, stats := store.WithQueryStats(t.Context())
 		began := time.Now()
-		uses, err := r.cleanupRows(ctx, many, nil, r.sources(), "claim")
+		uses, err := r.cleanupRows(ctx, many, nil, r.sources(), "claim", cleanupReading{})
 		if err != nil {
 			t.Fatal(err)
 		}

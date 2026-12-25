@@ -31,8 +31,7 @@ type RestoreOutcome string
 
 const (
 	RestoreSkipped RestoreOutcome = "skipped" // the run ended before this row
-	// RestoreRefused: this server does not send the row, for its name or
-	// hash.
+	// RestoreRefused: the torrent is not taken, for its name or hash.
 	RestoreRefused RestoreOutcome = "refused"
 	// RestorePresent: the account already holds the hash, finished.
 	RestorePresent RestoreOutcome = "present"
@@ -71,13 +70,18 @@ const (
 	// known. It is sent again only once a whole listing read later shows the
 	// hash missing.
 	RestoreUnclear RestoreOutcome = "unclear"
+	// RestoreAsked: the hash was sent, by this restore or by anybody else, and
+	// the account answered something about itself (a limit, a pause), or the
+	// listing is too early to show it. The row stays open: a listing read
+	// later says whether it is there, and one that is not is sent again.
+	RestoreAsked RestoreOutcome = "asked, not clear yet"
 )
 
 // OpenAfter reports a row that is not decided when a run ends, stopped by
 // stop or not: the next run goes on with it. A row on whose item something
 // is still to be done does not hold up the rows after it.
 func (o RestoreOutcome) OpenAfter(stop error) bool {
-	return o == RestoreChoosing || o == RestoreUnread || o == RestoreSkipped && stop != nil
+	return o == RestoreChoosing || o == RestoreUnread || o == RestoreAsked || o == RestoreSkipped && stop != nil
 }
 
 // RestoreAction is what a restore would do about a hash the account lists.
@@ -259,7 +263,8 @@ type AccountRestore struct {
 	listing *RestoreListing
 	done    map[string]restoredRow
 	reread  map[string]bool // hashes the account was read again for
-	sent    int             // adds that left
+	sent    int             // Sent
+	asked   int             // Asked
 	chosen  int             // file selections that may have left
 	agreed  bool
 }
@@ -466,8 +471,13 @@ func (r *AccountRestore) Close() {
 // Listing is the reading in hand, for the run that goes on after a wait.
 func (r *AccountRestore) Listing() *RestoreListing { return r.listing }
 
-// Sent is how many adds this run sent.
+// Sent is how many adds this run sent, without those that ended with an answer
+// about the account: their rows are open, and an add may be sent for them again.
 func (r *AccountRestore) Sent() int { return r.sent }
+
+// Asked is how many adds this run sent that ended as RestoreAsked: the account may
+// have taken them.
+func (r *AccountRestore) Asked() int { return r.asked }
 
 // Selected is how often this run chose an item's files, or may have.
 func (r *AccountRestore) Selected() int { return r.chosen }
@@ -613,13 +623,25 @@ func (r *AccountRestore) Restore(hash, name string, add bool) (outcome RestoreOu
 	if row, ok := r.listing.items[hash]; ok {
 		return r.onAccount(row, name, add)
 	}
-	if err := r.sentLately(r.ctx, hash, ""); errors.Is(err, errRestoreSentLately) {
-		return RestoreUnclear, err, nil
-	} else if err != nil {
-		return RestoreSkipped, nil, err
-	}
 	if !add {
 		return RestoreGone, errKeepItemGone, nil
+	}
+	lately := r.sentLately(r.ctx, hash, "")
+	if errors.Is(lately, errRestoreSentLately) && r.s.now().Sub(r.listing.at) >= keepSendWindow {
+		// A new listing can show by now what this one is too early for.
+		r.listing = nil
+		if err := r.haveListing(); err != nil {
+			return RestoreSkipped, nil, err
+		}
+		if row, ok := r.listing.items[hash]; ok {
+			return r.onAccount(row, name, add)
+		}
+		lately = r.sentLately(r.ctx, hash, "")
+	}
+	if errors.Is(lately, errRestoreSentLately) {
+		return RestoreAsked, lately, nil
+	} else if lately != nil {
+		return RestoreSkipped, nil, lately
 	}
 	if err := r.public(r.ctx, hash); errors.Is(err, ErrRestorePrivate) {
 		return RestorePrivate, err, nil
@@ -645,12 +667,22 @@ func (r *AccountRestore) Restore(hash, name string, add bool) (outcome RestoreOu
 		},
 		AuthorizeSelect: r.maySelect(hash, &selected),
 	})
-	if rcpt.Sent {
-		r.sent++
-	}
 	if selected {
 		r.chosen++
 	}
+	defer func() {
+		if !rcpt.Sent {
+			return
+		}
+		if KeepHeld(err) && outcome == RestoreSkipped {
+			outcome = RestoreUnread // the account has it, whatever could not be read
+		}
+		if outcome == RestoreAsked {
+			r.asked++
+		} else if outcome != RestoreSkipped {
+			r.sent++
+		}
+	}()
 	if KeepHeld(err) && !r.reread[hash] {
 		// The account has it after all: added since the listing, or under an
 		// item an earlier answer meant. A new listing names it.
@@ -659,7 +691,7 @@ func (r *AccountRestore) Restore(hash, name string, add bool) (outcome RestoreOu
 			return RestoreSkipped, err, err
 		}
 		if row, ok := r.listing.items[hash]; ok {
-			return r.onAccount(row, name, add && !rcpt.Sent)
+			return r.onAccount(row, name, !rcpt.Sent)
 		}
 	}
 	outcome, reason, stop = r.result(r.outcome(hash, name, rcpt, selected, err))
@@ -717,10 +749,13 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string, add bool) (Res
 		}
 		return RestoreUnfinished, errRestoreUnfinished, nil
 	}
-	outcome, err := r.judge(row, name, sent, false, nil)
-	if outcome == RestoreUnclear && errors.Is(err, errKeepItemGone) && !add {
-		return RestoreGone, err, nil
+	gone := func(outcome RestoreOutcome, err error) (RestoreOutcome, error) {
+		if outcome == RestoreUnclear && errors.Is(err, errKeepItemGone) && !add {
+			outcome = RestoreGone
+		}
+		return outcome, err
 	}
+	outcome, err := gone(r.judge(row, name, sent, false, nil))
 	if claim == "" || outcome != RestoreChoosing || r.listing.items[row.Hash].State != ObservedAwaitSelection {
 		return r.result(outcome, err)
 	}
@@ -742,7 +777,7 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string, add bool) (Res
 	if selected {
 		r.chosen++
 	}
-	outcome, reason, stop := r.result(r.judge(row, name, true, selected, err))
+	outcome, reason, stop := r.result(gone(r.judge(row, name, true, selected, err)))
 	if !outcome.OpenAfter(stop) {
 		r.done[row.Hash] = restoredRow{outcome, reason}
 	}
@@ -778,10 +813,18 @@ func (r *AccountRestore) present(row ObservedItem, name string, add bool) (Resto
 	return r.Restore(row.Hash, name, add)
 }
 
-// result settles a row's outcome with the error its steps ended with.
+// result settles a row's outcome with the error its steps ended with. It is the
+// one table of what an error means. An answer about the account (a limit, a login, no
+// room) leaves the row open, also of an add that was sent. One that was refused
+// (RestoreUnavailable) made no item: it is as if it had not been sent, except that an
+// error without a place here is then an answer about the torrent.
 func (r *AccountRestore) result(outcome RestoreOutcome, err error) (RestoreOutcome, error, error) {
-	if errors.Is(err, errKeepTrialStays) || errors.Is(err, errKeepDownloadOff) && !errors.Is(err, errKeepPrivate) {
+	if needsAgreement(err) {
 		err = fmt.Errorf("%w: %w", ErrRestoreDownloads, err)
+	}
+	refused := outcome == RestoreUnavailable
+	if refused {
+		outcome = RestoreSkipped
 	}
 	restored := outcome == RestoreAdded || outcome == RestorePresent
 	if !restored && err == nil {
@@ -790,10 +833,12 @@ func (r *AccountRestore) result(outcome RestoreOutcome, err error) (RestoreOutco
 	switch {
 	case restored && !restoreStops(err):
 		err = nil // the item is there, whatever a later step made of it
-	case outcome == RestoreUnread, outcome == RestoreChoosing:
+	case outcome == RestoreUnread, outcome == RestoreChoosing, outcome == RestoreAsked:
 		stop := r.stopped()
 		if stop == nil && (passing(err) || restoreStops(err)) {
 			stop = err
+		} else if stop == nil && takesNothing(err) {
+			stop = restoreWait{err}
 		}
 		return outcome, err, stop
 	case outcome != RestoreSkipped || restoreStops(err):
@@ -803,14 +848,18 @@ func (r *AccountRestore) result(outcome RestoreOutcome, err error) (RestoreOutco
 		return outcome, err, err // nothing was sent: the run waits, the row stays open
 	case errors.Is(err, ErrRestorePrivate), errors.Is(err, errKeepPrivate), errors.Is(err, core.ErrPrivateUncached):
 		outcome, err = RestorePrivate, ErrRestorePrivate
-	case errors.Is(err, errKeepUnconfirmed), errors.Is(err, errRDAddUnconfirmed), errors.Is(err, errRestoreSentLately), KeepHeld(err):
+	case errors.Is(err, errKeepUnconfirmed), errors.Is(err, errRDAddUnconfirmed), errors.Is(err, errRestoreSentLately):
+		outcome = RestoreAsked
+	case KeepHeld(err):
 		outcome = RestoreUnclear
-	case obstructed(err):
+	case takesNothing(err), !refused && obstructed(err):
 		return outcome, err, cmp.Or[error](r.stopped(), restoreWait{err})
 	case errors.Is(err, core.ErrNotCached):
 		outcome = RestoreUnavailable
 	case errors.Is(err, core.ErrReleaseRejected):
 		outcome = RestoreRefused
+	case refused:
+		outcome = RestoreUnavailable
 	default:
 		return outcome, err, cmp.Or(r.stopped(), err) // no answer about the torrent: the row stays open
 	}
@@ -874,11 +923,14 @@ func (r *AccountRestore) judge(row ObservedItem, name string, sent, selected boo
 		return RestoreSkipped, got.Err // as present says it
 	case got.Answer == KeepUnknown && !sent:
 		return RestoreUnclear, cmp.Or(err, got.Err)
-	case got.Answer == KeepUnknown && (unsent || passing(got.Err) || r.stopped() != nil):
+	case got.Answer == KeepUnknown && (unsent || passing(got.Err) || restoreStops(got.Err) || r.stopped() != nil):
 		r.listing.unread[hash] = true
 		return RestoreUnread, got.Err
 	case got.Answer == KeepGone:
-		return RestoreUnclear, cmp.Or(err, errKeepItemGone)
+		if err != nil {
+			return RestoreUnclear, fmt.Errorf("%w: %w", errKeepItemGone, err)
+		}
+		return RestoreUnclear, errKeepItemGone
 	}
 	return RestoreUnclear, err
 }
@@ -895,8 +947,15 @@ func (r *AccountRestore) outcome(hash, name string, rcpt KeepReceipt, selected b
 		return RestoreSkipped, err
 	case rcpt.Outcome == KeepRejected:
 		return RestoreUnavailable, err
+	case !unanswered(err) && (passing(err) || restoreStops(err) || takesNothing(err) || needsAgreement(err)):
+		return RestoreAsked, err
 	}
 	return RestoreUnclear, err
+}
+
+// unanswered reports a request whose answer never came.
+func unanswered(err error) bool {
+	return errors.Is(err, ErrTransport) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // restoreStops reports an error of the account or of this server. Any
@@ -915,12 +974,21 @@ func restoreStops(err error) bool {
 	return errors.As(err, &wait)
 }
 
+// needsAgreement reports downloads that nobody allowed.
+func needsAgreement(err error) bool {
+	return errors.Is(err, errKeepTrialStays) || errors.Is(err, errKeepDownloadOff) && !errors.Is(err, errKeepPrivate)
+}
+
+// takesNothing reports an account that takes nothing at the moment.
+func takesNothing(err error) bool {
+	return errors.Is(err, core.ErrDownloadLimit) || errors.Is(err, core.ErrDownloadPaused) || errors.Is(err, errRDAddPaused)
+}
+
 // obstructed reports an add that sent nothing for a reason that is not the
-// torrent's and may be gone soon: the account or an item could not be read,
-// or the account takes nothing at the moment.
+// torrent's and may be gone soon: the account or an item could not be read.
 func obstructed(err error) bool {
 	for _, w := range []error{ErrListIncomplete, errListUnsettled, errKeepLookupAnswer, core.ErrForegroundOnly, core.ErrSourceUnavailable,
-		errClaimBusy, ErrGone, errKeepItemGone, errKeepItemFailed, core.ErrDownloadLimit, core.ErrDownloadPaused} {
+		errClaimBusy, ErrGone, errKeepItemGone, errKeepItemFailed} {
 		if errors.Is(err, w) {
 			return true
 		}

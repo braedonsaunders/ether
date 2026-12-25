@@ -181,13 +181,26 @@ type CleanupSources struct {
 	// by itself, so one that names no hash is left out on purpose: it stops no
 	// clean-up.
 	Choices func(ctx context.Context, hashes []string) (pins, choices []core.Release, err error)
-	// Kept says what Keep knows of torrents without an item, given their hashes and,
-	// in the same order, the names of their items. While it cannot tell (an import is
-	// under way) it is an error.
-	Kept func(ctx context.Context, hashes, names []string) (KeptNames, error)
+	// Kept says what Keep knows of torrents without an item. While it cannot tell (an
+	// import is under way) it is an error. What takes long to read may be kept from one
+	// question to the next of the same reading, and no longer.
+	Kept func(ctx context.Context, reading uint64, items []KeptItem) (KeptNames, error)
 	// Held is Keep's protection (KeepProtected) for many items at once, in
 	// their order.
 	Held func(ctx context.Context, items []KeepRemoval) ([]bool, error)
+}
+
+// KeptItem is an item that Keep is asked about by its hash and names.
+type KeptItem struct {
+	Hash, Name string
+	Files      []string // the paths of its files, where they were read
+}
+
+// cleanupReading is one reading of CleanupSources.Kept: a preview, or all removals that
+// follow it. files are those of the only row that is asked about.
+type cleanupReading struct {
+	number uint64
+	files  []string
 }
 
 // KeptNames is what Keep knows of torrents without an item.
@@ -267,7 +280,7 @@ func (s *Service) cleanupReady(ctx context.Context) error {
 //
 // A pin or an owner choice written in the moment between the last of these
 // reads and the delete is not locked out.
-func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []ObservedItem, src CleanupSources, claim string) ([]CleanupUse, error) {
+func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []ObservedItem, src CleanupSources, claim string, reading cleanupReading) ([]CleanupUse, error) {
 	if err := s.cleanupReady(ctx); err != nil {
 		return nil, err
 	}
@@ -290,18 +303,18 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	}
 	at = at.Add(-cleanupClockMargin)
 	x := newCleanupIndex(o.Rows)
-	hashes, names := make([]string, len(o.Rows)), make([]string, len(o.Rows))
+	hashes, items := make([]string, len(o.Rows)), make([]KeptItem, len(o.Rows))
 	for i, r := range o.Rows {
-		hashes[i], names[i] = r.Hash, o.Display[r].Name
+		hashes[i], items[i] = r.Hash, KeptItem{r.Hash, o.Display[r].Name, reading.files}
 	}
 	if err := x.choices(ctx, src, hashes); err != nil {
 		return nil, err
 	}
-	known, err := src.Kept(ctx, hashes, names)
+	known, err := src.Kept(ctx, reading.number, items)
 	if err != nil {
 		return nil, err
 	}
-	if len(known.Looking) != len(names) {
+	if len(known.Looking) != len(items) {
 		return nil, ErrCleanupUnavailable
 	}
 	for hash := range known.Wanted {
