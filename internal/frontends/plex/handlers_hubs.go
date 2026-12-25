@@ -47,6 +47,7 @@ type hubCtx struct {
 	renderSec *Section
 	// Search hubs are rendered on demand, with a short GUID verification budget.
 	searchIdentity bool
+	guids          bool // the app asked for external IDs (includeGuids=1)
 	// Shelf presentation is stored with the common snapshot for item hubs.
 	publication     *publishedHubPresentation
 	shelfPath       string
@@ -370,7 +371,7 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 		hs.state == nil && hs.key == "" && !related && !hs.uncacheablePluginShelf
 	isWatchlist := frontend.IsWatchlistHub(h.ID)
 	var page []frontend.Title
-	opts := renderOpts{media: true, state: hs.state, inSection: related, guids: related, detailEpisodes: !hs.plain, vis: &vis,
+	opts := renderOpts{media: true, state: hs.state, inSection: related, guids: related || hc.guids, detailEpisodes: !hs.plain, vis: &vis,
 		section: renderSec, searchIdentity: hc.searchIdentity, membershipChecked: hs.membershipChecked, availabilityInSQL: hs.listingTotal != nil, progress: hs.progress}
 	generation := ""
 	var canonicalTotal *int
@@ -3970,7 +3971,7 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 				if local && scopedSection {
 					spec.renderSec = &scopedSec
 				}
-				hc, vis := s.hubVisibility(ctx, spec, hubCtx{searchIdentity: true})
+				hc, vis := s.hubVisibility(ctx, spec, hubCtx{searchIdentity: true, guids: wantsGuids(r)})
 				prepared := s.prepareHub(ctx, pr, spec, hc, vis)
 				paint := prepared.paint
 				prepared.paint = func(paintCtx context.Context) model.Hub {
@@ -4168,7 +4169,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mc := libraryContainer()
-	mc.Metadata = uniqueSearchRows(s.renderTitles(ctx, pr, res, renderOpts{media: true, searchIdentity: true}), func(i int, row *model.Metadata) wireSearchTitle {
+	mc.Metadata = uniqueSearchRows(s.renderTitles(ctx, pr, res, renderOpts{media: true, searchIdentity: true, guids: wantsGuids(r)}), func(i int, row *model.Metadata) wireSearchTitle {
 		return wireSearchTitle{metadata: row, score: searchScore(i, len(res))}
 	})
 	mc.Size = len(mc.Metadata)
@@ -4608,7 +4609,7 @@ func (s *Server) handleLibrarySearch(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		rendered := s.renderTitles(ctx, pr, surviving, renderOpts{media: true, searchIdentity: true})
+		rendered := s.renderTitles(ctx, pr, surviving, renderOpts{media: true, searchIdentity: true, guids: wantsGuids(r)})
 		for i := range rendered {
 			// PMS names the section here but sends no section id or key.
 			rendered[i].LibrarySectionID, rendered[i].LibrarySectionKey = 0, ""

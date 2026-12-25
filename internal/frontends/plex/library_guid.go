@@ -84,7 +84,7 @@ func (s *Server) libraryByGUID(w http.ResponseWriter, r *http.Request, sec *Sect
 	total := len(titles)
 	start := min(offset, total)
 	titles = titles[start:min(start+size, total)]
-	mc.Metadata = s.renderTitles(ctx, pr, titles, renderOpts{media: true, inSection: sec != nil, section: sec})
+	mc.Metadata = s.renderTitles(ctx, pr, titles, renderOpts{media: true, inSection: sec != nil, section: sec, guids: wantsGuids(r)})
 	mc.Size = len(mc.Metadata)
 	mc.SetPage(offset, total)
 	s.write(w, r, mc)
@@ -316,3 +316,6 @@ func (s *Server) tvdbGUIDKeys(ctx context.Context, id string, typ frontend.Media
 		return nil, frontend.ErrNotFound
 	}
 }
+
+// wantsGuids reports that the app asked for the external IDs of listed titles.
+func wantsGuids(r *http.Request) bool { return r.URL.Query().Get("includeGuids") == "1" }
