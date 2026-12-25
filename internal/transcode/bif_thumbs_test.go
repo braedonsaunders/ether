@@ -626,6 +626,7 @@ func TestThumbnailsSlots(t *testing.T) {
 		{"the last", []time.Duration{45 * time.Minute}, nil},
 		{"keyframes beside the grid", []time.Duration{3 * sec, 18 * sec, 20 * sec, 41 * sec}, nil},
 		{"slots that share a keyframe", []time.Duration{2 * sec, 18 * sec, 47 * sec}, []time.Duration{-1, 2 * sec, 18 * sec, 18 * sec, 40 * sec}},
+		{"a frame that no slot shows", []time.Duration{2 * sec, 27 * sec}, []time.Duration{-1, 2 * sec, 18 * sec, -1, 40 * sec}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			th := newTestThumbs(t, &thumbFake{endAt: -1}, nil)

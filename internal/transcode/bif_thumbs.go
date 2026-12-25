@@ -550,16 +550,12 @@ func (t *Thumbnails) TrickplayState(releaseID string, duration time.Duration) (c
 		return core.TrickplayState{}, false
 	}
 	t.touchLocked(e)
-	state := core.TrickplayState{
-		SampleJPEG:    sample,
-		CoverageUntil: e.coverageUntilLocked(duration),
-		Slots:         e.slotsLocked(duration),
-		Revision:      e.revision,
-		Generating:    t.running[releaseID] != nil,
-	}
+	state := core.TrickplayState{SampleJPEG: sample, Generating: t.running[releaseID] != nil}
+	// All together: an app loads its sheets again when one changes.
 	if told := e.ahead.told; told != nil {
-		// All together: an app loads its sheets again when one changes.
 		state.CoverageUntil, state.Slots, state.Revision = told.coverage, told.slots, told.revision
+	} else {
+		state.CoverageUntil, state.Slots, state.Revision = e.coverageUntilLocked(duration), e.slotsLocked(duration), e.revision
 	}
 	return state, true
 }

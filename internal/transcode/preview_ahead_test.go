@@ -1127,6 +1127,22 @@ func TestAheadLooksOnceWithoutAnyFrame(t *testing.T) {
 		if looks != 4 {
 			t.Errorf("%d looks after an asked frame, want 4", looks)
 		}
+		// The same when that frame is through before the look is.
+		asked = func() {
+			asked = func() {}
+			src := src
+			src.Request = &core.TrickplayRequest{Start: 20 * time.Second, Slots: 1}
+			r.thumbs.RequestTrickplay(context.Background(), src)
+			for !r.thumbs.isIdle("film") {
+				time.Sleep(time.Second)
+			}
+		}
+		r.report(src, 20*time.Second)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if looks != 6 {
+			t.Errorf("%d looks after an asked frame that was quick, want 6", looks)
+		}
 	})
 }
 
