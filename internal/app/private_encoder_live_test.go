@@ -3,6 +3,7 @@ package app
 import (
 	"io"
 	"log/slog"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,11 @@ import (
 )
 
 func TestBuildPrivateEncoderSubscribesToLiveConfigUpdates(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed: the private encoder needs a working one", tool)
+		}
+	}
 	dir := t.TempDir()
 	store, err := config.Open(dir)
 	if err != nil {

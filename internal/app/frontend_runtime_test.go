@@ -160,21 +160,22 @@ func TestPlexFrontendStatusUsesMainListener(t *testing.T) {
 func TestPlexFrontendSettingsUseExistingServerConfig(t *testing.T) {
 	a := setupTestApp(t, true)
 	ctx := context.Background()
+	port := freePort(t)
 	if err := a.cfg.Update(func(c *config.Config) error {
 		c.Server.FriendlyName = "Test Ether"
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.frontends.control.PutSettings(ctx, "plex", frontend.Settings{"port": float64(32401), "serverName": "Other"}); err != nil {
+	if err := a.frontends.control.PutSettings(ctx, "plex", frontend.Settings{"port": float64(port), "serverName": "Other"}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := a.cfg.Get()
-	if cfg.Server.Port != 32401 || cfg.Server.FriendlyName != "Test Ether" || cfg.FrontendPorts["plex"] != 0 {
+	if cfg.Server.Port != port || cfg.Server.FriendlyName != "Test Ether" || cfg.FrontendPorts["plex"] != 0 {
 		t.Fatal(cfg.Server, cfg.FrontendPorts)
 	}
 	settings, err := a.frontends.control.Settings(ctx, "plex")
-	if err != nil || settings["port"] != float64(32401) || settings["serverName"] != nil {
+	if err != nil || settings["port"] != float64(port) || settings["serverName"] != nil {
 		t.Fatal(settings, err)
 	}
 }
