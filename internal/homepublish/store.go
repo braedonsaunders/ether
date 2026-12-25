@@ -286,6 +286,28 @@ func ReplaceKind(ctx context.Context, db *sql.DB, kind string, at time.Time, art
 	return publish(ctx, db, kind, at, artifacts)
 }
 
+// readReplaced reads the documents that publish is about to replace. SQLite walks through
+// each to free its pages. On a slow disk with little of the database in memory that took
+// half a minute, and everybody who saved something waited. What it does not read here the
+// write reads itself.
+func readReplaced(ctx context.Context, db *sql.DB, replaceKind string, artifacts []Artifact) {
+	if store.DialectOf(db) != store.SQLite {
+		return
+	}
+	read := func(where string, args ...any) {
+		var letters sql.NullInt64 // to count them all of it is read
+		_ = store.WorkDB(ctx, db).QueryRowContext(ctx, "SELECT SUM(length(document)) FROM home_published WHERE "+where, args...).Scan(&letters)
+	}
+	if replaceKind != "" {
+		read("kind = ?", replaceKind)
+	}
+	for _, artifact := range artifacts {
+		if artifact.Kind != replaceKind {
+			read("kind = ? AND scope = ?", artifact.Kind, artifact.Scope)
+		}
+	}
+}
+
 func encode(db *sql.DB, artifact Artifact) (string, error) {
 	pack := store.PackRepeatedJSONText
 	if store.DialectOf(db) == store.Postgres {
@@ -316,6 +338,7 @@ func Renew(ctx context.Context, db *sql.DB, revision uint64, at time.Time, artif
 	if err != nil {
 		return false, err
 	}
+	readReplaced(ctx, db, "", []Artifact{artifact})
 	result, err := store.WorkDB(ctx, db).ExecContext(ctx, `
 UPDATE home_published SET fetched_at = ?, document = ? WHERE kind = ? AND scope = ? AND revision = ?`,
 		at.UnixNano(), document, artifact.Kind, artifact.Scope, revision)
@@ -335,6 +358,7 @@ func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, 
 		}
 		documents[i] = document
 	}
+	readReplaced(ctx, db, replaceKind, artifacts)
 	tx, err := store.WorkDB(ctx, db).BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
