@@ -473,19 +473,20 @@ func TestDiscCreateReturnsPreparingWhileSlowSourceOpens(t *testing.T) {
 	t.Cleanup(s.Close)
 	owner := Owner{Viewer: 1}
 	req := DiscSessionRequest{TitleID: "slow-dvd", Start: "topMenu", Viewport: Viewport{Width: 1280, Height: 720}}
-	begin := time.Now()
 	initial, err := s.Create(t.Context(), owner, req, func(ctx, _ context.Context) (Binding, error) {
 		ReportPreparation(ctx, "indexing_disc", 0.25)
 		close(started)
 		select {
 		case <-release:
 			return Binding{Format: DVD}, nil
+		case <-time.After(time.Minute): // the source opens only after Create returned
+			return Binding{}, errors.New("Create waited for the source")
 		case <-ctx.Done():
 			return Binding{}, ctx.Err()
 		}
 	})
-	if err != nil || time.Since(begin) > 500*time.Millisecond {
-		t.Fatalf("fast create took %s: %v", time.Since(begin), err)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if initial.Revision != 1 || !initial.State.Preparing || initial.State.ProgressHint != "opening_disc" || initial.State.Mode != Scene || initial.State.Scene == nil || initial.State.Scene.Background == nil || initial.State.Scene.Background.Kind != "still" {
 		t.Fatalf("preparing state = %+v", initial)
