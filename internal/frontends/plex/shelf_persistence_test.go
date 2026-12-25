@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -232,6 +233,102 @@ func TestShelfPersistenceBatching(t *testing.T) {
 	checkPublication(1)
 }
 
+// A watched mark moves the revision that a collection's list depends on. The
+// list is stored once for as long as its keys are the same, its pages go on
+// after a restart, and what an older release stored for each mark is removed.
+func TestCollectionListIsStoredOnce(t *testing.T) {
+	db := store.OpenTest(t)
+	var marks atomic.Int64
+	var members *fixture
+	start := func() *fixture {
+		f := newFixture(func(d *testServerDeps) {
+			d.DB = db
+			d.DisableEnrichment = true
+			d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
+				return experience.HomeRevision{Viewer: fmt.Sprint(marks.Load()), Policy: 1}, nil
+			}}
+		})
+		if members != nil {
+			f.srv.setCatalog(members.catalog)
+			f.srv.setCollections(members.cols)
+		}
+		return f
+	}
+	f := start()
+	members = f
+	key := core.SmartKey(9823)
+	f.cols.cols[key] = core.Collection{Key: key, Title: "List", Type: core.TypeMovie, UpdatedAt: fixedNow, MembershipRevision: "first"}
+	for i := range 60 {
+		title := fightClub
+		title.Key = core.MovieKey(int64(60000 + i))
+		f.cols.items[key] = append(f.cols.items[key], title)
+		f.catalog.titles[title.Key] = title
+	}
+	path := "/library/collections/" + key.String() + "/children"
+	open := func(f *fixture, offset int) string {
+		t.Helper()
+		r := f.get(t, fmt.Sprintf("%s?X-Plex-Container-Start=%d&X-Plex-Container-Size=10", path, offset), jsonAccept...)
+		if r.Code != http.StatusOK {
+			t.Fatalf("%d %s", r.Code, r.Body)
+		}
+		page := decodeShelfContainer(t, r.Body.Bytes())
+		if page.TotalSize == nil || *page.TotalSize != len(members.cols.items[key]) || page.Size != 10 {
+			t.Fatalf("page at %d: %+v", offset, page)
+		}
+		waitShelfWrites(t, f.srv)
+		return page.Metadata[0].RatingKey
+	}
+	count := func(where string) (n int) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT COUNT(*) FROM plex_shelf_generations WHERE ` + where).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for range 30 {
+		marks.Add(1)
+		open(f, 0)
+	}
+	if n := count(`1=1`); n != 1 {
+		t.Fatalf("one list is stored %d times after 30 marks", n)
+	}
+	f.cols.items[key] = f.cols.items[key][1:]
+	marks.Add(1)
+	if first := open(f, 0); first != core.MovieKey(60001).String() || count(`1=1`) != 2 {
+		t.Fatalf("a changed list begins with %s and is stored in %d rows", first, count(`1=1`))
+	}
+
+	// The keys of a list that has left memory come from the store.
+	f.srv.shelfMu.Lock()
+	clear(f.srv.shelfGenerations)
+	f.srv.shelfBytes = 0
+	f.srv.shelfMu.Unlock()
+	if page := open(f, 20); page != core.MovieKey(60021).String() || count(`1=1`) != 2 {
+		t.Fatalf("page two begins with %s, %d rows", page, count(`1=1`))
+	}
+	f.srv.Close()
+	f = start()
+	defer f.srv.Close()
+	if page := open(f, 30); page != core.MovieKey(60031).String() || count(`1=1`) != 2 {
+		t.Fatalf("after a restart the page begins with %s, %d rows", page, count(`1=1`))
+	}
+
+	// What beta 11 and older releases left, one row for each mark, kept for a week.
+	old := fixedNow.Add(shelfRetention - time.Hour).Unix()
+	for i := range 3 * shelfClearBatch {
+		if _, err := db.Exec(`INSERT INTO plex_shelf_generations(generation,scope,path,keys_json,expires_at,hub_id) VALUES(?,?,?,?,?,?)`,
+			fmt.Sprintf("old-%03d", i), shelfScopePrefix+"x", path, "[1]", old, map[bool]string{true: "trending", false: ""}[i == 0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	turns := 0
+	for ; f.srv.sweepShelves() >= shelfClearBatch; turns++ {
+	}
+	if turns != 2 || count(`generation LIKE 'old-%'`) != 1 || count(`generation='old-000'`) != 1 || count(`1=1`) != 3 {
+		t.Fatalf("%d full turns left %d old lists of %d rows", turns, count(`generation LIKE 'old-%'`), count(`1=1`))
+	}
+}
+
 func TestHomeShelfRetention(t *testing.T) {
 	var configRevision atomic.Uint64
 	f, db, clock := persistenceFixture(t, func(d *testServerDeps) {
@@ -279,7 +376,7 @@ func TestHomeShelfRetention(t *testing.T) {
 	old := getHomeGeneration("1.0.0")
 	waitShelfWrites(t, f.srv)
 	before := f.srv.shelfWriter.commits.Load()
-	clock.Store(fixedNow.Add(shelfRetention - 12*time.Hour).Unix())
+	clock.Store(fixedNow.Add(listedShelfRetention - 12*time.Hour).Unix())
 	configRevision.Add(1) // Rebuild the screen without changing the shelf identity.
 	if again := getHomeGeneration("1.0.0"); again != old {
 		t.Fatalf("unchanged Home generation = %q, want %q", again, old)
@@ -311,7 +408,7 @@ func TestHomeShelfRetention(t *testing.T) {
 	checkGeneration(old, true)
 	checkGeneration(live, true)
 
-	clock.Store(fixedNow.Add(shelfRetention).Unix())
+	clock.Store(fixedNow.Add(listedShelfRetention).Unix())
 	f.srv.sweepShelves() // Run the timer's sweep at the exact retention boundary.
 	checkGeneration(old, true)
 	checkGeneration(live, true)

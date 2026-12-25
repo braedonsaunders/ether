@@ -2691,10 +2691,11 @@ func (s *Server) collectionSnapshotPage(ctx context.Context, pr *Request, c *fro
 	if !ok {
 		return nil, 0, "", frontend.ErrNotAvailable
 	}
-	address := shelfRevisionAddress(scope, h, hubCtx{}, revision, viewerRevision)
-	if g, total, ok := s.shelfPageSource(ctx, address); ok && g.scope == scope && g.expires >= s.now().Unix() {
-		if page, authorizedTotal, ok := s.collectionGenerationPage(ctx, pr, address, g, total, offset, size); ok {
-			return page, authorizedTotal, address, nil
+	if generation, ok := s.pinnedShelf(shelfIdentity(scope, h, hubCtx{}), pinnedShelfRevision(revision, viewerRevision)); ok {
+		if g, total, ok := s.shelfPageSource(ctx, generation); ok && g.scope == scope && g.expires >= s.now().Unix() {
+			if page, authorizedTotal, ok := s.collectionGenerationPage(ctx, pr, generation, g, total, offset, size); ok {
+				return page, authorizedTotal, generation, nil
+			}
 		}
 	}
 

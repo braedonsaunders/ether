@@ -20,6 +20,13 @@ const (
 	shelfPendingLimit = 256 // plus at most one equally bounded active batch
 	shelfCoalesce     = 20 * time.Millisecond
 	shelfWriteTimeout = time.Second
+	// shelfClearBatch is how many shelves one turn removes, and shelfClearRest
+	// the time to the next while there are more. An update from a release that
+	// stored each list again and again leaves some ten thousand.
+	shelfClearBatch = 16
+	shelfClearRest  = 250 * time.Millisecond
+	shelfClearDelay = time.Minute // after the start, which has more urgent work
+	shelfClearEvery = 10 * time.Minute
 )
 
 // shelfKeysInOneRow is the member_count of a shelf whose keys are only in keys_json. A
@@ -111,11 +118,23 @@ func (s *Server) enqueueShelves(records map[string]shelfWrite) bool {
 func (s *Server) writeShelves() {
 	defer s.wg.Done()
 	w := s.shelfWriter
+	clearing := time.NewTimer(shelfClearDelay)
+	defer clearing.Stop()
+	waiting := true // for the next clearing. A quiet server has none.
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-clearing.C:
+			if waiting = s.sweepShelves() >= shelfClearBatch; waiting {
+				clearing.Reset(shelfClearRest)
+			}
+			continue
 		case <-w.wake:
+		}
+		if !waiting {
+			waiting = true
+			clearing.Reset(shelfClearEvery)
 		}
 		timer := time.NewTimer(shelfCoalesce)
 		select {
@@ -187,25 +206,36 @@ func (s *Server) drainShelves() {
 	}
 }
 
-// Expire durable and resident cuts together when the writer has work.
-func expireShelves(ctx context.Context, tx *sql.Tx, cutoff int64) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM plex_shelf_generations WHERE expires_at<?`, cutoff)
-	return err
+// expireShelves removes shelves whose time is over, shelfClearBatch at most, and
+// reports how many. A listed shelf that has more time left than such a one gets
+// is from a release that named it by its source's revision: nobody asks for it
+// again but a screen that was open during the update.
+func expireShelves(ctx context.Context, tx *sql.Tx, now int64) (int64, error) {
+	result, err := tx.ExecContext(ctx, `DELETE FROM plex_shelf_generations WHERE generation IN (
+ SELECT generation FROM (SELECT generation FROM plex_shelf_generations WHERE expires_at<? ORDER BY expires_at LIMIT ?) ended
+ UNION
+ SELECT generation FROM (SELECT generation FROM plex_shelf_generations WHERE expires_at>? AND hub_id='' ORDER BY expires_at LIMIT ?) renamed
+)`, now, shelfClearBatch, now+int64((listedShelfRetention+time.Hour)/time.Second), shelfClearBatch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
-// sweepShelves also allows an explicit expiry pass without publishing a row.
-func (s *Server) sweepShelves() {
+// sweepShelves removes a batch without publishing a row, and reports how many.
+func (s *Server) sweepShelves() int64 {
 	db := s.runtimeDB()
 	if db == nil {
-		return
+		return 0
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, shelfWriteTimeout)
 	defer cancel()
-	cutoff := s.now().Unix()
-	tx, err := db.BeginTx(ctx, nil)
+	now := s.now().Unix()
+	var removed int64
+	tx, err := frontend.BackgroundDatabase(db).BeginTx(ctx, nil)
 	if err == nil {
 		defer tx.Rollback()
-		if err = expireShelves(ctx, tx, cutoff); err == nil {
+		if removed, err = expireShelves(ctx, tx, now); err == nil {
 			err = tx.Commit()
 		}
 	}
@@ -213,9 +243,10 @@ func (s *Server) sweepShelves() {
 		if s.ctx.Err() == nil {
 			s.log.Warn("expire Plex shelves", "err", err)
 		}
-		return
+		return 0
 	}
-	s.expireShelfCache(cutoff)
+	s.expireShelfCache(now)
+	return removed
 }
 
 func (s *Server) expireShelfCache(cutoff int64) {
@@ -228,7 +259,7 @@ func (s *Server) expireShelfCache(cutoff int64) {
 		}
 	}
 	for key, cut := range s.shelfCuts {
-		if _, ok := s.shelfGenerations[cut.generation]; !ok {
+		if _, ok := s.shelfGenerations[cut.generation]; !ok && !cut.pinned {
 			delete(s.shelfCuts, key)
 		}
 	}
@@ -314,7 +345,9 @@ FROM plex_shelf_generations g WHERE g.expires_at>=? AND g.generation IN (`+strin
 			return err
 		}
 	}
-	if err := expireShelves(ctx, tx, cutoff); err != nil {
+	// One of these can have ended and not be removed yet.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM plex_shelf_generations WHERE expires_at<? AND generation IN (`+
+		strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")+`)`, args[1:]...); err != nil {
 		return err
 	}
 	slices.SortFunc(work, func(a, b shelfWrite) int { return cmp.Compare(a.hubPublishedAt, b.hubPublishedAt) })
