@@ -716,6 +716,9 @@ type authEntry struct {
 	// disabled caches a paused source, so channel listings and policy checks
 	// need no database read per channel. forgetSourceAuth clears it.
 	disabled bool
+	// unreadable is set for a source that is there and can't be opened. Only the
+	// sources read for a guide or an export carry it (exportSourcesKey).
+	unreadable error
 }
 
 // The source cache holds each source's settings until a write changes them.
@@ -840,6 +843,9 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 	}
 	if sources, ok := ctx.Value(exportSourcesKey{}).(map[string]authEntry); ok {
 		entry := sources[id]
+		if entry.unreadable != nil {
+			return authEntry{}, entry.unreadable
+		}
 		if entry.disabled {
 			return authEntry{}, core.ErrNotAvailable
 		}

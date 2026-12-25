@@ -304,7 +304,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 
 	auth := make(map[string]authEntry, len(sources))
 	for id, info := range sources {
-		if info.exists {
+		if info.exists || info.auth.unreadable != nil {
 			auth[id] = info.auth
 		}
 	}
@@ -805,6 +805,7 @@ LEFT JOIN livetv_source_refresh r ON r.id=q.id`, args...)
 						// One that is damaged, or whose key is lost, must not cost the others their
 						// guide. Its own channels get what is stored for them.
 						s.o.Logger.Debug("Live TV guide without a source that can't be opened", "source", id, "err", derr)
+						info.auth.unreadable = &sourceUnreadable{derr}
 						info.hasAnyGuideChannels = hasGuide
 						out[id] = info
 						continue

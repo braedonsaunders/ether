@@ -63,7 +63,9 @@ func (s *Service) withExportSources(ctx context.Context, channels []Channel) (co
 		}
 		src, _, err := s.decodeSource(data)
 		if err != nil {
-			continue // the others keep their guide (loadGuideWindowSources)
+			// The others keep their guide (loadGuideWindowSources).
+			sources[id] = authEntry{unreadable: &sourceUnreadable{err}}
+			continue
 		}
 		sources[id] = authEntryFromSource(src, now)
 	}
