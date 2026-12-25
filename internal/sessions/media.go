@@ -866,6 +866,22 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			}
 		}
 	}
+	if !distributed && !ownsDistributed(remote, id) {
+		// A change that can't be converted (a subtitle in the picture, another
+		// quality) must not end the film that runs.
+		if admission, ok := b.deps.Transcoder.(interface {
+			AdmitReplacement(context.Context, core.HLSRequest) error
+		}); ok {
+			if running, ok := b.deps.Transcoder.Session(id); ok && running != nil && !core.OutputStopped(running) {
+				if err := admission.AdmitReplacement(ctx, request); err != nil {
+					if b.deps.Logger != nil {
+						b.deps.Logger.Info("a change was refused; the stream goes on as it was", "session", id, "protocol", string(s.public.Protocol), "err", err)
+					}
+					return "", capacityError(err)
+				}
+			}
+		}
+	}
 	// The encoder registry has a gap between stopping an HLS producer and
 	// installing its replacement. Requests from the outgoing playlist can
 	// arrive during this gap, even though the public media grant stays valid.

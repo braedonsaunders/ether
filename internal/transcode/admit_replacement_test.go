@@ -1,0 +1,81 @@
+package transcode
+
+import (
+	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+// A change that this server can't convert is refused before the film that runs has to
+// end for it, and one that it can convert is not. The film's own place on the card
+// counts as free: with room for one film it can still be changed.
+func TestReplacementIsAdmittedBeforeTheFilmEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		occupied int // what others use of the card
+		runs     bool
+		change   func(*core.HLSRequest)
+		refused  bool
+	}{
+		{name: "room for one film, which runs", occupied: integratedEncodeBudget - 4, runs: true},
+		{name: "others have the card", occupied: integratedEncodeBudget, change: func(r *core.HLSRequest) { r.QualityPinned = true }, refused: true},
+		{name: "others have the card, any size will do", occupied: integratedEncodeBudget, refused: true},
+		{name: "a smaller size fits beside the others", occupied: integratedEncodeBudget - 4},
+		{name: "a picture that is only copied", occupied: integratedEncodeBudget, change: func(r *core.HLSRequest) { r.Decision.VideoCopy = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, gate, req := uhdCapacityFixture(t, tc.occupied)
+			req.SessionID = "film"
+			if tc.runs {
+				first, err := m.StartHLS(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer first.(*Session).Close()
+			}
+			used := func() int {
+				gate.mu.Lock()
+				defer gate.mu.Unlock()
+				return gate.devices["qsv:default"].used
+			}
+			before := used()
+			if tc.change != nil {
+				tc.change(&req)
+			}
+			err := m.AdmitReplacement(t.Context(), req)
+			if (err != nil) != tc.refused {
+				t.Fatalf("admission: %v, want refused %t", err, tc.refused)
+			}
+			if got := used(); got != before {
+				t.Fatalf("the question left %d units reserved, before it were %d", got, before)
+			}
+			if tc.runs {
+				if s, ok := m.Session("film"); !ok || core.OutputStopped(s) {
+					t.Fatal("the question ended the film")
+				}
+			}
+			// The start itself says the same.
+			next, startErr := m.StartHLS(t.Context(), req)
+			if startErr == nil {
+				defer next.(*Session).Close()
+			}
+			if (startErr != nil) != tc.refused {
+				t.Fatalf("start: %v, admission: %v", startErr, err)
+			}
+		})
+	}
+}
+
+// A server without a card says so for a 4K picture whose size was chosen.
+func TestReplacementOnTheProcessor(t *testing.T) {
+	m, _, req := uhdCapacityFixture(t, 0)
+	m.editTestState(func(st *hardwareState) { st.hw = core.HWAccel{Name: AccelNone} })
+	req.SessionID, req.QualityPinned = "film", true
+	if err := m.AdmitReplacement(t.Context(), req); err == nil {
+		t.Fatal("a 4K picture that nobody has measured was admitted")
+	}
+	req.QualityPinned = false
+	if err := m.AdmitReplacement(t.Context(), req); err != nil {
+		t.Fatalf("a smaller picture would do: %v", err)
+	}
+}
