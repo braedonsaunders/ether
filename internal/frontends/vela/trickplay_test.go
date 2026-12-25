@@ -576,7 +576,7 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 		{"one that is not there yet", "dev-1", sheetURL + "?slot=2", frontend.ErrNotAvailable, 3},
 		{"only what is there", "dev-1", sheetURL + "?made=1&slot=2", nil, 0},
 		{"past the end of the film", "dev-1", sheetURL + "?slot=3", nil, 0},
-		{"of another sheet", "dev-1", strings.Replace(sheetURL, "/0.jpg", "/1.jpg", 1) + "?slot=2", nil, 0},
+		{"of another sheet", "dev-1", strings.Replace(sheetURL, "/0.jpg", "/1.jpg", 1) + "?slot=2", frontend.ErrNotAvailable, 0},
 		{"a huge number", "dev-1", sheetURL + "?slot=9223372036854775807", nil, 0},
 		{"another device", "dev-9", sheetURL + "?slot=2", nil, 0},
 		{"not allowed", "dev-1", sheetURL + "?slot=2", frontend.ErrForbidden, 0},
