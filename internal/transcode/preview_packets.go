@@ -124,7 +124,7 @@ func (p previewPackets) write(ctx context.Context, path string, packets []previe
 // Exact MP4 sync sample offsets and sizes already come from playback. Read
 // just those packets and wrap them in a private video-only Matroska stream
 // so one FFmpeg process can decode them without visiting the source headers.
-func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaInfo, targets []time.Duration, inputs []string, dir string, strict bool) ([][]byte, error) {
+func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaInfo, targets []time.Duration, inputs []string, dir string) ([][]byte, error) {
 	group, ok := indexedPreviewPackets(info, targets, inputs)
 	if !ok {
 		return nil, nil
@@ -135,7 +135,6 @@ func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaI
 		return nil, err
 	}
 	hardware := t.previewDecoder(video)
-	hardware.strict = strict
 	frames := make([][]byte, len(targets))
 	for first := 0; first < len(packets); {
 		end := min(first+group.groupSize, len(packets))
@@ -167,7 +166,7 @@ func (t *Thumbnails) decodeIndexedPackets(ctx context.Context, dir string, group
 	if exact {
 		hardware.scale = ""
 	}
-	software := hardware.software()
+	software := previewDecoder{}
 	if group.video.Codec == "hevc" && t.width <= 320 && !exact {
 		// These packets are independently decodable pictures. There are
 		// no inter-frame references to preserve, and at preview width the

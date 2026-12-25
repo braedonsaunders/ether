@@ -153,7 +153,8 @@ func (t *Thumbnails) SetPreviewAhead(spacing time.Duration) {
 	}
 }
 
-// LeaveTrickplayAhead implements core.TrickplayAhead.
+// LeaveTrickplayAhead says that nobody plays the title any more. Frames that
+// somebody has asked for are still made.
 func (t *Thumbnails) LeaveTrickplayAhead(releaseID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -229,28 +230,9 @@ func (t *Thumbnails) restAhead(d time.Duration) {
 func (t *Thumbnails) settleAhead() (keys []string, more bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	now := time.Now()
-	// First, because a title may leave while another is saved. That one is
-	// settled the next time.
-	for key, title := range t.ahead.titles {
-		if title.left || t.closed {
-			delete(t.ahead.titles, key)
-		}
-	}
-	for key, entry := range t.entries {
-		done := t.ahead.titles[key] == nil
-		if entry.ahead.told != nil && (done || now.Sub(entry.ahead.announced) >= aheadAnnounce) {
-			entry.ahead.told, entry.ahead.announced = nil, now
-		}
-		if since := entry.ahead.unsaved; !since.IsZero() && (done || now.Sub(since) >= aheadSave) {
-			t.saveAheadLocked(key, entry)
-		}
-	}
-	for key, entry := range t.ahead.parting {
-		t.saveAheadLocked(key, entry)
-		if t.ahead.parting[key] == entry {
-			delete(t.ahead.parting, key)
-		}
+	// A save lets go of the lock, and anything can change meanwhile. So what
+	// counts is a pass without one.
+	for t.settleOneLocked() {
 	}
 	for key := range t.ahead.titles {
 		keys = append(keys, key)
@@ -259,8 +241,37 @@ func (t *Thumbnails) settleAhead() (keys []string, more bool) {
 	slices.SortFunc(keys, func(a, b string) int {
 		return cmp.Compare(t.ahead.titles[a].turn, t.ahead.titles[b].turn)
 	})
-	t.ahead.working = len(keys) > 0 || len(t.ahead.parting) > 0
+	t.ahead.working = len(keys) > 0
 	return keys, t.ahead.working
+}
+
+// settleOneLocked returns true after it has saved one title, and false when
+// there is none to save.
+func (t *Thumbnails) settleOneLocked() bool {
+	for key, title := range t.ahead.titles {
+		if title.left || t.closed {
+			delete(t.ahead.titles, key)
+		}
+	}
+	now := time.Now()
+	for key, entry := range t.entries {
+		done := t.ahead.titles[key] == nil
+		if entry.ahead.told != nil && (done || now.Sub(entry.ahead.announced) >= aheadAnnounce) {
+			entry.ahead.told, entry.ahead.announced = nil, now
+		}
+		if since := entry.ahead.unsaved; !since.IsZero() && (done || now.Sub(since) >= aheadSave) {
+			t.saveAheadLocked(key, entry)
+			return true
+		}
+	}
+	for key, entry := range t.ahead.parting {
+		t.saveAheadLocked(key, entry)
+		if t.ahead.parting[key] == entry {
+			delete(t.ahead.parting, key)
+		}
+		return true
+	}
+	return false
 }
 
 // saveAheadLocked writes the frames of a title without the lock. The title
@@ -513,7 +524,7 @@ func (t *Thumbnails) extractHeldPreview(ctx context.Context, src core.TrickplayS
 		return frames[0], nil
 	}
 	if src.Info.KeyframesSource == core.KeyframeIndexMP4STSS {
-		return first(t.extractPreviewPackets(ctx, src.Info, []time.Duration{at}, []string{input}, dir, true))
+		return first(t.extractPreviewPackets(ctx, src.Info, []time.Duration{at}, []string{input}, dir))
 	}
 	const prefix = "keyframe-"
 	headers := previewCanSeekFromHeaders(src.Info)

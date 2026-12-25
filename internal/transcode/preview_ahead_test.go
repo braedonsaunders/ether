@@ -63,7 +63,9 @@ type aheadRig struct {
 	idles   int // the worker found nothing to do
 	opened  []time.Duration
 	began   []time.Time
-	active  int // runs ahead of time at this moment
+	active  int                                 // runs ahead of time at this moment
+	decode  func(n int) (leave bool, err error) // the nth decoder, instead of one that works
+	decodes int
 	hold    bool
 	holds   int // runs that wait for their end
 	slow    time.Duration
@@ -154,6 +156,13 @@ func (r *aheadRig) Run(ctx context.Context, cmd Command) error {
 	out := cmd.Args[len(cmd.Args)-1]
 	body := []byte{1}
 	if filepath.Ext(out) == ".jpg" {
+		if r.decode != nil {
+			leave, err := r.decode(r.decodes)
+			if r.decodes++; leave {
+				err = errors.Join(err, os.WriteFile(out, grayJPEG(r.t, 50), 0600))
+			}
+			return err
+		}
 		body = grayJPEG(r.t, 200)
 		if ahead {
 			body = grayJPEG(r.t, 50)
@@ -207,26 +216,34 @@ func (r *aheadRig) report(src core.TrickplaySource, position time.Duration) {
 	synctest.Wait()
 }
 
+// until lets time pass, twelve hours at most.
+func (r *aheadRig) until(what string, step time.Duration, done func() bool) {
+	r.t.Helper()
+	for end := time.Now().Add(12 * time.Hour); ; time.Sleep(step) {
+		synctest.Wait()
+		if done() {
+			return
+		}
+		if time.Now().After(end) {
+			r.t.Fatal("no end to waiting for " + what)
+		}
+	}
+}
+
 // through lets the worker go on until it finds nothing to do, once more at
 // least.
 func (r *aheadRig) through() {
 	r.t.Helper()
-	idles := func() (n int) { r.set(func() { n = r.idles }); return n }
-	for was, end := idles(), time.Now().Add(12*time.Hour); idles() == was; time.Sleep(100 * time.Millisecond) {
-		if time.Now().After(end) {
-			r.t.Fatal("the worker does not come to rest")
-		}
-	}
 	synctest.Wait()
+	was := r.idles
+	r.until("the worker to be through", 100*time.Millisecond, func() bool { return r.idles != was })
 }
 
 // request asks for a frame as an app does, and waits for it.
 func (r *aheadRig) request(src core.TrickplaySource, at time.Duration) {
 	src.Request = &core.TrickplayRequest{Start: at, Slots: 1}
 	r.thumbs.RequestTrickplay(context.Background(), src)
-	for !r.thumbs.isIdle(src.ReleaseID) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	r.until("the asked frame", 10*time.Millisecond, func() bool { return r.thumbs.isIdle(src.ReleaseID) })
 }
 
 // working tells whether there is a worker, and checks that one that has ended
@@ -491,10 +508,7 @@ func TestAheadEndsAtOnce(t *testing.T) {
 						r.through()
 						r.arrive(10)
 						r.set(func() { r.hold = true })
-						for r.holds == 0 {
-							time.Sleep(100 * time.Millisecond)
-							synctest.Wait()
-						}
+						r.until("a frame in work", 100*time.Millisecond, func() bool { return r.holds != 0 })
 					case "the rest after a frame":
 						time.Sleep(r.slow + time.Millisecond)
 						r.arrive(10)
@@ -583,6 +597,33 @@ func TestAheadFailures(t *testing.T) {
 		r.through()
 		r.made("the next play", 0, 60, 30, 40, 50, 70, 80)
 	})
+	// FFmpeg can fail and still leave a picture behind, half of it gray.
+	for _, c := range []struct {
+		name   string
+		decode func(n int) (bool, error)
+	}{
+		{"a decoder that fails leaves a picture", func(int) (bool, error) { return true, errors.New("damaged") }},
+		{"the first decoder leaves one, the next gives none", func(n int) (bool, error) {
+			if n == 0 {
+				return true, errors.New("damaged")
+			}
+			return false, nil
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+				r.arrive(0)
+				r.decode = c.decode
+				src := r.source("film", time.Minute)
+				keyframesEvery(&src, 10*time.Second)
+				r.report(src, 0)
+				r.through()
+				if n := len(r.frames("film")); n != 0 || r.decodes < 2 {
+					t.Errorf("%d pictures stored after %d decoders", n, r.decodes)
+				}
+			})
+		})
+	}
 	t.Run("nothing works", func(t *testing.T) {
 		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
 			for at := range 12 {
@@ -764,6 +805,36 @@ func TestAheadFramesAreNotLost(t *testing.T) {
 		r.through()
 		r.made("lost with their file", 0, 20, 10)
 	})
+	t.Run("a title comes back while another is saved", func(t *testing.T) {
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			r.arrive(0)
+			r.report(r.source("a", time.Minute), 0)
+			r.report(r.source("b", time.Minute), 0)
+			r.through()
+			// Both plays end and both titles are pushed out before the worker
+			// can do anything.
+			r.thumbs.saveMu.Lock()
+			r.thumbs.mu.Lock()
+			most := r.thumbs.maxReleases
+			r.thumbs.maxReleases = 0
+			r.thumbs.ahead.leaveAllLocked()
+			r.thumbs.evictLocked("")
+			r.thumbs.maxReleases = most
+			r.thumbs.mu.Unlock()
+			first := ""
+			for ; first == ""; runtime.Gosched() {
+				r.thumbs.mu.Lock()
+				first = r.thumbs.ahead.key
+				r.thumbs.mu.Unlock()
+			}
+			other := map[string]string{"a": "b", "b": "a"}[first]
+			r.thumbs.SetTrickplayFallback(other, grayJPEG(t, 90))
+			r.thumbs.saveMu.Unlock()
+			if r.working() || r.saved("a") != 1 || r.saved("b") != 1 {
+				t.Errorf("saved %d and %d frames, want 1 each", r.saved("a"), r.saved("b"))
+			}
+		})
+	})
 	t.Run("the last play ends while another title is saved", func(t *testing.T) {
 		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
 			r.arrive(0)
@@ -828,9 +899,7 @@ func TestAheadTellsAndSavesRarely(t *testing.T) {
 		var at time.Time
 		tellings, saves, began := 0, 0, time.Now()
 		r.report(src, 0)
-		for r.idles == 0 {
-			time.Sleep(time.Second)
-			synctest.Wait()
+		r.until("all frames", time.Second, func() bool {
 			if state := now(); state != last {
 				if state.revision == last.revision {
 					t.Errorf("tells of %s without a new revision", state.coverage)
@@ -843,7 +912,8 @@ func TestAheadTellsAndSavesRarely(t *testing.T) {
 			if info, err := os.Stat(r.thumbs.previewFile("film", false)); err == nil && (file == nil || !os.SameFile(info, file)) {
 				saves, file = saves+1, info
 			}
-		}
+			return r.idles != 0
+		})
 		took := time.Since(began)
 		if n := len(r.take()); n != 119 {
 			t.Fatalf("%d frames", n)
@@ -956,23 +1026,35 @@ func TestPreviewAheadFits(t *testing.T) {
 	}
 }
 
-// A conversion counts as one that keeps up only where its speed is measured.
+// A conversion counts as one that keeps up only once its speed is measured.
 func TestConversionSpeedKnown(t *testing.T) {
-	for _, live := range []bool{false, true} {
-		m := newTestManager(t, newFakeRunner(), config.Transcode{})
-		req := transcodeRequest(t, "film")
-		req.LiveInput = live
-		s := startSession(t, m, req)
-		waitFor(t, "the conversion to run", func() bool {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			return m.encodingLocked("") > 0
-		})
-		s.mu.Lock()
-		running := s.cur != nil
-		s.mu.Unlock()
-		if got := m.roomForPreviewAhead(true); !running || got == live {
-			t.Errorf("live %v, running %v: room %v", live, running, got)
+	const second = time.Second
+	f := newEncodeSpeedFixture(core.ProtocolHLS)
+	life := &encoderLifetime{}
+	life.encoding.Store(true)
+	f.s.encoder, f.s.m.encoders = life, map[*encoderLifetime]struct{}{life: {}}
+	room := func(what string, want bool) {
+		t.Helper()
+		if got := f.s.m.roomForPreviewAhead(true); got != want {
+			t.Errorf("%s: %v", what, got)
 		}
+	}
+	room("started", false)
+	f.sample(2*second, 4*second)
+	room("one report", false)
+	f.sample(4*second, 8*second)
+	room("measured", true)
+
+	m := newTestManager(t, newFakeRunner(), config.Transcode{})
+	s := startSession(t, m, transcodeRequest(t, "film"))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cur == nil || s.encoder.speedKnown.Load() {
+		t.Error("a new run counts as measured")
+	}
+	s.encoder.speedKnown.Store(true)
+	s.stopCurrentRunLocked()
+	if s.encoder.speedKnown.Load() {
+		t.Error("the speed of a run that has ended still counts")
 	}
 }

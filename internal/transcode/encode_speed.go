@@ -114,7 +114,8 @@ const encodeBehindHold = 30 * time.Second
 //
 // Without a graphics chip there is no room beside any conversion. With one it
 // is the conversions that fall behind, and those of which nobody knows whether
-// they do: live TV, archives, FFmpeg's first seconds and work for others.
+// they do: live TV, archives, work for others, and any in its first seconds.
+// Downloads and other work in the background are nobody's to wait for.
 func (m *Manager) MayPreviewAhead(video *core.StreamInfo) bool {
 	return previewAheadFits(hoststat.SmallMemoryHost(), video) && m.roomForPreviewAhead(m.workingHardwareEncoder())
 }
@@ -210,6 +211,9 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 		sample.slow = 0
 		sample.ladderSlow = 0
 		return
+	}
+	if s.encoder != nil {
+		s.encoder.speedKnown.Store(true)
 	}
 
 	if speed < ladderWithdrawalSpeed {

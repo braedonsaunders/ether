@@ -439,7 +439,7 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 	}
 	defer func() { closeInputs() }()
 	if t.previewInput != nil {
-		jpegs, err := t.extractPreviewPackets(ctx, src.Info, targets, inputs, dir, false)
+		jpegs, err := t.extractPreviewPackets(ctx, src.Info, targets, inputs, dir)
 		if jpegs != nil {
 			return jpegs, errors.Join(err, ctx.Err())
 		}
@@ -703,9 +703,6 @@ func (t *Thumbnails) decodePreviewTimeline(ctx context.Context, dir, prefix stri
 	if hardware.scale != "" {
 		args = append(args, "-hwaccel_output_format", "vaapi")
 	}
-	if hardware.strict {
-		args = append(args, "-err_detect", "explode")
-	}
 	args = append(args, inputArgs...)
 	args = append(args, "-map", "0:v:0", "-frames:v", strconv.Itoa(count), "-vf", hardware.filter(filter),
 		"-c:v", "mjpeg", "-threads", "1", "-q:v", strconv.Itoa(t.quality), "-fps_mode", "passthrough",
@@ -738,9 +735,6 @@ func (t *Thumbnails) decodePreviews(ctx context.Context, dir, prefix string, cou
 	args = append(args, hardware.init...)
 	for _, index := range copied {
 		args = append(args, "-threads", "1", "-thread_type", "slice", "-skip_frame", "nokey")
-		if hardware.strict {
-			args = append(args, "-err_detect", "explode")
-		}
 		if headerOnly {
 			args = append(args, "-nofind_stream_info")
 		}
@@ -752,7 +746,15 @@ func (t *Thumbnails) decodePreviews(ctx context.Context, dir, prefix string, cou
 			"-c:v", "mjpeg", "-threads", "1", "-q:v", strconv.Itoa(t.quality),
 			"-f", "image2", "-update", "1", filepath.Join(dir, strconv.Itoa(index)+".jpg"))
 	}
+	if hardware.strict {
+		for _, index := range copied { // what an earlier decoder left
+			_ = os.Remove(filepath.Join(dir, strconv.Itoa(index)+".jpg"))
+		}
+	}
 	err := t.runner.Run(ctx, Command{Path: t.ffmpegPath(), Args: args, PreviewPriority: true})
+	if hardware.strict && err != nil {
+		return nil, err
+	}
 	var jpegs [][]byte
 	found := 0
 	for _, index := range copied {
@@ -969,8 +971,6 @@ func (t *Thumbnails) writePreview(path string, frames []BIFFrame) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	t.diskMu.Lock()
-	defer t.diskMu.Unlock()
 	if err := os.Rename(file.Name(), path); err != nil {
 		return err
 	}

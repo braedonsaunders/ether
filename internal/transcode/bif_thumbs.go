@@ -45,8 +45,7 @@ type Thumbnails struct {
 	cancel context.CancelFunc
 	sem    chan struct{}
 	wg     sync.WaitGroup
-	diskMu sync.Mutex // serializes cache replacement and trimming
-	saveMu sync.Mutex // held from the snapshot of a title to its file, before mu
+	saveMu sync.Mutex // held from the snapshot of a title to its file and the trimming, before mu
 
 	mu                  sync.Mutex
 	entries             map[string]*thumbEntry
