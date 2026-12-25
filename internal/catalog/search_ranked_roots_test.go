@@ -400,6 +400,13 @@ func TestStoredPostingsCompactFootprintAndDistinctSpellings(t *testing.T) {
 	if postings == 0 || postings > 40 || longPrefixes != 0 {
 		t.Fatalf("3-name movie postings = %d (long prefixes = %d), want compact set <= 40 with zero >3-char edge prefixes", postings, longPrefixes)
 	}
+	// On PostgreSQL the fold after the commit writes the vocabulary.
+	fold := func() {
+		if err := c.FoldCommittedCounters(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fold()
 	var badSpellings int
 	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_search_spellings s WHERE NOT EXISTS (SELECT 1 FROM catalog_search_frequency f WHERE f.gram='v:'||s.word)`).Scan(&badSpellings); err != nil {
 		t.Fatal(err)
@@ -418,6 +425,7 @@ func TestStoredPostingsCompactFootprintAndDistinctSpellings(t *testing.T) {
 	}}, upsertOpts{detail: true, browsable: true}); err != nil {
 		t.Fatal(err)
 	}
+	fold()
 	var gone, kept int
 	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN word='chronicles' THEN 1 END), COUNT(CASE WHEN word='international' THEN 1 END) FROM catalog_search_spellings`).Scan(&gone, &kept); err != nil {
 		t.Fatal(err)
