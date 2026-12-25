@@ -16,6 +16,16 @@ export const SERVER: FieldGroup[] = localized(() => [
         help: t("How the server appears in apps."),
       },
       {
+        key: "announcement",
+        label: t("Announcement"),
+        kind: "text",
+        wide: true,
+        placeholder: t("Movie night is Friday at 8"),
+        help: t(
+          "A short note at the top of the home screen in Vela and Jellyfin Web, up to 280 characters. Anyone who can open the sign-in page can read it. Leave it empty to show nothing.",
+        ),
+      },
+      {
         key: "resumeAfterSeconds",
         label: t("Keep a resume point after"),
         kind: "number",

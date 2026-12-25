@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -64,5 +65,39 @@ func TestAppearanceSnapshot(t *testing.T) {
 	i.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/vela/v0/events", nil))
 	if w.Code != 401 {
 		t.Fatalf("events must authenticate: %d", w.Code)
+	}
+}
+
+func TestAppearanceCarriesTheAnnouncement(t *testing.T) {
+	cfg := config.Config{Frontends: map[string]config.Frontend{}}
+	i := &instance{ctx: context.Background(), mux: http.NewServeMux(), host: frontend.Host{HostConfig: func() config.Config { return cfg }}}
+	announcement := func() (string, bool) {
+		var doc map[string]any
+		if err := json.Unmarshal(i.appearanceDocument().payload, &doc); err != nil {
+			t.Fatal(err)
+		}
+		text, ok := doc["announcement"].(string)
+		return text, ok
+	}
+	before := i.appearanceDocument()
+	if _, ok := announcement(); ok {
+		t.Fatal("empty announcement is sent")
+	}
+	cfg.Server.Announcement = "  Movie night is Friday  "
+	if text, _ := announcement(); text != "Movie night is Friday" {
+		t.Fatalf("announcement %q", text)
+	}
+	if i.appearanceDocument().etag == before.etag {
+		t.Fatal("ETag kept after the announcement changed, so the event stream wouldn't send it")
+	}
+	if c := i.appearanceDocument().forProfile("lounge"); !strings.Contains(string(c.payload), "Movie night is Friday") {
+		t.Fatalf("profile appearance lost the announcement: %s", c.payload)
+	}
+	cfg.Server.Announcement = "two\nlines"
+	if _, ok := announcement(); ok {
+		t.Fatal("invalid announcement is sent")
+	}
+	if i.appearanceDocument().etag != before.etag {
+		t.Fatal("clearing the announcement didn't restore the original document")
 	}
 }

@@ -401,6 +401,9 @@ func (v *validator) checkServer(cfg config.Config) {
 	for _, problem := range config.ValidateOwner(cfg.Server.Contact) {
 		v.add("server.contact."+problem.Field, "%s", problem.Message)
 	}
+	if problem := config.AnnouncementProblem(strings.TrimSpace(cfg.Server.Announcement)); problem != "" {
+		v.add("server.announcement", "%s", problem)
+	}
 	v.port("server.port", cfg.Server.Port, false)
 	v.port("server.consolePort", cfg.Server.ConsolePort, true)
 	if cfg.Server.ConsolePort > 0 && cfg.Server.ConsolePort == cfg.Server.Port {

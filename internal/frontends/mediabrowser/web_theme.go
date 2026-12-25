@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/jellyfinweb"
 )
@@ -157,6 +158,11 @@ func (i *instance) brandingCSS() string {
 	}
 	cfg := i.host.Config()
 	parts := []string{homeRowTileCSS()}
+	if i.host.HostConfig != nil {
+		if css := announcementCSS(frontend.Announcement(i.host.HostConfig())); css != "" {
+			parts = append(parts, css)
+		}
+	}
 	if name, _ := cfg["webTheme"].(string); name != "" {
 		if css := jellyfinThemeCSS(name); css != "" {
 			parts = append(parts, css)
@@ -177,6 +183,31 @@ func (i *instance) brandingCSS() string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// announcementCSS shows the owner's announcement above the home screen rows
+// of Jellyfin Web. Jellyfin has no banner of its own, so the text rides in the
+// custom CSS as generated content: it can't be clicked or selected, and the
+// owner's own CSS, which comes later, can restyle it. Characters that could
+// end the string or the stylesheet are hex-escaped.
+func announcementCSS(text string) string {
+	if text == "" {
+		return ""
+	}
+	var quoted strings.Builder
+	for _, r := range text {
+		switch r {
+		case '\\', '"', '<', '>', '\'', '{', '}':
+			fmt.Fprintf(&quoted, "\\%x ", r)
+		default:
+			quoted.WriteRune(r)
+		}
+	}
+	return "/* Ether announcement */\n" +
+		`.homeSectionsContainer::before{content:"` + quoted.String() + `";display:block;box-sizing:border-box;` +
+		`margin:1em 3.3% .75em;padding:.8em 1.1em;border-radius:.6em;` +
+		`background:rgba(128,128,128,.18);border-left:.3em solid currentColor;` +
+		`font-size:1.05em;line-height:1.45;white-space:normal;overflow-wrap:anywhere}`
 }
 
 var seasonPseudoSelector = regexp.MustCompile(`\.ether-season(:{1,2}(?:before|after))\b`)

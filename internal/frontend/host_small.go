@@ -20,6 +20,12 @@ import (
 type HostConfig = config.Config
 type HostQualityConfig = config.Quality
 
+// Announcement is the owner's home-screen note for apps, trimmed, or "" when
+// there is none or it isn't valid.
+func Announcement(cfg HostConfig) string {
+	return config.PublicAnnouncement(cfg.Server.Announcement)
+}
+
 // ReleaseModeImmediate is the host's release mode without an availability gate.
 const ReleaseModeImmediate = config.ModeImmediate
 

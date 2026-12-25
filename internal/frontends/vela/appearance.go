@@ -37,6 +37,7 @@ type appearanceEntry struct {
 	appName       string
 	appIconDigest string
 	appIconExt    string
+	announcement  string
 	branding      object
 	packs         []json.RawMessage
 	documents     []SkinDocumentEntry
@@ -57,10 +58,13 @@ func (i *instance) appearanceDocument() *appearanceEntry {
 func (i *instance) appearanceDocumentWithContext(ctx context.Context) *appearanceEntry {
 	skin, force, revision := "cinematic", false, uint64(0)
 	var settings map[string]any
+	announcement := ""
 	if i.host.HostConfig != nil {
-		cfg := i.host.HostConfig().Frontends["vela"]
+		host := i.host.HostConfig()
+		cfg := host.Frontends["vela"]
 		revision = cfg.AppearanceRevision
 		settings = cfg.Settings
+		announcement = frontend.Announcement(host)
 	} else if i.host.Config != nil {
 		settings = i.host.Config()
 	}
@@ -77,7 +81,9 @@ func (i *instance) appearanceDocumentWithContext(ctx context.Context) *appearanc
 	stateKey := canonicalAppearanceState(settings)
 	i.appearanceMu.Lock()
 	defer i.appearanceMu.Unlock()
-	if c := i.appearanceCache; c != nil && ((c.revision > revision && c.skinsGen >= skinsGen) || (c.revision == revision && c.stateKey == stateKey && c.skinID == skin && c.force == force && c.skinsGen == skinsGen)) {
+	// The announcement is a server setting, outside the Vela revision, so a
+	// change to it alone rebuilds the document.
+	if c := i.appearanceCache; c != nil && c.announcement == announcement && ((c.revision > revision && c.skinsGen >= skinsGen) || (c.revision == revision && c.stateKey == stateKey && c.skinID == skin && c.force == force && c.skinsGen == skinsGen)) {
 		return c
 	}
 	branding, appName := brandingFromSettings(settings)
@@ -95,6 +101,7 @@ func (i *instance) appearanceDocumentWithContext(ctx context.Context) *appearanc
 		appName:       appName,
 		appIconDigest: iconDigest,
 		appIconExt:    iconExt,
+		announcement:  announcement,
 		branding:      branding,
 		packs:         packs,
 		documents:     documents,
@@ -107,7 +114,7 @@ func (i *instance) appearanceDocumentWithContext(ctx context.Context) *appearanc
 
 func (c *appearanceEntry) encode() {
 	// The client merges its built-ins from /vela/skins/catalog.json itself.
-	c.payload, _ = json.Marshal(object{
+	doc := object{
 		"revision":        c.revision,
 		"defaultSkinId":   c.skinID,
 		"defaultEngineId": skinEngine(c.skinID, c.kinds[c.skinID]),
@@ -115,7 +122,13 @@ func (c *appearanceEntry) encode() {
 		"force":           c.force,
 		"packs":           c.packs,
 		"documents":       c.documents,
-	})
+	}
+	// The owner's home-screen note, left out when there is none so documents
+	// without one, and their ETags, are unchanged.
+	if c.announcement != "" {
+		doc["announcement"] = c.announcement
+	}
+	c.payload, _ = json.Marshal(doc)
 	c.etag = `"` + hash(string(c.payload)) + `"`
 }
 

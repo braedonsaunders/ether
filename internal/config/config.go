@@ -266,6 +266,10 @@ type Server struct {
 	// origins (for example a dashboard). Empty denies framing everywhere.
 	WebFrameOrigins []string     `json:"webFrameOrigins,omitempty"`
 	Contact         OwnerContact `json:"contact,omitzero"`
+	// Announcement is a short note from the owner shown at the top of the
+	// home screen in Vela and in the Jellyfin Web app Ether serves. Empty
+	// shows nothing.
+	Announcement string `json:"announcement,omitempty"`
 }
 
 // PausedStreamRetention returns the configured paused-stream retention, or 0

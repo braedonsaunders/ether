@@ -136,3 +136,36 @@ func TestJellyfinSeasonCSSMapsTheLayerOntoBody(t *testing.T) {
 		t.Fatalf("safety overrides must come after plugin CSS:\n%s", css)
 	}
 }
+
+func TestBrandingCSSShowsTheAnnouncementBeforeOwnerCSS(t *testing.T) {
+	settings := frontend.Settings{"customCss": ".skinHeader{opacity:.9}"}
+	var host frontend.HostConfig
+	host.Server.Announcement = `  Movie night "Friday" </style>{x}\ 8pm  `
+	jf := &instance{protocol: "jellyfin", host: frontend.Host{
+		Config:     func() frontend.Settings { return settings },
+		HostConfig: func() frontend.HostConfig { return host },
+	}}
+	css := jf.brandingCSS()
+	note := strings.Index(css, `.homeSectionsContainer::before{content:"Movie night \22 Friday\22  \3c /style\3e \7b x\7d \5c  8pm";`)
+	own := strings.Index(css, ".skinHeader{opacity:.9}")
+	if note < 0 || own < note {
+		t.Fatalf("want the escaped announcement before the owner's CSS, got\n%s", css)
+	}
+	if strings.Contains(css, "</style>") {
+		t.Fatalf("announcement can end the stylesheet:\n%s", css)
+	}
+
+	host.Server.Announcement = "   "
+	if css := jf.brandingCSS(); strings.Contains(css, "Ether announcement") {
+		t.Fatalf("blank announcement shown:\n%s", css)
+	}
+	host.Server.Announcement = "line one\nline two"
+	if css := jf.brandingCSS(); strings.Contains(css, "Ether announcement") {
+		t.Fatalf("invalid announcement shown:\n%s", css)
+	}
+	emby := &instance{protocol: "emby", host: jf.host}
+	host.Server.Announcement = "Movie night"
+	if css := emby.brandingCSS(); css != "" {
+		t.Fatalf("Emby got Jellyfin CSS: %q", css)
+	}
+}
