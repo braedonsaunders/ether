@@ -293,6 +293,9 @@ func seasonWriters() []seasonWriter {
 		{"the daily walk", searches, func(w *showWorld) { w.exec(`DELETE FROM keep_season_candidates`) }, daily((*Store).pruneSeasons)},
 		{"a new source", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, source},
 		{"an edit", seasons, nil, edit},
+		{"a profile whose titles get another", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, func(w *showWorld, ctx context.Context) error {
+			return w.s.MoveProfiles(ctx, []ProfileMove{{From: w.read().profile, To: "Other"}})
+		}},
 		// It misses only the second, which it would lock first.
 		{"a pass", seasons, func(w *showWorld) { w.hold(sxe(1, 1), sxe(1, 2)) }, func(w *showWorld, ctx context.Context) error {
 			show := w.read()

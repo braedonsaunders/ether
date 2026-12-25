@@ -315,11 +315,16 @@ func (s *Store) paced(ctx context.Context, now time.Time) (time.Time, error) {
 	return time.Time{}, nil
 }
 
+// unaskedSQL is until when no source can be asked for the episode of the row c, by the last
+// search q of its season: unasked_until, and nothing once it has another profile.
+const unaskedSQL = `CASE WHEN c.profile=(SELECT profile FROM keep_titles WHERE id=c.keep_id) THEN q.unasked_until ELSE 0 END`
+
 // SeasonWaits is what the searches of a season so far say of its kept episodes,
-// without Out and Kept. One that was part of none is missing.
+// without Out and Kept. One that was part of none is missing. That no source could be asked
+// was said of the profile that an episode had then (unaskedSQL).
 func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int) (map[core.RatingKey]SeasonWait, error) {
 	out := map[core.RatingKey]SeasonWait{}
-	err := s.each(ctx, `SELECT c.title_key,c.searches,c.searched_at,c.tries,c.tried_at,q.unasked_until FROM keep_season_candidates c
+	err := s.each(ctx, `SELECT c.title_key,c.searches,c.searched_at,c.tries,c.tried_at,`+unaskedSQL+` FROM keep_season_candidates c
  JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season WHERE c.show_key=? AND c.season=?`, func(rows *sql.Rows) error {
 		var key core.RatingKey
 		var w SeasonWait

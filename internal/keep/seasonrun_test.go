@@ -180,10 +180,11 @@ func (h *household) pass(k Keep) {
 	check(h.t, h.tryPass(k))
 }
 
-func (h *household) tryPass(k Keep) error {
-	l := core.EpisodeList{Show: k.TitleKey, Listed: true}
+// list is what the catalogue has of a show.
+func (h *household) list(show core.RatingKey) core.EpisodeList {
+	l := core.EpisodeList{Show: show, Listed: true}
 	for _, e := range h.episode {
-		if e.Key.Parent().Parent() == k.TitleKey {
+		if e.Key.Parent().Parent() == show {
 			l.Episodes = append(l.Episodes, e)
 			if !slices.ContainsFunc(l.Seasons, func(s core.ListedSeason) bool { return s.Season == e.Season }) {
 				l.Seasons = append(l.Seasons, core.ListedSeason{Season: e.Season, Whole: true})
@@ -192,6 +193,11 @@ func (h *household) tryPass(k Keep) error {
 	}
 	slices.SortFunc(l.Episodes, func(a, b core.ListedEpisode) int { return a.Season*1000 + a.Episode - b.Season*1000 - b.Episode })
 	slices.SortFunc(l.Seasons, func(a, b core.ListedSeason) int { return a.Season - b.Season })
+	return l
+}
+
+func (h *household) tryPass(k Keep) error {
+	l := h.list(k.TitleKey)
 	for done := false; !done; {
 		var err error
 		if _, done, err = h.s.ReconcileShow(h.t.Context(), k.ID, func(context.Context, core.RatingKey) (core.EpisodeList, error) { return l, nil }, 50); err != nil {

@@ -245,8 +245,28 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 				}
 			}
 		}
+		if !m.Renamed {
+			if err := st.askMoved(ctx, m.To); err != nil {
+				return err
+			}
+		}
 		return s.evidence(ctx, tx, "") // of any number of titles: all
 	})
+}
+
+// askMoved has the seasons looked at that rest or wait for a time and have an episode with
+// the profile, which some just got: what they waited for was said of another one.
+func (s *Store) askMoved(ctx context.Context, profile string) error {
+	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonTurnStep); err != nil || !ok {
+		return err
+	}
+	at, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	return s.askWhere(ctx, at, `waits IN (?,?,?,?) AND EXISTS(SELECT 1 FROM keep_titles s CROSS JOIN keep_members m CROSS JOIN keep_titles k
+ WHERE s.title_key=keep_seasons.show_key AND s.scope='show' AND s.slot='`+AutoSlot+`' AND m.show_id=s.id AND m.season=keep_seasons.season
+ AND k.title_key=m.title_key AND k.scope='title' AND k.slot='`+AutoSlot+`' AND k.profile=?)`, SeasonWaitsNoSource, SeasonWaitsDue, SeasonWaitsAccount, SeasonWaitsHeld, profile)
 }
 
 func jsonProfile(name string) string {

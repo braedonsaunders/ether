@@ -79,7 +79,7 @@ func (s *Store) seasonFirst(ctx context.Context, seasons map[int64]seasonKey, ti
 		return out, nil
 	}
 	return out, inChunks(slices.Sorted(maps.Keys(seasons)), func(in string, args []any) error {
-		if err := s.each(ctx, `SELECT k.id,k.profile,COALESCE((SELECT q.unasked_until FROM keep_season_candidates c JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season
+		if err := s.each(ctx, `SELECT k.id,k.profile,COALESCE((SELECT `+unaskedSQL+` FROM keep_season_candidates c JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season
  WHERE c.keep_id=k.id AND c.title_key=k.title_key),0) FROM keep_titles k WHERE k.id`+in, func(rows *sql.Rows) error {
 			var id, unasked int64
 			var profile string

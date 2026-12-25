@@ -333,6 +333,52 @@ func TestSeasonTurnBeforeAProfileMoves(t *testing.T) {
 	}
 }
 
+// A season that rests because its profile had no source to ask is looked at when it gets
+// another profile, by a person or because its own was deleted, for that one has sources of
+// its own. A rename changes nothing of who may be asked, and begins nothing.
+func TestSeasonGetsAnotherProfile(t *testing.T) {
+	move := func(renamed bool) func(*household, Keep) {
+		return func(h *household, k Keep) {
+			if renamed {
+				h.without["New"], h.answersOf["New"] = h.without["Old"], h.answersOf["Old"]
+			}
+			check(h.t, h.s.MoveProfiles(h.t.Context(), []ProfileMove{{From: "Old", To: "New", Renamed: renamed}}))
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		does  func(*household, Keep)
+		again bool
+	}{
+		{"deleted", move(false), true},
+		{"a person's choice", func(h *household, k Keep) {
+			svc := wishes(h.s)
+			svc.Episodes = func(_ context.Context, show core.RatingKey) (core.EpisodeList, error) { return h.list(show), nil }
+			must(svc.PressShow(h.t.Context(), keeper, k.TitleKey, &ShowPress{KeepID: k.ID, Revision: must(h.s.Get(h.t.Context(), k.ID)).Revision, Profile: new("New")}))
+			h.pass(must(h.s.Get(h.t.Context(), k.ID)))
+		}, true},
+		{"renamed", move(true), false},
+	} {
+		for _, none := range []bool{true, false} { // the settings leave it none, or none of its own knows the show
+			t.Run(fmt.Sprintf("%s, %v", tc.name, none), func(t *testing.T) {
+				h := newHousehold(t)
+				h.without = map[string]bool{"Old": none}
+				k := h.keep(5, 2)
+				h.under(5, 0, "Old", core.SourceUnused)
+				h.days(2, k)
+				n := len(h.searches)
+				if want := store.BoolInt(!none); n != want || h.waits(5, 1) != SeasonWaitsNoSource {
+					t.Fatalf("searched %v, waits for %q", h.searches, h.waits(5, 1))
+				}
+				tc.does(h, k)
+				if h.work(); len(h.searches)-n != store.BoolInt(tc.again) || (h.missing() == 0) != tc.again {
+					t.Errorf("then searched %v, waits for %q", h.searches, h.waits(5, 1))
+				}
+			})
+		}
+	}
+}
+
 // A title that has a profile in two versions is one title, kept with it as long as any
 // version has it, and one that stands for no version with its first row is not.
 func TestProfileUsesCountTitles(t *testing.T) {
