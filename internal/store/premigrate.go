@@ -333,8 +333,7 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 		if st, err := livestat.Stat(path); err == nil && snapshotVolumeShort(path, st.Size()) {
 			compact = true
 			if _, free, err := withoutOlder(dst)(filepath.Dir(dst)); err == nil && free >= st.Size()+snapshotFreeReserve {
-				_ = os.Remove(dst)
-				_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+				removeOlderSnapshot(dst)
 			}
 		}
 		// SQLite needs an absent or empty target. Create it with private

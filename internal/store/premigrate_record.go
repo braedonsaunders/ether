@@ -108,6 +108,17 @@ func noSpaceLeft(err error) bool {
 		errors.As(err, &full) && full.Code()&0xff == sqlite3.SQLITE_FULL
 }
 
+// removeOlderSnapshot makes room for the snapshot of this update. Until that is whole there
+// is none.
+func removeOlderSnapshot(dst string) {
+	if st, err := os.Stat(dst); err == nil {
+		storeLog().Info("store: removed the older pre-migrate snapshot first, there is not enough space for both; until the new one is complete the database file itself is the state from before this update",
+			"path", dst, "taken", st.ModTime(), "bytes", st.Size())
+	}
+	_ = os.Remove(dst)
+	_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+}
+
 // withoutOlder is the usage of a volume once the snapshot at dst is gone. An older one goes
 // before the new one is whole only when that makes room for it: until then the file of the
 // database is still the one from before the update. On a disk that shares blocks between

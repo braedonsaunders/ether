@@ -338,8 +338,7 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 		short, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
 		if short {
 			if _, helps := fencedSnapshotSpace(tmp, wal, st.Size(), budget, withoutOlder(dst)); helps == nil {
-				_ = os.Remove(dst)
-				_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+				removeOlderSnapshot(dst)
 				_, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
 			}
 		}
