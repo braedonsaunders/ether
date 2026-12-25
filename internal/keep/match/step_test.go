@@ -429,7 +429,7 @@ func TestSearchErrorCannotClearResume(t *testing.T) {
 	s, j := fixture(t)
 	j.ResumeRelease = Resume{Version: 1, Source: "idx", Release: "previous"}.encode()
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-		return []core.Release{pack}, core.ErrSourceUnavailable
+		return []core.Release{pack}, core.ErrKeepUnranked
 	}
 	r := s.NewPass().Run(t.Context(), j)
 	if r.Verdict != runner.Retry || r.ResumeRelease != "" || r.Publish != nil {
@@ -478,7 +478,7 @@ func TestHeldBackNZBChangesNoVerdict(t *testing.T) {
 		name string
 		want runner.Verdict
 	}{
-		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.Retry}, {"alone", runner.AwaitingAdd},
+		{"slot", runner.Retry}, {"account", runner.AccountUnreadable}, {"budget", runner.Retry}, {"pending", runner.Downloading}, {"search", runner.AwaitingAdd}, {"alone", runner.AwaitingAdd},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inv := debrid.KeepInventory{ProviderID: "p", Fingerprint: "f"}

@@ -27,8 +27,11 @@ type Seasons struct {
 	AddsOn     func() bool // some account takes an add
 	// Takers are the credentials of the accounts that take adds and can be read,
 	// nil: not known. While they are all full there is no lead (NoRoom).
-	Takers  func() []string
-	Sources func() bool // some source is switched on that can have torrents; nil: yes
+	Takers func() []string
+	// Sources reports whether some profile has a source of torrents; nil: yes. While none
+	// has, a term looks at no season for that. What a season may ask is up to its titles'
+	// profile (Store.SetSeasonSources).
+	Sources func() bool
 	// Known reports whether every live server knows ShowStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
@@ -53,9 +56,8 @@ type Seasons struct {
 	// What only this term knows. Without it a lead or a search is tried once more
 	// than needed.
 	begun    bool
-	adds     bool      // as the last turn found it
-	frozen   []string  // the accounts that were
-	noSearch time.Time // until then no source can be asked
+	adds     bool     // as the last turn found it
+	frozen   []string // the accounts that were
 	served   map[core.RatingKey]int
 	turns    int
 	upgrades upgradeTurn
@@ -71,8 +73,6 @@ const (
 	// seasonListLeads is how many of them shows can have that only lists want, so
 	// that people do not wait for the downloads of lists.
 	seasonListLeads = 4
-	// searchRest is how long none is searched once a search could ask nobody.
-	searchRest = 10 * time.Minute
 	// freshFor is how long a season with a new episode comes before the others.
 	freshFor = 14 * 24 * time.Hour
 	// seasonRetry is when a season is looked at again that could not be read or
@@ -83,8 +83,7 @@ const (
 	knownRetry = 5 * time.Minute
 )
 
-// SourceAdded has the next turn search again for what was searched for often
-// enough, or could not be asked for.
+// SourceAdded has the next turn search again for what no source could be asked for.
 func (t *Seasons) SourceAdded() { t.source = true }
 
 // Next does at most one piece of work: a look at a season and what follows from
@@ -124,7 +123,7 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 	}
 	t.frozen = frozen
 	if !t.begun && (t.Sources == nil || t.Sources()) {
-		if err := s.askNobody(ctx, now); err != nil {
+		if err := s.askSources(ctx, now, false); err != nil {
 			return false, 0, err
 		}
 	}
@@ -134,16 +133,19 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		if !adds {
 			waits = []any{SeasonWaitsLead, SeasonWaitsSearch}
 		}
-		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error { return s.WithTx(tx).askWhere(ctx, now, `waits IN (?,?)`, waits...) }); err != nil {
+		if err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+			_, err := s.WithTx(tx).askWhere(ctx, now, `waits IN (?,?)`, waits...)
+			return err
+		}); err != nil {
 			return false, 0, err
 		}
 		t.begun, t.adds = true, adds
 	}
 	if t.source {
-		if err := s.askSources(ctx, now); err != nil {
+		if err := s.askSources(ctx, now, true); err != nil {
 			return false, 0, err
 		}
-		t.source, t.noSearch = false, time.Time{}
+		t.source = false
 	}
 	more, unheard := t.readHints(ctx, now)
 	unheard = errors.Join(unheard, t.hintCopies(ctx, now), t.sweep(ctx, now))
@@ -256,9 +258,6 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	}
 	if season != nil {
 		until, err := s.paced(ctx, now)
-		if t.noSearch.After(until) {
-			until = t.noSearch
-		}
 		if err != nil {
 			return nil, "", next, err
 		}
@@ -421,7 +420,6 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 		later := t.putOff(ctx, season)
 		return later == nil, errors.Join(err, later)
 	}
-	f.sources = t.Sources == nil || t.Sources()
 	// failed is told of beside what is written, unless the season changed.
 	write := func(at time.Time, waits string, failed error) (bool, error) {
 		st.lookAt, st.waits = at, waits
@@ -515,7 +513,11 @@ func (t *Seasons) look(ctx context.Context, season seasonKey, may string) (done 
 func (t *Seasons) finds(ctx context.Context, f *seasonFacts) (unread error) {
 	for i := range f.missing {
 		e := &f.missing[i]
-		if at, ok := e.wait.Next(); e.pinned || !ok || at.After(f.now) {
+		if at, ok := e.wait.Next(); e.pinned || e.unserved || !ok || at.After(f.now) {
+			continue
+		}
+		if _, known := t.Store.seasonSources(e.Profile); !known {
+			e.find = findsLater // until it is moved, or a person chooses another one
 			continue
 		}
 		switch ok, err := t.Searchable(ctx, e.TitleKey); {
@@ -550,10 +552,7 @@ func (t *Seasons) search(ctx context.Context, st seasonState, f seasonFacts, kee
 	case failed != nil:
 		return write(now.Add(seasonRetry), SeasonWaitsRetry, failed)
 	case found.Started:
-		if found.Outcome == SeasonUnasked {
-			t.noSearch = now.Add(searchRest)
-		}
-		return true, nil
+		return true, nil // one that could ask nobody waits by itself (unaskedUntil)
 	}
 	// It was not its time: the household's, or somebody searched it meanwhile.
 	if until, err := t.Store.paced(ctx, now); err != nil || until.After(now) {

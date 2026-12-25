@@ -398,7 +398,7 @@ func TestOpenAddWhenLastPersonLeaves(t *testing.T) {
 // That a title was held outlives the copy, also for one bound before this was
 // recorded.
 func TestEverHeld(t *testing.T) {
-	db := must(store.OpenMemory(store.WithMigrationCeiling(t.Context(), map[string]int{"keep": everHeldStep - 1})))
+	db := must(openOlder(t.Context(), everHeldStep-1))
 	t.Cleanup(func() { db.Close() })
 	s := fixedStore(db)
 	ctx := t.Context()

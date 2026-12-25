@@ -188,6 +188,9 @@ func (b *snapBuilder) add(k Entry, configured map[string]string, seq uint64) {
 		return
 	}
 	for _, row := range k.Rows {
+		if row.Version != "" {
+			continue
+		}
 		to := b.next.entries
 		if row.State.Kind != Ready && (row.NZB == nil || !row.NZB.Moved || row.State != (State{Kind: NotHeld, Detail: Unconfirmed})) {
 			to = b.next.others
@@ -654,9 +657,11 @@ func (m *Mirror) Run(ctx context.Context, s *Store, bus clusterbus.Bus, connecte
 		}
 		if err != nil {
 			n := m.failing.Add(1)
-			m.failures.Add(1)
-			if !errors.Is(err, ErrPending) && m.Log != nil {
-				m.Log.Warn("keep: Ready record read failed", "err", err, "failures", n)
+			if !errors.Is(err, ErrPending) { // else it waits for an upgrade
+				m.failures.Add(1)
+				if m.Log != nil {
+					m.Log.Warn("keep: Ready record read failed", "err", err, "failures", n)
+				}
 			}
 			retry, _ = m.timer(min(mirrorRetryMin<<min(n-1, 20), mirrorRetryMax))
 			continue

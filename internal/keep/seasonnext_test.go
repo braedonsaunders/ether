@@ -59,7 +59,7 @@ func (c *seasonCase) searched(times int, ago time.Duration) *seasonCase {
 }
 
 func newSeasonCase() *seasonCase {
-	return &seasonCase{seasonFacts{now: testEpoch, adds: true, sources: true}}
+	return &seasonCase{seasonFacts{now: testEpoch, adds: true}}
 }
 
 func (m seasonMove) String() string {
@@ -198,7 +198,11 @@ func TestNextStep(t *testing.T) {
 		{"a list first", newSeasonCase().missing(1, 1, "").missing(2, 2, "e2:1"), "get e2 by 2 for 2"},
 		{"nobody to ask", newSeasonCase().missing(1, 1, "").each(func(e *missingEpisode) { e.wait.Unasked = testEpoch.Add(5 * time.Hour) }), "wait 5h0m0s for source"},
 		{"no source for it", newSeasonCase().missing(1, 1, "").each(func(e *missingEpisode) { e.wait.NoSource = true }), "rest source"},
-		{"no source at all", newSeasonCase().missing(1, 2, "").also(func(f *seasonFacts) { f.sources = false }), "rest source"},
+		{"no source at all", newSeasonCase().missing(1, 2, "").each(func(e *missingEpisode) { e.unserved = true }), "rest source"},
+		{"no source for one, the other was often enough", newSeasonCase().missing(1, 1, "").each(func(e *missingEpisode) { e.unserved = true }).missing(2, 2, "").also(func(f *seasonFacts) {
+			f.missing[1].wait.Searches, f.missing[1].wait.Searched = 3, testEpoch.Add(-9*day)
+		}), "rest source"},
+		{"no source for one, the other is due", newSeasonCase().missing(1, 1, "").each(func(e *missingEpisode) { e.unserved = true }).missing(2, 2, ""), "search"},
 		{"seven without an answer after two", newSeasonCase().missing(1, 2, "").searched(2, 9*day).each(func(e *missingEpisode) { e.wait.Tries, e.wait.Tried = 7, testEpoch.Add(-day) }), "rest release"},
 		{"one cannot be searched", newSeasonCase().missing(1, 1, "").each(func(e *missingEpisode) { e.find = findsNot }).missing(2, 9, ""), "search"},
 		{"none can", newSeasonCase().missing(1, 2, "").each(func(e *missingEpisode) { e.find = findsNot }), "rest no-search"},
@@ -273,7 +277,7 @@ func TestNextStepMovesOn(t *testing.T) {
 			for packs := range pow(2, releases) {
 				for state := range pow(states, releases) {
 					for off := range offs {
-						f := seasonFacts{now: testEpoch, adds: true, sources: true}
+						f := seasonFacts{now: testEpoch, adds: true}
 						for r := range releases {
 							content := string(rune('a' + r))
 							switch state / pow(states, r) % states {

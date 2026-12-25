@@ -88,7 +88,7 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 		if usenet && !p.nzbs() || !usenet && (rel.Protocol != core.ProtocolTorrent || !torrentHash(rel.TorrentInfoHash())) {
 			continue
 		}
-		eligible, nzbs = true, nzbs || usenet
+		eligible, nzbs = eligible || w.put == "" || rel.TorrentInfoHash() != w.put, nzbs || usenet
 		hash := ""
 		if !usenet {
 			if hash = rel.TorrentInfoHash(); !p.marked.Allows(hash, "") || p.wrong[hash] {

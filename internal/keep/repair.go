@@ -87,7 +87,7 @@ type lossFacts struct {
 	dead     time.Time // until when the torrent is left out on the account (keep_exclusions)
 
 	exact  bool // a pick by hand or a strict pin: it takes no other release
-	takes  bool // some account in use takes adds, or Usenet can have it
+	takes  bool // some account in use takes adds, or it may come as an NZB (takeNZBs)
 	others bool // one besides that which lost it, and it has room
 	// another: it has gone on already. season: the season gets it a release, not a
 	// job of its own (seasonFirst), which follows if ownNext; tried is when the last of
@@ -359,12 +359,12 @@ func (s *Store) repairEnded(ctx context.Context, j Job) error {
 	if err := s.lockLeader(ctx); err != nil {
 		return err
 	}
-	return s.torrentRests(ctx, j.TitleKey, p, last, now)
+	return s.torrentRests(ctx, j.KeepID, j.TitleKey, p, last, now)
 }
 
 // torrentRests writes down until when the torrent of p is not tried again on its
 // account, and why, by how the last try ended. The caller holds the leadership.
-func (s *Store) torrentRests(ctx context.Context, title core.RatingKey, p Pick, last Attempt, now time.Time) error {
+func (s *Store) torrentRests(ctx context.Context, keep int64, title core.RatingKey, p Pick, last Attempt, now time.Time) error {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return err
 	}
@@ -377,7 +377,7 @@ func (s *Store) torrentRests(ctx context.Context, title core.RatingKey, p Pick, 
 	if err != nil || n == 0 || was.outcome == why {
 		return err
 	}
-	return s.record(ctx, now, HistoryEvent{Title: title, Event: EventRepairEnded, Result: last.Outcome, Name: p.Name, Size: p.Size})
+	return s.record(ctx, now, HistoryEvent{Title: title, Keep: keep, Event: EventRepairEnded, Result: last.Outcome, Name: p.Name, Size: p.Size})
 }
 
 // lockLeader takes the leadership, as a transaction does that then writes
@@ -453,7 +453,7 @@ func (s *Store) startable(ctx context.Context, ids []int64) (map[int64]string, e
 	}
 	for part := range slices.Chunk(ids, 256) {
 		// Kept by nobody's press and by no show.
-		gone, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(part))+`) AND NOT `+listedSQL("keep_titles.id")+` AND NOT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason='monitor')`, anys(part)...)
+		gone, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(part))+`) AND NOT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=COALESCE(keep_titles.version_of,keep_titles.id))`, anys(part)...)
 		if err != nil {
 			return nil, err
 		}
@@ -464,7 +464,7 @@ func (s *Store) startable(ctx context.Context, ids []int64) (map[int64]string, e
 	}
 	shows := map[int64][]int64{}
 	for part := range slices.Chunk(ids, 256) {
-		if err := s.each(ctx, `SELECT r.keep_id,r.source FROM keep_reasons r WHERE r.keep_id IN (`+marks(len(part))+`) AND `+showOnlySQL, func(rows *sql.Rows) error {
+		if err := s.each(ctx, `SELECT k.id,r.source FROM keep_titles k JOIN keep_reasons r ON r.keep_id=COALESCE(k.version_of,k.id) WHERE k.id IN (`+marks(len(part))+`) AND `+showOnlySQL, func(rows *sql.Rows) error {
 			var id int64
 			var source string
 			err := rows.Scan(&id, &source)
@@ -726,7 +726,11 @@ func (s *Store) anotherMay(ctx context.Context, j Job) (may bool, not string, er
 			return false, "", err
 		}
 		_, others, err := s.takers(ctx, accounts, titles, full)
-		if err != nil || !others && (j.Kind == JobSeason || accounts.Configured[UsenetProvider] == "") {
+		if err != nil {
+			return false, "", err
+		}
+		nzbs, err := s.takeNZBs(ctx, titles, accounts)
+		if err != nil || !others && (j.Kind == JobSeason || !nzbs[j.KeepID]) {
 			return false, "", err
 		}
 		not = t.loss.account
@@ -1157,13 +1161,16 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	usenet := accounts.Configured[UsenetProvider] != ""
+	nzbs, err := s.takeNZBs(ctx, titles, accounts)
+	if err != nil {
+		return false, err
+	}
 	for id, t := range titles {
 		if t.repinned {
 			delete(seasons, id) // a season's search is not for that release
 		}
 	}
-	first, err := s.seasonFirst(ctx, seasons, titles, takes, usenet)
+	first, err := s.seasonFirst(ctx, seasons, titles, takes, nzbs, now)
 	if err != nil {
 		return false, err
 	}
@@ -1177,7 +1184,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 		t := titles[id]
 		f := lossFacts{posting: t.loss.cause == lossArticles, bar: t.bar, never: t.never, cannot: t.cannot, working: working[id] || puttingBack, addOpen: adding || open[id], patience: t.patience(), times: t.loss.times, record: record, free: free, room: full[accounts.Configured[t.provider]], unfit: t.loss.why == lossUnfit,
 			proves: s.changes.repairs.Proves == nil || s.changes.repairs.Proves(t.provider), partly: t.partly, dead: dead,
-			exact: t.exact(), takes: takes || usenet, others: others || usenet, another: t.loss.why == lossAnother, season: first[id], ownNext: usenet, tried: t.tried}
+			exact: t.exact(), takes: takes || nzbs[id], others: others || nzbs[id], another: t.loss.why == lossAnother, season: first[id], ownNext: nzbs[id], tried: t.tried}
 		next[id], facts[id] = f.next(now), f
 		if next[id] == (lossNext{}) {
 			ready = append(ready, lossLead{keep: id, unfit: f.unfit, exact: t.exact(), listed: t.listed, at: t.loss.at, id: t.loss.id})
@@ -1271,7 +1278,7 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 	if err != nil || record.outcome != "" {
 		return err == nil, err
 	}
-	return true, s.record(ctx, now, HistoryEvent{Title: titles[lead].TitleKey, Event: EventRepairStarted, Name: h.Name, Size: h.Size})
+	return true, s.record(ctx, now, HistoryEvent{Title: titles[lead].TitleKey, Keep: lead, Event: EventRepairStarted, Name: h.Name, Size: h.Size})
 }
 
 // lostPick is what the job that puts h back for t carries: what the copy was

@@ -67,6 +67,8 @@ type missingEpisode struct {
 	number int // in the season
 	wait   SeasonWait
 	pinned bool
+	// unserved: its profile has no source of torrents, so no search is for it (seasonSources).
+	unserved bool
 	// off is until when it gets no other lead: its last one ended for a reason of
 	// its own.
 	off    time.Time
@@ -105,7 +107,6 @@ type seasonOffered struct {
 type seasonFacts struct {
 	now     time.Time
 	adds    bool // some account takes an add
-	sources bool // some source is switched on
 	missing []missingEpisode
 	held    []string // the show's torrents that can have several episodes, by their hash
 	// What the last search said of a torrent, by its hash.
@@ -299,7 +300,7 @@ func nextStep(f seasonFacts) seasonMove {
 		switch {
 		case e.find == findsNot:
 			why = cmp.Or(why, SeasonWaitsNothing)
-		case !f.sources || e.wait.NoSource:
+		case e.unserved || e.wait.NoSource:
 			why = SeasonWaitsNoSource
 		case !ok:
 			if why != SeasonWaitsNoSource {

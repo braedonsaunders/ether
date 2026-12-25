@@ -105,6 +105,7 @@ import { createTrashMock } from "./trash";
 import { createCacheMock } from "./cache";
 import { createKeptCopyMock, type KeptCopyScene } from "./keptCopy";
 import { createKeptRequestsMock } from "./keptRequests";
+import type { KeptProfileUse } from "../lib/keptProfiles";
 import { KEPT_LIST_COLLECTION, createKeptListsMock, type KeptListScene } from "./keptLists";
 import { createCalendarMock } from "./calendar";
 import { createFlowsMock } from "./flows";
@@ -150,6 +151,8 @@ export interface FakeOptions {
   keptLists?: KeptListScene;
   /** The copy of a kept film or episode. */
   keptCopy?: KeptCopyScene;
+  /** What is kept with each profile. Without it nothing is kept. */
+  keptProfiles?: KeptProfileUse[];
   collectionMemberDemo?: boolean;
   /** Preview the one-time release notes drawer after an update. */
   whatsNew?: boolean;
@@ -6647,6 +6650,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
     );
     if (cached) return json(cached.body, cached.status);
 
+    if (method === "GET" && seg[0] === "kept" && seg[1] === "profiles")
+      return json({ profiles: opts.keptProfiles ?? [] });
     const kept = keptListsMock(method, "/" + seg.join("/"), body, url.searchParams);
     if (kept) return json(kept.body, kept.status);
     const copy = keptCopyMock(method, seg, url.searchParams.has("details"));
@@ -9865,6 +9870,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
           subscription: sub,
         });
       }
+      case "GET /status/keep":
+        return json({
+          name: "keep",
+          value: { ready: { built: true }, adds: { available: true, kinds: ["realdebrid"] } },
+        });
       case "GET /status/catalog-jobs": {
         if (mockRetier) {
           mockRetier.scanned += 1600;

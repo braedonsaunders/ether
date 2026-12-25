@@ -136,12 +136,14 @@ func (s *Store) filledBy(ctx context.Context, sh showRow, keeps []int64) ([]int6
 	if !sh.kept || sh.anew || !sh.policy.Auto {
 		return nil, nil
 	}
-	q := `SELECT k.id FROM keep_titles k JOIN keep_reasons r ON r.keep_id=k.id AND r.reason=? AND r.source=? WHERE k.profile=? AND k.id IN (` + marks(len(keeps)) + `)`
+	// Each version has the profile of the show's.
+	q := `SELECT k.id FROM keep_titles k JOIN keep_reasons r ON r.keep_id=COALESCE(k.version_of,k.id) AND r.reason=? AND r.source=?
+ WHERE k.profile=CASE WHEN k.version_of IS NULL THEN ? ELSE (SELECT v.profile FROM keep_titles v WHERE v.version_of=? AND v.slot=k.slot) END AND k.id IN (` + marks(len(keeps)) + `)`
 	if sh.narrowed != nil {
 		q += ` AND NOT ` + listedSQL("k.id")
 	}
 	by := showReason(sh.id)
-	return s.readIDs(ctx, q, append([]any{by.Reason, by.Source, sh.profile}, anys(keeps)...)...)
+	return s.readIDs(ctx, q, append([]any{by.Reason, by.Source, sh.profile, sh.id}, anys(keeps)...)...)
 }
 
 // permittedAdd is permitted for the open add d, whose job is of the kind given,

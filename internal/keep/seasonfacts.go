@@ -21,7 +21,7 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, t
 		if st, err = in.readSeason(ctx, season); err != nil {
 			return err
 		}
-		f = seasonFacts{adds: adds, sources: true}
+		f = seasonFacts{adds: adds}
 		if f.now, err = in.DatabaseTime(ctx); err != nil {
 			return err
 		}
@@ -178,7 +178,8 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 		} else if out.Before(kept.Add(showLookEvery)) {
 			out = kept
 		}
-		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key), off: off[id]})
+		has, known := s.seasonSources(vacant[id].Profile)
+		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key), unserved: known && !has, off: off[id]})
 		missing = append(missing, int64(m.key))
 	}
 	return nil

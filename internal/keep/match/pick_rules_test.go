@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -44,40 +45,43 @@ func isPrivate(raw string) bool {
 	return json.Unmarshal([]byte(raw), &m) == nil && m.Private
 }
 
-// A picked search ends in one of three ways, in a single pass: the exact
-// row goes on; a complete, uncapped search without it and with no open add
-// is gone; anything else (partial, capped after the share waits, an error)
-// waits with the identity and its counters. A capped search never ends a
-// pick and never sends.
-func TestPickCappedSearch(t *testing.T) {
-	for _, adds := range []bool{true, false} {
-		t.Run(map[bool]string{true: "adds wired", false: "no add path"}[adds], func(t *testing.T) {
-			ctx := t.Context()
-			s, j := execution(t)
-			rows, picked := pickRows()
-			r := pickOf(picked)
-			r.ShareWaits = maxShareWaits
-			j.Reason, j.ResumeRelease = keep.ReasonPicked, r.encode()
-			j = must(s.Store.UpdateJob(ctx, j))
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-				return rows[:3], &core.KeepGapError{Until: executionTime.Add(time.Hour), Share: true, Err: core.ErrSourceUnavailable}
-			}
-			sends := 0
-			s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
-				sends++
-				return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
-			}
-			if !adds {
+// A picked search ends in one of three ways, in a single pass: the exact row goes on; a
+// complete search without it and with no open add is gone; anything else (a source is
+// missing, an error) waits with the identity, however often: until that source can be
+// asked, or with the usual back-off. It never ends a pick and never sends.
+func TestPickPartialSearch(t *testing.T) {
+	for _, g := range gapKinds {
+		for _, adds := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, adds %v", g.name, adds), func(t *testing.T) {
+				now := executionTime
+				s, j := execution(t)
+				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+				rows, picked := pickRows()
+				j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(picked).encode()
+				j = must(s.Store.UpdateJob(t.Context(), j))
+				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows[:3], g.err(now) }
 				s.Add = nil
-			}
-			j = finish(t, s, j, s.NewPass().Run(ctx, j))
-			var got Resume
-			check(t, json.Unmarshal([]byte(j.ResumeRelease), &got))
-			if j.Status != keep.JobParked || j.Outcome == keep.JobExhausted || j.Reason != keep.ReasonPicked || sends != 0 ||
-				got.ShareWaits != maxShareWaits || !keep.SamePick(j.ResumeRelease, pickOf(picked).encode()) {
-				t.Fatalf("job %+v, sends %d", j, sends)
-			}
-		})
+				if adds {
+					s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+						t.Error("an add")
+						return debrid.KeepReceipt{}, debrid.ErrKeepAddsOff
+					}
+				}
+				for pass := 1; pass <= 8; pass++ {
+					j = leaseJob(t, s, j)
+					j = finish(t, s, j, s.NewPass().Run(t.Context(), j))
+					d := j.WaitUntil.Sub(now)
+					least, most := g.until, g.until+g.until/32+time.Second
+					if g.until == 0 {
+						most = 30 * time.Minute
+					}
+					if j.Status != keep.JobParked || j.Outcome != keep.JobWaiting || j.Reason != keep.ReasonPicked || !keep.SamePick(j.ResumeRelease, pickOf(picked).encode()) || d < least || d > most {
+						t.Fatalf("pass %d waits %v: %+v", pass, d, j)
+					}
+					now = j.WaitUntil
+				}
+			})
+		}
 	}
 }
 

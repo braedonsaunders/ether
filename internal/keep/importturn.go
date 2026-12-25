@@ -324,8 +324,9 @@ var errImportMoved = fmt.Errorf("keep: the import is not as it was: %w", ErrStal
 
 // importTx has do write what becomes of a row in a transaction of the leader, with the
 // import of its server locked before any title (locks.go). errImportMoved if a person
-// stopped the import meanwhile.
-func (s *Store) importTx(ctx context.Context, r importRow, do func(*Store) error) error {
+// stopped the import meanwhile. r gets the profile that its row has now: it can have been
+// renamed since r was read.
+func (s *Store) importTx(ctx context.Context, r *importRow, do func(*Store) error) error {
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
 		st.quiet = true
@@ -338,6 +339,7 @@ func (s *Store) importTx(ctx context.Context, r importRow, do func(*Store) error
 		} else if err != nil {
 			return err
 		}
+		r.profile = cmp.Or(now.profile, r.profile)
 		return do(st)
 	})
 }
@@ -484,7 +486,7 @@ func (s *Store) putOffImport(ctx context.Context, r importRow, now time.Time, wh
 	if err != nil {
 		return told, err
 	}
-	err = s.importTx(ctx, r, func(st *Store) (err error) {
+	err = s.importTx(ctx, &r, func(st *Store) (err error) {
 		switch at := ms(now.Add(wait)); {
 		case next == letGo && r.step == ImportKept:
 			return st.endShowImport(ctx, r)
@@ -511,7 +513,7 @@ func (i *Imports) read(ctx context.Context, r importRow) error {
 	last := r.tries+1 >= importTries
 	leave := func(why ImportProblem) error {
 		r.Problem, r.key = why, 0
-		return i.Store.importTx(ctx, r, func(st *Store) error { return st.stepImport(ctx, r, ImportReady) })
+		return i.Store.importTx(ctx, &r, func(st *Store) error { return st.stepImport(ctx, r, ImportReady) })
 	}
 	i.Prepare(ctx)
 	key, err := i.Resolve(ctx, r.Show, r.IDs)
@@ -527,7 +529,7 @@ func (i *Imports) read(ctx context.Context, r importRow) error {
 	if kept, err := i.Store.keptAlready(ctx, key); err != nil {
 		return err
 	} else if kept {
-		return i.Store.importTx(ctx, r, func(st *Store) error { return st.stepImport(ctx, r, ImportReady) })
+		return i.Store.importTx(ctx, &r, func(st *Store) error { return st.stepImport(ctx, r, ImportReady) })
 	}
 	t, err := i.Read(ctx, r.source, r.item, r.ImportTitle)
 	if err == nil && key.Kind() == core.KindShow {
@@ -544,7 +546,7 @@ func (i *Imports) read(ctx context.Context, r importRow) error {
 	if len(t.Copies) > 0 {
 		step = ImportHistory
 	}
-	return i.Store.importTx(ctx, r, func(st *Store) error { return st.stepImport(ctx, r, step) })
+	return i.Store.importTx(ctx, &r, func(st *Store) error { return st.stepImport(ctx, r, step) })
 }
 
 // tell notes which episodes of t nobody here can tell. Those of a season that the
@@ -600,7 +602,7 @@ func (i *Imports) history(ctx context.Context, first importRow) error {
 		return err
 	}
 	for part := range slices.Chunk(rows, importPage) {
-		if err := i.Store.importTx(ctx, part[0], func(st *Store) error {
+		if err := i.Store.importTx(ctx, &part[0], func(st *Store) error {
 			for _, r := range part {
 				for n, c := range r.Copies {
 					how, said := came[c.File]
@@ -629,11 +631,13 @@ func (i *Imports) history(ctx context.Context, first importRow) error {
 // kept only for what is found of it, and one that is kept here already stays as it is.
 func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room bool) error {
 	s := i.Store
+	// The row has no name of its own, so only the leader's next turn follows a rename.
+	named := r.profile == ""
 	if r.step != ImportKept {
 		if kept, err := s.keptAlready(ctx, r.key); err != nil {
 			return err
 		} else if kept {
-			return s.importTx(ctx, *r, func(st *Store) error { return st.endImport(ctx, *r) })
+			return s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, *r) })
 		}
 		if r.profile == "" {
 			var err error
@@ -658,9 +662,9 @@ func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room b
 	wanted := r.Wanted && (r.disk || len(r.Copies) == 0 || c.Known())
 	switch {
 	case missing && !wanted:
-		return s.importTx(ctx, *r, func(st *Store) error { return st.endImport(ctx, *r) })
+		return s.importTx(ctx, r, func(st *Store) error { return st.endImport(ctx, *r) })
 	case missing && !room && r.step != ImportMissing:
-		return s.importTx(ctx, *r, func(st *Store) error { return st.stepImport(ctx, *r, ImportMissing) })
+		return s.importTx(ctx, r, func(st *Store) error { return st.stepImport(ctx, *r, ImportMissing) })
 	}
 	var bs []ImportBinding
 	if !missing {
@@ -668,7 +672,7 @@ func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room b
 			return err
 		}
 	}
-	err = s.importTx(ctx, *r, func(st *Store) error {
+	err = s.importTx(ctx, r, func(st *Store) error {
 		if kept, err := st.keptAlready(ctx, r.key); err != nil || kept {
 			return cmp.Or(err, errImportMoved)
 		}
@@ -706,8 +710,8 @@ func (i *Imports) bring(ctx context.Context, r *importRow, now time.Time, room b
 		}
 		return ErrStale // and nothing of it is written
 	})
-	if err == nil && missing {
-		s.wake(ctx) // its job is due
+	if err == nil && (missing || named) {
+		s.wake(ctx) // its job is due, or its profile can have another name since
 	}
 	return err
 }
@@ -779,7 +783,7 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 		// What is there is kept and bound at once. What such a show lacks takes its turn like
 		// that of any other: only one of which nothing is there waits for room.
 		end, waits := !r.Wanted && none, lacks && none && !room && r.step != ImportMissing
-		if err := s.importTx(ctx, *r, func(st *Store) error {
+		if err := s.importTx(ctx, r, func(st *Store) error {
 			if end {
 				return st.endImport(ctx, *r)
 			}
@@ -806,7 +810,7 @@ func (i *Imports) bringShow(ctx context.Context, r *importRow, now time.Time, ro
 		return err
 	}
 	end := func() error {
-		err := s.importTx(ctx, *r, func(st *Store) error { return st.endShowImport(ctx, *r) })
+		err := s.importTx(ctx, r, func(st *Store) error { return st.endShowImport(ctx, *r) })
 		if err == nil {
 			s.wake(ctx) // it has its turn now, for what it lacks
 		}

@@ -56,15 +56,18 @@ func ShowOf(reasons []Reason) int64 {
 }
 
 // listedSQL is Listed for the keep an expression names.
-func listedSQL(keep string) string {
-	return `EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=` + keep + ` AND reason<>'monitor')`
+func listedSQL(keep string) string { return titleListedSQL(titleSQL(keep)) }
+
+// titleListedSQL is listedSQL for a first row.
+func titleListedSQL(title string) string {
+	return `EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=` + title + ` AND reason<>'monitor')`
 }
 
 // showOnlySQL selects, of the reasons r, those of titles only a show keeps.
-var showOnlySQL = `r.reason='monitor' AND NOT ` + listedSQL("r.keep_id")
+var showOnlySQL = `r.reason='monitor' AND NOT ` + titleListedSQL("r.keep_id")
 
 // showEpisodesSQL reads the keeps a show (its keep's ID, as text) is a reason
-// of.
+// of: the first rows of its episodes (showRowsSQL has them all).
 const showEpisodesSQL = `SELECT keep_id FROM keep_reasons WHERE reason='monitor' AND source=?`
 
 // anyShowEpisodeSQL is whether any show keeps an episode.
@@ -110,7 +113,7 @@ func (s *Store) readListed(ctx context.Context, p *Page, after int64, n int, e E
 // puts a lost copy back, which nobody pressed for. What an open add of a
 // person's brings stays on the account, tied to nothing, as after an Unkeep.
 func (s *Store) leaveToShow(ctx context.Context, tx *sql.Tx, id int64) error {
-	if err := s.WithTx(tx).dropJobs(ctx, `keep_id=? AND kind NOT IN ('`+string(JobSeason)+`','`+string(JobPutBack)+`')`, id); err != nil {
+	if err := s.WithTx(tx).dropJobs(ctx, `keep_id IN (`+rowsSQL(`?`)+`) AND kind NOT IN ('`+string(JobSeason)+`','`+string(JobPutBack)+`')`, id); err != nil {
 		return err
 	}
 	return s.evidence(ctx, tx, EvidenceKeep(id))

@@ -55,6 +55,13 @@ export function installMockBackend(): void {
     collectionMemberDemo: params.get("collections") === "members",
     collectionBuildDemo: params.get("collections") === "build",
     // `?keptLists=off|on|asks|trouble|missing|keepoff|unbuilt|unread|large|requests` previews lists that are kept.
+    // `?keptProfiles=1` has titles kept with 4K and with a profile that is gone.
+    keptProfiles: params.has("keptProfiles")
+      ? [
+          { name: "4K", titles: 12, shows: 2, imports: 0 },
+          { name: "Old HD", titles: 40, shows: 1, imports: 0, gone: true },
+        ]
+      : undefined,
     keptLists: KEPT_LIST_SCENES.find((scene) => scene === params.get("keptLists")),
     // `?keptCopy=below|picked|frozen|better|off|…` previews the copy of a kept title.
     keptCopy: KEPT_COPY_SCENES.find((scene) => scene === params.get("keptCopy")),

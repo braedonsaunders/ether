@@ -154,6 +154,9 @@ func (l *listWorker) refresh(ctx context.Context, s *Store, accounts ListAccount
 	}
 	var stale []int64
 	err = s.snapshot(ctx, func(st *Store) (err error) {
+		if ids, err = st.firstRows(ctx, ids); err != nil {
+			return err
+		}
 		var page Page
 		if err = st.readKeeps(ctx, &page, ids, Evidence{Configured: accounts.Configured}); err == nil {
 			stale, err = st.staleList(ctx, ids, page.Keeps, accounts)

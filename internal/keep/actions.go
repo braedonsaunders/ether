@@ -98,6 +98,9 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 		if err != nil {
 			return err
 		}
+		if err := s.profileGone(k); err != nil {
+			return err
+		}
 		if _, err := lockKeep(ctx, tx, k.ID); err != nil {
 			return err
 		}

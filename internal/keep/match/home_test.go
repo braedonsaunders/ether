@@ -426,7 +426,7 @@ func TestUnansweredSearchOfFilm(t *testing.T) {
 	}
 	for i, after := range []time.Duration{time.Minute, day} {
 		j := w.look(after)
-		if _, ok := j.Answer(); ok || j.Outcome != keep.JobWaiting || *w.searches != i+1 {
+		if _, ok := j.Answer(); ok || j.Outcome != keep.JobNoRelease || *w.searches != i+1 {
 			t.Fatalf("%+v, %d searches", j, *w.searches)
 		}
 	}
@@ -434,7 +434,7 @@ func TestUnansweredSearchOfFilm(t *testing.T) {
 	if j := w.look(day); j.Outcome != keep.JobNoRelease {
 		t.Fatalf("nothing found: %+v", j)
 	}
-	if j := w.look(7 * time.Hour); j.Outcome != keep.JobUnreleased || *w.searches != 3 {
+	if j := w.look(day + time.Hour); j.Outcome != keep.JobUnreleased || *w.searches != 3 {
 		t.Fatalf("after it: %+v, %d searches", j, *w.searches)
 	}
 }

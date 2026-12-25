@@ -16,11 +16,10 @@ func TestAdoptionMigration(t *testing.T) {
 	for _, name := range []string{"fresh", "upgrade"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
-			open := ctx
+			db := store.OpenTest(t)
 			if name == "upgrade" {
-				open = store.WithMigrationCeiling(ctx, map[string]int{"keep": 6})
+				db = must(openOlder(ctx, 6))
 			}
-			db := must(store.OpenMemory(open))
 			defer db.Close()
 			// Seed a running job using only columns available at keep/6.
 			s := fixedStore(db)

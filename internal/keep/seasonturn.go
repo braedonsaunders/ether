@@ -231,7 +231,7 @@ func (s *Store) AskShow(ctx context.Context, keep int64) error {
 	}
 	var name string
 	err := s.db.QueryRowContext(ctx, `SELECT h.name FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND h.protocol=?
- AND EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=b.keep_id AND r.reason='monitor') LIMIT 1`, keep, core.ProtocolTorrent).Scan(&name)
+ AND EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=`+titleSQL("b.keep_id")+` AND r.reason='monitor') LIMIT 1`, keep, core.ProtocolTorrent).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !SeveralEpisodes(name) {
 		return nil
 	}
@@ -248,7 +248,8 @@ func (s *Store) AskShow(ctx context.Context, keep int64) error {
 		if err != nil {
 			return err
 		}
-		return in.askWhere(ctx, at, `show_key IN (SELECT title_key FROM keep_titles WHERE scope='show' AND id IN (`+marks(len(shows))+`))`, shows...)
+		_, err = in.askWhere(ctx, at, `show_key IN (SELECT title_key FROM keep_titles WHERE scope='show' AND id IN (`+marks(len(shows))+`))`, shows...)
+		return err
 	})
 }
 
@@ -281,7 +282,8 @@ func (s *Store) seasonTaken(ctx context.Context, keep int64, title core.RatingKe
 	if err := s.lockSeasonEpisodes(ctx, `keep_id=?`, keep); err != nil {
 		return err
 	}
-	return s.askWhere(ctx, at, `(show_key,season) IN (SELECT sh.title_key,m.season FROM keep_members m JOIN keep_titles sh ON sh.id=m.show_id WHERE m.title_key=? AND m.show_id IN (`+marks(len(shows))+`))`, append([]any{title}, shows...)...)
+	_, err = s.askWhere(ctx, at, `(show_key,season) IN (SELECT sh.title_key,m.season FROM keep_members m JOIN keep_titles sh ON sh.id=m.show_id WHERE m.title_key=? AND m.show_id IN (`+marks(len(shows))+`))`, append([]any{title}, shows...)...)
+	return err
 }
 
 // SeveralEpisodes reports whether a torrent of this name can have more than one
@@ -291,13 +293,12 @@ func SeveralEpisodes(name string) bool {
 	return i.FullSeason || max(len(i.Episodes), len(i.AbsoluteEpisodes)) != 1
 }
 
-// askWhere has the seasons looked at that a condition selects.
-func (s *Store) askWhere(ctx context.Context, at time.Time, where string, args ...any) error {
+// askWhere has the seasons looked at that a condition selects, and reports how many.
+func (s *Store) askWhere(ctx context.Context, at time.Time, where string, args ...any) (int, error) {
 	if err := s.lockSeasons(ctx, where, args...); err != nil {
-		return err
+		return 0, err
 	}
-	_, err := s.setSeasons(ctx, ``, `look_at=?,marks=marks+1`, where, append([]any{ms(at)}, args...)...)
-	return err
+	return s.setSeasons(ctx, ``, `look_at=?,marks=marks+1`, where, append([]any{ms(at)}, args...)...)
 }
 
 // changeSeasons has the seasons looked at that a condition selects, each changed
@@ -344,42 +345,81 @@ func (s *Store) askAccounts(ctx context.Context) error {
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error { return s.WithTx(tx).askForAccounts(ctx) })
 }
 
-// askNobody has every season searched again for which there was no source at all.
-// A term begins with it: a source can have come while no server was there.
-func (s *Store) askNobody(ctx context.Context, at time.Time) error {
+// askSources has the seasons looked at that a source can help (askUnasked). A term begins
+// with those for which there was no source at all: one can have come while no server was
+// there. With a new source it is also those whose sources could not be asked for a time.
+func (s *Store) askSources(ctx context.Context, at time.Time, isNew bool) error {
+	var served []any
+	if err := s.each(ctx, `SELECT DISTINCT profile FROM keep_titles WHERE `+firstShowSQL, func(rows *sql.Rows) error {
+		var profile string
+		err := rows.Scan(&profile)
+		if has, known := s.seasonSources(profile); has && known {
+			served = append(served, profile)
+		}
+		return err
+	}); err != nil || len(served) == 0 {
+		return err
+	}
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		in := s.WithTx(tx)
-		if err := in.lockSearches(ctx, `unasked_until<0`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE unasked_until<0`); err != nil {
-			return err
-		}
-		return in.askWhere(ctx, at, `waits=? AND look_at IS NULL`, SeasonWaitsNoSource)
+		_, err := s.WithTx(tx).askUnasked(ctx, at, isNew, []seasonsOfShows{{`show_key IN (SELECT title_key FROM keep_titles WHERE ` + firstShowSQL + ` AND profile IN (` + marks(len(served)) + `))`, served}})
+		return err
 	})
 }
 
-// askSources has every season searched again that could ask nobody, or whose
-// episodes were searched for often enough: there is a new source.
-func (s *Store) askSources(ctx context.Context, at time.Time) error {
-	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		in := s.WithTx(tx)
-		// All seasons, so that no search ends and counts in between.
-		if err := in.lockSearches(ctx, `TRUE`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE unasked_until<>0`); err != nil {
-			return err
-		}
-		if err := in.lockSeasonEpisodes(ctx, spentSQL); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE `+spentSQL); err != nil {
-			return err
-		}
-		return in.askWhere(ctx, at, `waits IN (?,?,?)`, SeasonWaitsNoSource, SeasonWaitsRelease, SeasonWaitsDue)
-	})
+// firstShowSQL is the row of keep_titles whose profile the seasons of a show go by. Its further
+// versions have rows too.
+const firstShowSQL = `scope='show' AND slot='` + AutoSlot + `'`
+
+// seasonsOfShows selects rows of keep_seasons and keep_season_searches by their show.
+type seasonsOfShows struct {
+	where string
+	args  []any
 }
+
+// askUnasked is the one rule for which seasons are looked at when it changes who may be
+// asked for them, be it by a source or by another profile: only those that the change can
+// help. The caller names the shows, by their first row, whose profile has a source from now
+// on; of their seasons it is those that could ask nobody, for good or, with held, for a
+// time. It reports how many there are, and then the leader is to be woken.
+//
+// One that was searched often enough stays at rest, and its count goes on: a new source
+// would else be asked for all that a library misses at once. One that waits for a time does
+// so for the first of its episodes: it is looked at if there was nobody to ask for another,
+// which searches nothing before its time. An episode that a person keeps under a profile of
+// its own has a job for that, and does not count here.
+func (s *Store) askUnasked(ctx context.Context, at time.Time, held bool, of []seasonsOfShows) (n int, err error) {
+	unasked := `unasked_until<0`
+	if held {
+		unasked = `unasked_until<>0`
+	}
+	// One table after the other, for all shows (locks.go).
+	for _, shows := range of {
+		if err := s.lockSearches(ctx, unasked+` AND `+shows.where, shows.args...); err != nil {
+			return 0, err
+		}
+	}
+	for _, shows := range of {
+		where := shows.where + ` AND (waits=? OR waits IN (?,?,?) AND (EXISTS(SELECT 1 FROM keep_season_searches q WHERE q.show_key=keep_seasons.show_key AND q.season=keep_seasons.season AND q.` + unasked + `) OR ` + neverAskedSQL + `))`
+		some, err := s.askWhere(ctx, at, where, append(slices.Clone(shows.args), SeasonWaitsNoSource, SeasonWaitsDue, SeasonWaitsAccount, SeasonWaitsHeld, ms(at))...)
+		if err != nil {
+			return 0, err
+		}
+		n += some
+	}
+	for _, shows := range of {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE `+unasked+` AND `+shows.where, shows.args...); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}
+
+// neverAskedSQL says that an episode of a season is out and missing, and was part of no
+// search yet.
+const neverAskedSQL = `EXISTS(SELECT 1 FROM keep_titles s CROSS JOIN keep_members m CROSS JOIN keep_titles k CROSS JOIN keep_bindings b
+ WHERE s.title_key=keep_seasons.show_key AND s.scope='show' AND s.slot='` + AutoSlot + `' AND m.show_id=s.id AND m.season=keep_seasons.season AND (m.out<>0 OR m.airs_at BETWEEN 1 AND ?)
+ AND k.title_key=m.title_key AND k.scope='title' AND k.slot='` + AutoSlot + `' AND b.keep_id=k.id AND b.hold_id IS NULL
+ AND NOT EXISTS(SELECT 1 FROM keep_season_candidates c WHERE c.keep_id=k.id AND c.searches+c.tries>0))`
 
 // startOver forgets what the seasons of a show went by before a person asked for
 // something else, or the show got another order: what was read in its torrents,

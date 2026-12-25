@@ -12,7 +12,7 @@ func TestKeepReasonClasses(t *testing.T) {
 		KeepResolutionBelow: true, KeepResolutionAbove: true, KeepQualityExcluded: true, KeepSize: true,
 		KeepCamScreener: true, KeepHardcodedSubs: true, KeepBlockedFormat: true, KeepReleasePreference: true,
 		KeepBlockedTermGroup: true, KeepAudioLanguage: true, KeepAudioUnverified: true, KeepLanguage: true,
-		KeepFallbackOnly: true, KeepBelowMinimumScore: true,
+		KeepFallbackOnly: true, KeepBelowMinimumScore: true, KeepSourceNotAllowed: true,
 		KeepTitleMismatch: false, KeepEpisodeMismatch: false, KeepYearMismatch: false, KeepAirDate: false,
 		KeepRuntime: false, KeepPostedEarly: false, KeepIdentityUncertain: false, KeepNotMedia: false,
 		KeepPassworded: false, KeepSample: false, KeepMarkedBad: false, KeepTitleBlocked: false,

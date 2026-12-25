@@ -44,29 +44,54 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 	if _, ok := core.FindProfile(s.qualityCfg().Profiles, profile); !ok {
 		return nil, ErrUnknownProfile
 	}
-	ctx, stop := context.WithTimeout(ctx, keepSearchTime)
-	defer stop()
 	ctx = keepLane(ctx)
 	ctx, coverage := core.WithSearchCoverage(ctx)
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
-	return s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	ranked, err := s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		var rows []core.Release
+		var answers *core.SourceAnswers
 		var incomplete error
 		if s.indexer != nil {
-			rows, incomplete = s.askForKeep(ctx, search)
+			rows, answers, incomplete = s.askInTime(ctx, search)
 			rows = s.normalizeSearchResults(search, rows)
 			// One source's answer is not the title's.
 			if incomplete == nil && !coverage.Incomplete() && !core.OnlyOneIndexer(ctx) {
 				s.finishSearch(ctx, search, rows, gather)
 			}
 		}
-		return rows, func() error { return s.keepVerdict(coverage, gather, incomplete) }
+		return rows, func() error { return s.keepVerdict(coverage, gather, answers, incomplete) }
 	})
+	if errors.Is(err, core.ErrKeepUnranked) && coverage.Unjudged() && !coverage.MissingEvidence() {
+		// The catalogue did not say which film they are of. That is nothing found for now.
+		err = &core.KeepGapError{Until: s.now().Add(nobodyFor), Err: core.ErrSourceUnavailable}
+	}
+	return ranked, err
 }
 
-// keepSearchTime bounds one Keep search.
-const keepSearchTime = 30 * time.Second
+const (
+	// keepSearchTime is what the sources of one Keep search have.
+	keepSearchTime = 30 * time.Second
+	// nobodyFor is when to ask again if no source answered, and none says when: it can
+	// be the way to all of them.
+	nobodyFor = 30 * time.Minute
+)
+
+// askInTime is askForKeep within the time that the sources have, with what became of each.
+// One that has not answered by then has failed (core.ErrSearchCeiling), and what the others
+// have is ranked without hurry.
+func (s *Service) askInTime(ctx context.Context, search core.SearchRequest) ([]core.Release, *core.SourceAnswers, error) {
+	asked, answers := core.WithSourceAnswers(ctx)
+	asked, stop := context.WithTimeoutCause(asked, keepSearchTime, core.ErrSearchCeiling)
+	defer stop()
+	rows, err := s.askForKeep(asked, search)
+	if asked.Err() != nil {
+		core.NoteSearchIncomplete(ctx)
+		err = errors.Join(err, core.ErrSourceUnavailable)
+	}
+	core.NoteSourceAnswers(ctx, answers)
+	return rows, answers, err
+}
 
 // keepLane marks work Keep does for itself: it waits behind anyone playing,
 // opens no on-demand stream and pays from Keep's own share.
@@ -99,25 +124,33 @@ func (s *Service) askForKeep(ctx context.Context, search core.SearchRequest) ([]
 	return rows, err
 }
 
-// keepVerdict is why the sources' answer is not complete, nil when it is.
-// incomplete is the fleet's own error.
-func (s *Service) keepVerdict(coverage *core.SearchCoverage, gather *core.SearchGather, incomplete error) error {
+// keepVerdict is why the sources' answer is not complete, nil when it is, with the first
+// known time one that is missing can be asked, whatever else is missing. incomplete is the
+// fleet's own error, and answers what became of each source.
+func (s *Service) keepVerdict(coverage *core.SearchCoverage, gather *core.SearchGather, answers *core.SourceAnswers, incomplete error) error {
 	switch {
 	case gather.Incomplete() || s.indexer == nil:
-		return errors.Join(incomplete, core.ErrSourceUnavailable)
 	case coverage.KeepPolicyOnly():
 		// Sources that refuse Keep by a rule that never ends for Keep
 		// leave the pass complete; the matcher records their kinds. Every
 		// answer missed was such a refusal, so a fleet error is only that.
 		return nil
-	case coverage.Incomplete():
-		incomplete = errors.Join(incomplete, core.ErrSourceUnavailable)
-		if until, gapOnly := coverage.KeepGapUntil(); gapOnly {
-			// Every missing answer can be asked again at a known time.
-			return &core.KeepGapError{Until: until, Share: coverage.KeepShareOnly(), Err: incomplete}
-		}
+	case !coverage.Incomplete():
+		return incomplete
 	}
-	return incomplete
+	err := errors.Join(incomplete, core.ErrSourceUnavailable)
+	if answers == nil {
+		return err
+	}
+	at, near := answers.Again()
+	nobody := answers.Noted() && !answers.Answered()
+	if at.IsZero() && nobody {
+		at = s.now().Add(nobodyFor)
+	}
+	if at.IsZero() {
+		return err
+	}
+	return &core.KeepGapError{Until: at, Near: near, Nobody: nobody, Err: err}
 }
 
 // rankForKeep ranks for t, by the stored profile, what ask gives for its
@@ -137,6 +170,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	coverage := core.SearchCoverageFrom(ctx)
 	req := core.ResolveRequest{Title: t}
 	search := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
+	search.Sources = s.keepSources(p)
 	if review != nil {
 		// A review says a strict pin even when it returns early below.
 		pin, ok := s.PinFor(t.Key)
@@ -145,7 +179,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	// Unknown numbering withholds the ranking whatever the sources answer,
 	// so it spends none of their allowance.
 	if coverage.MissingEvidence() {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.ErrKeepUnranked
 	}
 	// A strict pin is the only candidate, so the sources are not asked.
 	pin, hasPin := s.PinFor(t.Key)
@@ -154,7 +188,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		review.Strict = strict
 	}
 	var rows []core.Release
-	verdict := func() error { return s.keepVerdict(coverage, core.SearchGatherFrom(ctx), nil) }
+	verdict := func() error { return s.keepVerdict(coverage, core.SearchGatherFrom(ctx), nil, nil) }
 	indexerRows := 0
 	if !strict {
 		rows, verdict = ask(ctx, search)
@@ -188,13 +222,13 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	if review != nil {
 		trace = &Trace{}
 	}
-	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, trace, "", rankEnv{homeSince: core.HomeSince(ctx)})
+	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, trace, "", rankEnv{homeSince: core.HomeSince(ctx), anySource: strict})
 	if err != nil {
 		return nil, err
 	}
 	// Unknown ranking inputs can change the relative order of the whole set.
 	if coverage.MissingEvidence() {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.ErrKeepUnranked
 	}
 	var out []core.Release
 	var gated []core.KeepRuledOut
@@ -214,8 +248,8 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 			review.Steps = append(review.Steps, ranked[i].keys.position)
 		}
 	}
-	if strict && len(out) == 0 {
-		return nil, core.ErrSourceUnavailable
+	if len(out) == 0 && (strict || coverage.Unjudged()) {
+		return nil, core.ErrKeepUnranked
 	}
 	if review != nil {
 		review.IndexerRows, review.Ranked = indexerRows, !strict
@@ -317,6 +351,9 @@ func (s *Service) KeepWithinLimits(t *core.Title, profile string, rel core.Relea
 	if !ok {
 		return false, ErrUnknownProfile
 	}
+	if !s.keepSources(p).Takes(rel.Protocol) {
+		return false, nil // it is there no more, so the setting of today decides
+	}
 	rel.Info = releaseparse.Parse(rel.Name)
 	named := rel.Info.Source != core.SourceUnknown && rel.Info.ResolutionTier() > 0
 	if !named || rel.Target != nil && rel.Target.PackID != "" {
@@ -372,10 +409,11 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 	} else {
 		rows = s.normalizeSearchResults(search, held)
 	}
+	sources := s.keepSources(p)
 	rows = slices.DeleteFunc(rows, func(r core.Release) bool {
-		return r.Protocol != core.ProtocolTorrent || s.titleNameBlocked(t.Key, r.Name)
+		return r.Protocol != core.ProtocolTorrent || !sources.Takes(r.Protocol) || s.titleNameBlocked(t.Key, r.Name)
 	})
-	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{})
+	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{anySource: true})
 	if err != nil {
 		return nil, err
 	}
@@ -503,6 +541,8 @@ func keepReason(reason string) core.KeepReason {
 		return core.KeepSize
 	case "cam not allowed", "screener not allowed":
 		return core.KeepCamScreener
+	case ReasonSourceNotAllowed:
+		return core.KeepSourceNotAllowed
 	case "blocked hardcoded subtitles":
 		return core.KeepHardcodedSubs
 	case "passworded":

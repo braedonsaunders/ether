@@ -116,7 +116,11 @@ type showRow struct {
 	// left: nothing wants it, only lists keep it that did (ReasonLeft). It wants
 	// nothing (episodes): it keeps what is held, and nothing takes that away.
 	left bool
-	gone bool // there is no such show any more, only its episodes
+	// The versions it is kept in beside its profile's, and whether that one is none of
+	// them (versions.go). Its episodes have the same. Only a pass reads them.
+	further []Version
+	none    bool
+	gone    bool // there is no such show any more, only its episodes
 }
 
 // wants is the policy the show goes by now, and what people said of single
@@ -136,8 +140,15 @@ type showKeep struct {
 	about   Story // the episode it is kept for
 	marked  bool  // its copy is for another number: its work is for what its key is now (Store.About)
 	listed  bool  // somebody else keeps it too
-	held    bool  // it has or had a copy
-	working bool  // a job is active
+	held    bool  // it has or had a copy, in any version
+	working bool  // a job is active, for any version
+	further []Version
+	none    bool // it does not stand for its profile's version
+}
+
+// follows reports whether an episode is kept in the show's versions.
+func (k showKeep) follows(sh showRow) bool {
+	return k.none == sh.none && (k.none || k.profile == sh.profile) && sameVersions(k.further, sh.further)
 }
 
 // showPlan is what a pass has to change.
@@ -150,7 +161,7 @@ type showPlan struct {
 	attach    []memberRow           // to be kept for the show, in key order
 	end       []int64               // the show is no reason any more
 	endUnheld []int64               // nor for these, if there still never was a copy
-	profile   []int64               // to get the show's
+	profile   []int64               // to get the show's versions, with their profiles
 	next      time.Time             // the next episode wanted airs
 }
 
@@ -216,7 +227,7 @@ func planShow(sh showRow, list *core.EpisodeList, stored map[core.RatingKey]memb
 		stays := true
 		switch {
 		case there && e.wants(policy, r):
-			if !k.listed && k.profile != sh.profile {
+			if !k.listed && !k.follows(sh) {
 				p.profile = append(p.profile, k.id)
 			}
 		case sh.anew, !sh.left && certain && sh.narrowed != nil && e.wants(*sh.narrowed, r):
@@ -352,7 +363,7 @@ func (s *Store) findShow(ctx context.Context, key core.RatingKey) (showRow, erro
 }
 
 var (
-	showColumnsSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason<>'` + ReasonLeft + `') FROM keep_titles`
+	showColumnsSQL = `SELECT id,title_key,slot,profile,revision,looks,order_by,monitor,narrowed,created_at,has_version=0,EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=keep_titles.id AND reason<>'` + ReasonLeft + `') FROM keep_titles`
 	showSQL        = showColumnsSQL + ` WHERE scope='show' AND id=?`
 )
 
@@ -373,7 +384,7 @@ func scanShow(row interface{ Scan(...any) error }) (sh showRow, err error) {
 	var monitor, narrowed string
 	var created int64
 	var wished bool
-	err = row.Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.kept, &wished)
+	err = row.Scan(&sh.id, &sh.key, &sh.slot, &sh.profile, &sh.revision, &sh.looks, &sh.by, &monitor, &narrowed, &created, &sh.none, &sh.kept, &wished)
 	if err == nil {
 		err = json.Unmarshal([]byte(monitor), &sh.policy)
 	}
@@ -401,10 +412,10 @@ const everHeldSQL = `(b.hold_id IS NOT NULL OR b.ever_held=1)`
 // nothing under way for it (keep_losses.due).
 const missesSQL = `(NOT ` + everHeldSQL + ` OR EXISTS(SELECT 1 FROM keep_losses l WHERE l.keep_id=b.keep_id AND l.ended IS NULL AND l.due IS NOT NULL AND l.why='` + lossAnother + `'))`
 
-var keepsSQL = `SELECT k.id,k.title_key,k.profile,` + listedSQL("k.id") + `,EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND ` + everHeldSQL + `),
+var keepsSQL = `SELECT k.id,k.title_key,k.profile,k.has_version=0,` + titleListedSQL("k.id") + `,` + titleHeldSQL("k.id") + `,
  COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
  EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND ` + currentRenumbered + `),
- EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id=k.id AND j.status IN ('queued','running','waiting'))
+ EXISTS(SELECT 1 FROM keep_jobs j WHERE j.keep_id IN (` + rowsSQL("k.id") + `) AND j.status IN ('queued','running','waiting'))
  FROM keep_titles k WHERE `
 
 var showKeepsSQL = keepsSQL + `k.id IN (` + showEpisodesSQL + `) ORDER BY k.id`
@@ -417,7 +428,7 @@ func (s *Store) showKeeps(ctx context.Context, query string, args ...any) (out [
 	err = s.each(ctx, query, func(rows *sql.Rows) error {
 		var k showKeep
 		var story string
-		err := rows.Scan(&k.id, &k.key, &k.profile, &k.listed, &k.held, &story, &k.marked, &k.working)
+		err := rows.Scan(&k.id, &k.key, &k.profile, &k.none, &k.listed, &k.held, &story, &k.marked, &k.working)
 		k.about = parseStory(story, "")
 		out = append(out, k)
 		return err
@@ -467,6 +478,9 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			return err
 		}
 		if keeps, err = st.readShowKeeps(ctx, id); err != nil {
+			return err
+		}
+		if err := st.readVersions(ctx, &sh, keeps); err != nil {
 			return err
 		}
 		now, err = st.DatabaseTime(ctx)
@@ -539,6 +553,10 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			working = append(working, k.id)
 		}
 	}
+	working, err = s.allRows(ctx, working)
+	if err != nil {
+		return used, false, err
+	}
 	idle, err := s.unwanted(ctx, working)
 	if err != nil {
 		return used, false, err
@@ -565,7 +583,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		st.touchShow(sh.id)
 		// A rank follows a press on the show, but not one that comes beside the start
 		// of an episode's job.
-		if _, err := st.rerank(ctx, `keep_id IN (`+showEpisodesSQL+`)`, showReason(sh.id).Source); err != nil {
+		if _, err := st.rerank(ctx, `keep_id IN (`+showRowsSQL+`)`, showReason(sh.id).Source); err != nil {
 			return err
 		}
 		over := `narrowed='',`
@@ -587,9 +605,16 @@ func (s *Store) showTx(ctx context.Context, sh showRow, change func(*Store) erro
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		if !sh.gone {
 			var revision int64
-			err := tx.QueryRowContext(ctx, `SELECT revision FROM keep_titles WHERE id=?`+store.ForUpdate(store.DialectOf(s.pool)), sh.id).Scan(&revision)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && revision != sh.revision {
+			var profile string // a rename does not count as a revision (MoveProfiles)
+			err := tx.QueryRowContext(ctx, `SELECT revision,profile FROM keep_titles WHERE id=?`+store.ForUpdate(store.DialectOf(s.pool)), sh.id).Scan(&revision, &profile)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && (revision != sh.revision || profile != sh.profile) {
 				return ErrStale
+			}
+			if err == nil && len(sh.further) > 0 {
+				var now []Version
+				if now, err = s.WithTx(tx).furtherVersions(ctx, sh.id); err == nil && !sameVersions(now, sh.further) {
+					return ErrStale
+				}
 			}
 			if err != nil {
 				return err
@@ -616,12 +641,12 @@ func values(rows, columns int) string {
 	return strings.TrimSuffix(strings.Repeat(`(`+marks(columns)+`),`, rows), ",")
 }
 
-// lockKeeps locks the films and episodes a page changes, by ID.
+// lockKeeps locks the films and episodes a page changes, in their order (locks.go).
 func (s *Store) lockKeeps(ctx context.Context, ids []int64) error {
-	if store.DialectOf(s.pool) != store.Postgres {
+	if store.DialectOf(s.pool) != store.Postgres || len(ids) == 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(ids))+`) ORDER BY id FOR UPDATE`, anys(ids)...)
+	_, err := s.db.ExecContext(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(ids))+`)`+rowOrder+` FOR UPDATE`, anys(ids)...)
 	return err
 }
 
@@ -637,8 +662,8 @@ func (s *Store) readIDs(ctx context.Context, query string, args ...any) (ids []i
 }
 
 // keepForShow keeps episodes for the show: one that somebody keeps already
-// gets the show as another reason and stays as it is, any other a keep with
-// the show's profile, no copy and no job. Those that exist are locked by ID
+// gets the show as another reason and stays as it is, any other a keep in
+// the show's versions, no copy and no job. Those that exist are locked by ID
 // before new ones are made, in key order. One that a person keeps in the
 // middle of this is left to the next pass, which then follows at once. A key
 // under which another episode is kept, and an episode of the show that is kept
@@ -714,6 +739,17 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key,story) VALUES `+values(len(made), 3), args...); err != nil {
 			return false, err
 		}
+		if versions, err := s.versions(ctx, sh.id); err != nil {
+			return false, err
+		} else if len(versions) != 1 || versions[0].ID != AutoSlot {
+			ids := make([]int64, len(made))
+			for i, k := range made {
+				ids[i] = k.id
+			}
+			if _, err := s.setVersions(ctx, ids, versions); err != nil {
+				return false, err
+			}
+		}
 	}
 	if all = append(all, made...); len(all) < len(keys) {
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1 WHERE id=?`, sh.id); err != nil || len(all) == 0 {
@@ -738,6 +774,10 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 		for i, k := range all {
 			ids[i] = k.id
 		}
+		ids, err := s.allRows(ctx, ids)
+		if err != nil {
+			return false, err
+		}
 		if _, err := s.rerank(ctx, `keep_id IN (`+marks(len(ids))+`)`, anys(ids)...); err != nil {
 			return false, err
 		}
@@ -750,7 +790,8 @@ func (s *Store) keepForShow(ctx context.Context, sh showRow, episodes []memberRo
 }
 
 // letGo takes the show from the reasons of keeps; those it leaves without one
-// end. With unheld, one that got a copy meanwhile stays as it is.
+// end, in all their versions. With unheld, one that got a copy meanwhile, in any of
+// them, stays as it is.
 func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool) error {
 	if err := s.lockKeeps(ctx, ids); err != nil {
 		return err
@@ -759,7 +800,7 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 		return slices.DeleteFunc(slices.Clone(ids), func(id int64) bool { return slices.Contains(of, id) })
 	}
 	if unheld {
-		held, err := s.readIDs(ctx, `SELECT b.keep_id FROM keep_bindings b WHERE b.keep_id IN (`+marks(len(ids))+`) AND `+everHeldSQL, anys(ids)...)
+		held, err := s.titlesHeld(ctx, ids)
 		if err != nil {
 			return err
 		}
@@ -778,10 +819,20 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 	s.tellList() // also of one that ends: its warning goes with it
 	if len(stay) > 0 {
 		// Of all of them at once, in ID order, before the two parts change theirs.
-		if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, anys(ids)...); err != nil {
+		all, err := s.allRows(ctx, ids)
+		if err != nil {
 			return err
 		}
-		if _, err := s.rerank(ctx, `keep_id IN (`+marks(len(stay))+`)`, anys(stay)...); err != nil {
+		if err := s.lockKeeps(ctx, all[len(ids):]); err != nil {
+			return err
+		}
+		if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id IN (`+marks(len(all))+`)`, anys(all)...); err != nil {
+			return err
+		}
+		if all, err = s.allRows(ctx, stay); err != nil {
+			return err
+		}
+		if _, err := s.rerank(ctx, `keep_id IN (`+marks(len(all))+`)`, anys(all)...); err != nil {
 			return err
 		}
 		if err := s.recordStopped(ctx, stay, r, false); err != nil {
@@ -794,6 +845,11 @@ func (s *Store) letGo(ctx context.Context, sh showRow, ids []int64, unheld bool)
 		}
 	}
 	return s.evidence(ctx, s.db, EvidenceShow(sh.id))
+}
+
+// titlesHeld are those of titles that have or had a copy, in any version.
+func (s *Store) titlesHeld(ctx context.Context, titles []int64) ([]int64, error) {
+	return s.readIDs(ctx, `SELECT k.id FROM keep_titles k WHERE k.id IN (`+marks(len(titles))+`) AND `+titleHeldSQL("k.id"), anys(titles)...)
 }
 
 // endWork cancels the active jobs of keeps only a show has. One that runs or is
@@ -812,23 +868,26 @@ func (s *Store) endWork(ctx context.Context, ids []int64) (bool, error) {
 	return len(jobs) > 0, s.refreshJobs(ctx, jobs)
 }
 
-// takeProfile gives the keeps only the show has its profile, as an edit of
-// each would (Update).
+// takeProfile gives the keeps only the show has its versions, with their profiles, as an
+// edit of each would (Update).
 func (s *Store) takeProfile(ctx context.Context, sh showRow, ids []int64) error {
 	if err := s.lockKeeps(ctx, ids); err != nil {
 		return err
 	}
-	in := ` IN (` + marks(len(ids)) + `)`
 	// One a person has taken up meanwhile stays as it is, its job too.
-	given, err := s.readIDs(ctx, `UPDATE keep_titles SET profile=?,revision=revision+1,updated_at=? WHERE id`+in+` AND NOT `+listedSQL("keep_titles.id")+` RETURNING id`, append([]any{sh.profile, ms(s.now())}, anys(ids)...)...)
+	given, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(ids))+`) AND NOT `+titleListedSQL("keep_titles.id")+` ORDER BY id`, anys(ids)...)
 	if err != nil || len(given) == 0 {
 		return err
 	}
-	parked, err := s.lockParked(ctx, `keep_id IN (`+marks(len(given))+`)`, anys(given)...)
-	if err != nil {
+	if ok, err := s.applied(ctx, "keep", versionIndexStep); err != nil {
 		return err
-	}
-	if _, err := s.byIDs(ctx, releaseSQL, parked); err != nil {
+	} else if !ok { // there is only the one
+		if err := s.giveProfile(ctx, given, sh.profile); err != nil {
+			return err
+		}
+	} else if versions, err := s.versions(ctx, sh.id); err != nil {
+		return err
+	} else if _, err := s.setVersions(ctx, given, versions); err != nil {
 		return err
 	}
 	return s.evidence(ctx, s.db, EvidenceShow(sh.id))
@@ -847,7 +906,7 @@ func (s *Store) LookAt(ctx context.Context, show core.RatingKey) error {
 		if err != nil {
 			return err
 		}
-		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1,look_at=? WHERE scope='show' AND title_key=?`, ms(at), show))
+		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_titles SET looks=looks+1,look_at=? WHERE scope='show' AND version_of IS NULL AND title_key=?`, ms(at), show))
 		if asked = err == nil && n > 0; !asked {
 			return err
 		}

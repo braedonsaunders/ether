@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -160,5 +161,18 @@ search:
 				t.Fatalf("after Play sign-in: second=%+v bound=%s want best", second, h.ContentKey)
 			}
 		})
+	}
+}
+
+// A profile that this server does not know, or not yet, ends the step before a source
+// is asked: the job waits, and neither an attempt nor an add counts against it.
+func TestUnknownProfileCostsNothing(t *testing.T) {
+	s, j := fixture(t)
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		return nil, resolver.ErrUnknownProfile
+	}
+	r := s.NewPass().Run(t.Context(), j)
+	if !errors.Is(r.Err, resolver.ErrUnknownProfile) || runner.IsPermanent(r.Err) || len(r.Attempts) != 0 || r.ResumeRelease != "" || r.Publish != nil {
+		t.Errorf("%+v", r)
 	}
 }

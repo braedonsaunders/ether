@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -29,6 +32,9 @@ func (a *App) initKeep(installID string) {
 	a.keepNZBTurn = match.NewNZBTurn()
 	store := keep.NewStore(a.db, nil)
 	store.IndexList(a.keptAccounts)
+	store.SetProfiles(a.profileLeads)
+	store.SetSeasonSources(func(profile string) (bool, bool) { return a.resolver.KeepSeasonSources(profile) }) // made later
+	store.SetUsenetSources(func(profile string) bool { return a.resolver.KeepTakesNZBs(profile) })
 	store.SetRepairs(keep.RepairEnv{
 		TakesAdds: func(provider string) bool { return a.debrid != nil && a.debrid.KeepTakesAdds(provider) },
 		Takers: func() []string {
@@ -50,7 +56,7 @@ func (a *App) initKeep(installID string) {
 	sources := func() match.Sources {
 		return match.Sources{
 			Usenet: a.keepUsenet(),
-			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
+			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
 			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
@@ -62,9 +68,10 @@ func (a *App) initKeep(installID string) {
 	a.keepRunner = runner.Runner{Store: store, Catalogue: &kept, Cluster: a.cluster, Enabled: a.keepOn,
 		// It reads the accounts and rewrites what it knows of them, and what it did not
 		// finish waits as while the server was off. A kept copy plays without it.
-		Begin:   a.awaitSnapshot,
-		NewPass: func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
-		AddsOn:  addsOn,
+		Begin:    a.awaitSnapshot,
+		NewPass:  func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
+		AddsOn:   addsOn,
+		Profiles: a.formerProfiles,
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
 			return a.catalog.StoredEpisodeList(ctx, show)
 		}},
@@ -136,9 +143,20 @@ func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
 // begins to watch feeds: a loop without a season to look at sleeps until then.
 func (a *App) watchKeep() {
 	var was, watched atomic.Bool
+	names := profileNames(a.cfg.Read())
 	was.Store(a.keepOn())
 	watched.Store(a.watchesFeeds())
-	a.cfg.Subscribe(func(config.Config) {
+	var mu sync.Mutex
+	a.cfg.Subscribe(func(c config.Config) {
+		// A profile came or went: titles may have one to follow, or none any more.
+		mu.Lock()
+		now := profileNames(c)
+		moved := !slices.Equal(now, names)
+		names = now
+		mu.Unlock()
+		if moved {
+			a.keepRunner.Store.Changed(context.Background())
+		}
 		if on := a.watchesFeeds(); watched.Swap(on) != on && on {
 			a.keepRunner.Store.Changed(context.Background())
 		}
@@ -154,6 +172,28 @@ func (a *App) keptLists(leader *keep.Store, addsOn func() bool) *keep.Lists {
 	return &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
 }
 
+// profileNames are the names of c's profiles and what the former ones lead to.
+func profileNames(c config.Config) (out []string) {
+	for _, p := range c.Quality.Profiles {
+		out = append(out, p.Name)
+	}
+	for _, f := range c.Quality.Leading() {
+		out = append(out, f.From+"\x00"+f.To)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// formerProfiles is what kept titles with a profile that is gone get in its place.
+func (a *App) formerProfiles() (out []keep.ProfileMove) { return admin.ProfileMoves(a.cfg.Read()) }
+
+// profileLeads reports whether name is a profile's, or a former one's that leads to one.
+func (a *App) profileLeads(name string) bool {
+	q := a.cfg.Read().Quality
+	_, ok := core.FindProfile(q.Profiles, name)
+	return ok || slices.ContainsFunc(q.Leading(), func(f config.FormerProfile) bool { return f.From == name })
+}
+
 // seasonSearchable reports whether the sources can be asked for the episode's
 // season, by what is stored of it.
 func (a *App) seasonSearchable(ctx context.Context, episode core.RatingKey) (bool, error) {
@@ -165,16 +205,19 @@ func (a *App) seasonSearchable(ctx context.Context, episode core.RatingKey) (boo
 	return ok, nil
 }
 
-// keptSources tells Keep which sources are switched on that can have torrents.
+// keptSources tells Keep which sources can have torrents for it.
 func (a *App) keptSources(c config.Config) {
-	var on []string
-	for _, i := range c.Indexers {
-		usenet := i.Protocol == "usenet" || i.Protocol == "" && (i.Kind == "" || i.Kind == config.IndexerKindNewznab)
-		if i.Enabled && !usenet {
-			on = append(on, i.ID)
-		}
+	a.keepRunner.SourcesChanged(context.Background(), torrentsForKeep(c, a.indexers))
+}
+
+// torrentsForKeep names for each profile the sources that can have torrents for its kept
+// titles, by the same rule that decides whether a season has one to ask (Serves).
+func torrentsForKeep(c config.Config, m *newznab.Manager) map[string][]string {
+	of := map[string][]string{}
+	for _, p := range c.Quality.Profiles {
+		of[p.Name] = m.TorrentSources(releasepolicy.Sources(p, c.Keep.Sources()))
 	}
-	a.keepRunner.SourcesChanged(context.Background(), on)
+	return of
 }
 
 // keptShowsKnown reports whether every live server of the household knows kept
@@ -196,6 +239,11 @@ func (a *App) keptNZBsKnown(ctx context.Context) (bool, error) {
 // keptUpgradesKnown is that for upgrades.
 func (a *App) keptUpgradesKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.UpgradeStep)
+}
+
+// keptVersionsKnown is that for titles kept in several versions.
+func (a *App) keptVersionsKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.VersionStep)
 }
 
 // betterForKeep compares a release with the copy a title is kept with. While Keep is
@@ -491,7 +539,8 @@ func (a *App) keptService() *keep.Service {
 	}
 	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, HomeWaits: a.homeWaits, ProfileFor: a.keepProfile,
 		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter,
-		Season: a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep, Target: a.resolver.KeepTargetFor}
+		NoSources: a.resolver.KeepNobodyServes,
+		Season:    a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep, Target: a.resolver.KeepTargetFor}
 	s.Episodes, s.ListNeeds, s.ReadSource, s.ViewerOf = a.catalog.StoredEpisodeList, a.keptListNeeds, a.readStoredList, keptListViewer
 	roles := a.administrators()
 	s.MayTarget = func(ctx context.Context, viewer int64, change bool) bool {
@@ -510,7 +559,8 @@ func (a *App) keptService() *keep.Service {
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany
 	}
-	s.UpgradesKnown, s.ImportKnown, s.RequestsKnown = a.keptUpgradesKnown, a.keptImportsKnown, a.keptRequestsKnown
+	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
+	s.RequestsKnown, s.VersionsKnown = a.keptRequestsKnown, a.keptVersionsKnown
 	s.MaySee = a.maySeeStored
 	if a.debrid != nil {
 		s.Configured = a.keepConfigured

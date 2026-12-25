@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
@@ -87,11 +86,8 @@ func (w SeasonWait) settled() SeasonWait {
 	return w
 }
 
-// spent reports whether the episode was searched for often enough, and spentSQL
-// the same of its row in keep_season_candidates.
+// spent reports whether the episode was searched for often enough.
 func (w SeasonWait) spent() bool { return w.settled().Searches >= maxSeasonSearches }
-
-var spentSQL = fmt.Sprintf(`searches+CASE WHEN tries>=%d THEN 1 ELSE 0 END>=%d`, maxSeasonTries, maxSeasonSearches)
 
 // after is w once a search has ended at at: with a source's answer that was
 // ranked for the episode, or without.
@@ -153,8 +149,8 @@ const (
 	SeasonReplaced   = "replaced"   // somebody else's search took its place, and it stored nothing
 )
 
-// UnaskedNoSource is why no source could be asked when none refused: there is
-// none that is switched on, takes what Keep can add and knows the title.
+// UnaskedNoSource is why no source could be asked when none refused: none of those that the
+// settings leave for it knows the title.
 const UnaskedNoSource = "no-source"
 
 // MissingEpisode is an episode a season is searched for: out since Out, or known
@@ -319,11 +315,16 @@ func (s *Store) paced(ctx context.Context, now time.Time) (time.Time, error) {
 	return time.Time{}, nil
 }
 
+// unaskedSQL is until when no source can be asked for the episode of the row c, by the last
+// search q of its season: unasked_until, and nothing once it has another profile.
+const unaskedSQL = `CASE WHEN c.profile=(SELECT profile FROM keep_titles WHERE id=c.keep_id) THEN q.unasked_until ELSE 0 END`
+
 // SeasonWaits is what the searches of a season so far say of its kept episodes,
-// without Out and Kept. One that was part of none is missing.
+// without Out and Kept. One that was part of none is missing. That no source could be asked
+// was said of the profile that an episode had then (unaskedSQL).
 func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int) (map[core.RatingKey]SeasonWait, error) {
 	out := map[core.RatingKey]SeasonWait{}
-	err := s.each(ctx, `SELECT c.title_key,c.searches,c.searched_at,c.tries,c.tried_at,q.unasked_until FROM keep_season_candidates c
+	err := s.each(ctx, `SELECT c.title_key,c.searches,c.searched_at,c.tries,c.tried_at,`+unaskedSQL+` FROM keep_season_candidates c
  JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season WHERE c.show_key=? AND c.season=?`, func(rows *sql.Rows) error {
 		var key core.RatingKey
 		var w SeasonWait
@@ -356,6 +357,9 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 		}
 		known = true
 		delete(at, m.Key) // named twice, it is searched for once
+		if !e.served {
+			continue // nothing is searched for it, and no try counts
+		}
 		w := waits[m.Key]
 		w.Out, w.Kept = m.Out, m.Kept
 		next, ok := w.Next()
@@ -380,7 +384,11 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	auto.notBefore = time.Time{}
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.TitleKey].Compare(due[b.keep.TitleKey]) })
 	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
-	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), auto.due))
+	// No source is asked for one beside them that is not asked for these too.
+	theirs := func(e seasonEpisode) bool {
+		return slices.ContainsFunc(auto.chosen, func(c seasonEpisode) bool { return c.keep.Profile == e.keep.Profile })
+	}
+	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served || !theirs(e) }))
 	return true, err
 }
 
@@ -409,8 +417,11 @@ func (s *Store) withoutCopy(ctx context.Context, kept []seasonEpisode) ([]season
 // countSeason is what the search that ended at at makes of the episodes' counts.
 // One with an answer counts for those it was ranked for, a person's too. One in
 // the background counts only for those that were due: it is a try for each that it
-// was not ranked for or had no answer for, and when it could ask nobody, nothing
-// for anyone.
+// was not ranked for or had no answer for, be it that only sources answered that its
+// profile may not use, and when it could ask nobody, nothing for anyone. Neither counts
+// for one whose profile has no source of torrents: a person's can still list NZBs for it.
+// With nothing found and a source missing it is a try too, unless there was one before:
+// such a search is repeated once.
 func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd, same []seasonEpisode, at time.Time) (map[core.RatingKey]SeasonWait, error) {
 	out := map[core.RatingKey]SeasonWait{}
 	if end.auto != nil && end.unasked() {
@@ -426,8 +437,9 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 		}
 	}
 	for _, e := range same {
-		if e.reached && end.answered() && (end.auto == nil || end.auto.due(e)) {
-			out[e.keep.TitleKey] = waits[e.keep.TitleKey].after(true, at)
+		if e.reached && e.served && !e.silent && end.answered() && (end.auto == nil || end.auto.due(e)) {
+			w := waits[e.keep.TitleKey].settled()
+			out[e.keep.TitleKey] = w.after(!e.lacked || w.Tries > 0, at)
 		}
 	}
 	return out, nil

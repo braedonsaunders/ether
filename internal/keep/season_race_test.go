@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
@@ -257,7 +256,7 @@ var seasonTables = map[string]struct{ untouched, first, last string }{
 }
 
 func seasonWriters() []seasonWriter {
-	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch) }
+	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
 	edit := func(w *showWorld, ctx context.Context) error {
 		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true) })
 	}
@@ -268,7 +267,6 @@ func seasonWriters() []seasonWriter {
 	}
 	const episodes, searches, seasons = "keep_season_candidates", "keep_season_searches", "keep_seasons"
 	return []seasonWriter{
-		{"a new source", episodes, nil, source},
 		{"an edit", episodes, nil, edit},
 		{"a search that ends", episodes, nil, func(w *showWorld, ctx context.Context) error {
 			return w.s.finishSeason(ctx, seasonKey{w.show.TitleKey, 1}, "a", seasonEnd{releases: "[]"})
@@ -293,8 +291,14 @@ func seasonWriters() []seasonWriter {
 		}},
 		{"a new source", searches, nil, source},
 		{"the daily walk", searches, func(w *showWorld) { w.exec(`DELETE FROM keep_season_candidates`) }, daily((*Store).pruneSeasons)},
-		{"a new source", seasons, nil, source},
+		{"a new source", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, source},
 		{"an edit", seasons, nil, edit},
+		{"a profile whose titles get another", searches, nil, func(w *showWorld, ctx context.Context) error {
+			return w.s.MoveProfiles(ctx, []ProfileMove{{From: w.read().profile, To: "Other"}})
+		}},
+		{"a profile whose titles get another", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, func(w *showWorld, ctx context.Context) error {
+			return w.s.MoveProfiles(ctx, []ProfileMove{{From: w.read().profile, To: "Other"}})
+		}},
 		// It misses only the second, which it would lock first.
 		{"a pass", seasons, func(w *showWorld) { w.hold(sxe(1, 1), sxe(1, 2)) }, func(w *showWorld, ctx context.Context) error {
 			show := w.read()
@@ -377,28 +381,43 @@ func TestSeasonRowsAreLockedInOrder(t *testing.T) {
 	}
 }
 
-// A new source beside every other writer of the same rows, whichever is first:
-// both end.
+// A new source beside every other writer of a season's rows, whichever is first: both
+// end. It waits for a row that it writes. What is noted for the episodes it leaves as
+// it is, and does not wait for. The seasons that the daily walk deletes are of no show
+// that is kept, so it has none of them looked at.
 func TestNewSourceBesideSeasonWriters(t *testing.T) {
+	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
 	for _, by := range seasonWriters() {
-		if by.name == "a new source" {
+		if by.name == "a new source" || by.name == "the daily walk" && by.table == "keep_seasons" {
 			continue
 		}
-		source := seasonWriter{do: func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch) }}
+		writes := by.table != "keep_season_candidates"
 		for _, sourceFirst := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, %s, source first %t", by.name, by.table, sourceFirst), func(t *testing.T) {
 				w := newRaceWorld(t, seasonRows(t, by))
+				w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource)
 				held := w.begin(func(ctx context.Context, tx *sql.Tx) error {
 					_, err := tx.ExecContext(ctx, `SELECT 1 FROM `+by.table+` WHERE `+seasonTables[by.table].first+` FOR UPDATE`)
 					return err
 				})
-				order := []seasonWriter{by, source}
-				if sourceFirst {
-					slices.Reverse(order)
-				}
+				other := func(ctx context.Context) error { return by.do(w.showWorld, ctx) }
+				added := func(ctx context.Context) error { return source(w.showWorld, ctx) }
 				var ends []chan error
-				for _, one := range order {
-					ends = append(ends, w.start(func(ctx context.Context) error { return one.do(w.showWorld, ctx) }))
+				switch {
+				case writes && sourceFirst:
+					ends = append(ends, w.start(added), w.start(other))
+				case writes:
+					ends = append(ends, w.start(other), w.start(added))
+				case sourceFirst:
+					check(t, added(w.ctx)) // though the row is locked
+					if n := w.untouched(by.table); n != 2 {
+						t.Errorf("%d rows are as they were", n)
+					}
+					ends = append(ends, w.start(other))
+				default:
+					// It may wait for what the other has locked besides.
+					ends = append(ends, w.start(other), make(chan error, 1))
+					go func() { ends[1] <- added(w.ctx) }()
 				}
 				check(t, held.Commit())
 				for i, end := range ends {

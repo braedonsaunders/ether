@@ -63,7 +63,7 @@ func TestAccountFullRetry(t *testing.T) {
 func TestSearchState(t *testing.T) {
 	for _, tc := range []struct{ name, state string }{
 		{"empty", "not-held/no-release"}, {"off", "not-held/adds-off"}, {"no accounts", "not-held/adds-off"},
-		{"incomplete", "not-held/waiting"}, {"spent", "needs-you/nothing-added"},
+		{"incomplete", "not-held/no-release"}, {"spent", "needs-you/nothing-added"},
 		{"stopped", "needs-you/select-files"}, {"bad target", "needs-you/select-files"}, {"transport", "not-held/waiting"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,9 +252,9 @@ func TestFoundAfterSettlement(t *testing.T) {
 		}, false, "waiting no-release"},
 		{"search error", func(t *testing.T, s *Sources, j *keep.Job) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-				return nil, core.ErrSourceUnavailable
+				return nil, core.ErrSourceUnavailable // nobody knows until when: lost for this round
 			}
-		}, false, "waiting waiting"},
+		}, false, "waiting no-release"},
 		{"account unreadable", func(t *testing.T, s *Sources, j *keep.Job) {
 			a := s.Inventories(t.Context())[0]
 			a.Err = debrid.ErrListIncomplete

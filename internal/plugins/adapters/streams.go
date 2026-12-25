@@ -254,6 +254,17 @@ func (s *StreamSources) HasTorrentIndexer() bool {
 	return s.HasEnabledPlugins(ctx)
 }
 
+// Serves reports whether p leaves anybody to ask, and anybody who can return
+// torrents. Plugins are among the wrapped indexer's rows.
+func (s *StreamSources) Serves(p *core.SourcePolicy) (anyone, torrents bool) {
+	if l, ok := s.inner.(interface {
+		Serves(*core.SourcePolicy) (bool, bool)
+	}); ok {
+		return l.Serves(p)
+	}
+	return true, true
+}
+
 // ResolveTorrent implements debrid.TorrentResolver.
 func (s *StreamSources) ResolveTorrent(ctx context.Context, r core.Release) (core.Release, error) {
 	if r.InfoHash != "" {
@@ -370,6 +381,7 @@ func (s *StreamSources) LocalFileReleases(ctx context.Context, req core.SearchRe
 	if req.AttachedOnly {
 		return files, manualErr == nil && ctx.Err() == nil
 	}
+	req.Sources = nil // a file of the owner's is there already
 	ids, complete := s.folderPluginIDs(ctx)
 	complete = complete && manualErr == nil
 	if len(ids) == 0 {

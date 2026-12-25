@@ -598,7 +598,7 @@ func TestListLeaves(t *testing.T) {
 		check(t, w.s.each(ctx, showKeepsSQL, func(r *sql.Rows) error {
 			var x showKeep
 			var story string
-			err := r.Scan(&x.id, &x.key, &x.profile, &x.listed, &x.held, &story, &x.marked, &x.working)
+			err := r.Scan(&x.id, &x.key, &x.profile, &x.none, &x.listed, &x.held, &story, &x.marked, &x.working)
 			out = append(out, x.key)
 			return err
 		}, showReason(w.show.ID).Source))

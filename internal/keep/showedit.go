@@ -167,6 +167,9 @@ func (s *Store) keepShowAs(ctx context.Context, k Keep, want ShowPolicy, r Reaso
 				if _, err := tx.ExecContext(ctx, `DELETE FROM keep_show_choices WHERE show_id=?`, sh.id); err != nil {
 					return err
 				}
+				if err := st.beginVersions(ctx, sh, k); err != nil {
+					return err
+				}
 			}
 			if err := s.evidence(ctx, tx, EvidenceKeep(out.ID)); err != nil {
 				return err
@@ -347,7 +350,7 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 		string(now), profile, store.BoolInt(write), before, ms(s.now()), sh.id); err != nil {
 		return false, err
 	}
-	if err := s.changeLosses(ctx, lossChange{where: `why IN (?,?,?,?) AND keep_id IN (` + showEpisodesSQL + `)`, args: []any{lossAutoOff, lossNotWanted, lossUnfit, lossAnother, showReason(sh.id).Source}}); err != nil {
+	if err := s.askShowLosses(ctx, sh.id); err != nil {
 		return false, err
 	}
 	if sh.kept {
@@ -367,6 +370,12 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 	return true, s.showChanged(ctx, sh.id)
 }
 
+// askShowLosses has the losses looked at that a show's settings can keep from being made
+// up for.
+func (s *Store) askShowLosses(ctx context.Context, show int64) error {
+	return s.changeLosses(ctx, lossChange{where: `why IN (?,?,?,?) AND keep_id IN (` + showRowsSQL + `)`, args: []any{lossAutoOff, lossNotWanted, lossUnfit, lossAnother, showReason(show).Source}})
+}
+
 // showChanged raises a show's revision and has it and its seasons looked at.
 func (s *Store) showChanged(ctx context.Context, id int64) error {
 	s.touchShow(id)
@@ -380,7 +389,7 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 	if turns, err := s.applied(ctx, "keep", seasonTurnStep); err != nil {
 		return err
 	} else if turns {
-		if err := s.askWhere(ctx, at, `show_key=(SELECT title_key FROM keep_titles WHERE id=?)`, id); err != nil {
+		if _, err := s.askWhere(ctx, at, `show_key=(SELECT title_key FROM keep_titles WHERE id=?)`, id); err != nil {
 			return err
 		}
 	}

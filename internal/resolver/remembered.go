@@ -85,7 +85,7 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 		s.episodeProof(t, rel, true, identity.proofAfterCheck(rel, t, candidateReq, ""), checked, season) == proofNone {
 		return false
 	}
-	if check := s.movieTitleCheck(ctx, t, candidateReq); check != nil && check(rel) {
+	if check := s.movieTitleCheck(ctx, t, candidateReq, true); check != nil && check(rel) {
 		return false
 	}
 	if req.Type == core.TypeEpisode && (identity.shared(req) || s.hasSeriesNamesake(ctx, t, req)) {

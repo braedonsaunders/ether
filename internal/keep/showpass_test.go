@@ -806,6 +806,7 @@ func TestShowKeepsPlanWithOldStatistics(t *testing.T) {
 		args          []any
 	}{
 		{"m k r b", `SELECT k.id` + ofShowSQL + inShowWhere, []any{AutoSlot, ReasonMonitor, "1", 1}},
+		{"m k r vu b", `SELECT vu.id` + ofRowsSQL + inRowsWhere, []any{AutoSlot, ReasonMonitor, "1", 1}},
 		{"b k", `SELECT b.keep_id` + ofBindingsSQL + ` AND b.title_key IN (?,?)`, []any{AutoSlot, 1, 2}},
 		{"b k", `SELECT b.keep_id` + ofBindingsSQL + ` AND b.story<>'' AND b.story IN (?,?)`, []any{AutoSlot, "tmdb:1", "tmdb:2"}},
 	} {

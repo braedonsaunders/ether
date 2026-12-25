@@ -16,9 +16,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
-	"github.com/jackc/pgx/v5/pgconn"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 var (
@@ -28,8 +25,6 @@ var (
 	ErrStale = errors.New("keep: changed since it was read")
 	// ErrAlreadyKept is an Add with settings that differ from the saved keep.
 	ErrAlreadyKept = errors.New("keep: title is already kept with different settings")
-	// ErrSlotConflict is an Update to a slot already used by this title and scope.
-	ErrSlotConflict = errors.New("keep: title is already kept in that slot")
 	// ErrInvalidJob is a job no write may store. Met on a stored job, no
 	// claim can ever succeed: for example a job a late publication took
 	// over the add cap.
@@ -55,10 +50,11 @@ func scopeOf(key core.RatingKey) Scope {
 	return ScopeTitle
 }
 
-// AutoSlot is the version slot a Keep press keeps: the automatic version.
+// AutoSlot is the slot of a title's first row, which a Keep press makes, and the name of
+// the version it stands for (versions.go).
 const AutoSlot = "auto"
 
-// Keep is one kept title in one slot.
+// Keep is one kept title in one slot, which it has for as long as it is kept.
 type Keep struct {
 	ID              int64
 	TitleKey        core.RatingKey
@@ -70,6 +66,11 @@ type Keep struct {
 	Revision        int64
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+
+	// Versions are those a title that nobody keeps yet is kept in from now on; nil for
+	// the first one alone, with Profile. One that is kept stays in its own, whoever
+	// keeps it as well. It is not read.
+	Versions []Version
 
 	story Story // the episode a Keep press is for
 }
@@ -283,7 +284,10 @@ type Store struct {
 
 // changeHook is shared by a store and its transaction views.
 type changeHook struct {
-	repairs RepairEnv // SetRepairs
+	repairs RepairEnv                      // SetRepairs
+	profile func(string) bool              // SetProfiles
+	sources func(string) (has, known bool) // SetSeasonSources
+	usenet  func(string) bool              // SetUsenetSources
 	mu      sync.Mutex
 	local   []*func(context.Context)
 	inTx    []*func(context.Context, *sql.Tx) error
@@ -675,6 +679,13 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 		if batch == "" && (got.Profile != k.Profile || !sameMonitor(got.Monitor, monitor) || !slices.Equal(got.TargetProviders, k.TargetProviders)) {
 			return ErrAlreadyKept
 		}
+		if k.Slot != AutoSlot { // the reasons are at the first row alone
+			if first, err := s.WithTx(tx).firstRows(ctx, []int64{got.ID}); err != nil {
+				return err
+			} else if first[0] != got.ID {
+				return ErrAlreadyKept
+			}
+		}
 		if got.Scope == ScopeTitle {
 			res, err := tx.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?) ON CONFLICT DO NOTHING`, got.ID, got.TitleKey)
 			if err != nil {
@@ -694,6 +705,15 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 					_, err = tx.ExecContext(ctx, `UPDATE keep_bindings SET story=? WHERE keep_id=? AND title_key=?`, k.story.id(), got.ID, got.TitleKey)
 				}
 				if err != nil {
+					return err
+				}
+			}
+			if n > 0 && len(k.Versions) > 0 {
+				st := s.WithTx(tx)
+				if _, err := st.setVersions(ctx, []int64{got.ID}, k.Versions); err != nil {
+					return err
+				}
+				if got, err = st.Get(ctx, got.ID); err != nil {
 					return err
 				}
 			}
@@ -787,7 +807,11 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 	if r.Reason != ReasonMonitor {
 		// Of what its show does not repair by itself a person has it repaired, and
 		// so is a title that a list has again. A show's episodes: changeShow.
-		if err := st.lookAgain(ctx, k.ID); err != nil {
+		all, err := st.allRows(ctx, []int64{k.ID})
+		if err != nil {
+			return false, err
+		}
+		if err := st.lookAgain(ctx, all...); err != nil {
 			return false, err
 		}
 	}
@@ -899,12 +923,18 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 				left, err = st.wishesChanged(ctx, sh, r)
 				return err
 			}
+			if err == nil && is.show && was.listed && !is.listed { // it goes by the show's versions from now on
+				err = st.versionsSet(ctx, id, false)
+			}
 			if left = err == nil && was.own && !is.own; !left {
 				return err
 			}
 			if is.show {
+				var all []int64
 				if err = s.leaveToShow(ctx, tx, id); err == nil && is.rests {
-					err = st.lookAgain(ctx, id)
+					if all, err = st.allRows(ctx, []int64{id}); err == nil {
+						err = st.lookAgain(ctx, all...)
+					}
 				}
 			} else {
 				err = st.rest(ctx, k)
@@ -938,17 +968,27 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 	return removed && err == nil, deleted && err == nil, err
 }
 
-// endKeeps ends keeps whose last reason, r, has gone, with their bindings and
-// jobs, in the caller's transaction, which has locked them in ID order and
-// publishes the change. All of them at once: ended one after the other, the second's
-// jobs would be locked after the first's holds (lockAllOf).
+// endKeeps ends titles whose last reason, r, has gone, in all their versions, with
+// their bindings and jobs, in the caller's transaction, which has locked their first
+// rows in ID order and publishes the change. All of them at once: ended one after the
+// other, the second's jobs would be locked after the first's holds (lockAllOf).
 func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
-	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
-	holds, err := s.lockAllOf(ctx, ids)
+	all, err := s.lockAllOf(ctx, ids)
 	if err != nil {
 		return err
 	}
 	if err := s.recordStopped(ctx, ids, r, true); err != nil {
+		return err
+	}
+	return s.endRows(ctx, all)
+}
+
+// endRows deletes rows of titles with all there is of them, which is locked. Their
+// copies stay on the accounts.
+func (s *Store) endRows(ctx context.Context, ids []int64) error {
+	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
+	holds, err := s.readIDs(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id`+in+` AND hold_id IS NOT NULL ORDER BY hold_id`, args...)
+	if err != nil {
 		return err
 	}
 	if err := s.endLosses(ctx, ids); err != nil {
@@ -972,44 +1012,61 @@ func (s *Store) endKeeps(ctx context.Context, ids []int64, r Reason) error {
 	return nil
 }
 
-// lockAllOf locks what there is of keeps, which are locked in ID order: their jobs,
-// bindings, holds, routes and open losses, each table for all of them before the next
-// (locks.go). It returns the holds. Whoever changes several keeps in turn and may end
-// one of them calls it before the first.
-func (s *Store) lockAllOf(ctx context.Context, ids []int64) ([]int64, error) {
-	if len(ids) == 0 {
+// lockAllOf locks what there is of titles whose first rows are locked in ID order: their
+// further rows, and of all of these the jobs, bindings, holds, routes and open losses,
+// each table for all of them before the next (locks.go). It returns the rows. Whoever
+// changes several keeps in turn and may end one of them calls it before the first.
+func (s *Store) lockAllOf(ctx context.Context, titles []int64) (all []int64, err error) {
+	if len(titles) == 0 {
 		return nil, nil
 	}
+	if all, err = s.allRows(ctx, titles); err != nil {
+		return nil, err
+	}
+	if len(all) > len(titles) {
+		if err := s.lockKeeps(ctx, all[len(titles):]); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.lockWork(ctx, all); err != nil {
+		return nil, err
+	}
+	return all, s.lockCopies(ctx, all)
+}
+
+// lockWork locks the jobs and bindings of rows, which are locked.
+func (s *Store) lockWork(ctx context.Context, ids []int64) error {
+	if store.DialectOf(s.pool) != store.Postgres {
+		return nil
+	}
 	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
-	if store.DialectOf(s.pool) == store.Postgres {
-		// The rows the delete goes on to.
-		if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, args...); err != nil {
-			return nil, err
-		}
-		if _, err := s.db.ExecContext(ctx, `SELECT title_key FROM keep_bindings WHERE keep_id`+in+` ORDER BY keep_id,title_key FOR UPDATE`, args...); err != nil {
-			return nil, err
-		}
-	}
-	var holds []int64
-	if err := s.each(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id`+in+` AND hold_id IS NOT NULL ORDER BY hold_id`, func(rows *sql.Rows) error {
-		var id int64
-		err := rows.Scan(&id)
-		holds = append(holds, id)
+	if _, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id`+in, args...); err != nil {
 		return err
-	}, args...); err != nil {
-		return nil, err
 	}
+	_, err := s.db.ExecContext(ctx, `SELECT title_key FROM keep_bindings WHERE keep_id`+in+` ORDER BY keep_id,title_key FOR UPDATE`, args...)
+	return err
+}
+
+// lockCopies locks the holds of rows whose bindings are locked, and more, with their
+// routes, and the open losses of the rows.
+func (s *Store) lockCopies(ctx context.Context, ids []int64, more ...int64) error {
+	in, args := ` IN (`+marks(len(ids))+`)`, anys(ids)
+	holds, err := s.readIDs(ctx, `SELECT DISTINCT hold_id FROM keep_bindings WHERE keep_id`+in+` AND hold_id IS NOT NULL`, args...)
+	if err != nil {
+		return err
+	}
+	holds = slices.Compact(slices.Sorted(slices.Values(append(holds, more...))))
 	if err := s.lockHolds(ctx, holds...); err != nil {
-		return nil, err
+		return err
 	}
 	if err := s.lockHoldRoutes(ctx, holds...); err != nil {
-		return nil, err
+		return err
 	}
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
-		return holds, err
+		return err
 	}
-	_, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id`+in, args...)
-	return holds, err
+	_, err = s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id`+in, args...)
+	return err
 }
 
 // Get returns keep id.
@@ -1023,7 +1080,7 @@ func (s *Store) Find(ctx context.Context, title core.RatingKey, scope Scope, slo
 		int64(title), string(scope), slot))
 }
 
-// List returns every keep, oldest first.
+// List returns every keep, those of further versions too, oldest first.
 func (s *Store) List(ctx context.Context) ([]Keep, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+keepColumns+` FROM keep_titles ORDER BY id`)
 	if err != nil {
@@ -1041,9 +1098,9 @@ func (s *Store) List(ctx context.Context) ([]Keep, error) {
 	return out, rows.Err()
 }
 
-// Reasons returns why keep id is kept.
+// Reasons returns why the title of keep id is kept, whichever of its rows that is.
 func (s *Store) Reasons(ctx context.Context, id int64) ([]Reason, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT reason,source FROM keep_reasons WHERE keep_id=? ORDER BY reason,source`, id)
+	rows, err := s.db.QueryContext(ctx, `SELECT reason,source FROM keep_reasons WHERE keep_id=`+titleSQL(`?`)+` ORDER BY reason,source`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1061,7 +1118,8 @@ func (s *Store) Reasons(ctx context.Context, id int64) ([]Reason, error) {
 
 // Update writes the settings of a film or episode if k.Revision is
 // still current, and returns k with its new revision. A writer holding an
-// older revision gets ErrStale. A show is changed by changeShow alone.
+// older revision gets ErrStale, and so does one with another slot: a row keeps its own.
+// A show is changed by changeShow alone, and which versions there are by setVersions.
 func (s *Store) Update(ctx context.Context, k Keep) (Keep, error) {
 	if k.Slot == "" || k.Scope == ScopeShow {
 		return Keep{}, fmt.Errorf("keep: empty slot, or a show")
@@ -1073,16 +1131,9 @@ func (s *Store) Update(ctx context.Context, k Keep) (Keep, error) {
 	now := s.now()
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
-		res, err := tx.ExecContext(ctx, `UPDATE keep_titles SET slot=?,profile=?,monitor=?,target_providers=?,revision=revision+1,updated_at=?
-WHERE id=? AND revision=?`, k.Slot, k.Profile, monitor, targets, ms(now), k.ID, k.Revision)
+		res, err := tx.ExecContext(ctx, `UPDATE keep_titles SET profile=?,monitor=?,target_providers=?,revision=revision+1,updated_at=?
+WHERE id=? AND slot=? AND revision=?`, k.Profile, monitor, targets, ms(now), k.ID, k.Slot, k.Revision)
 		if err != nil {
-			var pgErr *pgconn.PgError
-			var sqliteErr *sqlite.Error
-			// Slot is the only part of a unique key this statement can change.
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "keep_titles_title_key_scope_slot_key" ||
-				errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
-				return ErrSlotConflict
-			}
 			return err
 		}
 		if err := st.revisionCheck(ctx, res, `SELECT 1 FROM keep_titles WHERE id=?`, k.ID); err != nil {
@@ -1277,7 +1328,7 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		return fn(tx)
 	}
 	// Read before the transaction holds a lock of the database.
-	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}, shows: map[int64]bool{}, seasons: map[core.RatingKey]bool{}, tied: map[core.RatingKey]bool{}}
+	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}, shows: map[int64]bool{}, seasons: map[core.RatingKey]bool{}, tied: map[int64]bool{}}
 	list.accounts, list.on = s.listAccounts()
 	tx, err := s.pool.BeginTx(ctx, nil)
 	if err != nil {

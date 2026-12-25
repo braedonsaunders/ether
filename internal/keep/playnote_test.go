@@ -365,7 +365,7 @@ func TestOpenOutcomeWaitsForAnOlderOne(t *testing.T) {
 // Without keep/24 no outcome is stored and the notes keep/23 holds are
 // still read; an outcome after it orders itself against a row without one.
 func TestOpenOutcomeBeforeItsColumn(t *testing.T) {
-	db := must(store.OpenMemory(store.WithMigrationCeiling(t.Context(), map[string]int{"keep": 23})))
+	db := must(openOlder(t.Context(), 23))
 	t.Cleanup(func() { db.Close() })
 	title := core.MovieKey(1)
 	must(db.ExecContext(t.Context(), `INSERT INTO keep_titles(title_key,created_at,updated_at) VALUES(?,0,0)`, title))

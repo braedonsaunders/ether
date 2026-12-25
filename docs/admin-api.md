@@ -114,7 +114,36 @@ removals that are already open are still settled, except that a download which
 has reached an account waits for Keep to be switched on. What is kept stays
 listed, and its
 items stay protected from automatic removal. A list has `enabled`, true while
-Keep is on.
+Keep is on. In the console the switch is under **Releases › Profiles**, for the
+owner.
+
+### Where releases may come from
+
+A quality profile (`quality`) and the household's kept copies (`keep.versions`)
+can each have `sources`:
+
+| Field | Meaning |
+| --- | --- |
+| `from` | `debrid` or `usenet`; absent for both |
+| `indexers` | the IDs of the indexers that may serve, a plugin source as `plugin:<id>`; absent or empty for all |
+
+A profile's `sources` hold for everything that uses it, playing included. Those of
+kept copies hold for Keep alone and only narrow what the profile allows:
+
+```json
+{ "versions": [{ "id": "household", "sources": { "from": "debrid", "indexers": ["my-indexer"] } }] }
+```
+
+`PUT /ether/api/config/keep` takes `versions` beside `enabled`, and a key that is not
+sent stays as it is. Only the ID `household` is known. An indexer with
+`onlyWhereChosen` (`indexers`) serves only where such a list names it.
+
+Whoever may not serve is not asked: not searched, no feed read, nothing fetched, no
+debrid account asked under `usenet`. An unconditional release rule that requires or
+avoids a protocol or one indexer has the same effect. With `from` set to `usenet` an
+add-on is asked only if it declares a Usenet source or `indexers` names it, and
+torrents that it lists are dropped. The ID of an indexer that was deleted allows
+nobody. Copies that are there already stay and play.
 
 | Request | Result |
 | --- | --- |
@@ -133,6 +162,28 @@ Keep is on.
 | `POST /ether/api/kept/{key}/pick` | Picks a release from the title's candidate review |
 | `DELETE /ether/api/kept/{key}/pick` | Drops the title's pick |
 | `POST /ether/api/kept/confirm-loss` | The owner accepts what a frozen account has lost |
+| `GET /ether/api/kept/profiles` | Counts what is kept with each quality profile |
+
+A keep names its quality profile. `GET /ether/api/kept/profiles` returns `profiles`,
+each with its `name`, how many `titles` (films and episodes) and `shows` are kept with
+it, how many titles of an import from Sonarr or Radarr are still to be (`imports`), and
+`gone`, true when there is no such profile and none has taken its place. Nothing is
+searched for the titles of such a one, and they keep their copies; a Search answers
+HTTP 409 with code `profile_gone`.
+
+A save of the settings that renames or removes a profile says so in the `quality`
+section, with `formerProfiles`: `[{"from":"HD","to":"Full HD"}]`. `from` is not a profile
+after the save and `to` is one, or it is refused as invalid. Kept titles, shows and
+imports, the rules and the defaults then have `to`, and a stored list of candidates goes
+on counting after a rename. A rename starts no search. With another profile, none for
+something better starts, but a title still without a copy may be searched for. The
+server keeps the entries, says itself whether one is `renamed`, and does not need them to be sent again.
+An entry can also name a profile that has been gone for long: that is how its titles
+get another one. Without an entry a save that takes a name away with which something is
+kept answers HTTP 409 with code `profile_in_use` and the numbers in `profiles`, and
+saves nothing. HTTP 503 with code `profile_use_unknown` means that the numbers could not
+be read. An answer with `profilesFollow` means that the save counts, and that the titles
+get the new name a little later.
 
 When too much of what is kept on an account is missing at once, or the
 account lists nothing at all, the account is frozen: none of its copies is
@@ -223,8 +274,9 @@ returned. The episodes that only a kept show keeps are one entry there, the
 show's: its `kind` is `show`, `warnings` says how many of them need the owner,
 and `titles` has one of them with its `title`, `season` and `episode`. This
 older list has no other shows. The list also has `attention`, true when such a title needs the
-owner, an account is frozen or a kept list asks, and `attentionLists`, how many lists
-ask. The paged list has `attentionLists` too. While an upgrade is
+owner, an account is frozen, a kept list asks or a profile is gone, `attentionLists`, how
+many lists ask, and `attentionProfiles`, how many names of profiles are gone that
+something is kept with. The paged list has the last two too. While an upgrade is
 still building that view, `attention` is left out and `attentionPending` is
 true; the rest of the list is unchanged and `attention=1` answers HTTP 503
 with code `keep_upgrading`. Until the upgrade has built the index the list
@@ -239,7 +291,15 @@ when only lists kept it, or its show, and want it no more (the copy it has stays
 nothing is done for it), and its `titles`. An episode that
 only its show keeps is on no list; its own GET answers it. When the
 catalogue knows the title it has `title` and `year`, and an episode
-`showTitle`, `season` and `episode`. Each title has `key`, `kind` and
+`showTitle`, `season` and `episode`. A title can be kept in several versions, each with
+a quality profile and a copy of its own; no route makes further ones yet. `titles` then
+has one for each version with the same `key`, the first version first. A further one has
+`version`, the household's name for it, and its own `profile`; the first one has neither.
+The keep then has `versions`: how many are `ready`, `of` how many, and `status`, that of
+the version that is the furthest from ready, by which the lists count, filter and sort
+the title, once. A further version there never was a copy of has the status `waiting`
+where another title would be a `problem`, and no `warning`. The attention list
+has a title once, with the first of its versions that warns. Each title has `key`, `kind` and
 `state`: `ready`, `not-held/<detail>` or `needs-you/<need>`.
 `needs-you/failed-on-account` means the provider lists the title's release
 as failed or expired in two account reads at least six hours apart, no
@@ -300,7 +360,9 @@ true when the title has a strict pin; a fallback pin does not count.
 `working` is true while its job is queued or running. `found` is true while
 the job waits after its add of a found release did not reach an account,
 for example because the account was full or adds were paced; that is not
-the same as `not-held/no-release` (a search found nothing).
+the same as `not-held/no-release` (a search found nothing). `noSources` is true
+beside that state when the [settings](#where-releases-may-come-from) leave nobody to
+ask for the title's profile, or for that of the version it stands for.
 `not-held/adds-off` means this server does not add for the title.
 `not-held/left` means that a title that has `left` has no copy that plays, because it went
 or is not the right one: nothing comes in its place, and it is no problem.
@@ -406,7 +468,9 @@ configured provider ID), `name` when the owner named the account, `service`,
 `pending` or `failed`) and `seenAt`. A Usenet copy is on no account and has no `account`. A title
 whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
-`updatedAt`, where known. A job whose title's number is another episode's now,
+`updatedAt`, where known, and `sourceMissing: true` while it waits to look once
+more, at `nextAt`, for a source that its last search went without, or because the
+catalogue could not say which film the releases are of. A job whose title's number is another episode's now,
 or in the catalogue no more, has the outcome `waiting` and no reason; it looks
 again some hours later, and at once when the title has moved to its episode.
 A title that has had a candidate review gets
@@ -425,6 +489,7 @@ is nothing to tell:
   when the owner named the account, `service` and `result` (below). A release
   that was ruled out without an add is listed with no account. An add that
   never left the server is not listed.
+  One that is about a further version has `version`.
 - `history`: every event, with the same fields but `endAt`, and `event`:
   `kept` (`reason` says why, `owner` for a person), `stopped`
   (`result: "still-kept"` while something else keeps the title),
@@ -449,10 +514,13 @@ any more, or `no-file`), `repair-another` (another release is looked for in plac
 of the lost one `name`; `result` says why: `failed`, `given-up`, `unfit`,
 `sent-twice`, `no-account`, `blocked`, `adds-off`, `frozen`, `account-wait` or `articles-missing`, as `waits`
 above; the events after it say which release the title gets), `list-left` (its list does
-not have it any more; what it has stays), `list-back` (the list has it again) or `renumbered` (the
+not have it any more; what it has stays), `list-back` (the list has it again), `version-on` and `version-off` (a person has the title kept in a
+version, or not any more; what is held of it stays) or `renumbered` (the
   show's episodes got other numbers; `result` below). A search gives `found`
   (the number of releases), the release it chose with `why` (`best`, `next`,
-  `picked` or `held`), and `coverage`. Repeated searches with the same end
+  `picked` or `held`), `coverage`, and `sourceMissing: true` when a source did
+  not answer or was not asked, or when the catalogue could not say which film the
+  releases are of. Repeated searches with the same end
   and the same choice are one event with `times` and `firstAt`; `at` is the
   latest. `listId` is the list that keeps the title or did, for whoever may see that
   list. The owner alone gets `userId`, who acted, `askedBy`, whose request it was, and
@@ -515,7 +583,8 @@ does not wait: its job is over, and `adds-off`, `awaiting-add`, `account-unreada
 `selection-stopped` or `exhausted` says why.
 
 `search` is there once a search was recorded: the last one's `at`, `found`
-and `result`.
+and `result`, and its `version` when it was for a further version of the title. A turn
+in which the settings leave nobody to ask is none.
 
 Later versions add kinds and results: show one you do not know as it is. The
 lists show a title's newest 100 events. They stay while the title is kept;
@@ -774,8 +843,8 @@ count) and:
 | `person` | Somebody searched the season just now and may pick a release first |
 | `held` | A torrent that is held may have the episodes and could not be read |
 | `account` | No account takes what was found |
-| `source` | No source can be asked. Without `until` there is none for it, and one that is added while the server runs starts it again |
-| `release` | It was searched often enough and nothing was found. A new episode, an edit of the show or a source that is added while the server runs starts it again |
+| `source` | No source can be asked. Without `until` its quality profile has none that can have torrents, or none knows the show. One that is added, or that the profile may use from then on, starts it again |
+| `release` | It was searched often enough and nothing was found. A search that went without a source and found nothing is repeated once. A new episode or an edit of the show starts it again, and a release that the feeds bring is taken; a source that is added does not |
 | `sends` | Ten jobs in a row ended without a copy, also those that added nothing. It goes on at `until`, or once there is a new episode, a copy or an edit of the show |
 | `pin` | Pins choose the releases of the episodes that are missing |
 | `no-search` | It cannot be searched as a season: specials, or a show that goes by date |
@@ -867,7 +936,7 @@ characters read `Release name hidden`; a row whose `name` is hidden has
 read from it. On a `ready` list an eligible
 release with a known source has an opaque `token`. A ruled-out release has
 `reason`, one of `resolution_below`, `resolution_above`,
-`quality_excluded`, `size`, `cam_screener`, `hardcoded_subs`,
+`quality_excluded`, `source_not_allowed`, `size`, `cam_screener`, `hardcoded_subs`,
 `blocked_format`, `release_preference`, `blocked_term_group`,
 `audio_language`, `audio_unverified`, `language`, `fallback_only`,
 `below_minimum_score`, `title_mismatch`, `episode_mismatch`,

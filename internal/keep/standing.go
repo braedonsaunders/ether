@@ -15,10 +15,10 @@ import (
 // what is under way for it ends as it does for one that nobody keeps, and what is
 // held stays. When one came, the work begins as for a new keep.
 
-// reasonSQL is whether a reason of the keep that an expression names, or of a show
-// that keeps it, is one of the kinds.
-func reasonSQL(keep, kinds string) string {
-	return `EXISTS(SELECT 1 FROM keep_reasons w WHERE w.keep_id=` + keep + ` AND (w.reason IN (` + kinds + `)
+// reasonSQL is whether a reason of the title whose first row an expression names, or of
+// a show that keeps it, is one of the kinds.
+func reasonSQL(title, kinds string) string {
+	return `EXISTS(SELECT 1 FROM keep_reasons w WHERE w.keep_id=` + title + ` AND (w.reason IN (` + kinds + `)
  OR EXISTS(SELECT 1 FROM keep_reasons v WHERE v.keep_id=CASE WHEN w.reason='monitor' THEN CAST(w.source AS BIGINT) END AND v.reason IN (` + kinds + `))))`
 }
 
@@ -29,21 +29,27 @@ const (
 
 // restsSQL is whether nothing wants the title of the keep that an expression names,
 // and a list keeps what is held of it.
-func restsSQL(keep string) string {
-	return `(` + reasonSQL(keep, `'`+ReasonLeft+`'`) + ` AND NOT ` + reasonSQL(keep, peopleReasons+`,`+listReasons) + `)`
+func restsSQL(keep string) string { return titleRestsSQL(titleSQL(keep)) }
+
+// titleRestsSQL is restsSQL for a first row.
+func titleRestsSQL(title string) string {
+	return `(` + reasonSQL(title, `'`+ReasonLeft+`'`) + ` AND NOT ` + reasonSQL(title, peopleReasons+`,`+listReasons) + `)`
 }
 
-// standing is what keeps a title just now.
+// standing is what keeps a title just now, asked by whichever of its rows.
 type standing struct {
-	any   bool // some reason
-	own   bool // a wish of its own
-	show  bool // a show, whatever that wants
-	rests bool // restsSQL
+	any    bool // some reason
+	own    bool // a wish of its own
+	show   bool // a show, whatever that wants
+	listed bool // Listed
+	rests  bool // restsSQL
+	stands bool // of the row itself: it stands for a version, and may have a copy
 }
 
 func (s *Store) standing(ctx context.Context, id int64) (st standing, err error) {
-	return st, s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.id),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.id AND reason NOT IN ('monitor','`+ReasonLeft+`')),
- EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.id AND reason='monitor'),`+restsSQL("k.id")+` FROM keep_titles k WHERE k.id=?`, id).Scan(&st.any, &st.own, &st.show, &st.rests)
+	return st, s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.title),EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.title AND reason NOT IN ('monitor','`+ReasonLeft+`')),
+ EXISTS(SELECT 1 FROM keep_reasons WHERE keep_id=k.title AND reason='monitor'),`+titleListedSQL("k.title")+`,`+titleRestsSQL("k.title")+`,k.has_version
+ FROM (SELECT COALESCE(version_of,id) AS title,has_version FROM keep_titles WHERE id=?) k`, id).Scan(&st.any, &st.own, &st.show, &st.listed, &st.rests, &st.stands)
 }
 
 // leave makes the reason r of a list, the last wish for the keep k, which is locked,
@@ -66,13 +72,18 @@ func (s *Store) leave(ctx context.Context, k Keep, r Reason) error {
 // (keepShow), and so is what an edit was still to take away.
 func (s *Store) rest(ctx context.Context, k Keep) error {
 	if k.Scope != ScopeShow {
-		if err := s.dropJobs(ctx, `keep_id=?`, k.ID); err != nil {
+		all, err := s.allRows(ctx, []int64{k.ID})
+		if err != nil {
 			return err
 		}
-		if err := s.refreshNeeds(ctx, oneBinding, k.ID, int64(k.TitleKey)); err != nil {
+		if err := s.dropJobs(ctx, `keep_id IN (`+marks(len(all))+`)`, anys(all)...); err != nil {
 			return err
 		}
-		if err := s.lookAgain(ctx, k.ID); err != nil {
+		if err := s.refreshNeeds(ctx, ` WHERE b.keep_id IN (`+marks(len(all))+`)`, anys(all)...); err != nil {
+			return err
+		}
+		s.touchKeep(k.ID)
+		if err := s.lookAgain(ctx, all...); err != nil {
 			return err
 		}
 		return s.evidence(ctx, s.db, EvidenceKeep(k.ID))
@@ -80,16 +91,16 @@ func (s *Store) rest(ctx context.Context, k Keep) error {
 	// The bindings are locked once, in their order: those that warn. What a job
 	// says of one that rests is no warning, so ending it changes none of the others.
 	of := showReason(k.ID).Source
-	if _, err := s.endJobs(ctx, `keep_id IN (`+showEpisodesSQL+`) AND `+restsSQL("keep_jobs.keep_id"), of); err != nil {
+	if _, err := s.endJobs(ctx, `keep_id IN (`+showRowsSQL+`) AND `+restsSQL("keep_jobs.keep_id"), of); err != nil {
 		return err
 	}
-	if err := s.refreshNeeds(ctx, ` WHERE b.job_need<>'' AND b.keep_id IN (`+showEpisodesSQL+`)`, of); err != nil {
+	if err := s.refreshNeeds(ctx, ` WHERE b.job_need<>'' AND b.keep_id IN (`+showRowsSQL+`)`, of); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET narrowed='' WHERE id=? AND narrowed<>?`, k.ID, anew); err != nil {
 		return err
 	}
-	if err := s.changeLosses(ctx, lossChange{where: `keep_id IN (` + showEpisodesSQL + `) AND ` + restsSQL("keep_losses.keep_id"), args: []any{of}}); err != nil {
+	if err := s.changeLosses(ctx, lossChange{where: `keep_id IN (` + showRowsSQL + `) AND ` + restsSQL("keep_losses.keep_id"), args: []any{of}}); err != nil {
 		return err
 	}
 	if err := s.evidence(ctx, s.db, EvidenceShow(k.ID)); err != nil {
@@ -105,10 +116,14 @@ func (s *Store) rest(ctx context.Context, k Keep) error {
 //
 // As a Search it never replaces a pick of an episode, waiting or failed: ClearPick
 // does. What a title that rested had to do is over, and is begun anew; but an add
-// that is still open is followed by its own job.
+// that is still open is followed by its own job. A first row that stands for no version
+// has nothing begun for it, whoever wishes.
 func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, was standing) error {
 	in := s.WithTx(tx)
 	in.quiet = true // the press is one change
+	if !was.stands {
+		batch = ""
+	}
 	if !was.any {
 		if batch != "" {
 			if _, err := in.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Batch: batch}); err != nil {
@@ -155,9 +170,14 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, wa
 		}
 	}
 	if was.rests {
-		if err := in.refreshNeeds(ctx, oneBinding, k.ID, int64(k.TitleKey)); err != nil {
+		all, err := in.allRows(ctx, []int64{k.ID})
+		if err != nil {
 			return err
 		}
+		if err := in.refreshNeeds(ctx, ` WHERE b.keep_id IN (`+marks(len(all))+`)`, anys(all)...); err != nil {
+			return err
+		}
+		in.touchKeep(k.ID)
 	}
 	return s.evidence(ctx, tx, EvidenceKeep(k.ID))
 }

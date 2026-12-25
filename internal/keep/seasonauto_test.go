@@ -226,7 +226,7 @@ func TestSeasonAutoOutcomes(t *testing.T) {
 		missed   bool // it was not ranked
 	}{
 		{"nothing found", func(f *autoFixture) { f.review = nothing }, SeasonAnswered, nil, 1, SeasonDone, false},
-		{"nothing found, another source down", func(f *autoFixture) { f.review = silent }, SeasonAnswered, nil, 1, SeasonFailed, false},
+		{"nothing found, another source down", func(f *autoFixture) { f.review = silent }, SeasonAnswered, nil, 0, SeasonFailed, false},
 		{"no answer", func(f *autoFixture) { f.review, f.part = silent, core.SourceFailed }, SeasonUnanswered, nil, 0, SeasonFailed, false},
 		{"broken", func(f *autoFixture) {
 			f.part = core.SourceFailed
@@ -264,6 +264,74 @@ func TestSeasonAutoOutcomes(t *testing.T) {
 				t.Errorf("state %s, want %s", l.Search, tc.state)
 			}
 		})
+	}
+}
+
+// A person's search of a season counts for the episodes that it could find something for.
+func TestSeasonPressWithoutASource(t *testing.T) {
+	f := newAutoFixture(t)
+	f.s.SetSeasonSources(func(profile string) (bool, bool) { return profile != "only Usenet", true })
+	f.profile(2, "only Usenet")
+	f.press(1)
+	if one, two := f.wait(1), f.wait(2); one.Searches != 1 || two.Searches+two.Tries != 0 {
+		t.Errorf("counted %+v and %+v", one, two)
+	}
+}
+
+// The search in the background takes along the episodes beside those that are due if they
+// have a profile of these, for that asks no other source. Those of another profile are not
+// asked for an episode that is not due.
+func TestSeasonAutoLeavesOtherProfilesOut(t *testing.T) {
+	f := newAutoFixture(t)
+	f.keep(3)
+	f.profile(3, "4K")
+	if got := f.auto(1); !got.Started || len(f.asked) != 1 || !slices.Equal(f.asked[0], []int{1, 2}) {
+		t.Errorf("%+v, asked for %v", got, f.asked)
+	}
+}
+
+// A person's search is for all of the season. It counts for an episode only if one of its
+// own sources answered.
+func TestSeasonPressWithSilentSources(t *testing.T) {
+	f := newAutoFixture(t)
+	f.profile(2, "4K")
+	review := f.svc.ReviewSeason
+	f.svc.ReviewSeason = func(ctx context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+		out, err := review(ctx, episodes)
+		for i, e := range episodes {
+			out[i].Ranked, out[i].Silent = true, e.Profile == "4K"
+		}
+		return out, err
+	}
+	f.press(1)
+	if one, two := f.wait(1), f.wait(2); one.Searches != 1 || two.Searches+two.Tries != 0 {
+		t.Errorf("counted %+v and %+v", one, two)
+	}
+}
+
+// Of a season with episodes of two profiles those are left out whose own has no source of
+// torrents, due or beside: they are not asked for and not counted, and are due as before
+// once there is a source.
+func TestSeasonAutoWithoutASource(t *testing.T) {
+	f := newAutoFixture(t)
+	without := true
+	f.s.SetSeasonSources(func(profile string) (bool, bool) { return !without || profile != "only Usenet", true })
+	f.keep(3)
+	f.profile(2, "only Usenet")
+	f.profile(3, "only Usenet")
+	if got := f.auto(2); got.Started || len(f.asked) != 0 {
+		t.Errorf("alone: %+v, asked for %v", got, f.asked)
+	}
+	if got := f.auto(1, 2); !got.Started || !slices.Equal(got.Ranked, seasonEps(1)) || !slices.Equal(got.NotRanked, seasonEps(2)) || len(f.asked) != 1 || !slices.Equal(f.asked[0], []int{1}) {
+		t.Errorf("%+v, asked for %v", got, f.asked)
+	}
+	if one, two := f.wait(1), f.wait(2); one.Searches != 1 || two.Searches+two.Tries != 0 {
+		t.Errorf("counted %+v and %+v", one, two)
+	}
+	without = false
+	f.clock.db = f.clock.db.Add(seasonPace)
+	if got := f.auto(1, 2); !got.Started || !slices.Equal(got.Ranked, seasonEps(2)) || f.wait(2).Searches != 1 {
+		t.Errorf("with a source: %+v, %+v", got, f.wait(2))
 	}
 }
 
@@ -718,7 +786,7 @@ func TestSeasonAutoRefused(t *testing.T) {
 	}
 
 	ctx := t.Context()
-	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": seasonAutoStep - 1})))
+	db := must(openOlder(ctx, seasonAutoStep-1))
 	defer db.Close()
 	must(db.ExecContext(ctx, pinsTable))
 	old := &seasonFixture{T: t, db: db, clock: &testClock{t: testEpoch, db: testEpoch}, manager: f.manager, kept: map[int]Keep{}, titles: f.titles}
@@ -867,16 +935,14 @@ func TestSeasonPressAndAutoAtTheLock(t *testing.T) {
 	}
 }
 
-// Searched often enough is the same for a wait and for a row.
+// An episode that was searched often enough has no next search.
 func TestSeasonSpent(t *testing.T) {
-	f := newAutoFixture(t)
 	for searches := range maxSeasonSearches + 2 {
 		for tries := range maxSeasonTries + 2 {
-			var row bool
-			check(t, f.db.QueryRowContext(t.Context(), `SELECT CASE WHEN `+spentSQL+` THEN 1 ELSE 0 END FROM (SELECT CAST(? AS BIGINT) AS searches,CAST(? AS BIGINT) AS tries) w`, searches, tries).Scan(&row))
 			w := SeasonWait{Out: testEpoch, Kept: testEpoch, Searches: searches, Tries: tries}
-			if _, more := w.Next(); row != w.spent() || more == row {
-				t.Errorf("%d searches, %d tries: %t in the row, %t, another one %t", searches, tries, row, w.spent(), more)
+			spent := searches >= maxSeasonSearches || searches == maxSeasonSearches-1 && tries >= maxSeasonTries
+			if _, more := w.Next(); spent != w.spent() || more == spent {
+				t.Errorf("%d searches, %d tries: spent %t, another one %t", searches, tries, w.spent(), more)
 			}
 		}
 	}

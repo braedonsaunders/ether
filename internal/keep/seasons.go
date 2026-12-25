@@ -179,7 +179,12 @@ type seasonEpisode struct {
 	title    *core.Title
 	// ranked and choices are its list as it is stored, empty without one.
 	ranked, choices string
-	reached         bool // the search was ranked for it, be it with nothing found
+	// served: a search in the background can find something for it. Its profile was there
+	// and had a source of torrents when the search began (seasonSources).
+	served  bool
+	reached bool // the search was ranked for it, be it with nothing found
+	silent  bool // no source answered that its profile may use
+	lacked  bool // nothing was found for it, and a source was missing
 }
 
 // SeasonCandidates reads the episode's list from its season's last search. It
@@ -223,7 +228,7 @@ func (s Service) SearchSeason(ctx context.Context, p Principal, key core.RatingK
 		if k, err = st.Find(ctx, key, ScopeTitle, AutoSlot); err != nil {
 			return err
 		}
-		if err := st.eligible(ctx, k.ID); err != nil {
+		if err := cmp.Or(s.profileGone(k), st.eligible(ctx, k.ID)); err != nil {
 			return err
 		}
 		pinned, err := st.strictPin(ctx, key)
@@ -312,7 +317,8 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 	end = seasonEnd{auto: auto, answers: answers, episodes: episodes}
 	if failed == nil {
 		for i, r := range found {
-			episodes[i].reached = r.Ranked
+			episodes[i].reached, episodes[i].silent = r.Ranked, r.Silent
+			episodes[i].lacked = len(r.Eligible) == 0 && errors.Is(r.Err, core.ErrSourceUnavailable)
 		}
 		if auto != nil && end.unasked() {
 			// It says nothing of what there is, so the last lists stay.
@@ -747,6 +753,8 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 			if err != nil {
 				return err
 			}
+			has, known := s.seasonSources(e.keep.Profile)
+			e.served = has && known
 			if kept = append(kept, e); pressed != nil && e.keep.TitleKey == pressed.Key {
 				asked = &e
 			}

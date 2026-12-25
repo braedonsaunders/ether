@@ -70,7 +70,15 @@ type Result struct {
 	// zero waits for evidence only.
 	StopUntil time.Time
 	Err       error
-	Publish   Publication
+	// Source is when a source can be asked that the step's search went without, zero
+	// for none or if nobody knows (lookAgain).
+	Source time.Time
+	// Holds is set when the step did nothing with what it found: that source only waits
+	// for its turn, which is near.
+	Holds bool
+	// Nobody is set when no source answered the step's search at all.
+	Nobody  bool
+	Publish Publication
 	// Coverage lists, sorted and comma-joined, the Keep refusals the
 	// search met (core.KeepCoverage kinds). A verdict records it.
 	Coverage string
@@ -279,6 +287,8 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		r.Verdict, r.Err, r.SelectionStop = Exhausted, nil, "" // its adds are spent, as any job's
 	}
+	searched, _ := j.NextSearch(e.listOnly, r.Nobody, e.now)
+	before := j
 	picked, season, upgrade := j.Reason == keep.ReasonPicked, j.Kind == keep.JobSeason, j.Kind == keep.JobUpgrade
 	if upgrade {
 		r.WaitProviderID, r.WaitAccountFP = "", "" // the title waits for nothing
@@ -298,7 +308,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		case r.Verdict == AwaitingAdd || r.ResumeRelease != "":
 			j.ResumeRelease = r.ResumeRelease
 		}
-		j.ResumeRelease = keep.KeepAnswer(record, j.ResumeRelease)
+		j.ResumeRelease = keep.WithAgainAt(keep.KeepAnswer(record, j.ResumeRelease), keep.AgainAt(record))
 	}
 	wasDownloading, foundNone := j.Outcome == keep.JobDownloading, j.Outcome == keep.JobNoRelease
 	prior := j.Reason
@@ -341,12 +351,9 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.Outcome = keep.JobAddsOff
 		}
 		wait := 6 * time.Hour
-		if r.Verdict == NoRelease && e.listOnly {
-			if since.IsZero() {
-				since = e.now
-			}
-			j.WaitingSince = since
-			wait = keep.NoReleaseWait(true, since, e.now)
+		if r.Verdict == NoRelease {
+			j.WaitingSince = searched
+			wait = keep.NoReleaseWait(e.listOnly, searched, e.now)
 		}
 		j.WaitUntil = e.now.Add(wait)
 	case AwaitingAdd, Picked:
@@ -430,10 +437,22 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 	}
 	if upgrade && upgradeEnds(j, e) {
-		j.EndUpgrade()
+		if _, last := before.NextSearch(false, false, e.now); !lookAgain(&j, e, last) {
+			j.EndUpgrade()
+			return j
+		}
+		j.Outcome, j.WaitingSince = keep.JobWaiting, time.Time{}
 		return j
 	}
 	j.StopSelection(r.SelectionStop, r.StopUntil)
+	switch {
+	case r.Holds:
+		_, next := before.NextSearch(e.listOnly, false, e.now)
+		lookAgain(&j, e, next)
+	case e.adding || picked || j.Status != keep.JobParked:
+	case r.Verdict == Retry && !j.RetryAt.IsZero(), r.Verdict == AddsOff, r.Verdict == NoRelease, r.Verdict == Unreleased, r.Verdict == Unverified, r.Verdict == Exhausted, r.Verdict == AwaitingAdd, j.Park != "":
+		lookAgain(&j, e, later(j.RetryAt, j.WaitUntil))
+	}
 	if r.Anew && j.Status == keep.JobParked {
 		j.CountAnew()
 	}
@@ -493,6 +512,38 @@ func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over 
 	}
 	what, until = keep.EndOf(last, e.endedBy, e.now)
 	return what, until, true
+}
+
+// lookAgain is the one rule for a source that was missing when a step ended with nothing
+// to go on with, for a job that is looked at next at that time. It has j wait for the one
+// look of its round (keep.Job.MayLook), spread a little so that titles do not wake
+// together. Without a look to come the round is over, and the record says no more of it.
+// It is not over for a title that waits for room, for adds or for an account: that can be
+// woken before its time, and has found something.
+func lookAgain(j *keep.Job, e event, next time.Time) bool {
+	at := e.result.Source
+	switch {
+	case j.Status == keep.JobParked && j.Park == "" && j.MayLook(at, next, e.now):
+		d := max(0, at.Sub(e.now))
+		at = e.now.Add(d + time.Duration(e.jitter*float64(min(d/32, 5*time.Minute)+time.Second)))
+		if at.After(next) {
+			at = next
+		}
+		j.RetryAt, j.WaitUntil = time.Time{}, at
+	case j.Park == "" && (e.result.Verdict == Retry || e.result.Verdict == AddsOff):
+		return false
+	default:
+		at = time.Time{}
+	}
+	j.ResumeRelease = keep.WithAgainAt(j.ResumeRelease, at)
+	return !at.IsZero()
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 // upgradeEnds is the one rule for when an upgrade is over without a copy. It goes on

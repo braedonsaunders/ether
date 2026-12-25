@@ -15,27 +15,35 @@ import (
 // due jobs of rank 0 before those of rank 1, and looks for new ones between two of
 // these (WalkDueJobs).
 
-// maxNoRelease is the longest wait of a title only lists want that has no
-// release.
-const maxNoRelease = 72 * time.Hour
+// The longest wait of a title that has no release, for one that a person wants and for
+// one that only lists want.
+const (
+	maxNoRelease     = 24 * time.Hour
+	maxNoReleaseList = 72 * time.Hour
+)
 
-// NoReleaseWait is how long a title waits after a search that found no release:
-// six hours. For one that only lists want the wait doubles with every such search
-// in a row, up to maxNoRelease. since is when the first of them ended.
+// NoReleaseWait is how long a title waits after a search that found no release: six
+// hours, and twice as long after every such search in a row, up to the longest wait.
+// since is when the first of them ended. A title that is not out yet is not searched
+// for, so its first day has the short waits.
 func NoReleaseWait(listOnly bool, since, now time.Time) time.Duration {
-	wait := 6 * time.Hour
-	if !listOnly || since.IsZero() {
+	wait, longest := 6*time.Hour, maxNoRelease
+	if listOnly {
+		longest = maxNoReleaseList
+	}
+	if since.IsZero() {
 		return wait
 	}
-	for spent := wait; wait < maxNoRelease && now.Sub(since) >= spent; spent += wait {
-		wait = min(2*wait, maxNoRelease)
+	for spent := wait; wait < longest && now.Sub(since) >= spent; spent += wait {
+		wait = min(2*wait, longest)
 	}
 	return wait
 }
 
 // rankSQL is the rank of the keep that an expression names, from its reasons.
 func rankSQL(keep string) string {
-	return `CASE WHEN ` + reasonSQL(keep, listReasons) + ` AND NOT ` + reasonSQL(keep, peopleReasons) + ` THEN 1 ELSE 0 END`
+	title := titleSQL(keep)
+	return `CASE WHEN ` + reasonSQL(title, listReasons) + ` AND NOT ` + reasonSQL(title, peopleReasons) + ` THEN 1 ELSE 0 END`
 }
 
 // jobRankSQL is the rank of a job: that of its title, but one that puts a lost
@@ -106,10 +114,10 @@ const hurrySQL = `UPDATE keep_jobs SET wait_until=0,waiting_since=0,due_at=retry
  WHERE status='waiting' AND park='' AND outcome='no-release'`
 
 // rerankKeep is rerank after a reason of a keep came or went: for a show, of the
-// episodes it keeps.
+// episodes it keeps, and of each title in all its versions.
 func (s *Store) rerankKeep(ctx context.Context, id int64, scope Scope) (up bool, err error) {
 	if scope == ScopeShow {
-		return s.rerank(ctx, `keep_id IN (`+showEpisodesSQL+`)`, showReason(id).Source)
+		return s.rerank(ctx, `keep_id IN (`+showRowsSQL+`)`, showReason(id).Source)
 	}
-	return s.rerank(ctx, `keep_id=?`, id)
+	return s.rerank(ctx, `keep_id IN (`+rowsSQL(`?`)+`)`, id)
 }

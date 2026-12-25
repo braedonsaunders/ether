@@ -888,6 +888,9 @@ export function IndexerList({
                           ) : (
                             <Badge variant="outline">{protocolLabel(ix)}</Badge>
                           )}
+                          {ix.onlyWhereChosen ? (
+                            <Badge variant="outline">{t("Only where it is chosen")}</Badge>
+                          ) : null}
                           {isFileSource(ix.id) ? (
                             <Badge variant="outline">{t("From the sources file")}</Badge>
                           ) : null}
@@ -1224,6 +1227,15 @@ export function IndexerList({
                 value={draft.priority}
                 onChange={(priority) => set({ priority })}
                 help={t("Lower numbers are tried first.")}
+              />
+              <BoolRow
+                setting="indexer-only-where-chosen"
+                label={t("Only where it is chosen")}
+                help={t(
+                  "Ether asks it only for the quality profiles that name it, and for kept titles if it is chosen there. Nothing else uses it.",
+                )}
+                value={draft.onlyWhereChosen ?? false}
+                onChange={(v) => set({ onlyWhereChosen: v || undefined })}
               />
               {stremio ? null : (
                 <SettingsSection

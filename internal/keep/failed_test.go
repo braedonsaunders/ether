@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func whole(items map[string]ListedCopy) Listing {
@@ -325,7 +323,7 @@ func TestFailedCopyEndsReady(t *testing.T) {
 // Until the column exists a reading works as before and judges no failure.
 func TestFailedCopyBeforeUpgrade(t *testing.T) {
 	ctx := t.Context()
-	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": failedAtStep - 1})))
+	db := must(openOlder(ctx, failedAtStep-1))
 	t.Cleanup(func() { db.Close() })
 	clock := &testClock{t: testEpoch, db: testEpoch}
 	s := clock.store(db)

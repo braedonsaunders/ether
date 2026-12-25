@@ -27,8 +27,11 @@ func TestNoReleaseWait(t *testing.T) {
 		since       time.Time
 		after, want time.Duration
 	}{
+		{false, time.Time{}, 0, 6 * time.Hour},
 		{false, since, 0, 6 * time.Hour},
-		{false, since, 1000 * time.Hour, 6 * time.Hour},
+		{false, since, 6*time.Hour + time.Minute, 12 * time.Hour},
+		{false, since, 18*time.Hour + time.Minute, 24 * time.Hour},
+		{false, since, 1000 * time.Hour, 24 * time.Hour},
 		{true, time.Time{}, 0, 6 * time.Hour},
 		{true, since, 0, 6 * time.Hour},
 		{true, since, 6*time.Hour + time.Minute, 12 * time.Hour},

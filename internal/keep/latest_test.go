@@ -137,7 +137,6 @@ func TestLatestJobPlans(t *testing.T) {
 	d := store.DialectOf(s.pool)
 	checkPlans(t, s, []planRow{
 		{"one binding", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, jobColumns, oneBinding), []any{k.ID, k.TitleKey}},
-		{"page", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, jobColumns, ` WHERE b.keep_id`+strings.Replace(pageRange, "keep_id", "b.keep_id", 1)), []any{k.ID, k.ID + 99, k.ID, k.ID + 99}},
-		{"page reasons", "keep_reasons_pkey|sqlite_autoindex_keep_reasons_1", `SELECT keep_id,reason,source FROM keep_reasons WHERE keep_id` + pageRange + ` ORDER BY keep_id,reason,source`, []any{k.ID, k.ID + 99, k.ID, k.ID + 99}},
+		{"page", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, jobColumns, ` WHERE b.keep_id IN (?,?,?)`), []any{k.ID, k.ID + 1, k.ID + 2}},
 	})
 }

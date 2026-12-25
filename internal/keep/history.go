@@ -19,6 +19,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+// historyVersionStep has events name the version they are about (versions.go).
+const historyVersionStep = 58
+
 // The history says what happened to a kept title and when, one row per
 // event, written by record in the transaction that makes the change. It is
 // for people to read: nothing Keep or Play decides comes from it, and a row
@@ -49,6 +52,7 @@ CREATE TABLE keep_history(
 );
 CREATE INDEX keep_history_title ON keep_history(title_key,id);
 `)
+	store.Register("keep", historyVersionStep, `ALTER TABLE keep_history ADD COLUMN version TEXT NOT NULL DEFAULT '';`)
 }
 
 // historyListColumns is the history's part of keep/50 (HistoryEvent.List).
@@ -97,8 +101,10 @@ const (
 	EventRepairAnother   = "repair-another" // it is given up, and another release is looked for; result says why
 	EventAccountFrozen   = "account-frozen"
 	EventAccountReleased = "account-released"
-	EventListLeft        = "list-left" // the list does not have it any more; what is held stays
-	EventListBack        = "list-back" // it has it again
+	EventListLeft        = "list-left"   // the list does not have it any more; what is held stays
+	EventListBack        = "list-back"   // it has it again
+	EventVersionOn       = "version-on"  // it is kept in this version from now on
+	EventVersionOff      = "version-off" // it is not any more; what is held stays
 )
 
 // Why a search chose its release (HistoryDetail.Why).
@@ -115,19 +121,24 @@ const NoneBetter = "none-better"
 
 // HistoryDetail is the detail column.
 type HistoryDetail struct {
-	Found    int    `json:"found,omitempty"`    // releases the search returned
-	Why      string `json:"why,omitempty"`      // why this release
-	Coverage string `json:"coverage,omitempty"` // core.KeepCoverage kinds, as a job records them
-	Reason   string `json:"reason,omitempty"`   // why it is kept (Reason.Reason), or was tied (BoundBy)
-	Was      string `json:"was,omitempty"`      // the episode a renumbered title was kept for (Story.id), when
-	Now      string `json:"now,omitempty"`      // a person has this one looked for in its place
-	Season   int    `json:"season,omitempty"`   // of a show's event that is about one
+	Found    int    `json:"found,omitempty"`         // releases the search returned
+	Why      string `json:"why,omitempty"`           // why this release
+	Coverage string `json:"coverage,omitempty"`      // core.KeepCoverage kinds, as a job records them
+	Reason   string `json:"reason,omitempty"`        // why it is kept (Reason.Reason), or was tied (BoundBy)
+	Was      string `json:"was,omitempty"`           // the episode a renumbered title was kept for (Story.id), when
+	Now      string `json:"now,omitempty"`           // a person has this one looked for in its place
+	Season   int    `json:"season,omitempty"`        // of a show's event that is about one
+	Missing  bool   `json:"sourceMissing,omitempty"` // the search went without a source that did not answer
 }
 
 // HistoryEvent is one event. A writer sets what it knows; record cleans
 // every text, so Name may be the release name as it came.
 type HistoryEvent struct {
-	Title       core.RatingKey
+	Title core.RatingKey
+	// Keep is the row it is about, zero for the title as a whole. By it record finds
+	// Version, the further version by the household's name for it, empty for the first.
+	Keep        int64
+	Version     string
 	Event       string
 	At, FirstAt time.Time // of the latest and the first of Times equal searches
 	Times       int
@@ -158,8 +169,10 @@ type HistorySearch struct {
 	Name  string // the chosen release; empty for none
 	Size  int64
 	Why   string
-	// Coverage is what the search could not ask, as a job records it.
+	// Coverage is what the search could not ask, as a job records it. Missing: a source
+	// did not answer.
 	Coverage string
+	Missing  bool
 	// Ended is why an upgrade got none of those it found; its job does not say it
 	// (Job.EndUpgrade).
 	Ended string
@@ -170,6 +183,7 @@ var (
 	historyAttempt = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	historyField   = regexp.MustCompile(`^[a-z][A-Za-z0-9]{0,30}$`)
 	historyEpisode = regexp.MustCompile(`^[a-z]{1,16}:[0-9]{1,19}$`)
+	historyVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	historyAccount = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
 )
 
@@ -207,6 +221,9 @@ func (e HistoryEvent) clean() HistoryEvent {
 	if !historyAccount.MatchString(e.Account) || SafeName(e.Account) != e.Account {
 		e.Account = ""
 	}
+	if !historyVersion.MatchString(e.Version) {
+		e.Version = ""
+	}
 	if e.Detail.Coverage != "" {
 		kinds := strings.Split(e.Detail.Coverage, ",")
 		for i, k := range kinds {
@@ -237,7 +254,7 @@ func (s *Store) record(ctx context.Context, at time.Time, events ...HistoryEvent
 	if err != nil {
 		return err
 	}
-	columns := `title_key,event,at,first_at,result,attempt,name,name_hidden,size,account,service,actor,detail`
+	columns := `title_key,event,at,first_at,result,attempt,name,name_hidden,size,account,service,actor,detail,version`
 	if why {
 		columns += `,list_id,asked_by,approved_by`
 	}
@@ -246,12 +263,12 @@ func (s *Store) record(ctx context.Context, at time.Time, events ...HistoryEvent
 		kinds = m.accounts.Kinds // read before the transaction
 		for _, e := range events {
 			if e.Event == EventTied || e.Event == EventAddEnded {
-				m.tied[e.Title] = true
+				m.tied[e.Keep] = true
 			}
 		}
 	}
 	for part := range slices.Chunk(events, historyChunk) {
-		rows := 0
+		var rows []string
 		var args []any
 		for _, e := range part {
 			e.Service = cmp.Or(e.Service, kinds[e.Account])
@@ -267,24 +284,39 @@ func (s *Store) record(ctx context.Context, at time.Time, events ...HistoryEvent
 			if err != nil {
 				return err
 			}
-			rows++
-			args = append(args, int64(e.Title), e.Event, ms(at), ms(at), e.Result, e.Attempt, e.Name, store.BoolInt(e.NameHidden),
-				e.Size, e.Account, e.Service, e.Actor, string(detail))
+			version, of := e.versionSQL()
+			args = append(append(args, int64(e.Title), e.Event, ms(at), ms(at), e.Result, e.Attempt, e.Name, store.BoolInt(e.NameHidden),
+				e.Size, e.Account, e.Service, e.Actor, string(detail)), of...)
+			row := marks(13) + `,` + version
 			if why {
-				args = append(args, e.List, e.AskedBy, e.ApprovedBy)
+				args, row = append(args, e.List, e.AskedBy, e.ApprovedBy), row+`,?,?,?`
 			}
+			rows = append(rows, `(`+row+`)`)
 		}
 		if len(args) == 0 {
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_history(`+columns+`) VALUES `+values(rows, len(args)/rows), args...); err != nil {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_history(`+columns+`) VALUES `+strings.Join(rows, `,`), args...); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// repeatSearch counts e on the title's newest event when that is the same
+// versionSQL is the version e is of (HistoryEvent.Version), as the row says that it is
+// about; once that is gone, as the first event of the same attempt does.
+func (e HistoryEvent) versionSQL() (string, []any) {
+	if e.Keep == 0 {
+		return `?`, []any{e.Version}
+	}
+	const row = `(SELECT CASE WHEN version_of IS NULL THEN '' ELSE slot END FROM keep_titles WHERE id=?)`
+	if e.Attempt == "" {
+		return `COALESCE(` + row + `,'')`, []any{e.Keep}
+	}
+	return `COALESCE(` + row + `,(SELECT version FROM keep_history WHERE title_key=? AND attempt=? ORDER BY id LIMIT 1),'')`, []any{e.Keep, int64(e.Title), e.Attempt}
+}
+
+// repeatSearch counts e on the newest event of the title's version when that is the same
 // search: the same end and the same choice, for the same reason and with the
 // same coverage. So a title that waits for weeks has one row, not one a day.
 // Two hidden names can be two releases. The caller holds the title's lock.
@@ -295,7 +327,8 @@ func (s *Store) repeatSearch(ctx context.Context, at time.Time, e HistoryEvent) 
 	var id, size int64
 	var kind, result, name, detail string
 	var hidden int
-	err := s.db.QueryRowContext(ctx, `SELECT id,event,result,name,name_hidden,size,detail FROM keep_history WHERE title_key=? ORDER BY id DESC LIMIT 1`, int64(e.Title)).
+	version, of := e.versionSQL()
+	err := s.db.QueryRowContext(ctx, `SELECT id,event,result,name,name_hidden,size,detail FROM keep_history WHERE title_key=? AND version=`+version+` ORDER BY id DESC LIMIT 1`, append([]any{int64(e.Title)}, of...)...).
 		Scan(&id, &kind, &result, &name, &hidden, &size, &detail)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -305,7 +338,7 @@ func (s *Store) repeatSearch(ctx context.Context, at time.Time, e HistoryEvent) 
 	}
 	var d HistoryDetail
 	if kind != e.Event || result != e.Result || name != e.Name || hidden != 0 || size != e.Size ||
-		json.Unmarshal([]byte(detail), &d) != nil || d.Why != e.Detail.Why || d.Coverage != e.Detail.Coverage {
+		json.Unmarshal([]byte(detail), &d) != nil || d.Why != e.Detail.Why || d.Coverage != e.Detail.Coverage || d.Missing != e.Detail.Missing {
 		return false, nil
 	}
 	now, err := json.Marshal(e.Detail)
@@ -322,7 +355,7 @@ func (s *Store) unsent(ctx context.Context, d Dispatch) error {
 	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
 		return err
 	}
-	e := HistoryEvent{Title: d.TitleKey, Event: EventSearched, Result: "not-sent"}
+	e := HistoryEvent{Title: d.TitleKey, Keep: d.KeepID, Event: EventSearched, Result: "not-sent"}
 	var at int64
 	var hidden int
 	var detail string
@@ -420,7 +453,8 @@ func (s *Store) recordKept(ctx context.Context, k Keep, r Reason) error {
 }
 
 // recordStopped tells of reason r leaving keeps, before their rows go; last
-// says that it was the last of each. Another keep can still have a title. Two
+// says that it was the last of each. Another keep can still have a title, which its
+// further versions are not. Two
 // keeps of one title among these would each count as the other's: a page is
 // of one show in one slot, which has no title twice.
 func (s *Store) recordStopped(ctx context.Context, ids []int64, r Reason, last bool) error {
@@ -432,8 +466,8 @@ func (s *Store) recordStopped(ctx context.Context, ids []int64, r Reason, last b
 		return err
 	}
 	var events []HistoryEvent
-	if err := s.each(ctx, `SELECT title_key,EXISTS(SELECT 1 FROM keep_titles o WHERE o.title_key=k.title_key AND o.id<>k.id)
- OR EXISTS(SELECT 1 FROM keep_bindings b WHERE b.title_key=k.title_key AND b.keep_id<>k.id) FROM keep_titles k WHERE k.id IN (`+marks(len(ids))+`) ORDER BY k.id`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT title_key,EXISTS(SELECT 1 FROM keep_titles o WHERE o.title_key=k.title_key AND COALESCE(o.version_of,o.id)<>k.id)
+ OR EXISTS(SELECT 1 FROM keep_bindings b WHERE b.title_key=k.title_key AND b.keep_id<>k.id AND `+titleSQL("b.keep_id")+`<>k.id) FROM keep_titles k WHERE k.id IN (`+marks(len(ids))+`) ORDER BY k.id`, func(rows *sql.Rows) error {
 		e := stopped
 		var others bool
 		err := rows.Scan(&e.Title, &others)
@@ -465,7 +499,7 @@ func (s *Store) recordNow(ctx context.Context, events ...HistoryEvent) error {
 func (s *Store) recordStarted(ctx context.Context, d Dispatch, at time.Time) error {
 	var events []HistoryEvent
 	if d.Search != nil {
-		e := d.Search.event(d.TitleKey, "adding")
+		e := d.Search.event(d.TitleKey, d.KeepID, "adding")
 		e.Attempt = d.ID
 		events = append(events, e)
 	}
@@ -477,12 +511,12 @@ func (s *Store) recordStarted(ctx context.Context, d Dispatch, at time.Time) err
 }
 
 func (d Dispatch) event(kind string) HistoryEvent {
-	return HistoryEvent{Title: d.TitleKey, Event: kind, Attempt: d.ID, Name: d.ReleaseName, Size: d.ReleaseSize, Account: d.ProviderID, Service: d.ProviderKind}
+	return HistoryEvent{Title: d.TitleKey, Keep: d.KeepID, Event: kind, Attempt: d.ID, Name: d.ReleaseName, Size: d.ReleaseSize, Account: d.ProviderID, Service: d.ProviderKind}
 }
 
-func (h HistorySearch) event(title core.RatingKey, result string) HistoryEvent {
-	return HistoryEvent{Title: title, Event: EventSearched, Result: result, Name: h.Name, Size: h.Size,
-		Detail: HistoryDetail{Found: h.Found, Why: h.Why, Coverage: h.Coverage}}
+func (h HistorySearch) event(title core.RatingKey, keep int64, result string) HistoryEvent {
+	return HistoryEvent{Title: title, Keep: keep, Event: EventSearched, Result: result, Name: h.Name, Size: h.Size,
+		Detail: HistoryDetail{Found: h.Found, Why: h.Why, Coverage: h.Coverage, Missing: h.Missing}}
 }
 
 // recordEnded tells how dispatch d ended: outcome is what the job's attempt
@@ -523,14 +557,14 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 		case j.Kind == JobUpgrade && search.Ended != "":
 			result = search.Ended
 		}
-		events = append(events, search.event(j.TitleKey, result))
+		events = append(events, search.event(j.TitleKey, j.KeepID, result))
 	}
 	added, _ := attemptsAfter(j.Attempts, next.Attempts, at)
 	for _, a := range added {
 		if a.Outcome != "refused" && a.Outcome != attemptGone && !a.nzb() && (a.Outcome != WrongFile || !picked) {
 			continue
 		}
-		e := HistoryEvent{Title: j.TitleKey, Event: EventAddEnded, Result: a.Outcome}
+		e := HistoryEvent{Title: j.TitleKey, Keep: j.KeepID, Event: EventAddEnded, Result: a.Outcome}
 		if a.nzb() {
 			e.Service = UsenetProtocol
 		}
@@ -556,11 +590,31 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 	return s.record(ctx, at, events...)
 }
 
+// titleVersion is a title in one of its versions (HistoryEvent.Version): each has its own
+// copy, and is told of by itself.
+type titleVersion struct {
+	title   core.RatingKey
+	version string
+}
+
+func (a titleVersion) compare(b titleVersion) int {
+	return cmp.Or(cmp.Compare(a.title, b.title), cmp.Compare(a.version, b.version))
+}
+
 // titleCopy is whether a title has a copy, by the list's rule (routesHeld):
 // a route that is present or cached, on an account in use now, with the
 // title's file. failed is whether one is marked failed there, lost whether
-// one is or was ever gone.
-type titleCopy struct{ has, failed, lost bool }
+// one is or was ever gone, and tied whether this transaction tells how one came.
+type titleCopy struct{ has, failed, lost, tied bool }
+
+// counts is whether a copy at r counts for a title: on an account in use now. A kept NZB
+// is not lost because the Usenet providers are others now.
+func (r Route) counts(now map[string]string) bool {
+	if r.ProviderID == UsenetProvider {
+		return now[UsenetProvider] != ""
+	}
+	return r.onAccount(now)
+}
 
 // copyNote is a title before a write to its routes, and the event to tell of
 // it: the hold's name and size, and the account written.
@@ -595,7 +649,7 @@ func (s *Store) noteCopies(ctx context.Context, holds map[int64]string) error {
 		if m.current, err = s.accountsNow(ctx, Evidence{Configured: m.accounts.Configured}, ""); err != nil {
 			return err
 		}
-		m.copies = map[core.RatingKey]copyNote{}
+		m.copies = map[titleVersion]copyNote{}
 	}
 	lock := store.ForUpdate(store.DialectOf(s.pool))
 	for part := range slices.Chunk(slices.Sorted(maps.Keys(holds)), historyChunk) {
@@ -612,23 +666,22 @@ func (s *Store) noteCopies(ctx context.Context, holds map[int64]string) error {
 		if err != nil {
 			return err
 		}
-		noted := map[core.RatingKey]HistoryEvent{}
-		err = s.each(ctx, `SELECT title_key,hold_id FROM keep_bindings WHERE hold_id`+in, func(rows *sql.Rows) error {
-			var e HistoryEvent
+		noted := map[titleVersion]HistoryEvent{}
+		err = s.each(ctx, `SELECT b.title_key,`+versionOfSQL+`,b.hold_id FROM keep_bindings b WHERE b.hold_id`+in, func(rows *sql.Rows) error {
+			var t titleVersion
 			var id int64
-			err := rows.Scan(&e.Title, &id)
-			if _, done := m.copies[e.Title]; !done {
-				title := e.Title
-				e = events[id]
-				e.Title = title
-				noted[title] = e
+			err := rows.Scan(&t.title, &t.version, &id)
+			if _, done := m.copies[t]; !done {
+				e := events[id]
+				e.Title, e.Version = t.title, t.version
+				noted[t] = e
 			}
 			return err
 		}, args...)
 		if err != nil {
 			return err
 		}
-		before, err := s.titleCopies(ctx, slices.Sorted(maps.Keys(noted)), m.current)
+		before, err := s.titleCopies(ctx, slices.Collect(maps.Keys(noted)), m)
 		if err != nil {
 			return err
 		}
@@ -639,50 +692,61 @@ func (s *Store) noteCopies(ctx context.Context, holds map[int64]string) error {
 	return nil
 }
 
-// titleCopies reads the copies of titles on the accounts in use now.
-func (s *Store) titleCopies(ctx context.Context, titles []core.RatingKey, now map[string]string) (map[core.RatingKey]titleCopy, error) {
+// versionOfSQL is the version of a binding b (HistoryEvent.Version).
+const versionOfSQL = `(SELECT CASE WHEN k.version_of IS NULL THEN '' ELSE k.slot END FROM keep_titles k WHERE k.id=b.keep_id)`
+
+// titleCopies reads the copies of titles, with those of all their versions, on the
+// accounts in use now.
+func (s *Store) titleCopies(ctx context.Context, of []titleVersion, m *listMarks) (map[titleVersion]titleCopy, error) {
 	type bound struct {
-		title core.RatingKey
-		path  string
+		titleVersion
+		path string
+		tied bool
 	}
-	out := map[core.RatingKey]titleCopy{}
-	for part := range slices.Chunk(titles, historyChunk) {
+	keys := make([]core.RatingKey, len(of))
+	for i, t := range of {
+		keys[i] = t.title
+	}
+	slices.Sort(keys)
+	out := map[titleVersion]titleCopy{}
+	for part := range slices.Chunk(slices.Compact(keys), historyChunk) {
 		args := make([]any, len(part))
 		for i, title := range part {
 			args[i] = int64(title)
 		}
-		of := ` FROM keep_bindings WHERE title_key IN (` + marks(len(part)) + `)`
+		of := ` FROM keep_bindings b WHERE b.title_key IN (` + marks(len(part)) + `)`
 		files := map[int64][]bound{}
-		err := s.each(ctx, `SELECT title_key,hold_id,file_path`+of+` AND hold_id IS NOT NULL`, func(rows *sql.Rows) error {
+		err := s.each(ctx, `SELECT b.keep_id,b.title_key,`+versionOfSQL+`,b.hold_id,b.file_path`+of+` AND b.hold_id IS NOT NULL`, func(rows *sql.Rows) error {
 			var b bound
-			var id int64
-			err := rows.Scan(&b.title, &id, &b.path)
+			var keep, id int64
+			err := rows.Scan(&keep, &b.title, &b.version, &id, &b.path)
+			b.tied = m.tied[keep]
 			files[id] = append(files[id], b)
 			return err
 		}, args...)
 		if err != nil {
 			return nil, err
 		}
-		err = s.each(ctx, `SELECT hold_id,provider_id,account_fp,selection,status,gone_at FROM keep_routes WHERE hold_id IN (SELECT hold_id`+of+`)`, func(rows *sql.Rows) error {
+		err = s.each(ctx, `SELECT hold_id,provider_id,account_fp,selection,status,gone_at FROM keep_routes WHERE hold_id IN (SELECT b.hold_id`+of+`)`, func(rows *sql.Rows) error {
 			var r Route
 			var selection string
 			var gone sql.NullInt64
 			if err := rows.Scan(&r.HoldID, &r.ProviderID, &r.AccountFP, &selection, &r.Status, &gone); err != nil {
 				return err
 			}
-			// A kept NZB is not lost because the providers are others now.
-			if posted := r.ProviderID == UsenetProvider; posted && now[r.ProviderID] == "" || !posted && !r.onAccount(now) {
+			if !r.counts(m.current) {
 				return nil
 			}
 			if err := json.Unmarshal([]byte(selection), &r.Selection); err != nil {
 				return err
 			}
 			for _, b := range files[r.HoldID] {
-				covers, c := r.Selection.Covers(b.path), out[b.title]
+				covers, c := r.Selection.Covers(b.path), out[b.titleVersion]
 				c.has = c.has || routesHeld([]FileRoute{{Status: r.Status, Covers: covers}}) == heldPresent
 				c.failed = c.failed || covers && r.Status == RouteFailed
 				c.lost = c.lost || c.failed || covers && (gone.Valid || r.Status == RouteGone)
-				out[b.title] = c
+				c.tied = c.tied || b.tied
+				out[b.titleVersion] = c
 			}
 			return nil
 		}, args...)
@@ -700,8 +764,8 @@ func (s *Store) tellCopies(ctx context.Context, m *listMarks) error {
 	if len(m.copies) == 0 {
 		return nil
 	}
-	titles := slices.Sorted(maps.Keys(m.copies))
-	now, err := s.titleCopies(ctx, titles, m.current)
+	titles := slices.SortedFunc(maps.Keys(m.copies), titleVersion.compare)
+	now, err := s.titleCopies(ctx, titles, m)
 	if err != nil {
 		return err
 	}
@@ -714,7 +778,7 @@ func (s *Store) tellCopies(ctx context.Context, m *listMarks) error {
 			if now[title].failed {
 				n.event.Result = "failed"
 			}
-		case !n.has && n.lost && has && !m.tied[title]:
+		case !n.has && n.lost && has && !now[title].tied:
 			n.event.Event = EventFoundAgain
 		default:
 			continue
@@ -863,14 +927,14 @@ func (s *Store) readTitleEvents(ctx context.Context, key core.RatingKey, owner b
 		why = `list_id,asked_by,approved_by`
 	}
 	var out []HistoryEvent
-	err := s.each(ctx, `SELECT title_key,event,at,first_at,times,result,attempt,name,name_hidden,size,account,service,actor,detail,`+why+`,
+	err := s.each(ctx, `SELECT title_key,event,at,first_at,times,result,attempt,name,name_hidden,size,account,service,actor,detail,version,`+why+`,
  EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.dispatch_id=keep_history.attempt)
  FROM keep_history WHERE title_key=? ORDER BY id DESC`+limit(historyRows), func(rows *sql.Rows) error {
 		var e HistoryEvent
 		var title, at, first int64
 		var hidden int
 		var detail string
-		if err := rows.Scan(&title, &e.Event, &at, &first, &e.Times, &e.Result, &e.Attempt, &e.Name, &hidden, &e.Size, &e.Account, &e.Service, &e.Actor, &detail, &e.List, &e.AskedBy, &e.ApprovedBy, &e.open); err != nil {
+		if err := rows.Scan(&title, &e.Event, &at, &first, &e.Times, &e.Result, &e.Attempt, &e.Name, &hidden, &e.Size, &e.Account, &e.Service, &e.Actor, &detail, &e.Version, &e.List, &e.AskedBy, &e.ApprovedBy, &e.open); err != nil {
 			return err
 		}
 		// A detail this version cannot read leaves the event without one.

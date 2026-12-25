@@ -37,6 +37,7 @@ type keptFixture struct {
 	names map[core.RatingKey]*core.Title
 	off   bool          // Keep is switched off
 	asks  *atomic.Int64 // the milliseconds of the store's clock, once somebody asked
+	cfg   *config.Store
 	// as is the token of a new administrator with those permissions.
 	as func(name, permissions string) string
 }
@@ -124,7 +125,7 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 		c.Debrid.Providers = []config.DebridProvider{{ID: "deb-1", Kind: config.DebridRealDebrid, Name: "Home", APIKey: "k1", Enabled: true},
 			{ID: "deb-2", Kind: config.DebridTorBox, APIKey: "k2", Enabled: true}}
 	})
-	f.svc = svc
+	f.svc, f.cfg = svc, cfg
 	f.h = admin.NewHandler(admin.Deps{Config: cfg, Kept: svc, Admins: roles, IdentityGrants: grants,
 		ResolveOwnerToken: func(_ context.Context, s string) (*core.User, error) {
 			return &core.User{ID: 44, IsOwner: s == "owner"}, nil
@@ -322,6 +323,21 @@ func TestKeptDetailsAndPrivateFields(t *testing.T) {
 	none := f.call("owner", "GET", "/"+f.waiting.String(), 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
 	if none["state"] != "not-held/no-release" || none["found"] != false || none["nextAt"] != nil {
 		t.Fatalf("no release %v", none)
+	}
+	// Where the settings leave nobody to ask, it says so instead.
+	if _, err := f.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='4K' WHERE title_key=?`, f.waiting); err != nil {
+		t.Fatal(err)
+	}
+	asked := ""
+	f.svc.NoSources = func(profile string) bool { asked = profile; return true }
+	titleOf := func(key core.RatingKey) map[string]any {
+		return f.call("owner", "GET", "/"+key.String(), 200)["keeps"].([]any)[0].(map[string]any)["titles"].([]any)[0].(map[string]any)
+	}
+	if got := titleOf(f.waiting); none["noSources"] != nil || got["noSources"] != true || asked != "4K" {
+		t.Fatalf("nobody to ask for %q: %v", asked, got)
+	}
+	if got := titleOf(f.film); got["noSources"] != nil {
+		t.Fatalf("a title with its copy: %v", got)
 	}
 }
 

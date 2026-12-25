@@ -90,6 +90,12 @@ func (w *seasonShow) answers(outcome debrid.KeepOutcome, err error) *[]string {
 	return sent
 }
 
+// answersAs is that account's Add by itself.
+func (w *seasonShow) answersAs(outcome debrid.KeepOutcome) func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+	w.answers(outcome, nil)
+	return w.Add
+}
+
 func (w *seasonShow) exclude(hash string, until time.Time) {
 	w.Helper()
 	must(dbOf(w.Store).ExecContext(w.Context(), `INSERT INTO keep_exclusions(account_fp,content_key,reason,until) VALUES('one user',?,'failed',?)`, hash, until.UnixMilli()))

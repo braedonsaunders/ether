@@ -46,7 +46,7 @@ func (s *Store) Vacancies(ctx context.Context, keeps []int64) (map[int64]Vacancy
 	}
 	return out, inChunks(keeps, func(in string, args []any) error {
 		return s.each(ctx, `SELECT k.id,k.title_key,k.profile,b.story,k.revision,b.revision FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key
- WHERE k.scope='title' AND k.id`+in+` AND `+vacantSQL, func(rows *sql.Rows) error {
+ WHERE k.scope='title' AND k.has_version=1 AND k.id`+in+` AND `+vacantSQL, func(rows *sql.Rows) error {
 			var v Vacancy
 			var story string
 			err := rows.Scan(&v.KeepID, &v.TitleKey, &v.Profile, &story, &v.KeepRevision, &v.revision)
@@ -267,7 +267,7 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 		}
 		s.touchKeep(f.KeepID)
 		ids = append(ids, f.KeepID)
-		events = append(events, HistoryEvent{Title: f.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
+		events = append(events, HistoryEvent{Title: f.TitleKey, Keep: f.KeepID, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: f.Route.ProviderID})
 	}
 	if len(ids) == 0 && len(routes) > 0 {
 		return nil, errBindsNobody
@@ -383,7 +383,7 @@ func (s *Store) seenAgain(ctx context.Context, show, hold int64, page []Fill) er
 	seen := map[item]bool{}
 	told := []string{EvidenceShow(show)}
 	by := showReason(show)
-	others, err := s.readIDs(ctx, `SELECT keep_id FROM keep_bindings WHERE hold_id=? AND NOT EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=keep_bindings.keep_id AND r.reason=? AND r.source=?)`, hold, by.Reason, by.Source)
+	others, err := s.readIDs(ctx, `SELECT keep_id FROM keep_bindings WHERE hold_id=? AND NOT EXISTS(SELECT 1 FROM keep_reasons r WHERE r.keep_id=`+titleSQL("keep_bindings.keep_id")+` AND r.reason=? AND r.source=?)`, hold, by.Reason, by.Source)
 	if err != nil {
 		return err
 	}
