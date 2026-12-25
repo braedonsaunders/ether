@@ -267,8 +267,13 @@ func TestLookedForByName(t *testing.T) {
 			}
 			return out, shown, nil
 		},
-		Anime: func(*core.Title) ([]string, bool) { return []string{"Forest of Stars"}, known },
-		Load:  func(*core.Title) { loaded++ },
+		Anime: func(*core.Title) ([]string, bool) {
+			if !known {
+				return nil, false
+			}
+			return []string{"Forest of Stars"}, true
+		},
+		Load: func(*core.Title) { loaded++ },
 	}
 	const torrent = "c0dec0dec0dec0dec0dec0dec0dec0dec0dec0de"
 	reading := uint64(1)
@@ -379,9 +384,6 @@ func TestLookedForByName(t *testing.T) {
 	}
 	w.exec(`DELETE FROM keep_imports`)
 	w.exec(`DELETE FROM keep_titles`)
-	if got := must(l.Of(ctx, reading, []LookedForItem{{Name: "Glass.Harbour.2011.1080p", Goes: true}})); got.Looking[0] {
-		t.Error("it goes, and nothing is kept any more")
-	}
 	if got := of(names...); slices.Contains(got.Looking, true) || slices.Contains(got.Imported, true) {
 		t.Errorf("nothing is kept any more: %+v", got)
 	}
@@ -391,7 +393,7 @@ func TestLookedForByName(t *testing.T) {
 // name and of its files and folders. That finds spellings that the list misses.
 func TestLookedForAsASearch(t *testing.T) {
 	w := newOpenWorld(t)
-	stored := map[core.RatingKey]core.Title{core.ShowKey(4): {Type: core.TypeShow, Title: "Mon Été"}, core.ShowKey(5): {Type: core.TypeShow, Title: "Hoshi：Ｐart ２"}}
+	stored := map[core.RatingKey]core.Title{core.ShowKey(4): {Type: core.TypeShow, Title: "Mon Été"}, core.ShowKey(5): {Type: core.TypeShow, Title: "２ Mori no Hoshi"}, core.ShowKey(6): {Type: core.TypeShow, Title: "Nuit Été"}, core.ShowKey(7): {Type: core.TypeShow, Title: "Glass Harbour"}}
 	l := &LookedFor{Store: w.s, NameKey: func(name string) string { return name }, Configured: func() map[string]string { return w.conf },
 		Titles: func(_ context.Context, keys []core.RatingKey) (out, shown []core.Title, _ error) {
 			for _, key := range keys {
@@ -423,13 +425,26 @@ func TestLookedForAsASearch(t *testing.T) {
 			t.Errorf("%s: %t", tc.name, got.Looking[0])
 		}
 	}
-	// A title that is new since then is asked about too, also by wide digits.
-	folded := LookedForItem{Name: "Hoshi Ｐart 2 - 07 [1080p]", Goes: true}
-	if got := must(l.Of(t.Context(), 1, []LookedForItem{folded})); got.Looking[0] {
-		t.Error("nobody keeps it yet")
+	// A title that is new since then is asked about too, one with wide digits by plain ones,
+	// and in the list's way as well.
+	for _, tc := range []struct {
+		show int64
+		item LookedForItem
+	}{
+		{5, LookedForItem{Name: "2 Mori no Hoshi - 07 [1080p]", Goes: true}},
+		{6, LookedForItem{Name: "Nuit.Été4.E01.1080p", Goes: true}},
+		{7, LookedForItem{Name: other, Files: []string{"Glass Harbour (2011)/a.mkv"}}},
+	} {
+		if got := must(l.Of(t.Context(), 1, []LookedForItem{tc.item})); got.Looking[0] {
+			t.Errorf("nobody keeps show %d yet", tc.show)
+		}
+		w.kept(core.EpisodeKey(tc.show, 1, 1), "auto")
+		if got := must(l.Of(t.Context(), 1, []LookedForItem{tc.item})); !got.Looking[0] {
+			t.Errorf("show %d is kept since", tc.show)
+		}
 	}
-	w.kept(core.EpisodeKey(5, 1, 1), "auto")
-	if got := must(l.Of(t.Context(), 1, []LookedForItem{folded})); !got.Looking[0] {
-		t.Error("kept since")
+	w.exec(`DELETE FROM keep_titles`)
+	if got := must(l.Of(t.Context(), 1, []LookedForItem{{Name: spelled, Goes: true}})); got.Looking[0] {
+		t.Error("it goes, and nothing is kept any more")
 	}
 }

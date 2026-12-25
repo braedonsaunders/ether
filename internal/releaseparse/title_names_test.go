@@ -29,6 +29,8 @@ func TestTitleNames(t *testing.T) {
 		{"Paper Comet 1987", []string{"Paper.Comet.1987.1080p", "Paper.Comet.1987.2014.1080p"}, nil},
 		{"Copper & Moss", []string{"Copper.and.Moss.S01", "Copper & Moss Season 1-4", "Copper.S01E01"}, []string{"Moss.S01E01"}},
 		{"Copper & Moss: Old Harbour Patrol", []string{"Copper.and.Moss.OHP.S20E01", "Copper.and.Moss.S01E01", "Old.Harbour.Patrol.S01"}, []string{"Harbour.Patrol.S01E01"}},
+		{"Copper & Moss: OHP", []string{"Copper & Moss: Old Harbour Patrol S01E01 1080p", "Copper.and.Moss.OHP.S01E01"}, []string{"Copper & Moss: Night Harbour Patrol S01E01 1080p"}},
+		{"Мой Дом", []string{"Мой.Дом4.E01.1080p", "Мой.Дом.S04"}, []string{"Мой.Домик.S04"}},
 		{"Copper: Part One", []string{"Copper.Part.One.1080p", "Copper.Part.1.1080p", "Copper.Pt.I.1080p"}, []string{"Tin.Rider.Part.One.1080p"}},
 		{"Moss-Man", []string{"Mossman.2002.1080p", "Moss.Man.2002", "[Grp] MossMan [1080p]"}, []string{"Man.2002.1080p"}},
 		{"M.O.S.S.", []string{"MOSS.2015.1080p", "M.O.S.S.2015.1080p"}, nil},

@@ -107,7 +107,7 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 	noted("", note(18, "pending"), note(35, "pending"), note(36, "not-held"), note(35, "not-held"), note(37, "refused"))
 	noted(`{"v":1,"source":"s","release":"r"}`, note(19, "unreadable"))
 	noted(`{"v":1,"source":"s","release":"r","next":3,"prefix":"x"}`, note(25, "not-held"), note(38, WrongFile))
-	noted(`{"v":1,"source":"s","release":"r","waits":"`+hash(26)+`"}`, note(39, "pending"), note(27, "not-held"), note(28, "unreadable"), note(29, "missing"), Attempt{Outcome: "pending"})
+	noted(`{"v":1,"source":"s","release":"r","waits":"`+hash(26)+`"}`, note(39, "pending"), note(26, "not-held"), note(27, "not-held"), note(28, "unreadable"), note(29, "missing"), Attempt{Outcome: "pending"})
 	job(JobFailed, JobRetry, pick(20).Encode())
 	job(JobDone, JobRetry, pick(21).Encode())
 	job(JobCancelled, JobRetry, pick(22).Encode())
