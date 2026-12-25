@@ -155,3 +155,24 @@ func GiveWay(ctx context.Context, db *sql.DB, limit time.Duration) error {
 	}
 	return ctx.Err()
 }
+
+// awaitQuiet waits while a client waits for a page or somebody watches, but not longer
+// than limit.
+func awaitQuiet(ctx context.Context, db *sql.DB, limit time.Duration) error {
+	gate := gateOfDB(ctx, db)
+	if gate == nil {
+		return ctx.Err()
+	}
+	busy := func() bool {
+		watching := gate.watching.Load()
+		return gate.clients.Load().ClientBusy() || watching != nil && (*watching)()
+	}
+	for end := time.Now().Add(limit); busy() && time.Now().Before(end); {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * giveWayPoll):
+		}
+	}
+	return ctx.Err()
+}

@@ -12,7 +12,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-const upgradeSpaceSuffix = ".upgrade-space-pending"
+const (
+	upgradeSpaceSuffix = ".upgrade-space-pending"
+	// upgradeSpaceDelay is how long after a start the space an upgrade freed
+	// stays in the file at least.
+	upgradeSpaceDelay = 5 * time.Minute
+)
 
 func (a *App) upgradeSpaceDefersBackup(ctx context.Context, now time.Time) bool {
 	if !a.upgradeSpacePending.Load() || store.OnlineUpgrade(ctx, a.db).Pending() {

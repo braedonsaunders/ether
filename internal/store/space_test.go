@@ -312,6 +312,97 @@ func TestConvertAutoVacuumThenReleaseFreePages(t *testing.T) {
 	}
 }
 
+// Giving space back stands in the queue of the writers, reads what it needs before its
+// turn, and holds on for a short time only.
+func TestReleaseFreePagesWaitsForItsTurn(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pragma := func(name string) (v int64) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `PRAGMA `+name).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	// Rows of four sizes, with an index and long ones: every kind of page.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE space_test_t(id INTEGER PRIMARY KEY, name TEXT, v BLOB); CREATE INDEX space_test_n ON space_test_t(name);
+		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<6000) INSERT INTO space_test_t SELECT i, hex(randomblob(40)), randomblob(CASE i%4 WHEN 0 THEN 100 WHEN 1 THEN 3000 WHEN 2 THEN 9000 ELSE 14000 END) FROM n;
+		DELETE FROM space_test_t WHERE id%3<>0;`); err != nil {
+		t.Fatal(err)
+	}
+	var sum int64
+	content := `SELECT COUNT(*)*1000000+SUM(length(v)) FROM space_test_t`
+	if err := db.QueryRowContext(ctx, content).Scan(&sum); err != nil {
+		t.Fatal(err)
+	}
+
+	// The pages in use at the end of the file, as dbstat knows them.
+	for _, step := range []int64{8, 900, pragma("page_count")} {
+		reader := vacuumReader{db: db}
+		reader.read(ctx, step)
+		var used []int64
+		rows, err := db.QueryContext(ctx, `SELECT DISTINCT pageno FROM dbstat WHERE pageno>? ORDER BY pageno DESC`, max(pragma("page_count")-step, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var n int64
+			if err := rows.Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			used = append(used, n)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(reader.moved, used) {
+			t.Fatalf("of the last %d pages %d are in use, it read %d ahead", step, len(used), len(reader.moved))
+		}
+	}
+
+	gate := gateOfDB(ctx, db)
+	if err := gate.acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	free := pragma("freelist_count")
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReleaseFreePages(ctx, db)
+		done <- err
+	}()
+	waiting := func() bool {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		return gate.background.Len() > 0
+	}
+	for !waiting() {
+		select {
+		case err := <-done:
+			t.Fatalf("it did not wait for the writer whose turn it is, %v", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if now := pragma("freelist_count"); now != free {
+		t.Fatalf("%d of %d free pages went back in somebody else's turn", free-now, free)
+	}
+	gate.release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var after int64
+	var state string
+	if err := db.QueryRowContext(ctx, content).Scan(&after); err != nil || after != sum || pragma("freelist_count") > vacuumSlackPages {
+		t.Fatalf("content %d, was %d; %d pages free, %v", after, sum, pragma("freelist_count"), err)
+	}
+	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&state); err != nil || state != "ok" {
+		t.Fatal(state, err)
+	}
+}
+
 func TestUpgradeSpaceCheckpointRearmsWithoutFreePages(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "ether.db")

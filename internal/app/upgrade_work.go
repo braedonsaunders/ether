@@ -165,7 +165,8 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 	defer ticker.Stop()
 	idle := 0
 	problem := ""
-	lastProgress := time.Now()
+	begun := time.Now()
+	lastProgress := begun
 	var lastSpaceError string
 	for {
 		if upgrading {
@@ -214,6 +215,9 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 		}
 		if a.upgradeSpacePending.Load() {
 			idle = 0
+			if time.Since(begun) < upgradeSpaceDelay {
+				continue // the first Homes read a cold disk
+			}
 			if err := a.releaseUpgradeSpace(ctx, path); err != nil && ctx.Err() == nil {
 				if detail := err.Error(); detail != lastSpaceError {
 					a.log.Warn("database: will retry returning space after the upgrade", "err", err)

@@ -147,7 +147,7 @@ func TestQuietSQLiteUpgradeFinishesTableCopyBeforeIntegrityCheck(t *testing.T) {
 			t.Fatalf("catalogue upgrade did not complete: initial %+v, final %+v", before, final)
 		}
 
-		deadline = time.Now().Add(45 * time.Second)
+		deadline = time.Now().Add(upgradeSpaceDelay + 45*time.Second)
 		for a.upgradeSpacePending.Load() && time.Now().Before(deadline) {
 			if a.integrityChecking.Load() || a.integrity.Load() != nil {
 				t.Fatal("integrity checking started before space cleanup completed")

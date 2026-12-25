@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -32,6 +33,7 @@ import (
 //     1.05 GB database), so the conversion switches the connection to FILE.
 //   - incremental_vacuum: 512-page steps hold the write lock ≤19 ms on 2.9 GB;
 //     167 MB returned in 1 s; 335 MB of freed blob pages in 2.8 s at 2048 pages.
+//     That was with the file in memory.
 //   - pointer-map overhead of INCREMENTAL: 307 pages (0.12%) on 1.05 GB.
 //
 // PostgreSQL reuses dead tuples through autovacuum. Retention deletes there
@@ -40,15 +42,20 @@ import (
 const (
 	SQLiteAutoVacuumNone  = 0
 	autoVacuumIncremental = 2
-	// vacuumStepPages is one incremental_vacuum write transaction.
+	// vacuumStepPages is the most that one incremental_vacuum write
+	// transaction returns. It starts with less and stays near chunkTarget: on a
+	// disk with 150 accesses a second 512 pages took ten seconds.
 	vacuumStepPages = 512
 	// vacuumSlackPages free pages are kept for reuse instead of being
 	// returned and allocated again (8 MB at the default 4 KB page).
 	vacuumSlackPages = 2048
 	// vacuumStepPause lets queued writers run between steps. A step that
-	// took longer is followed by a pause as long as itself: on a slow disk
-	// the steps are what everything else waits for.
+	// took longer, with its reading ahead, is followed by a pause as long as
+	// itself: on a slow disk the steps are what everything else waits for.
 	vacuumStepPause = 5 * time.Millisecond
+	// vacuumGiveWay is how long a step waits for somebody who opens a page, or
+	// watches. After that it goes on, one small step at a time.
+	vacuumGiveWay = time.Minute
 )
 
 // SQLiteAutoVacuum reports how an SQLite database releases unused pages.
@@ -70,6 +77,8 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 		return 0, err
 	}
 	var released int64
+	paced, held := PaceChunks(ctx)
+	ahead := vacuumReader{db: db}
 	for {
 		var free int64
 		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
@@ -78,11 +87,23 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 		if free <= vacuumSlackPages {
 			return released, nil
 		}
-		step := min(free-vacuumSlackPages, vacuumStepPages)
-		// incremental_vacuum returns no rows but must be stepped to run;
-		// Exec steps it to completion in one write transaction.
+		if err := awaitQuiet(ctx, db, vacuumGiveWay); err != nil {
+			return released, err
+		}
+		step := min(free-vacuumSlackPages, int64(ChunkRows(paced, vacuumStepPages)))
 		began := time.Now()
-		if _, err := db.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, step)); err != nil {
+		ahead.read(ctx, step)
+		// In the queue of the writers, behind everybody else. By itself the PRAGMA
+		// takes SQLite's lock beside it, and whoever had the turn waited for that.
+		err := RunChunkTx(ctx, db, func(tx *sql.Tx) error {
+			turn := time.Now()
+			// incremental_vacuum returns no rows but must be stepped to run;
+			// Exec steps it to completion.
+			_, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, step))
+			held(time.Since(turn))
+			return err
+		})
+		if err != nil {
 			return released, fmt.Errorf("incremental vacuum: %w", err)
 		}
 		released += step
@@ -91,8 +112,79 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 			return released, ctx.Err()
 		case <-time.After(max(vacuumStepPause, time.Since(began))):
 		}
-		if err := WaitWALBudget(ctx, db); err != nil {
-			return released, err
+	}
+}
+
+// vacuumReader reads what the next step needs, so that it finds the pages in memory. The
+// step takes the last pages of the file, moves those in use to free places nearer the
+// front and corrects the page that points to each. On a cold disk reading is all of the
+// time, and nobody has to wait for that. What it cannot find out the step reads itself.
+type vacuumReader struct {
+	db     *sql.DB
+	listed bool    // the list of free pages has been read
+	moved  []int64 // the pages in use that the step moves, for the tests
+}
+
+func (v *vacuumReader) read(ctx context.Context, step int64) {
+	page := func(n int64) (data []byte, err error) {
+		err = v.db.QueryRowContext(ctx, `SELECT data FROM sqlite_dbpage WHERE pgno=?`, n).Scan(&data)
+		return data, err
+	}
+	v.moved = v.moved[:0]
+	first, err := page(1)
+	if err != nil || len(first) < 100 {
+		return
+	}
+	var last int64
+	if err := v.db.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&last); err != nil {
+		return
+	}
+	number := func(b []byte) int64 { return int64(binary.BigEndian.Uint32(b)) }
+	if !v.listed {
+		// SQLite looks a free last page up in the list, from its head.
+		v.listed = true
+		for n, pages := number(first[32:]), number(first[36:]); n > 0 && n <= last && pages > 0; pages-- {
+			trunk, err := page(n)
+			if err != nil || len(trunk) < 4 {
+				return
+			}
+			n = number(trunk)
+		}
+	}
+	// A pointer map page has five bytes for each of the pages behind it: a kind, and
+	// the page that points there.
+	const kindFree = 2
+	size := int64(len(first))
+	each := (size - int64(first[20])) / 5
+	pending := int64(1<<30)/size + 1 // never used
+	var pointers []byte
+	var pointersOf int64
+	for n := last; n > max(last-step, 2); n-- {
+		at := (n-2)/(each+1)*(each+1) + 2
+		if at == pending {
+			at++
+		}
+		if n <= at || n == pending {
+			continue
+		}
+		if at != pointersOf {
+			if pointers, err = page(at); err != nil {
+				return
+			}
+			pointersOf = at
+		}
+		entry := (n - at - 1) * 5
+		if entry+5 > int64(len(pointers)) || pointers[entry] == kindFree {
+			continue
+		}
+		v.moved = append(v.moved, n)
+		if _, err := page(n); err != nil {
+			return
+		}
+		if parent := number(pointers[entry+1:]); parent > 0 && parent <= last {
+			if _, err := page(parent); err != nil {
+				return
+			}
 		}
 	}
 }
