@@ -625,6 +625,17 @@ func cleanupCases() []cleanupCase {
 		{"played, removal not settled", CleanupRemoving, nil, func(r *cleanupRig) {
 			r.exec(`INSERT INTO debrid_torrents(provider_id,info_hash,torrent_id,checked_at) VALUES('gone',?,?,1)`, r.hash, r.id)
 			r.claim("gone", purposeTrial, claimAcked, "not-cached", removeDue, r.id, r.hash)
+			r.exec(`UPDATE debrid_claims SET cleanup_due=? WHERE item_id=?`, far*1000, r.id)
+		}},
+		{"a removal that may have left, at any age", CleanupRemoving, nil, func(r *cleanupRig) {
+			r.claim("gone", purposeTrial, claimAcked, "not-cached", removeStarting, r.id, r.hash)
+		}},
+		{"a removal that never left, and its time is over", CleanupUsedBefore, nil, func(r *cleanupRig) {
+			r.claim("gone", purposeTrial, claimAcked, "not-cached", removeDue, r.id, r.hash)
+			r.exec(`UPDATE debrid_claims SET cleanup_due=1 WHERE item_id=?`, r.id)
+		}},
+		{"its time is over, but the add is not settled", CleanupOpenClaim, nil, func(r *cleanupRig) {
+			r.claim("gone", purposeTrial, claimAcked, "", removeDue, r.id, r.hash)
 		}},
 		{"played, Keep adopting", CleanupKept, nil, func(r *cleanupRig) {
 			r.exec(`INSERT INTO debrid_torrents(provider_id,info_hash,torrent_id,checked_at) VALUES('gone',?,?,1)`, r.hash, r.id)
