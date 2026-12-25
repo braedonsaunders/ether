@@ -335,13 +335,14 @@ func (c *connCap) signalLocked() {
 	c.freed = make(chan struct{})
 }
 
-// spare counts a connection that nobody waits for, if enough stay free beside
-// it. It has no part in the spacing of dials.
+// spare counts a connection that nobody waits for, if the host still sees one
+// less than it may. An idle one counts here: it is open. The connection has no
+// part in the spacing of dials.
 func (c *connCap) spare(addr string) (release func(), ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	lim, _ := c.limitLocked(addr)
-	if c.open[addr]+1 > lim-spareRoom || len(c.waiters[addr]) > 0 {
+	if c.open[addr]+1 > lim-1 || len(c.waiters[addr]) > 0 {
 		return nil, false
 	}
 	c.open[addr]++
@@ -704,15 +705,17 @@ func (g *hostGate) enter() {
 	}
 }
 
-// spare reports that a request nobody waits for would leave enough free places.
-func (g *hostGate) spare(addr string) bool {
+// spare calls take, before any other request can come, if enough places are
+// left to plays beside one that nobody waits for. A connection that is open
+// and idle is such a place.
+func (g *hostGate) spare(addr string, take func() bool) bool {
 	if g == nil {
-		return true
+		return take()
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	lim, _ := g.limit(addr)
-	return g.busy[addr]+1 <= lim-spareRoom && len(g.waiters[addr]) == 0 && g.foreground[addr] == 0
+	return g.busy[addr]+1 <= lim-spareRoom && len(g.waiters[addr]) == 0 && g.foreground[addr] == 0 && take()
 }
 
 func (g *hostGate) releaser(addr string) func() {

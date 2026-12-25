@@ -399,10 +399,13 @@ func TestSpareReadStaysAway(t *testing.T) {
 		},
 		"a compressed archive": func(r *spareRig, p Payload) { r.src.f.pl.Zip = &ZipMember{Method: 8} },
 		"three connections to the host": func(r *spareRig, p Payload) {
-			r.eng.limit.open[dialAddr(p.URL)] = 2
+			r.eng.limit.open[dialAddr(p.URL)] = 3
 		},
 		"seven connections to the service": func(r *spareRig, p Payload) {
-			r.eng.providerMedia.states[config.DebridTorBox].open = providerConnections - spareRoom
+			r.eng.providerMedia.states[config.DebridTorBox].open = providerConnections - 1
+		},
+		"seven requests to the service": func(r *spareRig, p Payload) {
+			r.eng.providerMedia.states[config.DebridTorBox].requests = providerConnections - spareRoom
 		},
 		"two requests to the host": func(r *spareRig, p Payload) { r.eng.gate.busy[dialAddr(p.URL)] = 2 },
 		"two requests in all":      func(r *spareRig, p Payload) { r.eng.mediaGate.busy[mediaBudget] = 2 },
@@ -570,6 +573,44 @@ func TestSpareReadFollowsNoRedirectToATroubledHost(t *testing.T) {
 		}
 		if r.eng.spare.paused(r.eng.mediaRoute(p.Provider).key, r.eng.now()) {
 			t.Errorf("troubled %v: spare reads pause", troubled)
+		}
+	}
+}
+
+// The host never sees its last connection opened by a spare read, and plays
+// keep two places beside it. An idle connection is a place that a play has.
+func TestSpareReadRoom(t *testing.T) {
+	const addr = "host.example:443"
+	for limit, room := range map[int][][2]int{ // {busy, idle} that leave room
+		1: {},
+		2: {},
+		4: {{0, 0}, {0, 1}, {0, 2}, {1, 0}, {1, 1}},
+		8: {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}, {1, 0}, {1, 1}, {1, 2}, {1, 3}, {1, 4}, {1, 5}, {2, 0}, {2, 1}, {2, 2}, {2, 3}, {2, 4},
+			{3, 0}, {3, 1}, {3, 2}, {3, 3}, {4, 0}, {4, 1}, {4, 2}, {5, 0}, {5, 1}},
+	} {
+		for busy := range limit + 1 {
+			for idle := range limit + 1 - busy {
+				c := newConnCap(limit)
+				e := &Engine{limit: c, gate: newHostGate(c), providerMedia: newProviderMediaBudget(), now: time.Now}
+				if busy+idle > 0 {
+					c.open[addr], e.gate.busy[addr] = busy+idle, busy
+				}
+				release, ok := e.takeSpare(addr, mediaRoute{})
+				if want := slices.Contains(room, [2]int{busy, idle}); ok != want {
+					t.Errorf("limit %d, %d busy and %d idle: %v, want %v", limit, busy, idle, ok, want)
+				}
+				if !ok {
+					continue
+				}
+				if c.open[addr] != busy+idle+1 || c.open[addr] >= limit {
+					t.Errorf("limit %d: %d connections of %d busy and %d idle", limit, c.open[addr], busy, idle)
+				}
+				release()
+				release() // once more changes nothing
+				if c.open[addr] != busy+idle {
+					t.Errorf("%d connections stay counted", c.open[addr])
+				}
+			}
 		}
 	}
 }

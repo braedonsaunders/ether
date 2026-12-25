@@ -35,8 +35,8 @@ const (
 	sparePause   = 5 * time.Minute        // after any failure, unless the service names more
 	// Nobody waits for a spare read, so it keeps to a longer time than a play would.
 	sparePauseLimit = 24 * time.Hour
-	// So many connections stay free beside a spare one: a play can open one
-	// more, and a hedge is still allowed.
+	// So many places stay with the plays beside a spare read: a play can send
+	// one more request, and a hedge.
 	spareRoom = 2
 	// TorBox spaces the requests to a host after so many in a minute, and shuts
 	// everybody out for an hour after too many. Half of the free ones stay.
@@ -118,6 +118,20 @@ type spareLease struct {
 	ends []func()
 }
 
+// take keeps what get returns until the end. Between the two nothing can end
+// the lease.
+func (l *spareLease) take(get func() (release func(), ok bool)) (release func(), ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.over {
+		return nil, false
+	}
+	if release, ok = get(); ok {
+		l.ends = append(l.ends, release)
+	}
+	return release, ok
+}
+
 // keep has done called at the end, or at once if that has come.
 func (l *spareLease) keep(done func()) bool {
 	l.mu.Lock()
@@ -165,14 +179,14 @@ func (e *Engine) dialSpare(next dialFunc) dialFunc {
 			return nil, errSpeedDialBusy
 		}
 		route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
-		release, ok := e.takeSpare(safefetch.OriginalDialAddress(ctx, addr), route)
+		release, ok := l.take(func() (func(), bool) { return e.takeSpare(safefetch.OriginalDialAddress(ctx, addr), route) })
 		if !ok {
 			l.end()
 			return nil, errSpeedDialBusy
 		}
 		// The transport may go on with a dial whose request has ended.
 		ctx, cancel := context.WithCancel(ctx)
-		if !l.keep(func() { cancel(); release() }) {
+		if !l.keep(cancel) {
 			return nil, context.Canceled
 		}
 		conn, err := next(ctx, network, addr)
@@ -191,16 +205,19 @@ func (e *Engine) dialSpare(next dialFunc) dialFunc {
 
 // takeSpare takes a place for one connection to addr.
 func (e *Engine) takeSpare(addr string, route mediaRoute) (release func(), ok bool) {
-	if !e.gate.spare(addr) || !e.mediaGate.spare(mediaBudget) {
-		return nil, false
-	}
-	host, ok := e.limit.spare(addr)
+	var host, provider func()
+	ok = e.mediaGate.spare(mediaBudget, func() bool {
+		return e.gate.spare(addr, func() bool {
+			if host, ok = e.limit.spare(addr); !ok {
+				return false
+			}
+			if provider, ok = e.providerMedia.spare(route); !ok {
+				host()
+			}
+			return ok
+		})
+	})
 	if !ok {
-		return nil, false
-	}
-	provider, ok := e.providerMedia.spare(route)
-	if !ok {
-		host()
 		return nil, false
 	}
 	return sync.OnceFunc(func() { host(); provider() }), true

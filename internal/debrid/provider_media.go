@@ -252,8 +252,8 @@ func (e *Engine) wrapProviderDial(next dialFunc) dialFunc {
 }
 
 // spare counts a connection that nobody waits for, if the service has refused
-// none lately and enough stay free beside it. The first try after a refusal
-// belongs to a play.
+// none lately and has room as in connCap.spare and hostGate.spare. The first
+// try after a refusal belongs to a play.
 func (b *providerMediaBudget) spare(route mediaRoute) (release func(), ok bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -261,7 +261,7 @@ func (b *providerMediaBudget) spare(route mediaRoute) (release func(), ok bool) 
 	if s == nil {
 		return func() {}, true // no other connection to stay away from
 	}
-	if !s.retryAt.IsZero() || s.probing || time.Now().Before(s.paceUntil) || s.open+1 > providerConnections-spareRoom {
+	if !s.retryAt.IsZero() || s.probing || time.Now().Before(s.paceUntil) || s.open+1 > providerConnections-1 || s.requests+1 > providerConnections-spareRoom {
 		return nil, false
 	}
 	s.open++
