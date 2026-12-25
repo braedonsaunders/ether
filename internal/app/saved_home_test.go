@@ -152,7 +152,7 @@ func TestFirstPlexHomeAfterAStartHoldsTheLimitsOfNow(t *testing.T) {
 			}
 		}
 	})
-	watched := map[string]bool{} // by the owner
+	watched := map[string]bool{}                                                            // by the owner
 	gone := map[string]map[int]bool{"owner": {}, "viewer": {}, "limited": {}, "shared": {}} // which films they may not see any more
 	for _, tc := range []struct {
 		name   string
