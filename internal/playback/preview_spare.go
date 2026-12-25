@@ -206,11 +206,11 @@ func (m *Manager) isWell(s *session, service string, now time.Time) bool {
 	g := s.current()
 	var delivery core.SourceDelivery
 	var film float64
-	var elsewhere, measured bool
+	var elsewhere bool
 	if g != nil {
 		src, ok := g.src.(core.SpareReader)
 		elsewhere = !ok || src.SpareService() != service
-		delivery, film, measured = g.sourceSpeed()
+		delivery, film, _ = g.sourceSpeed()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -233,7 +233,7 @@ func (m *Manager) isWell(s *session, service string, now time.Time) bool {
 		return false
 	}
 	// A player that reads from the service itself has bytes nobody here can see.
-	if s.mediaBytes.Load() == 0 || s.redirect.pending() || s.redirect.delivered() {
+	if s.mediaBytes.Load() == 0 || s.redirect.delivered() {
 		return false
 	}
 	if output == nil && s.decision != core.DecisionDirectPlay && s.viewerState != "paused" {
@@ -251,7 +251,7 @@ func (m *Manager) isWell(s *session, service string, now time.Time) bool {
 	}
 	s.speedMu.Lock()
 	defer s.speedMu.Unlock()
-	if silent && measured && !s.sourceIsFast(now, delivery, film) {
+	if silent && !s.sourceIsFast(now, delivery, film) {
 		return false
 	}
 	if read := g.reads.oldest(now); read != nil {

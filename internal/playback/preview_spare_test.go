@@ -534,7 +534,14 @@ func TestSparePreviewInput(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h, src, s, _, input := open(t)
 			c.change(h, src, s)
+			began := time.Now()
 			_, done, asked, err := h.m.SparePreviewInput(t.Context(), input, 4*time.Second)
+			if took := time.Since(began); took > 10*time.Second {
+				t.Errorf("ends after %v", took)
+			}
+			if asked && h.m.sparePace.last.Before(began) {
+				t.Error("the next request need not wait")
+			}
 			if asked != c.asked || !errors.Is(err, c.err) || (err == nil) != (c.err == nil) {
 				t.Errorf("asked %v, %v; want %v, %v", asked, err, c.asked, c.err)
 			}
