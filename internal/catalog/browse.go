@@ -260,6 +260,11 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		conditionFilter.IncludeCollectionNames = nil
 	}
 	sqliteLabelledMoviePage := c.useSQLiteLabelledMoviePage(ctx, q)
+	if sqliteLabelledMoviePage && core.BoundedItemTotals(ctx) {
+		if sqliteLabelledMoviePage, err = c.hasFewLabelledMovies(ctx, q.Filter); err != nil {
+			return core.Page{}, err
+		}
+	}
 	if sqliteLabelledMoviePage {
 		conditionFilter.IncludeCollectionNames, conditionFilter.ExcludeCollectionNames = nil, nil
 	}
@@ -300,7 +305,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 				pageCacheable = false
 			}
 		}
-	case boundedTotal:
+	case boundedTotal && !sqliteLabelledMoviePage:
 		total, totalExact, err = c.tallyTotal(ctx, q.Filter, where, args)
 		if err == nil && !totalExact {
 			if store.DialectOf(c.db) == store.Postgres && conditionFilter.Type == core.TypeMovie && len(conditionFilter.Genres) == 1 && studioSource == "" {
@@ -2452,36 +2457,44 @@ const jumpBarRecountEvery = 2 * time.Second
 // facetCountSQL counts a facet's values directly over the titles base
 // admits.
 func (c *Catalog) facetCountSQL(facet, base string) (string, error) {
+	return c.facetCountFrom(facet, " FROM catalog_titles t", base, func(table, alias string) string {
+		return " FROM " + table + " " + alias + " JOIN catalog_titles t ON t.key=" + alias + ".key"
+	})
+}
+
+// facetCountFrom counts over the titles of from. with adds the table that
+// holds a facet's values, by title key.
+func (c *Catalog) facetCountFrom(facet, from, base string, with func(table, alias string) string) (string, error) {
 	var q string
 	switch facet {
 	case "tag":
-		q = `SELECT g.tag, COUNT(*) FROM catalog_owner_tags g JOIN catalog_titles t ON t.key=g.key WHERE ` + base + ` GROUP BY g.tag ORDER BY COUNT(*) DESC,g.tag ASC LIMIT 200`
+		q = `SELECT g.tag, COUNT(*)` + with("catalog_owner_tags", "g") + ` WHERE ` + base + ` GROUP BY g.tag ORDER BY COUNT(*) DESC,g.tag ASC LIMIT 200`
 	case "language":
-		q = `SELECT t.language,COUNT(*) FROM catalog_titles t WHERE ` + base + ` AND t.language<>'' GROUP BY t.language ORDER BY COUNT(*) DESC,t.language ASC LIMIT 200`
+		q = `SELECT t.language,COUNT(*)` + from + ` WHERE ` + base + ` AND t.language<>'' GROUP BY t.language ORDER BY COUNT(*) DESC,t.language ASC LIMIT 200`
 	case "genre":
-		q = `SELECT g.genre, COUNT(*) FROM catalog_genres g JOIN catalog_titles t ON t.key=g.key WHERE ` + base + ` AND g.genre<>'' GROUP BY g.genre ORDER BY COUNT(*) DESC, g.genre ASC`
+		q = `SELECT g.genre, COUNT(*)` + with("catalog_genres", "g") + ` WHERE ` + base + ` AND g.genre<>'' GROUP BY g.genre ORDER BY COUNT(*) DESC, g.genre ASC`
 	case "studio":
-		q = `SELECT s.studio, COUNT(*) FROM catalog_studios s JOIN catalog_titles t ON t.key=s.key WHERE ` + base + ` AND s.studio<>'' GROUP BY s.studio ORDER BY COUNT(*) DESC, s.studio ASC LIMIT 200`
+		q = `SELECT s.studio, COUNT(*)` + with("catalog_studios", "s") + ` WHERE ` + base + ` AND s.studio<>'' GROUP BY s.studio ORDER BY COUNT(*) DESC, s.studio ASC LIMIT 200`
 	case "country":
-		q = `SELECT co.country, COUNT(*) FROM catalog_countries co JOIN catalog_titles t ON t.key=co.key WHERE ` + base + ` AND co.country<>'' GROUP BY co.country ORDER BY COUNT(*) DESC, co.country ASC LIMIT 200`
+		q = `SELECT co.country, COUNT(*)` + with("catalog_countries", "co") + ` WHERE ` + base + ` AND co.country<>'' GROUP BY co.country ORDER BY COUNT(*) DESC, co.country ASC LIMIT 200`
 	case "studioAll":
 		// Every studio, for clients that list and resolve them all.
-		q = `SELECT s.studio, COUNT(*) FROM catalog_studios s JOIN catalog_titles t ON t.key=s.key WHERE ` + base + ` AND s.studio<>'' GROUP BY s.studio ORDER BY s.studio ASC`
+		q = `SELECT s.studio, COUNT(*)` + with("catalog_studios", "s") + ` WHERE ` + base + ` AND s.studio<>'' GROUP BY s.studio ORDER BY s.studio ASC`
 	case "countryAll":
-		q = `SELECT co.country, COUNT(*) FROM catalog_countries co JOIN catalog_titles t ON t.key=co.key WHERE ` + base + ` AND co.country<>'' GROUP BY co.country ORDER BY co.country ASC`
+		q = `SELECT co.country, COUNT(*)` + with("catalog_countries", "co") + ` WHERE ` + base + ` AND co.country<>'' GROUP BY co.country ORDER BY co.country ASC`
 	case "year":
-		q = `SELECT CAST(t.year AS TEXT), COUNT(*) FROM catalog_titles t WHERE ` + base + ` AND t.year>0 GROUP BY t.year ORDER BY t.year DESC`
+		q = `SELECT CAST(t.year AS TEXT), COUNT(*)` + from + ` WHERE ` + base + ` AND t.year>0 GROUP BY t.year ORDER BY t.year DESC`
 	case "decade":
-		q = `SELECT CAST((t.year/10)*10 AS TEXT), COUNT(*) FROM catalog_titles t WHERE ` + base + ` AND t.year>0 GROUP BY (t.year/10)*10 ORDER BY (t.year/10)*10 DESC`
+		q = `SELECT CAST((t.year/10)*10 AS TEXT), COUNT(*)` + from + ` WHERE ` + base + ` AND t.year>0 GROUP BY (t.year/10)*10 ORDER BY (t.year/10)*10 DESC`
 	case "keyword":
-		q = `SELECT k.keyword, COUNT(*) FROM catalog_keywords k JOIN catalog_titles t ON t.key=k.key WHERE ` + base + ` GROUP BY k.keyword ORDER BY COUNT(*) DESC, k.keyword ASC LIMIT 200`
+		q = `SELECT k.keyword, COUNT(*)` + with("catalog_keywords", "k") + ` WHERE ` + base + ` GROUP BY k.keyword ORDER BY COUNT(*) DESC, k.keyword ASC LIMIT 200`
 	case "contentRating":
-		q = `SELECT t.content_rating, COUNT(*) FROM catalog_titles t WHERE ` + base + ` AND t.content_rating<>'' GROUP BY t.content_rating ORDER BY MIN(t.content_rating_rank) ASC, t.content_rating ASC`
+		q = `SELECT t.content_rating, COUNT(*)` + from + ` WHERE ` + base + ` AND t.content_rating<>'' GROUP BY t.content_rating ORDER BY MIN(t.content_rating_rank) ASC, t.content_rating ASC`
 	case "contentRatingLevel":
 		// Titles per contentrating.Level ("0" is unrated), mildest first.
-		q = `SELECT CAST(t.content_rating_rank AS TEXT), COUNT(*) FROM catalog_titles t WHERE ` + base + ` GROUP BY t.content_rating_rank ORDER BY t.content_rating_rank ASC`
+		q = `SELECT CAST(t.content_rating_rank AS TEXT), COUNT(*)` + from + ` WHERE ` + base + ` GROUP BY t.content_rating_rank ORDER BY t.content_rating_rank ASC`
 	case "firstCharacter":
-		q = `SELECT ` + c.firstCharacterBucket("t") + `, COUNT(*) FROM catalog_titles t WHERE ` + base + ` GROUP BY 1 ORDER BY 1 ASC`
+		q = `SELECT ` + c.firstCharacterBucket("t") + `, COUNT(*)` + from + ` WHERE ` + base + ` GROUP BY 1 ORDER BY 1 ASC`
 	default:
 		return "", fmt.Errorf("catalog: unknown facet %q", facet)
 	}
@@ -2518,7 +2531,19 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 		} else if ok {
 			tallied = values
 		}
-		q, err = c.facetCountSQL(facet, base)
+		scope, labelled, err := c.sqliteLabelledFacetScope(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		if labelled {
+			args = scope.args
+			q, err = c.facetCountFrom(facet, scope.from, strings.TrimPrefix(scope.where, " WHERE "), func(table, alias string) string {
+				return scope.from + " CROSS JOIN " + table + " " + alias + " ON " + alias + ".key=t.key"
+			})
+			q = scope.with + " " + q
+		} else {
+			q, err = c.facetCountSQL(facet, base)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2533,7 +2558,9 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 		return v, true, nil
 	}
 	if tallied == nil {
-		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), q, args...)
+		rows, err := readSQLiteMovieLabels(q, func(q string) (*store.ReadRows, error) {
+			return store.QueryRead(ctx, c.metadataReader(ctx), q, args...)
+		})
 		if err != nil {
 			return nil, err
 		}

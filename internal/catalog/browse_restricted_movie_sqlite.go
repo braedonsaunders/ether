@@ -38,7 +38,50 @@ func (c *Catalog) useSQLiteLabelledMoviePage(ctx context.Context, q core.BrowseQ
 		f.IncludeKeys == nil && f.CollectionMembers == 0 && !ownedLibrarySource(f) && !hasRestrictedCatalogueSources(f.CatalogueSources) &&
 		!f.LocalOnly && !f.LocalFileAdded && f.Topic == "" && q.AfterKey == 0 && !q.SortLastViewed &&
 		q.Sort != core.SortUpdated && len(q.SortTerms) == 0 && q.ListRows == nil &&
-		!(q.NoTotal && q.CheapTotal) && !core.BoundedItemTotals(ctx)
+		!(q.NoTotal && q.CheapTotal)
+}
+
+// fewLabelledMovies is the most titles with a label a page with a capped total
+// goes through one by one. Such a page stops at the first matches, so a label
+// on much of the library is cheaper found on the way; one on a few titles
+// would send it through every film there is.
+const fewLabelledMovies = 20_000
+
+func (c *Catalog) hasFewLabelledMovies(ctx context.Context, f core.Filter) (bool, error) {
+	ctes, args := c.sqliteMovieLabelPostings("movie_allow", f.IncludeCollectionNames)
+	names, nameArgs := sqliteMovieLabelKeys(f.IncludeCollectionNames, c.indexedBy(sqliteMovieLabelNameIndex), "t.type='movie' AND t.adult=0", nil)
+	marked := "SELECT key FROM movie_allow_tags UNION ALL " + names
+	if c.ownerCollectionLabels {
+		marked += " UNION ALL SELECT key FROM movie_allow_members"
+	}
+	query := "WITH " + strings.ReplaceAll(ctes, " AS MATERIALIZED ", " AS NOT MATERIALIZED ") +
+		" SELECT COUNT(*) FROM (SELECT 1 FROM (" + marked + ") LIMIT ?)"
+	args = append(append(args, nameArgs...), fewLabelledMovies+1)
+	marks, err := readSQLiteMovieLabels(query, func(query string) (int, error) {
+		var count int
+		err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), query, args, &count)
+		return count, err
+	})
+	return marks <= fewLabelledMovies, err
+}
+
+// sqliteLabelledFacetScope starts a facet of a share limited to labels from the
+// films that carry one. ok is false when the filter has no such start.
+func (c *Catalog) sqliteLabelledFacetScope(ctx context.Context, f core.Filter) (scope sqliteLabelledMovies, ok bool, err error) {
+	// Apps read their facets LocalOnly. That chooses how a page is read; a
+	// count has the same titles either way.
+	page := core.BrowseQuery{Filter: f}
+	page.Filter.LocalOnly = false
+	if !c.useSQLiteLabelledMoviePage(ctx, page) || c.browseIndexHint(f) != "" {
+		return scope, false, nil
+	}
+	rest, now := f, c.now().Unix()
+	rest.IncludeCollectionNames, rest.ExcludeCollectionNames = nil, nil
+	conds, args, err := c.browseConditions(ctx, rest, false, browseAllTiers, c.config(), now, false, false, nil)
+	if err != nil {
+		return scope, false, err
+	}
+	return c.sqliteMovieLabelScope(f, strings.Join(conds, " AND "), args, now), true, nil
 }
 
 type sqliteLabelledMovies struct {
