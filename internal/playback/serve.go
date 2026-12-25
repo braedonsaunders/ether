@@ -533,6 +533,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		}
 		srcpos += n
 		if n > 0 {
+			g.served(srcpos-n, srcpos, refusals.tries > 0)
 			refusals.progress()
 		}
 		if werr != nil {
@@ -622,6 +623,22 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			if errors.Is(rerr, debrid.ErrProviderMediaRefused) {
 				boundedDirect = true
 			}
+			if errors.Is(rerr, debrid.ErrRateLimited) {
+				refusals.since = g.refused(srcpos, m.now())
+			}
+			refusals.limit = maxRefusalWait
+			if s.mediaBytes.Load() == 0 {
+				// The player has no buffer yet, and somebody looks at a spinner.
+				refusals.limit = core.PlayerRefusalWait
+			}
+			wait, waits := refusals.allows(m.now(), rerr)
+			if waits && !g.looksForAnother(m.now()) {
+				m.noteRefusalWait(s, g, rerr, wait)
+				if m.outlast(ctx, s, g, &refusals, wait) {
+					continue
+				}
+				return errEndResponse
+			}
 			reason := "source read failed during direct play"
 			if usenetFull {
 				reason = OwnerError(rerr)
@@ -641,6 +658,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 					m.emitSessionFailed(s, nil, "delivery", rerr)
 					return rerr
 				}
+				// The look for another copy took a part of the wait.
 				if wait, ok := refusals.allows(m.now(), rerr); ok && ctx.Err() == nil {
 					m.noteRefusalWait(s, g, rerr, wait)
 					if m.outlast(ctx, s, g, &refusals, wait) {

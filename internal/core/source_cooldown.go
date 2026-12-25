@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// PlayerRefusalWait is how long a playing film waits for a source that refuses
-// before it ends or goes on elsewhere.
+// PlayerRefusalWait is a refusal that a player's buffer usually covers. A film
+// may begin when the source serves again within it.
 const PlayerRefusalWait = 25 * time.Second
 
 // SourceCooldownError carries a safe internal deadline and the account label.

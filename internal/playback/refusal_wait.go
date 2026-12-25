@@ -11,22 +11,67 @@ import (
 
 // A server that asks Ether to come back at a named time still has the film.
 // Another copy is looked for at once, but when there is none the film goes on
-// from the player's buffer and the read is made again after that time. An
-// encoder's input gives up after 30 seconds of silence, so the wait is
-// shorter.
+// from the player's buffer and the read is made again after that time.
 const (
-	maxRefusalWait  = core.PlayerRefusalWait
-	maxRefusalTries = 3
+	// maxRefusalWait outlasts a lockout of nearly a minute without a time: a
+	// server that names none is asked again after 30 and after 60 seconds.
+	maxRefusalWait = 75 * time.Second
+	// An encoder's input gives up after 30 seconds of silence.
+	maxEncoderRefusalWait = core.PlayerRefusalWait
+	// After a few short waits the server is asked more rarely.
+	quickRefusalTries = 3
+	refusalRest       = 5 * time.Second
+	// A look for another copy opens all that failed before once more.
+	refusalLookAgain = 30 * time.Second
 )
 
-// refusalWait bounds the waits of one response. Bytes that arrive start it
-// anew.
+// refusalWait bounds the waits of one response, from the first refusal on.
+// Bytes that arrive start it anew.
 type refusalWait struct {
-	waited time.Duration
-	tries  int
+	limit time.Duration
+	since time.Time
+	tries int
 }
 
-func (w *refusalWait) progress() { *w = refusalWait{} }
+func (w *refusalWait) progress() { *w = refusalWait{limit: w.limit} }
+
+// looksForAnother reports whether it is time to look for another copy, once for
+// all who read this one. A player that gives up on a quiet response asks again soon.
+func (g *generation) looksForAnother(now time.Time) bool {
+	looked := g.refusalLooked.Load()
+	return (looked == 0 || now.UnixNano()-looked >= int64(refusalLookAgain)) && g.refusalLooked.CompareAndSwap(looked, now.UnixNano())
+}
+
+// refusal is the place where a copy's server refused, and since when. It belongs to the
+// copy: a player that gives up on a quiet response asks again, often from a place that
+// is still here, and gets no new time by that.
+type refusal struct {
+	at          int64
+	since, last time.Time
+}
+
+// refused notes a refusal at an offset and returns when the first of them was.
+func (g *generation) refused(at int64, now time.Time) time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if r := &g.refusal; r.since.IsZero() || now.Sub(r.last) > maxRefusalWait {
+		*r = refusal{at: at, since: now}
+	} else {
+		r.at = max(r.at, at)
+	}
+	g.refusal.last = now
+	return g.refusal.since
+}
+
+// served ends the refusal when the bytes at its place have arrived, or when a response
+// that was refused itself gets any: a player reads several places at once and drops some.
+func (g *generation) served(start, end int64, wasRefused bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if wasRefused || start <= g.refusal.at && g.refusal.at < end {
+		g.refusal = refusal{}
+	}
+}
 
 // allows returns how long to wait before the source may be read again.
 func (w *refusalWait) allows(now time.Time, err error) (time.Duration, bool) {
@@ -34,8 +79,14 @@ func (w *refusalWait) allows(now time.Time, err error) (time.Duration, bool) {
 	if until.IsZero() || !errors.Is(err, debrid.ErrRateLimited) || errors.Is(err, debrid.ErrProviderMediaRefused) || permanentSourceFailure(err) {
 		return 0, false
 	}
+	if w.since.IsZero() {
+		w.since = now
+	}
 	wait := max(0, until.Sub(now))
-	if w.tries >= maxRefusalTries || w.waited+wait > maxRefusalWait {
+	if w.tries >= quickRefusalTries {
+		wait = max(wait, refusalRest)
+	}
+	if now.Add(wait).Sub(w.since) > w.limit {
 		return 0, false
 	}
 	return wait, true
@@ -45,8 +96,13 @@ func (w *refusalWait) allows(now time.Time, err error) (time.Duration, bool) {
 // has left or another copy has taken over.
 func (m *Manager) outlast(ctx context.Context, s *session, g *generation, w *refusalWait, wait time.Duration) bool {
 	defer core.SourceWaits(ctx)()
-	w.waited += wait
 	w.tries++
+	// A short read failure before the refusal may have armed limitDirectRetry,
+	// which ends the film after 25 seconds without bytes. This wait has its own end.
+	g.mu.Lock()
+	g.retryEpoch++
+	g.retryPending = false
+	g.mu.Unlock()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	var stopped, retired <-chan struct{}
@@ -105,7 +161,7 @@ func (m *Manager) noteRefusalWait(s *session, g *generation, err error, wait tim
 // without one the encoder gets its next bytes after the wait.
 func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generation, start, length int64) (written int64, rerr, werr error) {
 	s := g.sess
-	var refusals refusalWait
+	refusals := refusalWait{limit: maxEncoderRefusalWait}
 	for {
 		n, rerr, werr := w(ctx, g, start+written, length-written)
 		written += n
@@ -120,9 +176,11 @@ func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generatio
 			m.noteEncoderReadFailure(ctx, g, start+written, rerr)
 			return written, rerr, nil
 		}
-		g.noteReadFailure(rerr)
 		m.noteRefusalWait(s, g, rerr, wait)
-		m.backgroundFailover(s, g, g.timeMapSnapshot().TimeAt(start+written))
+		if g.looksForAnother(m.now()) {
+			g.noteReadFailure(rerr)
+			m.backgroundFailover(s, g, g.timeMapSnapshot().TimeAt(start+written))
+		}
 		if !m.outlast(ctx, s, g, &refusals, wait) {
 			return written, rerr, nil
 		}

@@ -3,6 +3,7 @@ package playback
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -107,8 +108,7 @@ func TestRefusalThatIsNotWaitedOut(t *testing.T) {
 		wait   time.Duration
 	}{
 		{"another copy", 2, 1, 5 * time.Second},
-		{"too long", 1, 1, time.Minute},
-		{"no end", 1, 1000, time.Millisecond},
+		{"too long", 1, 1, 2 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newRefusal(t, tc.copies, tc.times, tc.wait)
@@ -123,10 +123,148 @@ func TestRefusalThatIsNotWaitedOut(t *testing.T) {
 			if c.alive() != (tc.copies > 1) {
 				t.Fatalf("session alive=%v", c.alive())
 			}
-			if tries := c.refused.Load(); tries > maxRefusalTries+1 {
+			if tries := c.refused.Load(); tries > quickRefusalTries+1 {
 				t.Fatalf("asked %d times", tries)
 			}
 		})
+	}
+}
+
+// A server that refuses again and again: how often it is asked, how often another copy
+// is looked for, and when the film ends or goes on.
+func TestRefusalWaitsHaveAnEnd(t *testing.T) {
+	const unnamed = 30 * time.Second // Ether asks such a server again after this
+	for _, tc := range []struct {
+		name          string
+		limit         time.Duration
+		over          time.Duration // the lockout
+		each          time.Duration // the time that is named, or assumed
+		look          time.Duration // what a look for another copy takes
+		goesOn        bool
+		asked, looked int
+	}{
+		{"59 s without a time", maxRefusalWait, 59 * time.Second, unnamed, 0, true, 3, 2},
+		{"61 s without a time", maxRefusalWait, 61 * time.Second, unnamed, 0, false, 3, 2},
+		{"a minute named", maxRefusalWait, time.Minute, time.Minute, 0, true, 2, 1},
+		{"5 s named, always", maxRefusalWait, time.Hour, 5 * time.Second, 0, false, 16, 3},
+		{"at once, always", maxRefusalWait, time.Hour, 0, 0, false, 19, 3},
+		{"slow looks count too", maxRefusalWait, time.Hour, 5 * time.Second, 20 * time.Second, false, 6, 3},
+		{"a converter", maxEncoderRefusalWait, time.Hour, 5 * time.Second, 0, false, 6, 1},
+		{"a converter without a time", maxEncoderRefusalWait, time.Hour, unnamed, 0, false, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			began := time.Unix(1e9, 0)
+			now, asked, looked := began, 0, 0
+			g, w := new(generation), refusalWait{limit: tc.limit}
+			goesOn := false
+			for {
+				asked++
+				if goesOn = now.Sub(began) >= tc.over; goesOn {
+					break
+				}
+				refusal := &core.SourceCooldownError{Account: "fixture", Until: now.Add(tc.each), Cause: errRefusedFixture}
+				wait, waits := w.allows(now, refusal)
+				if waits && g.looksForAnother(now) {
+					looked++
+					now = now.Add(tc.look)
+					wait, waits = w.allows(now, refusal)
+				}
+				if !waits {
+					break
+				}
+				now = now.Add(wait)
+				w.tries++
+			}
+			if goesOn != tc.goesOn || asked != tc.asked || looked != tc.looked || now.Sub(began) > tc.limit+tc.look {
+				t.Errorf("goes on %v after %v, asked %d times, looked %d times", goesOn, now.Sub(began), asked, looked)
+			}
+		})
+	}
+}
+
+// Every look opens the copies that failed before once more.
+func TestRefusalLooksOnceForAnotherCopy(t *testing.T) {
+	c := newRefusal(t, 1, 3, 10*time.Millisecond)
+	c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionDirectPlay})
+	calls := func() int {
+		c.h.resolver.mu.Lock()
+		defer c.h.resolver.mu.Unlock()
+		return c.h.resolver.calls
+	}
+	resolved := calls()
+	var body bytes.Buffer
+	if err := c.h.m.streamClient(t.Context(), &body, c.s, 0, 200_000); err != nil || body.Len() != 200_000 {
+		t.Fatalf("%d bytes, %v", body.Len(), err)
+	}
+	if looks := calls() - resolved; looks != 1 || c.refused.Load() != 3 {
+		t.Fatalf("looked %d times for another copy during %d refusals", looks, c.refused.Load())
+	}
+}
+
+// A read that failed just before the refusal has armed the end of the film.
+func TestRefusalWaitHasItsOwnEnd(t *testing.T) {
+	c := newRefusal(t, 1, 1, 400*time.Millisecond)
+	c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionDirectPlay})
+	c.h.m.limitDirectRetryAfter(c.s, c.g, 0, 100*time.Millisecond)
+	var body bytes.Buffer
+	if err := c.h.m.streamClient(t.Context(), &body, c.s, 119_000, 81_000); err != nil || body.Len() != 81_000 || !c.alive() {
+		t.Fatalf("%d bytes, %v, alive=%v", body.Len(), err, c.alive())
+	}
+}
+
+// An app gives up on a quiet response and asks again, from a place that is still here.
+// That gives the copy no new time: the film ends once, with its message.
+func TestRefusalEndsForAnAppThatAsksAgain(t *testing.T) {
+	c := newRefusal(t, 1, 1000, 30*time.Second)
+	c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionDirectPlay})
+	for asked, waited := 1, time.Duration(0); ; asked, waited = asked+1, waited+20*time.Second {
+		ctx, leave := context.WithCancel(t.Context())
+		waits := false
+		ctx = core.WithSourceWait(ctx, func(waiting bool) {
+			if waiting {
+				waits = true
+				leave()
+			}
+		})
+		err := c.h.m.streamClient(ctx, io.Discard, c.s, 110_000, 90_000)
+		leave()
+		if !waits {
+			if waited != time.Minute || !errors.Is(err, errEndResponse) || c.alive() {
+				t.Fatalf("request %d after %v: %v, alive=%v", asked, waited, err, c.alive())
+			}
+			return
+		}
+		if !c.alive() || waited > time.Minute {
+			t.Fatalf("request %d after %v: alive=%v", asked, waited, c.alive())
+		}
+		c.h.clock.Advance(20 * time.Second)
+	}
+}
+
+// The app was refused at two places and dropped the later one. The film went on at the
+// first, so the next refusal is a new one.
+func TestRefusalOfADroppedPlaceIsOver(t *testing.T) {
+	c := newRefusal(t, 1, 2, 10*time.Millisecond)
+	c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionDirectPlay})
+	c.g.refused(199_000, c.h.clock.Now())
+	if err := c.h.m.streamClient(t.Context(), io.Discard, c.s, 110_000, 30_000); err != nil || !c.alive() {
+		t.Fatalf("%v, alive=%v", err, c.alive())
+	}
+	c.h.clock.Advance(70 * time.Second)
+	until := c.h.clock.Now().Add(6 * time.Second)
+	wait, ok := (&refusalWait{limit: maxRefusalWait, since: c.g.refused(120_000, c.h.clock.Now())}).allows(c.h.clock.Now(),
+		&core.SourceCooldownError{Account: "fixture", Until: until, Cause: errRefusedFixture})
+	if !ok || wait != 6*time.Second {
+		t.Fatalf("a new refusal may wait %v (%v)", wait, ok)
+	}
+}
+
+// Nothing of the film has been delivered: a refusal without a time ends it at once.
+func TestRefusalBeforeTheFirstPicture(t *testing.T) {
+	c := newRefusal(t, 1, 1, 30*time.Second)
+	c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionDirectPlay})
+	if err := c.h.m.streamClient(t.Context(), io.Discard, c.s, 120_000, 80_000); !errors.Is(err, errEndResponse) || c.alive() {
+		t.Fatalf("%v, alive=%v", err, c.alive())
 	}
 }
 
@@ -154,10 +292,11 @@ func TestEncoderInputOutlastsRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		times int32
+		wait  time.Duration
 		whole bool
-	}{{"short", 2, true}, {"no end", 1000, false}} {
+	}{{"short", 2, 100 * time.Millisecond, true}, {"too long", 1, time.Minute, false}} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newRefusal(t, 1, tc.times, 100*time.Millisecond)
+			c := newRefusal(t, 1, tc.times, tc.wait)
 			c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionTranscode})
 			r := httptest.NewRequest(http.MethodGet, c.h.m.urlFor(c.g), nil)
 			r.SetPathValue("session", c.s.id)
