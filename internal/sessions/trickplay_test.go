@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -141,32 +142,45 @@ func TestSessionSheetWithoutARequest(t *testing.T) {
 		}},
 	}
 	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}
+	pointed := func(at time.Duration) []core.TrickplayRequest {
+		return []core.TrickplayRequest{{Start: at * time.Second, Slots: 1, Pointed: true}, {Start: 200 * time.Second, Slots: 10, Pointed: true}}
+	}
 	for _, c := range []struct {
 		name    string
 		empty   bool
 		made    bool
+		slot    int
 		err     error
-		windows int
+		windows []core.TrickplayRequest
 	}{
-		{"nothing there", true, false, core.ErrNotAvailable, 1},
-		{"nothing there, only what is", true, true, core.ErrNotFound, 0},
-		{"some there", false, false, nil, 1},
-		{"some there, only what is", false, true, nil, 0},
+		{"nothing there", true, false, -1, core.ErrNotAvailable, []core.TrickplayRequest{{Start: 200 * time.Second, Slots: 10}}},
+		{"nothing there, only what is", true, true, 25, core.ErrNotFound, nil},
+		{"some there", false, false, -1, nil, []core.TrickplayRequest{{Start: 200 * time.Second, Slots: 10}}},
+		{"some there, only what is", false, true, -1, nil, nil},
+		{"somebody points at the first", true, false, 20, core.ErrNotAvailable, pointed(200)},
+		{"somebody points at the last", true, false, 29, core.ErrNotAvailable, pointed(290)},
+		{"a place before the sheet", true, false, 19, core.ErrNotAvailable, []core.TrickplayRequest{{Start: 200 * time.Second, Slots: 10}}},
+		{"a place after the sheet", true, false, 30, core.ErrNotAvailable, []core.TrickplayRequest{{Start: 200 * time.Second, Slots: 10}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			provider.ensured, provider.reads = nil, 1
 			if c.empty {
 				provider.reads = 0
 			}
-			sheet, err := b.SessionTrickplaySheet(t.Context(), access, "s", 8, 2, c.made, nil)
+			sheet, err := b.SessionTrickplaySheet(t.Context(), access, "s", 8, 2, c.made, c.slot, nil)
 			if !errors.Is(err, c.err) || err == nil && len(sheet.Body) == 0 {
 				t.Fatalf("%d bytes, %v, want %v", len(sheet.Body), err, c.err)
 			}
-			if len(provider.ensured) != c.windows {
-				t.Fatalf("asked for %d windows, want %d", len(provider.ensured), c.windows)
+			var windows []core.TrickplayRequest
+			for _, src := range provider.ensured {
+				windows = append(windows, *src.Request)
+			}
+			if !slices.Equal(windows, c.windows) {
+				t.Fatalf("asked for %+v, want %+v", windows, c.windows)
 			}
 		})
 	}
+	provider.ensured = nil
 	if offer, err := b.SessionTrickplayOffer(t.Context(), access, "s"); err != nil || !offer.OnDemand || len(provider.ensured) != 0 {
 		t.Fatalf("offer %+v, %v, %d windows", offer, err, len(provider.ensured))
 	}

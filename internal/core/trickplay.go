@@ -153,6 +153,9 @@ type TrickplayRequest struct {
 	Start      time.Duration
 	Slots      int
 	EarlyFrame bool // seek directly to missing cells for an interactive sheet
+	// Pointed is what somebody points at: with one slot just that cell, before
+	// all else, with more the rest of its sheet, until they point elsewhere.
+	Pointed bool
 }
 
 // BoundTrickplayRequest checks source eligibility and clips the final window.

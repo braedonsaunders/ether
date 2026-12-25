@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"maps"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -169,7 +170,13 @@ func (r *aheadRig) Run(ctx context.Context, cmd Command) error {
 			body = grayJPEG(r.t, 50)
 		}
 	}
-	return os.WriteFile(out, body, 0600)
+	var err error
+	for i, arg := range cmd.Args { // one run can make several
+		if filepath.IsAbs(arg) && filepath.Ext(arg) == filepath.Ext(out) && cmd.Args[max(0, i-1)] != "-i" {
+			err = errors.Join(err, os.WriteFile(arg, body, 0600))
+		}
+	}
+	return err
 }
 
 func grayJPEG(t *testing.T, y uint8) []byte {
@@ -1151,6 +1158,80 @@ func TestAheadLooksOnceWithoutAnyFrame(t *testing.T) {
 				t.Errorf("the asked frame works %v: %d looks, want 2, %d frames", works, got, len(r.frames("film")))
 			}
 		}
+	})
+}
+
+// The cell somebody points at is there after one frame, not after the sheet.
+func TestPointedThumbnailComesFirst(t *testing.T) {
+	point := func(r *aheadRig, src core.TrickplaySource, at, sheet int) {
+		src.Request = &core.TrickplayRequest{Start: time.Duration(at) * time.Second, Slots: 1, Pointed: true}
+		r.thumbs.RequestTrickplay(context.Background(), src)
+		src.Request = &core.TrickplayRequest{Start: time.Duration(sheet) * time.Second, Slots: 10, Pointed: true}
+		r.thumbs.RequestTrickplay(context.Background(), src)
+	}
+	there := func(r *aheadRig) []time.Duration {
+		synctest.Wait()
+		return slices.Sorted(maps.Keys(r.frames("film")))
+	}
+	sheet := seconds(480, 500, 510, 520, 530, 540, 550, 560, 570, 580, 590) // with the minute before
+	for _, at := range []int{500, 550, 590} {
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			src := r.source("film", time.Hour)
+			point(r, src, at, 500)
+			time.Sleep(r.slow)
+			if got := there(r); !slices.Equal(got, seconds(at)) {
+				t.Errorf("%d s: %v after one frame", at, got)
+			}
+			if state, _ := r.thumbs.TrickplayState("film", time.Hour); state.Revision == 0 || len(state.Slots) == 0 || !state.Generating {
+				t.Errorf("%d s: told of %+v", at, state)
+			}
+			time.Sleep(time.Minute)
+			if got := there(r); !slices.Equal(got, sheet) {
+				t.Errorf("%d s: %v in the end, want %v", at, got, sheet)
+			}
+		})
+	}
+	t.Run("then somewhere else", func(t *testing.T) {
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			src := r.source("film", time.Hour)
+			point(r, src, 590, 500)
+			time.Sleep(r.slow * 5 / 2) // the minute mark is there, four more are in work
+			point(r, src, 2000, 2000)
+			before := there(r)
+			time.Sleep(r.slow)
+			if got := there(r); !slices.Equal(got, append(before, 2000*time.Second)) {
+				t.Errorf("%v one frame after %v", got, before)
+			}
+			// One that is there already is no reason to stop.
+			point(r, src, 2000, 2000)
+			time.Sleep(time.Minute)
+			if got := there(r); len(got) != len(before)+11 || got[len(got)-1] != 2090*time.Second {
+				t.Errorf("%v in the end, %v before", got, before)
+			}
+		})
+	})
+	t.Run("before a sheet of another app, which is made too", func(t *testing.T) {
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			src := r.source("film", time.Hour)
+			for _, start := range []time.Duration{100 * time.Second, 300 * time.Second} {
+				src := src
+				src.Request = &core.TrickplayRequest{Start: start, Slots: 10}
+				r.thumbs.RequestTrickplay(context.Background(), src)
+			}
+			time.Sleep(r.slow / 2)
+			point(r, src, 2000, 2000)
+			for len(r.frames("film")[300*time.Second]) == 0 && r.thumbs.frameCount("film") < 40 {
+				time.Sleep(r.slow)
+				synctest.Wait()
+			}
+			if len(r.frames("film")[2000*time.Second]) == 0 {
+				t.Error("it had to wait for the second sheet")
+			}
+			time.Sleep(time.Minute)
+			if n := len(there(r)); n != 11+10+11 {
+				t.Errorf("%d frames in the end", n)
+			}
+		})
 	})
 }
 

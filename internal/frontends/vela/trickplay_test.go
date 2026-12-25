@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -133,15 +134,42 @@ type allSessions = frontend.Sessions
 type sheetReads struct {
 	allSessions
 	made []bool
+	slot []int
 }
 
 func (s *sheetReads) SessionTrickplayOffer(ctx context.Context, a frontend.SessionAccess, id string) (frontend.TrickplayOffer, error) {
 	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplayOffer(ctx, a, id)
 }
 
-func (s *sheetReads) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, id string, width, index int, made bool, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
-	s.made = append(s.made, made)
-	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplaySheet(ctx, a, id, width, index, made, unchanged)
+func (s *sheetReads) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, id string, width, index int, made bool, slot int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
+	s.made, s.slot = append(s.made, made), append(s.slot, slot)
+	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplaySheet(ctx, a, id, width, index, made, slot, unchanged)
+}
+
+// The thumbnail somebody points at is told at once, the others at intervals.
+func TestTrickplayPointedIsToldAtOnce(t *testing.T) {
+	now := time.Now()
+	key := func(revision uint64, slots ...byte) trickplayOfferKey {
+		return trickplayOfferKey{present: true, revision: revision, slots: base64.StdEncoding.EncodeToString(slots)}
+	}
+	for _, c := range []struct {
+		name      string
+		pointed   int
+		told, now trickplayOfferKey
+		want      bool
+	}{
+		{"it is there", 9, key(1, 1), key(2, 1, 2), true},
+		{"the first place", 0, key(1, 2), key(2, 3), true},
+		{"another one is there", 9, key(1, 1), key(2, 1, 4), false},
+		{"it was told, more is there", 9, key(2, 1, 2), key(3, 1, 6), false},
+		{"nobody points", -1, key(1), key(2, 1), false},
+		{"nothing is there", 9, key(1), key(2), false},
+	} {
+		s := &playSession{trickplayPointed: c.pointed + 1, trickplayPublished: c.told, trickplayCurrent: c.now, trickplayLastPublish: now}
+		if got := s.shouldPublishTrickplayLocked(true, true, now.Add(time.Second), time.Minute); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
 }
 
 func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
@@ -498,13 +526,13 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	// A sheet can be read without asking for what it lacks. It is the same one.
 	sheets := &sheetReads{allSessions: velaInst.host.Sessions}
 	velaInst.host.Sessions = sheets
-	for _, query := range []string{"", "?made=1"} {
+	for _, query := range []string{"", "?made=1", "?slot=2", "?slot=-2", "?made=1&slot=1"} {
 		if w := getSheet("tok-1", "dev-1", sheetURL+query, ""); w.Code != http.StatusOK || w.Header().Get("ETag") != etag2 {
 			t.Fatalf("%q: status=%d, ETag %s, want %s", query, w.Code, w.Header().Get("ETag"), etag2)
 		}
 	}
-	if !slices.Equal(sheets.made, []bool{false, true}) {
-		t.Fatalf("read with made = %v", sheets.made)
+	if !slices.Equal(sheets.made, []bool{false, true, false, false, true}) || !slices.Equal(sheets.slot, []int{-1, -1, 2, -1, 1}) {
+		t.Fatalf("read with made = %v, slot = %v", sheets.made, sheets.slot)
 	}
 	velaInst.host.Sessions = sheets.allSessions
 

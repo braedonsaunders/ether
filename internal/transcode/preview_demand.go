@@ -90,6 +90,27 @@ func (job *thumbJob) enqueuePreview(src core.TrickplaySource, interval time.Dura
 	}
 }
 
+// pointAt puts one cell before everything that waits. The rest of a sheet that
+// somebody pointed at before is given up, also when it is in work: it would
+// keep this one waiting for seconds.
+func (job *thumbJob) pointAt(src core.TrickplaySource) {
+	rest := func(other core.TrickplaySource) bool { return other.Request.Pointed && other.Request.Slots > 1 }
+	same := func(other core.TrickplaySource) bool {
+		return other.InputURL == src.InputURL && *other.Request == *src.Request
+	}
+	job.pending = slices.DeleteFunc(job.pending, func(other core.TrickplaySource) bool { return rest(other) || same(other) })
+	if !job.canceled {
+		if same(job.source) {
+			return
+		}
+		if rest(job.source) {
+			job.canceled = true
+			job.cancel()
+		}
+	}
+	job.pending = slices.Insert(job.pending, 0, src)
+}
+
 // takePreviewWindow drains a coalesced range without increasing the number
 // of cells in one extraction or losing the remaining range.
 func takePreviewWindow(pending []core.TrickplaySource, interval time.Duration) (core.TrickplaySource, []core.TrickplaySource) {
@@ -115,6 +136,9 @@ func (t *Thumbnails) previewSlots(duration time.Duration, req core.TrickplayRequ
 		return intervalSlots(duration, core.TrickplayCoarseInterval)
 	}
 	start := req.Start - req.Start%t.interval
+	if req.Pointed && req.Slots == 1 {
+		return []time.Duration{start}
+	}
 	last := start + time.Duration(req.Slots-1)*t.interval
 	end := last + min(t.interval, duration-last)
 	// Publish one frame per coarse bucket first so a sheet can render

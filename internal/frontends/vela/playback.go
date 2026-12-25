@@ -151,6 +151,7 @@ type playSession struct {
 	multiviewTile                            int
 	trickplayCurrent                         trickplayOfferKey
 	trickplayPublished                       trickplayOfferKey
+	trickplayPointed                         int // 1 + the slot somebody last asked for
 	trickplayLastPublish                     time.Time
 	trickplayGenerating                      bool
 	trickplayRefreshSeq, trickplayAppliedSeq uint64

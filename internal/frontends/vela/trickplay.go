@@ -74,6 +74,12 @@ func (k trickplayOfferKey) wire() object {
 	return wire
 }
 
+// has reports whether a slot has a frame of its own.
+func (k trickplayOfferKey) has(slot int) bool {
+	bits, err := base64.StdEncoding.DecodeString(k.slots)
+	return err == nil && slot/8 < len(bits) && bits[slot/8]>>(slot%8)&1 == 1
+}
+
 func (i *instance) trickplayPollEvery() time.Duration {
 	if i.trickplayPollInterval > 0 {
 		return i.trickplayPollInterval
@@ -119,6 +125,7 @@ func (s *playSession) resetTrickplayForSourceLocked() {
 	s.trickplayPublished = trickplayOfferKey{}
 	s.trickplayLastPublish = time.Time{}
 	s.trickplayGenerating = false
+	s.trickplayPointed = 0
 }
 
 func (s *playSession) shouldPublishTrickplayLocked(wasGenerating, generating bool, now time.Time, throttle time.Duration) bool {
@@ -129,6 +136,10 @@ func (s *playSession) shouldPublishTrickplayLocked(wasGenerating, generating boo
 		return true
 	}
 	if wasGenerating && !generating {
+		return true
+	}
+	// Somebody waits for this one.
+	if slot := s.trickplayPointed - 1; slot >= 0 && s.trickplayCurrent.has(slot) && !s.trickplayPublished.has(slot) {
 		return true
 	}
 	return s.trickplayLastPublish.IsZero() || now.Sub(s.trickplayLastPublish) >= throttle
@@ -251,9 +262,18 @@ func (i *instance) trickplaySheet(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusNotFound, "not-found", "trickplay_unavailable")
 		return
 	}
+	query := r.URL.Query()
+	made := query.Get("made") == "1"
+	slot, ok := parseNonNegativeDecimalInt(query.Get("slot"))
+	if !ok {
+		slot = -1
+	}
 	s.mu.Lock()
 	eligible := s.isTrickplayEligibleLocked()
 	sourceGen := s.source
+	if !made {
+		s.trickplayPointed = slot + 1
+	}
 	s.mu.Unlock()
 	if !eligible {
 		problem(w, http.StatusNotFound, "not-found", "trickplay_unavailable")
@@ -267,7 +287,7 @@ func (i *instance) trickplaySheet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	inm := r.Header.Values("If-None-Match")
 	var etag string
-	res, err := tp.SessionTrickplaySheet(r.Context(), i.access(r, v), id, width, index, r.URL.Query().Get("made") == "1", func(offer frontend.TrickplayOffer) bool {
+	res, err := tp.SessionTrickplaySheet(r.Context(), i.access(r, v), id, width, index, made, slot, func(offer frontend.TrickplayOffer) bool {
 		etag = trickplayETag(id, sourceGen, offer.Revision, offer.Width, index)
 		return etagHeaderMatches(inm, etag)
 	})

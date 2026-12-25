@@ -204,6 +204,11 @@ missing thumbnails and answers at once: with what the sheet has so far, or
 with `503 trickplay_pending` and `Retry-After` when that is nothing. The plan
 that follows tells of the new ones. The ETag is the same for both.
 
+With `slot=n` (without `made=1`) the thumbnail of place `n` of that sheet is
+made before the others, and a plan tells of it as soon as it is there. Add the
+place that the viewer points at. When they then ask for another place, the rest
+of the first sheet may not be made.
+
 ## Switching by bitrate
 
 Send a session command with the current source and seek generations and

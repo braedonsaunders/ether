@@ -300,7 +300,11 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 		return
 	}
 	if job := t.running[src.ReleaseID]; job != nil {
-		if t.demand {
+		if t.demand && src.Request.Pointed && src.Request.Slots == 1 {
+			if len(e.frames[src.Request.Start-src.Request.Start%t.interval]) == 0 {
+				job.pointAt(src)
+			}
+		} else if t.demand {
 			job.enqueuePreview(src, t.interval)
 		} else if job.canceled {
 			job.pending = []core.TrickplaySource{src}

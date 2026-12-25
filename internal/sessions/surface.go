@@ -430,7 +430,7 @@ func (s surface) SessionTrickplayOffer(ctx context.Context, a frontend.SessionAc
 	return tp.SessionTrickplayOffer(ctx, a, sessionID)
 }
 
-func (s surface) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, sessionID string, width, index int, made bool, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
+func (s surface) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, sessionID string, width, index int, made bool, slot int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
 	if a.Protocol != s.protocol {
 		return frontend.TrickplaySheetResult{}, core.ErrUnauthorized
 	}
@@ -438,7 +438,7 @@ func (s surface) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAc
 	if !ok {
 		return frontend.TrickplaySheetResult{}, core.ErrNotFound
 	}
-	return tp.SessionTrickplaySheet(ctx, a, sessionID, width, index, made, unchanged)
+	return tp.SessionTrickplaySheet(ctx, a, sessionID, width, index, made, slot, unchanged)
 }
 
 func (s surface) TrickplayAvailable(id string) bool {

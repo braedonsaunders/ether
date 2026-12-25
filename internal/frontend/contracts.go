@@ -2037,10 +2037,11 @@ type TrickplayTiles interface {
 // SessionTrickplay serves read-only trickplay metadata and JPEG sheets bound
 // strictly to one owning playback session. Reading a sheet asks for the
 // thumbnails it lacks when the offer says OnDemand, unless made is set: then it
-// has only what is there and costs the title's source nothing.
+// has only what is there and costs the title's source nothing. slot is the
+// place somebody points at, which is made first, or -1.
 type SessionTrickplay interface {
 	SessionTrickplayOffer(ctx context.Context, access SessionAccess, sessionID string) (TrickplayOffer, error)
-	SessionTrickplaySheet(ctx context.Context, access SessionAccess, sessionID string, width, index int, made bool, unchanged func(TrickplayOffer) bool) (TrickplaySheetResult, error)
+	SessionTrickplaySheet(ctx context.Context, access SessionAccess, sessionID string, width, index int, made bool, slot int, unchanged func(TrickplayOffer) bool) (TrickplaySheetResult, error)
 }
 
 // SessionAccess binds client operations to an authenticated viewer and surface.
