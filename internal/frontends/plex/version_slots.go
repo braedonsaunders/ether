@@ -389,8 +389,9 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 	// facts of all versions for the main Play action. A version they can play
 	// directly beats a better one they can't, so a listed 1080p release would
 	// be started instead of Auto's 4K. Equal facts leave the first row, Auto.
-	// A listed release therefore carries Auto's facts on those apps. Its title
-	// says what it is, and a pick of it plays the release itself.
+	// A listed release therefore carries Auto's facts on those apps, and so does
+	// a row whose file isn't known yet. The title says what the row is, and a
+	// pick of it plays that release.
 	var tvAuto struct {
 		known       bool
 		info, facts frontend.MediaInfo
@@ -415,7 +416,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		// own Play stays on Auto. HTML TV apps can't take that shape: a
 		// factless row keeps them from building MediaVersion.
 		listedChoice := isReleaseChoice(v.ID) && !htmlTV && (ps == nil || id != selected) && !autoFileRow(v)
-		tvOffer := tvAuto.known && isReleaseChoice(v.ID) && id != selected && !autoFileRow(v)
+		tvOffer := tvAuto.known && !v.Auto && id != selected && (isReleaseChoice(v.ID) && !autoFileRow(v) || placeholderSlot(v))
 		offered := v.Release
 		claimed := v.Info
 		appliedSlotProbe := false
@@ -509,7 +510,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 			v.Info, firstPlaceholderIndex = catalogueDetailEstimate(t, v.Info, v.Release.Info)
 		}
 		raw := v.Info
-		unbound := unboundPlexAlternative(v)
+		unbound := unboundPlexAlternative(v) && !tvOffer
 		file := libpath.DistinctMediaFile(displayPartFile(t, library, v), usedFiles)
 		if !streams && !mobileSummary && v.Info.Estimated {
 			// Older estimates may carry a planning rate without marking it
@@ -782,6 +783,10 @@ func applyCompactPlexVersionMenu(pr *Request, key frontend.RatingKey, media []mo
 	for i, entry := range entries {
 		m := &media[i]
 		v := entry.variant
+		if entry.asAuto {
+			m.Bitrate = media[0].Bitrate
+			m.Part[0].Bitrate = media[0].Part[0].Bitrate
+		}
 		if unboundPlexAlternative(v) {
 			rows[i] = quality.VersionMenuRow{Variant: v}
 			continue
@@ -812,10 +817,7 @@ func applyCompactPlexVersionMenu(pr *Request, key frontend.RatingKey, media []mo
 		if (v.Availability == "" || v.Availability == frontend.VersionFetch) && v.Release.GrantedLocalFile() {
 			v.Availability = frontend.VersionInstant
 		}
-		if entry.asAuto {
-			m.Bitrate = media[0].Bitrate
-			m.Part[0].Bitrate = media[0].Part[0].Bitrate
-		} else if !webPicker && m.Bitrate <= 0 {
+		if !entry.asAuto && !webPicker && m.Bitrate <= 0 {
 			if rate := fallbackPlexVersionBitrateKbps(v, entry.raw, resolution, m.Duration); rate > 0 {
 				m.Bitrate = rate
 				if len(m.Part) > 0 {

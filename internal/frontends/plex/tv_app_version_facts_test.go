@@ -188,19 +188,29 @@ func TestTVAppsOwnPlayStaysOnAuto(t *testing.T) {
 		auto, listed core.MediaInfo
 		release      core.Release
 		resolution   string
+		open         string // an ordinary row that has no file yet
 	}{
-		{"listed 1080p, Auto 4K", media4K, media1080p, release("Fight.Club.1999.1080p.WEB-DL.H264", 1080, 4<<30), "1080p"},
-		{"listed 4K, Auto 1080p", lesser, better, release("Fight.Club.1999.2160p.WEB-DL.HEVC", 2160, 50<<30), "2160p"},
-		{"no rate known for Auto", core.MediaInfo{Estimated: true, Container: "mkv", Streams: media4K.Streams[:1]}, media1080p, release("Fight.Club.1999.1080p.WEB-DL.H264", 1080, 4<<30), "1080p"},
-		{"listed release known by name only", media4K, core.MediaInfo{Estimated: true}, release("Fight.Club.1999.1080p.WEB-DL", 1080, 4<<30), "1080p"},
+		{"listed 1080p, Auto 4K", media4K, media1080p, release("Fight.Club.1999.1080p.WEB-DL.H264", 1080, 4<<30), "1080p", ""},
+		{"listed 4K, Auto 1080p", lesser, better, release("Fight.Club.1999.2160p.WEB-DL.HEVC", 2160, 50<<30), "2160p", ""},
+		{"no rate known for Auto", core.MediaInfo{Estimated: true, Container: "mkv", Streams: media4K.Streams[:1]}, media1080p, release("Fight.Club.1999.1080p.WEB-DL.H264", 1080, 4<<30), "1080p", ""},
+		{"an open 1080p row", media4K, core.MediaInfo{}, core.Release{Info: core.ReleaseInfo{Height: 1080}}, "1080p", core.VersionSelectorPrefix + "eyJrIjoicmVzb2x1dGlvbiIsImgiOjEwODB9"},
+		{"an open second copy", media4K, core.MediaInfo{}, core.Release{}, "", core.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUifQ"},
+		{"listed release known by name only", media4K, core.MediaInfo{Estimated: true}, release("Fight.Club.1999.1080p.WEB-DL", 1080, 4<<30), "1080p", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, pb := newVariantPlaybackFixture(t)
 			auto := core.ReleaseVariant{ID: "slot:auto", Label: "Auto", Auto: true, Info: tc.auto, Availability: core.VersionCached,
 				Release: core.Release{ID: "auto-release", Name: "Fight.Club.1999.BluRay", Size: tc.auto.Size}}
-			f.srv.setVariants(autoAndListed{testReleaseChoices{testEditions: testEditions{src: f.resolver}, choice: core.ReleaseVariant{
+			versions := autoAndListed{testReleaseChoices{testEditions: testEditions{src: f.resolver}, choice: core.ReleaseVariant{
 				ID: id, Label: "listed", Info: tc.listed, Availability: core.VersionCached, Release: tc.release,
-			}}, auto})
+			}}, []core.ReleaseVariant{auto}}
+			if tc.open != "" {
+				versions.choice = core.ReleaseVariant{}
+				row := core.ReleaseVariant{ID: tc.open, Release: tc.release, Info: core.MediaInfo{Estimated: true}}
+				row.Release.ID = row.ID
+				versions.rows = append(versions.rows, row)
+			}
+			f.srv.setVariants(versions)
 			f.srv.setTestPolicy(testReleaseChoicePolicy{})
 			path := "/library/metadata/" + fightClub.Key.String()
 			request := func(method, path string) *httptest.ResponseRecorder {
@@ -233,6 +243,9 @@ func TestTVAppsOwnPlayStaysOnAuto(t *testing.T) {
 				if title := titles[1]; !strings.Contains(title, tc.resolution) {
 					t.Errorf("%s: the listed release's title %q doesn't name its %s", stage.method, title, tc.resolution)
 				}
+			}
+			if tc.open != "" {
+				return
 			}
 			rec := request(http.MethodGet, "/video/:/transcode/universal/decision?path="+url.QueryEscape(path)+
 				"&mediaIndex=1&partIndex=0&protocol=dash&directPlay=1&directStream=1&hasMDE=1&session=tv-own-play")
@@ -268,7 +281,8 @@ func playFacts(t *testing.T, rec *httptest.ResponseRecorder) (facts, titles []st
 			for _, name := range []string{"id", "key", "file", "size", "selected"} {
 				delete(part, name)
 			}
-			for _, stream := range part["Stream"].([]any) {
+			streams, _ := part["Stream"].([]any)
+			for _, stream := range streams {
 				delete(stream.(map[string]any), "id")
 				delete(stream.(map[string]any), "key")
 			}
@@ -284,9 +298,119 @@ func playFacts(t *testing.T, rec *httptest.ResponseRecorder) (facts, titles []st
 
 type autoAndListed struct {
 	testReleaseChoices
-	auto core.ReleaseVariant
+	rows []core.ReleaseVariant
 }
 
 func (v autoAndListed) VersionSlots(context.Context, core.ResolveRequest, int, bool) ([]core.ReleaseVariant, error) {
-	return []core.ReleaseVariant{v.auto}, nil
+	return v.rows, nil
+}
+
+// The listed row shows Auto's tracks. A track chosen there means its language:
+// the played file gives that language, or the ordinary choice when it has none,
+// and never another language that happens to have the same number.
+func TestTVAppsTrackChosenOnListedReleaseKeepsItsLanguage(t *testing.T) {
+	const id = "listed-release"
+	tracks := func(languages ...string) []core.StreamInfo {
+		out := []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080}}
+		for _, kind := range []string{"audio", "subtitle"} {
+			for _, language := range languages {
+				st := core.StreamInfo{Type: kind, Index: len(out), Codec: "ac3", Channels: 6, Language: language}
+				if kind == "subtitle" {
+					st.Codec, st.Channels = "subrip", 0
+				}
+				out = append(out, st)
+			}
+		}
+		return out
+	}
+	var ordinaryTracks map[int]string // what the case without a choice plays
+	for _, tc := range []struct{ chosen, plays string }{{"", ""}, {"deu", "deu"}, {"fra", ""}, {"eng", "eng"}} {
+		t.Run("chosen "+tc.chosen, func(t *testing.T) {
+			f, pb := newVariantPlaybackFixture(t)
+			auto := core.MediaInfo{Container: "mkv", BitrateKbps: 9000, Duration: fightClub.Runtime, Streams: tracks("en", "fr", "de")}
+			pb.info = core.MediaInfo{Container: "mkv", BitrateKbps: 9000, Duration: fightClub.Runtime, Streams: tracks("de", "en")}
+			f.srv.setVariants(autoAndListed{testReleaseChoices{testEditions: testEditions{src: f.resolver}, choice: core.ReleaseVariant{
+				ID: id, Label: "listed", Availability: core.VersionCached, Release: core.Release{ID: id, Name: "Fight.Club.1999.1080p.WEB-DL", Size: 4 << 30},
+			}}, []core.ReleaseVariant{{ID: "slot:auto", Label: "Auto", Auto: true, Info: auto, Availability: core.VersionCached,
+				Release: core.Release{ID: "auto-release", Name: "Fight.Club.1999.1080p.BluRay"}}}})
+			f.srv.setTestPolicy(testReleaseChoicePolicy{})
+			type stream struct {
+				ID         flexID   `json:"id"`
+				StreamType int      `json:"streamType"`
+				Language   string   `json:"languageCode"`
+				Selected   flexBool `json:"selected"`
+			}
+			type wire struct {
+				MediaContainer struct {
+					Metadata []struct {
+						Media []struct {
+							Selected flexBool `json:"selected"`
+							Part     []struct {
+								ID     flexID   `json:"id"`
+								Stream []stream `json:"Stream"`
+							} `json:"Part"`
+						} `json:"Media"`
+					} `json:"Metadata"`
+				} `json:"MediaContainer"`
+			}
+			request := func(method, path string) (out wire) {
+				t.Helper()
+				req := httptest.NewRequest(method, path, nil)
+				for name, value := range map[string]string{"X-Plex-Token": ownerToken, "X-Plex-Client-Identifier": "tv-track",
+					"X-Plex-Product": "Plex for Samsung", "X-Plex-Platform": "Tizen", "Accept": "application/json"} {
+					req.Header.Set(name, value)
+				}
+				rec := httptest.NewRecorder()
+				f.srv.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body)
+				}
+				if rec.Body.Len() > 0 {
+					if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return out
+			}
+			path := "/library/metadata/" + fightClub.Key.String()
+			part := request(http.MethodGet, path).MediaContainer.Metadata[0].Media[1].Part[0]
+			if tc.chosen != "" {
+				ids := map[int]flexID{}
+				for _, st := range part.Stream {
+					if st.Language == tc.chosen {
+						ids[st.StreamType] = st.ID
+					}
+				}
+				request(http.MethodPut, fmt.Sprintf("/library/parts/%d?audioStreamID=%d&subtitleStreamID=%d", part.ID, ids[2], ids[3]))
+			}
+			played := map[int]string{}
+			decided := request(http.MethodGet, "/video/:/transcode/universal/decision?path="+url.QueryEscape(path)+
+				"&mediaIndex=1&partIndex=0&protocol=dash&directPlay=1&directStream=1&hasMDE=1&session=tv-track")
+			for _, media := range decided.MediaContainer.Metadata[0].Media {
+				if !media.Selected {
+					continue
+				}
+				for _, st := range media.Part[0].Stream {
+					if st.Selected {
+						played[st.StreamType] += st.Language
+					}
+				}
+			}
+			t.Logf("chosen %q: plays sound %q, subtitles %q", tc.chosen, played[2], played[3])
+			if len(pb.variantCalls) == 0 || !strings.Contains(pb.variantCalls[0], id) {
+				t.Fatalf("played %v, want the listed release", pb.variantCalls)
+			}
+			want := tc.plays
+			if want == "" {
+				if tc.chosen != "" && (played[2] != ordinaryTracks[2] || played[3] != ordinaryTracks[3]) {
+					t.Errorf("a language the file doesn't have: plays %v, the ordinary choice is %v", played, ordinaryTracks)
+				}
+				ordinaryTracks = played
+				return
+			}
+			if played[2] != want || played[3] != want {
+				t.Errorf("chosen %s: plays sound %q, subtitles %q", tc.chosen, played[2], played[3])
+			}
+		})
+	}
 }
