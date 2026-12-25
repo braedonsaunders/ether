@@ -332,12 +332,15 @@ func (t *Thumbnails) saveAheadLocked(key string, entry *thumbEntry) {
 	t.ahead.key = ""
 }
 
+// aheadFarthest is how far apart the first frames of a whole film are.
+const aheadFarthest = 10 * time.Minute
+
 // aheadOrder sorts the marks that have no frame: every tenth minute first, so
 // that there is soon something everywhere, then every fifth, the other whole
 // minutes and the ones between, each time the nearest to the viewer first.
 func aheadOrder(missing []time.Duration, position time.Duration) {
 	round := func(at time.Duration) int {
-		return slices.IndexFunc([]time.Duration{10 * time.Minute, 5 * time.Minute, core.TrickplayCoarseInterval, 1}, func(d time.Duration) bool { return at%d == 0 })
+		return slices.IndexFunc([]time.Duration{aheadFarthest, 5 * time.Minute, core.TrickplayCoarseInterval, 1}, func(d time.Duration) bool { return at%d == 0 })
 	}
 	slices.SortFunc(missing, func(a, b time.Duration) int {
 		return cmp.Or(cmp.Compare(round(a), round(b)), cmp.Compare((a-position).Abs(), (b-position).Abs()), cmp.Compare(b, a))

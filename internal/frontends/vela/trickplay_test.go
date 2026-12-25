@@ -150,6 +150,19 @@ func (s *sheetReads) SessionTrickplaySheet(ctx context.Context, a frontend.Sessi
 	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplaySheet(ctx, a, id, width, index, made, slot, unchanged)
 }
 
+func TestTrickplayReachOnTheWire(t *testing.T) {
+	offer := frontend.TrickplayOffer{Width: 320, Height: 180, Columns: 5, Rows: 2, Count: 720, Interval: 10 * time.Second}
+	without := trickplayKeyFromOffer(offer)
+	if _, there := without.wire()["reachMs"]; there {
+		t.Error("a server that says nothing about it sends a reach")
+	}
+	offer.Reach = 10 * time.Minute
+	with := trickplayKeyFromOffer(offer)
+	if got := with.wire()["reachMs"]; got != int64(600000) || with == without {
+		t.Errorf("reach %v, another offer %v", got, with != without)
+	}
+}
+
 // The thumbnail somebody points at is told at once, the others at intervals.
 func TestTrickplayPointedIsToldAtOnce(t *testing.T) {
 	now := time.Now()

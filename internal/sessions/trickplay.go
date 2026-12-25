@@ -357,7 +357,7 @@ func (b *Broker) buildTrickplayOffer(release string, info core.MediaInfo, interv
 			return frontend.TrickplayOffer{}, false
 		}
 		offer, ok := trickplayOfferFromSample(state.SampleJPEG, providerWidth, count, interval, state.CoverageUntil, state.Revision, state.Generating)
-		offer.Slots, offer.OnDemand = state.Slots, ok && previewDemandEnabled(b.deps.Trickplay)
+		offer.Slots, offer.Reach, offer.OnDemand = state.Slots, state.Reach, ok && previewDemandEnabled(b.deps.Trickplay)
 		return offer, ok
 	}
 	frame, ok := b.deps.Trickplay.TrickplayFrame(release, 0)

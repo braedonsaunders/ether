@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -77,6 +78,28 @@ func TestWholeFilm(t *testing.T) {
 		}
 		if n := r.now().looks; n != 0 {
 			t.Errorf("%d looks at what is here", n)
+		}
+	})
+}
+
+// An app may show a frame for the places after it until those have their own.
+// The places of which it is told are still only those that have one.
+func TestWholeFilmReach(t *testing.T) {
+	inWholeBubble(t, 10*time.Second, func(t *testing.T, r *wholeRig) {
+		r.arrive(0)
+		src := r.source("film", 6*time.Minute)
+		r.thumbs.SetPreviewAhead(10*time.Second, 5*time.Minute)
+		r.report(src, 0)
+		r.through()
+		r.made("both", 0, 300)
+		time.Sleep(2 * aheadAnnounce) // all are told of
+		synctest.Wait()
+		for _, c := range []struct{ whole, reach time.Duration }{{5 * time.Minute, 10 * time.Minute}, {0, 0}, {time.Minute, 10 * time.Minute}} {
+			r.thumbs.SetPreviewAhead(10*time.Second, c.whole)
+			state, _ := r.thumbs.TrickplayState("film", src.Info.Duration)
+			if state.Reach != c.reach || !bytes.Equal(state.Slots, []byte{1, 0, 0, 0x40}) {
+				t.Errorf("every %v: reach %v, places %x", c.whole, state.Reach, state.Slots)
+			}
 		}
 	})
 }

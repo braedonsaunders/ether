@@ -993,6 +993,9 @@ progresses. There are three ways:
   play through Ether, but not when several Ether servers work as a cluster.
   Ether asks for one every five seconds at most, and only while every play from
   that service runs well.
+  Where a place has no thumbnail yet, Vela shows the nearest earlier one, up to
+  ten minutes before it, until its own is made. Other apps show only
+  thumbnails from the same minute.
 
 Thumbnails are kept in the data folder, so the next play finds them.
 

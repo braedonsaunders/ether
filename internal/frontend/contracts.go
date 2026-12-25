@@ -1996,8 +1996,9 @@ type TrickplayOffer struct {
 	Interval       time.Duration
 	Bandwidth      int
 	CoverageUntil  time.Duration
-	Slots          []byte // see core.TrickplayState
-	OnDemand       bool   // reading a sheet has its missing thumbnails made
+	Slots          []byte        // see core.TrickplayState
+	Reach          time.Duration // see core.TrickplayState
+	OnDemand       bool          // reading a sheet has its missing thumbnails made
 	Revision       uint64
 	Generating     bool
 	SourceRevision string // internal identity of the offered playback source

@@ -75,7 +75,10 @@ type TrickplayState struct {
 	CoverageUntil time.Duration
 	// Slots has a bit for each place on the grid that has a frame of its own,
 	// the lowest bit first, without the zeros at the end. Read only.
-	Slots      []byte
+	Slots []byte
+	// Reach is how long after a frame that frame may stand in for places that
+	// have none, 0 where an app keeps to its own rule.
+	Reach      time.Duration
 	Revision   uint64
 	Generating bool
 }

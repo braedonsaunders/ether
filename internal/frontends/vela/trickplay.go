@@ -27,6 +27,7 @@ type trickplayOfferKey struct {
 	cols, rows      int
 	coverageUntilMs int64
 	slots           string
+	reachMs         int64
 	onDemand        bool
 	revision        uint64
 }
@@ -50,6 +51,7 @@ func trickplayKeyFromOffer(offer frontend.TrickplayOffer) trickplayOfferKey {
 		rows:            offer.Rows,
 		coverageUntilMs: coverageUntilMs,
 		slots:           base64.StdEncoding.EncodeToString(offer.Slots),
+		reachMs:         offer.Reach.Milliseconds(),
 		onDemand:        offer.OnDemand,
 		revision:        offer.Revision,
 	}
@@ -68,6 +70,9 @@ func (k trickplayOfferKey) wire() object {
 	}
 	if k.slots != "" {
 		wire["slots"] = k.slots
+	}
+	if k.reachMs > 0 {
+		wire["reachMs"] = k.reachMs
 	}
 	if k.onDemand {
 		wire["onDemand"] = true

@@ -55,7 +55,7 @@ type pendingSheetTrickplay struct {
 func (p *pendingSheetTrickplay) TrickplayEnabled() bool                                 { return true }
 func (p *pendingSheetTrickplay) RequestTrickplay(context.Context, core.TrickplaySource) {}
 func (p *pendingSheetTrickplay) TrickplayState(string, time.Duration) (core.TrickplayState, bool) {
-	return core.TrickplayState{SampleJPEG: p.jpeg}, true
+	return core.TrickplayState{SampleJPEG: p.jpeg, Reach: 10 * time.Minute}, true
 }
 
 func (p *pendingSheetTrickplay) TrickplaySheetSnapshot(_ string, _ time.Duration, _, count int) (core.TrickplaySheetSnapshot, bool) {
@@ -182,7 +182,7 @@ func TestSessionSheetWithoutARequest(t *testing.T) {
 		})
 	}
 	provider.ensured = nil
-	if offer, err := b.SessionTrickplayOffer(t.Context(), access, "s"); err != nil || !offer.OnDemand || len(provider.ensured) != 0 {
+	if offer, err := b.SessionTrickplayOffer(t.Context(), access, "s"); err != nil || !offer.OnDemand || offer.Reach != 10*time.Minute || len(provider.ensured) != 0 {
 		t.Fatalf("offer %+v, %v, %d windows", offer, err, len(provider.ensured))
 	}
 }
