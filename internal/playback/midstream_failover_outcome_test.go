@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -71,5 +72,32 @@ func TestMidStreamFailoverExhaustionUsesSourceUnavailable(t *testing.T) {
 	}
 	if got.Session.AttemptOutcome.State == core.AttemptEmpty || got.Session.AttemptOutcome.Code == "no_release" {
 		t.Fatalf("AttemptOutcome = %+v, must not be empty/no_release after playback started", got.Session.AttemptOutcome)
+	}
+}
+
+// What the source itself said is kept, over the search that found no other copy.
+func TestFailureOfAFilmThatPlayedNamesItsSource(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 300_000, time.Minute)}, []string{"A"})
+	ps := h.prepare(owner, movieKey, "played-and-lost")
+	s := h.m.lookup(ps.ID)
+	broken := errors.New("the disk is gone")
+	g := s.current()
+	g.mu.Lock()
+	g.readFailure = broken
+	g.mu.Unlock()
+	shown := func() error {
+		return s.shownFailure(s.snapshot(time.Now()), core.ErrNotAvailable)
+	}
+	if err := shown(); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("before the first picture: %v", err)
+	}
+	s.mu.Lock()
+	s.viewing.watched = 15 * time.Minute
+	s.mu.Unlock()
+	if err := shown(); !errors.Is(err, broken) {
+		t.Fatalf("after 15 minutes: %v, want what the source said", err)
+	}
+	if err := s.shownFailure(s.snapshot(time.Now()), core.ErrUnauthorized); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("another reason is replaced: %v", err)
 	}
 }

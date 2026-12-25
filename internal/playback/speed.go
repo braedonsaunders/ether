@@ -667,7 +667,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	// A fixed file URL cannot follow a remux switch. Continue sampling
 	// playback delivery even when the client cannot use a replacement.
 	canAdapt := !retryableDirect && downs+misses < m.opts.MaxDownFailovers &&
-		(hasHLS || s.canRestartDirectPlay()) && (slowReplacementAllowed || beforePicture)
+		(hasHLS || s.canRestartDirectPlay())
 	// HLS/DASH can swap inputs at the mapped media position. Direct play
 	// can recover through a new playback decision on restartable clients.
 	if !hasHLS && decision != core.DecisionDirectPlay {
@@ -761,7 +761,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	// prepare another release once the current one shows sustained trouble.
 	replacementAtRisk := eligible && slow >= 2 && bufferKnown && bufferRunway(buffer, ratio) <= 5*time.Second
 	prepareAlternate := !g.historyFailover || replacementAtRisk
-	if canAdapt && slowReplacementAllowed && prepareAlternate && hasHLS && ok && ratio < 1 {
+	if canAdapt && prepareAlternate && hasHLS && ok && ratio < 1 {
 		m.prepareSpeedAlternate(g)
 	}
 	if !eligible || g.historyFailover && hasHLS && !replacementAtRisk {
@@ -770,7 +770,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	// Begin bounded preparation before the buffer is empty. A source slightly
 	// faster than average still needs headroom for bursts, but never switch it
 	// solely for lacking that headroom.
-	if canAdapt && slowReplacementAllowed && prepareAlternate && hasHLS && !grace && ratio < 1.2 {
+	if canAdapt && prepareAlternate && hasHLS && !grace && ratio < 1.2 {
 		m.prepareSpeedAlternate(g)
 	}
 	// A comfortable buffer is direct evidence that recovery can wait, even
@@ -837,6 +837,11 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		)
 	}
 	m.log.Warn("source slower than playback", attrs...)
+	if !slowReplacementAllowed && !beforePicture {
+		// Nothing may take the place of this copy. What was measured still counts.
+		m.noteFailedDownFailover(s, nil)
+		return
+	}
 	stillNeeded := func() bool {
 		s.mu.Lock()
 		active := s.cur == g && !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"

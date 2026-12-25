@@ -3743,6 +3743,9 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		if unreadable {
 			return nil, pinnedOpenError(cur.res.Release, sourceErr)
 		}
+		if fo.down && !fo.repeatedStalls && !fo.startup && !beforePicture {
+			m.noteFailedDownFailover(s, nil)
+		}
 		return nil, fmt.Errorf("%w: pinned release is still selected", core.ErrNotAvailable)
 	}
 	var pinnedTracks interface {
@@ -3798,7 +3801,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			}
 			return nil, fmt.Errorf("release %s: %w", cur.releaseID(), core.ErrVersionUnreadable)
 		}
-		if fo.down && !fo.repeatedStalls && !fo.startup {
+		if fo.down && !fo.repeatedStalls && !fo.startup && !beforePicture {
 			m.noteFailedDownFailover(s, nil)
 		}
 		return nil, fmt.Errorf("%w: selected release cannot be replaced", core.ErrNotAvailable)
@@ -4540,15 +4543,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			} else if s.offer.Release.ID != "" && core.SourceRetryAt(lastErr).IsZero() {
 				lastErr = s.offer.Unavailable()
 			} else if lastErr == nil {
-				if !fo.startup {
-					if sourceErr != nil && !errors.Is(sourceErr, context.Canceled) {
-						lastErr = sourceErr
-					} else {
-						lastErr = fmt.Errorf("%s: %w", cmp.Or(fo.reason, "playback recovery failed"), core.ErrSourceUnavailable)
-					}
-				} else {
-					lastErr = core.ErrNotAvailable
-				}
+				lastErr = core.ErrNotAvailable
 			}
 			if fo.quietFailure {
 				log.Debug("failover found no working release", "err", lastErr)
