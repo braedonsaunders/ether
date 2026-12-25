@@ -13,6 +13,7 @@ type state int
 const (
 	canGo    state = iota
 	there          // another version of the title has it, or gets it: no add of its own
+	busy           // as every NZB until a known time: somebody plays, or no provider answers
 	waits          // until a known time, and its quality is worth the wait, but for what is there
 	unproven       // only without a proof that it is whole
 	notNow         // not taken now, and nothing lesser waits for it
@@ -34,10 +35,10 @@ type choice struct {
 //
 // What another version has goes before the others of its quality, for it costs no add. It
 // is taken once none of a higher one can go now, also while one of those is waited for: a
-// better one can come by an upgrade.
+// better one can come by an upgrade. But not while a better one is busy: that is soon over.
 func next(all []choice) (take int, again time.Time) {
 	for _, c := range all {
-		if (c.state == waits || c.state == notNow) && !c.until.IsZero() {
+		if (c.state == busy || c.state == waits || c.state == notNow) && !c.until.IsZero() {
 			again = sooner(again, c.until)
 		}
 	}
@@ -63,6 +64,9 @@ func next(all []choice) (take int, again time.Time) {
 		}
 		if take = best(c.quality, canGo); take >= 0 {
 			return take, again
+		}
+		if best(c.quality, busy) >= 0 {
+			return -1, again
 		}
 		if waited = best(c.quality, waits) >= 0; waited {
 			continue // only for what is there
@@ -138,7 +142,7 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 		case behind && !w.nzbs.IsZero():
 			c.until = w.nzbs // nothing waits for it
 		case usenet && !w.nzbs.IsZero():
-			c.state, c.until = waits, w.nzbs
+			c.state, c.until = busy, w.nzbs
 		case behind:
 			c.state = unproven
 		default:

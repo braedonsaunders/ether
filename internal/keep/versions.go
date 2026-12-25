@@ -713,14 +713,6 @@ type VersionJob struct {
 	Profile string // of its version
 }
 
-// withColumn scans one column more than whoever reads the row knows of.
-type withColumn struct {
-	*sql.Rows
-	last any
-}
-
-func (r withColumn) Scan(dest ...any) error { return r.Rows.Scan(append(dest, r.last)...) }
-
 // searchesSQL are the jobs of the other rows of a title that look for a copy: none that has
 // a release of its own to try, that follows a download, or that waits for an account.
 var searchesSQL = `SELECT ` + jobColumns + `,(SELECT vu.profile FROM keep_titles vu WHERE vu.id=j.keep_id) FROM keep_jobs j
@@ -738,7 +730,7 @@ func (s *Store) Searching(ctx context.Context, j Job) (out []VersionJob, _ error
 	return out, s.each(ctx, searchesSQL, func(rows *sql.Rows) error {
 		var o VersionJob
 		var err error
-		if o.Job, err = scanJob(withColumn{rows, &o.Profile}); err != nil {
+		if o.Job, err = scanJob(andScan{rows, []any{&o.Profile}}); err != nil {
 			return err
 		}
 		searches := o.Outcome == JobNoRelease || o.Outcome == JobExhausted || o.Outcome == JobWaiting

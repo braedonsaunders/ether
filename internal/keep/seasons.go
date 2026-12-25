@@ -996,15 +996,18 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 				return err
 			}
 		}
+		locked := false // the season's rows of keep_season_candidates
 		if end.auto != nil {
-			if err := st.noteUnasked(ctx, season, end, at); err != nil {
+			if locked, err = st.noteUnasked(ctx, season, end, at); err != nil {
 				return err
 			}
 		}
 		if end.releases != "" {
 			// Every list names the releases just replaced.
-			if err := st.lockSeasonEpisodes(ctx, `show_key=? AND season=?`, season.show, season.season); err != nil {
-				return err
+			if !locked {
+				if err := st.lockSeasonEpisodes(ctx, `show_key=? AND season=?`, season.show, season.season); err != nil {
+					return err
+				}
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE keep_season_candidates SET ranked='',choices='[]' WHERE show_key=? AND season=?`, season.show, season.season); err != nil {
 				return err
@@ -1047,9 +1050,8 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 }
 
 // noteUnasked notes for all episodes with a profile of whose sources end could ask none
-// until when that is so.
-func (s *Store) noteUnasked(ctx context.Context, season seasonKey, end seasonEnd, at time.Time) error {
-	locked := false
+// until when that is so, and reports whether it locked the episodes of the season for that.
+func (s *Store) noteUnasked(ctx context.Context, season seasonKey, end seasonEnd, at time.Time) (locked bool, err error) {
 	for _, profile := range slices.Sorted(maps.Keys(end.own)) {
 		until := unaskedUntil(end.own[profile], at)
 		if until == 0 {
@@ -1060,15 +1062,15 @@ func (s *Store) noteUnasked(ctx context.Context, season seasonKey, end seasonEnd
 		}
 		if !locked {
 			if err := s.lockSeasonEpisodes(ctx, `show_key=? AND season=?`, season.show, season.season); err != nil {
-				return err
+				return false, err
 			}
 			locked = true
 		}
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET unasked_until=? WHERE show_key=? AND season=? AND profile=?`, until, season.show, season.season, profile); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return locked, nil
 }
 
 // byKeep are the episodes in the order in which their rows of keep_season_candidates are

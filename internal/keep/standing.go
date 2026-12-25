@@ -116,7 +116,8 @@ func (s *Store) rest(ctx context.Context, k Keep) error {
 // takeUp follows a wish for a title that had none of its own, in its transaction:
 // one that is new, that only its show kept, or that rested. It is searched for if
 // it has no copy, and one that its show wants only if it never had one: the show
-// sees to the others. A season's job for it becomes the person's (takeOver).
+// sees to the others. A season's job for it becomes the person's (takeOver), and that is
+// all that is done for a title that somebody keeps already.
 //
 // As a Search it never replaces a pick of an episode, waiting or failed: ClearPick
 // does. What a title that rested had to do is over, and is begun anew; but an add
@@ -164,7 +165,7 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, wa
 		never += ` AND ever_held=0`
 	}
 	for _, id := range rows {
-		if err := in.takeUpRow(ctx, tx, id, k.TitleKey, batch, never); err != nil {
+		if err := in.takeUpRow(ctx, tx, id, k.TitleKey, batch, never, was.own); err != nil {
 			return err
 		}
 	}
@@ -182,8 +183,8 @@ func (s *Store) takeUp(ctx context.Context, tx *sql.Tx, k Keep, batch string, wa
 }
 
 // takeUpRow is takeUp for one row of the title, which misses its copy if never is true of
-// its binding.
-func (s *Store) takeUpRow(ctx context.Context, tx *sql.Tx, id int64, key core.RatingKey, batch, never string) error {
+// its binding. kept: somebody keeps the title already, and nothing is begun.
+func (s *Store) takeUpRow(ctx context.Context, tx *sql.Tx, id int64, key core.RatingKey, batch, never string, kept bool) error {
 	var missing bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings WHERE keep_id=? AND title_key=? AND `+never+`)`, id, key).Scan(&missing); err != nil || !missing || batch == "" {
 		return err
@@ -195,6 +196,8 @@ func (s *Store) takeUpRow(ctx context.Context, tx *sql.Tx, id int64, key core.Ra
 	switch {
 	case err == nil && j.Kind == JobSeason:
 		err = s.takeOver(ctx, tx, j, batch)
+	case (err == nil || errors.Is(err, ErrNotFound)) && kept:
+		return nil
 	case err == nil || errors.Is(err, ErrNotFound):
 		err = s.searchRows(ctx, []int64{id}, batch)
 	}

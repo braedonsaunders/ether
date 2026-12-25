@@ -807,11 +807,11 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 	if err != nil {
 		return false, err
 	}
+	var all []int64
 	if r.Reason != ReasonMonitor {
 		// Of what its show does not repair by itself a person has it repaired, and
 		// so is a title that a list has again. A show's episodes: changeShow.
-		all, err := st.allRows(ctx, []int64{k.ID})
-		if err != nil {
+		if all, err = st.allRows(ctx, []int64{k.ID}); err != nil {
 			return false, err
 		}
 		if err := st.lookAgain(ctx, all...); err != nil {
@@ -834,15 +834,18 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 		return up, nil
 	}
 	// Somebody else keeps it already, so nothing more is started for this
-	// person, but what the season does for it is not the season's any more.
-	j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
-	if errors.Is(err, ErrNotFound) || err == nil && j.Kind != JobSeason {
-		return up, nil
+	// person, but what the season does for it, for whichever version, is not the
+	// season's any more.
+	for _, id := range all {
+		j, err := activeJob(ctx, tx, id, k.TitleKey)
+		if err == nil && j.Kind == JobSeason {
+			return true, s.takeUp(ctx, tx, k, batch, was)
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return false, err
+		}
 	}
-	if err != nil {
-		return false, err
-	}
-	return true, s.takeUp(ctx, tx, k, batch, was)
+	return up, nil
 }
 
 // covers reports whether the keep can have a copy of title and a job for it.

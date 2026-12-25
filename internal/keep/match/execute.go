@@ -149,7 +149,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 				if !known {
 					held = sooner(held, c.until)
 				}
-			case c.state != waits:
+			case c.state != waits && c.state != busy:
 				if behind == nil {
 					behind = rel
 				}
