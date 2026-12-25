@@ -3,6 +3,7 @@ package catalog
 import (
 	"cmp"
 	"context"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -13,13 +14,14 @@ import (
 // an anime show its episode order. It takes four queries for each 200 keys and one
 // for each such show, asks no metadata provider and leaves out what is for adults.
 func (c *Catalog) FeedTitles(ctx context.Context, keys []core.RatingKey) (out []core.Title, err error) {
-	return c.namedTitles(ctx, keys, false)
+	out, _, err = c.namedTitles(ctx, keys, false)
+	return out, err
 }
 
 // AllTitleNames is FeedTitles for a question that no kept title may be left out of: with what is
 // for adults, and each title under the key it was asked for, also when it was matched to
-// another one since. shown are those without a row, by the names a list or a search showed
-// them with, which are not all. The order of the episodes is not read.
+// another one since. shown are those whose details nobody has read: they have the names that
+// a list or a search showed them with, which are not all. The order of the episodes is not read.
 func (c *Catalog) AllTitleNames(ctx context.Context, keys []core.RatingKey) (out, shown []core.Title, err error) {
 	now, err := c.ResolveTitleAliases(ctx, keys)
 	if err != nil {
@@ -33,19 +35,22 @@ func (c *Catalog) AllTitleNames(ctx context.Context, keys []core.RatingKey) (out
 		}
 		of[to] = append(of[to], key)
 	}
-	titles, err := c.namedTitles(ctx, asked, true)
+	titles, less, err := c.namedTitles(ctx, asked, true)
 	if err != nil {
 		return nil, nil, err
 	}
-	for _, t := range titles {
+	for i, t := range slices.Concat(titles, less) {
 		keys := of[t.Key]
 		delete(of, t.Key)
 		for _, key := range keys {
-			t.Key = key
-			out = append(out, t)
+			if t.Key = key; i < len(titles) {
+				out = append(out, t)
+			} else {
+				shown = append(shown, t)
+			}
 		}
 	}
-	for to, keys := range of {
+	for to, keys := range of { // without a row
 		if t, ok := c.summaryTitle(to); ok {
 			for _, key := range keys {
 				t.Key = key
@@ -56,29 +61,29 @@ func (c *Catalog) AllTitleNames(ctx context.Context, keys []core.RatingKey) (out
 	return out, shown, nil
 }
 
-func (c *Catalog) namedTitles(ctx context.Context, keys []core.RatingKey, all bool) (out []core.Title, err error) {
+func (c *Catalog) namedTitles(ctx context.Context, keys []core.RatingKey, all bool) (out, shown []core.Title, err error) {
 	db, visible := store.WorkDB(ctx, c.db), `adult=0 AND `
 	if all {
 		visible = ``
 	}
 	for part := range store.Chunks(keys, 200) {
-		at := map[core.RatingKey]*core.Title{}
+		at, detailed := map[core.RatingKey]*core.Title{}, map[core.RatingKey]bool{}
 		where, args := c.keyMembership("key", false, part)
-		rows, err := db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb,tvdb,title,original_title,english_title,year,language FROM catalog_titles WHERE `+visible+where, args...)
+		rows, err := db.QueryContext(ctx, `SELECT key,type,tmdb_id,imdb,tvdb,title,original_title,english_title,year,language,manual_search,detail FROM catalog_titles WHERE `+visible+where, args...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for rows.Next() {
-			t := &core.Title{}
-			if err = rows.Scan(&t.Key, &t.Type, &t.IDs.TMDB, &t.IDs.IMDB, &t.IDs.TVDB, &t.Title, &t.OriginalTitle, &t.EnglishTitle, &t.Year, &t.Language); err != nil {
+			t, detail := &core.Title{}, 0
+			if err = rows.Scan(&t.Key, &t.Type, &t.IDs.TMDB, &t.IDs.IMDB, &t.IDs.TVDB, &t.Title, &t.OriginalTitle, &t.EnglishTitle, &t.Year, &t.Language, &t.ManualSearch, &detail); err != nil {
 				break
 			}
-			at[t.Key] = t
+			at[t.Key], detailed[t.Key] = t, detail != 0
 		}
 		err = cmp.Or(err, rows.Err())
 		rows.Close()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, fact := range []struct {
 			query string
@@ -90,7 +95,7 @@ func (c *Catalog) namedTitles(ctx context.Context, keys []core.RatingKey, all bo
 		} {
 			rows, err := db.QueryContext(ctx, fact.query+where+` ORDER BY 1,2`, args...)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			for rows.Next() {
 				var key core.RatingKey
@@ -106,7 +111,7 @@ func (c *Catalog) namedTitles(ctx context.Context, keys []core.RatingKey, all bo
 			err = cmp.Or(err, rows.Err())
 			rows.Close()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		for _, key := range part {
@@ -118,12 +123,16 @@ func (c *Catalog) namedTitles(ctx context.Context, keys []core.RatingKey, all bo
 			if !all && t.Type == core.TypeShow && t.IsAnime() {
 				order, err := c.effectiveEpisodeOrder(ctx, t)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				t.EpisodeOrder = order.Order
+			}
+			if all && !detailed[key] {
+				shown = append(shown, *t)
+				continue
 			}
 			out = append(out, *t)
 		}
 	}
-	return out, nil
+	return out, shown, nil
 }

@@ -51,9 +51,9 @@ const wantedSQL = `SELECT resume_release,attempts FROM keep_jobs WHERE status IN
 const failedPick = `status='failed' AND reason='picked' AND id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=j.keep_id AND title_key=j.title_key)`
 
 // mayWait are the torrents that a job could wait for by what it noted of its releases
-// (Job.Attempts): those it last saw as unfinished, or could not read. seen are those it
-// found no use of on an account. One can be there since, and may have been found in a way
-// that its name does not tell, such as an indexer's ID.
+// (Job.Attempts): those it last saw as unfinished, or could not read. seen are all others
+// that stand there, whatever became of them. The job can come back to one, and may have
+// found it in a way that its name does not tell, such as an indexer's ID.
 func mayWait(notes []byte) (out, seen []string) {
 	if len(notes) == 0 {
 		return nil, nil
@@ -64,13 +64,13 @@ func mayWait(notes []byte) (out, seen []string) {
 	}
 	last := map[string]string{}
 	for _, a := range attempts {
-		last[a.Content] = a.Outcome
+		last[strings.ToLower(a.Content)] = a.Outcome
 	}
 	for hash, outcome := range last {
 		switch outcome {
 		case "pending", "missing", "unreadable":
 			out = append(out, hash)
-		case "not-held":
+		default:
 			seen = append(seen, hash)
 		}
 	}

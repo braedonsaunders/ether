@@ -251,6 +251,9 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 		feeds := &Feeds{Anime: l.Anime}
 		for i, t := range slices.Concat(titles, shown) {
 			names, known := feeds.names(&t)
+			if t.ManualSearch != "" { // a search goes by the title in these words
+				names = append(names, t.ManualSearch, releaseparse.Parse(t.ManualSearch).Title)
+			}
 			named := l.add(names...)
 			if !known {
 				out.Unread = true
