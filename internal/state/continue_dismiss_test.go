@@ -30,6 +30,12 @@ func TestDismissContinueKeepsNewerProgress(t *testing.T) {
 			}
 		}
 	}
+	rate := func(t *testing.T, s *State, uid int64) {
+		t.Helper()
+		if err := s.Rate(ctx, uid, movie, 8); err != nil {
+			t.Fatal(err)
+		}
+	}
 	type scenario struct {
 		name    string
 		before  []step
@@ -41,6 +47,7 @@ func TestDismissContinueKeepsNewerProgress(t *testing.T) {
 	}
 	scenarios := []scenario{
 		{name: "movie unchanged", before: []step{watch(movie, 10)}, card: movie, resume: true, removed: true},
+		{name: "movie only rated elsewhere", before: []step{watch(movie, 10)}, card: movie, resume: true, since: []step{rate}, removed: true},
 		{name: "movie advanced elsewhere", before: []step{watch(movie, 10)}, card: movie, resume: true, since: []step{watch(movie, 30)}},
 		{name: "movie advanced by another viewer", before: []step{watch(movie, 10)}, card: movie, resume: true, since: []step{watch(movie, 30)}, by: other, removed: true},
 	}
