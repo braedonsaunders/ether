@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type titleUnionPlan struct {
@@ -206,6 +208,10 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 	if len(plan.nativeRanks) > 0 && (after == nil || q.Sort != core.SortRating) {
 		plan.sources = append(append([]titleUnionSource(nil), plan.nativeRanks...), plan.sources[1:]...)
 	}
+	// SQLite keeps one index per sort of a whole plugin library, in ascending
+	// order. See tiedRankPage.
+	reversed := q.Desc && (q.Sort == core.SortAdded || q.Sort == core.SortPopularity) && !q.SortLastViewed &&
+		store.DialectOf(c.db) == store.SQLite
 	parts := make([]string, 0, len(plan.sources))
 	var args []any
 	for i, rank := range plan.sources {
@@ -227,12 +233,17 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 		}
 		for _, seek := range seeks {
 			source := candidate
-			args = append(args, rank.Args...)
-			args = append(args, binds...)
+			values := append(slices.Clone(rank.Args), binds...)
 			if seek.where != "" {
 				source = "SELECT * FROM (" + source + ") seek_source WHERE " + seek.where
-				args = append(args, seek.args...)
+				values = append(values, seek.args...)
 			}
+			if reversed && rank.PluginLibrary != 0 && rank.CollectionID == 0 && prefix > 0 {
+				source, values = tiedRankPage(source, order, values, prefix)
+				parts, args = append(parts, source), append(args, values...)
+				continue
+			}
+			args = append(args, values...)
 			if len(plan.sources) > 1 || len(seeks) > 1 || rank.order != "" {
 				// The per-source indexes bound the inputs to the final merge.
 				sourceOrder := order
@@ -267,6 +278,27 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// tiedRankPage reads the first titles of a source in descending order from an
+// ascending index. That index gives equal values in descending key order, so
+// one LIMIT over it sorts every title that shares the last value of the page:
+// the whole library when one import gave all its items the same date, or when
+// no item has a value. Ask for that last value first. What lies above it is
+// less than a page, and the titles that share it are read in key order.
+func tiedRankPage(source, order string, args []any, limit int) (string, []any) {
+	last := "(SELECT sort_value FROM (" + source + ") last_source ORDER BY sort_value DESC NULLS LAST LIMIT 1 OFFSET ?)"
+	lastArgs := append(slices.Clone(args), limit-1)
+	page := func(where, order string) string {
+		return "SELECT * FROM (SELECT * FROM (" + source + ") tied_source WHERE sort_value" + where + order + " LIMIT ?) source_page"
+	}
+	// A page that ends among titles without a value, or is not full, has no
+	// last value: everything with a value lies above it. SQLite sorts numbers
+	// and text above minus infinity, and NULL never compares.
+	above := page(">COALESCE("+last+",-9e999)", order)
+	tied := page(" IS "+last, " ORDER BY rating_key ASC")
+	half := append(append(slices.Clone(args), lastArgs...), limit)
+	return above + " UNION ALL " + tied, append(half, half...)
 }
 
 type titleUnionSeek struct {
