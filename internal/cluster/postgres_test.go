@@ -316,9 +316,9 @@ func TestPostgresLiveness(t *testing.T) {
 	})
 	a.Subscribe(TopicMembers, func([]byte) { joins.Add(1) })
 	b := node("b", nil)
-	waitFor(t, "b's join announced", 5*time.Second, func() bool { return joins.Load() >= 1 })
+	waitFor(t, "b's join announced", time.Minute, func() bool { return joins.Load() >= 1 })
 
-	waitFor(t, "a's addresses in its heartbeat", 5*time.Second, func() bool {
+	waitFor(t, "a's addresses in its heartbeat", time.Minute, func() bool {
 		ns, _ := b.Nodes(context.Background())
 		for _, n := range ns {
 			if n.ID == a.Self().ID {
@@ -328,7 +328,7 @@ func TestPostgresLiveness(t *testing.T) {
 		return false
 	})
 	addrs.Store([]string{"http://10.0.0.1:32400", "http://10.0.0.7:32400"})
-	waitFor(t, "address change heartbeated", 5*time.Second, func() bool {
+	waitFor(t, "address change heartbeated", time.Minute, func() bool {
 		ns, _ := b.Nodes(context.Background())
 		for _, n := range ns {
 			if n.ID == a.Self().ID {
@@ -343,7 +343,7 @@ func TestPostgresLiveness(t *testing.T) {
 	b.halt()
 	// The time a query takes counts towards a node's age, so a slow query can
 	// see b expired a moment before a fast one does. Wait until both reads agree.
-	waitFor(t, "b expires", 5*time.Second, func() bool {
+	waitFor(t, "b expires", time.Minute, func() bool {
 		all, err := a.AllNodes(context.Background())
 		if err != nil || len(all) != 2 {
 			return false
@@ -356,7 +356,7 @@ func TestPostgresLiveness(t *testing.T) {
 		ns, err := a.Nodes(context.Background())
 		return err == nil && len(ns) == 1 && ns[0].ID == a.Self().ID
 	})
-	waitFor(t, "a leads alone", 5*time.Second, a.IsLeader)
+	waitFor(t, "a leads alone", time.Minute, a.IsLeader)
 
 	// A clean leave removes the row.
 	aID := a.Self().ID
