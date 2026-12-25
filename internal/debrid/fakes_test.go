@@ -488,6 +488,17 @@ func (c *memCache) Has(id string, seg int) bool {
 	return ok
 }
 
+func (c *memCache) ReleaseBytes(id string) (n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, data := range c.segs {
+		if strings.HasPrefix(key, id+"/") {
+			n += int64(len(data))
+		}
+	}
+	return n
+}
+
 func (c *memCache) PartBytes(id string, seg int) (n int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

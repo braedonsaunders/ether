@@ -423,7 +423,11 @@ func (e *Engine) isStored(releaseID string, p Payload) bool {
 	}
 	blocks := (size + e.block - 1) / e.block
 	tag, head := p.fileTag(), core.PartSegment(p.cachePart(), 0)
-	if disk.PartBytes(releaseID, head) != size+blocks*int64(len(tag)) { // diskPut
+	want := size + blocks*int64(len(tag)) // diskPut
+	if all, can := e.cache.(interface{ ReleaseBytes(string) int64 }); can && all.ReleaseBytes(releaseID) < want {
+		return false // both files together are less, and that is one row to read
+	}
+	if disk.PartBytes(releaseID, head) != want {
 		return false
 	}
 	var first []byte
