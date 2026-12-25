@@ -141,6 +141,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 		}
 		for _, viewer := range []*core.User{owner, kid, films} {
 			checkMemberProofs(t, ctx, svc, viewer, keys, names)
+			checkPresence(t, ctx, svc, viewer)
 		}
 		stats, seen := store.WithQueryStats(reqmemo.With(ctx))
 		if _, err := svc.CollectionSelectionWindows(stats, owner, keys[:2], 13); err != nil {
@@ -219,6 +220,37 @@ func checkMemberProofs(t *testing.T, ctx context.Context, svc *Service, viewer *
 			}
 			if yes && cols[key] == nil {
 				t.Errorf("viewer %d, %s of %s: no collection", viewer.ID, name, names[key])
+			}
+		}
+	}
+}
+
+// checkPresence asks which collections have anything for the viewer, and compares with those
+// that are counted.
+func checkPresence(t *testing.T, ctx context.Context, svc *Service, viewer *core.User) {
+	t.Helper()
+	ctx = core.WithPublishedCollectionReads(ctx)
+	for _, typ := range []core.MediaType{"", core.TypeMovie, core.TypeShow} {
+		there := func(options core.CollectionListOptions) (names []string) {
+			t.Helper()
+			_, err := svc.VisitOwned(core.WithCollectionListOptions(reqmemo.With(ctx), options), viewer, typ, "", 5, 0, func(cols []core.Collection) (bool, error) {
+				for _, c := range cols {
+					names = append(names, c.Title)
+				}
+				return false, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return names
+		}
+		want := there(core.CollectionListOptions{CountOnly: true})
+		for name, options := range map[string]core.CollectionListOptions{
+			"any":   {CountOnly: true, ExistsOnly: true},
+			"names": {CountOnly: true, MemberPresenceOnly: true},
+		} {
+			if got := there(options); !slices.Equal(got, want) {
+				t.Errorf("viewer %d, %q, %s: %v, want %v", viewer.ID, typ, name, got, want)
 			}
 		}
 	}

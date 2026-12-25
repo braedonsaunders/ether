@@ -176,7 +176,9 @@ func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow
 	var heads map[int64]catalog.CollectionMemberHead
 	var released map[int64]int
 	var err error
-	if countOnly && options.MemberPresenceOnly {
+	// Only whether a collection has anything for this viewer is asked, not how much.
+	presence := countOnly && (options.MemberPresenceOnly || options.ExistsOnly)
+	if presence {
 		released, err = s.mirror.CollectionReleasedMemberPresence(ctx, coldIDs)
 	} else {
 		heads, err = s.mirror.CollectionMemberHeads(ctx, coldIDs, headLimit, false)
@@ -189,6 +191,27 @@ func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow
 	for i, row := range rows {
 		served[i] = heads[row.id].Keys
 		served[i] = served[i][:min(len(served[i]), collectionReadLimit(row.spec))]
+	}
+	if presence {
+		// The first title of a genre tells. Its whole list can be a third of the catalogue.
+		var facets []*specRow
+		var positions []int
+		rest, restIndexes := remaining[:0:0], remainingIndexes[:0:0]
+		for i, row := range remaining {
+			if _, facet := localFacetSpec(row.spec); facet && windowed(row.spec) {
+				facets, positions = append(facets, row), append(positions, remainingIndexes[i])
+			} else {
+				rest, restIndexes = append(rest, row), append(restIndexes, remainingIndexes[i])
+			}
+		}
+		first, err := s.firstOfFacets(ctx, facets, user, typ)
+		if err != nil {
+			return nil, err
+		}
+		for i, pos := range positions {
+			served[pos] = first[i]
+		}
+		remaining, remainingIndexes = rest, restIndexes
 	}
 	if len(remaining) > 0 {
 		var sections []core.MediaType

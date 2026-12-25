@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // windowed reports a collection whose first members can be told without the others: its
@@ -179,20 +180,60 @@ func (s *Service) CollectionSelectionWindows(ctx context.Context, user *core.Use
 // provenMembers is how many of the first members are looked at for the titles of a row.
 const provenMembers = 60
 
-// noteTheFirst reads at once what amongTheFirst asks for each of these collections.
-func (s *Service) noteTheFirst(ctx context.Context, user *core.User, rows []*specRow) error {
-	if err := s.noteFirstMembers(ctx, rows, 2*provenMembers); err != nil || s.servedEntries(ctx, false) == nil {
-		return err
+// presenceMembers is how many of the first titles of a genre are looked at for one that is
+// the viewer's.
+const presenceMembers = 60
+
+// firstOfFacets returns the first title of each genre that is the viewer's, or none.
+func (s *Service) firstOfFacets(ctx context.Context, rows []*specRow, user *core.User, section core.MediaType) ([][]core.RatingKey, error) {
+	if len(rows) == 0 {
+		return nil, nil
 	}
-	var first []core.RatingKey
-	for _, row := range rows {
-		w, err := s.openBeginning(ctx, row, 2*provenMembers)
-		if err != nil {
-			return err
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx) // the questions are shared
+	}
+	windows, err := s.openFirst(ctx, rows, presenceMembers)
+	if err != nil {
+		return nil, err
+	}
+	var keep func([]core.RatingKey) []core.RatingKey
+	if section != "" {
+		keep = func(keys []core.RatingKey) []core.RatingKey { return s.sectionKeysFor(ctx, keys, section) }
+	}
+	out := make([][]core.RatingKey, len(rows))
+	for i := range rows {
+		if out[i], _, err = s.firstMembers(ctx, &windows[i], user, 1, keep); err != nil {
+			return nil, err
 		}
-		first = append(first, w.set.keys[:min(2*provenMembers, len(w.set.keys))]...)
+	}
+	return out, nil
+}
+
+// openFirst opens the beginnings of several collections with one question for each kind of
+// read, and has the first n titles of each ready.
+func (s *Service) openFirst(ctx context.Context, rows []*specRow, n int) ([]beginning, error) {
+	if err := s.noteFirstMembers(ctx, rows, n); err != nil {
+		return nil, err
+	}
+	windows := make([]beginning, len(rows))
+	var first []core.RatingKey
+	for i, row := range rows {
+		var err error
+		if windows[i], err = s.openBeginning(ctx, row, n); err != nil {
+			return nil, err
+		}
+		first = append(first, windows[i].set.keys[:min(n, len(windows[i].set.keys))]...)
+	}
+	if s.servedEntries(ctx, false) == nil {
+		return windows, nil
 	}
 	_, err := s.snapshotForServe(ctx, uniqueKeys(first), false)
+	return windows, err
+}
+
+// noteTheFirst reads at once what amongTheFirst asks for each of these collections.
+func (s *Service) noteTheFirst(ctx context.Context, user *core.User, rows []*specRow) error {
+	_, err := s.openFirst(ctx, rows, 2*provenMembers)
 	return err
 }
 
