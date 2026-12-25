@@ -319,10 +319,28 @@ func (c *Catalog) untilDue(ctx context.Context) time.Duration {
 	return min(c.refreshInterval(), max(time.Unix(n, 0).Add(c.refreshInterval()).Sub(c.now().Round(0)), 0))
 }
 
-// Synced reports whether a sync has ever finished here.
-func (c *Catalog) Synced(ctx context.Context) (synced bool, err error) {
-	err = c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_meta WHERE k='last_sync')`).Scan(&synced)
-	return synced, err
+// filledLibrary is how many films and shows make a library that somebody uses.
+// A new server can have some hundred from the charts before its first sync.
+const filledLibrary = 1000
+
+// BeginFirstSync reports whether this server needs its first sync at once, and
+// notes on an empty library that it has begun. A library filled without that
+// note is an old server's, where a sync just never finished: it waits for the
+// maintenance window.
+func (c *Catalog) BeginFirstSync(ctx context.Context) (bool, error) {
+	var synced, begun, filled bool
+	if err := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_meta WHERE k='last_sync'),
+		EXISTS(SELECT 1 FROM catalog_meta WHERE k='first_sync_begun'),
+		EXISTS(SELECT 1 FROM catalog_titles WHERE type IN ('movie','show') LIMIT 1 OFFSET ?)`, filledLibrary-1).Scan(&synced, &begun, &filled); err != nil {
+		return false, err
+	}
+	if synced || filled && !begun {
+		return false, nil
+	}
+	if begun {
+		return true, nil
+	}
+	return true, c.setMeta(ctx, "first_sync_begun", strconv.FormatInt(c.now().Unix(), 10))
 }
 
 // Sync (re)builds the browsable set from TMDB discover. A second call while
