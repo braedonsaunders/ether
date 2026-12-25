@@ -26,7 +26,7 @@ func PlaybackWebhookPayload(event, serverName, machineID string, viewer frontend
 		"type":      string(title.Type),
 		"title":     title.Title,
 		"year":      title.Year,
-		"guid":      guidFor(title),
+		"guid":      movieGUID(title, string(title.Type)),
 		"Guid":      guids,
 	}
 	if title.Type == frontend.TypeEpisode {

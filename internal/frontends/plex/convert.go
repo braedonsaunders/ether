@@ -143,6 +143,19 @@ func localAgentGUID(key frontend.RatingKey) string {
 	return "com.plexapp.agents.none://" + key.String() + "?lang=xn"
 }
 
+// movieGUID is guidFor for a title served as plexType. A plugin film no agent
+// matched is named the way Plex's own server names one: Plex Web files a movie
+// under the com.plexapp.agents.none scheme as a home video, whose page has no
+// Cast & Crew.
+func movieGUID(t *frontend.Title, plexType string) string {
+	guid := guidFor(t)
+	if id, ok := strings.CutPrefix(guid, "com.plexapp.agents.none://"); ok && plexType == plexBaseMovie && t.Key.IsPluginKey() {
+		id, _, _ = strings.Cut(id, "?")
+		return "local://" + id
+	}
+	return guid
+}
+
 func showGUID(show frontend.RatingKey, ids frontend.IDs) string {
 	return guidFor(&frontend.Title{Key: show, Type: frontend.TypeShow, IDs: ids})
 }
@@ -393,6 +406,7 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 		AddedAt:       unixOrZero(added),
 		UpdatedAt:     unixOrZero(t.UpdatedAt),
 	}
+	m.GUID = movieGUID(t, m.Type)
 	if t.Key.IsPluginKey() && t.MediaClass == frontend.MediaClassVideo && m.Type == "clip" {
 		if base, ok := s.kindSectionBaseForTitle(ctx, t); ok && base == plexBaseArtist {
 			stampMusicVideo(m, t)

@@ -1212,3 +1212,50 @@ func TestKindDecisionWaitsOutsideOwnerGate(t *testing.T) {
 		t.Fatal("cold decision did not open the resolved track")
 	}
 }
+
+// filmKindExperience publishes one plugin library declared as Plex movies.
+type filmKindExperience struct{ *kindExperience }
+
+func kindFilm() core.Title {
+	return core.Title{
+		Key: core.PluginKey(1301), Type: core.TypeMovie, Title: "Film One", LibraryID: 9,
+		Cast: []core.Person{{Name: "Ada Example"}}, Studios: []string{"Example House"},
+	}
+}
+
+func (e *filmKindExperience) PublishedViews(context.Context) ([]frontend.View, error) {
+	return []frontend.View{{ID: "9", LibraryID: 9, Name: "Films", Type: core.TypeMovie, Virtual: true, KindKey: "films", PluginID: "films", Native: plexBaseMovie}}, nil
+}
+
+func (e *filmKindExperience) Item(_ context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+	if film := kindFilm(); film.Key == req.Key {
+		return frontend.ItemDetail{Title: film}, nil
+	}
+	return frontend.ItemDetail{}, core.ErrNotFound
+}
+
+// Plex Web shows a movie whose guid is under com.plexapp.agents.none as a home
+// video, with no Cast & Crew.
+func TestKindFilmIsNotAHomeVideo(t *testing.T) {
+	srv := newTestServer(testServerDeps{Experience: &filmKindExperience{newKindExperience()}})
+	film := kindFilm()
+	key := film.Key.String()
+	rec := serveKindRoute(t, srv, srv.handleMetadata, "/library/metadata/"+key, map[string]string{"key": key}, &ownerUser)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	md := decodeMetadata(t, rec.Body.Bytes())
+	if len(md) != 1 {
+		t.Fatalf("film metadata = %d, want 1", len(md))
+	}
+	guid, _ := md[0]["guid"].(string)
+	if md[0]["type"] != plexBaseMovie || !strings.HasPrefix(guid, "local://") || md[0]["studio"] != "Example House" {
+		t.Errorf("film type, guid, studio = %v, %v, %v", md[0]["type"], md[0]["guid"], md[0]["studio"])
+	}
+	if roles, _ := md[0]["Role"].([]any); len(roles) != 1 {
+		t.Errorf("film roles = %v, want 1", md[0]["Role"])
+	}
+	if got := movieGUID(&film, plexTypeClip); got != guidFor(&film) {
+		t.Errorf("clip guid = %q, want the personal media form", got)
+	}
+}
