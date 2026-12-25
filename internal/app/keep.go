@@ -55,7 +55,7 @@ func (a *App) initKeep(installID string) {
 	sources := func() match.Sources {
 		return match.Sources{
 			Usenet: a.keepUsenet(),
-			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
+			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
 			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,

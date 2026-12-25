@@ -209,14 +209,17 @@ func TestASourceThatIsNotAllowed(t *testing.T) {
 		may     []string // that may be asked
 		missing bool     // one of them is
 	}{
-		{"two that answer", []string{"four", "five"}, false},
-		{"nobody", []string{"gone"}, false},
-		{"the paused one too", []string{"four", "paused"}, true},
+		{"two that answer", []string{"four", "five"}, false, 1},
+		{"nobody", []string{"gone"}, false, 0},
+		{"the paused one too", []string{"four", "paused"}, true, 1},
 	} {
 		inBubble(t, tc.name, func(t *testing.T, s Sources, j keep.Job) {
 			sources := &tenSources{asked: map[string]int{}, down: map[string]int{"paused": http.StatusTooManyRequests, "three": http.StatusInternalServerError}, only: &core.ReleaseSources{Indexers: tc.may}}
-			search := sources.search(t, s).SearchForKeep
+			res := sources.search(t, s)
+			search := res.SearchForKeep
+			s.NoSources = func(string) bool { return res.KeepNobodyServes("1080p") }
 			film := filmOf(700, "Low Tide")
+		told    int      // the searches in the title's history
 			film.Key = j.TitleKey
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return film, nil }
 			s.Search = func(ctx context.Context, title *core.Title, _ string) ([]core.Release, error) {
@@ -230,7 +233,8 @@ func TestASourceThatIsNotAllowed(t *testing.T) {
 			if d := time.Until(j.WaitUntil); j.Outcome != keep.JobNoRelease || j.LooksAgain() != tc.missing || !tc.missing && d < 6*time.Hour-time.Minute {
 				t.Errorf("looks again %v after %v: %+v", j.LooksAgain(), d, j)
 			}
-			if h := searched(t, s, j.TitleKey); len(h) != 1 || h[0].Detail.Missing != tc.missing {
+			// Where nobody was asked there was no search to tell of.
+			if h := searched(t, s, j.TitleKey); len(h) != tc.told || len(h) == 1 && h[0].Detail.Missing != tc.missing {
 				t.Errorf("the history says %+v", h)
 			}
 			for name, n := range sources.asked {

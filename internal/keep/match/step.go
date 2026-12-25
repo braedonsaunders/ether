@@ -71,6 +71,9 @@ type Sources struct {
 	// whether a source answered: resolver.ReviewForKeep. Nil: Search, if it
 	// had no error.
 	Review func(context.Context, *core.Title, string) (core.KeepReview, error)
+	// NoSources reports whether the settings leave nobody to ask for the profile, so that
+	// no search is told of: resolver.KeepNobodyServes. Nil: they never do.
+	NoSources func(profile string) bool
 	// Better compares a release with the copy that a title is kept with:
 	// resolver.CompareForKeep, and an error while Keep is off. It must not wait: it is
 	// asked under Keep's locks. Without it there are no upgrades.
@@ -735,7 +738,8 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		}
 	}
 	chose := func(core.Release, string) {}
-	if (searchErr == nil || holds) && !season && !p.repairs { // nobody was asked for that
+	unasked := season || p.repairs || found == 0 && p.NoSources != nil && p.NoSources(profile)
+	if (searchErr == nil || holds) && !unasked {
 		// The choice is filled in below. Every exit carries it to the history, but one
 		// that holds off: that search is not over, unless an account has a copy already.
 		search := &keep.HistorySearch{Found: found, Missing: lacks}
