@@ -1,7 +1,9 @@
 package personalize
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"reflect"
@@ -289,6 +291,23 @@ func (e *Engine) LoadModels(ctx context.Context, viewers []int64, before func(co
 	return nil
 }
 
+// ReadMissingModels reads the stored models that a page of the viewer needs and that are not
+// in memory, before PageListingRevision is asked. A page that reads them itself would be out
+// of date by that.
+func (e *Engine) ReadMissingModels(ctx context.Context, viewer int64) {
+	if e.opts.DB == nil {
+		return
+	}
+	for _, id := range []int64{viewer, genericID} {
+		e.mu.Lock()
+		missing := e.models[id] == nil
+		e.mu.Unlock()
+		if missing && (id > 0 || id == genericID) {
+			e.readPublishedModel(ctx, id)
+		}
+	}
+}
+
 func (e *Engine) runColdLoad(ctx context.Context, id int64, load *coldLoad) {
 	defer func() {
 		// A request's panic would end only that request.
@@ -471,7 +490,7 @@ func (e *Engine) installPublishedOwner(ent *ownerEntry, output outputOwnerRows, 
 		}
 	}
 	if ent.partial != wasPartial || !reflect.DeepEqual(ent.rows, before) {
-		e.ownerChangedLocked()
+		e.ownerChangedLocked(sources.prefix)
 	}
 }
 
@@ -498,9 +517,13 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		defer unlock()
 	}
 	e.mu.Lock()
-	known := ent.published
+	known, entAt := ent.published, ent.at
 	e.mu.Unlock()
 	latest, stamp, err := e.readPublishedOwner(ctx, durableKey, known)
+	if err == nil && stamp.Revision == known && known != 0 && stamp.At.After(entAt) {
+		// Another server found the same rows again. When they are due next is with them.
+		latest, stamp, err = e.readPublishedOwner(ctx, durableKey, 0)
+	}
 	if err != nil {
 		return
 	}
@@ -509,7 +532,7 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		e.mu.Unlock()
 		return
 	}
-	if stamp.Revision > ent.published && stamp.Revision != known {
+	if stamp.Revision > ent.published && stamp.Revision != known || stamp.Revision == known && stamp.At.After(ent.at) {
 		e.installPublishedOwner(ent, latest, stamp, sources, placed)
 	}
 	if stamp.Invalid {
@@ -521,6 +544,7 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		}
 	}
 	fresh := !stamp.Invalid && !ent.at.IsZero() && e.now().Before(ent.nextRetry)
+	shown, shownPartial, shownRevision := ent.rows, ent.partial, ent.published
 	e.mu.Unlock()
 	if fresh {
 		return
@@ -556,7 +580,15 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 	}
 	output := outputOwnerRows{Day: hc.Now.Format("2006-01-02"), NextRetry: retry, Partial: partial,
 		Rows: mapOutput(rows, encodeOutputCollectionRow)}
-	revision, err := homepublish.PublishAll(ctx, e.opts.DB, at, homepublish.Artifact{Kind: ownerOutputKind, Scope: durableKey, Value: output, ViewerID: user.ID})
+	artifact := homepublish.Artifact{Kind: ownerOutputKind, Scope: durableKey, Value: output, ViewerID: user.ID}
+	if !stamp.Invalid && shownRevision != 0 && partial == shownPartial && sameOutputRows(output.Rows, shown) {
+		// After each start, and each hour, the rows are read again and are the same. No page
+		// is out of date for that, and none is built again.
+		if renewed, err := homepublish.Renew(ctx, e.opts.DB, shownRevision, at, artifact); renewed || err != nil {
+			return
+		}
+	}
+	revision, err := homepublish.PublishAll(ctx, e.opts.DB, at, artifact)
 	if err == nil {
 		e.mu.Lock()
 		ent.published = max(ent.published, revision)
@@ -565,6 +597,24 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 	if err != nil && ctx.Err() == nil {
 		e.log.Debug("personalize: publish owner rows", "err", err)
 	}
+}
+
+// sameOutputRows compares as they are saved: what is read back has lost nothing by that.
+func sameOutputRows(output []outputCollectionRow, shown []core.CollectionRow) bool {
+	if len(output) != len(shown) {
+		return false
+	}
+	for i := range output {
+		now, err := json.Marshal(output[i])
+		if err != nil {
+			return false
+		}
+		before, err := json.Marshal(encodeOutputCollectionRow(shown[i]))
+		if err != nil || !bytes.Equal(now, before) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Engine) libraryInput(ctx context.Context) (uint64, error) {

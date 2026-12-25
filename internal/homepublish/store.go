@@ -286,21 +286,48 @@ func ReplaceKind(ctx context.Context, db *sql.DB, kind string, at time.Time, art
 	return publish(ctx, db, kind, at, artifacts)
 }
 
+func encode(artifact Artifact) (string, error) {
+	payload, err := json.Marshal(artifact.Value)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(envelope{Version: documentVersion, Payload: payload})
+	if err != nil {
+		return "", err
+	}
+	document := store.PackJSONText(raw, storedLimit, decodedLimit)
+	if document == "" {
+		return "", fmt.Errorf("Home output %s exceeds storage limit", artifact.Kind)
+	}
+	return document, nil
+}
+
+// Renew saves again what was published with revision, when only its age and what goes with
+// that are new. Pages made with it stay as they are. It reports false when something else
+// has been published since.
+func Renew(ctx context.Context, db *sql.DB, revision uint64, at time.Time, artifact Artifact) (bool, error) {
+	document, err := encode(artifact)
+	if err != nil {
+		return false, err
+	}
+	result, err := store.WorkDB(ctx, db).ExecContext(ctx, `
+UPDATE home_published SET fetched_at = ?, document = ? WHERE kind = ? AND scope = ? AND revision = ?`,
+		at.UnixNano(), document, artifact.Kind, artifact.Scope, revision)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
+}
+
 func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, artifacts []Artifact) (uint64, error) {
 	documents := make([]string, len(artifacts))
 	for i, artifact := range artifacts {
-		payload, err := json.Marshal(artifact.Value)
+		document, err := encode(artifact)
 		if err != nil {
 			return 0, err
 		}
-		raw, err := json.Marshal(envelope{Version: documentVersion, Payload: payload})
-		if err != nil {
-			return 0, err
-		}
-		documents[i] = store.PackJSONText(raw, storedLimit, decodedLimit)
-		if documents[i] == "" {
-			return 0, fmt.Errorf("Home output %s exceeds storage limit", artifact.Kind)
-		}
+		documents[i] = document
 	}
 	tx, err := store.WorkDB(ctx, db).BeginTx(ctx, nil)
 	if err != nil {

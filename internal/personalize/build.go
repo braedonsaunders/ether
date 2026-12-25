@@ -1915,7 +1915,7 @@ func (e *Engine) clearOwnerRows() {
 	}
 	e.layoutVer++
 	e.ownerVer++
-	e.ownerServed = false
+	clear(e.ownerServed)
 	e.mu.Unlock()
 	e.memoMu.Lock()
 	e.memo = map[memoKey]*memoEntry{}
@@ -1948,7 +1948,7 @@ func (e *Engine) clearViewerOwnerRows(viewerID int64) {
 	}
 	e.layoutVer++
 	e.ownerVer++
-	e.ownerServed = false
+	delete(e.ownerServed, ownerViewer(prefix))
 }
 
 func (e *Engine) ownerViewerScope(user *core.User, pl *pagePlan) (prefix, viewerScope string) {
@@ -2014,7 +2014,10 @@ func (s ownerSources) key(id string) string {
 // any page, then rows the same page published for an earlier placed set,
 // while this placed set is loading.
 func (e *Engine) standInOwnerRowsLocked(prefix, day, prevDay, viewerScope string, placed []string, sources ownerSources) ([]core.CollectionRow, time.Time) {
-	e.ownerServed = true
+	if e.ownerServed == nil {
+		e.ownerServed = map[string]bool{}
+	}
+	e.ownerServed[ownerViewer(prefix)] = true
 	byID := make(map[string]core.CollectionRow, len(placed))
 	atByID := make(map[string]time.Time, len(placed))
 	missing := make(map[string]bool, len(placed))
@@ -2542,20 +2545,27 @@ func (e *Engine) fetchOwnerRows(key string, sources ownerSources, user *core.Use
 	}
 	e.trimOwnerRowsLocked(key, sources, placed)
 	if ent.partial != wasPartial || !reflect.DeepEqual(ent.rows, before) {
-		e.ownerChangedLocked()
+		e.ownerChangedLocked(key)
 	}
 }
 
 // ownerChangedLocked moves the owner-row version after other rows land in
 // memory, so screens and memo entries built from the old rows are rebuilt.
-// Rows no page has read since the version last moved cannot be in any of
-// them: a cold start loading the durable publication would otherwise
-// invalidate the very Home visit that loaded it. Caller holds e.mu.
-func (e *Engine) ownerChangedLocked() {
-	if e.ownerServed {
+// key names the rows, which begin with their viewer. Rows no page of that
+// viewer has read since they last changed cannot be in any of them: a cold
+// start loading the durable publication would otherwise invalidate the very
+// Home visit that loaded it, and those of everybody else. Caller holds e.mu.
+func (e *Engine) ownerChangedLocked(key string) {
+	if viewer := ownerViewer(key); e.ownerServed[viewer] {
 		e.ownerVer++
-		e.ownerServed = false
+		delete(e.ownerServed, viewer)
 	}
+}
+
+// ownerViewer is the viewer whose rows a key of owner or ownerGood names.
+func ownerViewer(key string) string {
+	viewer, _, _ := strings.Cut(key, "|")
+	return viewer
 }
 
 func (e *Engine) publishOwnerRowLocked(key string, sources ownerSources, day string, attempt uint64, ent *ownerEntry, res fetchedOwnerRow) {

@@ -1020,6 +1020,9 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				if clock := a.fixtureClock(); clock != nil {
 					now = clock()
 				}
+				if protocol == "vela" {
+					a.personalize.ReadMissingModels(ctx, u.ID)
+				}
 				ranking := a.personalize.PageListingRevision(u.ID, now)
 				rows := a.homeRowsRevision(ctx, u, protocol)
 				revision.Listing += "." + rows
