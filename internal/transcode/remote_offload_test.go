@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -366,96 +367,100 @@ func TestSingleBudgetLocalAndRemoteSlots(t *testing.T) {
 }
 
 func TestLocalViewerPreemptsRemoteSlotWithoutStarvation(t *testing.T) {
-	m := newTestManager(t, newFakeRunner(), config.Transcode{MaxTranscodes: 1})
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		m := newTestManager(t, newFakeRunner(), config.Transcode{MaxTranscodes: 1})
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
 
-	preempted := make(chan struct{}, 1)
-	remoteRelease, err := m.AcquireRemoteSlot(ctx, func() {
+		preempted := make(chan struct{}, 1)
+		remoteRelease, err := m.AcquireRemoteSlot(ctx, func() {
+			select {
+			case preempted <- struct{}{}:
+			default:
+			}
+		})
+		if err != nil {
+			t.Fatalf("AcquireRemoteSlot: %v", err)
+		}
+		if got := m.RemoteEncodingCount(); got != 1 {
+			t.Fatalf("RemoteEncodingCount() = %d, want 1", got)
+		}
+
+		// Local viewer arrives while MaxTranscodes=1 is occupied by a remote slot:
+		// must preempt the remote slot immediately without blocking or failing.
+		_, viewerRelease, err := m.AcquireTranscodeSlot(ctx, SlotViewer)
+		if err != nil {
+			t.Fatalf("AcquireTranscodeSlot(SlotViewer) failed instead of preempting remote: %v", err)
+		}
+		defer viewerRelease()
+
 		select {
-		case preempted <- struct{}{}:
-		default:
+		case <-preempted:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for remote slot onPreempt callback")
+		}
+
+		if got := m.LocalEncodingCount(); got != 1 {
+			t.Fatalf("LocalEncodingCount() = %d, want 1", got)
+		}
+		if got := m.RemoteEncodingCount(); got != 0 {
+			t.Fatalf("RemoteEncodingCount() = %d, want 0", got)
+		}
+		if got := m.EncodingCount(); got != 1 {
+			t.Fatalf("EncodingCount() = %d, want 1", got)
+		}
+
+		// Late release of the preempted remote slot must not alter the local viewer's budget.
+		remoteRelease()
+		remoteRelease()
+		if got := m.EncodingCount(); got != 1 {
+			t.Fatalf("EncodingCount() after late remoteRelease = %d, want 1", got)
 		}
 	})
-	if err != nil {
-		t.Fatalf("AcquireRemoteSlot: %v", err)
-	}
-	if got := m.RemoteEncodingCount(); got != 1 {
-		t.Fatalf("RemoteEncodingCount() = %d, want 1", got)
-	}
-
-	// Local viewer arrives while MaxTranscodes=1 is occupied by a remote slot:
-	// must preempt the remote slot immediately without blocking or failing.
-	_, viewerRelease, err := m.AcquireTranscodeSlot(ctx, SlotViewer)
-	if err != nil {
-		t.Fatalf("AcquireTranscodeSlot(SlotViewer) failed instead of preempting remote: %v", err)
-	}
-	defer viewerRelease()
-
-	select {
-	case <-preempted:
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for remote slot onPreempt callback")
-	}
-
-	if got := m.LocalEncodingCount(); got != 1 {
-		t.Fatalf("LocalEncodingCount() = %d, want 1", got)
-	}
-	if got := m.RemoteEncodingCount(); got != 0 {
-		t.Fatalf("RemoteEncodingCount() = %d, want 0", got)
-	}
-	if got := m.EncodingCount(); got != 1 {
-		t.Fatalf("EncodingCount() = %d, want 1", got)
-	}
-
-	// Late release of the preempted remote slot must not alter the local viewer's budget.
-	remoteRelease()
-	remoteRelease()
-	if got := m.EncodingCount(); got != 1 {
-		t.Fatalf("EncodingCount() after late remoteRelease = %d, want 1", got)
-	}
 }
 
 func TestLocalViewerPreemptsBackgroundBeforeRemote(t *testing.T) {
-	m := newTestManager(t, newFakeRunner(), config.Transcode{MaxTranscodes: 2})
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		m := newTestManager(t, newFakeRunner(), config.Transcode{MaxTranscodes: 2})
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
 
-	var remotePreempted atomic.Bool
-	remoteRelease, err := m.AcquireRemoteSlot(ctx, func() {
-		remotePreempted.Store(true)
+		var remotePreempted atomic.Bool
+		remoteRelease, err := m.AcquireRemoteSlot(ctx, func() {
+			remotePreempted.Store(true)
+		})
+		if err != nil {
+			t.Fatalf("AcquireRemoteSlot: %v", err)
+		}
+		defer remoteRelease()
+
+		bgCtx, bgRelease, err := m.AcquireTranscodeSlot(ctx, SlotBackground)
+		if err != nil {
+			t.Fatalf("AcquireTranscodeSlot(SlotBackground): %v", err)
+		}
+		defer bgRelease()
+
+		// First local viewer must preempt SlotBackground, preserving SlotRemote.
+		_, v1Release, err := m.AcquireTranscodeSlot(ctx, SlotViewer)
+		if err != nil {
+			t.Fatalf("AcquireTranscodeSlot(SlotViewer 1): %v", err)
+		}
+		defer v1Release()
+		if !errors.Is(bgCtx.Err(), context.Canceled) {
+			t.Fatalf("background slot was not preempted first: %v", bgCtx.Err())
+		}
+		if remotePreempted.Load() || m.RemoteEncodingCount() != 1 {
+			t.Fatalf("remote slot was preempted while background was available (preempted=%v remote=%d)", remotePreempted.Load(), m.RemoteEncodingCount())
+		}
+
+		// Second local viewer must now preempt SlotRemote.
+		_, v2Release, err := m.AcquireTranscodeSlot(ctx, SlotViewer)
+		if err != nil {
+			t.Fatalf("AcquireTranscodeSlot(SlotViewer 2): %v", err)
+		}
+		defer v2Release()
+		if m.RemoteEncodingCount() != 0 || m.LocalEncodingCount() != 2 {
+			t.Fatalf("after second viewer: local=%d remote=%d, want local=2 remote=0", m.LocalEncodingCount(), m.RemoteEncodingCount())
+		}
 	})
-	if err != nil {
-		t.Fatalf("AcquireRemoteSlot: %v", err)
-	}
-	defer remoteRelease()
-
-	bgCtx, bgRelease, err := m.AcquireTranscodeSlot(ctx, SlotBackground)
-	if err != nil {
-		t.Fatalf("AcquireTranscodeSlot(SlotBackground): %v", err)
-	}
-	defer bgRelease()
-
-	// First local viewer must preempt SlotBackground, preserving SlotRemote.
-	_, v1Release, err := m.AcquireTranscodeSlot(ctx, SlotViewer)
-	if err != nil {
-		t.Fatalf("AcquireTranscodeSlot(SlotViewer 1): %v", err)
-	}
-	defer v1Release()
-	if !errors.Is(bgCtx.Err(), context.Canceled) {
-		t.Fatalf("background slot was not preempted first: %v", bgCtx.Err())
-	}
-	if remotePreempted.Load() || m.RemoteEncodingCount() != 1 {
-		t.Fatalf("remote slot was preempted while background was available (preempted=%v remote=%d)", remotePreempted.Load(), m.RemoteEncodingCount())
-	}
-
-	// Second local viewer must now preempt SlotRemote.
-	_, v2Release, err := m.AcquireTranscodeSlot(ctx, SlotViewer)
-	if err != nil {
-		t.Fatalf("AcquireTranscodeSlot(SlotViewer 2): %v", err)
-	}
-	defer v2Release()
-	if m.RemoteEncodingCount() != 0 || m.LocalEncodingCount() != 2 {
-		t.Fatalf("after second viewer: local=%d remote=%d, want local=2 remote=0", m.LocalEncodingCount(), m.RemoteEncodingCount())
-	}
 }
