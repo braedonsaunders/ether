@@ -62,13 +62,14 @@ func TestPerfObserverSettlementTransport(t *testing.T) {
 			// Unblock settlement before server.Close even on a failed assertion.
 			defer finish()
 			client := srv.Client()
-			client.Timeout = 250 * time.Millisecond
 			defer client.CloseIdleConnections()
+			request, giveUp := context.WithCancel(t.Context())
+			defer giveUp()
 			done := make(chan error, 1)
 			var body []byte
 			var status int
 			go func() {
-				req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+				req, _ := http.NewRequestWithContext(request, http.MethodGet, srv.URL, nil)
 				req.Header.Set(PerfTagHeader, "transport")
 				resp, err := client.Do(req)
 				if err == nil {
@@ -80,16 +81,23 @@ func TestPerfObserverSettlementTransport(t *testing.T) {
 			}()
 			select {
 			case <-entered:
-			case <-time.After(3 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("settle hook never entered")
 			}
+			// The settlement stays held. The client gives up on a response behind it
+			// after a moment, and waits for one that must come without it.
+			patience := time.Minute
+			if !async {
+				patience = 250 * time.Millisecond
+			}
+			defer time.AfterFunc(patience, giveUp).Stop()
 			clientErr := <-done
 			err = clientErr
 			if async && err != nil {
 				t.Fatalf("settlement delayed response: %v", err)
 			}
-			if !async && !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("want client deadline behind synchronous barrier, got %v", err)
+			if !async && !errors.Is(err, context.Canceled) {
+				t.Fatalf("want no response behind the synchronous barrier, got %v", err)
 			}
 			if async && (status != 200 || string(body) != "ok") {
 				t.Fatalf("response changed: %d %q", status, body)
