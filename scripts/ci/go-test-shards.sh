@@ -48,3 +48,24 @@ run_go_test_shard() {
         return 1
     fi
 }
+
+# go_test_rest_packages SHARD prints the packages of one of the rest shards that run
+# without the race detector: on Windows and in the small run of a fork's pull request.
+# Together they are every package the table's windows shards don't run.
+go_test_rest_packages() {
+    local pattern exclude='^$' packages
+    case "$1" in
+        rest)           pattern='.'; exclude='/ether/internal/([f-z]|catalog($|/))' ;;
+        rest-catalog)   pattern='/ether/internal/catalog($|/)' ;;
+        rest-frontends) pattern='/ether/internal/[f-o]'; exclude='/ether/internal/livetv($|/)' ;;
+        rest-livetv)    pattern='/ether/internal/livetv($|/)' ;;
+        rest-p-r)       pattern='/ether/internal/[p-r]' ;;
+        rest-s-z)       pattern='/ether/internal/[s-z]' ;;
+        *)
+            printf '::error::unknown rest shard: %s\n' "$1" >&2
+            return 1
+            ;;
+    esac
+    packages=$(go list ./...) || return 1
+    grep -vE '/ether/internal/(app|transcode|playback)($|/)' <<< "$packages" | grep -E "$pattern" | grep -vE "$exclude"
+}

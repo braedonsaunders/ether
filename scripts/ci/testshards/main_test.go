@@ -1,8 +1,11 @@
 package main
 
 import (
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -559,6 +562,90 @@ func TestEveryGoTestHasTheOneLimit(t *testing.T) {
 	} {
 		if err := checkLimits(workflow); (err == nil) != ok {
 			t.Errorf("%q: %v", workflow, err)
+		}
+	}
+}
+
+// A fork's pull request runs every Go test once, in the shards of the Windows
+// runners but on Linux. Each Linux test of the packages the table splits there needs
+// a shard, and the rest shards together are all other packages, each once.
+func TestForkRunHasEveryLinuxTest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the shell function is tested where the run is")
+	}
+	t.Chdir(filepath.Join("..", "..", ".."))
+	lines, err := readTable(tablePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(workflowPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := regexp.MustCompile(`(?s)\n  go-once:\n.*?\n        shard: \[([^\]]+)\]`).FindSubmatch(raw)
+	if match == nil {
+		t.Fatal("the job go-once has no shards")
+	}
+	shards := strings.Split(strings.ReplaceAll(string(match[1]), " ", ""), ",")
+
+	ran := map[string]int{}
+	var table []*line
+	for _, shard := range shards {
+		if strings.HasPrefix(shard, "rest") {
+			cmd := exec.Command("bash", "-c", `source scripts/ci/go-test-shards.sh && go_test_rest_packages "$1"`, "bash", shard)
+			cmd.Env = append(os.Environ(), "GOOS=linux", "CGO_ENABLED=1")
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("%s: %v", shard, err)
+			}
+			for _, pkg := range strings.Fields(string(out)) {
+				ran[pkg]++
+			}
+			continue
+		}
+		found := false
+		for _, l := range lines {
+			if l.os == "windows" && l.shard == shard {
+				if l.importPaths, err = importPaths("linux", l.packages); err != nil {
+					t.Fatal(err)
+				}
+				table, found = append(table, l), true
+			}
+		}
+		if !found {
+			t.Errorf("the table has no windows shard %s", shard)
+		}
+	}
+	split := map[string]bool{}
+	for _, l := range table {
+		for _, pkg := range l.importPaths {
+			split[pkg] = true
+		}
+	}
+	all, err := importPaths("linux", []string{"./..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pkg := range all {
+		if want := map[bool]int{false: 1, true: 0}[split[pkg]]; ran[pkg] != want {
+			t.Errorf("%s runs in %d rest shards, want %d", pkg, ran[pkg], want)
+		}
+	}
+	for pkg := range split {
+		names, err := listTests("linux", pkg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			whole, some, partial := false, false, false
+			for _, l := range table {
+				if slices.Contains(l.importPaths, pkg) {
+					whole, some, partial = whole || l.whole(name), some || l.some(name), partial || l.partial(name)
+				}
+			}
+			if !whole || partial && !some {
+				t.Errorf("%s.%s has no shard, or not for all its subtests", pkg, name)
+			}
 		}
 	}
 }

@@ -17,6 +17,12 @@ on:
   # No paths filter on pull requests: a workflow skipped by a filter never
   # reports its checks, which leaves a required check pending forever. The
   # `changes` job skips the heavy jobs for documentation-only changes instead.
+  #
+  # A pull request from a fork gets a small run: every Go test once, without the race
+  # detector, the packages it changes with it and on PostgreSQL, the linters, the
+  # builds and the web console. The whole run takes the machines two hours, and the
+  # change gets it when its batch reaches beta. To have it here, set the label full-ci and
+  # choose "Re-run all jobs": the label alone starts nothing.
   pull_request:
 
 # Cancel superseded PR checks. Serialize beta pushes without interrupting
@@ -41,8 +47,12 @@ jobs:
     name: Detect code changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # the label full-ci
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      full: ${{ steps.scope.outputs.full }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,6 +76,22 @@ jobs:
             echo "Documentation-only change: the build and test jobs are skipped."
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Whole run, or the small one of a fork's pull request?
+        id: scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          full=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            # Asked now, not read from the event: a rerun sees a label set since.
+            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$NUMBER/labels" --jq '.[].name')
+            if ! grep -qx full-ci <<< "$labels"; then full=false; fi
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "Whole run: $full"
 
   lint:
     name: Lint (Go, workflows, scripts)
@@ -184,7 +210,7 @@ jobs:
     name: Go (${{ matrix.os }} / ${{ matrix.shard }})
     needs: [changes, beta-preflight]
     # Keep the full matrix scheduled after preflight even if preflight failed.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true' }}
     timeout-minutes: 140
     env:
       GOEXPERIMENT: simd
@@ -691,22 +717,7 @@ jobs:
               GOTMPDIR=$(cygpath -aw "$test_tmp")
               export GOTMPDIR TEMP="$GOTMPDIR" TMP="$GOTMPDIR"
 
-              exclude='^$'
-              case "$SHARD" in
-                rest)           pattern='.'; exclude='/ether/internal/([f-z]|catalog($|/))' ;;
-                rest-catalog)   pattern='/ether/internal/catalog($|/)' ;;
-                rest-frontends) pattern='/ether/internal/[f-o]'; exclude='/ether/internal/livetv($|/)' ;;
-                rest-livetv)    pattern='/ether/internal/livetv($|/)' ;;
-                rest-p-r)       pattern='/ether/internal/[p-r]' ;;
-                rest-s-z)       pattern='/ether/internal/[s-z]' ;;
-                *)
-                  echo "::error::unknown Windows rest shard: $SHARD" >&2
-                  exit 1
-                  ;;
-              esac
-              # shellcheck disable=SC2016 # $ is a regex anchor
-              pkgs=$(go list ./... | grep -vE '/ether/internal/(app|transcode|playback)($|/)')
-              printf '%s\n' "$pkgs" | grep -E "$pattern" | grep -vE "$exclude" | xargs -n 50 bash scripts/ci/checks.sh run go test -timeout "$GO_TEST_LIMIT"
+              go_test_rest_packages "$SHARD" | xargs -n 50 bash scripts/ci/checks.sh run go test -timeout "$GO_TEST_LIMIT"
               ;;
             *)
               # internal/app, transcode and playback: scripts/ci/go-test-shards.txt.
@@ -758,6 +769,169 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  go-once:
+    name: Go once (${{ matrix.shard }})
+    # A fork's pull request: every Go test once, without the race detector. The
+    # shards are those of the Windows runners.
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'false'
+    timeout-minutes: 140
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [app-a-f, app-g-p, app-prism-late, app-q-z, app-migrations, app-upgrade, app-upgrade-pre-listen, app-upgrade-older-swaps, transcode-playback, rest, rest-catalog, rest-frontends, rest-livetv, rest-p-r, rest-s-z]
+    env:
+      GOEXPERIMENT: simd
+    steps:
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cache protocol specs
+        id: specs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-specs
+          key: protocol-specs-${{ hashFiles('internal/conform/specs/manifest.json') }}
+      - name: Stage protocol specs
+        env:
+          SPECS_CACHE_HIT: ${{ steps.specs.outputs.cache-hit }}
+        run: |
+          if [ "$SPECS_CACHE_HIT" != 'true' ]; then
+            bash internal/conform/specs/fetch.sh .ci-specs
+          fi
+          echo "ETHER_CONFORM_SPECS_DIR=$GITHUB_WORKSPACE/.ci-specs" >> "$GITHUB_ENV"
+      - name: Cache pinned ffmpeg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/ffmpeg/linux-amd64
+          key: ffmpeg-linux-amd64-${{ hashFiles('packaging/ffmpeg.lock.json') }}
+      - name: Stage pinned ffmpeg/ffprobe
+        # Without them the media tests would skip and look green.
+        run: |
+          bash scripts/fetch-ffmpeg.sh linux-amd64
+          staged="$GITHUB_WORKSPACE/dist/ffmpeg/linux-amd64"
+          "$staged/ffmpeg" -hide_banner -version
+          "$staged/ffprobe" -hide_banner -version
+          echo "$staged" >> "$GITHUB_PATH"
+      - name: Test
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          source scripts/ci/checks.sh
+          source scripts/ci/go-test-shards.sh
+          case "$SHARD" in
+            rest*) go_test_rest_packages "$SHARD" | xargs -n 50 bash scripts/ci/checks.sh run go test -timeout "$GO_TEST_LIMIT" ;;
+            *)     run_go_test_shard windows "$SHARD" ;;
+          esac
+          finish_ci_checks
+      - name: Summarize test failures
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: bash
+        run: bash scripts/ci/checks.sh summary
+
+  go-changed:
+    name: Changed Go packages (${{ matrix.mode }})
+    # A fork's pull request: the packages it changes with the race detector, and on
+    # PostgreSQL (scripts/ci/changedtests).
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'false'
+    timeout-minutes: 140
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [race, postgres]
+    services:
+      postgres:
+        # PostgreSQL 14 is Ether's minimum supported server version.
+        image: postgres:14
+        env:
+          POSTGRES_USER: ether
+          POSTGRES_PASSWORD: ether
+          POSTGRES_DB: ether
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ether -d ether"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      GOEXPERIMENT: simd
+    steps:
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit and its first parent, the base.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cache protocol specs
+        id: specs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-specs
+          key: protocol-specs-${{ hashFiles('internal/conform/specs/manifest.json') }}
+      - name: Stage protocol specs
+        env:
+          SPECS_CACHE_HIT: ${{ steps.specs.outputs.cache-hit }}
+        run: |
+          if [ "$SPECS_CACHE_HIT" != 'true' ]; then
+            bash internal/conform/specs/fetch.sh .ci-specs
+          fi
+          echo "ETHER_CONFORM_SPECS_DIR=$GITHUB_WORKSPACE/.ci-specs" >> "$GITHUB_ENV"
+      - name: Cache pinned ffmpeg
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/ffmpeg/linux-amd64
+          key: ffmpeg-linux-amd64-${{ hashFiles('packaging/ffmpeg.lock.json') }}
+      - name: Stage pinned ffmpeg/ffprobe
+        # Without them the media tests would skip and look green.
+        run: |
+          bash scripts/fetch-ffmpeg.sh linux-amd64
+          staged="$GITHUB_WORKSPACE/dist/ffmpeg/linux-amd64"
+          "$staged/ffmpeg" -hide_banner -version
+          "$staged/ffprobe" -hide_banner -version
+          echo "$staged" >> "$GITHUB_PATH"
+      - name: Test
+        shell: bash
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          source scripts/ci/checks.sh
+          flags=()
+          if [ "$MODE" = race ]; then
+            # See GOFLAGS of the Go job.
+            export GOFLAGS=-gcflags=modernc.org/...=-d=checkptr=0
+            flags=(-race)
+          else
+            export ETHER_TEST_POSTGRES='postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable'
+          fi
+          plan=$(git diff --name-only HEAD^1 HEAD | go run ./scripts/ci/changedtests "$MODE")
+          if [ -z "$plan" ]; then echo "This pull request changes no test for this."; exit 0; fi
+          printf 'Plan:\n%s\n' "$plan"
+          while IFS=$'\t' read -r pattern packages <&3; do
+            select=()
+            if [ "$pattern" != - ]; then select=(-run "$pattern"); fi
+            read -ra list <<< "$packages"
+            run_ci_check go test -count=1 -timeout "$GO_TEST_LIMIT" "${flags[@]}" "${select[@]}" "${list[@]}"
+          done 3<<< "$plan"
+          finish_ci_checks
+      - name: Summarize test failures
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        shell: bash
+        run: bash scripts/ci/checks.sh summary
+
   cross-compile:
     name: Cross-compile Go
     needs: changes
@@ -794,7 +968,7 @@ jobs:
   postgres:
     name: PostgreSQL 14 (${{ matrix.shard || matrix.package }})
     needs: [changes, beta-preflight]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true' }}
     timeout-minutes: 140
     runs-on: ubuntu-latest
     strategy:
@@ -1036,7 +1210,7 @@ jobs:
   route-sweep-plan:
     name: Plan route sweep shards
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -1060,7 +1234,7 @@ jobs:
   route-sweep-sqlite-fixtures:
     name: Build SQLite route sweep fixtures
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 140
     outputs:
@@ -1102,7 +1276,7 @@ jobs:
   route-sweep-pg-fixtures:
     name: Build PostgreSQL route sweep fixtures
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 140
     outputs:
@@ -1220,7 +1394,7 @@ jobs:
 
   route-sweep:
     needs: [changes, route-sweep-plan, route-sweep-sqlite-fixtures]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/route-sweep-shards.yml # zizmor: ignore[self-repository]
     with:
       backend: sqlite
@@ -1229,7 +1403,7 @@ jobs:
 
   route-sweep-pg:
     needs: [changes, route-sweep-plan, route-sweep-pg-fixtures]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     uses: ./.github/workflows/route-sweep-shards.yml # zizmor: ignore[self-repository]
     with:
       backend: postgres
@@ -1239,7 +1413,7 @@ jobs:
   route-sweep-report:
     name: Client route scaling report (${{ matrix.backend }})
     needs: [changes, route-sweep-plan, route-sweep, route-sweep-pg, route-sweep-sqlite-fixtures, route-sweep-pg-fixtures]
-    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true' }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
     strategy:
@@ -1322,7 +1496,7 @@ jobs:
   performance:
     name: Library-scale performance gate
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     timeout-minutes: 140
     runs-on: ubuntu-latest
     steps:
@@ -1544,27 +1718,34 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [changes, lint, sdk, beta-preflight, go, cross-compile, postgres, vulnerabilities, performance, route-sweep-plan, route-sweep, route-sweep-pg, route-sweep-sqlite-fixtures, route-sweep-pg-fixtures, route-sweep-report, web, packaging]
+    needs: [changes, lint, sdk, beta-preflight, go, go-once, go-changed, cross-compile, postgres, vulnerabilities, performance, route-sweep-plan, route-sweep, route-sweep-pg, route-sweep-sqlite-fixtures, route-sweep-pg-fixtures, route-sweep-report, web, packaging]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every blocking job
         env:
           RESULTS: ${{ toJSON(needs) }}
-          REQUIRED_JOBS: lint sdk beta-preflight go cross-compile postgres vulnerabilities performance route-sweep-plan route-sweep route-sweep-pg route-sweep-sqlite-fixtures route-sweep-pg-fixtures route-sweep-report web packaging
+          REQUIRED_JOBS: lint sdk beta-preflight go go-once go-changed cross-compile postgres vulnerabilities performance route-sweep-plan route-sweep route-sweep-pg route-sweep-sqlite-fixtures route-sweep-pg-fixtures route-sweep-report web packaging
         shell: bash
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          # What may be skipped: everything for a documentation-only pull request;
+          # the preflight anywhere but on beta; the small run's jobs in a whole run,
+          # and the whole run's in a small one.
           bad=$(jq -er --arg jobs "$REQUIRED_JOBS" --arg event "$GITHUB_EVENT_NAME" --arg ref "$GITHUB_REF" '
-            . as $needs | .changes.outputs.code as $code |
+            . as $needs | .changes.outputs.code as $code | .changes.outputs.full as $full |
             ($event == "pull_request" and $needs.changes.result == "success" and $code == "false") as $docs |
             ($event == "push" and $ref == "refs/heads/beta") as $beta |
-            [ (if $needs.changes.result == "success" and ($code == "true" or $docs) then empty
-               else "changes (failed or missing code decision)" end),
+            ($event == "pull_request" and $full == "false") as $small |
+            ["go-once", "go-changed"] as $of_small |
+            ["go", "postgres", "performance", "route-sweep-plan", "route-sweep", "route-sweep-pg", "route-sweep-sqlite-fixtures", "route-sweep-pg-fixtures", "route-sweep-report"] as $of_whole |
+            [ (if $needs.changes.result == "success" and ($code == "true" or $docs) and ($full == "true" or $small) then empty
+               else "changes (failed or missing decision)" end),
               ((($jobs | split(" ")) + ($needs | keys - ["changes"]) | unique)[] |
                . as $job | ($needs[$job].result // "missing") as $result |
-               select($result != "success" and
-                 ($result != "skipped" or (($docs or ($job == "beta-preflight" and ($beta | not))) | not))) |
+               ($docs or ($job == "beta-preflight" and ($beta | not)) or
+                 ($small and ($of_whole | index($job))) or (($small | not) and ($of_small | index($job)))) as $may_skip |
+               select($result != "success" and ($result != "skipped" or ($may_skip | not))) |
                "\($job) (\($result))") ] | join(", ")
           ' <<< "$RESULTS")
           if [ -n "$bad" ]; then echo "::error::Required CI jobs: $bad"; exit 1; fi
