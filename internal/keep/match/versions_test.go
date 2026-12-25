@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -430,28 +431,49 @@ func TestVersionsWithSourcesOfTheirOwn(t *testing.T) {
 	}
 }
 
-// Two versions whose best is the same torrent wait for one download: the second adds
-// nothing, asks nobody as long as that lasts, and is bound to it once it is there.
+// Two versions that take the same torrent wait for one download: the second adds nothing,
+// asks nobody as long as that lasts, and is bound to it once it is there. So it is wherever
+// the second meets that add: in its list, beside another of that quality, or not on the
+// account yet.
 func TestVersionsWaitForOneDownload(t *testing.T) {
-	w := newVersions(t, keep.AutoSlot, "uhd")
-	w.lists = map[string][]ranked{profileOf(keep.AutoSlot): {{1, 1}, {2, 1}}, profileOf("uhd"): {{1, 2}, {3, 1}}}
-	w.state = debrid.ObservedTransfer
-	w.work()
-	w.is("waiting downloading, waiting downloading", 1, 1)
-	for range 5 {
-		w.now = w.now.Add(time.Hour)
-		if turn(t, w.Sources, w.job("uhd")); w.searches != 1 || w.job("uhd").Outcome != keep.JobDownloading {
-			t.Fatalf("%d searches while it lasts, %s", w.searches, w.has())
-		}
-	}
-	for _, items := range w.items {
-		items[0].State = debrid.ObservedFinished
-	}
-	w.now = w.now.Add(time.Hour)
-	turn(t, w.Sources, w.job(keep.AutoSlot))
-	turn(t, w.Sources, w.job("uhd"))
-	if got := w.has(); got != "1, 1" || w.searches > 2 || len(w.added) != 1 {
-		t.Errorf("once it is there they have %s after %d searches and the adds of %v", got, w.searches, w.added)
+	for _, tc := range []struct {
+		name   string
+		second []ranked
+		unseen bool
+	}{
+		{"the best of both", []ranked{{1, 2}, {3, 1}}, false},
+		{"one of the best", []ranked{{3, 1}, {1, 1}}, false},
+		{"not on the account yet", []ranked{{1, 2}, {3, 1}}, true},
+		{"one of the best, and not there yet", []ranked{{3, 1}, {1, 1}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newVersions(t, keep.AutoSlot, "uhd")
+			w.lists = map[string][]ranked{profileOf(keep.AutoSlot): {{1, 1}, {2, 1}}, profileOf("uhd"): tc.second}
+			w.state = debrid.ObservedTransfer
+			turn(t, w.Sources, w.job(keep.AutoSlot))
+			there := maps.Clone(w.items)
+			if tc.unseen {
+				clear(w.items)
+			}
+			turn(t, w.Sources, w.job("uhd"))
+			w.is("waiting downloading, waiting downloading", 1, 1)
+			for range 5 {
+				w.now = w.now.Add(time.Hour)
+				if turn(t, w.Sources, w.job("uhd")); w.searches != 1 || w.job("uhd").Outcome != keep.JobDownloading {
+					t.Fatalf("%d searches while it lasts, %s", w.searches, w.has())
+				}
+			}
+			maps.Copy(w.items, there)
+			for _, items := range w.items {
+				items[0].State = debrid.ObservedFinished
+			}
+			w.now = w.now.Add(time.Hour)
+			turn(t, w.Sources, w.job(keep.AutoSlot))
+			turn(t, w.Sources, w.job("uhd"))
+			if got := w.has(); got != "1, 1" || w.searches > 2 || len(w.added) != 1 {
+				t.Errorf("once it is there they have %s after %d searches and the adds of %v", got, w.searches, w.added)
+			}
+		})
 	}
 }
 

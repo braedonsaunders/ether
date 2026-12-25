@@ -91,7 +91,7 @@ func (p *pass) followsOther(ctx context.Context, j keep.Job) (bool, error) {
 		}
 	}
 	open, err := p.Store.OpenAdds(ctx, pending)
-	if err != nil || len(open) == 0 || !p.loaded && p.load(ctx, p.now) != nil {
+	if err != nil || len(open) == 0 || p.load(ctx, p.now) != nil {
 		return false, err
 	}
 	return slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool {

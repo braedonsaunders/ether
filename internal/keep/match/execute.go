@@ -275,6 +275,13 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 			pass(now.Add(time.Hour), keep.ErrDispatchOpen)
 			return r, true
 		}
+		if p.several && p.up == nil && j.Reason != keep.ReasonPicked && j.Kind != keep.JobSeason && !p.repairs {
+			// It is as if the torrent were seen on the account already: until its add has
+			// ended this version's sources are asked nothing either (followsOther).
+			note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: "pending", Content: rel.InfoHash})
+			r.Verdict, r.Err, r.Found = runner.Downloading, nil, ""
+			return r, false
+		}
 		r.Verdict, r.Err, r.Found = runner.Retry, keep.ErrDispatchOpen, rel.ID
 		return r, false
 	}
