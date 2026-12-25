@@ -4711,15 +4711,16 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 	// Clients may fall back from a failed decision to the original part URL.
 	// Do not launch the same failed acquisition again during that attempt.
 	if releaseID == "" && pr.ClientID != "" {
+		var attempts []string
 		for _, id := range s.transcodes.forClient(pr.User.ID, pr.ClientID, 0) {
-			if pr.SessionID != "" && id != sanitizeSessionID(pr.SessionID) {
-				continue // a distinct playback attempt must be allowed to retry
+			if pr.SessionID == "" || id == sanitizeSessionID(pr.SessionID) {
+				attempts = append(attempts, id) // a distinct playback attempt must be allowed to retry
 			}
-			if err, failed := s.transcodes.takeFailure(id, pr.User.ID, key, s.now()); failed && !errors.Is(err, frontend.ErrPrepareSlow) && !errors.Is(err, frontend.ErrPreparing) && !errors.Is(err, frontend.ErrJobsBusy) {
-				reportFailure(err, title)
-				s.writePartErr(w, r, pr, err)
-				return
-			}
+		}
+		if err := s.transcodes.refusedAttempt(attempts, pr.User.ID, key, s.now()); err != nil {
+			reportFailure(err, title)
+			s.writePartErr(w, r, pr, err)
+			return
 		}
 	}
 	pluginMusic := s.isPluginMusicTitle(ctx, key, title)
