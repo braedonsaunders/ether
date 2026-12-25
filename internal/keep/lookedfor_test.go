@@ -19,6 +19,7 @@ func TestLookedForByName(t *testing.T) {
 		core.MovieKey(1): {Type: core.TypeMovie, Title: "Glass Harbour", OriginalTitle: "Hafen aus Glas", AlternativeTitles: []string{"Port de verre"}, Year: 2011},
 		core.MovieKey(2): {Type: core.TypeMovie, Title: "Tin Rider 2061", Year: 2014},
 		core.MovieKey(3): {Type: core.TypeMovie, Title: "Undated Kestrel"},
+		core.MovieKey(7): {Type: core.TypeMovie, Title: "Paper Comet 1987", Year: 2014},
 		core.ShowKey(4):  {Type: core.TypeShow, Title: "Copper & Moss", Year: 2003},
 		core.ShowKey(5):  {Type: core.TypeShow, Title: "Hoshi no Mori", Year: 2015},
 	}
@@ -56,7 +57,7 @@ func TestLookedForByName(t *testing.T) {
 		t.Fatal("not an anime")
 	}
 	stored[core.ShowKey(5)] = anime
-	for _, key := range []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3), core.EpisodeKey(4, 2, 1), core.EpisodeKey(5, 1, 1), core.MovieKey(9)} {
+	for _, key := range []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3), core.MovieKey(7), core.EpisodeKey(4, 2, 1), core.EpisodeKey(5, 1, 1), core.MovieKey(9)} {
 		must(s.Add(ctx, Keep{TitleKey: key}, owner))
 	}
 	must(db.ExecContext(ctx, `INSERT INTO keep_imports(source,item,title_key,by_id,step,detail,created_at) VALUES('s',1,?,1,?,?,0)`, core.MovieKey(8), ImportMissing,
@@ -74,6 +75,7 @@ func TestLookedForByName(t *testing.T) {
 		{"Glass.Harbour.2013.1080p", false}, {"Glass.Harbour.1975.DVDRip", false}, {"Glass Harbour", true}, {"Glass.Harbour.Two.2011.1080p", false},
 		{"Hafen.aus.Glas.2011.German.1080p", true}, {"[Grp] Port de verre (2011) [1080p].mkv", true},
 		{"Tin.Rider.2061.2014.2160p", true}, {"Tin.Rider.2061.1080p", true}, {"Tin.Rider.2014.2160p", false},
+		{"Paper.Comet.1987.1080p", true}, {"Paper.Comet.1987.2014.1080p", true}, {"Paper.Comet.2014.1080p", false},
 		{"Undated.Kestrel.1955.1080p", true},
 		{"Copper.and.Moss.S01E02.1080p", true}, {"Copper & Moss Season 1-4 Complete", true}, {"Copper.and.Moss.2021.S01", true},
 		{"Hoshi no Mori - 07 [1080p]", true}, {"[Grp] Forest of Stars - 07 [1080p].mkv", true},
