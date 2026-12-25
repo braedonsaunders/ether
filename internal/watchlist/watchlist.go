@@ -191,8 +191,23 @@ type Service struct {
 	friendsSyncRunning atomic.Bool
 	// traktFlushing holds the viewers whose waiting Trakt changes are being
 	// sent after their full mark cleared; traktFlushes counts those runs.
+	// They run on life, which Close ends; closeMu keeps a run from starting
+	// while Close waits for the others.
 	traktFlushing sync.Map
 	traktFlushes  sync.WaitGroup
+	closeMu       sync.Mutex
+	life          context.Context
+	endLife       context.CancelFunc
+}
+
+// Close ends the background work the service started on its own (sending
+// the changes that waited for a full Trakt watchlist) and waits for it. A
+// change being sent is released and waits for the next sync.
+func (s *Service) Close() {
+	s.closeMu.Lock()
+	s.endLife()
+	s.closeMu.Unlock()
+	s.traktFlushes.Wait()
 }
 
 // Generation changes when watchlist membership changes.
@@ -244,7 +259,8 @@ func New(db *sql.DB, o Options) *Service {
 	if o.RSSInterval <= 0 {
 		o.RSSInterval = 5 * time.Minute
 	}
-	return &Service{db: db, o: o, rssClient: rssHTTPClient(o.Client), checkSlot: make(chan struct{}, 1), addWake: make(chan struct{}, 1), addPending: make(map[addedTitle]struct{})}
+	life, endLife := context.WithCancel(context.Background())
+	return &Service{db: db, o: o, rssClient: rssHTTPClient(o.Client), checkSlot: make(chan struct{}, 1), addWake: make(chan struct{}, 1), addPending: make(map[addedTitle]struct{}), life: life, endLife: endLife}
 }
 
 func (s *Service) memoKey() string { return fmt.Sprintf("watchlist:settings:%p", s) }

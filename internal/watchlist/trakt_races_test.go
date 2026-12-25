@@ -350,6 +350,69 @@ func TestTraktSwitchedOffDuringAFlushStopsIt(t *testing.T) {
 	}
 }
 
+// heldTrakt lets a test hold a write on its request context, as a slow Trakt
+// does.
+type heldTrakt struct {
+	*writableTrakt
+	hold func(ctx context.Context) error
+}
+
+func (f heldTrakt) SetWatchlist(ctx context.Context, userID int64, title core.Title, add bool) (bool, error) {
+	if err := f.hold(ctx); err != nil {
+		return true, err
+	}
+	return f.writableTrakt.SetWatchlist(ctx, userID, title, add)
+}
+
+// The sending of waiting changes ends with the service: Close stops the write
+// in flight, starts no other and returns once the run is over. The changes
+// keep waiting, released, with no failure recorded against Trakt.
+func TestTraktFlushEndsWithTheService(t *testing.T) {
+	s, trakt := waitingRemovals(t, 5)
+	sending := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	held := heldTrakt{trakt, func(ctx context.Context) error {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 { // the removal that clears the mark
+			return nil
+		}
+		if n == 2 {
+			close(sending)
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	s.o.Trakt = held
+	mustMutate(t, s, 100, false)
+	<-sending
+	s.Close()
+	mu.Lock()
+	n := calls
+	mu.Unlock()
+	if waiting, sent := pendingTraktWrites(t, s, 1), len(trakt.written()); n != 2 || waiting != 5 || sent != 1 {
+		t.Fatalf("after Close: %d writes started, %d waiting, %d sent; want 2, 5 and 1", n, waiting, sent)
+	}
+	var leased int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM watchlist_trakt_writes WHERE lease<>'' OR lease_until<>0`).Scan(&leased); err != nil || leased != 0 {
+		t.Fatalf("%d changes still claimed after Close (%v)", leased, err)
+	}
+	if st := mustStatus(t, s, 1); st.Full || st.WriteError != "" {
+		t.Fatalf("Close was recorded as a Trakt failure: %+v", st)
+	}
+	// No run starts once the service has closed.
+	s.flushTraktWritesLater(held, 1)
+	s.traktFlushes.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != n {
+		t.Fatalf("%d writes started after Close", calls-n)
+	}
+}
+
 // Trakt accepts a film that takes the last slot, the next add is refused at
 // the limit, and the viewer removes the first film before any import has
 // listed it. The removal must reach Trakt whether or not the reply to the

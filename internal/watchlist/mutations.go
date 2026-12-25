@@ -353,6 +353,9 @@ func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid
 		if done {
 			return linked, false, nil
 		}
+	} else if errors.Is(err, context.Canceled) && s.life.Err() != nil {
+		// The service is closing: Trakt did not refuse the change. It is
+		// released below and waits for the next sync.
 	} else {
 		s.recordTraktWrite(finishCtx, uid, err)
 		if add && errors.Is(err, core.ErrTraktWatchlistFull) {
@@ -470,8 +473,14 @@ func (s *Service) retryTraktWrites(ctx context.Context, uid int64, source string
 
 // flushTraktWritesLater sends, in the background, every change waiting for
 // the viewer's Trakt watchlist once a write has cleared its full mark. One
-// flush runs per viewer at a time.
+// flush runs per viewer at a time, for up to five minutes, and ends with the
+// service (Close): what it has not sent keeps waiting for the next sync.
 func (s *Service) flushTraktWritesLater(writer traktWriter, uid int64) {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.life.Err() != nil {
+		return
+	}
 	if _, running := s.traktFlushing.LoadOrStore(uid, true); running {
 		return
 	}
@@ -479,7 +488,7 @@ func (s *Service) flushTraktWritesLater(writer traktWriter, uid int64) {
 	go func() {
 		defer s.traktFlushes.Done()
 		defer s.traktFlushing.Delete(uid)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(s.life, 5*time.Minute)
 		defer cancel()
 		s.sendTraktWrites(ctx, writer, uid, "", math.MaxInt32)
 	}()
