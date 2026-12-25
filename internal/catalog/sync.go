@@ -1,11 +1,13 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1214,6 +1216,9 @@ func (c *Catalog) storePersonCredits(ctx context.Context, personID int64, person
 	if len(links) == 0 && personIMDB == "" {
 		return nil
 	}
+	// On PostgreSQL each credit locks the row of its title. Every writer takes those in
+	// the order of their keys, or two of them can wait for each other.
+	slices.SortStableFunc(links, func(a, b creditLink) int { return cmp.Compare(a.key, b.key) })
 	err := c.retryCatalogWrite(ctx, func(ctx context.Context) error {
 		tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 		if err != nil {
