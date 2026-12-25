@@ -77,19 +77,27 @@ func TestGuideStartupAdmission(t *testing.T) {
 			h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/guide?channels="+id, nil))
 			return w
 		}
-		for deadline := time.Now().Add(2 * time.Second); ; {
-			if w := read("ordinary"); w.Code == http.StatusOK {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("blocked channel prevented the ordinary channel from warming")
-			}
-			time.Sleep(time.Millisecond)
+		// Two guides are made at a time. One is held up when somebody asks for the ordinary one.
+		type answer struct {
+			id string
+			w  *httptest.ResponseRecorder
 		}
-		for _, id := range []string{"dense-a", "dense-b"} {
-			w := read(id)
-			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "1" {
-				t.Fatalf("cold %s returned %d, Retry-After %q", id, w.Code, w.Header().Get("Retry-After"))
+		cold := make(chan answer, 2)
+		ask := func(id string) { go func() { cold <- answer{id, read(id)} }() }
+		ask("dense-a")
+		synctest.Wait()
+		if availability.active.Load() != 1 {
+			t.Fatal("the dense channel is not being prepared")
+		}
+		began := time.Now()
+		if w := read("ordinary"); w.Code != http.StatusOK || time.Since(began) >= time.Second {
+			t.Fatalf("beside a blocked channel the ordinary one returned %d after %s", w.Code, time.Since(began))
+		}
+		ask("dense-b")
+		for range 2 {
+			a := <-cold
+			if a.w.Code != http.StatusServiceUnavailable || a.w.Header().Get("Retry-After") != "1" {
+				t.Fatalf("cold %s returned %d, Retry-After %q", a.id, a.w.Code, a.w.Header().Get("Retry-After"))
 			}
 		}
 		permitted, err := s.AllowedChannelsForIDs(ctx, &core.User{IsOwner: true}, []string{"ordinary"})
