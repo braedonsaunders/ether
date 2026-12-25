@@ -47,8 +47,11 @@ type fakeBox struct {
 	hashes []string // the row of hashes[i] has id 10+i
 	hang   string
 	hung   chan struct{}
-	added  func()           // after an add that arrived
-	now    func() time.Time // of the server, when it is not the real one
+	gone   map[int]bool           // ids that were deleted
+	onGone func(n int)            // at the nth delete, before its answer
+	fails  func(path string) bool // the service answers this request with an error of its own
+	added  func()                 // after an add that arrived
+	now    func() time.Time       // of the server, when it is not the real one
 	calls  []string
 	adds   map[string]int
 }
@@ -61,7 +64,30 @@ func (f *fakeBox) RoundTrip(r *http.Request) (*http.Response, error) {
 		return fmt.Sprintf(`{"id":%d,"hash":"%s","name":"pack %d","size":43,"created_at":"2026-01-01T00:00:00Z","download_state":"cached","download_present":true,"download_finished":true,"files":[{"id":1,"name":"a.bin","size":43}]}`, 10+i, f.hashes[i], i)
 	}
 	body := `{"success":true,"data":[]}`
+	if f.fails != nil && f.fails(p) {
+		f.mu.Unlock()
+		return &http.Response{Request: r, StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: http.NoBody}, nil
+	}
 	switch {
+	case strings.HasSuffix(p, "/controltorrent"):
+		var in struct {
+			ID        int    `json:"torrent_id"`
+			Operation string `json:"operation"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		body = `{"success":false,"error":"UNKNOWN_OPERATION"}`
+		if in.Operation == "delete" {
+			if f.gone == nil {
+				f.gone = map[int]bool{}
+			}
+			f.gone[in.ID] = true
+			if n, told := len(f.gone), f.onGone; told != nil {
+				f.mu.Unlock()
+				told(n)
+				f.mu.Lock()
+			}
+			body = `{"success":true,"data":null}`
+		}
 	case strings.HasSuffix(p, "/me"):
 		body = `{"success":true,"data":{"email":"` + f.owner + `","plan":1}}`
 	case strings.HasSuffix(p, "/createtorrent"):
@@ -85,13 +111,19 @@ func (f *fakeBox) RoundTrip(r *http.Request) (*http.Response, error) {
 	case strings.HasSuffix(p, "/mylist") && r.URL.Query().Get("id") != "":
 		for i := range f.hashes {
 			if r.URL.Query().Get("id") == fmt.Sprint(10+i) {
+				if f.gone[10+i] {
+					f.mu.Unlock()
+					return &http.Response{Request: r, StatusCode: 404, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"success":false,"error":"ITEM_NOT_FOUND","detail":"Torrent not found."}`))}, nil
+				}
 				body = `{"success":true,"data":` + row(i) + `}`
 			}
 		}
 	case strings.HasSuffix(p, "/mylist"):
-		rows := make([]string, len(f.hashes))
-		for i := range rows {
-			rows[i] = row(i)
+		var rows []string
+		for i := range f.hashes {
+			if !f.gone[10+i] {
+				rows = append(rows, row(i))
+			}
 		}
 		body = `{"success":true,"data":[` + strings.Join(rows, ",") + `]}`
 	}
@@ -108,7 +140,10 @@ type accountServer struct {
 	svc    *debrid.Service
 	log    *auditlog.Store
 	grants *identity.Grants
-	end    func() // ends the server's work, then the server
+	db     *sql.DB
+	cfg    *config.Store
+	server context.Context // done once the server stops
+	end    func()          // ends the server's work, then the server
 }
 
 func startAccountServer(t *testing.T, db *sql.DB, dir string, box *fakeBox) *accountServer {
@@ -129,6 +164,7 @@ func startAccountServer(t *testing.T, db *sql.DB, dir string, box *fakeBox) *acc
 	}); err != nil {
 		t.Fatal(err)
 	}
+	cfg.Subscribe(func(c config.Config) { svc.UpdateConfig(c.Debrid) })
 	users, err := auth.New(t.Context(), db, auth.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +189,7 @@ func startAccountServer(t *testing.T, db *sql.DB, dir string, box *fakeBox) *acc
 			return &core.User{ID: 44, IsOwner: token == "owner"}, nil
 		}})
 	front := httptest.NewServer(h)
-	s := &accountServer{t: t, url: front.URL + "/ether/api", care: care, svc: svc, log: log, grants: grants}
+	s := &accountServer{t: t, url: front.URL + "/ether/api", care: care, svc: svc, log: log, grants: grants, db: db, cfg: cfg, server: server}
 	s.end = sync.OnceFunc(func() {
 		stop()
 		work.Wait()
@@ -602,15 +638,20 @@ func TestAccountAPIOwnerOnly(t *testing.T) {
 	s = startAccountServer(t, db, dir, box) // reads the new identities
 
 	for _, route := range []string{"GET /debrid/accounts", "GET /debrid/backups", "POST /debrid/backups", "POST /debrid/backups/import", "GET /debrid/backups/x",
-		"POST /debrid/backups/x/plan", "GET /debrid/restore", "GET /debrid/restore/rows", "POST /debrid/restore", "POST /debrid/restore/stop"} {
+		"POST /debrid/backups/x/plan", "GET /debrid/restore", "GET /debrid/restore/rows", "POST /debrid/restore", "POST /debrid/restore/stop",
+		"GET /debrid/cleanup/setting", "PUT /debrid/cleanup/setting", "POST /debrid/cleanup/preview", "GET /debrid/cleanup/preview/x/items", "POST /debrid/cleanup/preview/x/confirm",
+		"POST /debrid/cleanup", "GET /debrid/cleanup", "GET /debrid/cleanup/rows", "POST /debrid/cleanup/stop"} {
 		method, path, _ := strings.Cut(route, " ")
 		for _, tc := range []struct {
 			who, token string
 			want       int
 		}{{"nobody", "", 401}, {"a viewer", asViewer, 401}, {"an administrator with full access", asMember, 403}, {"a full owner API token", full, 403}, {"a reading owner API token", read, 403}} {
 			body := ""
-			if method == "POST" {
+			switch method {
+			case "POST":
 				body = accountImport(accountGone)
+			case "PUT":
+				body = `{"enabled":true}`
 			}
 			if status, _, data := s.send(tc.token, method, path, body); status != tc.want {
 				t.Errorf("%s as %s: %d %s, want %d", route, tc.who, status, data, tc.want)
@@ -816,7 +857,7 @@ func (r *runRig) plan() string {
 
 func (r *runRig) accept(token string, rows ...int) {
 	r.t.Helper()
-	if got, err := r.Start(r.ctx, token, AccountRestoreChoice{Rows: rows}); err != nil || got.state != restoreRunning || got.token != "" {
+	if got, err := r.Start(r.ctx, token, AccountRestoreChoice{Rows: rows}); err != nil || got.state != jobRunning || got.token != "" {
 		r.t.Fatal(got, err)
 	}
 }
@@ -841,17 +882,17 @@ func TestAccountRestoreRun(t *testing.T) {
 		name  string
 		steps []restoreAnswer
 		stop  int // at this wait, 0: never
-		state restoreState
+		state jobState
 		err   error
 		waits int
 		left  int
 	}{
-		{"at once", nil, 0, restoreFinished, nil, 0, 0},
-		{"after waits", []restoreAnswer{accountWait, accountWait}, 0, restoreFinished, nil, 2, 0},
-		{"adds switched off", []restoreAnswer{accountWait, accountOff}, 0, restoreFailed, debrid.ErrKeepAddsOff, 1, 2},
-		{"an error with the service's words", []restoreAnswer{accountWait, {debrid.RestoreSkipped, accountSaid, accountSaid}}, 0, restoreFailed, accountSaid, 1, 2},
-		{"nothing ever changes", slices.Repeat([]restoreAnswer{accountWait}, 1000), 0, restoreFailed, errRestoreIdle, restoreIdleRuns, 2},
-		{"stopped while it waits", slices.Repeat([]restoreAnswer{accountWait}, 1000), 3, restoreStopped, nil, 3, 2},
+		{"at once", nil, 0, jobFinished, nil, 0, 0},
+		{"after waits", []restoreAnswer{accountWait, accountWait}, 0, jobFinished, nil, 2, 0},
+		{"adds switched off", []restoreAnswer{accountWait, accountOff}, 0, jobFailed, debrid.ErrKeepAddsOff, 1, 2},
+		{"an error with the service's words", []restoreAnswer{accountWait, {debrid.RestoreSkipped, accountSaid, accountSaid}}, 0, jobFailed, accountSaid, 1, 2},
+		{"nothing ever changes", slices.Repeat([]restoreAnswer{accountWait}, 1000), 0, jobFailed, errJobIdle, jobIdleRuns, 2},
+		{"stopped while it waits", slices.Repeat([]restoreAnswer{accountWait}, 1000), 3, jobStopped, nil, 3, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRunRig(t, accountGone, accountHeld)
@@ -861,10 +902,10 @@ func TestAccountRestoreRun(t *testing.T) {
 			waits, pause := 0, r.pause
 			r.pause = func(ctx context.Context, wait time.Duration) error {
 				waits++
-				if wait < debrid.RestoreRetry || wait > debrid.RestoreRetry+restoreIdleWait {
+				if wait < debrid.RestoreRetry || wait > debrid.RestoreRetry+jobIdleWait {
 					t.Errorf("waits %v", wait)
 				}
-				if got := r.Status(); got.state != restoreWaiting || got.token != "" || !got.goesOn.Equal(r.backups.now().Add(wait)) {
+				if got := r.Status(); got.state != jobWaiting || got.token != "" || !got.goesOn.Equal(r.backups.now().Add(wait)) {
 					t.Errorf("while it waits: %+v", got)
 				}
 				if waits == tc.stop {
@@ -874,14 +915,14 @@ func TestAccountRestoreRun(t *testing.T) {
 			}
 			r.accept(r.plan(), 0, 1)
 			(<-r.work)()
-			if said := log.String(); strings.Contains(said, "ended early") != (tc.state == restoreFailed) || strings.Contains(said, "provider=account ") || strings.Contains(said, accountGone) || tc.state == restoreFailed && !strings.Contains(said, "code="+problemOf(tc.err).Code) {
+			if said := log.String(); strings.Contains(said, "ended early") != (tc.state == jobFailed) || strings.Contains(said, "provider=account ") || strings.Contains(said, accountGone) || tc.state == jobFailed && !strings.Contains(said, "code="+problemOf(tc.err).Code) {
 				t.Errorf("the log: %s", said)
 			}
 			got := r.Status()
 			if got.state != tc.state || !errors.Is(got.err, tc.err) || waits != tc.waits || got.remaining != tc.left || (got.token != "") != (tc.left > 0) {
 				t.Fatalf("%+v after %d waits", got, waits)
 			}
-			if _, err := os.Stat(r.markPath()); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(r.markPath(jobRestore)); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("the note of the restore is left: %v", err)
 			}
 			if tc.left == 0 {
@@ -890,7 +931,7 @@ func TestAccountRestoreRun(t *testing.T) {
 			r.steps, tc.stop = nil, 0
 			r.accept(got.token)
 			(<-r.work)()
-			if got := r.Status(); got.state != restoreFinished || got.sent != 2 || got.remaining != 0 || got.chosen != 2 || !maps.Equal(got.outcomes, map[string]int{"added": 2}) {
+			if got := r.Status(); got.state != jobFinished || got.sent != 2 || got.remaining != 0 || got.chosen != 2 || !maps.Equal(got.outcomes, map[string]int{"added": 2}) {
 				t.Errorf("gone on with: %+v", got)
 			}
 		})
@@ -905,19 +946,19 @@ func TestAccountRestoreAccepted(t *testing.T) {
 		token := r.plan()
 		r.accept(token, 0, 1)
 		r.refuse(token, errRestoreRunning, 0, 1)
-		if got := r.Stop(); got.state != restoreStopping {
+		if got := r.Stop(); got.state != jobStopping {
 			t.Fatal(got)
 		}
 		r.refuse(token, errRestoreRunning, 0, 1)
 		(<-r.work)()
 		got := r.Status()
-		if got.state != restoreStopped || got.remaining != 2 || got.token == "" || got.token == token || r.begun != 0 {
+		if got.state != jobStopped || got.remaining != 2 || got.token == "" || got.token == token || r.begun != 0 {
 			t.Fatalf("%+v, began %d", got, r.begun)
 		}
 		r.refuse(token, errRestorePlan, 0, 1)
 		r.accept(got.token)
 		(<-r.work)()
-		if got := r.Status(); got.state != restoreFinished || got.sent != 2 {
+		if got := r.Status(); got.state != jobFinished || got.sent != 2 {
 			t.Fatal(got)
 		}
 	})
@@ -926,7 +967,7 @@ func TestAccountRestoreAccepted(t *testing.T) {
 		r.accept(r.plan(), 0)
 		r.advance(time.Hour)
 		(<-r.work)()
-		if got := r.Status(); got.state != restoreFinished || got.sent != 1 {
+		if got := r.Status(); got.state != jobFinished || got.sent != 1 {
 			t.Fatal(got)
 		}
 	})
@@ -950,12 +991,12 @@ func TestAccountRestoreAccepted(t *testing.T) {
 		r := newRunRig(t, accountGone)
 		token := r.plan()
 		start, dir := r.start, r.backups.dir
-		if err := os.WriteFile(r.markPath(), []byte("older"), 0o600); err != nil {
+		if err := os.WriteFile(r.markPath(jobRestore), []byte("older"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		older := func(what string) {
 			t.Helper()
-			if data, err := os.ReadFile(r.markPath()); err != nil || string(data) != "older" {
+			if data, err := os.ReadFile(r.markPath(jobRestore)); err != nil || string(data) != "older" {
 				t.Fatalf("%s: the older note is %q, %v", what, data, err)
 			}
 		}
@@ -963,18 +1004,18 @@ func TestAccountRestoreAccepted(t *testing.T) {
 		r.refuse(token, errServerStopping, 0)
 		older("the server stops")
 		r.start, r.backups.dir = start, ""
-		r.refuse(token, errRestoreUnmarked, 0)
+		r.refuse(token, errJobUnmarked, 0)
 		(<-r.work)()
 		r.backups.dir = dir
 		older("no directory")
 		write := r.backups.write
 		r.backups.write = func(path string, _ []byte) error {
-			if path != r.markPath() {
+			if path != r.markPath(jobRestore) {
 				t.Errorf("writes %s", path)
 			}
 			return syscall.ENOSPC
 		}
-		r.refuse(token, errRestoreUnmarked, 0)
+		r.refuse(token, errJobUnmarked, 0)
 		(<-r.work)()
 		older("no room")
 		r.backups.write = func(string, []byte) error { panic("broken") }
@@ -989,7 +1030,7 @@ func TestAccountRestoreAccepted(t *testing.T) {
 		(<-r.work)() // it has its answer
 		older("a panic")
 		r.backups.write = write
-		if r.begun != 0 || r.Status().state != restoreInterrupted {
+		if r.begun != 0 || r.Status().state != jobInterrupted {
 			t.Fatal(r.begun, r.Status())
 		}
 		r.accept(token, 0)
@@ -1030,7 +1071,7 @@ func TestAccountPlanBesideRestore(t *testing.T) {
 	r.steps = []restoreAnswer{accountWait, accountOff}
 	(<-r.work)()
 	left := r.Status()
-	if left.state != restoreFailed || left.remaining != 2 || left.token == "" {
+	if left.state != jobFailed || left.remaining != 2 || left.token == "" {
 		t.Fatalf("%+v", left)
 	}
 	overlap() // from before a restore until after its end
@@ -1125,7 +1166,7 @@ func TestAccountRestoreSlowFiles(t *testing.T) {
 		}
 	}
 	type started struct {
-		restoreStatus
+		jobStatus
 		err error
 	}
 	begin := func(r *runRig, token string) chan started {
@@ -1148,15 +1189,15 @@ func TestAccountRestoreSlowFiles(t *testing.T) {
 		}()
 		<-writing
 		answers(t, "the restore", func() {
-			if got := r.Status(); got.state != restoreRunning {
+			if got := r.Status(); got.state != jobRunning {
 				t.Errorf("%+v", got)
 			}
-			if got := r.Stop(); got.state != restoreStopping {
+			if got := r.Stop(); got.state != jobStopping {
 				t.Errorf("%+v", got)
 			}
 			(<-r.work)()
 			rows, _ := r.Rows(-1, 10)
-			if got := r.Status(); got.state != restoreStopped || got.token == "" || len(rows) != 2 {
+			if got := r.Status(); got.state != jobStopped || got.token == "" || len(rows) != 2 {
 				t.Errorf("%+v, %d rows", got, len(rows))
 			}
 		})
@@ -1172,23 +1213,23 @@ func TestAccountRestoreSlowFiles(t *testing.T) {
 		done := begin(r, token)
 		<-writing
 		answers(t, "the state", func() {
-			if got := r.Status(); got.state != restoreRunning || got.chosen != 2 {
+			if got := r.Status(); got.state != jobRunning || got.chosen != 2 {
 				t.Errorf("%+v", got)
 			}
 			r.refuse(token, errRestoreRunning, 0, 1)
-			if got := r.Stop(); got.state != restoreStopping {
+			if got := r.Stop(); got.state != jobStopping {
 				t.Errorf("%+v", got)
 			}
 		})
 		close(release)
-		if got := <-done; got.err != nil || got.state != restoreStopping {
+		if got := <-done; got.err != nil || got.state != jobStopping {
 			t.Fatalf("%+v", got)
 		}
 		(<-r.work)()
-		if got := r.Status(); got.state != restoreStopped || got.remaining != 2 || got.token == "" || got.token == token || r.begun != 0 {
+		if got := r.Status(); got.state != jobStopped || got.remaining != 2 || got.token == "" || got.token == token || r.begun != 0 {
 			t.Fatalf("%+v, began %d", got, r.begun)
 		}
-		if _, err := os.Stat(r.markPath()); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(r.markPath(jobRestore)); !errors.Is(err, os.ErrNotExist) {
 			t.Error("the note is left", err)
 		}
 	})
@@ -1210,7 +1251,7 @@ func TestAccountRestoreSlowFiles(t *testing.T) {
 		if got := <-done; !errors.Is(got.err, errServerStopping) {
 			t.Fatalf("%+v", got)
 		}
-		if got := r.Status(); got.state != restoreNone || r.begun != 0 {
+		if got := r.Status(); got.state != jobNone || r.begun != 0 {
 			t.Fatalf("%+v, began %d", got, r.begun)
 		}
 		if _, good := r.backups.expires(token); !good {
@@ -1236,7 +1277,7 @@ func TestAccountRestoreRunPanics(t *testing.T) {
 		token := r.plan()
 		r.accept(token, 0)
 		(<-r.work)()
-		if got := r.Status(); r.begun != 2 || got.state != restoreFailed || !errors.Is(got.err, errRestoreCrashed) || got.remaining != 1 || got.token != "" {
+		if got := r.Status(); r.begun != 2 || got.state != jobFailed || !errors.Is(got.err, errRestoreCrashed) || got.remaining != 1 || got.token != "" {
 			t.Errorf("stopping %t, %d runs: %+v", stopping, r.begun, got)
 		}
 		r.refuse(token, errRestorePlan)
@@ -1292,7 +1333,7 @@ func TestAccountRestoreRecords(t *testing.T) {
 		r.steps = []restoreAnswer{{debrid.RestoreAsked, debrid.ErrRateLimited, debrid.ErrRateLimited}}
 		r.accept(r.plan(), 0)
 		(<-r.work)()
-		if got := labels(r); !slices.Equal(got, []string{"Asked a debrid account for a torrent: asked, not clear yet", "Put a torrent back on a debrid account: added"}) || r.Status().state != restoreFinished {
+		if got := labels(r); !slices.Equal(got, []string{"Asked a debrid account for a torrent: asked, not clear yet", "Put a torrent back on a debrid account: added"}) || r.Status().state != jobFinished {
 			t.Errorf("%q, %+v", got, r.Status())
 		}
 	})
@@ -1310,7 +1351,7 @@ func TestAccountRestoreRecords(t *testing.T) {
 		r.steps = []restoreAnswer{{outcome: debrid.RestoreOutcome(strings.Repeat("x", auditlog.MaxDetailsBytes))}}
 		r.accept(r.plan(), 0, 1)
 		(<-r.work)()
-		if got := r.Status(); got.state != restoreFailed || !errors.Is(got.err, errRestoreUnrecorded) || got.sent != 1 || got.remaining != 1 || got.unrecorded == nil || r.audit.n != 0 {
+		if got := r.Status(); got.state != jobFailed || !errors.Is(got.err, errJobUnrecorded) || got.sent != 1 || got.remaining != 1 || got.unrecorded == nil || r.audit.n != 0 {
 			t.Fatalf("%+v, %d writes", got, r.audit.n)
 		}
 	})
@@ -1321,7 +1362,7 @@ func TestAccountRestoreRecords(t *testing.T) {
 			r.accept(r.plan(), 0, 1, 2)
 			(<-r.work)()
 			got := r.Status()
-			if got.state != restoreFailed || !errors.Is(got.err, errRestoreUnrecorded) || got.sent != failing+1 || got.remaining != left ||
+			if got.state != jobFailed || !errors.Is(got.err, errJobUnrecorded) || got.sent != failing+1 || got.remaining != left ||
 				got.unrecorded == nil || got.unrecorded.index != failing || (got.token != "") != (left > 0) || len(labels(r)) != failing {
 				t.Fatalf("%+v", got)
 			}
@@ -1330,7 +1371,7 @@ func TestAccountRestoreRecords(t *testing.T) {
 			}
 			r.accept(got.token)
 			(<-r.work)()
-			if got := r.Status(); got.state != restoreFinished || got.sent != 3 || got.unrecorded != nil || len(labels(r)) != 2 {
+			if got := r.Status(); got.state != jobFinished || got.sent != 3 || got.unrecorded != nil || len(labels(r)) != 2 {
 				t.Errorf("gone on with: %+v", got)
 			}
 		})
@@ -1384,7 +1425,7 @@ func TestAccountRestorePages(t *testing.T) {
 	(<-r.work)()
 	var got []int
 	for after, more := -1, true; more; {
-		var rows []restoreRow
+		var rows []jobRow
 		if rows, more = r.Rows(after, 7); len(rows) == 0 || len(rows) > 7 {
 			t.Fatal(after, rows)
 		}
@@ -1407,7 +1448,7 @@ func TestAccountRestorePages(t *testing.T) {
 // Only a note this server can have written says what the restore was.
 func TestAccountRestoreNote(t *testing.T) {
 	r := newRunRig(t, accountGone)
-	path := r.markPath()
+	path := r.markPath(jobRestore)
 	const good = `{"provider":"account","started":"2026-01-01T00:00:00Z","chosen":2}`
 	for name, tc := range map[string]struct {
 		note   string
@@ -1418,13 +1459,13 @@ func TestAccountRestoreNote(t *testing.T) {
 		"too many":   {`{"provider":"account","started":"2026-01-01T00:00:00Z","chosen":99999999}`, 0},
 		"no account": {`{"started":"2026-01-01T00:00:00Z","chosen":2}`, 0},
 		"cut":        {good[:30], 0},
-		"large":      {good + strings.Repeat(" ", maxRestoreMark), 0},
+		"large":      {good + strings.Repeat(" ", maxJobMark), 0},
 	} {
 		if err := os.WriteFile(path, []byte(tc.note), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		got := r.Status()
-		if got.state != restoreInterrupted || got.chosen != tc.chosen || got.counted || (got.account == "Home") != (tc.chosen > 0) {
+		if got.state != jobInterrupted || got.chosen != tc.chosen || got.counted || (got.account == "Home") != (tc.chosen > 0) {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
@@ -1434,10 +1475,10 @@ func TestAccountRestoreNote(t *testing.T) {
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.Status(); got.state != restoreInterrupted || got.chosen != 0 {
+	if got := r.Status(); got.state != jobInterrupted || got.chosen != 0 {
 		t.Errorf("a folder: %+v", got)
 	}
-	if got := r.Stop(); got.state != restoreNone {
+	if got := r.Stop(); got.state != jobNone {
 		t.Errorf("dismissed: %+v", got)
 	}
 
@@ -1445,8 +1486,8 @@ func TestAccountRestoreNote(t *testing.T) {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	long := newRestoreRun(&restorePreview{open: []int{0}, plan: AccountRestorePlan{ProviderID: strings.Repeat("x", maxRestoreMark), Rows: []AccountRestoreRow{{Outcome: "added"}}}}, "Home", r.backups.now())
-	if err := r.mark(long); !errors.Is(err, errRestoreUnmarked) {
+	long := newRestoreRun(&restorePreview{open: []int{0}, plan: AccountRestorePlan{ProviderID: strings.Repeat("x", maxJobMark), Rows: []AccountRestoreRow{{Outcome: "added"}}}}, "Home", r.backups.now())
+	if err := r.mark(long); !errors.Is(err, errJobUnmarked) {
 		t.Error(err)
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
@@ -1462,7 +1503,7 @@ func TestAccountRestoreNote(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.backups.dir = ""
-	if got := r.Stop(); got.state != restoreNone {
+	if got := r.Stop(); got.state != jobNone {
 		t.Errorf("no directory: %+v", got)
 	}
 	if _, err := os.Stat("restore-under-way"); err != nil {
@@ -1475,15 +1516,19 @@ func TestAccountRestoreNote(t *testing.T) {
 func TestAccountProblem(t *testing.T) {
 	want := map[string]int{"invalid_request": 400, "backups_full": 409, "not_found": 404, "backups_unreadable": 500, "too_many_items": 409, "too_many_plans": 409, "invalid_backup": 400, "restore_running": 409,
 		"invalid_choice": 400, "plan_expired": 410, "nothing_changes": 409, "restore_crashed": 500, "not_noted": 500, "not_recorded": 500, "stopping": 503, "adds_off": 409,
+		"cleanup_running": 409, "cleanup_crashed": 500, "cleanup_off": 409, "pin_without_hash": 409, "pins_unreadable": 500, "preview_expired": 410, "cannot_remove": 409, "too_many_chosen": 409, "import_under_way": 409, "too_slow": 503, "not_confirmed": 410, "backup_failed": 500,
 		"downloads_need_agreement": 409, "account_changed": 409, "cluster": 409, "not_supported": 409, "same_id": 409, "account_not_found": 404, "sign_in": 502,
 		"account_unreadable": 502, "unavailable": 503}
 	for err, code := range map[error]string{
 		errAccountRequest: "invalid_request", errNoBackup: "not_found", errBackupDir: "backups_unreadable", ErrAccountBackupsFull: "backups_full", errAccountRows: "too_many_items", errAccountPlans: "too_many_plans", errAccountFile: "invalid_backup",
-		errRestoreRunning: "restore_running", errRestoreChoice: "invalid_choice", errRestorePlan: "plan_expired", errRestoreIdle: "nothing_changes", errRestoreCrashed: "restore_crashed",
-		errRestoreUnmarked: "not_noted", errRestoreUnrecorded: "not_recorded", errServerStopping: "stopping", debrid.ErrKeepAddsOff: "adds_off", debrid.ErrRestoreDownloads: "downloads_need_agreement",
+		errRestoreRunning: "restore_running", errRestoreChoice: "invalid_choice", errRestorePlan: "plan_expired", errJobIdle: "nothing_changes", errRestoreCrashed: "restore_crashed",
+		errJobUnmarked: "not_noted", errJobUnrecorded: "not_recorded", errServerStopping: "stopping", debrid.ErrKeepAddsOff: "adds_off", debrid.ErrRestoreDownloads: "downloads_need_agreement",
 		debrid.ErrRestoreAccount: "account_changed", debrid.ErrRestoreCluster: "cluster", debrid.ErrRestoreListing: "not_supported", debrid.ErrKeepUnmeasured: "not_supported",
-		debrid.ErrUnsupported: "not_supported", debrid.ErrAccountAmbiguous: "same_id", debrid.ErrNoProvider: "account_not_found", debrid.ErrAuth: "sign_in",
+		debrid.ErrUnsupported: "not_supported", debrid.ErrCleanupUnsupported: "not_supported", debrid.ErrAccountAmbiguous: "same_id", debrid.ErrNoProvider: "account_not_found", debrid.ErrAuth: "sign_in",
 		debrid.ErrListIncomplete: "account_unreadable", debrid.ErrRestoreUnavailable: "unavailable",
+		errCleanupRunning: "cleanup_running", errCleanupCrashed: "cleanup_crashed", errCleanupFilter: "invalid_request", debrid.ErrCleanupOff: "cleanup_off", debrid.ErrCleanupCluster: "cluster",
+		debrid.ErrCleanupUnknownPin: "pin_without_hash", debrid.ErrCleanupPins: "pins_unreadable", debrid.ErrCleanupPreview: "preview_expired", debrid.ErrCleanupChoice: "cannot_remove", debrid.ErrCleanupUnconfirmed: "not_confirmed",
+		debrid.ErrCleanupBackup: "backup_failed", debrid.ErrCleanupUnavailable: "unavailable", debrid.ErrCleanupNotReady: "unavailable",
 	} {
 		if got := problemOf(fmt.Errorf("wrapped: %w", err)); got.Code != code || got.status != want[code] || got.Message == "" {
 			t.Errorf("%v answers %+v, want %s", err, got, code)

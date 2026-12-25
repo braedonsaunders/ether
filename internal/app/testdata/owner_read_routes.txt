@@ -11,6 +11,10 @@ admin/account_api.go debridAccountRoutes GET /api/debrid/backups | read
 admin/account_api.go debridAccountRoutes GET /api/debrid/backups/{id} | read
 admin/account_api.go debridAccountRoutes GET /api/debrid/restore | read
 admin/account_api.go debridAccountRoutes GET /api/debrid/restore/rows | read
+admin/account_cleanup.go debridCleanupRoutes GET /api/debrid/cleanup | read
+admin/account_cleanup.go debridCleanupRoutes GET /api/debrid/cleanup/preview/{id}/items | read
+admin/account_cleanup.go debridCleanupRoutes GET /api/debrid/cleanup/rows | read
+admin/account_cleanup.go debridCleanupRoutes GET /api/debrid/cleanup/setting | read
 admin/admin.go routes * / | shell
 admin/admin.go routes * /api/ | shell
 admin/admin.go routes GET /api/admins | read

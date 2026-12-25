@@ -3,6 +3,7 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -17,7 +18,7 @@ import (
 )
 
 // The owner's routes for backing up a debrid account and putting back what
-// is missing. Nothing here removes anything from an account.
+// is missing. Only those of the clean-up (account_cleanup.go) remove anything.
 
 func (h *Handler) debridAccountRoutes(api func(string, http.HandlerFunc)) {
 	api("GET /api/debrid/accounts", h.debridAccounts(h.handleDebridAccounts))
@@ -30,6 +31,7 @@ func (h *Handler) debridAccountRoutes(api func(string, http.HandlerFunc)) {
 	api("GET /api/debrid/restore/rows", h.debridAccounts(h.handleAccountRestoreRows))
 	api("POST /api/debrid/restore", h.debridAccounts(h.handleAccountRestoreStart))
 	api("POST /api/debrid/restore/stop", h.debridAccounts(h.handleAccountRestoreStop))
+	h.debridCleanupRoutes(api)
 }
 
 var errAccountRequest = errors.New("invalid account request")
@@ -51,19 +53,35 @@ var accountErrors = []struct {
 	{errRestoreRunning, http.StatusConflict, "restore_running", "A restore is running on this server. Wait until it ends, or stop it."},
 	{errRestoreChoice, http.StatusBadRequest, "invalid_choice", "Choose rows of the plan that can be put back. To go on with a restore, send no rows."},
 	{errRestorePlan, http.StatusGone, "plan_expired", "This plan has expired or was used. Make a new one."},
-	{errRestoreIdle, http.StatusConflict, "nothing_changes", "The rows that are left have not changed for hours, so the restore ended. What was put back stays."},
+	{errJobIdle, http.StatusConflict, "nothing_changes", "The rows that are left have not changed for hours, so the work ended. What was done stays."},
 	{errRestoreCrashed, http.StatusInternalServerError, "restore_crashed", "The restore ended unexpectedly. The server's log says why. Make a new plan to put back the rest."},
-	{errRestoreUnmarked, http.StatusInternalServerError, "not_noted", "The server could not note the restore in its data directory, so it did not start."},
-	{errRestoreUnrecorded, http.StatusInternalServerError, "not_recorded", "A change to the account could not be written to the audit log, so the restore ended before the next one."},
+	{errJobUnmarked, http.StatusInternalServerError, "not_noted", "The server could not note the work in its data directory, so it did not start."},
+	{errJobUnrecorded, http.StatusInternalServerError, "not_recorded", "A change to the account could not be written to the audit log, so the work ended before the next one."},
 	{errServerStopping, http.StatusServiceUnavailable, "stopping", "The server is stopping."},
+	{errCleanupRunning, http.StatusConflict, "cleanup_running", "A clean-up is running on this server. Wait until it ends, or stop it."},
+	{errCleanupCrashed, http.StatusInternalServerError, "cleanup_crashed", "The clean-up ended unexpectedly. The server's log says why. Make a new preview to see what is left."},
+	{errCleanupFilter, http.StatusBadRequest, "invalid_request", "Invalid search, filter or order."},
+	{errCleanupMany, http.StatusConflict, "too_many_chosen", fmt.Sprintf("One confirmation covers at most %d items. Confirm these first, and go on with the next ones when they are done.", debrid.CleanupChoiceMax)},
+	{debrid.ErrCleanupOff, http.StatusConflict, "cleanup_off", "The clean-up of debrid accounts is switched off."},
+	{debrid.ErrCleanupCluster, http.StatusConflict, "cluster", "A clean-up is not available in a cluster, where another server may be using an item."},
+	{debrid.ErrCleanupPins, http.StatusInternalServerError, "pins_unreadable", "Ether cannot read all pins of the disk cache, so it cannot tell which items they need. The server's log says why."},
+	{debrid.ErrCleanupUnknownPin, http.StatusConflict, "pin_without_hash", "A pinned release does not say which torrent it is, so Ether cannot tell which item it needs. Remove that pin, or pin the release again, and try again."},
+	{debrid.ErrCleanupPreview, http.StatusGone, "preview_expired", "This preview has expired or was used. Make a new one."},
+	{debrid.ErrCleanupChoice, http.StatusConflict, "cannot_remove", "These items cannot be removed as asked. Nothing was removed."},
+	{debrid.ErrCleanupUnconfirmed, http.StatusGone, "not_confirmed", "This confirmation has expired or was used. Choose the items and confirm them again."},
+	{debrid.ErrCleanupBackup, http.StatusInternalServerError, "backup_failed", "The chosen items could not be backed up, so none was removed. The server's log says why."},
+	{debrid.ErrCleanupImport, http.StatusConflict, "import_under_way", "An import of titles is under way, and any item may be the copy of one of its titles. Finish or stop it, and try again."},
+	{debrid.ErrCleanupSlow, http.StatusServiceUnavailable, "too_slow", "Ether has so many records of what is in use that it could not read them in time, so this item stays and nothing more is removed. Trying again helps only when the server was busy."},
+	{debrid.ErrCleanupUnavailable, http.StatusServiceUnavailable, "unavailable", "Ether cannot check now what is in use, so nothing can be removed. Try again shortly."},
 	{debrid.ErrKeepAddsOff, http.StatusConflict, "adds_off", "Ether may not add torrents to this account by itself yet, so nothing can be put back. Backups work, and they can be put back once it may."},
 	{debrid.ErrRestoreDownloads, http.StatusConflict, "downloads_need_agreement", "This service downloads what it no longer has in its cache. Downloads are off on this server, so the restore needs your agreement to them."},
-	{debrid.ErrRestoreAccount, http.StatusConflict, "account_changed", "The account changed since the plan was made. Make a new plan."},
+	{debrid.ErrRestoreAccount, http.StatusConflict, "account_changed", "The account changed since the plan or the preview was made. Make a new one."},
 	{debrid.ErrRestoreCluster, http.StatusConflict, "cluster", "A restore is not available in a cluster. Backups stay on the server that took them."},
 	{debrid.ErrRestoreListing, http.StatusConflict, "not_supported", "This service does not list everything the account holds, so Ether cannot tell what is missing."},
 	{debrid.ErrKeepUnmeasured, http.StatusConflict, "not_supported", "Ether cannot put torrents back on this service yet."},
 	{debrid.ErrAccountAmbiguous, http.StatusConflict, "same_id", "Two accounts have the same id, so Ether cannot tell which one is meant. Change one of them in the settings."},
 	{debrid.ErrNoProvider, http.StatusNotFound, "account_not_found", "This account is not set up or not switched on."},
+	{debrid.ErrCleanupUnsupported, http.StatusConflict, "not_supported", "Ether cannot clean up accounts of this service."},
 	{debrid.ErrUnsupported, http.StatusConflict, "not_supported", "This service has no list of torrents that can be backed up."},
 	{debrid.ErrAuth, http.StatusBadGateway, "sign_in", "The service refused the account's key."},
 	{debrid.ErrListIncomplete, http.StatusBadGateway, "account_unreadable", "The account's list could not be read whole. Nothing was changed."},
@@ -89,7 +107,14 @@ func problemOf(err error) *accountProblem {
 	}
 	for _, e := range accountErrors {
 		if errors.Is(err, e.err) {
-			return &accountProblem{status: e.status, Code: e.code, Message: e.text}
+			p := &accountProblem{status: e.status, Code: e.code, Message: e.text}
+			if pin := new(debrid.CleanupPinError); errors.As(err, &pin) && pin.Name != "" {
+				p.Message += " It is: " + cleanAccountName(pin.Name, "a release whose name cannot be shown")
+			}
+			if imports := new(debrid.CleanupImportError); errors.As(err, &imports) && len(imports.Imports) > 0 {
+				p.Message += " " + imports.Words()
+			}
+			return p
 		}
 	}
 	return &accountProblem{status: http.StatusInternalServerError, Code: "account_failed", Message: "This could not be done. The server's log says why."}
@@ -111,7 +136,7 @@ func (h *Handler) writeAccountError(w http.ResponseWriter, r *http.Request, err 
 func (h *Handler) debridAccounts(next func(http.ResponseWriter, *http.Request, *DebridAccounts)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, err := backupOwner(r.Context()); err != nil {
-			writeError(w, http.StatusForbidden, "owner_required", "Sign in as the owner to back up or restore a debrid account.")
+			writeError(w, http.StatusForbidden, "owner_required", "Sign in as the owner to back up, restore or clean up a debrid account.")
 			return
 		}
 		if h.deps.DebridAccounts == nil {
@@ -144,10 +169,11 @@ func (h *Handler) handleDebridAccounts(w http.ResponseWriter, r *http.Request, d
 		// Set when it is not possible, with the reason.
 		NoBackup  *accountProblem `json:"noBackup,omitempty"`
 		NoRestore *accountProblem `json:"noRestore,omitempty"`
+		NoCleanup *accountProblem `json:"noCleanup,omitempty"`
 	}
 	out := []account{}
 	for _, a := range d.accounts.Accounts() {
-		out = append(out, account{a.ID, a.Name, a.Kind, problemOf(d.accounts.CanList(a.ID)), problemOf(d.accounts.RestoreReady(a.ID))})
+		out = append(out, account{a.ID, a.Name, a.Kind, problemOf(d.accounts.CanList(a.ID)), problemOf(d.accounts.RestoreReady(a.ID)), problemOf(d.canCleanup(r.Context(), a.ID))})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": out})
 }
@@ -250,7 +276,7 @@ type accountRowView struct {
 // restorePending is the outcome of a chosen row the restore has not decided.
 const restorePending = "pending"
 
-func restoreRowView(row restoreRow) accountRowView {
+func restoreRowView(row jobRow) accountRowView {
 	reason := logredact.String(strings.ReplaceAll(row.Reason, "debrid: ", ""))
 	return accountRowView{row.index, row.Filename, row.Hash, row.Action, row.canChoose(), restoreOutcomeView(row.Outcome), reason}
 }
@@ -278,7 +304,7 @@ func (h *Handler) handleAccountRestorePlan(w http.ResponseWriter, r *http.Reques
 	}
 	rows, actions := make([]accountRowView, len(plan.Rows)), map[string]int{}
 	for i, row := range plan.Rows {
-		rows[i] = restoreRowView(restoreRow{i, row})
+		rows[i] = restoreRowView(jobRow{index: i, AccountRestoreRow: row})
 		actions[row.Action]++
 	}
 	out := map[string]any{"account": account, "backup": id, "rows": rows, "actions": actions, "mayDownload": plan.MayDownload,
@@ -292,11 +318,11 @@ func (h *Handler) handleAccountRestorePlan(w http.ResponseWriter, r *http.Reques
 }
 
 type accountRestoreView struct {
-	State       restoreState `json:"state"`
-	Account     string       `json:"account,omitempty"`
-	AccountName string       `json:"accountName,omitempty"`
-	StartedAt   time.Time    `json:"startedAt,omitzero"`
-	EndedAt     time.Time    `json:"endedAt,omitzero"`
+	State       jobState  `json:"state"`
+	Account     string    `json:"account,omitempty"`
+	AccountName string    `json:"accountName,omitempty"`
+	StartedAt   time.Time `json:"startedAt,omitzero"`
+	EndedAt     time.Time `json:"endedAt,omitzero"`
 	// GoesOnAt is when a waiting restore runs again.
 	GoesOnAt time.Time `json:"goesOnAt,omitzero"`
 	Chosen   int       `json:"chosen,omitempty"`
@@ -315,20 +341,29 @@ type accountRestoreView struct {
 	Message     string          `json:"message,omitempty"`
 }
 
-func restoreView(s restoreStatus) accountRestoreView {
+// jobView is what the state of every job has.
+func jobView(s jobStatus) accountRestoreView {
 	out := accountRestoreView{State: s.state, Account: s.provider, AccountName: s.account, StartedAt: s.started.UTC(), EndedAt: s.ended.UTC(),
 		GoesOnAt: s.goesOn.UTC(), Chosen: s.chosen, Token: s.token, ExpiresAt: s.expires.UTC(), Error: problemOf(s.err)}
+	if s.counted {
+		out.Sent, out.Remaining, out.Outcomes = &s.sent, &s.remaining, s.outcomes
+	}
+	return out
+}
+
+func restoreView(s jobStatus) accountRestoreView {
+	out := jobView(s)
 	switch s.state {
-	case restoreNone:
+	case jobNone:
 		out.Message = "No restore is running, and none has run since the server started."
-	case restoreInterrupted:
+	case jobInterrupted:
 		out.Message = "The server ended while this restore ran, and it does not go on by itself. The audit log lists what was recorded; the last request before the end may be missing. Make a new plan to put back the rest."
 	}
 	if p := out.Error; p != nil && p.Code == "account_failed" {
 		p.Message = "The restore ended with an error. The rows that are left say why."
 	}
 	if s.counted {
-		out.Sent, out.Remaining, out.Outcomes = &s.sent, &s.remaining, map[string]int{}
+		out.Outcomes = map[string]int{}
 		for outcome, n := range s.outcomes {
 			out.Outcomes[restoreOutcomeView(outcome)] += n
 		}
@@ -351,27 +386,40 @@ const (
 
 // handleAccountRestoreRows lists the chosen rows, a page at a time.
 func (h *Handler) handleAccountRestoreRows(w http.ResponseWriter, r *http.Request, d *DebridAccounts) {
-	after, limit := -1, restoreRowsPage
-	for name, into := range map[string]*int{"after": &after, "limit": &limit} {
+	writeJobRows(h, w, r, d, jobRestore, restoreRowView)
+}
+
+func writeJobRows[T any](h *Handler, w http.ResponseWriter, r *http.Request, d *DebridAccounts, kind jobKind, view func(jobRow) T) {
+	after, limit, err := pageQuery(r, "after", -1)
+	if err != nil {
+		h.writeAccountError(w, r, err)
+		return
+	}
+	page, more := d.jobRows(kind, after, limit)
+	rows := make([]T, len(page))
+	for i, row := range page {
+		rows[i] = view(row)
+	}
+	out := map[string]any{"rows": rows}
+	if more {
+		out["next"] = page[len(page)-1].index
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// pageQuery reads where a page starts and how many rows it has.
+func pageQuery(r *http.Request, start string, first int) (from, limit int, err error) {
+	from, limit = first, restoreRowsPage
+	for name, into := range map[string]*int{start: &from, "limit": &limit} {
 		if raw := r.URL.Query().Get(name); raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil || n < 0 || name == "limit" && (n < 1 || n > restoreRowsMax) {
-				h.writeAccountError(w, r, errAccountRequest)
-				return
+				return 0, 0, errAccountRequest
 			}
 			*into = n
 		}
 	}
-	page, more := d.Rows(after, limit)
-	rows := make([]accountRowView, len(page))
-	for i, row := range page {
-		rows[i] = restoreRowView(row)
-	}
-	out := map[string]any{"rows": rows}
-	if more {
-		out["next"] = rows[len(rows)-1].Index
-	}
-	writeJSON(w, http.StatusOK, out)
+	return from, limit, nil
 }
 
 // rowIndexes is a list of whole numbers. A null is none: JSON would take it
@@ -430,7 +478,7 @@ func describeAccountOperation(method, pattern string, operation map[string]any) 
 	var summary string
 	switch method + " " + pattern {
 	case "GET /api/debrid/accounts":
-		summary = "List the debrid accounts and why one cannot be backed up or restored"
+		summary = "List the debrid accounts and why one cannot be backed up, restored or cleaned up"
 	case "GET /api/debrid/backups":
 		summary = "List the account backups"
 	case "POST /api/debrid/backups":
@@ -459,7 +507,9 @@ func describeAccountOperation(method, pattern string, operation map[string]any) 
 	case "POST /api/debrid/restore/stop":
 		summary = "Stop the restore. What was put back stays"
 	default:
-		return
+		if summary, schema = describeCleanupOperation(method, pattern, operation); summary == "" {
+			return
+		}
 	}
 	operation["summary"] = summary
 	if schema != nil {

@@ -1509,7 +1509,8 @@ whether it is out and can be played, `kept` how Keep stands with it:
 ## Debrid account backups
 
 Back up the list of torrents a debrid account holds, and put back what is
-missing. Nothing here removes anything from an account.
+missing. Nothing in this section removes anything from an account;
+[the clean-up](#debrid-account-clean-up) does.
 
 Only the signed-in owner can use these routes. Administrators and owner API
 tokens get HTTP 403, since a backup is an export of the account. Send the write
@@ -1517,7 +1518,7 @@ headers described above and JSON bodies.
 
 | Request | Body | Result |
 | --- | --- | --- |
-| `GET /ether/api/debrid/accounts` | | `accounts` in use, each with `id`, `name` and `service`. `noBackup` and `noRestore` are there when one is not possible, with a `code` and a `message` to show |
+| `GET /ether/api/debrid/accounts` | | `accounts` in use, each with `id`, `name` and `service`. `noBackup`, `noRestore` and `noCleanup` are there when one is not possible, with a `code` and a `message` to show |
 | `POST /ether/api/debrid/backups` | `account` | HTTP 201 with the new backup |
 | `GET /ether/api/debrid/backups` | | `backups`, newest first |
 | `GET /ether/api/debrid/backups/{id}` | | The backup file |
@@ -1627,7 +1628,7 @@ time and the outcome, and cannot find an entry by its name or hash.
 | 404 | `not_found`, `account_not_found` | The backup or the account is not there |
 | 409 | `adds_off` | Ether may not add torrents to the account yet. The token stays good |
 | 409 | `downloads_need_agreement` | Send `allowDownloads`. The token stays good |
-| 409 | `restore_running` | One restore runs at a time on a server |
+| 409 | `restore_running`, `cleanup_running` | One restore or clean-up runs at a time on a server |
 | 409 | `not_supported`, `cluster`, `backups_full`, `too_many_items`, `too_many_plans`, `same_id` | The message says what is not possible |
 | 410 | `plan_expired` | The token was used, replaced or is too old, or a restore ran or a newer plan was made while the plan was read |
 | 413 | `backup_size` | The file has more than 32 MB |
@@ -1641,6 +1642,157 @@ time and the outcome, and cannot find an entry by its name or hash.
 A `failed` restore carries the same codes, `account_changed` when the key opens
 another account than the plan's, `not_recorded`, or `restore_crashed`. After
 `account_changed` and `restore_crashed` there is no token: make a new plan.
+
+## Debrid account clean-up
+
+List what a debrid account holds and what keeps each item, and remove the items
+the owner chooses. It works with Real-Debrid, AllDebrid and TorBox, and not in a
+cluster.
+
+**It is off until the owner turns it on, and nothing is removed without a
+confirmation of exactly the items that go.** There is no schedule and no button
+for everything. One confirmation covers at most 50 items, and so does the backup
+before it. Whoever wants more goes on with the next 50, from a new preview, when
+the first are done. Only the signed-in owner can use these routes, as for the
+backups. A normal save of the settings neither turns it
+on nor off.
+
+**Do not run it from two separate Ether servers that share an account.** They do
+not see each other's plays, pins and kept titles, and each could remove the copy
+the other one counts on.
+
+| Request | Body | Result |
+| --- | --- | --- |
+| `GET /ether/api/debrid/cleanup/setting` | | `enabled` |
+| `PUT /ether/api/debrid/cleanup/setting` | `enabled` | The same. Off ends every preview, confirmation and clean-up for good, also when it is on again. The answer waits for a delete that has already left. After it nothing is removed and nothing is under way |
+| `POST /ether/api/debrid/cleanup/preview` | `account` | HTTP 201 with an `id`, the `totals`, `most` (how many items one confirmation covers), `nameless` and `namelessWhy`. Reads the account once |
+| `GET /ether/api/debrid/cleanup/preview/{id}/items` | | The items, from the stored preview |
+| `POST /ether/api/debrid/cleanup/preview/{id}/confirm` | `items` | What would be deleted, and a `token` |
+| `POST /ether/api/debrid/cleanup` | `token` | The confirmation. HTTP 202 with the state of the clean-up |
+| `GET /ether/api/debrid/cleanup` | | The state |
+| `GET /ether/api/debrid/cleanup/rows` | | `rows` with what became of each chosen item. Takes `after` and `limit` |
+| `POST /ether/api/debrid/cleanup/stop` | | Ends it. What was removed stays removed |
+
+### Choose
+
+1. `POST preview`. It is good until `expiresAt`, 15 minutes later, and ends the
+   preview of the account before it. `complete` is false when the account has
+   something that cannot be listed, such as a torrent without a v1 hash.
+   `nameless` is how many titles Keep still looks for without knowing any name of
+   them, and `namelessWhy` says in one sentence what that means. Show it before
+   the owner confirms: what belongs to such a title is kept only when a record of
+   Keep has its hash.
+2. `GET preview/{id}/items` lists every item, also those that stay. It takes `q`
+   (part of a name), `filter`, `sort` (`size`, `added` or `name`), `order`
+   (`desc`, or `asc`), `offset` and `limit` (up to 2,000), and returns `next` when
+   more follow. `matching` counts the items of this search and filter, `totals`
+   those of the search in each filter, each with `items` and `bytes`.
+
+An item has an `index`, `name`, `hash`, `size`, `addedAt`, `state` (`finished`,
+`failed`, `downloading`, `awaiting_files`, `queued` or `unknown`), `copies` (how
+many of its torrent the account holds), `spare` (it is not the copy that stays),
+its `reasons`, `why` (the reasons in words, to show as they are) and its `group`:
+
+| Group and filter | Meaning |
+| --- | --- |
+| `removable` | Nothing is known to need it |
+| `used` | Ether added or played it before (`used_before`), or Keep had it and no more is known (`kept_before`), and nothing else keeps it. `lastUsedAt` is there when that is recorded |
+| `kept` | Keep holds it (`kept`), or another copy of it (`copy_of_kept`, or `copy_of_kept_unread` where the list cannot tell whether both have the same files). `keptFor` names up to five of the titles, `keptForCount` counts them |
+| `other` | It stays for another reason |
+
+`all` and `spare` are filters too. The other reasons are `open` (a file of it is
+open, or was a moment ago), `lease`, `being_added`, `download_pending`,
+`not_settled`, `unclear_send`, `being_removed`, `pinned`, `chosen` (a remembered
+version or a match by hand), `wanted` (a kept title is about to get it),
+`seen_by_search` (a search for a kept title that is not over yet looked at it, whatever
+came of that), `looked_for` (by its name it may be of a title that Keep still looks for),
+`names_unread` (Keep looks for an anime whose other names are still being loaded,
+so it could be any item), `import_pending`, `private`, `too_new` (added in the
+last hours), `no_add_time` and `not_finished`. Show one you do not know as it is. Where another reason keeps
+an item, `used_before` and `kept_before` are not looked for.
+`private` is also said of a torrent whose stored playback record cannot be read,
+since that may have been the only place that said so.
+
+The files of an item are read only when it is about to go, since a list does not have
+them and each item is a request of its own. So **an item that the list offers can still
+stay**: when a file or a folder in it has the name of a title that Keep still looks for,
+or its own name is one in a spelling that only a search knows (`looked_for`), or when its files cannot be read (`files_unreadable`). Say so next to the list. So does one with an archive, with
+more files than Ether reads, or with a file that has no id or link of its own. A failed torrent has no files, so none are read
+for it. `copy_that_stays` is the reason of a copy that was asked for as `spare`
+and is the one that stays.
+
+### Confirm
+
+3. `POST preview/{id}/confirm` with up to 50 `items`, each with its `index` and
+   an `ask`:
+   - `remove`: the item goes.
+   - `spare`: it goes as long as another copy of its torrent stays.
+   - `last`: it goes as the last copy. Where the preview shows more copies and
+     the choice leaves none, one of them must say so. While another copy stays it
+     is refused with `notLast`: use `remove`, which looks for that copy again
+     right before the delete. On Real-Debrid it is taken then too, since the other
+     copy may lack some of this one's files.
+
+   An item of the group `used`, and no other, needs `"used": true` as well.
+   Nothing else can be set aside. If an item cannot go as asked, the whole choice
+   is refused with `cannot_remove`, and `items` has each such item with its
+   `reasons`, `lastCopy`, `notLast` or `notUsed`, and `why` in words.
+
+   The answer has the `items`, each with `copyStays` (another copy of its torrent
+   is left once the whole choice is gone), `noCopyLeft` (how many torrents have no
+   copy left then, those that are there once included), `totals` in all, for each
+   `ask` and for `used`, and a `message` with the numbers. Show them. **Nothing was
+   removed yet.**
+4. `POST cleanup` with the `token` is the owner's confirmation. The token is good
+   for five minutes at most, while its preview is, and once, for this owner and this choice; a newer choice or
+   preview ends it. First all chosen items are backed up. If that fails, nothing
+   is removed. `backup` is the id of that backup, which can be put back like any
+   other.
+5. `GET cleanup` every few seconds until `state` is no longer `running`,
+   `waiting` or `stopping`. The states are those of a restore. Switching the
+   clean-up off ends it as `stopped`. However it ends, `message` says how many
+   items were removed and how many are not clear.
+
+Every item is checked again right before it goes: the switch, everything that
+could keep it, and what the service says about it. An outcome is `pending`,
+`removed`, `skipped` (with the `reasons` found now), `gone` (it was no longer
+there), `changed` (it is not the item the preview showed), `last_copy` (the other
+copies went meanwhile, so it stayed) or `unclear` (the service was asked and its
+answer never came or was not clear; this ends the clean-up as `failed`). An item
+that is in use for the moment is asked for again later, and the others go on. When
+the service does not answer or wants a pause, all of it waits and then goes on
+where it was. What was not removed two hours after the confirmation stays.
+
+A clean-up that ended with items left does not go on: make a new preview and
+confirm again. **After a restart** the preview and the clean-up are gone, and
+`GET cleanup` says `interrupted` when one was under way, until the next one ends
+or `POST cleanup/stop`. Its message names the backup of the chosen items.
+
+The audit log has an entry, under `provider`, for each delete that was sent. As
+for a restore, only the signed-in owner sees the name and the hash in it. The
+server's log says that an item was removed, but not which one.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 400 | `invalid_request` | A body, a filter or an order that cannot be used |
+| 403 | `owner_required` | Not the signed-in owner |
+| 404 | `account_not_found` | The account is not there |
+| 409 | `cleanup_off` | The owner has not turned the clean-up on |
+| 409 | `cannot_remove` | See `items`, or the choice is empty or names an item that is not there |
+| 409 | `too_many_chosen` | More than one confirmation covers |
+| 409 | `import_under_way` | An import of titles is under way, and any item may be the copy of one of its titles. The message names it and says how to end it |
+| 409 | `pin_without_hash` | A pinned release, also one pinned in the disk cache, does not say which torrent it is, so it could be of any item. The message names it |
+| 500 | `pins_unreadable` | The pins of the disk cache cannot all be read, also when the folder of the cache could not be opened at the start |
+| 409 | `restore_running`, `cleanup_running` | One restore or clean-up runs at a time on a server |
+| 409 | `not_supported`, `cluster`, `backups_full`, `same_id`, `too_many_plans` | The message says what is not possible |
+| 410 | `preview_expired`, `not_confirmed` | The preview or the token was used, replaced or is too old, or the clean-up was switched off since |
+| 500 | `backup_failed`, `not_noted` | Nothing was removed. The token is spent |
+| 502 | `sign_in`, `account_unreadable` | The service refused the key, or its list could not be read |
+| 503 | `account_busy`, `unavailable`, `stopping` | It cannot be done now. Nothing was removed |
+| 503 | `too_slow` | There are so many records of what is in use that they could not be read in time. The item stays and nothing more is removed |
+
+A `failed` clean-up carries the same codes, `account_changed`, `nothing_changes`,
+`not_recorded` or `cleanup_crashed`.
 
 ## Manage viewers
 

@@ -94,14 +94,22 @@ type Query struct {
 	// Before accepts the previous page's numeric Next for older clients.
 	Before int64
 	Limit  int
-	// Owner is set for the signed-in owner. Without it an account restore is
-	// listed without the torrent it was about, and not found by it either.
+	// Owner is set for the signed-in owner. Without it an entry about one torrent
+	// on a debrid account is listed without that torrent, and not found by it
+	// either.
 	Owner bool
 }
 
-// AccountRestoreAction marks an entry about one torrent that a restore put
-// on a debrid account. Its target and its hash are for the owner alone.
-const AccountRestoreAction = "account-restore"
+// These mark an entry about one torrent that a restore put on a debrid account
+// or a clean-up removed from one. Its target and its hash are for the owner
+// alone.
+const (
+	AccountRestoreAction = "account-restore"
+	AccountCleanupAction = "account-cleanup"
+)
+
+// aboutTorrent names both, for a query.
+const aboutTorrent = `'` + AccountRestoreAction + `','` + AccountCleanupAction + `'`
 
 // withoutTorrent leaves of such an entry what other readers may see.
 func (e Entry) withoutTorrent() Entry {
@@ -460,7 +468,7 @@ func (s *Store) List(ctx context.Context, q Query) (Page, error) {
 		for _, col := range []string{"label", "action", "actor", "target", "details"} {
 			match := store.Contains(dialect, fold+"("+col+")", fold+"(?)")
 			if !q.Owner && (col == "target" || col == "details") {
-				match = "(action <> '" + AccountRestoreAction + "' AND " + match + ")"
+				match = "(action NOT IN (" + aboutTorrent + ") AND " + match + ")"
 			}
 			ors = append(ors, match)
 			args = append(args, text)
@@ -487,7 +495,7 @@ func (s *Store) List(ctx context.Context, q Query) (Page, error) {
 		if details != "" {
 			e.Details = json.RawMessage(details)
 		}
-		if !q.Owner && e.Action == AccountRestoreAction {
+		if !q.Owner && (e.Action == AccountRestoreAction || e.Action == AccountCleanupAction) {
 			e = e.withoutTorrent()
 		}
 		page.Entries = append(page.Entries, e)
