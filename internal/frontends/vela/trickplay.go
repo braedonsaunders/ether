@@ -16,6 +16,7 @@ import (
 const (
 	defaultTrickplayPollInterval    = time.Second
 	defaultTrickplayPublishInterval = 10 * time.Second
+	trickplayPointedInterval        = 5 * time.Second // no app asks more often
 )
 
 type trickplayOfferKey struct {
@@ -125,7 +126,14 @@ func (s *playSession) resetTrickplayForSourceLocked() {
 	s.trickplayPublished = trickplayOfferKey{}
 	s.trickplayLastPublish = time.Time{}
 	s.trickplayGenerating = false
-	s.trickplayPointed = 0
+	s.trickplayPointed, s.trickplayPointedTold = 0, time.Time{}
+}
+
+// trickplayPointedReadyLocked reports whether the thumbnail that somebody last
+// asked for is there and was not told yet.
+func (s *playSession) trickplayPointedReadyLocked() bool {
+	slot := s.trickplayPointed - 1
+	return slot >= 0 && s.trickplayCurrent.has(slot) && !s.trickplayPublished.has(slot)
 }
 
 func (s *playSession) shouldPublishTrickplayLocked(wasGenerating, generating bool, now time.Time, throttle time.Duration) bool {
@@ -138,9 +146,8 @@ func (s *playSession) shouldPublishTrickplayLocked(wasGenerating, generating boo
 	if wasGenerating && !generating {
 		return true
 	}
-	// Somebody waits for this one.
-	if slot := s.trickplayPointed - 1; slot >= 0 && s.trickplayCurrent.has(slot) && !s.trickplayPublished.has(slot) {
-		return true
+	if s.trickplayPointedReadyLocked() && now.Sub(s.trickplayPointedTold) >= trickplayPointedInterval {
+		return true // somebody waits for this one
 	}
 	return s.trickplayLastPublish.IsZero() || now.Sub(s.trickplayLastPublish) >= throttle
 }
@@ -271,9 +278,6 @@ func (i *instance) trickplaySheet(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	eligible := s.isTrickplayEligibleLocked()
 	sourceGen := s.source
-	if !made {
-		s.trickplayPointed = slot + 1
-	}
 	s.mu.Unlock()
 	if !eligible {
 		problem(w, http.StatusNotFound, "not-found", "trickplay_unavailable")
@@ -291,6 +295,13 @@ func (i *instance) trickplaySheet(w http.ResponseWriter, r *http.Request) {
 		etag = trickplayETag(id, sourceGen, offer.Revision, offer.Width, index)
 		return etagHeaderMatches(inm, etag)
 	})
+	if !made && (err == nil || errors.Is(err, frontend.ErrNotAvailable)) {
+		s.mu.Lock()
+		if offer := s.trickplayCurrent; s.source == sourceGen && offer.present && slot >= 0 && slot < offer.count && slot/(offer.cols*offer.rows) == index {
+			s.trickplayPointed = slot + 1
+		}
+		s.mu.Unlock()
+	}
 	if err != nil {
 		if errors.Is(err, frontend.ErrNotAvailable) {
 			w.Header().Set("Retry-After", "1")

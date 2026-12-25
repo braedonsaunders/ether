@@ -24,6 +24,7 @@ import (
 const (
 	maxPreviewWindowSlots = core.TrickplayMaxWindowSlots
 	maxSheetFailures      = 2
+	maxPendingPreviews    = 32 // as in enqueuePreview
 )
 
 func (t *Thumbnails) TrickplayEnabled() bool {
@@ -92,13 +93,18 @@ func (job *thumbJob) enqueuePreview(src core.TrickplaySource, interval time.Dura
 
 // pointAt puts one cell before everything that waits. The rest of a sheet that
 // somebody pointed at before is given up, also when it is in work: it would
-// keep this one waiting for seconds.
+// keep this one waiting for seconds. Of each play one such cell waits, the last.
 func (job *thumbJob) pointAt(src core.TrickplaySource) {
 	rest := func(other core.TrickplaySource) bool { return other.Request.Pointed && other.Request.Slots > 1 }
 	same := func(other core.TrickplaySource) bool {
 		return other.InputURL == src.InputURL && *other.Request == *src.Request
 	}
-	job.pending = slices.DeleteFunc(job.pending, func(other core.TrickplaySource) bool { return rest(other) || same(other) })
+	job.pending = slices.DeleteFunc(job.pending, func(other core.TrickplaySource) bool {
+		return rest(other) || other.Request.Pointed && other.InputURL == src.InputURL
+	})
+	if len(job.pending) >= maxPendingPreviews {
+		return
+	}
 	if !job.canceled {
 		if same(job.source) {
 			return

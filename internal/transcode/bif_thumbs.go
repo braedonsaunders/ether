@@ -295,15 +295,21 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 	if src.AvailableUntil > 0 {
 		e.availableUntil = src.AvailableUntil
 	}
+	if t.demand && src.Request.Pointed && src.Request.Slots == 1 && len(e.frames[src.Request.Start-src.Request.Start%t.interval]) != 0 {
+		// It is here. If it was made ahead of time, it need not wait to be told.
+		if e.ahead.told != nil {
+			e.ahead.told, e.ahead.announced = nil, time.Now()
+		}
+		t.mu.Unlock()
+		return
+	}
 	if t.demand && t.trickplayFailedLocked(e, src.Request) {
 		t.mu.Unlock()
 		return
 	}
 	if job := t.running[src.ReleaseID]; job != nil {
 		if t.demand && src.Request.Pointed && src.Request.Slots == 1 {
-			if len(e.frames[src.Request.Start-src.Request.Start%t.interval]) == 0 {
-				job.pointAt(src)
-			}
+			job.pointAt(src)
 		} else if t.demand {
 			job.enqueuePreview(src, t.interval)
 		} else if job.canceled {

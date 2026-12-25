@@ -205,9 +205,11 @@ with `503 trickplay_pending` and `Retry-After` when that is nothing. The plan
 that follows tells of the new ones. The ETag is the same for both.
 
 With `slot=n` (without `made=1`) the thumbnail of place `n` of that sheet is
-made before the others, and a plan tells of it as soon as it is there. Add the
-place that the viewer points at. When they then ask for another place, the rest
-of the first sheet may not be made.
+made before the others, and a plan tells of it as soon as it is there, at most
+every five seconds. Add the place that the viewer points at. When they then ask
+for a place in another sheet, the rest of the first one may not be made: ask
+again when the viewer comes back to it. Of the places that wait their turn in
+one play, only the last is kept.
 
 ## Switching by bitrate
 

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -974,6 +975,13 @@ func TestAheadAskedSheetIsUpToDate(t *testing.T) {
 		if again, _ := r.thumbs.TrickplayState("film", src.Info.Duration); again.Revision != state.Revision {
 			t.Error("a sheet makes apps load their sheets again")
 		}
+		// Somebody points at one that was not told yet: no frame has to be made.
+		pointed := src
+		pointed.Request = &core.TrickplayRequest{Start: 20 * time.Second, Slots: 1, Pointed: true}
+		r.thumbs.RequestTrickplay(context.Background(), pointed)
+		if state, _ = r.thumbs.TrickplayState("film", src.Info.Duration); !bytes.Equal(state.Slots, []byte{7}) || !r.thumbs.isIdle("film") {
+			t.Errorf("told of %v, somebody points at the third", state.Slots)
+		}
 		r.request(src, 30*time.Second)
 		if state, _ = r.thumbs.TrickplayState("film", src.Info.Duration); state.CoverageUntil != 40*time.Second {
 			t.Errorf("told of %s after an asked frame", state.CoverageUntil)
@@ -1208,6 +1216,49 @@ func TestPointedThumbnailComesFirst(t *testing.T) {
 			if got := there(r); len(got) != len(before)+11 || got[len(got)-1] != 2090*time.Second {
 				t.Errorf("%v in the end, %v before", got, before)
 			}
+		})
+	})
+	t.Run("many places while the worker is busy", func(t *testing.T) {
+		inAheadBubble(t, nil, func(t *testing.T, r *aheadRig) {
+			src, other := r.source("film", 2*time.Hour), r.source("film", 2*time.Hour)
+			other.InputURL += "-2"
+			busy := src
+			busy.Request = &core.TrickplayRequest{Slots: 1}
+			r.slow = time.Minute
+			r.thumbs.RequestTrickplay(context.Background(), busy)
+			synctest.Wait()
+			waiting := func() (cells, all int) {
+				r.thumbs.mu.Lock()
+				defer r.thumbs.mu.Unlock()
+				for _, next := range r.thumbs.running["film"].pending {
+					if all++; next.Request.Slots == 1 {
+						cells++
+					}
+				}
+				return cells, all
+			}
+			point(r, other, 6500, 6500)
+			for n := range 20 {
+				point(r, src, 1000+100*n, 1000+100*n)
+			}
+			if cells, all := waiting(); cells != 2 || all != 3 {
+				t.Errorf("%d places wait among %d, want one of each play and a sheet", cells, all)
+			}
+			// The queue has an end, also for places.
+			for n := range 40 {
+				src := src
+				src.Request = &core.TrickplayRequest{Start: time.Duration(n) * 100 * time.Second, Slots: 10}
+				r.thumbs.RequestTrickplay(context.Background(), src)
+			}
+			for n := range 5 {
+				src := src
+				src.InputURL += strconv.Itoa(n)
+				point(r, src, 7000, 7000)
+			}
+			if _, all := waiting(); all != maxPendingPreviews {
+				t.Errorf("%d wait, want %d", all, maxPendingPreviews)
+			}
+			r.set(func() { r.slow = time.Second })
 		})
 	})
 	t.Run("before a sheet of another app, which is made too", func(t *testing.T) {

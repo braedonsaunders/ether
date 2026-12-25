@@ -135,6 +135,7 @@ type sheetReads struct {
 	allSessions
 	made []bool
 	slot []int
+	err  error
 }
 
 func (s *sheetReads) SessionTrickplayOffer(ctx context.Context, a frontend.SessionAccess, id string) (frontend.TrickplayOffer, error) {
@@ -143,6 +144,9 @@ func (s *sheetReads) SessionTrickplayOffer(ctx context.Context, a frontend.Sessi
 
 func (s *sheetReads) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, id string, width, index int, made bool, slot int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
 	s.made, s.slot = append(s.made, made), append(s.slot, slot)
+	if s.err != nil {
+		return frontend.TrickplaySheetResult{}, s.err
+	}
 	return s.allSessions.(frontend.SessionTrickplay).SessionTrickplaySheet(ctx, a, id, width, index, made, slot, unchanged)
 }
 
@@ -169,6 +173,33 @@ func TestTrickplayPointedIsToldAtOnce(t *testing.T) {
 		if got := s.shouldPublishTrickplayLocked(true, true, now.Add(time.Second), time.Minute); got != c.want {
 			t.Errorf("%s: %v", c.name, got)
 		}
+	}
+}
+
+// It is told so at most every five seconds, however often somebody asks.
+func TestTrickplayPointedKeepsAPace(t *testing.T) {
+	now := time.Now()
+	slots := func(n byte) trickplayOfferKey {
+		return trickplayOfferKey{present: true, revision: uint64(n), slots: base64.StdEncoding.EncodeToString([]byte{n})}
+	}
+	s := &playSession{plan: object{"sessionId": "s"}, signal: make(chan struct{}), trickplayPublished: slots(1), trickplayLastPublish: now, trickplayCurrent: slots(3), trickplayPointed: 2}
+	tell := func(after time.Duration) bool {
+		return s.shouldPublishTrickplayLocked(true, true, s.trickplayLastPublish.Add(after), time.Minute)
+	}
+	if !tell(0) {
+		t.Error("the first is not told")
+	}
+	s.publishPlanState("plan")
+	if s.trickplayPointed != 0 || s.trickplayPointedTold.IsZero() || s.trickplayPublished != slots(3) {
+		t.Errorf("told, but %d is still noted", s.trickplayPointed)
+	}
+	s.trickplayPointed, s.trickplayCurrent = 3, slots(7)
+	if tell(4*time.Second) || !tell(5*time.Second) {
+		t.Error("the second is not told after five seconds")
+	}
+	s.resetTrickplayForSourceLocked()
+	if s.trickplayPointed != 0 || !s.trickplayPointedTold.IsZero() {
+		t.Error("another source inherits it")
 	}
 }
 
@@ -533,6 +564,27 @@ func TestVelaTrickplayPlanAndSheetRoute(t *testing.T) {
 	}
 	if !slices.Equal(sheets.made, []bool{false, true, false, false, true}) || !slices.Equal(sheets.slot, []int{-1, -1, 2, -1, 1}) {
 		t.Fatalf("read with made = %v, slot = %v", sheets.made, sheets.slot)
+	}
+	// The place in a request counts only when the request does.
+	playing := velaInst.sessions[sessionID]
+	for _, c := range []struct {
+		name, device, path string
+		err                error
+		want               int
+	}{
+		{"a place of the sheet", "dev-1", sheetURL + "?slot=2", nil, 3},
+		{"one that is not there yet", "dev-1", sheetURL + "?slot=2", frontend.ErrNotAvailable, 3},
+		{"only what is there", "dev-1", sheetURL + "?made=1&slot=2", nil, 0},
+		{"past the end of the film", "dev-1", sheetURL + "?slot=3", nil, 0},
+		{"of another sheet", "dev-1", strings.Replace(sheetURL, "/0.jpg", "/1.jpg", 1) + "?slot=2", nil, 0},
+		{"a huge number", "dev-1", sheetURL + "?slot=9223372036854775807", nil, 0},
+		{"another device", "dev-9", sheetURL + "?slot=2", nil, 0},
+		{"not allowed", "dev-1", sheetURL + "?slot=2", frontend.ErrForbidden, 0},
+	} {
+		sheets.err, playing.trickplayPointed = c.err, 0
+		if w := getSheet("tok-1", c.device, c.path, ""); playing.trickplayPointed != c.want {
+			t.Errorf("%s: noted %d, want %d (status %d)", c.name, playing.trickplayPointed, c.want, w.Code)
+		}
 	}
 	velaInst.host.Sessions = sheets.allSessions
 
