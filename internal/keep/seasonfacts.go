@@ -60,7 +60,7 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, t
 		if err := in.readSearches(ctx, &st, &f); err != nil {
 			return err
 		}
-		if f.held, err = in.heldPacks(ctx, season, show); err != nil {
+		if f.held, f.holders, err = in.heldPacks(ctx, season, show); err != nil {
 			return err
 		}
 		// What was read of one that is not held any more says nothing.
@@ -110,7 +110,11 @@ func (s *Store) settleLeads(ctx context.Context, st *seasonState, now time.Time)
 // by them (count).
 func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, f *seasonFacts) error {
 	var held, all, missing []int64
-	defer func() { st.count(missing, held, all, f.now) }()
+	lacks := map[core.RatingKey]bool{} // some version of it has no copy
+	defer func() {
+		held = slices.DeleteFunc(held, func(key int64) bool { return lacks[core.RatingKey(key)] })
+		st.count(slices.Compact(missing), slices.Compact(held), slices.Compact(all), f.now) // the versions of one follow each other
+	}()
 	by := showReason(show.id)
 	var since int64 // the show is kept
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(created_at),0) FROM keep_reasons WHERE keep_id=?`, show.id).Scan(&since); err != nil {
@@ -119,16 +123,19 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 	kept := fromMS(since)
 	type member struct {
 		memberRow
-		taken int64 // when the show took it in
+		version string
+		taken   int64 // when the show took it in
 	}
 	of := map[int64]member{}
 	var ids []int64
-	if err := s.each(ctx, `SELECT k.id,r.created_at,CASE WHEN b.hold_id IS NULL OR `+anotherSQL+` THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out`+ofShowSQL+inShowWhere+` AND m.season=? ORDER BY m.episode,m.title_key`, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT vu.id,vu.slot,r.created_at,CASE WHEN b.hold_id IS NULL OR `+anotherSQL+` THEN 0 ELSE 1 END,m.title_key,m.external_id,m.episode,m.airs_at,m.dated,m.out`+ofRowsSQL+inRowsWhere+` AND m.season=? ORDER BY m.episode,m.title_key,vu.id`, func(rows *sql.Rows) error {
 		var id int64
 		var bound, dated, out int
 		m := member{memberRow: memberRow{season: st.season}}
-		err := rows.Scan(&id, &m.taken, &bound, &m.key, &m.id, &m.episode, &m.airsAt, &dated, &out)
-		m.dated, m.out = dated != 0, out != 0
+		var slot string
+		err := rows.Scan(&id, &slot, &m.taken, &bound, &m.key, &m.id, &m.episode, &m.airsAt, &dated, &out)
+		m.dated, m.out, m.version = dated != 0, out != 0, keepVersion(slot)
+		lacks[m.key] = lacks[m.key] || bound == 0
 		if all = append(all, int64(m.key)); bound != 0 {
 			held = append(held, int64(m.key))
 		} else if (Member{AirsAt: fromMS(m.airsAt), Out: m.out}).Aired(f.now) {
@@ -179,7 +186,7 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 			out = kept
 		}
 		has, known := s.seasonSources(vacant[id].Profile)
-		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key), unserved: known && !has, off: off[id]})
+		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], version: m.version, number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key), unserved: known && !has, off: off[id]})
 		missing = append(missing, int64(m.key))
 	}
 	return nil
@@ -228,7 +235,7 @@ func (s *Store) readSearches(ctx context.Context, st *seasonState, f *seasonFact
 	}
 	for i := range f.missing {
 		e := &f.missing[i]
-		w := waits[e.TitleKey]
+		w := waits[e.KeepID]
 		w.Out, w.Kept = e.wait.Out, e.wait.Kept
 		if w.Searches == 0 && !w.Out.After(st.searched) && w.Kept.After(st.searched) && !st.searched.IsZero() {
 			w.Searches, w.Searched = 1, st.searched
@@ -255,20 +262,29 @@ const maxHeld = 30
 
 // heldPacks are the torrents the show's episodes are bound to that can have
 // others of the season, by their names, the newest maxHeld of them, the last one
-// first. One that somebody picked for a title alone is not among them.
-func (s *Store) heldPacks(ctx context.Context, season seasonKey, show showRow) (contents []string, err error) {
+// first, with the versions of those episodes. One that somebody picked for a title alone
+// is not among them.
+func (s *Store) heldPacks(ctx context.Context, season seasonKey, show showRow) (contents []string, holders map[string][]string, err error) {
 	by := showReason(show.id)
-	err = s.each(ctx, `SELECT content_key,name FROM keep_holds h WHERE id IN (SELECT b.hold_id FROM keep_reasons r JOIN keep_bindings b ON b.keep_id=r.keep_id
- WHERE r.reason='monitor' AND r.source=? AND b.bound_by<>?) AND protocol=? AND vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=h.id AND status=?) ORDER BY id DESC`, func(rows *sql.Rows) error {
-		var content, name string
-		err := rows.Scan(&content, &name)
-		if in := releaseparse.Parse(name).Seasons; len(contents) < maxHeld && SeveralEpisodes(name) && (len(in) == 0 || slices.Contains(in, season.season)) {
+	holders = map[string][]string{}
+	err = s.each(ctx, heldPacksSQL, func(rows *sql.Rows) error {
+		var content, name, slot string
+		err := rows.Scan(&content, &name, &slot)
+		if holders[content] == nil {
+			if in := releaseparse.Parse(name).Seasons; len(contents) == maxHeld || !SeveralEpisodes(name) || len(in) > 0 && !slices.Contains(in, season.season) {
+				return err
+			}
 			contents = append(contents, content)
 		}
+		holders[content] = append(holders[content], keepVersion(slot))
 		return err
 	}, by.Source, BoundByPick, core.ProtocolTorrent, RoutePresent)
-	return contents, err
+	return contents, holders, err
 }
+
+var heldPacksSQL = `SELECT h.content_key,h.name,va.slot FROM (SELECT DISTINCT b.hold_id,vu.slot FROM keep_reasons r CROSS JOIN keep_titles vu CROSS JOIN keep_bindings b
+ WHERE r.reason='monitor' AND r.source=? AND ` + rowsOn("r.keep_id") + ` AND b.keep_id=vu.id AND b.title_key=vu.title_key AND b.hold_id IS NOT NULL AND b.bound_by<>?) va CROSS JOIN keep_holds h
+ WHERE h.id=va.hold_id AND h.protocol=? AND h.vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=h.id AND status=?) ORDER BY h.id DESC,va.slot`
 
 // lacks reports whether the pack's stored file list has files of the show's
 // episodes, but none for episode n. One whose files nobody can tell by their

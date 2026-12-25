@@ -535,7 +535,7 @@ func (t *Seasons) finds(ctx context.Context, f *seasonFacts) (unread error) {
 func (t *Seasons) search(ctx context.Context, st seasonState, f seasonFacts, keeps []int64, write func(time.Time, string, error) (bool, error)) (bool, error) {
 	var missing []MissingEpisode
 	for _, e := range f.missing {
-		if slices.Contains(keeps, e.KeepID) {
+		if slices.Contains(keeps, e.KeepID) && !slices.ContainsFunc(missing, func(m MissingEpisode) bool { return m.Key == e.TitleKey }) {
 			missing = append(missing, MissingEpisode{Key: e.TitleKey, Out: e.wait.Out, Kept: e.wait.Kept})
 		}
 	}
@@ -608,7 +608,7 @@ func (s *Store) startLead(ctx context.Context, show int64, st seasonState, step 
 		if err != nil {
 			return err
 		}
-		st.leads = append(slices.Clone(st.leads), seasonLead{Job: j.ID, Content: step.content, Keeps: step.keeps})
+		st.leads = append(slices.Clone(st.leads), seasonLead{Job: j.ID, Content: step.content, Version: step.version, Keeps: step.keeps})
 		st.lookAt, st.waits = at, ""
 		if same, err := in.writeSeason(ctx, st); err != nil || !same {
 			return cmp.Or(err, ErrStale)

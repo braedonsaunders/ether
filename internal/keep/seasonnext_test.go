@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // A season's facts are written short in these tests. Episodes are their keeps, 1
@@ -17,7 +19,7 @@ type seasonCase struct {
 
 func (c *seasonCase) missing(from, to int, list string) *seasonCase {
 	for n := from; n <= to; n++ {
-		e := missingEpisode{Vacancy: Vacancy{KeepID: int64(n)}, number: n, wait: SeasonWait{Out: testEpoch.AddDate(-1, 0, 0), Kept: testEpoch.AddDate(0, 0, -30)}}
+		e := missingEpisode{Vacancy: Vacancy{KeepID: int64(n), TitleKey: core.RatingKey(n)}, number: n, wait: SeasonWait{Out: testEpoch.AddDate(-1, 0, 0), Kept: testEpoch.AddDate(0, 0, -30)}}
 		for _, o := range strings.Fields(strings.ReplaceAll(list, "#", fmt.Sprint(n))) {
 			var r seasonOffered
 			name, step, _ := strings.Cut(o, ":")
@@ -28,6 +30,23 @@ func (c *seasonCase) missing(from, to int, list string) *seasonCase {
 		}
 		c.facts.missing = append(c.facts.missing, e)
 	}
+	return c
+}
+
+// version adds what the same episodes miss in a further version: their keeps are 100 and
+// on in the second, 200 and on in the third.
+func (c *seasonCase) version(v, from, to int, list string) *seasonCase {
+	had := len(c.facts.missing)
+	c.missing(from, to, list)
+	for i := had; i < len(c.facts.missing); i++ {
+		e := &c.facts.missing[i]
+		e.KeepID, e.version = e.KeepID+int64(100*(v-1)), fmt.Sprint("v", v)
+		for k := range e.offers {
+			e.offers[k].pick.Release = fmt.Sprint(e.offers[k].pick.Content, "/", e.KeepID)
+		}
+	}
+	// As they are read: the versions of an episode follow each other.
+	slices.SortStableFunc(c.facts.missing, func(a, b missingEpisode) int { return a.number - b.number })
 	return c
 }
 
@@ -168,6 +187,7 @@ func TestNextStep(t *testing.T) {
 		{"no account at all", newSeasonCase().missing(1, 9, "p:3* q:3*").also(func(f *seasonFacts) { f.paused = f.now.Add(day) }), "wait 24h0m0s for account"},
 		{"nothing for the first", newSeasonCase().missing(1, 3, "p:3*").sent(seasonSend{Content: "p", Keeps: []int64{1}, KeepsUntil: in(day)}), "get p by 2 for 2-3"},
 		{"nothing for three", newSeasonCase().missing(1, 9, "p:3* q:3*").sent(seasonSend{Content: "p", Keeps: []int64{1, 2, 3}, KeepsUntil: in(day)}), "get q by 1 for 1-9"},
+		{"nothing for three, and no other", newSeasonCase().missing(1, 9, "p:3*").searched(3, 9*day).sent(seasonSend{Content: "p", Keeps: []int64{1, 2, 3}, KeepsUntil: in(day)}), "rest release"},
 		{"nothing for three a week ago", newSeasonCase().missing(1, 9, "p:3* q:3*").sent(seasonSend{Content: "p", Keeps: []int64{1, 2, 3}, KeepsUntil: in(0)}), "get p by 1 for 1-9"},
 		{"put off", newSeasonCase().missing(1, 1, "e#:1").each(func(e *missingEpisode) { e.off = testEpoch.Add(time.Hour) }).missing(2, 2, "e#:1"), "get e2 by 2 for 2"},
 		{"both put off", newSeasonCase().missing(1, 2, "e#:1").each(func(e *missingEpisode) { e.off = testEpoch.Add(time.Duration(e.number) * time.Hour) }), "wait 1h0m0s for due"},
@@ -210,6 +230,57 @@ func TestNextStep(t *testing.T) {
 		{"one cannot be read", newSeasonCase().missing(1, 1, "").each(func(e *missingEpisode) { e.find = findsLater }).missing(2, 9, ""), "search"},
 		{"none can be read", newSeasonCase().missing(1, 2, "").each(func(e *missingEpisode) { e.find = findsLater }), "wait 10m0s for retry"},
 		{"all tried", newSeasonCase().missing(1, 1, "p:1*").searched(3, 9*day).sent(seasonSend{Content: "p", Refused: true}), "rest release"},
+	} {
+		if got := nextStep(tc.c.facts).String(); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A season of a show in several versions: one torrent serves all that take it as their
+// best, and what one of them holds is an offer for the others.
+func TestNextStepOfVersions(t *testing.T) {
+	const day = 24 * time.Hour
+	in := func(d time.Duration) int64 { return ms(testEpoch.Add(d)) }
+	first := map[string][]string{"h": {""}}
+	holds := func(of map[string][]string) func(*seasonFacts) {
+		return func(f *seasonFacts) { f.held, f.holders = []string{"h"}, of }
+	}
+	for _, tc := range []struct {
+		name string
+		c    *seasonCase
+		want string
+	}{
+		// Which release.
+		{"one episode, three versions", newSeasonCase().missing(1, 1, "a:1").version(2, 1, 1, "a:3").version(3, 1, 1, "a:2"), "get a by 1 for 1,101,201"},
+		{"the one that serves both", newSeasonCase().missing(1, 1, "a:2 b:2").version(2, 1, 1, "b:1"), "get b by 1 for 1,101"},
+		{"but not for a worse one", newSeasonCase().missing(1, 1, "a:2 b:1").version(2, 1, 1, "b:1"), "get a by 1 for 1"},
+		{"nor where the other has a better", newSeasonCase().missing(1, 1, "a:2 b:2").version(2, 1, 1, "c:2 b:1"), "get a by 1 for 1"},
+		{"a pack that serves both", newSeasonCase().missing(1, 3, "p:2* q:2*").version(2, 1, 3, "q:1*"), "get q by 1 for 1,2,3,101,102,103"},
+		{"a pack for more episodes, not versions", newSeasonCase().missing(1, 2, "p:2* q:2*").missing(3, 3, "p:2*").version(2, 1, 2, "q:1*"), "get p by 1 for 1-3"},
+		{"a pack with one that is missing", newSeasonCase().missing(5, 5, "e5:2 p:2*").version(2, 5, 5, "e5:2 p:2*").version(3, 5, 5, "e5:2 p:2*"), "get e5 by 5 for 5,105,205"},
+		{"two and a half", newSeasonCase().missing(1, 1, "e1:3 p:2*").version(2, 1, 1, "p:2*").missing(2, 2, "e2:3 p:2*").version(2, 2, 2, "p:2*"), "get p by 101 for 101-102"},
+
+		// What another version holds.
+		{"held by the first, and as good", newSeasonCase().version(2, 1, 3, "p:2* h:2*").also(holds(first)), "bind 101-103 to h"},
+		{"held by the first, and worse", newSeasonCase().version(2, 1, 3, "p:2* h:1*").also(holds(first)), "get p by 101 for 101-103"},
+		{"the better one is refused", newSeasonCase().version(2, 1, 3, "p:2* h:1*").also(holds(first)).sent(seasonSend{Content: "p", Refused: true}), "bind 101-103 to h"},
+		{"the better one waits", newSeasonCase().version(2, 1, 3, "p:2* h:1*").also(holds(first)).sent(seasonSend{Content: "p", Until: in(day), Account: true}), "bind 101-103 to h"},
+		{"the better one is on its way", newSeasonCase().version(2, 1, 3, "p:2* h:1*").also(holds(first)).also(func(f *seasonFacts) {
+			f.leads = []seasonLead{{Job: 1, Content: "p", Version: "v2", Keeps: []int64{101, 102, 103}}}
+		}), "rest add"},
+		{"held by its own", newSeasonCase().version(2, 1, 3, "p:2* h:1*").also(holds(map[string][]string{"h": {"", "v2"}})), "bind 101-103 to h"},
+		{"adds are off", newSeasonCase().version(2, 1, 3, "p:2* h:1*").also(holds(first)).also(func(f *seasonFacts) { f.adds = false }), "bind 101-103 to h"},
+		{"not in its list, and nothing else", newSeasonCase().version(2, 1, 3, "").searched(1, time.Hour).also(holds(first)), "bind 101-103 to h"},
+		{"not searched for yet", newSeasonCase().version(2, 1, 3, "").also(holds(first)), "search"},
+		{"not in its list, and another is", newSeasonCase().version(2, 1, 3, "p:1*").searched(1, time.Hour).also(holds(first)), "get p by 101 for 101-103"},
+		{"not in its list, and a source is still missing", newSeasonCase().version(2, 1, 3, "").each(func(e *missingEpisode) { e.wait.Tries, e.wait.Tried = 1, testEpoch.Add(-30*time.Minute) }).also(holds(first)), "wait 30m0s for due"},
+		{"not in its list, and it has no source", newSeasonCase().version(2, 1, 3, "").each(func(e *missingEpisode) { e.unserved = true }).also(holds(first)), "bind 101-103 to h"},
+		{"not in its list, and nothing for the episode in another version", newSeasonCase().missing(1, 1, "").version(2, 1, 1, "").searched(3, 9*day).also(holds(first)).read(seasonRead{Content: "h", Keeps: []int64{1}, Until: in(day)}), "rest release"},
+
+		// What was tried.
+		{"nothing for the episode in another version", newSeasonCase().version(2, 1, 1, "a:1").missing(1, 1, "a:1").searched(3, 9*day).sent(seasonSend{Content: "a", Keeps: []int64{1}, KeepsUntil: in(day)}), "rest release"},
+		{"nothing for one episode in three versions", newSeasonCase().missing(1, 2, "p:1*").version(2, 1, 1, "p:1*").version(3, 1, 1, "p:1*").sent(seasonSend{Content: "p", Keeps: []int64{1, 101, 201}, KeepsUntil: in(day)}), "get p by 2 for 2"},
 	} {
 		if got := nextStep(tc.c.facts).String(); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
@@ -290,7 +361,7 @@ func TestNextStepMovesOn(t *testing.T) {
 							}
 						}
 						for n := range episodes {
-							e := missingEpisode{Vacancy: Vacancy{KeepID: int64(n + 1)}, wait: SeasonWait{Out: day(1), Kept: day(1)}}
+							e := missingEpisode{Vacancy: Vacancy{KeepID: int64(n + 1), TitleKey: core.RatingKey(n + 1)}, wait: SeasonWait{Out: day(1), Kept: day(1)}}
 							if off/pow(2, n)%2 == 1 {
 								e.off = later
 							}

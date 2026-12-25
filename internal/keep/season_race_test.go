@@ -217,6 +217,37 @@ func TestSeasonTwoLeaders(t *testing.T) {
 	})
 }
 
+// A season's search writes the rows of all versions in the order in which everybody locks
+// them, by their keeps, though it has the first rows of all titles before the further ones.
+// The second episode was kept after the first had its two versions. Here the other writer
+// has the further version of the first episode and goes on to the second.
+func TestSeasonOfVersionsBesideAnotherWriter(t *testing.T) {
+	w := newRaceWorld(t, newShowWorld(t, Policy{}, 2))
+	for n := 1; n <= 2; n++ {
+		must(w.s.add(w.ctx, Keep{TitleKey: sxe(1, n), Profile: "HD", Versions: []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}}, owner, "press"))
+	}
+	season, first := seasonKey{w.show.TitleKey, 1}, &core.Title{Key: sxe(1, 1), Type: core.TypeEpisode, ShowKey: w.show.TitleKey, Season: 1, Episode: 1}
+	search := func(ctx context.Context) error {
+		kept, reserved, err := w.s.startSeason(ctx, season, "search", first, nil, nil)
+		if err == nil && (len(kept) != 4 || !reserved) {
+			err = fmt.Errorf("%d episodes, %v", len(kept), reserved)
+		}
+		return err
+	}
+	check(t, search(w.ctx))
+	w.clock.db = w.clock.db.Add(time.Hour)
+	lock := func(ctx context.Context, tx *sql.Tx, k Keep) error {
+		return w.s.WithTx(tx).lockSeasonEpisodes(ctx, `keep_id=?`, k.ID)
+	}
+	other := w.begin(func(ctx context.Context, tx *sql.Tx) error {
+		return lock(ctx, tx, versionRow(t, w.s, sxe(1, 1), "uhd"))
+	})
+	searched := w.start(search)
+	check(t, lock(w.ctx, other, versionRow(t, w.s, sxe(1, 2), AutoSlot)))
+	check(t, other.Commit())
+	check(t, <-searched)
+}
+
 // The show is set to do nothing by itself while the add waits for the
 // leadership: it is not sent.
 func TestSeasonAddWaitsForTheLeader(t *testing.T) {

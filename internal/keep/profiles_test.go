@@ -330,10 +330,10 @@ func TestSeasonTurnBeforeAProfileMoves(t *testing.T) {
 	h := newHousehold(t)
 	h.s.SetSeasonSources(func(name string) (bool, bool) { return true, name != "Old" })
 	h.answersOf = map[string]core.SourceAnswer{"Old": core.SourceFailed} // it is refused
-	k := h.keep(5, 2)
+	h.keep(5, 2)
 	h.set(5, 0, "Old")
 	h.work()
-	w := must(h.s.SeasonWaits(t.Context(), k.TitleKey, 1))[core.EpisodeKey(5, 1, 1)]
+	w := h.searched(5, 1)
 	if len(h.searches) != 0 || w.Tries != 0 {
 		t.Errorf("searched %v, %+v", h.searches, w)
 	}
@@ -406,17 +406,19 @@ func TestMovedProfileAsksItsOwnSeasons(t *testing.T) {
 		{"a show's, for one without a source", "Old", false, true, ""},
 		{"a show's, renamed", "Old", true, false, ""},
 		{"a film's alone", "Films", false, false, ""},
-		{"a further version's", "UHD", false, false, ""}, // the seasons go by the first
+		{"a further version's", "UHD", false, false, "1/1"},
+		{"that of two versions", "Both", false, false, "3/1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHousehold(t)
-			h.without = map[string]bool{"tv": true, "Old": true}
-			h.keep(1, 1)
+			h.without = map[string]bool{"tv": true, "Old": true, "UHD": true, "Both": true}
+			one := h.keep(1, 1)
 			two := h.keep(2, 1)
 			h.set(2, 0, "Old")
 			h.pass(two)
 			must(h.s.Add(t.Context(), Keep{TitleKey: core.MovieKey(9), Profile: "Films"}, owner))
-			keptIn(t, h.s, core.ShowKey(1), []Version{{AutoSlot, "tv"}, {"uhd", "UHD"}})
+			h.versions(one, Version{AutoSlot, "tv"}, Version{"uhd", "UHD"})
+			h.versions(h.keep(3, 1), Version{AutoSlot, "Both"}, Version{"uhd", "Both"})
 			h.work()
 			if h.waits(1, 1) != SeasonWaitsNoSource || h.waits(2, 1) != SeasonWaitsNoSource {
 				t.Fatalf("they wait for %q and %q", h.waits(1, 1), h.waits(2, 1))

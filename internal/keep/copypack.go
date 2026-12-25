@@ -247,7 +247,7 @@ func (p *packTurns) read(ctx context.Context, s *Store, now time.Time) (did bool
 // packShowsSQL are the shows that keep a title with one of these holds. What a person
 // picked for a title is for that alone (TorrentHold). CROSS JOIN has SQLite begin with
 // the holds, which are few.
-const packShowsSQL = `SELECT DISTINCT b.hold_id,r.source FROM keep_bindings b CROSS JOIN keep_reasons r WHERE r.keep_id=b.keep_id AND r.reason='monitor' AND b.bound_by<>'` + string(BoundByPick) + `' AND b.hold_id IN`
+var packShowsSQL = `SELECT DISTINCT b.hold_id,r.source FROM keep_bindings b CROSS JOIN keep_reasons r WHERE r.keep_id=` + titleSQL("b.keep_id") + ` AND r.reason='monitor' AND b.bound_by<>'` + string(BoundByPick) + `' AND b.hold_id IN`
 
 // packCopies are the next episodes of the show that have a copy and that the torrent can
 // have by the numbers in its name (mayHave), BindMost at most, in the order of their

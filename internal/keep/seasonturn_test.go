@@ -121,7 +121,7 @@ func TestSeasonsStartOver(t *testing.T) {
 			}
 			w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,1,'a',1,?)`, w.show.TitleKey, SeasonDone)
 			wait := must(w.s.SeasonWaits(t.Context(), w.show.TitleKey, 1))
-			if got := wait[k.TitleKey]; (got == SeasonWait{}) != tc.count {
+			if got := wait[k.ID]; (got == SeasonWait{}) != tc.count {
 				t.Errorf("counts %+v", got)
 			}
 		})

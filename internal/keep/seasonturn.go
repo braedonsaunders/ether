@@ -74,7 +74,8 @@ const seasonAfter = 30 * 24 * time.Hour
 type seasonLead struct {
 	Job     int64   `json:"job"`
 	Content string  `json:"content"`
-	Keeps   []int64 `json:"keeps"` // it was chosen for, its own among them
+	Version string  `json:"version,omitempty"` // whose list it is of (keepVersion)
+	Keeps   []int64 `json:"keeps"`             // it was chosen for, its own among them
 }
 
 // seasonSend is what the leads of a release say against another one of it. It
@@ -96,11 +97,6 @@ type seasonSend struct {
 // says reports whether t still rules something out.
 func (t seasonSend) says(now time.Time) bool {
 	return t.Refused || t.Until > ms(now) || t.KeepsUntil > ms(now)
-}
-
-// bars reports whether a lead for keep is ruled out, but for Until.
-func (t seasonSend) bars(keep int64, now time.Time) bool {
-	return t.Refused || t.KeepsUntil > ms(now) && (len(t.Keeps) >= releaseLeads || slices.Contains(t.Keeps, keep))
 }
 
 // seasonRead is what the readings of a torrent that is held said.
@@ -350,7 +346,7 @@ func (s *Store) askAccounts(ctx context.Context) error {
 // there. With a new source it is also those whose sources could not be asked for a time.
 func (s *Store) askSources(ctx context.Context, at time.Time, isNew bool) error {
 	var served []any
-	if err := s.each(ctx, `SELECT DISTINCT profile FROM keep_titles WHERE `+firstShowSQL, func(rows *sql.Rows) error {
+	if err := s.each(ctx, `SELECT DISTINCT profile FROM keep_titles WHERE `+showVersionsSQL, func(rows *sql.Rows) error {
 		var profile string
 		err := rows.Scan(&profile)
 		if has, known := s.seasonSources(profile); has && known {
@@ -361,14 +357,14 @@ func (s *Store) askSources(ctx context.Context, at time.Time, isNew bool) error 
 		return err
 	}
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		_, err := s.WithTx(tx).askUnasked(ctx, at, isNew, []seasonsOfShows{{`show_key IN (SELECT title_key FROM keep_titles WHERE ` + firstShowSQL + ` AND profile IN (` + marks(len(served)) + `))`, served}})
+		_, err := s.WithTx(tx).askUnasked(ctx, at, isNew, []seasonsOfShows{{`show_key IN (SELECT title_key FROM keep_titles WHERE ` + showVersionsSQL + ` AND profile IN (` + marks(len(served)) + `))`, served}})
 		return err
 	})
 }
 
-// firstShowSQL is the row of keep_titles whose profile the seasons of a show go by. Its further
-// versions have rows too.
-const firstShowSQL = `scope='show' AND slot='` + AutoSlot + `'`
+// showVersionsSQL is the rows of keep_titles whose profiles the seasons of a show go by: one for
+// each version that it is kept in.
+const showVersionsSQL = `scope='show' AND has_version=1`
 
 // seasonsOfShows selects rows of keep_seasons and keep_season_searches by their show.
 type seasonsOfShows struct {
@@ -378,7 +374,7 @@ type seasonsOfShows struct {
 
 // askUnasked is the one rule for which seasons are looked at when it changes who may be
 // asked for them, be it by a source or by another profile: only those that the change can
-// help. The caller names the shows, by their first row, whose profile has a source from now
+// help. The caller names the shows of which a version has a profile with a source from now
 // on; of their seasons it is those that could ask nobody, for good or, with held, for a
 // time. It reports how many there are, and then the leader is to be woken.
 //
@@ -414,11 +410,11 @@ func (s *Store) askUnasked(ctx context.Context, at time.Time, held bool, of []se
 	return n, nil
 }
 
-// neverAskedSQL says that an episode of a season is out and missing, and was part of no
-// search yet.
+// neverAskedSQL says that an episode of a season is out and missing in some version, which
+// was part of no search yet.
 const neverAskedSQL = `EXISTS(SELECT 1 FROM keep_titles s CROSS JOIN keep_members m CROSS JOIN keep_titles k CROSS JOIN keep_bindings b
  WHERE s.title_key=keep_seasons.show_key AND s.scope='show' AND s.slot='` + AutoSlot + `' AND m.show_id=s.id AND m.season=keep_seasons.season AND (m.out<>0 OR m.airs_at BETWEEN 1 AND ?)
- AND k.title_key=m.title_key AND k.scope='title' AND k.slot='` + AutoSlot + `' AND b.keep_id=k.id AND b.hold_id IS NULL
+ AND k.title_key=m.title_key AND k.scope='title' AND k.has_version=1 AND b.keep_id=k.id AND b.hold_id IS NULL
  AND NOT EXISTS(SELECT 1 FROM keep_season_candidates c WHERE c.keep_id=k.id AND c.searches+c.tries>0))`
 
 // startOver forgets what the seasons of a show went by before a person asked for
@@ -468,7 +464,7 @@ func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error 
 	if !sh.left {
 		by := showReason(sh.id)
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_seasons(show_key,season,look_at,marks)
-SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1`+ofShowSQL+inShowWhere+` AND m.season>0 AND `+missesSQL+` GROUP BY m.season ORDER BY m.season
+SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1`+ofRowsSQL+inRowsWhere+` AND m.season>0 AND `+missesSQL+` GROUP BY m.season ORDER BY m.season
  ON CONFLICT(show_key,season) DO UPDATE SET look_at=excluded.look_at,marks=keep_seasons.marks+1,waits=''`, sh.key, ms(at), sh.slot, by.Reason, by.Source, sh.id); err != nil {
 			return err
 		}

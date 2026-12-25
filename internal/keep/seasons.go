@@ -347,18 +347,15 @@ func (s Service) rankedEpisodes(ctx context.Context, season seasonKey, pressed *
 	}
 	now, clock := s.Store.DatabaseTime(ctx)
 	var out []seasonEpisode
-	for _, e := range members[:min(len(members), maxSeasonEpisodes)] {
+	read := map[core.RatingKey]*core.Title{} // nil for one that is not ranked, in no version
+	for _, e := range firstEpisodes(members, maxSeasonEpisodes) {
 		if e.title = pressed; pressed == nil || e.keep.TitleKey != pressed.Key {
-			if pressed == nil {
-				if pinned, err := s.Store.strictPin(ctx, e.keep.TitleKey); err != nil || pinned {
-					continue
-				}
+			t, known := read[e.keep.TitleKey]
+			if !known {
+				t = s.rankedTitle(ctx, season, e.keep.TitleKey, pressed == nil, now)
+				read[e.keep.TitleKey] = t
 			}
-			t, err := s.catalogued(ctx, e.keep.TitleKey)
-			if err != nil || clock != nil || t.IsFutureRelease(now) {
-				continue
-			}
-			if n, ok := s.Season(t); !ok || n != season.season || t.EpisodeShowKey() != season.show {
+			if t == nil || clock != nil {
 				continue
 			}
 			if _, _, err := s.Store.asks(ctx, e.keep.ID, e.keep.TitleKey, StoryOf(t)); s.refused(e.keep.TitleKey, err) != nil {
@@ -368,8 +365,26 @@ func (s Service) rankedEpisodes(ctx context.Context, season seasonKey, pressed *
 		}
 		out = append(out, e)
 	}
-	slices.SortFunc(out, func(a, b seasonEpisode) int { return cmp.Compare(a.keep.ID, b.keep.ID) })
+	slices.SortFunc(out, func(a, b seasonEpisode) int { return inRowOrder(a.keep, b.keep) })
 	return out
+}
+
+// rankedTitle is the title of an episode that a search of the season can be ranked for, as
+// rankedEpisodes says, or nil. pins has a strict pin keep it out.
+func (s Service) rankedTitle(ctx context.Context, season seasonKey, key core.RatingKey, pins bool, now time.Time) *core.Title {
+	if pins {
+		if pinned, err := s.Store.strictPin(ctx, key); err != nil || pinned {
+			return nil
+		}
+	}
+	t, err := s.catalogued(ctx, key)
+	if err != nil || t.IsFutureRelease(now) {
+		return nil
+	}
+	if n, ok := s.Season(t); !ok || n != season.season || t.EpisodeShowKey() != season.show {
+		return nil
+	}
+	return t
 }
 
 // seasonOffer is a pack as it was ranked for one of the episodes.
@@ -602,9 +617,10 @@ func (s *Store) numbered(ctx context.Context, show core.RatingKey, order map[cor
 	return out, err
 }
 
-// seasonKeeps are the kept episodes of the season, without those only a show
+// seasonKeeps are the kept episodes of the season, in each version they are kept in,
+// without those only a show
 // keeps and does not want (wanted), pressed always among them if there is one,
-// by the ID of their keep and with their number in the season. numbers are the
+// in the order of their rows (rowOrder) and with their number in the season. numbers are the
 // show's (numbered); an episode that is not there has those in its key. Nothing
 // is read of the catalogue here, in the transaction that reserves the season.
 func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed *core.Title, numbers map[core.RatingKey]core.EpisodeNumber) ([]seasonEpisode, error) {
@@ -620,11 +636,11 @@ func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed *core
 	}
 	var show []Keep
 	read := func(where string, args ...any) error {
-		return s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE scope='title' AND slot=? AND title_key`+where, func(rows *sql.Rows) error {
+		return s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE scope='title' AND has_version=1 AND title_key`+where, func(rows *sql.Rows) error {
 			k, err := scanKeep(rows)
 			show = append(show, k)
 			return err
-		}, append([]any{AutoSlot}, args...)...)
+		}, args...)
 	}
 	if id := season.show.TMDB(); id > 0 {
 		if err := read(` BETWEEN ? AND ?`, core.EpisodeKey(id, 0, 0), core.EpisodeKey(id+1, 0, 0)-1); err != nil {
@@ -634,7 +650,7 @@ func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed *core
 	if err := inChunks(keys, func(in string, args []any) error { return read(in, args...) }); err != nil {
 		return nil, err
 	}
-	slices.SortFunc(show, func(a, b Keep) int { return cmp.Compare(a.ID, b.ID) })
+	slices.SortFunc(show, inRowOrder)
 	var out []seasonEpisode
 	for _, k := range slices.CompactFunc(show, func(a, b Keep) bool { return a.ID == b.ID }) {
 		n, ok := numbers[k.TitleKey]
@@ -755,7 +771,7 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 			}
 			has, known := s.seasonSources(e.keep.Profile)
 			e.served = has && known
-			if kept = append(kept, e); pressed != nil && e.keep.TitleKey == pressed.Key {
+			if kept = append(kept, e); pressed != nil && e.keep.TitleKey == pressed.Key && e.keep.Slot == AutoSlot {
 				asked = &e
 			}
 		}
@@ -805,7 +821,7 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 				fresh += `,` + c + `=` + same + c + ` ELSE 0 END`
 			}
 		}
-		for _, e := range kept {
+		for _, e := range byKeep(kept) {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile) VALUES(?,?,?,?,?,?,?)
  ON CONFLICT(keep_id,title_key) DO UPDATE SET show_key=excluded.show_key,season=excluded.season,keep_revision=excluded.keep_revision,binding_revision=excluded.binding_revision,profile=excluded.profile,
  ranked=`+same+`ranked ELSE '' END,choices=`+same+`choices ELSE '[]' END`+fresh,
@@ -877,7 +893,7 @@ func (e seasonEnd) all() []seasonEpisode {
 			}
 		}
 	}
-	slices.SortFunc(all, func(a, b seasonEpisode) int { return cmp.Compare(a.keep.ID, b.keep.ID) })
+	slices.SortFunc(all, func(a, b seasonEpisode) int { return inRowOrder(a.keep, b.keep) })
 	return all
 }
 
@@ -950,20 +966,20 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 				return err
 			}
 		}
-		var counted map[core.RatingKey]SeasonWait
+		var counted map[int64]SeasonWait
 		if counts {
 			if counted, err = st.countSeason(ctx, season, end, same, at); err != nil {
 				return err
 			}
 		}
-		for _, e := range all {
+		for _, e := range byKeep(all) {
 			key := e.keep.TitleKey
 			var set []string
 			var args []any
 			if end.releases != "" && e.ranked != "" && slices.ContainsFunc(same, func(s seasonEpisode) bool { return s.keep.ID == e.keep.ID }) {
 				set, args = append(set, `ranked=?,choices=?`), append(args, e.ranked, e.choices)
 			}
-			if w, ok := counted[key]; ok {
+			if w, ok := counted[e.keep.ID]; ok {
 				set, args = append(set, `searches=?,searched_at=?,tries=?,tried_at=?`), append(args, w.Searches, ms(w.Searched), w.Tries, ms(w.Tried))
 			}
 			if len(set) == 0 {
@@ -984,6 +1000,12 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 		s.wake(ctx)
 	}
 	return err
+}
+
+// byKeep are the episodes in the order in which their rows of keep_season_candidates are
+// locked (lockSeasonEpisodes). Their titles come in another one, with several versions.
+func byKeep(episodes []seasonEpisode) []seasonEpisode {
+	return slices.SortedFunc(slices.Values(episodes), func(a, b seasonEpisode) int { return cmp.Compare(a.keep.ID, b.keep.ID) })
 }
 
 // unchanged locks the episodes and returns those that are kept, bound and

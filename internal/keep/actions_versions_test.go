@@ -1,7 +1,9 @@
 package keep
 
 import (
+	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -209,5 +211,95 @@ func TestPickAnewOfVersions(t *testing.T) {
 	must(service.Pick(ctx, keeper, ep(1), "t"))
 	if n := w.count(`SELECT COUNT(*) FROM keep_bindings WHERE story='tmdb:99'`); n != 3 {
 		t.Errorf("%d are of the episode now", n)
+	}
+}
+
+// Whether a lost copy may come back as an NZB is asked of the profile of the version that
+// lost it: here no account takes an add, so only that version has a job.
+func TestNZBsForTheVersionThatMayTakeThem(t *testing.T) {
+	w, hashes := lossWorld(t, 5)
+	ctx := t.Context()
+	first := must(w.s.Get(ctx, 1))
+	hold := must(w.s.Bindings(ctx, 1))[0].HoldID
+	keptIn(t, w.s, first.TitleKey, []Version{{AutoSlot, "4K"}, {"small", "SD"}})
+	small := versionRow(t, w.s, first.TitleKey, "small")
+	w.bind(small, must(w.s.Hold(ctx, hold)), true)
+	w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL`)
+	for range 2 {
+		w.outageReading("1- 4+", hashes)
+	}
+	delete(w.creds, "p")
+	w.creds[UsenetProvider], w.creds["q"] = "set", "other" // q takes no adds
+	w.s.SetUsenetSources(func(profile string) bool { return profile == "SD" })
+	w.repairs(noAdds)
+	if got := must(w.s.readIDs(ctx, `SELECT keep_id FROM keep_jobs WHERE status='queued'`)); !slices.Equal(got, []int64{small.ID}) {
+		t.Errorf("jobs of %v, want %d: %s", got, small.ID, losses(t, w.s))
+	}
+}
+
+// A torrent that several versions of a title lost is put back once, for all of them. If
+// something of its own holds up one version, a pick or a person's Search, another one has
+// it put back. If the account refuses it, each version goes on with a search of its own
+// round, in which one asks for all.
+func TestLostTorrentOfVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		set   func(w *readyWorld, first Keep)
+		by    string // the version that has it put back
+		ends  string
+		after string // the losses that are open in the end, and whose own jobs are
+	}{
+		{"all three", nil, AutoSlot, "matched", ""},
+		{"a pick of the first could not be had", func(w *readyWorld, first Keep) {
+			p := Pick{Version: 1, Source: "s", Release: "r", Content: hashOf(77), Name: "Other"}
+			must(w.s.AddJob(t.Context(), Job{KeepID: first.ID, Kind: JobRetry, Reason: ReasonPicked, ResumeRelease: p.Encode()}))
+			w.ended(first.ID, JobFailed, "refused")
+		}, "small", "matched", ""},
+		{"a person searches for the first", func(w *readyWorld, first Keep) {
+			must(w.s.AddJob(t.Context(), Job{KeepID: first.ID, Kind: JobRetry}))
+		}, "small", "matched", ""},
+		{"it is refused", nil, AutoSlot, "refused", "auto gone put-back queued, small gone put-back queued, uhd gone put-back queued"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, hashes := lossWorld(t, 5)
+			ctx := t.Context()
+			first := must(w.s.Get(ctx, 1))
+			hold := must(w.s.Bindings(ctx, 1))[0].HoldID
+			keptIn(t, w.s, first.TitleKey, []Version{{AutoSlot, "4K"}, {"small", "SD"}, {"uhd", "4K"}})
+			for _, version := range []string{"small", "uhd"} {
+				w.bind(versionRow(t, w.s, first.TitleKey, version), must(w.s.Hold(ctx, hold)), true)
+			}
+			w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL`)
+			for range 2 {
+				w.outageReading("1- 4+", hashes)
+			}
+			if tc.set != nil {
+				tc.set(w, first)
+			}
+			by := versionRow(t, w.s, first.TitleKey, tc.by).ID
+			if got := w.repairs(RepairEnv{}); !slices.Equal(got, []int64{by}) {
+				t.Fatalf("began %v, want %d", got, by)
+			}
+			if tc.ends == "matched" {
+				check(t, w.s.PutRoute(ctx, Route{HoldID: hold, ProviderID: "p", AccountFP: "a", ItemID: "new", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}, SeenAt: w.clock.db}))
+				w.ended(by, JobDone, "matched")
+			} else {
+				w.ended(by, JobFailed, tc.ends)
+			}
+			if got := w.repairs(RepairEnv{}); len(got) != 0 {
+				t.Errorf("put back again for %v", got)
+			}
+			var open []string
+			check(t, w.s.each(ctx, `SELECT k.slot,l.cause||' '||COALESCE((SELECT j.kind||' '||j.status FROM keep_jobs j WHERE j.keep_id=k.id AND j.status<>'failed' AND j.status<>'done'),'')
+ FROM keep_losses l JOIN keep_titles k ON k.id=l.keep_id WHERE l.ended IS NULL ORDER BY k.slot`, func(rows *sql.Rows) error {
+				var slot, cause string
+				err := rows.Scan(&slot, &cause)
+				open = append(open, slot+" "+cause)
+				return err
+			}))
+			if got := strings.Join(open, ", "); got != tc.after {
+				t.Errorf("lost in the end: %q, want %q", got, tc.after)
+			}
+		})
 	}
 }

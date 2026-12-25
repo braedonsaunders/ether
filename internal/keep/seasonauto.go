@@ -226,7 +226,7 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 	out.Outcome, out.NotBefore = auto.outcome, auto.notBefore
 	reached := map[core.RatingKey]bool{}
 	for _, e := range episodes {
-		reached[e.keep.TitleKey] = e.reached && auto.due(e)
+		reached[e.keep.TitleKey] = reached[e.keep.TitleKey] || e.reached && auto.due(e)
 	}
 	for _, m := range missing {
 		if reached[m.Key] {
@@ -319,61 +319,67 @@ func (s *Store) paced(ctx context.Context, now time.Time) (time.Time, error) {
 // search q of its season: unasked_until, and nothing once it has another profile.
 const unaskedSQL = `CASE WHEN c.profile=(SELECT profile FROM keep_titles WHERE id=c.keep_id) THEN q.unasked_until ELSE 0 END`
 
-// SeasonWaits is what the searches of a season so far say of its kept episodes,
-// without Out and Kept. One that was part of none is missing. That no source could be asked
-// was said of the profile that an episode had then (unaskedSQL).
-func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int) (map[core.RatingKey]SeasonWait, error) {
-	out := map[core.RatingKey]SeasonWait{}
-	err := s.each(ctx, `SELECT c.title_key,c.searches,c.searched_at,c.tries,c.tried_at,`+unaskedSQL+` FROM keep_season_candidates c
+// SeasonWaits is what the searches of a season so far say of its kept episodes, by
+// their keeps, without Out and Kept. One that was part of none is missing. Each version of
+// an episode has its own: one that came later was not part of what was searched before.
+// That no source could be asked was said of the profile that it had then (unaskedSQL).
+func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int) (map[int64]SeasonWait, error) {
+	out := map[int64]SeasonWait{}
+	err := s.each(ctx, `SELECT c.keep_id,c.searches,c.searched_at,c.tries,c.tried_at,`+unaskedSQL+` FROM keep_season_candidates c
  JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season WHERE c.show_key=? AND c.season=?`, func(rows *sql.Rows) error {
-		var key core.RatingKey
+		var keep int64
 		var w SeasonWait
 		var searched, tried, unasked int64
-		err := rows.Scan(&key, &w.Searches, &searched, &w.Tries, &tried, &unasked)
+		err := rows.Scan(&keep, &w.Searches, &searched, &w.Tries, &tried, &unasked)
 		w.Searched, w.Tried, w.Unasked, w.NoSource = fromMS(searched), fromMS(tried), fromMS(max(unasked, 0)), unasked < 0
-		out[key] = w
+		out[keep] = w
 		return err
 	}, show, number)
 	return out, err
 }
 
 // chooseDue chooses those of the missing episodes that a search that starts now
-// is for, and those beside them. Without one it says when the first is due.
+// is for, and those beside them. Without one it says when the first is due. An episode is
+// searched for in all versions that miss it: those that are due themselves count it.
 func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automaticStart, kept []seasonEpisode, now time.Time) (bool, error) {
 	waits, err := s.SeasonWaits(ctx, season.show, season.season)
 	if err != nil {
 		return false, err
 	}
-	at := make(map[core.RatingKey]seasonEpisode, len(kept))
+	at := make(map[core.RatingKey][]seasonEpisode, len(kept))
 	for _, e := range kept {
-		at[e.keep.TitleKey] = e
+		at[e.keep.TitleKey] = append(at[e.keep.TitleKey], e)
 	}
-	due := map[core.RatingKey]time.Time{}
+	due := map[int64]time.Time{}
 	known := false
 	for _, m := range auto.missing {
-		e, ok := at[m.Key]
-		if !ok {
-			continue
-		}
-		known = true
+		rows := at[m.Key]
 		delete(at, m.Key) // named twice, it is searched for once
-		if !e.served {
-			continue // nothing is searched for it, and no try counts
-		}
-		w := waits[m.Key]
-		w.Out, w.Kept = m.Out, m.Kept
-		next, ok := w.Next()
-		if !ok {
-			continue
-		}
-		if next.After(now) {
-			if auto.notBefore.IsZero() || next.Before(auto.notBefore) {
-				auto.notBefore = next
+		if len(rows) > 1 {
+			if rows, err = s.withoutCopy(ctx, rows); err != nil {
+				return false, err
 			}
-			continue
 		}
-		due[m.Key] = next
-		auto.chosen = append(auto.chosen, e)
+		for _, e := range rows {
+			known = true
+			if !e.served {
+				continue // nothing is searched for it, and no try counts
+			}
+			w := waits[e.keep.ID]
+			w.Out, w.Kept = m.Out, m.Kept
+			next, ok := w.Next()
+			if !ok {
+				continue
+			}
+			if next.After(now) {
+				if auto.notBefore.IsZero() || next.Before(auto.notBefore) {
+					auto.notBefore = next
+				}
+				continue
+			}
+			due[e.keep.ID] = next
+			auto.chosen = append(auto.chosen, e)
+		}
 	}
 	if !known {
 		return false, ErrNotFound
@@ -382,14 +388,27 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 		return false, nil
 	}
 	auto.notBefore = time.Time{}
-	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.TitleKey].Compare(due[b.keep.TitleKey]) })
-	auto.chosen = auto.chosen[:min(len(auto.chosen), maxSeasonEpisodes)]
+	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.ID].Compare(due[b.keep.ID]) })
+	auto.chosen = firstEpisodes(auto.chosen, maxSeasonEpisodes)
 	// No source is asked for one beside them that is not asked for these too.
 	theirs := func(e seasonEpisode) bool {
 		return slices.ContainsFunc(auto.chosen, func(c seasonEpisode) bool { return c.keep.Profile == e.keep.Profile })
 	}
 	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served || !theirs(e) }))
 	return true, err
+}
+
+// firstEpisodes are those of the first n episodes among of, in all versions there: the
+// limits of a search count episodes, and not their versions.
+func firstEpisodes(of []seasonEpisode, n int) (out []seasonEpisode) {
+	in := map[core.RatingKey]bool{}
+	for _, e := range of {
+		if in[e.keep.TitleKey] || len(in) < n {
+			in[e.keep.TitleKey] = true
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // hasCopySQL is whether the title of a binding b has a copy, and is not to get
@@ -422,8 +441,8 @@ func (s *Store) withoutCopy(ctx context.Context, kept []seasonEpisode) ([]season
 // for one whose profile has no source of torrents: a person's can still list NZBs for it.
 // With nothing found and a source missing it is a try too, unless there was one before:
 // such a search is repeated once.
-func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd, same []seasonEpisode, at time.Time) (map[core.RatingKey]SeasonWait, error) {
-	out := map[core.RatingKey]SeasonWait{}
+func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd, same []seasonEpisode, at time.Time) (map[int64]SeasonWait, error) {
+	out := map[int64]SeasonWait{}
 	if end.auto != nil && end.unasked() {
 		return out, nil
 	}
@@ -433,13 +452,13 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 	}
 	if end.auto != nil {
 		for _, e := range end.auto.chosen {
-			out[e.keep.TitleKey] = waits[e.keep.TitleKey].after(false, at)
+			out[e.keep.ID] = waits[e.keep.ID].after(false, at)
 		}
 	}
 	for _, e := range same {
 		if e.reached && e.served && !e.silent && end.answered() && (end.auto == nil || end.auto.due(e)) {
-			w := waits[e.keep.TitleKey].settled()
-			out[e.keep.TitleKey] = w.after(!e.lacked || w.Tries > 0, at)
+			w := waits[e.keep.ID].settled()
+			out[e.keep.ID] = w.after(!e.lacked || w.Tries > 0, at)
 		}
 	}
 	return out, nil

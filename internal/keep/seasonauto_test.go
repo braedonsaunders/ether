@@ -83,7 +83,7 @@ func seasonEps(numbers ...int) (keys []core.RatingKey) {
 
 func (f *autoFixture) wait(n int) SeasonWait {
 	f.Helper()
-	return must(f.s.SeasonWaits(f.Context(), core.ShowKey(5), 1))[seasonEp(n)]
+	return must(f.s.SeasonWaits(f.Context(), core.ShowKey(5), 1))[must(f.s.Find(f.Context(), seasonEp(n), ScopeTitle, AutoSlot)).ID]
 }
 
 func nothing(e []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {

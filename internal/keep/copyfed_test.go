@@ -916,6 +916,7 @@ func TestCopyPlans(t *testing.T) {
 		{"the newest torrents", "keep_holds_pkey|INTEGER PRIMARY KEY", packHoldsSQL + `>? ORDER BY id` + limit(packPage), []any{films - 5}},
 		{"those before", "keep_holds_pkey|INTEGER PRIMARY KEY", packHoldsSQL + `<? ORDER BY id DESC` + limit(packPage), []any{films - 5}},
 		{"the shows of a page", "keep_bindings_hold", packShowsSQL + ` (?,?)`, []any{5, 7}},
+		{"whose the torrents are", "keep_bindings_hold", othersHaveSQL(2), []any{hashA, hashB, hashA, hashB}},
 	} {
 		plans := []string{explain(t, w.db, q.query, q.args)}
 		if pg && q.args != nil {

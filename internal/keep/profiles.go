@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -236,9 +237,11 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 		var shows []int64
 		if !m.Renamed { // after a rename there are the sources that there were
 			var err error
-			if shows, err = st.readIDs(ctx, `SELECT title_key FROM keep_titles WHERE profile=? AND `+firstShowSQL+` ORDER BY id`+store.ForUpdate(s.dialect()), m.From); err != nil {
+			if shows, err = st.readIDs(ctx, `SELECT title_key FROM keep_titles WHERE profile=? AND `+showVersionsSQL+rowOrder+store.ForUpdate(s.dialect()), m.From); err != nil {
 				return err
 			}
+			slices.Sort(shows)
+			shows = slices.Compact(shows) // several versions can have it
 		}
 		n, err := changedRows(tx.ExecContext(ctx, moveTitlesSQL(s.dialect()), m.To, m.From))
 		if err != nil || n == 0 {
