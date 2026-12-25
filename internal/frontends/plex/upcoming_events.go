@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -131,6 +132,22 @@ func (s *Server) upcomingEvent(r *http.Request, id string) (*frontend.LiveEvent,
 		return nil, frontend.ErrNotFound
 	}
 	return schedule.UpcomingEvent(r.Context(), FromContext(r.Context()).User, id)
+}
+
+// eventStillUpcoming reports whether a card on a stored Home may stay: the viewer
+// may see its event, and the event has not started. The schedule is in memory.
+func (s *Server) eventStillUpcoming(ctx context.Context, viewer *frontend.User, card string) bool {
+	schedule, ok := s.liveEventSchedule()
+	id, named := frontend.UpcomingEventID(card)
+	if !ok || !named {
+		return false
+	}
+	event, err := schedule.UpcomingEvent(ctx, viewer, id)
+	if err != nil {
+		return false
+	}
+	start := frontend.DescribeEvent(*event, s.now().Local(), "").Start
+	return start.IsZero() || start.After(s.now())
 }
 
 // upcomingEventMetadata presents an event the way unreleased movies are: a

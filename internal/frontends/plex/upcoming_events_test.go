@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 type eventSchedule struct {
@@ -192,4 +194,39 @@ func TestUpcomingEventPosterAndBadKeys(t *testing.T) {
 			t.Errorf("%s = %d", path, rec.Code)
 		}
 	}
+}
+
+// A stored Home knows its events, so a viewer who may only see some libraries
+// gets it at once like anybody else, without the events that started or went.
+func TestStoredHomeChecksUpcomingEvents(t *testing.T) {
+	f, schedule, _ := eventFixture(t)
+	viewer := frontend.User{ID: 3, Username: "kid"}
+	pr := &Request{User: &viewer}
+	r := httptest.NewRequest(http.MethodGet, "/hubs", nil)
+	r = r.WithContext(withRequest(r.Context(), pr))
+	row := f.srv.upcomingEventsHub(r, 12)
+	if row == nil || len(row.Metadata) != 2 {
+		t.Fatalf("row = %+v", row)
+	}
+	mc := &model.MediaContainer{Hub: []model.Hub{*row}}
+	e := &homeEntry{builtAt: time.Now(), shows: f.srv.collectHomeShows(r.Context(), &viewer, mc, nil, true)}
+	if e.shows.unknown != "" || !e.shows.collected || len(e.shows.events) != 2 {
+		t.Fatalf("shows = %+v", e.shows)
+	}
+	check := func(name string, want ...string) {
+		t.Helper()
+		cut, _, ok := f.srv.cutNow(r.Context(), pr, e, true, false)
+		slices.Sort(cut.cards)
+		slices.Sort(want)
+		if !ok || !slices.Equal(cut.cards, want) {
+			t.Errorf("%s: cut %v, %t, want %v", name, cut.cards, ok, want)
+		}
+	}
+	first, second := row.Metadata[0].RatingKey, row.Metadata[1].RatingKey
+	check("nothing changed")
+	later := f.srv.now().Add(12 * time.Hour)
+	f.srv.setTestNow(func() time.Time { return later })
+	check("the first has started", first)
+	schedule.events = schedule.events[:1]
+	check("the second is gone too", first, second)
 }
