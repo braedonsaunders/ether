@@ -214,7 +214,7 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 							ahead, stop := context.WithCancel(ctx)
 							stopReserve = stop
 							start := from
-							reserve.Go(func() { _, _ = src.PrefetchPlaybackRange(ahead, window, start, 256<<20) })
+							reserve.Go(func() { _, _, _ = src.PrefetchPlaybackRange(ahead, window, start, 256<<20) })
 							time.Sleep(time.Second)
 							began = time.Now()
 						}
@@ -237,7 +237,7 @@ func TestPlaybackReserveLeavesDirectPlayItsConnections(t *testing.T) {
 					defer opened.Close()
 					window := new(core.WarmReadWindow)
 					window.Observe(1600 << 20)
-					go func() { _, _ = opened.(*httpSource).PrefetchPlaybackRange(ctx, window, 1600<<20, 512<<20) }()
+					go func() { _, _, _ = opened.(*httpSource).PrefetchPlaybackRange(ctx, window, 1600<<20, 512<<20) }()
 					time.Sleep(2 * time.Second)
 				}
 				if tc.download {
@@ -402,7 +402,7 @@ func TestReserveTakenBackWhileItsBlocksArrive(t *testing.T) {
 		window := new(core.WarmReadWindow)
 		readers.Go(func() {
 			if viewer < 2 {
-				if _, err := src.PrefetchPlaybackRange(ctx, window, 0, size); err != nil {
+				if _, _, err := src.PrefetchPlaybackRange(ctx, window, 0, size); err != nil {
 					t.Error(err)
 				}
 				return
@@ -528,7 +528,7 @@ func TestRefusedLaneLeavesTheReserve(t *testing.T) {
 					const from, piece = 64 << 20, 32 << 20
 					window := new(core.WarmReadWindow)
 					window.Observe(from)
-					go func() { _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
+					go func() { _, _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
 					time.Sleep(time.Second)
 					began := time.Now()
 					buf := make([]byte, 512<<10)
@@ -664,7 +664,7 @@ func TestReserveLanesAtRandom(t *testing.T) {
 						switch {
 						case n < 2: // a reserve; some viewers leave in the middle
 							ahead, stop := context.WithTimeout(ctx, time.Duration(5+rnd.IntN(60))*time.Second)
-							_, _ = src.PrefetchPlaybackRange(ahead, new(core.WarmReadWindow), at, int64(8+rnd.IntN(120))<<20)
+							_, _, _ = src.PrefetchPlaybackRange(ahead, new(core.WarmReadWindow), at, int64(8+rnd.IntN(120))<<20)
 							stop()
 						case n < 5: // a direct play
 							span := int64(4+rnd.IntN(28)) << 20
@@ -738,7 +738,7 @@ func TestReserveBehindPlayerDuringRefusal(t *testing.T) {
 				buf := make([]byte, 512<<10)
 				window := new(core.WarmReadWindow)
 				window.Observe(from)
-				go func() { _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
+				go func() { _, _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
 				time.Sleep(2 * time.Second) // it is under way
 				refusing.Store(true)
 				// Something else on the host is refused first.

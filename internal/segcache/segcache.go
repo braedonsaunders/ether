@@ -523,6 +523,10 @@ func (c *Cache) IndexedSegmentSize(releaseID string, segment int) (int64, bool) 
 	return 0, false
 }
 
+// IndexTells reports whether IndexedSegmentSize can say what is stored. With a
+// cache shared between servers only its database can.
+func (c *Cache) IndexTells() bool { return c.shared == nil || c.shared.localFallback() != nil }
+
 // Listed reports whether the local index holds the segment. It reads neither
 // the disk nor the shared cache's database, so a file that was damaged or
 // removed behind Ether's back still counts until it is read.

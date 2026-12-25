@@ -6,6 +6,7 @@ import "time"
 // order, nothing discovered.
 type indexedCache interface {
 	IndexedSegmentSize(releaseID string, segment int) (int64, bool)
+	IndexTells() bool // false: a miss says nothing
 }
 
 const (
@@ -70,7 +71,7 @@ func (s *source) checkKept(t *sessionTally, from int64) {
 func (s *source) keptFrom(from int64) (n int64, ok bool) {
 	cache, ok := s.e.cache.(indexedCache)
 	layout := s.plan.layout()
-	if !ok || layout == nil || s.releaseID == "" || s.plan.encrypted != nil {
+	if !ok || !cache.IndexTells() || layout == nil || s.releaseID == "" || s.plan.encrypted != nil {
 		return 0, false
 	}
 	to := s.plan.beforeRARGap(from, s.plan.size)

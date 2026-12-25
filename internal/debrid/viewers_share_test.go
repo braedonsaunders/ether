@@ -118,7 +118,7 @@ func TestViewersShareTorBoxConnections(t *testing.T) {
 							began = time.Now()
 							reserve.Go(func() {
 								for next := int64(32 << 20); ahead.Err() == nil; next += 256 << 20 {
-									_, _ = src.PrefetchPlaybackRange(ahead, window, next, 256<<20)
+									_, _, _ = src.PrefetchPlaybackRange(ahead, window, next, 256<<20)
 								}
 							})
 						}

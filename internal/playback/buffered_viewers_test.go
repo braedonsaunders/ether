@@ -74,6 +74,8 @@ func TestIndexedPositionMatchesTheTimeMap(t *testing.T) {
 	}
 }
 
+func (c *prefixCache) IndexTells() bool { return true }
+
 func (c *prefixCache) IndexedSegmentSize(_ string, i int) (int64, bool) {
 	b, ok := c.Get("", i)
 	return int64(len(b)), ok

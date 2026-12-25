@@ -84,7 +84,7 @@ func TestEncoderBehindReserve(t *testing.T) {
 					const from = 512 << 20
 					window := new(core.WarmReadWindow)
 					window.Observe(from)
-					go func() { _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
+					go func() { _, _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
 					time.Sleep(time.Second) // the reserve is under way
 					cdn.mu.Lock()
 					before := cdn.requests
@@ -144,7 +144,7 @@ func TestReadersOutliveAReserveThatGivesWay(t *testing.T) {
 				const from = 64 << 20
 				window := new(core.WarmReadWindow)
 				window.Observe(from)
-				go func() { _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
+				go func() { _, _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
 				time.Sleep(time.Second)
 				src.f.bmu.Lock()
 				src.f.tput = conn // as reads elsewhere in the file have shown

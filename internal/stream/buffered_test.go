@@ -18,7 +18,10 @@ type indexedMemCache struct {
 	refuse  []int
 	busy    chan struct{} // the index answers once it is closed
 	waiting atomic.Int32
+	shared  bool // between servers: its index says nothing
 }
+
+func (c *indexedMemCache) IndexTells() bool { return !c.shared }
 
 func (c *indexedMemCache) Put(id string, seg int, b []byte) error {
 	if slices.Contains(c.refuse, seg) {
@@ -243,5 +246,19 @@ func TestBufferedFromStopsWhereTheLayoutDoes(t *testing.T) {
 				t.Errorf("%d kept; want no answer", n)
 			}
 		})
+	}
+}
+
+// A cache shared between servers can't tell from its index alone what is stored.
+// That is no answer, and not an empty buffer.
+func TestBufferedFromSaysNothingForASharedCache(t *testing.T) {
+	cache := &indexedMemCache{}
+	src := bufferedSource(t, cache, [2]int{0, 20})
+	if n, ok := src.keptFrom(0); !ok || n == 0 {
+		t.Fatalf("a cache of its own: %d, %v", n, ok)
+	}
+	cache.shared = true
+	if n, ok := src.keptFrom(0); ok {
+		t.Fatalf("a shared cache: %d kept", n)
 	}
 }
