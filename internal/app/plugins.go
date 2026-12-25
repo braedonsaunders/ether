@@ -360,11 +360,11 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 				return out, err
 			},
-			LiveTVSources: func(ctx context.Context, sourceIDs []string) ([]plugins.GrantedLiveTVSource, error) {
+			LiveTVSources: func(ctx context.Context, sourceIDs []string, includeAdult bool) ([]plugins.GrantedLiveTVSource, error) {
 				if a.livetv == nil {
 					return nil, plugins.ErrUnavailable
 				}
-				sources, err := a.livetv.PluginSources(ctx, sourceIDs)
+				sources, err := a.livetv.PluginSources(ctx, sourceIDs, includeAdult)
 				if err != nil {
 					return nil, err
 				}
@@ -376,7 +376,6 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 							Name:     g.Name,
 							Channels: g.Channels,
 							Adult:    g.Adult,
-							Excluded: g.Excluded,
 						})
 					}
 					out = append(out, plugins.GrantedLiveTVSource{
@@ -391,22 +390,21 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 				return out, nil
 			},
-			LiveTVChannels: func(ctx context.Context, sourceID string, opts plugins.LiveTVChannelsOptions) ([]plugins.GrantedLiveTVChannel, error) {
+			LiveTVChannels: func(ctx context.Context, sourceID string, includeAdult bool, opts plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
 				if a.livetv == nil {
-					return nil, plugins.ErrUnavailable
+					return plugins.LiveTVChannelsPage{}, plugins.ErrUnavailable
 				}
-				channels, err := a.livetv.PluginSourceChannels(ctx, sourceID, livetv.PluginChannelsOptions{
+				page, err := a.livetv.PluginSourceChannels(ctx, sourceID, includeAdult, livetv.PluginChannelsOptions{
 					Groups:          opts.Groups,
-					IncludeExcluded: opts.IncludeExcluded,
 					IncludeDisabled: opts.IncludeDisabled,
-					IncludeAdult:    opts.IncludeAdult,
-					MaxAgeSec:       opts.MaxAgeSec,
+					Limit:           opts.Limit,
+					Cursor:          opts.Cursor,
 				})
 				if err != nil {
-					return nil, err
+					return plugins.LiveTVChannelsPage{}, err
 				}
-				out := make([]plugins.GrantedLiveTVChannel, 0, len(channels))
-				for _, ch := range channels {
+				out := make([]plugins.GrantedLiveTVChannel, 0, len(page.Channels))
+				for _, ch := range page.Channels {
 					out = append(out, plugins.GrantedLiveTVChannel{
 						ID:        ch.ID,
 						SourceID:  ch.SourceID,
@@ -417,12 +415,15 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 						GuideID:   ch.GuideID,
 						TvgName:   ch.TvgName,
 						Adult:     ch.Adult,
-						Excluded:  ch.Excluded,
 						Enabled:   ch.Enabled,
 						StreamRef: ch.StreamRef,
 					})
 				}
-				return out, nil
+				return plugins.LiveTVChannelsPage{
+					Channels:   out,
+					NextCursor: page.NextCursor,
+					Truncated:  page.Truncated,
+				}, nil
 			},
 		},
 	})

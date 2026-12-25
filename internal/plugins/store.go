@@ -149,13 +149,14 @@ const (
 // "viewers.write_watch_state", "collections", "folders", "livetv", "secrets",
 // "events").
 type Grants struct {
-	Viewers       []int64  `json:"viewers,omitempty"`
-	Folders       []string `json:"folders,omitempty"`
-	LiveTVSources []string `json:"livetvSources,omitempty"`
-	LocalHosts    []string `json:"localHosts,omitempty"`
-	OperatorHosts []string `json:"operatorHosts,omitempty"`
-	Revoked       []string `json:"revoked,omitempty"`
-	LAN           bool     `json:"lan,omitempty"`
+	Viewers            []int64  `json:"viewers,omitempty"`
+	Folders            []string `json:"folders,omitempty"`
+	LiveTVSources      []string `json:"livetvSources,omitempty"`
+	LiveTVIncludeAdult *bool    `json:"livetvIncludeAdult,omitempty"`
+	LocalHosts         []string `json:"localHosts,omitempty"`
+	OperatorHosts      []string `json:"operatorHosts,omitempty"`
+	Revoked            []string `json:"revoked,omitempty"`
+	LAN                bool     `json:"lan,omitempty"`
 }
 
 // keepOmitted preserves owner choices when a reinstall supplies only some grants.
@@ -168,6 +169,9 @@ func (g *Grants) keepOmitted(old Grants) {
 	}
 	if g.LiveTVSources == nil {
 		g.LiveTVSources = old.LiveTVSources
+	}
+	if g.LiveTVIncludeAdult == nil {
+		g.LiveTVIncludeAdult = old.LiveTVIncludeAdult
 	}
 	if g.LocalHosts == nil {
 		g.LocalHosts = old.LocalHosts
@@ -210,6 +214,10 @@ func (g Grants) liveTVSourceGranted(id string) bool {
 		}
 	}
 	return false
+}
+
+func (g Grants) liveTVIncludeAdult() bool {
+	return g.LiveTVIncludeAdult != nil && *g.LiveTVIncludeAdult
 }
 
 // Record is one installed plugin as stored.

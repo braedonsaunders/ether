@@ -808,6 +808,9 @@ func (s *Service) sourcePaused(ctx context.Context, c Channel) bool {
 		return false
 	}
 	for _, src := range c.StreamSources {
+		if isLiveTVRefStreamURL(src.URL) {
+			continue
+		}
 		if src.Enabled && src.AuthSourceID != "" && src.AuthSourceID != c.SourceID && s.channelSourceEnabled(ctx, src.AuthSourceID) {
 			return false
 		}

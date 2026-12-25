@@ -79,7 +79,7 @@ type KindRegistry struct {
 	kinds           map[string]SourceKind
 	order           []string
 	streamAuthorize        streamURLAuthorizer
-	pluginLiveTVAuthorizer func(ctx context.Context, pluginID, sourceID string) bool
+	pluginLiveTVAuthorizer func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool)
 	streamOpener           func(ctx context.Context, c Channel, src StreamSource) (OpenedStream, error)
 	streamExpander  func(ctx context.Context, s *Service, c Channel, src StreamSource) ([]StreamSource, map[string]Programme, *Programme, bool, error)
 }
@@ -220,7 +220,7 @@ func (s *Service) SetPluginStreamURLAuthorizer(fn streamURLAuthorizer) {
 
 // SetPluginLiveTVAuthorizer installs the live grant check for livetv-ref://
 // stream inputs owned by a plugin source.
-func (s *Service) SetPluginLiveTVAuthorizer(fn func(ctx context.Context, pluginID, sourceID string) bool) {
+func (s *Service) SetPluginLiveTVAuthorizer(fn func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool)) {
 	r := s.kindRegistry()
 	r.mu.Lock()
 	r.pluginLiveTVAuthorizer = fn
@@ -385,9 +385,7 @@ func fetchPlaylistGuide(ctx context.Context, s *Service, src *Source, withChanne
 		for i := range cs {
 			cs[i].Logo = resolveFeedArtwork(playlistBase, cs[i].Logo)
 		}
-		full := slices.Clone(cs)
 		cs = s.applyGroupRules(ctx, src, cs)
-		s.saveSourceCatalog(ctx, src.ID, false, full, src.Groups)
 		if progress != nil {
 			progress.setChannels(len(cs))
 		}

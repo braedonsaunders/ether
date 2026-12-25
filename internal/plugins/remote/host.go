@@ -90,7 +90,7 @@ type Host interface {
 	Log(ctx context.Context, pluginID, level, msg string, attrs map[string]any) error
 
 	LiveTVSources(ctx context.Context, pluginID string) ([]plugins.GrantedLiveTVSource, error)
-	LiveTVChannels(ctx context.Context, pluginID, sourceID string, opts plugins.LiveTVChannelsOptions) ([]plugins.GrantedLiveTVChannel, error)
+	LiveTVChannels(ctx context.Context, pluginID, sourceID string, opts plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error)
 }
 
 // Body caps for host calls. KV values get the largest allowance; the
@@ -1174,12 +1174,12 @@ func (h *HostHandler) liveTVChannels(w http.ResponseWriter, r *http.Request) {
 	if !h.decode(w, r, maxHostBodyBytes, &body) {
 		return
 	}
-	channels, err := h.host.LiveTVChannels(r.Context(), pluginIDOf(r), body.SourceID, body.LiveTVChannelsOptions)
+	page, err := h.host.LiveTVChannels(r.Context(), pluginIDOf(r), body.SourceID, body.LiveTVChannelsOptions)
 	if !h.finishErr(w, err) {
 		return
 	}
-	if channels == nil {
-		channels = []plugins.GrantedLiveTVChannel{}
+	if page.Channels == nil {
+		page.Channels = []plugins.GrantedLiveTVChannel{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"channels": channels})
+	writeJSON(w, http.StatusOK, page)
 }

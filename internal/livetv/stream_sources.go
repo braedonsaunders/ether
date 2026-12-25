@@ -743,12 +743,13 @@ func (s *Service) resolveStreamSource(ctx context.Context, c Channel, src *Strea
 		request.URL = src.streamOpenURL
 	}
 	if targetSourceID, entryID, ok := ParseLiveTVRefURL(request.URL); ok {
-		resolvedURL, refHeaders, err := s.resolveLiveTVRef(ctx, c, targetSourceID, entryID)
+		resolvedURL, refHeaders, authSourceID, rawHeaders, err := s.resolveLiveTVRef(ctx, c, targetSourceID, entryID)
 		if err != nil {
 			return "", nil, err
 		}
 		src.streamOpenURL = request.URL
-		src.AuthSourceID = targetSourceID
+		src.AuthSourceID = authSourceID
+		src.Headers = rawHeaders
 		src.resolvedPolicy = &streamURLPolicy{}
 		return resolvedURL, refHeaders, nil
 	}

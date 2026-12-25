@@ -898,7 +898,7 @@ func (h *recordingHost) CallHost(ctx context.Context, name string, raw json.RawM
 		if h.man.Ether == nil || h.man.Ether.Permissions.LiveTV != "read" {
 			return nil, wasm.Forbidden("livetv: read permission not declared")
 		}
-		return json.RawMessage(`[]`), nil
+		return json.RawMessage(`{"channels":[],"nextCursor":"","truncated":false}`), nil
 	case "notify.owner":
 		return json.RawMessage("null"), nil
 	case "calendar.active":

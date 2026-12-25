@@ -38,6 +38,7 @@ export function InstallDrawer({
   const [viewers, setViewers] = useState<number[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [liveTVSources, setLiveTVSources] = useState<string[]>([]);
+  const [liveTVIncludeAdult, setLiveTVIncludeAdult] = useState(false);
   const [operatorHosts, setOperatorHosts] = useState<string[]>([]);
   const [shadow, setShadow] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -51,6 +52,7 @@ export function InstallDrawer({
     setViewers([]);
     setFolders([]);
     setLiveTVSources([]);
+    setLiveTVIncludeAdult(false);
     setOperatorHosts([]);
     setShadow(false);
     setBusy(false);
@@ -110,6 +112,7 @@ export function InstallDrawer({
               viewers,
               folders,
               livetvSources: preview.needsLiveTVSources ? liveTVSources : undefined,
+              livetvIncludeAdult: preview.needsLiveTVSources ? liveTVIncludeAdult : undefined,
               operatorHosts: preview.needsOperatorHosts ? operatorHosts : undefined,
             },
             shadow,
@@ -133,6 +136,7 @@ export function InstallDrawer({
               viewers: preview.needsViewers ? viewers : undefined,
               folders: preview.needsFolders ? folders : undefined,
               livetvSources: preview.needsLiveTVSources ? liveTVSources : undefined,
+              livetvIncludeAdult: preview.needsLiveTVSources ? liveTVIncludeAdult : undefined,
               operatorHosts: preview.needsOperatorHosts ? operatorHosts : undefined,
               lan: lan || undefined,
             },
@@ -374,6 +378,8 @@ export function InstallDrawer({
               onChangeFolders={setFolders}
               liveTVSources={liveTVSources}
               onChangeLiveTVSources={setLiveTVSources}
+              liveTVIncludeAdult={liveTVIncludeAdult}
+              onChangeLiveTVIncludeAdult={setLiveTVIncludeAdult}
               operatorHosts={operatorHosts}
               pendingOperatorHosts={preview.pendingOperatorHosts}
               onChangeOperatorHosts={setOperatorHosts}

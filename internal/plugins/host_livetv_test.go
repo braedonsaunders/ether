@@ -57,7 +57,7 @@ func installLiveTVReaderPlugin(t *testing.T, env *testEnv, id string, withPerm b
 func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t)
-	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string) ([]GrantedLiveTVSource, error) {
+	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string, _ bool) ([]GrantedLiveTVSource, error) {
 		out := make([]GrantedLiveTVSource, 0, len(ids)+1)
 		for _, id := range ids {
 			out = append(out, GrantedLiveTVSource{ID: id, Name: "Source " + id, Kind: "xtream", ChannelCount: 2})
@@ -66,32 +66,35 @@ func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
 		out = append(out, GrantedLiveTVSource{ID: "ungranted-extra", Name: "Secret", Kind: "xtream", ChannelCount: 99})
 		return out, nil
 	}
-	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, _ LiveTVChannelsOptions) ([]GrantedLiveTVChannel, error) {
-		return []GrantedLiveTVChannel{
-			{
-				ID:        "ch1",
-				SourceID:  sourceID,
-				Name:      "Sports HD",
-				Group:     "Sports",
-				Logo:      "https://user:pass@cdn.example.com/logo.png?token=secret&w=200",
-				Enabled:   true,
-				StreamRef: "livetv-ref://" + sourceID + "/xt:101",
-			},
-			{
-				// Raw HTTP URL instead of livetv-ref:// must be dropped.
-				ID:        "bad-url",
-				SourceID:  sourceID,
-				Name:      "Leak",
-				Enabled:   true,
-				StreamRef: "https://provider.example/live/alice/pw/999.ts",
-			},
-			{
-				// Mismatched sourceID must be dropped.
-				ID:        "bad-src",
-				SourceID:  "other",
-				Name:      "Other",
-				Enabled:   true,
-				StreamRef: "livetv-ref://other/xt:202",
+	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, includeAdult bool, _ LiveTVChannelsOptions) (LiveTVChannelsPage, error) {
+		return LiveTVChannelsPage{
+			Channels: []GrantedLiveTVChannel{
+				{
+					ID:        "ch1",
+					SourceID:  sourceID,
+					Name:      "Sports HD",
+					Group:     "Sports",
+					Logo:      "https://user:pass@cdn.example.com/logo.png?token=secret&w=200",
+					Enabled:   true,
+					Adult:     includeAdult,
+					StreamRef: "livetv-ref://" + sourceID + "/ch:101",
+				},
+				{
+					// Raw HTTP URL instead of livetv-ref:// must be dropped.
+					ID:        "bad-url",
+					SourceID:  sourceID,
+					Name:      "Leak",
+					Enabled:   true,
+					StreamRef: "https://provider.example/live/alice/pw/999.ts",
+				},
+				{
+					// Mismatched sourceID must be dropped.
+					ID:        "bad-src",
+					SourceID:  "other",
+					Name:      "Other",
+					Enabled:   true,
+					StreamRef: "livetv-ref://other/ch:202",
+				},
 			},
 		}, nil
 	}
@@ -181,21 +184,33 @@ func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
 	if len(sources) != 1 || sources[0].ID != "src-a" {
 		t.Fatalf("expected only [src-a], got %+v", sources)
 	}
-	channels, err := h.LiveTVChannels(ctx, "src-a", LiveTVChannelsOptions{})
+	page, err := h.LiveTVChannels(ctx, "src-a", LiveTVChannelsOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(channels) != 1 {
-		t.Fatalf("expected 1 sanitized channel, got %+v", channels)
+	if len(page.Channels) != 1 {
+		t.Fatalf("expected 1 sanitized channel, got %+v", page)
 	}
-	if channels[0].StreamRef != "livetv-ref://src-a/xt:101" {
-		t.Fatalf("unexpected streamRef: %q", channels[0].StreamRef)
+	if page.Channels[0].StreamRef != "livetv-ref://src-a/ch:101" {
+		t.Fatalf("unexpected streamRef: %q", page.Channels[0].StreamRef)
 	}
-	if strings.Contains(channels[0].Logo, "user") || strings.Contains(channels[0].Logo, "pass") || strings.Contains(channels[0].Logo, "token") || strings.Contains(channels[0].Logo, "secret") {
-		t.Fatalf("logo leaked credentials: %q", channels[0].Logo)
+	if strings.Contains(page.Channels[0].Logo, "user") || strings.Contains(page.Channels[0].Logo, "pass") || strings.Contains(page.Channels[0].Logo, "token") || strings.Contains(page.Channels[0].Logo, "secret") {
+		t.Fatalf("logo leaked credentials: %q", page.Channels[0].Logo)
 	}
-	if !strings.Contains(channels[0].Logo, "w=200") {
-		t.Fatalf("expected non-sensitive logo query param preserved, got %q", channels[0].Logo)
+	if !strings.Contains(page.Channels[0].Logo, "w=200") {
+		t.Fatalf("expected non-sensitive logo query param preserved, got %q", page.Channels[0].Logo)
+	}
+	// Owner adult grant propagates to backend and LiveTVGrantFor.
+	adultTrue := true
+	if err := env.m.SetGrants(ctx, rec.ID, Grants{LiveTVSources: []string{"src-a"}, LiveTVIncludeAdult: &adultTrue}); err != nil {
+		t.Fatal(err)
+	}
+	if allowed, incAdult := env.m.LiveTVGrantFor(ctx, rec.ID, "src-a"); !allowed || !incAdult {
+		t.Fatalf("expected LiveTVGrantFor = (true, true), got (%v, %v)", allowed, incAdult)
+	}
+	adultPage, err := h.LiveTVChannels(ctx, "src-a", LiveTVChannelsOptions{})
+	if err != nil || len(adultPage.Channels) != 1 || !adultPage.Channels[0].Adult {
+		t.Fatalf("expected includeAdult propagated, got %+v (%v)", adultPage, err)
 	}
 
 	// Revoking "livetv" immediately denies both host calls and AllowsLiveTVSource.
@@ -253,21 +268,24 @@ func TestSanitizeLiveTVLogoURL(t *testing.T) {
 func TestHostedHostLiveTVDispatch(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t)
-	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string) ([]GrantedLiveTVSource, error) {
+	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string, _ bool) ([]GrantedLiveTVSource, error) {
 		return []GrantedLiveTVSource{{ID: ids[0], Name: "Granted Src", Kind: "xtream", ChannelCount: 1}}, nil
 	}
-	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, opts LiveTVChannelsOptions) ([]GrantedLiveTVChannel, error) {
-		if !opts.IncludeExcluded || len(opts.Groups) != 1 || opts.Groups[0] != "PPV" {
+	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, _ bool, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error) {
+		if opts.Limit != 50 || opts.Cursor != "c0" || len(opts.Groups) != 1 || opts.Groups[0] != "Sports" {
 			t.Fatalf("unexpected opts: %+v", opts)
 		}
-		return []GrantedLiveTVChannel{{
-			ID:        "c1",
-			SourceID:  sourceID,
-			Name:      "UFC",
-			Enabled:   true,
-			Excluded:  true,
-			StreamRef: "livetv-ref://" + sourceID + "/xt:777",
-		}}, nil
+		return LiveTVChannelsPage{
+			Channels: []GrantedLiveTVChannel{{
+				ID:        "c1",
+				SourceID:  sourceID,
+				Name:      "Game 1",
+				Enabled:   true,
+				StreamRef: "livetv-ref://" + sourceID + "/ch:777",
+			}},
+			NextCursor: "c1",
+			Truncated:  true,
+		}, nil
 	}
 	rec := installLiveTVReaderPlugin(t, env, "community.wasm-reader", true)
 	if err := env.m.SetGrants(ctx, rec.ID, Grants{LiveTVSources: []string{"src-1"}}); err != nil {
@@ -282,12 +300,12 @@ func TestHostedHostLiveTVDispatch(t *testing.T) {
 	if err := json.Unmarshal(rawSrc, &sources); err != nil || len(sources) != 1 || sources[0].ID != "src-1" {
 		t.Fatalf("unexpected livetv.sources result: %s (%v)", rawSrc, err)
 	}
-	rawCh, err := bridge.CallHost(ctx, "livetv.channels", json.RawMessage(`["src-1",{"groups":["PPV"],"includeExcluded":true}]`))
+	rawCh, err := bridge.CallHost(ctx, "livetv.channels", json.RawMessage(`["src-1",{"groups":["Sports"],"limit":50,"cursor":"c0"}]`))
 	if err != nil {
 		t.Fatalf("livetv.channels: %v", err)
 	}
-	var channels []GrantedLiveTVChannel
-	if err := json.Unmarshal(rawCh, &channels); err != nil || len(channels) != 1 || channels[0].StreamRef != "livetv-ref://src-1/xt:777" {
+	var page LiveTVChannelsPage
+	if err := json.Unmarshal(rawCh, &page); err != nil || len(page.Channels) != 1 || page.Channels[0].StreamRef != "livetv-ref://src-1/ch:777" || !page.Truncated || page.NextCursor != "c1" {
 		t.Fatalf("unexpected livetv.channels result: %s (%v)", rawCh, err)
 	}
 	if _, err := bridge.CallHost(ctx, "livetv.channels", json.RawMessage(`["src-1","not-an-object"]`)); err == nil {

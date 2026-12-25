@@ -60,7 +60,7 @@ func (h *host) LiveTVSources(ctx context.Context) ([]GrantedLiveTVSource, error)
 	if backend == nil {
 		return nil, ErrUnavailable
 	}
-	sources, err := backend(ctx, ids)
+	sources, err := backend(ctx, ids, g.liveTVIncludeAdult())
 	if err != nil {
 		return nil, err
 	}
@@ -78,43 +78,47 @@ func (h *host) LiveTVSources(ctx context.Context) ([]GrantedLiveTVSource, error)
 	return out, nil
 }
 
-func (h *host) LiveTVChannels(ctx context.Context, sourceID string, opts LiveTVChannelsOptions) ([]GrantedLiveTVChannel, error) {
+func (h *host) LiveTVChannels(ctx context.Context, sourceID string, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error) {
 	if !liveTVChannelsAllowedPath(callPathFromContext(ctx)) {
-		return nil, fmt.Errorf("%w: livetv.channels is not allowed on this route", ErrPermissionDenied)
+		return LiveTVChannelsPage{}, fmt.Errorf("%w: livetv.channels is not allowed on this route", ErrPermissionDenied)
 	}
 	r, g, err := h.record(ctx)
 	if err != nil {
-		return nil, err
+		return LiveTVChannelsPage{}, err
 	}
 	level := ""
 	if r.Manifest.Ether != nil {
 		level = normLevel(r.Manifest.Ether.Permissions.LiveTV)
 	}
 	if err := h.deny(ctx, r, g, "livetv", level, func(l string) bool { return l == "read" }); err != nil {
-		return nil, err
+		return LiveTVChannelsPage{}, err
 	}
 	sourceID = strings.TrimSpace(sourceID)
 	if sourceID == "" || !g.liveTVSourceGranted(sourceID) {
 		h.noteDenied(ctx, "livetv")
-		return nil, fmt.Errorf("%w: IPTV source was not granted to this plugin", ErrPermissionDenied)
+		return LiveTVChannelsPage{}, fmt.Errorf("%w: IPTV source was not granted to this plugin", ErrPermissionDenied)
 	}
 	backend := h.m.deps.Backends.LiveTVChannels
 	if backend == nil {
-		return nil, ErrUnavailable
+		return LiveTVChannelsPage{}, ErrUnavailable
 	}
-	channels, err := backend(ctx, sourceID, opts)
+	page, err := backend(ctx, sourceID, g.liveTVIncludeAdult(), opts)
 	if err != nil {
-		return nil, err
+		return LiveTVChannelsPage{}, err
 	}
-	out := make([]GrantedLiveTVChannel, 0, len(channels))
-	for _, ch := range channels {
+	out := make([]GrantedLiveTVChannel, 0, len(page.Channels))
+	for _, ch := range page.Channels {
 		if strings.TrimSpace(ch.SourceID) != sourceID || !strings.HasPrefix(ch.StreamRef, liveTVRefPrefix) {
 			continue
 		}
 		ch.Logo = sanitizeLiveTVLogoURL(ch.Logo)
 		out = append(out, ch)
 	}
-	return out, nil
+	return LiveTVChannelsPage{
+		Channels:   out,
+		NextCursor: page.NextCursor,
+		Truncated:  page.Truncated,
+	}, nil
 }
 
 var sensitiveLogoQueryTokens = []string{

@@ -491,7 +491,6 @@ export interface GrantedLiveTVGroup {
   name: string;
   channels: number;
   adult?: boolean;
-  excluded?: boolean;
 }
 
 export interface GrantedLiveTVSource {
@@ -506,10 +505,22 @@ export interface GrantedLiveTVSource {
 
 export interface LiveTVChannelsOptions {
   groups?: string[];
-  includeExcluded?: boolean;
   includeDisabled?: boolean;
-  includeAdult?: boolean;
-  maxAgeSec?: number;
+  limit?: number;
+  cursor?: string;
+}
+
+/**
+ * ID-sorted page of sanitized IPTV channels. `nextCursor` is empty at the end.
+ *
+ * v1 limitations: a referenced channel's own backup inputs are not used yet
+ * (only its first enabled HTTP(S) input is opened), and revoking a grant takes
+ * effect on the next tune rather than terminating an active session.
+ */
+export interface LiveTVChannelsPage {
+  channels: GrantedLiveTVChannel[];
+  nextCursor: string;
+  truncated: boolean;
 }
 
 export interface GrantedLiveTVChannel {
@@ -522,7 +533,6 @@ export interface GrantedLiveTVChannel {
   guideId?: string;
   tvgName?: string;
   adult?: boolean;
-  excluded?: boolean;
   enabled: boolean;
   streamRef: string;
 }
@@ -683,8 +693,15 @@ export interface EtherHost {
   livetv?: {
     /** Sanitized IPTV sources granted by the owner (permissions.livetv: "read"). */
     sources(): MaybePromise<GrantedLiveTVSource[]>;
-    /** Sanitized channels with opaque livetv-ref:// streamRefs from a granted IPTV source. */
-    channels(sourceId: string, options?: LiveTVChannelsOptions): MaybePromise<GrantedLiveTVChannel[]>;
+    /**
+     * Sanitized imported channels with opaque `livetv-ref://<sourceId>/ch:<id>`
+     * streamRefs from a granted IPTV source, sorted by ID with cursor paging.
+     *
+     * Adult channels require the owner's adult-channel grant toggle. v1
+     * limitations: referenced channel backup inputs are not used yet, and
+     * revoking a grant takes effect on the next tune.
+     */
+    channels(sourceId: string, options?: LiveTVChannelsOptions): MaybePromise<LiveTVChannelsPage>;
   };
   events: {
     publish(
@@ -842,7 +859,7 @@ interface GlobalEtherBindings {
     };
     livetv?: {
       sources: () => GrantedLiveTVSource[];
-      channels: (sourceId: string, options?: LiveTVChannelsOptions) => GrantedLiveTVChannel[];
+      channels: (sourceId: string, options?: LiveTVChannelsOptions) => LiveTVChannelsPage;
     };
     events?: {
       publish: (
@@ -1160,9 +1177,9 @@ export function createHostedClient(): EtherHost {
         if (g.ether?.livetv) return g.ether.livetv.sources();
         return callHost<GrantedLiveTVSource[]>("livetv.sources", []);
       },
-      channels(sourceId: string, options: LiveTVChannelsOptions = {}): GrantedLiveTVChannel[] {
+      channels(sourceId: string, options: LiveTVChannelsOptions = {}): LiveTVChannelsPage {
         if (g.ether?.livetv) return g.ether.livetv.channels(sourceId, options);
-        return callHost<GrantedLiveTVChannel[]>("livetv.channels", [sourceId, options]);
+        return callHost<LiveTVChannelsPage>("livetv.channels", [sourceId, options]);
       },
     },
     events: {
@@ -1598,13 +1615,13 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
       async channels(
         sourceId: string,
         options: LiveTVChannelsOptions = {},
-      ): Promise<GrantedLiveTVChannel[]> {
-        const res = await callJson<{ channels: GrantedLiveTVChannel[] }>(
+      ): Promise<LiveTVChannelsPage> {
+        const res = await callJson<LiveTVChannelsPage>(
           "POST",
           "/ether/plugin-host/livetv/channels",
           { sourceId, ...options },
         );
-        return res?.channels ?? [];
+        return res ?? { channels: [], nextCursor: "", truncated: false };
       },
     },
     events: {

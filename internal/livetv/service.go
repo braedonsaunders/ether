@@ -134,9 +134,6 @@ type Service struct {
 	guidePreviewMu        sync.Mutex
 	guidePreview          map[string]guidePreviewEntry
 	authCache             authCache  // provider credentials for the stream path (auth.go)
-	pluginCatalogMu       sync.RWMutex
-	pluginCatalog         map[string]*sourceCatalogSnapshot
-	pluginCatalogFlight   singleflight.Group
 	inputRelay            inputRelay // loopback ffmpeg input relay (input_relay.go)
 	tapRedirectMu         sync.Mutex
 	tapRedirects          *lru.Cache[string, tapRedirect]
@@ -4098,7 +4095,7 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 	if err := deleteSourceFigures(ctx, tx, id); err != nil {
 		return err
 	}
-	for _, q := range []string{`DELETE FROM livetv_channels WHERE ` + store.JSONText(d, "data", "sourceId") + `=?`, `DELETE FROM livetv_sources WHERE id=?`, `DELETE FROM livetv_source_catalog WHERE source_id=?`, `DELETE FROM livetv_source_refresh WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id='` + unsignalledGuides + `'||?`, `DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`,
+	for _, q := range []string{`DELETE FROM livetv_channels WHERE ` + store.JSONText(d, "data", "sourceId") + `=?`, `DELETE FROM livetv_sources WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id='` + unsignalledGuides + `'||?`, `DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`,
 		`UPDATE livetv_channels SET data=` + store.JSONRemove(d, "data", "guideSourceId") + ` WHERE ` + store.JSONText(d, "data", "guideSourceId") + `=?`} {
 		if _, err = tx.ExecContext(ctx, q, id); err != nil {
 			return err
@@ -4123,7 +4120,6 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 	}
 	err = tx.Commit()
 	if err == nil {
-		s.forgetSourceCatalog(id)
 		for _, cid := range delInv {
 			s.invalidate(cid, "")
 		}

@@ -278,6 +278,10 @@ export function PluginSetup({
             <LiveTVSourceGrantsPicker
               value={grants.livetvSources ?? []}
               onChange={(livetvSources) => void updateGrants({ ...grants, livetvSources })}
+              includeAdult={Boolean(grants.livetvIncludeAdult)}
+              onChangeIncludeAdult={(livetvIncludeAdult) =>
+                void updateGrants({ ...grants, livetvIncludeAdult })
+              }
             />
           ) : null}
           {showOperatorHosts ? (

@@ -85,8 +85,8 @@ func (h *memHost) FoldersStat(context.Context, string, string) (FolderEntry, err
 func (h *memHost) LiveTVSources(context.Context) ([]GrantedLiveTVSource, error) {
 	return []GrantedLiveTVSource{}, nil
 }
-func (h *memHost) LiveTVChannels(context.Context, string, LiveTVChannelsOptions) ([]GrantedLiveTVChannel, error) {
-	return nil, ErrPermissionDenied
+func (h *memHost) LiveTVChannels(context.Context, string, LiveTVChannelsOptions) (LiveTVChannelsPage, error) {
+	return LiveTVChannelsPage{}, ErrPermissionDenied
 }
 func (h *memHost) PublishEvent(context.Context, string, json.RawMessage, events.Correlation) error {
 	return ErrPermissionDenied

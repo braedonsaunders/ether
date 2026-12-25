@@ -1714,8 +1714,18 @@ type Host interface {
 	// LiveTVSources and LiveTVChannels need livetv: read and owner-selected
 	// IPTV source IDs in Grants.LiveTVSources. They never expose credentials
 	// or raw stream URLs.
+	//
+	// Only imported channels in Ether (livetv-ref://<sourceId>/ch:<id>) are
+	// exposed, including disabled channels when IncludeDisabled is set. Excluded
+	// provider groups and viewer-restricted channels (private, PIN-locked,
+	// age-rated, or adult without the owner's Grants.LiveTVIncludeAdult toggle)
+	// are omitted and refused at tune time.
+	//
+	// v1 limitations: a referenced channel's own backup inputs are not used yet
+	// (only its first enabled HTTP(S) input is opened), and revoking a grant
+	// takes effect on the next tune rather than terminating an active session.
 	LiveTVSources(ctx context.Context) ([]GrantedLiveTVSource, error)
-	LiveTVChannels(ctx context.Context, sourceID string, opts LiveTVChannelsOptions) ([]GrantedLiveTVChannel, error)
+	LiveTVChannels(ctx context.Context, sourceID string, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error)
 
 	// Settings returns the plugin's current non-secret settings. Plugins
 	// read them per request instead of keeping them in instance memory,
@@ -1766,7 +1776,6 @@ type GrantedLiveTVGroup struct {
 	Name     string `json:"name"`
 	Channels int    `json:"channels"`
 	Adult    bool   `json:"adult,omitempty"`
-	Excluded bool   `json:"excluded,omitempty"`
 }
 
 // GrantedLiveTVSource is a sanitized IPTV source summary exposed to plugins
@@ -1781,17 +1790,27 @@ type GrantedLiveTVSource struct {
 	UpdatedAt    string               `json:"updatedAt,omitempty"`
 }
 
-// LiveTVChannelsOptions filters channels returned by Host.LiveTVChannels.
+// LiveTVChannelsOptions filters and paginates channels returned by
+// Host.LiveTVChannels. Adult channel access is controlled exclusively by the
+// owner via Grants.LiveTVIncludeAdult.
 type LiveTVChannelsOptions struct {
 	Groups          []string `json:"groups,omitempty"`
-	IncludeExcluded bool     `json:"includeExcluded,omitempty"`
 	IncludeDisabled bool     `json:"includeDisabled,omitempty"`
-	IncludeAdult    bool     `json:"includeAdult,omitempty"`
-	MaxAgeSec       int      `json:"maxAgeSec,omitempty"`
+	Limit           int      `json:"limit,omitempty"`
+	Cursor          string   `json:"cursor,omitempty"`
+}
+
+// LiveTVChannelsPage is an ID-sorted page of sanitized IPTV channels.
+// NextCursor is empty when there are no further matching channels.
+type LiveTVChannelsPage struct {
+	Channels   []GrantedLiveTVChannel `json:"channels"`
+	NextCursor string                 `json:"nextCursor"`
+	Truncated  bool                   `json:"truncated"`
 }
 
 // GrantedLiveTVChannel is a sanitized IPTV channel exposed to a plugin with an
-// opaque livetv-ref:// streamRef in place of raw provider stream URLs.
+// opaque livetv-ref://<sourceId>/ch:<id> streamRef in place of raw provider
+// stream URLs.
 type GrantedLiveTVChannel struct {
 	ID        string `json:"id"`
 	SourceID  string `json:"sourceId"`
@@ -1802,7 +1821,6 @@ type GrantedLiveTVChannel struct {
 	GuideID   string `json:"guideId,omitempty"`
 	TvgName   string `json:"tvgName,omitempty"`
 	Adult     bool   `json:"adult,omitempty"`
-	Excluded  bool   `json:"excluded,omitempty"`
 	Enabled   bool   `json:"enabled"`
 	StreamRef string `json:"streamRef"`
 }

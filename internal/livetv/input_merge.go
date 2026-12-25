@@ -450,7 +450,7 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 		matched := false
 		for _, src := range channelOwnBaseStreams(*donor) {
 			src.URL = strings.TrimSpace(src.URL)
-			if !validStreamURL(src.URL) {
+			if isLiveTVRefStreamURL(src.URL) || !validStreamURL(src.URL) {
 				continue
 			}
 			matched = true

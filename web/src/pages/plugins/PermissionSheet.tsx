@@ -5,6 +5,7 @@ import {
   Badge,
   Button,
   Input,
+  Switch,
 } from "@braedonsaunders/appkit-ui";
 import {
   AlertTriangle,
@@ -176,9 +177,13 @@ function isGrantableIPTVSource(s: GrantableLiveTVSource): boolean {
 export function LiveTVSourceGrantsPicker({
   value,
   onChange,
+  includeAdult = false,
+  onChangeIncludeAdult,
 }: {
   value: string[];
   onChange: (next: string[]) => void;
+  includeAdult?: boolean;
+  onChangeIncludeAdult?: (next: boolean) => void;
 }) {
   const [sources, setSources] = useState<GrantableLiveTVSource[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -238,6 +243,24 @@ export function LiveTVSourceGrantsPicker({
           </Link>
         </p>
       )}
+      {onChangeIncludeAdult ? (
+        <div className="flex items-start justify-between gap-3 border-t border-border pt-2.5">
+          <div className="space-y-0.5">
+            <label htmlFor="plugin-livetv-adult" className="text-xs font-medium text-fg">
+              {t("Allow adult channels")}
+            </label>
+            <p className="text-xs text-fg-muted">
+              {t("Let this plugin read adult groups and channels from the chosen IPTV sources.")}
+            </p>
+          </div>
+          <Switch
+            id="plugin-livetv-adult"
+            checked={includeAdult}
+            aria-label={t("Allow adult channels")}
+            onChange={(e) => onChangeIncludeAdult(e.currentTarget.checked)}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -497,6 +520,8 @@ export function PermissionSheet({
   onChangeFolders,
   liveTVSources,
   onChangeLiveTVSources,
+  liveTVIncludeAdult,
+  onChangeLiveTVIncludeAdult,
   operatorHosts,
   pendingOperatorHosts,
   onChangeOperatorHosts,
@@ -519,6 +544,8 @@ export function PermissionSheet({
   onChangeFolders: (next: string[]) => void;
   liveTVSources?: string[];
   onChangeLiveTVSources?: (next: string[]) => void;
+  liveTVIncludeAdult?: boolean;
+  onChangeLiveTVIncludeAdult?: (next: boolean) => void;
   operatorHosts?: string[];
   pendingOperatorHosts?: string[];
   onChangeOperatorHosts?: (next: string[]) => void;
@@ -605,7 +632,12 @@ export function PermissionSheet({
       {needsFolders ? <FolderGrantsPicker value={folders} onChange={onChangeFolders} /> : null}
 
       {needsLiveTVSources && onChangeLiveTVSources ? (
-        <LiveTVSourceGrantsPicker value={liveTVSources ?? []} onChange={onChangeLiveTVSources} />
+        <LiveTVSourceGrantsPicker
+          value={liveTVSources ?? []}
+          onChange={onChangeLiveTVSources}
+          includeAdult={liveTVIncludeAdult}
+          onChangeIncludeAdult={onChangeLiveTVIncludeAdult}
+        />
       ) : null}
 
       {needsOperatorHosts && onChangeOperatorHosts ? (

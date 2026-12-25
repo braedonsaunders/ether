@@ -60,6 +60,7 @@ export interface PluginGrants {
   viewers?: number[];
   folders?: string[];
   livetvSources?: string[];
+  livetvIncludeAdult?: boolean;
   revoked?: string[];
   lan?: boolean;
   localHosts?: string[];

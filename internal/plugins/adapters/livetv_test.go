@@ -609,15 +609,15 @@ func TestLiveTVAdapterStreamRefGrantEnforcement(t *testing.T) {
 						"id": "evt1",
 						"name": "Match 1",
 						"streams": [
-							{"name": "Granted", "streamRef": "livetv-ref://iptv-a/xt:101", "priority": 0},
-							{"name": "Ungranted", "streamRef": "livetv-ref://iptv-b/xt:202", "priority": 1}
+							{"name": "Granted", "streamRef": "livetv-ref://iptv-a/ch:101", "priority": 0},
+							{"name": "Ungranted", "streamRef": "livetv-ref://iptv-b/ch:202", "priority": 1}
 						]
 					},
 					{
 						"id": "evt2",
 						"name": "Only Ungranted",
 						"streams": [
-							{"name": "Ungranted", "streamRef": "livetv-ref://iptv-b/xt:303", "priority": 0}
+							{"name": "Ungranted", "streamRef": "livetv-ref://iptv-b/ch:303", "priority": 0}
 						]
 					}
 				]
@@ -640,7 +640,7 @@ func TestLiveTVAdapterStreamRefGrantEnforcement(t *testing.T) {
 		t.Fatalf("expected only 1 granted streamSource, got %+v", channels[0].StreamSources)
 	}
 	ss := channels[0].StreamSources[0]
-	if ss.URL != "livetv-ref://iptv-a/xt:101" || ss.AuthSourceID != "iptv-a" {
+	if ss.URL != "livetv-ref://iptv-a/ch:101" || ss.AuthSourceID != "iptv-a" {
 		t.Fatalf("unexpected stream source: %+v", ss)
 	}
 }

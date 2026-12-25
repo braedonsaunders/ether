@@ -291,4 +291,17 @@ it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and s
     "/plugins/community.live-events/options/selectedGroups?locale=en",
     expect.objectContaining({ method: "POST" }),
   );
+
+  apiFetch.mockClear();
+  fireEvent.click(screen.getByRole("switch", { name: "Allow adult channels" }));
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
+      method: "PUT",
+      body: JSON.stringify({ livetvSources: [], livetvIncludeAdult: true }),
+    }),
+  );
+  expect(apiFetch).toHaveBeenCalledWith(
+    "/plugins/community.live-events/options/selectedGroups?locale=en",
+    expect.objectContaining({ method: "POST" }),
+  );
 });

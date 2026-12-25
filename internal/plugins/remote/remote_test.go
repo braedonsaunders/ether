@@ -929,8 +929,8 @@ func (f *fakeHost) LiveTVSources(_ context.Context, _ string) ([]plugins.Granted
 	return []plugins.GrantedLiveTVSource{}, nil
 }
 
-func (f *fakeHost) LiveTVChannels(_ context.Context, _ string, _ string, _ plugins.LiveTVChannelsOptions) ([]plugins.GrantedLiveTVChannel, error) {
-	return []plugins.GrantedLiveTVChannel{}, nil
+func (f *fakeHost) LiveTVChannels(_ context.Context, _ string, _ string, _ plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
+	return plugins.LiveTVChannelsPage{Channels: []plugins.GrantedLiveTVChannel{}}, nil
 }
 
 func (f *fakeHost) KindUpsert(_ context.Context, pluginID, kindKey string, items []core.KindItem) (int, error) {

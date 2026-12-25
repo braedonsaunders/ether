@@ -71,6 +71,7 @@ export {
   type GrantedLiveTVGroup,
   type GrantedLiveTVSource,
   type LiveTVChannelsOptions,
+  type LiveTVChannelsPage,
   type GrantedLiveTVChannel,
   type FolderListOptions,
   type LocalNFOMatch,

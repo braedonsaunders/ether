@@ -514,10 +514,10 @@ func (a HostAdapter) LiveTVSources(ctx context.Context, pluginID string) ([]plug
 	return out, mapHostErr(err)
 }
 
-func (a HostAdapter) LiveTVChannels(ctx context.Context, pluginID, sourceID string, opts plugins.LiveTVChannelsOptions) ([]plugins.GrantedLiveTVChannel, error) {
+func (a HostAdapter) LiveTVChannels(ctx context.Context, pluginID, sourceID string, opts plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
 	h, err := a.host(pluginID)
 	if err != nil {
-		return nil, err
+		return plugins.LiveTVChannelsPage{}, err
 	}
 	out, err := h.LiveTVChannels(ctx, sourceID, opts)
 	return out, mapHostErr(err)

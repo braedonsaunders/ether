@@ -591,6 +591,7 @@ function LiveWorkspace({
   const [grantViewers, setGrantViewers] = useState<number[]>([]);
   const [grantFolders, setGrantFolders] = useState<string[]>([]);
   const [grantLiveTVSources, setGrantLiveTVSources] = useState<string[]>([]);
+  const [grantLiveTVIncludeAdult, setGrantLiveTVIncludeAdult] = useState(false);
   const [grantOperatorHosts, setGrantOperatorHosts] = useState<string[]>([]);
   const [installBusy, setInstallBusy] = useState(false);
   const [installError, setInstallError] = useState("");
@@ -601,6 +602,7 @@ function LiveWorkspace({
     setGrantViewers([]);
     setGrantFolders([]);
     setGrantLiveTVSources([]);
+    setGrantLiveTVIncludeAdult(false);
     setGrantOperatorHosts([]);
     try {
       const r = await apiFetch<{ preview: InstallPreview }>(
@@ -628,6 +630,9 @@ function LiveWorkspace({
               viewers: grantViewers,
               folders: grantFolders,
               livetvSources: installing.needsLiveTVSources ? grantLiveTVSources : undefined,
+              livetvIncludeAdult: installing.needsLiveTVSources
+                ? grantLiveTVIncludeAdult
+                : undefined,
               operatorHosts: installing.needsOperatorHosts ? grantOperatorHosts : undefined,
             },
             acceptAddedPermissions: true,
@@ -1070,6 +1075,8 @@ function LiveWorkspace({
               onChangeFolders={setGrantFolders}
               liveTVSources={grantLiveTVSources}
               onChangeLiveTVSources={setGrantLiveTVSources}
+              liveTVIncludeAdult={grantLiveTVIncludeAdult}
+              onChangeLiveTVIncludeAdult={setGrantLiveTVIncludeAdult}
               operatorHosts={grantOperatorHosts}
               pendingOperatorHosts={installing.pendingOperatorHosts}
               onChangeOperatorHosts={setGrantOperatorHosts}

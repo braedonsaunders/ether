@@ -459,14 +459,24 @@ export function createMockHostClient(initial?: Partial<MockHostState>): MockHost
       channels: (sourceId: string, options: LiveTVChannelsOptions = {}) => {
         const list = state.livetvChannels.get(sourceId) ?? [];
         const groupSet = new Set((options.groups ?? []).map((g) => g.trim().toLowerCase()).filter(Boolean));
-        return list.filter((ch) => {
-          if (!ch.enabled && !options.includeDisabled) return false;
-          if (ch.excluded && !options.includeExcluded) return false;
-          const groupKey = (ch.group ?? "").trim().toLowerCase();
-          if (groupSet.size > 0 && !groupSet.has(groupKey)) return false;
-          if (ch.adult && !options.includeAdult && !(groupSet.size > 0 && groupSet.has(groupKey))) return false;
-          return true;
-        });
+        const cursor = options.cursor ?? "";
+        const max = Math.min(options.limit && options.limit > 0 ? options.limit : 500, 1000);
+        const sorted = list
+          .filter((ch) => {
+            if (!ch.enabled && !options.includeDisabled) return false;
+            const groupKey = (ch.group ?? "").trim().toLowerCase();
+            if (groupSet.size > 0 && !groupSet.has(groupKey)) return false;
+            if (ch.adult) return false;
+            return ch.id > cursor;
+          })
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        const channels = sorted.slice(0, max);
+        const truncated = sorted.length > max;
+        return {
+          channels,
+          truncated,
+          nextCursor: truncated ? (channels.at(-1)?.id ?? "") : "",
+        };
       },
     },
     notify: {

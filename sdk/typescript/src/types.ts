@@ -2147,7 +2147,7 @@ export interface DebridCacheHintsResponse {
 
 export interface ChannelInput {
   url?: string;
-  /** Opaque livetv-ref://<sourceId>/<entryId> from ether.livetv.channels(). */
+  /** Opaque livetv-ref://<sourceId>/ch:<id> from ether.livetv.channels(). */
   streamRef?: string;
   name?: string;
   headers?: Record<string, string>;

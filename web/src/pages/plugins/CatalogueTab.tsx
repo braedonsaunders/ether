@@ -96,6 +96,7 @@ export function CatalogueTab({
   const [viewers, setViewers] = useState<number[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [liveTVSources, setLiveTVSources] = useState<string[]>([]);
+  const [liveTVIncludeAdult, setLiveTVIncludeAdult] = useState(false);
   const [operatorHosts, setOperatorHosts] = useState<string[]>([]);
   const [shadow, setShadow] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -237,6 +238,7 @@ export function CatalogueTab({
     setViewers([]);
     setFolders([]);
     setLiveTVSources([]);
+    setLiveTVIncludeAdult(false);
     setOperatorHosts([]);
     setShadow(false);
     setInstallErr(null);
@@ -260,6 +262,7 @@ export function CatalogueTab({
             viewers: preview.needsViewers ? viewers : undefined,
             folders: preview.needsFolders ? folders : undefined,
             livetvSources: preview.needsLiveTVSources ? liveTVSources : undefined,
+            livetvIncludeAdult: preview.needsLiveTVSources ? liveTVIncludeAdult : undefined,
             operatorHosts: preview.needsOperatorHosts ? operatorHosts : undefined,
           },
           shadow,
@@ -755,6 +758,8 @@ export function CatalogueTab({
                   onChangeFolders={setFolders}
                   liveTVSources={liveTVSources}
                   onChangeLiveTVSources={setLiveTVSources}
+                  liveTVIncludeAdult={liveTVIncludeAdult}
+                  onChangeLiveTVIncludeAdult={setLiveTVIncludeAdult}
                   operatorHosts={operatorHosts}
                   pendingOperatorHosts={preview.pendingOperatorHosts}
                   onChangeOperatorHosts={setOperatorHosts}
