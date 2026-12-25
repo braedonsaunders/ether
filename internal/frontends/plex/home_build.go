@@ -153,8 +153,7 @@ func (e *homeEntry) use(ctx context.Context, now homeStamp, clock time.Time) (us
 		// another layout is it waited for then, however long it takes, and for rows that
 		// were not ready at first, if that brings something.
 		switch use.wait = 0; {
-		case !e.opened.again():
-		case e.oldLayout():
+		case e.oldLayout() && e.opened.again():
 			use.wait = homeMaxStale
 		case e.opened.rowsReady():
 			use.wait = homeStoredTime

@@ -152,6 +152,7 @@ func TestFirstPlexHomeAfterAStartHoldsTheLimitsOfNow(t *testing.T) {
 			}
 		}
 	})
+	watched := map[string]bool{} // by the owner
 	gone := map[string]map[int]bool{"owner": {}, "viewer": {}, "limited": {}, "shared": {}} // which films they may not see any more
 	for _, tc := range []struct {
 		name   string
@@ -225,6 +226,9 @@ func TestFirstPlexHomeAfterAStartHoldsTheLimitsOfNow(t *testing.T) {
 				for _, name := range tc.theirs {
 					gone[name][i] = true
 				}
+				if tc.marked != "" {
+					watched[film(i).String()] = true
+				}
 				for _, name := range names {
 					logs.count("")
 					cards, _ := home(t, a, name)
@@ -238,6 +242,18 @@ func TestFirstPlexHomeAfterAStartHoldsTheLimitsOfNow(t *testing.T) {
 					}
 					if want := 12 - len(gone[name]); len(cards) != want {
 						t.Errorf("%s has %d films, want %d", name, len(cards), want)
+					}
+					for _, c := range cards {
+						if c.ViewCount > 0 && (name != "owner" || !watched[c.RatingKey]) {
+							t.Errorf("%s has a tick on %s, which they have not watched", name, c.RatingKey)
+						}
+					}
+					if name == tc.marked {
+						// The tick is on the new Home, which the first opening has begun.
+						if !a.quiesce(ctx, time.Minute) {
+							t.Fatal("the new Home does not get done")
+						}
+						cards, _ = home(t, a, name)
 					}
 					if name == tc.marked && !slices.ContainsFunc(cards, func(c card) bool { return c.RatingKey == film(i).String() && c.ViewCount == 1 }) {
 						t.Errorf("%s does not see that film %d was watched", name, i)
