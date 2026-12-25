@@ -72,10 +72,21 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 	if started != nil {
 		started()
 	}
+	// The last command of the window, when it could not be sent.
+	var unsent error
+	defer func() {
+		if unsent != nil {
+			c.broken = true
+		}
+	}()
 	for i := 0; len(pending) > 0; i++ {
 		c.bodyStarted = false
 		c.firstBody, c.firstBodyMeasured = 0, false
-		if !c.broken && next != nil && len(pending) < depth && ctx.Err() == nil {
+		if unsent != nil && len(pending) == 1 {
+			deliver(i, nil, fmt.Errorf("%w: %w", errPipelineUnanswered, unsent))
+			return
+		}
+		if unsent == nil && !c.broken && next != nil && len(pending) < depth && ctx.Err() == nil {
 			if id, result := next(len(pending)); result != nil {
 				normalized, normalizeErr := normalizeMessageID(id)
 				if normalizeErr != nil {
@@ -85,9 +96,15 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 					writeErr := c.sendBodyTail(ctx, normalized)
 					result(writeErr)
 					if writeErr != nil {
-						c.broken = true
-						fail(i, writeErr)
-						return
+						if ctx.Err() != nil || isTimeoutError(writeErr) {
+							c.broken = true
+							fail(i, writeErr)
+							return
+						}
+						// The peer is gone. It may have answered what was asked
+						// before, and that is read: an article at the front does
+						// not pay for a command behind it.
+						unsent, c.broken = writeErr, false
 					}
 				}
 			}

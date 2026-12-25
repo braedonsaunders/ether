@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1225,6 +1226,77 @@ func TestBodyPipelineRefillsBeforeReadingTail(t *testing.T) {
 	})
 	if delivered != 3 || sent != 1 {
 		t.Fatalf("delivered %d replies, sent %d refills", delivered, sent)
+	}
+}
+
+// closedForWrites is a connection whose peer went away after the first writes: nothing
+// more can be sent, but what the peer had answered is still there to read.
+type closedForWrites struct {
+	net.Conn
+	left atomic.Int32
+}
+
+func (c *closedForWrites) Write(b []byte) (int, error) {
+	if c.left.Add(-1) < 0 {
+		return 0, &net.OpError{Op: "write", Net: "tcp", Err: syscall.ECONNABORTED}
+	}
+	return c.Conn.Write(b)
+}
+
+// A command that can no longer be sent says nothing about the articles asked for before
+// it: their answers count, and only the unsent one is asked for again.
+func TestBodyRefillThatCannotBeSentLeavesEarlierReplies(t *testing.T) {
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		t.Cleanup(func() { client.Close(); server.Close() })
+		go func() {
+			_, _ = io.WriteString(server, "200 ready\r\n")
+			r := bufio.NewReader(server)
+			for range 3 {
+				if _, err := r.ReadString('\n'); err != nil {
+					return
+				}
+			}
+			_, _ = io.WriteString(server, "430 missing\r\n")
+			_, _ = io.WriteString(server, "430 missing\r\n430 missing\r\n")
+		}()
+		c := &closedForWrites{Conn: client}
+		c.left.Store(1) // the window of three commands
+		return c, nil
+	}
+	c, err := Dial(t.Context(), DialOptions{Host: "test", DialContext: dial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var replies []error
+	asked := 0
+	c.bodyPipelineStarted(t.Context(), []string{"first@test", "second@test", "third@test"}, nil, nil, nil, 3, func(int) (string, func(error)) {
+		asked++
+		return fmt.Sprintf("refill%d@test", asked), func(err error) {
+			if err == nil {
+				t.Error("the refill was sent")
+			}
+		}
+	}, nil, nil, func(i int, _ *yenc.Part, err error) {
+		if i != len(replies) {
+			t.Errorf("reply %d after %d", i, len(replies))
+		}
+		replies = append(replies, err)
+	})
+	if len(replies) != 4 || asked != 1 {
+		t.Fatalf("%d replies after %d refills: %v", len(replies), asked, replies)
+	}
+	for i, err := range replies[:3] {
+		if !errors.Is(err, ErrNoSuchArticle) {
+			t.Errorf("article %d got %v instead of its own answer", i+1, err)
+		}
+	}
+	if !errors.Is(replies[3], errPipelineUnanswered) {
+		t.Errorf("the refill got %v", replies[3])
+	}
+	if !c.broken {
+		t.Error("the connection would be used again")
 	}
 }
 
