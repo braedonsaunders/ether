@@ -178,19 +178,51 @@ func TestStartAllowedWhenHiddenFromBrowsing(t *testing.T) {
 	}
 }
 
-// A read that fails is answered as where the rating is asked: a show that cannot be read
-// allows nothing, and asking ends with the play that it is for.
-func TestStartAllowedEndsWithThePlay(t *testing.T) {
-	c, err := catalog.New(store.OpenTest(t), nil, config.Catalog{Language: "en-US"}, quietLog())
-	if err != nil {
-		t.Fatal(err)
+// Who has no rule is asked nothing: a start reads nothing, so it does not fail with the
+// database either.
+func TestStartAllowedWithoutRules(t *testing.T) {
+	db := store.OpenTest(t)
+	open := func() *App {
+		c, err := catalog.New(db, nil, config.Catalog{Language: "en-US"}, quietLog())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &App{catalog: c}
 	}
-	a := &App{catalog: c}
-	title := core.Title{Key: core.EpisodeKey(21, 1, 1), Type: core.TypeEpisode, ShowKey: core.ShowKey(21)}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	rating := frontend.Visibility{Policy: openRules{c}, GetTitle: c.Get}.Playable(ctx, &core.User{ID: 2}, &title)
-	if err := a.startAllowed(ctx, &core.User{ID: 2}, &title); rating || !errors.Is(err, core.ErrNotFound) {
-		t.Errorf("the rating allows it: %v, the rules: %v", rating, err)
+	day := time.Date(2001, 6, 3, 0, 0, 0, 0, time.UTC)
+	film := core.Title{Key: core.MovieKey(11), Type: core.TypeMovie, Title: "Film", Released: day}
+	show := core.Title{Key: core.ShowKey(21), Type: core.TypeShow, Title: "Show", Released: day}
+	episode := core.Title{Key: core.EpisodeKey(21, 1, 1), Type: core.TypeEpisode, Title: "Pilot", ShowKey: show.Key, Season: 1, Episode: 1, Released: day}
+	for _, x := range []core.Title{film, show, episode} {
+		if err := open().catalog.UpsertDetailedTitle(t.Context(), x); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ended, end := context.WithCancel(t.Context())
+	end()
+	for _, rule := range []string{"", "browsing", "everywhere"} {
+		for _, title := range []core.Title{film, episode} {
+			for _, viewer := range []*core.User{{ID: 1, IsOwner: true}, {ID: 2}, {ID: 5, AllowedLibraries: []core.LibraryID{core.LibraryMovies, core.LibraryShows}}} {
+				a := open() // has read no title yet
+				if rule != "" {
+					hidden := []core.LibraryExclusion{hideGenre("movie", "Horror"), hideGenre("show", "Horror")}
+					for i := range hidden {
+						hidden[i].Scope = map[string]string{"browsing": "discovery"}[rule]
+					}
+					if err := a.catalog.SetLibraryPolicies(t.Context(), catalog.LibraryPolicies{MovieRules: hidden[:1], ShowRules: hidden[1:]}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				ctx, stats := store.WithQueryStats(ended)
+				err := a.startAllowed(ctx, viewer, &title)
+				if rule != "everywhere" && (err != nil || stats.Queries() != 0) {
+					t.Errorf("rule %q, viewer %d, %d: %v after %d statements", rule, viewer.ID, title.Key, err, stats.Queries())
+				}
+				ctx, stats = store.WithQueryStats(t.Context())
+				if err := a.startAllowed(ctx, viewer, &title); rule == "everywhere" && title.ShowKey != 0 && (err != nil && viewer.ID != 5 || stats.Queries() == 0) {
+					t.Errorf("with a rule, viewer %d, %d: %v after %d statements", viewer.ID, title.Key, err, stats.Queries())
+				}
+			}
+		}
 	}
 }
