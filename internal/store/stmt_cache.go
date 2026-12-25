@@ -139,6 +139,10 @@ type sqliteConn struct {
 	// sessionReady records that the registered SQLite session setups
 	// have installed their connection-local state on inner.
 	sessionReady bool
+	// sessionTried records that they ran without an error at sessionVersion,
+	// the file's schema version, though something they need was missing then.
+	sessionTried   bool
+	sessionVersion int64
 	// setupWarned records that a commit work's setup failed on this
 	// connection and was logged; retries are not logged again.
 	setupWarned bool

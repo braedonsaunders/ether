@@ -76,18 +76,20 @@ func (s sqliteDriverSession) QueryBoolContext(ctx context.Context, query string)
 // a later checkout retries. Commit work (SQLiteCommitWork) is the one
 // thing that depends on its setup: a connection without it leaves its keys
 // in the work's durable queue, and a connection that has it hands them to
-// the work's repair.
-func runSQLiteSessionSetups(ctx context.Context, conn driver.Conn) bool {
+// the work's repair. failed reports an error, as opposed to a schema that lacks
+// something.
+func runSQLiteSessionSetups(ctx context.Context, conn driver.Conn) (allReady, failed bool) {
 	sqliteSessionSetups.Lock()
 	fns := append([]SQLiteSessionSetup(nil), sqliteSessionSetups.fns...)
 	sqliteSessionSetups.Unlock()
 	session := sqliteDriverSession{conn: conn}
-	allReady := true
+	allReady = true
 	for _, setup := range fns {
 		ready, err := setup(ctx, session)
 		if err != nil || !ready {
 			allReady = false
 		}
+		failed = failed || err != nil
 	}
-	return allReady
+	return allReady, failed
 }
