@@ -157,7 +157,7 @@ func (c *Catalog) catalogueRatingRanks(q core.BrowseQuery, typ core.MediaType, f
 				SQL:  "SELECT t.key AS rating_key, " + value + " AS sort_value, t.sort_title" + from + " AND t.rating" + op + "0",
 				Args: args,
 			},
-			order: order,
+			order: order, typ: typ,
 		})
 	}
 	return ranks

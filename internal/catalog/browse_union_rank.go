@@ -23,6 +23,8 @@ type titleUnionPlan struct {
 	hasPlugins             bool
 	collections            []int64
 	clock                  titleUnionClock
+	scopes                 titleUnionScopes
+	now                    int64
 }
 
 type titleUnionCountScope struct {
@@ -35,6 +37,7 @@ type titleUnionSource struct {
 	core.TitleBrowseRank
 	partsOnly bool
 	order     string
+	typ       core.MediaType // set when it holds the catalogue's titles of one type
 }
 
 func newTitleUnionPlan(catalogue core.TitleBrowseRank, plugins []core.TitleBrowseRank) titleUnionPlan {
@@ -111,6 +114,10 @@ func (c *Catalog) countTitleUnion(ctx context.Context, plan titleUnionPlan) (int
 }
 
 func (c *Catalog) titleUnionTotal(ctx context.Context, plan titleUnionPlan, bounded bool) (int, bool, error) {
+	plan, err := c.labelledTitleUnion(ctx, plan, nil)
+	if err != nil {
+		return 0, false, err
+	}
 	parts := make([]string, 0, len(plan.sources))
 	var args []any
 	useNativeTallies := len(plan.nativeCounts) > 0
@@ -170,8 +177,11 @@ func (c *Catalog) titleUnionTotal(ctx context.Context, plan titleUnionPlan, boun
 	if len(parts) == 0 {
 		return nativeTotal, true, nil
 	}
-	var total int
-	err := c.db.QueryRowContext(ctx, "SELECT "+strings.Join(parts, " + ")+" AS title_union_total", args...).Scan(&total)
+	total, err := readSQLiteMovieLabels("SELECT "+strings.Join(parts, " + ")+" AS title_union_total", func(query string) (int, error) {
+		var total int
+		err := c.db.QueryRowContext(ctx, query, args...).Scan(&total)
+		return total, err
+	})
 	return nativeTotal + total, !bounded || total <= itemTotalCap, err
 }
 
@@ -183,6 +193,10 @@ type titleUnionRow struct {
 }
 
 func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q core.BrowseQuery, total int, after *titleUnionRow) ([]titleUnionRow, error) {
+	plan, err := c.labelledTitleUnion(ctx, plan, &q)
+	if err != nil {
+		return nil, err
+	}
 	direction, ties := " ASC", ", rating_key ASC"
 	if q.Desc && q.Sort != core.SortEpisodeSequence {
 		direction = " DESC"
@@ -258,8 +272,10 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 	}
 	ranks := strings.Join(parts, " UNION ALL ")
 	from := " FROM (" + ranks + ") ranked"
-	rows, err := c.db.QueryContext(ctx, "SELECT rating_key, "+viewed+", sort_value, sort_title"+from+order+
-		" LIMIT ? OFFSET ?", append(args, q.Limit, offset)...)
+	args = append(args, q.Limit, offset)
+	rows, err := readSQLiteMovieLabels("SELECT rating_key, "+viewed+", sort_value, sort_title"+from+order+" LIMIT ? OFFSET ?", func(query string) (*sql.Rows, error) {
+		return c.db.QueryContext(ctx, query, args...)
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -40,6 +40,7 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 	predicates := make([]string, 0, len(filters))
 	var args []any
 	var countScopes []titleUnionCountScope
+	union := titleUnionScopes{filters: filters, person: person}
 	var ratingScopes []titleUnionCountScope
 	var releaseScopes []titleUnionCountScope
 	ratingOrder := q.Sort == core.SortRating && !q.SortLastViewed && len(q.SecondarySorts) == 0 && len(q.SortTerms) == 0
@@ -76,6 +77,7 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 		}
 		predicates = append(predicates, "("+where+")")
 		args = append(args, values...)
+		union.scopes = append(union.scopes, titleUnionCountScope{f, where, values})
 		if ratingOrder {
 			ratingScopes = append(ratingScopes, titleUnionCountScope{f, where, values})
 		}
@@ -86,7 +88,7 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 			if person != 0 {
 				// A tally scope has its own predicate outside the union.
 				where += " AND " + browsePersonSQL
-				values = append(values, person)
+				values = append(slices.Clone(values), person)
 			}
 			countScopes = append(countScopes, titleUnionCountScope{f, where, values})
 			types[f.Type] = true
@@ -114,6 +116,7 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 			}
 		}
 		plan := newTitleUnionPlan(catalogueRank, pluginRanks)
+		plan.scopes, plan.now = union, now.Unix()
 		if len(countScopes) == len(filters) {
 			plan.nativeCounts = countScopes
 		}
@@ -121,7 +124,7 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 			plan.moviePopularityWhere = where
 		}
 		if q.Sort == core.SortAdded && catalogueRank.SQL != "" {
-			plan.nativeRanks = c.catalogueAddedRanks(q, where, args, filters, now)
+			plan.nativeRanks = c.catalogueAddedRanks(q, union, now)
 		}
 		if len(ratingScopes) > 0 {
 			c.planTitleUnionRating(ctx, q, &plan, ratingScopes, filters, person, countIndex)
@@ -275,7 +278,7 @@ func (c *Catalog) catalogueTitleRank(q core.BrowseQuery, scope string, args []an
 	}
 }
 
-func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, where string, args []any, filters []core.Filter, now time.Time) []titleUnionSource {
+func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, union titleUnionScopes, now time.Time) []titleUnionSource {
 	// Repair the rank of episodes that aired after the projection cursor,
 	// without recomputing the latest episode for every show in the listing.
 	// The exception list deduplicates the shows reached by the date range.
@@ -286,7 +289,8 @@ func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, where string, args []a
 		" WHERE a.id=1 AND " + pendingEpisode + " AND e.released_ts>=a.ts AND e.released_ts<=?"
 	var ranks []titleUnionSource
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
-		if !slices.ContainsFunc(filters, func(f core.Filter) bool { return f.Type == "" || f.Type == typ }) {
+		where, args := union.typeScope(typ)
+		if where == "" {
 			continue
 		}
 		col, known, index := "t.released_ts", "t.release_known=1", "catalog_titles_union_movie_added"
@@ -296,7 +300,7 @@ func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, where string, args []a
 		if !q.Desc {
 			index += "_asc"
 		}
-		typeWhere := where + " AND t.type='" + string(typ) + "'"
+		typeWhere := " WHERE " + where
 		prefix := "SELECT t.key AS rating_key, "
 		projection := " AS sort_value, t.sort_title FROM catalog_titles t"
 		plain := prefix + col + projection + c.indexedBy(index) + typeWhere + " AND " + known + " AND " + col + "<=?"
@@ -339,8 +343,8 @@ func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, where string, args []a
 		exceptionFrom := " AS sort_value, t.sort_title FROM (SELECT DISTINCT key FROM (" + keys + ") exception_candidates) exception_keys" + join
 		exceptionArgs = append(append(exceptionArgs, keyArgs...), args...)
 		ranks = append(ranks,
-			titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: plain, Args: plainArgs}},
-			titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: prefix + exceptionValue + exceptionFrom + typeWhere, Args: exceptionArgs}},
+			titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: plain, Args: plainArgs}, typ: typ},
+			titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: prefix + exceptionValue + exceptionFrom + typeWhere, Args: exceptionArgs}, typ: typ},
 		)
 	}
 	return ranks
