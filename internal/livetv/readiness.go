@@ -91,7 +91,7 @@ func (s *Service) readinessLoop() {
 				missing := s.virtualGuide.entries[c.ID] == nil
 				s.virtualGuide.mu.RUnlock()
 				if missing {
-					if _, err := s.withVirtualGuide(s.serviceContext(), []Channel{c}); err != nil {
+					if _, err := s.withVirtualGuide(ForBackgroundGuide(s.serviceContext()), []Channel{c}); err != nil {
 						continue
 					}
 				}

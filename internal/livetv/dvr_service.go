@@ -153,7 +153,7 @@ func (s *Service) dvrLoop() {
 		if planned.IsZero() || now.Sub(planned) >= dvrPlanEvery {
 			planned = now
 			steps("dvrPlan", func() {
-				if _, err := d.planner.Run(ctx); err != nil && ctx.Err() == nil {
+				if _, err := d.planner.Run(ForBackgroundGuide(ctx)); err != nil && ctx.Err() == nil {
 					s.logger().Warn("dvr plan incomplete", "error", err)
 				}
 			})
