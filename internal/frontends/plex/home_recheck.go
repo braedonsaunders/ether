@@ -588,9 +588,7 @@ func (s *Server) airingsOver(ctx context.Context, u *frontend.User, airings []ho
 // Each of them can hold thousands of titles, which need not be read for that: those on the
 // screen are asked for themselves. One that is not among them has to be read.
 func (s *Server) collectionHeaders(ctx context.Context, u *frontend.User, names map[frontend.RatingKey]string) map[frontend.RatingKey]frontend.Collection {
-	source, ok := s.collections().(interface {
-		CollectionNames(context.Context, *frontend.User, []frontend.RatingKey) (map[frontend.RatingKey]frontend.Collection, error)
-	})
+	source, ok := s.collections().(frontend.CollectionNamer)
 	if !ok || len(names) == 0 {
 		return nil
 	}

@@ -151,7 +151,7 @@ func (e *homeEntry) use(ctx context.Context, now homeStamp, clock time.Time) (us
 		// Nobody can have seen a newer one, so its age alone is no reason to wait. What
 		// the viewer has done since is on a new one only, and that is mostly quicker.
 		use.wait = 0
-		if changedAny(changed, ownHomeInputs) || changedAny(changed, watchedInputs) {
+		if changedAny(changed, ownHomeInputs) || changedAny(changed, watchedInputs) || e.rowsReady() {
 			use.wait = homeStoredTime
 		}
 	}

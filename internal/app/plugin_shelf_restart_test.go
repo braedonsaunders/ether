@@ -220,8 +220,9 @@ func TestPluginShelfRestartAcrossClientRoutes(t *testing.T) {
 		t.Helper()
 		status, body, headers := call(a, c)
 		partial := headers.Get("X-Ether-Home-Partial")
-		if c.name == "Plex" && stage == "first request after restart" && (partial != "1" || headers.Get("Cache-Control") != "no-store") {
-			t.Errorf("first Plex Home lost refresh headers: %v", headers)
+		// It is the whole Home of before the restart. The new film is on the next one.
+		if c.name == "Plex" && stage == "first request after restart" && partial != "" {
+			t.Errorf("the saved Plex Home has refresh headers: %v", headers)
 		}
 		if c.name == "Plex" && stage == "after ordinary Home work" && partial != "" {
 			t.Errorf("finished Plex Home still has refresh headers: %v", headers)

@@ -116,9 +116,10 @@ type homeEntry struct {
 	tmpl        *http.Request // the latest request of this shape, detached
 	pr          Request
 	queued      bool
-	flight      *homeWork // the build behind a response
-	saved       bool      // it is from before the start (home_saved.go)
-	savedRights string    // the settings, libraries and limits it was built with
+	flight      *homeWork      // the build behind a response
+	saved       bool           // it is from before the start (home_saved.go)
+	short       *atomic.Uint64 // of a saved one: when a new one could not take its place (noteShort)
+	savedRights string         // the settings, libraries and limits it was built with
 	savedLayout string
 }
 
@@ -881,10 +882,13 @@ func (s *Server) refreshHome(key string) {
 	entry := homeEntry{key: key, route: e.route, generation: c.generation, scope: e.scope, build: e.build, flight: flight, tmpl: e.tmpl, pr: e.pr, smallHost: e.smallHost}
 	prc := e.pr
 	c.mu.Unlock()
+	begun := frontend.HomeWorkEpoch()
 	defer func() {
 		c.mu.Lock()
 		if cur := c.entries[key]; cur != nil && cur.flight == flight {
-			cur.flight = nil
+			if cur.flight = nil; cur == e {
+				e.noteShort(begun)
+			}
 		}
 		c.mu.Unlock()
 	}()

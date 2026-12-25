@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -241,7 +242,7 @@ func (s *Server) savedHomeEntry(r *http.Request, pr *Request, shape homeShape, n
 	if now.titles != "" {
 		hard.titles = "saved" // every title is asked for again
 	}
-	e := &homeEntry{key: shape.key, route: shape.route, build: shape.build, hard: hard, saved: true, body: body, gz: gzipBody(body), offset: saved.Offset, total: saved.Total,
+	e := &homeEntry{key: shape.key, route: shape.route, build: shape.build, hard: hard, saved: true, short: new(atomic.Uint64), body: body, gz: gzipBody(body), offset: saved.Offset, total: saved.Total,
 		builtAt: saved.BuiltAt, usedAt: time.Now(), until: saved.Until, outcome: homeComplete, pluginItems: saved.KindItems, rows: saved.Rows, warm: saved.Warm, section: saved.Section,
 		scope: frontend.SectionHubScopeFrom(ctx), smallHost: frontend.SmallHostHomeRead(ctx), savedRights: saved.Rights, savedLayout: saved.Layout,
 		shows: homeShows{titles: saved.Shows.Titles, collections: saved.Shows.Collections, cards: saved.Shows.Cards, named: saved.Shows.Named,
@@ -257,6 +258,24 @@ func (s *Server) savedHomeEntry(r *http.Request, pr *Request, shape homeShape, n
 		return nil
 	}
 	return e
+}
+
+// noteShort remembers that the screen built behind a saved one since epoch could not take
+// its place: some of its rows were still being made.
+func (e *homeEntry) noteShort(epoch uint64) {
+	if e.short != nil {
+		e.short.Store(epoch + 1)
+	}
+}
+
+// rowsReady reports that more of them are there now. Whoever opens Home then waits for the
+// new screen: the saved one has been shown already.
+func (e *homeEntry) rowsReady() bool {
+	if e.short == nil {
+		return false
+	}
+	since := e.short.Load()
+	return since != 0 && since != frontend.HomeWorkEpoch()+1
 }
 
 func unpackHome(raw []byte) ([]byte, error) {
