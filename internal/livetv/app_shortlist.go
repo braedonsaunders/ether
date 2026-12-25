@@ -45,6 +45,9 @@ func (s *Service) loadShortlist(ctx context.Context, key appAudience) *keptShort
 	if s.o.Offers == nil {
 		return nil
 	}
+	// The page does without it when the database is slow.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	saved, err := s.o.Offers.LoadLiveOffers(ctx, shortlistName(key.app), []int64{key.user})
 	if err != nil {
 		s.o.Logger.Debug("read the kept Live TV shortlist", "err", err)
