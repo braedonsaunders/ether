@@ -184,9 +184,9 @@ jobs:
         run: bash scripts/ci/checks.sh summary
 
   beta-preflight:
-    name: Beta build and functional smoke
+    name: Build and functional smoke
     needs: changes
-    if: github.event_name == 'push' && github.ref == 'refs/heads/beta' && needs.changes.outputs.code == 'true'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/beta' || startsWith(github.ref, 'refs/heads/stable/')) && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -1741,12 +1741,12 @@ jobs:
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
           # What may be skipped: everything for a documentation-only pull request;
-          # the preflight anywhere but on beta; the small run's jobs in a whole run,
+          # the preflight anywhere but on beta and stable/X.Y.Z; the small run's jobs in a whole run,
           # and the whole run's in a small one.
           bad=$(jq -er --arg jobs "$REQUIRED_JOBS" --arg event "$GITHUB_EVENT_NAME" --arg ref "$GITHUB_REF" '
             . as $needs | .changes.outputs.code as $code | .changes.outputs.full as $full |
             ($event == "pull_request" and $needs.changes.result == "success" and $code == "false") as $docs |
-            ($event == "push" and $ref == "refs/heads/beta") as $beta |
+            ($event == "push" and ($ref == "refs/heads/beta" or ($ref | startswith("refs/heads/stable/")))) as $line |
             ($event == "pull_request" and $full == "false") as $small |
             ["go-once", "go-changed"] as $of_small |
             ["go", "postgres", "performance", "route-sweep-plan", "route-sweep", "route-sweep-pg", "route-sweep-sqlite-fixtures", "route-sweep-pg-fixtures", "route-sweep-report"] as $of_whole |
@@ -1754,7 +1754,7 @@ jobs:
                else "changes (failed or missing decision)" end),
               ((($jobs | split(" ")) + ($needs | keys - ["changes"]) | unique)[] |
                . as $job | ($needs[$job].result // "missing") as $result |
-               ($docs or ($job == "beta-preflight" and ($beta | not)) or
+               ($docs or ($job == "beta-preflight" and ($line | not)) or
                  ($small and ($of_whole | index($job))) or (($small | not) and ($of_small | index($job)))) as $may_skip |
                select($result != "success" and ($result != "skipped" or ($may_skip | not))) |
                "\($job) (\($result))") ] | join(", ")
