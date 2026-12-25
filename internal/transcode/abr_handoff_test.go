@@ -75,6 +75,11 @@ func TestABRRungHandoff(t *testing.T) {
 			if fr.startCount() != before+1 {
 				t.Fatalf("switch start count %d -> %d", before, fr.startCount())
 			}
+			// The old encoder ends by itself after five seconds. Here only the
+			// replacement's first piece may end it.
+			s.mu.Lock()
+			s.handoffAt = time.Now().Add(time.Hour)
+			s.mu.Unlock()
 			if tc.accel == AccelNone && old.wasKilled() {
 				t.Fatal("software rendition killed before replacement produced requested segment")
 			}
