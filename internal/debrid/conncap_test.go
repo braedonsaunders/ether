@@ -2,9 +2,11 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +14,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 func TestConnCapNeverExceedsHostLimit(t *testing.T) {
@@ -69,6 +73,53 @@ func TestConnCapNeverExceedsHostLimit(t *testing.T) {
 	if n := limit.inUse(srv.Listener.Addr().String()); n != 0 {
 		t.Fatalf("connections still counted after close: %d", n)
 	}
+}
+
+// Through a proxy every connection goes to the same address. It is still the host
+// behind it that counts them, so each one has its own limit.
+func TestConnCapCountsTheHostBehindAProxy(t *testing.T) {
+	previous := egress.Current()
+	t.Cleanup(func() { egress.Set(previous) })
+	egress.Set(egress.Policy{Enabled: true, Debrid: true, Proxy: &url.URL{Scheme: "socks5h", Host: "proxy.example:1080"}})
+	limit := newConnCap(1)
+	dialed, stop := make(chan string, 2), make(chan struct{})
+	tr := egress.Transport(egress.CapDebrid)
+	tr.DialContext = limit.wrap(func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed <- addr
+		<-stop
+		return nil, errors.New("no network in this test")
+	})
+	client := (&safefetch.Guard{RequireProxyDNSOrigin: true}).Client(&http.Client{Transport: tr})
+	var requests sync.WaitGroup
+	for _, target := range []string{"https://one.example/film", "https://two.example/film"} {
+		req, err := http.NewRequestWithContext(safefetch.WithProxyDNSOrigin(t.Context(), target), http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requests.Go(func() {
+			if resp, err := client.Do(req); err == nil {
+				resp.Body.Close()
+				t.Error("a request without a network was answered")
+			}
+		})
+	}
+	for range 2 {
+		select {
+		case addr := <-dialed:
+			if addr != "proxy.example:1080" {
+				t.Errorf("dialed %s, not the proxy", addr)
+			}
+		case <-time.After(time.Minute):
+			t.Error("one host waits for the connections of another one")
+		}
+	}
+	for _, host := range []string{"one.example:443", "two.example:443"} {
+		if n := limit.inUse(host); n != 1 {
+			t.Errorf("%d connections counted for %s", n, host)
+		}
+	}
+	close(stop)
+	requests.Wait()
 }
 
 func TestConnCapDialHonorsContext(t *testing.T) {

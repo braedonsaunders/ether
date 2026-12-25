@@ -327,6 +327,7 @@ type routeDecision struct {
 	ip            netip.Addr
 	ips           []netip.Addr
 	host          string // original hostname (no port)
+	port          string
 	targetAddr    string // validated IP:port
 	poolAddr      string // direct pool key, including hostname and address set
 }
@@ -344,12 +345,12 @@ func UsesProxy(ctx context.Context) bool {
 	return ok && dec.proxy != nil
 }
 
-// OriginalDialAddress returns the hostname and port for a direct guarded
-// dial. Connection accounting can use this key while dialing the pinned IP.
+// OriginalDialAddress returns the hostname and port that a guarded dial is for.
+// Connection accounting can use this key while the pinned IP is dialed, or a proxy:
+// it is the host behind the proxy that counts its connections, not the proxy.
 func OriginalDialAddress(ctx context.Context, addr string) string {
-	if dec, ok := decisionFromContext(ctx); ok && dec.proxy == nil {
-		_, port, _ := net.SplitHostPort(dec.targetAddr)
-		return net.JoinHostPort(dec.host, port)
+	if dec, ok := decisionFromContext(ctx); ok {
+		return net.JoinHostPort(dec.host, dec.port)
 	}
 	return addr
 }
@@ -1021,6 +1022,7 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		ip:            ip,
 		ips:           ips,
 		host:          req.URL.Hostname(),
+		port:          port,
 		targetAddr:    net.JoinHostPort(ip.String(), port),
 	}
 	bound := req.Clone(context.WithValue(ctx, routeDecisionKey{}, dec))

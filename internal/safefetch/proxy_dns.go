@@ -86,7 +86,7 @@ func (p policyTransport) roundTripWithProxyDNS(req *http.Request, proxy *url.URL
 		}
 		return nil, err
 	}
-	dec := &routeDecision{trusted: p.trusted, proxy: proxy, host: req.URL.Hostname()}
+	dec := &routeDecision{trusted: p.trusted, proxy: proxy, host: req.URL.Hostname(), port: urlDefaultPort(req.URL)}
 	bound := req.Clone(context.WithValue(req.Context(), routeDecisionKey{}, dec))
 	// net/http uses Request.Host for the HTTP proxy request URI. Bind that
 	// field to the same hostname checked above so it cannot select a second
