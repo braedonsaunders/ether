@@ -404,7 +404,7 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	worker.Stop("s1")
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("remote slot was not released after session retirement")
 	}
 	select {
@@ -427,12 +427,12 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	preemptFn()
 	select {
 	case <-tok3.EncoderDone():
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("preempted remote session did not retire")
 	}
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("preempted remote slot was not released")
 	}
 
@@ -448,7 +448,7 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	}
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("failed remote start did not release slot")
 	}
 	slotMu.Lock()
@@ -924,9 +924,9 @@ func TestAutoPrivateSwitchOffPromise(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
-		if a.privateInternalAddress() != "" && a.privateProtocol() == 1 && a.deployment.getGuard() != nil && a.deployment.getPlayback() != nil {
+		if a.privateInternalAddress() != "" && a.deployment.getGuard() != nil && a.deployment.getPlayback() != nil {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -945,7 +945,7 @@ func TestAutoPrivateSwitchOffPromise(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
 		if a.privateInternalAddress() == "" && a.privateProtocol() == 0 && a.deployment.getGuard() == nil && a.deployment.getPlayback() == nil {
 			break

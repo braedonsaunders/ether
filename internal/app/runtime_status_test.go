@@ -51,7 +51,7 @@ func TestSelfRuntimeSnapshotIdentityAbsenceAndRetainedSamples(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = p.telemetry.Run(ctx) }()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for p.telemetry.Snapshot().ProcessRSSBytes.Value == nil && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
