@@ -503,11 +503,14 @@ func (s *Store) lockLossesOf(ctx context.Context, keeps []episodeKeep) error {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok || len(keeps) == 0 {
 		return err
 	}
-	ids := make([]any, len(keeps))
+	ids := make([]int64, len(keeps))
 	for i, k := range keeps {
 		ids[i] = k.id
 	}
-	_, err := s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id IN (`+marks(len(ids))+`)`, ids...)
+	ids, err := s.allRows(ctx, ids)
+	if err == nil {
+		_, err = s.lockIDs(ctx, `SELECT id FROM keep_losses WHERE ended IS NULL AND keep_id IN (`+marks(len(ids))+`)`, anys(ids)...)
+	}
 	return err
 }
 

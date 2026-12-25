@@ -46,6 +46,7 @@ var keptErrors = []struct {
 	{[]error{errKeptSet}, http.StatusConflict, "changed", "What this account reports has changed since the list was loaded. Load it again."},
 	{[]error{errKeptShow}, http.StatusBadRequest, "kind_not_supported", "This is only possible for a show."},
 	{[]error{errKeptEdited}, http.StatusConflict, "changed", "This show was changed since it was loaded. Load it again."},
+	{[]error{keep.ErrProfileGone}, http.StatusConflict, "profile_gone", "The library profile this title is kept with is not there any more. Choose another one for it under Releases, Profiles."},
 	{[]error{keep.ErrNoProfile}, http.StatusBadRequest, "invalid_request", "There is no library profile of that name."},
 	{[]error{keep.ErrNotLoaded}, http.StatusConflict, "not_loaded", "The episodes of this show are not known just now, so nothing can be taken away. Try again later."},
 	{[]error{keep.ErrNotCatalogued}, http.StatusNotFound, "not_found", "That show is not in the catalogue."},
@@ -137,6 +138,8 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 		out, err = h.keptSeasonCandidates(r, p)
 	case path == "/api/kept/{key}/pick":
 		out, err = h.keptPick(r, p)
+	case path == "/api/kept/profiles":
+		out, err = h.keptProfiles(r, p)
 	case path == "/api/kept/confirm-loss":
 		out, err = h.keptConfirmLoss(r, p)
 	case read:
@@ -413,7 +416,13 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if out["attentionLists"] = asks; asks > 0 && out["attention"] != nil {
+	out["attentionLists"] = asks
+	gone, err := s.Store.ProfilesGone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out["attentionProfiles"] = len(gone)
+	if asks+len(gone) > 0 && out["attention"] != nil {
 		out["attention"] = true
 	}
 	return out, nil
@@ -446,6 +455,11 @@ func (h *Handler) keptList(r *http.Request, p keep.Principal, limit int, details
 		return nil, err
 	}
 	out["attentionLists"] = asks
+	gone, err := h.deps.Kept.Store.ProfilesGone(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	out["attentionProfiles"] = len(gone)
 	accounts, frozen := h.keptAccounts(), []any{}
 	for _, a := range list.Frozen {
 		account := map[string]any{"service": accounts[a.ProviderID][1], "missing": a.Missing, "failed": a.Failed}
@@ -498,7 +512,7 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 				service = accounts[keep.UsenetProvider][1]
 			}
 		}
-		for name, v := range map[string]string{"account": e.Account, "accountName": accounts[e.Account][0], "service": service, "result": e.Result, "attempt": e.Attempt} {
+		for name, v := range map[string]string{"account": e.Account, "accountName": accounts[e.Account][0], "service": service, "result": e.Result, "attempt": e.Attempt, "version": e.Version} {
 			if v != "" {
 				m[name] = v
 			}
@@ -520,8 +534,18 @@ func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.Ra
 		}
 		if e.Event == keep.EventSearched {
 			m["found"] = e.Detail.Found
+			if e.Detail.Missing {
+				m["sourceMissing"] = true
+			}
 			if out["search"] == nil {
-				out["search"] = map[string]any{"at": m["at"], "found": e.Detail.Found, "result": e.Result}
+				search := map[string]any{"at": m["at"], "found": e.Detail.Found, "result": e.Result}
+				if e.Detail.Missing {
+					search["sourceMissing"] = true
+				}
+				if e.Version != "" {
+					search["version"] = e.Version
+				}
+				out["search"] = search
 			}
 		}
 		if e.Event == keep.EventSeasonSearched || e.Event == keep.EventSeasonLead {
@@ -625,6 +649,9 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 		titles := []any{}
 		for _, row := range k.Rows {
 			title := keptRow(row, details, accounts)
+			if row.Version != "" {
+				title["version"], title["profile"] = row.Version, row.Profile
+			}
 			if t, ok := names[row.TitleKey]; ok && row.TitleKey != k.TitleKey { // an episode under its show
 				title["title"], title["season"], title["episode"] = t.Title, t.Season, t.Episode
 			}
@@ -633,7 +660,7 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 				keptTime(wait, "date", w.Date)
 				title["homeRelease"] = wait
 			}
-			if m, ok := media[keep.MediaKey{KeepID: k.ID, TitleKey: row.TitleKey}]; ok {
+			if m, ok := media[keep.MediaKey{KeepID: row.KeepID, TitleKey: row.TitleKey}]; ok {
 				title["media"] = keptMedia(m, one)
 			}
 			if one {
@@ -652,9 +679,15 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 					title["upgrade"] = upgrade
 				}
 			}
+			if nobody := h.deps.Kept.NoSources; nobody != nil && (row.State == keep.State{Kind: keep.NotHeld, Detail: keep.NoRelease}) && nobody(cmp.Or(row.Profile, k.Profile)) {
+				title["noSources"] = true
+			}
 			titles = append(titles, title)
 		}
 		entry["titles"] = titles
+		if k.Sum == nil && len(k.Rows) > 1 {
+			entry["versions"] = map[string]any{"ready": k.ReadyVersions(), "of": len(k.Rows), "status": k.Lead().Status().String()}
+		}
 		entries = append(entries, entry)
 	}
 	return map[string]any{"keeps": entries, "batches": batches}
@@ -729,8 +762,10 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	}
 	// A timed wait has a next run. A title stopped at the file selection of
 	// its add goes on when the add ends at the latest. Any other passive
-	// wait and "no release found" have no time.
-	if j != nil && j.Status == keep.JobParked && j.Park == "" && j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff {
+	// wait and "no release found" have no time, unless a source was missing and the
+	// title is looked at once more for that.
+	again := j != nil && j.LooksAgain()
+	if j != nil && j.Status == keep.JobParked && j.Park == "" && (again || j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff) {
 		due := j.WaitUntil
 		if j.RetryAt.After(due) {
 			due = j.RetryAt
@@ -808,6 +843,9 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 			if v != "" {
 				job[name] = v
 			}
+		}
+		if again {
+			job["sourceMissing"] = true
 		}
 		keptTime(job, "waitingSince", j.WaitingSince)
 		keptTime(job, "updatedAt", j.UpdatedAt)

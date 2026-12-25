@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -32,16 +33,29 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 	if rel.Target != nil && rel.TitleIDs == (core.IDs{}) {
 		rel.TitleIDs = rel.Target.ReportedIDs
 	}
+	rel.Indexer = cmp.Or(rel.Indexer, s.indexerName(rel.IndexerID))
 	rel = askedAsPack(rel)
 	core.NotePrivate(ctx, []core.Release{rel})
 	said := map[string]core.Release{rel.TorrentInfoHash(): rel}
 	rows, err := s.rankForKeep(ctx, t, profile, nil, normalizedRows, said, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		return normalizedRows(search, []core.Release{rel}), func() error { return nil }
 	})
-	if pinned && err == core.ErrSourceUnavailable && !core.SearchCoverageFrom(ctx).MissingEvidence() {
+	if pinned && err == core.ErrKeepUnranked && !core.SearchCoverageFrom(ctx).MissingEvidence() {
 		return nil, nil // the pinned one is this release, and does not fit
 	}
 	return rows, err
+}
+
+// indexerName is what the enabled indexer id is called, by which rules know it.
+func (s *Service) indexerName(id string) string {
+	if dir, ok := s.indexer.(core.IndexerDirectory); ok {
+		for _, ix := range dir.EnabledIndexers() {
+			if ix.IndexerID == id {
+				return ix.Indexer
+			}
+		}
+	}
+	return ""
 }
 
 // sameOffer reports that two releases are one: the same torrent, or what one indexer
@@ -121,9 +135,18 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	if _, ok := s.KeepSeason(t); !ok && t.Type != core.TypeMovie {
 		return nil, core.ErrNotFound
 	}
-	if p, ok := core.FindProfile(s.qualityCfg().Profiles, e.Profile); ok && usesPluginRanking(p) {
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, e.Profile)
+	if ok && usesPluginRanking(p) {
 		return nil, errPluginRanking
 	}
+	pin, pinned := s.PinFor(t.Key)
+	pinned = pinned && !pin.Fallback
+	// Two feeds can list one torrent, and one of them may be left out. The pinned
+	// release may come from any.
+	rule := s.sourceRule(p, true)
+	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool {
+		return !rule.takes(r) && !(pinned && r.TorrentInfoHash() != "" && r.TorrentInfoHash() == pin.Release.TorrentInfoHash())
+	})
 	brought := map[string]core.Release{}
 	for _, r := range rows {
 		hash := r.TorrentInfoHash()
@@ -131,7 +154,7 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 			brought[hash] = r
 		}
 	}
-	if pin, ok := s.PinFor(t.Key); ok && !pin.Fallback {
+	if pinned {
 		if _, ok := brought[pin.Release.TorrentInfoHash()]; !ok {
 			review.Strict = true
 			return nil, nil // it chooses another
@@ -141,7 +164,7 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	defer stop()
 	ctx, coverage := core.WithSearchCoverage(core.WithHomeSince(ctx, e.HomeSince))
 	ranked, err := s.rankSeasonRows(ctx, t, e.Profile, review, nil, brought, func() ([]core.Release, error) { return rows, nil })
-	if review.Strict && err == core.ErrSourceUnavailable && !coverage.MissingEvidence() {
+	if review.Strict && err == core.ErrKeepUnranked && !coverage.MissingEvidence() {
 		return nil, nil // the pinned one is among them, and does not fit
 	}
 	// The pin can be another by now.

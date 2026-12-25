@@ -38,12 +38,17 @@ func (w *openWorld) exec(query string, args ...any) {
 	must(w.db.ExecContext(w.t.Context(), query, args...))
 }
 
-// kept keeps a title without a copy.
+// kept keeps a title without a copy. In another slot it is a further version of a title that
+// is kept, whose reasons it has none of.
 func (w *openWorld) kept(key core.RatingKey, slot string) int64 {
 	w.t.Helper()
 	w.n++
 	w.exec(`INSERT INTO keep_titles(id,title_key,slot,created_at,updated_at) VALUES(?,?,?,0,0)`, w.n, key, slot)
-	w.exec(`INSERT INTO keep_reasons(keep_id,reason,created_at) VALUES(?,'owner',0)`, w.n)
+	if slot == AutoSlot {
+		w.exec(`INSERT INTO keep_reasons(keep_id,reason,created_at) VALUES(?,'owner',0)`, w.n)
+	} else {
+		w.exec(`UPDATE keep_titles SET version_of=(SELECT f.id FROM keep_titles f WHERE f.title_key=? AND f.slot=?) WHERE id=?`, key, AutoSlot, w.n)
+	}
 	w.exec(`INSERT INTO keep_bindings(keep_id,title_key,file_path,payload_crc,release_id) VALUES(?,?,'a.mkv',7,'r')`, w.n, key)
 	return w.n
 }
@@ -148,8 +153,25 @@ func TestOpenTitles(t *testing.T) {
 		"its pin cannot be had":           {true, pin("r", "unavailable"), false},
 		"a second version without a copy": {true, ready(func(w *openWorld, _ int64) { w.kept(core.MovieKey(1), "uhd") }), false},
 		"a second version with one":       {false, ready(func(w *openWorld, _ int64) { w.has(w.kept(core.MovieKey(1), "uhd")) }), false},
-		"an NZB":                          {false, film(func(w *openWorld, id int64) { w.posted(id) }), false},
-		"an NZB with an article missing":  {true, film(func(w *openWorld, id int64) { w.posted(id); w.exec(`UPDATE keep_routes SET first_miss_at=1`) }), false},
+		"a second version, whose first row stands for none": {false, film(func(w *openWorld, id int64) {
+			w.exec(`UPDATE keep_titles SET has_version=0 WHERE id=?`, id)
+			w.has(w.kept(core.MovieKey(1), "uhd"))
+		}), false},
+		"a second version, whose first row stands for none and is pinned": {false, film(func(w *openWorld, id int64) {
+			w.exec(`UPDATE keep_titles SET has_version=0 WHERE id=?`, id)
+			w.has(w.kept(core.MovieKey(1), "uhd"))
+			w.exec(`INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES(?,'r','{}',0)`, core.MovieKey(1))
+		}), false},
+		"a second version without a copy, whose first row stands for none": {true, film(func(w *openWorld, id int64) {
+			w.exec(`UPDATE keep_titles SET has_version=0 WHERE id=?`, id)
+			w.kept(core.MovieKey(1), "uhd")
+		}), false},
+		"a second version without a copy, and it left its list": {false, ready(func(w *openWorld, id int64) { w.kept(core.MovieKey(1), "uhd"); left(w, id) }), false},
+		"a second version with a job at work": {true, ready(func(w *openWorld, _ int64) {
+			w.exec(`INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,created_at,updated_at) VALUES(?,?,1,1,'retry','waiting',0,0)`, w.has(w.kept(core.MovieKey(1), "uhd")), core.MovieKey(1))
+		}), true},
+		"an NZB":                         {false, film(func(w *openWorld, id int64) { w.posted(id) }), false},
+		"an NZB with an article missing": {true, film(func(w *openWorld, id int64) { w.posted(id); w.exec(`UPDATE keep_routes SET first_miss_at=1`) }), false},
 		"an NZB missed by the providers before": {false, film(func(w *openWorld, id int64) {
 			w.posted(id)
 			w.exec(`UPDATE keep_routes SET first_miss_at=1,checked_set='before'`)
@@ -194,7 +216,12 @@ func TestOpenTitles(t *testing.T) {
 		"a show whose look failed":              {true, show(fmt.Sprintf(`look_at=%d`, ms(testEpoch.Add(ShowRetry))), nil), true},
 		"a show due that nothing wants":         {false, show(`look_at=0`, func(w *openWorld) { left(w, 900) }), false},
 		"a show one of whose episodes has none": {true, show(``, func(w *openWorld) { w.kept(core.EpisodeKey(1, 1, 2), "auto") }), false},
-		"a title without its row":               {true, func(w *openWorld) { w.kept(core.MovieKey(1), "auto"); w.exec(`DELETE FROM keep_bindings`) }, true},
+		"a show in a second version": {false, show(``, func(w *openWorld) {
+			w.exec(`INSERT INTO keep_titles(id,title_key,scope,slot,version_of,created_at,updated_at) VALUES(901,?,'show','uhd',900,0,0)`, core.ShowKey(1))
+			w.has(w.kept(core.EpisodeKey(1, 1, 1), "uhd"))
+		}), false},
+		"a show in a second version, one of whose episodes has none in it": {true, show(``, func(w *openWorld) { w.kept(core.EpisodeKey(1, 1, 1), "uhd") }), false},
+		"a title without its row": {true, func(w *openWorld) { w.kept(core.MovieKey(1), "auto"); w.exec(`DELETE FROM keep_bindings`) }, true},
 	}
 	for state, open := range map[ListState]bool{ListWaiting: true, ListAsking: true, "new": true, ListBeyond: false, ListKept: false, ListLeaving: false, ListLeft: false, ListStopped: false, ListBefore: false} {
 		cases["on a list, "+string(state)] = row{open, func(w *openWorld) {

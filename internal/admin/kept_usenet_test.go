@@ -33,3 +33,21 @@ func TestKeptRowOfAnUnconfirmedCopy(t *testing.T) {
 		t.Errorf("other providers: %v", out)
 	}
 }
+
+// A title that looks once more for a source that was missing says so, and when.
+func TestKeptRowOfALookForASource(t *testing.T) {
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	had := keep.WithAgainAt("", at.Add(-time.Hour)) // a download after it is no look for a source
+	for _, tc := range []struct {
+		record  string
+		outcome keep.JobOutcome
+		again   bool
+	}{{"", keep.JobNoRelease, false}, {keep.WithAgainAt("", at), keep.JobNoRelease, true}, {had, keep.JobDownloading, false}, {had, keep.JobNoRelease, false}} {
+		j, again := &keep.Job{Status: keep.JobParked, Outcome: tc.outcome, WaitUntil: at, ResumeRelease: tc.record}, tc.again
+		row := keep.TitleRow{State: keep.State{Kind: keep.NotHeld, Detail: keep.Looking}, Active: j}
+		out := keptRow(row, true, nil)
+		if job := out["job"].(map[string]any); (out["nextAt"] == at) != (again || tc.outcome == keep.JobDownloading) || (job["sourceMissing"] == true) != again {
+			t.Errorf("%+v: %v", tc, out)
+		}
+	}
+}

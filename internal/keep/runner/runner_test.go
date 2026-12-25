@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -492,6 +493,32 @@ func TestPassRechecksCannotStarveWish(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("job %d revisited", id)
 		}
+	}
+}
+
+// The jobs that a step's search was for as well run right after it, each once in a pass,
+// also one that is due itself.
+func TestPassRunsVersionsNext(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(store.OpenTest(t))
+	var jobs []keep.Job
+	for n := range 4 {
+		k := must(s.Add(ctx, keep.Keep{TitleKey: core.MovieKey(int64(n + 1))}, reason))
+		jobs = append(jobs, must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})))
+	}
+	var order []int64
+	_, _, _, err := worker{store: s, node: "a"}.pass(ctx, time.Now, func() Step {
+		return stepFunc(func(_ context.Context, j keep.Job) Result {
+			order = append(order, j.ID)
+			r := Result{Verdict: NoRelease}
+			if j.ID == jobs[0].ID {
+				r.Versions = []keep.Job{jobs[3], jobs[2]}
+			}
+			return r
+		})
+	})
+	if want := []int64{jobs[0].ID, jobs[3].ID, jobs[2].ID, jobs[1].ID}; err != nil || !slices.Equal(order, want) {
+		t.Errorf("ran %v, want %v; %v", order, want, err)
 	}
 }
 

@@ -18,7 +18,7 @@ func TestKeptHistory(t *testing.T) {
 	aa, bb := strings.Repeat("a", 32), strings.Repeat("b", 32)
 	insert := func(event, result, attempt, name string, hidden, at int, account, service string) {
 		t.Helper()
-		if _, err := f.db.ExecContext(ctx, `INSERT INTO keep_history(title_key,event,result,attempt,name,name_hidden,size,at,first_at,account,service,actor,detail,times) VALUES(?,?,?,?,?,?,9,?,1000,?,?,44,'{"found":3,"why":"best","repairedBy":"swap","userId":"x"}',2)`,
+		if _, err := f.db.ExecContext(ctx, `INSERT INTO keep_history(title_key,event,result,attempt,name,name_hidden,size,at,first_at,account,service,actor,detail,times) VALUES(?,?,?,?,?,?,9,?,1000,?,?,44,'{"found":3,"why":"best","repairedBy":"swap","userId":"x","sourceMissing":true}',2)`,
 			int64(f.film), event, result, attempt, name, hidden, at, account, service); err != nil {
 			t.Fatal(err)
 		}
@@ -58,7 +58,7 @@ func TestKeptHistory(t *testing.T) {
 	if e := history[1].(map[string]any); e["nameHidden"] != true || strings.Contains(fmt.Sprint(got), "quokka") {
 		t.Fatalf("a hidden name is shown: %v", got)
 	}
-	if s, _ := got["search"].(map[string]any); s["found"] != 3.0 || s["result"] != "no-release" || s["at"] == nil {
+	if s, _ := got["search"].(map[string]any); s["found"] != 3.0 || s["result"] != "no-release" || s["at"] == nil || s["sourceMissing"] != true || history[0].(map[string]any)["sourceMissing"] != nil {
 		t.Fatalf("the last search %v", got["search"])
 	}
 	if strings.Contains(fmt.Sprint(got), "userId") {

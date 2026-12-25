@@ -173,6 +173,7 @@ func turn(t *testing.T, s Sources, j keep.Job) (keep.Job, runner.Result) {
 	if r.Release != nil {
 		defer r.Release()
 	}
+	defer func() { doneHasACopy(t, s, must(s.Store.Job(ctx, j.ID))) }()
 	if r.Settle != nil {
 		must(s.Store.SettleDispatch(ctx, keep.Settler{Node: j.OwnerNode, Owner: j}, *r.Settle, runner.Continuation(r)))
 		return must(s.Store.Job(ctx, j.ID)), r
@@ -187,6 +188,14 @@ func turn(t *testing.T, s Sources, j keep.Job) (keep.Job, runner.Result) {
 		}
 		return next, err
 	})), r
+}
+
+// doneHasACopy: whichever way a job ends as done, its title is bound to a copy.
+func doneHasACopy(t *testing.T, s Sources, j keep.Job) {
+	t.Helper()
+	if b := must(s.Store.Bindings(t.Context(), j.KeepID)); j.Status == keep.JobDone && (len(b) == 0 || b[0].HoldID == 0) {
+		t.Errorf("done without a copy: %+v", j)
+	}
 }
 
 // follow takes turns until j ends or waits.

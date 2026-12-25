@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cardigann"
@@ -70,9 +71,9 @@ func streamOf(hash string) func(context.Context, plugins.Request) (plugins.Respo
 // A source that refuses Keep by a rule that never ends for Keep (a missing
 // session, a declared one search per window, a tunnel) leaves the pass
 // complete: the title settles and the kind is recorded. A spent Keep share
-// ends at a known time: the job waits until then, and settles with the kind
-// after maxShareWaits consecutive waits. Playback-wide limits and outages
-// stay ordinary retries and record nothing.
+// ends at a known time: the title settles too, and is looked at once more then if that
+// is before its own time. With playback-wide limits and outages nobody knows when: there
+// is a look more in half an hour if no source answered at all.
 func TestKeepRefusalVerdicts(t *testing.T) {
 	type refusal struct {
 		fixture string
@@ -97,23 +98,36 @@ func TestKeepRefusalVerdicts(t *testing.T) {
 				name += "/held"
 			}
 			t.Run(name, func(t *testing.T) {
-				runRefusal(t, r.fixture, r.want, r.share, held)
+				inTheEvening(t, func(t *testing.T) { runRefusal(t, r.fixture, r.want, r.share, held) })
 			})
 		}
 	}
-	// Mixed passes. A refusal by policy beside an outage is still an
-	// outage. Beside a spent share it does not change the timed wait, and
-	// the title settles with both kinds.
+	// Mixed passes. Beside an outage or a spent share a refusal by policy is recorded,
+	// and changes nothing of when the title is looked at again.
 	for _, r := range []refusal{
-		{core.KeepCoverageSignedOut + "+outage", "", false},
-		{core.KeepCoverageTunnelRanking + "+outage", "", false},
+		{core.KeepCoverageSignedOut + "+outage", core.KeepCoverageSignedOut, false},
+		{core.KeepCoverageTunnelRanking + "+outage", core.KeepCoverageTunnelRanking, false},
 		{core.KeepCoverageSignedOut + "+" + core.KeepCoverageSourceShare, "signed-out,source-share", true},
 		{core.KeepCoverageTunnelRanking + "+" + core.KeepCoverageIndexerShare, "indexer-share,tunnel-ranking", true},
 	} {
 		t.Run(r.fixture, func(t *testing.T) {
-			runRefusal(t, r.fixture, r.want, r.share, false)
+			inTheEvening(t, func(t *testing.T) { runRefusal(t, r.fixture, r.want, r.share, false) })
 		})
 	}
+}
+
+// inTheEvening runs a test by a clock of its own, from 20:00 UTC: a share of the day ends
+// before the title's own time then.
+func inTheEvening(t *testing.T, test func(t *testing.T)) {
+	b, err := vault.Encode(&vault.Record{}) // its compressor is all tests', and no bubble's
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = vault.Decode(b)
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(time.Date(2020, 6, 1, 20, 0, 0, 0, time.UTC))) // the film is out
+		test(t)
+	})
 }
 
 func runRefusal(t *testing.T, kind, want string, share, held bool) {
@@ -132,13 +146,14 @@ func runRefusal(t *testing.T, kind, want string, share, held bool) {
 	}
 	other := core.SearchRequest{Type: core.TypeMovie, Title: "Other", Year: 2001, IDs: core.IDs{IMDB: "tt0000001"}}
 	signedOut := func() {
-		site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
-		t.Cleanup(site.Close)
-		svc := cardigann.New(cardigann.Options{HTTPClient: site.Client()})
+		site := &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+		})}
+		svc := cardigann.New(cardigann.Options{HTTPClient: site})
 		if _, err := svc.Install(ctx, []byte(signedOutDefinition), "", ""); err != nil {
 			t.Fatal(err)
 		}
-		cfg := config.Indexer{ID: "site", Name: "site", Kind: config.IndexerKindCardigann, Definition: "session", URL: site.URL, Enabled: true, Protocol: core.ProtocolTorrent}
+		cfg := config.Indexer{ID: "site", Name: "site", Kind: config.IndexerKindCardigann, Definition: "session", URL: "https://site.invalid", Enabled: true, Protocol: core.ProtocolTorrent}
 		b, err := svc.Backend(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -239,6 +254,7 @@ func runRefusal(t *testing.T, kind, want string, share, held bool) {
 // job's verdict.
 func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Service, kind, want string, share, held, indexerShare bool) {
 	st := keep.NewStore(db, nil)
+	st.SetDatabaseClock(func(context.Context) (time.Time, error) { return time.Now(), nil })
 	v, err := vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db})
 	if err != nil {
 		t.Fatal(err)
@@ -287,11 +303,8 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 		}
 		return out
 	}
-	// The pass reads the clock somewhere between start and finish: bounds
-	// taken from both hold however long it takes.
-	start := time.Now()
 	got := pass()
-	finish := time.Now()
+	now := time.Now()
 	switch {
 	case held && kind == core.KeepCoverageTunnelCondition:
 		// A rule on a condition Keep cannot evaluate refuses every release,
@@ -304,40 +317,35 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 		if got.Status != keep.JobDone || got.Coverage != want {
 			t.Fatalf("held: status %s coverage %q, want done %q", got.Status, got.Coverage, want)
 		}
-	case share:
-		// A timed wait until the share is free again, not a backoff loop.
-		resetAt := func(now time.Time) time.Time {
-			if indexerShare {
-				y, m, d := now.UTC().Date()
-				return time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
-			}
-			return now.Add(time.Hour)
+	default:
+		own := 6 * time.Hour
+		next, again := now.Add(own), true
+		switch {
+		case share && indexerShare:
+			y, m, d := now.UTC().Date()
+			next = time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
+		case share:
+			next = now.Add(time.Hour)
+		case kind == "outage", kind == "whole-allowance", kind == core.KeepCoverageSignedOut+"+outage": // nobody answered
+			next = now.Add(30 * time.Minute)
+		default:
+			again = false
 		}
-		first, last := resetAt(start), resetAt(finish)
-		if got.Status != keep.JobParked || got.Reason != "" || got.RetryAt.Before(first.Add(-time.Minute)) || got.RetryAt.After(last.Add(6*time.Minute)) || got.Coverage != "" {
-			t.Fatalf("share wait: status %s reason %q retry %v (reset %v to %v) coverage %q", got.Status, got.Reason, got.RetryAt, first, last, got.Coverage)
+		if got.Status != keep.JobParked || got.Reason != keep.ReasonAwaitingAdd || got.Coverage != want || got.LooksAgain() != again ||
+			got.WaitUntil.Before(next.Add(-time.Minute)) || got.WaitUntil.After(next.Add(12*time.Minute)) {
+			t.Fatalf("status %s reason %q wait %v, want %v, coverage %q", got.Status, got.Reason, got.WaitUntil, next, got.Coverage)
 		}
-		var cursor match.Resume
-		if json.Unmarshal([]byte(got.ResumeRelease), &cursor) != nil || cursor.ShareWaits != 1 {
-			t.Fatalf("share waits: %q", got.ResumeRelease)
+		if !again {
+			return
 		}
-		// The share is still spent after the last allowed wait: settle.
-		got.ResumeRelease = `{"v":0,"source":"","release":"","share_waits":3}`
-		got.RetryAt, got.WaitUntil = time.Time{}, time.Time{}
+		// Whatever is missing then, the next look is at the title's own time.
+		time.Sleep(time.Until(got.WaitUntil))
+		got.RetryAt, got.WaitUntil = time.Time{}, time.Time{} // before the second title
 		if _, err := st.UpdateJob(ctx, got); err != nil {
 			t.Fatal(err)
 		}
-		if got = pass(); got.Status != keep.JobParked || got.Reason != keep.ReasonAwaitingAdd || got.Coverage != want {
-			t.Fatalf("after %d waits: status %s reason %q coverage %q", 3, got.Status, got.Reason, got.Coverage)
-		}
-	case want != "":
-		if got.Status != keep.JobParked || got.Reason != keep.ReasonAwaitingAdd || got.Coverage != want || !got.WaitUntil.After(start.Add(5*time.Hour)) {
-			t.Fatalf("policy: status %s reason %q coverage %q wait %v", got.Status, got.Reason, got.Coverage, got.WaitUntil)
-		}
-	default:
-		// Playback-wide limits and outages: an ordinary backoff retry.
-		if got.Status != keep.JobParked || got.Reason != "" || !got.RetryAt.IsZero() || got.WaitUntil.After(finish.Add(time.Minute)) || got.Coverage != "" {
-			t.Fatalf("retry: status %s reason %q retry %v wait %v coverage %q", got.Status, got.Reason, got.RetryAt, got.WaitUntil, got.Coverage)
+		if got = pass(); got.Status != keep.JobParked || got.Reason != keep.ReasonAwaitingAdd || got.LooksAgain() || time.Until(got.WaitUntil) < own-time.Minute {
+			t.Fatalf("the second look: status %s reason %q wait %v coverage %q", got.Status, got.Reason, got.WaitUntil, got.Coverage)
 		}
 	}
 }

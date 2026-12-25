@@ -212,7 +212,7 @@ func TestSeasonJobTakenOver(t *testing.T) {
 				if door == "search" {
 					_, err = Service{Store: w.s}.Act(ctx, actor(2, "sources.manage"), j.TitleKey, ActionSearch)
 				} else {
-					err = Service{Store: w.s}.pickTx(ctx, j.TitleKey, false, func(st *Store, _ *sql.Tx, k Keep, cur *Job) error {
+					err = Service{Store: w.s}.pickTx(ctx, j.TitleKey, false, func(st *Store, _ *sql.Tx, k Keep, _ []Keep, cur *Job) error {
 						_, err := st.supersede(ctx, *cur, Job{Kind: JobRetry, Batch: "pick", Reason: ReasonPicked, ResumeRelease: offered.Encode()})
 						return err
 					})
@@ -241,6 +241,40 @@ func TestSeasonJobTakenOver(t *testing.T) {
 			must(w.s.RemoveReason(t.Context(), j.KeepID, owner))
 			if got := must(w.s.Job(t.Context(), j.ID)); got.Status != j.Status || got.Revision != j.Revision {
 				t.Errorf("job %+v", got)
+			}
+		})
+	}
+}
+
+// Somebody keeps the episode already, and one more person presses. What the season does for
+// it is that person's from then on, for whichever version it is, and nothing else begins.
+func TestSeasonJobOfAVersionTakenOver(t *testing.T) {
+	two := []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}
+	for _, tc := range []struct {
+		name     string
+		versions []Version
+		season   []string // the versions that the season has a job for
+		want     string
+	}{
+		{"none", two, nil, ""},
+		{"of the first", two, []string{AutoSlot}, "auto add"},
+		{"of the second", two, []string{"uhd"}, "uhd add"},
+		{"of both", two, []string{AutoSlot, "uhd"}, "auto add, uhd add"},
+		{"of the second, the first is off", two[1:], []string{"uhd"}, "uhd add"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newShowWorld(t, Policy{All: true}, 1)
+			w.pass(20)
+			w.person()
+			episode := sxe(1, 1)
+			keptIn(t, w.s, episode, tc.versions)
+			w.exec(`UPDATE keep_jobs SET status='cancelled'`)
+			for _, v := range tc.season {
+				must(w.s.addJob(t.Context(), Job{KeepID: versionRow(t, w.s, episode, v).ID, Kind: JobSeason, ResumeRelease: offered.Encode()}))
+			}
+			must(wishes(w.s).Keep(t.Context(), actor(1, "sources.manage"), episode))
+			if got := began(t, w.s, episode, 0); got != tc.want {
+				t.Errorf("at work: %q, want %q", got, tc.want)
 			}
 		})
 	}

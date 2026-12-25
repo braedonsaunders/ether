@@ -170,14 +170,17 @@ func renamed(by core.MetadataSourceID, stored, today map[core.RatingKey]memberRo
 // table it looks up by its id.
 const ofBindingsSQL = ` FROM keep_bindings b WHERE (SELECT CASE WHEN k.scope='title' AND k.slot=? THEN 1 ELSE 0 END FROM keep_titles k WHERE k.id=b.keep_id)=1`
 
-// ofShowSQL goes from a show's list, m, to what the show keeps of it: the keep k, its
+// ofRowsSQL goes from a show's list, m, to what the show keeps of it: the keep k, its
 // reason r and its binding b. Its arguments are the slot, the reason and its source,
 // and the show's id. SQLite keeps the order of a CROSS JOIN: by itself it went through
 // the whole list for each episode, while its statistics were of a time when less was
 // kept.
-const (
-	ofShowSQL   = ` FROM keep_members m CROSS JOIN keep_titles k CROSS JOIN keep_reasons r CROSS JOIN keep_bindings b`
-	inShowWhere = ` WHERE k.title_key=m.title_key AND k.scope='title' AND k.slot=? AND r.keep_id=k.id AND r.reason=? AND r.source=? AND b.keep_id=k.id AND b.title_key=k.title_key AND m.show_id=?`
+//
+// It goes on from the first row k, that of the title, to all rows vu that stand for a
+// version, and has the binding of each.
+var (
+	ofRowsSQL   = ` FROM keep_members m CROSS JOIN keep_titles k CROSS JOIN keep_reasons r CROSS JOIN keep_titles vu CROSS JOIN keep_bindings b`
+	inRowsWhere = ` WHERE k.title_key=m.title_key AND k.scope='title' AND k.slot=? AND r.keep_id=k.id AND r.reason=? AND r.source=? AND ` + rowsOn("k.id") + ` AND ` + standsSQL("vu.id") + ` AND b.keep_id=vu.id AND b.title_key=vu.title_key AND m.show_id=?`
 )
 
 const memberColumns = `title_key,external_id,season,episode,airs_at,dated,out`
@@ -319,11 +322,26 @@ func (s *Store) renameKept(ctx context.Context, sh showRow, renamed map[string]s
 	}
 	slices.Sort(keeps)
 	keeps = slices.Compact(keeps)
-	for part := range slices.Chunk(keeps, membersPage) {
-		if err := s.lockKeeps(ctx, part); err != nil {
-			return err
+	lock := func(ids []int64) error {
+		for part := range slices.Chunk(ids, membersPage) {
+			if err := s.lockKeeps(ctx, part); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
+	if err := lock(keeps); err != nil {
+		return err
+	}
+	all, err := s.allRows(ctx, keeps)
+	if err != nil {
+		return err
+	}
+	if err := lock(all[len(keeps):]); err != nil {
+		return err
+	}
+	keeps = all
+	slices.Sort(keeps)
 	for part := range slices.Chunk(keeps, membersPage) {
 		was := map[int64]string{}
 		if err := s.each(ctx, `SELECT keep_id,story FROM keep_bindings WHERE keep_id IN (`+marks(len(part))+`) ORDER BY keep_id,title_key`+store.ForUpdate(store.DialectOf(s.pool)), func(rows *sql.Rows) error {
@@ -358,7 +376,7 @@ func (s *Store) shownBy(ctx context.Context, keep int64, by core.MetadataSourceI
 	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
 		return false, err
 	}
-	return yes, s.each(ctx, `SELECT COALESCE((SELECT order_by FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),'') FROM keep_reasons r WHERE r.keep_id=? AND r.reason='monitor'`, func(rows *sql.Rows) error {
+	return yes, s.each(ctx, `SELECT COALESCE((SELECT order_by FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),'') FROM keep_reasons r WHERE r.keep_id=`+titleSQL(`?`)+` AND r.reason='monitor'`, func(rows *sql.Rows) error {
 		var of core.MetadataSourceID
 		err := rows.Scan(&of)
 		yes = yes || of == by
@@ -394,9 +412,10 @@ var errShowChanges = errors.New("keep: the show changed while it was read")
 // for it (showEpisodes.works), by its policy as it is now, not as the last pass
 // left it: a stop and an edit take effect at once. A show that was kept again
 // after its end has none before the pass that sees to that end, so nothing
-// goes on that was begun for the one before. The shows are read without a
-// lock, for they come before their episodes in the lock order; one that changed
-// meanwhile is read again.
+// goes on that was begun for the one before. All that is asked of the title, whichever
+// of its rows is meant; a first row that stands for no version is wanted by nobody. The
+// shows are read without a lock, for they come before their episodes in the lock order;
+// one that changed meanwhile is read again.
 func (s *Store) wanted(ctx context.Context, id int64) (bool, error) {
 	not, err := s.unwanted(ctx, []int64{id})
 	return err == nil && len(not) == 0, err
@@ -421,8 +440,8 @@ func (s *Store) unwantedNow(ctx context.Context, ids []int64) (not []int64, same
 	for part := range slices.Chunk(ids, membersPage) {
 		if err := s.each(ctx, `SELECT k.id,k.title_key,r.source,COALESCE((SELECT b.story FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key),''),
  EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND b.title_key=k.title_key AND `+currentRenumbered+`),
- EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id AND `+everHeldSQL+`),COALESCE((SELECT looks FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),0)
- FROM keep_reasons r JOIN keep_titles k ON k.id=r.keep_id WHERE r.keep_id IN (`+marks(len(part))+`) AND `+showOnlySQL, func(rows *sql.Rows) error {
+ `+titleHeldSQL("r.keep_id")+`,COALESCE((SELECT looks FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),0)
+ FROM keep_titles k JOIN keep_reasons r ON r.keep_id=COALESCE(k.version_of,k.id) WHERE k.id IN (`+marks(len(part))+`) AND `+showOnlySQL, func(rows *sql.Rows) error {
 			var k showKeep
 			var source, story string
 			var at int64
@@ -476,7 +495,7 @@ func (s *Store) unwantedNow(ctx context.Context, ids []int64) (not []int64, same
 		}
 	}
 	for part := range slices.Chunk(ids, membersPage) {
-		rest, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(part))+`) AND `+restsSQL("keep_titles.id"), anys(part)...)
+		rest, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (`+marks(len(part))+`) AND (has_version=0 OR `+restsSQL("keep_titles.id")+`)`, anys(part)...)
 		if err != nil {
 			return nil, false, err
 		}
@@ -595,7 +614,13 @@ func (s *Store) ownWish(ctx context.Context, tx *sql.Tx, sh showRow, r memberRow
 		did = true
 	}
 	if len(keeps) == 0 {
-		if _, err := s.add(ctx, Keep{TitleKey: r.key, Scope: ScopeTitle, Slot: sh.slot, Profile: sh.profile, story: r.about()}, by, batch); err != nil {
+		k := Keep{TitleKey: r.key, Scope: ScopeTitle, Slot: sh.slot, Profile: sh.profile, story: r.about()}
+		if sh.several {
+			if k.Versions, err = s.versions(ctx, sh.id); err != nil {
+				return false, false, err
+			}
+		}
+		if _, err := s.add(ctx, k, by, batch); err != nil {
 			return false, false, err
 		}
 		did = true

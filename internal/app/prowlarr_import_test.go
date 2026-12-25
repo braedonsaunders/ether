@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -605,5 +606,50 @@ func TestProwlarrUnlimitedDailyLimitPropagatesAndKeepsOwnerOverrides(t *testing.
 	badCfg.Prowlarr = bad
 	if errs := admin.ValidateConfigSections(badCfg, []string{"prowlarr"}); len(errs) == 0 {
 		t.Fatal("ValidateConfigSections accepted conflicting prowlarr dailyLimit + unlimitedDailyLimit")
+	}
+}
+
+// Every field of an indexer is either what Prowlarr says or the owner's. A sync keeps the
+// owner's. A new field has to be named here.
+func TestProwlarrSyncKeepsEveryFieldOfTheOwner(t *testing.T) {
+	whose := map[string]string{
+		"ID": "Prowlarr", "Name": "Prowlarr", "URL": "Prowlarr", "APIKey": "Prowlarr", "Protocol": "Prowlarr",
+		"ProwlarrImport": "Prowlarr", "ProwlarrTagStopped": "Prowlarr",
+		"DailyLimit": "owner", "UnlimitedDailyLimit": "owner", "DailyGrabs": "owner", "KeepDailyGrabs": "owner",
+		"Priority": "owner", "Enabled": "owner", "MovieCategories": "owner", "TVCategories": "owner", "KindCategories": "owner",
+		"Language": "owner", "TimeoutSeconds": "owner", "OnlyWhereChosen": "owner",
+		// Of built-in sites, add-ons and plugins only.
+		"Kind": "other", "UseAddonOrder": "other", "Plugin": "other", "OwnLibrary": "other", "NZBs": "other",
+		"Definition": "other", "Settings": "other", "SecretSettings": "other",
+	}
+	fields := reflect.TypeFor[config.Indexer]()
+	for i := range fields.NumField() {
+		field := fields.Field(i)
+		if whose[field.Name] == "" {
+			t.Errorf("%s: say whether a sync keeps it", field.Name)
+		}
+		if whose[field.Name] != "owner" {
+			continue
+		}
+		old := config.Indexer{ID: "prowlarr-1", ProwlarrImport: &config.IndexerImport{CategoriesKnown: true}}
+		value := reflect.ValueOf(&old).Elem().Field(i)
+		switch value.Kind() {
+		case reflect.Bool:
+			value.SetBool(true)
+		case reflect.Int:
+			value.SetInt(7)
+		case reflect.String:
+			value.SetString("de")
+		case reflect.Slice:
+			value.Set(reflect.ValueOf([]int{7}))
+		case reflect.Map:
+			value.Set(reflect.ValueOf(map[string][]int{"music": {7}}))
+		default:
+			t.Fatalf("%s: a %s", field.Name, value.Kind())
+		}
+		got := reflect.ValueOf(mergeProwlarrIndexer(old, config.Indexer{ID: "prowlarr-1"})).Field(i)
+		if !reflect.DeepEqual(got.Interface(), value.Interface()) {
+			t.Errorf("a sync changes the owner's %s from %v to %v", field.Name, value, got)
+		}
 	}
 }

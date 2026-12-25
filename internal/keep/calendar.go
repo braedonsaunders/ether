@@ -42,7 +42,7 @@ func inWindow(column string) string { return column + `>=? AND ` + column + `<?`
 // wantedWhere leaves the keeps k of a scope that somebody wants: not those that only a
 // show keeps, nor those that rest.
 func wantedWhere(scope Scope) string {
-	return ` AND k.scope='` + string(scope) + `' AND k.slot='` + AutoSlot + `' AND ` + listedSQL("k.id") + ` AND NOT ` + restsSQL("k.id")
+	return ` AND k.scope='` + string(scope) + `' AND k.slot='` + AutoSlot + `' AND ` + titleListedSQL("k.id") + ` AND NOT ` + titleRestsSQL("k.id")
 }
 
 // anyWantedSQL is whether a person or a list wants anything kept.
@@ -193,7 +193,7 @@ func (s Service) CalendarWords(ctx context.Context, p Principal, entries []Calen
 	if len(entries) == 0 {
 		return out, nil
 	}
-	if ok, err := s.Store.applied(ctx, "keep", 18, jobColumnsStep, showPassStep, seasonTurnStep, calendarStep); err != nil || !ok {
+	if ok, err := s.Store.applied(ctx, "keep", 18, jobColumnsStep, showPassStep, seasonTurnStep, calendarStep, versionStep); err != nil || !ok {
 		return out, err
 	}
 	e := s.configured()
@@ -281,7 +281,7 @@ func (s *Store) calendarWords(ctx context.Context, out map[core.RatingKey]Calend
 		k := calendarKeep(c, sh, parts, byKey[c.Key], byID[c.who(sh).id()])
 		switch own := k != nil && Listed(k.Reasons) && !k.Left; {
 		case k != nil && (own || wanted):
-			row := k.Rows[0]
+			row := k.Lead()
 			if word, _ := calendarWord(row.State, sh.idle(own, row, r.season)); word != "" {
 				out[c.Key] = word
 			}
@@ -324,7 +324,7 @@ func calendarKeep(c CalendarEntry, sh *calendarShow, parts map[[2]int64]bool, at
 		if !told {
 			same = sh != nil || !row.Story.Known()
 		}
-		if same && row.RenumberedAt.IsZero() {
+		if same && !slices.ContainsFunc(k.Rows, func(r TitleRow) bool { return !r.RenumberedAt.IsZero() }) {
 			return &atKey[i]
 		}
 	}
@@ -481,7 +481,7 @@ func (s *Store) calendarKeeps(ctx context.Context, keys, ids []any, e Evidence) 
 			return nil, nil, err
 		}
 		for _, k := range page.Keeps {
-			if len(k.Rows) != 1 {
+			if len(k.Rows) == 0 {
 				continue
 			}
 			byKey[k.TitleKey] = append(byKey[k.TitleKey], k)

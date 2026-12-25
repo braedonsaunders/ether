@@ -106,6 +106,7 @@ func (s *Service) Close() error {
 		s.relSets.sweep.Stop()
 	}
 	s.relSets.mu.Unlock()
+	s.keepRounds.close()
 	s.clearVersionPrechecks()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := s.flushBookkeeping(ctx)

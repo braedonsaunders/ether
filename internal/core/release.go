@@ -848,7 +848,9 @@ type QualityProfile struct {
 	// reach this score. Lower scores remain playable. nil sets no preference.
 	MinCustomFormatScore *int `json:"minCustomFormatScore,omitempty"`
 	// Upgrade is when a kept title's copy is replaced; nil is every default.
-	Upgrade   *ProfileUpgrade `json:"upgrade,omitempty"`
+	Upgrade *ProfileUpgrade `json:"upgrade,omitempty"`
+	// Sources is where releases may come from; nil is everywhere.
+	Sources   *ReleaseSources `json:"sources,omitempty"`
 	Name      string          `json:"name"`
 	Import    *ProfileImport  `json:"import,omitempty"` // set on imported, syncable profiles
 	MaxHeight int             `json:"maxHeight"`        // cap, e.g. 1080
@@ -952,6 +954,9 @@ func (p QualityProfile) ComputeSelectionKey() string {
 	p.Import = nil
 	// Nor is what matters for kept titles only: it chooses nothing at Play.
 	p.Upgrade = nil
+	if !p.Sources.Limits() {
+		p.Sources = nil
+	}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return ""

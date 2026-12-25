@@ -283,7 +283,7 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 			} else if err != nil {
 				return err
 			}
-			tied := HistoryEvent{Title: job.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: r.ProviderID}
+			tied := HistoryEvent{Title: job.TitleKey, Keep: k.ID, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: r.ProviderID}
 			if r.ProviderID == UsenetProvider {
 				tied.Account, tied.Service = "", UsenetProtocol
 			}

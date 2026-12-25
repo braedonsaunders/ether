@@ -318,18 +318,19 @@ func freezeAccount(t *testing.T, s *Store, db *sql.DB, now time.Time, on bool) {
 }
 
 // A household whose debrid account is gone has Usenet for a title with a job of its
-// own. Without that nothing takes an add, and the title says so.
+// own, if its profile may take an NZB. Without that nothing takes an add, and the title says so.
 func TestGoesOnWithUsenet(t *testing.T) {
-	for _, usenet := range []bool{true, false} {
-		t.Run(fmt.Sprint(usenet), func(t *testing.T) {
+	for name, usenet := range map[string]bool{"set up": true, "not set up": false, "not for its profile": false} {
+		t.Run(name, func(t *testing.T) {
 			w, hashes := lossWorld(t, 5)
 			for range 2 {
 				w.outageReading("1- 4+", hashes)
 			}
 			delete(w.creds, "p")
-			if usenet {
+			if name != "not set up" {
 				w.creds[UsenetProvider] = "set"
 			}
+			w.s.SetUsenetSources(func(string) bool { return usenet })
 			w.creds["q"] = "other" // takes no adds
 			w.repairs(noAdds)
 			want, state := "1 gone adds-off", "not-held/adds-off"

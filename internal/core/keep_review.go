@@ -1,6 +1,9 @@
 package core
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // KeepReview is one Keep search with what its ranking ruled out, for an
 // owner who asks to see the releases Keep considered.
@@ -31,6 +34,24 @@ type KeepReview struct {
 	// Ranked reports that what the search found was ranked, be it nothing:
 	// no strict pin chose, and nothing the ranking needs was missing.
 	Ranked bool
+	// Silent reports that none of the sources that the title's profile may use answered,
+	// though others may have: a season is searched for episodes of several profiles at once.
+	Silent bool
+	// Answers is what these sources did, of one search for several profiles; nil when nobody
+	// was asked.
+	Answers *SourceAnswers `json:"-"`
+}
+
+// KeepRound is what a version of a kept title asks of the search that its versions share
+// (resolver.Service.ReviewVersionForKeep).
+type KeepRound struct {
+	Profile string
+	// Now is the time of the search, and Since is since when the version is to be searched
+	// for: an answer from before that is none.
+	Now, Since time.Time
+	// Due are the profiles of the other versions that are to be searched for now, and Beside
+	// those of the versions that wait for their next search: nobody is asked for them.
+	Due, Beside []string
 }
 
 // KeepReviewVerdict is what a review's search lets it store.
@@ -105,6 +126,7 @@ const (
 	KeepMarkedBad         KeepReason = "marked_bad"
 	KeepTitleBlocked      KeepReason = "title_blocked"
 	KeepNoInfoHash        KeepReason = "no_info_hash"
+	KeepSourceNotAllowed  KeepReason = "source_not_allowed"
 	KeepNotEligible       KeepReason = "not_eligible"
 )
 
@@ -115,7 +137,7 @@ var keepReasons = map[KeepReason]bool{
 	KeepResolutionBelow: true, KeepResolutionAbove: true, KeepQualityExcluded: true, KeepSize: true,
 	KeepCamScreener: true, KeepHardcodedSubs: true, KeepBlockedFormat: true, KeepReleasePreference: true,
 	KeepBlockedTermGroup: true, KeepAudioLanguage: true, KeepAudioUnverified: true, KeepLanguage: true,
-	KeepFallbackOnly: true, KeepBelowMinimumScore: true,
+	KeepFallbackOnly: true, KeepBelowMinimumScore: true, KeepSourceNotAllowed: true,
 	KeepTitleMismatch: false, KeepEpisodeMismatch: false, KeepYearMismatch: false, KeepAirDate: false,
 	KeepRuntime: false, KeepPostedEarly: false, KeepIdentityUncertain: false, KeepNotMedia: false,
 	KeepPassworded: false, KeepSample: false, KeepMarkedBad: false, KeepTitleBlocked: false,

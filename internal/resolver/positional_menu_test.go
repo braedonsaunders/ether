@@ -387,7 +387,7 @@ func runPositionProperty(t *testing.T, mode string, seed uint64) {
 			if done := svc.RefillSearchCache(matrixTitle()); done != nil {
 				<-done
 			}
-			if e, ok := svc.searchEntryFor(svc.cachedSearchRequest(matrixTitle())); !ok || !e.completeForVersionSlots() {
+			if e, ok := svc.searchEntryFor(svc.cachedSearchRequest(matrixTitle())); !ok || !e.completeForVersionSlots(nil) {
 				t.Fatalf("the search did not complete\n%s", strings.Join(log, "\n"))
 			}
 			warm = true

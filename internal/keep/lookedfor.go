@@ -40,12 +40,12 @@ const copiesSQL = `SELECT b.keep_id,b.title_key,b.hold_id IS NOT NULL,b.file_pat
 // one with a job at work, unless that looks for a better copy and has chosen none; one whose
 // pick failed and waits for a person; a show
 // that was not listed yet or is about to be looked at (its look is put off by ShowRetry
-// when it fails); a title without its row; and what a list wants, unless it is known that
+// when it fails), for all its versions; a title without its row; and what a list wants, unless it is known that
 // nothing is begun for it now, or that it is kept.
 var beginsSQL = `SELECT title_key FROM keep_jobs j WHERE status NOT IN ('done','failed','cancelled')
   AND (kind<>'` + string(JobUpgrade) + `' OR resume_release<>'' OR EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=j.keep_id AND d.title_key=j.title_key))
  UNION SELECT title_key FROM keep_jobs j WHERE ` + failedPick + `
- UNION SELECT title_key FROM keep_titles k WHERE scope='show' AND (order_by='' OR look_at IS NULL OR look_at<=?) AND NOT ` + restsSQL("k.id") + `
+ UNION SELECT title_key FROM keep_titles k WHERE scope='show' AND version_of IS NULL AND (order_by='' OR look_at IS NULL OR look_at<=?) AND NOT ` + restsSQL("k.id") + `
  UNION SELECT title_key FROM keep_titles k WHERE scope<>'show' AND NOT EXISTS(SELECT 1 FROM keep_bindings b WHERE b.keep_id=k.id)
  UNION SELECT title_key FROM keep_list_titles WHERE state NOT IN ('` + strings.Join([]string{string(ListBeyond), string(ListKept), string(ListLeaving), string(ListLeft), string(ListStopped), string(ListBefore)}, `','`) + `')`
 
@@ -57,20 +57,25 @@ func (s *Store) openTitles(ctx context.Context, configured map[string]string, ou
 	if err != nil {
 		return err
 	}
-	rests := map[int64]bool{}
-	if left, err := s.readIDs(ctx, `SELECT DISTINCT keep_id FROM keep_reasons WHERE reason='`+ReasonLeft+`' AND `+restsSQL("keep_reasons.keep_id")); err != nil {
+	// Every version of a title has a row and a state of its own, but the title's reasons are
+	// at its first row (versions.go). That one can stand for no version, and then it looks
+	// for nothing.
+	rests, none := map[int64]bool{}, map[int64]bool{}
+	if err := s.each(ctx, `SELECT id,has_version FROM keep_titles WHERE has_version=0 OR COALESCE(version_of,id) IN (SELECT keep_id FROM keep_reasons WHERE reason='`+ReasonLeft+`') AND `+restsSQL("keep_titles.id"), func(rows *sql.Rows) error {
+		var id int64
+		var stands bool
+		err := rows.Scan(&id, &stands)
+		rests[id], none[id] = stands, !stands
 		return err
-	} else {
-		for _, id := range left {
-			rests[id] = true
-		}
+	}); err != nil {
+		return err
 	}
 	var keep, doubt int64
 	var key core.RatingKey
 	var in Input
 	var ask []int64
 	decide := func() {
-		if key == 0 {
+		if key == 0 || none[keep] {
 			return
 		}
 		switch ok := settled(StateOf(in)); {

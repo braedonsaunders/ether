@@ -2,8 +2,10 @@ package resolver
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -181,5 +183,29 @@ func TestOfferedNZBForKeep(t *testing.T) {
 	offered("itself pinned", true)
 	if len(idx.asked) != 0 {
 		t.Errorf("asked %+v", idx.asked)
+	}
+}
+
+// A rule goes by the name of an indexer, which is not written down with what a search of
+// it or a feed found: it is the name that the indexer has now.
+func TestOfferedForKeepByIndexer(t *testing.T) {
+	for _, tc := range []struct {
+		action, name string
+		want         bool
+	}{
+		{"require", "Tracker", true}, {"require", "Special", false}, {"avoid", "Tracker", false}, {"avoid", "Special", true},
+	} {
+		h := newSourceHouse(t, func(c *config.Config) { c.Keep.Enabled = true })
+		h.profile(func(p *core.QualityProfile) { p.ReleaseRules = plainRule(tc.action, "indexer", tc.name) })
+		h.titles["tor"] = "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP"
+		found, err := h.SearchForKeep(t.Context(), matrixTitle(), "1080p")
+		if err != nil || len(found) == 1 != tc.want {
+			t.Fatalf("%s %s: found %+v %v", tc.action, tc.name, found, err)
+		}
+		offer := core.Release{Protocol: core.ProtocolTorrent, IndexerID: "tor", ID: "one", InfoHash: strings.Repeat("a", 40), Name: h.titles["tor"], Size: 8e9}
+		rows, err := h.OfferedForKeep(t.Context(), matrixTitle(), "1080p", offer)
+		if err != nil || len(rows) == 1 != tc.want {
+			t.Errorf("%s %s: offered %+v %v", tc.action, tc.name, rows, err)
+		}
 	}
 }

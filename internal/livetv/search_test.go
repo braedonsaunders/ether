@@ -465,7 +465,7 @@ func TestSearchAnswersWithoutLateProgrammes(t *testing.T) {
 	for _, tc := range []struct {
 		wait       time.Duration
 		programmes int
-	}{{time.Minute, 1}, {time.Nanosecond, 0}} {
+	}{{time.Minute, 1}, {-time.Second, 0}} { // over already: Windows' clock stands still for a nanosecond
 		liveSearchWait = tc.wait
 		found, err := h.SearchLiveTV(t.Context(), owner, "evening", 20)
 		if err != nil || len(found.Channels) != 1 || len(found.Programmes) != tc.programmes {

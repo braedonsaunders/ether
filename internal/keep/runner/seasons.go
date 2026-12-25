@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -26,8 +27,8 @@ type Seasons struct {
 	source atomic.Bool // there is a new one, and no loop has been told yet
 
 	mu      sync.Mutex
-	sources []string // that are switched on; nil until they are known
-	feeds   *signal  // poked when feeds brought rows (news)
+	sources map[string][]string // that Keep can ask, by profile; nil until they are known
+	feeds   *signal             // poked when feeds brought rows (news)
 }
 
 func (s *Seasons) news() *signal {
@@ -39,29 +40,46 @@ func (s *Seasons) news() *signal {
 	return s.feeds
 }
 
-// SourcesChanged says which sources are switched on. When there is one that was
-// not, the leader has the seasons searched again that were found nothing for. The
-// first call only says what there is.
-func (r Runner) SourcesChanged(ctx context.Context, sources []string) {
+// SourcesChanged says which sources Keep can ask for each profile. When one of them can
+// use a source that it could not, the leader has the seasons searched again for which
+// there was none to ask. A profile that was not there before, as after a rename, can use
+// nothing new that another one could. The first call only says what there is.
+func (r Runner) SourcesChanged(ctx context.Context, sources map[string][]string) {
 	s := r.Seasons
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	before := s.sources
-	s.sources = append([]string{}, sources...)
+	s.sources = sources
 	s.mu.Unlock()
-	if before != nil && slices.ContainsFunc(sources, func(id string) bool { return !slices.Contains(before, id) }) {
-		s.source.Store(true)
-		r.Store.Changed(ctx)
+	if before == nil {
+		return
+	}
+	anyone := slices.Concat(slices.Collect(maps.Values(before))...)
+	for profile, now := range sources {
+		could, there := before[profile]
+		if !there {
+			could = anyone
+		}
+		if slices.ContainsFunc(now, func(id string) bool { return !slices.Contains(could, id) }) {
+			s.source.Store(true)
+			r.Store.Changed(ctx)
+			return
+		}
 	}
 }
 
-// anySource reports whether a source is switched on, as far as it is known.
+// anySource reports whether some profile has a source to ask, as far as it is known.
 func (s *Seasons) anySource() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.sources == nil || len(s.sources) > 0
+	for _, of := range s.sources {
+		if len(of) > 0 {
+			return true
+		}
+	}
+	return s.sources == nil
 }
 
 // seasonLoop works for the seasons until ctx ends, and between them for what the

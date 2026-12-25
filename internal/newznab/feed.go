@@ -72,7 +72,7 @@ func (m *Manager) feedSources(upgrade bool) []core.ReleaseFeed {
 		}
 		f := core.ReleaseFeed{
 			ID: indexerIDFor(cfg), Name: indexerName(cfg), Protocol: cfg.Protocol,
-			Generation: feedGeneration(cfg),
+			Generation: feedGeneration(cfg), Source: sourceOf(cfg, indexerIDFor(cfg)),
 			Categories: categories, MediaTypes: mediaTypes, Supported: hasRecentFeed(cfg) && caps.allowsMode("search") && !anime && len(categories) > 0,
 			DailyLimit: c.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
 			PageMax: page, DailyFeedLimit: feedLimit,

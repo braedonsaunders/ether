@@ -72,6 +72,20 @@ func TestAppSignInThatCannotBeStoredIsNotAWrongPassword(t *testing.T) {
 	f.try("correct-password-12", nil)
 }
 
+// A locked database can't even count the attempt. Nobody has looked at the password then.
+func TestAppSignInThatCannotBeCountedIsNotAWrongPassword(t *testing.T) {
+	f := newAppSignIn(t)
+	closed, counts := store.OpenTest(t), f.login
+	f.login, _ = identity.NewLoginLimiter(closed, 15*time.Minute, 100, 10, nil)
+	_ = closed.Close()
+	f.try("correct-password-12", frontend.ErrIdentityUnavailable)
+	f.login = counts
+	for range 10 {
+		f.try("wrong-password-12", core.ErrUnauthorized)
+	}
+	f.try("correct-password-12", frontend.ErrRateLimited)
+}
+
 // A sign-in that could not be stored is no failed try. Only that one: nine wrong
 // ones before it and one after it are ten.
 func TestAppSignInThatCannotBeStoredDoesNotCount(t *testing.T) {

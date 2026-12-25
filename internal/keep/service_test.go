@@ -178,32 +178,31 @@ type lateEntry struct {
 }
 
 func (q lateEntry) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if strings.HasPrefix(query, "SELECT "+keepColumns+" FROM keep_titles") {
+	if strings.HasPrefix(query, "SELECT id FROM keep_titles WHERE id>?") {
 		query = strings.Replace(query, "WHERE id>?", "WHERE id<>? AND id>?", 1)
 		args = append([]any{q.id}, args...)
 	}
 	return q.querier.QueryContext(ctx, query, args...)
 }
 
+// A page has the titles that its opening query saw, with all that belongs to each, and
+// nothing of one that came after it.
 func TestLatePageEntry(t *testing.T) {
-	for _, part := range []string{"reason", "binding"} {
-		t.Run(part, func(t *testing.T) {
-			ctx := t.Context()
-			s, db, _ := newTestStore(t)
-			var middle int64
-			for i := int64(1); i <= 3; i++ {
-				k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(i)}, owner))
-				if i == 2 {
-					middle = k.ID
-				}
-			}
-			if part == "binding" {
-				must(db.ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id=?`, middle))
-			}
-			s.db = lateEntry{s.db, middle}
-			if err := s.readPage(ctx, &Page{}, 0, 3, Evidence{}); !errors.Is(err, ErrStale) {
-				t.Fatalf("late %s: %v", part, err)
-			}
-		})
+	ctx := t.Context()
+	s, _, _ := newTestStore(t)
+	var ids []int64
+	for i := int64(1); i <= 3; i++ {
+		ids = append(ids, must(s.Add(ctx, Keep{TitleKey: core.MovieKey(i)}, owner)).ID)
+	}
+	s.db = lateEntry{s.db, ids[1]}
+	var page Page
+	check(t, s.readPage(ctx, &page, 0, 3, Evidence{}))
+	if len(page.Keeps) != 2 || page.Keeps[0].ID != ids[0] || page.Keeps[1].ID != ids[2] {
+		t.Fatalf("page %+v", page.Keeps)
+	}
+	for _, k := range page.Keeps {
+		if len(k.Rows) != 1 || len(k.Reasons) != 1 {
+			t.Errorf("%d has rows %+v and reasons %+v", k.ID, k.Rows, k.Reasons)
+		}
 	}
 }

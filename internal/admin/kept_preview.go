@@ -190,7 +190,7 @@ func keptPreviewEpisode(e keep.PreviewEpisode, p keep.Principal) map[string]any 
 			kept["left"] = true
 		}
 		if len(k.Rows) > 0 {
-			kept["state"], kept["status"] = k.Rows[0].State.String(), k.Rows[0].Status().String()
+			kept["state"], kept["status"] = k.Lead().State.String(), k.Lead().Status().String()
 		}
 		out["kept"] = kept
 	}

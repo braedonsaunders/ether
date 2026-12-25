@@ -25,7 +25,7 @@ import (
 const tvdbCatalogueLimit = 100
 
 func materializedCatalogueSource(id string) bool {
-	return id == "tvdb" || core.IsArrCatalogueSource(id) || core.IsIPTVCatalogueSource(id) || strings.HasPrefix(id, "stremio:") || strings.HasPrefix(id, core.ListCatalogueSourcePrefix)
+	return id == "tvdb" || core.IsArrCatalogueSource(id) || core.IsIPTVCatalogueSource(id) || core.IsKeptCatalogueSource(id) || strings.HasPrefix(id, "stremio:") || strings.HasPrefix(id, core.ListCatalogueSourcePrefix)
 }
 
 type forceCatalogueSyncKey struct{}
@@ -115,6 +115,9 @@ func (a *App) resolveCatalogueSource(ctx context.Context, id string) (catalogueS
 			return catalogueSourceRef{}, errors.New("Turn on Use for movies & shows for this IPTV provider")
 		}
 		return catalogueSourceRef{iptvProvider: providerID, label: src.Name}, nil
+	}
+	if typ, _, ok := core.KeptCatalogueSource(id); ok {
+		return catalogueSourceRef{typ: string(typ)}, nil
 	}
 	parts := strings.SplitN(id, ":", 3)
 	if len(parts) != 3 || (parts[0] != "plugin" && parts[0] != "stremio") {
@@ -637,6 +640,11 @@ func replaceCatalogueMembers(ctx context.Context, tx *sql.Tx, dialect store.Dial
 			delete(wanted, title.Key)
 		}
 	}
+	return writeCatalogueKeys(ctx, tx, dialect, id, added, removed)
+}
+
+// writeCatalogueKeys changes the members of a source, whose lock the caller has.
+func writeCatalogueKeys(ctx context.Context, tx *sql.Tx, dialect store.Dialect, id string, added, removed []int64) error {
 	if len(added)+len(removed) == 0 {
 		return nil
 	}

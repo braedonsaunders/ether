@@ -709,7 +709,14 @@ func (m *Manager) searchClientCoalesced(ctx context.Context, cl *Client, req cor
 	return m.searchClientCoalescedWith(ctx, cl, req, nil)
 }
 
+// searchClientCoalescedWith returns what req may use of cl's answer, which others with
+// the same question share whole.
 func (m *Manager) searchClientCoalescedWith(ctx context.Context, cl *Client, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	res, err := m.shareClientSearch(ctx, cl, req, allowedArrivals(cl, req, arrived))
+	return allowedRows(cl, req, res), err
+}
+
+func (m *Manager) shareClientSearch(ctx context.Context, cl *Client, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	if core.CachedIndexerSearch(ctx) {
 		return cl.SearchWith(ctx, req, arrived)
 	}

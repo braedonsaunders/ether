@@ -19,8 +19,14 @@ export type ExtraRoute = (
  * Like `renderApp`, but with extra endpoints layered over the fake backend.
  * Every request, extra or not, is recorded in `fake.state.calls`.
  */
-export function renderAppWith(path: string, extra: ExtraRoute, opts: FakeOptions = {}) {
+export function renderAppWith(
+  path: string,
+  extra: ExtraRoute,
+  opts: FakeOptions = {},
+  setup?: (fake: ReturnType<typeof createFakeServer>) => void,
+) {
   const fake = createFakeServer(opts);
+  setup?.(fake);
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

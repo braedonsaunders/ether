@@ -3,6 +3,8 @@ package keep
 import (
 	"context"
 	"encoding/json"
+	"strconv"
+	"time"
 )
 
 // A person's Search for a film that is not out at home yet is one search. Once a
@@ -43,12 +45,73 @@ func KeepAnswer(old, next string) string {
 	return withAnswer(next, r.Answer)
 }
 
+// A search that comes to nothing while a source is missing is repeated once, when that
+// source can be asked. The job's resume record has the time of that look under "again",
+// and only the end of a step writes it. While the time is still to come the look is too.
+// Once it is past the round has had it, and the title's next search is at its own time.
+
+// AgainAt is that time, zero without one, and WithAgainAt is the record with it.
+func AgainAt(record string) time.Time {
+	var r struct {
+		Again int64 `json:"again"`
+	}
+	if record == "" || json.Unmarshal([]byte(record), &r) != nil {
+		return time.Time{}
+	}
+	return fromMS(r.Again)
+}
+
+func WithAgainAt(record string, at time.Time) string {
+	switch {
+	case !at.IsZero():
+		return withField(record, "again", json.RawMessage(strconv.FormatInt(at.UnixMilli(), 10)))
+	case !AgainAt(record).IsZero():
+		return withField(record, "again", nil)
+	}
+	return record
+}
+
+// MayLook reports whether a search of j that ended at now can be repeated at that time,
+// for a source that was missing: the round has not had its look, and the job is not
+// looked at by then anyway.
+func (j Job) MayLook(at, next, now time.Time) bool {
+	had := AgainAt(j.ResumeRelease)
+	return !at.IsZero() && !at.After(next) && (had.IsZero() || had.After(now))
+}
+
+// NextSearch is when the title of j is searched for next after a search that found
+// nothing at now, and since when it finds nothing (NoReleaseWait). If no source answered,
+// nobody has said that there is nothing. An upgrade has its day.
+func (j Job) NextSearch(listOnly, nobody bool, now time.Time) (since, next time.Time) {
+	if j.Kind == JobUpgrade {
+		return now, j.CreatedAt.Add(SeasonJobWait)
+	}
+	if since = j.WaitingSince; since.IsZero() || nobody || j.Outcome != JobNoRelease {
+		since = now // or it was counted from another kind of wait
+	}
+	return since, now.Add(NoReleaseWait(listOnly, since, now))
+}
+
+// LooksAgain reports whether j waits for that look.
+func (j Job) LooksAgain() bool {
+	at := AgainAt(j.ResumeRelease)
+	return j.Status == JobParked && !at.IsZero() && at.UnixMilli() == j.WaitUntil.UnixMilli()
+}
+
 func withAnswer(record string, answer json.RawMessage) string {
+	return withField(record, "answer", answer)
+}
+
+func withField(record, name string, value json.RawMessage) string {
 	m := map[string]json.RawMessage{}
 	if record != "" && json.Unmarshal([]byte(record), &m) != nil || m == nil {
 		m = map[string]json.RawMessage{}
 	}
-	m["answer"] = answer
+	if m[name] = value; value == nil {
+		if delete(m, name); len(m) == 0 {
+			return ""
+		}
+	}
 	b, _ := json.Marshal(m)
 	return string(b)
 }

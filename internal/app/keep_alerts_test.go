@@ -42,6 +42,7 @@ func TestKeptEvent(t *testing.T) {
 		{"a selection to make", titles(1, keep.AlertTitle{Key: film.Key, Need: "selection-stopped"}), "", "1 kept title needs you", "Film (2020): its files are still to be chosen on the debrid account. Choose them there or delete the item."},
 		{"several", titles(12, exhausted, keep.AlertTitle{Key: episode.Key, Show: core.ShowKey(3), Need: "open-failed", More: 2}, keep.AlertTitle{Key: nameless.Key, Show: other.Key, Need: "renumbered"}), "", "12 kept titles need you",
 			"Film (2020): no release could be added. Pick one.\nShow S01E04 and 2 more episodes: the release you picked did not open. Pick another one.\nOther S01E02: its episode has another number now, and the copy does not fit it. Pick a release for it.\nAnd 9 more."},
+		{"a further version", titles(1, keep.AlertTitle{Key: film.Key, Need: "new", Version: "uhd"}), "", "1 kept title needs you", "Film (2020), version uhd: it needs you."},
 		{"without a name", titles(1, keep.AlertTitle{Key: bare.Key, Need: "exhausted"}), "", "1 kept title needs you", "The kept titles in Ether show what each one needs."},
 		{"a need without a text", titles(1, keep.AlertTitle{Key: film.Key, Need: "new"}), "", "1 kept title needs you", "Film (2020): it needs you."},
 		{"full account", keep.Alert{Kind: keep.AlertAccount, Count: 1}, "Real-Debrid", "Your Real-Debrid account holds up kept titles",
@@ -56,6 +57,8 @@ func TestKeptEvent(t *testing.T) {
 			"Film (2020)\nAnd 3 more.\nEther gets nothing until you say yes."},
 		{"one without a name", keep.Alert{Kind: keep.AlertRequests, Count: 1, First: []keep.AlertTitle{{Key: bare.Key}}}, "", "People ask for 1 title",
 			"Ether gets nothing until you say yes."},
+		{"a profile that is gone", keep.Alert{Kind: keep.AlertProfile, Count: 12, Profile: "HD"}, "", "A quality profile of kept titles is not there any more",
+			"12 kept titles and shows have the profile HD. Ether keeps the copies and looks for nothing until you choose another profile for them in Ether, under Releases, Profiles."},
 		{"frozen account", keep.Alert{Kind: keep.AlertFrozen}, "", "Your debrid account needs you",
 			"The account does not list what Ether keeps there, or lists it as failed, in a way that looks like a problem of the account. So Ether replaces nothing yet. Check the account. Ether goes on by itself once the titles are back, or when you confirm in Ether that they are lost."},
 	} {

@@ -54,6 +54,9 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 		keeps++
 		exec(`INSERT INTO keep_titles(id,title_key,slot,profile,created_at,updated_at) VALUES(?,?,?,'HD',0,0)`, keeps, key, slot)
 		exec(`INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?)`, keeps, key)
+		if slot != keep.AutoSlot {
+			exec(`UPDATE keep_titles SET version_of=(SELECT id FROM keep_titles WHERE title_key=? AND slot='auto') WHERE id=?`, key, keeps)
+		}
 		if status != "" {
 			exec(`UPDATE keep_bindings SET hold_id=?,file_path='a.mkv',payload_crc=7 WHERE keep_id=?`, hold(fresh(), other, status), keeps)
 		}

@@ -507,15 +507,15 @@ func TestCandidateReadsCostNothing(t *testing.T) {
 // reviewed, a review stores, details read it, and a logical dump carries it.
 func TestCandidateUpgrade(t *testing.T) {
 	ctx := t.Context()
-	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": 21})))
+	db := must(openOlder(ctx, 21))
 	defer db.Close()
 	clock := &testClock{t: testEpoch, db: testEpoch}
 	s := clock.store(db)
 	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "home"}, owner))
 	must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?) ON CONFLICT(keep_id,title_key) DO NOTHING`, k.ID, k.TitleKey))
-	// Before the step details read nothing and ask for nothing.
-	if rows := must(s.Page(ctx, 0, 10, Evidence{Reviewed: true})).Keeps[0].Rows; len(rows) != 1 || !rows[0].ReviewedAt.IsZero() {
-		t.Fatalf("rows before keep/22 %+v", rows)
+	// Before the step a page waits for what it says of a title's copies.
+	if _, err := s.Page(ctx, 0, 10, Evidence{Reviewed: true}); !errors.Is(err, ErrPending) {
+		t.Fatalf("a page before keep/22: %v", err)
 	}
 	var searched atomic.Int32
 	svc := Service{Store: s, CatalogTitle: func(context.Context, core.RatingKey) (*core.Title, error) {

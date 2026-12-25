@@ -424,3 +424,86 @@ func TestAnotherRelease(t *testing.T) {
 		})
 	}
 }
+
+// A lost copy is replaced while a source is missing: by what the others have, or by
+// the lost torrent on another account, at once. With neither it is a title without a
+// release, for nobody found the lost torrent, and is looked for as one until the source
+// is back. The account that refused the lost torrent is not asked for it again.
+func TestLostCopyWithASourceMissing(t *testing.T) {
+	const other, missing = 7, 4
+	for _, g := range gapKinds {
+		for _, tc := range []struct {
+			name   string
+			second bool // another account takes the lost one
+			found  bool // a source that answers has another release
+			sent   string
+		}{
+			{"another release", false, true, "one " + rankedHash(other)},
+			{"another account", true, false, "two " + fixtureHash},
+			{"nothing until the source is back", false, false, "one " + rankedHash(other)},
+		} {
+			t.Run(g.name+"/"+tc.name, func(t *testing.T) {
+				w, two, _ := lost(t, func(w *seasonShow, two keep.Binding) { // the title is no show's any more
+					must(dbOf(w.Store).ExecContext(w.Context(), `DELETE FROM keep_reasons WHERE reason='monitor' AND keep_id=?`, two.KeepID))
+				})
+				ctx, now := t.Context(), executionTime
+				w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+				var sent []string
+				refuses, takes := w.answersAs(debrid.KeepRejected), w.answersAs(debrid.KeepReady)
+				w.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+					sent = append(sent, id+" "+q.Release.InfoHash)
+					if id == "one" && q.Release.InfoHash == fixtureHash {
+						return refuses(ctx, id, q)
+					}
+					return takes(ctx, id, q)
+				}
+				start, ok := w.repair()
+				if !ok {
+					t.Fatal("no repair")
+				}
+				w.run(w.NewPass(), start)
+				j, ok := w.goesOn()
+				if !ok || j.KeepID != two.KeepID {
+					t.Fatalf("it does not go on: %+v", j)
+				}
+				if tc.second {
+					second := w.has("two", func(context.Context) ([]debrid.KeepFile, error) { return w.files, nil })
+					w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{w.account, second} }
+				}
+				searches := 0
+				w.Search = func(_ context.Context, title *core.Title, _ string) (rows []core.Release, err error) {
+					if searches++; searches <= missing {
+						err = g.err(now)
+					}
+					if tc.found || err == nil {
+						rows = []core.Release{packFor(title.Episode, rankedHash(other))}
+					}
+					return rows, err
+				}
+				most := missing + 1
+				if tc.found || tc.second {
+					if most = 1; g.spaced && tc.found { // it may have something better
+						most = 2
+					}
+				}
+				for j = w.run(w.NewPass(), j); j.Status != keep.JobDone; j = w.run(w.NewPass(), j) {
+					d := j.WaitUntil.Sub(now)
+					t.Logf("pass %d at %v: %s for %v, sent %v", searches, now.Sub(executionTime), j.Outcome, d, sent)
+					if j.Status != keep.JobParked || j.Outcome != map[bool]keep.JobOutcome{true: keep.JobWaiting, false: keep.JobNoRelease}[tc.found] || d <= 0 || d > 24*time.Hour+5*time.Minute || searches >= most {
+						t.Fatalf("after %d searches: %+v", searches, j)
+					}
+					now = j.WaitUntil
+					if again, ok := w.goesOn(); ok {
+						t.Fatalf("a second job beside it: %+v", again)
+					}
+				}
+				if want := []string{"one " + fixtureHash, tc.sent}; searches != most || !slices.Equal(sent, want) {
+					t.Errorf("%d searches, want %d; sent %v, want %v", searches, most, sent, want)
+				}
+				if w.goesOn(); must(w.Store.LostRelease(ctx, two.KeepID)).Content != "" {
+					t.Error("its loss is still open")
+				}
+			})
+		}
+	}
+}

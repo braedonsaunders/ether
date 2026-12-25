@@ -47,11 +47,10 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	if err != nil {
 		return runner.Result{Err: err}
 	}
-	w := walk{stopped: stopped, open: open, rooms: rooms, released: t.Released, profile: profile, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
+	w := walk{stopped: stopped, open: open, offers: d.offers, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
 	for {
 		r, on := p.try(ctx, long, j, t, d, &w, now)
-		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.nzbs() {
-			// No account takes a torrent. An NZB needs none.
+		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.withoutAdd(p.nzbs()) { // no account takes a torrent
 			w.off, on = &r, true
 		}
 		if !on {
@@ -77,6 +76,10 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	}
 }
 
+// withoutAdd reports whether there can be something for the title that needs no account to
+// take an add now: an NZB, or what another version of it has.
+func (p *pass) withoutAdd(nzbs bool) bool { return nzbs || len(p.others) > 0 }
+
 // unreadHolds is how long an account that cannot be read keeps a title from an
 // NZB: a finished copy may be there.
 const unreadHolds = time.Hour
@@ -92,6 +95,7 @@ var errPassedOver = errors.New("keep: every account that could take the release 
 type walk struct {
 	profile  string
 	stopped  map[keep.OpenContent]bool // other titles' adds stopped at their file selection
+	offers   map[string]decision       // decision.offers
 	open     map[string][]string       // torrents with an open add and its accounts, stopped ones aside
 	rooms    rooms
 	learned  map[int]time.Time // the candidates that cannot be taken now, and when again if that is known
@@ -103,6 +107,7 @@ type walk struct {
 	unread   bool              // an account the title waits for cannot be read: only NZBs are left
 	nzbs     time.Time         // until when no NZB at all is tried
 	released time.Time         // the title
+	put      string            // decision.put: it can go to an account, but nothing was found with it
 }
 
 // try takes the first candidate the job may still send to the accounts.
@@ -144,7 +149,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 				if !known {
 					held = sooner(held, c.until)
 				}
-			case c.state != waits:
+			case c.state != waits && c.state != busy:
 				if behind == nil {
 					behind = rel
 				}
@@ -192,6 +197,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		if eligible || j.AddsSpent() {
 			r.Verdict = runner.Exhausted
 		}
+		if r.Search != nil { // it chose nothing
+			r.Search = &keep.HistorySearch{Found: r.Search.Found, Coverage: r.Search.Coverage, Missing: r.Search.Missing}
+		}
 		return r, false
 	}
 	rel := d.candidates[i]
@@ -207,6 +215,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 			chosen.Why = keep.ChoseNext
 		}
 		r.Search = &chosen
+	}
+	if d, ok := w.offers[rel.InfoHash]; ok && !usenet && all[i].state == there {
+		return p.take(d, rel, r), false
 	}
 	refusal := keep.Attempt{ReleaseID: rel.ID, Outcome: "refused", Content: rel.InfoHash}
 	if i != 0 {
@@ -267,6 +278,13 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 			pass(now.Add(time.Hour), keep.ErrDispatchOpen)
 			return r, true
 		}
+		if p.several && p.up == nil && j.Reason != keep.ReasonPicked && j.Kind != keep.JobSeason && !p.repairs {
+			// It is as if the torrent were seen on the account already: until its add has
+			// ended this version's sources are asked nothing either (followsOther).
+			note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: "pending", Content: rel.InfoHash})
+			r.Verdict, r.Err, r.Found = runner.Downloading, nil, ""
+			return r, false
+		}
 		r.Verdict, r.Err, r.Found = runner.Retry, keep.ErrDispatchOpen, rel.ID
 		return r, false
 	}
@@ -301,7 +319,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 				continue
 			}
 			r.Verdict, r.Err, r.Found = runner.Retry, &core.SourceCooldownError{Until: until, Cause: core.ErrDownloadLimit}, rel.ID
-			if p.nameFull(&r, w); nzbs {
+			if p.nameFull(&r, w); p.withoutAdd(nzbs) {
 				w.off = &r
 				return r, true
 			}
@@ -411,9 +429,9 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 					break
 				}
 			}
-			if nzbs {
+			if p.withoutAdd(nzbs) {
 				// The account is paused, and nothing was sent. The torrents wait
-				// for it as they do. NZBs need no account.
+				// for it as they do.
 				w.off = &r
 				return r, true
 			}
@@ -484,7 +502,11 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		return unread(left), false
 	}
 	if barred && j.Reason != keep.ReasonPicked {
-		pass(free.Add(rand.N(5*time.Minute)), &keep.ExcludedError{Until: free})
+		if until := free.Add(rand.N(5 * time.Minute)); w.put != "" && rel.TorrentInfoHash() == w.put {
+			w.learned[i] = until // the title does not wait for the one that it has lost there
+		} else {
+			pass(until, &keep.ExcludedError{Until: free})
+		}
 		return r, true
 	}
 	if refused {

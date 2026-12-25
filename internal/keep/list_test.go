@@ -23,7 +23,7 @@ func nameTables(t *testing.T, db *sql.DB) {
 	t.Helper()
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS catalog_titles(key BIGINT PRIMARY KEY, type TEXT NOT NULL DEFAULT 'movie', title TEXT NOT NULL DEFAULT '', year INTEGER NOT NULL DEFAULT 0,
- show_title TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0)`,
+ show_title TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, show_key BIGINT NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
  pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`,
 	} {
@@ -94,8 +94,20 @@ func (w *readyWorld) exact(name string) {
 		if !Listed(k.Reasons) {
 			continue // staleList finds a row it should not have
 		}
-		got, row := stored[k.ID], k.Rows[0]
-		if got.state != row.State.String() || got.status != row.Status() || got.warning != store.BoolInt(row.Warning != "") {
+		// In several versions a title has the status of the worst (TestVersionTotals), the
+		// state of each, whether any has a copy if the worst has none, and a warning if one has.
+		got, row := stored[k.ID], k.Lead()
+		var states []string
+		warns := false
+		for _, r := range k.Rows {
+			states = append(states, strings.TrimPrefix(r.Version+" "+r.State.String(), " "))
+			warns = warns || r.Warning != ""
+		}
+		state := strings.Join(states, "\n")
+		if row.Status() != StatusReady && slices.ContainsFunc(k.Rows, TitleRow.Plays) {
+			state += stateHere
+		}
+		if got.state != state || got.status != row.Status() || got.warning != store.BoolInt(warns) {
 			w.t.Errorf("%s: keep %d is stored as %s/%d/%d, reads %s/%s/%q", name, k.ID, got.state, got.status, got.warning, row.State, row.Status(), row.Warning)
 		}
 	}
@@ -341,7 +353,7 @@ func TestListUpgradeAndRestore(t *testing.T) {
 			t.Fatalf("%s: %+v", name, l)
 		}
 	}
-	old := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": 23})))
+	old := must(openOlder(ctx, 23))
 	defer old.Close()
 	w := open(old)
 	for n, job := range []Job{{Status: JobFailed, Outcome: JobExhausted}, {}} {

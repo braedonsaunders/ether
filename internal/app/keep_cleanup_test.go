@@ -124,6 +124,17 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 		exec(`INSERT INTO keep_dispatches(dispatch_id,provider_id,provider_kind,account_fp,credential_fp,content_key,purpose,job_id,keep_id,title_key,claim_id,install_id,node,state,item_id,authorized_at,read_at,updated_at)
  VALUES(?,'box','torbox','someone','',?,?,1,?,?,?,'i','','acked',?,1,1,1)`, "d"+hash, hash, purpose, keep, episode(keeps), "c"+hash, item)
 	}
+	// second has what was written last be of a further version of the title, whose first row
+	// has nothing.
+	second := func() {
+		t.Helper()
+		row := 900 + keeps
+		keeps++
+		exec(`UPDATE keep_titles SET slot='uhd' WHERE id=?`, row)
+		exec(`INSERT INTO keep_titles(id,title_key,profile,created_at,updated_at) SELECT ?,title_key,'HD',0,0 FROM keep_titles WHERE id=?`, 900+keeps, row)
+		exec(`INSERT INTO keep_bindings(keep_id,title_key) SELECT id,title_key FROM keep_titles WHERE id=?`, 900+keeps)
+		exec(`UPDATE keep_titles SET version_of=? WHERE id=?`, 900+keeps, row)
+	}
 	const other = "998" // an id the account does not list
 	cases := []struct {
 		name string
@@ -132,6 +143,18 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 	}{
 		{"nothing knows it", "", func(string, string) {}},
 		{"a copy of a title", debrid.CleanupKept, func(hash, item string) { hold(hash, item, 1) }},
+		{"a copy that only a second version has", debrid.CleanupKept, func(hash, item string) { hold(hash, item, 1); second() }},
+		{"an open add for a second version", debrid.CleanupKept, func(hash, item string) { add(hash, item, "keep-new"); second() }},
+		{"a release picked for a second version", debrid.CleanupWanted, func(hash, item string) { job("waiting", "retry", pick(hash, nil)); second() }},
+		{"what a second version waits for", debrid.CleanupWanted, func(hash, item string) {
+			job("waiting", "add", `{"v":1,"source":"s","release":"r","waits":"`+hash+`"}`)
+			second()
+		}},
+		{"a release that the search for a second version looked at", debrid.CleanupSeen, func(hash, item string) {
+			job("waiting", "add", "")
+			exec(`UPDATE keep_jobs SET attempts=? WHERE keep_id=?`, `[{"release":"r","outcome":"refused","content":"`+hash+`"}]`, 900+keeps)
+			second()
+		}},
 		{"a pack for three episodes", debrid.CleanupKept, func(hash, item string) { hold(hash, item, 3) }},
 		{"a pack of which one episode is left", debrid.CleanupKept, func(hash, item string) {
 			exec(`UPDATE keep_bindings SET hold_id=NULL WHERE keep_id=?`, hold(hash, item, 2))

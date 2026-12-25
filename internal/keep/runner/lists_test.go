@@ -32,7 +32,7 @@ func TestListsTurn(t *testing.T) {
 	}
 	// Their seasons rest as soon as they were looked at.
 	h.sources(0)
-	h.seasons.sources = []string{}
+	h.noSource()
 	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
 	h.lists = func(s *keep.Store) *keep.Lists {
 		return &keep.Lists{Store: s, Profile: profile, Known: h.shows.Known, Read: func(context.Context, string) (keep.ListReading, error) { return in, nil }}
@@ -223,7 +223,7 @@ func TestListsGoOnAfterSeasons(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)
 		_, calm := h.listOfShows(40)
-		h.seasons.sources = []string{} // the seasons rest once they are looked at
+		h.noSource() // the seasons rest once they are looked at
 		h.start()
 		calm()
 		if n := h.keptOfScope("show"); n != 40 {
@@ -248,7 +248,7 @@ func TestListsAndSeasonsSleep(t *testing.T) {
 				h.due = make(chan time.Time)
 				src, calm := h.listOfShows(c.shows)
 				if !c.line {
-					h.seasons.sources = []string{}
+					h.noSource()
 				}
 				h.start()
 				s := calm()
@@ -285,7 +285,7 @@ func TestListsAfterSeasonsStoodStill(t *testing.T) {
 		h := newHarness(t)
 		h.due = make(chan time.Time)
 		src, calm := h.listOfShows(40)
-		h.seasons.sources = []string{}
+		h.noSource()
 		src.known.Store(false)
 		h.start()
 		calm()

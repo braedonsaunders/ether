@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,6 +17,10 @@ type sourceRequests struct {
 	charged atomic.Int32
 	limit   int32       // 0 for none
 	known   atomic.Bool // answered from what an earlier search left
+
+	mu    sync.Mutex
+	again time.Time // the first known time one that was refused can be sent
+	near  bool      // one was refused only to keep the pace, and its turn is near
 }
 
 type sourceRequestsKey struct{}
@@ -48,9 +53,78 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	}
 	ctx, missed := core.WithSearchCoverage(context.WithValue(ctx, sourceRequestsKey{}, asked))
 	rows, err := c.search(ctx, req)
+	asked.refused(ctx, err, c.now())
 	how, until, kinds := asked.part(rows, err, missed)
+	near := false
+	if err != nil || missed.Incomplete() {
+		until, near = asked.missing(until)
+		if how != core.SourceRefused {
+			core.NoteSourceMissing(ctx, sourceOf(c.Config(), c.indexerID()))
+		}
+	}
 	core.NoteSourceAnswer(ctx, how, until, kinds...)
+	if near {
+		core.NoteSourceNear(ctx)
+	}
 	return rows, err
+}
+
+// turnNear is how near the turn of an indexer is that is worth waiting for, and turnSoon
+// how soon one is asked again that is busy with another request of Ether's: that does not
+// say when.
+const (
+	turnNear = time.Minute
+	turnSoon = 30 * time.Second
+)
+
+// noteRefused records on ctx's Keep search when a request of it can be sent that was
+// refused with err. The search can go on, or end with what it has, and forget that one.
+func (c *Client) noteRefused(ctx context.Context, err error) {
+	if r := requestsOf(ctx); r != nil {
+		r.refused(ctx, err, c.now())
+	}
+}
+
+func (r *sourceRequests) refused(ctx context.Context, err error, now time.Time) {
+	var share *core.KeepShareError
+	var gap *searchGapError
+	var at time.Time
+	near := false
+	switch retry := core.SourceRetryAt(err); {
+	case err == nil:
+		return
+	case errors.As(err, &share):
+		at = share.Until
+	case errors.As(err, &gap):
+		at = gap.until
+	case !retry.IsZero():
+		at = retry
+	case errors.Is(err, core.ErrIndexerHostBusy) && ctx.Err() == nil: // else its time ran out
+		turn, known := PacedRetryAfter(err)
+		if !known {
+			turn = turnSoon
+		}
+		at, near = now.Add(turn), turn <= turnNear
+	default:
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.near = r.near || near
+	if r.again.IsZero() || at.Before(r.again) {
+		r.again = at
+	}
+}
+
+// missing is the first known time that what is missing can be asked for, of until and of
+// what was refused (refused).
+func (r *sourceRequests) missing(until time.Time) (time.Time, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if until.IsZero() || !r.again.IsZero() && r.again.Before(until) {
+		until = r.again
+	}
+	return until, r.near
 }
 
 // part is how the source took part in the search that ended with rows and err
@@ -85,14 +159,14 @@ func (r *sourceRequests) part(rows []core.Release, err error, missed *core.Searc
 // withSourcePart has the search of one source record its part apart, until done
 // adds it to ctx's record. One that ended with an error before it came to the
 // source, as when its time ran out, is a source that did not answer.
-func withSourcePart(ctx context.Context) (source context.Context, done func(error)) {
+func withSourcePart(ctx context.Context, of core.IndexerSource) (source context.Context, done func(error)) {
 	source, part := core.WithSourceAnswers(ctx)
 	return source, func(err error) {
 		if err != nil && !part.Noted() {
-			core.NoteSourceAnswer(ctx, core.SourceFailed, time.Time{})
-			return
+			core.NoteSourceAnswer(source, core.SourceFailed, time.Time{})
+			core.NoteSourceMissing(source, of)
 		}
-		core.NoteSourceAnswers(ctx, part)
+		core.NoteSourcePart(ctx, of, part)
 	}
 }
 

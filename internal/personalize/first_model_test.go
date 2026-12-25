@@ -340,14 +340,18 @@ func (c emptyServer) List(ctx context.Context, list string, t core.MediaType, li
 // and a viewer's limits hold for each. An app that keeps its list is told to
 // come back while there are only a few.
 func TestFirstHomeOfANewServerGrows(t *testing.T) {
-	step := make(chan struct{})
+	step, own := make(chan struct{}), make(chan struct{})
 	kept := slices.Clone(generators)
 	t.Cleanup(func() { copy(generators, kept) })
 	for i := range generators {
 		run := kept[i].run
 		generators[i].run = func(b *builder) []*candRow {
-			if b.generic && !b.stored {
+			switch {
+			case b.stored:
+			case b.generic:
 				<-step
+			default:
+				<-own // a viewer's own rows, which would make their Home whole
 			}
 			return run(b)
 		}
@@ -410,6 +414,7 @@ func TestFirstHomeOfANewServerGrows(t *testing.T) {
 	}
 	<-shared.done
 	whole, pending := home(&u)
+	close(own)
 	if shared.err != nil || pending || most < firstHomeRows || len(whole) < shown {
 		t.Errorf("whole Home %v, pending %v, %d rows before it was whole, %v", whole, pending, most, shared.err)
 	}

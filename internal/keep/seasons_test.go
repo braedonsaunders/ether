@@ -1002,7 +1002,7 @@ func TestSeasonPrune(t *testing.T) {
 // and a season pick with its mark.
 func TestSeasonUpgradeAndRestore(t *testing.T) {
 	ctx := t.Context()
-	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": seasonStep - 1})))
+	db := must(openOlder(ctx, seasonStep-1))
 	defer db.Close()
 	must(db.ExecContext(ctx, pinsTable))
 	f := &seasonFixture{T: t, db: db, clock: &testClock{t: testEpoch, db: testEpoch}, manager: actor(2, "sources.manage"), kept: map[int]Keep{}, titles: map[core.RatingKey]*core.Title{}}

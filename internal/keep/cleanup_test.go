@@ -118,6 +118,24 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 	must(db.ExecContext(ctx, `UPDATE keep_jobs SET reason=? WHERE keep_id=?`, ReasonPicked, n))
 	must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,created_at,updated_at) SELECT keep_id,title_key,1,1,kind,'cancelled',0,0 FROM keep_jobs WHERE keep_id=?`, n))
 
+	// A further version is a row of its own: what its jobs name counts as that of the first.
+	version := func(i int, slot string, status JobStatus, reason, record string, notes ...Attempt) {
+		of := title()
+		first := must(s.Bindings(ctx, of.ID))[0]
+		first.HoldID, first.BoundBy = hold(i), BoundByMatch
+		check(t, s.Bind(ctx, first))
+		must(db.ExecContext(ctx, `UPDATE keep_jobs SET status='done' WHERE keep_id=?`, of.ID))
+		var id int64
+		check(t, db.QueryRowContext(ctx, `INSERT INTO keep_titles(title_key,slot,version_of,created_at,updated_at) VALUES(?,?,?,0,0) RETURNING id`, int64(of.TitleKey), slot, of.ID).Scan(&id))
+		must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?)`, id, int64(of.TitleKey)))
+		must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,reason,resume_release,attempts,created_at,updated_at) VALUES(?,?,1,1,'retry',?,?,?,?,0,0)`,
+			id, int64(of.TitleKey), status, reason, record, string(must(json.Marshal(notes)))))
+	}
+	version(60, "uhd", JobParked, "", `{"v":1,"source":"s","release":"r","waits":"`+hash(40)+`"}`, note(41, "refused"), note(42, "pending"))
+	version(61, "uhd", JobQueued, ReasonPicked, pick(43).Encode())
+	version(62, "uhd", JobFailed, ReasonPicked, pick(44).Encode())
+	version(63, "uhd", JobFailed, "", pick(45).Encode())
+
 	bound := title()
 	b := must(s.Bindings(ctx, bound.ID))[0]
 	b.HoldID, b.BoundBy = hold(30), BoundByMatch
@@ -130,7 +148,7 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 	replaced(34, "usenet")
 
 	var asked []string
-	for i := range 40 {
+	for i := range 46 {
 		asked = append(asked, hash(i))
 	}
 	named := func(ids ...int) (out []string) {
@@ -152,7 +170,7 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		read func() (map[string]bool, error)
 		want []string
 	}{
-		{"wanted", func() (map[string]bool, error) { return wanted(asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 26, 28, 29, 39)},
+		{"wanted", func() (map[string]bool, error) { return wanted(asked) }, named(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 26, 28, 29, 39, 40, 42, 43, 44)},
 		{"wanted, of one", func() (map[string]bool, error) { return wanted(named(12)) }, named(12)},
 		{"wanted, of one in both", func() (map[string]bool, error) { return wanted(named(16)) }, named(16)},
 		{"wanted, of one in the notes", func() (map[string]bool, error) { return wanted(named(18)) }, named(18)},
@@ -162,7 +180,7 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		{"wanted, not the one", func() (map[string]bool, error) { return wanted(named(20)) }, nil},
 		{"left", func() (map[string]bool, error) { return s.LeftTorrents(ctx, asked) }, named(31, 33)},
 		{"left, of none", func() (map[string]bool, error) { return s.LeftTorrents(ctx, nil) }, nil},
-		{"seen", func() (map[string]bool, error) { return seen(asked) }, named(25, 27, 35, 36, 37, 38)},
+		{"seen", func() (map[string]bool, error) { return seen(asked) }, named(25, 27, 35, 36, 37, 38, 41)},
 		{"seen, of one", func() (map[string]bool, error) { return seen(named(27)) }, named(27)},
 		{"seen, but it is wanted", func() (map[string]bool, error) { return seen(named(18)) }, nil},
 		{"seen, and refused", func() (map[string]bool, error) { return seen(named(37)) }, named(37)},

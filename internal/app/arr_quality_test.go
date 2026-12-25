@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -61,7 +60,7 @@ func TestImportProfilesFromArrConnection(t *testing.T) {
 		}
 	}))
 	defer arr.Close()
-	var logs bytes.Buffer
+	var logs lockedBuffer
 	a := setupTestAppOwnerWith(t, Options{Logger: slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))})
 	if err := a.cfg.Update(func(c *config.Config) error {
 		c.ArrIntegrations = []config.ArrIntegration{

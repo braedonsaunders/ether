@@ -285,7 +285,8 @@ func TestParkAtBindingChanges(t *testing.T) {
 
 // A step's deadline is checked against the database clock read when it is
 // written: a cooldown that ran out while the write was being fenced is
-// stored just after the write, never already due.
+// stored just after the write, never already due. One that is the look for a source that
+// was missing is it still.
 func TestStepDeadlineAfterWriteClock(t *testing.T) {
 	s, _, clock := newTestStore(t)
 	ctx := t.Context()
@@ -294,6 +295,7 @@ func TestStepDeadlineAfterWriteClock(t *testing.T) {
 	out := must(s.Advance(ctx, j, "b", 0, func(st *Store, cur Job, at time.Time, _ bool) (Job, error) {
 		due := at.Add(time.Millisecond)
 		cur.Status, cur.OwnerNode, cur.LeaseUntil, cur.RetryAt, cur.WaitUntil = JobParked, "", time.Time{}, due, due
+		cur.ResumeRelease = WithAgainAt("", due)
 		// The database clock passes the deadline before the write reads it.
 		clock.db = due.Add(time.Second)
 		return cur, nil
@@ -302,6 +304,9 @@ func TestStepDeadlineAfterWriteClock(t *testing.T) {
 	check(t, s.db.QueryRowContext(ctx, `SELECT due_at,updated_at FROM keep_jobs WHERE id=?`, out.ID).Scan(&due, &written))
 	if due <= written {
 		t.Fatalf("stored deadline %d is not after the write at %d", due, written)
+	}
+	if !out.LooksAgain() {
+		t.Errorf("no look any more: %s, waits until %v", out.ResumeRelease, out.WaitUntil)
 	}
 }
 

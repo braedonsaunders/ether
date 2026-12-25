@@ -598,6 +598,24 @@ func TestFedTitlesByState(t *testing.T) {
 	offered("from now on", kept)
 }
 
+// However long a title waits for its next search, a row of the feeds has it look at once.
+func TestFedEndsALongWait(t *testing.T) {
+	for _, who := range []Reason{owner, byList} {
+		w := newFedHousehold(t)
+		film := w.waitingFor(who, core.MovieKey(1), func(j *Job) {
+			j.WaitUntil, j.WaitingSince = w.clock.db.Add(NoReleaseWait(who == byList, w.clock.db.Add(-1000*time.Hour), w.clock.db)), w.clock.db.Add(-1000*time.Hour)
+		})
+		if _, due := w.s.rankNow(t, film); due || film.WaitUntil.Sub(w.clock.db) < 24*time.Hour {
+			t.Fatalf("%s: %+v", who.Reason, film)
+		}
+		w.brings("film", "one", filmName(1), 2)
+		w.told()
+		if _, due := w.s.rankNow(t, film); !due || len(w.offered(film)) != 1 {
+			t.Errorf("%s: due %t, offered %q", who.Reason, due, w.offered(film))
+		}
+	}
+}
+
 // Whoever wants a title now does not wait as the list did, also if it was just trying
 // what the feeds brought. Else a try changes nothing of how a list's title waits, nor
 // a press of a wait that is not for a search.
@@ -619,6 +637,7 @@ func TestPressDuringTry(t *testing.T) {
 			w := newFedHousehold(t)
 			film := w.waitingFor(byList, core.MovieKey(1), func(j *Job) {
 				j.Outcome, j.WaitUntil, j.WaitingSince = tc.outcome, w.clock.db.Add(48*time.Hour), w.clock.db.Add(-42*time.Hour)
+				j.ResumeRelease = WithAgainAt("", j.WaitUntil) // for a source that was missing
 			})
 			w.brings("film", "one", filmName(1), 2)
 			if w.told(); w.offered(film) == nil {
@@ -641,6 +660,10 @@ func TestPressDuringTry(t *testing.T) {
 			}
 			if _, due := w.s.rankNow(t, got); due != tc.hurried || got.Outcome != tc.outcome || !got.WaitUntil.Equal(want.WaitUntil) || !got.WaitingSince.Equal(want.WaitingSince) {
 				t.Errorf("%s, %+v: due %t, %+v", now.name, tc, due, got)
+			}
+			// The search that comes before that look is not the look.
+			if at := w.clock.db; got.LooksAgain() == tc.hurried || !got.MayLook(at.Add(time.Minute), at.Add(time.Hour), at) {
+				t.Errorf("%s, %+v: the look is over: %+v", now.name, tc, got)
 			}
 		}
 	}

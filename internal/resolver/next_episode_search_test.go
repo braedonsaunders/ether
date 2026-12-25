@@ -52,13 +52,13 @@ func TestNextEpisodeSearchIsNotLostToAnotherShow(t *testing.T) {
 
 	// The dated names make the first show ask a second time, past its one
 	// question. That is not an empty daily budget.
-	s.SearchNextEpisode(nextEpisodeSearchContext(t.Context()), episode(500, "Evening Desk"))
+	s.SearchNextEpisode(nextEpisodeSearchContext(t.Context()), core.ResolveRequest{Title: episode(500, "Evening Desk")})
 	if want := []string{"Evening Desk daily=false", "Evening Desk daily=true"}; !slices.Equal(idx.asked, want) {
 		t.Fatalf("the dated show asked %v, want %v", idx.asked, want)
 	}
 	idx.asked = nil
 	other := episode(501, "Harbor Lane")
-	if !s.SearchNextEpisode(nextEpisodeSearchContext(t.Context()), other) || len(idx.asked) == 0 || idx.asked[0] != "Harbor Lane daily=false" {
+	if !s.SearchNextEpisode(nextEpisodeSearchContext(t.Context()), core.ResolveRequest{Title: other}) || len(idx.asked) == 0 || idx.asked[0] != "Harbor Lane daily=false" {
 		t.Fatalf("another show's search asked %v", idx.asked)
 	}
 
@@ -66,11 +66,11 @@ func TestNextEpisodeSearchIsNotLostToAnotherShow(t *testing.T) {
 	idx.asked = nil
 	third, ctx := episode(502, "Late Ferry"), nextEpisodeSearchContext(t.Context())
 	s.noteSpeculativeBudgetExhausted(core.WithIndexerPurpose(core.WithUnattendedSearch(t.Context()), core.IndexerPurposeWarmup))
-	if s.SearchNextEpisode(ctx, third) || len(idx.asked) != 0 {
+	if s.SearchNextEpisode(ctx, core.ResolveRequest{Title: third}) || len(idx.asked) != 0 {
 		t.Fatalf("searched during the pause: %v", idx.asked)
 	}
 	clock.add(detailBudgetRetry)
-	if !s.SearchNextEpisode(ctx, third) || len(idx.asked) == 0 {
+	if !s.SearchNextEpisode(ctx, core.ResolveRequest{Title: third}) || len(idx.asked) == 0 {
 		t.Fatal("the search was lost during the pause")
 	}
 }
