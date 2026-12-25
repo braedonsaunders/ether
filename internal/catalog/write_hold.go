@@ -236,7 +236,12 @@ const slowChunk = 50 * time.Millisecond
 // the same line as those that a refresh brings.
 type restingWriteKey struct{}
 
-func resting(ctx context.Context) context.Context {
+// resting marks ctx for the writes of a sync. The first one of a server does not rest:
+// somebody has just set it up and waits for the films.
+func (c *Catalog) resting(ctx context.Context) context.Context {
+	if c.getMeta(ctx, "last_sync") == "" {
+		return ctx
+	}
 	return context.WithValue(ctx, restingWriteKey{}, true)
 }
 

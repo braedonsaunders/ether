@@ -450,7 +450,7 @@ func (w *syncWriter) flush(ctx context.Context) error {
 		for _, t := range w.hide {
 			items = append(items, upsertItem{t: t, committed: committed})
 		}
-		err := w.c.upsertSummaryChunks(resting(ctx), items)
+		err := w.c.upsertSummaryChunks(w.c.resting(ctx), items)
 		w.show, w.hide = w.show[:0], w.hide[:0]
 		if w.report {
 			w.c.setProgress(func(p *SyncProgress) {

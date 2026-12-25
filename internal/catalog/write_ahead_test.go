@@ -18,7 +18,7 @@ func TestSlowBackgroundWritesRest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &Catalog{}
 		background := store.WithSQLiteBackgroundWriter(t.Context())
-		sync := resting(background)
+		sync := context.WithValue(background, restingWriteKey{}, true)
 		for _, v := range []struct {
 			name         string
 			ctx          context.Context
@@ -78,5 +78,20 @@ func TestSyncReadsBeforeItsTurn(t *testing.T) {
 	}
 	if facts, _ := ahead(t.Context(), 0); facts {
 		t.Error("somebody's own write reads everything twice")
+	}
+}
+
+// The first sync of a server goes without a rest, every later one with.
+func TestFirstSyncDoesNotRest(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	rests := func() bool { return c.resting(t.Context()).Value(restingWriteKey{}) != nil }
+	if rests() {
+		t.Error("the first sync rests")
+	}
+	if err := c.setMeta(t.Context(), "last_sync", "1766600000"); err != nil {
+		t.Fatal(err)
+	}
+	if !rests() {
+		t.Error("a later sync does not rest")
 	}
 }

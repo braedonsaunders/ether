@@ -373,7 +373,7 @@ func (w *popWriter) flush(ctx context.Context) error {
 	held := time.Since(started)
 	w.limit = nextBatch(w.limit, len(w.pending), held, popWriteBatch)
 	w.pending = w.pending[:0]
-	return w.c.restAfter(resting(ctx), read+held)
+	return w.c.restAfter(w.c.resting(ctx), read+held)
 }
 
 // promoteKeys makes stored titles browsable that now meet the browse bar
