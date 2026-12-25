@@ -71,7 +71,7 @@ func (m *Manager) recoverStalledRead(s *session, g *generation, hls core.HLSSess
 // that has not begun, or whose copy may not be replaced, ends before the slower
 // watch over a running play would notice.
 func (m *Manager) noteUnansweredRead(g *generation, read *sourceRead) {
-	if read != nil && g.waitsSilently() {
+	if read != nil {
 		m.rememberStalledRead(g, read)
 	}
 }
@@ -79,7 +79,7 @@ func (m *Manager) noteUnansweredRead(g *generation, read *sourceRead) {
 // unanswered reports an error that says only that the time to answer ran out.
 func unanswered(err error) bool {
 	var ne net.Error
-	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
+	return errors.Is(err, errDirectReadDeadline) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout()
 }
 
 func (m *Manager) rememberStalledRead(g *generation, read *sourceRead) {
@@ -121,9 +121,6 @@ func (m *Manager) noteStalledRangeRead(g *generation, offset, length int64) {
 	}
 	if read := g.deadReadAttempt.Load(); read != nil && offset <= read.offset && offset+length >= read.offset+read.length {
 		g.deadReadAttempt.CompareAndSwap(read, nil)
-	}
-	if !g.waitsSilently() {
-		return
 	}
 	key := stalledReleaseKey{g.sess.ident.key, g.releaseID()}
 	m.stalledMu.Lock()

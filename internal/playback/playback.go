@@ -254,6 +254,9 @@ type Options struct {
 	// DeliveryOutboundPolicy supplies the live routing policy for redirect
 	// decisions (defaults to egress.Current).
 	DeliveryOutboundPolicy func() egress.Policy
+	// DirectReadBudget is how long a read of the original file may bring nothing
+	// from a source that can try again (default 25s).
+	DirectReadBudget time.Duration
 	// Now is the clock (tests).
 	Now func() time.Time
 }
@@ -279,6 +282,7 @@ func (o *Options) defaults() {
 	def(&o.IndexTimeout, 60*time.Second)
 	def(&o.SpeedCheckInterval, 2*time.Second)
 	def(&o.SpeedGrace, 20*time.Second)
+	def(&o.DirectReadBudget, 25*time.Second)
 	if o.SpeedThreshold <= 0 {
 		o.SpeedThreshold = 0.8
 	}

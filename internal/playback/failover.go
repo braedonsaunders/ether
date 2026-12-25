@@ -2384,7 +2384,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 		g.usenetUsed.Store(true)
 		return nil
 	})
-	if res.Release.Protocol == core.ProtocolUsenet && !s.caps.Download && !s.caps.StaticRead {
+	if !s.caps.Download && !s.caps.StaticRead {
 		if err := m.verifyStalledRanges(ctx, g); err != nil {
 			m.dropGeneration(g)
 			return nil, err

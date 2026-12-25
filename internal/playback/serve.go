@@ -422,7 +422,7 @@ func (m *Manager) streamClient(ctx context.Context, w io.Writer, s *session, sta
 
 func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session, g *generation, start, length int64, freshCoordinates, capacityFailover bool, grant *provisionalGrant) error {
 	if ctx.Value(directReadBudgetKey{}) == nil {
-		ctx = context.WithValue(ctx, directReadBudgetKey{}, 25*time.Second)
+		ctx = context.WithValue(ctx, directReadBudgetKey{}, m.opts.DirectReadBudget)
 	}
 	if g == nil || s.current() != g {
 		return errEndResponse

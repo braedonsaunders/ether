@@ -24,6 +24,7 @@ import (
 type silentServer struct {
 	silent  atomic.Bool
 	givesUp bool // the reader ends its wait by itself, before the play is given up
+	debrid  bool // a debrid provider's server, not a Usenet one
 	asked   atomic.Int32
 	waiting chan struct{}
 }
@@ -49,6 +50,11 @@ func (s silentSource) ReadAtContext(ctx context.Context, p []byte, off int64) (i
 	return 0, ctx.Err()
 }
 
+// silentHost is a debrid provider's server, whose links can be tried again.
+type silentHost struct{ silentSource }
+
+func (silentHost) RetryDirectPlay() bool { return true }
+
 type silentEngine struct {
 	issue94Engine
 	server *silentServer
@@ -57,6 +63,9 @@ type silentEngine struct {
 func (e silentEngine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
 	source := &issue94Source{bytes.NewReader(bytes.Repeat([]byte("x"), midfilmBytes)), id}
 	if id == "first" {
+		if e.server.debrid {
+			return silentHost{silentSource{source, e.server}}, nil
+		}
 		return silentSource{source, e.server}, nil
 	}
 	return source, nil
@@ -68,19 +77,26 @@ func (e silentEngine) Open(_ context.Context, id string, _ []byte) (core.MediaSo
 // press of Play, and the first copy is good again once its server answers.
 func TestPlexLeavesACopyWhoseServerWentSilent(t *testing.T) {
 	for _, c := range []struct {
-		name    string
-		givesUp bool
+		name            string
+		givesUp, debrid bool
+		watched         bool // the watch over the play runs
 	}{
-		{"playback stops waiting", false},
-		{"the reader stops waiting", true},
+		{"playback stops waiting", false, false, true},
+		{"the reader stops waiting", true, false, true},
+		{"a debrid server, and playback stops waiting", false, true, true},
+		{"a debrid server, and the read runs out of time", false, true, false},
 	} {
-		t.Run(c.name, func(t *testing.T) { leavesSilentCopy(t, c.givesUp) })
+		t.Run(c.name, func(t *testing.T) { leavesSilentCopy(t, c.givesUp, c.debrid, c.watched) })
 	}
 }
 
-func leavesSilentCopy(t *testing.T, givesUp bool) {
-	usenet := &silentServer{givesUp: givesUp, waiting: make(chan struct{}, 1)}
+func leavesSilentCopy(t *testing.T, givesUp, debrid, watched bool) {
+	host := &silentServer{givesUp: givesUp, debrid: debrid, waiting: make(chan struct{}, 1)}
 	var ahead atomic.Int64
+	checks := 50 * time.Millisecond
+	if !watched {
+		checks = time.Hour
+	}
 	cfg := config.Defaults(t.TempDir())
 	cfg.Quality.Default, cfg.Quality.DefaultAway, cfg.Quality.Rules = "test", "", nil
 	cfg.Quality.Profiles = []core.QualityProfile{{Name: "test", MaxHeight: 1080}}
@@ -88,6 +104,9 @@ func leavesSilentCopy(t *testing.T, givesUp bool) {
 	cfg.Cache.DetailWarmup = "off"
 	first := mobileSlotRelease("first", "Fjord.Harbor.1999.1080p.WEB-DL.H.264.DDP5.1-AAA", 9)
 	second := mobileSlotRelease("second", "Fjord.Harbor.1999.1080p.WEB-DL.H.264.DDP5.1-BBB", 8)
+	if debrid {
+		first.Protocol, second.Protocol = core.ProtocolTorrent, core.ProtocolTorrent
+	}
 	rs := resolver.New(&issue94Indexer{[]core.Release{first, second}}, nil, nil, cfg, resolver.Options{})
 	defer rs.Close()
 	f := newFixture(func(d *testServerDeps) {
@@ -97,7 +116,7 @@ func leavesSilentCopy(t *testing.T, givesUp bool) {
 	defer f.srv.Close()
 	tr := &issue94Transcoder{newFakeTranscoder(core.Decision{})}
 	const duration = 100 * time.Minute
-	mgr, err := playback.New(playback.Deps{Catalog: f.catalog, Resolver: rs, Engine: silentEngine{server: usenet}, Transcoder: tr,
+	mgr, err := playback.New(playback.Deps{Catalog: f.catalog, Resolver: rs, Engine: silentEngine{server: host}, Transcoder: tr,
 		SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return rs.ProfileFor(c, u) },
 		NativeProbe: func(_ context.Context, source core.MediaSource) (*core.MediaInfo, error) {
 			return &core.MediaInfo{Container: "mkv", Duration: duration, Size: midfilmBytes, BitrateKbps: 5000, Streams: []core.StreamInfo{
@@ -107,8 +126,8 @@ func leavesSilentCopy(t *testing.T, givesUp bool) {
 			}}, nil
 		},
 	}, cfg, playback.Options{DataDir: t.TempDir(), SessionSurface: func(string) string { return "" },
-		SpeedCheckInterval: 50 * time.Millisecond,
-		Now:                func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }})
+		SpeedCheckInterval: checks, DirectReadBudget: 5 * time.Second,
+		Now: func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +202,7 @@ func leavesSilentCopy(t *testing.T, givesUp bool) {
 			code, body, _ = request(session, http.MethodGet, file.Key, "Range", "bytes=500000-")
 		}()
 		if !givesUp {
-			<-usenet.waiting
+			<-host.waiting
 		}
 		for waits := true; waits; {
 			select {
@@ -212,13 +231,13 @@ func leavesSilentCopy(t *testing.T, givesUp bool) {
 	}
 	const middle = 3_000_000
 	file = play("two", middle, "first")
-	usenet.silent.Store(true)
+	host.silent.Store(true)
 	breaks("two", file)
 	stop("two")
 
-	usenet.asked.Store(0)
+	host.asked.Store(0)
 	file = play("three", middle, "second")
-	if asked := usenet.asked.Load(); asked != 1 {
+	if asked := host.asked.Load(); asked != 1 {
 		t.Errorf("asked the silent server %d times in one start, want 1", asked)
 	}
 	if code, body, err := request("three", http.MethodGet, file.Key, "Range", "bytes=500000-"); code != http.StatusPartialContent || len(body) != midfilmBytes-500_000 {
@@ -227,7 +246,7 @@ func leavesSilentCopy(t *testing.T, givesUp bool) {
 	stop("three")
 
 	// Its server answers again.
-	usenet.silent.Store(false)
+	host.silent.Store(false)
 	ahead.Add(int64(time.Minute))
 	if ps, err := mgr.PrepareExactVariant(context.Background(), &ownerUser, fightClub.Key, core.ClientCaps{ClientID: "other", Protocol: "plex"}, "first"); err != nil || ps.Resolution.Release.ID != "first" {
 		t.Errorf("the first copy stays away although its server answers again: %+v, %v", ps, err)
