@@ -72,17 +72,6 @@ func withSnapshotUpdate(files []SnapshotFile, version string) []SnapshotFile {
 	return append(files[:len(files):len(files)], SnapshotFile{Name: preMigrateUpdateFile, Data: data})
 }
 
-func snapshotVersion(files []SnapshotFile) string {
-	for _, f := range files {
-		if f.Name == preMigrateUpdateFile {
-			var u snapshotUpdate
-			_ = json.Unmarshal(f.Data, &u)
-			return u.Version
-		}
-	}
-	return ""
-}
-
 // snapshotMissing is called when the update to version could not keep a snapshot. An
 // older one stays, with marker for what is still to be done with it.
 func snapshotMissing(path, version string, cause error, marker []byte) {

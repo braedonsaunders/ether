@@ -319,8 +319,13 @@ func TestContinueWatchingHasPlacesOfItsOwn(t *testing.T) {
 			t.Fatalf("Continue Watching of person %d has to wait", viewer)
 		}
 	}
-	if !add(9, true) || !add(9, true) || add(9, true) {
-		t.Errorf("one person may have %d builds of it", homeViewerBuilds)
+	for range homeViewerBuilds {
+		if !add(9, true) {
+			t.Errorf("one person may have %d builds of it", homeViewerBuilds)
+		}
+	}
+	if add(9, true) {
+		t.Errorf("one person has more than %d builds of it", homeViewerBuilds)
 	}
 }
 
