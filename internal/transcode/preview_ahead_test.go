@@ -1034,6 +1034,11 @@ func TestRoomForPreviewsAhead(t *testing.T) {
 		{"a film that has time to spare", 0, film(1.3), true},
 		{"a film on the only place", 1, film(1.3), true},
 		{"a film that has none", 0, film(1.2), false},
+		{"a film that is just being opened", 0, func(_ *testing.T, m *Manager) {
+			life := &encoderLifetime{m: m}
+			life.encoding.Store(true)
+			m.encoders = map[*encoderLifetime]struct{}{life: {}}
+		}, false},
 		{"a live channel", 0, hold(SlotViewer), false},
 		{"a channel that is made ready", 0, hold(SlotLivePrep), false},
 		{"a download", 0, hold(SlotBackground), true},

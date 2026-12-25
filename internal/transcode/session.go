@@ -472,9 +472,9 @@ type run struct {
 	speedSampler         encodeSpeedSampler
 	speedCommand         Command
 	speedReservation     *hardwareReservation
-	speedWaiting         bool              // it waited for its source or was held back; guarded by Session.mu
-	speedReadyAt         time.Time         // when that was over; guarded by Session.mu
-	measured             encodeSpeedSample // the newest complete one; guarded by Session.mu
+	speedWaiting         bool      // it waited for its source or was held back; guarded by Session.mu
+	speedReadyAt         time.Time // when that was over; guarded by Session.mu
+	measuredAt           time.Time // when its speed was last known; guarded by Session.mu
 	requested            time.Time
 	firstFragmentAt      time.Time
 	firstFragmentTrack   int

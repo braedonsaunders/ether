@@ -138,8 +138,9 @@ func (s *Session) hasTimeToSpareLocked() bool {
 	case r.paused:
 		return true
 	}
+	// Its newest speed is at least ladderAdmissionSpeed if tightAt is older.
 	now := s.m.now()
-	return r.measured.speed >= ladderAdmissionSpeed && now.Sub(r.measured.at) <= previewRoomFresh && now.Sub(s.tightAt) >= previewRoomHold
+	return now.Sub(r.measuredAt) <= previewRoomFresh && now.Sub(s.tightAt) >= previewRoomHold
 }
 
 // MayPreviewAhead says whether a preview nobody has asked for may be made
@@ -254,7 +255,7 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 		sample.ladderSlow = 0
 		return
 	}
-	r.measured = encodeSpeedSample{at: p.Updated, speed: speed}
+	r.measuredAt = p.Updated
 	if speed < ladderAdmissionSpeed {
 		s.tightAt = p.Updated
 	}

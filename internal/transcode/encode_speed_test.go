@@ -486,6 +486,10 @@ func TestPreviewsBesideAConversionThatStands(t *testing.T) {
 		if c.reaped(); !c.room() {
 			t.Error("no room at the end of the film")
 		}
+		if c.r.finished = false; c.room() {
+			t.Error("room before anybody knows how it ended")
+		}
+		c.r.finished = true
 		if c.r.err = errors.New("failed"); c.room() {
 			t.Error("room after a failure")
 		}
@@ -584,6 +588,25 @@ func stopsARun(fn *ast.FuncDecl) (stops bool) {
 		return true
 	})
 	return stops
+}
+
+// A run is also held back while it waits to take over from another one.
+func TestEncodeSpeedDropsTimeBeforeItTookOver(t *testing.T) {
+	const second = time.Second
+	c := newConversion(AccelNone)
+	c.sample(2*second, 4*second)
+	c.r.paused = true
+	c.observe(3 * second)
+	c.r.paused = false
+	c.observe(4 * second)
+	c.sample(5*second, 5*second)
+	if !c.r.measuredAt.IsZero() {
+		t.Error("the time in which it was held back is counted")
+	}
+	c.sample(7*second, 9*second)
+	if !c.room() {
+		t.Error("no room beside a fast one")
+	}
 }
 
 // The end of a real run leaves room at once, however slow it was.
