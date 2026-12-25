@@ -936,6 +936,12 @@ func (s *Server) sessionHeartbeat() time.Duration {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/:/scrobble", "/:/unscrobble", "/:/rate", "/actions/removeFromContinueWatching":
+		var done context.CancelFunc
+		r, done = frontend.KeepSave(r)
+		defer done()
+	}
 	if s.metadataReads != nil && isMetadataRead(r) {
 		s.metadataReads.ServeHTTP(w, r)
 		return

@@ -129,7 +129,13 @@ func (i *instance) requestLog(rt route.Route, next http.Handler) http.Handler {
 
 func (i *instance) routeMiddleware(rt route.Route, next http.Handler) http.Handler {
 	inner := i.authenticatedRoute(rt, next)
+	saves := userDataSave(rt)
 	return i.requestLog(rt, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if saves {
+			var done context.CancelFunc
+			r, done = frontend.KeepSave(r)
+			defer done()
+		}
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			ctx := r.Context()
 			if r.Method == http.MethodHead && (rt.Pattern == "/Items/{id}/Download" || rt.Pattern == "/Items/{id}/File") {
@@ -162,6 +168,22 @@ func (i *instance) routeMiddleware(rt route.Route, next http.Handler) http.Handl
 		}
 		inner.ServeHTTP(w, r)
 	}))
+}
+
+// userDataSave reports a route that stores what a viewer pressed: watched, a
+// favorite or a rating.
+func userDataSave(rt route.Route) bool {
+	if rt.Method == http.MethodGet || rt.Method == http.MethodHead {
+		return false
+	}
+	pattern := strings.TrimSuffix(rt.Pattern, "/Delete")
+	for _, item := range []string{"/UserPlayedItems/{itemId}", "/PlayedItems/{itemId}", "/UserFavoriteItems/{itemId}", "/FavoriteItems/{itemId}",
+		"/UserItems/{itemId}/Rating", "/Items/{itemId}/Rating", "/UserItems/{itemId}/UserData", "/Items/{itemId}/UserData"} {
+		if strings.HasSuffix(pattern, item) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSensitiveAuthRoute(pattern string) bool {

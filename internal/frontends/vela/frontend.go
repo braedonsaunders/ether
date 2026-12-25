@@ -899,6 +899,11 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	case "GET /vela/v0/live/guide", "POST /vela/v0/live/guide/window":
 		w, r = timeLiveGuide(w, r)
 	}
+	if r.Pattern == "POST /vela/v0/titles/{id}/watch" {
+		var done context.CancelFunc
+		r, done = frontend.KeepSave(r)
+		defer done()
+	}
 	if r.Pattern == "POST /vela/v0/titles/{id}/watch" || r.Pattern == "POST /vela/v0/playback" {
 		r = r.WithContext(context.WithValue(r.Context(), requestReceivedKey{}, received))
 	}
