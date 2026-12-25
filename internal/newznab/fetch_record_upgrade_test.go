@@ -14,7 +14,7 @@ func TestFetchRecordSchema(t *testing.T) {
 	db := store.OpenTest(t)
 	indexQuery := `SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?`
 	if store.DialectOf(db) == store.Postgres {
-		indexQuery = `SELECT count(*) FROM pg_indexes WHERE indexname=?`
+		indexQuery = `SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema() AND indexname=?`
 	}
 	for name, want := range map[string]int{"newznab_fetches_indexer": 1, "newznab_fetches_release": 0} {
 		var n int
