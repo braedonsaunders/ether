@@ -171,6 +171,7 @@ var mixedSections = map[string]map[string]Scope{
 		"rtxVideo":               Local, // executable, GPU and enhancement resource limits are node-specific
 		"seekPreviews":           Local,
 		"seekPreviewsNearby":     Local, // costs this node's processor
+		"plexMediaDir":           Local,
 		"videoTranscoding":       Local, // node-local transcode policy like maxTranscodes
 		"ffmpegPath":             Local,
 		"ffprobePath":            Local,

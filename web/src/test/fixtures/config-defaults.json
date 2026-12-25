@@ -401,6 +401,7 @@
       },
       "seekPreviewsNearby": 10,
       "seekPreviews": true,
+      "plexMediaDir": "",
       "videoTranscoding": "on",
       "ffmpegPath": "",
       "ffprobePath": "",

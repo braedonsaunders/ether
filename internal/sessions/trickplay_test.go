@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -183,6 +184,64 @@ func TestSessionSheetWithoutARequest(t *testing.T) {
 	provider.ensured = nil
 	if offer, err := b.SessionTrickplayOffer(t.Context(), access, "s"); err != nil || !offer.OnDemand || len(provider.ensured) != 0 {
 		t.Fatalf("offer %+v, %v, %d windows", offer, err, len(provider.ensured))
+	}
+}
+
+type storedSheetTrickplay struct {
+	pendingSheetTrickplay
+	index string
+}
+
+func (p *storedSheetTrickplay) StoredTrickplayIndex(core.TrickplaySource) string { return p.index }
+
+// Which index a client that reads one gets is decided once for a playback. The
+// sheets and the places in them are the same ones whatever was decided, and
+// when a stored index turns up or goes away later.
+func TestStoredIndexLeavesTheSheets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index-sd.bif")
+	if err := os.WriteFile(path, []byte("index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, later := range map[string]string{path: "", "": path} {
+		viewer, device := &core.Viewer{ID: 7}, core.Device{ID: "phone"}
+		provider := &storedSheetTrickplay{pendingSheetTrickplay: pendingSheetTrickplay{jpeg: tinyJPEG(t), reads: 1}, index: name}
+		provider.interval, provider.width = 10*time.Second, 8
+		play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "film"}}, Info: core.MediaInfo{
+			Duration: time.Hour, Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}},
+		}}
+		b := &Broker{
+			deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: provider,
+				Playback:     &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}},
+				ActiveViewer: func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+				Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+					return &core.Title{Key: 5}, nil
+				}, Now: time.Now,
+			},
+			sessions: map[string]*brokerSession{"s": {
+				public: frontend.Session{ID: "s", ViewerID: viewer.ID, Item: 5, Protocol: "vela", Device: device}, playID: play.ID, grant: "grant",
+			}},
+		}
+		access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}
+		for _, index := range []string{name, later, name} {
+			provider.index, provider.ensured = index, nil
+			file, err := b.SourceStoredTrickplay(play)
+			if err != nil || (file != nil) != (name != "") {
+				t.Fatalf("began with %q, now %q: stored index %v, %v", name, index, file != nil, err)
+			}
+			if file != nil {
+				_ = file.Close()
+			}
+			offer, err := b.SessionTrickplayOffer(t.Context(), access, "s")
+			if err != nil || offer.Interval != 10*time.Second || offer.Columns != 5 || offer.Rows != 2 || offer.Count != 360 || !offer.OnDemand {
+				t.Fatalf("began with %q, now %q: offer %+v, %v", name, index, offer, err)
+			}
+			if _, err := b.SessionTrickplaySheet(t.Context(), access, "s", 8, 2, false, 25, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(provider.ensured) != 2 || provider.ensured[0].Request.Start != 250*time.Second || provider.ensured[1].Request.Start != 200*time.Second || provider.ensured[1].Request.Slots != 10 {
+				t.Fatalf("began with %q, now %q: asked for %+v", name, index, provider.ensured)
+			}
+		}
 	}
 }
 

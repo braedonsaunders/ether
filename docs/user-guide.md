@@ -985,6 +985,12 @@ progresses. There are two ways:
 
 Thumbnails are kept in the data folder, so the next play finds them.
 
+If a Plex Media Server that uses the same local files has already made
+thumbnails, Ether can show those instead. Give Ether read-only access to the
+server's **Media** folder, then enter its path under **Playback › Streams &
+transcoding › More options › Plex thumbnail folder**. Files without a match and
+streamed titles keep using Ether's own thumbnails.
+
 ## Pre-rolls
 
 A pre-roll is a short video of your own, such as a cinema sting or a seasonal
@@ -1908,6 +1914,10 @@ language model when the host provides `ETHER_AI_BASE_URL` and `ETHER_AI_MODEL`
 instance. You remain in control: turning the language model off, choosing your
 own provider or clearing the settings overrides the default and persists across
 restarts and backup restores.
+
+Answers are as long as the model allows. To keep the answers of a paid model
+short, set **Token limit per answer** under **More options**. The model's
+thinking counts towards it.
 
 ## Add a title by hand
 

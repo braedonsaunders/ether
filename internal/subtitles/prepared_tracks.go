@@ -36,6 +36,7 @@ type preparedTrackLookupKey struct {
 
 type preparedTrackLookup struct {
 	done      chan struct{}
+	began     time.Time
 	until     time.Time
 	waitUntil time.Time // the first play response's deadline
 	candidate *Candidate
@@ -101,7 +102,7 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 	}
 	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
+		ctx, cancel = context.WithDeadline(ctx, StartupSearchDeadline(deadline, p.RequestedAt, time.Now()))
 		defer cancel()
 	}
 	var tracks []core.StreamInfo
@@ -110,6 +111,9 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 		lookup := s.prepareTrackLookup(start, budget, p, key)
 		if lookup == nil {
 			continue
+		}
+		if p.Searching != nil {
+			p.Searching(lookup.began)
 		}
 		if deadline.IsZero() {
 			select {
@@ -121,7 +125,7 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 			wait := ctx
 			if p.Foreground {
 				var cancel context.CancelFunc
-				wait, cancel = context.WithDeadline(ctx, s.prepared.responseDeadline(lookup, deadline))
+				wait, cancel = context.WithDeadline(ctx, s.prepared.responseDeadline(lookup, StartupSearchDeadline(deadline, p.RequestedAt, lookup.began)))
 				defer cancel()
 			}
 			select {
@@ -141,6 +145,27 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 		}
 	}
 	return tracks
+}
+
+const (
+	startupSearchTime  = 2 * time.Second
+	startupLongestWait = 5500 * time.Millisecond
+)
+
+// StartupSearchDeadline gives a subtitle search that began late in a Play its
+// time to answer, but never holds the Play for longer than startupLongestWait.
+func StartupSearchDeadline(deadline, requested, began time.Time) time.Time {
+	if requested.IsZero() || began.IsZero() {
+		return deadline
+	}
+	answer, last := began.Add(startupSearchTime), requested.Add(startupLongestWait)
+	if answer.After(last) {
+		answer = last
+	}
+	if answer.After(deadline) {
+		return answer
+	}
+	return deadline
 }
 
 // responseDeadline keeps a slow search from delaying one Play twice, once in
@@ -264,7 +289,7 @@ func (s *Service) prepareTrackLookup(start func(func(context.Context)) bool, bud
 			return nil
 		}
 	}
-	lookup := &preparedTrackLookup{done: make(chan struct{})}
+	lookup := &preparedTrackLookup{done: make(chan struct{}), began: time.Now()}
 	t.lookups[key] = lookup
 	t.workers++
 	t.mu.Unlock()
@@ -547,11 +572,17 @@ func (s *Service) fetchPreparedTrack(ctx context.Context, budget *AutomaticBudge
 	}
 	status := "error"
 	if spent, err := budget.Spend(spendCtx, a, s.now(), entry.match.ProviderID == "opensubtitles"); err == nil && spent {
-		if work, err := s.pickPluginSubtitle(ctx, &entry.title, entry.match); err == nil {
-			if _, err = s.fetchAndCache(work, fileID, entry.match, entry.key.title); err == nil {
-				s.recordPreparedSelection(entry, fileID)
-				status = "attached"
-			}
+		work, err := s.pickPluginSubtitle(ctx, &entry.title, entry.match)
+		if err == nil {
+			_, err = s.fetchAndCache(work, fileID, entry.match, entry.key.title)
+		}
+		if err == nil {
+			s.recordPreparedSelection(entry, fileID)
+			status = "attached"
+		} else {
+			s.warnAutomaticFailure(entry.viewer, entry.key.title, entry.key.lang, &entry.match, err)
+			s.settleAutomaticDownload(ctx, budget, a, err)
+			return
 		}
 	}
 	_ = budget.Finish(ctx, a, status)
