@@ -51,7 +51,7 @@ func TestViewerRulesIsolationAndScopes(t *testing.T) {
 			if got := len(c.FilterVisibility(ctx, []core.Title{title})); got != want {
 				t.Fatalf("viewer %d discovery=%d want %d", u.ID, got, want)
 			}
-			if !c.VisibleForViewer(u, &title) {
+			if !c.VisibleForViewer(u, &title) || !c.RulesAllow(ctx, u, &title) {
 				t.Fatal("browsing-only rule blocked lookup")
 			}
 		}
@@ -174,7 +174,7 @@ func TestStoredViewerRulesRecovery(t *testing.T) {
 	}
 	for _, id := range []int64{2, 3} {
 		u := &core.User{ID: id}
-		if c.VisibleForViewer(u, &title) || c.DiscoveryVisibleForViewer(u, &title) {
+		if c.VisibleForViewer(u, &title) || c.RulesAllow(t.Context(), u, &title) || c.DiscoveryVisibleForViewer(u, &title) {
 			t.Fatalf("broken viewer %d leaked direct title", id)
 		}
 		for _, search := range []bool{false, true} {
@@ -230,5 +230,39 @@ func TestSearchVisibilityMaskMatchesStrictViewerPolicy(t *testing.T) {
 		if want := c.visibleFor(ctx, filter, &title); got != want {
 			t.Errorf("title %v: mask %t, policy %t", title.Key, got, want)
 		}
+	}
+}
+
+// The rules say nothing about a release date: a film that is only in cinemas is hidden by
+// the digital mode and not by them, and one that they hide is hidden in every mode.
+func TestRulesAllowBeforeTheDigitalDate(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{ReleaseMode: config.ModeDigital}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &core.User{ID: 5}
+	if err := c.PutViewerRules(t.Context(), u.ID, ViewerRules{Mode: "custom", VisibilityDefault: "show", Exclusions: []core.LibraryExclusion{{
+		Action: "hide", MediaType: "movie", Match: "all", Rules: []core.CollectionRule{{Field: "genre", Op: "in", Value: json.RawMessage(`["Horror"]`)}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		genre         string
+		days          int
+		visible, rule bool
+	}{{"Drama", 900, true, true}, {"Drama", 20, false, true}, {"Horror", 900, false, false}, {"Horror", 20, false, false}} {
+		x := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, IDs: core.IDs{TMDB: 1}, Title: "Film", Genres: []string{tc.genre}, Released: time.Now().AddDate(0, 0, -tc.days), HomeReleaseChecked: true}
+		if got := c.VisibleForViewer(u, &x); got != tc.visible {
+			t.Errorf("%s, out for %d days: visible %t", tc.genre, tc.days, got)
+		}
+		if got := c.RulesAllow(t.Context(), u, &x); got != tc.rule {
+			t.Errorf("%s, out for %d days: allowed %t", tc.genre, tc.days, got)
+		}
+		x.Adult = true
+		if c.RulesAllow(t.Context(), u, &x) {
+			t.Error("an adult title is allowed")
+		}
+	}
+	if c.RulesAllow(t.Context(), u, nil) {
+		t.Error("no title is allowed")
 	}
 }

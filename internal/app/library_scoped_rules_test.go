@@ -199,7 +199,7 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 					}
 
 					title, err := a.catalog.Get(ctx, narutoKey)
-					if err != nil || title == nil || !a.catalog.VisibleForViewer(owner, title) {
+					if err != nil || title == nil || !a.catalog.VisibleForViewer(owner, title) || !a.catalog.RulesAllow(ctx, owner, title) {
 						t.Errorf("direct lookup: %v, %v", title, err)
 					}
 					if title != nil && a.catalog.DiscoveryVisibleForViewer(owner, title) == canonical {
