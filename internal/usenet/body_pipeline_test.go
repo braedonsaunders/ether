@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1233,19 +1234,31 @@ func TestBodyPipelineRefillsBeforeReadingTail(t *testing.T) {
 // more can be sent, but what the peer had answered is still there to read.
 type closedForWrites struct {
 	net.Conn
-	left atomic.Int32
+	left  atomic.Int32
+	cause error
 }
 
 func (c *closedForWrites) Write(b []byte) (int, error) {
 	if c.left.Add(-1) < 0 {
-		return 0, &net.OpError{Op: "write", Net: "tcp", Err: syscall.ECONNABORTED}
+		return 0, &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", c.cause)}
 	}
 	return c.Conn.Write(b)
 }
 
 // A command that can no longer be sent says nothing about the articles asked for before
 // it: their answers count, and only the unsent one is asked for again.
+// On a network that is down nobody answers any more: the front fails at once then, and the
+// article goes to another provider without waiting for the time limit.
 func TestBodyRefillThatCannotBeSentLeavesEarlierReplies(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		read  bool
+	}{{syscall.ECONNABORTED, true}, {syscall.ECONNRESET, true}, {syscall.EPIPE, true}, {syscall.ENETUNREACH, false}, {syscall.ETIMEDOUT, false}} {
+		t.Run(tc.cause.Error(), func(t *testing.T) { testBodyRefillThatCannotBeSent(t, tc.cause, tc.read) })
+	}
+}
+
+func testBodyRefillThatCannotBeSent(t *testing.T, cause error, read bool) {
 	dial := func(context.Context, string, string) (net.Conn, error) {
 		client, server := net.Pipe()
 		t.Cleanup(func() { client.Close(); server.Close() })
@@ -1260,7 +1273,7 @@ func TestBodyRefillThatCannotBeSentLeavesEarlierReplies(t *testing.T) {
 			_, _ = io.WriteString(server, "430 missing\r\n")
 			_, _ = io.WriteString(server, "430 missing\r\n430 missing\r\n")
 		}()
-		c := &closedForWrites{Conn: client}
+		c := &closedForWrites{Conn: client, cause: cause}
 		c.left.Store(1) // the window of three commands
 		return c, nil
 	}
@@ -1288,9 +1301,12 @@ func TestBodyRefillThatCannotBeSentLeavesEarlierReplies(t *testing.T) {
 		t.Fatalf("%d replies after %d refills: %v", len(replies), asked, replies)
 	}
 	for i, err := range replies[:3] {
-		if !errors.Is(err, ErrNoSuchArticle) {
-			t.Errorf("article %d got %v instead of its own answer", i+1, err)
+		if (read || i == 0) != errors.Is(err, ErrNoSuchArticle) {
+			t.Errorf("article %d got %v, its own answer wanted: %v", i+1, err, read || i == 0)
 		}
+	}
+	if !read && (errors.Is(replies[1], errPipelineUnanswered) || !errors.Is(replies[1], cause)) {
+		t.Errorf("the front got %v", replies[1])
 	}
 	if !errors.Is(replies[3], errPipelineUnanswered) {
 		t.Errorf("the refill got %v", replies[3])

@@ -96,14 +96,15 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 					writeErr := c.sendBodyTail(ctx, normalized)
 					result(writeErr)
 					if writeErr != nil {
-						if ctx.Err() != nil || isTimeoutError(writeErr) {
+						if ctx.Err() != nil || !isPeerClosed(writeErr) {
 							c.broken = true
 							fail(i, writeErr)
 							return
 						}
-						// The peer is gone. It may have answered what was asked
+						// The peer has closed. It may have answered what was asked
 						// before, and that is read: an article at the front does
-						// not pay for a command behind it.
+						// not pay for a command behind it. When it has not, the
+						// read ends at once.
 						unsent, c.broken = writeErr, false
 					}
 				}
