@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -206,21 +207,194 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 
 func TestLiveTVLogoUsesSourceHost(t *testing.T) {
 	serverSource := Source{Auth: &SourceAuth{Server: "https://panel.example:8443"}}
-	if !liveTVLogoUsesSourceHost(serverSource, "https://PANEL.example/username/password/logo.png") {
+	if !liveTVLogoUsesSourceHost(serverSource, Channel{}, "https://PANEL.example/username/password/logo.png") {
 		t.Fatal("expected Xtream server-host logo to be omitted")
 	}
 	playlistSource := Source{
 		PlaylistURL: "https://provider.example/user/pass/list.m3u?token=secret",
 		Logins:      []ProviderLogin{{PlaylistURL: "https://backup.example/user/pass/list.m3u"}},
 	}
-	if !liveTVLogoUsesSourceHost(playlistSource, "https://provider.example/user/pass/logo.png") {
+	if !liveTVLogoUsesSourceHost(playlistSource, Channel{}, "https://provider.example/user/pass/logo.png") {
 		t.Fatal("expected playlist-host logo to be omitted")
 	}
-	if !liveTVLogoUsesSourceHost(playlistSource, "https://backup.example/user/pass/logo.png") {
+	if !liveTVLogoUsesSourceHost(playlistSource, Channel{}, "https://backup.example/user/pass/logo.png") {
 		t.Fatal("expected provider-login playlist-host logo to be omitted")
 	}
-	if liveTVLogoUsesSourceHost(playlistSource, "https://cdn.example/logo.png") {
+	streamCh := Channel{
+		StreamURL: "https://stream-panel.example/user/pass/101.ts",
+		StreamSources: []StreamSource{
+			{URL: "https://stream-backup.example/user/pass/101.ts", Enabled: true},
+		},
+	}
+	if !liveTVLogoUsesSourceHost(playlistSource, streamCh, "https://stream-panel.example/user/pass/logo.png") {
+		t.Fatal("expected channel StreamURL-host logo to be omitted")
+	}
+	if !liveTVLogoUsesSourceHost(playlistSource, streamCh, "https://stream-backup.example/user/pass/logo.png") {
+		t.Fatal("expected channel StreamSources-host logo to be omitted")
+	}
+	if liveTVLogoUsesSourceHost(playlistSource, streamCh, "https://cdn.example/logo.png") {
 		t.Fatal("ordinary external CDN logo should be retained")
+	}
+}
+
+func TestPluginSourcesMergedChannelRestricted(t *testing.T) {
+	ctx := context.Background()
+	s := testService(t, Options{})
+	src, err := s.ImportSource(ctx, Source{
+		ID:   "iptv-merge",
+		Name: "Merge Test",
+		Playlist: strings.Join([]string{
+			"#EXTM3U",
+			`#EXTINF:-1 tvg-id="a" group-title="Sports",Channel A`,
+			"http://provider.example/a.ts",
+			`#EXTINF:-1 tvg-id="b" group-title="Sports",Channel B`,
+			"http://provider.example/b.ts",
+		}, "\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := s.SourceChannels(ctx, src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chA, chB Channel
+	for _, ch := range stored {
+		if ch.Name == "Channel A" {
+			chA = ch
+		} else if ch.Name == "Channel B" {
+			chB = ch
+		}
+	}
+	chB.Private = true
+	chB.InputMerge = &ChannelInputMerge{
+		Match: "all",
+		Rules: []OwnerGroupRule{
+			{Field: "name", Op: "matches", Value: `(?i)^channel a$`},
+		},
+	}
+	chB = savePluginTestChannel(t, s, chB)
+	chA, err = s.Channel(ctx, chA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chA.MergedInto != chB.ID {
+		t.Fatalf("expected Channel A MergedInto=%q, got %q", chB.ID, chA.MergedInto)
+	}
+
+	page, err := s.PluginSourceChannels(ctx, src.ID, false, PluginChannelsOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Channels) != 0 {
+		t.Fatalf("expected merged channel A and private channel B omitted, got %+v", page.Channels)
+	}
+
+	pluginSrc := insertPluginOwnedSource(t, s, "plugin-merge", false)
+	pluginCh := Channel{ID: "p-merge", SourceID: pluginSrc.ID, Kind: "iptv"}
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool) {
+		return pluginID == "community.live-events" && sourceID == src.ID, false
+	})
+	if _, _, _, _, err := s.resolveLiveTVRef(ctx, pluginCh, src.ID, "ch:"+chA.ID); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("expected resolveLiveTVRef to refuse merged channel A, got %v", err)
+	}
+}
+
+func TestPluginSourceChannelsLargePaginationAndBoundedMemory(t *testing.T) {
+	ctx := context.Background()
+	makePlaylist := func(n int) string {
+		var b strings.Builder
+		b.WriteString("#EXTM3U\n")
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "#EXTINF:-1 tvg-id=\"ch-%05d\" group-title=\"Sports\",Channel %05d\nhttp://provider.example/%d.ts\n", i, i, i)
+		}
+		return b.String()
+	}
+
+	const smallN = 200
+	const largeN = 4000
+	smallSvc := testService(t, Options{})
+	smallSrc, err := smallSvc.ImportSource(ctx, Source{ID: "iptv-small", Name: "Small", Playlist: makePlaylist(smallN)})
+	if err != nil {
+		t.Fatalf("import small: %v", err)
+	}
+	largeSvc := testService(t, Options{})
+	largeSrc, err := largeSvc.ImportSource(ctx, Source{ID: "iptv-large", Name: "Large", Playlist: makePlaylist(largeN)})
+	if err != nil {
+		t.Fatalf("import large: %v", err)
+	}
+
+	// Paginate completely across the 4,000-channel source and assert every channel appears exactly once in sorted ID order.
+	seen := make(map[string]bool, largeN)
+	var cursor, lastID, midCursor string
+	pages := 0
+	for {
+		page, err := largeSvc.PluginSourceChannels(ctx, largeSrc.ID, false, PluginChannelsOptions{Limit: 250, Cursor: cursor})
+		if err != nil {
+			t.Fatalf("page %d: %v", pages, err)
+		}
+		pages++
+		for _, ch := range page.Channels {
+			if lastID != "" && ch.ID <= lastID {
+				t.Fatalf("IDs not strictly increasing: %q <= %q", ch.ID, lastID)
+			}
+			if seen[ch.ID] {
+				t.Fatalf("duplicate channel ID %q", ch.ID)
+			}
+			seen[ch.ID] = true
+			lastID = ch.ID
+			if len(seen) == largeN/2 {
+				midCursor = ch.ID
+			}
+		}
+		if !page.Truncated {
+			if page.NextCursor != "" {
+				t.Fatalf("last page should have empty NextCursor, got %q", page.NextCursor)
+			}
+			break
+		}
+		if page.NextCursor == "" || page.NextCursor != lastID {
+			t.Fatalf("unexpected NextCursor %q (lastID %q)", page.NextCursor, lastID)
+		}
+		cursor = page.NextCursor
+	}
+	if len(seen) != largeN {
+		t.Fatalf("got %d unique channels across %d pages, want %d", len(seen), pages, largeN)
+	}
+
+	// Warm caches and measure heap bytes allocated per page (small vs 20x larger source).
+	smallWarm, err := smallSvc.PluginSourceChannels(ctx, smallSrc.ID, false, PluginChannelsOptions{Limit: 50})
+	if err != nil || len(smallWarm.Channels) != 50 {
+		t.Fatalf("small warm: %d (%v)", len(smallWarm.Channels), err)
+	}
+	smallMidCursor := smallWarm.Channels[len(smallWarm.Channels)-1].ID
+	if _, err := largeSvc.PluginSourceChannels(ctx, largeSrc.ID, false, PluginChannelsOptions{Limit: 50, Cursor: midCursor}); err != nil {
+		t.Fatalf("large warm: %v", err)
+	}
+
+	measureAllocPerPage := func(s *Service, srcID, cur string) uint64 {
+		t.Helper()
+		const runs = 5
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < runs; i++ {
+			page, err := s.PluginSourceChannels(ctx, srcID, false, PluginChannelsOptions{Limit: 50, Cursor: cur})
+			if err != nil || len(page.Channels) != 50 {
+				t.Fatalf("measure page (%s): len=%d err=%v", srcID, len(page.Channels), err)
+			}
+		}
+		runtime.ReadMemStats(&after)
+		return (after.TotalAlloc - before.TotalAlloc) / runs
+	}
+
+	smallBytes := measureAllocPerPage(smallSvc, smallSrc.ID, smallMidCursor)
+	largeBytes := measureAllocPerPage(largeSvc, largeSrc.ID, midCursor)
+	t.Logf("PluginSourceChannels per-page alloc: %d ch = %d B, %d ch = %d B", smallN, smallBytes, largeN, largeBytes)
+	if largeBytes > 512*1024 {
+		t.Fatalf("large source per-page alloc = %d B, want <= %d B", largeBytes, 512*1024)
+	}
+	if smallBytes > 0 && largeBytes > smallBytes*4 {
+		t.Fatalf("per-page alloc scaled with lineup size: small=%d B large=%d B (ratio=%.2fx)", smallBytes, largeBytes, float64(largeBytes)/float64(smallBytes))
 	}
 }
 

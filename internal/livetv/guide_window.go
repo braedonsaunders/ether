@@ -99,7 +99,7 @@ type guideWindowChannelMeta struct {
 
 func authEntryFromSource(src Source, now time.Time) authEntry {
 	if src.Disabled {
-		return authEntry{at: now, disabled: true}
+		return authEntry{at: now, exists: src.ID != "", disabled: true}
 	}
 	e := authEntry{
 		playbackMode:    src.PlaybackMode,
@@ -113,6 +113,11 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 		perHour:         max(src.TunesPerHour, 0),
 		unratedRating:   src.UnratedRating,
 		adultGroups:     map[string]bool{},
+		exists:          src.ID != "",
+		pluginOwned:     sourcePluginID(src) != "",
+		sourceKind:      strings.TrimSpace(src.Kind),
+		hasPlaylist:     src.HasPlaylist || strings.TrimSpace(src.Playlist) != "" || strings.TrimSpace(src.PlaylistURL) != "",
+		logoHosts:       liveTVSourceLogoHosts(src),
 	}
 	for _, g := range src.Groups {
 		if g.Adult {

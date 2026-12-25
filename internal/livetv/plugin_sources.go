@@ -138,6 +138,39 @@ func isGrantableIPTVSource(s *Service, src Source) (string, bool) {
 	return "", false
 }
 
+func isGrantableIPTVAuthEntry(e authEntry) bool {
+	if !e.exists || e.disabled || e.pluginOwned || e.sourceKind == legacyStremioKind || e.sourceKind == "plex" {
+		return false
+	}
+	if e.auth != nil && e.auth.Type == "xtream" {
+		return true
+	}
+	if e.sourceKind == "xtream" || e.sourceKind == "m3u" {
+		return true
+	}
+	return e.hasPlaylist && e.sourceKind == ""
+}
+
+func channelIsAdultForEntry(ch Channel, e authEntry) bool {
+	if ch.ProviderAdult || ch.adult || adultGroupName.MatchString(ch.Group) {
+		return true
+	}
+	if len(e.adultGroups) == 0 {
+		return false
+	}
+	return e.adultGroups[normGroup(ch.Group)]
+}
+
+func (s *Service) channelRestrictedForPluginEntry(ctx context.Context, ch Channel, e authEntry, includeAdult bool) bool {
+	if ch.MergedInto != "" || ch.Private || ch.PINLocked || len(ch.PINLockedTitles) > 0 || strings.TrimSpace(ch.Rating) != "" {
+		return true
+	}
+	if channelIsAdultForEntry(ch, e) && !includeAdult {
+		return true
+	}
+	return strings.TrimSpace(s.channelContentRating(ctx, ch, nil)) != ""
+}
+
 func (s *Service) channelIsAdultForPlugin(ch Channel, src Source) bool {
 	if ch.ProviderAdult || ch.adult || adultGroupName.MatchString(ch.Group) {
 		return true
@@ -155,7 +188,7 @@ func (s *Service) channelIsAdultForPlugin(ch Channel, src Source) bool {
 }
 
 func (s *Service) channelRestrictedForPlugin(ctx context.Context, ch Channel, src Source, includeAdult bool) bool {
-	if ch.Private || ch.PINLocked || len(ch.PINLockedTitles) > 0 || strings.TrimSpace(ch.Rating) != "" {
+	if ch.MergedInto != "" || ch.Private || ch.PINLocked || len(ch.PINLockedTitles) > 0 || strings.TrimSpace(ch.Rating) != "" {
 		return true
 	}
 	if s.channelIsAdultForPlugin(ch, src) && !includeAdult {
@@ -230,11 +263,14 @@ func (s *Service) PluginSources(ctx context.Context, sourceIDs []string, include
 // adult channels are omitted.
 func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, includeAdult bool, opts PluginChannelsOptions) (PluginChannelsPage, error) {
 	sourceID = strings.TrimSpace(sourceID)
-	src, err := s.storedSourceByID(ctx, sourceID)
+	entry, err := s.sourceEntry(ctx, sourceID)
 	if err != nil {
 		return PluginChannelsPage{}, err
 	}
-	if _, ok := isGrantableIPTVSource(s, src); !ok {
+	if !entry.exists {
+		return PluginChannelsPage{}, core.ErrNotFound
+	}
+	if !isGrantableIPTVAuthEntry(entry) {
 		return PluginChannelsPage{}, core.ErrNotAvailable
 	}
 
@@ -251,30 +287,17 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 		return groupFilter[normGroup(name)]
 	}
 
-	stored, err := s.SourceChannels(ctx, sourceID)
+	list, snap, err := s.channelSnapshot(ctx)
 	if err != nil {
 		return PluginChannelsPage{}, err
 	}
-
-	eligible := make([]Channel, 0, len(stored))
-	for _, ch := range stored {
-		if !ch.Enabled && !opts.IncludeDisabled {
-			continue
-		}
-		if !matchesGroup(ch.Group) {
-			continue
-		}
-		if s.channelRestrictedForPlugin(ctx, ch, src, includeAdult) {
-			continue
-		}
-		eligible = append(eligible, ch)
-	}
-	sort.Slice(eligible, func(i, j int) bool { return eligible[i].ID < eligible[j].ID })
-
-	if opts.Cursor != "" {
-		idx := sort.Search(len(eligible), func(i int) bool { return eligible[i].ID > opts.Cursor })
-		eligible = eligible[idx:]
-	}
+	// Attach compiled group ratings and source settings once so filtering does
+	// not query the database or allocate caches per channel.
+	ctx = s.WithOwnerGroupIndex(ctx)
+	ctx = context.WithValue(ctx, exportSourcesKey{}, map[string]authEntry{sourceID: entry})
+	snap.mu.Lock()
+	positions := snap.bySource[sourceID]
+	snap.mu.Unlock()
 
 	limit := opts.Limit
 	if limit <= 0 {
@@ -283,15 +306,76 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 	if limit > maxPluginChannelsLimit {
 		limit = maxPluginChannelsLimit
 	}
-	truncated := len(eligible) > limit
-	if truncated {
-		eligible = eligible[:limit]
+	capTop := limit + 1
+	top := make([]int, 0, capTop)
+	siftUp := func(pos int) {
+		for pos > 0 {
+			parent := (pos - 1) / 2
+			if list[top[parent]].ID >= list[top[pos]].ID {
+				break
+			}
+			top[parent], top[pos] = top[pos], top[parent]
+			pos = parent
+		}
+	}
+	siftDown := func(pos int) {
+		n := len(top)
+		for {
+			left := 2*pos + 1
+			if left >= n {
+				break
+			}
+			largest := left
+			if right := left + 1; right < n && list[top[right]].ID > list[top[left]].ID {
+				largest = right
+			}
+			if list[top[pos]].ID >= list[top[largest]].ID {
+				break
+			}
+			top[pos], top[largest] = top[largest], top[pos]
+			pos = largest
+		}
 	}
 
-	out := make([]PluginChannelInfo, 0, len(eligible))
-	for _, ch := range eligible {
+	for _, i := range positions {
+		if i < 0 || i >= len(list) || list[i].SourceID != sourceID {
+			continue
+		}
+		if opts.Cursor != "" && list[i].ID <= opts.Cursor {
+			continue
+		}
+		if len(top) >= capTop && list[i].ID >= list[top[0]].ID {
+			continue
+		}
+		if !list[i].Enabled && !opts.IncludeDisabled {
+			continue
+		}
+		if !matchesGroup(list[i].Group) {
+			continue
+		}
+		if s.channelRestrictedForPluginEntry(ctx, list[i], entry, includeAdult) {
+			continue
+		}
+		if len(top) < capTop {
+			top = append(top, i)
+			siftUp(len(top) - 1)
+		} else {
+			top[0] = i
+			siftDown(0)
+		}
+	}
+
+	truncated := len(top) > limit
+	sort.Slice(top, func(i, j int) bool { return list[top[i]].ID < list[top[j]].ID })
+	if truncated {
+		top = top[:limit]
+	}
+
+	out := make([]PluginChannelInfo, 0, len(top))
+	for _, idx := range top {
+		ch := list[idx]
 		logo := ch.Logo
-		if liveTVLogoUsesSourceHost(src, logo) {
+		if liveTVLogoUsesHosts(entry.logoHosts, ch, logo) {
 			logo = ""
 		}
 		out = append(out, PluginChannelInfo{
@@ -303,7 +387,7 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 			Logo:      logo,
 			GuideID:   ch.GuideID,
 			TvgName:   ch.TvgName,
-			Adult:     s.channelIsAdultForPlugin(ch, src),
+			Adult:     channelIsAdultForEntry(ch, entry),
 			Enabled:   ch.Enabled,
 			StreamRef: FormatLiveTVRefURL(sourceID, "ch:"+ch.ID),
 		})
@@ -318,26 +402,51 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 	return page, nil
 }
 
-// liveTVLogoUsesSourceHost reports whether a channel logo is served from the
-// configured playlist or Xtream server. Those URLs may include the provider's
-// login in the path, so exposing them as artwork can leak credentials.
-func liveTVLogoUsesSourceHost(src Source, logo string) bool {
+func liveTVSourceLogoHosts(src Source) map[string]bool {
+	var hosts map[string]bool
+	add := func(raw string) {
+		if h := liveTVURLHostname(raw); h != "" {
+			if hosts == nil {
+				hosts = map[string]bool{}
+			}
+			hosts[h] = true
+		}
+	}
+	add(src.PlaylistURL)
+	if src.Auth != nil {
+		add(src.Auth.Server)
+	}
+	for _, login := range src.Logins {
+		add(login.PlaylistURL)
+	}
+	return hosts
+}
+
+func liveTVLogoUsesHosts(sourceHosts map[string]bool, ch Channel, logo string) bool {
 	logoHost := liveTVURLHostname(logo)
 	if logoHost == "" {
 		return false
 	}
-	if liveTVURLHostname(src.PlaylistURL) == logoHost {
+	if sourceHosts[logoHost] {
 		return true
 	}
-	if src.Auth != nil && liveTVURLHostname(src.Auth.Server) == logoHost {
+	if liveTVURLHostname(ch.StreamURL) == logoHost {
 		return true
 	}
-	for _, login := range src.Logins {
-		if liveTVURLHostname(login.PlaylistURL) == logoHost {
+	for _, st := range ch.StreamSources {
+		if liveTVURLHostname(st.URL) == logoHost {
 			return true
 		}
 	}
 	return false
+}
+
+// liveTVLogoUsesSourceHost reports whether a channel logo is served from the
+// configured playlist, Xtream server, or any of the channel's own stream hosts.
+// Those URLs may include the provider's login in the path, so exposing them as
+// artwork can leak credentials.
+func liveTVLogoUsesSourceHost(src Source, ch Channel, logo string) bool {
+	return liveTVLogoUsesHosts(liveTVSourceLogoHosts(src), ch, logo)
 }
 
 func liveTVURLHostname(raw string) string {

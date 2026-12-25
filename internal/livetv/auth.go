@@ -703,7 +703,12 @@ type authEntry struct {
 	at              time.Time
 	// disabled caches a paused source, so channel listings and policy checks
 	// need no database read per channel. forgetSourceAuth clears it.
-	disabled bool
+	disabled    bool
+	exists      bool
+	pluginOwned bool
+	sourceKind  string
+	hasPlaylist bool
+	logoHosts   map[string]bool
 }
 
 // The source cache holds each source's settings until a write changes them.
