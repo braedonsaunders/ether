@@ -104,7 +104,10 @@ type Options struct {
 // Service holds the configured debrid providers and applies priority,
 // backoff, bounded concurrency and caching to every provider call.
 type Service struct {
-	cleaning       atomic.Bool
+	cleaning atomic.Bool
+	// cleanupTurn counts how often the account clean-up was switched on or off;
+	// it is on while this is odd. A preview goes with the number it was made at.
+	cleanupTurn    atomic.Uint64
 	cleanupReads   atomic.Uint64 // cleanupReading.number
 	vault          vault.Store
 	analysisTotals analysisCounters
@@ -518,6 +521,9 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 		}
 	}
 	s.cfg = cfg
+	if on := s.cleanupTurn.Load()%2 == 1; on != cfg.AccountCleanup {
+		s.cleanupTurn.Add(1)
+	}
 	s.entries = next
 }
 

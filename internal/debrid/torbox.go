@@ -831,7 +831,11 @@ func (p *torBox) Remove(ctx context.Context, torrentID string) error {
 		idv = n
 	}
 	body, _ := json.Marshal(map[string]any{"torrent_id": idv, "operation": "delete"})
-	_, err = p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/controltorrent", body: bytes.NewReader(body), ctype: "application/json"})
+	var reply apiReply
+	_, err = p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/controltorrent", body: bytes.NewReader(body), ctype: "application/json", reply: &reply})
+	if err == nil && reply.status != http.StatusOK { // an answer in part says nothing for sure
+		return fmt.Errorf("torbox: removal not confirmed (HTTP %d): %w", reply.status, ErrTransport)
+	}
 	if err == nil || errors.Is(err, ErrGone) {
 		k.forget(ObservedTorrent, torrentID, p.opts.Now())
 	}

@@ -336,7 +336,7 @@ func (b *AccountBackups) BeforeDelete(ctx context.Context, o debrid.Observation,
 	if _, err := backupOwner(ctx); err != nil {
 		return "", err
 	}
-	if !o.CanShowPresence() || len(items) == 0 || len(items) > 50 {
+	if !o.CanShowPresence() || len(items) == 0 || len(items) > debrid.CleanupChoiceMax {
 		return "", errAccountFile
 	}
 	listed := make(map[debrid.ObservedItem]bool, len(o.Rows))

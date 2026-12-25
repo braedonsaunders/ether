@@ -590,20 +590,15 @@ func keepAddressable(p Provider, id string) bool {
 // that is. A file the item lists without a link is in it, not selected. An item
 // whose files Keep can never use is errKeepNoFile.
 func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
-	ctx, whole := withKeepWhole(ctx)
-	files, err := keepFileList(ctx, p, hash, id)
-	if IsKeepUnnamed(err) {
-		err = ErrFilesIncomplete
-	}
-	if (err == nil || errors.Is(err, ErrFilesIncomplete)) && !whole.complete() {
-		return nil, ErrListIncomplete
-	}
+	files, err := keepWholeFiles(ctx, p, hash, id)
 	if err != nil {
 		return nil, err
 	}
-	if keepUnlisted(files) {
-		return nil, ErrFilesIncomplete
-	}
+	return keepRecorded(p, files)
+}
+
+// keepRecorded are the files as Keep records them.
+func keepRecorded(p Provider, files []File) ([]KeepFile, error) {
 	if len(files) > keepListMax {
 		return nil, errKeepNoFile
 	}
@@ -622,6 +617,25 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		out = append(out, KeepFile{path, f.Size, f.selected})
 	}
 	return out, nil
+}
+
+// keepWholeFiles is keepFiles' read: the files as the provider names them.
+func keepWholeFiles(ctx context.Context, p Provider, hash, id string) ([]File, error) {
+	ctx, whole := withKeepWhole(ctx)
+	files, err := keepFileList(ctx, p, hash, id)
+	if IsKeepUnnamed(err) {
+		err = ErrFilesIncomplete
+	}
+	if (err == nil || errors.Is(err, ErrFilesIncomplete)) && !whole.complete() {
+		return nil, ErrListIncomplete
+	}
+	if err != nil {
+		return nil, err
+	}
+	if keepUnlisted(files) {
+		return nil, ErrFilesIncomplete
+	}
+	return files, nil
 }
 
 // KeepCopyFact is what the read of an item says about one bound file.

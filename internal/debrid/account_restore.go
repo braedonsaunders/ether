@@ -218,7 +218,7 @@ var restoreClaimTimers = func() (late, look <-chan time.Time, stop func()) {
 var (
 	// ErrRestoreAccount ends a restore: the account is not the one it was
 	// started for.
-	ErrRestoreAccount = errors.New("debrid: the account changed during the restore")
+	ErrRestoreAccount = errors.New("debrid: the account changed meanwhile")
 	// ErrRestoreUnavailable is a restore that cannot run now: another
 	// restore or a clean-up runs, or nothing can be recorded.
 	ErrRestoreUnavailable = errors.New("debrid: the account restore cannot run now")

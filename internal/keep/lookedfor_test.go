@@ -364,7 +364,7 @@ func TestLookedForByName(t *testing.T) {
 	}
 	imported(1, ImportTitle{Name: "Lowland Signal", Year: 1988, Copies: []ImportCopy{{Name: "lls-xv1d", From: []string{`D:\library\odd folder\Season 01\a.mkv`, "/downloads/one more/b.mkv"}}}})
 	known = false
-	if got := of("Another.Thing.2011.1080p"); !got.Unread || got.Looking[0] || loaded != 1 {
+	if got := of("Another.Thing.2011.1080p"); !got.Unread || got.Nameless != 1 || got.Looking[0] || loaded != 1 {
 		t.Errorf("an anime whose names are not known: %+v, loaded %d times", got, loaded)
 	}
 	known = true
@@ -388,6 +388,9 @@ func TestLookedForByName(t *testing.T) {
 			t.Errorf("%q: %t, want %t", tc.name, got.Looking[i], tc.want)
 		}
 	}
+	if got.Nameless != 1 {
+		t.Errorf("%d titles without a name", got.Nameless)
+	}
 	// A file of an item counts as the item does, but for one that says no title.
 	for file, want := range map[string]bool{"A24 Box/Glass Harbour (2011)/film.mkv": true, "x/odd folder/film.mkv": true, "x/film.mkv": false, "Season 01/S01E02.mkv": false, "Box/Another.Thing.2011.mkv": false} {
 		if got := must(l.Of(ctx, reading, []LookedForItem{{Name: "Elsewhere.Box.1080p", Files: []string{"readme.txt", file}}})); got.Looking[0] != want {
@@ -401,16 +404,16 @@ func TestLookedForByName(t *testing.T) {
 	}
 	// Nor is one known whose names are empty, or that only a list showed: more can come.
 	stored[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: " "}
-	if got := of("Sister.Falcon.2011"); got.Looking[0] || reads != n+2 {
+	if got := of("Sister.Falcon.2011"); got.Looking[0] || got.Nameless != 1 || reads != n+2 {
 		t.Errorf("without a name: %+v, %d reads", got, reads-n)
 	}
 	stored[core.MovieKey(9)], listed[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: "Sister Falcon"}, true
-	if got := of("Sister.Falcon.2011", "Schwester.Falke.2011"); !got.Looking[0] || got.Looking[1] || reads != n+3 {
+	if got := of("Sister.Falcon.2011", "Schwester.Falke.2011"); !got.Looking[0] || got.Looking[1] || got.Nameless != 0 || reads != n+3 {
 		t.Errorf("as a list showed it: %+v, %d reads", got, reads-n)
 	}
 	stored[core.MovieKey(9)] = core.Title{Type: core.TypeMovie, Title: "Sister Falcon", OriginalTitle: "Schwester Falke"}
 	delete(listed, core.MovieKey(9))
-	if got := of("Schwester.Falke.2011"); !got.Looking[0] || reads != n+4 {
+	if got := of("Schwester.Falke.2011"); !got.Looking[0] || got.Nameless != 0 || reads != n+4 {
 		t.Errorf("all its names are known now: %+v, %d reads", got, reads-n)
 	}
 	n += 2

@@ -198,6 +198,7 @@ type lastItem struct {
 // anImport is what a row of an import names. It is kept as numbers: a server's files can
 // be hundreds of thousands. Two that share one by chance keep an item.
 type anImport struct {
+	key      core.RatingKey
 	stamp    string   // of the row: its record is written anew only with another
 	title    string   // the other server's name of the title
 	names    []uint64 // NameKey of what the torrents of its copies can be called
@@ -222,6 +223,8 @@ type LookedForItems struct {
 	// Unread: the names of an anime among the titles are not known, so that any item can
 	// be of it. They are being loaded.
 	Unread bool
+	// Nameless is how many of the titles have no name that anybody knows.
+	Nameless int
 }
 
 // Of answers for items, in their order. The names of the titles and what an import names are
@@ -259,6 +262,7 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 			ask = append(ask, key)
 		}
 	}
+	called := map[core.RatingKey]bool{} // it has a name
 	if len(ask) > 0 {
 		titles, shown, err := l.Titles(ctx, ask)
 		if err != nil {
@@ -270,12 +274,22 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 			if t.ManualSearch != "" { // a search goes by the title in these words
 				names = append(names, t.ManualSearch, releaseparse.Parse(t.ManualSearch).Title)
 			}
-			named := l.add(names...)
+			has := l.add(names...)
+			called[t.Key] = has
 			if !known {
 				out.Unread = true
 				l.Load(&t)
 			}
-			l.known[t.Key] = named && known && i < len(titles)
+			l.known[t.Key] = has && known && i < len(titles)
+		}
+	}
+	named := map[core.RatingKey]bool{} // by an import
+	for _, i := range l.imports {
+		named[i.key] = named[i.key] || i.title != ""
+	}
+	for key := range open {
+		if !l.known[key] && !called[key] && !named[key] {
+			out.Nameless++
 		}
 	}
 	for i, item := range items {
@@ -376,7 +390,7 @@ func (l *LookedFor) imported(ctx context.Context, open map[core.RatingKey]bool, 
 		}
 		stamp := fmt.Sprint(step, tries, after)
 		if have[id] = l.imports[id]; have[id] == nil || have[id].stamp != stamp {
-			have[id], unread = &anImport{stamp: stamp}, append(unread, id)
+			have[id], unread = &anImport{key: rootOf(key), stamp: stamp}, append(unread, id)
 		}
 		return nil
 	}); err != nil {

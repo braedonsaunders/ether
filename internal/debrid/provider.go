@@ -1047,7 +1047,8 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		*r.reply = apiReply{status: resp.StatusCode, header: resp.Header}
 	}
 	limit := int64(maxAPIResponse)
-	keep := keepSent(ctx) || whole != nil // Keep takes no answer that was cut
+	removes := class == "delete"
+	keep := keepSent(ctx) || whole != nil || removes // Keep takes no answer that was cut, and no removal does
 	if r.maxResponseBytes > 0 {
 		limit = r.maxResponseBytes + 1
 	} else if keep {
@@ -1065,12 +1066,15 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		r.reply.size, r.reply.body = int64(len(data)), data
 	}
 	cut := keep && r.maxResponseBytes == 0 && int64(len(data)) == limit
-	if cut || resp.StatusCode == http.StatusPartialContent && keepUnread(ctx, r, class) {
+	if cut || resp.StatusCode == http.StatusPartialContent && (removes || keepUnread(ctx, r, class)) {
 		if r.reply != nil {
 			r.reply.body = nil // proves nothing
 		}
 		if claimed {
 			return resp.StatusCode, nil, fmt.Errorf("debrid: the add's answer came in part: %w", ErrTransport)
+		}
+		if removes {
+			return resp.StatusCode, nil, fmt.Errorf("debrid: the removal's answer came in part: %w", ErrTransport)
 		}
 		return resp.StatusCode, nil, fmt.Errorf("debrid: the answer came in part: %w", ErrListIncomplete)
 	}

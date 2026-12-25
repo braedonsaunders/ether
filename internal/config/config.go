@@ -33,6 +33,7 @@ type Vela struct {
 
 type Config struct {
 	sourceFileLocks *SourceFileLocks
+	accountCleanup  *bool // SetAccountCleanup, in an edit
 	operatorPolicy  operatorpolicy.Policy
 	Vela            Vela `json:"vela,omitempty"`
 	// Frontends selects protocol listeners by their registered ID.

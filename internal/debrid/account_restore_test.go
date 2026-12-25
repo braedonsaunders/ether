@@ -886,7 +886,7 @@ func TestRestoreRefusals(t *testing.T) {
 		t.Errorf("a second restore: %v", err)
 	}
 	busy := &CleanupPreview{service: r.Service, uses: make([]CleanupUse, 1), results: make([]CleanupResult, 1)}
-	if res, err := busy.RemoveConfirmed(t.Context(), 0, false); res.Outcome != CleanupLater || !res.After.After(r.now) || err != nil || busy.stopped {
+	if res, err := busy.confirmed(t.Context(), 0, false); res.Outcome != CleanupLater || !res.After.After(r.now) || err != nil || busy.stopped {
 		t.Errorf("a clean-up meanwhile: %+v %v", res, err)
 	}
 	run.Close()
@@ -2072,10 +2072,12 @@ func TestRestoreUnsent(t *testing.T) {
 		ErrAuth ErrStoredLimit errAddsPaused ErrKeepAddsOff
 		errCleanupBusy errRestoreTaken errKeepClosed errKeepLogin errKeepRefusalWait errKeepTrialStays errKeepDownloadOff errRestoreRecord ErrRestoreAccount ErrRestoreDownloads`)
 	elsewhere := strings.Fields(`
-		ErrAccountAmbiguous ErrAccountsChanged ErrCleanupCluster ErrCleanupImport ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupPins ErrCleanupSlow ErrCleanupUnavailable
-		ErrCleanupUnknownPin ErrHeldUnavailable ErrPlayCacheDeferred ErrProviderMediaRefused ErrRestoreCluster
-		ErrRestoreListing ErrRestorePartial ErrRestoreUnavailable ErrTorrentDescriptorDeferred errBodyStalled errClaimAbandoned
-		errClaimDropped errCleanupUndecided errDeadHostCandidate errDebridgeNoUpstream errDebridgeQuota
+		ErrAccountAmbiguous ErrAccountsChanged ErrCleanupBackup ErrCleanupChoice ErrCleanupCluster ErrCleanupImport
+		ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupOff ErrCleanupPins ErrCleanupPreview ErrCleanupSlow ErrCleanupUnavailable
+		ErrCleanupUnconfirmed ErrCleanupUnknownPin ErrCleanupUnsupported ErrHeldUnavailable ErrPlayCacheDeferred
+		ErrProviderMediaRefused ErrRestoreCluster ErrRestoreListing ErrRestorePartial ErrRestoreUnavailable
+		ErrTorrentDescriptorDeferred errBodyStalled errClaimAbandoned errClaimDropped errCleanupInUse errCleanupUndecided
+		errDeadHostCandidate errDebridgeNoUpstream errDebridgeQuota
 		errDuplicateTorrent errFileMissing errFirstByteStalled errHeldAmbiguous errHeldLinkSize errHeldLinkStale
 		errHeldNotChosen errHeldNotReady errHeldNotSelected errHeldOtherItem errKeepClaimOther errKeepLinkRefused
 		errKeepLookupAccount errKeepLookupID errKeepNoFile errKeepNoSelection errKeepNotChosen errKeepNotQueued errKeepSelectCap

@@ -684,6 +684,12 @@ func (a *claimAttempt) auditRemoval(ctx context.Context, reason claimReason) {
 		cfg := s.entry.config()
 		account = cleanProviderDiagnostic(ctx, displayName(cfg), cfg.APIKey)
 	}
+	if reason == reasonOwnerConfirmed {
+		// Whoever may read this log may not be the owner. What it was is in the
+		// audit log, for the owner alone.
+		s.svc.log.InfoContext(ctx, "debrid: provider item removed by the owner", "service", s.kind, "provider", s.providerID)
+		return
+	}
 	s.svc.log.InfoContext(ctx, "debrid: automatic provider item removed",
 		"service", s.kind, "account", account, "infoHash", hash, "reason", string(reason))
 }
