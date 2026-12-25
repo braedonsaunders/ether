@@ -1211,7 +1211,10 @@ func TitleNameLeads(query string) func(core.Title) bool {
 // They differ for a title that lacks the article the viewer typed: it answers
 // the query, but leads no group ("the godfather" and a film called "Godfather").
 func titleNameRanks(query string) func(core.Title) (rank, evidence TitleNameRank) {
-	q := parseSearchQuery(query)
+	return nameRanksOf(parseSearchQuery(query))
+}
+
+func nameRanksOf(q searchQuery) func(core.Title) (rank, evidence TitleNameRank) {
 	correct := spellDistance(q.join) > 0
 	var scratch []int
 	return func(title core.Title) (rank, evidence TitleNameRank) {

@@ -76,8 +76,9 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 	for _, sec := range secs {
 		pages = append(pages, frontend.StartSearchRead(ctx, func(ctx context.Context) frontend.Page {
 			page, _ := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), frontend.ItemQuery{
-				Filter: frontend.Filter{Query: query},
-				Limit:  limit,
+				Filter:  frontend.Filter{Query: query},
+				Limit:   limit,
+				NoTotal: true,
 			})
 			return page
 		}))

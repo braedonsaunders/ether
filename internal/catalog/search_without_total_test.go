@@ -120,7 +120,7 @@ func TestStoredSearchReadsNoListItDoesNotNeed(t *testing.T) {
 		}
 		var total int64
 		for _, stmt := range stats.Statements() {
-			if !strings.Contains(stmt.SQL, "stored_scored") {
+			if !strings.Contains(stmt.SQL, "stored_scored") && !strings.Contains(stmt.SQL, "catalog_search_postings") {
 				continue
 			}
 			n, err := store.SQLiteStatementSteps(ctx, c.db, stmt.SQL, stmt.Args[0])

@@ -902,7 +902,7 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 		// The posting list drives every read: catalogue rows are looked up
 		// by key for each posting, never scanned and matched to postings.
 		join, key, kind := ordered+"catalog_titles t ON t.key=p.key", "t.key", "p.kind"
-		if count {
+		if count || visible == postingsAlone {
 			join, key = "", "p.key"
 		}
 		if arm.franchise {
@@ -914,7 +914,7 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 				key, kind = "member.key", "'movie'"
 			} else {
 				join = ordered + "catalog_titles t ON t.collection_id=p.key"
-				kind = "t.type"
+				key, kind = "t.key", "t.type"
 			}
 		}
 		tailWhere := []string{kind + " IN (" + arm.kinds + ")"}
@@ -929,7 +929,7 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 			tailWhere = append(tailWhere, where)
 			tailArgs = append(tailArgs, bind...)
 		}
-		if visible != "" {
+		if visible != "" && visible != postingsAlone {
 			tailWhere = append(tailWhere, visible)
 			tailArgs = append(tailArgs, visibleArgs...)
 		}

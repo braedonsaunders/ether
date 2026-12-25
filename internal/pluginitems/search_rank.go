@@ -3,9 +3,11 @@ package pluginitems
 import (
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"modernc.org/sqlite"
@@ -20,32 +22,52 @@ func init() {
 		sortTitle, _ := args[1].(string)
 		query, _ := args[2].(string)
 		popularity, _ := args[3].(float64)
-		score, _ := TitleSearchScore(title, sortTitle, query, popularity)
+		score, _ := preparedTitleQuery.Get(query).score(title, sortTitle, popularity)
 		return score, nil
 	})
+	sqlite.MustRegisterDeterministicScalarFunction("ether_plugin_popularity", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		values, _ := args[0].(string)
+		return storedPopularity(values), nil
+	})
+}
+
+var preparedTitleQuery = core.LastValue[titleQuery]{Make: newTitleQuery}
+
+// titleQuery is a query as TitleSearchScore compares it.
+type titleQuery struct {
+	text, sort string
+	words      []string
+	phrase     string // the words between spaces
+}
+
+func newTitleQuery(query string) titleQuery {
+	words := core.FoldSearchWords(query)
+	return titleQuery{text: core.FoldSearchText(query), sort: core.TitleSortKey(query), words: words, phrase: " " + strings.Join(words, " ") + " "}
 }
 
 // TitleSearchScore is the common stored and live plugin title relevance
 // before any release-type or person expansion preference.
 func TitleSearchScore(title, sortTitle, query string, popularity float64) (score float64, exact bool) {
-	qNorm, qSort := core.FoldSearchText(query), core.TitleSortKey(query)
-	tNorm, tSort := core.FoldSearchText(title), core.EffectiveSortTitle(title, sortTitle)
+	return newTitleQuery(query).score(title, sortTitle, popularity)
+}
+
+func (q titleQuery) score(title, sortTitle string, popularity float64) (score float64, exact bool) {
+	text, sort := core.FoldSearchText(title), core.EffectiveSortTitle(title, sortTitle)
 	switch {
-	case qNorm != "" && (tNorm == qNorm || (qSort != "" && tSort == qSort)):
+	case q.text != "" && (text == q.text || (q.sort != "" && sort == q.sort)):
 		score, exact = 1, true
-	case qNorm != "" && (strings.HasPrefix(tNorm, qNorm) || (qSort != "" && strings.HasPrefix(tSort, qSort))):
+	case q.text != "" && (strings.HasPrefix(text, q.text) || (q.sort != "" && strings.HasPrefix(sort, q.sort))):
 		score = 0.90
 	default:
-		qTokens, tWords := core.FoldSearchWords(query), core.FoldSearchWords(title)
+		words := core.FoldSearchWords(title)
 		switch {
-		case len(qTokens) > 1 &&
-			strings.Contains(" "+strings.Join(tWords, " ")+" ", " "+strings.Join(qTokens, " ")+" "):
+		case len(q.words) > 1 && strings.Contains(" "+strings.Join(words, " ")+" ", q.phrase):
 			score = 0.89
-		case len(qTokens) > 0 && !slices.ContainsFunc(qTokens, func(term string) bool {
-			return !slices.ContainsFunc(tWords, func(word string) bool { return strings.HasPrefix(word, term) })
+		case len(q.words) > 0 && !slices.ContainsFunc(q.words, func(term string) bool {
+			return !slices.ContainsFunc(words, func(word string) bool { return strings.HasPrefix(word, term) })
 		}):
 			score = 0.85
-		case len(qTokens) > 1:
+		case len(q.words) > 1:
 			score = 0.35
 		default:
 			score = 0.60
@@ -56,6 +78,40 @@ func TitleSearchScore(title, sortTitle, query string, popularity float64) (score
 	}
 	return score, exact
 }
+
+// storedPopularity is COALESCE(positiveRankField(popularity, fans, listeners),0)
+// on SQLite, of the values as storedPopularityFields lists them: the first
+// that is a number above zero, or the text of one.
+func storedPopularity(values string) float64 {
+	var stored []json.RawMessage
+	if json.Unmarshal([]byte(values), &stored) != nil {
+		return 0
+	}
+	for _, raw := range stored {
+		text := string(raw)
+		if text == "true" {
+			text = "1"
+		} else if text[0] == '"' && json.Unmarshal(raw, &text) != nil {
+			continue
+		}
+		text = strings.Trim(text, " \t\r\n")
+		if text == "" || text[0] != '-' && (text[0] < '0' || text[0] > '9') || !json.Valid([]byte(text)) {
+			continue
+		}
+		value, err := strconv.ParseFloat(text, 64)
+		if err != nil && raw[0] != '"' {
+			// SQLite writes a number beyond a double as "Inf", which is no number.
+			continue
+		}
+		if (err == nil || math.IsInf(value, 1)) && value > 0 {
+			return value
+		}
+	}
+	return 0
+}
+
+// SQLite finds the fields, so that names compare as in positiveRankField.
+const storedPopularityFields = `json_extract(i.fields,'$."popularity"','$."fans"','$."listeners"')`
 
 // StoredSearchRanks shares the FTS match and visibility policies with the
 // regular plugin reader. It supplies only keys and ordering facts.
@@ -92,23 +148,26 @@ func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy T
 			bonus + " AS music_bonus FROM " + sel.from + " WHERE " + where
 		return postgresStoredSearchRanks(q, candidates, append(bonusArgs, bind...), global), true, nil
 	}
-	base := "ether_plugin_title_score(i.title,i.sort_title,?," + popularity + ")"
-	score := base
-	rankArgs := []any{q.Query, q.Query}
+	// Each step reads the columns of the one inside it, which LIMIT keeps
+	// apart: a value that two others need is worked out once per item.
+	score, bonusColumn := "base", ""
 	if len(bonusArgs) > 0 {
 		// An exact match is the only base score that can reach 1.
-		score = "(" + base + "+CASE WHEN " + base + ">=1 THEN " + bonus + " ELSE 0 END)"
-		rankArgs = append(rankArgs, q.Query)
-		rankArgs = append(rankArgs, bonusArgs...)
+		score, bonusColumn = "(base+CASE WHEN base>=1 THEN bonus ELSE 0 END)", ","+bonus+" AS bonus"
 	}
 	if global {
 		score = fmt.Sprintf("MIN(1,%s)*%v", score, core.PluginSearchDiscount)
 	}
+	pass := ""
+	if bonusColumn != "" {
+		pass = ",bonus"
+	}
 	return core.StoredPluginSearchRank{
-		SQL: "SELECT " + key + " AS key,ether_search_name_rank(?,i.title,i.year) AS name_rank," +
-			score + " AS score," + popularity +
-			" AS popularity FROM " + sel.from + " WHERE " + where,
-		Args: append(rankArgs, bind...),
+		SQL: "SELECT key,ether_search_name_rank(?,title,year) AS name_rank," + score + " AS score,popularity FROM (" +
+			"SELECT key,title,year,popularity" + pass + ",ether_plugin_title_score(title,sort_title,?,popularity) AS base FROM (" +
+			"SELECT " + key + " AS key,i.title,i.sort_title,i.year,ether_plugin_popularity(" + storedPopularityFields + ") AS popularity" + bonusColumn +
+			" FROM " + sel.from + " WHERE " + where + " LIMIT -1 OFFSET 0) LIMIT -1 OFFSET 0)",
+		Args: append(append([]any{q.Query, q.Query}, bonusArgs...), bind...),
 	}, true, nil
 }
 
