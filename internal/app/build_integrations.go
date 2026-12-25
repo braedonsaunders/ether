@@ -109,7 +109,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		a.transcoder.SetSeekPreviewTap(previews)
 		a.cfg.Subscribe(func(c config.Config) {
 			previews.SetPreviewEnabled(c.Transcode.SeekPreviews)
-			previews.SetPreviewAhead(previewsAheadSpacing(c), 0)
+			previews.SetPreviewAhead(previewsAheadSpacing(c), previewsWholeFilm(c))
 		})
 		a.trickplay = trickplay.New(previews)
 		a.closers = append(a.closers, func() { _ = a.trickplay.Close() })

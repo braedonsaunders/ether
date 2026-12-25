@@ -971,7 +971,7 @@ file under these names:
   environment, use `ETHER_USENET_STAGED_HEALTH=true` or `false`.
 
 Preview thumbnails appear while a title plays and fill in as playback
-progresses. There are two ways:
+progresses. There are three ways:
 
 - When someone drags the seek bar, Ether makes the ones they look at.
 - **Thumbnails around where you are** makes them before anyone seeks, for the
@@ -982,6 +982,14 @@ progresses. There are two ways:
   converting and thumbnails that someone waits for always go first. Choose a
   longer distance or **Off** under **Playback > Streams & transcoding**; your
   choice stays when you update.
+- **Thumbnails for the whole video** also makes them for parts that nobody has
+  watched yet: one for every minute, those far apart first. It is off unless
+  you turn it on, because each one downloads a small piece of the video. A
+  two-hour film takes about 120 downloads, together a few hundred megabytes,
+  and each counts as a request to the service. It works for films from a debrid
+  service while they play through Ether, but not when several Ether servers
+  work as a cluster. Ether asks for one every five seconds at most, and only
+  while every play from that service runs well.
 
 Thumbnails are kept in the data folder, so the next play finds them.
 

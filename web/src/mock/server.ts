@@ -536,6 +536,7 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
       maxTranscodes: 2,
       seekPreviews: true,
       seekPreviewsNearby: 10,
+      seekPreviewsWholeFilm: 0,
       pauseReleaseMinutes: 15,
       throttleSeconds: 0,
       remoteMaxBitrateKbps: 8000,

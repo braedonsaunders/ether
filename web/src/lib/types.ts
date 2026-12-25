@@ -686,6 +686,8 @@ export interface EtherConfig {
     seekPreviews?: boolean;
     /** Seconds between thumbnails made ahead of time; 0 is off. */
     seekPreviewsNearby?: number;
+    /** Minutes between thumbnails of parts nobody has watched; 0 is off. */
+    seekPreviewsWholeFilm?: number;
     pauseReleaseMinutes?: number;
     videoTranscoding?: "on" | "off";
     ffmpegPath: string;

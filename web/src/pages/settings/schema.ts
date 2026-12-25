@@ -582,6 +582,21 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     ),
   };
 
+  const SEEK_PREVIEWS_WHOLE_FILM = {
+    key: "seekPreviewsWholeFilm",
+    label: t("Thumbnails for the whole video"),
+    kind: "select" as const,
+    numeric: true,
+    defaultValue: "0",
+    options: [
+      { value: "0", label: t("Off") },
+      { value: "1", label: t("Every minute") },
+    ],
+    help: t(
+      "Also makes thumbnails for parts nobody has watched yet. Each one downloads a small piece of the video, and playing always goes first.",
+    ),
+  };
+
   const VIDEO_TRANSCODING = {
     key: "videoTranscoding",
     label: t("Video transcoding"),
@@ -686,7 +701,13 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     {
       id: "convert",
       title: t("Converting for the app"),
-      fields: [SEEK_PREVIEWS, SEEK_PREVIEWS_NEARBY, VIDEO_TRANSCODING, HW_ACCEL],
+      fields: [
+        SEEK_PREVIEWS,
+        SEEK_PREVIEWS_NEARBY,
+        SEEK_PREVIEWS_WHOLE_FILM,
+        VIDEO_TRANSCODING,
+        HW_ACCEL,
+      ],
       more: [
         {
           key: "plexMediaDir",

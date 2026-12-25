@@ -47,10 +47,12 @@ func (a *App) waitForPreviewCapacity(ctx context.Context) (context.Context, func
 }
 
 // previewsAhead has the worker for previews nobody has asked for make them from
-// what playback has brought here, while nothing else needs the processor.
+// what playback has brought here, while nothing else needs the processor, and
+// of the rest from the title's service, while no play needs that.
 func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 	return transcode.PreviewAhead{
-		Spacing: previewsAheadSpacing(c),
+		Spacing:   previewsAheadSpacing(c),
+		WholeFilm: previewsWholeFilm(c),
 		MayWork: func(video *core.StreamInfo) bool {
 			return !a.playback.PreviewPlaybackBusy() && a.transcoder.MayPreviewAhead(video)
 		},
@@ -72,6 +74,13 @@ func previewsAheadSpacing(c config.Config) time.Duration {
 	switch n := c.Transcode.SeekPreviewsNearby; n {
 	case 10, 30, 60:
 		return time.Duration(n) * time.Second
+	}
+	return 0
+}
+
+func previewsWholeFilm(c config.Config) time.Duration {
+	if c.Transcode.SeekPreviewsWholeFilm == 1 {
+		return time.Minute
 	}
 	return 0
 }

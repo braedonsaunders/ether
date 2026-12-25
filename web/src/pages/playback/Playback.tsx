@@ -58,6 +58,7 @@ const VIDEO_TRANSCODING_OFF_DISABLED = new Set([
   "pauseReleaseMinutes",
   "rtxVideo",
 ]);
+const SEEK_PREVIEWS_OFF_DISABLED = new Set(["seekPreviewsNearby", "seekPreviewsWholeFilm"]);
 
 /**
  * How a chosen release reaches the screen: audio, subtitles, streams and
@@ -144,7 +145,7 @@ export default function Playback() {
         groups={transcodeGroups}
         fieldDisabled={(field, draft) =>
           (draft.videoTranscoding === "off" && VIDEO_TRANSCODING_OFF_DISABLED.has(field.key)) ||
-          (field.key === "seekPreviewsNearby" && draft.seekPreviews === false)
+          (draft.seekPreviews === false && SEEK_PREVIEWS_OFF_DISABLED.has(field.key))
         }
         onSaved={() => void hw.reload()}
         label={t("Streams & transcoding")}

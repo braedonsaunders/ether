@@ -804,6 +804,9 @@ func (v *validator) checkTranscode(cfg config.Config) {
 	default:
 		v.add("transcode.seekPreviewsNearby", "must be 0 (off), 10, 30 or 60")
 	}
+	if n := cfg.Transcode.SeekPreviewsWholeFilm; n != 0 && n != 1 {
+		v.add("transcode.seekPreviewsWholeFilm", "must be 0 (off) or 1")
+	}
 	if n := cfg.Transcode.PauseReleaseMinutes; n < 0 || n > 1440 {
 		v.add("transcode.pauseReleaseMinutes", "must be between 0 and 1440")
 	}

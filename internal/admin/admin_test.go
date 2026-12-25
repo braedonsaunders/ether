@@ -904,6 +904,19 @@ func TestValidateSeekPreviewsNearby(t *testing.T) {
 	}
 }
 
+func TestValidateSeekPreviewsWholeFilm(t *testing.T) {
+	cfg := config.Defaults(t.TempDir())
+	if cfg.Transcode.SeekPreviewsWholeFilm != 0 {
+		t.Error("Ether downloads for thumbnails without a choice")
+	}
+	for minutes, valid := range map[int]bool{-1: false, 0: true, 1: true, 2: false, 60: false} {
+		cfg.Transcode.SeekPreviewsWholeFilm = minutes
+		if errs := admin.ValidateConfig(cfg); valid && len(errs) != 0 || !valid && (len(errs) != 1 || errs[0].Field != "transcode.seekPreviewsWholeFilm") {
+			t.Errorf("%d: errs=%v", minutes, errs)
+		}
+	}
+}
+
 func TestValidateMaintenanceWindow(t *testing.T) {
 	cfg := config.Defaults(t.TempDir())
 	cfg.Updates.MaintenanceStart = "23:30"

@@ -544,7 +544,43 @@ export const entries: Record<string, Explain> = {
     get default() {
       return t("Every 10 seconds.");
     },
-    related: ["seekPreviews"],
+    related: ["seekPreviews", "seekPreviewsWholeFilm"],
+  },
+  seekPreviewsWholeFilm: {
+    get label() {
+      return t("Thumbnails for the whole video");
+    },
+    aliases: ["thumbnails", "trickplay", "scrub", "whole film", "ahead of time"],
+    config: "transcode.seekPreviewsWholeFilm",
+    get summary() {
+      return t("Makes thumbnails for parts of the video that nobody has watched yet.");
+    },
+    tier: "more",
+    get what() {
+      return t(
+        "While something plays from a debrid service, Ether also downloads single pictures from the rest of the video, one every few seconds. Pictures far apart come first, so seeking soon shows something everywhere. With seek previews off, this does nothing.",
+      );
+    },
+    get impact() {
+      return t(
+        "A two-hour film takes about 120 small downloads, together a few hundred megabytes. Each one counts as a request to the service. Playing always goes first.",
+      );
+    },
+    get bestFor() {
+      return t("Viewers who jump far ahead in a film.");
+    },
+    get avoidWhen() {
+      return t(
+        "The connection is slow or metered, or the service limits how much you may request.",
+      );
+    },
+    get suggestion() {
+      return t("Leave off unless viewers miss thumbnails further ahead.");
+    },
+    get default() {
+      return t("Off.");
+    },
+    related: ["seekPreviews", "seekPreviewsNearby"],
   },
   videoTranscoding: {
     get label() {
