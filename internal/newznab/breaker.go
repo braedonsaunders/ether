@@ -452,12 +452,13 @@ func (c *Client) noteCapsTimeout(ctx context.Context, br *breaker, err error, st
 
 // searchPaused reports whether the indexer is paused by the breaker, so a
 // search can skip it before any caps or budget work. A pause that holds
-// every caller until a known time is a gap (searchGapError).
+// every caller until a known time is a gap (searchGapError). For Keep it is none, for the
+// failures say nothing of when the indexer answers again.
 func (c *Client) searchPaused(ctx context.Context) error {
 	now := c.now()
 	if c.br.blocked(now) || (backgroundFlight(ctx) && c.backgroundBR.blocked(now)) {
 		err := fmt.Errorf("indexer %q: %w", c.Name(), ErrIndexerPaused)
-		if at := c.br.pausedUntil(now); at > 0 {
+		if at := c.br.pausedUntil(now); at > 0 && !keepFlight(ctx) {
 			return &searchGapError{until: time.Unix(at, 0), err: err}
 		}
 		return err

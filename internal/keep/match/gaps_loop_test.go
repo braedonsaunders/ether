@@ -36,6 +36,7 @@ type tenSources struct {
 	hangs string // the source that never answers
 	addon newznab.Backend
 	only  *core.ReleaseSources // that Keep may use, nil for all
+	fleet *newznab.Manager
 }
 
 // pluginSource is a source plugin that has one torrent for whatever it is asked.
@@ -65,6 +66,7 @@ func (s *tenSources) search(t *testing.T, of Sources) *resolver.Service {
 	db, cfg := dbOf(of.Store), config.Defaults(t.TempDir())
 	cfg.Keep.Versions = []config.KeepVersion{{ID: config.KeepVersionHousehold, Sources: s.only}}
 	fleet := newznab.NewManager(db, indexers, newznab.Options{UnguardedTransportForTests: s, Backend: func(config.Indexer) (newznab.Backend, error) { return s.addon, nil }})
+	s.fleet = fleet
 	res := resolver.New(fleet, nil, db, cfg, resolver.Options{Vault: of.Vault,
 		KeepUsenet: func() bool { return true }, KeepMayFetch: func(core.Release) bool { return true }, KeepPrivate: func(context.Context, core.Release) bool { return true }})
 	t.Cleanup(func() { res.Close(); fleet.Close() })
@@ -136,6 +138,7 @@ func TestWhenToAskAgain(t *testing.T) {
 		twice bool   // it is refused only the second request of this search
 		fails string // another source fails, or did until its pause
 		pause bool
+		play  bool   // Play met the failures
 		asks  string // another one refuses with a 429, for an hour
 		at    time.Duration
 		near  bool
@@ -150,6 +153,7 @@ func TestWhenToAskAgain(t *testing.T) {
 		{name: "a refusal, and another fails", asks: "four", fails: "three", at: time.Hour},
 		{name: "one that fails", fails: "three"},
 		{name: "one that is paused after failures", fails: "three", pause: true},
+		{name: "one that is paused after Play's failures", fails: "three", pause: true, play: true},
 	} {
 		inBubble(t, tc.name, func(t *testing.T, s Sources, _ keep.Job) {
 			sources := &tenSources{asked: map[string]int{}, down: map[string]int{}}
@@ -161,7 +165,12 @@ func TestWhenToAskAgain(t *testing.T) {
 				sources.fails(tc.fails, http.StatusInternalServerError)
 				for n := int64(0); ; n++ {
 					before := sources.count(tc.fails)
-					if _, _ = search(t.Context(), filmOf(800+n, fmt.Sprint("Low Tide ", n)), "1080p"); sources.count(tc.fails) == before {
+					if film := filmOf(800+n, fmt.Sprint("Low Tide ", n)); tc.play {
+						_, _ = sources.fleet.Search(t.Context(), core.SearchRequest{Type: film.Type, Title: film.Title, Year: film.Year, IDs: film.IDs})
+					} else {
+						_, _ = search(t.Context(), film, "1080p")
+					}
+					if sources.count(tc.fails) == before {
 						break
 					}
 					if n == 20 {
@@ -208,6 +217,7 @@ func TestASourceThatIsNotAllowed(t *testing.T) {
 		name    string
 		may     []string // that may be asked
 		missing bool     // one of them is
+		told    int      // the searches in the title's history
 	}{
 		{"two that answer", []string{"four", "five"}, false, 1},
 		{"nobody", []string{"gone"}, false, 0},
@@ -219,7 +229,6 @@ func TestASourceThatIsNotAllowed(t *testing.T) {
 			search := res.SearchForKeep
 			s.NoSources = func(string) bool { return res.KeepNobodyServes("1080p") }
 			film := filmOf(700, "Low Tide")
-		told    int      // the searches in the title's history
 			film.Key = j.TitleKey
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return film, nil }
 			s.Search = func(ctx context.Context, title *core.Title, _ string) ([]core.Release, error) {
