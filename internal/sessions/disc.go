@@ -124,6 +124,11 @@ func (b *Broker) OpenDisc(ctx, lifetime context.Context, req frontend.PlanReques
 		return frontend.DiscSource{}, disc.ErrUnsupported
 	}
 	if warm, ok := b.takeDiscPrewarm(req, start); ok {
+		// It was opened before anybody pressed Play.
+		if err := b.AuthorizeDiscStart(ctx, req); err != nil {
+			warm.Close()
+			return frontend.DiscSource{}, err
+		}
 		return warm, nil
 	}
 	return b.openDiscCold(ctx, lifetime, req, start)
@@ -1019,7 +1024,10 @@ func (b *Broker) authorizeDisc(ctx context.Context, req frontend.PlanRequest, st
 		return err
 	}
 	lookup := b.deps.CurrentMediaLookup
-	if lookup == nil || start {
+	if start {
+		lookup = b.deps.Lookup // fetches details that are missing, as plan does
+	}
+	if lookup == nil {
 		lookup = b.deps.MediaLookup
 	}
 	if lookup == nil {
