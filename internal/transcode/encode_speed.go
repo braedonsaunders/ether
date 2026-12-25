@@ -104,18 +104,27 @@ func (m *Manager) measuredEncodeSpeed(spec runSpec, cmd Command) float64 {
 	return sample.speed
 }
 
-// encodeBehindHold is how long after its last sample below ladderAdmissionSpeed a
+// encodeBehindHold is how long after its last sample below previewRoomSpeed a
 // conversion still counts as one without room for more.
 const encodeBehindHold = 30 * time.Second
+
+// previewRoomSpeed is the least speed of a conversion that leaves room for a
+// preview. The processor makes the previews, so one that converts there needs
+// time to spare, and one on a graphics chip only has to keep up.
+func previewRoomSpeed(spec runSpec) float64 {
+	if _, chip := spec.videoEncoder(); chip {
+		return slowEncodeSpeed
+	}
+	return ladderAdmissionSpeed
+}
 
 // MayPreviewAhead says whether a preview nobody has asked for may be made
 // beside what this server does now. It takes no place among the conversions,
 // so it counts for nobody who asks how many run or whether one is free.
 //
-// There is room beside a conversion that has been measured and runs clearly
-// faster than its video, with a graphics chip or without. There is none beside
-// those of which nobody knows that: live TV, archives, work for others, and any
-// in its first seconds. Downloads and other work in the background are nobody's
+// There is room beside a conversion that has been measured and is fast enough.
+// There is none beside those of which nobody knows that: live TV, archives, work
+// for others, and any in its first seconds. Downloads and other work in the background are nobody's
 // to wait for. A measurement that waits for a quiet server is: it would come out
 // wrong.
 func (m *Manager) MayPreviewAhead(video *core.StreamInfo) bool {
@@ -254,7 +263,7 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	if m.encodeSpeeds == nil {
 		m.encodeSpeeds = lru.New(lru.Options[encodeSpeedKey, encodeSpeedSample]{MaxEntries: 512})
 	}
-	if speed < ladderAdmissionSpeed {
+	if speed < previewRoomSpeed(r.spec) {
 		m.encodeBehindAt.Store(now.UnixNano())
 	}
 	if speed < slowEncodeSpeed {

@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -184,31 +185,39 @@ func TestEncodeSpeedWindowLimits(t *testing.T) {
 	})
 }
 
+// A conversion leaves room for previews from a certain speed on, which depends
+// on where it runs. One slow sample counts for half a minute.
 func TestEncodeBehind(t *testing.T) {
 	const second = time.Second
-	f := newEncodeSpeedFixture(core.ProtocolHLS)
-	behind := func(at time.Duration, want bool) {
-		t.Helper()
-		f.now = f.r.started.Add(at)
-		if f.s.m.roomForPreviewAhead() == want {
-			t.Errorf("room for a preview after %s: %v", at, want)
-		}
+	for _, c := range []struct {
+		accel string
+		speed float64
+		room  bool
+	}{
+		{AccelNone, 4, true}, {AccelNone, 1.3, true}, {AccelNone, 1.25, false}, {AccelNone, 1, false}, {AccelNone, 0.5, false},
+		{AccelNVENC, 4, true}, {AccelNVENC, 1.25, true}, {AccelNVENC, 0.95, true}, {AccelNVENC, 0.9, false}, {AccelNVENC, 0.5, false},
+	} {
+		t.Run(fmt.Sprintf("%s at %g", c.accel, c.speed), func(t *testing.T) {
+			f := newEncodeSpeedFixture(core.ProtocolHLS)
+			f.r.spec.Accel = core.HWAccel{Name: c.accel, Encoders: []string{"h264_nvenc"}}
+			if _, chip := f.r.spec.videoEncoder(); chip != (c.accel != AccelNone) {
+				t.Fatalf("encodes on a chip: %v", chip)
+			}
+			room := func(at time.Duration, want bool) {
+				t.Helper()
+				f.now = f.r.started.Add(at)
+				if f.s.m.roomForPreviewAhead() != want {
+					t.Errorf("room for a preview after %s: %v", at, !want)
+				}
+			}
+			f.sample(2*second, 4*second)
+			f.sample(4*second, 8*second)
+			room(4*second, true)
+			f.sample(6*second, 8*second+time.Duration(c.speed*float64(2*second)))
+			room(6*second, c.room)
+			f.sample(8*second, 30*second)
+			room(35*second, c.room)
+			room(36*second, true)
+		})
 	}
-	behind(second, false)
-	f.sample(2*second, 4*second)
-	f.sample(4*second, 8*second)
-	behind(4*second, false)
-	f.sample(6*second, 9*second)
-	behind(6*second, true) // at the first slow sample
-	f.sample(8*second, 13*second)
-	behind(35*second, true)
-	behind(36*second, false)
-
-	// It keeps up, but has no room for more.
-	f.sample(37*second, 50*second)
-	f.sample(39*second, 52600*time.Millisecond) // 1.3 times
-	behind(39*second, false)
-	f.sample(41*second, 55100*time.Millisecond) // 1.25 times
-	behind(41*second, true)
-	behind(71*second, false)
 }

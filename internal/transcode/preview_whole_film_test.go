@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -165,21 +166,20 @@ func TestWholeFilmGivesUp(t *testing.T) {
 		r.made("a second try at the end", minutes(0, 1, 2, 3, 0, 2)...)
 	})
 	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
-		asked := true
+		var asked atomic.Bool
 		r.answer = func(_ context.Context, at time.Duration) (bool, error) {
 			if at == 0 {
-				return asked, context.Canceled
+				return asked.Load(), context.Canceled
 			}
 			return true, nil
 		}
-		r.set(func() { asked = false })
 		r.report(r.source("film", 2*time.Minute), 0)
 		time.Sleep(10*aheadIdle + time.Second)
 		synctest.Wait()
 		if got := r.take(); len(got) < 5 {
 			t.Errorf("gave way before it asked, and tried %d times only", len(got))
 		}
-		r.set(func() { asked = true })
+		asked.Store(true)
 		r.through()
 		r.through()
 		r.through()
@@ -204,21 +204,21 @@ func TestWholeFilmGivesUpAlone(t *testing.T) {
 // for him counts.
 func TestWholeFilmGivesWay(t *testing.T) {
 	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
-		waits := 0
+		var waits atomic.Int32
 		r.answer = func(ctx context.Context, at time.Duration) (bool, error) {
-			r.set(func() { waits++ })
+			waits.Add(1)
 			<-ctx.Done()
 			return true, ctx.Err()
 		}
 		src := r.source("film", 3*time.Minute)
 		r.report(src, 0)
-		r.until("a request", 10*time.Millisecond, func() bool { return waits == 1 })
+		r.until("a request", 10*time.Millisecond, func() bool { return waits.Load() == 1 })
 		began := time.Now()
 		r.request(src, 2*time.Minute)
 		if took := time.Since(began); took > r.slow+10*time.Millisecond {
 			t.Errorf("who asked waited %s", took)
 		}
-		r.until("the next request", 10*time.Millisecond, func() bool { return waits == 2 })
+		r.until("the next request", 10*time.Millisecond, func() bool { return waits.Load() == 2 })
 		r.set(func() { r.refused = true })
 		time.Sleep(aheadWatch)
 		synctest.Wait()
@@ -232,14 +232,14 @@ func TestWholeFilmGivesWay(t *testing.T) {
 func TestWholeFilmLooksForLeave(t *testing.T) {
 	inWholeBubble(t, 0, func(t *testing.T, r *wholeRig) {
 		// Something else needs the server while a frame is being made.
-		waits := false
+		var waits atomic.Bool
 		r.answer = func(ctx context.Context, _ time.Duration) (bool, error) {
-			r.set(func() { waits = true })
+			waits.Store(true)
 			<-ctx.Done()
 			return true, ctx.Err()
 		}
 		r.report(r.source("film", 2*time.Minute), 0)
-		r.until("a request", 10*time.Millisecond, func() bool { return waits })
+		r.until("a request", 10*time.Millisecond, waits.Load)
 		r.set(func() { r.refused, r.answer = true, nil })
 		time.Sleep(time.Minute)
 		synctest.Wait()

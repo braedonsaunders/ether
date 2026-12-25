@@ -420,7 +420,7 @@ type Manager struct {
 	softwareDecodeReleases sync.Map
 	activeTranscodes       atomic.Int32
 	seekPreviews           atomic.Pointer[Thumbnails]
-	encodeBehindAt         atomic.Int64 // UnixNano of the last encoding sample below ladderAdmissionSpeed
+	encodeBehindAt         atomic.Int64 // UnixNano of the last encoding sample below previewRoomSpeed
 	remoteDelivery         atomic.Pointer[func(RemoteDeliveryEvent)]
 	tempDir                string
 	// graphErr is the latest owner-visible reason a graph could not be built.

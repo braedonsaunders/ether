@@ -980,8 +980,9 @@ progresses. There are three ways:
   server without a graphics chip that takes about 3 % of one processor core;
   every 30 seconds takes 1 % and every minute half a percent. Playing,
   converting and thumbnails that someone waits for always go first: beside a
-  video that is being converted, Ether makes thumbnails only while that runs
-  clearly faster than the video plays. Choose a longer distance or **Off** under
+  video that is being converted, Ether makes thumbnails only while that keeps
+  up, or without a graphics chip only while it runs clearly faster than the
+  video plays. Choose a longer distance or **Off** under
   **Playback > Streams & transcoding**; your choice stays when you update.
 - **Thumbnails for the whole video** also makes them for parts that nobody has
   watched yet: one for every minute, those far apart first. It is off unless
