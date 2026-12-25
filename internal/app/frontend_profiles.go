@@ -38,3 +38,24 @@ func (s surfaceIdentity) WatchProfileRevocation(scope string) (<-chan struct{}, 
 	}
 	return s.grants.WatchProfileRevocation(scope)
 }
+
+func (s surfaceIdentity) HouseholdMembers(ctx context.Context, viewer int64) ([]frontend.Profile, error) {
+	if s.grants == nil {
+		return nil, core.ErrUnauthorized
+	}
+	return s.grants.HouseholdMembers(ctx, viewer)
+}
+
+func (s surfaceIdentity) HouseholdViewer(ctx context.Context, anchor, target int64) (*core.Viewer, string, error) {
+	if s.grants == nil {
+		return nil, "", core.ErrUnauthorized
+	}
+	return s.grants.HouseholdViewer(ctx, anchor, target)
+}
+
+func (s surfaceIdentity) CheckHouseholdPIN(ctx context.Context, target int64, pin, device string) (string, error) {
+	if s.grants == nil {
+		return "", core.ErrUnauthorized
+	}
+	return s.grants.CheckHouseholdPIN(ctx, target, pin, device)
+}

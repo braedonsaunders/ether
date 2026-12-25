@@ -145,12 +145,39 @@ func (i *instance) profiles(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	p, err := i.profileData(r, v)
+	anchor, err := i.anchorViewer(r)
 	if err != nil {
-		http.Error(w, "Unavailable", 503)
+		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	reply(w, 200, map[string]any{"items": []any{p}, "max_profiles": 1, "requests_allowed_supported": false, "avatar_upload_enabled": false, "max_advisory_age_supported": false, "require_advisory_age_supported": false})
+	items := []any{}
+	members := []frontend.Profile{{ID: v.ID}}
+	h, household := i.householdIdentity()
+	if household {
+		if list, err := h.HouseholdMembers(r.Context(), anchor.ID); err == nil && len(list) > 0 {
+			members = list
+		}
+	}
+	for _, m := range members {
+		member := v
+		if m.ID != v.ID {
+			if !household {
+				continue
+			}
+			if member, _, err = h.HouseholdViewer(r.Context(), anchor.ID, m.ID); err != nil || member == nil {
+				continue
+			}
+		}
+		p, err := i.profileData(r, member)
+		if err != nil {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+		p["has_pin"] = m.PINRequired
+		p["is_primary"] = m.ID == anchor.ID
+		items = append(items, p)
+	}
+	reply(w, 200, map[string]any{"items": items, "max_profiles": len(items), "requests_allowed_supported": false, "avatar_upload_enabled": false, "max_advisory_age_supported": false, "require_advisory_age_supported": false})
 }
 func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 	v, credential, err := i.viewer(r)
@@ -338,7 +365,7 @@ func (i *instance) createProfile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	problem(w, http.StatusConflict, siloProblemPrefix+"conflict", "Conflict", "Each Ether account has one profile. Additional accounts are managed by the server owner.")
+	problem(w, http.StatusConflict, siloProblemPrefix+"conflict", "Conflict", "Profiles come from Ether viewer groups. Add viewers to a group in the Ether console.")
 }
 
 func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
@@ -347,9 +374,46 @@ func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if r.PathValue("id") != i.viewerWireID(r.Context(), v.ID) {
+	anchor, err := i.anchorViewer(r)
+	if err != nil {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	h, ok := i.householdIdentity()
+	if !ok {
+		if r.PathValue("id") != i.viewerWireID(r.Context(), v.ID) {
+			notFound(w)
+			return
+		}
+		unsupported(w, "Ether profile PINs are unavailable. Sign in with the profile’s Ether account.")
+		return
+	}
+	native, err := i.nativeID(r.Context(), "viewer", r.PathValue("id"))
+	target, perr := strconv.ParseInt(native, 10, 64)
+	if err != nil || perr != nil {
 		notFound(w)
 		return
 	}
-	unsupported(w, "Ether profile PINs are unavailable. Sign in with the profile’s Ether account.")
+	if _, _, err := h.HouseholdViewer(r.Context(), anchor.ID, target); err != nil {
+		notFound(w)
+		return
+	}
+	var body struct {
+		PIN string `json:"pin"`
+	}
+	if decode(r, &body) != nil {
+		http.Error(w, "Bad Request", http.StatusBadRequest)
+		return
+	}
+	switch checked, err := h.CheckHouseholdPIN(r.Context(), target, body.PIN, device(r).ID); {
+	case err == nil:
+		token, expires := i.issueHouseholdProof(anchor.ID, target, checked)
+		reply(w, http.StatusOK, map[string]any{"valid": true, "profile_token": token, "expires_at": expires.UTC().Format("2006-01-02T15:04:05.000Z")})
+	case errors.Is(err, frontend.ErrLivePINIncorrect), errors.Is(err, frontend.ErrLivePINRequired):
+		reply(w, http.StatusOK, map[string]any{"valid": false})
+	case errors.Is(err, frontend.ErrLivePINSetup):
+		unsupported(w, "This profile has no PIN. Set one in the Ether console under Viewers.")
+	default:
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+	}
 }
