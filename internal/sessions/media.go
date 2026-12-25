@@ -1853,6 +1853,10 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		return
 	}
 	if !b.neutralMediaCurrent(r.Context(), s) {
+		if remote, ok := b.deps.DistributedHLS.(interface{ DistributedEnded(string) bool }); ok && remote.DistributedEnded(s.public.ID) {
+			http.Error(w, "stream ended", http.StatusGone)
+			return
+		}
 		http.Error(w, "session coordinator unavailable", 503)
 		return
 	}

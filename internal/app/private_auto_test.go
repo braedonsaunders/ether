@@ -211,7 +211,7 @@ func (w *fakeRemoteWorker) SupportsDistributedRequest(req core.HLSRequest) bool 
 	return req.InputLease == nil && req.InputURL == ""
 }
 func (w *fakeRemoteWorker) DistributedHardwareEncoder(req core.HLSRequest) string {
-	// Mirror transcode.Manager.supportsDistributedRequestFor, which rejects
+	// Mirror transcode.Manager.distributedRefusal, which rejects
 	// execution-time gateway leases and input URLs during capability preflight.
 	if req.InputLease != nil || req.InputURL != "" {
 		return ""

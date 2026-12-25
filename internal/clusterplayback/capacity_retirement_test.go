@@ -83,6 +83,7 @@ func TestSequentialCrossReplicaCapacityRetirement(t *testing.T) {
 	ownerOpts.Self = ownerID
 	ownerOpts.Guard = guards[2]
 	ownerOpts.Roles = config.NodeRoles{config.RoleServer, config.RoleDelivery}
+	ownerOpts.LocalRecovery = &fakeLocalRecovery{startErr: core.ErrNotAvailable}
 	owner, err := NewRuntime(ownerOpts)
 	if err != nil {
 		t.Fatal(err)
