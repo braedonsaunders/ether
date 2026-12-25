@@ -390,13 +390,21 @@ func (m *Manager) runtimeReleaseAllowed(ctx context.Context, key core.RatingKey,
 	return ok && resolver.RuntimeReleaseAllowed(ctx, key, releaseID)
 }
 
-func (m *Manager) broadcastSlotMismatch(ctx context.Context, t *core.Title, res *core.Resolution, filename string) bool {
+// namesEpisode reports that the release or its file says the title of the episode.
+func namesEpisode(t *core.Title, r core.Release, filename string) bool {
 	filename = strings.TrimSuffix(filename, path.Ext(filename))
 	for _, title := range []string{t.Title, t.OriginalTitle, t.EnglishTitle} {
-		if title != "" && (releaseparse.EpisodeTitleEvidence(res.Release.Name, title) ||
+		if title != "" && (releaseparse.EpisodeTitleEvidence(r.Name, title) ||
 			releaseparse.EpisodeTitleEvidence(filename, title)) {
-			return false
+			return true
 		}
+	}
+	return false
+}
+
+func (m *Manager) broadcastSlotMismatch(ctx context.Context, t *core.Title, res *core.Resolution, filename string) bool {
+	if namesEpisode(t, res.Release, filename) {
+		return false
 	}
 	resolver, ok := m.deps.Resolver.(interface {
 		HighestKnownSeasonReleaseEpisode(*core.Title, *core.Resolution) int
@@ -449,6 +457,12 @@ func releaseRuntimeMismatch(t *core.Title, r core.Release, filename string, prob
 	}
 	expected := expectedReleaseRuntime(t, r, filename)
 	if t.Type == core.TypeEpisode {
+		// Two short stories in one file have two numbers in some releases and one
+		// in the catalogue, which then has the length of both. The numbers can
+		// also mean other stories, so the file must name this one.
+		if expected > t.Runtime && durationsAgree(probed, t.Runtime) && namesEpisode(t, r, filename) {
+			return false
+		}
 		if probed < expected/2 {
 			return true
 		}
