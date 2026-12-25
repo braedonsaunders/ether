@@ -411,7 +411,7 @@ func TestWhoIsAskedForVersions(t *testing.T) {
 		{"both", "", "tracker", "tor vip", "tracker"},
 		{"tracker", "", "both", "tor", ""},
 		{"tracker", "", "special", "tor", ""},
-		{"tracker", "special", "both", "tor vip", "special"},
+		{"tracker", "special", "both", "tor vip", "special both"},
 	} {
 		h := newVersionHouse(t)
 		q := core.KeepRound{Profile: tc.first, Now: time.Now(), Beside: []string{tc.beside}}
