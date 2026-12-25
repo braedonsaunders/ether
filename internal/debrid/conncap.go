@@ -683,6 +683,17 @@ func (g *hostGate) trySpare(addr string, stop context.CancelFunc) (release func(
 	return release, release != nil
 }
 
+// spare reports that trySpare would find a slot.
+func (g *hostGate) spare(addr string) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lim, _ := g.limit(addr)
+	return g.busy[addr] < lim-1 && len(g.waiters[addr]) == 0
+}
+
 func (g *hostGate) trySlot(addr string, stop context.CancelFunc, reserve int, spare bool) (release func(), spareOnly bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

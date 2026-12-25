@@ -255,6 +255,22 @@ func (b *torBoxMediaBudget) paused(raw string, now time.Time) bool {
 	return now.Before(b.pauseUntil(torBoxMediaHostKey(u)))
 }
 
+// lately is how many requests raw's host got in the last minute.
+func (b *torBoxMediaBudget) lately(raw string) (n int) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h := b.hosts[torBoxMediaHostKey(u)]; h != nil {
+		for now, i := time.Now(), len(h.sent)-1; i >= 0 && now.Sub(h.sent[i].at) < torBoxRequestWindow; i-- {
+			n++
+		}
+	}
+	return n
+}
+
 func (b *torBoxMediaBudget) pauseUntil(host string) time.Time {
 	b.mu.Lock()
 	defer b.mu.Unlock()

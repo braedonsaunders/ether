@@ -202,6 +202,14 @@ func TestSpareReadStaysAway(t *testing.T) {
 		"fewer connections":   func(r *spareRig, p Payload) { r.eng.reduceHostCap(p.URL) },
 		"an expired link":     func(r *spareRig, p Payload) { r.src.f.markLinkExpired(r.src.f.gen) },
 		"a direct link":       func(r *spareRig, p Payload) { r.src.f.pl.Kind = KindHTTP },
+		"many requests to TorBox": func(r *spareRig, p Payload) {
+			u, _ := url.Parse(p.URL)
+			h := &torBoxMediaHost{changed: make(chan struct{})}
+			for range spareTorBoxRequests {
+				h.noteSent(&http.Request{}, time.Now())
+			}
+			r.eng.torBoxMedia.hosts = map[string]*torBoxMediaHost{torBoxMediaHostKey(u): h}
+		},
 		"one free connection": func(r *spareRig, p Payload) {
 			for {
 				limit, _ := r.eng.limit.current(dialAddr(p.URL))
@@ -215,7 +223,13 @@ func TestSpareReadStaysAway(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newSpareRig(t, "torbox")
 			p, _ := r.src.f.payload()
+			if !r.src.SpareReady() {
+				t.Fatal("not ready without any trouble")
+			}
 			trouble(r, p)
+			if r.src.SpareReady() {
+				t.Error("says it is ready")
+			}
 			if err := r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock); !errors.Is(err, core.ErrNotAvailable) || r.spare.Load() != 0 {
 				t.Errorf("%v after %d requests", err, r.spare.Load())
 			}

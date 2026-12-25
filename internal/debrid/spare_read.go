@@ -24,6 +24,9 @@ const (
 	sparePause   = 5 * time.Minute // after any failure, unless the service names more
 	// Nobody waits for a spare read, so it keeps to a longer time than a play would.
 	sparePauseLimit = 24 * time.Hour
+	// TorBox shuts everybody out for an hour after too many requests. Spare
+	// reads leave more than half of what it allows to plays and other programs.
+	spareTorBoxRequests = 120
 )
 
 type spareReadKey struct{}
@@ -74,7 +77,14 @@ func (e *Engine) spareHost(provider, raw string) bool {
 	_, reduced := e.limit.current(dialAddr(raw))
 	return !e.spare.paused(e.mediaRoute(provider).key, e.now()) &&
 		e.checkMediaPause(provider, raw) == nil && e.checkBackgroundMediaPause(provider, raw) == nil &&
-		!e.torBoxHostPaused(provider, raw) && !e.backoff.troubled(urlHost(raw)) && reduced.IsZero()
+		!e.torBoxHostPaused(provider, raw) && !e.backoff.troubled(urlHost(raw)) && reduced.IsZero() &&
+		e.torBoxMedia.lately(raw) < spareTorBoxRequests
+}
+
+// SpareReady implements core.SpareReader.
+func (s *httpSource) SpareReady() bool {
+	link, ok := s.f.spareLink()
+	return ok && s.f.e.mediaGate.spare(mediaBudget) && s.f.e.gate.spare(dialAddr(link.URL))
 }
 
 // ReadSpareContext implements core.SpareReader.

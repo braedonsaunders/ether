@@ -156,6 +156,9 @@ type HeldReaderAt interface {
 
 // SpareReader reads a source beside a play, for work that nobody waits for.
 type SpareReader interface {
+	// SpareReady reports that ReadSpareContext would send its request now. It
+	// asks nobody and changes nothing.
+	SpareReady() bool
 	// ReadSpareContext fills p with one request to the source's service, on a
 	// connection that nothing else wants. It has no second try, and whatever
 	// the service answers changes nothing for a play: not its link, not how
