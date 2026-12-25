@@ -17,8 +17,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/clientreg"
@@ -3729,66 +3727,40 @@ func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequ
 		addonEpisode = addonEpisode && entryMatch && (!anime.hash || anime.title != "")
 		metadataMatch = false
 	}
+	// What the name says is asked through one function, which an account clean-up asks too.
+	said := releaseparse.Said{Season: sreq.Season}
+	said.Add(rel.Name, rel.Info.Title)
+	names, byName := []string{wantTitle, sreq.OriginalTitle, sreq.EnglishTitle}, releaseparse.SaidTitle
+	aliases := sreq.AlternativeTitles
+	if isEpisode {
+		names, byName = append(names, t.ShowOriginalTitle, t.ShowEnglishTitle), byName|releaseparse.SaidWithInitials
+		aliases = slices.Concat(aliases, t.ShowAlternativeTitles)
+	} else {
+		names, aliases = append(names, t.OriginalTitle, t.EnglishTitle), slices.Concat(aliases, t.AlternativeTitles)
+	}
+	is := func(by releaseparse.SaidBy, titles []string) bool {
+		return said.Of(releaseparse.ReadTitles(titles...), by)
+	}
 	miniseriesPart := 0
 	if isEpisode && sreq.Season == 1 && len(rel.Info.Episodes) == 0 && !rel.Info.FullSeason {
-		if partTitle, partNum, ok := releaseparse.MiniseriesPart(rel.Name); ok {
-			if releaseparse.TitlesMatch(partTitle, wantTitle) ||
-				(sreq.OriginalTitle != "" && releaseparse.TitlesMatch(partTitle, sreq.OriginalTitle)) ||
-				(t.ShowOriginalTitle != "" && releaseparse.TitlesMatch(partTitle, t.ShowOriginalTitle)) ||
-				(sreq.EnglishTitle != "" && releaseparse.TitlesMatch(partTitle, sreq.EnglishTitle)) ||
-				(t.ShowEnglishTitle != "" && releaseparse.TitlesMatch(partTitle, t.ShowEnglishTitle)) {
-				miniseriesPart = partNum
-			}
+		if _, partNum, ok := releaseparse.MiniseriesPart(rel.Name); ok && is(releaseparse.SaidPart, names) {
+			miniseriesPart = partNum
 		}
 	}
-	matchesTitle := releaseparse.TitleMatches
-	if isEpisode {
-		matchesTitle = func(info core.ReleaseInfo, want string) bool {
-			return releaseparse.EpisodeSeriesMatches(info.Title, want)
-		}
-	}
-	titleOK := entryMatch || (addonEpisode && releaseparse.SeriesTitleUnknown(rel.Info.Title)) || (metadataMatch && !mapped && titleMismatchRecoverable(rel.Info.Title, t, sreq)) || miniseriesPart > 0 || (!mapped && (matchesTitle(rel.Info, wantTitle) ||
-		(sreq.OriginalTitle != "" && matchesTitle(rel.Info, sreq.OriginalTitle)) ||
-		(!isEpisode && t.OriginalTitle != "" && matchesTitle(rel.Info, t.OriginalTitle)) ||
-		(isEpisode && t.ShowOriginalTitle != "" && matchesTitle(rel.Info, t.ShowOriginalTitle)) ||
-		(sreq.EnglishTitle != "" && matchesTitle(rel.Info, sreq.EnglishTitle)) ||
-		(!isEpisode && t.EnglishTitle != "" && matchesTitle(rel.Info, t.EnglishTitle)) ||
-		(isEpisode && t.ShowEnglishTitle != "" && matchesTitle(rel.Info, t.ShowEnglishTitle)) ||
-		matchesAlternativeTitle(rel.Info, sreq.AlternativeTitles) ||
-		(!isEpisode && matchesAlternativeTitle(rel.Info, t.AlternativeTitles)) ||
-		(isEpisode && matchesAlternativeTitle(rel.Info, t.ShowAlternativeTitles))))
+	titleOK := entryMatch || (addonEpisode && releaseparse.SeriesTitleUnknown(rel.Info.Title)) || (metadataMatch && !mapped && titleMismatchRecoverable(rel.Info.Title, t, sreq)) || miniseriesPart > 0 ||
+		(!mapped && (is(byName, names) || is(releaseparse.SaidTitle, aliases)))
 	if !mapped && !titleOK {
-		if stripped, ok := releaseparse.StripTrailingLanguage(rel.Info.Title); ok {
-			for _, expected := range expectedTitlesFor(t, sreq) {
-				if releaseparse.TitlesMatch(stripped, expected) {
-					titleOK = true
-					break
-				}
-			}
+		by := releaseparse.SaidLanguage
+		// Korean and Asian multi-season variety releases often append the season
+		// number directly to the show title before a bare episode or air date
+		// ("World.Dice.Tour.4.E01.261017", "지구마불 세계여행4.E01").
+		if isEpisode && sreq.Season >= 2 && len(rel.Info.Seasons) == 0 && (len(rel.Info.Episodes) > 0 || rel.Info.AirDate != "") {
+			by |= releaseparse.SaidSeason
 		}
-	}
-	// Korean and Asian multi-season variety releases often append the season
-	// number directly to the show title before a bare episode or air date
-	// ("World.Dice.Tour.4.E01.261017", "지구마불 세계여행4.E01").
-	if !mapped && !titleOK && isEpisode && sreq.Season >= 2 && len(rel.Info.Seasons) == 0 && (len(rel.Info.Episodes) > 0 || rel.Info.AirDate != "") {
-		if stripped, ok := stripTrailingSeasonNumber(rel.Info.Title, sreq.Season); ok {
-			for _, expected := range expectedTitlesFor(t, sreq) {
-				if releaseparse.TitlesMatch(stripped, expected) {
-					titleOK = true
-					break
-				}
-			}
-		}
+		titleOK = is(by, expectedTitlesFor(t, sreq))
 	}
 	if isEpisode && sreq.Season == 0 {
-		prefix := core.ReleaseInfo{Title: releaseparse.SpecialSeriesTitle(rel.Name)}
-		titleOK = titleOK || releaseparse.TitleMatches(prefix, wantTitle) ||
-			(sreq.OriginalTitle != "" && releaseparse.TitleMatches(prefix, sreq.OriginalTitle)) ||
-			(t.ShowOriginalTitle != "" && releaseparse.TitleMatches(prefix, t.ShowOriginalTitle)) ||
-			(sreq.EnglishTitle != "" && releaseparse.TitleMatches(prefix, sreq.EnglishTitle)) ||
-			(t.ShowEnglishTitle != "" && releaseparse.TitleMatches(prefix, t.ShowEnglishTitle)) ||
-			matchesAlternativeTitle(prefix, sreq.AlternativeTitles) ||
-			matchesAlternativeTitle(prefix, t.ShowAlternativeTitles)
+		titleOK = titleOK || is(releaseparse.SaidSpecial, names) || is(releaseparse.SaidSpecial, aliases)
 	}
 	if titleOK && !idMatch && releaseparse.SeriesRegionConflicts(rel.Info.Title, wantTitle, t.Countries) {
 		titleOK = false
@@ -4529,30 +4501,6 @@ func episodeIdentityEvidence(rel core.Release, req core.SearchRequest) bool {
 	return matched || (year > 0 && req.Year > 0 && releaseparse.SeriesYearMatches(year, req.Year)) ||
 		releaseparse.EpisodeTitleEvidence(rel.Name, req.EpisodeTitle) ||
 		releaseparse.EpisodeMatchesAirDate(rel.Info, req.Released)
-}
-
-func stripTrailingSeasonNumber(title string, season int) (string, bool) {
-	if season < 2 {
-		return "", false
-	}
-	suffix := strconv.Itoa(season)
-	trimmed := strings.TrimSpace(title)
-	if !strings.HasSuffix(trimmed, suffix) {
-		return "", false
-	}
-	base := trimmed[:len(trimmed)-len(suffix)]
-	if base == "" {
-		return "", false
-	}
-	lastRune, _ := utf8.DecodeLastRuneInString(base)
-	if lastRune == ' ' || lastRune == '-' {
-		base = strings.TrimSpace(strings.TrimRight(base, "-"))
-		return base, base != ""
-	}
-	if lastRune >= 128 && unicode.IsLetter(lastRune) {
-		return strings.TrimSpace(base), true
-	}
-	return "", false
 }
 
 // languageConflict reports that a release names its audio languages and
