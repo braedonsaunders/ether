@@ -35,8 +35,18 @@ func (s *Service) RankVelaReplay(ctx context.Context, req core.ResolveRequest, p
 	prioritizeOwnerTracksAt(cands, declaredHeight(req.Client))
 	s.preferReadyVelaVideoCopy(ctx, req, cands, trace)
 	s.preferCachedUsenetPeers(ctx, req, cands, trace)
+	// A copy that was too slow a moment ago is no choice to repeat. Without
+	// another one the sources are looked up anew.
+	releases := make([]core.Release, len(cands))
+	for i, c := range cands {
+		releases[i] = c.rel
+	}
+	slow := s.slowPlaybackHistory(ctx, req.Title.Key, releases, s.now())
 	out := make([]core.Release, 0, len(cands))
 	for _, c := range cands {
+		if slow.penalty(c.rel) > 0 {
+			continue
+		}
 		out = append(out, c.rel)
 	}
 	return out, nil
