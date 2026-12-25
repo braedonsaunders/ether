@@ -185,12 +185,6 @@ func (l *spareLease) end() {
 	l.ends = nil
 }
 
-func (l *spareLease) ended() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.over
-}
-
 type spareConn struct {
 	net.Conn
 	release func()
@@ -304,7 +298,7 @@ func (s *httpSource) SpareService() string {
 // SpareReady implements core.SpareReader.
 func (s *httpSource) SpareReady() bool {
 	link, ok := s.f.spareLink()
-	return ok && s.ctx.Err() == nil && s.f.e.ctx.Err() == nil && s.f.e.spare.active.Load() == nil && s.f.e.spareRoomAt(link.Provider, link.URL)
+	return ok && s.ctx.Err() == nil && s.f.e.spare.active.Load() == nil && s.f.e.spareRoomAt(link.Provider, link.URL)
 }
 
 // ReadSpareContext implements core.SpareReader.
@@ -328,10 +322,9 @@ func (s *httpSource) ReadSpareContext(ctx context.Context, p []byte, off int64) 
 		return core.ErrNotAvailable
 	}
 	defer e.spare.finish(lease)
-	// It ends with whatever it belongs to.
-	defer context.AfterFunc(e.ctx, lease.end)()
+	// It ends with the film, and so with the engine.
 	defer context.AfterFunc(s.ctx, lease.end)()
-	if e.ctx.Err() != nil || s.ctx.Err() != nil {
+	if s.ctx.Err() != nil {
 		return core.ErrNotAvailable
 	}
 	link, ok := f.spareLink()
@@ -362,7 +355,7 @@ func (s *httpSource) ReadSpareContext(ctx context.Context, p []byte, off int64) 
 		e.spare.served(service)
 		return nil
 	}
-	if lease.ended() || errors.Is(ctx.Err(), context.Canceled) {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		// It was stopped from here, which says nothing about the service.
 		if lease.sent.Load() {
 			return context.Canceled

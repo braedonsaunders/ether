@@ -476,6 +476,12 @@ func (r *spareRig) begin(t *testing.T) (done chan error) {
 	return done
 }
 
+func (l *spareLease) ended() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.over
+}
+
 // gone reports that nothing is left of the spare read, neither its connection
 // nor its place.
 func (r *spareRig) gone() bool {
@@ -769,6 +775,31 @@ func (r *spareRig) open(addr string) int {
 	return r.eng.limit.open[addr]
 }
 
+// closing tells when a connection closes.
+type closing struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closing) Close() error { c.closed.Store(true); return c.Conn.Close() }
+
+// The transport closes a connection some time after its request has ended. The
+// play that a spare read gives way to must not meet it at the host.
+func TestSpareReadClosesItsConnectionAtOnce(t *testing.T) {
+	r := newSpareRig(t, config.DebridRealDebrid)
+	l := r.eng.spare.begin(func() {})
+	defer r.eng.spare.finish(l)
+	ours, theirs := net.Pipe()
+	defer theirs.Close()
+	conn := &closing{Conn: ours}
+	if _, err := r.eng.dialSpare(func(context.Context, string, string) (net.Conn, error) { return conn, nil })(context.WithValue(t.Context(), spareReadKey{}, l), "tcp", "host.example:443"); err != nil {
+		t.Fatal(err)
+	}
+	if r.eng.spare.giveWay(); !conn.closed.Load() {
+		t.Error("still open")
+	}
+}
+
 // The film's host may send a read on to another one. A spare read goes there
 // only if nothing speaks against that one either.
 func TestSpareReadFollowsNoRedirectToATroubledHost(t *testing.T) {
@@ -873,6 +904,25 @@ func TestSpareReadPauses(t *testing.T) {
 			t.Errorf("%d: until %v, want %v", i, r.pauses["a"].until.Sub(now), c.want)
 		}
 		now = now.Add(c.want)
+	}
+}
+
+// One good read makes up for those that failed before.
+func TestSpareReadAfterFailures(t *testing.T) {
+	r := newSpareRig(t, config.DebridRealDebrid)
+	now := time.Now()
+	r.eng.now = func() time.Time { return now }
+	p, _ := r.src.f.payload()
+	for i, want := range []time.Duration{spareRetry, 2 * spareRetry, 0, spareRetry} {
+		if r.answer = answerWith(500, ""); want == 0 {
+			r.answer = nil
+		}
+		err := r.src.ReadSpareContext(t.Context(), make([]byte, 100), 40*testBlock)
+		until := now.Add(want)
+		if key := r.eng.mediaRoute(p.Provider).key; (err == nil) != (want == 0) || r.eng.spare.paused(key, until) || want > 0 && !r.eng.spare.paused(key, until.Add(-1)) {
+			t.Errorf("%d: %v, a pause until %v, want %v", i, err, r.eng.spare.pauses[key].until.Sub(now), want)
+		}
+		now = until
 	}
 }
 

@@ -17,6 +17,7 @@ type wholeRig struct {
 	busy   map[string]bool // plays that need their source
 	answer func(ctx context.Context, at time.Duration) (asked bool, err error)
 	from   []string // whose link each frame came through
+	asks   int      // whether a play needs its source
 }
 
 func inWholeBubble(t *testing.T, nearby time.Duration, test func(*testing.T, *wholeRig)) {
@@ -27,6 +28,7 @@ func inWholeBubble(t *testing.T, nearby time.Duration, test func(*testing.T, *wh
 		o.Ahead.SpareReady = func(input string) bool {
 			w.mu.Lock()
 			defer w.mu.Unlock()
+			w.asks++
 			return !w.busy[strings.TrimPrefix(input, "http://127.0.0.1/")]
 		}
 		o.Ahead.SpareInput = func(ctx context.Context, input string, at time.Duration) (string, func(), bool, error) {
@@ -101,6 +103,9 @@ func TestWholeFilmWaitsForLeave(t *testing.T) {
 		r.report(src, 0)
 		r.through()
 		r.made("no room")
+		if r.asks != 0 {
+			t.Errorf("%d questions whether the service may be asked", r.asks)
+		}
 		r.set(func() { r.refused, r.busy["film"] = false, true })
 		r.through()
 		r.made("a play that needs its source")
@@ -175,6 +180,19 @@ func TestWholeFilmGivesUp(t *testing.T) {
 		r.through()
 		r.through()
 		r.made("gave way twice", minutes(0, 1, 0)...)
+	})
+}
+
+// A service that gives nothing says nothing about what is here.
+func TestWholeFilmGivesUpAlone(t *testing.T) {
+	inWholeBubble(t, 10*time.Second, func(t *testing.T, r *wholeRig) {
+		r.answer = func(context.Context, time.Duration) (bool, error) { return true, errors.New("refused") }
+		r.report(r.source("film", 6*time.Minute), 0)
+		r.through()
+		r.made("four in a row", minutes(0, 5, 1, 2)...)
+		r.arrive(10, 20)
+		r.through()
+		r.made("what is here", 10, 20)
 	})
 }
 
