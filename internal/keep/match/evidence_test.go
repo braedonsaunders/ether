@@ -247,8 +247,8 @@ func TestRecordNamesWhatWaits(t *testing.T) {
 		verdict runner.Verdict
 		want    []int
 	}{
-		{name: "nothing there", rows: 3, verdict: runner.AwaitingAdd, want: []int{0, 1, 2}},
-		{name: "another title's", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done)}, verdict: runner.AwaitingAdd, want: []int{0, 1, 2}},
+		{name: "nothing there", rows: 3, verdict: runner.AwaitingAdd, want: []int{0}},
+		{name: "another title's", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done)}, verdict: runner.AwaitingAdd, want: []int{0}},
 		{name: "somebody's download", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, moving), 2: items(1, moving)}, verdict: runner.Downloading, want: []int{0, 1, 2}},
 		{name: "finished, its files not listed", rows: 3, items: map[int][]debrid.KeepItem{2: items(1, done)}, files: debrid.ErrFilesIncomplete, verdict: runner.AwaitingAdd, want: []int{0, 2}},
 		{name: "cannot be read", rows: 3, items: map[int][]debrid.KeepItem{1: items(1, done), 2: items(1, done)}, files: debrid.ErrListIncomplete, verdict: runner.AccountUnreadable, want: []int{1, 2}},
