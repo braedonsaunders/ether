@@ -6,13 +6,16 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// The search reads an item's popularity in Go. It is the value SQL reads.
+// The search reads an item's popularity in Go on SQLite. It is the value SQL reads.
 func TestStoredPopularityIsTheOneSQLReads(t *testing.T) {
 	db, err := store.OpenMemory(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if store.DialectOf(db) == store.Postgres {
+		t.Skip("PostgreSQL reads an item's popularity in SQL alone")
+	}
 	read := func(sql, fields string) float64 {
 		var value float64
 		if err := db.QueryRowContext(t.Context(), "SELECT "+sql+" FROM (SELECT ? AS fields) i", fields).Scan(&value); err != nil {
