@@ -119,7 +119,12 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, profiles []s
 			return nil, core.ErrNotFound
 		}
 		return s.rankSeasonRows(ctx, e, profile, review, normalizedRows, nil, func() ([]core.Release, error) {
-			if ask(); answers != nil && !answers.MissingFor(s.keepSourcesOf([]string{profile})) {
+			ask()
+			own := s.keepSourcesOf([]string{profile})
+			if review != nil && answers != nil && answers.Noted() {
+				review.Silent = !answers.For(own).Answered()
+			}
+			if answers != nil && !answers.MissingFor(own) {
 				return rows, nil
 			}
 			return rows, incomplete

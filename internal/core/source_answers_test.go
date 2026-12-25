@@ -52,3 +52,39 @@ func TestAgain(t *testing.T) {
 		}
 	}
 }
+
+// A search for several says for each what its own sources did.
+func TestAnswersForAPolicy(t *testing.T) {
+	at := time.Unix(1000, 0)
+	named := func(id string) *SourcePolicy {
+		return NewSourcePolicy(nil, "", &ReleaseSources{Indexers: []string{id}})
+	}
+	ctx, all := WithSourceAnswers(context.Background())
+	for _, s := range []struct {
+		id    string
+		how   SourceAnswer
+		until time.Time
+	}{{"a", SourceAnswered, time.Time{}}, {"b", SourceHeld, at}} {
+		one, part := WithSourceAnswers(context.Background())
+		if NoteSourceAnswer(one, s.how, s.until); s.how != SourceAnswered {
+			NoteSourceMissing(one, IndexerSource{ID: s.id, Protocol: ProtocolTorrent})
+		}
+		NoteSourcePart(ctx, IndexerSource{ID: s.id, Protocol: ProtocolTorrent}, part)
+	}
+	// It is passed on whole to a search that shares the request.
+	ctx, shared := WithSourceAnswers(context.Background())
+	NoteSourceAnswers(ctx, all)
+	for _, tc := range []struct {
+		id       string
+		answered bool
+		until    time.Time
+	}{{"a", true, time.Time{}}, {"b", false, at}, {"c", false, time.Time{}}} {
+		own := shared.For(named(tc.id))
+		if until, _ := own.Again(); own.Answered() != tc.answered || !until.Equal(tc.until) {
+			t.Errorf("%s: answered %v, again at %v", tc.id, own.Answered(), until)
+		}
+	}
+	if until, _ := shared.For(nil).Again(); !shared.For(nil).Answered() || !until.Equal(at) {
+		t.Error("whoever may use both has not both")
+	}
+}

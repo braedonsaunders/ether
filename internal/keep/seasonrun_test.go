@@ -93,9 +93,10 @@ func (h *household) term() {
 		h.at = append(h.at, h.clock.db)
 		for _, o := range of {
 			e := h.episode[o.Title.Key]
-			r := core.KeepReview{Ranked: true}
+			how, other := h.answersOf[o.Profile]
+			r := core.KeepReview{Ranked: true, Silent: h.without[o.Profile] || other && how != core.SourceAnswered}
 			offers := h.offers(e)
-			if how, other := h.answersOf[o.Profile]; h.without[o.Profile] || other && how != core.SourceAnswered {
+			if r.Silent {
 				offers = ""
 			}
 			for _, name := range strings.Fields(offers) {
@@ -1104,6 +1105,25 @@ func TestSeasonsWithoutSourcesOfTheirOwn(t *testing.T) {
 				t.Errorf("with a source: searched %v, %d missing, waits for %q", h.searches, h.missing(), h.waits(1, 1))
 			}
 		})
+	}
+}
+
+// A show's own sources may not answer while those of an episode do that a person keeps
+// under another profile, and that is asked for with it. That is a try for the show's and no
+// search, so that they are asked for again soon, and found once their sources answer.
+func TestSeasonWhoseOwnSourcesAreSilent(t *testing.T) {
+	h := newHousehold(t)
+	h.offers = func(e core.ListedEpisode) string { return map[int]string{2: "e1.2:2"}[e.Episode] }
+	k := h.keep(1, 2)
+	h.under(1, 0, "own", core.SourceFailed)
+	h.set(1, 1, "tv")
+	h.days(2, k)
+	if w := must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[core.EpisodeKey(1, 1, 2)]; w.Searches != 0 || w.Tries < 3 || !slices.Contains(h.ranked, "tv") {
+		t.Errorf("counted %+v for %v", w, h.ranked)
+	}
+	h.answersOf["own"] = core.SourceAnswered
+	if h.days(1, k); h.missing() != 1 {
+		t.Errorf("searched %v, %d missing", h.at, h.missing())
 	}
 }
 

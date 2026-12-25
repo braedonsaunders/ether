@@ -413,10 +413,11 @@ func (s *Store) withoutCopy(ctx context.Context, kept []seasonEpisode) ([]season
 // countSeason is what the search that ended at at makes of the episodes' counts.
 // One with an answer counts for those it was ranked for, a person's too. One in
 // the background counts only for those that were due: it is a try for each that it
-// was not ranked for or had no answer for, and when it could ask nobody, nothing
-// for anyone. Neither counts for one whose profile has no source of torrents: a person's can
-// still list NZBs for it. With nothing found and a source missing it is a try too, unless there was
-// one before: such a search is repeated once.
+// was not ranked for or had no answer for, be it that only sources answered that its
+// profile may not use, and when it could ask nobody, nothing for anyone. Neither counts
+// for one whose profile has no source of torrents: a person's can still list NZBs for it.
+// With nothing found and a source missing it is a try too, unless there was one before:
+// such a search is repeated once.
 func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd, same []seasonEpisode, at time.Time) (map[core.RatingKey]SeasonWait, error) {
 	out := map[core.RatingKey]SeasonWait{}
 	if end.auto != nil && end.unasked() {
@@ -432,7 +433,7 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 		}
 	}
 	for _, e := range same {
-		if e.reached && e.served && end.answered() && (end.auto == nil || end.auto.due(e)) {
+		if e.reached && e.served && !e.silent && end.answered() && (end.auto == nil || end.auto.due(e)) {
 			w := waits[e.keep.TitleKey].settled()
 			out[e.keep.TitleKey] = w.after(!e.lacked || w.Tries > 0, at)
 		}

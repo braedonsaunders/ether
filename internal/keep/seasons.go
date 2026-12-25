@@ -183,6 +183,7 @@ type seasonEpisode struct {
 	// and had a source of torrents when the search began (seasonSources).
 	served  bool
 	reached bool // the search was ranked for it, be it with nothing found
+	silent  bool // no source answered that its profile may use
 	lacked  bool // nothing was found for it, and a source was missing
 }
 
@@ -316,7 +317,7 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 	end = seasonEnd{auto: auto, answers: answers, episodes: episodes}
 	if failed == nil {
 		for i, r := range found {
-			episodes[i].reached = r.Ranked
+			episodes[i].reached, episodes[i].silent = r.Ranked, r.Silent
 			episodes[i].lacked = len(r.Eligible) == 0 && errors.Is(r.Err, core.ErrSourceUnavailable)
 		}
 		if auto != nil && end.unasked() {

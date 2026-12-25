@@ -163,11 +163,10 @@ func withSourcePart(ctx context.Context, of core.IndexerSource) (source context.
 	source, part := core.WithSourceAnswers(ctx)
 	return source, func(err error) {
 		if err != nil && !part.Noted() {
-			core.NoteSourceAnswer(ctx, core.SourceFailed, time.Time{})
-			core.NoteSourceMissing(ctx, of)
-			return
+			core.NoteSourceAnswer(source, core.SourceFailed, time.Time{})
+			core.NoteSourceMissing(source, of)
 		}
-		core.NoteSourceAnswers(ctx, part)
+		core.NoteSourcePart(ctx, of, part)
 	}
 }
 

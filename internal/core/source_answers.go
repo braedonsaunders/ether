@@ -44,6 +44,13 @@ type SourceAnswers struct {
 	near             bool      // one that is missing only waits for its turn, and that is near
 	missing          []IndexerSource
 	kinds            []string
+	parts            []sourcePart
+}
+
+// sourcePart is the part of one source in a search of several.
+type sourcePart struct {
+	of   IndexerSource
+	part *SourceAnswers
 }
 
 type sourceAnswersKey struct{}
@@ -105,6 +112,37 @@ func (a *SourceAnswers) MissingFor(p *SourcePolicy) bool {
 	return len(a.missing) == 0 || slices.ContainsFunc(a.missing, p.MayAsk)
 }
 
+// NoteSourcePart is NoteSourceAnswers for what the source of did, by itself (For).
+func NoteSourcePart(ctx context.Context, of IndexerSource, part *SourceAnswers) {
+	NoteSourceAnswers(ctx, part)
+	if a, _ := ctx.Value(sourceAnswersKey{}).(*SourceAnswers); a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.parts = append(a.parts, sourcePart{of, part})
+	}
+}
+
+// For is the record of the sources that may be asked under p, as a search for p alone
+// would have it: one search can be for several. If nobody is named it is all of a.
+func (a *SourceAnswers) For(p *SourcePolicy) *SourceAnswers {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	parts := slices.Clone(a.parts)
+	a.mu.Unlock()
+	if len(parts) == 0 {
+		return a
+	}
+	ctx, own := WithSourceAnswers(context.Background())
+	for _, s := range parts {
+		if p.MayAsk(s.of) {
+			NoteSourceAnswers(ctx, s.part)
+		}
+	}
+	return own
+}
+
 // earlier is the first of two times, of which zero is none.
 func earlier(a, b time.Time) time.Time {
 	if a.IsZero() || !b.IsZero() && b.Before(a) {
@@ -121,14 +159,14 @@ func NoteSourceAnswers(ctx context.Context, from *SourceAnswers) {
 		return
 	}
 	from.mu.Lock()
-	noted, answered, failed, held, until, near, kinds, missing := from.noted, from.answered, from.failed, from.held, from.until, from.near, slices.Clone(from.kinds), slices.Clone(from.missing)
+	noted, answered, failed, held, until, near, kinds, missing, parts := from.noted, from.answered, from.failed, from.held, from.until, from.near, slices.Clone(from.kinds), slices.Clone(from.missing), slices.Clone(from.parts)
 	from.mu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.noted, a.held, a.near = a.noted || noted, a.held || held, a.near || near
 	a.answered, a.failed = a.answered+answered, a.failed+failed
 	a.until = earlier(a.until, until)
-	a.kinds, a.missing = append(a.kinds, kinds...), append(a.missing, missing...)
+	a.kinds, a.missing, a.parts = append(a.kinds, kinds...), append(a.missing, missing...), append(a.parts, parts...)
 }
 
 // Noted reports whether any source's part was recorded.

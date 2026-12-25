@@ -31,6 +31,9 @@ type KeepReview struct {
 	// Ranked reports that what the search found was ranked, be it nothing:
 	// no strict pin chose, and nothing the ranking needs was missing.
 	Ranked bool
+	// Silent reports that none of the sources that the title's profile may use answered,
+	// though others may have: a season is searched for episodes of several profiles at once.
+	Silent bool
 }
 
 // KeepReviewVerdict is what a review's search lets it store.

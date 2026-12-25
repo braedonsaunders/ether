@@ -755,8 +755,9 @@ func TestSeasonWithoutASourceThatIsNotAllowed(t *testing.T) {
 			t.Fatal(out, err)
 		}
 		for i, missing := range []bool{down == "tor", down != "", false} {
-			if !out[i].Ranked || errors.Is(out[i].Err, core.ErrSourceUnavailable) != missing {
-				t.Errorf("%q fails, episode %d: %v", down, i+1, out[i].Err)
+			// None answers whom the first or the third may ask; the second has another.
+			if !out[i].Ranked || errors.Is(out[i].Err, core.ErrSourceUnavailable) != missing || out[i].Silent != (i == 2 || i == 0 && missing) {
+				t.Errorf("%q fails, episode %d: silent %v, %v", down, i+1, out[i].Silent, out[i].Err)
 			}
 		}
 	}
