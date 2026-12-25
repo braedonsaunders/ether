@@ -353,6 +353,7 @@ type Manager struct {
 	analysisBufs         sync.Pool
 	swapLatency          swapLatencyWindow
 	reserveConfigVersion atomic.Uint64
+	sparePace            sparePace
 	readAheadLeadMu      sync.Mutex // before Manager.mu or session.mu; serializes shared lead changes
 	warmBytes            atomic.Int64
 	remoteDelivery       atomic.Pointer[func(RemoteDeliveryEvent)]
@@ -643,18 +644,19 @@ func New(deps Deps, cfg config.Config, opts Options) (*Manager, error) {
 		deps.HLSLookup = func(id string) (core.HLSSession, bool) { return tr.Session(id) }
 	}
 	m := &Manager{
-		deps:     deps,
-		opts:     opts,
-		log:      deps.Logger.With("component", "playback"),
-		now:      opts.Now,
-		cfg:      cfg,
-		sessions: map[string]*session{},
-		byIdent:  map[identity]*session{},
-		tokens:   map[string]*generation{},
-		flights:  map[flightKey]*flight{},
-		pending:  map[int64]int{},
-		lastCaps: map[int64]core.ClientCaps{},
-		warm:     map[identity]*warmEntry{}, warmRequests: map[warmBudgetKey][]time.Time{}, warmMisses: map[identity]time.Time{},
+		deps:      deps,
+		opts:      opts,
+		log:       deps.Logger.With("component", "playback"),
+		now:       opts.Now,
+		cfg:       cfg,
+		sessions:  map[string]*session{},
+		sparePace: sparePace{gap: spareGap},
+		byIdent:   map[identity]*session{},
+		tokens:    map[string]*generation{},
+		flights:   map[flightKey]*flight{},
+		pending:   map[int64]int{},
+		lastCaps:  map[int64]core.ClientCaps{},
+		warm:      map[identity]*warmEntry{}, warmRequests: map[warmBudgetKey][]time.Time{}, warmMisses: map[identity]time.Time{},
 		livePins:         map[string]int{},
 		progressPins:     map[string]bool{},
 		pinKick:          make(chan struct{}, 1),

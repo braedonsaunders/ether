@@ -37,6 +37,7 @@ type connCap struct {
 	dialGap  time.Duration
 	reduced  map[string]time.Time // addr -> end of its reduced-cap cooldown
 	freed    chan struct{}        // closed and replaced whenever admission changes
+	entered  func()               // hears of each dial before it is counted
 	waiters  map[string][]*dialWaiter
 }
 
@@ -142,6 +143,9 @@ type dialWaiter struct {
 // Equal-priority dials with the same spacing policy keep FIFO order. Background
 // dials resume after the foreground queue drains; open connections stay put.
 func (c *connCap) acquire(ctx context.Context, addr string) error {
+	if c.entered != nil {
+		c.entered()
+	}
 	if ctx.Value(speedDialKey{}) != nil {
 		return c.trySpeedDial(ctx, addr)
 	}
@@ -329,6 +333,24 @@ func (c *connCap) wake() {
 func (c *connCap) signalLocked() {
 	close(c.freed)
 	c.freed = make(chan struct{})
+}
+
+// spare reports whether the host would still see one connection less than it
+// may beside one that nobody waits for, and with take counts that one. An idle
+// connection counts here: it is open. The new one has no part in the spacing of
+// dials.
+func (c *connCap) spare(addr string, take bool) (release func(), ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lim, _ := c.limitLocked(addr)
+	if c.open[addr]+1 > lim-1 || len(c.waiters[addr]) > 0 {
+		return nil, false
+	}
+	if !take {
+		return func() {}, true
+	}
+	c.open[addr]++
+	return func() { c.release(addr) }, true
 }
 
 // Reserve headroom for real reads, including connections in both pools.
@@ -674,6 +696,19 @@ func (g *hostGate) trySpeedTest(addr string, stop context.CancelFunc, reserve in
 	g.busy[addr]++
 	g.trackLocked(addr, w)
 	return g.trackedReleaser(addr, w), busy > 0 || reserve > 0
+}
+
+// spare calls take, before any other request can come, if enough places are
+// left to plays beside one that nobody waits for. A connection that is open
+// and idle is such a place.
+func (g *hostGate) spare(addr string, take func() bool) bool {
+	if g == nil {
+		return take()
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lim, _ := g.limit(addr)
+	return g.busy[addr]+1 <= lim-spareRoom && len(g.waiters[addr]) == 0 && g.foreground[addr] == 0 && take()
 }
 
 func (g *hostGate) releaser(addr string) func() {

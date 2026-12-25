@@ -3,6 +3,7 @@ package sessions
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/draw"
@@ -155,6 +156,17 @@ func (b *Broker) ensureTrickplay(ctx context.Context, s *brokerSession, until ti
 	}
 }
 
+// followTrickplay tells a provider that makes previews ahead of time where the
+// viewer is. A local file needs none: it answers each seek at once.
+func (b *Broker) followTrickplay(ctx context.Context, s *brokerSession, position time.Duration) {
+	ahead, ok := b.deps.Trickplay.(core.TrickplayAhead)
+	if !ok || !ahead.TrickplayAhead() || s.live || s.playID == "" ||
+		b.localPreviewLifetime(b.deps.Playback.InputURL(s.playID)) != nil {
+		return
+	}
+	b.ensureTrickplay(ctx, s, position)
+}
+
 func (b *Broker) trickplayBindingCurrent(s *brokerSession, ps *core.PlaySession) bool {
 	if s.versionHandle != "" && s.exactRelease == "" {
 		return false
@@ -226,7 +238,7 @@ func (b *Broker) trickplayReady(ctx context.Context, a frontend.SessionAccess, i
 	return bestRelease, bestInfo, interval, width, nil
 }
 
-func (b *Broker) sessionTrickplayReady(ctx context.Context, a frontend.SessionAccess, sessionID string, req *core.TrickplayRequest) (string, core.MediaInfo, time.Duration, int, error) {
+func (b *Broker) sessionTrickplayReady(ctx context.Context, a frontend.SessionAccess, sessionID string, requests ...core.TrickplayRequest) (string, core.MediaInfo, time.Duration, int, error) {
 	if b == nil || b.deps.Trickplay == nil || sessionID == "" || b.deps.Playback == nil {
 		return "", core.MediaInfo{}, 0, 0, core.ErrNotFound
 	}
@@ -276,8 +288,10 @@ func (b *Broker) sessionTrickplayReady(ctx context.Context, a frontend.SessionAc
 	if b.deps.Playback.InputURL(s.playID) == "" {
 		return "", core.MediaInfo{}, 0, 0, errTrickplayMissingInput
 	}
-	if req != nil && previewDemandEnabled(b.deps.Trickplay) {
-		b.ensureTrickplay(ctx, &s, 0, *req)
+	if previewDemandEnabled(b.deps.Trickplay) {
+		for _, request := range requests {
+			b.ensureTrickplay(ctx, &s, 0, request)
+		}
 	}
 	return release, ps.Info, interval, width, nil
 }
@@ -336,11 +350,15 @@ func (b *Broker) buildTrickplayOffer(release string, info core.MediaInfo, interv
 				return offer, false
 			}
 			if previewDemandEnabled(b.deps.Trickplay) {
-				return frontend.DescribeTrickplay(info.Duration, interval, providerWidth)
+				offer, ok := frontend.DescribeTrickplay(info.Duration, interval, providerWidth)
+				offer.OnDemand = ok
+				return offer, ok
 			}
 			return frontend.TrickplayOffer{}, false
 		}
-		return trickplayOfferFromSample(state.SampleJPEG, providerWidth, count, interval, state.CoverageUntil, state.Revision, state.Generating)
+		offer, ok := trickplayOfferFromSample(state.SampleJPEG, providerWidth, count, interval, state.CoverageUntil, state.Revision, state.Generating)
+		offer.Slots, offer.Reach, offer.OnDemand = state.Slots, state.Reach, ok && previewDemandEnabled(b.deps.Trickplay)
+		return offer, ok
 	}
 	frame, ok := b.deps.Trickplay.TrickplayFrame(release, 0)
 	if !ok || len(frame) == 0 {
@@ -462,7 +480,7 @@ func (b *Broker) sheetTrickplayRequest(width, index int, findroid bool) *core.Tr
 // SessionTrickplayOffer returns trickplay metadata bound strictly to sessionID
 // without starting generation.
 func (b *Broker) SessionTrickplayOffer(ctx context.Context, a frontend.SessionAccess, sessionID string) (frontend.TrickplayOffer, error) {
-	release, info, interval, width, err := b.sessionTrickplayReady(ctx, a, sessionID, nil)
+	release, info, interval, width, err := b.sessionTrickplayReady(ctx, a, sessionID)
 	if err != nil {
 		return frontend.TrickplayOffer{}, err
 	}
@@ -474,13 +492,31 @@ func (b *Broker) SessionTrickplayOffer(ctx context.Context, a frontend.SessionAc
 }
 
 // SessionTrickplaySheet composes or revalidates one JPEG sheet bound strictly
-// to sessionID and requests just that sheet’s preview window.
-func (b *Broker) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, sessionID string, width, index int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
-	release, info, interval, providerWidth, err := b.sessionTrickplayReady(ctx, a, sessionID, b.sheetTrickplayRequest(width, index, false))
+// to sessionID. It requests just that sheet's preview window, or with made
+// nothing at all. slot is the place somebody points at, which is made first,
+// or -1.
+func (b *Broker) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, sessionID string, width, index int, made bool, slot int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
+	var requests []core.TrickplayRequest
+	if !made {
+		if sheet := b.sheetTrickplayRequest(width, index, false); sheet != nil {
+			interval, _ := trickplayShape(b.deps.Trickplay)
+			first := int(sheet.Start / interval)
+			if slot >= first && slot-first < sheet.Slots {
+				sheet.Pointed = true
+				requests = append(requests, core.TrickplayRequest{Start: time.Duration(slot) * interval, Slots: 1, Pointed: true})
+			}
+			requests = append(requests, *sheet)
+		}
+	}
+	release, info, interval, providerWidth, err := b.sessionTrickplayReady(ctx, a, sessionID, requests...)
 	if err != nil {
 		return frontend.TrickplaySheetResult{}, err
 	}
-	return b.composeTrickplaySheet(release, info, interval, providerWidth, width, index, unchanged)
+	res, err := b.composeTrickplaySheet(release, info, interval, providerWidth, width, index, unchanged)
+	if made && errors.Is(err, core.ErrNotAvailable) {
+		err = core.ErrNotFound // nothing is on its way
+	}
+	return res, err
 }
 
 // TrickplayOffer revalidates the viewer, item, version, and source generation

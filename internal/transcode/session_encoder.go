@@ -234,7 +234,7 @@ func (s *Session) throttleLocked() {
 			err := r.proc.Pause()
 			if err == nil {
 				r.paused = true
-				r.speedSampler = encodeSpeedSampler{}
+				r.speedWaiting = true
 				r.pausedDone = r.maxDone
 				if hasEncoderSeg {
 					r.pausedLead = encoderSeg

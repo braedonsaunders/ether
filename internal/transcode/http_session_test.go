@@ -222,3 +222,32 @@ func (r *holdHTTPRunner) Start(cmd Command) (Process, error) {
 	}()
 	return p, nil
 }
+
+// Whoever reads beside a play waits after each skip.
+func TestHTTPSessionTellsOfItsSeeks(t *testing.T) {
+	for name, copied := range map[string]bool{"remux": true, "transcode": false} {
+		t.Run(name, func(t *testing.T) {
+			m := newTestManager(t, newFakeRunner(), config.Transcode{})
+			now := time.Unix(1000, 0)
+			m.opts.now = func() time.Time { return now }
+			for _, offset := range []time.Duration{0, 15 * time.Second} {
+				hs, err := m.StartHLS(t.Context(), core.HLSRequest{SessionID: "http-1", InputURL: "http://127.0.0.1/src", Info: httpInfo(), StartOffset: offset,
+					Decision: core.Decision{Kind: core.DecisionRemux, VideoCopy: copied, AudioCopy: copied, Container: "mkv"}, Protocol: core.ProtocolHTTP})
+				if err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Minute)
+				func() {
+					defer func() { _ = recover() }() // the stand-in for ffmpeg writes no whole film
+					hs.(core.HTTPSession).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+				}()
+				began := now
+				now = now.Add(time.Minute)
+				hs.(core.HTTPSession).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodHead, "/", nil))
+				if output, _ := m.Session("http-1"); !output.(core.SeekTracker).SeekAt().Equal(began) {
+					t.Errorf("from %v: %v, want %v", offset, output.(core.SeekTracker).SeekAt(), began)
+				}
+			}
+		})
+	}
+}

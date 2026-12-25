@@ -723,6 +723,12 @@ func (p *pendingSourceReads) oldest(now time.Time) *sourceRead {
 	return oldest
 }
 
+func (p *pendingSourceReads) none() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.waits) == 0
+}
+
 func (p *pendingSourceReads) contains(read *sourceRead) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -3,10 +3,13 @@ package sessions
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -52,7 +55,7 @@ type pendingSheetTrickplay struct {
 func (p *pendingSheetTrickplay) TrickplayEnabled() bool                                 { return true }
 func (p *pendingSheetTrickplay) RequestTrickplay(context.Context, core.TrickplaySource) {}
 func (p *pendingSheetTrickplay) TrickplayState(string, time.Duration) (core.TrickplayState, bool) {
-	return core.TrickplayState{SampleJPEG: p.jpeg}, true
+	return core.TrickplayState{SampleJPEG: p.jpeg, Reach: 10 * time.Minute}, true
 }
 
 func (p *pendingSheetTrickplay) TrickplaySheetSnapshot(_ string, _ time.Duration, _, count int) (core.TrickplaySheetSnapshot, bool) {
@@ -114,6 +117,131 @@ func TestFindroidColdSheetRespondsWithRequestedTile(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A sheet has its missing thumbnails made, except for a reader who wants only
+// what is there. That one costs the title's source nothing.
+func TestSessionSheetWithoutARequest(t *testing.T) {
+	viewer := &core.Viewer{ID: 7}
+	device := core.Device{ID: "phone"}
+	provider := &pendingSheetTrickplay{jpeg: tinyJPEG(t)}
+	provider.interval, provider.width = 10*time.Second, 8
+	play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "film"}}, Info: core.MediaInfo{
+		Duration: time.Hour, Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}},
+	}}
+	b := &Broker{
+		deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: provider,
+			Playback:     &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}},
+			ActiveViewer: func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+			Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+				return &core.Title{Key: 5}, nil
+			}, Now: time.Now,
+		},
+		sessions: map[string]*brokerSession{"s": {
+			public: frontend.Session{ID: "s", ViewerID: viewer.ID, Item: 5, Protocol: "vela", Device: device}, playID: play.ID, grant: "grant",
+		}},
+	}
+	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}
+	pointed := func(at time.Duration) []core.TrickplayRequest {
+		return []core.TrickplayRequest{{Start: at * time.Second, Slots: 1, Pointed: true}, {Start: 200 * time.Second, Slots: 10, Pointed: true}}
+	}
+	for _, c := range []struct {
+		name    string
+		empty   bool
+		made    bool
+		slot    int
+		err     error
+		windows []core.TrickplayRequest
+	}{
+		{"nothing there", true, false, -1, core.ErrNotAvailable, []core.TrickplayRequest{{Start: 200 * time.Second, Slots: 10}}},
+		{"nothing there, only what is", true, true, 25, core.ErrNotFound, nil},
+		{"some there", false, false, -1, nil, []core.TrickplayRequest{{Start: 200 * time.Second, Slots: 10}}},
+		{"some there, only what is", false, true, -1, nil, nil},
+		{"somebody points at the first", true, false, 20, core.ErrNotAvailable, pointed(200)},
+		{"somebody points at the last", true, false, 29, core.ErrNotAvailable, pointed(290)},
+		{"a place before the sheet", true, false, 19, core.ErrNotAvailable, []core.TrickplayRequest{{Start: 200 * time.Second, Slots: 10}}},
+		{"a place after the sheet", true, false, 30, core.ErrNotAvailable, []core.TrickplayRequest{{Start: 200 * time.Second, Slots: 10}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			provider.ensured, provider.reads = nil, 1
+			if c.empty {
+				provider.reads = 0
+			}
+			sheet, err := b.SessionTrickplaySheet(t.Context(), access, "s", 8, 2, c.made, c.slot, nil)
+			if !errors.Is(err, c.err) || err == nil && len(sheet.Body) == 0 {
+				t.Fatalf("%d bytes, %v, want %v", len(sheet.Body), err, c.err)
+			}
+			var windows []core.TrickplayRequest
+			for _, src := range provider.ensured {
+				windows = append(windows, *src.Request)
+			}
+			if !slices.Equal(windows, c.windows) {
+				t.Fatalf("asked for %+v, want %+v", windows, c.windows)
+			}
+		})
+	}
+	provider.ensured = nil
+	if offer, err := b.SessionTrickplayOffer(t.Context(), access, "s"); err != nil || !offer.OnDemand || offer.Reach != 10*time.Minute || len(provider.ensured) != 0 {
+		t.Fatalf("offer %+v, %v, %d windows", offer, err, len(provider.ensured))
+	}
+}
+
+type storedSheetTrickplay struct {
+	pendingSheetTrickplay
+	index string
+}
+
+func (p *storedSheetTrickplay) StoredTrickplayIndex(core.TrickplaySource) string { return p.index }
+
+// Which index a client that reads one gets is decided once for a playback. The
+// sheets and the places in them are the same ones whatever was decided, and
+// when a stored index turns up or goes away later.
+func TestStoredIndexLeavesTheSheets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index-sd.bif")
+	if err := os.WriteFile(path, []byte("index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, later := range map[string]string{path: "", "": path} {
+		viewer, device := &core.Viewer{ID: 7}, core.Device{ID: "phone"}
+		provider := &storedSheetTrickplay{pendingSheetTrickplay: pendingSheetTrickplay{jpeg: tinyJPEG(t), reads: 1}, index: name}
+		provider.interval, provider.width = 10*time.Second, 8
+		play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "film"}}, Info: core.MediaInfo{
+			Duration: time.Hour, Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}},
+		}}
+		b := &Broker{
+			deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: provider,
+				Playback:     &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}},
+				ActiveViewer: func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+				Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+					return &core.Title{Key: 5}, nil
+				}, Now: time.Now,
+			},
+			sessions: map[string]*brokerSession{"s": {
+				public: frontend.Session{ID: "s", ViewerID: viewer.ID, Item: 5, Protocol: "vela", Device: device}, playID: play.ID, grant: "grant",
+			}},
+		}
+		access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}
+		for _, index := range []string{name, later, name} {
+			provider.index, provider.ensured = index, nil
+			file, err := b.SourceStoredTrickplay(play)
+			if err != nil || (file != nil) != (name != "") {
+				t.Fatalf("began with %q, now %q: stored index %v, %v", name, index, file != nil, err)
+			}
+			if file != nil {
+				_ = file.Close()
+			}
+			offer, err := b.SessionTrickplayOffer(t.Context(), access, "s")
+			if err != nil || offer.Interval != 10*time.Second || offer.Columns != 5 || offer.Rows != 2 || offer.Count != 360 || !offer.OnDemand {
+				t.Fatalf("began with %q, now %q: offer %+v, %v", name, index, offer, err)
+			}
+			if _, err := b.SessionTrickplaySheet(t.Context(), access, "s", 8, 2, false, 25, nil); err != nil {
+				t.Fatal(err)
+			}
+			if len(provider.ensured) != 2 || provider.ensured[0].Request.Start != 250*time.Second || provider.ensured[1].Request.Start != 200*time.Second || provider.ensured[1].Request.Slots != 10 {
+				t.Fatalf("began with %q, now %q: asked for %+v", name, index, provider.ensured)
+			}
+		}
 	}
 }
 
@@ -322,6 +450,84 @@ func TestTrickplayBlockedRevisionDoesNotBlockStop(t *testing.T) {
 	<-ensured
 	if len(raw.ensured) != 0 {
 		t.Fatal("blocked revision published after stop")
+	}
+}
+
+type aheadTrickplay struct {
+	memTrickplay
+	on   bool
+	left []string
+}
+
+func (m *aheadTrickplay) TrickplayAhead() bool           { return m.on }
+func (m *aheadTrickplay) LeaveTrickplayAhead(key string) { m.left = append(m.left, key) }
+
+type localPreviewPlayback struct {
+	*fakePlayback
+	local context.Context
+}
+
+func (p localPreviewPlayback) LocalPreviewLifetime(string) context.Context { return p.local }
+
+// A provider that makes previews ahead of time hears where each viewer is and
+// when the last one leaves, for every protocol. With that off it hears nothing.
+func TestTimelineFollowsPlayForPreviewsAhead(t *testing.T) {
+	for _, protocol := range []frontend.Protocol{"plex", "jellyfin", "vela"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			ctx := t.Context()
+			raw := &aheadTrickplay{}
+			owner := trickplay.New(raw)
+			defer owner.Close()
+			source := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "rel-1"}}}
+			play := localPreviewPlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{"play": source}}}
+			active := func(context.Context, int64) (*core.Viewer, error) { return &core.Viewer{ID: 7}, nil }
+			events := NewEventBus(nil, active)
+			defer events.Close()
+			s := &brokerSession{public: frontend.Session{ID: "s", ViewerID: 7, Protocol: protocol}, playID: "play"}
+			b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: owner.Borrow(), Playback: play, Now: time.Now, Events: events}, sessions: map[string]*brokerSession{"s": s},
+				retired: make(map[string]retiredSession), owners: NewPlaybackOwners(), bindings: NewBindingTable[frontend.PlayIntent]()}
+			report := func(state string, at time.Duration) {
+				b.applyTimelineEffects(ctx, s, &core.Viewer{ID: 7}, frontend.Timeline{State: state, Position: at})
+			}
+			report("playing", 10*time.Second)
+			if len(raw.ensured) != 0 || s.trickplay != nil {
+				t.Fatal("followed a play with previews ahead of time off")
+			}
+			raw.on = true
+			report("playing", 20*time.Second)
+			report("paused", 30*time.Second)
+			if len(raw.ensured) != 2 || raw.ensured[1].AvailableUntil != 30*time.Second || raw.ensured[1].Request != nil ||
+				raw.ensured[1].ReleaseID != logicalPreviewKey("rel-1") || !raw.ensured[1].Current() {
+				t.Fatalf("reports: %+v", raw.ensured)
+			}
+			report("stopped", 40*time.Second)
+			if len(raw.ensured) != 2 {
+				t.Error("followed a play that has stopped")
+			}
+			if err := b.stopLocked(ctx, s); err != nil {
+				t.Fatal(err)
+			}
+			if raw.ensured[1].Current() {
+				t.Error("the source still counts as playing")
+			}
+			// Plex applies its own idle rule to the frames somebody asked for.
+			// Without a "stopped" that never comes.
+			if want := map[bool]int{true: 1}; len(raw.canceled) != want[protocol != "plex"] || len(raw.left) != want[protocol == "plex"] {
+				t.Errorf("ended %v, left %v", raw.canceled, raw.left)
+			}
+			s.trickplay = nil
+			play.sessions["play"], b.sessions["s"] = source, s
+			report("playing", 45*time.Second)
+			if len(raw.ensured) != 3 {
+				t.Fatal("a new play is not followed")
+			}
+			play.local = ctx
+			b.deps.Playback = play
+			report("playing", 50*time.Second)
+			if len(raw.ensured) != 3 {
+				t.Error("followed a local file")
+			}
+		})
 	}
 }
 

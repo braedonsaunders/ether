@@ -68,6 +68,7 @@ type torBoxMediaBudget struct {
 type torBoxRequest struct {
 	at     time.Time
 	reader string
+	spare  bool // plays do not wait for it
 }
 
 type torBoxMediaHost struct {
@@ -88,7 +89,17 @@ func (h *torBoxMediaHost) noteSent(req *http.Request, now time.Time) {
 	for old < len(h.sent) && now.Sub(h.sent[old].at) >= torBoxRequestWindow {
 		old++
 	}
-	h.sent = append(slices.Delete(h.sent, 0, old), torBoxRequest{now, core.SourceReadOrigin(req.Context()).Component})
+	h.sent = append(slices.Delete(h.sent, 0, old), torBoxRequest{now, core.SourceReadOrigin(req.Context()).Component, isSpareRead(req.Context())})
+}
+
+// plays counts the last minute's requests that are no spare reads.
+func (h *torBoxMediaHost) plays() (n int) {
+	for _, r := range h.sent {
+		if !r.spare {
+			n++
+		}
+	}
+	return n
 }
 
 // quiet reports that the last minute had no request, so nothing has to be counted.
@@ -222,7 +233,7 @@ func (b *torBoxMediaBudget) admit(req *http.Request, host, origin string, now fu
 				if clock := now(); clock.Before(h.pausedUntil) {
 					h.retryAt, h.trial = clock.Add(torBoxAssumedRetry), req
 				}
-				if h.noteSent(req, wall); len(h.sent) > torBoxFreeRequests {
+				if h.noteSent(req, wall); h.plays() > torBoxFreeRequests {
 					h.next = wall.Add(torBoxRequestGap)
 				}
 				return h, nil
@@ -253,6 +264,34 @@ func (b *torBoxMediaBudget) paused(raw string, now time.Time) bool {
 		return false
 	}
 	return now.Before(b.pauseUntil(torBoxMediaHostKey(u)))
+}
+
+// lately is how many requests a host got in the last minute, spare ones too.
+func (b *torBoxMediaBudget) lately(host string) (n int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h := b.hosts[host]; h != nil {
+		for now, i := time.Now(), len(h.sent)-1; i >= 0 && now.Sub(h.sent[i].at) < torBoxRequestWindow; i-- {
+			n++
+		}
+	}
+	return n
+}
+
+// noteSpare counts a spare read, which does not bring the gap between the
+// requests of plays any nearer.
+func (b *torBoxMediaBudget) noteSpare(host string, req *http.Request) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.hosts[host]
+	if h == nil {
+		if b.hosts == nil {
+			b.hosts = make(map[string]*torBoxMediaHost)
+		}
+		h = &torBoxMediaHost{changed: make(chan struct{})}
+		b.hosts[host] = h
+	}
+	h.noteSent(req, time.Now())
 }
 
 func (b *torBoxMediaBudget) pauseUntil(host string) time.Time {
@@ -569,7 +608,7 @@ func (e *Engine) doMediaRequest(hc *http.Client, req *http.Request) (*http.Respo
 		return nil, err
 	}
 	client := *hc
-	if route.key == config.DebridTorBox {
+	if route.key == config.DebridTorBox && !isSpareRead(req.Context()) {
 		atConnection := e.ownedPrimary && (hc == e.hc || hc == e.hcReplay || req.Context().Value(speedDialKey{}) != nil) ||
 			e.ownedHedge && (hc == e.hedge || hc == e.hedgeReplay)
 		client = *e.torBoxMedia.client(hc, e.now, atConnection, e.noteMediaRequest)

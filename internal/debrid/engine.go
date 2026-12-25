@@ -120,7 +120,7 @@ type Engine struct {
 	hc                       *http.Client
 	hedge                    *http.Client
 	ownedPrimary, ownedHedge bool
-	rangeTraffic             [fetchSpeedProbe + 1]mediaRangeTraffic
+	rangeTraffic             [fetchSpare + 1]mediaRangeTraffic
 	log                      *slog.Logger
 	now                      func() time.Time
 	delay                    time.Duration
@@ -139,6 +139,7 @@ type Engine struct {
 	directRanges    atomic.Int32 // open direct responses using the shared media budget
 	backgroundRange chan struct{}
 	backgroundNext  time.Time // guarded by backgroundRange
+	spare           spareReads
 	backoff         *hostBackoff
 
 	// hcReplay and hedgeReplay refuse redirects: media reads whose link
@@ -269,10 +270,10 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	limit := newConnCap(defaultHostConnections)
 	limit.dialGap = 250 * time.Millisecond
 	var owned []*http.Client
-	client := func() *http.Client {
+	client := func(configure func(*http.Transport)) *http.Client {
 		base := newDebridClient(0)
 		t := base.Transport.(*http.Transport)
-		configureStreamingTransport(t, limit, e.wrapProviderDial)
+		configure(t)
 		guard := &safefetch.Guard{Dial: t.DialContext, RequireProxyDNSOrigin: true}
 		guarded := guard.Client(base)
 		owned = append(owned, guarded)
@@ -283,14 +284,20 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 		}
 		return guarded
 	}
+	shared := func(t *http.Transport) { configureStreamingTransport(t, limit, e.wrapProviderDial) }
 	if e.hc == nil {
-		e.hc = client()
+		e.hc = client(shared)
 		e.ownedPrimary = opts.WrapMediaTransport == nil
 	}
 	if e.hedge == nil {
-		e.hedge = client()
+		e.hedge = client(shared)
 		e.ownedHedge = opts.WrapMediaTransport == nil
 	}
+	e.hc, e.hedge = endsSpare(e.hc, e.spare.giveWay), endsSpare(e.hedge, e.spare.giveWay)
+	e.spare.client = client(func(t *http.Transport) {
+		configureStreamingTransport(t, nil, e.dialSpare)
+		t.DisableKeepAlives, t.ForceAttemptHTTP2 = true, false // one request, one connection
+	})
 	e.hcReplay = noRedirect(e.hc)
 	e.hedgeReplay = noRedirect(e.hedge)
 	limit.closeIdle = func() {
@@ -304,6 +311,7 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	limit.log = e.log
 	e.limit = limit
 	e.gate = newHostGate(limit)
+	limit.entered = e.spare.giveWay
 	e.gate.log = e.log
 	if svc != nil {
 		e.mediaGate = newHostGate(limit)
@@ -962,6 +970,7 @@ const (
 	fetchMetadata                   // container index/metadata reads: single-conn, no hedge
 	fetchEdgeProbe
 	fetchSpeedProbe
+	fetchSpare
 )
 
 func (m fetchMode) String() string {
@@ -980,6 +989,8 @@ func (m fetchMode) String() string {
 		return "edge-probe"
 	case fetchSpeedProbe:
 		return "speed-probe"
+	case fetchSpare:
+		return "spare"
 	}
 	return "unknown"
 }
@@ -4166,6 +4177,7 @@ fileAdmission:
 		if hedged || warmReleased != nil {
 			return
 		}
+		e.spare.giveWay() // or its connection counts against the hedge
 		if ctx.Err() != nil || !e.limit.hedgeAllowed(dialAddr(u)) {
 			hedged = true
 			return

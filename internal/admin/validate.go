@@ -799,6 +799,14 @@ func (v *validator) checkTranscode(cfg config.Config) {
 	if cfg.Transcode.HWAccel != "" {
 		v.oneOf("transcode.hwAccel", cfg.Transcode.HWAccel, "auto", "none", "videotoolbox", "nvenc", "qsv", "vaapi")
 	}
+	switch cfg.Transcode.SeekPreviewsNearby {
+	case 0, 10, 30, 60:
+	default:
+		v.add("transcode.seekPreviewsNearby", "must be 0 (off), 10, 30 or 60")
+	}
+	if n := cfg.Transcode.SeekPreviewsWholeFilm; n != 0 && n != 1 && n != 2 && n != 5 {
+		v.add("transcode.seekPreviewsWholeFilm", "must be 0 (off), 1, 2 or 5")
+	}
 	if n := cfg.Transcode.PauseReleaseMinutes; n < 0 || n > 1440 {
 		v.add("transcode.pauseReleaseMinutes", "must be between 0 and 1440")
 	}

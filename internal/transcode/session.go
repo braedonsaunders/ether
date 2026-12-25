@@ -308,6 +308,7 @@ type sessionEncoding struct {
 	reaping          <-chan struct{} // previous encoder exit barrier; waited without mu
 	failedInputDrain <-chan struct{} // failed run's scoped readers; waited before the next run
 	resumeAt         int             // segment to restart at after a throttle stop; -1 none
+	tightAt          time.Time       // last measured speed below ladderAdmissionSpeed
 	handoff          *run            // previous rendition, retained only until replacement publishes
 	handoffAt        time.Time
 	cur              *run
@@ -471,8 +472,9 @@ type run struct {
 	speedSampler         encodeSpeedSampler
 	speedCommand         Command
 	speedReservation     *hardwareReservation
-	speedInputWaiting    bool      // guarded by Session.mu
-	speedInputReadyAt    time.Time // guarded by Session.mu
+	speedWaiting         bool      // it waited for its source or was held back; guarded by Session.mu
+	speedReadyAt         time.Time // when that was over; guarded by Session.mu
+	measuredAt           time.Time // when its speed was last known; guarded by Session.mu
 	requested            time.Time
 	firstFragmentAt      time.Time
 	firstFragmentTrack   int

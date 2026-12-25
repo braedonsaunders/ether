@@ -399,6 +399,8 @@
         "quality": 2,
         "maxConcurrent": 1
       },
+      "seekPreviewsNearby": 10,
+      "seekPreviewsWholeFilm": 0,
       "seekPreviews": true,
       "plexMediaDir": "",
       "videoTranscoding": "on",

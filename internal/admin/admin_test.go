@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -881,6 +882,37 @@ func TestValidateClusterWeight(t *testing.T) {
 		errs := admin.ValidateConfig(cfg)
 		if len(errs) != 1 || errs[0].Field != "server.clusterWeight" {
 			t.Errorf("weight %d: errs=%v", w, errs)
+		}
+	}
+}
+
+func TestValidateSeekPreviewsNearby(t *testing.T) {
+	cfg := config.Defaults(t.TempDir())
+	if cfg.Transcode.SeekPreviewsNearby != 10 {
+		t.Error("thumbnails around the viewer are not every 10 seconds without a choice")
+	}
+	for _, spacing := range []int{-10, 0, 1, 10, 15, 30, 60, 120} {
+		cfg.Transcode.SeekPreviewsNearby = spacing
+		errs := admin.ValidateConfig(cfg)
+		if slices.Contains([]int{0, 10, 30, 60}, spacing) {
+			if len(errs) != 0 {
+				t.Errorf("%d refused: %v", spacing, errs)
+			}
+		} else if len(errs) != 1 || errs[0].Field != "transcode.seekPreviewsNearby" {
+			t.Errorf("%d: errs=%v", spacing, errs)
+		}
+	}
+}
+
+func TestValidateSeekPreviewsWholeFilm(t *testing.T) {
+	cfg := config.Defaults(t.TempDir())
+	if cfg.Transcode.SeekPreviewsWholeFilm != 0 {
+		t.Error("Ether downloads for thumbnails without a choice")
+	}
+	for minutes, valid := range map[int]bool{-1: false, 0: true, 1: true, 2: true, 3: false, 5: true, 60: false} {
+		cfg.Transcode.SeekPreviewsWholeFilm = minutes
+		if errs := admin.ValidateConfig(cfg); valid && len(errs) != 0 || !valid && (len(errs) != 1 || errs[0].Field != "transcode.seekPreviewsWholeFilm") {
+			t.Errorf("%d: errs=%v", minutes, errs)
 		}
 	}
 }

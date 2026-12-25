@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -481,5 +482,55 @@ func TestKindMediaSourceForwardsTheReadAheadLead(t *testing.T) {
 	}
 	if _, ok := k.(interface{ ReleasePausedBuffers() }); ok {
 		t.Fatal("the wrapper forwards the release of paused buffers")
+	}
+}
+
+type heldKindSource struct{ *fakeDebridKindSource }
+
+func (s heldKindSource) HeldFrom(off, limit int64) int64 { return min(limit, int64(len(s.data))-off) }
+func (heldKindSource) HeldParts() int                    { return 7 }
+func (s heldKindSource) ReadHeldAtContext(_ context.Context, p []byte, off int64) (int, error) {
+	return bytes.NewReader(s.data).ReadAt(p, off)
+}
+
+func (heldKindSource) SpareService() string         { return "service" }
+func (heldKindSource) SpareReady() (now, ever bool) { return true, true }
+func (s heldKindSource) ReadSpareContext(_ context.Context, p []byte, off int64) error {
+	_, err := bytes.NewReader(s.data).ReadAt(p, off)
+	return err
+}
+
+// A wrapper that drops this turns previews ahead of time off without a word.
+func TestKindSourceKeepsHeldReads(t *testing.T) {
+	inner := &fakeDebridKindSource{data: []byte("0123456789"), releaseID: "r"}
+	media := &frontend.KindMedia{ReaderAt: inner, MediaSource: heldKindSource{inner}, Size: 10}
+	wrapped, ok := wrapKindMediaSource(media, "other").(core.HeldReaderAt)
+	if !ok || wrapped.HeldFrom(4, 100) != 6 || wrapped.HeldParts() != 7 {
+		t.Fatal("wrapper does not pass on what is here")
+	}
+	buf := make([]byte, 3)
+	if n, err := wrapped.ReadHeldAtContext(t.Context(), buf, 4); n != 3 || err != nil || string(buf) != "456" {
+		t.Fatalf("held read: %d %q %v", n, buf, err)
+	}
+	if hits := inner.contextHits.Load() + inner.prefetchHits.Load() + inner.concurrentHits.Load(); hits != 0 {
+		t.Fatalf("%d ordinary reads", hits)
+	}
+	spare := wrapped.(core.SpareReader)
+	if err := spare.ReadSpareContext(t.Context(), buf, 1); err != nil || string(buf) != "123" || spare.SpareService() != "service" {
+		t.Fatalf("spare read: %q %v", buf, err)
+	}
+	if now, ever := spare.SpareReady(); !now || !ever {
+		t.Fatalf("spare reads: %v now, %v ever", now, ever)
+	}
+	media.MediaSource = inner
+	if now, ever := wrapKindMediaSource(media, "other").(core.SpareReader).SpareReady(); now || ever {
+		t.Fatal("a source without spare reads says it has them")
+	}
+	if spare := wrapKindMediaSource(media, "other").(core.SpareReader); spare.SpareService() != "" || !errors.Is(spare.ReadSpareContext(t.Context(), buf, 1), core.ErrNotAvailable) {
+		t.Fatal("a source without spare reads has them")
+	}
+	plain := wrapKindMediaSource(media, "other").(core.HeldReaderAt)
+	if n, err := plain.ReadHeldAtContext(t.Context(), buf, 4); plain.HeldFrom(0, 10) != 0 || n != 0 || !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("a source that cannot say what is here: %d, %v", n, err)
 	}
 }

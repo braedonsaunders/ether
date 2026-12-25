@@ -512,6 +512,76 @@ export const entries: Record<string, Explain> = {
     },
     related: ["seekPreviews"],
   },
+  seekPreviewsNearby: {
+    get label() {
+      return t("Thumbnails around where you are");
+    },
+    aliases: ["thumbnails", "trickplay", "scrub", "preview spacing", "ahead of time"],
+    config: "transcode.seekPreviewsNearby",
+    get summary() {
+      return t("Makes thumbnails before anyone seeks, from video that has already loaded.");
+    },
+    tier: "more",
+    get what() {
+      return t(
+        "While something plays, Ether makes thumbnails for the parts of the video that are already on the server, one at a time. It never downloads anything for them. With seek previews off, this does nothing.",
+      );
+    },
+    get impact() {
+      return t(
+        "Each thumbnail takes some processor time, and a shorter distance makes more of them. Playing, converting and thumbnails that somebody waits for always go first.",
+      );
+    },
+    get bestFor() {
+      return t("Viewers who often skip back or a little ahead.");
+    },
+    get avoidWhen() {
+      return t("The server is short of processor time.");
+    },
+    get suggestion() {
+      return t("Leave on.");
+    },
+    get default() {
+      return t("Every 10 seconds.");
+    },
+    related: ["seekPreviews", "seekPreviewsWholeFilm"],
+  },
+  seekPreviewsWholeFilm: {
+    get label() {
+      return t("Thumbnails for the whole video");
+    },
+    aliases: ["thumbnails", "trickplay", "scrub", "whole film", "ahead of time"],
+    config: "transcode.seekPreviewsWholeFilm",
+    get summary() {
+      return t("Makes thumbnails for parts of the video that nobody has watched yet.");
+    },
+    tier: "more",
+    get what() {
+      return t(
+        "While something plays from a debrid service, Ether also downloads single pictures from the rest of the video, one every few seconds. Pictures far apart come first, so in Vela seeking soon shows something everywhere. With seek previews off, this does nothing. It works while the video plays through Ether, and not when several Ether servers work as a cluster.",
+      );
+    },
+    get impact() {
+      return t(
+        "With one every minute, a two-hour film takes about 120 small downloads, together a few hundred megabytes. Each one counts as a request to the service. Playing always goes first.",
+      );
+    },
+    get bestFor() {
+      return t("Viewers who jump far ahead in a film.");
+    },
+    get avoidWhen() {
+      return t(
+        "The connection is slow or metered, or the service limits how much you may request.",
+      );
+    },
+    get suggestion() {
+      return t("Leave off unless viewers miss thumbnails further ahead.");
+    },
+    get default() {
+      return t("Off.");
+    },
+    related: ["seekPreviews", "seekPreviewsNearby"],
+  },
   videoTranscoding: {
     get label() {
       return t("Video transcoding");

@@ -73,8 +73,14 @@ type TrickplayLease interface {
 type TrickplayState struct {
 	SampleJPEG    []byte
 	CoverageUntil time.Duration
-	Revision      uint64
-	Generating    bool
+	// Slots has a bit for each place on the grid that has a frame of its own,
+	// the lowest bit first, without the zeros at the end. Read only.
+	Slots []byte
+	// Reach is how long after a frame that frame may stand in for places that
+	// have none, 0 where an app keeps to its own rule.
+	Reach      time.Duration
+	Revision   uint64
+	Generating bool
 }
 
 // TrickplaySheetSnapshot captures one sheet's addressable cell JPEGs and
@@ -150,6 +156,9 @@ type TrickplayRequest struct {
 	Start      time.Duration
 	Slots      int
 	EarlyFrame bool // seek directly to missing cells for an interactive sheet
+	// Pointed is what somebody points at: with one slot just that cell, before
+	// all else, with more the rest of its sheet, until they point elsewhere.
+	Pointed bool
 }
 
 // BoundTrickplayRequest checks source eligibility and clips the final window.
@@ -179,6 +188,11 @@ type TrickplayDemand interface {
 	TrickplayEnabled() bool
 	RequestTrickplay(context.Context, TrickplaySource)
 }
+
+// TrickplayAhead reports whether the provider makes frames before anybody asks
+// for one. It then wants an Ensure without a request for each playback report,
+// with the position in AvailableUntil.
+type TrickplayAhead interface{ TrickplayAhead() bool }
 
 // StoredTrickplay is a provider that can find a preview index another program
 // already made for a local source. The file is complete, or there is no path.

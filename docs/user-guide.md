@@ -975,7 +975,34 @@ file under these names:
   environment, use `ETHER_USENET_STAGED_HEALTH=true` or `false`.
 
 Preview thumbnails appear while a title plays and fill in as playback
-progresses.
+progresses. There are three ways:
+
+- When someone drags the seek bar, Ether makes the ones they look at.
+- **Thumbnails around where you are** makes them before anyone seeks, for the
+  parts of the video that have already loaded: every 10 seconds unless you
+  choose otherwise. It never downloads anything for them. For a 4K film on a
+  server without a graphics chip that takes about 3 % of one processor core;
+  every 30 seconds takes 1 % and every minute half a percent. Playing,
+  converting and thumbnails that someone waits for always go first: beside a
+  video that is being converted, Ether makes thumbnails only while that runs
+  clearly faster than the video plays, or is far enough ahead to stand still.
+  Choose a longer distance or **Off** under
+  **Playback > Streams & transcoding**; your choice stays when you update.
+- **Thumbnails for the whole video** also makes them for parts that nobody has
+  watched yet: one for every minute, every 2 or every 5 minutes, those far apart
+  first, so in Vela seeking soon shows something everywhere. It is off unless
+  you turn it on, because each one downloads a small piece of the video. With
+  one for every minute, a two-hour film takes about 120 downloads, together a
+  few hundred megabytes, and each counts as a request to the service. It works
+  for films from a debrid service while they play through Ether, but not when
+  several Ether servers work as a cluster. Ether asks for one every five seconds
+  at most, and only while every play from that service runs well. Where a place
+  has no thumbnail yet, Vela shows the nearest earlier one, up to ten minutes
+  before it, until its own is made. Other apps show only thumbnails from the
+  same minute, so with one every 2 or 5 minutes they show none for the minutes
+  between.
+
+Thumbnails are kept in the data folder, so the next play finds them.
 
 If a Plex Media Server that uses the same local files has already made
 thumbnails, Ether can show those instead. Give Ether read-only access to the

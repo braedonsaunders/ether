@@ -45,7 +45,7 @@ type Thumbnails struct {
 	cancel context.CancelFunc
 	sem    chan struct{}
 	wg     sync.WaitGroup
-	diskMu sync.Mutex // serializes cache replacement and trimming
+	saveMu sync.Mutex // held from the snapshot of a title to its file and the trimming, before mu
 
 	mu                  sync.Mutex
 	entries             map[string]*thumbEntry
@@ -60,6 +60,7 @@ type Thumbnails struct {
 	previewInput        func(context.Context, string) (string, func(), error)
 	indexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
 	hardware            func(*core.StreamInfo) previewDecoder
+	ahead               previewAhead
 	storedPreview       func(string) string
 	storedPaths         map[string]*storedPath // by input, guarded by mu
 }
@@ -81,6 +82,7 @@ type ThumbOptions struct {
 	PreviewInput        func(context.Context, string) (string, func(), error)
 	IndexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
 	Hardware            func(*core.StreamInfo) previewDecoder
+	Ahead               PreviewAhead
 	// StoredPreview returns the path of a BIF another program already made for
 	// a local input, or "". The file is only read and need not exist.
 	StoredPreview func(input string) string
@@ -132,6 +134,16 @@ type thumbEntry struct {
 	bytes           int64
 	seq             uint64
 	revision        uint64
+	slots           thumbSlots
+	ahead           aheadFrames
+}
+
+// thumbSlots keeps the bits of core.TrickplayState.Slots for one revision:
+// an app that plays is told of them every second.
+type thumbSlots struct {
+	revision uint64
+	duration time.Duration
+	bits     []byte
 }
 
 // NewThumbnails builds an empty thumbnail store. Call Close on shutdown.
@@ -192,6 +204,7 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 		ctx: ctx, cancel: cancel, sem: make(chan struct{}, o.MaxConcurrent),
 		entries: map[string]*thumbEntry{}, running: map[string]*thumbJob{},
 		seekSheetTimeout: o.SeekSheetTimeout,
+		ahead:            newPreviewAhead(o.Ahead),
 	}
 }
 
@@ -255,6 +268,7 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 		return
 	}
 	if t.demand && src.Request == nil {
+		t.followPlay(src)
 		return
 	}
 	if src.Request != nil {
@@ -269,6 +283,7 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 		t.mu.Unlock()
 		return
 	}
+	t.ahead.yieldLocked()
 	e := t.entryLocked(src.ReleaseID)
 	if src.LocalLifetime != nil && t.demand {
 		e.local = true
@@ -286,12 +301,22 @@ func (t *Thumbnails) EnsureTrickplay(_ context.Context, src core.TrickplaySource
 	if src.AvailableUntil > 0 {
 		e.availableUntil = src.AvailableUntil
 	}
+	if t.demand && src.Request.Pointed && src.Request.Slots == 1 && len(e.frames[src.Request.Start-src.Request.Start%t.interval]) != 0 {
+		// It is here. If it was made ahead of time, it need not wait to be told.
+		if e.ahead.told != nil {
+			e.ahead.told, e.ahead.announced = nil, time.Now()
+		}
+		t.mu.Unlock()
+		return
+	}
 	if t.demand && t.trickplayFailedLocked(e, src.Request) {
 		t.mu.Unlock()
 		return
 	}
 	if job := t.running[src.ReleaseID]; job != nil {
-		if t.demand {
+		if t.demand && src.Request.Pointed && src.Request.Slots == 1 {
+			job.pointAt(src)
+		} else if t.demand {
 			job.enqueuePreview(src, t.interval)
 		} else if job.canceled {
 			job.pending = []core.TrickplaySource{src}
@@ -369,6 +394,7 @@ func (t *Thumbnails) CancelTrickplay(releaseID string) {
 		job.pending = nil
 		job.cancel()
 	}
+	t.ahead.leaveLocked(releaseID)
 	t.mu.Unlock()
 }
 
@@ -540,12 +566,17 @@ func (t *Thumbnails) TrickplayState(releaseID string, duration time.Duration) (c
 		return core.TrickplayState{}, false
 	}
 	t.touchLocked(e)
-	return core.TrickplayState{
-		SampleJPEG:    sample,
-		CoverageUntil: e.coverageUntilLocked(duration),
-		Revision:      e.revision,
-		Generating:    t.running[releaseID] != nil,
-	}, true
+	state := core.TrickplayState{SampleJPEG: sample, Generating: t.running[releaseID] != nil}
+	if t.wholeOnLocked() {
+		state.Reach = aheadFarthest
+	}
+	// All together: an app loads its sheets again when one changes.
+	if told := e.ahead.told; told != nil {
+		state.CoverageUntil, state.Slots, state.Revision = told.coverage, told.slots, told.revision
+	} else {
+		state.CoverageUntil, state.Slots, state.Revision = e.coverageUntilLocked(duration), e.slotsLocked(duration), e.revision
+	}
+	return state, true
 }
 
 // TrickplaySheetSnapshot implements core.TrickplayInspector without starting work.
@@ -601,6 +632,7 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 		State: core.TrickplayState{
 			SampleJPEG:    sample,
 			CoverageUntil: e.coverageUntilLocked(duration),
+			Slots:         e.slotsLocked(duration),
 			Revision:      e.revision,
 			Generating:    t.running[releaseID] != nil,
 		},
@@ -614,6 +646,11 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 // entryLocked returns (creating if needed) the entry for a release.
 func (t *Thumbnails) entryLocked(releaseID string) *thumbEntry {
 	e, ok := t.entries[releaseID]
+	if e == nil && t.ahead.parting[releaseID] != nil {
+		e, ok = t.ahead.parting[releaseID], true
+		t.entries[releaseID] = e
+		delete(t.ahead.parting, releaseID)
+	}
 	if !ok {
 		e = &thumbEntry{frames: map[time.Duration][]byte{}, interval: t.interval, local: strings.HasPrefix(releaseID, core.LocalTrickplayCachePrefix)}
 		t.entries[releaseID] = e
@@ -629,7 +666,7 @@ func (t *Thumbnails) touchLocked(e *thumbEntry) {
 
 func (t *Thumbnails) bumpRevisionLocked(e *thumbEntry) {
 	t.rev++
-	e.revision = t.rev
+	e.revision, e.ahead.told = t.rev, nil
 }
 
 func (e *thumbEntry) sampleJPEGLocked() []byte {
@@ -698,6 +735,42 @@ func (e *thumbEntry) realFrameLocked(slotIdx int) []byte {
 		}
 	}
 	return found
+}
+
+// slotsLocked marks the slots for which realFrameLocked has a frame, in one
+// walk over the frames. The result is not changed any more.
+func (e *thumbEntry) slotsLocked(duration time.Duration) []byte {
+	if duration <= 0 {
+		duration = e.duration
+	}
+	if e.slots.revision == e.revision && e.slots.duration == duration {
+		return e.slots.bits
+	}
+	count := core.TrickplayCellCount(duration, e.interval)
+	marks := make([]byte, (count+7)/8)
+	mark := func(slot int) {
+		if slot < count {
+			marks[slot/8] |= 1 << (slot % 8)
+		}
+	}
+	for slot, at := range e.slotTimes {
+		if at >= 0 && len(e.frames[at]) != 0 {
+			mark(slot)
+		}
+	}
+	for at, frame := range e.frames {
+		if count == 0 || at < 0 || len(frame) == 0 {
+			continue
+		}
+		if at < e.interval {
+			mark(0) // the first keyframe may come a little later
+		}
+		if slot := int((at + e.interval - 1) / e.interval); slot >= len(e.slotTimes) {
+			mark(slot)
+		}
+	}
+	e.slots = thumbSlots{revision: e.revision, duration: duration, bits: bytes.TrimRight(marks, "\x00")}
+	return e.slots.bits
 }
 
 func (e *thumbEntry) coverageUntilLocked(duration time.Duration) time.Duration {
@@ -777,7 +850,7 @@ func (t *Thumbnails) evictForBytesLocked(keep string, extra int64) bool {
 	for total > t.maxBytes || len(t.entries) > t.maxReleases {
 		victim, victimSeq := "", uint64(0)
 		for id, e := range t.entries {
-			if id == keep || t.running[id] != nil {
+			if id == keep || t.running[id] != nil || id == t.ahead.key {
 				continue
 			}
 			if victim == "" || e.seq < victimSeq {
@@ -787,8 +860,13 @@ func (t *Thumbnails) evictForBytesLocked(keep string, extra int64) bool {
 		if victim == "" {
 			break
 		}
-		total -= t.entries[victim].bytes
+		entry := t.entries[victim]
+		total -= entry.bytes
 		delete(t.entries, victim)
+		if !entry.ahead.unsaved.IsZero() {
+			t.ahead.parting[victim] = entry
+			t.ahead.wakeLocked()
+		}
 	}
 	return total <= t.maxBytes
 }
@@ -947,7 +1025,7 @@ func (t *Thumbnails) generate(ctx context.Context, src core.TrickplaySource) {
 	if len(slotTimes) > 0 {
 		t.mu.Lock()
 		if e, ok := t.entries[src.ReleaseID]; ok {
-			e.slotTimes = slotTimes
+			e.slotTimes, e.slots = slotTimes, thumbSlots{}
 		}
 		t.mu.Unlock()
 	}

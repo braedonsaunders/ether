@@ -393,6 +393,7 @@ func (s *httpSession) startProgressiveMuxLocked() (*progressiveMux, error) {
 		s.muxes = make(map[*progressiveMux]struct{})
 	}
 	s.muxes[p] = struct{}{}
+	s.seekAt = s.m.now()
 	go func() {
 		defer work[0].finish()
 		err := s.runProgressiveMux(p, req)

@@ -76,10 +76,12 @@ type httpSession struct {
 	deliveredEncoder    atomic.Pointer[core.EncoderStatus]
 	lastAccess          time.Time
 	lastMediaAccess     time.Time
+	seekAt              time.Time
 }
 
 var _ core.HTTPSession = (*httpSession)(nil)
 var _ core.OwnedEncoderSession = (*httpSession)(nil)
+var _ core.SeekTracker = (*httpSession)(nil)
 var _ core.MediaAccessTracker = (*httpSession)(nil)
 
 func (s *httpSession) hardware() *hardwareState {
@@ -123,6 +125,7 @@ func (m *Manager) startHTTPWithHW(ctx context.Context, req core.HLSRequest, life
 		encoder:         life,
 		sessionInput:    sessionInput{liveInput: req.LiveInput, noVideoTranscode: req.NoVideoTranscode},
 		sessionDelivery: sessionDelivery{changed: make(chan struct{})},
+		sessionEncoding: sessionEncoding{resumeAt: -1, endSeg: -1}, // nothing is stopped for later, nothing at its end
 	}
 	if !life.attach(stub) {
 		return nil, errors.New("transcode: session closed")
@@ -214,6 +217,13 @@ func (s *httpSession) LastAccess() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lastAccess
+}
+
+// SeekAt implements core.SeekTracker.
+func (s *httpSession) SeekAt() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seekAt
 }
 
 func (s *httpSession) LastMediaAccess() time.Time {
@@ -846,7 +856,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"videoCopy", spec.Decision.VideoCopy, "audioCopy", spec.Decision.AudioCopy, "hw", spec.usesHardwarePipeline(), "accel", spec.Accel.Name,
 			"softwareDecode", encoding && !hwDecode, "encoder", encoder)
 		s.life.fenceProcess(proc, work[2])
-		s.proc = proc
+		s.proc, s.seekAt = proc, s.m.now()
 		s.pipe = pr
 		s.pipePlayback = nil
 		s.life.markStarted()
