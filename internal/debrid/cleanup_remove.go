@@ -108,7 +108,7 @@ func (s *Service) PreviewCleanup(ctx context.Context, providerID string, src Cle
 
 func (s *Service) previewCleanup(ctx context.Context, o Observation, src CleanupSources) (*CleanupPreview, []CleanupUse, error) {
 	o.Rows = slices.Clone(o.Rows)
-	uses, err := s.cleanupRows(ctx, o, nil, src, newClaimID(), cleanupReading{number: s.cleanupReads.Add(1)})
+	uses, err := s.cleanupRows(ctx, o, nil, src, newClaimID(), cleanupReading{})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -360,8 +360,8 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		a.shown = &shownItem{display: o.Display[item]}
 		a.confirmed = func(ctx context.Context) bool {
 			uses, err := s.cleanupRows(ctx, check, beside, p.sources, a.id, cleanupReading{p.removes, true, paths})
-			if errors.Is(cmp.Or(ctx.Err(), err), context.DeadlineExceeded) && caller.Err() == nil {
-				failed = ErrCleanupSlow // nothing is asked of the provider there
+			if errors.Is(cmp.Or(ctx.Err(), err), context.DeadlineExceeded) && caller.Err() == nil && !errors.Is(context.Cause(ctx), errKeepReadSlow) {
+				failed = ErrCleanupSlow // nothing is asked of the provider there, and it did not take the time before
 				return false
 			}
 			if err != nil {

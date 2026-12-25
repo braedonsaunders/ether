@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -263,6 +264,45 @@ func TestOpenTitles(t *testing.T) {
 	if want := []string{"Bound", "Routes", "Job", "Pin", "Payload", "Losses", "Repair", "Unconfirmed", "Renumbered", "Rests"}; !slices.Equal(fields, want) {
 		t.Errorf("Input has %v: does openTitles see what makes a title no longer ready?", fields)
 	}
+}
+
+// A list that a person is shown is read beside the removals of another: it neither waits for
+// them nor holds them up, and what they have read stays theirs.
+func TestLookedForBesideAList(t *testing.T) {
+	w := newOpenWorld(t)
+	w.kept(core.MovieKey(1), "auto")
+	reads := 0
+	during := func() {}
+	l := &LookedFor{Store: w.s, NameKey: func(name string) string { return name }, Configured: func() map[string]string { return w.conf },
+		Titles: func(context.Context, []core.RatingKey) ([]core.Title, []core.Title, error) {
+			reads++
+			during()
+			return []core.Title{{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Glass Harbour"}}, nil, nil
+		}}
+	looks := func(ctx context.Context, reading uint64, want int) {
+		t.Helper()
+		reads = 0
+		got, err := l.Of(ctx, reading, []LookedForItem{{Name: "Glass.Harbour.2011"}})
+		if err != nil || !got.Looking[0] || reads != want {
+			t.Errorf("reading %d: %+v %v, %d reads", reading, got, err, reads)
+		}
+	}
+	looks(t.Context(), 7, 1)
+	looks(t.Context(), 0, 1)
+	looks(t.Context(), 7, 0)
+	during = func() { during = func() {}; looks(t.Context(), 7, 0) }
+	looks(t.Context(), 0, 0) // it read, and then the removals did not
+	during = func() { during = func() {}; looks(t.Context(), 0, 1) }
+	looks(t.Context(), 8, 1)
+	// Whoever does wait for them waits no longer than it may.
+	during = func() {
+		gone, stop := context.WithCancel(t.Context())
+		stop()
+		if _, err := l.Of(gone, 9, []LookedForItem{{Name: "a"}}); !errors.Is(err, context.Canceled) {
+			t.Errorf("beside another removal: %v", err)
+		}
+	}
+	looks(t.Context(), 9, 1)
 }
 
 // Whose name says of a title that is open, whoever it is known to.

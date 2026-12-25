@@ -174,8 +174,10 @@ type LookedFor struct {
 	// NameKey is what the names of one torrent agree in: debrid.KeepNameKey.
 	NameKey func(string) string
 
-	mu      sync.Mutex
-	reading uint64 // the one the rest is of
+	// The rest is one reading's, for whoever has the turn.
+	begin   sync.Once
+	turn    chan struct{}
+	reading uint64
 	names   releaseparse.TitleNames
 	known   map[core.RatingKey]bool // titles whose names are all in names
 	called  map[string]bool         // what is in names
@@ -223,13 +225,22 @@ type LookedForItems struct {
 }
 
 // Of answers for items, in their order. The names of the titles and what an import names are
-// read once for a reading, which takes seconds with very many: that is a list which a person
-// is shown, or the removals which that person confirmed. Another reading begins anew. A
-// title without a name, or one that not all names are known of, is asked for each time.
+// read once for a reading, which takes seconds with very many: that is the removals which a
+// person confirmed. Another reading begins anew. A title without a name, or one that not all
+// names are known of, is asked for each time. Reading 0 is a list that a person is shown: it
+// is asked for once, and nobody waits for it, nor it for anybody.
 func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForItem) (out LookedForItems, err error) {
+	if reading == 0 {
+		l = &LookedFor{Store: l.Store, Configured: l.Configured, Titles: l.Titles, Anime: l.Anime, Load: l.Load, NameKey: l.NameKey}
+	}
+	l.begin.Do(func() { l.turn = make(chan struct{}, 1) })
+	select {
+	case l.turn <- struct{}{}:
+		defer func() { <-l.turn }()
+	case <-ctx.Done():
+		return out, ctx.Err()
+	}
 	out = LookedForItems{Looking: make([]bool, len(items)), Imported: make([]bool, len(items))}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if l.known == nil || reading != l.reading {
 		l.reading, l.names, l.known, l.called = reading, releaseparse.TitleNames{}, map[core.RatingKey]bool{}, map[string]bool{}
 		l.fresh, l.search, l.imports, l.may, l.last = nil, nil, nil, map[string]bool{}, lastItem{}
@@ -277,10 +288,12 @@ func (l *LookedFor) Of(ctx context.Context, reading uint64, items []LookedForIte
 	return out, ctx.Err()
 }
 
-// add adds what a title is called, and reports whether that is anything.
+// add adds what a title is called, and reports whether that is anything that a name can be
+// compared with: signs alone are not.
 func (l *LookedFor) add(names ...string) (named bool) {
 	for _, name := range names {
-		if name = strings.TrimSpace(name); name == "" {
+		name = strings.TrimSpace(name)
+		if !l.called[name] && releaseparse.NormalizeTitle(name) == "" {
 			continue
 		}
 		named = true

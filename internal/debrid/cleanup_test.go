@@ -209,6 +209,7 @@ type cleanupRig struct {
 	addSent   chan struct{}  // closed when that add arrives
 	deletes   int
 	onDelete  func()
+	before    func() // of every request
 	keep      func(KeepRemoval) (bool, error)
 	pins      []core.Release
 	choices   []core.Release
@@ -410,6 +411,9 @@ func newCleanupRig(t *testing.T, db *sql.DB, kind string, serial int) *cleanupRi
 	})
 	sent := opts.HTTPClient.Transport
 	opts.HTTPClient.Transport = roundTripFunc(func(q *http.Request) (*http.Response, error) {
+		if r.before != nil {
+			r.before()
+		}
 		answer, err := sent.RoundTrip(q)
 		if err == nil && r.retry != "" {
 			answer.Header.Set("Retry-After", r.retry)
@@ -734,15 +738,15 @@ func TestCleanupReadsAnew(t *testing.T) {
 				}
 			}
 			list, removals := r.asked[0], r.asked[1:]
-			if len(removals) != 5 || removals[0] == list || len(slices.Compact(removals)) != 1 {
+			if len(removals) != 5 || list != 0 || removals[0] == 0 || len(slices.Compact(removals)) != 1 {
 				t.Errorf("asked in the readings %v", r.asked)
 			}
 
 			if _, _, _, err = r.PreviewCleanup(t.Context(), "account", r.sources()); err != nil {
 				t.Fatal(err)
 			}
-			if last := r.asked[len(r.asked)-1]; last == list || last == removals[0] {
-				t.Error("two lists share a reading")
+			if last := r.asked[len(r.asked)-1]; last != 0 {
+				t.Error("a list has the reading of removals")
 			}
 
 			r = newCleanupRig(t, db, kind, 6901+10*i)
@@ -997,6 +1001,41 @@ func TestCleanupTooSlowAtTheLastLook(t *testing.T) {
 	if err := r.db.QueryRowContext(context.Background(), `SELECT remove_state FROM debrid_claims WHERE item_id=?`, r.id).Scan(&state); err != nil || state != removeKept {
 		t.Errorf("its record says %q, %v", state, err)
 	}
+}
+
+// When the service took nearly all of the time before the last look, the item is only later.
+func TestCleanupServiceSlow(t *testing.T) {
+	db := store.OpenTest(t)
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(obsTime)) // the hour of its rows
+		r := newCleanupRig(t, db, config.DebridTorBox, 9815)
+		defer r.Close()
+		p, _, _, err := r.PreviewCleanup(t.Context(), "account", r.sources())
+		if err != nil {
+			t.Fatal(err)
+		}
+		left := keepReadTimeout - lastCheckTimeout/2
+		r.before = func() {
+			now := min(left, keepReadTimeout/3)
+			left -= now
+			time.Sleep(now)
+		}
+		src := p.sources.Choices
+		p.sources.Choices = func(ctx context.Context, _ []string) ([]core.Release, []core.Release, error) {
+			if left != 0 {
+				t.Errorf("the service took %s less", left)
+			}
+			<-ctx.Done()
+			return nil, nil, errors.New("interrupted")
+		}
+		if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupLater || r.deletes != 0 {
+			t.Fatalf("%+v %v, %d deletes", res, err, r.deletes)
+		}
+		p.sources.Choices, r.before = src, nil
+		if res, err := p.RemoveConfirmed(t.Context(), 0, true); err != nil || res.Outcome != CleanupRemoved {
+			t.Errorf("next try: %+v %v", res, err)
+		}
+	})
 }
 
 // AllDebrid is asked for the item once more before the delete. A refused login there ends
