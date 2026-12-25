@@ -219,3 +219,27 @@ func (p *SourcePolicy) Covers(q *SourcePolicy) bool {
 	}
 	return slices.ContainsFunc(p.oneOf, func(o *SourcePolicy) bool { return o.Covers(q) })
 }
+
+// AsksAllOf is Covers that also compares what the two name: one that may use two
+// indexers asks all that one asks which may use the first.
+func (p *SourcePolicy) AsksAllOf(q *SourcePolicy) bool {
+	switch {
+	case p.Covers(q):
+		return true
+	case p == nil || q == nil:
+		return false
+	case len(q.oneOf) > 0:
+		return !slices.ContainsFunc(q.oneOf, func(o *SourcePolicy) bool { return !p.AsksAllOf(o) })
+	case len(p.oneOf) > 0:
+		return slices.ContainsFunc(p.oneOf, func(o *SourcePolicy) bool { return o.AsksAllOf(q) })
+	case p.refuses != nil || q.names() && !p.names():
+		return false
+	}
+	// Each limit of p has one of q that is as narrow.
+	return !slices.ContainsFunc(p.limits, func(wide ReleaseSources) bool {
+		return !slices.ContainsFunc(q.limits, func(l ReleaseSources) bool {
+			return (wide.From == "" || wide.From == l.From) && (len(wide.Indexers) == 0 || len(l.Indexers) > 0 &&
+				!slices.ContainsFunc(l.Indexers, func(id string) bool { return !slices.Contains(wide.Indexers, id) }))
+		})
+	})
+}

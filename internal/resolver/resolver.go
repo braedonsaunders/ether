@@ -459,6 +459,7 @@ type inflight struct {
 type Service struct {
 	keepUsenet                func() bool                              // Options.KeepUsenet
 	plays                     playStarts                               // for Keep, which gives way to them
+	keepRounds                keepRounds                               // of the titles kept in several versions
 	keepMayFetch              func(core.Release) bool                  // Options.KeepMayFetch
 	keepPrivate               func(context.Context, core.Release) bool // Options.KeepPrivate
 	forgetRejected            func(context.Context, string) (int, error)
@@ -898,6 +899,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	clear(s.recentAutoSelections)
 	s.mu.Unlock()
 	s.InvalidateDetailVariants()
+	s.keepRounds.drop()
 	if changed {
 		s.forgetSourceResults(context.Background())
 	}

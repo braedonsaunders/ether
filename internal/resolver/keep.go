@@ -49,24 +49,33 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
 	ranked, err := s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, nil, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
-		var rows []core.Release
-		var answers *core.SourceAnswers
-		var incomplete error
-		if s.indexer != nil {
-			rows, answers, incomplete = s.askInTime(ctx, search)
-			rows = s.normalizeSearchResults(search, rows)
-			// One source's answer is not the title's.
-			if incomplete == nil && !coverage.Incomplete() && !core.OnlyOneIndexer(ctx) {
-				s.finishSearch(ctx, search, rows, gather)
-			}
-		}
+		rows, answers, incomplete := s.askForTitle(ctx, search, coverage, gather)
 		return rows, func() error { return s.keepVerdict(coverage, gather, answers, incomplete) }
 	})
+	return ranked, s.unjudged(coverage, err)
+}
+
+// unjudged is err of a search, by what coverage says of the title: that the catalogue did
+// not say which film the releases are of is nothing found for now.
+func (s *Service) unjudged(coverage *core.SearchCoverage, err error) error {
 	if errors.Is(err, core.ErrKeepUnranked) && coverage.Unjudged() && !coverage.MissingEvidence() {
-		// The catalogue did not say which film they are of. That is nothing found for now.
-		err = &core.KeepGapError{Until: s.now().Add(nobodyFor), Err: core.ErrSourceUnavailable}
+		return &core.KeepGapError{Until: s.now().Add(nobodyFor), Err: core.ErrSourceUnavailable}
 	}
-	return ranked, err
+	return err
+}
+
+// askForTitle asks the sources for a title, and has its rows as they are ranked. ctx
+// carries coverage and gather. A whole answer is one for Play too.
+func (s *Service) askForTitle(ctx context.Context, search core.SearchRequest, coverage *core.SearchCoverage, gather *core.SearchGather) (rows []core.Release, answers *core.SourceAnswers, incomplete error) {
+	if s.indexer != nil {
+		rows, answers, incomplete = s.askInTime(ctx, search)
+		rows = s.normalizeSearchResults(search, rows)
+		// One source's answer is not the title's.
+		if incomplete == nil && !coverage.Incomplete() && !core.OnlyOneIndexer(ctx) {
+			s.finishSearch(ctx, search, rows, gather)
+		}
+	}
+	return rows, answers, incomplete
 }
 
 const (
