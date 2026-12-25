@@ -89,13 +89,17 @@ func (h *household) term() {
 				profiles = append(profiles, o.Profile)
 			}
 		}
+		own := map[string]*core.SourceAnswers{}
 		for _, name := range profiles {
+			alone, by := core.WithSourceAnswers(context.Background())
+			own[name] = by
 			answer, other := h.answersOf[name]
 			if h.ranked = append(h.ranked, name); !other {
 				answer = h.answer
 			}
 			if !h.without[name] {
 				core.NoteSourceAnswer(ctx, answer, time.Time{})
+				core.NoteSourceAnswer(alone, answer, time.Time{})
 			}
 		}
 		first := h.episode[of[0].Title.Key]
@@ -104,7 +108,7 @@ func (h *household) term() {
 		for _, o := range of {
 			e := h.episode[o.Title.Key]
 			how, other := h.answersOf[o.Profile]
-			r := core.KeepReview{Ranked: true, Silent: h.without[o.Profile] || other && how != core.SourceAnswered}
+			r := core.KeepReview{Ranked: true, Silent: h.without[o.Profile] || other && how != core.SourceAnswered, Answers: own[o.Profile]}
 			found, ok := h.lists[o.Profile]
 			if !ok {
 				found = h.offers(e)
@@ -1672,6 +1676,60 @@ func TestSeasonVersionThatComesLater(t *testing.T) {
 	h.days(60, k)
 	if n, got := len(h.searches)-2, h.has(); n != 3 || got != "auto nothing 2, auto w 6, uhd nothing 2, uhd w 6" {
 		t.Errorf("%d searches for two that nobody has, %s", n, got)
+	}
+}
+
+// Each version goes by the answers of its own sources, whichever of them came first, while
+// both are searched for at once and when only one is due: what came of the one's is nothing
+// to the other.
+func TestVersionsWaitForTheirOwnSources(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		how   core.SourceAnswer
+		want  string // of the version with these sources
+		again string // and an hour later
+	}{
+		{"answered", core.SourceAnswered, "searched 1, tried 0", "searched 1, tried 0"},
+		{"failed", core.SourceFailed, "searched 0, tried 1", "searched 0, tried 2"},
+		{"held", core.SourceHeld, "searched 0, tried 0, waits 1h0m0s", "searched 0, tried 0, waits 1h0m0s"},
+		{"absent", core.SourceUnused, "searched 0, tried 0, no source", "searched 0, tried 0, no source"},
+	} {
+		for _, slot := range []string{AutoSlot, "uhd"} {
+			t.Run(tc.name+", "+slot, func(t *testing.T) {
+				h := newHousehold(t)
+				h.offers = func(core.ListedEpisode) string { return "" }
+				h.answersOf = map[string]core.SourceAnswer{"HD": core.SourceAnswered, "4K": tc.how}
+				healthy, versions := "uhd", []Version{{AutoSlot, "4K"}, {"uhd", "HD"}}
+				if slot == "uhd" {
+					healthy, versions = AutoSlot, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}
+				}
+				wait := func(slot string) SeasonWait {
+					return must(h.s.SeasonWaits(t.Context(), core.ShowKey(1), 1))[versionRow(t, h.s, core.EpisodeKey(1, 1, 1), slot).ID]
+				}
+				says := func() string {
+					w := wait(slot)
+					out := fmt.Sprintf("searched %d, tried %d", w.Searches, w.Tries)
+					if w.NoSource {
+						out += ", no source"
+					} else if !w.Unasked.IsZero() {
+						out += fmt.Sprint(", waits ", w.Unasked.Sub(h.clock.db))
+					}
+					return out
+				}
+				h.versions(h.keep(1, 2), versions...)
+				h.work()
+				before, first := wait(healthy), says()
+				h.clock.db = h.clock.db.Add(time.Hour)
+				h.clock.t = h.clock.db
+				h.work()
+				if first != tc.want || says() != tc.again {
+					t.Errorf("%s, then %s; want %s, then %s", first, says(), tc.want, tc.again)
+				}
+				if want := (SeasonWait{Searches: 1, Searched: before.Searched}); before != want || wait(healthy) != before || before.Searched.IsZero() {
+					t.Errorf("the healthy one %+v, then %+v", before, wait(healthy))
+				}
+			})
+		}
 	}
 }
 

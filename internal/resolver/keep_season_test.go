@@ -319,6 +319,7 @@ func TestSeasonRankingIsTheEpisodesOwn(t *testing.T) {
 				if err != nil || len(own.Eligible) < 3 || len(own.RuledOut) == 0 {
 					t.Fatal(names(own.Eligible), err)
 				}
+				got[i].Answers = nil // only a search for several profiles says that
 				if !reflect.DeepEqual(got[i].KeepReview, own) || got[i].Err != nil {
 					t.Errorf("episode %d by %s: %v %v\nits own search: %v", e.Title.Episode, e.Profile, names(got[i].Eligible), got[i].Err, names(own.Eligible))
 				}

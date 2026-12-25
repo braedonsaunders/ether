@@ -40,8 +40,8 @@ const (
 )
 
 // VersionStep is the version of Keep's schema a server has to know before a title gets a
-// further version.
-const VersionStep = versionIndexStep
+// further version: an older one that leads would take each of its rows for a title.
+const VersionStep = seasonUnaskedStep
 
 func init() {
 	store.Register("keep", versionStep, `

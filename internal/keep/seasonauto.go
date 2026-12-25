@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -27,6 +28,9 @@ const (
 	// seasonAutoStep is the keep version that adds what is said of searches in
 	// the background. Until then a press works as before and there are none.
 	seasonAutoStep = 38
+	// seasonUnaskedStep says by version which of its sources could not be asked. Its column
+	// is there, and counts as there, before a server listens.
+	seasonUnaskedStep = 60
 	// seasonPace is the time between the starts of two of them, of any season. It
 	// is longer than seasonDeadline, so one runs at a time.
 	seasonPace = 2 * time.Minute
@@ -48,8 +52,7 @@ func init() {
 	// tried_at when the last did (SeasonWait).
 	//
 	// Of a season: automatic says that its last search was one in the background;
-	// unasked_until is until when it is not searched because no source could be
-	// asked by the last one. When the last of those began, and when a person's
+	// unasked_until is not read any more (seasonUnaskedStep). When the last of those began, and when a person's
 	// search made the season's lists, is there since keep/31.
 	store.Register("keep", seasonAutoStep, `
 ALTER TABLE keep_season_candidates ADD COLUMN searches INTEGER NOT NULL DEFAULT 0;
@@ -59,6 +62,11 @@ ALTER TABLE keep_season_candidates ADD COLUMN tried_at BIGINT NOT NULL DEFAULT 0
 ALTER TABLE keep_season_searches ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE keep_season_searches ADD COLUMN unasked_until BIGINT NOT NULL DEFAULT 0;
 `)
+
+	// Of an episode in one version: unasked_until is until when it is not searched for because
+	// none of the sources of its profile could be asked by the last search with that, -1 for
+	// until there is one. The versions of an episode can have different sources.
+	store.Register("keep", seasonUnaskedStep, `ALTER TABLE keep_season_candidates ADD COLUMN unasked_until BIGINT NOT NULL DEFAULT 0;`)
 }
 
 // SeasonWait is what decides when a missing episode is searched for next.
@@ -254,6 +262,11 @@ func (a *automaticStart) due(e seasonEpisode) bool {
 	return slices.ContainsFunc(a.chosen, func(c seasonEpisode) bool { return c.keep.ID == e.keep.ID })
 }
 
+// asks reports whether the search is for the sources of that profile. A person's is for all.
+func (a *automaticStart) asks(profile string) bool {
+	return a == nil || slices.ContainsFunc(a.chosen, func(c seasonEpisode) bool { return c.keep.Profile == profile })
+}
+
 // seasonStarts is when a season was last searched, and for whom.
 type seasonStarts struct {
 	state              string
@@ -315,9 +328,9 @@ func (s *Store) paced(ctx context.Context, now time.Time) (time.Time, error) {
 	return time.Time{}, nil
 }
 
-// unaskedSQL is until when no source can be asked for the episode of the row c, by the last
-// search q of its season: unasked_until, and nothing once it has another profile.
-const unaskedSQL = `CASE WHEN c.profile=(SELECT profile FROM keep_titles WHERE id=c.keep_id) THEN q.unasked_until ELSE 0 END`
+// unaskedSQL is until when no source can be asked for the episode of the row c: unasked_until,
+// and nothing once it has another profile.
+const unaskedSQL = `CASE WHEN c.profile=(SELECT profile FROM keep_titles WHERE id=c.keep_id) THEN c.unasked_until ELSE 0 END`
 
 // SeasonWaits is what the searches of a season so far say of its kept episodes, by
 // their keeps, without Out and Kept. One that was part of none is missing. Each version of
@@ -325,8 +338,7 @@ const unaskedSQL = `CASE WHEN c.profile=(SELECT profile FROM keep_titles WHERE i
 // That no source could be asked was said of the profile that it had then (unaskedSQL).
 func (s *Store) SeasonWaits(ctx context.Context, show core.RatingKey, number int) (map[int64]SeasonWait, error) {
 	out := map[int64]SeasonWait{}
-	err := s.each(ctx, `SELECT c.keep_id,c.searches,c.searched_at,c.tries,c.tried_at,`+unaskedSQL+` FROM keep_season_candidates c
- JOIN keep_season_searches q ON q.show_key=c.show_key AND q.season=c.season WHERE c.show_key=? AND c.season=?`, func(rows *sql.Rows) error {
+	err := s.each(ctx, `SELECT c.keep_id,c.searches,c.searched_at,c.tries,c.tried_at,`+unaskedSQL+` FROM keep_season_candidates c WHERE c.show_key=? AND c.season=?`, func(rows *sql.Rows) error {
 		var keep int64
 		var w SeasonWait
 		var searched, tried, unasked int64
@@ -391,10 +403,7 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.ID].Compare(due[b.keep.ID]) })
 	auto.chosen = firstEpisodes(auto.chosen, maxSeasonEpisodes)
 	// No source is asked for one beside them that is not asked for these too.
-	theirs := func(e seasonEpisode) bool {
-		return slices.ContainsFunc(auto.chosen, func(c seasonEpisode) bool { return c.keep.Profile == e.keep.Profile })
-	}
-	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served || !theirs(e) }))
+	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served || !auto.asks(e.keep.Profile) }))
 	return true, err
 }
 
@@ -437,7 +446,7 @@ func (s *Store) withoutCopy(ctx context.Context, kept []seasonEpisode) ([]season
 // One with an answer counts for those it was ranked for, a person's too. One in
 // the background counts only for those that were due: it is a try for each that it
 // was not ranked for or had no answer for, be it that only sources answered that its
-// profile may not use, and when it could ask nobody, nothing for anyone. Neither counts
+// profile may not use, and nothing for one whose own sources could not be asked. Neither counts
 // for one whose profile has no source of torrents: a person's can still list NZBs for it.
 // With nothing found and a source missing it is a try too, unless there was one before:
 // such a search is repeated once.
@@ -452,11 +461,13 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 	}
 	if end.auto != nil {
 		for _, e := range end.auto.chosen {
-			out[e.keep.ID] = waits[e.keep.ID].after(false, at)
+			if !end.unaskedFor(e.keep.Profile) {
+				out[e.keep.ID] = waits[e.keep.ID].after(false, at)
+			}
 		}
 	}
 	for _, e := range same {
-		if e.reached && e.served && !e.silent && end.answered() && (end.auto == nil || end.auto.due(e)) {
+		if e.reached && e.served && !e.silent && end.answered() && !end.unaskedFor(e.keep.Profile) && (end.auto == nil || end.auto.due(e)) {
 			w := waits[e.keep.ID].settled()
 			out[e.keep.ID] = w.after(!e.lacked || w.Tries > 0, at)
 		}
@@ -465,32 +476,34 @@ func (s *Store) countSeason(ctx context.Context, season seasonKey, end seasonEnd
 }
 
 // noSource reports that the search could ask nobody because there is no source
-// for it: none can be asked at another time, and none said why not.
+// for it.
 func (e seasonEnd) noSource() bool {
-	if !e.unasked() {
-		return false
-	}
-	_, held, _ := e.answers.Unasked()
-	return !held && len(e.answers.Refusals()) == 0
+	return e.unasked() && !slices.ContainsFunc(slices.Collect(maps.Values(e.own)), func(a *core.SourceAnswers) bool { return !noSourceIn(a) })
 }
 
-// unaskedUntil is until when a season is not searched after a search at now that
-// could ask nobody, as unasked_until has it: when the first source can be asked,
-// at the latest after unaskedFor, and -1 for until there is a new one (noSource).
-// Its start keeps its place in the household's pace, since every search reads the
-// accounts.
-func (e seasonEnd) unaskedUntil(now time.Time) int64 {
-	if e.noSource() {
-		return -1
-	}
-	_, held, until := e.answers.Unasked()
+// noSourceIn reports that nobody could be asked because there is no source: none can be
+// asked at another time, and none said why not.
+func noSourceIn(a *core.SourceAnswers) bool {
+	unasked, held, _ := a.Unasked()
+	return unasked && !held && len(a.Refusals()) == 0
+}
+
+// unaskedUntil is until when nothing is searched for with a profile of whose sources, a, a
+// search at now could ask none, zero if it could: when the first can be asked, at the latest
+// after unaskedFor, and -1 for until there is a new one (noSourceIn). The start of that search
+// keeps its place in the household's pace, since every search reads the accounts.
+func unaskedUntil(a *core.SourceAnswers, now time.Time) int64 {
+	unasked, held, until := a.Unasked()
 	switch most := now.Add(unaskedFor); {
+	case !unasked:
+		return 0
+	case noSourceIn(a):
+		return -1
 	case held && until.IsZero():
 		until = now.Add(unaskedHeld)
 	case !held || until.After(most):
 		until = most
 	}
-	e.auto.notBefore = until
 	return ms(until)
 }
 

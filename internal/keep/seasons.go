@@ -316,6 +316,7 @@ func (s Service) runSeason(ctx context.Context, season seasonKey, id string, epi
 	}
 	end = seasonEnd{auto: auto, answers: answers, episodes: episodes}
 	if failed == nil {
+		end.own = ownAnswers(asks, found, answers)
 		for i, r := range found {
 			episodes[i].reached, episodes[i].silent = r.Ranked, r.Silent
 			episodes[i].lacked = len(r.Eligible) == 0 && errors.Is(r.Err, core.ErrSourceUnavailable)
@@ -804,7 +805,7 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 		}
 		set, args := `search_id=?,started_at=?,state=?`, []any{id, ms(start), SeasonSearching}
 		if counts {
-			set, args = set+`,automatic=?,unasked_until=0`, append(args, store.BoolInt(auto != nil))
+			set, args = set+`,automatic=?`, append(args, store.BoolInt(auto != nil))
 			if auto != nil {
 				set, args = set+`,auto_started_at=?`, append(args, ms(start))
 			}
@@ -822,6 +823,12 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 			}
 		}
 		for _, e := range byKeep(kept) {
+			fresh := fresh
+			if counts && auto.asks(e.keep.Profile) {
+				fresh += `,unasked_until=0`
+			} else if counts { // what its own sources said stays, unless it has others now
+				fresh += `,unasked_until=CASE WHEN keep_season_candidates.show_key=excluded.show_key AND keep_season_candidates.season=excluded.season AND keep_season_candidates.profile=excluded.profile THEN keep_season_candidates.unasked_until ELSE 0 END`
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile) VALUES(?,?,?,?,?,?,?)
  ON CONFLICT(keep_id,title_key) DO UPDATE SET show_key=excluded.show_key,season=excluded.season,keep_revision=excluded.keep_revision,binding_revision=excluded.binding_revision,profile=excluded.profile,
  ranked=`+same+`ranked ELSE '' END,choices=`+same+`choices ELSE '[]' END`+fresh,
@@ -876,10 +883,13 @@ func (s *Store) lockEpisode(ctx context.Context, tx *sql.Tx, e seasonEpisode) (s
 
 // seasonEnd is what finishSeason stores of a search.
 type seasonEnd struct {
-	auto     *automaticStart     // of one in the background
-	answers  *core.SourceAnswers // nil when it asked nobody for want of episodes
-	releases string              // empty when it brought no list for anyone
-	episodes []seasonEpisode     // those it was ranked for, with their lists
+	auto    *automaticStart     // of one in the background
+	answers *core.SourceAnswers // nil when it asked nobody for want of episodes
+	// own are those of the sources that each profile may use, of the profiles that it was
+	// ranked for.
+	own      map[string]*core.SourceAnswers
+	releases string          // empty when it brought no list for anyone
+	episodes []seasonEpisode // those it was ranked for, with their lists
 }
 
 // all are the episodes it was for, those it could not be ranked for too, in the
@@ -899,13 +909,42 @@ func (e seasonEnd) all() []seasonEpisode {
 
 func (e seasonEnd) answered() bool { return e.answers != nil && e.answers.Answered() }
 
-// unasked reports whether the search was ranked, but no source could be asked.
-func (e seasonEnd) unasked() bool {
-	if e.answers == nil || !slices.ContainsFunc(e.episodes, func(e seasonEpisode) bool { return e.reached }) {
+// ownAnswers are the answers by profile of a search for asks that found found. For one
+// profile they are all that there are.
+func ownAnswers(asks []core.KeepSeasonEpisode, found []core.KeepSeasonReview, all *core.SourceAnswers) map[string]*core.SourceAnswers {
+	own := map[string]*core.SourceAnswers{}
+	for i, r := range found {
+		if profile := asks[i].Profile; r.Ranked && (own[profile] == nil || r.Answers != nil) {
+			own[profile] = cmp.Or(r.Answers, all)
+		}
+	}
+	if len(own) == 1 {
+		for profile := range own {
+			own[profile] = all
+		}
+	}
+	return own
+}
+
+// unaskedFor reports whether the search was ranked for a profile of whose sources none could
+// be asked. That is nothing to a version with other sources.
+func (e seasonEnd) unaskedFor(profile string) bool {
+	a := e.own[profile]
+	if a == nil {
 		return false
 	}
-	unasked, _, _ := e.answers.Unasked()
+	unasked, _, _ := a.Unasked()
 	return unasked
+}
+
+// unasked reports whether the search was ranked, but no source could be asked for anyone.
+func (e seasonEnd) unasked() bool {
+	for profile := range e.own {
+		if !e.unaskedFor(profile) {
+			return false
+		}
+	}
+	return len(e.own) > 0
 }
 
 // finishSeason ends search id: in one transaction it stores its lists in place
@@ -941,9 +980,6 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 			}
 			set, args = `state=?,listed_at=?,person_listed_at=?,releases=?`, []any{SeasonDone, ms(at), ms(byPerson), end.releases}
 		}
-		if end.auto != nil && end.unasked() {
-			set, args = set+`,unasked_until=?`, append(args, end.unaskedUntil(at))
-		}
 		if n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_season_searches SET `+set+` WHERE show_key=? AND season=? AND search_id=?`,
 			append(args, season.show, season.season, id)...)); err != nil || n == 0 {
 			if end.auto != nil {
@@ -954,6 +990,11 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 		if end.auto != nil {
 			end.auto.outcome = end.outcome()
 			if err := st.recordNow(ctx, HistoryEvent{Title: season.show, Event: EventSeasonSearched, Result: end.auto.outcome, Detail: HistoryDetail{Season: season.season}}); err != nil {
+				return err
+			}
+		}
+		if end.auto != nil {
+			if err := st.noteUnasked(ctx, season, end, at); err != nil {
 				return err
 			}
 		}
@@ -1000,6 +1041,31 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 		s.wake(ctx)
 	}
 	return err
+}
+
+// noteUnasked notes for all episodes with a profile of whose sources end could ask none
+// until when that is so.
+func (s *Store) noteUnasked(ctx context.Context, season seasonKey, end seasonEnd, at time.Time) error {
+	locked := false
+	for _, profile := range slices.Sorted(maps.Keys(end.own)) {
+		until := unaskedUntil(end.own[profile], at)
+		if until == 0 {
+			continue
+		}
+		if next := fromMS(until); until > 0 && end.unasked() && (end.auto.notBefore.IsZero() || next.Before(end.auto.notBefore)) {
+			end.auto.notBefore = next
+		}
+		if !locked {
+			if err := s.lockSeasonEpisodes(ctx, `show_key=? AND season=?`, season.show, season.season); err != nil {
+				return err
+			}
+			locked = true
+		}
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET unasked_until=? WHERE show_key=? AND season=? AND profile=?`, until, season.show, season.season, profile); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // byKeep are the episodes in the order in which their rows of keep_season_candidates are

@@ -37,6 +37,9 @@ type KeepReview struct {
 	// Silent reports that none of the sources that the title's profile may use answered,
 	// though others may have: a season is searched for episodes of several profiles at once.
 	Silent bool
+	// Answers is what these sources did, of one search for several profiles; nil when nobody
+	// was asked.
+	Answers *SourceAnswers `json:"-"`
 }
 
 // KeepRound is what a version of a kept title asks of the search that its versions share

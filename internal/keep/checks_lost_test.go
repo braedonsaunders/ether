@@ -340,7 +340,7 @@ func TestLostEpisodeThatMayTakeNZBs(t *testing.T) {
 			h.clock.db = h.clock.db.Add(time.Hour)
 			h.clock.t = h.clock.db
 			if tc.name == "later" {
-				must(h.db.ExecContext(t.Context(), `UPDATE keep_season_searches SET unasked_until=?`, ms(h.clock.db.Add(5*time.Hour))))
+				must(h.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET unasked_until=?`, ms(h.clock.db.Add(5*time.Hour))))
 			}
 			must(h.db.ExecContext(t.Context(), `UPDATE keep_losses SET due=0 WHERE due>0`))
 			repairs(t, h.s, h.db)

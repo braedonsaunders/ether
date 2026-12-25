@@ -170,27 +170,32 @@ func (f seasonFacts) read(content string) (none seasonRead) {
 	return none
 }
 
-// bars reports whether a lead with t for e is ruled out, but for Until. What a lead found
-// to be nothing for its episode is nothing for that in any version, and counts once.
+// What is so of a torrent is so for every version of an episode: that it has no file for
+// it. What came of it by the rules of one version is nothing to another: that has other
+// rules, sources and tries.
+
+// bars reports whether a lead with t for e is ruled out, but for Until. An episode that it
+// has no file for counts once.
 func (f seasonFacts) bars(t seasonSend, e missingEpisode) bool {
 	if t.Refused || t.KeepsUntil <= ms(f.now) {
 		return t.Refused
 	}
-	n, seen := len(t.Keeps), map[core.RatingKey]bool{}
+	own := t.Unfit[e.version]
+	n, seen := len(t.Keeps)+len(own), map[core.RatingKey]bool{}
 	for _, o := range f.missing {
 		if slices.Contains(t.Keeps, o.KeepID) {
 			n -= store.BoolInt(seen[o.TitleKey])
 			seen[o.TitleKey] = true
 		}
 	}
-	return n >= releaseLeads || seen[e.TitleKey]
+	return n >= releaseLeads || seen[e.TitleKey] || slices.Contains(own, e.KeepID)
 }
 
-// lacks reports whether the torrent is known to have nothing for e, in whichever version of
-// it that was found.
+// lacks reports whether the torrent, which is held, is known to have nothing for e.
 func (f seasonFacts) lacks(e missingEpisode, content string) bool {
 	t := f.read(content)
-	return slices.ContainsFunc(f.missing, func(o missingEpisode) bool { return o.TitleKey == e.TitleKey && t.lacks(o.KeepID, f.now) })
+	return t.Until > ms(f.now) && (t.Useless || slices.Contains(t.Unfit, e.KeepID) ||
+		slices.ContainsFunc(f.missing, func(o missingEpisode) bool { return o.TitleKey == e.TitleKey && slices.Contains(t.Keeps, o.KeepID) }))
 }
 
 // takes reports whether e is to be bound to a torrent that is held, if that has it. One
@@ -403,7 +408,9 @@ func nextStep(f seasonFacts) seasonMove {
 // list of that version. A lead is for one version, by whose list all of that is judged, so
 // episodes are counted and not their versions. It is for the others too for which there is
 // nothing better: of releases that are equal in all but their rank the one goes first that
-// serves the most of those, whichever version comes first.
+// serves the most of those, whichever version comes first. The place of a quality is one in
+// the order of a profile, and the rank one in a list, so both are compared within a version:
+// each has its best pack, and of these the one goes first that is there, and then the one for the most episodes.
 func chooseLead(open []missingEpisode) (seasonMove, bool) {
 	type group struct {
 		step, rank  int   // rank: the sum of its places in the lists it is best in
@@ -461,21 +468,37 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 		}
 		return step, true
 	}
-	var first *group
-	var pack lists
+	better := func(g, than *group, oneList bool) bool { // equal ones stay in the order of the lists
+		step, rank := 0, 0
+		if oneList {
+			step, rank = cmp.Compare(g.step, than.step), cmp.Compare(than.rank, g.rank)
+		}
+		return cmp.Or(cmp.Compare(store.BoolInt(g.there), store.BoolInt(than.there)), step,
+			cmp.Compare(len(g.best), len(than.best)), cmp.Compare(len(g.with), len(than.with)), rank) > 0
+	}
+	packs := map[string]lists{} // the best of each version
+	var versions []string
 	for _, at := range order {
 		g := groups[at]
 		if !g.pack || len(g.best) < 2 || 2*len(g.best) < len(g.all) {
 			continue
 		}
-		// Equal ones stay in the order of the lists.
-		if first == nil || cmp.Or(cmp.Compare(store.BoolInt(first.there), store.BoolInt(g.there)), cmp.Compare(first.step, g.step),
-			cmp.Compare(len(first.best), len(g.best)), cmp.Compare(len(first.with), len(g.with)), cmp.Compare(g.rank, first.rank)) < 0 {
-			first, pack = g, at
+		had, ok := packs[at.version]
+		if !ok {
+			versions = append(versions, at.version)
+		}
+		if !ok || better(g, groups[had], true) {
+			packs[at.version] = at
 		}
 	}
-	if first != nil {
-		return lead(pack, first.best[0])
+	if len(versions) > 0 {
+		first := packs[versions[0]]
+		for _, version := range versions[1:] {
+			if at := packs[version]; better(groups[at], groups[first], false) {
+				first = at
+			}
+		}
+		return lead(first, groups[first].best[0])
 	}
 	for _, packs := range []bool{false, true} {
 		for i, e := range open {
@@ -542,9 +565,17 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 		case what == EndEpisode:
 			t := st.send(l.Content)
 			if t.KeepsUntil <= ms(now) {
-				t.Keeps = nil
+				t.Keeps, t.Unfit = nil, nil
 			}
-			t.Keeps, t.KeepsUntil = append(t.Keeps, j.KeepID), ms(now.Add(nothingFor))
+			t.KeepsUntil = ms(now.Add(nothingFor))
+			if slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.Outcome == AttemptNoFile && a.Content == l.Content }) {
+				t.Keeps = append(t.Keeps, j.KeepID)
+				break
+			}
+			if t.Unfit == nil {
+				t.Unfit = map[string][]int64{}
+			}
+			t.Unfit[l.Version] = append(t.Unfit[l.Version], j.KeepID)
 		case job == nil || j.Sent():
 			// Nobody can tell what became of a send. One that is there without
 			// any sent nothing.
@@ -605,8 +636,11 @@ func (st *seasonState) noteRead(content string, keeps []int64, got map[int64]Fil
 		case f == FilledBound:
 		case f == FilledUseless:
 			t.Useless = true
-		case !slices.Contains(gone, id) && !slices.Contains(t.Keeps, id): // absent, or its rules do not take it
+		case slices.Contains(gone, id):
+		case f == FilledAbsent && !slices.Contains(t.Keeps, id):
 			t.Keeps = append(t.Keeps, id)
+		case f != FilledAbsent && !slices.Contains(t.Unfit, id):
+			t.Unfit = append(t.Unfit, id)
 		}
 	}
 	if !unclear {

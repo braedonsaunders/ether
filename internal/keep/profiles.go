@@ -312,7 +312,7 @@ func (s *Store) askMoved(ctx context.Context, shows []int64, profile string) (in
 	}); err != nil {
 		return 0, err
 	}
-	return s.askUnasked(ctx, at, true, of)
+	return s.askUnasked(ctx, at, true, of, []any{profile})
 }
 
 func jsonProfile(name string) string {

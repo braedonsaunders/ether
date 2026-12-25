@@ -281,6 +281,12 @@ func TestNextStepOfVersions(t *testing.T) {
 		// What was tried.
 		{"nothing for the episode in another version", newSeasonCase().version(2, 1, 1, "a:1").missing(1, 1, "a:1").searched(3, 9*day).sent(seasonSend{Content: "a", Keeps: []int64{1}, KeepsUntil: in(day)}), "rest release"},
 		{"nothing for one episode in three versions", newSeasonCase().missing(1, 2, "p:1*").version(2, 1, 1, "p:1*").version(3, 1, 1, "p:1*").sent(seasonSend{Content: "p", Keeps: []int64{1, 101, 201}, KeepsUntil: in(day)}), "get p by 2 for 2"},
+		{"held, and not for the rules of another version", newSeasonCase().missing(1, 2, "").version(2, 1, 2, "h:1*").searched(3, 9*day).also(holds(first)).read(seasonRead{Content: "h", Unfit: []int64{1, 2}, Until: in(day)}), "bind 101-102 to h"},
+		{"not for the rules of another version", newSeasonCase().missing(1, 1, "a:1").version(2, 1, 1, "a:1").searched(3, 9*day).sent(seasonSend{Content: "a", Unfit: map[string][]int64{"": {1}}, KeepsUntil: in(day)}), "get a by 101 for 101"},
+		{"three leads that were not for the rules of another version", newSeasonCase().missing(1, 9, "p:3*").version(2, 1, 9, "p:1*").searched(3, 9*day).sent(seasonSend{Content: "p", Unfit: map[string][]int64{"": {1, 2, 3}}, KeepsUntil: in(day)}), "get p by 101 for 101-109"},
+		{"three leads in all", newSeasonCase().missing(1, 9, "p:3* q:1*").sent(seasonSend{Content: "p", Keeps: []int64{1}, Unfit: map[string][]int64{"": {2, 3}}, KeepsUntil: in(day)}), "get q by 1 for 1-9"},
+		{"places in orders of different length", newSeasonCase().missing(1, 2, "x:2* w:1*").version(2, 1, 9, "w:1*"), "get w by 101 for 101-109"},
+		{"and in one order", newSeasonCase().missing(1, 9, "x:2* w:3*").version(2, 1, 2, "x:9*"), "get w by 1 for 1-9"},
 	} {
 		if got := nextStep(tc.c.facts).String(); got != tc.want {
 			t.Errorf("%s: %s, want %s", tc.name, got, tc.want)
@@ -417,7 +423,7 @@ func TestSettleLeads(t *testing.T) {
 		{"they were full before the send", ended(EndNoRoom, later, 0, ""), []seasonSend{{Until: ms(later), Account: true}}, 0},
 		{"no account there any more", ended(EndAccount, later, 1, "no-account"), []seasonSend{{Until: ms(later), Account: true}}, 1},
 		{"it waited for a day", ended(EndAccount, later, 0, ""), []seasonSend{{Until: ms(later), Account: true}}, 1},
-		{"unfit", ended(EndEpisode, time.Time{}, 0, AttemptUnfit), []seasonSend{{Keeps: []int64{1}, KeepsUntil: week}}, 1},
+		{"unfit", ended(EndEpisode, time.Time{}, 0, AttemptUnfit), []seasonSend{{Unfit: map[string][]int64{"": {1}}, KeepsUntil: week}}, 1},
 		{"not in it", ended(EndEpisode, time.Time{}, 1, AttemptNoFile), []seasonSend{{Keeps: []int64{1}, KeepsUntil: week}}, 1},
 		{"cancelled", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled}, nil, 1},
 		{"cancelled after it was sent", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled, Adds: 1}, []seasonSend{{Until: week}}, 1},
@@ -436,8 +442,38 @@ func TestSettleLeads(t *testing.T) {
 	// Another end of the same release adds to it, and what is over goes.
 	st := seasonState{leads: []seasonLead{{Job: 7, Content: hashA}}, sends: []seasonSend{{Content: hashA, Until: ms(later), Account: true, Keeps: []int64{4, 5}, KeepsUntil: ms(later)}, {Content: hashB, Until: ms(now)}}}
 	st.settle(map[int64]*Job{7: ended(EndEpisode, time.Time{}, 0, AttemptUnfit)}, now)
-	if want := []seasonSend{{Content: hashA, Until: ms(later), Account: true, Keeps: []int64{4, 5, 1}, KeepsUntil: week}}; fmt.Sprint(st.sends) != fmt.Sprint(want) {
+	if want := []seasonSend{{Content: hashA, Until: ms(later), Account: true, Keeps: []int64{4, 5}, Unfit: map[string][]int64{"": {1}}, KeepsUntil: week}}; fmt.Sprint(st.sends) != fmt.Sprint(want) {
 		t.Errorf("%+v", st.sends)
+	}
+}
+
+// What is learned of a torrent by one version of an episode holds up the others only if it is
+// so of the torrent: it has no file for the episode, or is of no use to anybody.
+func TestWhatOneVersionLearns(t *testing.T) {
+	two := func() seasonFacts { return newSeasonCase().missing(1, 1, "").version(2, 1, 1, "").facts }
+	for said, all := range map[Filled]bool{FilledAbsent: true, FilledUseless: true, FilledSkipped: false, FilledWaits: false, FilledUnclear: false, FilledBound: false, "": false} {
+		f, st := two(), seasonState{}
+		st.noteRead(hashA, []int64{1}, map[int64]Filled{1: said}, false, nil, testEpoch)
+		f.reads = st.reads
+		if own := said != FilledBound && said != FilledUnclear; f.lacks(f.missing[0], hashA) != own || f.lacks(f.missing[1], hashA) != all {
+			t.Errorf("read %q: the one itself %v, the other %v", said, f.lacks(f.missing[0], hashA), f.lacks(f.missing[1], hashA))
+		}
+	}
+	for _, tc := range []struct {
+		what     SeasonEnd
+		last     string
+		own, all bool
+	}{
+		{EndEpisode, AttemptNoFile, true, true}, {EndEpisode, AttemptUnfit, true, false}, {EndEpisode, WrongFile, true, false},
+		{EndRelease, "refused", true, true}, {EndAccount, attemptStalled, false, false}, {EndNoRoom, "", false, false},
+	} {
+		f, st := two(), seasonState{leads: []seasonLead{{Job: 7, Content: hashA, Keeps: []int64{1}}}}
+		j := Job{ID: 7, KeepID: 1, Kind: JobSeason, ResumeRelease: Pick{Version: 1, Source: "s", Release: "r", Content: hashA}.Encode(), Attempts: []Attempt{{ReleaseID: "r", Content: hashA, Outcome: tc.last}}}
+		j.EndSeason(tc.what, testEpoch.Add(time.Hour))
+		st.settle(map[int64]*Job{7: &j}, testEpoch)
+		if own, all := f.bars(st.sends[0], f.missing[0]), f.bars(st.sends[0], f.missing[1]); own != tc.own || all != tc.all {
+			t.Errorf("%s: the one itself %v, the other %v", tc.last, own, all)
+		}
 	}
 }
 

@@ -290,6 +290,17 @@ func TestSeasonAutoLeavesOtherProfilesOut(t *testing.T) {
 	}
 }
 
+// That nobody could be asked is so for every episode with that profile, also for one that was
+// not due.
+func TestNobodyToAskForTheSeason(t *testing.T) {
+	f := newAutoFixture(t)
+	f.review, f.part = nothing, core.SourceUnused
+	f.auto(1)
+	if one, two := f.wait(1), f.wait(2); !one.NoSource || !two.NoSource {
+		t.Errorf("%+v and %+v", one, two)
+	}
+}
+
 // A person's search is for all of the season. It counts for an episode only if one of its
 // own sources answered.
 func TestSeasonPressWithSilentSources(t *testing.T) {

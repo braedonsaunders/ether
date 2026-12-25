@@ -88,10 +88,13 @@ type seasonSend struct {
 	// a send.
 	Until   int64 `json:"until,omitempty"`
 	Account bool  `json:"account,omitempty"`
-	// Keeps are those whose lead found it nothing for them, which counts until
-	// KeepsUntil. After releaseLeads of them it is nothing for anybody.
-	Keeps      []int64 `json:"keeps,omitempty"`
-	KeepsUntil int64   `json:"keepsUntil,omitempty"`
+	// Keeps are those whose lead found that it has no file for them: so it has none for
+	// their episode in any version. Unfit are by version (keepVersion) those that it was
+	// nothing for by the rules of that. Both count until KeepsUntil. After releaseLeads of
+	// them it is nothing for anybody, or for anybody in that version.
+	Keeps      []int64            `json:"keeps,omitempty"`
+	Unfit      map[string][]int64 `json:"unfit,omitempty"`
+	KeepsUntil int64              `json:"keepsUntil,omitempty"`
 }
 
 // says reports whether t still rules something out.
@@ -103,7 +106,8 @@ func (t seasonSend) says(now time.Time) bool {
 type seasonRead struct {
 	Content string  `json:"content"`
 	Useless bool    `json:"useless,omitempty"` // for anybody
-	Keeps   []int64 `json:"keeps,omitempty"`   // it has nothing for these
+	Keeps   []int64 `json:"keeps,omitempty"`   // it has no file for these, and so for their episodes
+	Unfit   []int64 `json:"unfit,omitempty"`   // these may not have it, by the rules of their version
 	// Unsure are those of whom nobody could tell, the one asked for longest ago
 	// first, and Unclear how many readings said so of somebody since none did.
 	// They are not asked for again before Again.
@@ -112,11 +116,6 @@ type seasonRead struct {
 	Again   int64   `json:"again,omitempty"`
 	// Until is how long all of that counts.
 	Until int64 `json:"until"`
-}
-
-// lacks reports whether the torrent is known to have nothing for keep.
-func (t seasonRead) lacks(keep int64, now time.Time) bool {
-	return t.Until > ms(now) && (t.Useless || slices.Contains(t.Keeps, keep))
 }
 
 // seasonState is a season's row.
@@ -357,7 +356,7 @@ func (s *Store) askSources(ctx context.Context, at time.Time, isNew bool) error 
 		return err
 	}
 	return s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-		_, err := s.WithTx(tx).askUnasked(ctx, at, isNew, []seasonsOfShows{{`show_key IN (SELECT title_key FROM keep_titles WHERE ` + showVersionsSQL + ` AND profile IN (` + marks(len(served)) + `))`, served}})
+		_, err := s.WithTx(tx).askUnasked(ctx, at, isNew, []seasonsOfShows{{`show_key IN (SELECT title_key FROM keep_titles WHERE ` + showVersionsSQL + ` AND profile IN (` + marks(len(served)) + `))`, served}}, served)
 		return err
 	})
 }
@@ -366,7 +365,7 @@ func (s *Store) askSources(ctx context.Context, at time.Time, isNew bool) error 
 // each version that it is kept in.
 const showVersionsSQL = `scope='show' AND has_version=1`
 
-// seasonsOfShows selects rows of keep_seasons and keep_season_searches by their show.
+// seasonsOfShows selects rows of keep_seasons and keep_season_candidates by their show.
 type seasonsOfShows struct {
 	where string
 	args  []any
@@ -375,7 +374,7 @@ type seasonsOfShows struct {
 // askUnasked is the one rule for which seasons are looked at when it changes who may be
 // asked for them, be it by a source or by another profile: only those that the change can
 // help. The caller names the shows of which a version has a profile with a source from now
-// on; of their seasons it is those that could ask nobody, for good or, with held, for a
+// on, served; of their seasons it is those that could ask nobody, for good or, with held, for a
 // time. It reports how many there are, and then the leader is to be woken.
 //
 // One that was searched often enough stays at rest, and its count goes on: a new source
@@ -383,27 +382,29 @@ type seasonsOfShows struct {
 // so for the first of its episodes: it is looked at if there was nobody to ask for another,
 // which searches nothing before its time. An episode that a person keeps under a profile of
 // its own has a job for that, and does not count here.
-func (s *Store) askUnasked(ctx context.Context, at time.Time, held bool, of []seasonsOfShows) (n int, err error) {
+func (s *Store) askUnasked(ctx context.Context, at time.Time, held bool, of []seasonsOfShows, served []any) (n int, err error) {
 	unasked := `unasked_until<0`
 	if held {
 		unasked = `unasked_until<>0`
 	}
+	// Of the versions, those with such a profile: the others' sources are what they were.
+	unasked += ` AND (SELECT k.profile FROM keep_titles k WHERE k.id=keep_season_candidates.keep_id) IN (` + marks(len(served)) + `)`
 	// One table after the other, for all shows (locks.go).
 	for _, shows := range of {
-		if err := s.lockSearches(ctx, unasked+` AND `+shows.where, shows.args...); err != nil {
+		if err := s.lockSeasonEpisodes(ctx, shows.where+` AND `+unasked, slices.Concat(shows.args, served)...); err != nil {
 			return 0, err
 		}
 	}
 	for _, shows := range of {
-		where := shows.where + ` AND (waits=? OR waits IN (?,?,?) AND (EXISTS(SELECT 1 FROM keep_season_searches q WHERE q.show_key=keep_seasons.show_key AND q.season=keep_seasons.season AND q.` + unasked + `) OR ` + neverAskedSQL + `))`
-		some, err := s.askWhere(ctx, at, where, append(slices.Clone(shows.args), SeasonWaitsNoSource, SeasonWaitsDue, SeasonWaitsAccount, SeasonWaitsHeld, ms(at))...)
+		where := shows.where + ` AND (waits=? OR waits IN (?,?,?) AND (EXISTS(SELECT 1 FROM keep_season_candidates WHERE keep_season_candidates.show_key=keep_seasons.show_key AND keep_season_candidates.season=keep_seasons.season AND ` + unasked + `) OR ` + neverAskedSQL + `))`
+		some, err := s.askWhere(ctx, at, where, slices.Concat(shows.args, []any{SeasonWaitsNoSource, SeasonWaitsDue, SeasonWaitsAccount, SeasonWaitsHeld}, served, []any{ms(at)})...)
 		if err != nil {
 			return 0, err
 		}
 		n += some
 	}
 	for _, shows := range of {
-		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_searches SET unasked_until=0 WHERE `+unasked+` AND `+shows.where, shows.args...); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET unasked_until=0 WHERE `+shows.where+` AND `+unasked, slices.Concat(shows.args, served)...); err != nil {
 			return 0, err
 		}
 	}
@@ -441,7 +442,7 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 	return s.changeSeasons(ctx, at, func(st *seasonState) {
 		st.reads, st.misses, st.rests = nil, 0, time.Time{}
 		for i := range st.sends {
-			st.sends[i].Keeps, st.sends[i].KeepsUntil = nil, 0
+			st.sends[i].Keeps, st.sends[i].Unfit, st.sends[i].KeepsUntil = nil, nil, 0
 		}
 		if counts {
 			st.searched = time.Time{}

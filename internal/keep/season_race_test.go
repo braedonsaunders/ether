@@ -300,8 +300,8 @@ type seasonWriter struct {
 // seasonTables says for each table which rows a writer has not reached yet, and
 // the first and the last by its primary key.
 var seasonTables = map[string]struct{ untouched, first, last string }{
-	"keep_season_candidates": {`searches=3 AND ranked='x'`, `keep_id=(SELECT MIN(keep_id) FROM keep_season_candidates)`, `keep_id=(SELECT MAX(keep_id) FROM keep_season_candidates)`},
-	"keep_season_searches":   {`unasked_until=5`, `season=1`, `season=2`},
+	"keep_season_candidates": {`searches=3 AND ranked='x' AND unasked_until=5`, `keep_id=(SELECT MIN(keep_id) FROM keep_season_candidates)`, `keep_id=(SELECT MAX(keep_id) FROM keep_season_candidates)`},
+	"keep_season_searches":   {`state='searching'`, `season=1`, `season=2`},
 	"keep_seasons":           {`marks=77 AND seen_at=7`, `season=1`, `season=2`},
 }
 
@@ -339,11 +339,11 @@ func seasonWriters() []seasonWriter {
 			a.to, b.to = b.key, a.key
 			return w.s.apply(ctx, []step{a, b}, testEpoch)
 		}},
-		{"a new source", searches, nil, source},
+		{"a new source", episodes, nil, source},
 		{"the daily walk", searches, func(w *showWorld) { w.exec(`DELETE FROM keep_season_candidates`) }, daily((*Store).pruneSeasons)},
 		{"a new source", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, source},
 		{"an edit", seasons, nil, edit},
-		{"a profile whose titles get another", searches, nil, func(w *showWorld, ctx context.Context) error {
+		{"a profile whose titles get another", episodes, nil, func(w *showWorld, ctx context.Context) error {
 			return w.s.MoveProfiles(ctx, []ProfileMove{{From: w.read().profile, To: "Other"}})
 		}},
 		{"a profile whose titles get another", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, func(w *showWorld, ctx context.Context) error {
@@ -368,9 +368,9 @@ func seasonRows(t *testing.T, writers ...seasonWriter) *showWorld {
 	w := newShowWorld(t, Policy{All: true}, 2, 2)
 	w.pass(50)
 	for season := 1; season <= 2; season++ {
-		w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state,unasked_until) VALUES(?,?,'a',1,?,5)`, w.show.TitleKey, season, SeasonSearching)
+		w.exec(`INSERT INTO keep_season_searches(show_key,season,search_id,started_at,state) VALUES(?,?,'a',1,?)`, w.show.TitleKey, season, SeasonSearching)
 		k := w.find(sxe(1, season))
-		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,ranked,searches) VALUES(?,?,?,1,1,1,'HD','x',3)`, k.ID, k.TitleKey, w.show.TitleKey)
+		w.exec(`INSERT INTO keep_season_candidates(keep_id,title_key,show_key,season,keep_revision,binding_revision,profile,ranked,searches,unasked_until) VALUES(?,?,?,1,1,1,'HD','x',3,5)`, k.ID, k.TitleKey, w.show.TitleKey)
 	}
 	w.exec(`UPDATE keep_seasons SET look_at=NULL,waits='release',marks=77,seen_at=7`)
 	for _, by := range writers {
@@ -432,7 +432,7 @@ func TestSeasonRowsAreLockedInOrder(t *testing.T) {
 }
 
 // A new source beside every other writer of a season's rows, whichever is first: both
-// end. It waits for a row that it writes. What is noted for the episodes it leaves as
+// end. It waits for a row that it writes. That of a season's search it leaves as
 // it is, and does not wait for. The seasons that the daily walk deletes are of no show
 // that is kept, so it has none of them looked at.
 func TestNewSourceBesideSeasonWriters(t *testing.T) {
@@ -441,7 +441,7 @@ func TestNewSourceBesideSeasonWriters(t *testing.T) {
 		if by.name == "a new source" || by.name == "the daily walk" && by.table == "keep_seasons" {
 			continue
 		}
-		writes := by.table != "keep_season_candidates"
+		writes := by.table != "keep_season_searches"
 		for _, sourceFirst := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s, %s, source first %t", by.name, by.table, sourceFirst), func(t *testing.T) {
 				w := newRaceWorld(t, seasonRows(t, by))
