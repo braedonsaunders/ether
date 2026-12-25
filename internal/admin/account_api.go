@@ -42,7 +42,7 @@ var accountErrors = []struct {
 	code, text string
 }{
 	{errAccountRequest, http.StatusBadRequest, "invalid_request", "Invalid account or parameters."},
-	{ErrAccountBackupsFull, http.StatusConflict, "backups_full", "There is no room for another backup. Backups are removed after a week."},
+	{ErrAccountBackupsFull, http.StatusConflict, "backups_full", "There is no room for another backup. Backups are removed after 7 days, those taken before a removal after 90."},
 	{errAccountRows, http.StatusConflict, "too_many_items", "There are more than 16,000 torrents, which is more than a backup can hold. Nothing was stored."},
 	{errAccountPlans, http.StatusConflict, "too_many_plans", "Too many plans are open. Use one of them, or try again in a few minutes."},
 	{errAccountFile, http.StatusBadRequest, "invalid_backup", "This is not a backup that can be read. It must be a JSON list whose rows have a filename and a hash."},
@@ -154,7 +154,7 @@ func (h *Handler) handleDebridAccounts(w http.ResponseWriter, r *http.Request, d
 
 type accountBackupView struct {
 	ID string `json:"id"`
-	// Reason: manual, or import for an uploaded file.
+	// Reason: manual, import for an uploaded file, or pre-delete.
 	Reason    string    `json:"reason"`
 	Complete  bool      `json:"complete"`
 	CreatedAt time.Time `json:"createdAt"`
@@ -162,7 +162,8 @@ type accountBackupView struct {
 }
 
 func backupView(b AccountBackupInfo) accountBackupView {
-	return accountBackupView{b.ID, b.Reason, b.OK, b.Created, b.Created.Add(accountKeepFor)}
+	keep, _, _ := backupLimits(b.Reason)
+	return accountBackupView{b.ID, b.Reason, b.OK, b.Created, b.Created.Add(keep)}
 }
 
 func (h *Handler) handleAccountBackups(w http.ResponseWriter, r *http.Request, d *DebridAccounts) {

@@ -1483,3 +1483,13 @@ func TestAccountProblem(t *testing.T) {
 		t.Errorf("a pause: %+v", got)
 	}
 }
+
+// Backups that are taken before a removal stay longer, and the list says so.
+func TestAccountBackupViewExpires(t *testing.T) {
+	at := time.Unix(1_900_000_000, 0).UTC()
+	for reason, days := range map[string]int{"manual": 7, "scheduled": 7, "import": 7, "pre-delete": 90} {
+		if got := backupView(AccountBackupInfo{Reason: reason, Created: at}).ExpiresAt; !got.Equal(at.AddDate(0, 0, days)) {
+			t.Errorf("%s: %s, want %d days", reason, got.Sub(at), days)
+		}
+	}
+}

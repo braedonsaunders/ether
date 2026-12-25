@@ -1449,7 +1449,8 @@ curl --fail-with-body -H "Authorization: Bearer $TOKEN" \
 ```
 
 The account is read once, for at most 20 seconds, and the request waits for it.
-A backup holds at most 16,000 torrents and stays on the server that took it.
+A backup holds at most 16,000 torrents and stays on the server that took it, for 7
+days. One that is taken before a removal (`pre-delete`) stays for 90.
 It has `id`, `reason` (`manual`, or `import` for an uploaded file),
 `complete`, `createdAt` and `expiresAt`. The answer to a new one also has
 `items`. `complete` is false when the list came in part or a row could not be
@@ -1496,10 +1497,13 @@ also ends with `nothing_changes` when the rows that are left have not changed
 for about four hours.
 
 An outcome is `pending`, `added`, `present`, `unfinished`, `unavailable`,
-`refused`, `private`, `failed`, `unclear`, `waiting for its files`,
+`partial`, `refused`, `private`, `failed`, `unclear`, `waiting for its files`,
 `files still to be chosen` or `added, not read yet`. Show one you do not know as
 it is. `unclear` means that an add was sent and its answer never came. It is sent
-again only once a later list of the account shows the torrent missing.
+again only once a later list of the account shows the torrent missing. `partial`, also
+as an `action`, means that the account holds the torrent finished, but with only part of
+its files. Nothing is sent for it, since Real-Debrid takes no second choice of files: remove
+the item there, then restore it.
 
 **After a restart** the plan and the restore are gone and the backups are still
 there. `GET restore` says `interrupted` when a restore was under way, until the
