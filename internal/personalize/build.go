@@ -190,29 +190,70 @@ func (e *Engine) worker(ctx context.Context) {
 	}
 }
 
-type givesWayKey struct{}
+// Right after an update the suggestions of all who come are to be made at once, on the
+// processors that their first Homes need. Nobody waits for them, so they stand back while
+// somebody waits for a page. A build does that before it takes a worker or a lock; once it
+// has them it only pauses between two steps, and never while they are needed.
+const (
+	// standsBackAtMost is how long a build stands back in all. A server where somebody
+	// always opens a page has suggestions, too.
+	standsBackAtMost = 2 * time.Minute
+	pausesAtMost     = 5 * time.Second
+	// The rest of the shared suggestions takes the longest. Pages have the first ones.
+	sharedPausesAtMost = 20 * time.Second
+	standsBackLook     = 50 * time.Millisecond
+)
 
-// givesWay belongs to one build of a viewer's suggestions.
-type givesWay struct {
-	left   time.Duration
-	wanted func() bool // somebody has come to wait for it
+func (e *Engine) somebodyWaits() bool { return e.opts.ClientBusy != nil && e.opts.ClientBusy() }
+
+// neededLocked reports a flight that somebody waits for: a page, or whoever has corrected
+// their suggestions. All pages need the first shared ones. The caller holds e.mu.
+func (e *Engine) neededLocked(id int64, f *flight) bool {
+	return f.waited || f.fresh || id == genericID && (e.models[id] == nil || e.models[id].partial)
 }
 
-// givesWayAtMost is how long a build waits for others in all. A server where somebody
-// always opens a page has suggestions, too.
-const givesWayAtMost = 2 * time.Minute
+// standBack keeps a flight out of the workers' way until nobody waits for a page, or
+// somebody needs it.
+func (e *Engine) standBack(ctx context.Context, id int64, f *flight) {
+	tick := time.NewTicker(standsBackLook)
+	defer tick.Stop()
+	until := time.Now().Add(standsBackAtMost)
+	for {
+		e.mu.Lock()
+		needed := e.neededLocked(id, f)
+		e.mu.Unlock()
+		if needed || !e.somebodyWaits() || !time.Now().Before(until) {
+			e.enqueueModel(id)
+			return
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			e.finish(id)
+			return
+		}
+	}
+}
 
-// giveWay waits between two steps of a build until nobody waits for a page. Right after an
-// update the suggestions of all who come are made at once, on the processors that their
-// first Homes need.
-func (e *Engine) giveWay(ctx context.Context) {
-	build, _ := ctx.Value(givesWayKey{}).(*givesWay)
-	if build == nil || e.opts.ClientBusy == nil {
+type pausesKey struct{}
+
+// pauses belongs to one build.
+type pauses struct {
+	id     int64
+	left   time.Duration
+	needed func() bool
+}
+
+// pause waits between two steps of a build. It ends when the build itself is needed, or
+// another one that has no worker yet.
+func (e *Engine) pause(ctx context.Context) {
+	build, _ := ctx.Value(pausesKey{}).(*pauses)
+	if build == nil {
 		return
 	}
-	tick := time.NewTicker(50 * time.Millisecond)
+	tick := time.NewTicker(standsBackLook)
 	defer tick.Stop()
-	for since := time.Now(); e.opts.ClientBusy() && !build.wanted() && build.left > 0; {
+	for since := time.Now(); build.left > 0 && e.somebodyWaits() && !build.needed() && !e.workerNeeded(build.id); {
 		select {
 		case <-tick.C:
 			now := time.Now()
@@ -222,6 +263,17 @@ func (e *Engine) giveWay(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func (e *Engine) workerNeeded(but int64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for id, f := range e.flights {
+		if id != but && !f.started && e.neededLocked(id, f) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) runModelFlight(ctx context.Context, id int64) (again bool) {
@@ -257,16 +309,19 @@ func (e *Engine) runModelFlight(ctx context.Context, id int64) (again bool) {
 		e.mu.Unlock()
 		return false
 	}
+	needed := e.neededLocked(id, f)
+	if !needed && !f.stoodBack && e.somebodyWaits() {
+		f.stoodBack = true
+		e.mu.Unlock()
+		e.wg.Go(func() { e.standBack(ctx, id, f) })
+		return false
+	}
 	f.started, f.again = true, false
-	requestedAt, corrected := f.requestedAt, f.fresh
+	requestedAt := f.requestedAt
 	e.mu.Unlock()
 
-	e.mu.Lock()
-	needed := id == genericID && (e.models[id] == nil || e.models[id].partial)
-	e.mu.Unlock()
-	if !needed && !corrected {
-		// All pages need the shared ones once, and somebody looks for a correction.
-		ctx = context.WithValue(ctx, givesWayKey{}, &givesWay{left: givesWayAtMost, wanted: func() bool {
+	if !needed {
+		ctx = context.WithValue(ctx, pausesKey{}, &pauses{id: id, left: pausesAtMost, needed: func() bool {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			return f.waited || f.fresh
@@ -1022,7 +1077,7 @@ func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic, quic
 	if generic {
 		b.taste = buildTaste(tasteInput{userID: user.ID, now: start, loc: e.loc})
 	} else {
-		e.giveWay(ctx)
+		e.pause(ctx)
 		evidence, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
 		in, touched, err := e.gatherTaste(evidence, user)
 		cancel()
@@ -1048,7 +1103,7 @@ func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic, quic
 			if slices.Contains(without, g.kind) {
 				continue
 			}
-			e.giveWay(ctx)
+			e.pause(ctx)
 			stage, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
 			b.ctx = stage
 			made := e.runGenerator(g, b)
@@ -1116,7 +1171,7 @@ func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic, quic
 		}
 		if !draft.partial {
 			// The pages have rows now. What takes long comes in between, too.
-			ctx = context.WithValue(ctx, givesWayKey{}, &givesWay{left: givesWayAtMost, wanted: func() bool { return false }})
+			ctx = context.WithValue(ctx, pausesKey{}, &pauses{id: genericID, left: sharedPausesAtMost, needed: func() bool { return false }})
 		}
 	}
 	rows, err := generate(ctx, b, nil, grow)

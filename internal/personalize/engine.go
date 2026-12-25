@@ -393,8 +393,9 @@ type Engine struct {
 }
 
 type flight struct {
-	done chan struct{}
-	err  error // read after done closes
+	stoodBack bool // it has let the pages go first (standBack)
+	done      chan struct{}
+	err       error // read after done closes
 	// started: a worker is building; again: a request arrived after the
 	// build read its inputs, so it must run once more (guarded by e.mu).
 	started, again bool

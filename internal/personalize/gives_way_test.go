@@ -8,63 +8,81 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// While somebody waits for a page, a viewer's own suggestions are not made. The shared ones
-// are, for all pages need them, and so are those that somebody has come to wait for.
-func TestSuggestionsGiveWayToWhoeverWaitsForAPage(t *testing.T) {
+// While somebody waits for a page, suggestions that nobody waits for are not made, and hold
+// neither a worker nor a lock: whoever is waited for comes at once. The first shared ones are
+// made, for all pages need them; what they lack yet comes later.
+func TestSuggestionsStandBackWhileSomebodyWaitsForAPage(t *testing.T) {
 	var busy atomic.Bool
 	var looked atomic.Int64
 	busy.Store(true)
 	h := newHarness(t, func(o *Options) {
-		o.Users = &fakeUsers{users: []core.User{{ID: 1, Username: "one"}, {ID: 2, Username: "two"}}}
 		o.ClientBusy = func() bool { looked.Add(1); return busy.Load() }
+		for id := range int64(5) {
+			o.Users = &fakeUsers{users: append(usersOf(o.Users), core.User{ID: id + 1, Username: string(rune('a' + id))})}
+		}
 	})
-	made := func(id int64) bool {
+	state := func(id int64) (made, first, started, stood bool) {
 		h.e.mu.Lock()
 		defer h.e.mu.Unlock()
-		return h.e.models[id] != nil
+		m, f := h.e.models[id], h.e.flights[id]
+		return m != nil, m != nil && m.first, f != nil && f.started, f != nil && f.stoodBack
 	}
-	// The first ones are what the page waits for. The rest of them stands still.
-	shared := h.e.ensureModel(genericID)
-	for !made(genericID) || looked.Load() == 0 {
-		select {
-		case <-shared.done:
-			t.Fatal("made to the end while somebody waits")
-		default:
-			runtime.Gosched()
+	until := func(f *flight, reached func() bool) {
+		t.Helper()
+		for !reached() {
+			select {
+			case <-f.done:
+				if !reached() {
+					t.Fatal("made to the end while somebody waits")
+				}
+			default:
+				runtime.Gosched()
+			}
 		}
 	}
-	h.e.mu.Lock()
-	first := h.e.models[genericID].first
-	h.e.mu.Unlock()
-	if !first {
-		t.Error("the shared suggestions are not the first ones")
+	shared := h.e.ensureModel(genericID)
+	until(shared, func() bool { made, _, _, _ := state(genericID); return made })
+	if _, first, _, _ := state(genericID); !first {
+		t.Error("the shared suggestions of the page are not the first ones")
+	}
+	// More viewers come than there are workers. None of them is made, and none holds one.
+	var others []*flight
+	for id := range int64(4) {
+		f := h.e.ensureModel(id + 1)
+		others = append(others, f)
+		until(f, func() bool { _, _, _, stood := state(id + 1); return stood })
+		if made, _, started, _ := state(id + 1); made || started {
+			t.Fatalf("viewer %d: made %t, begun %t", id+1, made, started)
+		}
+	}
+	// Somebody waits for theirs.
+	theirs := h.e.ensureModel(5)
+	h.e.waitForModel(5, theirs)
+	<-theirs.done
+	if made, _, _, _ := state(5); !made {
+		t.Error("not made for whoever waits for them")
+	}
+	for id := range int64(4) {
+		if made, _, _, _ := state(id + 1); made {
+			t.Errorf("viewer %d: made while somebody waits", id+1)
+		}
 	}
 	busy.Store(false)
 	<-shared.done
-	busy.Store(true)
-	looked.Store(0)
-	one := h.e.ensureModel(1)
-	for looked.Load() == 0 { // it has begun, and gives way
-		select {
-		case <-one.done:
-			t.Fatal("made while somebody waits")
-		default:
-			runtime.Gosched()
+	for id, f := range others {
+		<-f.done
+		if made, _, _, _ := state(int64(id + 1)); !made {
+			t.Errorf("viewer %d: not made after that", id+1)
 		}
 	}
-	if made(1) {
-		t.Error("made while somebody waits")
+	if _, first, _, _ := state(genericID); first {
+		t.Error("the shared suggestions stay the first ones")
 	}
-	// Somebody comes to wait for exactly these.
-	h.e.waitForModel(1, one)
-	<-one.done
-	if !made(1) {
-		t.Error("not made for whoever waits for it")
+}
+
+func usersOf(source any) []core.User {
+	if f, ok := source.(*fakeUsers); ok {
+		return f.users
 	}
-	two := h.e.ensureModel(2)
-	busy.Store(false)
-	<-two.done
-	if !made(2) {
-		t.Error("not made after that")
-	}
+	return nil
 }
