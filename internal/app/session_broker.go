@@ -515,7 +515,9 @@ func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Titl
 	if title.ShowKey != 0 {
 		judged = title.ShowKey
 	}
-	a.catalog.FetchMissingDetails(ctx, judged)
+	if !a.catalog.FetchMissingDetails(ctx, judged) {
+		return core.ErrNotFound
+	}
 	if known, err := a.catalog.CachedGet(ctx, title.Key); err == nil {
 		title = known // an episode has its show's rating
 	}
@@ -525,8 +527,8 @@ func (a *App) startAllowed(ctx context.Context, v *core.Viewer, title *core.Titl
 	return core.ErrNotFound
 }
 
-// foldersList reports whether a library of folders that the viewer may open lists this
-// film, or has this very episode and lists its show. Such a library asks some of the rules
+// foldersList reports whether a library of folders that the viewer may open lists this film
+// or this show, or has this very episode and lists its show. Such a library asks some of the rules
 // only of what it does not have as a file, so one file does not open the whole show.
 func (a *App) foldersList(ctx context.Context, v *core.Viewer, title *core.Title) bool {
 	if title.Key.Kind() == core.KindMovie {
@@ -534,7 +536,11 @@ func (a *App) foldersList(ctx context.Context, v *core.Viewer, title *core.Title
 		_, ok := films[title.Key]
 		return err == nil && ok
 	}
-	if a.libraries == nil || v == nil || title.Key.Kind() != core.KindEpisode || title.ShowKey == 0 {
+	show := title.Key
+	if show.Kind() == core.KindEpisode {
+		show = title.ShowKey
+	}
+	if a.libraries == nil || v == nil || show.Kind() != core.KindShow {
 		return false
 	}
 	libs, err := a.libraries.ListCurrent(ctx)
@@ -546,15 +552,17 @@ func (a *App) foldersList(ctx context.Context, v *core.Viewer, title *core.Title
 		if !lib.FolderOnly() || lib.Hidden || lib.RulesBroken || !frontend.SectionAllowed(v, int(lib.ID)) || !libraryPublished(ctx, lib) {
 			continue
 		}
-		if ok, err := a.catalog.TitleInFilter(ctx, libraryTitleAccessFilter(lib, title.Key), title.Key); err != nil || !ok {
-			continue
+		if title.Key != show {
+			if ok, err := a.catalog.TitleInFilter(ctx, libraryTitleAccessFilter(lib, title.Key), title.Key); err != nil || !ok {
+				continue
+			}
 		}
 		listed := libraryScopeFilter(lib, core.Filter{MaxContentRating: v.MaxContentRating})
 		if listed.Type != "" && listed.Type != core.TypeShow {
 			continue
 		}
 		listed.Type = core.TypeShow
-		if shows, err := a.catalog.LocalLibraryTitles(ctx, listed, []core.RatingKey{title.ShowKey}); err == nil && len(shows) > 0 {
+		if shows, err := a.catalog.LocalLibraryTitles(ctx, listed, []core.RatingKey{show}); err == nil && len(shows) > 0 {
 			return true
 		}
 	}
