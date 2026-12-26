@@ -610,7 +610,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			}
 			refused := errors.Is(rerr, debrid.ErrRateLimited) && !core.SourceRetryAt(rerr).IsZero()
 			if refused {
-				refusals.since = g.refused(srcpos, m.now())
+				refusals.since = g.refused(srcpos, m.now(), false)
 			}
 			refusals.limit = maxRefusalWait
 			if s.mediaBytes.Load() == 0 {
@@ -633,7 +633,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 					// ask again for the rest of one that ends early. A new one is answered
 					// with the error, so that the player isn't left without a word.
 					again = func() (time.Duration, bool) {
-						refusals.since = g.refused(srcpos, m.now())
+						refusals.since = g.refused(srcpos, m.now(), false)
 						return refusals.rests(m.now())
 					}
 					// Another copy has its bytes at other places and makes the player begin

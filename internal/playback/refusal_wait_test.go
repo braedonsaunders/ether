@@ -248,13 +248,13 @@ func TestRefusalEndsForAnAppThatAsksAgain(t *testing.T) {
 func TestRefusalOfADroppedPlaceIsOver(t *testing.T) {
 	c := newRefusal(t, 1, 2, 10*time.Millisecond)
 	c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionDirectPlay})
-	c.g.refused(199_000, c.h.clock.Now())
+	c.g.refused(199_000, c.h.clock.Now(), false)
 	if err := c.h.m.streamClient(t.Context(), io.Discard, c.s, 110_000, 30_000); err != nil || !c.alive() {
 		t.Fatalf("%v, alive=%v", err, c.alive())
 	}
 	c.h.clock.Advance(70 * time.Second)
 	until := c.h.clock.Now().Add(6 * time.Second)
-	wait, ok := (&refusalWait{limit: maxRefusalWait, since: c.g.refused(120_000, c.h.clock.Now())}).allows(c.h.clock.Now(),
+	wait, ok := (&refusalWait{limit: maxRefusalWait, since: c.g.refused(120_000, c.h.clock.Now(), false)}).allows(c.h.clock.Now(),
 		&core.SourceCooldownError{Account: "fixture", Until: until, Cause: errRefusedFixture})
 	if !ok || wait != 6*time.Second {
 		t.Fatalf("a new refusal may wait %v (%v)", wait, ok)
@@ -519,7 +519,9 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 		named  bool
 		away   time.Duration
 		goesOn bool
-	}{{"errors", false, 55 * time.Second, true}, {"a named time", true, 55 * time.Second, true}, {"errors for good", false, time.Hour, false}, {"a named time for good", true, time.Hour, false}} {
+		jumps  bool
+	}{{"errors", false, 55 * time.Second, true, false}, {"a named time", true, 55 * time.Second, true, false}, {"after a jump back", false, 55 * time.Second, true, true},
+		{"errors for good", false, time.Hour, false, false}, {"a named time for good", true, time.Hour, false, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 200_000, 100*time.Second)}, []string{"A"},
@@ -574,6 +576,10 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 						}
 					}
 				}
+				if tc.jumps {
+					// Refused further on, too, at a place that isn't played any more.
+					g.refused(1_000_000, time.Now(), true)
+				}
 				encoder()
 				if whole := bytes.Equal(film.Bytes(), expected("A", 0, 200_000)); whole != tc.goesOn {
 					t.Fatalf("%d bytes after %v", film.Len(), time.Since(began))
@@ -585,6 +591,11 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 					t.Fatalf("called failed %d times", failures.Load())
 				}
 				if tc.goesOn {
+					g.mu.Lock()
+					defer g.mu.Unlock()
+					if !g.refusal.since.IsZero() {
+						t.Fatal("the next refusal would count from this one")
+					}
 					return
 				}
 				if took := time.Since(began); took < 60*time.Second || took > 90*time.Second {

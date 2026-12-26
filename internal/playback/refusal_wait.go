@@ -56,12 +56,16 @@ type refusal struct {
 	since, last time.Time
 }
 
-// refused notes a refusal at an offset and returns when the first of them was.
-func (g *generation) refused(at int64, now time.Time) time.Time {
+// refused notes a refusal at an offset and returns when the first of them was. A player
+// reads several places at once, and the furthest counts. An encoder reads one after the
+// other: the last does, also when somebody has jumped back.
+func (g *generation) refused(at int64, now time.Time, encoder bool) time.Time {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if r := &g.refusal; r.since.IsZero() || now.Sub(r.last) > maxRefusalWait {
 		*r = refusal{at: at, since: now}
+	} else if encoder {
+		r.at = at
 	} else {
 		r.at = max(r.at, at)
 	}
@@ -215,7 +219,7 @@ func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generatio
 		}
 		outage := refusal != nil && g.outage(rerr)
 		if outage || refusal != nil && errors.Is(rerr, debrid.ErrRateLimited) {
-			refusals.since = g.refused(at, m.now())
+			refusals.since = g.refused(at, m.now(), true)
 		}
 		wait, ok := refusals.allows(m.now(), rerr)
 		if outage {
