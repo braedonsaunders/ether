@@ -180,6 +180,55 @@ func TestAStoredFilmOnADiskThatNoLongerAnswers(t *testing.T) {
 	})
 }
 
+// A player reads many pieces at once. That each of them took a while is one wait, and a
+// disk that is only slow isn't left alone for it. The same waits one after the other are.
+func TestWaitsSideBySideCountOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const took = 400 * time.Millisecond
+		for name, tc := range map[string]struct {
+			beside, times int
+			aside         bool
+		}{"at once": {8, 1, false}, "at once, twice": {8, 2, false}, "one after the other": {1, 8, true}} {
+			d := newDiskWait(func() {})
+			for range tc.times {
+				time.Sleep(took)
+				for range tc.beside {
+					d.noteWait(took, 0, diskStep)
+				}
+			}
+			if d.aside() != tc.aside {
+				t.Errorf("%s: left alone %v", name, d.aside())
+			}
+		}
+	})
+}
+
+// A player that doesn't tell where its picture is meets a disk that sleeps for ten seconds.
+// The piece that wakes it is late, and right after it the disk brings what is stored.
+func TestADiskThatWokeUpIsReadFromAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		disk, e, f, src := storedFilm(t)
+		playPaced(t, src, 0, 20*slowDiskPart, 0)
+		disk.mu.Lock()
+		disk.awake = time.Now().Add(10 * time.Second)
+		awake := disk.awake
+		disk.mu.Unlock()
+		at := int64(20)
+		for ; time.Now().Before(awake); at++ {
+			if took := playPaced(t, src, at*slowDiskPart, (at+1)*slowDiskPart, 0); took > 2*time.Second {
+				t.Errorf("a read waited %v", took)
+			}
+		}
+		before := f.total()
+		playPaced(t, src, at*slowDiskPart, src.plan.size, 0)
+		if n, most := f.total()-before, int(2*diskRestFirst.Seconds()*storedRate/slowDiskPart); n > most {
+			t.Errorf("%d of %d stored articles fetched after the disk was awake, at most %d", n, storedParts-at, most)
+		}
+		_ = src.Close()
+		_ = e.Close()
+	})
+}
+
 // A trial whose reader leaves at once says nothing about the disk. One that has no
 // answer in time does, also when the fetch beside it came first and ended it.
 func TestATrialWhoseReaderLeavesBeginsNoRest(t *testing.T) {

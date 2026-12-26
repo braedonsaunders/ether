@@ -17,12 +17,16 @@ const (
 	diskWaitMost = 15 * time.Second
 	diskSpare    = 10 * time.Second // of what the player has, kept for the fetch
 	// A disk for which players waited diskWaitSum within diskWaitWindow is left
-	// alone for diskRest, then asked again beside a fetch until it answers within
-	// diskQuick. An answer as quick as that is no wait. Neither is one behind many
-	// others from a disk that brings what is played: that disk is only busy.
+	// alone for a while, then asked again beside a fetch until it answers within
+	// diskQuick: after diskRestFirst, after diskRestLate when it brought the piece but
+	// late, as one that has just woken up does, and after diskRest when it didn't. An
+	// answer as quick as diskQuick is no wait. Neither is one behind many others from a
+	// disk that brings what is played: that disk is only busy.
 	diskWaitSum    = 3 * time.Second
 	diskWaitWindow = 30 * time.Second
 	diskRest       = 10 * time.Second
+	diskRestFirst  = 3 * time.Second
+	diskRestLate   = time.Second
 	diskQuick      = 250 * time.Millisecond
 	diskStep       = 100 * time.Millisecond // at most between two answers of such a disk
 	// diskHanging bounds the reads the disk has not answered within diskHangs.
@@ -37,7 +41,8 @@ type diskWait struct {
 	mu       sync.Mutex
 	hanging  int
 	answered int64         // pieces it brought
-	waited   time.Duration // by players, since began
+	waited   time.Duration // in which some player waited, since began
+	upTo     time.Time     // of that: how far it is counted
 	began    time.Time
 	until    time.Time     // left alone at least until then; zero while it is used
 	asking   bool          // a read beside a fetch finds out whether it answers again
@@ -51,9 +56,9 @@ func newDiskWait(wake func()) *diskWait {
 
 // rest leaves the disk alone from now on. Nobody has to read for the read-ahead to go
 // on afterwards. d.mu must be held.
-func (d *diskWait) rest() {
-	d.until = time.Now().Add(diskRest)
-	time.AfterFunc(diskRest, d.wake)
+func (d *diskWait) rest(pause time.Duration) {
+	d.until = time.Now().Add(pause)
+	time.AfterFunc(pause, d.wake)
 }
 
 // rests reports whether read-ahead to the disk has to stand still, because the player
@@ -66,7 +71,8 @@ func (d *diskWait) rests() bool {
 }
 
 // noteWait counts what a player waited, and leaves the disk alone when it was too
-// much. It reports whether it did so now.
+// much. A player reads many pieces at once: the time counts once, however many of them
+// waited in it. It reports whether it did so now.
 func (d *diskWait) noteWait(took time.Duration, answered int64, step time.Duration) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -77,12 +83,16 @@ func (d *diskWait) noteWait(took time.Duration, answered int64, step time.Durati
 	if now.Sub(d.began) > diskWaitWindow {
 		d.began, d.waited = now, 0
 	}
-	d.waited += took
+	from := now.Add(-took)
+	if from.Before(d.upTo) {
+		from = d.upTo
+	}
+	d.waited, d.upTo = d.waited+now.Sub(from), now
 	if d.waited < diskWaitSum || !d.until.IsZero() {
 		return false
 	}
 	d.waited = 0
-	d.rest()
+	d.rest(diskRestFirst)
 	close(d.left)
 	return true
 }
@@ -137,8 +147,10 @@ func (d *diskWait) read(ctx context.Context, asked, stored bool, run func() *seg
 	switch {
 	case well:
 		d.until, d.left = time.Time{}, make(chan struct{})
+	case asked && brought:
+		d.rest(diskRestLate)
 	case asked && (!quick || stored && ctx.Err() == nil):
-		d.rest()
+		d.rest(diskRest)
 	} // else it only wasn't there, or its reader left: the next one is asked for
 	d.mu.Unlock()
 	if well {
