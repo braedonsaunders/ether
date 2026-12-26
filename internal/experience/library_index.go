@@ -446,8 +446,14 @@ func (s *Service) visibleBrowseTitles(ctx context.Context, v *core.User, vis Vis
 }
 
 func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []core.Title, q frontend.ItemQuery, availabilityInSQL bool) bool {
+	return len(s.heldPageTitles(ctx, v, items, q, availabilityInSQL, true)) == len(items) && (len(items) == 0 || s.pageStateHolds(ctx, v, items, q))
+}
+
+// heldPageTitles checks each title of a page from SQL once more, all but its
+// watch state, and returns those that hold. all ends at the first that doesn't.
+func (s *Service) heldPageTitles(ctx context.Context, v *core.User, items []core.Title, q frontend.ItemQuery, availabilityInSQL, all bool) []core.Title {
 	if len(items) == 0 {
-		return true
+		return nil
 	}
 	// Check the supplied catalogue projections before reading their state.
 	// The state reader can then use the page's authorization instead of
@@ -464,17 +470,21 @@ func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []co
 		have[title.Key] = true
 	}
 	ctx = vis.PrepareLocalMovies(ctx, v, items)
+	held := make([]core.Title, 0, len(items))
 	for i := range items {
 		title := items[i]
-		if !have[title.Key] || !vis.Playable(ctx, v, &title) {
-			return false
+		ok := have[title.Key] && vis.Playable(ctx, v, &title)
+		if ok {
+			matches, err := s.matchesUserQuery(ctx, v, title, check)
+			ok = err == nil && matches
 		}
-		ok, err := s.matchesUserQuery(ctx, v, title, check)
-		if err != nil || !ok {
-			return false
+		if ok {
+			held = append(held, title)
+		} else if all {
+			break
 		}
 	}
-	return s.pageStateHolds(ctx, v, items, q)
+	return held
 }
 
 func (s *Service) browseWatchStates(ctx context.Context, v *core.User, titles []core.Title) (map[core.RatingKey]core.WatchStatus, error) {

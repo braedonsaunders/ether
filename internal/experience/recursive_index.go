@@ -314,8 +314,14 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 				return core.Page{}, true, err
 			}
 		} else if !s.indexedPageHolds(ctx, v, page.Items, check, ex.AvailabilityInSQL) {
-			// A policy race must not turn this request into a full library walk.
-			kept = nil
+			// One title that doesn't hold must not turn this request into a full
+			// library walk, nor the page into an empty one.
+			kept = s.heldPageTitles(ctx, v, page.Items, check, ex.AvailabilityInSQL, false)
+			if len(kept) > 0 && !s.pageStateHolds(ctx, v, kept, check) {
+				kept = slices.DeleteFunc(kept, func(title core.Title) bool {
+					return !s.pageStateHolds(ctx, v, []core.Title{title}, check)
+				})
+			}
 		}
 		items = append(items, kept...)
 		total += page.Total

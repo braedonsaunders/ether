@@ -324,3 +324,62 @@ func TestCustomEpisodeListingReadsOnlyAPage(t *testing.T) {
 		t.Fatalf("page=%+v err=%v", page, err)
 	}
 }
+
+// refusing holds the titles of a page that don't hold when it is checked.
+type refusing map[core.RatingKey]bool
+
+func (r refusing) Allowed(_ *core.User, title *core.Title) bool { return !r[title.Key] }
+
+// A title of a page can stop holding while the page is made. The others stay.
+func TestOneTitleDoesNotEmptyThePage(t *testing.T) {
+	v := &core.User{ID: 5}
+	var stored []core.Title
+	for id := range int64(6) {
+		stored = append(stored, core.Title{Key: core.ShowKey(id + 1), Type: core.TypeShow, Title: "Series"})
+	}
+	refused := refusing{}
+	calls := 0
+	s := &Service{d: ServiceDeps{
+		Active:     func(context.Context, int64) (*core.User, error) { return v, nil },
+		Libraries:  []Library{{ID: 2, Type: core.TypeShow}},
+		Visibility: Visibility{Policy: refused, SectionFor: func(core.MediaType) (int, bool) { return 2, true }},
+		Browse: func(context.Context, core.BrowseQuery) (core.Page, error) {
+			calls++
+			return core.Page{Items: slices.Clone(stored), Total: 6, TotalExact: true}, nil
+		},
+		PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+			return LibraryPageExclusions{AvailabilityInSQL: true}
+		},
+		ParentTitles: func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) { return nil, nil },
+		StoredEpisodes: StoredEpisodeDeps{
+			Page:       func(context.Context, core.Filter, core.RatingKey, int) ([]core.Title, error) { return nil, nil },
+			Count:      func(context.Context, core.Filter) (int, error) { return 0, nil },
+			Unranked:   func(context.Context) (bool, error) { return true, nil },
+			Customized: func(context.Context, *core.User) (bool, error) { return false, nil },
+		},
+	}}
+	q := frontend.ItemQuery{Recursive: true, MediaBrowserTypes: true, Types: []core.MediaType{core.TypeShow}, Sort: core.SortTitle, Limit: 50}
+	for _, away := range [][]int{nil, {2}, {0, 5}, {0, 1, 2, 3, 4, 5}} {
+		clear(refused)
+		var want []core.RatingKey
+		for i, title := range stored {
+			if slices.Contains(away, i) {
+				refused[title.Key] = true
+			} else {
+				want = append(want, title.Key)
+			}
+		}
+		calls = 0
+		page, ok, err := s.indexedRecursivePage(t.Context(), v, &s.d.Libraries[0], q)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		var got []core.RatingKey
+		for _, title := range page.Items {
+			got = append(got, title.Key)
+		}
+		if !slices.Equal(got, want) || calls != 1 || page.TotalExact != (len(away) == 0) {
+			t.Errorf("without %v: %v in %d reads (exact %t), want %v in one", away, got, calls, page.TotalExact, want)
+		}
+	}
+}
