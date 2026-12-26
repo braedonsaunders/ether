@@ -482,6 +482,10 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 			proc.Stop()
 			return p.ctx.Err()
 		case <-deadline:
+			if inputRefused(s.req.InputLease) {
+				deadline = time.After(time.Second)
+				continue
+			}
 			deadline = nil
 			p.mu.Lock()
 			empty := p.written == 0

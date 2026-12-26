@@ -28,6 +28,7 @@ type encoderInputScope struct {
 	written                  atomic.Int64
 	pendingWrites            atomic.Int32
 	waitingForData           atomic.Int32
+	refusal                  encoderRefusal
 	manager                  *Manager
 	session                  *session
 	source                   *sourceLifetime
@@ -138,7 +139,13 @@ func (s *encoderInputScope) EncoderInputWritten() int64 { return s.written.Load(
 // EncoderInputWaitingForData reports a scoped response waiting for its
 // producer. A concurrent response blocked on writing still has bytes ready.
 func (s *encoderInputScope) EncoderInputWaitingForData() bool {
-	return s.waitingForData.Load() > 0 && s.pendingWrites.Load() == 0
+	return (s.waitingForData.Load() > 0 || s.refusal.waits(time.Now())) && s.pendingWrites.Load() == 0
+}
+
+// EncoderInputRefused reports that the encoder gets nothing because the source's server
+// refuses and Ether waits for it, for a limited time.
+func (s *encoderInputScope) EncoderInputRefused() bool {
+	return s.refusal.waits(time.Now()) && s.pendingWrites.Load() == 0
 }
 
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }

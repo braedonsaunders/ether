@@ -120,6 +120,12 @@ func (w *runWatchdog) check(s *Session, r *run) {
 		}
 		return
 	}
+	if inputRefused(r.inputWait) {
+		// The source's server refuses and the input waits for it. A new encoder would
+		// get no more, and the wait has its own end.
+		w.at = now
+		return
+	}
 	// A subtitle request waiting on this run is a client waiting too.
 	waiting := decodeFlowing || len(s.inflight) > 0 || s.subtitleDemandLocked(r.track) >= r.next()
 	if w.at.IsZero() || !waiting || r.paused || progress.Frame > w.frame || (!decodeFlowing && progress.OutTime > w.out) || r.produced > w.segments {
@@ -151,6 +157,12 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	coolDownWatchdogDevice(r)
 	r.proc = failedProc{Process: r.proc, err: err}
 	stop = r.proc
+}
+
+// inputRefused reports an encoder input that waits for a refusing server.
+func inputRefused(lease any) bool {
+	input, ok := lease.(interface{ EncoderInputRefused() bool })
+	return ok && input.EncoderInputRefused()
 }
 
 // A timeout can come from the input, muxer or host. Keep the watchdog's

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -150,8 +151,8 @@ func TestRefusalWaitsHaveAnEnd(t *testing.T) {
 		{"5 s named, always", maxRefusalWait, time.Hour, 5 * time.Second, 0, false, 16, 3},
 		{"at once, always", maxRefusalWait, time.Hour, 0, 0, false, 19, 3},
 		{"slow looks count too", maxRefusalWait, time.Hour, 5 * time.Second, 20 * time.Second, false, 6, 3},
-		{"a converter", maxEncoderRefusalWait, time.Hour, 5 * time.Second, 0, false, 6, 1},
-		{"a converter without a time", maxEncoderRefusalWait, time.Hour, unnamed, 0, false, 1, 0},
+		{"a converter", maxEncoderSilence, time.Hour, 5 * time.Second, 0, false, 6, 1},
+		{"a converter without a time", maxEncoderSilence, time.Hour, unnamed, 0, false, 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			began := time.Unix(1e9, 0)
@@ -415,6 +416,66 @@ func TestEncoderInputOutlastsRefusal(t *testing.T) {
 			}
 			if tc.whole && (!ok || state.InputFailure != "") || !tc.whole && ok && state.InputFailure == "" {
 				t.Fatalf("session %v, failure %q", ok, state.InputFailure)
+			}
+		})
+	}
+}
+
+// FFmpeg gives up after 30 seconds of silence and asks again for the rest, twice. A
+// refusal of nearly a minute spans three of its requests, and meanwhile its watchers know
+// why nothing comes. A server that goes on refusing ends the film.
+func TestEncoderInputOutlastsALongRefusal(t *testing.T) {
+	for _, goesOn := range []bool{true, false} {
+		t.Run(fmt.Sprint(goesOn), func(t *testing.T) {
+			c := newRefusal(t, 1, 2, 60*time.Millisecond)
+			c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionTranscode})
+			c.h.m.encoderSilence = 25 * time.Millisecond
+			c.s.mediaBytes.Store(1)
+			c.s.sources = newSourceLifetime(1, "plex", "refused")
+			scope := inputLease(t, c.h.m, c.s.id, c.s.sources)
+			if err := scope.ClaimInput(func(error) {}); err != nil {
+				t.Fatal(err)
+			}
+			input := c.h.m.urlFor(c.g)
+			headers, err := scope.HeadersForInput(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := int64(100_000)
+			ask := func() string {
+				r := httptest.NewRequest(http.MethodGet, input, nil)
+				r.SetPathValue("session", c.s.id)
+				r.SetPathValue("token", c.g.token)
+				r.Header.Set("Range", fmt.Sprintf("bytes=%d-", at))
+				for name, value := range headers {
+					r.Header.Set(name, value)
+				}
+				w := httptest.NewRecorder()
+				c.h.m.serveLoopback(w, r)
+				return w.Body.String()
+			}
+			for i := range 2 {
+				at += int64(len(ask()))
+				state, ok := c.h.m.Session(c.s.id)
+				if at > 120_000 || !ok || state.InputFailure != "" || !scope.EncoderInputRefused() {
+					t.Fatalf("request %d: at %d, session %v %q, waits=%v", i+1, at, ok, state.InputFailure, scope.EncoderInputRefused())
+				}
+			}
+			if !goesOn {
+				// A minute later it still refuses.
+				c.h.clock.Advance(70 * time.Second)
+				src := c.g.src.(refusingSource)
+				src.left.Store(1000)
+				src.until = func() time.Time { return c.h.clock.Now().Add(30 * time.Second) }
+				c.g.src = src
+				ask()
+				if state, ok := c.h.m.Session(c.s.id); ok && state.InputFailure == "" || scope.EncoderInputRefused() {
+					t.Fatalf("session %v goes on, waits=%v", ok, scope.EncoderInputRefused())
+				}
+				return
+			}
+			if body := ask(); body != string(expected("A", at, 200_000-at)) || c.refused.Load() != 2 || scope.EncoderInputRefused() {
+				t.Fatalf("the third request got %d bytes after %d refusals", len(body), c.refused.Load())
 			}
 		})
 	}

@@ -883,13 +883,20 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			input = reader
 			guardDone = watchHTTPDecode(proc, reader, corruption, trackDecodeInput(spec.Input, lease), timeout, stderr)
 		} else if timeout > 0 {
+			first := make(chan struct{})
 			timer = time.AfterFunc(timeout, func() {
+				<-first // timer is set
+				if !started.Load() && inputRefused(lease) {
+					timer.Reset(time.Second)
+					return
+				}
 				if !started.Load() {
 					coolDownHardwareProcess(proc)
 					_ = pr.CloseWithError(errors.New("transcode: HTTP startup stalled"))
 					proc.Stop()
 				}
 			})
+			close(first)
 		}
 		buf := make([]byte, 32*1024)
 		n, readErr := input.Read(buf)

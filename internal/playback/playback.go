@@ -413,6 +413,7 @@ type Manager struct {
 	namesakeEpisodes    *lru.Cache[core.RatingKey, namesakeEpisodeAnswer]   // cached same-name episode runtimes (namesake.go)
 	confirmedEpisodes   *lru.Cache[core.RatingKey, confirmedEpisodeRuntime] // episodes whose catalogue length another copy confirmed (namesake.go)
 	probedRuntimes      map[core.RatingKey]probedRuntime                    // probed runtimes overriding stale metadata (namesake.go)
+	encoderSilence      time.Duration                                       // maxEncoderSilence, shorter in tests
 	episodeRuntimes     map[core.RatingKey]episodeRuntimeObservation
 
 	pinReconcileMu sync.Mutex // serializes reconciliation through resume and payload cleanup
