@@ -43,13 +43,32 @@ func (c *Catalog) CountLibraryBrowse(ctx context.Context, f core.Filter) (int, e
 		if err != nil {
 			return 0, err
 		}
-		where = strings.Join(conditions, " AND ")
 	} else if from == "catalog_titles t" && f.IncludeKeys == nil {
 		from += c.indexedBy(keysetIndex)
 	}
+	conditions, args, done, err := c.countGivesWay(ctx, conditions, args)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	where = strings.Join(conditions, " AND ")
 	var count int
 	err = store.ScanRead(ctx, c.metadataReader(ctx), "SELECT COUNT(*) FROM "+from+" WHERE "+where, append(sourceArgs, args...), &count)
 	return count, err
+}
+
+// countGivesWay lets a count that its page has left behind stand back, row by row,
+// while anybody waits for a page.
+func (c *Catalog) countGivesWay(ctx context.Context, conditions []string, args []any) ([]string, []any, func(), error) {
+	waiting := core.CountBehindPage(ctx)
+	if waiting == nil {
+		return conditions, args, func() {}, nil
+	}
+	condition, id, done, err := store.LongRead(store.WithClientWaiting(ctx, waiting), c.db)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return append(slices.Clip(conditions), condition), append(slices.Clip(args), id), done, nil
 }
 
 // countLabelledLibrary reads the live label grants and the admitted titles in
@@ -64,6 +83,11 @@ func (c *Catalog) countLabelledLibrary(ctx context.Context, f core.Filter, cfg c
 	if err != nil {
 		return 0, err
 	}
+	conditions, args, done, err := c.countGivesWay(ctx, conditions, args)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	if dialect == store.SQLite && f.Type == core.TypeMovie && len(allowLabels) > 0 {
 		scope := c.sqliteMovieLabelScope(labelFilter, strings.Join(conditions, " AND "), args, now)
 		return scope.count(ctx, c.metadataReader(ctx))
