@@ -214,3 +214,51 @@ func TestFirstHomeOnASlowDiskLooksFurtherForAViewerWithLimits(t *testing.T) {
 		})
 	}
 }
+
+// The first row is made ready alone, so that it goes out however slow the disk is. The
+// others come three at a time, and what isn't ready in time is left out.
+func TestFirstHomeOnAVerySlowDiskShowsWhatIsReady(t *testing.T) {
+	for _, tc := range []struct {
+		each time.Duration // to make one row ready
+		want string
+	}{
+		{time.Second, "continue row0 row1 row2 row3 row4 row5 row6 row7"},
+		{2500 * time.Millisecond, "continue row0 row1 row2"},
+		{4 * time.Second, "continue"},
+		{12 * time.Second, "continue"},
+	} {
+		t.Run(tc.each.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture()
+				defer f.srv.Close()
+				pr := &Request{User: &ownerUser}
+				start := time.Now()
+				steps := &homeSteps{c: newHomeCache(), work: &homeWork{waiting: 1, first: true}, started: start, end: start.Add(homeCutAfter), shown: 9}
+				steps.front.Store(true)
+				ctx := context.WithValue(withRequest(t.Context(), pr), homePluginReadKey{}, &atomic.Bool{})
+				ctx = context.WithValue(ctx, homeStepsKey{}, steps)
+				places := []homePagePlace{{"continue", -1, "home.continue"}}
+				for i := range 8 {
+					id := fmt.Sprint("row", i)
+					places = append(places, homePagePlace{id, i, id})
+				}
+				rows := f.srv.paintHomeRows(ctx, pr, 0, make([]hubRender, len(places)), homeRowGroups(ctx, places), func(ctx context.Context, i int) hubRender {
+					select {
+					case <-time.After(tc.each):
+					case <-ctx.Done():
+					}
+					return hubRender{paint: func(context.Context) model.Hub { return model.Hub{HubIdentifier: places[i].row} }}
+				})
+				var got []string
+				for _, row := range rows {
+					if row.HubIdentifier != "" {
+						got = append(got, row.HubIdentifier)
+					}
+				}
+				if shown, took := strings.Join(got, " "), time.Since(start); shown != tc.want || took > homeCutAfter+time.Second {
+					t.Errorf("%s after %s, want %s", shown, took, tc.want)
+				}
+			})
+		})
+	}
+}

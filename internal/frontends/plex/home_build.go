@@ -291,6 +291,9 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 	var lateSince time.Time      // since when only late rows are waited for
 	var lacks []string           // what they are
 	over, pause := due == nil, homeRowsPause
+	// Whoever asks again while the whole screen is made behind its first rows gets those
+	// again. Nobody waits long for the rest.
+	soon, enough := time.After(homeRowsWithin), false
 	for {
 		work = s.homeWork(r, shape, rev, hard)
 		if work == nil {
@@ -312,7 +315,7 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 				ready = checked
 			}
 			var parted <-chan struct{} // likewise
-			if work != outdated && (over || !looked && last == nil && short == nil) {
+			if work != outdated && (over || (enough || !looked) && last == nil && short == nil) {
 				parted = work.parted
 			}
 			select {
@@ -326,7 +329,7 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 				broken = broken || work.b.partial && last != nil && !last.partial && !changedAny(changedHomeInputs(last.hard, hard, false), ownHomeInputs)
 				break wait
 			case <-parted:
-				if looked = true; !over && !work.allRows {
+				if looked = true; !over && !enough && !work.allRows {
 					continue
 				}
 				part = work.part
@@ -344,6 +347,8 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 				}
 			case <-late:
 				break wait
+			case <-soon:
+				soon, enough = nil, true
 			case <-ask:
 				ask, checked = nil, s.checkHome(r, last, hard)
 			case <-patience:

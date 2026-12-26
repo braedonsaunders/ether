@@ -226,7 +226,7 @@ func (s *Server) paintHomeRows(ctx context.Context, pr *Request, above int, page
 func (s *Server) paintHomeRowsOnce(ctx context.Context, pr *Request, above int, pages []hubRender, groups [][]int, prepare func(context.Context, int) hubRender) []model.Hub {
 	rows := make([]model.Hub, len(pages))
 	apart := homePaintsApart(ctx) // the first rows by themselves
-	shown := homeFrontRows(ctx)
+	front, shown := homeFrontOf(ctx)
 	for next := 0; next < len(groups); {
 		first := next
 		upTo := len(groups)
@@ -237,7 +237,8 @@ func (s *Server) paintHomeRowsOnce(ctx context.Context, pr *Request, above int, 
 			}
 		}
 		part, done := ctx, func() bool { return true }
-		if above > 0 || first >= homeRowsAlways {
+		something := front && paintedGroups(rows, groups[:first]) > 0
+		if above > 0 || first >= homeRowsAlways || something {
 			var ok bool
 			if part, done, ok = homePart(ctx); !ok {
 				return rows
@@ -251,7 +252,7 @@ func (s *Server) paintHomeRowsOnce(ctx context.Context, pr *Request, above int, 
 				groups = groups[:next]
 				break
 			}
-			if next-first >= homeRowsAlways && (homeIsSlow(ctx) || above+first == 0 && apart) || next >= upTo {
+			if next-first >= homeRowsAlways && (homeIsSlow(ctx) || above+first == 0 && apart) || front && (!something && next > first || next-first >= homeFrontAtOnce) || next >= upTo {
 				break // paint what there is before the time is up
 			}
 			var row *homeLateRow
@@ -285,17 +286,25 @@ func (s *Server) paintHomeRowsOnce(ctx context.Context, pr *Request, above int, 
 		for n, row := range painted {
 			rows[at[n]], pages[at[n]] = row, chunk[n]
 		}
-		homeRowsPainted(ctx)
+		if !front || paintedGroups(rows, groups[:next]) > 0 {
+			homeRowsPainted(ctx)
+		}
 	}
 	return rows
 }
 
-// homeFrontRows is how many rows homeFrontOrder has found on the page, or 0.
-func homeFrontRows(ctx context.Context) int {
+// homeFrontAtOnce is how many rows of homeFront are made ready together once there is one,
+// which is Continue Watching if that has anything. That one is made ready alone and may take
+// as long as it needs. Of the others is lost what is not done when the time is up.
+const homeFrontAtOnce = 3
+
+// homeFrontOf reports whether this is a screen of homeFront, and how many rows the page
+// takes, 0 when that isn't known.
+func homeFrontOf(ctx context.Context) (front bool, shown int) {
 	if steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps); steps != nil && steps.front.Load() {
-		return steps.shown
+		return true, steps.shown
 	}
-	return 0
+	return false, 0
 }
 
 // homeFront decides whether a screen gets only the rows that the page will show, in their
@@ -345,7 +354,7 @@ func homeFrontPage(ctx context.Context, h frontend.Hub, count, n int, prepare fu
 // widenHomeRows fills the rows of homeFront that have few cards left, all at once, while
 // there is time. rows and pages belong together.
 func (s *Server) widenHomeRows(ctx context.Context, pr *Request, rows []model.Hub, pages []hubRender) {
-	for homeFrontRows(ctx) > 0 {
+	for {
 		var at []int
 		for i, page := range pages {
 			if page.wider != nil && len(rows[i].Metadata) < page.least {
@@ -377,7 +386,7 @@ func (s *Server) widenHomeRows(ctx context.Context, pr *Request, rows []model.Hu
 
 // homeFrontCandidates are the cards that homeFront needs of the rows the page will show.
 func homeFrontCandidates(ctx context.Context, count int, places []homePagePlace, specs []frontend.Hub) (candidates []frontend.Title) {
-	shown := homeFrontRows(ctx)
+	_, shown := homeFrontOf(ctx)
 	for i, place := range places {
 		if shown == 0 || place.rank < shown {
 			candidates = append(candidates, hubCandidates(homeFrontHub(specs[i], count+homeFrontSpare))...)

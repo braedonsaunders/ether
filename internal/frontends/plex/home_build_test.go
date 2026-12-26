@@ -827,8 +827,9 @@ func (h *homeBuildFixture) slowHome(t *testing.T, limit time.Duration, note ...f
 	return rows, w.Header(), took
 }
 
-// A Home that takes long shows its first rows in time. The rest is there at one
-// of the next openings, and the first rows are never taken for the whole.
+// A Home that takes long shows its first rows in time. Whoever opens it again while the
+// rest is made gets them soon, without a build of its own. The rest is there at one of the
+// next openings, and the first rows are never taken for the whole.
 func TestSlowHomeShowsItsFirstRowsInTime(t *testing.T) {
 	const limit = 15 * time.Second
 	synctest.Test(t, func(t *testing.T) {
@@ -843,10 +844,10 @@ func TestSlowHomeShowsItsFirstRowsInTime(t *testing.T) {
 			t.Fatal("the first rows were stored")
 		}
 		time.Sleep(5 * time.Second)
-		if rows, _, took := h.slowHome(t, limit); rows != 7 || took != homeCutAfter {
+		if rows, _, took := h.slowHome(t, limit); rows != 7 || took != homeRowsWithin {
 			t.Fatalf("while the rest is built: %d rows after %s", rows, took)
 		}
-		time.Sleep(5 * time.Second)
+		time.Sleep(homeCutAfter)
 		if rows, header, took := h.slowHome(t, limit); rows != 10 || took != 0 || header.Get("X-Ether-Home-Partial") != "" || h.builds.Load() != 2 {
 			t.Fatalf("afterwards: %d rows after %s, %d builds, %v", rows, took, h.builds.Load(), header)
 		}
