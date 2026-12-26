@@ -269,9 +269,8 @@ func (c *Catalog) seasonsFromStoredEpisodes(ctx context.Context, show core.Title
 		FROM catalog_titles AS ep` + c.indexedBy("catalog_titles_show") + `
 		WHERE ep.show_key=? AND ep.type='episode' AND ep.key<5000000000000000 AND ep.adult=0
 		AND ep.season>=0 AND ep.season<1000 AND ` + c.orPlaybackPin(ctx, "ep", "(ep.release_known=1 AND ep.released_ts<=?)") + `
-		AND NOT EXISTS (SELECT 1 FROM catalog_titles s WHERE s.show_key=ep.show_key AND s.season=ep.season AND s.type='season')
-		AND ` + c.canonicalHeaderlessEpisodeMembership("ep", "?")
-	args := []any{now.Unix(), show.Key, now.Unix(), show.Key}
+		AND NOT EXISTS (SELECT 1 FROM catalog_titles s WHERE s.show_key=ep.show_key AND s.season=ep.season AND s.type='season')`
+	args := []any{now.Unix(), show.Key, now.Unix()}
 	if season != nil {
 		query += ` AND ep.season=?`
 		args = append(args, *season)

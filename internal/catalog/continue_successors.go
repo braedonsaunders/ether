@@ -255,7 +255,6 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 			SELECT regular.key FROM state_continue_watch_candidates w
 			JOIN catalog_titles regular ON regular.key=w.rating_key
 			WHERE w.user_id=clock.uid AND w.series=r.show_key AND regular.season>0 AND regular.episode>0
-			  AND (r.provider<>'' OR ` + c.canonicalEpisodeMembership("regular", "regular.show_key") + `)
 			ORDER BY w.stamp DESC,w.source_id DESC LIMIT 1) END AS regular_key
 		FROM requested r CROSS JOIN clock
 	), anchors AS (
@@ -271,7 +270,6 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 			FROM catalog_titles t` + c.indexedBy("catalog_titles_show") + `
 			WHERE t.type='episode' AND t.show_key=a.show_key AND t.season>0 AND t.episode>0
 			  AND (t.season,t.episode)>(CASE WHEN a.season>0 THEN a.season ELSE 0 END, CASE WHEN a.season>0 THEN a.episode ELSE 0 END)
-			  AND ` + c.canonicalEpisodeMembership("t", "a.show_key") + `
 			  ` + watched + `
 			ORDER BY t.season,t.episode LIMIT 8
 		  ) candidates WHERE adult=0 AND release_known=1 AND released_ts<=clock.now_ts` + canonicalLimit + `

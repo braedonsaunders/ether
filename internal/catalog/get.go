@@ -1657,12 +1657,11 @@ func showEpisodesPending(ctx context.Context, key core.RatingKey) error {
 	return core.ErrDetailPending
 }
 
-// Read episodes in the canonical season membership, including Specials and
-// headerless episodes from incomplete mirrors. queryTitles applies release gates.
+// Read all canonical episodes, including Specials and episodes whose season has no
+// row. queryTitles applies the regular release gates.
 func (c *Catalog) storedShowEpisodes(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
-	items, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles ep`+c.indexedBy("catalog_titles_show")+
-		` WHERE type='episode' AND key<5000000000000000 AND show_key=? AND `+c.canonicalEpisodeMembership("ep", "?")+
-		` ORDER BY season ASC, episode ASC`, key, key)
+	items, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+
+		` WHERE type='episode' AND key<5000000000000000 AND show_key=? ORDER BY season ASC, episode ASC`, key)
 	if items == nil && err == nil {
 		items = []core.Title{}
 	}
