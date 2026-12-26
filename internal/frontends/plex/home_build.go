@@ -183,13 +183,16 @@ type homeWork struct {
 	cancel  context.CancelFunc
 	viewer  int64
 	small   bool      // Continue Watching alone: a person never waits for a place for it
+	first   bool      // there is no older screen to show meanwhile
 	waiting int       // guarded by homeCache.mu
 	until   time.Time // likewise: when the last of its clients gives up
 
-	// part is the first rows of a screen that takes long. It is written before
-	// parted closes, and never stored.
-	part   *homeResult
-	parted chan struct{}
+	// part is the first rows of a screen that takes long, or with allRows all of them
+	// with the cards that are shown (homeFront). It is written before parted closes, and
+	// never stored.
+	part    *homeResult
+	allRows bool
+	parted  chan struct{}
 
 	homeResult // written before done closes
 	took       time.Duration
@@ -294,7 +297,7 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 			writeHTTPError(w, http.StatusServiceUnavailable) // closing
 			return
 		}
-		waited := true // since before the first rows were ready
+		waited, looked := true, false // since before the first rows were ready; whether they are all
 		select {
 		case <-work.parted:
 			waited = false
@@ -309,7 +312,7 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 				ready = checked
 			}
 			var parted <-chan struct{} // likewise
-			if over && work != outdated {
+			if work != outdated && (over || !looked && last == nil && short == nil) {
 				parted = work.parted
 			}
 			select {
@@ -323,6 +326,9 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 				broken = broken || work.b.partial && last != nil && !last.partial && !changedAny(changedHomeInputs(last.hard, hard, false), ownHomeInputs)
 				break wait
 			case <-parted:
+				if looked = true; !over && !work.allRows {
+					continue
+				}
 				part = work.part
 				break wait
 			case <-due:
@@ -642,7 +648,7 @@ func (s *Server) homeWork(r *http.Request, shape homeShape, rev frontend.HomeRev
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), homeMaxStale)
 	ctx = perftrace.WithRequest(reqmemo.With(withRequest(ctx, &pr)), nil)
-	work := &homeWork{hard: hard, cancel: cancel, viewer: pr.User.ID, small: shape.route == continueHomeRoute, waiting: 1, until: until, parted: make(chan struct{}), done: make(chan struct{}),
+	work := &homeWork{hard: hard, cancel: cancel, viewer: pr.User.ID, small: shape.route == continueHomeRoute, first: shape.last == nil, waiting: 1, until: until, parted: make(chan struct{}), done: make(chan struct{}),
 		homeResult: homeResult{submitRatings: func() {}}}
 	c.builds[shape.key] = work
 	c.generation++
@@ -792,6 +798,8 @@ type homeSteps struct {
 	started, end time.Time   // no end: the whole screen
 	painted      atomic.Bool // the first rows
 	cut          atomic.Bool
+	front        atomic.Bool // homeFront
+	shown        int         // then: how many rows the page takes (homeFrontOrder)
 }
 
 // partEnd is when the reads of a part that begins now end. A part begins before the
@@ -965,6 +973,19 @@ func homePaintsApart(ctx context.Context) bool {
 	return ok && !steps.end.IsZero() && time.Since(steps.started) > homeFirstRowsApart
 }
 
+// homeFront reports a screen that somebody waits for with nothing to look at meanwhile, on
+// a disk that is slow. It gets the rows that the page will show, in their order, and of
+// each only the cards that are shown. The whole one, which chooses among all rows and up to
+// fifty cards of each, is made behind it.
+func homeFront(ctx context.Context) bool {
+	steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps)
+	if steps == nil || !steps.work.first || !homePaintsApart(ctx) {
+		return false
+	}
+	steps.front.Store(true)
+	return true
+}
+
 func (s *Server) runHomeWork(ctx context.Context, work *homeWork, entry homeEntry, rev frontend.HomeRevision) {
 	c := s.homeCache()
 	started := time.Now()
@@ -1004,12 +1025,12 @@ func (s *Server) runHomeWork(ctx context.Context, work *homeWork, entry homeEntr
 	begun := time.Now()
 	first := &homeSteps{c: c, work: work, clock: clock, started: begun, end: c.cutAt(work, begun)}
 	result := s.homePass(context.WithValue(ctx, homeStepsKey{}, first), entry, rev)
-	if !first.cut.Load() || result.revoked || errors.Join(result.err, result.b.err) != nil {
+	if !first.cut.Load() && !first.front.Load() || result.revoked || errors.Join(result.err, result.b.err) != nil {
 		work.homeResult = result
 		return
 	}
 	if len(result.b.mc.Hub) > 0 {
-		work.part = &result
+		work.part, work.allRows = &result, !first.cut.Load()
 		close(work.parted)
 	}
 	s.log.Info("Plex Home takes long, the first rows were shown", "route", entry.route, "rows", len(result.b.mc.Hub), "took", time.Since(started).Round(time.Millisecond))
@@ -1034,7 +1055,7 @@ func (s *Server) homePass(ctx context.Context, entry homeEntry, rev frontend.Hom
 	r := entry.tmpl.WithContext(buildCtx)
 	b := s.buildHomeScreen(r, entry.build)
 	steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps)
-	cut := steps != nil && steps.cut.Load()
+	cut := steps != nil && (steps.cut.Load() || steps.front.Load())
 	b.partial = b.partial || cut || expiry.Unread()
 	work.b, work.versionErr = b, pr.versionErr
 	work.unread = expiry.Unread() || b.outcome == homeFailed
@@ -1077,7 +1098,7 @@ func (s *Server) homePass(ctx context.Context, entry homeEntry, rev frontend.Hom
 			e.layoutRows = names
 		}
 	}
-	s.collectHomeEntryFacts(r, b, e)
+	s.collectHomeEntryFacts(r, b, e, !cut)
 	work.e = e
 	// A stored screen is compared with the viewer's stamp whenever it is served.
 	// The clients that wait for this one compared theirs before it was built.

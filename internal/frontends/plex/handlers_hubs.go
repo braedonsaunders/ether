@@ -1391,6 +1391,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		places = append(places, homePagePlace{strconv.Itoa(i), i, spec.ID})
 		ids = append(ids, spec.ID)
 	}
+	front := false
 	prepare := func(ctx context.Context, i int) hubRender {
 		if i < len(progress) {
 			return s.prepareHomeHub(ctx, pr, progress[i], hubCtx{}, vis)
@@ -1401,6 +1402,9 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		window := hubCtx{}
 		if spec.Key != 0 {
 			window.visible = candidateCount
+		}
+		if front {
+			window.visible = count
 		}
 		return s.prepareHomeHub(ctx, pr, spec, window, vis)
 	}
@@ -1498,6 +1502,13 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		if live, liveRead, err = s.liveHomeFirst(ctx, r, count); err != nil {
 			return homeBuild{mc: mc, err: err}
 		}
+	}
+	if front = homeFront(ctx); front {
+		rows := make([]frontend.Hub, 0, len(places))
+		for _, spec := range slices.Concat(progress, specs) {
+			rows = append(rows, spec.Hub)
+		}
+		places = s.homeFrontOrder(ctx, pr, count, places, rows)
 	}
 	paintedRows := s.paintHomeRows(ctx, pr, 0, pages, homeRowGroups(ctx, places), prepare)
 	if wholeHome(ctx) {

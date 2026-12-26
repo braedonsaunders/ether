@@ -1009,12 +1009,19 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	var places []homePagePlace
 	preparePages := map[int]func(context.Context) hubRender{}
 	var candidates []frontend.Title
+	front, queued := false, map[int]frontend.Hub{}
 	queuePage := func(spec hubSpec, hc hubCtx, vis frontend.Visibility, place homePagePlace) {
 		places = append(places, place)
+		queued[len(pages)] = spec.Hub
 		if !spec.membershipChecked && len(spec.Collections) == 0 {
 			candidates = append(candidates, spec.Items...)
 		}
-		preparePages[len(pages)] = func(ctx context.Context) hubRender { return s.prepareHomeHub(ctx, pr, spec, hc, vis) }
+		preparePages[len(pages)] = func(ctx context.Context) hubRender {
+			if front && hc.visible > count {
+				hc.visible = count
+			}
+			return s.prepareHomeHub(ctx, pr, spec, hc, vis)
+		}
 		pages = append(pages, hubRender{})
 	}
 	var pluginErr error
@@ -1527,6 +1534,13 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			pluginErr = ctx.Err()
 		}
 		return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache}
+	}
+	if front = homeFront(ctx); front && composed {
+		rows := make([]frontend.Hub, len(places))
+		for i := range rows {
+			rows[i] = queued[i]
+		}
+		places = s.homeFrontOrder(ctx, pr, count, places, rows)
 	}
 	groups := homeRowGroups(ctx, places)
 	painted := s.paintHomeRows(ctx, pr, 0, pages, groups, func(ctx context.Context, i int) hubRender { return preparePages[i](ctx) })

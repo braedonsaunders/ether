@@ -361,9 +361,13 @@ func (s *Server) prepareHomeEntry(r *http.Request, b homeBuild, e homeEntry) (*h
 	return &e, nil
 }
 
-func (s *Server) collectHomeEntryFacts(r *http.Request, b homeBuild, e *homeEntry) {
+// collectHomeEntryFacts notes what is on a screen: for its cards that are played or seen,
+// and if it is kept, for the checks before it is shown again.
+func (s *Server) collectHomeEntryFacts(r *http.Request, b homeBuild, e *homeEntry, kept bool) {
 	e.impressions = s.impressionHubs(FromContext(r.Context()), b.mc.Hub, b.served)
-	e.shows = s.collectHomeShows(reqmemo.Detach(r.Context()), FromContext(r.Context()).User, b.mc, b.served, e.hard.titles != "")
+	if kept {
+		e.shows = s.collectHomeShows(reqmemo.Detach(r.Context()), FromContext(r.Context()).User, b.mc, b.served, e.hard.titles != "")
+	}
 	e.warm, _ = firstBrowseWarmKey(b.mc.Hub)
 }
 

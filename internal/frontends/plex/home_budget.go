@@ -220,8 +220,16 @@ const (
 func (s *Server) paintHomeRows(ctx context.Context, pr *Request, above int, pages []hubRender, groups [][]int, prepare func(context.Context, int) hubRender) []model.Hub {
 	rows := make([]model.Hub, len(pages))
 	apart := homePaintsApart(ctx) // the first rows by themselves
+	shown := homeFrontRows(ctx)
 	for next := 0; next < len(groups); {
 		first := next
+		upTo := len(groups)
+		if shown > 0 {
+			// The page would leave the others out, but for as many as had nothing to show.
+			if upTo = max(shown, first+shown-paintedGroups(rows, groups[:first])); upTo <= first {
+				return rows
+			}
+		}
 		part, done := ctx, func() bool { return true }
 		if above > 0 || first >= homeRowsAlways {
 			var ok bool
@@ -237,7 +245,7 @@ func (s *Server) paintHomeRows(ctx context.Context, pr *Request, above int, page
 				groups = groups[:next]
 				break
 			}
-			if next-first >= homeRowsAlways && (homeIsSlow(ctx) || above+first == 0 && apart) {
+			if next-first >= homeRowsAlways && (homeIsSlow(ctx) || above+first == 0 && apart) || next >= upTo {
 				break // paint what there is before the time is up
 			}
 			var row *homeLateRow
@@ -274,6 +282,58 @@ func (s *Server) paintHomeRows(ctx context.Context, pr *Request, above int, page
 		homeRowsPainted(ctx)
 	}
 	return rows
+}
+
+// homeFrontRows is how many rows homeFrontOrder has found on the page, or 0.
+func homeFrontRows(ctx context.Context) int {
+	if steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps); steps != nil && steps.front.Load() {
+		return steps.shown
+	}
+	return 0
+}
+
+// homeFrontOrder ranks the rows as the page will show them, and those last that it leaves
+// out. Only the page knows, and it is asked with the candidates, before any card is
+// painted. specs are the rows of places.
+func (s *Server) homeFrontOrder(ctx context.Context, pr *Request, count int, places []homePagePlace, specs []frontend.Hub) []homePagePlace {
+	source, ok := s.recommender().(frontend.NeutralHomeLayoutSource)
+	steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps)
+	if !ok || steps == nil {
+		return places
+	}
+	hc := s.hubContext(pr, 0)
+	var rows []frontend.NeutralHomeRow
+	seen := map[string]bool{}
+	for i, place := range places {
+		if hub := specs[i]; place.rank >= 0 && place.id != "" && !seen[place.id] {
+			seen[place.id] = true
+			rows = append(rows, frontend.NeutralHomeRow{ID: place.id, Title: hub.Title, Type: hub.Type, Purpose: frontend.HomePurpose(hub),
+				Items: slices.Clone(hub.Items[:min(len(hub.Items), count)]), ItemCount: len(hub.Items), PreviewOnFocus: hub.PreviewOnFocus, RankedTop10: hub.RankedTop10})
+		}
+	}
+	arranged, err := source.FinalizeNeutralHome(ctx, pr.User, homeSituation(hc), "home", rows)
+	if err != nil {
+		return places
+	}
+	rank := make(map[string]int, len(arranged))
+	for i, row := range arranged {
+		rank[row.ID] = i
+	}
+	ordered, shown := slices.Clone(places), map[string]bool{}
+	for i, place := range ordered {
+		at, there := rank[place.id]
+		if !there && place.rank >= 0 && place.id != "" {
+			at = len(arranged) + place.rank
+		}
+		if place.rank >= 0 {
+			ordered[i].rank = at
+		}
+		if ordered[i].rank < len(arranged) && (place.rank >= 0 || len(specs[i].Items) > 0) {
+			shown[place.row] = true
+		}
+	}
+	steps.shown = len(shown)
+	return ordered
 }
 
 // paintedGroups counts the rows that have something on them.

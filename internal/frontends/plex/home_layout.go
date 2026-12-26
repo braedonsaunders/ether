@@ -339,6 +339,10 @@ func (s *Server) placeHomeOnDeck(ctx context.Context, pr *Request, hc frontend.H
 	return out, &ondeck
 }
 
+func homeSituation(hc frontend.HubContext) frontend.HomeSituation {
+	return frontend.HomeSituation{Device: hc.Device, Daypart: hc.Daypart, Weekend: hc.Weekend, Now: hc.Now, LibraryID: hc.SectionID, Product: hc.Product, Platform: hc.Platform, SessionID: hc.SessionID, ClientID: hc.ClientID}
+}
+
 // arrangeHomeRows reorders painted rows from facts captured at paint time.
 // A missing provider or a layout error leaves the original rows in place.
 // Empty and duplicate rows are dropped by the hubs handlers after this returns.
@@ -355,8 +359,7 @@ func (s *Server) arrangeHomeRows(ctx context.Context, pr *Request, hc frontend.H
 		}
 	}
 	if source, ok := s.recommender().(frontend.NeutralHomeLayoutSource); ok {
-		sit := frontend.HomeSituation{Device: hc.Device, Daypart: hc.Daypart, Weekend: hc.Weekend, Now: hc.Now, LibraryID: hc.SectionID, Product: hc.Product, Platform: hc.Platform, SessionID: hc.SessionID, ClientID: hc.ClientID}
-		ordered, err := source.FinalizeNeutralHome(ctx, pr.User, sit, section, neutral)
+		ordered, err := source.FinalizeNeutralHome(ctx, pr.User, homeSituation(hc), section, neutral)
 		if err != nil {
 			return rows
 		}
