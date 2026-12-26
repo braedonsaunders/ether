@@ -346,6 +346,9 @@ func TestFailedCardIsAskedAgainBesideViewers(t *testing.T) {
 					}
 					if hw := m.HWAccel(); hw.Name != AccelNone {
 						fails(m, fr)
+						if why := m.Capability().Reason; why != cardUnavailable(hw.Name) || len(m.HWAccel().Encoders) == 0 {
+							t.Errorf("the owner reads %q, and the processor's encoders are %v", why, m.HWAccel().Encoders)
+						}
 					}
 					time.Sleep(wait - 30*time.Second)
 					before := fr.commands()

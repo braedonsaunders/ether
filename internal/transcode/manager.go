@@ -889,7 +889,7 @@ func (m *Manager) UpdateConfig(cfg config.Transcode) {
 	scheduled := false
 	if reprobe && !m.closed {
 		if m.opts.hardwareCachePath != "" {
-			m.invalidateHardwareFactsLocked()
+			m.invalidateHardwareFactsLocked("")
 		}
 		scheduled = m.scheduleHWDetectLocked(false)
 	}

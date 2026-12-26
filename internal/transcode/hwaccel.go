@@ -498,13 +498,21 @@ func (d hwDetector) detectWithReason(ctx context.Context, mode, vaapiDevice stri
 	return d.detectDevices(ctx, mode, vaapiDevice, f, nil)
 }
 
-func (d hwDetector) detectDevices(ctx context.Context, mode, vaapiDevice string, f features, inventory *[]core.HWAccel) (core.HWAccel, string) {
-	cpu := core.HWAccel{Name: AccelNone}
+func (f features) processorEncoders() (encoders []string) {
 	for _, e := range []string{"libx264", "libx265"} {
 		if f.hasEncoder(e) {
-			cpu.Encoders = append(cpu.Encoders, e)
+			encoders = append(encoders, e)
 		}
 	}
+	return encoders
+}
+
+func cardUnavailable(accel string) string {
+	return fmt.Sprintf("%s is unavailable on this machine, so video conversion uses the CPU.", accelDisplayName(accel))
+}
+
+func (d hwDetector) detectDevices(ctx context.Context, mode, vaapiDevice string, f features, inventory *[]core.HWAccel) (core.HWAccel, string) {
+	cpu := core.HWAccel{Name: AccelNone, Encoders: f.processorEncoders()}
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode == "" {
 		mode = "auto"
@@ -761,7 +769,7 @@ func (d hwDetector) detectDevices(ctx context.Context, mode, vaapiDevice string,
 	case probedPreferred:
 		reason = fmt.Sprintf("%s could not start on this machine, so video conversion uses the CPU.", accelDisplayName(mode))
 	case mode != "auto":
-		reason = fmt.Sprintf("%s is unavailable on this machine, so video conversion uses the CPU.", accelDisplayName(mode))
+		reason = cardUnavailable(mode)
 	default:
 		reason = "No compatible graphics hardware was detected, so video conversion uses the CPU."
 	}

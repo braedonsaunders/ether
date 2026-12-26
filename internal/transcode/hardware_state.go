@@ -298,15 +298,16 @@ func (m *Manager) scheduleHWDetectLocked(forceDecode bool) bool {
 }
 
 // Only the state and its published facts change here. The existing playback
-// keeps its encoder snapshot and follows its ordinary fallback path.
-func (m *Manager) invalidateHardwareFactsLocked() {
+// keeps its encoder snapshot and follows its ordinary fallback path. reason tells
+// the owner why the processor converts meanwhile, when the card is to blame.
+func (m *Manager) invalidateHardwareFactsLocked(reason string) {
 	m.hardwareKeys.Store(nil)
 	st := m.currentHardware()
 	if st.hw.Name == "" || st.hw.Name == AccelNone {
 		return
 	}
 	next := &hardwareState{ffmpeg: st.ffmpeg, ffprobe: st.ffprobe, doviTool: st.doviTool, version: st.version,
-		hw: core.HWAccel{Name: AccelNone}, feat: st.feat.withoutHardwareFilters(), pending: true}
+		hw: core.HWAccel{Name: AccelNone, Encoders: st.feat.processorEncoders()}, reason: reason, feat: st.feat.withoutHardwareFilters(), pending: true}
 	m.state.Store(next)
 	m.retired = append(m.retired, st)
 }
@@ -467,7 +468,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			current := !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch && ctx.Err() == nil
 			compatible := m.HardwareCompatibilityKey()
 			if current && compatible != "" && compatible != keys.compatible {
-				m.invalidateHardwareFactsLocked()
+				m.invalidateHardwareFactsLocked("")
 				prev = m.currentHardware()
 			}
 			matched := current && compatible != "" && compatible == keys.compatible && keys.full == w.savedKey && !prev.unsettled && !forceDecode
@@ -528,7 +529,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			if confirmed != keys {
 				m.mu.Lock()
 				if !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch {
-					m.invalidateHardwareFactsLocked()
+					m.invalidateHardwareFactsLocked("")
 					// The first use of a card can create its device files or
 					// load its driver. What is there now stays, so a second
 					// run counts. A third would only chase the changes.

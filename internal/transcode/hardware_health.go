@@ -211,7 +211,7 @@ func (m *Manager) recordHardwareFailure(hw core.HWAccel) bool {
 	if !m.closed && m.opts.hardwareCachePath != "" && previous.IsZero() && m.hwDetect != nil {
 		for _, st := range m.currentHardware().devices() {
 			if routeFor(st.hw) == route {
-				m.invalidateHardwareFactsLocked()
+				m.invalidateHardwareFactsLocked(cardUnavailable(hw.Name))
 				m.hwDetect.faultEpoch++
 				m.hwDetect.faultRoute = route
 				break
