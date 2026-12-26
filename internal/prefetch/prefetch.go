@@ -4,8 +4,9 @@
 //   - Next episode: when a timeline update shows an episode past
 //     config.Cache.NextEpisodeAt, the next episode is resolved for the same
 //     client and its opening PrefetchBytes are pulled.
-//   - Keep warm: periodically, a window around each in-progress title's
-//     resume point is pulled from the release that last served it.
+//   - Keep warm: only when the owner starts it, a window around each
+//     in-progress title's resume point is pulled from the release that last
+//     served it. Nothing starts it on a timer.
 //
 // All work runs on a bounded pool at core.PriorityPrefetch through
 // Engine.Prefetch, is deduplicated, and never blocks the caller: OnTimeline
@@ -82,7 +83,8 @@ type Options struct {
 	Concurrency int
 	// QueueSize bounds queued jobs; more are dropped (default 128).
 	QueueSize int
-	// WarmInterval is how often in-progress resume points are warmed (default 15m).
+	// WarmInterval is how often finished jobs are forgotten (default 15m). A
+	// resume point isn't warmed again within half of it. It starts no reads.
 	WarmInterval time.Duration
 	// Without a keyframe index, WarmBehind is pulled before the estimated
 	// resume point for rewind-on-resume (default and maximum 4 MiB). Indexed

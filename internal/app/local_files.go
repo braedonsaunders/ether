@@ -395,8 +395,8 @@ func (a *App) probeDeferredLocal(ctx context.Context, rel core.Release, played b
 }
 
 // warmLocalMarkers is the Runner's OnPlayed hook: the only
-// analysis a played local file starts beyond the session's own
-// trickplay and loudness (spec item 6). It warms intro and credits
+// analysis a played local file starts beyond the seek previews its
+// player asks for (spec item 6). It warms intro and credits
 // markers for the played title from the import probe; the Runner
 // separately probes the next episode. Nothing sweeps the library.
 func (a *App) warmLocalMarkers(ctx context.Context, file localmedia.File, episode core.EpisodeNumber) {
