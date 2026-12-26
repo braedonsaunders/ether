@@ -4,8 +4,10 @@ import (
 	"context"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const withoutGateEvidence = "no published admissions"
@@ -23,6 +25,9 @@ func (c *Catalog) trackBrowseGate(ctx context.Context, f core.Filter, now int64)
 		(f.Type != "" && f.Type != core.TypeMovie && f.Type != core.TypeShow) {
 		expiry.RequireAvailabilityFallback()
 		return
+	}
+	if c.showsFilmsByMarks(f) {
+		c.trackFilmMarks(ctx, expiry)
 	}
 	if ownedLibrarySource(f) || f.GatePolicy == "" || f.MovieGateCutoff == 0 && f.ShowGateCutoff == 0 {
 		return
@@ -84,5 +89,43 @@ func (c *Catalog) trackBrowseGate(ctx context.Context, f core.Filter, now int64)
 		}
 		revision, valid = current, digest == original
 		return valid
+	}})
+}
+
+// showsFilmsByMarks reports a scope in which films show when they are out at home. There
+// a found copy shows a film by its mark (catalog_home_release_sources), not by an opening.
+func (c *Catalog) showsFilmsByMarks(f core.Filter) bool {
+	return !ownedLibrarySource(f) && (f.Type == "" || f.Type == core.TypeMovie) &&
+		(f.DigitalDiscovery || c.config().ReleaseMode == config.ModeDigital)
+}
+
+// trackFilmMarks makes a kept page stale when a film was marked or lost its mark. The
+// stored revision is read only after something about the gate has changed.
+func (c *Catalog) trackFilmMarks(ctx context.Context, expiry *responseexpiry.Expiry) {
+	read := func(ctx context.Context) (n int64, err error) {
+		dialect := store.DialectOf(c.db)
+		err = c.db.QueryRowContext(ctx, "SELECT "+SectionHubRevisionSQL(dialect, "movie", "generation")+"+"+SectionHubRevisionSQL(dialect, "movie", "visibility")).Scan(&n)
+		return n, err
+	}
+	seen := c.consoleGateGen.Load()
+	original, err := read(ctx)
+	if err != nil {
+		expiry.RequireAvailabilityFallback()
+		return
+	}
+	var mu sync.Mutex
+	expiry.Depend(responseexpiry.Checks{func(ctx context.Context) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		current := c.consoleGateGen.Load()
+		if seen == current {
+			return true
+		}
+		n, err := read(ctx)
+		if err != nil || n != original {
+			return false
+		}
+		seen = current
+		return true
 	}})
 }
