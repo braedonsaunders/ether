@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"slices"
 	"sync"
 )
 
@@ -12,6 +15,9 @@ import (
 // lineup, the guide and three background loops each kept a copy of their own.
 const sharedRecordBytes = 32 << 10
 
+// sharedListBytes is the same for a list of titles inside a channel.
+const sharedListBytes = 2 << 10
+
 // channelRecords unpacks a large stored channel once for all who read it. The same
 // bytes are the same channel, so nobody can be given an older one. As in
 // allChannels, what a reader gets is shared and must not be written into; whoever
@@ -19,6 +25,9 @@ const sharedRecordBytes = 32 << 10
 type channelRecords struct {
 	mu   sync.Mutex
 	byID map[string]*channelRecord
+	// lists are the lists of titles in them. A series airs in several blocks of a
+	// channel and on several channels, each with all its episodes.
+	lists map[[sha256.Size]byte][]Item
 
 	// The own channels as they are at one number of the lineup.
 	load       snapshotLoadGate
@@ -28,6 +37,7 @@ type channelRecords struct {
 
 type channelRecord struct {
 	sum     [sha256.Size]byte
+	lists   [][sha256.Size]byte // channelRecords.mu
 	once    sync.Once
 	channel Channel
 	err     error
@@ -50,17 +60,67 @@ func (r *channelRecords) unpack(id string, raw []byte) (Channel, error) {
 		r.byID[id] = record
 	}
 	r.mu.Unlock()
-	record.once.Do(func() { record.err = json.Unmarshal(raw, &record.channel) })
+	record.once.Do(func() { record.err = r.unpackRecord(raw, record) })
 	return record.channel, record.err
 }
 
-// keep forgets the channels that are not in the lineup any more.
+// unpackRecord is json.Unmarshal, but takes a list that it has from another place.
+func (r *channelRecords) unpackRecord(raw []byte, record *channelRecord) error {
+	titles := jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, items *[]Item) error {
+		text, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		if len(text) < sharedListBytes {
+			return json.Unmarshal(text, items)
+		}
+		sum := sha256.Sum256(text)
+		r.mu.Lock()
+		known, ok := r.lists[sum]
+		r.mu.Unlock()
+		if !ok {
+			var list []Item
+			if err := json.Unmarshal(text, &list); err != nil {
+				return err
+			}
+			known = append(make([]Item, 0, len(list)), list...) // no room behind it
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if first, ok := r.lists[sum]; ok {
+			known = first
+		} else {
+			if r.lists == nil {
+				r.lists = map[[sha256.Size]byte][]Item{}
+			}
+			r.lists[sum] = known
+		}
+		record.lists = append(record.lists, sum)
+		*items = slices.Clip(known)
+		return nil
+	})
+	return jsonv2.Unmarshal(raw, &record.channel, json.DefaultOptionsV1(), jsonv2.WithUnmarshalers(titles))
+}
+
+// keep forgets the channels that are not in the lineup any more, and the lists that
+// none of the others has.
 func (r *channelRecords) keep(lineup map[string]int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id := range r.byID {
 		if _, ok := lineup[id]; !ok {
 			delete(r.byID, id)
+		}
+	}
+	used := map[[sha256.Size]byte]bool{}
+	for _, record := range r.byID {
+		for _, sum := range record.lists {
+			used[sum] = true
+		}
+	}
+	for sum := range r.lists {
+		if !used[sum] {
+			delete(r.lists, sum)
 		}
 	}
 }

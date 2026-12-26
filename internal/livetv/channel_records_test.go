@@ -2,9 +2,12 @@ package livetv
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -112,5 +115,59 @@ func TestLoopsDoNotReadUnchangedChannelsAgain(t *testing.T) {
 	}
 	if rows := rowsRead(s.virtualChannels, 3); rows != 0 {
 		t.Errorf("the second round read %d unchanged channels again", rows)
+	}
+}
+
+// A series in several blocks, and on several channels, is one list of episodes in
+// memory. What is unpacked this way is what the plain way gives.
+func TestChannelsShareEqualListsOfTitles(t *testing.T) {
+	at := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)
+	records := &channelRecords{}
+	lineup := map[string]int{}
+	channels := filledShowcases(at)
+	channels = append(channels, bigChannel("big"))
+	channels[4].Blocks = []Block{{Items: []Item{}}, {Items: nil}} // empty and absent stay what they are
+	unpacked := map[string]Channel{}
+	for i, c := range channels {
+		for _, id := range []string{fmt.Sprint("one", i), fmt.Sprint("two", i)} {
+			c.ID, c.Name = id, id
+			raw, err := json.Marshal(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := records.unpack(id, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plain Channel
+			if err := json.Unmarshal(raw, &plain); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, plain) {
+				t.Fatalf("channel %s is unpacked in another way", id)
+			}
+			unpacked[id], lineup[id] = got, i
+		}
+	}
+	episodes := func(id string) *Item { return &unpacked[id].Blocks[2].Sources[0].Sources[3].Items[0] }
+	if episodes("one0") != episodes("two0") || &unpacked["one4"].Items[0] != &unpacked["two4"].Items[0] {
+		t.Error("two channels with the same titles hold two lists of them")
+	}
+	if list := unpacked["one4"].Items; cap(list) != len(list) {
+		t.Error("whoever adds a title to a channel would write behind the shared list")
+	}
+	all := len(records.lists)
+	for i := range channels {
+		delete(lineup, fmt.Sprint("two", i))
+	}
+	if records.keep(lineup); len(records.lists) != all {
+		t.Errorf("%d of %d lists are left while one channel still has each", len(records.lists), all)
+	}
+	if records.keep(nil); len(records.lists) != 0 || len(records.byID) != 0 {
+		t.Errorf("%d lists and %d channels are left without a channel", len(records.lists), len(records.byID))
+	}
+	broken := append([]byte(`{"items":[{"title":5}],"x":"`), strings.Repeat("x", sharedRecordBytes)...)
+	if _, err := records.unpack("broken", append(broken, `"}`...)); err == nil {
+		t.Error("a damaged channel is taken for a good one")
 	}
 }
