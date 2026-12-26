@@ -318,13 +318,16 @@ func buildIndexTurnIf(ctx context.Context, db *sql.DB, index SQLiteIndex, wanted
 		if stats, err = gate.indexStats(ctx, db, table, index); err != nil {
 			return false, false, fmt.Errorf("statistics before building %s: %w", index.Name, err)
 		}
-		if gate.putOffForViewers(databaseFile(ctx, db), table, index.Name, rows, time.Now()) {
+		if gate.putOffForViewers(databaseFile(ctx, db), table, index.Name, rows, time.Now()) || gate.putOffForSaves(table, index.Name, rows, time.Now()) {
 			return false, false, errOnlinePutOff
 		}
 		if rows, err = preReadIndexTable(ctx, db, table, shape); err != nil {
 			return false, false, fmt.Errorf("read %s before building %s: %w", table, index.Name, err)
 		}
 		turn = withSQLiteIdleWriter(ctx)
+	}
+	if err := gate.awaitSaves(ctx); err != nil {
+		return false, false, err
 	}
 	var held time.Duration
 	var promoted int64
@@ -408,6 +411,108 @@ const (
 	unmeasuredHold = 2 * time.Microsecond
 )
 
+// A build that holds the writer for longer than savesHold waits, up to savesWait
+// for each index, until nobody has watched or saved anything for savesQuiet.
+const (
+	savesHold  = 2 * time.Second
+	savesQuiet = 30 * time.Second
+	savesWait  = 10 * time.Minute
+	// savesFirst is how long any build waits for what somebody has saved and is
+	// still only in memory, so that no two builds follow each other over it.
+	savesFirst = 10 * time.Second
+)
+
+// SetSaves tells db's online work about what people save: when they did last, and
+// how much of it still waits for the writer.
+func SetSaves(ctx context.Context, db *sql.DB, saves func() (last time.Time, waiting int)) {
+	if g := gateOfDB(ctx, db); g != nil {
+		g.saves.Store(&saves)
+	}
+}
+
+// awaitSaves waits until everything that people saved is written.
+func (g *writeGate) awaitSaves(ctx context.Context) error {
+	if g == nil {
+		return ctx.Err()
+	}
+	saves := g.saves.Load()
+	for end := time.Now().Add(savesFirst); saves != nil && time.Now().Before(end); {
+		if _, waiting := (*saves)(); waiting == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(giveWayPoll):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return ctx.Err()
+}
+
+// putOffForSaves reports whether a build on table, which has rows rows, waits for
+// a quiet moment.
+func (g *writeGate) putOffForSaves(table, index string, rows int64, now time.Time) bool {
+	if g == nil || !g.peopleBusy(now) {
+		return false
+	}
+	g.swaps.mu.Lock()
+	defer g.swaps.mu.Unlock()
+	if g.swaps.holdOf(table, rows) <= savesHold {
+		return false
+	}
+	first, seen := g.swaps.savesPutOff[index]
+	if !seen {
+		if g.swaps.savesPutOff == nil {
+			g.swaps.savesPutOff = map[string]time.Time{}
+		}
+		first = now
+		g.swaps.savesPutOff[index] = now
+		storeLog().Info("store: an index build waits for a quiet moment", "index", index, "table", table, "rows", rows, "at_most", savesWait)
+	}
+	return now.Sub(first) < savesWait
+}
+
+// peopleBusy reports whether somebody watches, or saved something a moment ago.
+func (g *writeGate) peopleBusy(now time.Time) bool {
+	if watching := g.watching.Load(); watching != nil && (*watching)() {
+		return true
+	}
+	saves := g.saves.Load()
+	if saves == nil {
+		return false
+	}
+	last, waiting := (*saves)()
+	return waiting > 0 || now.Sub(last) < savesQuiet
+}
+
+// AwaitQuietMoment is putOffForSaves for index builds beside the online work, over
+// a table of rows rows. It waits itself, and once for all of them.
+func AwaitQuietMoment(ctx context.Context, db *sql.DB, rows int64) error {
+	g := gateOfDB(ctx, db)
+	if g == nil || time.Duration(rows)*unmeasuredHold <= savesHold {
+		return ctx.Err()
+	}
+	for end := time.Now().Add(savesWait); g.peopleBusy(time.Now()) && time.Now().Before(end); {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return ctx.Err()
+}
+
+// holdOf is how long a build on a table of rows rows is reckoned to hold the writer.
+func (r *swapRegistry) holdOf(table string, rows int64) time.Duration {
+	hold := r.holds[table]
+	if hold == 0 {
+		hold = float64(unmeasuredHold)
+	}
+	return time.Duration(hold * float64(rows))
+}
+
 // SetViewers tells db's online work how to find out whether somebody is
 // watching something. PostgreSQL builds its indexes beside every writer.
 func SetViewers(ctx context.Context, db *sql.DB, watching func() bool) {
@@ -439,11 +544,7 @@ func (g *writeGate) putOffForViewers(path, table, index string, rows int64, now 
 	}
 	g.swaps.mu.Lock()
 	defer g.swaps.mu.Unlock()
-	hold := g.swaps.holds[table]
-	if hold == 0 {
-		hold = float64(unmeasuredHold)
-	}
-	if time.Duration(hold*float64(rows)) <= viewersHold {
+	if g.swaps.holdOf(table, rows) <= viewersHold {
 		return false
 	}
 	if g.swaps.putOff.IsZero() {

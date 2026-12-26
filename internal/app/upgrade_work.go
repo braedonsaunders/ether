@@ -295,6 +295,9 @@ func (a *App) serveOnlineWork(ctx context.Context) {
 		return
 	}
 	store.SetViewers(ctx, a.db, func() bool { return a.activeSessionCount() > 0 })
+	if a.state != nil {
+		store.SetSaves(ctx, a.db, a.state.Saves)
+	}
 	store.ServeOnlineWork(ctx, a.db, func(work string, err error) {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrWriteGateBusy) {
 			a.log.Warn("database: will retry online work", "work", work, "err", err)

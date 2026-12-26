@@ -270,6 +270,9 @@ func CreateIndexAnalyzed(ctx context.Context, db *sql.DB, name, create string) e
 		_, err := db.ExecContext(ctx, create)
 		return err
 	}
+	if err := gateOfDB(ctx, db).awaitSaves(ctx); err != nil {
+		return err
+	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err

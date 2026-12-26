@@ -403,6 +403,9 @@ func (p *onlineUpgrade) buildGroup(ctx context.Context, db *sql.DB, builds []onl
 			}
 		}
 	}
+	if err := p.gate.awaitSaves(ctx); err != nil {
+		return false, err
+	}
 	var names []string
 	var held time.Duration
 	_, err := runOnlineStep(withSQLiteIndexBuild(withSQLiteIdleWriter(ctx)), db, func(ctx context.Context, tx *sql.Tx) (bool, error) {

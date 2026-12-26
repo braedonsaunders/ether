@@ -1197,6 +1197,65 @@ func TestLongIndexBuildsWaitForViewers(t *testing.T) {
 	}
 }
 
+// A build that holds the writer for some seconds waits until nobody has saved
+// anything for a while, each index for some minutes only. A quick one doesn't.
+func TestIndexBuildsWaitForAQuietMoment(t *testing.T) {
+	g := &writeGate{}
+	now := time.Now()
+	last, waiting := now, 0
+	if g.putOffForSaves("titles", "first", 4_000_000, now) {
+		t.Fatal("waits although nobody can tell who saves")
+	}
+	saves := func() (time.Time, int) { return last, waiting }
+	g.saves.Store(&saves)
+	g.noteIndexHold("titles", 1_000_000, time.Second)
+	if g.putOffForSaves("titles", "first", 1_900_000, now) {
+		t.Error("a quick build waits")
+	}
+	if !g.putOffForSaves("titles", "first", 4_000_000, now) {
+		t.Error("doesn't wait although somebody just saved something")
+	}
+	if g.putOffForSaves("titles", "first", 4_000_000, now.Add(savesQuiet)) {
+		t.Error("waits although it is quiet")
+	}
+	waiting = 1
+	if !g.putOffForSaves("titles", "first", 4_000_000, now.Add(savesQuiet)) {
+		t.Error("doesn't wait for what is saved in memory only")
+	}
+	if g.putOffForSaves("titles", "first", 4_000_000, now.Add(savesWait)) {
+		t.Error("waits for ever")
+	}
+	if !g.putOffForSaves("titles", "second", 4_000_000, now.Add(savesWait)) {
+		t.Error("the next index doesn't wait for its own quiet moment")
+	}
+	last, waiting = time.Time{}, 0
+	watching := func() bool { return true }
+	g.watching.Store(&watching)
+	if !g.putOffForSaves("titles", "third", 4_000_000, now) {
+		t.Error("doesn't wait although somebody watches")
+	}
+}
+
+// What people saved is written before the next build begins.
+func TestBuildsLetSavesGoFirst(t *testing.T) {
+	g := &writeGate{}
+	asked := 0
+	saves := func() (time.Time, int) {
+		asked++
+		return time.Time{}, max(0, 3-asked)
+	}
+	g.saves.Store(&saves)
+	if err := g.awaitSaves(t.Context()); err != nil || asked != 3 {
+		t.Errorf("asked %d times, %v", asked, err)
+	}
+	left, leave := context.WithCancel(t.Context())
+	leave()
+	asked = -10
+	if err := g.awaitSaves(left); err == nil {
+		t.Error("goes on after the server stops")
+	}
+}
+
 // Putting work off is no failure, and it comes back.
 func TestWorkPutOffIsNoFailure(t *testing.T) {
 	db := mustOpenOnline(t, swapSteadyRegistry(t))

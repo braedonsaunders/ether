@@ -402,6 +402,9 @@ func (c *Catalog) rebuildRank(ctx context.Context) (RankRebuild, error) {
 	if rankBuildHook != nil {
 		rankBuildHook()
 	}
+	if err := store.AwaitQuietMoment(ctx, store.WorkDB(ctx, c.db), out.Rows); err != nil {
+		return abandon(err)
+	}
 	for _, ix := range strings.Split(strings.TrimSuffix(rankIndexSQL(idle), ";"), ";\n") {
 		if pg {
 			if err := exec(ix); err != nil {
