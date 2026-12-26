@@ -223,9 +223,31 @@ func (s *Service) judgeMarks(ctx context.Context, keys []core.RatingKey, now tim
 			t = dated
 		}
 		last = int64(key)
-		if len(copies) > 0 && !catalog.MovieHomeReleaseAdmitted(t, t.HomeReleased, now, 0) && !slices.ContainsFunc(copies, func(c savedFilmCopy) bool {
-			return !releasepolicy.DefaultFilmRule.SpeaksAgainstShown(t, c.release, now)
-		}) {
+		if len(copies) == 0 || catalog.MovieHomeReleaseAdmitted(t, t.HomeReleased, now, 0) {
+			continue
+		}
+		pairs, firstSeen := make([]feedPair, len(copies)), make([]int64, len(copies))
+		var found []core.Release
+		why := false
+		for i, c := range copies {
+			pairs[i], firstSeen[i] = feedPair{t: t, r: c.release}, c.firstSeen
+			if s.began > 0 && c.firstSeen >= s.began {
+				found = append(found, c.release)
+			} else {
+				why = true
+			}
+		}
+		posted := postedByNow(pairs, firstSeen)
+		holds := false
+		for i := range copies {
+			holds = holds || (s.began == 0 || firstSeen[i] < s.began || !why) && !releasepolicy.DefaultFilmRule.SpeaksAgainstShown(t, posted[i], now)
+		}
+		if judge, ok := s.d.Validator.(interface {
+			HomeCopyReal(context.Context, *core.Title, []core.Release) bool
+		}); ok && !holds && len(found) > 0 {
+			holds = judge.HomeCopyReal(ctx, t, found)
+		}
+		if !holds {
 			wrong = append(wrong, key)
 		}
 	}

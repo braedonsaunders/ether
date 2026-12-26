@@ -43,12 +43,12 @@ type waitingTitleKey struct{}
 
 type savedFilmCopy struct {
 	id, source, generation string
-	revision               int64
+	revision, firstSeen    int64
 	release                core.Release
 }
 
 func (s *Service) savedFilmCopies(ctx context.Context, t *core.Title) ([]savedFilmCopy, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,source_id,generation,revision,protocol,payload FROM availability_releases
+	rows, err := s.db.QueryContext(ctx, `SELECT id,source_id,generation,revision,first_seen,protocol,payload FROM availability_releases
  WHERE rating_key=? ORDER BY last_seen DESC,id LIMIT ?`, int64(t.Key), filmCopiesMax)
 	if err != nil {
 		return nil, err
@@ -58,7 +58,7 @@ func (s *Service) savedFilmCopies(ctx context.Context, t *core.Title) ([]savedFi
 	for rows.Next() {
 		var c savedFilmCopy
 		var protocol, raw string
-		if err := rows.Scan(&c.id, &c.source, &c.generation, &c.revision, &protocol, &raw); err != nil {
+		if err := rows.Scan(&c.id, &c.source, &c.generation, &c.revision, &c.firstSeen, &protocol, &raw); err != nil {
 			return nil, err
 		}
 		r, err := s.decode(raw)

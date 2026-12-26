@@ -691,3 +691,35 @@ func TestFilmWithOnlyAHomeDatePlays(t *testing.T) {
 		}
 	}
 }
+
+// A shown film whose only copy names its streaming service plays, although the copy came
+// in the film's first weeks in cinemas. It shows no film that is hidden, unless the film
+// is out for long by now. A copy that is only called WEB does neither, nor does one that
+// was posted before the film was shown anywhere.
+func TestShownFilmPlaysItsCopyFromAService(t *testing.T) {
+	const service, web = "The.Signal.2026.1080p.AMZN.WEBRip.HEVC.10bit.AAC-AAA", "The.Signal.2026.1080p.WEB.H264-AAA"
+	for _, tc := range []struct {
+		name                      string
+		started, posted           int // days ago
+		shown, plays, real, holds bool
+	}{
+		{service, 20, 15, true, true, false, true},
+		{service, 20, 15, false, false, false, true},
+		{service, 20, 30, true, false, false, false},
+		{service, 61, 56, false, true, true, true},
+		{web, 20, 15, true, false, false, false},
+	} {
+		film, r := recentFilm(tc.started, 0), filmRel(tc.name, float64(tc.posted))
+		s := filmService(t, Options{FilmShown: func(context.Context, core.RatingKey) bool { return tc.shown }}, r)
+		_, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()})
+		if (err == nil) != tc.plays {
+			t.Errorf("%+v: plays %v", tc, err)
+		}
+		if got := s.HomeCopyReal(t.Context(), film, []core.Release{r}); got != tc.real {
+			t.Errorf("%+v: says that the film is out at home=%v", tc, got)
+		}
+		if got := !releasepolicy.DefaultFilmRule.SpeaksAgainstShown(film, r, filmNow); got != tc.holds {
+			t.Errorf("%+v: holds a shown film=%v", tc, got)
+		}
+	}
+}

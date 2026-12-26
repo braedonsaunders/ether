@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
@@ -197,13 +198,15 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 	}
 	feeds := input.sources.byID
 	source, encoded := s.discoveryKeys(keys)
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,state,reason FROM availability_releases
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,state,reason,first_seen,
+ COALESCE((SELECT MIN(first_playable_at) FROM availability_gate g WHERE g.rating_key=availability_releases.rating_key AND g.closed=0),0) FROM availability_releases
  WHERE last_seen>=? AND rating_key IN (`+source+`)`, input.retentionCutoff().Unix(), encoded)
 	if err != nil {
 		return nil, nil, err
 	}
 	var pairs []feedPair
 	var verifiedSources []string
+	var firstSeen, opened []int64
 	seen := make(map[core.RatingKey]bool)
 	keep := make(map[core.RatingKey]bool)
 	// settings marks titles with a copy that only the owner's settings refuse.
@@ -211,7 +214,8 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 	for rows.Next() {
 		var key core.RatingKey
 		var source, generation, payload, state, reason string
-		if err := rows.Scan(&key, &source, &generation, &payload, &state, &reason); err != nil {
+		var seenAt, openedAt int64
+		if err := rows.Scan(&key, &source, &generation, &payload, &state, &reason, &seenAt, &openedAt); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -252,6 +256,7 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 			continue
 		}
 		pairs = append(pairs, feedPair{t: t, r: r})
+		firstSeen, opened = append(firstSeen, seenAt), append(opened, openedAt)
 		verifiedSource := ""
 		if state == "verified" {
 			verifiedSource = source
@@ -265,6 +270,12 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 	}
 	rejected := make([]string, len(pairs))
 	accepted := s.judgeWithRejections(ctx, pairs, false, rejected)
+	posted := postedByNow(pairs, firstSeen)
+	// why holds the films with a copy that was there when they were opened.
+	why := map[core.RatingKey]bool{}
+	for i, pair := range pairs {
+		why[pair.t.Key] = why[pair.t.Key] || firstSeen[i] <= opened[i]
+	}
 	var openings []gateOpening
 	for i, pair := range pairs {
 		if accepted[i] && verifiedSources[i] != "" {
@@ -275,7 +286,16 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		reason := rejected[i]
 		film := pair.t.Type == core.TypeMovie
 		byRule := film && (again[pair.t.Key] || releasepolicy.DoubtedReason(reason) || strings.Contains(reason, "mismatch"))
-		if reason == "" || byRule && !releasepolicy.DefaultFilmRule.SpeaksAgainstShown(pair.t, pair.r, input.now) {
+		// A copy found after the film was opened isn't why it is seen: a search brings
+		// fakes and other films. Only a real one holds it. Where no copy from before is
+		// left, nobody knows any more why it was opened. A copy from a service may also
+		// have been found after it, by the version before the update: no fake is known
+		// that was.
+		found := film && opened[i] > 0 && firstSeen[i] > opened[i] && why[pair.t.Key]
+		if found && releasepolicy.FromAService(pair.t, posted[i], input.now) {
+			found = s.began > 0 && firstSeen[i] >= s.began
+		}
+		if reason == "" || byRule && !found && !releasepolicy.DefaultFilmRule.SpeaksAgainstShown(pair.t, posted[i], input.now) {
 			keep[pair.t.Key] = true
 		}
 		if pair.t.Type == core.TypeEpisode {
@@ -307,4 +327,32 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		})
 	}
 	return openings, closed, ctx.Err()
+}
+
+// postedByNow gives the copies of films the earliest posting time that is known for a
+// copy of their name. None was posted after the day on which Ether first saw it.
+func postedByNow(pairs []feedPair, firstSeen []int64) []core.Release {
+	type named struct {
+		key  core.RatingKey
+		name string
+	}
+	of := func(p feedPair) named { return named{p.t.Key, strings.Join(releaseparse.Tokens(p.r.Name), " ")} }
+	earliest := map[named]time.Time{}
+	for i, p := range pairs {
+		at, seen := releasepolicy.PostedAt(p.r), time.Unix(firstSeen[i], 0)
+		if firstSeen[i] > 0 && (at.IsZero() || at.After(seen)) {
+			at = seen
+		}
+		if known, ok := earliest[of(p)]; !at.IsZero() && (!ok || at.Before(known)) {
+			earliest[of(p)] = at
+		}
+	}
+	out := make([]core.Release, len(pairs))
+	for i, p := range pairs {
+		out[i] = p.r
+		if p.t.Type == core.TypeMovie {
+			out[i].PubDate, out[i].UsenetDate = earliest[of(p)], time.Time{}
+		}
+	}
+	return out
 }

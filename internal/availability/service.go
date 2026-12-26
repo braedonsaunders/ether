@@ -166,6 +166,7 @@ type Service struct {
 	datesLate            int                          // answers of TMDB waited for in vain in this cycle; guarded by runMu
 	filmsReviewed        map[core.RatingKey]time.Time // when a film may be judged again; guarded by runMu
 	filmReviewFor        time.Duration
+	began                int64                  // when a version with these rules first ran here, 0 = unknown
 	marks                markReview             // guarded by runMu
 	titleChecks          map[core.RatingKey]int // copies checked outside the allowance in this cycle; guarded by runMu
 	snapMu               sync.RWMutex
@@ -220,6 +221,7 @@ func New(d Deps) (*Service, error) {
 	since, saved := loadDueEpisodesSince(d.DB, s.now(), fresh)
 	s.due.saved = saved
 	s.dueEpisodesSince.Store(since.Unix())
+	s.noteBeginning(context.Background())
 	s.bgCtx, s.bgStop = context.WithCancel(context.Background())
 	s.verdictCtx, s.verdictStop = context.WithCancel(context.Background())
 	if rows, err := d.DB.Query(`SELECT 1 FROM catalog_titles LIMIT 0`); err == nil {

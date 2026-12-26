@@ -397,8 +397,12 @@ func (p MoviePublication) judge(f copyFacts, groups, services int) (CopyUse, str
 		return CopyPlays, "independent groups have it"
 	case f.home && !f.early && f.looksRight:
 		return CopyPlays, "the file fits the film and its name"
-	case p.DoubtOver, p.LateSettled && (!f.early || f.posted.IsZero()):
+	case p.DoubtOver, p.LateSettled && (!f.early || f.posted.IsZero() || f.home && f.service):
 		return CopyBehind, "out for long by now"
+	case f.early && !f.posted.IsZero() && f.home && f.service:
+		// TMDB doesn't know every shop. This shows no film, but a film that is shown
+		// keeps its place for it and plays it.
+		return CopyDoubted, "the only copy from a streaming service"
 	case f.early && !f.posted.IsZero():
 		return CopyDoubted, TooSoon
 	case !f.home:
@@ -415,15 +419,32 @@ func RecordedInCinema(r core.Release) bool {
 	return fromCinemaFile(r.Name) || r.Info.Source == core.SourceCam || releaseparse.Parse(r.Name).Source == core.SourceCam
 }
 
+// FromAService reports a copy with exactly the film's name that names the streaming
+// service it was taken from, and that wasn't posted before the film was shown anywhere.
+// Filmed screens are called WEB, but not after a service.
+func FromAService(t *core.Title, r core.Release, now time.Time) bool {
+	p, posted := MoviePublicationFor(t, now), PostedAt(r)
+	shown := p.ScreeningCutoff
+	if shown.IsZero() && !p.Start.IsZero() {
+		shown = p.Start.Add(-moviePublicationGrace)
+	}
+	return !RecordedInCinema(r) && FitsFilm(t, r) && NamesHomeSource(r) && (posted.IsZero() || !posted.Before(shown)) &&
+		releaseparse.NamesHomeService(r.Name, releaseparse.Parse(r.Name).Group)
+}
+
 // SpeaksAgainstShown reports a copy that can't be why viewers see a film: recorded in a
 // cinema or posted in the film's first weeks there. A name, a year or a time that
-// can't be placed says only that Ether doesn't know.
+// can't be placed says only that Ether doesn't know, and one FromAService doesn't speak
+// against the film either.
 func (rule FilmRule) SpeaksAgainstShown(t *core.Title, r core.Release, now time.Time) bool {
 	if r.GrantedLocalFile() {
 		return false
 	}
 	if RecordedInCinema(r) {
 		return true
+	}
+	if FromAService(t, r, now) {
+		return false
 	}
 	p, posted := MoviePublicationFor(t, now), PostedAt(r)
 	if posted.IsZero() || p.Start.IsZero() || !p.HomeCutoff.IsZero() && !posted.Before(p.HomeCutoff) {

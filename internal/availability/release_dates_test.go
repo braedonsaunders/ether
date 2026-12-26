@@ -3,6 +3,7 @@ package availability
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -985,6 +986,7 @@ func (x *fixture) digitalFilmShown(t *testing.T, key core.RatingKey) bool {
 
 const (
 	screenNamedWeb = "Harbor.Lights.2026.1080p.WEB.H.264-GRPA"
+	serviceCopy    = "Harbor.Lights.2026.1080p.AMZN.WEBRip.HEVC.10bit.AAC-GRPC"
 	realHomeCopy   = "Harbor.Lights.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRPB"
 )
 
@@ -1321,16 +1323,17 @@ func (x *fixture) update(t *testing.T, key core.RatingKey) {
 // kept, whether TMDB answers, fails, hangs or has no key. It goes only after an answer,
 // for a copy that was filmed in a cinema.
 func TestUpdateKeepsShownFilmsWithOldDates(t *testing.T) {
+	const beforeStart = "Harbor.Lights.2026.1080p.NF.WEB-DL.DDP5.1.H.264-GRPD" // posted before anybody had seen the film
 	for _, home := range []int{3, 30} {
 		for _, answers := range []string{"yes", "error", "hangs", "no key"} {
-			for name, posted := range map[string]int{realHomeCopy: 32, screenNamedWeb: 5} {
+			for name, posted := range map[string]int{realHomeCopy: 32, serviceCopy: 5, screenNamedWeb: 5, beforeStart: -10} {
 				x, old, key := oldFilm(t, config.ModePlayable, home, answers, name, posted)
 				x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES(?,?,'f',1,1,0)`, x.s.currentGatePolicy(), int64(key))
 				if !x.digitalFilmShown(t, key) {
 					t.Fatal("not shown before the update")
 				}
 				x.update(t, key)
-				wrong := answers == "yes" && name == screenNamedWeb && home > 3
+				wrong := answers == "yes" && (name == screenNamedWeb || name == beforeStart) && home > 3
 				for minute := range 5 {
 					if !x.digitalFilmShown(t, key) && !(wrong && minute > 0) {
 						t.Fatalf("home in %d days, TMDB %q, %s: gone after %d minutes", home, answers, name, minute)
@@ -1496,5 +1499,222 @@ func TestCarriedFilmWithOldDatesStays(t *testing.T) {
 				t.Errorf("home in %d days, TMDB %q: closed before the update marked it", home, answers)
 			}
 		}
+	}
+}
+
+// From day 60 on a film is in the lists without an opening, also with a copy from its
+// first weeks (which plays then if it names its service, see the resolver's row).
+func TestFilmPastItsWindowShowsWithoutAnOpening(t *testing.T) {
+	for days, want := range map[int]bool{59: false, 61: true} {
+		x, key := filmFixture(t)
+		film := x.cat.titles[key]
+		film.Released, film.CinemaReleased = x.now.AddDate(0, 0, -days), x.now.AddDate(0, 0, -days)
+		film.HomeVideoReleased, film.HomeReleased = time.Time{}, time.Time{}
+		x.cat.titles[key] = film
+		r := core.Release{ID: "a", Name: serviceCopy, Indexer: "Fake", NZBURL: "https://secret.invalid/a", PubDate: film.Released.AddDate(0, 0, 5)}
+		if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+			t.Fatal(err)
+		}
+		if got := x.filmShown(t, key); got != want {
+			t.Errorf("day %d: shown=%v, want %v", days, got, want)
+		}
+	}
+}
+
+// Somebody presses Play on a film that an older version shows for filmed screens only,
+// before, while or after the update judges it. The search brings the same copies from an
+// add-on, which says no posting time, and copies of other films, one from a streaming
+// service. The film goes all the same, and one with a real copy stays.
+func TestPlayDoesNotKeepAFalselyShownFilm(t *testing.T) {
+	const addon = "Harbor.Lights.2026.720p.WEB.H.264-GRPE"
+	for i, real := range []bool{false, true, false, true} {
+		mode := []string{config.ModePlayable, config.ModeDigital}[i/2]
+		for _, when := range []string{"never", "before", "between", "after", "every day"} {
+			x, _, key := oldFilm(t, mode, 30, "yes", screenNamedWeb, 5)
+			film := x.cat.titles[key]
+			film.Released = x.now.AddDate(0, 0, -10) // ten days in cinemas
+			film.CinemaReleased, film.FirstPublicScreening = film.Released, film.Released
+			old := x.s.d.Catalog.(*oldDates)
+			old.ask = func(core.RatingKey) {}
+			if err := old.UpsertTitle(t.Context(), film, true); err != nil {
+				t.Fatal(err)
+			}
+			x.exec(t, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',3,?)`, int64(key), film.Released.Unix())
+			x.exec(t, `DELETE FROM availability_releases`)
+			x.s.d.Validator = &markValidator{filmValidator{fakeValidator: x.v}}
+			saved := []core.Release{{ID: "a", Name: screenNamedWeb, PubDate: film.Released.AddDate(0, 0, 2)}}
+			if real {
+				saved = append(saved, core.Release{ID: "r", Name: serviceCopy, PubDate: film.Released.AddDate(0, 0, 5)})
+			}
+			for _, r := range saved {
+				r.Indexer, r.NZBURL = "Fake", "https://secret.invalid/"+r.ID
+				if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == config.ModePlayable {
+				x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES(?,?,'f',?,1,0)`, x.s.currentGatePolicy(), int64(key), x.now.Unix())
+			} else {
+				x.exec(t, `INSERT INTO catalog_home_release_sources(key) VALUES(?)`, int64(key))
+			}
+			x.now = x.now.Add(time.Minute)
+			x.s.began = x.now.Unix() // the update; the first Play comes before its first cycle
+			play := func() {
+				t.Helper()
+				found := slices.Clone(saved)
+				found = append(found, core.Release{ID: "b", Name: screenNamedWeb}, core.Release{ID: "c", Name: addon},
+					core.Release{ID: "d", Name: "Lights.Harbor.2026.1080p.AMZN.WEB-DL.DDP2.0.H.264-GRPF", PubDate: film.Released.AddDate(0, 0, 8)},
+					core.Release{ID: "e", Name: "Harbor.Lights.A.Special.Look.2026.1080p.DSNP.WEB-DL.DDP5.1.H.264-GRPG", PubDate: film.Released.AddDate(0, 0, 3)},
+					core.Release{ID: "f", Name: "Lights.Harbor.2026.1080p.WEB.H.264-GRPH", PubDate: film.Released.AddDate(0, 0, 15)})
+				for i := range found {
+					found[i].Indexer, found[i].NZBURL = "Fake", "https://secret.invalid/"+found[i].ID
+				}
+				if err := x.s.RecordSearch(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), &film, found); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cycle := func() {
+				t.Helper()
+				if err := x.s.Cycle(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				x.now = x.now.Add(time.Minute)
+			}
+			if when == "before" {
+				play()
+			}
+			x.update(t, key)
+			if when == "between" {
+				play()
+			}
+			cycle()
+			cycle()
+			if when == "after" {
+				play()
+			}
+			for day := range 12 {
+				if when == "every day" {
+					play()
+				}
+				cycle()
+				if got := x.digitalFilmShown(t, key); got != real {
+					t.Errorf("%s, real copy=%v, Play %s, day %d: shown=%v", mode, real, when, day, got)
+					break
+				}
+				x.now = x.now.AddDate(0, 0, 1)
+			}
+		}
+	}
+}
+
+// What was there when a film was opened can be why people see it, what a search brings
+// later can't: that holds the film only if it is real. The same goes for the mark of a
+// film that shows because it is out at home.
+func TestOnlyWhatWasThereCanHoldAShownFilm(t *testing.T) {
+	const (
+		turned  = "Lights.Harbor.2026.1080p.AMZN.WEB-DL.DDP2.0.H.264-GRPF"
+		special = "Harbor.Lights.A.Special.Look.2026.1080p.DSNP.WEB-DL.DDP5.1.H.264-GRPG"
+		whole   = int64(2 << 30)
+		first   = "Harbor.Lights.2026.1080p.WEB.H.264-GRPJ"         // day 9
+		second  = "Harbor.Lights.2026.1080p.AMZN.WEB-DL.H.264-GRPK" // day 12
+	)
+	filmed := core.Release{Name: screenNamedWeb}
+	for name, tc := range map[string]struct {
+		// before the opening, then until the update and after it; posted on day 2 and 5,
+		// a real one on day 16 of 20
+		before, between, after []core.Release
+		stays                  bool
+	}{
+		"only filmed screens":                                     {before: []core.Release{filmed}},
+		"other films, there before":                               {before: []core.Release{filmed, {Name: turned}, {Name: special}}},
+		"other films, found later":                                {before: []core.Release{filmed}, after: []core.Release{{Name: turned}, {Name: special}}},
+		"a fake with the exact name, before":                      {before: []core.Release{filmed, {Name: serviceCopy, Size: whole}}, stays: true},
+		"a fake with the exact name, later":                       {before: []core.Release{filmed}, after: []core.Release{{Name: serviceCopy, Size: whole}}},
+		"its only copy, of unknown size":                          {before: []core.Release{{Name: serviceCopy}}, after: []core.Release{{Name: serviceCopy}, {Name: turned}}, stays: true},
+		"its only copy, small or large":                           {before: []core.Release{{Name: serviceCopy, Size: 350 << 20}}, after: []core.Release{{Name: turned}}, stays: true},
+		"a copy from a service, found by the old version":         {before: []core.Release{filmed}, between: []core.Release{{Name: serviceCopy}}, stays: true},
+		"opened on day 9, a service's on day 12, then the update": {before: []core.Release{{Name: first}}, between: []core.Release{{Name: second}}, after: []core.Release{{Name: turned}}, stays: true},
+		"opened on day 9, the update, a service's on day 12":      {before: []core.Release{{Name: first}}, after: []core.Release{{Name: second}}},
+		"another film's, found by the old version":                {before: []core.Release{filmed}, between: []core.Release{{Name: turned}, {Name: special}}},
+		"a real copy, found later":                                {before: []core.Release{filmed}, after: []core.Release{{Name: realHomeCopy}}, stays: true},
+		"nothing left from before, all doubted":                   {after: []core.Release{{Name: serviceCopy}}, stays: true},
+	} {
+		for _, mode := range []string{config.ModePlayable, config.ModeDigital} {
+			t.Run(name+", "+mode, func(t *testing.T) {
+				x, _, key := oldFilm(t, mode, 30, "yes", screenNamedWeb, 5)
+				film := x.cat.titles[key]
+				film.Released, film.Runtime = x.now.AddDate(0, 0, -20), 100*time.Minute
+				old := x.s.d.Catalog.(*oldDates)
+				old.ask = func(core.RatingKey) {}
+				if err := old.UpsertTitle(t.Context(), film, true); err != nil {
+					t.Fatal(err)
+				}
+				x.s.d.Validator = &markValidator{filmValidator{fakeValidator: x.v}}
+				x.exec(t, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',3,?)`, int64(key), film.Released.Unix())
+				x.exec(t, `DELETE FROM availability_releases`)
+				save := func(copies []core.Release, id string) {
+					t.Helper()
+					for i, r := range copies {
+						r.ID, r.Indexer, r.NZBURL = fmt.Sprint(id, i), "Fake", fmt.Sprint("https://secret.invalid/", id, i)
+						posted := map[string]int{screenNamedWeb: 2, realHomeCopy: 16, first: 9, second: 12}[r.Name]
+						if posted == 0 {
+							posted = 5
+						}
+						r.PubDate = film.Released.AddDate(0, 0, posted)
+						if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				save(tc.before, "before") // in the same second as the opening
+				if mode == config.ModePlayable {
+					x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES('again:old',?,'f',?,1,0)`, int64(key), x.now.Unix())
+				} else {
+					x.exec(t, `INSERT INTO catalog_home_release_sources(key) VALUES(?)`, int64(key))
+				}
+				x.now = x.now.Add(time.Minute)
+				save(tc.between, "between")
+				x.now = x.now.Add(time.Minute)
+				x.s.began = x.now.Unix() // the update; somebody plays the film before its first cycle
+				x.now = x.now.Add(time.Minute)
+				save(tc.after, "after")
+				for range 4 {
+					if err := x.s.Cycle(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					x.now = x.now.Add(time.Minute)
+				}
+				if got := x.digitalFilmShown(t, key); got != tc.stays {
+					t.Fatalf("shown=%v, want %v", got, tc.stays)
+				}
+			})
+		}
+	}
+}
+
+// markValidator says as the resolver does whether a copy shows that a film is out.
+type markValidator struct{ filmValidator }
+
+func (v *markValidator) HomeCopyReal(ctx context.Context, t *core.Title, rs []core.Release) bool {
+	verdicts, err := filmEvaluation{}.Evaluate(ctx, t, rs)
+	return err == nil && slices.ContainsFunc(verdicts, func(v core.FeedVerdict) bool { return v.Reason == "" })
+}
+
+// The beginning is the first start with these rules, stored before anybody can search.
+// Later starts keep it.
+func TestTheBeginningIsStoredOnce(t *testing.T) {
+	x := setup(t)
+	first := x.now
+	if x.s.began != first.Unix() {
+		t.Fatalf("began %d, want %d", x.s.began, first.Unix())
+	}
+	x.now = x.now.AddDate(0, 0, 3)
+	again, err := New(x.s.d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if again.began != first.Unix() {
+		t.Fatalf("a later start moves the beginning to %d", again.began)
 	}
 }
