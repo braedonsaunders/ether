@@ -837,7 +837,7 @@ func (s *Server) prepareHubPages(ctx context.Context, pr *Request, pages []hubRe
 			batch.guids = guid.CachedMany(ctx, keys)
 		}
 		if s.plexMetaOn() {
-			batch.plexMeta = plexMetaBatch{keys: plexMetaKeySet(keys), rows: s.libraryMetadata().CachedMany(ctx, keys), guids: batch.guids}
+			batch.plexMeta = plexMetaBatch{keys: plexMetaKeySet(keys), rows: s.libraryMetadata().CachedMany(ctx, provenKeys(keys, batch.guids)), guids: batch.guids}
 		}
 		if d := s.discovery(); d != nil {
 			if d.Ratings != nil {

@@ -2571,11 +2571,13 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 		}
 		credits = s.readPlexCredits(readCtx, lookup, guids, o.detail && !o.storedOnly)
 	}
-	readMeta := func() { meta = s.readPlexMeta(readCtx, lookup, o.searchIdentity && !batch.searchShared) }
+	readMeta := func(usable []frontend.RatingKey) {
+		meta = s.readPlexMeta(readCtx, lookup, usable, o.searchIdentity && !batch.searchShared)
+	}
 	parallel := !batched && !o.searchIdentity && len(ts) > 1
 	if parallel {
 		reads.Go(readIdentity)
-		reads.Go(readMeta)
+		reads.Go(func() { readMeta(lookup) })
 	}
 	if d := s.discovery(); d != nil {
 		if d.Ratings != nil {
@@ -2615,7 +2617,7 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	} else {
 		readCtx = ctx
 		readIdentity()
-		readMeta()
+		readMeta(provenKeys(lookup, guids))
 	}
 	ctx = s.attachPlexMeta(ctx, lookup, guids, !o.storedOnly, meta)
 	ctx = context.WithValue(ctx, plexCreditsCtxKey{}, credits)

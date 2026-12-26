@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"net/url"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -45,10 +46,18 @@ func (s *Server) plexMetaOn() bool {
 // (stored-only list pages) only reads what is cached: a section walk
 // must not mint refresh work — and its writes — for every page it passes.
 func (s *Server) withPlexMeta(ctx context.Context, keys []frontend.RatingKey, guids map[frontend.RatingKey]string, schedule, searchIdentity bool) context.Context {
-	return s.attachPlexMeta(ctx, keys, guids, schedule, s.readPlexMeta(ctx, keys, searchIdentity))
+	return s.attachPlexMeta(ctx, keys, guids, schedule, s.readPlexMeta(ctx, keys, provenKeys(keys, guids), searchIdentity))
 }
 
-func (s *Server) readPlexMeta(ctx context.Context, keys []frontend.RatingKey, searchIdentity bool) plexMetaBatch {
+// provenKeys are the titles whose Plex identity is proven. Nothing is used of the metadata
+// of another one (plexMetaCached), and each costs a slow disk several reads.
+func provenKeys(keys []frontend.RatingKey, guids map[frontend.RatingKey]string) []frontend.RatingKey {
+	return slices.DeleteFunc(slices.Clone(keys), func(key frontend.RatingKey) bool { return guids[key] == "" })
+}
+
+// readPlexMeta reads what Plex says of titles. usable are those of keys that it is needed
+// of, or all of them while that isn't known.
+func (s *Server) readPlexMeta(ctx context.Context, keys, usable []frontend.RatingKey, searchIdentity bool) plexMetaBatch {
 	if !s.plexMetaOn() {
 		return plexMetaBatch{}
 	}
@@ -56,7 +65,7 @@ func (s *Server) readPlexMeta(ctx context.Context, keys []frontend.RatingKey, se
 	if !searchIdentity && page.plexMeta.covers(keys) {
 		return page.plexMeta
 	}
-	return plexMetaBatch{keys: plexMetaKeySet(keys), rows: s.libraryMetadata().CachedMany(ctx, keys)}
+	return plexMetaBatch{keys: plexMetaKeySet(keys), rows: s.libraryMetadata().CachedMany(ctx, usable)}
 }
 
 func (s *Server) attachPlexMeta(ctx context.Context, keys []frontend.RatingKey, guids map[frontend.RatingKey]string, schedule bool, batch plexMetaBatch) context.Context {
