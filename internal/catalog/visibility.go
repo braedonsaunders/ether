@@ -189,6 +189,13 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 	return nil
 }
 
+// ListsAll reports that FilterVisibility keeps every title for this viewer, and
+// only adds stored ratings to them. Who only wants to know which titles are left need
+// not ask it: that reads each of them.
+func (c *Catalog) ListsAll(ctx context.Context) bool {
+	return c.visibilityFor(ctx).Passive() && c.config().ReleaseMode != config.ModeDigital
+}
+
 // FilterVisibility enriches remote summaries with already-known local facets;
 // there are no detail fetches or indexer calls. Unknown metadata stays unknown,
 // and for a restricted viewer an undetailed summary their rules cannot judge
@@ -200,7 +207,7 @@ func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.
 		return ts
 	}
 	f := c.visibilityFor(ctx)
-	if f.Passive() && !(c.config().ReleaseMode == config.ModeDigital) {
+	if c.ListsAll(ctx) {
 		out := make([]core.Title, len(ts))
 		copy(out, ts)
 		idx := make(map[core.RatingKey][]int, len(out))

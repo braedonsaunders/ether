@@ -261,13 +261,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		RefreshEvery:   parityRefreshEvery(),
 		Ranker:         parityRankerOptions(),
 		DB:             a.db, Catalog: a.catalog, State: a.state, Events: a.state, Users: a.users,
-		FilterAvailable: func(ctx context.Context, ts []core.Title) []core.Title {
-			ts = a.catalog.FilterVisibility(ctx, ts)
-			if a.availability == nil {
-				return ts
-			}
-			return a.availability.FilterDiscoveryAtRevision(ctx, ts, frontend.SectionHubScopeFrom(ctx).GateRevision)
-		},
+		FilterAvailable:      a.availableCandidates,
 		CatalogRulesRevision: a.catalog.ViewerRulesRevision,
 		// A custom library's Recommended rows are scoped to that library's
 		// membership — the same filter its All browse runs (#549).
@@ -456,4 +450,16 @@ func (a *App) watchAncestry(ctx context.Context, keys []core.RatingKey) (map[cor
 		out[title.Key] = ancestors
 	}
 	return out, nil
+}
+
+// availableCandidates returns those of the candidates for rows that can be shown now.
+// The rows only ask which ones are left (personalize.Options.FilterAvailable).
+func (a *App) availableCandidates(ctx context.Context, ts []core.Title) []core.Title {
+	if !a.catalog.ListsAll(ctx) {
+		ts = a.catalog.FilterVisibility(ctx, ts)
+	}
+	if a.availability == nil {
+		return ts
+	}
+	return a.availability.FilterDiscoveryAtRevision(ctx, ts, frontend.SectionHubScopeFrom(ctx).GateRevision)
 }
