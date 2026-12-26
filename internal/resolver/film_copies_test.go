@@ -473,3 +473,32 @@ func TestLooselyNamedCopyPlaysOnTheNextDay(t *testing.T) {
 		}
 	}
 }
+
+// A question of the background that failed, or of somebody who left, takes nothing from
+// the next Play.
+func TestFailedQuestionsOfOthersDoNotSilenceAPlay(t *testing.T) {
+	copyOf := filmRel("Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA", 3)
+	film := recentFilm(60, -20)
+	film.Title, film.OriginalTitle = "The Baker and the Thief", ""
+	for name, before := range map[string]func(*Service){
+		"background": func(s *Service) { s.noOtherFilm(core.WithPatientAnswers(context.Background()), film, copyOf) },
+		"left": func(s *Service) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			s.noOtherFilm(ctx, film, copyOf)
+		},
+	} {
+		fail := true
+		s := filmService(t, Options{OtherFilmNamed: func(context.Context, core.RatingKey, string, int) (bool, error) {
+			if fail {
+				return false, context.DeadlineExceeded
+			}
+			return false, nil
+		}}, copyOf)
+		before(s)
+		fail = false
+		if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil {
+			t.Errorf("after a failed question (%s) a Play isn't asked for: %v", name, err)
+		}
+	}
+}

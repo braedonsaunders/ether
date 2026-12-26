@@ -179,7 +179,11 @@ func (s *Service) noOtherFilm(ctx context.Context, t *core.Title, rel core.Relea
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
 	if err != nil || ask.Err() != nil {
-		s.otherFilmsSilent = now.Add(otherFilmsPause)
+		if !patient && ctx.Err() == nil {
+			// The catalogue was slow for somebody who is still there. Background work
+			// that waited, or somebody who left, says nothing about the next Play.
+			s.otherFilmsSilent = now.Add(otherFilmsPause)
+		}
 		return false
 	}
 	for old, a := range s.otherFilms {
