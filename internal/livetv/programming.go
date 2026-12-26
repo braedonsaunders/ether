@@ -20,8 +20,9 @@ type calendarBlock struct {
 
 func baseSegment(c Channel, day time.Time, strips stripPositions) segment {
 	var sequences map[string]stripSequence
+	items := refsOf(c.Items)
 	if len(c.Sources) > 0 {
-		c.Items, sequences = calendarItems(c.Sources, c.Items, c, day, calendarBlock{original: Block{ID: "base", Start: 0, End: 1440}}, strips)
+		items, sequences = calendarItems(c.Sources, c.Items, c, day, calendarBlock{original: Block{ID: "base", Start: 0, End: 1440}}, strips)
 		c.Mode = "sources"
 		c.Shuffle = false
 		c.MarathonKey = 0
@@ -30,7 +31,7 @@ func baseSegment(c Channel, day time.Time, strips stripPositions) segment {
 			c.Fit = "pad"
 		}
 	}
-	return segment{items: c.Items, strips: sequences, filler: c.Filler, shuffle: c.Shuffle, mode: c.Mode, align: c.Align, fit: c.Fit, repeat: c.RepeatDays, marathon: c.MarathonKey, fallback: c.Fallback, offAir: c.OffAir}
+	return segment{items: items, strips: sequences, filler: c.Filler, shuffle: c.Shuffle, mode: c.Mode, align: c.Align, fit: c.Fit, repeat: c.RepeatDays, marathon: c.MarathonKey, fallback: c.Fallback, offAir: c.OffAir}
 }
 
 func slotOnDay(date string, days []int, day time.Time) bool {
@@ -110,7 +111,7 @@ func calendarBlocks(c Channel, day time.Time) []calendarBlock {
 type stripPositions map[string]*int
 
 type stripSequence struct {
-	items    []Item
+	items    []*Item
 	position *int
 }
 
@@ -152,10 +153,15 @@ func firstRecurringStripDay(c Channel, loc *time.Location) (first time.Time) {
 }
 
 func programmingItems(sources []ProgramSource, fallback []Item, c Channel, day time.Time, b Block) []Item {
-	return mixProgramming(sources, fallback, c, day, calendarBlock{original: b}, "", nil, nil)
+	refs := mixProgramming(sources, fallback, c, day, calendarBlock{original: b}, "", nil, nil)
+	items := make([]Item, len(refs))
+	for i, item := range refs {
+		items[i] = *item
+	}
+	return items
 }
 
-func calendarItems(sources []ProgramSource, fallback []Item, c Channel, day time.Time, b calendarBlock, positions stripPositions) ([]Item, map[string]stripSequence) {
+func calendarItems(sources []ProgramSource, fallback []Item, c Channel, day time.Time, b calendarBlock, positions stripPositions) ([]*Item, map[string]stripSequence) {
 	var sequences map[string]stripSequence
 	if positions != nil {
 		sequences = make(map[string]stripSequence)
@@ -166,12 +172,12 @@ func calendarItems(sources []ProgramSource, fallback []Item, c Channel, day time
 
 // mixProgramming orders source slots using saved snapshots. During playout
 // each strip slot draws the next episode from its own cursor.
-func mixProgramming(sources []ProgramSource, fallback []Item, c Channel, day time.Time, slot calendarBlock, path string, cursors stripPositions, sequences map[string]stripSequence) []Item {
+func mixProgramming(sources []ProgramSource, fallback []Item, c Channel, day time.Time, slot calendarBlock, path string, cursors stripPositions, sequences map[string]stripSequence) []*Item {
 	if len(sources) == 0 {
-		return fallback
+		return refsOf(fallback)
 	}
 	b := slot.original
-	var parts [][]Item
+	var parts [][]*Item
 	var weights []int
 	shareTotal := 0
 	for _, s := range sources {
@@ -181,9 +187,13 @@ func mixProgramming(sources []ProgramSource, fallback []Item, c Channel, day tim
 		s := &sources[i]
 		id := s.ID
 		childPath := fmt.Sprintf("%s/%d", path, i)
-		var items []Item
+		var items []*Item
+		if s.Strip && sequences != nil && id == "" {
+			id = childPath
+		}
 		if s.Kind == "lineup" {
 			lineup, lineupBlock := *s, b
+			lineup.ID = id
 			if slot.date != "" {
 				lineup.StartDate = slot.date
 				lineupBlock.Days = nil
@@ -191,16 +201,21 @@ func mixProgramming(sources []ProgramSource, fallback []Item, c Channel, day tim
 			items = lineupDay(lineup, c, day, lineupBlock, float64(min(max(s.Weight, 1), 100))/float64(shareTotal))
 		} else if len(s.Sources) > 0 {
 			items = mixProgramming(s.Sources, s.Items, c, day, slot, childPath, cursors, sequences)
+			if id != "" && slices.ContainsFunc(items, func(item *Item) bool { return item.SourceID == "" }) {
+				items = slices.Clone(items)
+				for i, item := range items {
+					if item.SourceID == "" {
+						items[i] = c.memo.oneWithSource(item, id)
+					}
+				}
+			}
 		} else {
-			items = append([]Item(nil), s.Items...)
+			items = c.memo.withSource(s.Items, id, false)
 		}
 		if s.Order == "shuffle" {
 			items = shuffleItems(items, c.Seed, day.Unix()+int64Hash(s.ID))
 		}
 		if s.Strip && sequences != nil && len(items) > 0 {
-			if id == "" {
-				id = childPath
-			}
 			var position *int
 			if !civilDay(day, day.Location()).Before(stripStart(c, *s, slot.date, day.Location())) {
 				key := fmt.Sprintf("%d%s", slot.slot, childPath)
@@ -214,22 +229,18 @@ func mixProgramming(sources []ProgramSource, fallback []Item, c Channel, day tim
 			}
 			sequences[id] = stripSequence{items: items, position: position}
 		}
-		for i := range items {
-			if len(s.Sources) == 0 || items[i].SourceID == "" {
-				items[i].SourceID = id
-			}
-		}
 		parts = append(parts, items)
 		weights = append(weights, min(max(s.Weight, 1), 100))
 	}
 	// Weighted fair selection gives every non-empty source its configured share
 	// even when its pool is smaller. Pool sizes never secretly become weights.
-	var out []Item
 	positions := make([]int, len(parts))
-	total := 0
+	total, filled, only := 0, 0, 0
 	for i, p := range parts {
 		if len(p) > 0 {
 			total += weights[i]
+			filled++
+			only = i
 		}
 	}
 	if total == 0 {
@@ -245,6 +256,10 @@ func mixProgramming(sources []ProgramSource, fallback []Item, c Channel, day tim
 	if count > 10000 {
 		count = 10000
 	}
+	if filled == 1 && count == len(parts[only]) {
+		return parts[only] // nothing to mix
+	}
+	out := make([]*Item, 0, count)
 	scores := make([]int, len(parts))
 	rotation := int(stepHash(c.Seed, day.Unix(), int64Hash(b.ID)) % uint64(len(parts)))
 	for n := 0; n < count; n++ {

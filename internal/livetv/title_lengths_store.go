@@ -282,7 +282,7 @@ func lengthsChanged(ctx context.Context, tx *sql.Tx) error {
 
 // endlessLoop is the list of a channel that plays it over and over from its
 // epoch, as weeklySchedule does.
-func endlessLoop(c Channel) (ordered []Item, epoch time.Time, ok bool) {
+func endlessLoop(c Channel) (ordered []*Item, epoch time.Time, ok bool) {
 	if len(c.Blocks) > 0 || !epochCalendar(c) || c.Look != nil && c.Look.Placement == "insert" || len(c.Items) == 0 {
 		return nil, time.Time{}, false
 	}
@@ -290,11 +290,11 @@ func endlessLoop(c Channel) (ordered []Item, epoch time.Time, ok bool) {
 	if epoch.IsZero() {
 		epoch = time.Unix(0, 0).UTC()
 	}
-	return segment{shuffle: c.Shuffle}.order(c.Items, nil, c.Seed, 0), epoch, true
+	return segment{shuffle: c.Shuffle}.order(refsOf(c.Items), nil, c.Seed, 0), epoch, true
 }
 
 // loopFrom is the first title of an endless loop that starts at or after a moment.
-func (l *titleLengths) loopFrom(ordered []Item, epoch, at time.Time) (time.Time, int) {
+func (l *titleLengths) loopFrom(ordered []*Item, epoch, at time.Time) (time.Time, int) {
 	cursor, next := l.loopStart(ordered, epoch, at)
 	walkLoop(l, ordered, cursor, next, at, func(item Item, start time.Time, index int) (time.Time, bool) {
 		cursor, next = start, index

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -36,6 +37,9 @@ func Schedule(c Channel, from, until time.Time) []Programme {
 	if c.Look != nil || len(c.Blocks) > 0 || len(c.Pins) > 0 || len(c.Sources) > 0 {
 		c.momentHistory = &momentHistory{last: map[string]time.Time{}}
 	}
+	if c.memo == nil {
+		c.memo = &scheduleMemo{}
+	}
 	if c.Epoch.IsZero() {
 		c.Epoch = time.Unix(0, 0).UTC()
 	}
@@ -58,7 +62,7 @@ func epochCalendar(c Channel) bool {
 // shuffle, clipping the item that would run past end. from/until only decide
 // which programmes are returned; the cursor jumps whole cycles so a narrow
 // window sees the same programme as a wide one.
-func emitCycle(out *[]Programme, c Channel, items []Item, seg segment, anchor, end, from, until time.Time, salt int64) {
+func emitCycle(out *[]Programme, c Channel, items []*Item, seg segment, anchor, end, from, until time.Time, salt int64) {
 	if !end.After(from) || !until.After(anchor) {
 		return
 	}
@@ -105,14 +109,14 @@ func emitCycle(out *[]Programme, c Channel, items []Item, seg segment, anchor, e
 // walkLoop goes through a list over and over from a place in it. It calls each for
 // the titles from a little before a moment on, with the length they have at that
 // start, until each says that it was the last.
-func walkLoop(lengths *titleLengths, ordered []Item, cursor time.Time, next int, from time.Time, each func(item Item, start time.Time, index int) (end time.Time, more bool)) {
+func walkLoop(lengths *titleLengths, ordered []*Item, cursor time.Time, next int, from time.Time, each func(item Item, start time.Time, index int) (end time.Time, more bool)) {
 	for stuck := false; ; {
 		// While no length changes, whole cycles are skipped in one step.
 		change := lengths.nextChange(cursor)
 		if limit := minTime(from, change); !stuck && limit.After(cursor.Add(6*time.Hour)) {
 			var cycle time.Duration
-			for _, item := range ordered {
-				item = lengths.at(item, cursor)
+			for _, listed := range ordered {
+				item := lengths.at(*listed, cursor)
 				cycle += time.Duration(item.DurationMS)*time.Millisecond + lengths.fill(item.Key, cursor)
 			}
 			if cycle > 0 {
@@ -121,9 +125,9 @@ func walkLoop(lengths *titleLengths, ordered []Item, cursor time.Time, next int,
 		}
 		began := cursor
 		for range ordered {
-			item := lengths.at(ordered[next], cursor)
+			item := lengths.at(*ordered[next], cursor)
 			if stuck { // all that is left of the list was left out
-				item = ordered[next]
+				item = *ordered[next]
 			}
 			end, more := each(item, cursor, next)
 			if !more {
@@ -141,13 +145,14 @@ func walkLoop(lengths *titleLengths, ordered []Item, cursor time.Time, next int,
 func weeklySchedule(c Channel, from, until time.Time) []Programme {
 	if len(c.Blocks) == 0 && epochCalendar(c) && (c.Look == nil || c.Look.Placement != "insert") {
 		var out []Programme
-		emitCycle(&out, c, c.Items, segment{shuffle: c.Shuffle, endless: true}, c.Epoch, until.Add(24*time.Hour), from, until, 0)
+		emitCycle(&out, c, refsOf(c.Items), segment{shuffle: c.Shuffle, endless: true}, c.Epoch, until.Add(24*time.Hour), from, until, 0)
 		return out
 	}
 	return scheduleCalendar(c, from, until, zoneOf(c.Timezone))
 }
 
 func scheduleDays(out []Programme, c Channel, date, from, until time.Time, loc *time.Location, recent programmeHistory, strips stripPositions) []Programme {
+	var daily []Programme // of one day; what airs in the window is copied out
 	for day := broadcastDay(date, loc); day.Before(until) && len(out) < 20000; {
 		next := date.AddDate(0, 0, 1)
 		dayEnd := broadcastDay(next, loc)
@@ -158,7 +163,7 @@ func scheduleDays(out []Programme, c Channel, date, from, until time.Time, loc *
 		if c.momentHistory != nil && c.Look != nil && c.Look.BreakPattern == nil {
 			c.momentHistory.lastBreak = day
 		}
-		var daily []Programme
+		daily = daily[:0]
 		trim := func(at time.Time) {
 			for len(daily) > 0 && !daily[len(daily)-1].Start.Before(at) {
 				if position := daily[len(daily)-1].stripPosition; position != nil {
@@ -253,14 +258,15 @@ func programmeRepeatGap(c Channel) time.Duration {
 }
 
 type segment struct {
-	strips                  map[string]stripSequence
-	items, filler, fallback []Item
-	shuffle                 bool
-	mode, align, fit        string
-	repeat                  int
-	marathon                core.RatingKey
-	offAir                  bool
-	endless                 bool // counted from the channel's epoch, not from a day
+	strips           map[string]stripSequence
+	items            []*Item
+	filler, fallback []Item
+	shuffle          bool
+	mode, align, fit string
+	repeat           int
+	marathon         core.RatingKey
+	offAir           bool
+	endless          bool // counted from the channel's epoch, not from a day
 }
 
 func emitSegment(out *[]Programme, c Channel, seg segment, day time.Time, startMin, endMin int, from, until time.Time, loc *time.Location, salt int64, recent programmeHistory) {
@@ -275,7 +281,7 @@ func emitSegment(out *[]Programme, c Channel, seg segment, day time.Time, startM
 	}
 	items := seg.items
 	if len(items) == 0 {
-		items = seg.fallback
+		items = refsOf(seg.fallback)
 		seg.fallback = nil
 	}
 	if len(items) == 0 {
@@ -305,7 +311,7 @@ const (
 	maxWalk     = 8_000_000
 )
 
-func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, end, from, until time.Time, loc *time.Location, salt int64, recent programmeHistory) {
+func emitWalk(out *[]Programme, c Channel, items []*Item, seg segment, anchor, end, from, until time.Time, loc *time.Location, salt int64, recent programmeHistory) {
 	if !end.After(anchor) || !until.After(anchor) {
 		return
 	}
@@ -315,7 +321,7 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 		cycleFiller = seg.filler
 	}
 	seq := seg.order(items, cycleFiller, c.Seed, salt)
-	var units [][]Item
+	var units [][]*Item
 	var pos []int
 	if random {
 		if seg.marathon != 0 {
@@ -460,14 +466,14 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 	}
 }
 
-func stripItem(item Item, strips map[string]stripSequence) Item {
+func stripItem(item *Item, strips map[string]stripSequence) *Item {
 	if strip, ok := strips[item.SourceID]; ok {
 		return strip.items[*strip.position%len(strip.items)]
 	}
 	return item
 }
 
-func takeSequence(seq []Item, at int, cursor time.Time, recent programmeHistory, gap time.Duration, strips map[string]stripSequence) (Item, int, bool) {
+func takeSequence(seq []*Item, at int, cursor time.Time, recent programmeHistory, gap time.Duration, strips map[string]stripSequence) (Item, int, bool) {
 	if len(seq) == 0 {
 		return Item{}, at, false
 	}
@@ -477,12 +483,12 @@ func takeSequence(seq []Item, at int, cursor time.Time, recent programmeHistory,
 		if !recent.eligible(it.Key, cursor, gap) {
 			continue
 		}
-		return it, (j + 1) % len(seq), true
+		return *it, (j + 1) % len(seq), true
 	}
 	return Item{}, at, false
 }
 
-func takeRandom(units [][]Item, pos []int, seed, salt, step int64, cursor time.Time, recent programmeHistory, gap time.Duration, last core.RatingKey) (Item, time.Time, bool) {
+func takeRandom(units [][]*Item, pos []int, seed, salt, step int64, cursor time.Time, recent programmeHistory, gap time.Duration, last core.RatingKey) (Item, time.Time, bool) {
 	open := openUnits(units, pos)
 	if len(open) == 0 {
 		clear(pos)
@@ -504,12 +510,12 @@ func takeRandom(units [][]Item, pos []int, seed, salt, step int64, cursor time.T
 			continue
 		}
 		pos[u]++
-		return it, time.Time{}, true
+		return *it, time.Time{}, true
 	}
 	return Item{}, ready, false
 }
 
-func openUnits(units [][]Item, pos []int) []int {
+func openUnits(units [][]*Item, pos []int) []int {
 	var open []int
 	for u := range units {
 		if pos[u] < len(units[u]) {
@@ -599,16 +605,16 @@ func appendProgramme(out *[]Programme, c Channel, item Item, cursor, finish, fro
 	}
 }
 
-func (seg segment) order(items, filler []Item, seed, salt int64) []Item {
+func (seg segment) order(items []*Item, filler []Item, seed, salt int64) []*Item {
 	return arrange(items, filler, seg.mode, seg.shuffle, seed, salt, seg.marathon)
 }
 
-func arrange(items, filler []Item, mode string, shuffle bool, seed, salt int64, marathon core.RatingKey) []Item {
+func arrange(items []*Item, filler []Item, mode string, shuffle bool, seed, salt int64, marathon core.RatingKey) []*Item {
 	src := items // read, never written
 	if marathon != 0 || mode == "marathon" {
 		src = marathonItems(src, marathon)
 	}
-	var ordered []Item
+	var ordered []*Item
 	switch mode {
 	case "shuffle":
 		ordered = flatten(shuffleUnits(unitsOf(src), seed, salt))
@@ -628,15 +634,14 @@ func arrange(items, filler []Item, mode string, shuffle bool, seed, salt int64, 
 	if len(filler) == 0 || len(ordered) == 0 || mode == "random" {
 		return ordered
 	}
-	var out []Item
+	out := make([]*Item, 0, 2*len(ordered))
 	for i, it := range ordered {
-		out = append(out, it)
-		out = append(out, filler[i%len(filler)])
+		out = append(out, it, &filler[i%len(filler)])
 	}
 	return out
 }
 
-func marathonItems(items []Item, key core.RatingKey) []Item {
+func marathonItems(items []*Item, key core.RatingKey) []*Item {
 	if key == 0 {
 		for _, it := range items {
 			if it.ShowKey != 0 {
@@ -648,7 +653,7 @@ func marathonItems(items []Item, key core.RatingKey) []Item {
 	if key == 0 {
 		return items
 	}
-	var out []Item
+	var out []*Item
 	for _, it := range items {
 		if it.ShowKey == key || it.Key == key {
 			out = append(out, it)
@@ -660,33 +665,32 @@ func marathonItems(items []Item, key core.RatingKey) []Item {
 	return out
 }
 
-func unitsOf(items []Item) [][]Item {
+func unitsOf(items []*Item) [][]*Item {
 	episodes := map[core.RatingKey]int{}
 	total := 0
-	for i := range items {
-		if show := items[i].ShowKey; show != 0 {
-			episodes[show]++
+	for _, it := range items {
+		if it.ShowKey != 0 {
+			episodes[it.ShowKey]++
 			total++
 		}
 	}
-	var out [][]Item
-	room := make([]Item, 0, total) // of all series, one behind the other
+	out := make([][]*Item, 0, len(items)-total+len(episodes))
+	room := make([]*Item, 0, total) // of all series, one behind the other
 	index := make(map[core.RatingKey]int, len(episodes))
-	for i := range items {
-		show := items[i].ShowKey
-		if show == 0 {
+	for i, it := range items {
+		if it.ShowKey == 0 {
 			out = append(out, items[i:i+1:i+1])
 			continue
 		}
-		at, ok := index[show]
+		at, ok := index[it.ShowKey]
 		if !ok {
 			at = len(out)
-			index[show] = at
-			start := len(room)
-			room = room[:start+episodes[show]]
-			out = append(out, room[start:start:start+episodes[show]])
+			index[it.ShowKey] = at
+			start, count := len(room), episodes[it.ShowKey]
+			room = room[:start+count]
+			out = append(out, room[start:start:start+count])
 		}
-		out[at] = append(out[at], items[i])
+		out[at] = append(out[at], it)
 	}
 	for i := range out {
 		if len(out[i]) < 2 {
@@ -706,8 +710,8 @@ func unitsOf(items []Item) [][]Item {
 	return out
 }
 
-func shuffleUnits(units [][]Item, seed, salt int64) [][]Item {
-	return orderBy(units, func(unit []Item) uint64 { return orderHash(seed+salt, unit[0]) })
+func shuffleUnits(units [][]*Item, seed, salt int64) [][]*Item {
+	return orderBy(units, func(unit []*Item) uint64 { return orderHash(seed+salt, unit[0]) })
 }
 
 // orderBy is list in the order of a number of each entry, which is asked once:
@@ -732,9 +736,9 @@ func orderBy[T any](list []T, number func(T) uint64) []T {
 	return out
 }
 
-func newestUnits(units [][]Item) [][]Item {
-	out := append([][]Item(nil), units...)
-	newest := func(u []Item) int64 {
+func newestUnits(units [][]*Item) [][]*Item {
+	out := append([][]*Item(nil), units...)
+	newest := func(u []*Item) int64 {
 		var m int64
 		for _, it := range u {
 			if it.ReleasedMS > m {
@@ -753,16 +757,16 @@ func newestUnits(units [][]Item) [][]Item {
 	return out
 }
 
-func flatten(units [][]Item) []Item {
+func flatten(units [][]*Item) []*Item {
 	return slices.Concat(units...)
 }
 
-func shuffleItems(items []Item, seed, salt int64) []Item {
-	return orderBy(items, func(item Item) uint64 { return orderHash(seed+salt, item) })
+func shuffleItems(items []*Item, seed, salt int64) []*Item {
+	return orderBy(items, func(item *Item) uint64 { return orderHash(seed+salt, item) })
 }
 
 // orderHash is the hash of "seed/key/title".
-func orderHash(seed int64, item Item) uint64 {
+func orderHash(seed int64, item *Item) uint64 {
 	var room [160]byte
 	text := append(strconv.AppendInt(room[:0], seed, 10), '/')
 	text = append(strconv.AppendInt(text, int64(item.Key), 10), '/')
@@ -779,15 +783,23 @@ func stepHash(seed, salt, step int64) uint64 {
 	return binary.BigEndian.Uint64(h[:8])
 }
 
+// zones keeps each zone that a channel names. Every break of a guide asks for its
+// channel's zone, and the standard library reads the zone's file each time.
+var zones sync.Map // string to *time.Location
+
 func zoneOf(name string) *time.Location {
 	if name == "" {
 		return time.UTC
+	}
+	if loc, ok := zones.Load(name); ok {
+		return loc.(*time.Location)
 	}
 	loc, err := time.LoadLocation(name)
 	if err != nil {
 		return time.UTC
 	}
-	return loc
+	kept, _ := zones.LoadOrStore(name, loc)
+	return kept.(*time.Location)
 }
 
 func dayStart(t time.Time, loc *time.Location) time.Time {

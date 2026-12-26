@@ -158,6 +158,7 @@ type Channel struct {
 	segmentInfo          func(string) (string, string, bool)
 	reel                 *ReelSnapshot
 	momentHistory        *momentHistory
+	memo                 *scheduleMemo
 	DVRMinutes           int             `json:"dvrMinutes,omitempty"`
 	Personal             *PersonalRecipe `json:"personal,omitempty"`
 	personalViewer       *core.User

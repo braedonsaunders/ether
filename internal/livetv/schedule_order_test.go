@@ -61,19 +61,33 @@ func TestShuffledOrderStaysWhatItWas(t *testing.T) {
 		}
 		return out
 	}
-	if got := unitsOf(items); !reflect.DeepEqual(got, units()) {
+	valuesOf := func(refs []*Item) []Item {
+		out := make([]Item, len(refs))
+		for i, ref := range refs {
+			out[i] = *ref
+		}
+		return out
+	}
+	unitValues := func(units [][]*Item) [][]Item {
+		out := make([][]Item, len(units))
+		for i, unit := range units {
+			out[i] = valuesOf(unit)
+		}
+		return out
+	}
+	if got := unitValues(unitsOf(refsOf(items))); !reflect.DeepEqual(got, units()) {
 		t.Fatal("the episodes of a series are grouped in another way")
 	}
 	for _, seed := range []int64{0, 1, -7, 71, 1 << 62} {
 		for _, salt := range []int64{0, 1793404800, -86400} {
 			want := append([]Item(nil), items...)
 			sort.SliceStable(want, func(i, j int) bool { return hash(seed+salt, want[i]) < hash(seed+salt, want[j]) })
-			if got := shuffleItems(items, seed, salt); !reflect.DeepEqual(got, want) {
+			if got := valuesOf(shuffleItems(refsOf(items), seed, salt)); !reflect.DeepEqual(got, want) {
 				t.Fatalf("seed %d, salt %d: titles in another order", seed, salt)
 			}
 			wantUnits := units()
 			sort.SliceStable(wantUnits, func(i, j int) bool { return hash(seed+salt, wantUnits[i][0]) < hash(seed+salt, wantUnits[j][0]) })
-			if got := shuffleUnits(unitsOf(items), seed, salt); !reflect.DeepEqual(got, wantUnits) {
+			if got := unitValues(shuffleUnits(unitsOf(refsOf(items)), seed, salt)); !reflect.DeepEqual(got, wantUnits) {
 				t.Fatalf("seed %d, salt %d: films and series in another order", seed, salt)
 			}
 			h := sha256.Sum256([]byte(fmt.Sprintf("r/%d/%d/%d", seed, salt, seed-salt)))
@@ -112,7 +126,7 @@ func TestAnOrderDoesNotCopyTheTitlesAgainAndAgain(t *testing.T) {
 	result := testing.Benchmark(func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			arrange(items, nil, "shuffle", false, 7, 1, 0)
+			arrange(refsOf(items), nil, "shuffle", false, 7, 1, 0)
 		}
 	})
 	if got := result.AllocedBytesPerOp(); got > 5*one/2 {

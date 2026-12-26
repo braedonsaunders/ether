@@ -1294,10 +1294,16 @@ func (s *Service) buildVirtualSnapshot(ctx context.Context, c Channel, now time.
 		if timeline {
 			rawChannel = gated
 		}
+		// Both schedules put the same titles in order. The kept channels must not
+		// hold on to what is only needed while they are made.
+		memo := &scheduleMemo{}
+		rawChannel.memo = memo
 		raw := Schedule(rawChannel, from, until)
 		playback, guide := raw, raw
 		if !timeline && hasGraphics {
-			rundown := Schedule(gated, start, end)
+			onAir := gated
+			onAir.memo = memo
+			rundown := Schedule(onAir, start, end)
 			playback = rundown
 			if !start.Equal(from) || !end.Equal(until) {
 				playback = programmeSlice(rundown, from, until)
