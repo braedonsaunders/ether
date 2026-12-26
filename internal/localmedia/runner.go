@@ -263,7 +263,14 @@ func NewRunner(svc *Service, opts RunnerOptions) *Runner {
 		},
 		Yield: func(ctx context.Context) bool {
 			run, _ := ctx.Value(scanEpochKey{}).(*scanRunState)
-			return run != nil && !run.oneFolder && svc.rootScanLock(run.rootID).urgent.Load() > 0 && time.Now().After(run.yieldFrom)
+			if run == nil || run.oneFolder {
+				return false
+			}
+			urgent := func() bool { return svc.rootScanLock(run.rootID).urgent.Load() > 0 }
+			if catchUp, _ := ctx.Value(catchUpKey{}).(*catchUpScan); catchUp != nil {
+				catchUp.standBack(ctx, svc.db, urgent)
+			}
+			return urgent() && time.Now().After(run.yieldFrom)
 		},
 		Resume: func(ctx context.Context) *scan.Rest {
 			if run, _ := ctx.Value(scanEpochKey{}).(*scanRunState); run != nil {
@@ -285,6 +292,26 @@ func NewRunner(svc *Service, opts RunnerOptions) *Runner {
 		},
 	}
 	return r
+}
+
+type catchUpKey struct{}
+
+// catchUpScan is the look at all folders after a start. It begins at once, and between two
+// folders it stands back for the people who wait for a page.
+type catchUpScan struct{ left time.Duration }
+
+const (
+	catchUpStandsBack = 3 * time.Minute // in all
+	catchUpPause      = 5 * time.Second // before one folder
+)
+
+func (c *catchUpScan) standBack(ctx context.Context, db *sql.DB, urgent func() bool) {
+	if c.left <= 0 {
+		return
+	}
+	since := time.Now()
+	_ = store.GiveWay(store.WithClientWaiting(ctx, urgent), db, min(c.left, catchUpPause))
+	c.left -= time.Since(since)
 }
 
 // --- type bridges (field-for-field by design) ---
@@ -2541,6 +2568,7 @@ func (r *Runner) Start(ctx context.Context) error {
 	}()
 	go func() {
 		defer r.wg.Done()
+		ctx := context.WithValue(ctx, catchUpKey{}, &catchUpScan{left: catchUpStandsBack})
 		for _, root := range roots {
 			if ctx.Err() != nil {
 				return
