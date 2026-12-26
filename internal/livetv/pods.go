@@ -230,11 +230,8 @@ func (c Channel) podItemsAround(at time.Time, budget time.Duration, betweenProgr
 	}
 
 	reserved := intrinsicBumperDur
-	pool := append([]ReelClip(nil), c.reel.Clips...)
 	day := dayStart(at, zoneOf(c.Timezone)).Unix()
-	sort.SliceStable(pool, func(i, j int) bool {
-		return stepHash(c.Seed, day, int64Hash(pool[i].ID)) < stepHash(c.Seed, day, int64Hash(pool[j].ID))
-	})
+	pool := orderBy(c.reel.Clips, func(clip ReelClip) uint64 { return stepHash(c.Seed, day, int64Hash(clip.ID)) })
 	// Rotate a stable daily permutation by the pod clock, preserving reproducibility.
 	if len(pool) > 0 {
 		lp := int64(len(pool))

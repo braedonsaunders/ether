@@ -1,10 +1,13 @@
 package livetv
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -315,7 +318,10 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 	var units [][]Item
 	var pos []int
 	if random {
-		units = unitsOf(arrange(items, nil, "order", false, c.Seed, salt, seg.marathon))
+		if seg.marathon != 0 {
+			items = marathonItems(items, seg.marathon)
+		}
+		units = unitsOf(items)
 		pos = make([]int, len(units))
 		if len(units) == 0 {
 			fillGap(out, c, seg.filler, anchor, end, from, until)
@@ -598,7 +604,7 @@ func (seg segment) order(items, filler []Item, seed, salt int64) []Item {
 }
 
 func arrange(items, filler []Item, mode string, shuffle bool, seed, salt int64, marathon core.RatingKey) []Item {
-	src := append([]Item(nil), items...)
+	src := items // read, never written
 	if marathon != 0 || mode == "marathon" {
 		src = marathonItems(src, marathon)
 	}
@@ -655,19 +661,32 @@ func marathonItems(items []Item, key core.RatingKey) []Item {
 }
 
 func unitsOf(items []Item) [][]Item {
+	episodes := map[core.RatingKey]int{}
+	total := 0
+	for i := range items {
+		if show := items[i].ShowKey; show != 0 {
+			episodes[show]++
+			total++
+		}
+	}
 	var out [][]Item
-	index := map[core.RatingKey]int{}
-	for _, it := range items {
-		if it.ShowKey == 0 {
-			out = append(out, []Item{it})
+	room := make([]Item, 0, total) // of all series, one behind the other
+	index := make(map[core.RatingKey]int, len(episodes))
+	for i := range items {
+		show := items[i].ShowKey
+		if show == 0 {
+			out = append(out, items[i:i+1:i+1])
 			continue
 		}
-		if i, ok := index[it.ShowKey]; ok {
-			out[i] = append(out[i], it)
-			continue
+		at, ok := index[show]
+		if !ok {
+			at = len(out)
+			index[show] = at
+			start := len(room)
+			room = room[:start+episodes[show]]
+			out = append(out, room[start:start:start+episodes[show]])
 		}
-		index[it.ShowKey] = len(out)
-		out = append(out, []Item{it})
+		out[at] = append(out[at], items[i])
 	}
 	for i := range out {
 		if len(out[i]) < 2 {
@@ -688,10 +707,28 @@ func unitsOf(items []Item) [][]Item {
 }
 
 func shuffleUnits(units [][]Item, seed, salt int64) [][]Item {
-	out := append([][]Item(nil), units...)
-	sort.SliceStable(out, func(i, j int) bool {
-		return orderHash(seed+salt, out[i][0]) < orderHash(seed+salt, out[j][0])
+	return orderBy(units, func(unit []Item) uint64 { return orderHash(seed+salt, unit[0]) })
+}
+
+// orderBy is list in the order of a number of each entry, which is asked once:
+// a comparison that made it anew hashed every title of a channel twenty times,
+// for each day of its guide. Entries with the same number keep their order.
+func orderBy[T any](list []T, number func(T) uint64) []T {
+	type place struct {
+		number uint64
+		at     int
+	}
+	places := make([]place, len(list))
+	for i, entry := range list {
+		places[i] = place{number(entry), i}
+	}
+	slices.SortFunc(places, func(a, b place) int {
+		return cmp.Or(cmp.Compare(a.number, b.number), cmp.Compare(a.at, b.at))
 	})
+	out := make([]T, len(list))
+	for i, p := range places {
+		out[i] = list[p.at]
+	}
 	return out
 }
 
@@ -717,28 +754,28 @@ func newestUnits(units [][]Item) [][]Item {
 }
 
 func flatten(units [][]Item) []Item {
-	var out []Item
-	for _, u := range units {
-		out = append(out, u...)
-	}
-	return out
+	return slices.Concat(units...)
 }
 
 func shuffleItems(items []Item, seed, salt int64) []Item {
-	ordered := append([]Item(nil), items...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		return orderHash(seed+salt, ordered[i]) < orderHash(seed+salt, ordered[j])
-	})
-	return ordered
+	return orderBy(items, func(item Item) uint64 { return orderHash(seed+salt, item) })
 }
 
+// orderHash is the hash of "seed/key/title".
 func orderHash(seed int64, item Item) uint64 {
-	h := sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%s", seed, item.Key, item.Title)))
+	var room [160]byte
+	text := append(strconv.AppendInt(room[:0], seed, 10), '/')
+	text = append(strconv.AppendInt(text, int64(item.Key), 10), '/')
+	h := sha256.Sum256(append(text, item.Title...))
 	return binary.BigEndian.Uint64(h[:8])
 }
 
+// stepHash is the hash of "r/seed/salt/step".
 func stepHash(seed, salt, step int64) uint64 {
-	h := sha256.Sum256([]byte(fmt.Sprintf("r/%d/%d/%d", seed, salt, step)))
+	var room [80]byte
+	text := append(strconv.AppendInt(append(room[:0], "r/"...), seed, 10), '/')
+	text = append(strconv.AppendInt(text, salt, 10), '/')
+	h := sha256.Sum256(strconv.AppendInt(text, step, 10))
 	return binary.BigEndian.Uint64(h[:8])
 }
 

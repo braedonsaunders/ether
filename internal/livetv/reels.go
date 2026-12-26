@@ -3,7 +3,6 @@ package livetv
 import (
 	"context"
 	"slices"
-	"sort"
 	"time"
 )
 
@@ -121,10 +120,10 @@ func (c Channel) reelItems(at time.Time, budget time.Duration) []Item {
 	if target <= 0 {
 		target = 60 * time.Second
 	}
-	pool := append([]ReelClip(nil), c.reel.Clips...)
+	pool := c.reel.Clips
 	if c.reel.Order == "shuffle" {
-		sort.SliceStable(pool, func(i, j int) bool {
-			return stepHash(c.Seed, int64(len(pool)), at.UnixNano()+int64Hash(pool[i].ID)) < stepHash(c.Seed, int64(len(pool)), at.UnixNano()+int64Hash(pool[j].ID))
+		pool = orderBy(pool, func(clip ReelClip) uint64 {
+			return stepHash(c.Seed, int64(len(c.reel.Clips)), at.UnixNano()+int64Hash(clip.ID))
 		})
 	}
 	var out []Item
