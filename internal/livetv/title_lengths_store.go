@@ -413,8 +413,8 @@ func (s *Service) keepFacts(ctx context.Context, known, learned map[core.RatingK
 	defer tx.Rollback()
 	const put = `INSERT INTO livetv_title_lengths(channel_id,title_key,from_ms,length_ms,note) VALUES('',?,?,?,?)
 		ON CONFLICT(channel_id,title_key,from_ms) DO UPDATE SET length_ms=excluded.length_ms,note=excluded.note`
-	for key, fact := range learned {
-		note := ""
+	for _, key := range slices.Sorted(maps.Keys(learned)) { // another server may keep the same ones now
+		fact, note := learned[key], ""
 		if fact.played {
 			note = "played"
 		}
