@@ -1007,8 +1007,58 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining = min(remaining, max(time.Until(deadline), 0))
 	}
-	primaryCount := len(candidates)
-	for index := 0; index < len(candidates); index++ {
+	candidates = s.runningFirst(ctx, c, candidates)
+	only, primaryCount := len(candidates) == 1, len(candidates)
+	// Every input is asked for a place before the viewer waits for one.
+	type fullInput struct {
+		candidate, src, grant StreamSource
+		headers               http.Header
+	}
+	var full []fullInput
+	var admitted *fullInput
+	waited := false
+	noWait := context.WithValue(ctx, providerWaitKey{}, time.Time{})
+	grantInput := func(ctx context.Context, in fullInput) error {
+		ss.inputURL, ss.inputSource = in.grant.URL, in.grant
+		ss.inputHeaders = in.headers.Clone()
+		ss.setSniffedManifest(nil)
+		return s.grantInputForContext(ctx, ss, in.grant, in.headers, true, s.latencyPolicy().TargetLatency())
+	}
+	for index := 0; ; index++ {
+		if index == primaryCount && len(full) > 0 && !waited {
+			waited = true
+			busy := make([]StreamSource, len(full))
+			for i := range full {
+				busy[i] = full[i].src
+			}
+			started := time.Now()
+			free, err := s.awaitFreeSource(ctx, c, busy, func(ctx context.Context, i int) error { return grantInput(ctx, full[i]) })
+			if err != nil && (free < 0 || ctx.Err() != nil) {
+				last = Diagnose("source_start", err)
+				if ctx.Err() == nil {
+					for _, src := range busy {
+						failures = append(failures, inputFailure(src.ID, last))
+						s.recordSourceHealth(c.ID, src, err, false)
+					}
+				}
+				s.sessionLog(ss).Warn("live sources all in use", append(Diagnose("source_start", err).LogAttrs(), "elapsed", time.Since(started), "sources", len(busy))...)
+			} else {
+				if err == nil {
+					admitted = &full[free]
+				}
+				again := []StreamSource{full[free].candidate}
+				for i := range full {
+					if i != free {
+						again = append(again, full[i].candidate)
+					}
+				}
+				candidates = slices.Insert(candidates, index, again...)
+				primaryCount += len(again)
+			}
+		}
+		if index >= len(candidates) {
+			break
+		}
 		src := candidates[index]
 		if relaySeed != nil && (index > 0 || src.ID != relaySeed.src.ID) {
 			// Give different candidates the full provider capacity.
@@ -1026,7 +1076,15 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 		connectBudget := remaining / time.Duration(len(candidates)-index)
 		resolveCtx, stopResolve := context.WithTimeout(ctx, connectBudget)
 		resolveStarted := time.Now()
-		resolvedURL, resolvedRawHdrs, headers, err := s.resolveSessionSource(resolveCtx, ss, c, &src)
+		var resolvedURL string
+		var resolvedRawHdrs map[string]string
+		var headers http.Header
+		var err error
+		if admitted != nil {
+			resolvedURL, resolvedRawHdrs, headers, src = admitted.grant.URL, admitted.grant.Headers, admitted.headers, admitted.src
+		} else {
+			resolvedURL, resolvedRawHdrs, headers, err = s.resolveSessionSource(resolveCtx, ss, c, &src)
+		}
 		resolveElapsed := time.Since(resolveStarted)
 		stopResolve()
 		if err != nil {
@@ -1041,7 +1099,7 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 		}
 		sniffBudget := max(connectBudget-resolveElapsed, 0)
 		probeBudget := max(remaining-resolveElapsed, 0)
-		if len(candidates) > 1 {
+		if !only {
 			probeBudget = min(max(sniffBudget, steadyProbeBudget-resolveElapsed), max(iptvProbeBudget-resolveElapsed, 0))
 			if deadline, ok := ctx.Deadline(); ok {
 				probeBudget = min(probeBudget, max(time.Until(deadline), 0))
@@ -1054,18 +1112,26 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 			relaySeed.close(s)
 			relaySeed = nil
 		}
-		ss.inputURL, ss.inputSource = resolvedURL, grantSrc
-		ss.inputHeaders = headers.Clone()
-		ss.setSniffedManifest(nil)
 		ss.info.MediaInfo, ss.relayInfo = nil, nil
 		ss.startDeadline = time.Time{}
 		// ffmpeg and ffprobe read this input through a loopback grant, never
 		// with the provider URL or headers on their command line.
 		var spent, openingWait time.Duration
 		admissionStarted := time.Now()
-		err = s.withProviderCapacity(ctx, c, src, func(admitCtx context.Context) error {
-			return s.grantInputForContext(admitCtx, ss, grantSrc, headers, true, s.latencyPolicy().TargetLatency())
-		})
+		if admitted != nil {
+			admitted = nil
+		} else {
+			in := fullInput{candidate: candidates[index], src: src, grant: grantSrc, headers: headers}
+			err = s.withProviderCapacity(noWait, c, src, func(admitCtx context.Context) error { return grantInput(admitCtx, in) })
+			if errors.Is(err, ErrProviderBusy) && !waited && ctx.Err() == nil {
+				relaySeed.close(s)
+				relaySeed = nil
+				remaining = max(remaining-min(resolveElapsed, connectBudget), 0)
+				full = append(full, in)
+				log.Debug("live source has no free connection", "next_candidate", index+1 < primaryCount)
+				continue
+			}
+		}
 		// Provider pacing and slot contention have their own budgets.
 		if err == nil {
 			_, err = s.paceSessionInput(ctx, ss)
@@ -1073,7 +1139,7 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 		admissionElapsed := time.Since(admissionStarted)
 		if err == nil {
 			probeStarted := time.Now()
-			err = s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, primaryCount > 1 && index < primaryCount, primaryCount == 1)
+			err = s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, !only && index < primaryCount, only)
 			spent = time.Since(probeStarted)
 			if err == nil {
 				openingStarted := time.Now()
@@ -1099,7 +1165,7 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 				s.rememberTuneFacts(ss)
 			}
 			readyAttrs := []any{"elapsed", time.Since(started), "resolve", resolveElapsed, "admission_and_pacing", admissionElapsed, "prepare_input_and_output", spent, "opening_window_wait", openingWait}
-			if index > 0 {
+			if candidates[0].ID != src.ID {
 				readyAttrs = append(readyAttrs, "from", candidates[0].ID, "to", src.ID)
 				readyAttrs = append(readyAttrs, s.duplicateFailoverLogAttrs(c, candidates[0], src)...)
 			}

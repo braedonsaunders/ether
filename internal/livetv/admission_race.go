@@ -1,8 +1,10 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -69,7 +71,17 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 	var failures []TuneInputFailure
 	var last error = core.ErrNotAvailable
 	silent, radio := false, false
-	for len(pending) > 0 || running > 0 {
+	// Every input is asked for a place before the viewer waits for one, once for all.
+	var full []StreamSource
+	var waitUntil time.Time
+	waited, faulty := false, false
+	for len(pending) > 0 || running > 0 || len(full) > 0 && !waited && winner == nil && ctx.Err() == nil {
+		if len(pending) == 0 && running == 0 {
+			waited = true
+			pending, full = full, nil
+			waitUntil = time.Now().Add(s.longestSlotWait(ctx, c, pending))
+			restoreProbe(steadyProbeBudget)
+		}
 		for winner == nil && life.Err() == nil && running < 3 {
 			if remainingProbe() < steadyMinRemainingProbe {
 				if len(candidates) > 0 && len(failures) == 0 && errors.Is(last, core.ErrNotAvailable) {
@@ -116,6 +128,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 			}
 			active[account]++
 			running++
+			admission := context.WithValue(life, providerWaitKey{}, waitUntil)
 			go func(src StreamSource, account string, serial bool) {
 				started := time.Now()
 				var link *steadyLink
@@ -138,7 +151,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					openCtx, stopOpen := context.WithTimeout(life, openBudget)
 					opened := time.Now()
 					var err error
-					link, err = s.linkSteadySourceWithState(openCtx, c, src, "broadcast-"+c.ID+"-admit-"+randomID(), s.latencyPolicy().TargetLatency()+s.latencyPolicy().SegmentDuration(), direct, manifest, life)
+					link, err = s.linkSteadySourceWithState(openCtx, c, src, "broadcast-"+c.ID+"-admit-"+randomID(), s.latencyPolicy().TargetLatency()+s.latencyPolicy().SegmentDuration(), direct, manifest, admission)
 					sourceOpenElapsed += time.Since(opened)
 					stopOpen()
 					if err != nil {
@@ -230,7 +243,24 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 		if r.err == nil {
 			r.err = core.ErrNotAvailable
 		}
-		last = r.err
+		if errors.Is(r.err, ErrProviderBusy) {
+			if !waited {
+				full = append(full, r.src)
+				continue
+			}
+			// The others of this account wait for the same place.
+			pending = slices.DeleteFunc(pending, func(src StreamSource) bool {
+				same := r.account != "" && cmp.Or(src.AuthSourceID, c.SourceID) == r.account
+				if same {
+					failures = append(failures, inputFailure(src.ID, r.err))
+				}
+				return same
+			})
+		}
+		// A fault says more of the channel than an input that is only full.
+		if busy := errors.Is(r.err, ErrProviderBusy); !busy || !faulty {
+			last, faulty = r.err, !busy
+		}
 		failures = append(failures, inputFailure(r.src.ID, r.err))
 		if !errors.Is(r.err, ErrProviderBusy) && !errors.Is(r.err, ErrProviderPaced) && !errors.Is(r.err, ErrProviderAccountInactive) && life.Err() == nil {
 			s.recordSourceHealth(c.ID, r.src, r.err, false)

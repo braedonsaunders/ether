@@ -350,7 +350,7 @@ func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *direct
 	if ok, load, budget := s.steadyCapacity(smallest); !ok && !rockSolid {
 		return nil, steadyRefusedCapacity, "encode capacity in use (" + formatCores(load) + " of " + formatCores(budget) + " cores)", nil
 	}
-	candidates := s.orderedSourceCandidates(c)
+	candidates := s.runningFirst(ctx, c, s.orderedSourceCandidates(c))
 	probed, failures, silent, radio, last := s.raceSteadyInputsSeed(ctx, c, candidates, direct, manifest)
 	if radio && probed == nil {
 		return nil, steadyRefusedAudioOnly, "audio-only source plays direct", nil
