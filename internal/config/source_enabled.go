@@ -2,8 +2,8 @@ package config
 
 import "encoding/json"
 
-// Older stored backfill accounts already had the last-resort throughput
-// policy. Keep it until the owner explicitly changes the new setting.
+// Stored backfill accounts were only ever asked for articles that the others lack. They
+// count as paid by the gigabyte, and stay so, until the owner changes the new setting.
 func migrateUsenetMetered(doc map[string]any) bool {
 	usenet, _ := doc["usenet"].(map[string]any)
 	providers, _ := usenet["providers"].([]any)

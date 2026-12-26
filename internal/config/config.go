@@ -466,8 +466,8 @@ type UsenetProvider struct {
 	Connections int    `json:"connections"`
 	// Priority: lower is tried first.
 	Priority int  `json:"priority"`
-	Backfill bool `json:"backfill"` // reserved for misses and throughput escalation
-	Metered  bool `json:"metered"`  // throughput escalation only at critical runway
+	Backfill bool `json:"backfill"` // reserved for misses, and for throughput unless metered
+	Metered  bool `json:"metered"`  // paid by the gigabyte: only for misses, never for throughput
 	Enabled  bool `json:"enabled"`
 	// MinIdle overrides Usenet.MinIdle for this provider: 0 = inherit the
 	// global setting, positive = that many warm connections, negative =

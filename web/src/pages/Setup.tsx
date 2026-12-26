@@ -2001,7 +2001,7 @@ export default function Setup() {
                         {t("Metered (block) account")}
                         <span className="block text-fg-subtle">
                           {t(
-                            "Ether only uses this account for throughput help when playback is about to stop.",
+                            "Ether only uses this account for articles that the other accounts don't have.",
                           )}
                         </span>
                       </span>
