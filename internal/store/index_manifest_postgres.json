@@ -106,7 +106,6 @@
 {"name":"catalog_person_names_search_tokens","table":"catalog_person_names","def":"ON catalog_person_names USING gin (array_to_tsvector(array_remove(string_to_array(search_terms, ' '::text), ''::text))) WHERE (credits \u003e 0)"},
 {"name":"catalog_person_names_trgm","table":"catalog_person_names","def":"ON catalog_person_names USING gin (name @TRGM@)"},
 {"name":"catalog_person_names_unicode_trgm","table":"catalog_person_names","def":"ON catalog_person_names USING gin (ether_search_key(search_terms) @TRGM@) WHERE (credits \u003e 0)"},
-{"name":"catalog_person_title_rank_order","table":"catalog_person_title_rank","def":"ON catalog_person_title_rank USING btree (person_tmdb, type, popularity DESC, key)"},
 {"name":"catalog_rank_a_all","table":"catalog_rank_a","def":"ON catalog_rank_a USING btree (type, adult, rk)"},
 {"name":"catalog_rank_a_lang","table":"catalog_rank_a","def":"ON catalog_rank_a USING btree (type, browsable, adult, language, rk)"},
 {"name":"catalog_rank_a_pop","table":"catalog_rank_a","def":"ON catalog_rank_a USING btree (type, browsable, adult, rk, key, release_known, released_ts)"},

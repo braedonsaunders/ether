@@ -101,7 +101,6 @@
 {"name":"catalog_person_names_name_fold","table":"catalog_person_names","def":"ON catalog_person_names(name_fold, person_tmdb) WHERE name_fold IS NOT NULL"},
 {"name":"catalog_person_names_name_unfolded","table":"catalog_person_names","def":"ON catalog_person_names(name_fold, person_tmdb) WHERE name_fold IS NULL AND name GLOB '*[-􏿿]*'"},
 {"name":"catalog_person_names_search_joined","table":"catalog_person_names","def":"ON catalog_person_names (substr(search_terms,1,instr(search_terms,' ')-1), credits DESC, person_tmdb) WHERE credits\u003e0"},
-{"name":"catalog_person_title_rank_order","table":"catalog_person_title_rank","def":"ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key)"},
 {"name":"catalog_rank_a_all","table":"catalog_rank_a","def":"ON catalog_rank_a(type, adult, rk)"},
 {"name":"catalog_rank_a_lang","table":"catalog_rank_a","def":"ON catalog_rank_a(type, browsable, adult, language, rk)"},
 {"name":"catalog_rank_a_pop","table":"catalog_rank_a","def":"ON catalog_rank_a(type, browsable, adult, rk, key, release_known, released_ts)"},

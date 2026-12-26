@@ -401,22 +401,15 @@ func (c *Catalog) PersonCreditKeys(ctx context.Context, person int64, types []co
 	if person <= 0 || limit <= 0 || len(types) == 0 {
 		return nil, nil
 	}
-	q, args := c.personCreditKeysQuery(ctx, person, types, limit)
-	rows, err := c.db.QueryContext(ctx, q, args...)
+	top, err := c.personTopTitles(ctx, []int64{person}, types, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []core.RatingKey
-	for rows.Next() {
-		var key int64
-		var popularity float64
-		if err := rows.Scan(&key, &popularity); err != nil {
-			return nil, err
-		}
-		out = append(out, core.RatingKey(key))
+	for _, title := range top[person] {
+		out = append(out, title.key)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // PersonCreditForms returns the distinct forms (name, and whether a
@@ -491,54 +484,6 @@ func (c *Catalog) PersonFormKeys(ctx context.Context, person int64, types []core
 		out = append(out, core.RatingKey(key))
 	}
 	return out, rows.Err()
-}
-
-// personCreditKeysQuery is personCreditKeysSQL, or until the rank table is
-// complete after an upgrade (RunPostgresPersonTitleRank on PostgreSQL,
-// catalog_person_title_rank_backfill on SQLite), the credit walk it replaced.
-func (c *Catalog) personCreditKeysQuery(ctx context.Context, person int64, types []core.MediaType, limit int) (string, []any) {
-	if c.personRankComplete(ctx) {
-		return personCreditKeysSQL(person, types, limit)
-	}
-	return personCreditWalkSQL("?", []any{person}, types, limit, store.DialectOf(c.db) == store.Postgres)
-}
-
-// personCreditWalkSQL is personTopCreditsSQL read from the credits and the
-// titles, for while the rank table is not complete.
-func personCreditWalkSQL(person string, personArgs []any, types []core.MediaType, limit int, postgres bool) (string, []any) {
-	in := strings.TrimSuffix(strings.Repeat("?,", len(types)), ",")
-	args := append([]any{}, personArgs...)
-	for _, t := range types {
-		args = append(args, string(t))
-	}
-	admission := `t.adult=0 AND ` + searchWithoutAlias("t.key") + ` AND t.type IN (` + in + `)`
-	order := ` ORDER BY t.popularity DESC,t.key LIMIT ?`
-	args = append(args, limit)
-	if postgres {
-		// The fallback still ranks all eligible credits for this person.
-		// Deduplicate roles before probing each title by its key.
-		return `SELECT t.key,t.popularity FROM (
-			SELECT DISTINCT cr.key FROM catalog_credits cr WHERE cr.person_tmdb=` + person + `
-		) AS credited CROSS JOIN LATERAL (
-			SELECT t.key,t.popularity FROM catalog_titles t WHERE t.key=credited.key AND ` + admission + ` OFFSET 0
-		) AS t` + order, args
-	}
-	return `SELECT DISTINCT t.key,t.popularity FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
-		WHERE cr.person_tmdb=` + person + ` AND ` + admission + order, args
-}
-
-func (c *Catalog) personRankComplete(ctx context.Context) bool {
-	if store.DialectOf(c.db) == store.Postgres {
-		return c.personRankReady.Load()
-	}
-	if c.personRankReady.Load() {
-		return true
-	}
-	applied, err := store.Applied(ctx, c.db, personTitleRankComponent, 1)
-	if err == nil && applied {
-		c.personRankReady.Store(true)
-	}
-	return err == nil && applied
 }
 
 func personTypeArgs(person int64, types []core.MediaType) (string, []any) {

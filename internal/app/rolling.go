@@ -243,7 +243,6 @@ func (a *App) runDeferredPostgresIndexes(ctx context.Context) {
 		a.availability.WakeSeasonRevisits()
 	}
 	if a.catalog != nil {
-		a.catalog.RunPostgresPersonTitleRank(ctx)
 		a.catalog.RunPostgresStoredLexicon(ctx)
 	}
 	if ctx.Err() == nil {

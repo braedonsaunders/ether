@@ -336,9 +336,7 @@ func TestIndexDropsStayInTheirComponent(t *testing.T) {
 
 // shippedForeignIndexDrops are "component/version index" drops of an index
 // another component created, released before 0.4.2.
-var shippedForeignIndexDrops = []string{
-	"catalog_person_credit_order/1 catalog_person_title_rank_top", // v0.4.2-beta.7
-}
+var shippedForeignIndexDrops = []string{}
 
 // upgradedServerDatabase is a SQLite database without this release's title
 // indexes that a server opened and finished upgrading, as it does after it

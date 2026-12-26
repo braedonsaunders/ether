@@ -113,7 +113,7 @@ func TestPostgresPersonCreditTitlesProbeOnlyMatchingCredits(t *testing.T) {
 			t.Fatalf("credits = %+v, titles = %+v", credits, titles)
 		}
 		for _, stmt := range stats.Statements() {
-			if !strings.Contains(stmt.SQL, "AS credit_popularity") {
+			if !strings.Contains(stmt.SQL, "AS credit_key") {
 				continue
 			}
 			if stmt.Count != 1 || len(stmt.Args) != 1 || !strings.Contains(stmt.SQL, "WHERE key=k.key OFFSET 0") {
@@ -149,10 +149,9 @@ func TestPostgresPersonCreditTitlesProbeOnlyMatchingCredits(t *testing.T) {
 		}
 		t.Fatal("credit batch statement was not captured")
 	}
-	t.Run("before rank backfill", check)
-	c.RunPostgresPersonTitleRank(ctx)
-	if !c.personRankComplete(ctx) {
-		t.Fatal("person credit rank is still pending")
+	t.Run("before the daily popularity", check)
+	if _, err := c.RebuildRank(ctx); err != nil {
+		t.Fatal(err)
 	}
-	t.Run("after rank backfill", check)
+	t.Run("with the daily popularity", check)
 }

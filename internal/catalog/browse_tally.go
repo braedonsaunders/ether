@@ -139,21 +139,11 @@ func rebuildBrowseTally(ctx context.Context, db execer) error {
 
 // RebuildLibraryCounts recounts the trigger-kept library totals (the browse
 // and dashboard tallies and the series' episode rating histograms) from the
-// stored titles and credits, including facet identifiers and people ranks,
+// stored titles and credits, including facet identifiers,
 // for a bulk load that set the catalogue's triggers aside (the performance
 // fixture). now is the catalogue's clock: the members released after it are
 // pending, so a fixture on a fixed clock settles against that clock.
 func RebuildLibraryCounts(ctx context.Context, db *sql.DB, now time.Time) error {
-	return rebuildLibraryCounts(ctx, db, now, true)
-}
-
-// RebuildPostgresStagingCounts omits the SQLite-only credit ranking index
-// from a staging database whose rows are copied into PostgreSQL.
-func RebuildPostgresStagingCounts(ctx context.Context, db *sql.DB, now time.Time) error {
-	return rebuildLibraryCounts(ctx, db, now, false)
-}
-
-func rebuildLibraryCounts(ctx context.Context, db *sql.DB, now time.Time, includePersonRank bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -199,11 +189,6 @@ func rebuildLibraryCounts(ctx context.Context, db *sql.DB, now time.Time, includ
 	sqlite := store.DialectOf(db) == store.SQLite
 	if err := rebuildFranchiseTally(ctx, tx, sqlite, !sqlite); err != nil {
 		return err
-	}
-	if sqlite && includePersonRank {
-		if err := rebuildPersonTitleRank(ctx, tx); err != nil {
-			return err
-		}
 	}
 	return tx.Commit()
 }

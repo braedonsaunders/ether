@@ -622,7 +622,7 @@ func (c *Catalog) tierSwap(ctx context.Context, p *TierMigration) error {
 	lateTook := time.Since(lateBegan)
 	type trig struct{ name, sql string }
 	var saved []trig
-	rows, err := tx.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='trigger' AND (tbl_name IN ('catalog_titles', ?) OR name IN ('catalog_person_title_rank_credit_insert','catalog_person_title_rank_credit_update')) ORDER BY name`, tierKeepTable)
+	rows, err := tx.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('catalog_titles', ?) ORDER BY name`, tierKeepTable)
 	if err != nil {
 		return err
 	}

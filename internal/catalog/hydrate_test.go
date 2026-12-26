@@ -265,11 +265,6 @@ func TestPeopleNameIndexFollowsCredits(t *testing.T) {
 		if !strings.Contains(mplan, "VIRTUAL TABLE INDEX") || !strings.Contains(mplan, "SEARCH p USING INTEGER PRIMARY KEY") || strings.Contains(mplan, "SCAN p") {
 			t.Fatalf("MatchPeople plan did not use FTS index:\n%s", mplan)
 		}
-		cq, cargs := personCreditKeysSQL(7, []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeEpisode}, 10)
-		cplan := explainQueryPlan(t, db, cq, cargs...)
-		if !strings.Contains(cplan, "catalog_person_title_rank_order") || strings.Contains(cplan, "SCAN r") {
-			t.Fatalf("PersonCreditKeys plan scanned instead of using indexes:\n%s", cplan)
-		}
 	}
 	// Replacing a title's cast drops a person whose last credit went.
 	store1(core.MovieKey(1), core.Person{TMDB: 7, Name: "Ringo Starr"})

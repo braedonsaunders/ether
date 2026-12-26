@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -60,19 +62,14 @@ func (c *Catalog) PersonCreditTitles(ctx context.Context, persons []int64, types
 }
 
 // personCredits reads persons' credits in one statement, a row per credit;
-// withTitles also reads each credited title's row. The people are one bound
-// list and each person's most popular titles are read for that person
-// (correlated), so the statement is the same for any number of people.
+// withTitles also reads each credited title's row. The people and their most
+// popular titles (personTopTitles) are one bound list, so the statement is the
+// same for any number of people.
 func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []core.MediaType, limit int, withTitles bool) (map[int64][]core.PersonCredit, map[core.RatingKey]core.Title, error) {
 	out := map[int64][]core.PersonCredit{}
 	titles := map[core.RatingKey]core.Title{}
-	list := make([]core.RatingKey, 0, len(persons))
-	for _, p := range persons {
-		if p > 0 {
-			list = append(list, core.RatingKey(p))
-		}
-	}
-	if len(list) == 0 || len(types) == 0 || limit <= 0 {
+	persons = slices.DeleteFunc(slices.Clone(persons), func(p int64) bool { return p <= 0 })
+	if len(persons) == 0 || len(types) == 0 || limit <= 0 {
 		return out, titles, nil
 	}
 	cols := ""
@@ -89,51 +86,48 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 			}
 		}
 	}
-	// Each person's most popular credited titles, then that person's
-	// credit rows on them. SQLite has no LATERAL: a table-valued function's
-	// argument may name the tables before it, so the person's keys come as
-	// one JSON array, and the rank row gives each key's popularity exactly.
-	person := "CAST(pj.value AS BIGINT)"
-	postgres := store.DialectOf(c.db) == store.Postgres
-	top, topArgs := personTopCreditsSQL(person, nil, types, limit)
-	rankJoin := "catalog_person_title_rank k ON k.key=kj.value AND k.person_tmdb=pj.value"
-	if !c.personRankComplete(ctx) {
-		// Until the rank table is filled after an upgrade, the credits
-		// themselves give each person's titles, and the title its
-		// popularity (personCreditKeysQuery).
-		top, topArgs = personCreditWalkSQL(person, nil, types, limit, postgres)
-		rankJoin = "catalog_titles k ON k.key=kj.value"
+	top, err := c.personTopTitles(ctx, persons, types, limit)
+	if err != nil {
+		return nil, nil, err
 	}
-	from := ` FROM json_each(?) AS pj
-		CROSS JOIN json_each((SELECT json_group_array(key) FROM (` + top + `) AS top)) AS kj
-		CROSS JOIN ` + rankJoin
-	creditJoin := ` CROSS JOIN catalog_credits cr ON cr.person_tmdb=` + person + ` AND cr.key=k.key
-		LEFT JOIN catalog_people pp ON pp.person_tmdb=cr.person_tmdb`
+	pairs, scores := []byte{'['}, map[personKey]float32{}
+	for person, list := range top {
+		for _, title := range list {
+			if len(pairs) > 1 {
+				pairs = append(pairs, ',')
+			}
+			pairs = fmt.Appendf(pairs, "[%d,%d]", person, title.key)
+			scores[personKey{person, title.key}] = title.score
+		}
+	}
+	if len(scores) == 0 {
+		return out, titles, nil
+	}
+	pairs = append(pairs, ']')
+	// The chosen titles drive, each to its own rows by key. PostgreSQL would scan the
+	// credit, person or title table for them if the reads were pulled up.
+	from := ` FROM (SELECT CAST(json_extract(j.value,'$[0]') AS BIGINT) AS person, CAST(json_extract(j.value,'$[1]') AS BIGINT) AS key FROM json_each(?) AS j) AS k
+		CROSS JOIN catalog_credits cr ON cr.key=k.key AND cr.person_tmdb=k.person
+		LEFT JOIN catalog_people pp ON pp.person_tmdb=k.person`
 	titleJoin := ` CROSS JOIN catalog_titles t ON t.key=k.key`
-	if postgres {
-		from = ` FROM json_array_elements_text(CAST(? AS JSON)) AS pj
-		CROSS JOIN LATERAL (` + top + `) AS k`
-		// Keep the top keys as the driver. Pulling these joins up lets
-		// PostgreSQL scan the credit, person or title table to match a
-		// result that already has both its person ID and its title key.
-		creditJoin = ` CROSS JOIN LATERAL (
+	if store.DialectOf(c.db) == store.Postgres {
+		from = ` FROM (SELECT CAST(j.value->>0 AS BIGINT) AS person, CAST(j.value->>1 AS BIGINT) AS key FROM json_array_elements(CAST(? AS JSON)) AS j(value)) AS k
+		CROSS JOIN LATERAL (
 			SELECT kind,name,role,thumb,provider_id,ord FROM catalog_credits
-			WHERE person_tmdb=` + person + ` AND key=k.key OFFSET 0
+			WHERE person_tmdb=k.person AND key=k.key OFFSET 0
 		) AS cr LEFT JOIN LATERAL (
-			SELECT imdb FROM catalog_people WHERE person_tmdb=` + person + ` OFFSET 0
+			SELECT imdb FROM catalog_people WHERE person_tmdb=k.person OFFSET 0
 		) AS pp ON TRUE`
 		titleJoin = ` CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=k.key OFFSET 0) AS t`
 	}
-	join := ""
 	if withTitles {
-		join = titleJoin
+		from += titleJoin
 	}
-	query := `SELECT ` + cols + person + ` AS person, k.key AS credit_key, k.popularity AS credit_popularity, cr.kind AS kind, cr.name AS name, cr.role AS role, cr.thumb AS thumb, cr.provider_id AS provider_id, COALESCE(pp.imdb,'') AS imdb, cr.ord AS ord` +
-		from + creditJoin + join
-	args := append(append(append([]any{}, gateArgs...), ratingKeyJSON(list)), topArgs...)
+	query := `SELECT ` + cols + `k.person AS person, k.key AS credit_key, cr.kind AS kind, cr.name AS name, cr.role AS role, cr.thumb AS thumb, cr.provider_id AS provider_id, COALESCE(pp.imdb,'') AS imdb, cr.ord AS ord` + from
+	args := append(append([]any{}, gateArgs...), string(pairs))
 	type rankedCredit struct {
 		credit     core.PersonCredit
-		popularity float64
+		popularity float32
 		order      int64
 	}
 	ranked := make(map[int64][]rankedCredit)
@@ -143,9 +137,8 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 	}
 	for rows.Next() {
 		var person, key, ord int64
-		var pop float64
 		var cr core.PersonCredit
-		dest := []any{&person, &key, &pop, &cr.Kind, &cr.Person.Name, &cr.Person.Role, &cr.Person.ThumbPath, &cr.Person.ID, &cr.Person.IMDB, &ord}
+		dest := []any{&person, &key, &cr.Kind, &cr.Person.Name, &cr.Person.Role, &cr.Person.ThumbPath, &cr.Person.ID, &cr.Person.IMDB, &ord}
 		if withTitles {
 			var admitted sql.NullBool
 			if showProofs != nil {
@@ -166,7 +159,7 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 			return nil, nil, err
 		}
 		cr.Key, cr.Person.TMDB = core.RatingKey(key), person
-		ranked[person] = append(ranked[person], rankedCredit{cr, pop, ord})
+		ranked[person] = append(ranked[person], rankedCredit{cr, scores[personKey{person, core.RatingKey(key)}], ord})
 	}
 	err = rows.Err()
 	rows.Close()
