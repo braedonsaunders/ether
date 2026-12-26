@@ -678,3 +678,55 @@ func TestSelectSignsWithNoSingleLanguage(t *testing.T) {
 		})
 	}
 }
+
+// The language of the one track without a name is the title's original, also when it
+// is asked whether the viewer understands it (#2035).
+func TestUntaggedOriginalDecidesTheSubtitles(t *testing.T) {
+	const none, forced, full = -1, 10, 11
+	audio := func(languages ...string) (out []core.StreamInfo) {
+		for _, l := range languages {
+			out = append(out, core.StreamInfo{Type: "audio", Language: l})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		audio    []core.StreamInfo
+		original string
+		want     int
+	}{
+		{"English film", "foreign-only", audio(""), "en", forced},
+		{"English film, a dub beside it", "foreign-only", audio("ger", ""), "en", forced},
+		{"Japanese film", "foreign-only", audio(""), "ja", full},
+		{"two without a language, as before", "foreign-only", audio("", ""), "en", full},
+		{"original not known, as before", "foreign-only", audio(""), "", full},
+		{"off, English film", "off", audio(""), "en", none},
+		{"off, Japanese film", "off", audio(""), "ja", forced},
+		{"off, two without a language, as before", "off", audio("", ""), "en", forced},
+		{"off, original not known, as before", "off", audio(""), "", forced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := store.OpenMemory(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			s := New(db, Options{})
+			rules := Default()
+			rules.AudioLanguages, rules.SubtitleLanguages, rules.SubtitleMode = []string{"en"}, []string{"en"}, tc.mode
+			if err := s.PutRules(t.Context(), 7, rules); err != nil {
+				t.Fatal(err)
+			}
+			streams := tc.audio
+			for len(streams) < forced {
+				streams = append(streams, core.StreamInfo{Type: "video"})
+			}
+			streams = append(streams, core.StreamInfo{Type: "subtitle", Language: "eng", Forced: true}, core.StreamInfo{Type: "subtitle", Language: "eng"})
+			got, err := s.Select(t.Context(), 7, core.MovieKey(1), core.MediaInfo{Streams: streams}, tc.original)
+			if err != nil || got.Subtitle != tc.want {
+				t.Errorf("subtitle %d, %v; want %d", got.Subtitle, err, tc.want)
+			}
+		})
+	}
+}

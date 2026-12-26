@@ -950,8 +950,15 @@ func (s *Service) selectRules(ctx context.Context, user int64, key core.RatingKe
 	if hasB && b.Off {
 		return out, nil
 	}
+	var heard trackmatch.EffectiveTrack
+	if out.Audio >= 0 {
+		heard = trackmatch.Describe(info.Streams[out.Audio])
+		if out.Audio == untaggedOriginal(info.Streams, original) {
+			heard.Languages = []string{original}
+		}
+	}
 	understood := viewerLanguages(r.AudioLanguages, server)
-	foreign := out.Audio >= 0 && len(understood) > 0 && rankStreamLanguage(trackmatch.Describe(info.Streams[out.Audio]), understood) == 0
+	foreign := out.Audio >= 0 && len(understood) > 0 && rankStreamLanguage(heard, understood) == 0
 	if !hasB && r.SubtitleMode == "off" && !foreign {
 		return out, nil
 	}
@@ -961,7 +968,7 @@ func (s *Service) selectRules(ctx context.Context, user int64, key core.RatingKe
 		if len(known) == 0 {
 			return out, nil
 		}
-		foreignUnderstood = out.Audio >= 0 && rankStreamLanguage(trackmatch.Describe(info.Streams[out.Audio]), known) > 0
+		foreignUnderstood = out.Audio >= 0 && rankStreamLanguage(heard, known) > 0
 	}
 	var bm *Choice
 	if hasB {
