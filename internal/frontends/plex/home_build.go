@@ -287,11 +287,6 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 	var short *homeWork          // done, but some of its rows were not ready
 	var lateSince time.Time      // since when only late rows are waited for
 	var lacks []string           // what they are
-	defer func() {
-		if !lateSince.IsZero() {
-			s.log.Info("Plex Home waited for rows that were not ready", "route", shape.route, "waited", time.Since(lateSince).Round(time.Millisecond), "for", strings.Join(lacks, ", "), "came", short == nil)
-		}
-	}()
 	over, pause := due == nil, homeRowsPause
 	for {
 		work = s.homeWork(r, shape, rev, hard)
@@ -473,6 +468,15 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 		s.log.Error("build Home", "path", r.URL.Path, "err", work.err)
 		writeHTTPError(w, http.StatusInternalServerError)
 		return
+	}
+	if waited := time.Duration(0); !lateSince.IsZero() || b.short() && len(b.lacks) > 0 {
+		if !lateSince.IsZero() {
+			waited = time.Since(lateSince).Round(time.Millisecond)
+		}
+		if b.short() {
+			lacks = b.lacks
+		}
+		s.log.InfoContext(ctx, "Plex Home had rows that were not ready", "route", shape.route, "waited", waited, "for", strings.Join(lacks, ", "), "came", !b.short())
 	}
 	publishHomePartial(r, e.body)
 	if b.short() {
