@@ -23,6 +23,8 @@ type homeCut struct {
 	cards []string             // go, by their rating key
 	rows  func(id string) bool // go, or are replaced by the one of that name in fresh
 	fresh []encodedRow
+	// untold: what else has to go could not be asked in time, and stays.
+	untold bool
 }
 
 // encodedRow is a row as it stands in an encoded Home.

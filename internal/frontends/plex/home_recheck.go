@@ -303,7 +303,7 @@ const (
 	homeStoredTime = 2500 * time.Millisecond
 	// homeTitlesTime is how long that viewer waits to be told which titles are gone.
 	// On a slow disk that is hundreds of reads right after a start. What was not told by
-	// then stays as it is this once: a new screen is on its way already.
+	// then stays as it is this once, and a new screen is built behind it.
 	homeTitlesTime = 500 * time.Millisecond
 	// homeUnchecked is how long nobody asks whether the titles are still there,
 	// for a viewer who may see them all.
@@ -428,7 +428,7 @@ func (s *Server) shownNow(r *http.Request, pr *Request, e *homeEntry, now homeSt
 			return rows != nil && rows(id) || slices.ContainsFunc(replaced, func(of func(string) bool) bool { return of(id) })
 		}
 	}
-	shown := &homeEntry{body: e.body, gz: e.gz, offset: e.offset, total: e.total, partial: e.partial || missing,
+	shown := &homeEntry{untold: cut.untold, body: e.body, gz: e.gz, offset: e.offset, total: e.total, partial: e.partial || missing,
 		impressions: e.impressions, warm: e.warm, section: e.section}
 	if len(cut.cards) == 0 && cut.rows == nil {
 		return shown
@@ -531,6 +531,7 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 		gone := func(keys []frontend.RatingKey, there map[frontend.RatingKey]bool, err error) {
 			if err != nil {
 				unread(err)
+				cut.untold = true
 				return
 			}
 			for _, key := range keys {
@@ -557,8 +558,13 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 			if _, there := headers[key]; there {
 				continue
 			}
-			if c, err := s.collectionRaw(ctx, pr.User, key); c == nil && (err == nil || errors.Is(err, frontend.ErrNotFound)) {
+			c, err := s.collectionRaw(ctx, pr.User, key)
+			switch {
+			case c != nil:
+			case err == nil || errors.Is(err, frontend.ErrNotFound):
 				leave(key)
+			default:
+				cut.untold = true
 			}
 		}
 	}

@@ -300,6 +300,39 @@ func TestSlowCheckOfAFinishedHome(t *testing.T) {
 	}
 }
 
+// A title goes while a page that shows it is still young. When the check of the page is
+// cut off, or fails at once, the page is shown as it is, and a new one is built for the
+// next opening.
+func TestUnfinishedCheckOfAYoungHomeBringsANewOne(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		disk time.Duration
+		took time.Duration
+	}{
+		{"cut off", time.Second, homeTitlesTime},
+		{"failed", -1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHomeBuildFixture(t)
+				defer h.srv.Close()
+				h.get(t, 15*time.Second)
+				time.Sleep(10 * time.Second)
+				h.changeRev(func(r *experience.HomeRevision) { r.MovieHubs.Revocations++ })
+				h.takes = 3 * time.Second
+				h.catalog.disk.Store(int64(tc.disk))
+				if got, took := h.getOnce(t, 15*time.Second); got != 1 || took != tc.took {
+					t.Errorf("got build %d after %s, want the first after %s", got, took, tc.took)
+				}
+				time.Sleep(20 * time.Second)
+				if got, _ := h.getOnce(t, 15*time.Second); got != 2 {
+					t.Errorf("the next opening shows build %d", got)
+				}
+			})
+		})
+	}
+}
+
 // Continue Watching takes no place from Home, and waits for nobody else: it is a few
 // titles, and an app shows it first.
 func TestContinueWatchingHasPlacesOfItsOwn(t *testing.T) {
@@ -1393,7 +1426,7 @@ func TestCatalogueLossKeepsHome(t *testing.T) {
 type batchCatalog struct {
 	*fakeCatalog
 	owned map[core.RatingKey]core.Title // a file of its own, but no release yet
-	disk  *atomic.Int64                 // how long a read takes, if set
+	disk  *atomic.Int64                 // how long a read takes, if set, and it fails below 0
 	// counted is how many reads counted the episodes of series, if set.
 	counted *atomic.Int64
 }
@@ -1417,6 +1450,9 @@ func (c batchCatalog) SessionTitles(_ context.Context, keys []core.RatingKey) (m
 func (c batchCatalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 	if c.counted != nil && ctx.Value(uncountedShowsKey{}) == nil {
 		c.counted.Add(1)
+	}
+	if c.disk != nil && c.disk.Load() < 0 {
+		return nil, errors.New("disk I/O error")
 	}
 	if c.disk != nil && c.disk.Load() > 0 {
 		select {

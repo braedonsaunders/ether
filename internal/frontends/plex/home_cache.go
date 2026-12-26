@@ -120,6 +120,7 @@ type homeEntry struct {
 	pr          Request
 	queued      bool
 	flight      *homeWork   // the build behind a response
+	untold      bool        // titles may be on it that are gone (homeCut)
 	saved       bool        // it is from before the start (home_saved.go)
 	opened      *homeOpened // of a saved one: how it was shown since the start
 	savedRights string      // the settings, libraries and limits it was built with
@@ -314,7 +315,7 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 				if work := s.homeWork(r, shape, rev, hard); work != nil {
 					s.leaveHomeWork(work)
 				}
-			case use.renew:
+			case use.renew || shown.untold:
 				s.queueHomeRefresh(key, e)
 			}
 			perftrace.CacheHit(ctx)
