@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -23,15 +24,21 @@ func (c *Catalog) EpisodeVarieties(ctx context.Context, shows []core.RatingKey) 
 	}
 	reader := c.metadataReader(ctx)
 	wanted, arg := store.IntegerKeyRows(store.DialectOf(reader), shows)
-	// Few episodes have rows of their own there, and mostly none: read those
-	// and not every episode of the shows.
-	const own = " WHERE key>=4000000000000000"
-	rows, err := store.QueryRead(ctx, reader, `WITH wanted(key) AS (`+wanted+`),
- own AS (SELECT DISTINCT e.show_key FROM (
-  SELECT key FROM catalog_keywords`+own+` UNION ALL SELECT key FROM catalog_genres`+own+` UNION ALL SELECT key FROM catalog_owner_tags`+own+`
- ) o JOIN catalog_titles e ON e.key=o.key WHERE e.type='episode')
+	// An episode's key is made from its show's, so its own rows stand in one
+	// range of each table. The rest have keys that were given out: look at those
+	// among the show's episodes. The first hit is enough.
+	const first, width, probeLimit = "2000000000000000", "10000000", " LIMIT 1 OFFSET 0"
+	var inRange, given []string
+	for _, table := range []string{"catalog_keywords", "catalog_genres", "catalog_owner_tags"} {
+		inRange = append(inRange, "EXISTS (SELECT 1 FROM "+table+" o WHERE o.key>=w.lo AND o.key<w.lo+"+width+probeLimit+")")
+		given = append(given, "EXISTS (SELECT 1 FROM "+table+" o WHERE o.key=e.key"+probeLimit+")")
+	}
+	rows, err := store.QueryRead(ctx, reader, `WITH asked(key) AS (`+wanted+`),
+ wanted AS (SELECT key,CASE WHEN key>`+first+` AND key<`+first+`+100000000 THEN 2*`+first+`+(key-`+first+`)*`+width+` ELSE -`+width+` END AS lo FROM asked)
  SELECT w.key,s.content_rating_rank,COALESCE(r.content_rating,''),COALESCE(r.rating_rank,0),COALESCE(r.collection_name,''),
-  CASE WHEN r.show_key IS NULL THEN 0 ELSE 1 END,CASE WHEN w.key IN (SELECT show_key FROM own) THEN 1 ELSE 0 END
+  CASE WHEN r.show_key IS NULL THEN 0 ELSE 1 END,
+  CASE WHEN `+strings.Join(inRange, " OR ")+` OR EXISTS (SELECT 1 FROM catalog_titles e`+c.indexedBy(titleChildrenIndex)+` WHERE e.show_key=w.key AND e.type='episode'
+   AND (e.key<w.lo OR e.key>=w.lo+`+width+`) AND (`+strings.Join(given, " OR ")+`)`+probeLimit+`) THEN 1 ELSE 0 END
  FROM wanted w JOIN catalog_titles s ON s.key=w.key LEFT JOIN catalog_show_episode_ratings r ON r.show_key=w.key AND r.known>0`, arg)
 	if err != nil {
 		return nil, err

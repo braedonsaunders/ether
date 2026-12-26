@@ -16,6 +16,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+// dvdOrder lists a series by its DVDs, with a second episode only it knows.
+type dvdOrder struct{ core.MetadataSource }
+
+func (dvdOrder) ID() core.MetadataSourceID { return core.MetadataTVDB }
+func (dvdOrder) Configured() bool          { return true }
+func (dvdOrder) Capabilities() core.MetadataCaps {
+	return core.MetadataCaps{Shows: true, EpisodeOrders: []string{core.OrderAired, core.OrderDVD}}
+}
+
+func (dvdOrder) Seasons(context.Context, core.ProviderRef, core.EpisodeOrder) ([]core.SeasonSummary, error) {
+	return []core.SeasonSummary{{Season: 1, Title: "Season", EpisodeCount: -1}}, nil
+}
+
+func (dvdOrder) Episodes(_ context.Context, _ core.ProviderRef, _ core.EpisodeOrder, season int) ([]core.EpisodeDetail, error) {
+	return []core.EpisodeDetail{
+		{Ref: core.ProviderRef{Source: core.MetadataTVDB, ID: "301", Type: core.TypeEpisode}, IDs: core.IDs{TMDB: 7001, TVDB: 301}, Season: season, Episode: 2, Title: "Known", AirDate: "2020-01-02"},
+		{Ref: core.ProviderRef{Source: core.MetadataTVDB, ID: "302", Type: core.TypeEpisode}, IDs: core.IDs{TVDB: 302}, Season: season, Episode: 1, Title: "Only there", AirDate: "2020-01-01"},
+	}, nil
+}
+
 // A viewer with limits sees the same numbers of unwatched episodes whether they
 // are counted or every episode is read and judged, and only the shows whose
 // episodes the limits treat differently are read. Before, a page of 200 popular
@@ -67,6 +87,7 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 		{"tag of the show", core.Title{ContentRating: "TV-PG"}, plain},
 		{"tag of an episode", core.Title{ContentRating: "TV-PG"}, plain},
 		{"collection names", core.Title{ContentRating: "TV-PG"}, []core.Title{{CollectionID: 5, CollectionName: "Hidden"}, {}}},
+		{"another order", core.Title{ContentRating: "TV-PG", IDs: core.IDs{TVDB: 300}}, []core.Title{{IDs: core.IDs{TMDB: 7001}, ContentRating: "TV-PG"}}},
 		{"no episodes", core.Title{ContentRating: "TV-PG"}, nil},
 	}
 	var keys, played []core.RatingKey
@@ -96,6 +117,17 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 	}
 	if numbers["tag of an episode"] != core.ShowKey(16) {
 		t.Fatal("the tagged episode belongs to another show")
+	}
+	c.MetadataSources().Register(dvdOrder{})
+	other := numbers["another order"]
+	if err := c.SetEpisodeOrder(ctx, other, core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderDVD}); err != nil {
+		t.Fatal(err)
+	}
+	if layout, err := c.HydrateEpisodeLayout(ctx, other); err != nil || len(layout.Seasons) == 0 {
+		t.Fatalf("no other order: %+v %v", layout, err)
+	}
+	if told, err := c.EpisodeVarieties(ctx, []core.RatingKey{other, numbers["one rating"]}); err != nil || len(told) != 1 {
+		t.Fatalf("told: %v, want only the series in the usual order (%v)", told, err)
 	}
 	watch := state.New(db, state.Options{})
 	t.Cleanup(func() { watch.Close(ctx) })
@@ -173,7 +205,7 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 		if len(want) == 0 && tc.name != "tag wanted" && tc.name != "label wanted" {
 			t.Errorf("%s: no badge at all, the case says nothing", tc.name)
 		}
-		if read > 8 {
+		if read > 9 {
 			t.Errorf("%s: read the episodes of %d shows, want only those that can't be told", tc.name, read)
 		}
 	}
