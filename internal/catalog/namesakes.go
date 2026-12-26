@@ -138,8 +138,8 @@ LIMIT %d`, pred, namesakeMaxRows), args...)
 	return false, nil
 }
 
-// FilmNamesakes returns the other films known by one of a film's names from the same
-// year or one beside it, with their dates. Release names can mean any of them.
+// FilmNamesakes returns the other films known by one of a film's names from the years
+// around it, with their dates. Release names can mean any of them.
 func (c *Catalog) FilmNamesakes(ctx context.Context, t *core.Title) ([]core.Title, error) {
 	if t == nil || t.Type != core.TypeMovie || t.Year <= 0 {
 		return nil, nil
@@ -156,7 +156,7 @@ func (c *Catalog) FilmNamesakes(ctx context.Context, t *core.Title) ([]core.Titl
 		return nil, nil
 	}
 	names := placeholders(len(args))
-	args = append(args, t.Year-1, t.Year+1, int64(t.Key), namesakeMaxRows)
+	args = append(args, t.Year-3, t.Year+3, int64(t.Key), namesakeMaxRows)
 	rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT other.key,other.popularity FROM catalog_release_names n JOIN catalog_titles other ON other.key=n.key
  WHERE n.name IN (`+names+`) AND other.type='movie' AND other.adult=0 AND other.year>=? AND other.year<=? AND other.key<>? ORDER BY other.popularity DESC,other.key LIMIT ?`, args...)
 	if err != nil {

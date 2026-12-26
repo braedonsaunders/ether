@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -222,16 +223,15 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		if accepted[i] && verifiedSources[i] != "" {
 			openings = append(openings, gateOpening{key: pair.t.Key, source: verifiedSources[i]})
 		}
-		// Viewers see this film. It doesn't go because a second group is missing, nor,
-		// when an update has it judged again, because the owner's profile refuses it.
+		// Viewers see this film. Only what can't be its home release speaks against it,
+		// and what the owner has set, unless an update has it judged again.
 		reason := rejected[i]
-		if reason == "" || pair.t.Type == core.TypeMovie && reason != releasepolicy.SharedFilmName &&
-			(again[pair.t.Key] || reason == releasepolicy.PostedBeforeHomeRelease) &&
-			releasepolicy.DefaultFilmRule.KeepsFilmShown(pair.t, pair.r, input.now) {
+		film := pair.t.Type == core.TypeMovie
+		byRule := film && (again[pair.t.Key] || releasepolicy.DoubtedReason(reason) || strings.Contains(reason, "mismatch"))
+		if reason == "" || byRule && !releasepolicy.DefaultFilmRule.SpeaksAgainstShown(pair.t, pair.r, input.now) {
 			keep[pair.t.Key] = true
 		}
-		if pair.t.Type != core.TypeMovie || !again[pair.t.Key] && !releasepolicy.DoubtedReason(reason) &&
-			!releasepolicy.RecordedInCinema(pair.r) && releasepolicy.FitsFilm(pair.t, pair.r) {
+		if !byRule && !(film && releasepolicy.RecordedInCinema(pair.r)) {
 			settings[pair.t.Key] = true
 		}
 	}

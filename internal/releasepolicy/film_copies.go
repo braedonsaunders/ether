@@ -106,6 +106,10 @@ func (rule FilmRule) JudgeAmong(t *core.Title, namesakes []core.Title, copies []
 	groups, services := independent(facts, apart), serviceGroups(facts)
 	for i, f := range facts {
 		use, reason := p.judge(f, groups, services)
+		if f.cinemaFile && use.Shows() && !f.own {
+			// It may play once the film is out, and shows it at no time.
+			use, reason = CopyCinema, "made from a cinema's file"
+		}
 		out.Copies[i] = CopyJudgement{use, reason}
 		if use.Shows() && !out.Show {
 			out.Show, out.Reason = true, reason
@@ -119,7 +123,7 @@ type copyFacts struct {
 	refused          string
 	own              bool // the owner's own file
 	home, cinema     bool // named as made from a home release, or in a cinema
-	disc             bool
+	cinemaFile       bool // made from the file that cinemas get
 	service, burned  bool // names a streaming service, or burned-in subtitles
 	unsure           bool // may be another film of the same name
 	looksRight, lies bool // the file fits the film and its name, or can't be it
@@ -138,8 +142,7 @@ func (p MoviePublication) copyFacts(t *core.Title, c FilmCopy) copyFacts {
 	f := copyFacts{
 		own: r.GrantedLocalFile(), posted: c.Posted, size: r.Size,
 		name: strings.Join(releaseparse.Tokens(r.Name), " "), group: strings.ToLower(info.Group),
-		disc: info.Source == core.SourceBluRay || info.Source == core.SourceRemux || info.Source == core.SourceDVD,
-		home: IsHomeVideoSource(info.Source), cinema: info.Source == core.SourceCam,
+		cinemaFile: fromCinemaFile(r.Name), home: IsHomeVideoSource(info.Source), cinema: info.Source == core.SourceCam,
 		service: releaseparse.NamesHomeService(r.Name, info.Group), burned: info.HardSubbed || releaseparse.HardSubbed(r.Name),
 	}
 	switch {
@@ -169,10 +172,43 @@ func fitsFilm(t *core.Title, r core.Release, info core.ReleaseInfo) bool {
 	if matched, conflict := releaseparse.CompareTitleIDs(r.ReportedTitleIDs(), t.IDs); matched || conflict {
 		return matched
 	}
-	names := append([]string{t.OriginalTitle, t.EnglishTitle}, t.AlternativeTitles...)
-	return len(info.Seasons) == 0 && len(info.Episodes) == 0 && releaseparse.YearMatches(info.Year, t.Year) &&
-		!releaseparse.IsNonVideoRelease(r.Name, r.FileName, append(names, t.Title)...) &&
-		releaseparse.TitleMatchesAny(info, t.Title, slices.DeleteFunc(names, func(s string) bool { return s == "" }))
+	names := filmNames(t)
+	return len(info.Seasons) == 0 && len(info.Episodes) == 0 && FilmYearFits(t, info) &&
+		!releaseparse.IsNonVideoRelease(r.Name, r.FileName, names...) && (releaseparse.TitleMatchesAny(info, t.Title, names) ||
+		slices.ContainsFunc(names, func(name string) bool { return releaseparse.FilmTitleWithin(info.Title, name) }))
+}
+
+func filmNames(t *core.Title) []string {
+	return slices.DeleteFunc(append([]string{t.Title, t.OriginalTitle, t.EnglishTitle}, t.AlternativeTitles...), func(name string) bool { return name == "" })
+}
+
+// FilmYearFits compares a copy's year with the film's. Festivals and other countries
+// can be years apart, so for a name of three words or more, or a year in which the
+// film was released somewhere, up to three years are the same film.
+func FilmYearFits(t *core.Title, info core.ReleaseInfo) bool {
+	if releaseparse.YearMatches(info.Year, t.Year) {
+		return true
+	}
+	if apart := info.Year - t.Year; apart < -3 || apart > 3 {
+		return false
+	}
+	for _, day := range []time.Time{t.FirstPublicScreening, t.CinemaReleased, t.Released, t.HomeVideoReleased} {
+		if !day.IsZero() && day.Year() == info.Year {
+			return true
+		}
+	}
+	return len(releaseparse.Tokens(info.Title)) >= 3
+}
+
+// fromCinemaFile reports a DCPRip, made from the file that cinemas get.
+func fromCinemaFile(name string) bool {
+	words := releaseparse.Tokens(name)
+	for i, word := range words {
+		if word == "dcprip" || word == "dcp" && i+1 < len(words) && words[i+1] == "rip" {
+			return true
+		}
+	}
+	return false
 }
 
 // lookAt compares a file with the film and with the copy's name. A filmed screen
@@ -266,10 +302,9 @@ func (p MoviePublication) judge(f copyFacts, groups, services int) (CopyUse, str
 		return CopyPlays, "the film has no dates to judge it by"
 	case f.lies:
 		return CopyRefused, PostedBeforeHomeRelease
-	case p.OutAtHome && (f.posted.IsZero() || !f.posted.Before(p.HomeCutoff)),
-		f.disc && !p.HomeCutoff.IsZero() && !f.posted.IsZero() && !f.early && !f.posted.Before(p.HomeCutoff.Add(homeReleaseGrace-discGrace)):
+	case p.OutAtHome && (f.posted.IsZero() || !f.posted.Before(p.HomeCutoff)):
 		return CopyPlays, "out at home"
-	case p.HomeCutoff.IsZero() && f.home && !f.posted.IsZero() && !f.posted.Before(p.Start.Add(recentCinemaWindow)):
+	case f.home && !f.posted.IsZero() && !p.Start.IsZero() && !f.posted.Before(p.Start.Add(recentCinemaWindow)):
 		return CopyPlays, "posted a month after the cinema start"
 	case f.home && !f.posted.IsZero() && f.service && services > 1:
 		return CopyPlays, "two groups have it from a streaming service"
@@ -298,19 +333,19 @@ func RecordedInCinema(r core.Release) bool {
 	return r.Info.Source == core.SourceCam || releaseparse.Parse(r.Name).Source == core.SourceCam
 }
 
-// KeepsFilmShown reports a copy that keeps a film shown which viewers see already: it
-// may be the film's home release, although nothing proves it. A filmed screen from
-// the first weeks in cinemas isn't enough, nor a copy without a time before day 60.
-func (rule FilmRule) KeepsFilmShown(t *core.Title, r core.Release, now time.Time) bool {
+// SpeaksAgainstShown reports a copy that can't be why viewers see a film: recorded in a
+// cinema or posted in the film's first weeks there. A name, a year or a time that
+// can't be placed says only that Ether doesn't know.
+func (rule FilmRule) SpeaksAgainstShown(t *core.Title, r core.Release, now time.Time) bool {
 	if r.GrantedLocalFile() {
-		return true
-	}
-	if !NamesHomeSource(r) || RecordedInCinema(r) || !FitsFilm(t, r) {
 		return false
 	}
-	p, posted := MoviePublicationFor(t, now), PostedAt(r)
-	if posted.IsZero() {
-		return p.Start.IsZero() || !now.Before(p.Start.Add(lateSettled))
+	if RecordedInCinema(r) || fromCinemaFile(r.Name) {
+		return true
 	}
-	return !posted.Before(p.Start.Add(rule.Early)) || !p.HomeCutoff.IsZero() && !posted.Before(p.HomeCutoff)
+	p, posted := MoviePublicationFor(t, now), PostedAt(r)
+	if posted.IsZero() || p.Start.IsZero() || !p.HomeCutoff.IsZero() && !posted.Before(p.HomeCutoff) {
+		return false
+	}
+	return posted.Before(p.Start.Add(rule.Early))
 }

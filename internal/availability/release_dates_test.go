@@ -270,7 +270,7 @@ func TestUpdateJudgesARefusedOldFilmAgain(t *testing.T) {
 	}
 }
 
-// filmFixture is a film in cinemas for six weeks with saved Usenet copies that are
+// filmFixture is a film in cinemas for 25 days with saved Usenet copies that are
 // judged by the film rule.
 func filmFixture(t *testing.T, names ...string) (*fixture, core.RatingKey) {
 	t.Helper()
@@ -279,8 +279,8 @@ func filmFixture(t *testing.T, names ...string) (*fixture, core.RatingKey) {
 	x.c.Availability.Verify = false
 	x.c.Availability.CatchUp = false
 	key := core.MovieKey(1)
-	film := core.Title{Key: key, Type: core.TypeMovie, Title: "Harbor Lights", Year: 2026, Released: x.now.AddDate(0, 0, -44), CinemaReleased: x.now.AddDate(0, 0, -44),
-		HomeVideoReleased: x.now.AddDate(0, 0, 4), HomeReleased: x.now.AddDate(0, 0, 4), HomeReleaseChecked: true, TheatricalReleaseKnown: true}
+	film := core.Title{Key: key, Type: core.TypeMovie, Title: "Harbor Lights", Year: 2026, Released: x.now.AddDate(0, 0, -25), CinemaReleased: x.now.AddDate(0, 0, -25),
+		HomeVideoReleased: x.now.AddDate(0, 0, 14), HomeReleased: x.now.AddDate(0, 0, 14), HomeReleaseChecked: true, TheatricalReleaseKnown: true}
 	x.cat.titles = map[core.RatingKey]core.Title{key: film}
 	x.s.d.Validator = &filmValidator{fakeValidator: x.v}
 	for i, name := range names {
@@ -320,7 +320,7 @@ func (filmEvaluation) Evaluate(_ context.Context, t *core.Title, rs []core.Relea
 		case j.Use == releasepolicy.CopyDoubted:
 			out[i] = core.FeedVerdict{Reason: releasepolicy.PostedBeforeHomeRelease, Volatile: true}
 		case !j.Use.Shows():
-			out[i] = core.FeedVerdict{Reason: j.Reason}
+			out[i] = core.FeedVerdict{Reason: "title mismatch"}
 		}
 	}
 	return out, nil
@@ -518,8 +518,9 @@ func (v *stuckValidator) FeedCandidate(ctx context.Context, t *core.Title, r cor
 	return v.filmValidator.FeedCandidate(ctx, t, r)
 }
 
-// A film whose only copies belong to another of its name closes after the update.
-func TestFilmWithOnlyANamesakesCopiesClosesAfterTheUpdate(t *testing.T) {
+// A film whose only copies fit another of its name as well stays: that says only that
+// nobody knows.
+func TestFilmWithOnlyANamesakesCopiesStaysAfterTheUpdate(t *testing.T) {
 	x, key := filmFixture(t, "Harbor.Lights.2026.1080p.WEB-DL.H.264-GRPA")
 	x.s.d.Validator = &namesakeValidator{filmValidator{fakeValidator: x.v}}
 	if err := x.s.openGate(t.Context(), reviewedAgain+"old", key, "f", x.now.Unix()); err != nil {
@@ -531,8 +532,8 @@ func TestFilmWithOnlyANamesakesCopiesClosesAfterTheUpdate(t *testing.T) {
 	if _, err := x.s.reviewCarriedGates(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if x.s.visibleGateKeys(t.Context(), x.s.currentGatePolicy(), []core.RatingKey{key})[key] {
-		t.Fatal("still shown for another film's copy")
+	if !x.s.visibleGateKeys(t.Context(), x.s.currentGatePolicy(), []core.RatingKey{key})[key] {
+		t.Fatal("hidden for a name that two films share")
 	}
 }
 
@@ -553,8 +554,8 @@ func (namesakeEvaluation) Evaluate(_ context.Context, _ *core.Title, rs []core.R
 }
 
 // An update judges every open film once by the present rule, from whatever version it
-// comes. What a household sees goes only when every copy is another film's, was
-// recorded in a cinema or is from the film's first two weeks there.
+// comes. What a household sees goes only when every copy was recorded in a cinema or is
+// from the film's first two weeks there.
 func TestUpdateJudgesEveryOpenFilmOnce(t *testing.T) {
 	day := func(n float64) time.Time {
 		return time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC).Add(-time.Duration(n * 24 * float64(time.Hour)))
@@ -572,10 +573,10 @@ func TestUpdateJudgesEveryOpenFilmOnce(t *testing.T) {
 		{name: "a filmed screen from day 2", started: 44, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 42}},
 		{name: "the same, played by somebody", started: 44, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 42}, played: true, stays: true},
 		{name: "recorded in a cinema", started: 44, copies: map[string]float64{"Harbor.Lights.2026.1080p.CAM.H264-AAA": 3}},
-		{name: "another film", started: 44, copies: map[string]float64{"Cold.Lantern.2024.1080p.WEB.H264-AAA": 3}},
+		{name: "a name that can't be placed", started: 44, copies: map[string]float64{"Cold.Lantern.2024.1080p.WEB.H264-AAA": 3}, stays: true},
 		{name: "one lone later copy", started: 34, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 13}, stays: true},
 		{name: "a later copy beside a filmed screen", started: 34, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 13, "Harbor.Lights.2026.720p.CAM-BBB": 30}, stays: true},
-		{name: "no time, before day 60", started: 44, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 0}},
+		{name: "no time, before day 60", started: 44, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 0}, stays: true},
 		{name: "no time, after day 60", started: 64, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 0}, stays: true},
 		{name: "refused by the profile", started: 34, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.HC.WEB.H264-AAA": 3}, profile: true, stays: true},
 		{name: "no copy known", started: 44, stays: true},

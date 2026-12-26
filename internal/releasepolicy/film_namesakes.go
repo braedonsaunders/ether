@@ -13,7 +13,11 @@ const (
 	shortFilm = 40 * time.Minute
 	// farMorePopular is how many times as popular a film has to be to get the
 	// copies of its name when nothing else tells them apart.
-	farMorePopular = 8
+	farMorePopular = 4
+	// justOut is how soon after its release most copies of a film are posted, and
+	// longOut when hardly any are any more.
+	justOut = 90 * 24 * time.Hour
+	longOut = 180 * 24 * time.Hour
 )
 
 // belongsTo reports that a copy whose name fits t is t's rather than one of the
@@ -47,7 +51,8 @@ func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time
 	if a, b := sameWords(info.Title, t), sameWords(info.Title, o); a != b {
 		return a
 	}
-	if a, b := info.Year == t.Year, info.Year == o.Year; info.Year > 0 && a != b {
+	named := func(t *core.Title) bool { return info.Year == t.Year || info.Year == firstDay(t).Year() }
+	if a, b := named(t), named(o); info.Year > 0 && a != b {
 		return a
 	}
 	// Nobody has a copy more than a day before anybody could see the film.
@@ -76,6 +81,20 @@ func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time
 	}
 	if a, b := out(t), out(o); a != b {
 		return a
+	}
+	if !c.Posted.IsZero() {
+		age := func(t *core.Title) time.Duration {
+			p := MoviePublicationFor(t, now)
+			if p.HomeCutoff.IsZero() {
+				return c.Posted.Sub(p.Start)
+			}
+			return c.Posted.Sub(p.HomeCutoff)
+		}
+		if a, b := age(t), age(o); a >= 0 && a <= justOut && b > longOut {
+			return true
+		} else if b >= 0 && b <= justOut && a > longOut {
+			return false
+		}
 	}
 	return t.Popularity > farMorePopular*max(o.Popularity, 0.1)
 }

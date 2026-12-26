@@ -3714,6 +3714,12 @@ func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequ
 			}
 		}
 	}
+	if !mapped && !titleOK && !isEpisode && sreq.ManualQuery == "" {
+		// The ranking asks the catalogue afterwards whether another film has this name.
+		titleOK = slices.ContainsFunc(expectedTitlesFor(t, sreq), func(name string) bool {
+			return releaseparse.FilmTitleWithin(rel.Info.Title, name)
+		})
+	}
 	// Korean and Asian multi-season variety releases often append the season
 	// number directly to the show title before a bare episode or air date
 	// ("World.Dice.Tour.4.E01.261017", "지구마불 세계여행4.E01").
@@ -3790,7 +3796,7 @@ func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequ
 		if len(rel.Info.Episodes) > 0 || (rel.Info.FullSeason && !discBackup) {
 			return "episode release for a movie request"
 		}
-		if !movieYearMatches(rel.Info.Year, sreq.Year, idMatch && titleOK) {
+		if !movieYearMatches(rel.Info.Year, sreq.Year, idMatch && titleOK) && !(titleOK && t != nil && sreq.ManualQuery == "" && releasepolicy.FilmYearFits(t, rel.Info)) {
 			// An ID-addressed movie stream can have a different release year.
 			// The lookup only relaxes the year gate; it cannot establish a
 			// match for an unrelated title returned by the add-on.
