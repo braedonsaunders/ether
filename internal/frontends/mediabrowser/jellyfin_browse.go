@@ -401,6 +401,7 @@ func (i *instance) attachUnplayedCount(r *http.Request, viewer *frontend.Viewer,
 	if title.Type != "show" && title.Type != "season" {
 		return
 	}
+	i.countBegunWaiting(r, viewer, item, title)
 	if counts, ok := unplayedCountsFrom(r); ok {
 		if counts.absent[title.Key] {
 			return

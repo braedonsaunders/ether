@@ -425,6 +425,10 @@ func TestAWaitingEpisodeIsNotCountedAndABegunOneStays(t *testing.T) {
 		if got := x.svc.FilterDiscovery(seen, []core.Title{*episode}); len(got) != want {
 			t.Errorf("viewer %d sees %d waiting episodes, want %d", viewer, len(got), want)
 		}
+		// The last check of a page asks this one and refuses the page if they differ.
+		if got := x.svc.FilterDiscoveryCurrent(seen, []core.Title{*episode}); len(got) != want {
+			t.Errorf("viewer %d keeps %d waiting episodes in the last check, want %d", viewer, len(got), want)
+		}
 		if f, err := x.svc.PagingFilter(seen, core.Filter{Type: core.TypeEpisode}); err != nil || len(f.AvailabilityKeepKeys) != want {
 			t.Errorf("viewer %d keeps %v in lists, want %d: %v", viewer, f.AvailabilityKeepKeys, want, err)
 		}
@@ -436,4 +440,23 @@ func TestAWaitingEpisodeIsNotCountedAndABegunOneStays(t *testing.T) {
 	}
 	count(7, 2)
 	count(8, 1)
+	// Who has begun what is remembered for some seconds, and for both checks alike.
+	seen := core.WithCatalogViewer(ctx, &core.User{ID: 8})
+	begin(8, x.now)
+	for _, step := range []struct {
+		after time.Duration
+		want  int
+	}{{0, 0}, {begunTTL, 1}} {
+		x.now = x.now.Add(step.after)
+		if a, b := len(x.svc.FilterDiscovery(seen, []core.Title{*episode})), len(x.svc.FilterDiscoveryCurrent(seen, []core.Title{*episode})); a != step.want || b != step.want {
+			t.Errorf("%s after viewer 8 has begun it: %d in the page and %d in the last check, want %d", step.after, a, b, step.want)
+		}
+	}
+	if _, err := x.svc.db.ExecContext(ctx, `DELETE FROM state_watch WHERE user_id=8`); err != nil {
+		t.Fatal(err)
+	}
+	x.now = x.now.Add(begunTTL)
+	if a, b := len(x.svc.FilterDiscovery(seen, []core.Title{*episode})), len(x.svc.FilterDiscoveryCurrent(seen, []core.Title{*episode})); a != 0 || b != 0 {
+		t.Errorf("viewer 8 has nothing begun any more and still sees %d and %d", a, b)
+	}
 }

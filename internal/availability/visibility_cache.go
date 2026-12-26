@@ -46,11 +46,11 @@ func (s *Service) FilterDiscoveryAtRevision(ctx context.Context, items []core.Ti
 }
 
 func (s *Service) filterDiscoverySnapshot(ctx context.Context, items []core.Title, input discoverySnapshot) []core.Title {
-	scope := frontend.SectionHubScopeFrom(ctx)
-	if scope.SharedGate {
-		return s.filterDiscoverySnapshotAtRevision(ctx, items, input, scope.GateRevision)
+	revision := ""
+	if scope := frontend.SectionHubScopeFrom(ctx); scope.SharedGate {
+		revision = scope.GateRevision
 	}
-	return s.filterDiscoverySnapshotAtRevision(ctx, items, input, "")
+	return s.withBegun(ctx, items, s.filterDiscoverySnapshotAtRevision(ctx, items, input, revision), input)
 }
 
 func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items []core.Title, input discoverySnapshot, gateRevision string) []core.Title {
@@ -179,9 +179,11 @@ func (s *Service) SectionHubGateFallback() uint64 {
 }
 
 // FilterDiscoveryCurrent bypasses node-local visibility and resolver memos for
-// one bounded policy preflight batch. It performs no provider lookup.
+// one bounded policy preflight batch. It performs no provider lookup. A page is refused
+// for a title that is missing here, so it keeps whatever FilterDiscovery keeps.
 func (s *Service) FilterDiscoveryCurrent(ctx context.Context, items []core.Title) []core.Title {
-	return s.filterDiscovery(ctx, items, s.discoverySnapshot())
+	input := s.discoverySnapshot()
+	return s.withBegun(ctx, items, s.filterDiscovery(ctx, items, input), input)
 }
 
 // JudgedOnFacts returns, for one request, whether FilterDiscovery judges a

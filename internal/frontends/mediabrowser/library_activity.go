@@ -470,6 +470,29 @@ type unplayedCountKey struct{}
 type unplayedCounts struct {
 	n      map[frontend.RatingKey]int
 	absent map[frontend.RatingKey]bool
+	states map[frontend.RatingKey]frontend.WatchStatus // of the episodes that wait for a copy
+}
+
+// countBegunWaiting puts the waiting episodes that the viewer has begun into a series'
+// or season's total, as they are in the badge.
+func (i *instance) countBegunWaiting(r *http.Request, viewer *frontend.Viewer, item map[string]any, title frontend.Title) {
+	if _, counted := item["RecursiveItemCount"]; !counted || len(title.Waiting) == 0 {
+		return
+	}
+	counts, _ := unplayedCountsFrom(r)
+	if counts.states == nil {
+		var err error
+		if counts.states, err = i.host.Experience.UserData(r.Context(), viewer, title.Waiting); err != nil {
+			return
+		}
+	}
+	total := title.LeafCount
+	for _, key := range title.Waiting {
+		if state := counts.states[key]; state.ViewCount > 0 || state.ViewOffset > 0 {
+			total++
+		}
+	}
+	item["RecursiveItemCount"] = total
 }
 
 func withUnplayedCounts(r *http.Request, counts map[frontend.RatingKey]int) *http.Request {
@@ -498,10 +521,10 @@ func (i *instance) noteLocalUnplayedCounts(r *http.Request, viewer *frontend.Vie
 	if !ok {
 		return r
 	}
-	var keys []frontend.RatingKey
+	var keys, waiting []frontend.RatingKey
 	for _, title := range titles {
 		if title.Type == "show" || title.Type == "season" {
-			keys = append(keys, title.Key)
+			keys, waiting = append(keys, title.Key), append(waiting, title.Waiting...)
 		}
 	}
 	if len(keys) == 0 {
@@ -515,6 +538,11 @@ func (i *instance) noteLocalUnplayedCounts(r *http.Request, viewer *frontend.Vie
 	for _, key := range keys {
 		if _, ok := n[key]; !ok {
 			counts.absent[key] = true
+		}
+	}
+	if len(waiting) > 0 {
+		if states, err := i.host.Experience.UserData(r.Context(), viewer, waiting); err == nil {
+			counts.states = states
 		}
 	}
 	return r.WithContext(context.WithValue(r.Context(), unplayedCountKey{}, counts))

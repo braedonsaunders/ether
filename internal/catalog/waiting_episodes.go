@@ -91,20 +91,20 @@ func (c *Catalog) leaveOutWaiting(ctx context.Context, items []*core.Title, show
 				show = core.ShowKey(t.Key.TMDB())
 			}
 		}
-		n := 0
+		var left []core.RatingKey
 		for _, episode := range waiting[show] {
 			if t.Type == core.TypeShow && episode.season > 0 || t.Type == core.TypeSeason && episode.season == t.Season {
-				n++
+				left = append(left, episode.key)
 			}
 		}
-		switch {
-		case n == 0:
-		case t.Type == core.TypeShow:
-			t.LeafCount = max(t.LeafCount-n, 0)
-		case t.ChildCount > n:
-			t.ChildCount -= n
-			t.LeafCount = max(t.LeafCount-n, 0)
+		n := len(left)
+		if n == 0 || t.Type == core.TypeSeason && t.ChildCount <= n {
+			continue
 		}
+		if t.Type == core.TypeSeason {
+			t.ChildCount -= n
+		}
+		t.LeafCount, t.Waiting = max(t.LeafCount-n, 0), left
 	}
 	return nil
 }

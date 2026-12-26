@@ -318,10 +318,13 @@ type Title struct {
 	CollectionID   int64  `json:"collectionId,omitempty"` // TMDB franchise
 	CollectionName string `json:"collectionName,omitempty"`
 
-	ChildCount        int            `json:"childCount,omitempty"` // seasons of a show, episodes of a season
-	LeafCount         int            `json:"leafCount,omitempty"`  // episodes of a show
-	ChildCounts       map[string]int `json:"-"`                    // plugin container child counts keyed by role (or level key when role-less)
-	PrimaryChildLevel string         `json:"-"`                    // primary direct child level for a branching plugin container
+	ChildCount int `json:"childCount,omitempty"` // seasons of a show, episodes of a season
+	LeafCount  int `json:"leafCount,omitempty"`  // episodes of a show
+	// Waiting are the aired episodes that LeafCount leaves out, because no real copy
+	// shows them yet. Whoever has begun one counts it.
+	Waiting           []RatingKey    `json:"-"`
+	ChildCounts       map[string]int `json:"-"` // plugin container child counts keyed by role (or level key when role-less)
+	PrimaryChildLevel string         `json:"-"` // primary direct child level for a branching plugin container
 
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 
