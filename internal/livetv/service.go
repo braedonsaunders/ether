@@ -123,7 +123,7 @@ type Service struct {
 	personalSeen          map[personalKey]time.Time     // when the viewer last looked (planPersonal)
 	personalChecked       map[personalKey]time.Time     // when the plan was last brought up to date
 	personalPlans         map[personalKey]*personalPlan // being made now
-	personalFailed        map[personalKey]bool          // whose last plan failed
+	personalFailed        map[personalKey]int           // failed plans in a row
 	personalClocks        map[personalKey]*personalClock
 	broadcasts            broadcastRegistry
 	broadcastReclaimMu    sync.Mutex

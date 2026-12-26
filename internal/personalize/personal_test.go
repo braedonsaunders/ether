@@ -120,6 +120,10 @@ func TestPersonalPicksWaitForASilentProvider(t *testing.T) {
 	if n, err := pick(); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("a silent provider: %d picks, %v", n, err)
 	}
+	picks, err := h.e.Picks(core.WithPartialPicks(context.Background()), &core.User{ID: 42}, map[string]float64{"watchlist": 100}, 50)
+	if err != nil || len(picks) != 1 {
+		t.Fatalf("what there is: %d picks, %v", len(picks), err)
+	}
 }
 
 type silentSeries struct {

@@ -153,3 +153,40 @@ func TestAPersonalChannelIsPlannedOnlyForWhoLooks(t *testing.T) {
 		t.Fatalf("guide days later with the plan: %+v, %v", ps, err)
 	}
 }
+
+type unreadablePicker struct{ tries int }
+
+func (p *unreadablePicker) Picks(ctx context.Context, u *core.User, w map[string]float64, n int) ([]core.PersonalPick, error) {
+	if p.tries++; !core.PartialPicks(ctx) {
+		return nil, core.ErrNotAvailable
+	}
+	return personalTestPicker{}.Picks(ctx, u, w, n)
+}
+
+// A plan fails while many series can't be read. When that never ends, the viewer gets
+// what there is after ten tries.
+func TestAPersonalPlanTakesWhatThereIsInTheEnd(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)}
+	picker := &unreadablePicker{}
+	s := testService(t, Options{Picker: picker, Now: clock.Now})
+	c := testChannel()
+	c.Items = nil
+	c.Personal = &PersonalRecipe{Ingredients: []PersonalIngredient{{Kind: "picked", Share: 100, Enabled: true}}}
+	c, err := s.SaveChannel(t.Context(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &core.User{ID: 7, Title: "Alice"}
+	for try := 1; try <= personalTries+1; try++ {
+		<-s.planPersonal(c, u, true).done
+		<-s.planPersonal(c, u, true).done // rests a minute
+		missing := s.personalMissing(t.Context(), u, []Channel{c})[c.ID]
+		if picker.tries != try || missing != (try <= personalTries) {
+			t.Fatalf("after %d looks: %d tries, no plan %t", try, picker.tries, missing)
+		}
+		clock.Set(clock.Now().Add(personalCheck))
+	}
+	if len(s.personalFailed) != 0 {
+		t.Fatalf("still counted: %v", s.personalFailed)
+	}
+}

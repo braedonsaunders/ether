@@ -225,6 +225,9 @@ func personalIndexed(ps []Programme, cursor time.Time) []Programme {
 const (
 	personalSeen  = virtualGuideIdleWindow
 	personalCheck = time.Minute
+	// personalTries is how often a plan fails before it takes what there is: some of a
+	// viewer's series may never be readable again.
+	personalTries = 10
 	// personalPicks is enough for the 48 hours of a plan beside a week without repeats.
 	personalPicks = 300
 	// personalGuideWait is how long a guide waits for a viewer's first plan before it
@@ -264,9 +267,13 @@ func (s *Service) planPersonal(c Channel, u *core.User, look bool) *personalPlan
 	p := &personalPlan{done: make(chan struct{})}
 	s.personalPlans[k] = p
 	viewer := *u
+	enough := s.personalFailed[k] >= personalTries
 	go func() {
 		ctx, cancel := context.WithTimeout(lifetime, virtualGuideRefreshLimit)
 		defer cancel()
+		if enough {
+			ctx = core.WithPartialPicks(ctx)
+		}
 		release, err := s.acquirePrepSlot(ctx, closedChan)
 		if err == nil {
 			err = s.backfillPersonalIndex(ctx)
@@ -276,18 +283,19 @@ func (s *Service) planPersonal(c Channel, u *core.User, look bool) *personalPlan
 			release()
 		}
 		s.personalMu.Lock()
-		if lifetime.Err() == nil && (err != nil) != s.personalFailed[k] {
-			// Once, until it works again: it is tried every minute while somebody looks.
-			if err != nil {
-				if s.personalFailed == nil {
-					s.personalFailed = map[personalKey]bool{}
-				}
-				s.personalFailed[k] = true
-				s.o.Logger.Warn("personal channel could not be planned", "viewer", viewer.ID, "channel", c.ID, "error", err)
-			} else {
-				delete(s.personalFailed, k)
-				s.o.Logger.Info("personal channel planned again", "viewer", viewer.ID, "channel", c.ID)
+		switch {
+		case lifetime.Err() != nil:
+		case err != nil:
+			if s.personalFailed == nil {
+				s.personalFailed = map[personalKey]int{}
 			}
+			// Said once until it works again: it is tried every minute while somebody looks.
+			if s.personalFailed[k]++; s.personalFailed[k] == 1 {
+				s.o.Logger.Warn("personal channel could not be planned", "viewer", viewer.ID, "channel", c.ID, "error", err)
+			}
+		case s.personalFailed[k] > 0:
+			delete(s.personalFailed, k)
+			s.o.Logger.Info("personal channel planned again", "viewer", viewer.ID, "channel", c.ID)
 		}
 		delete(s.personalPlans, k)
 		s.personalChecked[k] = s.o.Now()

@@ -56,6 +56,18 @@ type PersonalPicker interface {
 	Picks(context.Context, *User, map[string]float64, int) ([]PersonalPick, error)
 }
 
+type partialPicksKey struct{}
+
+// WithPartialPicks asks a PersonalPicker for what there is, however many series it can't
+// read. Without it many of those are an error, for they mostly mean that a provider
+// doesn't answer.
+func WithPartialPicks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, partialPicksKey{}, true)
+}
+
+// PartialPicks reports whether WithPartialPicks was set on ctx.
+func PartialPicks(ctx context.Context) bool { return ctx.Value(partialPicksKey{}) != nil }
+
 // ChannelSegmentMetadata adds plugin policy metadata without expanding base fakes.
 type ChannelSegmentMetadata interface {
 	SegmentInfo(moment string) (name, rating string, ok bool)

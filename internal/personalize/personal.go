@@ -138,7 +138,7 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 				// database doesn't answer, and what is left is no plan for two days.
 				e.log.Debug("personalize: series left out of a personal channel", "key", t.Key, "err", err)
 				if !errors.Is(err, core.ErrNotFound) {
-					if failed, unread = failed+1, err; failed >= 3 && 4*failed > looked {
+					if failed, unread = failed+1, err; failed >= 3 && 4*failed > looked && !core.PartialPicks(ctx) {
 						return nil, fmt.Errorf("personalize: %d of %d series unavailable: %w", failed, looked, unread)
 					}
 				}
@@ -174,7 +174,7 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 		seen[t.Key] = true
 		out = append(out, core.PersonalPick{Title: &t, Reason: c.reason, Kind: c.kind, Score: c.score})
 	}
-	if failed > 0 && found == 0 {
+	if failed > 0 && found == 0 && !core.PartialPicks(ctx) {
 		return nil, fmt.Errorf("personalize: no series available: %w", unread)
 	}
 	return out, nil
