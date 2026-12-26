@@ -415,19 +415,22 @@ func (a *App) runMaintenance(ctx context.Context) {
 	defer ticker.Stop()
 	quietest := math.MaxInt
 	// What somebody asks for in the console runs at once. What is due by
-	// itself, the catalogue sync first of all, begins after the copy from
-	// before an upgrade.
-	copying := store.UpgradeSnapshotGone(ctx, a.db)
+	// itself, the catalogue sync first of all, begins once the start has
+	// settled, and after the copy from before an upgrade.
+	resting := store.UpgradeSnapshotGone(ctx, a.db)
+	if a.settled != nil {
+		resting = a.settled // which waits for that copy too
+	}
 	select {
-	case <-copying:
-		copying = nil
+	case <-resting:
+		resting = nil
 	default:
 	}
 	for ctx.Err() == nil {
 		c.mu.Lock()
 		requested := c.request != nil
 		c.mu.Unlock()
-		if copying == nil || requested {
+		if resting == nil || requested {
 			if err := a.maintenancePass(ctx, &quietest); err != nil && ctx.Err() == nil {
 				a.log.Warn("scheduled maintenance", "err", err)
 			}
@@ -435,8 +438,8 @@ func (a *App) runMaintenance(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-copying:
-			copying = nil
+		case <-resting:
+			resting = nil
 		case <-wake:
 		case <-ticker.C:
 		}

@@ -3,9 +3,15 @@ package app
 import (
 	"context"
 	"errors"
+	"os"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestStartSettles(t *testing.T) {
@@ -55,4 +61,94 @@ func TestJobsWaitForTheStartToSettle(t *testing.T) {
 	close(a.settled)
 	a.whenSettled(job)(t.Context())
 	<-ran
+}
+
+// What is due by itself waits for the people of a start, and what the owner asks for in the
+// console doesn't. It is done in the end.
+func TestMaintenanceWaitsForTheStartToSettle(t *testing.T) {
+	for _, asked := range []bool{false, true} {
+		ctx, stop := context.WithCancel(t.Context())
+		cfg, err := config.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.Update(func(c *config.Config) error {
+			c.Updates.MaintenanceStart, c.Updates.MaintenanceEnd = "00:00", "00:00"
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a := &App{db: store.OpenTest(t), cfg: cfg, log: quietLog(), cluster: cluster.NewSolo(cluster.Local{}, nil), settled: make(chan struct{})}
+		later, due := time.Now().Add(time.Hour), time.Now().Add(-time.Minute)
+		for id, next := range map[string]time.Time{"retention": later, "database": later, "vault": due} {
+			if err := a.saveMaintenance(ctx, id, due.Add(-24*time.Hour), next, "", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ran := make(chan bool, 4)
+		a.vaultCompact = func(context.Context) error { ran <- a.startIsSettled(); return nil }
+		if asked {
+			a.maintenance.request = &maintenanceRequest{id: "vault", confirmed: true}
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); a.runMaintenance(ctx) }()
+		if !asked {
+			for {
+				a.maintenance.mu.Lock()
+				ready := a.maintenance.wake != nil
+				a.maintenance.mu.Unlock()
+				if ready {
+					break
+				}
+				runtime.Gosched()
+			}
+			close(a.settled)
+		}
+		if settled := <-ran; settled == asked {
+			t.Errorf("asked for by the owner %t, and it ran once the start had settled %t", asked, settled)
+		}
+		stop()
+		<-done
+		a.background.Close()
+		cfg.Close()
+	}
+}
+
+// Work that nobody waits for begins on any database, and at the latest after settleLimit,
+// also where somebody asks for pages all the time. A page that is built counts, a request on
+// PostgreSQL as well as one that reads SQLite's catalogue.
+func TestStartSettlesOnABusyServer(t *testing.T) {
+	for _, dialect := range []store.Dialect{store.SQLite, store.Postgres} {
+		t.Run(string(dialect), func(t *testing.T) {
+			db := store.OpenTest(t)
+			if dialect == store.Postgres {
+				dsn := os.Getenv(store.TestPostgresEnv)
+				if dsn == "" {
+					t.Skip("set " + store.TestPostgresEnv + " to run PostgreSQL tests")
+				}
+				var err error
+				if db, err = store.OpenTestPostgres(t.Context(), dsn); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+			}
+			synctest.Test(t, func(t *testing.T) {
+				a := &App{db: db, settled: make(chan struct{}), log: quietLog()}
+				done := a.beginPageBuild()
+				defer done()
+				if !a.somebodyWaits() {
+					t.Fatal("a page that is built doesn't count")
+				}
+				began := time.Now()
+				var background backgroundGroup
+				a.settleStart(t.Context(), &background)
+				var ran time.Duration
+				a.whenSettled(func(context.Context) { ran = time.Since(began) })(t.Context())
+				if ran < settleLimit || ran > settleLimit+time.Second {
+					t.Errorf("the work began after %s, want %s", ran, settleLimit)
+				}
+				background.Wait()
+			})
+		})
+	}
 }

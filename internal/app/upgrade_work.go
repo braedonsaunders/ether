@@ -14,13 +14,14 @@ import (
 // The first clients after a start have the disk to themselves for
 // upgradeHeadStart, and then until no page has been built for settledAfter,
 // but not beyond settleLimit. An unfinished upgrade, rebuilds of stored
-// recommendations and their statistics wait for that. They read whole tables
+// recommendations and their statistics wait for that, and whatever is due by
+// itself: overdue collections, guides, reviews. They read whole tables
 // and indexes, and on a slow disk with nothing cached that took the first
 // Home past the 15 seconds Plex on Fire TV waits for it.
 const (
 	upgradeHeadStart = 45 * time.Second
 	settledAfter     = 3 * time.Second
-	settleLimit      = 5 * time.Minute
+	settleLimit      = 3 * time.Minute
 )
 
 // awaitSettled returns when the start has settled, or with ctx's error.
@@ -102,12 +103,15 @@ func (a *App) awaitSnapshot(ctx context.Context) error {
 // before an upgrade is written. Until the start has settled it holds an
 // unfinished upgrade back, except for the small steps pages wait for.
 func (a *App) settleStart(ctx context.Context, background *backgroundGroup) {
-	if a.db == nil || store.DialectOf(a.db) != store.SQLite || a.opts.fixtureFakeClock {
+	if a.db == nil || a.opts.fixtureFakeClock {
 		return
 	}
-	goOn := store.RestOnlineUpgrade(ctx, a.db)
+	goOn := func() {}
+	if store.DialectOf(a.db) == store.SQLite {
+		goOn = store.RestOnlineUpgrade(ctx, a.db)
+	}
 	background.run(ctx, "settle start", func(ctx context.Context) {
-		if awaitSettled(ctx, a.sqliteReadGate.ClientBusy) == nil {
+		if awaitSettled(ctx, a.somebodyWaits) == nil {
 			a.startSettled(ctx, goOn)
 		}
 	})
@@ -119,6 +123,19 @@ func (a *App) startSettled(ctx context.Context, goOn func()) {
 	goOn()
 	if a.settled != nil && a.awaitSnapshot(ctx) == nil {
 		close(a.settled)
+	}
+}
+
+// startIsSettled reports whether work that nobody waits for may begin.
+func (a *App) startIsSettled() bool {
+	if a.settled == nil {
+		return true
+	}
+	select {
+	case <-a.settled:
+		return true
+	default:
+		return false
 	}
 }
 

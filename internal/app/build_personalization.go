@@ -214,7 +214,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		return out
 	}
 	a.built = make(chan struct{})
-	if a.opts.front != nil && a.db != nil && store.DialectOf(a.db) == store.SQLite && !a.opts.fixtureFakeClock {
+	if a.opts.front != nil && a.db != nil && !a.opts.fixtureFakeClock {
 		// Run closes it. An App without Serve may never run.
 		a.settled = make(chan struct{})
 	}
