@@ -145,7 +145,7 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 					run++
 					var mu sync.Mutex
 					f := newFixture(func(d *testServerDeps) {
-						catalog := batchCatalog{d.Catalog.(*fakeCatalog), nil, nil}
+						catalog := batchCatalog{d.Catalog.(*fakeCatalog), nil, nil, nil}
 						catalog.titles, d.Collections.(*fakeCollections).cols = state.titles, state.cols
 						d.Catalog = catalog
 						d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) { return state.rev, nil }}

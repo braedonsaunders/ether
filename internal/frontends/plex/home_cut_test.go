@@ -161,7 +161,7 @@ func TestHomeOfYesterdayIsShownAsFarAsItIsRight(t *testing.T) {
 				lineup := &onNowLineup{channels: []string{"one", "two"}, start: fixedNow.Add(-time.Hour)}
 				var catalog batchCatalog
 				f := newFixture(func(d *testServerDeps) {
-					catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil}
+					catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil, nil}
 					d.Catalog = catalog
 					d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
 						mu.Lock()
@@ -274,7 +274,7 @@ func TestLiveTVRowThatIsOverIsWaitedFor(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			lineup := &onNowLineup{channels: []string{"one"}, start: fixedNow.Add(-time.Hour)}
 			f := newFixture(func(d *testServerDeps) {
-				d.Catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil}
+				d.Catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil, nil}
 				d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
 					return experience.HomeRevision{ScopedSectionHubs: true, Viewer: "1.1.1.1.1.1.1.0", Ranking: "a"}, nil
 				}}

@@ -229,7 +229,7 @@ func (s *Server) collectHomeShows(ctx context.Context, u *frontend.User, mc *mod
 
 // availableHomeTitles reads titles again and returns those that can be played now.
 func (s *Server) availableHomeTitles(ctx context.Context, u *frontend.User, keys []frontend.RatingKey) (map[frontend.RatingKey]bool, error) {
-	ctx = withStoredPolicy(s.exp().NoProviderWait(ctx))
+	ctx = s.withoutShowCounts(withStoredPolicy(s.exp().NoProviderWait(ctx)))
 	stored, available, err := s.pluginHomeTitles(ctx, u, keys)
 	if err != nil || len(stored) == 0 {
 		return available, err
@@ -250,6 +250,16 @@ func (s *Server) availableHomeTitles(ctx context.Context, u *frontend.User, keys
 		available[key] = playable[title.Key]
 	}
 	return available, ctx.Err()
+}
+
+// withoutShowCounts leaves the episodes of a series uncounted in the titles read with
+// it. No rule asks how many there are, and to tell it for the series of one Home is most
+// of what a check of it reads.
+func (s *Server) withoutShowCounts(ctx context.Context) context.Context {
+	if reader, ok := s.catalog().(frontend.SearchShowCountsCatalog); ok {
+		ctx, _ = reader.DeferSearchShowCounts(ctx)
+	}
+	return ctx
 }
 
 // pluginHomeTitles tells for each title of a plugin whether the viewer may see it now,
@@ -288,9 +298,13 @@ func (s *Server) storedTitles(ctx context.Context, keys []frontend.RatingKey) (m
 
 const (
 	// homeStoredTime is how long after the question a stored screen is shown at the
-	// latest to a viewer who may see all its titles. What was not told by then stays
-	// as it is, and rows that have to be new are the last ones.
+	// latest to a viewer who may see all its titles. Rows that have to be new and are
+	// not ready by then are the last ones.
 	homeStoredTime = 2500 * time.Millisecond
+	// homeTitlesTime is how long that viewer waits to be told which titles are gone.
+	// On a slow disk that is hundreds of reads right after a start. What was not told by
+	// then stays as it is this once: a new screen is on its way already.
+	homeTitlesTime = 500 * time.Millisecond
 	// homeUnchecked is how long nobody asks whether the titles are still there,
 	// for a viewer who may see them all.
 	homeUnchecked = 6 * time.Hour
@@ -468,8 +482,14 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 	var titles, airings sync.WaitGroup
 	var ended []homeAiring
 	var read bool
-	airings.Go(func() { ended, read = s.airingsOver(ctx, pr.User, e.shows.live) })
+	airingsCtx := ctx
+	airings.Go(func() { ended, read = s.airingsOver(airingsCtx, pr.User, e.shows.live) })
 	defer airings.Wait()
+	if !limited {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, homeTitlesTime)
+		defer cancel()
+	}
 	switch {
 	case limited:
 		var allowed map[frontend.RatingKey]bool
@@ -506,15 +526,31 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 				leave(key)
 			}
 		}
-	case old:
-		stored, err := s.storedTitles(ctx, e.shows.stored)
-		if err != nil {
-			unread(err)
-		}
-		for _, key := range e.shows.stored {
-			if err == nil && !stored[key] {
-				cards[key.String()] = true
+	default:
+		// A title that is gone can't be played either, so each is asked for once.
+		gone := func(keys []frontend.RatingKey, there map[frontend.RatingKey]bool, err error) {
+			if err != nil {
+				unread(err)
+				return
 			}
+			for _, key := range keys {
+				if !there[key] {
+					cards[key.String()] = true
+				}
+			}
+		}
+		rest := e.shows.stored
+		if loss {
+			playable, err := s.availableHomeTitles(ctx, pr.User, e.shows.playable)
+			gone(e.shows.playable, playable, err)
+			rest = slices.DeleteFunc(slices.Clone(rest), func(key frontend.RatingKey) bool { return slices.Contains(e.shows.playable, key) })
+		}
+		if !old {
+			break
+		}
+		if len(rest) > 0 {
+			stored, err := s.storedTitles(ctx, rest)
+			gone(rest, stored, err)
 		}
 		headers := s.collectionHeaders(ctx, pr.User, e.shows.collections)
 		for key := range e.shows.collections {
@@ -523,17 +559,6 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 			}
 			if c, err := s.collectionRaw(ctx, pr.User, key); c == nil && (err == nil || errors.Is(err, frontend.ErrNotFound)) {
 				leave(key)
-			}
-		}
-	}
-	if loss && !limited {
-		playable, err := s.availableHomeTitles(ctx, pr.User, e.shows.playable)
-		if err != nil {
-			unread(err)
-		}
-		for _, key := range e.shows.playable {
-			if err == nil && !playable[key] {
-				cards[key.String()] = true
 			}
 		}
 	}
@@ -629,7 +654,7 @@ func (s *Server) allowedCollection(ctx context.Context, u *frontend.User, key fr
 // allowedHomeTitles reads titles again, with the limits that hold now, and
 // returns those the viewer may see.
 func (s *Server) allowedHomeTitles(ctx context.Context, pr *Request, keys []frontend.RatingKey) (map[frontend.RatingKey]bool, error) {
-	ctx = withStoredPolicy(s.exp().NoProviderWait(ctx)) // as while it was built
+	ctx = s.withoutShowCounts(withStoredPolicy(s.exp().NoProviderWait(ctx))) // as while it was built
 	stored, allowed, err := s.pluginHomeTitles(ctx, pr.User, keys)
 	if err != nil {
 		return nil, err
