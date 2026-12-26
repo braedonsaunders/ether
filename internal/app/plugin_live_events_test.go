@@ -288,6 +288,9 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 	if playable.ID != "community.example.live:main:ev-live" || playable.WatchCount != 1 {
 		t.Fatalf("last event = %+v, want ev-live with watchCount=1", playable)
 	}
+	if len(playable.Broadcasts) != 1 || playable.Broadcasts[0].Name != "NET1" || playable.Broadcasts[0].Kind != "tv" {
+		t.Fatalf("broadcasts = %+v, want [{Name:NET1 Kind:tv Region:us}]", playable.Broadcasts)
+	}
 	if w := playable.Watch; len(w) != 1 || w[0].Kind != "channel" || w[0].ChannelID != "ch-net1" ||
 		w[0].Name != "NET1 HD" || w[0].Number != "10" || !w[0].Available {
 		t.Fatalf("watch targets = %+v, want NET1 HD (10)", w)
