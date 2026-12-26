@@ -304,6 +304,7 @@ type Engine struct {
 	ownRows      map[int64]*ownRows // by viewer, until their model is there
 	ownRowsLine  []ownRowsWaiter    // in line for ownRowsAtOnce
 	ownRowsMade  int                // how many are being made
+	ownRowsTook  time.Duration      // how long the last ones took, without standing back
 	// firstModelBy ends the wait for a first model, zero before it begins.
 	// firstModel closes when there is one; firstRows is what a build has of it.
 	firstModelBy    time.Time

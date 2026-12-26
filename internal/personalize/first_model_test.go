@@ -695,8 +695,8 @@ func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
 			t.Error("the shared rows count as theirs")
 		}
 	}
-	if took := time.Since(start); took < wait || took > 2*wait+time.Second {
-		t.Errorf("five questions waited %v, want %v in all", took, wait)
+	if took := time.Since(start); took < wait/3 || took > 2*wait+time.Second {
+		t.Errorf("five questions waited %v, at most %v in all", took, wait)
 	}
 	var friends sync.WaitGroup
 	for i := range 20 {
@@ -733,6 +733,84 @@ func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
 	h.e.mu.Unlock()
 	if before != nil && (after == before || after != nil && after.limits != viewerLimits(changed)) {
 		t.Error("the rows are still those of the old limits")
+	}
+}
+
+// On a slow disk the quick rows take half a minute. A page waited for them until its limit
+// and then had the shared rows all the same, while they were read beside it. After the first
+// time nobody waits for them any more, and they stand back while a page is built.
+func TestNobodyWaitsForQuickRowsThatTakeLong(t *testing.T) {
+	begun, slow, whole := make(chan int64, 10), make(chan struct{}), make(chan struct{})
+	var busy atomic.Bool
+	var looks atomic.Int64
+	h, _ := newServerRows(t, time.Minute, func(int32) int { return 12 }, func(b *builder) {
+		switch {
+		case b.generic:
+		case b.stored:
+			begun <- b.user.ID
+			if b.user.ID == 21 {
+				<-slow
+			}
+		default:
+			<-whole // their whole model would take the place of the quick rows
+		}
+	})
+	defer close(whole)
+	h.e.opts.ClientBusy = func() bool { looks.Add(1); return busy.Load() }
+	<-h.e.ensureModel(genericID).done
+	open := func(id int64) *ownRows {
+		if _, err := h.e.HomeHubsFor(t.Context(), &core.User{ID: id, MaxContentRating: "PG"}, hubContext(testNow, core.DeviceTV), 12); err != nil {
+			t.Fatal(err)
+		}
+		h.e.mu.Lock()
+		defer h.e.mu.Unlock()
+		return h.e.ownRows[id]
+	}
+	closed := func(c chan struct{}) bool {
+		select {
+		case <-c:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// Whoever waits for them gets them, also while others wait for a page.
+	busy.Store(true)
+	if own := open(20); !closed(own.done) || own.model == nil || <-begun != 20 {
+		t.Error("the page went out without the rows it waited for")
+	}
+	busy.Store(false)
+
+	// The first ones that take long: the page doesn't wait to the end of its time.
+	own := open(21)
+	if !closed(own.vain) || closed(own.done) {
+		t.Error("waited to the end for rows that can't be there in time")
+	}
+	<-begun
+	close(slow)
+	<-own.done
+	h.e.mu.Lock()
+	if h.e.ownRowsTook < ownRowsWithin/3 {
+		t.Errorf("they took %v", h.e.ownRowsTook)
+	}
+	h.e.ownRowsTook = 2 * ownRowsWithin
+	h.e.mu.Unlock()
+
+	// From now on it is known. The page goes out, and they are not even begun.
+	busy.Store(true)
+	own = open(22)
+	for from := looks.Load(); looks.Load() < from+10; {
+		select {
+		case <-begun:
+			t.Fatal("made while somebody waits for a page")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	busy.Store(false)
+	<-own.done
+	if id := <-begun; id != 22 || own.model == nil {
+		t.Errorf("made for %d: %v", id, own.model)
 	}
 }
 
