@@ -253,7 +253,7 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 				values = append(values, seek.args...)
 			}
 			if reversed && rank.PluginLibrary != 0 && rank.CollectionID == 0 && prefix > 0 {
-				source, values = tiedRankPage(source, order, values, prefix)
+				source, values = tiedRankPage(source, q.Desc, values, prefix)
 				parts, args = append(parts, source), append(args, values...)
 				continue
 			}
@@ -296,25 +296,29 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 	return out, rows.Err()
 }
 
-// tiedRankPage reads the first titles of a source in descending order from an
-// ascending index. That index gives equal values in descending key order, so
-// one LIMIT over it sorts every title that shares the last value of the page:
-// the whole library when one import gave all its items the same date, or when
-// no item has a value. Ask for that last value first. What lies above it is
-// less than a page, and the titles that share it are read in key order.
-func tiedRankPage(source, order string, args []any, limit int) (string, []any) {
-	last := "(SELECT sort_value FROM (" + source + ") last_source ORDER BY sort_value DESC NULLS LAST LIMIT 1 OFFSET ?)"
-	lastArgs := append(slices.Clone(args), limit-1)
-	page := func(where, order string) string {
-		return "SELECT * FROM (SELECT * FROM (" + source + ") tied_source WHERE sort_value" + where + order + " LIMIT ?) source_page"
+// tiedRankPage reads the first titles of a source from an index that runs the
+// other way. Read backwards it gives equal values in descending key order, so one
+// LIMIT in key order sorts every title that shares the last value of the page: the
+// whole library when one import gave all its items the same date, or when no item
+// has a value.
+//
+// Walk the index once and keep what it gives. All titles before the last value are
+// among them; those that share it are read again in key order. The source stands in
+// the statement twice and no oftener: a library's rule can cost more than the read.
+func tiedRankPage(source string, desc bool, args []any, limit int) (string, []any) {
+	direction, before, none := " DESC", ">", "-9e999"
+	if !desc {
+		direction, before, none = " ASC", "<", "9e999"
 	}
+	const last = "(SELECT value FROM last_value)"
 	// A page that ends among titles without a value, or is not full, has no
-	// last value: everything with a value lies above it. SQLite sorts numbers
-	// and text above minus infinity, and NULL never compares.
-	above := page(">COALESCE("+last+",-9e999)", order)
-	tied := page(" IS "+last, " ORDER BY rating_key ASC")
-	half := append(append(slices.Clone(args), lastArgs...), limit)
-	return above + " UNION ALL " + tied, append(half, half...)
+	// last value: everything with a value lies before it. SQLite sorts numbers
+	// between the infinities, text above both, and NULL never compares.
+	query := "SELECT * FROM (WITH walked AS MATERIALIZED (SELECT * FROM (" + source + ") walked_source ORDER BY sort_value" + direction + " NULLS LAST LIMIT ?)," +
+		" last_value(value) AS MATERIALIZED (SELECT sort_value FROM walked ORDER BY sort_value" + direction + " NULLS LAST LIMIT 1 OFFSET ?)" +
+		" SELECT * FROM walked WHERE sort_value" + before + "COALESCE(" + last + "," + none + ")" +
+		" UNION ALL SELECT * FROM (SELECT * FROM (" + source + ") tied_source WHERE sort_value IS " + last + " ORDER BY rating_key ASC LIMIT ?) tied) source_page"
+	return query, slices.Concat(args, []any{limit, limit - 1}, args, []any{limit})
 }
 
 type titleUnionSeek struct {

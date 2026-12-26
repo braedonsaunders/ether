@@ -119,3 +119,74 @@ func TestTitleUnionReadsTiedPluginItemsByKey(t *testing.T) {
 		}
 	}
 }
+
+// A library with a rule finds its page by putting the rule to one item after the
+// other. That read costs more than all the rest and is made once.
+func TestTiedPageWalksARuleLibraryOnce(t *testing.T) {
+	ctx := t.Context()
+	items, db := openTestService(t, Options{DisableWriteChunkBudget: true})
+	if store.DialectOf(db) == store.Postgres {
+		t.Skip("It keeps an index in this very order.")
+	}
+	c, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	const pluginID = "community.ruled"
+	const libraryID core.LibraryID = 45
+	const total = 3000
+	decl := plugins.MediaKindMeta{
+		Key: "film", Label: "Films",
+		Library: plugins.KindLibraryDecl{Name: "Films"},
+		Levels:  []plugins.KindLevel{{Key: "film", Label: "Film", Playable: true}},
+		Sync:    plugins.KindSyncDecl{Mode: plugins.KindSyncPull},
+	}
+	if _, err := items.UpsertKind(ctx, pluginID, libraryID, decl, false); err != nil {
+		t.Fatal(err)
+	}
+	batch := make([]core.KindItem, total)
+	for i := range batch {
+		batch[i] = core.KindItem{ID: fmt.Sprint(i), Level: "film", Playable: true, Title: fmt.Sprintf("Film %05d", i)}
+	}
+	for chunk := range slices.Chunk(batch, 500) {
+		if _, err := items.UpsertItems(ctx, pluginID, decl.Key, chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ten items came with each import.
+	if _, err := db.ExecContext(ctx, "UPDATE plugin_items SET added_at=1700000000+seq/10"); err != nil {
+		t.Fatal(err)
+	}
+	rank, err := items.TitleBrowseRank(ctx, BrowseQuery{LibraryID: libraryID, Level: decl.Key}, core.SortAdded, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One item in a hundred passes, after a question of its own.
+	rule := " AND EXISTS (SELECT 1 FROM plugin_items probe WHERE probe.item_ref=i.item_ref AND probe.seq%100=7 LIMIT 1 OFFSET 0)"
+	rank.SQL, rank.MembershipSQL = rank.SQL+rule, rank.MembershipSQL+rule
+	rank.CountSQL, rank.CountArgs = "", nil
+	store.CaptureStatementArgs(true)
+	defer store.CaptureStatementArgs(false)
+	req, stats := store.WithQueryStats(ctx)
+	page, err := c.BrowseTitleUnion(req, core.BrowseQuery{Sort: core.SortAdded, Desc: true, Limit: 10, NoTotal: true}, nil, rank)
+	if err != nil || len(page.Items) != 10 {
+		t.Fatalf("%d items: %v", len(page.Items), err)
+	}
+	once, err := store.SQLiteStatementSteps(ctx, db, "SELECT * FROM ("+rank.SQL+") ORDER BY sort_value DESC NULLS LAST LIMIT 10", rank.Args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range stats.Statements() {
+		if !strings.Contains(stmt.SQL, "ORDER BY sort_value") {
+			continue
+		}
+		steps, err := store.SQLiteStatementSteps(ctx, db, stmt.SQL, stmt.Args[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if steps > once+once/2 {
+			t.Fatalf("%d steps for a page that one walk gives in %d", steps, once)
+		}
+	}
+}
