@@ -938,6 +938,10 @@ func (s *Session) finish(r *run) {
 		return
 	}
 	stderr := r.stderr.String()
+	if err != nil && !s.liveInput && s.total > 0 && r.startSeg < s.total && s.headerFallbackPending != s.input && r.ranEmpty(stderr) {
+		s.log.Info("the source has no more picture here", "run", r.seq, "segment", r.startSeg, "err", err)
+		err, r.err = nil, nil
+	}
 	copyOpeningFailed := err != nil && !s.liveInput && r.produced == 0 && r.spec.Decision.VideoCopy && !r.stalled &&
 		!outputStorageFailure(stderr) && (deterministicHeaderFailure(stderr) || invalidMediaOpening(stderr))
 	copyMuxFailed := err != nil && !s.liveInput && r.spec.Decision.VideoCopy && !r.stalled && copyMuxInputFailure(stderr)
@@ -1190,6 +1194,11 @@ func (s *Session) finish(r *run) {
 			s.lastReal = r.maxDone
 			if s.total > 0 && r.maxDone < s.total-1 {
 				next := r.maxDone + 1
+				if s.pastEndLocked(next) {
+					s.endSeg = r.maxDone
+					log.Info("ffmpeg finished", "lastSegment", s.endSeg, "reason", "the copy that plays ends here", "total", s.total)
+					return
+				}
 				if s.clientNearLocked(next) {
 					log.Info("transcode run ended before the title; continuing", "segment", next, "playhead", s.lastReq, "total", s.total)
 					if err := s.startRunForLocked(next, false, "title continues"); err != nil {
@@ -1729,7 +1738,8 @@ func looksLikeEncoderFailure(stderr string, spec runSpec) bool {
 	if strings.TrimSpace(stderr) == "" || (spec.Accel.Name == AccelVAAPI && vaapiVulkanDeviceLost(stderr)) {
 		return true
 	}
-	l := strings.ToLower(stderr)
+	// A run past the end of the picture says this, and it is no filter's fault.
+	l := strings.ReplaceAll(strings.ToLower(stderr), "no filtered frames for output stream", "")
 	enc, _ := videoEncoder(spec.Decision.VideoCodec, spec.Accel, spec.Features)
 	for _, k := range []string{strings.ToLower(enc), "encoder", "hwaccel", "hwupload", "hw_frames", "hardware",
 		"device", "vaapi", "cuda", "nvenc", "qsv", "videotoolbox", "amf", "d3d11", "dxva2", "scale_vt", "tonemap_vaapi", "tonemap_d3d11", "impossible to convert",

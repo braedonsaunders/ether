@@ -383,6 +383,11 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			writeStartError(err)
 			return
 		}
+		if s.pastEndLocked(n) && !s.segmentPublishedLocked(t, n) {
+			s.mu.Unlock()
+			http.NotFound(w, r)
+			return
+		}
 		if s.inputFailed {
 			changed := s.changed
 			recovering := advertised && s.inputRecoveryPending && !s.sessionExhausted
@@ -488,7 +493,12 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			// The cap covers the empty position and what follows it, never
 			// a segment before it: a seek back there still has media.
 			if t == s.emptyTrack && s.emptyRuns >= emptyRestartCap && seekSegment >= s.emptyAt && (s.lastReal < 0 || seekSegment > s.lastReal) && !s.segmentPublishedLocked(t, seekSegment) {
+				ended := s.nearEndLocked(seekSegment)
 				s.mu.Unlock()
+				if ended {
+					http.NotFound(w, r)
+					return
+				}
 				s.log.Warn("segment unavailable after empty restarts", "segment", n, "lastReal", s.lastReal, "emptyAt", s.emptyAt)
 				writeStartError(errInputExhausted)
 				return
@@ -503,8 +513,12 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				// old lead (the copy ran ahead and stopped), and this request
 				// would start again. One rung switch counted as two runs.
 				if restarts >= 2 {
-					err := s.failErr
+					err, ended := s.failErr, s.failErr == nil && s.emptyRuns > 0 && s.nearEndLocked(n)
 					s.mu.Unlock()
+					if ended {
+						http.NotFound(w, r)
+						return
+					}
 					s.log.Warn("segment unavailable after restarts", "segment", n, "err", err)
 					writeStartError(errInputExhausted)
 					return
