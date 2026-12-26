@@ -85,16 +85,28 @@ func readRulePass(ctx context.Context, db interface {
 // beganKey is where the first start with these rules on this database is noted.
 const beganKey = "availability_rule:began"
 
+// beganWait is how long a start waits for the note. Without it nobody knows.
+const beganWait = 3 * time.Second
+
 // noteBeginning stores, before anybody can search, when a version with these rules first
 // ran on this database. No later start moves it. What was found since can't be why an
 // earlier version showed a film. Zero means that nobody knows.
 func (s *Service) noteBeginning(ctx context.Context) {
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING`, beganKey, strconv.FormatInt(s.now().Unix(), 10)); err != nil {
-		return // a database without a catalogue
+	ctx, cancel := context.WithTimeout(ctx, beganWait)
+	defer cancel()
+	read := func() error {
+		var raw string
+		err := s.db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, beganKey).Scan(&raw)
+		if err == nil {
+			s.began, _ = strconv.ParseInt(raw, 10, 64)
+		}
+		return err
 	}
-	var raw string
-	if err := s.db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, beganKey).Scan(&raw); err == nil {
-		s.began, _ = strconv.ParseInt(raw, 10, 64)
+	if err := read(); !errors.Is(err, sql.ErrNoRows) {
+		return // noted already, or a database without a catalogue
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING`, beganKey, strconv.FormatInt(s.now().Unix(), 10)); err == nil {
+		_ = read() // another server can have been first
 	}
 }
 

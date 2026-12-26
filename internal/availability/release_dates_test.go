@@ -1717,4 +1717,13 @@ func TestTheBeginningIsStoredOnce(t *testing.T) {
 	if again.began != first.Unix() {
 		t.Fatalf("a later start moves the beginning to %d", again.began)
 	}
+	if store.DialectOf(x.s.db) != store.SQLite {
+		return
+	}
+	// A later start only reads.
+	x.exec(t, `CREATE TRIGGER refuse BEFORE INSERT ON catalog_meta BEGIN SELECT RAISE(ABORT,'written'); END`)
+	reader := &Service{db: x.s.db, now: x.s.now}
+	if reader.noteBeginning(t.Context()); reader.began != first.Unix() {
+		t.Fatalf("a later start writes; the beginning is %d", reader.began)
+	}
 }
