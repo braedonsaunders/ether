@@ -34,7 +34,7 @@ func TestExplicitUnblockRejectedNZB(t *testing.T) {
 		{"executable, unblocked, then good bytes under the same id and link", unplayableExecutableNZB,
 			[]string{"play:idx1:g1:a", "unblock:idx1:g1", "serve:good", "play:idx1:g1:a", "play:idx1:g1:a"},
 			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 2)},
-			[]fetchStep{fail("not media", 1, 14), ok(2, 24), ok(2, 2)}},
+			[]fetchStep{fail("not media", 1, 14), ok(2, 25), ok(2, 2)}},
 		{"unblocked twice: the same as once", unplayableExecutableNZB,
 			[]string{"play:idx1:g1:a", "unblock:idx1:g1", "unblock:idx1:g1", "play:idx1:g1:a", "play:idx1:g1:a"},
 			[]fetchStep{ok(1, 8), ok(2, 8), fail("not media", 2, 1)},
@@ -54,7 +54,7 @@ func TestExplicitUnblockRejectedNZB(t *testing.T) {
 		{"unblock of a release the vault never refused: nothing changes", playableNZB,
 			[]string{"play:idx1:g1:a", "unblock:idx1:g1", "play:idx1:g1:a"},
 			[]fetchStep{ok(1, 8), ok(1, 2)},
-			[]fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 25), ok(1, 2)}},
 	})
 }
 

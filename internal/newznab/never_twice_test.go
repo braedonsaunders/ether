@@ -273,15 +273,15 @@ func TestPlayFetchCounts(t *testing.T) {
 	fail := func(err string, grabs, queries int64) fetchStep { return fetchStep{err, false, grabs, queries} }
 	runNeverTwice(t, []neverTwiceCase{
 		{"good twice", playableNZB, []string{"play:idx1:g1:a", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 25), ok(1, 2)}},
 		// Changed: the same link under another GUID is the same release
 		// (before: sqlite ok(1, 9), ok(2, 9), ok(2, 2); pg ok(1, 23), ok(2, 22), ok(2, 2)).
 		{"good, other guid then other link", playableNZB, []string{"play:idx1:g1:a", "play:idx1:g2:a", "play:idx1:g1:b"},
-			[]fetchStep{ok(1, 8), ok(1, 2), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2), ok(1, 2)}, []fetchStep{ok(1, 25), ok(1, 2), ok(1, 2)}},
 		// New: a hit through the link names the release under its new GUID
 		// too, so the third fetch (new GUID, new link) is known.
 		{"good, other guid then both new", playableNZB, []string{"play:idx1:g1:a", "play:idx1:g2:a", "play:idx1:g2:b"},
-			[]fetchStep{ok(1, 8), ok(1, 2), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2), ok(1, 2)}, []fetchStep{ok(1, 25), ok(1, 2), ok(1, 2)}},
 		// New: a rejection found through a shared link refuses that request
 		// but is never extended to the request's other identities.
 		{"executable, other guid on its link, then both new", unplayableExecutableNZB, []string{"play:idx1:g1:a", "play:idx1:g2:a", "play:idx1:g2:b"},
@@ -289,32 +289,32 @@ func TestPlayFetchCounts(t *testing.T) {
 		// New: when a request names both an evicted good record and a
 		// rejected one, the good one wins and is downloaded again.
 		{"good evicted, its guid on a rejected link", playableNZB, []string{"play:idx1:g1:a", "evict:idx1:g1", "serve:executable", "play:idx1:g2:b", "serve:good", "play:idx1:g1:b"},
-			[]fetchStep{ok(1, 8), ok(2, 8), ok(3, 8)}, []fetchStep{ok(1, 24), fail("not media", 2, 14), ok(3, 24)}},
+			[]fetchStep{ok(1, 8), ok(2, 8), ok(3, 8)}, []fetchStep{ok(1, 25), fail("not media", 2, 14), ok(3, 25)}},
 		// New: a Dead an article check proved on the current providers is
 		// refused without a download, and its link does not name it under
 		// the new GUID: the last fetch downloads (before: served, ok(1, 2)).
 		{"dead on these providers", playableNZB, []string{"play:idx1:g1:a", "dead:S1:idx1:g1", "play:idx1:g1:a", "play:idx1:g2:a", "play:idx1:g2:b"},
-			[]fetchStep{ok(1, 8), fail("rejected", 1, 1), fail("rejected", 1, 1), ok(2, 8)}, []fetchStep{ok(1, 24), fail("rejected", 1, 1), fail("rejected", 1, 1), ok(2, 23)}},
+			[]fetchStep{ok(1, 8), fail("rejected", 1, 1), fail("rejected", 1, 1), ok(2, 8)}, []fetchStep{ok(1, 25), fail("rejected", 1, 1), fail("rejected", 1, 1), ok(2, 23)}},
 		// As before: a Dead seen mid-play, without a scope, or on other
 		// providers is served from the stored copy.
 		{"dead mid-play", playableNZB, []string{"play:idx1:g1:a", "dead:p.S1:idx1:g1", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 25), ok(1, 2)}},
 		{"dead without a scope", playableNZB, []string{"play:idx1:g1:a", "dead::idx1:g1", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 25), ok(1, 2)}},
 		{"dead on other providers", playableNZB, []string{"play:idx1:g1:a", "dead:S0:idx1:g1", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 25), ok(1, 2)}},
 		// A good record another identity names wins over a proved Dead.
 		{"dead here, good under its other link", playableNZB, []string{"play:idx1:g1:a", "dead:S1:idx1:g1", "serve:good2", "play:idx1:g2:b", "play:idx1:g1:b"},
-			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 2)}, []fetchStep{ok(1, 24), ok(2, 24), ok(2, 2)}},
+			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 2)}, []fetchStep{ok(1, 25), ok(2, 25), ok(2, 2)}},
 		{"good on two indexers", playableNZB, []string{"play:idx1:g1:a", "play:idx2:g1:a"},
-			[]fetchStep{ok(1, 8), ok(2, 8)}, []fetchStep{ok(1, 24), ok(2, 23)}},
+			[]fetchStep{ok(1, 8), ok(2, 8)}, []fetchStep{ok(1, 25), ok(2, 23)}},
 		{"good evicted", playableNZB, []string{"play:idx1:g1:a", "evict:idx1:g1", "play:idx1:g1:a", "bg:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 3)}, []fetchStep{ok(1, 24), ok(2, 24), ok(2, 3)}},
+			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 3)}, []fetchStep{ok(1, 25), ok(2, 25), ok(2, 3)}},
 		{"good evicted, warm-up first", playableNZB, []string{"play:idx1:g1:a", "evict:idx1:g1", "bg:idx1:g1:a", "play:idx1:g1:a", "play:idx1:g1:a"},
 			[]fetchStep{ok(1, 8), fail(core.ErrForegroundOnly.Error(), 1, 1), ok(2, 8), ok(2, 2)},
-			[]fetchStep{ok(1, 24), fail(core.ErrForegroundOnly.Error(), 1, 1), ok(2, 24), ok(2, 2)}},
+			[]fetchStep{ok(1, 25), fail(core.ErrForegroundOnly.Error(), 1, 1), ok(2, 25), ok(2, 2)}},
 		{"good purged", playableNZB, []string{"play:idx1:g1:a", "purge:idx1:g1", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), fail("vault: not found", 1, 1)}, []fetchStep{ok(1, 24), fail("vault: not found", 1, 1)}},
+			[]fetchStep{ok(1, 8), fail("vault: not found", 1, 1)}, []fetchStep{ok(1, 25), fail("vault: not found", 1, 1)}},
 		// Changed: one download, then the kept document (before: sqlite one
 		// download per fetch, ok(1..5); pg every other Play "payload missing").
 		{"sparse", unplayableSparseNZB, []string{"play:idx1:g1:a", "play:idx1:g1:a", "later", "play:idx1:g1:a", "bg:idx1:g1:a", "play:idx2:g1:a"},

@@ -384,9 +384,6 @@ func (v *library) InstallFrame(ctx context.Context, k Key, b []byte) error {
 // in its head, and each Play adds what it learned: without the copy two servers that
 // can't reach each other took the file away from each other and downloaded in turn.
 func (v *library) keepOthersFile(ctx context.Context, tx *sql.Tx, k Key) error {
-	if _, e := tx.ExecContext(ctx, `DELETE FROM vault_copies WHERE key=? AND node=?`, k, v.node()); e != nil {
-		return e
-	}
 	_, e := tx.ExecContext(ctx, `INSERT INTO vault_copies(key,node,pack,off,len,crc) SELECT key,holders,pack,off,len,crc FROM vault_releases WHERE key=? AND dead=0 AND holders<>'' AND holders<>?
 		ON CONFLICT(key,node) DO UPDATE SET pack=excluded.pack,off=excluded.off,len=excluded.len,crc=excluded.crc`, k, v.node())
 	return e
