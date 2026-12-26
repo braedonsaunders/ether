@@ -360,8 +360,8 @@ type DecideOptions struct {
 
 	DirectPlay   bool // client allows direct play
 	DirectStream bool // client allows remux
-	// PreferHLSCopyContainer selects an explicitly requested HLS container
-	// over direct play when both video and audio can be copied.
+	// PreferHLSCopyContainer is the HLS container an app names for a film that has to be
+	// repackaged. It is no reason to repackage one.
 	PreferHLSCopyContainer string `json:",omitempty"`
 	// ServerHLS records when Ether chooses HLS instead of the allowed original delivery.
 	ServerHLS       bool            `json:",omitempty"`
