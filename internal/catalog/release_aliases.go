@@ -141,8 +141,8 @@ func (c *Catalog) showsByBroadcast(ctx context.Context, info core.ReleaseInfo, d
 		return nil, nil
 	}
 	return c.releaseShows(ctx, func(t core.Title, _ string) bool { return releaseparse.DatedSeriesMatches(info, t.Title) },
-		`SELECT DISTINCT `+releaseShowCols+`,'' FROM catalog_titles e`+c.indexedBy("catalog_titles_episode_recent")+` CROSS JOIN catalog_titles t ON t.key=e.show_key
- WHERE e.type='episode' AND e.release_known=1 AND e.released_ts>=? AND e.released_ts<? AND t.type='show' AND t.adult=0 AND lower(t.title) LIKE ?`,
+		`SELECT DISTINCT `+releaseShowCols+`,'' FROM catalog_titles e`+c.indexedBy("catalog_titles_episode_recent")+` CROSS JOIN catalog_titles t
+ WHERE t.key=e.show_key AND e.type='episode' AND e.release_known=1 AND e.released_ts>=? AND e.released_ts<? AND t.type='show' AND t.adult=0 AND lower(t.title) LIKE ?`,
 		date.Add(-24*time.Hour).Unix(), date.Add(48*time.Hour).Unix(), "%"+strings.ToLower(first)+"%")
 }
 
