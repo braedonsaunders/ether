@@ -45,6 +45,7 @@ func (s *Service) showOwnEpisodes(ctx context.Context) error {
 		}
 		folders, err := s.d.OpenFolders(ctx)
 		if err != nil {
+			s.ownFilesNew.Store(true)
 			return err
 		}
 		found, err := c.OwnEpisodesAfter(ctx, folders, after)

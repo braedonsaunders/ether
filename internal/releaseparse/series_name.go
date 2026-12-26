@@ -50,3 +50,34 @@ func DatedSeriesMatches(info core.ReleaseInfo, want string) bool {
 	}
 	return false
 }
+
+// BroadcastWords are the words behind the date of a daily broadcast, before the
+// release metadata: its guest or its title.
+func BroadcastWords(name string) []string {
+	stem := normalizeSpanishCapRange(name)
+	spaced := spacify(stem)
+	date, ok := parseAirDate(stem, spaced)
+	if !ok || date.spacedEnd >= len(spaced) {
+		return nil
+	}
+	words, _, boundary := splitEpisodeTail(strings.Fields(strings.Trim(spaced[date.spacedEnd:], " -")))
+	if !boundary {
+		return nil
+	}
+	return words
+}
+
+// EpisodeNamed reports an episode's title that has those words in it, one after the
+// other: "Ann Quay" in "Ann Quay, Tom Orrin".
+func EpisodeNamed(title string, words []string) bool {
+	want, full := strings.Fields(NormalizeTitle(strings.Join(words, " "))), strings.Fields(NormalizeTitle(title))
+	if len(want) == 0 || len(strings.Join(want, "")) < 4 {
+		return false
+	}
+	for i := 0; i+len(want) <= len(full); i++ {
+		if slices.Equal(full[i:i+len(want)], want) {
+			return true
+		}
+	}
+	return false
+}

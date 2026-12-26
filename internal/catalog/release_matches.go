@@ -23,6 +23,8 @@ const releaseMatchCols = `SELECT t.key,t.type,t.tmdb_id,t.imdb,t.tvdb,t.title,t.
 // judged by whoever wants to show it.
 // Each result uses the position of its release in the input.
 func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) ([][]core.Title, error) {
+	// Series whose own year isn't the one in the name: that can be the season's.
+	otherYear := map[int][]core.RatingKey{}
 	byName := map[string][]int{}
 	byID := map[string][]int{}
 	for i, r := range releases {
@@ -85,6 +87,9 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 					continue
 				}
 				same, conflict := releaseparse.CompareTitleIDs(r.TitleIDs, t.IDs)
+				if !conflict && !same && t.Type == core.TypeShow && t.Year > 0 && r.Info.Year > t.Year+1 && releaseparse.TitleMatches(r.Info, t.Title) {
+					otherYear[i] = append(otherYear[i], t.Key)
+				}
 				if conflict || (!same && (!releaseparse.YearMatches(r.Info.Year, t.Year) || !(releaseparse.TitleMatches(r.Info, t.Title) || releaseparse.TitleMatches(r.Info, t.OriginalTitle) || (t.EnglishTitle != "" && releaseparse.TitleMatches(r.Info, t.EnglishTitle))))) {
 					continue
 				}
@@ -120,6 +125,7 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		}
 	}
 	// Most copies on a page share a few names.
+	bySeasonYear := map[int]bool{}
 	others, _ := ctx.Value(otherNamesKey{}).(map[otherName]core.RatingKey)
 	if others == nil {
 		others = map[otherName]core.RatingKey{}
@@ -139,6 +145,8 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		}
 		if key != 0 {
 			matches[i] = []core.RatingKey{key}
+		} else if len(otherYear[i]) == 1 {
+			matches[i], bySeasonYear[i] = otherYear[i], true
 		}
 	}
 	type showLayout struct {
@@ -188,7 +196,10 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				}
 				shows[key] = entry
 			}
-			coords = broadcastCoordinates(entry.dates, date, r.Info)
+			var err error
+			if coords, err = c.guestCoordinates(ctx, entry.layout, broadcastCoordinates(entry.dates, date, r.Info), date, r); err != nil {
+				return nil, err
+			}
 		} else {
 			coords = releaseCoordinates(entry.layout, r.Info)
 		}
@@ -207,6 +218,9 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				}}
 			}
 			continue
+		}
+		if bySeasonYear[i] {
+			coords = slices.DeleteFunc(slices.Clone(coords), func(ep EpisodeCoordinate) bool { return ep.AirDate.Year() != r.Info.Year })
 		}
 		episodes, err := c.releaseTitlesForCoordinates(ctx, entry.layout, coords)
 		if err != nil {

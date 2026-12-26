@@ -752,6 +752,7 @@ type queued struct {
 	revision                        int64
 	checkAt                         int64
 	checkResult, checkScope         string
+	firstSeen                       int64
 	invalidated                     bool
 	recovery                        bool
 	waiting                         bool // a title that isn't shown before this check
@@ -882,10 +883,11 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
  ),priority)`
 		args = append(args, input.episodeGateCutoff.Unix(), now)
 	}
-	// What nobody sees yet goes before the later checks of what is shown.
+	// What nobody sees yet goes before the later checks of what is shown, and before
+	// another look for a missing copy.
 	shown := "0"
 	if s.hasGateTable && gp != "" {
-		shown = "CASE WHEN " + store.AvailabilityGateVisibleSQL("candidate.rating_key") + " THEN 1 ELSE 0 END"
+		shown = "CASE WHEN candidate.check_result='unavailable' OR " + store.AvailabilityGateVisibleSQL("candidate.rating_key") + " THEN 1 ELSE 0 END"
 		args = append(args, gp)
 	}
 	args = append(args, verifyScanLimit, verifyScanLimit)
@@ -916,7 +918,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
  SELECT * FROM ranked WHERE recovery ORDER BY queue_priority DESC,last_title_attempt,first_seen DESC,rating_key LIMIT ?
  )
  SELECT work.id,work.rating_key,work.source_id,work.generation,release.payload,work.policy,work.attempts,
-        work.revision,work.check_at,work.check_result,work.check_scope,work.invalidated,work.recovery
+        work.revision,work.check_at,work.check_result,work.check_scope,work.invalidated,work.recovery,work.first_seen
  FROM (SELECT * FROM current_batch UNION ALL SELECT * FROM recovery_batch) AS work
  JOIN availability_releases AS release ON release.id=work.id AND release.rating_key=work.rating_key AND release.source_id=work.source_id
  ORDER BY work.recovery,work.shown,work.queue_priority DESC,work.last_title_attempt,work.first_seen DESC,work.rating_key`, args...)
@@ -927,7 +929,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	var currentScanned, recoveryScanned int
 	for rows.Next() {
 		var q queued
-		if err = rows.Scan(&q.id, &q.key, &q.source, &q.generation, &q.raw, &q.policy, &q.attempts, &q.revision, &q.checkAt, &q.checkResult, &q.checkScope, &q.invalidated, &q.recovery); err != nil {
+		if err = rows.Scan(&q.id, &q.key, &q.source, &q.generation, &q.raw, &q.policy, &q.attempts, &q.revision, &q.checkAt, &q.checkResult, &q.checkScope, &q.invalidated, &q.recovery, &q.firstSeen); err != nil {
 			rows.Close()
 			return false, err
 		}
@@ -1017,7 +1019,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		// A film or an episode with a real copy that isn't shown yet is checked at
 		// once, outside the daily allowance.
 		waiting := s.hasGateTable && !titleChecked && !olderGeneration && (t.IsReleased(nowTime) || t.Type == core.TypeEpisode) && s.usable(protocol) &&
-			s.needsPlayableGate(*t, nowTime, cfg) && !s.isGateOpen(parent, gp, q.key)
+			(q.checkResult != "unavailable" || freshCopy(q, r, nowTime)) && s.needsPlayableGate(*t, nowTime, cfg) && !s.isGateOpen(parent, gp, q.key)
 		judgeCtx := parent
 		if olderGeneration || !canCheck || !checkSlot || budgetFull && metered && !waiting {
 			// Recovery has no allowance for new title metadata lookups.
@@ -1309,7 +1311,11 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 					}
 				}
 				// Recheck only discovered candidates, backing off repeated outcomes.
-				retry = s.now().Add(time.Duration(min(360, 5*(1<<min(q.attempts, 6)))) * time.Minute).Unix()
+				wait := time.Duration(min(360, 5*(1<<min(q.attempts, 6)))) * time.Minute
+				if gone || errors.Is(e, core.ErrArticleMissing) || q.checkResult == "unavailable" {
+					wait = missingCopyRest(q, r, s.now())
+				}
+				retry = s.now().Add(wait).Unix()
 				retryWithoutGate = true
 			}
 		}
@@ -1323,7 +1329,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		switch {
 		case state == "verified":
 			_ = s.openGate(parent, gp, q.key, q.source, verified)
-		case state == "unknown" && q.waiting:
+		case state == "unknown" && q.waiting && q.checkResult != "unavailable":
 			// No answer is not "missing": a real copy shows the title, and the
 			// check comes later.
 			_ = s.openUnchecked(parent, gp, t, s.now())

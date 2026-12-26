@@ -101,3 +101,57 @@ func TestAFirstEpisodeOutEarlyBringsItsSeries(t *testing.T) {
 		}
 	}
 }
+
+// A show after midnight is listed a day later than its copies say, so the date of one
+// copy is that of the episode before. The guest in its name says whose it is.
+func TestADailyShowAfterMidnightGoesByItsGuest(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	cat, err := catalog.New(store.OpenTest(t), nil, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	show := core.Title{Key: core.ShowKey(1), Type: core.TypeShow, Title: "After Hours with Ann Reed", Year: 2014, IDs: core.IDs{TMDB: 1}, Released: now.AddDate(-12, 0, 0)}
+	year := core.Title{Key: core.ShowKey(2), Type: core.TypeShow, Title: "Good Harbour", Year: 2024, IDs: core.IDs{TMDB: 2}, Released: now.AddDate(-2, 0, 0)}
+	rows := []core.Title{show, year,
+		{Key: core.EpisodeKey(2, 2, 9), Type: core.TypeEpisode, ShowKey: year.Key, Season: 2, Episode: 9, Title: "Nine", Released: now.AddDate(0, 0, -1)},
+		{Key: core.EpisodeKey(2, 1, 9), Type: core.TypeEpisode, ShowKey: year.Key, Season: 1, Episode: 9, Title: "Nine", Released: now.AddDate(-2, 0, -1)}}
+	for i, title := range []string{"Zoe Quay, Ben Hale", "Tom Orrin, Eva Lind", "Episode 42", "Kim Stone"} {
+		rows = append(rows, core.Title{Key: core.EpisodeKey(1, 14, 40+i), Type: core.TypeEpisode, ShowKey: show.Key, Season: 14, Episode: 40 + i, Title: title,
+			Released: time.Date(2026, 12, 15+i, 0, 0, 0, 0, time.UTC)})
+	}
+	for _, row := range rows {
+		if err := cat.UpsertTitle(ctx, row, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]core.RatingKey{
+		"Ann.Reed.2026.12.14.Zoe.Quay.1080p.WEB.h264-QUAY":      core.EpisodeKey(1, 14, 40),
+		"Ann.Reed.2026.12.15.Tom.Orrin.1080p.WEB.h264-QUAY":     core.EpisodeKey(1, 14, 41), // the date is that of episode 40
+		"Ann.Reed.2026.12.17.Kim.Stone.1080p.WEB.h264-QUAY":     core.EpisodeKey(1, 14, 43), // and here that of 42
+		"Ann.Reed.2026.12.17.1080p.WEB.h264-QUAY":               core.EpisodeKey(1, 14, 42),
+		"Ann.Reed.2026.12.17.Somebody.Else.1080p.WEB.h264-QUAY": core.EpisodeKey(1, 14, 42),
+		"Good.Harbour.2026.S02E09.1080p.WEB.h264-QUAY":          core.EpisodeKey(2, 2, 9),
+		"Good.Harbour.2026.S01E09.1080p.WEB.h264-QUAY":          0, // that season was in 2024
+	} {
+		matches, err := cat.ReleaseMatches(ctx, []core.Release{{ID: name, Name: name, Info: releaseparse.Parse(name)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got core.RatingKey
+		if len(matches[0]) == 1 {
+			got = matches[0][0].Key
+		}
+		if got != want || len(matches[0]) > 1 {
+			t.Errorf("%s belongs to %v, want %v", name, got, want)
+		}
+	}
+	titles := cat.BroadcastTitles(ctx, core.SearchRequest{ArrTitleKey: show.Key, Released: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)})
+	for episode, want := range map[int]bool{40: false, 41: true} {
+		rel := core.Release{Name: "Ann.Reed.2026.12.15.Tom.Orrin.1080p.WEB.h264-QUAY"}
+		req := core.SearchRequest{Type: core.TypeEpisode, Season: 14, Episode: episode, EpisodeTitle: titles[core.EpisodeNumber{Season: 14, Episode: episode}],
+			Released: time.Date(2026, 12, 15+episode-40, 0, 0, 0, 0, time.UTC), BroadcastTitles: titles}
+		if _, reason := releaseparse.BroadcastMatch(rel, req); (reason == "") != want {
+			t.Errorf("episode %d plays the copy of 41: %q", episode, reason)
+		}
+	}
+}

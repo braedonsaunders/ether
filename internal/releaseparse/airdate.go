@@ -241,7 +241,23 @@ func BroadcastMatch(rel core.Release, req core.SearchRequest) (time.Time, string
 		}
 		return time.Time{}, ""
 	}
-	return broadcastMatch(info, req)
+	date, reason := broadcastMatch(info, req)
+	if date.IsZero() || len(req.BroadcastTitles) == 0 || !DailyEpisodeDateMatches(date, req.Released) {
+		return date, reason
+	}
+	// A show after midnight is listed a day later than its copies say. The guest in the
+	// name decides before the date.
+	words := BroadcastWords(rel.Name)
+	if EpisodeNamed(req.EpisodeTitle, words) {
+		return date, ""
+	}
+	own := core.EpisodeNumber{Season: req.Season, Episode: req.Episode}
+	for number, title := range req.BroadcastTitles {
+		if number != own && EpisodeNamed(title, words) {
+			return date, ReasonAirDateMismatch
+		}
+	}
+	return date, reason
 }
 
 func broadcastMatch(info core.ReleaseInfo, req core.SearchRequest) (time.Time, string) {

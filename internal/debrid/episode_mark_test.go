@@ -15,6 +15,13 @@ func TestTheOnlyFileIsTakenWithAMarkBehindItsNumber(t *testing.T) {
 			t.Errorf("%s: %q, %v", mark, file.Path, err)
 		}
 	}
+	dated := *target
+	dated.ShowYear, dated.AirDate = 2024, "2026-12-18"
+	for name, taken := range map[string]bool{"Spoon.Parade.2026.S03E02.1080p.WEB.h264-QUAY.mkv": true, "Spoon.Parade.2019.S03E02.1080p.WEB.h264-QUAY.mkv": false} {
+		if _, err := ChooseFile([]File{{ID: "1", Path: name, Size: 2 << 30}}, &dated); (err == nil) != taken {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 	if file, err := ChooseFile([]File{{ID: "1", Path: "Spoon.Parade.S03E02.The.Short.Chair.1080p.WEB.h264-QUAY.mkv", Size: 2 << 30}}, target); err == nil {
 		t.Errorf("another episode's file is taken: %q", file.Path)
 	}

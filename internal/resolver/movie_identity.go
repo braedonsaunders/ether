@@ -42,7 +42,7 @@ func (s *Service) MovieReleaseTitleConflicts(ctx context.Context, t *core.Title,
 	}
 	keep := core.KeepWork(ctx)
 	rel = s.applyVerifiedTitleIDsFor(keep, rel, t, req)
-	if s.checkReleaseIdentity(keep, rel, t, req, false, nil).reason != "" {
+	if s.checkReleaseIdentity(keep, false, rel, t, req, false, nil).reason != "" {
 		return s.nearlyNamed(ctx, t, req, rel) == releasepolicy.NameOther
 	}
 	check := s.movieTitleCheck(ctx, t, req)

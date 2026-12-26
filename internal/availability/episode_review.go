@@ -244,3 +244,36 @@ func (input discoverySnapshot) awaitsCopy(t core.Title) bool {
 	return input.evidenceEligible(t) || t.Type == core.TypeEpisode && t.Released.IsZero() && t.ManualType == "" &&
 		t.Key.Kind() == core.KindEpisode && input.availability.ModeFor(hiddenShows) == config.ModePlayable
 }
+
+const (
+	// freshCopyAge is how long a missing copy can still be on its way: it is being
+	// posted, or hasn't reached the server's provider.
+	freshCopyAge = 6 * time.Hour
+	// freshCopyLooks after 5, 10, 20 and 40 minutes come before the long rests.
+	freshCopyLooks = 4
+)
+
+func copyAge(q queued, r core.Release, now time.Time) time.Duration {
+	posted := releasepolicy.PostedAt(r)
+	if posted.IsZero() {
+		posted = time.Unix(q.firstSeen, 0)
+	}
+	return now.Sub(posted)
+}
+
+func freshCopy(q queued, r core.Release, now time.Time) bool {
+	return q.attempts < freshCopyLooks && copyAge(q, r, now) < freshCopyAge
+}
+
+// missingCopyRest is when a missing copy is looked for again. One that is gone seldom
+// comes back, and each look costs one of the day: after 1, 4 and 16 hours, then daily.
+func missingCopyRest(q queued, r core.Release, now time.Time) time.Duration {
+	if freshCopy(q, r, now) {
+		return 5 * time.Minute << q.attempts
+	}
+	looks := q.attempts
+	if copyAge(q, r, now) < 24*time.Hour {
+		looks = max(0, looks-freshCopyLooks) // the first ones were the quick ones
+	}
+	return min(time.Hour<<min(2*looks, 5), 24*time.Hour)
+}

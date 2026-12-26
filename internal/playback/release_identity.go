@@ -416,7 +416,7 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 	if daily && !idMatch && !dailyMatch {
 		return "daily_episode_identity"
 	}
-	if !releaseparse.SeriesYearMatches(year, title.ShowYear) {
+	if !releaseparse.EpisodeYearMatches(year, title.ShowYear, cmp.Or(title.EpisodeAirDate, title.Released).Year()) {
 		return "series_year"
 	}
 	if !daily && releaseparse.ExactNumberedEpisode(rel.Name, info, season, episode) {

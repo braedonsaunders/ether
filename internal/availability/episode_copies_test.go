@@ -60,7 +60,7 @@ func newEpisodeServer(t *testing.T, now time.Time) *episodeServer {
 	if x.cat, err = catalog.New(db, nil, config.Catalog{}, nil, catalog.WithNow(clock)); err != nil {
 		t.Fatal(err)
 	}
-	res := resolver.New(nil, nil, nil, x.cfg, resolver.Options{Now: clock, EpisodeFacts: x.cat.EpisodeFacts,
+	res := resolver.New(nil, nil, nil, x.cfg, resolver.Options{Now: clock, EpisodeFacts: x.cat.EpisodeFacts, BroadcastEpisodes: x.cat.BroadcastEpisodes, BroadcastTitles: x.cat.BroadcastTitles,
 		FilmCopies: func(ctx context.Context, t *core.Title) []core.Release { return x.svc.FilmCopies(ctx, t) },
 		FilmShown:  func(ctx context.Context, key core.RatingKey) bool { return x.svc.FilmShown(ctx, key) }})
 	t.Cleanup(func() { _ = res.Close() })
@@ -459,4 +459,47 @@ func TestAWaitingEpisodeIsNotCountedAndABegunOneStays(t *testing.T) {
 	if a, b := len(x.svc.FilterDiscovery(seen, []core.Title{*episode})), len(x.svc.FilterDiscoveryCurrent(seen, []core.Title{*episode})); a != 0 || b != 0 {
 		t.Errorf("viewer 8 has nothing begun any more and still sees %d and %d", a, b)
 	}
+}
+
+// A new copy is often still on its way to the server's provider.
+func TestAFreshMissingCopyIsAskedForSoonAgain(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	x.series(1, "Fresh Reef", "2026-12-11")
+	r := x.post("Fresh.Reef.S02E01.1080p.WEB.H264-QUAY")
+	x.answer[r.Name] = core.ErrArticleMissing
+	for minute := range 16 {
+		if minute == 8 {
+			x.answer[r.Name] = nil
+		}
+		if err := x.svc.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if minute < 8 {
+			x.want(1, 1, false, "the copy isn't there yet")
+		}
+		x.now = x.now.Add(time.Minute)
+	}
+	x.want(1, 1, true, "the copy came after eight minutes")
+}
+
+// A known answer stays until there is a new one: no answer doesn't bring back an
+// episode whose only copy is gone.
+func TestADeadCopyStaysDeadWithoutAnAnswer(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	x.series(1, "Dead Reef", "2026-12-11")
+	r := x.post("Dead.Reef.S02E01.1080p.WEB.H264-QUAY")
+	x.answer[r.Name] = core.ErrArticleMissing
+	x.until("2026-12-11 12:10")
+	first := x.checks
+	x.answer[r.Name] = core.ErrSourceUnavailable
+	for x.now.Before(x.at("2026-12-12 12:00")) {
+		x.until(x.now.Add(30 * time.Minute).Format("2006-01-02 15:04"))
+		x.want(1, 1, false, "its only copy is dead")
+	}
+	if first != 2 || x.checks > 10 {
+		t.Fatalf("asked a dead copy %d times at first and %d times in a day", first, x.checks)
+	}
+	x.answer[r.Name] = nil
+	x.until("2026-12-13 14:00")
+	x.want(1, 1, true, "the copy is there after all")
 }

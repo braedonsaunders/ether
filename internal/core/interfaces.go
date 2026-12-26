@@ -860,6 +860,8 @@ type SearchRequest struct {
 	// BroadcastEpisodes is the local schedule around Released, by UTC calendar day.
 	// A nil map means adjacent-date uniqueness could not be checked.
 	BroadcastEpisodes map[string][]EpisodeNumber `json:"-"`
+	// BroadcastTitles are the titles of the episodes on the days around this one.
+	BroadcastTitles map[EpisodeNumber]string `json:"-"`
 
 	// ItemKey is the catalogue item that owns the result, even for an episode
 	// searched under its series identity.

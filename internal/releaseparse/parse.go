@@ -1754,3 +1754,9 @@ func extractTitle(spaced string, yearAt, markerAt, airAt, metaAt, floor int, inf
 func SeriesYearMatches(releaseYear, showYear int) bool {
 	return releaseYear == 0 || showYear == 0 || releaseYear == showYear
 }
+
+// EpisodeYearMatches also takes the year in which the episode is out: a name can carry
+// its season's year. Which of several series of one name is meant is asked elsewhere.
+func EpisodeYearMatches(releaseYear, showYear, episodeYear int) bool {
+	return SeriesYearMatches(releaseYear, showYear) || releaseYear > showYear && releaseYear == episodeYear
+}
