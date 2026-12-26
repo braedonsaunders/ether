@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
@@ -39,9 +40,15 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a beta 7 library ten times the base size")
 	}
-	type measured struct {
-		cold      homeUpgradeRead
-		admission int64
+	// What a page waits for can get ready while it is read, whenever this machine finds the
+	// time for it, and the page is built again then. Such a read says nothing about one
+	// build. So each of Plex's pages is read twice, under two names, and where the first read
+	// was not a single build at either size, the second ones are compared.
+	type measured struct{ cold, again homeUpgradeRead }
+	alone := func(read func() homeUpgradeRead) (homeUpgradeRead, bool) {
+		epoch := core.HomeWorkEpoch()
+		r := read()
+		return r, core.HomeWorkEpoch() == epoch
 	}
 	type routeKey struct{ name, path string }
 	sizes := []int{1, 10}
@@ -60,8 +67,7 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 		if !store.OnlineUpgrade(ctx, f.a.db).Pending() {
 			t.Fatalf("size %d: the upgrade left nothing pending; the fixture no longer exercises it", scale)
 		}
-		// The first page of all starts the work its rows wait for, and is built again
-		// when that is done: as often as this machine takes seconds for it.
+		// The first page of all starts the work its rows wait for.
 		for _, route := range f.routes {
 			if route.name == "plex" && route.path == "/hubs/promoted" {
 				route.path += "?first=1"
@@ -70,13 +76,38 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 		}
 		byScale[scale] = map[routeKey]measured{}
 		for _, route := range f.routes {
-			cold := func() homeUpgradeRead {
-				if route.name == "plex" && route.path == "/hubs" {
+			capture := route.name == "plex" && route.path == "/hubs"
+			read := func(route homeUpgradeRoute) homeUpgradeRead {
+				if capture {
 					store.CaptureCallSites(true)
 					defer store.CaptureCallSites(false)
 				}
 				return f.read(t, route)
-			}()
+			}
+			cold, single := alone(func() homeUpgradeRead { return read(route) })
+			var again homeUpgradeRead
+			if strings.HasPrefix(route.name, "plex") {
+				for n := range 50 {
+					other, sep := route, "?"
+					if strings.Contains(route.path, "?") {
+						sep = "&"
+					}
+					other.path += fmt.Sprintf("%sagain=%d", sep, n)
+					r, one := alone(func() homeUpgradeRead { return read(other) })
+					if one {
+						again = r
+						break
+					}
+					t.Logf("size %d %s %s: something got ready while it was read again", scale, route.name, route.path)
+				}
+				if again.code == 0 {
+					t.Fatalf("size %d %s %s: no read without something getting ready beside it", scale, route.name, route.path)
+				}
+				if !single {
+					t.Logf("size %d %s %s: something got ready while it was read first: %d statements", scale, route.name, route.path, cold.stmts)
+					cold.stmts = -1
+				}
+			}
 			// The first read can start a library pool or model build whose
 			// publication is an event a partial Home is rebuilt on. Allow
 			// for those; a Home rebuilt on every read never settles.
@@ -124,7 +155,7 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 				t.Errorf("size %d %s %s did not serve two consecutive cached reads of the same Home snapshot: %d statements cold, then %v",
 					scale, route.name, route.path, cold.stmts, reads)
 			}
-			byScale[scale][routeKey{route.name, route.path}] = measured{cold: cold, admission: localAdmissionReads(cold.statements)}
+			byScale[scale][routeKey{route.name, route.path}] = measured{cold: cold, again: again}
 		}
 		if !store.OnlineUpgrade(ctx, f.a.db).Pending() {
 			t.Fatalf("size %d: the upgrade finished while Home was read; the reads were not measured mid-upgrade", scale)
@@ -136,12 +167,23 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 		}
 	}
 	small, large := byScale[sizes[0]], byScale[sizes[1]]
-	for route, s := range small {
-		l := large[route]
+	for route := range small {
+		type sized struct {
+			cold      homeUpgradeRead
+			admission int64
+		}
+		of := func(m measured) sized {
+			r := m.cold
+			if small[route].cold.stmts < 0 || large[route].cold.stmts < 0 {
+				r = m.again
+			}
+			return sized{r, localAdmissionReads(r.statements)}
+		}
+		s, l := of(small[route]), of(large[route])
 		label := route.name + " " + route.path
-		// A few statements move with the data (an extra page of a cursor);
+		// A few statements move with the data (three reads of facts have one part more);
 		// work per title or per hub moves by hundreds.
-		if l.cold.stmts > s.cold.stmts+3 {
+		if l.cold.stmts > s.cold.stmts+6 {
 			perfbudget.Exceeded(t, "%s: cold Home grew with the library: %d statements at 1×, %d at 10×", label, s.cold.stmts, l.cold.stmts)
 			if route.path == "/hubs" {
 				logColdPlexHubsDifference(t, s.cold, l.cold)
