@@ -303,32 +303,9 @@ const (
 // walkRests is the one rule for whether the list has no title begun now, whichever is next,
 // why, and until when that is looked at again.
 func (s Service) walkRests(ctx context.Context, now time.Time) (why WalkState, until time.Time, err error) {
-	if s.WalksKnown != nil {
-		if known, err := s.WalksKnown(ctx); err != nil || !known {
-			return WalkOlder, now.Add(knownRetry), err
-		}
-	}
-	if s.AddsOn != nil && !s.AddsOn() {
-		return WalkAddsOff, now.Add(walkRest), nil
-	}
-	takes := false // some account takes a new title
-	if s.Takes != nil {
-		// A title that no account takes now is not searched for, but stands in line
-		// (match.ready). With each one that is left the list would be over at once.
-		until, usenet, err := s.Takes(ctx, now)
-		if err != nil {
-			return "", time.Time{}, err
-		}
-		if takes = until.IsZero(); !takes && !usenet {
-			return WalkRoom, earliest(until, now.Add(walkRest)), nil
-		}
-	} else if s.Takers != nil {
-		takers := s.Takers()
-		full, err := s.Store.FullAccounts(ctx, takers, now)
-		if err != nil {
-			return "", time.Time{}, err
-		}
-		takes = len(takers) > 0 && NoRoom(takers, full).IsZero()
+	takes, why, until, err := s.beginsNow(ctx, now)
+	if err != nil || why != "" {
+		return why, until, err
 	}
 	if waiting, err := s.Store.inTheWay(ctx, takes, now, walkWaiting, walkWaitingSQL); err != nil || waiting < walkWaiting {
 		return "", time.Time{}, err
@@ -339,6 +316,39 @@ func (s Service) walkRests(ctx context.Context, now time.Time) (why WalkState, u
 		}
 	}
 	return WalkRoom, now.Add(walkRest), nil
+}
+
+// beginsNow is what walkRests goes by before it counts who waits: whether any title that nobody
+// presses for can be begun, else why not and until when, and whether some account takes a new
+// title (takes).
+func (s Service) beginsNow(ctx context.Context, now time.Time) (takes bool, why WalkState, until time.Time, err error) {
+	if s.WalksKnown != nil {
+		if known, err := s.WalksKnown(ctx); err != nil || !known {
+			return false, WalkOlder, now.Add(knownRetry), err
+		}
+	}
+	if s.AddsOn != nil && !s.AddsOn() {
+		return false, WalkAddsOff, now.Add(walkRest), nil
+	}
+	if s.Takes != nil {
+		// A title that no account takes now is not searched for, but stands in line
+		// (match.ready). With each one that is left the list would be over at once.
+		until, usenet, err := s.Takes(ctx, now)
+		if err != nil {
+			return false, "", time.Time{}, err
+		}
+		if takes = until.IsZero(); !takes && !usenet {
+			return false, WalkRoom, earliest(until, now.Add(walkRest)), nil
+		}
+	} else if s.Takers != nil {
+		takers := s.Takers()
+		full, err := s.Store.FullAccounts(ctx, takers, now)
+		if err != nil {
+			return false, "", time.Time{}, err
+		}
+		takes = len(takers) > 0 && NoRoom(takers, full).IsZero()
+	}
+	return takes, "", time.Time{}, nil
 }
 
 // walkWaitingSQL are the titles of lists that wait for their turn to get what was found for

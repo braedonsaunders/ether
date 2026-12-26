@@ -92,8 +92,12 @@ type Runner struct {
 }
 
 // Topic wakes the leader's runner after a committed Keep change on any node.
-// A payload is the key of a kept title to compare (Compare).
+// A payload is the key of a kept title to compare (Compare), or otherProfile.
 const Topic = "keep:wake"
+
+// otherProfile says that a title got another profile. A server that does not know it only wakes,
+// as after any change.
+const otherProfile = "profile"
 
 // FeedTopic tells the leader's runner that feeds brought rows.
 const FeedTopic = "keep:feeds"
@@ -166,6 +170,9 @@ func (r Runner) Run(ctx context.Context) {
 	wake := newSignal()
 	asked := &looks{}
 	poke := func(title []byte) {
+		if string(title) == otherProfile {
+			r.rulesEdited()
+		}
 		if key, err := core.ParseRatingKey(string(title)); err == nil {
 			asked.add(key)
 		}
@@ -180,16 +187,25 @@ func (r Runner) Run(ctx context.Context) {
 	// wakes the loop. A resync means this node's listener reconnected and
 	// may have missed notifications.
 	defer r.Cluster.Subscribe(Topic, poke)()
-	defer r.Cluster.Subscribe(cluster.TopicResync, func([]byte) { pokeRemoval() })()
+	defer r.Cluster.Subscribe(cluster.TopicResync, func([]byte) {
+		r.rulesEdited()
+		pokeRemoval()
+	})()
+	// Titles can get another profile after the save of the settings has woken the leader.
+	defer r.Store.OnProfile(func() {
+		r.rulesEdited()
+		wake.poke()
+	}, nil)()
 	shows := &showState{}
-	if r.Shows != nil {
-		// A server that joined may be of an older version, and one that left
-		// may have left something behind (Shows.Known).
-		defer r.Cluster.Subscribe(cluster.TopicMembers, func([]byte) {
-			shows.members.Store(true)
-			wake.poke()
-		})()
-	}
+	// A server that joined may be of an older version, and one that left
+	// may have left something behind (Shows.Known, lookAtRules).
+	defer r.Cluster.Subscribe(cluster.TopicMembers, func([]byte) {
+		shows.members.Store(true)
+		if r.Reconcile != nil {
+			r.Reconcile.members.Store(true)
+		}
+		wake.poke()
+	})()
 	if r.Seasons != nil {
 		defer r.Cluster.Subscribe(FeedTopic, func([]byte) { r.Seasons.news().poke() })()
 	}
@@ -222,9 +238,13 @@ func (r Runner) WakeLeader() (stop func()) {
 		// Other nodes hear of a change through its own transaction: the
 		// notification commits with the change, and one that cannot be
 		// queued fails the write.
-		return r.Store.OnChangeTx(func(ctx context.Context, tx *sql.Tx) error {
+		changes := r.Store.OnChangeTx(func(ctx context.Context, tx *sql.Tx) error {
 			return tp.PublishTx(ctx, tx, Topic, nil)
 		})
+		profiles := r.Store.OnProfile(nil, func(ctx context.Context, tx *sql.Tx) error {
+			return tp.PublishTx(ctx, tx, Topic, []byte(otherProfile))
+		})
+		return func() { profiles(); changes() }
 	}
 	// A single node's bus is in-process: publication cannot be lost.
 	return r.Store.OnChange(r.publish)
@@ -268,7 +288,7 @@ type verdict struct {
 // once the scheduled row retries or store retries are used up.
 func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
 	shows.members.Store(true) // another leader's term may have left something
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, vain: &Vain{}, addsOn: r.AddsOn, owed: &owedWake{}, tries: new(int), catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, repairs: r.Repairs, repairState: &repairState{}, alerts: r.Alerts, alertState: &alertState{},
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, vain: &Vain{}, addsOn: r.AddsOn, owed: &owedWake{}, tries: new(int), rules: &rulesState{look: true}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, repairs: r.Repairs, repairState: &repairState{}, alerts: r.Alerts, alertState: &alertState{},
 		off: r.off, profiles: r.Profiles, versions: r.Versions, replaced: r.Replaced}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
@@ -495,8 +515,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		w.vain.Clear()
 		changed += n
 	}
+	if err := w.lookAtRules(ctx); err != nil {
+		return verdict{err: err}
+	}
 	if w.tries != nil {
-		n, went, err := w.store.FollowTries(ctx, *w.tries)
+		n, went, err := w.store.FollowTries(ctx, *w.tries, w.rulesToday)
 		if err != nil {
 			return verdict{err: err}
 		}
@@ -580,6 +603,10 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		}
 	}
 	reconErr = errors.Join(reconErr, departErr, showErr, listErr)
+	anew, moreAnew, nextAnew, rulesErr := w.rulesTurn(ctx)
+	if errors.Is(rulesErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: errors.Join(rulesErr, ctx.Err())}
+	}
 	w.prune(ctx, recovered)
 	w.checkStories(ctx, recovered)
 	nextAlert, alertErr := w.alertTurn(ctx)
@@ -594,11 +621,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if replaced {
 		changed++
 	}
-	changed += handled + flags + departed + looked + listed + repaired
+	changed += handled + flags + departed + looked + listed + repaired + anew
 	if changed > 0 && w.ended != nil {
 		w.ended.poke()
 	}
-	reconErr = errors.Join(reconErr, evidenceErr, alertErr, replacedErr)
+	reconErr = errors.Join(reconErr, evidenceErr, alertErr, replacedErr, rulesErr)
 	left := err == nil && reconErr == nil && failed > 0
 	err = errors.Join(err, reconErr)
 	if left {
@@ -654,6 +681,9 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		dueRecon = due(&d, at) || dueRecon
 		dueRecon = due(&d, nextAlert) || dueRecon
 		dueRecon = due(&d, nextReplaced) || dueRecon
+		if dueRecon = moreAnew || dueRecon; nextAnew > 0 {
+			due(&d, d.Now.Add(nextAnew))
+		}
 		if listsWait > 0 {
 			due(&d, d.Now.Add(listsWait))
 		}
@@ -960,7 +990,8 @@ type worker struct {
 	// jobs it owes (wakeAddsOff).
 	addsOn func() bool
 	owed   *owedWake
-	tries  *int // the number that this term went by last (keep.FollowTries)
+	tries  *int        // the number that this term went by last (keep.FollowTries)
+	rules  *rulesState // the term's; nil: no title is searched for anew when its rules change
 
 	catalogue *keep.Catalogue // nil: kept episodes are not followed
 	looks     *looks          // nil: none are asked for

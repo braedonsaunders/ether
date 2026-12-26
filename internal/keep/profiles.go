@@ -315,6 +315,11 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 		if woken, err = st.lookAfterEdit(ctx, waits); err != nil {
 			return err
 		}
+		if !m.Renamed {
+			if err := st.gotProfile(ctx); err != nil {
+				return err
+			}
+		}
 		// What was found with the same profile stays a title's list. With another one
 		// it is out of date, by the name it has.
 		if m.Renamed {

@@ -45,6 +45,7 @@ func TestKeepGatesAskForTheirSteps(t *testing.T) {
 		{"searches of many titles", (*App).keptWalksKnown, []string{"keep_walks", "keep_walk_titles"}, nil},
 		{"refused copies", (*App).keptRefusalsKnown, []string{"keep_bindings.chosen_hold", "keep_bindings.chosen_at"}, nil},
 		{"tries", (*App).keptTriesKnown, []string{"keep_jobs.wait_need", "keep_jobs.wait_skip"}, nil},
+		{"rules of a search", (*App).keptRulesKnown, []string{"keep_jobs.rules"}, nil},
 		{"versions", (*App).keptVersionsKnown, []string{"keep_seasons.version_counts", "keep_jobs.others_until"}, nil},
 		{"lists that name versions", (*App).keptListVersionsKnown, []string{"keep_lists.versions"}, nil},
 		{"imports", (*App).keptImportsKnown, []string{"keep_show_choices.said_at", "keep_import_nzbs", "keep_imports.usenet", "keep_lists.releases", "keep_reasons.imported"}, []string{"keep_show_choices.import_id", "keep_routes.check_rank"}},

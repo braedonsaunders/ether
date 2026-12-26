@@ -477,9 +477,14 @@ func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 		if behind {
 			rank, value = `,rank`, `,1`
 		}
+		args := []any{j.KeepID, j.TitleKey, k.Revision, revision, j.Batch, j.Kind, j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), since, now, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop}
+		if ok, err := s.WithTx(tx).applied(ctx, "keep", rulesStep); err != nil {
+			return err
+		} else if ok { // until it searches (Judged)
+			rank, value, args = rank+`,rules`, value+`,?`, append(args, s.Rules(k.Profile))
+		}
 		out, err = s.scanJob(tx.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,due_at,revision,created_at,updated_at,wait_provider_id,wait_account_fp,flag_at,selection_stop`+rank+`)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGINT),0),?`+value+`) RETURNING `+jobColumns,
-			j.KeepID, j.TitleKey, k.Revision, revision, j.Batch, j.Kind, j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), since, now, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop))
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGINT),0),?`+value+`) RETURNING `+jobColumns, args...))
 		if err != nil {
 			return err
 		}
@@ -488,7 +493,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 		case j.Kind == JobSeason || j.Kind == JobPutBack || j.Automatic() || since != now: // nobody pressed
 		case j.Kind == JobUpgrade: // the season misses nothing here
 			s.measure(tx, func(m *measures) { m.presses++ })
-		case lists: // nor here, but the episode has a job of its own
+		case lists || j.Batch == rulesBatch: // nor here, but the episode has a job of its own
 			err = s.WithTx(tx).seasonTaken(ctx, k.ID, j.TitleKey, at)
 		default:
 			err = s.pressed(ctx, tx, k.ID, j.TitleKey, at)
@@ -679,6 +684,9 @@ WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','runn
 	}
 	if err == nil && out.repairFailed() {
 		err = s.repairEnded(ctx, out)
+	}
+	if err == nil && out.Status == JobFailed && out.Outcome == JobExhausted {
+		err = s.endedLate(ctx, out)
 	}
 	return out, err
 }

@@ -92,12 +92,22 @@ type measures struct {
 	settled []settledFact
 	// replaced are the copies that got a better one in their place (replaced.go).
 	replaced []Displaced
+	// profile: a title got another one (Store.gotProfile).
+	profile bool
+	// late: a title stopped whose rules had changed already (Store.endedLate).
+	late bool
 }
 
 // measured hands on what a transaction measured, after its commit.
 func (s *Store) measured(m measures) {
 	s.adds.apply(m)
 	s.changes.replaced.add(m.replaced)
+	if m.profile {
+		s.changes.heardProfile()
+	}
+	if m.late {
+		s.changes.late.Store(true)
+	}
 }
 
 type settledFact struct {

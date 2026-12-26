@@ -712,6 +712,9 @@ func (s *Store) giveProfile(ctx context.Context, ids []int64, profile string) er
 	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET profile=?,revision=revision+1,updated_at=? WHERE id`+in, append([]any{profile, ms(s.now())}, args...)...); err != nil {
 		return err
 	}
+	if err := s.gotProfile(ctx); err != nil {
+		return err
+	}
 	waiting, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE status='waiting' AND keep_id`+in, args...)
 	if err != nil {
 		return err

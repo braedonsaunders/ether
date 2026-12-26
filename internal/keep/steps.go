@@ -14,9 +14,11 @@ const (
 	checkLineStep  = 67 // the index of the line in which kept NZBs are checked
 	feedNZBStep    = 68 // changes no table: NZBs of the feeds
 	replacedStep   = 69 // who ever had a copy, before an old one is removed
+	rulesStep      = 70 // the rules that a job's last search went by
 )
 
 func init() {
 	store.Register("keep", searchesStep, refusedColumns+walkTables+seasonCountsColumn+waitNeedColumns+othersUntilColumn)
 	store.Register("keep", importIntoStep, importVersionColumns+importNZBTables+listVersionColumns+importedColumn)
+	store.Register("keep", rulesStep, rulesColumn)
 }

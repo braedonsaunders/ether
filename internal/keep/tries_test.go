@@ -101,14 +101,14 @@ func TestTriesSetting(t *testing.T) {
 		asked int
 	}{{0, false, 10, 0}, {-3, false, 10, 0}, {4, false, 4, 0}, {30, false, 10, 1}, {30, true, 30, 1}, {99, true, 50, 0}, {7, true, 7, 0}} {
 		o.n, o.known, o.asked = tc.set, tc.known, 0
-		if n, _, err := s.FollowTries(t.Context(), 0); err != nil || n != tc.want || s.tries() != tc.want || o.asked != tc.asked {
+		if n, _, err := s.FollowTries(t.Context(), 0, s.RulesToday); err != nil || n != tc.want || s.tries() != tc.want || o.asked != tc.asked {
 			t.Errorf("%+v: %d, %d, asked %d, %v", tc, n, s.tries(), o.asked, err)
 		}
 	}
 	failed := errors.New("no answer")
 	s, _, _ = newTestStore(t)
 	s.SetTries(func() int { return 30 }, func(context.Context) (bool, error) { return false, failed })
-	if n, _, err := s.FollowTries(t.Context(), 7); !errors.Is(err, failed) || n != 7 {
+	if n, _, err := s.FollowTries(t.Context(), 7, s.RulesToday); !errors.Is(err, failed) || n != 7 {
 		t.Errorf("when nobody knows: %d, %v", n, err)
 	}
 }
@@ -161,7 +161,7 @@ func TestMoreTries(t *testing.T) {
 	}
 	follow := func(last, want, woken int) {
 		t.Helper()
-		if n, went, err := s.FollowTries(ctx, last); err != nil || n != want || went != woken {
+		if n, went, err := s.FollowTries(ctx, last, s.RulesToday); err != nil || n != want || went != woken {
 			t.Fatalf("the number is %d after %d, %d go on, %v; want %d and %d", n, last, went, err, want, woken)
 		}
 	}
@@ -201,8 +201,8 @@ func TestMoreTries(t *testing.T) {
 		t.Errorf("then %+v", next)
 	}
 
-	plan := explain(t, db, stoppedSQL+` ORDER BY id`, []any{10})
-	if strings.Contains(plan, "SCAN j") || strings.Contains(plan, "Seq Scan on keep_jobs") && store.DialectOf(db) != store.Postgres {
+	plan := explain(t, db, `SELECT j.id`+stoppedSQL+` AND j.adds<? ORDER BY id`, []any{10})
+	if strings.Contains(strings.ReplaceAll(plan, "SCAN j USING INDEX keep_jobs_stopped", ""), "SCAN j") || strings.Contains(plan, "Seq Scan on keep_jobs") && store.DialectOf(db) != store.Postgres {
 		t.Errorf("it reads all jobs:\n%s", plan)
 	}
 }
@@ -241,7 +241,7 @@ func TestMoreTriesForALostCopy(t *testing.T) {
 			must(w.db.ExecContext(ctx, `UPDATE keep_titles SET revision=revision+1 WHERE id=1`))
 		}
 		o.n = 8
-		if n, woken, err := w.s.FollowTries(ctx, 5); err != nil || n != 8 || woken != 1 {
+		if n, woken, err := w.s.FollowTries(ctx, 5, w.s.RulesToday); err != nil || n != 8 || woken != 1 {
 			t.Fatalf("changed %t: %d, %d go on, %v", changed, n, woken, err)
 		}
 		if got := atWork(t, w.s, 1); got.ID != j.ID || got.Status != JobQueued || got.Adds != 5 {

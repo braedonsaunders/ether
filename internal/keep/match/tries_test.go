@@ -56,18 +56,23 @@ func tryIn(t *testing.T, way string, accounts, rows, tries int) *triedBy {
 	return w
 }
 
-// goes follows the title for so long, by its own times. An add that is on its way is of no use
-// ten minutes later.
+// settles has an add that is on its way come to nothing, ten minutes later.
+func (w *triedBy) settles() {
+	w.Helper()
+	if open := must(w.s.Store.TitleDispatches(w.Context(), w.job.KeepID, w.job.TitleKey)); len(open) != 0 {
+		w.now = w.now.Add(10 * time.Minute)
+		must(w.s.Store.SettleDispatch(w.Context(), keep.Settler{Node: "leader"}, keep.Settlement{DispatchID: open[0].ID,
+			Reading: keep.Reading{State: keep.ReadLookup, At: w.now, Item: keep.ItemUnusable, ItemID: open[0].ItemID}}, runner.Continuation(runner.Result{})))
+		w.job = must(w.s.Store.Job(w.Context(), w.job.ID))
+	}
+}
+
+// goes follows the title for so long, by its own times.
 func (w *triedBy) goes(long time.Duration) {
 	w.Helper()
 	for last := w.now.Add(long); ; {
 		w.job, _ = turn(w.T, *w.s, w.job)
-		if open := must(w.s.Store.TitleDispatches(w.Context(), w.job.KeepID, w.job.TitleKey)); len(open) != 0 {
-			w.now = w.now.Add(10 * time.Minute)
-			must(w.s.Store.SettleDispatch(w.Context(), keep.Settler{Node: "leader"}, keep.Settlement{DispatchID: open[0].ID,
-				Reading: keep.Reading{State: keep.ReadLookup, At: w.now, Item: keep.ItemUnusable, ItemID: open[0].ItemID}}, runner.Continuation(runner.Result{})))
-			w.job = must(w.s.Store.Job(w.Context(), w.job.ID))
-		}
+		w.settles()
 		if w.job.Status != keep.JobParked {
 			return
 		}
@@ -141,7 +146,7 @@ func TestTriesChangedWhileATitleRests(t *testing.T) {
 		}
 		w.tries = 12
 		again()
-		if n, woken, err := w.s.Store.FollowTries(t.Context(), 3); err != nil || n != 12 || woken != 1 {
+		if n, woken, err := w.s.Store.FollowTries(t.Context(), 3, w.s.Store.RulesToday); err != nil || n != 12 || woken != 1 {
 			t.Fatalf("the number is %d, %d go on, %v", n, woken, err)
 		}
 		w.job = must(w.s.Store.Job(t.Context(), w.job.ID))
@@ -156,7 +161,7 @@ func TestTriesChangedWhileATitleRests(t *testing.T) {
 // are, and a wait for either is none.
 func TestPaceAndShareAreNoTries(t *testing.T) {
 	w := tryIn(t, "not cached", 1, 40, keep.MostTries)
-	if _, _, err := w.s.Store.FollowTries(t.Context(), 0); err != nil {
+	if _, _, err := w.s.Store.FollowTries(t.Context(), 0, w.s.Store.RulesToday); err != nil {
 		t.Fatal(err)
 	}
 	minute, sent := time.Time{}, 0

@@ -445,6 +445,65 @@ func TestKeptSearches(t *testing.T) {
 	}
 }
 
+// When the leader hears of an edit of a profile, on whichever server it was saved, its rules are
+// named as they are now. A new name alone is no other rules.
+func TestRulesOfAnEditedProfile(t *testing.T) {
+	a := setupTestAppConfigured(t, true, Options{}, func(c *config.Config) {
+		c.Keep.Enabled = true
+		c.Quality.Profiles = append(c.Quality.Profiles, core.QualityProfile{Name: "Kept", MaxHeight: 1080})
+	})
+	rules := a.keepRunner.Store.Rules
+	was, heard := rules("Kept"), ""
+	if was == "" || rules("Nobody") != "" {
+		t.Fatalf("the rules are called %q, those of no profile %q", was, rules("Nobody"))
+	}
+	name := "Kept"
+	defer a.keepRunner.Store.OnChange(func(context.Context) { heard = rules(name) })()
+	edit := func(change func(*core.QualityProfile)) {
+		t.Helper()
+		heard = ""
+		if err := a.cfg.Update(func(c *config.Config) error { change(&c.Quality.Profiles[len(c.Quality.Profiles)-1]); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit(func(p *core.QualityProfile) { p.MaxHeight = 720 })
+	if heard == "" || heard == was {
+		t.Errorf("after an edit the leader hears %q, before it was %q", heard, was)
+	}
+	name = "Films"
+	edit(func(p *core.QualityProfile) { p.Name, p.MaxHeight = "Films", 1080 })
+	if heard != was {
+		t.Errorf("after a new name the leader hears %q, before it was %q", heard, was)
+	}
+
+	// Another server saves an edit. This one hears of it with the settings.
+	ctx, backend, dir := t.Context(), &frontendSharedConfig{}, t.TempDir()
+	fail := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	fail(a.cfg.AttachShared(ctx, backend, config.SharedOptions{PollInterval: -1}))
+	fail(config.InstallCredentialKey(dir, a.cfg.CredentialKey()))
+	peer, err := config.Open(dir)
+	fail(err)
+	defer peer.Close()
+	fail(peer.AttachShared(ctx, backend, config.SharedOptions{PollInterval: -1, NoSeed: true}))
+	heard = ""
+	fail(peer.Update(func(c *config.Config) error {
+		c.Quality.Profiles[len(c.Quality.Profiles)-1].MaxHeight = 720
+		return nil
+	}))
+	if heard != "" {
+		t.Fatalf("before it reads the settings the leader hears %q", heard)
+	}
+	fail(a.cfg.RefreshShared(ctx))
+	if heard == "" || heard == was {
+		t.Errorf("after an edit on another server the leader hears %q, before it was %q", heard, was)
+	}
+}
+
 // The first edit after the server started has the leader wake whom it can help.
 func TestFirstEditAfterAStart(t *testing.T) {
 	a := setupTestAppConfigured(t, true, Options{}, func(c *config.Config) {

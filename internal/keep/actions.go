@@ -248,7 +248,7 @@ func (st *Store) act(ctx context.Context, tx *sql.Tx, k Keep, a Action, ask sear
 		return Job{}, ErrBusy
 	}
 	repairs := cur.Kind == JobPutBack // nobody pressed for it
-	if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || !cur.givesWay() && (ask.list || !cur.triesListed())) {
+	if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || !cur.givesWay() && (ask.list || !cur.triesListed() && !(cur.OfList() && cur.Status != JobRunning))) {
 		return Job{}, ErrBusy
 	}
 	if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {

@@ -43,6 +43,7 @@ func (a *App) initKeep(installID string) {
 	store.IndexList(a.keptAccounts)
 	store.SetProfiles(a.profileLeads)
 	store.SetTries(func() int { return a.cfg.Read().Keep.Tries }, a.keptTriesKnown)
+	store.SetRules(func() map[string]string { return a.resolver.KeepRules() }, a.keptRulesKnown)             // made later
 	store.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return a.resolver.KeepSeasonSources(as) }) // made later
 	store.SetSeasonMeans(func() (adds, nzbs bool) { return a.debridKeeps(), a.keepSet() != "" })
 	store.SetUsenetSources(func(as core.KeepAsker) bool { return a.resolver.KeepTakesNZBs(as) })
@@ -514,6 +515,11 @@ func (a *App) keptVersionsKnown(ctx context.Context) (bool, error) {
 // keptTriesKnown is that for more than ten tries for a title.
 func (a *App) keptTriesKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.TriesStep)
+}
+
+// keptRulesKnown is that for the rules that a search went by.
+func (a *App) keptRulesKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.RulesStep)
 }
 
 // versionSourcesKnown is that for sources of its own at a further version.

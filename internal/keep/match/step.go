@@ -671,10 +671,19 @@ func (p *pass) run(ctx context.Context, j keep.Job, until time.Time, joins bool)
 		mctx, coverage := core.WithSearchCoverage(ctx)
 		if !found {
 			sctx, answers := core.WithSourceAnswers(mctx)
+			rules := ""
+			if !exact && p.up == nil && j.Kind != keep.JobSeason && !l.fed && !l.told {
+				rules = p.Store.Rules(p.as.Profile) // before the search (keep.Store.Judged)
+			}
 			if d = p.match(sctx, l.search, t, p.as, prior, picked, now); l.fed || l.told {
 				d.uncached, d.result.Search = true, nil // nobody was asked
 			}
 			core.NoteSourceAnswers(mctx, answers)
+			if answers.Answered() {
+				if err := p.Store.Judged(ctx, j, rules); err != nil {
+					return runner.Result{Err: err}
+				}
+			}
 			p.spared = p.nobody && answers.SparedFor(nil)
 			if p.over {
 				if sending {
@@ -932,13 +941,13 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, as cor
 			return all(core.WithOnlyIndexer(ctx, prior.Source), t, as)
 		}
 	}
+	one := picked || season || p.repairs // the record names the one release
 	rows, searchErr := search(ctx, t, as)
 	if ctx.Err() != nil { // the step was ended, whoever has answered
 		return decision{result: runner.Result{Err: ctx.Err()}}
 	}
 	found := len(rows)
-	one := picked || season || p.repairs // the record names the one release
-	put := ""                            // the torrent that no search found, but the title has lost
+	put := "" // the torrent that no search found, but the title has lost
 	if !one && p.lost != (Resume{}) {
 		first, err := p.lostFirst(ctx, t, as, rows)
 		if err != nil {

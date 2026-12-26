@@ -1218,6 +1218,15 @@ has not cached, that stands still, or whose NZB is no good is one each. After th
 title says that nothing worked, and you search again or pick a release yourself. If you raise the
 number, titles that had stopped go on by themselves, after what people wait for.
 
+They also get one new search, with all their tries, once their quality profile asks for something
+else: because you edited it, because a guide sync brought other custom formats for it, or because
+they have another profile now. Ether waits until nobody has edited anything for a minute, so
+several changes in a row are one search, and a change that you take back is none. A new name or
+other rules for better copies start nothing, and neither does anything for a title with a
+strict pin or for the episodes of a show that you search for yourself. If there are many such
+titles, Ether searches for a few at a time, after what people wait for and after a list that
+you have searched for, and with the part of the indexers' day that lists may use.
+
 **Add another version** keeps titles in one more quality beside that of home, for example a
 smaller copy for phones. Give it a name and a quality profile, and choose whether new movies,
 new shows or both get it. Then Ether asks whether the titles you keep already get it too, and
@@ -1311,7 +1320,7 @@ Rules, defaults and the titles you keep follow a new name. If you remove a profi
 something uses, Ether asks which one is used instead and says how many kept titles have
 it. They keep their copies, and no search for something better starts: from then on the
 other profile says what is better. Titles still without a copy may be searched for
-with it.
+with it, also those that had stopped after their tries.
 
 If a profile disappears in another way, for example because older settings were restored,
 **Releases › Profiles** names it at the top, and Ether sends you a notification. Its

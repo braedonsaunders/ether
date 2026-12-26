@@ -526,6 +526,8 @@ func TestPressTakesWhatAListWasLent(t *testing.T) {
 			w.lists = map[string][]ranked{first: {{1, 3}}, uhd: {{1, 3}}}
 			must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_reasons SET reason='list',source='1'`))
 			must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET kind='add',batch='',rank=1 WHERE status='queued'`))
+			must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET rules='1:a'`))
+			w.Store.SetRules(func() map[string]string { return map[string]string{first: "1:b", uhd: "1:b"} }, nil)
 			w.state = debrid.ObservedTransfer
 			asked := 0 // by the version that waits
 			version, read := w.Version, func(ctx context.Context) {
@@ -561,6 +563,12 @@ func TestPressTakesWhatAListWasLent(t *testing.T) {
 			}
 			if w.work(); asked != map[bool]int{true: 1}[spared] || !w.waits("uhd") || !w.job("uhd").OthersUntil.Equal(lent.OthersUntil) {
 				t.Errorf("it asked %d times: %+v", asked, w.job("uhd"))
+			}
+			// What it was lent was no search of its own (keep.Store.Judged).
+			var rules string
+			check(t, dbOf(w.Store).QueryRowContext(t.Context(), `SELECT rules FROM keep_jobs WHERE id=?`, lent.ID).Scan(&rules))
+			if !spared && rules != "1:a" {
+				t.Errorf("it has the rules %s", rules)
 			}
 		})
 	}

@@ -85,9 +85,10 @@ func (j Job) countsNZB(a Attempt) bool {
 
 // FollowTries is the leader's look at the setting: it counts from here on, and is the number
 // returned. If it is more than last, the one that this leader went by before, 0 for none, the
-// titles that have stopped with fewer tries than that go on where they were (moreTries). With a lower
-// one nothing is written: the jobs that have used as many end at their next look.
-func (s *Store) FollowTries(ctx context.Context, last int) (n, woken int, err error) {
+// titles that have stopped with fewer tries than that go on where they were (moreTries), but for
+// those that are to be searched for anew by the rules of today (stoppedJob.next). With a lower one
+// nothing is written: the jobs that have used as many end at their next look.
+func (s *Store) FollowTries(ctx context.Context, last int, rules func(context.Context) (RulesToday, error)) (n, woken int, err error) {
 	set := &s.changes.tries
 	if set.of != nil && set.of() > FirstTries && !set.all.Load() {
 		all := true
@@ -101,9 +102,22 @@ func (s *Store) FollowTries(ctx context.Context, last int) (n, woken int, err er
 	if n = s.tries(); n <= last {
 		return n, 0, nil
 	}
+	today, err := rules(ctx)
+	if err != nil {
+		return last, 0, err
+	}
 	woken, err = s.fenced(ctx, func(st *Store) (int64, error) {
-		jobs, err := st.lockIDs(ctx, stoppedSQL, n)
+		stopped, err := st.stopped(ctx, today, ` AND j.adds<?`, 0, n)
 		if err != nil {
+			return 0, err
+		}
+		var jobs []int64
+		for _, j := range stopped {
+			if j.next(n) == stoppedGoesOn {
+				jobs = append(jobs, j.id)
+			}
+		}
+		if jobs, err = st.lockStopped(ctx, jobs); err != nil {
 			return 0, err
 		}
 		return st.moreTries(ctx, jobs)
@@ -113,15 +127,6 @@ func (s *Store) FollowTries(ctx context.Context, last int) (n, woken int, err er
 	}
 	return n, woken, nil
 }
-
-// stoppedSQL are the titles that have no copy and whose last job j ended after its tries with
-// fewer than so many (lacksCopySQL), whatever was changed about them since: one that is not for what
-// is wanted now ends at its next look, and another follows that has all its tries. A pick, a
-// copy that is put back and a job whose history was full say so (reason, Job.Repairs), and are
-// none of them.
-var stoppedSQL = `SELECT j.id FROM keep_jobs j
- WHERE j.id IN (SELECT (SELECT MAX(n.id) FROM keep_jobs n WHERE n.keep_id=b.keep_id AND n.title_key=b.title_key) FROM keep_bindings b)
- AND j.status='failed' AND j.outcome='exhausted' AND j.reason='' AND j.kind IN ('add','retry','put-back') AND j.adds>0 AND j.adds<? AND ` + lacksCopySQL("")
 
 // moreTriesSQL has a job that ended after its tries go on with all that it knows of its releases, in
 // the place of one that a list of titles made: behind what people wait for, and on the lists'

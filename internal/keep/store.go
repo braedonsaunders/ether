@@ -309,6 +309,9 @@ type changeHook struct {
 	usenet  func(core.KeepAsker) bool              // SetUsenetSources
 	means   func() (adds, nzbs bool)               // SetSeasonMeans
 	tries   triesSetting                           // SetTries
+	rules   rulesSetting                           // SetRules
+	late    atomic.Bool                            // StoppedLate
+	given   []*givenProfile                        // OnProfile
 	walks   atomic.Int64                           // Walks.says
 	mu      sync.Mutex
 	local   []*func(context.Context)

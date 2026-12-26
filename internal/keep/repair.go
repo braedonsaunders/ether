@@ -240,9 +240,10 @@ func (j Job) repairFailed() bool {
 }
 
 // yields reports a job that a person's pick takes the place of also while it is at
-// work: one nobody pressed for, or that only looks for something better.
+// work: one nobody pressed for, or that only looks for something better. One of a list of titles
+// does until it runs: then its search is on its way.
 func (j Job) yields() bool {
-	return j.Kind == JobPutBack || j.Kind == JobSeason || j.Kind == JobUpgrade
+	return j.Kind == JobPutBack || j.Kind == JobSeason || j.Kind == JobUpgrade || j.OfList() && j.Status != JobRunning
 }
 
 // restAfter is until when a repair that ended with last keeps the next one off,

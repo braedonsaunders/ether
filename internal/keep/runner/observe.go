@@ -36,7 +36,8 @@ func (r Runner) UsenetChanged(ctx context.Context) {
 
 // SearchesChanged is called with every edit of the settings. asks names what a search for a
 // kept title asks and goes by: the sources, the Usenet providers, the profiles. When that is
-// another than before, the titles that wait for an account with room search anew. The first
+// another than before, the titles that wait for an account with room search anew, and those that
+// have stopped once their own rules are others and nobody edits them (rulesTurn). The first
 // call only says what there is.
 func (r Runner) SearchesChanged(ctx context.Context, asks string) {
 	if r.Reconcile == nil || r.Reconcile.Observe == nil {
@@ -47,6 +48,7 @@ func (r Runner) SearchesChanged(ctx context.Context, asks string) {
 			r.Seasons.edited.Store(true) // before they are woken
 		}
 		r.Reconcile.anew.Store(time.Now().UnixNano())
+		r.Reconcile.rules.Store(true)
 		r.Store.Changed(ctx)
 	}
 }

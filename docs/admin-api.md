@@ -420,10 +420,31 @@ whatever the account said of the release, and so is each NZB that was downloaded
 no good. An answer about the account itself, that it has no room or too many downloads,
 is none: that account is asked again half an hour later, with whichever title is next,
 or once a download of Keep's there is over. A title that has used its tries ends as
-`failed` with the outcome `exhausted`, and somebody searches for it or picks a release.
+`failed` with the outcome `exhausted`, until somebody searches for it or picks a release.
 With a higher number each title that stopped so goes on by itself, behind what people
 wait for, without what it has tried; one that was changed since begins anew. A lower
 number takes nothing back. The search for a better copy has a number of its own.
+
+A title that stopped so gets one new job with all its tries once the rules of its quality
+profile are others than those of its last search, by an edit, a guide sync or another
+profile. The rules are what chooses a release: qualities, sizes, languages, HDR and 3D, release
+rules, scores with the definitions of the custom formats that have one, plugin steps, and
+the sources of the profile. Names, `upgrade`, rules that are off, the order of what counts
+alike, and the settings of indexers, accounts and versions are none. They are compared a
+minute after the last edit, so several edits are one, and one that is taken back is none.
+When `keep.tries` was raised as well, there is the new job alone.
+
+No new job begins for a title with a strict pin or a pick, nor for an episode that only a
+show keeps which does nothing by itself (`auto` off). The change is over for these: they get
+none later either. While a profile scores a custom format whose definition is missing, its
+titles are left as they are.
+
+These jobs count as those of `POST /ether/api/kept/searches`: they go behind what people wait
+for and use the lists' part of an indexer's day, and a Search or a pick takes their place
+until they run. A new one begins only while fewer than ten titles of lists wait for their
+turn or for room, and none while a search for many titles has a title to begin. After an
+update to the first version with this, the rules of the titles that had stopped are only
+written down. While a server of an older version is up, nothing is begun.
 
 | Request | Result |
 | --- | --- |

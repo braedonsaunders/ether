@@ -468,6 +468,7 @@ type Service struct {
 	keepUsenet                func() bool                              // Options.KeepUsenet
 	plays                     playStarts                               // for Keep, which gives way to them
 	keepRounds                keepRounds                               // of the titles kept in several versions
+	keepRules                 func() map[string]string                 // KeepRules; under cfgMu
 	nzbOffer                  func(core.Release) (string, string)      // Options.NZBOffer
 	keepMayFetch              func(core.Release) bool                  // Options.KeepMayFetch
 	keepPrivate               func(context.Context, core.Release) bool // Options.KeepPrivate
@@ -885,6 +886,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.cfgMu.Lock()
 	s.rcfg = cfg.Resolver
 	s.quality, s.keepUpgrades = withoutUpgrades(cfg.Quality)
+	s.keepRules = rulesNames(s.quality.Profiles, cfg.Resolver.CustomFormats)
 	s.keepFallbacks, s.keepVersions = fallbackRules(cfg.Quality), cfg.Keep.VersionNames()
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly

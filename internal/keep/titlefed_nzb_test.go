@@ -476,7 +476,7 @@ func TestFedHintGoesByTheJobs(t *testing.T) {
 		t.Fatalf("after its tries it is offered %q", w.gets(j))
 	}
 	w.s.SetTries(func() int { return 20 }, func(context.Context) (bool, error) { return true, nil })
-	_, _, err := w.s.FollowTries(ctx, FirstTries)
+	_, _, err := w.s.FollowTries(ctx, FirstTries, w.s.RulesToday)
 	check(t, err)
 	if j = must(w.s.Job(ctx, j.ID)); j.Status != JobQueued {
 		t.Fatalf("it does not go on: %+v", j)

@@ -33,6 +33,8 @@ type Reconcile struct {
 	edited         atomic.Int64 // when AccountsChanged was, if not yet seen to (keep.Store.AccountsEdited)
 	asks           atomic.Pointer[string]
 	anew           atomic.Int64 // when SearchesChanged saw one that was not yet seen to (keep.Store.SearchesEdited)
+	rules          atomic.Bool  // the rules of a search, or the profile of a title, may be others (rulesTurn)
+	members        atomic.Bool  // a server came or left: an older one may have kept the rules from being compared
 	// Removals works one page of removing records after a cursor with the
 	// database clock: debrid.Service.RecoverKeepRemovals. Nil: none.
 	Removals func(ctx context.Context, clock func(context.Context) (time.Time, error), after string, limit int, fence debrid.KeepRemovalFence) (debrid.KeepRemovalPage, error)
