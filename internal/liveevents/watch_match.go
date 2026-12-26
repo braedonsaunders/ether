@@ -356,7 +356,7 @@ func channelRegionCode(name, tvgName string) string {
 			continue
 		}
 		tok := raw[0]
-		if tok == "usa" && isCallsignSuffixOnly(raw[1:]) {
+		if tok == "usa" && (isCallsignSuffixOnly(raw[1:]) || isNetworkSuffix(raw[1]) || raw[1] == "net") {
 			continue
 		}
 		if reg := canonicalBroadcastRegion(tok); reg != "" {
@@ -478,7 +478,7 @@ func normalizeCallsignTokens(s string) []string {
 	start := 0
 	for start < len(raw)-1 {
 		tok := raw[start]
-		if tok == "usa" && isSuffixOnly(raw[start+1:]) {
+		if tok == "usa" && (isSuffixOnly(raw[start+1:]) || isNetworkSuffix(raw[start+1]) || raw[start+1] == "net") {
 			break
 		}
 		if (isRegionTag(tok) || isQualityOrFeedTag(tok)) && hasBrandTokens(raw[start+1:]) {
