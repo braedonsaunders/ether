@@ -72,9 +72,10 @@ type Cache struct {
 	// Disk-usage and live-protection callbacks may query Usage while the
 	// file store's allocation lock is held.
 	poolUsage       atomic.Pointer[int64]
-	files           FilePool   // protected by mu
-	segmentReserved int64      // local segments still being written
-	indexMu         sync.Mutex // serializes initial local disk accounting
+	files           FilePool                               // protected by mu
+	segmentReserved int64                                  // local segments still being written
+	indexMu         sync.Mutex                             // serializes initial local disk accounting
+	testListedInfo  func(fs.DirEntry) (fs.FileInfo, error) // tests
 	indexed         atomic.Bool
 	ownerMu         sync.RWMutex // orders owner clearing against writes and new pins
 	blockCheck      func(string) bool
@@ -2143,6 +2144,8 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 		}
 		defer f.Close()
 		var id string
+		var r *release
+		var generation uint64
 		var history experience
 		if depth == 2 {
 			stored, err := readReleaseMeta(dir)
@@ -2153,6 +2156,15 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 			if b, err := os.ReadFile(filepath.Join(dir, "experience.json")); err == nil {
 				_ = json.Unmarshal(b, &history)
 			}
+			// Keep the release while its folder is read: its unlink generation
+			// says whether the list still holds. It is taken once, before the first
+			// names: they come from blocks that were read earlier than handed out.
+			c.mu.Lock()
+			r = c.releaseLocked(id)
+			r.users++
+			generation = r.unlinkGeneration
+			c.mu.Unlock()
+			defer c.releaseUse(r)
 		}
 		for {
 			entries, err := f.ReadDir(32)
@@ -2180,7 +2192,10 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 					continue
 				}
 				if seg, ok := parseSegName(de.Name()); ok {
-					c.accountSegment(ctx, id, seg, path, history)
+					// Windows gives size and time with the folder's list. Asking
+					// for each file again took hours on a hard disk.
+					info, _ := c.listedInfo(de)
+					c.accountSegment(ctx, id, seg, path, history, info, generation)
 				}
 			}
 			if ctx.Err() != nil {
@@ -2217,9 +2232,19 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 	return nil
 }
 
+// listedInfo is what the folder's list says about a file.
+func (c *Cache) listedInfo(de fs.DirEntry) (fs.FileInfo, error) {
+	if c.testListedInfo != nil {
+		return c.testListedInfo(de)
+	}
+	return de.Info()
+}
+
 // accountSegment uses file metadata for the startup byte count. Get and
-// Peek still validate the contents before serving them.
-func (c *Cache) accountSegment(ctx context.Context, id string, seg int, path string, history experience) {
+// Peek still validate the contents before serving them. The metadata comes with
+// the folder's list, listed is the unlink generation before it; when a file of
+// the release was deleted since, the file itself is asked.
+func (c *Cache) accountSegment(ctx context.Context, id string, seg int, path string, history experience, info fs.FileInfo, listed uint64) {
 	for ctx.Err() == nil {
 		c.mu.Lock()
 		if c.closed {
@@ -2237,7 +2262,10 @@ func (c *Cache) accountSegment(ctx context.Context, id string, seg int, path str
 
 		// Keep disk IO outside both the cache and stripe locks. A writer
 		// publishing this key wins, and a completed unlink invalidates the stat.
-		info, err := os.Lstat(path)
+		var err error
+		if info == nil || generation != listed {
+			info, err = os.Lstat(path)
+		}
 		if err != nil || !info.Mode().IsRegular() || info.Size() < headerSize {
 			c.releaseUse(r)
 			return

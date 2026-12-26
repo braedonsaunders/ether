@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -149,3 +151,93 @@ func TestStartupAccountingLeavesOutAnUnreadableFolder(t *testing.T) {
 		t.Fatalf("without the data folder: %v, still reading %v", err, c2.AccountingPending())
 	}
 }
+
+// On Windows the folder's list already holds size and time of each file. The count
+// uses them and asks no file itself, unless one of the release was deleted since.
+func TestCountUsesTheFolderList(t *testing.T) {
+	c := openT(t, t.TempDir(), 0)
+	mustPut(t, c, "film", 0, make([]byte, 100))
+	info, err := os.Lstat(segPath(c, "film", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	r := c.rels["film"]
+	listed := r.unlinkGeneration
+	c.mu.Unlock()
+	count := func() int {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(r.segs)
+	}
+	// Neither piece 1 nor piece 2 is on the disk: only the list names them.
+	c.accountSegment(t.Context(), "film", 1, segPath(c, "film", 1), experience{}, info, listed)
+	if count() != 2 {
+		t.Fatal("the count asked for a file that the list had described")
+	}
+	c.mu.Lock()
+	r.unlinkGeneration++
+	c.mu.Unlock()
+	c.accountSegment(t.Context(), "film", 2, segPath(c, "film", 2), experience{}, info, listed)
+	if count() != 2 {
+		t.Fatal("a file deleted since the list was counted")
+	}
+}
+
+// The list of a folder is handed out in parts that were read from the disk together. A
+// file deleted after that and before its turn is not counted, although the list, as
+// Windows gives it, still tells its size.
+func TestCountLeavesOutAFileDeletedAfterTheListWasRead(t *testing.T) {
+	dir := t.TempDir()
+	old := openT(t, dir, 0)
+	const files = 100
+	for i := range files {
+		mustPut(t, old, "film", i, make([]byte, 100))
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c := openT(t, dir, 0)
+	asked := 0
+	c.testListedInfo = func(fs.DirEntry) (fs.FileInfo, error) {
+		if asked++; asked == 40 {
+			// In the second part of the list, all files not yet counted go.
+			c.mu.Lock()
+			r := c.rels["film"]
+			known := maps.Clone(r.segs)
+			r.unlinkGeneration++
+			c.mu.Unlock()
+			for i := range files {
+				if known[i] == nil {
+					if err := os.Remove(segPath(c, "film", i)); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		}
+		return sizeOnly{}, nil
+	}
+	if err := c.indexDisk(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	left, err := os.ReadDir(filepath.Dir(segPath(c, "film", 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	onDisk := 0
+	for _, de := range left {
+		if _, ok := parseSegName(de.Name()); ok {
+			onDisk++
+		}
+	}
+	if used, _ := c.SegmentUsage(); onDisk == 0 || used != int64(onDisk*100) {
+		t.Fatalf("counted %d bytes for %d files on the disk", used, onDisk)
+	}
+}
+
+// sizeOnly is a folder entry's file as Windows lists it.
+type sizeOnly struct{ fs.FileInfo }
+
+func (sizeOnly) Size() int64        { return headerSize + 100 }
+func (sizeOnly) Mode() fs.FileMode  { return 0o600 }
+func (sizeOnly) ModTime() time.Time { return time.Unix(1, 0) }
