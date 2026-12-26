@@ -2,6 +2,7 @@ package availability
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -790,7 +791,8 @@ type newDates struct {
 	*fakeCatalog
 	home   time.Time
 	asked  []core.RatingKey
-	silent int // how many answers don't come
+	silent int  // how many answers don't come
+	late   bool // they are waited for
 }
 
 func (c *newDates) ReadReleaseDates(_ context.Context, key core.RatingKey) (*core.Title, error) {
@@ -798,6 +800,9 @@ func (c *newDates) ReadReleaseDates(_ context.Context, key core.RatingKey) (*cor
 	if c.silent > 0 {
 		c.silent--
 		film := c.titles[key]
+		if c.late {
+			return &film, errors.Join(catalog.ErrReleaseDatesUnanswered, context.DeadlineExceeded)
+		}
 		return &film, catalog.ErrReleaseDatesUnanswered
 	}
 	film := c.titles[key]
@@ -906,5 +911,30 @@ func TestChangedSettingsJudgeHiddenFilmsAgain(t *testing.T) {
 		if key := core.MovieKey(int64(i + 1)); !x.filmShown(t, key) {
 			t.Fatalf("film %d still hidden after the change", i+1)
 		}
+	}
+}
+
+// Two answers waited for in vain are enough in one cycle. Films behind them that have a
+// real copy don't wait for a provider that hangs.
+func TestHangingProviderHoldsUpNoRealCopy(t *testing.T) {
+	x, first := filmFixture(t)
+	cat := &newDates{fakeCatalog: x.cat, home: x.now, silent: 1000, late: true}
+	x.s.d.Catalog = cat
+	x.hiddenFilms(t, first, 60, "Harbor.Lights.2026.1080p.WEB.H264-GRPA")
+	real := x.cat.titles[first]
+	real.Key, real.Popularity = core.MovieKey(500), 1
+	x.cat.titles[real.Key] = real
+	r := core.Release{ID: "real", Name: "Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPB", Indexer: "Fake", NZBURL: "https://secret.invalid/real", PubDate: x.now.AddDate(0, 0, -1)}
+	if err := x.s.remember(t.Context(), x.f.sources[0], real, r, x.s.policy()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		x.now = x.now.Add(time.Minute)
+	}
+	if len(cat.asked) != 4 || !x.filmShown(t, real.Key) {
+		t.Errorf("asked %d times in two cycles, want 4; the film with a real copy is shown=%v", len(cat.asked), x.filmShown(t, real.Key))
 	}
 }

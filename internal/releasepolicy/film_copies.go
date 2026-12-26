@@ -213,8 +213,8 @@ const (
 // NearlyFits says how a release that FitsFilm refuses can be the film's: by the same
 // words, written without "&" or an apostrophe or with an edition before the year, or,
 // as release groups and festivals write a new film, with a name or a year that fits
-// only loosely, never both. The caller must know that no other film has the release's
-// name and year.
+// only loosely, never both: another year needs the exact name, with nothing taken off.
+// The caller must know that no other film has one of NamesToAsk and the release's year.
 func NearlyFits(t *core.Title, r core.Release) NameFit {
 	info := r.Info
 	if info.Title == "" {
@@ -224,17 +224,43 @@ func NearlyFits(t *core.Title, r core.Release) NameFit {
 	if _, conflict := releaseparse.CompareTitleIDs(r.ReportedTitleIDs(), t.IDs); conflict || info.Year == 0 || fitsFilm(t, r, info) || !aFilm(r, info, names) {
 		return NameOther
 	}
-	named := slices.ContainsFunc(releaseparse.FilmTitles(info.Title), func(title string) bool {
-		return nameFits(title, names) || slices.ContainsFunc(names, func(name string) bool { return releaseparse.SameFilmWords(title, name) })
-	})
 	switch year := releaseparse.YearMatches(info.Year, t.Year); {
-	case named && year:
+	case year && len(spelledNames(info, names)) > 0:
 		return NameSpelled
-	case named && yearNearby(t, info),
+	case releaseparse.TitleMatchesAny(info, t.Title, names) && yearNearby(t, info),
 		year && slices.ContainsFunc(names, func(name string) bool { return releaseparse.FilmTitleWithin(info.Title, name) }):
 		return NameLoose
 	}
 	return NameOther
+}
+
+// spelledNames returns the film's names that a release's title is, written in another
+// way.
+func spelledNames(info core.ReleaseInfo, names []string) []string {
+	titles := releaseparse.FilmTitles(info.Title)
+	return slices.DeleteFunc(slices.Clone(names), func(name string) bool {
+		return !slices.ContainsFunc(titles, func(title string) bool {
+			return nameFits(title, []string{name}) || releaseparse.SameFilmWords(title, name)
+		})
+	})
+}
+
+// NamesToAsk returns the names under which another film can be the one that a release
+// NearlyFits: the release's title, its shorter forms and the film's own names in it.
+func NamesToAsk(t *core.Title, r core.Release) []string {
+	info := r.Info
+	if info.Title == "" {
+		info = releaseparse.Parse(r.Name)
+	}
+	names := filmNames(t)
+	asked := append(releaseparse.FilmTitles(info.Title), spelledNames(info, names)...)
+	for _, name := range names {
+		if releaseparse.FilmTitleWithin(info.Title, name) {
+			asked = append(asked, name)
+		}
+	}
+	slices.Sort(asked)
+	return slices.Compact(asked)
 }
 
 // yearNearby compares years. Festivals and other countries can be years apart, so for

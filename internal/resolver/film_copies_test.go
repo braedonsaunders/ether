@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
@@ -499,6 +500,51 @@ func TestFailedQuestionsOfOthersDoNotSilenceAPlay(t *testing.T) {
 		fail = false
 		if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil {
 			t.Errorf("after a failed question (%s) a Play isn't asked for: %v", name, err)
+		}
+	}
+}
+
+// Another film of the same name is found behind a language, an edition or another
+// spelling, too. Its copy is refused for everything, and the film's own beside it plays.
+func TestAnotherYearNeedsTheExactName(t *testing.T) {
+	baker, anna := "The Baker and the Thief", "Anna & Peter's Winter"
+	for _, tc := range []struct{ title, wrong, right string }{
+		{baker, "The.Baker.and.the.Thief.German.2023.1080p.BluRay.H264-AAA", "The.Baker.and.the.Thief.German.2026.720p.WEB-DL.H264-BBB"},
+		{baker, "The.Baker.and.the.Thief.FRENCH.2023.1080p.BluRay.H264-AAA", "The.Baker.and.the.Thief.FRENCH.2026.720p.WEB-DL.H264-BBB"},
+		{baker, "The.Baker.and.the.Thief.REMASTERED.2023.1080p.BluRay.H264-AAA", "The.Baker.and.the.Thief.REMASTERED.2026.720p.WEB-DL.H264-BBB"},
+		{baker, "The.Baker.and.the.Thief.Restored.2023.1080p.BluRay.H264-AAA", "The.Baker.and.the.Thief.2026.720p.WEB-DL.H264-BBB"},
+		{anna, "Anna.Peter.s.Winter.2023.1080p.BluRay.H264-AAA", "Anna.Peter.s.Winter.2026.720p.WEB-DL.H264-BBB"},
+	} {
+		for _, known := range []bool{true, false} {
+			ask := Options{OtherFilmNamed: func(_ context.Context, _ core.RatingKey, name string, year int) (bool, error) {
+				return known && releaseparse.TitlesMatch(name, tc.title) && year == 2023, nil
+			}}
+			film := recentFilm(60, -20)
+			film.Title, film.OriginalTitle, film.Language = tc.title, "", ""
+			wrong, right := filmRel(tc.wrong, 3), filmRel(tc.right, 3)
+			s := filmService(t, ask, wrong)
+			if res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err == nil {
+				t.Errorf("other film known=%v: Play takes %s", known, res.Release.Name)
+			}
+			ev, err := s.FeedEvaluation(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if verdicts, err := ev.Evaluate(t.Context(), film, []core.Release{wrong}); err != nil || verdicts[0].Reason == "" {
+				t.Errorf("other film known=%v: %s shows the film: %v", known, wrong.Name, err)
+			}
+			ev.Close()
+			if s.HomeCopyReal(t.Context(), film, []core.Release{wrong}) {
+				t.Errorf("other film known=%v: %s says that it is out", known, wrong.Name)
+			}
+			single := filmRel("X.2026.1080p.WEB.H264-CCC", 3)
+			if uses := s.filmUses(t.Context(), recentFilm(25, 14), nil, []core.Release{single}, []bool{true}, []core.Release{wrong}); uses[0].Use.Shows() {
+				t.Errorf("other film known=%v: %s is evidence for another copy", known, wrong.Name)
+			}
+			s = filmService(t, ask, wrong, right)
+			if res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil || res.Release.ID != right.ID {
+				t.Errorf("other film known=%v: beside its own copy Play takes %+v, %v, want %s", known, res != nil, err, right.Name)
+			}
 		}
 	}
 }

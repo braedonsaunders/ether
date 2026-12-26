@@ -157,35 +157,51 @@ func (s *Service) noOtherFilm(ctx context.Context, t *core.Title, rel core.Relea
 	if info.Title == "" {
 		info = releaseparse.Parse(rel.Name)
 	}
-	q, now := otherFilmQuestion{t.Key, info.Title, info.Year}, s.now()
+	names, now := releasepolicy.NamesToAsk(t, rel), s.now()
 	patient := core.KeepWork(ctx) || core.PatientAnswers(ctx)
-	s.bgMu.Lock()
-	a, ok := s.otherFilms[q]
-	silent := now.Before(s.otherFilmsSilent)
-	s.bgMu.Unlock()
-	if ok && now.Before(a.until) {
-		return !a.known
-	}
 	budget := patientLookupBudget
 	if !patient {
-		if silent {
-			return false // the same Play has waited for an answer already
-		}
 		budget = movieTitleLookupBudget
 	}
 	ask, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	other, err := s.otherFilmNamed(ask, q.wanted, q.name, q.year)
+	for _, name := range names {
+		q := otherFilmQuestion{t.Key, name, info.Year}
+		s.bgMu.Lock()
+		a, ok := s.otherFilms[q]
+		silent := now.Before(s.otherFilmsSilent)
+		s.bgMu.Unlock()
+		if ok && now.Before(a.until) {
+			if a.known {
+				return false
+			}
+			continue
+		}
+		if silent && !patient {
+			return false // the same Play has waited for an answer already
+		}
+		other, err := s.otherFilmNamed(ask, q.wanted, q.name, q.year)
+		if err != nil || ask.Err() != nil {
+			if !patient && ctx.Err() == nil {
+				// The catalogue was slow for somebody who is still there. Background work
+				// that waited, or somebody who left, says nothing about the next Play.
+				s.bgMu.Lock()
+				s.otherFilmsSilent = now.Add(otherFilmsPause)
+				s.bgMu.Unlock()
+			}
+			return false
+		}
+		s.rememberOtherFilm(q, other, now)
+		if other {
+			return false
+		}
+	}
+	return len(names) > 0
+}
+
+func (s *Service) rememberOtherFilm(q otherFilmQuestion, known bool, now time.Time) {
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
-	if err != nil || ask.Err() != nil {
-		if !patient && ctx.Err() == nil {
-			// The catalogue was slow for somebody who is still there. Background work
-			// that waited, or somebody who left, says nothing about the next Play.
-			s.otherFilmsSilent = now.Add(otherFilmsPause)
-		}
-		return false
-	}
 	for old, a := range s.otherFilms {
 		if !now.Before(a.until) {
 			delete(s.otherFilms, old)
@@ -195,7 +211,6 @@ func (s *Service) noOtherFilm(ctx context.Context, t *core.Title, rel core.Relea
 		s.otherFilms = map[otherFilmQuestion]otherFilmAnswer{}
 	}
 	if len(s.otherFilms) < 1024 {
-		s.otherFilms[q] = otherFilmAnswer{other, now.Add(otherFilmsTTL)}
+		s.otherFilms[q] = otherFilmAnswer{known, now.Add(otherFilmsTTL)}
 	}
-	return !other
 }

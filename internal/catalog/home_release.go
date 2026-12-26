@@ -546,6 +546,7 @@ func (c *Catalog) readHomeRelease(ctx context.Context, key core.RatingKey, id, n
 // and returns the stored title.
 // It is for background work, which can wait for the answer.
 func (c *Catalog) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	var late error
 	if key.Kind() == core.KindMovie && !key.Allocated() && key.TMDB() > 0 && c.TMDBConfigured() && c.demanded(false) {
 		var attempted int64
 		err := c.db.QueryRowContext(ctx, `SELECT attempted_at FROM catalog_home_release WHERE key=?`, int64(key)).Scan(&attempted)
@@ -563,6 +564,7 @@ func (c *Catalog) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*co
 				return nil, err
 			}
 			c.datesAsked.Store(key, read)
+			late = ask.Err()
 			if answered = read; !read {
 				// Not a day: only the answer is missing.
 				if _, err := c.db.ExecContext(context.WithoutCancel(ctx), `UPDATE catalog_home_release SET attempted_at=? WHERE key=?`, now-int64((24*time.Hour-ReleaseDatesRetry).Seconds()), int64(key)); err != nil {
@@ -572,13 +574,14 @@ func (c *Catalog) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*co
 		}
 		if answered == false {
 			t, err := c.CachedTitle(ctx, key)
-			return t, errors.Join(err, ErrReleaseDatesUnanswered)
+			return t, errors.Join(err, ErrReleaseDatesUnanswered, late)
 		}
 	}
 	return c.CachedTitle(ctx, key)
 }
 
-// ErrReleaseDatesUnanswered comes with the stored title when TMDB gave no answer.
+// ErrReleaseDatesUnanswered comes with the stored title when TMDB gave no answer, and
+// with context.DeadlineExceeded when it was waited for.
 var ErrReleaseDatesUnanswered = errors.New("catalogue: release dates not answered")
 
 // ReleaseDatesRetry is when a question without an answer is asked again.

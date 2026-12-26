@@ -140,6 +140,7 @@ type Service struct {
 	filmsInReview        bool                         // guarded by runMu
 	reviewPolicy         string                       // of filmsReviewed; guarded by runMu
 	lastReviewPolicy     string                       // by which every film has been judged; guarded by runMu
+	datesLate            int                          // answers of TMDB waited for in vain in this cycle; guarded by runMu
 	filmsReviewed        map[core.RatingKey]time.Time // when a film may be judged again; guarded by runMu
 	filmChecks           map[core.RatingKey]int       // copies checked outside the allowance in this cycle; guarded by runMu
 	snapMu               sync.RWMutex

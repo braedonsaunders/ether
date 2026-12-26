@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"slices"
 	"time"
 
@@ -21,6 +22,9 @@ const (
 	filmReviewRest  = 30 * time.Minute
 	// filmReviewAsks bounds the questions of one cycle to the metadata provider.
 	filmReviewAsks = 45 * time.Second
+	// filmReviewLate is how many answers of one cycle can be waited for in vain. The
+	// other films are then judged by what is known and asked about later.
+	filmReviewLate = 2
 	// filmCopiesMax bounds the saved copies read for one film, newest first.
 	filmCopiesMax = 500
 	// staleRefusals is how many refusals of an earlier version one cycle asks again.
@@ -214,6 +218,7 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 	// A metadata provider that hangs doesn't hold up what needs no answer from it.
 	online, stop := context.WithTimeout(parent, filmReviewAsks)
 	defer stop()
+	s.datesLate = 0
 	for _, key := range keys {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -242,6 +247,10 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 	}
 	next := input.now.Add(24 * time.Hour).Unix()
 	ask := func() (bool, error) {
+		if s.datesLate >= filmReviewLate {
+			next = input.now.Add(catalog.ReleaseDatesRetry).Unix()
+			return true, nil
+		}
 		if online.Err() != nil {
 			return false, ctx.Err()
 		}
@@ -249,6 +258,9 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 		if err != nil {
 			if online.Err() != nil {
 				return false, ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				s.datesLate++
 			}
 			next = input.now.Add(catalog.ReleaseDatesRetry).Unix()
 		}
