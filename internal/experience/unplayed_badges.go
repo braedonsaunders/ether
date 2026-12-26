@@ -154,7 +154,8 @@ func (s *Service) splitUniformShows(ctx context.Context, v *core.User, keys []co
 	if err != nil || len(shows) == 0 {
 		return nil, nil, err
 	}
-	varieties, err := s.d.EpisodeVarieties(ctx, shows)
+	facts := s.d.Visibility.TitleFacts(v)
+	varieties, err := s.d.EpisodeVarieties(ctx, shows, facts&core.FactGenres != 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -168,13 +169,23 @@ func (s *Service) splitUniformShows(ctx context.Context, v *core.User, keys []co
 		if !ok {
 			continue
 		}
-		for _, kind := range varieties[show] {
+		told := varieties[show]
+		if told.OwnGenres || told.OwnKeywords && facts&core.FactKeywords != 0 {
+			delete(varieties, show)
+			continue
+		}
+		for _, kind := range told.Kinds {
 			// What a stored episode takes over from its show when it is read. It
 			// has no tag of its own, so the show's key stands for its own.
 			title := core.Title{Key: show, ShowKey: show, Type: core.TypeEpisode, ShowTitle: parent.Title,
 				ContentRating: kind.ContentRating, CollectionName: kind.CollectionName, Keywords: parent.Keywords, Released: parent.Released}
 			if title.ContentRating == "" {
 				title.ContentRating = parent.ContentRating
+			}
+			if told.OwnKeywords && contentrating.EffectiveEnforcement(parent.EnforcementRating, title.ContentRating, false, nil) == "" {
+				// Without any level the keywords say whether it is for adults.
+				delete(varieties, show)
+				break
 			}
 			title.EnforcementRating = contentrating.EffectiveEnforcement(parent.EnforcementRating, title.ContentRating, false, parent.Keywords)
 			standIns = append(standIns, title)

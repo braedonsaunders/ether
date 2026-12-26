@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,6 +35,12 @@ func TestEpisodeVarietiesReadOnlyTheirShows(t *testing.T) {
 		}
 	}
 	add(1, 2, false)
+	// A copy of the show's genres says nothing.
+	for _, key := range []core.RatingKey{core.ShowKey(1), core.EpisodeKey(1, 1, 1), core.EpisodeKey(1, 1, 2)} {
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_genres(key,genre) VALUES(?,'Comedy')`, key); err != nil {
+			t.Fatal(err)
+		}
+	}
 	add(3, 4, true)
 	// An episode with a key that was given out, not made from its show's.
 	given, _ := core.AllocatedKey(core.KindEpisode, 1)
@@ -42,22 +49,23 @@ func TestEpisodeVarietiesReadOnlyTheirShows(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := []core.RatingKey{core.ShowKey(1), core.ShowKey(2), core.ShowKey(3), core.ShowKey(9)}
+	tellable := 3 // the fourth isn't there
 	check := func(want ...core.RatingKey) int64 {
 		t.Helper()
 		store.CaptureStatementArgs(true)
 		defer store.CaptureStatementArgs(false)
 		measured, stats := store.WithQueryStats(ctx)
-		told, err := c.EpisodeVarieties(measured, asked)
+		told, err := c.EpisodeVarieties(measured, asked, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(told) != len(want) {
-			t.Fatalf("told %v, want %v", told, want)
-		}
-		for _, show := range want {
-			if _, ok := told[show]; !ok {
-				t.Fatalf("told %v, want %v", told, want)
+		for show, kinds := range told {
+			if kinds.OwnKeywords || kinds.OwnGenres == slices.Contains(want, show) {
+				t.Fatalf("series %d: own genres %t, own keywords %t; want genres for all but %v", show, kinds.OwnGenres, kinds.OwnKeywords, want)
 			}
+		}
+		if len(told) != tellable {
+			t.Fatalf("told %v, want %d series", told, tellable)
 		}
 		var steps int64
 		if store.DialectOf(c.db) == store.SQLite {
@@ -86,5 +94,10 @@ func TestEpisodeVarietiesReadOnlyTheirShows(t *testing.T) {
 	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET season=2025 WHERE key=?`, core.EpisodeKey(1, 1, 1)); err != nil {
 		t.Fatal(err)
 	}
+	// A viewer who blocks no genres isn't told of them.
+	if told, err := c.EpisodeVarieties(ctx, asked, false); err != nil || told[core.ShowKey(3)].OwnGenres {
+		t.Fatalf("own genres without being asked: %v %v", told, err)
+	}
+	tellable = 2
 	check()
 }

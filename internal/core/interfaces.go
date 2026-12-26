@@ -448,8 +448,16 @@ type AiredEpisodeTally struct {
 	Judge []RatingKey
 }
 
-// EpisodeVariety is one combination of what a viewer's limits read of an episode.
-// An empty rating is the show's.
+// EpisodeVarieties is what a viewer's limits can read of a show's episodes.
+type EpisodeVarieties struct {
+	Kinds []EpisodeVariety
+	// An episode has a genre or keyword that its show doesn't have. Most stored
+	// episodes carry a copy of the show's genres; that says nothing.
+	OwnGenres, OwnKeywords bool
+}
+
+// EpisodeVariety is one combination of rating and collection. An empty rating is
+// the show's.
 type EpisodeVariety struct {
 	ContentRating, CollectionName string
 }

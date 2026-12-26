@@ -84,6 +84,10 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 		{"keyword", core.Title{ContentRating: "TV-PG", Keywords: []string{"zombie"}}, plain},
 		{"genre", core.Title{ContentRating: "TV-PG", Genres: []string{"Horror"}}, plain},
 		{"genre of an episode", core.Title{ContentRating: "TV-PG"}, []core.Title{{Genres: []string{"Horror"}}, {}}},
+		{"genres copied from the show", core.Title{ContentRating: "TV-PG", Genres: []string{"Drama", "War"}}, []core.Title{{Genres: []string{"Drama", "War"}}, {Genres: []string{"Drama"}}}},
+		{"own genres, rated", core.Title{ContentRating: "TV-PG", Genres: []string{"Horror"}}, []core.Title{{Genres: []string{"Drama"}}, {Genres: []string{"Drama"}}}},
+		{"own keywords, rated", core.Title{ContentRating: "TV-PG"}, []core.Title{{Keywords: []string{"softcore"}}, {Keywords: []string{"zombie"}}}},
+		{"own clean keywords, unrated", core.Title{Keywords: []string{"softcore"}}, []core.Title{{Keywords: []string{"family"}}, {}}},
 		{"tag of the show", core.Title{ContentRating: "TV-PG"}, plain},
 		{"tag of an episode", core.Title{ContentRating: "TV-PG"}, plain},
 		{"collection names", core.Title{ContentRating: "TV-PG"}, []core.Title{{CollectionID: 5, CollectionName: "Hidden"}, {}}},
@@ -110,12 +114,12 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 			}
 		}
 	}
-	for name, key := range map[string]core.RatingKey{"tag of the show": numbers["tag of the show"], "tag of an episode": core.EpisodeKey(16, 1, 1)} {
+	for name, key := range map[string]core.RatingKey{"tag of the show": numbers["tag of the show"], "tag of an episode": core.EpisodeKey(20, 1, 1)} {
 		if _, err := db.ExecContext(ctx, `INSERT INTO catalog_owner_tags(key,tag) VALUES(?,'hidden')`, key); err != nil {
 			t.Fatal(name, err)
 		}
 	}
-	if numbers["tag of an episode"] != core.ShowKey(16) {
+	if numbers["tag of an episode"] != core.ShowKey(20) {
 		t.Fatal("the tagged episode belongs to another show")
 	}
 	c.MetadataSources().Register(dvdOrder{})
@@ -126,7 +130,7 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 	if layout, err := c.HydrateEpisodeLayout(ctx, other); err != nil || len(layout.Seasons) == 0 {
 		t.Fatalf("no other order: %+v %v", layout, err)
 	}
-	if told, err := c.EpisodeVarieties(ctx, []core.RatingKey{other, numbers["one rating"]}); err != nil || len(told) != 1 {
+	if told, err := c.EpisodeVarieties(ctx, []core.RatingKey{other, numbers["one rating"]}, true); err != nil || len(told) != 1 {
 		t.Fatalf("told: %v, want only the series in the usual order (%v)", told, err)
 	}
 	watch := state.New(db, state.Options{})
