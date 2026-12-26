@@ -924,6 +924,9 @@ func (s *Session) finish(r *run) {
 			s.resumeFailedInputLocked(drained)
 		}
 	}
+	if s.restartKilledLocked(r, err) {
+		return
+	}
 	if s.adaptiveHLS && !s.isDASH() && !s.liveInput && r.track >= 0 && r.track < len(s.rungs) &&
 		r.produced == 0 && s.headerFallbackPending == "" && r.spec.Decision.EncodesVideo(r.spec.Info) {
 		if err == nil {

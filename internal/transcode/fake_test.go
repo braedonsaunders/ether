@@ -321,6 +321,7 @@ type fakeProc struct {
 	kill     chan struct{}
 	killOnce sync.Once
 	err      error
+	fate     error // how it ends when somebody else kills it
 
 	mu      sync.Mutex
 	paused  bool
@@ -334,7 +335,13 @@ type fakeProc struct {
 }
 
 func (p *fakeProc) Done() <-chan struct{} { return p.done }
-func (p *fakeProc) Err() error            { <-p.done; return p.err }
+func (p *fakeProc) Err() error {
+	<-p.done
+	if p.fate != nil {
+		return p.fate
+	}
+	return p.err
+}
 func (p *fakeProc) Stop() {
 	p.killOnce.Do(func() {
 		p.mu.Lock()

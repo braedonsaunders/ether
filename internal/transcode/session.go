@@ -204,6 +204,7 @@ type sessionInput struct {
 	softwareDecode       bool // decoder failed; retain hardware encoder
 	forceCPU             bool
 	silentCard           silentCard
+	killedAt             []time.Time // when somebody else killed this film's converter
 	gpuFailover          hardwareFailover
 	managedContinuation  bool
 	continuation         *hardwareReservation

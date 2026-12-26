@@ -606,7 +606,7 @@ func (r hardwareRunner) startUsing(ctx context.Context, c Command, start func(Co
 	wrapped := &hardwareProcess{Process: p, reservation: res, done: make(chan struct{})}
 	go func() {
 		<-p.Done()
-		if !wrapped.stopping.Load() && p.Err() != nil && (c.hardwareRejectedParameters == nil || !c.hardwareRejectedParameters()) {
+		if !wrapped.stopping.Load() && p.Err() != nil && !killedFromOutside(p.Err()) && (c.hardwareRejectedParameters == nil || !c.hardwareRejectedParameters()) {
 			res.coolDown()
 		}
 		release()

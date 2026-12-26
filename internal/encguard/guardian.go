@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -119,7 +120,10 @@ func run(path string, argv []string) int {
 		exitErr = <-done
 	}
 	if exit, ok := errors.AsType[*exec.ExitError](exitErr); ok && !exit.Exited() {
-		return 128 // ended by a signal, as shells report it
+		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return 128 + int(status.Signal()) // ended by a signal, as shells report it
+		}
+		return 128
 	}
 	if exitErr != nil {
 		return 1
