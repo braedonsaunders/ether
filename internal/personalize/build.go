@@ -2631,6 +2631,9 @@ func (e *Engine) materializedOwnerRows(ctx context.Context, user *core.User, sec
 		if !notes.LayoutRowsMaterialized(ctx, placed) {
 			return nil, false
 		}
+		if shared, ok := e.opts.Collections.(sharedLayoutRows); ok && len(placed) > 1 {
+			ctx = shared.ShareLayoutRows(ctx, pageRowsWait, user, placed)
+		}
 	}
 	var rows []*candRow
 	for _, id := range placed {
