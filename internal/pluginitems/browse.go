@@ -2017,7 +2017,7 @@ func (s *Service) Facets(ctx context.Context, libraryID core.LibraryID, level, f
 	if libraryID <= 0 || fieldKey == "" {
 		return FacetPage{}, fmt.Errorf("pluginitems: library_id and field_key are required")
 	}
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 || limit > MaxFacetValues {
 		limit = 200
 	}
 	fetch := limit + 1

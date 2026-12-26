@@ -1758,7 +1758,7 @@ func (c *librariesConsole) handleFacets(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if limit <= 0 {
-			limit = 500 // the store's ceiling; the response says when a field has more
+			limit = pluginitems.MaxFacetValues // the store's ceiling; the response says when a field has more
 		}
 		page, err := items.Facets(r.Context(), lib.ID, p.Get("level"), field, limit)
 		if err != nil {

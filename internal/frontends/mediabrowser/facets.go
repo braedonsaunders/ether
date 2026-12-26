@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -45,6 +46,12 @@ func (i *instance) facets(kind string) http.HandlerFunc {
 		var page []frontend.FacetValue
 		total := 0
 		viewID := facetView(r)
+		// The filter dialogs ask for a list without a Limit and show what they
+		// get: that is the whole list, not its first page.
+		whole := kind != "person" && term == "" && len(route.Query(r.URL.Query(), "Limit")) == 0
+		if whole {
+			limit = maxPageSize
+		}
 		levelHint := ""
 		if viewID != "" {
 			if rawTypes := route.Query(r.URL.Query(), "IncludeItemTypes"); len(rawTypes) > 0 {
@@ -94,6 +101,11 @@ func (i *instance) facets(kind string) http.HandlerFunc {
 			jsonReply(w, i.queryResult([]any{}, 0, offset))
 			return
 		}
+		if whole && offset == 0 && total > len(page) {
+			if used := i.mostUsedFacets(r, v, viewID, levelHint, queryKind); len(used) > 0 {
+				page = used
+			}
+		}
 		items := make([]any, 0, len(page))
 		typeName := map[string]string{"genre": "Genre", "musicgenre": "MusicGenre", "studio": "Studio", "person": "Person", "tag": "Tag"}[kind]
 		var numbers map[string]int32
@@ -116,6 +128,33 @@ func (i *instance) facets(kind string) http.HandlerFunc {
 		}
 		jsonReply(w, i.queryResult(items, total, offset))
 	}
+}
+
+// mostUsedFacets is the values of a library's longest lists that a filter is
+// likely to want, by name: the ones on the most titles. A catalogue names tens
+// of thousands of studios, and its first thousand by name end within "A".
+func (i *instance) mostUsedFacets(r *http.Request, v *frontend.Viewer, viewID, level, kind string) []frontend.FacetValue {
+	reader, ok := i.host.Experience.(frontend.LibraryFacetCollections)
+	if !ok || viewID == "" || (kind != "studio" && kind != "genre") {
+		return nil
+	}
+	page, err := reader.LibraryFacetCollections(r.Context(), v, device(r), viewID, kind, "count", frontend.PageQuery{
+		NamesOnly: true, Level: level, Limit: maxPageSize,
+	})
+	if err != nil {
+		if !errors.Is(err, frontend.ErrNotFound) {
+			i.logFacetFailure(kind, err)
+		}
+		return nil
+	}
+	values := make([]frontend.FacetValue, 0, len(page.Items))
+	for _, item := range page.Items {
+		values = append(values, frontend.FacetValue{ID: frontend.FacetID(kind, item.ID), Key: item.ID, Title: item.Name})
+	}
+	slices.SortFunc(values, func(a, b frontend.FacetValue) int {
+		return cmp.Or(cmp.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title)), cmp.Compare(a.Title, b.Title))
+	})
+	return values
 }
 
 // searchFacetValues searches the scoped facet vocabulary before pagination.

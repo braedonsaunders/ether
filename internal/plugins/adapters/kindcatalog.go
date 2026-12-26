@@ -2349,7 +2349,7 @@ func (c *KindCatalog) FacetsAtLevel(ctx context.Context, lib core.Library, level
 			}
 			continue
 		}
-		page, err := c.items.Facets(ctx, lib.ID, targetLevel, fieldKey, 500)
+		page, err := c.items.Facets(ctx, lib.ID, targetLevel, fieldKey, pluginitems.MaxFacetValues)
 		if err != nil {
 			return nil, err
 		}
