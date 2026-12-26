@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math"
 	"runtime/debug"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,6 +14,24 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+// held is a value that the test changes while a measurement reads it.
+type held[T any] struct {
+	mu sync.Mutex
+	v  T
+}
+
+func (h *held[T]) get() T {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.v
+}
+
+func (h *held[T]) set(v T) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.v = v
+}
+
 // The speed that nearly every HDR film asks for is known without a Play. It is
 // measured in a quiet moment, never in a viewer's way, and what is kept is right.
 func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
@@ -20,22 +39,23 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		*Manager
 		cache     *vaapiSpeedCache
 		decode    *decodeProbeCache
-		upgrading bool
-		syncing   bool
-		load      float64
-		took      time.Duration // one conversion of the three seconds
+		upgrading held[bool]
+		syncing   held[bool]
+		load      held[float64]
+		took      held[time.Duration] // one conversion of the three seconds
 		samples   int
 	}
 	run := func(name string, test func(t *testing.T, s *server)) {
 		t.Run(name, func(t *testing.T) {
 			db, dir := store.OpenTest(t), t.TempDir()
 			synctest.Test(t, func(t *testing.T) {
-				s := &server{took: time.Second}
+				s := &server{}
+				s.took.set(time.Second)
 				s.Manager = &Manager{tempDir: dir, log: slog.New(slog.DiscardHandler)}
 				s.opts.hardwareCachePath, s.opts.decodeDB = "managed", db
-				s.opts.channelCheckReady = func() bool { return !s.upgrading }
-				s.opts.firstSync = func() bool { return s.syncing }
-				s.opts.cpuLoad = func() float64 { return s.load }
+				s.opts.channelCheckReady = func() bool { return !s.upgrading.get() }
+				s.opts.firstSync = func() bool { return s.syncing.get() }
+				s.opts.cpuLoad = func() float64 { return s.load.get() }
 				s.runner = sourceProbeTestRunner{run: func(ctx context.Context, cmd Command) error {
 					if argValue(cmd.Args, "-c:v") == "libx265" {
 						s.samples++
@@ -44,7 +64,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
-					case <-time.After(s.took):
+					case <-time.After(s.took.get()):
 						return nil
 					}
 				}}
@@ -96,9 +116,10 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		s.decode.running = true // finds out how the card converts HDR
 		pass(s, time.Hour)
 		want(t, s, 0, 0)
-		s.decode.running, s.upgrading = false, true
+		s.decode.running = false
+		s.upgrading.set(true)
 		pass(s, time.Hour)
-		s.upgrading = false
+		s.upgrading.set(false)
 		limit := debug.SetMemoryLimit(usualMemory - 1)
 		pass(s, time.Hour)
 		debug.SetMemoryLimit(math.MaxInt64)
@@ -125,7 +146,9 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 			}
 			return len(fresh.runs), cpu
 		}
-		s.syncing, s.load, s.took = true, 100, 2*time.Second
+		s.syncing.set(true)
+		s.load.set(100)
+		s.took.set(2*time.Second)
 		pass(s, 2*time.Minute)
 		want(t, s, 6, 6)
 		if n, _ := stored(); speed() != 1.5 || n != 0 {
@@ -133,14 +156,16 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		}
 		// The sync made the card look slower than it is, and later films share that
 		// speed. It holds until the true one is known, also when that is broken off.
-		s.syncing, s.load, s.took = false, 0, 4*time.Second
+		s.syncing.set(false)
+		s.load.set(0)
+		s.took.set(4*time.Second)
 		pass(s, 2*time.Second)
 		opened := s.PlayStarts()
 		pass(s, 2*time.Second)
 		if s.samples != 7 || speed() != 1.5 {
 			t.Fatalf("%.1fx after measurement %d, which a film ended", speed(), s.samples)
 		}
-		s.took = time.Second
+		s.took.set(time.Second)
 		opened()
 		pass(s, 2*time.Minute)
 		// 4K to 4K on the processor alone is never stored.
@@ -154,13 +179,15 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 	run("a film asks beside the first catalogue sync", func(t *testing.T, s *server) {
 		// What a film asked for is measured in the first moment without viewers.
 		key := vaapiSpeedKey{vaapiToneKey: vaapiToneKey{source: rangeHLG, encoder: "h264_vaapi"}, input: 2160, output: 720}
-		s.syncing, s.took = true, 4*time.Second
+		s.syncing.set(true)
+		s.took.set(4*time.Second)
 		s.cache.demand(key)
 		pass(s, time.Minute)
 		if result, ok := s.cache.measured(key); !ok || result.cpu != 0.75 {
 			t.Fatalf("measured %.2fx beside the sync (%t)", result.cpu, ok)
 		}
-		s.syncing, s.took = false, time.Second
+		s.syncing.set(false)
+		s.took.set(time.Second)
 		pass(s, 2*time.Minute)
 		if result, _ := s.cache.measured(key); result.cpu != 3 {
 			t.Fatalf("%.2fx is still what the sync left of it", result.cpu)
@@ -173,29 +200,33 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		}
 	})
 	run("the first catalogue sync ends during a slow measurement", func(t *testing.T, s *server) {
-		s.syncing, s.took = true, 4*time.Second
+		s.syncing.set(true)
+		s.took.set(4*time.Second)
 		pass(s, 2*time.Second)
 		want(t, s, 0, 1)
-		s.syncing = false
+		s.syncing.set(false)
 		pass(s, 10*time.Second)
-		s.took = time.Second
+		s.took.set(time.Second)
 		pass(s, time.Minute) // no ten minutes of rest for what the sync did
 		if known(s) != 6 {
 			t.Fatalf("%d speeds known a minute after the sync", known(s))
 		}
 	})
 	run("a slow answer beside the first catalogue sync", func(t *testing.T, s *server) {
-		s.syncing, s.took = true, 4*time.Second
+		s.syncing.set(true)
+		s.took.set(4*time.Second)
 		pass(s, 5*time.Minute)
 		want(t, s, 0, 2) // says nothing about the card
-		s.syncing, s.took = false, time.Second
+		s.syncing.set(false)
+		s.took.set(time.Second)
 		pass(s, time.Minute) // measured again at once, not after its rest
 		want(t, s, 6, 8)
 	})
 	run("a slow server is known as one after the sync", func(t *testing.T, s *server) {
-		s.syncing, s.took = true, 4*time.Second
+		s.syncing.set(true)
+		s.took.set(4*time.Second)
 		pass(s, 5*time.Minute)
-		s.syncing = false
+		s.syncing.set(false)
 		pass(s, 5*time.Minute)
 		info := mustParse(t, "mkv_hevc_hdr10.json")
 		if height, _ := vaapiToneMapCapForState(s.currentHardware(), info, core.Decision{ToneMap: true, VideoCodec: "h264", MaxHeight: 1080}); height == 0 || height > 720 {
@@ -214,7 +245,8 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		want(t, s, 6, 0)
 	})
 	run("beside other programs", func(t *testing.T, s *server) {
-		s.load, s.took = 90, 4*time.Second
+		s.load.set(90)
+		s.took.set(4*time.Second)
 		pass(s, (usualWaitsMost-1)*time.Second)
 		want(t, s, 0, 0)
 		pass(s, 5*time.Minute) // too slow, which says nothing beside other work
@@ -223,12 +255,12 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		want(t, s, 0, 4)
 		pass(s, 10*time.Minute) // each rest is longer than the last
 		want(t, s, 0, 4)
-		s.took = time.Second // fast enough even so
+		s.took.set(time.Second) // fast enough even so
 		pass(s, 20*time.Minute)
 		want(t, s, 6, 10)
 	})
 	run("a film that is not converted starts", func(t *testing.T, s *server) {
-		s.took = 4 * time.Second
+		s.took.set(4 * time.Second)
 		pass(s, 2*time.Second)
 		want(t, s, 0, 1)
 		opened := s.PlayStarts()
@@ -236,7 +268,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		opened()
 		pass(s, pictureAfter-time.Second)
 		want(t, s, 0, 1)
-		s.took = time.Second
+		s.took.set(time.Second)
 		pass(s, time.Minute)
 		want(t, s, 6, 7)
 	})
