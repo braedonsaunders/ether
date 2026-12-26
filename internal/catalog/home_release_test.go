@@ -618,3 +618,46 @@ func TestOtherFilmWithoutAYear(t *testing.T) {
 		}
 	}
 }
+
+// Up to 0.4.1 only a film's home dates were kept. They don't say when a film that was in
+// cinemas was first shown.
+func TestHomeDateIsNoFirstScreening(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil, WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	released, premiere, home := now.AddDate(0, 0, -40), now.AddDate(0, 0, -50), now.AddDate(0, 0, 3)
+	for id, tc := range map[int64]struct {
+		theatrical int
+		dates      map[int]time.Time
+		want       time.Time
+	}{
+		1: {1, map[int]time.Time{4: home}, time.Time{}},
+		2: {-1, map[int]time.Time{4: home}, time.Time{}},
+		3: {0, map[int]time.Time{4: home}, home},
+		4: {1, map[int]time.Time{1: premiere, 4: home}, premiere},
+		5: {1, map[int]time.Time{3: released, 4: home}, released},
+	} {
+		key := core.MovieKey(id)
+		if err := c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeMovie, IDs: core.IDs{TMDB: id}, Title: "Movie", Year: 2026, Released: released}, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_home_release(key,checked,earliest_ts,theatrical) VALUES(?,1,?,?)`, int64(key), home.Unix(), tc.theatrical); err != nil {
+			t.Fatal(err)
+		}
+		for kind, day := range tc.dates {
+			if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',?,?)`, int64(key), kind, day.Unix()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		title, err := c.CachedTitle(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !title.FirstPublicScreening.Equal(tc.want) {
+			t.Errorf("film %d: first shown %v, want %v", id, title.FirstPublicScreening, tc.want)
+		}
+	}
+}

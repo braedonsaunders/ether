@@ -181,6 +181,12 @@ func (c *Catalog) hydrateHomeRelease(ctx context.Context, items []core.Title) er
 // saw the film at a watch provider. 0.4.1 reads only TMDB's kinds.
 const homeListedKind = 7
 
+// firstScreeningSQL is the first day on which the film of h was shown anywhere. Up to
+// 0.4.1 only home dates were kept. For a film that has been in cinemas they don't say
+// when it was first shown, so without a cinema date that day is unknown.
+const firstScreeningSQL = `CASE WHEN h.theatrical=0 OR EXISTS (SELECT 1 FROM catalog_home_release_dates WHERE key=h.key AND kind BETWEEN 1 AND 3)
+ THEN COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind BETWEEN 1 AND 4),0) ELSE 0 END`
+
 func saveHomeReleases(ctx context.Context, tx *sql.Tx, t core.Title, dates *tmdb.ReleaseDates, now int64) error {
 	type homeDate struct {
 		country string

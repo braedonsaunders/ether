@@ -691,7 +691,7 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	openedSet := map[core.RatingKey]bool{}
 	for _, o := range found {
 		if o.t.Type == core.TypeMovie && !o.t.Adult && o.t.IsReleased(input.now) && releasepolicy.IsHomeVideoSource(o.r.Info.Source) &&
-			!releasepolicy.MoviePublicationFor(o.t, input.now).DatesUnknown {
+			!releasepolicy.MoviePublicationFor(o.t, input.now).AskFirst() {
 			homeKeys[o.t.Key] = true
 		}
 		okKey := observationKey(o.r.ID, o.t.Key, o.feed.ID)

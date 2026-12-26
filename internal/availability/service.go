@@ -531,9 +531,9 @@ func (s *Service) verifyTitle(ctx context.Context, key core.RatingKey, now time.
 }
 
 // withReleaseDates reads the release dates of a recent film that has copies but
-// was never asked about. Without an answer its copies are judged as usual.
+// was never asked about, or whose cinema dates aren't stored. Without an answer its copies are judged as usual.
 func (s *Service) withReleaseDates(ctx context.Context, t *core.Title, now time.Time) *core.Title {
-	if !releasepolicy.MoviePublicationFor(t, now).DatesUnknown {
+	if !releasepolicy.MoviePublicationFor(t, now).AskFirst() {
 		return t
 	}
 	dated, _ := s.readReleaseDates(ctx, t)

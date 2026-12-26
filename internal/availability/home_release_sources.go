@@ -205,18 +205,18 @@ func (s *Service) judgeMarks(ctx context.Context, keys []core.RatingKey, now tim
 		if err != nil {
 			return err
 		}
-		if len(copies) > 0 && !t.HomeReleaseChecked {
+		if len(copies) > 0 && (!t.HomeReleaseChecked || releasepolicy.MoviePublicationFor(t, now).DatesIncomplete) {
 			if !time.Now().Before(until) {
 				break // the next cycle goes on here
 			}
-			dated, err := t, error(nil)
+			dated, err := t, catalog.ErrReleaseDatesUnanswered
 			if !s.marks.silent {
 				if dated, err = s.readReleaseDates(ctx, t); ctx.Err() != nil {
 					return ctx.Err()
 				}
 				s.marks.silent = errors.Is(err, context.DeadlineExceeded)
 			}
-			if err != nil || !dated.HomeReleaseChecked {
+			if err != nil || !dated.HomeReleaseChecked || releasepolicy.MoviePublicationFor(dated, now).DatesIncomplete {
 				s.marks.unread = true
 				copies = nil
 			}

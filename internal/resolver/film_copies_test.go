@@ -3,6 +3,7 @@ package resolver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -669,6 +670,24 @@ func TestTitleThatEndsInATagPlays(t *testing.T) {
 		_, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()})
 		if reason := s.DiscoveryCandidate(t.Context(), film, tc.release); (err == nil) != tc.plays || (reason == "") != tc.plays {
 			t.Errorf("%s: plays %v, refused for %q", tc.release.Name, err, reason)
+		}
+	}
+}
+
+// A film whose stored dates are 0.4.1's, a home date ahead and nothing about the cinemas,
+// plays and lists its copies: none was posted "before the film was shown anywhere".
+func TestFilmWithOnlyAHomeDatePlays(t *testing.T) {
+	for _, home := range []int{3, 30} {
+		film := recentFilm(40, home)
+		film.CinemaReleased, film.FirstPublicScreening = time.Time{}, time.Time{}
+		copyOf := filmRel("The.Signal.2026.HC.1080p.WEB-DL.H.264-AAA", 8)
+		s := filmService(t, Options{}, copyOf)
+		if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil {
+			t.Errorf("home in %d days: doesn't play: %v", home, err)
+		}
+		versions, err := s.Variants(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}, 20)
+		if err != nil || !slices.ContainsFunc(versions, func(v core.ReleaseVariant) bool { return v.Release.ID == copyOf.ID }) {
+			t.Errorf("home in %d days: not among the versions: %d, %v", home, len(versions), err)
 		}
 	}
 }

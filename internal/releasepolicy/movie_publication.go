@@ -55,7 +55,14 @@ type MoviePublication struct {
 	// DatesUnknown marks a recent film whose release dates have not been
 	// read yet. They should be read before its copies are judged.
 	DatesUnknown bool
+	// DatesIncomplete marks a film that has been in cinemas on a day that isn't stored:
+	// versions up to 0.4.1 kept only its home dates. TMDB should be asked before its
+	// copies are judged, and before anything is taken away for them.
+	DatesIncomplete bool
 }
+
+// AskFirst tells that a film's copies shouldn't be judged by its stored dates alone.
+func (p MoviePublication) AskFirst() bool { return p.DatesUnknown || p.DatesIncomplete }
 
 // MoviePublicationFor reads the film's dates. TMDB lists home dates for few
 // countries and often late: they let copies count, and are never enough to call
@@ -124,6 +131,7 @@ func MoviePublicationFor(t *core.Title, now time.Time) MoviePublication {
 	}
 	policy.FirstYear = !first.IsZero() && now.Before(first.AddDate(1, 0, 0))
 	policy.DoubtOver = policy.DoubtEnds.IsZero() || !now.Before(policy.DoubtEnds)
+	policy.DatesIncomplete = !policy.DoubtOver && t.HomeReleaseChecked && !t.NoCinemaRelease && t.CinemaReleased.IsZero() && t.FirstPublicScreening.IsZero()
 	return policy
 }
 

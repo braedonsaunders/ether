@@ -34,7 +34,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 	}
 	publication := releasepolicy.MoviePublicationFor(t, input.now)
 	// This mark stays, so it waits until the film's dates are known.
-	if t.Type == core.TypeMovie && t.Key.Kind() == core.KindMovie && !t.Adult && !publication.DatesUnknown {
+	if t.Type == core.TypeMovie && t.Key.Kind() == core.KindMovie && !t.Adult && !publication.AskFirst() {
 		real := false
 		if judge, ok := s.d.Validator.(interface {
 			HomeCopyReal(context.Context, *core.Title, []core.Release) bool

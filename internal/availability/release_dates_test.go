@@ -1135,6 +1135,7 @@ func TestMarksDontAskForEver(t *testing.T) {
 			x.exec(t, `INSERT INTO catalog_home_release_sources(key) VALUES(?)`, int64(other))
 		}
 		x.exec(t, `INSERT INTO catalog_home_release(key,checked,theatrical,earliest_ts) VALUES(?,1,1,?)`, int64(dated), x.now.AddDate(0, 0, 2).Unix())
+		x.exec(t, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',3,?)`, int64(dated), x.now.AddDate(0, 0, -36).Unix())
 		silent := &lateDates{Catalog: c, silent: true, hangs: hangs}
 		x.s.d.Catalog = silent
 		for hour := range 3 * markRounds {
@@ -1233,6 +1234,162 @@ func TestFilmReviewGoesOnWhileFilmsAreDue(t *testing.T) {
 		var out int
 		if err := x.s.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM catalog_home_release_sources`).Scan(&out); err != nil || out != tc.want {
 			t.Errorf("one cycle of %v found %d films out, %v, want %d", tc.lasts, out, err, tc.want)
+		}
+	}
+}
+
+// oldDates is a catalogue as 0.4.1 left it: of a film in cinemas with a home date ahead
+// it has only the home date. asked counts the questions to TMDB.
+type oldDates struct {
+	*catalog.Catalog
+	answers string // "yes", "error", "hangs" or "no key"
+	asked   int
+	ask     func(core.RatingKey)
+}
+
+func (c *oldDates) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	var late error
+	switch c.answers {
+	case "no key":
+		return c.CachedTitle(ctx, key)
+	case "hangs":
+		late = context.DeadlineExceeded
+	case "yes":
+		c.ask(key)
+	}
+	c.asked++
+	t, err := c.CachedTitle(ctx, key)
+	if c.answers != "yes" {
+		err = errors.Join(err, catalog.ErrReleaseDatesUnanswered, late)
+	}
+	return t, err
+}
+
+// oldFilm is such a film, released 40 days ago.
+func oldFilm(t *testing.T, mode string, home int, answers, name string, posted int) (*fixture, *oldDates, core.RatingKey) {
+	t.Helper()
+	x, key := filmFixture(t)
+	x.c.Availability.Mode, x.c.Availability.MovieMode = mode, mode
+	if mode == config.ModeDigital {
+		x.c.Catalog.ReleaseMode = mode
+	}
+	c, err := catalog.New(x.s.db, nil, x.c.Catalog, nil, catalog.WithNow(func() time.Time { return x.now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	film := x.cat.titles[key]
+	film.Released = x.now.AddDate(0, 0, -40)
+	if err := c.UpsertTitle(t.Context(), film, true); err != nil {
+		t.Fatal(err)
+	}
+	day := x.now.AddDate(0, 0, home).Unix()
+	x.exec(t, `INSERT INTO catalog_home_release(key,checked,theatrical,earliest_ts) VALUES(?,1,1,?)`, int64(key), day)
+	x.exec(t, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',4,?)`, int64(key), day)
+	old := &oldDates{Catalog: c, answers: answers, ask: func(key core.RatingKey) {
+		x.exec(t, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',3,?) ON CONFLICT DO NOTHING`, int64(key), film.Released.Unix())
+		if err := c.UpsertTitle(t.Context(), film, true); err != nil { // forgets the title as it was read
+			t.Fatal(err)
+		}
+	}}
+	x.s.d.Catalog = old
+	r := core.Release{ID: name, Name: name, Indexer: "Fake", NZBURL: "https://secret.invalid/" + name, PubDate: film.Released.AddDate(0, 0, posted)}
+	if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+		t.Fatal(err)
+	}
+	return x, old, key
+}
+
+func (x *fixture) update(t *testing.T, key core.RatingKey) {
+	t.Helper()
+	tx, err := x.s.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, step := range []store.BackfillChunk{homeReleaseSourcesChunk(store.DialectOf(x.s.db)), moviePublicationChunk(store.DialectOf(x.s.db))} {
+		if _, _, err := step(t.Context(), tx, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A film that 0.4.1 shows never vanishes in the update because of the dates that 0.4.1
+// kept, whether TMDB answers, fails, hangs or has no key. It goes only after an answer,
+// for a copy that was filmed in a cinema.
+func TestUpdateKeepsShownFilmsWithOldDates(t *testing.T) {
+	for _, home := range []int{3, 30} {
+		for _, answers := range []string{"yes", "error", "hangs", "no key"} {
+			for name, posted := range map[string]int{realHomeCopy: 32, screenNamedWeb: 5} {
+				x, old, key := oldFilm(t, config.ModePlayable, home, answers, name, posted)
+				x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES(?,?,'f',1,1,0)`, x.s.currentGatePolicy(), int64(key))
+				if !x.digitalFilmShown(t, key) {
+					t.Fatal("not shown before the update")
+				}
+				x.update(t, key)
+				wrong := answers == "yes" && name == screenNamedWeb && home > 3
+				for minute := range 5 {
+					if !x.digitalFilmShown(t, key) && !(wrong && minute > 0) {
+						t.Fatalf("home in %d days, TMDB %q, %s: gone after %d minutes", home, answers, name, minute)
+					}
+					if err := x.s.Cycle(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					x.now = x.now.Add(time.Minute)
+				}
+				if wrong && x.digitalFilmShown(t, key) {
+					t.Errorf("home in %d days: the filmed screen still shows the film", home)
+				}
+				if old.asked > 4 {
+					t.Errorf("TMDB %q: asked %d times in five minutes about one film", answers, old.asked)
+				}
+			}
+		}
+	}
+}
+
+// A film that is hidden, because a beta took its opening away and refused its copies for
+// these dates, comes back by itself once TMDB answers, in both ways to show films.
+func TestHiddenFilmWithOldDatesComesBack(t *testing.T) {
+	for i, mode := range []string{config.ModePlayable, config.ModeDigital, config.ModePlayable, config.ModeDigital} {
+		reason := []string{releasepolicy.PostedBeforeScreening, releasepolicy.PostedBeforeHomeRelease}[i/2]
+		for _, home := range []int{3, 30} {
+			x, old, key := oldFilm(t, mode, home, "error", realHomeCopy, 32)
+			x.exec(t, `UPDATE availability_releases SET state='policy',reason=?,next_check=?`, reason, x.now.AddDate(0, 0, 1).Unix())
+			x.update(t, key)
+			for _, answers := range []string{"error", "yes"} {
+				old.answers = answers
+				for range 5 {
+					if err := x.s.Cycle(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					x.now = x.now.Add(time.Minute)
+				}
+				if got := x.digitalFilmShown(t, key); got != (answers == "yes") {
+					t.Errorf("%s, home in %d days, TMDB %q: shown=%v", mode, home, answers, got)
+				}
+				x.now = x.now.Add(catalog.ReleaseDatesRetry)
+			}
+		}
+	}
+}
+
+// The mark of a film with a real copy isn't taken away for the dates that an earlier
+// version left out.
+func TestMarkIsKeptForOldDates(t *testing.T) {
+	for _, answers := range []string{"yes", "error", "hangs", "no key"} {
+		x, _, key := oldFilm(t, config.ModeDigital, 3, answers, realHomeCopy, 32)
+		x.exec(t, `INSERT INTO catalog_home_release_sources(key) VALUES(?)`, int64(key))
+		for range 5 {
+			if err := x.s.Cycle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !x.digitalFilmShown(t, key) {
+				t.Fatalf("TMDB %q: the mark is gone", answers)
+			}
+			x.now = x.now.Add(time.Minute)
 		}
 	}
 }

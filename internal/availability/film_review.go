@@ -252,8 +252,10 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 		return true, nil // the checks set these aside
 	}
 	next := input.now.Add(24 * time.Hour).Unix()
+	answered := true
 	ask := func() (bool, error) {
 		if s.datesLate >= filmReviewLate {
+			answered = false
 			next = input.now.Add(catalog.ReleaseDatesRetry).Unix()
 			return true, nil
 		}
@@ -268,14 +270,21 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 			if errors.Is(err, context.DeadlineExceeded) {
 				s.datesLate++
 			}
+			answered = false
 			next = input.now.Add(catalog.ReleaseDatesRetry).Unix()
 		}
 		t = dated
 		return true, nil
 	}
-	if releasepolicy.MoviePublicationFor(t, input.now).DatesUnknown {
+	if dates := releasepolicy.MoviePublicationFor(t, input.now); dates.AskFirst() {
 		if asked, err := ask(); !asked {
 			return false, err
+		}
+		if dates.DatesIncomplete && !answered {
+			// Judged by its home dates alone a film in cinemas could show, or its real
+			// copies be refused for a day. Its copies are due again after a while.
+			_, err := s.db.ExecContext(ctx, `UPDATE availability_releases SET next_check=? WHERE rating_key=? AND next_check<=?`, next, int64(key), input.now.Unix())
+			return true, err
 		}
 	}
 	saved, err := s.savedFilmCopies(ctx, key)

@@ -3,10 +3,12 @@ package availability
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
@@ -15,7 +17,13 @@ type gateCarryReview struct {
 	policy string
 	cursor core.RatingKey
 	next   time.Time
+	silent bool // the metadata provider hangs: no more questions in this round
+	rounds int  // with a film that got no answer
 }
+
+// carryAskRounds is how often films without an answer are asked about after a start, an
+// hour apart. They stay visible after it, too.
+const carryAskRounds = 24
 
 // discoveryGateKeys trusts current-policy openings and checks carried ones
 // against local evidence before using them for the requested titles.
@@ -77,11 +85,12 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if len(keys) == 0 {
-		s.carryReview.cursor = 0
-		s.carryReview.next = input.now.Add(time.Hour)
+		rounds := s.carryReview.rounds + 1
+		s.carryReview = gateCarryReview{policy: policy, next: input.now.Add(time.Hour), rounds: rounds, silent: rounds >= carryAskRounds}
 		return false, nil
 	}
 
+	parent := ctx
 	ctx = offRequest(core.WithLocalResponse(ctx))
 	titles, err := s.gateSeedTitles(ctx, keys, input.now)
 	if err != nil {
@@ -89,6 +98,9 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 	}
 	again, err := s.judgedAgain(ctx, keys)
 	if err != nil {
+		return false, err
+	}
+	if err := s.completeDates(parent, input.now, titles, again); err != nil {
 		return false, err
 	}
 	openings, rejected, err := s.evaluateCarriedGates(ctx, input, keys, titles)
@@ -104,6 +116,31 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 	}
 	s.carryReview.cursor = keys[len(keys)-1]
 	return closed, nil
+}
+
+// completeDates asks for the cinema dates of films that are to be judged again and that
+// an older version stored without them. Without an answer such a film stays marked and
+// visible, and its turn comes again in an hour.
+func (s *Service) completeDates(ctx context.Context, now time.Time, titles map[core.RatingKey]*core.Title, again map[core.RatingKey]bool) error {
+	for key := range again {
+		t := titles[key]
+		if t == nil || !releasepolicy.MoviePublicationFor(t, now).DatesIncomplete {
+			continue
+		}
+		err := catalog.ErrReleaseDatesUnanswered
+		if !s.carryReview.silent {
+			titles[key], err = s.readReleaseDates(ctx, t)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			s.carryReview.silent = errors.Is(err, context.DeadlineExceeded)
+		}
+		// Without a key nobody was asked, and there is no error.
+		if err != nil || releasepolicy.MoviePublicationFor(titles[key], now).DatesIncomplete {
+			delete(again, key)
+		}
+	}
+	return nil
 }
 
 func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapshot, openings []gateOpening, rejected []core.RatingKey, again map[core.RatingKey]bool) (bool, error) {
@@ -184,6 +221,8 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 			continue
 		}
 		seen[key] = true
+		// Copies can't speak against a film whose cinema dates aren't stored.
+		keep[key] = keep[key] || again[key] && releasepolicy.MoviePublicationFor(t, input.now).DatesIncomplete
 		if source != "probe" && f.Generation != generation {
 			settings[key] = settings[key] || !again[key]
 			continue
