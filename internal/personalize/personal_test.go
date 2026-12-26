@@ -2,6 +2,7 @@ package personalize
 
 import (
 	"context"
+	"errors"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"testing"
@@ -88,4 +89,47 @@ func (c goneSeries) Children(ctx context.Context, key core.RatingKey) ([]core.Ti
 		return nil, core.ErrNotFound
 	}
 	return c.Catalog.Children(ctx, key)
+}
+
+// While the provider doesn't answer there is no plan, rather than one of films alone that
+// would air for two days. One silent series among many doesn't matter.
+func TestPersonalPicksWaitForASilentProvider(t *testing.T) {
+	const series = 12
+	silent := map[core.RatingKey]bool{}
+	h := newHarness(t, func(o *Options) {
+		o.PersonalWatchlist = func(context.Context, *core.User) ([]core.Title, error) {
+			titles := []core.Title{{Key: core.MovieKey(990100), Type: core.TypeMovie, Title: "Film"}}
+			for i := range series {
+				titles = append(titles, core.Title{Key: core.ShowKey(int64(990200 + i)), Type: core.TypeShow, Title: "Series"})
+			}
+			return titles, nil
+		}
+		o.Catalog = silentSeries{o.Catalog, silent}
+	})
+	pick := func() (int, error) {
+		picks, err := h.e.Picks(context.Background(), &core.User{ID: 42}, map[string]float64{"watchlist": 100}, 50)
+		return len(picks), err
+	}
+	silent[core.ShowKey(990205)] = true
+	if n, err := pick(); err != nil || n != series {
+		t.Fatalf("one silent series: %d picks, %v", n, err)
+	}
+	for i := range series {
+		silent[core.ShowKey(int64(990200+i))] = true
+	}
+	if n, err := pick(); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("a silent provider: %d picks, %v", n, err)
+	}
+}
+
+type silentSeries struct {
+	core.Catalog
+	silent map[core.RatingKey]bool
+}
+
+func (c silentSeries) Children(_ context.Context, key core.RatingKey) ([]core.Title, error) {
+	if c.silent[key] {
+		return nil, core.ErrNotAvailable
+	}
+	return []core.Title{{Key: core.EpisodeKey(key.TMDB(), 1, 1), Type: core.TypeEpisode, ShowKey: key, Season: 1, Episode: 1, Released: testNow.AddDate(-1, 0, 0)}}, nil
 }

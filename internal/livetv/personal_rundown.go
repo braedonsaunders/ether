@@ -275,10 +275,20 @@ func (s *Service) planPersonal(c Channel, u *core.User, look bool) *personalPlan
 			}
 			release()
 		}
-		if err != nil && ctx.Err() == nil {
-			s.o.Logger.Debug("personal rundown build failed", "viewer", viewer.ID, "channel", c.ID, "error", err)
-		}
 		s.personalMu.Lock()
+		if lifetime.Err() == nil && (err != nil) != s.personalFailed[k] {
+			// Once, until it works again: it is tried every minute while somebody looks.
+			if err != nil {
+				if s.personalFailed == nil {
+					s.personalFailed = map[personalKey]bool{}
+				}
+				s.personalFailed[k] = true
+				s.o.Logger.Warn("personal channel could not be planned", "viewer", viewer.ID, "channel", c.ID, "error", err)
+			} else {
+				delete(s.personalFailed, k)
+				s.o.Logger.Info("personal channel planned again", "viewer", viewer.ID, "channel", c.ID)
+			}
+		}
 		delete(s.personalPlans, k)
 		s.personalChecked[k] = s.o.Now()
 		s.personalMu.Unlock()

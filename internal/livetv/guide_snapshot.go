@@ -985,10 +985,12 @@ func (s *Service) refreshVirtualGuideIfWarm(ctx context.Context) error {
 
 // refreshGuideAfterSave brings the guide up to date with a change that is saved already.
 // What fails here is no fault of that change, often another channel's title, and the
-// guide worker tries it again: the owner must not hear that nothing was saved.
+// guide worker is told to try it again at once, also when whoever saved has gone: the
+// owner must not hear that nothing was saved.
 func (s *Service) refreshGuideAfterSave(ctx context.Context) {
-	if err := s.refreshVirtualGuideIfWarm(ctx); err != nil && ctx.Err() == nil {
+	if err := s.refreshVirtualGuideIfWarm(ctx); err != nil {
 		s.logger().Warn("live tv guide not refreshed after a change", "error", err)
+		s.wakeVirtualGuide()
 	}
 }
 

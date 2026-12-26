@@ -2,6 +2,7 @@ package personalize
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -113,6 +114,8 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 	var out []core.PersonalPick
 	seen := map[core.RatingKey]bool{}
 	shows := map[core.RatingKey]bool{}
+	var looked, found, failed int
+	var unread error
 	for _, c := range candidates {
 		if len(out) >= n {
 			break
@@ -124,15 +127,24 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 			}
 			shows[t.Key] = c.kind != "comfort" // a rewatch is another episode
 			episode, err := e.personalEpisode(ctx, u, t.Key, c.kind == "comfort")
+			looked++
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				// One series that TMDB no longer knows left a viewer without any plan, and
-				// the plan was tried again and again.
+				// One series that its provider has deleted left a viewer without any plan,
+				// and the plan was tried again and again. It is left out, and so is one that
+				// can't be read just now. But when that happens to many, the provider or the
+				// database doesn't answer, and what is left is no plan for two days.
 				e.log.Debug("personalize: series left out of a personal channel", "key", t.Key, "err", err)
+				if !errors.Is(err, core.ErrNotFound) {
+					if failed, unread = failed+1, err; failed >= 3 && 4*failed > looked {
+						return nil, fmt.Errorf("personalize: %d of %d series unavailable: %w", failed, looked, unread)
+					}
+				}
 				continue
 			}
+			found++
 			if episode == nil {
 				continue
 			}
@@ -161,6 +173,9 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 		}
 		seen[t.Key] = true
 		out = append(out, core.PersonalPick{Title: &t, Reason: c.reason, Kind: c.kind, Score: c.score})
+	}
+	if failed > 0 && found == 0 {
+		return nil, fmt.Errorf("personalize: no series available: %w", unread)
 	}
 	return out, nil
 }
