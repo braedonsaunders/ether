@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -252,6 +253,32 @@ func TestContinueSeriesSQLiteMatchesWindowQuery(t *testing.T) {
 				}
 			}
 			db.Close()
+		}
+	}
+}
+
+// The show of a play comes from the title stored beside it. A text that is no title
+// refuses no save.
+func TestContinueSeriesReadsStoredTitle(t *testing.T) {
+	s, now := newTestState(t)
+	show, _ := core.AllocatedKey(core.KindShow, 7)
+	stored, _ := core.AllocatedKey(core.KindEpisode, 1)
+	broken, _ := core.AllocatedKey(core.KindEpisode, 2)
+	title, err := json.Marshal(core.Title{Key: stored, Type: core.TypeEpisode, Title: `A "showKey":5, in the name`, ShowKey: show})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, play := range []struct {
+		key    core.RatingKey
+		title  string
+		series core.RatingKey
+	}{{stored, string(title), show}, {broken, `{"title":"cut o`, broken}, {core.EpisodeKey(5, 1, 1), "", core.ShowKey(5)}} {
+		if _, err := s.db.Exec(`INSERT INTO state_history(user_id,rating_key,viewed_at,completed,snapshot) VALUES(1,?,?,1,?)`, play.key, now.UnixNano(), play.title); err != nil {
+			t.Fatalf("play of %d: %v", play.key, err)
+		}
+		var series core.RatingKey
+		if err := s.db.QueryRow(`SELECT series FROM state_continue_history_candidates WHERE rating_key=?`, play.key).Scan(&series); err != nil || series != play.series {
+			t.Errorf("series of %d = %d, %v, want %d", play.key, series, err, play.series)
 		}
 	}
 }
