@@ -462,7 +462,8 @@ func (i *instance) writeProgrammePages(w http.ResponseWriter, r *http.Request, v
 	readOffset, readLimit := offset, limit
 	if reorder {
 		readOffset, readLimit = 0, -1
-		q.All = true
+		// What is on is one programme for each channel. Days of a guide are read in parts.
+		q.All = query.IsAiring != nil && *query.IsAiring
 	}
 	rows, total, err := i.readProgrammePages(r, viewer, q, readOffset, readLimit, count, mediaBrowserGuidePageSize)
 	if err != nil {
