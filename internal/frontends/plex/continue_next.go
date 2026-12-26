@@ -182,7 +182,12 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 			return s.sameDayUnavailableFunc(ctx, pr, titles)
 		},
 		GetTitles: s.getTitles,
-		OnError:   func(err error) { s.log.Warn("load in-progress", "err", err) }}
+		OnError: func(err error) {
+			s.log.Warn("load in-progress", "err", err)
+			if pr.continueLost != nil {
+				pr.continueLost.Store(true)
+			}
+		}}
 	if scope.ID != 0 {
 		vis := s.sectionVisibility(s.ctx, scope)
 		opts.Listed = func(ctx context.Context, titles []frontend.Title) []frontend.Title {

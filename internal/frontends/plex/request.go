@@ -96,6 +96,7 @@ type Request struct {
 	versionFlowKey       frontend.RatingKey // selected pre-play/queue item only
 	configuredSlots      bool               // configured identities, independent of discovery
 	versionErr           error
+	continueLost         *atomic.Bool // Continue Watching could not be read for this screen
 	episodeBrowse        bool
 	episodeBrowsePartial bool
 	path                 string

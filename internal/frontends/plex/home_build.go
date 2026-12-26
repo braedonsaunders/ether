@@ -225,9 +225,10 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 	last, checked := shape.last, shape.checked
 	var ask, patience, due, late <-chan time.Time
 	var dueAt time.Time
+	asked := time.Now()
 	if end, ok := ctx.Deadline(); ok {
 		whole := homeWholeWithin(time.Until(end))
-		dueAt = time.Now().Add(whole)
+		dueAt = asked.Add(whole)
 		timer := time.NewTimer(whole)
 		defer timer.Stop()
 		due = timer.C
@@ -399,21 +400,39 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 			continue
 		case work.hard.begunBefore(hard) && work.took < homeLongBuild:
 			continue // it began before a change this request must see
-		case errors.Join(work.err, work.b.err) != nil || !s.homeCache().noteShort(shape.key, work.b.awaited || work.unread) || over:
+		case errors.Join(work.err, work.b.err) != nil:
 			short = nil
 		default:
+			until := asked.Add(homeRowsWithin)
+			if len(work.b.mc.Hub) == 0 || work.unread && work.b.continueLost {
+				if until = dueAt; until.IsZero() {
+					until = asked.Add(homeCutAfter)
+				}
+			}
+			until = s.homeCache().noteShort(shape.key, work.b.awaited || work.unread, until)
+			if over || !time.Now().Before(until) {
+				short = nil // it is whole, or nobody waits for the rest any more
+				break
+			}
 			// Rows are missing that may be there in time. Those of a plugin have had
 			// their time: one that is stuck must not keep the others.
 			if short == nil || len(work.b.mc.Hub) >= len(short.b.mc.Hub) {
 				short = work
 				publishHomePartial(r, work.e.body)
 			}
-			if work.unread {
-				pause = max(pause, homeUnreadPause)
+			if due != nil && until.Before(dueAt) {
+				dueAt = until
+				timer := time.NewTimer(time.Until(until))
+				defer timer.Stop()
+				due = timer.C
 			}
-			if !work.unread && !dueAt.IsZero() {
-				// What is ready near the end must not wait until it is over.
-				pause = max(homeRowsPause, min(pause, time.Until(dueAt)/8))
+			// What is ready near the end must not wait until it is over.
+			if left := time.Until(dueAt); work.unread {
+				if pause = max(pause, homeUnreadPause); !dueAt.IsZero() {
+					pause = max(homeUnreadPause/2, min(pause, left/2))
+				}
+			} else if !dueAt.IsZero() {
+				pause = max(homeRowsPause, min(pause, left/8))
 			}
 			if lateSince.IsZero() {
 				lateSince = time.Now()
@@ -462,6 +481,63 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 	if s.writeHomeEntry(w, r, e) {
 		work.submitRatings()
 	}
+	if e.awaited {
+		s.renewHomeOnceReady(shape.key)
+	}
+}
+
+const (
+	// homeRenewWithin is how long after a screen went out without a late row the row is still
+	// looked for, and homeRenewTries how often the screen is made anew for that. Several rows
+	// can get ready one after the other.
+	homeRenewWithin = time.Minute
+	homeRenewTries  = 3
+)
+
+// renewHomeOnceReady makes a screen that went out without a late row anew when the row is
+// there, so that it is whole when Home is opened again. Everybody who waits goes first.
+func (s *Server) renewHomeOnceReady(key string) {
+	c := s.homeCache()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing || c.renewing[key] {
+		return
+	}
+	c.renewing[key] = true
+	s.wg.Go(func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.renewing, key)
+			c.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(s.ctx, homeRenewWithin)
+		defer cancel()
+		look := time.NewTicker(homeRowsPause)
+		defer look.Stop()
+		for tries := 0; tries < homeRenewTries; {
+			select {
+			case <-look.C:
+			case <-ctx.Done():
+				return
+			}
+			c.mu.Lock()
+			e, built := c.entries[key], c.builds[key] != nil
+			c.mu.Unlock()
+			switch {
+			case built: // somebody has it built, or its build goes on
+			case e == nil || !e.awaited:
+				return
+			case !e.checks.Valid(ctx):
+				c.mu.Lock()
+				idle := !e.queued && e.flight == nil
+				c.mu.Unlock()
+				if idle {
+					s.queueHomeRefresh(key, e)
+					tries++
+				}
+			}
+		}
+	})
 }
 
 const (
@@ -474,6 +550,11 @@ const (
 	// homeUnreadPause is the same when they could not be read. Nobody tells when they
 	// can.
 	homeUnreadPause = 2 * time.Second
+	// homeRowsWithin is how long after it was asked for a screen waits for rows that are
+	// late, once the others are finished. Nobody waits longer for one row, and an app that is
+	// kept until its own time is nearly over gets nothing at all from a server that has much
+	// to do. Without any row, or without Continue Watching, it waits as for a whole screen.
+	homeRowsWithin = 3 * time.Second
 )
 
 // short reports a screen that lacks rows.
@@ -971,6 +1052,7 @@ func (s *Server) homePass(ctx context.Context, entry homeEntry, rev frontend.Hom
 		}
 	}
 	entry.pluginItems, entry.until, entry.checks = b.pluginItems, expiry.Until(), expiry.Checks()
+	entry.awaited = b.awaited
 	e, err := s.prepareHomeEntry(r, b, entry)
 	if err != nil {
 		work.err = err

@@ -820,6 +820,119 @@ func TestSlowHomeShowsItsFirstRowsInTime(t *testing.T) {
 	})
 }
 
+// After an update the server makes its first suggestions beside the first Home. The other
+// rows are finished, and when some more get ready the screen is built again, which takes long
+// while the server has much to do. The app gets the finished rows in good time, and the rest
+// is there when Home is opened again. A screen without any row, or without Continue Watching,
+// is waited for as before.
+func TestHomeIsNotKeptForRowsThatComeLate(t *testing.T) {
+	const limit = 15 * time.Second
+	for name, tc := range map[string]struct {
+		late, place time.Duration // until the row is ready, until there is a place to build in
+		rows        func(ready bool) int
+		lost        bool // Continue Watching can't be read until then
+		from, to    time.Duration
+		first       int // rows of the first opening
+	}{
+		"in time":                       {late: 2 * time.Second, from: 2 * time.Second, to: 4 * time.Second, first: 10},
+		"too late":                      {late: 4 * time.Second, from: 3 * time.Second, to: 3 * time.Second, first: 9},
+		"much too late":                 {late: 12900 * time.Millisecond, from: 3 * time.Second, to: 3 * time.Second, first: 9},
+		"never":                         {late: time.Hour, from: 3 * time.Second, to: 3 * time.Second, first: 9},
+		"after a wait for a place":      {late: 9 * time.Second, place: 2500 * time.Millisecond, from: 3 * time.Second, to: 3 * time.Second, first: 9},
+		"no row at all":                 {late: 8 * time.Second, rows: func(ready bool) int { return map[bool]int{true: 10}[ready] }, from: 8 * time.Second, to: 11 * time.Second, first: 10},
+		"without Continue Watching":     {late: 8 * time.Second, lost: true, from: 8 * time.Second, to: 13 * time.Second, first: 10},
+		"never any row, nor an error":   {late: time.Hour, rows: func(bool) int { return 0 }, from: homeCutAfter, to: homeCutAfter + homeLateRows},
+		"Continue Watching for no time": {late: time.Hour, lost: true, from: homeCutAfter, to: homeCutAfter + homeLateRows, first: 9},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHomeBuildFixture(t)
+				defer h.srv.Close()
+				var ready atomic.Bool
+				begun := time.AfterFunc(tc.late, func() { ready.Store(true); frontend.HomeWorkSettled() })
+				defer begun.Stop()
+				var others []*homeWork
+				if tc.place > 0 {
+					for viewer := range int64(homeBuildSlots) {
+						other := &homeWork{viewer: 100 + viewer, waiting: 1}
+						if err := h.srv.homeCache().enter(t.Context(), other); err != nil {
+							t.Fatal(err)
+						}
+						others = append(others, other)
+					}
+					time.AfterFunc(tc.place, func() {
+						for _, other := range others {
+							h.srv.homeCache().leave(other)
+						}
+					})
+				}
+				var builds atomic.Int32
+				open := func() (rows int, unfinished bool, took time.Duration) {
+					ctx, cancel := context.WithTimeout(t.Context(), limit)
+					defer cancel()
+					ctx = withRequest(ctx, &Request{User: h.user, Format: model.JSON, Product: "Plex for Apple TV", Platform: "tvOS"})
+					w, start := httptest.NewRecorder(), time.Now()
+					h.srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted?count=12", nil), "hubs/promoted", func(ctx context.Context, _ *http.Request) homeBuild {
+						mc := &model.MediaContainer{}
+						if !wholeHome(ctx) {
+							return homeBuild{mc: mc}
+						}
+						builds.Add(1)
+						ready := ready.Load()
+						n := 9
+						if ready {
+							n = 10
+							select {
+							case <-time.After(500 * time.Millisecond): // the server has much to do
+							case <-ctx.Done():
+							}
+						}
+						if tc.rows != nil {
+							n = tc.rows(ready)
+						}
+						for i := range n {
+							mc.Hub = append(mc.Hub, model.Hub{HubIdentifier: fmt.Sprint("row", i), Metadata: []model.Metadata{{RatingKey: core.MovieKey(1).String(), Title: "Film"}}})
+						}
+						switch {
+						case ready:
+						case tc.lost:
+							FromContext(ctx).continueLost.Store(true)
+							responseexpiry.Note(ctx, time.Now())
+						default:
+							frontend.ReportHomeWorkPending(ctx)
+						}
+						return homeBuild{mc: mc}
+					})
+					if w.Code != http.StatusOK {
+						t.Errorf("HTTP %d after %s", w.Code, time.Since(start))
+					}
+					return strings.Count(w.Body.String(), `"hubIdentifier"`), w.Header().Get("X-Ether-Home-Partial") != "", time.Since(start)
+				}
+				rows, unfinished, took := open()
+				if rows != tc.first || unfinished != (rows != 10) || took < tc.from || took > tc.to {
+					t.Errorf("%d rows after %s, unfinished %t", rows, took, unfinished)
+				}
+				// Nobody waits for it a second time, and once it is ready it is there.
+				if tc.first == 9 && !tc.lost {
+					if rows, _, took := open(); rows != 9 && rows != 10 || took > homeBriefPatience {
+						t.Errorf("at once again: %d rows after %s", rows, took)
+					}
+				}
+				if tc.late < time.Hour {
+					time.Sleep(time.Minute)
+					before := builds.Load()
+					if rows, unfinished, _ := open(); rows != 10 || unfinished {
+						t.Errorf("a minute later: %d rows, unfinished %t", rows, unfinished)
+					}
+					if made := builds.Load() - before; made > 1 {
+						t.Errorf("a minute later it was built %d times", made)
+					}
+				}
+			})
+		})
+	}
+}
+
 // The first rows are not shown to somebody whose rights changed since.
 func TestFirstRowsAreNotShownAfterALock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -912,11 +1025,12 @@ func TestHomeWaitsForRowsThatAreNotReady(t *testing.T) {
 		took  time.Duration
 		short bool
 	}{
-		{"ready in time", 3 * time.Second, frontend.ReportHomeWorkPending, 3 * time.Second, false},
-		{"never ready", 0, frontend.ReportHomeWorkPending, homeCutAfter, true},
+		{"ready in time", 2 * time.Second, frontend.ReportHomeWorkPending, 2 * time.Second, false},
+		{"never ready", 0, frontend.ReportHomeWorkPending, homeRowsWithin, true},
+		{"ready when nobody waits any more", 3500 * time.Millisecond, frontend.ReportHomeWorkPending, homeRowsWithin, true},
 		{"enough rows, better ones in half a minute", 0, core.ReportHomeWorkLater, 0, true},
-		{"a read that fails for a while", 3 * time.Second, func(ctx context.Context) { responseexpiry.Note(ctx, time.Now()) }, 6 * time.Second, false},
-		{"a row that never can be read", 0, func(ctx context.Context) { homeRowLeftOut(ctx, 0) }, homeCutAfter, true},
+		{"a read that fails for a while", time.Second, func(ctx context.Context) { responseexpiry.Note(ctx, time.Now()) }, 1500 * time.Millisecond, false},
+		{"a row that never can be read", 0, func(ctx context.Context) { homeRowLeftOut(ctx, 0) }, homeRowsWithin, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -941,8 +1055,12 @@ func TestHomeWaitsForRowsThatAreNotReady(t *testing.T) {
 				}
 				// Nobody waits for them again.
 				time.Sleep(time.Second)
-				if rows, _, took := h.slowHome(t, limit, note); rows != 10 || took > homeBriefPatience {
+				rows, header, took := h.slowHome(t, limit, note)
+				if rows != 10 || took > homeBriefPatience {
 					t.Errorf("second opening: %d rows after %s", rows, took)
+				}
+				if short := header.Get("X-Ether-Home-Partial") != ""; tc.ready > 0 && short {
+					t.Error("second opening: a row that has been ready for a while is missing")
 				}
 			})
 		})
@@ -958,13 +1076,13 @@ func TestLastRowsBeforeTheTimeIsUpAreShown(t *testing.T) {
 		defer h.srv.Close()
 		h.takes = time.Millisecond
 		var ready atomic.Bool
-		for _, at := range []time.Duration{8 * time.Second, 9 * time.Second, 11 * time.Second} {
+		for _, at := range []time.Duration{time.Second, 1500 * time.Millisecond, 2500 * time.Millisecond} {
 			time.AfterFunc(at, frontend.HomeWorkSettled)
 		}
-		time.AfterFunc(11*time.Second, func() {
+		time.AfterFunc(2500*time.Millisecond, func() {
 			ready.Store(true)
 			h.mu.Lock()
-			h.takes = 200 * time.Millisecond // two seconds for all ten rows
+			h.takes = 100 * time.Millisecond // one second for all ten rows
 			h.mu.Unlock()
 		})
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -988,7 +1106,7 @@ func TestLastRowsBeforeTheTimeIsUpAreShown(t *testing.T) {
 			}
 			return homeBuild{mc: mc}
 		})
-		if rows, took := strings.Count(w.Body.String(), `"hubIdentifier"`), time.Since(start); rows != 9 || took > homeCutAfter+homeLateRows {
+		if rows, took := strings.Count(w.Body.String(), `"hubIdentifier"`), time.Since(start); rows != 9 || took > homeRowsWithin+homeLateRows {
 			t.Errorf("%d rows after %v, HTTP %d", rows, took, w.Code)
 		}
 	})
