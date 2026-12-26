@@ -73,6 +73,13 @@ type competitorTerms struct {
 	phrases [][]string // normalized multi-token or single-token terms for this competitor
 }
 
+type rankedBroadcast struct {
+	callsigns [][]string
+	region    string
+	kindRank  int
+	index     int
+}
+
 type eventMatchProfile struct {
 	state             string            // event lifecycle state (pre|in|post|delayed|...)
 	eventChanWindow   bool              // true when now is within the event-channel match window
@@ -87,6 +94,8 @@ type eventMatchProfile struct {
 	leaguePhrases     [][]string        // distinctive league phrases for single-event sports
 	callsigns         [][]string        // normalized broadcast names + matchHints.callsigns
 	linearCallsigns   [][]string        // non-OTT linear broadcast callsigns for guide-free fallback
+	rankedBroadcasts  []rankedBroadcast // non-radio broadcasts ordered tv -> stream, then event order
+	eventRegion       string            // single shared canonical broadcast region, or "" when mixed/absent
 	category          []string          // normalized category/league words for genre fallback
 }
 
@@ -284,6 +293,126 @@ func isNetworkSuffix(tok string) bool {
 	}
 }
 
+// isCallsignSuffixOnly reports whether every token in slice is a strip-only
+// quality, feed, or network suffix (not a region tag or brand token).
+func isCallsignSuffixOnly(slice []string) bool {
+	for i := 0; i < len(slice); i++ {
+		tok := slice[i]
+		if isQualityOrFeedTag(tok) || isNetworkSuffix(tok) || tok == "net" || tok == "fps" {
+			continue
+		}
+		if (tok == "50" || tok == "60") && i+1 < len(slice) && slice[i+1] == "fps" {
+			i++
+			continue
+		}
+		if isAllDigits(tok) && i > 0 && isBackupOrAltTag(slice[i-1]) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func canonicalBroadcastRegion(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "us", "usa":
+		return "us"
+	case "uk", "gb":
+		return "gb"
+	case "ca", "can":
+		return "ca"
+	case "au", "aus":
+		return "au"
+	case "ie", "ire":
+		return "ie"
+	case "nz":
+		return "nz"
+	case "de":
+		return "de"
+	case "fr":
+		return "fr"
+	case "es":
+		return "es"
+	case "it":
+		return "it"
+	case "nl":
+		return "nl"
+	case "eu":
+		return "eu"
+	case "br", "bra":
+		return "br"
+	case "mx", "mex":
+		return "mx"
+	default:
+		return ""
+	}
+}
+
+func channelRegionCode(name, tvgName string) string {
+	for _, s := range []string{name, tvgName} {
+		raw := normalizeTokens(s)
+		if len(raw) < 2 {
+			continue
+		}
+		tok := raw[0]
+		if tok == "usa" && isCallsignSuffixOnly(raw[1:]) {
+			continue
+		}
+		if reg := canonicalBroadcastRegion(tok); reg != "" {
+			return reg
+		}
+	}
+	return ""
+}
+
+func matchesBroadcastRegion(candRegion, bRegion string) bool {
+	if candRegion == "" || bRegion == "" {
+		return false
+	}
+	if candRegion == bRegion {
+		return true
+	}
+	if bRegion == "eu" {
+		switch candRegion {
+		case "de", "fr", "es", "it", "nl", "ie", "eu":
+			return true
+		}
+	}
+	return false
+}
+
+func matchBroadcastPriority(prof eventMatchProfile, cand GuideCandidate) (broadcastKindRank int, broadcastRank int, regionRank int) {
+	candReg := channelRegionCode(cand.ChannelName, cand.TvgName)
+	for _, rb := range prof.rankedBroadcasts {
+		if matched, _ := callsignMatchesChannel(rb.callsigns, cand); matched {
+			regRank := 0
+			if rb.region != "" {
+				switch {
+				case matchesBroadcastRegion(candReg, rb.region):
+					regRank = 0
+				case candReg == "":
+					regRank = 1
+				default:
+					regRank = 2
+				}
+			}
+			return rb.kindRank, rb.index, regRank
+		}
+	}
+	regRank := 0
+	if prof.eventRegion != "" {
+		switch {
+		case matchesBroadcastRegion(candReg, prof.eventRegion):
+			regRank = 0
+		case candReg == "":
+			regRank = 1
+		default:
+			regRank = 2
+		}
+	}
+	return 2, len(prof.rankedBroadcasts), regRank
+}
+
 // normalizeCallsignTokens strips IPTV country/region prefixes & suffixes,
 // separators, quality/feed tags (HD/FHD/UHD/4K/SD/ᴴᴰ/backup/alt/1080p/50fps),
 // East/West, and generic network suffixes while preserving meaningful channel
@@ -295,25 +424,7 @@ func normalizeCallsignTokens(s string) []string {
 		return nil
 	}
 
-	// isSuffixOnly reports whether every token in slice is a strip-only quality,
-	// feed, or network suffix (not a region tag or brand token).
-	isSuffixOnly := func(slice []string) bool {
-		for i := 0; i < len(slice); i++ {
-			tok := slice[i]
-			if isQualityOrFeedTag(tok) || isNetworkSuffix(tok) || tok == "net" || tok == "fps" {
-				continue
-			}
-			if (tok == "50" || tok == "60") && i+1 < len(slice) && slice[i+1] == "fps" {
-				i++
-				continue
-			}
-			if isAllDigits(tok) && i > 0 && isBackupOrAltTag(slice[i-1]) {
-				continue
-			}
-			return false
-		}
-		return true
-	}
+	isSuffixOnly := isCallsignSuffixOnly
 
 	// hasBrandTokens reports whether slice contains an actual network brand after
 	// stripping a leading prefix — including the "USA" / "USA Network" brand.
@@ -620,11 +731,49 @@ func buildEventMatchProfile(ev core.LiveEvent, now time.Time) eventMatchProfile 
 			}
 		}
 	}
+	bcSorted := make([]core.LiveEventBroadcast, 0, len(ev.Broadcasts))
 	for _, b := range ev.Broadcasts {
 		if b.Kind == "radio" {
 			continue
 		}
 		addCallsign(b.Name, b.Kind != "stream")
+		if strings.TrimSpace(b.Name) != "" {
+			bcSorted = append(bcSorted, b)
+		}
+	}
+	bcKindRank := func(kind string) int {
+		if kind == "stream" {
+			return 1
+		}
+		return 0
+	}
+	sort.SliceStable(bcSorted, func(i, j int) bool {
+		return bcKindRank(bcSorted[i].Kind) < bcKindRank(bcSorted[j].Kind)
+	})
+	sharedRegion := ""
+	mixedRegion := false
+	for _, b := range bcSorted {
+		toks := normalizeCallsignTokens(b.Name)
+		if len(toks) == 0 {
+			continue
+		}
+		reg := canonicalBroadcastRegion(b.Region)
+		if reg != "" {
+			if sharedRegion == "" {
+				sharedRegion = reg
+			} else if sharedRegion != reg {
+				mixedRegion = true
+			}
+		}
+		prof.rankedBroadcasts = append(prof.rankedBroadcasts, rankedBroadcast{
+			callsigns: expandCallsignAliases(toks),
+			region:    reg,
+			kindRank:  bcKindRank(b.Kind),
+			index:     len(prof.rankedBroadcasts),
+		})
+	}
+	if !mixedRegion {
+		prof.eventRegion = sharedRegion
 	}
 	if ev.MatchHints != nil {
 		for _, cs := range ev.MatchHints.Callsigns {
@@ -1546,12 +1695,15 @@ func isPlayableStreamURL(rawURL string) bool {
 }
 
 type scoredWatchTarget struct {
-	target      core.WatchTarget
-	tier        watchMatchTier
-	favorite    bool
-	watchedAt   time.Time
-	feedQuality int
-	dedupeKey   string
+	target            core.WatchTarget
+	tier              watchMatchTier
+	favorite          bool
+	watchedAt         time.Time
+	broadcastKindRank int
+	broadcastRank     int
+	regionRank        int
+	feedQuality       int
+	dedupeKey         string
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -1639,6 +1791,19 @@ func betterScoredTarget(a, b scoredWatchTarget) bool {
 	if a.target.Live != b.target.Live {
 		return a.target.Live
 	}
+	if a.broadcastKindRank != b.broadcastKindRank {
+		return a.broadcastKindRank < b.broadcastKindRank
+	}
+	if a.regionRank != b.regionRank {
+		return a.regionRank < b.regionRank
+	}
+	aBackup, bBackup := a.feedQuality < 0, b.feedQuality < 0
+	if aBackup != bBackup {
+		return !aBackup
+	}
+	if a.broadcastRank != b.broadcastRank {
+		return a.broadcastRank < b.broadcastRank
+	}
 	if a.feedQuality != b.feedQuality {
 		return a.feedQuality > b.feedQuality
 	}
@@ -1699,6 +1864,7 @@ func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, no
 		if cand.ChannelOnly || tier == watchTierEventChan {
 			live = eventLive
 		}
+		bcKindRank, bcRank, regRank := matchBroadcastPriority(prof, cand)
 		st := scoredWatchTarget{
 			target: core.WatchTarget{
 				Kind:       kind,
@@ -1709,11 +1875,14 @@ func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, no
 				Live:       live,
 				Confidence: conf,
 			},
-			tier:        tier,
-			favorite:    cand.Favorite,
-			watchedAt:   cand.WatchedAt,
-			feedQuality: channelFeedQuality(cand.ChannelName, cand.TvgName),
-			dedupeKey:   canonicalNetworkKey(cand, tier),
+			tier:              tier,
+			favorite:          cand.Favorite,
+			watchedAt:         cand.WatchedAt,
+			broadcastKindRank: bcKindRank,
+			broadcastRank:     bcRank,
+			regionRank:        regRank,
+			feedQuality:       channelFeedQuality(cand.ChannelName, cand.TvgName),
+			dedupeKey:         canonicalNetworkKey(cand, tier),
 		}
 		if tier == watchTierGuide && cand.ProgrammeID != "" {
 			catchUp, startOver := frontend.ArchiveFlags(cand.ArchiveDays, cand.Start, cand.End, now)
@@ -1768,8 +1937,10 @@ func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, no
 				Live:       eventLive,
 				Confidence: 0.55,
 			},
-			tier:      watchTierPlugin,
-			dedupeKey: "plugin:" + u,
+			tier:              watchTierPlugin,
+			broadcastKindRank: 2,
+			broadcastRank:     len(prof.rankedBroadcasts),
+			dedupeKey:         "plugin:" + u,
 		})
 	}
 
