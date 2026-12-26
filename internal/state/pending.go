@@ -639,10 +639,12 @@ func (p *pendingWrites) close(ctx context.Context) error {
 		}
 	}
 	for {
-		keys, writes := p.oldest(pendingTogether)
+		// Asked first: a clearing that ends in between leaves a signal, and what it held
+		// back is seen the next time round.
 		p.mu.Lock()
 		held := len(p.held) != 0 && len(p.entries) != 0
 		p.mu.Unlock()
+		keys, writes := p.oldest(pendingTogether)
 		if len(keys) == 0 && held {
 			// A history is being cleared: what came after it is written after it.
 			select {
