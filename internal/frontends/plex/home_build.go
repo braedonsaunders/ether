@@ -292,8 +292,10 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 	var lacks []string           // what they are
 	over, pause := due == nil, homeRowsPause
 	// Whoever asks again while the whole screen is made behind its first rows gets those
-	// again. Nobody waits long for the rest.
-	soon, enough := time.After(homeRowsWithin), false
+	// again soon. Who came before they went out waits for the whole one: an app shows what
+	// it gets until Home is opened again.
+	var soon <-chan time.Time
+	enough := false
 	for {
 		work = s.homeWork(r, shape, rev, hard)
 		if work == nil {
@@ -303,7 +305,9 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 		waited, looked := true, false // since before the first rows were ready; whether they are all
 		select {
 		case <-work.parted:
-			waited = false
+			if waited = false; work != outdated && soon == nil && !enough {
+				soon = time.After(homeRowsWithin)
+			}
 		default:
 		}
 		var part *homeResult

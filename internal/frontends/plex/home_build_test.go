@@ -859,6 +859,46 @@ func TestSlowHomeShowsItsFirstRowsInTime(t *testing.T) {
 	})
 }
 
+// An app shows what it gets until Home is opened again, so who asks while the first rows of
+// a slow Home are made waits for the whole one as long as there is time. Who asks once they
+// are out gets them soon, and nobody begins another build.
+func TestWhoWaitsForTheWholeHome(t *testing.T) {
+	const limit = 15 * time.Second
+	for _, tc := range []struct {
+		name  string
+		takes time.Duration // a row
+		after time.Duration // the first one asked
+		rows  int
+		took  time.Duration
+		built int // in all: the first rows, and the whole one behind them
+	}{
+		{"beside the first, and the whole one is there in time", 1200 * time.Millisecond, 5 * time.Second, 10, 7 * time.Second, 1},
+		{"beside the first, and the whole one takes longer", 1900 * time.Millisecond, 5 * time.Second, 7, homeCutAfter, 2},
+		{"once the first rows are out", 1900 * time.Millisecond, 20 * time.Second, 7, homeRowsWithin, 2},
+		{"once the first rows are out, and the whole one is there just then", 1900 * time.Millisecond, 31 * time.Second, 10, 1300 * time.Millisecond, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHomeBuildFixture(t)
+				defer h.srv.Close()
+				h.takes = tc.takes
+				first := make(chan struct{})
+				go func() {
+					defer close(first)
+					h.slowHome(t, limit)
+				}()
+				time.Sleep(tc.after)
+				rows, _, took := h.slowHome(t, limit)
+				<-first
+				time.Sleep(time.Minute)
+				if rows != tc.rows || took != tc.took || int(h.builds.Load()) != tc.built {
+					t.Errorf("%d rows after %s, want %d after %s; built %d times", rows, took, tc.rows, tc.took, h.builds.Load())
+				}
+			})
+		})
+	}
+}
+
 // After an update the server makes its first suggestions beside the first Home. The other
 // rows are finished, and when some more get ready the screen is built again, which takes long
 // while the server has much to do. The app gets the finished rows in good time, and the rest
