@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,7 +75,7 @@ func TestBeginningsOfCollections(t *testing.T) {
 		{facet("Drama"), true}, {facet("Western"), true}, {facet("Nothing"), true}, {facet("Opera"), true}, {local("Old", "movie", rl("year", "lte", 1990)), true}, {local("Shows", "show", rl("year", "gte", 1950)), true},
 		{local("Both", "mixed", rl("year", "gte", 1950)), true}, {limited, true}, {few, true}, {unseen, true}, {byHand, true}, {personal, false}, {turning, false},
 	}
-	read := map[int]int64{}
+	read, proven := map[int]int64{}, map[int]int64{}
 	for _, size := range []int{1200, 5000} {
 		ctx := context.Background()
 		db := store.OpenTest(t)
@@ -165,6 +166,31 @@ func TestBeginningsOfCollections(t *testing.T) {
 			}
 			checkSharedRows(t, ctx, svc, viewer, keys)
 		}
+		// The rows of a Home are proven by their first titles, also those of stored collections,
+		// which can have thousands.
+		want := map[core.RatingKey][]core.RatingKey{}
+		var shelves []core.RatingKey
+		for _, key := range keys {
+			if window, _, err := svc.CollectionSelectionRows(ctx, owner, key); err != nil {
+				t.Fatal(err)
+			} else if stored := !strings.HasPrefix(names[key], "Genre ") && !strings.HasPrefix(names[key], "Studio "); stored && told[key] && len(window) > 0 {
+				shelves = append(shelves, key)
+				for _, title := range window[:min(12, len(window))] {
+					want[key] = append(want[key], title.Key)
+				}
+			}
+		}
+		proofs, proof := store.WithQueryStats(reqmemo.With(ctx))
+		_, matched, err := svc.CheckMembersBatch(proofs, owner, shelves, want, 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range shelves {
+			if !matched[key] {
+				t.Errorf("%d titles: the first of %s are not proven", size, names[key])
+			}
+		}
+		proven[size] = proof.Rows()
 		stats, seen := store.WithQueryStats(reqmemo.With(ctx))
 		if _, err := svc.CollectionSelectionWindows(stats, owner, keys[:2], 13); err != nil {
 			t.Fatal(err)
@@ -198,7 +224,10 @@ func TestBeginningsOfCollections(t *testing.T) {
 	if read[5000] > read[1200]+read[1200]/2 {
 		t.Errorf("the beginnings of two genres read %d rows of 1200 titles, and %d of 5000", read[1200], read[5000])
 	}
-	t.Logf("two genres: %v rows", read)
+	if proven[5000] > proven[1200]+proven[1200]/2 {
+		t.Errorf("the rows of a Home are proven with %d rows of 1200 titles, and %d of 5000", proven[1200], proven[5000])
+	}
+	t.Logf("two genres: %v rows, a Home's proof: %v", read, proven)
 }
 
 // checkMemberProofs asks for each collection whether titles from its beginning, from deep

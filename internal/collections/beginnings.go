@@ -231,20 +231,76 @@ func (s *Service) openFirst(ctx context.Context, rows []*specRow, n int) ([]begi
 	return windows, err
 }
 
-// noteTheFirst reads at once what amongTheFirst asks for each of these collections.
-func (s *Service) noteTheFirst(ctx context.Context, user *core.User, rows []*specRow) error {
-	_, err := s.openFirst(ctx, rows, 2*provenMembers)
-	return err
+// provenByTheFirst returns those of the collections whose asked titles are all among the first
+// members that the viewer has. What that takes is read at once for all of them. The others need
+// their whole list: a title has left them, or is further down, or their beginning can't be told.
+func (s *Service) provenByTheFirst(ctx context.Context, user *core.User, rows map[int64]*specRow, keys []core.RatingKey, want map[core.RatingKey][]core.RatingKey, scanLimit int) (map[core.RatingKey]bool, error) {
+	if scanLimit < provenMembers {
+		return nil, nil
+	}
+	type asked struct {
+		key     core.RatingKey
+		row     *specRow
+		section core.MediaType
+	}
+	var asks []asked
+	var first, stored []*specRow
+	for _, key := range keys {
+		base, section := s.collectionSection(ctx, key)
+		if key.IsEphemeral() || base.Kind() != core.KindSmart {
+			continue
+		}
+		row := rows[base.TMDB()]
+		if row == nil || !visible(row, user) || !provable(row, want[key]) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
+			continue
+		}
+		asks = append(asks, asked{key, row, section})
+		if persistedNativeMembers(row) {
+			stored = append(stored, row)
+		}
+	}
+	if len(asks) == 0 {
+		return nil, nil
+	}
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx) // the questions are shared
+	}
+	if err := s.preloadMembers(ctx, stored); err != nil {
+		return nil, err
+	}
+	asks = slices.DeleteFunc(asks, func(a asked) bool {
+		if !persistedNativeMembers(a.row) {
+			return false
+		}
+		// A short list is read whole with the others, and says how many it has.
+		members, err := s.membersFor(ctx, a.row, true)
+		return err != nil || len(members.keys) <= 2*provenMembers
+	})
+	for _, a := range asks {
+		if !slices.Contains(first, a.row) {
+			first = append(first, a.row)
+		}
+	}
+	if len(first) > 1 {
+		if _, err := s.openFirst(ctx, first, 2*provenMembers); err != nil {
+			return nil, err
+		}
+	}
+	proven := make(map[core.RatingKey]bool, len(asks))
+	for _, a := range asks {
+		proven[a.key] = s.amongTheFirst(ctx, a.row, user, a.section, want[a.key])
+	}
+	return proven, nil
 }
 
 func provable(row *specRow, titles []core.RatingKey) bool {
 	_, facet := localFacetSpec(row.spec)
-	return facet && windowed(row.spec) && len(titles) > 0 && len(titles) <= provenMembers
+	return (facet || persistedNativeMembers(row)) && windowed(row.spec) && len(titles) > 0 && len(titles) <= provenMembers
 }
 
 // amongTheFirst reports whether all of these titles are among the first members that the
-// viewer has of a genre, which is where the rows of a page come from. When it says no, only
-// the whole list can tell.
+// viewer has of a collection, which is where the rows of a page come from. When it says no,
+// only the whole list can tell.
 func (s *Service) amongTheFirst(ctx context.Context, row *specRow, user *core.User, section core.MediaType, titles []core.RatingKey) bool {
 	if !provable(row, titles) {
 		return false

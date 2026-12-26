@@ -1843,6 +1843,12 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		}
 		return cols, matched, nil
 	}
+	// A row shows the first titles of its collection. That they are among those is known
+	// without the other thousands that it can have.
+	proven, err := s.provenByTheFirst(ctx, user, rowsByID, uniqueKeys, want, scanLimit)
+	if err != nil {
+		return nil, nil, err
+	}
 	// Load native collection membership and its title facts in sets before
 	// walking individual proofs. Plugin and live specifications retain their
 	// existing per-source serving path.
@@ -1850,7 +1856,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 	persistedIndex := make(map[int64]int)
 	for _, key := range uniqueKeys {
 		base, section := s.collectionSection(ctx, key)
-		if key.IsEphemeral() || base.Kind() != core.KindSmart {
+		if key.IsEphemeral() || base.Kind() != core.KindSmart || proven[key] {
 			continue
 		}
 		row := rowsByID[base.TMDB()]
@@ -1875,7 +1881,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 			var heads []core.RatingKey
 			for _, key := range uniqueKeys {
 				base, section := s.collectionSection(ctx, key)
-				if index, ok := persistedIndex[base.TMDB()]; ok && base.Kind() == core.KindSmart && !key.IsEphemeral() {
+				if index, ok := persistedIndex[base.TMDB()]; ok && base.Kind() == core.KindSmart && !key.IsEphemeral() && !proven[key] {
 					served := s.sectionKeysFor(ctx, batchedKeys[index], section)
 					heads = append(heads, served[:min(len(served), 4)]...)
 				}
@@ -1901,18 +1907,6 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 	seenRegular := map[core.RatingKey]bool{}
 	seenUpcoming := map[core.RatingKey]bool{}
 	missing := core.MissingMembers(ctx)
-	var proven []*specRow
-	for _, key := range uniqueKeys {
-		base, _ := s.collectionSection(ctx, key)
-		if row := rowsByID[base.TMDB()]; row != nil && base.Kind() == core.KindSmart && !key.IsEphemeral() && visible(row, user) && provable(row, want[key]) {
-			proven = append(proven, row)
-		}
-	}
-	if len(proven) > 1 {
-		if err := s.noteTheFirst(ctx, user, proven); err != nil {
-			return nil, nil, err
-		}
-	}
 	for _, key := range uniqueKeys {
 		base, section := s.collectionSection(ctx, key)
 		w := want[key]
@@ -1932,7 +1926,7 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		if row == nil || !visible(row, user) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
 			continue
 		}
-		if len(w) > 0 && s.amongTheFirst(ctx, row, user, section, w) {
+		if proven[key] {
 			// Everybody who asks this way wants to know whether the viewer may see the
 			// collection, and nothing of what else is in it.
 			c, _ := namedCollection(key, row, section)
