@@ -162,6 +162,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 				w.collections.members[key] = true
 			}
 			var made atomic.Int32 // new rows can be made behind while it is read
+			var alone atomic.Int32
 			var behind sync.WaitGroup
 			now := time.Now()
 			start := func() *RowViewService {
@@ -189,6 +190,9 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 						return out, nil
 					},
 					CurrentAvailable: func(_ context.Context, batch []core.Title) []core.Title {
+						if len(batch) == 1 {
+							alone.Add(1)
+						}
 						return slices.DeleteFunc(slices.Clone(batch), func(title core.Title) bool { return w.unavailable[title.Key] })
 					},
 					Situation: func(frontend.RowRequest) core.HomeSituation { return core.HomeSituation{Now: now} },
@@ -252,8 +256,12 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 				tc.change(t, w)
 			}
 			made.Store(0)
+			alone.Store(0)
 			service := start()
 			shown, pending := open(service)
+			if n := alone.Load(); n != 0 {
+				t.Errorf("whether a title can be played was asked for one alone, %d times", n)
+			}
 			if made.Load() != int32(tc.made) && tc.later == 0 || pending != (tc.later > 0) {
 				t.Errorf("made %d times for it, want %d; pending %t", made.Load(), tc.made, pending)
 			}

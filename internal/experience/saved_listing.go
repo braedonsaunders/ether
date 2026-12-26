@@ -352,7 +352,8 @@ func (l *savedListingRuntime) leaveOut(ctx context.Context, viewer *core.User, r
 				key, _ := core.ParseRatingKey(ref.ID)
 				title, there := titles[key]
 				if ref.Kind == string(frontend.RowEntryTitle) && there {
-					holds = visibility.RowTitle(ctx, viewer, &title, listed) && (listed || available[key])
+					// Whether it is available was asked above for all of them at once.
+					holds = (listed || available[key]) && visibility.Playable(ctx, viewer, &title)
 				} else {
 					_, err := l.options.ResolveEntry(ctx, viewer, req.Device, req.Protocol, ref)
 					holds = err == nil
