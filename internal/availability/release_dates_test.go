@@ -1412,7 +1412,10 @@ func TestSavedCopiesAreReadAgain(t *testing.T) {
 			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Group: "GRPB", Languages: []string{"German"}}},
 		"a language in the name and one stated": {
 			core.Release{Name: "Harbor.Lights.2026.French.1080p.WEB-DL.H.264-GRPB", IndexerAudioLanguages: []string{"German"}, Info: core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Languages: []string{"Italian"}}},
-			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Group: "GRPB", Languages: []string{"french", "german"}}},
+			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Group: "GRPB", Languages: []string{"french", "german", "Italian"}}},
+		"a language in the name and one from an add-on": {
+			core.Release{Name: "Harbor.Lights.2026.French.1080p.WEB-DL.H.264-GRPB", Info: core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Languages: []string{"french", "German"}}},
+			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Group: "GRPB", Languages: []string{"french", "German"}}},
 		"a plugin's copy with a plain name": {
 			core.Release{Name: "video file 01", Info: core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Height: 1080}},
 			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Height: 1080}},
@@ -1455,14 +1458,15 @@ func (languageEvaluation) Evaluate(_ context.Context, _ *core.Title, rs []core.R
 	return out, nil
 }
 
-// An open film whose copy is German only by the indexer's word stays open for an owner
+// An open film whose copy is German only by the word of its indexer or add-on stays open for an owner
 // who wants German.
 func TestOpenFilmKeepsTheLanguageItsIndexerStated(t *testing.T) {
-	for _, stated := range []bool{true, false} {
+	for name, stated := range map[string]bool{realHomeCopy: true, "Harbor.Lights.2026.1080p.WEB-DL.H.264-GRPB": false,
+		"Harbor.Lights.2026.French.1080p.WEB-DL.H.264-GRPB": true} { // an add-on states it beside the name's own
 		x, key := filmFixture(t)
 		x.s.d.Validator = &languageValidator{&filmValidator{fakeValidator: x.v}}
 		film := x.cat.titles[key]
-		r := core.Release{ID: "a", Name: realHomeCopy, Indexer: "Fake", NZBURL: "https://secret.invalid/a", PubDate: x.now.AddDate(0, 0, -2),
+		r := core.Release{ID: "a", Name: name, Indexer: "Fake", NZBURL: "https://secret.invalid/a", PubDate: x.now.AddDate(0, 0, -2),
 			Info: core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL}}
 		if stated {
 			r.Info.Languages = []string{"German"}
@@ -1473,7 +1477,7 @@ func TestOpenFilmKeepsTheLanguageItsIndexerStated(t *testing.T) {
 		x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES('other settings',?,'f',1,1,0)`, int64(key))
 		_, closed, err := x.s.evaluateCarriedGates(t.Context(), x.s.discoverySnapshot(), []core.RatingKey{key}, map[core.RatingKey]*core.Title{key: &film})
 		if err != nil || (len(closed) == 0) != stated {
-			t.Errorf("stated German=%v: closed %v, %v", stated, closed, err)
+			t.Errorf("%s, stated German=%v: closed %v, %v", name, stated, closed, err)
 		}
 	}
 }

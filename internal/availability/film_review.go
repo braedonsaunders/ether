@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -95,8 +96,14 @@ func readAgain(t *core.Title, r core.Release) core.Release {
 		r.Info.Seasons, r.Info.Episodes, r.Info.FullSeason = now.Seasons, now.Episodes, now.FullSeason
 	}
 	r.Info.Source, r.Info.Group = cmp.Or(now.Source, r.Info.Source), cmp.Or(now.Group, r.Info.Group)
-	if len(now.Languages) > 0 {
-		r.Info.Languages = releaseparse.MergeStatedAudio(now, r.IndexerAudioLanguages)
+	// An add-on's languages are stored only among those read from the name, so all that
+	// were saved stay behind today's.
+	saved := r.Info.Languages
+	r.Info.Languages = releaseparse.MergeStatedAudio(now, r.IndexerAudioLanguages)
+	for _, language := range saved {
+		if !slices.ContainsFunc(r.Info.Languages, func(have string) bool { return strings.EqualFold(have, language) }) {
+			r.Info.Languages = append(r.Info.Languages, language)
+		}
 	}
 	return r
 }
