@@ -390,11 +390,17 @@ func (s *Service) Reload(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) Run(ctx context.Context) {
+// Run syncs the servers that are due. Until settled closes these are only the ones that were
+// never read, or that somebody asked for.
+func (s *Service) Run(ctx context.Context, settled <-chan struct{}) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
-		if err := s.runDue(ctx); err != nil && ctx.Err() == nil {
+		var dueBefore int64 // 0 marks those (Save, Refresh)
+		if settled == nil {
+			dueBefore = time.Now().Unix()
+		}
+		if err := s.runDue(ctx, dueBefore); err != nil && ctx.Err() == nil {
 			s.log.Warn("sync media servers", "error", err)
 		}
 		select {
@@ -402,12 +408,14 @@ func (s *Service) Run(ctx context.Context) {
 			return
 		case <-tick.C:
 		case <-s.wake:
+		case <-settled:
+			settled = nil
 		}
 	}
 }
 
-func (s *Service) runDue(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, "SELECT id FROM media_servers WHERE next_run<=? ORDER BY next_run,id", time.Now().Unix())
+func (s *Service) runDue(ctx context.Context, dueBefore int64) error {
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM media_servers WHERE next_run<=? ORDER BY next_run,id", dueBefore)
 	if err != nil {
 		return err
 	}

@@ -55,13 +55,20 @@ func (s *Servers) viewerWatchCounts(ctx context.Context, userID int64) (watched,
 
 // Run syncs due mappings until ctx ends or Close. Start it under cluster
 // leadership; the per-mapping lease also serializes overlapping leaders and
-// the owner's Sync now.
-func (s *Servers) Run(ctx context.Context) {
+// the owner's Sync now. Until settled closes these are only the ones that were never read, or
+// that somebody has asked for since.
+func (s *Servers) Run(ctx context.Context, settled <-chan struct{}) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
+	began := s.now().UnixNano()
 	for {
-		s.RunOnce(ctx)
+		if settled == nil {
+			began = 0
+		}
+		s.runOnce(ctx, began)
 		select {
+		case <-settled:
+			settled = nil
 		case <-ctx.Done():
 			return
 		case <-s.closed:
@@ -75,13 +82,16 @@ func (s *Servers) Run(ctx context.Context) {
 // RunOnce syncs up to pmsDuePerTick due mappings and step-aside inventories.
 func (s *Servers) syncEnabled() bool { return s.enabled == nil || s.enabled() }
 
-func (s *Servers) RunOnce(ctx context.Context) {
+func (s *Servers) RunOnce(ctx context.Context) { s.runOnce(ctx, 0) }
+
+// runOnce leaves out what was read before and has been due since before began.
+func (s *Servers) runOnce(ctx context.Context, began int64) {
 	if !s.syncEnabled() {
 		return
 	}
 	now := s.now().UnixNano()
 	rows, err := s.db.QueryContext(ctx, `SELECT server_id,account_id FROM plexwatch_pms_viewer
-		WHERE direction<>0 AND next_run<=? AND next_allowed<=? AND lease<=? ORDER BY next_run LIMIT ?`, now, now, now, pmsDuePerTick)
+		WHERE direction<>0 AND next_run<=? AND next_allowed<=? AND lease<=? AND (next_run>=? OR last_import=0 AND last_send=0) ORDER BY next_run LIMIT ?`, now, now, now, began, pmsDuePerTick)
 	if err != nil {
 		return
 	}
@@ -102,7 +112,7 @@ func (s *Servers) RunOnce(ctx context.Context) {
 			s.log.Info("plex media server sync paused", "server", d.server, "account", d.account, "err", err.Error())
 		}
 	}
-	s.runDueHeld(ctx)
+	s.runDueHeld(ctx, began)
 }
 
 // SyncNow runs every mapping of one server now (and its step-aside inventory

@@ -1498,7 +1498,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		background.run(ctx, "media servers poll", func(ctx context.Context) { a.mediaServers.Poll(ctx, refreshPlex) })
 		background.run(ctx, "media server sync", func(ctx context.Context) {
-			a.cluster.RunAsLeader(ctx, "media server sync", a.afterSnapshot(a.mediaServers.Run))
+			a.cluster.RunAsLeader(ctx, "media server sync", a.afterSnapshot(func(ctx context.Context) { a.mediaServers.Run(ctx, a.settled) }))
 		})
 		background.run(ctx, "media server index", func(ctx context.Context) {
 			a.cluster.RunAsLeader(ctx, "media server index", func(ctx context.Context) { a.mediaServers.RunIndex(ctx, a.plexStepAsideHeld) })
@@ -1506,7 +1506,7 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if a.plexServers != nil {
 		background.run(ctx, "plex media server sync", func(ctx context.Context) {
-			a.cluster.RunAsLeader(ctx, "plex media server sync", a.afterSnapshot(a.plexServers.Run))
+			a.cluster.RunAsLeader(ctx, "plex media server sync", a.afterSnapshot(func(ctx context.Context) { a.plexServers.Run(ctx, a.settled) }))
 		})
 	}
 	background.run(ctx, "simkl delivery", func(ctx context.Context) {
@@ -1527,7 +1527,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.run(ctx, "load sampler", func(ctx context.Context) { a.load.Run(ctx) })
 	background.run(ctx, "cache accounting", func(ctx context.Context) { a.cache.RunAccounting(ctx) })
 	if a.cachefill != nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
-		background.run(ctx, "cachefill", a.afterSnapshot(a.cachefill.Run))
+		background.run(ctx, "cachefill", a.whenSettled(a.cachefill.Run))
 	}
 
 	background.run(ctx, "housekeeping", func(ctx context.Context) { a.housekeeping(ctx) })
@@ -1548,7 +1548,7 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	background.run(ctx, "notification delivery", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "notification delivery", a.notifications.Run) })
 	background.run(ctx, "favorite episode alerts", func(ctx context.Context) {
-		a.cluster.RunAsLeader(ctx, "favorite episode alerts", a.runFavoriteEpisodeAlerts)
+		a.cluster.RunAsLeader(ctx, "favorite episode alerts", a.whenSettled(a.runFavoriteEpisodeAlerts))
 	})
 	background.run(ctx, "viewer push delivery", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "viewer push delivery", a.runViewerPush) })
 	background.run(ctx, "quality profile sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "quality profile sync", a.runQualitySync) })
@@ -1774,6 +1774,9 @@ func (a *App) housekeeping(ctx context.Context) {
 			}
 			if a.pluginsRT != nil && a.pluginsRT.librarySchedules != nil {
 				a.pluginsRT.librarySchedules.check()
+			}
+			if !a.startIsSettled() {
+				continue
 			}
 			err := receiptSweep.pass(ctx, a.cluster.IsLeader(), time.Now, func(ctx context.Context, now time.Time, shard int64) error {
 				// Its two seconds are too short to queue behind the long

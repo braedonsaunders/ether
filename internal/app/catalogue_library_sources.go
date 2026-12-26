@@ -100,14 +100,19 @@ func (a *App) runCatalogueSync(ctx context.Context) {
 	}
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
-	// Beside the copy from before an upgrade only what somebody asks for is
-	// read. What is due again waits for it.
-	for copying := store.UpgradeSnapshotGone(ctx, a.db); copying != nil; {
+	// Beside the copy from before an upgrade, and until the start has settled, only what
+	// was never read, or what somebody asks for, is read. What is due again waits.
+	resting := store.UpgradeSnapshotGone(ctx, a.db)
+	if a.settled != nil && !a.startIsSettled() {
+		resting = a.settled // which waits for that copy too
+		a.refreshCatalogueSources(ctx, true)
+	}
+	for resting != nil {
 		select {
 		case <-ctx.Done():
 			return
-		case <-copying:
-			copying = nil
+		case <-resting:
+			resting = nil
 		case <-a.catalogueWake:
 			a.refreshCatalogueSources(ctx, true)
 		}
