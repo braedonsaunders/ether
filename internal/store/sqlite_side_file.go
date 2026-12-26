@@ -272,18 +272,52 @@ func (s *SQLiteSideFile) Detach() {
 	}
 }
 
-// SQLiteTurnPace paces the turns of one stage of a fill: Step's ChunkRows says
-// how many rows each may take.
-type SQLiteTurnPace struct{ pace chunkPace }
+// SQLiteTurnPace paces the turns of one stage of a fill (Parts).
+type SQLiteTurnPace struct {
+	pace  chunkPace
+	began time.Time
+	now   func() time.Time // a test's clock
+}
 
-func (p *SQLiteTurnPace) Step(step OnlineStep) OnlineStep {
-	return func(ctx context.Context, tx *sql.Tx) (bool, error) {
-		began := time.Now()
-		done, err := step(withChunkPace(ctx, &p.pace), tx)
-		p.pace.observe(time.Since(began))
-		return done, err
+// turnParts is how many parts a turn of Parts is written in.
+const turnParts = 16
+
+// Parts is a step that writes its turn in parts, with a look at the clock after
+// each: the turn ends with the part in which its time is up. The size of a turn
+// comes from how long the last ones took, and that says nothing once something
+// else begins to use the disk: a turn of a size that had just taken a tenth of a
+// second held the writer for five, and every save waited behind it.
+//
+// part writes up to rows rows and reports whether nothing is left. Call
+// Committed when the turn has ended: the commit holds the writer, too.
+func (p *SQLiteTurnPace) Parts(ceiling int, part func(ctx context.Context, tx *sql.Tx, rows int) (done bool, err error)) OnlineStep {
+	return func(ctx context.Context, tx *sql.Tx) (done bool, err error) {
+		if p.now == nil {
+			p.now = time.Now
+		}
+		ctx = withChunkPace(ctx, &p.pace)
+		p.began = p.now()
+		rows := ChunkRows(ctx, ceiling)
+		size := (rows + turnParts - 1) / turnParts
+		written := 0
+		for written < rows && !done {
+			next := min(size, rows-written)
+			if done, err = part(ctx, tx, next); err != nil {
+				return false, err
+			}
+			written += next
+			if p.now().Sub(p.began) >= chunkTarget {
+				break
+			}
+		}
+		p.pace.wrote(written)
+		return done, nil
 	}
 }
+
+// Committed sets the size of the next turn from how long this one held the
+// writer, its commit included.
+func (p *SQLiteTurnPace) Committed() { p.pace.observe(p.now().Sub(p.began)) }
 
 // SQLiteIndexAsTable is index as a table of its own, for a fill to append to in
 // short turns. SQLite builds an index in one statement that holds the writer

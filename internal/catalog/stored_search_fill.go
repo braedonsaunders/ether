@@ -230,10 +230,10 @@ func (f *storedFill) names() func(context.Context) (bool, error) {
 	last := core.RatingKey(0)
 	return func(ctx context.Context) (done bool, err error) {
 		err = store.RunChunkTx(ctx, f.db, func(tx *sql.Tx) error {
-			done, err = pace.Step(func(ctx context.Context, tx *sql.Tx) (bool, error) {
+			done, err = pace.Parts(fillTitleBatch, func(ctx context.Context, tx *sql.Tx, titles int) (bool, error) {
 				var high core.RatingKey
 				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(key),0) FROM (SELECT key FROM catalog_titles WHERE key>? AND key<=? ORDER BY key LIMIT ?)`,
-					last, f.through, store.ChunkRows(ctx, fillTitleBatch)).Scan(&high); err != nil || high == 0 {
+					last, f.through, titles).Scan(&high); err != nil || high == 0 {
 					return high == 0, err
 				}
 				for _, statement := range []string{f.c.sqliteBatchLexemeInsert(), storedFranchiseMembers} {
@@ -246,6 +246,9 @@ func (f *storedFill) names() func(context.Context) (bool, error) {
 			})(ctx, tx)
 			return err
 		})
+		if err == nil {
+			pace.Committed()
+		}
 		return done, err
 	}
 }
@@ -311,8 +314,8 @@ func (f *storedFill) append() func(context.Context) (bool, error) {
 				return false, err
 			}
 		}
-		done, err := f.side.Turn(ctx, pace.Step(func(ctx context.Context, tx *sql.Tx) (bool, error) {
-			high := last + int64(store.ChunkRows(ctx, fillAppendBatch))
+		done, err := f.side.Turn(ctx, pace.Parts(fillAppendBatch, func(ctx context.Context, tx *sql.Tx, rows int) (bool, error) {
+			high := last + int64(rows)
 			if _, err := tx.ExecContext(ctx, "INSERT INTO "+table.into+"("+table.columns+") SELECT "+table.columns+
 				" FROM side."+table.from+" WHERE rowid>? AND rowid<=? ORDER BY rowid", last, high); err != nil {
 				return false, err
@@ -320,6 +323,9 @@ func (f *storedFill) append() func(context.Context) (bool, error) {
 			last = high
 			return last >= total, nil
 		}))
+		if err == nil {
+			pace.Committed()
+		}
 		if err != nil || !done {
 			return false, err
 		}
@@ -376,22 +382,35 @@ func renameInPlace(ctx context.Context, tx *sql.Tx, script string) (err error) {
 // rebuilds its rows when the turn commits (drainSQLiteSearchQueue).
 func (f *storedFill) finish() func(context.Context) (bool, error) {
 	const batch = "SELECT kind,key FROM " + fillChanged + " ORDER BY kind,key LIMIT ?"
+	var pace store.SQLiteTurnPace
 	return func(ctx context.Context) (done bool, err error) {
 		err = store.RunChunkTx(ctx, f.db, func(tx *sql.Tx) error {
-			queued, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_pending(kind,key) SELECT kind,key FROM (`+batch+
-				`) WHERE true ON CONFLICT(kind,key) DO UPDATE SET key=excluded.key`, storedLexiconBatch)
-			if err != nil {
+			rebuilds := false
+			done, err = pace.Parts(storedLexiconBatch, func(ctx context.Context, tx *sql.Tx, keys int) (bool, error) {
+				queued, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_pending(kind,key) SELECT kind,key FROM (`+batch+
+					`) WHERE true ON CONFLICT(kind,key) DO UPDATE SET key=excluded.key`, keys)
+				if err != nil {
+					return false, err
+				}
+				if n, err := queued.RowsAffected(); err != nil || n != 0 {
+					rebuilds = true
+					_, err := tx.ExecContext(ctx, `DELETE FROM `+fillChanged+` WHERE (kind,key) IN (`+batch+`)`, keys)
+					return false, err
+				}
+				return true, nil
+			})(ctx, tx)
+			// The turn that ends the fill has nothing of it left to rebuild.
+			if done = done && !rebuilds; err != nil || !done {
 				return err
 			}
-			if n, err := queued.RowsAffected(); err != nil || n != 0 {
-				_, err := tx.ExecContext(ctx, `DELETE FROM `+fillChanged+` WHERE (kind,key) IN (`+batch+`)`, storedLexiconBatch)
-				return err
-			}
-			done = true
 			_, err = tx.ExecContext(ctx, `DROP TABLE `+fillChanged+`;
 UPDATE catalog_search_lexicon_progress SET last_key=(SELECT COALESCE(MAX(key),0) FROM catalog_titles),pending=0 WHERE id=1`)
 			return err
 		})
+		if err == nil {
+			// What was queued is rebuilt in the commit, so that is what a turn costs.
+			pace.Committed()
+		}
 		return done && err == nil, err
 	}
 }

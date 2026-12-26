@@ -90,6 +90,14 @@ func ChunkPhaseRows(ctx context.Context, phase string, ceiling int) int {
 	return rows
 }
 
+// wrote says how many rows the running chunk has written, where it stopped short
+// of its limit.
+func (p *chunkPace) wrote(rows int) {
+	p.mu.Lock()
+	p.asked = rows
+	p.mu.Unlock()
+}
+
 // observe sets the next chunk's limit from how long the last one held on.
 func (p *chunkPace) observe(held time.Duration) {
 	if p == nil {
