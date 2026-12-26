@@ -44,18 +44,18 @@ func belongsTo(t *core.Title, others []core.Title, c FilmCopy, now time.Time) bo
 // likelier compares two films whose names both fit a copy. The first thing that
 // tells them apart decides; when nothing does, the copy is neither's.
 func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time) bool {
+	if a, b := sameWords(info.Title, t), sameWords(info.Title, o); a != b {
+		return a
+	}
+	if a, b := info.Year == t.Year, info.Year == o.Year; info.Year > 0 && a != b {
+		return a
+	}
 	// Nobody has a copy more than a day before anybody could see the film.
 	possible := func(t *core.Title) bool {
 		first := firstDay(t)
 		return c.Posted.IsZero() || first.IsZero() || !c.Posted.Before(first.Add(-moviePublicationGrace))
 	}
 	if a, b := possible(t), possible(o); a != b {
-		return a
-	}
-	if a, b := sameWords(info.Title, t), sameWords(info.Title, o); a != b {
-		return a
-	}
-	if a, b := info.Year == t.Year, info.Year == o.Year; info.Year > 0 && a != b {
 		return a
 	}
 	if m := c.Media; m != nil && !m.Estimated && !m.DurationEstimated && m.Duration > 0 && t.Runtime > 0 && o.Runtime > 0 {

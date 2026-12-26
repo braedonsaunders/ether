@@ -967,6 +967,13 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			judgeCtx = core.WithLocalResponse(parent)
 		}
 		accepted, reason, e := s.d.Validator.FeedCandidate(judgeCtx, t, r)
+		if e != nil && film && parent.Err() == nil {
+			// One film that can't be judged now doesn't hold up the others.
+			if err := s.deferObservation(parent, q, policy, now+3600); err != nil {
+				return false, err
+			}
+			continue
+		}
 		if e != nil {
 			return false, e
 		}
