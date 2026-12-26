@@ -125,7 +125,7 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 				return nil
 			}
 		}
-		s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err, "decision", "implicit")
+		s.log.Info("start playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err, "decision", "implicit")
 		s.writeStartErr(w, r, pr, err)
 		return nil
 	}

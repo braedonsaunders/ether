@@ -81,6 +81,19 @@ func (s *Server) playbackMessageFor(pr *Request, err error) string {
 	return message
 }
 
+// logReason is playbackMessage for the owner's log. It names the switch that refused the
+// conversion, asking the viewer's own one as the refusal did.
+func (s *Server) logReason(pr *Request, err error) string {
+	message := playbackMessage(err)
+	if message != msgVideoTranscodingOff {
+		return message
+	}
+	if pr != nil && frontend.VideoTranscodingOffMessage(s.policy(), pr.User) == frontend.MsgViewerVideoTranscodingOff {
+		return "This device needs video conversion, which is turned off for this viewer."
+	}
+	return "This device needs video conversion, which is turned off on this server."
+}
+
 func playbackMessage(err error) string {
 	if msg := frontend.PlaybackWithoutConversionMessage(err); msg != "" {
 		return msg
@@ -134,7 +147,7 @@ func (s *Server) writeStartErr(w http.ResponseWriter, r *http.Request, pr *Reque
 		return
 	}
 	if !frontend.PlaybackSourceCoolingDown(err) {
-		s.log.Warn("playback start failed", "reason", playbackMessage(err), "err", err)
+		s.log.Warn("playback start failed", "reason", s.logReason(pr, err), "err", err)
 	}
 	if pr != nil && pr.User != nil {
 		s.setTermination(trackID(pr.User.ID, pr.ClientID, pr.SessionID), s.playbackMessageFor(pr, err))
@@ -1975,7 +1988,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		if frontend.WritePlaybackPending(w, err, notificationLanguage(r)) {
 			return
 		}
-		s.log.Warn("playback decision failed before admission", "client", pr.ClientID, "user", pr.User.Username, "reason", playbackMessage(err), "err", err)
+		s.log.Warn("playback decision failed before admission", "client", pr.ClientID, "user", pr.User.Username, "reason", s.logReason(pr, err), "err", err)
 		p, _ := s.parsePlayRequest(r)
 		s.writeDecisionFailure(w, r, requestCtx, pr, t, err, p)
 		return
@@ -2049,7 +2062,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !frontend.PlaybackSourceCoolingDown(err) {
-			s.log.Warn("playback decision failed", "client", pr.ClientID, "key", p.key, "user", pr.User.Username, "reason", playbackMessage(err), "err", err)
+			s.log.Warn("playback decision failed", "client", pr.ClientID, "key", p.key, "user", pr.User.Username, "reason", s.logReason(pr, err), "err", err)
 		}
 		s.writeDecisionFailure(w, r, requestCtx, pr, t, err, p)
 		return
@@ -3082,7 +3095,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	// below; only a completed source failure should short-circuit start.
 	if err, failed := s.transcodes.takeFailure(p.sessionID, pr.User.ID, p.key, s.now()); failed && !errors.Is(err, frontend.ErrPrepareSlow) && !errors.Is(err, frontend.ErrPreparing) && !errors.Is(err, frontend.ErrJobsBusy) {
 		if !frontend.PlaybackSourceCoolingDown(err) {
-			s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err, "decision", "remembered")
+			s.log.Info("start playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err, "decision", "remembered")
 		}
 		s.writeStartErr(w, r, pr, err)
 		return
@@ -3176,7 +3189,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			if !frontend.PlaybackSourceCoolingDown(err) {
-				s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err)
+				s.log.Info("start playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err)
 			}
 			s.writeStartErr(w, r, pr, err)
 			return
@@ -4901,7 +4914,7 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			if !frontend.PlaybackSourceCoolingDown(err) {
-				s.log.Info("direct play failed", "key", key, "reason", playbackMessage(err), "err", err)
+				s.log.Info("direct play failed", "key", key, "reason", s.logReason(pr, err), "err", err)
 			}
 			s.writePartErr(w, r, pr, err)
 			return
