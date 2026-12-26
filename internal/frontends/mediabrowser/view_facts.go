@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,14 @@ type viewFactGen struct {
 	libraries    uint64
 	kindSync     uint64
 	availability uint64
+	rights       viewFactRights
+}
+
+// viewFactRights is what says which titles a viewer may see, beside the limits in
+// the key. A number from before a change of it is not shown again, nor for a while.
+type viewFactRights struct {
+	libraries, accounts, grants, safety, config uint64
+	rules                                       string
 }
 
 type viewFact struct {
@@ -104,7 +113,7 @@ func (i *instance) promptLibraryCount(ctx context.Context, viewer *frontend.View
 	if i == nil || viewer == nil || i.host.Experience == nil {
 		return 0, false
 	}
-	key, gen, cacheable := i.viewFactKey(viewer, viewID)
+	key, gen, cacheable := i.viewFactKey(ctx, viewer, viewID)
 	if !cacheable || frontend.SmallHostHomeRead(ctx) {
 		return i.cachedLibraryCount(ctx, viewer, viewID)
 	}
@@ -139,10 +148,69 @@ func (i *instance) promptLibraryCount(ctx context.Context, viewer *frontend.View
 		}
 		last, known = count.fact, true
 	}
-	if known && last.gen.libraries == gen.libraries {
+	if known && last.gen.rights == gen.rights && last.gen.libraries == gen.libraries {
 		return last.count, true
 	}
 	return 0, false
+}
+
+// libraryTotal is the total of a page of a whole library. Where no total of the
+// viewer's titles is kept, as for a share with labels or ratings of its own, a page
+// counts no further than some hundred titles beyond its end, and an app that trusts
+// the first total never shows the rest. The library's own number stands there instead.
+func (i *instance) libraryTotal(ctx context.Context, viewer *frontend.Viewer, viewID string, q frontend.ItemQuery, page frontend.Page) int {
+	if page.TotalExact || !i.wholeLibrary(ctx, viewer, viewID, q) {
+		return page.Total
+	}
+	end := max(q.Offset, 0) + len(page.Items)
+	if len(page.Items) > 0 && len(page.Items) < q.Limit && page.Total <= end {
+		return page.Total // the last page knows it
+	}
+	count, ok := i.promptLibraryCount(ctx, viewer, viewID)
+	if !ok {
+		return page.Total
+	}
+	return max(count, page.Total)
+}
+
+// wholeLibrary reports a list of all films or series of a library, in any order. A
+// condition that is added to the query later is a filter until it is named here.
+func (i *instance) wholeLibrary(ctx context.Context, viewer *frontend.Viewer, viewID string, q frontend.ItemQuery) bool {
+	views, err := i.host.Experience.Views(ctx, viewer)
+	if err != nil {
+		return false
+	}
+	at := slices.IndexFunc(views, func(view frontend.View) bool { return view.ID == viewID })
+	if at < 0 || views[at].PluginID != "" || views[at].KindKey != "" {
+		return false
+	}
+	films, series := slices.Contains(q.Types, frontend.TypeMovie), slices.Contains(q.Types, frontend.TypeShow)
+	for _, typ := range q.Types {
+		if typ != frontend.TypeMovie && typ != frontend.TypeShow {
+			return false
+		}
+	}
+	switch views[at].Type {
+	case frontend.TypeMovie:
+		if len(q.Types) > 0 && !films {
+			return false
+		}
+	case frontend.TypeShow:
+		// Without a type a recursive list has the seasons and episodes, too.
+		if !series && (len(q.Types) > 0 || q.Recursive) {
+			return false
+		}
+	case "":
+		if !(films && series) && (len(q.Types) > 0 || q.Recursive) {
+			return false
+		}
+	default:
+		return false
+	}
+	q.Types, q.Recursive, q.Offset, q.Limit = nil, false, 0, 0
+	q.Sort, q.Desc, q.SeriesTitleSort, q.EpisodeTitleTieBreak, q.PersonalRankSort = "", false, false, false, false
+	q.MediaBrowserTypes, q.IndexedOnly, q.SeekOnly = false, false, false
+	return reflect.DeepEqual(q, frontend.ItemQuery{})
 }
 
 func (i *instance) useViewFact(ctx context.Context, fact viewFact) int {
@@ -259,7 +327,7 @@ func (i *instance) countInPlace(ctx context.Context, count *viewCount, viewer *f
 			return false
 		}
 	}
-	_, gen, _ := i.viewFactKey(viewer, viewID)
+	_, gen, _ := i.viewFactKey(attempt, viewer, viewID)
 	read, expiry := i.host.TrackScopedBrowseExpiry(frontend.WithCountBehindPage(attempt, func() bool { return count.waiting.Load() > 0 }))
 	fact, ok := i.readLibraryCount(read, viewer, viewID, gen, expiry)
 	fact.keep = ok && responseexpiry.Valid(fact.until, i.host.BrowseClock()) && fact.checks.Valid(read)
@@ -307,7 +375,7 @@ func (i *instance) cachedLibraryCount(ctx context.Context, viewer *frontend.View
 	if i == nil || viewer == nil || i.host.Experience == nil {
 		return 0, false
 	}
-	key, gen, cacheable := i.viewFactKey(viewer, viewID)
+	key, gen, cacheable := i.viewFactKey(ctx, viewer, viewID)
 	cachedOnly := frontend.SmallHostHomeRead(ctx)
 	if cacheable {
 		if fact, hit := i.views.get(key); hit && fact.gen == gen &&
@@ -362,12 +430,26 @@ func (c *viewFactCache) storeLocked(key viewFactKey, fact viewFact) {
 	c.m[key] = fact
 }
 
-func (i *instance) viewFactKey(viewer *frontend.Viewer, viewID string) (viewFactKey, viewFactGen, bool) {
+func (i *instance) viewFactKey(ctx context.Context, viewer *frontend.Viewer, viewID string) (viewFactKey, viewFactGen, bool) {
 	if i.host.PageFreshness == nil || viewer == nil {
+		return viewFactKey{}, viewFactGen{}, false
+	}
+	rules, err := reqmemo.Do(ctx, fmt.Sprintf("mediabrowser:viewer-rules:%d", viewer.ID), func() (string, error) {
+		source, ok := i.host.Experience.(interface {
+			HomeRevision(context.Context, *frontend.Viewer) (frontend.HomeRevision, bool, error)
+		})
+		if !ok {
+			return "", nil
+		}
+		revision, _, err := source.HomeRevision(ctx, viewer)
+		return revision.ViewerVisibility + "|" + revision.ViewerHidden, err
+	})
+	if err != nil {
 		return viewFactKey{}, viewFactGen{}, false
 	}
 	sections := append([]frontend.LibraryID(nil), viewer.AllowedLibraries...)
 	slices.Sort(sections)
 	f := i.host.PageFreshness()
-	return viewFactKey{viewer: viewer.ID, view: viewID, rating: viewer.MaxContentRating, sections: fmt.Sprint(sections)}, viewFactGen{catalog: f.Catalog, libraries: f.Libraries, kindSync: f.KindSync, availability: f.Availability}, true
+	return viewFactKey{viewer: viewer.ID, view: viewID, rating: viewer.MaxContentRating, sections: fmt.Sprint(sections)}, viewFactGen{catalog: f.Catalog, libraries: f.Libraries, kindSync: f.KindSync, availability: f.Availability,
+		rights: viewFactRights{libraries: f.LibraryRights, accounts: f.AccountAccess, grants: f.Grants, safety: f.Safety, config: f.Config, rules: rules}}, true
 }

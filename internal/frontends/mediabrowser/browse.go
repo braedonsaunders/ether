@@ -1944,6 +1944,9 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		page, err = i.host.Experience.LibraryItems(ctx, v, device(r), ids.Decimal(id), pq)
+		if err == nil && !pq.NoTotal {
+			page.Total = i.libraryTotal(ctx, v, ids.Decimal(id), pq, page)
+		}
 		if random && err == nil && len(page.Items) > 1 {
 			shuffled := append([]frontend.Title(nil), page.Items...)
 			rand.Shuffle(len(shuffled), func(a, b int) { shuffled[a], shuffled[b] = shuffled[b], shuffled[a] })
