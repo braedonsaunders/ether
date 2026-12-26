@@ -1623,14 +1623,13 @@ type swapRegistry struct {
 	// kept is what of them is on disk; keptRead that it was looked for.
 	kept     keptIndexStats
 	keptRead bool
-	// putOff is when a build first waited for viewers (putOffForViewers), and
-	// putOffIndex and putOffSeen which one did last, and when.
-	putOff, putOffSeen time.Time
-	putOffIndex        string
 	// savesPutOff is when an index first waited for a quiet moment (putOffForSaves),
-	// longBuilt when the last long build ended and longHeld how long it held the writer.
-	savesPutOff, longBuilt time.Time
-	longHeld               time.Duration
+	// savesAsked when the last one asked, longBuilt when the last long build ended and
+	// longHeld how long it held the writer.
+	savesPutOff, savesAsked, longBuilt time.Time
+	longHeld                           time.Duration
+	// viewersIndex is the index that waits now because somebody watches.
+	viewersIndex string
 	// built are the indexes this process built one by one.
 	built map[string]bool
 	// progress is when a swap last took a turn.

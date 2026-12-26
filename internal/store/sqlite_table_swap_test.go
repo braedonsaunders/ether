@@ -1167,36 +1167,6 @@ func TestSwapOnlyWhenABuildWouldHoldTheWriter(t *testing.T) {
 	}
 }
 
-// A long build waits while somebody is watching, but not for ever, and a short
-// one does not.
-func TestLongIndexBuildsWaitForViewers(t *testing.T) {
-	g := &writeGate{}
-	start := time.Now()
-	if g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
-		t.Fatal("waits although nobody can tell who is watching")
-	}
-	watching := true
-	hook := func() bool { return watching }
-	g.watching.Store(&hook)
-	if g.putOffForViewers("", "titles", "an_index", 100_000, start) {
-		t.Error("a short build waits")
-	}
-	g.noteIndexHold("titles", 1_000_000, 2*time.Second)
-	for after, want := range map[time.Duration]bool{0: true, viewersWait - time.Minute: true, viewersWait: false, 2 * viewersWait: false} {
-		if after == 0 && !g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
-			t.Error("a long build does not wait for viewers")
-		}
-		g.swaps.putOff = start
-		if got := g.putOffForViewers("", "titles", "an_index", 4_000_000, start.Add(after)); got != want {
-			t.Errorf("after %s: waits %t", after, got)
-		}
-	}
-	watching = false
-	if g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
-		t.Error("waits although nobody is watching")
-	}
-}
-
 // A build that holds the writer for some seconds waits until nobody has saved
 // anything for a while, each index for some minutes only. A quick one doesn't.
 func TestIndexBuildsWaitForAQuietMoment(t *testing.T) {
@@ -1228,6 +1198,13 @@ func TestIndexBuildsWaitForAQuietMoment(t *testing.T) {
 	g.watching.Store(&watching)
 	if !g.putOffForSaves("titles", "first", 4_000_000, now) {
 		t.Error("doesn't wait although somebody watches")
+	}
+	// The console says so, and until when at the latest.
+	if index, until := g.waitingForViewers(now); index != "first" || !until.Equal(now.Add(savesWait)) {
+		t.Errorf("%q waits until %s", index, until)
+	}
+	if index, _ := g.waitingForViewers(now.Add(savesWait)); index != "" {
+		t.Errorf("%q still waits", index)
 	}
 }
 
@@ -1266,6 +1243,12 @@ func TestLongIndexBuildsShareTheirWait(t *testing.T) {
 	g.swaps.longHeld = 3 * time.Second
 	if !g.putOffForSaves("titles", "last", 4_000_000, now.Add(savesRest-time.Second)) || g.putOffForSaves("titles", "last", 4_000_000, now.Add(savesRest)) {
 		t.Error("the rest after a short build is not a minute")
+	}
+	// The builds of weeks later have a wait of their own.
+	later := now.Add(savesRest + 21*24*time.Hour)
+	if !g.putOffForSaves("titles", "weeks later", 4_000_000, later) || !g.putOffForSaves("titles", "weeks later", 4_000_000, later.Add(savesWait-time.Second)) ||
+		g.putOffForSaves("titles", "weeks later", 4_000_000, later.Add(savesWait)) {
+		t.Error("a build weeks later doesn't wait ten minutes for a quiet moment")
 	}
 }
 

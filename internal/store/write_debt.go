@@ -149,17 +149,19 @@ func (g *writeGate) payDebt(ctx context.Context, db *sql.DB) (left int, err erro
 func (g *writeGate) lookDebt(ctx context.Context, db *sql.DB, copy bool) (pages int, price time.Duration, ok bool) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return 0, 0, false
+		return debtUnknown, 0, false
 	}
 	defer conn.Close()
 	if copy {
 		if _, _, _, err := walCheckpoint(ctx, conn, "PASSIVE"); err != nil {
-			return 0, 0, false
+			return debtUnknown, 0, false
 		}
 		g.syncCopied()
 	}
-	pages, price, err = g.debt(ctx, conn)
-	return pages, price, err == nil
+	if pages, price, err = g.debt(ctx, conn); err != nil {
+		return debtUnknown, 0, false
+	}
+	return pages, price, true
 }
 
 // sayDebt tells once in a while that chunks go on although the disk is behind.

@@ -318,7 +318,7 @@ func buildIndexTurnIf(ctx context.Context, db *sql.DB, index SQLiteIndex, wanted
 		if stats, err = gate.indexStats(ctx, db, table, index); err != nil {
 			return false, false, fmt.Errorf("statistics before building %s: %w", index.Name, err)
 		}
-		if gate.putOffForViewers(databaseFile(ctx, db), table, index.Name, rows, time.Now()) || gate.putOffForSaves(table, index.Name, rows, time.Now()) {
+		if gate.putOffForSaves(table, index.Name, rows, time.Now()) {
 			return false, false, errOnlinePutOff
 		}
 		if rows, err = preReadIndexTable(ctx, db, table, shape); err != nil {
@@ -398,14 +398,8 @@ const longestIndexHold = 10 * time.Minute
 // broken off, so none of them fails while one runs.
 const indexBuildQueue = 6 * longestIndexHold
 
-// A build that holds the writer for longer than viewersHold waits while somebody
-// is watching, since what they save would wait for it. It looks again every
-// viewersPoll, and stops waiting viewersWait after the first time: on a server
-// where somebody always watches it would never come.
 const (
-	viewersHold = 5 * time.Second
 	viewersPoll = 30 * time.Second
-	viewersWait = 6 * time.Hour
 	// unmeasuredHold is what a build is taken to hold per row until one on the
 	// table was measured.
 	unmeasuredHold = 2 * time.Microsecond
@@ -423,6 +417,9 @@ const (
 	savesWait  = 10 * time.Minute
 	savesRest  = time.Minute
 	savesShare = 10
+	// savesAnew is how long after the last such build the next ones have a wait of
+	// their own again.
+	savesAnew = time.Hour
 	// savesFirst is how long any build waits for what somebody has saved and is
 	// still only in memory, so that no two builds follow each other over it.
 	savesFirst = 10 * time.Second
@@ -463,25 +460,36 @@ func (g *writeGate) putOffForSaves(table, index string, rows int64, now time.Tim
 	if g == nil || !g.peopleBusy(now) {
 		return false
 	}
+	watching := g.somebodyWatches()
 	g.swaps.mu.Lock()
 	defer g.swaps.mu.Unlock()
 	if g.swaps.holdOf(table, rows) <= savesHold {
 		return false
 	}
 	r := &g.swaps
-	if r.savesPutOff.IsZero() {
+	if r.savesPutOff.IsZero() || now.Sub(r.savesAsked) > savesAnew {
 		r.savesPutOff = now
 		storeLog().Info("store: an index build waits for a quiet moment", "index", index, "table", table, "rows", rows, "all_of_them_at_most", savesWait)
 	}
+	r.savesAsked = now
+	r.viewersIndex = ""
 	if now.Sub(r.savesPutOff) < savesWait {
+		if watching {
+			r.viewersIndex = index
+		}
 		return true
 	}
 	return now.Sub(r.longBuilt) < max(savesRest, savesShare*r.longHeld)
 }
 
+func (g *writeGate) somebodyWatches() bool {
+	watching := g.watching.Load()
+	return watching != nil && (*watching)()
+}
+
 // peopleBusy reports whether somebody watches, or saved something a moment ago.
 func (g *writeGate) peopleBusy(now time.Time) bool {
-	if watching := g.watching.Load(); watching != nil && (*watching)() {
+	if g.somebodyWatches() {
 		return true
 	}
 	saves := g.saves.Load()
@@ -531,42 +539,11 @@ func SetViewers(ctx context.Context, db *sql.DB, watching func() bool) {
 func (g *writeGate) waitingForViewers(now time.Time) (index string, until time.Time) {
 	g.swaps.mu.Lock()
 	defer g.swaps.mu.Unlock()
-	if g.swaps.putOffIndex == "" || g.swaps.built[g.swaps.putOffIndex] || now.Sub(g.swaps.putOffSeen) > 3*viewersPoll {
+	until = g.swaps.savesPutOff.Add(savesWait)
+	if g.swaps.viewersIndex == "" || g.swaps.built[g.swaps.viewersIndex] || now.Sub(g.swaps.savesAsked) > 3*viewersPoll || !now.Before(until) {
 		return "", time.Time{}
 	}
-	return g.swaps.putOffIndex, g.swaps.putOff.Add(viewersWait)
-}
-
-// putOffForViewers reports whether a build on table, which has rows rows, waits
-// for people to finish watching.
-func (g *writeGate) putOffForViewers(path, table, index string, rows int64, now time.Time) bool {
-	if g == nil {
-		return false
-	}
-	watching := g.watching.Load()
-	if watching == nil || !(*watching)() {
-		return false
-	}
-	g.swaps.mu.Lock()
-	defer g.swaps.mu.Unlock()
-	if g.swaps.holdOf(table, rows) <= viewersHold {
-		return false
-	}
-	if g.swaps.putOff.IsZero() {
-		if g.swaps.putOff = g.swaps.kept.PutOff; g.swaps.putOff.IsZero() {
-			g.swaps.putOff = now
-		}
-		if path != "" {
-			g.swaps.kept.PutOff = g.swaps.putOff
-			writeKeptIndexStats(path, g.swaps.kept)
-		}
-		storeLog().Info("store: index builds wait until nobody is watching", "index", index, "table", table, "rows", rows, "at_most", viewersWait)
-	}
-	if now.Sub(g.swaps.putOff) >= viewersWait {
-		return false
-	}
-	g.swaps.putOffIndex, g.swaps.putOffSeen = index, now
-	return true
+	return g.swaps.viewersIndex, until
 }
 
 // noteIndexHold records how long a build on table held the writer per row, on
