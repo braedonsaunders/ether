@@ -17,7 +17,7 @@ func init() {
 }
 
 // PlaybackBreakInput binds playout observations to the same immutable release
-// key as pre-air analysis, without performing source reads or resolving media.
+// key, without performing source reads or resolving media.
 func PlaybackBreakInput(ps *core.PlaySession) BreakInput {
 	if ps == nil || ps.Source == nil {
 		return BreakInput{}
@@ -37,8 +37,7 @@ func PlaybackBreakInput(ps *core.PlaySession) BreakInput {
 // BreakTap samples already decoded limited-range Y and signed little-endian PCM.
 // It performs no I/O, buffering of media or extra decode.
 // Every frame samples <=2304 luma values plus its cheap audio RMS envelope.
-// Only verified positive points survive a partial viewing; no empty full-scan
-// cache entry is created from a tune, seek or interrupted programme.
+// Only verified positive points survive a partial viewing.
 type BreakTap struct {
 	signals                  breakSignals
 	blackStart, silenceStart time.Duration
@@ -103,9 +102,8 @@ func (t *BreakTap) Points() []BreakPoint {
 	return combineBreakSignals(signals, t.duration)
 }
 
-// ObservePoints merges verified facts from partial playout into a separate
-// release cache. It never represents a partial/empty viewing as a full scan.
-func (a *BreakAnalyzer) ObservePoints(ctx context.Context, in BreakInput, points []BreakPoint) error {
+// ObservePoints merges what one airing showed with what earlier ones did.
+func (a *BreakStore) ObservePoints(ctx context.Context, in BreakInput, points []BreakPoint) error {
 	if in.Revision == "" || in.ReleaseKey == "" || in.Info.Estimated || in.Info.Duration <= 0 || len(points) == 0 {
 		return nil
 	}
@@ -138,44 +136,28 @@ func (a *BreakAnalyzer) ObservePoints(ctx context.Context, in BreakInput, points
 	return tx.Commit()
 }
 
-// CachedBreakPoints returns only locally stored positive evidence; no resolve,
-// probe or decode. Full analyses and partial playout facts reinforce each other.
-func (a *BreakAnalyzer) CachedBreakPoints(ctx context.Context, in BreakInput) ([]BreakPoint, error) {
-	points, _, _, err := a.cachedBreakFacts(ctx, in)
-	return points, err
-}
-func (a *BreakAnalyzer) cachedBreakFacts(ctx context.Context, in BreakInput) ([]BreakPoint, bool, bool, error) {
-	rows, err := a.DB.QueryContext(ctx, `SELECT points,1 FROM markers_breaks_cache WHERE release_key=? AND version=? AND duration_ms=? UNION ALL SELECT points,0 FROM markers_breaks_observed WHERE release_key=? AND version=? AND duration_ms=?`, in.ReleaseKey, breakVersion, in.Info.Duration.Milliseconds(), in.ReleaseKey, breakVersion, in.Info.Duration.Milliseconds())
+// CachedBreakPoints returns what is known of a release: from its airings, and from the
+// analyses that earlier versions made.
+func (a *BreakStore) CachedBreakPoints(ctx context.Context, in BreakInput) ([]BreakPoint, error) {
+	rows, err := a.DB.QueryContext(ctx, `SELECT points FROM markers_breaks_cache WHERE release_key=? AND version=? AND duration_ms=? UNION ALL SELECT points FROM markers_breaks_observed WHERE release_key=? AND version=? AND duration_ms=?`, in.ReleaseKey, breakVersion, in.Info.Duration.Milliseconds(), in.ReleaseKey, breakVersion, in.Info.Duration.Milliseconds())
 	if err != nil {
-		return nil, false, false, err
+		return nil, err
 	}
 	defer rows.Close()
 	var points []BreakPoint
-	full, found := false, false
 	for rows.Next() {
 		var raw string
-		var complete int
-		if err = rows.Scan(&raw, &complete); err != nil {
-			return nil, false, false, err
+		if err = rows.Scan(&raw); err != nil {
+			return nil, err
 		}
 		var saved []BreakPoint
 		if err = json.Unmarshal([]byte(raw), &saved); err != nil {
-			return nil, false, false, err
-		}
-		if complete == 1 {
-			full = true
-			found = true
-		}
-		if len(saved) > 0 {
-			found = true
+			return nil, err
 		}
 		points = append(points, saved...)
 	}
 	if err = rows.Err(); err != nil {
-		return nil, false, false, err
+		return nil, err
 	}
-	if found && !full {
-		points = append(points, ChapterBreaks(in.Info)...)
-	}
-	return normalizeBreakPoints(points, in.Info.Duration.Milliseconds()), found, full, nil
+	return normalizeBreakPoints(points, in.Info.Duration.Milliseconds()), nil
 }

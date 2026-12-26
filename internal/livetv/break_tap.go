@@ -43,7 +43,7 @@ func (d *breakTapDecoder) Close() error {
 	d.once.Do(func() {
 		d.mu.Lock()
 		d.closed = true
-		points := d.tap.Points()
+		points := append(d.tap.Points(), markers.ChapterBreaks(d.input.Info)...)
 		d.mu.Unlock()
 		if len(points) > 0 {
 			select {
@@ -57,8 +57,8 @@ func (d *breakTapDecoder) Close() error {
 func (s *Service) storeBreakObservation(observed breakObservation) {
 	ctx, cancel := context.WithTimeout(s.serviceContext(), 5*time.Second)
 	defer cancel()
-	if s.o.BreakAnalyzer.ObservePoints(ctx, observed.input, observed.points) == nil {
-		merged, err := s.o.BreakAnalyzer.CachedBreakPoints(ctx, observed.input)
+	if s.o.BreakPoints.ObservePoints(ctx, observed.input, observed.points) == nil {
+		merged, err := s.o.BreakPoints.CachedBreakPoints(ctx, observed.input)
 		if err != nil {
 			return
 		}

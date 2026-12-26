@@ -1,51 +1,17 @@
 package livetv
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/markers"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-func TestBreakAnalysisCapturesOnlyAdmittedIdentity(t *testing.T) {
-	type requestKey struct{}
-	calls := 0
-	s := testService(t, Options{InputUser: func(ctx context.Context) (*core.User, error) {
-		if ctx.Value(requestKey{}) != true {
-			return nil, core.ErrNotFound
-		}
-		return &core.User{ID: core.SetupOwnerID, IsOwner: true}, nil
-	}, BreakInput: func(ctx context.Context, _ core.RatingKey, id int64) (markers.BreakInput, error) {
-		calls++
-		if id != core.SetupOwnerID || ctx.Err() != nil || ctx.Value(requestKey{}) != nil {
-			t.Fatalf("retained request instead of identity: id=%d err=%v value=%v", id, ctx.Err(), ctx.Value(requestKey{}))
-		}
-		return markers.BreakInput{}, errors.New("fixture stops before source open")
-	}})
-	c := testChannel()
-	p, _ := EraBreakPattern("1980s")
-	c.Look = &ChannelLook{BreakPattern: &p, BreakPlacement: "natural", ReelID: "ads"}
-	c.Items = []Item{{Key: core.EpisodeKey(1, 1, 1), ShowKey: core.ShowKey(1), DurationMS: 1320000, Title: "Episode"}}
-	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), requestKey{}, true))
-	if _, err := s.SaveChannel(ctx, c); err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	s.analyzeUpcomingBreaks(map[core.RatingKey]time.Time{})
-	if calls != 1 {
-		t.Fatalf("background analysis calls: %d", calls)
-	}
-}
-
-func TestBreakAnalysisNeverOnRequestPath(t *testing.T) {
-	s := testService(t, Options{Now: func() time.Time { return time.Unix(0, 0) }, BreakInput: func(context.Context, core.RatingKey, int64) (markers.BreakInput, error) {
-		t.Error("request opened analysis source")
-		return markers.BreakInput{}, nil
-	}})
+func TestObservedBreaksReachTheChannel(t *testing.T) {
+	s := testService(t, Options{Now: func() time.Time { return time.Unix(0, 0) }})
 	c := testChannel()
 	p, _ := EraBreakPattern("1980s")
 	c.Look = &ChannelLook{BreakPattern: &p, ReelID: "ads"}
@@ -53,15 +19,11 @@ func TestBreakAnalysisNeverOnRequestPath(t *testing.T) {
 	if _, err := s.SaveChannel(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
-	// Start this lifetime without the analysis worker, then install the detector
-	// spy. This test isolates request work; background analysis has its own test.
-	s.ReconcileEnabled()
-	s.o.BreakAnalyzer = &markers.BreakAnalyzer{DB: s.o.DB}
 	if _, err := s.Channel(t.Context(), c.ID); err != nil {
 		t.Fatal(err)
 	}
 	// W22 publishes guide snapshots in the background; warm that snapshot
-	// before asserting that the request itself never opens an analysis source.
+	// before asserting what the request reads.
 	if err := s.refreshVirtualGuide(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -130,5 +92,40 @@ func TestBreakSnapshotsApplyOnlyToLaterAirings(t *testing.T) {
 	}
 	if len(item.BreakPointsMS) != 1 {
 		t.Fatal("schedule mutated stored item")
+	}
+}
+
+type endedDecoder struct{ transcode.Decoder }
+
+func (endedDecoder) Close() error { return nil }
+
+// An episode's acts are learned from its airing alone: what the picture and sound show,
+// and its chapters. The next airing has them.
+func TestAnAiringTeachesTheNext(t *testing.T) {
+	now := time.Date(2026, 11, 5, 18, 0, 0, 0, time.UTC)
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	c := testChannel()
+	p, _ := EraBreakPattern("1980s")
+	c.Look = &ChannelLook{BreakPattern: &p, ReelID: "ads"}
+	c.Items = []Item{{Key: core.EpisodeKey(1, 1, 1), ShowKey: core.ShowKey(1), DurationMS: 1320000, Title: "Episode"}}
+	if _, err := s.SaveChannel(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	// Set after the start, so that the loop doesn't take the observation first.
+	s.o.BreakPoints = &markers.BreakStore{DB: s.o.DB}
+	info := core.MediaInfo{Duration: 22 * time.Minute, Chapters: []core.Chapter{{Title: "Act 1"}, {Title: "Act 2", Start: 7 * time.Minute}}}
+	airing := &breakTapDecoder{Decoder: endedDecoder{}, tap: markers.NewBreakTap(info.Duration), output: s.breakObserved,
+		input: markers.BreakInput{Key: c.Items[0].Key, ReleaseKey: "release", ReleaseID: "release", Revision: "revision", Info: info}}
+	if err := airing.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.storeBreakObservation(<-s.breakObserved)
+	s.publishObservedBreaks()
+	got, err := s.Channel(t.Context(), c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if points := got.Items[0].BreakPoints; len(points) != 1 || points[0].AtMS != 420000 || points[0].Source != "chapters" {
+		t.Fatalf("learned %+v", points)
 	}
 }

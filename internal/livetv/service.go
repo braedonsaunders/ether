@@ -161,8 +161,6 @@ type Service struct {
 	kinds                 *KindRegistry
 	policyReads           atomic.Uint64
 	mu                    sync.Mutex
-	breakOwners           map[string]int64 // admitted save identities; never persisted
-	breakOwnerRevision    uint64           // identity admission invalidates background retries
 	lineupUnix            int64
 	onChange              func()
 	sessions              map[string]*session
@@ -451,7 +449,7 @@ func (s *Service) ReconcileEnabled() {
 	// TV is turned off and restarts with it.
 	s.wg.Add(1)
 	go s.readinessLoop()
-	if s.o.BreakInput != nil && s.o.BreakAnalyzer != nil {
+	if s.o.BreakPoints != nil {
 		s.wg.Add(1)
 		go s.breakLoop()
 	}
@@ -1389,7 +1387,6 @@ func (s *Service) saveChannel(ctx context.Context, c Channel, revision *string) 
 		if !c.Enabled {
 			s.cancelGraphics(c.ID)
 		}
-		s.captureBreakOwner(ctx, c.ID)
 		for _, cid := range invalidated {
 			s.invalidate(cid, "")
 		}
@@ -1453,7 +1450,6 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 		}
 		s.cancelGraphics(id)
 		s.mu.Lock()
-		delete(s.breakOwners, id)
 		s.mu.Unlock()
 		s.invalidate(id, "")
 		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {

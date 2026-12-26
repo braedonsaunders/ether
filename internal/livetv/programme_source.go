@@ -825,9 +825,9 @@ func (p *scheduleBroadcastPlanner) openProgrammeCandidate(ctx, parent context.Co
 		return
 	}
 	result.decoder = &primedProgrammeDecoder{Decoder: result.decoder, first: &first}
-	if programme.naturalBreaks && p.s.o.BreakAnalyzer != nil && candidate.Item.Key.Kind() == core.KindEpisode {
+	if programme.naturalBreaks && p.s.o.BreakPoints != nil && candidate.Item.Key.Kind() == core.KindEpisode {
 		input := markers.PlaybackBreakInput(ps)
-		input.Info = core.MediaInfo{Duration: info.Duration, Size: info.Size, Estimated: info.Estimated}
+		input.Info = core.MediaInfo{Duration: info.Duration, Size: info.Size, Estimated: info.Estimated, Chapters: info.Chapters}
 		if input.Revision != "" {
 			result.decoder = &breakTapDecoder{Decoder: result.decoder, tap: markers.NewBreakTap(info.Duration), input: input, format: p.format, at: offset, output: p.s.breakObserved}
 		}

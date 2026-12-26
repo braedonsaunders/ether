@@ -110,7 +110,6 @@ func (s *Service) SaveChannelLook(ctx context.Context, id, revision string, look
 	}
 
 	c.Look = look
-	s.captureBreakOwner(ctx, id)
 	s.invalidate(id, "")
 	s.RequestGuideRefresh()
 	s.wakeBreakLoop()

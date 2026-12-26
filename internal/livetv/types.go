@@ -521,13 +521,10 @@ type Options struct {
 	VelaPlaybackEvent func(context.Context, string, *core.PlaySession)            // direct Vela tunes without broker events
 	ObserveSession    func(session *core.PlaySession, ended bool, problem string) // called on media delivery, stop/expiry and tune failure
 	SourcesChanged    func()                                                      // IPTV source health or lineup changed
-	// BreakInput opens an exclusive background playback source, never a viewer session.
-	// The final argument is an identity captured from an admitted save, never
-	// a request context. The callback must revalidate it on each background run.
-	BreakInput    func(context.Context, core.RatingKey, int64) (markers.BreakInput, error)
-	BreakAnalyzer *markers.BreakAnalyzer
-	GuideAI       GuideAIClient
-	Reels         func(context.Context, string) (ReelSnapshot, error)
+	// BreakPoints keeps the act breaks seen while episodes air.
+	BreakPoints *markers.BreakStore
+	GuideAI     GuideAIClient
+	Reels       func(context.Context, string) (ReelSnapshot, error)
 	// FileLengths returns how long the owner's files of these titles run, without
 	// opening one, and the titles whose files were never measured. MeasureFile
 	// reads the headers of one of those.

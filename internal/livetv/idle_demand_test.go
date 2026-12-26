@@ -511,18 +511,15 @@ func TestIdleDemandZeroSnapshotsAndPostIdleRecovery(t *testing.T) {
 	defer oa.Close()
 
 	ltv, err = livetv.New(livetv.Options{
-		Showcase:      true,
-		DB:            measuredDB,
-		Catalog:       cat,
-		Users:         idleUsers{},
-		Picker:        idlePicker{},
-		Availability:  avail,
-		Graphics:      oa,
-		StyleScreens:  oa.StyleScreens,
-		BreakAnalyzer: &markers.BreakAnalyzer{DB: measuredDB},
-		BreakInput: func(context.Context, core.RatingKey, int64) (markers.BreakInput, error) {
-			return markers.BreakInput{}, core.ErrNotAvailable
-		},
+		Showcase:     true,
+		DB:           measuredDB,
+		Catalog:      cat,
+		Users:        idleUsers{},
+		Picker:       idlePicker{},
+		Availability: avail,
+		Graphics:     oa,
+		StyleScreens: oa.StyleScreens,
+		BreakPoints:  &markers.BreakStore{DB: measuredDB},
 		Reels: func(context.Context, string) (livetv.ReelSnapshot, error) {
 			return livetv.ReelSnapshot{}, core.ErrNotFound
 		},
