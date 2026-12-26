@@ -49,7 +49,7 @@ var releaseListenDebtPostgres = map[string][]string{
 		"newznab/16", "onair/8", "plex/3", "plexwatch_pms/9",
 		"pluginitems/55", "pluginitems/58", "pluginitems/61", "pluginitems/71",
 		"problems/5",
-		"state_history_projection/1", "stats/27", "stats/37", "stats_report_rollup/1", "watchlist/18",
+		"state_history_projection/1", "stats/27", "stats_report_rollup/1", "watchlist/18",
 	},
 }
 

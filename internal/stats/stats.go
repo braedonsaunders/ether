@@ -45,14 +45,12 @@ ALTER TABLE stats_plays ADD COLUMN delivery_height INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("stats", 29, `ALTER TABLE stats_plays ADD COLUMN attempt_outcome TEXT NOT NULL DEFAULT '';`)
 	store.Register("stats", 36, `ALTER TABLE stats_plays ADD COLUMN recovered_cancel INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX stats_recovered_cancels_by_start ON stats_plays(started) WHERE recovered_cancel=1;`)
-	store.Register("stats", 37, `UPDATE stats_plays SET error='`+stalledPictureReason+`',start_failed=1,
-		attempt_outcome='{"state":"failed","code":"`+stalledPictureCode+`","stage":"playback","detail":"`+stalledPictureReason+`"}'
-		WHERE attempt_ms IS NULL AND pictured=1 AND ended<>0 AND played=1 AND channel_id='' AND origin<>'Catch-up'
-		AND watched_ms=0 AND completed=0 AND NOT `+adapterDelivery+`
-		AND error='' AND (attempt_outcome='' OR attempt_outcome LIKE '%"state":"succeeded"%');`)
-	// Earlier versions inferred stalls from every pictured play with zero
-	// progress. Keep legacy stalls with recorded buffering evidence.
-	// It reads every play, so it runs after the server listens.
+	// Up to beta 11 this step marked every old play with a picture and no
+	// watched time as a stalled start. Plays of apps that never tell a
+	// position look the same, so old plays stay as they were recorded.
+	store.Register("stats", 37, "")
+	// Take the mark back in databases of those betas, except where the play
+	// buffered. It reads every play, so it runs after the server listens.
 	store.Register("stats", 38, store.BackfillPending(legacyStallsBackfill))
 	store.RegisterBackfill(legacyStallsBackfill, "stats", 38, legacyStallsChunk, legacyStallsChunk)
 	store.Register("stats", 35, `ALTER TABLE stats_plays ADD COLUMN transcode_node_id TEXT NOT NULL DEFAULT '';`)

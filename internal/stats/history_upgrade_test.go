@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -158,6 +159,82 @@ func TestHistoryRepairsBetaPartialIndexes(t *testing.T) {
 	read("/history?include=year-range", &span)
 	if span.OldestYear != 2026 || span.CurrentYear != 2026 {
 		t.Fatalf("year range = %+v", span)
+	}
+}
+
+// A play with a picture and no watched time may be one of an app that never
+// tells a position. The upgrade from v0.4.1 changes nothing that was recorded
+// of it, and History and the report count it as v0.4.1 did.
+func TestUpgradeLeavesOldPlaysWithoutAPositionAlone(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-time.Hour).Unix()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, play := range []struct {
+		id, protocol, outcome string
+		buffered              int
+	}{
+		{"dlna", "dlna", "", 0},
+		{"dlna-buffered", "dlna", `{"state":"succeeded","stage":"playback"}`, 5000},
+		{"plex", "plex", `{"state":"succeeded","stage":"playback"}`, 0},
+	} {
+		exec(`INSERT INTO stats_plays(id,user_id,rating_key,username,title,platform,device,decision,started,updated,ended,
+				bytes,measured,played,pictured,buffer_ms,client_protocol,attempt_outcome)
+				VALUES(?,?,?,'viewer','Title','tv','TV','directplay',?,?,?,4000000000,1,1,1,?,?,?)`,
+			play.id, i+1, i+1, started+int64(i), started+3000, started+3000, play.buffered, play.protocol, play.outcome)
+	}
+	recorded := func() []string {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, `SELECT id || '|' || error || '|' || start_failed || '|' || attempt_outcome || '|' || watched_ms FROM stats_plays ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var row string
+			if err := rows.Scan(&row); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, row)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	before := recorded()
+	exec(`DELETE FROM schema_migrations WHERE component='stats' AND version IN (37,38) OR component='` + legacyStallsBackfill + `'`)
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if after := recorded(); !slices.Equal(after, before) {
+		t.Fatalf("the upgrade changed old plays:\n got %q\nwant %q", after, before)
+	}
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	t.Cleanup(func() { svc.Close(context.Background()) })
+	since, until := now.Add(-24*time.Hour), now
+	plays, err := svc.History(ctx, since, until, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, play := range plays {
+		if play.FailedStart || play.Error != "" {
+			t.Errorf("History shows %s as failed: %+v", play.ID, play)
+		}
+	}
+	report, err := svc.Report(ctx, since, until, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plays) != 3 || report.Plays != 3 || report.WatchedMS != 0 {
+		t.Fatalf("History shows %d plays, the report %d with %d ms watched, want 3, 3 and 0", len(plays), report.Plays, report.WatchedMS)
 	}
 }
 
