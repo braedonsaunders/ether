@@ -469,10 +469,11 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 	s.life.fenceProcess(proc, work[2])
 	// A stalled first packet has the same startup budget as the pipe path.
 	var deadline <-chan time.Time
-	if timeout := s.m.opts.stallTimeout; timeout > 0 {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		deadline = timer.C
+	timeout, clock := s.m.opts.stallTimeout, inputClock{lease: s.req.InputLease, from: time.Now()}
+	if timeout > 0 {
+		ticker := time.NewTicker(min(time.Second, timeout))
+		defer ticker.Stop()
+		deadline = ticker.C
 	}
 	for {
 		select {
@@ -482,8 +483,7 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 			proc.Stop()
 			return p.ctx.Err()
 		case <-deadline:
-			if inputRefused(s.req.InputLease) {
-				deadline = time.After(time.Second)
+			if clock.since(time.Now()) < timeout {
 				continue
 			}
 			deadline = nil

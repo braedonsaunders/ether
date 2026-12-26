@@ -2,9 +2,12 @@ package transcode
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -74,4 +77,46 @@ func TestStreamStartWaitsForARefusingSource(t *testing.T) {
 	}
 	lease.refused.Store(false)
 	<-served
+}
+
+// The same with hardware decoding, at the start and in the middle: the graphics card is
+// not to blame. When the bytes come again, the encoder has its whole time for a picture.
+func TestHardwareDecodeWaitsForARefusingSource(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		t.Run(fmt.Sprintf("started=%v", started), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const timeout = 15 * time.Second
+				p := &fakeProc{done: make(chan struct{}), kill: make(chan struct{})}
+				go func() { <-p.kill; close(p.done) }()
+				pr, _ := io.Pipe()
+				reader := &decodePipeReader{PipeReader: pr}
+				reader.started.Store(started)
+				reader.waitSince.Store(time.Now().UnixNano())
+				lease := &refusedStream{testEncoderInput: newTestEncoderInput("http://127.0.0.1/source", false)}
+				lease.refused.Store(true)
+				ended := watchHTTPDecode(p, reader, &decodeCorruption{ready: make(chan struct{})}, decodeInput{local: true}, lease, timeout, &tailBuffer{})
+				running := func(when string) {
+					t.Helper()
+					synctest.Wait()
+					select {
+					case <-ended:
+						t.Fatal("FFmpeg was ended " + when)
+					default:
+					}
+				}
+				time.Sleep(time.Minute)
+				running("while its source refuses")
+				lease.refused.Store(false)
+				time.Sleep(timeout - 2*time.Second)
+				running("soon after the bytes came again")
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				select {
+				case <-ended:
+				default:
+					t.Fatal("an encoder that hangs is not found any more")
+				}
+			})
+		})
+	}
 }

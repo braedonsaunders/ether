@@ -165,6 +165,20 @@ func inputRefused(lease any) bool {
 	return ok && input.EncoderInputRefused()
 }
 
+// inputClock measures how long an encoder has given nothing. The time in which its
+// source refused doesn't count, and afterwards the encoder has its whole time again.
+type inputClock struct {
+	lease any
+	from  time.Time
+}
+
+func (c *inputClock) since(now time.Time) time.Duration {
+	if inputRefused(c.lease) {
+		c.from = now
+	}
+	return now.Sub(c.from)
+}
+
 // A timeout can come from the input, muxer or host. Keep the watchdog's
 // playback recovery, but share a cooldown only with explicit device evidence.
 func coolDownWatchdogDevice(r *run) {

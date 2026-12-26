@@ -253,7 +253,7 @@ func (r *decodePipeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeCorruption, input decodeInput, timeout time.Duration, stderr *tailBuffer) <-chan string {
+func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeCorruption, input decodeInput, lease any, timeout time.Duration, stderr *tailBuffer) <-chan string {
 	done := make(chan string, 1)
 	var tick <-chan time.Time
 	var ticker *time.Ticker
@@ -265,6 +265,7 @@ func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeC
 		if ticker != nil {
 			defer ticker.Stop()
 		}
+		clock := inputClock{lease: lease}
 		for {
 			select {
 			case <-proc.Done():
@@ -281,7 +282,7 @@ func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeC
 				return
 			case now := <-tick:
 				since := reader.waitSince.Load()
-				if since == 0 || now.Sub(time.Unix(0, since)) < timeout {
+				if clock.since(now) < timeout || since == 0 || now.Sub(time.Unix(0, since)) < timeout {
 					continue
 				}
 				flowing := input.flowing(now, timeout)

@@ -873,7 +873,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			work[0].finish()
 		}()
 		stopCancel := context.AfterFunc(r.Context(), func() { _ = pr.CloseWithError(r.Context().Err()); proc.Stop() })
-		var started atomic.Bool
+		var over atomic.Bool // the wait for the first output
 		var timer *time.Timer
 		var guardDone <-chan string
 		var input io.Reader = pr
@@ -881,20 +881,22 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if hwDecode {
 			reader := &decodePipeReader{PipeReader: pr}
 			input = reader
-			guardDone = watchHTTPDecode(proc, reader, corruption, trackDecodeInput(spec.Input, lease), timeout, stderr)
+			guardDone = watchHTTPDecode(proc, reader, corruption, trackDecodeInput(spec.Input, lease), lease, timeout, stderr)
 		} else if timeout > 0 {
-			first := make(chan struct{})
-			timer = time.AfterFunc(timeout, func() {
+			first, step := make(chan struct{}), min(time.Second, timeout)
+			clock := inputClock{lease: lease, from: time.Now()}
+			timer = time.AfterFunc(step, func() {
 				<-first // timer is set
-				if !started.Load() && inputRefused(lease) {
-					timer.Reset(time.Second)
+				if over.Load() {
 					return
 				}
-				if !started.Load() {
-					coolDownHardwareProcess(proc)
-					_ = pr.CloseWithError(errors.New("transcode: HTTP startup stalled"))
-					proc.Stop()
+				if clock.since(time.Now()) < timeout {
+					timer.Reset(step)
+					return
 				}
+				coolDownHardwareProcess(proc)
+				_ = pr.CloseWithError(errors.New("transcode: HTTP startup stalled"))
+				proc.Stop()
 			})
 			close(first)
 		}
@@ -912,9 +914,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				n = 0
 			}
 		}
-		if n > 0 {
-			started.Store(true)
-		}
+		over.Store(true)
 		if timer != nil {
 			timer.Stop()
 		}
