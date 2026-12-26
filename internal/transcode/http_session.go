@@ -912,7 +912,8 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					s.mu.Unlock()
 				},
 			}
-			if spec.usesHW() {
+			// Only Matroska can be cut between two whole clusters when a card fails.
+			if spec.usesHW() && httpContentType(spec.Info, spec.Decision) == "video/x-matroska" {
 				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), input))
 			} else {
 				_, copyErr = fw.Write(buf[:n])
