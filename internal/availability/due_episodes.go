@@ -59,8 +59,8 @@ func (s *Service) searchesForEpisodes(a config.Availability, tvFeed bool) bool {
 // visible when the server first judged by copies stays.
 func (s *Service) dueEpisodesCutoff(now time.Time) time.Time {
 	cutoff := now.Add(-dueEpisodesShow).Truncate(time.Hour)
-	if s.dueEpisodesSince.After(cutoff) {
-		cutoff = s.dueEpisodesSince
+	if since := time.Unix(s.dueEpisodesSince.Load(), 0); since.After(cutoff) {
+		cutoff = since
 	}
 	return cutoff
 }
@@ -74,7 +74,7 @@ func (s *Service) keepShownByDate(ctx context.Context) error {
 		return nil
 	}
 	if s.noFeedSince == nil {
-		stored := readStamp(s.db, noFeedSinceKey)
+		stored := readStamp(ctx, s.db, noFeedSinceKey)
 		s.noFeedSince = &stored
 	}
 	since := input.now
@@ -88,7 +88,7 @@ func (s *Service) keepShownByDate(ctx context.Context) error {
 		s.noFeedSince = &since
 	}
 	cutoff := s.dueEpisodesCutoff(input.now)
-	if input.tvFeed || input.now.Sub(*s.noFeedSince) < noFeedFor || cutoff.Sub(s.gateCutoff()) < time.Hour {
+	if input.tvFeed || input.now.Sub(*s.noFeedSince) < noFeedFor || !cutoff.After(s.gateCutoff()) {
 		return nil
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE availability_episode_gate SET cutoff_ts=? WHERE id=1 AND cutoff_ts<?`, cutoff.Unix(), cutoff.Unix()); err != nil {
@@ -100,6 +100,37 @@ func (s *Service) keepShownByDate(ctx context.Context) error {
 
 // gateCutoff is the date up to which episodes never need a copy.
 func (s *Service) gateCutoff() time.Time { return time.Unix(s.episodeGateCutoff.Load(), 0) }
+
+// readShownDates reads again up to which dates episodes show. Of several servers on one
+// database only one notes them; the others read them every minute, and at once when a
+// feed comes or goes.
+func (s *Service) readShownDates(now time.Time, tvFeed bool) {
+	if at := s.shownDatesRead.Load(); at != nil && at.feed == tvFeed && now.Sub(at.at).Abs() < time.Minute {
+		return
+	}
+	s.shownDatesMu.Lock()
+	defer s.shownDatesMu.Unlock()
+	if at := s.shownDatesRead.Load(); at != nil && at.feed == tvFeed && now.Sub(at.at).Abs() < time.Minute {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var cutoff int64
+	if err := s.db.QueryRowContext(ctx, `SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff); err == nil && cutoff > s.episodeGateCutoff.Load() {
+		s.episodeGateCutoff.Store(cutoff)
+	}
+	if s.hasCatalogTitles {
+		if since := readStamp(ctx, s.db, dueEpisodesSinceKey); !since.IsZero() {
+			s.dueEpisodesSince.Store(since.Unix())
+		}
+	}
+	s.shownDatesRead.Store(&shownDatesRead{now, tvFeed})
+}
+
+type shownDatesRead struct {
+	at   time.Time
+	feed bool
+}
 
 type dueEpisode struct {
 	key core.RatingKey
@@ -797,10 +828,10 @@ const (
 	noFeedSinceKey      = "availability_no_feed_since"
 )
 
-func readStamp(db *sql.DB, key string) time.Time {
+func readStamp(ctx context.Context, db *sql.DB, key string) time.Time {
 	var raw string
 	var stamp int64
-	if err := db.QueryRow(`SELECT v FROM catalog_meta WHERE k=?`, key).Scan(&raw); err != nil || json.Unmarshal([]byte(raw), &stamp) != nil {
+	if err := db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, key).Scan(&raw); err != nil || json.Unmarshal([]byte(raw), &stamp) != nil {
 		return time.Time{}
 	}
 	return time.Unix(stamp, 0)
@@ -822,7 +853,7 @@ func (s *Service) writeStamp(ctx context.Context, key string, at time.Time) erro
 // has shown nothing before. SearchDueEpisodes stores it: the start doesn't wait for
 // whoever writes.
 func loadDueEpisodesSince(db *sql.DB, now time.Time, fresh bool) (since time.Time, saved bool) {
-	if since = readStamp(db, dueEpisodesSinceKey); !since.IsZero() {
+	if since = readStamp(context.Background(), db, dueEpisodesSinceKey); !since.IsZero() {
 		return since, true
 	}
 	if fresh {
@@ -835,7 +866,7 @@ func (s *Service) saveDueEpisodesSince(ctx context.Context) {
 	if s.due.saved {
 		return
 	}
-	value, _ := json.Marshal(s.dueEpisodesSince.Unix())
+	value, _ := json.Marshal(s.dueEpisodesSince.Load())
 	_, err := s.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING`, dueEpisodesSinceKey, string(value))
 	s.due.saved = err == nil
 }

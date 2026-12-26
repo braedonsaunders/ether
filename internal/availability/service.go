@@ -141,7 +141,9 @@ type Service struct {
 	filmsRejudged        bool            // guarded by runMu
 	episodesRejudged     bool
 	hasLocalFiles        bool
-	dueEpisodesSince     time.Time
+	dueEpisodesSince     atomic.Int64 // Unix time
+	shownDatesMu         sync.Mutex
+	shownDatesRead       atomic.Pointer[shownDatesRead]
 	dueCopies            atomic.Uint64 // copies found by searches for due episodes
 	dueMu                sync.Mutex
 	due                  dueSearches                  // guarded by dueMu
@@ -211,7 +213,9 @@ func New(d Deps) (*Service, error) {
 		_ = d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff)
 	}
 	s.episodeGateCutoff.Store(cutoff)
-	s.dueEpisodesSince, s.due.saved = loadDueEpisodesSince(d.DB, s.now(), fresh)
+	since, saved := loadDueEpisodesSince(d.DB, s.now(), fresh)
+	s.due.saved = saved
+	s.dueEpisodesSince.Store(since.Unix())
 	s.bgCtx, s.bgStop = context.WithCancel(context.Background())
 	s.verdictCtx, s.verdictStop = context.WithCancel(context.Background())
 	if rows, err := d.DB.Query(`SELECT 1 FROM catalog_titles LIMIT 0`); err == nil {

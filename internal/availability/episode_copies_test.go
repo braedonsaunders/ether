@@ -698,7 +698,9 @@ func TestWhatASearchOnlyServerShowsAtTheUpdateStays(t *testing.T) {
 	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
 	x.searchOnly(nil)
 	// A database of an earlier version doesn't say since when episodes need a copy.
-	x.svc.dueEpisodesSince, x.svc.due.saved = loadDueEpisodesSince(x.svc.db, x.now, false)
+	since, saved := loadDueEpisodesSince(x.svc.db, x.now, false)
+	x.svc.dueEpisodesSince.Store(since.Unix())
+	x.svc.due.saved = saved
 	x.series(1, "Copper Field", "2026-12-11", "2026-12-12")
 	x.want(1, 1, true, "shown before the update")
 	x.until("2026-12-12 12:00")
@@ -718,18 +720,31 @@ func TestWhatShowedByItsDateStaysWhenAFeedIsAdded(t *testing.T) {
 		days = append(days, x.now.AddDate(0, 0, 3*n).Format(time.DateOnly))
 	}
 	x.series(1, "Quiet Harbour", append(days, "2026-12-10", "2026-12-14")...)
+	// A second server on the database, which leaves the cycles to the first.
+	second, err := New(x.svc.d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(second.Close)
 	for x.now.Before(x.at("2026-12-10 12:00")) {
 		if err := x.svc.Cycle(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		x.now = x.now.Add(6 * time.Hour)
 	}
-	x.unfed = false
-	x.until("2026-12-10 13:00")
-	for n := range days {
-		x.want(1, n+1, true, "shown by its date before there was a feed")
+	first := x.svc
+	for _, x.svc = range []*Service{first, second} {
+		x.want(1, 20, true, "shown by its date")
 	}
-	x.want(1, 21, false, "its day has only begun")
+	x.unfed = false
+	x.svc = first
+	x.until("2026-12-10 13:00")
+	for _, x.svc = range []*Service{second, first} {
+		for n := range days {
+			x.want(1, n+1, true, "shown by its date before there was a feed")
+		}
+		x.want(1, 21, false, "its day has only begun")
+	}
 	x.until("2026-12-14 13:00")
 	x.want(1, 22, false, "with a feed a new one needs a copy")
 	var cutoff int64

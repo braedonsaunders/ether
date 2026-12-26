@@ -50,7 +50,9 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 	if mode != FeedUpgradeComplete {
 		policy = settings
 	}
-	now, cutoff := s.now(), s.gateCutoff()
+	now := s.now()
+	s.readShownDates(now, tvFeed)
+	cutoff := s.gateCutoff()
 	searches := s.searchesForEpisodes(a, tvFeed)
 	if searches {
 		cutoff = s.dueEpisodesCutoff(now)
