@@ -323,6 +323,7 @@ type Catalog struct {
 	// resumeSchedule: Run waits out the interval since the recorded last
 	// sync (WithResumeSchedule).
 	resumeSchedule bool
+	clientBusy     func() bool   // somebody waits for a page; nil: nobody ever
 	crowdTTL       time.Duration // co-engagement lists (crowd.go)
 
 	genreMu sync.Mutex

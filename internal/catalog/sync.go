@@ -825,7 +825,7 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 		return 0, err
 	}
 	if !demand.any() {
-		return c.warmKeys(ctx, keys)
+		return c.warmKeys(ctx, keys, nil)
 	}
 	recentCutoff := now.Add(-120 * 24 * time.Hour).Unix()
 	staleCutoff := now.Add(-c.staleAfter).Unix()
@@ -888,7 +888,7 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 			return 0, err
 		}
 	}
-	warmed, err := c.warmKeys(ctx, keys)
+	warmed, err := c.warmKeys(ctx, keys, nil)
 	if !start.IsZero() {
 		c.log.DebugContext(ctx, "catalog: warm details batch", "candidates", len(keys), "warmed", warmed, "took", time.Since(start), "outcome", logredact.ErrorKind(err))
 	}
@@ -905,10 +905,20 @@ const (
 
 // The app runs feature workers independently of the full catalogue scheduler.
 func (c *Catalog) warmCollectionDetailsLoop(ctx context.Context) {
+	c.collectionDetailsLoop(ctx, c.collectionDetailPass)
+}
+
+// Each title is written with the dates of its series and of every collection it
+// is in. In the first minutes after a start everybody opens Home, so the first
+// round comes no sooner than a second one would.
+func (c *Catalog) collectionDetailsLoop(ctx context.Context, pass func(context.Context, core.RatingKey) (core.RatingKey, time.Duration)) {
+	if !sleepCtx(ctx, collectionDetailBacklog) {
+		return
+	}
 	var after core.RatingKey
 	for ctx.Err() == nil {
 		var wait time.Duration
-		after, wait = c.collectionDetailPass(ctx, after)
+		after, wait = pass(ctx, after)
 		if !sleepCtx(ctx, wait) {
 			return
 		}
@@ -937,6 +947,10 @@ func (c *Catalog) collectionDetailPass(ctx context.Context, after core.RatingKey
 // after the given key. It returns the key to resume from, or 0 when the
 // batch reached the end of the list.
 func (c *Catalog) warmCollectionDetails(ctx context.Context, after core.RatingKey) (core.RatingKey, error) {
+	pause := c.newClientPause()
+	if !pause.wait(ctx) {
+		return after, ctx.Err()
+	}
 	keys, err := c.collectionDetailKeys(ctx, c.now().Unix(), after, collectionDetailBatch)
 	if err != nil {
 		return after, err
@@ -950,7 +964,7 @@ func (c *Catalog) warmCollectionDetails(ctx context.Context, after core.RatingKe
 	if len(keys) == collectionDetailBatch {
 		next = keys[len(keys)-1]
 	}
-	warmed, err := c.warmKeys(ctx, keys)
+	warmed, err := c.warmKeys(ctx, keys, pause)
 	c.log.Info("catalog: warm collection details", "candidates", len(keys), "warmed", warmed, "more", next != 0)
 	return next, err
 }
@@ -1042,7 +1056,8 @@ type warmOnlyKey struct{}
 
 func warmOnly(ctx context.Context) bool { return ctx.Value(warmOnlyKey{}) != nil }
 
-func (c *Catalog) warmKeys(ctx context.Context, keys []core.RatingKey) (int, error) {
+// warmKeys asks pause before each title, when there is one.
+func (c *Catalog) warmKeys(ctx context.Context, keys []core.RatingKey, pause *clientPause) (int, error) {
 	ctx = context.WithValue(ctx, warmOnlyKey{}, true)
 	var warmed atomic.Int64
 	next := make(chan core.RatingKey)
@@ -1070,6 +1085,9 @@ func (c *Catalog) warmKeys(ctx context.Context, keys []core.RatingKey) (int, err
 	}
 feed:
 	for _, k := range keys {
+		if !pause.wait(ctx) {
+			break
+		}
 		select {
 		case next <- k:
 		case <-ctx.Done():
