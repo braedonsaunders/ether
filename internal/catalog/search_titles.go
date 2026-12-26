@@ -279,7 +279,9 @@ func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
 	defer c.background.Done()
 	st := &c.searchIx
 	defer close(done)
-	ctx, cancel := context.WithTimeout(context.Background(), searchIndexBuildTimeout)
+	ctx, stop := c.shutdownContext(context.Background())
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, searchIndexBuildTimeout)
 	defer cancel()
 	started := time.Now()
 	st.freshMu.Lock()
@@ -293,7 +295,9 @@ func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
 	st.building = nil
 	if err != nil {
 		st.next = c.now().Add(searchIndexRetry)
-		c.log.Warn("catalog: build title search index", "err", err)
+		if !errors.Is(err, context.Canceled) { // the server stops
+			c.log.Warn("catalog: build title search index", "err", err)
+		}
 		return
 	}
 	// Publish the new index and retire its overlay as one snapshot.
@@ -386,7 +390,10 @@ func (c *Catalog) loadTitleIndex(ctx context.Context) (*titleIndex, error) {
 			return nil, ctx.Err()
 		}
 	}
-	ix := buildTitleSnapshot(titles, true)
+	ix, err := buildTitleSnapshot(ctx, titles, true)
+	if err != nil {
+		return nil, err
+	}
 	ix.byKey = slices.Clone(ix.keys)
 	slices.Sort(ix.byKey)
 	childShort, err := c.loadShortChildIndex(ctx)
@@ -395,7 +402,7 @@ func (c *Catalog) loadTitleIndex(ctx context.Context) (*titleIndex, error) {
 	}
 	ix.childShort = childShort
 	ix.buildShortHeads()
-	return ix, nil
+	return ix, ctx.Err()
 }
 
 // titleIndexBuilder accumulates names in title order.
@@ -496,7 +503,7 @@ func franchiseSearchName(name string) string {
 	return strings.Join(words, " ")
 }
 
-func (b *titleIndexBuilder) finish(ix *titleIndex) {
+func (b *titleIndexBuilder) finish(ctx context.Context, ix *titleIndex) error {
 	if len(b.franchises) > 0 {
 		for len(b.franchiseOf) < len(b.words) {
 			b.franchiseOf = append(b.franchiseOf, -1)
@@ -516,6 +523,9 @@ func (b *titleIndexBuilder) finish(ix *titleIndex) {
 	var ids []uint32
 	ends := make([]int, len(b.words))
 	for t, keys := range b.words {
+		if t%256 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		for _, k := range keys {
 			w := ix.lx.find(k)
 			if w < 0 || seen[w] == uint32(t+1) {
@@ -565,6 +575,7 @@ func (b *titleIndexBuilder) finish(ix *titleIndex) {
 	}
 	ix.joinOff = append(ix.joinOff, uint32(jb.Len()))
 	ix.joinBlob = jb.String()
+	return nil
 }
 
 // searchNames keeps the display name first and gives original and English
