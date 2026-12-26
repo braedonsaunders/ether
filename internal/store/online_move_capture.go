@@ -481,6 +481,11 @@ func convertCaptureIdle(ctx context.Context, g *writeGate) {
 // capture one at a time, installs it and gives each back. A caller waiting
 // for a connection is served by the next one given back.
 func (p *sqliteConns) convertCapture(ctx context.Context) {
+	ctx, done, ok := p.beginOwn(ctx)
+	if !ok {
+		return
+	}
+	defer done()
 	for ctx.Err() == nil {
 		want := p.gate.currentCapture()
 		p.mu.Lock()

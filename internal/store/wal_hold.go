@@ -560,7 +560,7 @@ func (g *writeGate) attempted(hold *walHold, seen int64, err error) {
 // reclaimOnce takes one attempt at a WAL within budget: copy every frame,
 // then truncate under the writer fence. A reader on an older snapshot, a
 // writer's turn or another checkpoint stops it without waiting.
-func (g *writeGate) reclaimOnce(ctx context.Context, hold *walHold) error {
+func (g *writeGate) reclaimOnce(ctx context.Context, hold *walHold) (err error) {
 	size, sizeErr := g.walSize()
 	if sizeErr == nil && size <= g.walBudget.Load() {
 		// Truncated by someone else (the runtime checkpointer, another
@@ -570,13 +570,24 @@ func (g *writeGate) reclaimOnce(ctx context.Context, hold *walHold) error {
 		g.endHold(hold)
 		return nil
 	}
+	var done func()
 	db := g.poolDB()
-	if db == nil {
+	pool := sqlitePoolOf(db)
+	if pool != nil {
+		ctx, done, _ = pool.beginOwn(ctx)
+	}
+	if done == nil {
 		// No pool is open on the file: there is no writer here to hold,
 		// and the reclaimer has no connection to keep.
 		g.endHold(hold)
 		return nil
 	}
+	defer func() {
+		if pool.isClosed() {
+			err = nil // ended by the close, not refused
+		}
+		done()
+	}()
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err

@@ -1175,3 +1175,62 @@ func TestWALHoldEndsWithItsPool(t *testing.T) {
 		t.Errorf("%d lines for the hold ending, want 1", n)
 	}
 }
+
+// Whoever closes a database may replace its file next. The reclaimer is the store's own and
+// nobody else can wait for it: its sync, which nothing can end, and its connection are over
+// when the close returns.
+func TestCloseWaitsForTheReclaimer(t *testing.T) {
+	db, gate, _ := openHoldDB(t)
+	begun, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var synced atomic.Bool
+	gate.synced.fault = func() error {
+		once.Do(func() { close(begun); <-goOn; synced.Store(true) })
+		return nil
+	}
+	pool := sqlitePoolOf(db)
+	exec := func(query string) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(holdRows)
+	unpin := pinSnapshot(t, db) // the copy ends here, so something is left to sync
+	exec(`INSERT INTO hold_rows(v) VALUES (x'beef')`)
+	hold := &walHold{done: make(chan struct{}), began: time.Now(), settled: -1}
+	gate.mu.Lock()
+	gate.walHold, gate.reclaiming = hold, true // the test makes the attempt
+	gate.walTailRefusals, gate.walTailSince, gate.walTailLast = 1, time.Now().Add(-reclaimTailWait), time.Now()
+	gate.mu.Unlock()
+	attempt := make(chan error, 1)
+	go func() { attempt <- gate.reclaimOnce(context.Background(), hold) }()
+	<-begun
+	unpin()
+	closed := make(chan error)
+	go func() { closed <- db.Close() }()
+	for !pool.isClosed() {
+		runtime.Gosched()
+	}
+	select {
+	case <-closed:
+		t.Fatal("the close returned during a sync")
+	default:
+	}
+	close(goOn)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-attempt; err != nil {
+		t.Errorf("an attempt that the close ended counts as failed: %v", err)
+	}
+	gate.mu.Lock()
+	gate.walHold, gate.reclaiming = nil, false
+	gate.walHolding.Store(false)
+	gate.mu.Unlock()
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if !synced.Load() || pool.live != 0 {
+		t.Errorf("synced %v, %d connections open after the close", synced.Load(), pool.live)
+	}
+}

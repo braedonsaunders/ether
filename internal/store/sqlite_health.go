@@ -51,13 +51,24 @@ const (
 
 // MonitorSQLite probes the schema on a single read-only connection. At most
 // one probe can be stuck in the driver. A stuck probe publishes its start
-// before entering SQLite so Snapshot can diagnose it without a new query.
+// before entering SQLite so Snapshot can diagnose it without a new query. The returned
+// function returns when the connection is closed, or after a while when it is stuck.
 func MonitorSQLite(path string) (*SQLiteMonitor, context.CancelFunc) {
 	uri := sqliteReadDSN(path, "250")
 	m := &SQLiteMonitor{gate: gateFor(uri)}
 	ctx, cancel := context.WithCancel(context.Background())
-	go m.run(perftrace.WithOrigin(ctx, "sqlite health probe"), path)
-	return m, cancel
+	over := make(chan struct{})
+	go func() {
+		defer close(over)
+		m.run(perftrace.WithOrigin(ctx, "sqlite health probe"), path)
+	}()
+	return m, func() {
+		cancel()
+		select {
+		case <-over:
+		case <-time.After(sqliteOpenEndLimit):
+		}
+	}
 }
 
 // OpenSQLiteReader opens a separate read-only pool for interactive reads.

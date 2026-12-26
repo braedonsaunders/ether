@@ -180,6 +180,11 @@ type sqliteConns struct {
 	opening map[*connWaiter]context.CancelFunc
 	opened  chan struct{}
 	closed  bool
+	// own counts the store's own work on a connection of this pool, which close ends
+	// through life and waits for: nobody else knows of it.
+	own  sync.WaitGroup
+	life context.Context
+	end  context.CancelFunc
 
 	waited atomic.Int64 // nanoseconds, like sql.DBStats.WaitDuration
 }
@@ -204,7 +209,8 @@ func (p *sqliteConns) takeWaiter(entry *list.Element) *connWaiter {
 var errSQLiteClosed = errors.New("sql: database is closed")
 
 func newSQLiteConns(open func(context.Context) (*sqliteConn, error), gate *writeGate, capacity int) *sqliteConns {
-	return &sqliteConns{open: open, gate: gate, capacity: max(capacity, 1)}
+	life, end := context.WithCancel(context.Background())
+	return &sqliteConns{open: open, gate: gate, capacity: max(capacity, 1), life: life, end: end}
 }
 
 // take returns a connection for the caller alone. A caller that has to wait
@@ -527,7 +533,8 @@ func (p *sqliteConns) isClosed() bool {
 
 // close ends the pool. Idle connections and those being opened are closed before
 // it returns, because the caller may replace or delete the file next; one that is
-// still in use is closed when its checkout is.
+// still in use is closed when its checkout is. The store's own work (beginOwn) and the
+// handles that are being closed off the request path are over as well.
 func (p *sqliteConns) close() error {
 	defer p.gate.kickReclaim()
 	p.mu.Lock()
@@ -536,6 +543,7 @@ func (p *sqliteConns) close() error {
 		return nil
 	}
 	p.closed = true
+	p.end()
 	var opened chan struct{}
 	if len(p.opening) > 0 {
 		opened = make(chan struct{})
@@ -555,15 +563,35 @@ func (p *sqliteConns) close() error {
 	for _, conn := range idle {
 		err = errors.Join(err, conn.closeNative())
 	}
-	if opened != nil {
-		limit := time.NewTimer(sqliteOpenEndLimit)
-		defer limit.Stop()
-		select {
-		case <-opened:
-		case <-limit.C:
+	// A sync under way can't be ended and takes seconds on a slow disk. On Windows its
+	// handle on the file would keep the caller from replacing it.
+	p.own.Wait()
+	limit := time.NewTimer(sqliteOpenEndLimit)
+	defer limit.Stop()
+	for _, ended := range []<-chan struct{}{opened, retiredSQLiteConnectionsClosed()} {
+		if ended != nil {
+			select {
+			case <-ended:
+			case <-limit.C:
+				return err
+			}
 		}
 	}
 	return err
+}
+
+// beginOwn admits work of the store itself on a connection of the pool. The context ends
+// when the pool is closed; done is called when the connection has been given back.
+func (p *sqliteConns) beginOwn(ctx context.Context) (work context.Context, done func(), ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, nil, false
+	}
+	p.own.Add(1)
+	work, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(p.life, cancel)
+	return work, func() { stop(); cancel(); p.own.Done() }, true
 }
 
 // Retire handles discarded by database/sql and canceled opens off the
@@ -575,6 +603,19 @@ var sqliteRetired struct {
 	mu      sync.Mutex
 	queue   []func() error
 	running bool
+	over    chan struct{} // closed when it no longer runs
+}
+
+// retiredSQLiteConnectionsClosed returns a channel that is closed when all handles retired
+// so far are closed, or nil when there are none.
+func retiredSQLiteConnectionsClosed() <-chan struct{} {
+	r := &sqliteRetired
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.running {
+		return nil
+	}
+	return r.over
 }
 
 func retireSQLiteConnection(closeNative func() error) error {
@@ -586,7 +627,9 @@ func retireSQLiteConnection(closeNative func() error) error {
 	}
 	r.queue = append(r.queue, closeNative)
 	start := !r.running
-	r.running = true
+	if start {
+		r.running, r.over = true, make(chan struct{})
+	}
 	r.mu.Unlock()
 	if start {
 		go drainRetiredSQLiteConnections()
@@ -601,6 +644,7 @@ func drainRetiredSQLiteConnections() {
 		if len(r.queue) == 0 {
 			r.running = false
 			r.queue = nil
+			close(r.over)
 			r.mu.Unlock()
 			return
 		}
