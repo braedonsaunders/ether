@@ -602,7 +602,7 @@ func (s *Service) PreloadChoices(ctx context.Context, user int64, keys []core.Ra
 			choiceErr := err
 			if err == nil {
 				s.cacheChoice(gen, key, value)
-			} else if cached, ok := s.choices.Get(key); ok {
+			} else if cached, ok := s.cachedChoice(key); ok {
 				value, choiceErr = cached, nil
 			}
 			// Keep the batch outcome for the render, even on failure. A
@@ -628,6 +628,12 @@ func (s *Service) choiceSnapshotGeneration() uint64 {
 	s.choiceMu.Lock()
 	defer s.choiceMu.Unlock()
 	return s.choiceGeneration
+}
+
+func (s *Service) cachedChoice(key string) (storedValue, bool) {
+	s.choiceMu.Lock()
+	defer s.choiceMu.Unlock()
+	return s.choices.Get(key)
 }
 
 func (s *Service) cacheChoice(gen uint64, key string, value storedValue) {
