@@ -673,7 +673,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			}
 			at = g.directFailureTime(srcpos)
 			ng, err := m.failoverWith(ctx, s, g, at, failoverOpts{
-				reason: reason, strictDirect: boundedDirect, quietFailure: usenetFull,
+				reason: reason, strictDirect: boundedDirect, quietFailure: usenetFull || waits,
 				missingArticle: errors.Is(rerr, core.ErrArticleMissing),
 			})
 			if errors.Is(err, errRequireRemux) {
@@ -690,6 +690,14 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 					if m.outlast(ctx, s, g, &refusals, wait) {
 						continue
 					}
+					return errEndResponse
+				}
+				if waits && ctx.Err() == nil && !s.isClosed() {
+					// The look was quiet, but the film does end.
+					m.log.ErrorContext(ctx, "the source did not come back and there is no other copy", "session", s.id, "release", g.releaseID(), "waited_ms", m.now().Sub(refusals.since).Milliseconds(), "err", err)
+					m.recordTimelineContext(ctx, s, TimelineEvent{Kind: "failover", Level: "warn", Failing: true,
+						Message: "Playback recovery found no working alternate", Detail: reason})
+					m.emitEvent("error", s, err)
 				}
 				if boundedDirect && ctx.Err() == nil {
 					m.Stop(s.id)

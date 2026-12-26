@@ -95,3 +95,59 @@ func TestRetryableDirectPlayKeepsSourceDuringSlowDeliveryButHLSCanAdapt(t *testi
 		t.Fatal("HLS adaptation was disabled")
 	}
 }
+
+// failingSource answers with errors and lets half a minute pass at each, some times.
+type failingSource struct {
+	retryDirectSource
+	times  int
+	passes func()
+	heal   func()
+}
+
+func (s *failingSource) ReadAt(p []byte, off int64) (int, error) {
+	n, err := s.retryDirectSource.ReadAt(p, off)
+	if err != nil {
+		s.passes()
+		if s.times--; s.times == 0 {
+			s.heal()
+		}
+	}
+	return n, err
+}
+
+// A look for another copy that finds none is no failure of a film that goes on: History
+// has it as failed only when it ends.
+func TestFilmThatGoesOnIsNotCalledFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		times int
+		want  int
+	}{{"the source comes back", 2, 0}, {"the source stays away", 0, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := mkv("A", 200000, 100*time.Second)
+			h := newHarness(t, []*fakeRelease{a}, []string{"A"})
+			ps := h.prepare(owner, movieKey, "c1")
+			h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionDirectPlay})
+			s := h.m.lookup(ps.ID)
+			g := s.current()
+			<-g.indexReady
+			a.setFail(120000, 130000, core.ErrSourceUnavailable)
+			g.src = &failingSource{retryDirectSource: retryDirectSource{g.src}, times: tc.times,
+				passes: func() { h.clock.Advance(30 * time.Second) }, heal: func() { a.setFail(0, 0, nil) }}
+			var failures atomic.Int32
+			defer h.m.Subscribe(func(ev Event) {
+				if ev.Kind == "error" {
+					failures.Add(1)
+				}
+			})()
+			var body bytes.Buffer
+			err := h.m.streamClient(t.Context(), &body, s, 0, 200000)
+			if goesOn := err == nil && body.Len() == 200000; goesOn != (tc.want == 0) {
+				t.Fatalf("%d bytes, %v", body.Len(), err)
+			}
+			if _, alive := h.m.Session(ps.ID); alive != (tc.want == 0) || int(failures.Load()) != tc.want {
+				t.Fatalf("alive %v, called failed %d times, want %d", alive, failures.Load(), tc.want)
+			}
+		})
+	}
+}
