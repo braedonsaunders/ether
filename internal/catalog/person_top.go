@@ -103,6 +103,9 @@ func (c *Catalog) popularity(ctx context.Context, stale time.Duration) (*popular
 		if reading.err != nil {
 			return nil, reading.err
 		}
+		if reading.order.version == version {
+			return reading.order, nil // however long it took
+		}
 	}
 }
 

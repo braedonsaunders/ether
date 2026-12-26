@@ -33,18 +33,23 @@ func init() {
 	const unfilled = `
 DELETE FROM schema_migrations WHERE component='` + shelfProjectionBackfill + `' AND version=3;
 DELETE FROM schema_migration_progress WHERE component='` + shelfProjectionBackfill + `' AND version=3;`
+	// Each of these keeps everybody from the counts, beside servers that still answer, so
+	// a database that has no copy, from 0.4.1, is only asked.
 	store.RegisterDialect(shelfNumberCountsRetired, 1, store.Postgres, `
-DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_add ON plugin_facet_number_count;
-DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_change ON plugin_facet_number_count;
-DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_remove ON plugin_facet_number_count;
-DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_mark ON plugin_facet_number_count;
-DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_sync ON plugin_facet_number_count;
-DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_add();
-DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_change();
-DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_remove();
-DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_mark();
-DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_sync();
-ALTER TABLE plugin_facet_number_count DROP COLUMN IF EXISTS shelf_prefix_counted;
+DO $$ BEGIN
+IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='plugin_facet_number_count' AND column_name='shelf_prefix_counted') THEN
+ DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_add ON plugin_facet_number_count;
+ DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_change ON plugin_facet_number_count;
+ DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_remove ON plugin_facet_number_count;
+ DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_mark ON plugin_facet_number_count;
+ DROP TRIGGER IF EXISTS plugin_facet_number_count_shelf_prefix_sync ON plugin_facet_number_count;
+ DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_add();
+ DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_change();
+ DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_remove();
+ DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_mark();
+ DROP FUNCTION IF EXISTS plugin_facet_number_count_shelf_prefix_sync();
+ ALTER TABLE plugin_facet_number_count DROP COLUMN shelf_prefix_counted;
+END IF; END $$;
 DROP TABLE IF EXISTS `+shelfNumberCountsTable+`;`+unfilled)
 }
 
