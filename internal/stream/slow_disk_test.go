@@ -188,4 +188,64 @@ func TestAPrefetchWaitsForTheCacheDisk(t *testing.T) {
 	})
 }
 
+// The same with the read-ahead to the disk beside the reader, at the pace of a
+// film of 75 Mbit/s and with one jump.
+func TestAFilmPlaysOnBesideTheReadAheadToASlowDisk(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		speed float64
+		hangs bool
+	}{{"fast", 100e6, false}, {"slow", 1e6, false}, {"hanging", 1e6, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const rate = 75e6 / 8
+				disk := newSlowDisk(tc.speed)
+				if tc.hangs {
+					disk.stop = make(chan struct{})
+				}
+				e, f, src, _ := slowDiskFilm(t, disk, 200)
+				e.UpdatePlaybackReadAhead(5 * time.Minute)
+				src.SetPlaybackRate(rate)
+				buf := make([]byte, 256<<10)
+				var longest time.Duration
+				play := func(from, to int64) {
+					began, start := time.Now(), from
+					for from < to {
+						at := time.Now()
+						n, err := src.ReadAt(buf, from)
+						if err != nil && from+int64(n) < src.plan.size {
+							t.Fatalf("read at %d: %v", from, err)
+						}
+						longest = max(longest, time.Since(at))
+						from += int64(n)
+						time.Sleep(time.Until(began.Add(time.Duration(float64(from-start) / rate * float64(time.Second)))))
+					}
+				}
+				play(0, src.plan.size*4/10)
+				play(src.plan.size*6/10, src.plan.size)
+				if longest > 2*f.latency {
+					t.Errorf("a read waited %v", longest)
+				}
+				fetched, twice := 0, 0
+				f.mu.Lock()
+				for _, n := range f.bodyCalls {
+					fetched += n
+					twice += n - 1
+				}
+				f.mu.Unlock()
+				// Around a start and a jump the two read-aheads may meet once.
+				if twice > 25 {
+					t.Errorf("%d articles were fetched a second time", twice)
+				}
+				t.Logf("longest wait %v, %d articles fetched, %d of them a second time, %d kept", longest, fetched, twice, disk.count())
+				if disk.stop != nil {
+					close(disk.stop)
+				}
+				_ = src.Close()
+				_ = e.Close()
+			})
+		})
+	}
+}
+
 var _ core.SegmentCache = (*slowDisk)(nil)

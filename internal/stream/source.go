@@ -1296,7 +1296,12 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			if rctx.Err() == nil && fo.noHot && hc != nil && !hc.Has(releaseID, global) && !covered(j.pf, j.i) &&
 				e.beginCacheWrite(rel, releaseID) {
 				defer e.endCacheWrite(rel, releaseID)
-				if perr := e.putSegment(releaseID, global, seg); perr != nil {
+				release, perr := e.waitReserveSegmentWrite(rctx, int64(cap(seg.data)))
+				if perr == nil {
+					defer release()
+					perr = e.putSegment(releaseID, global, seg)
+				}
+				if perr != nil {
 					if debuggate.Enabled(rctx, e.log) {
 						e.log.Debug("prefetch cache put failed", "release_ref", logredact.Fingerprint(releaseID), "segment", global, "outcome", logredact.ErrorKind(perr))
 					}
