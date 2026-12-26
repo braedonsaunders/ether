@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -14,16 +15,21 @@ import (
 // A chunk that a save interrupts goes on with half of its titles, down to one, and
 // each title is written once.
 func TestChunkThatGaveWayGoesOnWithHalf(t *testing.T) {
-	c := newChunkTestCatalog(t)
-	defer c.Close()
-	if store.DialectOf(c.db) != store.SQLite {
-		t.Skip("PostgreSQL's writers don't queue behind each other")
-	}
 	ctx := t.Context()
+	db, err := store.Open(ctx, t.TempDir()) // only a file has a queue of writers
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
 	saved := make(chan error, 64)
 	saves := 0
 	var tried, written []int
-	err := c.writePaced(ctx, 20, 16, nil, nil, func(ctx context.Context, start, end int) error {
+	err = c.writePaced(ctx, 20, 16, nil, nil, func(ctx context.Context, start, end int) error {
 		tried = append(tried, end-start)
 		err := c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES('chunk','') ON CONFLICT(k) DO UPDATE SET v=v||'x'`); err != nil {
