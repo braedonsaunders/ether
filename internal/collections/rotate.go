@@ -1,9 +1,11 @@
 package collections
 
 import (
+	"cmp"
 	"context"
 	"hash/fnv"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -276,7 +278,13 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 	addonBuilds := map[string]int{}
 	built := 0
 	attempted := false
-	for _, deadline := range deadlines {
+	// Home leaves out a row whose collection has never been built, and nothing but this
+	// builds it. Refreshes of the others can wait.
+	order := slices.Clone(deadlines)
+	slices.SortStableFunc(order, func(a, b collectionDeadline) int {
+		return cmp.Compare(builtBefore(rows[a.id]), builtBefore(rows[b.id]))
+	})
+	for _, deadline := range order {
 		if ctx.Err() != nil {
 			break
 		}
@@ -318,6 +326,9 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			continue
 		}
 		if attempted && spacing > 0 && !schedule.Wait(ctx, time.Now, spacing) {
+			break
+		}
+		if s.makeWay(ctx) != nil {
 			break
 		}
 		attempted = true
@@ -364,6 +375,14 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		s.recordScan(next)
 	}
 	return built
+}
+
+// builtBefore is 0 for a collection that was never built, and 1 for the others.
+func builtBefore(row *specRow) int {
+	if row != nil && (row.lastBuilt.IsZero() || row.buildHash == "") {
+		return 0
+	}
+	return 1
 }
 
 func (s *Service) due(row *specRow) bool {
