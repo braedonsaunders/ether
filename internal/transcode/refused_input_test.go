@@ -19,12 +19,16 @@ import (
 type refusedLease struct {
 	flowLease
 	refused, gone atomic.Bool
+	goneAt        atomic.Int64
 	missed        chan struct{}
 }
 
 func (l *refusedLease) EncoderInputWaitingForData() bool { return false }
 func (l *refusedLease) EncoderInputGone() bool           { return l.gone.Load() }
-func (l *refusedLease) EncoderInputMissed()              { l.missed <- struct{}{} }
+func (l *refusedLease) EncoderInputGoneSince(began time.Time) bool {
+	return l.gone.Load() && !time.Unix(0, l.goneAt.Load()).Before(began)
+}
+func (l *refusedLease) EncoderInputMissed() { l.missed <- struct{}{} }
 
 func (l *refusedLease) EncoderInputRefused() bool { return l.refused.Load() }
 
@@ -188,5 +192,84 @@ func TestQualitiesAreNotBlamedForAServerThatIsAway(t *testing.T) {
 		if !s.inputFailed || len(s.failedRungRoutes)+len(s.failedRungs) > 0 {
 			t.Errorf("hw=%v: input failed=%v, blamed %v %v", hw, s.inputFailed, s.failedRungRoutes, s.failedRungs)
 		}
+	}
+}
+
+// A player gives up on a piece after half a minute and asks again, and with several
+// qualities that replaces the encoder. None lives until FFmpeg ends by itself. The film
+// ends all the same, at the same time as with one quality, and begins no other encoder.
+func TestFilmEndsAlthoughEachRequestReplacesItsEncoder(t *testing.T) {
+	for _, qualities := range []int{1, 4} {
+		t.Run(fmt.Sprint(qualities), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fr := newFakeRunner()
+				m := newTestManager(t, fr, config.Transcode{})
+				m.opts.maxAhead, m.opts.stallTimeout = time.Minute, 30*time.Second
+				lease := &refusedLease{missed: make(chan struct{}, 1)}
+				s := &Session{m: m, log: slog.Default(), total: 200, endSeg: -1, resumeAt: -1, segDur: 4 * time.Second, inflight: map[int]int{37: 1}, lastReq: 37, changed: make(chan struct{}),
+					proto: core.ProtocolHLS, adaptiveHLS: qualities > 1, rungs: make([]rung, qualities)}
+				began := time.Now()
+				var w runWatchdog
+				var procs []*fakeProc
+				run37 := func() {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					s.stopRunForLocked("asked again")
+					p := &fakeProc{done: make(chan struct{}), kill: make(chan struct{})}
+					go func() { <-p.kill; close(p.done) }()
+					procs = append(procs, p)
+					s.cur, w = &run{proc: p, inputWait: lease, startSeg: 37, started: time.Now(), seq: len(procs), stderr: newTailBuffer(5)}, runWatchdog{}
+				}
+				run37()
+				for !s.inputFailed && time.Since(began) < 5*time.Minute {
+					time.Sleep(time.Second)
+					since := time.Since(began)
+					lease.refused.Store(since < 75*time.Second)
+					// Each try of a run after that ends with the server's error after some seconds.
+					if since >= 75*time.Second && time.Since(s.cur.started) >= 6*time.Second {
+						lease.goneAt.Store(time.Now().UnixNano())
+						lease.gone.Store(true)
+					}
+					if qualities > 1 && int(since/time.Second)%31 == 0 {
+						run37()
+					}
+					w.check(s, s.cur)
+				}
+				if took := time.Since(began); !s.inputFailed || took > 90*time.Second {
+					t.Fatalf("the film has ended: %v, after %v and %d encoders", s.inputFailed, took, len(procs))
+				}
+				<-lease.missed // playback tells it
+				synctest.Wait()
+				for i, p := range procs {
+					select {
+					case <-p.done:
+					default:
+						t.Errorf("encoder %d still runs", i+1)
+					}
+				}
+				s.mu.Lock()
+				err := s.startRunForLocked(37, false, "asked again")
+				s.mu.Unlock()
+				if !errors.Is(err, errInputExhausted) || s.failures != 0 {
+					t.Fatalf("a request after the end: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// The rest was put off, and the server is asked anew when the player gets there: what an
+// encoder before it was told doesn't end it.
+func TestPutOffRestAsksTheServerAnew(t *testing.T) {
+	s, r, _ := burnWatchSession(t, false, false, time.Minute, 100)
+	lease := &refusedLease{missed: make(chan struct{}, 1)}
+	lease.goneAt.Store(r.started.Add(-time.Minute).UnixNano())
+	lease.gone.Store(true)
+	r.inputWait = lease
+	var w runWatchdog
+	w.check(s, r)
+	w.at = w.at.Add(-s.m.opts.stallTimeout / 2)
+	if w.check(s, r); s.inputFailed {
+		t.Fatal("ended by what an earlier encoder was told")
 	}
 }

@@ -929,16 +929,12 @@ func (s *Session) finish(r *run) {
 	if s.restartKilledLocked(r, err) {
 		return
 	}
-	if s.cur == r && !s.liveInput && inputGone(r.inputWait) && (err != nil || r.produced == 0 || s.total > 0 && r.maxDone < s.total-1) {
-		// The film's server didn't come back. That is no fault of the encoder, the
-		// graphics card or the title, and a new run would get no more.
+	if s.cur == r && !s.liveInput && inputGoneFor(r) && (err != nil || r.produced == 0 || s.total > 0 && r.maxDone < s.total-1) {
 		if next := r.next(); r.produced > 0 && !s.clientNearLocked(next) {
 			s.resumeAt = next // the player has more to play, and the server may be back then
 			return
 		}
-		s.failErr, s.inputFailed = errInputExhausted, true
-		go inputMissed(r.inputWait) // it asks playback, which has locks of its own
-		s.log.Warn("the film's source did not come back; ending the conversion", "run", r.seq, "segment", r.next(), "playhead", s.lastReq)
+		s.endGoneLocked(r)
 		return
 	}
 	if s.adaptiveHLS && !s.isDASH() && !s.liveInput && r.track >= 0 && r.track < len(s.rungs) &&

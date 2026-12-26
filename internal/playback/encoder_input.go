@@ -153,7 +153,15 @@ func (s *encoderInputScope) EncoderInputRefused() bool {
 func (s *encoderInputScope) EncoderInputGone() bool {
 	s.refusal.mu.Lock()
 	defer s.refusal.mu.Unlock()
-	return s.refusal.gone
+	return !s.refusal.gone.IsZero()
+}
+
+// EncoderInputGoneSince is EncoderInputGone for an encoder that began at a time: it has
+// been told so itself, and not only one before it.
+func (s *encoderInputScope) EncoderInputGoneSince(began time.Time) bool {
+	s.refusal.mu.Lock()
+	defer s.refusal.mu.Unlock()
+	return !s.refusal.gone.IsZero() && !s.refusal.gone.Before(began)
 }
 
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }

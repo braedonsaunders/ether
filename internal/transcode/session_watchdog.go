@@ -135,6 +135,14 @@ func (w *runWatchdog) check(s *Session, r *run) {
 		w.segments = r.produced
 		return
 	}
+	if !s.liveInput && !s.inputFailed && s.handoff == nil && now.Sub(w.at) >= min(goneRest, timeout) && inputGoneFor(r) && s.clientNearLocked(r.next()) {
+		// FFmpeg asks for its input again and again before it ends. A player that asks for
+		// the piece anew can replace the encoder each time before that, so that none ends.
+		s.endGoneLocked(r)
+		s.stopRunForLocked("the source did not come back")
+		s.broadcastLocked()
+		return
+	}
 	if burnPreload || now.Sub(w.at) < timeout {
 		return
 	}
@@ -169,6 +177,25 @@ func inputRefused(lease any) bool {
 func inputGone(lease any) bool {
 	input, ok := lease.(interface{ EncoderInputGone() bool })
 	return ok && input.EncoderInputGone()
+}
+
+// inputGoneFor is inputGone, noticed by a run itself. One that was put off and begins
+// later asks the server anew.
+func inputGoneFor(r *run) bool {
+	input, ok := r.inputWait.(interface{ EncoderInputGoneSince(time.Time) bool })
+	return ok && input.EncoderInputGoneSince(r.started)
+}
+
+// goneRest is how long an encoder may still work on what it has read when its input is gone.
+const goneRest = 3 * time.Second
+
+// endGoneLocked ends the conversion with one error: the player needs what the film's
+// server, which didn't come back, still has. That is no fault of the encoder, the graphics
+// card or the title, and a new run would get no more.
+func (s *Session) endGoneLocked(r *run) {
+	s.failErr, s.inputFailed = errInputExhausted, true
+	go inputMissed(r.inputWait) // it asks playback, which has locks of its own
+	s.log.Warn("the film's source did not come back; ending the conversion", "run", r.seq, "segment", r.next(), "playhead", s.lastReq)
 }
 
 // inputMissed says that the player needs what such an input doesn't give any more.

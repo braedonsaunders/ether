@@ -343,20 +343,23 @@ func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generatio
 type encoderRefusal struct {
 	mu    sync.Mutex
 	until time.Time // on the wall clock, for the encoder's watchers
-	gone  bool      // the wait has run out
+	gone  time.Time // when the wait had last run out; zero while the film goes on
 }
 
 // bytes notes that the encoder gets some, and whether they show that the server is back.
 func (r *encoderRefusal) bytes(back bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.until, r.gone = time.Time{}, r.gone && !back
+	r.until = time.Time{}
+	if back {
+		r.gone = time.Time{}
+	}
 }
 
 func (r *encoderRefusal) giveUp() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.gone = true
+	r.gone = time.Now()
 }
 
 func (r *encoderRefusal) waitUntil(until time.Time) {
