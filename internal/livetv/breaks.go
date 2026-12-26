@@ -2,7 +2,6 @@ package livetv
 
 import (
 	"encoding/json"
-	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -48,9 +47,9 @@ const breakPointsAfter = frontend.MaxLiveGuideSpan + 24*time.Hour
 
 // publishBreaks saves an episode's breaks in every channel that airs it, where they stay
 // for its next airing, whenever and on whichever server that is. An episode that has
-// breaks already and airs within breakPointsAfter keeps those; its next airing merges
-// what was learned meanwhile. The channel is updated with compare-and-swap, so an
-// owner's save always wins.
+// breaks already keeps them: a plan is laid out from days back, and other breaks in an
+// airing that is over would move what is on now. The channel is updated with
+// compare-and-swap, so an owner's save always wins.
 func (s *Service) publishBreaks(key core.RatingKey, points []markers.BreakPoint, duration int64, releaseID, revision string) {
 	cs, err := s.virtualChannels(s.serviceContext())
 	if err != nil {
@@ -93,26 +92,15 @@ func (s *Service) saveBreaks(listed Channel, key core.RatingKey, points []marker
 	if json.Unmarshal([]byte(raw), &document) != nil {
 		return false, false
 	}
-	now := s.o.Now()
-	planned, known := false, false
-	soon := func() bool {
-		if !planned {
-			planned = true
-			c.lengths = s.knownChannelLengths(c.ID)
-			// The preceding content slice belongs to it, too: during a break inside a
-			// programme what is on air has no key.
-			for _, airing := range Schedule(s.graphicsChannel(c), now.Add(-time.Duration(duration)*time.Millisecond-time.Hour), now.Add(breakPointsAfter)) {
-				if known = airing.Item.Key == key; known {
-					break
-				}
-			}
-		}
-		return known
-	}
 	walkNaturalBreakItems(document, c.Look, func(v map[string]any, policy *ChannelLook) {
 		id, ok := v["key"].(float64)
 		if !ok || core.RatingKey(id) != key {
 			return
+		}
+		for _, field := range []string{"breakPoints", "breakPointsMs"} {
+			if known, _ := v[field].([]any); len(known) > 0 {
+				return
+			}
 		}
 		d, _ := v["durationMs"].(float64)
 		if d <= 0 {
@@ -128,16 +116,7 @@ func (s *Service) saveBreaks(listed Channel, key core.RatingKey, points []marker
 		for _, point := range selected {
 			offsets = append(offsets, point.AtMS)
 		}
-		oldJSON, _ := json.Marshal(v["breakPoints"])
-		var old []markers.BreakPoint
-		_ = json.Unmarshal(oldJSON, &old)
-		if slices.Equal(old, selected) && v["breakReleaseId"] == releaseID && v["breakRevision"] == revision {
-			return
-		}
-		if len(old) > 0 && soon() {
-			return
-		}
-		v["breakAvailableAfterMs"] = now.Add(breakPointsAfter).UnixMilli()
+		v["breakAvailableAfterMs"] = s.o.Now().Add(breakPointsAfter).UnixMilli()
 		v["breakPoints"] = selected
 		v["breakPointsMs"] = offsets
 		v["breakReleaseId"] = releaseID

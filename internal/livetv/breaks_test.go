@@ -132,6 +132,7 @@ func TestAnAiringTeachesTheNext(t *testing.T) {
 	s.mu.Unlock()
 	s.o.BreakPoints = &markers.BreakStore{DB: s.o.DB}
 	seen := make(chan breakObservation, 1)
+	release := "release"
 	airs := func(estimated bool, acts ...time.Duration) {
 		t.Helper()
 		info := core.MediaInfo{Duration: 22 * time.Minute, Estimated: estimated}
@@ -139,7 +140,7 @@ func TestAnAiringTeachesTheNext(t *testing.T) {
 			info.Chapters = append(info.Chapters, core.Chapter{Title: "Act 2", Start: at})
 		}
 		airing := &breakTapDecoder{Decoder: endedDecoder{}, tap: markers.NewBreakTap(info.Duration), output: seen,
-			input: markers.BreakInput{Key: c.Items[0].Key, ReleaseKey: "release", ReleaseID: "release", Revision: "revision", Info: info}}
+			input: markers.BreakInput{Key: c.Items[0].Key, ReleaseKey: release, ReleaseID: release, Revision: "revision", Info: info}}
 		if err := airing.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -187,15 +188,74 @@ func TestAnAiringTeachesTheNext(t *testing.T) {
 	if len(next) == 0 || len(next[len(next)-1].Item.BreakPointsMS) != 1 {
 		t.Fatalf("three weeks later: %+v", next)
 	}
-	// It has breaks now and airs again soon: more of them must wait.
+	// It has breaks now: another airing and another release leave them, and with them every
+	// airing before and after.
 	before = plan(read(s))
 	airs(false, 14*time.Minute)
-	if plan(read(s)) != before {
-		t.Fatal("known breaks changed under a visible guide")
+	release = "another"
+	airs(false, 5*time.Minute)
+	if item := read(s).Items[0]; plan(read(s)) != before || len(item.BreakPoints) != 1 || item.BreakReleaseID != "release" {
+		t.Fatalf("known breaks changed: %+v", item)
 	}
 	// The titles are read from the library again when a channel is saved.
 	saved := read(other)
 	if err := other.expand(t.Context(), &saved); err != nil || len(saved.Items[0].BreakPoints) != 1 {
 		t.Fatalf("lost with a save: %+v, %v", saved.Items[0], err)
+	}
+}
+
+// Two channels hold an episode, in order and without repeats for two
+// weeks. What it teaches when it airs on one moves nothing in the guide of either.
+func TestLearnedBreaksMoveNoGuide(t *testing.T) {
+	now := time.Date(2026, 11, 5, 18, 0, 0, 0, time.UTC)
+	s := testService(t, Options{Now: func() time.Time { return now }})
+	s.o.BreakPoints = &markers.BreakStore{DB: s.o.DB}
+	p, _ := EraBreakPattern("1980s")
+	var items []Item
+	for i := range 40 {
+		items = append(items, Item{Key: core.EpisodeKey(1, 1, i+1), ShowKey: core.ShowKey(1), DurationMS: 1320000, Title: "Episode"})
+	}
+	// Its breaks were known on the second channel before.
+	known := items[3]
+	known.BreakPoints, known.BreakPointsMS, known.BreakReleaseID = []BreakPoint{{AtMS: 600000, Source: "chapters", Confidence: .99}}, []int64{600000}, "old"
+	plans := func() (out []string) {
+		for _, id := range []string{"first", "second"} {
+			c, err := s.Channel(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.clipDuration = func(string, string) (time.Duration, bool) { return 0, false }
+			var b strings.Builder
+			for _, p := range Schedule(c, now.Add(-24*time.Hour), now.Add(frontend.MaxLiveGuideSpan)) {
+				fmt.Fprintln(&b, p.ID, p.Start, p.End, p.Item.Key, p.Item.BreakPointsMS)
+			}
+			if b.Len() == 0 {
+				t.Fatal("empty plan")
+			}
+			out = append(out, b.String())
+		}
+		return out
+	}
+	for i, id := range []string{"first", "second"} {
+		c := testChannel()
+		c.ID, c.Number, c.Look = id, fmt.Sprint(i+1), &ChannelLook{BreakPattern: &p, ReelID: "ads"}
+		c.Items = append([]Item(nil), items...)
+		c.Mode, c.RepeatDays = "order", 14
+		if id == "second" {
+			c.Items[3] = known
+		}
+		if _, err := s.SaveChannel(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := plans()
+	s.storeBreakObservation(breakObservation{input: markers.BreakInput{Key: items[3].Key, ReleaseKey: "new", ReleaseID: "new", Revision: "revision", Info: core.MediaInfo{Duration: 22 * time.Minute}},
+		points: []markers.BreakPoint{{AtMS: 420000, Source: "detected", Confidence: .91}}})
+	first, err := s.Channel(t.Context(), "first")
+	if err != nil || len(first.Items[3].BreakPoints) != 1 {
+		t.Fatalf("not learned: %+v, %v", first.Items[3], err)
+	}
+	if after := plans(); after[0] != before[0] || after[1] != before[1] {
+		t.Fatal("a guide moved")
 	}
 }
