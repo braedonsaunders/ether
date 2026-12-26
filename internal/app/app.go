@@ -1432,6 +1432,7 @@ func (a *App) Run(ctx context.Context) error {
 	a.log.Info("Ether listening", "addr", addr.String(), "ui", uiURL,
 		"version", a.opts.Version, "spike", a.spikeLibrary != nil)
 	if !a.opts.fixtureFakeClock {
+		background.run(ctx, "title index", a.warmTitleIndex)
 		background.run(ctx, "lane", func(ctx context.Context) { lane.Run(ctx, a.log.With("component", "lane")) })
 		background.run(ctx, "debrid claim shadow", func(ctx context.Context) { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
 	}

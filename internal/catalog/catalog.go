@@ -335,10 +335,13 @@ type Catalog struct {
 	refreshMiss   map[string]refreshFailure
 
 	// hydrating holds the TMDB refreshes running behind reads (hydrate.go).
-	hydrationHold      hydrationHold // no refresh starts before the server listens (hydration_hold.go)
-	storedSearchReady  atomic.Bool   // the stored search index covers the whole catalogue (StoredSearchReady)
-	storedSearchCheck  sync.Mutex    // concurrent first StoredSearchReady checks share one read
-	storedRankDone     atomic.Bool   // every stored posting carries its stored rank (storedRankReady)
+	hydrationHold     hydrationHold // no refresh starts before the server listens (hydration_hold.go)
+	storedSearchReady atomic.Bool   // the stored search index covers the whole catalogue (StoredSearchReady)
+	storedSearchCheck sync.Mutex    // concurrent first StoredSearchReady checks share one read
+	storedRankDone    atomic.Bool   // every stored posting carries its stored rank (storedRankReady)
+
+	storedSearchAwaited bool // storedSearchCheck; an upgrade was still filling the stored search
+
 	hydrateMu          sync.Mutex
 	hydrating          map[string]*hydration
 	hydrationChanged   chan struct{}                // hydrateMu; wakes viewers queued for admission

@@ -25,6 +25,12 @@ const (
 
 // awaitSettled returns when the start has settled, or with ctx's error.
 func awaitSettled(ctx context.Context, busy func() bool) error {
+	return awaitQuiet(ctx, upgradeHeadStart, busy)
+}
+
+// awaitQuiet returns once nobody has waited for a page for settledAfter, no
+// sooner than atLeast and no later than settleLimit after it began.
+func awaitQuiet(ctx context.Context, atLeast time.Duration, busy func() bool) error {
 	start := time.Now()
 	lastBusy := start.Add(-settledAfter)
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -38,7 +44,7 @@ func awaitSettled(ctx context.Context, busy func() bool) error {
 				lastBusy = now
 			}
 			since := now.Sub(start)
-			if since >= settleLimit || since >= upgradeHeadStart && now.Sub(lastBusy) >= settledAfter {
+			if since >= settleLimit || since >= atLeast && now.Sub(lastBusy) >= settledAfter {
 				return nil
 			}
 		}
@@ -69,6 +75,14 @@ func (a *App) afterSnapshot(job func(context.Context)) func(context.Context) {
 		if a.awaitSnapshot(ctx) == nil {
 			job(ctx)
 		}
+	}
+}
+
+// warmTitleIndex has search's title index ready while an upgrade runs, but reads
+// the titles only when nobody waits for a page.
+func (a *App) warmTitleIndex(ctx context.Context) {
+	if awaitQuiet(ctx, settledAfter, a.sqliteReadGate.ClientBusy) == nil {
+		a.catalog.WarmTitleIndex(ctx)
 	}
 }
 

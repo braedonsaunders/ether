@@ -4,8 +4,10 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 )
 
 // After an update searches take the way of the release before until the stored
@@ -53,4 +55,73 @@ func TestWatchedSequelStaysBehindTheTypedFilmUntilTheStoredSearchIsReady(t *test
 			}
 		}
 	}
+}
+
+// While an upgrade fills the stored search the title index in memory ranks the
+// searches. It is built before anybody searches, and its memory is given back
+// once the stored search answers.
+func TestTitleIndexIsBuiltWhileTheStoredSearchIsNotReadyAndGivenBackAfter(t *testing.T) {
+	if hoststat.SmallMemoryHost() {
+		t.Skip("a small host leaves the index to the first search")
+	}
+	c, ctx := matrixSearchCatalog(t)
+	c.RunPostgresStoredLexicon(ctx)
+	c.searchIx.ix.Store(nil)
+	idle := func() {
+		if done := c.BackgroundIdle(); done != nil {
+			<-done
+		}
+	}
+	setPending := func(pending int) {
+		t.Helper()
+		if _, err := c.db.ExecContext(ctx, `UPDATE catalog_search_lexicon_progress SET pending=? WHERE id=1`, pending); err != nil {
+			t.Fatal(err)
+		}
+		c.storedSearchReady.Store(false)
+	}
+	setPending(1)
+	c.WarmTitleIndex(ctx)
+	idle()
+	if c.searchIx.ix.Load() == nil {
+		t.Fatal("no title index while the stored search is not ready")
+	}
+	setPending(0)
+	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready {
+		t.Fatalf("stored search ready = %t, %v", ready, err)
+	}
+	if c.searchIx.ix.Load() != nil {
+		t.Error("the title index stays in memory although the stored search answers")
+	}
+	c.WarmTitleIndex(ctx)
+	idle()
+	if c.searchIx.ix.Load() != nil {
+		t.Error("a server with a complete stored search builds the title index at the start")
+	}
+}
+
+// A build on a large library takes seconds. A search in the middle of it must
+// not wait for it once more: the literal match answers.
+func TestSearchDoesNotWaitAgainForATitleIndexThatTakesLong(t *testing.T) {
+	c, ctx := matrixSearchCatalog(t)
+	never := make(chan struct{})
+	c.searchIx.ix.Store(nil)
+	c.searchIx.mu.Lock()
+	c.searchIx.building, c.searchIx.begun = never, time.Now()
+	c.searchIx.mu.Unlock()
+	if c.searchIndexSlow() {
+		t.Fatal("a build that has just begun already counts as slow")
+	}
+	c.searchIx.mu.Lock()
+	c.searchIx.begun = time.Now().Add(-searchIndexFirstWait)
+	c.searchIx.mu.Unlock()
+	if !c.searchIndexSlow() {
+		t.Fatal("a build that has taken longer than a search waits is still waited for")
+	}
+	titles, err := c.Search(core.WithExplicitSearch(core.WithLocalResponse(ctx)), "matrix", nil, 10)
+	if err != nil || len(titles) == 0 || titles[0].Key != core.MovieKey(2) {
+		t.Fatalf("search during the build = %v, %v, want The Matrix first", titles, err)
+	}
+	c.searchIx.mu.Lock()
+	c.searchIx.building = nil
+	c.searchIx.mu.Unlock()
 }

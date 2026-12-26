@@ -139,9 +139,18 @@ func (c *Catalog) StoredSearchReady(ctx context.Context) (bool, error) {
 	// The stored paths also read indexes and repaired rows that the same
 	// upgrade supplies, so they wait for all of it.
 	if pending != 0 || store.OnlineUpgrade(ctx, c.db).Pending() {
+		c.storedSearchAwaited = true
 		return false, nil
 	}
 	c.storedSearchReady.Store(true)
+	if c.storedSearchAwaited {
+		// Only the search in libraries of own files (localSearchNameKeys)
+		// still uses the title index: without one, give its memory back.
+		var own bool
+		if err := reader.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM libraries_catalogue_members WHERE source_id LIKE 'local:%')`).Scan(&own); err == nil && !own {
+			c.searchIx.ix.Store(nil)
+		}
+	}
 	return true, nil
 }
 

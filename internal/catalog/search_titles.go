@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/schedule"
 )
 
@@ -132,12 +133,26 @@ type searchIndexState struct {
 	at         time.Time // when the last build finished
 	next       time.Time // earliest next build after a failure
 	building   chan struct{}
+	begun      time.Time // when the running build began
 }
 
 // WarmSearch opens the saved, file-backed tail after public readiness.
 func (c *Catalog) WarmSearch(ctx context.Context) {
 	if ctx.Err() == nil {
 		c.startTailLoad()
+	}
+}
+
+// WarmTitleIndex builds the title index in memory while an upgrade still fills
+// the stored search: until then it ranks every search, and without it only the
+// literal match answers, which knows no series, no typing errors and no other
+// spellings. A small host leaves it to the first search.
+func (c *Catalog) WarmTitleIndex(ctx context.Context) {
+	if hoststat.SmallMemoryHost() {
+		return
+	}
+	if ready, err := c.StoredSearchReady(ctx); err == nil && !ready {
+		c.requestSearchIndex()
 	}
 }
 
@@ -173,7 +188,7 @@ func (c *Catalog) searchIndexes(ctx context.Context, withTail bool) *titleIndex 
 		tailDone = c.startTailLoad()
 	}
 	ix, titleDone := c.requestSearchIndex()
-	if ix != nil {
+	if ix != nil || c.searchIndexSlow() {
 		titleDone = nil
 	}
 	waitSearchLoads(ctx, titleDone, tailDone)
@@ -220,7 +235,7 @@ func (c *Catalog) requestSearchIndex() (*titleIndex, <-chan struct{}) {
 	stale := ix == nil || (gen != st.gen && now.Sub(st.at) >= searchIndexRefresh) || now.Sub(st.at) >= searchIndexMaxAge
 	if stale && st.building == nil && !now.Before(st.next) && c.beginBackground() {
 		done := make(chan struct{})
-		st.building = done
+		st.building, st.begun = done, time.Now()
 		go c.rebuildSearchIndex(gen, done)
 	}
 	return ix, st.building
@@ -229,7 +244,7 @@ func (c *Catalog) requestSearchIndex() (*titleIndex, <-chan struct{}) {
 // searchIndex waits briefly for the first snapshot when requested.
 func (c *Catalog) searchIndex(ctx context.Context, wait bool) *titleIndex {
 	ix, building := c.requestSearchIndex()
-	if ix != nil || building == nil || !wait {
+	if ix != nil || building == nil || !wait || c.searchIndexSlow() {
 		return ix
 	}
 	timer := time.NewTimer(searchIndexFirstWait)
@@ -240,6 +255,16 @@ func (c *Catalog) searchIndex(ctx context.Context, wait bool) *titleIndex {
 	case <-ctx.Done():
 	}
 	return c.searchIx.ix.Load()
+}
+
+// searchIndexSlow reports whether the running build has taken longer than a
+// search waits for it. On a large library it takes seconds: a search that comes
+// in the middle answers from the literal match at once.
+func (c *Catalog) searchIndexSlow() bool {
+	st := &c.searchIx
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.building != nil && time.Since(st.begun) >= searchIndexFirstWait
 }
 
 // searchIndexBuilding reports whether an index build is running.
