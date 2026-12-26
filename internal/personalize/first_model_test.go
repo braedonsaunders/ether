@@ -737,8 +737,8 @@ func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
 }
 
 // On a slow disk the quick rows take half a minute. A page waited for them until its limit
-// and then had the shared rows all the same, while they were read beside it. After the first
-// time nobody waits for them any more, and they stand back while a page is built.
+// and then had the shared rows all the same, while they were read beside it. When they are late
+// again nobody waits for them any more, and they stand back while a page is built.
 func TestNobodyWaitsForQuickRowsThatTakeLong(t *testing.T) {
 	begun, slow, whole := make(chan int64, 10), make(chan struct{}), make(chan struct{})
 	var busy atomic.Bool
@@ -788,16 +788,18 @@ func TestNobodyWaitsForQuickRowsThatTakeLong(t *testing.T) {
 		t.Error("waited to the end for rows that can't be there in time")
 	}
 	<-begun
+	h.e.opts.FirstModelWait = time.Millisecond // so they were late
 	close(slow)
 	<-own.done
+	h.e.opts.FirstModelWait = time.Minute
 	h.e.mu.Lock()
-	if h.e.ownRowsTook < ownRowsWithin/3 {
-		t.Errorf("they took %v", h.e.ownRowsTook)
+	if h.e.ownRowsLate != 1 || !h.e.ownRowsBy(testNow).After(testNow) {
+		t.Errorf("late %d times: nobody waits any more", h.e.ownRowsLate)
 	}
-	h.e.ownRowsTook = 2 * ownRowsWithin
+	h.e.ownRowsLate = 2
 	h.e.mu.Unlock()
 
-	// From now on it is known. The page goes out, and they are not even begun.
+	// The second time it is known. The page goes out, and they are not even begun.
 	busy.Store(true)
 	own = open(22)
 	for from := looks.Load(); looks.Load() < from+10; {

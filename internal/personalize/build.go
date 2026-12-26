@@ -1068,7 +1068,7 @@ func (e *Engine) quickRows(user core.User, own *ownRows) (*userModel, error) {
 	}
 	// Right after a start nobody knows yet how fast the disk is. When a third of the time
 	// has gone and not a third of the rows is made, the page doesn't wait for the rest.
-	look := time.AfterFunc(min(e.opts.FirstModelWait, ownRowsWithin)/3, func() {
+	look := time.AfterFunc(e.ownRowsLimit()/3, func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		if own.waiting && 3*made < all {
@@ -1079,8 +1079,11 @@ func (e *Engine) quickRows(user core.User, own *ownRows) (*userModel, error) {
 	defer look.Stop()
 	m, err := e.buildModelOf(ctx, user, false, func() { e.mu.Lock(); made++; e.mu.Unlock() })
 	if e.ctx.Err() == nil {
+		took := time.Since(begun) - (left - stand.left)
 		e.mu.Lock()
-		e.ownRowsTook = time.Since(begun) - (left - stand.left)
+		if e.ownRowsLate++; took <= e.ownRowsLimit() {
+			e.ownRowsLate = 0
+		}
 		e.mu.Unlock()
 	}
 	return m, err
@@ -1529,15 +1532,17 @@ const ownRowsAtOnce = 2
 // ownRowsWithin is how long a page waits for them: as for any other row that is late.
 const ownRowsWithin = 3 * time.Second
 
-// ownRowsBy is when a page stops waiting for rows that are begun now. When the last ones
-// took longer than anybody waits, on a slow disk half a minute, it doesn't wait at all.
+func (e *Engine) ownRowsLimit() time.Duration { return min(e.opts.FirstModelWait, ownRowsWithin) }
+
+// ownRowsBy is when a page stops waiting for rows that are begun now. When they took longer
+// than anybody waits twice in a row, on a slow disk half a minute, it doesn't wait at all.
+// Once says nothing: the first ones after a start take ten times as long as the others.
 // The caller holds e.mu.
 func (e *Engine) ownRowsBy(now time.Time) time.Time {
-	limit := min(e.opts.FirstModelWait, ownRowsWithin)
-	if e.ownRowsTook > limit {
+	if e.ownRowsLate > 1 {
 		return now
 	}
-	return now.Add(limit)
+	return now.Add(e.ownRowsLimit())
 }
 
 // viewerLimits is "" for a viewer who may see everything.
@@ -1605,7 +1610,9 @@ func (e *Engine) awaitOwnRows(ctx context.Context, user core.User) {
 	}
 	e.mu.Lock()
 	own.pages--
+	ready := !own.waiting
 	e.mu.Unlock()
+	e.log.DebugContext(ctx, "personalize: a page waited for the first rows of a viewer", "user", user.ID, "ready", ready, "took", time.Since(now))
 }
 
 type ownRowsWaiter struct {
