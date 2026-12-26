@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -781,5 +782,85 @@ func TestClearedHistoryKeepsWhatCameAfterIt(t *testing.T) {
 	again.idle()
 	if got := again.rows(); got != stored {
 		t.Errorf("after the server's end\n%s\nbefore\n%s", got, stored)
+	}
+}
+
+// The queue's worker is about to write and waits behind a clearing: nothing of what is
+// cleared comes back, neither now nor with the next start. (A mark that was asked for
+// before a clearing and accepted after it stays: until then it had no answer.)
+func TestClearedHistoryIsNotWrittenByWhoStoodBehindIt(t *testing.T) {
+	t.Run("the worker", func(t *testing.T) {
+		clearBeforeWriter(t, func(p *pendingWrites) {
+			go p.run()
+			for p.stands.Load() == 0 {
+				time.Sleep(time.Millisecond)
+			}
+		})
+	})
+	t.Run("the stop", func(t *testing.T) {
+		clearBeforeWriter(t, func(p *pendingWrites) {
+			close(p.done)
+			ctx := &askedContext{Context: context.Background(), asked: make(chan struct{})}
+			go p.close(ctx)
+			<-ctx.asked // it waits for the lock
+		})
+	})
+}
+
+type askedContext struct {
+	context.Context
+	once  sync.Once
+	asked chan struct{}
+}
+
+func (c *askedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.asked) })
+	return c.Context.Done()
+}
+
+func clearBeforeWriter(t *testing.T, write func(*pendingWrites)) {
+	ctx := t.Context()
+	n := openNotebookServer(t, t.TempDir())
+	p := n.s.pending
+	gone, both := core.MovieKey(1), core.MovieKey(2)
+	for _, film := range []core.RatingKey{gone, both} {
+		if err := n.s.Progress(ctx, 1, film, 20*time.Minute, time.Hour, "stopped"); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.s.queueMarks(ctx, 1, []core.RatingKey{film}, nil, true, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.writeDown(ctx, true)
+	k := progressKey{user: 1, key: gone}
+	taken := p.snapshot(1, []core.RatingKey{gone})[gone]
+	if err := n.s.ClearWatchHistory(ctx, 1, func(*sql.Tx) error {
+		if err := n.s.queueMarks(ctx, 1, []core.RatingKey{both}, nil, true, false); err != nil {
+			return err
+		}
+		write(p)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The next page of a book writes them, too.
+	if err := p.apply(ctx, k, taken); err != nil {
+		t.Fatal(err)
+	}
+	n.idle()
+	stored := n.rows()
+	if strings.Contains(stored, fmt.Sprint(int64(gone))) {
+		t.Errorf("what was cleared is there again\n%s", stored)
+	}
+	if want := fmt.Sprintf("watch 1 %d seen 1 at 0 ", both); !strings.Contains(stored, want) || strings.Count(stored, "history") != 1 {
+		t.Errorf("what came after it is there as\n%s\nwant once\n%s", stored, want)
+	}
+	dir := n.kill()
+	n.stop()
+	again := startNotebookServer(t, dir)
+	defer again.stop()
+	again.idle()
+	if got := again.rows(); got != stored {
+		t.Errorf("after the next start\n%s\nbefore\n%s", got, stored)
 	}
 }
