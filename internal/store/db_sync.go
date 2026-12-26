@@ -84,6 +84,7 @@ func (g *writeGate) syncCopied() bool {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.notePaidLocked(unsynced, time.Since(began))
 	// What a copy has added meanwhile may have missed this sync.
 	g.walUnsynced = min(g.walUnsynced, g.walSinceSync)
 	if !g.walTailCopy && began.Sub(g.walTailLast) <= reclaimTailPause || g.walTailCopy && began.Sub(g.walTailLast) < time.Second {

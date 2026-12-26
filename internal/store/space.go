@@ -207,7 +207,8 @@ func (v *vacuumRun) step(ctx context.Context, pages int64) (out vacuumTurn, err 
 	var turn time.Time
 	// In the queue of the writers, behind everybody else. By itself the PRAGMA
 	// takes SQLite's lock beside it, and whoever had the turn waited for that.
-	err = RunChunkTx(ctx, v.db, func(tx *sql.Tx) (err error) {
+	price := &chunkPrice{}
+	err = RunChunkTx(context.WithValue(ctx, chunkPriceKey{}, price), v.db, func(tx *sql.Tx) (err error) {
 		turn = time.Now()
 		out.pages, err = vacuumStep(ctx, tx, pages, func() bool {
 			out.waited = v.gate.writerWaits()
@@ -219,7 +220,10 @@ func (v *vacuumRun) step(ctx context.Context, pages int64) (out vacuumTurn, err 
 		return vacuumTurn{}, fmt.Errorf("incremental vacuum: %w", err)
 	}
 	out.held = time.Since(turn)
-	out.all = read + out.held
+	// What the disk has still to do for it counts for the pause in full, and for the
+	// size of the next step as RunChunkTx's other chunks count it.
+	out.all = read + out.held + price.price
+	out.held = ChunkHeld(out.held, price.price, vacuumHold)
 	out.waited = out.waited || v.gate.writerWaits()
 	return out, nil
 }

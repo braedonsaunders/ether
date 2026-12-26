@@ -1085,6 +1085,11 @@ func (c *Catalog) warmKeys(ctx context.Context, keys []core.RatingKey, pause *cl
 					}
 					return
 				}
+				// Here nobody can have joined the title yet: behind its own write
+				// there may be a person who has opened it.
+				if _, err := payForWrites(ctx, c.db); err != nil {
+					continue
+				}
 				if _, err := c.Get(ctx, k); err == nil {
 					warmed.Add(1)
 				}

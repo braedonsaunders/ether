@@ -1136,6 +1136,9 @@ func (p *onlineUpgrade) chunk(ctx context.Context, tx *sql.Tx, s *onlineStep) (p
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT online_chunk`); err != nil {
 		return false, err
 	}
+	if note, ok := ctx.Value(chunkPriceKey{}).(*chunkPrice); ok {
+		note.pace = &s.pace
+	}
 	started := time.Now()
 	_, err = migrateSQLiteChunkTx(withChunkPace(context.WithValue(ctx, onlineIndexKey{}, true), &s.pace), tx, s.m, true)
 	s.pace.observe(time.Since(started))

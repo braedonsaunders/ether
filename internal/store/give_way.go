@@ -118,12 +118,13 @@ func LongRead(ctx context.Context, db *sql.DB) (giveWay string, id int64, done f
 		case <-poll.C:
 		}
 	}
-	// A paused read keeps its snapshot, and with it the WAL.
+	// A paused read keeps its snapshot, and with it the WAL. So it doesn't pause while
+	// background writers wait for the WAL to be emptied: it ends sooner then.
 	endRead := BeginLongRead(db, "one of Ether's own long reads")
 	id = givingReadID.Add(1)
 	now := time.Now()
 	givingReads.Store(id, &givingRead{ctx: ctx, start: now, since: now, busy: func() bool {
-		return gate.clients.Load().ClientBusy() && !urgent()
+		return gate.clients.Load().ClientBusy() && !urgent() && !gate.walHolding.Load()
 	}})
 	return condition, id, sync.OnceFunc(func() {
 		givingReads.Delete(id)

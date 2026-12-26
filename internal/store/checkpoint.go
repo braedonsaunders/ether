@@ -195,6 +195,8 @@ func (g *writeGate) noteCheckpoint(frames, copied int, began time.Time) {
 		g.walTailLast, g.walTailCopy = time.Now(), true // a copy is no pause, however long the disk needs
 	}
 	if copied >= frames {
+		// SQLite has synced it, with all that was left from before.
+		g.notePaidLocked(added+g.walUnsynced, time.Since(began))
 		g.walUnsynced, g.walSinceSync = 0, 0
 	} else {
 		g.walUnsynced += added

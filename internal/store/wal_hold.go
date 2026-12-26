@@ -80,7 +80,8 @@ type sqliteChunkWriterKey struct{}
 // RunChunkTx runs one chunk of a long run of background writes, and keeps
 // the run within the WAL budget. It is RunBackgroundTx with two differences:
 // the chunk does not start while the WAL is over its budget, and the end of
-// its writer turn measures the WAL for the next chunk.
+// its writer turn measures the WAL for the next chunk. Before it starts it also
+// waits until the disk has what was written before (payDebt).
 //
 // The wait holds nothing: no admission slot, no place in the writer queue
 // and no connection. It ends when the WAL has been truncated, which a long
@@ -101,6 +102,10 @@ type chunkBeginner interface {
 func runChunkTxOn(ctx context.Context, db *sql.DB, on chunkBeginner, write func(*sql.Tx) error) error {
 	gate := gateOfDB(ctx, db)
 	begin := context.WithValue(WithSQLiteBackgroundWriter(ctx), sqliteChunkWriterKey{}, true)
+	left, err := gate.payDebt(ctx, db)
+	if err != nil {
+		return err
+	}
 	for {
 		if QueryStatsFrom(ctx) == nil {
 			if err := gate.waitSnapshotWAL(ctx); err != nil {
@@ -139,6 +144,7 @@ func runChunkTxOn(ctx context.Context, db *sql.DB, on chunkBeginner, write func(
 				return err
 			}
 			committed()
+			noteChunkPrice(ctx, db, left)
 			return nil
 		}()
 	}

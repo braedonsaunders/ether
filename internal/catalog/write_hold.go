@@ -309,6 +309,9 @@ func (c *Catalog) restAfter(ctx context.Context, worked time.Duration) error {
 	return nil
 }
 
+// payForWrites is store.PayForWrites. A test sees who calls it.
+var payForWrites = store.PayForWrites
+
 // writePaced writes count titles in chunks of at most rows. Before one it calls
 // next, if set. On SQLite it then has ahead, if set, read what the chunk needs,
 // which holds nobody up. The sync (resting) rests on a slow disk after each chunk
@@ -344,13 +347,27 @@ func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() e
 			if end-start > 1 {
 				chunk = store.Splittable(chunk)
 			}
+			// The disk has first what was written before. Only the sync waits for that:
+			// behind any other write there can be a person, also one that a refresh began.
+			sync := ctx.Value(restingWriteKey{}) != nil
+			left := 0
+			if sync {
+				var err error
+				if left, err = payForWrites(ctx, store.WorkDB(ctx, c.db)); err != nil {
+					return err
+				}
+			}
 			err := write(chunk, start, end)
 			gaveWay := end-start > 1 && store.GaveWay(err)
 			if err != nil && !gaveWay {
 				return err
 			}
 			worked += held
-			c.summaryPace.note(end-start, held)
+			price := time.Duration(0)
+			if sync {
+				price = store.WritePrice(ctx, store.WorkDB(ctx, c.db), left)
+			}
+			c.summaryPace.note(end-start, store.ChunkHeld(held, price, syncWriteHold))
 			if !gaveWay {
 				break
 			}

@@ -257,6 +257,9 @@ func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 			if pending == 0 {
 				break
 			}
+			if _, err := payForWrites(ctx, c.db); err != nil {
+				return moved, err
+			}
 			limit := rows
 			var n int64
 			turn := ctx

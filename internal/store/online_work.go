@@ -395,6 +395,7 @@ func WithOnlineTurn(ctx context.Context, after func() error) context.Context {
 
 func runOnlineStep(ctx context.Context, db *sql.DB, step OnlineStep) (bool, error) {
 	var done bool
+	ctx = context.WithValue(ctx, chunkPriceKey{}, &chunkPrice{})
 	// A long run of steps keeps to the WAL budget: a step that leaves the
 	// WAL over it makes the next one wait, here between steps and holding
 	// nothing, until the WAL has been truncated (wal_hold.go).
