@@ -68,6 +68,7 @@ type viewFactCache struct {
 	// Whoever counts holds a place: one of front while somebody waits for the
 	// number, and the one behind otherwise.
 	front, behind chan struct{}
+	listPatience  time.Duration // listTotalPatience if zero
 }
 
 // viewCount is the one count of a library for a viewer that is asked for or under
@@ -88,6 +89,10 @@ const (
 	// viewCountPatience is how long a list of libraries waits for all its numbers.
 	// On a large library nobody has opened yet one count can take many seconds.
 	viewCountPatience = 500 * time.Millisecond
+	// listTotalPatience is how long the first page of a list waits for its exact total
+	// when there is none from before. An app that trusts the first total and is told too
+	// few loses titles for good; a slow first page loses nothing.
+	listTotalPatience = 3 * time.Second
 	// viewCountLimit ends a count behind a page that never gets its turn.
 	viewCountLimit = 5 * time.Minute
 	// viewCountPlaces is how many are counted at once for people who wait. Each
@@ -110,6 +115,12 @@ func (i *instance) fillJellyfinViewFacts(r *http.Request, viewer *frontend.Viewe
 // waits for one, and the page says that it lacks something. The last number that
 // is known stands in for it.
 func (i *instance) promptLibraryCount(ctx context.Context, viewer *frontend.Viewer, viewID string) (int, bool) {
+	return i.libraryCountWithin(ctx, viewer, viewID, viewCountPatience)
+}
+
+// libraryCountWithin is promptLibraryCount with another patience for a number that has
+// never been counted under the viewer's rights of now.
+func (i *instance) libraryCountWithin(ctx context.Context, viewer *frontend.Viewer, viewID string, first time.Duration) (int, bool) {
 	if i == nil || viewer == nil || i.host.Experience == nil {
 		return 0, false
 	}
@@ -121,8 +132,15 @@ func (i *instance) promptLibraryCount(ctx context.Context, viewer *frontend.View
 	if known && last.gen == gen && responseexpiry.Valid(last.until, i.host.BrowseClock()) && last.checks.Valid(ctx) {
 		return i.useViewFact(ctx, last), true
 	}
-	until, _ := reqmemo.Do(ctx, "mediabrowser:library-counts-until", func() (time.Time, error) {
-		return time.Now().Add(viewCountPatience), nil
+	stands := func() bool { // the last number may be shown meanwhile
+		return known && last.gen.rights == gen.rights && last.gen.libraries == gen.libraries
+	}
+	wait := first
+	if stands() {
+		wait = viewCountPatience
+	}
+	until, _ := reqmemo.Do(ctx, "mediabrowser:library-counts-until:"+wait.String(), func() (time.Time, error) {
+		return time.Now().Add(wait), nil
 	})
 	patience, stop := context.WithDeadline(ctx, until)
 	defer stop()
@@ -148,7 +166,7 @@ func (i *instance) promptLibraryCount(ctx context.Context, viewer *frontend.View
 		}
 		last, known = count.fact, true
 	}
-	if known && last.gen.rights == gen.rights && last.gen.libraries == gen.libraries {
+	if stands() {
 		return last.count, true
 	}
 	return 0, false
@@ -163,10 +181,14 @@ func (i *instance) libraryTotal(ctx context.Context, viewer *frontend.Viewer, vi
 		return page.Total
 	}
 	end := max(q.Offset, 0) + len(page.Items)
-	if len(page.Items) > 0 && len(page.Items) < q.Limit && page.Total <= end {
-		return page.Total // the last page knows it
+	if (len(page.Items) > 0 || q.Offset > 0) && len(page.Items) < q.Limit && page.Total <= end {
+		return page.Total // the last page knows it, and an empty one behind it
 	}
-	count, ok := i.promptLibraryCount(ctx, viewer, viewID)
+	patience := i.views.listPatience
+	if patience == 0 {
+		patience = listTotalPatience
+	}
+	count, ok := i.libraryCountWithin(ctx, viewer, viewID, patience)
 	if !ok {
 		return page.Total
 	}
