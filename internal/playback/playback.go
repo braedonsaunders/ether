@@ -470,6 +470,7 @@ type flightKey struct {
 	noVideoTranscode  bool
 	clientCopyOnly    bool
 	checkVideoCopy    bool
+	checkSource       bool
 	fullKindProbe     bool
 	kindAllowStereo   bool
 	kindStereoMode    string
@@ -1542,7 +1543,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	detail := core.IndexerPurpose(ctx) == core.IndexerPurposeDetail
 	unattended := core.UnattendedIndexerSearch(ctx)
 	discPrewarm := core.DiscPrewarm(ctx)
-	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, detail: detail, unattended: unattended, discPrewarm: discPrewarm, offerID: offerID, offerAudio: offer.AudioLanguage, noVideoTranscode: caps.NoVideoTranscode, clientCopyOnly: core.ClientConversionDisabled(ctx), checkVideoCopy: selection.CheckVideoCopy != nil}
+	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, detail: detail, unattended: unattended, discPrewarm: discPrewarm, offerID: offerID, offerAudio: offer.AudioLanguage, noVideoTranscode: caps.NoVideoTranscode, clientCopyOnly: core.ClientConversionDisabled(ctx), checkVideoCopy: selection.CheckVideoCopy != nil, checkSource: core.SourceCheck(ctx) != nil}
 	if fk.noVideoTranscode {
 		fk.copyMaxHeight, fk.copyMaxKbps = caps.MaxHeight, caps.MaxBitrateKbps
 	}
@@ -2089,6 +2090,11 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 	var err error
 	releaseClaim := func() {}
 	admit := func(g *generation) error {
+		if check := core.SourceCheck(ctx); check != nil && g.res != nil {
+			if err := check(ctx, g.res.Release, g.infoSnapshot()); err != nil {
+				return err
+			}
+		}
 		if reuseID != "" {
 			if active := m.matchVersionSwitchSource(s, g, reuseID); active != nil {
 				f.reused = active

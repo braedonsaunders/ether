@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // deadIndexer answers for some copies with an error, or not until the caller
@@ -70,6 +71,15 @@ func TestPlexPlaysThePickedResolutionFromAnotherCopy(t *testing.T) {
 	gone := mobileSlotRelease("gone", "Fjord.Harbor.1999.1080p.BluRay.H.264.DDP5.1-BBB", 12)
 	hd := mobileSlotRelease("hd", "Fjord.Harbor.1999.1080p.WEB-DL.H.264.DDP5.1-CCC", 6)
 	sd := mobileSlotRelease("sd", "Fjord.Harbor.1999.720p.WEB-DL.H.264.DDP5.1-DDD", 3)
+	hindi := mobileSlotRelease("hindi", "Fjord.Harbor.1999.HINDI.1080p.BluRay.H.264.DDP5.1-EEE", 11)
+	hindi2 := mobileSlotRelease("hindi2", "Fjord.Harbor.1999.HINDI.1080p.WEB-DL.H.264.DDP5.1-FFF", 9)
+	tamil := mobileSlotRelease("tamil", "Fjord.Harbor.1999.TAMIL.1080p.BluRay.H.264.DDP5.1-GGG", 10)
+	multi := mobileSlotRelease("multi", "Fjord.Harbor.1999.MULTi.1080p.BluRay.H.264.DDP5.1-HHH", 11)
+	multi2 := mobileSlotRelease("multi2", "Fjord.Harbor.1999.MULTi.1080p.BluRay.H.264.DDP5.1-III", 10)
+	multiSD := mobileSlotRelease("multisd", "Fjord.Harbor.1999.MULTi.720p.BluRay.H.264.DDP5.1-JJJ", 5)
+	untagged := mobileSlotRelease("untagged", "Fjord.Harbor.1999.1080p.WEB-DL.H.264.DDP5.1-KKK", 7)
+	audio := map[string][]string{"hindi": {"hin"}, "hindi2": {"hin"}, "tamil": {"tam"}, "multi": {"hin", "tam"},
+		"multi2": {"tel", "kan"}, "multisd": {"hin", "tam"}, "untagged": {""}}
 	for _, tc := range []struct {
 		name, pick, plays string
 		releases          []core.Release
@@ -84,9 +94,20 @@ func TestPlexPlaysThePickedResolutionFromAnotherCopy(t *testing.T) {
 		{"Auto when the others hang", "gone", "uhd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone}, map[string]bool{"hd": true, "sd": true}},
 		{"the picked copy when it opens", "gone", "gone", []core.Release{uhd, gone, hd, sd}, nil, nil},
 		{"Auto stays Auto", "", "uhd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone}, nil},
+		{"another copy past dubs named as such", "gone", "hd", []core.Release{uhd, gone, hindi, tamil, hd, sd}, map[string]error{"gone": errCopyGone}, nil},
+		{"another copy past dubs only the file shows", "gone", "hd", []core.Release{uhd, gone, multi, multi2, hd, sd}, map[string]error{"gone": errCopyGone}, nil},
+		{"720p past a dub only the file shows", "gone", "sd", []core.Release{uhd, gone, multiSD, sd}, map[string]error{"gone": errCopyGone}, nil},
+		{"Auto when the others are dubs", "gone", "uhd", []core.Release{uhd, gone, hindi, multi, multiSD}, map[string]error{"gone": errCopyGone}, nil},
+		{"another dub for a dub", "hindi", "hindi2", []core.Release{hindi, hindi2}, map[string]error{"hindi": errCopyGone}, nil},
+		{"a copy whose audio has no language", "gone", "untagged", []core.Release{uhd, gone, untagged, sd}, map[string]error{"gone": errCopyGone}, nil},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		playPicked := func(t *testing.T, direct bool) {
 			cfg := config.Defaults(t.TempDir())
+			db, err := store.Open(t.Context(), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
 			cfg.Cache.DisableSpeculation = true
 			cfg.Cache.DetailWarmup = "off"
 			rs := resolver.New(&deadIndexer{&issue94Indexer{tc.releases}, tc.dead, tc.hangs}, nil, nil, cfg, resolver.Options{})
@@ -97,10 +118,19 @@ func TestPlexPlaysThePickedResolutionFromAnotherCopy(t *testing.T) {
 			})
 			defer f.srv.Close()
 			tr := &issue94Transcoder{newFakeTranscoder(core.Decision{})}
-			mgr, err := playback.New(playback.Deps{Catalog: f.catalog, Resolver: rs, Engine: issue94Engine{}, Transcoder: tr,
+			mgr, err := playback.New(playback.Deps{DB: db, State: f.state, Catalog: f.catalog, Resolver: rs, Engine: issue94Engine{}, Transcoder: tr,
 				SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return rs.ProfileFor(c, u) },
 				NativeProbe: func(_ context.Context, source core.MediaSource) (*core.MediaInfo, error) {
-					return mobileSlotProbe(source.ReleaseID()), nil
+					info := mobileSlotProbe(source.ReleaseID())
+					if langs, ok := audio[source.ReleaseID()]; ok {
+						track := info.Streams[1]
+						info.Streams = info.Streams[:1]
+						for i, lang := range langs {
+							track.Index, track.Language = i+1, lang
+							info.Streams = append(info.Streams, track)
+						}
+					}
+					return info, nil
 				},
 			}, cfg, playback.Options{DataDir: t.TempDir(), SessionSurface: func(string) string { return "" }})
 			if err != nil {
@@ -141,6 +171,28 @@ func TestPlexPlaysThePickedResolutionFromAnotherCopy(t *testing.T) {
 			if tc.pick != "" && index == 0 {
 				t.Fatalf("the copy is not listed: %q in %+v", listed, body.Media)
 			}
+			if direct {
+				// A player that opens the file asks for no decision first. The
+				// title is partly watched: Auto then opens the copy that played
+				// last, whatever its audio, so a refused one must not count.
+				f.state.set(ownerUser.ID, core.WatchStatus{Key: key, ViewOffset: 73 * time.Minute, LastViewedAt: fixedNow})
+				rec = f.get(t, body.Media[index].Part[0].Key, headers...)
+				ps, ok := mgr.SessionFor(ownerUser.ID, "viewer-app", key)
+				if !ok {
+					t.Fatalf("nothing plays: HTTP %d %s", rec.Code, rec.Body.String())
+				}
+				if got := ps.Resolution.Release.ID; got != tc.plays {
+					t.Errorf("plays %s, want %s", got, tc.plays)
+				}
+				rp, err := mgr.ResumePoint(t.Context(), ownerUser.ID, key)
+				if err != nil || rp == nil {
+					t.Fatalf("remembers nothing: %v", err)
+				}
+				if got := rp.Release.ID; got != tc.plays {
+					t.Errorf("remembers %s, want %s", got, tc.plays)
+				}
+				return
+			}
 			q := url.Values{"path": {path}, "mediaIndex": {strconv.Itoa(index)}, "partIndex": {"0"}, "session": {"pick"},
 				"protocol": {"hls"}, "directPlay": {"1"}, "directStream": {"1"}}
 			rec = f.get(t, "/video/:/transcode/universal/decision?"+q.Encode(), headers...)
@@ -154,6 +206,8 @@ func TestPlexPlaysThePickedResolutionFromAnotherCopy(t *testing.T) {
 			if live := mgr.Sessions(); len(live) != 1 {
 				t.Errorf("%d sessions are open", len(live))
 			}
-		})
+		}
+		t.Run(tc.name, func(t *testing.T) { playPicked(t, false) })
+		t.Run("file: "+tc.name, func(t *testing.T) { playPicked(t, true) })
 	}
 }

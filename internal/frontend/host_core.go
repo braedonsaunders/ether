@@ -389,6 +389,7 @@ func VersionSlotLanguage(selector string) string {
 var WithVersionOffer = core.WithVersionOffer
 var RetryVersionCopy = core.RetryVersionCopy
 var WithExactReleaseChoice = core.WithExactReleaseChoice
+var WithSourceCheck = core.WithSourceCheck
 var WithVersionVariantOffer = core.WithVersionVariantOffer
 var ExactVersionRelease = core.ExactVersionRelease
 

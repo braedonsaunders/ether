@@ -717,6 +717,21 @@ func RetainPlexDecisionHistory(ctx context.Context, publish func()) bool {
 	return true
 }
 
+type sourceCheckKey struct{}
+
+// WithSourceCheck lets the caller refuse an opened and probed source before
+// playback registers it. A refused source is not remembered as the one that
+// played last, which a resumed title opens again without another look.
+func WithSourceCheck(ctx context.Context, check func(context.Context, Release, MediaInfo) error) context.Context {
+	return context.WithValue(ctx, sourceCheckKey{}, check)
+}
+
+// SourceCheck is the check of WithSourceCheck, or nil.
+func SourceCheck(ctx context.Context) func(context.Context, Release, MediaInfo) error {
+	check, _ := ctx.Value(sourceCheckKey{}).(func(context.Context, Release, MediaInfo) error)
+	return check
+}
+
 // WithPlaybackProbe identifies a metadata-only request for attempt accounting.
 func WithPlaybackProbe(ctx context.Context) context.Context {
 	return context.WithValue(ctx, playbackProbeKey{}, true)
