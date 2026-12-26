@@ -240,6 +240,7 @@ type Engine struct {
 	opts       Options
 	log        *slog.Logger
 	hot        *hotBuffer
+	diskTurns  *diskTurns
 	homes      *fileHomes    // cache namespaces holding each posted file (shared_homes.go)
 	hedgeDelay time.Duration // bounded live wait on an existing speculative flight
 
@@ -383,6 +384,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		persisting:    map[persistKey]*persisting{},
 		cacheWriters:  map[string]int{},
 		persistRoom:   make(chan struct{}),
+		diskTurns:     newDiskTurns(),
 		clearingDisk:  map[string]chan struct{}{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}
