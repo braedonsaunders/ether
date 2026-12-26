@@ -617,7 +617,8 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				// The player has no buffer yet, and somebody looks at a spinner.
 				refusals.limit = core.PlayerRefusalWait
 			}
-			wait, waits := refusals.allows(m.now(), rerr)
+			again := func() (time.Duration, bool) { return refusals.allows(m.now(), rerr) }
+			wait, waits := again()
 			boundedDirect := false
 			if retry, ok := g.src.(core.DirectPlayRetrier); ok && errors.Is(rerr, core.ErrSourceUnavailable) && !permanentSourceFailure(rerr) {
 				if retries := retry.RetryDirectPlay(); retries && waits && wait <= refusalRest && refusals.tries == 0 {
@@ -627,6 +628,23 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 						continue
 					}
 					return errEndResponse
+				} else if !errors.Is(rerr, debrid.ErrProviderMediaRefused) && !refused && retries && srcpos > start {
+					// A response that has begun waits, as for a refusal: many players don't
+					// ask again for the rest of one that ends early. A new one is answered
+					// with the error, so that the player isn't left without a word.
+					again = func() (time.Duration, bool) {
+						refusals.since = g.refused(srcpos, m.now())
+						return refusals.rests(m.now())
+					}
+					// Another copy has its bytes at other places and makes the player begin
+					// anew. It is only looked for when the errors last.
+					if wait, waits = again(); waits && m.now().Sub(refusals.since) < core.PlayerRefusalWait {
+						m.log.InfoContext(ctx, "temporary direct-play read failure; reading again", "session", s.id, "release", g.releaseID(), "offset", srcpos, "wait_ms", wait.Milliseconds(), "err", rerr)
+						if m.outlast(ctx, s, g, &refusals, wait) {
+							continue
+						}
+						return errEndResponse
+					}
 				} else if !errors.Is(rerr, debrid.ErrProviderMediaRefused) && !refused && retries {
 					// Keep coordinates for a brief interruption, but arm the
 					// bounded recovery even if the client never retries.
@@ -667,7 +685,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 					return rerr
 				}
 				// The look for another copy took a part of the wait.
-				if wait, ok := refusals.allows(m.now(), rerr); ok && ctx.Err() == nil {
+				if wait, ok := again(); ok && ctx.Err() == nil {
 					m.noteRefusalWait(s, g, rerr, wait)
 					if m.outlast(ctx, s, g, &refusals, wait) {
 						continue

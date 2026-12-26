@@ -21,6 +21,7 @@ const (
 	// After a few short waits the server is asked more rarely.
 	quickRefusalTries = 3
 	refusalRest       = 5 * time.Second
+	outageRetry       = time.Second // most errors of a server are over by then
 	// A look for another copy opens all that failed before once more.
 	refusalLookAgain = 30 * time.Second
 )
@@ -92,6 +93,15 @@ func (w *refusalWait) allows(now time.Time, err error) (time.Duration, bool) {
 	return wait, true
 }
 
+// rests is allows for a server that answers with errors and names no time.
+func (w *refusalWait) rests(now time.Time) (time.Duration, bool) {
+	wait := refusalRest
+	if w.tries < quickRefusalTries {
+		wait = outageRetry
+	}
+	return wait, !now.Add(wait).After(w.since.Add(w.limit))
+}
+
 // outlast waits until g may be read again. It returns false when the viewer
 // has left or another copy has taken over.
 func (m *Manager) outlast(ctx context.Context, s *session, g *generation, w *refusalWait, wait time.Duration) bool {
@@ -131,7 +141,7 @@ func (m *Manager) outlast(ctx context.Context, s *session, g *generation, w *ref
 		return false
 	}
 	g.mu.Lock()
-	if errors.Is(g.readFailure, debrid.ErrRateLimited) {
+	if errors.Is(g.readFailure, debrid.ErrRateLimited) || errors.Is(g.readFailure, core.ErrSourceUnavailable) && !permanentSourceFailure(g.readFailure) {
 		g.readFailure = nil // it is over; the next failure speaks for itself
 	}
 	g.mu.Unlock()
