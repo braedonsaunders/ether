@@ -604,6 +604,11 @@ func HomeWorkEpochFor(ctx context.Context) uint64 { return core.HomeWorkEpochFor
 // as pending has finished (core.HomeWorkSettled).
 func HomeWorkSettled() { core.HomeWorkSettled() }
 
+// WithCountBehindPage marks a count that its page may leave behind.
+func WithCountBehindPage(ctx context.Context, waiting func() bool) context.Context {
+	return core.WithCountBehindPage(ctx, waiting)
+}
+
 // ReportHomeWorkPending marks the home page being built as incomplete. A
 // cache keeps such a page only while HomeWorkEpoch is the one it was built
 // under, and rebuilds it once pending work finishes.

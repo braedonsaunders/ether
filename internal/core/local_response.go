@@ -30,6 +30,21 @@ func ClientRead(ctx context.Context) bool {
 	return read
 }
 
+type countBehindPageKey struct{}
+
+// WithCountBehindPage marks a count that its page may leave behind. While
+// waiting reports true somebody waits for it. After that it stands back for
+// everybody who waits for a page.
+func WithCountBehindPage(ctx context.Context, waiting func() bool) context.Context {
+	return context.WithValue(ctx, countBehindPageKey{}, waiting)
+}
+
+// CountBehindPage returns that condition, or nil for any other read.
+func CountBehindPage(ctx context.Context) func() bool {
+	waiting, _ := ctx.Value(countBehindPageKey{}).(func() bool)
+	return waiting
+}
+
 // WithLocalResponse requests an immediate answer from local snapshots and
 // caches. Optional enrichment may refresh behind the response.
 func WithLocalResponse(ctx context.Context) context.Context {
