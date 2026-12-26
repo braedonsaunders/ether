@@ -115,6 +115,7 @@ type Service struct {
 	guideAIMu             sync.Mutex
 	graphicsWake          chan struct{}
 	reelSnapshots         map[string]*ReelSnapshot
+	reelsStale            map[string]bool // to be read again before the next use (staleReels)
 	graphicsSkips         map[string]time.Time
 	reelSubstitutions     map[string]reelSubEntry
 	personalDirty         map[int64]uint64
@@ -666,9 +667,7 @@ func (s *Service) maintain() {
 					steps("refreshReels", s.refreshReels)
 					s.wakeVirtualGuide()
 				} else {
-					s.mu.Lock()
-					s.reelSnapshots = nil
-					s.mu.Unlock()
+					s.staleReels()
 				}
 				continue
 			}

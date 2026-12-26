@@ -257,6 +257,34 @@ func TestCommercialsFillWhatTheLengthsLeave(t *testing.T) {
 	}
 }
 
+// A changed reel is read again before the next guide. A guide being made at that moment
+// still has the old one, never none.
+func TestAChangedReelLeavesNoGuideWithoutCommercials(t *testing.T) {
+	reads := 0
+	s := testService(t, Options{Reels: func(context.Context, string) (ReelSnapshot, error) {
+		reads++
+		return ReelSnapshot{ID: "ads", Clips: []ReelClip{{ID: fmt.Sprint("clip", reads), Duration: 30 * time.Second}}}, nil
+	}, Graphics: testGraphics{}})
+	c := testChannel()
+	c.Look = &ChannelLook{LookID: "look", Breaks: "between", BreakContent: "reel", ReelID: "ads"}
+	clip := func() string {
+		if reel := s.graphicsChannel(c).reel; reel != nil {
+			return reel.Clips[0].ID
+		}
+		return "none"
+	}
+	s.ensureChannelReels(t.Context(), c)
+	s.staleReels()
+	if got := clip(); got != "clip1" {
+		t.Fatalf("a guide being made has %s", got)
+	}
+	s.ensureChannelReels(t.Context(), c)
+	s.ensureChannelReels(t.Context(), c)
+	if got := clip(); got != "clip2" || reads != 2 {
+		t.Fatalf("the next guide has %s after %d reads", got, reads)
+	}
+}
+
 // Ten of forty films have no copy, and Ether knows it. Until the next night
 // another one stands in each one's place, never one that is on anyway near it, and
 // no time in the guide moves. From then on they are out of the plan, without a
