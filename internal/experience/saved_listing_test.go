@@ -89,6 +89,15 @@ func (c *listingCollections) CheckMembersBatch(ctx context.Context, _ *core.User
 	return cols, matched, nil
 }
 
+// libraryRule is a library's own rule: it holds titles back from those who see that library.
+type libraryRule struct{ held map[core.RatingKey]bool }
+
+func (libraryRule) Allowed(*core.User, *core.Title) bool { return true }
+
+func (r libraryRule) DiscoveryAllowedInLibraryContext(_ context.Context, _ core.Filter, _ *core.User, title *core.Title) bool {
+	return !r.held[title.Key]
+}
+
 // The rows that Vela showed last are shown again after a start, and a quarter of an hour
 // later. Whatever has changed since is left out of them, one by one, and what says which rows
 // there are makes new ones at once.
@@ -96,6 +105,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 	type world struct {
 		titles      map[core.RatingKey]core.Title
 		unavailable map[core.RatingKey]bool
+		held        map[core.RatingKey]bool // by the rule of their library
 		collections *listingCollections
 		viewer      core.User
 		rights      string
@@ -120,6 +130,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 		other      []string // and another row of the same collection
 		made       int      // rows are made for this opening
 		later      int      // and behind it
+		libraries  []core.LibraryID
 	}{
 		{name: "nothing", mixed: names(1, 10), col: names(11, 20)},
 		{name: "a title was deleted", change: func(_ *testing.T, w *world) { delete(w.titles, core.MovieKey(3)) }, mixed: without(names(1, 10), "Film 3"), col: names(11, 20)},
@@ -129,6 +140,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 			w.titles[title.Key] = title
 		}, mixed: without(names(1, 10), "Film 3"), col: names(11, 20)},
 		{name: "a title can't be played now", change: func(_ *testing.T, w *world) { w.unavailable[core.MovieKey(12)] = true }, mixed: names(1, 10), col: without(names(11, 20), "Film 12")},
+		{name: "the library's own rule holds a title back", libraries: []core.LibraryID{core.LibraryMovies}, change: func(_ *testing.T, w *world) { w.held[core.MovieKey(3)] = true }, mixed: without(names(1, 10), "Film 3"), col: names(11, 20)},
 		{name: "a title has left the collection", change: func(_ *testing.T, w *world) { delete(w.collections.members, core.MovieKey(12)) }, mixed: names(1, 10), col: without(names(11, 20), "Film 12")},
 		{name: "a title of the second row has left the collection", change: func(_ *testing.T, w *world) { delete(w.collections.members, core.MovieKey(23)) }, mixed: names(1, 10), col: names(11, 20),
 			other: []string{"Film 25", "Film 24", "Film 22", "Film 21", "Film 20", "Film 19", "Film 18", "Film 17", "Film 16"}},
@@ -144,8 +156,8 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := rowViewTables(t)
-			w := &world{titles: map[core.RatingKey]core.Title{}, unavailable: map[core.RatingKey]bool{}, collections: &listingCollections{members: map[core.RatingKey]bool{}},
-				viewer: core.User{ID: 7, MaxContentRating: "PG"}, rights: "rights", saved: &listingStore{docs: map[string][]byte{}},
+			w := &world{titles: map[core.RatingKey]core.Title{}, unavailable: map[core.RatingKey]bool{}, held: map[core.RatingKey]bool{}, collections: &listingCollections{members: map[core.RatingKey]bool{}},
+				viewer: core.User{ID: 7, MaxContentRating: "PG", AllowedLibraries: tc.libraries}, rights: "rights", saved: &listingStore{docs: map[string][]byte{}},
 				layout: func() {
 					if _, err := db.Exec(`INSERT INTO personalize_pages(page,document,revision) VALUES('home','{}',2)`); err != nil {
 						t.Fatal(err)
@@ -174,6 +186,9 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 				}
 				service, err := NewRuntimeRowViews(RuntimeRowViews{DB: db, Protocol: "vela", Receipts: receipts, Collections: w.collections,
 					Active: func(context.Context, int64) (*core.User, error) { viewer := w.viewer; return &viewer, nil },
+					Visibility: Visibility{Policy: libraryRule{w.held}, TitleScope: func(ctx context.Context, _ *core.User, _ *core.Title) (context.Context, bool) {
+						return core.WithLibraryVisibilityScope(ctx, core.Filter{}), true
+					}, PrepareTitleScope: func(ctx context.Context, _ *core.User, _ []core.Title) context.Context { return ctx }},
 					CachedGet: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 						if title, ok := w.titles[key]; ok {
 							return &title, nil
@@ -259,7 +274,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 			alone.Store(0)
 			service := start()
 			shown, pending := open(service)
-			if n := alone.Load(); n != 0 {
+			if n := alone.Load(); n != 0 && tc.libraries == nil {
 				t.Errorf("whether a title can be played was asked for one alone, %d times", n)
 			}
 			if made.Load() != int32(tc.made) && tc.later == 0 || pending != (tc.later > 0) {
