@@ -983,6 +983,15 @@ func (s *Service) refreshVirtualGuideIfWarm(ctx context.Context) error {
 	return s.buildVirtualGuide(ctx, s.serviceContext() != nil)
 }
 
+// refreshGuideAfterSave brings the guide up to date with a change that is saved already.
+// What fails here is no fault of that change, often another channel's title, and the
+// guide worker tries it again: the owner must not hear that nothing was saved.
+func (s *Service) refreshGuideAfterSave(ctx context.Context) {
+	if err := s.refreshVirtualGuideIfWarm(ctx); err != nil && ctx.Err() == nil {
+		s.logger().Warn("live tv guide not refreshed after a change", "error", err)
+	}
+}
+
 // RequestGuideRefresh marks the snapshots stale at once and leaves the
 // rebuild to the demand-driven guide worker. Config saves can use it without
 // waiting for catalogue I/O or an in-progress guide build. A cold, idle guide

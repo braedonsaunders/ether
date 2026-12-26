@@ -1038,6 +1038,9 @@ func (s *Service) expandQuery(ctx context.Context, collection core.RatingKey, fi
 				return nil, fmt.Errorf("catalogue unavailable")
 			}
 			episodes, err := ShowProgrammes(ctx, s.o.Catalog, t.Key, 10000-len(items))
+			if errors.Is(err, core.ErrNotFound) {
+				continue // one series that no longer exists doesn't cost the others
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1391,8 +1394,8 @@ func (s *Service) saveChannel(ctx context.Context, c Channel, revision *string) 
 		}
 		if !firstRecurringStripDay(c, zoneOf(c.Timezone)).IsZero() {
 			s.RequestGuideRefresh()
-		} else if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return c, err
+		} else {
+			s.refreshGuideAfterSave(ctx)
 		}
 		s.wakeSourceRefresh()
 		s.wakePersonalLoop()
@@ -1447,12 +1450,8 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 			s.invalidate(cid, "")
 		}
 		s.cancelGraphics(id)
-		s.mu.Lock()
-		s.mu.Unlock()
 		s.invalidate(id, "")
-		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
+		s.refreshGuideAfterSave(ctx)
 		s.wakeSourceRefresh()
 		s.wakePersonalLoop()
 		s.bumpLineup()
@@ -1514,9 +1513,7 @@ func (s *Service) SavePolicy(ctx context.Context, p Policy) error {
 	}
 	err := savePolicy(ctx, s.o.DB, p)
 	if err == nil {
-		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
+		s.refreshGuideAfterSave(ctx)
 		s.wakePersonalLoop()
 		// The viewer's channel set changed: clients refresh their lineup.
 		s.bumpLineup()
@@ -4180,9 +4177,7 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 		if s.o.VODSourceChanged != nil {
 			s.o.VODSourceChanged(id, false)
 		}
-		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
+		s.refreshGuideAfterSave(ctx)
 		s.bumpLineup()
 	}
 	return err

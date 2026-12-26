@@ -125,7 +125,13 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 			shows[t.Key] = c.kind != "comfort" // a rewatch is another episode
 			episode, err := e.personalEpisode(ctx, u, t.Key, c.kind == "comfort")
 			if err != nil {
-				return nil, err
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				// One series that TMDB no longer knows left a viewer without any plan, and
+				// the plan was tried again and again.
+				e.log.Debug("personalize: series left out of a personal channel", "key", t.Key, "err", err)
+				continue
 			}
 			if episode == nil {
 				continue

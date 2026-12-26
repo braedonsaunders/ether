@@ -61,3 +61,31 @@ func TestPersonalPicksSkipHiddenHomeRows(t *testing.T) {
 		t.Fatalf("picks from hidden rows: %+v, %v", picks, err)
 	}
 }
+
+// A series that its provider has deleted is left out. It doesn't cost the viewer the
+// whole channel.
+func TestPersonalPicksLeaveOutAMissingSeries(t *testing.T) {
+	gone, film := core.ShowKey(990001), core.MovieKey(990002)
+	h := newHarness(t, func(o *Options) {
+		o.PersonalWatchlist = func(context.Context, *core.User) ([]core.Title, error) {
+			return []core.Title{{Key: gone, Type: core.TypeShow, Title: "Gone"}, {Key: film, Type: core.TypeMovie, Title: "Film"}}, nil
+		}
+		o.Catalog = goneSeries{o.Catalog, gone}
+	})
+	picks, err := h.e.Picks(context.Background(), &core.User{ID: 42}, map[string]float64{"watchlist": 100}, 10)
+	if err != nil || len(picks) != 1 || picks[0].Title.Key != film {
+		t.Fatalf("picks beside a missing series: %+v, %v", picks, err)
+	}
+}
+
+type goneSeries struct {
+	core.Catalog
+	key core.RatingKey
+}
+
+func (c goneSeries) Children(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
+	if key == c.key {
+		return nil, core.ErrNotFound
+	}
+	return c.Catalog.Children(ctx, key)
+}
