@@ -593,6 +593,17 @@ function formatUpcomingWhen(ev: PluginLiveEventSummary): string {
   return formatDateTime(d);
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function broadcastMentioned(existingText: string, name: string): boolean {
+  if (!existingText || !name) return false;
+  const escaped = escapeRegExp(name.trim());
+  if (!escaped) return false;
+  return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i").test(existingText);
+}
+
 function formatBroadcastSummary(ev: PluginLiveEventSummary, existingText: string): string {
   const list = ev.broadcasts ?? [];
   if (list.length === 0) return "";
@@ -615,7 +626,7 @@ function formatBroadcastSummary(ev: PluginLiveEventSummary, existingText: string
   const push = (names: string[]) => {
     for (const name of names) {
       const key = name.toLowerCase();
-      if (seen.has(key)) continue;
+      if (seen.has(key) || broadcastMentioned(existingText, name)) continue;
       seen.add(key);
       ranked.push(name);
       if (ranked.length >= 2) return;
@@ -628,16 +639,13 @@ function formatBroadcastSummary(ev: PluginLiveEventSummary, existingText: string
       const name = b.name.trim();
       if (!name) continue;
       const key = name.toLowerCase();
-      if (seen.has(key)) continue;
+      if (seen.has(key) || broadcastMentioned(existingText, name)) continue;
       seen.add(key);
       ranked.push(name);
       if (ranked.length >= 2) break;
     }
   }
-  const summary = ranked.join(" / ");
-  if (!summary) return "";
-  if (existingText.toLowerCase().includes(summary.toLowerCase())) return "";
-  return summary;
+  return ranked.join(" / ");
 }
 
 function orderedCompetitors(ev: PluginLiveEventSummary) {

@@ -428,9 +428,26 @@ describe("Plugin Overview for live events and screens", () => {
           broadcasts: [{ name: "FOX", kind: "tv" }],
           watchCount: 0,
         },
+        {
+          id: "ev-bc-3",
+          feed: "main",
+          title: "Bay vs Harbor",
+          league: { id: "alpha", name: "Alpha Circuit", abbr: "ALP" },
+          status: { state: "in", detail: "Q4 · CBS" },
+          start: new Date(now - 2400_000).toISOString(),
+          competitors: [
+            { id: "g5", name: "Bay", score: "21", home: false },
+            { id: "g6", name: "Harbor", score: "14", home: true },
+          ],
+          broadcasts: [
+            { name: "CBS", kind: "tv" },
+            { name: "Paramount+", kind: "stream" },
+          ],
+          watchCount: 0,
+        },
       ],
-      totalEvents: 2,
-      liveCount: 2,
+      totalEvents: 3,
+      liveCount: 3,
       upcomingCount: 0,
     });
     stubDrawerApi(detail, overview);
@@ -449,6 +466,8 @@ describe("Plugin Overview for live events and screens", () => {
     expect(await screen.findByText("· CBS / Paramount+")).toBeInTheDocument();
     expect(screen.getByText("Q2 · 5:00 · FOX")).toBeInTheDocument();
     expect(screen.queryByText("· FOX")).not.toBeInTheDocument();
+    expect(screen.getByText("Q4 · CBS")).toBeInTheDocument();
+    expect(screen.getByText("· Paramount+")).toBeInTheDocument();
   });
 
   it("includes manifest screens and live feeds in buildPlacements", () => {
