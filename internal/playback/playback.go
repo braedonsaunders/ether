@@ -3184,6 +3184,9 @@ func (m *Manager) finishSessionStop(ctx context.Context, s *session, g *generati
 	if stopEv, ok := timelineStopEvent(s, m.now()); ok {
 		m.recordTimelineContext(ctx, s, stopEv)
 	}
+	if g != nil {
+		m.tellSourceGone(s, g)
+	}
 	if !s.discPrewarm {
 		m.emitEventContext(ctx, "stop", s, nil)
 	}

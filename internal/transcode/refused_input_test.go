@@ -161,3 +161,32 @@ func TestConversionEndsWhenItsSourceDoesNotComeBack(t *testing.T) {
 		}
 	}
 }
+
+// The rest was put off, the player arrives, and the server is still away: the new encoder
+// ends without a piece.
+func TestQualitiesAreNotBlamedForAServerThatIsAway(t *testing.T) {
+	for _, hw := range []bool{true, false} {
+		fr := newFakeRunner()
+		m := newTestManager(t, fr, config.Transcode{})
+		m.opts.maxAhead = time.Minute
+		lease := &refusedLease{missed: make(chan struct{}, 1)}
+		lease.gone.Store(true)
+		p := &fakeProc{done: make(chan struct{}), kill: make(chan struct{}), err: errors.New("exit status 1")}
+		close(p.done)
+		info := core.MediaInfo{Duration: 800 * time.Second, Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 1920, Height: 1080, FrameRate: 24}}}
+		dec := core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264"}
+		r := &run{proc: p, inputWait: lease, startSeg: 40, hw: hw, spec: runSpec{Info: info, Decision: dec}}
+		r.stderr = newTailBuffer(10)
+		r.stderr.add("[http @ 0x1] Stream ends prematurely at 900000, should be 9000000")
+		r.stderr.add("[out#0/hls] Output file is empty, nothing was encoded")
+		if hw {
+			r.spec.Accel = core.HWAccel{Name: AccelVideoToolbox, Encoders: []string{"h264_videotoolbox"}}
+		}
+		s := &Session{m: m, log: slog.Default(), cur: r, total: 200, endSeg: -1, resumeAt: -1, segDur: 4 * time.Second, inflight: map[int]int{40: 1}, lastReq: 40, changed: make(chan struct{}),
+			adaptiveHLS: true, proto: core.ProtocolHLS, info: info, decision: dec, rungs: []rung{{decision: dec}, {decision: dec}}}
+		s.finish(r)
+		if !s.inputFailed || len(s.failedRungRoutes)+len(s.failedRungs) > 0 {
+			t.Errorf("hw=%v: input failed=%v, blamed %v %v", hw, s.inputFailed, s.failedRungRoutes, s.failedRungs)
+		}
+	}
+}

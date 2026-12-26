@@ -55,9 +55,10 @@ type refusal struct {
 	at          int64
 	since, last time.Time
 	// gone is the server's last word when the wait has run out: nobody waits for this
-	// copy any more. told says that the viewer has missed it.
-	gone error
-	told bool
+	// copy any more. missed says that the player needed what it still has, and told that
+	// this ended the film.
+	gone         error
+	missed, told bool
 }
 
 // refused notes a refusal at an offset and returns when the first of them was. A player
@@ -102,6 +103,13 @@ func (s *encoderInputScope) EncoderInputMissed() {
 	if g == nil {
 		return
 	}
+	g.mu.Lock()
+	missed := g.refusal.gone != nil && !g.refusal.missed
+	g.refusal.missed = g.refusal.gone != nil
+	g.mu.Unlock()
+	if !missed {
+		return
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -116,33 +124,44 @@ func (s *encoderInputScope) EncoderInputMissed() {
 				return
 			}
 		}
-		if s.session.isClosed() || s.session.current() != g {
-			return
+		if s.session.current() == g && !s.session.isClosed() {
+			m.tellSourceGone(s.session, g)
 		}
-		g.mu.Lock()
-		cause, told := g.refusal.gone, g.refusal.told
-		g.refusal.told = cause != nil
-		g.mu.Unlock()
-		if cause == nil || told {
-			return
-		}
-		over := sourceGoneError{cause}
-		m.log.Error("the source did not come back and there is no other copy", "session", s.session.id, "release", g.releaseID(), "err", cause)
-		m.recordTimeline(s.session, TimelineEvent{Kind: "failover", Level: "warn", Failing: true, Message: "Playback recovery found no working alternate", Detail: over.Error()})
-		m.emitEvent("error", s.session, over)
 	}()
+}
+
+// tellSourceGone tells once that g's server didn't come back, if the player has missed
+// something. An app that closes the film before the last search is over saw it break off,
+// too: its stop asks here first, because what comes after a stop changes nothing any more.
+func (m *Manager) tellSourceGone(s *session, g *generation) {
+	g.mu.Lock()
+	r := &g.refusal
+	cause, tell := r.gone, r.gone != nil && r.missed && !r.told
+	r.told = r.told || tell
+	g.mu.Unlock()
+	if !tell {
+		return
+	}
+	over := sourceGoneError{cause}
+	m.log.Error("the source did not come back and there is no other copy", "session", s.id, "release", g.releaseID(), "err", cause)
+	m.recordTimeline(s, TimelineEvent{Kind: "failover", Level: "warn", Failing: true, Message: "Playback recovery found no working alternate", Detail: over.Error()})
+	m.emitEvent("error", s, over)
 }
 
 // served ends the refusal when the bytes at its place have arrived, or when a response
 // that was refused itself gets any: a player reads several places at once and drops some.
-// It reports whether none is left.
+// It reports whether the film goes on.
 func (g *generation) served(start, end int64, wasRefused bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if wasRefused || start <= g.refusal.at && g.refusal.at < end {
 		g.refusal = refusal{}
+	} else if g.refusal.at < end {
+		// The player has jumped on and gets something there, so nothing is missing. That
+		// can be stored: the time of the wait goes on, and the next refusal ends it again.
+		g.refusal.gone, g.refusal.missed = nil, false
 	}
-	return g.refusal.since.IsZero()
+	return g.refusal.gone == nil
 }
 
 // allows returns how long to wait before the source may be read again.

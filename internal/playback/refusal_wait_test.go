@@ -537,6 +537,9 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 					if ev.Kind == "error" || ev.Kind == "input_failure" {
 						failures.Add(1)
 					}
+					if ev.Kind == "stop" && !tc.goesOn && !tc.found && told.Load() == 0 {
+						t.Error("the film is stopped before its failure is told")
+					}
 					if ev.Kind == "error" {
 						told.Add(1)
 						if o := ev.Session.AttemptOutcome; o.State != core.AttemptFailed || o.Code != "source_unavailable" || ev.Error == "" {
@@ -648,10 +651,64 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 					}
 					return
 				}
+				if tc.named { // the app closes at once
+					h.m.Stop(ps.ID)
+				}
 				g.backgroundFailover.Store(false)
 				time.Sleep(time.Second)
 				if n := told.Load(); n != 1 || failures.Load() != 1 {
 					t.Fatalf("the failure is told %d times, %d in all", n, failures.Load())
+				}
+			})
+		})
+	}
+}
+
+// The wait has run out; then the server is back and the player has jumped.
+func TestServerThatIsBackAfterAJumpIsNotGone(t *testing.T) {
+	for _, place := range []int64{120_000, 130_000} {
+		t.Run(fmt.Sprint(place), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 200_000, 100*time.Second)}, []string{"A"},
+					func(_ *harness, o *Options) { o.Now, o.SpeedCheckInterval = time.Now, time.Hour })
+				ps := h.prepare(owner, movieKey, "away")
+				s := h.m.lookup(ps.ID)
+				g := s.current()
+				<-g.indexReady
+				h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionTranscode})
+				s.sources = newSourceLifetime(1, "plex", "away")
+				g.src = &refusingFor{MediaSource: g.src, s: s, over: time.Now().Add(100 * time.Second)}
+				scope := inputLease(t, h.m, ps.ID, s.sources)
+				if err := scope.ClaimInput(func(error) {}); err != nil {
+					t.Fatal(err)
+				}
+				defer scope.SealInput()
+				input := h.m.urlFor(g)
+				headers, _ := scope.HeadersForInput(input)
+				ask := func(at int64) int {
+					r := httptest.NewRequest(http.MethodGet, input, nil)
+					r.SetPathValue("session", ps.ID)
+					r.SetPathValue("token", g.token)
+					r.Header.Set("Range", fmt.Sprintf("bytes=%d-", at))
+					for n, v := range headers {
+						r.Header.Set(n, v)
+					}
+					w := httptest.NewRecorder()
+					h.m.serveLoopback(w, r)
+					return w.Body.Len()
+				}
+				for range 4 {
+					ask(100_000)
+				}
+				for g.backgroundFailover.Load() {
+					time.Sleep(time.Second)
+				}
+				if !scope.EncoderInputGone() {
+					t.Fatal("not gone")
+				}
+				time.Sleep(60 * time.Second)
+				if n := ask(place); n == 0 || scope.EncoderInputGone() {
+					t.Errorf("%d bytes, and the input is gone: %v", n, scope.EncoderInputGone())
 				}
 			})
 		})

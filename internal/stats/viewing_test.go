@@ -943,3 +943,30 @@ func TestViewingStartCountsFromTheNewPlay(t *testing.T) {
 		t.Fatalf("row start = %+v, want 4 s from the new Play", e)
 	}
 }
+
+// A film breaks off in the middle and its app closes it at once: the failure is told just
+// before the stop, and the stop must not take it away.
+func TestFailureJustBeforeTheStopStays(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	svc := New(store.OpenTest(t), Options{Now: func() time.Time { return now }})
+	defer svc.Close(ctx)
+	p := core.PlaySession{ID: "broke-off", UserID: 7, Key: core.MovieKey(99), StartedAt: now, BytesServed: 1 << 20, Watched: 10 * time.Minute,
+		Experience: &core.PlayExperience{Requested: true, Pictured: true, RequestedAt: now, PicturedAt: now}}
+	now = now.Add(20 * time.Minute)
+	if err := svc.Record(ctx, &p, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	want := core.AttemptOutcome{State: core.AttemptFailed, Stage: "playback", Code: "source_unavailable", Detail: "gone"}
+	p.AttemptOutcome = want
+	if err := svc.Record(ctx, &p, true, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	p.AttemptOutcome = core.AttemptOutcome{}
+	if err := svc.Record(ctx, &p, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := svc.History(ctx, now.Add(-time.Hour), now.Add(time.Minute), 7, 10)
+	if err != nil || len(rows) != 1 || rows[0].Error != "gone" || rows[0].AttemptOutcome != want {
+		t.Fatalf("history = %+v, %v", rows, err)
+	}
+}
