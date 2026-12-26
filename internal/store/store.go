@@ -781,6 +781,9 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 		// Retiring the current recovery snapshot by age is scheduled upkeep.
 		removeOlderPreMigrate(path + PreMigrateSuffix)
 	}
+	if err := forgetSearchStatistics(ctx, db); err != nil {
+		log.Warn("store: could not remove the statistics of the search tables", "err", err)
+	}
 	// Seed missing statistics before requests can use new indexes.
 	// Routine refreshes of existing statistics wait for maintenance.
 	if !opts.DeferPlannerStats {

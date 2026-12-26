@@ -40,6 +40,49 @@ func init() {
 	RegisterDialect("planner_statistics", 1, Postgres, `SELECT 1;`)
 }
 
+// searchInnerTables names the tables in which FTS5 keeps the search tables.
+//
+// The one with the data has no index, so optimize never calls it stale, and it is empty
+// when a database is new. ANALYZE then recorded two rows for it, for good. FTS5 removes
+// the pieces it has merged with DELETE ... WHERE id>=? AND id<=?, and of two rows SQLite
+// reads all rather than seek. With 190,000 rows a merge of 64 pages took 2.7 s instead of
+// 0.02 s, and a save that merged held the writer for two minutes. Without statistics
+// SQLite takes a table for large and seeks. Only FTS5 plans with these tables, always by
+// their keys, so none of them needs any.
+const searchInnerTables = `SELECT f.name||s.value FROM main.sqlite_schema f CROSS JOIN json_each('["_data","_idx","_content","_docsize","_config"]') s
+ WHERE f.type='table' AND f.sql LIKE 'CREATE VIRTUAL TABLE%USING fts5%'`
+
+// forgetSearchStatistics removes what is recorded for searchInnerTables. Every start asks:
+// a tool of the owner's, or an older Ether, may have recorded it again.
+func forgetSearchStatistics(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	var recorded bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='sqlite_stat1')`).Scan(&recorded); err != nil || !recorded {
+		return err
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.sqlite_stat1 WHERE tbl IN (`+searchInnerTables+`))`).Scan(&recorded); err != nil || !recorded {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM main.sqlite_stat1 WHERE tbl IN (`+searchInnerTables+`)`); err != nil {
+		return err
+	}
+	if err := reloadStatistics(ctx, conn); err != nil {
+		return err
+	}
+	// Every other connection reads the schema again now. This one changed it itself, and
+	// keeps the numbers it has: it closes.
+	return conn.Raw(func(dc any) error {
+		if c, ok := dc.(*stmtConn); ok {
+			c.retireWithCheckout()
+		}
+		return nil
+	})
+}
+
 // RefreshStatistics gives complete planner statistics to every table whose
 // statistics are stale, in SQLite's own terms: an index without statistics,
 // or a row count ten times larger or smaller than they record. It returns
@@ -283,6 +326,13 @@ func staleTables(ctx context.Context, conn *sql.Conn) ([]string, error) {
 	out := names[:0]
 	for _, n := range names {
 		var rows, counted int
+		var search bool
+		if err := conn.QueryRowContext(ctx, `SELECT ? IN (`+searchInnerTables+`)`, n).Scan(&search); err != nil {
+			return nil, err
+		}
+		if search {
+			continue
+		}
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+quoteIdent(n)+`)`).Scan(&rows); err != nil {
 			return nil, err
 		}
