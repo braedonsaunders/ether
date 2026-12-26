@@ -15,6 +15,8 @@ type movingFeed struct {
 	items   []core.Release
 	offsets []int
 	failID  string
+	// newestOnly answers every offset with the newest page, as some indexers do.
+	newestOnly bool
 }
 
 func (f *movingFeed) FeedSources() []core.ReleaseFeed { return f.sources }
@@ -26,6 +28,9 @@ func (f *movingFeed) Recent(ctx context.Context, id string, offset, limit int) (
 		return nil, err
 	}
 	f.offsets = append(f.offsets, offset)
+	if f.newestOnly {
+		offset = 0
+	}
 	if offset >= len(f.items) {
 		return nil, nil
 	}
@@ -92,6 +97,53 @@ func TestFeedCatchupSurvivesRestartAndNewArrivals(t *testing.T) {
 		t.Fatalf("did not adjust continuation for new head: %v", f.offsets)
 	}
 }
+
+// An indexer that has only its newest page can't fill a gap. Asking it for older ones
+// brought the same page again, every minute, and the feed was never done.
+func TestAFeedWithoutOlderPagesIsntAskedForThemForEver(t *testing.T) {
+	for _, history := range []bool{false, true} {
+		t.Run(fmt.Sprintf("history=%v", history), func(t *testing.T) { testFeedWithoutOlderPages(t, history) })
+	}
+}
+
+func testFeedWithoutOlderPages(t *testing.T, history bool) {
+	x := setup(t)
+	x.c.Availability.CatchUp = history
+	x.c.Availability.Verify = false
+	x.c.Availability.MaxPages = 5
+	f := &movingFeed{sources: x.f.sources, items: feedItems(0, 300), newestOnly: true}
+	f.sources[0].UnlimitedDailyLimit = true
+	x.s.d.Feeds = f
+	hours := func(n int) int {
+		t.Helper()
+		before := len(f.offsets)
+		for range n * 60 {
+			if err := x.s.Cycle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			x.now = x.now.Add(time.Minute)
+		}
+		return len(f.offsets) - before
+	}
+	hours(1)
+	f.items = append(feedItems(1000, 150), f.items...) // more than a page at once
+	if asked := hours(6); asked > 40 {
+		t.Errorf("asked %d times in six hours after one gap", asked)
+	}
+	c, err := x.s.checkpoint(t.Context(), f.sources[0])
+	if err != nil || c.target != "" || c.head != "r1000" {
+		t.Errorf("the feed isn't done: %+v, %v", c, err)
+	}
+	// An indexer with older pages fills the same gap.
+	f.newestOnly = false
+	f.items = append(feedItems(2000, 150), f.items...)
+	hours(1)
+	var n int
+	if err := x.s.db.QueryRow(`SELECT COUNT(*) FROM availability_feed_items WHERE id LIKE 'r2%' AND LENGTH(id)=5`).Scan(&n); err != nil || n != 150 {
+		t.Errorf("%d of 150 new items are here: %v", n, err)
+	}
+}
+
 func TestFeedCatchupDoesNotSkipDeletedBoundary(t *testing.T) {
 	x := setup(t)
 	x.c.Availability.Verify = false

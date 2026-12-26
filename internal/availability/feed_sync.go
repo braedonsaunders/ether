@@ -252,6 +252,11 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 			return finish()
 		}
 
+		if offset > 0 && size > 1 && (releases[0].ID == c.head || headPage.tail != "" && feedIndex(releases, c.head) >= 0) {
+			// The newest release again, so many places further back: this indexer has
+			// no older pages, and what a gap has lost it can't give any more.
+			return finish()
+		}
 		oldPage := true
 		// A page entirely older than the previous sync can close a gap
 		// whose target was deleted. Finish a pending historical walk first.
