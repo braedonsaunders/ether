@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // DefaultSubscriberBuffer is the bounded channel capacity given to subscribers
@@ -30,6 +32,9 @@ type BusOptions struct {
 	// OnDrop is invoked (synchronously, must not block) whenever a subscriber
 	// buffer overflows and an event is dropped.
 	OnDrop func(subscriber string, ev Envelope)
+	// VideoConversionOff says why this server doesn't convert video for a viewer.
+	// Empty: it does, and the app asked for a play without conversion.
+	VideoConversionOff func(viewer *core.User) string
 }
 
 // SubscriptionOptions configures one Bus subscriber.
