@@ -1472,6 +1472,63 @@ func (s *Service) SnapshotRows(ctx context.Context, req frontend.RowRequest) ([]
 	return s.d.Rows.SnapshotRows(ctx, req, s.d.Protocol)
 }
 
+// RowsSeenNow takes out of finished rows what the viewer may not see at this moment. The
+// viewer is read anew: their own limits can be what has changed since.
+func (s *Service) RowsSeenNow(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+	viewer, err := s.viewer(ctx, req.Viewer)
+	if err != nil {
+		return nil, err
+	}
+	if req.Placement == frontend.PlacementLibrary && req.ViewID != "" {
+		ctx = s.withArrLibraryScope(ctx, viewer, req.ViewID)
+	}
+	titles, err := s.titlesOfNow(ctx, viewer, rows)
+	if err != nil {
+		return nil, err
+	}
+	return s.d.Rows.seenNow(ctx, viewer, rows, titles)
+}
+
+// titlesOfNow reads the titles of rows anew. A row holds copies from when it was made, with
+// the ratings of then. What isn't among them, nobody may be shown.
+func (s *Service) titlesOfNow(ctx context.Context, viewer *core.User, rows []frontend.Row) (map[core.RatingKey]core.Title, error) {
+	var keys []core.RatingKey
+	seen := map[core.RatingKey]bool{}
+	for _, row := range rows {
+		for _, entry := range row.Entries {
+			if entry.Title != nil && !seen[entry.Title.Key] {
+				seen[entry.Title.Key] = true
+				keys = append(keys, entry.Title.Key)
+			}
+		}
+	}
+	titles := make(map[core.RatingKey]core.Title, len(keys))
+	if len(keys) == 0 {
+		return titles, nil
+	}
+	if s.d.CachedGetMany != nil {
+		stored, err := s.d.CachedGetMany(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+		for key, title := range stored {
+			titles[key] = title
+		}
+	}
+	// A title of a plugin or of a library of the viewer's own is not in the catalogue.
+	others := slices.DeleteFunc(keys, func(key core.RatingKey) bool { _, stored := titles[key]; return stored })
+	if len(others) > 0 {
+		more, err := s.BatchTitles(ctx, viewer, others)
+		if err != nil {
+			return nil, err
+		}
+		for _, title := range more {
+			titles[title.Key] = title
+		}
+	}
+	return titles, nil
+}
+
 // RecordDeliveredRows accepts only server-projected entries on protocols that
 // cannot return interaction receipts. The service supplies the app identity.
 func (s *Service) RecordDeliveredRows(viewer *core.User, rows []core.NeutralImpression) {

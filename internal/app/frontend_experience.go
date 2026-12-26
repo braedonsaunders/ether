@@ -1967,7 +1967,7 @@ func (s *surfaceExperience) cachedRows(ctx context.Context, req frontend.RowRequ
 	// so a later bind failure could not roll back and the client would keep
 	// handles whose receipts were never written. Snapshots are safe to reuse.
 	for attempt := 0; ; attempt++ {
-		rows, err := s.readRows(ctx, req, issue)
+		rows, err := s.readRows(ctx, req, issue, attempt == 2)
 		if !errors.Is(err, viewerpolicy.ErrChanged) {
 			return rows, err
 		}
@@ -1979,7 +1979,10 @@ func (s *surfaceExperience) cachedRows(ctx context.Context, req frontend.RowRequ
 	}
 }
 
-func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowRequest, issue bool) ([]frontend.Row, error) {
+// readRows reads the rows, or returns the ones it has. Finished rows that a change has
+// overtaken are not thrown away for that: what the viewer may not see now goes, and the
+// next page has the new ones. last says that nobody reads them once more.
+func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowRequest, issue, last bool) ([]frontend.Row, error) {
 	if issue || req.HomeFallbackOnly || (req.Placement != frontend.PlacementHome && req.Placement != frontend.PlacementLibrary) {
 		return s.loadRows(ctx, req, issue)
 	}
@@ -2070,6 +2073,12 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		if errors.Is(err, errRowTitlesChanged) && core.RowsJudgedAgain(ctx) {
 			return rows, nil // and not kept
 		}
+		if s.protocol != "vela" && (errors.Is(err, errRowTitlesChanged) || last && errors.Is(err, errRowLayoutChanged)) {
+			seen, e := s.rowsSeenNow(ctx, req, rows)
+			if e == nil || errors.Is(e, core.ErrNotFound) {
+				return seen, e // nor these
+			}
+		}
 		return nil, err
 	}
 	// A model can finish while a cold snapshot uses the previous model.
@@ -2101,7 +2110,7 @@ func (s *surfaceExperience) checkRowPolicyRevision(ctx context.Context, gen rowC
 		return viewerpolicy.ErrChanged
 	}
 	if s.layoutGen != nil && s.layoutGen() != gen.layout {
-		return viewerpolicy.ErrChanged
+		return errRowLayoutChanged
 	}
 	if s.generation == nil {
 		return nil
@@ -2119,6 +2128,20 @@ func (s *surfaceExperience) checkRowPolicyRevision(ctx context.Context, gen rowC
 // errRowTitlesChanged is the change that every write to a title anywhere makes,
 // and a change of the viewer's own limits. The settings and the page are the same.
 var errRowTitlesChanged = fmt.Errorf("%w: titles or limits", viewerpolicy.ErrChanged)
+
+// errRowLayoutChanged is a change of the page by its owner, or of a list placed on it that
+// Ether itself has refreshed.
+var errRowLayoutChanged = fmt.Errorf("%w: page", viewerpolicy.ErrChanged)
+
+// rowsSeenNow holds finished rows against the viewer's limits of this moment.
+func (s *surfaceExperience) rowsSeenNow(ctx context.Context, req frontend.RowRequest, rows []frontend.Row) ([]frontend.Row, error) {
+	ctx = frontend.WithFreshRequestMemo(reqmemo.With(ctx))
+	sit := situationFor(req)
+	if s.now != nil {
+		sit = situationAt(req, s.now())
+	}
+	return s.Service.RowsSeenNow(rowSnapshotContext(ctx, sit), req, rows)
+}
 
 func (s *surfaceExperience) refreshRows(parent context.Context, key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
