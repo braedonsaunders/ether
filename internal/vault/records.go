@@ -86,6 +86,20 @@ func (v *library) Get(ctx context.Context, k Key) (*Record, error) {
 	if e != nil {
 		return nil, e
 	}
+	return v.recordAt(ctx, k, l)
+}
+
+// ownCopy is this node's file of k as it was before another node took the record over.
+// The articles are the same.
+func (v *library) ownCopy(ctx context.Context, k Key) (*Record, error) {
+	l, e := v.ownLoc(ctx, v.DB, k)
+	if e != nil {
+		return nil, e
+	}
+	return v.recordAt(ctx, k, l)
+}
+
+func (v *library) recordAt(ctx context.Context, k Key, l location) (*Record, error) {
 	// Check the indexed frame even on a cache hit: a restore may leave
 	// the index intact while removing or replacing its packs.
 	b, e := v.read(l)
@@ -355,6 +369,9 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 				}
 				written = true
 				writtenLoc = l
+			}
+			if e := v.keepOthersFile(ctx, tx, k); e != nil {
+				return e
 			}
 			now := v.Now().Unix()
 			_, e = tx.ExecContext(ctx, `INSERT INTO vault_releases(key,name,name_sort,kind,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info,tvdb,imdb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -913,6 +930,9 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 	l.FirstArticles = first
 	err := v.write(ctx, func(tx *sql.Tx) error {
 		loc, e := v.loc(ctx, tx, k)
+		if errors.Is(e, ErrPayloadMissing) {
+			loc, e = v.ownLoc(ctx, tx, k)
+		}
 		if e != nil {
 			return e
 		}
@@ -931,6 +951,9 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		}
 		loc, e = v.appendFrame(frame(b))
 		if e != nil {
+			return e
+		}
+		if e = v.keepOthersFile(ctx, tx, k); e != nil {
 			return e
 		}
 		_, e = tx.ExecContext(ctx, "UPDATE vault_releases SET pack=?,off=?,len=?,crc=?,holders=? WHERE key=?", loc.pack, loc.off, loc.length, loc.crc, v.node(), k)

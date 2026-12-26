@@ -17,11 +17,17 @@ import (
 )
 
 // evictedRefetch marks a download made again because the size cap evicted
-// the stored copy; the download record shows it.
+// the stored copy or its file is lost; the download record shows it.
 type evictedRefetchKey struct{}
 
 func withEvictedRefetchNote(ctx context.Context) context.Context {
 	return context.WithValue(ctx, evictedRefetchKey{}, new(atomic.Bool))
+}
+
+func noteEvictedRefetch(ctx context.Context) {
+	if note, _ := ctx.Value(evictedRefetchKey{}).(*atomic.Bool); note != nil {
+		note.Store(true)
+	}
 }
 
 func evictedRefetch(ctx context.Context) bool {
@@ -41,8 +47,9 @@ func (c *Client) legacyNZBIDs(baseIDs []string) []string {
 // keptByAliases answers an indexer release from what the vault knows under
 // any of its identities, in one statement: a stored copy is served; a
 // rejected release gives the same answer its download gave, without
-// downloading it again; a removed one stays refused; an evicted good one is
-// downloaded again, and its download record says so. nil, nil means
+// downloading it again; a removed one stays refused; an evicted good one, or one
+// whose file no server has any more, is downloaded again, and its download record
+// says so. nil, nil means
 // download. A hit on a playable record through one identity names it under
 // the release's other identities too, written in the background; a
 // rejection is never extended that way.
@@ -66,6 +73,12 @@ func (c *Client) keptByAliases(ctx context.Context, known vault.AliasOutcomes, r
 			if errors.Is(err, vault.ErrNotFound) {
 				continue // evicted or removed since the lookup: look again
 			}
+			if errors.Is(err, vault.ErrPayloadMissing) {
+				// Known, but its file is on no server that answers: the folder it lay
+				// in is gone, or the server that has it is. Downloaded again.
+				noteEvictedRefetch(ctx)
+				return nil, nil
+			}
 			if err == nil { // learn identities only from a copy actually read
 				c.nameUnder(known, k, aliases)
 			}
@@ -76,9 +89,7 @@ func (c *Client) keptByAliases(ctx context.Context, known vault.AliasOutcomes, r
 			// Only the identities the rejection recorded answer for it.
 			return c.rejectedAnswer(ctx, known, k)
 		default: // evicted by the size cap: downloaded again, and the record says so
-			if note, _ := ctx.Value(evictedRefetchKey{}).(*atomic.Bool); note != nil {
-				note.Store(true)
-			}
+			noteEvictedRefetch(ctx)
 			return nil, nil
 		}
 	}
@@ -132,7 +143,7 @@ func (c *Client) DeadHereKey(ctx context.Context, r core.Release) (vault.Key, er
 
 // rejectedAnswer repeats a rejected download's answer: an executable is
 // refused; a sparse document is served from the stored copy while it is
-// kept, and is missing once the rejected cap dropped it.
+// kept, and is refused by name once the rejected cap dropped it.
 func (c *Client) rejectedAnswer(ctx context.Context, known vault.AliasOutcomes, k vault.Known) ([]byte, error) {
 	if k.Reason == vault.RejectExecutable {
 		return nil, core.ErrNotMediaFile
@@ -142,7 +153,7 @@ func (c *Client) rejectedAnswer(ctx context.Context, known vault.AliasOutcomes, 
 			return bytes.Clone(rec.XML), nil
 		}
 	}
-	return nil, vault.ErrPayloadMissing
+	return nil, fmt.Errorf("newznab: release was rejected before, too much of it is missing: %w", core.ErrReleaseRejected)
 }
 
 // nameUnder queues the request's own identities that do not name k yet.

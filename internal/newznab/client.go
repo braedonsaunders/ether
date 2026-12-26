@@ -4183,6 +4183,10 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 				return nil, nil
 			}
 		}
+		if errors.Is(err, vault.ErrPayloadMissing) {
+			noteEvictedRefetch(ctx) // no server has its file any more
+			return nil, nil
+		}
 		return body, err
 	}
 	if documentID := c.pluginSearchNZBIdentity(r); documentID != "" {
@@ -4210,7 +4214,7 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 		}
 	}
 	if isPluginNZB(ctx) && !isPluginSearchNZB(r) && strings.HasPrefix(r.ContentID, nzb.ContentIDPrefix) {
-		if body, err := read(vault.Key(r.ContentID)); !errors.Is(err, vault.ErrNotFound) {
+		if body, err := read(vault.Key(r.ContentID)); !errors.Is(err, vault.ErrNotFound) && !errors.Is(err, vault.ErrPayloadMissing) {
 			return body, err
 		}
 	}
@@ -4225,6 +4229,10 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 				if _, stillKept, lookupErr := names.ByNZBName(ctx, r.Name, r.Size); !stillKept && lookupErr == nil {
 					return nil, nil
 				}
+			}
+			if errors.Is(err, vault.ErrPayloadMissing) {
+				noteEvictedRefetch(ctx)
+				return nil, nil
 			}
 			return body, err
 		}
