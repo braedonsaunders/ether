@@ -231,9 +231,9 @@ func TestEngineRebuildsAfterStateChanges(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		h.e.mu.Lock()
-		m := h.e.models[1]
+		m, due := h.e.models[1], len(h.e.debounce)
 		h.e.mu.Unlock()
-		if m != m1 && m.taste.Confidence > 0.3 {
+		if m != m1 && m.taste.Confidence > 0.3 && due == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -242,13 +242,10 @@ func TestEngineRebuildsAfterStateChanges(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	// Timeline ticks while playing do not trigger rebuilds.
-	h.e.mu.Lock()
-	pending := len(h.e.debounce)
-	h.e.mu.Unlock()
 	h.e.handleEvent(ctx, state.Event{Kind: state.EventProgress, UserID: 1, Key: movieKey(1, 1), Fraction: 0.3, State: "playing", At: testNow})
 	h.e.mu.Lock()
 	defer h.e.mu.Unlock()
-	if len(h.e.debounce) != pending {
+	if len(h.e.debounce) != 0 {
 		t.Fatal("a playing tick scheduled a rebuild")
 	}
 }
