@@ -2475,7 +2475,6 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		rollbackSequence()
 		return err
 	}
-	var audioSource frontend.AudioSource
 	saveProgress := !t.SuppressWatch
 	if source, ok := b.deps.Playback.Session(s.playID); ok && source != nil {
 		if saveProgress && s.format == frontend.StreamDirect && s.public.Protocol != "plex" &&
@@ -2484,9 +2483,6 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		}
 		if source.Info.Duration > 0 && (t.Duration <= 0 || !source.Info.Estimated) {
 			t.Duration = source.Info.Duration
-		}
-		if s.public.Item.IsPluginKey() && source.Info.AudioOnly() && source.Resolution != nil {
-			audioSource = frontend.AudioSourceForMedia(source.Info, source.Resolution.Release.ID)
 		}
 	}
 	// Keep active broker ownership alive when Plex's shared v39 history
@@ -2498,7 +2494,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 	if b.policy(s.public.Protocol).ExternalAdmission && s.playbackID != "" {
 		originSession = s.playbackID
 	}
-	ctx = state.WithOrigin(ctx, state.Origin{Surface: s.public.Protocol, SessionID: originSession, StartOver: s.startOver, ClientID: s.public.Device.ID, AudioSource: audioSource})
+	ctx = state.WithOrigin(ctx, state.Origin{Surface: s.public.Protocol, SessionID: originSession, StartOver: s.startOver, ClientID: s.public.Device.ID})
 	if s.discAuthored {
 		ctx = core.WithDiscNavigation(ctx)
 	}

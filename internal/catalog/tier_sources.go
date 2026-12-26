@@ -239,7 +239,7 @@ var tierUntouchedTables = []string{
 	// Per-viewer counters track changes to watchlist_items, which holds the title keys.
 	"watchlist_revisions",
 	"watchlist_home_items", // Home saved-title projection maintained by watchlist_items triggers, which already keep the title keys.
-	"loudness_",            // Measured loudness, rebuilt on the next play-through.
+	"loudness_",            // Measured loudness is an extra; no title is kept for it.
 	"personalize_meta",     // One-time migration markers, no titles.
 	// Revision and sequencing rows scoped to a viewer, or aggregated globally.
 	"favorites_kind_revisions", "watchlist_snapshot_order", "personalize_ranker_outcomes",
