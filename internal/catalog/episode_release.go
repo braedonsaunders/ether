@@ -81,7 +81,19 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 		return nil
 	}
 
-	atTS := at.Unix()
+	write := func(ctx context.Context) error {
+		return c.writePlayableEpisodes(ctx, stored, episodes, targets, at.Unix())
+	}
+	if store.DialectOf(c.db) == store.Postgres {
+		// A release date changes the word counts of the search, which every writer of
+		// titles shares. PostgreSQL can end one of two that meet there as a deadlock.
+		return c.retryCatalogWrite(ctx, write)
+	}
+	return write(ctx)
+}
+
+// writePlayableEpisodes is the transaction of RecordPlayableEpisodes, and can run again.
+func (c *Catalog) writePlayableEpisodes(ctx context.Context, stored []core.Title, episodes, targets []core.RatingKey, atTS int64) error {
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
