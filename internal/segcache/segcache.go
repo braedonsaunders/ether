@@ -77,7 +77,8 @@ type Cache struct {
 	indexMu         sync.Mutex                             // serializes initial local disk accounting
 	testListedInfo  func(fs.DirEntry) (fs.FileInfo, error) // tests
 	indexed         atomic.Bool
-	ownerMu         sync.RWMutex // orders owner clearing against writes and new pins
+	listers         sync.WaitGroup // folders being listed for a player (listed.go)
+	ownerMu         sync.RWMutex   // orders owner clearing against writes and new pins
 	blockCheck      func(string) bool
 
 	passThrough bool
@@ -195,6 +196,8 @@ type release struct {
 	users            int         // callers holding the record across unlocked I/O
 	historyLoaded    bool
 	metaOK           bool // directory and release.json exist on disk
+	listed           bool // the index holds all that is in the directory (listed.go)
+	listing          bool // that was begun; it is tried once
 	// dirMu serializes writing release.json: concurrent Puts for a new
 	// release would otherwise race their atomic renames onto the same
 	// file, which Windows refuses ("Access is denied").
@@ -1025,7 +1028,8 @@ func (c *Cache) Remove(releaseID string) error {
 			st := c.stripe(releaseID, seg)
 			st.RLock()
 			c.mu.Lock()
-			c.discoverLocked(context.Background(), releaseID, seg)
+			// A file whose deletion failed is out of the index and still here.
+			c.inspectLocked(context.Background(), releaseID, seg)
 			c.mu.Unlock()
 			st.RUnlock()
 		}
@@ -1152,6 +1156,7 @@ func (c *Cache) Close() error {
 			<-c.evictDone
 		})
 	}
+	c.listers.Wait()
 	if c.shared != nil {
 		var writesErr error
 		if c.shared.writes != nil {
@@ -1316,11 +1321,13 @@ func (c *Cache) ensureReleaseDir(r *release, force bool) error {
 			return nil
 		}
 	}
+	_, err := os.Lstat(r.dir)
+	fresh := errors.Is(err, fs.ErrNotExist)
 	if err := writeReleaseMeta(r.dir, r.id); err != nil {
 		return fmt.Errorf("create release dir: %w", err)
 	}
 	c.mu.Lock()
-	r.metaOK = true
+	r.metaOK, r.listed = true, r.listed || fresh
 	c.mu.Unlock()
 	return nil
 }
@@ -2029,12 +2036,27 @@ func (c *Cache) loadPins() error {
 	return nil
 }
 
-// discoverLocked checks only the requested key. The caller holds a stripe
-// lock and mu. Drop mu during disk I/O so other keys can continue.
+// discoverLocked returns the release with the requested key, if it is stored. It
+// looks on the disk only while the index can't tell. The caller holds a stripe lock
+// and mu.
 func (c *Cache) discoverLocked(ctx context.Context, id string, seg int) *release {
 	if c.passThrough || c.closed || ctx.Err() != nil || validKey(id, seg) != nil {
 		return nil
 	}
+	r := c.rels[id]
+	if r == nil && c.indexed.Load() {
+		return nil
+	}
+	if r != nil && c.knownLocked(r) {
+		return r
+	}
+	c.listPlayedLocked(c.releaseLocked(id))
+	return c.inspectLocked(ctx, id, seg)
+}
+
+// inspectLocked looks on the disk for a key that isn't in the index. It drops mu
+// during disk I/O so other keys can continue.
+func (c *Cache) inspectLocked(ctx context.Context, id string, seg int) *release {
 	r := c.releaseLocked(id)
 	if r.segs[seg] != nil || r.deleting[seg] > 0 {
 		return r
