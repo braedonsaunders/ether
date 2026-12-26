@@ -62,7 +62,7 @@ func (c *Catalog) browseStudioChildren(ctx context.Context, q core.BrowseQuery, 
 		limit = 50
 	}
 	total := 0
-	exact := false
+	known, exact := false, false
 	if !q.NoTotal {
 		total, err = countItemMatches(ctx, c.metadataReader(ctx), from, args)
 		if err != nil {
@@ -74,7 +74,7 @@ func (c *Catalog) browseStudioChildren(ctx context.Context, q core.BrowseQuery, 
 			if all, current, ok := c.itemTotals.Exact(ctx, key, "", offset == 0, func(ctx context.Context) (int, error) {
 				return countItems(ctx, c.metadataReader(ctx), from, args)
 			}); ok {
-				total, exact = all, current
+				total, known, exact = all, true, current
 			}
 		}
 		if exact && offset >= total {
@@ -94,7 +94,7 @@ func (c *Catalog) browseStudioChildren(ctx context.Context, q core.BrowseQuery, 
 	if q.NoTotal {
 		total = offset + len(items)
 	} else if !exact {
-		total = c.itemPageTotal(ctx, q.Filter.Type, total, offset, limit, len(items))
+		total = c.itemPageTotal(ctx, q.Filter.Type, total, known, offset, limit, len(items))
 		exact = len(items) > 0 && len(items) <= limit
 	}
 	return core.Page{Items: items[:min(len(items), limit)], Total: total, TotalExact: exact}, nil

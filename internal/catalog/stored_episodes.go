@@ -589,7 +589,7 @@ func (c *Catalog) CountStoredEpisodes(ctx context.Context, show core.Filter) (in
 	}
 	show = c.viewerPaging(ctx, show)
 	if core.BoundedItemTotals(ctx) {
-		total, _, err := c.storedEpisodeTotal(ctx, show, true)
+		total, _, _, err := c.storedEpisodeTotal(ctx, show, true)
 		return total, err
 	}
 	if g := show.Group; g != nil {
@@ -739,11 +739,11 @@ func (c *Catalog) CountStoredEpisodes(ctx context.Context, show core.Filter) (in
 	return count(ctx)
 }
 
-func (c *Catalog) storedEpisodeTotal(ctx context.Context, show core.Filter, first bool) (total int, exact bool, err error) {
+func (c *Catalog) storedEpisodeTotal(ctx context.Context, show core.Filter, first bool) (total int, known, exact bool, err error) {
 	return c.storedTotal(ctx, "episodes", show, first, c.cachedBoundedEpisodeCount, c.CountStoredEpisodes)
 }
 
-func (c *Catalog) storedSeasonTotal(ctx context.Context, show core.Filter, first bool) (total int, exact bool, err error) {
+func (c *Catalog) storedSeasonTotal(ctx context.Context, show core.Filter, first bool) (total int, known, exact bool, err error) {
 	return c.storedTotal(ctx, "seasons", show, first, func(ctx context.Context, show core.Filter) (int, error) {
 		where, args, err := c.storedSeasonsWhere(ctx, show, true)
 		if err != nil {
@@ -1019,12 +1019,12 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 
 	var total int
 	var err error
-	counted := true // false when the page itself shows where the list ends
+	known, counted := false, true // counted is false when the page itself shows where the list ends
 	if q.NoTotal {
 		total = offset + limit
 	} else {
 		if boundedTotal {
-			total, counted, err = c.storedEpisodeTotal(ctx, q.Filter, offset == 0)
+			total, known, counted, err = c.storedEpisodeTotal(ctx, q.Filter, offset == 0)
 		} else {
 			total, err = c.CountStoredEpisodes(ctx, q.Filter)
 		}
@@ -1041,7 +1041,7 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 		limit++
 		defer func() {
 			if pageErr == nil {
-				page.Total = c.itemPageTotal(ctx, core.TypeEpisode, total, offset, pageLimit, len(page.Items))
+				page.Total = c.itemPageTotal(ctx, core.TypeEpisode, total, known, offset, pageLimit, len(page.Items))
 				page.TotalExact = len(page.Items) > 0 && len(page.Items) <= pageLimit
 				page.Items = page.Items[:min(pageLimit, len(page.Items))]
 			}
@@ -1566,7 +1566,7 @@ func (c *Catalog) CountStoredSeasons(ctx context.Context, show core.Filter) (int
 	}
 	show = c.viewerPaging(ctx, show)
 	if core.BoundedItemTotals(ctx) {
-		total, _, err := c.storedSeasonTotal(ctx, show, true)
+		total, _, _, err := c.storedSeasonTotal(ctx, show, true)
 		return total, err
 	}
 	if g := show.Group; g != nil {
@@ -1733,12 +1733,12 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 
 	var total int
 	var err error
-	counted := true // false when the page itself shows where the list ends
+	known, counted := false, true // counted is false when the page itself shows where the list ends
 	if q.NoTotal {
 		total = offset + limit
 	} else {
 		if boundedTotal {
-			total, counted, err = c.storedSeasonTotal(ctx, q.Filter, offset == 0)
+			total, known, counted, err = c.storedSeasonTotal(ctx, q.Filter, offset == 0)
 		} else {
 			total, err = c.CountStoredSeasons(ctx, q.Filter)
 		}
@@ -1755,7 +1755,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 		limit++
 		defer func() {
 			if pageErr == nil {
-				page.Total = c.itemPageTotal(ctx, core.TypeSeason, total, offset, pageLimit, len(page.Items))
+				page.Total = c.itemPageTotal(ctx, core.TypeSeason, total, known, offset, pageLimit, len(page.Items))
 				page.TotalExact = len(page.Items) > 0 && len(page.Items) <= pageLimit
 				page.Items = page.Items[:min(pageLimit, len(page.Items))]
 			}

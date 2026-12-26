@@ -228,11 +228,11 @@ func TestAKeptTotalServesWhileTheLibraryChanges(t *testing.T) {
 	}
 }
 
-// Release rules move on with the clock, and what is available changes all the time. A
-// list is still the same one two minutes later: its second page says what the first
-// one said.
-func TestTheSecondPageKnowsTheNumberLater(t *testing.T) {
-	c := newChunkTestCatalog(t)
+// movingLists are lists by rules that move on with the clock, with what is available,
+// and with what another server holds and plays. later moves the clock.
+func movingLists(t *testing.T) (c *Catalog, lists map[string]func(context.Context, core.BrowseQuery) (core.Page, error), later func(time.Duration)) {
+	t.Helper()
+	c = newChunkTestCatalog(t)
 	keepUnionPages(t, c)
 	manyTitles(t, c, 100, 2400, 0)
 	c.itemTotals.Rest = time.Hour
@@ -240,12 +240,16 @@ func TestTheSecondPageKnowsTheNumberLater(t *testing.T) {
 	c.SetNow(func() time.Time { return at })
 	aired := at.Add(-240 * time.Hour)
 	var episodes []core.Title
-	for show := range int64(6) {
+	for show := range int64(8) {
 		parent := core.Title{Key: core.ShowKey(9000 + show), Type: core.TypeShow, Title: fmt.Sprint("Series ", show), Released: aired, Studios: []string{"One"}}
-		episodes = append(episodes, parent, core.Title{Key: core.SeasonKey(9000+show, 1), Type: core.TypeSeason, ShowKey: parent.Key, ParentKey: parent.Key, Title: "Season 1", Season: 1, Released: aired})
-		for e := range 300 {
-			episodes = append(episodes, core.Title{Key: core.EpisodeKey(9000+show, 1, e+1), Type: core.TypeEpisode, ShowKey: parent.Key, ParentKey: core.SeasonKey(9000+show, 1),
-				Title: fmt.Sprintf("Episode %d-%d", show, e), Season: 1, Episode: e + 1, Released: aired})
+		if show >= 6 {
+			parent.Studios, parent.ContentRating = []string{"Two"}, "R"
+		}
+		episodes = append(episodes, parent)
+		for n := range 300 {
+			season := core.Title{Key: core.SeasonKey(9000+show, n+1), Type: core.TypeSeason, ShowKey: parent.Key, ParentKey: parent.Key, Title: fmt.Sprint("Season ", n+1), Season: n + 1, Released: aired}
+			episodes = append(episodes, season, core.Title{Key: core.EpisodeKey(9000+show, n+1, 1), Type: core.TypeEpisode, ShowKey: parent.Key, ParentKey: season.Key,
+				Title: fmt.Sprintf("Episode %d-%d", show, n), Season: n + 1, Episode: 1, Released: aired})
 		}
 	}
 	for chunk := range slices.Chunk(episodes, 500) {
@@ -255,51 +259,97 @@ func TestTheSecondPageKnowsTheNumberLater(t *testing.T) {
 	}
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS availability_gate(policy TEXT NOT NULL, rating_key BIGINT NOT NULL, closed BIGINT NOT NULL, PRIMARY KEY(policy,rating_key))`,
+		`CREATE TABLE IF NOT EXISTS media_server_hidden(protocol TEXT NOT NULL, key BIGINT NOT NULL, PRIMARY KEY(protocol,key))`,
 		`INSERT INTO availability_gate(policy,rating_key,closed) SELECT 'digital',key,0 FROM catalog_titles`,
 	} {
 		if _, err := c.db.ExecContext(t.Context(), q); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ctx := core.WithBoundedItemTotals(core.WithCatalogViewer(t.Context(), &core.User{ID: 9}))
 	rev := uint64(0)
 	gated := func(f core.Filter) core.Filter {
 		rev++ // each look at what is available
 		f.GatePolicy, f.GateNow, f.GateRev, f.SharedGateRevision = "digital", at.Unix(), rev, fmt.Sprint(rev)
+		f.StepAsideProtocol, f.StepAsideRevision, f.StepAsideSessionKeys = "plex", rev, []core.RatingKey{core.MovieKey(int64(100 + rev))}
 		f.MovieGateCutoff = MovieEvidenceCutoff(at, 90)
 		f.ShowGateCutoff = at.Add(-90 * 24 * time.Hour).Unix()
 		return f
 	}
 	films := core.Filter{Type: core.TypeMovie, ExcludeContentRatings: []string{"R"}}
-	for name, read := range map[string]func(core.BrowseQuery) (core.Page, error){
-		"library": func(q core.BrowseQuery) (core.Page, error) { q.Filter = gated(films); return c.Browse(ctx, q) },
-		"all libraries": func(q core.BrowseQuery) (core.Page, error) {
+	return c, map[string]func(context.Context, core.BrowseQuery) (core.Page, error){
+		"library": func(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+			q.Filter = gated(films)
+			return c.Browse(ctx, q)
+		},
+		"all libraries": func(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
 			return c.BrowseCachedTitleUnion(ctx, q, []core.Filter{gated(films)})
 		},
-		"not kept": func(q core.BrowseQuery) (core.Page, error) {
+		"not kept": func(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
 			q.DirectTitleUnion = true
 			return c.BrowseTitleUnion(ctx, q, []core.Filter{gated(films)})
 		},
-		"episodes": func(q core.BrowseQuery) (core.Page, error) {
-			q.Filter = gated(core.Filter{Type: core.TypeEpisode})
+		"episodes": func(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+			q.Filter = gated(core.Filter{Type: core.TypeEpisode, ExcludeContentRatings: []string{"R"}})
 			return c.BrowseStoredEpisodes(ctx, q)
 		},
-		"a studio's episodes": func(q core.BrowseQuery) (core.Page, error) {
+		"seasons": func(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+			q.Filter = gated(core.Filter{Type: core.TypeSeason, ExcludeContentRatings: []string{"R"}})
+			return c.BrowseStoredSeasons(ctx, q)
+		},
+		"a studio's episodes": func(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
 			q.Filter, q.Sort = gated(core.Filter{Type: core.TypeEpisode, Studios: []string{"One"}}), core.SortReleased
 			return c.BrowseStoredEpisodes(ctx, q)
 		},
-	} {
-		first, err := read(core.BrowseQuery{Sort: core.SortTitle, Limit: 50})
+	}, func(d time.Duration) { at = at.Add(d) }
+}
+
+// A list is still the same one two minutes later: its second page says what the first
+// one said.
+func TestTheSecondPageKnowsTheNumberLater(t *testing.T) {
+	c, lists, later := movingLists(t)
+	ctx := core.WithBoundedItemTotals(core.WithCatalogViewer(t.Context(), &core.User{ID: 9}))
+	for name, read := range lists {
+		first, err := read(ctx, core.BrowseQuery{Sort: core.SortTitle, Limit: 50})
 		if err != nil || first.Total <= itemTotalCap {
 			t.Fatalf("%s: %d titles, %v", name, first.Total, err)
 		}
 		// With this patience a page that doesn't know the number says 1,025.
 		c.itemTotals.Patience = time.Nanosecond
-		at = at.Add(2 * time.Minute)
-		second, err := read(core.BrowseQuery{Sort: core.SortTitle, Offset: 50, Limit: 50})
+		later(2 * time.Minute)
+		second, err := read(ctx, core.BrowseQuery{Sort: core.SortTitle, Offset: 50, Limit: 50})
 		if err != nil || second.Total != first.Total {
 			t.Errorf("%s: %d titles on the first page, %d on the second, %v", name, first.Total, second.Total, err)
 		}
 		c.itemTotals.Patience = 0
+	}
+}
+
+// Infuse believes the first page. The owner's lists tell their own number there, also
+// when the clock or a new title has moved on since they were counted, and never that of
+// the whole library.
+func TestTheOwnersFirstPageKeepsTheNumber(t *testing.T) {
+	c, lists, later := movingLists(t)
+	ctx := core.WithFirstPageItemTotal(core.WithBoundedItemTotals(core.WithCatalogViewer(t.Context(), &core.User{ID: 1, IsOwner: true})))
+	kinds, err := c.tallyKinds(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, read := range lists {
+		q := core.BrowseQuery{Sort: core.SortTitle, Limit: 50}
+		first, err := read(ctx, q)
+		if err != nil || first.Total <= itemTotalCap {
+			t.Fatalf("%s: %d titles, %v", name, first.Total, err)
+		}
+		later(2 * time.Minute)
+		if page, err := read(ctx, q); err != nil || page.Total != first.Total {
+			t.Errorf("%s: %d titles at first, %d two minutes later (all: %v), %v", name, first.Total, page.Total, kinds, err)
+		}
+		add := core.Title{Key: core.MovieKey(80_000 + int64(len(name))), Type: core.TypeMovie, Title: "New", Released: c.now().Add(-time.Hour), ContentRating: "R"}
+		if err := c.upsertMany(ctx, []core.Title{add}, upsertOpts{detail: true, browsable: true}); err != nil {
+			t.Fatal(err)
+		}
+		if page, err := read(ctx, q); err != nil || page.Total != first.Total {
+			t.Errorf("%s: %d titles at first, %d after a new title (all: %v), %v", name, first.Total, page.Total, kinds, err)
+		}
 	}
 }

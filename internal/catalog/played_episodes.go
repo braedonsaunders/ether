@@ -93,7 +93,7 @@ func (c *Catalog) CountPlayedEpisodes(ctx context.Context, show core.Filter, use
 	var total int
 	a := append([]any{userID}, args...)
 	if core.BoundedItemTotals(ctx) {
-		total, _, err := c.storedTotal(ctx, fmt.Sprintf("played|%d|%d", userID, showKey), show, true, func(ctx context.Context, _ core.Filter) (int, error) {
+		total, _, _, err := c.storedTotal(ctx, fmt.Sprintf("played|%d|%d", userID, showKey), show, true, func(ctx context.Context, _ core.Filter) (int, error) {
 			return countItemMatches(ctx, c.metadataReader(ctx), c.playedEpisodesFrom()+where, a)
 		}, func(ctx context.Context, show core.Filter) (int, error) {
 			return c.CountPlayedEpisodes(ctx, show, userID, showKey)

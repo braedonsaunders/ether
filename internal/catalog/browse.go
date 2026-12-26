@@ -299,7 +299,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		countArgs = append(append([]any{}, studioArgs...), args...)
 	}
 	var total int
-	totalExact := true
+	totalKnown, totalExact := false, true // known: the list's own total, from before a change
 	switch {
 	case q.NoTotal && !q.CheapTotal:
 		// The page query alone; the total is set from the page below.
@@ -355,7 +355,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 					return countItems(ctx, c.metadataReader(ctx), countFrom, countArgs)
 				})
 				if ok {
-					total, totalExact = exact, current
+					total, totalKnown, totalExact = exact, true, current
 				}
 			}
 		}
@@ -392,7 +392,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 				if q.AfterKey != 0 {
 					pageTotal = 0 // The experience layer adds the cursor's ordinal.
 				}
-				out.Total = c.itemPageTotal(ctx, q.Filter.Type, pageTotal, offset, pageLimit, len(out.Items))
+				out.Total = c.itemPageTotal(ctx, q.Filter.Type, pageTotal, totalKnown, offset, pageLimit, len(out.Items))
 				out.TotalExact = q.AfterKey == 0 && len(out.Items) > 0 && len(out.Items) <= pageLimit
 				out.Items = out.Items[:min(pageLimit, len(out.Items))]
 			}
