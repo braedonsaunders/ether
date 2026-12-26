@@ -398,6 +398,16 @@ func (s *Service) HideGenres(ctx context.Context, q *BrowseQuery, decl plugins.M
 	q.ProjectedVisibility, q.ProjectedVisibilityArgs = before+where, append(slices.Clone(q.ProjectedVisibilityArgs), args...)
 }
 
+// titleGenresOfItem joins plugin_title_genres g to an item i. PostgreSQL keeps the two
+// references in different collations and uses the index on the genres' one only when the
+// comparison names its collation. Without that it reads every item of the genre each time.
+func titleGenresOfItem(d store.Dialect) string {
+	if d == store.Postgres {
+		return `g.item_ref=i.item_ref COLLATE "default"`
+	}
+	return "g.item_ref=i.item_ref"
+}
+
 // indexed says plugin_title_genres holds every item's genres
 // (titleGenreBackfill); until it does, the genres are read from the fields.
 func titleGenrePredicate(d store.Dialect, indexed bool, extraFields, genres []string, byItem ...bool) (string, []any) {
@@ -417,7 +427,7 @@ func titleGenrePredicate(d store.Dialect, indexed bool, extraFields, genres []st
 	}
 	sql := "i.item_ref IN (SELECT g.item_ref FROM plugin_title_genres g WHERE " + match + ")"
 	if len(byItem) != 0 && byItem[0] {
-		sql = "EXISTS (SELECT 1 FROM plugin_title_genres g WHERE g.item_ref=i.item_ref AND " + match + " LIMIT 1 OFFSET 0)"
+		sql = "EXISTS (SELECT 1 FROM plugin_title_genres g WHERE " + titleGenresOfItem(d) + " AND " + match + " LIMIT 1 OFFSET 0)"
 	}
 	if len(extraFields) > 0 {
 		match, args := store.FoldInSQL(d, "g.value", values)

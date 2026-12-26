@@ -86,7 +86,7 @@ func (s *Service) ProjectedListingVisibility(ctx context.Context, rank TitleRank
 func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration string) (string, []any) {
 	viewer := p.Viewer
 	extraGenres := extraTitleGenreFields(p.Decl)
-	genreList := "SELECT g.genre AS value FROM plugin_title_genres g WHERE g.item_ref=i.item_ref"
+	genreList := "SELECT g.genre AS value FROM plugin_title_genres g WHERE " + titleGenresOfItem(d)
 	if !p.TitleGenresIndexed {
 		genreList = projectedTextValues(d, titleGenreAliases)
 	}
