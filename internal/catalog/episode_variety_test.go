@@ -36,7 +36,7 @@ func TestEpisodeVarietiesReadOnlyTheirShows(t *testing.T) {
 	add(1, 2, false)
 	add(3, 4, true)
 	// An episode with a key that was given out, not made from its show's.
-	given := core.RatingKey(4_900_000_000_000_001)
+	given, _ := core.AllocatedKey(core.KindEpisode, 1)
 	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,tmdb_id,title,sort_title,show_key,season,episode,browsable,adult,released_ts) VALUES(?,'episode',0,'Given','given',?,1,99,1,0,?)`,
 		given, core.ShowKey(2), released.Unix()); err != nil {
 		t.Fatal(err)
@@ -83,4 +83,8 @@ func TestEpisodeVarietiesReadOnlyTheirShows(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(core.ShowKey(1))
+	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET season=2025 WHERE key=?`, core.EpisodeKey(1, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	check()
 }
