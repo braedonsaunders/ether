@@ -1,6 +1,11 @@
 package debrid
 
-import "context"
+import (
+	"context"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lru"
+)
 
 // blockWrite is a block on its way to the disk. Until it is there, or the disk had no
 // time for it, readers find it here.
@@ -28,6 +33,14 @@ func isKeepOnly(ctx context.Context) bool {
 // caller waits for room, without a connection, and asks for the rest then (keep).
 func (f *remoteFile) publish(ctx context.Context, idx int64, fl *blockFlight, mode fetchMode) (goOn bool) {
 	if f.e.passThrough() {
+		if core.IsAwaitedTextRun(ctx) {
+			f.bmu.Lock()
+			if f.text == nil {
+				f.text = lru.New(lru.Options[int64, []byte]{MaxEntries: awaitedTextMemory, Cost: blockMemoryCost})
+			}
+			f.text.Add(idx, fl.data) // its reader comes for it a little later
+			f.bmu.Unlock()
+		}
 		f.finish(idx, fl, mode)
 		return true
 	}

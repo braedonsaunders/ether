@@ -130,3 +130,62 @@ func TestAwaitedTextTakesTurnsWithThePicture(t *testing.T) {
 		})
 	}
 }
+
+// Without a disk cache a file has a few blocks in memory. A server that sends at once
+// must not push out what the text's slow reader or the picture hasn't read yet.
+func TestAwaitedTextFitsInMemoryBesideThePicture(t *testing.T) {
+	r := newEngineRig(t, 2000*testBlock, -1) // the last 32 MiB stay in memory anyway
+	r.eng.cache = nil
+	cfg := r.svc.Config()
+	cfg.ReadAheadChunks, cfg.ChunkBytes = -1, 16*testBlock
+	r.svc.UpdateConfig(cfg)
+	src, err := r.eng.Open(t.Context(), r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	reader := src.(interface {
+		readAtContexter
+		core.PrefetchReaderAt
+	})
+	const text, blocks = 600, 96
+	watching, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for n := int64(0); watching.Err() == nil && n < 500; n++ {
+			_, _ = reader.ReadAtContext(watching, make([]byte, testBlock), n*testBlock)
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	for n := int64(text); n < text+blocks; n++ {
+		if _, err := reader.ReadAtPrefetchContext(core.WithAwaitedTextRun(t.Context()), make([]byte, testBlock), n*testBlock); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond) // the converter takes its time
+	}
+	stop()
+	<-done
+	asked := map[int64]int{}
+	for _, rng := range mediaRanges(r.media) {
+		var from, to int64
+		if _, err := fmt.Sscanf(rng[strings.Index(rng, "bytes="):], "bytes=%d-%d", &from, &to); err != nil {
+			t.Fatal(err)
+		}
+		for n := from / testBlock; n <= to/testBlock; n++ {
+			asked[n]++
+		}
+	}
+	for part, span := range map[string][2]int64{"text": {text, text + blocks}, "picture": {0, 500}} {
+		twice := 0
+		for n := span[0]; n < span[1]; n++ {
+			if asked[n] > 1 {
+				twice++
+			}
+		}
+		if twice > 0 {
+			t.Errorf("%d blocks of the %s were asked for twice", twice, part)
+		}
+	}
+	t.Logf("%d requests", len(mediaRanges(r.media)))
+}

@@ -39,6 +39,7 @@ const (
 	defaultBlockSize    = 512 << 10 // cache unit and first-request size
 	defaultMaxRunBytes  = 8 << 20   // config.Debrid.ChunkBytes default
 	awaitedTextRuns     = 4         // of the longest run, for text that a viewer waits for: 32 MiB
+	awaitedTextMemory   = 12        // blocks of such a run in memory, without a disk cache (6 MiB)
 	freshRunBlocks      = 8         // first request at a new position: 4 MiB of 512 KiB blocks
 	defaultConnections  = 4         // config.Debrid.MaxConnections default
 	minReadAheadBytes   = 8 << 20
@@ -1140,7 +1141,8 @@ type remoteFile struct {
 	flights        map[int64]*blockFlight
 	writing        map[int64]*blockWrite // on their way to the disk
 	mem            *lru.Cache[int64, []byte]
-	memoryIdle     bool // prevents late fetch completion from refilling a closed file
+	text           *lru.Cache[int64, []byte] // of a text's run without a disk cache, until its reader comes; guarded by bmu
+	memoryIdle     bool                      // prevents late fetch completion from refilling a closed file
 	edgeBytes      int64
 	edges          map[int64][]byte // bounded head/tail, retained independently of streaming LRU
 	stored         map[int64]bool
@@ -1841,6 +1843,11 @@ func (f *remoteFile) memGetLocked(idx int64) []byte {
 	if data, ok := f.mem.Get(idx); ok {
 		return data
 	}
+	if f.text != nil {
+		if data, ok := f.text.Get(idx); ok {
+			return data
+		}
+	}
 	if data := f.cacheBlock(idx); data != nil {
 		return data
 	}
@@ -1905,6 +1912,7 @@ func (f *remoteFile) memPutLocked(idx int64, data []byte) {
 func (f *remoteFile) dropMemory() {
 	f.bmu.Lock()
 	f.mem.Clear()
+	f.text = nil
 	f.edges = nil
 	f.edgeBytes = 0
 	f.bmu.Unlock()
@@ -1916,7 +1924,7 @@ func (f *remoteFile) inMemoryLocked(idx int64) bool {
 }
 
 func (f *remoteFile) storedInMemoryLocked(idx int64) bool {
-	return f.writing[idx] != nil || f.edges[idx] != nil || f.mem.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil
+	return f.writing[idx] != nil || f.edges[idx] != nil || f.mem.Contains(idx) || f.text != nil && f.text.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil
 }
 
 // onDisk reports a block the segment cache still holds. The cache evicts on
@@ -5014,8 +5022,13 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 		if core.IsAwaitedTextRun(ctx) {
 			// The text of a few seconds lies among half a minute of the film. Asked for in
 			// the pieces it is read in, it would stand in the queue twenty times, and
-			// each time takes a turn from the picture. What isn't read is not fetched.
+			// each time takes a turn from the picture. The rest ends with the response.
 			runLen = awaitedTextRuns * maxRun
+			if f.e.passThrough() {
+				// Nothing holds the run back to its reader. Without a disk cache it waits
+				// for him in memory, apart from the picture's.
+				runLen = min(maxRun, awaitedTextMemory)
+			}
 		}
 	}
 	var liveRun, meterEpoch context.Context
