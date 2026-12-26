@@ -623,6 +623,10 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 	}
 }
 
+// httpHeaderBytes is more than the header of a converted file, and less than a picture:
+// eight packets of MPEG-TS, or what comes before the first Matroska cluster.
+const httpHeaderBytes = 8 * 188
+
 func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Each path records pacing after its own request snapshot, where it
 	// writes its headers.
@@ -889,6 +893,18 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		buf := make([]byte, 32*1024)
 		n, readErr := input.Read(buf)
+		// A converter can write the file's header and die on the first picture.
+		// Once that has gone out there is no second try.
+		for encoding && n <= httpHeaderBytes && readErr == nil {
+			var more int
+			more, readErr = input.Read(buf[n:])
+			n += more
+		}
+		if encoding && n > 0 && n <= httpHeaderBytes && readErr != nil {
+			if <-proc.Done(); proc.Err() != nil {
+				n = 0
+			}
+		}
 		if n > 0 {
 			started.Store(true)
 		}
@@ -988,6 +1004,10 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.log.Warn("progressive hardware decode failed; retrying with software decode", "hwaccel", spec.Accel.Name)
 		} else if hardwareFailed {
 			s.gpuFailover.rejectFor(s.m, spec.Accel, "hardware video processing failed")
+		} else if streamFailed && procErr != nil && n == 0 && hwDecode && attempt > 0 {
+			// Twice for a reason that nobody knows: the processor decodes.
+			s.softwareDecode = true
+			hardwareFailed = true
 		}
 		s.lastAccess = s.m.now()
 		if s.proc == proc {
