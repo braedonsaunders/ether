@@ -480,3 +480,122 @@ func TestEncoderInputOutlastsALongRefusal(t *testing.T) {
 		})
 	}
 }
+
+// refusingFor is a server that refuses for a while, with a time or without one, as
+// FFmpeg's reader meets it: the picture comes after the first request has begun.
+type refusingFor struct {
+	core.MediaSource
+	s     *session
+	over  time.Time
+	named bool
+}
+
+func (r *refusingFor) RetryDirectPlay() bool { return !r.named }
+
+func (r *refusingFor) ReadAt(p []byte, off int64) (int, error) {
+	return r.ReadAtContext(context.Background(), p, off)
+}
+
+func (r *refusingFor) ReadAtContext(_ context.Context, p []byte, off int64) (int, error) {
+	if !time.Now().Before(r.over) {
+		return r.MediaSource.ReadAt(p, off)
+	}
+	if stored := 120_000 - off; stored > 0 {
+		return r.MediaSource.ReadAt(p[:min(int64(len(p)), stored)], off)
+	}
+	r.s.mediaBytes.Store(1)
+	if r.named {
+		return 0, &core.SourceCooldownError{Account: "fixture", Until: time.Now().Add(5 * time.Second), Cause: errRefusedFixture}
+	}
+	return 0, core.ErrSourceUnavailable
+}
+
+// A converted film whose only server refuses for nearly a minute goes on, in the same
+// encoder, and is nowhere called failed. When the server stays away it ends: what was
+// stored before the refused place doesn't begin the wait anew, nor does another encoder.
+func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		named  bool
+		away   time.Duration
+		goesOn bool
+	}{{"errors", false, 55 * time.Second, true}, {"a named time", true, 55 * time.Second, true}, {"errors for good", false, time.Hour, false}, {"a named time for good", true, time.Hour, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 200_000, 100*time.Second)}, []string{"A"},
+					func(_ *harness, o *Options) { o.Now, o.SpeedCheckInterval = time.Now, time.Hour })
+				ps := h.prepare(owner, movieKey, "away")
+				s := h.m.lookup(ps.ID)
+				g := s.current()
+				<-g.indexReady
+				h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionTranscode})
+				var failures atomic.Int32
+				defer h.m.Subscribe(func(ev Event) {
+					if ev.Kind == "error" || ev.Kind == "input_failure" {
+						failures.Add(1)
+					}
+				})()
+				s.sources = newSourceLifetime(1, "plex", "away")
+				began := time.Now()
+				g.src = &refusingFor{MediaSource: g.src, s: s, over: began.Add(tc.away), named: tc.named}
+				at, film := int64(0), new(bytes.Buffer)
+				// encoder asks for its input three times without new bytes, as FFmpeg does.
+				encoder := func() {
+					scope := inputLease(t, h.m, ps.ID, s.sources)
+					if err := scope.ClaimInput(func(error) {}); err != nil {
+						t.Fatal(err)
+					}
+					defer scope.SealInput()
+					input := h.m.urlFor(g)
+					headers, err := scope.HeadersForInput(input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for tries := 0; tries < 3 && at < 200_000; tries++ {
+						from := max(0, at-20_000) // stored
+						r := httptest.NewRequest(http.MethodGet, input, nil)
+						r.SetPathValue("session", ps.ID)
+						r.SetPathValue("token", g.token)
+						r.Header.Set("Range", fmt.Sprintf("bytes=%d-", from))
+						for name, value := range headers {
+							r.Header.Set(name, value)
+						}
+						asked := time.Now()
+						w := httptest.NewRecorder()
+						h.m.serveLoopback(w, r)
+						if silent := time.Since(asked); silent >= 30*time.Second {
+							t.Errorf("FFmpeg waited for %v and gave up by itself", silent)
+						}
+						if got := from + int64(w.Body.Len()); got > at {
+							film.Write(w.Body.Bytes()[at-from:])
+							at, tries = got, -1
+						} else if tc.goesOn && !scope.EncoderInputRefused() {
+							t.Error("the encoder's watchers don't know why nothing comes")
+						}
+					}
+				}
+				encoder()
+				if whole := bytes.Equal(film.Bytes(), expected("A", 0, 200_000)); whole != tc.goesOn {
+					t.Fatalf("%d bytes after %v", film.Len(), time.Since(began))
+				}
+				for g.backgroundFailover.Load() {
+					time.Sleep(time.Second)
+				}
+				if failed := failures.Load() > 0; failed == tc.goesOn {
+					t.Fatalf("called failed %d times", failures.Load())
+				}
+				if tc.goesOn {
+					return
+				}
+				if took := time.Since(began); took < 60*time.Second || took > 90*time.Second {
+					t.Fatalf("the film ended after %v", took)
+				}
+				again := time.Now()
+				encoder()
+				if took := time.Since(again); took > 10*time.Second {
+					t.Fatalf("the next encoder waited for %v again", took)
+				}
+			})
+		})
+	}
+}

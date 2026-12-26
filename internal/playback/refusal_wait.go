@@ -171,86 +171,89 @@ func (m *Manager) noteRefusalWait(s *session, g *generation, err error, wait tim
 	m.log.Info("no other copy; waiting for the source", "session", s.id, "release", g.releaseID(), "wait_ms", wait.Milliseconds(), "err", err)
 }
 
+// outage reports an error of the source's server that names no time and is worth asking
+// again: the copy itself is well.
+func (g *generation) outage(err error) bool {
+	retry, ok := g.src.(core.DirectPlayRetrier)
+	return ok && retry.RetryDirectPlay() && core.SourceRetryAt(err).IsZero() && errors.Is(err, core.ErrSourceUnavailable) &&
+		!permanentSourceFailure(err) && !errors.Is(err, debrid.ErrProviderMediaRefused)
+}
+
 // copyEncoderInput is copyFrom for an encoder. A refusal with a near end does
 // not end the response: the search for another copy runs beside it, and
 // without one the encoder gets its next bytes after the wait.
 func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generation, start, length int64) (written int64, rerr, werr error) {
 	s := g.sess
 	refusals := refusalWait{limit: maxEncoderSilence}
-	// Only the input of the picture has a longer time, and only once there is one: its
-	// requests count together, and the watchers of the encoder ask it.
+	// Only the input of the picture has a longer time, and only once there is one, which
+	// can be long after this request began. All its requests, of a new encoder too, count
+	// together, and the watchers of the encoder ask it.
 	var refusal *encoderRefusal
-	if input, _ := ctx.Value(encoderInputKey{}).(encoderInputRequestScope); input.scope != nil && !core.IsPlaybackProbe(ctx) && s.mediaBytes.Load() > 0 {
-		refusal, refusals.limit = &input.scope.refusal, maxRefusalWait
+	picture, _ := ctx.Value(encoderInputKey{}).(encoderInputRequestScope)
+	if core.IsPlaybackProbe(ctx) {
+		picture.scope = nil
 	}
-	silent, most := time.Duration(0), cmp.Or(m.encoderSilence, maxEncoderSilence)
+	quiet, most := time.Now(), cmp.Or(m.encoderSilence, maxEncoderSilence)
 	for {
 		n, rerr, werr := w(ctx, g, start+written, length-written)
 		written += n
+		at := start + written
 		if n > 0 {
 			refusals.progress()
-			silent = 0
-			refusal.over()
+			quiet = time.Now()
+			if picture.scope != nil {
+				picture.scope.refusal.waitUntil(time.Time{})
+			}
+			// What was stored before the refused place says nothing about the server.
+			g.served(at-n, at, false)
 		}
 		if rerr == nil || werr != nil || ctx.Err() != nil {
 			return written, rerr, werr
 		}
-		if refusal != nil && errors.Is(rerr, debrid.ErrRateLimited) {
-			refusals.since = refusal.began(m.now())
+		if refusal == nil && picture.scope != nil && s.mediaBytes.Load() > 0 {
+			refusal, refusals.limit = &picture.scope.refusal, maxRefusalWait
+		}
+		outage := refusal != nil && g.outage(rerr)
+		if outage || refusal != nil && errors.Is(rerr, debrid.ErrRateLimited) {
+			refusals.since = g.refused(at, m.now())
 		}
 		wait, ok := refusals.allows(m.now(), rerr)
+		if outage {
+			wait, ok = refusals.rests(m.now())
+		}
 		if !ok || !s.isRegistered() || s.caps.BroadcastBitrateKbps > 0 {
 			refusal.waitUntil(time.Time{})
-			m.noteEncoderReadFailure(ctx, g, start+written, rerr)
+			m.noteEncoderReadFailure(ctx, g, at, rerr)
 			return written, rerr, nil
 		}
 		m.noteRefusalWait(s, g, rerr, wait)
 		if g.looksForAnother(m.now()) {
 			g.noteReadFailure(rerr)
-			m.backgroundFailover(s, g, g.timeMapSnapshot().TimeAt(start+written))
+			m.backgroundLook(s, g, g.timeMapSnapshot().TimeAt(at), true)
 		}
-		pause := min(wait, most-silent)
+		pause := max(0, min(wait, most-time.Since(quiet)))
 		refusal.waitUntil(time.Now().Add(pause + encoderAsksAgain))
 		if !m.outlast(ctx, s, g, &refusals, pause) {
 			refusal.waitUntil(time.Time{})
 			return written, rerr, nil
 		}
-		if silent += pause; pause < wait {
+		if pause < wait {
 			return written, rerr, nil // the encoder asks again before it gives up
 		}
 	}
 }
 
-// encoderRefusal is the refusal that an encoder's input waits for, over the requests that
-// FFmpeg makes meanwhile. A nil one does nothing.
+// encoderRefusal is until when an encoder's input waits for a source that refuses, over
+// the requests that FFmpeg makes meanwhile. A nil one does nothing.
 type encoderRefusal struct {
-	mu          sync.Mutex
-	since, last time.Time
-	until       time.Time // on the wall clock, for the encoder's watchers
-}
-
-func (r *encoderRefusal) began(now time.Time) time.Time {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.since.IsZero() || now.Sub(r.last) > maxRefusalWait {
-		r.since = now
-	}
-	r.last = now
-	return r.since
+	mu    sync.Mutex
+	until time.Time // on the wall clock, for the encoder's watchers
 }
 
 func (r *encoderRefusal) waitUntil(until time.Time) {
 	if r != nil {
 		r.mu.Lock()
 		r.until = until
-		r.mu.Unlock()
-	}
-}
-
-func (r *encoderRefusal) over() {
-	if r != nil {
-		r.mu.Lock()
-		r.since, r.until = time.Time{}, time.Time{}
 		r.mu.Unlock()
 	}
 }

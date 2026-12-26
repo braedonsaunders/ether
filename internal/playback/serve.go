@@ -1592,6 +1592,11 @@ func (m *Manager) noteEncoderReadFailure(ctx context.Context, g *generation, off
 // backgroundFailover fails a session over outside any request, for errors
 // seen by ffmpeg on the loopback server.
 func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration) {
+	m.backgroundLook(s, g, at, false)
+}
+
+// backgroundLook is backgroundFailover, quiet when the film goes on without another copy.
+func (m *Manager) backgroundLook(s *session, g *generation, at time.Duration, quiet bool) {
 	// A channel clock owns decoder recovery and its programme offset. ffmpeg
 	// also reads the file tail for metadata: mapping that byte to time seeks
 	// to EOF, not to the airing position. It has no HLS session to swap here.
@@ -1629,7 +1634,8 @@ func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration
 			preserveBuffer: true,
 			followPlayer:   true,
 			inputFailure:   true,
-		}); err != nil && ctx.Err() == nil && !errors.Is(err, errRequireRemux) && !errors.Is(err, core.ErrVersionUnreadable) {
+			quietFailure:   quiet,
+		}); err != nil && !quiet && ctx.Err() == nil && !errors.Is(err, errRequireRemux) && !errors.Is(err, core.ErrVersionUnreadable) {
 			m.log.Error("background failover failed", "session", s.id, "err", err)
 		}
 	}()
