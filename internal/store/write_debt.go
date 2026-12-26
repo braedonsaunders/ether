@@ -33,6 +33,8 @@ const (
 	pagePriceMost = 50 * time.Millisecond
 	// debtStep is between two looks while somebody else copies, or a reader is in the way.
 	debtStep = 100 * time.Millisecond
+	// debtUnknown stands for a look that couldn't tell the pages.
+	debtUnknown = -1
 	// priceUnknown stands for enough pages to take a price from.
 	priceUnknown = debtTime + 1
 	// debtSaid is how long after telling of such a reader the log tells it again.
@@ -76,8 +78,11 @@ func (g *writeGate) notePaidLocked(pages int, took time.Duration) {
 // Without a price they cost nothing until there are enough to take it from.
 func (g *writeGate) debt(ctx context.Context, conn *sql.Conn) (pages int, price time.Duration, err error) {
 	busy, frames, copied, err := walCheckpoint(ctx, conn, "NOOP")
-	if err != nil || busy != 0 || frames < 0 {
+	if err != nil {
 		return 0, 0, err
+	}
+	if busy != 0 || frames < 0 {
+		return debtUnknown, 0, nil
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -99,7 +104,7 @@ func (g *writeGate) payDebt(ctx context.Context, db *sql.DB) (left int, err erro
 	reclaimable := g.reclaimableLocked()
 	g.mu.Unlock()
 	if !reclaimable {
-		return 0, nil // nothing is copied now, or the open path does it by itself
+		return debtUnknown, nil // nothing is copied now, or the open path does it by itself
 	}
 	began, last := time.Now(), -1
 	for {
@@ -184,11 +189,11 @@ func PayForWrites(ctx context.Context, db *sql.DB) (left int, err error) {
 // reader thousands may be waiting that aren't the chunk's.
 func WritePrice(ctx context.Context, db *sql.DB, left int) time.Duration {
 	g := gateOfDB(ctx, db)
-	if g == nil || DialectOf(db) != SQLite || g.walPath() == "" || g.snapshotFenced() {
+	if g == nil || left == debtUnknown || DialectOf(db) != SQLite || g.walPath() == "" {
 		return 0
 	}
 	pages, _, ok := g.lookDebt(ctx, db, false)
-	if !ok {
+	if !ok || pages == debtUnknown {
 		return 0
 	}
 	g.mu.Lock()
