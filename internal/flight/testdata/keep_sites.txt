@@ -64,7 +64,6 @@ debrid.warmAdmission.released outside Playback range admission waits for a preem
 livetv.Options.Settled outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.activityWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.appAvailabilityDone outside Service shutdown cancels and joins the Live TV availability worker. Its exit also releases explicit availability waiters. Torrent matching never joins it.
-livetv.Service.breakWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.graphicsWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.guideCleanupDone outside Service shutdown cancels and joins the worker that removes old Live TV guides. Torrent matching never joins it.
 livetv.Service.guideCleanupWake outside Imports and source deletions signal without blocking. Only the worker that removes old Live TV guides waits on this signal, with its own cancellation. Torrent matching never uses it.
@@ -80,6 +79,7 @@ livetv.Service.searchDone outside No live stream, guide or VOD work in torrent m
 livetv.Service.sourceWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.vodDetailFetch outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.vodWake outside No live stream, guide or VOD work in torrent matching.
+livetv.account.turn outside Whoever tunes a channel whose providers are full looks, on a tick, whether it is their turn for a place, bounded by the providers' own wait and the end of the request. Torrent matching never tunes a channel.
 livetv.appAvailabilityCache.wake outside Request handlers queue a viewer check and signal without blocking. Only the first Live TV availability worker waits on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
 livetv.appAvailabilityCache.wakeAwaited outside Requests signal without blocking that a page waits for a check. Only the two Live TV availability workers wait on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
 livetv.appAvailabilityCheck.done outside Explicit availability waiters select on check completion, their own cancellation and worker exit. Ordinary app and Home reads use cached availability while a check is pending. The separate idle signal can remain open if shutdown leaves queued checks behind.
@@ -102,6 +102,7 @@ livetv.inputGrant.slots outside No live stream, guide or VOD work in torrent mat
 livetv.loginPool.claiming outside No live stream, guide or VOD work in torrent matching.
 livetv.ownedShared.done outside No live stream, guide or VOD work in torrent matching.
 livetv.ownedTimeline.notify outside No live stream, guide or VOD work in torrent matching.
+livetv.personalPlan.done outside Whoever opens a personal channel or its guide waits for its first plan, bounded by their request or a set time. The plan is made with the service's lifetime. Torrent matching never reads a channel's plan.
 livetv.providerBroadcastPlanner.guideDone outside No live stream, guide or VOD work in torrent matching.
 livetv.scheduleBroadcastPlanner.workerDone outside No live stream, guide or VOD work in torrent matching.
 livetv.session.httpStart outside No live stream, guide or VOD work in torrent matching.
