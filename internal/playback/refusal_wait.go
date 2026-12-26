@@ -95,23 +95,42 @@ func (sourceGoneError) Unwrap() error   { return core.ErrSourceUnavailable }
 
 // EncoderInputMissed says that the player needs what a server that didn't come back still
 // has. The film ends with that, and it is told once. Until then the player had more to
-// play, and the server could have been back in time.
+// play, and the server could have been back in time. A last search for another copy can
+// still be running: the film goes on when it finds one, and nothing is told.
 func (s *encoderInputScope) EncoderInputMissed() {
-	g := s.session.current()
-	if g == nil || s.session.isClosed() {
+	m, g := s.manager, s.session.current()
+	if g == nil {
 		return
 	}
-	g.mu.Lock()
-	cause, told := g.refusal.gone, g.refusal.told
-	g.refusal.told = cause != nil
-	g.mu.Unlock()
-	if cause == nil || told {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
 		return
 	}
-	over := sourceGoneError{cause}
-	s.manager.log.Error("the source did not come back and there is no other copy", "session", s.session.id, "release", g.releaseID(), "err", cause)
-	s.manager.recordTimeline(s.session, TimelineEvent{Kind: "failover", Level: "warn", Failing: true, Message: "Playback recovery found no working alternate", Detail: over.Error()})
-	s.manager.emitEvent("error", s.session, over)
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		for g.backgroundFailover.Load() { // it has an end of its own
+			if sleepWithin(m.ctx, nil, 50*time.Millisecond) != nil {
+				return
+			}
+		}
+		if s.session.isClosed() || s.session.current() != g {
+			return
+		}
+		g.mu.Lock()
+		cause, told := g.refusal.gone, g.refusal.told
+		g.refusal.told = cause != nil
+		g.mu.Unlock()
+		if cause == nil || told {
+			return
+		}
+		over := sourceGoneError{cause}
+		m.log.Error("the source did not come back and there is no other copy", "session", s.session.id, "release", g.releaseID(), "err", cause)
+		m.recordTimeline(s.session, TimelineEvent{Kind: "failover", Level: "warn", Failing: true, Message: "Playback recovery found no working alternate", Detail: over.Error()})
+		m.emitEvent("error", s.session, over)
+	}()
 }
 
 // served ends the refusal when the bytes at its place have arrived, or when a response

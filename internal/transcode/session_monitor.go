@@ -950,7 +950,7 @@ func (s *Session) finish(r *run) {
 			return
 		}
 		s.failErr, s.inputFailed = errInputExhausted, true
-		go inputMissed(r.inputWait) // playback has locks of its own
+		go inputMissed(r.inputWait) // it asks playback, which has locks of its own
 		s.log.Warn("the film's source did not come back; ending the conversion", "run", r.seq, "segment", r.next(), "playhead", s.lastReq)
 		return
 	}

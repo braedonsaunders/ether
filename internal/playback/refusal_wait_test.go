@@ -520,8 +520,9 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 		away   time.Duration
 		goesOn bool
 		jumps  bool
-	}{{"errors", false, 55 * time.Second, true, false}, {"a named time", true, 55 * time.Second, true, false}, {"after a jump back", false, 55 * time.Second, true, true},
-		{"errors for good", false, time.Hour, false, false}, {"a named time for good", true, time.Hour, false, false}} {
+		found  bool // by the last search
+	}{{"errors", false, 55 * time.Second, true, false, false}, {"a named time", true, 55 * time.Second, true, false, false}, {"after a jump back", false, 55 * time.Second, true, true, false},
+		{"errors for good", false, time.Hour, false, false, false}, {"a named time for good", true, time.Hour, false, false, false}, {"another copy at last", false, time.Hour, false, false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 200_000, 100*time.Second)}, []string{"A"},
@@ -602,6 +603,7 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 				}
 				if tc.goesOn {
 					scope.EncoderInputMissed() // nothing is missing
+					synctest.Wait()
 					if told.Load() != 0 {
 						t.Fatal("a film that goes on is called failed")
 					}
@@ -623,8 +625,31 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 				for g.backgroundFailover.Load() {
 					time.Sleep(time.Second)
 				}
+				// The last search is still running when the player misses the piece.
+				g.backgroundFailover.Store(true)
 				scope.EncoderInputMissed()
 				scope.EncoderInputMissed()
+				time.Sleep(time.Second)
+				if told.Load() != 0 {
+					t.Fatal("told while another copy is still looked for")
+				}
+				if tc.found {
+					g.backgroundFailover.Store(false)
+					s.mu.Lock()
+					s.cur = &generation{sess: s}
+					s.mu.Unlock()
+					time.Sleep(time.Second)
+					n := told.Load()
+					s.mu.Lock()
+					s.cur = g
+					s.mu.Unlock()
+					if n != 0 {
+						t.Fatal("a film that goes on with another copy is called failed")
+					}
+					return
+				}
+				g.backgroundFailover.Store(false)
+				time.Sleep(time.Second)
 				if n := told.Load(); n != 1 || failures.Load() != 1 {
 					t.Fatalf("the failure is told %d times, %d in all", n, failures.Load())
 				}
