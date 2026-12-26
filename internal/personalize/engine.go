@@ -1270,8 +1270,11 @@ const memoMaxEntries = 1024
 const memoMaxBytes = 32 << 20
 
 // modelIdle is how long a viewer's model stays in memory without a request.
-// The next one reads it from the database again.
-const modelIdle = 24 * time.Hour
+// The next one reads it from the database again, which takes some 20 ms.
+const modelIdle = 2 * time.Hour
+
+// ownRowsIdle is the same for quick rows, which are not in the database.
+const ownRowsIdle = 24 * time.Hour
 
 // dropIdleModelsLocked forgets published models of absent viewers. Changes to
 // the library still rebuild them. Called with e.mu held.
@@ -1295,7 +1298,7 @@ func (e *Engine) pruneMemos(now time.Time) {
 	e.mu.Lock()
 	e.dropIdleModelsLocked(now)
 	for id, own := range e.ownRows {
-		if !own.waiting && time.Since(own.used) >= modelIdle {
+		if !own.waiting && time.Since(own.used) >= ownRowsIdle {
 			delete(e.ownRows, id)
 		}
 	}

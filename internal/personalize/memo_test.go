@@ -202,12 +202,12 @@ func TestAbsentViewersModelLeavesMemory(t *testing.T) {
 	settle()
 	h.e.pruneMemos(h.clock.Now())
 	if held(1) == nil {
-		t.Fatal("a viewer's model went before a day without a request was over")
+		t.Fatal("a viewer's model went before its time without a request was over")
 	}
 	h.clock.Set(h.clock.Now().Add(time.Minute))
 	h.e.pruneMemos(h.clock.Now())
 	if held(1) != nil {
-		t.Fatal("the model of a viewer away for a day is still in memory")
+		t.Fatal("the model of a viewer who stays away is still in memory")
 	}
 	if held(2) == nil || held(genericID) == nil {
 		t.Fatalf("a model in use went: viewer %t, shared %t", held(2) == nil, held(genericID) == nil)
