@@ -11,6 +11,9 @@ const (
 	PostedBeforeScreening   = "Posted before the film was shown anywhere"
 	PostedBeforeHomeRelease = "Posted before the film was released for home viewing. This copy is likely fake."
 
+	// SharedFilmName refuses a copy that fits another film of this name as well.
+	SharedFilmName = "identity ambiguous: " + SharedName
+
 	moviePublicationGrace = 24 * time.Hour
 	// homeReleaseGrace is how long before its first known home date a film's
 	// genuine copies appear. The earliest country is not always listed.
@@ -143,4 +146,9 @@ func NamesHomeSource(r core.Release) bool {
 		source = releaseparse.Parse(r.Name).Source
 	}
 	return IsHomeVideoSource(source)
+}
+
+// DoubtedReason reports a refusal that another copy, a date or a look can take back.
+func DoubtedReason(reason string) bool {
+	return reason == PostedBeforeHomeRelease || reason == SharedFilmName
 }

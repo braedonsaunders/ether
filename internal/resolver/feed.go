@@ -40,7 +40,11 @@ func (s *Service) SearchEvidenceCandidate(ctx context.Context, t *core.Title, re
 	}
 	defer e.Close()
 	req, _, env := e.request(t)
-	uses := s.filmUses(ctx, t, s.namesakesOf(ctx, t), releases, nil, nil)
+	namesakes, err := s.namesakesOf(ctx, t)
+	if err != nil {
+		return -1
+	}
+	uses := s.filmUses(ctx, t, namesakes, releases, nil, nil)
 	env.filmLater = true
 	search := s.withAnimeNames(ctx, s.numberedRequest(ctx, s.cachedSearchRequest(t), true), t)
 	for i, release := range releases {
@@ -50,9 +54,18 @@ func (s *Service) SearchEvidenceCandidate(ctx context.Context, t *core.Title, re
 		if uses != nil && filmEvidenceReason(uses[i]) != "" {
 			continue
 		}
-		if _, reason, err := e.judgeWith(ctx, req, search, env, release); err == nil && reason == "" {
-			return i
+		accepted, reason, err := e.judgeWith(ctx, req, search, env, release)
+		if err != nil || reason != "" {
+			continue
 		}
+		if uses != nil && uses[i].Use == "" {
+			// The ranking knows this name in another way. It is judged like any other.
+			one := s.filmUses(ctx, t, namesakes, []core.Release{accepted}, []bool{true}, releases)
+			if filmEvidenceReason(one[0]) != "" {
+				continue
+			}
+		}
+		return i
 	}
 	return -1
 }
@@ -218,8 +231,15 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 		}
 		out[i] = core.FeedVerdict{Reason: reason, Volatile: env.hot != nil || volatileFeedReason(reason)}
 	}
+	if len(accepted) == 0 {
+		return out, nil
+	}
+	namesakes, err := e.s.namesakesOf(ctx, t)
+	if err != nil {
+		return nil, err
+	}
 	// All copies of a film together show which of them are real.
-	for n, use := range e.s.filmUses(ctx, t, e.s.namesakesOf(ctx, t), accepted, slices.Repeat([]bool{true}, len(accepted)), rs) {
+	for n, use := range e.s.filmUses(ctx, t, namesakes, accepted, slices.Repeat([]bool{true}, len(accepted)), rs) {
 		if reason := filmEvidenceReason(use); reason != "" {
 			out[acceptedAt[n]] = core.FeedVerdict{Reason: reason, Volatile: env.hot != nil || volatileFeedReason(reason)}
 		}
@@ -262,7 +282,7 @@ func (e *feedEvaluation) Close() {
 
 func volatileFeedReason(reason string) bool {
 	switch reason {
-	case releasepolicy.PostedBeforeHomeRelease, sharedFilmName: // another copy can show that it is real
+	case releasepolicy.PostedBeforeHomeRelease, releasepolicy.SharedFilmName: // another copy can show that it is real
 		return true
 	case "marked bad", "source recently failed health check; retrying later", errFormatTimeout.Error():
 		return true
@@ -273,13 +293,17 @@ func volatileFeedReason(reason string) bool {
 func (e *feedEvaluation) request(t *core.Title) (core.ResolveRequest, core.SearchRequest, rankEnv) {
 	req := core.ResolveRequest{Title: t, Client: feedClient}
 	env := e.env
+	env.evidence = true
 	env.audio(e.profile, req)
 	return req, searchRequestFor(t), env
 }
 
 func (e *feedEvaluation) judge(ctx context.Context, t *core.Title, r core.Release) (core.Release, string, error) {
 	req, sreq, env := e.request(t)
-	env.filmNamesakes = e.s.namesakesOf(ctx, t)
+	var err error
+	if env.filmNamesakes, err = e.s.namesakesOf(ctx, t); err != nil {
+		return r, "", err
+	}
 	return e.judgeWith(ctx, req, sreq, env, r)
 }
 
@@ -416,7 +440,11 @@ func gone(err error) error { return fmt.Errorf("%w: %w", core.ErrCopyGone, err) 
 
 // HomeCopyReal reports whether one of the releases shows that the film is out at home.
 func (s *Service) HomeCopyReal(ctx context.Context, t *core.Title, releases []core.Release) bool {
-	uses := s.filmUses(ctx, t, s.namesakesOf(ctx, t), releases, nil, nil)
+	namesakes, err := s.namesakesOf(ctx, t)
+	if err != nil {
+		return false
+	}
+	uses := s.filmUses(ctx, t, namesakes, releases, nil, nil)
 	for i, r := range releases {
 		if releasepolicy.NamesHomeSource(r) && (uses == nil || uses[i].Use.Shows()) && releasepolicy.FitsFilm(t, r) {
 			return true

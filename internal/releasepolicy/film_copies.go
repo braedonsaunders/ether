@@ -283,12 +283,17 @@ func (p MoviePublication) judge(f copyFacts, groups, services int) (CopyUse, str
 		return CopyPlays, "the file fits the film and its name"
 	case p.DoubtOver, p.LateSettled && (!f.early || f.posted.IsZero()):
 		return CopyBehind, "out for long by now"
+	case f.early && !f.posted.IsZero():
+		return CopyDoubted, TooSoon
 	case !f.home:
 		return CopyDoubted, "names no source"
 	case f.posted.IsZero():
 		return CopyDoubted, "nobody knows when it was posted"
-	case f.early:
-		return CopyDoubted, TooSoon
 	}
 	return CopyDoubted, "the only copy of its kind"
+}
+
+// RecordedInCinema reports a copy that says it was recorded in a cinema.
+func RecordedInCinema(r core.Release) bool {
+	return r.Info.Source == core.SourceCam || releaseparse.Parse(r.Name).Source == core.SourceCam
 }

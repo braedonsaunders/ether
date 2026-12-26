@@ -44,7 +44,15 @@ func belongsTo(t *core.Title, others []core.Title, c FilmCopy, now time.Time) bo
 // likelier compares two films whose names both fit a copy. The first thing that
 // tells them apart decides; when nothing does, the copy is neither's.
 func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time) bool {
-	if a, b := sameWords(info.Title, t.Title), sameWords(info.Title, o.Title); a != b {
+	// Nobody has a copy more than a day before anybody could see the film.
+	possible := func(t *core.Title) bool {
+		first := firstDay(t)
+		return c.Posted.IsZero() || first.IsZero() || !c.Posted.Before(first.Add(-moviePublicationGrace))
+	}
+	if a, b := possible(t), possible(o); a != b {
+		return a
+	}
+	if a, b := sameWords(info.Title, t), sameWords(info.Title, o); a != b {
 		return a
 	}
 	if a, b := info.Year == t.Year, info.Year == o.Year; info.Year > 0 && a != b {
@@ -72,7 +80,24 @@ func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time
 	return t.Popularity > farMorePopular*max(o.Popularity, 0.1)
 }
 
-// sameWords compares two titles word by word, with their articles.
-func sameWords(a, b string) bool {
-	return strings.Join(releaseparse.Tokens(a), " ") == strings.Join(releaseparse.Tokens(b), " ")
+// sameWords compares a copy's title with a film's titles word by word, with their
+// articles. A server in another language keeps the English one beside its own.
+func sameWords(title string, t *core.Title) bool {
+	words := strings.Join(releaseparse.Tokens(title), " ")
+	for _, name := range []string{t.Title, t.OriginalTitle, t.EnglishTitle} {
+		if name != "" && strings.Join(releaseparse.Tokens(name), " ") == words {
+			return true
+		}
+	}
+	return false
+}
+
+// firstDay is the first day known on which somebody could see the film.
+func firstDay(t *core.Title) (first time.Time) {
+	for _, day := range []time.Time{t.FirstPublicScreening, t.CinemaReleased, t.Released, t.HomeVideoReleased, t.HomeReleased} {
+		if day = firstDate(t, day); !day.IsZero() && (first.IsZero() || day.Before(first)) {
+			first = day
+		}
+	}
+	return first
 }
