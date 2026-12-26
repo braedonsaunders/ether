@@ -49,7 +49,7 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 		!q.SortLastViewed && q.AfterKey == 0 && len(q.SecondarySorts) == 0 && len(q.SortTerms) == 0 &&
 		store.DialectOf(c.db) == store.Postgres
 	types := make(map[core.MediaType]bool)
-	filterKeys := make([]string, 0, len(filters))
+	filterKeys, listKeys := make([]string, 0, len(filters)), make([]string, 0, len(filters))
 	for _, f := range filters {
 		if err := c.ensureCatalogueSources(ctx, f); err != nil {
 			return core.Page{}, err
@@ -60,12 +60,13 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 		if err != nil {
 			return core.Page{}, err
 		}
-		if cache {
+		if cache || q.DirectTitleUnion {
 			key := c.titleUnionFilterKey(f, now.Unix()) + evidence
 			if !ownedLibrarySource(f) && f.GatePolicy != "" && (f.MovieGateCutoff != 0 || f.ShowGateCutoff != 0) {
 				key += "|admissions:" + strconv.FormatUint(c.consoleGateGen.Load(), 10)
 			}
 			filterKeys = append(filterKeys, key)
+			listKeys = append(listKeys, c.keptTotalKey("", f, now.Unix()))
 		}
 		conditions, values, err := c.browseConditionsWithPerson(ctx, f, false, browseAllTiers, cfg, now.Unix(), false, f.IncludeKeys != nil, nil, person == 0)
 		if err != nil {
@@ -141,6 +142,10 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 			responseexpiry.ReportScope(ctx)
 			return c.readTitleUnionPage(ctx, q, plan)
 		}
+		list, named := titleUnionScope(listKeys, pluginRanks)
+		if named = named && len(listKeys) == len(filters); named {
+			plan.totalKey = "union|" + list
+		}
 		if cache {
 			plan.clock = c.titleUnionClock(ctx, filters, cfg, now, q.Sort, catalogueRank)
 			if stamp, ok := c.titleUnionRevision(ctx, plan); ok {
@@ -148,6 +153,10 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 			}
 		}
 		if boundedTotals || q.DirectTitleUnion || len(pluginRanks) > 0 || q.Sort == core.SortAdded {
+			if named {
+				// No state: what the total depends on was not read.
+				plan.totalKey += "|read directly|" + strconv.FormatInt(core.CatalogViewerID(ctx), 10)
+			}
 			return c.readTitleUnionPage(ctx, q, plan)
 		}
 	}

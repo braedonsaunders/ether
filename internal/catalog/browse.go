@@ -346,6 +346,18 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			total, err = countItemMatches(ctx, c.metadataReader(ctx),
 				countFrom, countArgs)
 			totalExact = total <= itemTotalCap
+			if err == nil && !totalExact {
+				state := ""
+				if cacheable {
+					state = fmt.Sprint(gen, "|", minBucket, "|", ckey)
+				}
+				exact, current, ok := c.itemTotals.Exact(ctx, c.keptTotalKey("list", q.Filter, nowTS), state, offset == 0 && q.AfterKey == 0, func(ctx context.Context) (int, error) {
+					return countItems(ctx, c.metadataReader(ctx), countFrom, countArgs)
+				})
+				if ok {
+					total, totalExact = exact, current
+				}
+			}
 		}
 		if err != nil {
 			return core.Page{}, err

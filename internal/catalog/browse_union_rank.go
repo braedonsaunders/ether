@@ -24,6 +24,7 @@ type titleUnionPlan struct {
 	collections            []int64
 	clock                  titleUnionClock
 	scopes                 titleUnionScopes
+	totalKey, totalState   string // see itemtotal.Kept
 	now                    int64
 }
 
@@ -379,6 +380,14 @@ func (c *Catalog) readTitleUnionPage(ctx context.Context, q core.BrowseQuery, pl
 			total, exact, err = c.titleUnionTotal(ctx, plan, true)
 			if err != nil {
 				return core.Page{}, err
+			}
+			if !exact {
+				all, current, ok := c.itemTotals.Exact(ctx, plan.totalKey, plan.totalState, q.Offset == 0, func(ctx context.Context) (int, error) {
+					return c.countTitleUnion(ctx, plan)
+				})
+				if ok {
+					total, exact = all, current
+				}
 			}
 		}
 		if q.Limit <= 0 || exact && q.Offset >= total {

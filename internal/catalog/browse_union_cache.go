@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -145,6 +146,10 @@ func (c *Catalog) cachedTitleUnionPage(ctx context.Context, q core.BrowseQuery, 
 	}
 	responseexpiry.ReportScope(ctx)
 	if core.BoundedItemTotals(ctx) {
+		if plan.totalKey != "" {
+			plan.totalKey += "|" + strconv.FormatInt(stamp.viewer, 10)
+		}
+		plan.totalState = fmt.Sprintf("%s|%+v|%d|%d", scope, stamp, countKey.gate, c.minuteBucket())
 		return c.cachedBoundedTitleUnionPage(ctx, q, plan, countKey)
 	}
 	c.cacheMu.Lock()
@@ -245,7 +250,7 @@ func (c *Catalog) cachedBoundedTitleUnionPage(ctx context.Context, q core.Browse
 		return cloneTitleUnionPage(entry.page), nil
 	}
 	page, err := c.readTitleUnionPage(ctx, q, plan)
-	if err == nil && c.titleUnionCacheCurrent(ctx, plan, countKey, key.gate) {
+	if err == nil && page.TotalExact && c.titleUnionCacheCurrent(ctx, plan, countKey, key.gate) {
 		c.cacheMu.Lock()
 		c.browseCache.Add(pageKey, cachedBrowse{page: cloneTitleUnionPage(page), gen: countKey.stamp.catalogue})
 		c.cacheMu.Unlock()

@@ -69,6 +69,14 @@ func (c *Catalog) browseStudioChildren(ctx context.Context, q core.BrowseQuery, 
 			return core.Page{}, err
 		}
 		exact = total <= itemTotalCap
+		if !exact {
+			key := c.keptTotalKey("studio", q.Filter, c.now().Unix())
+			if all, current, ok := c.itemTotals.Exact(ctx, key, "", offset == 0, func(ctx context.Context) (int, error) {
+				return countItems(ctx, c.metadataReader(ctx), from, args)
+			}); ok {
+				total, exact = all, current
+			}
+		}
 		if exact && offset >= total {
 			return core.Page{Items: []core.Title{}, Total: total, TotalExact: true}, nil
 		}

@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/itemtotal"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/lru"
@@ -441,6 +442,7 @@ type Catalog struct {
 	browseCache      *lru.Cache[string, cachedBrowse]
 	titleUnionCounts *lru.Cache[titleUnionCountKey, int]
 	titleUnionReads  flight.Group[titleUnionCountKey, int]
+	itemTotals       itemtotal.Kept
 	titleUnionRanks  *lru.Cache[titleUnionWindowKey, []titleUnionRow]
 	titleUnionGates  *lru.Cache[titleUnionCountKey, titleUnionGate]
 	browseBoundary   browseBoundaryMemo
