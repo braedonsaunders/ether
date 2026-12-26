@@ -261,6 +261,7 @@ type loginPool struct {
 	full     map[string]time.Duration // the rest of a full one, which ends with a stream on it
 	claiming map[string]chan struct{}
 	accounts map[string]*ProviderAccount // read since the last import (recheckLogin)
+	silent   map[string]time.Time        // when a source's panel last didn't answer that
 }
 
 // newest is what the provider last said of a sign-in.
@@ -294,11 +295,39 @@ func (s *Service) recheckLogin(ctx context.Context, src *Source, source string, 
 	if login.ID != "primary" {
 		auth.Username, auth.Password = login.Username, login.Password
 	}
-	ask, cancel := context.WithTimeout(ctx, loginRecheckWait)
-	defer cancel()
-	now, _, err := newXtreamAPI(s, &auth).account(ask, s.o.Now())
-	if ctx.Err() != nil {
-		return nil
+	// One wait for the whole tune, and one for a panel, however many sign-ins it has.
+	p := &s.loginPool
+	p.mu.Lock()
+	at, quiet := p.silent[source]
+	p.mu.Unlock()
+	left := loginRecheckWait
+	tx, _ := ctx.Value(deviceSwitchKey{}).(*deviceSwitch)
+	if tx != nil {
+		left -= time.Duration(tx.asked.Load())
+	}
+	var now *ProviderAccount
+	var err error
+	if left > 0 && (!quiet || s.o.Now().Sub(at) >= loginRecheckAfter) {
+		began := time.Now()
+		ask, cancel := context.WithTimeout(ctx, left)
+		now, _, err = newXtreamAPI(s, &auth).account(ask, s.o.Now())
+		cancel()
+		if tx != nil {
+			tx.asked.Add(int64(time.Since(began)))
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		p.mu.Lock()
+		if now != nil {
+			delete(p.silent, source)
+		} else {
+			if p.silent == nil {
+				p.silent = map[string]time.Time{}
+			}
+			p.silent[source] = s.o.Now()
+		}
+		p.mu.Unlock()
 	}
 	refused := now != nil && err != nil
 	if now == nil {
@@ -307,7 +336,6 @@ func (s *Service) recheckLogin(ctx context.Context, src *Source, source string, 
 		again.ActiveConnections, again.CheckedAt = 0, s.o.Now().UTC()
 		now = &again
 	}
-	p := &s.loginPool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.accounts == nil {

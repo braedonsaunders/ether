@@ -614,4 +614,28 @@ func TestAnOldCountOfAProviderKeepsNobodyOut(t *testing.T) {
 	s.loginPool.accounts, down = nil, true
 	mu.Unlock()
 	s.releaseLogin(lease("the panel doesn't answer", false, 3))
+	// Its other sign-ins aren't asked after that: one is silent for all.
+	later(time.Hour, 1)
+	checked := *src.Account
+	for _, id := range []string{"second", "third", "fourth", "fifth"} {
+		src.Logins = append(src.Logins, ProviderLogin{ID: id, Username: id, Password: "secret", Account: &checked})
+	}
+	if b, err = s.encodeSource(src); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=?`, b, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.setSourceEntry(src.ID, authEntry{pool: &src, limit: 5, at: time.Now()})
+	mu.Lock()
+	s.loginPool.accounts = nil
+	mu.Unlock()
+	for i := range 5 {
+		if _, err := s.leaseLogin(ctx, src.ID, fmt.Sprintf("%s/live/first/secret/%d.ts", panel.URL, 201+i), http.Header{}); err != nil {
+			t.Fatalf("sign-in %d of a silent panel: %v", i+1, err)
+		}
+	}
+	if asked != 4 {
+		t.Fatalf("a silent panel was asked %d times for five sign-ins", asked-3)
+	}
 }

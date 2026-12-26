@@ -21,6 +21,7 @@ type deviceSwitch struct {
 	cancel         context.CancelCauseFunc
 	previous       map[string]bool
 	yielded        atomic.Bool
+	asked          atomic.Int64 // how long providers were asked for their open connections (recheckLogin)
 }
 
 func switchConflicts(oldUser int64, old core.ClientCaps, userID int64, caps core.ClientCaps) bool {
