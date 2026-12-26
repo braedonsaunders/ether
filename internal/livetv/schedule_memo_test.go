@@ -104,7 +104,7 @@ func TestAGuideDoesNotCopyItsTitlesForEveryDay(t *testing.T) {
 }
 
 func TestAZoneIsReadOnce(t *testing.T) {
-	if zoneOf("America/Toronto") != zoneOf("America/Toronto") {
+	if first, second := zoneOf("America/Toronto"), zoneOf("America/Toronto"); first != second {
 		t.Error("the zone's file is read for every question")
 	}
 	if zoneOf("No/Such") != time.UTC || zoneOf("") != time.UTC {
