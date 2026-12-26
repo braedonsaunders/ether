@@ -2,10 +2,13 @@ package livetv
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -99,11 +102,24 @@ type endedDecoder struct{ transcode.Decoder }
 
 func (endedDecoder) Close() error { return nil }
 
+// testServiceOn is another server, or the same one after a restart.
+func testServiceOn(t *testing.T, s *Service, now func() time.Time) *Service {
+	t.Helper()
+	other, err := New(Options{DB: s.o.DB, Now: now, Logger: s.o.Logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	return other
+}
+
 // An episode's acts are learned from its airing alone: what the picture and sound show,
-// and its chapters. The next airing has them.
+// and its chapters. Its next airing has them, weeks later, after a restart or on another
+// server, and nothing moves in a guide that somebody can see.
 func TestAnAiringTeachesTheNext(t *testing.T) {
 	now := time.Date(2026, 11, 5, 18, 0, 0, 0, time.UTC)
-	s := testService(t, Options{Now: func() time.Time { return now }})
+	clock := func() time.Time { return now }
+	s := testService(t, Options{Now: clock})
 	c := testChannel()
 	p, _ := EraBreakPattern("1980s")
 	c.Look = &ChannelLook{BreakPattern: &p, ReelID: "ads"}
@@ -111,21 +127,75 @@ func TestAnAiringTeachesTheNext(t *testing.T) {
 	if _, err := s.SaveChannel(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
-	// Set after the start, so that the loop doesn't take the observation first.
+	s.mu.Lock()
+	s.sessions["viewer"] = &session{ctx: t.Context(), cancel: func() {}, info: SessionInfo{ID: "viewer", Channel: Channel{ID: c.ID}}}
+	s.mu.Unlock()
 	s.o.BreakPoints = &markers.BreakStore{DB: s.o.DB}
-	info := core.MediaInfo{Duration: 22 * time.Minute, Chapters: []core.Chapter{{Title: "Act 1"}, {Title: "Act 2", Start: 7 * time.Minute}}}
-	airing := &breakTapDecoder{Decoder: endedDecoder{}, tap: markers.NewBreakTap(info.Duration), output: s.breakObserved,
-		input: markers.BreakInput{Key: c.Items[0].Key, ReleaseKey: "release", ReleaseID: "release", Revision: "revision", Info: info}}
-	if err := airing.Close(); err != nil {
-		t.Fatal(err)
+	seen := make(chan breakObservation, 1)
+	airs := func(estimated bool, acts ...time.Duration) {
+		t.Helper()
+		info := core.MediaInfo{Duration: 22 * time.Minute, Estimated: estimated}
+		for _, at := range acts {
+			info.Chapters = append(info.Chapters, core.Chapter{Title: "Act 2", Start: at})
+		}
+		airing := &breakTapDecoder{Decoder: endedDecoder{}, tap: markers.NewBreakTap(info.Duration), output: seen,
+			input: markers.BreakInput{Key: c.Items[0].Key, ReleaseKey: "release", ReleaseID: "release", Revision: "revision", Info: info}}
+		if err := airing.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s.storeBreakObservation(<-seen)
 	}
-	s.storeBreakObservation(<-s.breakObserved)
-	s.publishObservedBreaks()
-	got, err := s.Channel(t.Context(), c.ID)
-	if err != nil {
-		t.Fatal(err)
+	read := func(s *Service) Channel {
+		t.Helper()
+		got, err := s.Channel(t.Context(), c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
 	}
-	if points := got.Items[0].BreakPoints; len(points) != 1 || points[0].AtMS != 420000 || points[0].Source != "chapters" {
+	plan := func(c Channel) string {
+		var b strings.Builder
+		for _, p := range Schedule(c, now, now.Add(frontend.MaxLiveGuideSpan)) {
+			fmt.Fprintln(&b, p.ID, p.Start, p.End, p.Item.Key, p.Item.BreakPointsMS)
+		}
+		return b.String()
+	}
+	before := plan(read(s))
+	airs(false, 7*time.Minute)
+	learned := read(s)
+	if points := learned.Items[0].BreakPoints; len(points) != 1 || points[0].AtMS != 420000 || points[0].Source != "chapters" {
 		t.Fatalf("learned %+v", points)
+	}
+	if plan(learned) != before {
+		t.Fatal("the guide of this week moved")
+	}
+	s.mu.Lock()
+	watching := s.sessions["viewer"] != nil
+	delete(s.sessions, "viewer")
+	s.mu.Unlock()
+	if !watching {
+		t.Fatal("whoever watched was thrown off the channel")
+	}
+	airs(true, 7*time.Minute, 14*time.Minute)
+	if len(read(s).Items[0].BreakPoints) != 1 {
+		t.Fatal("an episode of estimated length changed what was known")
+	}
+
+	other := testServiceOn(t, s, clock)
+	now = now.Add(21 * 24 * time.Hour)
+	next := Schedule(read(other), now, now.Add(time.Hour))
+	if len(next) == 0 || len(next[len(next)-1].Item.BreakPointsMS) != 1 {
+		t.Fatalf("three weeks later: %+v", next)
+	}
+	// It has breaks now and airs again soon: more of them must wait.
+	before = plan(read(s))
+	airs(false, 14*time.Minute)
+	if plan(read(s)) != before {
+		t.Fatal("known breaks changed under a visible guide")
+	}
+	// The titles are read from the library again when a channel is saved.
+	saved := read(other)
+	if err := other.expand(t.Context(), &saved); err != nil || len(saved.Items[0].BreakPoints) != 1 {
+		t.Fatalf("lost with a save: %+v, %v", saved.Items[0], err)
 	}
 }

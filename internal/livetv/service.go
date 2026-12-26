@@ -100,7 +100,6 @@ type Service struct {
 	guideCleanupDone      chan struct{}
 	vodWake               chan struct{}
 	maintainWake          chan struct{}
-	breakWake             chan struct{}
 	personalWake          chan struct{}
 	lengthsWake           chan struct{}
 	showcasePendingTotals map[string][2]int
@@ -111,7 +110,6 @@ type Service struct {
 	maintenance           maintenanceHealth
 	virtualGuide          virtualGuideCache
 	breakObserved         chan breakObservation
-	observedBreaks        map[core.RatingKey]breakObservation
 	guideAIMu             sync.Mutex
 	graphicsWake          chan struct{}
 	reelSnapshots         map[string]*ReelSnapshot
@@ -254,18 +252,17 @@ func New(o Options) (*Service, error) {
 		kinds = NewKindRegistry()
 	}
 	s := &Service{
-		tapRedirects:   lru.New(lru.Options[string, tapRedirect]{MaxEntries: 512}),
-		watchSearch:    watchChannelSearchCache{results: lru.New(lru.Options[watchChannelSearchKey, []string]{MaxEntries: 2048})},
-		began:          o.Now(),
-		breakObserved:  make(chan breakObservation, 64),
-		observedBreaks: map[core.RatingKey]breakObservation{},
-		graphicsWake:   make(chan struct{}, 1),
-		o:              o,
-		kinds:          kinds,
-		sessions:       map[string]*session{},
-		ctx:            ctx,
-		cancel:         cancel,
-		lineupUnix:     o.Now().Unix(),
+		tapRedirects:  lru.New(lru.Options[string, tapRedirect]{MaxEntries: 512}),
+		watchSearch:   watchChannelSearchCache{results: lru.New(lru.Options[watchChannelSearchKey, []string]{MaxEntries: 2048})},
+		began:         o.Now(),
+		breakObserved: make(chan breakObservation, 64),
+		graphicsWake:  make(chan struct{}, 1),
+		o:             o,
+		kinds:         kinds,
+		sessions:      map[string]*session{},
+		ctx:           ctx,
+		cancel:        cancel,
+		lineupUnix:    o.Now().Unix(),
 	}
 	s.pluginStreamClient = pluginClient
 	// Identity and wake channels stay stable across worker restarts. History
@@ -279,7 +276,6 @@ func New(o Options) (*Service, error) {
 	s.sourceWake = make(chan struct{}, 1)
 	s.vodWake = make(chan struct{}, 1)
 	s.maintainWake = make(chan struct{}, 1)
-	s.breakWake = make(chan struct{}, 1)
 	s.personalWake = make(chan struct{}, 1)
 	s.lengthsWake = make(chan struct{}, 1)
 	s.broadcasts.onAcquire = s.wakeMaintenance
@@ -900,6 +896,9 @@ func (s *Service) expand(ctx context.Context, c *Channel) error {
 	if c.Personal != nil {
 		return nil
 	}
+	// The titles come anew from the library, without the breaks learned from airings.
+	learned := collectChannelBreaks(c)
+	defer func() { restoreChannelBreaks(c, learned) }()
 	items, err := s.resolveProgramming(ctx, c.Items, c.Collection, c.Filter, c.Sources, c.Watched)
 	if err != nil {
 		return err
@@ -1396,7 +1395,6 @@ func (s *Service) saveChannel(ctx context.Context, c Channel, revision *string) 
 			return c, err
 		}
 		s.wakeSourceRefresh()
-		s.wakeBreakLoop()
 		s.wakePersonalLoop()
 		s.wakeLengths()
 		s.bumpLineup()
@@ -1456,7 +1454,6 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 			return err
 		}
 		s.wakeSourceRefresh()
-		s.wakeBreakLoop()
 		s.wakePersonalLoop()
 		s.bumpLineup()
 	}

@@ -54,23 +54,19 @@ func (d *breakTapDecoder) Close() error {
 	})
 	return d.Decoder.Close()
 }
+
+// storeBreakObservation merges what an airing showed with what earlier ones did, and
+// saves the result with the channels.
 func (s *Service) storeBreakObservation(observed breakObservation) {
 	ctx, cancel := context.WithTimeout(s.serviceContext(), 5*time.Second)
 	defer cancel()
-	if s.o.BreakPoints.ObservePoints(ctx, observed.input, observed.points) == nil {
-		merged, err := s.o.BreakPoints.CachedBreakPoints(ctx, observed.input)
-		if err != nil {
-			return
-		}
-		observed.points = merged
-		// Publishing is deferred until the next background planning pass. The current
-		// airing's guide/act slices must not change in response to its decoder frames.
-		if len(s.observedBreaks) >= 256 {
-			for key := range s.observedBreaks {
-				delete(s.observedBreaks, key)
-				break
-			}
-		}
-		s.observedBreaks[observed.input.Key] = observed
+	if err := s.o.BreakPoints.ObservePoints(ctx, observed.input, observed.points); err != nil {
+		s.o.Logger.Debug("act breaks not stored", "key", observed.input.Key, "error", err)
+		return
 	}
+	merged, err := s.o.BreakPoints.CachedBreakPoints(ctx, observed.input)
+	if err != nil || len(merged) == 0 {
+		return // an episode of estimated length stores nothing
+	}
+	s.publishBreaks(observed.input.Key, merged, observed.input.Info.Duration.Milliseconds(), observed.input.ReleaseID, observed.input.Revision)
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -27,6 +28,13 @@ type settingLock struct {
 	set              func(*Config, any)
 	value            any
 	sharedCacheField []int
+}
+
+// retiredSettings had an effect in earlier versions. An operator's file that still locks
+// one must not keep the server from starting after an update.
+var retiredSettings = map[string]bool{
+	"liveTV.breakScanDailyBytes": true, "liveTV.breakScanReleaseBytes": true,
+	"liveTV.breakScanLargeReleaseBytes": true, "liveTV.breakScanAllowLarge": true,
 }
 
 // ValidateOperatorPolicy lets startup reject invalid policy before applying a restore.
@@ -63,6 +71,12 @@ func loadOperatorPolicy(dataDir string) (operatorpolicy.Policy, []settingLock, e
 			return policy, nil, fmt.Errorf("operator policy lock %q conflicts with ETHER_PREFER_DIRECT_VERSIONS", path)
 		}
 		declared[path], _ = json.Marshal(value)
+	}
+	for path := range declared {
+		if retiredSettings[path] {
+			slog.Warn("config: a locked setting no longer exists and is ignored", "setting", path)
+			delete(declared, path)
+		}
 	}
 	for path, value := range declared {
 		if _, err := compileSettingLock(path, value); err != nil {

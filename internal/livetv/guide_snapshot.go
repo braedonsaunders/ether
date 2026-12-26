@@ -276,7 +276,6 @@ func (s *Service) noteVirtualGuideDemand(id string, timeline bool) {
 	s.virtualGuide.mu.Unlock()
 	if wakeGuide {
 		s.wakeVirtualGuide()
-		s.wakeBreakLoop()
 		s.wakePersonalLoop()
 	}
 }

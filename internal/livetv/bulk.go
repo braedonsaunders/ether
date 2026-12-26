@@ -235,7 +235,6 @@ func (s *Service) UpdateChannels(ctx context.Context, change ChannelBatch) (int,
 		return 0, err
 	}
 	s.wakeSourceRefresh()
-	s.wakeBreakLoop()
 	s.wakePersonalLoop()
 	s.bumpLineup()
 	return len(ids), nil

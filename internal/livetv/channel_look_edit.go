@@ -112,7 +112,6 @@ func (s *Service) SaveChannelLook(ctx context.Context, id, revision string, look
 	c.Look = look
 	s.invalidate(id, "")
 	s.RequestGuideRefresh()
-	s.wakeBreakLoop()
 	s.bumpLineup()
 	return c, nil
 }
