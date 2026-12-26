@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
@@ -228,6 +229,8 @@ func TestLibraryTotalIsTheNumberOfAWholeLibrary(t *testing.T) {
 		{"without a type", "2", with(func(q *frontend.ItemQuery) { q.Types = nil }), capped, 20},
 		{"the page knows it", "2", whole, frontend.Page{Items: make([]frontend.Title, 5), Total: 6, TotalExact: true}, 6},
 		{"the last page", "2", with(func(q *frontend.ItemQuery) { q.Offset = 10 }), frontend.Page{Items: make([]frontend.Title, 3), Total: 13}, 13},
+		{"an empty page behind the end", "2", with(func(q *frontend.ItemQuery) { q.Offset = 10 }), frontend.Page{Total: 10}, 10},
+		{"only the number is asked", "2", with(func(q *frontend.ItemQuery) { q.Limit = 0 }), frontend.Page{Total: 6}, 20},
 		{"further than the number", "2", with(func(q *frontend.ItemQuery) { q.Offset = 30 }), frontend.Page{Items: make([]frontend.Title, 5), Total: 36}, 36},
 		{"series of a film library", "2", with(func(q *frontend.ItemQuery) { q.Types = []frontend.MediaType{frontend.TypeShow} }), capped, 6},
 		{"a genre", "2", with(func(q *frontend.ItemQuery) { q.Filter.Genres = []string{"Drama"} }), capped, 6},
@@ -243,7 +246,18 @@ func TestLibraryTotalIsTheNumberOfAWholeLibrary(t *testing.T) {
 		}
 	}
 
-	// While the number is counted the page has what it knows, and not for ever.
+	// The first page waits for a number that takes longer than a list of libraries does.
+	s.catalog.Add(1)
+	clear(s.inst.views.m)
+	s.hold()
+	s.inst.views.listPatience = time.Hour
+	time.AfterFunc(2*time.Second, s.let)
+	if got := s.inst.libraryTotal(t.Context(), viewer, "2", whole, capped); got != 20 {
+		t.Errorf("counted in two seconds: total %d, want 20", got)
+	}
+
+	// It doesn't wait for ever, and has what it knows then.
+	s.inst.views.listPatience = 10 * time.Millisecond
 	s.catalog.Add(1)
 	clear(s.inst.views.m)
 	s.hold()
@@ -256,12 +270,15 @@ func TestLibraryTotalIsTheNumberOfAWholeLibrary(t *testing.T) {
 	}
 
 	// The last number stands in after a change of the titles, never after one of the rights.
+	// Nobody waits long for a newer one: during a sync it changes at every page.
+	s.inst.views.listPatience = time.Hour
 	s.catalog.Add(1)
 	s.hold()
 	if got := s.inst.libraryTotal(t.Context(), viewer, "2", whole, capped); got != 20 {
 		t.Errorf("after a title was written: total %d, want the last 20", got)
 	}
 	s.finish()
+	s.inst.views.listPatience = 10 * time.Millisecond
 	s.rights.Add(1)
 	s.hold()
 	if got := s.inst.libraryTotal(t.Context(), viewer, "2", whole, capped); got != 6 {
