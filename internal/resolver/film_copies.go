@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -118,19 +119,17 @@ func (s *Service) openFilmUses(ctx context.Context, t *core.Title, uses []releas
 	}
 }
 
-const sharedFilmName = "identity ambiguous: " + releasepolicy.SharedName
-
 // namesakesOf reads the other films of this name while copies decide whether the
 // film is shown.
-func (s *Service) namesakesOf(ctx context.Context, t *core.Title) []core.Title {
+func (s *Service) namesakesOf(ctx context.Context, t *core.Title) ([]core.Title, error) {
 	if s.filmNamesakes == nil || t == nil || t.Type != core.TypeMovie || releasepolicy.MoviePublicationFor(t, s.now()).DoubtOver {
-		return nil
+		return nil, nil
 	}
 	others, err := s.filmNamesakes(ctx, t)
 	if err != nil {
-		s.log.Debug("films of the same name not read", "key", t.Key, "err", err)
+		return nil, fmt.Errorf("films of the same name: %w", err)
 	}
-	return others
+	return others, nil
 }
 
 // doubtedCopy is why a copy isn't taken by itself.
@@ -138,7 +137,7 @@ func doubtedCopy(j releasepolicy.CopyJudgement) string {
 	switch j.Use {
 	case releasepolicy.CopyDoubted:
 		if j.Reason == releasepolicy.SharedName {
-			return sharedFilmName
+			return releasepolicy.SharedFilmName
 		}
 		return releasepolicy.PostedBeforeHomeRelease
 	case releasepolicy.CopyRefused:

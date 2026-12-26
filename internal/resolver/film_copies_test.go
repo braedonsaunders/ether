@@ -109,7 +109,7 @@ func TestAShownFilmPlaysWithItsLastCopy(t *testing.T) {
 		name        string
 		copy        core.Release
 		shown, play bool
-	}{{"shown", last, true, true}, {"hidden", last, false, false}, {"shown, a filmed screen left", early, true, false}} {
+	}{{"shown", last, true, true}, {"hidden", last, false, false}, {"shown, a filmed screen left", early, true, false}, {"shown, one that names no source", filmRel("The.Signal.2026.1080p.H264-CCC", 23), true, false}} {
 		s := filmService(t, Options{FilmShown: func(context.Context, core.RatingKey) bool { return tc.shown }}, tc.copy)
 		if res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: recentFilm(25, 10), Client: webCaps()}); (err == nil) != tc.play {
 			t.Errorf("%s: %+v, %v, want it to play=%v", tc.name, res, err, tc.play)
@@ -196,8 +196,68 @@ func TestChannelsAirOnlyRealCopies(t *testing.T) {
 			t.Errorf("%s picked by hand: %v", copyOf.Name, err)
 		}
 		req.Client = caps
+		undated := *film
+		undated.Released, undated.CinemaReleased, undated.FirstPublicScreening = time.Time{}, time.Time{}, time.Time{}
+		undated.HomeVideoReleased, undated.HomeReleased = time.Time{}, time.Time{}
+		if copyOf.ID == cam.ID {
+			dateless := req
+			dateless.Title = &undated
+			if res, err := s.Resolve(t.Context(), dateless); err == nil {
+				t.Errorf("a channel airs %s of a film without dates", res.Release.Name)
+			}
+		}
 		if res, err := s.Resolve(t.Context(), req); err == nil {
 			t.Errorf("a channel airs %s", res.Release.Name)
 		}
+	}
+}
+
+// What shows a film is never that it is shown already. Otherwise the check after an
+// update would confirm what it has to judge again.
+func TestAShownFilmIsNoEvidenceForItself(t *testing.T) {
+	one := filmRel("The.Signal.2026.1080p.WEB.H264-AAA", 3)
+	s := filmService(t, Options{FilmShown: func(context.Context, core.RatingKey) bool { return true }}, one)
+	film := recentFilm(25, 10)
+	if _, reason, err := s.FeedCandidate(t.Context(), film, one); err != nil || reason != releasepolicy.PostedBeforeHomeRelease {
+		t.Errorf("accepted as evidence: %q, %v", reason, err)
+	}
+	if err := s.VerifyFeedCandidate(t.Context(), film, one); err == nil {
+		t.Error("a check accepts it")
+	}
+}
+
+// A copy whose name was looked up as the film's is judged like any other.
+func TestSearchJudgesACopyKnownByItsID(t *testing.T) {
+	film := recentFilm(25, 10)
+	for name, other := range map[string]core.Release{
+		"early": filmRel("La.Senal.2026.1080p.WEB.H264-AAA", 23),
+		"late":  filmRel("La.Senal.2026.1080p.AMZN.WEB-DL.H264-AAA", 3),
+	} {
+		s := filmService(t, Options{}, other)
+		s.storeReleaseTitleMem(s.releaseTitleKey(other, searchRequestFor(film)), film.IDs, filmNow.Add(time.Hour), true, filmNow)
+		if i := s.SearchEvidenceCandidate(t.Context(), film, []core.Release{other}); (i == 0) != (name == "late") {
+			t.Errorf("%s: a search shows the film with copy %d", name, i)
+		}
+	}
+}
+
+// Without knowing the other films of a name nothing is said about a copy.
+func TestUnreadNamesakesGiveNoVerdict(t *testing.T) {
+	one := filmRel("The.Signal.2026.HC.1080p.WEB-DL.H.264-GRPA", 3)
+	s := filmService(t, Options{FilmNamesakes: func(context.Context, *core.Title) ([]core.Title, error) { return nil, context.DeadlineExceeded }}, one)
+	film := recentFilm(25, 10)
+	ev, err := s.FeedEvaluation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ev.Close()
+	if verdicts, err := ev.Evaluate(t.Context(), film, []core.Release{one}); err == nil {
+		t.Errorf("a verdict: %+v", verdicts)
+	}
+	if _, _, err := s.FeedCandidate(t.Context(), film, one); err == nil {
+		t.Error("a single copy gets a verdict")
+	}
+	if s.SearchEvidenceCandidate(t.Context(), film, []core.Release{one}) >= 0 || s.HomeCopyReal(t.Context(), film, []core.Release{one}) {
+		t.Error("a search shows the film")
 	}
 }

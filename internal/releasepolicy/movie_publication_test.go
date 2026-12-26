@@ -262,6 +262,13 @@ func TestFilmsOfTheSameName(t *testing.T) {
 	small := film(7, "Lighthouse", 2026, 98*time.Minute, 2, -20)
 	plain := filmCopy("Lighthouse.2026.1080p.WEB-DL.H.264-AAA", filmDay(-3))
 	named := filmCopy("The.Lighthouse.2026.1080p.WEB-DL.H.264-AAA", filmDay(-3))
+	german := film(8, "Das Haus", 2026, 98*time.Minute, 30, -20)
+	german.EnglishTitle = "The House"
+	unknown := film(9, "The House", 2026, 98*time.Minute, 1, -20)
+	house := filmCopy("The.House.2026.1080p.WEB-DL.H.264-AAA", filmDay(-3))
+	quiet, coming := film(10, "Lighthouse", 2026, 98*time.Minute, 2, 0), film(11, "Lighthouse", 2026, 98*time.Minute, 60, 0)
+	coming.Released, coming.CinemaReleased, coming.FirstPublicScreening = filmDay(5), filmDay(5), filmDay(5)
+	old := filmCopy("Lighthouse.2026.1080p.AMZN.WEB-DL.H.264-AAA", filmDay(-10))
 	withID := plain
 	withID.Release.TitleIDs = core.IDs{TMDB: 3}
 	echoed := withID
@@ -280,6 +287,8 @@ func TestFilmsOfTheSameName(t *testing.T) {
 		{"an article", feature, article, named, false, true},
 		{"without the article", feature, article, plain, true, false},
 		{"far better known", feature, small, plain, true, false},
+		{"a translated title", german, unknown, house, true, false},
+		{"the other one isn't out yet", quiet, coming, old, true, false},
 		{"an ID", feature, twin, withID, false, true},
 		{"the ID of the question", feature, twin, echoed, false, false},
 	} {
@@ -314,5 +323,13 @@ func TestFirstCinemaReleaseCounts(t *testing.T) {
 	film.Released = filmDay(-5)
 	if got := DefaultFilmRule.Judge(film, []FilmCopy{filmCopy("Harbor.Lights.2026.1080p.WEB-DL.H.264-AAA", filmDay(-90))}, filmNow); !got.Show {
 		t.Errorf("hidden: %+v", got.Copies)
+	}
+}
+
+// A copy from the first two weeks is known as such whatever its name leaves out.
+func TestEarlyCopyWithoutASource(t *testing.T) {
+	got := DefaultFilmRule.Judge(cinemaFilm("Harbor Lights", 25, 10), []FilmCopy{filmCopy("Harbor.Lights.2026.1080p.x264-AAA", filmDay(-23)), filmCopy("Harbor.Lights.2026.1080p.x264-BBB", filmDay(-3))}, filmNow).Copies
+	if got[0].Reason != TooSoon || got[1].Reason == TooSoon {
+		t.Errorf("reasons %q and %q", got[0].Reason, got[1].Reason)
 	}
 }

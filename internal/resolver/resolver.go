@@ -2262,6 +2262,7 @@ type rankEnv struct {
 	exclusions             core.ReleaseExclusions
 	skipPreference         string // a preferred release this resolve already tried
 	feedRejections         map[core.RatingKey][]core.Release
+	evidence               bool                 // asks what shows a title, not what somebody plays
 	filmLater              bool                 // the caller judges all copies of the film at once
 	filmNamesakes          []core.Title         // asked where copies decide whether the film is shown
 	slowPlayback           *slowPlaybackHistory // read for all releases that are ranked one by one
@@ -2579,16 +2580,21 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		onChannel := req.Client.BroadcastBitrateKbps > 0
 		evidence, _ := ctx.Value(filmEvidenceKey{}).([]core.Release)
 		uses = s.filmUses(ctx, t, env.filmNamesakes, targeted, fits, evidence)
-		s.openFilmUses(ctx, t, uses)
-		for i, use := range uses {
-			reason := doubtedCopy(use)
+		if !env.evidence {
+			s.openFilmUses(ctx, t, uses)
+		}
+		for i := range inputs {
+			reason := ""
+			if uses != nil {
+				reason = doubtedCopy(uses[i])
+			}
+			if onChannel && fits[i] && releasepolicy.RecordedInCinema(targeted[i]) {
+				reason = camNotAllowed // Home doesn't show the film for it either
+			}
 			// The dates can be wrong or missing, for example for a regional film.
 			// Somebody who picks exactly this copy gets it, and the owner's pin says
 			// that it is real; a grab of Radarr doesn't.
 			picked := req.Prefer == results[i].ID && !core.IsAutoVersionSelector(req.Prefer) && !core.AutomaticVersion(ctx) && !onChannel
-			if onChannel && use.Use == releasepolicy.CopyCinema {
-				reason = camNotAllowed // Home doesn't show the film for it either
-			}
 			if reason != "" && !picked && !(ownerVouches && isPinned(results[i], pinID, env)) {
 				inputs[i].identityReason = reason
 			}

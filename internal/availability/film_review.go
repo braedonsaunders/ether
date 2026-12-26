@@ -285,7 +285,7 @@ func allDoubted(verdicts []core.FeedVerdict) bool {
 		if v.Reason == "" {
 			return false
 		}
-		doubted = doubted || v.Reason == releasepolicy.PostedBeforeHomeRelease
+		doubted = doubted || releasepolicy.DoubtedReason(v.Reason)
 	}
 	return doubted
 }

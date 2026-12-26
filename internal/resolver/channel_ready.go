@@ -97,10 +97,15 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 	uhdOpening := req.Client.ChannelPreloadMaxHeight() == 2160
 
 	doubted := map[string]bool{}
-	for i, use := range s.filmUses(ctx, req.Title, nil, results, nil, nil) {
-		doubted[results[i].ID] = doubted[results[i].ID] || doubtedCopy(use) != "" || use.Use == releasepolicy.CopyCinema
+	uses := s.filmUses(ctx, req.Title, nil, results, nil, nil)
+	s.openFilmUses(ctx, req.Title, uses)
+	for i, use := range uses {
+		doubted[results[i].ID] = doubted[results[i].ID] || doubtedCopy(use) != ""
 	}
 	if req.Title.Type == core.TypeMovie {
+		for _, r := range results {
+			doubted[r.ID] = doubted[r.ID] || releasepolicy.RecordedInCinema(r)
+		}
 		ctx = context.WithValue(ctx, filmEvidenceKey{}, results)
 	}
 	eligible := func(r core.Release, requireVerified bool) bool {
