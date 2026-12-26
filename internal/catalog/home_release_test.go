@@ -590,16 +590,20 @@ func TestOtherFilmNamed(t *testing.T) {
 		{"The Baker and the Thief", 2024, true}, {"The.Baker.and.the.Thief", 2023, true}, {"The Baker and the Thief", 2026, false},
 		{"Beneath the Harbour", 2026, true}, {"Beneath the Harbour", 2020, false},
 	} {
-		if got, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), tc.name, tc.year); err != nil || got != tc.other {
+		if got, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), tc.name, tc.year, 1); err != nil || got != tc.other {
 			t.Errorf("%s %d: %v, %v, want %v", tc.name, tc.year, got, err, tc.other)
 		}
 	}
-	if _, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "", 2026); err == nil {
+	if got, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "The Baker and the Thief", 2024, 0); err != nil || got {
+		t.Errorf("a film of 2023 counts for exactly 2024: %v, %v", got, err)
+	}
+	if _, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "", 2026, 1); err == nil {
 		t.Error("an answer without a name")
 	}
 }
 
-// A film whose year the catalogue doesn't know can be any film of its name.
+// A film whose year the catalogue doesn't know can be any film of its name, but it
+// isn't one of exactly this year.
 func TestOtherFilmWithoutAYear(t *testing.T) {
 	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
 	if err != nil {
@@ -608,7 +612,9 @@ func TestOtherFilmWithoutAYear(t *testing.T) {
 	if err := c.UpsertTitle(t.Context(), core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Harbor Restored"}, true); err != nil {
 		t.Fatal(err)
 	}
-	if other, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "Harbor Restored", 2026); err != nil || !other {
-		t.Errorf("another film=%v, %v", other, err)
+	for beside, want := range []bool{false, true} {
+		if other, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "Harbor Restored", 2026, beside); err != nil || other != want {
+			t.Errorf("%d years beside: another film=%v, %v, want %v", beside, other, err, want)
+		}
 	}
 }

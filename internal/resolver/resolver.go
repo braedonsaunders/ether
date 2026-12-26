@@ -128,8 +128,9 @@ type Options struct {
 
 	// SavedVersionCandidates reads verified or provider-cached descriptors locally.
 	SavedVersionCandidates func(context.Context, *core.Title) []core.Release
-	// OtherFilmNamed asks whether another film has this name in or beside this year.
-	OtherFilmNamed func(ctx context.Context, wanted core.RatingKey, name string, year int) (bool, error)
+	// OtherFilmNamed asks whether another film has this name in this year or up to so
+	// many years beside it.
+	OtherFilmNamed func(ctx context.Context, wanted core.RatingKey, name string, year, beside int) (bool, error)
 	// FilmShown reports a film that viewers see because a copy was found.
 	FilmShown func(context.Context, core.RatingKey) bool
 	// FilmNamesakes reads the other films with one of the film's names.
@@ -473,7 +474,7 @@ type Service struct {
 	pinsChanged          func()
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
-	otherFilmNamed         func(context.Context, core.RatingKey, string, int) (bool, error)
+	otherFilmNamed         func(context.Context, core.RatingKey, string, int, int) (bool, error)
 	otherFilmsSilent       time.Time                             // guarded by bgMu
 	otherFilms             map[otherFilmQuestion]otherFilmAnswer // guarded by bgMu
 	filmShown              func(context.Context, core.RatingKey) bool
@@ -3181,6 +3182,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		s.addPluginScores(hot, profile, cands, trace)
 	}
 
+	if sreq.Type == core.TypeMovie && !env.descriptorOnly {
+		cands = s.leaveToTheOtherFilm(ctx, t, req, pinID, cands, trace)
+	}
 	if env.cacheFit {
 		return cands, clientRejected, titleRej, nil
 	}

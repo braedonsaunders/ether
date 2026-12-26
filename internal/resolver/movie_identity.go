@@ -125,6 +125,7 @@ type otherFilmQuestion struct {
 	wanted core.RatingKey
 	name   string
 	year   int
+	beside int
 }
 
 type otherFilmAnswer struct {
@@ -157,51 +158,51 @@ func (s *Service) noOtherFilm(ctx context.Context, t *core.Title, rel core.Relea
 	if info.Title == "" {
 		info = releaseparse.Parse(rel.Name)
 	}
-	names, now := releasepolicy.NamesToAsk(t, rel), s.now()
-	patient := core.KeepWork(ctx) || core.PatientAnswers(ctx)
-	budget := patientLookupBudget
-	if !patient {
-		budget = movieTitleLookupBudget
-	}
-	ask, cancel := context.WithTimeout(ctx, budget)
+	names := releasepolicy.NamesToAsk(t, rel)
+	ask, cancel := s.otherFilmBudget(ctx)
 	defer cancel()
 	for _, name := range names {
-		q := otherFilmQuestion{t.Key, name, info.Year}
-		s.bgMu.Lock()
-		a, ok := s.otherFilms[q]
-		silent := now.Before(s.otherFilmsSilent)
-		s.bgMu.Unlock()
-		if ok && now.Before(a.until) {
-			if a.known {
-				return false
-			}
-			continue
-		}
-		if silent && !patient {
-			return false // the same Play has waited for an answer already
-		}
-		other, err := s.otherFilmNamed(ask, q.wanted, q.name, q.year)
-		if err != nil || ask.Err() != nil {
-			if !patient && ctx.Err() == nil {
-				// The catalogue was slow for somebody who is still there. Background work
-				// that waited, or somebody who left, says nothing about the next Play.
-				s.bgMu.Lock()
-				s.otherFilmsSilent = now.Add(otherFilmsPause)
-				s.bgMu.Unlock()
-			}
-			return false
-		}
-		s.rememberOtherFilm(q, other, now)
-		if other {
+		if other, answered := s.askOtherFilm(ctx, ask, otherFilmQuestion{t.Key, name, info.Year, 1}); other || !answered {
 			return false
 		}
 	}
 	return len(names) > 0
 }
 
-func (s *Service) rememberOtherFilm(q otherFilmQuestion, known bool, now time.Time) {
+func patientQuestion(ctx context.Context) bool { return core.KeepWork(ctx) || core.PatientAnswers(ctx) }
+
+func (s *Service) otherFilmBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	if patientQuestion(ctx) {
+		return context.WithTimeout(ctx, patientLookupBudget)
+	}
+	return context.WithTimeout(ctx, movieTitleLookupBudget)
+}
+
+// askOtherFilm asks the catalogue within ask, a part of ctx, or answers from a question
+// of the last minutes.
+func (s *Service) askOtherFilm(ctx, ask context.Context, q otherFilmQuestion) (other, answered bool) {
+	now, patient := s.now(), patientQuestion(ctx)
+	s.bgMu.Lock()
+	a, ok := s.otherFilms[q]
+	silent := now.Before(s.otherFilmsSilent)
+	s.bgMu.Unlock()
+	if ok && now.Before(a.until) {
+		return a.known, true
+	}
+	if silent && !patient {
+		return false, false // the same Play has waited for an answer already
+	}
+	other, err := s.otherFilmNamed(ask, q.wanted, q.name, q.year, q.beside)
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
+	if err != nil || ask.Err() != nil {
+		if !patient && ctx.Err() == nil {
+			// The catalogue was slow for somebody who is still there. Background work
+			// that waited, or somebody who left, says nothing about the next Play.
+			s.otherFilmsSilent = now.Add(otherFilmsPause)
+		}
+		return false, false
+	}
 	for old, a := range s.otherFilms {
 		if !now.Before(a.until) {
 			delete(s.otherFilms, old)
@@ -211,6 +212,52 @@ func (s *Service) rememberOtherFilm(q otherFilmQuestion, known bool, now time.Ti
 		s.otherFilms = map[otherFilmQuestion]otherFilmAnswer{}
 	}
 	if len(s.otherFilms) < 1024 {
-		s.otherFilms[q] = otherFilmAnswer{known, now.Add(otherFilmsTTL)}
+		s.otherFilms[q] = otherFilmAnswer{other, now.Add(otherFilmsTTL)}
 	}
+	return other, true
+}
+
+// leaveToTheOtherFilm drops copies that carry the film's name and the year beside its
+// own when another film is known by that name in exactly that year. It does so only
+// beside a copy that is certainly the film's, by its year or an identifier: festivals
+// and other countries put a year beside the film's own on many real copies, and a film
+// that has no others keeps them.
+func (s *Service) leaveToTheOtherFilm(ctx context.Context, t *core.Title, req core.ResolveRequest, pinID string, cands []candidate, trace *Trace) []candidate {
+	if s.otherFilmNamed == nil || t.Year == 0 || t.Key.Kind() != core.KindMovie {
+		return cands
+	}
+	certain, beside := false, false
+	apart := func(c candidate) bool {
+		matched, _ := releaseparse.CompareTitleIDs(c.rel.ReportedTitleIDs(), t.IDs)
+		return !matched && !c.rel.OwnerMatch && !c.rel.GrantedLocalFile() && c.rel.Info.Year != 0 && c.rel.Info.Year != t.Year
+	}
+	for _, c := range cands {
+		matched, _ := releaseparse.CompareTitleIDs(c.rel.ReportedTitleIDs(), t.IDs)
+		beside = beside || apart(c)
+		certain = certain || matched || c.rel.Info.Year == t.Year && !c.loose
+	}
+	if !certain || !beside {
+		return cands
+	}
+	ask, cancel := s.otherFilmBudget(ctx)
+	defer cancel()
+	return slices.DeleteFunc(cands, func(c candidate) bool {
+		if !apart(c) || c.rel.ID == pinID || c.rel.ID == req.Prefer {
+			return false
+		}
+		for _, name := range releasepolicy.NamesToAsk(t, c.rel) {
+			other, answered := s.askOtherFilm(ctx, ask, otherFilmQuestion{t.Key, name, c.rel.Info.Year, 0})
+			if !answered {
+				return false
+			}
+			if other {
+				if trace != nil && c.trace >= 0 {
+					ct := &trace.Candidates[c.trace]
+					ct.Rejected, ct.Reason, ct.Score, ct.CustomFormats = true, "year mismatch", 0, nil
+				}
+				return true
+			}
+		}
+		return false
+	})
 }

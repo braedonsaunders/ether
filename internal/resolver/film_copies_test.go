@@ -267,13 +267,13 @@ func TestUnreadNamesakesGiveNoVerdict(t *testing.T) {
 // everything alike, and only when the catalogue answers that no other film has them.
 // For an older film names and years are compared exactly, whatever the answer.
 func TestLooseNamesNeedAnAnswerAndANewFilm(t *testing.T) {
-	answers := map[string]func(context.Context, core.RatingKey, string, int) (bool, error){
-		"no other film": func(context.Context, core.RatingKey, string, int) (bool, error) { return false, nil },
-		"another film":  func(context.Context, core.RatingKey, string, int) (bool, error) { return true, nil },
-		"no answer": func(context.Context, core.RatingKey, string, int) (bool, error) {
+	answers := map[string]func(context.Context, core.RatingKey, string, int, int) (bool, error){
+		"no other film": func(context.Context, core.RatingKey, string, int, int) (bool, error) { return false, nil },
+		"another film":  func(context.Context, core.RatingKey, string, int, int) (bool, error) { return true, nil },
+		"no answer": func(context.Context, core.RatingKey, string, int, int) (bool, error) {
 			return false, context.DeadlineExceeded
 		},
-		"out of time": func(ctx context.Context, _ core.RatingKey, _ string, _ int) (bool, error) {
+		"out of time": func(ctx context.Context, _ core.RatingKey, _ string, _, _ int) (bool, error) {
 			<-ctx.Done()
 			return false, ctx.Err()
 		},
@@ -343,7 +343,7 @@ func TestLooseNamesNeedAnAnswerAndANewFilm(t *testing.T) {
 // kept. On a channel it doesn't run, and neither does a DCPRip, which plays by itself
 // when the film is out.
 func TestLooselyNamedCopiesComeLast(t *testing.T) {
-	ask := Options{OtherFilmNamed: func(context.Context, core.RatingKey, string, int) (bool, error) { return false, nil }}
+	ask := Options{OtherFilmNamed: func(context.Context, core.RatingKey, string, int, int) (bool, error) { return false, nil }}
 	film := recentFilm(60, -20)
 	film.Title, film.OriginalTitle = "The Baker and the Thief", ""
 	loose, exact := filmRel("Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA", 3), filmRel("The.Baker.and.the.Thief.2026.720p.WEB-DL.H264-BBB", 3)
@@ -388,7 +388,9 @@ func TestShownFilmPlaysBesideANamesake(t *testing.T) {
 // so.
 func TestNamesThatCouldBeAnotherFilm(t *testing.T) {
 	known := map[string]bool{}
-	ask := Options{OtherFilmNamed: func(_ context.Context, _ core.RatingKey, name string, _ int) (bool, error) { return known[name], nil }}
+	ask := Options{OtherFilmNamed: func(_ context.Context, _ core.RatingKey, name string, _, _ int) (bool, error) {
+		return known[name], nil
+	}}
 	film := recentFilm(60, -20)
 	film.Title, film.OriginalTitle = "The Baker and the Thief", ""
 	old := *film
@@ -430,7 +432,7 @@ func TestNamesThatCouldBeAnotherFilm(t *testing.T) {
 // Somebody at a screen waits once for a catalogue that doesn't answer.
 func TestSilentCatalogueIsAskedOnceInAPlay(t *testing.T) {
 	asked := 0
-	s := filmService(t, Options{OtherFilmNamed: func(ctx context.Context, _ core.RatingKey, _ string, _ int) (bool, error) {
+	s := filmService(t, Options{OtherFilmNamed: func(ctx context.Context, _ core.RatingKey, _ string, _, _ int) (bool, error) {
 		asked++
 		<-ctx.Done()
 		return false, ctx.Err()
@@ -452,7 +454,7 @@ func TestLooselyNamedCopyPlaysOnTheNextDay(t *testing.T) {
 	now := filmNow
 	copyOf := filmRel("Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA", 3)
 	s := New(&fakeIndexer{releases: []core.Release{copyOf}}, fakeHealth{}, nil, testCfg(), Options{Now: func() time.Time { return now },
-		OtherFilmNamed: func(context.Context, core.RatingKey, string, int) (bool, error) { return false, nil }})
+		OtherFilmNamed: func(context.Context, core.RatingKey, string, int, int) (bool, error) { return false, nil }})
 	defer s.Close()
 	film := recentFilm(60, -20)
 	film.Title, film.OriginalTitle = "The Baker and the Thief", ""
@@ -490,7 +492,7 @@ func TestFailedQuestionsOfOthersDoNotSilenceAPlay(t *testing.T) {
 		},
 	} {
 		fail := true
-		s := filmService(t, Options{OtherFilmNamed: func(context.Context, core.RatingKey, string, int) (bool, error) {
+		s := filmService(t, Options{OtherFilmNamed: func(context.Context, core.RatingKey, string, int, int) (bool, error) {
 			if fail {
 				return false, context.DeadlineExceeded
 			}
@@ -516,8 +518,8 @@ func TestAnotherYearNeedsTheExactName(t *testing.T) {
 		{anna, "Anna.Peter.s.Winter.2023.1080p.BluRay.H264-AAA", "Anna.Peter.s.Winter.2026.720p.WEB-DL.H264-BBB"},
 	} {
 		for _, known := range []bool{true, false} {
-			ask := Options{OtherFilmNamed: func(_ context.Context, _ core.RatingKey, name string, year int) (bool, error) {
-				return known && releaseparse.TitlesMatch(name, tc.title) && year == 2023, nil
+			ask := Options{OtherFilmNamed: func(_ context.Context, _ core.RatingKey, name string, year, beside int) (bool, error) {
+				return known && releaseparse.TitlesMatch(name, tc.title) && year-beside <= 2023 && year+beside >= 2023, nil
 			}}
 			film := recentFilm(60, -20)
 			film.Title, film.OriginalTitle, film.Language = tc.title, "", ""
@@ -545,6 +547,72 @@ func TestAnotherYearNeedsTheExactName(t *testing.T) {
 			if res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil || res.Release.ID != right.ID {
 				t.Errorf("other film known=%v: beside its own copy Play takes %+v, %v, want %s", known, res != nil, err, right.Name)
 			}
+		}
+	}
+}
+
+// Two films of one name a year apart. A copy with the other one's year gives way to one
+// that is certainly this film's, by its year or an identifier. A film that has only
+// copies with the year beside its own plays them as before, also when another film is
+// known in that year. Under a name written in another way they are the other one's.
+func TestFilmsOfOneNameAYearApart(t *testing.T) {
+	own := filmRel("The.Quiet.Harbour.2017.720p.BluRay.H264-BBB", 900)
+	plain, german := filmRel("The.Quiet.Harbour.2016.1080p.BluRay.H264-AAA", 900), filmRel("The.Quiet.Harbour.German.2016.1080p.BluRay.H264-AAA", 900)
+	short, restored := filmRel("Quiet.Harbour.2016.1080p.BluRay.H264-AAA", 900), filmRel("The.Quiet.Harbour.Restored.2016.1080p.BluRay.H264-AAA", 900)
+	byID := filmRel("The.Quiet.Harbour.2016.720p.BluRay.H264-DDD", 900)
+	byID.TitleIDs = core.IDs{TMDB: 603}
+	for _, tc := range []struct {
+		name    string
+		copies  []core.Release
+		known   bool
+		answers bool
+		want    string // "" = nothing plays
+	}{
+		{"alone", []core.Release{plain}, true, true, plain.ID},
+		{"alone, German", []core.Release{german}, true, true, german.ID},
+		{"beside its own", []core.Release{plain, own}, true, true, own.ID},
+		{"German beside its own", []core.Release{german, own}, true, true, own.ID},
+		{"without the article beside its own", []core.Release{short, own}, true, true, own.ID},
+		{"beside one with an identifier", []core.Release{plain, byID}, true, true, byID.ID},
+		{"no other film known", []core.Release{plain, own}, false, true, plain.ID},
+		{"no answer", []core.Release{plain, own}, true, false, plain.ID},
+		{"an edition alone", []core.Release{restored}, true, true, ""},
+	} {
+		s := filmService(t, Options{OtherFilmNamed: func(_ context.Context, _ core.RatingKey, name string, year, beside int) (bool, error) {
+			if !tc.answers {
+				return false, context.DeadlineExceeded
+			}
+			return tc.known && releaseparse.TitlesMatch(name, "The Quiet Harbour") && year-beside <= 2016 && year+beside >= 2016, nil
+		}}, tc.copies...)
+		film := recentFilm(3400, -3300)
+		film.Title, film.OriginalTitle, film.Language, film.Year = "The Quiet Harbour", "", "", 2017
+		res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()})
+		if got := ""; err == nil {
+			if got = res.Release.ID; got != tc.want {
+				t.Errorf("%s: Play takes %s, want %q", tc.name, got, tc.want)
+			}
+		} else if tc.want != "" {
+			t.Errorf("%s: %v, want %s", tc.name, err, tc.want)
+		}
+	}
+}
+
+// Showing a new film stays strict: a copy with a known namesake's year shows it not.
+func TestNamesakesYearShowsNothing(t *testing.T) {
+	film := recentFilm(60, -20)
+	twin := *film
+	twin.Key, twin.IDs, twin.Year = core.MovieKey(604), core.IDs{TMDB: 604}, 2025
+	twin.Released, twin.CinemaReleased, twin.FirstPublicScreening = filmNow.AddDate(-1, 0, 0), filmNow.AddDate(-1, 0, 0), filmNow.AddDate(-1, 0, 0)
+	twin.HomeVideoReleased, twin.HomeReleased = filmNow.AddDate(0, -8, 0), filmNow.AddDate(0, -8, 0)
+	for _, known := range []bool{true, false} {
+		s := filmService(t, Options{FilmNamesakes: func(context.Context, *core.Title) ([]core.Title, error) {
+			if known {
+				return []core.Title{twin}, nil
+			}
+			return nil, nil
+		}})
+		if _, reason, err := s.FeedCandidate(t.Context(), film, filmRel("The.Signal.2025.1080p.WEB-DL.H264-AAA", 3)); err != nil || (reason == "") == known {
+			t.Errorf("namesake known=%v: %q, %v", known, reason, err)
 		}
 	}
 }
