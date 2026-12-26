@@ -331,6 +331,15 @@ func observationDigest(r core.Release) string {
 
 // remember records an observed release candidate without opening its gate.
 func (s *Service) remember(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy string) error {
+	stored, err := s.seenCopies(ctx, f.ID, []string{r.ID})
+	if err != nil || s.sameCopy(stored, f, t, r) {
+		return err
+	}
+	return s.rememberNew(ctx, f, t, r, policy)
+}
+
+// rememberNew writes a copy that isn't stored as it is.
+func (s *Service) rememberNew(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy string) error {
 	_, err := s.rememberRevision(ctx, f, t, r, policy)
 	if errors.Is(err, errFeedGenerationMigrated) || errors.Is(err, store.ErrAvailabilityPolicyChanged) {
 		return nil

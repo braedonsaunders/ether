@@ -217,13 +217,26 @@ func (s *Service) seedCached(ctx context.Context) error {
 // after its upload leaves the feed's first page. Matching later is indexed and
 // local; it never fetches every episode of a show.
 func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.Release) error {
-	defer s.clearVisibility()
+	written := false
+	defer func() {
+		if written {
+			s.clearVisibility()
+		}
+	}()
 	type feedRow struct {
 		id, name, raw, digest string
 		seen                  int64
 	}
 	for batch := range slices.Chunk(rs, 64) {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ids := make([]string, len(batch))
+		for i, r := range batch {
+			ids[i] = r.ID
+		}
+		stored, err := s.seenItems(ctx, f.ID, ids)
+		if err != nil {
 			return err
 		}
 		rows := make([]feedRow, 0, len(batch))
@@ -238,16 +251,21 @@ func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.
 			if name == "" {
 				continue
 			}
+			digest := observationDigest(r)
+			if row, ok := stored[r.ID]; ok && s.seenLately(row.seen) && row.generation == f.Generation && row.title == name && materialDigest(row.digest) == materialDigest(digest) {
+				continue
+			}
 			raw, err := s.encode(r)
 			if err != nil {
 				return err
 			}
-			rows = append(rows, feedRow{r.ID, name, raw, releasePolicyDigest(r), s.now().Unix()})
+			rows = append(rows, feedRow{r.ID, name, raw, digest, s.now().Unix()})
 		}
 		if len(rows) == 0 {
 			continue
 		}
-		err := store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
+		written = true
+		err = store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
 			// A generation migration can run between batches.
 			if err := s.guardLegacyFeedWrite(ctx, tx, f); err != nil {
 				return err

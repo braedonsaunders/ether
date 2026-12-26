@@ -278,10 +278,22 @@ func (s *Service) syncFeed(parent context.Context, f core.ReleaseFeed, scheduled
 			if e != nil {
 				return e
 			}
+			var ids []string
+			for i, r := range eligible {
+				if len(matched[i]) > 0 {
+					ids = append(ids, r.ID)
+				}
+			}
+			stored, e := s.seenCopies(ctx, f.ID, ids)
+			if e != nil {
+				return e
+			}
 			for i, r := range eligible {
 				for _, t := range matched[i] {
-					if e = s.remember(ctx, f, t, r, policy); e != nil {
-						return e
+					if !s.sameCopy(stored, f, t, r) {
+						if e = s.rememberNew(ctx, f, t, r, policy); e != nil {
+							return e
+						}
 					}
 					matches = append(matches, feedMatch{release: r.ID, title: t.Key})
 				}
