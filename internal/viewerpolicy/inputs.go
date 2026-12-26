@@ -158,13 +158,19 @@ func PublishConfig(ctx context.Context, db *sql.DB, in Inputs) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := AddInputs(ctx, db, tx, SourceConfig, in); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+	if err := PublishConfigTx(ctx, db, tx, in); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// PublishConfigTx is PublishConfig in the transaction that saves the change.
+func PublishConfigTx(ctx context.Context, db *sql.DB, tx *sql.Tx, in Inputs) error {
+	if err := AddInputs(ctx, db, tx, SourceConfig, in); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`)
+	return err
 }
 
 // Input sources.

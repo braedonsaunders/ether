@@ -873,6 +873,8 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		defer endHold()
 	}
 	a.cfg.SetPolicyEpoch(a.publishPolicyConfig)
+	a.cfg.SetPolicyTx(a.policyTx())
+	a.closers = append(a.closers, func() { a.cfg.SetPolicyEpoch(nil) }) // ends what is tried again
 	restoreChecked := a.startupStep("check restored database")
 	if err := a.checkRestoredIntegrity(ctx); err != nil {
 		return nil, err

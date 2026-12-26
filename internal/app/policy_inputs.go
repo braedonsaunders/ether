@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
@@ -14,6 +15,23 @@ import (
 // publishPolicyConfig is the config store's policy bump: it records what the
 // canonical library rules read and advances the epoch in one transaction.
 func (a *App) publishPolicyConfig() error {
+	return viewerpolicy.PublishConfig(context.Background(), a.db, a.policyConfigInputs())
+}
+
+// policyTx publishes a change of the settings with the settings themselves. Whoever
+// saves them waits for a busy database, and nobody else does.
+func (a *App) policyTx() config.PolicyTx {
+	return config.PolicyTx{Begin: func(ctx context.Context, wait bool) (*sql.Tx, error) {
+		if ctx = store.WithPersonSave(ctx); !wait {
+			ctx = store.WithoutSQLiteWriterWait(ctx)
+		}
+		return a.db.BeginTx(ctx, nil)
+	}, Publish: func(ctx context.Context, tx *sql.Tx) error {
+		return viewerpolicy.PublishConfigTx(ctx, a.db, tx, a.policyConfigInputs())
+	}}
+}
+
+func (a *App) policyConfigInputs() viewerpolicy.Inputs {
 	in := viewerpolicy.Inputs{}
 	var pol catalog.LibraryPolicies
 	if a.catalog != nil {
@@ -23,8 +41,7 @@ func (a *App) publishPolicyConfig() error {
 	}
 	viewerpolicy.RulesInputs(in, pol.MovieRules)
 	viewerpolicy.RulesInputs(in, pol.ShowRules)
-	// It belongs to a setting that somebody saves, and has no request of its own.
-	return viewerpolicy.PublishConfig(store.WithPersonSave(context.Background()), a.db, in)
+	return in
 }
 
 // rebuildPolicyInputs replaces the viewer-policy inputs from durable state at

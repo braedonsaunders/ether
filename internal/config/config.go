@@ -6,6 +6,7 @@ package config
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1426,6 +1427,8 @@ type Store struct {
 	policyMu       sync.RWMutex
 	policyBump     func() error
 	policyErr      error
+	policyLater    bool // a refused publication is tried again (policyMu)
+	policyTx       PolicyTx
 	path           string
 	credentialKey  []byte
 	mu             sync.RWMutex
@@ -1986,6 +1989,13 @@ func (s *Store) Generation() uint64 {
 // optimistic version check; when another node changed it first, fn is
 // applied again to the fresh settings, so fn must only mutate its argument.
 func (s *Store) Update(fn func(*Config) error) error {
+	policy, changes, err := s.policySaver(fn)
+	if err != nil {
+		return err
+	}
+	if changes {
+		return s.updateWithPolicy(context.Background(), policy, fn)
+	}
 	return s.policyUpdate(func() error { return s.update(fn) })
 }
 

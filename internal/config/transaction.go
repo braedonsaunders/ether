@@ -21,9 +21,37 @@ func (s *Store) UpdateInTransaction(ctx context.Context, db *sql.DB, edit func(*
 	return committed, err
 }
 
+// updateWithPolicy saves a change of what viewers may see together with the note of it
+// in the database. If the database refuses, nothing is saved.
+func (s *Store) updateWithPolicy(ctx context.Context, p PolicyTx, edit func(*Config) error) error {
+	tx, err := s.beginPolicyWrite(ctx, p)
+	if err != nil {
+		return err
+	}
+	defer s.policyMu.Unlock()
+	defer tx.Rollback()
+	s.writeMu.Lock()
+	publish, err := s.commitUpdate(ctx, tx, edit, func(tx *sql.Tx) error { return p.Publish(ctx, tx) })
+	s.writeMu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.policyErr = nil
+	if publish != nil {
+		publish()
+	}
+	return nil
+}
+
 func (s *Store) updateInTransaction(ctx context.Context, db *sql.DB, edit func(*Config) error, mutate func(*sql.Tx) error) error {
 	s.writeMu.Lock()
-	publish, err := s.commitUpdate(ctx, db, edit, mutate)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		s.writeMu.Unlock()
+		return err
+	}
+	defer tx.Rollback()
+	publish, err := s.commitUpdate(ctx, tx, edit, mutate)
 	s.writeMu.Unlock()
 	if err != nil {
 		return err
@@ -34,12 +62,7 @@ func (s *Store) updateInTransaction(ctx context.Context, db *sql.DB, edit func(*
 	return nil
 }
 
-func (s *Store) commitUpdate(ctx context.Context, db *sql.DB, edit func(*Config) error, mutate func(*sql.Tx) error) (func(), error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+func (s *Store) commitUpdate(ctx context.Context, tx *sql.Tx, edit func(*Config) error, mutate func(*sql.Tx) error) (func(), error) {
 	if err := mutate(tx); err != nil {
 		return nil, err
 	}

@@ -273,7 +273,7 @@ func WithPersonSave(ctx context.Context) context.Context {
 }
 
 // errWriteGateTimeout is shown to whoever saved something: many answers carry it.
-var errWriteGateTimeout = errors.New("Ether is still busy saving something else. This was not saved, please try again")
+var errWriteGateTimeout = errors.New("Ether is busy saving something else. This was not saved. Please try again.")
 
 // IsWriteContention recognises writer contention and deadlines for callers
 // whose operation is already scoped to a write.
