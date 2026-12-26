@@ -59,7 +59,7 @@ func (f *remoteFile) publish(ctx context.Context, idx int64, fl *blockFlight, mo
 		return !kept
 	}
 	go func() {
-		defer f.e.wg.Done()
+		defer f.e.diskWrites.Done()
 		defer release()
 		defer f.written(idx, w)
 		f.store(idx, w.data)
@@ -102,7 +102,7 @@ func (e *Engine) beginWrite() bool {
 	if e.closed {
 		return false
 	}
-	e.wg.Add(1)
+	e.diskWrites.Add(1)
 	return true
 }
 

@@ -162,7 +162,8 @@ type Engine struct {
 	mu                    sync.Mutex
 	closed                bool
 	wg                    sync.WaitGroup
-	memoryDone            chan struct{} // lifetime of the cache trim loop
+	diskWrites            sync.WaitGroup // begun only while the engine isn't closed (beginWrite)
+	memoryDone            chan struct{}  // lifetime of the cache trim loop
 	files                 map[string]*remoteFile
 	openFiles             map[string]int
 	clearingDisk          map[string]chan struct{}
@@ -356,6 +357,7 @@ func (e *Engine) Close() error {
 	e.cancel()
 	e.leaseOnce.Do(func() {}) // no worker may start after Close
 	e.wg.Wait()
+	e.diskWrites.Wait()
 	if e.memoryDone != nil {
 		<-e.memoryDone
 	}
