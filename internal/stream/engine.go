@@ -245,6 +245,7 @@ type Engine struct {
 	hot        *hotBuffer
 	homes      *fileHomes // cache namespaces holding each posted file (shared_homes.go)
 	diskRoom   *diskroom.Room
+	diskTurns  *diskTurns
 	hedgeDelay time.Duration // bounded live wait on an existing speculative flight
 
 	// testHook, set only by tests, runs at the points named by hookPoint.
@@ -383,6 +384,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		flights:       map[flightKey]*flight{},
 		persisting:    map[persistKey]*persisting{},
 		cacheWriters:  map[string]int{},
+		diskTurns:     newDiskTurns(),
 		clearingDisk:  map[string]chan struct{}{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}

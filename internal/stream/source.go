@@ -412,7 +412,14 @@ func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead b
 	if cur != nil && !afterJump && prio == core.PriorityLive {
 		fo.windowRead = windowRead{source: s, cursor: cur, ctx: ctx, offset: off}
 	}
-	n, err := s.read(ctx, want, off, prio, fo)
+	n, err := func() (int, error) {
+		done, err := s.diskTurn(ctx, off, int64(len(want)), prio)
+		if err != nil {
+			return 0, err
+		}
+		defer done()
+		return s.read(ctx, want, off, prio, fo)
+	}()
 	if err != nil {
 		if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
 			err = ErrClosed
@@ -1209,6 +1216,14 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 	covered := func(pf *postedFile, i int) bool {
 		return fo.noHot && hc != nil && !ownCopy && e.coveredByOtherListing(pf, i, releaseID)
 	}
+	has := func(slot int) bool {
+		// Opening each file of a stored film to look at it takes a hard disk's time
+		// from the player. A damaged one shows when it is read.
+		if index, ok := e.cache.(listedCache); ok && !ownCopy && index.Listed(releaseID, slot) {
+			return true
+		}
+		return hc.Has(releaseID, slot)
+	}
 	pieces, base := p.fetchPiecesAt(offset, length)
 	for _, pc := range pieces {
 		if err := ctx.Err(); err != nil {
@@ -1216,7 +1231,7 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 		}
 		pf := p.vols[pc.vol]
 		for _, i := range pf.slotsFor(pc.off, pc.n) {
-			if fo.noHot && hc != nil && hc.Has(releaseID, pf.cacheSlot(i)) {
+			if fo.noHot && hc != nil && has(pf.cacheSlot(i)) {
 				continue
 			}
 			if e.hot.has(segKey{rel.digest, pf.cacheSlot(i)}) && !fo.noHot {

@@ -27,3 +27,16 @@ func WithSubtitleWindowRead(ctx context.Context) context.Context {
 func IsSubtitleWindowRead(ctx context.Context) bool {
 	return ctx.Value(subtitleWindowReadKey{}) == true
 }
+
+type subtitleTrackReadKey struct{}
+
+// WithSubtitleTrackRead marks the reading of a whole subtitle track, one small
+// read for each line all over the file. Where the file lies on Ether's own disk
+// the film that plays from it goes first.
+func WithSubtitleTrackRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, subtitleTrackReadKey{}, true)
+}
+
+func IsSubtitleTrackRead(ctx context.Context) bool {
+	return ctx.Value(subtitleTrackReadKey{}) == true
+}

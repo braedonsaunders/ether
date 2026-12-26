@@ -155,6 +155,7 @@ func readIndexedTextTrack(ctx context.Context, src io.ReaderAt, size int64, stre
 	if verdict.Fallback != ebml.SubtitleIndexUsable {
 		return mkvTrack{}, nil, errNoSubtitleIndex
 	}
+	ctx = core.WithSubtitleTrackRead(ctx)
 	r := &blockReader{ctx: ctx, src: src, size: size, head: s.head, segStart: segStart, track: track.number, frame: frame}
 	// Block reads share the budget already charged for header and index reads.
 	out, err := r.readAll(lines, int64(s.left), subtitleIndexDecodedBytes)
