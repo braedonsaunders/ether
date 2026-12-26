@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -160,6 +161,10 @@ func savedRowsFilm(n int) core.RatingKey { return core.MovieKey(int64(90000 + n)
 
 func (w *velaSavedRows) watch(t *testing.T, n int, minutes time.Duration) {
 	t.Helper()
+	// Some clocks stand still for a while, and films watched at the same time have no order.
+	for start := time.Now().UnixNano(); time.Now().UnixNano() <= start; {
+		runtime.Gosched()
+	}
 	if err := w.a.state.Progress(t.Context(), w.viewer.ID, savedRowsFilm(n), minutes*time.Minute, 100*time.Minute, "stopped"); err != nil {
 		t.Fatal(err)
 	}
