@@ -201,7 +201,7 @@ func (s *Service) judgeMarks(ctx context.Context, keys []core.RatingKey, now tim
 			last = int64(key)
 			continue
 		}
-		copies, err := s.savedFilmCopies(ctx, key)
+		copies, err := s.savedFilmCopies(ctx, t)
 		if err != nil {
 			return err
 		}

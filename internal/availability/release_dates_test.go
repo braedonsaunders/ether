@@ -3,6 +3,7 @@ package availability
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1395,23 +1396,85 @@ func TestMarkIsKeptForOldDates(t *testing.T) {
 }
 
 // A saved copy is judged by its name as this version reads it, not by what the version
-// that saved it made of the name.
+// that saved it made of the name. What only the source had stated stays.
 func TestSavedCopiesAreReadAgain(t *testing.T) {
 	x, key := filmFixture(t)
 	film := x.cat.titles[key]
-	r := core.Release{ID: "a", Name: realHomeCopy, Indexer: "Fake", NZBURL: "https://secret.invalid/a", PubDate: x.now.AddDate(0, 0, -2),
-		Info: core.ReleaseInfo{Title: "Harbor Lights AMZN", Year: 2026, Source: core.SourceCam}}
-	if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
-		t.Fatal(err)
+	for name, tc := range map[string]struct {
+		release core.Release
+		want    core.ReleaseInfo
+	}{
+		"read otherwise by an earlier version": {
+			core.Release{Name: realHomeCopy, Info: core.ReleaseInfo{Title: "Harbor Lights AMZN", Year: 2026, Source: core.SourceCam}},
+			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Group: "GRPB"}},
+		"a language that only the indexer states": {
+			core.Release{Name: realHomeCopy, Info: core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Languages: []string{"German"}}},
+			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Group: "GRPB", Languages: []string{"German"}}},
+		"a language in the name and one stated": {
+			core.Release{Name: "Harbor.Lights.2026.French.1080p.WEB-DL.H.264-GRPB", IndexerAudioLanguages: []string{"German"}, Info: core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Languages: []string{"Italian"}}},
+			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Group: "GRPB", Languages: []string{"french", "german"}}},
+		"a plugin's copy with a plain name": {
+			core.Release{Name: "video file 01", Info: core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Height: 1080}},
+			core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL, Height: 1080}},
+	} {
+		tc.release.ID, tc.release.Indexer, tc.release.NZBURL, tc.release.PubDate = "a", "Fake", "https://secret.invalid/a", x.now.AddDate(0, 0, -2)
+		x.exec(t, `DELETE FROM availability_releases`)
+		if err := x.s.remember(t.Context(), x.f.sources[0], film, tc.release, x.s.policy()); err != nil {
+			t.Fatal(err)
+		}
+		copies := x.s.FilmCopies(t.Context(), &film)
+		if len(copies) != 1 {
+			t.Fatalf("%s: %d copies", name, len(copies))
+		}
+		got := copies[0].Info
+		if got.Title != tc.want.Title || got.Year != tc.want.Year || got.Source != tc.want.Source || got.Group != tc.want.Group || got.Height < tc.want.Height || !slices.Equal(got.Languages, tc.want.Languages) {
+			t.Errorf("%s: read as %+v", name, got)
+		}
+		if !releasepolicy.NamesHomeSource(copies[0]) || !releasepolicy.FitsFilm(&film, copies[0]) {
+			t.Errorf("%s: is no home copy of the film", name)
+		}
 	}
-	copies := x.s.FilmCopies(t.Context(), &film)
-	if len(copies) != 1 || copies[0].Info.Title != "Harbor Lights" || copies[0].Info.Source != core.SourceWEBDL || copies[0].Info.Group != "GRPB" {
-		t.Fatalf("read as %+v", copies)
+}
+
+// languageValidator is an owner's profile that takes only one language.
+type languageValidator struct{ *filmValidator }
+
+func (v *languageValidator) FeedEvaluation(context.Context) (core.FeedEvaluation, error) {
+	return languageEvaluation{}, nil
+}
+
+type languageEvaluation struct{ filmEvaluation }
+
+func (languageEvaluation) Evaluate(_ context.Context, _ *core.Title, rs []core.Release) ([]core.FeedVerdict, error) {
+	out := make([]core.FeedVerdict, len(rs))
+	for i, r := range rs {
+		if !slices.Contains(r.Info.Languages, "German") {
+			out[i] = core.FeedVerdict{Reason: "audio language absent: German"}
+		}
 	}
-	x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES('again:old',?,'f',1,1,0)`, int64(key))
-	_, closed, err := x.s.evaluateCarriedGates(t.Context(), x.s.discoverySnapshot(), []core.RatingKey{key}, map[core.RatingKey]*core.Title{key: &film})
-	if err != nil || len(closed) != 0 {
-		t.Fatalf("an open film is closed for the old reading of its copy: %v, %v", closed, err)
+	return out, nil
+}
+
+// An open film whose copy is German only by the indexer's word stays open for an owner
+// who wants German.
+func TestOpenFilmKeepsTheLanguageItsIndexerStated(t *testing.T) {
+	for _, stated := range []bool{true, false} {
+		x, key := filmFixture(t)
+		x.s.d.Validator = &languageValidator{&filmValidator{fakeValidator: x.v}}
+		film := x.cat.titles[key]
+		r := core.Release{ID: "a", Name: realHomeCopy, Indexer: "Fake", NZBURL: "https://secret.invalid/a", PubDate: x.now.AddDate(0, 0, -2),
+			Info: core.ReleaseInfo{Title: "Harbor Lights", Year: 2026, Source: core.SourceWEBDL}}
+		if stated {
+			r.Info.Languages = []string{"German"}
+		}
+		if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+			t.Fatal(err)
+		}
+		x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES('other settings',?,'f',1,1,0)`, int64(key))
+		_, closed, err := x.s.evaluateCarriedGates(t.Context(), x.s.discoverySnapshot(), []core.RatingKey{key}, map[core.RatingKey]*core.Title{key: &film})
+		if err != nil || (len(closed) == 0) != stated {
+			t.Errorf("stated German=%v: closed %v, %v", stated, closed, err)
+		}
 	}
 }
 

@@ -238,7 +238,7 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 			continue
 		}
 		if t.Type == core.TypeMovie {
-			r = readAgain(r)
+			r = readAgain(t, r)
 		}
 		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
 		if !input.usable(r.Protocol) {

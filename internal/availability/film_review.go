@@ -46,9 +46,9 @@ type savedFilmCopy struct {
 	release                core.Release
 }
 
-func (s *Service) savedFilmCopies(ctx context.Context, key core.RatingKey) ([]savedFilmCopy, error) {
+func (s *Service) savedFilmCopies(ctx context.Context, t *core.Title) ([]savedFilmCopy, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id,source_id,generation,revision,protocol,payload FROM availability_releases
- WHERE rating_key=? ORDER BY last_seen DESC,id LIMIT ?`, int64(key), filmCopiesMax)
+ WHERE rating_key=? ORDER BY last_seen DESC,id LIMIT ?`, int64(t.Key), filmCopiesMax)
 	if err != nil {
 		return nil, err
 	}
@@ -65,19 +65,38 @@ func (s *Service) savedFilmCopies(ctx context.Context, key core.RatingKey) ([]sa
 			continue
 		}
 		r.Protocol = cmp.Or(r.Protocol, protocol)
-		if c.release = r; key.Kind() == core.KindMovie {
-			c.release = readAgain(r)
+		if c.release = r; t.Key.Kind() == core.KindMovie {
+			c.release = readAgain(t, r)
 		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
-// readAgain reads a saved copy's name as this version does. It was stored with what the
-// version that saved it made of the name.
-func readAgain(r core.Release) core.Release {
-	if r.Name != "" {
-		r.Info = releaseparse.Parse(r.Name)
+// readAgain reads anew what a saved copy of a film is called, for an earlier version may
+// have read its name otherwise. Where today's reading says nothing, what was saved stays:
+// an indexer or a plugin can have stated languages, a source or a title that the name
+// doesn't have.
+func readAgain(t *core.Title, r core.Release) core.Release {
+	now := releaseparse.Parse(r.Name)
+	if r.Name == "" || r.Info.Title == "" {
+		if r.Name != "" {
+			r.Info = now
+		}
+		return r
+	}
+	named := r
+	named.Info = now
+	ofFilm := func(r core.Release) bool {
+		return releasepolicy.FitsFilm(t, r) || releasepolicy.NearlyFits(t, r) != releasepolicy.NameOther
+	}
+	if now.Title != "" && (ofFilm(named) || !ofFilm(r)) {
+		r.Info.Title, r.Info.Year, r.Info.Edition = now.Title, now.Year, now.Edition
+		r.Info.Seasons, r.Info.Episodes, r.Info.FullSeason = now.Seasons, now.Episodes, now.FullSeason
+	}
+	r.Info.Source, r.Info.Group = cmp.Or(now.Source, r.Info.Source), cmp.Or(now.Group, r.Info.Group)
+	if len(now.Languages) > 0 {
+		r.Info.Languages = releaseparse.MergeStatedAudio(now, r.IndexerAudioLanguages)
 	}
 	return r
 }
@@ -88,7 +107,7 @@ func (s *Service) FilmCopies(ctx context.Context, t *core.Title) []core.Release 
 	if t == nil || t.Key.Kind() != core.KindMovie && t.Key.Kind() != core.KindEpisode {
 		return nil
 	}
-	saved, err := s.savedFilmCopies(ctx, t.Key)
+	saved, err := s.savedFilmCopies(ctx, t)
 	if err != nil {
 		s.log.Debug("saved copies of a film not read", "error", err)
 	}
@@ -299,7 +318,7 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 			return true, err
 		}
 	}
-	saved, err := s.savedFilmCopies(ctx, key)
+	saved, err := s.savedFilmCopies(ctx, t)
 	if err != nil || len(saved) == 0 {
 		return true, err
 	}
