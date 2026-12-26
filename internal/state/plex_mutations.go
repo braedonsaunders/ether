@@ -218,8 +218,15 @@ func (s *State) writeOrQueue(ctx context.Context, n int, write func(context.Cont
 	if s.pending == nil || !s.pending.room(n) {
 		return write(ctx)
 	}
+	waits := func() error {
+		err := queue()
+		if err == nil {
+			s.pending.writeDown(ctx, true)
+		}
+		return err
+	}
 	if s.pending.standsInLine() {
-		return queue() // the worker waits for the writer already
+		return waits() // the worker waits for the writer already
 	}
 	wait, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -230,5 +237,5 @@ func (s *State) writeOrQueue(ctx context.Context, n int, write func(context.Cont
 	if err == nil || !busy || ctx.Err() != nil || !s.pending.room(n) {
 		return err
 	}
-	return queue()
+	return waits()
 }

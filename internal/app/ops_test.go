@@ -26,6 +26,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/service"
 	"github.com/braedonsaunders/ether/internal/startup"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -336,7 +337,14 @@ func TestNewAppliesAPendingRestore(t *testing.T) {
 	if rep, _ := backup.ReadReport(dataDir); rep != nil {
 		t.Fatalf("report before ready: %+v", rep)
 	}
+	held := filepath.Join(dataDir, state.NotebookName+".restore")
+	if _, err := os.Stat(held); err != nil {
+		t.Errorf("the saves beside the original database are not kept yet: %v", err)
+	}
 	a.confirmRestore() // what Run does right before it serves
+	if _, err := os.Stat(held); !os.IsNotExist(err) {
+		t.Errorf("they are still there: %v", err)
+	}
 	var retain int
 	if err := a.db.QueryRow(`SELECT retain FROM backup_settings WHERE id=1`).Scan(&retain); err != nil || retain != 42 {
 		t.Fatalf("restored database retain = %d, %v", retain, err)

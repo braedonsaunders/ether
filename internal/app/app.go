@@ -1063,6 +1063,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	a.connectClusterHooks()
 	a.initUpdates()
 	a.wireSystemEvents()
+	a.replayNotebook(ctx)
 	// Keep the owner's recovery sign-in in step with the database.
 	a.syncOwnerRecovery(ctx)
 	phase("hooks and recovery")

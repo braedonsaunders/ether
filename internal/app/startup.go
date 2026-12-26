@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/startup"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -208,8 +209,13 @@ func (a *App) applyPendingRestore(ctx context.Context) error {
 	a.restored = rep
 	switch {
 	case rep == nil:
+		a.settleNotebook(false) // the last restore has started
 	case rep.Status == "applied":
+		if err := state.HoldNotebook(dir); err != nil {
+			a.log.Warn("saves of the database that was replaced could not be kept aside", "err", err)
+		}
 	case rep.RolledBack:
+		a.settleNotebook(true)
 		a.log.Error("a restored backup could not start; the original data was put back", "err", rep.Error)
 	default:
 		a.log.Error("restore failed; the original data was kept", "err", rep.Error)
@@ -242,14 +248,24 @@ func (a *App) confirmRestore() error {
 		if p, rerr := read(a.opts.DataDir); rerr == nil && p == nil {
 			// Committed; only the report could not be written.
 			a.restored.Status = "restored"
+			a.settleNotebook(false)
 			a.log.Warn("restore finished, but its report could not be saved", "err", err)
 			return nil
 		}
 		return startFail(startup.FailRestore, fmt.Errorf("could not finish the restore: %w", err))
 	}
 	a.restored.Status = "restored"
+	a.settleNotebook(false)
 	a.log.Info("restore finished", "source", a.restored.Source, "rollback", a.restored.RollbackPath)
 	return nil
+}
+
+// settleNotebook ends what applyPendingRestore began with the saves that waited beside
+// the original database: they count again if it is back.
+func (a *App) settleNotebook(back bool) {
+	if err := state.ReleaseNotebook(a.opts.DataDir, back); err != nil {
+		a.log.Warn("saves that waited beside the original database", "back", back, "err", err)
+	}
 }
 
 // rollbackUnconfirmed puts the original files back when a start on a
@@ -269,6 +285,7 @@ func (a *App) rollbackUnconfirmed(cause error) bool {
 		return false
 	}
 	a.restored = rep
+	a.settleNotebook(true)
 	a.tracker.RestoreFailed(true)
 	a.log.Error("the restored backup could not start; the original data was put back", "err", reason)
 	return true

@@ -50,7 +50,9 @@ type pendingWrite struct {
 	seq      uint64
 	rating   float64 // of watchRating
 	cleared  bool
-	exact    bool // the same rating again changes nothing
+	exact    bool      // the same rating again changes nothing
+	put      time.Time // when it came here
+	note     noteState // in the notebook
 }
 type pendingFence struct {
 	done      chan struct{}
@@ -64,6 +66,8 @@ type pendingWrites struct {
 	mu      sync.Mutex
 	entries map[progressKey]pendingWrite
 	turns   map[progressKey]chan struct{} // whose own kinds are being written directly
+	mark    notebookMark                  // the last the database has
+	book    atomic.Pointer[notebook]
 	work    lifecycle.Activity
 	seq     uint64
 	closed  bool
@@ -129,7 +133,8 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 		}
 	}
 	p.seq++
-	w.seq = p.seq
+	w.seq, w.put = p.seq, time.Now()
+	p.watchNotebook()
 	if w.progress.manual() {
 		w.progress.membershipSeq = p.seq
 	}
@@ -284,12 +289,14 @@ func (p *pendingWrites) standsInLine() bool {
 	return since != 0 && time.Since(time.Unix(0, since)) >= pendingStands
 }
 
-// oldest returns the entries that waited longest.
+// oldest returns the entries that waited longest and can be written.
 func (p *pendingWrites) oldest(n int) (keys []progressKey, writes []pendingWrite) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for k := range p.entries {
-		keys = append(keys, k)
+		if k.own != watchRestoreDismissed || p.s.restoreDismissed.Load() != nil {
+			keys = append(keys, k)
+		}
 	}
 	slices.SortFunc(keys, func(a, b progressKey) int { return cmp.Compare(p.entries[a].seq, p.entries[b].seq) })
 	keys = keys[:min(n, len(keys))]
@@ -359,7 +366,13 @@ func (p *pendingWrites) applyTogether(ctx context.Context, keys []progressKey, w
 	if done == 0 {
 		return 0, err
 	}
-	if commitErr := tx.Commit(); commitErr != nil {
+	settled, noteErr := p.settle(ctx, tx, keys[:done], writes[:done])
+	if noteErr != nil {
+		return 0, noteErr
+	}
+	commitErr := tx.Commit()
+	settled(commitErr == nil)
+	if commitErr != nil {
 		return 0, commitErr
 	}
 	s.gen.Add(1) // somebody may have read between a part of it and the commit
@@ -431,6 +444,11 @@ func (p *pendingWrites) run() {
 		if len(keys) == 0 {
 			// Nothing waits any more: a mark written directly took the last one along.
 			p.setDiskRefuses(nil)
+			ctx, cancel := p.turn(p.attempt)
+			if err := p.settleRest(ctx); err != nil && p.attempt.Err() == nil {
+				p.s.log.Debug("state: notebook: its lines stay for now", "err", err)
+			}
+			cancel()
 			select {
 			case <-p.stop:
 				return
@@ -516,13 +534,19 @@ func (p *pendingWrites) close(ctx context.Context) error {
 	for {
 		keys, writes := p.oldest(pendingTogether)
 		if len(keys) == 0 {
+			if err := p.settleRest(ctx); err != nil {
+				p.s.log.Debug("state: notebook: its lines stay", "err", err)
+			}
 			return nil
 		}
 		written, err := p.applyTogether(ctx, keys, writes)
 		if err == nil {
 			continue
 		}
-		if store.IsWriteContention(err) || store.IsDiskFailure(err) {
+		if ctx.Err() != nil {
+			err = ctx.Err() // the transaction ended with it, whatever it says
+		}
+		if ctx.Err() != nil || store.IsWriteContention(err) || store.IsDiskFailure(err) {
 			p.s.log.Warn("state: pending watch writes could not be flushed", "err", err)
 			return err
 		}

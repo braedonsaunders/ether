@@ -378,7 +378,9 @@ func (s *State) ClosePendingWatchWrites(ctx context.Context) error {
 	if s.pending == nil {
 		return nil
 	}
-	return s.pending.close(ctx)
+	err := s.pending.close(ctx)
+	s.pending.closeNotebook(ctx)
+	return err
 }
 
 // Close writes progress still held from a database outage (bounded by
@@ -1424,7 +1426,11 @@ func (s *State) submitProgress(ctx context.Context, userID int64, key core.Ratin
 	w.timelineState = frontend.TimelineStatus(ctx)
 	if s.pending != nil {
 		w.attribution = store.CaptureQueryAttribution(ctx)
-		return s.pending.put(progressKey{user: userID, key: key}, pendingWrite{kind: watchProgress, progress: w})
+		accepted, err := s.pending.put(progressKey{user: userID, key: key}, pendingWrite{kind: watchProgress, progress: w})
+		if accepted {
+			s.pending.writeDown(ctx, false)
+		}
+		return accepted, err
 	}
 	if s.progress == nil {
 		err := s.progressAt(ctx, userID, key, w)
@@ -1572,6 +1578,9 @@ func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.Ratin
 		ev.Origin = write.origin
 		ev.queryStats = write.attribution.WithContext(context.Background())
 		s.dispatchWatchEvents(ctx, []Event{ev}, true)
+		if !plexTree { // those are written down together
+			s.pending.writeDown(ctx, false)
+		}
 	}
 	return err
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,5 +165,38 @@ func TestQueueGivesUpItsPlaceWhenTheServerStops(t *testing.T) {
 	case <-s.pending.done:
 	default:
 		t.Fatal("the worker still waits for the database")
+	}
+}
+
+// A stop that runs out of time while an entry is being written keeps them all.
+func TestStopThatRunsOutOfTimeDropsNothing(t *testing.T) {
+	s, _ := pendingFixture(t)
+	var held atomic.Bool
+	s.SetJournalGate(func(attempt context.Context, _ *sql.Tx, _ int64) (int64, bool, error) {
+		held.Store(true)
+		<-attempt.Done()
+		return 0, false, errors.New("the transaction is gone") // whatever it says
+	})
+	for film := range 3 {
+		if err := s.Progress(t.Context(), 1, core.MovieKey(int64(film+1)), 20*time.Minute, time.Hour, "stopped"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for !held.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	stop, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := s.pending.close(stop); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("close: %v", err)
+	}
+	// The worker is gone; the stop itself writes now.
+	stop, cancel = context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := s.pending.close(stop); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("close: %v", err)
+	}
+	if n := s.PendingWatchWrites(); n != 3 {
+		t.Errorf("%d of 3 entries still wait", n)
 	}
 }

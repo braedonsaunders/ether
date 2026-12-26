@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/state"
 )
 
 // instanceLockName is the per-DataDir lock file. Two Ether processes on the
@@ -35,6 +36,9 @@ type instanceLock struct {
 	file        *os.File
 	path        string
 	releaseOnce sync.Once
+	// notebook is why the saves an older version left alone cannot be set aside. They
+	// are not touched in this run, and the next one tries again.
+	notebook error
 }
 
 // acquireInstanceLock takes the exclusive, non-blocking lock for dataDir,
@@ -60,14 +64,20 @@ func acquireInstanceLock(dataDir string) (*instanceLock, error) {
 		}
 		return nil, fmt.Errorf("instance lock %s: %w", path, err)
 	}
+	lock := &instanceLock{file: f, path: path}
+	if holder := readLockHolder(f); holder != "" && !strings.HasSuffix(holder, lockKeepsNotebook) {
+		// An older version has run here since. It does not know the saves that waited
+		// before it, and what people did with it is newer than they are.
+		lock.notebook = state.SetAsideNotebook(dataDir)
+	}
 	// Best effort only where a failure would strand a held lock: surface it,
 	// releasing the lock, rather than running without the recorded pid.
-	if err := writeLockPID(f); err != nil {
+	if err := writeLockPID(f, lock.notebook == nil); err != nil {
 		_ = unlockInstanceFile(f)
 		_ = f.Close()
 		return nil, fmt.Errorf("instance lock %s: %w", path, err)
 	}
-	return &instanceLock{file: f, path: path}, nil
+	return lock, nil
 }
 
 // Release unlocks and closes the lock file. Safe to call more than once.
@@ -81,24 +91,35 @@ func (l *instanceLock) Release() {
 	})
 }
 
-// writeLockPID replaces the lock file contents with the current pid.
-func writeLockPID(f *os.File) error {
+// lockKeepsNotebook stands behind the pid of a version that takes up the saves the
+// last run left behind (state.ReplayNotebook).
+const lockKeepsNotebook = " saves"
+
+// writeLockPID replaces the lock file contents with the current pid, and says whether
+// the notebook is this version's.
+func writeLockPID(f *os.File, notebook bool) error {
 	if err := f.Truncate(0); err != nil {
 		return err
 	}
-	_, err := f.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+	holder := strconv.Itoa(os.Getpid())
+	if notebook {
+		holder += lockKeepsNotebook
+	}
+	_, err := f.WriteAt([]byte(holder+"\n"), 0)
 	return err
+}
+
+// readLockHolder reads what the current or last holder wrote.
+func readLockHolder(f *os.File) string {
+	buf := make([]byte, 64)
+	n, _ := f.ReadAt(buf, 0)
+	return strings.TrimSpace(string(buf[:n]))
 }
 
 // readLockPID reads the pid recorded by the current holder, or 0 when the
 // file has no parseable pid.
 func readLockPID(f *os.File) int {
-	buf := make([]byte, 64)
-	n, err := f.ReadAt(buf, 0)
-	if err != nil && n == 0 {
-		return 0
-	}
-	fields := strings.Fields(string(buf[:n]))
+	fields := strings.Fields(readLockHolder(f))
 	if len(fields) == 0 {
 		return 0
 	}

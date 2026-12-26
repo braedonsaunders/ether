@@ -122,6 +122,8 @@ func (s *State) applyOwnLocked(ctx context.Context, k progressKey, w pendingWrit
 	case watchRestoreDismissed:
 		if restore := s.restoreDismissed.Load(); restore != nil {
 			err = (*restore)(ctx, tx, k.user, k.key)
+		} else {
+			err = errors.New("state: Discovery's list is not there yet")
 		}
 	default:
 		err = fmt.Errorf("state: unknown kind of a pending write %q", k.own)
@@ -230,6 +232,9 @@ func (s *State) RestoreDismissed(ctx context.Context, user int64, key core.Ratin
 // SetDismissedRestorer sets what RestoreDismissed writes. Discovery owns the list.
 func (s *State) SetDismissedRestorer(restore func(ctx context.Context, tx *sql.Tx, user int64, key core.RatingKey) error) {
 	s.restoreDismissed.Store(&restore)
+	if s.pending != nil {
+		s.pending.signal() // some may have waited for it
+	}
 }
 
 func (s *State) DismissedRestored(user int64, key core.RatingKey) bool {
