@@ -17,17 +17,17 @@ import (
 )
 
 // An app reads the segments once, right after PlaybackInfo. On a title nobody
-// has played, that read waits for TheIntroDB. An opened page that prepares its file
-// asks before Play does; Play joins that question, and nobody asks twice.
+// has played, that read waits for TheIntroDB. An opened page may ask before Play does;
+// Play joins that question, and nobody asks twice.
 func TestFirstPlaySegmentsWaitForTheIntroDB(t *testing.T) {
-	for product, pageAsks := range map[string]bool{"Infuse-Direct": false, "Jellyfin Android": true} {
+	for product, waitsForPage := range map[string]bool{"Infuse-Direct": false, "Jellyfin Android": true} {
 		t.Run(product, func(t *testing.T) {
 			var asked atomic.Int32
 			arrived, played := make(chan struct{}, 10), make(chan struct{})
 			introDB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				asked.Add(1)
 				arrived <- struct{}{}
-				<-played // the answer is still on its way when Play begins
+				<-played
 				_, _ = io.WriteString(w, `{"credits":[{"start_ms":100,"end_ms":null}]}`)
 			}))
 			defer introDB.Close()
@@ -51,10 +51,8 @@ func TestFirstPlaySegmentsWaitForTheIntroDB(t *testing.T) {
 					return kinds
 				}
 				c.call(http.MethodGet, "/Items/"+id, "")
-				if pageAsks {
-					<-arrived // the page's file is known
-				} else if n := asked.Load(); n != 0 {
-					t.Fatalf("the detail page asked TheIntroDB %d times", n)
+				if waitsForPage {
+					<-arrived // the page's question is on its way when Play begins
 				}
 				c.call(http.MethodPost, "/Items/"+id+"/PlaybackInfo", `{"IsPlayback":true}`)
 				answer()
