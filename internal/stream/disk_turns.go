@@ -111,23 +111,39 @@ type listedCache interface {
 
 // stored reports whether [off, off+n) comes from the disk, as far as the cache's
 // index knows: every article that isn't in memory is there, and at least one is.
+// That includes the headers that a volume's place has to be confirmed with.
 func (s *source) stored(off, n int64) bool {
 	index, ok := s.e.cache.(listedCache)
 	if !ok || s.fo.cacheID == "" || s.plan.layout() == nil {
 		return false
 	}
 	found := false
+	here := func(pf *postedFile, i int) bool {
+		slot := pf.cacheSlot(i)
+		if s.e.hot.has(segKey{s.rel.digest, slot}) {
+			return true
+		}
+		if !index.Listed(s.fo.cacheID, slot) {
+			return false
+		}
+		found = true
+		return true
+	}
 	for _, pc := range s.plan.fetchPieces(off, n) {
-		pf := s.plan.vols[pc.vol]
-		for _, i := range pf.slotsFor(pc.off, pc.n) {
-			slot := pf.cacheSlot(i)
-			if s.e.hot.has(segKey{s.rel.digest, slot}) {
-				continue
-			}
-			if !index.Listed(s.fo.cacheID, slot) {
+		from, to, gap := s.plan.unconfirmed(pc.vol)
+		if gap {
+			return false
+		}
+		for ; from < to; from++ {
+			if !here(s.plan.vols[from], 0) {
 				return false
 			}
-			found = true
+		}
+		pf := s.plan.vols[pc.vol]
+		for _, i := range pf.slotsFor(pc.off, pc.n) {
+			if !here(pf, i) {
+				return false
+			}
 		}
 	}
 	return found

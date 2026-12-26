@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/archive/archivetest"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -133,40 +134,57 @@ func TestReserveOfAStoredFilmDoesNotOpenItsFiles(t *testing.T) {
 	}
 }
 
-// Reads that also need an article nobody sends keep no place at the disk.
-func TestStoredTrackGoesOnBesideReadsThatWaitForAProvider(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := &stallFetcher{fakeFetcher: newFakeFetcher(), release: make(chan struct{})}
-		disk := &oneHeadDisk{head: make(chan struct{}, 1), took: 20 * time.Millisecond}
-		e := newTestEngine(t, f, disk, Options{ReadTimeout: time.Hour})
-		doc := post(t, f.fakeFetcher, playPart, postFile{name: "film.mkv", data: mkvBytes(3, 40*playPart)})
-		src := openSource(t, e, "film", doc).(*source)
-		full := newTestEngine(t, f.fakeFetcher, &disk.memSegmentCache, Options{})
-		filled := openSource(t, full, "film", doc).(*source)
-		if err := full.prefetchRange(t.Context(), filled.rel, filled.plan, "film", 0, 30*playPart); err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		for i := range diskAside {
-			go func() { // article 29 is stored, those after it aren't
-				_, _ = src.ReadAtPrefetchContext(ctx, make([]byte, (3+i)*playPart), 29*playPart)
-			}()
-		}
-		time.Sleep(time.Second)
-		if f.stalled.Load() == 0 {
-			t.Fatal("nothing waits for the provider")
-		}
-		at := time.Now()
-		for i := range int64(20) {
-			if _, err := src.ReadMetadataAtContext(core.WithSubtitleTrackRead(t.Context()), make([]byte, 100), (5+i)*playPart); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if took := time.Since(at); took > time.Second {
-			t.Errorf("the track took %v", took)
-		}
-	})
+// A read that also needs an article nobody sends keeps no place at the disk, be it
+// one of the range or a volume's header in front of it.
+func TestStoredReadsGoOnBesideThoseThatWaitForAProvider(t *testing.T) {
+	const part = 64 << 10
+	for _, tc := range []struct {
+		name    string
+		missing func(p *plan) (volume, article int, waiting int64) // and where the waiting reads begin
+	}{
+		{"half stored", func(p *plan) (int, int, int64) { return 1, 3, p.layout().ext[1].inner }},
+		{"volume's place not confirmed", func(p *plan) (int, int, int64) { return 5, 0, p.layout().ext[8].inner }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := &stallFetcher{fakeFetcher: newFakeFetcher(), release: make(chan struct{})}
+				vols := buildRAR(t, []archivetest.RARFile{{Name: "film.mkv", Data: mkvBytes(3, 5<<20)}}, archivetest.RAROptions{Version: 5, VolumeSize: 256 << 10, NewNumbering: true})
+				doc := postVolumes(t, f.fakeFetcher, part, vols, newStyle("film"))
+				disk := &oneHeadDisk{head: make(chan struct{}, 1)}
+				filled := openSource(t, newTestEngine(t, f.fakeFetcher, disk, Options{}), "film", doc).(*source)
+				if err := filled.e.prefetchRange(t.Context(), filled.rel, filled.plan, "film", 0, filled.plan.size); err != nil {
+					t.Fatal(err)
+				}
+				volume, article, waiting := tc.missing(filled.plan)
+				disk.mu.Lock()
+				delete(disk.segs, disk.key("film", filled.plan.vols[volume].cacheSlot(article)))
+				disk.mu.Unlock()
+
+				src := openSource(t, newTestEngine(t, f, disk, Options{ReadTimeout: time.Hour}), "film", doc).(*source)
+				if src.plan.isVerified(8) {
+					t.Fatal("volume 8 is confirmed at the start")
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				for range diskAside {
+					go func() { _, _ = src.ReadAtPrefetchContext(ctx, make([]byte, 200<<10), waiting) }()
+				}
+				time.Sleep(time.Second)
+				if f.stalled.Load() == 0 {
+					t.Fatal("nothing waits for the provider")
+				}
+				at := time.Now()
+				for i := range int64(3) {
+					if _, err := src.ReadAtPrefetchContext(t.Context(), make([]byte, 100), i*part); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if took := time.Since(at); took > time.Second {
+					t.Errorf("reads of what is stored took %v", took)
+				}
+			})
+		})
+	}
 }
 
 func TestDiskTurnEndsWithItsReader(t *testing.T) {
