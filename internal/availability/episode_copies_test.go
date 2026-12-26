@@ -738,6 +738,33 @@ func TestWhatShowedByItsDateStaysWhenAFeedIsAdded(t *testing.T) {
 	}
 }
 
+// An indexer that is switched off for a while isn't a server without a feed.
+func TestAFeedThatIsOffForADayChangesNothing(t *testing.T) {
+	for days, stays := range map[int]bool{1: false, 4: true} {
+		x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+		x.series(1, "Quiet Harbour", "2026-12-11")
+		x.until("2026-12-11 12:10")
+		x.want(1, 1, false, "no copy")
+		x.unfed = true
+		x.svc.d.Search = nil
+		for range days * 4 {
+			x.now = x.now.Add(6 * time.Hour)
+			if err := x.svc.Cycle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			x.svc.noFeedSince = nil // as after a start
+		}
+		x.unfed = false
+		x.now = x.now.Add(time.Minute)
+		if err := x.svc.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := x.shown(1, 1); got != stays {
+			t.Errorf("after %d days without the feed: shown=%v, want %v", days, got, stays)
+		}
+	}
+}
+
 // Slow sources are asked beside the checks, so whoever opens a page doesn't wait for
 // the searches of others.
 func TestAnOpenedPageDoesntWaitForTheSearchesOfOthers(t *testing.T) {

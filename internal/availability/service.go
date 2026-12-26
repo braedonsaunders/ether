@@ -98,7 +98,7 @@ type Deps struct {
 
 type Service struct {
 	episodeGateCutoff    atomic.Int64 // Unix time
-	noFeedSince          time.Time    // guarded by runMu
+	noFeedSince          *time.Time   // zero with a feed; guarded by runMu
 	verdictMu            sync.Mutex
 	verdictQueue         verdictQueue // guarded by verdictMu
 	verdictCtx           context.Context

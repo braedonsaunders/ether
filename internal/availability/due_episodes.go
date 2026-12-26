@@ -45,6 +45,9 @@ const (
 	// waitedForAge is how long ago somebody can have watched a series for its next
 	// episode to go first.
 	waitedForAge = 60 * 24 * time.Hour
+	// noFeedFor is how long a server has been without a feed before it counts as one:
+	// what is noted then stays, and an indexer can be off for an evening.
+	noFeedFor = 3 * 24 * time.Hour
 )
 
 // searchesForEpisodes reports a server that finds new episodes only by searching.
@@ -67,16 +70,26 @@ func (s *Service) dueEpisodesCutoff(now time.Time) time.Time {
 // a missing one says nothing.
 func (s *Service) keepShownByDate(ctx context.Context) error {
 	input := s.discoverySnapshot()
-	if input.tvFeed || !s.hasGateTable || input.availability.ModeFor(hiddenShows) != config.ModePlayable {
-		s.noFeedSince = time.Time{}
+	if !s.hasGateTable || !s.hasCatalogTitles || input.availability.ModeFor(hiddenShows) != config.ModePlayable {
 		return nil
 	}
-	if s.noFeedSince.IsZero() {
-		s.noFeedSince = input.now
+	if s.noFeedSince == nil {
+		stored := readStamp(s.db, noFeedSinceKey)
+		s.noFeedSince = &stored
+	}
+	since := input.now
+	if input.tvFeed {
+		since = time.Time{}
+	}
+	if input.tvFeed != s.noFeedSince.IsZero() {
+		if err := s.writeStamp(ctx, noFeedSinceKey, since); err != nil {
+			return err
+		}
+		s.noFeedSince = &since
 	}
 	cutoff := s.dueEpisodesCutoff(input.now)
-	if input.now.Sub(s.noFeedSince) < time.Hour || cutoff.Sub(s.gateCutoff()) < time.Hour {
-		return nil // a feed that is away for a moment changes nothing
+	if input.tvFeed || input.now.Sub(*s.noFeedSince) < noFeedFor || cutoff.Sub(s.gateCutoff()) < time.Hour {
+		return nil
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE availability_episode_gate SET cutoff_ts=? WHERE id=1 AND cutoff_ts<?`, cutoff.Unix(), cutoff.Unix()); err != nil {
 		return err
@@ -779,18 +792,38 @@ func (s *Service) searchOpenedSeason(ctx context.Context, season core.RatingKey)
 	s.wakeUp()
 }
 
-const dueEpisodesSinceKey = "availability_due_episodes_since"
+const (
+	dueEpisodesSinceKey = "availability_due_episodes_since"
+	noFeedSinceKey      = "availability_no_feed_since"
+)
+
+func readStamp(db *sql.DB, key string) time.Time {
+	var raw string
+	var stamp int64
+	if err := db.QueryRow(`SELECT v FROM catalog_meta WHERE k=?`, key).Scan(&raw); err != nil || json.Unmarshal([]byte(raw), &stamp) != nil {
+		return time.Time{}
+	}
+	return time.Unix(stamp, 0)
+}
+
+// writeStamp stores a time, and nothing for none.
+func (s *Service) writeStamp(ctx context.Context, key string, at time.Time) error {
+	if at.IsZero() {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=?`, key)
+		return err
+	}
+	value, _ := json.Marshal(at.Unix())
+	_, err := s.db.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, key, string(value))
+	return err
+}
 
 // loadDueEpisodesSince reads when this server began to show episodes by their copies
 // although it has no feed. The first time it is now, or never for a new server, which
 // has shown nothing before. SearchDueEpisodes stores it: the start doesn't wait for
 // whoever writes.
 func loadDueEpisodesSince(db *sql.DB, now time.Time, fresh bool) (since time.Time, saved bool) {
-	var raw string
-	err := db.QueryRow(`SELECT v FROM catalog_meta WHERE k=?`, dueEpisodesSinceKey).Scan(&raw)
-	var stamp int64
-	if err == nil && json.Unmarshal([]byte(raw), &stamp) == nil {
-		return time.Unix(stamp, 0), true
+	if since = readStamp(db, dueEpisodesSinceKey); !since.IsZero() {
+		return since, true
 	}
 	if fresh {
 		return time.Unix(0, 0), false
