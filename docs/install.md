@@ -1200,14 +1200,50 @@ notes contain the line `<!-- ether-update: critical -->`.
 
 ### Database snapshots before upgrades
 
-When an upgrade brings database migrations, Ether first writes a consistent
+When an upgrade brings database migrations, Ether makes a consistent
 copy of a SQLite database (`ether.db.pre-migrate.bak` in the data directory).
 It stores the matching `config.json` and credential key, as they were before
-the upgrade touched them, in `ether.db.pre-migrate.bak.files/`. The three newest
-sets are kept: older ones become `.pre-migrate.bak.1` and `.2`. Everything is
-readable only by the server account. To roll back by hand, stop Ether, install
-the previous version, and replace `ether.db`, `config.json` and
-`.credentials-key` with a set's copies.
+the upgrade touched them, in `ether.db.pre-migrate.bak.files/`. Only the newest
+set is kept: the next upgrade replaces it, and Ether deletes it once the new
+version has run cleanly for seven days. Copy it somewhere else if you want to
+keep a way back for longer. Everything is readable only by the server account.
+
+Plan for free space of about twice the size of the database, because the copy
+is as large as the database itself. Without room for it, Ether upgrades without
+a copy, and only a backup of your own leads back.
+
+To roll back by hand:
+
+1. Check that the copy is there and complete, before you change anything. On many
+   disks Ether starts first and writes the copy behind it, which takes a while.
+   `ether.db.pre-migrate.bak` has to have the date of this upgrade. If there is
+   a small text file `ether.db.pre-migrate.bak.incomplete` that begins with
+   `copying`, the copy is not finished: start the new version again and leave it
+   running until the file is gone or begins with something else. If the new
+   version no longer starts, see below.
+2. Stop Ether and make sure it is no longer running.
+3. In the data directory, move `ether.db`, `ether.db-wal` and `ether.db-shm` to
+   another folder on the same disk. An `ether.db-wal` left behind damages the
+   restored copy.
+4. Copy `ether.db.pre-migrate.bak` to `ether.db`, and `config.json` and
+   `.credentials-key` from `ether.db.pre-migrate.bak.files/` to the data directory.
+   The server account has to own them.
+5. Install the previous version and start it. Its first start can take several
+   minutes, longer with a large database or a slow disk, and nothing answers until
+   it is done. Let it finish. Delete the files from step 3 only when it runs as
+   before.
+
+Everything done since the upgrade is gone then. An older version started on the
+upgraded database itself may run, but its search and some pages can fail.
+
+If the new version no longer starts and the copy is not finished, `ether.db`
+itself still is the database from before the upgrade, and everything newer is in
+`ether.db-wal`. Stop Ether, copy the three files of step 3 to another folder
+first, then remove `ether.db-wal` and `ether.db-shm`, put `config.json` and
+`.credentials-key` back from `ether.db.pre-migrate.bak.files.tmp/` (owned by the
+server account), and go on with step 5. This holds only while `ether.db.pre-migrate.bak.incomplete` begins with
+`copying`, and only if no other version and no database tool has opened
+`ether.db` since the upgrade.
 
 Do not start binaries from before the multi-app upgrade against a migrated database. Older
 binaries may merely log newer migration versions and continue running; that
