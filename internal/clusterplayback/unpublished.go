@@ -34,18 +34,9 @@ func (r *Runtime) unpublishedSealed(ctx context.Context, f placement.Fence) bool
 // reservation. Expiration and missing membership alone provide no evidence.
 func (r *Runtime) retireUnpublished(ctx context.Context, f placement.Fence) error {
 	if !r.unpublishedSealed(ctx, f) {
-		var boot string
-		err := r.o.DB.QueryRowContext(ctx, `SELECT incarnation FROM cluster_nodes WHERE id=?`, f.Controller.ID).Scan(&boot)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
+		gone, err := r.controllerGone(ctx, f)
+		if err != nil || !gone {
 			return err
-		}
-		if boot == "" || boot == f.Controller.Boot || r.o.MemberRole(ctx, nodewire.Identity{
-			Cluster: r.o.Self.Cluster, NodeID: f.Controller.ID, Boot: boot,
-		}, config.RoleServer) != nil {
-			return nil
 		}
 		sealed, err := r.sealUnpublished(ctx, f)
 		if err != nil || !sealed {
@@ -57,6 +48,29 @@ func (r *Runtime) retireUnpublished(ctx context.Context, f placement.Fence) erro
 		return nil
 	}
 	return err
+}
+
+// controllerGone reports that the exact boot which made the reservation is replaced by an
+// authenticated one, or was retired by the owner.
+func (r *Runtime) controllerGone(ctx context.Context, f placement.Fence) (bool, error) {
+	var removed int
+	if err := r.o.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM placement_removed_targets WHERE node=? AND boot=?`, f.Controller.ID, f.Controller.Boot).Scan(&removed); err != nil {
+		return false, err
+	}
+	if removed > 0 {
+		return true, nil
+	}
+	var boot string
+	err := r.o.DB.QueryRowContext(ctx, `SELECT incarnation FROM cluster_nodes WHERE id=?`, f.Controller.ID).Scan(&boot)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return boot != "" && boot != f.Controller.Boot && r.o.MemberRole(ctx, nodewire.Identity{
+		Cluster: r.o.Self.Cluster, NodeID: f.Controller.ID, Boot: boot,
+	}, config.RoleServer) == nil, nil
 }
 
 func (r *Runtime) sealUnpublished(ctx context.Context, f placement.Fence) (bool, error) {
