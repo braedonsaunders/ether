@@ -45,9 +45,17 @@ func (o *popularityOrder) of(key core.RatingKey) (typ core.MediaType, score floa
 }
 
 type popularityMemory struct {
-	mu     sync.Mutex
-	order  *popularityOrder
-	forget *time.Timer
+	mu      sync.Mutex
+	order   *popularityOrder
+	reading *popularityReading
+	forget  *time.Timer
+}
+
+// popularityReading is one reading that everybody who needs it waits for.
+type popularityReading struct {
+	done  chan struct{} // closed when order and err are set
+	order *popularityOrder
+	err   error
 }
 
 // close lets go of the popularity and of the timer that would.
@@ -61,34 +69,83 @@ func (m *popularityMemory) close() {
 }
 
 // popularity returns the daily popularity, read from the database when it is not in
-// memory, when a new one has been built, or, with stale, when it is an older one.
+// memory, when a new one has been built, or, with stale, when it is an older one. The
+// reading belongs to the server: who leaves neither ends it nor waits for it.
 func (c *Catalog) popularity(ctx context.Context, stale time.Duration) (*popularityOrder, error) {
 	m := &c.personPopularity
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var version string
-	if err := c.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(CASE WHEN k='rank_side' THEN v END),'') || '/' || COALESCE(MAX(CASE WHEN k='rank_built' THEN v END),'')
-		FROM catalog_meta WHERE k IN ('rank_side','rank_built')`).Scan(&version); err != nil {
-		return nil, err
-	}
-	if m.order == nil || m.order.version != version || stale > 0 && c.now().Sub(m.order.loaded) >= stale {
-		order, err := c.readPopularity(ctx)
+	for {
+		version, err := c.popularityVersion(ctx)
 		if err != nil {
 			return nil, err
 		}
-		order.version, order.loaded = version, c.now()
-		m.order = order
-	}
-	if m.forget == nil {
-		m.forget = time.AfterFunc(popularityUnused, func() {
-			m.mu.Lock()
+		m.mu.Lock()
+		if m.order != nil && m.order.version == version && (stale == 0 || c.now().Sub(m.order.loaded) < stale) {
 			defer m.mu.Unlock()
-			m.order = nil
-		})
-	} else {
-		m.forget.Reset(popularityUnused)
+			m.keep()
+			return m.order, nil
+		}
+		reading := m.reading
+		if reading == nil {
+			if !c.beginBackground() {
+				m.mu.Unlock()
+				return nil, context.Canceled // the server stops
+			}
+			reading = &popularityReading{done: make(chan struct{})}
+			m.reading = reading
+			go c.readPopularityOnce(ctx, reading)
+		}
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-reading.done:
+		}
+		if reading.err != nil {
+			return nil, reading.err
+		}
 	}
-	return m.order, nil
+}
+
+// keep lets the popularity stay for a while after its last use. The lock is held.
+func (m *popularityMemory) keep() {
+	if m.forget != nil {
+		m.forget.Reset(popularityUnused)
+		return
+	}
+	m.forget = time.AfterFunc(popularityUnused, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.order = nil
+	})
+}
+
+// popularityVersion names the daily popularity that is built.
+func (c *Catalog) popularityVersion(ctx context.Context) (version string, err error) {
+	err = c.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(CASE WHEN k='rank_side' THEN v END),'') || '/' || COALESCE(MAX(CASE WHEN k='rank_built' THEN v END),'')
+		FROM catalog_meta WHERE k IN ('rank_side','rank_built')`).Scan(&version)
+	return version, err
+}
+
+func (c *Catalog) readPopularityOnce(ctx context.Context, reading *popularityReading) {
+	defer c.background.Done()
+	ctx, stop := c.publicationLifecycleContext(ctx)
+	defer stop()
+	loaded := c.now()
+	version, err := c.popularityVersion(ctx)
+	if err == nil {
+		reading.order, err = c.readPopularity(ctx)
+	}
+	reading.err = err
+	m := &c.personPopularity
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err == nil {
+		reading.order.version, reading.order.loaded = version, loaded
+		m.order = reading.order
+		m.keep()
+	}
+	m.reading = nil
+	close(reading.done)
 }
 
 // readPopularity reads catalog_rank whole. Without an order SQLite takes the smallest
@@ -161,7 +218,7 @@ func (c *Catalog) personTopTitles(ctx context.Context, persons []int64, types []
 				switch {
 				case ok && score != adultScore && slices.Contains(types, typ):
 					out[person] = append(out[person], personTitle{key, score})
-				case !ok:
+				case !ok && creditedAs(key, types):
 					rest[person] = append(rest[person], key)
 				}
 			}
@@ -199,6 +256,21 @@ func (c *Catalog) personTopTitles(ctx context.Context, persons []int64, types []
 		out[person] = slices.Clip(titles[:min(len(titles), limit)])
 	}
 	return out, nil
+}
+
+// creditedAs reports whether key can be a title of types, from the key alone.
+func creditedAs(key core.RatingKey, types []core.MediaType) bool {
+	switch key.Kind() {
+	case core.KindMovie:
+		return slices.Contains(types, core.TypeMovie)
+	case core.KindShow:
+		return slices.Contains(types, core.TypeShow)
+	case core.KindSeason:
+		return slices.Contains(types, core.TypeSeason)
+	case core.KindEpisode:
+		return slices.Contains(types, core.TypeEpisode)
+	}
+	return true
 }
 
 // personCreditedKeys reads the keys of all titles that credit each person.
