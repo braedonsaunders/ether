@@ -173,6 +173,27 @@ func TestNextEpisodeKnownReleaseIsDownloadedOnce(t *testing.T) {
 	}
 }
 
+// Its file is reported while episode 1 still plays, so that its skip markers are there
+// when it begins by itself.
+func TestNextEpisodeIsReportedBeforeItBegins(t *testing.T) {
+	c := newNextEpisodeChain(t, 1, config.Indexer{}, true)
+	var told []core.RatingKey
+	c.h.m.deps.OnUpNext = func(key core.RatingKey, info core.MediaInfo) {
+		if info.Estimated || info.Duration <= 0 {
+			t.Errorf("%v is reported with %v", key, info.Duration)
+		}
+		told = append(told, key)
+	}
+	c.play(t)
+	if len(told) != 0 {
+		t.Fatalf("a play reports %v", told)
+	}
+	c.prepare(t)
+	if !slices.Equal(told, []core.RatingKey{c.e2}) {
+		t.Fatalf("reported %v, want episode 2 once", told)
+	}
+}
+
 func TestNextEpisodeAttemptsShareOneDownload(t *testing.T) {
 	c := newNextEpisodeChain(t, 3, config.Indexer{}, true)
 	c.h.engine.releases = map[string]*fakeRelease{}

@@ -30,3 +30,20 @@ func TestTitlePageFetchesSkipMarkers(t *testing.T) {
 	a.prepareDetailTracks(&core.Title{Key: core.MovieKey(42), Type: core.TypeMovie}, &core.User{ID: 1}, core.ClientCaps{}, core.Release{}, core.MediaInfo{Duration: time.Hour})
 	<-asked
 }
+
+// The next episode begins by itself, without a page. Its markers are asked for while the
+// one before it plays, and are stored for its start.
+func TestNextEpisodeHasItsSkipMarkersBeforeItBegins(t *testing.T) {
+	db := store.OpenTest(t)
+	asked := make(markerRequests, 1)
+	svc := markers.New(markers.Options{DB: db, Enabled: true, HTTPClient: &http.Client{Transport: asked}})
+	defer svc.Close()
+	a := &App{markers: svc}
+	next, info := core.EpisodeKey(1396, 4, 2), core.MediaInfo{Duration: 50 * time.Minute}
+	a.fetchNextMarkers(next, info)
+	<-asked
+	<-svc.WarmForViewer(next, info) // joins the one under way
+	if _, err := svc.PlaybackMarkers(t.Context(), next, info); err != nil || len(asked) != 0 {
+		t.Fatalf("asked again at the start: %d, %v", len(asked), err)
+	}
+}

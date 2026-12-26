@@ -56,6 +56,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		AddonSecrets:           a.deliveryProtectedAddonData,
 		AugmentMedia:           a.enrichSubtitles,
 		OnDetailTracks:         a.prepareDetailTracks,
+		OnUpNext:               a.fetchNextMarkers,
 		OnPlayTracks:           a.beginPlayTracks,
 		OnPageMeasured:         a.notifyPageMeasured,
 		NativeProbe: func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {

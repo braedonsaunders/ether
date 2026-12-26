@@ -2167,6 +2167,9 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		}
 		if facts != nil && !facts.info.Estimated {
 			m.RecordReleaseProbe(ctx, res.Release, res.NZB, facts.info)
+			if (e.nextEpisode || reason == core.PrewarmPostPlay) && m.deps.OnUpNext != nil {
+				m.deps.OnUpNext(key, facts.info)
+			}
 			if e.detailPreparation && !detailOnly && m.deps.OnPageMeasured != nil {
 				m.deps.OnPageMeasured(title, &u, caps)
 			}
@@ -2337,6 +2340,9 @@ func (m *Manager) warmNextEpisodeHead(requestCtx context.Context, id identity, e
 	m.mu.Unlock()
 
 	if probe != nil {
+		if m.deps.OnUpNext != nil {
+			m.deps.OnUpNext(id.key, probe.info)
+		}
 		if probe.info.Size > 0 {
 			length = openingPrefetchBytes(length, probe.info.Size, probe.info.Duration)
 		}

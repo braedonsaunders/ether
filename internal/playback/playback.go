@@ -53,7 +53,9 @@ type Deps struct {
 	OpenResolution         func(context.Context, *core.Resolution) (core.MediaSource, error)
 	CheckResolution        func(context.Context, *core.Resolution) error
 	AugmentMedia           func(context.Context, *core.Title, *core.User, *core.Resolution, core.MediaSource, *core.MediaInfo) // synchronous enrichment before publishing a generation
-	OnDetailTracks         func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
+	// OnUpNext reports the file of what begins after this, while this still plays.
+	OnUpNext       func(core.RatingKey, core.MediaInfo)
+	OnDetailTracks func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
 	// OnPlayTracks reports the file of a Plex Play as soon as its tracks are known.
 	OnPlayTracks func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
 	// OnPageMeasured runs when the file behind a title's open page has been

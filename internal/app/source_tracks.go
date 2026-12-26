@@ -116,6 +116,14 @@ func (s subtitleSurface) ProjectSourceTracks(ctx context.Context, request fronte
 	return info
 }
 
+// fetchNextMarkers asks for the skip markers of the next episode while this one plays. It
+// begins by itself: no page opens that would ask, and a start hardly waits for them.
+func (a *App) fetchNextMarkers(key core.RatingKey, info core.MediaInfo) {
+	if a.markers != nil {
+		a.markers.WarmForViewer(key, info)
+	}
+}
+
 func (a *App) prepareDetailTracks(title *core.Title, user *core.User, caps core.ClientCaps, rel core.Release, info core.MediaInfo) {
 	if a.markers != nil && title != nil {
 		a.markers.WarmForViewer(title.Key, info) // so that Play has them without waiting
