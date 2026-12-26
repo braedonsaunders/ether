@@ -47,3 +47,37 @@ func FilmTitleWithin(got, want string) bool {
 func filmTitleWords(title string) []string {
 	return slices.DeleteFunc(canonicalTokens(strings.Join(normalizeTitleFields(title), " ")), func(word string) bool { return filmTitleFillers[word] })
 }
+
+// FilmTitles returns a release's title as it was read, and without the language and
+// the edition that some names put between the title and the year.
+func FilmTitles(title string) []string {
+	titles := []string{title}
+	for range 4 {
+		short, ok := StripTrailingLanguage(title)
+		if !ok {
+			short, ok = stripTrailingEdition(title)
+		}
+		if !ok {
+			break
+		}
+		title = short
+		titles = append(titles, title)
+	}
+	return titles
+}
+
+var trailingEditions = [][]string{
+	{"directors", "cut"}, {"director", "s", "cut"}, {"final", "cut"}, {"extended", "cut"}, {"theatrical", "cut"}, {"extended", "edition"}, {"special", "edition"}, {"anniversary", "edition"},
+	{"remastered"}, {"restored"}, {"extended"}, {"uncut"}, {"unrated"}, {"imax"}, {"criterion"}, {"theatrical"}, {"proper"}, {"repack"}, {"internal"}, {"multi"}, {"dubbed"}, {"subbed"},
+}
+
+func stripTrailingEdition(title string) (string, bool) {
+	words := strings.Fields(strings.ReplaceAll(title, ".", " "))
+	for _, edition := range trailingEditions {
+		at := len(words) - len(edition)
+		if at > 0 && slices.EqualFunc(words[at:], edition, strings.EqualFold) {
+			return strings.Join(words[:at], " "), true
+		}
+	}
+	return title, false
+}

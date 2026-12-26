@@ -48,7 +48,19 @@ func belongsTo(t *core.Title, others []core.Title, c FilmCopy, now time.Time) bo
 // likelier compares two films whose names both fit a copy. The first thing that
 // tells them apart decides; when nothing does, the copy is neither's.
 func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time) bool {
-	if a, b := sameWords(info.Title, t), sameWords(info.Title, o); a != b {
+	out := func(t *core.Title) bool {
+		p := MoviePublicationFor(t, now)
+		// Discs can be another week early, and the other film's date is no reason to
+		// take them away.
+		from := p.HomeCutoff.Add(-homeReleaseGrace)
+		return !p.HomeCutoff.IsZero() && !now.Before(from) && (c.Posted.IsZero() || !c.Posted.Before(from))
+	}
+	if a, b := sameWords(info, t), sameWords(info, o); a != b {
+		// An article alone doesn't make a film at home of one that isn't, beside one
+		// that is.
+		if only := MoviePublicationFor(t, now); a && only.HomeCutoff.IsZero() && !only.DoubtOver && out(o) {
+			return false
+		}
 		return a
 	}
 	named := func(t *core.Title) bool { return info.Year == t.Year || info.Year == firstDay(t).Year() }
@@ -75,10 +87,6 @@ func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time
 	if a, b := short(t), short(o); a != b && t.Runtime > 0 && o.Runtime > 0 {
 		return b
 	}
-	out := func(t *core.Title) bool {
-		p := MoviePublicationFor(t, now)
-		return p.OutAtHome && (c.Posted.IsZero() || !c.Posted.Before(p.HomeCutoff))
-	}
 	if a, b := out(t), out(o); a != b {
 		return a
 	}
@@ -90,9 +98,11 @@ func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time
 			}
 			return c.Posted.Sub(p.HomeCutoff)
 		}
-		if a, b := age(t), age(o); a >= 0 && a <= justOut && b > longOut {
+		// A cinema start is no reason to have a copy: just out is only a film at home.
+		just := func(t *core.Title, age time.Duration) bool { return !homeless(t, now) && age >= 0 && age <= justOut }
+		if a, b := age(t), age(o); just(t, a) && b > longOut {
 			return true
-		} else if b >= 0 && b <= justOut && a > longOut {
+		} else if just(o, b) && a > longOut {
 			return false
 		}
 	}
@@ -101,7 +111,20 @@ func likelier(t, o *core.Title, info core.ReleaseInfo, c FilmCopy, now time.Time
 
 // sameWords compares a copy's title with a film's titles word by word, with their
 // articles. A server in another language keeps the English one beside its own.
-func sameWords(title string, t *core.Title) bool {
+func sameWords(info core.ReleaseInfo, t *core.Title) bool {
+	for _, title := range releaseparse.FilmTitles(info.Title) {
+		if sameTitle(title, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func homeless(t *core.Title, now time.Time) bool {
+	return MoviePublicationFor(t, now).HomeCutoff.IsZero()
+}
+
+func sameTitle(title string, t *core.Title) bool {
 	words := strings.Join(releaseparse.Tokens(title), " ")
 	for _, name := range []string{t.Title, t.OriginalTitle, t.EnglishTitle} {
 		if name != "" && strings.Join(releaseparse.Tokens(name), " ") == words {

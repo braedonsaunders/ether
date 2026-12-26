@@ -54,3 +54,17 @@ WHERE wanted.key=? AND wanted.type='movie' AND EXISTS (
 	}
 	return true, nil
 }
+
+// OtherFilmNamed reports whether a film other than the wanted one is known by this
+// name in the year or one beside it. It answers also when the name is the wanted
+// film's own, as for a remake.
+func (c *Catalog) OtherFilmNamed(ctx context.Context, wanted core.RatingKey, name string, year int) (bool, error) {
+	norm := releaseparse.NormalizeTitle(name)
+	if norm == "" || year <= 0 {
+		return false, errors.New("catalogue: no name and year to compare")
+	}
+	var known bool
+	err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_release_names n JOIN catalog_titles other ON other.key=n.key
+ WHERE n.name=? AND other.type='movie' AND other.year>=? AND other.year<=? AND other.key<>?)`, norm, year-1, year+1, int64(wanted)).Scan(&known)
+	return known, err
+}

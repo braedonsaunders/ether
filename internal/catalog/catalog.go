@@ -247,6 +247,7 @@ type tmdbRef struct{ client TMDB }
 
 // Catalog implements core.Catalog.
 type Catalog struct {
+	startedAt             int64            // unix time of New
 	dashboardTallies      dashboardTallies // guarded by cacheMu
 	tallySnapshot         tallySnapshot    // guarded by cacheMu
 	localMediaNodeID      string
@@ -802,6 +803,7 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		c.pgSearchReady.Store(ready)
 	}
 	c.startupContext = nil
+	c.startedAt = c.now().Unix()
 	return c, nil
 }
 

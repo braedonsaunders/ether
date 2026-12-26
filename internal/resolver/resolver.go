@@ -128,6 +128,8 @@ type Options struct {
 
 	// SavedVersionCandidates reads verified or provider-cached descriptors locally.
 	SavedVersionCandidates func(context.Context, *core.Title) []core.Release
+	// OtherFilmNamed asks whether another film has this name in or beside this year.
+	OtherFilmNamed func(ctx context.Context, wanted core.RatingKey, name string, year int) (bool, error)
 	// FilmShown reports a film that viewers see because a copy was found.
 	FilmShown func(context.Context, core.RatingKey) bool
 	// FilmNamesakes reads the other films with one of the film's names.
@@ -471,6 +473,8 @@ type Service struct {
 	pinsChanged          func()
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
+	otherFilmNamed         func(context.Context, core.RatingKey, string, int) (bool, error)
+	otherFilms             map[otherFilmQuestion]otherFilmAnswer // guarded by bgMu
 	filmShown              func(context.Context, core.RatingKey) bool
 	filmNamesakes          func(context.Context, *core.Title) ([]core.Title, error)
 	filmCopies             func(context.Context, *core.Title) []core.Release
@@ -643,7 +647,7 @@ var _ core.Resolver = (*Service)(nil)
 // then skipped); db may be nil (state then lives in memory).
 func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config.Config, opts Options) *Service {
 	s := &Service{vault: opts.Vault, verifier: opts.Verifier, providerScope: opts.ProviderScope, deadHereKey: opts.DeadHereKey, forgetRejected: opts.ForgetRejected, releaseTitleIDs: opts.ReleaseTitleIDs, verifyTitleIDs: opts.VerifyTitleIDs, episodeNumbering: opts.EpisodeNumbering, episodeCrosswalk: opts.EpisodeCrosswalk, seasonSplits: opts.SeasonSplits, localSeasonSplit: opts.LocalSeasonSplit, episodeIdentity: opts.EpisodeIdentity, broadcastEpisodes: opts.BroadcastEpisodes, specialTitles: opts.SpecialTitles, seriesNamesake: opts.SeriesNamesake, seriesYearConflict: opts.SeriesYearConflict, animeCour: opts.AnimeCour, libProfiles: opts.LibraryProfiles, searchObserved: opts.SearchObserved, persistSearch: opts.PersistSearch, discovered: opts.Discovered, offlineLocalFile: opts.OfflineLocalFile, observed: opts.Observed, beginObservation: opts.BeginObservation, invalidated: opts.Invalidated, usenetServing: opts.UsenetServing,
-		movieTitleConflict: opts.MovieTitleConflict, beginNZBOpening: opts.BeginNZBOpening, savedVersionCandidates: opts.SavedVersionCandidates, filmCopies: opts.FilmCopies, filmNamesakes: opts.FilmNamesakes, filmShown: opts.FilmShown,
+		movieTitleConflict: opts.MovieTitleConflict, beginNZBOpening: opts.BeginNZBOpening, savedVersionCandidates: opts.SavedVersionCandidates, filmCopies: opts.FilmCopies, filmNamesakes: opts.FilmNamesakes, filmShown: opts.FilmShown, otherFilmNamed: opts.OtherFilmNamed,
 		indexer: indexer, health: health, db: db, releaseHealth: opts.ReleaseHealth,
 		bad: map[string]badMark{}, badContent: map[string]badMark{},
 		contentByRelease: map[string]contentLink{}, failedGrabs: map[string]failedGrabMark{},
@@ -2526,6 +2530,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		identityReason string
 		identityEv     string
 		metadata       releaseIdentityCheck
+		loose          bool // a new film's copy under a name that fits only loosely
 	}
 	inputs := make([]rankInput, len(results))
 	corroborated := false
@@ -2561,6 +2566,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			in.identityEv = identity.evidenceAfterCheck(rel, t, candReq, in.identityReason)
 			if in.identityReason == "" {
 				in.metadata = s.checkReleaseIdentityEnv(env, rel, t, candReq, anime)
+				if in.metadata.reason != "" && !env.descriptorOnly && s.looselyNamed(ctx, t, candReq, rel) {
+					in.metadata, in.loose = releaseIdentityCheck{}, true
+				}
 				// A corroborated match keeps a known namesake ambiguous even
 				// when the matching copy fails a playback or profile gate.
 				corroborated = corroborated || namesake && in.identityEv != "" && in.metadata.reason == "" && !in.metadata.idOnly
@@ -2588,7 +2596,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			if uses != nil {
 				reason = doubtedCopy(uses[i])
 			}
-			if onChannel && fits[i] && releasepolicy.RecordedInCinema(targeted[i]) {
+			if onChannel && fits[i] && (releasepolicy.RecordedInCinema(targeted[i]) || inputs[i].loose) {
 				reason = camNotAllowed // Home doesn't show the film for it either
 			}
 			// The dates can be wrong or missing, for example for a regional film.
@@ -3134,7 +3142,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if uses != nil {
 			behind, cinema = uses[ri].Use == releasepolicy.CopyBehind, uses[ri].Use == releasepolicy.CopyCinema
 		}
-		cands = append(cands, candidate{behind: behind, cinema: cinema, sizeFit: sizeFit, autoVideo: fit, nativePlayback: native, audioEvidence: audioSearch.Evidence(rel, probe), audioWithinQuality: req.Client.Protocol == "plex" && audioSearch.HasEvidence(), media: probe, rangeFit: ct.rangeFit, hybridDV: ct.hybridDV, preferredStereo: videoPenalty == 0 && autoStereo, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst, seasonEvidence: seasonEvidence, identityWeak: identity.ambiguous(rel, t, candidateReq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, hasViewerSubtitles: hasSubs, subtitlesProbed: probed, subtitlesMissing: subtitlesMissing, trackPreference: trackPreference, audioKnownWrong: audioKnownWrong, langRank: langRank, starved: starved, bandwidth: bandwidth, playbackSlowness: slowness, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
+		cands = append(cands, candidate{loose: in.loose, behind: behind, cinema: cinema, sizeFit: sizeFit, autoVideo: fit, nativePlayback: native, audioEvidence: audioSearch.Evidence(rel, probe), audioWithinQuality: req.Client.Protocol == "plex" && audioSearch.HasEvidence(), media: probe, rangeFit: ct.rangeFit, hybridDV: ct.hybridDV, preferredStereo: videoPenalty == 0 && autoStereo, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst, seasonEvidence: seasonEvidence, identityWeak: identity.ambiguous(rel, t, candidateReq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, hasViewerSubtitles: hasSubs, subtitlesProbed: probed, subtitlesMissing: subtitlesMissing, trackPreference: trackPreference, audioKnownWrong: audioKnownWrong, langRank: langRank, starved: starved, bandwidth: bandwidth, playbackSlowness: slowness, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
 	}
 	// An unknown height cannot bypass a ceiling that excludes every
 	// measured option. Only matching candidates that survived the gates
@@ -3239,6 +3247,15 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		favorSourceSize(ordered)
 	}
 	keepLateFilmCopiesLast(ordered, pinID)
+	slices.SortStableFunc(ordered, func(a, b candidate) int {
+		last := func(c candidate) int {
+			if c.loose && c.rel.ID != pinID {
+				return 1
+			}
+			return 0
+		}
+		return last(a) - last(b)
+	})
 	return ordered, clientRejected, titleRej, nil
 }
 
@@ -3704,7 +3721,12 @@ func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequ
 		matchesAlternativeTitle(rel.Info, sreq.AlternativeTitles) ||
 		(!isEpisode && matchesAlternativeTitle(rel.Info, t.AlternativeTitles)) ||
 		(isEpisode && matchesAlternativeTitle(rel.Info, t.ShowAlternativeTitles))))
-	if !mapped && !titleOK {
+	if !mapped && !titleOK && !isEpisode {
+		for _, title := range releaseparse.FilmTitles(rel.Info.Title)[1:] {
+			titleOK = titleOK || slices.ContainsFunc(expectedTitlesFor(t, sreq), func(want string) bool { return releaseparse.TitlesMatch(title, want) })
+		}
+	}
+	if !mapped && !titleOK && isEpisode {
 		if stripped, ok := releaseparse.StripTrailingLanguage(rel.Info.Title); ok {
 			for _, expected := range expectedTitlesFor(t, sreq) {
 				if releaseparse.TitlesMatch(stripped, expected) {
@@ -3713,12 +3735,6 @@ func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequ
 				}
 			}
 		}
-	}
-	if !mapped && !titleOK && !isEpisode && sreq.ManualQuery == "" {
-		// The ranking asks the catalogue afterwards whether another film has this name.
-		titleOK = slices.ContainsFunc(expectedTitlesFor(t, sreq), func(name string) bool {
-			return releaseparse.FilmTitleWithin(rel.Info.Title, name)
-		})
 	}
 	// Korean and Asian multi-season variety releases often append the season
 	// number directly to the show title before a bare episode or air date
@@ -3796,7 +3812,7 @@ func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequ
 		if len(rel.Info.Episodes) > 0 || (rel.Info.FullSeason && !discBackup) {
 			return "episode release for a movie request"
 		}
-		if !movieYearMatches(rel.Info.Year, sreq.Year, idMatch && titleOK) && !(titleOK && t != nil && sreq.ManualQuery == "" && releasepolicy.FilmYearFits(t, rel.Info)) {
+		if !movieYearMatches(rel.Info.Year, sreq.Year, idMatch && titleOK) {
 			// An ID-addressed movie stream can have a different release year.
 			// The lookup only relaxes the year gate; it cannot establish a
 			// match for an unrelated title returned by the add-on.

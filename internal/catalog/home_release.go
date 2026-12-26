@@ -542,7 +542,8 @@ func (c *Catalog) readHomeRelease(ctx context.Context, key core.RatingKey, id, n
 }
 
 // ReadReleaseDates asks TMDB for the release dates of a movie that has copies
-// but was never asked about, at most once a day, and returns the stored title.
+// but nothing yet that shows it is out, at most once a day and once after a start,
+// and returns the stored title.
 // It is for background work, which can wait for the answer.
 func (c *Catalog) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 	if key.Kind() == core.KindMovie && !key.Allocated() && key.TMDB() > 0 && c.TMDBConfigured() && c.demanded(false) {
@@ -551,7 +552,9 @@ func (c *Catalog) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*co
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if now := c.now().Unix(); attempted <= now-int64((24*time.Hour).Seconds()) {
+		// Once after a start doesn't wait for the day to be over: an update can want
+		// more of the answer than the version before it kept.
+		if now := c.now().Unix(); attempted <= now-int64((24*time.Hour).Seconds()) || attempted < c.startedAt {
 			ask, cancel := context.WithTimeout(tmdb.Background(ctx), releaseDatesWait)
 			defer cancel()
 			if _, err := c.readHomeRelease(ask, key, key.TMDB(), now, true); err != nil {

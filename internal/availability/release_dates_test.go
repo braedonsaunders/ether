@@ -699,3 +699,99 @@ func (e profileEvaluation) Evaluate(ctx context.Context, t *core.Title, rs []cor
 	}
 	return out, err
 }
+
+// Once a film is out for long it doesn't go because the one copy that is saved is dead.
+func TestFilmOutForLongStaysWithoutACopy(t *testing.T) {
+	for _, tc := range []struct {
+		started int
+		stays   bool
+	}{{25, false}, {59, false}, {90, true}} {
+		x, key := filmFixture(t, "Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPA")
+		x.c.Availability.MovieEvidenceDays = 120
+		film := x.cat.titles[key]
+		film.Released, film.CinemaReleased = x.now.AddDate(0, 0, -tc.started), x.now.AddDate(0, 0, -tc.started)
+		x.cat.titles[key] = film
+		gp := x.s.currentGatePolicy()
+		if err := x.s.openGate(t.Context(), gp, key, searchEvidenceSource, x.now.Unix()); err != nil {
+			t.Fatal(err)
+		}
+		x.v.failure = core.ErrCopyGone
+		for range 3 {
+			if err := x.s.Cycle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			x.now = x.now.Add(2 * time.Hour)
+		}
+		if x.v.calls == 0 {
+			t.Fatal("the copy was never checked")
+		}
+		if got := x.s.visibleGateKeys(t.Context(), gp, []core.RatingKey{key})[key]; got != tc.stays {
+			t.Errorf("day %d: shown=%v, want %v", tc.started, got, tc.stays)
+		}
+	}
+}
+
+// What is shown stays when another film of its name comes out at home later.
+func TestShownFilmStaysWhenANamesakeComesOut(t *testing.T) {
+	x, key := filmFixture(t, "Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPA")
+	if err := x.s.Cycle(t.Context()); err != nil || !x.filmShown(t, key) {
+		t.Fatalf("not shown: %v", err)
+	}
+	x.s.d.Validator = &namesakeValidator{filmValidator{fakeValidator: x.v}}
+	for range 5 {
+		x.now = x.now.Add(25 * time.Hour)
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !x.filmShown(t, key) {
+			t.Fatal("hidden for another film's date")
+		}
+	}
+}
+
+// Films that are hidden with a copy are asked about first after a start, forty a
+// cycle, the best known before others, and show as soon as the answer says so.
+func TestHiddenFilmsAreAskedAboutFirst(t *testing.T) {
+	x, first := filmFixture(t)
+	cat := &newDates{fakeCatalog: x.cat, home: x.now}
+	x.s.d.Catalog = cat
+	for i := range 100 {
+		film := x.cat.titles[first]
+		film.Key, film.Title, film.Popularity = core.MovieKey(int64(i+1)), "Harbor Lights", float64(i)
+		x.cat.titles[film.Key] = film
+		name := "Harbor.Lights.2026.1080p.WEB.H264-GRPA"
+		r := core.Release{ID: name + film.Key.String(), Name: name, Indexer: "Fake", NZBURL: "https://secret.invalid/" + film.Key.String(), PubDate: x.now.AddDate(0, 0, -1)}
+		if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for cycle, want := range []int{40, 80, 100, 100} {
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(cat.asked) != want {
+			t.Fatalf("%d films asked about after cycle %d, want %d", len(cat.asked), cycle+1, want)
+		}
+		x.now = x.now.Add(time.Minute)
+	}
+	if cat.asked[0] != core.MovieKey(100) || cat.asked[39] != core.MovieKey(61) {
+		t.Errorf("asked first about %v ... %v", cat.asked[0], cat.asked[39])
+	}
+	if !x.filmShown(t, core.MovieKey(100)) || !x.filmShown(t, core.MovieKey(1)) {
+		t.Error("a film that is out isn't shown after the answer")
+	}
+}
+
+type newDates struct {
+	*fakeCatalog
+	home  time.Time
+	asked []core.RatingKey
+}
+
+func (c *newDates) ReadReleaseDates(_ context.Context, key core.RatingKey) (*core.Title, error) {
+	c.asked = append(c.asked, key)
+	film := c.titles[key]
+	film.HomeVideoReleased, film.HomeReleased = c.home, c.home
+	c.titles[key] = film
+	return &film, nil
+}

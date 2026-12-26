@@ -16,10 +16,12 @@ const (
 	// a film rests before it is judged again without a new copy.
 	filmReviewBatch = 40
 	filmReviewRest  = 30 * time.Minute
+	// filmReviewAsks bounds the questions of one cycle to the metadata provider.
+	filmReviewAsks = 45 * time.Second
 	// filmCopiesMax bounds the saved copies read for one film, newest first.
 	filmCopiesMax = 500
 	// staleRefusals is how many refusals of an earlier version one cycle asks again.
-	staleRefusals = 500
+	staleRefusals = 2000
 	// realFilmChecks is how many copies of one film are checked in one go outside
 	// the daily allowance.
 	realFilmChecks = 3
@@ -98,7 +100,8 @@ func (s *Service) askRefusalsAgain(ctx context.Context) error {
 		s.startedAt = s.now()
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE availability_releases SET next_check=0 WHERE (id,rating_key,source_id) IN (
- SELECT id,rating_key,source_id FROM availability_releases WHERE state='policy' AND reason IN (?,?) AND next_check>0 AND next_check<? LIMIT ?)`,
+ SELECT id,rating_key,source_id FROM availability_releases WHERE state='policy' AND reason IN (?,?) AND next_check>0 AND next_check<?
+ ORDER BY priority DESC,rating_key,id LIMIT ?)`,
 		releasepolicy.PostedBeforeHomeRelease, releasepolicy.PostedBeforeScreening, s.startedAt.Add(24*time.Hour).Unix(), staleRefusals)
 	if err != nil {
 		return err
@@ -112,6 +115,7 @@ func (s *Service) askRefusalsAgain(ctx context.Context) error {
 // all its saved copies at once and without asking anybody. What it accepts is left
 // to the checks.
 func (s *Service) reviewFilms(ctx context.Context) error {
+	s.filmsInReview = false
 	source, ok := s.d.Validator.(feedEvaluator)
 	if !ok {
 		return nil
@@ -157,12 +161,16 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 		return err
 	}
 	parent := ctx
+	s.filmsInReview = true
 	ctx = offRequest(core.WithLocalResponse(ctx))
 	ev, err := source.FeedEvaluation(ctx)
 	if err != nil {
 		return err
 	}
 	defer ev.Close()
+	// A metadata provider that hangs doesn't hold up what needs no answer from it.
+	online, stop := context.WithTimeout(parent, filmReviewAsks)
+	defer stop()
 	for _, key := range keys {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -171,7 +179,7 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 			s.filmsReviewed = map[core.RatingKey]time.Time{}
 		}
 		s.filmsReviewed[key] = now.Add(filmReviewRest)
-		if err := s.reviewFilm(ctx, parent, input, ev, key, mode == config.ModeDigital); err != nil {
+		if err := s.reviewFilm(ctx, online, input, ev, key, mode == config.ModeDigital); err != nil {
 			return err
 		}
 	}
@@ -196,7 +204,7 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 	if err != nil || len(verdicts) != len(saved) {
 		return err
 	}
-	if allDoubted(verdicts) {
+	if allDoubted(verdicts) && online.Err() == nil {
 		// A home date or a watch provider may have come in since. The catalogue asks
 		// once a day.
 		dated := s.readReleaseDates(online, t)
@@ -254,6 +262,13 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 func (s *Service) hideUnavailableFilm(ctx context.Context, policy string, key core.RatingKey) error {
 	if !s.hasGateTable || policy == "" || key.Kind() != core.KindMovie {
 		return nil
+	}
+	t, err := s.verifyTitle(ctx, key, s.now())
+	if err != nil || t == nil {
+		return err
+	}
+	if p := releasepolicy.MoviePublicationFor(t, s.now()); p.DoubtOver || p.LateSettled {
+		return nil // it is out by now, whatever is saved
 	}
 	tx, finish, err := s.beginPolicyWrite(ctx, policy)
 	if err != nil {

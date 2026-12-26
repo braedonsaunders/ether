@@ -97,7 +97,7 @@ func (s *Service) SearchForKeep(ctx context.Context, t *core.Title, profile stri
 	var out []core.Release
 	for _, c := range ranked {
 		r := c.rel
-		if c.identityWeak || c.identityConflict || c.fallback || c.belowScore || c.audioUnverified || !c.langOK || r.GrantedLocalFile() || r.ID == "" || s.isBadRelease(r) || s.titleReleaseBlocked(t.Key, r.ID) {
+		if c.loose || c.identityWeak || c.identityConflict || c.fallback || c.belowScore || c.audioUnverified || !c.langOK || r.GrantedLocalFile() || r.ID == "" || s.isBadRelease(r) || s.titleReleaseBlocked(t.Key, r.ID) {
 			continue
 		}
 		if r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(t.Key, r.Target.PackID) {

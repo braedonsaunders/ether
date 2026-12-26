@@ -26,3 +26,25 @@ func TestFilmTitleWithin(t *testing.T) {
 		}
 	}
 }
+
+func TestFilmTitlesBeforeTheYear(t *testing.T) {
+	for name, want := range map[string]string{
+		"Harbor.Lights.German.2014.1080p.BluRay.x264-AAA":               "Harbor Lights",
+		"Le.Marin.FRENCH.1960.1080p.BluRay.x264-AAA":                    "Le Marin",
+		"Harbor.Lights.REMASTERED.1960.1080p.BluRay.x264-AAA":           "Harbor Lights",
+		"Harbor.Lights.German.Directors.Cut.1994.1080p.BluRay.x264-AAA": "Harbor Lights",
+		"The.Quiet.German.2006.1080p.BluRay.x264-AAA":                   "The Quiet German",
+		"The.French.2019.1080p.WEB-DL.x264-AAA":                         "The French",
+	} {
+		found := false
+		for _, title := range FilmTitles(Parse(name).Title) {
+			found = found || TitlesMatch(title, want)
+		}
+		if !found {
+			t.Errorf("%s: %q, want %q among them", name, FilmTitles(Parse(name).Title), want)
+		}
+	}
+	if got := FilmTitles("Uncut"); len(got) != 1 {
+		t.Errorf("a film called Uncut is read as %q", got)
+	}
+}

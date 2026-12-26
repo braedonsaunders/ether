@@ -39,6 +39,9 @@ type FilmCopy struct {
 	Posted  time.Time       // zero = unknown
 	Media   *core.MediaInfo // read from the file itself; nil = not read
 	Fits    bool            // the caller knows already that it is this film
+	// NoOtherFilm tells that the catalogue was asked and knows no other film of the
+	// copy's name and year, so that LooselyFits is enough while the film is new.
+	NoOtherFilm bool
 }
 
 // CopyJudgement says what one copy is good for and why.
@@ -147,7 +150,7 @@ func (p MoviePublication) copyFacts(t *core.Title, c FilmCopy) copyFacts {
 	}
 	switch {
 	case f.own:
-	case !c.Fits && !fitsFilm(t, r, info):
+	case !c.Fits && !fitsFilm(t, r, info) && !(c.NoOtherFilm && !p.DoubtOver && LooselyFits(t, r)):
 		f.refused = AnotherFilm
 	case !p.DoubtOver && !p.ScreeningCutoff.IsZero() && !c.Posted.IsZero() && c.Posted.Before(p.ScreeningCutoff):
 		f.refused = PostedBeforeScreening
@@ -173,19 +176,41 @@ func fitsFilm(t *core.Title, r core.Release, info core.ReleaseInfo) bool {
 		return matched
 	}
 	names := filmNames(t)
-	return len(info.Seasons) == 0 && len(info.Episodes) == 0 && FilmYearFits(t, info) &&
-		!releaseparse.IsNonVideoRelease(r.Name, r.FileName, names...) && (releaseparse.TitleMatchesAny(info, t.Title, names) ||
-		slices.ContainsFunc(names, func(name string) bool { return releaseparse.FilmTitleWithin(info.Title, name) }))
+	return aFilm(r, info, names) && releaseparse.YearMatches(info.Year, t.Year) &&
+		slices.ContainsFunc(releaseparse.FilmTitles(info.Title), func(title string) bool {
+			info.Title = title
+			return releaseparse.TitleMatchesAny(info, t.Title, names)
+		})
+}
+
+func aFilm(r core.Release, info core.ReleaseInfo, names []string) bool {
+	return len(info.Seasons) == 0 && len(info.Episodes) == 0 && !releaseparse.IsNonVideoRelease(r.Name, r.FileName, names...)
 }
 
 func filmNames(t *core.Title) []string {
 	return slices.DeleteFunc(append([]string{t.Title, t.OriginalTitle, t.EnglishTitle}, t.AlternativeTitles...), func(name string) bool { return name == "" })
 }
 
-// FilmYearFits compares a copy's year with the film's. Festivals and other countries
-// can be years apart, so for a name of three words or more, or a year in which the
-// film was released somewhere, up to three years are the same film.
-func FilmYearFits(t *core.Title, info core.ReleaseInfo) bool {
+// LooselyFits reports a release that is the film only when its name or year is taken
+// less exactly, as release groups and festivals write them for a new film. The caller
+// must know that no other film has the release's name and year.
+func LooselyFits(t *core.Title, r core.Release) bool {
+	info := r.Info
+	if info.Title == "" {
+		info = releaseparse.Parse(r.Name)
+	}
+	if _, conflict := releaseparse.CompareTitleIDs(r.ReportedTitleIDs(), t.IDs); conflict || info.Year == 0 || fitsFilm(t, r, info) {
+		return false
+	}
+	names := filmNames(t)
+	return aFilm(r, info, names) && yearNearby(t, info) && (releaseparse.TitleMatchesAny(info, t.Title, names) ||
+		slices.ContainsFunc(names, func(name string) bool { return releaseparse.FilmTitleWithin(info.Title, name) }))
+}
+
+// yearNearby compares years. Festivals and other countries can be years apart, so for
+// a name of three words or more, or a year in which the film was released somewhere,
+// up to three years can be the same film.
+func yearNearby(t *core.Title, info core.ReleaseInfo) bool {
 	if releaseparse.YearMatches(info.Year, t.Year) {
 		return true
 	}
@@ -328,9 +353,10 @@ func (p MoviePublication) judge(f copyFacts, groups, services int) (CopyUse, str
 	return CopyDoubted, "the only copy of its kind"
 }
 
-// RecordedInCinema reports a copy that says it was recorded in a cinema.
+// RecordedInCinema reports a copy that says it was recorded in a cinema or made from
+// the file that cinemas get.
 func RecordedInCinema(r core.Release) bool {
-	return r.Info.Source == core.SourceCam || releaseparse.Parse(r.Name).Source == core.SourceCam
+	return fromCinemaFile(r.Name) || r.Info.Source == core.SourceCam || releaseparse.Parse(r.Name).Source == core.SourceCam
 }
 
 // SpeaksAgainstShown reports a copy that can't be why viewers see a film: recorded in a
@@ -340,7 +366,7 @@ func (rule FilmRule) SpeaksAgainstShown(t *core.Title, r core.Release, now time.
 	if r.GrantedLocalFile() {
 		return false
 	}
-	if RecordedInCinema(r) || fromCinemaFile(r.Name) {
+	if RecordedInCinema(r) {
 		return true
 	}
 	p, posted := MoviePublicationFor(t, now), PostedAt(r)

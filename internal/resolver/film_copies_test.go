@@ -261,3 +261,124 @@ func TestUnreadNamesakesGiveNoVerdict(t *testing.T) {
 		t.Error("a search shows the film")
 	}
 }
+
+// A new film's copy can carry a name or a year that fits only loosely. It counts for
+// everything alike, and only when the catalogue answers that no other film has them.
+// For an older film names and years are compared exactly, whatever the answer.
+func TestLooseNamesNeedAnAnswerAndANewFilm(t *testing.T) {
+	answers := map[string]func(context.Context, core.RatingKey, string, int) (bool, error){
+		"no other film": func(context.Context, core.RatingKey, string, int) (bool, error) { return false, nil },
+		"another film":  func(context.Context, core.RatingKey, string, int) (bool, error) { return true, nil },
+		"no answer": func(context.Context, core.RatingKey, string, int) (bool, error) {
+			return false, context.DeadlineExceeded
+		},
+		"out of time": func(ctx context.Context, _ core.RatingKey, _ string, _ int) (bool, error) {
+			<-ctx.Done()
+			return false, ctx.Err()
+		},
+		"nobody to ask": nil,
+	}
+	film := func(title string, year int, first time.Time) *core.Title {
+		f := matrixTitle()
+		f.Title, f.OriginalTitle, f.Year, f.Released = title, "", year, first
+		f.CinemaReleased, f.FirstPublicScreening, f.HomeVideoReleased, f.HomeReleased = first, first, first.AddDate(0, 1, 0), first.AddDate(0, 1, 0)
+		f.HomeReleaseChecked, f.TheatricalReleaseKnown = true, true
+		return f
+	}
+	recent := filmNow.AddDate(0, 0, -60)
+	for _, tc := range []struct {
+		title string
+		copy  string
+	}{
+		{"The Baker and the Thief", "The.Baker.and.the.Thief.2023.1080p.WEB-DL.H264-AAA"},
+		{"The Baker and the Thief", "Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA"},
+		{"Harbour of the Quiet Men", "Beneath.the.Harbour.of.the.Quiet.Men.2026.1080p.WEB-DL.H264-AAA"},
+		{"Anna & Peter's Winter", "Anna.Peter.s.Winter.2026.1080p.WEB-DL.H264-AAA"},
+		{"Le Marin: Tempete", "Le.Marin.Tempete.part.2.2026.1080p.WEB-DL.H264-AAA"},
+	} {
+		copyOf := filmRel(tc.copy, 3)
+		for answer, ask := range answers {
+			for _, age := range []string{"new", "old"} {
+				if answer == "out of time" && age == "old" {
+					continue
+				}
+				subject := film(tc.title, 2026, recent)
+				if age == "old" {
+					subject = film(tc.title, 2026, filmNow.AddDate(-3, 0, 0))
+				}
+				want := answer == "no other film" && age == "new"
+				where := fmt.Sprintf("%s for %q (%s), %s", tc.copy, tc.title, age, answer)
+				s := filmService(t, Options{OtherFilmNamed: ask}, copyOf)
+				res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: subject, Client: webCaps()})
+				if (err == nil) != want {
+					t.Errorf("%s: Play: %+v, %v, want %v", where, res != nil, err, want)
+				}
+				if s.MovieReleaseTitleConflicts(t.Context(), subject, copyOf) == want {
+					t.Errorf("%s: a remembered copy is taken=%v", where, !want)
+				}
+				ctx := t.Context()
+				if answer == "out of time" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithCancel(ctx)
+					cancel()
+				}
+				if ev, err := s.FeedEvaluation(ctx); err == nil {
+					if verdicts, err := ev.Evaluate(ctx, subject, []core.Release{copyOf}); (err == nil && verdicts[0].Reason == "") != want {
+						t.Errorf("%s: shown by a feed: %+v, %v", where, verdicts, err)
+					}
+					ev.Close()
+				}
+				if got := s.SearchEvidenceCandidate(ctx, subject, []core.Release{copyOf}) == 0; got != want {
+					t.Errorf("%s: shown by a search=%v", where, got)
+				}
+				if got := s.HomeCopyReal(ctx, subject, []core.Release{copyOf}); got != want {
+					t.Errorf("%s: out at home=%v", where, got)
+				}
+			}
+		}
+	}
+}
+
+// A loosely named copy comes after any that fits exactly, whatever its size, and isn't
+// kept. On a channel it doesn't run, and neither does a DCPRip, which plays by itself
+// when the film is out.
+func TestLooselyNamedCopiesComeLast(t *testing.T) {
+	ask := Options{OtherFilmNamed: func(context.Context, core.RatingKey, string, int) (bool, error) { return false, nil }}
+	film := recentFilm(60, -20)
+	film.Title, film.OriginalTitle = "The Baker and the Thief", ""
+	loose, exact := filmRel("Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA", 3), filmRel("The.Baker.and.the.Thief.2026.720p.WEB-DL.H264-BBB", 3)
+	s := filmService(t, ask, loose, exact)
+	if res, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil || res.Release.ID != exact.ID {
+		t.Errorf("Play takes %+v, %v, want %s", res, err, exact.Name)
+	}
+	caps := webCaps()
+	caps.BroadcastBitrateKbps = 40000
+	file := filmRel("The.Baker.and.the.Thief.2026.1080p.DCPRip.H264-CCC", 3)
+	for _, only := range []core.Release{loose, file} {
+		s := filmService(t, ask, only)
+		if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil {
+			t.Errorf("%s doesn't play: %v", only.Name, err)
+		}
+		if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: caps}); err == nil {
+			t.Errorf("a channel airs %s", only.Name)
+		}
+		if _, ok := s.readyChannelFrom(t.Context(), core.ResolveRequest{Title: film, Client: caps}, []core.Release{only}); ok {
+			t.Errorf("%s is ready for a channel", only.Name)
+		}
+	}
+}
+
+// It still plays, too: which film a shared name means is asked only for showing.
+func TestShownFilmPlaysBesideANamesake(t *testing.T) {
+	twin := *recentFilm(90, -30)
+	twin.Key, twin.IDs, twin.Popularity = core.MovieKey(604), core.IDs{TMDB: 604}, 500
+	one := filmRel("The.Signal.2026.HC.1080p.WEB-DL.H.264-AAA", 3)
+	s := filmService(t, Options{FilmNamesakes: func(context.Context, *core.Title) ([]core.Title, error) { return []core.Title{twin}, nil }}, one)
+	film := recentFilm(25, 14)
+	if _, reason, _ := s.FeedCandidate(t.Context(), film, one); reason != releasepolicy.SharedFilmName {
+		t.Errorf("shows it for a copy that is more likely the other's: %q", reason)
+	}
+	if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil {
+		t.Errorf("doesn't play: %v", err)
+	}
+}

@@ -104,7 +104,7 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 	}
 	if req.Title.Type == core.TypeMovie {
 		for _, r := range results {
-			doubted[r.ID] = doubted[r.ID] || releasepolicy.RecordedInCinema(r)
+			doubted[r.ID] = doubted[r.ID] || releasepolicy.RecordedInCinema(r) || releasepolicy.LooselyFits(req.Title, r)
 		}
 		ctx = context.WithValue(ctx, filmEvidenceKey{}, results)
 	}

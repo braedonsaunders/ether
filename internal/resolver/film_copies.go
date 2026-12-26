@@ -39,7 +39,8 @@ func (s *Service) filmUses(ctx context.Context, t *core.Title, namesakes []core.
 	}
 	copies := make([]releasepolicy.FilmCopy, 0, len(rels)+len(evidence))
 	add := func(r core.Release, known bool) {
-		copies = append(copies, releasepolicy.FilmCopy{Release: r, Posted: releasepolicy.PostedAt(r), Fits: known})
+		copies = append(copies, releasepolicy.FilmCopy{Release: r, Posted: releasepolicy.PostedAt(r), Fits: known,
+			NoOtherFilm: !known && s.looselyNamed(ctx, t, core.SearchRequest{}, r)})
 	}
 	for i, r := range rels {
 		add(r, fits != nil && fits[i])

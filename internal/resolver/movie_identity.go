@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -42,7 +43,7 @@ func (s *Service) MovieReleaseTitleConflicts(ctx context.Context, t *core.Title,
 	keep := core.KeepWork(ctx)
 	rel = s.applyVerifiedTitleIDsFor(keep, rel, t, req)
 	if s.checkReleaseIdentity(keep, rel, t, req, false, nil).reason != "" {
-		return true
+		return !s.looselyNamed(ctx, t, req, rel)
 	}
 	check := s.movieTitleCheck(ctx, t, req)
 	return check != nil && check(rel)
@@ -106,9 +107,66 @@ func movieNameMatches(info core.ReleaseInfo, t *core.Title, req core.SearchReque
 	if releaseparse.TitleMatches(info, req.Title) || releaseparse.TitleMatches(info, t.Title) {
 		return true
 	}
-	names := expectedTitlesFor(t, req)
-	stripped, hasLanguage := releaseparse.StripTrailingLanguage(info.Title)
-	return slices.ContainsFunc(names, func(want string) bool {
-		return releaseparse.TitleMatches(info, want) || (hasLanguage && releaseparse.TitlesMatch(stripped, want))
-	}) || (hasLanguage && releaseparse.TitlesMatch(stripped, t.Title))
+	return slices.ContainsFunc(append(expectedTitlesFor(t, req), t.Title), func(want string) bool {
+		return slices.ContainsFunc(releaseparse.FilmTitles(info.Title), func(title string) bool { return releaseparse.TitlesMatch(title, want) })
+	})
+}
+
+// otherFilmsTTL is how long an answer about other films of a name is kept.
+const otherFilmsTTL = 10 * time.Minute
+
+type otherFilmQuestion struct {
+	wanted core.RatingKey
+	name   string
+	year   int
+}
+
+type otherFilmAnswer struct {
+	known bool
+	until time.Time
+}
+
+// looselyNamed reports a copy of a new film whose name or year fits only loosely, when
+// the catalogue answers that no other film has them. Without an answer it isn't this
+// film: playing another one is worse than not finding this one. For older films names
+// and years are compared exactly.
+func (s *Service) looselyNamed(ctx context.Context, t *core.Title, req core.SearchRequest, rel core.Release) bool {
+	if s.otherFilmNamed == nil || t == nil || t.Type != core.TypeMovie || req.ManualQuery != "" || t.Key.Kind() != core.KindMovie ||
+		releasepolicy.MoviePublicationFor(t, s.now()).DoubtOver || !releasepolicy.LooselyFits(t, rel) {
+		return false
+	}
+	info := rel.Info
+	if info.Title == "" {
+		info = releaseparse.Parse(rel.Name)
+	}
+	q, now := otherFilmQuestion{t.Key, info.Title, info.Year}, s.now()
+	s.bgMu.Lock()
+	a, ok := s.otherFilms[q]
+	s.bgMu.Unlock()
+	if ok && now.Before(a.until) {
+		return !a.known
+	}
+	if !core.KeepWork(ctx) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, movieTitleLookupBudget)
+		defer cancel()
+	}
+	other, err := s.otherFilmNamed(ctx, q.wanted, q.name, q.year)
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	for old, a := range s.otherFilms {
+		if !now.Before(a.until) {
+			delete(s.otherFilms, old)
+		}
+	}
+	if s.otherFilms == nil {
+		s.otherFilms = map[otherFilmQuestion]otherFilmAnswer{}
+	}
+	if len(s.otherFilms) < 1024 {
+		s.otherFilms[q] = otherFilmAnswer{other, now.Add(otherFilmsTTL)}
+	}
+	return !other
 }

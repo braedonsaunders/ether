@@ -401,6 +401,7 @@ func TestLegacyHomeReleaseRefreshClassifiesTVAndTheatricalMovies(t *testing.T) {
 func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	ctx := t.Context()
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	started := now
 	cinema := `"release_date":"2026-12-15","release_dates":{"results":[{"iso_3166_1":"US","release_dates":[{"type":3,"release_date":"2026-12-15T00:00:00Z"}]}]}`
 	client := &releaseClient{details: map[int64]*tmdb.MovieDetails{
 		1: releaseDetail(t, `{"id":1,"title":"Cinema",`+cinema+`}`),
@@ -457,6 +458,21 @@ func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	}
 	if got, err := c.CachedTitle(ctx, core.MovieKey(1)); err != nil || got.HomeVideoReleased.IsZero() {
 		t.Fatalf("new home date not stored: %+v, %v", got, err)
+	}
+
+	// After a start each film is asked once more on the same day.
+	asked = client.calls
+	read(1)
+	if client.calls != asked {
+		t.Fatal("asked again on the same day")
+	}
+	now = now.Add(time.Hour)
+	c.startedAt = now.Unix()
+	for range 3 {
+		read(1)
+	}
+	if client.calls != asked+1 || !now.After(started) {
+		t.Fatalf("asked %d times after a start, want once", client.calls-asked)
 	}
 }
 
@@ -540,5 +556,37 @@ func TestFilmNamesakes(t *testing.T) {
 	}
 	if want := []core.RatingKey{core.MovieKey(3), core.MovieKey(2)}; !slices.Equal(keys, want) {
 		t.Errorf("films of the same name %v, want %v", keys, want)
+	}
+}
+
+// The question about other films of a name is answered for a remake, too.
+func TestOtherFilmNamed(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, film := range map[int64]struct {
+		title string
+		year  int
+	}{1: {"The Baker and the Thief", 2026}, 2: {"The Baker and the Thief", 2023}, 3: {"Beneath the Harbour", 2026}} {
+		title := core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: film.title, Year: film.year, Released: time.Date(film.year, 3, 1, 0, 0, 0, 0, time.UTC)}
+		if err := c.UpsertTitle(t.Context(), title, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		year  int
+		other bool
+	}{
+		{"The Baker and the Thief", 2024, true}, {"The.Baker.and.the.Thief", 2023, true}, {"The Baker and the Thief", 2026, false},
+		{"Beneath the Harbour", 2026, true}, {"Beneath the Harbour", 2020, false},
+	} {
+		if got, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), tc.name, tc.year); err != nil || got != tc.other {
+			t.Errorf("%s %d: %v, %v, want %v", tc.name, tc.year, got, err, tc.other)
+		}
+	}
+	if _, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "", 2026); err == nil {
+		t.Error("an answer without a name")
 	}
 }

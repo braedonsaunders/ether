@@ -137,6 +137,7 @@ type Service struct {
 	startedAt            time.Time                    // of the first cycle; guarded by runMu
 	filmsRejudged        bool                         // guarded by runMu
 	refusalsAsked        bool                         // guarded by runMu
+	filmsInReview        bool                         // guarded by runMu
 	filmsReviewed        map[core.RatingKey]time.Time // when a film may be judged again; guarded by runMu
 	filmChecks           map[core.RatingKey]int       // copies checked outside the allowance in this cycle; guarded by runMu
 	snapMu               sync.RWMutex
@@ -532,6 +533,7 @@ func (s *Service) withReleaseDates(ctx context.Context, t *core.Title, now time.
 	return s.readReleaseDates(ctx, t)
 }
 
+// readReleaseDates asks for a film's dates again, as often as the catalogue allows.
 func (s *Service) readReleaseDates(ctx context.Context, t *core.Title) *core.Title {
 	c, ok := s.d.Catalog.(interface {
 		ReadReleaseDates(context.Context, core.RatingKey) (*core.Title, error)
@@ -759,7 +761,6 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	gp := input.gatePolicy
 	gateExclude := ""
 	if s.hasGateTable && gp != "" {
-		gateExclude = " AND NOT " + store.AvailabilityGateVisibleSQL("release.rating_key")
 		if cfg.Verify {
 			gateExclude = " AND NOT (EXISTS (SELECT 1 FROM availability_gate ago WHERE ago.rating_key=release.rating_key AND ago.closed=0 AND ago.source_id<>'" +
 				searchEvidenceSource + "' LIMIT 1 OFFSET 0) AND " + store.AvailabilityGateNotClosedSQL("release.rating_key") + ")"
@@ -925,6 +926,11 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			continue
 		}
 		film := q.key.Kind() == core.KindMovie
+		if _, reviewed := s.filmsReviewed[q.key]; film && s.filmsInReview && !reviewed && !s.isGateOpen(parent, gp, q.key) {
+			// All its copies are judged together first, and TMDB is asked if nothing
+			// speaks for them. One copy judged alone would wait for a day.
+			continue
+		}
 		gateOpen := s.isGateOpenFor(parent, gp, q.key, cfg.Verify || film)
 		titleChecked := gateOpen || (fresh[q.key] && !s.hasGateTable)
 		olderGeneration := f.Generation != q.generation
