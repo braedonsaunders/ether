@@ -49,10 +49,13 @@ CREATE INDEX stats_recovered_cancels_by_start ON stats_plays(started) WHERE reco
 	// watched time as a stalled start. Plays of apps that never tell a
 	// position look the same, so old plays stay as they were recorded.
 	store.Register("stats", 37, "")
-	// Take the mark back in databases of those betas, except where the play
-	// buffered. It reads every play, so it runs after the server listens.
-	store.Register("stats", 38, store.BackfillPending(legacyStallsBackfill))
+	store.Register("stats", 38, "")
+	// A beta that has begun it finishes it.
 	store.RegisterBackfill(legacyStallsBackfill, "stats", 38, legacyStallsChunk, legacyStallsChunk)
+	// Take the mark back in databases of those betas. It reads every play, so
+	// it runs after the server listens.
+	store.Register("stats", 47, store.BackfillPending(markedStallsBackfill))
+	store.RegisterBackfill(markedStallsBackfill, "stats", 47, markedStallsChunk, markedStallsChunk)
 	store.Register("stats", 35, `ALTER TABLE stats_plays ADD COLUMN transcode_node_id TEXT NOT NULL DEFAULT '';`)
 	store.Register("stats", 1, `
 CREATE TABLE stats_plays (id TEXT PRIMARY KEY,user_id INTEGER NOT NULL,rating_key INTEGER NOT NULL,username TEXT NOT NULL,title TEXT NOT NULL,platform TEXT NOT NULL,device TEXT NOT NULL,decision TEXT NOT NULL,started INTEGER NOT NULL,updated INTEGER NOT NULL,ended INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,watched_ms INTEGER NOT NULL DEFAULT 0,duration_ms INTEGER NOT NULL DEFAULT 0,completed INTEGER NOT NULL DEFAULT 0,failovers INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',timeline INTEGER NOT NULL DEFAULT 0,timeline_state TEXT NOT NULL DEFAULT '');
@@ -1832,6 +1835,23 @@ func (s *Service) dailyKinds(ctx context.Context, out *Summary, where string, ar
 const legacyStallsBackfill = "stats_legacy_stalls_backfill"
 
 func legacyStallsChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	return unmarkStalls(ctx, tx, cursor, `buffer_ms<3000`)
+}
+
+const markedStallsBackfill = "stats_marked_stalls_backfill"
+
+// stallsJudgedSince is when Ether began to judge a stalled start while it
+// plays (2026-12-15 10:51:43 UTC). The mark on a play that had ended by then
+// comes from the upgrade. A later play may have been judged, and keeps it.
+const stallsJudgedSince = 1797331903
+
+func markedStallsChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	return unmarkStalls(ctx, tx, cursor, `attempt_ms IS NULL AND ended<>0 AND ended<?`, stallsJudgedSince)
+}
+
+// unmarkStalls takes the mark of a stalled start from the next range of plays
+// that match where.
+func unmarkStalls(ctx context.Context, tx *sql.Tx, cursor, where string, args ...any) (string, bool, error) {
 	r, err := store.NextKeyRange(ctx, tx, "stats_plays", "p", "id", cursor, 2000)
 	if err != nil {
 		return "", false, err
@@ -1840,7 +1860,7 @@ func legacyStallsChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, 
 		attempt_outcome='{"state":"succeeded","stage":"playback"}'
 		WHERE id IN (SELECT p.id FROM stats_plays p WHERE `+r.Where+`)
 		AND error='`+stalledPictureReason+`' AND attempt_outcome LIKE '%"code":"`+stalledPictureCode+`"%'
-		AND buffer_ms<3000`, r.Args...)
+		AND `+where, append(r.Args, args...)...)
 	if err != nil {
 		return "", false, err
 	}

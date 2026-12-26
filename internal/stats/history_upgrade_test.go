@@ -210,7 +210,7 @@ func TestUpgradeLeavesOldPlaysWithoutAPositionAlone(t *testing.T) {
 		return out
 	}
 	before := recorded()
-	exec(`DELETE FROM schema_migrations WHERE component='stats' AND version IN (37,38) OR component='` + legacyStallsBackfill + `'`)
+	exec(`DELETE FROM schema_migrations WHERE component='stats' AND version IN (37,38,47) OR component IN ('` + legacyStallsBackfill + `','` + markedStallsBackfill + `')`)
 	if err := store.Migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
@@ -235,6 +235,51 @@ func TestUpgradeLeavesOldPlaysWithoutAPositionAlone(t *testing.T) {
 	}
 	if len(plays) != 3 || report.Plays != 3 || report.WatchedMS != 0 {
 		t.Fatalf("History shows %d plays, the report %d with %d ms watched, want 3, 3 and 0", len(plays), report.Plays, report.WatchedMS)
+	}
+}
+
+// The upgrade to the betas marked old plays as stalled. The mark goes from
+// every play that ended before Ether judged that itself, and from no other.
+func TestUpgradeTakesTheMarksOfTheBetasBack(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	const mark = `{"state":"failed","code":"picture_stalled_at_start","stage":"playback","detail":"The picture never moved past the start"}`
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plays := []struct {
+		id, problem, outcome string
+		ended, buffered      int64
+		keeps                bool
+	}{
+		{"old", stalledPictureReason, mark, stallsJudgedSince - 86400, 0, false},
+		{"old-buffered", stalledPictureReason, mark, stallsJudgedSince - 1, 9000, false},
+		{"judged", stalledPictureReason, mark, stallsJudgedSince, 9000, true},
+		{"other-failure", "The file is gone", `{"state":"failed","stage":"playback","detail":"The file is gone"}`, stallsJudgedSince - 1, 0, true},
+	}
+	for _, play := range plays {
+		exec(`INSERT INTO stats_plays(id,user_id,rating_key,username,title,platform,device,decision,started,updated,ended,
+			bytes,measured,played,pictured,start_failed,buffer_ms,error,attempt_outcome)
+			VALUES(?,1,1,'viewer','Title','tv','TV','directplay',?,?,?,1000,1,1,1,1,?,?,?)`,
+			play.id, play.ended-60, play.ended, play.ended, play.buffered, play.problem, play.outcome)
+	}
+	exec(`DELETE FROM schema_migrations WHERE component='stats' AND version=47 OR component='` + markedStallsBackfill + `'`)
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, play := range plays {
+		var problem, outcome string
+		var failed int
+		if err := db.QueryRowContext(ctx, `SELECT error,attempt_outcome,start_failed FROM stats_plays WHERE id=?`, play.id).Scan(&problem, &outcome, &failed); err != nil {
+			t.Fatal(err)
+		}
+		if play.keeps && (problem != play.problem || outcome != play.outcome || failed != 1) ||
+			!play.keeps && (problem != "" || outcome != `{"state":"succeeded","stage":"playback"}` || failed != 0) {
+			t.Errorf("%s: error %q, outcome %s, failed %d", play.id, problem, outcome, failed)
+		}
 	}
 }
 
