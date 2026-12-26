@@ -206,7 +206,11 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 		providerAdult := raw.Adult
 		if !providerAdult && adultCheck != nil {
 			for _, st := range streams {
-				if adultCheck.TargetsAdult(ctx, st.URL) {
+				adult, err := adultCheck.TargetsAdult(ctx, st.URL)
+				if err != nil {
+					return livetv.Fetched{}, fmt.Errorf("plugin %s: check adult status for %s: %w", k.pluginID, rawID, err)
+				}
+				if adult {
 					providerAdult = true
 					break
 				}

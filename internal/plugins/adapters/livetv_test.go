@@ -970,7 +970,8 @@ func TestLiveTVExcludedCatalogPrunedOnSetGrantsDisableAndRemove(t *testing.T) {
 }
 
 type countingAdapterSealer struct {
-	opens atomic.Int64
+	opens        atomic.Int64
+	failNextOpen atomic.Bool
 }
 
 func (c *countingAdapterSealer) SealField(plain string, context ...string) (string, error) {
@@ -980,6 +981,9 @@ func (c *countingAdapterSealer) SealField(plain string, context ...string) (stri
 func (c *countingAdapterSealer) OpenField(stored string, context ...string) (string, bool, error) {
 	if len(context) > 0 && context[0] == "livetv_excluded_catalog" {
 		c.opens.Add(1)
+		if c.failNextOpen.CompareAndSwap(true, false) {
+			return "", false, errors.New("transient excluded catalog read failure")
+		}
 	}
 	if !strings.HasPrefix(stored, "sealed:") {
 		return "", false, errors.New("not sealed")
@@ -1183,4 +1187,176 @@ func TestLiveTVPluginFetchOpensExcludedCatalogOnceForManyRefs(t *testing.T) {
 	if got := sealer2.opens.Load(); got != 1 {
 		t.Fatalf("expected excluded catalog opened exactly once across 60 channels / 70 refs, got %d", got)
 	}
+}
+
+func TestLiveTVPluginFetchReadErrorPreservesPreviousChannelsAndAdultMarks(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	sealer := &countingAdapterSealer{}
+	tv, err := livetv.New(livetv.Options{DB: db, Sealer: sealer, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tv.Close() })
+	rt := &listChannelFakeRuntime{routes: map[string]func(plugins.Request) (plugins.Response, error){}}
+	mgr, err := plugins.New(plugins.Deps{
+		DB:       db,
+		Registry: extend.New(),
+		Tools:    tools.NewCatalogue(),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		IsLeader: func() bool { return true },
+		Now:      func() time.Time { return now },
+		Backends: plugins.Backends{
+			LiveTVPruneExcludedCatalogs: tv.PrunePluginExcludedCatalogs,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.RegisterRuntime("hosted", func(_ plugins.Installed) (plugins.Runtime, error) { return rt, nil })
+	adapters.Attach(mgr, nil, nil, tv)
+
+	man, err := json.Marshal(map[string]any{
+		"id":      "community.live-events",
+		"version": "1.0.0",
+		"name":    "Live Events",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "livetv_source",
+			"summary":      "Events",
+			"capabilities": []string{"livetv_channels"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions":  map[string]any{"livetv": "read"},
+			"contributes": map[string]any{
+				"channels": map[string]any{"refresh": "6h", "test": true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := mgr.PreviewInstall(ctx, plugins.Source{Kind: "studio", Manifest: man, Files: map[string][]byte{"plugin.js": []byte("// err-preserve")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const srcID = "iptv-err-preserve"
+	includeAdult := true
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{srcID},
+		LiveTVIncludeAdult:    &includeAdult,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	playlist := strings.Join([]string{
+		"#EXTM3U",
+		`#EXTINF:-1 tvg-id="s1" group-title="Sports",Sports 1`,
+		"http://provider.example/live/1.ts",
+		`#EXTINF:-1 tvg-id="p1" group-title="PPV Events",PPV Main`,
+		"http://provider.example/ppv/1.ts",
+		`#EXTINF:-1 tvg-id="a1" group-title="Adult PPV",Late Channel`,
+		"http://provider.example/adult/1.ts",
+	}, "\n")
+	if _, err := tv.ImportSource(ctx, livetv.Source{
+		ID:            srcID,
+		Name:          "IPTV Preserve",
+		ExcludeGroups: []string{"PPV Events", "Adult PPV"},
+		Playlist:      playlist,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := tv.PluginSourceChannels(ctx, srcID, true, true, livetv.PluginChannelsOptions{IncludeExcluded: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ppvRef, adultRef string
+	for _, ch := range page.Channels {
+		if ch.Name == "PPV Main" {
+			ppvRef = ch.StreamRef
+		}
+		if ch.Name == "Late Channel" {
+			adultRef = ch.StreamRef
+		}
+	}
+	if ppvRef == "" || adultRef == "" {
+		t.Fatalf("expected both excluded refs, got %+v", page.Channels)
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"channels": []map[string]any{
+			{"id": "ev-ppv", "name": "PPV Main", "group": "Live Events", "streams": []map[string]any{{"id": "s-ppv", "url": ppvRef}}, "programmes": []map[string]any{}},
+			{"id": "ev-late", "name": "Late Channel", "group": "Live Events", "streams": []map[string]any{{"id": "s-late", "url": adultRef}}, "programmes": []map[string]any{}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.routes["/ether/channels.json"] = func(_ plugins.Request) (plugins.Response, error) {
+		return plugins.Response{Status: 200, Body: payload}, nil
+	}
+
+	pluginKind := extend.PluginID(rec.ID, "channels")
+	pluginSrc, err := tv.ImportSource(ctx, livetv.Source{
+		ID:   "plugin-err-preserve",
+		Name: "Plugin Preserve",
+		Kind: pluginKind,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMarks := func(svc *livetv.Service, label string) {
+		t.Helper()
+		chs, err := svc.SourceChannels(ctx, pluginSrc.ID)
+		if err != nil {
+			t.Fatalf("%s: SourceChannels: %v", label, err)
+		}
+		if len(chs) != 2 {
+			t.Fatalf("%s: expected 2 channels, got %d", label, len(chs))
+		}
+		got := map[string]bool{}
+		for _, ch := range chs {
+			got[ch.Name] = ch.ProviderAdult
+		}
+		if got["PPV Main"] || !got["Late Channel"] {
+			t.Fatalf("%s: unexpected ProviderAdult marks: %+v", label, got)
+		}
+	}
+	checkMarks(tv, "initial")
+
+	// Fresh Service on same DB whose first excluded catalog open fails:
+	// Fetch must fail and leave previously imported channels and marks intact.
+	sealer2 := &countingAdapterSealer{}
+	sealer2.failNextOpen.Store(true)
+	tv2, err := livetv.New(livetv.Options{DB: db, Sealer: sealer2, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tv2.Close() })
+	adapters.Attach(mgr, nil, nil, tv2)
+
+	if _, err := tv2.ImportSource(ctx, livetv.Source{
+		ID:   pluginSrc.ID,
+		Name: "Plugin Preserve",
+		Kind: pluginKind,
+	}); err == nil {
+		t.Fatal("expected ImportSource to fail when excluded catalog open fails during Fetch")
+	}
+	checkMarks(tv2, "after failed fetch")
+
+	// Subsequent fetch succeeds and keeps the exact same marks.
+	if _, err := tv2.ImportSource(ctx, livetv.Source{
+		ID:   pluginSrc.ID,
+		Name: "Plugin Preserve",
+		Kind: pluginKind,
+	}); err != nil {
+		t.Fatalf("expected retry ImportSource to succeed, got %v", err)
+	}
+	checkMarks(tv2, "after retry fetch")
 }

@@ -293,8 +293,8 @@ func TestExcludedCatalogAdultGroupAndNameBlockedForAgeLimitedViewer(t *testing.T
 		if !ex.Adult {
 			t.Fatalf("expected Adult=true on %+v", ex)
 		}
-		if !s.LiveTVRefTargetsAdult(ctx, ex.StreamRef) {
-			t.Fatalf("expected LiveTVRefTargetsAdult=true for %s", ex.StreamRef)
+		if adult, err := s.LiveTVRefTargetsAdult(ctx, ex.StreamRef); err != nil || !adult {
+			t.Fatalf("expected LiveTVRefTargetsAdult=(true, nil) for %s, got (%v, %v)", ex.StreamRef, adult, err)
 		}
 		// Denied when includeAdult is off.
 		includeAdult.Store(false)
@@ -581,12 +581,16 @@ func TestExcludedCatalogSharesSingleConnectionLimit(t *testing.T) {
 
 type countingExcludedSealer struct {
 	testExcludedSealer
-	opens atomic.Int64
+	opens        atomic.Int64
+	failNextOpen atomic.Bool
 }
 
 func (c *countingExcludedSealer) OpenField(stored string, context ...string) (string, bool, error) {
 	if len(context) > 0 && context[0] == "livetv_excluded_catalog" {
 		c.opens.Add(1)
+		if c.failNextOpen.CompareAndSwap(true, false) {
+			return "", false, errors.New("transient excluded catalog open failure")
+		}
 	}
 	return c.testExcludedSealer.OpenField(stored, context...)
 }
@@ -855,5 +859,70 @@ func TestExcludedCatalogOnDemandFetchSurvivesFirstCallerCancel(t *testing.T) {
 	}
 	if n := excludedCatalogRowCount(t, s, src.ID); n != 1 {
 		t.Fatalf("expected 1 excluded catalog row saved, got %d", n)
+	}
+}
+
+func TestLiveTVRefAdultCheckerNotFoundVsError(t *testing.T) {
+	ctx := context.Background()
+	sealer := &countingExcludedSealer{}
+	s := testService(t, Options{Sealer: sealer})
+	s.SetPluginLiveTVExcludedNeed(func(context.Context, string) (bool, error) { return true, nil })
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool, bool) {
+		return pluginID == "community.live-events" && sourceID == "src-chk", true, true
+	})
+
+	playlist := strings.Join([]string{
+		"#EXTM3U",
+		`#EXTINF:-1 tvg-id="s1" group-title="Sports",Sports One`,
+		"http://provider.example/live/1.ts",
+		`#EXTINF:-1 tvg-id="a1" group-title="Adult PPV",Adult Channel`,
+		"http://provider.example/adult/1.ts",
+	}, "\n")
+	src, err := s.ImportSource(ctx, Source{
+		ID:            "src-chk",
+		Name:          "Provider Check",
+		ExcludeGroups: []string{"Adult PPV"},
+		Playlist:      playlist,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.PluginSourceChannels(ctx, src.ID, true, true, PluginChannelsOptions{IncludeExcluded: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adultRef string
+	for _, ch := range page.Channels {
+		if ch.Excluded {
+			adultRef = ch.StreamRef
+		}
+	}
+	if adultRef == "" {
+		t.Fatalf("expected excluded adult channel, got %+v", page.Channels)
+	}
+
+	// Not-found source, channel, and excluded ref stay (false, nil).
+	checker := s.NewLiveTVRefAdultChecker()
+	for _, ref := range []string{
+		"livetv-ref://missing-src/xt:1",
+		FormatLiveTVRefURL(src.ID, "ch:missing"),
+		FormatLiveTVRefURL(src.ID, "xt:999999"),
+	} {
+		adult, err := checker.TargetsAdult(ctx, ref)
+		if err != nil || adult {
+			t.Fatalf("TargetsAdult(%q) = (%v, %v), want (false, nil)", ref, adult, err)
+		}
+	}
+
+	// Transient open error must return (false, err) and NOT be cached.
+	freshChecker := s.NewLiveTVRefAdultChecker()
+	s.invalidateExcludedCatalogCache(src.ID)
+	sealer.failNextOpen.Store(true)
+	if adult, err := freshChecker.TargetsAdult(ctx, adultRef); err == nil || adult {
+		t.Fatalf("expected (false, err) on transient open failure, got (%v, %v)", adult, err)
+	}
+	adult, err := freshChecker.TargetsAdult(ctx, adultRef)
+	if err != nil || !adult {
+		t.Fatalf("expected retry on same checker to succeed with (true, nil), got (%v, %v)", adult, err)
 	}
 }
