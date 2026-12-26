@@ -216,3 +216,38 @@ func TestHomeUnderWayLacksWhatWasTakenAway(t *testing.T) {
 		}
 	}
 }
+
+// During an upgrade no new Home is whole for a long time. After a change of a setting, a
+// library or an account an unfinished one takes the place of the last whole one, or every
+// opening would have one built again.
+func TestUnfinishedHomeIsKeptAfterAChange(t *testing.T) {
+	for name, change := range map[string]func(*frontend.PageFreshness){
+		"a library":            func(f *frontend.PageFreshness) { f.LibraryRights++ },
+		"another account":      func(f *frontend.PageFreshness) { f.AccountAccess++ },
+		"somebody's limits":    func(f *frontend.PageFreshness) { f.Safety++ },
+		"a setting":            func(f *frontend.PageFreshness) { f.Config++ },
+		"how titles are shown": func(f *frontend.PageFreshness) { f.HomeLook++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHomeBuildFixture(t)
+				defer h.srv.Close()
+				h.fresh.HomeLook = 1
+				if name == "a setting" {
+					h.fresh.HomeLook = 0
+				}
+				h.takes = 100 * time.Millisecond
+				h.get(t, 15*time.Second)
+				change(&h.fresh)
+				h.lacks.Store(true)
+				h.get(t, 15*time.Second)
+				time.Sleep(time.Second)
+				for range 3 {
+					if got, took := h.get(t, 15*time.Second); got == 0 || took != 0 || h.builds.Load() != 2 {
+						t.Errorf("build %d is shown after %s and %d builds", got, took, h.builds.Load())
+					}
+				}
+			})
+		})
+	}
+}

@@ -794,7 +794,9 @@ func (s *Server) keepHome(ctx context.Context, e *homeEntry) (no string) {
 	}
 	c := s.homeCache()
 	// An unfinished screen never takes the place of a whole one that can still
-	// be shown.
+	// be shown. After a change to a setting, an account or a library it does: the whole
+	// one would be checked, and a new one built, at every opening until one is whole
+	// again, and during an upgrade that takes hours.
 	var whole *homeEntry
 	if e.partial {
 		c.mu.Lock()
@@ -802,7 +804,8 @@ func (s *Server) keepHome(ctx context.Context, e *homeEntry) (no string) {
 		c.mu.Unlock()
 		if whole != nil {
 			use, no := whole.use(ctx, e.hard, s.now())
-			if no != "" || use.wait > homeBriefPatience && !whole.saved || whole.oldLayout() || whole.partial || whole.outcome != homeComplete || time.Since(whole.builtAt) > homeUnchecked {
+			changed := whole.hard.access != e.hard.access || slices.Contains(changedHomeInputs(whole.hard, e.hard, false), "settings")
+			if no != "" || (changed || use.wait > homeBriefPatience) && !whole.saved || whole.oldLayout() || whole.partial || whole.outcome != homeComplete || time.Since(whole.builtAt) > homeUnchecked {
 				whole = nil
 			}
 		}
