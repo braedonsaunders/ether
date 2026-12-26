@@ -22,7 +22,7 @@ func (c *Catalog) playedEpisodesFrom() string {
 		WHERE w.user_id=? AND w.view_count>0 AND `
 	}
 	// Keep the viewer's watch rows as SQLite's outer loop.
-	return ` FROM state_watch w CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t ON t.key=e.show_key
+	return ` FROM state_watch w CROSS JOIN ` + sqliteEpisodeHistoryTitles + `
 		WHERE w.user_id=? AND w.view_count>0 AND e.key=w.rating_key AND `
 }
 

@@ -598,7 +598,7 @@ func (c *Catalog) CountStoredEpisodes(ctx context.Context, show core.Filter) (in
 				return 0, err
 			}
 			var total int
-			err = store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*)`+resumableEpisodesFrom+where, append([]any{uid}, args...), &total)
+			err = store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*)`+c.resumableEpisodesFrom()+where, append([]any{uid}, args...), &total)
 			return total, err
 		}
 		if watchedOnly(*g) {
@@ -775,7 +775,7 @@ func (c *Catalog) boundedEpisodeCount(ctx context.Context, show core.Filter) (in
 			if err != nil {
 				return 0, err
 			}
-			return countItemMatches(ctx, c.metadataReader(ctx), resumableEpisodesFrom+where, append([]any{uid}, args...))
+			return countItemMatches(ctx, c.metadataReader(ctx), c.resumableEpisodesFrom()+where, append([]any{uid}, args...))
 		}
 		if watchedOnly(*g) {
 			show.Group = nil
@@ -1180,7 +1180,7 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 		if q.SortLastViewed {
 			cols += ", w.last_viewed_at"
 		}
-		query := `SELECT ` + cols + resumableEpisodesFrom + where + ` ORDER BY ` + order + ` LIMIT ? OFFSET ?`
+		query := `SELECT ` + cols + c.resumableEpisodesFrom() + where + ` ORDER BY ` + order + ` LIMIT ? OFFSET ?`
 		if q.SortLastViewed {
 			items, err = c.queryHistoryTitles(ctx, true, query, args...)
 		} else {
@@ -1336,8 +1336,13 @@ func (c *Catalog) episodeOrderIndexName(q core.BrowseQuery) string {
 	return episodeParentOrderIndex(q.Filter, index)
 }
 
-const resumableEpisodesFrom = ` FROM state_watch w CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t
+// resumableEpisodesFrom starts from the viewer's watch rows. SQLite is held to the key of
+// each episode, as in sqliteEpisodeHistoryTitles.
+func (c *Catalog) resumableEpisodesFrom() string {
+	byKey := c.ratingKeyPageHint()
+	return ` FROM state_watch w CROSS JOIN catalog_titles e` + byKey + ` CROSS JOIN catalog_titles t` + byKey + `
  WHERE w.user_id=? AND w.view_offset_ns>0 AND e.key=w.rating_key AND t.key=e.show_key AND `
+}
 
 // Find the positive resume predicate in the conjunction built for an Items
 // listing. Driving from that viewer's resume rows also bounds the count.
