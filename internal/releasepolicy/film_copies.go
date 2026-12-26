@@ -21,8 +21,14 @@ const (
 	CopyCinema  CopyUse = "profile" // recorded in a cinema: plays if the owner's profile allows it
 )
 
-// AnotherFilm is the reason of a copy whose name is not the film's.
-const AnotherFilm = "another film"
+const (
+	// AnotherFilm is the reason of a copy whose name is not the film's.
+	AnotherFilm = "another film"
+	// TooSoon is the reason of a copy from the film's first days in cinemas.
+	TooSoon = "posted too soon after the cinema start"
+	// SharedName is the reason of a copy that fits another film of this name as well.
+	SharedName = "another film has the same name"
+)
 
 // Shows reports that a copy like this shows that the film can be watched at home.
 func (u CopyUse) Shows() bool { return u == CopyPlays || u == CopyBehind }
@@ -55,6 +61,9 @@ type FilmRule struct {
 	Early time.Duration
 	// Apart is how far apart two groups post when they have it from two sources.
 	Apart time.Duration
+	// NoDatesNoCinema takes a film for which TMDB lists no cinema release for one
+	// that never was in cinemas, also when it lists nothing else.
+	NoDatesNoCinema bool
 }
 
 // DefaultFilmRule: no film comes home regularly within two weeks, and what is made
@@ -65,11 +74,18 @@ var DefaultFilmRule = FilmRule{Early: 14 * 24 * time.Hour, Apart: 12 * time.Hour
 // decides by names, posting times and what was read from the files. Whether this
 // server can have a copy and the owner's profile wants it is asked elsewhere.
 func (rule FilmRule) Judge(t *core.Title, copies []FilmCopy, now time.Time) FilmJudgement {
+	return rule.JudgeAmong(t, nil, copies, now)
+}
+
+// JudgeAmong also knows the other films of the same name and nearly the same year. A
+// copy that is more likely another film's, or could be either's, doesn't show this one.
+func (rule FilmRule) JudgeAmong(t *core.Title, namesakes []core.Title, copies []FilmCopy, now time.Time) FilmJudgement {
 	out := FilmJudgement{Reason: "no real copy", Copies: make([]CopyJudgement, len(copies))}
 	p := MoviePublicationFor(t, now)
 	facts := make([]copyFacts, len(copies))
 	for i, c := range copies {
 		facts[i] = p.copyFacts(t, c)
+		facts[i].unsure = facts[i].refused == "" && !facts[i].own && !belongsTo(t, namesakes, c, now)
 	}
 	// The same release posted again counts from its first time.
 	first := map[string]time.Time{}
@@ -79,14 +95,15 @@ func (rule FilmRule) Judge(t *core.Title, copies []FilmCopy, now time.Time) Film
 		}
 	}
 	early := p.Start.Add(rule.Early)
-	if p.NeverInCinemas {
-		early = time.Time{}
+	apart := rule.Apart
+	if p.OnlyAtHome || rule.NoDatesNoCinema && p.NeverInCinemas {
+		early, apart = time.Time{}, 0
 	}
 	for i := range facts {
 		facts[i].posted = first[facts[i].name]
 		facts[i].early = facts[i].posted.IsZero() || facts[i].posted.Before(early)
 	}
-	groups, services := rule.independent(facts), serviceGroups(facts)
+	groups, services := independent(facts, apart), serviceGroups(facts)
 	for i, f := range facts {
 		use, reason := p.judge(f, groups, services)
 		out.Copies[i] = CopyJudgement{use, reason}
@@ -102,7 +119,9 @@ type copyFacts struct {
 	refused          string
 	own              bool // the owner's own file
 	home, cinema     bool // named as made from a home release, or in a cinema
+	disc             bool
 	service, burned  bool // names a streaming service, or burned-in subtitles
+	unsure           bool // may be another film of the same name
 	looksRight, lies bool // the file fits the film and its name, or can't be it
 	early            bool // posted in the first days in cinemas, or nobody knows when
 	posted           time.Time
@@ -119,6 +138,7 @@ func (p MoviePublication) copyFacts(t *core.Title, c FilmCopy) copyFacts {
 	f := copyFacts{
 		own: r.GrantedLocalFile(), posted: c.Posted, size: r.Size,
 		name: strings.Join(releaseparse.Tokens(r.Name), " "), group: strings.ToLower(info.Group),
+		disc: info.Source == core.SourceBluRay || info.Source == core.SourceRemux || info.Source == core.SourceDVD,
 		home: IsHomeVideoSource(info.Source), cinema: info.Source == core.SourceCam,
 		service: releaseparse.NamesHomeService(r.Name, info.Group), burned: info.HardSubbed || releaseparse.HardSubbed(r.Name),
 	}
@@ -146,7 +166,7 @@ func fitsFilm(t *core.Title, r core.Release, info core.ReleaseInfo) bool {
 	if r.OwnerMatch {
 		return true
 	}
-	if matched, conflict := releaseparse.CompareTitleIDs(r.TitleIDs, t.IDs); matched || conflict {
+	if matched, conflict := releaseparse.CompareTitleIDs(r.ReportedTitleIDs(), t.IDs); matched || conflict {
 		return matched
 	}
 	names := append([]string{t.OriginalTitle, t.EnglishTitle}, t.AlternativeTitles...)
@@ -171,7 +191,7 @@ func lookAt(t *core.Title, info core.ReleaseInfo, media *core.MediaInfo) (right,
 
 // independent counts the groups that have a home copy from different sources, as
 // far as posting times and sizes tell.
-func (rule FilmRule) independent(facts []copyFacts) int {
+func independent(facts []copyFacts, apart time.Duration) int {
 	type group struct {
 		first   time.Time
 		service bool
@@ -179,7 +199,7 @@ func (rule FilmRule) independent(facts []copyFacts) int {
 	}
 	groups := map[string]*group{}
 	for _, f := range facts {
-		if f.refused != "" || f.own || !f.home || f.lies || f.early || f.group == "" {
+		if f.refused != "" || f.own || f.unsure || !f.home || f.lies || f.early || f.group == "" {
 			continue
 		}
 		g := groups[f.group]
@@ -208,7 +228,7 @@ func (rule FilmRule) independent(facts []copyFacts) int {
 	for _, name := range names {
 		g := groups[name]
 		if !slices.ContainsFunc(g.sizes, func(size int64) bool { return sizes[size] }) &&
-			(count == 0 || g.service || g.first.Sub(last) >= rule.Apart) {
+			(count == 0 || g.service || g.first.Sub(last) >= apart) {
 			count, last = count+1, g.first
 		}
 		for _, size := range g.sizes {
@@ -222,7 +242,7 @@ func (rule FilmRule) independent(facts []copyFacts) int {
 func serviceGroups(facts []copyFacts) int {
 	groups, sizes := map[string]bool{}, map[int64]bool{}
 	for _, f := range facts {
-		if f.refused == "" && !f.own && f.home && f.service && !f.lies && f.group != "" && !f.posted.IsZero() && !groups[f.group] && !sizes[f.size] {
+		if f.refused == "" && !f.own && !f.unsure && f.home && f.service && !f.lies && f.group != "" && !f.posted.IsZero() && !groups[f.group] && !sizes[f.size] {
 			groups[f.group] = true
 			if f.size > 0 {
 				sizes[f.size] = true
@@ -240,11 +260,14 @@ func (p MoviePublication) judge(f copyFacts, groups, services int) (CopyUse, str
 		return CopyRefused, f.refused
 	case f.cinema:
 		return CopyCinema, "recorded in a cinema"
+	case f.unsure:
+		return CopyDoubted, SharedName
 	case p.Start.IsZero() && p.HomeCutoff.IsZero():
 		return CopyPlays, "the film has no dates to judge it by"
 	case f.lies:
 		return CopyRefused, PostedBeforeHomeRelease
-	case p.OutAtHome && (f.posted.IsZero() || !f.posted.Before(p.HomeCutoff)):
+	case p.OutAtHome && (f.posted.IsZero() || !f.posted.Before(p.HomeCutoff)),
+		f.disc && !p.HomeCutoff.IsZero() && !f.posted.IsZero() && !f.early && !f.posted.Before(p.HomeCutoff.Add(homeReleaseGrace-discGrace)):
 		return CopyPlays, "out at home"
 	case p.HomeCutoff.IsZero() && f.home && !f.posted.IsZero() && !f.posted.Before(p.Start.Add(recentCinemaWindow)):
 		return CopyPlays, "posted a month after the cinema start"
@@ -258,14 +281,14 @@ func (p MoviePublication) judge(f copyFacts, groups, services int) (CopyUse, str
 		return CopyPlays, "independent groups have it"
 	case f.home && !f.early && f.looksRight:
 		return CopyPlays, "the file fits the film and its name"
-	case p.DoubtOver, p.LateSettled && !f.early:
+	case p.DoubtOver, p.LateSettled && (!f.early || f.posted.IsZero()):
 		return CopyBehind, "out for long by now"
 	case !f.home:
 		return CopyDoubted, "names no source"
 	case f.posted.IsZero():
 		return CopyDoubted, "nobody knows when it was posted"
 	case f.early:
-		return CopyDoubted, "posted too soon after the cinema start"
+		return CopyDoubted, TooSoon
 	}
 	return CopyDoubted, "the only copy of its kind"
 }

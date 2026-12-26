@@ -138,6 +138,59 @@ LIMIT %d`, pred, namesakeMaxRows), args...)
 	return false, nil
 }
 
+// FilmNamesakes returns the other films known by one of a film's names from the same
+// year or one beside it, with their dates. Release names can mean any of them.
+func (c *Catalog) FilmNamesakes(ctx context.Context, t *core.Title) ([]core.Title, error) {
+	if t == nil || t.Type != core.TypeMovie || t.Year <= 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	args := []any{}
+	for _, name := range append([]string{t.Title, t.OriginalTitle, t.EnglishTitle}, t.AlternativeTitles...) {
+		if norm := releaseparse.NormalizeTitle(name); norm != "" && !seen[norm] {
+			seen[norm] = true
+			args = append(args, norm)
+		}
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	names := placeholders(len(args))
+	args = append(args, t.Year-1, t.Year+1, int64(t.Key), namesakeMaxRows)
+	rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT other.key,other.popularity FROM catalog_release_names n JOIN catalog_titles other ON other.key=n.key
+ WHERE n.name IN (`+names+`) AND other.type='movie' AND other.adult=0 AND other.year>=? AND other.year<=? AND other.key<>? ORDER BY other.popularity DESC,other.key LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		var popularity float64
+		if err := rows.Scan(&key, &popularity); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Title, 0, len(keys))
+	for _, key := range keys {
+		other, err := c.CachedTitle(ctx, key)
+		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		out = append(out, *other)
+	}
+	return out, nil
+}
+
 // EpisodeNamesakeRuntimes lists the runtimes of the same-numbered episode in
 // other shows that share this episode's show name, such as a 1993 OVA and the
 // 2012 series of the same name. Shows match by case-insensitive title or

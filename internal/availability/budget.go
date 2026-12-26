@@ -69,7 +69,8 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 				return s.spendUnused(ctx, "grabs", n, int64(live.Grabs))
 			}
 			if waiting, _ := ctx.Value(waitingTitleKey{}).(bool); waiting {
-				return s.spendUnused(ctx, "title_grabs", n, waitingTitleGrabs)
+				// Not spread over the day, but never beyond the owner's limit.
+				return s.spendUnused(ctx, "grabs", n, int64(live.Grabs))
 			}
 			grabMu.Lock()
 			defer grabMu.Unlock()

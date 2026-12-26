@@ -18,7 +18,7 @@ import (
 func TestStickyGateInvariants(t *testing.T) {
 	x := setup(t)
 	ctx := context.Background()
-	r := resolver.New(nil, nil, nil, x.c, resolver.Options{})
+	r := resolver.New(nil, nil, nil, x.c, resolver.Options{Now: func() time.Time { return x.now }})
 	defer r.Close()
 	x.s.d.Validator = suitabilityValidator{x.v, r}
 
@@ -89,8 +89,8 @@ func TestStickyGateInvariants(t *testing.T) {
 	// 1. Movie with no evidence stays hidden.
 	noEv := upsertMovie(1, "Silent Horizon", x.now.Add(-5*24*time.Hour), x.now.Add(-24*time.Hour), true)
 	// Pre-digital-date movies (future digital date & theatrical-only unknown digital date).
-	preHealth := upsertMovie(2, "Alpha Orbit", x.now.Add(-5*24*time.Hour), x.now.Add(14*24*time.Hour), true)
-	preDebrid := upsertMovie(3, "Bravo Signal", x.now.Add(-5*24*time.Hour), x.now.Add(14*24*time.Hour), true)
+	preHealth := upsertMovie(2, "Alpha Orbit", x.now.Add(-20*24*time.Hour), x.now.Add(14*24*time.Hour), true)
+	preDebrid := upsertMovie(3, "Bravo Signal", x.now.Add(-20*24*time.Hour), x.now.Add(14*24*time.Hour), true)
 	prePlay := upsertMovie(4, "Charlie Harbor", x.now.Add(-5*24*time.Hour), time.Time{}, true)
 	postDate := upsertMovie(5, "Delta Echo", x.now.Add(-20*24*time.Hour), x.now.Add(-2*time.Hour), true)
 
@@ -100,7 +100,7 @@ func TestStickyGateInvariants(t *testing.T) {
 
 	// 2. Unverified pre-date match stays hidden and queues background verification.
 	if err := x.s.remember(ctx, x.f.sources[0], preHealth, core.Release{
-		ID: "rel-pre-health", Name: "Alpha.Orbit.2026.1080p.WEB-DL", Indexer: "Fake", Size: 6 << 30,
+		ID: "rel-pre-health", Name: "Alpha.Orbit.2026.1080p.AMZN.WEB-DL", PubDate: x.now.Add(-time.Hour), Indexer: "Fake", Size: 6 << 30,
 	}, x.s.policy()); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestStickyGateInvariants(t *testing.T) {
 	x.f.sources = append(x.f.sources, torrentFeed)
 	// Re-open preHealth under the expanded feed topology, or verify preDebrid under it.
 	if err := x.s.remember(ctx, torrentFeed, preDebrid, core.Release{
-		ID: "rel-pre-debrid", Name: "Bravo.Signal.2026.1080p.WEB-DL", Indexer: "Tor", Protocol: core.ProtocolTorrent, InfoHash: "deadbeef", Size: 6 << 30,
+		ID: "rel-pre-debrid", Name: "Bravo.Signal.2026.1080p.AMZN.WEB-DL", PubDate: x.now.Add(-time.Hour), Indexer: "Tor", Protocol: core.ProtocolTorrent, InfoHash: "deadbeef", Size: 6 << 30,
 	}, x.s.policy()); err != nil {
 		t.Fatal(err)
 	}

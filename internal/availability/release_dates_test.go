@@ -21,6 +21,9 @@ func (c *datedCatalog) ReadReleaseDates(ctx context.Context, key core.RatingKey)
 	c.asked++
 	title := c.titles[key]
 	title.HomeReleaseChecked, title.TheatricalReleaseKnown = true, c.theatrical
+	if !c.theatrical {
+		title.NoCinemaRelease, title.HomeVideoReleased = true, title.Released.AddDate(0, 0, 20)
+	}
 	c.titles[key] = title
 	return &title, nil
 }
@@ -427,5 +430,62 @@ func TestOldRefusalsAreAskedAgainOnce(t *testing.T) {
 	}
 	if err := x.s.Cycle(t.Context()); err != nil || !x.s.refusalsAsked {
 		t.Fatalf("still asking for old refusals: %v", err)
+	}
+}
+
+// Both rechecks of an update can meet a film that was judged again and opened in
+// between. The second leaves it, and an older server still shows what is marked.
+func TestUpdateStepsMeetAFilmThatWasOpenedBetween(t *testing.T) {
+	ctx, db := t.Context(), store.OpenTest(t)
+	key, now := int64(core.MovieKey(1)), time.Now().Unix()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO catalog_titles(key,type,title,released_ts) VALUES(?,'movie','Film',?)`, key, now-7*86400)
+	exec(`INSERT INTO catalog_home_release(key,checked,theatrical) VALUES(?,1,1)`, key)
+	exec(`INSERT INTO availability_releases(id,rating_key,source_id,generation,payload,title,name,protocol,first_seen,last_seen,first_verified,verified_at,policy,state,reason,next_check,priority,policy_digest)
+ VALUES('a',?,1,'g','{}','Film','Film','torrent',?,?,?,?,'p','verified','Cached by a configured debrid provider',0,0,'')`, key, now, now, now, now)
+	open := func() {
+		exec(`INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES('p',?,1,?,?,0)`, key, now, now)
+	}
+	open()
+	d := store.DialectOf(db)
+	for i, step := range []store.BackfillChunk{torrentFileEvidenceChunk(d), moviePublicationChunk(d), moviePublicationChunk(d)} {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := step(ctx, tx, ""); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		var visible bool
+		if err := db.QueryRowContext(ctx, "SELECT "+store.AvailabilityGateVisibleSQL("?"), key, "another policy", key).Scan(&visible); err != nil || !visible {
+			t.Fatalf("hidden after step %d: %v", i, err)
+		}
+		if i == 0 {
+			open()
+		}
+	}
+}
+
+// A real copy that the owner's profile refuses leaves the mark that the film is out,
+// and so does a group that is forgotten.
+func TestMarkOfAFilmStays(t *testing.T) {
+	x, key := filmFixture(t, "harbor.lights.2026.web.h264-grpd")
+	if _, err := insertHomeReleaseSources(t.Context(), x.s.db, []core.RatingKey{key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	marked := map[core.RatingKey]bool{}
+	if x.s.acceptObservedHomeReleases(t.Context(), []core.RatingKey{key}, marked); !marked[key] {
+		t.Error("the mark is gone")
 	}
 }

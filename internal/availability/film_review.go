@@ -23,10 +23,6 @@ const (
 	// realFilmChecks is how many copies of one film are checked in one go outside
 	// the daily allowance.
 	realFilmChecks = 3
-	// waitingTitleGrabs is how many downloads of an index file a day the checks of
-	// titles that aren't shown yet may use. Beyond it a real copy shows its title
-	// and is checked within the ordinary allowance.
-	waitingTitleGrabs = 60
 )
 
 // waitingTitleKey marks the check of a title that isn't shown before it.
@@ -80,6 +76,17 @@ func (s *Service) FilmCopies(ctx context.Context, t *core.Title) []core.Release 
 	return out
 }
 
+// FilmShown reports a film that is shown because a copy was found.
+func (s *Service) FilmShown(ctx context.Context, key core.RatingKey) bool {
+	input := s.discoverySnapshot()
+	if input.availability.ModeFor(hiddenMovies) == config.ModeDigital {
+		marked := map[core.RatingKey]bool{}
+		s.acceptObservedHomeReleases(ctx, []core.RatingKey{key}, marked)
+		return marked[key]
+	}
+	return s.visibleGateKeys(ctx, input.gatePolicy, []core.RatingKey{key})[key]
+}
+
 // askRefusalsAgain makes refusals of an earlier version due, a part per cycle. A
 // refusal given since the start is asked again a day later than any older one, so
 // each is asked once.
@@ -124,7 +131,7 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 		query += ` AND NOT ` + store.AvailabilityGateVisibleSQL("release.rating_key")
 		args = append(args, input.gatePolicy)
 	}
-	rows, err := s.db.QueryContext(ctx, query+` GROUP BY rating_key ORDER BY MAX(priority) DESC,rating_key LIMIT 1000`, args...)
+	rows, err := s.db.QueryContext(ctx, query+` GROUP BY rating_key ORDER BY MAX(priority) DESC,rating_key`, args...)
 	if err != nil {
 		return err
 	}
@@ -134,13 +141,13 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 		}
 	}
 	var keys []core.RatingKey
-	for rows.Next() {
+	for len(keys) < filmReviewBatch && rows.Next() {
 		var key core.RatingKey
 		if err := rows.Scan(&key); err != nil {
 			rows.Close()
 			return err
 		}
-		if _, rests := s.filmsReviewed[key]; !rests && len(keys) < filmReviewBatch {
+		if _, rests := s.filmsReviewed[key]; !rests {
 			keys = append(keys, key)
 		}
 	}
@@ -206,7 +213,7 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 	}
 	defer finish()
 	next := input.now.Add(24 * time.Hour).Unix()
-	real, refused := false, false
+	real := false
 	for i, v := range verdicts {
 		c := saved[i]
 		if v.Reason == "" {
@@ -218,8 +225,6 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 		state := "policy"
 		if v.Reason == "" {
 			state = "observed"
-		} else {
-			refused = true
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE availability_releases SET state=?,reason=?,verified_at=0,policy=?,next_check=?
  WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=? AND next_check<=?`,
@@ -228,21 +233,12 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 		}
 	}
 	changed := false
-	switch {
-	case real && !releasepolicy.MoviePublicationFor(t, input.now).DatesUnknown:
+	if real && !releasepolicy.MoviePublicationFor(t, input.now).DatesUnknown {
 		added, err := insertHomeReleaseSources(ctx, tx, []core.RatingKey{key})
 		if err != nil {
 			return err
 		}
 		changed = added > 0
-	case !real && refused:
-		// A mark of an earlier version that rested on copies like these.
-		res, err := tx.ExecContext(ctx, `DELETE FROM catalog_home_release_sources WHERE key=?`, int64(key))
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		changed = n > 0
 	}
 	if err := tx.Commit(); err != nil {
 		return err
