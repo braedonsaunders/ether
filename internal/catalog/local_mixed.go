@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // AllowsLocalTitleRanks reports whether catalogue rules can use the complete
@@ -34,6 +35,23 @@ func (c *Catalog) CachedAdmittedLocalTitles(ctx context.Context, keys []core.Rat
 func (c *Catalog) LocalLibraryTitles(ctx context.Context, f core.Filter, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 	if len(keys) == 0 || localLibrarySource(f) == "" {
 		return map[core.RatingKey]core.Title{}, nil
+	}
+	if f.Type == core.TypeMovie || f.Type == core.TypeShow {
+		// Every page asks this for all its titles, and an own folder mostly
+		// holds none of them. The members answer from their key alone; only
+		// theirs are read from the catalogue.
+		where, args := c.keyMembership("key", false, keys)
+		members, err := querySourceMembers(ctx, c.metadataReader(ctx), `SELECT key,source_id FROM libraries_catalogue_members WHERE source_id=? AND `+where,
+			append([]any{localLibrarySource(f)}, args...)...)
+		if err != nil {
+			return nil, err
+		}
+		if keys = keys[:0:0]; len(members) == 0 {
+			return map[core.RatingKey]core.Title{}, nil
+		}
+		for _, member := range members {
+			keys = append(keys, member.key)
+		}
 	}
 	f.IncludeKeys = keys
 	matched, err := c.matchTitleKeys(ctx, c.metadataReader(ctx), f)
@@ -103,6 +121,85 @@ func (c *Catalog) localSearchMemberships(ctx context.Context, query string, sour
 		return c.localSearchKeyMemberships(ctx, sources, keys, scores)
 	}
 	return hits, nil
+}
+
+// localSourceFew is how many own titles are read by their keys to see whether
+// one of them has the name. More are looked up from the matches of the whole
+// catalogue.
+const localSourceFew = 2000
+
+// LocalSourcesNamed returns those of sources, libraries of own files, that hold
+// a title a browse of the library with this query would list. A search asks it
+// once and leaves the other libraries out, so an own folder with a few films
+// costs nothing on a large catalogue.
+func (c *Catalog) LocalSourcesNamed(ctx context.Context, sources []string, query string) (map[string]bool, error) {
+	named := make(map[string]bool)
+	if len(sources) == 0 || query == "" {
+		return named, nil
+	}
+	reader := c.metadataReader(ctx)
+	sourceArgs := make([]any, len(sources))
+	for i, source := range sources {
+		sourceArgs[i] = source
+	}
+	in := "source_id IN (" + placeholders(len(sources)) + ")"
+	members, err := querySourceMembers(ctx, reader, `SELECT key,source_id FROM libraries_catalogue_members WHERE `+in+` LIMIT ?`,
+		append(slices.Clone(sourceArgs), localSourceFew+1)...)
+	if err != nil || len(members) == 0 {
+		return named, err
+	}
+	dialect, folded := store.DialectOf(c.db), c.pgSearchReady.Load()
+	if len(members) > localSourceFew {
+		match, args := c.titleMatch("t.", query)
+		rows, err := querySourceMembers(ctx, reader, `SELECT DISTINCT 0,m.source_id FROM catalog_titles t
+			JOIN libraries_catalogue_members m ON m.key=t.key WHERE m.`+in+` AND `+match, append(sourceArgs, args...)...)
+		for _, row := range rows {
+			named[row.source] = true
+		}
+		return named, err
+	}
+	keys := make([]core.RatingKey, len(members))
+	for i, member := range members {
+		keys[i] = member.key
+	}
+	where, args := c.keyMembership("t.key", false, uniqueRatingKeys(keys))
+	match, matchArgs := titleMatchRow(dialect, "t.", query, folded)
+	rows, err := querySourceMembers(ctx, reader, `SELECT t.key,'' FROM catalog_titles t WHERE `+where+` AND `+match, append(args, matchArgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	hits := make(map[core.RatingKey]bool, len(rows))
+	for _, row := range rows {
+		hits[row.key] = true
+	}
+	for _, member := range members {
+		if hits[member.key] {
+			named[member.source] = true
+		}
+	}
+	return named, nil
+}
+
+type sourceMember struct {
+	key    core.RatingKey
+	source string
+}
+
+func querySourceMembers(ctx context.Context, reader Queryer, query string, args ...any) ([]sourceMember, error) {
+	rows, err := reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []sourceMember
+	for rows.Next() {
+		var member sourceMember
+		if err := rows.Scan(&member.key, &member.source); err != nil {
+			return nil, err
+		}
+		out = append(out, member)
+	}
+	return out, rows.Err()
 }
 
 func (c *Catalog) localSearchNameKeys(ctx context.Context, query string, limit int, movieOnly bool) ([]core.RatingKey, map[core.RatingKey]float64, error) {
