@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // On-disk layout (all under the cache root):
@@ -89,17 +90,21 @@ func parseSegName(name string) (int, bool) {
 	return n, true
 }
 
-// writeSegmentTemp writes header+data to a new temp file in dir and returns
+// writeTemp writes header+data to a new temp file in dir and returns
 // its path. The caller renames it into place.
-func writeSegmentTemp(dir string, seg int, head, data []byte) (string, error) {
+func (c *Cache) writeTemp(dir string, seg int, head, data []byte) (string, error) {
+	began := time.Now()
 	f, err := os.CreateTemp(dir, segName(seg)+".*"+tmpExt)
+	c.noteDisk(diskCreate, began)
 	if err != nil {
 		return "", err
 	}
+	began = time.Now()
 	err = writeSegmentParts(f, head, data)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	c.noteDisk(diskWrite, began)
 	if err != nil {
 		_ = os.Remove(f.Name())
 		return "", err

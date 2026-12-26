@@ -90,7 +90,8 @@ type Cache struct {
 
 	segmentLocks keyLocks[segmentKey]
 	writers      chan struct{} // maxWriters places
-	beforeRename func(string)  // tests: runs while a writer holds its segment's lock
+	times        diskTimes
+	beforeRename func(string) // tests: runs while a writer holds its segment's lock
 
 	mu                 sync.Mutex // guards everything below up to saveMu
 	closed             bool
@@ -356,7 +357,9 @@ func (c *Cache) GetContext(ctx context.Context, releaseID string, segment int) (
 	c.mu.Unlock()
 
 	path := filepath.Join(r.dir, segName(segment))
+	reading := time.Now()
 	data, err := readSegment(path, size)
+	c.noteDisk(diskRead, reading)
 	if ctx.Err() != nil {
 		return nil, false
 	}
@@ -646,11 +649,11 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 			return fmt.Errorf("segcache: put %q segment %d: %w", releaseID, segment, err)
 		}
 	}
-	tmp, err := writeSegmentTemp(r.dir, segment, head, data)
+	tmp, err := c.writeTemp(r.dir, segment, head, data)
 	if errors.Is(err, fs.ErrNotExist) {
 		// The release directory was removed behind our back; recreate it once.
 		if err = c.ensureReleaseDir(r, true); err == nil {
-			tmp, err = writeSegmentTemp(r.dir, segment, head, data)
+			tmp, err = c.writeTemp(r.dir, segment, head, data)
 		}
 	}
 	if err != nil {
@@ -663,7 +666,10 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 	if c.beforeRename != nil {
 		c.beforeRename(releaseID)
 	}
-	if err := os.Rename(tmp, final); err != nil {
+	renaming := time.Now()
+	err = os.Rename(tmp, final)
+	c.noteDisk(diskRename, renaming)
+	if err != nil {
 		st.Unlock()
 		_ = os.Remove(tmp)
 		return fmt.Errorf("segcache: put %q segment %d: rename: %w", releaseID, segment, err)
@@ -1878,7 +1884,9 @@ func (c *Cache) deleteFiles(victims []*entry, fromPending bool) error {
 		gone := readded
 		if !readded {
 			path := filepath.Join(e.rel.dir, segName(e.seg))
+			deleting := time.Now()
 			err := os.Remove(path)
+			c.noteDisk(diskDelete, deleting)
 			gone = err == nil || errors.Is(err, fs.ErrNotExist)
 			if !gone {
 				errs = append(errs, err)
@@ -2105,7 +2113,9 @@ func (c *Cache) inspectLocked(ctx context.Context, id string, seg int) *release 
 	c.mu.Unlock()
 	dir := filepath.Join(c.dataDir, releaseDirRel(id))
 	path := filepath.Join(dir, segName(seg))
+	looking := time.Now()
 	info, corrupt := inspectSegment(ctx, id, dir, path)
+	c.noteDisk(diskLook, looking)
 	var history experience
 	if info != nil && loadHistory && ctx.Err() == nil {
 		history = c.storedExperience(dir)

@@ -1184,6 +1184,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	for {
 		var c chunk
 		var ok bool
+		asked := time.Now()
 		if trackInput {
 			select {
 			case c, ok = <-ch:
@@ -1224,6 +1225,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				g.sess.speedMu.Lock()
 				g.sess.clientWrites.add(int64(k), elapsed, now)
 				g.sess.speedMu.Unlock()
+				m.noteDelivery(g, k, writeAt.Sub(asked), elapsed)
 			}
 			if trackInput {
 				if k > 0 {

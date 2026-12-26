@@ -517,6 +517,7 @@ type session struct {
 	deliverySlowChecks slowSpeedChecks
 	speed              speedTracker
 	clientWrites       speedTracker
+	deliveryTimes      deliveryTimes // for the log
 	delivery           deliveryTracker
 	genSince           time.Time     // when the current generation started serving
 	graceUntil         time.Time     // slow-source checks are ignored before this
