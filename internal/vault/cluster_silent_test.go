@@ -62,6 +62,22 @@ func TestASilentServerIsAskedOnce(t *testing.T) {
 					}
 				}
 			}
+			if tc.asked == 1 { // whoever had no time left says nothing about the other server
+				s.silent["b"] = time.Time{}
+				late, cancel := context.WithCancel(ctx)
+				answer := s.peer
+				s.peer = func(ctx context.Context, id string, k Key, b []byte) ([]byte, error) {
+					cancel()
+					return answer(ctx, id, k, b)
+				}
+				_, _ = s.Get(late, keys[0])
+				if asked--; s.rests("b") {
+					t.Fatal("left alone because the asker had no time")
+				}
+				s.peer = answer
+				_, _ = s.Get(ctx, keys[0])
+				asked--
+			}
 			if asked != tc.asked {
 				t.Fatalf("asked %d times, want %d", asked, tc.asked)
 			}

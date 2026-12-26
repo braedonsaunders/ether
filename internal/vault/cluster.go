@@ -221,6 +221,7 @@ func (s *clusteredStore) Get(ctx context.Context, k Key) (*Record, error) {
 	if !errors.Is(err, ErrPayloadMissing) || s.peer == nil || s.node == nil {
 		return r, err
 	}
+	asked := ctx
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	holders, e := s.Holders(ctx, k)
@@ -232,7 +233,7 @@ func (s *clusteredStore) Get(ctx context.Context, k Key) (*Record, error) {
 			continue
 		}
 		frame, e := s.peer(ctx, id, k, nil)
-		if errors.Is(e, ErrPeerSilent) || errors.Is(e, context.DeadlineExceeded) {
+		if asked.Err() == nil && (errors.Is(e, ErrPeerSilent) || errors.Is(e, context.DeadlineExceeded)) {
 			s.mu.Lock()
 			s.silent[id] = time.Now().Add(peerRest)
 			s.mu.Unlock()
