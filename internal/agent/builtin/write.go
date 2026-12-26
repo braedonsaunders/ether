@@ -395,9 +395,12 @@ func writeTools(d Deps) []tools.Tool {
 					return tools.Result{}, tools.Userf("scores must set 1 to 64 formats")
 				}
 				scores := map[string]int{}
-				for id, v := range raw {
-					f, ok := v.(float64)
-					if !ok || f != float64(int(f)) || f < -1e9 || f > 1e9 || len(id) == 0 || len(id) > 200 {
+				for id := range raw {
+					if len(id) == 0 || len(id) > 200 {
+						return tools.Result{}, tools.Userf("score for %q must be a whole number", id)
+					}
+					f, ok, err := num(raw, id)
+					if err != nil || !ok || f != float64(int(f)) || f < -1e9 || f > 1e9 {
 						return tools.Result{}, tools.Userf("score for %q must be a whole number", id)
 					}
 					scores[id] = int(f)

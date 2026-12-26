@@ -67,8 +67,8 @@ func webTools() []tools.Tool {
 					return tools.Result{}, err
 				}
 				limit := 12000
-				if v, ok := in["maxChars"].(float64); ok && v >= 500 && v <= 40000 {
-					limit = int(v)
+				if f, ok, err := num(in, "maxChars"); err == nil && ok && f == float64(int(f)) && f >= 500 && f <= 40000 {
+					limit = int(f)
 				}
 				return webFetch(ctx, raw, limit)
 			},
