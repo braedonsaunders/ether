@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"context"
 	"io"
 	"sync"
 	"testing"
@@ -179,6 +180,35 @@ func TestAStoredFilmOnADiskThatNoLongerAnswers(t *testing.T) {
 	})
 }
 
+// A trial whose reader leaves at once says nothing about the disk. One that has no
+// answer in time does, also when the fetch beside it came first and ended it.
+func TestATrialWhoseReaderLeavesBeginsNoRest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			took time.Duration
+			left bool
+			rest bool
+		}{{10 * time.Millisecond, true, false}, {10 * time.Millisecond, false, true}, {time.Second, true, true}} {
+			d := newDiskWait(func() {})
+			d.noteWait(diskWaitSum, 0, diskStep)
+			time.Sleep(diskRest)
+			ctx, cancel := context.WithCancel(t.Context())
+			d.begin(func() bool { return true })
+			d.read(ctx, true, true, func() *segData {
+				time.Sleep(tc.took)
+				if tc.left {
+					cancel()
+				}
+				return nil
+			})
+			cancel()
+			if d.rests() != tc.rest || !d.aside() {
+				t.Errorf("%+v: rests %v, left alone %v", tc, d.rests(), d.aside())
+			}
+		}
+	})
+}
+
 // The index knows without the disk that a piece isn't stored. While somebody plays a
 // new film, such answers neither hide a disk that hangs nor end its rest.
 func TestWhatIsNotStoredIsNoAnswerOfTheDisk(t *testing.T) {
@@ -187,7 +217,7 @@ func TestWhatIsNotStoredIsNoAnswerOfTheDisk(t *testing.T) {
 			d := newDiskWait(func() {})
 			_, _, answered, _ := d.begin(func() bool { return true })
 			for range 100 {
-				d.read(false, false, func() (seg *segData) {
+				d.read(t.Context(), false, false, func() (seg *segData) {
 					time.Sleep(10 * time.Millisecond)
 					if brings {
 						seg = &segData{}
@@ -206,7 +236,7 @@ func TestWhatIsNotStoredIsNoAnswerOfTheDisk(t *testing.T) {
 				if _, ask, _, _ := d.begin(func() bool { return true }); !ask {
 					t.Fatal("not asked again")
 				}
-				d.read(true, true, func() *segData { return seg })
+				d.read(t.Context(), true, true, func() *segData { return seg })
 				if d.aside() != (seg == nil) {
 					t.Errorf("answer %v: left alone %v", seg != nil, d.aside())
 				}

@@ -108,7 +108,7 @@ func (d *diskWait) begin(mayBeStored func() bool) (wait, ask bool, answered int6
 
 // read runs one read of the disk. Many at once are no sign of a disk that hangs:
 // one counts as hanging only when it has no answer for a while.
-func (d *diskWait) read(asked, stored bool, run func() *segData) *segData {
+func (d *diskWait) read(ctx context.Context, asked, stored bool, run func() *segData) *segData {
 	began, ended, counted := time.Now(), false, false
 	late := time.AfterFunc(diskHangs, func() {
 		d.mu.Lock()
@@ -137,9 +137,9 @@ func (d *diskWait) read(asked, stored bool, run func() *segData) *segData {
 	switch {
 	case well:
 		d.until, d.left = time.Time{}, make(chan struct{})
-	case asked && (stored || !quick):
+	case asked && (!quick || stored && ctx.Err() == nil):
 		d.rest()
-	} // else it only wasn't there: the next one is asked for
+	} // else it only wasn't there, or its reader left: the next one is asked for
 	d.mu.Unlock()
 	if well {
 		d.wake()
@@ -215,7 +215,7 @@ func (e *Engine) storedSegment(ctx context.Context, pf *postedFile, i, global in
 	e.wg.Add(1) // run holds one: Close isn't waiting yet
 	go func() {
 		defer e.wg.Done()
-		answer <- e.disk.read(ask, sure, func() *segData { return e.readStored(ctx, pf, i, global, fo) })
+		answer <- e.disk.read(ctx, ask, sure, func() *segData { return e.readStored(ctx, pf, i, global, fo) })
 	}()
 	if ask {
 		return nil, true, answer
