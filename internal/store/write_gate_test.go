@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -140,6 +142,57 @@ func TestWriteGateMaintenanceQueuesBackgroundWriter(t *testing.T) {
 	if wait := g.queueWaitLocked(); wait != writeGateWait {
 		t.Fatalf("queue wait after maintenance = %v, want %v", wait, writeGateWait)
 	}
+}
+
+// What a person saves waits longer than any other write before it is refused, and
+// the answer tells them so without words of the database.
+func TestPersonSaveWaitsLonger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, 1)}
+		ctx := t.Context()
+		if err := g.acquire(ctx); err != nil {
+			t.Fatal(err)
+		}
+		type answer struct {
+			who  string
+			err  error
+			wait time.Duration
+		}
+		answers := make(chan answer, 3)
+		wait := func(who string, ctx context.Context) {
+			go func() {
+				began := time.Now()
+				err := g.acquire(ctx)
+				answers <- answer{who, err, time.Since(began)}
+				if err == nil {
+					g.release()
+				}
+			}()
+			synctest.Wait()
+		}
+		wait("person", WithPersonSave(ctx))
+		wait("other", ctx)
+		if got := <-answers; got.who != "other" || !IsWriteContention(got.err) || got.wait != writeGateWait {
+			t.Fatalf("first answer: %+v", got)
+		}
+		time.Sleep(15 * time.Second)
+		g.release()
+		if got := <-answers; got.who != "person" || got.err != nil {
+			t.Fatalf("a save after 25 s: %+v", got)
+		}
+		if err := g.acquire(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wait("person", WithPersonSave(ctx))
+		got := <-answers
+		if got.wait != personSaveWait || !IsWriteContention(got.err) || !IsWriteContention(errors.New("save: "+got.err.Error())) {
+			t.Fatalf("a save that is never written: %+v", got)
+		}
+		if text := got.err.Error(); strings.Contains(text, "database") || strings.Contains(text, "locked") {
+			t.Errorf("a person reads %q", text)
+		}
+		g.release()
+	})
 }
 
 func TestBackgroundWriteHonorsContext(t *testing.T) {

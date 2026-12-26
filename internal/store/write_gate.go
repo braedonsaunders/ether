@@ -261,7 +261,19 @@ func (g *writeGate) endMaintenance() {
 // way SQLite would have.
 const writeGateWait = 10 * time.Second
 
-var errWriteGateTimeout = errors.New("database is locked (waited 10s for this process's other writer)")
+// personSaveWait is how long what somebody saved waits (WithPersonSave): longer than
+// anything is known to hold the writer. They would rather wait than do it again.
+const personSaveWait = 30 * time.Second
+
+type personSaveKey struct{}
+
+// WithPersonSave marks a request that saves what somebody has entered.
+func WithPersonSave(ctx context.Context) context.Context {
+	return context.WithValue(ctx, personSaveKey{}, true)
+}
+
+// errWriteGateTimeout is shown to whoever saved something: many answers carry it.
+var errWriteGateTimeout = errors.New("Ether is still busy saving something else. This was not saved, please try again")
 
 // IsWriteContention recognises writer contention and deadlines for callers
 // whose operation is already scoped to a write.
@@ -313,7 +325,7 @@ func IsDatabaseWriteContention(err error) bool {
 		return errors.Is(err, errWriterWait) || IsDatabaseWriteContention(e.Unwrap())
 	}
 	msg := err.Error()
-	return err == errWriteGateTimeout || strings.Contains(msg, "database is locked") || strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "SQLITE_LOCKED")
+	return err == errWriteGateTimeout || strings.Contains(msg, errWriteGateTimeout.Error()) || strings.Contains(msg, "database is locked") || strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "SQLITE_LOCKED")
 }
 
 func writerWaitError(err error) error {
@@ -729,6 +741,9 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 	g.watchGivingTurnLocked()
 	prior, priorStart := g.holder, g.started
 	wait := g.queueWaitLocked()
+	if g.limit == 0 && ctx.Value(personSaveKey{}) != nil {
+		wait = max(wait, personSaveWait)
+	}
 	behindBuild := g.holderIndexBuild
 	interrupt := g.pauseForeground
 	g.mu.Unlock()

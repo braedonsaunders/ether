@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/safety"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
 
@@ -22,7 +23,8 @@ func (a *App) publishPolicyConfig() error {
 	}
 	viewerpolicy.RulesInputs(in, pol.MovieRules)
 	viewerpolicy.RulesInputs(in, pol.ShowRules)
-	return viewerpolicy.PublishConfig(context.Background(), a.db, in)
+	// It belongs to a setting that somebody saves, and has no request of its own.
+	return viewerpolicy.PublishConfig(store.WithPersonSave(context.Background()), a.db, in)
 }
 
 // rebuildPolicyInputs replaces the viewer-policy inputs from durable state at
