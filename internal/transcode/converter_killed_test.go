@@ -98,17 +98,87 @@ func TestAKilledConverterStartsAgainOnTheSameCopy(t *testing.T) {
 			if starts, given := fr.startCount(), gaveUp.Load(); starts != 3 || given != 0 {
 				t.Errorf("%d starts, and the copy was given up %d times", starts, given)
 			}
-			m.mu.Lock()
-			aside := len(m.hwFailed)
-			m.mu.Unlock()
-			if now := argValue(fr.lastStart(), "-c:v"); now != card || aside != 0 {
+			if now, aside := argValue(fr.lastStart(), "-c:v"), cardsAside(m); now != card || aside != 0 {
 				t.Errorf("the card was changed: %s, then %s, %d set aside", card, now, aside)
 			}
 
 			kill()
-			waitFor(t, "the third kill in a row counts", func() bool {
-				return gaveUp.Load() > 0 || argValue(fr.lastStart(), "-c:v") != card
-			})
+			waitFor(t, "the third kill in a row counts", func() bool { return gaveUp.Load() > 0 })
+			if aside := cardsAside(m); aside != 0 {
+				t.Errorf("three kills set %d cards aside", aside)
+			}
+		})
+	}
+}
+
+// cardsAside counts the cards that nobody's film may use for now, by either of the two
+// places that keep them.
+func cardsAside(m *Manager) int {
+	m.mu.Lock()
+	aside := len(m.hwFailed)
+	gate, card := m.hardwareGateLocked(), m.currentHardware().hw
+	m.mu.Unlock()
+	if gate.coolingDown(card) {
+		aside++
+	}
+	return aside
+}
+
+// A channel's converter has its own way back. A kill leaves its card alone, too.
+func TestAKilledChannelLeavesTheCardAlone(t *testing.T) {
+	killed := diedOf(t, "KILL", false)
+	fr := newFakeRunner()
+	m := newTestManager(t, fr, config.Transcode{HWAccel: "auto"}, WithBuffering(time.Hour, 0, 0))
+	req := transcodeRequest(t, "channel")
+	req.LiveInput, req.Info.Duration = true, 0
+	s := startSession(t, m, req)
+	if code := get(t, s, 0).Code; code != http.StatusOK {
+		t.Fatalf("the first segment: %d", code)
+	}
+	card := argValue(fr.lastStart(), "-c:v")
+	if card == "libx264" {
+		t.Fatal("the channel isn't on the card")
+	}
+	fr.mu.Lock()
+	p := fr.procs[len(fr.procs)-1]
+	fr.mu.Unlock()
+	p.fate = killed
+	p.Stop()
+	waitFor(t, "a new converter for the channel", func() bool { return fr.startCount() > 1 })
+	if now, aside := argValue(fr.lastStart(), "-c:v"), cardsAside(m); now != card || aside != 0 {
+		t.Errorf("the card was changed: %s, then %s, %d set aside", card, now, aside)
+	}
+}
+
+// The pieces of a measured archive and of a relayed copy can't be begun again at a
+// segment. A killed converter of theirs goes the old way: the film never repeats a scene.
+func TestAKilledConverterDoesNotRepeatAScene(t *testing.T) {
+	killed := diedOf(t, "KILL", false)
+	for name, tc := range map[string]struct {
+		mark   func(*Session)
+		starts int
+	}{
+		"a film":             {func(*Session) {}, 2},
+		"a measured archive": {func(s *Session) { s.measuredArchive = true }, 1},
+		"a relayed copy":     {func(s *Session) { s.cur.spec.RelayCopyStream = true }, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeRunner()
+			fr.segGate = make(chan struct{}, 10)
+			m := newTestManager(t, fr, config.Transcode{HWAccel: "none"}, WithBuffering(time.Hour, 0, 0))
+			s := startSession(t, m, transcodeRequest(t, "once"))
+			fr.segGate <- struct{}{}
+			if code := get(t, s, 0).Code; code != http.StatusOK {
+				t.Fatalf("the first segment: %d", code)
+			}
+			s.mu.Lock()
+			tc.mark(s)
+			again := s.restartKilledLocked(s.cur, killed)
+			s.measuredArchive = false
+			s.mu.Unlock()
+			if starts := fr.startCount(); starts != tc.starts || again != (tc.starts > 1) {
+				t.Errorf("%d starts, want %d", starts, tc.starts)
+			}
 		})
 	}
 }

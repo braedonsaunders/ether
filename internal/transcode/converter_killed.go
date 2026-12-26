@@ -34,7 +34,9 @@ func killedFromOutside(err error) bool {
 // stalled, stopped, or has its own reason.
 func (s *Session) restartKilledLocked(r *run, err error) bool {
 	now := time.Now()
-	if s.cur != r || s.liveInput || s.archiveInput || s.inputFailed || s.handoff != nil || r.stalled ||
+	// The pieces of a measured archive and of a relayed copy can't be begun again at a
+	// segment: a scene would come twice, or at the wrong place.
+	if s.cur != r || s.liveInput || s.archiveInput || s.measuredArchive || r.spec.RelayCopyStream || s.inputFailed || s.handoff != nil || r.stalled ||
 		r.hardwareFailure != "" || r.decodeFallback != "" || !killedFromOutside(err) || s.clientGoneLocked(now) {
 		return false
 	}

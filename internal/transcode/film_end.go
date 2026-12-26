@@ -70,13 +70,7 @@ type silentCard struct {
 // no reason: the source can be over there, or the card can't read it. It returns false
 // when the processor has looked, can't, or has nothing to look for.
 func (s *Session) askProcessorLocked(r *run) bool {
-	if !r.hw {
-		if s.silentCard.hw != nil { // nothing for the processor either: the card was right
-			s.silentCard, s.forceCPU = silentCard{}, false
-		}
-		return false
-	}
-	if s.forceCPU || s.emptyRuns > 0 || s.pastEndLocked(r.startSeg) || s.m.opts.hardwareOnly {
+	if !r.hw || s.forceCPU || s.emptyRuns > 0 || s.pastEndLocked(r.startSeg) || s.m.opts.hardwareOnly {
 		return false
 	}
 	s.log.Info("the card found no picture here; looking with the processor", "run", r.seq, "segment", r.startSeg, "hwaccel", r.spec.Accel.Name)
@@ -88,15 +82,22 @@ func (s *Session) askProcessorLocked(r *run) bool {
 	return true
 }
 
-// blameSilentCardLocked sets the card aside once the processor has found the picture that
-// it missed. A run at another place says nothing about it.
-func (s *Session) blameSilentCardLocked(r *run) {
+// judgeSilentCardLocked sets the card aside once the processor has made a picture where
+// the card found none. A segment with nothing but sound is no picture. When the processor
+// ends without one, or has begun at another place, the card was right.
+func (s *Session) judgeSilentCardLocked(r *run, ended bool) {
 	card := s.silentCard
-	if card.hw == nil || r.hw {
+	if card.hw == nil || r.hw || s.cur != r {
+		return
+	}
+	r.progressMu.Lock()
+	picture := r.progress.Frame > 0
+	r.progressMu.Unlock()
+	if !picture && !ended {
 		return
 	}
 	s.silentCard = silentCard{}
-	if r.startSeg != card.seg {
+	if !picture || r.startSeg != card.seg {
 		s.forceCPU = false
 		return
 	}

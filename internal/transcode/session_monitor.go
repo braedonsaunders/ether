@@ -224,6 +224,7 @@ func (s *Session) watch(r *run, stderr *lineWriter) {
 					r.textSubtitleEOF[index] = state.drained
 				}
 			}
+			s.judgeSilentCardLocked(r, true)
 			s.mu.Unlock()
 			s.finish(r)
 			s.mu.Lock()
@@ -249,6 +250,7 @@ func (s *Session) watch(r *run, stderr *lineWriter) {
 			}
 			collect(false)
 			s.mu.Lock()
+			s.judgeSilentCardLocked(r, false)
 			s.advanceHandoffLocked(r)
 			s.observeEncodeSpeedLocked(r)
 			if warm := s.adjacentWarm; warm != nil && warm.run == r && r.maxDone >= warm.through && !r.paused && r.proc.Pause() == nil {
@@ -1135,7 +1137,7 @@ func (s *Session) finish(r *run) {
 			}
 			return
 		}
-		if err != nil && r.hw && !s.forceCPU && (looksLikeEncoderFailure(r.stderr.String(), r.spec) || r.produced == 0) {
+		if err != nil && r.hw && !s.forceCPU && !killedFromOutside(err) && (looksLikeEncoderFailure(r.stderr.String(), r.spec) || r.produced == 0) {
 			enc, _ := videoEncoder(r.spec.Decision.VideoCodec, r.spec.Accel, r.spec.Features)
 			if looksLikeEncoderFailure(r.stderr.String(), r.spec) {
 				s.gpuFailover.rejectEncoderFailure(s.m, r.spec, r.args, r.stderr.String(), "live hardware encoder failed")
@@ -1223,7 +1225,9 @@ func (s *Session) finish(r *run) {
 				s.endSeg = r.maxDone
 			}
 		} else if s.total > 0 && r.startSeg > 0 && r.startSeg < s.total {
-			s.handleEmptyRestartLocked(r)
+			if !s.askProcessorLocked(r) {
+				s.handleEmptyRestartLocked(r)
+			}
 			return
 		} else {
 			s.endSeg = r.startSeg - 1
@@ -1320,7 +1324,7 @@ func (s *Session) finish(r *run) {
 	// A DASH hardware graph can fail before writing its first fragment with
 	// driver-specific text or a missing hardware filter. Retry the same
 	// segment with another device before classifying it as a graph error.
-	if s.isDASH() && r.hw && r.produced == 0 && !s.forceCPU && !r.stalled && !s.inputFailed {
+	if s.isDASH() && r.hw && r.produced == 0 && !s.forceCPU && !r.stalled && !s.inputFailed && !killedFromOutside(err) {
 		if !s.deferVAAPIRungLocked(r, "VAAPI DASH startup failed", err) {
 			if looksLikeEncoderFailure(stderr, r.spec) {
 				s.gpuFailover.rejectEncoderFailure(s.m, r.spec, r.args, stderr, "hardware DASH startup failed")
@@ -1350,7 +1354,7 @@ func (s *Session) finish(r *run) {
 			return
 		}
 	}
-	if !r.stalled && r.hw && !s.forceCPU && looksLikeEncoderFailure(stderr, r.spec) {
+	if !r.stalled && r.hw && !s.forceCPU && !killedFromOutside(err) && looksLikeEncoderFailure(stderr, r.spec) {
 		next := r.next()
 		if !s.deferVAAPIRungLocked(r, "VAAPI encoder failed", err) {
 			s.gpuFailover.rejectEncoderFailure(s.m, r.spec, r.args, stderr, "hardware encoder failed")

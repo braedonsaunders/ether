@@ -45,7 +45,9 @@ type fakeRunner struct {
 	starts        [][]string
 	procs         []*fakeProc
 	runFunc       func(ctx context.Context, cmd Command) error
-	segGate       chan struct{} // when set, a run writes each segment or chunk only after a receive
+	empty         func(args []string) bool // such a run ends well and writes nothing
+	soundOnly     func(args []string) bool // such a run writes segments without a picture
+	segGate       chan struct{}            // when set, a run writes each segment or chunk only after a receive
 	startError    error
 	noPause       bool // processes cannot be suspended (Windows)
 
@@ -269,7 +271,10 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		f.emptyOnceDone = true
 		emptyAt = startNum
 	}
+	p.soundOnly = f.soundOnly != nil && f.soundOnly(cmd.Args)
 	switch {
+	case f.empty != nil && f.empty(cmd.Args):
+		close(p.done)
 	case strings.HasPrefix(cmd.Args[len(cmd.Args)-1], "tcp://"):
 		// Decoder command tests inspect the launch without reading raw
 		// media. Keep the fake process alive until the decoder closes.
@@ -316,12 +321,13 @@ func (f *fakeRunner) lastProc() *fakeProc {
 // fakeProc writes segments like ffmpeg's HLS muxer: each segment is
 // written to .tmp, renamed, then listed in the run playlist.
 type fakeProc struct {
-	args     []string
-	done     chan struct{}
-	kill     chan struct{}
-	killOnce sync.Once
-	err      error
-	fate     error // how it ends when somebody else kills it
+	args      []string
+	done      chan struct{}
+	kill      chan struct{}
+	killOnce  sync.Once
+	err       error
+	fate      error // how it ends when somebody else kills it
+	soundOnly bool
 
 	mu      sync.Mutex
 	paused  bool
@@ -332,6 +338,13 @@ type fakeProc struct {
 	killed  bool
 	noPause bool
 	gate    <-chan struct{}
+}
+
+func (p *fakeProc) frames(n int) int {
+	if p.soundOnly {
+		return 0
+	}
+	return n
 }
 
 func (p *fakeProc) Done() <-chan struct{} { return p.done }
@@ -565,7 +578,7 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 		p.last = n
 		p.mu.Unlock()
 		if cmd.Stdout != nil {
-			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", n*96, n*4000000)
+			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", p.frames(n*96), n*4000000)
 		}
 	}
 }
@@ -695,7 +708,7 @@ func (p *fakeProc) simulateChunks(cmd Command, delay, gop, end, audioEnd time.Du
 		p.last = int(t / fakeChunkSeg)
 		p.mu.Unlock()
 		if cmd.Stdout != nil {
-			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", n*96, t.Microseconds())
+			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", p.frames(n*96), t.Microseconds())
 		}
 		t += d
 	}
@@ -831,7 +844,7 @@ func (p *fakeProc) simulateDASH(cmd Command, delay, end time.Duration, hold bool
 			}
 		}
 		if cmd.Stdout != nil {
-			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", n*24, int64(t*1e6))
+			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", p.frames(n*24), int64(t*1e6))
 		}
 	}
 }
