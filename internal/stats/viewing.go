@@ -149,6 +149,9 @@ type viewingStart struct {
 	newPlayAt      time.Time
 	pictured       bool
 	startupStalled bool
+	// told says that the app tells where it is, served that the start of the film has
+	// reached it. An app that never tells can't say that it shows a picture either.
+	told, served   bool
 	picturedAt     time.Time
 	startPaused    time.Duration
 	failure        string
@@ -199,6 +202,7 @@ func (s *viewingStart) observe(e *core.PlayExperience, outcome core.AttemptOutco
 	s.requested = s.requested || e.Requested
 	s.pictured = s.pictured || e.Pictured
 	s.startupStalled = s.startupStalled || e.StartupStalled || e.Buffering >= 3*time.Second
+	s.told = s.told || e.PositionTold || s.startupStalled
 	if !e.RequestedAt.IsZero() && !e.RequestedAt.Before(s.newPlayAt) && (s.requestedAt.IsZero() || e.RequestedAt.Before(s.requestedAt)) {
 		s.requestedAt = e.RequestedAt
 	}
@@ -208,15 +212,19 @@ func (s *viewingStart) observe(e *core.PlayExperience, outcome core.AttemptOutco
 	s.noteFailure(e.StartFailure, outcome)
 }
 
+// shown reports a picture: one the app told of, or a delivered start of the film for an
+// app that never tells where it is.
+func (s viewingStart) shown() bool { return s.pictured || s.served && !s.told }
+
 // experience is the row's experience: start time from the first request
 // to the first picture, a failed start only if no session ever pictured,
 // and buffering summed over the sessions.
 func (s viewingStart) experience(t viewingPart) *core.PlayExperience {
-	if !s.requested && !s.pictured && s.failure == "" {
+	if !s.requested && !s.shown() && s.failure == "" {
 		return nil
 	}
 	e := &core.PlayExperience{Requested: s.requested, StartTime: -1, RequestedAt: s.requestedAt, PicturedAt: s.picturedAt, BufferEvents: t.bufferEvents, Buffering: t.buffering}
-	if s.pictured {
+	if s.shown() {
 		e.Pictured = true
 		if !s.requestedAt.IsZero() && !s.picturedAt.IsZero() {
 			e.StartTime = max(0, s.picturedAt.Sub(s.requestedAt)-s.startPaused)
@@ -663,6 +671,7 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 	// Measured progress also proves delivery when the snapshot missed the
 	// first picture signal. Leave the first-picture timestamp unset.
 	v.start.pictured = v.start.pictured || p.Watched > 0
+	v.start.served = v.start.served || !isLive && p.StartupMediaDelivered()
 	if v.advancedPlayback() && !sessionStartedPlayback(p) && failedBeforePlayback(p, ended, problem) {
 		// A startup error from an already bound session is stale once
 		// delivery is known. An error with delivery evidence can still
@@ -731,7 +740,7 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 	row.StartedAt = v.started
 	row.BytesServed, row.Failovers, row.DownFailovers = t.bytes, t.failovers, t.downFailovers
 	row.Experience = v.start.experience(t)
-	if !v.start.pictured && !v.start.failureOutcome.IsZero() {
+	if !v.start.shown() && !v.start.failureOutcome.IsZero() {
 		row.AttemptOutcome = v.start.failureOutcome
 	}
 	if isLive {
@@ -770,9 +779,10 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 	}
 	if r.measure.pictured == 1 {
 		r.problem = problem
-		if r.measure.played != 0 && !isLive && row.Origin != "Catch-up" && !adapterDelivered && !advanced {
+		if v.start.told && r.measure.played != 0 && !isLive && row.Origin != "Catch-up" && !adapterDelivered && !advanced {
 			// The first picture did not turn into playback. Keep the
 			// original stall cause, including a cause from an earlier open.
+			// Only an app that tells where it is can show that.
 			r.problem = cmp.Or(r.problem, v.start.failure)
 			if r.problem != "" || v.start.hasFailureCause() {
 				r.measure.startFailed = 1
@@ -780,8 +790,15 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 			}
 		}
 	}
-	if r.problem == "" && !(v.latest.measure.startFailed == 1 && advanced) {
-		r.problem = v.latest.problem
+	last := &v.latest
+	// A start that failed is forgotten when the film plays after all. The position that
+	// comes only with the stop says how far a film had got that then broke off.
+	brokeOff := ended && last.measure.pictured == 1 && last.problem != stalledPictureReason
+	if r.problem == "" && (brokeOff || !(last.measure.startFailed == 1 && advanced)) {
+		r.problem = last.problem
+		if r.problem != "" && row.AttemptOutcome.IsZero() {
+			row.AttemptOutcome = last.p.AttemptOutcome
+		}
 	}
 	stalledPicture := v.start.startupStalled && r.measure.pictured != 0 && r.measure.played != 0 && r.ended && !advanced &&
 		!isLive && row.Origin != "Catch-up" && !adapterDelivered

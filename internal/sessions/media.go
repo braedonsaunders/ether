@@ -2088,7 +2088,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 					return
 				}
 			}
-			w, finish := trackMedia()
+			core.SetMediaPaced(w, false)
+			w, finish := frontend.TrackEncodedStream(w, r, b.Playback(), s.playID)
 			defer finish()
 			httpSess.ServeHTTP(w, r)
 			return

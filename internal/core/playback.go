@@ -786,6 +786,9 @@ type PlayExperience struct {
 	StartFailure string `json:"startFailure,omitempty"`
 	// StartupStalled records playing reports that stayed at the starting position.
 	StartupStalled bool `json:"startupStalled,omitempty"`
+	// PositionTold is set once the app has told where it is while it plays. Some
+	// only say that they begin and stop, or nothing at all.
+	PositionTold bool `json:"positionTold,omitempty"`
 	// BufferEvents counts mid-play stalls after the first picture; Buffering
 	// is their total length (startup excluded).
 	BufferEvents int           `json:"bufferEvents"`
