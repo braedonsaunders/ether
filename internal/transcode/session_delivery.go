@@ -515,7 +515,11 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 					s.log.Debug("restarting indexed Matroska copy for seek", "segment", seekSegment,
 						"producer_next", s.cur.next(), "request_ms", time.Since(waitStart).Milliseconds())
 				}
-				if err := s.tryStartRunWithDemandLocked(waitCtx, seekSegment, s.failures > 0, why); err != nil {
+				startSegment := seekSegment
+				if last := s.lastMediaSegLocked(); last >= 0 {
+					startSegment = min(startSegment, last)
+				}
+				if err := s.tryStartRunWithDemandLocked(waitCtx, startSegment, s.failures > 0, why); err != nil {
 					s.mu.Unlock()
 					switch {
 					case waitCtx.Err() != nil:
@@ -1068,7 +1072,8 @@ func (s *Session) needsRestartLocked(n int) bool {
 	if s.liveRecovering || s.headerRecovering || s.retryRecovering || s.skipProbing || s.failedInputDrain != nil {
 		return false
 	}
-	if s.pendingRunCoversLocked(s.wantTrack, n) {
+	last := s.lastMediaSegLocked()
+	if s.pendingRunCoversLocked(s.wantTrack, n) || last >= 0 && n > last && s.pendingRunCoversLocked(s.wantTrack, last) {
 		return false
 	}
 	r := s.cur
@@ -1081,6 +1086,11 @@ func (s *Session) needsRestartLocked(n int) bool {
 	if n < r.startSeg || n < r.next() {
 		// Behind the run's start, or already passed by it (pruned).
 		return true
+	}
+	if last >= 0 && n > last {
+		// The run that reads the last frames also publishes what the
+		// playlist lists after them.
+		n = max(last, r.next())
 	}
 	// Promotion already committed this encoder to catching up to the GET.
 	// Preserve the usual seek window for requests beyond that demand.

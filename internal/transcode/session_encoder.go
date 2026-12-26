@@ -887,6 +887,10 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		}
 		seg = s.total - 1
 	}
+	last := s.lastMediaSegLocked()
+	if last >= 0 {
+		seg = min(seg, last) // nothing after it can fill a run
+	}
 	if seg < 0 {
 		seg = 0
 	}
@@ -1288,6 +1292,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		if plan != nil {
 			sl.index = func(t time.Duration) int { return plan.IndexAt(t - base) }
 		}
+		sl.fill = last >= 0
 		cr = &chunkRun{dir: spec.ChunkDir, container: s.container,
 			initPath: filepath.Join(spec.Dir, spec.InitName), startAt: spec.Start, sl: sl}
 		if s.container == ContainerMPEGTS && spec.Start > 0 {

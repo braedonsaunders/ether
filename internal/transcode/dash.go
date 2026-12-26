@@ -417,6 +417,9 @@ type slotter struct {
 	// boundaries are not uniform (keyframe-planned HLS sessions) instead
 	// of base+n*segDur.
 	index func(t time.Duration) int
+	// fill makes the segments listed after the end of the input aliases of the
+	// last one, for a source that declares more time than it holds.
+	fill bool
 
 	started  bool
 	slot     int // segment being filled; -1 none
@@ -519,7 +522,7 @@ func (sl *slotter) flush(eof bool) []slotOut {
 		return nil
 	}
 	out := sl.finish(sl.slot + 1)
-	if sl.total > 0 && sl.lastData >= 0 && sl.last < sl.total-1 && sl.total-1-sl.last <= 1 {
+	if sl.total > 0 && sl.lastData >= 0 && sl.last < sl.total-1 && (sl.fill || sl.total-1-sl.last <= 1) {
 		out = append(out, sl.aliases(sl.last+1, sl.total)...)
 	}
 	return out
