@@ -80,7 +80,7 @@ func listedDay(date time.Time, countries []string, language string) EpisodeDay {
 func seriesClocks(countries []string, language string) (first, last time.Duration) {
 	known := false
 	for _, country := range countries {
-		hours, ok := countryClocks[country]
+		hours, ok := countryClocks[cmp.Or(countryCodes[country], country)]
 		if !ok {
 			continue
 		}
@@ -96,6 +96,18 @@ func seriesClocks(countries []string, language string) (first, last time.Duratio
 		last = first
 	}
 	return first, last
+}
+
+// countryCodes are the countries of countryClocks as TMDB's lists name them. The names
+// come only with the details of a series.
+var countryCodes = map[string]string{
+	"US": "United States of America", "CA": "Canada", "MX": "Mexico", "CO": "Colombia", "CL": "Chile", "AR": "Argentina", "BR": "Brazil",
+	"GB": "United Kingdom", "IE": "Ireland", "PT": "Portugal",
+	"DE": "Germany", "FR": "France", "ES": "Spain", "IT": "Italy", "NL": "Netherlands", "BE": "Belgium", "AT": "Austria", "CH": "Switzerland", "PL": "Poland",
+	"DK": "Denmark", "NO": "Norway", "SE": "Sweden", "CZ": "Czech Republic", "HU": "Hungary", "FI": "Finland", "GR": "Greece", "IL": "Israel", "UA": "Ukraine", "RO": "Romania",
+	"TR": "Turkey", "RU": "Russia", "PK": "Pakistan", "IN": "India", "TH": "Thailand", "VN": "Vietnam", "ID": "Indonesia",
+	"CN": "China", "HK": "Hong Kong", "TW": "Taiwan", "SG": "Singapore", "MY": "Malaysia", "PH": "Philippines",
+	"JP": "Japan", "KR": "South Korea", "AU": "Australia", "NZ": "New Zealand",
 }
 
 var countryClocks = map[string]float64{

@@ -98,3 +98,37 @@ func TestEpisodeCopies(t *testing.T) {
 		t.Fatal("the owner's own file doesn't count before the date")
 	}
 }
+
+// TMDB's lists name a country by its code, and only the details of a series by its name.
+func TestACountrysCodeHasTheClockOfItsName(t *testing.T) {
+	for name := range countryClocks {
+		if name == "United States" { // an old name of the same
+			continue
+		}
+		found := 0
+		for _, known := range countryCodes {
+			if known == name {
+				found++
+			}
+		}
+		if found != 1 {
+			t.Errorf("%s has %d codes", name, found)
+		}
+	}
+	ep := &core.Title{Type: core.TypeEpisode, Released: time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC), Language: "fr"}
+	for code, name := range countryCodes {
+		if _, ok := countryClocks[name]; !ok {
+			t.Errorf("%s has no clock", name)
+		}
+		if a, b := EpisodeDayFor(ep, EpisodeFacts{Countries: []string{code}}), EpisodeDayFor(ep, EpisodeFacts{Countries: []string{name}}); a != b {
+			t.Errorf("%s: the day is %v by its code and %v by its name", name, a, b)
+		}
+	}
+	day := EpisodeDayFor(ep, EpisodeFacts{Countries: []string{"US", "JP"}})
+	if want := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC); !day.Start.Equal(want) {
+		t.Errorf("made in Japan and the US, the day begins %s, want %s", day.Start, want)
+	}
+	if want := time.Date(2026, 12, 12, 5, 0, 0, 0, time.UTC); !day.End.Equal(want) {
+		t.Errorf("made in Japan and the US, the day ends %s, want %s", day.End, want)
+	}
+}
