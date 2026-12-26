@@ -74,6 +74,15 @@ func (c *sqlitePoolConnector) open(ctx context.Context) (*sqliteConn, error) {
 			_ = sc.closeNative()
 		}
 	}
+	if sc.gate != nil {
+		// A new connection reads the schema like one that finds it changed.
+		leave, err := sc.gate.schema.enter(ctx, firstInLine(ctx))
+		defer leave()
+		if err != nil {
+			discard()
+			return nil, err
+		}
+	}
 	exec := sc.inner.(driver.ExecerContext)
 	for _, pragma := range c.pragmas {
 		if sc.mmapSuspended && strings.HasPrefix(pragma, "mmap_size(") {
@@ -84,6 +93,7 @@ func (c *sqlitePoolConnector) open(ctx context.Context) (*sqliteConn, error) {
 			return nil, fmt.Errorf("configure SQLite %s: %w", pragma, sc.gate.observeIO(err))
 		}
 	}
+	sc.lookAtSchema(ctx)
 	// Session setup runs after the pragmas: changing temp_store drops
 	// the connection's TEMP schema, which would wipe anything a setup
 	// installed during Open.
@@ -220,23 +230,16 @@ func (p *sqliteConns) take(ctx context.Context, writer bool) (*sqliteConn, error
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if writer {
+		ctx = withFirstInLine(ctx, true) // everybody waits for it
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, errSQLiteClosed
 	}
-	if n := len(p.idle); n > 0 {
-		i := n - 1
-		if writer {
-			// While an online move's capture changes, the writer takes a
-			// connection that already has the current one, so it installs
-			// none in its turn (online_move_capture.go).
-			if want := p.gate.currentCapture(); p.idle[i].capture != want {
-				if j := slices.IndexFunc(p.idle, func(c *sqliteConn) bool { return c.capture == want }); j >= 0 {
-					i = j
-				}
-			}
-		}
+	if len(p.idle) > 0 {
+		i := p.pick(writer)
 		conn := p.idle[i]
 		p.idle = slices.Delete(p.idle, i, i+1)
 		p.mu.Unlock()
@@ -323,7 +326,7 @@ func (p *sqliteConns) openBeside(ctx context.Context, writer bool) (*sqliteConn,
 	} else {
 		entry = p.waiting.PushBack(w)
 	}
-	openCtx, cancel := context.WithTimeout(context.Background(), sqliteOpenLimit)
+	openCtx, cancel := context.WithTimeout(withFirstInLine(context.Background(), firstInLine(ctx)), sqliteOpenLimit)
 	if p.opening == nil {
 		p.opening = map[*connWaiter]context.CancelFunc{}
 	}

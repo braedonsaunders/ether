@@ -159,6 +159,12 @@ type writeGate struct {
 	// schemaChanged is when online work last committed a change of the
 	// schema, and schemaCommits how many it has (schema_group.go).
 	schemaChanged, schemaCommits atomic.Int64
+	// schema is the line in which connections read it anew (schema_line.go).
+	schema                        schemaLine
+	schemaAgain, schemaFreshening atomic.Bool
+	// schemaVersion is SQLite's number of the last change that schemaSeen counts, and
+	// schemaCount how many it has.
+	schemaVersion, schemaCount atomic.Int64
 	// holderIndexBuild says the holder's turn serves an online index build.
 	holderIndexBuild bool
 	// bgHeld, while background writers are held (holdBackground), is
@@ -1151,7 +1157,13 @@ func (t gatedTx) Commit() error {
 		_ = t.Tx.Rollback()
 		return t.conn.observeIO(err)
 	}
-	return t.conn.txGate.observeIO(t.Tx.Commit())
+	changed := t.conn.changedSchema(t.ctx)
+	err := t.Tx.Commit()
+	if gate := t.conn.sqliteConn.gate; err != nil && gate != nil {
+		gate.schemaVersion.Store(0) // SQLite gives the next change the same number
+	}
+	changed()
+	return t.conn.txGate.observeIO(err)
 }
 
 func (t gatedTx) Rollback() error {

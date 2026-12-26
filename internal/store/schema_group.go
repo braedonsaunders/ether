@@ -15,7 +15,8 @@ import (
 // After a commit that changed the schema, every SQLite connection reads the
 // whole schema again at its next statement, about 80 ms for the 2,000 indexes
 // an upgrade can meet. Sixteen of them do it at once and wait for each other
-// at the driver's one allocator: 1.3 seconds for each, for one commit. An
+// at the driver's one allocator: 1.3 seconds for each and more, for one commit
+// (schema_line.go has them read in turn). An
 // upgrade that built and dropped its indexes one by one made 700 such commits,
 // and Homes took 15 seconds and more.
 //
@@ -61,6 +62,7 @@ func (g *writeGate) watchSchema(ctx context.Context, tx *sql.Tx) (changed func()
 			if after != before {
 				g.schemaChanged.Store(time.Now().UnixNano())
 				g.schemaCommits.Add(1)
+				g.kickSchema()
 			}
 		}
 }
