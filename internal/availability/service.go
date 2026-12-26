@@ -133,6 +133,8 @@ type Service struct {
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
 	lastVerifyPolicy     string
 	carryReview          gateCarryReview // guarded by runMu
+	carryRefusedMu       sync.Mutex
+	carryRefused         map[core.RatingKey]struct{} // guarded by carryRefusedMu
 	snapMu               sync.RWMutex
 	snap                 discoverySnap
 	paceMu               sync.Mutex
