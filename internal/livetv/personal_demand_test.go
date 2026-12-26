@@ -49,6 +49,9 @@ func TestAPersonalChannelIsPlannedOnlyForWhoLooks(t *testing.T) {
 	users := make(consoleUsers, 80)
 	for i := range users {
 		users[i] = core.User{ID: int64(i + 1), Title: fmt.Sprintf("Viewer %d", i+1)}
+		if i == 1 {
+			users[i].MaxContentRating = "PG"
+		}
 	}
 	clock := &testClock{now: time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)}
 	picker := &heldPicker{picks: map[int64]int{}, hold: make(chan struct{})}
@@ -77,8 +80,12 @@ func TestAPersonalChannelIsPlannedOnlyForWhoLooks(t *testing.T) {
 			if _, err := s.AllowedChannels(ctx, &users[i]); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := s.OnNow(ctx, &users[i], clock.Now(), clock.Now().Add(time.Hour)); err != nil {
+			cs, ps, err := s.OnNowSample(ctx, &users[i], clock.Now(), 10)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if len(cs) != 1 || cs[0].Name != users[i].Title+" TV" || len(ps) != 0 {
+				t.Fatalf("Home's card without a plan: %+v, %+v", cs, ps)
 			}
 		}
 		s.wakePersonalLoop()
@@ -120,5 +127,29 @@ func TestAPersonalChannelIsPlannedOnlyForWhoLooks(t *testing.T) {
 	}
 	if p, ok, err := s.programmeAt(ctx, s.personalChannel(ctx, c, u), clock.Now()); err != nil || !ok || p.Item.Title != "Viewer 7 pick" {
 		t.Fatalf("the next evening: %+v, %t, %v", p, ok, err)
+	}
+	// Whoever comes back days later has an old plan with nothing left in it. A tune waits
+	// for the next one, and a guide says that it is being made.
+	clock.Set(now.Add(100 * time.Hour))
+	settle()
+	if _, err := s.AllowedChannel(ctx, u, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok, err := s.programmeAt(ctx, s.personalChannel(ctx, c, u), clock.Now()); err != nil || !ok || p.Item.Title != "Viewer 7 pick" {
+		t.Fatalf("tuned days later: %+v, %t, %v", p, ok, err)
+	}
+	picker.mu.Lock()
+	picker.hold = make(chan struct{})
+	picker.mu.Unlock()
+	now, u = clock.Now(), &users[8]
+	ps, err = s.Guide(ctx, u, now, now.Add(time.Hour))
+	if err != nil || len(ps) != 1 || ps[0].Item.Title != "Viewer 9 TV" || ps[0].Item.Key != 0 {
+		t.Fatalf("guide days later while the plan is made: %+v, %v", ps, err)
+	}
+	close(picker.hold)
+	settle()
+	ps, err = s.Guide(ctx, u, now, now.Add(time.Hour))
+	if err != nil || len(ps) == 0 || ps[len(ps)-1].Item.Title != "Viewer 9 pick" {
+		t.Fatalf("guide days later with the plan: %+v, %v", ps, err)
 	}
 }

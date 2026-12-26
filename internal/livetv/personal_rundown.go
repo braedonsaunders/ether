@@ -230,6 +230,8 @@ const (
 	// personalGuideWait is how long a guide waits for a viewer's first plan before it
 	// shows the channel without one.
 	personalGuideWait = 600 * time.Millisecond
+	// personalTuneWait is how long a page that is about to open the channel waits.
+	personalTuneWait = 5 * time.Second
 )
 
 // personalPlan is one viewer's plan of one personal channel being made.
@@ -278,9 +280,7 @@ func (s *Service) planPersonal(c Channel, u *core.User, look bool) *personalPlan
 		}
 		s.personalMu.Lock()
 		delete(s.personalPlans, k)
-		if err == nil {
-			s.personalChecked[k] = s.o.Now()
-		}
+		s.personalChecked[k] = s.o.Now()
 		s.personalMu.Unlock()
 		close(p.done)
 	}()
@@ -331,14 +331,22 @@ func (s *Service) awaitPersonal(ctx context.Context, u *core.User, cs []Channel,
 	return s.personalMissing(ctx, u, cs)
 }
 
-// personalMissing are the channels that have no plan for the viewer.
+// personalMissing are the channels whose plan for the viewer has nothing left to air:
+// there is none yet, or they last looked days ago.
 func (s *Service) personalMissing(ctx context.Context, u *core.User, cs []Channel) map[string]bool {
 	var missing map[string]bool
 	for _, c := range cs {
 		if c.Personal == nil || !c.Enabled {
 			continue
 		}
-		if _, err := s.readPersonalClock(ctx, personalKey{u.ID, c.ID}); errors.Is(err, sql.ErrNoRows) {
+		var day string
+		var cursor, end int64
+		err := s.o.DB.QueryRowContext(ctx, `SELECT day,cursor_ms FROM livetv_personal WHERE viewer_id=? AND channel_id=? ORDER BY built_at DESC LIMIT 1`, u.ID, c.ID).Scan(&day, &cursor)
+		if err == nil {
+			err = s.o.DB.QueryRowContext(ctx, `SELECT end_ms FROM livetv_personal_programmes WHERE viewer_id=? AND channel_id=? AND day=? ORDER BY start_ms DESC LIMIT 1`, u.ID, c.ID, day).Scan(&end)
+		}
+		over := err == nil && end <= s.o.Now().Add(-s.personalGuideShift(c, u, cursor)).UnixMilli()
+		if errors.Is(err, sql.ErrNoRows) || over {
 			if missing == nil {
 				missing = map[string]bool{}
 			}

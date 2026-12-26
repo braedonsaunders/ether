@@ -1713,7 +1713,10 @@ func (s *Service) allowedProgrammeContent(ctx context.Context, u *core.User, c C
 	if c.Kind != "iptv" && p != nil && strings.HasPrefix(p.Item.Slate, "plugin:") && contentrating.EnforceLevelOf(p.Item.Rating) == contentrating.Unrated && (u.MaxContentRating != "" || pol.MaxRating != "") {
 		return false
 	}
-	if u.MaxContentRating != "" || pol.MaxRating != "" {
+	// A personal channel is picked within its viewer's own limits. Until it has a plan
+	// there is nothing to rate, and it stays in their lineup.
+	unplanned := c.Personal != nil && c.Rating == "" && (p == nil || p.Item.Slate == offAirSlate && p.Item.Key == 0)
+	if (u.MaxContentRating != "" || pol.MaxRating != "") && !unplanned {
 		if p != nil && p.Item.EnforcementRating != "" && (p.Item.EnforcementRating == contentrating.UncertifiedAdult || contentrating.EnforceLevelOf(p.Item.EnforcementRating) > contentrating.EnforceLevelOf(rating)) {
 			rating = p.Item.EnforcementRating
 		}
@@ -1976,7 +1979,7 @@ func (s *Service) AllowedChannel(ctx context.Context, u *core.User, key string) 
 
 func (s *Service) allowedChannelRecord(ctx context.Context, u *core.User, c Channel) (Channel, error) {
 	c = s.personalChannel(ctx, c, u)
-	s.awaitPersonal(ctx, u, []Channel{c}, 0)
+	s.awaitPersonal(ctx, u, []Channel{c}, personalTuneWait)
 	p, ok, err := s.programmeAt(ctx, s.personalChannel(ctx, c, u), s.o.Now())
 	if err != nil {
 		return Channel{}, err
@@ -2253,6 +2256,9 @@ func coldCheck(c Channel, cold map[string]string) Channel {
 func (s *Service) unknownProgrammeHides(u *core.User, c Channel, cold map[string]string) bool {
 	if _, ok := cold[c.ID]; !ok {
 		return false
+	}
+	if c.Personal != nil && len(c.PINLockedTitles) == 0 {
+		return false // it airs only what this viewer may see
 	}
 	if u == nil || len(c.PINLockedTitles) > 0 || len(u.AllowedLibraries) > 0 || u.PlexRestricted {
 		return true
@@ -2905,10 +2911,17 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 				ps, err = s.virtualNowNext(ctx, c, now, until)
 				if err != nil {
 					if errors.Is(err, core.ErrPreparing) {
-						core.ReportHomeWorkPending(ctx)
-						continue
+						if c.Personal == nil {
+							core.ReportHomeWorkPending(ctx)
+							continue
+						}
+						// Nobody plans it for a Home: its card stands without a
+						// programme until the viewer opens it (planPersonal).
+						ps, err = nil, nil
 					}
-					return nil, nil, err
+					if err != nil {
+						return nil, nil, err
+					}
 				}
 			}
 			var current *Programme
@@ -2922,7 +2935,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 			c.redactArchiveSource()
 			c.StreamSources = nil
 			cardChannel := s.personalChannel(ctx, c, u)
-			if maxCandidates > 0 && current == nil {
+			if maxCandidates > 0 && current == nil && c.Personal == nil {
 				if len(withoutProgramme) < limit {
 					withoutProgramme = append(withoutProgramme, cardChannel)
 				}

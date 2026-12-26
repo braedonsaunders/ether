@@ -332,6 +332,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 	var virtualEntries map[string]*virtualGuideSnapshot
 	var currentPersonal context.Context
 	var virtualPreparing bool
+	var unplanned map[string]bool
 	if len(virtualChannels) > 0 {
 		virtualEntries = s.guideWindowVirtualEntries(virtualChannels, epoch)
 		// The existing demand-driven maintenance loop publishes the shared
@@ -341,7 +342,9 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 				s.noteVirtualGuideDemand(c.ID, false)
 			}
 		}
-		s.wantPersonal(ctx, u, virtualChannels)
+		if len(s.wantPersonal(ctx, u, virtualChannels)) > 0 {
+			unplanned = s.personalMissing(ctx, u, virtualChannels)
+		}
 		if rated {
 			currentPersonal, err = s.withExportPersonalGuide(ctx, u, virtualChannels, now, now.Add(time.Second))
 			if err != nil {
@@ -451,7 +454,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		var nextChange time.Time
 		if c.Personal != nil {
 			guide, _ := ctx.Value(exportPersonalGuideKey{}).(exportPersonalGuide)
-			if _, prepared := guide.channels[c.ID]; !prepared {
+			if _, prepared := guide.channels[c.ID]; !prepared || unplanned[c.ID] {
 				virtualPreparing = true
 				continue
 			}
