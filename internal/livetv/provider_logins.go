@@ -279,6 +279,7 @@ func (p *loginPool) newest(login string, imported *ProviderAccount) *ProviderAcc
 const (
 	loginRecheckAfter = 10 * time.Second
 	loginRecheckWait  = 4 * time.Second
+	loginRecheckLeast = time.Second // less than this is no question
 )
 
 // recheckLogin asks an Xtream panel once more how many connections a sign-in has open,
@@ -307,7 +308,15 @@ func (s *Service) recheckLogin(ctx context.Context, src *Source, source string, 
 	}
 	var now *ProviderAccount
 	var err error
-	if left > 0 && (!quiet || s.o.Now().Sub(at) >= loginRecheckAfter) {
+	quiet = quiet && s.o.Now().Sub(at) < loginRecheckAfter
+	if !quiet && left < loginRecheckLeast {
+		// This tune has waited enough for other providers. It goes on as if this one
+		// were silent, but nothing is known of it and nothing is kept.
+		again := *known
+		again.ActiveConnections, again.CheckedAt = 0, s.o.Now().UTC()
+		return &again
+	}
+	if !quiet {
 		began := time.Now()
 		ask, cancel := context.WithTimeout(ctx, left)
 		now, _, err = newXtreamAPI(s, &auth).account(ask, s.o.Now())

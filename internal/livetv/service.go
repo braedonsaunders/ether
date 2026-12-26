@@ -2257,7 +2257,7 @@ func (s *Service) unknownProgrammeHides(u *core.User, c Channel, cold map[string
 	if _, ok := cold[c.ID]; !ok {
 		return false
 	}
-	if c.Personal != nil && len(c.PINLockedTitles) == 0 {
+	if u != nil && c.Personal != nil && len(c.PINLockedTitles) == 0 {
 		return false // it airs only what this viewer may see
 	}
 	if u == nil || len(c.PINLockedTitles) > 0 || len(u.AllowedLibraries) > 0 || u.PlexRestricted {

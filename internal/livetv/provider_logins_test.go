@@ -638,4 +638,21 @@ func TestAnOldCountOfAProviderKeepsNobodyOut(t *testing.T) {
 	if asked != 4 {
 		t.Fatalf("a silent panel was asked %d times for five sign-ins", asked-3)
 	}
+	// A tune that has used its time up on another provider goes on without an answer
+	// from this one, and leaves nothing behind that nobody said.
+	s.loginPool.mu.Lock()
+	s.loginPool.accounts, s.loginPool.silent = nil, nil
+	s.loginPool.mu.Unlock()
+	tx := &deviceSwitch{s: s}
+	tx.asked.Store(int64(loginRecheckWait - 100*time.Millisecond))
+	late := context.WithValue(ctx, deviceSwitchKey{}, tx)
+	if a := s.recheckLogin(late, &src, src.ID, ProviderLogin{ID: "primary"}, &checked); a == nil || a.ActiveConnections != 0 {
+		t.Fatalf("a tune without time left: %+v", a)
+	}
+	if asked != 4 || len(s.loginPool.accounts) != 0 || len(s.loginPool.silent) != 0 {
+		t.Fatalf("asked %d times, kept %v and %v", asked, s.loginPool.accounts, s.loginPool.silent)
+	}
+	if s.recheckLogin(ctx, &src, src.ID, ProviderLogin{ID: "primary"}, &checked); asked != 5 || len(s.loginPool.silent) != 1 {
+		t.Fatalf("the next tune asked %d times, silent %v", asked-4, s.loginPool.silent)
+	}
 }

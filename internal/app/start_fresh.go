@@ -47,7 +47,7 @@ func (a *App) prepareStartFresh(ctx context.Context, p backup.Pending) error {
 func (a *App) restoreFreshWatchState(ctx context.Context) {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
-	attachFreshTitles(a.catalog.ContentGeneration, func() (bool, error) {
+	attachFreshTitles(a.catalog.ContentGeneration, int(time.Hour/(10*time.Second)), func() (bool, error) {
 		pending, err := state.AttachFreshTitles(ctx, a.db)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			a.log.Warn("Could not restore waiting watch state", "error", err)
@@ -65,19 +65,19 @@ func (a *App) restoreFreshWatchState(ctx context.Context) {
 
 // attachFreshTitles gives kept watch state to its titles as the library gets them,
 // until none waits. A title that never comes back waits for good, so the library is
-// asked only after it has changed.
-func attachFreshTitles(library func() uint64, attach func() (pending bool, err error), next func() bool) {
+// asked only after it has changed, and once in atLeast turns whatever it says.
+func attachFreshTitles(library func() uint64, atLeast int, attach func() (pending bool, err error), next func() bool) {
 	for {
 		asked := library()
 		pending, err := attach()
 		if err == nil && !pending {
 			return
 		}
-		for {
+		for turn := 1; ; turn++ {
 			if !next() {
 				return
 			}
-			if err != nil || library() != asked {
+			if err != nil || library() != asked || turn >= atLeast {
 				break
 			}
 		}
