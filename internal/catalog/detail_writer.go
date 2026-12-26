@@ -127,7 +127,11 @@ func (c *Catalog) flushDetails(batch []detailWrite) {
 		for i, w := range ws {
 			items[i] = w.item
 		}
-		err := c.upsertItems(ctx, items)
+		write := ctx
+		if len(ws) > 1 {
+			write = store.Splittable(ctx) // for a save: with half of the titles then
+		}
+		err := c.upsertItems(write, items)
 		if err != nil && len(ws) > 1 && ctx.Err() == nil {
 			// upsertTx has rolled back and released admission before
 			// this split. Never replay a partially committed group.

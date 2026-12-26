@@ -128,7 +128,8 @@ func TestCatalogueWritesDoNotInterruptEachOther(t *testing.T) {
 	}
 }
 
-// Somebody always saves. The write still ends.
+// Somebody always saves. The write still ends: its turns stay short for a minute of
+// them, then each is a little longer than the last, and none is without an end.
 func TestCatalogueWriteEndsWhereSomebodyAlwaysSaves(t *testing.T) {
 	dir, _ := holdLibrary(t)
 	db, err := Open(t.Context(), dir)
@@ -136,22 +137,26 @@ func TestCatalogueWriteEndsWhereSomebodyAlwaysSaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	runs := 0
+	const needs = 5 * time.Second // of the writer in one piece
+	runs, last := 0, time.Duration(0)
 	if err := GiveWayToSaves(t.Context(), db, func(ctx context.Context) error {
 		runs++
 		turn, _ := ctx.Value(givingTurnKey{}).(*givingTurn)
 		if turn == nil {
-			return nil // the run that may take as long as it needs
+			t.Fatalf("run %d has no end", runs)
 		}
-		if turn.patience > writerPatienceMost {
-			t.Errorf("run %d keeps a save waiting for %v", runs, turn.patience)
+		if runs <= writerGiveWays && turn.patience > writerPatienceMost || turn.patience < last || turn.patience > 2*needs {
+			t.Fatalf("run %d keeps a save waiting for %v, the one before %v", runs, turn.patience, last)
+		}
+		if last = turn.patience; last >= needs {
+			return nil
 		}
 		turn.cancel(errGaveWay)
 		return ctx.Err()
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if runs != writerGiveWays+1 {
+	if runs <= writerGiveWays || runs > writerGiveWays+10 {
 		t.Fatalf("%d runs", runs)
 	}
 }

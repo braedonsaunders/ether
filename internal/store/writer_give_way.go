@@ -22,9 +22,12 @@ import (
 const (
 	writerPatience     = 250 * time.Millisecond
 	writerPatienceMost = time.Second
-	// writerGiveWays keeps a write from starting over for ever on a server
-	// where somebody always saves. The last run ends however long it takes.
-	writerGiveWays = 30
+	// writerGiveWays is how often a write gives way before its patience grows
+	// beyond writerPatienceMost, by a quarter each time. That keeps it from
+	// starting over for ever on a server where somebody always saves. No run is
+	// without an end: one that was held the writer for 47 s, when all it needed
+	// was a minute of reading from a busy disk, a second at a time.
+	writerGiveWays = 60
 	// writerGiveWayLog is how often the log says that writes give way.
 	writerGiveWayLog = time.Minute
 )
@@ -65,7 +68,7 @@ func GiveWayToSaves(ctx context.Context, db *sql.DB, write func(context.Context)
 		return write(ctx)
 	}
 	patience := writerPatience
-	for range writerGiveWays {
+	for runs := 1; ; runs++ {
 		run, cancel := context.WithCancelCause(ctx)
 		err := write(context.WithValue(run, givingTurnKey{}, &givingTurn{patience: patience, cancel: cancel}))
 		gaveWay := errors.Is(context.Cause(run), errGaveWay)
@@ -76,9 +79,19 @@ func GiveWayToSaves(ctx context.Context, db *sql.DB, write func(context.Context)
 		if ctx.Value(splittableKey{}) != nil {
 			return errGaveWay
 		}
-		patience = min(2*patience, writerPatienceMost)
+		if patience = min(2*patience, writerPatienceMost); runs >= writerGiveWays {
+			patience = growingPatience(runs - writerGiveWays + 1)
+		}
 	}
-	return write(ctx)
+}
+
+// growingPatience is the patience of a write that gave way too often.
+func growingPatience(runs int) time.Duration {
+	patience := writerPatienceMost
+	for range min(runs, 40) { // two hours: as good as no end
+		patience += patience / 4
+	}
+	return patience
 }
 
 // beginGivingTurn notes that the turn just taken gives way.

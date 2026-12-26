@@ -246,6 +246,7 @@ var libraryTallies = []libraryTally{
 // neither.
 func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 	var moved int64
+	rows := tallyWriteRows
 	for _, tally := range libraryTallies {
 		for ctx.Err() == nil {
 			var pending int
@@ -256,13 +257,21 @@ func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 			if pending == 0 {
 				break
 			}
-			limit := tallyWriteRows
+			limit := rows
 			var n int64
-			err = store.GiveWayToSaves(ctx, c.db, func(ctx context.Context) (err error) {
+			turn := ctx
+			if limit > 1 {
+				turn = store.Splittable(ctx)
+			}
+			err = store.GiveWayToSaves(turn, c.db, func(ctx context.Context) (err error) {
 				n, err = c.foldTallyChunk(ctx, tally, limit)
 				return err
 			})
-			if err != nil {
+			if limit > 1 && store.GaveWay(err) {
+				rows = limit / 2 // the same rows would hold the writer for as long again
+				continue
+			}
+			if rows = min(2*limit, tallyWriteRows); err != nil {
 				return moved, err
 			}
 			moved += n
@@ -319,11 +328,18 @@ SELECT COUNT(*) FROM moved`, limit).Scan(&n); err != nil {
  ON CONFLICT(`+dims+`) DO UPDATE SET n=`+table+`.n+excluded.n`, hi); err != nil {
 			return 0, err
 		}
+		// Only a count that has just changed can have become 0. To look through all
+		// of them, 170,000 on a large library, read the whole table under the
+		// writer's turn for every chunk.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE n=0 AND (`+dims+`) IN (SELECT `+dims+` FROM `+delta+` WHERE id<=?)`, hi); err != nil {
+			return 0, err
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM `+delta+` WHERE id<=?`, hi)
 		if err != nil {
 			return 0, err
 		}
 		n, _ = res.RowsAffected()
+		return n, tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE n=0`); err != nil {
 		return 0, err
