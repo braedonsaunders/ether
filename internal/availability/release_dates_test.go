@@ -1165,6 +1165,9 @@ func TestMarksDontAskForEver(t *testing.T) {
 // their copies, without statistics and with those of a small library.
 func TestMarkQueriesReadOnlyTheirTitles(t *testing.T) {
 	x, _ := digitalFilm(t, 2, nil)
+	if store.DialectOf(x.s.db) != store.SQLite {
+		t.Skip("reads SQLite's query plan")
+	}
 	for i := range 50 {
 		key := int64(core.MovieKey(int64(i + 2)))
 		x.exec(t, `INSERT INTO catalog_titles(key,type,title,released_ts) VALUES(?,'movie','Film',?)`, key, x.now.Unix())
@@ -1173,9 +1176,6 @@ func TestMarkQueriesReadOnlyTheirTitles(t *testing.T) {
 		for j := range 4 {
 			x.exec(t, `INSERT INTO availability_releases(id,rating_key,source_id,generation,payload,title,name,protocol,first_seen,last_seen,policy_digest) VALUES(?,?,'f','one','{}','Film','Film','torrent',1,1,'')`, j, key)
 		}
-	}
-	if store.DialectOf(x.s.db) != store.SQLite {
-		t.Skip("reads SQLite's query plan")
 	}
 	for _, statistics := range []string{`SELECT 1`, `ANALYZE`} {
 		x.exec(t, statistics)
@@ -1390,6 +1390,44 @@ func TestMarkIsKeptForOldDates(t *testing.T) {
 				t.Fatalf("TMDB %q: the mark is gone", answers)
 			}
 			x.now = x.now.Add(time.Minute)
+		}
+	}
+}
+
+// A saved copy is judged by its name as this version reads it, not by what the version
+// that saved it made of the name.
+func TestSavedCopiesAreReadAgain(t *testing.T) {
+	x, key := filmFixture(t)
+	film := x.cat.titles[key]
+	r := core.Release{ID: "a", Name: realHomeCopy, Indexer: "Fake", NZBURL: "https://secret.invalid/a", PubDate: x.now.AddDate(0, 0, -2),
+		Info: core.ReleaseInfo{Title: "Harbor Lights AMZN", Year: 2026, Source: core.SourceCam}}
+	if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+		t.Fatal(err)
+	}
+	copies := x.s.FilmCopies(t.Context(), &film)
+	if len(copies) != 1 || copies[0].Info.Title != "Harbor Lights" || copies[0].Info.Source != core.SourceWEBDL || copies[0].Info.Group != "GRPB" {
+		t.Fatalf("read as %+v", copies)
+	}
+	x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES('again:old',?,'f',1,1,0)`, int64(key))
+	_, closed, err := x.s.evaluateCarriedGates(t.Context(), x.s.discoverySnapshot(), []core.RatingKey{key}, map[core.RatingKey]*core.Title{key: &film})
+	if err != nil || len(closed) != 0 {
+		t.Fatalf("an open film is closed for the old reading of its copy: %v, %v", closed, err)
+	}
+}
+
+// An opening from other settings is carried. Until the update has marked its film to be
+// judged again it isn't closed either for dates that 0.4.1 left out, only for the settings.
+func TestCarriedFilmWithOldDatesStays(t *testing.T) {
+	for _, home := range []int{3, 30} {
+		for _, answers := range []string{"error", "hangs", "no key"} {
+			x, _, key := oldFilm(t, config.ModePlayable, home, answers, screenNamedWeb, 5)
+			x.exec(t, `INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES('other settings',?,'f',1,1,0)`, int64(key))
+			if _, err := x.s.reviewCarriedGates(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if !x.digitalFilmShown(t, key) {
+				t.Errorf("home in %d days, TMDB %q: closed before the update marked it", home, answers)
+			}
 		}
 	}
 }

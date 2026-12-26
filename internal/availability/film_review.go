@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -64,10 +65,21 @@ func (s *Service) savedFilmCopies(ctx context.Context, key core.RatingKey) ([]sa
 			continue
 		}
 		r.Protocol = cmp.Or(r.Protocol, protocol)
-		c.release = r
+		if c.release = r; key.Kind() == core.KindMovie {
+			c.release = readAgain(r)
+		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// readAgain reads a saved copy's name as this version does. It was stored with what the
+// version that saved it made of the name.
+func readAgain(r core.Release) core.Release {
+	if r.Name != "" {
+		r.Info = releaseparse.Parse(r.Name)
+	}
+	return r
 }
 
 // FilmCopies returns the saved copies of a film or an episode, whatever was thought of them.

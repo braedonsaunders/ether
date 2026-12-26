@@ -237,6 +237,9 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 			keep[key] = true
 			continue
 		}
+		if t.Type == core.TypeMovie {
+			r = readAgain(r)
+		}
 		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
 		if !input.usable(r.Protocol) {
 			settings[key] = settings[key] || !again[key]
@@ -292,14 +295,15 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		}
 	}
 	if len(closed) > 0 {
-		// A film that somebody has played, or that is out at home, goes for the owner's
-		// settings alone.
+		// A film that somebody has played, that is out at home or whose cinema dates
+		// aren't stored goes for the owner's settings alone.
 		played, err := s.playedFilms(ctx, closed)
 		if err != nil {
 			return nil, nil, err
 		}
 		closed = slices.DeleteFunc(closed, func(key core.RatingKey) bool {
-			return !settings[key] && (played[key] || releasepolicy.MoviePublicationFor(titles[key], input.now).OutAtHome)
+			dates := releasepolicy.MoviePublicationFor(titles[key], input.now)
+			return !settings[key] && (played[key] || dates.OutAtHome || dates.DatesIncomplete)
 		})
 	}
 	return openings, closed, ctx.Err()
