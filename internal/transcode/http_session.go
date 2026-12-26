@@ -894,7 +894,9 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					timer.Reset(step)
 					return
 				}
-				coolDownHardwareProcess(proc)
+				if !inputGone(lease) {
+					coolDownHardwareProcess(proc)
+				}
 				_ = pr.CloseWithError(errors.New("transcode: HTTP startup stalled"))
 				proc.Stop()
 			})
@@ -1011,7 +1013,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.log.Warn("progressive hardware decode failed; retrying with software decode", "hwaccel", spec.Accel.Name)
 		} else if hardwareFailed {
 			s.gpuFailover.rejectFor(s.m, spec.Accel, "hardware video processing failed")
-		} else if streamFailed && procErr != nil && n == 0 && hwDecode && attempt > 0 {
+		} else if streamFailed && procErr != nil && n == 0 && hwDecode && attempt > 0 && !inputGone(lease) {
 			// Twice for a reason that nobody knows: the processor decodes.
 			s.softwareDecode = true
 			hardwareFailed = true

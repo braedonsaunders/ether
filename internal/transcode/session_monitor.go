@@ -942,6 +942,17 @@ func (s *Session) finish(r *run) {
 	if s.cur != r {
 		return
 	}
+	if !s.liveInput && inputGone(r.inputWait) && (err != nil || r.produced == 0 || s.total > 0 && r.maxDone < s.total-1) {
+		// The film's server didn't come back. That is no fault of the encoder, the
+		// graphics card or the title, and a new run would get no more.
+		if next := r.next(); r.produced > 0 && !s.clientNearLocked(next) {
+			s.resumeAt = next // the player has more to play, and the server may be back then
+			return
+		}
+		s.failErr, s.inputFailed = errInputExhausted, true
+		s.log.Warn("the film's source did not come back; ending the conversion", "run", r.seq, "segment", r.next(), "playhead", s.lastReq)
+		return
+	}
 	stderr := r.stderr.String()
 	if err != nil && !s.liveInput && s.total > 0 && r.startSeg < s.total && s.headerFallbackPending != s.input && r.ranEmpty(stderr) {
 		if s.askProcessorLocked(r) {

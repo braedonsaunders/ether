@@ -144,7 +144,7 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	default:
 	}
 	err := fmt.Errorf("transcode: encoder made no progress for %s", timeout)
-	if decodeFlowing && s.fallbackDecodeLocked(r, stalledDecodeFallback, err.Error()) {
+	if decodeFlowing && !inputGone(r.inputWait) && s.fallbackDecodeLocked(r, stalledDecodeFallback, err.Error()) {
 		coolDownWatchdogDevice(r)
 		stop = r.proc
 		return
@@ -163,6 +163,12 @@ func (w *runWatchdog) check(s *Session, r *run) {
 func inputRefused(lease any) bool {
 	input, ok := lease.(interface{ EncoderInputRefused() bool })
 	return ok && input.EncoderInputRefused()
+}
+
+// inputGone reports an encoder input whose server didn't come back in time.
+func inputGone(lease any) bool {
+	input, ok := lease.(interface{ EncoderInputGone() bool })
+	return ok && input.EncoderInputGone()
 }
 
 // inputClock measures how long an encoder has given nothing. The time in which its

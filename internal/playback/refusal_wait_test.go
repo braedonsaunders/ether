@@ -531,10 +531,16 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 				g := s.current()
 				<-g.indexReady
 				h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionTranscode})
-				var failures atomic.Int32
+				var failures, told atomic.Int32
 				defer h.m.Subscribe(func(ev Event) {
 					if ev.Kind == "error" || ev.Kind == "input_failure" {
 						failures.Add(1)
+					}
+					if ev.Kind == "error" {
+						told.Add(1)
+						if o := ev.Session.AttemptOutcome; o.State != core.AttemptFailed || o.Code != "source_unavailable" || ev.Error == "" {
+							t.Errorf("the failure is told as %s %q", o.State, o.Code)
+						}
 					}
 				})()
 				s.sources = newSourceLifetime(1, "plex", "away")
@@ -575,6 +581,9 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 							t.Error("the encoder's watchers don't know why nothing comes")
 						}
 					}
+					if scope.EncoderInputGone() == tc.goesOn {
+						t.Errorf("the encoder's input is gone: %v", !tc.goesOn)
+					}
 				}
 				if tc.jumps {
 					// Refused further on, too, at a place that isn't played any more.
@@ -605,6 +614,12 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 				encoder()
 				if took := time.Since(again); took > 10*time.Second {
 					t.Fatalf("the next encoder waited for %v again", took)
+				}
+				for g.backgroundFailover.Load() {
+					time.Sleep(time.Second)
+				}
+				if n := told.Load(); n != 1 {
+					t.Fatalf("the failure is told %d times", n)
 				}
 			})
 		})

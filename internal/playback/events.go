@@ -61,7 +61,8 @@ func (m *Manager) emitEvent(kind string, s *session, err error) {
 // reason then, there was one: it is what the search for another copy came back
 // with, and the source's own error tells more.
 func (s *session) shownFailure(played *core.PlaySession, err error) error {
-	pictured := played.Watched > 0 || played.Experience != nil && played.Experience.Pictured
+	// Not every app tells how far it is. One that got a part of the film had a release.
+	pictured := played.Watched > 0 || played.Experience != nil && played.Experience.Pictured || s.mediaBytes.Load() > 0
 	if !pictured || events.ClassifyAttempt("playback", err, s.title, OwnerError(err)).State != core.AttemptEmpty {
 		return err
 	}

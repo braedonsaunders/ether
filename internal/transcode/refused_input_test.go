@@ -2,8 +2,10 @@ package transcode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
@@ -16,8 +18,11 @@ import (
 
 type refusedLease struct {
 	flowLease
-	refused atomic.Bool
+	refused, gone atomic.Bool
 }
+
+func (l *refusedLease) EncoderInputWaitingForData() bool { return false }
+func (l *refusedLease) EncoderInputGone() bool           { return l.gone.Load() }
 
 func (l *refusedLease) EncoderInputRefused() bool { return l.refused.Load() }
 
@@ -118,5 +123,34 @@ func TestHardwareDecodeWaitsForARefusingSource(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// The server doesn't come back and FFmpeg ends as if the film were over. The player has
+// what was made; whoever asks for more is told, and no other encoder is begun. While the
+// player has more to play, the rest is only put off: the server may be back by then.
+func TestConversionEndsWhenItsSourceDoesNotComeBack(t *testing.T) {
+	for _, near := range []bool{true, false} {
+		for _, exit := range []error{nil, errors.New("exit status 1")} {
+			t.Run(fmt.Sprintf("near=%v/%v", near, exit), func(t *testing.T) {
+				fr := newFakeRunner()
+				m := newTestManager(t, fr, config.Transcode{})
+				m.opts.maxAhead = time.Minute
+				lease := &refusedLease{}
+				lease.gone.Store(true)
+				p := &fakeProc{done: make(chan struct{}), kill: make(chan struct{}), err: exit}
+				close(p.done)
+				r := &run{proc: p, inputWait: lease, produced: 40, maxDone: 39}
+				s := &Session{m: m, log: slog.Default(), cur: r, total: 200, endSeg: -1, resumeAt: -1, segDur: 4 * time.Second, inflight: map[int]int{}, lastReq: 39, changed: make(chan struct{})}
+				if !near {
+					s.lastReq = 2
+				}
+				before := len(fr.runCalls)
+				s.finish(r)
+				if len(fr.runCalls) != before || s.inputFailed != near || near != errors.Is(s.failErr, errInputExhausted) || !near && s.resumeAt != 40 {
+					t.Fatalf("%d encoders begun, input failed=%v, %v, goes on at %d", len(fr.runCalls)-before, s.inputFailed, s.failErr, s.resumeAt)
+				}
+			})
+		}
 	}
 }

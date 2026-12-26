@@ -54,6 +54,7 @@ func (g *generation) looksForAnother(now time.Time) bool {
 type refusal struct {
 	at          int64
 	since, last time.Time
+	over        bool // the wait has run out, and nobody waits for this copy any more
 }
 
 // refused notes a refusal at an offset and returns when the first of them was. A player
@@ -73,14 +74,25 @@ func (g *generation) refused(at int64, now time.Time, encoder bool) time.Time {
 	return g.refusal.since
 }
 
+// giveUp ends the wait of a refusal without the server being back, and reports whether
+// this is the first to say so.
+func (g *generation) giveUp() (first bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	first, g.refusal.over = !g.refusal.over, true
+	return first
+}
+
 // served ends the refusal when the bytes at its place have arrived, or when a response
 // that was refused itself gets any: a player reads several places at once and drops some.
-func (g *generation) served(start, end int64, wasRefused bool) {
+// It reports whether none is left.
+func (g *generation) served(start, end int64, wasRefused bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if wasRefused || start <= g.refusal.at && g.refusal.at < end {
 		g.refusal = refusal{}
 	}
+	return g.refusal.since.IsZero()
 }
 
 // allows returns how long to wait before the source may be read again.
@@ -205,16 +217,16 @@ func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generatio
 		if n > 0 {
 			refusals.progress()
 			quiet = time.Now()
-			if picture.scope != nil {
-				picture.scope.refusal.waitUntil(time.Time{})
-			}
 			// What was stored before the refused place says nothing about the server.
-			g.served(at-n, at, false)
+			back := g.served(at-n, at, false)
+			if picture.scope != nil {
+				picture.scope.refusal.bytes(back)
+			}
 		}
 		if rerr == nil || werr != nil || ctx.Err() != nil {
 			return written, rerr, werr
 		}
-		if refusal == nil && picture.scope != nil && s.mediaBytes.Load() > 0 {
+		if refusal == nil && picture.scope != nil && s.mediaBytes.Load() > 0 && s.caps.BroadcastBitrateKbps <= 0 {
 			refusal, refusals.limit = &picture.scope.refusal, maxRefusalWait
 		}
 		outage := refusal != nil && g.outage(rerr)
@@ -227,13 +239,19 @@ func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generatio
 		}
 		if !ok || !s.isRegistered() || s.caps.BroadcastBitrateKbps > 0 {
 			refusal.waitUntil(time.Time{})
-			m.noteEncoderReadFailure(ctx, g, at, rerr)
+			waited := refusal != nil && !refusals.since.IsZero()
+			if waited {
+				refusal.giveUp()
+			}
+			if !waited || g.giveUp() {
+				m.noteEncoderReadFailure(ctx, g, at, rerr, waited)
+			} // else FFmpeg only asks again after the end
 			return written, rerr, nil
 		}
 		m.noteRefusalWait(s, g, rerr, wait)
 		if g.looksForAnother(m.now()) {
 			g.noteReadFailure(rerr)
-			m.backgroundLook(s, g, g.timeMapSnapshot().TimeAt(at), true)
+			m.backgroundLook(s, g, g.timeMapSnapshot().TimeAt(at), true, false)
 		}
 		pause := max(0, min(wait, most-time.Since(quiet)))
 		refusal.waitUntil(time.Now().Add(pause + encoderAsksAgain))
@@ -252,6 +270,20 @@ func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generatio
 type encoderRefusal struct {
 	mu    sync.Mutex
 	until time.Time // on the wall clock, for the encoder's watchers
+	gone  bool      // the wait has run out
+}
+
+// bytes notes that the encoder gets some, and whether they show that the server is back.
+func (r *encoderRefusal) bytes(back bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.until, r.gone = time.Time{}, r.gone && !back
+}
+
+func (r *encoderRefusal) giveUp() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gone = true
 }
 
 func (r *encoderRefusal) waitUntil(until time.Time) {

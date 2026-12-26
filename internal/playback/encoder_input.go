@@ -148,6 +148,14 @@ func (s *encoderInputScope) EncoderInputRefused() bool {
 	return s.refusal.waits(time.Now()) && s.pendingWrites.Load() == 0
 }
 
+// EncoderInputGone reports that the wait for the source's server has run out: another
+// encoder would get no more, and this one isn't to blame.
+func (s *encoderInputScope) EncoderInputGone() bool {
+	s.refusal.mu.Lock()
+	defer s.refusal.mu.Unlock()
+	return s.refusal.gone
+}
+
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
 func (s *encoderInputScope) InputErr() error {
 	s.mu.Lock()

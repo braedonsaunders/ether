@@ -289,7 +289,7 @@ func watchHTTPDecode(proc Process, reader *decodePipeReader, corruption *decodeC
 				if !flowing && reader.started.Load() {
 					continue
 				}
-				if !unsupportedHardwareDecode(stderr.String()) {
+				if !unsupportedHardwareDecode(stderr.String()) && !inputGone(lease) {
 					coolDownHardwareProcess(proc)
 				}
 				_ = reader.CloseWithError(errors.New("transcode: HTTP encoder stalled"))
