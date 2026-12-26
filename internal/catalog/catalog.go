@@ -253,6 +253,9 @@ type Catalog struct {
 	ownerCollectionLabels bool
 	commonWordTitles      int // see minCommonWordTitles
 	searchTotals          keptSearchTotals
+	lateTotal             chan struct{} // the one total that is counted on after its page
+	holdSearchTotal       func()        // tests: before a total behind its page
+	failSearchTotal       func() error  // tests: how such a total ends
 	pluginMatches         keptPluginMatches
 	shortNameMatches      keptPeople
 	childTotalsAlone      bool // tests: look at each season and episode
@@ -746,6 +749,7 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		stale = 24 * time.Hour
 	}
 	c := &Catalog{db: db, cfg: cfg, cfgVersion: &configVersion{}, log: log, plannerStatsWake: make(chan struct{}, 1), sortTitleDemand: make(chan struct{}),
+		lateTotal:  make(chan struct{}, 1),
 		writeGen:   catalogueWriteGeneration{folds: make(chan struct{}, 1)},
 		staleAfter: stale, listTTL: 15 * time.Minute, yearGap: 100 * time.Millisecond, yearAhead: make(chan core.RatingKey, 256),
 		genres: map[string]map[int]string{}, listCache: map[string]listEntry{},

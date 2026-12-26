@@ -163,6 +163,11 @@ func (c *Catalog) readChildTotal(ctx context.Context, db *sql.DB, typ core.Media
 	columns[len(columns)-1] = "CASE WHEN " + alias + ".key IN (SELECT key FROM catalog_keywords WHERE key>=" + firstChildKey + ")" +
 		" OR " + alias + ".key IN (SELECT key FROM catalog_owner_tags WHERE key>=" + firstChildKey + ") THEN " + alias + ".key ELSE 0 END AS key"
 	columns = append(columns, "r.name_rank AS name_rank", "CASE WHEN r.name_rank>0 OR r.native_score>=0.83 OR r.credit_score>=0.83 THEN 1 ELSE 0 END AS named")
+	giveWay, giveWayArgs, ended, err := c.totalGivesWay(ctx)
+	if err != nil {
+		return out, false, err
+	}
+	defer ended()
 	ownWhere := ""
 	for i, rules := range own {
 		rule := strings.Join(rules.own, " AND ")
@@ -179,10 +184,10 @@ func (c *Catalog) readChildTotal(ctx context.Context, db *sql.DB, typ core.Media
 	}
 	query := prefix + ", series AS MATERIALIZED (SELECT " + strings.Join(columns, ",") + ",COUNT(*) AS n" +
 		" FROM ranks r CROSS JOIN catalog_titles " + alias + " ON " + alias + ".key=r.key WHERE " + searchWithoutAlias("r.key") +
-		ownWhere + " GROUP BY " + strings.Join(group, ",") + ")" +
+		ownWhere + giveWay + " GROUP BY " + strings.Join(group, ",") + ")" +
 		" SELECT COALESCE(SUM(n),0),COALESCE(SUM(CASE WHEN name_rank=? THEN n END),0),COALESCE(MAX(named),0) FROM series " + alias +
 		" WHERE " + strings.Join(shows, " OR ")
-	args = append(args, int(core.ExactTitleName))
+	args = append(append(args, giveWayArgs...), int(core.ExactTitleName))
 	args = append(args, showArgs...)
 	var named int
 	if err := db.QueryRowContext(ctx, store.PlanOnce(db, query), args...).Scan(&out.total, &out.exact, &named); err != nil {

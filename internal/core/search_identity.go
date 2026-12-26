@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // CanonicalSearchPage is a page of already-authorized search results after
@@ -37,7 +38,11 @@ type SearchPageOrder struct {
 	// NoTotal reads the page and whether more follows, and counts nothing:
 	// CanonicalSearchPage.Total then ends one past the page if more follows.
 	// Only relevance order can do without the count.
-	NoTotal             bool
+	NoTotal bool
+	// TotalPatience is how much longer than its page a search waits for its
+	// total. A page that goes out before is one with NoTotal. The count goes on
+	// and is kept for the next page. Zero waits for the total.
+	TotalPatience       time.Duration
 	StartAt, AdjacentTo RatingKey
 }
 

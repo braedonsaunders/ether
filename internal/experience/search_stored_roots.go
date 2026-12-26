@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -69,6 +70,10 @@ func (s *Service) indexedResolvedTitles(ctx context.Context, v *core.User, query
 	return page.Page.Items, err
 }
 
+// searchTotalPatience is how much longer than its page Silo's search waits for
+// an exact total.
+const searchTotalPatience = 600 * time.Millisecond
+
 func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, keywordOnly bool) (frontend.SearchPage, bool, bool, error) {
 	perftrace.CatalogueBranchPhase(ctx, "source_policy")
 	ctx, pending := core.WithSearchPending(ctx)
@@ -79,6 +84,11 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
 		StartAt: q.StartAt, AdjacentTo: q.AdjacentTo,
 		NoTotal: q.NoTotal && !q.CheapTotal && !q.CountOnly,
+	}
+	if s.d.Protocol == "silo" && q.NoTotal && q.CheapTotal && !q.CountOnly {
+		// Its answer can say that the total isn't the exact one. For a word that
+		// very many episodes hold, the first count reads each of them from the disk.
+		order.TotalPatience = searchTotalPatience
 	}
 	order.MatchEpisodeParents = s.d.Protocol == "vela" && q.CatalogueOnly && slices.Equal(q.Types, []core.MediaType{core.TypeShow}) &&
 		slices.Contains(types, core.TypeShow) && !catalog.IsExternalTitleSearch(query)

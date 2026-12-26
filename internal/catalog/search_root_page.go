@@ -1089,7 +1089,11 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if personID {
 		limit = min(limit, max(0, PersonSearchLimit-offset))
 	}
-	page, err := c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+	read := c.readSearchRootPage
+	if order.TotalPatience > 0 && !personID {
+		read = c.readPageBeforeTotal
+	}
+	page, err := read(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
 	if personID {
 		page.Total = min(page.Total, PersonSearchLimit)
 		page.ExactTitlePrefix = min(page.ExactTitlePrefix, page.Total)
