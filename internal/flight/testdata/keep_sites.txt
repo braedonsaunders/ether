@@ -38,6 +38,7 @@ debrid.Engine.memoryDone outside Engine shutdown waits for the playback cache tr
 debrid.PlayTrials.idle outside Matching never acquires candidates or settles playback trials.
 debrid.analysisLease.done outside No media streaming, acquisition or add claims during matching.
 debrid.blockFlight.done outside No media streaming, acquisition or add claims during matching.
+debrid.blockWrite.done outside What is fetched to be kept waits for its own write to the cache disk; matching reads no media.
 debrid.connCap.freed outside No media streaming, acquisition or add claims during matching.
 debrid.connWatch.ready outside No media streaming, acquisition or add claims during matching.
 debrid.gateWaiter.ready outside No media streaming, acquisition or add claims during matching.
