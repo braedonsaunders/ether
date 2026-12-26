@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -54,12 +53,14 @@ func (c *Catalog) guestCoordinates(ctx context.Context, layout EpisodeLayout, by
 	if err != nil {
 		return nil, err
 	}
-	var named []EpisodeCoordinate
 	title := map[core.RatingKey]string{}
 	for _, t := range around {
 		title[t.Key] = t.Title
-		if releaseparse.EpisodeNamed(t.Title, words) {
-			named = append(named, layout.Episodes[slices.IndexFunc(layout.Episodes, func(ep EpisodeCoordinate) bool { return ep.Key == t.Key })])
+	}
+	var named []EpisodeCoordinate
+	for _, ep := range layout.Episodes {
+		if t, ok := title[ep.Key]; ok && releaseparse.EpisodeNamed(t, words) {
+			named = append(named, ep)
 		}
 	}
 	if len(named) == 1 {
