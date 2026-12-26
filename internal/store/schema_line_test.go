@@ -18,6 +18,7 @@ func TestSchemaLine(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var line schemaLine
 		person := perftrace.WithOrigin(t.Context(), "http plex")
+		loop := perftrace.WithOrigin(t.Context(), "loop")
 		leave, err := line.enter(t.Context(), false)
 		if err != nil {
 			t.Fatal(err)
@@ -35,7 +36,7 @@ func TestSchemaLine(t *testing.T) {
 			synctest.Wait()
 		}
 		gone, goes := context.WithCancel(person)
-		stand(t.Context(), "loop")
+		stand(loop, "loop")
 		stand(gone, "gone")
 		stand(person, "person")
 		goes()
@@ -135,7 +136,7 @@ func TestConnectionsReadAChangedSchemaInTurn(t *testing.T) {
 	}()
 	for waiting := 0; waiting == 0; runtime.Gosched() {
 		gate.schema.mu.Lock()
-		waiting = len(gate.schema.waiting[1])
+		waiting = len(gate.schema.waiting[0])
 		gate.schema.mu.Unlock()
 	}
 	select {

@@ -250,8 +250,19 @@ func holdCount(g *writeGate) int {
 	return g.walHolds
 }
 
+// opening counts the connections that are being opened beside one that came back.
+func opening(g *writeGate) (n int) {
+	pool := sqlitePoolOf(g.poolDB())
+	if pool == nil {
+		return 0
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return len(pool.opening)
+}
+
 // awaitHold waits until the hold that has begun has waiting chunk writers
-// and the reclaimer waits for an event. Without a hold there is nothing to
+// and the reclaimer waits for an event, with none on its way. Without a hold there is nothing to
 // wait for: it fails at once, as it does if the hold ends meanwhile.
 func awaitHold(t *testing.T, g *writeGate, waiting int) {
 	t.Helper()
@@ -260,7 +271,8 @@ func awaitHold(t *testing.T, g *writeGate, waiting int) {
 		t.Fatalf("chunk turns are not held, with a WAL of %d bytes and a %d-byte budget", measuredWAL(t, g), g.walBudget.Load())
 	}
 	for {
-		if held, n, settled := holdState(g); held && n == waiting && settled {
+		opening := opening(g) // looked at first: its end is an event
+		if held, n, settled := holdState(g); held && n == waiting && settled && opening == 0 {
 			return
 		}
 		select {

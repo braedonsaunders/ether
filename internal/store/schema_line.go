@@ -103,12 +103,14 @@ func withFirstInLine(ctx context.Context, first bool) context.Context {
 }
 
 // firstInLine reports whether ctx belongs to a request of an app, whose origin the
-// dispatcher names, or to whoever has the writer's turn, which everybody waits for.
+// dispatcher names, or to whoever has the writer's turn, which everybody waits for. Loops
+// have a name of their own; what has none may be a film that somebody watches.
 func firstInLine(ctx context.Context) bool {
 	if first, ok := ctx.Value(firstInLineKey{}).(bool); ok {
 		return first
 	}
-	return strings.HasPrefix(perftrace.Origin(ctx), "http ")
+	origin := perftrace.Origin(ctx)
+	return origin == "" || strings.HasPrefix(origin, "http ")
 }
 
 // schemaRead reports whether the connection has read the schema since it last changed.
@@ -133,8 +135,8 @@ func (c *sqliteConn) readSchema(ctx context.Context, setup bool) error {
 	return nil
 }
 
-// maySchema reports whether query can change the schema: its first word does, or it holds
-// more than one statement.
+// maySchema reports whether query can change the schema: its first word does, it holds
+// more than one statement, or it sets SQLite's number itself, as a table swap does.
 func maySchema(query string) bool {
 	query = strings.TrimSpace(query)
 	for _, verb := range []string{"CREATE", "DROP", "ALTER", "--", "/*"} {
@@ -142,7 +144,7 @@ func maySchema(query string) bool {
 			return true
 		}
 	}
-	return strings.Contains(query, ";")
+	return strings.Contains(query, ";") || strings.Contains(query, "schema_version=")
 }
 
 // changedSchema is called before a commit, or after a statement outside a transaction. If
@@ -256,6 +258,7 @@ func (p *sqliteConns) freshenIdle() {
 		p.mu.Unlock()
 		conn.closeLate()
 		err := conn.resetSession(ctx)
-		_ = p.takeBack(conn, err == nil && conn.schemaRead())
+		// It read, so it may have kept the write-ahead log from being truncated.
+		_ = p.put(conn, err == nil && conn.schemaRead())
 	}
 }
