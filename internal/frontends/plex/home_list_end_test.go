@@ -111,10 +111,14 @@ func TestHomeOfASourceThatNeverAnswers(t *testing.T) {
 }
 
 // Without anything else to show the list of the rows is not cut: somebody who has begun
-// nothing yet, and a TV that asks for Continue Watching elsewhere.
+// nothing yet, a TV that asks for Continue Watching elsewhere, and who names other rows.
 func TestTheListHasItsTimeWhenItIsAll(t *testing.T) {
 	for _, path := range []string{"/hubs/promoted?count=12", "/hubs/promoted?count=12&contentDirectoryID=1"} {
-		for product, begun := range map[string][]*core.User{"Plex Web": nil, "Plex for Android (TV)": {&ownerUser}, "Plex for Fire TV": {&ownerUser}} {
+		for product, begun := range map[string][]*core.User{"Plex Web": nil, "Plex for Android (TV)": {&ownerUser}, "Plex for Fire TV": {&ownerUser}, "Plex for iOS": {&ownerUser}} {
+			path := path
+			if product == "Plex for iOS" {
+				path += "&identifier=home.picks"
+			}
 			t.Run(product+path, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					f, source, _ := silentHome(begun...)

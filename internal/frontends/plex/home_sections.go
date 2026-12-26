@@ -891,7 +891,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	nativeContinue := promotedOnly && plexSplitContinueTV(pr)
 	promoteContinue := !nativeContinue && (splitHome || pinIndependentHome || !perDirectory) &&
 		composed && !shelves && firstSec != 0 && s.movedHomeContinue(ctx, pr)
-	showContinue := !nativeContinue && (!excludeContinue || promoteContinue)
+	showContinue := !nativeContinue && (!excludeContinue || promoteContinue) && selection.keep("home.continue", movedContinueHubID)
 	includeContinue := false
 	// A hidden progress row still claims its Designer slot, matching /hubs.
 	if (!excludeContinue || composed) && firstSec != 0 {

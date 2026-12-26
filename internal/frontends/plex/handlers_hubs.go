@@ -1330,7 +1330,8 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	outcome := homeComplete
 	if s.recommender() != nil && wholeHome(ctx) {
 		// A source that never answers must not keep Continue Watching, too.
-		something := len(progress) > 0 && len(progress[0].Items) > 0 && !nativeContinue && (!excludeContinue || promoteContinue)
+		something := len(progress) > 0 && len(progress[0].Items) > 0 && !nativeContinue && (!excludeContinue || promoteContinue) &&
+			selection.keep("home.continue", movedContinueHubID)
 		if part, done, ok := homeListPart(ctx, something); ok {
 			rows, err := s.recommendHome(part, pr, hc, s.saferFetchCount(pr.User, candidateCount))
 			if done() {
