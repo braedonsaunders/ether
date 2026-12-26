@@ -533,3 +533,32 @@ func TestStepsThatCannotStartAreNotOffered(t *testing.T) {
 		t.Fatalf("limits %+v", limits)
 	}
 }
+
+// Vela's steps are always encoded by the server that offers them, also when another
+// machine could take the start. So its own encoder may say which ones can start.
+func TestVelaStepsStayOnTheServerThatOffersThem(t *testing.T) {
+	b, tc := capBroker(t, 0)
+	remote := newFakeFallbackDistributed()
+	b.deps.DistributedHLS = remote
+	req := capRequest(0, 0, 0)
+	req.Protocol, req.Intent.Options.DirectPlay, req.Intent.OriginalPlayback = "vela", false, nil
+	plan, err := b.Plan(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Open(t.Context(), frontend.OpenRequest{Viewer: req.Viewer, Device: req.Device, Protocol: "vela", PlanID: plan.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := frontend.SessionAccess{Viewer: req.Viewer, Device: req.Device, Protocol: "vela"}
+	rungs, err := b.QualityRungs(t.Context(), access, s.ID)
+	if err != nil || len(rungs) == 0 {
+		t.Fatal(rungs, err)
+	}
+	if _, err := b.StartStream(t.Context(), access, s.ID, frontend.StreamRequest{Format: frontend.StreamHLS, LazyStart: true, Continuous: true, FixedQualityRung: rungs[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if tc.starts != 1 || remote.startCalls != 0 || tc.last.FixedVelaRung != rungs[0].ID {
+		t.Fatalf("%d starts here, %d on the other machine, step %q", tc.starts, remote.startCalls, tc.last.FixedVelaRung)
+	}
+}
