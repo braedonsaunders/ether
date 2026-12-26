@@ -1314,25 +1314,8 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	hc := s.hubContext(pr, 0)
 	mc := hubContainer()
 	ctx = withHomeWindows(ctx)
-	var hubs []frontend.Hub
-	outcome := homeComplete
-	if s.recommender() != nil && wholeHome(ctx) {
-		var err error
-		hubs, err = s.recommendHome(ctx, pr, hc, s.saferFetchCount(pr.User, candidateCount))
-		if err != nil {
-			s.log.Warn("home hubs", "err", err)
-		}
-		outcome = homeRecommendationOutcome(err)
-	}
 	selection := selectHomeHubs(q)
 	selected := selection.identifiers
-	if source, ok := s.recommender().(collectionCardHubSource); ok && wholeHome(ctx) {
-		if part, done, ok := homePart(ctx); ok {
-			if cards := source.CollectionCardHubs(part, pr.User, hc, count); done() {
-				hubs = append(hubs, cards...)
-			}
-		}
-	}
 	excludeContinue := metadataOptionOn(q.Get("excludeContinueWatching"))
 	nativeContinue := promotedOnly && plexSplitContinueTV(pr)
 	promoteContinue := composed && !nativeContinue && s.movedHomeContinue(ctx, pr)
@@ -1343,6 +1326,28 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	// A hidden progress row still claims its Designer slot, as on scoped Home.
 	includeContinue := (!excludeContinue || composed) && homeWants(ctx, "home.continue") && s.homeContinueEnabled(ctx, pr)
 	progress := s.homeProgressSpecs(ctx, pr, candidateSelection, includeContinue, count)
+	var hubs []frontend.Hub
+	outcome := homeComplete
+	if s.recommender() != nil && wholeHome(ctx) {
+		// A source that never answers must not keep Continue Watching, too.
+		something := len(progress) > 0 && len(progress[0].Items) > 0 && !nativeContinue && (!excludeContinue || promoteContinue)
+		if part, done, ok := homeListPart(ctx, something); ok {
+			rows, err := s.recommendHome(part, pr, hc, s.saferFetchCount(pr.User, candidateCount))
+			if done() {
+				if err != nil {
+					s.log.Warn("home hubs", "err", err)
+				}
+				hubs, outcome = rows, homeRecommendationOutcome(err)
+			}
+		}
+	}
+	if source, ok := s.recommender().(collectionCardHubSource); ok && wholeHome(ctx) {
+		if part, done, ok := homePart(ctx); ok {
+			if cards := source.CollectionCardHubs(part, pr.User, hc, count); done() {
+				hubs = append(hubs, cards...)
+			}
+		}
+	}
 	var discovery []frontend.Hub
 	if wholeHome(ctx) {
 		if part, done, ok := homePart(ctx); ok {

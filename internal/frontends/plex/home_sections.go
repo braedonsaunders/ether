@@ -891,6 +891,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	nativeContinue := promotedOnly && plexSplitContinueTV(pr)
 	promoteContinue := !nativeContinue && (splitHome || pinIndependentHome || !perDirectory) &&
 		composed && !shelves && firstSec != 0 && s.movedHomeContinue(ctx, pr)
+	showContinue := !nativeContinue && (!excludeContinue || promoteContinue)
 	includeContinue := false
 	// A hidden progress row still claims its Designer slot, matching /hubs.
 	if (!excludeContinue || composed) && firstSec != 0 {
@@ -983,7 +984,11 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	collectionCards := func(sec Section, pc frontend.HubContext) []frontend.Hub {
 		if sec.ID == firstSec && !shelves && wholeHome(ctx) {
 			if source, ok := s.recommender().(collectionCardHubSource); ok {
-				return source.CollectionCardHubs(ctx, pr.User, pc, count)
+				if part, done, ok := homePart(ctx); ok {
+					if cards := source.CollectionCardHubs(part, pr.User, pc, count); done() {
+						return cards
+					}
+				}
 			}
 		}
 		return nil
@@ -1109,23 +1114,24 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		// Designer Home uses shared recommendation candidates. The library's
 		// native Recently Added shelf belongs to its Recommended tab.
 		if !composed && isVideoSection(sec) && wholeHome(ctx) {
-			if ra, err := s.recentlyAddedHub(secCtx, pr, sec, count, nil); err == nil && ra.ID != "" {
-				specs = append(specs, ra)
+			if part, done, ok := homePart(secCtx); ok {
+				if ra, err := s.recentlyAddedHub(part, pr, sec, count, nil); done() && err == nil && ra.ID != "" {
+					specs = append(specs, ra)
+				}
 			}
 		}
-		if s.recommender() != nil && homeWants(ctx, upNextHubID) && (len(specs)+len(pages) == 0 || homeStep(ctx)) {
-			part, done := secCtx, func() bool { return true }
-			if len(specs)+len(pages) > 0 {
-				part, done, _ = homePart(secCtx)
+		if s.recommender() != nil && homeWants(ctx, upNextHubID) {
+			var sectionHubs []frontend.Hub
+			something := len(specs)+len(pages) > 0 || len(progress) > 0 && len(progress[0].Items) > 0 && showContinue
+			if part, done, ok := homeListPart(secCtx, something); ok {
+				rows, err := s.recommendSectionFor(part, pr, sec, pc, s.saferFetchCount(pr.User, candidateCount))
+				if done() {
+					if err != nil {
+						s.log.Warn("section home hubs", "section", sec.ID, "err", err)
+					}
+					sectionHubs, outcome = rows, max(outcome, homeRecommendationOutcome(err))
+				}
 			}
-			sectionHubs, err := s.recommendSectionFor(part, pr, sec, pc, s.saferFetchCount(pr.User, candidateCount))
-			if !done() {
-				sectionHubs, err = nil, nil
-			}
-			if err != nil {
-				s.log.Warn("section home hubs", "section", sec.ID, "err", err)
-			}
-			outcome = max(outcome, homeRecommendationOutcome(err))
 			for _, h := range sectionHubs {
 				view, ok := frontend.SectionView(h, sec.Type)
 				if !ok {

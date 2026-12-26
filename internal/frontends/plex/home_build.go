@@ -859,6 +859,15 @@ func homePart(ctx context.Context) (part context.Context, done func() bool, ok b
 	}, true
 }
 
+// homeListPart is homePart for the list of the rows, when there is something else to show.
+// Without that the list is all there is, and it has until the app gives up.
+func homeListPart(ctx context.Context, something bool) (part context.Context, done func() bool, ok bool) {
+	if !something {
+		return ctx, func() bool { return true }, true
+	}
+	return homePart(ctx)
+}
+
 // homeLateRow is a row that is prepared and painted together with the first ones, and
 // that may be left out. It ends like a part (homePart), but alone: the rows beside it
 // stay.
