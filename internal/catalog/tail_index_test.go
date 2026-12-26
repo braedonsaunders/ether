@@ -159,7 +159,9 @@ func TestLeanTitleIndexMatchesBuilder(t *testing.T) {
 	for _, n := range names {
 		tb.add(n)
 	}
-	tb.finish(a)
+	if err := tb.finish(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
 	buildLeanTitleIndex(b, len(names), func(i int) []string { return names[i] })
 	a.lx.surface, b.lx.surface = nil, nil
 	if fmt.Sprint(a.lx) != fmt.Sprint(b.lx) {
