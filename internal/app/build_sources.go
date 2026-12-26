@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/newznab"
@@ -75,6 +76,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	a.startRechecker(ctx, cfg.Server.NodeRoles)
+	a.diskRoom = diskroom.New(log.With("component", "cache"))
 	a.engine = stream.New(a.fetcher, a.cache, a.vaultStreamOptions(cfg), log.With("component", "stream"))
 	a.closers = append(a.closers, a.shutdownCloser("Usenet stream engine", "services", func() { _ = a.engine.Close() }))
 
@@ -222,7 +224,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		ss.SetUsenetReady(usenetReady)
 	}
 	eng := ss.WrapEngine(a.engine)
-	a.media = debrid.NewEngine(a.debrid, debrid.EngineOptions{Inner: eng, Health: eng, Cache: a.cache, MemoryCache: a.memoryCache, Logger: log.With("component", "debrid")})
+	a.media = debrid.NewEngine(a.debrid, debrid.EngineOptions{Inner: eng, Health: eng, Cache: a.cache, MemoryCache: a.memoryCache, DiskRoom: a.diskRoom, Logger: log.With("component", "debrid")})
 	a.closers = append(a.closers, func() { a.media.Close() })
 	a.sources = debrid.NewIndexer(&livetv.VODIndexer{Inner: ss, Service: func() *livetv.Service { return a.livetv }}, a.debrid)
 	a.sources.SetPackNamer(a.engine)

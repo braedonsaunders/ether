@@ -63,7 +63,7 @@ func (a *App) vaultPinnedReleases(shared bool) func(context.Context, *sql.Tx) ([
 
 func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 	o := stream.OptionsFromConfig(cfg)
-	o.MemoryCache = a.memoryCache
+	o.MemoryCache, o.DiskRoom = a.memoryCache, a.diskRoom
 	cacheDir := filepath.Join(a.opts.DataDir, "cache")
 	if a.cache != nil {
 		cacheDir = a.cache.Directory()

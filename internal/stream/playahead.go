@@ -1090,3 +1090,12 @@ func (s *source) extensionShare(room, held int64) (int64, bool) {
 	}
 	return pool, short
 }
+
+// playedRate is what all films played now need, in bytes a second.
+func (e *Engine) playedRate() (sum int64) {
+	e.playSources.Range(func(k, _ any) bool {
+		sum += k.(*source).playRate.Load()
+		return true
+	})
+	return sum
+}

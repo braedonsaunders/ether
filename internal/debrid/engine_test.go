@@ -337,9 +337,10 @@ func TestEngineCheck(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatalf("check %v %v", ok, err)
 	}
-	// The head block the check read is where Open looks for it.
-	if !r.cache.Has(r.rel.ID, 0) {
-		t.Fatal("check did not warm the head block")
+	// The head block the check read goes to where Open looks for it. The check doesn't
+	// wait for the disk.
+	for !r.cache.Has(r.rel.ID, 0) {
+		time.Sleep(time.Millisecond)
 	}
 	r.media.mu.Lock()
 	r.media.size = 1

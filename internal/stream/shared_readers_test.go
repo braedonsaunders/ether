@@ -28,7 +28,7 @@ const sharedPart = 64 << 10
 func waitPersisted(e *Engine) {
 	for {
 		e.mu.Lock()
-		idle := len(e.flights) == 0 && e.persistBytes == 0 && len(e.persisting) == 0
+		idle := len(e.flights) == 0 && e.diskRoom.Waiting() == 0 && len(e.persisting) == 0
 		e.mu.Unlock()
 		if idle {
 			return

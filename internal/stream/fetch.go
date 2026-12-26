@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -851,11 +852,8 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 			<-winner.stored
 			if winner.putErr != nil && won != nil && fo.cacheID != "" && e.cache != nil {
 				winner.retryPut.Do(func() {
-					winner.retryPutErr = errCacheBehind
-					e.mu.Lock()
-					release, _ := e.tryReserveSegmentWriteLocked(int64(cap(won.data)), false)
-					e.mu.Unlock()
-					if release != nil {
+					winner.retryPutErr = diskroom.ErrBehind
+					if release := e.diskRoom.Try(int64(cap(won.data))); release != nil {
 						defer release()
 						winner.retryPutErr = e.putSegment(fo.cacheID, key.seg, won)
 					}
@@ -868,8 +866,8 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	skipped := false
 	if write && !fo.noHot {
 		// A reader gets its article whether or not the disk has time for it.
-		if releaseWrite, _ = e.tryReserveSegmentWriteLocked(int64(cap(seg.data)), false); releaseWrite == nil {
-			write, skipped, fl.putErr = false, true, errCacheBehind
+		if releaseWrite = e.diskRoom.Try(int64(cap(seg.data))); releaseWrite == nil {
+			write, skipped, fl.putErr = false, true, diskroom.ErrBehind
 		}
 	}
 	if err == nil {
@@ -899,7 +897,7 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	e.publishLocked(fl, seg, err)
 	e.mu.Unlock()
 	if skipped {
-		e.noteCacheBehind()
+		e.diskRoom.Skipped(e.playedRate)
 	}
 	if registered {
 		defer func() {
@@ -933,7 +931,7 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 		// reader that needs it meanwhile has it.
 		if write {
 			var perr error
-			if releaseWrite, perr = e.waitReserveSegmentWrite(ctx, int64(cap(seg.data))); perr != nil {
+			if releaseWrite, perr = e.diskRoom.Wait(ctx, int64(cap(seg.data))); perr != nil {
 				write, fl.putErr = false, perr
 			}
 		}

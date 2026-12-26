@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/segcache"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -202,7 +203,7 @@ func sha256Hex(b []byte) string {
 
 // diskPutFile is the part of a remote file diskPut and diskGet use.
 func diskPutFile(cache core.SegmentCache, tag [8]byte, idx int64, n int) *remoteFile {
-	return &remoteFile{e: &Engine{cache: cache, block: defaultBlockSize}, id: "file-1", tag: tag,
+	return &remoteFile{e: &Engine{cache: cache, block: defaultBlockSize, diskRoom: diskroom.New(nil)}, id: "file-1", tag: tag,
 		stored: map[int64]bool{}, size: idx*defaultBlockSize + int64(n), nblocks: idx + 1}
 }
 
@@ -222,7 +223,7 @@ func TestDiskPutMatchesStoredFormat(t *testing.T) {
 		}
 		// A plain cache receives the joined record.
 		plain := newMemCache()
-		diskPutFile(plain, c.tag, c.idx, len(c.data)).diskPut(c.idx, c.data)
+		diskPutFile(plain, c.tag, c.idx, len(c.data)).diskPut(t.Context(), c.idx, c.data)
 		rec, _ := plain.Get("file-1", int(c.idx))
 		if len(rec) != want.recordLen || sha256Hex(rec) != want.recordSum {
 			t.Fatalf("%s: plain cache record differs", c.label)
@@ -234,7 +235,7 @@ func TestDiskPutMatchesStoredFormat(t *testing.T) {
 			t.Fatal(err)
 		}
 		f := diskPutFile(local, c.tag, c.idx, len(c.data))
-		f.diskPut(c.idx, c.data)
+		f.diskPut(t.Context(), c.idx, c.data)
 		if !f.stored[c.idx] {
 			t.Fatalf("%s: block not marked stored", c.label)
 		}
@@ -265,7 +266,7 @@ func TestDiskPutMatchesStoredFormat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		diskPutFile(a, c.tag, c.idx, len(c.data)).diskPut(c.idx, c.data)
+		diskPutFile(a, c.tag, c.idx, len(c.data)).diskPut(t.Context(), c.idx, c.data)
 		if got, ok := diskPutFile(b, c.tag, c.idx, len(c.data)).diskGet(t.Context(), c.idx); !ok || !bytes.Equal(got, c.data) {
 			t.Fatalf("%s: other node reads a different block (found=%v)", c.label, ok)
 		}

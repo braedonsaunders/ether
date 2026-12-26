@@ -398,7 +398,7 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 		return offset, offset, core.ErrNotAvailable
 	}
 	end := offset + min(length, f.size-offset)
-	ctx = core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window)
+	ctx = withKeepOnly(core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window))
 	// A Range often starts well ahead of the last reported viewer position.
 	// Obsolete runs may be retired while we wait for them.
 	start, next = offset, offset
@@ -427,8 +427,9 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 			if err != nil {
 				return start, next, err
 			}
+			f.keep(ctx, idx, data)
 			if !f.diskHas(ctx, idx) {
-				f.diskPut(idx, data)
+				f.diskPut(ctx, idx, data)
 				if !f.diskHas(ctx, idx) {
 					return start, next, core.ErrNotAvailable
 				}

@@ -14,6 +14,14 @@ func (e *Engine) HoldIdleDisk(id string) (release func(), ok bool) {
 	if e.openFiles[id] > 0 || e.clearingDisk[id] != nil {
 		return nil, false
 	}
+	if f := e.files[id]; f != nil {
+		f.bmu.Lock()
+		writing := len(f.writing) > 0
+		f.bmu.Unlock()
+		if writing {
+			return nil, false
+		}
+	}
 	done := make(chan struct{})
 	e.clearingDisk[id] = done
 	return func() {

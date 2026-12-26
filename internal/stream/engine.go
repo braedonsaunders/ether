@@ -34,6 +34,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	disccache "github.com/braedonsaunders/ether/internal/disc/cache"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/ramcache"
@@ -64,6 +65,8 @@ type Options struct {
 	// HotBufferBytes bounds decoded segments kept in memory across all
 	// sources (default 256 MiB).
 	HotBufferBytes int64
+	// DiskRoom bounds what waits for the cache disk. nil is a room of its own.
+	DiskRoom *diskroom.Room
 	// ReadAheadMin is the initial read-ahead window of a sequential reader
 	// (default 4 MiB). It grows with delivery up to ReadAheadMax
 	// (default 128 MiB), subject to the decoded cache budget.
@@ -240,7 +243,8 @@ type Engine struct {
 	opts       Options
 	log        *slog.Logger
 	hot        *hotBuffer
-	homes      *fileHomes    // cache namespaces holding each posted file (shared_homes.go)
+	homes      *fileHomes // cache namespaces holding each posted file (shared_homes.go)
+	diskRoom   *diskroom.Room
 	hedgeDelay time.Duration // bounded live wait on an existing speculative flight
 
 	// testHook, set only by tests, runs at the points named by hookPoint.
@@ -260,18 +264,10 @@ type Engine struct {
 	articleFlights map[articleRef][]articleFlight
 	persisting     map[persistKey]*persisting
 	cacheWriters   map[string]int
-	persistBytes   int64         // decoded bytes charged to active disk writes, guarded by mu
-	persisted      int           // the articles these are, guarded by mu
-	persistRoom    chan struct{} // closed when a writer releases its charge, guarded by mu
-	persistSince   time.Time     // since when bytes are charged without a break, guarded by mu
-	persistDone    int64         // bytes written since then, guarded by mu
-	// Articles not kept since the last log line about it, guarded by mu.
-	cacheSkipped      int
-	cacheBehindLogged time.Time
-	clearingDisk      map[string]chan struct{}
-	wg                sync.WaitGroup // fetch and persistence work
-	memoryDone        chan struct{}  // lifetime of the cache trim loop
-	closed            bool
+	clearingDisk   map[string]chan struct{}
+	wg             sync.WaitGroup // fetch and persistence work
+	memoryDone     chan struct{}  // lifetime of the cache trim loop
+	closed         bool
 
 	fetches, fetchedBytes, hotHits, cacheHits, missing, coalesced, active atomic.Int64
 	// sharedHits counts cacheHits read from another listing of the same file.
@@ -363,6 +359,10 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 	}
 	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
+	room := opts.DiskRoom
+	if room == nil {
+		room = diskroom.New(logger)
+	}
 	e := &Engine{
 		repairGate:    make(chan struct{}, 1),
 		repairPersist: make(chan struct{}, 1),
@@ -375,6 +375,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		hot:           newHotBuffer(opts.HotBufferBytes),
 		homes:         newFileHomes(opts.FileHomesDir, releaseCachedFunc(cache), logger.With("component", "stream")),
 		hedgeDelay:    liveHedgeDelay,
+		diskRoom:      room,
 		ctx:           ctx,
 		cancel:        cancel,
 		releases:      map[string]*list.Element{},
@@ -382,7 +383,6 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		flights:       map[flightKey]*flight{},
 		persisting:    map[persistKey]*persisting{},
 		cacheWriters:  map[string]int{},
-		persistRoom:   make(chan struct{}),
 		clearingDisk:  map[string]chan struct{}{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}

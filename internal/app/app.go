@@ -35,6 +35,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/disc/bdj"
 	"github.com/braedonsaunders/ether/internal/discovery"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/episodeorder"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -406,6 +407,7 @@ type App struct {
 	cache               *segcache.Cache
 	cacheEvictionMu     sync.Mutex
 	memoryCache         *ramcache.Cache
+	diskRoom            *diskroom.Room // what waits for the cache disk, of both engines
 	mediaFiles          *blobcache.Cache
 	cacheConfig         atomic.Pointer[config.Cache]
 	cacheStartupIssue   *cacheStartupIssue

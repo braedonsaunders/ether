@@ -1296,7 +1296,7 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			if rctx.Err() == nil && fo.noHot && hc != nil && !hc.Has(releaseID, global) && !covered(j.pf, j.i) &&
 				e.beginCacheWrite(rel, releaseID) {
 				defer e.endCacheWrite(rel, releaseID)
-				release, perr := e.waitReserveSegmentWrite(rctx, int64(cap(seg.data)))
+				release, perr := e.diskRoom.Wait(rctx, int64(cap(seg.data)))
 				if perr == nil {
 					defer release()
 					perr = e.putSegment(releaseID, global, seg)

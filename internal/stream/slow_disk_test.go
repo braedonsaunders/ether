@@ -129,9 +129,7 @@ func TestThePlayerNeverWaitsForTheCacheDisk(t *testing.T) {
 					t.Errorf("a read waited %v with Usenet %v away", longest, f.latency)
 				}
 				fetchedOnce(t, f)
-				e.mu.Lock()
-				waiting := e.persistBytes
-				e.mu.Unlock()
+				waiting := e.diskRoom.Waiting()
 				if waiting > 16<<20 {
 					t.Errorf("%d bytes wait for the disk", waiting)
 				}
@@ -163,9 +161,7 @@ func TestAPrefetchWaitsForTheCacheDisk(t *testing.T) {
 		go func() { done <- e.DurablePrefetch(t.Context(), "film", doc, 0, src.plan.size) }()
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		e.mu.Lock()
-		waiting := e.persistBytes
-		e.mu.Unlock()
+		waiting := e.diskRoom.Waiting()
 		if waiting == 0 || waiting > 8<<20 {
 			t.Errorf("%d bytes of a prefetch wait for the disk, want at most half of 16 MiB", waiting)
 		}

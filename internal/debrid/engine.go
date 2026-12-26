@@ -20,6 +20,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lane"
@@ -96,6 +97,8 @@ type EngineOptions struct {
 	// Cache stores fetched blocks on disk (nil keeps them in memory only).
 	Cache       core.SegmentCache
 	MemoryCache *ramcache.Cache
+	// DiskRoom bounds what waits for the cache disk. nil is a room of its own.
+	DiskRoom *diskroom.Room
 	// HTTPClient and HedgeClient read media; they must use separate
 	// connection pools so a hedged request opens a fresh connection.
 	HTTPClient  *http.Client
@@ -117,6 +120,7 @@ type Engine struct {
 	inHC                     core.HealthChecker
 	cache                    core.SegmentCache
 	memoryCache              *ramcache.Cache
+	diskRoom                 *diskroom.Room
 	hc                       *http.Client
 	hedge                    *http.Client
 	ownedPrimary, ownedHedge bool
@@ -256,7 +260,7 @@ func configureStreamingTransport(tr *http.Transport, limit *connCap, wrap ...fun
 
 // NewEngine wraps inner with debrid streaming.
 func NewEngine(svc *Service, opts EngineOptions) *Engine {
-	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, memoryCache: opts.MemoryCache, hc: opts.HTTPClient, hedge: opts.HedgeClient,
+	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, memoryCache: opts.MemoryCache, diskRoom: opts.DiskRoom, hc: opts.HTTPClient, hedge: opts.HedgeClient,
 		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, block: opts.BlockSize, stall: bodyStallTimeout, files: map[string]*remoteFile{}, openFiles: map[string]int{}, clearingDisk: map[string]chan struct{}{}}
 	if e.inHC == nil {
 		e.inHC, _ = opts.Inner.(core.HealthChecker)
@@ -300,6 +304,9 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	}
 	if e.log == nil {
 		e.log = slog.Default()
+	}
+	if e.diskRoom == nil {
+		e.diskRoom = diskroom.New(e.log)
 	}
 	limit.log = e.log
 	e.limit = limit
@@ -958,7 +965,7 @@ const (
 	fetchUrgent    fetchMode = iota // a reader is waiting: hedged, may use every connection
 	fetchReadAhead                  // speculative; cancelled by seeks
 	fetchPrefetch                   // background warm-up; disk only
-	fetchDurable                    // urgent, but published only once on disk (health checks)
+	fetchDurable                    // urgent, one request for the head of a film (health checks)
 	fetchMetadata                   // container index/metadata reads: single-conn, no hedge
 	fetchEdgeProbe
 	fetchSpeedProbe
@@ -1127,6 +1134,7 @@ type remoteFile struct {
 	delivered      *lru.Cache[int64, struct{}] // guarded by Engine.historyMu
 	bmu            sync.Mutex
 	flights        map[int64]*blockFlight
+	writing        map[int64]*blockWrite // on their way to the disk
 	mem            *lru.Cache[int64, []byte]
 	memoryIdle     bool // prevents late fetch completion from refilling a closed file
 	edgeBytes      int64
@@ -1820,6 +1828,9 @@ func (f *remoteFile) blockLen(idx int64) int64 {
 }
 
 func (f *remoteFile) memGetLocked(idx int64) []byte {
+	if w := f.writing[idx]; w != nil {
+		return w.data
+	}
 	if data := f.edges[idx]; data != nil {
 		return data
 	}
@@ -1901,7 +1912,7 @@ func (f *remoteFile) inMemoryLocked(idx int64) bool {
 }
 
 func (f *remoteFile) storedInMemoryLocked(idx int64) bool {
-	return f.edges[idx] != nil || f.mem.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil
+	return f.writing[idx] != nil || f.edges[idx] != nil || f.mem.Contains(idx) || f.cacheBlock(idx) != nil || f.historyBlock(idx) != nil
 }
 
 // onDisk reports a block the segment cache still holds. The cache evicts on
@@ -1976,10 +1987,7 @@ func (f *remoteFile) diskHas(ctx context.Context, idx int64) bool {
 	return true
 }
 
-func (f *remoteFile) diskPut(idx int64, data []byte) {
-	if f.e.passThrough() {
-		return
-	}
+func (f *remoteFile) store(idx int64, data []byte) {
 	var err error
 	if pw, ok := f.e.cache.(core.SegmentPartsWriter); ok {
 		// The cache writes the tag and the block as they are: no joined
@@ -2977,20 +2985,12 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 		if pl, _ := f.payload(); pl.Provider != "" {
 			f.e.stats.addProviderBytes(pl.Provider, int64(len(buf)))
 		}
-		if mode == fetchPrefetch || mode == fetchDurable {
-			// Warmed blocks must outlive the read that requested them,
-			// even when the in-memory window is under pressure.
-			f.diskPut(idx, buf)
-			if reserve != nil {
-				reserve.next.Store(idx + 1)
-			}
-			f.finish(idx, fls[i], mode)
-		} else {
-			if reserve != nil {
-				reserve.next.Store(idx + 1)
-			}
-			f.finish(idx, fls[i], mode)
-			f.diskPut(idx, buf)
+		if reserve != nil {
+			reserve.next.Store(idx + 1)
+		}
+		if !f.publish(ctx, idx, fls[i], mode) {
+			f.endRun(first, fls, i+1, reserve)
+			break
 		}
 		// A published block belongs to the cache and its readers now; do
 		// not keep it alive until the rest of a long run has arrived.
@@ -3180,6 +3180,10 @@ func (f *remoteFile) prefetch(ctx context.Context, ranges [][2]int64) error {
 		return err
 	}
 	maxRun, _, _ := f.e.tuning()
+	if !tail && !core.IsEncoderWarm(ctx) && !core.IsWarmExtras(ctx) && !core.IsSubtitleRead(ctx) &&
+		(!core.HasWarmReadWindow(ctx) || core.SourceReadOrigin(ctx).Component == "playback.reserve") {
+		ctx = withKeepOnly(ctx)
+	}
 	if core.IsUnattendedMedia(ctx) {
 		return f.prefetchSerial(ctx, ranges, f.backgroundRun(maxRun))
 	}
@@ -3229,6 +3233,7 @@ func (f *remoteFile) prefetch(ctx context.Context, ranges [][2]int64) error {
 							return
 						}
 						if fl.err == nil {
+							f.keep(ctx, i, fl.data)
 							continue
 						}
 					}
@@ -3241,6 +3246,7 @@ func (f *remoteFile) prefetch(ctx context.Context, ranges [][2]int64) error {
 						return
 					}
 					core.AddPrefetchBytes(ctx, len(data))
+					f.keep(ctx, i, data)
 				}
 			}(idx, n)
 			idx += n
