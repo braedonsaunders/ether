@@ -262,10 +262,15 @@ type Engine struct {
 	cacheWriters   map[string]int
 	persistBytes   int64         // decoded bytes charged to active disk writes, guarded by mu
 	persistRoom    chan struct{} // closed when a writer releases its charge, guarded by mu
-	clearingDisk   map[string]chan struct{}
-	wg             sync.WaitGroup // fetch and persistence work
-	memoryDone     chan struct{}  // lifetime of the cache trim loop
-	closed         bool
+	persistSince   time.Time     // since when bytes are charged without a break, guarded by mu
+	persistDone    int64         // bytes written since then, guarded by mu
+	// Articles not kept since the last log line about it, guarded by mu.
+	cacheSkipped      int
+	cacheBehindLogged time.Time
+	clearingDisk      map[string]chan struct{}
+	wg                sync.WaitGroup // fetch and persistence work
+	memoryDone        chan struct{}  // lifetime of the cache trim loop
+	closed            bool
 
 	fetches, fetchedBytes, hotHits, cacheHits, missing, coalesced, active atomic.Int64
 	// sharedHits counts cacheHits read from another listing of the same file.

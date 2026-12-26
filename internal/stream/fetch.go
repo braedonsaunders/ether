@@ -249,6 +249,15 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		e.learnHot(rel, pf, i, p.seg)
 		return p.seg, false, nil
 	}
+	if p := e.flights[flightKey{key, core.PriorityPrefetch}]; p != nil && !fo.noHot && p.decodedClosed && p.seg != nil {
+		// Fetched to be kept and waiting for the disk.
+		seg := p.seg
+		e.mu.Unlock()
+		e.putHot(rel, key, seg)
+		e.learnHot(rel, pf, i, seg)
+		e.coalesced.Add(1)
+		return seg, false, nil
+	}
 	// Bound even malformed callers to the three supported priority lanes.
 	prio = min(max(prio, core.PriorityLive), core.PriorityPrefetch)
 	fkey := flightKey{segKey: key, priority: prio}
@@ -823,19 +832,11 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	// Errors are published to their own flight only.
 	write := err == nil && !fromCache && fo.cacheID != "" && e.cache != nil
 	var releaseWrite func()
-	if write {
-		release, reserveErr := e.reserveSegmentWrite(ctx, int64(cap(seg.data)))
-		if reserveErr != nil {
-			seg, err, write = nil, reserveErr, false
-		} else {
-			releaseWrite = release
-			defer func() {
-				if releaseWrite != nil {
-					releaseWrite()
-				}
-			}()
+	defer func() {
+		if releaseWrite != nil {
+			releaseWrite()
 		}
-	}
+	}()
 	e.mu.Lock()
 	if fl.decodedClosed {
 		// Given another flight's article: a durable waiter is told it is
@@ -843,10 +844,6 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 		// write failed this flight writes the article itself.
 		winner, won := fl.winner, fl.seg
 		e.mu.Unlock()
-		if releaseWrite != nil {
-			releaseWrite()
-			releaseWrite = nil
-		}
 		if winner != nil {
 			if e.testHook != nil {
 				e.testHook(hookSettledWait, prio)
@@ -854,19 +851,26 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 			<-winner.stored
 			if winner.putErr != nil && won != nil && fo.cacheID != "" && e.cache != nil {
 				winner.retryPut.Do(func() {
-					// Peer settlement canceled this flight's context. The
-					// retry still belongs to the engine's cache, as before.
-					release, err := e.reserveSegmentWrite(e.ctx, int64(cap(won.data)))
-					if err == nil {
+					winner.retryPutErr = errCacheBehind
+					e.mu.Lock()
+					release, _ := e.tryReserveSegmentWriteLocked(int64(cap(won.data)), false)
+					e.mu.Unlock()
+					if release != nil {
 						defer release()
-						err = e.putSegment(fo.cacheID, key.seg, won)
+						winner.retryPutErr = e.putSegment(fo.cacheID, key.seg, won)
 					}
-					winner.retryPutErr = err
 				})
 				fl.putErr = winner.retryPutErr
 			}
 		}
 		return
+	}
+	skipped := false
+	if write && !fo.noHot {
+		// A reader gets its article whether or not the disk has time for it.
+		if releaseWrite, _ = e.tryReserveSegmentWriteLocked(int64(cap(seg.data)), false); releaseWrite == nil {
+			write, skipped, fl.putErr = false, true, errCacheBehind
+		}
 	}
 	if err == nil {
 		if !fromCache && prio == core.PriorityLive && rel.feedbackID != "" && !fo.layoutProbe {
@@ -894,6 +898,9 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	}
 	e.publishLocked(fl, seg, err)
 	e.mu.Unlock()
+	if skipped {
+		e.noteCacheBehind()
+	}
 	if registered {
 		defer func() {
 			e.mu.Lock()
@@ -922,7 +929,14 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	}
 	if fo.noHot {
 		// Background prefetch exists to fill the disk cache: finish the
-		// write before reporting success.
+		// write before reporting success. The article is published, so a
+		// reader that needs it meanwhile has it.
+		if write {
+			var perr error
+			if releaseWrite, perr = e.waitReserveSegmentWrite(ctx, int64(cap(seg.data))); perr != nil {
+				write, fl.putErr = false, perr
+			}
+		}
 		persist()
 	}
 	e.mu.Lock()
