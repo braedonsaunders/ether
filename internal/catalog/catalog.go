@@ -269,6 +269,9 @@ type Catalog struct {
 	consoleEvidencePolicy atomic.Pointer[func() string]
 	consoleGatePolicies   atomic.Pointer[func() (string, string)]
 	consoleGateFilter     atomic.Pointer[func() core.Filter]
+	seasonParts           atomic.Pointer[SeasonParts]
+	seasonPartsMu         sync.Mutex
+	seasonPartsWanted     map[int64]time.Time // from when each TMDB ID is asked for; guarded by seasonPartsMu
 	// consoleGateGen counts hidden-set publications. Only release-gate
 	// filters read the current sets directly, so it keys their caches
 	// instead of invalidating the whole catalogue.

@@ -120,7 +120,14 @@ The log has one line a day about it. What was visible when the server first work
 way stays.
 
 Matching scans local title identities and resolves episodes locally; it does not
-call TMDB for every feed item. Conflicting identifiers and ambiguous title matches
+call TMDB for every feed item. A copy of a single episode whose number the series
+doesn't have may count the seasons in another way (`releasepolicy.EpisodeNumbers`). The
+first of these that gives exactly one episode decides, else the copy belongs to none:
+the parts into which TMDB's episode groups divide the only season, the stored order of
+another source, and last the only episode whose day began in the week before the copy
+came, if its number fits and the copy's season is one nobody lists. The parts are asked
+for once a day at most, behind the feed (`ReadSeasonParts`); then the stored feed is
+read again. Play uses the same function. Conflicting identifiers and ambiguous title matches
 are rejected. Once a regular season is in progress (at least one episode released
 and at least one TMDB-listed episode still future-dated, or an aired one still
 hidden), viewing the show, season, or episode or resolving an episode runs a

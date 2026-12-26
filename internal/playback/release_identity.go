@@ -654,7 +654,7 @@ func (m *Manager) ownerChoiceCovers(s *session, releaseID string) bool {
 // explicitly attached them to. Plain targets retain the existing checks.
 func targetEpisodeNumbers(target *core.ReleaseTarget, season, episode int) (int, int, bool) {
 	if target != nil && target.SeasonSplit &&
-		(target.CanonicalSeason != 1 || target.CanonicalEpisode <= 1 || target.Season <= 1) {
+		(target.CanonicalSeason < 1 || target.CanonicalEpisode < 1 || target.Season < 1) {
 		return season, episode, false
 	}
 	if target == nil || target.CanonicalEpisode <= 0 {

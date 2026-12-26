@@ -24,6 +24,8 @@ const (
 	// Later readings find what came before its episode was in the catalogue.
 	feedAgainRest = 6 * time.Hour
 	feedAgainLast = 3 * 24 * time.Hour
+	// seasonPartsTime bounds the questions about the parts of a season.
+	seasonPartsTime = 30 * time.Second
 )
 
 // feedRereading is how far the stored releases have been read again, newest first.
@@ -32,6 +34,8 @@ type feedRereading struct {
 	id, source string
 	until      int64
 	due        time.Time
+	first      time.Time // when the first reading after the start was done
+	again      bool      // begin anew: more copies can be tied now
 }
 
 // readFeedAgain ties stored releases to waiting episodes that weren't known, or
@@ -39,6 +43,9 @@ type feedRereading struct {
 func (s *Service) readFeedAgain(ctx context.Context) error {
 	input := s.discoverySnapshot()
 	w := &s.feedAgain
+	if w.again && w.seen == 0 {
+		w.again, w.due = false, w.first
+	}
 	if input.now.Before(w.due) || input.availability.ModeFor(hiddenShows) != config.ModePlayable {
 		return nil
 	}
@@ -51,7 +58,8 @@ func (s *Service) readFeedAgain(ctx context.Context) error {
 	}
 	if w.seen == 0 {
 		back := feedAgainLast
-		if w.due.IsZero() {
+		if w.due.IsZero() || input.now.Sub(w.first) < feedAgainRest {
+			// Also when the first reading has shown what it didn't know.
 			back = feedAgainFirst
 		}
 		w.seen, w.until = input.now.Unix()+1, input.now.Add(-back).Unix()
@@ -62,6 +70,7 @@ func (s *Service) readFeedAgain(ctx context.Context) error {
 		ctx = c.WithReleaseNames(ctx)
 	}
 	started := time.Now()
+	first := w.due.IsZero()
 	for range feedAgainPages {
 		if time.Since(started) > feedAgainTime {
 			return nil // the next cycle goes on
@@ -71,11 +80,30 @@ func (s *Service) readFeedAgain(ctx context.Context) error {
 			return err
 		}
 		if n < feedAgainPage {
-			*w = feedRereading{due: input.now.Add(feedAgainRest)}
+			*w = feedRereading{due: input.now.Add(feedAgainRest), first: w.first, again: w.again}
+			if first {
+				w.first = input.now
+			}
 			return nil
 		}
 	}
 	return nil
+}
+
+// readSeasonParts asks how copies divide the only season of a series, where some came
+// that count so, and has the stored feed read again when that is known now.
+func (s *Service) readSeasonParts(ctx context.Context) error {
+	c, ok := s.d.Catalog.(interface {
+		ReadSeasonParts(context.Context) (int, error)
+	})
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, seasonPartsTime)
+	defer cancel()
+	found, err := c.ReadSeasonParts(ctx)
+	s.feedAgain.again = s.feedAgain.again || found > 0
+	return err
 }
 
 func (s *Service) readFeedPageAgain(ctx context.Context, input discoverySnapshot, w *feedRereading) (int, error) {
@@ -186,7 +214,7 @@ const (
 // judged its saved copies, which begins when the stored feed has been read again. After
 // a week no copy of an episode is doubted any more.
 func (s *Service) judgeOpenEpisodesAgain(ctx context.Context) error {
-	if s.episodesRejudged || !s.hasGateTable || !s.hasCatalogTitles || s.feedAgain.due.IsZero() {
+	if s.episodesRejudged || !s.hasGateTable || !s.hasCatalogTitles || s.feedAgain.due.IsZero() || s.feedAgain.again {
 		return nil
 	}
 	marked := false

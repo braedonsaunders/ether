@@ -200,6 +200,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			}
 		}
 		if found {
+			r = s.withOtherNumbers(ctx, sreq, []core.Release{r})[0]
 			identity := s.localEpisodeIdentity(ctx, req.Title, sreq, results)
 			info, _ := s.probedMediaIn(ctx, r)
 			layout := releaseparse.StereoLayout(r, "", info)

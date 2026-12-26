@@ -319,22 +319,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			}
 			return sceneNumbers.Lookup(ctx, req, func() (core.EpisodeLayout, error) { return a.catalog.ReleaseEpisodeLayout(ctx, show) })
 		}
-	}, SeasonSplits: func(ctx context.Context, tmdbID int64) ([]core.SeasonSplit, error) {
-		if a.episodeorder == nil {
-			return nil, nil
-		}
-		show := core.ShowKey(tmdbID)
-		// An owner who chose a release numbering keeps exactly that one.
-		pref, err := a.episodeorder.ReleasePreference(ctx, show)
-		if err != nil || pref.Mode != "automatic" {
-			return nil, err
-		}
-		layout, err := a.catalog.ReleaseEpisodeLayout(ctx, show)
-		if err != nil {
-			return nil, err
-		}
-		return a.episodeorder.SeasonSplits(ctx, show, layout)
-	}, LocalSeasonSplit: a.catalog.LocalReleaseSeasonSplit, EpisodeIdentity: a.catalog.EpisodeIdentity, BroadcastEpisodes: a.catalog.BroadcastEpisodes, BroadcastTitles: a.catalog.BroadcastTitles, MovieTitleConflict: a.catalog.MovieTitleConflict, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), PersistSearch: a.observeSearch, Discovered: a.discoveredReleases,
+	}, SeasonSplits: a.catalog.FetchSeasonParts, StoredSeasonSplits: a.catalog.KnownSeasonParts, EpisodeNumbers: a.catalog.EpisodeNumbers, LocalSeasonSplit: a.catalog.LocalReleaseSeasonSplit, EpisodeIdentity: a.catalog.EpisodeIdentity, BroadcastEpisodes: a.catalog.BroadcastEpisodes, BroadcastTitles: a.catalog.BroadcastTitles, MovieTitleConflict: a.catalog.MovieTitleConflict, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), PersistSearch: a.observeSearch, Discovered: a.discoveredReleases,
 		SavedVersionCandidates: a.savedVersionCandidates, FilmCopies: a.savedFilmCopies, EpisodeFacts: a.catalog.EpisodeFacts, EpisodesByDate: a.episodesByDate, FilmNamesakes: a.catalog.FilmNamesakes, FilmShown: a.filmShown, OtherFilmNamed: a.catalog.OtherFilmNamed, BeginObservation: a.beginReleaseObservation, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, BeginNZBOpening: beginNZBOpening, Logger: log.With("component", "resolver")})
 	a.resolver.SetSourceSignals(a.debrid)
 	a.closers = append(a.closers, func() {

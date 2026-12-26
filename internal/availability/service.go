@@ -767,6 +767,9 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		if err := s.readFeedAgain(ctx); err != nil && !benign(err) {
 			s.log.Warn("stored releases not read again", "error", err)
 		}
+		if err := s.readSeasonParts(ctx); err != nil && !benign(err) {
+			s.log.Debug("parts of a season not read", "error", err)
+		}
 	}
 	if s.hasGateTable && s.checksEnabled(cfg) {
 		if err := s.judgeOpenFilmsAgain(ctx); err != nil && !benign(err) {

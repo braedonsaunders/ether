@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 const releaseMatchCols = `SELECT t.key,t.type,t.tmdb_id,t.imdb,t.tvdb,t.title,t.original_title,t.english_title,t.year,t.adult FROM catalog_titles t `
@@ -150,9 +151,10 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		}
 	}
 	type showLayout struct {
-		title  *core.Title
-		layout EpisodeLayout
-		dates  map[string][]EpisodeCoordinate
+		title   *core.Title
+		layout  EpisodeLayout
+		dates   map[string][]EpisodeCoordinate
+		numbers *releasepolicy.EpisodeNumbers
 	}
 	shows := map[core.RatingKey]showLayout{}
 	out := make([][]core.Title, len(releases))
@@ -181,7 +183,7 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			if err != nil {
 				return nil, err
 			}
-			entry = showLayout{title: show, layout: layout}
+			entry = showLayout{title: show, layout: layout, numbers: &releasepolicy.EpisodeNumbers{}}
 			shows[key] = entry
 		}
 		var coords []EpisodeCoordinate
@@ -202,6 +204,12 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			}
 		} else {
 			coords = releaseCoordinates(entry.layout, r.Info)
+			if len(coords) == 0 {
+				var err error
+				if coords, err = c.otherCoordinates(ctx, entry.title, entry.layout, entry.numbers, r); err != nil {
+					return nil, err
+				}
+			}
 		}
 		if len(coords) == 0 && !hasRegularEpisode(entry.layout) && entry.layout.Order == tmdbAired &&
 			entry.title.IDs.TMDB > 0 && !entry.title.Adult &&

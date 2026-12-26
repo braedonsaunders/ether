@@ -67,7 +67,7 @@ func newEpisodeServer(t *testing.T, now time.Time) *episodeServer {
 	if x.cat, err = catalog.New(db, nil, config.Catalog{}, nil, catalog.WithNow(clock)); err != nil {
 		t.Fatal(err)
 	}
-	res := resolver.New(nil, nil, nil, x.cfg, resolver.Options{Now: clock, EpisodeFacts: x.cat.EpisodeFacts, BroadcastEpisodes: x.cat.BroadcastEpisodes, BroadcastTitles: x.cat.BroadcastTitles,
+	res := resolver.New(nil, nil, nil, x.cfg, resolver.Options{Now: clock, EpisodeFacts: x.cat.EpisodeFacts, BroadcastEpisodes: x.cat.BroadcastEpisodes, BroadcastTitles: x.cat.BroadcastTitles, EpisodeNumbers: x.cat.EpisodeNumbers,
 		FilmCopies: func(ctx context.Context, t *core.Title) []core.Release { return x.svc.FilmCopies(ctx, t) },
 		FilmShown:  func(ctx context.Context, key core.RatingKey) bool { return x.svc.FilmShown(ctx, key) }})
 	t.Cleanup(func() { _ = res.Close() })
