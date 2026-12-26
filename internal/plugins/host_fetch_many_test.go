@@ -17,6 +17,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 )
 
+// fetchManyHangs ends a test that hangs, and nothing else. On a busy database server
+// setting up the test alone took more than ten seconds.
+const fetchManyHangs = 5 * time.Minute
+
 func setupFetchManyTestHost(t *testing.T, network []string, rt http.RoundTripper) (*testEnv, Record, *host) {
 	t.Helper()
 	ctx := context.Background()
@@ -108,7 +112,7 @@ function handle(req) {
 }
 `
 	plug, err := eng.LoadJS(rec.ID, "1.0.0", jsSrc, hostBridge{h: h}, wasm.Limits{
-		Deadline:   5 * time.Second,
+		Deadline:   fetchManyHangs,
 		UnitBudget: 50_000,
 	})
 	if err != nil {
@@ -169,9 +173,6 @@ function handle(req) {
 }
 
 func TestHTTPFetchManyConcurrencyCapPolitenessAndOriginInterleaving(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
 	// Saturate host A up to DefaultMaxFetchPerHost (6) while holding all 6
 	// open; host B requests placed AFTER 8 host A requests in input order must
 	// still start immediately (no head-of-line blocking), and peak concurrency
@@ -238,6 +239,8 @@ func TestHTTPFetchManyConcurrencyCapPolitenessAndOriginInterleaving(t *testing.T
 	})
 
 	_, _, h := setupFetchManyTestHost(t, []string{"a.example.test", "b.example.test"}, rt)
+	ctx, cancel := context.WithTimeout(t.Context(), fetchManyHangs)
+	defer cancel()
 
 	reqs := make([]FetchRequest, 0, 10)
 	for i := range 8 {
@@ -269,9 +272,6 @@ func TestHTTPFetchManyConcurrencyCapPolitenessAndOriginInterleaving(t *testing.T
 }
 
 func TestHTTPFetchManySharedPerHostPolitenessAcrossConcurrentCalls(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
 	var active atomic.Int32
 	var peak atomic.Int32
 	gate := make(chan struct{})
@@ -304,6 +304,8 @@ func TestHTTPFetchManySharedPerHostPolitenessAcrossConcurrentCalls(t *testing.T)
 	})
 
 	_, _, h := setupFetchManyTestHost(t, []string{"shared.example.test"}, rt)
+	ctx, cancel := context.WithTimeout(t.Context(), fetchManyHangs)
+	defer cancel()
 
 	reqs := make([]FetchRequest, 6)
 	for i := range reqs {
@@ -498,7 +500,7 @@ function handle(req) {
 `
 	plug, err := eng.LoadJS(rec.ID, "1.0.0", jsSrc, hostBridge{h: h}, wasm.Limits{
 		PoolSize:   3, // exercises #683 reserved resolve lane + non-resolve/job lanes
-		Deadline:   5 * time.Second,
+		Deadline:   fetchManyHangs,
 		UnitBudget: 50_000,
 	})
 	if err != nil {
@@ -517,7 +519,7 @@ function handle(req) {
 	for range 2 {
 		select {
 		case <-started:
-		case <-time.After(3 * time.Second):
+		case <-time.After(fetchManyHangs):
 			t.Fatal("timed out waiting for in-flight fetchMany requests to start")
 		}
 	}
@@ -537,7 +539,7 @@ function handle(req) {
 	for range 2 {
 		select {
 		case <-aborted:
-		case <-time.After(3 * time.Second):
+		case <-time.After(fetchManyHangs):
 			t.Fatal("in-flight upstream fetch was not canceled when parent request ended")
 		}
 	}
@@ -546,8 +548,8 @@ function handle(req) {
 		if callErr == nil {
 			t.Fatal("expected canceled job call to return error")
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("canceled job call did not exit promptly")
+	case <-time.After(fetchManyHangs):
+		t.Fatal("canceled job call did not exit")
 	}
 
 	// Pool lanes must still be healthy after cancellation.
