@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -484,5 +485,51 @@ func TestVelaKeepsLocalAndroidTVCopy(t *testing.T) {
 				t.Fatalf("prefer copy = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+type slowProcessor struct{ toneMapQualityTranscoder }
+
+func (*slowProcessor) FixedQualityRefusal(info core.MediaInfo, d core.Decision) error {
+	if _, height := transcode.DecisionOutputSize(info.Video(), d); height > 1080 {
+		return errors.New("only the processor could encode it")
+	}
+	return nil
+}
+
+// A player that can't show the film as it was given asks for the first encoded step
+// by itself. A step that would be refused must not be there.
+func TestStepsThatCannotStartAreNotOffered(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Duration: time.Hour, BitrateKbps: 27000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, PixelFormat: "yuv420p10le", ColorTransfer: "smpte2084"},
+		{Index: 1, Type: "audio", Codec: "eac3", Channels: 6, BitrateKbps: 640}}}
+	playback := &fakePlayback{sessions: map[string]*core.PlaySession{"source": {ID: "source", Info: info}}}
+	heights := func(tc core.Transcoder) (first int, limits []core.QualityLimitation) {
+		b := &Broker{deps: BrokerDeps{Playback: playback, Transcoder: tc, Now: time.Now, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: k}, nil
+		}}}
+		s := &brokerSession{public: frontend.Session{Protocol: "vela", ViewerID: 1, Item: core.MovieKey(1)}, playID: "source",
+			caps:     core.ClientCaps{VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "eac3"}, HDR10: true, HDRFormats: []string{"hdr10"}},
+			opts:     core.DecideOptions{DirectStream: true, AudioStream: -1, SubtitleStream: -1},
+			decision: core.Decision{Kind: core.DecisionTranscode, Container: "fmp4", VideoCopy: true, VideoCodec: "hevc", AudioCodec: "aac", AudioStream: 1, SubtitleStream: -1}}
+		rungs, err := b.qualityRungs(t.Context(), s, &core.Viewer{ID: 1})
+		if err != nil || len(rungs) == 0 {
+			t.Fatal(rungs, err)
+		}
+		_, limits, err = b.offeredQualities(t.Context(), s, &core.Viewer{ID: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rungs[0].Height, limits
+	}
+	if first, _ := heights(&toneMapQualityTranscoder{hevc: true}); first != 2160 {
+		t.Fatalf("a server that can starts with %d", first)
+	}
+	first, limits := heights(&slowProcessor{toneMapQualityTranscoder{hevc: true}})
+	if first > 1080 {
+		t.Fatalf("offers %d first", first)
+	}
+	if !slices.Contains(limits, core.QualityLimitation{Height: 2160, Reason: transcode.ReasonEncoderTooSlow}) {
+		t.Fatalf("limits %+v", limits)
 	}
 }

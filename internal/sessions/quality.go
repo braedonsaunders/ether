@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -412,8 +413,34 @@ func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brok
 	return out, filteredLimits
 }
 
+// offeredQualities is qualityPlan without the steps that would be refused when
+// they start, such as 4K HDR where only the processor can encode it. A player
+// that can't show what it was given takes the first step in the list by itself.
+func (b *Broker) offeredQualities(ctx context.Context, s *brokerSession, viewer *core.Viewer) ([]core.QualityVariant, []core.QualityLimitation, error) {
+	variants, limits, err := b.qualityPlan(ctx, s, viewer)
+	encoder, ok := b.deps.Transcoder.(interface {
+		FixedQualityRefusal(core.MediaInfo, core.Decision) error
+	})
+	if err != nil || !ok || len(variants) == 0 {
+		return variants, limits, err
+	}
+	ps, ok := b.deps.Playback.Session(s.playID)
+	if !ok || ps == nil {
+		return nil, nil, core.ErrNotAvailable
+	}
+	out := variants[:0]
+	for _, variant := range variants {
+		if encoder.FixedQualityRefusal(ps.Info, variant.Decision) == nil {
+			out = append(out, variant)
+		} else if height := cmp.Or(variant.StepHeight, variant.Rung.Height); !slices.ContainsFunc(limits, func(l core.QualityLimitation) bool { return l.Height == height }) {
+			limits = append(limits, core.QualityLimitation{Height: height, Reason: transcode.ReasonEncoderTooSlow})
+		}
+	}
+	return out, limits, nil
+}
+
 func (b *Broker) qualityRungs(ctx context.Context, s *brokerSession, viewer *core.Viewer) ([]core.HLSRung, error) {
-	variants, _, err := b.qualityPlan(ctx, s, viewer)
+	variants, _, err := b.offeredQualities(ctx, s, viewer)
 	out := make([]core.HLSRung, 0, len(variants))
 	for _, variant := range variants {
 		out = append(out, variant.Rung)
@@ -427,7 +454,7 @@ func (b *Broker) QualityLimitations(ctx context.Context, a frontend.SessionAcces
 	if err != nil {
 		return nil, err
 	}
-	_, limits, err := b.qualityPlan(ctx, s, v)
+	_, limits, err := b.offeredQualities(ctx, s, v)
 	return limits, err
 }
 

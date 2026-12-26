@@ -91,3 +91,32 @@ func TestReplacementOnTheProcessor(t *testing.T) {
 		_ = film.(*Session).Close()
 	}
 }
+
+// A fixed step is offered only where a start in that picture isn't refused for good.
+func TestFixedQualityRefusalSaysWhatTheStartSays(t *testing.T) {
+	m, _, req := uhdCapacityFixture(t, integratedEncodeBudget)
+	if err := m.FixedQualityRefusal(req.Info, req.Decision); err != nil {
+		t.Fatalf("a card that is busy now: %v", err)
+	}
+	m.editTestState(func(st *hardwareState) { st.hw = core.HWAccel{Name: AccelNone} })
+	for _, tc := range []struct {
+		height  int
+		copied  bool
+		refused bool
+	}{{2160, false, true}, {1080, false, false}, {2160, true, false}} {
+		r := req
+		r.SessionID, r.QualityPinned = "film", true
+		r.Decision.MaxHeight, r.Decision.VideoCopy = tc.height, tc.copied
+		err := m.FixedQualityRefusal(r.Info, r.Decision)
+		if (err != nil) != tc.refused {
+			t.Errorf("%+v: %v", tc, err)
+		}
+		film, startErr := m.StartHLS(t.Context(), r)
+		if startErr == nil {
+			_ = film.(*Session).Close()
+		}
+		if !tc.copied && (startErr != nil) != tc.refused {
+			t.Errorf("%+v: the start says %v", tc, startErr)
+		}
+	}
+}

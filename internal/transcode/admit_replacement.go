@@ -57,3 +57,23 @@ func (m *Manager) AdmitReplacement(ctx context.Context, req core.HLSRequest) err
 	}
 	return softwarePlaybackRefusal(spec, speed)
 }
+
+// FixedQualityRefusal is why StartHLS would refuse exactly this picture whatever
+// else runs: only the processor could encode it, and nothing shows that it is
+// quick enough. A card that is merely busy is no refusal.
+func (m *Manager) FixedQualityRefusal(info core.MediaInfo, d core.Decision) error {
+	if enhancementSelected(d) || !d.EncodesVideo(info) {
+		return nil
+	}
+	hw := m.hardware()
+	spec := runSpec{Info: info, Decision: d, Protocol: core.ProtocolHLS}
+	if m.managesContinuation(hw, spec) {
+		return nil
+	}
+	spec.Accel, spec.Features = core.HWAccel{Name: AccelNone}, hw.feat
+	speed := m.measuredEncodeSpeed(spec, continuationCommand(spec))
+	if softwareEncodeFits(spec, speed) || speed == 0 && d.VideoCodec == "h264" && d.H264Level > 0 {
+		return nil
+	}
+	return softwarePlaybackRefusal(spec, speed)
+}
