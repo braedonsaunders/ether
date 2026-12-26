@@ -614,6 +614,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		m.recoverStalledRead(s, g, hls, seekSource, recovery, evidence.pending, now, realPlay)
 		return
 	}
+	m.watchSilentServer(s, g, !hasHLS && decision == core.DecisionDirectPlay, evidence.pending, blocked)
 	// Timeline stalls are independent evidence. Pulled segments can have a
 	// fast cache-hit read rate and still arrive too late to play.
 	s.mu.Lock()

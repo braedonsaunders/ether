@@ -1266,15 +1266,15 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			pool.Put(c.buf)
 		}
 		if c.err != nil {
-			if errors.Is(context.Cause(ctx), errStalledPlaybackRead) {
-				return written, errStalledPlaybackRead, nil
+			if cause := context.Cause(ctx); errors.Is(cause, errStalledPlaybackRead) || errors.Is(cause, errRetired) {
+				return written, cause, nil
 			}
 			return written, c.err, nil
 		}
 	}
 	if err := ctx.Err(); err != nil && written < length {
-		if errors.Is(context.Cause(ctx), errStalledPlaybackRead) {
-			return written, errStalledPlaybackRead, nil
+		if cause := context.Cause(ctx); errors.Is(cause, errStalledPlaybackRead) || errors.Is(cause, errRetired) {
+			return written, cause, nil
 		}
 		return written, err, nil
 	}

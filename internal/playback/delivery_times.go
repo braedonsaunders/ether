@@ -17,6 +17,7 @@ type deliveryTimes struct {
 	bytes             int64
 	source, player    time.Duration
 	sourceMax, plyMax time.Duration
+	limited           int // whole minutes in a row in which nearly all the time went to the source
 }
 
 const (
@@ -25,12 +26,15 @@ const (
 	// when less than this many times what the film needs was sent.
 	slowSourceShare = 6
 	slowSourceRate  = 1.2
+	// A passage can need far more than the film on average. The second minute in a row
+	// that is waited for the source nearly all the time is told, once in a row.
+	limitedMinutes = 2
 )
 
 // level is the ordinary one when the film got too little because its source was late. A
 // player that fills its buffer waits for the source, too, but gets more than it needs.
 func (t deliveryTimes) level(over time.Duration, needs float64) slog.Level {
-	if t.source >= over/slowSourceShare && needs > 0 && float64(t.bytes) < needs*slowSourceRate*over.Seconds() {
+	if t.limited == limitedMinutes || t.source >= over/slowSourceShare && needs > 0 && float64(t.bytes) < needs*slowSourceRate*over.Seconds() {
 		return slog.LevelInfo
 	}
 	return slog.LevelDebug
@@ -52,8 +56,14 @@ func (m *Manager) noteDelivery(g *generation, n int, waited, wrote time.Duration
 		s.speedMu.Unlock()
 		return
 	}
-	t, over := *d, now.Sub(d.since)
-	*d = deliveryTimes{}
+	over := now.Sub(d.since)
+	if d.source < over*5/6 {
+		d.limited = 0
+	} else {
+		d.limited++
+	}
+	t := *d
+	*d = deliveryTimes{limited: t.limited}
 	s.speedMu.Unlock()
 
 	needs := mediaBps(g.infoSnapshot(), g.src.Size())
@@ -65,8 +75,12 @@ func (m *Manager) noteDelivery(g *generation, n int, waited, wrote time.Duration
 	if src, ok := g.src.(core.BufferedSource); ok {
 		ready = src.BufferedAhead()
 	}
+	asking := 0
+	if src, ok := g.src.(core.SourceDeliveryReporter); ok {
+		asking = src.SourceDelivery().InFlight
+	}
 	m.log.Log(context.Background(), level, "direct play delivery times", "session", s.id, "release", g.releaseID(),
 		"seconds", int(over.Seconds()), "sentMB", t.bytes/1e6, "mbps", int64(float64(t.bytes)*8/1e6/over.Seconds()), "needsMbps", int64(needs*8/1e6),
 		"waitedForSourceMs", t.source.Milliseconds(), "sourceMaxMs", t.sourceMax.Milliseconds(),
-		"waitedForPlayerMs", t.player.Milliseconds(), "playerMaxMs", t.plyMax.Milliseconds(), "readyMB", ready/1e6)
+		"waitedForPlayerMs", t.player.Milliseconds(), "playerMaxMs", t.plyMax.Milliseconds(), "readyMB", ready/1e6, "asking", asking)
 }

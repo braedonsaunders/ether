@@ -304,6 +304,7 @@ type session struct {
 	trials               *debrid.PlayTrials
 	rawTicket            bool // accounting for a raw ticket response that owns its own reader
 	adapterReported      bool
+	silentCopies         []string // left out of this start because their server still sends nothing; guarded by mu
 	adapterDeviceName    string
 	adapterDuration      time.Duration
 	rawTicketDuration    time.Duration

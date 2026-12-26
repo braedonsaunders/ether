@@ -3560,6 +3560,9 @@ type failoverOpts struct {
 	// a container tail/index read or predate a seek; resume at the
 	// player's latest segment request when the HLS session reports it.
 	followPlayer bool
+	// lasts waits, with the other copy open, until the fault has lasted long enough to
+	// change over. It returns false when the source is well again.
+	lasts func(context.Context) bool
 }
 
 func (m *Manager) failover(ctx context.Context, s *session, observed *generation, at time.Duration, reason string) (*generation, error) {
@@ -3819,7 +3822,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		fo.reason = "upstream rate limit: " + OwnerError(sourceErr)
 	}
 	log := m.log.With("session", s.id, "key", s.ident.key, "at", at)
-	if !fo.encoder && !fo.ownerBlocked {
+	if !fo.encoder && !fo.ownerBlocked && fo.lasts == nil {
 		log.Warn("failing over", "release", cur.res.Release.Name, "reason", fo.reason, "down", fo.down)
 		failMsg := "Failing over from " + timelineReleaseName(cur.res.Release)
 		if fo.down {
@@ -4564,7 +4567,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			return nil, fmt.Errorf("playback: failover: %w", lastErr)
 		}
 
-		if fo.stillNeeded != nil && !fo.stillNeeded() {
+		if fo.lasts != nil && !fo.lasts(ctx) || fo.stillNeeded != nil && !fo.stillNeeded() {
 			m.dropGeneration(g)
 			return cur, nil
 		}

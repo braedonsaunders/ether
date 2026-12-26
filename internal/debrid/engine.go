@@ -1078,6 +1078,7 @@ type warmAdmission struct {
 
 type remoteFile struct {
 	delivery playbackDelivery
+	silence  silenceClock
 	analysis analysisCounters
 	e        *Engine
 	id       string
@@ -2749,6 +2750,7 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 	if measureDelivery {
 		f.delivery.begin(f.e.now())
 		defer func() { f.delivery.end(f.e.now()) }()
+		httpCtx = context.WithValue(httpCtx, silenceKey{}, &f.silence)
 	}
 	urgent := mode == fetchUrgent || mode == fetchDurable
 	wireCtx := httpCtx
@@ -3984,6 +3986,7 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 			if p := core.SourceProgressFrom(c); p != nil && p.Received != nil {
 				body.received = p.Received
 			}
+			body.silence = silenceFrom(c)
 			resp.Body = body
 			if pluginDemand && (resp.StatusCode == http.StatusPartialContent ||
 				resp.StatusCode == http.StatusOK && start == 0 && resp.ContentLength == size && !rangeErrorDocument(resp)) {
@@ -4313,6 +4316,8 @@ type stallBody struct {
 	timer    *time.Timer // nil when d <= 0
 	fired    atomic.Bool
 	received func(int)
+	silence  *silenceClock
+	ended    sync.Once
 }
 
 func newStallBody(rc io.ReadCloser, d time.Duration, stop context.CancelFunc, release func()) *stallBody {
@@ -4335,6 +4340,9 @@ func (b *stallBody) Read(p []byte) (int, error) {
 	if n > 0 && b.received != nil {
 		b.received(n)
 	}
+	if n > 0 {
+		b.silence.heard(time.Now())
+	}
 	if err != nil && b.fired.Load() {
 		err = errBodyStalled
 	}
@@ -4348,6 +4356,7 @@ func (b *stallBody) Close() error {
 	err := b.rc.Close()
 	b.stop()
 	b.release()
+	b.ended.Do(func() { b.silence.done(time.Now(), b.fired.Load()) })
 	return err
 }
 
@@ -4386,6 +4395,9 @@ func (b *pluginFirstByteBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
 	if n > 0 && b.received != nil {
 		b.received(n)
+	}
+	if n > 0 {
+		b.silence.heard(time.Now())
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -4593,10 +4605,19 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 	}
 	began = time.Now()
 	var resp *http.Response
+	silence := silenceFrom(ctx)
 	if p, ok := ctx.Value(directKey{}).(Payload); ok {
+		silence.asked(began, true)
 		resp, err = e.svc.directRequest(hc, req, p)
 	} else {
+		silence.asked(began, false)
 		resp, err = e.doMediaRequest(hc, req)
+	}
+	switch {
+	case err != nil:
+		silence.done(time.Now(), timedOut(err)) // the body does it otherwise
+	case resp.StatusCode/100 != 2:
+		silence.heard(time.Now())
 	}
 	var hostThrottle *torBoxHostThrottle
 	if errors.As(err, &hostThrottle) {

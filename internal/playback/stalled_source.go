@@ -66,6 +66,52 @@ func (m *Manager) recoverStalledRead(s *session, g *generation, hls core.HLSSess
 	}
 }
 
+// silentServerSwitch is when a film that plays as it is leaves a server that has gone
+// silent. Until then a new link, which the source asks for after 15 seconds, can bring
+// it back without the player noticing. Players give up after 30 to 45 seconds.
+const silentServerSwitch = 17 * time.Second
+
+// watchSilentServer keeps the place where a server that was asked sends nothing, so that
+// the next press of Play asks there first, also when this player gives up and leaves. For
+// a film that plays as it is, it opens another copy meanwhile and changes over when the
+// silence lasts. Without another copy the read waits on. A converted film has its own
+// watch, and so has a source that doesn't tell when it is silent.
+func (m *Manager) watchSilentServer(s *session, g *generation, direct bool, read *sourceRead, blocked time.Duration) {
+	src, ok := g.src.(core.SilentSource)
+	if !ok || read == nil || blocked < deadSourceReadTime || src.SilentFor() < deadSourceReadTime {
+		return
+	}
+	if g.deadRead.Swap(read) != read {
+		m.rememberStalledRead(g, read)
+		m.log.Info("the server of this copy has gone silent", "session", s.id, "release", g.releaseID(), "offset", read.offset, "silentMs", src.SilentFor().Milliseconds())
+	}
+	if tried := g.deadReadAttempt.Load(); !direct || tried != nil && tried.offset == read.offset && tried.length == read.length {
+		return
+	}
+	silent := func() bool {
+		s.mu.Lock()
+		active := s.cur == g && !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"
+		s.mu.Unlock()
+		return active && g.reads.contains(read) && src.SilentFor() >= deadSourceReadTime
+	}
+	if m.startDownFailover(s, g, g.directFailureTime(read.offset), failoverOpts{
+		reason: "media source stalled", hardStall: true, strictDirect: true, quietFailure: true, stillNeeded: silent,
+		lasts: func(ctx context.Context) bool {
+			for silent() && src.SilentFor() < silentServerSwitch {
+				if sleepWithin(ctx, nil, 100*time.Millisecond) != nil {
+					return false
+				}
+			}
+			return silent()
+		},
+	}) {
+		g.deadReadAttempt.Store(read)
+		if g.ctx != nil && read.interrupt != nil {
+			context.AfterFunc(g.ctx, func() { read.interrupt(errRetired) })
+		}
+	}
+}
+
 // noteUnansweredRead keeps the place of a read that its host never answered, so
 // that the next play asks for that place before it takes the copy again. A play
 // that has not begun, or whose copy may not be replaced, ends before the slower
@@ -172,6 +218,7 @@ func (m *Manager) verifyStalledRanges(parent context.Context, g *generation) err
 	// One start can come to the same copy twice: as the copy it was bound to, and
 	// then as the best one there is. Its time is too short to wait twice.
 	if failed && m.now().Sub(checked) < core.PlayStartBudget {
+		g.noteLeftOut()
 		return core.ErrSourceUnavailable
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
@@ -185,6 +232,7 @@ func (m *Manager) verifyStalledRanges(parent context.Context, g *generation) err
 				}
 				m.stalledChecked[key] = m.now()
 				m.stalledMu.Unlock()
+				g.noteLeftOut()
 				m.log.Info("a copy that stopped answering still doesn't answer", "release", g.releaseID(), "offset", span.offset)
 			}
 			return errors.Join(core.ErrSourceUnavailable, err)
@@ -196,6 +244,37 @@ func (m *Manager) verifyStalledRanges(parent context.Context, g *generation) err
 		m.stalledMu.Unlock()
 	}
 	return nil
+}
+
+// noteLeftOut notes that this start does without the copy because its server is silent.
+func (g *generation) noteLeftOut() {
+	if _, ok := g.src.(core.SilentSource); ok {
+		g.sess.mu.Lock()
+		g.sess.silentCopies = append(g.sess.silentCopies, g.releaseID())
+		g.sess.mu.Unlock()
+	}
+}
+
+// takeSilentCopies reports whether a start that found nothing else to play looks once
+// more, now also at the copies it left out because their server sent nothing: a server
+// that needs longer than that check plays the film all the same.
+func (m *Manager) takeSilentCopies(ctx context.Context, s *session, err error) bool {
+	s.mu.Lock()
+	copies := s.silentCopies
+	s.silentCopies = nil
+	s.mu.Unlock()
+	if err == nil || ctx.Err() != nil || s.exact || len(copies) == 0 {
+		return false
+	}
+	m.stalledMu.Lock()
+	for _, id := range copies {
+		key := stalledReleaseKey{s.ident.key, id}
+		delete(m.stalledRanges, key)
+		delete(m.stalledChecked, key)
+	}
+	m.stalledMu.Unlock()
+	m.log.InfoContext(ctx, "there is no other copy; taking the one whose server is silent", "session", s.id, "releases", copies)
+	return true
 }
 
 // StalledSourceContinuation authorizes an existing encoder grant after its

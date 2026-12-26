@@ -230,6 +230,10 @@ type SourceDelivery struct {
 // SourceDeliveryReporter exposes the optional SourceDelivery capability.
 type SourceDeliveryReporter interface{ SourceDelivery() SourceDelivery }
 
+// SilentSource tells how long the source's server has been asked without sending a byte.
+// Zero while nothing is awaited, and while the source itself waits before it asks again.
+type SilentSource interface{ SilentFor() time.Duration }
+
 // PlaybackPreparer warms a title without reserving playback or changing history.
 type PlaybackPreparer interface {
 	PreResolve(context.Context, *User, RatingKey, ClientCaps) bool
