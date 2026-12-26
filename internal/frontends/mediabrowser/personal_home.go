@@ -495,8 +495,12 @@ type personalHomeSave struct {
 // save to run, or nil when there is none.
 func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cfg personalHomeConfig, v *frontend.Viewer, identities []personalShelf) *personalHomeSave {
 	i.personal.mu.Lock()
+	defer i.personal.mu.Unlock()
+	return i.cachePersonalIdentitiesLocked(key, gen, cfg, v, identities)
+}
+
+func (i *instance) cachePersonalIdentitiesLocked(key string, gen personalHomeStamp, cfg personalHomeConfig, v *frontend.Viewer, identities []personalShelf) *personalHomeSave {
 	if cfg != i.personalConfig() {
-		i.personal.mu.Unlock()
 		return nil
 	}
 	if i.personal.items == nil {
@@ -529,7 +533,6 @@ func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cf
 	}
 	i.personal.saveSeq[savedKey]++
 	seq := i.personal.saveSeq[savedKey]
-	i.personal.mu.Unlock()
 	if i.host.PersonalHomes == nil {
 		return nil
 	}
@@ -1272,12 +1275,6 @@ func (i *instance) loadPersonalShelvesWithin(ctx context.Context, v *frontend.Vi
 }
 
 func (i *instance) rememberLoaded(key string, gen personalHomeStamp, load <-chan struct{}, cfg personalHomeConfig, v *frontend.Viewer, loaded []personalShelf) *personalHomeSave {
-	i.personal.mu.Lock()
-	if i.personal.loaded == nil {
-		i.personal.loaded = map[string]personalIdentitySlot{}
-	}
-	i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, load: load, shelves: cloneLoaded(loaded)}
-	i.personal.mu.Unlock()
 	identities := make([]personalShelf, len(loaded))
 	for n, shelf := range loaded {
 		shelf.titles = nil
@@ -1286,7 +1283,15 @@ func (i *instance) rememberLoaded(key string, gen personalHomeStamp, load <-chan
 		shelf.row.Handle = ""
 		identities[n] = shelf
 	}
-	return i.cachePersonalIdentities(key, gen, cfg, v, identities)
+	// The folders and the list of them change together. In between, a folder that the
+	// new Home no longer has could still be opened from the old list.
+	i.personal.mu.Lock()
+	defer i.personal.mu.Unlock()
+	if i.personal.loaded == nil {
+		i.personal.loaded = map[string]personalIdentitySlot{}
+	}
+	i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, load: load, shelves: cloneLoaded(loaded)}
+	return i.cachePersonalIdentitiesLocked(key, gen, cfg, v, identities)
 }
 
 func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf personalShelf) map[string]any {
