@@ -307,6 +307,7 @@ func TestDiskPutPartsErrorLeavesBlockUnstored(t *testing.T) {
 	s := src.(*httpSource)
 	runs, _ := s.raCtx.Value(seekRunsKey{}).(*seekRuns)
 	runs.wait()
+	eng.diskWrites.Wait() // the last blocks are written beside the reading
 	if got := cache.parts.Load(); got != blocks {
 		t.Fatalf("PutParts attempted %d writes, want %d", got, blocks)
 	}
