@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -330,10 +332,10 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 	// film finished on New Year's Eve evening belongs to that year.
 	start := time.Date(year, 1, 1, 0, 0, 0, 0, d.now().Location())
 	end := start.AddDate(1, 0, 0)
-	// One entry per key completed inside the year, from an aggregate over
-	// only this viewer's completed rows in it. A newest-first history page
-	// (capped at 500 rows) dropped the start of the year, or all of it, for
-	// active viewers once later and started-only rows filled the page (#799).
+	// One entry per key completed inside the year, the latest first. A
+	// newest-first history page (capped at 500 rows) dropped the start of the
+	// year, or all of it, for active viewers once later and started-only rows
+	// filled the page (#799).
 	completed, ok := d.state.(core.CompletedHistoryStore)
 	if !ok {
 		return hub, nil
@@ -371,80 +373,141 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 	return hub, nil
 }
 
-// reviewWindows hydrates entries a window at a time (64, or fewer for a
-// small build such as a listing's card) into hub until it holds limit
-// titles of want. A light build (a listing's card) reads only the stored
-// rows a visibility decision needs, never credits or trailers, and skips a
-// key the catalogue does not hold instead of fetching it.
+// reviewWindows hydrates entries a window at a time (64, or fewer for a small build) into
+// hub until it holds limit titles of want. A light build (a listing's card, or a row of
+// Home) reads only the stored rows a visibility decision needs, never credits or trailers,
+// and skips a key the catalogue does not hold instead of fetching it.
+//
+// Of the plays of one show only the latest is hydrated, with the show: that is the card.
+// The others are read only when it may not be shown.
 func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []core.HistoryEntry, limit int, want core.MediaType, light bool, excluded excludedTitles, seen map[core.RatingKey]bool, hub *core.Hub) error {
 	size := min(64, max(8, limit))
 	if light {
-		size = max(1, len(entries))
+		size = max(64, limit)
 	}
-	for startAt := 0; startAt < len(entries) && len(hub.Items) < limit; startAt += size {
-		window := entries[startAt:min(startAt+size, len(entries))]
-		keys := make([]core.RatingKey, 0, len(window)*2)
-		for _, h := range window {
-			if !seen[tasteKey(h.Key)] {
-				keys = append(keys, h.Key, tasteKey(h.Key))
+	titles := map[core.RatingKey]reviewed{} // of the plays that were looked at
+	for start := 0; start < len(entries) && len(hub.Items) < limit; {
+		latest := map[core.RatingKey]core.RatingKey{}
+		var others []core.RatingKey
+		end := start
+		for ; end < len(entries) && len(latest) < size; end++ {
+			key, show := entries[end].Key, reviewShow(entries[end].Key)
+			if _, there := latest[show]; seen[show] {
+			} else if !there {
+				latest[show] = key
+			} else {
+				others = append(others, key)
 			}
 		}
-		var cached map[core.RatingKey]core.Title
-		rows, lightRead := d.catalog.(visibilityRowSource)
-		lightRead = light && lightRead
-		if lightRead {
-			var err error
-			facts := core.VisibilityFacts
-			if d.AllowedFacts != nil {
-				facts = d.AllowedFacts(u)
+		look := func(keys []core.RatingKey) error {
+			found, err := d.reviewLook(ctx, u, keys, want, light, excluded)
+			maps.Copy(titles, found)
+			return err
+		}
+		var first []core.RatingKey
+		for _, h := range entries[start:end] {
+			if latest[reviewShow(h.Key)] == h.Key {
+				first = append(first, h.Key)
 			}
-			if cached, err = rows.CachedVisibilityRows(ctx, keys, facts); err != nil {
+		}
+		if err := look(first); err != nil {
+			return err
+		}
+		others = slices.DeleteFunc(others, func(k core.RatingKey) bool { return titles[latest[reviewShow(k)]].title != nil })
+		if len(others) > 0 {
+			if err := look(others); err != nil {
 				return err
 			}
-		} else {
-			cached = d.reviewTitles(ctx, u.ID, keys)
 		}
-		title := func(k core.RatingKey) (*core.Title, error) {
-			if lightRead {
-				if t, ok := cached[k]; ok {
-					return &t, nil
-				}
-				return nil, core.ErrNotFound
-			}
-			return historyTitle(ctx, d.catalog, cached, k)
-		}
-		windowCtx, title, libraries := d.prepareLibraryWindow(ctx, u, keys, title)
-		for _, h := range window {
-			// Episode keys already identify their show. Once that show is in the
-			// row, do not hydrate every remaining watched episode just to discard it.
-			if seen[tasteKey(h.Key)] {
+		for _, h := range entries[start:end] {
+			t := titles[h.Key]
+			if t.title == nil || seen[t.identity] {
 				continue
 			}
-			t, e := title(h.Key)
-			if e != nil || !d.visible(windowCtx, u, t, libraries) || excluded.contains(t) {
-				continue
-			}
-			k := discoveryIdentity(t)
-			if seen[k] {
-				continue
-			}
-			if k != t.Key {
-				t, e = title(k)
-				if e != nil || !d.visible(windowCtx, u, t, libraries) || excluded.contains(t) {
-					continue
-				}
-			}
-			if want != "" && t.Type != want {
-				continue
-			}
-			seen[k] = true
-			hub.Items = append(hub.Items, *t)
+			seen[t.identity] = true
+			hub.Items = append(hub.Items, *t.title)
 			if len(hub.Items) >= limit {
 				break
 			}
 		}
+		start = end
 	}
 	return nil
+}
+
+// reviewShow is what the plays of one show have in common, as far as the key tells it.
+func reviewShow(k core.RatingKey) core.RatingKey {
+	if k.Allocated() {
+		return k
+	}
+	return tasteKey(k)
+}
+
+// reviewed is the card of a play, nil when there is none for this viewer.
+type reviewed struct {
+	title    *core.Title
+	identity core.RatingKey
+}
+
+// reviewLook hydrates plays and finds the card of each: its film or its show.
+func (d *Discovery) reviewLook(ctx context.Context, u *core.User, plays []core.RatingKey, want core.MediaType, light bool, excluded excludedTitles) (map[core.RatingKey]reviewed, error) {
+	keys := make([]core.RatingKey, 0, len(plays)*2)
+	for _, k := range plays {
+		keys = append(keys, k, tasteKey(k))
+	}
+	var cached map[core.RatingKey]core.Title
+	rows, lightRead := d.catalog.(visibilityRowSource)
+	lightRead = light && lightRead
+	if lightRead {
+		var err error
+		facts := core.VisibilityFacts
+		if d.AllowedFacts != nil {
+			facts = d.AllowedFacts(u)
+		}
+		if cached, err = rows.CachedVisibilityRows(ctx, keys, facts); err != nil {
+			return nil, err
+		}
+	} else {
+		cached = d.reviewTitles(ctx, u.ID, keys)
+	}
+	title := func(k core.RatingKey) (*core.Title, error) {
+		if lightRead {
+			if t, ok := cached[k]; ok {
+				return &t, nil
+			}
+			return nil, core.ErrNotFound
+		}
+		return historyTitle(ctx, d.catalog, cached, k)
+	}
+	ctx, title, libraries := d.prepareLibraryWindow(ctx, u, keys, title)
+	allowed := func(k core.RatingKey) *core.Title {
+		t, err := title(k)
+		if err != nil || !d.visible(ctx, u, t, libraries) || excluded.contains(t) {
+			return nil
+		}
+		return t
+	}
+	found := make(map[core.RatingKey]reviewed, len(plays))
+	for _, k := range plays {
+		if _, ok := found[k]; ok {
+			continue
+		}
+		found[k] = reviewed{}
+		t := allowed(k)
+		if t == nil {
+			continue
+		}
+		identity := discoveryIdentity(t)
+		if identity != t.Key {
+			if t = allowed(identity); t == nil {
+				continue
+			}
+		}
+		if want == "" || t.Type == want {
+			found[k] = reviewed{t, identity}
+		}
+	}
+	return found, nil
 }
 
 type reviewProjectionKey struct{}

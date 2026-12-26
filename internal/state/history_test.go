@@ -1,7 +1,11 @@
 package state
 
 import (
+	"cmp"
 	"context"
+	"math/rand/v2"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,5 +166,88 @@ func TestCompletedHistoryPagesBusyWindow(t *testing.T) {
 	checkEntry(remaining[3], lowerBoundKey, from)
 	if movies, shows, err := s.CompletedCounts(ctx, 1, from, to); err != nil || movies != moviesInTie+1 || shows != 1 {
 		t.Fatalf("movies=%d shows=%d err=%v", movies, shows, err)
+	}
+}
+
+// Somebody has watched a few titles again and again, others once, many at the same moment.
+// The page is that of the plain rule, and each play is passed at most once for it: to look
+// for a later play of each one took a read at another place of the disk.
+func TestCompletedBetweenIsThePlainRule(t *testing.T) {
+	db := store.OpenTest(t)
+	s := New(db, Options{})
+	from := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	to := from.AddDate(1, 0, 0)
+	random := rand.New(rand.NewPCG(1, 2))
+	type play struct {
+		key core.RatingKey
+		at  int64
+	}
+	var plays []play
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for range 5000 {
+		p := play{core.EpisodeKey(int64(1+random.IntN(9)), 1, 1+random.IntN(30)), from.Add(time.Duration(random.IntN(900)-20) * time.Hour).UnixNano()}
+		if random.IntN(3) == 0 {
+			p.key = core.MovieKey(int64(1 + random.IntN(700)))
+		}
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO state_history(user_id,rating_key,viewed_at,completed) VALUES(1,?,?,1)`, int64(p.key), p.at); err != nil {
+			t.Fatal(err)
+		}
+		plays = append(plays, p)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(plays, func(a, b play) int { return cmp.Or(cmp.Compare(b.at, a.at), cmp.Compare(a.key, b.key)) })
+	for _, kinds := range [][]core.KeyKind{nil, {core.KindMovie}, {core.KindEpisode, core.KindShow}} {
+		var want []play
+		seen := map[core.RatingKey]bool{}
+		for _, p := range plays {
+			if p.at >= from.UnixNano() && !seen[p.key] && (kinds == nil || slices.Contains(kinds, p.key.Kind())) {
+				seen[p.key] = true
+				want = append(want, p)
+			}
+		}
+		for _, page := range [][2]int{{0, 0}, {0, 12}, {0, 512}, {40, 60}, {300, 0}, {5000, 10}} {
+			ctx, stats := store.WithQueryStats(t.Context())
+			got, err := s.CompletedBetween(ctx, 1, from, to, kinds, page[0], page[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			part := want[min(page[0], len(want)):]
+			if page[1] > 0 {
+				part = part[:min(page[1], len(part))]
+			}
+			if !slices.EqualFunc(got, part, func(e core.HistoryEntry, p play) bool { return e.Key == p.key && e.ViewedAt.UnixNano() == p.at }) {
+				t.Errorf("kinds %v, from %d, %d: %d entries, want %d", kinds, page[0], page[1], len(got), len(part))
+			}
+			if store.DialectOf(db) != store.SQLite {
+				continue
+			}
+			for _, q := range stats.Statements() {
+				var plan []string
+				rows, err := db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+q.SQL, 1, 1, 2, 2, 1, 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for rows.Next() {
+					var id, parent, unused int
+					var step string
+					if err := rows.Scan(&id, &parent, &unused, &step); err != nil {
+						t.Fatal(err)
+					}
+					plan = append(plan, step)
+				}
+				if err := rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if len(plan) != 1 || !strings.Contains(plan[0], "COVERING INDEX state_history_completed_home_window") {
+					t.Errorf("more than the index is read: %q", plan)
+				}
+			}
+		}
 	}
 }

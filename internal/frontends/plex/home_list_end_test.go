@@ -22,6 +22,7 @@ type silentRecommender struct {
 	fakeRecommender
 	silent atomic.Bool
 	takes  time.Duration
+	asked  func()
 	recent atomic.Bool // what was added last is silent, too
 	layout string      // of a server whose rows are arranged
 }
@@ -29,6 +30,9 @@ type silentRecommender struct {
 func (r *silentRecommender) ViewerHomeLayoutStamp() string { return r.layout }
 
 func (r *silentRecommender) HomeHubs(ctx context.Context, _ *core.User, _ int) ([]core.Hub, error) {
+	if r.asked != nil {
+		r.asked()
+	}
 	if r.silent.Load() {
 		<-ctx.Done()
 		return nil, ctx.Err()

@@ -3,6 +3,7 @@ package personalize
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"testing"
@@ -198,6 +199,88 @@ func TestYearInReviewSkipsAlreadyPresentedShowBeforeLookup(t *testing.T) {
 	}
 	if calls := cat.callCount("get") - before; calls != 2 {
 		t.Fatalf("got %d title loads for one show, want first episode + show only", calls)
+	}
+}
+
+// reviewCatalog counts the stored rows that are read.
+type reviewCatalog struct {
+	*fakeCatalog
+	read int
+}
+
+func (c *reviewCatalog) CachedVisibilityRows(_ context.Context, keys []core.RatingKey, _ core.TitleFacts) (map[core.RatingKey]core.Title, error) {
+	c.dataMu.RLock()
+	defer c.dataMu.RUnlock()
+	out := map[core.RatingKey]core.Title{}
+	for _, t := range c.resolve(keys) {
+		out[t.Key] = t
+	}
+	c.read += len(out)
+	return out, nil
+}
+
+// Somebody has seen many episodes of a few shows. The row of Home has the shows of the latest five
+// hundred that may be shown, by the latest episode that may be, and reads little more than
+// one episode for each show.
+func TestYearInReviewReadsOneEpisodeOfEachShow(t *testing.T) {
+	const shows, episodes = 40, 40
+	db, err := store.OpenMemory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cat := &reviewCatalog{fakeCatalog: newFakeCatalog(testNow)}
+	st := state.New(db, state.Options{})
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := range int64(shows) {
+		cat.set(core.Title{Key: core.ShowKey(9100 + i), Type: core.TypeShow, Title: fmt.Sprint("Show ", i), Adult: i == 5})
+	}
+	random := rand.New(rand.NewPCG(3, 4))
+	var plays []core.Title // the latest first
+	for n := range shows * episodes {
+		show := int64(random.IntN(shows))
+		ep := core.Title{Key: core.EpisodeKey(9100+show, 1, n+1), ShowKey: core.ShowKey(9100 + show), Type: core.TypeEpisode}
+		// The latest of one show may not be shown. It still has its place by the next.
+		ep.Adult = show == 7 && n >= shows*episodes-600
+		cat.set(ep)
+		at := time.Date(2026, 9, 1, 0, n, 0, 0, time.UTC)
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO state_history(user_id,rating_key,viewed_at,completed) VALUES(1,?,?,1)`, int64(ep.Key), at.UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+		plays = append(plays, ep)
+	}
+	slices.Reverse(plays)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{12, 200} {
+		var want []core.RatingKey
+		for _, ep := range plays[:512] {
+			if !ep.Adult && ep.ShowKey != core.ShowKey(9105) && !slices.Contains(want, ep.ShowKey) && len(want) < limit {
+				want = append(want, ep.ShowKey)
+			}
+		}
+		d := NewDiscovery(db, cat, st, nil)
+		d.now = func() time.Time { return time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC) }
+		cat.read = 0
+		hub, err := d.yearInReview(t.Context(), &core.User{ID: 1}, 2026, limit, true, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []core.RatingKey
+		for _, item := range hub.Items {
+			got = append(got, item.Key)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("limit %d: %v, want %v", limit, got, want)
+		}
+		if most := 2*shows + 2*30; cat.read > most {
+			t.Errorf("limit %d: %d stored titles were read, at most %d were needed", limit, cat.read, most)
+		}
 	}
 }
 

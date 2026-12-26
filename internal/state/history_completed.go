@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -15,11 +16,6 @@ func init() {
 	store.Register("state_completed_home_window", 1, `CREATE INDEX state_history_completed_home_window
 		ON state_history(user_id, viewed_at DESC, rating_key) WHERE completed=1;`)
 }
-
-// Walk the completion window in output order. A point/range lookup on
-// the per-title index skips repeat plays, so a page can stop without
-// grouping and sorting the viewer's entire window.
-const completedBetweenQuery = `SELECT h.rating_key,h.viewed_at FROM `
 
 // completedCountsQuery counts the distinct films and shows (an episode or
 // season counts as its show) userID completed in the window, on the same
@@ -37,17 +33,12 @@ func (s *State) CompletedBetween(ctx context.Context, userID int64, from, to tim
 	if userID <= 0 || !to.After(from) {
 		return nil, nil
 	}
-	history, later := "state_history h", "state_history later"
+	history := "state_history h"
 	if store.DialectOf(s.db) == store.SQLite {
 		history += " INDEXED BY state_history_completed_home_window"
-		later += " INDEXED BY state_history_continue_series"
 	}
-	q := completedBetweenQuery + history + `
-	WHERE h.user_id=? AND h.completed=1 AND h.viewed_at>=? AND h.viewed_at<?
-	AND NOT EXISTS (SELECT 1 FROM ` + later + `
-		WHERE later.user_id=h.user_id AND later.completed=1 AND later.rating_key=h.rating_key
-		AND later.viewed_at<? AND (later.viewed_at,later.id)>(h.viewed_at,h.id) LIMIT 1 OFFSET 0)`
-	args := []any{userID, from.UnixNano(), to.UnixNano(), to.UnixNano()}
+	q := `SELECT h.rating_key,h.viewed_at FROM ` + history + `
+	WHERE h.user_id=? AND h.completed=1 AND h.viewed_at>=? AND h.viewed_at<=? AND (h.viewed_at<? OR h.rating_key>?)`
 	if len(kinds) > 0 {
 		list := make([]string, len(kinds))
 		for i, k := range kinds {
@@ -55,22 +46,50 @@ func (s *State) CompletedBetween(ctx context.Context, userID int64, from, to tim
 		}
 		q += " AND " + store.RatingKeyKindSQL("h.rating_key") + " IN (" + strings.Join(list, ",") + ")"
 	}
-	q += " ORDER BY h.viewed_at DESC,h.rating_key"
-	rows, err := s.queryWindow(ctx, q, args, offset, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	q += " ORDER BY h.viewed_at DESC,h.rating_key LIMIT ?"
+	// The index has the plays newest first, so the first one of a key is its latest, and
+	// those of a repeated key are passed over. To ask for each play whether there is a later
+	// one took a read at another place of the disk for every play.
 	var out []core.HistoryEntry
-	for rows.Next() {
-		var key, at int64
-		if err := rows.Scan(&key, &at); err != nil {
+	seen := map[int64]bool{}
+	key, at := int64(math.MinInt64), to.UnixNano()-1
+	for plays := max(completedPlays, offset+limit); ; plays = min(2*plays, 32*completedPlays) {
+		read := 0
+		err := func() error {
+			rows, err := s.db.QueryContext(ctx, q, userID, from.UnixNano(), at, at, key, plays)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				if err := rows.Scan(&key, &at); err != nil {
+					return err
+				}
+				if read++; seen[key] {
+					continue
+				}
+				seen[key] = true
+				if len(seen) > offset {
+					out = append(out, core.HistoryEntry{UserID: userID, Key: core.RatingKey(key), ViewedAt: time.Unix(0, at).UTC(), Completed: true})
+				}
+				if limit > 0 && len(out) == limit {
+					return nil
+				}
+			}
+			return rows.Err()
+		}()
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, core.HistoryEntry{UserID: userID, Key: core.RatingKey(key), ViewedAt: time.Unix(0, at).UTC(), Completed: true})
+		if read < plays || limit > 0 && len(out) == limit {
+			return out, nil
+		}
 	}
-	return out, rows.Err()
 }
+
+// completedPlays is how many plays CompletedBetween reads at first. Each step reads twice
+// as many: somebody may have watched the same few episodes hundreds of times.
+const completedPlays = 256
 
 // CompletedCounts reports how many distinct films and shows userID completed
 // in [from, to), an episode or season counting as its show.
