@@ -381,6 +381,15 @@ func (s *session) resetSpeed(now time.Time, grace time.Duration) {
 	s.speedMu.Unlock()
 }
 
+func (s *session) resetSpeedAfterRefusal(now time.Time, grace time.Duration) {
+	s.speedMu.Lock()
+	defer s.speedMu.Unlock()
+	s.resetSpeedEvidenceLocked()
+	if until := now.Add(grace); until.After(s.graceUntil) {
+		s.graceUntil = until
+	}
+}
+
 func (s *session) resetSpeedEvidenceLocked() {
 	s.speedEpoch++
 	s.speed.reset()
@@ -615,6 +624,15 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		return
 	}
 	m.watchSilentServer(s, g, !hasHLS && decision == core.DecisionDirectPlay, evidence.pending, blocked)
+	if g.refuses(now) {
+		// The source isn't slow, its server refuses. Another copy is looked for already, and
+		// what is measured meanwhile says nothing about the time after.
+		s.resetSpeedAfterRefusal(now, m.opts.SpeedGrace)
+		s.mu.Lock()
+		g.stallTimes = [3]time.Time{}
+		s.mu.Unlock()
+		return
+	}
 	// Timeline stalls are independent evidence. Pulled segments can have a
 	// fast cache-hit read rate and still arrive too late to play.
 	s.mu.Lock()

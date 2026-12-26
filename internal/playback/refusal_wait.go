@@ -78,6 +78,13 @@ func (g *generation) refused(at int64, now time.Time, encoder bool) time.Time {
 	return g.refusal.since
 }
 
+// refuses reports that g's server refuses now, or did when it was last asked.
+func (g *generation) refuses(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.refusal.since.IsZero() && now.Sub(g.refusal.last) <= maxRefusalWait
+}
+
 // giveUp ends the wait of a refusal without the server being back, and reports whether
 // this is the first to say so.
 func (g *generation) giveUp(err error) (first bool) {
