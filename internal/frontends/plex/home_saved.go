@@ -24,7 +24,7 @@ import (
 // read and not built from a thousand questions. It is the page as it was sent, with what
 // it shows. It goes the way of any stored screen (homeEntry.use, shownNow): what the
 // viewer may not see now is not on it, and a new one is built behind it. Only the counters
-// of the stamp begin anew with each start, so the settings, the libraries and the limits
+// of the stamp begin anew with each start, so the libraries and the limits
 // they stand for are compared themselves.
 
 const (
@@ -76,7 +76,7 @@ type savedHomeShows struct {
 	Stored      []frontend.RatingKey            `json:"stored"`
 	Playable    []frontend.RatingKey            `json:"playable,omitempty"`
 	UpNext      bool                            `json:"upNext,omitempty"`
-	Unknown     string                          `json:"unknown,omitempty"`
+	Unknown     []string                        `json:"unknown,omitempty"`
 }
 
 type savedAiring struct {
@@ -89,10 +89,10 @@ type savedAiring struct {
 
 // countedHomeInputs are the parts of a stamp that are counted in memory, and what they
 // count is either compared itself (savedHomeInputs) or asked for again for each title.
-var countedHomeInputs = []string{"settings", "libraries", "library contents", "grants", "accounts", "safety", "episode order",
+var countedHomeInputs = []string{"libraries", "library contents", "grants", "accounts", "safety", "episode order",
 	"availability", "play versions", "layout", "collection rows", "playing"}
 
-// savedHomeInputs names what the settings, the libraries, the viewer's limits and the
+// savedHomeInputs names what the libraries, the viewer's limits and the
 // layout are now, by content. Both are empty when that can't be told.
 func (s *Server) savedHomeInputs(ctx context.Context, pr *Request) (rights, layout string) {
 	source := s.getHost().SavedPageInputs
@@ -239,10 +239,13 @@ func (s *Server) savedHomeEntry(r *http.Request, pr *Request, shape homeShape, n
 		return nil
 	}
 	body := []byte(saved.Body)
-	hard := homeStamp{authorization: savedHomeStamp(saved.Hard, now.authorization, layout == saved.Layout), own: now.own, rights: now.rights,
+	hard := homeStamp{authorization: savedHomeStamp(saved.Hard, now.authorization, layout == saved.Layout), own: now.own, rights: now.rights, access: now.access,
 		recommendations: now.recommendations, sectionCatalogue: now.sectionCatalogue, kindSync: now.kindSync}
 	if now.titles != "" {
 		hard.titles = "saved" // every title is asked for again
+	}
+	if slices.Contains(changedHomeInputs(hard, now, false), "setting limits") {
+		hard.access = "saved" // likewise
 	}
 	e := &homeEntry{key: shape.key, route: shape.route, build: shape.build, hard: hard, saved: true, opened: &homeOpened{layout: layout != saved.Layout}, layoutRows: saved.LayoutRows, body: body, gz: gzipBody(body), offset: saved.Offset, total: saved.Total,
 		builtAt: saved.BuiltAt, usedAt: time.Now(), until: saved.Until, outcome: homeComplete, pluginItems: saved.KindItems, rows: saved.Rows, warm: saved.Warm, section: saved.Section,

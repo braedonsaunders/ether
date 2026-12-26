@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -93,7 +94,7 @@ func TestHomeNotesTheNamesOfCollectionsWithoutTheirTitles(t *testing.T) {
 			if all != 4 || len(each.collections) != 4 {
 				t.Fatalf("%d of %d collections opened one by one", all, len(each.collections))
 			}
-			if !maps.Equal(got.collections, each.collections) || got.unknown != each.unknown || (got.unknown != "") != tc.unknown {
+			if !maps.Equal(got.collections, each.collections) || !slices.Equal(slices.Sorted(slices.Values(got.unknown)), slices.Sorted(slices.Values(each.unknown))) || (len(got.unknown) > 0) != tc.unknown {
 				t.Errorf("noted %v, unknown %q, and by opening each %v, unknown %q", got.collections, got.unknown, each.collections, each.unknown)
 			}
 			if opened != tc.opened {

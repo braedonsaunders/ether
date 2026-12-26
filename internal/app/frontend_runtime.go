@@ -1077,6 +1077,7 @@ func (a *App) browseFreshness() frontend.PageFreshness {
 	}
 	if a.cfg != nil {
 		f.Config = a.cfg.Generation()
+		f.HomeLook, f.HomeLimits = a.homeSettings(f.Config)
 	}
 	if a.state != nil {
 		f.Watch = a.state.Generation()

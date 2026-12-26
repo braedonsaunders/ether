@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,10 @@ import (
 // collection and each channel is asked for as in new rows, and what the viewer may not see
 // now, or what isn't in a collection any more, is left out. When the viewer or the owner has
 // changed anything that says what the rows are, they are put together at once.
+//
+// A setting, a library or another account that was changed throws none away either: the
+// titles are held against what the viewer may see now, and a row that is named after one
+// of them is left out until there are new ones.
 //
 // What the rows are made from is another matter: a film that can be played now belongs on
 // them, but nobody has to wait for it. The saved rows are shown, and new ones are made as
@@ -229,8 +234,17 @@ func (l *savedListingRuntime) load(ctx context.Context, req frontend.RowViewRequ
 	if err != nil || revision != saved.Revision {
 		return nil, false, false, false
 	}
-	if rights, err := l.d.Saved.Rights(ctx, viewer); err != nil || rights == "" || rights != saved.Rights {
+	rights, err := l.d.Saved.Rights(ctx, viewer)
+	if err != nil || rights == "" {
 		return nil, false, false, false
+	}
+	if rights != saved.Rights {
+		saved.Rows = slices.DeleteFunc(saved.Rows, func(row RowViewSnapshot) bool {
+			return frontend.RowView{Key: row.Row.ID, Kind: row.Row.Kind}.TellsTitle()
+		})
+		if len(saved.Rows) == 0 {
+			return nil, false, false, false
+		}
 	}
 	situation, there := ctx.Value(rowListingSituationKey{}).(core.HomeSituation)
 	if !there {
@@ -250,7 +264,7 @@ func (l *savedListingRuntime) load(ctx context.Context, req frontend.RowViewRequ
 		return nil, false, false, false
 	}
 	old = time.Since(saved.BuiltAt) >= savedListingFresh
-	current = !old && saved.Made == titles+"\n"+revision && l.sameCounts(ctx, saved)
+	current = !old && rights == saved.Rights && saved.Made == titles+"\n"+revision && l.sameCounts(ctx, saved)
 	return rows, current, old, true
 }
 

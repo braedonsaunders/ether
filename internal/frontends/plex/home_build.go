@@ -71,9 +71,9 @@ type homeShape struct {
 // change to one of them is never shown again. "sections", "policy" and "titles" are
 // not among them: they count every change to a title of the whole catalogue. The
 // titles of a screen are asked for again instead, for a viewer whom such a change
-// can concern.
-var strictHomeInputs = []string{"restricted", "viewer rules", "grants", "accounts", "account", "delegated", "libraries",
-	"safety", "hidden", "not interested", "settings", "rights"}
+// can concern. So they are after a change to a setting, another account or a library,
+// of which there is only one count for everybody (homeStamp.access).
+var strictHomeInputs = []string{"restricted", "viewer rules", "grants", "account", "delegated", "hidden", "not interested", "rights"}
 
 // ownHomeInputs are the other changes that somebody made and looks for.
 var ownHomeInputs = []string{"watchlist", "favorites", "playlists", "layout"}
@@ -82,7 +82,8 @@ var ownHomeInputs = []string{"watchlist", "favorites", "playlists", "layout"}
 var watchedInputs = []string{"watched", "pending watch", "playhead", "playing"}
 
 // briefHomeInputs are changes somebody may have made, but Ether makes them too.
-var briefHomeInputs = []string{"episode order", "play versions", "collection"}
+var briefHomeInputs = []string{"episode order", "play versions", "collection", "settings", "setting limits", "libraries", "accounts",
+	"safety"}
 
 // lossHomeInputs change when a title can no longer be played.
 var lossHomeInputs = []string{"withdrawn", "availability", "plugin sync"}
@@ -124,7 +125,7 @@ func (e *homeEntry) use(ctx context.Context, now homeStamp, clock time.Time) (us
 		}
 		return homeUse{asIs: true, renew: age >= homeRefreshAfter}, ""
 	}
-	titles := e.hard.titles != now.titles
+	titles := e.hard.moved(now)
 	loss := now.titles == "" && (e.saved || changedAny(changed, lossHomeInputs))
 	switch {
 	case e.hard.rights != now.rights || changedAny(changed, strictHomeInputs):
@@ -135,8 +136,9 @@ func (e *homeEntry) use(ctx context.Context, now homeStamp, clock time.Time) (us
 		return use, "check"
 	case (titles || loss || age > homeUnchecked) && !e.shows.collected:
 		return use, "not known what it shows"
-	case titles && e.shows.unknown != "":
-		return use, "not known whose is " + e.shows.unknown
+	case titles && e.hard.access == now.access && len(e.shows.unknown) > 0:
+		// Titles change all the time, and these rows would be missing at every opening.
+		return use, "not known whose is " + e.shows.unknown[0]
 	}
 	switch {
 	case changedAny(changed, ownHomeInputs):
@@ -251,9 +253,32 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 		}
 		return err
 	}
+	checkedAccess := hard.access // of the check of the stored screen
+	check := func() <-chan *homeEntry {
+		checkedAccess = hard.access
+		return s.checkHome(r, last, hard)
+	}
+	// held is e as it may be shown to this viewer although something else has changed that
+	// can say so since e was begun, or nil.
+	held := func(e *homeEntry) *homeEntry {
+		switch {
+		case e == nil || e.hard.rights != hard.rights:
+			return nil
+		case e.hard.access == hard.access:
+			return e
+		case !e.shows.collected:
+			return nil
+		}
+		shown := <-s.checkHome(r, e, hard)
+		if shown != nil {
+			shown.awaited = e.awaited
+		}
+		return shown
+	}
 	// serve shows what the check of the stored screen has left of it. The rights may
 	// have changed while the request waited.
-	serve := func(shown *homeEntry) (done bool) {
+	var serve func(shown *homeEntry) (done bool)
+	serve = func(shown *homeEntry) (done bool) {
 		if shown == nil {
 			last, checked, ask, patience = nil, nil, nil, nil
 			return false
@@ -267,6 +292,10 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 			last, checked, ask, patience = nil, nil, nil, nil
 			return false
 		}
+		if hard.access != checkedAccess {
+			checked = check()
+			return serve(<-checked)
+		}
 		if use.wait > 0 {
 			last.opened.wait()
 		}
@@ -279,7 +308,7 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 			return false
 		}
 		if checked == nil {
-			checked = s.checkHome(r, last, hard)
+			checked = check()
 		}
 		return serve(<-checked)
 	}
@@ -334,12 +363,12 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 					continue
 				}
 				if last != nil && checked == nil {
-					checked = s.checkHome(r, last, hard)
+					checked = check()
 				}
 			case <-late:
 				break wait
 			case <-ask:
-				ask, checked = nil, s.checkHome(r, last, hard)
+				ask, checked = nil, check()
 			case <-patience:
 				patience = nil
 			case shown := <-ready:
@@ -377,11 +406,13 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 				return
 			}
 			// Who comes later is told apart as for a stored screen.
-			if of := part.e; of.hard.rights == hard.rights && (waited || of.hard.titles == hard.titles &&
-				responseexpiry.Valid(of.until, s.now()) && onlyChecks(of.checks.Failed(ctx), availabilityChecks...)) {
-				writeHomePartialHeaders(w)
-				s.writeHomeEntry(w, r, part.e)
-				return
+			if of := part.e; waited || of.hard.titles == hard.titles &&
+				responseexpiry.Valid(of.until, s.now()) && onlyChecks(of.checks.Failed(ctx), availabilityChecks...) {
+				if shown := held(of); shown != nil {
+					writeHomePartialHeaders(w)
+					s.writeHomeEntry(w, r, shown)
+					return
+				}
 			}
 			outdated = work
 			continue
@@ -440,15 +471,19 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 			over = true
 		}
 		if short == nil {
-			break
+			if errors.Join(work.err, work.b.err) != nil {
+				break
+			}
+			short = work
 		}
-		// They were not. The rights may have changed since.
+		// The rights, or what else says who may see it, may have changed since it was begun.
 		if err := restamp(); err != nil {
 			s.writeErr(w, r, err)
 			return
 		}
-		if short.hard.rights == hard.rights {
-			work = short
+		if e := held(short.e); e != nil {
+			work = &homeWork{hard: short.hard, homeResult: short.homeResult} // others may have the same one
+			work.e = e
 			break
 		}
 		short = nil
@@ -479,7 +514,7 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 		s.log.InfoContext(ctx, "Plex Home had rows that were not ready", "route", shape.route, "waited", waited, "for", strings.Join(lacks, ", "), "came", !b.short())
 	}
 	publishHomePartial(r, e.body)
-	if b.short() {
+	if b.short() || e.partial {
 		writeHomePartialHeaders(w)
 	}
 	if s.writeHomeEntry(w, r, e) {

@@ -136,7 +136,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 		{name: "the collection is not theirs any more", change: func(_ *testing.T, w *world) { w.collections.hidden = true }, mixed: names(1, 10)},
 		{name: "a lower limit", change: func(_ *testing.T, w *world) { w.viewer.MaxContentRating = "G" }, made: 1},
 		{name: "fewer libraries", change: func(_ *testing.T, w *world) { w.viewer.AllowedLibraries = []core.LibraryID{core.LibraryShows} }, made: 1},
-		{name: "settings or blocked words", change: func(_ *testing.T, w *world) { w.rights = "other" }, mixed: names(1, 10), col: names(11, 20), made: 1},
+		{name: "settings or blocked words", change: func(_ *testing.T, w *world) { w.rights = "other" }, mixed: names(1, 10), col: names(11, 20), later: 1},
 		{name: "another layout", change: func(_ *testing.T, w *world) { w.layout() }, mixed: names(1, 10), col: names(11, 20), made: 1},
 		{name: "half an hour later", change: func(t *testing.T, w *world) { w.saved.age(t, 30*time.Minute) }, mixed: names(1, 10), col: names(11, 20), later: 1},
 		{name: "a new title", change: func(t *testing.T, w *world) { w.written() }, mixed: names(1, 10), col: names(11, 20), later: 1},

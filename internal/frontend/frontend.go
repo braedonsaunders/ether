@@ -683,7 +683,7 @@ type Host struct {
 	BrowseBoundary     func(context.Context, time.Time) (time.Time, error)
 	ObserveLineupBuild func(context.Context, func(context.Context) error) error
 	PageFreshness      func() PageFreshness
-	// SavedPageInputs names the settings, the libraries and the viewer's limits by what
+	// SavedPageInputs names the libraries and the viewer's limits by what
 	// they are, and the saved layout of Home. The counters of PageFreshness begin anew
 	// with each start, so a page that was saved before is compared with these. Nil keeps
 	// no page beyond the end of the server.
@@ -748,6 +748,18 @@ type PageFreshness struct {
 	// says nothing about who may see what: other titles in a library, a new
 	// picture, another language.
 	LibraryRights, AccountAccess uint64
+	// HomeLook and HomeLimits name, by content, the settings a Home depends on
+	// (config.Config.HomeSettings). Config counts every change to any setting.
+	HomeLook, HomeLimits uint64
+}
+
+// HomeSettings returns HomeLook and HomeLimits. For a host that does not tell them every
+// setting is one of the limits.
+func (f PageFreshness) HomeSettings() (look, limits uint64) {
+	if f.HomeLook|f.HomeLimits == 0 {
+		return 0, f.Config
+	}
+	return f.HomeLook, f.HomeLimits
 }
 
 // VirtualPathGeneration selects the inputs shared by both virtual path indexes.

@@ -35,12 +35,15 @@ type homeShows struct {
 	stored      []frontend.RatingKey // the cards that can be deleted
 	playable    []frontend.RatingKey // the cards that could be played when it was built
 	upNext      bool                 // the row of the next episodes is there
-	// unknown is a row of which it cannot be told, such as one whose name was
+	// unknown are the rows of which it cannot be told, such as one whose name was
 	// written by an AI model.
-	unknown string
+	unknown []string
 	// collected is set once all of this is filled in. Nothing is known without it.
 	collected bool
 }
+
+// unknownCollection is no collection's name, so nothing of this one passes a check.
+const unknownCollection = "\x00"
 
 // homeAiring is a Live TV card: a channel, and from when to when what it shows is on
 // (0 when it has no guide).
@@ -112,7 +115,7 @@ func (h *homeShows) add(key frontend.RatingKey, row, card string) {
 		}
 		h.collections[key] = ""
 	case !isTitleKey(key):
-		h.unknown = row
+		h.unknown = append(h.unknown, row)
 		return
 	case h.cards[key] == nil && h.named[key] == nil:
 		h.titles = append(h.titles, key)
@@ -142,14 +145,14 @@ func (h *homeShows) addRow(s *Server, row model.Hub, source frontend.Hub) {
 		h.liveRows = append(h.liveRows, id)
 		for _, item := range row.Metadata {
 			if item.LiveChannel == "" {
-				h.unknown = id
+				h.unknown = append(h.unknown, id)
 			}
 			h.live = append(h.live, homeAiring{item.LiveChannel, item.LiveStart, item.LiveEnd, item.RatingKey, id})
 		}
 		return
 	}
 	if strings.Contains(id, "llm.") || strings.Contains(source.ID, "llm.") || len(row.Directory) > 0 {
-		h.unknown = id
+		h.unknown = append(h.unknown, id)
 	}
 	h.upNext = h.upNext || upNextRow(id)
 	h.add(source.Key, id, "")
@@ -164,7 +167,7 @@ func (h *homeShows) addRow(s *Server, row model.Hub, source frontend.Hub) {
 		}
 		key, err := frontend.ParseRatingKey(item.RatingKey)
 		if err != nil {
-			h.unknown = id
+			h.unknown = append(h.unknown, id)
 			continue
 		}
 		h.add(key, id, item.RatingKey)
@@ -199,7 +202,8 @@ func (s *Server) collectHomeShows(ctx context.Context, u *frontend.User, mc *mod
 			}
 			c, err := s.collectionRaw(ctx, u, key)
 			if err != nil || c == nil {
-				shows.unknown = "collection " + key.String()
+				shows.unknown = append(shows.unknown, "collection "+key.String())
+				shows.collections[key] = unknownCollection
 				continue
 			}
 			shows.collections[key] = c.Title
@@ -304,7 +308,7 @@ const (
 // the last ones stay, checked like every other row: one episode behind is better than a
 // row that is missing.
 func (s *Server) shownNow(r *http.Request, pr *Request, e *homeEntry, now homeStamp) *homeEntry {
-	limited := now.titles != ""
+	limited := now.titles != "" || e.hard.moved(now)
 	whole := homeCutAfter
 	if end, ok := r.Context().Deadline(); ok {
 		whole = homeWholeWithin(time.Until(end))
@@ -506,6 +510,9 @@ func (s *Server) cutNow(ctx context.Context, pr *Request, e *homeEntry, limited,
 				leave(key)
 			}
 		}
+		for _, id := range e.shows.unknown {
+			rows[id] = true
+		}
 	case old:
 		stored, err := s.storedTitles(ctx, e.shows.stored)
 		if err != nil {
@@ -616,7 +623,7 @@ func (s *Server) allowedCollection(ctx context.Context, u *frontend.User, key fr
 	if c == nil {
 		c, err = s.collectionRaw(ctx, u, key)
 	}
-	if err != nil || c == nil || c.Title != name || !s.visibilityCtx(ctx).CollectionAllowed(u, c) {
+	if err != nil || c == nil || name != "" && c.Title != name || !s.visibilityCtx(ctx).CollectionAllowed(u, c) {
 		return false
 	}
 	if labels, ok := s.policy().(frontend.CollectionShareLabels); ok && key.Kind() == frontend.KindSmart {
