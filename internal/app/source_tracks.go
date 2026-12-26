@@ -151,9 +151,13 @@ func (a *App) prepareDetailTracks(title *core.Title, user *core.User, caps core.
 	})
 }
 
-// beginPlayTracks starts the subtitle search of a Play before its queue and menu
-// are written, which can take seconds on a busy server. They join the search.
+// beginPlayTracks starts the subtitle search of a Play, and asks for its skip markers,
+// before its queue and menu are written, which can take seconds on a busy server. They
+// join both. A Play straight from a card has had no page that asked before.
 func (a *App) beginPlayTracks(title *core.Title, user *core.User, caps core.ClientCaps, rel core.Release, info core.MediaInfo) {
+	if a.markers != nil && title != nil {
+		a.markers.WarmForViewer(title.Key, info)
+	}
 	if a.subtitles == nil || !a.subtitles.Enabled() || title == nil || user == nil || caps.ClientID == "" {
 		return
 	}
