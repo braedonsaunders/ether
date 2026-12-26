@@ -472,7 +472,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		if err := setPageRank(true, len(outside)+1); err != nil {
 			return page, err
 		}
-		readPage := func() ([]rootSearchRank, error) {
+		ranked, err := c.readRankedPage(more, mixed, &pluginRanks, func() ([]rootSearchRank, error) {
 			scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 			if err != nil {
 				return nil, err
@@ -482,25 +482,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 				return nil, err
 			}
 			return mergeSearchRanks(stored, liveRanks, outside, order, offset, more), nil
-		}
-		var ranked []rootSearchRank
-		full := false
-		if plugins := pluginRanks; mixed && len(plugins) > 0 {
-			// Beside films and shows a plugin's item leads no group and scores at
-			// most the discount. Where the catalogue fills the page above that, the
-			// plugins' matches need not be read, however many a word like "the" has.
-			pluginRanks = nil
-			ranked, err = readPage()
-			pluginRanks = plugins
-			if err != nil {
-				return page, err
-			}
-			full = len(ranked) == more && (sameNameGroup(ranked[more-1].nameRank) || ranked[more-1].score > core.PluginSearchDiscount)
-		}
-		if !full {
-			if ranked, err = readPage(); err != nil {
-				return page, err
-			}
+		})
+		if err != nil {
+			return page, err
 		}
 		for _, row := range ranked {
 			// Above this only a name that answers the query scores: the score of a
@@ -584,6 +568,16 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	var slot searchTotalSlot
 	var kept keptSearchTotal
 	keeps, known := false, false
+	plugins := pluginRanks
+	var pluginCount pluginMatches
+	if mixed && len(plugins) > 0 && !postgres {
+		// Their matches add to the films and shows; no key is in both.
+		perftrace.CatalogueBranchPhase(ctx, "plugin_total")
+		if pluginCount, err = c.countPluginMatches(ctx, plugins, liveRanks); err != nil {
+			return page, err
+		}
+		pluginRanks = nil
+	}
 	if len(pluginRanks) == 0 && len(filters) > 0 {
 		perftrace.CatalogueBranchPhase(ctx, "kept_total")
 		counted := []storedLexemeRankSource{storedSource, {sql: "hits", args: []any{string(raw)}}, {sql: credits, args: append(slices.Clone(creditArgs), creditYear)}, episodeParents}
@@ -676,6 +670,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if keeps && !known {
 		c.keepSearchTotal(ctx, slot, keptSearchTotal{total: page.Total, exact: page.ExactTitlePrefix, named: page.Named})
 	}
+	pluginRanks = plugins
+	page.Total += pluginCount.total
+	page.Named = page.Named || pluginCount.named
 	members := frequency.live
 	if members == nil {
 		members = make(map[core.RatingKey]core.TitleNameRank)
@@ -689,6 +686,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			key := core.RatingKey(row[0])
 			members[key] = max(members[key], core.TitleNameRank(row[1]))
 		}
+	}
+	for key, rank := range pluginCount.live {
+		members[key] = max(members[key], rank)
 	}
 	// The stored index also ranks titles that are stored but not in the library,
 	// as if they were. Their live rank places them.
@@ -756,15 +756,20 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if err := setPageRank(true, len(outside)); err != nil {
 		return page, err
 	}
-	scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
+	ranked, err := c.readRankedPage(limit, mixed && order.Sort == "", &pluginRanks, func() ([]rootSearchRank, error) {
+		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
+		if err != nil {
+			return nil, err
+		}
+		stored, err := c.readScoredSearchRanks(ctx, scoredSQL, bind, order, sqlLimit, sqlOffset)
+		if err != nil {
+			return nil, err
+		}
+		return mergeSearchRanks(stored, liveRanks, outside, order, offset, limit), nil
+	})
 	if err != nil {
 		return page, err
 	}
-	stored, err := c.readScoredSearchRanks(ctx, scoredSQL, bind, order, sqlLimit, sqlOffset)
-	if err != nil {
-		return page, err
-	}
-	ranked := mergeSearchRanks(stored, liveRanks, outside, order, offset, limit)
 	return c.hydrateSearchRanks(ctx, query, page, ranked)
 }
 

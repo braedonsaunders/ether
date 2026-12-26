@@ -178,6 +178,9 @@ func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy T
 			"SELECT " + key + " AS key,i.title,i.sort_title,i.year,ether_plugin_popularity(" + storedPopularityFields + ") AS popularity" + bonusColumn +
 			" FROM " + sel.from + " WHERE " + where + " LIMIT -1 OFFSET 0) LIMIT -1 OFFSET 0)",
 		Args: append(append([]any{q.Query, q.Query}, bonusArgs...), bind...),
+		CountSQL: "SELECT " + key + " AS key,ether_search_name_rank(?,i.title,i.year) AS name_rank,0.0 AS score,0.0 AS popularity FROM " +
+			sel.from + " WHERE " + where,
+		CountArgs: append([]any{q.Query}, bind...),
 	}, true, nil
 }
 

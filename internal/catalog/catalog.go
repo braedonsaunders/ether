@@ -253,6 +253,7 @@ type Catalog struct {
 	ownerCollectionLabels bool
 	commonWordTitles      int // see minCommonWordTitles
 	searchTotals          keptSearchTotals
+	pluginMatches         keptPluginMatches
 	shortNameMatches      keptPeople
 	childTotalsAlone      bool // tests: look at each season and episode
 	libraryMembership     libraryMembershipCache

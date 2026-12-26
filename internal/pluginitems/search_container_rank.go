@@ -92,22 +92,30 @@ func (s *Service) StoredContainerSearchRanks(ctx context.Context, q SearchQuery,
 }
 
 func MergeStoredPluginSearchRanks(sources ...core.StoredPluginSearchRank) core.StoredPluginSearchRank {
-	var arms []string
-	var args []any
+	var arms, countArms []string
+	var args, countArgs []any
 	var only core.StoredPluginSearchRank
 	for _, source := range sources {
 		if source.SQL != "" {
 			only = source
 			arms = append(arms, "SELECT key,name_rank,score,popularity FROM ("+source.SQL+") source")
 			args = append(args, source.Args...)
+			count, bind := source.SQL, source.Args
+			if source.CountSQL != "" {
+				count, bind = source.CountSQL, source.CountArgs
+			}
+			countArms = append(countArms, "SELECT key,name_rank,score,popularity FROM ("+count+") source")
+			countArgs = append(countArgs, bind...)
 		}
+	}
+	merged := func(arms []string) string {
+		return "SELECT key,MAX(name_rank) AS name_rank,MAX(score) AS score,MAX(popularity) AS popularity FROM (" +
+			strings.Join(arms, " UNION ALL ") + ") matches GROUP BY key"
 	}
 	if len(arms) < 2 {
 		return only
 	}
 	return core.StoredPluginSearchRank{
-		SQL: "SELECT key,MAX(name_rank) AS name_rank,MAX(score) AS score,MAX(popularity) AS popularity FROM (" +
-			strings.Join(arms, " UNION ALL ") + ") matches GROUP BY key",
-		Args: args,
+		SQL: merged(arms), Args: args, CountSQL: merged(countArms), CountArgs: countArgs,
 	}
 }

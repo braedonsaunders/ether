@@ -56,8 +56,12 @@ func (o SearchPageOrder) Indexed() bool {
 // Each row has key, name_rank, score and popularity columns. The source has
 // already applied the viewer and library's eligibility predicates.
 type StoredPluginSearchRank struct {
-	SQL               string
-	Args              []any
+	SQL  string
+	Args []any
+	// CountSQL has the same rows and names for a count, without their scores.
+	// Empty is SQL.
+	CountSQL          string
+	CountArgs         []any
 	TitleOrder        bool
 	SortFacts         bool
 	CollectionLibrary LibraryID

@@ -104,6 +104,17 @@ func TestCommonWordRanksAreThoseOfTheWholeList(t *testing.T) {
 					return rows, ok
 				}
 				want, _ := read(0)
+				// The form for counting has the same items under the same names.
+				whole, _, err := s.StoredSearchRanks(ctx, SearchQuery{NoTotal: true, Query: query, LibraryID: library, Levels: levels}, policy, false, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var differ int
+				if err := db.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM (SELECT key,name_rank FROM ("+whole.SQL+") EXCEPT SELECT key,name_rank FROM ("+whole.CountSQL+")))+"+
+					"(SELECT COUNT(*) FROM (SELECT key,name_rank FROM ("+whole.CountSQL+") EXCEPT SELECT key,name_rank FROM ("+whole.SQL+")))",
+					slices.Concat(whole.Args, whole.CountArgs, whole.CountArgs, whole.Args)...).Scan(&differ); err != nil || differ != 0 {
+					t.Fatalf("%q in %d: %d items differ when counted, %v", query, library, differ, err)
+				}
 				if levels == nil && len(want) < 500 {
 					t.Fatalf("%q in %d finds only %d items", query, library, len(want))
 				}
