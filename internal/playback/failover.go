@@ -4550,6 +4550,10 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 			}
 			if fo.quietFailure {
 				log.Debug("failover found no working release", "err", lastErr)
+			} else if fo.down && !fo.startup {
+				// Slow is not broken: the film goes on with the copy it has. If that
+				// one ends, its own failure is told.
+				log.Warn("no better release for a slow playback; it goes on", "reason", fo.reason, "err", lastErr)
 			} else if !fo.startup && !deadInput && core.SourceRetryAt(lastErr).IsZero() {
 				log.Error("failover found no working release", "err", lastErr)
 				m.recordTimelineContext(ctx, s, TimelineEvent{

@@ -391,6 +391,9 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 		if s.inputFailed {
 			changed := s.changed
 			recovering := advertised && s.inputRecoveryPending && !s.sessionExhausted
+			if !recovering {
+				s.missedGoneLocked()
+			}
 			s.mu.Unlock()
 			if recovering {
 				// The source swap owns the encoder. Keep the outstanding
@@ -1444,6 +1447,7 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 			return
 		}
 		if s.inputFailed {
+			s.missedGoneLocked()
 			s.mu.Unlock()
 			s.writeMediaStartError(w, "init", t, InitSegment, errInputExhausted)
 			return

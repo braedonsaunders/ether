@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
@@ -139,28 +140,43 @@ func TestConversionEndsWhenItsSourceDoesNotComeBack(t *testing.T) {
 	for _, near := range []bool{true, false} {
 		for _, exit := range []error{nil, errors.New("exit status 1")} {
 			t.Run(fmt.Sprintf("near=%v/%v", near, exit), func(t *testing.T) {
-				fr := newFakeRunner()
-				m := newTestManager(t, fr, config.Transcode{})
-				m.opts.maxAhead = time.Minute
-				lease := &refusedLease{missed: make(chan struct{}, 1)}
-				lease.gone.Store(true)
-				p := &fakeProc{done: make(chan struct{}), kill: make(chan struct{}), err: exit}
-				close(p.done)
-				r := &run{proc: p, inputWait: lease, produced: 40, maxDone: 39}
-				s := &Session{m: m, log: slog.Default(), cur: r, total: 200, endSeg: -1, resumeAt: -1, segDur: 4 * time.Second, inflight: map[int]int{}, lastReq: 39, changed: make(chan struct{})}
-				if !near {
-					s.lastReq = 2
-				}
-				before := len(fr.runCalls)
-				s.finish(r)
-				if len(fr.runCalls) != before || s.inputFailed != near || near != errors.Is(s.failErr, errInputExhausted) || !near && s.resumeAt != 40 {
-					t.Fatalf("%d encoders begun, input failed=%v, %v, goes on at %d", len(fr.runCalls)-before, s.inputFailed, s.failErr, s.resumeAt)
-				}
-				if near {
-					<-lease.missed // playback tells it
-				} else if len(lease.missed) != 0 {
-					t.Fatal("the player has not missed anything yet")
-				}
+				synctest.Test(t, func(t *testing.T) {
+					fr := newFakeRunner()
+					m := newTestManager(t, fr, config.Transcode{})
+					m.opts.maxAhead = time.Minute
+					lease := &refusedLease{missed: make(chan struct{}, 2)}
+					lease.gone.Store(true)
+					p := &fakeProc{done: make(chan struct{}), kill: make(chan struct{}), err: exit}
+					close(p.done)
+					r := &run{proc: p, inputWait: lease, produced: 40, maxDone: 39}
+					s := &Session{m: m, log: slog.Default(), cur: r, total: 200, endSeg: -1, resumeAt: -1, segDur: 4 * time.Second, inflight: map[int]int{}, lastReq: 39, changed: make(chan struct{}), done: []map[int]bool{{}}}
+					if !near {
+						s.lastReq = 2
+					}
+					before := len(fr.runCalls)
+					s.finish(r)
+					if len(fr.runCalls) != before || s.inputFailed != near || near != errors.Is(s.failErr, errInputExhausted) || !near && s.resumeAt != 40 {
+						t.Fatalf("%d encoders begun, input failed=%v, %v, goes on at %d", len(fr.runCalls)-before, s.inputFailed, s.failErr, s.resumeAt)
+					}
+					synctest.Wait()
+					if len(lease.missed) != 0 {
+						t.Fatal("the player has not missed anything yet")
+					}
+					if !near {
+						return
+					}
+					for range 2 { // it asks again
+						w := httptest.NewRecorder()
+						s.ServeSegment(w, httptest.NewRequest("GET", "/40.ts", nil), 40)
+						if w.Code != http.StatusBadGateway {
+							t.Fatalf("the missing piece is answered with %d", w.Code)
+						}
+					}
+					synctest.Wait()
+					if len(lease.missed) != 1 {
+						t.Fatalf("told %d times that the player missed something, want once", len(lease.missed))
+					}
+				})
 			})
 		}
 	}

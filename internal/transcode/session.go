@@ -220,6 +220,7 @@ type sessionInput struct {
 	noPause              bool // platform cannot suspend ffmpeg
 	startupFailed        bool
 	inputFailed          bool            // exhausted this input; HTTP retries cannot restart it
+	goneInput            any             // the input whose server didn't come back, until the player asks for what is missing
 	failedInputs         map[string]bool // inputs that exhausted encoder failure; never swap back
 	lastFailStderr       string
 	totalFailures        int          // lifetime failed ffmpeg runs in this session (hard cap; survives swaps)

@@ -119,8 +119,17 @@ func TestDirectFailoverFallbackRegressions(t *testing.T) {
 		if _, ok := h.m.Session(ps.ID); !ok {
 			t.Fatal("session stopped after the down-failover cap")
 		}
-		if !slices.Contains(kinds, "error") || slices.Contains(kinds, "stop") {
-			t.Fatalf("events = %v, want error without stop", kinds)
+		if slices.Contains(kinds, "error") || slices.Contains(kinds, "stop") {
+			t.Fatalf("events = %v; the film goes on with its slow copy", kinds)
+		}
+
+		// Now its server is really away: that is told, and once.
+		if _, err := h.m.failoverWith(context.Background(), s, s.current(), 10*time.Second,
+			failoverOpts{reason: "source read failed"}); !errors.Is(err, core.ErrNotAvailable) {
+			t.Fatalf("err = %v with a dead copy and no other", err)
+		}
+		if n := len(slices.DeleteFunc(slices.Clone(kinds), func(k string) bool { return k != "error" })); n != 1 {
+			t.Fatalf("events = %v, want one error", kinds)
 		}
 	})
 

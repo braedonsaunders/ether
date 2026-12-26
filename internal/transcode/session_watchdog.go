@@ -191,11 +191,27 @@ const goneRest = 3 * time.Second
 
 // endGoneLocked ends the conversion with one error: the player needs what the film's
 // server, which didn't come back, still has. That is no fault of the encoder, the graphics
-// card or the title, and a new run would get no more.
+// card or the title, and a new run would get no more. A player that is only near has some
+// pieces left. When it leaves before the gap, it has missed nothing.
 func (s *Session) endGoneLocked(r *run) {
-	s.failErr, s.inputFailed = errInputExhausted, true
-	go inputMissed(r.inputWait) // it asks playback, which has locks of its own
+	s.failErr, s.inputFailed, s.goneInput = errInputExhausted, true, r.inputWait
+	asked := s.lastReq >= r.next()
+	for n := range s.inflight {
+		asked = asked || n >= r.next()
+	}
+	if asked {
+		s.missedGoneLocked()
+	}
 	s.log.Warn("the film's source did not come back; ending the conversion", "run", r.seq, "segment", r.next(), "playhead", s.lastReq)
+}
+
+// missedGoneLocked tells once that the player asks for what a server that didn't come back
+// still has.
+func (s *Session) missedGoneLocked() {
+	if lease := s.goneInput; lease != nil {
+		s.goneInput = nil
+		go inputMissed(lease) // it asks playback, which has locks of its own
+	}
 }
 
 // inputMissed says that the player needs what such an input doesn't give any more.
