@@ -83,7 +83,7 @@ func TestDeviceRegistrySeedsHistoricalHighWater(t *testing.T) {
 	}
 	r := newDeviceRegistry(db, slog.Default())
 	defer r.close(context.Background())
-	if _, err = r.load(); err != nil {
+	if _, err = r.load(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	dev, err := r.allocate(t.Context(), Device{ClientIdentifier: "new", CreatedAt: time.Now().Unix()})
@@ -171,7 +171,7 @@ func TestDeviceRegistryWorkerKeepsAllocationQueryStats(t *testing.T) {
 
 func TestDeviceRegistryBatchKeepsEachAllocationWithItsCaller(t *testing.T) {
 	r := newDeviceRegistry(store.OpenTest(t), slog.Default())
-	if _, err := r.load(); err != nil {
+	if _, err := r.load(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	first, firstStats := store.WithQueryStats(t.Context())
@@ -283,4 +283,52 @@ func TestPlaybackDeviceSettlementCollectsClosedAllocationStatements(t *testing.T
 		t.Fatal("registry checkpoint returned before acknowledging the accepted allocation")
 	}
 	checkStatements(detached)
+}
+
+// On a standalone server nobody waits for the database to number a player,
+// also when the numbers could not be reserved at the start.
+func TestPlayerIsNumberedLaterWhenTheStartFails(t *testing.T) {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("shared databases number each player themselves")
+	}
+	if _, err := db.Exec(`INSERT INTO stats_device_registry(id,client_identifier,name,platform,created_at) VALUES(7,'known','Known','Plex',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`ALTER TABLE stats_device_registry_counter RENAME TO unreachable`); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(db, Options{AsyncObservations: true})
+	defer svc.Close(context.Background())
+	if svc.dash.registry.localWrites == nil {
+		t.Fatal("a player's request goes to the database for its number")
+	}
+	writer, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	for _, client := range []string{"new", "known"} {
+		if got := svc.dash.SeeDevice(client, "Player", "Plex"); got.ID != 0 || got.ClientIdentifier != client {
+			t.Fatalf("player before the numbers = %+v, want no number", got)
+		}
+	}
+	if _, err := writer.Exec(`ALTER TABLE unreachable RENAME TO stats_device_registry_counter`); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for svc.dash.SeeDevice("new", "Player", "Plex").ID == 0 {
+		if t.Context().Err() != nil {
+			t.Fatal("no number after the database came back")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := svc.dash.SeeDevice("known", "", ""); got.ID != 7 {
+		t.Fatalf("known player = %+v, want its old number", got)
+	}
+	if got := svc.dash.SeeDevice("new", "", ""); got.ID <= 7 {
+		t.Fatalf("new player = %+v, want a number of its own", got)
+	}
 }

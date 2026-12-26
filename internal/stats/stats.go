@@ -329,27 +329,20 @@ func New(db *sql.DB, opts Options) *Service {
 	}
 	svc := &Service{db: db, opts: opts, previous: map[string]usenet.ProviderStats{}, viewings: newViewings(), dash: NewDashboard(DashboardOptions{Now: opts.Now})}
 	svc.dash.registry = newDeviceRegistry(db, opts.Logger)
-	if devices, err := svc.dash.registry.load(); err != nil {
+	if opts.AsyncObservations && store.DialectOf(db) == store.SQLite {
+		// Nobody waits for the database to number a player here.
+		svc.dash.registry.queueLocalWrites()
+		svc.dash.unnumbered = true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := svc.dash.loadDevices(ctx); err != nil {
 		opts.Logger.Warn("load device registry", "err", err)
-	} else {
-		if opts.AsyncObservations && store.DialectOf(db) == store.SQLite {
-			next, err := svc.dash.registry.reserveLocalIDs()
-			if err != nil {
-				opts.Logger.Warn("reserve local playback device IDs", "err", err)
-			} else {
-				svc.dash.nextDev = next
-			}
-		}
-		for i := range devices {
-			device := devices[i]
-			if device.CreatedAt == 0 {
-				device.CreatedAt = opts.Now().Unix()
-				svc.dash.registry.update(device)
-			}
-			svc.dash.byClient[device.ClientIdentifier] = &device
-			svc.dash.byID[device.ID] = &device
+		if svc.dash.unnumbered {
+			svc.dash.registry.number = svc.dash.loadDevices
+			svc.dash.registry.start()
 		}
 	}
+	cancel()
 	if opts.AsyncObservations {
 		// Replay must acquire the per-play turn before taking a database
 		// slot, in the same order as a foreground write through plays.
