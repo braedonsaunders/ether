@@ -713,7 +713,13 @@ func migratePostgresBatch(ctx context.Context, db *sql.DB, log *slog.Logger, gat
 // the upgrade promptly (it rolls back) instead of after the statement in
 // progress, which can run for many minutes and holds its locks meanwhile.
 // Servers whose platform lacks the check upgrade without it.
+//
+// It also gives the transaction the server's own setting for its compiler, which is off
+// for everything else (openPostgres): a step reads whole tables, not a few rows.
 func tunePostgresUpgrade(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `SET LOCAL jit TO DEFAULT`); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT upgrade_connection_check`); err != nil {
 		return err
 	}
