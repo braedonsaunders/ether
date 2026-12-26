@@ -425,14 +425,7 @@ func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now 
 	s.virtualGuide.mu.Unlock()
 
 	go func() {
-		defer func() {
-			s.virtualGuide.mu.Lock()
-			if s.virtualGuide.inflight[c.ID] == f {
-				delete(s.virtualGuide.inflight, c.ID)
-			}
-			close(f.done)
-			s.virtualGuide.mu.Unlock()
-		}()
+		defer s.guideFlightDone(c.ID, f)
 		if prior != nil {
 			select {
 			case <-prior.done:
@@ -446,6 +439,23 @@ func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now 
 		f.err = s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, f.wanted)
 	}()
 	return f
+}
+
+// guideFlightDone ends a flight. After the last one Home is told at once what is there.
+func (s *Service) guideFlightDone(channel string, f *virtualGuideFlight) {
+	s.virtualGuide.mu.Lock()
+	if s.virtualGuide.inflight[channel] == f {
+		delete(s.virtualGuide.inflight, channel)
+	}
+	close(f.done)
+	more := false // whoever reads several channels has all their guides made together
+	for _, other := range s.virtualGuide.inflight {
+		more = more || other.wanted != nil
+	}
+	s.virtualGuide.mu.Unlock()
+	if !more {
+		s.ringForGuides()
+	}
 }
 
 func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, wanted <-chan struct{}) error {

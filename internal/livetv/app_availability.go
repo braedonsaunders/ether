@@ -106,14 +106,41 @@ type appAvailabilityCache struct {
 	// guidesWarmed counts published guide snapshots: the event a selection
 	// waiting on a warming guide is checked again on.
 	guidesWarmed atomic.Uint64
+	bellMu       sync.Mutex
+	bell         *time.Timer // rings for the guides published since it was set
 }
+
+// guideBellAfter is how long a Home waits for the other guides once one of them is ready.
+const guideBellAfter = time.Second
 
 // noteGuideWarmed records that a guide finished warming. A Home selection
 // that was waiting on a guide is checked again on its next read.
 func (s *Service) noteGuideWarmed() {
-	s.appAvailability.guidesWarmed.Add(1)
-	// Home built while this guide was warming reported it as pending.
-	core.HomeWorkSettled()
+	cache := &s.appAvailability
+	cache.guidesWarmed.Add(1)
+	// Home built while this guide was warming reported it as pending. Four channels would
+	// have it built four times: it is told once, when no other guide is being made any more
+	// (guideFlightDone), and soon in any case.
+	cache.bellMu.Lock()
+	defer cache.bellMu.Unlock()
+	if cache.bell == nil {
+		cache.bell = time.AfterFunc(guideBellAfter, s.ringForGuides)
+	}
+}
+
+// ringForGuides tells Home of the guides that were published since the last time.
+func (s *Service) ringForGuides() {
+	cache := &s.appAvailability
+	cache.bellMu.Lock()
+	due := cache.bell != nil
+	if due {
+		cache.bell.Stop()
+		cache.bell = nil
+	}
+	cache.bellMu.Unlock()
+	if due {
+		core.HomeWorkSettled()
+	}
 }
 
 // AppAvailability uses the same channel selection as the guide. A bounded
