@@ -132,10 +132,11 @@ const homeChannelLimit = 51 // Home snapshot cap of 50 plus continuation probe.
 func (s *Service) HomeOnNow(ctx context.Context, u *core.User, now, until time.Time, limit int) ([]Channel, []Programme, error) {
 	snapshot, err := s.homeAvailability(ctx, u)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, homeReadError(ctx, err)
 	}
 	ids := snapshot.homeIDs
-	return s.OnNowForIDs(ctx, u, now, until, ids[:min(max(limit, 0), len(ids))])
+	cs, ps, err := s.OnNowForIDs(ctx, u, now, until, ids[:min(max(limit, 0), len(ids))])
+	return cs, ps, homeReadError(ctx, err)
 }
 
 // HomeOnNowRevision invalidates persisted Home rows when the worker publishes

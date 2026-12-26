@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -50,9 +49,12 @@ const (
 // shelf load writes one receipt per title and held the first Latest for seconds.
 var personalHandleDelay = 750 * time.Millisecond
 
-// personalListWait is how long after the question a first folder list waits for rows that
-// a finished build still lacks. After that the list has the ones that are ready.
+// personalListWait is how long a viewer's first folder list waits for rows that a finished
+// build still lacks. After that the list has the ones that are ready.
 var personalListWait = 5 * time.Second
+
+// personalListWaitKept is how long that is remembered.
+const personalListWaitKept = 10 * time.Minute
 
 // personalListSpare is what is left of a request's time for the answer itself.
 const personalListSpare = time.Second
@@ -127,6 +129,9 @@ type personalIdentitySlot struct {
 	epoch   uint64
 	// unfinished is what such a load has, for a first folder list that can't wait longer.
 	unfinished []personalShelf
+	// awaited says that some of what it lacks is still being made. A source that has failed
+	// is not waited for.
+	awaited bool
 }
 
 type personalCredit struct {
@@ -159,6 +164,9 @@ type personalIdentityCache struct {
 	pending      []personalCredit
 	issueTimer   *time.Timer
 	creditsReady chan struct{}
+	// listWaits is when a viewer without a whole list was first made to wait for its missing
+	// rows. A row that never comes is not waited for at every question.
+	listWaits map[string]time.Time
 	// saveSeq numbers each viewer's saved list, so a save deferred behind a
 	// play start never overwrites a newer one.
 	saveSeq map[string]uint64
@@ -304,10 +312,10 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 		}
 		loaded := func() []personalShelf {
 			defer finishBuild()
-			var pending atomic.Bool
+			var work frontend.HomeWork
 			epoch := frontend.HomeWorkEpochFor(ctx)
 			// allowedShelves judges what a change overtook.
-			shelves := i.loadPersonalShelves(frontend.WithRowsJudgedAgain(frontend.WithFullHomeWorkPending(frontend.WithKeptHome(ctx), func() { pending.Store(true) })), &viewer, dev)
+			shelves := i.loadPersonalShelves(frontend.WithRowsJudgedAgain(work.Observe(frontend.WithKeptHome(ctx))), &viewer, dev)
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -321,7 +329,7 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 					return nil
 				}
 			}
-			if pending.Load() {
+			if work.Pending() {
 				// Clients keep the folder list, so an incomplete load is not
 				// shown. Remember that it was incomplete: loading again before
 				// the pending work settles reads the same unfinished inputs.
@@ -333,7 +341,7 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 				if mayReuseStalePersonalFolders(v) {
 					held = i.withHeldShelvesLocked(key, gen, shelves)
 				}
-				i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, load: done, shelves: held, pending: true, epoch: epoch, unfinished: shelves}
+				i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, load: done, shelves: held, pending: true, epoch: epoch, unfinished: shelves, awaited: work.Awaited()}
 				i.personal.mu.Unlock()
 				return nil
 			}
@@ -512,6 +520,7 @@ func (i *instance) cachePersonalIdentitiesLocked(key string, gen personalHomeSta
 	i.personal.items[key] = personalIdentitySlot{at: time.Now(), gen: gen, shelves: identities}
 	savedKey := personalSavedKey(string(i.protocol), v.ID, cfg)
 	i.personal.saved[savedKey] = cloneShelves(identities)
+	delete(i.personal.listWaits, savedKey)
 	prefix := fmt.Sprintf("%s\n%d\n", i.protocol, v.ID)
 	for existing := range i.personal.saved {
 		if strings.HasPrefix(existing, prefix) && !strings.HasSuffix(existing, "\n"+personalConfigKey(cfg)) {
@@ -1090,12 +1099,12 @@ func (i *instance) withHeldShelvesLocked(key string, gen personalHomeStamp, shel
 // When rows are missing from the finished build, it is asked again once they are
 // ready, for as long as somebody can be expected to wait. Then the list has those
 // that are ready, and whole is false: the app has to be told. It is never refused
-// and never saved like that.
+// and never saved like that. A viewer waits for missing rows once, not at every
+// question, and never for a source that has failed.
 func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device) (shelves []personalShelf, whole bool) {
 	if shelves, ok := i.previousPersonalShelves(ctx, v, dev); ok {
 		return shelves, true
 	}
-	begun := time.Now()
 	var ready []personalShelf
 	for {
 		wait := time.Duration(0)
@@ -1109,18 +1118,38 @@ func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer
 		if len(unfinished) > len(ready) {
 			ready = unfinished
 		}
-		if len(unfinished) == 0 && !i.unfinishedLoad(ctx, v, dev) || !i.awaitUnfinishedShelves(ctx, v, dev, begun.Add(personalListWait)) {
+		until, awaited := i.lateShelvesUntil(ctx, v, dev)
+		if !awaited || !i.awaitUnfinishedShelves(ctx, v, dev, until) {
 			return cloneLoaded(ready), false
 		}
 	}
 }
 
-// unfinishedLoad reports that the last load lacked something that is still being read.
-func (i *instance) unfinishedLoad(ctx context.Context, v *frontend.Viewer, dev frontend.Device) bool {
-	key, gen := personalCacheKey(string(i.protocol), v, dev, i.personalConfig()), i.personalHomeGeneration(ctx, v.ID)
+// lateShelvesUntil is how long this viewer is made to wait for rows that the last load
+// lacked. awaited is false when nothing is on its way.
+func (i *instance) lateShelvesUntil(ctx context.Context, v *frontend.Viewer, dev frontend.Device) (until time.Time, awaited bool) {
+	cfg := i.personalConfig()
+	key, gen := personalCacheKey(string(i.protocol), v, dev, cfg), i.personalHomeGeneration(ctx, v.ID)
 	i.personal.mu.Lock()
 	defer i.personal.mu.Unlock()
-	return i.personalLoadPendingLocked(key, gen)
+	if !i.personalLoadPendingLocked(key, gen) || !i.personal.loaded[key].awaited {
+		return time.Time{}, false
+	}
+	now, viewer := time.Now(), personalSavedKey(string(i.protocol), v.ID, cfg)
+	since, waited := i.personal.listWaits[viewer]
+	if !waited || now.Sub(since) > personalListWaitKept {
+		for other, at := range i.personal.listWaits {
+			if now.Sub(at) > personalListWaitKept {
+				delete(i.personal.listWaits, other)
+			}
+		}
+		if i.personal.listWaits == nil {
+			i.personal.listWaits = map[string]time.Time{}
+		}
+		since = now
+		i.personal.listWaits[viewer] = since
+	}
+	return since.Add(personalListWait), true
 }
 
 // awaitUnfinishedShelves waits until something that the last build lacked is ready. It

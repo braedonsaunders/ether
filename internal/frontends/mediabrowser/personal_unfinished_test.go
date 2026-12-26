@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -82,5 +83,52 @@ func TestFirstFolderListIsNeverRefused(t *testing.T) {
 	w := s.getCtx(ctx, "ada", "/UserViews")
 	if body := w.Body.String(); w.Code != http.StatusOK || !strings.Contains(body, "Movies") || w.Header().Get("X-Ether-Home-Partial") != "1" {
 		t.Errorf("list: %d %v %.300s", w.Code, w.Header(), body)
+	}
+}
+
+// A row that never comes, such as one of a plugin whose work is switched off, makes a viewer
+// wait once and not at every question, on whichever device. A source that has failed or
+// can't be reached is not waited for at all. The other rows are there each time, and once
+// the missing one is ready, the list is whole.
+func TestFolderListWaitsOnceForARowThatNeverComes(t *testing.T) {
+	films, series := homeFolderRow("home.films", "Trending Films"), homeFolderRow("home.series", "Trending Series")
+	for _, surface := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
+		for _, failed := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				s := newHomeFolderServer(t, surface, frontend.Host{PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{} }})
+				s.setRows(true, films)
+				if failed {
+					rows := s.RowsFunc
+					s.setRows(false, films)
+					s.RowsFunc = func(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
+						s.mu.Lock()
+						whole := len(s.rows) > 1
+						s.mu.Unlock()
+						if !whole {
+							frontend.ReportHomeSourceFailure(ctx, frontend.HomeSourceIssue{PluginID: "gone"})
+						}
+						return rows(ctx, req)
+					}
+				}
+				for n, want := range []time.Duration{personalListWait, 0, 0, 0} {
+					if failed {
+						want = 0
+					}
+					if n == 3 {
+						time.Sleep(personalIdentityTTL) // the build is made again, the wait isn't
+					}
+					start := time.Now()
+					w := s.get("ada", "/UserViews")
+					if took := time.Since(start); took < want || took > want+time.Second || !strings.Contains(w.Body.String(), "Trending Films") || w.Header().Get("X-Ether-Home-Partial") != "1" {
+						t.Errorf("%T, failed %t, question %d: after %s, want %s: %v %.200s", surface, failed, n+1, took, want, w.Header(), w.Body.String())
+					}
+				}
+				s.setRows(false, films, series)
+				frontend.HomeWorkSettled()
+				if w := s.get("ada", "/UserViews"); !strings.Contains(w.Body.String(), "Trending Series") || w.Header().Get("X-Ether-Home-Partial") != "" {
+					t.Errorf("%T, failed %t: once it is there: %.300s", surface, failed, w.Body.String())
+				}
+			})
+		}
 	}
 }

@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -32,7 +33,7 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 	limit = min(max(limit, 1), homeChannelLimit)
 	snapshot, err := s.homeAvailability(ctx, u)
 	if err != nil {
-		return nil, err
+		return nil, homeReadError(ctx, err)
 	}
 	wanted := func(kind string) bool { return len(kinds) == 0 || slices.Contains(kinds, kind) }
 	wantTrending := wanted(core.LiveHomeTrending) || !snapshot.liveHistory && wanted(core.LiveHomeForYou)
@@ -47,7 +48,7 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 		var err error
 		favorites, err = s.favoriteHomeIDs(ctx, u)
 		if err != nil {
-			return nil, err
+			return nil, homeReadError(ctx, err)
 		}
 		favorites = favorites[:min(len(favorites), limit*2)]
 	}
@@ -70,7 +71,7 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 	}
 	cs, ps, err := s.OnNowForIDs(ctx, u, now, until, ids)
 	if err != nil {
-		return nil, err
+		return nil, homeReadError(ctx, err)
 	}
 	channels := make(map[string]Channel, len(cs))
 	programmes := make(map[string][]Programme, len(cs))
@@ -125,6 +126,15 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 		delete(out, core.LiveHomeTrending)
 	}
 	return out, nil
+}
+
+// homeReadError tells a database that was only busy, or gone for a moment, from a source
+// that can't be read: its rows are late, and a page may wait for them.
+func homeReadError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() == nil && (store.IsTemporary(err) || store.IsDatabaseWriteContention(err)) {
+		return fmt.Errorf("%w: %w", core.ErrPreparing, err)
+	}
+	return err
 }
 
 type HomeLiveRow struct {

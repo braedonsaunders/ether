@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -262,6 +263,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 			if current {
 				if manifest.pending {
 					frontend.ReportHomeWorkPending(ctx)
+					responseexpiry.Note(ctx, manifest.retry)
 				}
 				return manifest.views, nil
 			}
@@ -285,7 +287,9 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		homePending.Store(true)
 		frontend.ReportHomeWorkPending(ctx)
 	})
+	buildCtx, built, noteBuilt := responseexpiry.Fork(buildCtx)
 	rows, err := s.o.Build(buildCtx, req)
+	noteBuilt()
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +400,13 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		})
 	}
 	if tokenVisit {
-		return s.newVelaVisit(req, manifestScope, candidates, homePending.Load(), epoch, inputs)
+		// An unfinished list is made again when the work it lacks is done, or when the
+		// source that failed is asked again.
+		var retry time.Time
+		if homePending.Load() {
+			retry = built.Until()
+		}
+		return s.newVelaVisit(req, manifestScope, candidates, homePending.Load(), retry, epoch, inputs)
 	}
 	// UUIDs have no embedded visit data. Clustered clients can use a new
 	// UUID on another node immediately, so publish shared visits before reply.

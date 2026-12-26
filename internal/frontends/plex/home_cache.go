@@ -53,7 +53,7 @@ const (
 	homeRefreshQueue = 64
 	// homeFailedRowRetry is how long a screen is kept without a row that could
 	// not be read.
-	homeFailedRowRetry = 15 * time.Second
+	homeFailedRowRetry = frontend.FailedSourceRetry
 )
 
 type homeOutcome uint8
@@ -80,7 +80,8 @@ type homeBuild struct {
 	// partial is set when an input was still pending (frontend.ReportHomeWorkPending).
 	// The screen is stored and served until that work finishes.
 	partial       bool
-	awaited       bool // such an input was one of Ether's own, which will be ready soon
+	awaited       bool     // such an input was one of Ether's own, which will be ready soon
+	lacks         []string // what these are, for the log
 	deferredShelf bool
 
 	posterRatings *posterRatingPage
@@ -459,6 +460,7 @@ func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild
 	})
 	ctx, posterRatings := s.withPosterRatingPage(ctx)
 	b := build(ctx, r.WithContext(ctx))
+	b.lacks = work.Lacks()
 	if b.awaited = work.Awaited(); work.Pending() {
 		// Stored like any screen, under a check that holds until pending
 		// work finishes (responseexpiry, core.HomeWorkSettled). Rebuilding

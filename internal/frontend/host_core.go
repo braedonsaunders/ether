@@ -616,6 +616,10 @@ func ReportHomeWorkPending(ctx context.Context) {
 	core.ReportHomeWorkPending(ctx)
 }
 
+// ReportHomeWorkLater is ReportHomeWorkPending for work that nobody waits for with the page
+// (core.ReportHomeWorkLater).
+func ReportHomeWorkLater(ctx context.Context) { core.ReportHomeWorkLater(ctx) }
+
 // WithBoundedItemTotals caps the catalogue count of a client item listing.
 func WithBoundedItemTotals(ctx context.Context) context.Context {
 	return core.WithBoundedItemTotals(ctx)

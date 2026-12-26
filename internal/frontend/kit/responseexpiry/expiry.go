@@ -6,6 +6,7 @@ import (
 	"context"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ type Expiry struct {
 	trackAvailability    bool
 	partial              bool
 	unread               bool
+	unreadBy             []string // see Source
 	// Clock tells Note what is over. Without one nothing is.
 	Clock func() time.Time
 	// epoch is the home-work epoch when tracking began. A partial response
@@ -66,8 +68,11 @@ func Note(ctx context.Context, at time.Time) {
 // MarkUnread notes that a part of the response could not be read.
 func (e *Expiry) MarkUnread() {
 	if e != nil {
+		by, _ := Source()
 		e.mu.Lock()
-		e.unread = true
+		if e.unread = true; !slices.Contains(e.unreadBy, by) {
+			e.unreadBy = append(e.unreadBy, by)
+		}
 		e.mu.Unlock()
 	}
 }
@@ -80,6 +85,16 @@ func (e *Expiry) Unread() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.unread
+}
+
+// UnreadBy names, for the log, what could not be read.
+func (e *Expiry) UnreadBy() []string {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.unreadBy)
 }
 
 // ReportScope marks a reader that knows the membership and ordering deadline,
@@ -300,6 +315,7 @@ func Fork(ctx context.Context) (context.Context, *Expiry, func()) {
 		parent.checks = append(parent.checks, child.checks...)
 		parent.partial = parent.partial || child.partial
 		parent.unread = parent.unread || child.unread
+		parent.unreadBy = append(parent.unreadBy, child.unreadBy...)
 		parent.scoped = parent.scoped || child.scoped
 		parent.needsFallback = parent.needsFallback || child.needsFallback
 	}
