@@ -98,7 +98,7 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 
 	doubted := map[string]bool{}
 	uses := s.copyUses(ctx, req.Title, nil, results, nil, nil)
-	s.openFilmUses(ctx, req.Title, uses)
+	s.openFilmUses(ctx, req.Title, results, uses)
 	for i, use := range uses {
 		doubted[results[i].ID] = doubted[results[i].ID] || doubtedCopy(use) != ""
 	}

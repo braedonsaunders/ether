@@ -247,13 +247,21 @@ func (s *Service) judgeOpenEpisodesAgain(ctx context.Context) error {
 // keepsEpisodeShown reports a refusal of a copy that doesn't take a shown episode away.
 // Once shown it stays when its real copy has been forgotten, and a copy whose name says
 // nothing says nothing against it. An episode that an earlier version opened goes only
-// when every copy was posted too early to be real; the owner's settings take away what
-// they always did.
+// when every copy was surely posted too early to be real; the owner's settings take away
+// what they always did.
 func keepsEpisodeShown(reason string, again bool) bool {
 	if again {
 		return reason != "" && reason != releasepolicy.PostedBeforeBroadcast
 	}
 	return releasepolicy.DoubtedReason(reason) || reason == releasepolicy.PackWithoutList || strings.Contains(reason, "mismatch")
+}
+
+// surelyWithoutCopy reports a saved copy that speaks against an open episode: it came
+// before the day. Of a series whose other titles were never read a real copy can be here
+// under one of them, tied to nothing. That it has none isn't stored, so without any it
+// counts as never read.
+func surelyWithoutCopy(t *core.Title, r core.Release) bool {
+	return len(t.ShowAlternativeTitles) > 0 && releasepolicy.SurelyBeforeItsDay(t, r)
 }
 
 // forgetPlayableEpisode gives an episode that isn't shown any more its listed day back.

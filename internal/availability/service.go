@@ -301,8 +301,13 @@ func (s *Service) decode(raw string) (core.Release, error) {
 		}
 	}
 	err = json.Unmarshal([]byte(raw), &r)
-	if err == nil && r.Info.Title == "" && r.Name != "" {
+	switch {
+	case err != nil || r.Name == "":
+	case r.Info.Title == "":
 		r.Info = releaseparse.Parse(r.Name)
+	case r.Info.Group == "":
+		// An earlier version may not have read it from this name.
+		r.Info.Group = releaseparse.Parse(r.Name).Group
 	}
 	return r, err
 }

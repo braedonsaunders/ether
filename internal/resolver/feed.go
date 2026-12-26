@@ -195,7 +195,7 @@ func (e *feedEvaluation) Key() string {
 	}
 	quality.MigrationNote = nil
 	quality.RulesMigrationNote = false
-	b, _ := json.Marshal([]any{"feed-verdict-v5", libraries, quality, e.media, profile.SelectionKey, profile, e.env.rcfg, e.env.lang, e.s.profileAllowsCam(), registry})
+	b, _ := json.Marshal([]any{"feed-verdict-v6", libraries, quality, e.media, profile.SelectionKey, profile, e.env.rcfg, e.env.lang, e.s.profileAllowsCam(), registry})
 	sum := sha256.Sum256(b)
 	e.key = hex.EncodeToString(sum[:])
 	return e.key

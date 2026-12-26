@@ -277,7 +277,7 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		}
 		if pair.t.Type == core.TypeEpisode {
 			byRule = again[pair.t.Key]
-			if keepsEpisodeShown(reason, byRule) {
+			if keepsEpisodeShown(reason, byRule) || byRule && !surelyWithoutCopy(pair.t, pair.r) {
 				keep[pair.t.Key] = true
 			}
 		}

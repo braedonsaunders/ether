@@ -109,9 +109,9 @@ func (s *Service) askRefusalsAgain(ctx context.Context) error {
 		s.startedAt = s.now()
 	}
 	// Reading and sorting them needs no writer; each part is changed by its keys.
-	rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id FROM availability_releases WHERE state='policy' AND reason IN (?,?,?) AND next_check>0 AND next_check<?
+	rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id FROM availability_releases WHERE state='policy' AND reason IN (?,?,?,?) AND next_check>0 AND next_check<?
  ORDER BY priority DESC,rating_key,id LIMIT ?`,
-		releasepolicy.PostedBeforeHomeRelease, releasepolicy.PostedBeforeScreening, releasepolicy.PackWithoutList, s.startedAt.Add(24*time.Hour).Unix(), staleRefusals)
+		releasepolicy.PostedBeforeHomeRelease, releasepolicy.PostedBeforeScreening, releasepolicy.PostedBeforeBroadcast, releasepolicy.PackWithoutList, s.startedAt.Add(24*time.Hour).Unix(), staleRefusals)
 	if err != nil {
 		return err
 	}

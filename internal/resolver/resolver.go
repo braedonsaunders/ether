@@ -2629,7 +2629,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		evidence, _ := ctx.Value(filmEvidenceKey{}).([]core.Release)
 		uses = s.filmUses(ctx, t, env.filmNamesakes, targeted, fits, evidence)
 		if !env.evidence {
-			s.openFilmUses(ctx, t, uses)
+			s.openFilmUses(ctx, t, results, uses)
 		}
 		for i := range inputs {
 			reason := ""
@@ -2655,7 +2655,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		uses = s.rankedEpisodeUses(ctx, t, results, env)
 		if !env.evidence {
-			s.openFilmUses(ctx, t, uses)
+			s.openFilmUses(ctx, t, results, uses)
 		}
 		for i, use := range uses {
 			reason, in := doubtedCopy(use), &inputs[i]

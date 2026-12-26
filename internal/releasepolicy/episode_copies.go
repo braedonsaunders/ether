@@ -62,6 +62,20 @@ func EpisodeDayFor(ep *core.Title, facts EpisodeFacts) EpisodeDay {
 	return listedDay(date, facts.Countries, ep.Language)
 }
 
+// SurelyBeforeItsDay reports a copy that was posted before its episode's listed date had
+// begun anywhere on earth. Only that speaks against an episode that is shown. An earlier
+// version may not have stored the listed date, the country or the end of the season, and
+// what isn't stored says nothing. An hour in the place of the date is when such a version
+// opened the episode, or nobody knows what it is.
+func SurelyBeforeItsDay(ep *core.Title, r core.Release) bool {
+	const firstClock = 14 * time.Hour // ahead of UTC
+	listed, posted := ep.EpisodeAirDate.UTC(), PostedAt(r)
+	if ep.EpisodeAirDate.IsZero() || !listed.Equal(listed.Truncate(24*time.Hour)) || posted.IsZero() {
+		return false
+	}
+	return posted.Before(listed.Add(-firstClock))
+}
+
 func listedDay(date time.Time, countries []string, language string) EpisodeDay {
 	date = date.UTC()
 	switch {

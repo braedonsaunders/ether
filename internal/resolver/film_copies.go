@@ -101,8 +101,9 @@ func (s *Service) filmCopyUse(ctx context.Context, t *core.Title, r core.Release
 
 // openFilmUses keeps a film playable that is shown. The copy that made it real can be
 // forgotten since, and then nothing known shows it any more. Copies from the first
-// days in cinemas stay out: they never made it real.
-func (s *Service) openFilmUses(ctx context.Context, t *core.Title, uses []releasepolicy.CopyJudgement) {
+// days in cinemas stay out: they never made it real. So do an episode's copies from
+// before its day that name nobody, unless what tells the day was never stored.
+func (s *Service) openFilmUses(ctx context.Context, t *core.Title, rels []core.Release, uses []releasepolicy.CopyJudgement) {
 	doubted := false
 	for _, use := range uses {
 		if use.Use.Shows() {
@@ -114,9 +115,11 @@ func (s *Service) openFilmUses(ctx context.Context, t *core.Title, uses []releas
 		return
 	}
 	for i := range uses {
-		if uses[i].Use == releasepolicy.CopyDoubted && uses[i].Reason != releasepolicy.TooSoon && uses[i].Reason != releasepolicy.UnnamedTooSoon {
-			uses[i].Use = releasepolicy.CopyBehind
+		if uses[i].Use != releasepolicy.CopyDoubted || uses[i].Reason == releasepolicy.TooSoon ||
+			uses[i].Reason == releasepolicy.UnnamedTooSoon && releasepolicy.SurelyBeforeItsDay(t, rels[i]) {
+			continue
 		}
+		uses[i].Use = releasepolicy.CopyBehind
 	}
 }
 

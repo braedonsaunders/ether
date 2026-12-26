@@ -314,6 +314,7 @@ func TestEpisodesShownForAFakeAreJudgedOnce(t *testing.T) {
 	x.series(2, "Copper Field", "2026-12-13")
 	x.series(3, "Night Kiln", "2026-12-13")
 	x.series(4, "Late Kiln", "2026-12-13")
+	x.exec(`INSERT INTO catalog_alt_titles(key,title) VALUES(?,'Tagofen')`, int64(core.ShowKey(1)))
 	open(1, "Day Kiln S02E01 1080p WEB h264", early)
 	open(2, "Copper.Field.S02E01.1080p.WEB.H264-QUAY", early)
 	open(3, "Night Kiln S02E01 1080p WEB h264", early)
