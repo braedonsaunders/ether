@@ -142,6 +142,7 @@ type Service struct {
 	startedAt            time.Time       // of the first cycle; guarded by runMu
 	filmsRejudged        bool            // guarded by runMu
 	episodesRejudged     bool
+	marksSettled         bool // guarded by runMu
 	hasLocalFiles        bool
 	dueEpisodesSince     atomic.Int64 // Unix time
 	shownDatesMu         sync.Mutex

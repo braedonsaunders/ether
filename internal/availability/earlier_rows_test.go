@@ -176,3 +176,90 @@ func TestReadingAStoredCopyAgainKeepsWhatItsSourceStated(t *testing.T) {
 		t.Errorf("saved as %+v", got)
 	}
 }
+
+// A copy can be proven while its title is still marked to be judged again. The mark goes
+// all the same, or the next change of the settings would be judged by the mild rule.
+func TestAMarkGoesWhenItsTitleIsDecidedMeanwhile(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	ctx, policy, feed := t.Context(), x.svc.currentGatePolicy(), x.FeedSources()[0]
+	open := func(policy string, key core.RatingKey, closed int) {
+		t.Helper()
+		x.exec(`INSERT INTO availability_gate(policy,rating_key,first_playable_at,source_id,updated_at,closed) VALUES(?,?,1,'f',1,?)`, policy, int64(key), closed)
+	}
+	x.series(1, "Copper Field", "2026-12-13")
+	x.series(2, "Night Kiln", "2026-12-13")
+	if err := x.cat.UpsertTitle(ctx, core.Title{Key: core.MovieKey(3), Type: core.TypeMovie, IDs: core.IDs{TMDB: 3}, Title: "Quiet Quarry", Year: 2026, Released: x.at("2026-10-01")}, true); err != nil {
+		t.Fatal(err)
+	}
+	proven, refused, film := core.EpisodeKey(1, 2, 1), core.EpisodeKey(2, 2, 1), core.MovieKey(3)
+	title, err := x.cat.CachedTitle(ctx, proven)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := x.post("Copper.Field.S02E01.1080p.WEB.H264-QUAY")
+	x.posts = nil
+	if err := x.svc.remember(ctx, feed, *title, r, x.svc.policy()); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []core.RatingKey{proven, film} { // opened by this server in its first cycles
+		open(reviewedAgain+policy, key, 0)
+		open(policy, key, 0)
+	}
+	open(reviewedAgain+"old", refused, 0) // refused by the present settings
+	open(policy, refused, 1)
+	x.svc.filmsRejudged, x.svc.episodesRejudged = true, true
+	visible := func(why string, key core.RatingKey, want bool) {
+		t.Helper()
+		if got := x.svc.visibleGateKeys(ctx, x.svc.currentGatePolicy(), []core.RatingKey{key})[key]; got != want {
+			t.Errorf("%s: %v is shown: %v, want %v", why, key, got, want)
+		}
+	}
+	x.until("2026-12-13 12:20")
+	var marks, rows int
+	if err := x.svc.db.QueryRow(`SELECT COALESCE(SUM(CASE WHEN policy LIKE '`+reviewedAgain+`%' THEN 1 ELSE 0 END),0),COUNT(*) FROM availability_gate`).Scan(&marks, &rows); err != nil || marks != 0 || rows != 3 {
+		t.Errorf("%d marks are left in %d rows: %v", marks, rows, err)
+	}
+	visible("settled", proven, true)
+	visible("settled", film, true)
+	visible("settled", refused, false)
+	// The owner forbids that copy: the episode goes as always.
+	x.cfg.Resolver.BlockedTerms = []string{"QUAY"}
+	x.svc.d.Validator.(episodeCheck).Service.UpdateConfig(x.cfg)
+	x.until("2026-12-13 14:00")
+	visible("forbidden by the owner", proven, false)
+}
+
+// The same when the owner changes the settings before the round is over: the only copy is
+// forbidden now, and the episode goes as it would without the mark.
+func TestWhatTheSettingsBeforeHaveDecidedIsntJudgedMildly(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	ctx, feed := t.Context(), x.FeedSources()[0]
+	x.series(1, "Copper Field", "2026-12-13")
+	episode, before := core.EpisodeKey(1, 2, 1), x.svc.currentGatePolicy()
+	title, err := x.cat.CachedTitle(ctx, episode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := x.post("Copper.Field.S02E01.1080p.WEB.H264-QUAY")
+	x.posts = nil
+	if err := x.svc.remember(ctx, feed, *title, r, x.svc.policy()); err != nil {
+		t.Fatal(err)
+	}
+	x.svc.filmsRejudged, x.svc.episodesRejudged = true, true
+	x.svc.carryReview = gateCarryReview{policy: before, next: x.now.Add(time.Hour)}
+	for _, policy := range []string{reviewedAgain + "old", before} {
+		x.exec(`INSERT INTO availability_gate(policy,rating_key,first_playable_at,source_id,updated_at) VALUES(?,?,1,'f',1)`, policy, int64(episode))
+	}
+	x.cfg.Resolver.BlockedTerms = []string{"QUAY"}
+	x.svc.d.Validator.(episodeCheck).Service.UpdateConfig(x.cfg)
+	now := x.svc.currentGatePolicy()
+	if now == before {
+		t.Fatal("the settings are the same")
+	}
+	if _, err := x.svc.reviewCarriedGates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if x.svc.visibleGateKeys(ctx, now, []core.RatingKey{episode})[episode] {
+		t.Error("its only copy is forbidden, and it is still shown")
+	}
+}

@@ -172,6 +172,56 @@ func (s *Service) judgedAgain(ctx context.Context, keys []core.RatingKey) (map[c
 	return keySet(found), err
 }
 
+// settleDecidedMarks ends the second judgement of the titles that the present settings
+// have decided meanwhile: a copy was proven while the title was marked, and the review
+// passes over what has an answer.
+func (s *Service) settleDecidedMarks(ctx context.Context, policy string) error {
+	if s.marksSettled || !s.filmsRejudged || !s.episodesRejudged {
+		return nil
+	}
+	const batch = 500
+	for {
+		rows, err := s.db.QueryContext(ctx, `SELECT marked.rating_key,MAX(decided.closed) FROM availability_gate marked
+ JOIN availability_gate decided ON decided.policy=? AND decided.rating_key=marked.rating_key
+ WHERE marked.closed=0 AND marked.policy LIKE '`+reviewedAgain+`%' GROUP BY marked.rating_key ORDER BY marked.rating_key LIMIT ?`, policy, batch)
+		if err != nil {
+			return err
+		}
+		closed := map[core.RatingKey]bool{}
+		for rows.Next() {
+			var key core.RatingKey
+			var n int
+			if err := rows.Scan(&key, &n); err != nil {
+				rows.Close()
+				return err
+			}
+			closed[key] = n != 0
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if len(closed) > 0 {
+			if err := store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
+				for key, closed := range closed {
+					if err := settleJudgedAgain(ctx, tx, key, closed); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		if len(closed) < batch {
+			break
+		}
+	}
+	// A film that waits for its dates keeps its mark, and can be decided until then.
+	return s.db.QueryRowContext(ctx, `SELECT NOT EXISTS (SELECT 1 FROM availability_gate WHERE policy LIKE '`+reviewedAgain+`%')`).Scan(&s.marksSettled)
+}
+
 // settleJudgedAgain ends a title's second judgement: a kept opening gets its own
 // policy back, so that later changes of the settings are judged as always.
 func settleJudgedAgain(ctx context.Context, tx *sql.Tx, key core.RatingKey, closed bool) error {

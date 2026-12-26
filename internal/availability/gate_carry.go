@@ -57,6 +57,12 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 	input := s.discoverySnapshot()
 	policy := input.gatePolicy
 	if s.carryReview.policy != policy {
+		// What the settings before have decided is no longer to be judged again.
+		if before := s.carryReview.policy; before != "" {
+			if err := s.settleDecidedMarks(ctx, before); err != nil {
+				return false, err
+			}
+		}
 		s.carryReview = gateCarryReview{policy: policy}
 	}
 	if input.now.Before(s.carryReview.next) {
@@ -86,6 +92,9 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if len(keys) == 0 {
+		if err := s.settleDecidedMarks(ctx, policy); err != nil {
+			return false, err
+		}
 		rounds := s.carryReview.rounds + 1
 		s.carryReview = gateCarryReview{policy: policy, next: input.now.Add(time.Hour), rounds: rounds, silent: rounds >= carryAskRounds}
 		return false, nil
