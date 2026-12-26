@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"net"
 	"sync"
 	"time"
 
@@ -26,6 +27,10 @@ type pgPlaces struct {
 	closed chan struct{}
 	end    sync.Once
 	watch  *pgWatch
+	name   string // the pool's, for the log
+	// turn is held by the one connection of this pool that is tried again while the
+	// server is full. A play doesn't wait behind background work for it.
+	turn chan struct{}
 }
 
 const (
@@ -48,8 +53,8 @@ const (
 
 var errPGPoolClosed = errors.New("store: PostgreSQL pool is closed")
 
-func newPGPlaces(n int, watch *pgWatch) *pgPlaces {
-	return &pgPlaces{slots: make(chan struct{}, n), closed: make(chan struct{}), watch: watch}
+func newPGPlaces(n int, watch *pgWatch, name string) *pgPlaces {
+	return &pgPlaces{name: name, turn: make(chan struct{}, 1), slots: make(chan struct{}, n), closed: make(chan struct{}), watch: watch}
 }
 
 func (p *pgPlaces) close() { p.end.Do(func() { close(p.closed) }) }
@@ -81,7 +86,7 @@ func (p *pgPlaces) take(ctx context.Context) (*pgPlace, error) {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-said.C:
-			p.watch.say("PostgreSQL connections that were given up are still open; new ones wait", "pool", cap(p.slots))
+			p.watch.say("PostgreSQL connections that were given up are still open; new ones wait", "pool", p.name, "size", cap(p.slots))
 		}
 	}
 }
@@ -95,8 +100,15 @@ type pgPlace struct {
 func (l *pgPlace) free() { l.once.Do(func() { <-l.places.slots }) }
 
 // failed ends a place whose connection was never opened. When the attempt ran out of time
-// the server may still be starting a process for it.
+// the server may still be starting a process for it, but not when nobody took the call: a
+// machine that is off or out of reach would otherwise fill every place with nothing.
 func (l *pgPlace) failed(ctx context.Context, err error) {
+	var call *net.OpError
+	var name *net.DNSError
+	if errors.As(err, &call) && call.Op == "dial" || errors.As(err, &name) {
+		l.free()
+		return
+	}
 	var answer *pgconn.PgError
 	if !errors.As(err, &answer) && (ctx.Err() != nil || pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded)) {
 		l.places.watch.hold(l, 0)
@@ -145,10 +157,8 @@ func (l *pgPlace) closeConn(conn *stdlib.Conn) error {
 // stay taken. Behind a pooler such as PgBouncer the number of a process is the pooler's
 // own; PostgreSQL doesn't know it, and the place is free after the time that pgx takes.
 type pgWatch struct {
-	cfg *pgx.ConnConfig
-	log *slog.Logger
-	// turn is held by the one connection that is tried again while the server is full.
-	turn chan struct{}
+	cfg  *pgx.ConnConfig
+	log  *slog.Logger
 	wake chan struct{}
 	stop chan struct{}
 	end  sync.Once
@@ -157,7 +167,7 @@ type pgWatch struct {
 	mu      sync.Mutex
 	held    map[*pgPlace]pgHeld
 	running bool
-	said    time.Time
+	said    map[string]time.Time
 }
 
 type pgHeld struct {
@@ -174,7 +184,7 @@ func newPGWatch(cfg *pgx.ConnConfig, log *slog.Logger) *pgWatch {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &pgWatch{cfg: cfg, log: log, turn: make(chan struct{}, 1), wake: make(chan struct{}, 1), stop: make(chan struct{}), held: map[*pgPlace]pgHeld{}}
+	return &pgWatch{cfg: cfg, log: log, said: map[string]time.Time{}, wake: make(chan struct{}, 1), stop: make(chan struct{}), held: map[*pgPlace]pgHeld{}}
 }
 
 func (w *pgWatch) close() { w.end.Do(func() { close(w.stop) }) }
@@ -189,12 +199,13 @@ func (w *pgWatch) start() {
 	}
 }
 
-// say logs once a minute.
+// say logs each message once a minute.
 func (w *pgWatch) say(msg string, args ...any) {
 	w.mu.Lock()
-	quiet := time.Since(w.said) < time.Minute
+	last, before := w.said[msg]
+	quiet := before && time.Since(last) < time.Minute
 	if !quiet {
-		w.said = time.Now()
+		w.said[msg] = time.Now()
 	}
 	w.mu.Unlock()
 	if !quiet {
@@ -355,14 +366,14 @@ func pgRefused(err error) bool {
 }
 
 // connect opens a connection, and waits for its turn when the server has no room for one
-// more: other programs, or another Ether server, may be about to leave. Only one tries
-// again at a time.
-func (w *pgWatch) connect(ctx context.Context, open func(context.Context) (*stdlib.Conn, error)) (*stdlib.Conn, error) {
+// more: other programs, or another Ether server, may be about to leave. Only one of a pool
+// tries again at a time.
+func (p *pgPlaces) connect(ctx context.Context, open func(context.Context) (*stdlib.Conn, error)) (*stdlib.Conn, error) {
 	conn, err := open(ctx)
 	if !pgRefused(err) {
 		return conn, err
 	}
-	w.say("PostgreSQL has no room for another connection (max_connections); trying again", "error", err)
+	p.watch.say("PostgreSQL has no room for another connection (max_connections); trying again", "pool", p.name, "error", err)
 	wait := ctx
 	if _, bounded := ctx.Deadline(); !bounded {
 		var cancel context.CancelFunc
@@ -370,11 +381,11 @@ func (w *pgWatch) connect(ctx context.Context, open func(context.Context) (*stdl
 		defer cancel()
 	}
 	select {
-	case w.turn <- struct{}{}:
+	case p.turn <- struct{}{}:
 	case <-wait.Done():
 		return nil, err
 	}
-	defer func() { <-w.turn }()
+	defer func() { <-p.turn }()
 	for pause := 100 * time.Millisecond; ; pause = min(2*pause, 2*time.Second) {
 		select {
 		case <-time.After(pause):
@@ -387,10 +398,11 @@ func (w *pgWatch) connect(ctx context.Context, open func(context.Context) (*stdl
 	}
 }
 
-// PostgresServerConnections is the most that one Ether server keeps open in PostgreSQL:
-// its pools (12 general, 4 catalogue, 4 background, 4 session-lock, 1 worker-lock), and one
-// each for the watch of places, the monitor, the cluster's leadership and its messages.
-const PostgresServerConnections = 16 + 4 + 4 + 1 + 4
+// PostgresServerConnections is about the most that one Ether server has in PostgreSQL: its
+// pools (12 general, 4 catalogue, 4 background, 4 session-lock, 1 worker-lock), and one each
+// for the watch of places, the monitor, the cluster's leadership and its messages. In
+// trouble the monitor's own watch and a trial start come on top for moments.
+const PostgresServerConnections = 16 + 4 + 4 + 1 + 5
 
 // PostgresRoom is how many connections PostgreSQL lets ordinary users have together.
 func PostgresRoom(ctx context.Context, db *sql.DB) (int, error) {
