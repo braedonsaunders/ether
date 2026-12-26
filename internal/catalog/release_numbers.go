@@ -131,24 +131,20 @@ func (c *Catalog) episodeNumbers(ctx context.Context, show *core.Title, layout E
 		return episodes
 	}
 	out.Episodes = numbered(layout)
-	for _, order := range []core.EpisodeOrder{tmdbAired, {Source: core.MetadataTVDB, Kind: core.OrderAired}, {Source: core.MetadataTVDB, Kind: core.OrderDVD}} {
-		if order == layout.Order.Normalized() {
-			continue
-		}
-		other, ok, err := c.readEpisodeLayout(ctx, show, order)
+	// The owner's choice of another order than TMDB's says how copies count, too.
+	if layout.Order.Normalized() == tmdbAired {
+		other, ok, err := c.readEpisodeLayout(ctx, show, core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired})
 		if err != nil {
 			return none, err
 		}
 		if ok {
 			out.Others = append(out.Others, numbered(other))
 		}
-	}
-	if show.IDs.TMDB > 0 && layout.Order.Normalized() == tmdbAired {
-		parts, _, err := c.StoredSeasonParts(ctx, show.IDs.TMDB)
-		if err != nil {
-			return none, err
+		if show.IDs.TMDB > 0 {
+			if out.Splits, _, err = c.StoredSeasonParts(ctx, show.IDs.TMDB); err != nil {
+				return none, err
+			}
 		}
-		out.Splits = parts
 	}
 	err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_release_names own JOIN catalog_release_names n ON n.name=own.name AND n.key<>own.key
  JOIN catalog_titles t ON t.key=n.key AND t.type='show' WHERE own.key=?)`, show.Key).Scan(&out.Namesake)
