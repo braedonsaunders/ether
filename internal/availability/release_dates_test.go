@@ -750,9 +750,11 @@ func TestShownFilmStaysWhenANamesakeComesOut(t *testing.T) {
 }
 
 // Films that are hidden with a copy are asked about first after a start, forty a
-// cycle, the best known before others, and show as soon as the answer says so.
+// cycle where that takes long, the best known before others, and show as soon as the
+// answer says so.
 func TestHiddenFilmsAreAskedAboutFirst(t *testing.T) {
 	x, first := filmFixture(t)
+	x.s.filmReviewFor = 0
 	cat := &newDates{fakeCatalog: x.cat, home: x.now}
 	x.s.d.Catalog = cat
 	for i := range 100 {
@@ -1199,4 +1201,38 @@ func TestMarkQueriesReadOnlyTheirTitles(t *testing.T) {
 	// A damaged database can lack the index. The step runs all the same.
 	x.exec(t, `DROP INDEX availability_title`)
 	x.exec(t, judgeCopiesSQL(store.SQLite, 2), 1, 2)
+}
+
+// After an update hundreds of films wait for their judgement. A cycle goes on with them
+// for a while instead of taking a few and then resting for a minute.
+func TestFilmReviewGoesOnWhileFilmsAreDue(t *testing.T) {
+	const films = 3 * filmReviewBatch
+	for _, tc := range []struct {
+		lasts time.Duration
+		want  int
+	}{{time.Hour, films}, {0, filmReviewBatch}} {
+		x, first := digitalFilm(t, 2, nil)
+		x.s.filmReviewFor = tc.lasts
+		c := x.s.d.Catalog.(*catalog.Catalog)
+		film := x.cat.titles[first]
+		film.Released = x.now.AddDate(0, 0, -36)
+		for i := range films {
+			film.Key, film.IDs = core.MovieKey(int64(100+i)), core.IDs{TMDB: int64(100 + i)}
+			if err := c.UpsertTitle(t.Context(), film, true); err != nil {
+				t.Fatal(err)
+			}
+			x.exec(t, `INSERT INTO catalog_home_release(key,checked,theatrical,earliest_ts) VALUES(?,1,1,?)`, int64(film.Key), x.now.AddDate(0, 0, 2).Unix())
+			r := core.Release{ID: film.Key.String(), Name: realHomeCopy, Indexer: "Fake", NZBURL: "https://secret.invalid/" + film.Key.String(), PubDate: x.now.AddDate(0, 0, -4)}
+			if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := x.s.reviewFilms(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var out int
+		if err := x.s.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM catalog_home_release_sources`).Scan(&out); err != nil || out != tc.want {
+			t.Errorf("one cycle of %v found %d films out, %v, want %d", tc.lasts, out, err, tc.want)
+		}
+	}
 }

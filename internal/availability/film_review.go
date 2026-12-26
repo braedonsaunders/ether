@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	// filmReviewBatch is how many films one cycle judges, filmReviewRest how long
-	// a film rests before it is judged again without a new copy.
+	// filmReviewBatch is how many films one cycle judges at least and filmReviewFor how
+	// long it goes on with more: after an update hundreds are due at once.
+	// filmReviewRest is how long a film rests before it is judged again without a new copy.
 	filmReviewBatch = 40
+	filmReviewFor   = 20 * time.Second
 	filmReviewRest  = 30 * time.Minute
 	// filmReviewAsks bounds the questions of one cycle to the metadata provider.
 	filmReviewAsks = 45 * time.Second
@@ -188,7 +190,7 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 		}
 	}
 	var keys []core.RatingKey
-	for len(keys) < filmReviewBatch && rows.Next() {
+	for rows.Next() {
 		var key core.RatingKey
 		if err := rows.Scan(&key); err != nil {
 			rows.Close()
@@ -219,9 +221,13 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 	online, stop := context.WithTimeout(parent, filmReviewAsks)
 	defer stop()
 	s.datesLate = 0
-	for _, key := range keys {
+	started := time.Now()
+	for i, key := range keys {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if i >= filmReviewBatch && (time.Since(started) >= s.filmReviewFor || s.datesLate >= filmReviewLate) {
+			break // the next cycle goes on, and asks again if the provider hangs
 		}
 		if s.filmsReviewed == nil {
 			s.filmsReviewed = map[core.RatingKey]time.Time{}
