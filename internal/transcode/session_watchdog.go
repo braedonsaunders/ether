@@ -171,6 +171,13 @@ func inputGone(lease any) bool {
 	return ok && input.EncoderInputGone()
 }
 
+// inputMissed says that the player needs what such an input doesn't give any more.
+func inputMissed(lease any) {
+	if input, ok := lease.(interface{ EncoderInputMissed() }); ok && inputGone(lease) {
+		input.EncoderInputMissed()
+	}
+}
+
 // inputClock measures how long an encoder has given nothing. The time in which its
 // source refused doesn't count, and afterwards the encoder has its whole time again.
 type inputClock struct {

@@ -19,10 +19,12 @@ import (
 type refusedLease struct {
 	flowLease
 	refused, gone atomic.Bool
+	missed        chan struct{}
 }
 
 func (l *refusedLease) EncoderInputWaitingForData() bool { return false }
 func (l *refusedLease) EncoderInputGone() bool           { return l.gone.Load() }
+func (l *refusedLease) EncoderInputMissed()              { l.missed <- struct{}{} }
 
 func (l *refusedLease) EncoderInputRefused() bool { return l.refused.Load() }
 
@@ -136,7 +138,7 @@ func TestConversionEndsWhenItsSourceDoesNotComeBack(t *testing.T) {
 				fr := newFakeRunner()
 				m := newTestManager(t, fr, config.Transcode{})
 				m.opts.maxAhead = time.Minute
-				lease := &refusedLease{}
+				lease := &refusedLease{missed: make(chan struct{}, 1)}
 				lease.gone.Store(true)
 				p := &fakeProc{done: make(chan struct{}), kill: make(chan struct{}), err: exit}
 				close(p.done)
@@ -149,6 +151,11 @@ func TestConversionEndsWhenItsSourceDoesNotComeBack(t *testing.T) {
 				s.finish(r)
 				if len(fr.runCalls) != before || s.inputFailed != near || near != errors.Is(s.failErr, errInputExhausted) || !near && s.resumeAt != 40 {
 					t.Fatalf("%d encoders begun, input failed=%v, %v, goes on at %d", len(fr.runCalls)-before, s.inputFailed, s.failErr, s.resumeAt)
+				}
+				if near {
+					<-lease.missed // playback tells it
+				} else if len(lease.missed) != 0 {
+					t.Fatal("the player has not missed anything yet")
 				}
 			})
 		}

@@ -54,7 +54,10 @@ func (g *generation) looksForAnother(now time.Time) bool {
 type refusal struct {
 	at          int64
 	since, last time.Time
-	over        bool // the wait has run out, and nobody waits for this copy any more
+	// gone is the server's last word when the wait has run out: nobody waits for this
+	// copy any more. told says that the viewer has missed it.
+	gone error
+	told bool
 }
 
 // refused notes a refusal at an offset and returns when the first of them was. A player
@@ -76,11 +79,39 @@ func (g *generation) refused(at int64, now time.Time, encoder bool) time.Time {
 
 // giveUp ends the wait of a refusal without the server being back, and reports whether
 // this is the first to say so.
-func (g *generation) giveUp() (first bool) {
+func (g *generation) giveUp(err error) (first bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	first, g.refusal.over = !g.refusal.over, true
+	first, g.refusal.gone = g.refusal.gone == nil, err
 	return first
+}
+
+// sourceGoneError ends a film that was waited for in vain. The time at which its server
+// wanted to be asked again is part of the reason, but nobody asks any more.
+type sourceGoneError struct{ cause error }
+
+func (e sourceGoneError) Error() string { return OwnerError(e.cause) }
+func (sourceGoneError) Unwrap() error   { return core.ErrSourceUnavailable }
+
+// EncoderInputMissed says that the player needs what a server that didn't come back still
+// has. The film ends with that, and it is told once. Until then the player had more to
+// play, and the server could have been back in time.
+func (s *encoderInputScope) EncoderInputMissed() {
+	g := s.session.current()
+	if g == nil || s.session.isClosed() {
+		return
+	}
+	g.mu.Lock()
+	cause, told := g.refusal.gone, g.refusal.told
+	g.refusal.told = cause != nil
+	g.mu.Unlock()
+	if cause == nil || told {
+		return
+	}
+	over := sourceGoneError{cause}
+	s.manager.log.Error("the source did not come back and there is no other copy", "session", s.session.id, "release", g.releaseID(), "err", cause)
+	s.manager.recordTimeline(s.session, TimelineEvent{Kind: "failover", Level: "warn", Failing: true, Message: "Playback recovery found no working alternate", Detail: over.Error()})
+	s.manager.emitEvent("error", s.session, over)
 }
 
 // served ends the refusal when the bytes at its place have arrived, or when a response
@@ -240,18 +271,22 @@ func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generatio
 		if !ok || !s.isRegistered() || s.caps.BroadcastBitrateKbps > 0 {
 			refusal.waitUntil(time.Time{})
 			waited := refusal != nil && !refusals.since.IsZero()
-			if waited {
-				refusal.giveUp()
+			if !waited {
+				m.noteEncoderReadFailure(ctx, g, at, rerr)
+				return written, rerr, nil
 			}
-			if !waited || g.giveUp() {
-				m.noteEncoderReadFailure(ctx, g, at, rerr, waited)
-			} // else FFmpeg only asks again after the end
+			refusal.giveUp()
+			if g.giveUp(rerr) { // else FFmpeg only asks again after the end
+				g.noteReadFailure(rerr)
+				m.log.Warn("source read failed; not waiting any longer", "session", s.id, "release", g.releaseID(), "offset", at, "err", rerr)
+				m.backgroundLook(s, g, g.timeMapSnapshot().TimeAt(at), true)
+			}
 			return written, rerr, nil
 		}
 		m.noteRefusalWait(s, g, rerr, wait)
 		if g.looksForAnother(m.now()) {
 			g.noteReadFailure(rerr)
-			m.backgroundLook(s, g, g.timeMapSnapshot().TimeAt(at), true, false)
+			m.backgroundLook(s, g, g.timeMapSnapshot().TimeAt(at), true)
 		}
 		pause := max(0, min(wait, most-time.Since(quiet)))
 		refusal.waitUntil(time.Now().Add(pause + encoderAsksAgain))

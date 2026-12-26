@@ -469,8 +469,8 @@ func TestEncoderInputOutlastsALongRefusal(t *testing.T) {
 				src.until = func() time.Time { return c.h.clock.Now().Add(30 * time.Second) }
 				c.g.src = src
 				ask()
-				if state, ok := c.h.m.Session(c.s.id); ok && state.InputFailure == "" || scope.EncoderInputRefused() {
-					t.Fatalf("session %v goes on, waits=%v", ok, scope.EncoderInputRefused())
+				if !scope.EncoderInputGone() || scope.EncoderInputRefused() {
+					t.Fatalf("gone=%v, waits=%v", scope.EncoderInputGone(), scope.EncoderInputRefused())
 				}
 				return
 			}
@@ -548,8 +548,9 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 				g.src = &refusingFor{MediaSource: g.src, s: s, over: began.Add(tc.away), named: tc.named}
 				at, film := int64(0), new(bytes.Buffer)
 				// encoder asks for its input three times without new bytes, as FFmpeg does.
+				var scope *encoderInputScope
 				encoder := func() {
-					scope := inputLease(t, h.m, ps.ID, s.sources)
+					scope = inputLease(t, h.m, ps.ID, s.sources)
 					if err := scope.ClaimInput(func(error) {}); err != nil {
 						t.Fatal(err)
 					}
@@ -596,10 +597,14 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 				for g.backgroundFailover.Load() {
 					time.Sleep(time.Second)
 				}
-				if failed := failures.Load() > 0; failed == tc.goesOn {
-					t.Fatalf("called failed %d times", failures.Load())
+				if failures.Load() != 0 {
+					t.Fatalf("called failed %d times before the player has missed anything", failures.Load())
 				}
 				if tc.goesOn {
+					scope.EncoderInputMissed() // nothing is missing
+					if told.Load() != 0 {
+						t.Fatal("a film that goes on is called failed")
+					}
 					g.mu.Lock()
 					defer g.mu.Unlock()
 					if !g.refusal.since.IsZero() {
@@ -618,8 +623,10 @@ func TestEncoderOutlastsAServerThatIsAway(t *testing.T) {
 				for g.backgroundFailover.Load() {
 					time.Sleep(time.Second)
 				}
-				if n := told.Load(); n != 1 {
-					t.Fatalf("the failure is told %d times", n)
+				scope.EncoderInputMissed()
+				scope.EncoderInputMissed()
+				if n := told.Load(); n != 1 || failures.Load() != 1 {
+					t.Fatalf("the failure is told %d times, %d in all", n, failures.Load())
 				}
 			})
 		})

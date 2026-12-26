@@ -420,6 +420,9 @@ func (s *httpSession) runProgressiveMux(p *progressiveMux, req core.HLSRequest) 
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		err = s.runProgressiveMuxAttempt(p, spec)
+		if p.ctx.Err() == nil {
+			inputMissed(req.InputLease)
+		}
 		if errors.Is(err, errSoftwareEncoderBusy) {
 			return err
 		}

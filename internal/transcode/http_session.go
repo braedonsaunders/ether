@@ -492,6 +492,7 @@ func (s *httpSession) ensureAudioSpoolLocked() (*audioSpool, error) {
 		if copyErr == nil && !overflow {
 			copyErr = proc.Err()
 		}
+		inputMissed(s.req.InputLease)
 		if copyErr != nil || (!overflow && written == 0) {
 			// Serialize detaching the failed spool with opening it for a
 			// request. Existing readers keep their own handles and see the error.
@@ -970,6 +971,9 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		procErr := proc.Err()
+		if r.Context().Err() == nil && !clientWriteFailed {
+			inputMissed(lease)
+		}
 		s.mu.Lock()
 		current := !s.closed && s.requestSeq == seq
 		streamFailed := current && r.Context().Err() == nil && !clientWriteFailed && (procErr != nil || copyErr != nil)

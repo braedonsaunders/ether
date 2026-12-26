@@ -1513,7 +1513,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 			return werr
 		}
 		if !background && scopedSubtitle {
-			m.noteEncoderReadFailure(readCtx, g, start+n, rerr, false)
+			m.noteEncoderReadFailure(readCtx, g, start+n, rerr)
 		}
 		return rerr
 	}
@@ -1572,9 +1572,7 @@ func (m *Manager) recordLoopbackFailure(g *generation, err error) {
 	m.recordEncoderFailure(g, OwnerError(err), true)
 }
 
-// noteEncoderReadFailure looks for another copy. ends says that this one was waited for
-// in vain, so that without another the film is over.
-func (m *Manager) noteEncoderReadFailure(ctx context.Context, g *generation, offset int64, err error, ends bool) {
+func (m *Manager) noteEncoderReadFailure(ctx context.Context, g *generation, offset int64, err error) {
 	if !recoverableSourceFailure(err) || ctx.Err() != nil {
 		return
 	}
@@ -1587,26 +1585,18 @@ func (m *Manager) noteEncoderReadFailure(ctx context.Context, g *generation, off
 		if !core.IsPlaybackProbe(ctx) {
 			m.recordLoopbackFailure(g, err)
 		}
-		m.backgroundLook(s, g, g.timeMapSnapshot().TimeAt(offset), ends, ends)
+		m.backgroundFailover(s, g, g.timeMapSnapshot().TimeAt(offset))
 	}
 }
 
 // backgroundFailover fails a session over outside any request, for errors
 // seen by ffmpeg on the loopback server.
 func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration) {
-	m.backgroundLook(s, g, at, false, false)
+	m.backgroundLook(s, g, at, false)
 }
 
-// sourceGoneError ends a film that was waited for in vain. The time at which its server
-// wanted to be asked again is part of the reason, but nobody asks any more.
-type sourceGoneError struct{ cause error }
-
-func (e sourceGoneError) Error() string { return OwnerError(e.cause) }
-func (sourceGoneError) Unwrap() error   { return core.ErrSourceUnavailable }
-
 // backgroundLook is backgroundFailover, quiet when the film goes on without another copy.
-// ends tells the failure once when there is none and the film is over.
-func (m *Manager) backgroundLook(s *session, g *generation, at time.Duration, quiet, ends bool) {
+func (m *Manager) backgroundLook(s *session, g *generation, at time.Duration, quiet bool) {
 	// A channel clock owns decoder recovery and its programme offset. ffmpeg
 	// also reads the file tail for metadata: mapping that byte to time seeks
 	// to EOF, not to the airing position. It has no HLS session to swap here.
@@ -1639,23 +1629,13 @@ func (m *Manager) backgroundLook(s *session, g *generation, at time.Duration, qu
 		if failure := g.sourceFailure(); failure != nil {
 			reason = OwnerError(failure)
 		}
-		_, err := m.failoverWith(ctx, s, g, at, failoverOpts{
+		if _, err := m.failoverWith(ctx, s, g, at, failoverOpts{
 			reason:         reason,
 			preserveBuffer: true,
 			followPlayer:   true,
 			inputFailure:   true,
 			quietFailure:   quiet,
-		})
-		if err == nil || ctx.Err() != nil || errors.Is(err, errRequireRemux) || errors.Is(err, core.ErrVersionUnreadable) {
-			return
-		}
-		switch {
-		case ends && !s.isClosed() && s.current() == g:
-			over := sourceGoneError{cmp.Or(g.sourceFailure(), err)}
-			m.log.Error("the source did not come back and there is no other copy", "session", s.id, "release", g.releaseID(), "err", over.cause)
-			m.recordTimeline(s, TimelineEvent{Kind: "failover", Level: "warn", Failing: true, Message: "Playback recovery found no working alternate", Detail: reason})
-			m.emitEvent("error", s, over)
-		case !quiet:
+		}); err != nil && !quiet && ctx.Err() == nil && !errors.Is(err, errRequireRemux) && !errors.Is(err, core.ErrVersionUnreadable) {
 			m.log.Error("background failover failed", "session", s.id, "err", err)
 		}
 	}()
