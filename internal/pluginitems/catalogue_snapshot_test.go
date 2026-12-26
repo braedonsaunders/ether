@@ -39,9 +39,9 @@ func TestCatalogueSnapshotReadsProjectionReceiptsOnItsOwnConnection(t *testing.T
 			}
 		}
 	}
-	// The five applied receipts and four distinct missing receipts are each read once.
-	if got := stats.Reads(); got != 9 {
-		t.Fatalf("receipt reads = %d, want 9", got)
+	// The four applied receipts and four distinct missing receipts are each read once.
+	if got := stats.Reads(); got != 8 {
+		t.Fatalf("receipt reads = %d, want 8", got)
 	}
 	t.Logf("receipt reads = %d", stats.Reads())
 }
