@@ -101,6 +101,37 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 	p.s.lastSave.Store(time.Now().UnixNano())
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.putLocked(k, w)
+}
+
+// putAll puts changes of one viewer, all or none.
+func (p *pendingWrites) putAll(keys []progressKey, writes []pendingWrite) (accepted []bool, err error) {
+	p.s.lastSave.Store(time.Now().UnixNano())
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fresh := 0
+	for _, k := range keys {
+		if _, ok := p.entries[k]; !ok {
+			fresh++
+		}
+	}
+	if len(p.entries)+fresh > pendingCapacity {
+		return nil, errPendingFull
+	}
+	for i, k := range keys {
+		// What refuses one refuses the first.
+		ok, err := p.putLocked(k, writes[i])
+		if err != nil {
+			return nil, err
+		}
+		accepted = append(accepted, ok)
+	}
+	return accepted, nil
+}
+
+var errPendingFull = errors.New("state: pending watch writes full")
+
+func (p *pendingWrites) putLocked(k progressKey, w pendingWrite) (bool, error) {
 	if _, retired := p.retired[k.user]; retired {
 		return false, core.ErrUnauthorized
 	}
@@ -113,7 +144,7 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 	old, ok := p.entries[k]
 	if !ok && len(p.entries) >= pendingCapacity {
 		p.s.log.Warn("state: pending watch writes full", "capacity", pendingCapacity)
-		return false, errors.New("state: pending watch writes full")
+		return false, errPendingFull
 	}
 	if w.progress.at.IsZero() {
 		w.progress.at = p.s.now().UTC()

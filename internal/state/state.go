@@ -1523,7 +1523,7 @@ func (s *State) progressChange(ctx context.Context, userID int64, key core.Ratin
 // Scrobble marks an item watched: view count increments, offset clears.
 func (s *State) Scrobble(ctx context.Context, userID int64, key core.RatingKey) error {
 	if s.pending != nil && !s.pending.diskRefuses() {
-		return s.queueWatchMark(ctx, userID, key, true, false)
+		return s.queueWatchMark(ctx, userID, key, true)
 	}
 	return s.ScrobbleMany(ctx, userID, []core.RatingKey{key})
 }
@@ -1531,9 +1531,15 @@ func (s *State) Scrobble(ctx context.Context, userID int64, key core.RatingKey) 
 // ScrobbleMany marks several items watched in one transaction — the Plex
 // front end expands a show or season scrobble into its episode keys and
 // calls this. Each key gets a history entry and an EventScrobble.
+//
+// While the writer is held (standalone SQLite) they wait in the queue like one mark,
+// all of them: with more than it has room for, the call waits for the writer.
 func (s *State) ScrobbleMany(ctx context.Context, userID int64, keys []core.RatingKey) error {
-	return s.scrobbleManyAt(ctx, userID, keys, time.Time{})
+	return s.writeOrQueueMarks(ctx, userID, keys, nil, true, false, func(ctx context.Context) error {
+		return s.scrobbleManyAt(ctx, userID, keys, time.Time{})
+	})
 }
+
 func (s *State) scrobbleManyAt(ctx context.Context, userID int64, keys []core.RatingKey, at time.Time) error {
 	ctx = context.WithValue(ctx, historyScrobbleKey{}, true)
 	return s.updateWatchAt(ctx, userID, keys, at, s.markChange(ctx, userID, progressWrite{kind: watchScrobble, at: at}))
@@ -1543,7 +1549,7 @@ func (s *State) scrobbleManyAt(ctx context.Context, userID int64, keys []core.Ra
 // user's rating and history log are kept (history is a log, not status).
 func (s *State) Unscrobble(ctx context.Context, userID int64, key core.RatingKey) error {
 	if s.pending != nil && !s.pending.diskRefuses() {
-		return s.queueWatchMark(ctx, userID, key, false, false)
+		return s.queueWatchMark(ctx, userID, key, false)
 	}
 	return s.UnscrobbleMany(ctx, userID, []core.RatingKey{key})
 }
@@ -1551,7 +1557,9 @@ func (s *State) Unscrobble(ctx context.Context, userID int64, key core.RatingKey
 // UnscrobbleMany marks several items unwatched in one transaction (show or
 // season "mark unwatched").
 func (s *State) UnscrobbleMany(ctx context.Context, userID int64, keys []core.RatingKey) error {
-	return s.unscrobbleManyAt(ctx, userID, keys, time.Time{})
+	return s.writeOrQueueMarks(ctx, userID, keys, nil, false, false, func(ctx context.Context) error {
+		return s.unscrobbleManyAt(ctx, userID, keys, time.Time{})
+	})
 }
 func (s *State) unscrobbleManyAt(ctx context.Context, userID int64, keys []core.RatingKey, at time.Time) error {
 	return s.updateWatchAt(ctx, userID, keys, at, s.markChange(ctx, userID, progressWrite{kind: watchUnscrobble, at: at}))
@@ -1565,24 +1573,45 @@ func watchMarkEvent(userID int64, key core.RatingKey, now time.Time, played bool
 	return ev
 }
 
-func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.RatingKey, played, plexTree bool) error {
+func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.RatingKey, played bool) error {
+	err := s.queueMarks(ctx, userID, []core.RatingKey{key}, nil, played, false)
+	if err == nil {
+		s.pending.writeDown(ctx, false)
+	}
+	return err
+}
+
+// queueMarks queues a mark for every key, or for none. Those in touched only get the
+// time of the last view.
+func (s *State) queueMarks(ctx context.Context, userID int64, keys []core.RatingKey, touched map[core.RatingKey]bool, played, plexTree bool) error {
 	kind := watchUnscrobble
 	if played {
 		kind = watchScrobble
 	}
-	write := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), publishLocalMark: true, plexTree: plexTree,
-		attribution: store.CaptureQueryAttribution(ctx)}
-	accepted, err := s.pending.put(progressKey{user: userID, key: key}, pendingWrite{kind: kind, progress: write})
-	if err == nil && accepted {
-		ev := watchMarkEvent(userID, key, write.at, played)
-		ev.Origin = write.origin
-		ev.queryStats = write.attribution.WithContext(context.Background())
-		s.dispatchWatchEvents(ctx, []Event{ev}, true)
-		if !plexTree { // those are written down together
-			s.pending.writeDown(ctx, false)
+	slots := make([]progressKey, len(keys))
+	writes := make([]pendingWrite, len(keys))
+	for i, key := range keys {
+		slots[i] = progressKey{user: userID, key: key}
+		writes[i] = pendingWrite{kind: kind, progress: progressWrite{at: s.now().UTC(), origin: originFrom(ctx),
+			attribution: store.CaptureQueryAttribution(ctx), publishLocalMark: true, plexTree: plexTree}}
+		if touched[key] {
+			writes[i].kind, writes[i].progress.publishLocalMark, writes[i].progress.plexTree = watchTouch, false, false
 		}
 	}
-	return err
+	accepted, err := s.pending.putAll(slots, writes)
+	if err != nil {
+		return err
+	}
+	for i, w := range writes {
+		if !accepted[i] || w.kind == watchTouch {
+			continue
+		}
+		ev := watchMarkEvent(userID, keys[i], w.progress.at, played)
+		ev.Origin = w.progress.origin
+		ev.queryStats = w.progress.attribution.WithContext(context.Background())
+		s.dispatchWatchEvents(ctx, []Event{ev}, true)
+	}
+	return nil
 }
 
 func (s *State) markChange(ctx context.Context, userID int64, w progressWrite) rowChange {

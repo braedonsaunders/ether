@@ -63,7 +63,7 @@ func (s *State) ScrobbleTree(ctx context.Context, user int64, key core.RatingKey
 	if !watched || key.Kind() == core.KindEpisode {
 		touched = nil // an episode counts for its season and show, too
 	}
-	return s.writeOrQueueMarks(ctx, user, keys, touched, watched, func(ctx context.Context) error {
+	return s.writeOrQueueMarks(ctx, user, keys, touched, watched, true, func(ctx context.Context) error {
 		if key.Kind() == core.KindShow || key.Kind() == core.KindSeason || (key.Kind() != core.KindEpisode && len(leaves) > 1) {
 			return s.writePlexTree(ctx, user, keys, parentOnly, watched)
 		}
@@ -190,23 +190,16 @@ func watchWriteBegan(ctx context.Context) {
 	}
 }
 
-// writeOrQueueMarks writes marks from Plex, or queues them where the writer is
-// held (standalone SQLite). Queued marks are shown at once and written when the
-// writer is free, at the latest when the server stops.
-func (s *State) writeOrQueueMarks(ctx context.Context, user int64, keys []core.RatingKey, touched map[core.RatingKey]bool, watched bool, write func(context.Context) error) error {
+// writeOrQueueMarks writes marks, or queues them where the writer is held (standalone
+// SQLite). Queued marks are shown at once and written when the writer is free, at the
+// latest when the server stops.
+func (s *State) writeOrQueueMarks(ctx context.Context, user int64, keys []core.RatingKey, touched map[core.RatingKey]bool, watched, plexTree bool, write func(context.Context) error) error {
 	return s.writeOrQueue(ctx, len(keys), write, func() error {
-		for _, key := range keys {
-			var err error
-			if touched[key] {
-				err = s.queueTouches(ctx, user, []core.RatingKey{key}, s.now(), false)
-			} else {
-				err = s.queueWatchMark(ctx, user, key, watched, true)
-			}
-			if err != nil {
-				return err
-			}
+		err := s.queueMarks(ctx, user, keys, touched, watched, plexTree)
+		if errors.Is(err, core.ErrNotAvailable) || errors.Is(err, errPendingFull) {
+			return write(ctx) // the queue is closed for this viewer, or has no room for all
 		}
-		return nil
+		return err
 	})
 }
 
@@ -234,8 +227,11 @@ func (s *State) writeOrQueue(ctx context.Context, n int, write func(context.Cont
 	defer timer.Stop()
 	err := write(context.WithValue(wait, watchWriteBeganKey{}, timer.Stop))
 	busy := context.Cause(wait) == errWatchWriterBusy || store.IsDatabaseWriteContention(err)
-	if err == nil || !busy || ctx.Err() != nil || !s.pending.room(n) {
+	if err == nil || !busy || ctx.Err() != nil {
 		return err
+	}
+	if !s.pending.room(n) {
+		return write(ctx)
 	}
 	return waits()
 }

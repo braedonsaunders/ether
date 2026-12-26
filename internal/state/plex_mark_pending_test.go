@@ -2,10 +2,12 @@ package state
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -24,10 +26,17 @@ func TestPlexMarksOutliveAHeldWriter(t *testing.T) {
 	episodes := []core.RatingKey{first, second}
 	everything := []core.RatingKey{film, first, second, season, show}
 	for name, marks := range map[string]func(*State) error{
-		"film":    func(s *State) error { return s.ScrobbleTree(ctx, 1, film, []core.RatingKey{film}, true) },
-		"episode": func(s *State) error { return s.ScrobbleTree(ctx, 1, first, []core.RatingKey{first}, true) },
-		"season":  func(s *State) error { return s.ScrobbleTree(ctx, 1, season, episodes, true) },
-		"show":    func(s *State) error { return s.ScrobbleTree(ctx, 1, show, episodes, true) },
+		"film":             func(s *State) error { return s.ScrobbleTree(ctx, 1, film, []core.RatingKey{film}, true) },
+		"episode":          func(s *State) error { return s.ScrobbleTree(ctx, 1, first, []core.RatingKey{first}, true) },
+		"season":           func(s *State) error { return s.ScrobbleTree(ctx, 1, season, episodes, true) },
+		"show":             func(s *State) error { return s.ScrobbleTree(ctx, 1, show, episodes, true) },
+		"season elsewhere": func(s *State) error { return s.ScrobbleMany(ctx, 1, episodes) },
+		"unwatched elsewhere": func(s *State) error {
+			if err := s.ScrobbleMany(ctx, 1, episodes); err != nil {
+				return err
+			}
+			return s.UnscrobbleMany(ctx, 1, episodes)
+		},
 		"unwatched": func(s *State) error {
 			if err := s.ScrobbleTree(ctx, 1, show, episodes, true); err != nil {
 				return err
@@ -117,5 +126,45 @@ func TestPlexMarksOutliveAHeldWriter(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A long series marked watched while the writer is held waits as a whole and is
+// written down as a whole. One that the queue has no room for is not taken by halves.
+func TestLongSeriesWaitsAsAWhole(t *testing.T) {
+	ctx := t.Context()
+	n := startNotebookServer(t, t.TempDir())
+	release := n.hold()
+	series := func(show int64, episodes int) (keys []core.RatingKey) {
+		for i := range episodes {
+			keys = append(keys, core.EpisodeKey(show, 1+i/20, 1+i%20))
+		}
+		return keys
+	}
+	const episodes = 700
+	if err := n.s.ScrobbleMany(ctx, 1, series(9, episodes)); err != nil {
+		t.Fatal(err)
+	}
+	dir := n.kill()
+	if got := n.s.PendingWatchWrites(); got != episodes {
+		t.Errorf("%d of %d episodes wait", got, episodes)
+	}
+	brief, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := n.s.ScrobbleMany(brief, 1, series(10, pendingCapacity-episodes+1)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("more than there is room for: %v", err)
+	}
+	if got := n.s.PendingWatchWrites(); got != episodes {
+		t.Errorf("%d entries wait, want the %d of before", got, episodes)
+	}
+	release()
+	n.idle()
+	stored := n.rows()
+	n.stop()
+	after := startNotebookServer(t, dir)
+	defer after.stop()
+	after.idle()
+	if after.report.Waiting != episodes || after.rows() != stored {
+		t.Errorf("%d episodes taken up after the end, the same rows: %t", after.report.Waiting, after.rows() == stored)
 	}
 }
