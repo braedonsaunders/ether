@@ -58,6 +58,8 @@ func TestACopyThatCountsTheSeasonsInAnotherWay(t *testing.T) {
 	for i := range other.Others[0] {
 		other.Others[0][i].Key = core.EpisodeKey(1, 18, i+1)
 	}
+	behind := other
+	behind.Others = [][]NumberedEpisode{other.Others[0][:10]}
 	for _, c := range []struct {
 		why     string
 		numbers EpisodeNumbers
@@ -94,6 +96,7 @@ func TestACopyThatCountsTheSeasonsInAnotherWay(t *testing.T) {
 		{"two episodes in one week", twice, one("Harbour.Wives.S21E11.1080p.WEB.H264-QUAY", "2026-12-16 08:00"), 0},
 		{"another series has the name", shared, one("Harbour.Wives.S21E11.1080p.WEB.H264-QUAY", "2026-12-13 08:00"), 0},
 		{"nobody knows when it came", broadcaster, one("Harbour.Wives.S21E11.1080p.WEB.H264-QUAY", ""), 0},
+		{"another source knows the season and not yet the number", behind, one("Harbour.Wives.S21E11.1080p.WEB.H264-QUAY", "2026-12-13 08:00"), 0},
 		{"another source counts like it", other, one("Harbour.Wives.S21E11.1080p.WEB.H264-QUAY", ""), 11},
 	} {
 		got, ok := c.numbers.Find(c.copy)

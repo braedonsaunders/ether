@@ -68,8 +68,10 @@ func (n EpisodeNumbers) Find(r core.Release) (NumberedEpisode, bool) {
 		}
 	}
 	var found NumberedEpisode
+	listed := false
 	for _, order := range n.Others {
 		for _, ep := range order {
+			listed = listed || ep.Season == season
 			if ep.Season != season || ep.Episode != episode {
 				continue
 			}
@@ -82,6 +84,9 @@ func (n EpisodeNumbers) Find(r core.Release) (NumberedEpisode, bool) {
 	}
 	if found.Key != 0 {
 		return found, true
+	}
+	if listed {
+		return NumberedEpisode{}, false // the source will know the number soon
 	}
 	return n.justOut(season, episode, posted)
 }
@@ -146,7 +151,7 @@ func (n EpisodeNumbers) inPart(r core.Release, split core.SeasonSplit, episode i
 }
 
 // justOut takes the only episode whose day began in the week before the copy came, when
-// the copy's season is one that Ether doesn't know and its number is this episode's, in
+// the copy's season is one that nobody lists and its number is this episode's, in
 // its season or since the last long pause of the only season.
 func (n EpisodeNumbers) justOut(season, episode int, posted time.Time) (NumberedEpisode, bool) {
 	if posted.IsZero() || n.Namesake {
