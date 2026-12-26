@@ -75,6 +75,26 @@ func SQLiteAutoVacuum(ctx context.Context, db *sql.DB) (int, error) {
 	return mode, err
 }
 
+type holdFreePagesKey struct{}
+
+// HoldFreePages has ReleaseFreePages stand still, between two steps, for as long as held
+// reports true: a check of the whole database, which reads for hours, goes first.
+func HoldFreePages(ctx context.Context, held func() bool) context.Context {
+	return context.WithValue(ctx, holdFreePagesKey{}, held)
+}
+
+func awaitFreePagesHold(ctx context.Context) error {
+	held, _ := ctx.Value(holdFreePagesKey{}).(func() bool)
+	for held != nil && held() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return ctx.Err()
+}
+
 // ReleaseFreePages returns free pages beyond vacuumSlackPages to the
 // filesystem in vacuumStepPages steps and reports how many it returned. A
 // database still in auto_vacuum NONE (not converted yet) returns none.
@@ -90,6 +110,9 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 	paced, held := PaceChunks(ctx)
 	ahead := vacuumReader{db: db}
 	for {
+		if err := awaitFreePagesHold(ctx); err != nil {
+			return released, err
+		}
 		var free int64
 		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
 			return released, err

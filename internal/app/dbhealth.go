@@ -224,14 +224,24 @@ type databaseCheck struct {
 
 var errIntegrityDeferred = errors.New("database check deferred until the SQLite upgrade finishes")
 
-// A full SQLite integrity reader pins a snapshot. Upgrade chunks can hit
-// their WAL hold before the scan reaches its own WAL-growth cutoff.
-func (a *App) databaseIntegrityDeferred(ctx context.Context) bool {
-	// Returning the space of an upgrade can take weeks where somebody always
-	// watches. The check waits a day for it, as a backup does.
-	return a.db != nil && store.DialectOf(a.db) == store.SQLite &&
-		(store.OnlineUpgrade(ctx, a.db).Pending() || a.upgradeSpaceDefersBackup(ctx, time.Now()))
+// databaseStepsPending reports whether steps of an SQLite upgrade are left. A full
+// integrity reader pins a snapshot, and their chunks can hit their WAL hold before the
+// scan reaches its own WAL-growth cutoff.
+func (a *App) databaseStepsPending(ctx context.Context) bool {
+	return a.db != nil && store.DialectOf(a.db) == store.SQLite && store.OnlineUpgrade(ctx, a.db).Pending()
 }
+
+// databaseIntegrityDeferred reports whether a check that nobody asked for has to wait.
+// Returning the space of an upgrade can take weeks where somebody always watches. The
+// check waits a day for it, as a backup does. One that the owner starts doesn't: the
+// space waits for that (databaseBeingChecked).
+func (a *App) databaseIntegrityDeferred(ctx context.Context) bool {
+	return a.databaseStepsPending(ctx) ||
+		a.db != nil && store.DialectOf(a.db) == store.SQLite && a.upgradeSpaceDefersBackup(ctx, time.Now())
+}
+
+// databaseBeingChecked reports whether a check or the database's maintenance runs.
+func (a *App) databaseBeingChecked() bool { return a.integrityChecking.Load() }
 
 func (a *App) databaseUpgrade() *databaseUpgrade {
 	// The progress is counted in memory; this reads no rows.
@@ -372,7 +382,7 @@ func (a *App) checkDatabase(ctx context.Context) (any, error) {
 	if a.db == nil {
 		return nil, fmt.Errorf("database is not available")
 	}
-	if a.databaseIntegrityDeferred(ctx) {
+	if a.databaseStepsPending(ctx) {
 		health := a.databaseHealth()
 		// The upgrade can finish while building the status. This request
 		// still deferred instead of starting a check.
@@ -403,7 +413,7 @@ func (a *App) runDatabaseCheck(run *checkRun) {
 	defer a.publishDashboard()
 	defer run.end()
 	ctx := run.ctx
-	if a.databaseIntegrityDeferred(ctx) {
+	if a.databaseStepsPending(ctx) {
 		return
 	}
 	// The owner's wish also wakes the automatic check, if it rests.
@@ -428,7 +438,7 @@ func (a *App) runDatabaseCheck(run *checkRun) {
 
 // databaseCheckState is the Check of the database status.
 func (a *App) databaseCheckState() *databaseCheck {
-	if a.databaseIntegrityDeferred(context.Background()) {
+	if a.databaseStepsPending(context.Background()) {
 		return &databaseCheck{Deferred: true}
 	}
 	if a.integrityChecking.Load() {

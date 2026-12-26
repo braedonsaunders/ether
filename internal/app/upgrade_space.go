@@ -64,7 +64,7 @@ func (a *App) releaseUpgradeSpace(ctx context.Context, path string) error {
 		return nil
 	}
 	before, beforeErr := livestat.Size(path)
-	if _, err := store.ReleaseFreePages(store.MaintenanceWrite(ctx), a.db); err != nil {
+	if _, err := store.ReleaseFreePages(store.HoldFreePages(store.MaintenanceWrite(ctx), a.databaseBeingChecked), a.db); err != nil {
 		return err
 	}
 	// Windows does not shorten a file that is mapped into memory. Returning the pages can

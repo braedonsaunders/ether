@@ -560,3 +560,64 @@ func TestAwaitQuietCountsTheLastRequest(t *testing.T) {
 		t.Error("somebody who watches does not count")
 	}
 }
+
+func TestReleaseFreePagesStandsStillWhileHeld(t *testing.T) {
+	ctx := t.Context()
+	db, err := OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE space_test_t(v BLOB);
+		WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000) INSERT INTO space_test_t SELECT randomblob(3000) FROM n;
+		DELETE FROM space_test_t;`); err != nil {
+		t.Fatal(err)
+	}
+	free := func() (n int64) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := free()
+	if before <= vacuumSlackPages {
+		t.Fatalf("%d pages are free, nothing to return", before)
+	}
+	// It asks before its first step. The check goes on until the test has looked.
+	asked, looked := make(chan struct{}), make(chan struct{})
+	held := func() bool {
+		select {
+		case <-looked:
+			return false
+		default:
+		}
+		select {
+		case asked <- struct{}{}:
+		case <-looked:
+		}
+		return true
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReleaseFreePages(HoldFreePages(ctx, held), db)
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case <-asked:
+		case err := <-done:
+			t.Fatalf("the pages went back during the check, %v", err)
+		}
+	}
+	if now := free(); now != before {
+		t.Errorf("%d pages went back during the check", before-now)
+	}
+	close(looked)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if now := free(); now > vacuumSlackPages {
+		t.Errorf("%d pages are still free afterwards", now)
+	}
+}
