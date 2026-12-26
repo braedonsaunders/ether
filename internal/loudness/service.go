@@ -48,6 +48,21 @@ CREATE TABLE loudness_active_sources (
 	source TEXT NOT NULL
 );
 ALTER TABLE loudness_albums ADD COLUMN measurement_set TEXT NOT NULL DEFAULT '';`)
+	// Watched films are no longer measured; their table stays, unused.
+	store.Register("loudness", 2, `
+CREATE TABLE loudness_video_tracks (
+	rating_key INTEGER NOT NULL,
+	source TEXT NOT NULL,
+	stream_index INTEGER NOT NULL,
+	lufs REAL NOT NULL,
+	peak_dbtp REAL NOT NULL,
+	range_lu REAL NOT NULL,
+	threshold_lufs REAL NOT NULL,
+	PRIMARY KEY (rating_key, source, stream_index)
+);`)
+	store.Register("loudness", 4, `
+ALTER TABLE loudness_video_tracks ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE loudness_video_tracks ADD COLUMN measured_at BIGINT NOT NULL DEFAULT 0;`)
 }
 
 // Opener opens an item's playable media for a viewer (the source playback
@@ -73,15 +88,10 @@ type Options struct {
 // Service measures items after they are played through and answers the
 // measurements in batches.
 type Service struct {
-	o            Options
-	queue        chan job
-	mu           sync.Mutex
-	pending      map[pendingKey]bool
-	videoQueue   chan core.VideoLoudnessInput
-	videoMu      sync.RWMutex
-	video        map[videoTrackKey]videoMeasurement
-	videoPage    map[core.RatingKey]videoTrackKey
-	videoPending map[videoTrackKey]bool
+	o       Options
+	queue   chan job
+	mu      sync.Mutex
+	pending map[pendingKey]bool
 }
 
 type job struct {
@@ -106,12 +116,7 @@ func New(o Options) *Service {
 	if o.Timeout <= 0 {
 		o.Timeout = 3 * time.Minute
 	}
-	return &Service{o: o, queue: make(chan job, 256), pending: map[pendingKey]bool{},
-		videoQueue:   make(chan core.VideoLoudnessInput, 16),
-		video:        make(map[videoTrackKey]videoMeasurement),
-		videoPage:    make(map[core.RatingKey]videoTrackKey),
-		videoPending: make(map[videoTrackKey]bool),
-	}
+	return &Service{o: o, queue: make(chan job, 256), pending: map[pendingKey]bool{}}
 }
 
 // Completed is told when a viewer has played an item through. A plugin item
@@ -144,15 +149,10 @@ func (s *Service) done(key pendingKey) {
 
 // Run measures queued items one at a time until ctx ends.
 func (s *Service) Run(ctx context.Context) {
-	if err := s.loadVideo(ctx); err != nil {
-		s.o.Logger.Warn("loudness: video measurements unavailable", "err", err)
-	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case video := <-s.videoQueue:
-			s.runVideo(ctx, video)
 		case j := <-s.queue:
 			if err := s.measure(ctx, j); err != nil && !errors.Is(err, context.Canceled) {
 				s.o.Logger.Debug("loudness: not measured", "key", j.key, "err", err)

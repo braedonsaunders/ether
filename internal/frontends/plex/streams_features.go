@@ -255,11 +255,6 @@ func (s *Server) applyAudioProcessing(ctx context.Context, pr *Request, p *playR
 		return
 	}
 	processing := p.audioProcessing
-	if processing.Loudness == nil || *processing.Loudness {
-		if measurement, ok := s.videoLoudness(info, p.key, stream); ok {
-			processing.Measurement = &measurement
-		}
-	}
 	filters, _ := prefs.AudioFilters(ctx, pr.User, info, frontend.TrackSelection{Audio: p.audioSel}, processing)
 	p.opts.AudioFilters = filters
 	if len(filters) > 0 && processing.RequestsFilters() {

@@ -317,7 +317,6 @@ type AudioProcessing struct {
 	PlexBoostDialog *bool
 	Loudness        *bool
 	VolumePercent   int
-	Measurement     *Loudness
 }
 
 // RequestsFilters reports an explicit request to process the audio.

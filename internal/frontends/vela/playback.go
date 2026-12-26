@@ -620,8 +620,6 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 				p["loudness"] = loudnessWire(l)
 			}
 		}
-	} else if b.ChannelID == "" {
-		i.setVideoLoudness(p, s.Item, plan.Media, plan.Decision.AudioStream)
 	}
 	if plan.Media.Duration <= 0 {
 		delete(p, "durationSeconds")
@@ -1423,7 +1421,6 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		}
 		if audio != nil {
 			s.plan["selectedAudioTrackId"] = b.AudioTrackID
-			i.setVideoLoudness(s.plan, s.item, s.media, *audio)
 		}
 		s.setSubtitleSelection(desired, subID)
 		s.invalidatePrepared(path)
@@ -1587,7 +1584,6 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		} else {
 			delete(s.plan, "selectedAudioTrackId")
 		}
-		i.setVideoLoudness(s.plan, s.item, plan.Media, plan.Decision.AudioStream)
 		s.setSubtitleSelection(plan.SubtitleStream(), selectedSub)
 		s.plan["chapters"] = chapters(plan.Media)
 		setSkipMarkers(s.plan, markers)

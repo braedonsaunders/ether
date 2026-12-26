@@ -167,9 +167,6 @@ func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching 
 		if redirectGen != nil {
 			m.recordDeliveredRelease(context.Background(), s, redirectGen)
 		}
-		if s == watching && prevState == "playing" && newPos > prevPos && (state == "playing" || state == "stopped") {
-			m.queueVideoLoudness(s, prevPos, newPos)
-		}
 		m.observeViewerVersionChoice(s, newPos, state, prevState)
 		m.observeProgressDomainEvents(s, prevState, prevPausedAt, prevPos, prevProgressAt, state, newPos, now)
 		m.noteTimelineStall(s, now)

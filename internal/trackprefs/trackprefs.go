@@ -1206,14 +1206,7 @@ func (r Rules) AudioFiltersForPlayback(channels int, request AudioProcessing) []
 		f = append(f, "acompressor=threshold=0.125:ratio=4:attack=20:release=250:makeup=2")
 	}
 	if loudness {
-		filter := "loudnorm=I=-16:TP=-1.5:LRA=11:linear=false"
-		if m := request.Measurement; m != nil && len(f) == 0 {
-			gain := -16 - m.LUFS
-			if m.PeakDBTP+gain <= -1.5 && m.RangeLU <= 11 {
-				filter = fmt.Sprintf("volume=%.2fdB", gain)
-			}
-		}
-		f = append(f, filter)
+		f = append(f, "loudnorm=I=-16:TP=-1.5:LRA=11:linear=false")
 	}
 	if request.VolumePercent > 0 && request.VolumePercent != 100 {
 		f = append(f, fmt.Sprintf("volume=%d/100", request.VolumePercent))

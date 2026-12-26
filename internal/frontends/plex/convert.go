@@ -2047,14 +2047,7 @@ func (s *Server) renderStreamsWithMode(key frontend.RatingKey, partID int64, inf
 			if i == audioSelected {
 				ps.Selected = model.Ptr(true)
 			}
-			measurement, measured := s.videoLoudness(info, key, st)
-			ps.CanNormalizeLoudness = model.Ptr(measured || (!st.External && info.Video() != nil && s.svc().trackPrefs != nil))
-			if measured {
-				ps.Loudness = model.Ptr(measurement.LUFS)
-				ps.Peak = model.Ptr(measurement.PeakDBTP)
-				ps.LRA = model.Ptr(measurement.RangeLU)
-				ps.Threshold = model.Ptr(measurement.ThresholdLUFS)
-			}
+			ps.CanNormalizeLoudness = model.Ptr(!st.External && info.Video() != nil && s.svc().trackPrefs != nil)
 			ps.DisplayTitle = audioDisplayTitle(st)
 			ps.ExtendedDisplayTitle = extendedTitle(st, ps.DisplayTitle, audioStreamCodecLabel(st))
 		case "subtitle":

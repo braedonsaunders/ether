@@ -49,7 +49,6 @@ import (
 // Deps are the components playback orchestrates. Resolver, Engine,
 // Transcoder, Catalog and SelectProfile are required.
 type Deps struct {
-	QueueVideoLoudness     func(core.VideoLoudnessInput)
 	AwaitingDigitalRelease func(context.Context, core.Title) bool
 	OpenResolution         func(context.Context, *core.Resolution) (core.MediaSource, error)
 	CheckResolution        func(context.Context, *core.Resolution) error
