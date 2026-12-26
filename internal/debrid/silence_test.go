@@ -177,14 +177,14 @@ func TestAServerThatGivesDoesNotRefuse(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						svc, raw := laneRig(t, provider)
 						cdn := &laneCDN{rate: 5e6 / 8 / float64(allowed), pieces: map[int64]bool{}}
-						refused := 0
+						var refused atomic.Int32
 						cdn.refuse = func(int) *http.Response {
 							cdn.mu.Lock()
 							defer cdn.mu.Unlock()
 							if cdn.open < allowed {
 								return nil
 							}
-							refused++
+							refused.Add(1)
 							return &http.Response{StatusCode: status, Header: http.Header{}}
 						}
 						engine := newFixtureEngine(svc, EngineOptions{Inner: &fakeInner{}, Cache: newLaneCache(t), HedgeDelay: -1, HTTPClient: &http.Client{Transport: cdn}})
@@ -233,8 +233,8 @@ func TestAServerThatGivesDoesNotRefuse(t *testing.T) {
 						close(stop)
 						cancel()
 						<-done
-						t.Logf("%d refused, %d read errors; bytes came in %d of 300 s, called refusing in %d of them", refused, errs, flowing, blind)
-						if refused == 0 || flowing < 30 {
+						t.Logf("%d refused, %d read errors; bytes came in %d of 300 s, called refusing in %d of them", refused.Load(), errs, flowing, blind)
+						if refused.Load() == 0 || flowing < 30 {
 							t.Fatal("not the case this row is about")
 						}
 						if blind > 10 { // seconds in which the film itself stood still
