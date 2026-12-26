@@ -133,6 +133,7 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 			planTitleUnionRelease(q, &plan, releaseScopes, filters, countIndex)
 		}
 		c.planTitleUnionTypes(q, &plan)
+		c.planTitleUnionCounts(&plan)
 		if q.NoTotal {
 			// These pages carry no exact total. Keep them out of the shared
 			// exact-count windows and do not cache a boundary we did not read.

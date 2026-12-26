@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -62,6 +63,10 @@ var unionOrders = []core.BrowseQuery{
 func TestTitleUnionKeepsItsOrderReadByType(t *testing.T) {
 	c := unionOrderFixture(t, 160)
 	ctx := t.Context()
+	keepUnionPages(t, c)
+	sought := map[core.SortOrder]bool{}
+	defer func(size int) { titleUnionWindowSize = size }(titleUnionWindowSize)
+	titleUnionWindowSize = 21 // ends inside equal values and inside those without one
 	share := []string{"NC-17", "R", "TV-MA"}
 	local := core.LocalCatalogueSource(77)
 	for name, filters := range map[string][]core.Filter{
@@ -122,6 +127,64 @@ func TestTitleUnionKeepsItsOrderReadByType(t *testing.T) {
 				if !slices.Equal(got, want) {
 					t.Fatalf("%s, %s, descending %t:\n got %v\nwant %v", name, q.Sort, desc, got, want)
 				}
+				// An app's pages come from kept windows of keys. The next one
+				// begins behind the last title of the one before.
+				got = got[:0]
+				for q.Offset, q.Limit, q.DirectTitleUnion = 0, 7, false; q.Offset == len(got); q.Offset += q.Limit {
+					measured, stats := store.WithQueryStats(ctx)
+					page, err := c.BrowseCachedTitleUnion(measured, q, filters)
+					if err != nil {
+						t.Fatal(name, q.Sort, err)
+					}
+					for _, title := range page.Items {
+						got = append(got, title.Key)
+					}
+					for _, stmt := range stats.Statements() {
+						sought[q.Sort] = sought[q.Sort] || strings.Contains(stmt.SQL, " seek_source WHERE ")
+					}
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("%s, %s, descending %t, in windows:\n got %v\nwant %v", name, q.Sort, desc, got, want)
+				}
+			}
+		}
+	}
+	for _, q := range unionOrders {
+		// Last watched is read from the index in two parts.
+		if want := titleUnionCanSeek(q.Sort) && !(q.SortLastViewed && store.DialectOf(c.db) == store.SQLite); sought[q.Sort] != want && want {
+			t.Errorf("%s: no window began behind the last title", q.Sort)
+		}
+	}
+}
+
+// keepUnionPages gives a catalogue on its own what the server has beside it, so
+// that pages and totals are kept.
+func keepUnionPages(t *testing.T, c *Catalog) {
+	t.Helper()
+	for _, ddl := range []string{
+		"CREATE TABLE IF NOT EXISTS state_watch_listing(user_id BIGINT PRIMARY KEY, committed BIGINT NOT NULL)",
+		"CREATE TABLE IF NOT EXISTS watchlist_items_revision(user_id BIGINT PRIMARY KEY, generation BIGINT NOT NULL)",
+	} {
+		if _, err := c.db.ExecContext(t.Context(), ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := c.titleUnionRevision(t.Context(), titleUnionPlan{}); !ok {
+		t.Fatal("pages aren't kept")
+	}
+}
+
+// Somebody can see a plugin's library alone, no films and no series.
+func TestTitleUnionOfAPluginLibraryAlone(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	rank := core.TitleBrowseRank{PluginLibrary: 7, WholeItemScope: "all",
+		SQL:           "SELECT 9000000000000001 AS rating_key, 2001 AS sort_value, 'a' AS sort_title UNION ALL SELECT 9000000000000002, 2002, 'b'",
+		MembershipSQL: "SELECT 9000000000000001 AS rating_key UNION ALL SELECT 9000000000000002"}
+	for _, q := range unionOrders {
+		q.Limit = 5
+		for name, ctx := range map[string]context.Context{"exact": t.Context(), "capped": core.WithBoundedItemTotals(t.Context())} {
+			if page, err := c.BrowseTitleUnion(ctx, q, nil, rank); err != nil || page.Total != 2 || len(page.Items) != 2 {
+				t.Errorf("%s, %s: %d of %d titles, %v; want 2", q.Sort, name, len(page.Items), page.Total, err)
 			}
 		}
 	}

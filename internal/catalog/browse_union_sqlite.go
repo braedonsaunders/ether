@@ -46,20 +46,16 @@ func (u titleUnionScopes) walkable() bool {
 // without an index the long rules of a share were put to every title there is:
 // 4 to 12 s for a page of films and series with 1.28 million titles.
 func (c *Catalog) planTitleUnionTypes(q core.BrowseQuery, plan *titleUnionPlan) {
-	if store.DialectOf(c.db) != store.SQLite || len(plan.nativeRanks) > 0 || plan.moviePopularityWhere != "" || !plan.scopes.walkable() ||
+	if store.DialectOf(c.db) != store.SQLite || len(plan.scopes.scopes) == 0 || len(plan.nativeRanks) > 0 || plan.moviePopularityWhere != "" || !plan.scopes.walkable() ||
 		len(q.SecondarySorts) != 0 || len(q.SortTerms) != 0 {
 		return
 	}
 	var ranks []titleUnionSource
-	var counts []string
-	var countArgs []any
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
 		where, args := plan.scopes.closedTypeScope(typ)
 		if where == "" {
 			continue
 		}
-		counts = append(counts, "SELECT 1 FROM (SELECT 1 FROM catalog_titles t WHERE "+where+" LIMIT ?) type_matches")
-		countArgs = append(append(countArgs, args...), itemTotalCap+1)
 		walks := c.titleUnionWalks(q, typ)
 		if len(walks) == 0 {
 			return
@@ -75,11 +71,37 @@ func (c *Catalog) planTitleUnionTypes(q core.BrowseQuery, plan *titleUnionPlan) 
 		}
 	}
 	plan.nativeRanks = ranks
-	// The capped total ends early too, but for a viewer who may see next to
-	// nothing it is a question to every title: ask each by its own type's rules.
+}
+
+// planTitleUnionCounts counts films and series apart on SQLite, like the page. A
+// total goes through every title, or, for a viewer who may see next to nothing,
+// the capped one does: each is asked the rules of its own type once.
+func (c *Catalog) planTitleUnionCounts(plan *titleUnionPlan) {
+	if store.DialectOf(c.db) != store.SQLite || len(plan.scopes.scopes) == 0 || !plan.scopes.walkable() {
+		return
+	}
+	var all, capped []string
+	var allArgs, cappedArgs []any
+	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+		where, args := plan.scopes.closedTypeScope(typ)
+		if where == "" {
+			continue
+		}
+		matches := "SELECT 1 FROM catalog_titles t WHERE " + where
+		all, allArgs = append(all, matches), append(allArgs, args...)
+		capped = append(capped, "SELECT 1 FROM ("+matches+" LIMIT ?) type_matches")
+		cappedArgs = append(append(cappedArgs, args...), itemTotalCap+1)
+	}
+	if len(all) == 0 {
+		return
+	}
 	if plan.boundedNativeCountSQL == "" {
-		plan.boundedNativeCountSQL = "SELECT COUNT(*) FROM (" + strings.Join(counts, " UNION ALL ") + " LIMIT ?) matches"
-		plan.boundedNativeCountArgs = append(countArgs, itemTotalCap+1)
+		plan.boundedNativeCountSQL = "SELECT COUNT(*) FROM (" + strings.Join(capped, " UNION ALL ") + " LIMIT ?) matches"
+		plan.boundedNativeCountArgs = append(cappedArgs, itemTotalCap+1)
+	}
+	if plan.sources[0].CountSQL == "" {
+		plan.sources[0].CountSQL = "SELECT COUNT(*) FROM (" + strings.Join(all, " UNION ALL ") + ") matches"
+		plan.sources[0].CountArgs = allArgs
 	}
 }
 

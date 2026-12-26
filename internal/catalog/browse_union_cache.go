@@ -16,7 +16,8 @@ import (
 
 // Store a strip of ordered keys for successive pages, with independently
 // bounded memory. Full title payloads use the regular browse page cache.
-const titleUnionWindowSize = 2048
+// A test makes the windows small.
+var titleUnionWindowSize = 2048
 
 type titleUnionStamp struct {
 	catalogue uint64
@@ -190,7 +191,7 @@ func (c *Catalog) cachedTitleUnionPage(ctx context.Context, q core.BrowseQuery, 
 	entry, pageHit := c.browseCache.Get(pageKey)
 	window, windowHit := c.titleUnionRanks.Get(windowKey)
 	var after *titleUnionRow
-	if start > 0 && !windowHit && titleUnionCanSeek(q.Sort) {
+	if start > 0 && !windowHit && titleUnionCanSeek(q.Sort) && !plan.walksIndexes() {
 		prev := windowKey
 		prev.start -= titleUnionWindowSize
 		if rows, ok := c.titleUnionRanks.Get(prev); ok && len(rows) >= titleUnionWindowSize {

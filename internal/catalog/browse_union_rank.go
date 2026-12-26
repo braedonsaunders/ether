@@ -41,6 +41,13 @@ type titleUnionSource struct {
 	reversed  bool           // its index gives equal values in descending key order
 }
 
+// walksIndexes reports parts that name the columns of their index in their own
+// order. A condition on the part's result can't be laid over that: such a list
+// reads on by its offset.
+func (p titleUnionPlan) walksIndexes() bool {
+	return slices.ContainsFunc(p.nativeRanks, func(rank titleUnionSource) bool { return rank.order != "" })
+}
+
 func newTitleUnionPlan(catalogue core.TitleBrowseRank, plugins []core.TitleBrowseRank) titleUnionPlan {
 	p := titleUnionPlan{sources: make([]titleUnionSource, 0, len(plugins)+1), hasPlugins: len(plugins) > 0}
 	if catalogue.SQL != "" {
