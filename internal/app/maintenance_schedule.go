@@ -310,7 +310,9 @@ func (a *App) maintenanceRows(ctx context.Context, tasks []maintenanceTask, now 
 			if v.LastRun > 0 {
 				value := time.Unix(v.LastRun, 0)
 				if row.LastRun == nil || value.After(*row.LastRun) {
+					// A backup made after the failed run settles it.
 					row.LastRun = &value
+					row.Failure, row.FailureCode, row.FailureProvider = "", "", ""
 				}
 				if row.Failure == "" {
 					row.due = value.Add(task.interval)
@@ -667,7 +669,15 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	}
 	delete(c.quiet, task.id)
 	c.mu.Unlock()
-	if err := a.saveMaintenance(ctx, task.id, now, next, failure, providerFailure); err != nil {
+	ran := now
+	if task.id == "backup" && runErr != nil && a.backups != nil {
+		// The run can save its backup and still fail afterwards. Record that
+		// backup's time, so it does not count as one made after the failure.
+		if v, err := a.backups.Settings(ctx); err == nil {
+			ran = maxTime(now, time.Unix(v.LastRun, 0))
+		}
+	}
+	if err := a.saveMaintenance(ctx, task.id, ran, next, failure, providerFailure); err != nil {
 		return fmt.Errorf("record %s: %w", task.id, err)
 	}
 	return nil
