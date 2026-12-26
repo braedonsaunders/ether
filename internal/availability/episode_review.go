@@ -90,6 +90,23 @@ func (s *Service) readFeedAgain(ctx context.Context) error {
 	return nil
 }
 
+// withNumbersReadAgain reads anew which episode of what a saved copy says it is, for an
+// earlier version may have read it otherwise. The rest stays as it was saved: an indexer
+// or a plugin can have stated languages, a source or a height that the name doesn't have.
+func withNumbersReadAgain(r core.Release) core.ReleaseInfo {
+	now, info := releaseparse.Parse(r.Name), r.Info
+	if info.Title == "" {
+		return now
+	}
+	if now.Title != "" && (len(now.Episodes) > 0 || len(now.AbsoluteEpisodes) > 0 || now.AirDate != "" || now.FullSeason) {
+		info.Title, info.Year, info.AirDate = now.Title, now.Year, now.AirDate
+		info.Seasons, info.Episodes, info.AbsoluteEpisodes, info.FullSeason = now.Seasons, now.Episodes, now.AbsoluteEpisodes, now.FullSeason
+		info.Cour, info.CourRelative = now.Cour, now.CourRelative
+	}
+	info.Group = cmp.Or(now.Group, info.Group)
+	return info
+}
+
 // readSeasonParts asks how copies divide the only season of a series, where some came
 // that count so, and has the stored feed read again when that is known now.
 func (s *Service) readSeasonParts(ctx context.Context) error {
@@ -131,7 +148,7 @@ func (s *Service) readFeedPageAgain(ctx context.Context, input discoverySnapshot
 		if err != nil {
 			continue
 		}
-		if r.Info = releaseparse.Parse(r.Name); len(r.Info.Episodes) == 0 && len(r.Info.AbsoluteEpisodes) == 0 && r.Info.AirDate == "" && !r.Info.FullSeason {
+		if r.Info = withNumbersReadAgain(r); len(r.Info.Episodes) == 0 && len(r.Info.AbsoluteEpisodes) == 0 && r.Info.AirDate == "" && !r.Info.FullSeason {
 			continue
 		}
 		releases, feeds = append(releases, r), append(feeds, feed)

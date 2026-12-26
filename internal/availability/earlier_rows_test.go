@@ -151,3 +151,28 @@ func (x *episodeServer) plays(title *core.Title) (string, error) {
 	}
 	return played.Release.Name, nil
 }
+
+// Reading a saved copy again keeps what its source has stated beside the name.
+func TestReadingAStoredCopyAgainKeepsWhatItsSourceStated(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	x.series(1, "Earlier Reef", "2026-12-13")
+	r := x.post("Earlier.Reef.S02E01.WEB.H264-QUAY")
+	x.posts = nil
+	r.Info = releaseparse.Parse(r.Name)
+	r.Info.Languages, r.Info.Height = []string{"German"}, 2160
+	r.Info.Episodes, r.Info.Group = nil, "" // what an earlier version didn't read
+	if err := x.svc.retainFeed(t.Context(), x.FeedSources()[0], []core.Release{r}); err != nil {
+		t.Fatal(err)
+	}
+	x.now = x.now.Add(time.Hour)
+	if err := x.svc.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	saved := x.svc.FilmCopies(t.Context(), &core.Title{Key: core.EpisodeKey(1, 2, 1), Type: core.TypeEpisode})
+	if len(saved) != 1 {
+		t.Fatalf("%d copies are tied to the episode", len(saved))
+	}
+	if got := saved[0].Info; len(got.Languages) != 1 || got.Languages[0] != "German" || got.Height != 2160 || got.Group != "QUAY" || len(got.Episodes) != 1 {
+		t.Errorf("saved as %+v", got)
+	}
+}
