@@ -30,7 +30,7 @@ func (a *askedMetadata) CachedMany(_ context.Context, keys []frontend.RatingKey)
 }
 
 // What Plex says of a title is only used once its identity is proven, so it is not read of
-// any other.
+// any other. A viewer with a rating limit has it read once for the limit and the cards.
 func TestPlexMetadataIsReadOfProvenTitlesOnly(t *testing.T) {
 	f := newFixture(func(d *testServerDeps) {
 		use := true
@@ -53,6 +53,13 @@ func TestPlexMetadataIsReadOfProvenTitlesOnly(t *testing.T) {
 		"for the limits": func(ctx context.Context) { f.srv.withCachedPlexMeta(ctx, titles) },
 		"for rows": func(ctx context.Context) {
 			f.srv.prepareHubPages(ctx, &Request{User: &ownerUser}, []hubRender{{titles: titles}})
+		},
+		"for rows with a limit": func(ctx context.Context) {
+			kid := frontend.User{ID: 3, MaxContentRating: "PG"}
+			_, page := f.srv.prepareHubPages(ctx, &Request{User: &kid}, []hubRender{{titles: titles}})
+			if page.guids[proven] == "" || !page.plexMeta.covers([]frontend.RatingKey{proven, other}) {
+				t.Error("the cards have nothing of what the limit has read")
+			}
 		},
 	} {
 		metadata.asked = nil

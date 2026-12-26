@@ -837,10 +837,13 @@ func (s *Server) prepareHubPages(ctx context.Context, pr *Request, pages []hubRe
 			}
 		}
 		keys := renderTitleKeys(all)
-		if guid := s.libraryGUIDs(); guid != nil {
+		if limits, ok := ctx.Value(plexMetaCtxKey{}).(plexMetaBatch); ok && limits.guids != nil && limits.covers(keys) {
+			// The viewer's rating limit has just asked for the same.
+			batch.guids, batch.plexMeta = limits.guids, limits
+		} else if guid := s.libraryGUIDs(); guid != nil {
 			batch.guids = guid.CachedMany(ctx, keys)
 		}
-		if s.plexMetaOn() {
+		if batch.plexMeta.keys == nil && s.plexMetaOn() {
 			batch.plexMeta = plexMetaBatch{keys: plexMetaKeySet(keys), rows: s.libraryMetadata().CachedMany(ctx, provenKeys(keys, batch.guids)), guids: batch.guids}
 		}
 		if d := s.discovery(); d != nil {
