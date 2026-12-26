@@ -3944,6 +3944,9 @@ func scorePluginSearchHit(t core.Title, raw core.KindItem, query string) float64
 }
 
 func mapBrowseSort(sortBy core.SortOrder, desc bool) string {
+	if _, ok := core.ShuffleSortSeed(string(sortBy)); ok {
+		return string(sortBy)
+	}
 	if sortBy.IsLastViewed() {
 		sortBy = core.SortLastViewed
 	}

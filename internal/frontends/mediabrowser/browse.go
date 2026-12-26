@@ -1897,8 +1897,13 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 			r = withBrowseMemo(r.WithContext(i.host.Experience.NoProviderWait(r.Context())))
 		}
 		random := !countOnly && sortByRandom(r) && q.Limit > 0
-		if random && !i.pluginView(r, v, parent[0]) {
-			// Catalogue libraries shuffle the whole library in SQL. The
+		shuffles := random && !i.pluginView(r, v, parent[0])
+		if random && !shuffles {
+			shuffler, ok := i.host.Experience.(frontend.LibraryShuffler)
+			shuffles = ok && shuffler.ShufflesLibrary(r.Context(), ids.Decimal(id))
+		}
+		if shuffles {
+			// These libraries shuffle the whole library in SQL. The
 			// scope keeps one seed while the app pages through it; a new
 			// first page draws a new one.
 			pq.Sort = frontend.SortRandom
@@ -1911,7 +1916,7 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 			ctx = frontend.WithPluginLibraryOpen(ctx)
 		}
 		if random {
-			// Plugin libraries use a bounded random window. The reply
+			// Plugin collections use a bounded random window. The reply
 			// still reports the offset the app requested.
 			probe := q
 			probe.Sort, probe.Desc, probe.Limit = "", false, 1

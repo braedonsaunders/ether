@@ -661,6 +661,7 @@
 {"name":"plugin_items_released_ascending","table":"plugin_items","def":"ON plugin_items USING btree (library_id, released, item_ref)"},
 {"name":"plugin_items_search_title","table":"plugin_items","def":"ON plugin_items USING btree (library_id, sort_title)"},
 {"name":"plugin_items_search_tsv","table":"plugin_items","def":"ON plugin_items USING gin (search_tsv)"},
+{"name":"plugin_items_shuffle_order","table":"plugin_items","def":"ON plugin_items USING btree (library_id, (((((seq % (2147483647)::bigint) * 1103515245) + ((seq / 2147483647) * 48271)) % (2147483647)::bigint)), seq)"},
 {"name":"plugin_items_title_ascending","table":"plugin_items","def":"ON plugin_items USING btree (library_id, sort_title, item_ref) WHERE (length(level) \u003e= 0)"},
 {"name":"plugin_items_title_descending","table":"plugin_items","def":"ON plugin_items USING btree (library_id, sort_title DESC, item_ref)"},
 {"name":"plugin_items_track_order_asc","table":"plugin_items","def":"ON plugin_items USING btree (library_id, track_order, item_ref)"},

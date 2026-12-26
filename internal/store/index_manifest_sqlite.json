@@ -635,6 +635,7 @@
 {"name":"plugin_items_rating","table":"plugin_items","def":"ON plugin_items(library_id, rating DESC, item_ref)"},
 {"name":"plugin_items_recording","table":"plugin_items","def":"ON plugin_items(library_id, recording) WHERE recording \u003c\u003e ''"},
 {"name":"plugin_items_released","table":"plugin_items","def":"ON plugin_items(library_id, released DESC, item_ref)"},
+{"name":"plugin_items_shuffle_order","table":"plugin_items","def":"ON plugin_items (library_id,(((seq%2147483647)*1103515245+(seq/2147483647)*48271)%2147483647),seq)"},
 {"name":"plugin_items_title_ascending","table":"plugin_items","def":"ON plugin_items(library_id, sort_title, item_ref)"},
 {"name":"plugin_items_track_order_asc","table":"plugin_items","def":"ON plugin_items(library_id,track_order asc,item_ref asc)"},
 {"name":"plugin_items_union_added_asc","table":"plugin_items","def":"ON plugin_items(library_id,(NULLIF(added_at,0)) ASC,(9005000000000000 + seq))"},
