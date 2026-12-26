@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -71,14 +70,10 @@ type Replaced struct {
 // errStillStays is still's answer when something keeps the item. What, the removal's result says.
 var errStillStays = errors.New("debrid: something keeps the replaced copy")
 
-// besideVideo are the files that come with a video and are none. Anything else may be one.
-var besideVideo = map[string]bool{".srt": true, ".ass": true, ".ssa": true, ".sub": true, ".idx": true, ".sup": true, ".vtt": true, ".smi": true,
-	".nfo": true, ".txt": true, ".jpg": true, ".jpeg": true, ".png": true, ".sfv": true, ".md5": true, ".url": true}
-
 // covers reports that every one of an item's files that may be a video was replaced.
 func (i ReplacedItem) covers(files []KeepFile) bool {
 	return len(files) > 0 && !slices.ContainsFunc(files, func(f KeepFile) bool {
-		return !besideVideo[strings.ToLower(path.Ext(f.Path))] && !slices.ContainsFunc(i.Files, func(was KeepFile) bool { return was.Path == f.Path && was.Size == f.Size })
+		return !besideVideo(f.Path) && !slices.ContainsFunc(i.Files, func(was KeepFile) bool { return was.Path == f.Path && was.Size == f.Size })
 	})
 }
 

@@ -352,8 +352,8 @@ func TestRestoreOutcomes(t *testing.T) {
 			adds int
 		}{
 			{"finished", func() {}, RestoreAdded, 1},
-			{"no main video", func() { r.files = []string{"a.iso", "readme.txt"} }, RestoreAdded, 1},
-			{"no main video, one archive", func() { r.files, r.archive = []string{"a.iso", "readme.txt"}, true }, RestoreAdded, 1},
+			{"no main video", func() { r.files = []string{"a.iso", "b.iso", "readme.txt"} }, RestoreAdded, 1},
+			{"no main video, one archive", func() { r.files, r.archive = []string{"a.iso", "b.iso", "readme.txt"}, true }, RestoreAdded, 1},
 			{"one zip of the provider's", func() { r.files, r.zipped = []string{"a.zip"}, true }, RestoreAdded, 1},
 			{"not finished", func() { r.uncached = true }, RestoreUnfinished, 1},
 			{"no such item afterwards", func() { r.hide = true }, RestoreUnclear, 1},
@@ -374,7 +374,7 @@ func TestRestoreOutcomes(t *testing.T) {
 					t.Errorf("again %s, %d adds", again, r.adds)
 				}
 				if r.kind == config.DebridRealDebrid && strings.HasPrefix(tc.name, "no main video") && r.items[0].selected != "1,2" {
-					t.Errorf("selected %q, want every file", r.items[0].selected)
+					t.Errorf("selected %q, want both images", r.items[0].selected)
 				}
 				run.Close()
 				r.Service.Close()
@@ -938,7 +938,7 @@ func TestRestoreRefusals(t *testing.T) {
 
 // A Play or a cancel exactly between the add and the file selection leaves
 // the row open, and the next run, after a restart too, chooses the files of
-// that same item: every file where there is no main video.
+// that same item: every file that is content where there is no main video.
 func TestRestoreSelectsLater(t *testing.T) {
 	for _, stop := range []string{"play", "cancel"} {
 		for _, restart := range []bool{false, true} {
@@ -947,7 +947,7 @@ func TestRestoreSelectsLater(t *testing.T) {
 					r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
 					want := "1"
 					if whole {
-						r.files, want = []string{"a.iso", "readme.txt"}, "1,2"
+						r.files, want = []string{"a.iso", "b.iso", "readme.txt"}, "1,2"
 					}
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1356,7 +1356,7 @@ func TestRestoreTakenByPlay(t *testing.T) {
 // them, at the first selection and at a later one.
 func TestRestoreBlockedFolder(t *testing.T) {
 	for name, files := range map[string][]string{
-		"no main video": {"a.iso", "readme.txt"},
+		"no main video": {"a.iso", "b.iso", "readme.txt"},
 		"a pack":        {"Show.S01E01.mkv", "Show.S01E02.mkv", "Show.S01E03.mkv"},
 	} {
 		for _, other := range []bool{false, true} { // one of the others alone is refused
@@ -1385,7 +1385,7 @@ func TestRestoreBlockedFolder(t *testing.T) {
 // told stays present.
 func TestRestoreInPart(t *testing.T) {
 	pack := []string{"Show.S01E01.mkv", "Show.S01E02.mkv", "Show.S01E03.mkv", "Show.nfo", "Sample/show-sample.mkv"}
-	folder := []string{"a.iso", "readme.txt"}
+	folder := []string{"a.iso", "b.iso", "readme.txt"}
 	unread := func(row string) (int, string) {
 		return 200, strings.Replace(row, `"files":[`, `"files":[null,`, 1)
 	}
@@ -1400,7 +1400,8 @@ func TestRestoreInPart(t *testing.T) {
 		{"every file", pack, []string{"1,2,3,4,5"}, nil, RestorePresent},
 		{"one episode", pack, []string{"1"}, nil, RestorePartial},
 		{"one episode less", pack, []string{"1,3,4,5"}, nil, RestorePartial},
-		{"no main video, whole", folder, []string{"1,2"}, nil, RestorePresent},
+		{"no main video, whole", folder, []string{"1,2,3"}, nil, RestorePresent},
+		{"no main video, without its text", folder, []string{"1,2"}, nil, RestorePresent},
 		{"no main video, one file", folder, []string{"1"}, nil, RestorePartial},
 		{"no selection said", pack, []string{""}, nil, RestorePresent},
 		{"files not readable", pack, []string{"1"}, unread, RestorePresent},
@@ -1601,14 +1602,129 @@ func TestRestoreUnknownStateOfAQueuedItem(t *testing.T) {
 	}
 }
 
-// Without a main video the item is wanted whole, but only of a list that is complete.
+// restoredTorrents says for every kind of torrent which files a restore asks
+// Real-Debrid for: with a main video its videos but extras, otherwise all but
+// text, subtitles, checksums, links and programs. "" is none.
+var restoredTorrents = []struct {
+	name    string
+	release string
+	files   []string // the first is the largest
+	want    string
+}{
+	{"film", "Film.2011.1080p", []string{"Film.mkv", "Film.srt", "Film.nfo", "cover.jpg", "codec.exe", "Sample/film-sample.mkv"}, "1"},
+	{"season", "Show.S01.1080p", []string{"Show.S01E01.mkv", "Show.S01E02.mkv", "Show.nfo", "Sample/show-sample.mkv"}, "1,2"},
+	{"album", "Band - Album", []string{"01.flac", "02.flac", "Album.cue", "cover.jpg", "Album.NFO", "info.txt", "Album.sfv", "Album.md5", "site.url"}, "1,2,3,4"},
+	{"books", "Books", []string{"a.epub", "b.pdf", "read me.txt"}, "1,2"},
+	{"pictures", "Pictures", []string{"a.jpg", "b.png", "c.jpeg", "about.txt"}, "1,2,3"},
+	{"program", "Program", []string{"data.bin", "setup.exe", "run.bat", "readme.txt"}, "1"},
+	{"no main video but samples", "Film.2011.1080p", []string{"Sample/film-sample.mkv", "Sample/film-sample-2.mkv", "Film.nfo"}, "1,2"},
+	{"disc folder", "Film.2011.COMPLETE.BLURAY", []string{"BDMV/STREAM/00000.m2ts", "BDMV/index.bdmv", "BDMV/MovieObject.bdmv", "BDMV/PLAYLIST/00000.mpls", "BDMV/CLIPINF/00000.clpi",
+		"BDMV/BDJO/00000.bdjo", "BDMV/JAR/00000.jar", "BDMV/META/DL/cover.jpg", "CERTIFICATE/id.bdmv", "Film.nfo", "player.exe", "BDMV/JAR/setup.exe", "JAR/Film/BDMV/tools/player.exe"}, "1,2,3,4,5,6,7,8,9"},
+	{"CD image", "Program", []string{"Disc.img", "Disc.ccd", "Disc.sub", "Disc.cue", "Disc.nfo"}, "1,2,3,4"},
+	{"disc images", "Film.2011.COMPLETE.BLURAY", []string{"Disc1.iso", "Disc2.iso", "Film.nfo"}, "1,2"},
+	{"only text and programs", "Notes", []string{"notes.txt", "setup.exe", "notes.nfo"}, ""},
+	{"only subtitles", "Film.2011.Subs", []string{"Film.srt", "Film.ass", "Film.idx"}, ""},
+}
+
+// The first selection, a later one and what counts as there only in part all
+// go by the same files.
+func TestRestoredFiles(t *testing.T) {
+	for _, tc := range restoredTorrents {
+		for _, later := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/later %t", tc.name, later), func(t *testing.T) {
+				r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
+				r.files = tc.files
+				if later {
+					r.converting = true
+					run := r.mustBegin()
+					if got, _, stop := run.Restore(restoreHash, tc.release, true); got != RestoreChoosing || stop != nil {
+						t.Fatal(got, stop)
+					}
+					run.Close()
+					flushClaims(t, r.claims)
+					r.converting = false
+				}
+				want, selections, why := RestoreAdded, 1, error(nil)
+				if tc.want == "" {
+					want, selections, why = RestoreNoFiles, 0, errRestoreNoFiles
+				}
+				run := r.mustBegin()
+				got, reason, stop := run.Restore(restoreHash, tc.release, true)
+				run.Close()
+				if got != want || !errors.Is(reason, why) || stop != nil || got.OpenAfter(stop) || r.adds != 1 || r.selections != selections || r.items[0].selected != tc.want || r.deletes != 0 {
+					t.Fatalf("%s %v %v, %d adds, %d selections of %q, %d deletes; want %s of %q", got, reason, stop, r.adds, r.selections, r.items[0].selected, r.deletes, want, tc.want)
+				}
+			})
+		}
+		t.Run(tc.name+"/in part", func(t *testing.T) {
+			r := newRestoreRig(t, store.OpenTest(t), config.DebridRealDebrid)
+			r.files = tc.files
+			ids := strings.Split(tc.want, ",")
+			for selected, want := range map[string]RestoreOutcome{cmp.Or(tc.want, "1"): RestorePresent, strings.Join(ids[1:], ","): RestorePartial} {
+				if selected == "" {
+					continue
+				}
+				r.items = []*restoredItem{{id: "900", hash: restoreHash, state: r.word(true), selected: selected}}
+				run := r.mustBegin()
+				if got, reason, stop := run.Restore(restoreHash, tc.release, true); got != want || stop != nil || r.adds != 0 {
+					t.Errorf("with %q: %s %v %v, want %s", selected, got, reason, stop, want)
+				}
+				run.Close()
+			}
+		})
+	}
+}
+
+// Without a file to choose the item stays on Real-Debrid and is not added a
+// second time, whoever asks again. A service whose items hold the whole
+// torrent restores it as any other.
+func TestRestoreNothingToChoose(t *testing.T) {
+	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
+		r.files = []string{"notes.txt", "setup.exe"}
+		first, again, why := RestoreAdded, RestorePresent, error(nil)
+		if r.kind == config.DebridRealDebrid {
+			first, again, why = RestoreNoFiles, RestoreNoFiles, errRestoreNoFiles
+		}
+		run := r.mustBegin()
+		for range 2 {
+			if got, reason, stop := run.Restore(restoreHash, "name", true); got != first || reason != why || stop != nil || r.adds != 1 {
+				t.Fatalf("%s %v %v, %d adds", got, reason, stop, r.adds)
+			}
+		}
+		run.Close()
+		flushClaims(t, r.claims)
+		for _, restart := range []bool{false, true} {
+			if restart {
+				r.Service.Close()
+				r.start()
+			}
+			next := r.mustBegin()
+			got, reason, stop := next.Restore(restoreHash, "name", true)
+			next.Close()
+			if got != again || reason != why || stop != nil || got.OpenAfter(stop) || r.adds != 1 || next.Sent() != 0 || next.Selected() != 0 || r.selections != 0 || r.deletes != 0 || len(r.items) != 1 {
+				t.Fatalf("restart %t: %s %v %v, %d adds, %d selections, %d deletes", restart, got, reason, stop, r.adds, r.selections, r.deletes)
+			}
+		}
+	})
+}
+
+// Of a list that is not complete nobody can say what is content. Only where
+// files are selected can there be none to choose.
 func TestRestoreChoosesOfAWholeList(t *testing.T) {
 	files := []File{{ID: "1", Path: "a.iso"}, {ID: "2"}}
-	for _, err := range []error{errNoVideo, fmt.Errorf("x: %w", ErrFilesIncomplete)} {
-		ticket := &keepTicket{}
-		f, got := ticket.chooseRestored(func([]File) (File, error) { return File{}, err })(files)
-		if whole := err == errNoVideo; ticket.wantsEveryFile() != whole || (got == nil) != whole || whole != (f.ID == "1") {
-			t.Errorf("%v: %+v %v, every file %t", err, f, got, ticket.wantsEveryFile())
+	for _, kind := range restoreKinds {
+		for _, err := range []error{errNoVideo, fmt.Errorf("x: %w", ErrFilesIncomplete)} {
+			ticket := &keepTicket{}
+			f, got := ticket.chooseRestored(kind, func([]File) (File, error) { return File{}, err })(files)
+			whole := err == errNoVideo
+			if (got == nil) != whole || whole != (f.ID == "1") || (ticket.restoredSelection() != "") != (whole && keepSelects(kind)) {
+				t.Errorf("%s, %v: %+v %v, selects %q", kind, err, f, got, ticket.restoredSelection())
+			}
+		}
+		text := []File{{ID: "1", Path: "a.txt"}}
+		f, err := (&keepTicket{}).chooseRestored(kind, func([]File) (File, error) { return File{}, errNoVideo })(text)
+		if keepSelects(kind) != errors.Is(err, errRestoreNoFiles) || !keepSelects(kind) && (err != nil || f.ID != "1") {
+			t.Errorf("%s, only text: %+v %v", kind, f, err)
 		}
 	}
 }
@@ -2090,7 +2206,7 @@ func TestRestoreUnsent(t *testing.T) {
 		errKeepLookupAccount errKeepLookupID errKeepNoFile errKeepNoSelection errKeepNotChosen errKeepOtherShow errKeepNotQueued errKeepSelectCap
 		errKeepSelectOwner errKeepSelectionDownloadOff errLinkExpired errLinkMoved errListNotCounted
 		errMalformedProviderLink errMissingContentRange errNoUsableNonVideo errNoVideo errOtherItem errRDGoneListed
-		errRDNoLink errRemovalKept errRemovalQuery errRestoreChoice errRestoreConverting errRestoreFailed
+		errRDNoLink errRemovalKept errRemovalQuery errRestoreChoice errRestoreConverting errRestoreFailed errRestoreNoFiles
 		errRestoreNotOurs errRestoreUnfinished errRunCancelled errSelectionMismatch errSpeedDialBusy
 		errKeepDead errKeepLeftover errKeepCacheUnread errCloudCache errRemovalTouched errTrialUnread errKeepReadSlow ErrKeepRequestsSpent errServerAsked errServerStillFails
 		errStillStays

@@ -290,7 +290,7 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 	files := rdFiles(info)
 	choose := func(files []File) (File, error) { return keepChooser(q.Picked)(files, q.Release, q.Title) }
 	if q.run != nil {
-		choose = t.chooseRestored(choose)
+		choose = t.chooseRestored(kind, choose)
 	}
 	chosen, err := choose(files)
 	if err != nil {
@@ -308,12 +308,9 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 		}
 		return err
 	}
-	if t.wantsEveryFile() {
-		return e.withCooldown(send(rdEveryFile(files)))
-	}
 	if q.run != nil {
 		// A restore puts the item back, which one file of it is not.
-		return e.withCooldown(send(rdSelection(files, chosen)))
+		return e.withCooldown(send(t.restoredSelection()))
 	}
 	// A recorded pack attempt leaves only the chosen file to try.
 	if ids := rdSelection(files, chosen); q.SelectCount == 0 && ids != chosen.ID {

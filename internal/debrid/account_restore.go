@@ -23,8 +23,9 @@ import (
 // stored before the request leaves, so a run after a crash knows of it.
 //
 // With a main video an item is selected as Keep selects it. Without one,
-// Real-Debrid is asked for every file, and may then deliver some of them as
-// one archive; AllDebrid and TorBox always hold the whole torrent.
+// Real-Debrid is asked for every file that is content (restoredFiles), and may
+// then deliver some of them as one archive; AllDebrid and TorBox always hold
+// the whole torrent.
 
 // RestoreOutcome is what one row of a restore came to.
 type RestoreOutcome string
@@ -48,6 +49,9 @@ const (
 	// RestoreChoosing: a restore added the item, and no choice of its files
 	// was accepted yet. It is never final: the next run goes on with it.
 	RestoreChoosing RestoreOutcome = "files still to be chosen"
+	// RestoreNoFiles: a restore added the item, and none of its files is
+	// content. No file is selected, and the item stays there and waits.
+	RestoreNoFiles RestoreOutcome = "no files to choose"
 	// RestoreFailed: the account holds the hash as a failed item.
 	RestoreFailed RestoreOutcome = "failed"
 	// RestoreAdded: the item answers to the hash and is finished.
@@ -240,6 +244,7 @@ var (
 	errRestoreSentLately = errors.New("debrid: the torrent was sent shortly before, and the listing may be too early to show it")
 	errRestoreConverting = errors.New("debrid: the provider still reads the torrent, so its files cannot be chosen yet")
 	errRestoreChoice     = errors.New("debrid: the choice of the item's files was not taken yet")
+	errRestoreNoFiles    = errors.New("debrid: the torrent has only files that a restore leaves out, such as text, subtitles or programs, so none was chosen")
 	errRestoreTaken      = fmt.Errorf("debrid: a Play took the torrent over before the restore sent it: %w", core.ErrWaitingForSlot)
 	errRestoreRecord     = errors.New("debrid: the add could not be recorded, so it was not sent")
 )
@@ -914,6 +919,8 @@ func (r *AccountRestore) judge(row ObservedItem, name string, sent, selected boo
 		return RestoreWaiting, cmp.Or(err, errRestoreNotOurs)
 	case known && state == ObservedAwaitSelection && errors.Is(err, ErrRestorePrivate):
 		return RestoreWaiting, ErrRestorePrivate
+	case known && state == ObservedAwaitSelection && errors.Is(err, errRestoreNoFiles):
+		return RestoreNoFiles, errRestoreNoFiles
 	case known && state == ObservedAwaitSelection && !errors.Is(err, ErrBlockedFile) && (unsent || err == nil || passing(err) || restoreStops(err) || r.stopped() != nil):
 		return RestoreChoosing, cmp.Or(err, errRestoreChoice)
 	case known && got.converting && unsent:
@@ -1056,33 +1063,61 @@ func restoresAccount(ctx context.Context, a *claimAttempt) bool {
 	return t != nil && t.purpose == purposeAccountRestore
 }
 
-// chooseRestored is choose, except that an item without a main video is
-// wanted whole. Of a list that is not complete nobody can say that.
-func (t *keepTicket) chooseRestored(choose func([]File) (File, error)) func([]File) (File, error) {
+// restoredFiles is what a restore asks Real-Debrid for: with a main video what
+// Keep selects, and otherwise every file but those that are no content. chosen
+// is the main video, or the first of them. errRestoreNoFiles: there is none.
+// Of a list that is not complete nobody can say.
+func restoredFiles(files []File, choose func([]File) (File, error)) (chosen File, ids string, err error) {
+	if chosen, err = choose(files); err == nil {
+		return chosen, rdSelection(files, chosen), nil
+	}
+	if len(files) == 0 || errors.Is(err, ErrFilesIncomplete) {
+		return chosen, "", err
+	}
+	var content []string
+	for _, f := range files {
+		if noContent(f.Path) {
+			continue
+		}
+		if len(content) == 0 {
+			chosen = f
+		}
+		content = append(content, f.ID)
+	}
+	if len(content) == 0 {
+		return File{}, "", fmt.Errorf("%w: %w", errRestoreNoFiles, core.ErrWrongContent) // about the torrent, not the account
+	}
+	return chosen, strings.Join(content, ","), nil
+}
+
+// chooseRestored is choose for a restore. Where files are selected it notes
+// which (restoredSelection). Elsewhere an item always holds its whole torrent,
+// so any file of a complete list will do.
+func (t *keepTicket) chooseRestored(kind string, choose func([]File) (File, error)) func([]File) (File, error) {
 	return func(files []File) (File, error) {
-		f, err := choose(files)
-		if err == nil || len(files) == 0 || errors.Is(err, ErrFilesIncomplete) {
-			return f, err
-		}
-		t.mu.Lock()
-		t.everyFile = true
-		t.mu.Unlock()
-		for _, f := range files {
-			if f.selected {
-				return f, nil
+		if !keepSelects(kind) {
+			f, err := choose(files)
+			if err == nil || len(files) == 0 || errors.Is(err, ErrFilesIncomplete) {
+				return f, err
 			}
+			return files[0], nil
 		}
-		return files[0], nil
+		chosen, ids, err := restoredFiles(files, choose)
+		t.mu.Lock()
+		t.restored = ids
+		t.mu.Unlock()
+		return chosen, err
 	}
 }
 
-func (t *keepTicket) wantsEveryFile() bool {
+// restoredSelection is the choice chooseRestored noted, "" for any other add.
+func (t *keepTicket) restoredSelection() string {
 	if t == nil {
-		return false
+		return ""
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.everyFile
+	return t.restored
 }
 
 // inPart reports a finished Real-Debrid item of which a file is not selected
@@ -1092,20 +1127,11 @@ func inPart(files []File, hash, name string) bool {
 	if !slices.ContainsFunc(files, func(f File) bool { return f.selected }) {
 		return false
 	}
-	wanted := rdEveryFile(files)
-	if chosen, err := KeepChoose(files, core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: name}, nil); err == nil {
-		wanted = rdSelection(files, chosen)
-	}
+	_, wanted, err := restoredFiles(files, func(files []File) (File, error) {
+		return KeepChoose(files, core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: name}, nil)
+	})
 	ids := strings.Split(wanted, ",")
-	return slices.ContainsFunc(files, func(f File) bool { return !f.selected && slices.Contains(ids, f.ID) })
-}
-
-func rdEveryFile(files []File) string {
-	ids := make([]string, len(files))
-	for i, f := range files {
-		ids[i] = f.ID
-	}
-	return strings.Join(ids, ",")
+	return err == nil && slices.ContainsFunc(files, func(f File) bool { return !f.selected && slices.Contains(ids, f.ID) })
 }
 
 // sendStored is send for the account restore: the row is stored, with the

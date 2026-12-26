@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1022,10 +1023,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			}
 			return nil, err
 		}
-		selection := rdSelection(rdFiles(info), chosen)
-		if keepTicketOf(ctx).wantsEveryFile() {
-			selection = rdEveryFile(rdFiles(info))
-		}
+		selection := cmp.Or(keepTicketOf(ctx).restoredSelection(), rdSelection(rdFiles(info), chosen))
 		selectFiles := func(ids string) error {
 			var reply apiReply
 			err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/selectFiles/" + url.PathEscape(id), form: url.Values{"files": {ids}}, reply: &reply}, nil)

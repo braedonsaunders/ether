@@ -230,6 +230,7 @@ var keepPreSendSentinels = []struct {
 	{"errRestoreChoice", errRestoreChoice, KeepPreSendUnnamed},
 	{"errRestoreConverting", errRestoreConverting, KeepPreSendUnnamed},
 	{"errRestoreFailed", errRestoreFailed, KeepPreSendUnnamed},
+	{"errRestoreNoFiles", errRestoreNoFiles, KeepPreSendUnnamed},
 	{"errRestoreNotOurs", errRestoreNotOurs, KeepPreSendUnnamed},
 	{"errRestoreRecord", errRestoreRecord, KeepPreSendUnnamed},
 	{"errRestoreSentLately", errRestoreSentLately, KeepPreSendUnnamed},

@@ -2152,7 +2152,7 @@ for about four hours.
 
 An outcome is `pending`, `added`, `present`, `unfinished`, `unavailable`,
 `partial`, `refused`, `private`, `failed`, `unclear`, `waiting for its files`,
-`files still to be chosen`, `added, not read yet`, `asked, not clear yet` or
+`files still to be chosen`, `no files to choose`, `added, not read yet`, `asked, not clear yet` or
 `not there any more`. Show one you do not know as it is. A row that a restore added is
 not added again: when the item it was to go on with was taken away meanwhile, the row
 ends with `not there any more`. An answer about the account (a limit, a login, no room)
@@ -2162,7 +2162,15 @@ it is not there. `unclear` means that an add was sent and its answer never came.
 again only once a later list of the account shows the torrent missing. `partial`, also
 as an `action`, means that the account holds the torrent finished, but with only part of
 its files. Nothing is sent for it, since Real-Debrid takes no second choice of files: remove
-the item there, then restore it.
+the item there, then restore it. The plan goes by the size alone, so it can also say
+`partial` when all that is missing is a file that a restore leaves out.
+
+On Real-Debrid a restore chooses the files. When there is a main video these are the
+videos without samples and extras. Otherwise it is every file except text, NFO,
+subtitle, checksum, link and program files. A `.sub` file is chosen all the same, since it
+may belong to a CD image, and so is a `.jar` file in a Blu-ray folder's `BDMV/JAR`. When
+that leaves nothing, the outcome is `no files to choose`: the item stays on the account,
+waiting for its files, and is not added again.
 
 **After a restart** the plan and the restore are gone and the backups are still
 there. `GET restore` says `interrupted` when a restore was under way, until the

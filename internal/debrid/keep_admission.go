@@ -356,7 +356,7 @@ type keepTicket struct {
 	// lastLook asks again, once the add's claim (its id) is stored; an
 	// account restore only.
 	lastLook   func(ctx context.Context, claim string) error
-	everyFile  bool         // the restored item has no main video: every file is wanted
+	restored   string       // the files an account restore selects (chooseRestored)
 	slot       int          // the one add: free, held or spent (keepSlot*)
 	selects    int          // selection requests on the created item
 	resumeItem string       // exact item proved by ResumeKeepSelection, with the add slot spent
@@ -682,7 +682,7 @@ func (s *Service) acquireForKeep(ctx context.Context, providerID string, req Kee
 	}
 	choose := func(files []File) (File, error) { return keepChooser(req.Picked)(files, rel, req.Title) }
 	if req.run != nil {
-		choose = t.chooseRestored(choose)
+		choose = t.chooseRestored(e.config().Kind, choose)
 		t.lastLook = func(ctx context.Context, claim string) error { return req.run.lastLook(ctx, hash, claim) }
 	}
 	p, err := s.acquireOn(hintedAdd(ctx, req.Hinted), e, base, choose, download, false)
