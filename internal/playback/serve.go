@@ -608,9 +608,26 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				m.emitSessionFailed(s, nil, "delivery", rerr)
 				return rerr
 			}
+			refused := errors.Is(rerr, debrid.ErrRateLimited) && !core.SourceRetryAt(rerr).IsZero()
+			if refused {
+				refusals.since = g.refused(srcpos, m.now())
+			}
+			refusals.limit = maxRefusalWait
+			if s.mediaBytes.Load() == 0 {
+				// The player has no buffer yet, and somebody looks at a spinner.
+				refusals.limit = core.PlayerRefusalWait
+			}
+			wait, waits := refusals.allows(m.now(), rerr)
 			boundedDirect := false
 			if retry, ok := g.src.(core.DirectPlayRetrier); ok && errors.Is(rerr, core.ErrSourceUnavailable) && !permanentSourceFailure(rerr) {
-				if !errors.Is(rerr, debrid.ErrProviderMediaRefused) && retry.RetryDirectPlay() {
+				if retries := retry.RetryDirectPlay(); retries && waits && wait <= refusalRest && refusals.tries == 0 {
+					// The refusal is over by the time it is read here. One that comes
+					// again goes the way of the others, with the look for another copy.
+					if m.outlast(ctx, s, g, &refusals, wait) {
+						continue
+					}
+					return errEndResponse
+				} else if !errors.Is(rerr, debrid.ErrProviderMediaRefused) && !refused && retries {
 					// Keep coordinates for a brief interruption, but arm the
 					// bounded recovery even if the client never retries.
 					m.log.WarnContext(ctx, "temporary direct-play read failure; retaining source for range retry", "session", s.id, "release", g.releaseID(), "offset", srcpos, "err", rerr)
@@ -623,15 +640,6 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			if errors.Is(rerr, debrid.ErrProviderMediaRefused) {
 				boundedDirect = true
 			}
-			if errors.Is(rerr, debrid.ErrRateLimited) {
-				refusals.since = g.refused(srcpos, m.now())
-			}
-			refusals.limit = maxRefusalWait
-			if s.mediaBytes.Load() == 0 {
-				// The player has no buffer yet, and somebody looks at a spinner.
-				refusals.limit = core.PlayerRefusalWait
-			}
-			wait, waits := refusals.allows(m.now(), rerr)
 			if waits && !g.looksForAnother(m.now()) {
 				m.noteRefusalWait(s, g, rerr, wait)
 				if m.outlast(ctx, s, g, &refusals, wait) {

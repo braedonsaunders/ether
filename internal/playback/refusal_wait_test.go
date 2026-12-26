@@ -259,6 +259,40 @@ func TestRefusalOfADroppedPlaceIsOver(t *testing.T) {
 	}
 }
 
+// The time that was named is over when the refusal is read: the film asks again.
+func TestRefusalThatIsOverAlready(t *testing.T) {
+	c := newRefusal(t, 1, 1, -time.Second)
+	c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionDirectPlay})
+	c.g.src = overRefusal{c.g.src.(refusingSource)}
+	var body bytes.Buffer
+	if err := c.h.m.streamClient(t.Context(), &body, c.s, 110_000, 90_000); err != nil || body.Len() != 90_000 || !c.alive() {
+		t.Fatalf("%d bytes, %v, alive=%v", body.Len(), err, c.alive())
+	}
+}
+
+// Another copy is there: the film changes over, however the refusal names its time.
+func TestRefusalWithRetryChangesOver(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		times int32
+		wait  time.Duration
+	}{{"30 seconds", 1, 30 * time.Second}, {"always over already", 1000, -time.Second}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newRefusal(t, 2, tc.times, tc.wait)
+			c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionDirectPlay})
+			c.g.src = overRefusal{c.g.src.(refusingSource)}
+			err := c.h.m.streamClient(t.Context(), io.Discard, c.s, 110_000, 90_000)
+			if !errors.Is(err, errEndResponse) || c.s.current() == c.g || !c.alive() || c.refused.Load() > 2 {
+				t.Fatalf("%v, changed over=%v, alive=%v, refused %d times", err, c.s.current() != c.g, c.alive(), c.refused.Load())
+			}
+		})
+	}
+}
+
+type overRefusal struct{ refusingSource }
+
+func (overRefusal) RetryDirectPlay() bool { return true }
+
 // Nothing of the film has been delivered: a refusal without a time ends it at once.
 func TestRefusalBeforeTheFirstPicture(t *testing.T) {
 	c := newRefusal(t, 1, 1, 30*time.Second)
