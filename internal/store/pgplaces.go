@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -102,15 +103,12 @@ func (l *pgPlace) free() { l.once.Do(func() { <-l.places.slots }) }
 // failed ends a place whose connection was never opened. When the attempt ran out of time
 // the server may still be starting a process for it, but not when nobody took the call: a
 // machine that is off or out of reach would otherwise fill every place with nothing.
-func (l *pgPlace) failed(ctx context.Context, err error) {
-	var call *net.OpError
-	var name *net.DNSError
-	if errors.As(err, &call) && call.Op == "dial" || errors.As(err, &name) {
-		l.free()
-		return
-	}
+//
+// The error can't tell: pgx replaces it when the time is up, and joins those of several
+// addresses.
+func (l *pgPlace) failed(ctx context.Context, reached bool, err error) {
 	var answer *pgconn.PgError
-	if !errors.As(err, &answer) && (ctx.Err() != nil || pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded)) {
+	if reached && !errors.As(err, &answer) && (ctx.Err() != nil || pgconn.Timeout(err) || errors.Is(err, context.DeadlineExceeded)) {
 		l.places.watch.hold(l, 0)
 		return
 	}
@@ -360,6 +358,21 @@ func pgBackends(ctx context.Context, conn *pgx.Conn) (map[uint32]bool, error) {
 	return alive, rows.Err()
 }
 
+type pgCallKey struct{}
+
+// notePGCalls marks the attempt in ctx when a server takes a call of it.
+func notePGCalls(dial pgconn.DialFunc) pgconn.DialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err == nil {
+			if taken, ok := ctx.Value(pgCallKey{}).(*atomic.Bool); ok {
+				taken.Store(true)
+			}
+		}
+		return conn, err
+	}
+}
+
 func pgRefused(err error) bool {
 	var pe *pgconn.PgError
 	return errors.As(err, &pe) && pe.Code == "53300"
@@ -368,10 +381,10 @@ func pgRefused(err error) bool {
 // connect opens a connection, and waits for its turn when the server has no room for one
 // more: other programs, or another Ether server, may be about to leave. Only one of a pool
 // tries again at a time.
-func (p *pgPlaces) connect(ctx context.Context, open func(context.Context) (*stdlib.Conn, error)) (*stdlib.Conn, error) {
-	conn, err := open(ctx)
+func (p *pgPlaces) connect(ctx context.Context, open func(context.Context) (*stdlib.Conn, bool, error)) (*stdlib.Conn, bool, error) {
+	conn, reached, err := open(ctx)
 	if !pgRefused(err) {
-		return conn, err
+		return conn, reached, err
 	}
 	p.watch.say("PostgreSQL has no room for another connection (max_connections); trying again", "pool", p.name, "error", err)
 	wait := ctx
@@ -383,17 +396,17 @@ func (p *pgPlaces) connect(ctx context.Context, open func(context.Context) (*std
 	select {
 	case p.turn <- struct{}{}:
 	case <-wait.Done():
-		return nil, err
+		return nil, true, err
 	}
 	defer func() { <-p.turn }()
 	for pause := 100 * time.Millisecond; ; pause = min(2*pause, 2*time.Second) {
 		select {
 		case <-time.After(pause):
 		case <-wait.Done():
-			return nil, err
+			return nil, true, err
 		}
-		if conn, err = open(ctx); !pgRefused(err) {
-			return conn, err
+		if conn, reached, err = open(ctx); !pgRefused(err) {
+			return conn, reached, err
 		}
 	}
 }

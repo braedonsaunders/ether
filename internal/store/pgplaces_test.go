@@ -266,6 +266,31 @@ func TestAConnectionsPlaceAlwaysComesBack(t *testing.T) {
 			t.Fatalf("%d places taken after %v", len(c.places.slots), err)
 		}
 	})
+	t.Run("refused at one address, silent at the next", func(t *testing.T) {
+		silent, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer silent.Close()
+		two := cfg.Copy()
+		two.Host, two.Fallbacks = "two.invalid", nil
+		two.LookupFunc = func(context.Context, string) ([]string, error) { return []string{"127.0.0.2", "127.0.0.3"}, nil }
+		calls := 0
+		two.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if calls++; calls == 1 {
+				return nil, &net.OpError{Op: "dial", Net: network, Err: errors.New("refused")}
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, silent.Addr().String())
+		}
+		c := newPGConnector(two, nil).limit(1, newPGWatch(cfg, nil))
+		defer c.places.watch.close()
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		if _, err := c.Connect(ctx); err == nil || calls != 2 || len(c.places.slots) != 1 {
+			t.Fatalf("%d places taken after %d calls: %v", len(c.places.slots), calls, err)
+		}
+		placesTaken(t, c, 0)
+	})
 	t.Run("out of time while it starts", func(t *testing.T) {
 		silent, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

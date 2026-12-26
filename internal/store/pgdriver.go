@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -56,6 +57,8 @@ type pgConnector struct {
 }
 
 func newPGConnector(cfg *pgx.ConnConfig, onClose func() error, opts ...stdlib.OptionOpenDB) *pgConnector {
+	cfg = cfg.Copy()
+	cfg.DialFunc = notePGCalls(cfg.DialFunc)
 	domain := fmt.Sprintf("postgres:%s:%d/%s", cfg.Host, cfg.Port, cfg.Database)
 	return &pgConnector{inner: stdlib.GetConnector(*cfg, opts...), onClose: onClose, domain: domain, name: cfg.RuntimeParams["application_name"]}
 }
@@ -68,17 +71,19 @@ func (c *pgConnector) limit(n int, watch *pgWatch) *pgConnector {
 	return c
 }
 
-func (c *pgConnector) open(ctx context.Context) (*stdlib.Conn, error) {
-	conn, err := c.inner.Connect(ctx)
+// open makes one attempt. reached tells that a server, any of those it tries, took the call.
+func (c *pgConnector) open(ctx context.Context) (_ *stdlib.Conn, reached bool, err error) {
+	var taken atomic.Bool
+	conn, err := c.inner.Connect(context.WithValue(ctx, pgCallKey{}, &taken))
 	if err != nil {
-		return nil, err
+		return nil, taken.Load(), err
 	}
-	return conn.(*stdlib.Conn), nil
+	return conn.(*stdlib.Conn), true, nil
 }
 
 func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if c.places == nil {
-		conn, err := c.open(ctx)
+		conn, _, err := c.open(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -88,9 +93,9 @@ func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := c.places.connect(ctx, c.open)
+	conn, reached, err := c.places.connect(ctx, c.open)
 	if err != nil {
-		place.failed(ctx, err)
+		place.failed(ctx, reached, err)
 		return nil, err
 	}
 	return &pgConn{inner: conn, domain: c.domain, place: place}, nil
