@@ -174,8 +174,20 @@ func TestTotalOfEpisodesBySeriesIsTheCountedOne(t *testing.T) {
 				for _, stmt := range seen.Statements() {
 					if strings.Contains(stmt.SQL, "series AS MATERIALIZED") {
 						grouped[name]++
+						for _, kind := range []string{"season", "episode"} {
+							if strings.Contains(stmt.SQL, "."+"type='"+kind+"'") && strings.Contains(stmt.SQL, " FROM series "+kind[:1]+" ") {
+								grouped[name+" "+kind]++
+							}
+						}
 					}
 				}
+			}
+		}
+	}
+	for _, name := range []string{"all", "gated episodes", "gated and files", "no TV-MA", "a label"} {
+		for _, kind := range []string{"season", "episode"} {
+			if grouped[name+" "+kind] == 0 {
+				t.Errorf("%s: no %s was counted by series: %v", name, kind, grouped)
 			}
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -63,6 +64,12 @@ func (c *Catalog) searchTotalSlot(ctx context.Context, query, policy string, cou
 		for _, arg := range source.args {
 			part(fmt.Sprintf("%T %v", arg, arg))
 		}
+	}
+	// The rules about a season name the second they were written in. How long a
+	// total holds is the minute's business (want).
+	now := c.now().Unix()
+	for _, second := range []int64{now, now - 1} {
+		policy = strings.ReplaceAll(policy, "="+strconv.FormatInt(second, 10), "=now")
 	}
 	part(policy)
 	part(responseexpiry.Partition(ctx))

@@ -42,7 +42,8 @@ func groupedBySeries(alias, show string) bool {
 	for _, rule := range childKeyRules(alias) {
 		show = strings.ReplaceAll(show, rule, "")
 	}
-	return !strings.Contains(show, alias+".key")
+	// Not the key of another table whose name ends like alias ("ce.key").
+	return !regexp.MustCompile(`\b` + alias + `\.key\b`).MatchString(show)
 }
 
 // readTotalByKind is the total of a search that asks for seasons or episodes: theirs by

@@ -110,3 +110,45 @@ func TestKeptTotalIsThatOfTheSameLists(t *testing.T) {
 		}
 	}
 }
+
+// The rules about a season name the second they are asked in. The total is the
+// same one three seconds later.
+func TestKeptTotalOfSeasonsOutlivesTheSecond(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("PostgreSQL looks at each season")
+	}
+	ctx := core.WithSearchLocalOnly(t.Context())
+	now := time.Date(2026, 6, 1, 12, 0, 10, 0, time.UTC)
+	c.SetNow(func() time.Time { return now })
+	aired := now.AddDate(-1, 0, 0)
+	if err := c.upsertMany(ctx, []core.Title{
+		{Key: core.ShowKey(1), Type: core.TypeShow, Title: "Harbour", Released: aired, LastAirDate: aired},
+		{Key: core.SeasonKey(1, 1), Type: core.TypeSeason, ShowKey: core.ShowKey(1), Season: 1, Title: "Harbour Season", Released: aired, ChildCount: 1},
+		{Key: core.EpisodeKey(1, 1, 1), Type: core.TypeEpisode, ShowKey: core.ShowKey(1), Season: 1, Episode: 1, Title: "Harbour Lights", Released: aired},
+	}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	read := func() (total, counts int) {
+		t.Helper()
+		stats, seen := store.WithQueryStats(ctx)
+		page, _, err := c.StoredRootSearchPage(stats, "harbour", []core.MediaType{core.TypeShow, core.TypeSeason, core.TypeEpisode},
+			[]core.Filter{{Type: core.TypeShow}, {Type: core.TypeSeason}, {Type: core.TypeEpisode}}, core.SearchPageOrder{}, 0, 5, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, stmt := range seen.Statements() {
+			if strings.Contains(stmt.SQL, "series AS MATERIALIZED") {
+				counts++
+			}
+		}
+		return page.Total, counts
+	}
+	if total, counts := read(); total != 3 || counts == 0 {
+		t.Fatalf("%d titles, counted %d times", total, counts)
+	}
+	now = now.Add(3 * time.Second)
+	if total, counts := read(); total != 3 || counts != 0 {
+		t.Fatalf("three seconds later: %d titles, counted %d times", total, counts)
+	}
+}
