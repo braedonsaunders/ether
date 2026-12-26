@@ -13,6 +13,32 @@ func IsSubtitleRead(ctx context.Context) bool {
 	return ctx.Value(subtitleReadKey{}) == true
 }
 
+type awaitedTextKey struct{}
+
+// WithAwaitedText marks the reads for the text of a place that a viewer has asked for.
+// He waits for it as he does for the picture, so it comes before all reading ahead.
+// Subtitles that are pictures are asked for in windows, and are awaited just so. Seek
+// previews are not: they give way to a film that plays.
+func WithAwaitedText(ctx context.Context) context.Context {
+	return context.WithValue(ctx, awaitedTextKey{}, true)
+}
+
+func IsAwaitedText(ctx context.Context) bool {
+	return ctx.Value(awaitedTextKey{}) == true || IsSubtitleWindowRead(ctx) || IsAwaitedTextRun(ctx)
+}
+
+type awaitedTextRunKey struct{}
+
+// WithAwaitedTextRun is WithAwaitedText for a response that reads the film from a place
+// on to pick the text out of it, some ten megabytes in a row.
+func WithAwaitedTextRun(ctx context.Context) context.Context {
+	return context.WithValue(ctx, awaitedTextRunKey{}, true)
+}
+
+func IsAwaitedTextRun(ctx context.Context) bool {
+	return ctx.Value(awaitedTextRunKey{}) == true
+}
+
 // SubtitleWindowRangeSize bounds each transport subtitle probe range.
 const SubtitleWindowRangeSize = 8 << 20
 

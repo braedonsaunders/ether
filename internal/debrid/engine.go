@@ -38,6 +38,7 @@ const (
 	maxIdleFiles        = 32
 	defaultBlockSize    = 512 << 10 // cache unit and first-request size
 	defaultMaxRunBytes  = 8 << 20   // config.Debrid.ChunkBytes default
+	awaitedTextRuns     = 4         // of the longest run, for text that a viewer waits for: 32 MiB
 	freshRunBlocks      = 8         // first request at a new position: 4 MiB of 512 KiB blocks
 	defaultConnections  = 4         // config.Debrid.MaxConnections default
 	minReadAheadBytes   = 8 << 20
@@ -2153,7 +2154,7 @@ func (f *remoteFile) block(ctx context.Context, idx int64, mode fetchMode, runBl
 			}
 			fl, _ = f.startRun(withAccountSample(run, ctx), idx, runBlocks, mode, false)
 		}
-		if fl.demand != nil && callerUrgent(ctx) && (mode == fetchUrgent || (mode == fetchMetadata && (fl.tailPrefetch || fl.encoderWarm != nil))) {
+		if fl.demand != nil && callerUrgent(ctx) && (mode == fetchUrgent || core.IsAwaitedText(ctx) || (mode == fetchMetadata && (fl.tailPrefetch || fl.encoderWarm != nil))) {
 			f.promoteDemand(fl)
 		}
 		stopWarmWait := func() {}
@@ -2536,7 +2537,7 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 	remaining.Store(-1)
 	if !batched && !core.IsUnattendedMedia(ctx) && (mode == fetchUrgent || ((mode == fetchReadAhead || mode == fetchPrefetch) && warm == nil && !core.HasWarmReadWindow(ctx) && !core.IsWarmExtras(ctx) && !core.IsSubtitleRead(ctx) && !isTailPrefetch(ctx))) {
 		var cancelHTTP context.CancelFunc
-		if mode != fetchUrgent {
+		if mode != fetchUrgent && !core.IsAwaitedText(ctx) {
 			var stop context.CancelFunc
 			reqCtx, stop = f.yieldCtx(ctx)
 			defer stop()
@@ -2630,7 +2631,7 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 	}
 	// A planned warm occupies the same speculative slots as read-ahead,
 	// leaving the next per-file connection available to urgent reads.
-	if !slotHeld && (mode == fetchReadAhead || mode == fetchPrefetch || (mode == fetchMetadata && !gateUrgent(ctx))) {
+	if !slotHeld && !core.IsAwaitedText(ctx) && (mode == fetchReadAhead || mode == fetchPrefetch || (mode == fetchMetadata && !gateUrgent(ctx))) {
 		var warmStopped <-chan struct{}
 		if warm != nil {
 			warmStopped = warm.ctx.Done()
@@ -3111,6 +3112,9 @@ func gateUrgent(ctx context.Context) bool {
 	}
 	if ctx.Value(directTailKey{}) != nil {
 		return false
+	}
+	if core.IsAwaitedText(ctx) {
+		return true
 	}
 	mode, ok := ctx.Value(fetchModeKey{}).(fetchMode)
 	return (!ok || mode == fetchUrgent || mode == fetchDurable || mode == fetchMetadata) && callerUrgent(ctx)
@@ -5007,13 +5011,22 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 	runLen := min(maxRun, freshRunBlocks)
 	if !live {
 		runLen = min(maxRun, max(1, lastBlock-first+1))
+		if core.IsAwaitedTextRun(ctx) {
+			// The text of a few seconds lies among half a minute of the film. Asked for in
+			// the pieces it is read in, it would stand in the queue twenty times, and
+			// each time takes a turn from the picture. What isn't read is not fetched.
+			runLen = awaitedTextRuns * maxRun
+		}
 	}
 	var liveRun, meterEpoch context.Context
 	var firstFlight *blockFlight
 	var refillAfterFirst bool
 	var sideRead bool
-	if mode == fetchMetadata {
+	switch {
+	case mode == fetchMetadata:
 		liveRun = ctx
+	case !live && core.IsAwaitedTextRun(ctx):
+		liveRun = responseCtx // one request for all the pieces of this response
 	}
 	n := 0
 	foreground := live && callerUrgent(ctx) && !core.IsPlaybackProbe(ctx) && !core.IsSpeculative(ctx)
@@ -5214,7 +5227,9 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			}
 		}
 		blockRun := min(maxRun, max(runLen, lastBlock-idx+1))
-		if !live || sideRead {
+		if !live && core.IsAwaitedTextRun(ctx) {
+			blockRun = runLen
+		} else if !live || sideRead {
 			blockRun = min(maxRun, lastBlock-idx+1)
 		}
 		data, err := f.block(ctx, idx, mode, blockRun, liveRun, initial)

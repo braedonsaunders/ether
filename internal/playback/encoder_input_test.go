@@ -224,8 +224,10 @@ func TestEncoderInputExactGenerationAndLegacyWire(t *testing.T) {
 			t.Fatalf("foreign/redirect/generation input accepted: %q", bad)
 		}
 	}
-	if _, err := scope.HeadersForInput(input + "?background=1"); err != nil {
-		t.Fatal(err)
+	for _, background := range []string{"?background=1", "?background=text"} {
+		if _, err := scope.HeadersForInput(input + background); err != nil {
+			t.Fatalf("%s: %v", background, err)
+		}
 	}
 	if w := fetch(map[string]string{core.EncoderInputScopeHeader: "forged"}); w.Code != http.StatusForbidden {
 		t.Fatalf("forged scope fell back: %d", w.Code)

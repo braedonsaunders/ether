@@ -161,7 +161,8 @@ func torBoxPlayback(ctx context.Context) bool {
 	}
 	// A Play that somebody has pressed begins with checks of the copy and of its
 	// tracks. He waits for those as he does for the film.
-	return gateUrgent(ctx) && (providerPlayback(ctx) || pressedPlay(ctx))
+	// He waits for the text of that place, too.
+	return gateUrgent(ctx) && (providerPlayback(ctx) || pressedPlay(ctx) || core.IsAwaitedText(ctx))
 }
 
 // Waiters share a single clock per hostname across accounts and transports.

@@ -230,7 +230,7 @@ func (s *encoderInputScope) inputGeneration(input string) (*generation, error) {
 	var wantCluster int64
 	if len(q) == 1 {
 		switch {
-		case len(q["background"]) == 1 && q.Get("background") == "1":
+		case len(q["background"]) == 1 && (q.Get("background") == "1" || q.Get("background") == "text"):
 		case len(q["cluster"]) == 1:
 			raw := q.Get("cluster")
 			c, parseErr := strconv.ParseInt(raw, 10, 64)

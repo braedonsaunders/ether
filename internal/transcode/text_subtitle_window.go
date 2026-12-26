@@ -66,7 +66,10 @@ func (s *Session) readTextSubtitleWindow(ctx context.Context, input runSpec, lea
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		input.Input = backgroundReadURL(input.Input)
+		if isNetworkURL(input.Input) {
+			// Not the picture's read, but a viewer waits for it.
+			input.Input = strings.TrimSuffix(backgroundReadURL(input.Input), "1") + "text"
+		}
 		input.InputScopeHeaders, err = encoderScopeHeaders(lease, input.Input)
 		if err != nil {
 			return err

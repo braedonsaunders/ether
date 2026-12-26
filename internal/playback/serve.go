@@ -1331,7 +1331,8 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	}
 	s := g.sess
 	registered := s.isRegistered()
-	background := r.URL.Query().Get("background") == "1"
+	awaitedText := r.URL.Query().Get("background") == "text"
+	background := awaitedText || r.URL.Query().Get("background") == "1"
 	preview, valid := m.previewRead(r)
 	if !valid {
 		http.Error(w, "expired preview input", http.StatusGone)
@@ -1366,6 +1367,12 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	}
 	if background && (r.URL.Query().Get("subtitle") == "1" || preview != nil && preview.subtitle) {
 		readCtx = core.WithSubtitleRead(readCtx)
+	}
+	if preview != nil && preview.subtitle {
+		readCtx = core.WithAwaitedText(readCtx)
+	}
+	if awaitedText {
+		readCtx = core.WithAwaitedTextRun(readCtx)
 	}
 	// The quick index read in the background also stops for a pause that another
 	// file or an API call caused. FFmpeg's own read of the link decides.
