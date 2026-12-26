@@ -268,6 +268,11 @@ func TestFilmsOfTheSameName(t *testing.T) {
 	house := filmCopy("The.House.2026.1080p.WEB-DL.H.264-AAA", filmDay(-3))
 	quiet, coming := film(10, "Lighthouse", 2026, 98*time.Minute, 2, 0), film(11, "Lighthouse", 2026, 98*time.Minute, 60, 0)
 	coming.Released, coming.CinemaReleased, coming.FirstPublicScreening = filmDay(5), filmDay(5), filmDay(5)
+	soon, coming2 := article, feature
+	for _, f := range []*core.Title{&soon, &coming2} {
+		f.Released, f.CinemaReleased, f.FirstPublicScreening = filmDay(-2), filmDay(-2), filmDay(-2)
+		f.HomeVideoReleased, f.HomeReleased = filmDay(-2), filmDay(-2)
+	}
 	old := filmCopy("Lighthouse.2026.1080p.AMZN.WEB-DL.H.264-AAA", filmDay(-10))
 	withID := plain
 	withID.Release.TitleIDs = core.IDs{TMDB: 3}
@@ -288,6 +293,8 @@ func TestFilmsOfTheSameName(t *testing.T) {
 		{"without the article", feature, article, plain, true, false},
 		{"far better known", feature, small, plain, true, false},
 		{"a translated title", german, unknown, house, true, false},
+		{"an article, posted before the day of that film", feature, soon, filmCopy("The.Lighthouse.2026.1080p.WEB-DL.H.264-AAA", filmDay(-5)), false, false},
+		{"the year, posted before the day of that film", older, coming2, filmCopy("Lighthouse.2026.1080p.WEB-DL.H.264-AAA", filmDay(-5)), false, false},
 		{"the other one isn't out yet", quiet, coming, old, true, false},
 		{"an ID", feature, twin, withID, false, true},
 		{"the ID of the question", feature, twin, echoed, false, false},

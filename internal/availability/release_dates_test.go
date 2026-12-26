@@ -489,3 +489,65 @@ func TestMarkOfAFilmStays(t *testing.T) {
 		t.Error("the mark is gone")
 	}
 }
+
+// A film whose copies can't be judged now is put off and doesn't hold up the others.
+func TestOneFilmThatCantBeJudgedIsPutOff(t *testing.T) {
+	x, key := filmFixture(t, "Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPA")
+	stuck := x.cat.titles[key]
+	stuck.Key, stuck.Title, stuck.Popularity = core.MovieKey(2), "Stuck", 1000
+	x.cat.titles[stuck.Key] = stuck
+	r := core.Release{ID: "stuck", Name: "Stuck.2026.HC.1080p.WEB-DL.H.264-GRPA", Indexer: "Fake", NZBURL: "https://secret.invalid/stuck", PubDate: x.now.AddDate(0, 0, -8)}
+	if err := x.s.remember(t.Context(), x.f.sources[0], stuck, r, x.s.policy()); err != nil {
+		t.Fatal(err)
+	}
+	x.s.d.Validator = &stuckValidator{filmValidator{fakeValidator: x.v}}
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !x.filmShown(t, key) || x.filmShown(t, stuck.Key) {
+		t.Fatalf("shown=%v, the one that can't be judged=%v", x.filmShown(t, key), x.filmShown(t, stuck.Key))
+	}
+}
+
+type stuckValidator struct{ filmValidator }
+
+func (v *stuckValidator) FeedCandidate(ctx context.Context, t *core.Title, r core.Release) (core.Release, string, error) {
+	if t.Title == "Stuck" {
+		return r, "", context.DeadlineExceeded
+	}
+	return v.filmValidator.FeedCandidate(ctx, t, r)
+}
+
+// A film whose only copies belong to another of its name closes after the update.
+func TestFilmWithOnlyANamesakesCopiesClosesAfterTheUpdate(t *testing.T) {
+	x, key := filmFixture(t, "Harbor.Lights.2026.1080p.WEB-DL.H.264-GRPA")
+	x.s.d.Validator = &namesakeValidator{filmValidator{fakeValidator: x.v}}
+	if err := x.s.openGate(t.Context(), reviewedAgain+"old", key, "f", x.now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if !x.s.visibleGateKeys(t.Context(), x.s.currentGatePolicy(), []core.RatingKey{key})[key] {
+		t.Fatal("hidden before it was judged")
+	}
+	if _, err := x.s.reviewCarriedGates(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if x.s.visibleGateKeys(t.Context(), x.s.currentGatePolicy(), []core.RatingKey{key})[key] {
+		t.Fatal("still shown for another film's copy")
+	}
+}
+
+type namesakeValidator struct{ filmValidator }
+
+func (v *namesakeValidator) FeedEvaluation(context.Context) (core.FeedEvaluation, error) {
+	return namesakeEvaluation{}, nil
+}
+
+type namesakeEvaluation struct{ filmEvaluation }
+
+func (namesakeEvaluation) Evaluate(_ context.Context, _ *core.Title, rs []core.Release) ([]core.FeedVerdict, error) {
+	out := make([]core.FeedVerdict, len(rs))
+	for i := range out {
+		out[i] = core.FeedVerdict{Reason: releasepolicy.SharedFilmName, Volatile: true}
+	}
+	return out, nil
+}
