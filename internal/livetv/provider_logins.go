@@ -260,7 +260,66 @@ type loginPool struct {
 	failed   map[string]time.Time
 	full     map[string]time.Duration // the rest of a full one, which ends with a stream on it
 	claiming map[string]chan struct{}
+	accounts map[string]*ProviderAccount // read since the last import (recheckLogin)
 }
+
+// newest is what the provider last said of a sign-in.
+func (p *loginPool) newest(login string, imported *ProviderAccount) *ProviderAccount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if a := p.accounts[login]; a != nil && imported != nil && a.CheckedAt.After(imported.CheckedAt) {
+		return a
+	}
+	return imported
+}
+
+// loginRecheckAfter is how old a provider's count of open connections may be before it
+// refuses somebody, and loginRecheckWait how long they wait for a new one.
+const (
+	loginRecheckAfter = 10 * time.Second
+	loginRecheckWait  = 4 * time.Second
+)
+
+// recheckLogin asks an Xtream panel once more how many connections a sign-in has open,
+// when its last count is all that keeps a stream from it. That count comes with an
+// import, hours ago. A stream that ran then, one of Ether's own above all, stood in it
+// until the next one, and a sign-in for one stream stayed full all that time. It is nil
+// when there is nothing newer. A panel that doesn't answer keeps nobody out: the
+// stream itself then tells.
+func (s *Service) recheckLogin(ctx context.Context, src *Source, source string, login ProviderLogin, known *ProviderAccount) *ProviderAccount {
+	if src.Auth == nil || src.Auth.Type != "xtream" || known == nil || s.o.Now().Sub(known.CheckedAt) < loginRecheckAfter {
+		return nil
+	}
+	auth := *src.Auth
+	if login.ID != "primary" {
+		auth.Username, auth.Password = login.Username, login.Password
+	}
+	ask, cancel := context.WithTimeout(ctx, loginRecheckWait)
+	defer cancel()
+	now, _, err := newXtreamAPI(s, &auth).account(ask, s.o.Now())
+	if ctx.Err() != nil {
+		return nil
+	}
+	refused := now != nil && err != nil
+	if now == nil {
+		s.o.Logger.Debug("livetv: provider did not say how many connections are open", "source", source)
+		again := *known
+		again.ActiveConnections, again.CheckedAt = 0, s.o.Now().UTC()
+		now = &again
+	}
+	p := &s.loginPool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.accounts == nil {
+		p.accounts = map[string]*ProviderAccount{}
+	}
+	p.accounts[source+"\x00"+login.ID] = now
+	if refused {
+		return nil // expired or disabled meanwhile
+	}
+	return now
+}
+
 type loginLease struct {
 	source, login, accountID, key, holder, raw string
 	slot, limit, refs, number                  int
@@ -415,7 +474,13 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			r.mu.Unlock()
 		}
 		holder := randomID()
-		slot, err := s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged)
+		a = p.newest(source+"\x00"+candidate.ID, a)
+		slot, reported, err := s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged)
+		if err == nil && slot < 0 && reported {
+			if a = s.recheckLogin(ctx, src, source, candidate, a); a != nil {
+				slot, _, err = s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -446,14 +511,16 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 
 // Count and claim in the same transaction so different inputs and nodes
 // cannot both consume the last slot when some capacity is reserved.
-func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder string, account *ProviderAccount, limit, unmanaged int) (int, error) {
+//
+// full tells that only the provider's own count left no slot.
+func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder string, account *ProviderAccount, limit, unmanaged int) (slot int, full bool, err error) {
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	defer tx.Rollback()
 	if err := store.LockKey(ctx, store.DialectOf(s.o.DB), tx, "livetv-login:"+source+":"+login); err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	now := time.Now()
 	var ours, reportedOurs int
@@ -464,26 +531,26 @@ func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder stri
 		checkedAt = account.CheckedAt.UnixMilli()
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN claimed_ms>0 AND claimed_ms<? THEN 1 END) FROM livetv_login_slots WHERE source_id=? AND login_id=? AND until_ms>?`, checkedAt, source, login, now.UnixMilli()).Scan(&ours, &reportedOurs); err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	// A claim made after the panel check cannot be part of its count.
 	if ours+max(unmanaged, reported-reportedOurs) >= limit {
-		return -1, nil
+		return -1, ours+unmanaged < limit, nil
 	}
-	for slot := 0; slot < limit; slot++ {
+	for slot = 0; slot < limit; slot++ {
 		result, err := tx.ExecContext(ctx, `INSERT INTO livetv_login_slots(source_id,login_id,slot,holder,until_ms,claimed_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id,login_id,slot) DO UPDATE SET holder=excluded.holder,until_ms=excluded.until_ms,claimed_ms=excluded.claimed_ms WHERE livetv_login_slots.until_ms<=?`, source, login, slot, holder, now.Add(45*time.Second).UnixMilli(), now.UnixMilli(), now.UnixMilli())
 		if err != nil {
-			return -1, err
+			return -1, false, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return -1, err
+			return -1, false, err
 		}
 		if n != 0 {
-			return slot, tx.Commit()
+			return slot, false, tx.Commit()
 		}
 	}
-	return -1, nil
+	return -1, false, nil
 }
 
 func (s *Service) renewLogin(ctx context.Context, l *loginLease) {

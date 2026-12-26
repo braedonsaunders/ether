@@ -548,3 +548,70 @@ func TestProviderLoginCountsUnmanagedUse(t *testing.T) {
 		t.Fatal("primary leased a third connection against its limit of two")
 	}
 }
+
+// A panel counts what is open when it is asked, and that is at an import. A stream that
+// ran then must not keep a sign-in full after its end: before Ether refuses somebody for
+// that count alone, it asks again. Somebody who really is on it still has it.
+func TestAnOldCountOfAProviderKeepsNobodyOut(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	active, asked, down := 1, 0, false
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/player_api.php" || r.URL.Query().Get("action") != "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if asked++; down {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active","max_connections":"1","active_cons":"%d"}}`, active)
+	}))
+	defer panel.Close()
+	now := time.Now()
+	s := testService(t, Options{HTTPClient: panel.Client(), Now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now }})
+	src := Source{ID: "one-stream", Name: "Panel", LoginPool: true,
+		Auth:    &SourceAuth{Type: "xtream", Server: panel.URL, Username: "first", Password: "secret"},
+		Account: &ProviderAccount{Status: "Active", MaxConnections: 1, ActiveConnections: 1, CheckedAt: now.Add(-time.Hour)}}
+	b, err := s.encodeSource(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES(?,?)`, src.ID, b); err != nil {
+		t.Fatal(err)
+	}
+	lease := func(step string, wantBusy bool, wantAsked int) *loginLease {
+		t.Helper()
+		l, err := s.leaseLogin(ctx, src.ID, panel.URL+"/live/first/secret/101.ts", http.Header{})
+		if wantBusy != errors.Is(err, ErrProviderBusy) || !wantBusy && err != nil {
+			t.Fatalf("%s: %v, want busy %t", step, err, wantBusy)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if asked != wantAsked {
+			t.Fatalf("%s: the panel was asked %d times, want %d", step, asked, wantAsked)
+		}
+		return l
+	}
+	later := func(d time.Duration, open int) {
+		mu.Lock()
+		defer mu.Unlock()
+		now, active = now.Add(d), open
+	}
+	lease("somebody else watches on it", true, 1)
+	lease("asked again at once", true, 1)
+	later(loginRecheckAfter, 0)
+	l := lease("they have stopped", false, 2)
+	later(time.Hour, 1)
+	if other, err := s.leaseLogin(ctx, src.ID, panel.URL+"/live/first/secret/102.ts", http.Header{}); !errors.Is(err, ErrProviderBusy) {
+		t.Fatalf("a second channel beside Ether's own stream: %v, %v", other, err)
+	}
+	s.releaseLogin(l)
+	s.releaseLogin(lease("Ether's own stream has ended", false, 2))
+	mu.Lock()
+	s.loginPool.accounts, down = nil, true
+	mu.Unlock()
+	s.releaseLogin(lease("the panel doesn't answer", false, 3))
+}
