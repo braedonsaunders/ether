@@ -60,10 +60,10 @@ func BackgroundDB(db *sql.DB) *sql.DB {
 
 const postgresConnMaxLifetime = 30 * time.Minute
 
-func postgresAuxPool(cfg *pgx.ConnConfig, name string, capacity int, opts ...stdlib.OptionOpenDB) *sql.DB {
+func postgresAuxPool(cfg *pgx.ConnConfig, watch *pgWatch, name string, capacity int, opts ...stdlib.OptionOpenDB) *sql.DB {
 	cfg = cfg.Copy()
 	cfg.RuntimeParams["application_name"] += "-" + name
-	db := sql.OpenDB(newPGConnector(cfg, nil, opts...))
+	db := sql.OpenDB(newPGConnector(cfg, nil, opts...).limit(capacity, watch))
 	db.SetMaxOpenConns(capacity)
 	db.SetMaxIdleConns(capacity)
 	db.SetConnMaxIdleTime(5 * time.Minute)
@@ -167,7 +167,12 @@ func OpenPostgresMonitor(rawURL string) (*sql.DB, error) {
 		cfg.RuntimeParams = make(map[string]string)
 	}
 	cfg.RuntimeParams["application_name"] = "ether-database-monitor"
-	db := sql.OpenDB(newPGConnector(cfg, nil))
+	// It asks every second and waits one: while the server hung, it left a connection
+	// behind each time. Now the next question waits until the last one's is really gone.
+	// It has its own watch, for the pools may be what is in trouble.
+	connector := newPGConnector(cfg, nil).limit(1, newPGWatch(cfg, nil))
+	connector.watches = true
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(postgresConnMaxLifetime)
@@ -215,19 +220,22 @@ func openPostgres(ctx context.Context, rawURL string, log *slog.Logger, gate Mig
 		_, err := conn.Exec(ctx, `SELECT set_config('search_path',$1,false)`, quoteIdent(schema))
 		return err
 	})}
-	reader := postgresAuxPool(cfg, "catalogue", PostgresCatalogueCapacity, connect...)
+	watch := newPGWatch(cfg, log)
+	reader := postgresAuxPool(cfg, watch, "catalogue", PostgresCatalogueCapacity, connect...)
 	workers := postgresWorkPools{
-		background: postgresAuxPool(cfg, "background", 4, connect...),
-		locks:      postgresAuxPool(cfg, "session-lock", 4, connect...),
-		workerLock: postgresAuxPool(cfg, "worker-lock", 1, connect...),
+		background: postgresAuxPool(cfg, watch, "background", 4, connect...),
+		locks:      postgresAuxPool(cfg, watch, "session-lock", 4, connect...),
+		workerLock: postgresAuxPool(cfg, watch, "worker-lock", 1, connect...),
 	}
 	var db *sql.DB
-	db = sql.OpenDB(newPGConnector(cfg, func() error {
+	connector := newPGConnector(cfg, func() error {
 		postgresCatalogueReaders.Delete(db)
 		postgresWorkers.Delete(db)
 		postgresCatalogueCommitObservers.Delete(db)
 		return errors.Join(reader.Close(), workers.background.Close(), workers.locks.Close(), workers.workerLock.Close())
-	}, connect...))
+	}, connect...).limit(16-PostgresCatalogueCapacity, watch)
+	connector.watches = true
+	db = sql.OpenDB(connector)
 	db.SetMaxOpenConns(16 - PostgresCatalogueCapacity)
 	db.SetMaxIdleConns(8)
 	db.SetConnMaxIdleTime(5 * time.Minute)
@@ -236,6 +244,7 @@ func openPostgres(ctx context.Context, rawURL string, log *slog.Logger, gate Mig
 		db.Close()
 		return nil, err
 	}
+	watch.start()
 	postgresCatalogueReaders.Store(db, reader)
 	postgresWorkers.Store(db, workers)
 	postgresCatalogueCommitObservers.Store(db, commits)

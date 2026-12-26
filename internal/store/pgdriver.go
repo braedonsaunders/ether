@@ -49,6 +49,9 @@ type pgConnector struct {
 	onClose func() error
 	// domain names the database for request lineage (lineage.go).
 	domain string
+	places *pgPlaces // nil: not counted
+	// watches: the watch of places is this connector's own and ends with it.
+	watches bool
 }
 
 func newPGConnector(cfg *pgx.ConnConfig, onClose func() error, opts ...stdlib.OptionOpenDB) *pgConnector {
@@ -58,17 +61,49 @@ func newPGConnector(cfg *pgx.ConnConfig, onClose func() error, opts ...stdlib.Op
 
 var _ io.Closer = (*pgConnector)(nil)
 
-func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
+// limit keeps the connections that live in PostgreSQL to n (pgPlaces).
+func (c *pgConnector) limit(n int, watch *pgWatch) *pgConnector {
+	c.places = newPGPlaces(n, watch)
+	return c
+}
+
+func (c *pgConnector) open(ctx context.Context) (*stdlib.Conn, error) {
 	conn, err := c.inner.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &pgConn{inner: conn.(*stdlib.Conn), domain: c.domain}, nil
+	return conn.(*stdlib.Conn), nil
+}
+
+func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if c.places == nil {
+		conn, err := c.open(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &pgConn{inner: conn, domain: c.domain}, nil
+	}
+	place, err := c.places.take(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := c.places.watch.connect(ctx, c.open)
+	if err != nil {
+		place.failed(ctx, err)
+		return nil, err
+	}
+	return &pgConn{inner: conn, domain: c.domain, place: place}, nil
 }
 
 func (c *pgConnector) Driver() driver.Driver { return &pgDriver{} }
 
 func (c *pgConnector) Close() error {
+	if c.places != nil {
+		c.places.close()
+		if c.watches {
+			c.places.watch.close()
+		}
+	}
 	if c.onClose == nil {
 		return nil
 	}
@@ -81,6 +116,7 @@ func (c *pgConnector) Close() error {
 type pgConn struct {
 	inner  *stdlib.Conn
 	domain string
+	place  *pgPlace // nil: not counted
 }
 
 var (
@@ -127,7 +163,12 @@ func (s pgStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (dri
 	})
 }
 
-func (c *pgConn) Close() error { return c.inner.Close() }
+func (c *pgConn) Close() error {
+	if c.place != nil {
+		return c.place.closeConn(c.inner)
+	}
+	return c.inner.Close()
+}
 
 func (c *pgConn) Begin() (driver.Tx, error) {
 	return c.inner.BeginTx(context.Background(), driver.TxOptions{})
