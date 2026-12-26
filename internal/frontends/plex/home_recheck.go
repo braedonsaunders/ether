@@ -190,16 +190,20 @@ func (s *Server) homeScreenShows(mc *model.MediaContainer, served map[string]fro
 // shown again. The names of collections matter only to a viewer with limits.
 func (s *Server) collectHomeShows(ctx context.Context, u *frontend.User, mc *model.MediaContainer, served map[string]frontend.Hub, limited bool) homeShows {
 	shows := s.homeScreenShows(mc, served)
-	for key := range shows.collections {
-		if !limited {
-			break
+	if limited {
+		headers := s.collectionHeaders(ctx, u, shows.collections)
+		for key := range shows.collections {
+			if c, there := headers[key]; there && s.visibilityCtx(ctx).CollectionAllowed(u, &c) {
+				shows.collections[key] = c.Title
+				continue
+			}
+			c, err := s.collectionRaw(ctx, u, key)
+			if err != nil || c == nil {
+				shows.unknown = "collection " + key.String()
+				continue
+			}
+			shows.collections[key] = c.Title
 		}
-		c, err := s.collectionRaw(ctx, u, key)
-		if err != nil || c == nil {
-			shows.unknown = "collection " + key.String()
-			continue
-		}
-		shows.collections[key] = c.Title
 	}
 	// A row can have titles that are stored nowhere.
 	stored, err := s.storedTitles(ctx, shows.stored)

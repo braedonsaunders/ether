@@ -262,4 +262,38 @@ func TestFirstPlexHomeAfterAStartHoldsTheLimitsOfNow(t *testing.T) {
 			})
 		}
 	}
+	// The films stay theirs, but the collection is the owner's alone now: its row goes, for
+	// everybody else.
+	t.Run("the collection was taken from them", func(t *testing.T) {
+		t.Run("ready", func(t *testing.T) {
+			a := start(t)
+			for _, name := range names {
+				if cards, _ := home(t, a, name); len(cards) == 0 {
+					t.Fatalf("%s has no row to begin with", name)
+				}
+			}
+			if !a.quiesce(ctx, time.Minute) {
+				t.Fatal("the new Homes do not get done")
+			}
+		})
+		db, err := store.Open(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE collections_specs SET owner_user_id=? WHERE owner_user_id=0`, who["owner"].ID); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		a := start(t)
+		for _, name := range names {
+			logs.count("")
+			cards, _ := home(t, a, name)
+			if checked := logs.count("stored Plex Home was checked"); checked == 0 {
+				t.Errorf("%s: the stored Home was not asked for", name)
+			}
+			if (len(cards) > 0) != (name == "owner") {
+				t.Errorf("%s has %d cards of it", name, len(cards))
+			}
+		}
+	})
 }
