@@ -39,7 +39,7 @@ const (
 	defaultBlockSize    = 512 << 10 // cache unit and first-request size
 	defaultMaxRunBytes  = 8 << 20   // config.Debrid.ChunkBytes default
 	awaitedTextRuns     = 4         // of the longest run, for text that a viewer waits for: 32 MiB
-	awaitedTextMemory   = 12        // blocks of such a run in memory, without a disk cache (6 MiB)
+	awaitedTextMemory   = 12        // blocks of such a run in memory, without a disk cache (6 MiB); two readers share them, and may ask again
 	freshRunBlocks      = 8         // first request at a new position: 4 MiB of 512 KiB blocks
 	defaultConnections  = 4         // config.Debrid.MaxConnections default
 	minReadAheadBytes   = 8 << 20
@@ -920,6 +920,7 @@ func (e *Engine) releaseFile(f *remoteFile) {
 		f.bmu.Lock()
 		f.memoryIdle = true
 		f.mem.Clear()
+		f.text = nil
 		f.edges = nil
 		f.edgeBytes = 0
 		f.bmu.Unlock()

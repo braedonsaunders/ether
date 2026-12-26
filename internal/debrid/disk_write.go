@@ -35,10 +35,12 @@ func (f *remoteFile) publish(ctx context.Context, idx int64, fl *blockFlight, mo
 	if f.e.passThrough() {
 		if core.IsAwaitedTextRun(ctx) {
 			f.bmu.Lock()
-			if f.text == nil {
-				f.text = lru.New(lru.Options[int64, []byte]{MaxEntries: awaitedTextMemory, Cost: blockMemoryCost})
+			if !f.memoryIdle { // or the film was closed meanwhile
+				if f.text == nil {
+					f.text = lru.New(lru.Options[int64, []byte]{MaxEntries: awaitedTextMemory, Cost: blockMemoryCost})
+				}
+				f.text.Add(idx, fl.data) // its reader comes for it a little later
 			}
-			f.text.Add(idx, fl.data) // its reader comes for it a little later
 			f.bmu.Unlock()
 		}
 		f.finish(idx, fl, mode)

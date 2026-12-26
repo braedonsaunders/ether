@@ -189,3 +189,36 @@ func TestAwaitedTextFitsInMemoryBesideThePicture(t *testing.T) {
 	}
 	t.Logf("%d requests", len(mediaRanges(r.media)))
 }
+
+// A film that is closed gives the text's place back, and a request that ends just after
+// that doesn't fill it again.
+func TestAClosedFilmKeepsNoText(t *testing.T) {
+	r := newEngineRig(t, 2000*testBlock, -1)
+	r.eng.cache = nil
+	src, err := r.eng.Open(t.Context(), r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := src.(*httpSource).f
+	kept := func() bool {
+		f.bmu.Lock()
+		defer f.bmu.Unlock()
+		return f.text != nil
+	}
+	ctx := core.WithAwaitedTextRun(t.Context())
+	late := func() {
+		f.publish(ctx, 700, &blockFlight{done: make(chan struct{}), data: make([]byte, testBlock)}, fetchPrefetch)
+	}
+	if late(); !kept() {
+		t.Fatal("the text of an open film isn't kept")
+	}
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if kept() {
+		t.Error("the closed film still has it")
+	}
+	if late(); kept() {
+		t.Error("a late request filled it again")
+	}
+}
