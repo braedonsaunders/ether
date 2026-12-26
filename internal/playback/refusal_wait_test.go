@@ -312,8 +312,7 @@ func TestDirectOutageIsWaitedOutInPlace(t *testing.T) {
 				if tc.copies > 1 {
 					releases, ids = append(releases, mkv("B", 200_000, 100*time.Second)), append(ids, "B")
 				}
-				h := newBubbleHarness(t, releases, ids)
-				h.m.now = time.Now
+				h := newBubbleHarness(t, releases, ids, ownSource, func(_ *harness, o *Options) { o.Now = time.Now })
 				ps := h.prepare(owner, movieKey, "outage")
 				s := h.m.lookup(ps.ID)
 				g := s.current()

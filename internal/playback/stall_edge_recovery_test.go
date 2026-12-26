@@ -127,7 +127,7 @@ func TestDirectOutageOfAFilmThatHasBegun(t *testing.T) {
 	}{{"errors", core.ErrSourceUnavailable, 3 * window}, {"a broken file", core.ErrArticleCorrupt, window}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 200000, 100*time.Second)}, []string{"A"})
+				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 200000, 100*time.Second)}, []string{"A"}, ownSource)
 				ps := h.prepare(owner, movieKey, "outage")
 				s := h.m.lookup(ps.ID)
 				g := s.current()

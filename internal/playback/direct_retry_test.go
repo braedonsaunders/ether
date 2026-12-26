@@ -33,7 +33,7 @@ func (s *healingSource) ReadAt(p []byte, off int64) (int, error) {
 // on: many players don't ask for the rest of a response that ends early.
 func TestTemporaryDirectPlayFailureKeepsFile(t *testing.T) {
 	a := mkv("A", 200000, 100*time.Second)
-	h := newHarness(t, []*fakeRelease{a, mkv("B", 400000, 100*time.Second)}, []string{"A", "B"})
+	h := newHarness(t, []*fakeRelease{a, mkv("B", 400000, 100*time.Second)}, []string{"A", "B"}, ownSource)
 	ps := h.prepare(owner, movieKey, "c1")
 	g := h.m.lookup(ps.ID).current()
 	// Wait for background index access before replacing the test source.
@@ -125,7 +125,7 @@ func TestFilmThatGoesOnIsNotCalledFailed(t *testing.T) {
 	}{{"the source comes back", 2, 0}, {"the source stays away", 0, 1}} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := mkv("A", 200000, 100*time.Second)
-			h := newHarness(t, []*fakeRelease{a}, []string{"A"})
+			h := newHarness(t, []*fakeRelease{a}, []string{"A"}, ownSource)
 			ps := h.prepare(owner, movieKey, "c1")
 			h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionDirectPlay})
 			s := h.m.lookup(ps.ID)
