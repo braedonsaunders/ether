@@ -246,6 +246,7 @@ type Engine struct {
 	homes      *fileHomes // cache namespaces holding each posted file (shared_homes.go)
 	diskRoom   *diskroom.Room
 	diskTurns  *diskTurns
+	disk       *diskWait     // how long players wait for the cache disk
 	hedgeDelay time.Duration // bounded live wait on an existing speculative flight
 
 	// testHook, set only by tests, runs at the points named by hookPoint.
@@ -388,6 +389,12 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		clearingDisk:  map[string]chan struct{}{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}
+	e.disk = newDiskWait(func() {
+		e.playSources.Range(func(k, _ any) bool {
+			k.(*source).kickPlayAhead()
+			return true
+		})
+	})
 	e.hot.extended = opts.MemoryCache
 	e.playAhead.Store(int64(max(opts.PlaybackReadAhead, 0)))
 	e.UpdateArticlePrefix(opts.ArticlePrefix)

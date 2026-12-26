@@ -117,6 +117,7 @@ func (s *source) SetReadAheadLead(position, n int64) bool {
 		s.playLead.Store(nil)
 		return false
 	}
+	s.playLeadAt.Store(time.Now().UnixNano())
 	old := s.playLead.Swap(&readAheadLead{position, n})
 	if old == nil || n > old.n || position != old.position {
 		s.kickPlayAhead()
@@ -309,6 +310,9 @@ func (s *source) playAheadLoop() {
 // there is no target any more, so a stalled article of the old position
 // does not keep the new one from being filled.
 func (s *source) playAheadBatch() (again bool, err error) {
+	if s.e.disk.rests() {
+		return false, nil // it would be fetched again for the player
+	}
 	r, ok := s.playPlan()
 	if !ok {
 		return false, nil
@@ -439,6 +443,9 @@ func (s *source) playAheadRun() (again bool, err error) {
 	}
 	next := r.from
 	for {
+		if s.e.disk.rests() {
+			return false, nil
+		}
 		w, ok := s.playWanted(r)
 		if w.c == nil {
 			return false, s.ctx.Err()

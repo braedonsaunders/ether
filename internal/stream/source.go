@@ -114,8 +114,9 @@ type source struct {
 	playLog *playLog // owned by the play-ahead loop
 	// playAside holds the viewers whose last range failed, and until when they
 	// wait. Owned by the play-ahead loop.
-	playAside map[*sessionTally]time.Time
-	playLead  atomic.Pointer[readAheadLead] // position and length from one playback report
+	playAside  map[*sessionTally]time.Time
+	playLead   atomic.Pointer[readAheadLead] // position and length from one playback report
+	playLeadAt atomic.Int64                  // when that report came
 
 	meter      deliveryMeter  // network delivery for this source (delivery.go)
 	sessions   sessionTallies // per playback session: bytes served and fetched (session_tally.go)
@@ -405,6 +406,10 @@ func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead b
 	if cur != nil && prio == core.PriorityLive && core.UsenetPlaybackDemandFrom(parent).Report != nil {
 		s.observeThroughputRead(parent, cur, afterJump)
 		fo.throughputCursor = cur
+	}
+	if prio == core.PriorityLive {
+		fo.diskWait = s.diskPatience(off)
+		fo.patient = core.IsSubtitleTrackRead(parent) || core.IsBackgroundCheck(parent)
 	}
 	fo.prefixFailure = failure
 	fo.afterJump = afterJump

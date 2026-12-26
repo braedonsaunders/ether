@@ -238,3 +238,32 @@ func TestDiskTurnEndsWithItsReader(t *testing.T) {
 		}
 	})
 }
+
+// Nobody's picture waits for the lines of a stored track, so they don't make a slow
+// disk count as too slow for a player.
+func TestStoredTrackIsNotFetchedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const lines = 100
+		f := newFakeFetcher()
+		disk := &oneHeadDisk{head: make(chan struct{}, 1), took: 300 * time.Millisecond}
+		e := newTestEngine(t, f, disk, Options{})
+		doc := post(t, f, 64<<10, postFile{name: "film.mkv", data: mkvBytes(3, lines*64<<10)})
+		src := openSource(t, e, "film", doc).(*source)
+		if err := e.prefetchRange(t.Context(), src.rel, src.plan, "film", 0, src.plan.size); err != nil {
+			t.Fatal(err)
+		}
+		f.resetCounts()
+		var wg sync.WaitGroup
+		for i := range int64(lines) {
+			wg.Go(func() {
+				if _, err := src.ReadMetadataAtContext(core.WithSubtitleTrackRead(t.Context()), make([]byte, 100), i*64<<10); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		if n := f.totalCalls(); n != 0 || e.disk.aside() {
+			t.Errorf("%d stored articles fetched again, disk left alone: %v", n, e.disk.aside())
+		}
+	})
+}

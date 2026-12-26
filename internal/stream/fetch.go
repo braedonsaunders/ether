@@ -85,7 +85,8 @@ type flight struct {
 	retryPutErr         error
 	// putErr is the result of this flight's disk write, set before stored
 	// is closed.
-	putErr error
+	putErr      error
+	maybeStored bool // fetched without the disk's answer; the flight's own
 
 	// article is this flight's entry in Engine.articleFlights when indexed.
 	// Guarded by Engine.mu.
@@ -135,6 +136,8 @@ type fetchOpts struct {
 	prefix           *articlePrefix        // a live flight this fetch starts publishes its decoded prefix here
 	progress         *core.ArticleProgress // non-nil for the opt-in fetch, including CRC-only retry
 	prefixFailure    *prefixFailure        // the provisional read already tried the first slot
+	diskWait         time.Duration         // a live read may wait so long for the disk (source.diskPatience)
+	patient          bool                  // a live read that no picture waits for: it has no limit at the disk
 	throughputCursor *cursor               // playback read or its near read-ahead
 	windowRead       windowRead            // foreground read eligible for the full-window hedge
 	windowHead       func() bool           // predicate owned by an actual flight
@@ -145,6 +148,7 @@ type fetchOpts struct {
 	deferObserve bool // readFile observes assembled segments in file order
 	noRepair     bool // dependency reads must never recursively enter repair
 	noHot        bool // don't fill the hot buffer (background prefetch)
+	maybeStored  bool // the disk was not asked or is late: a missing article may be there
 	hedged       bool // a live read already waited out the hedge delay on a lower lane
 	// drain keeps a slot charged through persistence if the waiter started
 	// the flight or is its last waiter. Other waiters may still use the data.
@@ -832,6 +836,11 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	// the layout or either cache.
 	// Errors are published to their own flight only.
 	write := err == nil && !fromCache && fo.cacheID != "" && e.cache != nil
+	if write && fl.maybeStored {
+		// The disk was only too slow to be asked.
+		listed, ok := e.cache.(interface{ Listed(string, int) bool })
+		write = !ok || !listed.Listed(fo.cacheID, key.seg)
+	}
 	var releaseWrite func()
 	defer func() {
 		if releaseWrite != nil {
@@ -952,18 +961,8 @@ func (e *Engine) load(ctx context.Context, pf *postedFile, i int, id string, glo
 	return e.loadFlight(ctx, nil, pf, i, id, global, prio, fo)
 }
 
-func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i int, id string, global int, prio core.Priority, fo fetchOpts) (*segData, bool, error) {
-	if fo.cacheID != "" && e.cache != nil {
-		if seg, ok := e.cachedSegment(ctx, fo.cacheID, global, pf, i); ok {
-			e.cacheHits.Add(1)
-			return seg, true, nil
-		}
-		// Another indexer's listing of the same posting may hold it.
-		if seg, ok := e.sharedFileSegment(ctx, fo.cacheID, pf, i); ok {
-			e.cacheHits.Add(1)
-			return seg, true, nil
-		}
-	}
+// fetchFlight asks the providers for the article of a flight.
+func (e *Engine) fetchFlight(ctx context.Context, fl *flight, pf *postedFile, i int, id string, prio core.Priority, fo fetchOpts) (*segData, bool, error) {
 	// A flight settled by another lane while it looked in the cache (its
 	// context canceled, so the lookup missed) asks no provider.
 	if err := ctx.Err(); err != nil {
@@ -1045,7 +1044,7 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 			if seg, aerr := e.loadAlternate(ctx, pf, i, prio, fo); seg != nil || aerr != nil {
 				return seg, false, aerr
 			}
-			if errors.Is(err, core.ErrArticleMissing) {
+			if errors.Is(err, core.ErrArticleMissing) && !fo.maybeStored {
 				e.noteMissing(pf, fo)
 			}
 			return nil, false, fmt.Errorf("stream: %s part %d <%s>: %w", pf.Name(), i+1, id, err)
