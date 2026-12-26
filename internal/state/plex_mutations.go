@@ -13,8 +13,8 @@ import (
 // RateExact preserves the distinction between clearing a rating and writing
 // another negative number. Equal values do not refresh the user's timestamps.
 func (s *State) RateExact(ctx context.Context, user int64, key core.RatingKey, rating float64) error {
-	return s.update(ctx, user, []core.RatingKey{key}, func(cur *row, now time.Time) (bool, bool, []Event) {
-		value := math.Max(0, math.Min(10, rating))
+	value := math.Max(0, math.Min(10, rating))
+	return s.rate(ctx, user, key, value, rating == -1, func(cur *row, now time.Time) (bool, bool, []Event) {
 		if (rating >= 0 || rating == -1) && cur.ws.UserRating == value {
 			return false, false, nil
 		}
@@ -131,15 +131,29 @@ func (s *State) TouchParents(ctx context.Context, user int64, key core.RatingKey
 	if len(parents) == 0 {
 		return nil
 	}
-	return s.updateAt(ctx, user, parents, at, func(cur *row, now time.Time) (bool, bool, []Event) {
-		cur.ws.LastViewedAt = now
-		cur.ws.UpdatedAt = now
-		cur.watchAt = now
-		if completed {
-			cur.ws.ViewCount++
-		}
-		return false, false, nil
+	return s.writeOrQueue(ctx, len(parents), func(ctx context.Context) error {
+		return s.updateWatchAt(ctx, user, parents, at, func(cur *row, now time.Time) (bool, bool, []Event) {
+			cur.ws.LastViewedAt = now
+			cur.ws.UpdatedAt = now
+			cur.watchAt = now
+			if completed {
+				cur.ws.ViewCount++
+			}
+			return false, false, nil
+		})
+	}, func() error {
+		return s.queueTouches(ctx, user, parents, at, completed)
 	})
+}
+
+func (s *State) queueTouches(ctx context.Context, user int64, keys []core.RatingKey, at time.Time, counts bool) error {
+	for _, key := range keys {
+		touch := progressWrite{at: at.UTC(), counts: counts, origin: originFrom(ctx), attribution: store.CaptureQueryAttribution(ctx)}
+		if _, err := s.pending.put(progressKey{user: user, key: key}, pendingWrite{kind: watchTouch, progress: touch}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resolveAncestry preserves the encoded hierarchy for callers that construct
@@ -185,7 +199,28 @@ func watchWriteBegan(ctx context.Context) {
 // held (standalone SQLite). Queued marks are shown at once and written when the
 // writer is free, at the latest when the server stops.
 func (s *State) writeOrQueueMarks(ctx context.Context, user int64, keys []core.RatingKey, touched map[core.RatingKey]bool, watched bool, write func(context.Context) error) error {
-	if s.pending == nil || !s.pending.room(len(keys)) {
+	return s.writeOrQueue(ctx, len(keys), write, func() error {
+		for _, key := range keys {
+			var err error
+			if touched[key] {
+				err = s.queueTouches(ctx, user, []core.RatingKey{key}, s.now(), false)
+			} else {
+				err = s.queueWatchMark(ctx, user, key, watched, true)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// writeOrQueue runs write, and queue instead once write has waited for the
+// writer as long as somebody waits for an answer (watchWriterPatience). queue
+// holds n entries.
+func (s *State) writeOrQueue(ctx context.Context, n int, write func(context.Context) error, queue func() error) error {
+	s.lastSave.Store(time.Now().UnixNano())
+	if s.pending == nil || !s.pending.room(n) {
 		return write(ctx)
 	}
 	wait, cancel := context.WithCancelCause(ctx)
@@ -194,19 +229,8 @@ func (s *State) writeOrQueueMarks(ctx context.Context, user int64, keys []core.R
 	defer timer.Stop()
 	err := write(context.WithValue(wait, watchWriteBeganKey{}, timer.Stop))
 	busy := context.Cause(wait) == errWatchWriterBusy || store.IsDatabaseWriteContention(err)
-	if err == nil || !busy || ctx.Err() != nil || !s.pending.room(len(keys)) {
+	if err == nil || !busy || ctx.Err() != nil || !s.pending.room(n) {
 		return err
 	}
-	for _, key := range keys {
-		if touched[key] {
-			touch := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), attribution: store.CaptureQueryAttribution(ctx)}
-			_, err = s.pending.put(progressKey{user, key}, pendingWrite{kind: watchTouch, progress: touch})
-		} else {
-			err = s.queueWatchMark(ctx, user, key, watched, true)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return queue()
 }

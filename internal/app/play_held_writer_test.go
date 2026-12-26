@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,8 @@ import (
 
 // An update of a large library builds an index that holds SQLite's only writer
 // for up to half a minute. A film whose copies were never listed before starts
-// all the same, and "watched" is accepted and shown.
+// all the same, and what its viewer does is accepted and shown: the position, a
+// rating, "watched", and the film's return to Continue Watching.
 func TestPlayStartsWhileTheWriterIsHeld(t *testing.T) {
 	for _, tc := range []struct {
 		app core.Protocol
@@ -62,6 +64,9 @@ func TestPlayStartsWhileTheWriterIsHeld(t *testing.T) {
 						}
 					}
 				}
+				if err := errors.Join(a.state.HideContinue(ctx, viewer.ID, item), a.discoveryPersonal.RemoveContinue(ctx, viewer.ID, item)); err != nil {
+					t.Fatal(err)
+				}
 				writer, err := a.db.BeginTx(ctx, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -75,6 +80,19 @@ func TestPlayStartsWhileTheWriterIsHeld(t *testing.T) {
 					do(http.MethodGet, menu, "")
 					decision := do(http.MethodGet, "/video/:/transcode/universal/decision?path=%2Flibrary%2Fmetadata%2F"+key+"&mediaIndex="+media+"&partIndex=0&protocol=http&directPlay=1&directStream=1&hasMDE=1&session=play&X-Plex-Session-Identifier=play", "")
 					do(http.MethodGet, strings.ReplaceAll(match(`/library/parts/[^"]+`, decision), "&amp;", "&"), "")
+					// The film lasts half a second: seen to its end.
+					for _, at := range []string{"100", "480"} {
+						do(http.MethodGet, "/:/timeline?ratingKey="+key+"&key=%2Flibrary%2Fmetadata%2F"+key+"&state=playing&time="+at+"&duration=500&X-Plex-Session-Identifier=play", "")
+					}
+					title, err := a.catalog.Get(ctx, item)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, hidden, err := a.state.ContinueHiddenAt(ctx, viewer.ID, item); err != nil || hidden || !a.discoveryPersonal.ContinueAllowed(ctx, viewer.ID, title) {
+						t.Fatalf("still removed from Continue Watching %t, %v", hidden, err)
+					}
+					do(http.MethodPut, "/:/rate?key="+key+"&identifier=com.plexapp.plugins.library&rating=8", "")
+					do(http.MethodGet, "/:/unscrobble?key="+key+"&identifier=com.plexapp.plugins.library", "")
 					do(http.MethodGet, "/:/scrobble?key="+key+"&identifier=com.plexapp.plugins.library", "")
 				} else {
 					id := ids.RatingKeyGUID(item)
@@ -86,6 +104,8 @@ func TestPlayStartsWhileTheWriterIsHeld(t *testing.T) {
 					t.Helper()
 					if status, err := a.state.Get(ctx, viewer.ID, item); err != nil || status.ViewCount != 1 {
 						t.Fatalf("watched %+v, %v", status, err)
+					} else if app == "plex" && status.UserRating != 8 {
+						t.Fatalf("rated %+v", status)
 					}
 				}
 				watched()

@@ -150,8 +150,32 @@ func (d *Discovery) RestoreContinue(ctx context.Context, uid int64, key core.Rat
 	if e != nil {
 		return e
 	}
-	_, e = d.db.ExecContext(ctx, `DELETE FROM personalize_discovery_hidden WHERE user_id=? AND item_key=?`, uid, discoveryIdentity(t))
-	return e
+	// Every report of a player asks for this, and nearly none has anything to
+	// restore. Only a title that is dismissed needs the writer.
+	identity := discoveryIdentity(t)
+	var dismissed bool
+	if e = d.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM personalize_discovery_hidden WHERE user_id=? AND item_key=?)`, uid, identity).Scan(&dismissed); e != nil || !dismissed {
+		return e
+	}
+	restore := func(ctx context.Context) error {
+		_, err := d.db.ExecContext(ctx, `DELETE FROM personalize_discovery_hidden WHERE user_id=? AND item_key=?`, uid, identity)
+		return err
+	}
+	if later, ok := d.state.(laterRestorer); ok {
+		return later.RestoreDismissed(ctx, uid, identity, restore)
+	}
+	return restore(ctx)
+}
+
+// laterRestorer keeps a restore while something holds SQLite's only writer.
+type laterRestorer interface {
+	RestoreDismissed(ctx context.Context, user int64, key core.RatingKey, run func(context.Context) error) error
+	DismissedRestored(user int64, key core.RatingKey) bool
+}
+
+func (d *Discovery) dismissedRestored(uid int64, key core.RatingKey) bool {
+	later, ok := d.state.(laterRestorer)
+	return ok && later.DismissedRestored(uid, key)
 }
 func (d *Discovery) ContinueAllowed(ctx context.Context, uid int64, t *core.Title) bool {
 	if t == nil {
@@ -159,7 +183,7 @@ func (d *Discovery) ContinueAllowed(ctx context.Context, uid int64, t *core.Titl
 	}
 	var n int
 	e := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM personalize_discovery_hidden WHERE user_id=? AND item_key=?`, uid, discoveryIdentity(t)).Scan(&n)
-	return e == nil && n == 0
+	return e == nil && (n == 0 || d.dismissedRestored(uid, discoveryIdentity(t)))
 }
 
 // FilterContinue deduplicates episodes by their parent show's TMDB identity and
@@ -210,7 +234,7 @@ func (d *Discovery) filterContinue(ctx context.Context, u *core.User, titles []c
 		}
 		for rows.Next() {
 			var k int64
-			if rows.Scan(&k) == nil {
+			if rows.Scan(&k) == nil && !d.dismissedRestored(u.ID, core.RatingKey(k)) {
 				hidden[core.RatingKey(k)] = true
 			}
 		}

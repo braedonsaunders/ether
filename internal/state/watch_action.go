@@ -37,6 +37,7 @@ type progressWrite struct {
 	discAuthored     bool
 	publishLocalMark bool
 	plexTree         bool // a mark from Plex, whose history lists films only
+	counts           bool // a touch that also counts a view of the show and the season
 	offline          *frontend.OfflineProgress
 	offlineResult    *frontend.TimelinePersistenceResult
 }
@@ -155,7 +156,7 @@ func mergePendingWatch(old, w progressWrite, resumeAfter time.Duration) (progres
 			w.at = old.at.Add(time.Nanosecond)
 		}
 		w.before = &old
-		if old.kind == watchTouch {
+		if old.kind == watchTouch && !old.counts {
 			w.before = old.before
 		}
 		return w, true
@@ -279,6 +280,9 @@ func reduceWatchAction(cur *row, w progressWrite, now time.Time, resumeAfter tim
 		}
 	case watchTouch:
 		cur.ws.LastViewedAt = now
+		if w.counts {
+			cur.ws.ViewCount++
+		}
 	case watchUnscrobble:
 		applyWatchTransition(cur, unwatch, 0, 0)
 		if w.plexTree {
@@ -448,7 +452,7 @@ func (s *State) foldPendingWatchLocked(ctx context.Context, user int64, keys []c
 			continue
 		}
 		delete(snapshot, key)
-		k := progressKey{user, key}
+		k := progressKey{user: user, key: key}
 		applied, err := s.applyWatchChainLocked(ctx, k, w.progress, true)
 		events = append(events, applied...)
 		if err != nil {

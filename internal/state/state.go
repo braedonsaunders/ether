@@ -254,6 +254,7 @@ type State struct {
 	db                *sql.DB
 	log               *slog.Logger
 	now               func() time.Time
+	lastSave          atomic.Int64 // when somebody last saved something (Saves)
 
 	// wmu serialises this process's read-modify-write updates of watch rows
 	// so they do not retry against each other. Correctness across processes
@@ -482,6 +483,9 @@ func (s *State) shouldSkipResume(ctx context.Context, key core.RatingKey) bool {
 type progressKey struct {
 	user int64
 	key  core.RatingKey
+	// own is empty for what is watched of a title. Its rating and its return to
+	// Continue Watching wait beside that, and each only replaces itself.
+	own watchActionKind
 }
 
 const (
@@ -913,7 +917,10 @@ func (s *State) GetMany(ctx context.Context, userID int64, keys []core.RatingKey
 	if s != nil && s.pending != nil {
 		pending = s.pending.snapshot(userID, keys)
 	}
-	return s.getMany(ctx, userID, keys, pending)
+	rated := s.pendingRatings(userID, keys)
+	out, err := s.getMany(ctx, userID, keys, pending)
+	overlayRatings(out, rated)
+	return out, err
 }
 
 func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey, pending map[core.RatingKey]pendingWrite) (map[core.RatingKey]core.WatchStatus, error) {
@@ -1019,6 +1026,7 @@ func (s *State) PageUserData(ctx context.Context, userID int64, keys []core.Rati
 	if s != nil && s.pending != nil {
 		pending = s.pending.snapshot(userID, keys)
 	}
+	rated := s.pendingRatings(userID, keys)
 	out := make(map[core.RatingKey]core.WatchStatus, len(keys))
 	saved := make(map[core.RatingKey]row, len(pending))
 	for _, key := range keys {
@@ -1119,6 +1127,7 @@ func (s *State) PageUserData(ctx context.Context, userID int64, keys []core.Rati
 		cur.ws = out[k]
 		out[k] = overlayWatchActions(cur, w, s.ResumeAfter())
 	}
+	overlayRatings(out, rated)
 	return out, nil
 }
 
@@ -1378,14 +1387,14 @@ func (s *State) submitProgress(ctx context.Context, userID int64, key core.Ratin
 	w.timelineState = frontend.TimelineStatus(ctx)
 	if s.pending != nil {
 		w.attribution = store.CaptureQueryAttribution(ctx)
-		return s.pending.put(progressKey{userID, key}, pendingWrite{kind: watchProgress, progress: w})
+		return s.pending.put(progressKey{user: userID, key: key}, pendingWrite{kind: watchProgress, progress: w})
 	}
 	if s.progress == nil {
 		err := s.progressAt(ctx, userID, key, w)
 		return err == nil, err
 	}
 	w.at = s.now()
-	_, err := s.progress.Write(ctx, progressKey{userID, key}, w)
+	_, err := s.progress.Write(ctx, progressKey{user: userID, key: key}, w)
 	return err == nil, err
 }
 
@@ -1520,7 +1529,7 @@ func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.Ratin
 	}
 	write := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), publishLocalMark: true, plexTree: plexTree,
 		attribution: store.CaptureQueryAttribution(ctx)}
-	accepted, err := s.pending.put(progressKey{userID, key}, pendingWrite{kind: kind, progress: write})
+	accepted, err := s.pending.put(progressKey{user: userID, key: key}, pendingWrite{kind: kind, progress: write})
 	if err == nil && accepted {
 		ev := watchMarkEvent(userID, key, write.at, played)
 		ev.Origin = write.origin
@@ -1552,7 +1561,7 @@ func (s *State) Rate(ctx context.Context, userID int64, key core.RatingKey, rati
 	if rating < 0 || rating > 10 || rating != rating {
 		return fmt.Errorf("rating %v out of range 0-10", rating)
 	}
-	return s.update(ctx, userID, []core.RatingKey{key}, func(cur *row, now time.Time) (bool, bool, []Event) {
+	return s.rate(ctx, userID, key, rating, false, func(cur *row, now time.Time) (bool, bool, []Event) {
 		cur.ws.UserRating = rating
 		cur.ws.UpdatedAt = now
 		cur.ratingAt = now

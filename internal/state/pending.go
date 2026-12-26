@@ -26,6 +26,9 @@ type pendingWrite struct {
 	received time.Time
 	kind     watchActionKind
 	seq      uint64
+	run      func(context.Context) error // what an own key writes (progressKey.own)
+	rating   float64
+	cleared  bool
 }
 type pendingFence struct {
 	done      chan struct{}
@@ -56,6 +59,7 @@ func newPendingWrites(s *State) *pendingWrites {
 	return p
 }
 func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
+	p.s.lastSave.Store(time.Now().UnixNano())
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, retired := p.retired[k.user]; retired {
@@ -81,10 +85,12 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 		if w.received.Before(old.received) {
 			return false, nil
 		}
-		var keep bool
-		w.progress, keep = mergePendingWatch(old.progress, w.progress, p.s.ResumeAfter())
-		if !keep {
-			return false, nil
+		if k.own == "" {
+			var keep bool
+			w.progress, keep = mergePendingWatch(old.progress, w.progress, p.s.ResumeAfter())
+			if !keep {
+				return false, nil
+			}
 		}
 	}
 	p.seq++
@@ -175,7 +181,7 @@ func (p *pendingWrites) snapshot(user int64, keys []core.RatingKey) map[core.Rat
 	defer p.mu.Unlock()
 	out := make(map[core.RatingKey]pendingWrite)
 	for _, key := range keys {
-		if w, ok := p.entries[progressKey{user, key}]; ok {
+		if w, ok := p.entries[progressKey{user: user, key: key}]; ok {
 			out[key] = w
 		}
 	}
@@ -217,7 +223,7 @@ func (p *pendingWrites) userKeys(user int64) []core.RatingKey {
 	defer p.mu.Unlock()
 	var keys []core.RatingKey
 	for k := range p.entries {
-		if k.user == user {
+		if k.user == user && k.own == "" {
 			keys = append(keys, k.key)
 		}
 	}
@@ -237,7 +243,12 @@ func (p *pendingWrites) next() (progressKey, pendingWrite, bool) {
 	return key, w, found
 }
 func (p *pendingWrites) apply(ctx context.Context, k progressKey, w pendingWrite) error {
-	err := p.s.applyWatchChain(ctx, k, w.progress, true)
+	var err error
+	if w.run != nil {
+		err = w.run(w.progress.attribution.WithContext(WithOrigin(ctx, w.progress.origin)))
+	} else {
+		err = p.s.applyWatchChain(ctx, k, w.progress, true)
+	}
 	// database/sql can roll back on its own when the attempt expires. If
 	// that rollback wins the race with Commit, Commit returns ErrTxDone.
 	if errors.Is(err, sql.ErrTxDone) && errors.Is(ctx.Err(), context.DeadlineExceeded) {

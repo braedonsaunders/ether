@@ -189,8 +189,20 @@ func continueRemovals(ctx context.Context, tx *sql.Tx, uid int64, key core.Ratin
 	return evs, rows.Err()
 }
 
+// RestoreContinue puts a title back that the viewer had removed. Every report of
+// a player asks for it, so it writes only where there is something to put back.
 func (s *State) RestoreContinue(ctx context.Context, uid int64, key core.RatingKey) error {
-	return restoreContinue(ctx, s.db, uid, key)
+	_, hidden, err := s.ContinueHiddenAt(ctx, uid, key)
+	if err != nil || !hidden {
+		return err
+	}
+	identity, err := continueIdentity(ctx, s.db, key)
+	if err != nil {
+		return err
+	}
+	return s.writeOwn(ctx, progressKey{uid, identity, watchRestore}, pendingWrite{run: func(ctx context.Context) error {
+		return restoreContinue(ctx, s.db, uid, identity)
+	}})
 }
 
 func restoreContinue(ctx context.Context, db interface {
@@ -209,7 +221,7 @@ func restoreContinue(ctx context.Context, db interface {
 // Continue Watching and when (zero when that was not recorded).
 func (s *State) ContinueHiddenAt(ctx context.Context, uid int64, key core.RatingKey) (time.Time, bool, error) {
 	identity, err := continueIdentity(ctx, s.db, key)
-	if err != nil {
+	if err != nil || s.restores(uid, identity, watchRestore) {
 		return time.Time{}, false, err
 	}
 	var at int64
@@ -279,7 +291,9 @@ func (s *State) ContinueHidden(ctx context.Context, uid int64, keys []core.Ratin
 		if err := rows.Scan(&key); err != nil {
 			return nil, err
 		}
-		out[key] = true
+		if !s.restores(uid, key, watchRestore) {
+			out[key] = true
+		}
 	}
 	return out, rows.Err()
 }

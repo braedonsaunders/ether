@@ -1,6 +1,10 @@
 package state
 
-import "github.com/braedonsaunders/ether/internal/core"
+import (
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
 
 // HasPendingWatch reports whether reads overlay queued watch writes.
 func (s *State) HasPendingWatch(uid int64) bool {
@@ -17,6 +21,12 @@ func (s *State) PendingWatchWrites() int {
 	return len(s.pending.entries)
 }
 
+// Saves reports when somebody last saved something here, a position, a mark or a
+// rating, and how many of those wait for the writer.
+func (s *State) Saves() (last time.Time, waiting int) {
+	return time.Unix(0, s.lastSave.Load()), s.PendingWatchWrites()
+}
+
 // HasPendingEpisodeWatch reports whether an episode's persisted watch state
 // may be overridden by a queued update in this process.
 func (s *State) HasPendingEpisodeWatch(uid int64) bool {
@@ -26,7 +36,7 @@ func (s *State) HasPendingEpisodeWatch(uid int64) bool {
 	s.pending.mu.Lock()
 	defer s.pending.mu.Unlock()
 	for key := range s.pending.entries {
-		if key.user == uid && key.key.Kind() == core.KindEpisode {
+		if key.user == uid && key.own == "" && key.key.Kind() == core.KindEpisode {
 			return true
 		}
 	}

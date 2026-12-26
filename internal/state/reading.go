@@ -195,7 +195,7 @@ func (s *State) applyPendingReadingActions(ctx context.Context, uid int64, key c
 	if s.pending == nil {
 		return nil
 	}
-	k := progressKey{uid, key}
+	k := progressKey{user: uid, key: key}
 	w, ok := s.pending.snapshot(uid, []core.RatingKey{key})[key]
 	if !ok {
 		return nil
