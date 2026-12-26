@@ -1068,15 +1068,18 @@ func TestMarksOfEarlierVersionsAreJudged(t *testing.T) {
 // lateDates is a catalogue whose dates are read when somebody asks for them.
 type lateDates struct {
 	*catalog.Catalog
-	silent bool
-	asked  int
-	dated  core.Title
+	silent, hangs bool
+	asked         int
+	dated         core.Title
 }
 
 func (c *lateDates) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 	c.asked++
 	if c.silent {
 		t, _ := c.CachedTitle(ctx, key)
+		if c.hangs {
+			return t, errors.Join(catalog.ErrReleaseDatesUnanswered, context.DeadlineExceeded)
+		}
 		return t, catalog.ErrReleaseDatesUnanswered
 	}
 	return &c.dated, nil
@@ -1106,6 +1109,51 @@ func TestMarkedFilmIsJudgedByItsDates(t *testing.T) {
 		x.s.acceptObservedHomeReleases(t.Context(), []core.RatingKey{key}, marked)
 		if marked[key] != want.marked || c.asked != want.asked || x.s.marks.judged == want.marked {
 			t.Fatalf("after %v: marked=%v, asked %d times, all judged=%v, want %+v", want.later, marked[key], c.asked, x.s.marks.judged, want)
+		}
+	}
+}
+
+// A provider that never answers is asked a limited number of times, also over restarts,
+// and only once in an hour when it hangs. A film with read dates doesn't wait for it.
+func TestMarksDontAskForEver(t *testing.T) {
+	for _, hangs := range []bool{false, true} {
+		x, key := digitalFilm(t, 2, map[string]int{screenNamedWeb: 5})
+		c := x.s.d.Catalog.(*catalog.Catalog)
+		dated := core.MovieKey(9)
+		for _, other := range []core.RatingKey{core.MovieKey(2), core.MovieKey(3), dated} {
+			film := x.cat.titles[key]
+			film.Key, film.IDs, film.Released = other, core.IDs{TMDB: int64(other - core.MovieKey(0))}, x.now.AddDate(0, 0, -36)
+			if err := c.UpsertTitle(t.Context(), film, true); err != nil {
+				t.Fatal(err)
+			}
+			r := core.Release{ID: other.String(), Name: screenNamedWeb, Indexer: "Fake", NZBURL: "https://secret.invalid/a", PubDate: film.Released.AddDate(0, 0, 5)}
+			if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+				t.Fatal(err)
+			}
+			x.exec(t, `INSERT INTO catalog_home_release_sources(key) VALUES(?)`, int64(other))
+		}
+		x.exec(t, `INSERT INTO catalog_home_release(key,checked,theatrical,earliest_ts) VALUES(?,1,1,?)`, int64(dated), x.now.AddDate(0, 0, 2).Unix())
+		silent := &lateDates{Catalog: c, silent: true, hangs: hangs}
+		x.s.d.Catalog = silent
+		for hour := range 3 * markRounds {
+			if hour == markRounds/2 {
+				x.s.marks = markReview{} // a restart
+			}
+			for range 3 {
+				if err := x.s.judgeMarksAgain(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			x.now = x.now.Add(time.Hour)
+		}
+		want := 2 * markRounds
+		if hangs {
+			want = markRounds
+		}
+		marked := map[core.RatingKey]bool{}
+		x.s.acceptObservedHomeReleases(t.Context(), []core.RatingKey{core.MovieKey(2), core.MovieKey(3), dated}, marked)
+		if silent.asked != want || !x.s.marks.judged || len(marked) != 2 || marked[dated] {
+			t.Errorf("hangs=%v: asked %d times, want %d; all judged=%v, marked %v", hangs, silent.asked, want, x.s.marks.judged, marked)
 		}
 	}
 }
@@ -1148,4 +1196,7 @@ func TestMarkQueriesReadOnlyTheirTitles(t *testing.T) {
 			}
 		}
 	}
+	// A damaged database can lack the index. The step runs all the same.
+	x.exec(t, `DROP INDEX availability_title`)
+	x.exec(t, judgeCopiesSQL(store.SQLite, 2), 1, 2)
 }

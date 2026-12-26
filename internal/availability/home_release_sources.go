@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -98,16 +99,18 @@ func homeReleaseSourcesChunk(d store.Dialect) store.BackfillChunk {
 }
 
 // judgeCopiesSQL makes the saved copies of those of n movies due that aren't out by
-// their dates. The movies are named inside, too, and SQLite is told the index: every
-// step would otherwise read all movies of the catalogue or all its copies.
+// their dates. SQLite has to go from these movies to their copies: every step would
+// otherwise read all movies of the catalogue or all its copies. No index is named: a
+// damaged database can lack it, and this step runs before the repair.
 func judgeCopiesSQL(d store.Dialect, n int) string {
-	index := ""
+	movies := `catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key AND h.checked=1`
+	where := ` WHERE t.key IN (` + strings.TrimSuffix(strings.Repeat("?,", n), ",") + `) AND ` + movieNotOutSQL("("+store.ClockMillisSQL(d)+")/1000")
+	const due = `next_check>0 AND state IN ('observed','policy')`
 	if d == store.SQLite {
-		index = "INDEXED BY availability_title "
+		return `UPDATE availability_releases SET next_check=0 WHERE rowid IN (
+ SELECT r.rowid FROM ` + movies + ` CROSS JOIN availability_releases r` + where + ` AND r.rating_key=t.key AND +r.` + strings.Replace(due, "state", "+r.state", 1) + `)`
 	}
-	return `UPDATE availability_releases ` + index + `SET next_check=0 WHERE next_check>0 AND state IN ('observed','policy') AND rating_key IN (
- SELECT t.key FROM catalog_titles t LEFT JOIN catalog_home_release h ON h.key=t.key AND h.checked=1
- WHERE t.key IN (` + strings.TrimSuffix(strings.Repeat("?,", n), ",") + `) AND ` + movieNotOutSQL("("+store.ClockMillisSQL(d)+")/1000") + `)`
+	return `UPDATE availability_releases SET next_check=0 WHERE ` + due + ` AND rating_key IN (SELECT t.key FROM ` + movies + where + `)`
 }
 
 // markedMoviesSQL is the marked movies that aren't out by their dates, behind a key. The
@@ -129,15 +132,18 @@ const (
 	markRulePass = "availability_rule:home_sources"
 	markRule     = 1
 	markBatch    = 200
-	// markAsks bounds the questions of one cycle to the metadata provider.
-	markAsks = 20 * time.Second
+	// markAsks bounds the questions of one cycle to the metadata provider, markRounds
+	// how often films without an answer are asked about, an hour apart. Then their marks
+	// stay.
+	markAsks   = 20 * time.Second
+	markRounds = 24
 )
 
 // judgeMarksAgain judges once the marks that an earlier version set: some of them by
 // the name of a copy alone. A mark goes when every saved copy of the movie was recorded
 // in a cinema or posted in its first weeks there, as open films are judged, and nobody
 // has played it. The dates of a movie are asked for if they haven't been read; without
-// an answer it is judged an hour later.
+// an answer it is judged an hour later. A provider that hangs is asked once in that hour.
 func (s *Service) judgeMarksAgain(ctx context.Context) error {
 	now := s.now()
 	if s.marks.judged || !s.hasCatalogTitles || now.Before(s.marks.next) {
@@ -160,19 +166,25 @@ func (s *Service) judgeMarksAgain(ctx context.Context) error {
 	if len(keys) > 0 {
 		return s.judgeMarks(ctx, keys, now)
 	}
-	if s.marks.unread {
-		s.marks = markReview{next: now.Add(time.Hour)}
-		return nil
+	unread := s.marks.unread
+	done, err := s.stepRulePass(ctx, markRulePass, markRule, func(_ context.Context, _ *sql.Tx, rounds string) (string, bool, error) {
+		round, _ := strconv.Atoi(rounds)
+		round++
+		return strconv.Itoa(round), !unread || round >= markRounds, nil
+	})
+	if err != nil {
+		return err
 	}
-	done, err := s.stepRulePass(ctx, markRulePass, markRule, func(context.Context, *sql.Tx, string) (string, bool, error) { return "", true, nil })
-	s.marks.judged = done
-	return err
+	s.marks = markReview{judged: done, next: now.Add(time.Hour)}
+	return nil
 }
 
 type markReview struct {
-	cursor         int64
-	next           time.Time
-	unread, judged bool
+	cursor int64
+	next   time.Time
+	unread bool // a film of this round has no answer
+	silent bool // the provider hangs: no more questions in this round
+	judged bool
 }
 
 func (s *Service) judgeMarks(ctx context.Context, keys []core.RatingKey, now time.Time) error {
@@ -180,8 +192,7 @@ func (s *Service) judgeMarks(ctx context.Context, keys []core.RatingKey, now tim
 	if err != nil {
 		return err
 	}
-	online, stop := context.WithTimeout(ctx, markAsks)
-	defer stop()
+	until := time.Now().Add(markAsks)
 	var wrong []core.RatingKey
 	last := s.marks.cursor
 	for _, key := range keys {
@@ -195,12 +206,15 @@ func (s *Service) judgeMarks(ctx context.Context, keys []core.RatingKey, now tim
 			return err
 		}
 		if len(copies) > 0 && !t.HomeReleaseChecked {
-			if online.Err() != nil && last != s.marks.cursor {
+			if !time.Now().Before(until) {
 				break // the next cycle goes on here
 			}
-			dated, err := s.readReleaseDates(online, t)
-			if ctx.Err() != nil {
-				return ctx.Err()
+			dated, err := t, error(nil)
+			if !s.marks.silent {
+				if dated, err = s.readReleaseDates(ctx, t); ctx.Err() != nil {
+					return ctx.Err()
+				}
+				s.marks.silent = errors.Is(err, context.DeadlineExceeded)
 			}
 			if err != nil || !dated.HomeReleaseChecked {
 				s.marks.unread = true
