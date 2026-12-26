@@ -2294,6 +2294,12 @@ func (env *rankEnv) audio(profile core.QualityProfile, req core.ResolveRequest) 
 	env.wantedSubs = wantedSubtitles(req.User)
 }
 
+// pickedByHand reports the copy that somebody chose from the versions. A channel asks
+// for the copy it has ready by its ID, too, and is nobody's hand.
+func pickedByHand(ctx context.Context, req core.ResolveRequest, id string) bool {
+	return id != "" && req.Prefer == id && !core.IsAutoVersionSelector(req.Prefer) && !core.AutomaticVersion(ctx) && req.Client.BroadcastBitrateKbps == 0
+}
+
 func isPinned(rel core.Release, pinID string, env rankEnv) bool {
 	return (pinID != "" && rel.ID == pinID) || (env.consolePin != nil && sameConsoleSource(rel, *env.consolePin))
 }
@@ -2606,8 +2612,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			// The dates can be wrong or missing, for example for a regional film.
 			// Somebody who picks exactly this copy gets it, and the owner's pin says
 			// that it is real; a grab of Radarr doesn't.
-			picked := req.Prefer == results[i].ID && !core.IsAutoVersionSelector(req.Prefer) && !core.AutomaticVersion(ctx) && !onChannel
-			if reason != "" && !picked && !(ownerVouches && isPinned(results[i], pinID, env)) {
+			if reason != "" && !pickedByHand(ctx, req, results[i].ID) && !(ownerVouches && isPinned(results[i], pinID, env)) {
 				inputs[i].identityReason = reason
 			}
 		}

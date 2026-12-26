@@ -231,6 +231,13 @@ func (s *Service) leaveToTheOtherFilm(ctx context.Context, t *core.Title, req co
 		matched, _ := releaseparse.CompareTitleIDs(c.rel.ReportedTitleIDs(), t.IDs)
 		return !matched && !c.rel.OwnerMatch && !c.rel.GrantedLocalFile() && c.rel.Info.Year != 0 && c.rel.Info.Year != t.Year
 	}
+	// A channel ranks only what is ready now. A copy of this film that is known and not
+	// ready counts there as well: the channel then opens the film in the ordinary way.
+	known, _ := ctx.Value(filmEvidenceKey{}).([]core.Release)
+	for _, r := range known {
+		matched, _ := releaseparse.CompareTitleIDs(r.ReportedTitleIDs(), t.IDs)
+		certain = certain || matched || r.Info.Year == t.Year && releasepolicy.FitsFilm(t, r)
+	}
 	for _, c := range cands {
 		matched, _ := releaseparse.CompareTitleIDs(c.rel.ReportedTitleIDs(), t.IDs)
 		beside = beside || apart(c)
@@ -242,7 +249,7 @@ func (s *Service) leaveToTheOtherFilm(ctx context.Context, t *core.Title, req co
 	ask, cancel := s.otherFilmBudget(ctx)
 	defer cancel()
 	return slices.DeleteFunc(cands, func(c candidate) bool {
-		if !apart(c) || c.rel.ID == pinID || c.rel.ID == req.Prefer {
+		if !apart(c) || c.rel.ID == pinID || pickedByHand(ctx, req, c.rel.ID) {
 			return false
 		}
 		for _, name := range releasepolicy.NamesToAsk(t, c.rel) {

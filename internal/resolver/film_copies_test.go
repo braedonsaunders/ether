@@ -616,3 +616,41 @@ func TestNamesakesYearShowsNothing(t *testing.T) {
 		}
 	}
 }
+
+// A channel leaves a copy to the other film as Play does, also when this film's own is
+// known but not ready. A film that has no copy with its own year airs as before.
+func TestChannelLeavesACopyToTheOtherFilm(t *testing.T) {
+	own := filmRel("The.Quiet.Harbour.2017.720p.BluRay.H264-BBB", 900)
+	other := filmRel("The.Quiet.Harbour.2016.1080p.BluRay.H264-AAA", 900)
+	film := recentFilm(3400, -3300)
+	film.Title, film.OriginalTitle, film.Language, film.Year = "The Quiet Harbour", "", "", 2017
+	caps := webCaps()
+	caps.BroadcastBitrateKbps = 40000
+	for _, tc := range []struct {
+		name   string
+		copies []core.Release
+		ready  []core.Release
+		want   string
+	}{
+		{"its own isn't ready", []core.Release{other, own}, []core.Release{other}, ""},
+		{"its own is ready", []core.Release{other, own}, []core.Release{other, own}, own.ID},
+		{"it has no own copy", []core.Release{other}, []core.Release{other}, other.ID},
+	} {
+		s := filmService(t, Options{OtherFilmNamed: func(_ context.Context, _ core.RatingKey, name string, year, beside int) (bool, error) {
+			return releaseparse.TitlesMatch(name, film.Title) && year-beside <= 2016 && year+beside >= 2016, nil
+		}}, tc.copies...)
+		for _, r := range tc.ready {
+			s.markVerifiedKeys(t.Context(), s.allVerificationKeys(r))
+		}
+		for _, prefer := range []string{"", other.ID} {
+			want := tc.want
+			if prefer != "" && want == own.ID {
+				want = "" // asked for by its ID the other film's copy isn't this film's either
+			}
+			got, _ := s.readyChannelFrom(t.Context(), core.ResolveRequest{Title: film, Client: caps, Prefer: prefer}, tc.copies)
+			if got.ID != want {
+				t.Errorf("%s, asked for %q: the channel takes %q, want %q", tc.name, prefer, got.ID, want)
+			}
+		}
+	}
+}
