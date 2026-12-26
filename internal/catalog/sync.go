@@ -930,8 +930,13 @@ func (c *Catalog) collectionDetailPass(ctx context.Context, after core.RatingKey
 	if store.UpgradeProgress(ctx, c.db).Pending() {
 		return after, collectionDetailBacklog
 	}
-	if !c.TMDBConfigured() || c.syncing.Load() {
+	if !c.TMDBConfigured() {
 		return after, time.Hour
+	}
+	// A series of a list stays hidden until its details are here, and a new
+	// server's first sync runs just when the first round comes.
+	if c.syncing.Load() {
+		return after, collectionDetailBacklog
 	}
 	next, err := c.warmCollectionDetails(ctx, after)
 	if err == nil && next != 0 {

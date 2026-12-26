@@ -91,3 +91,20 @@ func TestCollectionDetailsAskAgainBetweenTitles(t *testing.T) {
 		t.Fatalf("%d series fetched while somebody waited, want at most the first", n)
 	}
 }
+
+// A sync ends in minutes. The series of a new server's lists don't wait an hour
+// for their details because one ran when their turn came.
+func TestCollectionDetailsComeSoonAfterASync(t *testing.T) {
+	c, calls := collectionSeriesCatalog(t)
+	addCollectionMembers(t, c, 7, true, bareShow(100, time.Date(2020, 1, 10, 0, 0, 0, 0, time.UTC)))
+	c.syncing.Store(true)
+	after := core.ShowKey(99)
+	next, wait := c.collectionDetailPass(t.Context(), after)
+	if next != after || wait != collectionDetailBacklog || calls.Load() != 0 {
+		t.Fatalf("during a sync: from %d, again after %s, %d fetched", next, wait, calls.Load())
+	}
+	c.syncing.Store(false)
+	if _, _ = c.collectionDetailPass(t.Context(), next); calls.Load() != 1 {
+		t.Fatalf("after the sync: %d series fetched, want 1", calls.Load())
+	}
+}
