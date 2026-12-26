@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/stremiolinks"
 )
 
 func (i *instance) meta(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +88,9 @@ func (i *instance) buildMeta(r *http.Request, credential string, viewer *fronten
 	if trailers, streams := stremioTrailers(detail.Extras); len(trailers) > 0 {
 		meta["trailers"] = trailers
 		meta["trailerStreams"] = streams
+	}
+	if links := stremiolinks.For(typ, title); len(links) > 0 {
+		meta["links"] = links
 	}
 	return meta
 }

@@ -343,3 +343,18 @@ func TestBrowseIssuesOnlyViewerScopedLANMedia(t *testing.T) {
 		t.Fatalf("remote media %d", w.Code)
 	}
 }
+
+func TestVideoItemsNameCastAndStudio(t *testing.T) {
+	title := frontend.Title{Key: 5, Title: "Harbour", Type: "movie", Cast: []frontend.Person{{Name: "Ann Lee"}, {Name: "Ann Lee"}}, Studios: []string{"North & Co"}}
+	raw, err := xml.Marshal(objectFor(title, "view:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(raw); strings.Count(got, "<upnp:actor>Ann Lee</upnp:actor>") != 1 || !strings.Contains(got, "<dc:publisher>North &amp; Co</dc:publisher>") {
+		t.Fatalf("item %s", got)
+	}
+	title.Type = "show"
+	if raw, err = xml.Marshal(objectFor(title, "view:1")); err != nil || strings.Contains(string(raw), "upnp:actor") {
+		t.Fatalf("container %s %v", raw, err)
+	}
+}

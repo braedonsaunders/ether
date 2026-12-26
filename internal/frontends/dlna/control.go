@@ -120,6 +120,9 @@ type didlObject struct {
 	Restricted  string        `xml:"restricted,attr"`
 	Title       string        `xml:"dc:title"`
 	Class       string        `xml:"upnp:class"`
+	Actors      []string      `xml:"upnp:actor,omitempty"`
+	Directors   []string      `xml:"upnp:director,omitempty"`
+	Publishers  []string      `xml:"dc:publisher,omitempty"`
 	AlbumArtURI string        `xml:"upnp:albumArtURI,omitempty"`
 	Resource    *didlResource `xml:"res,omitempty"`
 }

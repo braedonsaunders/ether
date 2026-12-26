@@ -21,7 +21,28 @@ var (
 func objectFor(title frontend.Title, parent string) didlObject {
 	name, class := objectClass(title)
 	id := "item:" + strconv.FormatInt(int64(title.Key), 10) + "@" + parent
-	return didlObject{XMLName: xml.Name{Local: name}, ID: id, ParentID: parent, Restricted: "1", Title: title.Title, Class: class}
+	object := didlObject{XMLName: xml.Name{Local: name}, ID: id, ParentID: parent, Restricted: "1", Title: title.Title, Class: class}
+	// upnp:actor and upnp:director belong to video items.
+	if strings.HasPrefix(class, "object.item.videoItem") {
+		object.Actors, object.Directors = creditNames(title.Cast), creditNames(title.Directors)
+		object.Publishers = title.Studios
+	}
+	return object
+}
+
+// creditNames keeps the leading credits: a DLNA page repeats them on every
+// title.
+func creditNames(people []frontend.Person) []string {
+	var names []string
+	for _, person := range people {
+		if person.Name != "" && !slices.Contains(names, person.Name) {
+			names = append(names, person.Name)
+		}
+		if len(names) == 10 {
+			break
+		}
+	}
+	return names
 }
 
 func objectClass(title frontend.Title) (string, string) {
