@@ -63,7 +63,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/loudness"
-	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/mdblist"
 	"github.com/braedonsaunders/ether/internal/mediaservers"
@@ -324,7 +323,7 @@ type App struct {
 	familyMu           sync.Mutex
 	familyClosed       bool
 	personalHomeWrites *store.Outbox[personalHomeKey, personalHomeWrite]
-	personalHomeHashes *lru.Cache[personalHomeKey, personalHomeHash]
+	personalHomeHashes *personalHomeStored
 	// homeArtwork holds the titles Home showed (keepArtwork).
 	homeArtwork   homeArtworkTitles
 	db            *sql.DB

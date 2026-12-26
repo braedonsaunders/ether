@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -46,6 +47,36 @@ type personalHomeKey struct {
 type personalHomeHash struct {
 	config  string
 	content [sha256.Size]byte
+}
+
+// personalHomeStored remembers what is stored already. Many viewers' Homes are saved at once
+// and written behind them.
+type personalHomeStored struct {
+	mu     sync.Mutex
+	hashes *lru.Cache[personalHomeKey, personalHomeHash]
+}
+
+func newPersonalHomeStored() *personalHomeStored {
+	return &personalHomeStored{hashes: lru.New(lru.Options[personalHomeKey, personalHomeHash]{MaxEntries: 2048})}
+}
+
+func (s *personalHomeStored) has(key personalHomeKey, hash personalHomeHash) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, ok := s.hashes.Get(key)
+	return ok && stored == hash
+}
+
+func (s *personalHomeStored) add(key personalHomeKey, hash personalHomeHash) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hashes.Add(key, hash)
 }
 
 type personalHomeWrite struct {
@@ -135,10 +166,8 @@ func (p personalHomeDisk) SavePersonalHome(ctx context.Context, protocol string,
 			if pending.config == config && sha256.Sum256([]byte(pending.body)) == hash.content {
 				return nil
 			}
-		} else if cache := p.app.personalHomeHashes; cache != nil {
-			if stored, ok := cache.Get(key); ok && stored == hash {
-				return nil
-			}
+		} else if p.app.personalHomeHashes.has(key, hash) {
+			return nil
 		}
 		if !q.Enqueue(key, write) {
 			return core.ErrNotAvailable
@@ -151,7 +180,7 @@ func (p personalHomeDisk) SavePersonalHome(ctx context.Context, protocol string,
 func (a *App) initPersonalHomeWriter() {
 	// On a shared database another node can replace a saved layout.
 	if store.DialectOf(a.db) == store.SQLite {
-		a.personalHomeHashes = lru.New(lru.Options[personalHomeKey, personalHomeHash]{MaxEntries: 2048})
+		a.personalHomeHashes = newPersonalHomeStored()
 	}
 	a.personalHomeWrites = store.NewOutbox(store.OutboxOptions[personalHomeKey, personalHomeWrite]{
 		SQLiteDB: a.db,
@@ -174,9 +203,7 @@ func (a *App) storePersonalHome(ctx context.Context, key personalHomeKey, write 
 	err := store.WorkDB(ctx, a.db).QueryRowContext(ctx, `SELECT body FROM mediabrowser_personal_home
 		WHERE protocol=? AND viewer_id=? AND config=?`, key.protocol, key.viewerID, write.config).Scan(&body)
 	if err == nil && sha256.Sum256([]byte(body)) == hash.content {
-		if cache := a.personalHomeHashes; cache != nil {
-			cache.Add(key, hash)
-		}
+		a.personalHomeHashes.add(key, hash)
 		return nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -210,9 +237,7 @@ WHERE protocol=? AND viewer_id=? AND (updated_ms<? OR config NOT IN (
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if cache := a.personalHomeHashes; cache != nil {
-		cache.Add(key, hash)
-	}
+	a.personalHomeHashes.add(key, hash)
 	return nil
 }
 
