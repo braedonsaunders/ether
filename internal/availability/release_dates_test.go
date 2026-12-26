@@ -348,7 +348,7 @@ func TestFilmWithARealCopyDoesNotWaitForTheDailyChecks(t *testing.T) {
 	}{
 		{"the first copy is there", copies, nil, 20, 1, true},
 		{"no answer", copies, context.DeadlineExceeded, 20, 1, true},
-		{"every copy is missing", copies, core.ErrCopyGone, 20, realFilmChecks, false},
+		{"every copy is missing", copies, core.ErrCopyGone, 20, realCopyChecks, false},
 		{"the owner wants no checks", copies, core.ErrCopyGone, 0, 0, true},
 		{"only a doubted copy", []string{"harbor.lights.2026.web.h264-grpd"}, nil, 20, 0, false},
 		{"another film", []string{"Cold Lantern (2024) 720p WEBRip x264 -GRPG", "Harbor.Lights.The.Voyage.2024.1080p.WEBRip-GRPF"}, nil, 20, 0, false},

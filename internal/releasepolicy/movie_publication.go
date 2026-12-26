@@ -172,7 +172,7 @@ func NamesHomeSource(r core.Release) bool {
 
 // DoubtedReason reports a refusal that another copy, a date or a look can take back.
 func DoubtedReason(reason string) bool {
-	return reason == PostedBeforeHomeRelease || reason == SharedFilmName
+	return reason == PostedBeforeHomeRelease || reason == SharedFilmName || reason == PostedBeforeBroadcast
 }
 
 // firstHomeDay is the first day on which TMDB lists the film at home. A date more than

@@ -2288,7 +2288,7 @@ func upsertTitleRow(ctx context.Context, tx *sql.Tx, t core.Title, o upsertOpts,
 			return err
 		}
 	}
-	if t.Type == core.TypeEpisode || t.Type == core.TypeSeason {
+	if t.Type == core.TypeEpisode || t.Type == core.TypeSeason || t.Type == core.TypeShow && (t.Released.IsZero() || t.Released.Unix() > now) {
 		if err := applyEpisodeRelease(ctx, tx, t.Key); err != nil {
 			return err
 		}

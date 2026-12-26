@@ -97,7 +97,7 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 	uhdOpening := req.Client.ChannelPreloadMaxHeight() == 2160
 
 	doubted := map[string]bool{}
-	uses := s.filmUses(ctx, req.Title, nil, results, nil, nil)
+	uses := s.copyUses(ctx, req.Title, nil, results, nil, nil)
 	s.openFilmUses(ctx, req.Title, uses)
 	for i, use := range uses {
 		doubted[results[i].ID] = doubted[results[i].ID] || doubtedCopy(use) != ""

@@ -114,7 +114,7 @@ func (s *Service) openFilmUses(ctx context.Context, t *core.Title, uses []releas
 		return
 	}
 	for i := range uses {
-		if uses[i].Use == releasepolicy.CopyDoubted && uses[i].Reason != releasepolicy.TooSoon {
+		if uses[i].Use == releasepolicy.CopyDoubted && uses[i].Reason != releasepolicy.TooSoon && uses[i].Reason != releasepolicy.UnnamedTooSoon {
 			uses[i].Use = releasepolicy.CopyBehind
 		}
 	}
@@ -137,8 +137,11 @@ func (s *Service) namesakesOf(ctx context.Context, t *core.Title) ([]core.Title,
 func doubtedCopy(j releasepolicy.CopyJudgement) string {
 	switch j.Use {
 	case releasepolicy.CopyDoubted:
-		if j.Reason == releasepolicy.SharedName {
+		switch j.Reason {
+		case releasepolicy.SharedName:
 			return releasepolicy.SharedFilmName
+		case releasepolicy.PostedBeforeBroadcast, releasepolicy.UnnamedTooSoon:
+			return releasepolicy.PostedBeforeBroadcast
 		}
 		return releasepolicy.PostedBeforeHomeRelease
 	case releasepolicy.CopyRefused:

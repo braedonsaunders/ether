@@ -61,6 +61,17 @@ var (
 // Bare website stamps require a known host and a spaced dash to preserve domain-like titles.
 var reLeadingSiteWatermark = regexp.MustCompile(`(?i)^(?:\[www\.[^\]]+\]\s*[-–—]?\s*|www\.(?:5movierulz\.company|1tamilmv\.de)[ \t]+[-–—][ \t]+)`)
 
+// The title before an episode number doesn't begin with a website.
+var reSiteBeforeEpisode = regexp.MustCompile(`(?i)^www(?:\.[a-z0-9-]+)+[ \t]+[-–—][ \t]+(.+\bS\d{1,2}E\d{1,3}\b.*)$`)
+
+func stripSiteWatermark(raw string) string {
+	raw = strings.TrimSpace(reLeadingSiteWatermark.ReplaceAllString(raw, ""))
+	if rest := reSiteBeforeEpisode.FindStringSubmatch(raw); rest != nil {
+		return rest[1]
+	}
+	return raw
+}
+
 var containers = map[string]bool{
 	"mkv": true, "mp4": true, "avi": true, "m4v": true, "mov": true,
 	"wmv": true, "ts": true, "m2ts": true, "webm": true, "mpg": true, "mpeg": true,
@@ -129,7 +140,7 @@ func parseName(name string) core.ReleaseInfo {
 	if raw == "" {
 		return info
 	}
-	raw = strings.TrimSpace(reLeadingSiteWatermark.ReplaceAllString(raw, ""))
+	raw = stripSiteWatermark(raw)
 	if raw == "" {
 		return info
 	}

@@ -411,7 +411,8 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
 	dailyMatch := daily && (releaseparse.TitleMatchesAny(info, title.ShowTitle, title.ShowAlternativeTitles) ||
 		releaseparse.TitleMatchesAny(info, title.ShowOriginalTitle, []string{title.ShowEnglishTitle}) ||
-		(rel.Target != nil && releaseparse.TitleMatchesAny(info, title.ShowTitle, rel.Target.ShowTitles)))
+		(rel.Target != nil && releaseparse.TitleMatchesAny(info, title.ShowTitle, rel.Target.ShowTitles)) ||
+		releaseparse.DatedSeriesMatches(info, title.ShowTitle))
 	if daily && !idMatch && !dailyMatch {
 		return "daily_episode_identity"
 	}

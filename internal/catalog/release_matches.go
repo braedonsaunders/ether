@@ -19,6 +19,8 @@ const releaseMatchCols = `SELECT t.key,t.type,t.tmdb_id,t.imdb,t.tvdb,t.title,t.
 // never spends a metadata API call per feed item. Ambiguous names are ignored;
 // explicit identifier conflicts always defeat a textual match. Season packs are
 // expanded only to locally known episodes, never to invented episode identities.
+// An episode counts also before its listed date: whether a copy of it is real is
+// judged by whoever wants to show it.
 // Each result uses the position of its release in the input.
 func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) ([][]core.Title, error) {
 	byName := map[string][]int{}
@@ -79,8 +81,7 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				}
 				seen[i][t.Key] = true
 				r := releases[i]
-				tv := len(r.Info.Seasons) > 0 || len(r.Info.Episodes) > 0 || r.Info.AirDate != "" || r.Info.FullSeason || r.Category/1000 == 5
-				if (t.Type == core.TypeShow) != tv {
+				if (t.Type == core.TypeShow) != releaseOfSeries(r) {
 					continue
 				}
 				same, conflict := releaseparse.CompareTitleIDs(r.TitleIDs, t.IDs)
@@ -116,6 +117,28 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		}
 		if err := lookup(releaseMatchCols+`WHERE t.`+column+`=? LIMIT ?`, arg, indices); err != nil {
 			return nil, err
+		}
+	}
+	// Most copies on a page share a few names.
+	others, _ := ctx.Value(otherNamesKey{}).(map[otherName]core.RatingKey)
+	if others == nil {
+		others = map[otherName]core.RatingKey{}
+	}
+	for i, r := range releases {
+		if len(matches[i]) > 0 || overflow[i] || r.Info.Title == "" || !releaseOfSeries(r) {
+			continue
+		}
+		name := otherName{r.Info.Title, r.Info.AirDate, r.Info.Year, r.TitleIDs}
+		key, asked := others[name]
+		if !asked {
+			var err error
+			if key, err = c.releaseShowByOtherName(ctx, r); err != nil {
+				return nil, err
+			}
+			others[name] = key
+		}
+		if key != 0 {
+			matches[i] = []core.RatingKey{key}
 		}
 	}
 	type showLayout struct {
@@ -170,7 +193,7 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			coords = releaseCoordinates(entry.layout, r.Info)
 		}
 		if len(coords) == 0 && !hasRegularEpisode(entry.layout) && entry.layout.Order == tmdbAired &&
-			entry.title.IDs.TMDB > 0 && !entry.title.Adult && entry.title.IsReleased(c.now()) &&
+			entry.title.IDs.TMDB > 0 && !entry.title.Adult &&
 			(releaseparse.EpisodeMatches(r.Info, 1, 1) || releaseSeasonPack(r.Info, 1)) {
 			// Feed-first evidence for an unmirrored TMDB premiere. It does
 			// not insert an episode or infer a provider-only identity.
@@ -190,9 +213,6 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			return nil, err
 		}
 		for _, t := range episodes {
-			if !t.IsReleased(c.now()) {
-				continue
-			}
 			show := entry.title
 			t.ShowKey, t.ShowIDs = show.Key, show.IDs
 			if t.ShowTitle == "" {
@@ -209,6 +229,10 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 		}
 	}
 	return out, nil
+}
+
+func releaseOfSeries(r core.Release) bool {
+	return len(r.Info.Seasons) > 0 || len(r.Info.Episodes) > 0 || r.Info.AirDate != "" || r.Info.FullSeason || r.Category/1000 == 5
 }
 
 func releaseSeasonPack(info core.ReleaseInfo, season int) bool {

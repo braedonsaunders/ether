@@ -46,6 +46,7 @@ func (s *Service) SearchEvidenceCandidate(ctx context.Context, t *core.Title, re
 	}
 	uses := s.filmUses(ctx, t, namesakes, releases, nil, nil)
 	env.filmLater = true
+	env.episodeUses = s.episodeUsesByID(ctx, t, releases)
 	search := s.withAnimeNames(ctx, s.numberedRequest(ctx, s.cachedSearchRequest(t), true), t)
 	for i, release := range releases {
 		if ctx.Err() != nil {
@@ -207,6 +208,7 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 	env.filmLater = true
 	accepted := make([]core.Release, 0, len(rs))
 	var acceptedAt []int
+	env.episodeUses = e.s.episodeUsesByID(ctx, t, rs)
 	if len(rs) > 1 {
 		// Each release is ranked on its own below. Read what those rankings
 		// look up once for all of them, not once for each.
@@ -282,7 +284,7 @@ func (e *feedEvaluation) Close() {
 
 func volatileFeedReason(reason string) bool {
 	switch reason {
-	case releasepolicy.PostedBeforeHomeRelease, releasepolicy.SharedFilmName: // another copy can show that it is real
+	case releasepolicy.PostedBeforeHomeRelease, releasepolicy.SharedFilmName, releasepolicy.PostedBeforeBroadcast: // another copy can show that it is real
 		return true
 	case "marked bad", "source recently failed health check; retrying later", errFormatTimeout.Error():
 		return true
@@ -304,12 +306,16 @@ func (e *feedEvaluation) judge(ctx context.Context, t *core.Title, r core.Releas
 	if env.filmNamesakes, err = e.s.namesakesOf(ctx, t); err != nil {
 		return r, "", err
 	}
+	env.episodeUses = e.s.episodeUsesByID(ctx, t, []core.Release{r})
 	return e.judgeWith(ctx, req, sreq, env, r)
 }
 
 // judgeWith ranks the release on its own, exactly as a one-result search.
 func (e *feedEvaluation) judgeWith(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, env rankEnv, r core.Release) (core.Release, string, error) {
-	if reason := packEvidenceReason(r, sreq); reason != "" {
+	if reason := packEvidenceReason(r, sreq, env.episodeUses[r.ID].Use.Shows()); reason != "" {
+		if doubt := doubtedCopy(env.episodeUses[r.ID]); doubt != "" {
+			reason = doubt // it can hold the episode when that one's day is over
+		}
 		return r, reason, nil
 	}
 	// The evaluation may be reused under another context, so the kind is
@@ -340,13 +346,14 @@ func (e *feedEvaluation) judgeWith(ctx context.Context, req core.ResolveRequest,
 // not shown to hold. A Usenet season pack is narrowed to one episode only when
 // its NZB is fetched, so from its name alone it proves just the episodes it
 // lists ("S01E03-E10"): a bare "S01" says nothing about a premiere that may
-// not be in it. Torrent packs are unchanged. "" accepts.
-func packEvidenceReason(r core.Release, sreq core.SearchRequest) string {
+// not be in it, unless the pack was posted when that episode was out. Its check then
+// looks for the episode's files. Torrent packs are unchanged. "" accepts.
+func packEvidenceReason(r core.Release, sreq core.SearchRequest, holdsEpisode bool) string {
 	if sreq.Type != core.TypeEpisode || !r.Info.FullSeason || r.Protocol != core.ProtocolUsenet {
 		return ""
 	}
-	if !packCoversSeasonCour(r.Info, sreq) || len(r.Info.Episodes) == 0 {
-		return "season pack does not list the episode"
+	if !packCoversSeasonCour(r.Info, sreq) || len(r.Info.Episodes) == 0 && !holdsEpisode {
+		return releasepolicy.PackWithoutList
 	}
 	return ""
 }

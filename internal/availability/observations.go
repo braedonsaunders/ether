@@ -29,7 +29,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 		return nil
 	}
 	input := s.discoverySnapshot()
-	if !input.evidenceEligible(*t) || !t.IsReleased(input.now) {
+	if !input.awaitsCopy(*t) || !t.IsReleased(input.now) && t.Type != core.TypeEpisode {
 		return nil
 	}
 	publication := releasepolicy.MoviePublicationFor(t, input.now)
@@ -63,7 +63,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 	// gate. A search listing alone should not launch a brand-new series.
 	premiereWaiting := t.Type == core.TypeEpisode && t.Season == 1 && t.Episode == 1 && input.now.Sub(t.Released) < showEvidence
 	canOpen := interactive && s.hasGateTable && !t.Adult &&
-		(t.Key.Kind() == core.KindMovie || t.Key.Kind() == core.KindEpisode) && input.needsEvidence(*t) &&
+		(t.Key.Kind() == core.KindMovie || t.Key.Kind() == core.KindEpisode) && (input.needsEvidence(*t) || t.Released.IsZero()) &&
 		input.availability.ModeFor(kind) == config.ModePlayable &&
 		!s.isGateOpen(ctx, input.gatePolicy, t.Key)
 	cacheOnlyDetail := interactive && core.IndexerPurpose(ctx) == core.IndexerPurposeDetail && core.CachedIndexerSearch(ctx)
@@ -119,7 +119,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 			if err := s.remember(ctx, match.source, *t, match.release, input.policy); err == nil {
 				recorded = true
 				observations = slices.Delete(observations, row, row+1)
-				if err := s.openGate(ctx, input.gatePolicy, t.Key, searchEvidenceSource, input.now.Unix()); err != nil {
+				if err := s.openUnchecked(ctx, input.gatePolicy, t, input.now); err != nil {
 					s.log.Debug("availability search evidence could not be saved", "error", err)
 				}
 			}

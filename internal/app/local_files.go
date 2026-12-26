@@ -56,6 +56,9 @@ func (a *App) localMediaService() *localmedia.Service {
 			if a.resolver != nil {
 				a.resolver.InvalidateDetailVariants()
 			}
+			if a.availability != nil {
+				a.availability.OwnFilesChanged()
+			}
 		},
 	})
 	if err != nil {

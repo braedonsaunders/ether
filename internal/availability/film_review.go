@@ -31,9 +31,9 @@ const (
 	filmCopiesMax = 500
 	// staleRefusals is how many refusals of an earlier version one cycle asks again.
 	staleRefusals = 2000
-	// realFilmChecks is how many copies of one film are checked in one go outside
+	// realCopyChecks is how many copies of one title are checked in one go outside
 	// the daily allowance.
-	realFilmChecks = 3
+	realCopyChecks = 3
 )
 
 // waitingTitleKey marks the check of a title that isn't shown before it.
@@ -70,10 +70,10 @@ func (s *Service) savedFilmCopies(ctx context.Context, key core.RatingKey) ([]sa
 	return out, rows.Err()
 }
 
-// FilmCopies returns the saved copies of a film, whatever was thought of them.
+// FilmCopies returns the saved copies of a film or an episode, whatever was thought of them.
 // Together they show whether one of them is real.
 func (s *Service) FilmCopies(ctx context.Context, t *core.Title) []core.Release {
-	if t == nil || t.Key.Kind() != core.KindMovie {
+	if t == nil || t.Key.Kind() != core.KindMovie && t.Key.Kind() != core.KindEpisode {
 		return nil
 	}
 	saved, err := s.savedFilmCopies(ctx, t.Key)
@@ -87,10 +87,10 @@ func (s *Service) FilmCopies(ctx context.Context, t *core.Title) []core.Release 
 	return out
 }
 
-// FilmShown reports a film that is shown because a copy was found.
+// FilmShown reports a film or an episode that is shown because a copy was found.
 func (s *Service) FilmShown(ctx context.Context, key core.RatingKey) bool {
 	input := s.discoverySnapshot()
-	if input.availability.ModeFor(hiddenMovies) == config.ModeDigital {
+	if key.Kind() == core.KindMovie && input.availability.ModeFor(hiddenMovies) == config.ModeDigital {
 		marked := map[core.RatingKey]bool{}
 		s.acceptObservedHomeReleases(ctx, []core.RatingKey{key}, marked)
 		return marked[key]
@@ -109,9 +109,9 @@ func (s *Service) askRefusalsAgain(ctx context.Context) error {
 		s.startedAt = s.now()
 	}
 	// Reading and sorting them needs no writer; each part is changed by its keys.
-	rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id FROM availability_releases WHERE state='policy' AND reason IN (?,?) AND next_check>0 AND next_check<?
+	rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id FROM availability_releases WHERE state='policy' AND reason IN (?,?,?) AND next_check>0 AND next_check<?
  ORDER BY priority DESC,rating_key,id LIMIT ?`,
-		releasepolicy.PostedBeforeHomeRelease, releasepolicy.PostedBeforeScreening, s.startedAt.Add(24*time.Hour).Unix(), staleRefusals)
+		releasepolicy.PostedBeforeHomeRelease, releasepolicy.PostedBeforeScreening, releasepolicy.PackWithoutList, s.startedAt.Add(24*time.Hour).Unix(), staleRefusals)
 	if err != nil {
 		return err
 	}
@@ -358,22 +358,27 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 	return true, nil
 }
 
-// hideUnavailableFilm takes a film away that was shown before a check, when every
+// hideUnavailable takes a title away that was shown before a check, when every
 // real copy has turned out to be missing. Anything that can't be told leaves it.
-func (s *Service) hideUnavailableFilm(ctx context.Context, policy string, key core.RatingKey) error {
-	if !s.hasGateTable || policy == "" || key.Kind() != core.KindMovie {
+func (s *Service) hideUnavailable(ctx context.Context, policy string, t *core.Title) error {
+	if !s.hasGateTable || policy == "" || !copiesDecide(t, s.now()) {
 		return nil
-	}
-	t, err := s.verifyTitle(ctx, key, s.now())
-	if err != nil || t == nil {
-		return err
 	}
 	if p := releasepolicy.MoviePublicationFor(t, s.now()); p.DoubtOver || p.LateSettled {
 		return nil // it is out by now, whatever is saved
 	}
+	hidden, err := s.closeUnavailable(ctx, policy, t.Key)
+	if err != nil || !hidden {
+		return err
+	}
+	s.gateChanged()
+	return s.forgetPlayableEpisode(ctx, t.Key)
+}
+
+func (s *Service) closeUnavailable(ctx context.Context, policy string, key core.RatingKey) (bool, error) {
 	tx, finish, err := s.beginPolicyWrite(ctx, policy)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer finish()
 	res, err := tx.ExecContext(ctx, `UPDATE availability_gate SET closed=1,updated_at=? WHERE policy=? AND rating_key=? AND closed=0 AND source_id=?
@@ -381,16 +386,10 @@ func (s *Service) hideUnavailableFilm(ctx context.Context, policy string, key co
  AND NOT EXISTS (SELECT 1 FROM availability_releases WHERE rating_key=? AND state NOT IN ('unavailable','policy'))`,
 		s.now().Unix(), policy, int64(key), searchEvidenceSource, int64(key), int64(key))
 	if err != nil {
-		return err
+		return false, err
 	}
 	n, _ := res.RowsAffected()
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if n > 0 {
-		s.gateChanged()
-	}
-	return nil
+	return n > 0, tx.Commit()
 }
 
 // allDoubted reports that no copy is accepted, and one of them only because nothing

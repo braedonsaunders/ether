@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -49,7 +50,7 @@ func (a *App) buildAvailability(upgradeState func() availability.FeedUpgradeStat
 			}
 		}
 	}
-	s, err := availability.New(availability.Deps{Settled: a.settled, FeedUpgradeState: upgradeState, Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, Catalog: a.catalog, Validator: a.resolver,
+	s, err := availability.New(availability.Deps{Settled: a.settled, FeedUpgradeState: upgradeState, Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, Catalog: a.catalog, Validator: a.resolver, OpenFolders: a.openFolders,
 		CacheCheck: a.debrid.CheckCached, CacheCheckFiles: a.debrid.CheckCachedFiles, CachedRelease: a.debrid.KnownCachedRelease, PackFiles: a.debrid.CachedPackMatcher, Search: availability.IndexerSearch(func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 			if a.indexers == nil {
 				return nil, nil
@@ -235,6 +236,36 @@ func (a *App) savedVersionCandidates(ctx context.Context, t *core.Title) []core.
 		return nil
 	}
 	return a.availability.VersionCandidates(ctx, t)
+}
+
+// openFolders lists the libraries of own folders that every viewer may see.
+func (a *App) openFolders(ctx context.Context) ([]core.LibraryID, error) {
+	if a.libraries == nil || a.users == nil {
+		return nil, nil
+	}
+	libraries, err := a.libraries.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	viewers, err := a.users.Users(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var open []core.LibraryID
+	for _, library := range libraries {
+		if library.Hidden || slices.ContainsFunc(viewers, func(viewer core.User) bool {
+			return !viewer.AllowsLibrary(library.ID) && !slices.Contains(a.expandLocalAllowedLibraries(ctx, viewer.AllowedLibraries, "episode"), library.ID)
+		}) {
+			continue
+		}
+		open = append(open, library.ID)
+	}
+	return open, nil
+}
+
+// episodesByDate reports that every episode is shown on its date.
+func (a *App) episodesByDate() bool {
+	return a.cfg.Read().Availability.ModeFor("show") != config.ModePlayable
 }
 
 func (a *App) savedFilmCopies(ctx context.Context, t *core.Title) []core.Release {

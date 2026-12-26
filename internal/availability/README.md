@@ -82,6 +82,16 @@ Because opening is irreversible, movies and episodes share one strict rule:
   Usenet or direct release (`VerifyFeedCandidate`), a torrent confirmed cached on
   a configured debrid account (`CacheCheck`), or a stream resolved and verified
   during playback (`Observe`).
+- **A real copy of an episode** also opens it, before or after its listed date.
+  `releasepolicy.EpisodeRule` says from the name, the posting time and the day in
+  the series' country whether a copy is real: one that names its group or service
+  at once, one that names nobody only when the day is over, a pack only when the
+  season (or that episode's day) is over. A date alone, and a copy that may be a
+  fake, never do. Its check doesn't wait among the daily candidate checks: up to
+  three copies go at once within the owner's descriptor grabs. Without an answer the
+  episode shows; when every real copy is missing it goes again, unless one was
+  verified. `readFeedAgain` ties stored feed items to episodes that became known, or
+  were let through, only later. It asks no indexer.
 - **Unverified feed or search listings** — uncached torrents, private-tracker
   results without debrid cache confirmation, unresolved add-on links, or a
   `FeedCandidate` profile pass without verification — never open the gate.
@@ -95,9 +105,8 @@ and at least one TMDB-listed episode still future-dated, or an aired one still
 hidden), viewing the show, season, or episode or resolving an episode runs a
 bounded season reveal (`RevealSeason`) over cached answers.
 Unreleased TMDB-listed episodes are revealed via `catalog_episode_release` only on
-verified evidence — a cached single-episode copy, a cached season pack whose file
-list contains that episode, or a targeted health check — never from an unverified
-search hit alone.
+verified evidence of a real copy (a cached single-episode copy or a targeted health
+check), never from a season pack or an unverified search hit alone.
 
 Library browse, rows, facets, episode counts and search evaluate the sticky gate
 directly inside their existing SQL queries via an indexed `EXISTS` lookup on

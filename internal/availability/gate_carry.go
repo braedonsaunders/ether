@@ -113,6 +113,11 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		for _, key := range rejected {
+			if err := s.forgetPlayableEpisode(ctx, key); err != nil {
+				return false, err
+			}
+		}
 	}
 	s.carryReview.cursor = keys[len(keys)-1]
 	return closed, nil
@@ -269,6 +274,12 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		byRule := film && (again[pair.t.Key] || releasepolicy.DoubtedReason(reason) || strings.Contains(reason, "mismatch"))
 		if reason == "" || byRule && !releasepolicy.DefaultFilmRule.SpeaksAgainstShown(pair.t, pair.r, input.now) {
 			keep[pair.t.Key] = true
+		}
+		if pair.t.Type == core.TypeEpisode {
+			byRule = again[pair.t.Key]
+			if keepsEpisodeShown(reason, byRule) {
+				keep[pair.t.Key] = true
+			}
 		}
 		if !byRule && !(film && releasepolicy.RecordedInCinema(pair.r)) {
 			settings[pair.t.Key] = true

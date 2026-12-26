@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -330,7 +331,7 @@ func (s arrDownloadSource) Pin(ctx context.Context, connection string, files []a
 	pinned := map[core.RatingKey]bool{}
 	for i, rel := range candidates {
 		for _, title := range matches[i] {
-			if pinned[title.Key] {
+			if pinned[title.Key] || !title.IsReleased(time.Now()) {
 				continue
 			}
 			if p, ok := s.app.resolver.PinFor(title.Key); ok {

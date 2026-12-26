@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -70,6 +71,13 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 	for _, episode := range stored {
 		parents[episode.Key] = episode.ParentKey
 	}
+	early, err := c.showsNotOutYet(ctx, stored, at)
+	if err != nil {
+		return err
+	}
+	for _, show := range early {
+		addTarget(show)
+	}
 	for _, key := range episodes {
 		parent := parents[key]
 		if parent == 0 {
@@ -90,6 +98,38 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 		return c.retryCatalogWrite(ctx, write)
 	}
 	return write(ctx)
+}
+
+// showsNotOutYet are the series of regular episodes whose own date is still to come:
+// the first episode is out before it, so the series is, too.
+func (c *Catalog) showsNotOutYet(ctx context.Context, episodes []core.Title, at time.Time) ([]core.RatingKey, error) {
+	var shows []any
+	for _, episode := range episodes {
+		if episode.Season > 0 && episode.ShowKey != 0 && !slices.Contains(shows, any(int64(episode.ShowKey))) {
+			shows = append(shows, int64(episode.ShowKey))
+		}
+	}
+	var out []core.RatingKey
+	for chunk := range store.Chunks(shows, 500) {
+		rows, err := c.db.QueryContext(ctx, `SELECT key FROM catalog_titles WHERE key IN (`+placeholders(len(chunk))+`) AND type='show' AND (release_known=0 OR released_ts>?)`, append(slices.Clone(chunk), at.Unix())...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var key core.RatingKey
+			if err := rows.Scan(&key); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, key)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // writePlayableEpisodes is the transaction of RecordPlayableEpisodes, and can run again.
@@ -366,4 +406,63 @@ func (c *Catalog) PlayableEpisodeReleases(ctx context.Context, keys []core.Ratin
 		rows.Close()
 	}
 	return out, nil
+}
+
+// ForgetPlayableEpisode takes back what a copy said about an episode's day, when the
+// copy was a fake or has gone. The episode has its listed day again, and so have its
+// season and series if the same copy had moved theirs.
+func (c *Catalog) ForgetPlayableEpisode(ctx context.Context, key core.RatingKey) error {
+	stored, err := c.releaseEpisodeRows(ctx, []core.RatingKey{key})
+	if err != nil || len(stored) == 0 {
+		return err
+	}
+	if err := c.ProjectEpisodeTitles(ctx, stored); err != nil {
+		return err
+	}
+	episode := stored[0]
+	parent := cmp.Or(episode.ParentKey, key.Parent())
+	write := func(ctx context.Context) error {
+		tx, err := c.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if store.DialectOf(c.db) == store.Postgres {
+			if _, err := store.LockCatalogueShows(ctx, tx, []int64{int64(episode.ShowKey)}, []int64{int64(key), int64(parent)}); err != nil {
+				return err
+			}
+		}
+		var at int64
+		if err := tx.QueryRowContext(ctx, `SELECT earliest_ts FROM catalog_episode_release WHERE key=?`, int64(key)).Scan(&at); errors.Is(err, sql.ErrNoRows) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		for _, moved := range []core.RatingKey{key, parent, episode.ShowKey} {
+			if moved == 0 {
+				continue
+			}
+			res, err := tx.ExecContext(ctx, `DELETE FROM catalog_episode_release WHERE key=? AND earliest_ts=?`, int64(moved), at)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+			// A series has no listed day beside its own. Its next refresh sets it.
+			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT p.air_ts FROM catalog_episode_provider_air p WHERE p.key=catalog_titles.key)
+ WHERE key=? AND released_ts=? AND EXISTS (SELECT 1 FROM catalog_episode_provider_air p WHERE p.key=catalog_titles.key AND p.air_ts>catalog_titles.released_ts)`, int64(moved), at); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		c.writeGen.Add(1)
+		return nil
+	}
+	if store.DialectOf(c.db) == store.Postgres {
+		return c.retryCatalogWrite(ctx, write)
+	}
+	return write(ctx)
 }
