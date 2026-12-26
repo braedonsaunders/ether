@@ -1,11 +1,26 @@
 import { ApiError } from "../../lib/api";
-import { formatNumber } from "../../lib/format";
+import { formatClockTime, formatNumber } from "../../lib/format";
 import type { CollectionPreview, CollectionSpec, Rule, TitleCard } from "../../lib/contract";
 import { t } from "../../i18n";
+
+/** How far a list is that has never been built: being filled, or not to be filled yet. */
+export function fillStatus({ fill }: CollectionSpec): string {
+  if (fill?.running)
+    return fill.total
+      ? t("Being filled: {stored} of {total}", {
+          stored: formatNumber(fill.stored),
+          total: formatNumber(fill.total),
+        })
+      : t("Building…");
+  if (!fill?.nextAt) return "";
+  return t("Couldn't be filled, next try at {when}", { when: formatClockTime(fill.nextAt) });
+}
 
 export function collectionStatus(spec: CollectionSpec, count = spec.itemCount): string {
   if (spec.updates === "viewer") return t("Changes for each viewer");
   if (spec.updates === "live") return t("Updated live");
+  const filling = fillStatus(spec);
+  if (filling) return filling;
   return count === undefined
     ? t("Not built yet")
     : t("{count} in last build", { count: formatNumber(count) });

@@ -47,7 +47,7 @@ func (s *Service) etherStudioView(row *specRow, plugins map[string]EtherRowPlugi
 	v := row.view()
 	src, dynamic := etherSource(v)
 	if !dynamic {
-		return v, true
+		return s.withFill(row, v), true
 	}
 	v.Updates = "live"
 	if k, ok := s.kindRegistry().Lookup(src.Kind); ok {

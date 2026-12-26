@@ -2,6 +2,7 @@ import { useCollectionLibraries } from "./ContentScope";
 import {
   collectionPreviewError,
   collectionStatus,
+  fillStatus,
   previewCount,
   previewCountHelp,
   previewScores,
@@ -146,11 +147,12 @@ export function CollectionDetail({
   const builtAt = savedId ? saved.data?.lastBuiltAt : spec.lastBuiltAt;
   const buildTime = builtAt
     ? t("Built {when}", { when: relativeTime(builtAt) })
-    : t("Not built yet");
+    : fillStatus(spec) || t("Not built yet");
   const summary = savedItems
     ? [
         tn(savedItems.length, "{count} title", "{count} titles"),
         buildTime,
+        builtAt ? null : spec.fill?.reason,
         additions.length || removals.size
           ? t("Next rebuild adds {added}, removes {removed}", {
               added: additions.length,

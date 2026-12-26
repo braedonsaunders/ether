@@ -93,6 +93,7 @@ type Service struct {
 	scorer              atomic.Pointer[scorerBox]
 	onBuilt             atomic.Pointer[func()]
 	onRebuilt           atomic.Pointer[func(RebuildEvent)]
+	onFill              func(FillEvent)
 	art                 *artwork.Renderer
 	pluginMemberPoster  func(context.Context, core.RatingKey) string
 	posterSamples       map[string]etherPosterSample
@@ -127,6 +128,10 @@ type Service struct {
 	scan            dueScan
 	providerRefresh map[string]time.Time
 	flights         flight.Group[buildKey, *buildFlightResult]
+	// fills is how far lists are that are being filled or could not be (fill.go).
+	// storeTurn lets one large list store its titles at a time.
+	fills     map[int64]*listFill
+	storeTurn chan struct{}
 	// readFlights shares a read request's read-only evaluation of a
 	// never-built row; unsaved holds it until the detached save lands.
 	readFlights flight.Group[buildKey, *memberSet]
@@ -222,7 +227,7 @@ func New(db *sql.DB, cat core.Catalog, log *slog.Logger, opts ...Option) (*Servi
 	}
 	s := &Service{db: db, cat: cat, log: log, now: time.Now, kinds: NewKindRegistry(),
 		liveTTL: 2 * time.Minute, tick: time.Minute, buildBudget: 20 * time.Second, maxPluginBuildsPerTick: defaultMaxPluginBuildsPerTick,
-		members: map[int64]*memberSet{}, failed: map[buildKey]time.Time{}, personal: map[string]personalEntry{}, airGate: make(chan struct{}, 1), remoteGate: make(chan struct{}, 2)}
+		members: map[int64]*memberSet{}, failed: map[buildKey]time.Time{}, personal: map[string]personalEntry{}, airGate: make(chan struct{}, 1), storeTurn: make(chan struct{}, 1), remoteGate: make(chan struct{}, 2)}
 	for _, fn := range opts {
 		fn(s)
 	}
@@ -447,6 +452,7 @@ func (s *Service) invalidateMany(ids map[int64]struct{}) {
 	for id := range ids {
 		delete(s.members, id)
 		delete(s.pluginRetries, id)
+		delete(s.fills, id)
 	}
 	for k := range s.failed {
 		if _, ok := ids[k.id]; ok {
@@ -463,6 +469,10 @@ func (s *Service) invalidateMany(ids map[int64]struct{}) {
 func (s *Service) recentlyFailed(bk buildKey) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A list that rests after a failure is not read again for everybody who opens it.
+	if f := s.fills[bk.id]; f != nil && f.spec == bk.spec && f.failures > 0 && s.now().Before(f.next) {
+		return true
+	}
 	at, ok := s.failed[bk]
 	if !ok {
 		return false
@@ -649,9 +659,9 @@ func (s *Service) buildWithViewerAirBudget(ctx context.Context, row *specRow, vi
 	fresh := freshLists(ctx)
 	for {
 		result, err := s.flights.DoDetached(ctx, bk, func(ctx context.Context) (*buildFlightResult, error) {
-			ctx, cancel := context.WithTimeout(ctx, evaluationBudget(row.spec))
-			defer cancel()
-			ms, err := s.buildNow(ctx, row, viewerAirBuild)
+			ms, err := s.withinLimit(ctx, row, func(ctx context.Context) (*memberSet, error) {
+				return s.buildNow(ctx, row, viewerAirBuild)
+			})
 			s.noteBuild(row, bk, ms, err, viewerAirBuild)
 			return &buildFlightResult{members: ms, fresh: fresh}, err
 		})
@@ -693,6 +703,9 @@ func (s *Service) noteBuild(row *specRow, bk buildKey, ms *memberSet, err error,
 				s.log.Debug("collections: refresh retry failed", "collection", row.spec.Name, "err", err)
 			}
 		}
+	}
+	if !viewerAirBuild || !errors.Is(err, context.DeadlineExceeded) {
+		s.noteFill(row, err)
 	}
 	s.mu.Lock()
 	if err == nil {

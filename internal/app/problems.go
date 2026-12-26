@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
+	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
@@ -229,6 +230,27 @@ func (a *App) checkLibrarySources(ctx context.Context, svc *problems.Service) {
 			Subject: problems.Subject{Kind: "library", ID: id, Name: name},
 		})
 	}
+}
+
+// onListFill tells the owner of a collection that keeps failing before it was ever
+// filled, and takes that back.
+func (a *App) onListFill(ev collections.FillEvent) {
+	svc := a.problemsService()
+	if svc == nil {
+		return
+	}
+	a.background.Start(originated("collection problem", func(ctx context.Context) {
+		if !ev.Failing {
+			svc.Recover(ctx, problems.TypeListNotFilled, ev.CollectionID, ev.Name+" is filled")
+			return
+		}
+		svc.Report(ctx, problems.Occurrence{
+			Type:    problems.TypeListNotFilled,
+			Subject: problems.Subject{Kind: "collection", ID: ev.CollectionID, Name: ev.Name},
+			Text:    ev.Name + " couldn't be filled",
+			Detail:  map[string]string{"error": ev.Reason},
+		})
+	}))
 }
 
 func (a *App) reportHomeSourceFailure(issue frontend.HomeSourceIssue) {

@@ -112,14 +112,15 @@ func (g *Gather) Warn(format string, args ...any) {
 // to match the titles it read and save them.
 const AddonListReadTimeout = 2 * time.Minute
 
-// evaluationBudget bounds one evaluation of a collection or list row. An
+// evaluationBudget bounds one evaluation of a collection or list row, counted from the
+// last part of it that was stored (withinLimit). An
 // add-on list gets its read limit plus time to match and keep what it read:
 // with equal limits the evaluation ends first and a partial read is lost.
 func evaluationBudget(sp core.CollectionSpec) time.Duration {
 	if pluginAddonID(sp) != "" {
 		return AddonListReadTimeout + 30*time.Second
 	}
-	return 2 * time.Minute
+	return fillLimit
 }
 
 type previewContextKey struct{}

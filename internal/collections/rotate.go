@@ -313,17 +313,21 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 				continue
 			}
 		}
+		if next, waiting := s.fillWaiting(row); waiting {
+			noteDue(row.id, next)
+			continue
+		}
 		if attempted && spacing > 0 && !schedule.Wait(ctx, time.Now, spacing) {
 			break
 		}
 		attempted = true
 		// The pass's own build does not reset the scan it is recording.
-		bctx, cancel := context.WithTimeout(context.WithValue(ctx, scanBuildKey{}, true), 5*time.Minute)
+		// A build ends by itself when it stores nothing any more (withinLimit).
+		bctx := context.WithValue(ctx, scanBuildKey{}, true)
 		if forced {
 			bctx = context.WithValue(bctx, freshListContextKey{}, true)
 		}
 		ms, err := s.build(bctx, row)
-		cancel()
 		if addonID != "" {
 			addonBuilds[addonID]++
 		}

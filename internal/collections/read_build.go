@@ -87,24 +87,8 @@ func (s *Service) storeJoined(ctx context.Context, titles []core.Title, now time
 	if s.upserter == nil {
 		return titles, nil
 	}
-	if batch, ok := s.upserter.(interface {
-		UpsertCollectionTitlesAt(context.Context, []core.Title, time.Time) error
-	}); ok {
-		if err := batch.UpsertCollectionTitlesAt(ctx, titles, now); err != nil {
-			return nil, fmt.Errorf("collections: mirror source batch: %w", err)
-		}
-	} else if batch, ok := s.upserter.(interface {
-		UpsertCollectionTitles(context.Context, []core.Title) error
-	}); ok {
-		if err := batch.UpsertCollectionTitles(ctx, titles); err != nil {
-			return nil, fmt.Errorf("collections: mirror source batch: %w", err)
-		}
-	} else {
-		for _, t := range titles {
-			if err := s.upserter.UpsertTitle(ctx, t, t.IsReleased(now)); err != nil {
-				return nil, fmt.Errorf("collections: store title %s: %w", t.Key, err)
-			}
-		}
+	if err := s.storeInTurn(ctx, len(titles), func() error { return s.storeTitles(ctx, titles, now) }); err != nil {
+		return nil, err
 	}
 	// Reload so entries carry what the mirror knows (details fetched
 	// earlier, content ratings) on top of the summary.
@@ -122,6 +106,31 @@ func (s *Service) storeJoined(ctx context.Context, titles []core.Title, now time
 	return titles, nil
 }
 
+func (s *Service) storeTitles(ctx context.Context, titles []core.Title, now time.Time) error {
+	if batch, ok := s.upserter.(interface {
+		UpsertCollectionTitlesAt(context.Context, []core.Title, time.Time) error
+	}); ok {
+		if err := batch.UpsertCollectionTitlesAt(ctx, titles, now); err != nil {
+			return fmt.Errorf("collections: mirror source batch: %w", err)
+		}
+		return nil
+	}
+	if batch, ok := s.upserter.(interface {
+		UpsertCollectionTitles(context.Context, []core.Title) error
+	}); ok {
+		if err := batch.UpsertCollectionTitles(ctx, titles); err != nil {
+			return fmt.Errorf("collections: mirror source batch: %w", err)
+		}
+		return nil
+	}
+	for _, t := range titles {
+		if err := s.upserter.UpsertTitle(ctx, t, t.IsReleased(now)); err != nil {
+			return fmt.Errorf("collections: store title %s: %w", t.Key, err)
+		}
+	}
+	return nil
+}
+
 // readBuild answers a read request that meets a never-built collection
 // without writing. It evaluates read-only, returns that result and hands the
 // same evaluation to a detached saver that stores it as a background turn.
@@ -136,9 +145,11 @@ func (s *Service) readBuild(ctx context.Context, row *specRow, viewerAirBuild bo
 		return ms, nil
 	}
 	return s.readFlights.DoDetached(ctx, bk, func(ctx context.Context) (*memberSet, error) {
-		ctx, cancel := context.WithTimeout(ctx, evaluationBudget(row.spec))
-		defer cancel()
-		pb, err := s.evaluateBuild(ctx, row, viewerAirBuild, &deferredWrites{})
+		var pb *pendingBuild
+		_, err := s.withinLimit(ctx, row, func(ctx context.Context) (_ *memberSet, err error) {
+			pb, err = s.evaluateBuild(ctx, row, viewerAirBuild, &deferredWrites{})
+			return nil, err
+		})
 		if err != nil {
 			s.noteBuild(row, bk, nil, err, viewerAirBuild)
 			return nil, err
@@ -178,10 +189,10 @@ func (s *Service) saveDetached(bk buildKey, pb *pendingBuild, evaluated *memberS
 	}
 	if !s.background.Start(func(parent context.Context) {
 		defer done()
-		ctx, cancel := context.WithTimeout(store.MaintenanceWrite(parent), evaluationBudget(pb.row.spec))
-		defer cancel()
-		_, err := s.flights.DoDetached(ctx, bk, func(ctx context.Context) (*buildFlightResult, error) {
-			ms, err := s.storeBuild(ctx, pb)
+		_, err := s.flights.DoDetached(store.MaintenanceWrite(parent), bk, func(ctx context.Context) (*buildFlightResult, error) {
+			ms, err := s.withinLimit(ctx, pb.row, func(ctx context.Context) (*memberSet, error) {
+				return s.storeBuild(ctx, pb)
+			})
 			s.noteBuild(pb.row, bk, ms, err, false)
 			return &buildFlightResult{members: ms}, err
 		})

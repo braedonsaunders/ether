@@ -382,6 +382,7 @@ func (s *Service) DeleteSpec(ctx context.Context, id string) error {
 	}
 	s.forgetRowMemo(ctx)
 	s.changed(row.id)
+	s.tellFill(FillEvent{CollectionID: row.publicID(), Name: row.spec.Name})
 	return nil
 }
 
@@ -408,6 +409,7 @@ func (s *Service) DeleteSpecIf(ctx context.Context, id string, unchanged func(co
 	}
 	s.forgetRowMemo(ctx)
 	s.changed(row.id)
+	s.tellFill(FillEvent{CollectionID: row.publicID(), Name: row.spec.Name})
 	return nil
 }
 

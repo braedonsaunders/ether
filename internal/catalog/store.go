@@ -1419,13 +1419,18 @@ func (c *Catalog) UpsertCollectionTitlesAt(ctx context.Context, titles []core.Ti
 		return c.writeSummaryChunks(ctx, len(items), func(ctx context.Context, start, end int) {
 			c.readItemsAhead(ctx, items[start:end])
 		}, func(ctx context.Context, start, end int) error {
-			return c.upsertTxAt(ctx, items[start:end], now, true)
+			err := c.upsertTxAt(ctx, items[start:end], now, true)
+			if err == nil {
+				core.NoteProgress(ctx, end-start)
+			}
+			return err
 		})
 	}
 	for part := range slices.Chunk(items, collectionWriteRows) {
 		if err := c.upsertTxAt(ctx, part, now, true); err != nil {
 			return err
 		}
+		core.NoteProgress(ctx, len(part))
 	}
 	return nil
 }

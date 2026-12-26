@@ -81,6 +81,7 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		collections.WithLLM(chat),
 		collections.WithUserAgent(httpclient.FormatUserAgent(a.opts.Version)),
 		collections.WithOnRebuilt(a.onCollectionRebuilt),
+		collections.WithOnFill(a.onListFill),
 		collections.WithScopeMembers(a.collectionScopeMembers),
 	}, parityCollectionOptions()...)
 }

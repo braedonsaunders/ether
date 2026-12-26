@@ -419,7 +419,7 @@ func (h *Handler) handleResetEtherCollection(w http.ResponseWriter, r *http.Requ
 // CollectionRevision compares the saved console fields and ignores background
 // rebuilds, whose timestamps, item counts and warnings can change at any time.
 func CollectionRevision(spec core.CollectionSpec) string {
-	spec.LastBuiltAt, spec.ItemCount, spec.Warnings = nil, 0, nil
+	spec.LastBuiltAt, spec.ItemCount, spec.Warnings, spec.Fill = nil, 0, nil, nil
 	raw, _ := json.Marshal(spec)
 	hash := sha256.Sum256(raw)
 	return hex.EncodeToString(hash[:])
