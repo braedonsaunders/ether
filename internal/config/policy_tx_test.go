@@ -32,8 +32,8 @@ func newOneWriter(t *testing.T) *oneWriter {
 	return &oneWriter{db: db}
 }
 
-func (w *oneWriter) begin(ctx context.Context, wait bool) (*sql.Tx, error) {
-	if !wait && w.db.Stats().InUse > 0 {
+func (w *oneWriter) begin(ctx context.Context, wait time.Duration) (*sql.Tx, error) {
+	if wait < time.Second && w.db.Stats().InUse > 0 {
 		return nil, errBusyDatabase
 	}
 	return w.db.BeginTx(ctx, nil)
@@ -42,8 +42,11 @@ func (w *oneWriter) begin(ctx context.Context, wait bool) (*sql.Tx, error) {
 // policy publishes with w. Where refuses, a busy database refuses at once also whoever
 // would wait.
 func (w *oneWriter) policy(refuses bool) PolicyTx {
-	return PolicyTx{Begin: func(ctx context.Context, wait bool) (*sql.Tx, error) {
-		return w.begin(ctx, wait && !refuses)
+	return PolicyTx{Begin: func(ctx context.Context, wait time.Duration) (*sql.Tx, error) {
+		if refuses {
+			wait = 0
+		}
+		return w.begin(ctx, wait)
 	}, Publish: func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE epoch SET n=n+1`)
 		return err
@@ -93,7 +96,7 @@ func TestVisibilityChangeIsSavedWithItsNoteOrNotAtAll(t *testing.T) {
 			t.Fatalf("a page is refused: %v", err)
 		}
 	}
-	busy, err := w.begin(t.Context(), true)
+	busy, err := w.begin(t.Context(), policyWait)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,8 +133,8 @@ func TestVisibilityChangeAndLeasesNeverWaitForEachOther(t *testing.T) {
 	}
 	p := w.policy(false)
 	waits, begin := make(chan struct{}, 1), p.Begin
-	p.Begin = func(ctx context.Context, wait bool) (*sql.Tx, error) {
-		if wait {
+	p.Begin = func(ctx context.Context, wait time.Duration) (*sql.Tx, error) {
+		if wait > policyLockedWait {
 			select {
 			case waits <- struct{}{}:
 			default:
@@ -140,7 +143,7 @@ func TestVisibilityChangeAndLeasesNeverWaitForEachOther(t *testing.T) {
 		return begin(ctx, wait)
 	}
 	s.SetPolicyTx(p)
-	busy, err := w.begin(t.Context(), true)
+	busy, err := w.begin(t.Context(), policyWait)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +167,7 @@ func TestVisibilityChangeAndLeasesNeverWaitForEachOther(t *testing.T) {
 	}
 	written := make(chan error, 1)
 	go func() {
-		tx, err := w.begin(t.Context(), true)
+		tx, err := w.begin(t.Context(), policyWait)
 		if err == nil {
 			err = tx.Commit()
 		}
@@ -180,6 +183,54 @@ func TestVisibilityChangeAndLeasesNeverWaitForEachOther(t *testing.T) {
 	if n := w.epoch(t); n != 1 {
 		t.Fatalf("epoch %d", n)
 	}
+}
+
+// A server with people always has leases out, and a busy database somebody who is
+// quicker at the writer. The answer comes all the same, with nothing saved, and pages
+// wait no longer for a try than policyLockedWait.
+func TestVisibilityChangeEndsWhileLeasesAreOutAndTheDatabaseIsBusy(t *testing.T) {
+	defer func(wait time.Duration) { policyWait = wait }(policyWait)
+	policyWait = 600 * time.Millisecond
+	w := newOneWriter(t)
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := func() func() {
+		release, err := s.AcquirePolicy(t.Context())
+		if err != nil {
+			t.Errorf("a page is refused: %v", err)
+			return func() {}
+		}
+		return release
+	}
+	var waits []time.Duration
+	p, was := w.policy(false), s.Get().Catalog.IncludeAdult
+	p.Begin = func(ctx context.Context, wait time.Duration) (*sql.Tx, error) {
+		if waits = append(waits, wait); len(waits)%2 == 0 { // under the lock
+			time.Sleep(wait)
+			return nil, errBusyDatabase
+		}
+		// The lease of a page is out when the writer is had, and ends soon after.
+		time.AfterFunc(20*time.Millisecond, page())
+		return w.begin(ctx, policyWait)
+	}
+	s.SetPolicyTx(p)
+	if err := s.Update(func(c *Config) error { c.Catalog.IncludeAdult = !was; return nil }); !errors.Is(err, errBusyDatabase) {
+		t.Fatalf("saved beside a busy database: %v", err)
+	}
+	if s.Get().Catalog.IncludeAdult != was || w.epoch(t) != 0 {
+		t.Fatal("a refused change was saved")
+	}
+	if len(waits) < 4 || waits[0] != policyWait {
+		t.Errorf("tried with %v", waits)
+	}
+	for i := 1; i < len(waits); i++ {
+		if i%2 == 1 && waits[i] != policyLockedWait || i%2 == 0 && waits[i] >= waits[i-2] {
+			t.Errorf("try %d waits %s after %v", i, waits[i], waits[:i])
+		}
+	}
+	page()()
 }
 
 // Where a change is noted after it is saved, a refused note is tried again until it

@@ -13,6 +13,13 @@ import (
 // Shared settings participate directly in the database transaction. The
 // local file is written before commit and restored if commit fails.
 func (s *Store) UpdateInTransaction(ctx context.Context, db *sql.DB, edit func(*Config) error, mutate func(*sql.Tx) error) (committed bool, err error) {
+	s.policyMu.RLock()
+	policy := s.policyTx
+	s.policyMu.RUnlock()
+	if policy.Begin != nil && !s.Clustered() {
+		err = s.updateWithPolicy(ctx, policy, edit, mutate)
+		return err == nil, err
+	}
 	err = s.policyUpdate(func() error {
 		writeErr := s.updateInTransaction(ctx, db, edit, mutate)
 		committed = writeErr == nil
@@ -22,8 +29,9 @@ func (s *Store) UpdateInTransaction(ctx context.Context, db *sql.DB, edit func(*
 }
 
 // updateWithPolicy saves a change of what viewers may see together with the note of it
-// in the database. If the database refuses, nothing is saved.
-func (s *Store) updateWithPolicy(ctx context.Context, p PolicyTx, edit func(*Config) error) error {
+// in the database, and with what else mutate writes there. If the database refuses,
+// nothing is saved.
+func (s *Store) updateWithPolicy(ctx context.Context, p PolicyTx, edit func(*Config) error, mutate func(*sql.Tx) error) error {
 	tx, err := s.beginPolicyWrite(ctx, p)
 	if err != nil {
 		return err
@@ -31,7 +39,12 @@ func (s *Store) updateWithPolicy(ctx context.Context, p PolicyTx, edit func(*Con
 	defer s.policyMu.Unlock()
 	defer tx.Rollback()
 	s.writeMu.Lock()
-	publish, err := s.commitUpdate(ctx, tx, edit, func(tx *sql.Tx) error { return p.Publish(ctx, tx) })
+	publish, err := s.commitUpdate(ctx, tx, edit, func(tx *sql.Tx) error {
+		if err := mutate(tx); err != nil {
+			return err
+		}
+		return p.Publish(ctx, tx)
+	})
 	s.writeMu.Unlock()
 	if err != nil {
 		return err

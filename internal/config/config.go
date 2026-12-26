@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1994,7 +1995,7 @@ func (s *Store) Update(fn func(*Config) error) error {
 		return err
 	}
 	if changes {
-		return s.updateWithPolicy(context.Background(), policy, fn)
+		return s.updateWithPolicy(context.Background(), policy, fn, func(*sql.Tx) error { return nil })
 	}
 	return s.policyUpdate(func() error { return s.update(fn) })
 }

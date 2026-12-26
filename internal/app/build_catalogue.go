@@ -47,9 +47,7 @@ func (a *App) refreshLibraryPolicies(ctx context.Context) error {
 		return err
 	}
 	if a.db != nil {
-		if err := a.publishPolicyConfig(); err != nil && a.log != nil {
-			a.log.Error("libraries: publish policy config", "err", err)
-		}
+		a.publishLibraryRules()
 	}
 	if a.pluginsRT != nil && a.users != nil {
 		if viewers, err := a.users.Users(ctx); err == nil {

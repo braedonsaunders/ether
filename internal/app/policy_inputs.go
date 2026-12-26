@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/safety"
+	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -15,20 +17,44 @@ import (
 // publishPolicyConfig is the config store's policy bump: it records what the
 // canonical library rules read and advances the epoch in one transaction.
 func (a *App) publishPolicyConfig() error {
-	return viewerpolicy.PublishConfig(context.Background(), a.db, a.policyConfigInputs())
+	return viewerpolicy.PublishConfig(store.WithPersonSave(context.Background()), a.db, a.policyConfigInputs())
 }
 
 // policyTx publishes a change of the settings with the settings themselves. Whoever
 // saves them waits for a busy database, and nobody else does.
 func (a *App) policyTx() config.PolicyTx {
-	return config.PolicyTx{Begin: func(ctx context.Context, wait bool) (*sql.Tx, error) {
-		if ctx = store.WithPersonSave(ctx); !wait {
-			ctx = store.WithoutSQLiteWriterWait(ctx)
-		}
-		return a.db.BeginTx(ctx, nil)
+	return config.PolicyTx{Begin: func(ctx context.Context, wait time.Duration) (*sql.Tx, error) {
+		return a.db.BeginTx(store.WithPersonSaveWait(ctx, wait), nil)
 	}, Publish: func(ctx context.Context, tx *sql.Tx) error {
 		return viewerpolicy.PublishConfigTx(ctx, a.db, tx, a.policyConfigInputs())
 	}}
+}
+
+// libraryRulesRetry is how long after a refused note of a library's rules the next is
+// tried.
+var libraryRulesRetry = 5 * time.Second
+
+// publishLibraryRules notes that the rules of a library have changed. They are saved
+// already, so a note that the database refuses is tried again until it is taken: what
+// was remembered for viewers is used until then.
+func (a *App) publishLibraryRules() {
+	err := a.publishPolicyConfig()
+	if err == nil {
+		return
+	}
+	if a.log != nil {
+		a.log.Error("libraries: publish policy config", "err", err)
+	}
+	if !a.libraryRulesOwed.CompareAndSwap(false, true) {
+		return
+	}
+	a.workers.Start(originated("library rules note", func(ctx context.Context) {
+		if schedule.Wait(ctx, time.Now, libraryRulesRetry) {
+			// Before the rules are read: a change after that needs a note of its own.
+			a.libraryRulesOwed.Store(false)
+			a.publishLibraryRules()
+		}
+	}))
 }
 
 func (a *App) policyConfigInputs() viewerpolicy.Inputs {

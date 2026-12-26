@@ -191,6 +191,13 @@ func TestPersonSaveWaitsLonger(t *testing.T) {
 		if text := got.err.Error(); strings.Contains(text, "database") || strings.Contains(text, "locked") {
 			t.Errorf("a person reads %q", text)
 		}
+		// What is left of several tries, and no more also while maintenance runs.
+		g.beginMaintenance(time.Now().Add(time.Minute))
+		wait("person", WithPersonSaveWait(ctx, 250*time.Millisecond))
+		if got := <-answers; got.wait != 250*time.Millisecond || got.err != errWriteGateTimeout {
+			t.Fatalf("a short try: %+v", got)
+		}
+		g.endMaintenance()
 		g.release()
 	})
 }

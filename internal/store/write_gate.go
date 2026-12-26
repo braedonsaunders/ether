@@ -269,7 +269,13 @@ type personSaveKey struct{}
 
 // WithPersonSave marks a request that saves what somebody has entered.
 func WithPersonSave(ctx context.Context) context.Context {
-	return context.WithValue(ctx, personSaveKey{}, true)
+	return WithPersonSaveWait(ctx, personSaveWait)
+}
+
+// WithPersonSaveWait is WithPersonSave for one of several tries, which waits only as
+// long as is left of all.
+func WithPersonSaveWait(ctx context.Context, wait time.Duration) context.Context {
+	return context.WithValue(ctx, personSaveKey{}, wait)
 }
 
 // errWriteGateTimeout is shown to whoever saved something: many answers carry it.
@@ -741,8 +747,12 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 	g.watchGivingTurnLocked()
 	prior, priorStart := g.holder, g.started
 	wait := g.queueWaitLocked()
-	if g.limit == 0 && ctx.Value(personSaveKey{}) != nil {
-		wait = max(wait, personSaveWait)
+	person, _ := ctx.Value(personSaveKey{}).(time.Duration)
+	short := person > 0 && person < personSaveWait
+	if short {
+		wait = person
+	} else if g.limit == 0 {
+		wait = max(wait, person)
 	}
 	behindBuild := g.holderIndexBuild
 	interrupt := g.pauseForeground
@@ -819,7 +829,7 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 			g.mu.Lock()
 			rem := g.queueRemainingLocked()
 			g.mu.Unlock()
-			if rem > 0 {
+			if rem > 0 && !short {
 				timer.Reset(rem)
 				continue
 			}
