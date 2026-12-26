@@ -316,7 +316,7 @@ func TestAdmissibleRoomWaitsForLocalEvictionUnlink(t *testing.T) {
 	}
 	c.mu.Unlock()
 	c.evictMu.Lock()
-	bytes, err := c.evictLocalTarget(false, false, 100, c.now())
+	bytes, err := c.evictLocalTarget(false, false, 100, c.now(), nil)
 	c.evictMu.Unlock()
 	if err != nil || bytes != 100 {
 		t.Fatalf("evicted %d bytes: %v", bytes, err)

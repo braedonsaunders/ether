@@ -1695,11 +1695,12 @@ func (c *Cache) evict() {
 func (c *Cache) evictLocal(watermarked bool) {
 	c.evictMu.Lock()
 	defer c.evictMu.Unlock()
-	c.evictLocalTarget(watermarked, false, -1, time.Time{})
+	c.evictLocalTarget(watermarked, false, -1, time.Time{}, nil)
 }
 
-// evictLocalTarget requires evictMu.
-func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutoff time.Time) (int64, error) {
+// evictLocalTarget requires evictMu. With later it leaves deleting the files to
+// the caller.
+func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutoff time.Time, later *sweep) (int64, error) {
 	c.drainPendingUnlinks()
 	var floorCap int64
 	var floorOK bool
@@ -1782,6 +1783,10 @@ func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutof
 
 	if hook != nil && len(victims) > 0 {
 		hook()
+	}
+	if later != nil {
+		later.victims = append(later.victims, victims...)
+		return evictedBytes, nil
 	}
 	err := c.deleteFiles(victims, false)
 	if err != nil {

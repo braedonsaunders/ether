@@ -129,7 +129,7 @@ func (s *sharedCache) reserveSMBSegment(files FilePool, size int64) (string, err
 	if !errors.Is(err, ErrPoolFull) {
 		return lease, err
 	}
-	freed, err := s.c.evictSegmentsBefore(max(disk, budget), time.Time{}, true)
+	freed, err := s.c.evictSegmentsBefore(max(disk, budget), time.Time{}, roomPolicy{admission: true})
 	if err != nil {
 		return "", err
 	}
@@ -218,7 +218,7 @@ func (c *Cache) trimRemoteBudget(files FilePool, incoming int64) error {
 		if _, _, err := c.shared.measureSMB(true); err != nil {
 			return err
 		}
-		if _, err := c.evictSegmentsBefore(total-budget, time.Time{}, true); err != nil {
+		if _, err := c.evictSegmentsBefore(total-budget, time.Time{}, roomPolicy{admission: true}); err != nil {
 			return err
 		}
 		used, pending, err := c.segmentAllocation()
@@ -264,7 +264,7 @@ func (s *sharedCache) trimDiskSpace(watermarked, forceSample bool) error {
 		shortage = need(room, limit)
 	}
 	if shortage > 0 {
-		if _, err := s.c.evictSegmentsBefore(shortage, time.Time{}, false); err != nil {
+		if _, err := s.c.evictSegmentsBefore(shortage, time.Time{}, roomPolicy{}); err != nil {
 			return err
 		}
 		room, err = s.smbRoom(ctx, s.db)
