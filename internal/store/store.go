@@ -995,6 +995,9 @@ func migrateSQLitePlan(ctx context.Context, db *sql.DB, log *slog.Logger, progre
 		}
 		return sqliteIndexesReady(read, db, m.sqliteIndexes)
 	}
+	if err := takeRetiredSQLite(read, db, plan != nil); err != nil {
+		return err
+	}
 	recorded, err := recordedMigrations(read, db)
 	if err != nil {
 		return err

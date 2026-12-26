@@ -52,11 +52,6 @@ var destructiveMigrationBaseline = map[string]bool{
 	"subtitles_auto/2":                true,
 	"watchsend/2":                     true,
 	"xtream_connections/2":            true,
-	// Tables that only betas of 0.4.2 had, so no released version reads them. In a
-	// cluster on such a beta a server that isn't updated yet can't open a person's
-	// titles or a plugin's shelves of numbers for these minutes.
-	"catalog_person_title_rank_retired/1":  true,
-	"plugin_shelf_number_prefix_retired/1": true,
 	// Test-only fixture (logical_test.go): a schema history with a renamed
 	// column, a dropped column and a dropped table, for
 	// TestLogicalRestoresAcrossDropsAndRenames. It never ships.

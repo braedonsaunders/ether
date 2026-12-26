@@ -578,19 +578,24 @@ func RetireUncheckedPreMigrate(ctx context.Context, db *sql.DB, path string, now
 // rollback restart the previous version and a cluster run mixed versions
 // during a rolling update, and why Ether never refuses to start over it.
 func SchemaAhead(ctx context.Context, db *sql.DB) ([]string, error) {
-	rows, err := db.QueryContext(ctx, `SELECT component, MAX(version) FROM schema_migrations GROUP BY component ORDER BY component`)
+	rows, err := db.QueryContext(ctx, `SELECT component, version FROM schema_migrations ORDER BY component, version DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	known := KnownMigrations()
 	var out []string
+	last := ""
 	for rows.Next() {
 		var c string
 		var v int
 		if err := rows.Scan(&c, &v); err != nil {
 			return nil, err
 		}
+		if c == last || retiredStep(c, v) {
+			continue // what an earlier version built and this one takes out isn't newer
+		}
+		last = c
 		if k, ok := known[c]; ok && v > k {
 			out = append(out, fmt.Sprintf("%s %d > %d", c, v, k))
 		}

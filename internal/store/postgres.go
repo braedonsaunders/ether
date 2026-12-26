@@ -475,7 +475,10 @@ func migratePostgresWithLog(ctx context.Context, db *sql.DB, log *slog.Logger, g
 			return err
 		}
 		if finished {
-			return finishPostgresChunkMigrations(ctx, db, gate, chunked)
+			if err := finishPostgresChunkMigrations(ctx, db, gate, chunked); err != nil {
+				return err
+			}
+			return takeRetiredPostgres(ctx, db, log, gate)
 		}
 	}
 }

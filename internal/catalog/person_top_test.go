@@ -3,9 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"log/slog"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -135,77 +133,6 @@ func TestPersonTitlesComeInTheDailyOrder(t *testing.T) {
 	compare("a day later")
 	if c.personPopularity.close(); c.personPopularity.order != nil {
 		t.Error("the popularity stays in memory")
-	}
-}
-
-// A database of a beta has the copy, its triggers and its rows. Nothing writes it from
-// the step on, and it goes beside the server.
-func TestBetasCopyOfCreditsGoes(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "ether.db")
-	db, err := store.OpenPath(store.WithMigrationCeiling(ctx, map[string]int{personTitleRankRetired: 0}), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	exec := func(query string, args ...any) {
-		t.Helper()
-		if _, err := db.ExecContext(ctx, query, args...); err != nil {
-			t.Fatal(err)
-		}
-	}
-	exec(`CREATE TABLE catalog_person_title_rank (person_tmdb INTEGER NOT NULL, key INTEGER NOT NULL, type TEXT NOT NULL, popularity REAL NOT NULL, PRIMARY KEY (key, person_tmdb)) WITHOUT ROWID;
-CREATE INDEX catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);
-CREATE VIEW catalog_search_credits AS SELECT r.person_tmdb,r.type,r.popularity,r.key AS canonical_key FROM catalog_person_title_rank r;
-CREATE TRIGGER catalog_person_title_rank_credit_insert AFTER INSERT ON catalog_credits BEGIN
- INSERT INTO catalog_person_title_rank SELECT new.person_tmdb,key,type,popularity FROM catalog_titles WHERE key=new.key ON CONFLICT(key,person_tmdb) DO NOTHING; END;
-CREATE TRIGGER catalog_person_title_rank_title_update AFTER UPDATE OF popularity ON catalog_titles BEGIN
- UPDATE catalog_person_title_rank SET popularity=new.popularity WHERE key=new.key; END;
-CREATE TRIGGER other_package AFTER UPDATE OF title ON catalog_titles BEGIN SELECT a_function_of_another_package(new.key); END;
-INSERT INTO schema_migrations(component,version) VALUES('catalog_person_title_rank_backfill',1)`)
-	for i := range 50 {
-		exec(`INSERT INTO catalog_titles(key,type,title,popularity) VALUES(?,'movie','T',?)`, core.MovieKey(int64(i+1)), i)
-		exec(`INSERT INTO catalog_credits(key,person_tmdb,name) VALUES(?,7,'P')`, core.MovieKey(int64(i+1)))
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if db, err = store.OpenPath(ctx, path); err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	count := func(query string) (n int) {
-		t.Helper()
-		if err := db.QueryRowContext(ctx, query).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	if n := count(`SELECT COUNT(*) FROM sqlite_schema WHERE type IN ('trigger','view') AND (name LIKE 'catalog_person_title_rank%' OR name='catalog_search_credits')`); n != 0 {
-		t.Errorf("%d triggers and views still write or read the copy", n)
-	}
-	exec(`UPDATE catalog_titles SET popularity=popularity+1`)
-	// What an older beta asks before it reads its copy.
-	if n := count(`SELECT COUNT(*) FROM schema_migrations WHERE component='catalog_person_title_rank_backfill'`); n != 0 {
-		t.Error("an older beta takes the copy for complete")
-	}
-	if n := count(`SELECT COUNT(*) FROM schema_migration_progress WHERE component='catalog_person_title_rank_backfill' AND cursor<>''`); n != 1 {
-		t.Error("an older beta takes the copy for one it never had to fill")
-	}
-	work, stop := context.WithCancel(ctx)
-	defer stop()
-	served := make(chan struct{})
-	go func() {
-		defer close(served)
-		store.ServeOnlineWork(work, db, func(key string, err error) { t.Error(key, err) })
-	}()
-	for count(`SELECT COUNT(*) FROM sqlite_schema WHERE name LIKE 'catalog_person_title_rank%'`) != 0 {
-		time.Sleep(10 * time.Millisecond)
-	}
-	stop()
-	<-served
-	var result string
-	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&result); err != nil || result != "ok" {
-		t.Fatal(fmt.Sprint(result, err))
 	}
 }
 

@@ -1597,12 +1597,14 @@ func FinishOnlineUpgrade(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 		// A server resumes them itself (ServeOnlineWork).
-		if err := resumeSwaps(ctx, db); err != nil {
-			return err
+		for _, resume := range []OnlineSource{resumeSwaps, resumeRetired} {
+			if err := resume(ctx, db); err != nil {
+				return err
+			}
 		}
 		p := onlineUpgradeOf(ctx, db)
 		if p == nil {
-			return nil
+			return DrainOnlineWork(ctx, db)
 		}
 		p.resume(db)
 		if err := DrainOnlineWork(ctx, db); err != nil {

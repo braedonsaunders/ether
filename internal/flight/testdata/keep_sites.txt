@@ -24,6 +24,7 @@ catalog.counterFold.wake outside The background fold goroutine waits, with no ti
 catalog.fillState.wake outside Keep must not start catalogue background work.
 catalog.hydration.done outside Only cached title metadata is needed.
 catalog.hydration.published outside Keep does not wait for catalogue metadata publication.
+catalog.popularityReading.done outside A person's page and a search for a person wait for the one reading of the daily popularity, or for the end of their own request. Nothing on Keep's search path asks for a person's titles.
 catalog.posterResolver.workers outside Keep does not fetch artwork.
 catalog.searchIndexState.building outside Local namesake SQL does not rebuild the search index.
 catalog.showTurn.taken outside Writes of one series wait for each other, bounded by their context and holding no connection; Keep writes no catalogue seasons.
