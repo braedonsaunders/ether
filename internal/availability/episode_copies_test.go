@@ -709,6 +709,35 @@ func TestWhatASearchOnlyServerShowsAtTheUpdateStays(t *testing.T) {
 	}
 }
 
+// An owner adds an indexer with a feed after two months without one.
+func TestWhatShowedByItsDateStaysWhenAFeedIsAdded(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC))
+	x.searchOnly(nil)
+	var days []string
+	for n := range 20 {
+		days = append(days, x.now.AddDate(0, 0, 3*n).Format(time.DateOnly))
+	}
+	x.series(1, "Quiet Harbour", append(days, "2026-12-10", "2026-12-14")...)
+	for x.now.Before(x.at("2026-12-10 12:00")) {
+		if err := x.svc.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		x.now = x.now.Add(6 * time.Hour)
+	}
+	x.unfed = false
+	x.until("2026-12-10 13:00")
+	for n := range days {
+		x.want(1, n+1, true, "shown by its date before there was a feed")
+	}
+	x.want(1, 21, false, "its day has only begun")
+	x.until("2026-12-14 13:00")
+	x.want(1, 22, false, "with a feed a new one needs a copy")
+	var cutoff int64
+	if err := x.svc.db.QueryRowContext(t.Context(), `SELECT cutoff_ts FROM availability_episode_gate`).Scan(&cutoff); err != nil || cutoff < x.at("2026-12-07").Unix() || cutoff > x.at("2026-12-10").Unix() {
+		t.Fatalf("the next start reads %s: %v", time.Unix(cutoff, 0).UTC(), err)
+	}
+}
+
 // Slow sources are asked beside the checks, so whoever opens a page doesn't wait for
 // the searches of others.
 func TestAnOpenedPageDoesntWaitForTheSearchesOfOthers(t *testing.T) {

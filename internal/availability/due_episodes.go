@@ -62,6 +62,32 @@ func (s *Service) dueEpisodesCutoff(now time.Time) time.Time {
 	return cutoff
 }
 
+// keepShownByDate notes, once an hour, up to which date episodes show on a server
+// without a feed. When a feed is added they stay: nobody looked for a copy of them, so
+// a missing one says nothing.
+func (s *Service) keepShownByDate(ctx context.Context) error {
+	input := s.discoverySnapshot()
+	if input.tvFeed || !s.hasGateTable || input.availability.ModeFor(hiddenShows) != config.ModePlayable {
+		s.noFeedSince = time.Time{}
+		return nil
+	}
+	if s.noFeedSince.IsZero() {
+		s.noFeedSince = input.now
+	}
+	cutoff := s.dueEpisodesCutoff(input.now)
+	if input.now.Sub(s.noFeedSince) < time.Hour || cutoff.Sub(s.gateCutoff()) < time.Hour {
+		return nil // a feed that is away for a moment changes nothing
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE availability_episode_gate SET cutoff_ts=? WHERE id=1 AND cutoff_ts<?`, cutoff.Unix(), cutoff.Unix()); err != nil {
+		return err
+	}
+	s.episodeGateCutoff.Store(cutoff.Unix())
+	return nil
+}
+
+// gateCutoff is the date up to which episodes never need a copy.
+func (s *Service) gateCutoff() time.Time { return time.Unix(s.episodeGateCutoff.Load(), 0) }
+
 type dueEpisode struct {
 	key core.RatingKey
 	day releasepolicy.EpisodeDay

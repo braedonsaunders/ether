@@ -97,7 +97,8 @@ type Deps struct {
 }
 
 type Service struct {
-	episodeGateCutoff    time.Time
+	episodeGateCutoff    atomic.Int64 // Unix time
+	noFeedSince          time.Time    // guarded by runMu
 	verdictMu            sync.Mutex
 	verdictQueue         verdictQueue // guarded by verdictMu
 	verdictCtx           context.Context
@@ -209,7 +210,7 @@ func New(d Deps) (*Service, error) {
 		_, _ = d.DB.Exec(`INSERT INTO availability_episode_gate(id,cutoff_ts) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, cutoff)
 		_ = d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff)
 	}
-	s.episodeGateCutoff = time.Unix(cutoff, 0)
+	s.episodeGateCutoff.Store(cutoff)
 	s.dueEpisodesSince, s.due.saved = loadDueEpisodesSince(d.DB, s.now(), fresh)
 	s.bgCtx, s.bgStop = context.WithCancel(context.Background())
 	s.verdictCtx, s.verdictStop = context.WithCancel(context.Background())
@@ -517,7 +518,7 @@ func (s *Service) needsPlayableGate(t core.Title, now time.Time, cfg config.Avai
 		}
 		return evidenceWindow(t, now, cfg)
 	case core.TypeEpisode:
-		return cfg.ModeFor(hiddenShows) == config.ModePlayable && (!t.IsReleased(now) || t.Released.After(s.episodeGateCutoff))
+		return cfg.ModeFor(hiddenShows) == config.ModePlayable && (!t.IsReleased(now) || t.Released.After(s.gateCutoff()))
 	default:
 		return false
 	}
@@ -762,6 +763,9 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	}
 	if err := s.showOwnEpisodes(ctx); err != nil && !benign(err) {
 		s.log.Warn("episodes in own folders not shown", "error", err)
+	}
+	if err := s.keepShownByDate(ctx); err != nil && !benign(err) {
+		s.log.Warn("shown episodes not noted", "error", err)
 	}
 	if s.checksEnabled(cfg) {
 		if err := s.readFeedAgain(ctx); err != nil && !benign(err) {
