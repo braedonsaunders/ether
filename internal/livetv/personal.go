@@ -90,6 +90,7 @@ func (s *Service) Rundown(ctx context.Context, id string, viewer int64) ([]Progr
 			if !s.allowed(ctx, &u, c, nil) {
 				return nil, core.ErrNotFound
 			}
+			s.awaitPersonal(ctx, &u, []Channel{c}, personalGuideWait)
 			ps, err := s.personalProgrammes(ctx, c, &u, s.o.Now(), s.o.Now().Add(48*time.Hour))
 			if err != nil {
 				return nil, err

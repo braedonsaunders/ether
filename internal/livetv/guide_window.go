@@ -341,6 +341,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 				s.noteVirtualGuideDemand(c.ID, false)
 			}
 		}
+		s.wantPersonal(ctx, u, virtualChannels)
 		if rated {
 			currentPersonal, err = s.withExportPersonalGuide(ctx, u, virtualChannels, now, now.Add(time.Second))
 			if err != nil {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -218,6 +219,167 @@ func personalIndexed(ps []Programme, cursor time.Time) []Programme {
 	return out
 }
 
+// personalSeen is how long a personal channel's plan is kept current after its viewer
+// last looked at it. A plan reaches 48 hours ahead, so it needs nobody's work until
+// they look again. personalCheck spaces the looks at one plan.
+const (
+	personalSeen  = virtualGuideIdleWindow
+	personalCheck = time.Minute
+	// personalPicks is enough for the 48 hours of a plan beside a week without repeats.
+	personalPicks = 300
+	// personalGuideWait is how long a guide waits for a viewer's first plan before it
+	// shows the channel without one.
+	personalGuideWait = 600 * time.Millisecond
+)
+
+// personalPlan is one viewer's plan of one personal channel being made.
+type personalPlan struct{ done chan struct{} }
+
+var closedChan = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+// planPersonal has a viewer's plan made or brought up to date, once however many ask.
+// Only somebody who opens the guide or the channel gets one: with the picks for a whole
+// Home behind each, plans for every account kept a server with eighty of them busy all
+// day for people who never look. look is false for the loop that keeps a plan current.
+func (s *Service) planPersonal(c Channel, u *core.User, look bool) *personalPlan {
+	k := personalKey{u.ID, c.ID}
+	now := s.o.Now()
+	lifetime := s.serviceContext()
+	s.personalMu.Lock()
+	defer s.personalMu.Unlock()
+	if s.personalSeen == nil {
+		s.personalSeen, s.personalChecked, s.personalPlans = map[personalKey]time.Time{}, map[personalKey]time.Time{}, map[personalKey]*personalPlan{}
+	}
+	if look {
+		s.personalSeen[k] = now
+	}
+	if p := s.personalPlans[k]; p != nil {
+		return p
+	}
+	if at, ok := s.personalChecked[k]; ok && now.Sub(at) < personalCheck || lifetime == nil || lifetime.Err() != nil {
+		return &personalPlan{done: closedChan}
+	}
+	p := &personalPlan{done: make(chan struct{})}
+	s.personalPlans[k] = p
+	viewer := *u
+	go func() {
+		ctx, cancel := context.WithTimeout(lifetime, virtualGuideRefreshLimit)
+		defer cancel()
+		release, err := s.acquirePrepSlot(ctx, closedChan)
+		if err == nil {
+			err = s.backfillPersonalIndex(ctx)
+			if err == nil {
+				err = s.buildPersonal(ctx, s.personalChannel(ctx, c, &viewer), &viewer)
+			}
+			release()
+		}
+		if err != nil && ctx.Err() == nil {
+			s.o.Logger.Debug("personal rundown build failed", "viewer", viewer.ID, "channel", c.ID, "error", err)
+		}
+		s.personalMu.Lock()
+		delete(s.personalPlans, k)
+		if err == nil {
+			s.personalChecked[k] = s.o.Now()
+		}
+		s.personalMu.Unlock()
+		close(p.done)
+	}()
+	return p
+}
+
+// wantPersonal is called when a viewer opens a guide or one of its channels. It returns
+// the plans being made for them.
+func (s *Service) wantPersonal(ctx context.Context, u *core.User, cs []Channel) []*personalPlan {
+	if u == nil || u.ID <= 0 || s.o.Picker == nil {
+		return nil
+	}
+	var plans []*personalPlan
+	for _, c := range cs {
+		if c.Personal != nil && c.Enabled && s.audienceAllowed(ctx, u, c) {
+			plans = append(plans, s.planPersonal(c, u, true))
+		}
+	}
+	return plans
+}
+
+// awaitPersonal waits for a viewer's first plans until enough, or until ctx ends if
+// enough is 0, and returns the channels still without one. Who has a plan already
+// doesn't wait: that one is shown while the next is made.
+func (s *Service) awaitPersonal(ctx context.Context, u *core.User, cs []Channel, enough time.Duration) map[string]bool {
+	plans := s.wantPersonal(ctx, u, cs)
+	if len(plans) == 0 {
+		return nil
+	}
+	missing := s.personalMissing(ctx, u, cs)
+	if len(missing) == 0 {
+		return nil
+	}
+	wait := ctx
+	if enough > 0 {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeout(ctx, enough)
+		defer cancel()
+	}
+	finish := perftrace.StartIntentionalWait(ctx)
+	for _, p := range plans {
+		select {
+		case <-p.done:
+		case <-wait.Done():
+		}
+	}
+	finish()
+	return s.personalMissing(ctx, u, cs)
+}
+
+// personalMissing are the channels that have no plan for the viewer.
+func (s *Service) personalMissing(ctx context.Context, u *core.User, cs []Channel) map[string]bool {
+	var missing map[string]bool
+	for _, c := range cs {
+		if c.Personal == nil || !c.Enabled {
+			continue
+		}
+		if _, err := s.readPersonalClock(ctx, personalKey{u.ID, c.ID}); errors.Is(err, sql.ErrNoRows) {
+			if missing == nil {
+				missing = map[string]bool{}
+			}
+			missing[c.ID] = true
+		}
+	}
+	return missing
+}
+
+// personalPreparing stands in a guide for a plan that is still being made.
+func personalPreparing(c Channel, now time.Time) Programme {
+	start := now.Truncate(30 * time.Minute)
+	end := start.Add(time.Hour)
+	return Programme{ID: fmt.Sprintf("%s-%d", c.ID, start.UnixMilli()), ChannelID: c.ID, Start: start, End: end,
+		Item: Item{Slate: offAirSlate, Title: c.Name, DurationMS: end.Sub(start).Milliseconds()}}
+}
+
+// personalWanted are the viewers whose plan of a channel is kept current: those who
+// looked lately, and those who watch it.
+func (s *Service) personalWanted(now time.Time) map[personalKey]bool {
+	out := map[personalKey]bool{}
+	s.mu.Lock()
+	for _, ss := range s.sessions {
+		if ss.info.Channel.Personal != nil {
+			out[personalKey{ss.info.UserID, ss.info.Channel.ID}] = true
+		}
+	}
+	s.mu.Unlock()
+	s.personalMu.Lock()
+	defer s.personalMu.Unlock()
+	for k, at := range s.personalSeen {
+		if now.Sub(at) < personalSeen {
+			out[k] = true
+		} else if s.personalPlans[k] == nil {
+			delete(s.personalSeen, k)
+			delete(s.personalChecked, k)
+		}
+	}
+	return out
+}
+
 func (s *Service) buildPersonal(ctx context.Context, c Channel, u *core.User) error {
 	k := personalKey{u.ID, c.ID}
 	old, err := s.readPersonal(ctx, k)
@@ -263,7 +425,7 @@ func (s *Service) buildPersonal(ctx context.Context, c Channel, u *core.User) er
 			}
 		}
 	}
-	picks, err := s.o.Picker.Picks(ctx, u, weights, 500)
+	picks, err := s.o.Picker.Picks(ctx, u, weights, personalPicks)
 	if err != nil {
 		return err
 	}
@@ -555,18 +717,24 @@ func (s *Service) personalLoop() {
 		personal, err := s.enabledPersonalChannels(s.serviceContext())
 		personal = s.demandedVirtualChannels(personal, now, false)
 		hasPersonal := err == nil && len(personal) > 0
-		if hasPersonal && !now.Before(next) {
+		wanted := s.personalWanted(now)
+		if hasPersonal && len(wanted) > 0 && !now.Before(next) {
 			next = now.Add(time.Minute)
 			users, err := s.o.Users.Users(s.serviceContext())
 			if err == nil {
 				for _, u := range users {
 					for _, c := range personal {
+						if !wanted[personalKey{u.ID, c.ID}] {
+							continue
+						}
 						c = s.personalChannel(s.serviceContext(), c, &u)
 						if !s.allowed(s.serviceContext(), &u, c, nil) {
 							continue
 						}
-						if err := s.buildPersonal(s.serviceContext(), c, &u); err != nil {
-							s.o.Logger.Debug("personal rundown build failed", "viewer", u.ID, "channel", c.ID, "error", err)
+						select {
+						case <-s.planPersonal(c, &u, false).done:
+						case <-s.serviceContext().Done():
+							return
 						}
 						if c.Look != nil && s.o.Graphics != nil && len(s.recentlyWatched()) > 0 {
 							r, err := s.readPersonal(s.serviceContext(), personalKey{u.ID, c.ID})

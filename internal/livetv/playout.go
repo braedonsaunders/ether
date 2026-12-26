@@ -616,6 +616,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 		defer cancelStartup()
 	}
 	c = s.personalChannel(ctx, c, u)
+	s.awaitPersonal(ctx, u, []Channel{c}, 0)
 	ps, err := s.programmes(ctx, c, s.o.Now(), s.o.Now().Add(time.Second))
 	if err != nil {
 		return SessionInfo{}, err

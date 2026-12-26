@@ -122,6 +122,9 @@ type Service struct {
 	personalRecipes       map[personalKey]string
 	personalMu            sync.Mutex
 	personalLineup        map[int64]time.Time
+	personalSeen          map[personalKey]time.Time     // when the viewer last looked (planPersonal)
+	personalChecked       map[personalKey]time.Time     // when the plan was last brought up to date
+	personalPlans         map[personalKey]*personalPlan // being made now
 	personalClocks        map[personalKey]*personalClock
 	broadcasts            broadcastRegistry
 	broadcastReclaimMu    sync.Mutex
@@ -1973,6 +1976,7 @@ func (s *Service) AllowedChannel(ctx context.Context, u *core.User, key string) 
 
 func (s *Service) allowedChannelRecord(ctx context.Context, u *core.User, c Channel) (Channel, error) {
 	c = s.personalChannel(ctx, c, u)
+	s.awaitPersonal(ctx, u, []Channel{c}, 0)
 	p, ok, err := s.programmeAt(ctx, s.personalChannel(ctx, c, u), s.o.Now())
 	if err != nil {
 		return Channel{}, err
@@ -2540,6 +2544,7 @@ func (s *Service) ExportGuide(ctx context.Context, u *core.User, from, until tim
 	if currentEnd := now.Add(time.Second); currentEnd.After(personalUntil) {
 		personalUntil = currentEnd
 	}
+	s.awaitPersonal(ctx, u, all, 0)
 	ctx, err = s.withExportPersonalGuide(ctx, u, all, personalFrom, personalUntil)
 	if err != nil {
 		return nil, nil, err
@@ -2598,6 +2603,10 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 	orderIndex := make(map[string]int, len(cs))
 	byKey := make(map[guideKey][]Channel)
 	out := []Programme{}
+	var preparing map[string]bool
+	if until.Sub(from) > time.Second && !export {
+		preparing = s.awaitPersonal(ctx, u, cs, personalGuideWait)
+	}
 	if until.Sub(from) <= time.Second {
 		// What is airing now (Home's On Now row): one batched read.
 		guided := make([]Channel, 0, len(cs))
@@ -2648,7 +2657,13 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 		}
 		orderIndex[c.ID] = len(orderIndex)
 		if c.Kind == "virtual" {
-			for _, p := range s.viewerGuide(ctx, s.personalChannel(ctx, c, u), from, until) {
+			ps := s.viewerGuide(ctx, s.personalChannel(ctx, c, u), from, until)
+			if len(ps) == 0 && preparing[c.ID] {
+				if p := personalPreparing(s.personalChannel(ctx, c, u), s.o.Now()); p.Start.Before(until) && p.End.After(from) {
+					ps = append(ps, p)
+				}
+			}
+			for _, p := range ps {
 				if export || s.allowedProgramme(ctx, u, c, &p) {
 					out = append(out, p)
 				}

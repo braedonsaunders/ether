@@ -37,16 +37,30 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 		return nil, err
 	}
 	hc := core.HubContext{Now: e.now()}
-	preview, err := e.PreviewHome(ctx, u, hc, "home", n)
-	if err != nil {
-		return nil, err
+	wanted := func(kind string) bool {
+		weight := kinds[pickKind(kind)]
+		return weight > 0 && !math.IsNaN(weight) && !math.IsInf(weight, 0)
 	}
-	rows := preview.Rows
-	b := &builder{e: e, ctx: ctx, user: *u, now: e.now()}
-	for _, r := range b.genUpNext() {
-		rows = append(rows, legacyRow(r.id, r.title, r.kind, r.reason, r.items))
+	var rows []core.HomeRow
+	if wanted(KindTop10) || wanted(KindContinue) || wanted(KindComfort) || wanted(KindNewReleases) || wanted(KindUpNext) || wanted(KindTraktWatch) {
+		viewer, held := u.ID, e.holdsModel(u.ID)
+		preview, err := e.PreviewHome(context.WithValue(ctx, picksOnlyKey{}, wanted), u, hc, "home", picksPerRow)
+		if !held {
+			// Who only watches this channel doesn't keep a model in memory.
+			e.dropModel(viewer)
+		}
+		if err != nil {
+			return nil, err
+		}
+		rows = preview.Rows
 	}
-	if e.opts.PersonalWatchlist != nil {
+	if wanted(KindUpNext) {
+		b := &builder{e: e, ctx: ctx, user: *u, now: e.now()}
+		for _, r := range b.genUpNext() {
+			rows = append(rows, legacyRow(r.id, r.title, r.kind, r.reason, r.items))
+		}
+	}
+	if e.opts.PersonalWatchlist != nil && wanted("watchlist") {
 		titles, err := e.opts.PersonalWatchlist(ctx, u)
 		if err != nil {
 			return nil, err
@@ -74,82 +88,141 @@ func (e *Engine) Picks(ctx context.Context, u *core.User, kinds map[string]float
 		page = append(page, row.Items...)
 	}
 	policy := e.policyFor(ctx, u, page)
-	var out []core.PersonalPick
-	seen := map[core.RatingKey]bool{}
+	type candidate struct {
+		title        *core.Title
+		kind, reason string
+		score        float64
+	}
+	var candidates []candidate
 	for _, row := range rows {
-		if row.Hidden {
+		if row.Hidden || !wanted(row.Kind) {
 			continue
 		}
-		kind := "picked"
-		switch row.Kind {
-		case KindContinue:
-			kind = "continue"
-		case KindUpNext:
-			kind = "nextEpisodes"
-		case KindComfort:
-			kind = "comfort"
-		case KindNewReleases, KindNewThisWeek:
-			kind = "newReleases"
-		case "watchlist", KindTraktWatch:
-			kind = "watchlist"
-		default:
-			if strings.HasPrefix(row.Kind, KindCollectionPrefix) {
-				kind = row.Kind
-			}
-		}
-		weight := kinds[kind]
-		if weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
-			continue
-		}
-		for i, t := range row.Items {
-			originalKey := t.Key
-			if t.Type == core.TypeShow {
-				if excluded.contains(&t) || !contentrating.Allowed(t.ContentRating, u.MaxContentRating) || (policy != nil && !policy(&t)) {
-					continue
-				}
-				episode, err := e.personalEpisode(ctx, u, t.Key, kind == "comfort")
-				if err != nil {
-					return nil, err
-				}
-				if episode == nil {
-					continue
-				}
-				t = *episode
-			}
-			if seen[t.Key] || excluded.contains(&t) || t.Adult || !contentrating.Allowed(t.ContentRating, u.MaxContentRating) || (policy != nil && !policy(&t)) {
-				continue
-			}
-			if t.Runtime > 24*60*60*1000000000 {
-				continue
-			}
-			if t.Type != core.TypeMovie && t.Type != core.TypeEpisode {
-				continue
-			}
-			if !t.Released.IsZero() && t.Released.After(e.now()) {
-				continue
-			}
-			if kind == "nextEpisodes" && e.state != nil {
-				ws, err := e.state.Get(ctx, u.ID, t.Key)
-				if err != nil {
-					return nil, err
-				}
-				if ws.ViewCount > 0 || ws.ViewOffset > 0 {
-					continue
-				}
-			}
-			reason := row.ItemReasons[originalKey]
+		kind := pickKind(row.Kind)
+		for i := range row.Items {
+			t := &row.Items[i]
+			reason := row.ItemReasons[t.Key]
 			if reason == "" {
 				reason = row.Reason
 			}
-			seen[t.Key] = true
-			out = append(out, core.PersonalPick{Title: &t, Reason: reason, Kind: kind, Score: weight / float64(i+1)})
+			candidates = append(candidates, candidate{title: t, kind: kind, reason: reason, score: kinds[kind] / float64(i+1)})
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
-	if len(out) > n {
-		out = out[:n]
+	// Best first, so that a show's episodes are read only for as many as are wanted.
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
+	var out []core.PersonalPick
+	seen := map[core.RatingKey]bool{}
+	shows := map[core.RatingKey]bool{}
+	for _, c := range candidates {
+		if len(out) >= n {
+			break
+		}
+		t := *c.title
+		if t.Type == core.TypeShow {
+			if shows[t.Key] || excluded.contains(&t) || !contentrating.Allowed(t.ContentRating, u.MaxContentRating) || (policy != nil && !policy(&t)) {
+				continue
+			}
+			shows[t.Key] = c.kind != "comfort" // a rewatch is another episode
+			episode, err := e.personalEpisode(ctx, u, t.Key, c.kind == "comfort")
+			if err != nil {
+				return nil, err
+			}
+			if episode == nil {
+				continue
+			}
+			t = *episode
+		}
+		if seen[t.Key] || excluded.contains(&t) || t.Adult || !contentrating.Allowed(t.ContentRating, u.MaxContentRating) || (policy != nil && !policy(&t)) {
+			continue
+		}
+		if t.Runtime > 24*60*60*1000000000 {
+			continue
+		}
+		if t.Type != core.TypeMovie && t.Type != core.TypeEpisode {
+			continue
+		}
+		if !t.Released.IsZero() && t.Released.After(e.now()) {
+			continue
+		}
+		if c.kind == "nextEpisodes" && e.state != nil {
+			ws, err := e.state.Get(ctx, u.ID, t.Key)
+			if err != nil {
+				return nil, err
+			}
+			if ws.ViewCount > 0 || ws.ViewOffset > 0 {
+				continue
+			}
+		}
+		seen[t.Key] = true
+		out = append(out, core.PersonalPick{Title: &t, Reason: c.reason, Kind: c.kind, Score: c.score})
 	}
 	return out, nil
+}
+
+// picksPerRow is how many titles of each recommendation row a personal channel chooses
+// from. Home judges all candidates of every row, which is thousands.
+const picksPerRow = 40
+
+// picksOnlyKey marks a Home assembled only for Picks. Its value tells which kinds of
+// row are wanted.
+type picksOnlyKey struct{}
+
+func picksOnly(ctx context.Context) (wanted func(string) bool, ok bool) {
+	wanted, ok = ctx.Value(picksOnlyKey{}).(func(string) bool)
+	return wanted, ok
+}
+
+// forPicks is the part of a model that a personal channel chooses from.
+func (m *userModel) forPicks(wanted func(string) bool) *userModel {
+	small := *m
+	small.rows = nil
+	for _, row := range m.rows {
+		if !wanted(row.kind) {
+			continue
+		}
+		r := *row
+		r.items, r.relaxed = r.items[:min(len(r.items), picksPerRow)], r.relaxed[:min(len(r.relaxed), picksPerRow)]
+		r.typed, r.relaxedTyped = nil, nil
+		small.rows = append(small.rows, &r)
+	}
+	return &small
+}
+
+// pickKind is the ingredient of a personal channel that a row feeds.
+func pickKind(kind string) string {
+	switch kind {
+	case KindContinue:
+		return "continue"
+	case KindUpNext:
+		return "nextEpisodes"
+	case KindComfort:
+		return "comfort"
+	case KindNewReleases, KindNewThisWeek:
+		return "newReleases"
+	case "watchlist", KindTraktWatch:
+		return "watchlist"
+	}
+	if strings.HasPrefix(kind, KindCollectionPrefix) {
+		return kind
+	}
+	return "picked"
+}
+
+func (e *Engine) holdsModel(id int64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.models[id] != nil || e.flights[id] != nil
+}
+
+// dropModel forgets a stored model that was read for Picks alone. A page that wants it
+// meanwhile reads it again.
+func (e *Engine) dropModel(id int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.models[id]; id > 0 && m != nil && e.opts.DB != nil && e.flights[id] == nil && !m.publishedInputAt.IsZero() {
+		delete(e.models, id)
+		delete(e.modelUsed, id)
+	}
 }
 
 // personalEpisode uses mirrored children only and admits one playable episode

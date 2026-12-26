@@ -148,6 +148,12 @@ func IsBackgroundGuide(ctx context.Context) bool {
 }
 
 func (s *Service) waitVirtualGuideInflight() {
+	s.personalMu.Lock()
+	plans := slices.Collect(maps.Values(s.personalPlans))
+	s.personalMu.Unlock()
+	for _, p := range plans {
+		<-p.done
+	}
 	for {
 		s.virtualGuide.mu.RLock()
 		var flight *virtualGuideFlight
@@ -395,7 +401,7 @@ func (s *Service) publishVirtualGuideEntry(ctx context.Context, id string, epoch
 	}
 }
 
-func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, users []core.User) *virtualGuideFlight {
+func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache) *virtualGuideFlight {
 	lifetime := s.serviceContext()
 	s.virtualGuide.mu.Lock()
 	prior := s.virtualGuide.inflight[c.ID]
@@ -437,12 +443,12 @@ func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now 
 		}
 		ctx, cancel := context.WithTimeout(lifetime, virtualGuideRefreshLimit)
 		defer cancel()
-		f.err = s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, users, f.wanted)
+		f.err = s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, f.wanted)
 	}()
 	return f
 }
 
-func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, preloadedUsers []core.User, wanted <-chan struct{}) error {
+func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, wanted <-chan struct{}) error {
 	if !s.WorkAllowed() && s.o.PlacedGuide != nil {
 		release, err := s.acquirePrepSlot(ctx, wanted)
 		if err != nil {
@@ -493,23 +499,10 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 	defer release()
 
 	if c.Personal != nil {
+		// Only its place in the lineup: each viewer's plan is made when they look
+		// (planPersonal).
 		if err := s.backfillPersonalIndex(ctx); err != nil {
 			return err
-		}
-		users := preloadedUsers
-		if users == nil && s.o.Users != nil && s.o.Picker != nil {
-			users, err = s.o.Users.Users(ctx)
-			if err != nil {
-				return err
-			}
-		}
-		for i := range users {
-			user := &users[i]
-			if s.allowed(ctx, user, c, nil) {
-				if err := s.buildPersonal(ctx, s.personalChannel(ctx, c, user), user); err != nil {
-					return err
-				}
-			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -613,20 +606,6 @@ func (s *Service) buildVirtualGuide(ctx context.Context, demandedOnly bool) erro
 	if err != nil {
 		return err
 	}
-	var users []core.User
-	hasPersonal := false
-	for _, c := range cs {
-		if c.Kind == "virtual" && c.Personal != nil {
-			hasPersonal = true
-			break
-		}
-	}
-	if hasPersonal && s.o.Users != nil && s.o.Picker != nil {
-		users, err = s.o.Users.Users(ctx)
-		if err != nil {
-			return err
-		}
-	}
 	s.virtualGuide.mu.Lock()
 	s.virtualGuide.epoch = epoch
 	if s.virtualGuide.entries == nil {
@@ -642,11 +621,11 @@ func (s *Service) buildVirtualGuide(ctx context.Context, demandedOnly bool) erro
 		// refresh, rather than building its snapshot twice.
 		if s.serviceContext() == nil {
 			// Offline callers have no service lifetime for asynchronous prep.
-			if err := s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, users, nil); err != nil {
+			if err := s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, nil); err != nil {
 				return err
 			}
 		} else {
-			flight := s.startChannelPrep(c, epoch, revision, now, compiled, users)
+			flight := s.startChannelPrep(c, epoch, revision, now, compiled)
 			select {
 			case <-flight.done:
 				if flight.err != nil {
@@ -782,7 +761,7 @@ func (s *Service) prepareVirtualChannels(ctx context.Context, missing []Channel,
 	compiled := &guideCompileCache{}
 	flights := make([]*virtualGuideFlight, 0, len(missing))
 	for _, c := range missing {
-		f := s.startChannelPrep(c, epoch, revision, now, compiled, nil)
+		f := s.startChannelPrep(c, epoch, revision, now, compiled)
 		if !IsBackgroundGuide(ctx) {
 			f.want()
 		}
@@ -883,7 +862,7 @@ func (s *Service) withWarmVirtual(ctx context.Context, cs []Channel) (context.Co
 	if s.serviceContext() != nil {
 		compiled := &guideCompileCache{}
 		for _, c := range missing {
-			s.startChannelPrep(c, epoch, revision, now, compiled, nil)
+			s.startChannelPrep(c, epoch, revision, now, compiled)
 		}
 		for _, c := range cs {
 			if c.Kind == "virtual" && c.Enabled {

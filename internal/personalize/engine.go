@@ -946,6 +946,10 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		}
 		m = &model
 	}
+	wantedPicks, picks := picksOnly(ctx)
+	if picks {
+		m = m.forPicks(wantedPicks)
+	}
 	layoutVer := e.layoutVersion()
 	observe := core.ObserveSkippedRowTitles(ctx)
 	var variants map[string]string
@@ -954,8 +958,12 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	} else {
 		observe = nil
 	}
-	owner, ownerVer := e.ownerRows(ctx, &u, hc, section, pl, wait, m)
-	if e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner, wait) {
+	var owner []*candRow
+	var ownerVer int64
+	if !picks {
+		owner, ownerVer = e.ownerRows(ctx, &u, hc, section, pl, wait, m)
+	}
+	if !picks && e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner, wait) {
 		// Watch changes can move the window independently of the saved collection.
 		ownerVer = -1
 	}
@@ -974,7 +982,10 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			core.ReportHomeWorkPending(ctx)
 		})
 	}
-	derived := e.pageRows(pageCtx, pl, m, owner, &u, section, scopedLibrary)
+	var derived []*candRow
+	if !picks {
+		derived = e.pageRows(pageCtx, pl, m, owner, &u, section, scopedLibrary)
+	}
 	owner = append(owner, derived...)
 	useUnwatchedHomeCollections(pl, owner)
 	day := dayOf(hc.Now, e.loc)
@@ -1021,6 +1032,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	if _, counted := ctx.Value(countedPageKey{}).(countedPage); counted {
 		draft = true // nobody sees it: it leaves no trace, as a preview doesn't
 	}
+	draft = draft || picks
 	var policyContinue []candItem
 	if allow != nil && !inLibrary {
 		policyContinue = e.continueFrom(ctx, inprog)
