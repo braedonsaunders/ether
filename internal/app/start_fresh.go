@@ -47,18 +47,39 @@ func (a *App) prepareStartFresh(ctx context.Context, p backup.Pending) error {
 func (a *App) restoreFreshWatchState(ctx context.Context) {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
-	for {
+	attachFreshTitles(a.catalog.ContentGeneration, func() (bool, error) {
 		pending, err := state.AttachFreshTitles(ctx, a.db)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			a.log.Warn("Could not restore waiting watch state", "error", err)
 		}
+		return pending, err
+	}, func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+			return true
+		}
+	})
+}
+
+// attachFreshTitles gives kept watch state to its titles as the library gets them,
+// until none waits. A title that never comes back waits for good, so the library is
+// asked only after it has changed.
+func attachFreshTitles(library func() uint64, attach func() (pending bool, err error), next func() bool) {
+	for {
+		asked := library()
+		pending, err := attach()
 		if err == nil && !pending {
 			return
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
+		for {
+			if !next() {
+				return
+			}
+			if err != nil || library() != asked {
+				break
+			}
 		}
 	}
 }

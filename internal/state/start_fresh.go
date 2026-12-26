@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -151,6 +152,59 @@ func ParkFreshTitles(ctx context.Context, db *sql.DB, titles []FreshTitle) error
 	return tx.Commit()
 }
 
+// freshMatchesSQL finds the library's titles that kept watch state belongs to, for the
+// titles that have exactly one.
+//
+// It goes from a kept title to the library by one id at a time, each with its index, and
+// from a show to its episode. As one question with ORs and in an order of its own
+// choosing, SQLite began with the episodes: it made an index of the whole library for
+// each run, which took 5 to 50 seconds with 3.4 million titles. CROSS keeps the order.
+func freshMatchesSQL(dialect store.Dialect) string {
+	const agrees = ` (f.tmdb=0 OR p.tmdb_id=0 OR f.tmdb=p.tmdb_id)
+ AND (f.tvdb=0 OR p.tvdb=0 OR f.tvdb=p.tvdb)
+ AND (f.imdb='' OR p.imdb='' OR f.imdb=p.imdb)`
+	const leafAgrees = ` ((f.kind=3 AND c.type='season') OR (f.kind=4 AND c.type='episode'))
+ AND (f.leaf_tmdb=0 OR c.tmdb_id=0 OR f.leaf_tmdb=c.tmdb_id)
+ AND (f.leaf_tvdb=0 OR c.tvdb=0 OR f.leaf_tvdb=c.tvdb)
+ AND (f.leaf_imdb='' OR c.imdb='' OR f.leaf_imdb=c.imdb)`
+	query := `
+WITH same AS (
+ SELECT f.key,p.key AS target FROM state_fresh_titles f <JOIN> catalog_titles p ON p.tmdb_id=f.tmdb WHERE f.tmdb>0
+ UNION
+ SELECT f.key,p.key FROM state_fresh_titles f <JOIN> catalog_titles p ON p.tvdb=f.tvdb WHERE f.tvdb>0
+ UNION
+ SELECT f.key,p.key FROM state_fresh_titles f <JOIN> catalog_titles p ON p.imdb=f.imdb WHERE f.imdb<>''
+), leaf AS (
+ SELECT f.key,c.key AS target FROM state_fresh_titles f <JOIN> catalog_titles c ON c.tmdb_id=f.leaf_tmdb WHERE f.leaf_tmdb>0
+ UNION
+ SELECT f.key,c.key FROM state_fresh_titles f <JOIN> catalog_titles c ON c.tvdb=f.leaf_tvdb WHERE f.leaf_tvdb>0
+ UNION
+ SELECT f.key,c.key FROM state_fresh_titles f <JOIN> catalog_titles c ON c.imdb=f.leaf_imdb WHERE f.leaf_imdb<>''
+), possible AS (
+ SELECT f.key,p.key AS target, CASE WHEN f.key=p.key THEN 4 ELSE 1 END AS priority
+ FROM same <JOIN> state_fresh_titles f ON f.key=same.key <JOIN> catalog_titles p ON p.key=same.target
+ WHERE ((f.kind=1 AND p.type='movie') OR (f.kind=2 AND p.type='show')) AND` + agrees + `
+ UNION
+ SELECT f.key,c.key,CASE WHEN f.key=c.key THEN 4 ELSE 1 END
+ FROM same <JOIN> state_fresh_titles f ON f.key=same.key <JOIN> catalog_titles p ON p.key=same.target
+ <JOIN> catalog_titles c ON c.show_key=p.key AND c.season=f.season AND c.episode=f.episode
+ WHERE p.type='show' AND` + agrees + ` AND` + leafAgrees + `
+ UNION
+ SELECT f.key,c.key,3
+ FROM leaf <JOIN> state_fresh_titles f ON f.key=leaf.key <JOIN> catalog_titles c ON c.key=leaf.target
+ WHERE` + leafAgrees + `
+), ranked AS (
+ SELECT key,target,DENSE_RANK() OVER (PARTITION BY key ORDER BY priority DESC) AS preference FROM possible
+)
+SELECT r.key, MIN(r.target), f.kind FROM ranked r JOIN state_fresh_titles f ON f.key=r.key
+WHERE r.preference=1 GROUP BY r.key,f.kind HAVING COUNT(*)=1`
+	join := "JOIN"
+	if dialect == store.SQLite {
+		join = "CROSS JOIN"
+	}
+	return strings.ReplaceAll(query, "<JOIN>", join)
+}
+
 // AttachFreshTitles reuses the title-rematch transaction so history rollups
 // and Continue Watching dismissals move with the underlying playback state.
 func AttachFreshTitles(ctx context.Context, db *sql.DB) (bool, error) {
@@ -158,35 +212,7 @@ func AttachFreshTitles(ctx context.Context, db *sql.DB) (bool, error) {
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM state_fresh_titles WHERE tmdb>0 OR tvdb>0 OR imdb<>'' OR leaf_tmdb>0 OR leaf_tvdb>0 OR leaf_imdb<>'')`).Scan(&pending); err != nil || !pending {
 		return pending, err
 	}
-	const external = `(f.tmdb>0 AND f.tmdb=p.tmdb_id OR f.tvdb>0 AND f.tvdb=p.tvdb OR f.imdb<>'' AND f.imdb=p.imdb)
- AND (f.tmdb=0 OR p.tmdb_id=0 OR f.tmdb=p.tmdb_id)
- AND (f.tvdb=0 OR p.tvdb=0 OR f.tvdb=p.tvdb)
- AND (f.imdb='' OR p.imdb='' OR f.imdb=p.imdb)`
-	rows, err := db.QueryContext(ctx, `
-WITH possible AS (
- SELECT f.key,p.key AS target, CASE WHEN f.key=p.key THEN 4 ELSE 1 END AS priority
- FROM state_fresh_titles f JOIN catalog_titles p ON (`+external+`)
- WHERE (f.kind=1 AND p.type='movie') OR (f.kind=2 AND p.type='show')
- UNION
- SELECT f.key,c.key,CASE WHEN f.key=c.key THEN 4 ELSE 1 END
- FROM state_fresh_titles f JOIN catalog_titles p ON p.type='show' AND (`+external+`)
- JOIN catalog_titles c ON c.show_key=p.key AND c.season=f.season AND c.episode=f.episode
- WHERE ((f.kind=3 AND c.type='season') OR (f.kind=4 AND c.type='episode'))
-   AND (f.leaf_tmdb=0 OR c.tmdb_id=0 OR f.leaf_tmdb=c.tmdb_id)
-   AND (f.leaf_tvdb=0 OR c.tvdb=0 OR f.leaf_tvdb=c.tvdb)
-   AND (f.leaf_imdb='' OR c.imdb='' OR f.leaf_imdb=c.imdb)
- UNION
- SELECT f.key,c.key,3 FROM state_fresh_titles f JOIN catalog_titles c
-  ON (f.leaf_tmdb>0 AND f.leaf_tmdb=c.tmdb_id OR f.leaf_tvdb>0 AND f.leaf_tvdb=c.tvdb OR f.leaf_imdb<>'' AND f.leaf_imdb=c.imdb)
- WHERE ((f.kind=3 AND c.type='season') OR (f.kind=4 AND c.type='episode'))
-   AND (f.leaf_tmdb=0 OR c.tmdb_id=0 OR f.leaf_tmdb=c.tmdb_id)
-   AND (f.leaf_tvdb=0 OR c.tvdb=0 OR f.leaf_tvdb=c.tvdb)
-   AND (f.leaf_imdb='' OR c.imdb='' OR f.leaf_imdb=c.imdb)
-), ranked AS (
- SELECT key,target,DENSE_RANK() OVER (PARTITION BY key ORDER BY priority DESC) AS preference FROM possible
-)
-SELECT p.key, MIN(p.target), f.kind FROM ranked p JOIN state_fresh_titles f ON f.key=p.key
-WHERE p.preference=1 GROUP BY p.key,f.kind HAVING COUNT(*)=1`)
+	rows, err := db.QueryContext(ctx, freshMatchesSQL(store.DialectOf(db)))
 	if err != nil {
 		return true, err
 	}
