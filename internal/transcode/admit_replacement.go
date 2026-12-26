@@ -67,8 +67,8 @@ func (m *Manager) FixedQualityRefusal(info core.MediaInfo, d core.Decision) erro
 	}
 	hw := m.hardware()
 	spec := runSpec{Info: info, Decision: d, Protocol: core.ProtocolHLS}
-	if m.managesContinuation(hw, spec) {
-		return nil
+	if hw.pending || m.managesContinuation(hw, spec) {
+		return nil // before the first detection a card may still come
 	}
 	spec.Accel, spec.Features = core.HWAccel{Name: AccelNone}, hw.feat
 	speed := m.measuredEncodeSpeed(spec, continuationCommand(spec))

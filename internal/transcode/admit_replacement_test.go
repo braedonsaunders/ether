@@ -119,4 +119,12 @@ func TestFixedQualityRefusalSaysWhatTheStartSays(t *testing.T) {
 			t.Errorf("%+v: the start says %v", tc, startErr)
 		}
 	}
+	m.editTestState(func(st *hardwareState) { st.pending = true })
+	if err := m.FixedQualityRefusal(req.Info, req.Decision); err != nil {
+		t.Errorf("the card wasn't looked for yet: %v", err)
+	}
+	m.editTestState(func(st *hardwareState) { st.pending, st.unsettled = false, true })
+	if m.FixedQualityRefusal(req.Info, req.Decision) == nil {
+		t.Error("looked for and not found, but offered")
+	}
 }
