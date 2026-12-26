@@ -965,3 +965,26 @@ func TestADeadCopyStaysDeadWithoutAnAnswer(t *testing.T) {
 	x.until("2026-12-13 14:00")
 	x.want(1, 1, true, "the copy is there after all")
 }
+
+// The first episode of a new season can be here before its season, and then no total has it.
+func TestAWaitingEpisodeWithoutItsSeasonLowersNoCount(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	x.series(1, "Copper Field", "2026-11-10", "2026-11-17", "2026-12-11")
+	ctx, show := t.Context(), core.ShowKey(1)
+	count := func() (total int, seasons int) {
+		t.Helper()
+		title, err := x.cat.CachedTitle(ctx, show)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return title.LeafCount, title.ChildCount
+	}
+	before, seasons := count()
+	next := core.Title{Key: core.EpisodeKey(1, 3, 1), Type: core.TypeEpisode, ShowKey: show, ShowTitle: "Copper Field", Season: 3, Episode: 1, Title: "Next", Language: "en", Released: x.at("2026-12-11")}
+	if err := x.cat.UpsertTitle(ctx, next, true); err != nil {
+		t.Fatal(err)
+	}
+	if after, now := count(); after != before || now != seasons {
+		t.Errorf("%d episodes in %d seasons, before the waiting one came %d in %d", after, now, before, seasons)
+	}
+}

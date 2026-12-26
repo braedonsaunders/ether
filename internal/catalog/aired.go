@@ -103,7 +103,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 			return nil
 		}
 		fresh := c.showsAiredAfterGate(showKeys, seasons)
-		return c.leaveOutWaiting(ctx, items, fresh, now.Unix())
+		return c.leaveOutWaiting(ctx, items, fresh, seasons, now.Unix())
 	}
 
 	// The same show is hydrated through several rows on home, queue and postplay

@@ -132,8 +132,9 @@ func (c *Catalog) showsAiredAfterGate(shows []core.RatingKey, seasons map[airedS
 }
 
 // leaveOutWaiting takes waiting episodes out of the counts of shows and seasons. A
-// season with nothing else keeps its count, or it would vanish with its episode.
-func (c *Catalog) leaveOutWaiting(ctx context.Context, items []*core.Title, shows []core.RatingKey, asOf int64) error {
+// season with nothing else keeps its count, or it would vanish with its episode. An
+// episode that came before its season is in no count.
+func (c *Catalog) leaveOutWaiting(ctx context.Context, items []*core.Title, shows []core.RatingKey, counted map[airedSeasonID]seasonAired, asOf int64) error {
 	waiting, err := c.waitingEpisodes(ctx, shows, 0, asOf)
 	if err != nil || len(waiting) == 0 {
 		return err
@@ -147,6 +148,9 @@ func (c *Catalog) leaveOutWaiting(ctx context.Context, items []*core.Title, show
 		}
 		var left []core.RatingKey
 		for _, episode := range waiting[show] {
+			if _, ok := counted[airedSeasonID{show, episode.season}]; !ok {
+				continue
+			}
 			if t.Type == core.TypeShow && episode.season > 0 || t.Type == core.TypeSeason && episode.season == t.Season {
 				left = append(left, episode.key)
 			}
