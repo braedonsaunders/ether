@@ -640,9 +640,11 @@ func (i *instance) awaitLiveRows(ctx context.Context, v *frontend.Viewer) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, liveRowsWait)
 	defer cancel()
-	_ = frontend.DuringPublicationWait(ctx, func() error {
-		source.AwaitHomeRows(ctx, v)
-		return nil
+	frontend.DuringLateRows(ctx, func() {
+		_ = frontend.DuringPublicationWait(ctx, func() error {
+			source.AwaitHomeRows(ctx, v)
+			return nil
+		})
 	})
 }
 

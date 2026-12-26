@@ -498,6 +498,16 @@ func WithPublicationWaitScope(ctx context.Context, scope func(func() error) erro
 	return core.WithPublicationWaitScope(ctx, scope)
 }
 
+// DuringLateRows runs wait, in which a page only waits for rows that are made behind it
+// (core.DuringLateRows).
+func DuringLateRows(ctx context.Context, wait func()) { core.DuringLateRows(ctx, wait) }
+
+// WithWaitingCount tells how a request leaves a count of those who wait for a page
+// (core.WithWaitingCount).
+func WithWaitingCount(ctx context.Context, leave func() (back func())) context.Context {
+	return core.WithWaitingCount(ctx, leave)
+}
+
 // DuringPublicationWait runs wait through the request's publication wait scope.
 func DuringPublicationWait(ctx context.Context, wait func() error) error {
 	return core.DuringPublicationWait(ctx, wait)

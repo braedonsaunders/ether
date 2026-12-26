@@ -470,7 +470,12 @@ func (b homeBuild) short() bool { return b.skipCache || b.partial || b.outcome =
 
 // homeRowsReady waits until more of the rows that a screen lacks may be ready. It
 // returns false when the time is up.
-func homeRowsReady(ctx context.Context, work *homeWork, pause time.Duration, due <-chan time.Time) bool {
+func homeRowsReady(ctx context.Context, work *homeWork, pause time.Duration, due <-chan time.Time) (ready bool) {
+	frontend.DuringLateRows(ctx, func() { ready = awaitHomeRows(ctx, work, pause, due) })
+	return ready
+}
+
+func awaitHomeRows(ctx context.Context, work *homeWork, pause time.Duration, due <-chan time.Time) bool {
 	least := time.After(pause)
 	poll := time.NewTicker(homeRowsPause)
 	defer poll.Stop()

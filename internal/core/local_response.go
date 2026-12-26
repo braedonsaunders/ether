@@ -142,6 +142,31 @@ func DuringPublicationWait(ctx context.Context, wait func() error) error {
 	return wait()
 }
 
+type waitingCountKey struct{}
+
+// WithWaitingCount tells how the request of ctx leaves a count of those who wait for a page,
+// and how it comes back to it. A request can stand in several.
+func WithWaitingCount(ctx context.Context, leave func() (back func())) context.Context {
+	if outer, ok := ctx.Value(waitingCountKey{}).(func() func()); ok {
+		inner := leave
+		leave = func() func() {
+			backOut, backIn := outer(), inner()
+			return func() { backIn(); backOut() }
+		}
+	}
+	return context.WithValue(ctx, waitingCountKey{}, leave)
+}
+
+// DuringLateRows runs wait, in which a page does nothing but wait for rows that are made
+// behind it. Work that stands back while somebody waits for a page may be just what makes
+// them, so for this time nobody waits here. Whoever else waits still counts.
+func DuringLateRows(ctx context.Context, wait func()) {
+	if leave, ok := ctx.Value(waitingCountKey{}).(func() func()); ok {
+		defer leave()()
+	}
+	wait()
+}
+
 // ColdDetail reports whether key is the exact page allowed a cold fill.
 func ColdDetail(ctx context.Context, key RatingKey) bool {
 	requested, ok := ctx.Value(coldDetailKey{}).(RatingKey)

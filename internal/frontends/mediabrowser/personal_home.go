@@ -1124,7 +1124,11 @@ func (i *instance) unfinishedLoad(ctx context.Context, v *frontend.Viewer, dev f
 // reports false when that takes too long.
 func (i *instance) awaitUnfinishedShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device, until time.Time) (ready bool) {
 	key := personalCacheKey(string(i.protocol), v, dev, i.personalConfig())
-	_ = frontend.DuringPublicationWait(ctx, func() error {
+	late := func(wait func() error) (err error) {
+		frontend.DuringLateRows(ctx, func() { err = frontend.DuringPublicationWait(ctx, wait) })
+		return err
+	}
+	_ = late(func() error {
 		tick := time.NewTicker(50 * time.Millisecond)
 		defer tick.Stop()
 		for time.Now().Before(until) {

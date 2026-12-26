@@ -29,14 +29,26 @@ func TestFirstFolderListOfUnfinishedRows(t *testing.T) {
 					s.RowsFunc = func(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
 						out, err := rows(ctx, req)
 						if builds++; builds == 1 {
-							// The missing row is ready once this build is over.
 							s.setRows(false, films, series)
-							time.AfterFunc(time.Millisecond, frontend.HomeWorkSettled)
 						}
 						return out, err
 					}
 				}
-				w := s.get(viewer, "/UserViews")
+				// The missing row is made by work that stands back while somebody waits for a
+				// page: it is ready once this page no longer counts as one.
+				waits := true
+				ctx := frontend.WithWaitingCount(t.Context(), func() func() {
+					waits = false
+					frontend.HomeWorkSettled()
+					return func() { waits = true }
+				})
+				if late {
+					ctx = t.Context()
+				}
+				w := s.getCtx(ctx, viewer, "/UserViews")
+				if !waits {
+					t.Errorf("%T, %s: the page doesn't count any more", surface, viewer)
+				}
 				body := w.Body.String()
 				if w.Code != http.StatusOK || !strings.Contains(body, "Trending Films") || !strings.Contains(body, "Movies") || strings.Contains(body, "Trending Series") == late {
 					t.Errorf("%T, %s, late %t: %d %.300s", surface, viewer, late, w.Code, body)

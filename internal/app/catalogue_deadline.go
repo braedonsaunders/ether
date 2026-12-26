@@ -105,7 +105,9 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			return
 		}
 		if sqliteReadGate != nil && asksForPage(surface, r) {
-			defer sqliteReadGate.ClientRequest()()
+			ctx, done := countWaiting(r.Context(), sqliteReadGate.ClientRequest)
+			defer done()
+			r = r.WithContext(ctx)
 		}
 		if mediaBrowserProgrammeList(surface, r) {
 			ctx := withReader(store.WithBulkCatalogueRead(r.Context()))

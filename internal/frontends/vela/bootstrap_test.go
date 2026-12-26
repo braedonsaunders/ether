@@ -178,7 +178,7 @@ func (l awaitedLiveRows) AwaitHomeRows(context.Context, *frontend.User) { l.awai
 func TestVelaBootstrapIsBuiltOnceItsLiveRowsAreKnown(t *testing.T) {
 	ctx := t.Context()
 	revision := frontend.HomeRevision{Viewer: "viewer", Listing: "home.", Policy: 1}
-	builds := 0
+	builds, waits := 0, true // whether the page counts as one that somebody waits for
 	mounted, err := (Frontend{DB: store.OpenTest(t), ReplayKey: make([]byte, 32)}).Mount(ctx, frontend.Host{
 		Identity: restrictedBootstrapIdentity{}, Sessions: frontendtest.Sessions{},
 		Experience: bootstrapRevisionExperience{revision: &revision, Experience: frontendtest.Experience{
@@ -189,7 +189,12 @@ func TestVelaBootstrapIsBuiltOnceItsLiveRowsAreKnown(t *testing.T) {
 			},
 		}},
 		LiveTV: awaitedLiveRows{LiveTV: frontendtest.LiveTV{VisibleToFunc: func(context.Context, *frontend.User) bool { return true }},
-			await: func() { revision.Listing = "home.what is on" }},
+			await: func() {
+				if waits {
+					t.Error("what the page waits for stands back for the page itself")
+				}
+				revision.Listing = "home.what is on"
+			}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -198,10 +203,11 @@ func TestVelaBootstrapIsBuiltOnceItsLiveRowsAreKnown(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/vela/v0/bootstrap", nil)
 	req.Header.Set("Authorization", "Bearer token")
 	req.Header.Set("X-Vela-Device-Id", "device")
+	req = req.WithContext(frontend.WithWaitingCount(req.Context(), func() func() { waits = false; return func() { waits = true } }))
 	w := httptest.NewRecorder()
 	mounted.Handler().ServeHTTP(w, req)
-	if w.Code != http.StatusOK || builds != 1 {
-		t.Errorf("HTTP %d, built %d times", w.Code, builds)
+	if w.Code != http.StatusOK || builds != 1 || !waits {
+		t.Errorf("HTTP %d, built %d times, counts again %t", w.Code, builds, waits)
 	}
 }
 
