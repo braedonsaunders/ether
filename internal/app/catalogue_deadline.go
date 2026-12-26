@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -238,7 +239,44 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 // streams and event connections.
 func asksForPage(surface string, r *http.Request) bool {
 	return r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) ||
-		mediaBrowserProgrammeList(surface, r) || surface == "plex" && plexEnrichmentReadRoute(r)
+		mediaBrowserProgrammeList(surface, r) || surface == "plex" && plexEnrichmentReadRoute(r) || opensOrSearches(surface, r.URL.Path)
+}
+
+// opensOrSearches reports a search, or the page of a title, a person, a collection or a guide,
+// of an app whose lists alone have a deadline. What an app asks for again and again beside a
+// page, and what it plays, isn't one.
+func opensOrSearches(surface, path string) bool {
+	switch surface {
+	case "vela":
+		path = strings.TrimPrefix(path, "/vela/v0")
+		switch path {
+		case "/search", "/calendar", "/recent", "/favorites/titles", "/playlists", "/live/channels", "/live/guide", "/live/guide/window":
+			return true
+		}
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		switch parts[0] {
+		case "titles":
+			return len(parts) == 2 || len(parts) == 3 && slices.Contains([]string{"continuation", "extras", "versions"}, parts[2])
+		case "people", "collections":
+			return len(parts) == 2 || len(parts) == 3
+		case "playlists":
+			return len(parts) == 2 && parts[1] != "import" || len(parts) == 3 && parts[2] == "entries"
+		}
+	case "silo":
+		path = strings.TrimPrefix(strings.TrimPrefix(path, "/silo"), "/api/v2")
+		return path == "/search" || path == "/collections" || strings.HasPrefix(path, "/collections/") ||
+			strings.HasPrefix(path, "/catalog/") && !strings.HasSuffix(path, "/capabilities")
+	case "jellyfin", "emby":
+		path = mediaBrowserCataloguePath(surface, path)
+		switch path {
+		case "artists", "genres", "persons", "studios", "years", "items/filters", "items/filters2", "items/suggestions", "shows/upcoming", "livetv/channels":
+			return true
+		}
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		return len(parts) == 2 && slices.Contains([]string{"items", "artists", "genres", "persons", "studios"}, parts[0]) ||
+			len(parts) == 4 && parts[0] == "users" && parts[2] == "items"
+	}
+	return false
 }
 
 func plexEnrichmentReadRoute(r *http.Request) bool {
