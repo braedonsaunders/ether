@@ -287,8 +287,10 @@ func (c *Catalog) movieLabelPageSQL(s labelledMovies, q core.BrowseQuery, cfg co
 		if !cfg.ShowUpcomingMovies || q.Filter.RuleVisibility != "" {
 			ranked += " AND +r.browsable=1"
 		}
+		rank := "r.rk"
 		if postgres {
-			s.from += " CROSS JOIN LATERAL (SELECT * FROM catalog_rank WHERE key=t.key OFFSET 0) r"
+			rank = "r.page_rank"
+			s.from += " CROSS JOIN LATERAL (SELECT CAST(rk AS DOUBLE PRECISION) AS page_rank,type,adult,browsable FROM catalog_rank WHERE key=t.key OFFSET 0) r"
 			ranked = strings.ReplaceAll(ranked, "+r.", "r.")
 		} else {
 			s.from += " CROSS JOIN catalog_rank r ON r.key=t.key"
@@ -298,8 +300,8 @@ func (c *Catalog) movieLabelPageSQL(s labelledMovies, q core.BrowseQuery, cfg co
 		if q.Sort == core.SortPopularity && !q.Desc {
 			dir = " DESC"
 		}
-		selectKeys += ", r.rk AS page_rank"
-		order = "r.rk" + dir + ", t.key ASC"
+		selectKeys += ", " + rank + " AS page_rank"
+		order = rank + dir + ", t.key ASC"
 		outerOrder = "p.page_rank" + dir + ", p.page_key ASC"
 	}
 	join := " FROM page p CROSS JOIN catalog_titles t ON t.key=p.page_key ORDER BY "
