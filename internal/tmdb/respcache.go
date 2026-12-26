@@ -18,7 +18,10 @@ const (
 	memoryStale = time.Hour
 	// staleRetention is the same for the copy on disk.
 	staleRetention = 7 * 24 * time.Hour
-	sweepInterval  = 10 * time.Minute
+	// memoryIdle is how long an entry that is also on disk stays in memory
+	// without being asked for.
+	memoryIdle    = 30 * time.Minute
+	sweepInterval = 10 * time.Minute
 	// entryOverhead approximates per-entry bookkeeping in the byte budget.
 	entryOverhead = 128
 )
@@ -29,6 +32,9 @@ func (c *Client) DropStale() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cache.sweep(time.Now())
+	if c.disk != nil {
+		c.cache.lru.RemoveUnused(memoryIdle)
+	}
 }
 
 // respCache is a size-bounded LRU of TMDB responses. It is not safe for

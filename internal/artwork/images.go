@@ -296,6 +296,20 @@ func NewImages(o ImagesOptions) *Images {
 	return im
 }
 
+// memoryIdle is how long an image stays in memory without being asked for.
+const memoryIdle = 30 * time.Minute
+
+// DropUnused gives back the memory of images nothing asked for lately. They are read
+// from disk again.
+func (im *Images) DropUnused() {
+	if im.vault == nil && im.o.Dir == "" {
+		return
+	}
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	im.items.RemoveUnused(memoryIdle)
+}
+
 func (im *Images) now() time.Time {
 	if im.o.Now != nil {
 		return im.o.Now()

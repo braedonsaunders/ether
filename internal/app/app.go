@@ -1813,6 +1813,12 @@ func (a *App) housekeeping(ctx context.Context) {
 			if a.tmdb != nil {
 				a.tmdb.DropStale()
 			}
+			if a.overlays != nil {
+				a.overlays.DropUnused()
+			}
+			if a.images != nil {
+				a.images.DropUnused()
+			}
 		}
 	}
 }

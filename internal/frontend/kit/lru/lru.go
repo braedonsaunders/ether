@@ -7,6 +7,7 @@ import (
 	"iter"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Options bound a Cache. A zero bound is unlimited.
@@ -64,6 +65,7 @@ type entry[K comparable, V any] struct {
 	key  K
 	val  V
 	cost int64
+	used time.Time
 }
 
 // New returns an empty cache.
@@ -81,7 +83,9 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
 		return zero, false
 	}
 	c.ll.MoveToFront(el)
-	return el.Value.(*entry[K, V]).val, true
+	e := el.Value.(*entry[K, V])
+	e.used = time.Now()
+	return e.val, true
 }
 
 // Peek returns key's value without changing its recency.
@@ -122,13 +126,13 @@ func (c *Cache[K, V]) Add(key K, val V) bool {
 		}
 		e := el.Value.(*entry[K, V])
 		c.cost += cost - e.cost
-		e.val, e.cost = val, cost
+		e.val, e.cost, e.used = val, cost, time.Now()
 		c.ll.MoveToFront(el)
 	} else {
 		if c.o.MaxCost > 0 && cost > c.o.MaxCost {
 			return false
 		}
-		c.items[key] = c.ll.PushFront(&entry[K, V]{key: key, val: val, cost: cost})
+		c.items[key] = c.ll.PushFront(&entry[K, V]{key: key, val: val, cost: cost, used: time.Now()})
 		c.cost += cost
 	}
 	for (c.o.MaxEntries > 0 && c.ll.Len() > c.o.MaxEntries) || (c.o.MaxCost > 0 && c.cost > c.o.MaxCost) {
@@ -166,6 +170,19 @@ func (c *Cache[K, V]) RemoveFunc(drop func(K, V) bool) int {
 			n++
 		}
 		el = prev
+	}
+	return n
+}
+
+// RemoveUnused deletes the entries that nothing has added or got for the given time,
+// and returns how many it deleted. It costs nothing for the entries that stay.
+func (c *Cache[K, V]) RemoveUnused(idle time.Duration) int {
+	c.change()
+	defer c.changed()
+	n := 0
+	for el := c.ll.Back(); el != nil && time.Since(el.Value.(*entry[K, V]).used) >= idle; el = c.ll.Back() {
+		c.removeElement(el)
+		n++
 	}
 	return n
 }

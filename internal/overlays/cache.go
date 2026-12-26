@@ -180,6 +180,22 @@ func (s *Service) DiskUsage() (bytes int64, count int) {
 	return c.diskBytes, len(c.disk)
 }
 
+// memoryIdle is how long a finished poster stays in memory without being asked for.
+const memoryIdle = 30 * time.Minute
+
+// DropUnused gives back the memory of posters nothing asked for lately. They are read
+// from disk again.
+func (s *Service) DropUnused() {
+	c := s.generated
+	if c.dir == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.memory.RemoveUnused(memoryIdle)
+	c.decoded.RemoveUnused(memoryIdle)
+}
+
 func (s *Service) CacheStats() CacheStats { return s.generated.stats() }
 func (s *Service) ClearCache()            { s.generated.clear() }
 func (c *posterCache) stats() CacheStats {
