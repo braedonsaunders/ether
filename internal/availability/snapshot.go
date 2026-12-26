@@ -51,7 +51,7 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 		policy = settings
 	}
 	now := s.now()
-	s.readShownDates(now, tvFeed)
+	s.refreshShownDates(now, tvFeed)
 	cutoff := s.gateCutoff()
 	searches := s.searchesForEpisodes(a, tvFeed)
 	if searches {

@@ -711,6 +711,52 @@ func TestWhatASearchOnlyServerShowsAtTheUpdateStays(t *testing.T) {
 	}
 }
 
+func (x *episodeServer) secondServer() *Service {
+	x.t.Helper()
+	d := x.svc.d
+	d.Clustered = true
+	second, err := New(d)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	x.t.Cleanup(second.Close)
+	return second
+}
+
+// The other servers read the dates behind the pages, however long the database takes.
+func TestAPageDoesntWaitForTheDatesOfAnotherServer(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	x.searchOnly(nil)
+	x.series(1, "Quiet Harbour", "2026-12-10", "2026-12-11")
+	x.until("2026-12-11 12:00")
+	second := x.secondServer()
+	stored, asked, answer := second.storedShownDates, make(chan struct{}), make(chan struct{})
+	reads := 0
+	second.storedShownDates = func(ctx context.Context) (int64, int64, error) {
+		reads++
+		close(asked)
+		<-answer
+		return stored(context.WithoutCancel(ctx))
+	}
+	x.svc = second
+	x.want(1, 1, false, "a first page")
+	x.now = x.now.Add(2 * time.Minute)
+	noted := x.at("2026-12-10").Unix()
+	x.exec(`UPDATE availability_episode_gate SET cutoff_ts=?`, noted)
+	for range 10 {
+		x.want(1, 1, false, "a page while the database doesn't answer")
+	}
+	<-asked
+	if second.episodeGateCutoff.Load() == noted {
+		t.Fatal("the date is there without an answer")
+	}
+	close(answer)
+	second.bg.Wait()
+	if got := second.episodeGateCutoff.Load(); got != noted || reads != 1 {
+		t.Fatalf("read %s in %d readings, want %s in one", time.Unix(got, 0).UTC(), reads, time.Unix(noted, 0).UTC())
+	}
+}
+
 // An owner adds an indexer with a feed after two months without one.
 func TestWhatShowedByItsDateStaysWhenAFeedIsAdded(t *testing.T) {
 	x := newEpisodeServer(t, time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC))
@@ -721,11 +767,7 @@ func TestWhatShowedByItsDateStaysWhenAFeedIsAdded(t *testing.T) {
 	}
 	x.series(1, "Quiet Harbour", append(days, "2026-12-10", "2026-12-14")...)
 	// A second server on the database, which leaves the cycles to the first.
-	second, err := New(x.svc.d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(second.Close)
+	second := x.secondServer()
 	for x.now.Before(x.at("2026-12-10 12:00")) {
 		if err := x.svc.Cycle(t.Context()); err != nil {
 			t.Fatal(err)

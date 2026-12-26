@@ -48,6 +48,10 @@ const (
 	// noFeedFor is how long a server has been without a feed before it counts as one:
 	// what is noted then stays, and an indexer can be off for an evening.
 	noFeedFor = 3 * 24 * time.Hour
+	// shownDatesRest and shownDatesRetry are when a server that doesn't note the dates
+	// itself reads them again, and after a reading that failed.
+	shownDatesRest  = time.Minute
+	shownDatesRetry = 10 * time.Second
 )
 
 // searchesForEpisodes reports a server that finds new episodes only by searching.
@@ -101,35 +105,73 @@ func (s *Service) keepShownByDate(ctx context.Context) error {
 // gateCutoff is the date up to which episodes never need a copy.
 func (s *Service) gateCutoff() time.Time { return time.Unix(s.episodeGateCutoff.Load(), 0) }
 
-// readShownDates reads again up to which dates episodes show. Of several servers on one
-// database only one notes them; the others read them every minute, and at once when a
-// feed comes or goes.
-func (s *Service) readShownDates(now time.Time, tvFeed bool) {
-	if at := s.shownDatesRead.Load(); at != nil && at.feed == tvFeed && now.Sub(at.at).Abs() < time.Minute {
-		return
+// shownDatesRead is when the dates up to which episodes show were read last, and
+// whether there was a feed then.
+type shownDatesRead struct {
+	at   time.Time
+	feed bool
+}
+
+// refreshShownDates has those dates read again. Of several servers on one database only
+// one notes them, so the others ask every minute, behind the page that is being opened:
+// it goes by the dates that are there. Only when a feed has come or gone are they wrong,
+// and read first.
+func (s *Service) refreshShownDates(now time.Time, tvFeed bool) {
+	last := s.shownDatesRead.Load()
+	switch {
+	case !s.d.Clustered:
+		return // it has noted them itself
+	case last == nil: // read a moment ago, at the start
+		s.shownDatesRead.CompareAndSwap(nil, &shownDatesRead{now, tvFeed})
+	case last.feed != tvFeed:
+		s.shownDatesMu.Lock()
+		defer s.shownDatesMu.Unlock()
+		if s.shownDatesRead.Load().feed != tvFeed {
+			s.readShownDates(context.Background(), now, tvFeed)
+		}
+	case now.Sub(last.at).Abs() >= shownDatesRest && s.shownDatesMu.TryLock():
+		if !s.visibilityMu.TryLock() {
+			s.shownDatesMu.Unlock()
+			return // the next page asks
+		}
+		defer s.visibilityMu.Unlock()
+		if s.closed {
+			s.shownDatesMu.Unlock()
+			return
+		}
+		s.bg.Go(func() {
+			defer s.shownDatesMu.Unlock()
+			s.readShownDates(s.bgCtx, now, tvFeed)
+		})
 	}
-	s.shownDatesMu.Lock()
-	defer s.shownDatesMu.Unlock()
-	if at := s.shownDatesRead.Load(); at != nil && at.feed == tvFeed && now.Sub(at.at).Abs() < time.Minute {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+}
+
+func (s *Service) readShownDates(ctx context.Context, now time.Time, tvFeed bool) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	var cutoff int64
-	if err := s.db.QueryRowContext(ctx, `SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff); err == nil && cutoff > s.episodeGateCutoff.Load() {
+	cutoff, since, err := s.storedShownDates(ctx)
+	if err != nil {
+		now = now.Add(shownDatesRetry - shownDatesRest)
+	}
+	if cutoff > s.episodeGateCutoff.Load() {
 		s.episodeGateCutoff.Store(cutoff)
 	}
-	if s.hasCatalogTitles {
-		if since := readStamp(ctx, s.db, dueEpisodesSinceKey); !since.IsZero() {
-			s.dueEpisodesSince.Store(since.Unix())
-		}
+	if since != 0 {
+		s.dueEpisodesSince.Store(since)
 	}
 	s.shownDatesRead.Store(&shownDatesRead{now, tvFeed})
 }
 
-type shownDatesRead struct {
-	at   time.Time
-	feed bool
+func (s *Service) readStoredDates(ctx context.Context) (cutoff, since int64, err error) {
+	if err := s.db.QueryRowContext(ctx, `SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff); err != nil {
+		return 0, 0, err
+	}
+	if s.hasCatalogTitles {
+		if at := readStamp(ctx, s.db, dueEpisodesSinceKey); !at.IsZero() {
+			since = at.Unix()
+		}
+	}
+	return cutoff, since, ctx.Err()
 }
 
 type dueEpisode struct {

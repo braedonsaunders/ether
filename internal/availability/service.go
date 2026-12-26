@@ -144,6 +144,7 @@ type Service struct {
 	dueEpisodesSince     atomic.Int64 // Unix time
 	shownDatesMu         sync.Mutex
 	shownDatesRead       atomic.Pointer[shownDatesRead]
+	storedShownDates     func(context.Context) (cutoff, since int64, err error)
 	dueCopies            atomic.Uint64 // copies found by searches for due episodes
 	dueMu                sync.Mutex
 	due                  dueSearches                  // guarded by dueMu
@@ -213,6 +214,7 @@ func New(d Deps) (*Service, error) {
 		_ = d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff)
 	}
 	s.episodeGateCutoff.Store(cutoff)
+	s.storedShownDates = s.readStoredDates
 	since, saved := loadDueEpisodesSince(d.DB, s.now(), fresh)
 	s.due.saved = saved
 	s.dueEpisodesSince.Store(since.Unix())
