@@ -73,13 +73,14 @@ type ViewerMembershipRevision struct {
 }
 
 func ReadViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64) (ViewerRevision, error) {
-	return readViewerRevision(ctx, db, id, pending, nil, nil, nil)
+	return readViewerRevision(ctx, db, id, pending, nil, nil, nil, nil)
 }
 
 type velaHomeInputs struct {
 	viewer         ViewerRevision
 	layout         string
 	recommendation uint64
+	titles         [2]int64
 }
 
 func velaHomeInputsKey(db *sql.DB, id int64, pending uint64) string {
@@ -93,11 +94,13 @@ func ReadVelaHomeRevision(ctx context.Context, db *sql.DB, id int64, pending uin
 	inputs, err := reqmemo.Do(ctx, velaHomeInputsKey(db, id, pending), func() (velaHomeInputs, error) {
 		var inputs velaHomeInputs
 		var err error
-		inputs.viewer, err = readViewerRevision(ctx, db, id, pending, nil, &inputs.layout, &inputs.recommendation)
+		inputs.viewer, err = readViewerRevision(ctx, db, id, pending, nil, &inputs.layout, &inputs.recommendation, &inputs.titles)
 		return inputs, err
 	})
 	rev := inputs.viewer.Home()
 	rev.Recommendations = inputs.recommendation
+	// A title that is new is on Home's rows, although it changes nobody's rights.
+	rev.MovieHubs.Generation, rev.ShowHubs.Generation = inputs.titles[0], inputs.titles[1]
 	return rev, err
 }
 
@@ -105,7 +108,7 @@ func ReadVelaHomeRevision(ctx context.Context, db *sql.DB, id int64, pending uin
 // viewer read, so a warm section response still needs one database query.
 func ReadPlexHomeRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, gatePolicy string, sources []string, collectionID int64) (HomeRevision, error) {
 	section := sectionHubRead{gatePolicy: gatePolicy, sources: sources, collectionID: collectionID}
-	viewer, err := readViewerRevision(ctx, db, id, pending, &section, nil, nil)
+	viewer, err := readViewerRevision(ctx, db, id, pending, &section, nil, nil, nil)
 	rev := viewer.Home()
 	rev.SectionViewer, rev.SectionGatePolicy = rev.Listing, gatePolicy
 	rev.MovieHubs, rev.ShowHubs, rev.ScopedSectionHubs = section.media[0], section.media[1], true
@@ -123,7 +126,7 @@ type sectionHubRead struct {
 	collectionHash   string
 }
 
-func readViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, section *sectionHubRead, layout *string, recommendation *uint64) (ViewerRevision, error) {
+func readViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, section *sectionHubRead, layout *string, recommendation *uint64, titles *[2]int64) (ViewerRevision, error) {
 	rev := ViewerRevision{Watch: WatchRevision{Pending: pending}}
 	m := &rev.Membership
 	m.PendingWatch = pending
@@ -177,6 +180,12 @@ COALESCE((SELECT generation FROM viewer_policy_generation WHERE id=1),0)`
 	if recommendation != nil {
 		query += ",COALESCE((SELECT revision FROM home_publish_revision WHERE id=1),0)"
 		dest = append(dest, recommendation)
+	}
+	if titles != nil {
+		for i, media := range []string{"movie", "show"} {
+			query += ",COALESCE(" + catalog.SectionHubRevisionSQL(store.DialectOf(db), media, "generation") + ",0)"
+			dest = append(dest, &titles[i])
+		}
 	}
 	err := store.ScanRead(ctx, store.CatalogueReader(ctx, db), query, args, dest...)
 	return rev, err

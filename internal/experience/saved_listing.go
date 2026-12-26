@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -24,17 +25,26 @@ import (
 // collection and each channel is asked for as in new rows, and what the viewer may not see
 // now, or what isn't in a collection any more, is left out. When the viewer or the owner has
 // changed anything that says what the rows are, they are put together at once.
+//
+// What the rows are made from is another matter: a film that can be played now belongs on
+// them, but nobody has to wait for it. The saved rows are shown, and new ones are made as
+// soon as that answer is gone, so that the next opening has the film.
 
 const (
 	savedListingStore   = "vela-rows"
 	savedListingVersion = 1
-	// savedListingFresh is how long saved rows are shown without new ones being made. A
-	// visit in memory is as old at most.
+	// savedListingFresh is how long saved rows are shown without new ones being made while
+	// nothing that they are made from has changed. A visit in memory is as old at most.
 	savedListingFresh = 15 * time.Minute
 	savedListingAge   = 8 * 24 * time.Hour
 	savedListingBytes = 4 << 20
 	// savedListingWait is how long new rows wait for the answer that shows the saved ones.
 	savedListingWait = 15 * time.Second
+	// savedListingEvery is the time between two rounds of new rows for one viewer, whose
+	// devices share it. During a scan there is something new all the time.
+	savedListingEvery = time.Minute
+	// savedListingYield is how long new rows let those go first who wait for a page.
+	savedListingYield = time.Minute
 	// savedListingBuilds is how many are made at the same time.
 	savedListingBuilds = 2
 )
@@ -45,6 +55,11 @@ type SavedListings struct {
 	Store      frontend.PersonalHomeStore
 	Rights     func(context.Context, *core.User) (string, error)
 	Background func(func(context.Context)) bool
+	// Counts names what rows are made from by how often it has changed since the start: titles
+	// that can be played, the titles of libraries, the items of plugins. Nil counts nothing.
+	Counts func() string
+	// Busy reports that somebody waits for a page. Nil is nobody.
+	Busy func() bool
 	// Read is ctx of the server as an app's request has it.
 	Read func(context.Context) context.Context
 }
@@ -54,6 +69,9 @@ type savedListing struct {
 	BuiltAt  time.Time         `json:"builtAt"`
 	Revision string            `json:"revision"`
 	Rights   string            `json:"rights"`
+	Made     string            `json:"made"` // from what, by its content
+	Run      string            `json:"run"`
+	Counts   string            `json:"counts"` // from what, as counted in that run
 	Rows     []RowViewSnapshot `json:"rows"`
 }
 
@@ -64,9 +82,46 @@ type savedListingRuntime struct {
 	options *RowViewOptions
 	build   listingBuild
 	places  chan struct{}
+	run     string
+	every   time.Duration
+	yield   time.Duration
 	mu      sync.Mutex
 	renewed map[string]bool // those being made
-	direct  map[string]bool // those that lacked rows: the next opening makes its own
+	direct  map[string]bool // those whose last round came to nothing (asksDirect)
+	asked   map[string]time.Time
+	rounds  map[int64]time.Time
+}
+
+type rowListingRevisionKey struct{}
+
+// counts names what the rows are made from in this run.
+func (l *savedListingRuntime) counts(ctx context.Context) string {
+	listing, _ := ctx.Value(rowListingRevisionKey{}).(string)
+	if l.d.Saved.Counts == nil {
+		return listing
+	}
+	return listing + "\n" + l.d.Saved.Counts()
+}
+
+// sameCounts compares them. The counts of another run say nothing.
+func (l *savedListingRuntime) sameCounts(ctx context.Context, saved savedListing) bool {
+	return saved.Run != l.run || saved.Counts == l.counts(ctx)
+}
+
+// titles moves with each title that is new, gone, or allowed to others than before.
+func (l *savedListingRuntime) titles(ctx context.Context, viewer *core.User) (string, error) {
+	var pending uint64
+	if l.d.PendingWatch != nil {
+		pending = l.d.PendingWatch(viewer.ID)
+	}
+	revision, err := ReadVelaHomeRevision(ctx, l.d.DB, viewer.ID, pending)
+	return fmt.Sprint(revision.Policy, revision.MovieHubs.Generation, revision.ShowHubs.Generation), err
+}
+
+// inputs names both, for a visit in memory.
+func (l *savedListingRuntime) inputs(ctx context.Context, req frontend.RowViewRequest) (string, error) {
+	titles, err := l.titles(ctx, req.Viewer)
+	return titles + "\n" + l.counts(ctx), err
 }
 
 func savedListingKey(req frontend.RowViewRequest) string {
@@ -78,8 +133,8 @@ func savedListingKey(req frontend.RowViewRequest) string {
 func (l *savedListingRuntime) rows(ctx context.Context, req frontend.RowViewRequest) ([]RowViewSnapshot, error) {
 	key := savedListingKey(req)
 	id := strconv.FormatInt(req.Viewer.ID, 10) + "\n" + key
-	if !req.Refresh && !l.asksDirect(id) {
-		if rows, current, ok := l.load(ctx, req, key); ok {
+	if !req.Refresh {
+		if rows, current, old, ok := l.load(ctx, req, key); ok && !(old && l.asksDirect(id)) {
 			if !current {
 				frontend.ReportHomeWorkPending(ctx)
 				l.renewBehind(ctx, req, key, id)
@@ -91,17 +146,33 @@ func (l *savedListingRuntime) rows(ctx context.Context, req frontend.RowViewRequ
 	return rows, err
 }
 
+// asksDirect reports that an opening makes its own rows although there are saved ones: those are
+// old, and the round behind them came to nothing. What is never whole costs that once in
+// savedListingFresh, not at every opening.
 func (l *savedListingRuntime) asksDirect(id string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	direct := l.direct[id]
+	if !l.direct[id] || time.Since(l.asked[id]) < savedListingFresh {
+		return false
+	}
 	delete(l.direct, id)
-	return direct
+	for other, at := range l.asked {
+		if time.Since(at) >= savedListingFresh {
+			delete(l.asked, other)
+		}
+	}
+	l.asked[id] = time.Now()
+	return true
 }
 
 // make puts the rows together and saves them if none is missing.
 func (l *savedListingRuntime) make(ctx context.Context, req frontend.RowViewRequest, key string) (rows []RowViewSnapshot, whole bool, err error) {
 	rights, rightsErr := l.d.Saved.Rights(ctx, req.Viewer)
+	titles, err := l.titles(ctx, req.Viewer)
+	if err != nil {
+		return nil, false, err
+	}
+	counts := l.counts(ctx)
 	var pending atomic.Bool
 	observed := frontend.WithHomeWorkPending(ctx, func() {
 		pending.Store(true)
@@ -115,7 +186,8 @@ func (l *savedListingRuntime) make(ctx context.Context, req frontend.RowViewRequ
 	if pending.Load() || len(rows) == 0 || rightsErr != nil || rights == "" {
 		return rows, false, nil
 	}
-	saved := savedListing{Version: savedListingVersion, BuiltAt: at, Revision: revision, Rights: rights, Rows: make([]RowViewSnapshot, len(rows))}
+	saved := savedListing{Version: savedListingVersion, BuiltAt: at, Revision: revision, Rights: rights,
+		Made: titles + "\n" + rows[0].Revision, Run: l.run, Counts: counts, Rows: make([]RowViewSnapshot, len(rows))}
 	for i, row := range rows {
 		row.Row.Entries, row.Row.Items = nil, nil
 		row.Row.Handle, row.Row.ImpressionID = "", ""
@@ -135,30 +207,30 @@ func (l *savedListingRuntime) make(ctx context.Context, req frontend.RowViewRequ
 }
 
 // load returns the saved rows with what holds of them now. current is false when new ones
-// are due.
-func (l *savedListingRuntime) load(ctx context.Context, req frontend.RowViewRequest, key string) (rows []RowViewSnapshot, current, ok bool) {
+// are due, and old is true when that is for their age.
+func (l *savedListingRuntime) load(ctx context.Context, req frontend.RowViewRequest, key string) (rows []RowViewSnapshot, current, old, ok bool) {
 	text, err := l.d.Saved.Store.LoadPersonalHome(ctx, savedListingStore, req.Viewer.ID, key)
 	if err != nil || len(text) == 0 {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	doc, err := store.UnpackJSONText(string(text), 4*savedListingBytes)
 	if err != nil {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	var saved savedListing
 	if json.Unmarshal(doc, &saved) != nil || saved.Version != savedListingVersion || time.Since(saved.BuiltAt) > savedListingAge {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	viewer, err := bootstrapActive(ctx, l.d.Active, req.Viewer.ID)
 	if err != nil || viewer == nil {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	revision, err := l.d.rowViewRevision(ctx, viewer)
 	if err != nil || revision != saved.Revision {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	if rights, err := l.d.Saved.Rights(ctx, viewer); err != nil || rights == "" || rights != saved.Rights {
-		return nil, false, false
+		return nil, false, false, false
 	}
 	situation, there := ctx.Value(rowListingSituationKey{}).(core.HomeSituation)
 	if !there {
@@ -171,9 +243,15 @@ func (l *savedListingRuntime) load(ctx context.Context, req frontend.RowViewRequ
 		row.Situation, row.Revision, row.Placement, row.ViewID, row.Tab, row.Item, row.saved = situation, revision, req.Placement, req.ViewID, req.Tab, req.Item, true
 	}
 	if !l.leaveOut(ctx, viewer, req, rows) {
-		return nil, false, false
+		return nil, false, false, false
 	}
-	return rows, time.Since(saved.BuiltAt) < savedListingFresh, true
+	titles, err := l.titles(ctx, viewer)
+	if err != nil {
+		return nil, false, false, false
+	}
+	old = time.Since(saved.BuiltAt) >= savedListingFresh
+	current = !old && saved.Made == titles+"\n"+revision && l.sameCounts(ctx, saved)
+	return rows, current, old, true
 }
 
 // leaveOut takes out what the viewer may not see now, or what is gone. Rows are checked
@@ -302,7 +380,9 @@ func (l *savedListingRuntime) renewBehind(answer context.Context, req frontend.R
 		defer func() {
 			l.mu.Lock()
 			delete(l.renewed, id)
-			if !whole {
+			if whole {
+				delete(l.direct, id)
+			} else {
 				l.direct[id] = true
 			}
 			l.mu.Unlock()
@@ -314,6 +394,9 @@ func (l *savedListingRuntime) renewBehind(answer context.Context, req frontend.R
 		case <-answer.Done():
 		case <-waited.C:
 		case <-server.Done():
+			return
+		}
+		if !l.waitForRound(server, req.Viewer.ID) {
 			return
 		}
 		select {
@@ -337,4 +420,45 @@ func (l *savedListingRuntime) renewBehind(answer context.Context, req frontend.R
 			slog.DebugContext(ctx, "new rows of a Vela Home were not made", "viewer", viewer.ID, "err", err)
 		}
 	})
+}
+
+// waitForRound waits until new rows are due for a viewer again and nobody waits for a page,
+// but no longer than savedListingYield for the latter.
+func (l *savedListingRuntime) waitForRound(ctx context.Context, viewer int64) bool {
+	wait := func(d time.Duration) bool {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	for {
+		l.mu.Lock()
+		now := time.Now()
+		due := l.rounds[viewer].Add(l.every).Sub(now)
+		if due <= 0 {
+			for id, at := range l.rounds {
+				if now.Sub(at) >= l.every {
+					delete(l.rounds, id)
+				}
+			}
+			l.rounds[viewer] = now
+		}
+		l.mu.Unlock()
+		if due <= 0 {
+			break
+		}
+		if !wait(due) {
+			return false
+		}
+	}
+	for until := time.Now().Add(l.yield); l.d.Saved.Busy != nil && l.d.Saved.Busy() && time.Now().Before(until); {
+		if !wait(100 * time.Millisecond) {
+			return false
+		}
+	}
+	return ctx.Err() == nil
 }

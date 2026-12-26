@@ -87,6 +87,8 @@ type RowViewOptions struct {
 	// bootstrapListingRevision checks a cached Vela manifest against the
 	// current assembly proof before any of its pages are hydrated.
 	bootstrapListingRevision func(context.Context, frontend.RowViewRequest) (string, error)
+	// listingInputs names what a Home's rows are made from (savedListing).
+	listingInputs func(context.Context, frontend.RowViewRequest) (string, error)
 	// ValidRow checks current placement, collection and viewer preference scope,
 	// including the snapshot revision; it must fail closed on uncertainty.
 	// PreparePolicy batches shared proofs for one policy pass only. It must
@@ -241,6 +243,12 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 	scopeHash := sha256.Sum256(scopeBytes)
 	manifestScope := hex.EncodeToString(scopeHash[:])
 	tokenVisit := s.useVelaRowTokens(req.Protocol)
+	inputs := ""
+	if tokenVisit && s.o.listingInputs != nil && req.Placement == frontend.PlacementHome {
+		if inputs, err = s.o.listingInputs(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	if tokenVisit && !req.Refresh {
 		if manifest, ok := s.cachedVelaVisit(manifestScope); ok {
 			current := true
@@ -249,7 +257,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 				if err != nil {
 					return nil, err
 				}
-				current = revision == manifest.revision
+				current = revision == manifest.revision && inputs == manifest.inputs
 			}
 			if current {
 				if manifest.pending {
@@ -388,7 +396,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		})
 	}
 	if tokenVisit {
-		return s.newVelaVisit(req, manifestScope, candidates, homePending.Load(), epoch)
+		return s.newVelaVisit(req, manifestScope, candidates, homePending.Load(), epoch, inputs)
 	}
 	// UUIDs have no embedded visit data. Clustered clients can use a new
 	// UUID on another node immediately, so publish shared visits before reply.

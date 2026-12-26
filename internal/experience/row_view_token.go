@@ -50,7 +50,7 @@ func (s *RowViewService) rowTokenMAC(data []byte, req frontend.RowViewRequest) [
 
 // newVelaVisit signs a visit. pending marks a visit built while deferred
 // work was unfinished; it is reused until that work settles (epoch).
-func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string, candidates []rowViewCandidate, pending bool, epoch uint64) ([]frontend.RowView, error) {
+func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string, candidates []rowViewCandidate, pending bool, epoch uint64, inputs string) ([]frontend.RowView, error) {
 	now := s.o.Now()
 	expires := now.Add(s.o.TTL).UnixMilli()
 	manifestExpiry := expires
@@ -97,7 +97,7 @@ func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string,
 		views = append(views, frontend.RowView{ExpiresAt: time.UnixMilli(row.expires), ID: row.ref.Snapshot, Key: snap.Row.ID, Title: snap.Row.Title, Kind: snap.Row.Kind, Purpose: snap.Row.Purpose, Layout: snap.Row.Layout, Rank: snap.Row.Rank})
 	}
 	if len(views) > 0 {
-		s.velaManifests.Add(scope, velaVisitManifest{views, manifestExpiry, pending, epoch, manifestRevision})
+		s.velaManifests.Add(scope, velaVisitManifest{views, manifestExpiry, pending, epoch, manifestRevision, inputs})
 	} else {
 		s.velaManifests.Remove(scope)
 	}
@@ -110,6 +110,7 @@ type velaVisitManifest struct {
 	pending  bool
 	epoch    uint64
 	revision string
+	inputs   string
 }
 
 // cachedVelaVisit returns the live manifest for scope.

@@ -3,10 +3,12 @@ package experience
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,6 +101,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 		rights      string
 		saved       *listingStore
 		layout      func()
+		written     func()
 	}
 	collection := core.SmartKey(5)
 	names := func(from, to int) (out []string) {
@@ -136,6 +139,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 		{name: "settings or blocked words", change: func(_ *testing.T, w *world) { w.rights = "other" }, mixed: names(1, 10), col: names(11, 20), made: 1},
 		{name: "another layout", change: func(_ *testing.T, w *world) { w.layout() }, mixed: names(1, 10), col: names(11, 20), made: 1},
 		{name: "half an hour later", change: func(t *testing.T, w *world) { w.saved.age(t, 30*time.Minute) }, mixed: names(1, 10), col: names(11, 20), later: 1},
+		{name: "a new title", change: func(t *testing.T, w *world) { w.written() }, mixed: names(1, 10), col: names(11, 20), later: 1},
 		{name: "weeks later", change: func(t *testing.T, w *world) { w.saved.age(t, 20*24*time.Hour) }, mixed: names(1, 10), col: names(11, 20), made: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -146,13 +150,18 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 					if _, err := db.Exec(`INSERT INTO personalize_pages(page,document,revision) VALUES('home','{}',2)`); err != nil {
 						t.Fatal(err)
 					}
+				},
+				written: func() {
+					if _, err := db.Exec(`UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+						t.Fatal(err)
+					}
 				}}
 			for i := range 25 {
 				key := core.MovieKey(int64(i + 1))
 				w.titles[key] = core.Title{Key: key, Type: core.TypeMovie, Title: fmt.Sprint("Film ", i+1), ContentRating: "G", Released: time.Now().Add(-time.Hour)}
 				w.collections.members[key] = true
 			}
-			var made int
+			var made atomic.Int32 // new rows can be made behind while it is read
 			var behind sync.WaitGroup
 			now := time.Now()
 			start := func() *RowViewService {
@@ -184,7 +193,7 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 					},
 					Situation: func(frontend.RowRequest) core.HomeSituation { return core.HomeSituation{Now: now} },
 					Snapshot: func(context.Context, frontend.RowRequest, core.HomeSituation) ([]frontend.Row, error) {
-						made++
+						made.Add(1)
 						rows := []frontend.Row{{ID: "mixed", Kind: "taste", Title: "Mixed", Purpose: frontend.RowRecommendation}, {ID: "col", Kind: "collection", Title: "Collection", Purpose: frontend.RowRecommendation, Collection: collection},
 							{ID: "other", Kind: "collection", Title: "The same in another order", Purpose: frontend.RowRecommendation, Collection: collection}}
 						for i := 25; i > 15; i-- {
@@ -235,18 +244,18 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 				answered()
 				return shown, pending
 			}
-			if shown, pending := open(start()); made != 1 || pending || len(shown["mixed"]) != 10 || len(shown["col"]) != 10 {
-				t.Fatalf("the first opening: %v, pending %t, made %d times", shown, pending, made)
+			if shown, pending := open(start()); made.Load() != 1 || pending || len(shown["mixed"]) != 10 || len(shown["col"]) != 10 {
+				t.Fatalf("the first opening: %v, pending %t, made %d times", shown, pending, made.Load())
 			}
 			behind.Wait()
 			if tc.change != nil {
 				tc.change(t, w)
 			}
-			made = 0
+			made.Store(0)
 			service := start()
 			shown, pending := open(service)
-			if made != tc.made && tc.later == 0 || pending != (tc.later > 0) {
-				t.Errorf("made %d times for it, want %d; pending %t", made, tc.made, pending)
+			if made.Load() != int32(tc.made) && tc.later == 0 || pending != (tc.later > 0) {
+				t.Errorf("made %d times for it, want %d; pending %t", made.Load(), tc.made, pending)
 			}
 			if tc.other != nil && !slices.Equal(shown["other"], tc.other) {
 				t.Errorf("the other row of the collection: %v, want %v", shown["other"], tc.other)
@@ -255,13 +264,149 @@ func TestSavedRowsOfVelasHome(t *testing.T) {
 				t.Errorf("shown:\n%s\nwant:\n%s\n%s", strings.ReplaceAll(fmt.Sprint(shown), "] ", "]\n"), tc.mixed, tc.col)
 			}
 			behind.Wait()
-			if made != tc.made+tc.later {
-				t.Errorf("made %d times in all, want %d", made, tc.made+tc.later)
+			if made.Load() != int32(tc.made+tc.later) {
+				t.Errorf("made %d times in all, want %d", made.Load(), tc.made+tc.later)
 			}
 			// What was made is what the next start shows, as it is.
-			made = 0
-			if _, pending := open(start()); made != 0 || pending {
-				t.Errorf("the start after that: made %d times, pending %t", made, pending)
+			made.Store(0)
+			if _, pending := open(start()); made.Load() != 0 || pending {
+				t.Errorf("the start after that: made %d times, pending %t", made.Load(), pending)
+			}
+		})
+	}
+}
+
+// New rows for a viewer are made at most once in a while, and those who wait for a page go first,
+// though not for ever.
+func TestSavedRowsWaitForTheirRound(t *testing.T) {
+	busy := false
+	l := &savedListingRuntime{d: RuntimeRowViews{Saved: &SavedListings{Busy: func() bool { return busy }}}, every: time.Hour, yield: time.Hour, rounds: map[int64]time.Time{}}
+	soon := func() context.Context {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	if !l.waitForRound(t.Context(), 1) || !l.waitForRound(t.Context(), 2) {
+		t.Fatal("the first round of two viewers did not begin")
+	}
+	if l.waitForRound(soon(), 1) {
+		t.Fatal("a second round began within the hour")
+	}
+	l.rounds[1] = time.Now().Add(-2 * time.Hour)
+	if !l.waitForRound(t.Context(), 1) {
+		t.Fatal("no round an hour later")
+	}
+	busy = true
+	if l.waitForRound(soon(), 3) {
+		t.Fatal("a round began although somebody waits for a page")
+	}
+	l.yield = time.Millisecond
+	if !l.waitForRound(t.Context(), 4) {
+		t.Fatal("a round waits for ever while somebody waits for a page")
+	}
+}
+
+// What rows are made from is counted in one run. The counts of another say nothing.
+func TestSavedRowsCompareCountsOfTheSameRunOnly(t *testing.T) {
+	counts := "1"
+	l := &savedListingRuntime{d: RuntimeRowViews{Saved: &SavedListings{Counts: func() string { return counts }}}, run: "this"}
+	saved := savedListing{Run: "this", Counts: l.counts(t.Context())}
+	if !l.sameCounts(t.Context(), saved) {
+		t.Fatal("unchanged counts differ")
+	}
+	counts = "2"
+	if l.sameCounts(t.Context(), saved) {
+		t.Fatal("a change was not noticed")
+	}
+	saved.Run = "earlier"
+	if !l.sameCounts(t.Context(), saved) {
+		t.Fatal("the counts of another run were compared")
+	}
+}
+
+// Something that is never finished must not cost everybody a slow Home with each new title. The
+// saved rows stay the answer, and only once they are old one opening in savedListingFresh makes
+// its own.
+func TestARoundThatCameToNothingMakesNobodyWait(t *testing.T) {
+	type behindKey struct{}
+	behind := func(ctx context.Context) bool { return ctx.Value(behindKey{}) != nil }
+	for _, why := range []string{"a source never answers", "the viewer can't be read"} {
+		t.Run(why, func(t *testing.T) {
+			db := rowViewTables(t)
+			var broken atomic.Bool
+			var front, rounds atomic.Int32
+			var working sync.WaitGroup
+			saved := &listingStore{docs: map[string][]byte{}}
+			title := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Film 1", Released: time.Now().Add(-time.Hour)}
+			d := RuntimeRowViews{DB: db, Protocol: "vela",
+				Active: func(ctx context.Context, id int64) (*core.User, error) {
+					if broken.Load() && behind(ctx) && why == "the viewer can't be read" {
+						rounds.Add(1)
+						return nil, errors.New("busy")
+					}
+					return &core.User{ID: id}, nil
+				},
+				CachedGetMany: func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+					return map[core.RatingKey]core.Title{title.Key: title}, nil
+				},
+				Situation: func(frontend.RowRequest) core.HomeSituation { return core.HomeSituation{} },
+				Saved: &SavedListings{Store: saved, Rights: func(context.Context, *core.User) (string, error) { return "rights", nil },
+					Read: func(ctx context.Context) context.Context { return context.WithValue(ctx, behindKey{}, true) },
+					Background: func(work func(context.Context)) bool {
+						working.Go(func() { work(context.Background()) })
+						return true
+					}}}
+			l := &savedListingRuntime{d: d, options: &RowViewOptions{}, places: make(chan struct{}, 1), rounds: map[int64]time.Time{},
+				renewed: map[string]bool{}, direct: map[string]bool{}, asked: map[string]time.Time{},
+				build: func(ctx context.Context, req frontend.RowViewRequest) ([]RowViewSnapshot, string, error) {
+					if behind(ctx) {
+						rounds.Add(1)
+					} else {
+						front.Add(1)
+					}
+					if broken.Load() {
+						frontend.ReportHomeWorkPending(ctx)
+					}
+					revision, err := d.rowViewRevision(ctx, req.Viewer)
+					return []RowViewSnapshot{{Row: frontend.Row{ID: "row", Kind: "taste"}, Revision: revision, Entries: []core.NeutralEntryRef{{Kind: string(frontend.RowEntryTitle), ID: title.Key.String()}}}}, revision, err
+				}}
+			open := func() {
+				t.Helper()
+				if _, err := db.Exec(`UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+					t.Fatal(err)
+				}
+				ctx, answered := context.WithCancel(reqmemo.With(t.Context()))
+				rows, err := l.rows(ctx, frontend.RowViewRequest{Viewer: &core.User{ID: 7}, Protocol: "vela", Placement: frontend.PlacementHome})
+				answered()
+				if err != nil || len(rows) != 1 || len(rows[0].Entries) != 1 {
+					t.Fatalf("rows %v, %v", rows, err)
+				}
+				working.Wait()
+			}
+			open()
+			broken.Store(true)
+			for range 10 {
+				open()
+			}
+			if front.Load() != 1 || rounds.Load() != 10 {
+				t.Errorf("%d openings made their own rows, want the first only; %d rounds, want 10", front.Load(), rounds.Load())
+			}
+			saved.age(t, 30*time.Minute)
+			for range 10 {
+				open()
+			}
+			if front.Load() != 2 {
+				t.Errorf("with old rows %d openings made their own, want one more", front.Load()-1)
+			}
+			// One failure is forgotten once a round was whole: whoever comes back the next day
+			// is shown the saved rows.
+			broken.Store(false)
+			open()
+			clear(l.asked)
+			saved.age(t, 30*time.Minute)
+			open()
+			if front.Load() != 2 {
+				t.Error("an opening made its own rows although the last round was whole")
 			}
 		})
 	}

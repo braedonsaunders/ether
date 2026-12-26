@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -79,7 +80,7 @@ func (d RuntimeRowViews) readRowViewRevision(ctx context.Context, user *core.Use
 		revision, layout = inputs.viewer, inputs.layout
 	} else {
 		var err error
-		revision, err = readViewerRevision(ctx, d.DB, user.ID, pending, nil, &layout, nil)
+		revision, err = readViewerRevision(ctx, d.DB, user.ID, pending, nil, &layout, nil, nil)
 		if err != nil {
 			return "", err
 		}
@@ -588,12 +589,14 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 		options.PrepareListing = func(ctx context.Context, req frontend.RowViewRequest) (context.Context, string, error) {
 			situation := d.Situation(snapshotRequest(req))
 			revision, err := d.ListingRevision(ctx, req.Viewer, situation.Now)
+			ctx = context.WithValue(ctx, rowListingRevisionKey{}, revision)
 			return context.WithValue(ctx, rowListingSituationKey{}, situation), revision, err
 		}
 	}
 	if d.Saved != nil && d.CachedGetMany != nil {
 		put := options.Build
-		saved := &savedListingRuntime{d: d, options: &options, places: make(chan struct{}, savedListingBuilds), renewed: map[string]bool{}, direct: map[string]bool{},
+		saved := &savedListingRuntime{d: d, options: &options, places: make(chan struct{}, savedListingBuilds), renewed: map[string]bool{}, direct: map[string]bool{}, asked: map[string]time.Time{},
+			run: rand.Text(), every: savedListingEvery, yield: savedListingYield, rounds: map[int64]time.Time{},
 			build: func(ctx context.Context, req frontend.RowViewRequest) ([]RowViewSnapshot, string, error) {
 				revision, err := d.rowViewRevision(ctx, req.Viewer)
 				if err != nil {
@@ -602,6 +605,7 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 				rows, err := put(ctx, req) // stale if it has moved by the end
 				return rows, revision, err
 			}}
+		options.listingInputs = saved.inputs
 		options.Build = func(ctx context.Context, req frontend.RowViewRequest) ([]RowViewSnapshot, error) {
 			if req.Placement != frontend.PlacementHome || req.Protocol != protocol {
 				return put(ctx, req)
