@@ -2253,11 +2253,9 @@ func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc
 	e.mu.Unlock()
 	noted := ctx
 	if shared, ok := e.opts.Collections.(sharedLayoutRows); ok && len(missing) > 1 {
-		left := pageRowsWait
-		if limited {
-			left = time.Until(pageRowsUntil(ctx)) // the rows have what is left of it
-		}
-		ctx = shared.ShareLayoutRows(ctx, left, user, missing)
+		// The rows' own time begins after this. On a slow database it can use up all of its
+		// own and have nothing to give, and then each row still has to read for itself.
+		ctx = shared.ShareLayoutRows(ctx, pageRowsWait, user, missing)
 		noted = ctx // it has their definitions
 	} else if notes, ok := reader.(interface {
 		NoteLayoutRows(context.Context, []string) context.Context
