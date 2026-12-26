@@ -19,6 +19,10 @@ const (
 	libraryPoolEntries    = 24
 	libraryPoolPageSize   = 240
 	libraryPoolRetryDelay = time.Minute
+	// libraryPoolWait is how long the pages of a library wait, all together, for its first
+	// window. It is mostly there by then. Until it is they have the shared suggestions, as
+	// far as they are in this library.
+	libraryPoolWait = 500 * time.Millisecond
 )
 
 type libraryPoolKey struct {
@@ -49,10 +53,16 @@ type libraryPool struct {
 	at       time.Time
 }
 
+// libraryPoolBuild is a build that runs, or waits for its next attempt.
+type libraryPoolBuild struct {
+	by   time.Time // no page waits for it longer
+	done chan struct{}
+}
+
 type libraryPools struct {
 	mu       sync.Mutex
 	cache    *lru.Cache[libraryPoolKey, *libraryPool]
-	building map[libraryPoolKey]bool
+	building map[libraryPoolKey]*libraryPoolBuild
 	slots    chan struct{}
 	retry    *lru.Cache[libraryPoolKey, time.Time]
 }
@@ -111,38 +121,60 @@ func (e *Engine) loadPublishedPool(ctx context.Context, key libraryPoolKey, know
 		rows: mapOutput(output.Rows, decodeOutputRow), recent: mapOutput(output.Recent, decodeOutputTitle)}, nil
 }
 
-// Read only the published window for this library and media kind. Local
+// scopedLibraryPool reads only the published window for this library and media kind. Local
 // catalogue generations detect changes since the node observed a publication.
-func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media core.MediaType, refreshBuiltin bool) (pool *libraryPool, scoped bool) {
-	defer func() {
-		if scoped && pool == nil {
-			reportRecommendationPending(ctx)
+func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media core.MediaType, refreshBuiltin bool) (*libraryPool, bool) {
+	pool, build, key, scoped := e.readLibraryPool(ctx, id, media, refreshBuiltin)
+	if !scoped || pool != nil {
+		return pool, scoped
+	}
+	if build != nil {
+		timer := time.NewTimer(time.Until(build.by))
+		defer timer.Stop()
+		select {
+		case <-build.done:
+			p := &e.libraryPools
+			p.mu.Lock()
+			pool, _ = p.cache.Get(key)
+			p.mu.Unlock()
+		case <-timer.C:
+		case <-ctx.Done():
 		}
-	}()
+	}
+	if pool == nil {
+		core.ReportHomeWorkLater(ctx)
+		responseexpiry.From(ctx).MarkPartial()
+	}
+	return pool, true
+}
+
+// readLibraryPool also returns the build of the first window, if one runs.
+func (e *Engine) readLibraryPool(ctx context.Context, id core.LibraryID, media core.MediaType, refreshBuiltin bool) (pool *libraryPool, build *libraryPoolBuild, key libraryPoolKey, scoped bool) {
 	if id <= 0 || media == "" || e.opts.BrowsePageLibrary == nil || e.opts.LibraryMembers == nil {
-		return nil, false
+		return nil, nil, key, false
 	}
-	_, revision, scoped, err := e.opts.LibraryMembers(ctx, id, nil)
+	_, revision, member, err := e.opts.LibraryMembers(ctx, id, nil)
 	if err != nil {
-		return nil, true
+		return nil, nil, key, true
 	}
+	scoped = member
 	if !scoped && !refreshBuiltin {
-		return nil, false
+		return nil, nil, key, false
 	}
 	scope := frontend.SectionHubScopeFrom(ctx)
-	key := libraryPoolKey{id: id, media: media, sharedGate: scope.SharedGate}
+	key = libraryPoolKey{id: id, media: media, sharedGate: scope.SharedGate}
 	// One stamp covers the committed gate used to read the windows and
 	// library input publications, which can both advance on another node.
 	rev := e.libraryPoolRevision(revision, scope.GateRevision)
 	rev.input, err = e.libraryInput(ctx)
 	if err != nil {
-		return nil, true
+		return nil, nil, key, true
 	}
 	p := &e.libraryPools
 	p.mu.Lock()
 	if p.cache == nil {
 		p.cache = lru.New(lru.Options[libraryPoolKey, *libraryPool]{MaxEntries: libraryPoolEntries})
-		p.building = make(map[libraryPoolKey]bool)
+		p.building = make(map[libraryPoolKey]*libraryPoolBuild)
 		p.slots = make(chan struct{}, 2)
 		p.retry = lru.New(lru.Options[libraryPoolKey, time.Time]{MaxEntries: libraryPoolEntries})
 	}
@@ -166,21 +198,25 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 		p.cache.Remove(key)
 	}
 	if err != nil {
-		return pool, true
+		return pool, nil, key, true
 	}
 	if pool != nil && pool.revision == rev && now.Sub(pool.at) < e.opts.ModelTTL {
-		return pool, scoped
+		return pool, p.building[key], key, scoped
 	}
 	retry, _ := p.retry.Get(key)
-	if p.building[key] || pool != nil && time.Now().Before(retry) {
-		return pool, scoped
+	if p.building[key] != nil || pool != nil && time.Now().Before(retry) {
+		return pool, p.building[key], key, scoped
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
-		return pool, scoped
+		return pool, p.building[key], key, scoped
 	}
-	p.building[key] = true
+	build = &libraryPoolBuild{by: time.Now(), done: make(chan struct{})}
+	if !build.by.Before(retry) { // after a failure it does not begin yet
+		build.by = build.by.Add(libraryPoolWait)
+	}
+	p.building[key] = build
 	e.work.Add()
 	e.wg.Go(func() {
 		defer e.work.Done()
@@ -188,7 +224,7 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 		e.runLibraryPool(work, key, rev, retry, refreshBuiltin, pool)
 	})
 	// The caller always has the last good publication while this runs.
-	return pool, scoped
+	return pool, build, key, scoped
 }
 
 // Keep one queued job per key. Only active builds occupy the two slots,
@@ -197,6 +233,7 @@ func (e *Engine) runLibraryPool(ctx context.Context, key libraryPoolKey, rev lib
 	p := &e.libraryPools
 	defer func() {
 		p.mu.Lock()
+		close(p.building[key].done)
 		delete(p.building, key)
 		p.mu.Unlock()
 	}()
