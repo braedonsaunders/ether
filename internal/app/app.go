@@ -573,7 +573,7 @@ type App struct {
 	auditlogOnce       sync.Once
 	auditlog           *auditlog.Store
 	problemsRT         problemsRuntime
-	libraryRulesOwed   atomic.Bool // a refused note is tried again (publishLibraryRules)
+	libraryRulesPause  func() // a test's own, between two tries (publishLibraryRules)
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
 	liveEvents         *liveevents.Hub

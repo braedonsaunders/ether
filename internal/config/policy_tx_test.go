@@ -13,10 +13,7 @@ import (
 var errBusyDatabase = errors.New("busy")
 
 // oneWriter is a database that takes one write at a time, as SQLite does.
-type oneWriter struct {
-	db   *sql.DB
-	slot chan struct{}
-}
+type oneWriter struct{ db *sql.DB }
 
 func newOneWriter(t *testing.T) *oneWriter {
 	t.Helper()

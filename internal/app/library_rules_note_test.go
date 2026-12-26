@@ -8,13 +8,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// The rules of a library are saved before viewers' remembered rows are told of them. A
-// note that the database refuses is tried again until it is taken, without another save
-// and without a restart.
+// The rules of a library are saved before viewers' remembered rows are told of them.
+// Whoever saves them has an answer while the note is still refused; it is tried again until
+// it is taken, without another save and without a restart.
 func TestRefusedNoteOfLibraryRulesIsTriedAgain(t *testing.T) {
-	defer func(d time.Duration) { libraryRulesRetry = d }(libraryRulesRetry)
-	libraryRulesRetry = time.Millisecond
 	a := setupTestApp(t, true)
+	refused, again := make(chan struct{}), make(chan struct{})
+	a.libraryRulesPause = func() { refused <- struct{}{}; <-again }
 	ctx := t.Context()
 	generation := func() (n int64) {
 		t.Helper()
@@ -42,12 +42,15 @@ func TestRefusedNoteOfLibraryRulesIsTriedAgain(t *testing.T) {
 	if err := a.refreshLibraryPolicies(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// Here the answer is given.
+	<-refused
 	if generation() != before || noted() != 0 {
 		t.Fatal("the note was not refused")
 	}
 	if _, err := a.db.ExecContext(ctx, `DROP TRIGGER refuse_note`); err != nil {
 		t.Fatal(err)
 	}
+	close(again)
 	for generation() == before {
 		time.Sleep(time.Millisecond)
 	}

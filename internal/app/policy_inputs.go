@@ -30,31 +30,45 @@ func (a *App) policyTx() config.PolicyTx {
 	}}
 }
 
-// libraryRulesRetry is how long after a refused note of a library's rules the next is
-// tried.
-var libraryRulesRetry = 5 * time.Second
+const (
+	// libraryRulesRetry is how long after a refused note of a library's rules the next
+	// is tried.
+	libraryRulesRetry = 5 * time.Second
+	// libraryRulesPatience is how long whoever saves them waits for the note. The rules
+	// themselves are saved and in use by then.
+	libraryRulesPatience = time.Second
+)
 
-// publishLibraryRules notes that the rules of a library have changed. They are saved
-// already, so a note that the database refuses is tried again until it is taken: what
-// was remembered for viewers is used until then.
+// publishLibraryRules notes that the rules of a library have changed: what was remembered
+// for viewers is used until then. The note waits for a busy database as a save does, up to
+// half a minute, and one that is refused is tried again until it is taken, both behind the
+// answer to whoever saved.
 func (a *App) publishLibraryRules() {
-	err := a.publishPolicyConfig()
-	if err == nil {
-		return
-	}
-	if a.log != nil {
-		a.log.Error("libraries: publish policy config", "err", err)
-	}
-	if !a.libraryRulesOwed.CompareAndSwap(false, true) {
-		return
-	}
-	a.workers.Start(originated("library rules note", func(ctx context.Context) {
-		if schedule.Wait(ctx, time.Now, libraryRulesRetry) {
-			// Before the rules are read: a change after that needs a note of its own.
-			a.libraryRulesOwed.Store(false)
-			a.publishLibraryRules()
+	noted := make(chan struct{})
+	if !a.workers.Start(originated("library rules note", func(ctx context.Context) {
+		defer close(noted)
+		// The rules are read anew each time: the last note has the last rules.
+		for ctx.Err() == nil {
+			err := a.publishPolicyConfig()
+			if err == nil {
+				return
+			}
+			if a.log != nil {
+				a.log.Error("libraries: publish policy config", "err", err)
+			}
+			if a.libraryRulesPause != nil {
+				a.libraryRulesPause()
+			} else {
+				schedule.Wait(ctx, time.Now, libraryRulesRetry)
+			}
 		}
-	}))
+	})) {
+		return // the server stops, and its next start makes the note anew
+	}
+	select {
+	case <-noted:
+	case <-time.After(libraryRulesPatience):
+	}
 }
 
 func (a *App) policyConfigInputs() viewerpolicy.Inputs {
