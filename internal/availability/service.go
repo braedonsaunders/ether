@@ -135,6 +135,7 @@ type Service struct {
 	lastVerifyPolicy     string
 	carryReview          gateCarryReview              // guarded by runMu
 	startedAt            time.Time                    // of the first cycle; guarded by runMu
+	filmsRejudged        bool                         // guarded by runMu
 	refusalsAsked        bool                         // guarded by runMu
 	filmsReviewed        map[core.RatingKey]time.Time // when a film may be judged again; guarded by runMu
 	filmChecks           map[core.RatingKey]int       // copies checked outside the allowance in this cycle; guarded by runMu
@@ -676,6 +677,9 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 	}
 	if s.hasGateTable && s.checksEnabled(cfg) {
+		if err := s.judgeOpenFilmsAgain(ctx); err != nil && !benign(err) {
+			s.log.Warn("open films not judged again", "error", err)
+		}
 		_, err := s.reviewCarriedGates(ctx)
 		if err != nil && !benign(err) {
 			s.log.Warn("availability gate review failed", "error", err)
@@ -969,7 +973,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		accepted, reason, e := s.d.Validator.FeedCandidate(judgeCtx, t, r)
 		if e != nil && film && parent.Err() == nil {
 			// One film that can't be judged now doesn't hold up the others.
-			if err := s.deferObservation(parent, q, policy, now+3600); err != nil {
+			if err := s.deferObservation(parent, q, policy, now+600); err != nil {
 				return false, err
 			}
 			continue

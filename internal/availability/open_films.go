@@ -1,0 +1,190 @@
+package availability
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// A new rule for what shows a title has to reach what an earlier version showed.
+// The number of the rule stands in catalog_meta, not in a migration: a server from
+// any version makes the pass once, behind its first pages, and an older version
+// ignores the row.
+const (
+	// filmRulePass names the pass over the open films, filmRule its number. Raise
+	// the number when open films have to be judged again.
+	filmRulePass = "availability_rule:films"
+	filmRule     = 1
+
+	openFilmsBatch = 500
+	// openFilmsAge is how old a film can be that its copies still speak for or against.
+	openFilmsAge = 200 * 24 * time.Hour
+)
+
+// rulePass is the state of a pass as it is stored.
+type rulePass struct {
+	Rule   int    `json:"rule"`
+	Cursor string `json:"cursor,omitempty"`
+	Done   bool   `json:"done,omitempty"`
+}
+
+// stepRulePass makes the next step of a pass that every server makes once for each
+// number of a rule. step gets the cursor it returned last, "" at the start, and
+// returns whether it was the last one. A step and its place are stored together, so a
+// stop goes on where it was.
+func (s *Service) stepRulePass(ctx context.Context, name string, rule int, step func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error)) (done bool, err error) {
+	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	if err != nil {
+		return false, err
+	}
+	defer finish()
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, name).Scan(&raw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	var pass rulePass
+	if raw != "" && json.Unmarshal([]byte(raw), &pass) != nil || pass.Rule != rule {
+		pass = rulePass{Rule: rule}
+	}
+	if pass.Done {
+		return true, nil
+	}
+	if pass.Cursor, pass.Done, err = step(ctx, tx, pass.Cursor); err != nil {
+		return false, err
+	}
+	next, err := json.Marshal(pass)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, name, string(next)); err != nil {
+		return false, err
+	}
+	return pass.Done, tx.Commit()
+}
+
+// judgeOpenFilmsAgain marks the films that an earlier version opened, a part per
+// cycle. Each stays visible until the review of carried openings has judged its saved
+// copies.
+func (s *Service) judgeOpenFilmsAgain(ctx context.Context) error {
+	if s.filmsRejudged || !s.hasGateTable || !s.hasCatalogTitles {
+		return nil
+	}
+	for _, step := range store.OnlineBackfills(ctx, s.db) {
+		if !step.Finished && (strings.Contains(step.Migration, moviePublicationBackfill) || strings.Contains(step.Migration, torrentFileEvidenceBackfill)) {
+			return nil // the update marks some of them itself
+		}
+	}
+	marked := false
+	done, err := s.stepRulePass(ctx, filmRulePass, filmRule, func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		last := int64(core.MovieKey(0))
+		if cursor != "" {
+			if err := json.Unmarshal([]byte(cursor), &last); err != nil {
+				return "", false, err
+			}
+		}
+		now := s.now()
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT g.rating_key FROM availability_gate g JOIN catalog_titles t ON t.key=g.rating_key
+ JOIN catalog_home_release h ON h.key=t.key AND h.checked=1
+ WHERE g.closed=0 AND g.policy NOT LIKE '`+reviewedAgain+`%' AND g.rating_key>? AND g.rating_key<? AND t.type='movie' AND t.manual_type='' AND t.released_ts>?
+ AND NOT EXISTS (SELECT 1 FROM catalog_home_release_dates d WHERE d.key=t.key AND (d.kind=7 OR d.kind IN (4,5,6) AND d.released_ts<=?))
+ ORDER BY g.rating_key LIMIT ?`, last, int64(core.ShowKey(0)), now.Add(-openFilmsAge).Unix(), now.AddDate(0, 0, 3).Unix(), openFilmsBatch)
+		if err != nil {
+			return "", false, err
+		}
+		keys, err := scanKeys(rows)
+		if err != nil || len(keys) == 0 {
+			return "", err == nil, err
+		}
+		source, encoded := s.discoveryKeys(keys)
+		if _, err := tx.ExecContext(ctx, judgeAgainSQL+"rating_key IN ("+source+")", encoded); err != nil {
+			return "", false, err
+		}
+		marked = true
+		next, err := json.Marshal(int64(keys[len(keys)-1]))
+		return string(next), len(keys) < openFilmsBatch, err
+	})
+	if err != nil {
+		return err
+	}
+	s.filmsRejudged = done
+	if marked {
+		s.carryReview = gateCarryReview{} // the review begins again with them
+	}
+	return nil
+}
+
+// judgedAgain finds the titles that are marked to be judged again.
+func (s *Service) judgedAgain(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	source, encoded := s.discoveryKeys(keys)
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT rating_key FROM availability_gate WHERE closed=0 AND policy LIKE '`+reviewedAgain+`%' AND rating_key IN (`+source+`)`, encoded)
+	if err != nil {
+		return nil, err
+	}
+	found, err := scanKeys(rows)
+	return keySet(found), err
+}
+
+// settleJudgedAgain ends a title's second judgement: a kept opening gets its own
+// policy back, so that later changes of the settings are judged as always.
+func settleJudgedAgain(ctx context.Context, tx *sql.Tx, key core.RatingKey, closed bool) error {
+	const marked = `policy LIKE '` + reviewedAgain + `%' AND rating_key=?`
+	own := `SUBSTR(availability_gate.policy,` + strconv.Itoa(len(reviewedAgain)+1) + `)`
+	drop := `DELETE FROM availability_gate WHERE ` + marked
+	if !closed {
+		drop += ` AND EXISTS (SELECT 1 FROM availability_gate own WHERE own.policy=` + own + ` AND own.rating_key=availability_gate.rating_key)`
+	}
+	if _, err := tx.ExecContext(ctx, drop, int64(key)); err != nil || closed {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE availability_gate SET policy=`+own+` WHERE `+marked, int64(key))
+	return err
+}
+
+func keySet(keys []core.RatingKey) map[core.RatingKey]bool {
+	set := make(map[core.RatingKey]bool, len(keys))
+	for _, key := range keys {
+		set[key] = true
+	}
+	return set
+}
+
+func scanKeys(rows *sql.Rows) ([]core.RatingKey, error) {
+	defer rows.Close()
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+// playedFilms finds the films among keys that somebody has played: by what a viewer's
+// watch state says, or because a real play was the proof of a saved copy.
+func (s *Service) playedFilms(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	source, encoded := s.discoveryKeys(keys)
+	query, args := `SELECT DISTINCT rating_key FROM availability_releases WHERE reason=? AND rating_key IN (`+source+`)`, []any{playbackEvidenceReason, encoded}
+	if rows, err := s.db.QueryContext(ctx, `SELECT 1 FROM state_watch LIMIT 0`); err == nil {
+		rows.Close()
+		query += ` UNION SELECT rating_key FROM state_watch WHERE (view_count>0 OR view_offset_ns>0) AND rating_key IN (` + source + `)`
+		args = append(args, encoded)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	played, err := scanKeys(rows)
+	if err != nil {
+		return nil, err
+	}
+	return keySet(played), nil
+}

@@ -297,3 +297,20 @@ func (p MoviePublication) judge(f copyFacts, groups, services int) (CopyUse, str
 func RecordedInCinema(r core.Release) bool {
 	return r.Info.Source == core.SourceCam || releaseparse.Parse(r.Name).Source == core.SourceCam
 }
+
+// KeepsFilmShown reports a copy that keeps a film shown which viewers see already: it
+// may be the film's home release, although nothing proves it. A filmed screen from
+// the first weeks in cinemas isn't enough, nor a copy without a time before day 60.
+func (rule FilmRule) KeepsFilmShown(t *core.Title, r core.Release, now time.Time) bool {
+	if r.GrantedLocalFile() {
+		return true
+	}
+	if !NamesHomeSource(r) || RecordedInCinema(r) || !FitsFilm(t, r) {
+		return false
+	}
+	p, posted := MoviePublicationFor(t, now), PostedAt(r)
+	if posted.IsZero() {
+		return p.Start.IsZero() || !now.Before(p.Start.Add(lateSettled))
+	}
+	return !posted.Before(p.Start.Add(rule.Early)) || !p.HomeCutoff.IsZero() && !posted.Before(p.HomeCutoff)
+}

@@ -551,3 +551,150 @@ func (namesakeEvaluation) Evaluate(_ context.Context, _ *core.Title, rs []core.R
 	}
 	return out, nil
 }
+
+// An update judges every open film once by the present rule, from whatever version it
+// comes. What a household sees goes only when every copy is another film's, was
+// recorded in a cinema or is from the film's first two weeks there.
+func TestUpdateJudgesEveryOpenFilmOnce(t *testing.T) {
+	day := func(n float64) time.Time {
+		return time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC).Add(-time.Duration(n * 24 * float64(time.Hour)))
+	}
+	type film struct {
+		name    string
+		started float64
+		home    int                // days from now, 0 = none
+		copies  map[string]float64 // days ago, 0 = nobody knows
+		profile bool               // the owner's profile refuses the copies
+		played  bool
+		stays   bool
+	}
+	films := []film{
+		{name: "a filmed screen from day 2", started: 44, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 42}},
+		{name: "the same, played by somebody", started: 44, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 42}, played: true, stays: true},
+		{name: "recorded in a cinema", started: 44, copies: map[string]float64{"Harbor.Lights.2026.1080p.CAM.H264-AAA": 3}},
+		{name: "another film", started: 44, copies: map[string]float64{"Cold.Lantern.2024.1080p.WEB.H264-AAA": 3}},
+		{name: "one lone later copy", started: 34, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 13}, stays: true},
+		{name: "a later copy beside a filmed screen", started: 34, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 13, "Harbor.Lights.2026.720p.CAM-BBB": 30}, stays: true},
+		{name: "no time, before day 60", started: 44, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 0}},
+		{name: "no time, after day 60", started: 64, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 0}, stays: true},
+		{name: "refused by the profile", started: 34, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.HC.WEB.H264-AAA": 3}, profile: true, stays: true},
+		{name: "no copy known", started: 44, stays: true},
+		{name: "out at home", started: 44, home: -1, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 42}, stays: true},
+		{name: "past the window, a filmed screen", started: 90, home: 20, copies: map[string]float64{"Harbor.Lights.2026.1080p.WEB.H264-AAA": 88}},
+	}
+	for _, from := range []string{"beta 11", "0.4.1"} {
+		t.Run(from, func(t *testing.T) {
+			x, _ := filmFixture(t)
+			x.now = day(0)
+			ctx := t.Context()
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := x.s.db.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`CREATE TABLE IF NOT EXISTS state_watch(user_id BIGINT,rating_key BIGINT,view_offset_ns BIGINT,view_count BIGINT)`)
+			policy := "older settings"
+			if from != "0.4.1" {
+				policy = x.s.currentGatePolicy() // the settings are the same, and the update's own step has run
+			}
+			refused := map[string]bool{}
+			for i, f := range films {
+				key := core.MovieKey(int64(i + 1))
+				title := core.Title{Key: key, Type: core.TypeMovie, Title: "Harbor Lights", Year: 2026, Released: day(f.started), CinemaReleased: day(f.started), HomeReleaseChecked: true, TheatricalReleaseKnown: true}
+				exec(`INSERT INTO catalog_titles(key,type,title,released_ts,year) VALUES(?,'movie','Harbor Lights',?,2026)`, int64(key), title.Released.Unix())
+				exec(`INSERT INTO catalog_home_release(key,checked,theatrical) VALUES(?,1,1)`, int64(key))
+				if f.home != 0 {
+					title.HomeVideoReleased = x.now.AddDate(0, 0, f.home)
+					exec(`INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',4,?)`, int64(key), title.HomeVideoReleased.Unix())
+				}
+				x.cat.titles[key] = title
+				for name, ago := range f.copies {
+					r := core.Release{ID: f.name + name, Name: name, Indexer: "Fake", NZBURL: "https://secret.invalid/" + name}
+					if ago != 0 {
+						r.PubDate = day(ago)
+					}
+					refused[r.ID] = f.profile
+					if err := x.s.remember(ctx, x.f.sources[0], title, r, x.s.policy()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if f.played {
+					exec(`INSERT INTO state_watch(user_id,rating_key,view_offset_ns,view_count) VALUES(1,?,5,0)`, int64(key))
+				}
+				exec(`INSERT INTO availability_gate(policy,rating_key,source_id,first_playable_at,updated_at,closed) VALUES(?,?,'f',1,1,0)`, policy, int64(key))
+			}
+			x.s.d.Validator = &profileValidator{filmValidator{fakeValidator: x.v}, refused}
+			x.v.failure = core.ErrBudgetExhausted
+			visible := func(i int) bool {
+				key := core.MovieKey(int64(i + 1))
+				return x.s.visibleGateKeys(ctx, x.s.currentGatePolicy(), []core.RatingKey{key})[key]
+			}
+			for i, f := range films {
+				if !visible(i) {
+					t.Fatalf("%s: hidden before the update", f.name)
+				}
+			}
+			for range 4 {
+				if err := x.s.Cycle(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(when string) {
+				t.Helper()
+				for i, f := range films {
+					if visible(i) != f.stays {
+						t.Errorf("%s: %s: visible=%v, want %v", when, f.name, visible(i), f.stays)
+					}
+				}
+			}
+			check("after the update")
+			var left int
+			if err := x.s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM availability_gate WHERE policy LIKE 'again:%'`).Scan(&left); err != nil || left != 0 {
+				t.Errorf("%d films are still marked: %v", left, err)
+			}
+			// The reviews of carried openings that follow keep to it, and so does a
+			// second start.
+			x.s.filmsRejudged, x.s.carryReview = false, gateCarryReview{}
+			x.now = x.now.Add(2 * time.Hour)
+			for range 3 {
+				if err := x.s.Cycle(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range films {
+				if films[i].profile && from == "0.4.1" {
+					films[i].stays = false // settings that changed judge as always
+				}
+			}
+			check("later")
+			if err := x.s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM availability_gate WHERE policy LIKE 'again:%'`).Scan(&left); err != nil || left != 0 || !x.s.filmsRejudged {
+				t.Errorf("the second start marks %d films again: %v", left, err)
+			}
+		})
+	}
+}
+
+type profileValidator struct {
+	filmValidator
+	refused map[string]bool
+}
+
+func (v *profileValidator) FeedEvaluation(context.Context) (core.FeedEvaluation, error) {
+	return profileEvaluation{refused: v.refused}, nil
+}
+
+type profileEvaluation struct {
+	filmEvaluation
+	refused map[string]bool
+}
+
+func (e profileEvaluation) Evaluate(ctx context.Context, t *core.Title, rs []core.Release) ([]core.FeedVerdict, error) {
+	out, err := e.filmEvaluation.Evaluate(ctx, t, rs)
+	for i, r := range rs {
+		if e.refused[r.ID] {
+			out[i] = core.FeedVerdict{Reason: "resolution not allowed"}
+		}
+	}
+	return out, err
+}

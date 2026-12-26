@@ -3,9 +3,11 @@ package availability
 import (
 	"cmp"
 	"context"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 type gateCarryReview struct {
@@ -84,13 +86,17 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	again, err := s.judgedAgain(ctx, keys)
+	if err != nil {
+		return false, err
+	}
 	openings, rejected, err := s.evaluateCarriedGates(ctx, input, keys, titles)
 	if err != nil || s.currentGatePolicy() != policy {
 		return false, err
 	}
 	var closed bool
-	if len(openings) != 0 || len(rejected) != 0 {
-		closed, err = s.publishCarryReview(ctx, input, openings, rejected)
+	if len(openings) != 0 || len(rejected) != 0 || len(again) != 0 {
+		closed, err = s.publishCarryReview(ctx, input, openings, rejected, again)
 		if err != nil {
 			return false, err
 		}
@@ -99,7 +105,7 @@ func (s *Service) reviewCarriedGates(ctx context.Context) (bool, error) {
 	return closed, nil
 }
 
-func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapshot, openings []gateOpening, rejected []core.RatingKey) (bool, error) {
+func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapshot, openings []gateOpening, rejected []core.RatingKey, again map[core.RatingKey]bool) (bool, error) {
 	keys := make([]core.RatingKey, 0, len(openings))
 	for _, opening := range openings {
 		keys = append(keys, opening.key)
@@ -127,6 +133,11 @@ func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapsho
 			closed = true
 		}
 	}
+	for key := range again {
+		if err := settleJudgedAgain(ctx, tx, key, slices.Contains(rejected, key)); err != nil {
+			return false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
@@ -137,6 +148,10 @@ func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapsho
 }
 
 func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnapshot, keys []core.RatingKey, titles map[core.RatingKey]*core.Title) ([]gateOpening, []core.RatingKey, error) {
+	again, err := s.judgedAgain(ctx, keys)
+	if err != nil {
+		return nil, nil, err
+	}
 	feeds := input.sources.byID
 	source, encoded := s.discoveryKeys(keys)
 	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,state,reason FROM availability_releases
@@ -148,6 +163,8 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 	var verifiedSources []string
 	seen := make(map[core.RatingKey]bool)
 	keep := make(map[core.RatingKey]bool)
+	// settings marks titles with a copy that only the owner's settings refuse.
+	settings := make(map[core.RatingKey]bool)
 	for rows.Next() {
 		var key core.RatingKey
 		var source, generation, payload, state, reason string
@@ -156,7 +173,7 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 			return nil, nil, err
 		}
 		t := titles[key]
-		if t == nil || t.Adult || !input.needsEvidence(*t) {
+		if t == nil || t.Adult || !again[key] && !input.needsEvidence(*t) {
 			continue
 		}
 		f := feeds[source]
@@ -167,6 +184,7 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		}
 		seen[key] = true
 		if source != "probe" && f.Generation != generation {
+			settings[key] = settings[key] || !again[key]
 			continue
 		}
 		r, err := s.decode(payload)
@@ -176,6 +194,7 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		}
 		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
 		if !input.usable(r.Protocol) {
+			settings[key] = settings[key] || !again[key]
 			continue
 		}
 		// A successful user-initiated playback is still evidence for
@@ -196,15 +215,24 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 	if err != nil {
 		return nil, nil, err
 	}
-	rejected := make([]bool, len(pairs))
+	rejected := make([]string, len(pairs))
 	accepted := s.judgeWithRejections(ctx, pairs, false, rejected)
 	var openings []gateOpening
 	for i, pair := range pairs {
 		if accepted[i] && verifiedSources[i] != "" {
 			openings = append(openings, gateOpening{key: pair.t.Key, source: verifiedSources[i]})
 		}
-		if !rejected[i] {
+		// Viewers see this film. It doesn't go because a second group is missing, nor,
+		// when an update has it judged again, because the owner's profile refuses it.
+		reason := rejected[i]
+		if reason == "" || pair.t.Type == core.TypeMovie && reason != releasepolicy.SharedFilmName &&
+			(again[pair.t.Key] || reason == releasepolicy.PostedBeforeHomeRelease) &&
+			releasepolicy.DefaultFilmRule.KeepsFilmShown(pair.t, pair.r, input.now) {
 			keep[pair.t.Key] = true
+		}
+		if pair.t.Type != core.TypeMovie || !again[pair.t.Key] && !releasepolicy.DoubtedReason(reason) &&
+			!releasepolicy.RecordedInCinema(pair.r) && releasepolicy.FitsFilm(pair.t, pair.r) {
+			settings[pair.t.Key] = true
 		}
 	}
 	var closed []core.RatingKey
@@ -212,6 +240,17 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		if seen[key] && !keep[key] {
 			closed = append(closed, key)
 		}
+	}
+	if len(closed) > 0 {
+		// A film that somebody has played, or that is out at home, goes for the owner's
+		// settings alone.
+		played, err := s.playedFilms(ctx, closed)
+		if err != nil {
+			return nil, nil, err
+		}
+		closed = slices.DeleteFunc(closed, func(key core.RatingKey) bool {
+			return !settings[key] && (played[key] || releasepolicy.MoviePublicationFor(titles[key], input.now).OutAtHome)
+		})
 	}
 	return openings, closed, ctx.Err()
 }
