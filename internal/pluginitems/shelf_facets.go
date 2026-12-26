@@ -41,15 +41,7 @@ func (s *Service) ShelfFacetBuckets(ctx context.Context, lib core.Library, rec K
 		switch tally.kind {
 		case "int", "float", "year", "rating":
 			// Preserve the same dynamic numeric intervals as the facet UI.
-			ready, err := s.shelfProjectionReady(ctx, 3)
-			if err != nil {
-				return nil, err
-			}
-			rangeCounts := tally.rangeCounts
-			if ready {
-				rangeCounts = tally.shelfRangeCounts
-			}
-			buckets, err := tally.summaryWithRangeCounts(ctx, reader, rangeCounts)
+			buckets, err := tally.summary(ctx, reader)
 			if err != nil {
 				return nil, err
 			}

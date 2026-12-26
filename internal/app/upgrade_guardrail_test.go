@@ -363,7 +363,6 @@ func onlineUpgradeMatchesOffline(t *testing.T, swapped bool) {
 		"catalog_search_spellings":         false,
 		"catalog_search_franchise_members": false,
 		"plugin_shelf_item_count":          true,
-		"plugin_shelf_number_prefix_count": true,
 		"plugin_projected_text_facts":      true,
 		"plugin_title_genres":              false,
 		"livetv_airing_channels":           true,

@@ -30,7 +30,7 @@ func TestCatalogueSnapshotReadsProjectionReceiptsOnItsOwnConnection(t *testing.T
 	}
 	for _, receipt := range []migrationReceipt{
 		{titleGenreBackfill, 1}, {projectedTextSeek, 1}, {titleRankProjectionBackfill, 1},
-		{shelfProjectionBackfill, 2}, {shelfProjectionBackfill, 3},
+		{shelfProjectionBackfill, 2},
 	} {
 		for _, version := range []int{receipt.version, 999999, receipt.version} {
 			ready, err := s.catalogueApplied(read, receipt.component, version)
