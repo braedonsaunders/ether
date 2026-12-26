@@ -261,6 +261,7 @@ type Engine struct {
 	persisting     map[persistKey]*persisting
 	cacheWriters   map[string]int
 	persistBytes   int64         // decoded bytes charged to active disk writes, guarded by mu
+	persisted      int           // the articles these are, guarded by mu
 	persistRoom    chan struct{} // closed when a writer releases its charge, guarded by mu
 	persistSince   time.Time     // since when bytes are charged without a break, guarded by mu
 	persistDone    int64         // bytes written since then, guarded by mu

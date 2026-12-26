@@ -15,6 +15,9 @@ var errCacheBehind = errors.New("stream: the cache disk is behind")
 // cacheBehindLogEvery bounds the log line about a cache disk that is too slow.
 const cacheBehindLogEvery = time.Minute
 
+// maxPersisting articles at most wait for the disk, however small they are.
+const maxPersisting = 256
+
 // tryReserveSegmentWriteLocked charges a decoded article until the cache disk has taken
 // it. Without room, or with half without room in half of the budget, it returns
 // no release, and a channel that closes when a write ends.
@@ -25,16 +28,18 @@ func (e *Engine) tryReserveSegmentWriteLocked(size int64, half bool) (release fu
 		budget /= 2
 	}
 	// An unusually large article can still be written on its own.
-	if e.persistBytes != 0 && size > budget-e.persistBytes {
+	if e.persistBytes != 0 && (size > budget-e.persistBytes || e.persisted >= maxPersisting) {
 		return nil, e.persistRoom
 	}
 	if e.persistBytes == 0 {
 		e.persistSince, e.persistDone = time.Now(), 0
 	}
 	e.persistBytes += size
+	e.persisted++
 	return func() {
 		e.mu.Lock()
 		e.persistBytes -= size
+		e.persisted--
 		e.persistDone += size
 		close(e.persistRoom)
 		e.persistRoom = make(chan struct{})
