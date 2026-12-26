@@ -139,6 +139,7 @@ type WatchMatcher struct {
 	activeEvents     ActiveEventsSource
 	favoriteEntities func(ctx context.Context, viewer *core.User) ([]string, error)
 	favoriteChannels func(ctx context.Context, viewer *core.User) ([]string, error)
+	serverRegion     func() string
 	now              func() time.Time
 
 	mu           sync.Mutex
@@ -156,6 +157,7 @@ type WatchMatcherOptions struct {
 	ActiveEvents     ActiveEventsSource
 	FavoriteEntities func(ctx context.Context, viewer *core.User) ([]string, error)
 	FavoriteChannels func(ctx context.Context, viewer *core.User) ([]string, error)
+	ServerRegion     func() string
 	Now              func() time.Time
 	CacheCap         int
 }
@@ -175,12 +177,20 @@ func NewWatchMatcher(opts WatchMatcherOptions) *WatchMatcher {
 		activeEvents:     opts.ActiveEvents,
 		favoriteEntities: opts.FavoriteEntities,
 		favoriteChannels: opts.FavoriteChannels,
+		serverRegion:     opts.ServerRegion,
 		now:              nowFn,
 		watchCap:         capVal,
 		watchCache:       make(map[string][]core.WatchTarget),
 		reverseCap:       capVal,
 		reverseCache:     make(map[string]*core.LiveEventRef),
 	}
+}
+
+func (m *WatchMatcher) currentServerRegion() string {
+	if m == nil || m.serverRegion == nil {
+		return ""
+	}
+	return canonicalBroadcastRegion(m.serverRegion())
 }
 
 const (
@@ -265,10 +275,11 @@ func (m *WatchMatcher) WatchTargets(ctx context.Context, ev core.LiveEvent, view
 		guideRev = rev
 	}
 	favIDs, favSet, favRev := m.viewerFavoriteChannels(ctx, viewer)
+	serverReg := m.currentServerRegion()
 	now := m.now()
 	ecw := eventChannelWindowOK(ev, now)
 
-	cacheKey := watchCacheKey(ev, guideRev, favRev, ecw, now)
+	cacheKey := watchCacheKey(ev, guideRev, favRev, serverReg, ecw, now)
 	if cached, ok := m.getWatchCached(cacheKey, now); ok {
 		return cached, nil
 	}
@@ -292,12 +303,12 @@ func (m *WatchMatcher) WatchTargets(ctx context.Context, ev core.LiveEvent, view
 			candidates = cands
 			applyFavoriteChannels(candidates, favSet)
 			if rev != "" && rev != guideRev {
-				cacheKey = watchCacheKey(ev, rev, favRev, ecw, now)
+				cacheKey = watchCacheKey(ev, rev, favRev, serverReg, ecw, now)
 			}
 		}
 	}
 
-	targets := matchEventToCandidatesAt(ev, candidates, now)
+	targets := matchEventToCandidatesAtWithRegion(ev, candidates, now, serverReg)
 	m.putWatchCached(cacheKey, targets)
 	return cloneWatchTargets(targets), nil
 }
@@ -320,6 +331,7 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 		guideRev = rev
 	}
 	favIDs, favSet, favRev := m.viewerFavoriteChannels(ctx, viewer)
+	serverReg := m.currentServerRegion()
 
 	type pendingEvent struct {
 		ev       core.LiveEvent
@@ -339,7 +351,7 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 		}
 		seenID[ev.ID] = struct{}{}
 		ecw := eventChannelWindowOK(ev, now)
-		ck := watchCacheKey(ev, guideRev, favRev, ecw, now)
+		ck := watchCacheKey(ev, guideRev, favRev, serverReg, ecw, now)
 		if cached, ok := m.getWatchCached(ck, now); ok {
 			out[ev.ID] = cached
 			continue
@@ -360,7 +372,7 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 
 	if m.guide == nil || viewer == nil {
 		for _, p := range missed {
-			targets := matchEventToCandidatesAt(p.ev, nil, now)
+			targets := matchEventToCandidatesAtWithRegion(p.ev, nil, now, serverReg)
 			m.putWatchCached(p.cacheKey, targets)
 			out[p.ev.ID] = cloneWatchTargets(targets)
 		}
@@ -380,7 +392,7 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 		windowed = append(windowed, p)
 	}
 	for _, p := range unwindowed {
-		targets := matchEventToCandidatesAt(p.ev, nil, now)
+		targets := matchEventToCandidatesAtWithRegion(p.ev, nil, now, serverReg)
 		m.putWatchCached(p.cacheKey, targets)
 		out[p.ev.ID] = cloneWatchTargets(targets)
 	}
@@ -505,9 +517,9 @@ func (m *WatchMatcher) WatchTargetsBatch(ctx context.Context, events []core.Live
 			}
 			ck := p.cacheKey
 			if evRev != "" && evRev != guideRev {
-				ck = watchCacheKey(p.ev, evRev, favRev, p.ecw, now)
+				ck = watchCacheKey(p.ev, evRev, favRev, serverReg, p.ecw, now)
 			}
-			targets := matchEventToCandidatesAt(p.ev, evCands, now)
+			targets := matchEventToCandidatesAtWithRegion(p.ev, evCands, now, serverReg)
 			m.putWatchCached(ck, targets)
 			out[p.ev.ID] = cloneWatchTargets(targets)
 		}
@@ -826,10 +838,10 @@ func collectEventWatchQuery(ev core.LiveEvent, now time.Time) (livetv.WatchEvent
 	return eq, true
 }
 
-func watchCacheKey(ev core.LiveEvent, guideRev, favRev string, eventChanWindow bool, now time.Time) string {
+func watchCacheKey(ev core.LiveEvent, guideRev, favRev, serverReg string, eventChanWindow bool, now time.Time) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "id=%s|rev=%s|fav=%s|ecw=%t|start=%s|state=%s|title=%s|cat=%s|lg=%s:%s",
-		ev.ID, guideRev, favRev, eventChanWindow, ev.Start, ev.Status.State, ev.Title, ev.Category, ev.League.Name, ev.League.Abbr)
+	_, _ = fmt.Fprintf(h, "id=%s|rev=%s|fav=%s|reg=%s|ecw=%t|start=%s|state=%s|title=%s|cat=%s|lg=%s:%s",
+		ev.ID, guideRev, favRev, serverReg, eventChanWindow, ev.Start, ev.Status.State, ev.Title, ev.Category, ev.League.Name, ev.League.Abbr)
 	if ev.Status.State == core.LiveEventStateIn {
 		// A negative result can turn into a match when the correct game starts.
 		_, _ = fmt.Fprintf(h, "|minute=%d", now.Unix()/60)

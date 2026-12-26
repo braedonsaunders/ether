@@ -56,6 +56,12 @@ func (a *App) buildLiveEvents() {
 		ActiveEvents:     hubActiveEventsSource{hub: hub},
 		FavoriteEntities: appFavoriteEntities{app: a}.ListEntityKeys,
 		FavoriteChannels: appFavoriteEntities{app: a}.ListChannelIDs,
+		ServerRegion: func() string {
+			if a.cfg == nil {
+				return ""
+			}
+			return a.cfg.Read().Catalog.Region
+		},
 	})
 	a.liveWatchMatcher = watchMatcher
 

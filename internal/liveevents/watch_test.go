@@ -1744,4 +1744,85 @@ func TestWatchTargetBroadcastPriorityAndRegionRanking(t *testing.T) {
 	if reg := channelRegionCode("US: USA Network", ""); reg != "us" {
 		t.Fatalf("channelRegionCode(US: USA Network) = %q, want us", reg)
 	}
+
+	// UK server (GB) with US-only broadcast feed: unlisted UK channel beats
+	// listed US FHD feed, which beats foreign channel.
+	ukOnlyUSFeed := core.LiveEvent{
+		ID:    "sports:epl:uk-us-only",
+		Feed:  "sports",
+		Start: start.Format(time.RFC3339),
+		League: core.LiveEventLeague{
+			ID: "epl", Name: "Premier League", Abbr: "EPL",
+		},
+		Status: core.LiveEventStatus{State: core.LiveEventStatePre},
+		Competitors: []core.LiveEventCompetitor{
+			{Name: "Leeds United", Short: "Leeds", Abbr: "LEE"},
+			{Name: "Aston Villa", Short: "Aston Villa", Abbr: "AVL"},
+		},
+		Broadcasts: []core.LiveEventBroadcast{
+			{Name: "USA Network", Kind: "tv", Region: "us"},
+		},
+	}
+	ukCands := []GuideCandidate{
+		{ChannelID: "ch-us-usa", ChannelName: "US: USA Network FHD - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-uk-sky", ChannelName: "UK: Sky Sports - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-fr-canal", ChannelName: "FR: Canal+ Foot - Leeds United vs Aston Villa", ChannelOnly: true},
+	}
+	gotUK := matchEventToCandidatesAtWithRegion(ukOnlyUSFeed, ukCands, start.Add(-30*time.Minute), "GB")
+	if len(gotUK) != 3 || gotUK[0].ChannelID != "ch-uk-sky" || gotUK[1].ChannelID != "ch-us-usa" || gotUK[2].ChannelID != "ch-fr-canal" {
+		t.Fatalf("UK server US-only feed order = %+v, want ch-uk-sky, ch-us-usa, ch-fr-canal", gotUK)
+	}
+
+	// UK server (GB) full 3-tier order: listed UK -> unlisted UK -> listed US
+	// (event region) -> foreign.
+	ukThreeTier := ukOnlyUSFeed
+	ukThreeTier.Broadcasts = []core.LiveEventBroadcast{
+		{Name: "USA Network", Kind: "tv", Region: "us"},
+		{Name: "TNT Sports 1", Kind: "tv", Region: "gb"},
+	}
+	tierCands := []GuideCandidate{
+		{ChannelID: "ch-fr-canal", ChannelName: "FR: Canal+ Foot FHD - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-us-usa", ChannelName: "US: USA Network FHD - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-uk-sky", ChannelName: "UK: Sky Sports FHD - Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-uk-tnt", ChannelName: "UK: TNT Sports 1 - Leeds United vs Aston Villa", ChannelOnly: true},
+	}
+	gotTier := matchEventToCandidatesAtWithRegion(ukThreeTier, tierCands, start.Add(-30*time.Minute), "GB")
+	if len(gotTier) != 4 ||
+		gotTier[0].ChannelID != "ch-uk-tnt" ||
+		gotTier[1].ChannelID != "ch-uk-sky" ||
+		gotTier[2].ChannelID != "ch-us-usa" ||
+		gotTier[3].ChannelID != "ch-fr-canal" {
+		t.Fatalf("UK server 3-tier order = %+v, want ch-uk-tnt, ch-uk-sky, ch-us-usa, ch-fr-canal", gotTier)
+	}
+
+	// Changing WatchMatcher.ServerRegion invalidates the cache key and re-ranks.
+	serverReg := "US"
+	guide := &fakeGuideSource{
+		rev:        "g-reg-1",
+		candidates: ukCands,
+	}
+	matcher := NewWatchMatcher(WatchMatcherOptions{
+		Guide:        guide,
+		Now:          func() time.Time { return start.Add(-30 * time.Minute) },
+		ServerRegion: func() string { return serverReg },
+	})
+	viewer := &core.User{ID: 7}
+	usRes, err := matcher.WatchTargets(context.Background(), ukOnlyUSFeed, viewer)
+	if err != nil || len(usRes) < 2 || usRes[0].ChannelID != "ch-us-usa" {
+		t.Fatalf("US ServerRegion WatchTargets = (%+v, %v), want ch-us-usa first", usRes, err)
+	}
+	serverReg = "GB"
+	gbRes, err := matcher.WatchTargets(context.Background(), ukOnlyUSFeed, viewer)
+	if err != nil || len(gbRes) < 2 || gbRes[0].ChannelID != "ch-uk-sky" {
+		t.Fatalf("GB ServerRegion WatchTargets = (%+v, %v), want ch-uk-sky first", gbRes, err)
+	}
+	if calls := guide.queryCalls.Load(); calls != 2 {
+		t.Fatalf("expected 2 guide calls after ServerRegion change, got %d", calls)
+	}
+	if _, err := matcher.WatchTargets(context.Background(), ukOnlyUSFeed, viewer); err != nil {
+		t.Fatalf("cached GB WatchTargets error: %v", err)
+	}
+	if calls := guide.queryCalls.Load(); calls != 2 {
+		t.Fatalf("expected cache hit on repeated GB ServerRegion (2 calls), got %d", calls)
+	}
 }

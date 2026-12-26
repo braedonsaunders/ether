@@ -96,6 +96,7 @@ type eventMatchProfile struct {
 	linearCallsigns   [][]string        // non-OTT linear broadcast callsigns for guide-free fallback
 	rankedBroadcasts  []rankedBroadcast // non-radio broadcasts ordered tv -> stream, then event order
 	eventRegion       string            // single shared canonical broadcast region, or "" when mixed/absent
+	serverRegion      string            // canonical server Catalog.Region, or "" when unset
 	category          []string          // normalized category/league words for genre fallback
 }
 
@@ -381,36 +382,59 @@ func matchesBroadcastRegion(candRegion, bRegion string) bool {
 	return false
 }
 
-func matchBroadcastPriority(prof eventMatchProfile, cand GuideCandidate) (broadcastKindRank int, broadcastRank int, regionRank int) {
+func matchBroadcastPriority(prof eventMatchProfile, cand GuideCandidate) (localeRank int, broadcastKindRank int, broadcastRank int) {
 	candReg := channelRegionCode(cand.ChannelName, cand.TvgName)
+	serverReg := prof.serverRegion
+	candInServer := serverReg != "" && matchesBroadcastRegion(candReg, serverReg)
+
+	bestLR, bestKR, bestIdx := 0, 0, 0
+	found := false
 	for _, rb := range prof.rankedBroadcasts {
-		if matched, _ := callsignMatchesChannel(rb.callsigns, cand); matched {
-			regRank := 0
-			if rb.region != "" {
-				switch {
-				case matchesBroadcastRegion(candReg, rb.region):
-					regRank = 0
-				case candReg == "":
-					regRank = 1
-				default:
-					regRank = 2
-				}
-			}
-			return rb.kindRank, rb.index, regRank
+		if matched, _ := callsignMatchesChannel(rb.callsigns, cand); !matched {
+			continue
 		}
-	}
-	regRank := 0
-	if prof.eventRegion != "" {
+		var lr int
 		switch {
-		case matchesBroadcastRegion(candReg, prof.eventRegion):
-			regRank = 0
+		case candInServer && (rb.region == "" || matchesBroadcastRegion(rb.region, serverReg)):
+			// Listed broadcaster explicitly matching the server's country (or regionless).
+			lr = 0
+		case candInServer || (serverReg != "" && candReg == "" && rb.region != "" && matchesBroadcastRegion(rb.region, serverReg)):
+			// Listed broadcaster on a server-country channel (even if broadcast tagged
+			// another country), or untagged channel matching a server-country listing.
+			lr = 1
+		case (rb.region != "" && matchesBroadcastRegion(candReg, rb.region)) || (rb.region == "" && (candReg == "" || serverReg == "")):
+			// Listed broadcaster matching the event's broadcast region (or regionless).
+			lr = 3
 		case candReg == "":
-			regRank = 1
+			// Untagged channel matching a broadcaster listed for another region.
+			lr = 4
 		default:
-			regRank = 2
+			// Listed broadcaster on a channel tagged for a foreign country.
+			lr = 7
+		}
+		if !found || lr < bestLR || (lr == bestLR && rb.kindRank < bestKR) || (lr == bestLR && rb.kindRank == bestKR && rb.index < bestIdx) {
+			bestLR, bestKR, bestIdx = lr, rb.kindRank, rb.index
+			found = true
 		}
 	}
-	return 2, len(prof.rankedBroadcasts), regRank
+	if found {
+		return bestLR, bestKR, bestIdx
+	}
+
+	var lr int
+	switch {
+	case candInServer:
+		// Unlisted channel from the server's own country: after listed server-country
+		// broadcasters (0-1) and before the event's region (3-5).
+		lr = 2
+	case prof.eventRegion != "" && matchesBroadcastRegion(candReg, prof.eventRegion):
+		lr = 5
+	case candReg == "" || (serverReg == "" && prof.eventRegion == ""):
+		lr = 6
+	default:
+		lr = 8
+	}
+	return lr, 2, len(prof.rankedBroadcasts)
 }
 
 // normalizeCallsignTokens strips IPTV country/region prefixes & suffixes,
@@ -1699,9 +1723,9 @@ type scoredWatchTarget struct {
 	tier              watchMatchTier
 	favorite          bool
 	watchedAt         time.Time
+	localeRank        int
 	broadcastKindRank int
 	broadcastRank     int
-	regionRank        int
 	feedQuality       int
 	dedupeKey         string
 }
@@ -1791,11 +1815,11 @@ func betterScoredTarget(a, b scoredWatchTarget) bool {
 	if a.target.Live != b.target.Live {
 		return a.target.Live
 	}
+	if a.localeRank != b.localeRank {
+		return a.localeRank < b.localeRank
+	}
 	if a.broadcastKindRank != b.broadcastKindRank {
 		return a.broadcastKindRank < b.broadcastKindRank
-	}
-	if a.regionRank != b.regionRank {
-		return a.regionRank < b.regionRank
 	}
 	aBackup, bBackup := a.feedQuality < 0, b.feedQuality < 0
 	if aBackup != bBackup {
@@ -1836,7 +1860,12 @@ func matchEventToCandidates(ev core.LiveEvent, candidates []GuideCandidate) []co
 // viewer-favourited and recently watched channels, and collapsing duplicate
 // feeds of the same canonical network to the best one with alternates retained.
 func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, now time.Time) []core.WatchTarget {
+	return matchEventToCandidatesAtWithRegion(ev, candidates, now, "")
+}
+
+func matchEventToCandidatesAtWithRegion(ev core.LiveEvent, candidates []GuideCandidate, now time.Time, serverRegion string) []core.WatchTarget {
 	prof := buildEventMatchProfile(ev, now)
+	prof.serverRegion = canonicalBroadcastRegion(serverRegion)
 	eventLive := ev.Status.State == core.LiveEventStateIn
 
 	// Deduplicate by channelId, retaining the highest-ranked match per channel
@@ -1864,7 +1893,7 @@ func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, no
 		if cand.ChannelOnly || tier == watchTierEventChan {
 			live = eventLive
 		}
-		bcKindRank, bcRank, regRank := matchBroadcastPriority(prof, cand)
+		localeRank, bcKindRank, bcRank := matchBroadcastPriority(prof, cand)
 		st := scoredWatchTarget{
 			target: core.WatchTarget{
 				Kind:       kind,
@@ -1878,9 +1907,9 @@ func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, no
 			tier:              tier,
 			favorite:          cand.Favorite,
 			watchedAt:         cand.WatchedAt,
+			localeRank:        localeRank,
 			broadcastKindRank: bcKindRank,
 			broadcastRank:     bcRank,
-			regionRank:        regRank,
 			feedQuality:       channelFeedQuality(cand.ChannelName, cand.TvgName),
 			dedupeKey:         canonicalNetworkKey(cand, tier),
 		}
@@ -1938,6 +1967,7 @@ func matchEventToCandidatesAt(ev core.LiveEvent, candidates []GuideCandidate, no
 				Confidence: 0.55,
 			},
 			tier:              watchTierPlugin,
+			localeRank:        6,
 			broadcastKindRank: 2,
 			broadcastRank:     len(prof.rankedBroadcasts),
 			dedupeKey:         "plugin:" + u,
