@@ -23,6 +23,7 @@ var numberedLibraries = []string{"Movies", "TV Shows", "Kids", "Anime"}
 type slowLibraries struct {
 	inst    *instance
 	catalog atomic.Uint64
+	rights  atomic.Uint64
 	mu      sync.Mutex
 	held    chan struct{} // nil lets a count through
 	running int
@@ -67,7 +68,9 @@ func newSlowLibraries(t *testing.T) *slowLibraries {
 			id, err := strconv.ParseInt(strings.TrimPrefix(token, "viewer-"), 10, 64)
 			return &frontend.Viewer{ID: id}, err
 		}},
-		PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{Catalog: s.catalog.Load()} },
+		PageFreshness: func() frontend.PageFreshness {
+			return frontend.PageFreshness{Catalog: s.catalog.Load(), AccountAccess: s.rights.Load()}
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -203,4 +206,66 @@ func TestJellyfinLibraryIsCountedOnceWhileItChanges(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The total of a whole library is its number, once a page can't tell it itself. Any
+// filter makes another list of it.
+func TestLibraryTotalIsTheNumberOfAWholeLibrary(t *testing.T) {
+	s := newSlowLibraries(t)
+	viewer := &frontend.Viewer{ID: 1}
+	yes := true
+	capped := frontend.Page{Items: make([]frontend.Title, 5), Total: 6}
+	whole := frontend.ItemQuery{MediaBrowserTypes: true, Recursive: true, Types: []frontend.MediaType{frontend.TypeMovie}, Limit: 5, Sort: frontend.SortTitle, Desc: true}
+	with := func(change func(*frontend.ItemQuery)) frontend.ItemQuery { q := whole; change(&q); return q }
+	for _, tc := range []struct {
+		name string
+		view string
+		q    frontend.ItemQuery
+		page frontend.Page
+		want int
+	}{
+		{"all films", "2", whole, capped, 20},
+		{"without a type", "2", with(func(q *frontend.ItemQuery) { q.Types = nil }), capped, 20},
+		{"the page knows it", "2", whole, frontend.Page{Items: make([]frontend.Title, 5), Total: 6, TotalExact: true}, 6},
+		{"the last page", "2", with(func(q *frontend.ItemQuery) { q.Offset = 10 }), frontend.Page{Items: make([]frontend.Title, 3), Total: 13}, 13},
+		{"further than the number", "2", with(func(q *frontend.ItemQuery) { q.Offset = 30 }), frontend.Page{Items: make([]frontend.Title, 5), Total: 36}, 36},
+		{"series of a film library", "2", with(func(q *frontend.ItemQuery) { q.Types = []frontend.MediaType{frontend.TypeShow} }), capped, 6},
+		{"a genre", "2", with(func(q *frontend.ItemQuery) { q.Filter.Genres = []string{"Drama"} }), capped, 6},
+		{"a letter", "2", with(func(q *frontend.ItemQuery) { q.Filter.NameStartsWith = "B" }), capped, 6},
+		{"unwatched", "2", with(func(q *frontend.ItemQuery) { q.Watched = &yes }), capped, 6},
+		{"favorites", "2", with(func(q *frontend.ItemQuery) { q.Favorite = &yes }), capped, 6},
+		{"an excluded type", "2", with(func(q *frontend.ItemQuery) { q.ExcludedTypes = []frontend.MediaType{"season"} }), capped, 6},
+		{"beside an item", "2", with(func(q *frontend.ItemQuery) { q.AdjacentTo = 7 }), capped, 6},
+		{"no such library", "9", whole, capped, 6},
+	} {
+		if got := s.inst.libraryTotal(t.Context(), viewer, tc.view, tc.q, tc.page); got != tc.want {
+			t.Errorf("%s: total %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// While the number is counted the page has what it knows, and not for ever.
+	s.catalog.Add(1)
+	clear(s.inst.views.m)
+	s.hold()
+	if got := s.inst.libraryTotal(t.Context(), viewer, "2", whole, capped); got != 6 {
+		t.Errorf("without a number: total %d, want the page's 6", got)
+	}
+	s.finish()
+	if got := s.inst.libraryTotal(t.Context(), viewer, "2", whole, capped); got != 20 {
+		t.Errorf("once it is counted: total %d, want 20", got)
+	}
+
+	// The last number stands in after a change of the titles, never after one of the rights.
+	s.catalog.Add(1)
+	s.hold()
+	if got := s.inst.libraryTotal(t.Context(), viewer, "2", whole, capped); got != 20 {
+		t.Errorf("after a title was written: total %d, want the last 20", got)
+	}
+	s.finish()
+	s.rights.Add(1)
+	s.hold()
+	if got := s.inst.libraryTotal(t.Context(), viewer, "2", whole, capped); got != 6 {
+		t.Errorf("after the viewer's rights changed: total %d, want the page's 6", got)
+	}
+	s.finish()
 }
