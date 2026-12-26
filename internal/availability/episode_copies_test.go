@@ -239,6 +239,35 @@ func TestAnEpisodeWithoutAnyDateShowsAWeekAfterItsCopyCame(t *testing.T) {
 	x.want(1, 1, true, "a week after its copy came")
 }
 
+// An earlier version showed it at once, and what is shown stays.
+func TestAnEpisodeWithoutAnyDateThatIsShownStays(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	ctx, feed := t.Context(), x.FeedSources()[0]
+	x.series(1, "Dateless Reef", "")
+	title, err := x.cat.CachedTitle(ctx, core.EpisodeKey(1, 2, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := x.post("Dateless Reef S02E01 1080p WEB h264")
+	r.PubDate, x.posts = time.Time{}, nil
+	if err := x.svc.remember(ctx, feed, *title, r, x.svc.policy()); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.svc.openGate(ctx, x.svc.currentGatePolicy(), title.Key, feed.ID, x.now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		if err := x.svc.Cycle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		x.want(1, 1, true, "shown before the update")
+		x.now = x.now.Add(6 * time.Hour)
+	}
+	if !x.svc.episodesRejudged {
+		t.Fatal("the open episodes were never judged again")
+	}
+}
+
 // Earlier versions kept such a copy but tied it to nothing, because the listed day
 // was still to come.
 func TestCopiesDroppedByEarlierVersionsAreFoundAgain(t *testing.T) {
