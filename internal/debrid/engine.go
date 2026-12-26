@@ -1109,8 +1109,9 @@ type remoteFile struct {
 	expiryRetryAt   time.Time    // suppresses renewal after failure, guarded by linkGate
 	torBoxHoldUntil time.Time    // retryable renewal failure only, guarded by linkGate
 	serverErrors    serverErrors
-	torBoxRenewals  int  // since the last working media response, guarded by mu
-	torBoxEdgeTried bool // one alternate-edge probe per recovery, guarded by mu
+	refusedAt       atomic.Int64 // the server's last answer, when it was an error; else 0
+	torBoxRenewals  int          // since the last working media response, guarded by mu
+	torBoxEdgeTried bool         // one alternate-edge probe per recovery, guarded by mu
 	hasMedia        atomic.Bool
 	linkFails       int                  // link generations that failed in a row
 	failedGen       int                  // last generation counted in linkFails (-1 = none)
@@ -3502,6 +3503,9 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 				status = resp.StatusCode
 			}
 			f.serverErrors.answered(try, status)
+		}
+		if err == nil {
+			f.noteAnswer(resp.StatusCode)
 		}
 		if errors.Is(err, errServerAsked) {
 			attempt-- // nothing was sent

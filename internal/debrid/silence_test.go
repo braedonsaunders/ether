@@ -1,9 +1,11 @@
 package debrid
 
 import (
+	"context"
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -92,6 +94,72 @@ func TestARefusalIsNotSilence(t *testing.T) {
 		if d := src.(core.SilentSource).SilentFor(); d != 0 || asked.Load() == 0 {
 			t.Errorf("%d: silent for %v after %d answers", status, d, asked.Load())
 		}
+		refusing := src.(core.RefusingSource)
+		if !refusing.Refuses() {
+			t.Errorf("%d: the source doesn't say that its server refuses", status)
+		}
+		src.(*httpSource).f.noteAnswer(http.StatusPartialContent)
+		if refusing.Refuses() {
+			t.Errorf("%d: the server gives again and still counts as refusing", status)
+		}
 		src.Close()
 	}
+}
+
+// A server answers with errors. The reader asks again by itself for some seconds before
+// the read fails: the source says so meanwhile, and no longer once bytes come again.
+func TestSourceTellsARefusalBeforeTheReadFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, raw := laneRig(t, "torbox")
+		var away atomic.Bool
+		cdn := &laneCDN{rate: 60e6 / 8, pieces: map[int64]bool{}}
+		cdn.refuse = func(int) *http.Response {
+			if !away.Load() {
+				return nil
+			}
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}}
+		}
+		engine := newFixtureEngine(svc, EngineOptions{Inner: &fakeInner{}, Cache: newLaneCache(t), HedgeDelay: -1, HTTPClient: &http.Client{Transport: cdn}})
+		ctx, cancel := context.WithCancel(core.WithExplicitPlay(t.Context()))
+		defer func() {
+			cancel()
+			engine.Close()
+			time.Sleep(10 * time.Second)
+		}()
+		opened, err := engine.Open(ctx, "film", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer opened.Close()
+		src := opened.(*httpSource)
+		read := func(at int64) error {
+			_, err := src.ReadAtContext(ctx, make([]byte, 64<<10), at)
+			return err
+		}
+		if err := read(0); err != nil || src.Refuses() {
+			t.Fatalf("a server that gives: %v, refuses=%v", err, src.Refuses())
+		}
+		time.Sleep(time.Minute)
+		away.Store(true)
+		began, failed := time.Now(), make(chan error, 1)
+		go func() { failed <- read(512 << 20) }()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case err := <-failed:
+			t.Fatalf("the read failed already: %v", err)
+		default:
+		}
+		if !src.Refuses() {
+			t.Error("the source doesn't say that its server refuses")
+		}
+		if err := <-failed; err == nil || !src.Refuses() {
+			t.Fatalf("after %v: %v, refuses=%v", time.Since(began), err, src.Refuses())
+		}
+		away.Store(false)
+		time.Sleep(5 * time.Second)
+		if err := read(512 << 20); err != nil || src.Refuses() {
+			t.Fatalf("the server is back: %v, refuses=%v", err, src.Refuses())
+		}
+	})
 }

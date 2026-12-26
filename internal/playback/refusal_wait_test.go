@@ -718,13 +718,14 @@ func TestServerThatIsBackAfterAJumpIsNotGone(t *testing.T) {
 // A server that refuses isn't slow. The speed check looks for no other copy because of it,
 // and so tells no failure of a film that goes on afterwards.
 func TestRefusalIsNotASlowSource(t *testing.T) {
-	for _, refuses := range []bool{true, false} {
-		t.Run(fmt.Sprint(refuses), func(t *testing.T) {
+	for _, tc := range []string{"refused", "the source asks again by itself", "really slow"} {
+		t.Run(tc, func(t *testing.T) {
 			h := newHarness(t, []*fakeRelease{mkv("A", 80_000_000, 100*time.Second)}, []string{"A"}, func(_ *harness, o *Options) { speedOpts(o) })
 			ps := h.prepare(owner, movieKey, "slow")
 			s := h.m.lookup(ps.ID)
 			g := s.current()
 			<-g.indexReady
+			g.src = asksAgain{g.src, tc == "the source asks again by itself"}
 			h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionTranscode})
 			h.tr.addHLS(ps.ID)
 			var failures atomic.Int32
@@ -735,16 +736,23 @@ func TestRefusalIsNotASlowSource(t *testing.T) {
 			})()
 			for range 4 {
 				h.clock.Advance(2 * time.Second)
-				if refuses {
+				if tc == "refused" {
 					g.refused(120_000, h.clock.Now(), true)
 				}
 				feedFetches(s, 10, 64<<10, 200*time.Millisecond, h.clock.Now())
 				h.m.checkSpeeds()
 				eventually(t, "the end of the search", func() bool { return !g.backgroundFailover.Load() })
 			}
-			if told := failures.Load() > 0; told == refuses {
+			if told := failures.Load() > 0; told != (tc == "really slow") {
 				t.Fatalf("%d failures told", failures.Load())
 			}
 		})
 	}
 }
+
+type asksAgain struct {
+	core.MediaSource
+	refuses bool
+}
+
+func (s asksAgain) Refuses() bool { return s.refuses }

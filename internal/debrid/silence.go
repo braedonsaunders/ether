@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"sync"
 	"time"
 
@@ -91,3 +92,21 @@ func timedOut(err error) bool {
 func (s *httpSource) SilentFor() time.Duration { return s.f.silence.silent(time.Now()) }
 
 var _ core.SilentSource = (*httpSource)(nil)
+
+// noteAnswer keeps whether the server's last answer was an error of its own or a refusal.
+func (f *remoteFile) noteAnswer(status int) {
+	switch {
+	case status == http.StatusOK || status == http.StatusPartialContent:
+		f.refusedAt.Store(0)
+	case status >= 500 || status == http.StatusTooManyRequests:
+		f.refusedAt.Store(time.Now().UnixNano())
+	}
+}
+
+// Refuses implements core.RefusingSource.
+func (s *httpSource) Refuses() bool {
+	at := s.f.refusedAt.Load()
+	return at != 0 && time.Since(time.Unix(0, at)) <= silenceRests
+}
+
+var _ core.RefusingSource = (*httpSource)(nil)

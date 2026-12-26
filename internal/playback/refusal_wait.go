@@ -79,7 +79,11 @@ func (g *generation) refused(at int64, now time.Time, encoder bool) time.Time {
 }
 
 // refuses reports that g's server refuses now, or did when it was last asked.
+// A source asks its server again by itself for some seconds before a read fails.
 func (g *generation) refuses(now time.Time) bool {
+	if src, ok := g.src.(core.RefusingSource); ok && src.Refuses() {
+		return true
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return !g.refusal.since.IsZero() && now.Sub(g.refusal.last) <= maxRefusalWait

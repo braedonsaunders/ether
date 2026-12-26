@@ -234,6 +234,10 @@ type SourceDeliveryReporter interface{ SourceDelivery() SourceDelivery }
 // Zero while nothing is awaited, and while the source itself waits before it asks again.
 type SilentSource interface{ SilentFor() time.Duration }
 
+// RefusingSource tells whether the source's server gave an error as its last answer, a
+// short while ago. The source asks again by itself before a read says so.
+type RefusingSource interface{ Refuses() bool }
+
 // PlaybackPreparer warms a title without reserving playback or changing history.
 type PlaybackPreparer interface {
 	PreResolve(context.Context, *User, RatingKey, ClientCaps) bool
