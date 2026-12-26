@@ -201,6 +201,10 @@ type ServiceDeps struct {
 	// EpisodesSettledBefore, unplayed badges are counted, not listed.
 	// Optional.
 	AiredEpisodeTallies func(ctx context.Context, userID int64, shows []core.RatingKey, settled time.Time, judge []core.RatingKey) (map[core.RatingKey]core.AiredEpisodeTally, error)
+	// EpisodeVarieties tells which episodes of a show a viewer's limits can
+	// treat differently (catalog.EpisodeVarieties). With it a viewer with
+	// limits gets the counted badges wherever the limits pass every episode.
+	EpisodeVarieties func(ctx context.Context, shows []core.RatingKey) (map[core.RatingKey][]core.EpisodeVariety, error)
 	// EpisodesSettledBefore is the release time at or before which
 	// Visibility.FilterAvailable keeps every episode; zero when it keeps
 	// them all. Required with a FilterAvailable for counted badges.
