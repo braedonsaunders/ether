@@ -3,7 +3,6 @@ package availability
 import (
 	"context"
 	"database/sql"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -92,40 +91,4 @@ func recheckMoviePublication(d store.Dialect, where string) []string {
 		pending + judgeAgainSQL + `rating_key IN (SELECT key FROM pending_movies WHERE checked=1)`,
 		pending + `UPDATE availability_releases SET next_check=0 WHERE rating_key IN (SELECT key FROM pending_movies)`,
 	}
-}
-
-// withoutPendingMovies keeps the keys of movies known to be out at home, or
-// too old to wait for a date.
-func withoutPendingMovies(ctx context.Context, tx *sql.Tx, d store.Dialect, keys []int64) ([]int64, error) {
-	if len(keys) == 0 {
-		return nil, nil
-	}
-	args := make([]any, len(keys))
-	for i, key := range keys {
-		args[i] = key
-	}
-	in := "t.key IN (" + strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",") + ")"
-	rows, err := tx.QueryContext(ctx, pendingMoviesSQL(d, in)+"SELECT key FROM pending_movies", args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	pending := map[int64]bool{}
-	for rows.Next() {
-		var key int64
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		pending[key] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	kept := keys[:0]
-	for _, key := range keys {
-		if !pending[key] {
-			kept = append(kept, key)
-		}
-	}
-	return kept, nil
 }

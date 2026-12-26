@@ -24,12 +24,12 @@ CREATE INDEX catalog_home_release_legacy ON catalog_home_release(attempted_at,ke
 `)
 }
 
-// homeReleaseAge is the owner-approved cinema-to-home admission window.
-const homeReleaseAge = 120 * 24 * time.Hour
+// HomeReleaseAge is the owner-approved cinema-to-home admission window.
+const HomeReleaseAge = 120 * 24 * time.Hour
 
 // HomeReleaseAgeAdmitted reports admission based on a known cinema date.
 func HomeReleaseAgeAdmitted(t *core.Title, now time.Time) bool {
-	return t.Type == core.TypeMovie && !t.Released.IsZero() && t.Released.Before(now.Add(-homeReleaseAge))
+	return t.Type == core.TypeMovie && !t.Released.IsZero() && t.Released.Before(now.Add(-HomeReleaseAge))
 }
 
 // MovieEvidenceCutoff bounds the configurable evidence window by cinema-age admission.
@@ -41,7 +41,7 @@ func MovieEvidenceCutoff(now time.Time, evidenceDays int) int64 {
 // shared by the catalogue gate and viewer discovery (homeReleaseAdmissionSQL
 // is its SQL form). home is the stored earliest digital or physical date,
 // zero when none is known. A known date decides, shifted by offsetDays; only
-// without one does a cinema release older than homeReleaseAge stand in.
+// without one does a cinema release older than HomeReleaseAge stand in.
 func MovieHomeReleaseAdmitted(t *core.Title, home, now time.Time, offsetDays int) bool {
 	if !home.IsZero() {
 		return !HomeReleaseAdmission(home, offsetDays).After(now)
@@ -50,7 +50,7 @@ func MovieHomeReleaseAdmitted(t *core.Title, home, now time.Time, offsetDays int
 }
 
 func homeReleaseCutoff(now time.Time) int64 {
-	cutoff := now.Add(-homeReleaseAge)
+	cutoff := now.Add(-HomeReleaseAge)
 	if cutoff.Nanosecond() != 0 {
 		return cutoff.Unix() + 1
 	}

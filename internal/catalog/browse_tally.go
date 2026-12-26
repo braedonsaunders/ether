@@ -962,7 +962,7 @@ func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
 		unsettled, unsettledArgs = append(unsettled, arms...), append(unsettledArgs, args...)
 		if gated {
 			// The gate's evidence window: the titles released between
-			// its cutoff and now (at most homeReleaseAge for movies, a day
+			// its cutoff and now (at most HomeReleaseAge for movies, a day
 			// for series). Later titles are pending and fail both.
 			for _, typ := range s.types {
 				cutoff := f.MovieGateCutoff

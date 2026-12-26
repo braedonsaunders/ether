@@ -142,6 +142,7 @@ type Service struct {
 	lastReviewPolicy     string                       // by which every film has been judged; guarded by runMu
 	datesLate            int                          // answers of TMDB waited for in vain in this cycle; guarded by runMu
 	filmsReviewed        map[core.RatingKey]time.Time // when a film may be judged again; guarded by runMu
+	marks                markReview                   // guarded by runMu
 	filmChecks           map[core.RatingKey]int       // copies checked outside the allowance in this cycle; guarded by runMu
 	snapMu               sync.RWMutex
 	snap                 discoverySnap
@@ -695,6 +696,9 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 	}
 	if verify {
+		if err := s.judgeMarksAgain(ctx); err != nil && !benign(err) {
+			s.log.Warn("marks of an earlier version not judged", "error", err)
+		}
 		if err := s.reviewFilms(ctx); err != nil && !benign(err) {
 			s.log.Warn("film copies not judged", "error", err)
 		}

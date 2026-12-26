@@ -3,10 +3,12 @@ package availability
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -85,17 +87,17 @@ func TestUpgradeKeepsFilmsWithUnreadDates(t *testing.T) {
 		released, home   int64
 		year             int
 		read, theatrical bool
-		open, marked     bool // marked: a new home copy may be noted
+		open             bool
 	}{
 		{name: "never read", released: recent, open: true},
 		{name: "in cinemas", released: recent, read: true, theatrical: true},
-		{name: "only on TV", released: recent, read: true, open: true, marked: true},
-		{name: "out in two days", released: recent, read: true, theatrical: true, home: now + 2*day, open: true, marked: true},
+		{name: "only on TV", released: recent, read: true, open: true},
+		{name: "out in two days", released: recent, read: true, theatrical: true, home: now + 2*day, open: true},
 		{name: "out later", released: recent, read: true, theatrical: true, home: now + 9*day},
 		{name: "out later, long after cinemas", released: now - 200*day, read: true, theatrical: true, home: now + 9*day},
-		{name: "old, no home date", released: old, read: true, theatrical: true, open: true, marked: true},
-		{name: "old, only back in cinemas", released: recent, year: 1985, read: true, theatrical: true, open: true, marked: true},
-		{name: "old, new edition ahead", released: old, read: true, theatrical: true, home: now + 90*day, open: true, marked: true},
+		{name: "old, no home date", released: old, read: true, theatrical: true, open: true},
+		{name: "old, only back in cinemas", released: recent, year: 1985, read: true, theatrical: true, open: true},
+		{name: "old, new edition ahead", released: old, read: true, theatrical: true, home: now + 90*day, open: true},
 	}
 	for name, recheck := range map[string]func(store.Dialect) store.BackfillChunk{
 		"publication": moviePublicationChunk, "cache answers without files": torrentFileEvidenceChunk,
@@ -144,18 +146,11 @@ func TestUpgradeKeepsFilmsWithUnreadDates(t *testing.T) {
  (SELECT COUNT(*) FROM availability_releases WHERE rating_key=? AND state='verified')`, key, "p", key, key, key, key, key).Scan(&visible, &again, &marks, &due, &verified); err != nil {
 					t.Fatal(err)
 				}
-				kept, err := withoutPendingMovies(ctx, tx, d, []int64{key})
-				if err != nil {
-					t.Fatal(err)
-				}
 				if !visible || marks != 1 {
 					t.Errorf("%s: hidden before it was judged: visible=%v, home copy mark kept=%v", film.name, visible, marks == 1)
 				}
 				if (again == 1) == film.open || again == 1 && due != 1 {
 					t.Errorf("%s: judged again=%v, its copy due=%v, want %v", film.name, again == 1, due == 1, !film.open)
-				}
-				if (len(kept) == 1) != film.marked {
-					t.Errorf("%s: may be marked=%v, want %v", film.name, len(kept) == 1, film.marked)
 				}
 				if name != "publication" && (verified == 1) != film.open {
 					t.Errorf("%s: saved cache answer kept=%v, want %v", film.name, verified == 1, film.open)
@@ -936,5 +931,221 @@ func TestHangingProviderHoldsUpNoRealCopy(t *testing.T) {
 	}
 	if len(cat.asked) != 4 || !x.filmShown(t, real.Key) {
 		t.Errorf("asked %d times in two cycles, want 4; the film with a real copy is shown=%v", len(cat.asked), x.filmShown(t, real.Key))
+	}
+}
+
+// digitalFilm is a film in a library that shows films when they are out at home, with
+// saved copies posted so many days after its cinema start 36 days ago.
+func digitalFilm(t *testing.T, home int, copies map[string]int) (*fixture, core.RatingKey) {
+	t.Helper()
+	x, key := filmFixture(t)
+	x.c.Availability.Mode, x.c.Availability.MovieMode, x.c.Catalog.ReleaseMode = config.ModeDigital, config.ModeDigital, config.ModeDigital
+	c, err := catalog.New(x.s.db, nil, x.c.Catalog, nil, catalog.WithNow(func() time.Time { return x.now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.s.d.Catalog = c
+	film := x.cat.titles[key]
+	film.Released = x.now.AddDate(0, 0, -36)
+	if err := c.UpsertTitle(t.Context(), film, true); err != nil {
+		t.Fatal(err)
+	}
+	day := x.now.AddDate(0, 0, home).Unix()
+	x.exec(t, `INSERT INTO catalog_home_release(key,checked,theatrical,earliest_ts) VALUES(?,1,1,?)`, int64(key), day)
+	x.exec(t, `INSERT INTO catalog_home_release_dates(key,country,kind,released_ts) VALUES(?,'US',4,?),(?,'US',3,?)`, int64(key), day, int64(key), film.Released.Unix())
+	for name, posted := range copies {
+		r := core.Release{ID: name, Name: name, Indexer: "Fake", NZBURL: "https://secret.invalid/" + name, PubDate: film.Released.AddDate(0, 0, posted)}
+		if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.exec(t, `UPDATE availability_releases SET next_check=?`, x.now.AddDate(0, 0, 5).Unix())
+	return x, key
+}
+
+func (x *fixture) exec(t *testing.T, query string, args ...any) {
+	t.Helper()
+	if _, err := x.s.db.ExecContext(t.Context(), query, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (x *fixture) digitalFilmShown(t *testing.T, key core.RatingKey) bool {
+	t.Helper()
+	x.s.clearVisibility()
+	film, err := x.s.d.Catalog.CachedTitle(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(x.s.FilterDiscoveryCurrent(t.Context(), []core.Title{*film})) == 1
+}
+
+const (
+	screenNamedWeb = "Harbor.Lights.2026.1080p.WEB.H.264-GRPA"
+	realHomeCopy   = "Harbor.Lights.2026.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRPB"
+)
+
+// An update showed a film two days before its home release because one of its saved
+// copies, posted in its first week in cinemas, was named WEB. The update marks nothing
+// itself: the review judges the saved copies, and a real one still shows the film.
+func TestUpdateMarksNoFilmByTheNameOfACopy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		copies map[string]int
+		shown  bool
+	}{
+		"a filmed screen named WEB": {copies: map[string]int{screenNamedWeb: 5}},
+		"a real copy as well":       {copies: map[string]int{screenNamedWeb: 5, realHomeCopy: 32}, shown: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, key := digitalFilm(t, 2, tc.copies)
+			tx, err := x.s.db.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, done, err := homeReleaseSourcesChunk(store.DialectOf(x.s.db))(t.Context(), tx, ""); err != nil || !done {
+				t.Fatal(done, err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if x.digitalFilmShown(t, key) {
+				t.Fatal("shown before a copy was judged")
+			}
+			if err := x.s.Cycle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := x.digitalFilmShown(t, key); got != tc.shown {
+				t.Fatalf("shown=%v, want %v", got, tc.shown)
+			}
+		})
+	}
+}
+
+// Earlier versions marked films by the name of a copy. Such a mark is judged once.
+func TestMarksOfEarlierVersionsAreJudged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		home   int
+		copies map[string]int
+		change string
+		shown  bool
+	}{
+		"a filmed screen named WEB": {home: 2, copies: map[string]int{screenNamedWeb: 5}},
+		"one that can be real":      {home: 2, copies: map[string]int{screenNamedWeb: 5, realHomeCopy: 32}, shown: true},
+		"its copies are forgotten":  {home: 2, shown: true},
+		"played":                    {home: 2, copies: map[string]int{screenNamedWeb: 5}, change: `UPDATE availability_releases SET reason='` + playbackEvidenceReason + `'`, shown: true},
+		"out at home":               {home: -1, copies: map[string]int{screenNamedWeb: 5}, shown: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, key := digitalFilm(t, tc.home, tc.copies)
+			x.exec(t, `INSERT INTO catalog_home_release_sources(key) VALUES(?)`, int64(key))
+			if tc.change != "" {
+				x.exec(t, tc.change)
+			}
+			revision := func() (n int) {
+				t.Helper()
+				if err := x.s.db.QueryRowContext(t.Context(), `SELECT visibility FROM catalog_section_hub_revision WHERE media='movie'`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			before := revision()
+			for range 3 {
+				if err := x.s.Cycle(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := x.digitalFilmShown(t, key); got != tc.shown || !x.s.marks.judged {
+				t.Fatalf("shown=%v, want %v; all judged=%v", got, tc.shown, x.s.marks.judged)
+			}
+			if (revision() == before) != tc.shown {
+				t.Error("stored pages of other servers don't notice")
+			}
+		})
+	}
+}
+
+// lateDates is a catalogue whose dates are read when somebody asks for them.
+type lateDates struct {
+	*catalog.Catalog
+	silent bool
+	asked  int
+	dated  core.Title
+}
+
+func (c *lateDates) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	c.asked++
+	if c.silent {
+		t, _ := c.CachedTitle(ctx, key)
+		return t, catalog.ErrReleaseDatesUnanswered
+	}
+	return &c.dated, nil
+}
+
+// The dates of a marked film are asked for, and without an answer an hour later again:
+// without them nothing says when it came out.
+func TestMarkedFilmIsJudgedByItsDates(t *testing.T) {
+	x, key := digitalFilm(t, 2, map[string]int{screenNamedWeb: 5})
+	x.exec(t, `INSERT INTO catalog_home_release_sources(key) VALUES(?)`, int64(key))
+	x.exec(t, `UPDATE catalog_home_release SET checked=0`)
+	c := &lateDates{Catalog: x.s.d.Catalog.(*catalog.Catalog), dated: x.cat.titles[key]}
+	x.s.d.Catalog = c
+	for _, want := range []struct {
+		later  time.Duration
+		answer bool
+		asked  int
+		marked bool
+	}{{asked: 1, marked: true}, {later: 59 * time.Minute, answer: true, asked: 1, marked: true}, {later: time.Minute, answer: true, asked: 2}} {
+		x.now, c.silent = x.now.Add(want.later), !want.answer
+		for range 3 {
+			if err := x.s.judgeMarksAgain(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		marked := map[core.RatingKey]bool{}
+		x.s.acceptObservedHomeReleases(t.Context(), []core.RatingKey{key}, marked)
+		if marked[key] != want.marked || c.asked != want.asked || x.s.marks.judged == want.marked {
+			t.Fatalf("after %v: marked=%v, asked %d times, all judged=%v, want %+v", want.later, marked[key], c.asked, x.s.marks.judged, want)
+		}
+	}
+}
+
+// Each step of the update and each part of the marks reads only the titles it names and
+// their copies, without statistics and with those of a small library.
+func TestMarkQueriesReadOnlyTheirTitles(t *testing.T) {
+	x, _ := digitalFilm(t, 2, nil)
+	for i := range 50 {
+		key := int64(core.MovieKey(int64(i + 2)))
+		x.exec(t, `INSERT INTO catalog_titles(key,type,title,released_ts) VALUES(?,'movie','Film',?)`, key, x.now.Unix())
+		x.exec(t, `INSERT INTO catalog_home_release(key,checked) VALUES(?,1)`, key)
+		x.exec(t, `INSERT INTO catalog_home_release_sources(key) VALUES(?)`, key)
+		for j := range 4 {
+			x.exec(t, `INSERT INTO availability_releases(id,rating_key,source_id,generation,payload,title,name,protocol,first_seen,last_seen,policy_digest) VALUES(?,?,'f','one','{}','Film','Film','torrent',1,1,'')`, j, key)
+		}
+	}
+	if store.DialectOf(x.s.db) != store.SQLite {
+		t.Skip("reads SQLite's query plan")
+	}
+	for _, statistics := range []string{`SELECT 1`, `ANALYZE`} {
+		x.exec(t, statistics)
+		for query, args := range map[string][]any{judgeCopiesSQL(store.SQLite, 2): {1, 2}, markedMoviesSQL(x.now.Unix()): {0, 10}} {
+			rows, err := x.s.db.QueryContext(t.Context(), `EXPLAIN QUERY PLAN `+query, args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var id, parent, unused int
+				var step string
+				if err := rows.Scan(&id, &parent, &unused, &step); err != nil {
+					t.Fatal(err)
+				}
+				if strings.HasPrefix(step, "SCAN ") || strings.HasPrefix(step, "SEARCH ") && !strings.Contains(step, "rowid=?") && !strings.Contains(step, "key=?") && !strings.HasPrefix(step, "SEARCH marked ") {
+					t.Errorf("after %s: %s", statistics, step)
+				}
+			}
+			if err := rows.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

@@ -69,6 +69,19 @@ func (s *Service) stepRulePass(ctx context.Context, name string, rule int, step 
 	return pass.Done, tx.Commit()
 }
 
+// rulePassDone reports that this server has made a pass for this number already.
+func (s *Service) rulePassDone(ctx context.Context, name string, rule int) (bool, error) {
+	var raw string
+	if err := s.db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, name).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		}
+		return false, err
+	}
+	var pass rulePass
+	return json.Unmarshal([]byte(raw), &pass) == nil && pass.Rule == rule && pass.Done, nil
+}
+
 // judgeOpenFilmsAgain marks the films that an earlier version opened, a part per
 // cycle. Each stays visible until the review of carried openings has judged its saved
 // copies.
