@@ -19,6 +19,9 @@ type silenceClock struct {
 	since time.Time // of the first request, or the last byte; zero while nothing is awaited
 	ended time.Time // when the last request gave up
 	open  int
+
+	byteAt  time.Time // the last byte of the film
+	refused time.Time // the server's last error or refusal; zero once it gave again
 }
 
 // silenceRests is how long a server that went silent may be left alone, for a new link or
@@ -49,7 +52,7 @@ func (c *silenceClock) asked(now time.Time, wakes bool) {
 	}
 }
 
-// heard notes a byte or an answer.
+// heard notes an answer.
 func (c *silenceClock) heard(now time.Time) {
 	if c == nil {
 		return
@@ -93,20 +96,45 @@ func (s *httpSource) SilentFor() time.Duration { return s.f.silence.silent(time.
 
 var _ core.SilentSource = (*httpSource)(nil)
 
-// noteAnswer keeps whether the server's last answer was an error of its own or a refusal.
-func (f *remoteFile) noteAnswer(status int) {
-	switch {
-	case status == http.StatusOK || status == http.StatusPartialContent:
-		f.refusedAt.Store(0)
-	case status >= 500 || status == http.StatusTooManyRequests:
-		f.refusedAt.Store(time.Now().UnixNano())
+// givesFor is how long after its last byte a server still counts as giving. One that
+// sends the film and turns down one more connection beside it isn't refusing.
+const givesFor = 3 * time.Second
+
+// gave notes a byte, of the film or of a page that explains an error.
+func (c *silenceClock) gave(now time.Time, media bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.since = now
+	if media {
+		c.byteAt, c.refused = now, time.Time{}
 	}
 }
 
-// Refuses implements core.RefusingSource.
-func (s *httpSource) Refuses() bool {
-	at := s.f.refusedAt.Load()
-	return at != 0 && time.Since(time.Unix(0, at)) <= silenceRests
+// answered keeps whether the server's last answer was an error of its own or a refusal.
+func (c *silenceClock) answered(now time.Time, status int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case status == http.StatusOK || status == http.StatusPartialContent:
+		c.refused = time.Time{}
+	case status >= 500 || status == http.StatusTooManyRequests:
+		c.refused = now
+	}
 }
+
+func (c *silenceClock) refuses(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.refused.IsZero() && now.Sub(c.refused) <= silenceRests && now.Sub(c.byteAt) > givesFor
+}
+
+// Refuses implements core.RefusingSource.
+func (s *httpSource) Refuses() bool { return s.f.silence.refuses(time.Now()) }
 
 var _ core.RefusingSource = (*httpSource)(nil)

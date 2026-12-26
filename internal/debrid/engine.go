@@ -1109,9 +1109,8 @@ type remoteFile struct {
 	expiryRetryAt   time.Time    // suppresses renewal after failure, guarded by linkGate
 	torBoxHoldUntil time.Time    // retryable renewal failure only, guarded by linkGate
 	serverErrors    serverErrors
-	refusedAt       atomic.Int64 // the server's last answer, when it was an error; else 0
-	torBoxRenewals  int          // since the last working media response, guarded by mu
-	torBoxEdgeTried bool         // one alternate-edge probe per recovery, guarded by mu
+	torBoxRenewals  int  // since the last working media response, guarded by mu
+	torBoxEdgeTried bool // one alternate-edge probe per recovery, guarded by mu
 	hasMedia        atomic.Bool
 	linkFails       int                  // link generations that failed in a row
 	failedGen       int                  // last generation counted in linkFails (-1 = none)
@@ -3505,7 +3504,7 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			f.serverErrors.answered(try, status)
 		}
 		if err == nil {
-			f.noteAnswer(resp.StatusCode)
+			silenceFrom(ctx).answered(time.Now(), resp.StatusCode)
 		}
 		if errors.Is(err, errServerAsked) {
 			attempt-- // nothing was sent
@@ -4003,7 +4002,7 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 			if p := core.SourceProgressFrom(c); p != nil && p.Received != nil {
 				body.received = p.Received
 			}
-			body.silence = silenceFrom(c)
+			body.silence, body.media = silenceFrom(c), resp.StatusCode/100 == 2
 			resp.Body = body
 			if pluginDemand && (resp.StatusCode == http.StatusPartialContent ||
 				resp.StatusCode == http.StatusOK && start == 0 && resp.ContentLength == size && !rangeErrorDocument(resp)) {
@@ -4334,6 +4333,7 @@ type stallBody struct {
 	fired    atomic.Bool
 	received func(int)
 	silence  *silenceClock
+	media    bool // and no page that explains an error
 	ended    sync.Once
 }
 
@@ -4358,7 +4358,7 @@ func (b *stallBody) Read(p []byte) (int, error) {
 		b.received(n)
 	}
 	if n > 0 {
-		b.silence.heard(time.Now())
+		b.silence.gave(time.Now(), b.media)
 	}
 	if err != nil && b.fired.Load() {
 		err = errBodyStalled
@@ -4414,7 +4414,7 @@ func (b *pluginFirstByteBody) Read(p []byte) (int, error) {
 		b.received(n)
 	}
 	if n > 0 {
-		b.silence.heard(time.Now())
+		b.silence.gave(time.Now(), b.media)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
