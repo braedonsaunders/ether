@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // feedClient is the broad client the evidence check judges for: the default
@@ -39,6 +40,7 @@ func (s *Service) SearchEvidenceCandidate(ctx context.Context, t *core.Title, re
 	}
 	defer e.Close()
 	req, _, env := e.request(t)
+	env.filmEvidence = releases
 	search := s.withAnimeNames(ctx, s.numberedRequest(ctx, s.cachedSearchRequest(t), true), t)
 	for i, release := range releases {
 		if ctx.Err() != nil {
@@ -185,6 +187,7 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 	out := make([]core.FeedVerdict, len(rs))
 	req, sreq, env := e.request(t)
 	env.feedRejections = rejections
+	env.filmEvidence = rs
 	if len(rs) > 1 {
 		// Each release is ranked on its own below. Read what those rankings
 		// look up once for all of them, not once for each.
@@ -234,6 +237,8 @@ func (e *feedEvaluation) Close() {
 
 func volatileFeedReason(reason string) bool {
 	switch reason {
+	case releasepolicy.PostedBeforeHomeRelease: // another copy can show that it is real
+		return true
 	case "marked bad", "source recently failed health check; retrying later", errFormatTimeout.Error():
 		return true
 	}
@@ -273,6 +278,10 @@ func (e *feedEvaluation) judgeWith(ctx context.Context, req core.ResolveRequest,
 			reason = trace.Candidates[0].Reason
 		}
 		return r, reason, nil
+	}
+	if candidates[0].cinema {
+		// It plays for an owner who allows it. It doesn't show that the film is out.
+		return r, camNotAllowed, nil
 	}
 	return candidates[0].rel, "", nil
 }
@@ -322,7 +331,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 	if protocolOf(r) == core.ProtocolUsenet && s.usenetVerdicts != nil {
 		if urlKey := s.usenetVerdictURLKey(r); urlKey != "" {
 			if verdict, ok := s.usenetVerdicts.Lookup(s.now(), urlKey, "", ""); ok && !verdict.Available {
-				return core.ErrSourceUnavailable
+				return gone(core.ErrSourceUnavailable)
 			}
 		}
 	}
@@ -331,6 +340,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 		if permanentGrabFailure(err) {
 			keys := append(s.releaseContentKeys(r), r.ID)
 			s.noteFailedGrab(ctx, keys, err.Error())
+			return gone(err)
 		}
 		return err
 	}
@@ -344,7 +354,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 				if ckeys := s.releaseContentKeys(r, extraKeys...); len(ckeys) > 0 {
 					s.noteFailedGrab(ctx, ckeys, "health: unhealthy")
 				}
-				return core.ErrSourceUnavailable
+				return gone(core.ErrSourceUnavailable)
 			}
 			reusedVerdict = true
 		}
@@ -357,6 +367,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 				if ckeys := s.releaseContentKeys(r, extraKeys...); len(ckeys) > 0 {
 					s.noteFailedGrab(ctx, ckeys, err.Error())
 				}
+				return gone(err)
 			}
 			return err
 		}
@@ -365,7 +376,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 			if ckeys := s.releaseContentKeys(r, extraKeys...); len(ckeys) > 0 {
 				s.noteFailedGrab(ctx, ckeys, "health: unhealthy")
 			}
-			return core.ErrSourceUnavailable
+			return gone(core.ErrSourceUnavailable)
 		}
 		s.recordUsenetVerdict(r, payload, true, "")
 	}
@@ -373,4 +384,17 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 	s.rememberReleases(t, []core.Release{r})
 	s.setAvailability(ctx, int64(t.Key), true, s.searchTTL())
 	return nil
+}
+
+func gone(err error) error { return fmt.Errorf("%w: %w", core.ErrCopyGone, err) }
+
+// HomeCopyReal reports whether one of the releases shows that the film is out at home.
+func (s *Service) HomeCopyReal(ctx context.Context, t *core.Title, releases []core.Release) bool {
+	uses := s.filmUses(ctx, t, releases, nil, nil)
+	for i, r := range releases {
+		if releasepolicy.NamesHomeSource(r) && (uses == nil || uses[i].Use.Shows()) && releasepolicy.FitsFilm(t, r) {
+			return true
+		}
+	}
+	return false
 }

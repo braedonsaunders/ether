@@ -128,6 +128,8 @@ type Options struct {
 
 	// SavedVersionCandidates reads verified or provider-cached descriptors locally.
 	SavedVersionCandidates func(context.Context, *core.Title) []core.Release
+	// FilmCopies reads the saved copies of a film, whatever was thought of them.
+	FilmCopies func(context.Context, *core.Title) []core.Release
 
 	// PinsChanged is called when the set of torrents preferred pin upkeep
 	// checks (UpkeepHash of each pin) gains or loses a hash, after the
@@ -465,6 +467,8 @@ type Service struct {
 	pinsChanged          func()
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
+	filmCopies             func(context.Context, *core.Title) []core.Release
+	knownFilms             map[core.RatingKey]knownFilmCopies // guarded by bgMu
 
 	// relSets holds titles' release sets (release_set.go).
 	relSets releaseSetState
@@ -633,7 +637,7 @@ var _ core.Resolver = (*Service)(nil)
 // then skipped); db may be nil (state then lives in memory).
 func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config.Config, opts Options) *Service {
 	s := &Service{vault: opts.Vault, verifier: opts.Verifier, providerScope: opts.ProviderScope, deadHereKey: opts.DeadHereKey, forgetRejected: opts.ForgetRejected, releaseTitleIDs: opts.ReleaseTitleIDs, verifyTitleIDs: opts.VerifyTitleIDs, episodeNumbering: opts.EpisodeNumbering, episodeCrosswalk: opts.EpisodeCrosswalk, seasonSplits: opts.SeasonSplits, localSeasonSplit: opts.LocalSeasonSplit, episodeIdentity: opts.EpisodeIdentity, broadcastEpisodes: opts.BroadcastEpisodes, specialTitles: opts.SpecialTitles, seriesNamesake: opts.SeriesNamesake, seriesYearConflict: opts.SeriesYearConflict, animeCour: opts.AnimeCour, libProfiles: opts.LibraryProfiles, searchObserved: opts.SearchObserved, persistSearch: opts.PersistSearch, discovered: opts.Discovered, offlineLocalFile: opts.OfflineLocalFile, observed: opts.Observed, beginObservation: opts.BeginObservation, invalidated: opts.Invalidated, usenetServing: opts.UsenetServing,
-		movieTitleConflict: opts.MovieTitleConflict, beginNZBOpening: opts.BeginNZBOpening, savedVersionCandidates: opts.SavedVersionCandidates,
+		movieTitleConflict: opts.MovieTitleConflict, beginNZBOpening: opts.BeginNZBOpening, savedVersionCandidates: opts.SavedVersionCandidates, filmCopies: opts.FilmCopies,
 		indexer: indexer, health: health, db: db, releaseHealth: opts.ReleaseHealth,
 		bad: map[string]badMark{}, badContent: map[string]badMark{},
 		contentByRelease: map[string]contentLink{}, failedGrabs: map[string]failedGrabMark{},
@@ -2252,6 +2256,7 @@ type rankEnv struct {
 	exclusions             core.ReleaseExclusions
 	skipPreference         string // a preferred release this resolve already tried
 	feedRejections         map[core.RatingKey][]core.Release
+	filmEvidence           []core.Release       // other copies of the film that are known where this one is ranked alone
 	slowPlayback           *slowPlaybackHistory // read for all releases that are ranked one by one
 	rcfg                   config.Resolver
 	lang                   string
@@ -2273,6 +2278,10 @@ func (env *rankEnv) audio(profile core.QualityProfile, req core.ResolveRequest) 
 	env.wanted = wantedAudio(profile, req.User, env.lang)
 	env.accepted = acceptedAudio(profile, req.User, env.lang, req.Title)
 	env.wantedSubs = wantedSubtitles(req.User)
+}
+
+func isPinned(rel core.Release, pinID string, env rankEnv) bool {
+	return (pinID != "" && rel.ID == pinID) || (env.consolePin != nil && sameConsoleSource(rel, *env.consolePin))
 }
 
 // rankWith is rankCandidates with its environment already prepared.
@@ -2512,14 +2521,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	}
 	inputs := make([]rankInput, len(results))
 	corroborated := false
-	publication := releasepolicy.MoviePublicationFor(t, now)
 	for i, rel := range results {
 		if sreq.Type == core.TypeMovie {
 			rel = withMovieSourceIdentity(rel)
-		}
-		if reason := publication.Reject(rel); reason != "" {
-			inputs[i] = rankInput{identityReason: reason}
-			continue
 		}
 		if !env.descriptorOnly {
 			rel = s.applyVerifiedTitleIDsFor(env.keep, rel, t, sreq)
@@ -2556,6 +2560,26 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		inputs[i] = in
 		targeted[i] = rel
+	}
+	pin, hasPin := s.PinFor(t.Key)
+	ownerVouches := hasPin && !pin.byArr()
+	var uses []releasepolicy.CopyJudgement
+	if sreq.Type == core.TypeMovie {
+		fits := make([]bool, len(inputs))
+		for i, in := range inputs {
+			fits[i] = in.identityReason == "" && in.metadata.reason == "" && !in.metadata.idOnly
+		}
+		uses = s.filmUses(ctx, t, targeted, fits, env.filmEvidence)
+		for i, use := range uses {
+			reason := doubtedCopy(use)
+			// The dates can be wrong or missing, for example for a regional film.
+			// Somebody who picks exactly this copy gets it, and the owner's pin says
+			// that it is real; a grab of Radarr doesn't.
+			picked := req.Prefer == results[i].ID && !core.IsAutoVersionSelector(req.Prefer) && !core.AutomaticVersion(ctx)
+			if reason != "" && !picked && !(ownerVouches && isPinned(results[i], pinID, env)) {
+				inputs[i].identityReason = reason
+			}
+		}
 	}
 	pool := make([]core.Release, 0, len(targeted)+len(results))
 	for i, input := range inputs {
@@ -2625,17 +2649,13 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting)
 	qualityComparison := route != nil && route.qualityFallback != nil
 	autoMeasuredHeight := autoRankUsesMeasuredHeight(ctx, env, menu, req)
-	pin, hasPin := s.PinFor(t.Key)
-	ownerVouches := hasPin && !pin.byArr()
 	for ri, rel := range results {
 		if env.skipPreference != "" && rel.ID == env.skipPreference {
 			// The preference attempt already traced this release.
 			continue
 		}
-		pinned := (pinID != "" && rel.ID == pinID) || (env.consolePin != nil && sameConsoleSource(rel, *env.consolePin))
-		// The dates can be wrong or missing, for example for a regional film. The
-		// owner's pin says that this copy is real; a grab of Radarr doesn't.
-		if reason := inputs[ri].identityReason; !(pinned && ownerVouches) && (reason == releasepolicy.PostedBeforeScreening || reason == releasepolicy.PostedBeforeHomeRelease) {
+		pinned := isPinned(rel, pinID, env)
+		if reason := inputs[ri].identityReason; reason == releasepolicy.PostedBeforeHomeRelease || reason == releasepolicy.PostedBeforeScreening {
 			if trace != nil {
 				ct := pinCandidateTrace(rel)
 				ct.Rejected, ct.Reason, ct.Pinned = true, reason, pinned
@@ -3091,7 +3111,11 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		audioSearch := core.PlaybackAudioSearch(ctx)
 		sizeFit := sourceSizeFit(rel, probe, sourceMaxWidth, sourceMaxHeight)
-		cands = append(cands, candidate{sizeFit: sizeFit, autoVideo: fit, nativePlayback: native, audioEvidence: audioSearch.Evidence(rel, probe), audioWithinQuality: req.Client.Protocol == "plex" && audioSearch.HasEvidence(), media: probe, rangeFit: ct.rangeFit, hybridDV: ct.hybridDV, preferredStereo: videoPenalty == 0 && autoStereo, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst, seasonEvidence: seasonEvidence, identityWeak: identity.ambiguous(rel, t, candidateReq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, hasViewerSubtitles: hasSubs, subtitlesProbed: probed, subtitlesMissing: subtitlesMissing, trackPreference: trackPreference, audioKnownWrong: audioKnownWrong, langRank: langRank, starved: starved, bandwidth: bandwidth, playbackSlowness: slowness, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
+		behind, cinema := false, false
+		if uses != nil {
+			behind, cinema = uses[ri].Use == releasepolicy.CopyBehind, uses[ri].Use == releasepolicy.CopyCinema
+		}
+		cands = append(cands, candidate{behind: behind, cinema: cinema, sizeFit: sizeFit, autoVideo: fit, nativePlayback: native, audioEvidence: audioSearch.Evidence(rel, probe), audioWithinQuality: req.Client.Protocol == "plex" && audioSearch.HasEvidence(), media: probe, rangeFit: ct.rangeFit, hybridDV: ct.hybridDV, preferredStereo: videoPenalty == 0 && autoStereo, videoPenalty: videoPenalty, videoProbed: probed && probe.Video() != nil, audio: audio, localFirst: localFirst, seasonEvidence: seasonEvidence, identityWeak: identity.ambiguous(rel, t, candidateReq), identityConflict: namesake && identityEv == "" && episodeRegionConflict(rel, t), audioUnverified: audioUnverified, unverifiedLangs: unverifiedLangs, fallback: belowQuality, belowScore: belowScore, counted: sc.counted, policy: policyResult, rel: rel, trace: tr, verified: verified, langOK: langOK, hasViewerSubtitles: hasSubs, subtitlesProbed: probed, subtitlesMissing: subtitlesMissing, trackPreference: trackPreference, audioKnownWrong: audioKnownWrong, langRank: langRank, starved: starved, bandwidth: bandwidth, playbackSlowness: slowness, preDeliveryBandwidth: baseBandwidth, deliveryDemotion: deliveryDemotion, delivery: delivery, yearGuessed: yearGuessed, cf: cf, keys: keys})
 	}
 	// An unknown height cannot bypass a ceiling that excludes every
 	// measured option. Only matching candidates that survived the gates
@@ -3195,6 +3219,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		keepAudioFallbacksLast(ordered)
 		favorSourceSize(ordered)
 	}
+	keepLateFilmCopiesLast(ordered, pinID)
 	return ordered, clientRejected, titleRej, nil
 }
 

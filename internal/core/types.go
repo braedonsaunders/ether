@@ -229,6 +229,12 @@ type Title struct {
 	HomeVideoReleased time.Time `json:"-"`
 	// TheatricalReleaseKnown records cinema evidence, including undated screenings.
 	TheatricalReleaseKnown bool `json:"-"`
+	// CinemaReleased is the first ordinary cinema release, without premieres and
+	// limited runs.
+	CinemaReleased time.Time `json:"-"`
+	// HomeListedAt is when Ether first saw the film at a watch provider of any
+	// country.
+	HomeListedAt time.Time `json:"-"`
 	// YearSource records which date produced Year: primary, premiere,
 	// released, none, or missing. Empty means a row stored before that
 	// date was kept. Not serialized.
@@ -466,8 +472,10 @@ var (
 	ErrPlaybackContentPolicy = fmt.Errorf("blocked by content policy: %w", ErrNotFound)
 	ErrUnreleased            = errors.New("title has not been released")
 	ErrArticleMissing        = errors.New("article missing on all providers")
-	ErrArticleCorrupt        = errors.New("corrupt article or media data")
-	ErrReleaseRejected       = errors.New("release cannot be streamed")
+	// ErrCopyGone marks a finished check: this copy can't be played here.
+	ErrCopyGone        = errors.New("copy is gone")
+	ErrArticleCorrupt  = errors.New("corrupt article or media data")
+	ErrReleaseRejected = errors.New("release cannot be streamed")
 	// ErrNoUsableFile reports a structural verdict that a release contains no
 	// file usable for the request (for example, no matching audio/book file or
 	// no playable video), distinct from transient transport/article failures.

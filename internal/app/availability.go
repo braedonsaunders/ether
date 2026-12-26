@@ -237,6 +237,13 @@ func (a *App) savedVersionCandidates(ctx context.Context, t *core.Title) []core.
 	return a.availability.VersionCandidates(ctx, t)
 }
 
+func (a *App) savedFilmCopies(ctx context.Context, t *core.Title) []core.Release {
+	if a.availability == nil {
+		return nil
+	}
+	return a.availability.FilmCopies(ctx, t)
+}
+
 func (a *App) beginReleaseObservation(ctx context.Context, t *core.Title, r core.Release) func(context.Context, core.Release) error {
 	if a.availability == nil {
 		return nil

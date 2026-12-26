@@ -780,7 +780,7 @@ func (c *Catalog) readTitleFactRowsAt(ctx context.Context, now time.Time, items 
 				) t`
 			keyedParts[len(parts)] = []any{batchJSON}
 		}
-		part("h.key", "'home'", "CAST(h.checked AS TEXT)", "CAST(h.earliest_ts AS TEXT)", "CAST(h.fallback_admitted AS TEXT)", "CAST(t.released_ts AS TEXT)", "CAST(t.year AS TEXT)", "CAST(COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind BETWEEN 1 AND 4),0) AS TEXT)", "CAST("+homeVideo+" AS TEXT)", "CAST(t.primary_released_ts AS TEXT)", from, "CAST(h.theatrical AS TEXT)")
+		part("h.key", "'home'", "CAST(h.checked AS TEXT)", "CAST(h.earliest_ts AS TEXT)", "CAST(h.fallback_admitted AS TEXT)", "CAST(t.released_ts AS TEXT)", "CAST(t.year AS TEXT)", "CAST(COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind BETWEEN 1 AND 4),0) AS TEXT)", "CAST("+homeVideo+" AS TEXT)", "CAST(t.primary_released_ts AS TEXT)", from, "CAST(h.theatrical AS TEXT)||'|'||CAST(COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind=3),0) AS TEXT)||'|'||CAST(COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind="+strconv.Itoa(homeListedKind)+"),0) AS TEXT)")
 	}
 	if set&factSet(core.FactKeywords) != 0 {
 		group("'keywords'", "keyword", "catalog_keywords")
@@ -964,12 +964,15 @@ func (c *Catalog) hydrateFactBatch(ctx context.Context, items []core.Title, idx 
 			screening, _ := strconv.ParseInt(f, 10, 64)
 			homeVideo, _ := strconv.ParseInt(g, 10, 64)
 			primary, _ := strconv.ParseInt(extra, 10, 64)
+			theatrical, dates, _ := strings.Cut(cinema, "|")
+			ordinary, listed, _ := strings.Cut(dates, "|")
 			for _, i := range idx[k] {
 				if primary != 0 {
 					items[i].PrimaryReleased = time.Unix(primary, 0).UTC()
 				}
 				items[i].HomeVideoReleased = time.Time{}
-				items[i].TheatricalReleaseKnown = cinema == "1"
+				items[i].TheatricalReleaseKnown = theatrical == "1"
+				items[i].CinemaReleased, items[i].HomeListedAt = unixDate(ordinary), unixDate(listed)
 				if homeVideo != 0 {
 					items[i].HomeVideoReleased = time.Unix(homeVideo, 0).UTC()
 				}
@@ -2957,4 +2960,11 @@ func (c *Catalog) jsonHydrationKeys(args []any) (string, []any) {
 		keys[i] = core.RatingKey(key.(int64))
 	}
 	return jsonIntegerRows(c.db), []any{ratingKeyJSON(keys)}
+}
+
+func unixDate(text string) time.Time {
+	if at, _ := strconv.ParseInt(text, 10, 64); at != 0 {
+		return time.Unix(at, 0).UTC()
+	}
+	return time.Time{}
 }

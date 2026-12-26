@@ -68,6 +68,9 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			if kind != verifyCheck {
 				return s.spendUnused(ctx, "grabs", n, int64(live.Grabs))
 			}
+			if waiting, _ := ctx.Value(waitingTitleKey{}).(bool); waiting {
+				return s.spendUnused(ctx, "title_grabs", n, waitingTitleGrabs)
+			}
 			grabMu.Lock()
 			defer grabMu.Unlock()
 			if grabAdmitted {

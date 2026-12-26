@@ -173,14 +173,25 @@ func (c *Client) DiscoverTV(ctx context.Context, p DiscoverParams) (*Paged[TVSho
 // MovieDetails fetches full movie details.
 func (c *Client) MovieDetails(ctx context.Context, id int64) (*MovieDetails, error) {
 	includeLang := c.defaultImageLanguages()
-	q := values("append_to_response", "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations", "include_image_language", includeLang)
+	q := values("append_to_response", movieDetailParts, "include_image_language", includeLang)
 	var out MovieDetails
 	path := fmt.Sprintf("/movie/%d", id)
 	err := c.getJSON(ctx, path, q, &out)
+	out.noteProviders()
 	if err == nil && out.Images != nil {
 		c.seedArtworkVariants(ctx, path, includeLang, out.Images)
 	}
 	return &out, err
+}
+
+// movieDetailParts are the parts of a movie's details that come in one answer.
+const movieDetailParts = "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations,watch/providers"
+
+func (d *MovieDetails) noteProviders() {
+	if d.ReleaseDates != nil {
+		d.ReleaseDates.Listed = d.WatchProviders.listed()
+	}
+	d.WatchProviders = nil
 }
 
 // MovieReleaseDates fetches only a movie's release dates and certifications
@@ -425,10 +436,11 @@ func cloneValues(q url.Values) url.Values {
 // that must verify current release dates. They never serve a stale response.
 func (c *Client) MovieDetailsFresh(ctx context.Context, id int64) (*MovieDetails, error) {
 	includeLang := c.defaultImageLanguages()
-	q := values("append_to_response", "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations", "include_image_language", includeLang)
+	q := values("append_to_response", movieDetailParts, "include_image_language", includeLang)
 	var out MovieDetails
 	path := fmt.Sprintf("/movie/%d", id)
 	err := c.getFreshJSON(ctx, path, q, &out)
+	out.noteProviders()
 	if err == nil && out.Images != nil {
 		c.seedArtworkVariants(ctx, path, includeLang, out.Images)
 	}
