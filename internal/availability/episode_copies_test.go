@@ -757,7 +757,7 @@ func TestWhatShowedByItsDateStaysWhenAFeedIsAdded(t *testing.T) {
 func TestAFeedThatIsOffForADayChangesNothing(t *testing.T) {
 	for days, stays := range map[int]bool{1: false, 4: true} {
 		x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
-		x.series(1, "Quiet Harbour", "2026-12-11")
+		x.series(1, "Quiet Harbour", "2026-12-10") // old enough to show by its date within that day
 		x.until("2026-12-11 12:10")
 		x.want(1, 1, false, "no copy")
 		x.unfed = true
