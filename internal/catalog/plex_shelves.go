@@ -143,7 +143,11 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	// otherwise may hash it: read every browsable movie and every episode
 	// of the catalogue once per request. SQLite probes by key either way and
 	// needs the LIMIT to accept the OFFSET.
-	visible := `(EXISTS(SELECT 1 FROM catalog_titles t WHERE t.key=w.rating_key AND ` + mw + ` LIMIT 1 OFFSET 0) OR EXISTS(SELECT 1 FROM catalog_titles e CROSS JOIN catalog_titles t WHERE e.key=w.rating_key AND t.key=e.show_key AND ` + ew + ` LIMIT 1 OFFSET 0))`
+	// Pinned to the key: a connection that read the statistics while the library was
+	// still small would find each watched title through an index of its type, by
+	// reading all titles of that type.
+	byKey := c.ratingKeyPageHint()
+	visible := `(EXISTS(SELECT 1 FROM catalog_titles t` + byKey + ` WHERE t.key=w.rating_key AND ` + mw + ` LIMIT 1 OFFSET 0) OR EXISTS(SELECT 1 FROM catalog_titles e` + byKey + ` CROSS JOIN catalog_titles t` + byKey + ` WHERE e.key=w.rating_key AND t.key=e.show_key AND ` + ew + ` LIMIT 1 OFFSET 0))`
 	visibleArgs := append(append([]any{}, ma...), ea...)
 	var active string
 	var args []any
@@ -183,7 +187,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
  FROM active
 ), chosen AS MATERIALIZED (
  SELECT CASE WHEN entity<2000000000000000 OR resumable THEN rating_key ELSE (
- SELECT e.key FROM catalog_titles e` + c.indexedBy("catalog_plex_show_order") + ` CROSS JOIN catalog_titles t WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
+ SELECT e.key FROM catalog_titles e` + c.indexedBy("catalog_plex_show_order") + ` CROSS JOIN catalog_titles t` + byKey + ` WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
  AND (e.release_known=0 OR e.released_ts<=?)
  AND NOT EXISTS(SELECT 1 FROM state_watch watched WHERE watched.user_id=? AND watched.rating_key=e.key AND ` + continueFinishedSQL("watched") + `)
  AND /*nextVisible*/ ORDER BY e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest
@@ -205,17 +209,17 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 		// probed by key only for rows outside the window.
 		head += `, windowed AS MATERIALIZED (
  SELECT chosen.* FROM chosen WHERE chosen.latest>=? OR chosen.latest<=0
- OR EXISTS(SELECT 1 FROM catalog_titles p WHERE p.key=chosen.key AND p.type='episode' AND p.episode=1 AND p.season>1 AND p.released_ts>=? LIMIT 1 OFFSET 0)
+ OR EXISTS(SELECT 1 FROM catalog_titles p` + byKey + ` WHERE p.key=chosen.key AND p.type='episode' AND p.episode=1 AND p.season>1 AND p.released_ts>=? LIMIT 1 OFFSET 0)
 )`
 		args = append(args, since.UnixNano(), since.Unix())
 		deck = "windowed"
 	}
 	if !episodesOnly && f.Type != core.TypeEpisode {
-		branches = append(branches, `SELECT `+deck+`.key,`+deck+`.stamp,`+deck+`.updated FROM `+deck+` CROSS JOIN catalog_titles t WHERE t.key=`+deck+`.key AND `+mw)
+		branches = append(branches, `SELECT `+deck+`.key,`+deck+`.stamp,`+deck+`.updated FROM `+deck+` CROSS JOIN catalog_titles t`+byKey+` WHERE t.key=`+deck+`.key AND `+mw)
 		args = append(args, ma...)
 	}
 	if f.Type != core.TypeMovie {
-		branches = append(branches, `SELECT `+deck+`.key,`+deck+`.stamp,`+deck+`.updated FROM `+deck+` CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t WHERE e.key=`+deck+`.key AND t.key=e.show_key AND e.type='episode' AND `+ew)
+		branches = append(branches, `SELECT `+deck+`.key,`+deck+`.stamp,`+deck+`.updated FROM `+deck+` CROSS JOIN catalog_titles e`+byKey+` CROSS JOIN catalog_titles t`+byKey+` WHERE e.key=`+deck+`.key AND t.key=e.show_key AND e.type='episode' AND `+ew)
 		args = append(args, ea...)
 	}
 	prefix := head + `, qualified AS (` + strings.Join(branches, ` UNION ALL `) + `) `
