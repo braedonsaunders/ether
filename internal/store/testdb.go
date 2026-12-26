@@ -362,8 +362,11 @@ func openTestPostgres(ctx context.Context, cfg *pgx.ConnConfig, dropped func() e
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
-	release := schemaWork.migration()
-	err := preparePostgres(ctx, db, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+	release, err := schemaWork.migration(ctx, cfg)
+	if err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	err = preparePostgres(ctx, db, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
 	release()
 	if err != nil {
 		return nil, errors.Join(err, db.Close())
@@ -372,15 +375,20 @@ func openTestPostgres(ctx context.Context, cfg *pgx.ConnConfig, dropped func() e
 	return db, nil
 }
 
-// Fresh migrations hold their DDL locks until commit, and DROP SCHEMA CASCADE
-// locks the entire fixture. Budget both against the same shared lock table:
-// allow two migrations or one exclusive drop in this test process.
-const schemaMigrationSlots = 2
+// A PostgreSQL server has one lock table for all its sessions, with room for some 14000
+// locks as it comes. Setting up a test's schema holds up to 3600 at once, and dropping a
+// whole schema in one statement took 9500. Test programs of several packages run beside each
+// other on one server, so the budget is the server's: two set-ups at a time, and a drop goes
+// in small parts (dropTestSchema).
+const (
+	schemaMigrationSlots = 2
+	schemaSlotKey        = 0x6574687273657400 // advisory lock of the first slot
+)
 
 var schemaWork schemaSlots
 
-// schemaSlots is that budget. Each slot is a mutex, not a channel-based
-// semaphore: a test inside a synctest bubble opens and drops its fixture
+// schemaSlots is this program's part of that budget. Each slot is a mutex, not a
+// channel-based semaphore: a test inside a synctest bubble opens and drops its fixture
 // inside the bubble, and waiting there on a channel made in the bubble is
 // durably blocked, so waiting for another test's migration or drop (which
 // the bubble cannot see) would read as a deadlock of the bubble. A goroutine
@@ -388,53 +396,106 @@ var schemaWork schemaSlots
 type schemaSlots struct {
 	slot [schemaMigrationSlots]sync.Mutex
 	next atomic.Uint32
+	drop sync.Mutex
 }
 
-// migration takes one slot, a free one if there is one.
-func (s *schemaSlots) migration() (release func()) {
+// migration takes one slot, a free one if there is one, here and on the server.
+func (s *schemaSlots) migration(ctx context.Context, cfg *pgx.ConnConfig) (release func(), err error) {
+	mine := s.free()
+	if mine == nil {
+		mine = &s.slot[s.next.Add(1)%schemaMigrationSlots]
+		mine.Lock()
+	}
+	server, err := serverSchemaSlot(ctx, cfg)
+	if err != nil {
+		mine.Unlock()
+		return nil, err
+	}
+	return func() { server(); mine.Unlock() }, nil
+}
+
+func (s *schemaSlots) free() *sync.Mutex {
 	for i := range s.slot {
 		if s.slot[i].TryLock() {
-			return s.slot[i].Unlock
+			return &s.slot[i]
 		}
 	}
-	i := int(s.next.Add(1) % schemaMigrationSlots)
-	s.slot[i].Lock()
-	return s.slot[i].Unlock
+	return nil
 }
 
-// exclusive takes every slot, always in the same order, so drops queue
-// behind one another and a queued drop holds back new migrations.
-func (s *schemaSlots) exclusive() (release func()) {
-	for i := range s.slot {
-		s.slot[i].Lock()
+// serverSchemaSlot takes a slot that no other test program on the server has. It belongs to
+// the database of TestPostgresEnv, also for a test with one of its own, and ends with its
+// connection. It asks again and again instead of waiting for the lock: some tests look for
+// sessions that wait for an advisory lock. The server does the sleeping, so that the clock
+// of a synctest bubble stands still.
+func serverSchemaSlot(ctx context.Context, cfg *pgx.ConnConfig) (release func(), err error) {
+	if shared, err := pgx.ParseConfig(os.Getenv(TestPostgresEnv)); err == nil && shared.Host == cfg.Host && shared.Port == cfg.Port {
+		cfg = shared
 	}
-	return func() {
-		for i := range s.slot {
-			s.slot[i].Unlock()
+	conn, err := pgx.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		return nil, err
+	}
+	release = func() { _ = conn.Close(context.Background()) }
+	for {
+		for i := range int64(schemaMigrationSlots) {
+			var got bool
+			if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, schemaSlotKey+i).Scan(&got); err != nil {
+				release()
+				return nil, fmt.Errorf("store: wait to set up a test schema: %w", err)
+			}
+			if got {
+				return release, nil
+			}
+		}
+		if _, err := conn.Exec(ctx, `SELECT pg_sleep(0.05)`); err != nil {
+			release()
+			return nil, fmt.Errorf("store: wait to set up a test schema: %w", err)
 		}
 	}
 }
+
+// dropTablesInParts drops a schema's tables, a few in each transaction.
+const dropTablesInParts = `DO $$ DECLARE part text; BEGIN
+ LOOP
+  SELECT string_agg(format('%%I.%%I', n.nspname, c.relname), ',') INTO part FROM (
+   SELECT relname, relnamespace FROM pg_class WHERE relkind IN ('r','p') AND relnamespace=to_regnamespace(%s) ORDER BY oid DESC LIMIT 20
+  ) c JOIN pg_namespace n ON n.oid=c.relnamespace;
+  EXIT WHEN part IS NULL;
+  EXECUTE 'DROP TABLE IF EXISTS ' || part || ' CASCADE';
+  COMMIT;
+ END LOOP;
+END $$`
 
 func dropTestSchema(ctx context.Context, cfg *pgx.ConnConfig, schema string) error {
 	// Queue outside the DDL timeout so a burst of test cleanups still drops
-	// every schema. A queued drop also stops new migrations from barging in.
+	// every schema.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	defer schemaWork.exclusive()()
-	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	schemaWork.drop.Lock()
+	defer schemaWork.drop.Unlock()
+	dctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	return adminExec(dctx, cfg, `SET lock_timeout = '5s'; DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
+	name := pgx.Identifier{schema}.Sanitize()
+	return adminExec(dctx, cfg, `SET lock_timeout = '5s'`,
+		fmt.Sprintf(dropTablesInParts, "'"+strings.ReplaceAll(name, "'", "''")+"'"),
+		`DROP SCHEMA IF EXISTS `+name+` CASCADE`)
 }
 
-func adminExec(ctx context.Context, cfg *pgx.ConnConfig, sql string) error {
+// adminExec runs statements one after the other on a connection of their own.
+func adminExec(ctx context.Context, cfg *pgx.ConnConfig, statements ...string) error {
 	conn, err := pgx.ConnectConfig(ctx, cfg.Copy())
 	if err != nil {
 		return err
 	}
 	defer conn.Close(context.Background())
-	_, err = conn.Exec(ctx, sql)
-	return err
+	for _, statement := range statements {
+		if _, err := conn.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sweepTestSchemas drops throwaway schemas older than two hours.
