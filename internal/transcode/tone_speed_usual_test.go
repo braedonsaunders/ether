@@ -148,7 +148,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		}
 		s.syncing.set(true)
 		s.load.set(100)
-		s.took.set(2*time.Second)
+		s.took.set(2 * time.Second)
 		pass(s, 2*time.Minute)
 		want(t, s, 6, 6)
 		if n, _ := stored(); speed() != 1.5 || n != 0 {
@@ -158,7 +158,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		// speed. It holds until the true one is known, also when that is broken off.
 		s.syncing.set(false)
 		s.load.set(0)
-		s.took.set(4*time.Second)
+		s.took.set(4 * time.Second)
 		pass(s, 2*time.Second)
 		opened := s.PlayStarts()
 		pass(s, 2*time.Second)
@@ -180,7 +180,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 		// What a film asked for is measured in the first moment without viewers.
 		key := vaapiSpeedKey{vaapiToneKey: vaapiToneKey{source: rangeHLG, encoder: "h264_vaapi"}, input: 2160, output: 720}
 		s.syncing.set(true)
-		s.took.set(4*time.Second)
+		s.took.set(4 * time.Second)
 		s.cache.demand(key)
 		pass(s, time.Minute)
 		if result, ok := s.cache.measured(key); !ok || result.cpu != 0.75 {
@@ -201,7 +201,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 	})
 	run("the first catalogue sync ends during a slow measurement", func(t *testing.T, s *server) {
 		s.syncing.set(true)
-		s.took.set(4*time.Second)
+		s.took.set(4 * time.Second)
 		pass(s, 2*time.Second)
 		want(t, s, 0, 1)
 		s.syncing.set(false)
@@ -214,7 +214,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 	})
 	run("a slow answer beside the first catalogue sync", func(t *testing.T, s *server) {
 		s.syncing.set(true)
-		s.took.set(4*time.Second)
+		s.took.set(4 * time.Second)
 		pass(s, 5*time.Minute)
 		want(t, s, 0, 2) // says nothing about the card
 		s.syncing.set(false)
@@ -224,7 +224,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 	})
 	run("a slow server is known as one after the sync", func(t *testing.T, s *server) {
 		s.syncing.set(true)
-		s.took.set(4*time.Second)
+		s.took.set(4 * time.Second)
 		pass(s, 5*time.Minute)
 		s.syncing.set(false)
 		pass(s, 5*time.Minute)
@@ -246,7 +246,7 @@ func TestUsualToneSpeedNeedsNoPlay(t *testing.T) {
 	})
 	run("beside other programs", func(t *testing.T, s *server) {
 		s.load.set(90)
-		s.took.set(4*time.Second)
+		s.took.set(4 * time.Second)
 		pass(s, (usualWaitsMost-1)*time.Second)
 		want(t, s, 0, 0)
 		pass(s, 5*time.Minute) // too slow, which says nothing beside other work
