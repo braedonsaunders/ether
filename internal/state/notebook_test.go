@@ -729,14 +729,17 @@ func TestClearedHistoryKeepsWhatCameAfterIt(t *testing.T) {
 	if err := n.s.RateExact(ctx, 1, both, 7); err != nil {
 		t.Fatal(err)
 	}
-	cleared := make(chan error, 1)
-	go func() { cleared <- n.s.ClearWatchHistory(ctx, 1, nil) }()
+	// Twice: the second one is not over when the first is.
+	cleared := make(chan error, 2)
 	p := n.s.pending
-	for held := false; !held; {
-		time.Sleep(time.Millisecond)
-		p.mu.Lock()
-		_, held = p.held[1]
-		p.mu.Unlock()
+	for asked := 1; asked <= 2; asked++ {
+		go func() { cleared <- n.s.ClearWatchHistory(ctx, 1, nil) }()
+		for held := 0; held < asked; {
+			time.Sleep(time.Millisecond)
+			p.mu.Lock()
+			held = len(p.held[1])
+			p.mu.Unlock()
+		}
 	}
 	for _, film := range []core.RatingKey{both, after} {
 		if err := n.s.Scrobble(ctx, 1, film); err != nil {
@@ -746,11 +749,26 @@ func TestClearedHistoryKeepsWhatCameAfterIt(t *testing.T) {
 			t.Errorf("refused beside it: %v", err)
 		}
 	}
+	n.written()
+	p.mu.Lock()
+	number := p.entries[progressKey{user: 1, key: after}].seq
+	p.mu.Unlock()
+	// The server is told to stop while they wait.
+	stopped := make(chan error, 1)
+	go func() { stopped <- p.close(context.WithoutCancel(ctx)) }()
+	<-p.stop
+	if w := p.snapshot(1, []core.RatingKey{after})[after]; w.seq != number || w.note != noteWritten {
+		t.Errorf("what is only newer has another line: %d, %d", w.seq, number)
+	}
 	release()
-	if err := <-cleared; err != nil {
+	for range 2 {
+		if err := <-cleared; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-stopped; err != nil {
 		t.Fatal(err)
 	}
-	n.idle()
 	stored := n.rows()
 	status, err := n.s.GetMany(ctx, 1, []core.RatingKey{before, both, after})
 	if err != nil || status[before].ViewCount != 0 || status[both].ViewCount != 1 || status[both].UserRating != 7 || status[after].ViewCount != 1 {

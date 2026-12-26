@@ -67,7 +67,7 @@ type pendingWrites struct {
 	mu      sync.Mutex
 	entries map[progressKey]pendingWrite
 	turns   map[progressKey]chan struct{} // whose own kinds are being written directly
-	held    map[int64]time.Time           // viewers of whom nothing newer is written for now
+	held    map[int64][]time.Time         // viewers of whom nothing newer than one of these is written for now
 	mark    notebookMark                  // the last the database has
 	book    atomic.Pointer[notebook]
 	work    lifecycle.Activity
@@ -327,7 +327,7 @@ func (p *pendingWrites) oldest(n int) (keys []progressKey, writes []pendingWrite
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for k, w := range p.entries {
-		if held, ok := p.held[k.user]; ok && k.own == "" && w.progress.at.After(held) {
+		if k.own == "" && slices.ContainsFunc(p.held[k.user], w.progress.at.After) {
 			continue
 		}
 		if k.own != watchRestoreDismissed || p.s.restoreDismissed.Load() != nil {
@@ -343,16 +343,22 @@ func (p *pendingWrites) oldest(n int) (keys []progressKey, writes []pendingWrite
 }
 
 // holdBack keeps what a viewer watches after at from being written until it is released.
+// A stop waits for that, too (close).
 func (p *pendingWrites) holdBack(user int64, at time.Time) (release func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.held == nil {
-		p.held = make(map[int64]time.Time)
+		p.held = make(map[int64][]time.Time)
 	}
-	p.held[user] = at
+	p.held[user] = append(p.held[user], at)
 	return func() {
 		p.mu.Lock()
-		delete(p.held, user)
+		if i := slices.Index(p.held[user], at); i >= 0 {
+			p.held[user] = slices.Delete(p.held[user], i, i+1)
+		}
+		if len(p.held[user]) == 0 {
+			delete(p.held, user)
+		}
 		p.mu.Unlock()
 		p.signal()
 	}
@@ -368,7 +374,8 @@ func (p *pendingWrites) forgetWatched(ctx context.Context, tx *sql.Tx, user int6
 	var writes []pendingWrite
 	p.mu.Lock()
 	for k, w := range p.entries {
-		if k.user == user && k.own == "" {
+		// What is only newer stays as it is, also in the notebook.
+		if k.user == user && k.own == "" && len(watchActions(&w.progress, at)) < len(watchActions(&w.progress, time.Time{})) {
 			keys, writes = append(keys, k), append(writes, w)
 		}
 	}
@@ -633,6 +640,19 @@ func (p *pendingWrites) close(ctx context.Context) error {
 	}
 	for {
 		keys, writes := p.oldest(pendingTogether)
+		p.mu.Lock()
+		held := len(p.held) != 0 && len(p.entries) != 0
+		p.mu.Unlock()
+		if len(keys) == 0 && held {
+			// A history is being cleared: what came after it is written after it.
+			select {
+			case <-p.wake:
+				continue
+			case <-ctx.Done():
+				p.s.log.Warn("state: pending watch writes could not be flushed", "err", ctx.Err())
+				return ctx.Err()
+			}
+		}
 		if len(keys) == 0 {
 			if err := p.settleRest(ctx); err != nil {
 				p.s.log.Debug("state: notebook: its lines stay", "err", err)
