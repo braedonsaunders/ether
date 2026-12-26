@@ -462,6 +462,7 @@ func (i *instance) writeProgrammePages(w http.ResponseWriter, r *http.Request, v
 	readOffset, readLimit := offset, limit
 	if reorder {
 		readOffset, readLimit = 0, -1
+		q.All = true
 	}
 	rows, total, err := i.readProgrammePages(r, viewer, q, readOffset, readLimit, count, mediaBrowserGuidePageSize)
 	if err != nil {

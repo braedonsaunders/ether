@@ -116,6 +116,11 @@ func TestFrontendLiveTVUsesViewerPolicy(t *testing.T) {
 	if err != nil || len(first.Items) != 1 || !first.More || first.Snapshot == "" {
 		t.Fatal("missing guide continuation", first, err)
 	}
+	every := paged
+	every.All = true
+	if all, err := facade.GuidePage(ctx, owner, every); err != nil || len(all.Items) != first.Total || all.Total != first.Total || all.More || first.Total < 2 {
+		t.Fatal("not every match at once", all, first.Total, err)
+	}
 	paged.Offset, paged.Snapshot = 1, first.Snapshot
 	second, err := facade.GuidePage(ctx, owner, paged)
 	if err != nil || len(second.Items) != 1 || second.Items[0].ID == first.Items[0].ID {

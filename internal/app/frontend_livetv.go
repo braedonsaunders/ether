@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -274,7 +275,7 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 	finishEPG := frontend.MeasureSearch(ctx, "epg")
 	const seekPrefix = "provider:"
 	seekSnapshot := strings.HasPrefix(pageQuery.Snapshot, seekPrefix)
-	seek := paged && pageQuery.Seek && !pageQuery.CountOnly && len(q.Channels) > 0 && (pageQuery.Snapshot == "" || seekSnapshot)
+	seek := paged && pageQuery.Seek && !pageQuery.All && !pageQuery.CountOnly && len(q.Channels) > 0 && (pageQuery.Snapshot == "" || seekSnapshot)
 	var guideRevision string
 	if seek {
 		guideRevision, err = s.app.livetv.GuideRevision(ctx, viewer)
@@ -305,6 +306,9 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 	limit := q.Limit
 	if limit == 0 {
 		limit = maxLiveProgrammes
+	}
+	if pageQuery.All {
+		limit, pageQuery.Offset, pageQuery.Snapshot = math.MaxInt, 0, ""
 	}
 	if !paged {
 		var programmes []livetv.Programme
@@ -377,7 +381,7 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 	if pageQuery.Snapshot != "" {
 		countLimit = 0
 	}
-	standalone := stopAtLimit || countLimit > 0
+	standalone := stopAtLimit || countLimit > 0 || pageQuery.All
 	if !standalone && !seek {
 		if err := encoder.Encode([]any{q.From.UTC(), q.Until.UTC(), q.Channels, filter}); err != nil {
 			return frontend.LiveGuidePage{}, err
