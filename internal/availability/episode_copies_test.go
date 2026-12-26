@@ -219,6 +219,26 @@ func TestAPackShowsNoEpisodeThatIsStillToCome(t *testing.T) {
 	}
 }
 
+// Without a date and without a posting time a copy that names nobody counts from the
+// moment the server first saw it, or its episode would never show.
+func TestAnEpisodeWithoutAnyDateShowsAWeekAfterItsCopyCame(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	x.series(1, "Dateless Reef", "")
+	x.post("Dateless Reef S02E01 1080p WEB h264")
+	x.posts[0].PubDate = time.Time{}
+	x.until("2026-12-11 12:10")
+	for hours := 12; hours <= 7*24+36; hours += 12 {
+		x.now = x.at("2026-12-11 12:00").Add(time.Duration(hours) * time.Hour)
+		if err := x.svc.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if hours < 7*24 {
+			x.want(1, 1, false, "nobody can say yet that it is out")
+		}
+	}
+	x.want(1, 1, true, "a week after its copy came")
+}
+
 // Earlier versions kept such a copy but tied it to nothing, because the listed day
 // was still to come.
 func TestCopiesDroppedByEarlierVersionsAreFoundAgain(t *testing.T) {
@@ -495,6 +515,21 @@ func TestAWaitingEpisodeIsNotCountedAndABegunOneStays(t *testing.T) {
 		if a, b := len(x.svc.FilterDiscovery(seen, []core.Title{*episode})), len(x.svc.FilterDiscoveryCurrent(seen, []core.Title{*episode})); a != step.want || b != step.want {
 			t.Errorf("%s after viewer 8 has begun it: %d in the page and %d in the last check, want %d", step.after, a, b, step.want)
 		}
+	}
+	// A position counts at once, and stays when it is stored while the list is remembered.
+	fourth := core.WithCatalogViewer(ctx, &core.User{ID: 4})
+	begunNow := func() int { return len(x.svc.FilterDiscoveryCurrent(fourth, []core.Title{*episode})) }
+	if got := begunNow(); got != 0 {
+		t.Errorf("viewer 4 has begun nothing and sees %d", got)
+	}
+	x.svc.d.PendingWatch = func(int64) []core.RatingKey { return []core.RatingKey{waiting, core.EpisodeKey(1, 2, 1)} }
+	if got := begunNow(); got != 1 {
+		t.Errorf("viewer 4 has begun it a moment ago and sees %d", got)
+	}
+	begin(4, x.now)
+	x.svc.d.PendingWatch = nil
+	if got := begunNow(); got != 1 {
+		t.Errorf("the position of viewer 4 is stored and they see %d", got)
 	}
 	if _, err := x.svc.db.ExecContext(ctx, `DELETE FROM state_watch WHERE user_id=8`); err != nil {
 		t.Fatal(err)

@@ -317,3 +317,13 @@ func missingCopyRest(q queued, r core.Release, now time.Time) time.Duration {
 	}
 	return min(time.Hour<<min(2*looks, 5), 24*time.Hour)
 }
+
+// seenCopy is the copy as it is judged. For an episode without any date the age of the
+// copy alone tells that it is out, and one without a posting time counts from when this
+// server first saw it. Otherwise its episode would never show.
+func seenCopy(t *core.Title, r core.Release, q queued) core.Release {
+	if t.Type == core.TypeEpisode && t.Released.IsZero() && t.EpisodeAirDate.IsZero() && releasepolicy.PostedAt(r).IsZero() {
+		r.PubDate = time.Unix(q.firstSeen, 0)
+	}
+	return r
+}

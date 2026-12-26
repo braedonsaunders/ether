@@ -64,3 +64,17 @@ func TestAStoredSplitPlaysAtTheFirstPress(t *testing.T) {
 		t.Fatalf("the first press: %+v, %v", res, err)
 	}
 }
+
+// Nobody can say whether an episode without any date is out. Whoever presses Play gets
+// the copy that is there.
+func TestAnEpisodeWithoutAnyDatePlaysItsUnnamedCopy(t *testing.T) {
+	const unnamed = "Night Harbor S01E02 1080p WEB h264"
+	svc := New(&splitIndexer{episode: []string{unnamed}}, fakeHealth{}, nil, testCfg(), Options{})
+	defer svc.Close()
+	title := &core.Title{Key: core.EpisodeKey(4242, 1, 2), Type: core.TypeEpisode, Title: "Folge", ShowTitle: "Night Harbor", ShowKey: core.ShowKey(4242),
+		ShowIDs: core.IDs{TMDB: 4242}, ShowYear: 2024, Season: 1, Episode: 2, Language: "en"}
+	res, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: title, Client: webCaps()})
+	if err != nil || res.Release.Name != unnamed {
+		t.Fatalf("plays %+v, %v", res, err)
+	}
+}

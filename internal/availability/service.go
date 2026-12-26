@@ -76,6 +76,8 @@ type Deps struct {
 	PackFiles     func(context.Context, core.Release) (func(*core.ReleaseTarget) bool, bool)
 	// OpenFolders lists the libraries of own folders that every viewer may see.
 	OpenFolders func(context.Context) ([]core.LibraryID, error)
+	// PendingWatch lists the titles of a viewer whose last position isn't stored yet.
+	PendingWatch func(userID int64) []core.RatingKey
 	// Search reads cached releases for season detail evidence.
 	Search           func(context.Context, core.SearchRequest) ([]core.Release, error)
 	Active           func() bool
@@ -1090,7 +1092,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			// Recovery has no allowance for new title metadata lookups.
 			judgeCtx = core.WithLocalResponse(parent)
 		}
-		accepted, reason, e := s.d.Validator.FeedCandidate(judgeCtx, t, r)
+		accepted, reason, e := s.d.Validator.FeedCandidate(judgeCtx, t, seenCopy(t, r, q))
 		if e != nil && parent.Err() == nil {
 			// One title that can't be judged now doesn't hold up the others.
 			if err := s.deferObservation(parent, q, policy, now+600); err != nil {
@@ -1102,7 +1104,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			return false, e
 		}
 		if reason != "" {
-			_, e = s.completeObservation(parent, q, "policy", reason, "", policy, 0, s.askAgainAt(parent, t, r, reason, nowTime).Unix(), 0)
+			_, e = s.completeObservation(parent, q, "policy", reason, "", policy, 0, s.askAgainAt(parent, t, seenCopy(t, r, q), reason, nowTime).Unix(), 0)
 			if e != nil {
 				return false, e
 			}
@@ -1296,7 +1298,9 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		if protocol == core.ProtocolHTTP {
 			r.Protocol = protocol
 		}
-		r, reason, e := s.d.Validator.FeedCandidate(parent, t, r)
+		posted := r.PubDate
+		r, reason, e := s.d.Validator.FeedCandidate(parent, t, seenCopy(t, r, q))
+		r.PubDate = posted
 		var state string
 		attempts := 1
 		verified := int64(0)
@@ -1307,7 +1311,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		}
 		if reason != "" {
 			state = "policy"
-			retry = s.askAgainAt(parent, t, r, reason, s.now()).Unix()
+			retry = s.askAgainAt(parent, t, seenCopy(t, r, q), reason, s.now()).Unix()
 			retryWithoutGate = true
 		} else {
 			metered := protocol != core.ProtocolHTTP
