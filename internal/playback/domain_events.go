@@ -431,9 +431,12 @@ func (m *Manager) emitSourceFailover(s *session, from, to *generation, down bool
 // stallReport is what lay ready beyond pos and how fast the device took the original
 // file, the only delivery whose writes are measured.
 func (m *Manager) stallReport(s *session, snap *core.PlaySession, pos time.Duration) (r events.PlaybackStallReport) {
-	ready := *snap
-	m.addBuffered(&ready)
-	r.ReadyMS = max(0, (ready.BufferedUntil - pos).Milliseconds())
+	ready, at := *snap, pos.Milliseconds()
+	ready.ViewOffset = &at
+	measured := m.addBuffered(&ready)
+	if n := max(0, (ready.BufferedUntil - pos).Milliseconds()); n > 0 || measured {
+		r.ReadyMS = &n
+	}
 	s.speedMu.Lock()
 	r.SentKbps = int64(s.clientWrites.evidence(m.now(), 0).bps * 8 / 1000)
 	s.speedMu.Unlock()

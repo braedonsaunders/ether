@@ -235,8 +235,17 @@ func TestPlaybackEmitsAllDomainEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := stallP.Report; r.ReadyMS < 59_000 || r.ReadyMS > 60_000 || r.SentKbps != 45_000 {
-		t.Fatalf("pause with %d ms ready and %d kbps to the device, want 60000 and 45000", r.ReadyMS, r.SentKbps)
+	if r := stallP.Report; r.ReadyMS == nil || *r.ReadyMS < 59_000 || *r.ReadyMS > 60_000 || r.SentKbps != 45_000 {
+		t.Fatalf("pause with %v ms ready and %d kbps to the device, want 60000 and 45000", r.ReadyMS, r.SentKbps)
+	}
+	// Nothing ready is said only by a source that has looked.
+	for _, looked := range []bool{true, false} {
+		copy.src = playheadSource{bufferedSource{MediaSource: original}, func(string, int64) (int64, bool) { return 0, looked }}
+		snap := playing.snapshot(h.clock.Now())
+		snap.Info.Keyframes = []core.KeyframePoint{{Offset: snap.Info.Size / 2, Time: snap.Info.Duration / 2}}
+		if r := m.stallReport(playing, snap, 96*time.Second); (r.ReadyMS != nil) != looked || looked && *r.ReadyMS != 0 {
+			t.Fatalf("looked %v: ready %v", looked, r.ReadyMS)
+		}
 	}
 	copy.src = original
 

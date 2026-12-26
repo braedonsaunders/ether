@@ -271,39 +271,50 @@ func TestRecoveryResolvesAndComebackReopens(t *testing.T) {
 	}
 }
 
-// The advice follows where the device is: a slow connection to it explains a
-// remote viewer's pauses, not those of a device beside the server.
-// The figures of a pause go into the exported problem.
+// The figures of a pause go into the exported problem. Nothing ready is a 0, what is
+// not known is left out.
 func TestExportedPauseSaysWhatLayReady(t *testing.T) {
-	s, c := newTestService(t, Options{})
-	stall := events.PlaybackStreamStalledPayload{SessionID: "s1", StallCount: 1, Report: events.PlaybackStallReport{ReadyMS: 60_000, SentKbps: 45_000, SourceProtocol: "usenet"}}
-	stall.Client = events.PlaybackClientContext{ID: "tv", Name: "Living Room"}
-	for range 3 {
-		c.t = c.t.Add(time.Minute)
-		s.HandleEvent(t.Context(), envelope(t, events.EventPlaybackStreamStalled, c.t, stall))
-	}
-	page, err := s.List(t.Context(), Query{})
-	if err != nil || len(page.Items) != 1 {
-		t.Fatalf("page %+v, %v", page, err)
-	}
-	var file bytes.Buffer
-	if err := s.WriteBundle(t.Context(), page.Items[0].ID, &file); err != nil {
-		t.Fatal(err)
-	}
-	z, err := zip.NewReader(bytes.NewReader(file.Bytes()), int64(file.Len()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := z.Open("timeline.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text, err := io.ReadAll(r)
-	if err != nil || !strings.Contains(string(text), "report.readyMs=60000 report.sentKbps=45000 report.sourceProtocol=usenet") {
-		t.Fatalf("%v\n%s", err, text)
+	ms := func(n int64) *int64 { return &n }
+	for _, tc := range []struct {
+		ready *int64
+		want  string
+	}{
+		{ms(60_000), "report.readyMs=60000 report.sentKbps=45000 report.sourceProtocol=usenet"},
+		{ms(0), "report.readyMs=0 report.sentKbps=45000 report.sourceProtocol=usenet"},
+		{nil, "positionMs=1000 report.sentKbps=45000 report.sourceProtocol=usenet"},
+	} {
+		s, c := newTestService(t, Options{})
+		stall := events.PlaybackStreamStalledPayload{SessionID: "s1", StallCount: 1, PositionMS: 1000, Report: events.PlaybackStallReport{ReadyMS: tc.ready, SentKbps: 45_000, SourceProtocol: "usenet"}}
+		stall.Client = events.PlaybackClientContext{ID: "tv", Name: "Living Room"}
+		for range 3 {
+			c.t = c.t.Add(time.Minute)
+			s.HandleEvent(t.Context(), envelope(t, events.EventPlaybackStreamStalled, c.t, stall))
+		}
+		page, err := s.List(t.Context(), Query{})
+		if err != nil || len(page.Items) != 1 {
+			t.Fatalf("page %+v, %v", page, err)
+		}
+		var file bytes.Buffer
+		if err := s.WriteBundle(t.Context(), page.Items[0].ID, &file); err != nil {
+			t.Fatal(err)
+		}
+		z, err := zip.NewReader(bytes.NewReader(file.Bytes()), int64(file.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := z.Open("timeline.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, err := io.ReadAll(r)
+		if err != nil || !strings.Contains(string(text), tc.want) {
+			t.Fatalf("want %q, %v\n%s", tc.want, err, text)
+		}
 	}
 }
 
+// The advice follows where the device is: a slow connection to it explains a
+// remote viewer's pauses, not those of a device beside the server.
 func TestStallAdviceFollowsTheDevicesNetwork(t *testing.T) {
 	ctx := context.Background()
 	s, c := newTestService(t, Options{})

@@ -200,6 +200,9 @@ var rules = map[string]rule{
 			Detail:    p.detail("stallCount", "bufferMs", "positionMs", "stream.delivery", "stream.bitrateKbps", "network.location", "report.readyMs", "report.sentKbps", "report.sourceProtocol"),
 			Facts:     map[string]string{"network": p.str("network.location")},
 			Correlate: []string{p.str("sessionId"), p.str("playId")}}
+		if p.str("report.readyMs") == "0" {
+			o.Detail["report.readyMs"] = "0" // nothing lay ready; unlike not known
+		}
 		o.Text = fmt.Sprintf("%s paused to buffer during %s", o.Subject.Name, titleName(o.Title))
 		return o, true
 	}},
