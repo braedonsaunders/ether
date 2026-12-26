@@ -52,3 +52,7 @@ END;
 
 CREATE INDEX catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);
 DROP INDEX catalog_person_title_rank_top;
+CREATE VIEW catalog_search_titles AS
+	SELECT t.*, t.key AS canonical_key FROM catalog_titles t;
+CREATE VIEW catalog_search_credits AS
+	SELECT r.person_tmdb,r.type,r.popularity,r.key AS canonical_key FROM catalog_person_title_rank r;

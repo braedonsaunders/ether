@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -18,10 +17,10 @@ import (
 //
 // This version neither knows the steps that built it nor claims to have done them, so an
 // earlier one that opens a database without it builds it all. And it goes as a whole: on
-// SQLite after the server listens, its indexes first, and then in one transaction the
-// triggers that keep it, its tables and the records of its steps. An earlier version that
-// opens the database in between finds a complete thing without some indexes, which it
-// makes again. Every start looks whether there is something to take out.
+// SQLite after the server listens, in one transaction the triggers that keep it, its
+// tables with their indexes and the records of its steps. The tables and indexes only get
+// other names in it, so it is short whatever their size. What is slow comes after it, on
+// what no version knows any more. Every start looks whether there is something to take out.
 type Retired struct {
 	Tables []string
 	// Steps built it: whole components, or single steps as "component/version".
@@ -33,10 +32,7 @@ type Retired struct {
 	// trigger that names a table goes by itself.
 	SQLite, Postgres string
 	// AtOnce is for triggers that this version can't run, because they call functions it
-	// no longer has. On SQLite they and the records of the steps go before anything else,
-	// and the tables, which nothing keeps any more, one by one afterwards. An earlier
-	// version finds its steps to be done again, so they must run where some of the tables
-	// are still there.
+	// no longer has: on SQLite it is all taken out before the first step of an upgrade.
 	AtOnce bool
 }
 
@@ -182,31 +178,58 @@ func resumeRetired(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// turn drops some indexes, or takes out the rest.
+// turn takes it out, once what was left of the last time is gone: somebody may go back and
+// come again while the old rows are still being deleted.
 func (r Retired) turn(ctx context.Context, db *sql.DB) (bool, error) {
-	objects, err := droppedObjects(ctx, db, r.Tables...)
+	for _, table := range r.Tables {
+		w := newTableSwap(table)
+		if left, err := sqliteTableExists(ctx, db, w.retired); err != nil {
+			return false, err
+		} else if left {
+			_, err := w.retireUnit(ctx, db)
+			return false, err
+		}
+	}
+	if _, err := runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		return true, r.takeAway(ctx, tx)
+	}); err != nil {
+		return false, err
+	}
+	return true, resumeSwaps(ctx, db)
+}
+
+// takeAway takes everything out at once. Online work, also that of an earlier version,
+// empties and drops every table that has a name like the one they get (resumeSwaps).
+func (r Retired) takeAway(ctx context.Context, tx *sql.Tx) error {
+	if err := r.stop(ctx, tx, SQLite); err != nil {
+		return err
+	}
+	// The usual way to rename reads every trigger there is, also those that call the
+	// functions of other packages.
+	restore, err := legacyAlterTable(ctx, tx)
 	if err != nil {
-		return false, err
+		return err
 	}
-	singly := objects
-	if !r.AtOnce {
-		// No trigger looks a row up by one of these: the primary keys stay to the end.
-		singly = slices.DeleteFunc(slices.Clone(objects), func(o droppedObject) bool { return o.index == "" })
+	for _, table := range r.Tables {
+		if err = retireSQLiteTable(ctx, tx, table); err != nil {
+			break
+		}
 	}
-	if len(singly) != 0 {
-		_, err := dropTurn(ctx, db, singly)
-		return false, err
+	if rerr := restore(); err == nil {
+		err = rerr
 	}
-	for _, o := range objects {
-		_ = readObject(ctx, db, o) // else the drop reads it from the disk, with the writer
+	return err
+}
+
+func retireSQLiteTable(ctx context.Context, tx *sql.Tx, table string) error {
+	if exists, err := sqliteTableExists(ctx, tx, table); err != nil || !exists {
+		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return false, err
+	retired := newTableSwap(table).retired
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE `+quoteIdent(table)+` RENAME TO `+quoteIdent(retired)); err != nil {
+		return err
 	}
-	return runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
-		gateOfDB(ctx, db).extendHeld(time.Now().Add(maintenanceHold))
-		return true, r.take(ctx, tx, SQLite)
-	})
+	return freeIndexNames(ctx, tx, retired)
 }
 
 // takeRetiredSQLite is called before the steps of an upgrade. Without a server, which
@@ -227,11 +250,18 @@ func takeRetiredSQLite(ctx context.Context, db *sql.DB, served bool) error {
 			if _, err := tx.ExecContext(ctx, createMigrationProgress); err != nil {
 				return err
 			}
-			take := r.take
-			if served {
-				take = r.stop
+			for _, table := range r.Tables {
+				// What is left of the last time.
+				if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS `+quoteIdent(newTableSwap(table).retired)); err != nil {
+					return err
+				}
 			}
-			if err := take(ctx, tx, SQLite); err != nil {
+			if served {
+				err = r.takeAway(ctx, tx)
+			} else {
+				err = r.take(ctx, tx, SQLite)
+			}
+			if err != nil {
 				return err
 			}
 			return tx.Commit()

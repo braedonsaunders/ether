@@ -55,10 +55,14 @@ func TestBetasCopyOfCreditsGoes(t *testing.T) {
 		return n
 	}
 	const (
-		records = `SELECT COUNT(*) FROM schema_migrations WHERE component='catalog' AND version=105 OR component IN ('catalog_person_title_rank_backfill','catalog_person_title_rank_pg','catalog_person_credit_order')`
+		records = `SELECT COUNT(*) FROM schema_migrations WHERE component='catalog' AND version=105 OR component IN ('catalog_search_source_keys','catalog_person_title_rank_backfill','catalog_person_title_rank_pg','catalog_person_credit_order')`
 		credits = `SELECT COUNT(*) FROM catalog_search_credits WHERE person_tmdb=7 AND type='movie' AND popularity>=100`
 		copied  = `SELECT COUNT(*) FROM catalog_person_title_rank WHERE popularity>=100`
 	)
+	views := `SELECT COUNT(*) FROM sqlite_schema WHERE type='view' AND name LIKE 'catalog_search_%'`
+	if postgres {
+		views = `SELECT COUNT(*) FROM pg_views WHERE schemaname=current_schema() AND viewname LIKE 'catalog_search_%'`
+	}
 	if n := count(records); n != 0 {
 		t.Fatalf("%d steps count as done that did nothing: beta 11 would not do them", n)
 	}
@@ -78,7 +82,7 @@ func TestBetasCopyOfCreditsGoes(t *testing.T) {
 		}
 		exec(script)
 		exec(`INSERT INTO catalog_person_title_rank(person_tmdb,key,type,popularity) SELECT person_tmdb,cr.key,'movie',t.popularity FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key`)
-		exec(`INSERT INTO schema_migrations(component,version) VALUES('catalog',105),('catalog_person_title_rank_backfill',1),('catalog_person_title_rank_pg',1),('catalog_person_credit_order',1)`)
+		exec(`INSERT INTO schema_migrations(component,version) VALUES('catalog',105),('catalog_person_title_rank_backfill',1),('catalog_person_title_rank_pg',1),('catalog_person_credit_order',1),('catalog_search_source_keys',1)`)
 		exec(`DELETE FROM schema_migration_progress WHERE component='catalog_person_title_rank_backfill'`)
 		exec(`UPDATE catalog_titles SET popularity=popularity+100`)
 		if n := count(credits); n != want {
@@ -96,8 +100,8 @@ func TestBetasCopyOfCreditsGoes(t *testing.T) {
 			title(int64(want + 1))
 			want++
 			exec(`UPDATE catalog_titles SET popularity=popularity+100`)
-			if n, recorded := count(copied), count(records); n != want || recorded != 4 {
-				t.Fatalf("before it goes the copy has %d credits and %d records, want %d and 4", n, recorded, want)
+			if n, recorded := count(copied), count(records); n != want || recorded != 5 {
+				t.Fatalf("before it goes the copy has %d credits and %d records, want %d and 5", n, recorded, want)
 			}
 			work, stop := context.WithCancel(ctx)
 			served := make(chan struct{})
@@ -105,7 +109,7 @@ func TestBetasCopyOfCreditsGoes(t *testing.T) {
 				defer close(served)
 				store.ServeOnlineWork(work, db, func(key string, err error) { t.Error(key, err) })
 			}()
-			for count(`SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='catalog_person_title_rank'`) != 0 {
+			for count(`SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name LIKE 'catalog_person_title_rank%'`) != 0 {
 				time.Sleep(time.Millisecond)
 			}
 			stop()
@@ -118,8 +122,8 @@ func TestBetasCopyOfCreditsGoes(t *testing.T) {
 			t.Errorf("%d records are left: beta 11 takes the copy for complete", n)
 		}
 		exec(`UPDATE catalog_titles SET popularity=popularity+1`)
-		if n := count(credits); n != want {
-			t.Errorf("the view has %d credits, want %d", n, want)
+		if n := count(views); n != 0 {
+			t.Errorf("%d views are left: beta 11 can't make its own", n)
 		}
 	}
 }

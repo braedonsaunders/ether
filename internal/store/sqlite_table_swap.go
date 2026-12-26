@@ -1429,8 +1429,91 @@ func (w tableSwap) retireUnit(ctx context.Context, db *sql.DB) (bool, error) {
 
 // retireBatch takes the next turn toward dropping a table being retired, which
 // has no triggers, and reports whether it is gone.
+//
+// Dropping a table visits every page of it while it holds the writer, seconds for one of
+// a gigabyte. So its indexes go first and then its rows, a range in each turn; what is
+// left is dropped.
 func retireBatch(ctx context.Context, db *sql.DB, table string) (bool, error) {
+	objects, err := droppedObjects(ctx, db, table)
+	if err != nil || len(objects) == 0 {
+		return err == nil, err
+	}
+	if indexes := objects[:len(objects)-1]; len(indexes) != 0 {
+		_, err := dropTurn(ctx, db, indexes)
+		return false, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT name,wr FROM pragma_table_list WHERE schema='main' AND (name=? AND type='table'
+		OR type='shadow' AND name LIKE replace(?,'_','\_')||'\_%' ESCAPE '\' AND name NOT LIKE '%\_config' ESCAPE '\')`, table, table)
+	if err != nil {
+		return false, err
+	}
+	var parts []emptiedTable
+	for rows.Next() {
+		var part emptiedTable
+		if err := rows.Scan(&part.name, &part.withoutRowID); err != nil {
+			rows.Close()
+			return false, err
+		}
+		parts = append(parts, part)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return false, err
+	}
+	for _, part := range parts {
+		if few, err := part.turn(ctx, db); err != nil || !few {
+			return false, err
+		}
+	}
 	return DropSQLiteTablesTurn(ctx, db, table)
+}
+
+// emptiedTable is a table without triggers and indexes that nobody reads any more, or what
+// a virtual one keeps its content in.
+type emptiedTable struct {
+	name         string
+	withoutRowID bool
+}
+
+// turn deletes the first rows in the order they lie in, as many as fit in a turn. It reports
+// that few are left, which it lets be.
+func (t emptiedTable) turn(ctx context.Context, db *sql.DB) (few bool, err error) {
+	key := "rowid"
+	if t.withoutRowID {
+		var columns []string
+		rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk`, t.name)
+		if err != nil {
+			return false, err
+		}
+		for rows.Next() {
+			var column string
+			if err := rows.Scan(&column); err != nil {
+				rows.Close()
+				return false, err
+			}
+			columns = append(columns, quoteIdent(column))
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return false, err
+		}
+		key = strings.Join(columns, ",")
+	}
+	table := `main.` + quoteIdent(t.name)
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*)<? FROM (SELECT 1 FROM `+table+` LIMIT ?)`, swapBatch, swapBatch).Scan(&few); err != nil || few {
+		return few, err
+	}
+	limit := ChunkRows(ctx, 1<<20)
+	return runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		began := time.Now()
+		res, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE (`+key+`)<(SELECT `+key+` FROM `+table+` ORDER BY `+key+` LIMIT 1 OFFSET ?)`, limit)
+		if pace, _ := ctx.Value(chunkPaceKey{}).(*chunkPace); pace != nil {
+			pace.observe(time.Since(began))
+		}
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		return n == 0, err // no more than fit in a turn
+	})
 }
 
 // swapTables lists the tables a swap is under way for or has retired a

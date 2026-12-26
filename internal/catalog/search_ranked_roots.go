@@ -51,9 +51,9 @@ func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, sc
 	gen := c.writeGen.Load()
 	titles, err := c.querySearchRows(ctx, false, true,
 		memoRatings, `WITH page AS MATERIALIZED (
-			SELECT t.canonical_key, ranked.score, t.popularity FROM (`+source+`) ranked
-			JOIN catalog_search_titles t ON t.canonical_key=ranked.key WHERE `+where+`
-			ORDER BY ranked.score DESC,t.popularity DESC,t.canonical_key LIMIT ?
+			SELECT t.key AS canonical_key, ranked.score, t.popularity FROM (`+source+`) ranked
+			JOIN catalog_titles t ON t.key=ranked.key WHERE `+where+`
+			ORDER BY ranked.score DESC,t.popularity DESC,t.key LIMIT ?
 		)
 		SELECT `+cols+` FROM page JOIN catalog_titles t ON t.key=page.canonical_key
 		ORDER BY page.score DESC,page.popularity DESC,page.canonical_key`, args...)

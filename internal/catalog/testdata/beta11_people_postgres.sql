@@ -73,3 +73,7 @@ FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_title();
 CREATE OR REPLACE TRIGGER catalog_person_title_rank_credit
 AFTER INSERT OR DELETE OR UPDATE OF key,person_tmdb ON catalog_credits
 FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_credit();
+CREATE VIEW catalog_search_titles AS
+	SELECT t.*, t.key AS canonical_key FROM catalog_titles t;
+CREATE VIEW catalog_search_credits AS
+	SELECT r.person_tmdb,r.type,r.popularity,r.key AS canonical_key FROM catalog_person_title_rank r;

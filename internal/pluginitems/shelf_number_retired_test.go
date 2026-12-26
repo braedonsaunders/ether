@@ -91,7 +91,7 @@ func TestBetasRangeCountsGo(t *testing.T) {
 				defer close(served)
 				store.ServeOnlineWork(work, db, func(key string, err error) { t.Error(key, err) })
 			}()
-			for count(`SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='plugin_shelf_number_prefix_count'`) != 0 {
+			for count(`SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name LIKE 'plugin_shelf_number_prefix%'`) != 0 {
 				time.Sleep(time.Millisecond)
 			}
 			stop()
