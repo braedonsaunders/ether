@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -233,7 +234,7 @@ globalThis.handle = function(req) {
 				t.Fatal("replaced right after a settings call")
 			}
 
-			passed.Store(int64(2 * poolIdleAge))
+			passed.Store(int64(poolIdleAge + replaceRest))
 			p.svc.trim()
 			p.svc.mu.Lock()
 			left, settled := slices.Clone(p.svc.idle), p.svc.settled
@@ -252,4 +253,119 @@ globalThis.handle = function(req) {
 			}
 		})
 	}
+}
+
+// A replacement signs in at somebody else's server, which locks accounts that do so all
+// day long. With the sign-in at the start there are at most four in 24 hours, for a
+// plugin that grows at every refresh, too. A service that refuses is asked once.
+func TestReplacedInstancesSignInRarely(t *testing.T) {
+	const source = `
+globalThis.handle = function(req) {
+  if (req.path === "/ether/configure") {
+    const r = ether.http.fetch({ url: "https://example.test/login" });
+    return { status: 200, body: r.status === 200 ? {} : { fieldErrors: { token: "no" } } };
+  }
+  const held = [];
+  for (let i = 0; i < 80; i++) held.push("x".repeat(256 * 1024) + i);
+  return { status: 200, body: "ok" };
+};`
+	configure := Request{Method: "POST", Path: configurePath, Body: json.RawMessage(`{"token":"secret"}`)}
+	run := func(t *testing.T, fetch func(context.Context) (json.RawMessage, error), use func(*Plugin)) {
+		host := HostFunc(func(ctx context.Context, name string, _ json.RawMessage) (json.RawMessage, error) {
+			if name != "http.fetch" {
+				return json.RawMessage(`{}`), nil
+			}
+			return fetch(ctx)
+		})
+		p, err := testEngine(t).LoadJS("test.rarely", "1", source, host, Limits{Deadline: 30 * time.Second, PoolSize: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		p.SetKeepSettings(func(context.Context, bool) (Request, error) { return configure, nil }, func(resp Response) error {
+			if strings.Contains(string(resp.Body), "fieldErrors") {
+				return errors.New("refused")
+			}
+			return nil
+		})
+		if _, err := p.Call(t.Context(), configure); err != nil {
+			t.Fatal(err)
+		}
+		use(p)
+	}
+	refresh := func(t *testing.T, p *Plugin) {
+		t.Helper()
+		if _, err := p.Call(t.Context(), Request{Method: "GET", Path: "/refresh"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		refuses       bool
+		atLeast, most int
+	}{{"grows at every refresh", false, 3, 4}, {"the service refuses from now on", true, 2, 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				logins := 0
+				run(t, func(context.Context) (json.RawMessage, error) {
+					if logins++; tc.refuses && logins > 1 {
+						return json.RawMessage(`{"status":401}`), nil
+					}
+					return json.RawMessage(`{"status":200}`), nil
+				}, func(p *Plugin) {
+					for range 12 {
+						refresh(t, p)
+						time.Sleep(2*time.Hour - time.Minute)
+						synctest.Wait()
+					}
+					if logins < tc.atLeast || logins > tc.most {
+						t.Errorf("%d sign-ins in a day, want %d to %d", logins, tc.atLeast, tc.most)
+					}
+					if !tc.refuses {
+						return
+					}
+					// The owner saves settings that are taken again.
+					before := logins
+					tc.refuses = false
+					if _, err := p.Call(t.Context(), configure); err != nil {
+						t.Fatal(err)
+					}
+					refresh(t, p)
+					time.Sleep(12 * time.Hour)
+					synctest.Wait()
+					if logins != before+2 {
+						t.Errorf("%d sign-ins after the owner saved, want theirs and one more", logins-before)
+					}
+				})
+			})
+		})
+	}
+	t.Run("closed in the middle", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logins, ended := 0, false
+			run(t, func(ctx context.Context) (json.RawMessage, error) {
+				if logins++; logins == 1 {
+					return json.RawMessage(`{"status":200}`), nil
+				}
+				<-ctx.Done()
+				ended = context.Cause(ctx) == context.Canceled
+				return nil, ctx.Err()
+			}, func(p *Plugin) {
+				refresh(t, p)
+				for logins < 2 {
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+				if err := p.Close(); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				p.svc.mu.Lock()
+				defer p.svc.mu.Unlock()
+				if !ended || len(p.svc.idle) != 0 || p.svc.live != 0 {
+					t.Errorf("the sign-in ended=%v, %d instances idle, %d live", ended, len(p.svc.idle), p.svc.live)
+				}
+			})
+		})
+	})
 }

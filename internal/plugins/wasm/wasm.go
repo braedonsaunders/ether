@@ -883,7 +883,8 @@ type pool struct {
 	// stays (trim). since is when each idle one was returned.
 	idleAge time.Duration
 	since   map[instance]time.Time
-	sweep   *time.Timer // pending sweepIdle, nil when nothing can go
+	sweep   *time.Timer // pending sweepIdle at sweepAt, nil when nothing can go
+	sweepAt time.Time
 	// settled took the plugin's settings last, at configured. The others may
 	// never have seen them, so trim keeps it. An edit reaches the plugin
 	// before it is stored, so trim replaces nothing soon after one. prepare
@@ -891,7 +892,15 @@ type pool struct {
 	// are still the latest.
 	settled    instance
 	configured time.Time
-	prepare    func(instance) (current func() bool, err error)
+	prepare    func(context.Context, instance) (current func() bool, err error)
+	// A replacement signs in at the plugin's service again. replaced is when one was
+	// last tried, and after one whose settings were refused none is tried until the
+	// owner saves them again.
+	replaced time.Time
+	refused  bool
+	// stopped ends a replacement that is being prepared when the pool closes.
+	stopped context.Context
+	stop    context.CancelFunc
 }
 
 // configurePath is the call that hands a plugin its settings.
@@ -903,6 +912,9 @@ const (
 	poolIdleAge = 10 * time.Minute
 	// grownBytes is how much an instance must have grown to be replaced.
 	grownBytes = 16 << 20
+	// replaceRest is the time between two sign-ins that nobody asked for: with the
+	// one at the start at most four a day.
+	replaceRest = 6 * time.Hour
 )
 
 // memoryInstance is an instance that reports its guest memory. That memory
@@ -1267,13 +1279,38 @@ func (p *pool) adoptLocked(in instance) (closeInst bool) {
 }
 
 func (p *pool) armSweepLocked() {
-	if p.sweep != nil || p.done {
+	if p.done {
 		return
 	}
-	_, grown := p.grownLocked()
-	if len(p.idle) > 1 || grown {
-		p.sweep = time.AfterFunc(p.idleAge/2, p.sweepIdle)
+	now := p.now()
+	wait := p.idleAge / 2
+	if len(p.idle) < 2 {
+		if _, grown := p.grownLocked(); !grown || p.refused {
+			return
+		}
+		wait = max(wait, p.replaceableLocked().Sub(now))
 	}
+	at := now.Add(wait)
+	switch {
+	case p.sweep == nil:
+		p.sweep, p.sweepAt = time.AfterFunc(wait, p.sweepIdle), at
+	case at.Before(p.sweepAt):
+		p.sweep.Reset(wait)
+		p.sweepAt = at
+	}
+}
+
+// replaceableLocked is when a grown instance may be replaced: a while after the
+// plugin's last sign-in, whoever made it, and after the last try.
+func (p *pool) replaceableLocked() time.Time {
+	last := p.configured
+	if p.replaced.After(last) {
+		last = p.replaced
+	}
+	if last.IsZero() {
+		return last
+	}
+	return last.Add(replaceRest)
 }
 
 // configuring notes a settings call; settle names the instance that took it.
@@ -1285,14 +1322,16 @@ func (p *pool) configuring() {
 
 func (p *pool) settle(in instance) {
 	p.mu.Lock()
-	p.settled, p.configured = in, p.now()
+	p.settled, p.configured, p.refused = in, p.now(), false
 	p.mu.Unlock()
 }
 
 func (p *pool) sweepIdle() {
-	p.trim()
 	p.mu.Lock()
 	p.sweep = nil
+	p.mu.Unlock()
+	p.trim()
+	p.mu.Lock()
 	p.armSweepLocked()
 	p.mu.Unlock()
 }
@@ -1312,7 +1351,8 @@ func (p *pool) grownLocked() (instance, bool) {
 // trim gives back the memory of idle instances. It closes those beyond the
 // first that nothing borrowed for idleAge, and replaces one that grew much
 // and has not grown again since. The replacement is built and given the
-// plugin's settings first, so the next call finds a ready instance.
+// plugin's settings first, so the next call finds a ready instance. That can
+// mean a sign-in, so it is done rarely (replaceRest).
 func (p *pool) trim() {
 	p.mu.Lock()
 	now := p.now()
@@ -1331,14 +1371,20 @@ func (p *pool) trim() {
 	}
 	var grown instance
 	configured := p.configured
+	may := !p.done && !p.refused && !now.Before(p.replaceableLocked())
 	for _, in := range p.idle {
-		if m, ok := in.(memoryInstance); ok && !p.done && now.Sub(configured) >= p.idleAge {
+		if m, ok := in.(memoryInstance); ok && may {
 			if at, much := m.grownSince(); much && now.Sub(at) >= p.idleAge {
 				grown = in
+				p.replaced = now
 				break
 			}
 		}
 	}
+	if p.stopped == nil {
+		p.stopped, p.stop = context.WithCancel(context.Background())
+	}
+	stopped := p.stopped
 	p.mu.Unlock()
 	for _, in := range closing {
 		in.closeInstance()
@@ -1346,14 +1392,17 @@ func (p *pool) trim() {
 	if grown == nil {
 		return
 	}
-	fresh, err := p.runMakeFn(context.Background())
+	fresh, err := p.runMakeFn(stopped)
 	if err != nil {
-		return // the grown one goes on; the next sweep tries again
+		return // the grown one goes on; tried again after the rest
 	}
 	current := func() bool { return true }
 	if p.prepare != nil {
-		if current, err = p.prepare(fresh); err != nil {
+		if current, err = p.prepare(stopped, fresh); err != nil {
 			fresh.closeInstance()
+			p.mu.Lock()
+			p.refused = p.configured.Equal(configured) // not when the owner saved meanwhile
+			p.mu.Unlock()
 			return
 		}
 	}
@@ -1447,6 +1496,9 @@ func (p *pool) close() {
 	p.idle, p.since, p.settled = nil, nil, nil
 	if p.sweep != nil {
 		p.sweep.Stop()
+	}
+	if p.stop != nil {
+		p.stop()
 	}
 	p.live -= len(toClose)
 	waiters := append(p.prioWaiters, p.normWaiters...)
@@ -1619,8 +1671,7 @@ func (p *Plugin) SetCallContext(with func(context.Context) context.Context) { p.
 
 // configureReplacement gives an instance built to replace another one the
 // plugin's settings, as the host does once after it opens the plugin.
-func (p *Plugin) configureReplacement(in instance) (current func() bool, err error) {
-	ctx := context.Background()
+func (p *Plugin) configureReplacement(ctx context.Context, in instance) (current func() bool, err error) {
 	if p.callContext != nil {
 		ctx = p.callContext(ctx)
 	}

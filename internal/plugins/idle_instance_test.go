@@ -88,7 +88,7 @@ globalThis.handle = function(req) {
 			t.Fatalf("the plugin answers with %q", got)
 		}
 		before := len(logins)
-		time.Sleep(time.Hour)
+		time.Sleep(7 * time.Hour)
 		if after := logins[before:]; len(after) != 1 || after[0] != "second" {
 			t.Fatalf("logins of the new instance = %q, want one with the saved token", after)
 		}
