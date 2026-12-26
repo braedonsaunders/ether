@@ -199,8 +199,6 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 			// Try extra capacity before the ordinary busy-primary spill. A
 			// lower tier can contribute while the primary still has slots.
 			// Only the playback lane's normal spare slots are eligible.
-			regularSpare := false
-			unmeteredExists := false
 			pick := -1
 			var tier core.UsenetAssistTier
 			age := postAge(core.PostedAtFrom(ctx))
@@ -209,10 +207,7 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 				candidate := core.UsenetAssistRegular
 				switch {
 				case p.cfg.Metered:
-					if !assist.AllowBlock {
-						continue
-					}
-					candidate = core.UsenetAssistMetered
+					continue // paid by the gigabyte: only for what the others lack
 				case p.cfg.Backfill:
 					if !assist.Starting && !assist.AllowBackfill {
 						continue
@@ -220,17 +215,8 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 					candidate = core.UsenetAssistBackfill
 				}
 				sameTier := candidate == core.UsenetAssistRegular && samePoolTier(first, p, balanced)
-				// An unmetered tier can exist even when all its slots are busy
-				// or this one article cannot use it.
-				if candidate != core.UsenetAssistMetered && !sameTier && p.serves() {
-					unmeteredExists = true
-				}
-				if !usable(p) || p.retention.lacks(age) || (hint != nil && hint.Demoted(p.key)) ||
+				if sameTier || !usable(p) || p.retention.lacks(age) || (hint != nil && hint.Demoted(p.key)) ||
 					p.spare(prio, until) <= 0 {
-					continue
-				}
-				if sameTier {
-					regularSpare = true
 					continue
 				}
 				if pick < 0 || candidate < tier {
@@ -240,7 +226,7 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 					break
 				}
 			}
-			if pick >= 0 && (tier != core.UsenetAssistMetered || (!regularSpare && (!assist.Starting || !unmeteredExists))) {
+			if pick >= 0 {
 				p := pools[pick]
 				if assist.UseBackup == nil || assist.UseBackup(providerLabel(first.cfg), providerLabel(p.cfg), tier) {
 					return promotePool(pools, pick), p

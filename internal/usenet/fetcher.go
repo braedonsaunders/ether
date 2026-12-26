@@ -336,6 +336,8 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 		if !usable(cfg) {
 			continue
 		}
+		// One that is paid by the gigabyte is only for what the others lack.
+		cfg.Backfill = cfg.Backfill || cfg.Metered
 		var p *pool
 		for _, op := range old {
 			if sameIgnoringBackbone(op.cfg, cfg) && op.dialGen == f.dialGen && !reused[op] {

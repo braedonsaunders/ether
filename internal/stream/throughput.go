@@ -74,7 +74,7 @@ func (s *source) observeThroughputRead(ctx context.Context, c *cursor, jump bool
 	s.sampleThroughput(t, time.Now())
 }
 
-func (s *source) throughputRoute(c *cursor, prio core.Priority) core.UsenetThroughputRoute {
+func (s *source) throughputRoute(c *cursor) core.UsenetThroughputRoute {
 	t := &s.throughput
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -96,9 +96,7 @@ func (s *source) throughputRoute(c *cursor, prio core.Priority) core.UsenetThrou
 		return route
 	}
 	epoch := t.epoch
-	// Metered help always needs a full low window and critical live runway.
 	// After a tier starts, give it time to prove its effect before escalating.
-	critical := float64(t.buffer) <= t.need/adaptiveHeadroom*criticalRunway.Seconds()
 	lowWindow := !t.lowSince.IsZero() && now.Sub(t.lowSince) >= throughputLow
 	starting := t.first.IsZero()
 	escalate := !starting && lowWindow && now.Sub(t.first) >= throughputLow
@@ -106,8 +104,6 @@ func (s *source) throughputRoute(c *cursor, prio core.Priority) core.UsenetThrou
 	route.Starting = starting
 	route.AllowBackfill = (!starting && t.tier >= core.UsenetAssistBackfill) ||
 		(escalate && t.evaluateSince.IsZero())
-	route.AllowBlock = prio == core.PriorityLive && critical &&
-		lowWindow && (starting || t.tier == core.UsenetAssistMetered || (escalate && t.evaluateSince.IsZero()))
 	route.UseBackup = func(primary, backup string, tier core.UsenetAssistTier) bool {
 		t.mu.Lock()
 		defer t.mu.Unlock()
