@@ -389,7 +389,7 @@ func (s *Service) publishVirtualGuideEntry(ctx context.Context, id string, epoch
 	}
 	s.virtualGuide.entries[id] = &published
 	s.virtualGuide.mu.Unlock()
-	s.noteGuideWarmed()
+	s.noteGuideWarmed(id) // its search index is no part of a Home
 	if err := s.indexVirtualSearchSnapshot(ctx, id, &published); err != nil && ctx.Err() == nil {
 		s.o.Logger.Warn("virtual guide search index failed", "channel", id, "error", err)
 	}
@@ -435,6 +435,19 @@ func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now 
 	return f
 }
 
+// othersWarm reports whether the guide of another channel is being made. Whoever reads
+// several channels has all their guides made together.
+func (s *Service) othersWarm(channel string) bool {
+	s.virtualGuide.mu.RLock()
+	defer s.virtualGuide.mu.RUnlock()
+	for id, flight := range s.virtualGuide.inflight {
+		if id != channel && flight.wanted != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // guideFlightDone ends a flight. After the last one Home is told at once what is there.
 func (s *Service) guideFlightDone(channel string, f *virtualGuideFlight) {
 	s.virtualGuide.mu.Lock()
@@ -442,12 +455,8 @@ func (s *Service) guideFlightDone(channel string, f *virtualGuideFlight) {
 		delete(s.virtualGuide.inflight, channel)
 	}
 	close(f.done)
-	more := false // whoever reads several channels has all their guides made together
-	for _, other := range s.virtualGuide.inflight {
-		more = more || other.wanted != nil
-	}
 	s.virtualGuide.mu.Unlock()
-	if !more {
+	if !s.othersWarm(channel) {
 		s.ringForGuides()
 	}
 }

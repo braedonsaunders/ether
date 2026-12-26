@@ -145,7 +145,7 @@ func TestPreparedHomeHasItsChannelsAtOnce(t *testing.T) {
 	entry := c.entries[availabilityAudience(ctx, warming)]
 	entry.availability.homeReady, entry.guideWait, entry.guideSeen = false, true, c.guidesWarmed.Load()
 	c.mu.Unlock()
-	time.AfterFunc(10*time.Millisecond, s.noteGuideWarmed)
+	time.AfterFunc(10*time.Millisecond, func() { s.noteGuideWarmed("") })
 	if err := s.PrepareHome(ctx, warming); err != nil {
 		t.Fatal(err)
 	}

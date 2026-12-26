@@ -376,7 +376,7 @@ func (s *Service) personalPlanned(viewer int64, now time.Time) {
 	}
 	s.personalLineup[viewer] = now
 	s.personalMu.Unlock()
-	s.noteGuideWarmed()
+	s.noteGuideWarmed("")
 	if s.o.PersonalChanged != nil {
 		s.o.PersonalChanged(viewer)
 	}

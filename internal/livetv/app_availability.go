@@ -113,18 +113,22 @@ type appAvailabilityCache struct {
 // guideBellAfter is how long a Home waits for the other guides once one of them is ready.
 const guideBellAfter = time.Second
 
-// noteGuideWarmed records that a guide finished warming. A Home selection
+// noteGuideWarmed records that the guide of channel finished warming. A Home selection
 // that was waiting on a guide is checked again on its next read.
-func (s *Service) noteGuideWarmed() {
+func (s *Service) noteGuideWarmed(channel string) {
 	cache := &s.appAvailability
 	cache.guidesWarmed.Add(1)
 	// Home built while this guide was warming reported it as pending. Four channels would
 	// have it built four times: it is told once, when no other guide is being made any more
-	// (guideFlightDone), and soon in any case.
+	// (here, or in guideFlightDone), and soon in any case.
+	last := !s.othersWarm(channel)
 	cache.bellMu.Lock()
-	defer cache.bellMu.Unlock()
 	if cache.bell == nil {
 		cache.bell = time.AfterFunc(guideBellAfter, s.ringForGuides)
+	}
+	cache.bellMu.Unlock()
+	if last {
+		s.ringForGuides()
 	}
 }
 
