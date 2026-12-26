@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func (c *Catalog) planTitleUnionRating(ctx context.Context, q core.BrowseQuery, plan *titleUnionPlan, scopes []titleUnionCountScope, filters []core.Filter, person int64, countIndex string) {
@@ -76,10 +77,12 @@ func (c *Catalog) planTitleUnionRating(ctx context.Context, q core.BrowseQuery, 
 		if !walk {
 			continue
 		}
-		if hasSources {
+		if hasSources || store.DialectOf(c.db) == store.SQLite {
 			// Evaluate the whole source union on each candidate. An exposed OR
 			// lets PostgreSQL build bitmaps of the broad release and rule arms
-			// before it can return any rows to the rank or count limit.
+			// before it can return any rows to the rank or count limit. SQLite
+			// loses the order of the index over it and asks every title without a
+			// rating, half a library, for one page.
 			where = prefix + "CASE WHEN " + predicate + " THEN TRUE ELSE FALSE END" + bounds
 		}
 		ranks = append(ranks, c.catalogueRatingRanks(q, typ, from, where, args)...)

@@ -247,3 +247,57 @@ func TestTitleUnionRatingWalksMixedCatalogueSources(t *testing.T) {
 		t.Fatalf("expected live rating ranges and per-type capped counts with source membership; asc=%t desc=%t counted=%t", rankedAsc, rankedDesc, counted)
 	}
 }
+
+// Half of a large library has no rating. "By rating" over all libraries must not
+// ask each of those titles for the libraries' rules to show one page.
+func TestTitleUnionByRatingDoesNotReadEveryUnratedTitle(t *testing.T) {
+	steps := func(films int) int64 {
+		c := newChunkTestCatalog(t)
+		if store.DialectOf(c.db) != store.SQLite {
+			t.Skip("SQLite's work")
+		}
+		ctx := t.Context()
+		var titles []core.Title
+		for i := range films {
+			film := core.Title{Key: core.MovieKey(int64(100 + i)), Type: core.TypeMovie, Title: "Film", Released: c.now().Add(-time.Duration(i+1) * time.Hour)}
+			if i < 5 {
+				film.Rating = float64(i + 1)
+			}
+			titles = append(titles, film)
+			if i < 100 {
+				titles = append(titles, core.Title{Key: core.ShowKey(int64(100 + i)), Type: core.TypeShow, Title: "Series", Released: film.Released})
+			}
+		}
+		if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.db.ExecContext(ctx, "ANALYZE"); err != nil {
+			t.Fatal(err)
+		}
+		store.CaptureStatementArgs(true)
+		defer store.CaptureStatementArgs(false)
+		measured, stats := store.WithQueryStats(core.WithBoundedItemTotals(ctx))
+		page, err := c.BrowseTitleUnion(measured, core.BrowseQuery{Sort: core.SortRating, Desc: true, Limit: 20}, []core.Filter{{Type: core.TypeMovie, ExcludeContentRatings: []string{"NC-17", "R"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != 20 || page.Items[0].Key != core.MovieKey(104) || page.Items[5].Key != core.MovieKey(105) {
+			t.Fatalf("%d films, by rating: %+v", len(page.Items), page.Items)
+		}
+		var total int64
+		for _, stmt := range stats.Statements() {
+			if strings.Contains(stmt.SQL, "sort_value") {
+				n, err := store.SQLiteStatementSteps(ctx, c.db, stmt.SQL, stmt.Args[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				total += n
+			}
+		}
+		return total
+	}
+	small, large := steps(400), steps(2000)
+	if small == 0 || large > small+small/5 {
+		t.Errorf("%d steps with 400 films, %d with 2,000", small, large)
+	}
+}
