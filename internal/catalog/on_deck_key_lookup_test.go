@@ -96,3 +96,55 @@ func TestOnDeckFindsWatchedTitlesByKey(t *testing.T) {
 		}
 	}
 }
+
+// The lists of half-watched and of played episodes and the number of watched films start
+// from the same watch rows, and find each title by its key as well. (For the films SQLite
+// chose the key by itself, too, when this was written.)
+func TestWatchedTitlesAreFoundByKey(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("PostgreSQL has statistics of its own")
+	}
+	if _, err := c.db.ExecContext(t.Context(), `CREATE TABLE IF NOT EXISTS state_watch(user_id BIGINT NOT NULL,rating_key BIGINT NOT NULL,view_count INTEGER NOT NULL DEFAULT 0,view_offset_ns BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(user_id,rating_key))`); err != nil {
+		t.Fatal(err)
+	}
+	const episodes = "e.type='episode' AND e.adult=0 AND t.type='show' AND t.browsable=1 AND t.adult=0"
+	asked := map[string]string{"half-watched": "SELECT COUNT(*)" + c.resumableEpisodesFrom() + episodes, "played": "SELECT COUNT(*)" + c.playedEpisodesFrom() + episodes}
+	stats, seen := store.WithQueryStats(t.Context())
+	seen.TrackAllStatements()
+	if _, err := c.CountWatched(stats, core.Filter{Type: core.TypeMovie}, 9); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range seen.Statements() {
+		if strings.Contains(stmt.SQL, "FROM state_watch w CROSS JOIN") {
+			asked["watched films"] = stmt.SQL
+		}
+	}
+	for name, titles := range map[string]int{"half-watched": 2, "played": 2, "watched films": 1} {
+		rows, err := c.db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+asked[name], make([]any, strings.Count(asked[name], "?"))...)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		found := 0
+		for rows.Next() {
+			var id, parent, unused int
+			var step string
+			if err := rows.Scan(&id, &parent, &unused, &step); err != nil {
+				t.Fatal(err)
+			}
+			if table := strings.Fields(step)[1]; table != "e" && table != "t" {
+				continue
+			}
+			if found++; !strings.Contains(step, "INTEGER PRIMARY KEY (rowid=?)") {
+				t.Errorf("%s: a title isn't looked up by its key: %s", name, step)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		if found != titles {
+			t.Errorf("%s: %d lookups in the plan, want %d", name, found, titles)
+		}
+	}
+}

@@ -160,7 +160,7 @@ func (c *Catalog) CountWatched(ctx context.Context, f core.Filter, userID int64)
 	}
 	var n int
 	if f.Type == core.TypeMovie {
-		err = store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT COUNT(*) FROM state_watch w CROSS JOIN catalog_titles t WHERE w.user_id=? AND w.view_count>0 AND t.key=w.rating_key AND `+where, append([]any{userID}, args...), &n)
+		err = store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT COUNT(*) FROM state_watch w CROSS JOIN catalog_titles t`+c.ratingKeyPageHint()+` WHERE w.user_id=? AND w.view_count>0 AND t.key=w.rating_key AND `+where, append([]any{userID}, args...), &n)
 		return n, err
 	}
 	wSQL, wArgs := c.watchedKeysForTypeSQL(f.Type, userID)
