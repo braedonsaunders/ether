@@ -46,6 +46,10 @@ const (
 	// pgWatchEvery spaces the questions which processes are still there.
 	pgWatchEvery = 2 * time.Second
 	pgWatchTry   = 8 * time.Second
+	// pgWatchCall is how long the watch waits for its call to be taken. A call to a
+	// machine that was away is repeated by the system less and less often; a new one
+	// finds it sooner when it is back, and requests wait for that.
+	pgWatchCall = 2 * time.Second
 	// pgRefusedMost is how long a connection without a deadline of its own is tried
 	// again while the server refuses it.
 	pgRefusedMost = 30 * time.Second
@@ -179,6 +183,12 @@ func newPGWatch(cfg *pgx.ConnConfig, log *slog.Logger) *pgWatch {
 		cfg.RuntimeParams = map[string]string{}
 	}
 	cfg.RuntimeParams["application_name"] += "-places"
+	dial := cfg.DialFunc
+	cfg.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, pgWatchCall)
+		defer cancel()
+		return dial(ctx, network, addr)
+	}
 	if log == nil {
 		log = slog.Default()
 	}
@@ -268,14 +278,13 @@ func (w *pgWatch) run() {
 				return
 			case <-time.After(pgWatchEvery):
 			}
-			left, unnumbered := w.release(none)
+			left, _ := w.release(none)
 			if left == 0 {
 				break
 			}
+			unnumbered := false
 			if alive, err := w.ask(); err == nil {
 				left, unnumbered = w.release(func(h pgHeld) bool { return h.pid != 0 && !alive[h.pid] })
-			} else {
-				unnumbered = false
 			}
 			if unnumbered {
 				// Where a new connection starts, those before it have started too, and ended:
