@@ -168,16 +168,17 @@ func TestFinishedHomeIsShownWhileANewOneIsBuilt(t *testing.T) {
 		{"the order of the episodes", func(h *homeBuildFixture) { h.fresh.EpisodeOrder++ }, homeBriefPatience},
 		{"layout", func(h *homeBuildFixture) { h.fresh.Layout++ }, homeOwnPatience},
 		{"the watchlist", func(h *homeBuildFixture) { h.rev.Viewer = "1.1.1.2.1.1.1.0" }, homeOwnPatience},
-		{"settings", func(h *homeBuildFixture) { h.fresh.Config++ }, 0},
+		{"settings", func(h *homeBuildFixture) { h.fresh.Config++ }, homeBriefPatience},
+		{"how titles are shown", func(h *homeBuildFixture) { h.fresh.HomeLook++ }, homeBriefPatience},
 		{"rights without a name", func(h *homeBuildFixture) { h.rev.ViewerHidden = "9" }, 0},
 		{"age", func(h *homeBuildFixture) { h.rev.Ranking = "b"; time.Sleep(homeOldest + time.Minute) }, 0},
 		{"hidden", func(h *homeBuildFixture) { h.rev.Viewer = "1.2.1.1.1.1.1.0" }, 0},
 		{"not interested", func(h *homeBuildFixture) { h.rev.Viewer = "1.1.1.1.1.2.1.0" }, 0},
 		{"viewer rules", func(h *homeBuildFixture) { h.rev.Viewer = "1.1.1.1.1.1.2.0" }, 0},
 		{"grants", func(h *homeBuildFixture) { h.fresh.Grants++ }, 0},
-		{"accounts and ranking", func(h *homeBuildFixture) { h.fresh.AccountAccess++; h.rev.Ranking = "b" }, 0},
-		{"libraries", func(h *homeBuildFixture) { h.fresh.LibraryRights++ }, 0},
-		{"safety", func(h *homeBuildFixture) { h.fresh.Safety++ }, 0},
+		{"accounts and ranking", func(h *homeBuildFixture) { h.fresh.AccountAccess++; h.rev.Ranking = "b" }, homeBriefPatience},
+		{"libraries", func(h *homeBuildFixture) { h.fresh.LibraryRights++ }, homeBriefPatience},
+		{"safety", func(h *homeBuildFixture) { h.fresh.Safety++ }, homeBriefPatience},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

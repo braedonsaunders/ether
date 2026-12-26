@@ -450,6 +450,8 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	var freshness frontend.PageFreshness
 	if i.host.PageFreshness != nil {
 		freshness = i.host.PageFreshness()
+		freshness.HomeLook, freshness.HomeLimits = freshness.HomeSettings()
+		freshness.Config = 0
 	}
 	var policyGen int64
 	if source, ok := i.host.Experience.(interface {

@@ -137,8 +137,12 @@ func TestHomeOfYesterdayIsShownAsFarAsItIsRight(t *testing.T) {
 		{"Continue Watching of a library, watched something", &owner, "tv.inprogress.2", 0, watched, "Film 1. Film 2. News. No guide. New next. New half. "},
 		{"watched something, a very slow disk", &owner, "tv.inprogress.2", time.Minute, watched, all + "Half. "},
 		{"watched something, a slow disk", &owner, "tv.inprogress.2", time.Second, watched, "Film 1. Film 2. News. No guide. New next. New half. "},
-		{"a library was taken away", &owner, nowhere, 0, func(_ *experience.HomeRevision, fresh *frontend.PageFreshness, _ map[core.RatingKey]core.Title, _ *onNowLineup) {
+		{"a library was taken away", &owner, nowhere, 0, func(_ *experience.HomeRevision, fresh *frontend.PageFreshness, titles map[core.RatingKey]core.Title, _ *onNowLineup) {
 			fresh.LibraryRights++
+			delete(titles, core.MovieKey(2))
+		}, "Film 1. News. No guide. Next. "},
+		{"signed out somewhere", &owner, nowhere, 0, func(_ *experience.HomeRevision, fresh *frontend.PageFreshness, _ map[core.RatingKey]core.Title, _ *onNowLineup) {
+			fresh.Grants++
 		}, ""},
 		{"titles changed", &kid, "home.continue", 0, func(rev *experience.HomeRevision, fresh *frontend.PageFreshness, titles map[core.RatingKey]core.Title, lineup *onNowLineup) {
 			rev.Policy++
@@ -150,9 +154,12 @@ func TestHomeOfYesterdayIsShownAsFarAsItIsRight(t *testing.T) {
 			adult.ContentRating = "R"
 			titles[adult.Key] = adult
 		}, "Film 1. News. No guide. Next. "},
-		{"their age limit", &kid, nowhere, 0, func(rev *experience.HomeRevision, fresh *frontend.PageFreshness, _ map[core.RatingKey]core.Title, _ *onNowLineup) {
+		{"their age limit", &kid, nowhere, 0, func(_ *experience.HomeRevision, fresh *frontend.PageFreshness, titles map[core.RatingKey]core.Title, _ *onNowLineup) {
 			fresh.Safety++
-		}, ""},
+			adult := film(2)
+			adult.ContentRating = "R"
+			titles[adult.Key] = adult
+		}, "Film 1. News. No guide. Next. "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

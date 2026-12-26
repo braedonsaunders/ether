@@ -610,11 +610,16 @@ type homeStamp struct {
 	authorization    string
 	own              string // the part of rights that is the viewer's own, and not counted
 	rights           string // the part of it that says what the viewer may or wants to see
+	access           string // counts what may say that too, and is mostly about somebody or something else
 	titles           string // for a viewer with limits: moves with every change to a title anywhere
 	recommendations  uint64
 	sectionCatalogue uint64
 	kindSync         uint64
 }
+
+// moved reports that titles on a screen with s may not be this viewer's any more. Each of
+// them is asked for again then, with what holds now.
+func (s homeStamp) moved(now homeStamp) bool { return s.titles != now.titles || s.access != now.access }
 
 func (s homeStamp) matches(other homeStamp, pluginItems bool) bool {
 	return s.authorization == other.authorization && s.recommendations == other.recommendations && s.sectionCatalogue == other.sectionCatalogue && (!pluginItems || s.kindSync == other.kindSync)
@@ -627,10 +632,11 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 	viewerJSON := *pr.User
 	viewerJSON.Thumb = "" // Home doesn't show it
 	userJSON, _ := json.Marshal(viewerJSON)
-	var layout, rows, config, catalog, libs, contents, kindSync, availability, pins, grants, accounts, safety, episodeOrder uint64
+	var layout, rows, look, limits, catalog, libs, contents, kindSync, availability, pins, grants, accounts, safety, episodeOrder uint64
 	if fn := s.getHost().PageFreshness; fn != nil {
 		f := fn()
-		layout, config, catalog, libs, contents, kindSync, availability = f.Layout, f.Config, f.Catalog, f.LibraryRights, f.Libraries, f.KindSync, f.Availability
+		look, limits = f.HomeSettings()
+		layout, catalog, libs, contents, kindSync, availability = f.Layout, f.Catalog, f.LibraryRights, f.Libraries, f.KindSync, f.Availability
 		// Somebody saved the layout. The rows of collections on it are read again
 		// every few minutes, and nobody looks for what is new on them.
 		rows = layout
@@ -671,11 +677,14 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 		}
 	}
 	hard := homeStampPart("viewer", viewer) + homeStampPart("availability", availability) + homeStampPart("layout", layout) + homeStampPart("collection rows", rows) +
-		homeStampPart("settings", config) + homeStampPart("libraries", libs) + homeStampPart("library contents", contents) + homeStampPart("restricted", restricted) +
+		homeStampPart("settings", look) + homeStampPart("setting limits", limits) + homeStampPart("libraries", libs) + homeStampPart("library contents", contents) + homeStampPart("restricted", restricted) +
 		homeStampPart("delegated", pr.User.Delegated) + homeStampPart("account", string(userJSON)) + homeStampPart("sections", gateHard) + homeStampPart("withdrawn", withdrawn) + own +
 		homeStampPart("grants", grants) + homeStampPart("accounts", accounts) + homeStampPart("safety", safety) + homeStampPart("episode order", episodeOrder)
 	ownRights := fmt.Sprintf("%t|%t|%s|%q|%q|%q", restricted, pr.User.Delegated, userJSON, rev.ViewerVisibility, rev.ViewerHidden, rev.SectionGatePolicy)
-	rights := fmt.Sprintf("%s|%d|%d|%d|%d|%d", ownRights, grants, accounts, safety, libs, config)
+	access := fmt.Sprintf("%d|%d|%d|%d", accounts, safety, libs, limits)
+	// Somebody was signed out or locked. What waits for an answer just now gets none that
+	// was made before that.
+	rights := fmt.Sprintf("%s|%d", ownRights, grants)
 	var titles string
 	if strict := s.getHost().StrictViewer; restricted || strict != nil && strict(pr.User) {
 		// A title that changed anywhere may be one they must no longer see, and
@@ -706,7 +715,7 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 	if recommendations == 0 {
 		recommendations = s.homeRecommendationRevision(pr.User.ID)
 	}
-	stamp := homeStamp{authorization: hard, own: ownRights, rights: rights, titles: titles, kindSync: kindSync, recommendations: recommendations}
+	stamp := homeStamp{authorization: hard, own: ownRights, rights: rights, access: access, titles: titles, kindSync: kindSync, recommendations: recommendations}
 	if section && !rev.ScopedSectionHubs {
 		stamp.sectionCatalogue = catalog
 	}

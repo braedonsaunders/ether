@@ -248,6 +248,7 @@ type setupCodeCarry struct{ code *admin.SetupCode }
 
 // App is a running Ether server.
 type App struct {
+	homeSettingsNamed    atomic.Pointer[namedHomeSettings]
 	setupHomeMu          sync.Mutex
 	streamScopes         streamScopes // provider scope per open vault stream
 	scopeMu              sync.Mutex   // orders provider scope updates

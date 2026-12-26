@@ -1092,7 +1092,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return 0
 		}
 		return a.personalize.LayoutVersion()
-	}, recommendationGen: a.recommendationRevision, now: a.fixtureClock(), rowConfigGen: a.cfg.Generation, liveHomeRevision: func(ctx context.Context, viewer *core.User) string {
+	}, recommendationGen: a.recommendationRevision, now: a.fixtureClock(), rowConfigGen: a.homeSettingsName, liveHomeRevision: func(ctx context.Context, viewer *core.User) string {
 		rev := a.availabilityHomeRowsRevision(ctx, viewer)
 		if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
 			liveCtx := core.WithLiveApp(ctx, string(protocol))

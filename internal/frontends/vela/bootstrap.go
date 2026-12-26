@@ -64,27 +64,9 @@ type bootstrapDeadline struct {
 	heroes map[string]heroSource
 }
 
-// rowTellsTitle reports whether a row's name can tell of a title that is not on
-// it, such as "Because You Watched ...", or was written by an AI model.
-func rowTellsTitle(view frontend.RowView) bool {
-	switch view.Kind {
-	case "because-you-watched", "taste-bridge", "finish-the-franchise", "llm":
-		return true
-	}
-	if strings.Contains(view.Key, "llm.") {
-		return true
-	}
-	for part := range strings.SplitSeq(view.Key, ".") {
-		if key, err := frontend.ParseRatingKey(part); err == nil && key != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func noteBootstrapPlainRow(r *http.Request, wireID string, view frontend.RowView) {
 	lease, ok := r.Context().Value(bootstrapDeadlineKey{}).(*bootstrapDeadline)
-	if !ok || view.Layout.Present.Surface != nil || rowTellsTitle(view) {
+	if !ok || view.Layout.Present.Surface != nil || view.TellsTitle() {
 		return
 	}
 	if lease.plain == nil {
@@ -660,7 +642,8 @@ func bootstrapInputsChanged(available bool, before, after frontend.PageFreshness
 		before, after uint64
 	}{
 		{"availability", before.Availability, after.Availability},
-		{"config", before.Config, after.Config},
+		{"config", before.HomeLimits, after.HomeLimits},
+		{"look", before.HomeLook, after.HomeLook},
 		{"layout", before.Layout, after.Layout},
 		{"grants", before.Grants, after.Grants},
 		{"accounts", before.Accounts, after.Accounts},
@@ -710,7 +693,7 @@ func (e *bootstrapEntry) bytes() int {
 }
 
 func sameBootstrapAccess(a, b frontend.PageFreshness) bool {
-	a.Layout, b.Layout = 0, 0
+	a.Layout, b.Layout, a.HomeLook, b.HomeLook = 0, 0, 0, 0
 	return a == b
 }
 
@@ -736,6 +719,7 @@ func (i *instance) bootstrapFreshness() frontend.PageFreshness {
 		return frontend.PageFreshness{}
 	}
 	f := i.host.PageFreshness()
-	return frontend.PageFreshness{Availability: f.Availability, Config: f.Config, Layout: f.Layout, Grants: f.Grants, Accounts: f.Accounts, Safety: f.Safety, Libraries: f.Libraries, Images: f.Images, Screens: f.Screens,
+	look, limits := f.HomeSettings()
+	return frontend.PageFreshness{Availability: f.Availability, HomeLook: look, HomeLimits: limits, Layout: f.Layout, Grants: f.Grants, Accounts: f.Accounts, Safety: f.Safety, Libraries: f.Libraries, Images: f.Images, Screens: f.Screens,
 		LibraryRights: f.LibraryRights, AccountAccess: f.AccountAccess}
 }

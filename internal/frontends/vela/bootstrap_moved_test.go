@@ -229,7 +229,7 @@ func TestRowTellsTitle(t *testing.T) {
 		{"home.continue", "continue-watching", false},
 		{"collection:12", "collection:12", false},
 	} {
-		if got := rowTellsTitle(frontend.RowView{Key: tc.key, Kind: tc.kind}); got != tc.want {
+		if got := (frontend.RowView{Key: tc.key, Kind: tc.kind}).TellsTitle(); got != tc.want {
 			t.Errorf("%s (%s) tells of a title: %v, want %v", tc.key, tc.kind, got, tc.want)
 		}
 	}

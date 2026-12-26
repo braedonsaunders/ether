@@ -66,7 +66,11 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 		d.Saved = &experience.SavedListings{Store: a.personalHomeDisk(), Background: a.background.Start,
 			Rights: func(ctx context.Context, viewer *core.User) (string, error) {
 				rights, _, err := a.savedPageInputs(ctx, viewer)
-				return rights, err
+				if err != nil {
+					return "", err
+				}
+				_, limits := a.homeSettings(a.cfg.Generation())
+				return rights + "." + strconv.FormatUint(limits, 36), nil
 			},
 			Counts: a.velaRowCounts, Busy: a.somebodyWaits,
 			Read: func(ctx context.Context) context.Context {
@@ -99,7 +103,7 @@ func (a *App) velaRowCounts() string {
 	if a.availability != nil {
 		f.Availability = a.availability.PublishedVisibilityGeneration()
 	}
-	return fmt.Sprint(f.Availability, f.Libraries, f.KindSync)
+	return fmt.Sprint(f.Availability, f.Libraries, f.KindSync, f.HomeLook)
 }
 
 func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) string {
