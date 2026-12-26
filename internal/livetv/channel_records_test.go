@@ -83,9 +83,8 @@ func TestLoopsDoNotReadUnchangedChannelsAgain(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.virtualGuide.mu.Lock()
+	s.Close() // its loops read the records that are emptied here
 	s.virtualGuide.entries = nil
-	s.virtualGuide.mu.Unlock()
 	s.records = channelRecords{}
 	if _, err := s.channelSummaries(t.Context()); err != nil {
 		t.Fatal(err)
