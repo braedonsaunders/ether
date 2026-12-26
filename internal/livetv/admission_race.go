@@ -82,7 +82,8 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 			waitUntil = time.Now().Add(s.longestSlotWait(ctx, c, pending))
 			restoreProbe(steadyProbeBudget)
 		}
-		for winner == nil && life.Err() == nil && running < 3 {
+		// An input that waits for a place opens nothing yet, so all of them may wait.
+		for winner == nil && life.Err() == nil && (running < 3 || waited) {
 			if remainingProbe() < steadyMinRemainingProbe {
 				if len(candidates) > 0 && len(failures) == 0 && errors.Is(last, core.ErrNotAvailable) {
 					last = context.DeadlineExceeded

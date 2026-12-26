@@ -20,11 +20,11 @@ func (soundingTranscoder) ProbeLive(ctx context.Context, input string) (*core.Me
 	return admissionTranscoder{}.ProbeLive(ctx, input)
 }
 
-// A channel with three sources, each with one connection. Whoever tunes gets a free one
+// A channel with four sources, each with one connection. Whoever tunes gets a free one
 // at once, however long the owner lets a full one be waited for; only when all are full
 // is there a wait, one for all of them.
 func TestATuneTakesTheFirstFreeSource(t *testing.T) {
-	const names = "abc"
+	const names = "abcd"
 	for _, steady := range []bool{false, true} {
 		t.Run(fmt.Sprintf("steady=%t", steady), func(t *testing.T) {
 			setup := func(t *testing.T, wait time.Duration, full string) (*Service, Channel, map[string]func()) {
@@ -101,9 +101,9 @@ func TestATuneTakesTheFirstFreeSource(t *testing.T) {
 			})
 			t.Run("all are full and one becomes free", func(t *testing.T) {
 				s, c, held := setup(t, long, names)
-				time.AfterFunc(500*time.Millisecond, held["b"])
+				time.AfterFunc(500*time.Millisecond, held["d"])
 				started := time.Now()
-				if got, err := tune(s, c, 1); err != nil || got != "input-b" || time.Since(started) >= long {
+				if got, err := tune(s, c, 1); err != nil || got != "input-d" || time.Since(started) >= long {
 					t.Fatalf("tuned %q after %s: %v", got, time.Since(started), err)
 				}
 			})
