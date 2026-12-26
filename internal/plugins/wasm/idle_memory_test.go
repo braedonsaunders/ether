@@ -306,9 +306,9 @@ globalThis.handle = function(req) {
 	}{{"grows at every refresh", false, 3, 4}, {"the service refuses from now on", true, 2, 2}} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				logins := 0
+				var logins atomic.Int32
 				run(t, func(context.Context) (json.RawMessage, error) {
-					if logins++; tc.refuses && logins > 1 {
+					if logins.Add(1); tc.refuses && logins.Load() > 1 {
 						return json.RawMessage(`{"status":401}`), nil
 					}
 					return json.RawMessage(`{"status":200}`), nil
@@ -318,14 +318,14 @@ globalThis.handle = function(req) {
 						time.Sleep(2*time.Hour - time.Minute)
 						synctest.Wait()
 					}
-					if logins < tc.atLeast || logins > tc.most {
-						t.Errorf("%d sign-ins in a day, want %d to %d", logins, tc.atLeast, tc.most)
+					if n := int(logins.Load()); n < tc.atLeast || n > tc.most {
+						t.Errorf("%d sign-ins in a day, want %d to %d", n, tc.atLeast, tc.most)
 					}
 					if !tc.refuses {
 						return
 					}
 					// The owner saves settings that are taken again.
-					before := logins
+					before := logins.Load()
 					tc.refuses = false
 					if _, err := p.Call(t.Context(), configure); err != nil {
 						t.Fatal(err)
@@ -333,8 +333,8 @@ globalThis.handle = function(req) {
 					refresh(t, p)
 					time.Sleep(12 * time.Hour)
 					synctest.Wait()
-					if logins != before+2 {
-						t.Errorf("%d sign-ins after the owner saved, want theirs and one more", logins-before)
+					if n := logins.Load() - before; n != 2 {
+						t.Errorf("%d sign-ins after the owner saved, want theirs and one more", n)
 					}
 				})
 			})
@@ -342,17 +342,18 @@ globalThis.handle = function(req) {
 	}
 	t.Run("closed in the middle", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			logins, ended := 0, false
+			var logins atomic.Int32
+			var ended atomic.Bool
 			run(t, func(ctx context.Context) (json.RawMessage, error) {
-				if logins++; logins == 1 {
+				if logins.Add(1) == 1 {
 					return json.RawMessage(`{"status":200}`), nil
 				}
 				<-ctx.Done()
-				ended = context.Cause(ctx) == context.Canceled
+				ended.Store(context.Cause(ctx) == context.Canceled)
 				return nil, ctx.Err()
 			}, func(p *Plugin) {
 				refresh(t, p)
-				for logins < 2 {
+				for logins.Load() < 2 {
 					time.Sleep(time.Second)
 					synctest.Wait()
 				}
@@ -362,8 +363,8 @@ globalThis.handle = function(req) {
 				synctest.Wait()
 				p.svc.mu.Lock()
 				defer p.svc.mu.Unlock()
-				if !ended || len(p.svc.idle) != 0 || p.svc.live != 0 {
-					t.Errorf("the sign-in ended=%v, %d instances idle, %d live", ended, len(p.svc.idle), p.svc.live)
+				if !ended.Load() || len(p.svc.idle) != 0 || p.svc.live != 0 {
+					t.Errorf("the sign-in ended=%v, %d instances idle, %d live", ended.Load(), len(p.svc.idle), p.svc.live)
 				}
 			})
 		})

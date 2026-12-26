@@ -6865,7 +6865,7 @@
   },
   {
     "path": "internal/plugins/wasm/wasm.go#pool",
-    "code": "type pool struct {\n\tmakeFn       func(context.Context) (instance, error)\n\tsize         int\n\twarm         bool\n\tmu           sync.Mutex // guards done, idle, live, inUse, building, waiting, waiters, holders, exhaustions and retryAt\n\tdone         bool\n\tidle         []instance\n\tlive         int // idle + lent + building + in-flight waiter handoffs (\u003c= size)\n\tinUse        int\n\tbuilding     int\n\twaiting      int\n\tprioWaiters  []*poolWaiter\n\tnormWaiters  []*poolWaiter\n\texhaustions  int64\n\tonExhaustion func(route string, stats PoolStats, handoffs int)\n\tnextLease    uint64\n\tholders      map[uint64]poolLeaseInfo\n\t// retry, when set, is how long a failed background build waits before\n\t// the next one; retryAt is when it may start. Only Keep's ranking pool\n\t// sets it.\n\tretry   time.Duration\n\tretryAt time.Time\n\tclock   func() time.Time\n\t// idleAge, when set, is how long an instance the pool can do without\n\t// stays (trim). since is when each idle one was returned.\n\tidleAge time.Duration\n\tsince   map[instance]time.Time\n\tsweep   *time.Timer // pending sweepIdle, nil when nothing can go\n\t// settled took the plugin's settings last, at configured. The others may\n\t// never have seen them, so trim keeps it. An edit reaches the plugin\n\t// before it is stored, so trim replaces nothing soon after one. prepare\n\t// gives a replacement the stored settings; current reports whether they\n\t// are still the latest.\n\tsettled    instance\n\tconfigured time.Time\n\tprepare    func(instance) (current func() bool, err error)\n}"
+    "code": "type pool struct {\n\tmakeFn       func(context.Context) (instance, error)\n\tsize         int\n\twarm         bool\n\tmu           sync.Mutex // guards done, idle, live, inUse, building, waiting, waiters, holders, exhaustions and retryAt\n\tdone         bool\n\tidle         []instance\n\tlive         int // idle + lent + building + in-flight waiter handoffs (\u003c= size)\n\tinUse        int\n\tbuilding     int\n\twaiting      int\n\tprioWaiters  []*poolWaiter\n\tnormWaiters  []*poolWaiter\n\texhaustions  int64\n\tonExhaustion func(route string, stats PoolStats, handoffs int)\n\tnextLease    uint64\n\tholders      map[uint64]poolLeaseInfo\n\t// retry, when set, is how long a failed background build waits before\n\t// the next one; retryAt is when it may start. Only Keep's ranking pool\n\t// sets it.\n\tretry   time.Duration\n\tretryAt time.Time\n\tclock   func() time.Time\n\t// idleAge, when set, is how long an instance the pool can do without\n\t// stays (trim). since is when each idle one was returned.\n\tidleAge time.Duration\n\tsince   map[instance]time.Time\n\tsweep   *time.Timer // pending sweepIdle at sweepAt, nil when nothing can go\n\tsweepAt time.Time\n\t// settled took the plugin's settings last, at configured. The others may\n\t// never have seen them, so trim keeps it. An edit reaches the plugin\n\t// before it is stored, so trim replaces nothing soon after one. prepare\n\t// gives a replacement the stored settings; current reports whether they\n\t// are still the latest.\n\tsettled    instance\n\tconfigured time.Time\n\tprepare    func(context.Context, instance) (current func() bool, err error)\n\t// A replacement signs in at the plugin's service again. replaced is when one was\n\t// last tried, and after one whose settings were refused none is tried until the\n\t// owner saves them again.\n\treplaced time.Time\n\trefused  bool\n\t// stopped ends a replacement that is being prepared when the pool closes.\n\tstopped context.Context\n\tstop    context.CancelFunc\n}"
   },
   {
     "path": "internal/plugins/wasm/wasm.go#configurePath",
@@ -6873,7 +6873,7 @@
   },
   {
     "path": "internal/plugins/wasm/wasm.go#poolIdleAge",
-    "code": "const (\n\t// poolIdleAge covers the pause between a plugin's regular refreshes, so\n\t// an instance they keep busy is not built again for each of them.\n\tpoolIdleAge = 10 * time.Minute\n\t// grownBytes is how much an instance must have grown to be replaced.\n\tgrownBytes = 16 \u003c\u003c 20\n)"
+    "code": "const (\n\t// poolIdleAge covers the pause between a plugin's regular refreshes, so\n\t// an instance they keep busy is not built again for each of them.\n\tpoolIdleAge = 10 * time.Minute\n\t// grownBytes is how much an instance must have grown to be replaced.\n\tgrownBytes = 16 \u003c\u003c 20\n\t// replaceRest is the time between two sign-ins that nobody asked for: with the\n\t// one at the start at most four a day.\n\treplaceRest = 6 * time.Hour\n)"
   },
   {
     "path": "internal/plugins/wasm/wasm.go#memoryInstance",
@@ -6973,7 +6973,11 @@
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*pool.armSweepLocked",
-    "code": "func (p *pool) armSweepLocked() {\n\tif p.sweep != nil || p.done {\n\t\treturn\n\t}\n\t_, grown := p.grownLocked()\n\tif len(p.idle) \u003e 1 || grown {\n\t\tp.sweep = time.AfterFunc(p.idleAge/2, p.sweepIdle)\n\t}\n}"
+    "code": "func (p *pool) armSweepLocked() {\n\tif p.done {\n\t\treturn\n\t}\n\tnow := p.now()\n\twait := p.idleAge / 2\n\tif len(p.idle) \u003c 2 {\n\t\tif _, grown := p.grownLocked(); !grown || p.refused {\n\t\t\treturn\n\t\t}\n\t\twait = max(wait, p.replaceableLocked().Sub(now))\n\t}\n\tat := now.Add(wait)\n\tswitch {\n\tcase p.sweep == nil:\n\t\tp.sweep, p.sweepAt = time.AfterFunc(wait, p.sweepIdle), at\n\tcase at.Before(p.sweepAt):\n\t\tp.sweep.Reset(wait)\n\t\tp.sweepAt = at\n\t}\n}"
+  },
+  {
+    "path": "internal/plugins/wasm/wasm.go#*pool.replaceableLocked",
+    "code": "// replaceableLocked is when a grown instance may be replaced: a while after the\n// plugin's last sign-in, whoever made it, and after the last try.\nfunc (p *pool) replaceableLocked() time.Time {\n\tlast := p.configured\n\tif p.replaced.After(last) {\n\t\tlast = p.replaced\n\t}\n\tif last.IsZero() {\n\t\treturn last\n\t}\n\treturn last.Add(replaceRest)\n}"
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*pool.configuring",
@@ -6981,11 +6985,11 @@
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*pool.settle",
-    "code": "func (p *pool) settle(in instance) {\n\tp.mu.Lock()\n\tp.settled, p.configured = in, p.now()\n\tp.mu.Unlock()\n}"
+    "code": "func (p *pool) settle(in instance) {\n\tp.mu.Lock()\n\tp.settled, p.configured, p.refused = in, p.now(), false\n\tp.mu.Unlock()\n}"
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*pool.sweepIdle",
-    "code": "func (p *pool) sweepIdle() {\n\tp.trim()\n\tp.mu.Lock()\n\tp.sweep = nil\n\tp.armSweepLocked()\n\tp.mu.Unlock()\n}"
+    "code": "func (p *pool) sweepIdle() {\n\tp.mu.Lock()\n\tp.sweep = nil\n\tp.mu.Unlock()\n\tp.trim()\n\tp.mu.Lock()\n\tp.armSweepLocked()\n\tp.mu.Unlock()\n}"
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*pool.grownLocked",
@@ -6993,7 +6997,7 @@
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*pool.trim",
-    "code": "// trim gives back the memory of idle instances. It closes those beyond the\n// first that nothing borrowed for idleAge, and replaces one that grew much\n// and has not grown again since. The replacement is built and given the\n// plugin's settings first, so the next call finds a ready instance.\nfunc (p *pool) trim() {\n\tp.mu.Lock()\n\tnow := p.now()\n\tvar closing []instance\n\t// Instances return to the end and are lent from there.\n\tfor i := 0; !p.done \u0026\u0026 i \u003c len(p.idle) \u0026\u0026 len(p.idle) \u003e 1; {\n\t\tin := p.idle[i]\n\t\tif in == p.settled || now.Sub(p.since[in]) \u003c p.idleAge {\n\t\t\ti++\n\t\t\tcontinue\n\t\t}\n\t\tp.idle = slices.Delete(p.idle, i, i+1)\n\t\tdelete(p.since, in)\n\t\tp.live--\n\t\tclosing = append(closing, in)\n\t}\n\tvar grown instance\n\tconfigured := p.configured\n\tfor _, in := range p.idle {\n\t\tif m, ok := in.(memoryInstance); ok \u0026\u0026 !p.done \u0026\u0026 now.Sub(configured) \u003e= p.idleAge {\n\t\t\tif at, much := m.grownSince(); much \u0026\u0026 now.Sub(at) \u003e= p.idleAge {\n\t\t\t\tgrown = in\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t}\n\tp.mu.Unlock()\n\tfor _, in := range closing {\n\t\tin.closeInstance()\n\t}\n\tif grown == nil {\n\t\treturn\n\t}\n\tfresh, err := p.runMakeFn(context.Background())\n\tif err != nil {\n\t\treturn // the grown one goes on; the next sweep tries again\n\t}\n\tcurrent := func() bool { return true }\n\tif p.prepare != nil {\n\t\tif current, err = p.prepare(fresh); err != nil {\n\t\t\tfresh.closeInstance()\n\t\t\treturn\n\t\t}\n\t}\n\tp.mu.Lock()\n\tn := slices.Index(p.idle, grown)\n\tif n \u003c 0 || p.done || !p.configured.Equal(configured) || !current() {\n\t\t// Lent, closed or given new settings meanwhile.\n\t\tp.mu.Unlock()\n\t\tfresh.closeInstance()\n\t\treturn\n\t}\n\tp.idle[n] = fresh\n\tdelete(p.since, grown)\n\tp.since[fresh] = now\n\tif p.settled == grown {\n\t\tp.settled = fresh\n\t}\n\tp.mu.Unlock()\n\tgrown.closeInstance()\n}"
+    "code": "// trim gives back the memory of idle instances. It closes those beyond the\n// first that nothing borrowed for idleAge, and replaces one that grew much\n// and has not grown again since. The replacement is built and given the\n// plugin's settings first, so the next call finds a ready instance. That can\n// mean a sign-in, so it is done rarely (replaceRest).\nfunc (p *pool) trim() {\n\tp.mu.Lock()\n\tnow := p.now()\n\tvar closing []instance\n\t// Instances return to the end and are lent from there.\n\tfor i := 0; !p.done \u0026\u0026 i \u003c len(p.idle) \u0026\u0026 len(p.idle) \u003e 1; {\n\t\tin := p.idle[i]\n\t\tif in == p.settled || now.Sub(p.since[in]) \u003c p.idleAge {\n\t\t\ti++\n\t\t\tcontinue\n\t\t}\n\t\tp.idle = slices.Delete(p.idle, i, i+1)\n\t\tdelete(p.since, in)\n\t\tp.live--\n\t\tclosing = append(closing, in)\n\t}\n\tvar grown instance\n\tconfigured := p.configured\n\tmay := !p.done \u0026\u0026 !p.refused \u0026\u0026 !now.Before(p.replaceableLocked())\n\tfor _, in := range p.idle {\n\t\tif m, ok := in.(memoryInstance); ok \u0026\u0026 may {\n\t\t\tif at, much := m.grownSince(); much \u0026\u0026 now.Sub(at) \u003e= p.idleAge {\n\t\t\t\tgrown = in\n\t\t\t\tp.replaced = now\n\t\t\t\tbreak\n\t\t\t}\n\t\t}\n\t}\n\tif p.stopped == nil {\n\t\tp.stopped, p.stop = context.WithCancel(context.Background())\n\t}\n\tstopped := p.stopped\n\tp.mu.Unlock()\n\tfor _, in := range closing {\n\t\tin.closeInstance()\n\t}\n\tif grown == nil {\n\t\treturn\n\t}\n\tfresh, err := p.runMakeFn(stopped)\n\tif err != nil {\n\t\treturn // the grown one goes on; tried again after the rest\n\t}\n\tcurrent := func() bool { return true }\n\tif p.prepare != nil {\n\t\tif current, err = p.prepare(stopped, fresh); err != nil {\n\t\t\tfresh.closeInstance()\n\t\t\tp.mu.Lock()\n\t\t\tp.refused = p.configured.Equal(configured) // not when the owner saved meanwhile\n\t\t\tp.mu.Unlock()\n\t\t\treturn\n\t\t}\n\t}\n\tp.mu.Lock()\n\tn := slices.Index(p.idle, grown)\n\tif n \u003c 0 || p.done || !p.configured.Equal(configured) || !current() {\n\t\t// Lent, closed or given new settings meanwhile.\n\t\tp.mu.Unlock()\n\t\tfresh.closeInstance()\n\t\treturn\n\t}\n\tp.idle[n] = fresh\n\tdelete(p.since, grown)\n\tp.since[fresh] = now\n\tif p.settled == grown {\n\t\tp.settled = fresh\n\t}\n\tp.mu.Unlock()\n\tgrown.closeInstance()\n}"
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*pool.fill",
@@ -7005,7 +7009,7 @@
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*pool.close",
-    "code": "func (p *pool) close() {\n\tp.mu.Lock()\n\tif p.done {\n\t\tp.mu.Unlock()\n\t\treturn\n\t}\n\tp.done = true\n\ttoClose := p.idle\n\tp.idle, p.since, p.settled = nil, nil, nil\n\tif p.sweep != nil {\n\t\tp.sweep.Stop()\n\t}\n\tp.live -= len(toClose)\n\twaiters := append(p.prioWaiters, p.normWaiters...)\n\tp.prioWaiters = nil\n\tp.normWaiters = nil\n\tfor _, w := range waiters {\n\t\tclose(w.ch)\n\t}\n\tp.mu.Unlock()\n\tfor _, in := range toClose {\n\t\tin.closeInstance()\n\t}\n}"
+    "code": "func (p *pool) close() {\n\tp.mu.Lock()\n\tif p.done {\n\t\tp.mu.Unlock()\n\t\treturn\n\t}\n\tp.done = true\n\ttoClose := p.idle\n\tp.idle, p.since, p.settled = nil, nil, nil\n\tif p.sweep != nil {\n\t\tp.sweep.Stop()\n\t}\n\tif p.stop != nil {\n\t\tp.stop()\n\t}\n\tp.live -= len(toClose)\n\twaiters := append(p.prioWaiters, p.normWaiters...)\n\tp.prioWaiters = nil\n\tp.normWaiters = nil\n\tfor _, w := range waiters {\n\t\tclose(w.ch)\n\t}\n\tp.mu.Unlock()\n\tfor _, in := range toClose {\n\t\tin.closeInstance()\n\t}\n}"
   },
   {
     "path": "internal/plugins/wasm/wasm.go#Engine.fields.md",
@@ -7053,7 +7057,7 @@
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*Plugin.configureReplacement",
-    "code": "// configureReplacement gives an instance built to replace another one the\n// plugin's settings, as the host does once after it opens the plugin.\nfunc (p *Plugin) configureReplacement(in instance) (current func() bool, err error) {\n\tctx := context.Background()\n\tif p.callContext != nil {\n\t\tctx = p.callContext(ctx)\n\t}\n\tvar version uint64\n\tif err := p.configureIsolated(ctx, in, \u0026version); err != nil {\n\t\treturn nil, err\n\t}\n\tif js, ok := in.(*jsInstance); ok {\n\t\tif js.pendingJobs {\n\t\t\treturn nil, pendingInitJobsError()\n\t\t}\n\t\tjs.built = js.rt.Mem().Size() // large settings are not growth\n\t\tjs.peak = js.built\n\t}\n\treturn func() bool { return p.settingsVersion.Load() == version }, nil\n}"
+    "code": "// configureReplacement gives an instance built to replace another one the\n// plugin's settings, as the host does once after it opens the plugin.\nfunc (p *Plugin) configureReplacement(ctx context.Context, in instance) (current func() bool, err error) {\n\tif p.callContext != nil {\n\t\tctx = p.callContext(ctx)\n\t}\n\tvar version uint64\n\tif err := p.configureIsolated(ctx, in, \u0026version); err != nil {\n\t\treturn nil, err\n\t}\n\tif js, ok := in.(*jsInstance); ok {\n\t\tif js.pendingJobs {\n\t\t\treturn nil, pendingInitJobsError()\n\t\t}\n\t\tjs.built = js.rt.Mem().Size() // large settings are not growth\n\t\tjs.peak = js.built\n\t}\n\treturn func() bool { return p.settingsVersion.Load() == version }, nil\n}"
   },
   {
     "path": "internal/plugins/wasm/wasm.go#*Plugin.ID",

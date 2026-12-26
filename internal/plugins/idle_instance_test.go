@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -30,12 +32,15 @@ func TestReplacedInstanceHasTheSavedSettings(t *testing.T) {
 		env.m.RegisterRuntime("hosted", HostedRuntimeFactory(eng))
 		proxy := &url.URL{Scheme: "socks5h", Host: "proxy.example:1080"}
 		policy := egress.Policy{Enabled: true, Indexers: true, Proxy: proxy}
+		var mu sync.Mutex
 		var logins []string
 		env.m.client = &http.Client{Transport: dataRoundTripper(func(r *http.Request) (*http.Response, error) {
 			if got, err := policy.ExplicitProxy(egress.CapPlugins, r); err != nil || got != proxy {
 				t.Errorf("a login left over %v, %v, not over the owner's route", got, err)
 			}
+			mu.Lock()
 			logins = append(logins, r.URL.Query().Get("token"))
+			mu.Unlock()
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader([]byte("ok"))), Header: make(http.Header), Request: r}, nil
 		})}
 		var doc map[string]any
@@ -87,9 +92,15 @@ globalThis.handle = function(req) {
 		if got := ask("big"); got != "second" {
 			t.Fatalf("the plugin answers with %q", got)
 		}
+		mu.Lock()
 		before := len(logins)
+		mu.Unlock()
 		time.Sleep(7 * time.Hour)
-		if after := logins[before:]; len(after) != 1 || after[0] != "second" {
+		synctest.Wait()
+		mu.Lock()
+		after := slices.Clone(logins[before:])
+		mu.Unlock()
+		if len(after) != 1 || after[0] != "second" {
 			t.Fatalf("logins of the new instance = %q, want one with the saved token", after)
 		}
 		if got := ask("small"); got != "second" {
