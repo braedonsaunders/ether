@@ -299,6 +299,12 @@ func (l *savedListingRuntime) leaveOut(ctx context.Context, viewer *core.User, r
 	for _, title := range visibility.Available(ctx, viewer, all) {
 		available[title.Key] = true
 	}
+	// With a share of the libraries, the rules of the one that holds a title count as well, and
+	// only the question about that title asks for them.
+	titleCtx, shared := ctx, visibility.TitleScope != nil && frontend.LibraryRestricted(viewer)
+	if shared && visibility.PrepareTitleScope != nil {
+		titleCtx = visibility.PrepareTitleScope(ctx, viewer, all)
+	}
 	type judged struct {
 		kind, id string
 		listed   bool
@@ -353,7 +359,12 @@ func (l *savedListingRuntime) leaveOut(ctx context.Context, viewer *core.User, r
 				title, there := titles[key]
 				if ref.Kind == string(frontend.RowEntryTitle) && there {
 					// Whether it is available was asked above for all of them at once.
-					holds = (listed || available[key]) && visibility.Playable(ctx, viewer, &title)
+					holds = listed || available[key]
+					if holds && shared {
+						holds = visibility.RowTitle(titleCtx, viewer, &title, listed)
+					} else if holds {
+						holds = visibility.Playable(ctx, viewer, &title)
+					}
 				} else {
 					_, err := l.options.ResolveEntry(ctx, viewer, req.Device, req.Protocol, ref)
 					holds = err == nil
