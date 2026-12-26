@@ -213,7 +213,17 @@ func TestPlaybackEmitsAllDomainEvents(t *testing.T) {
 	}
 
 	// 8. Stall/rebuffer -> playback.stream.stalled.
+	// It says how much film lay ready and how fast the device took it.
 	h.clock.Advance(time.Second)
+	playing := m.lookup(ps.ID)
+	info, copy := playing.current().infoSnapshot(), playing.current()
+	original := copy.src
+	copy.src = bufferedSource{MediaSource: original, bytes: int64(float64(info.Size) * 60 / info.Duration.Seconds())}
+	playing.speedMu.Lock()
+	for range 4 {
+		playing.clientWrites.add(5_625_000, time.Second, h.clock.Now())
+	}
+	playing.speedMu.Unlock()
 	m.PlaybackProgress(owner.ID, "shield-tv", movieKey, 96*time.Second, "buffering")
 	h.clock.Advance(4 * time.Second)
 	m.PlaybackProgress(owner.ID, "shield-tv", movieKey, 96*time.Second, "playing")
@@ -221,6 +231,14 @@ func TestPlaybackEmitsAllDomainEvents(t *testing.T) {
 	if err := reg.ValidatePayload(evStall.Type, evStall.Payload); err != nil {
 		t.Fatalf("stalled invalid: %v", err)
 	}
+	stallP, err := events.DecodePayload[events.PlaybackStreamStalledPayload](evStall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := stallP.Report; r.ReadyMS < 59_000 || r.ReadyMS > 60_000 || r.SentKbps != 45_000 {
+		t.Fatalf("pause with %d ms ready and %d kbps to the device, want 60000 and 45000", r.ReadyMS, r.SentKbps)
+	}
+	copy.src = original
 
 	// 9. Source failover -> playback.source.failover.
 	h.clock.Advance(time.Second)

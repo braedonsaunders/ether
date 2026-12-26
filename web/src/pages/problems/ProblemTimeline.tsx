@@ -224,6 +224,7 @@ function TimelineStep({
     message = t("The shared folder is no longer used for the database");
   const beforeRecording = entry.detail?.beforeRecording === "true";
   const detail = Object.entries(entry.detail ?? {}).filter(([key, value]) => {
+    if (key.startsWith("report.")) return false; // figures for the exported problem
     if (key === "beforeRecording" || key === "volume" || key === "cacheBlocked") return false;
     if (reason) return Boolean(value) && (key === "viewer" || key === "note");
     return !playId || (key !== "playId" && key !== "sessionId");

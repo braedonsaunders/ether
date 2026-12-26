@@ -215,6 +215,14 @@ type PlaybackSourceFailoverPayload struct {
 	Attempt       int    `json:"attempt" event:"label=Failover attempt;example=1"`
 }
 
+// PlaybackStallReport says for an exported problem which side a pause came from.
+// Zero or empty is not known.
+type PlaybackStallReport struct {
+	ReadyMS        int64  `json:"readyMs,omitempty" event:"label=Film ready in Ether;unit=ms;example=60000"`
+	SentKbps       int64  `json:"sentKbps,omitempty" event:"label=Speed to the device;unit=kbps;example=45000"`
+	SourceProtocol string `json:"sourceProtocol,omitempty" event:"label=Source protocol;example=usenet"`
+}
+
 // PlaybackStreamStalledPayload is emitted when playback stalls/rebuffers.
 type PlaybackStreamStalledPayload struct {
 	SessionID  string `json:"sessionId" event:"label=Session ID;example=sess_01"`
@@ -222,6 +230,8 @@ type PlaybackStreamStalledPayload struct {
 	StallCount int    `json:"stallCount" event:"label=Stall count;example=1"`
 	PositionMS int64  `json:"positionMs" event:"label=Position;duration_ms;unit=ms;example=915000"`
 	BufferMS   int64  `json:"bufferMs" event:"label=Buffer depth;duration_ms;unit=ms;example=0"`
+
+	Report PlaybackStallReport `json:"report"`
 	PlaybackSessionContext
 }
 
