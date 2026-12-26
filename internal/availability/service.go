@@ -26,6 +26,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -57,6 +58,8 @@ func (s FeedUpgradeState) WaitingForPeers() bool {
 }
 
 type Deps struct {
+	// Settled, when set, is closed once the first pages after a start are built.
+	Settled          <-chan struct{}
 	FeedUpgradeState func() FeedUpgradeState
 	DB               *sql.DB
 	Config           func() config.Config
@@ -517,6 +520,21 @@ func (s *Service) verifyTitle(ctx context.Context, key core.RatingKey, now time.
 	return &ep, nil
 }
 
+// withReleaseDates reads the release dates of a recent film that has copies but
+// was never asked about. Without an answer its copies are judged as usual.
+func (s *Service) withReleaseDates(ctx context.Context, t *core.Title, now time.Time) *core.Title {
+	c, ok := s.d.Catalog.(interface {
+		ReadReleaseDates(context.Context, core.RatingKey) (*core.Title, error)
+	})
+	if !ok || !releasepolicy.MoviePublicationFor(t, now).DatesUnknown {
+		return t
+	}
+	if dated, err := c.ReadReleaseDates(ctx, t.Key); err == nil && dated != nil {
+		return dated
+	}
+	return t
+}
+
 // RequestDiscoverySeed records demand for discovery seeding on the next
 // background cycle. Cluster bus handlers can call it without doing any I/O.
 func (s *Service) RequestDiscoverySeed() { s.discoveryDemand.Store(true) }
@@ -566,11 +584,26 @@ func (s *Service) Run(ctx context.Context) {
 // Cycle explicitly runs release maintenance, including discovery seeding.
 func (s *Service) Cycle(ctx context.Context) error { return s.cycle(ctx, true) }
 
+func (s *Service) settled() bool {
+	if s.d.Settled == nil {
+		return true
+	}
+	select {
+	case <-s.d.Settled:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	if !s.runMu.TryLock() {
 		return nil
 	}
 	defer s.runMu.Unlock()
+	// The check of saved releases reads all that are due. Behind the server it
+	// waits for the first pages after a start; the next cycle does it.
+	verify := seedDiscovery || s.settled()
 	seedDiscovery = s.discoveryDemand.Swap(false) || seedDiscovery
 	_, cfg := s.discoverySnap()
 	if seedDiscovery && !s.cacheSeeded {
@@ -639,7 +672,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 			s.log.Warn("availability gate review failed", "error", err)
 		}
 	}
-	if s.checksEnabled(cfg) {
+	if verify && s.checksEnabled(cfg) {
 		if err := s.verify(ctx); err != nil && !benign(err) {
 			return err
 		}
@@ -889,6 +922,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			}
 			continue
 		}
+		t = s.withReleaseDates(parent, t, nowTime)
 		// Only content-addressed torrents can be checked across generations.
 		// An old grab or stream link still needs a current descriptor.
 		canCheck := !titleChecked && (cfg.Verify || s.needsPlayableGate(*t, nowTime, cfg)) &&

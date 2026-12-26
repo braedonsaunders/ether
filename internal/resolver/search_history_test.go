@@ -1354,7 +1354,7 @@ func TestHistoryFiltersAndIndexes(t *testing.T) {
 	defer svc.Close()
 	var def string
 	if store.DialectOf(db) == store.Postgres {
-		_ = db.QueryRowContext(ctx, `SELECT indexdef FROM pg_indexes WHERE indexname='resolver_history_kind_at'`).Scan(&def)
+		_ = db.QueryRowContext(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname='resolver_history_kind_at'`).Scan(&def)
 	} else {
 		_ = db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='index' AND name='resolver_history_kind_at'`).Scan(&def)
 	}

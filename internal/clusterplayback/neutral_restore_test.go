@@ -116,7 +116,9 @@ func testNeutralControls(t *testing.T, loseOwner bool) {
 				case 4:
 					o.Roles = config.NodeRoles{config.RoleDelivery}
 				default:
+					// As a full server: it has a converter, which is of no use here.
 					o.Roles = config.NodeRoles{config.RoleServer, config.RoleDelivery}
+					o.LocalRecovery = &fakeLocalRecovery{startErr: core.ErrNotAvailable}
 				}
 				// Production uses one placement verifier bound to each server,
 				// rather than the shared fixture's original-controller verifier.
@@ -169,6 +171,7 @@ func testNeutralControls(t *testing.T, loseOwner bool) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				tc = ownConverter{tc}
 				node := hub.Node(ids[i+2].NodeID)
 				events := sessions.NewEventBus(node, active)
 				defer events.Close()
@@ -422,3 +425,9 @@ func testNeutralControls(t *testing.T, loseOwner bool) {
 		})
 	}
 }
+
+// ownConverter is a full server's own converter. It knows nothing of a film that
+// is converted elsewhere.
+type ownConverter struct{ core.Transcoder }
+
+func (ownConverter) Session(string) (core.HLSSession, bool) { return nil, false }

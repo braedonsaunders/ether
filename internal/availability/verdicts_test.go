@@ -2,11 +2,13 @@ package availability
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type recentMovies struct{ *fakeCatalog }
@@ -120,5 +122,45 @@ func TestSectionLoadsJudgeNoFeedReleaseOnceVerdictsExist(t *testing.T) {
 	}
 	if v.judged != 0 {
 		t.Fatalf("repeat section load under new policy judged %d releases", v.judged)
+	}
+}
+
+// The stored verdicts of a page are looked up one by one. Asked with a policy
+// the statistics do not know, as after a change of the quality settings,
+// SQLite expects few rows for it and would read all of them for every release.
+func TestStoredVerdictsAreLookedUpByRelease(t *testing.T) {
+	x := setup(t)
+	if store.DialectOf(x.s.db) != store.SQLite {
+		t.Skip("SQLite's plan")
+	}
+	store.CaptureStatementArgs(true)
+	t.Cleanup(func() { store.CaptureStatementArgs(false) })
+	ctx, stats := store.WithQueryStats(t.Context())
+	movie := core.Title{Key: core.MovieKey(1)}
+	x.s.storedVerdicts(ctx, "a new policy", []feedPair{{t: &movie, r: core.Release{ID: "a"}}}, []string{"digest"})
+	var plan []string
+	for _, stmt := range stats.Statements() {
+		if !strings.Contains(stmt.SQL, "availability_verdicts") {
+			continue
+		}
+		rows, err := x.s.db.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+stmt.SQL, stmt.Args[0]...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(plan) != 2 || !strings.Contains(plan[1], "rating_key=? AND release_id=? AND digest=?") {
+		t.Fatalf("verdicts are not looked up by release: %q", plan)
 	}
 }

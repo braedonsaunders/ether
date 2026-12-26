@@ -51,8 +51,11 @@ func (s *Server) playbackNeverDelivered(ps *frontend.PlaySession, encoders []*tr
 	converted := false
 	for _, entry := range encoders {
 		// A decision reserves a binding even for direct play. Until an encoder
-		// starts, that binding uses the source's delivered-byte evidence.
-		if !entry.started && entry.failErr == nil && entry.decision.Kind == frontend.DecisionDirectPlay {
+		// starts, that binding uses the source's delivered-byte evidence. A client
+		// can also ignore a planned conversion and read the original: the source
+		// reports direct play only once its own bytes went to the client.
+		if !entry.started && entry.failErr == nil &&
+			(entry.decision.Kind == frontend.DecisionDirectPlay || ps != nil && ps.Decision == frontend.DecisionDirectPlay) {
 			continue
 		}
 		converted = true

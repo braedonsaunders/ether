@@ -73,11 +73,11 @@ func (a *App) pruners() []pruner {
 	add("watchlist", a.watchlist != nil, func(ctx context.Context) (int64, error) { return a.watchlist.Prune(ctx) })
 	add("notify", a.notifications != nil, func(ctx context.Context) (int64, error) { return a.notifications.Prune(ctx) })
 	add("artwork_cache", a.cfg != nil && a.opts.DataDir != "", a.pruneArtworkCache)
+	add("client_logs", a.clientLogs != nil, func(context.Context) (int64, error) { return a.clientLogs.Prune() })
 	add("frontend_devices", a.db != nil, func(ctx context.Context) (int64, error) {
 		return store.PruneBatched(ctx, store.BackgroundDB(a.db), `DELETE FROM frontend_clients_seen WHERE (surface,device_hash) IN (SELECT surface,device_hash FROM frontend_clients_seen WHERE last_seen<? ORDER BY last_seen LIMIT ?)`, time.Now().Add(-30*24*time.Hour).Unix())
 	})
 	add("artwork", a.artwork != nil, func(ctx context.Context) (int64, error) { return a.artwork.Prune(ctx) })
-	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })
 	add("pre-rolls", a.prerolls != nil, func(ctx context.Context) (int64, error) { return 0, a.prerolls.Prune(ctx) })
 	add("flows", a.flowsRT != nil && a.flowsRT.engine != nil, func(ctx context.Context) (int64, error) { return 0, a.flowsRT.engine.Prune(ctx) })
 	add("recommendations", a.personalize != nil, func(ctx context.Context) (int64, error) { return a.personalize.Prune(ctx) })
@@ -91,6 +91,8 @@ func (a *App) pruners() []pruner {
 			})
 		}
 	}
+	// Last, since an update can leave it work for hours: millions of old numbers.
+	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })
 	return ps
 }
 

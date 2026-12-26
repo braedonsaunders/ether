@@ -448,6 +448,21 @@ func TestPluginByteSourceDirectPlayRangesSuffixAndParallel(t *testing.T) {
 	}
 }
 
+type playheadBufferSource struct{}
+
+func (playheadBufferSource) BufferedFrom(playID string, from int64) (int64, bool) {
+	return from + int64(len(playID)), true
+}
+
+func TestKindMediaSourceForwardsTheBufferOfAPlayhead(t *testing.T) {
+	if n, ok := (&kindMediaSource{inner: playheadBufferSource{}}).BufferedFrom("play", 10); n != 14 || !ok {
+		t.Fatalf("forwarded %d, %v", n, ok)
+	}
+	if n, ok := (&kindMediaSource{inner: struct{}{}}).BufferedFrom("play", 10); n != 0 || ok {
+		t.Fatalf("a source that cannot tell answered %d, %v", n, ok)
+	}
+}
+
 type leadTakingSource struct{ position, lead int64 }
 
 func (s *leadTakingSource) DrivingReadAhead(playID string, position, n int64) bool {

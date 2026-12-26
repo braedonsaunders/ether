@@ -59,6 +59,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/loudness"
 	"github.com/braedonsaunders/ether/internal/lru"
@@ -208,7 +209,7 @@ type Options struct {
 	// channels exist before any bubble, and the Plex GDM responder, whose
 	// UDP sockets cannot be faked: either would stop the bubble's clock.
 	// None of them touches the database. An unfinished upgrade goes on
-	// without upgradeHeadStart.
+	// without waiting for the start to settle.
 	fixtureFakeClock bool
 	// fixtureListenPacket, when set, opens the shared LAN discovery socket
 	// in place of a UDP socket.
@@ -257,6 +258,8 @@ type App struct {
 	syncedScope          string
 	catalogueAdmission   *semaphore.Weighted
 	catalogueBulkReserve *semaphore.Weighted
+	settled              chan struct{}         // closed once the start has settled; nil where nothing waits for it
+	keepReaders          func(context.Context) // of SQLite, while nobody asks
 	sqliteReadGate       *store.CatalogueReadGate
 	sqliteBulkAdmission  *semaphore.Weighted
 	sqliteBulkRender     *semaphore.Weighted
@@ -295,6 +298,7 @@ type App struct {
 	arrMu          sync.Mutex
 	arrDownloads   *arrdownload.Service
 	arrSweeps      map[string]*arrCataloguePass // guarded by arrMu
+	arrStatesTried map[string]time.Time         // guarded by arrMu
 	arrEvents      chan queuedArrEvent
 	catalogueWake  chan struct{}
 	prowlarrMu     sync.Mutex
@@ -348,6 +352,7 @@ type App struct {
 	// (heartbeated; see rolling.go).
 	drainMu     sync.Mutex
 	draining    atomic.Bool
+	carried     carriedSessions
 	drainOwners atomic.Uint32
 	// serving is set once the public listener serves requests and cleared
 	// when Run returns. A full server without a deployment file reports
@@ -473,6 +478,7 @@ type App struct {
 	liveTVOwnerHandler http.Handler
 	liveTVOnAirHandler http.Handler
 	liveDVRLibrary     *dvrLibrary
+	recordingGenres    recordingGenres
 	calendar           *calendar.Service
 	trackprefs         *trackprefs.Service
 	markers            *markers.Service
@@ -485,6 +491,7 @@ type App struct {
 	safety             *safety.Service
 	updates            *updateState
 	frontends          *frontendRuntime
+	clientLogs         *logfile.ClientLogs
 	clientsDirOnce     sync.Once
 	clientsDir         config.ClientsDirInfo
 	velaOnce           sync.Once
@@ -526,8 +533,15 @@ type App struct {
 	// readPending reads the restore record (backup.ReadPending when nil).
 	readPending func(dataDir string) (*backup.Pending, error)
 	// integrity is the database's last integrity check (SQLite).
-	integrity           atomic.Pointer[store.Integrity]
-	integrityChecking   atomic.Bool
+	integrity         atomic.Pointer[store.Integrity]
+	integrityChecking atomic.Bool
+	shrink            atomic.Pointer[databaseShrink]
+	firstSyncRuns     atomic.Bool // a new server's first catalogue sync
+	// checkRun is the database check that maintenance may end, nil while none
+	// runs (database_check.go).
+	checkRun            atomic.Pointer[checkRun]
+	checkLimits         store.CheckLimits // zero: store.DefaultCheckLimits
+	upgradeCheck        atomic.Bool       // checkRun is the one after an upgrade
 	upgradeSpacePending atomic.Bool
 	// integrityCheckFailed is why the console's last database check could
 	// not run, nil after one that ran.
@@ -609,6 +623,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		opts.Version = updater.Version
 	}
 	a := &App{opts: opts, badReleaseWake: make(chan struct{}, 1), catalogStatusWanted: make(chan struct{}, 1), logs: admin.NewLogBuffer(4000), playLogs: stats.NewSessionLogSink()}
+	a.clientLogs = logfile.NewClientLogs(filepath.Join(opts.DataDir, "logs"))
 	if opts.front == nil {
 		// Not started through Serve: nothing will announce a listening moment.
 		a.listening.release()
@@ -973,6 +988,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 			if err := a.buildLiveTVRole(ctx, cfg); err != nil {
 				return nil, err
 			}
+			a.startHardwareChecks(ctx)
 			started = true
 			return a, nil
 		}
@@ -1123,7 +1139,7 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 			return err
 		}
 	}
-
+	a.startHardwareChecks(ctx)
 	return nil
 }
 
@@ -1419,14 +1435,19 @@ func (a *App) Run(ctx context.Context) error {
 		background.run(ctx, "debrid claim shadow", func(ctx context.Context) { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
 	}
 	background.run(ctx, "keep", a.keepRunner.Run)
+	background.run(ctx, "recommendations ahead", a.loadHomesAhead)
+	background.run(ctx, "live rows ahead", a.prepareLiveHomes)
+	if a.keepReaders != nil {
+		background.run(ctx, "keep catalogue readers", a.keepReaders)
+	}
 	background.run(ctx, "warm playback policy", func(ctx context.Context) { a.warmPlaybackPolicy(ctx) })
-	background.run(ctx, "catalog sort title repair", func(ctx context.Context) { a.catalog.RunSortTitleRepair(ctx) })
-	background.run(ctx, "repair source aliases", func(ctx context.Context) { a.repairSourceAliases(ctx) })
+	background.run(ctx, "catalog sort title repair", a.whenSettled(a.catalog.RunSortTitleRepair))
+	background.run(ctx, "repair source aliases", a.whenSettled(a.repairSourceAliases))
 	background.run(ctx, "restoring watch state", func(ctx context.Context) {
 		a.cluster.RunAsLeader(ctx, "restoring watch state", a.restoreFreshWatchState)
 	})
 	background.run(ctx, "playback finish startup", func(ctx context.Context) { a.playback.FinishStartup(ctx) })
-	background.run(ctx, "import legacy media files", func(ctx context.Context) { a.importLegacyMediaFiles(ctx) })
+	background.run(ctx, "import legacy media files", a.afterSnapshot(a.importLegacyMediaFiles))
 	background.run(ctx, "local files", func(ctx context.Context) { a.startLocalFiles(ctx) })
 
 	background.run(ctx, "node control", func(ctx context.Context) { a.runNodeControl(ctx) })
@@ -1448,10 +1469,14 @@ func (a *App) Run(ctx context.Context) error {
 	background.run(ctx, "deferred postgres indexes", func(ctx context.Context) { a.runDeferredPostgresIndexes(ctx) })
 	background.run(ctx, "vault postgres search indexes", func(ctx context.Context) { vault.RunPostgresSearchIndexes(ctx, a.db, a.log) })
 	if parityRunCatalogueWorkers() {
-		background.run(ctx, "catalogue sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "catalogue sync", a.catalog.RunFeatureWorkers) })
+		background.run(ctx, "catalogue sync", func(ctx context.Context) {
+			a.cluster.RunAsLeader(ctx, "catalogue sync", a.afterSnapshot(a.catalog.RunFeatureWorkers))
+		})
 	}
 	if a.availability != nil {
-		background.run(ctx, "release availability", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "release availability", a.availability.Run) })
+		background.run(ctx, "release availability", func(ctx context.Context) {
+			a.cluster.RunAsLeader(ctx, "release availability", a.afterSnapshot(a.availability.Run))
+		})
 	}
 	background.run(ctx, "trakt", func(ctx context.Context) { a.trakt.Start(ctx) })
 	if a.plexWatch != nil {
@@ -1464,13 +1489,17 @@ func (a *App) Run(ctx context.Context) error {
 			refreshPlex = a.plexServers.RefreshHeldReachability
 		}
 		background.run(ctx, "media servers poll", func(ctx context.Context) { a.mediaServers.Poll(ctx, refreshPlex) })
-		background.run(ctx, "media server sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "media server sync", a.mediaServers.Run) })
+		background.run(ctx, "media server sync", func(ctx context.Context) {
+			a.cluster.RunAsLeader(ctx, "media server sync", a.afterSnapshot(a.mediaServers.Run))
+		})
 		background.run(ctx, "media server index", func(ctx context.Context) {
 			a.cluster.RunAsLeader(ctx, "media server index", func(ctx context.Context) { a.mediaServers.RunIndex(ctx, a.plexStepAsideHeld) })
 		})
 	}
 	if a.plexServers != nil {
-		background.run(ctx, "plex media server sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "plex media server sync", a.plexServers.Run) })
+		background.run(ctx, "plex media server sync", func(ctx context.Context) {
+			a.cluster.RunAsLeader(ctx, "plex media server sync", a.afterSnapshot(a.plexServers.Run))
+		})
 	}
 	background.run(ctx, "simkl delivery", func(ctx context.Context) {
 		a.cluster.RunAsLeader(ctx, "simkl delivery", func(ctx context.Context) {
@@ -1490,14 +1519,17 @@ func (a *App) Run(ctx context.Context) error {
 	background.run(ctx, "load sampler", func(ctx context.Context) { a.load.Run(ctx) })
 	background.run(ctx, "cache accounting", func(ctx context.Context) { a.cache.RunAccounting(ctx) })
 	if a.cachefill != nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
-		background.run(ctx, "cachefill", func(ctx context.Context) { a.cachefill.Run(ctx) })
+		background.run(ctx, "cachefill", a.afterSnapshot(a.cachefill.Run))
 	}
 
 	background.run(ctx, "housekeeping", func(ctx context.Context) { a.housekeeping(ctx) })
 	background.run(ctx, "wal checkpoints", func(ctx context.Context) { a.checkpointWAL(ctx) })
+	background.run(ctx, "search tables", func(ctx context.Context) { store.KeepSearchMerged(ctx, a.db, a.settled) })
+	background.run(ctx, "size of an old database file", a.watchShrink)
 	if a.catalog != nil {
-		background.run(ctx, "catalog planner stats", func(ctx context.Context) { a.catalog.RunPlannerStats(ctx) })
+		background.run(ctx, "catalog planner stats", a.whenSettled(a.catalog.RunPlannerStats))
 	}
+	background.run(ctx, "first catalogue sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "first catalogue sync", a.runFirstSync) })
 	background.run(ctx, "scheduled maintenance", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "scheduled maintenance", a.runMaintenance) })
 	background.run(ctx, "poll limiter maintenance", func(ctx context.Context) {
 		a.cluster.RunAsLeader(ctx, "poll limiter maintenance", a.maintainPollBuckets)
@@ -1521,9 +1553,9 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if parityRunCatalogueWorkers() {
 		if m, ok := a.mediuxArtwork().(*ownerMediUX); ok {
-			background.run(ctx, "MediUX library artwork", func(ctx context.Context) {
+			background.run(ctx, "MediUX library artwork", a.whenSettled(func(ctx context.Context) {
 				a.cluster.RunAsLeader(ctx, "MediUX library artwork", m.runMediUXLibraries)
-			})
+			}))
 		}
 		background.run(ctx, "watchlist sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "watchlist sync", a.watchlist.Run) })
 		background.run(ctx, "watchlist added checks", func(ctx context.Context) { a.watchlist.RunAddedChecks(ctx) })
@@ -1736,7 +1768,9 @@ func (a *App) housekeeping(ctx context.Context) {
 				a.pluginsRT.librarySchedules.check()
 			}
 			err := receiptSweep.pass(ctx, a.cluster.IsLeader(), time.Now, func(ctx context.Context, now time.Time, shard int64) error {
-				_, err := experience.PruneReceiptShard(ctx, store.BackgroundDB(a.db), now, shard)
+				// Its two seconds are too short to queue behind the long
+				// statements of the background pool.
+				_, err := experience.PruneReceiptShard(ctx, a.db, now, shard)
 				return err
 			})
 			if err != nil && ctx.Err() == nil {
@@ -1753,7 +1787,7 @@ func (a *App) housekeeping(ctx context.Context) {
 			}
 			if a.cluster.IsLeader() {
 				pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_, err := capability.PruneExpired(pruneCtx, store.BackgroundDB(a.db), time.Now())
+				_, err := capability.PruneExpired(pruneCtx, a.db, time.Now())
 				cancel()
 				if err != nil && ctx.Err() == nil {
 					a.log.Warn("ticket maintenance failed", "err", err)

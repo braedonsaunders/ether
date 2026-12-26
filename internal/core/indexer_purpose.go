@@ -71,6 +71,13 @@ func SpeculativeIndexerWork(ctx context.Context) bool {
 	return false
 }
 
+// AttendedPlay reports work for a Play somebody is waiting on, as opposed to
+// a page, a warm-up or a background check.
+func AttendedPlay(ctx context.Context) bool {
+	return (IndexerPurpose(ctx) == IndexerPurposePlayback || ExplicitPlay(ctx)) &&
+		!SpeculativeIndexerWork(ctx) && !UnattendedIndexerSearch(ctx)
+}
+
 type admittedBackgroundSearchKey struct{}
 
 // WithAdmittedBackgroundSearch marks a background search that a quota budget
@@ -108,7 +115,7 @@ func WarmingUsesKnownSources(ctx context.Context) bool {
 	case IndexerPurposeKeep, IndexerPurposeAvailability, IndexerPurposeFeed:
 		return false
 	}
-	if KeepWork(ctx) {
+	if KeepWork(ctx) || AdmittedBackgroundSearch(ctx) {
 		return false
 	}
 	if IsUnattendedSearch(ctx) {
@@ -163,7 +170,8 @@ func CachedIndexerSearch(ctx context.Context) bool {
 // ExplicitCachedIndexerSearch reports a request restricted to cached answers
 // by its caller, independently of the unattended search policy.
 func ExplicitCachedIndexerSearch(ctx context.Context) bool {
-	return ctx.Value(cachedIndexerSearchKey{}) != nil
+	cached, _ := ctx.Value(cachedIndexerSearchKey{}).(bool)
+	return cached
 }
 
 // BackgroundFileProbeTimeout limits work a viewer is not waiting on.

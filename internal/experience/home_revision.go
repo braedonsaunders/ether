@@ -204,6 +204,7 @@ func (r ViewerRevision) Home() HomeRevision {
 	return HomeRevision{
 		Viewer:           listing + "." + strconv.FormatInt(r.Watch.Persisted, 36),
 		ViewerVisibility: strconv.FormatInt(m.Rules, 36),
+		ViewerHidden:     strconv.FormatInt(m.Hidden, 36) + "." + strconv.FormatInt(m.Exclusions, 36),
 		Listing:          listing, Policy: r.Policy,
 	}
 }

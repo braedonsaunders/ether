@@ -66,7 +66,7 @@ func (s *Service) backfillImportedSearch(ctx context.Context, work importedSearc
 		// Activation enables the import triggers before we read. If a
 		// row changed or disappeared while we waited, its trigger has
 		// already applied the change: don't reinsert our old result.
-		if err := store.RunBackgroundTx(ctx, s.o.DB, func(tx *sql.Tx) error {
+		if err := store.RunChunkTx(ctx, s.o.DB, func(tx *sql.Tx) error {
 			for _, statement := range work.statements {
 				if _, err := tx.ExecContext(ctx, input+statement, args...); err != nil {
 					return err

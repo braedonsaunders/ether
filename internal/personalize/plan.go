@@ -180,7 +180,7 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 		pl.byHub = make(map[string]core.RowPlacement)
 		for _, override := range v.Rows {
 			if override.Hub != "" && override.Placement != nil {
-				pl.byHub[core.RowPlacementHub(override.Hub)] = *override.Placement
+				pl.byHub[placementHub(p.Key, override.Hub)] = *override.Placement
 			}
 		}
 	}
@@ -266,6 +266,10 @@ func compilePage(p core.RowPage, saved bool, viewer int64, libs map[core.Library
 		_, param := sourceParam(row.Source)
 		skey := sourceKey(row.Source.Kind, param)
 		plain := plainParams(row.Source) && len(row.Scope.Libraries) == 0 && !row.Scope.PerLibrary
+		if row.Source.Kind == core.UpcomingEvents {
+			// Events belong to no library, and the app reads the options (HomeRowOptions).
+			plain = true
+		}
 		if strings.HasPrefix(row.Source.Kind, "plugin:") {
 			// A plugin list row comes back from LayoutRow under its full row
 			// id, options included ("plugin:x/y?genre=Action").
@@ -312,6 +316,17 @@ func pageRowID(hubID string) (string, core.LibraryID, bool) {
 	return splitPageRowID(stem)
 }
 
+// placementHub is the hub id a page's choices about a row are kept under. An
+// app that builds Home per library serves home.top10 as movie.top10 or
+// tv.top10: on Home they are one row.
+func placementHub(page core.PageKey, hubID string) string {
+	hub := core.RowPlacementHub(hubID)
+	if page == core.PageHome {
+		return hubStem(hub)
+	}
+	return hub
+}
+
 func splitPageRowID(stem string) (string, core.LibraryID, bool) {
 	id, lib, _ := strings.Cut(stem, "@")
 	if !core.ValidRowID(id) {
@@ -337,7 +352,7 @@ func (pl *pagePlan) match(row core.HomeRow) *rule {
 	if base == nil || pl.byHub == nil || base.Layer == core.RowLayerViewer || base.row != nil && base.row.PickedHub != "" {
 		return base
 	}
-	if place, ok := pl.byHub[core.RowPlacementHub(row.HubID)]; ok && place.Mode == core.PlacementHide && place.Audience.Includes(pl.viewer) {
+	if place, ok := pl.byHub[placementHub(pl.key, row.HubID)]; ok && place.Mode == core.PlacementHide && place.Audience.Includes(pl.viewer) {
 		hidden := *base
 		hidden.Mode, hidden.Status, hidden.Layer = core.PlacementHide, "off", core.RowLayerViewer
 		return &hidden
@@ -438,7 +453,7 @@ func (pl *pagePlan) needsRecommendationModel(viewer int64, hc core.HubContext, d
 		}
 		switch row.Source {
 		case SourceCollection, SourceShelf, core.RowSourceSeasonal, KindContinue,
-			KindRecentlyAdded, KindWatchlist, KindLibraryPlaylists, KindLive, KindCountry,
+			KindRecentlyAdded, KindWatchlist, KindLibraryPlaylists, KindLive, core.UpcomingEvents, KindCountry,
 			KindNewlyAvailMovies, KindNewlyAvailEpisodes:
 			continue
 		case KindUpNext:

@@ -77,7 +77,7 @@ func (b *builder) floors() *floors {
 	f := &floors{votes: map[core.MediaType]float64{}, recentPop: map[core.MediaType]float64{}}
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
 		base := priorVotes(typ)
-		pop := b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortPopularity, Desc: true, Limit: 200})
+		pop := b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortPopularity, Desc: true, Limit: 200, VoteCountSample: b.lightFloors})
 		var votes []float64
 		for _, t := range pop {
 			votes = append(votes, float64(t.VoteCount))
@@ -89,7 +89,7 @@ func (b *builder) floors() *floors {
 		}
 		f.votes[typ] = floor
 		var recent []float64
-		for _, t := range b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortReleased, Desc: true, Limit: 400}) {
+		for _, t := range b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ}, Sort: core.SortReleased, Desc: true, Limit: 400, ListPolicyFacts: b.lightFloors}) {
 			if !t.Released.IsZero() && !t.Released.After(b.now) && b.now.Sub(t.Released) <= recentDays*24*time.Hour {
 				recent = append(recent, t.Popularity)
 			}
@@ -225,13 +225,13 @@ func (b *builder) hydrate(items []core.Title, need func(*core.Title) bool) []cor
 			keys = append(keys, title.Key)
 		}
 	}
-	preloadTitles(b.ctx, b.e.catalog, keys)
+	preloadTitles(b.ctx, b.catalogue(), keys)
 	out := make([]core.Title, 0, len(items))
 	for _, t := range items {
 		if need(&t) && b.hydrateLeft > 0 && b.ctx.Err() == nil {
 			b.hydrateLeft--
 			ctx, cancel := context.WithTimeout(b.ctx, b.e.opts.SourceTimeout)
-			full, err := b.e.catalog.Get(ctx, t.Key)
+			full, err := b.catalogue().Get(ctx, t.Key)
 			cancel()
 			if err == nil && full != nil {
 				t = *full

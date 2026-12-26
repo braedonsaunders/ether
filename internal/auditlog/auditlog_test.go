@@ -282,3 +282,35 @@ func TestAuditTableOnExistingDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFirstCleaningWaitsForTheStartToSettle(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	then := time.Now().Add(-DefaultRetention - time.Hour)
+	before := NewStore(db)
+	before.now = func() time.Time { return then }
+	if err := before.Add(ctx, Entry{At: then, Category: "x", Action: "a", Label: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	entries := func() (n int) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_log`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	settled := make(chan struct{})
+	starting := NewStore(db)
+	starting.StartSettling(settled)
+	starting.Close() // returns once the writer has ended
+	if entries() != 1 {
+		t.Fatal("the log was cleaned beside the first pages")
+	}
+	close(settled)
+	later := NewStore(db)
+	t.Cleanup(later.Close)
+	later.StartSettling(settled)
+	for entries() != 0 {
+		time.Sleep(time.Millisecond)
+	}
+}

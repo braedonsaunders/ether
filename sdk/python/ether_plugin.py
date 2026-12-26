@@ -3391,6 +3391,7 @@ class MockHostClient:
         self.viewers = self._Viewers(self)
         self.kind_store: Dict[str, List[Dict[str, Any]]] = {}
         self.kind_hidden_ids: Dict[str, set] = {}
+        self.kind_touched_ids: Dict[str, set] = {}  # what delete(keep_touched=True) leaves
         self.kind_policy_filter: Optional[Callable[[str, Dict[str, Any]], bool]] = None
         self.sources: List[Dict[str, Any]] = []
         self.source_indexers: Optional[List[Dict[str, Any]]] = None
@@ -3469,9 +3470,12 @@ class MockHostClient:
             self._p.kind_store[kind] = list(kept.values())
             return len(items)
 
-        def delete(self, kind: str, external_ids: List[str]) -> None:
-            drop = set(external_ids)
+        def delete(self, kind: str, external_ids: List[str], keep_touched: bool = False) -> Optional[List[str]]:
+            touched = self._p.kind_touched_ids.get(kind, set()) if keep_touched else set()
+            kept = [i for i in external_ids if i in touched]
+            drop = set(external_ids) - touched
             self._p.kind_store[kind] = [it for it in self._p.kind_store.get(kind, []) if it.get("id") not in drop]
+            return kept
 
         def items(self, kind: str, cursor: str = "", limit: int = 200) -> Dict[str, Any]:
             all_items = self._p.kind_store.get(kind, [])
@@ -5123,8 +5127,21 @@ class _KindsClient:
         result = self._call("POST", f"/ether/plugin-host/kinds/{urllib.parse.quote(kind)}/upsert", {"items": items})
         return int((result or {}).get("accepted") or 0)
 
-    def delete(self, kind: str, external_ids: List[str]) -> None:
-        self._call("POST", f"/ether/plugin-host/kinds/{urllib.parse.quote(kind)}/delete", {"externalIds": external_ids})
+    def delete(self, kind: str, external_ids: List[str], keep_touched: bool = False) -> Optional[List[str]]:
+        """Remove items, with everything in them.
+
+        Pass keep_touched=True when you remove titles that could still be
+        played: an item stays when any viewer has a favourite, a rating, a
+        playlist entry or a resume position on it or on something in it.
+        Returns those of external_ids that stay, None from an Ether that
+        doesn't know the option and has removed them all.
+        """
+        body: Dict[str, Any] = {"externalIds": external_ids}
+        if keep_touched:
+            body["keepTouched"] = True
+        result = self._call("POST", f"/ether/plugin-host/kinds/{urllib.parse.quote(kind)}/delete", body)
+        kept = (result or {}).get("kept")
+        return None if kept is None else list(kept)
 
     def items(self, kind: str, cursor: str = "", limit: int = 200) -> Dict[str, Any]:
         q = urllib.parse.urlencode({"cursor": cursor, "limit": limit})

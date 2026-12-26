@@ -35,12 +35,14 @@ func (i offlineXtreamIdentity) AuthenticateAppPassword(ctx context.Context, u, p
 type offlineXtreamPlayback struct {
 	*fakePlayback
 	started, stopped chan struct{}
+	held             context.Context // of the request that holds on
 }
 
 func (p *offlineXtreamPlayback) ServeRange(w http.ResponseWriter, r *http.Request, _ string) {
 	if r.URL.Query().Get("hold") == "1" {
+		p.held = r.Context()
 		close(p.started)
-		<-r.Context().Done()
+		<-p.held.Done()
 		close(p.stopped)
 		return
 	}
@@ -141,13 +143,13 @@ func testXtreamOfflineRoutesThroughRealBroker(t *testing.T, deviceCap int) {
 		cancelHeld()
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Error("held response did not exit")
 		}
 	}()
 	select {
 	case <-pb.started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("file did not start")
 	}
 	livePath := fmt.Sprintf("/xtream/live/%s/%s/%d.m3u8", frontend.XtreamUsername(password), password, channel)
@@ -156,10 +158,11 @@ func testXtreamOfflineRoutesThroughRealBroker(t *testing.T, deviceCap int) {
 		t.Fatalf("live primary: %d %s", w.Code, w.Body.String())
 	}
 	if deviceCap == 1 {
-		select {
-		case <-pb.stopped:
-		case <-time.After(time.Second):
-			t.Fatal("original response not promptly canceled")
+		// The old response has to be canceled before the new one is let in. Waiting
+		// for its end would not show that: its own connection check ends it too,
+		// ten seconds later.
+		if pb.held.Err() == nil {
+			t.Fatal("original response not canceled when the new one was let in")
 		}
 		<-done
 	}

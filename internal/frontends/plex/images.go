@@ -822,6 +822,11 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 		s.serveCatchUpArt(w, r, m[1], m[2])
 		return
 	}
+	if m := upcomingEventArtRe.FindStringSubmatch(u.Path); m != nil &&
+		(!u.IsAbs() && u.Host == "" || httpURL && (s.isSelfHost(r, u.Scheme, u.Host) || plexAndroidClient(FromContext(r.Context())))) {
+		s.serveUpcomingEventArt(w, r, m[1])
+		return
+	}
 	if u.IsAbs() && s.allowedImageHost(u.Host) {
 		if !s.remoteArtworkAllowed(r, u) {
 			writeHTTPError(w, http.StatusNotFound)

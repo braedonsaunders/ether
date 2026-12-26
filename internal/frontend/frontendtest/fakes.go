@@ -37,6 +37,7 @@ type Experience struct {
 	SetFavoriteFunc          func(context.Context, *core.Viewer, core.RatingKey, bool) error
 	SetRatingFunc            func(context.Context, *core.Viewer, core.RatingKey, float64) error
 	RemoveFromContinueFunc   func(context.Context, *core.Viewer, core.RatingKey) error
+	DismissContinueFunc      func(context.Context, *core.Viewer, core.RatingKey, core.ContinueCard) (bool, error)
 	ReportRowInteractionFunc func(context.Context, frontend.RowInteraction) error
 	PublishedViewsFunc       func(context.Context) ([]frontend.View, error)
 	ViewsFunc                func(context.Context, *core.Viewer) ([]frontend.View, error)
@@ -238,6 +239,12 @@ func (f Experience) RemoveFromContinue(c context.Context, v *core.Viewer, k core
 		return f.RemoveFromContinueFunc(c, v, k)
 	}
 	return nil
+}
+func (f Experience) DismissContinue(c context.Context, v *core.Viewer, k core.RatingKey, card core.ContinueCard) (bool, error) {
+	if f.DismissContinueFunc != nil {
+		return f.DismissContinueFunc(c, v, k, card)
+	}
+	return true, nil
 }
 
 // Sessions implements frontend.Sessions with optional function hooks.

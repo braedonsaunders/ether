@@ -399,6 +399,10 @@ func (a *App) startPrivate(ctx context.Context) (func(), error) {
 			a.receiveLiveTVWorker(w, r, peer)
 			return
 		}
+		if r.URL.Path == sessionRequestPath {
+			a.receiveSessionRequest(w, r, peer)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/vela/v0/download/pd-") {
 			a.receiveVelaDownload(w, r, peer)
 			return
@@ -419,7 +423,7 @@ func (a *App) startPrivate(ctx context.Context) (func(), error) {
 	var workers sync.WaitGroup
 	launch := func(f func()) { workers.Add(1); go func() { defer workers.Done(); f() }() }
 	launch(func() {
-		err := srv.Serve(tls.NewListener(netutil.LimitListener(ln, 256), srv.TLSConfig))
+		err := srv.Serve(tls.NewListener(netutil.LimitListener(ln, privateConnections), srv.TLSConfig))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			p.ready.Store(false)
 			p.protocol.Store(0)
@@ -744,6 +748,10 @@ func (a *App) activateAutoPrivateRuntime(ctx context.Context, p *deploymentRunti
 			a.receiveLiveTVWorker(w, r, peer)
 			return
 		}
+		if r.URL.Path == sessionRequestPath {
+			a.receiveSessionRequest(w, r, peer)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/vela/v0/download/pd-") {
 			a.receiveVelaDownload(w, r, peer)
 			return
@@ -774,7 +782,7 @@ func (a *App) activateAutoPrivateRuntime(ctx context.Context, p *deploymentRunti
 	}
 
 	launch(func() {
-		err := inst.srv.Serve(tls.NewListener(netutil.LimitListener(ln, 256), inst.srv.TLSConfig))
+		err := inst.srv.Serve(tls.NewListener(netutil.LimitListener(ln, privateConnections), inst.srv.TLSConfig))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			inst.listenerFailed.Store(true)
 			p.ready.Store(false)

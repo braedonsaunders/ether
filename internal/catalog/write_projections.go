@@ -98,24 +98,27 @@ func sqliteDateProjectionTriggers(bulkGuard string) string {
 		guardedShowAddedTriggers(sqliteProjectionNow, bulkGuard)
 }
 
+// sqliteSeasonSortDates and sqliteShowAddedDate look among the episodes of one
+// season or series. The + keeps SQLite from walking an index in date order
+// instead, through the episodes of the whole library: without statistics, as on
+// a new server, it takes that for the shorter way. Naming the index would fail
+// while an upgrade has renamed it.
 func sqliteSeasonSortDates(now string) (added, premiere string) {
 	const scope = " FROM catalog_titles e WHERE e.type='episode' AND likelihood(e.show_key=catalog_titles.show_key, 0.000001) AND e.season=catalog_titles.season"
-	aired := " AND e.release_known=1 AND e.released_ts<=" + now
-	return "COALESCE((SELECT e.released_ts" + scope + aired + " ORDER BY e.released_ts DESC LIMIT 1" +
+	aired := " AND e.release_known=1 AND +e.released_ts<=" + now
+	return "COALESCE((SELECT e.released_ts" + scope + aired + " ORDER BY +e.released_ts DESC LIMIT 1" +
 			"), CASE WHEN catalog_titles.release_known=1 AND catalog_titles.released_ts<=" + now + " THEN catalog_titles.released_ts END,0)",
 		"COALESCE(CASE WHEN catalog_titles.release_known=1 THEN catalog_titles.released_ts END," +
-			"(SELECT e.released_ts" + scope + aired + " AND e.adult=0 ORDER BY e.released_ts ASC LIMIT 1),0)"
+			"(SELECT e.released_ts" + scope + aired + " AND e.adult=0 ORDER BY +e.released_ts ASC LIMIT 1),0)"
 }
 
 // Importing older episodes rarely changes the indexed date on their parent.
 // SQLite rewrites index entries when an UPDATE assigns their columns, even
 // if the computed value stayed the same.
 func sqliteShowAddedDate(now string) string {
-	// Prefer the per-show date index without naming it, since the tier swap
-	// temporarily renames the indexes while these triggers are active.
 	return "COALESCE((SELECT e.released_ts FROM catalog_titles e WHERE e.type='episode'" +
-		" AND likelihood(e.show_key=catalog_titles.key, 0.000001) AND e.release_known=1 AND e.released_ts<=" + now +
-		" ORDER BY e.released_ts DESC LIMIT 1), released_ts)"
+		" AND likelihood(e.show_key=catalog_titles.key, 0.000001) AND e.release_known=1 AND +e.released_ts<=" + now +
+		" ORDER BY +e.released_ts DESC LIMIT 1), released_ts)"
 }
 
 func guardedShowAddedTriggers(now, bulkGuard string) string {

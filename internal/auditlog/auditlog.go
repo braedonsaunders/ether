@@ -121,6 +121,7 @@ type Store struct {
 	done    chan struct{}
 	stop    context.CancelFunc
 	closed  bool
+	settled <-chan struct{} // read by the writer once it runs
 	dropped atomic.Uint64
 }
 
@@ -277,9 +278,14 @@ func (s *Store) startLocked() {
 }
 
 // Start runs retention even while no events arrive.
-func (s *Store) Start() {
+func (s *Store) Start() { s.StartSettling(nil) }
+
+// StartSettling is Start for a server that has just started: the first cleaning
+// waits for settled, when that is not nil.
+func (s *Store) StartSettling(settled <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.settled = settled
 	if !s.closed {
 		s.startLocked()
 	}
@@ -309,7 +315,9 @@ func (s *Store) Close() {
 
 func (s *Store) writeLoop(ctx context.Context, queue <-chan Entry, done chan<- struct{}) {
 	defer close(done)
-	ctx = store.WithBackgroundDB(ctx)
+	// One short write at a time: it yields to requests on SQLite, but does not
+	// queue behind the long statements of PostgreSQL's background pool.
+	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	ticker := time.NewTicker(pruneEvery)
 	defer ticker.Stop()
 	prune := func() {
@@ -319,12 +327,18 @@ func (s *Store) writeLoop(ctx context.Context, queue <-chan Entry, done chan<- s
 			slog.Warn("Audit log retention failed", "error", err)
 		}
 	}
-	prune()
+	settled := s.settled
+	if settled == nil {
+		prune()
+	}
 	batch := make([]Entry, 0, 64)
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 		case <-ticker.C:
+			prune()
+		case <-settled:
+			settled = nil
 			prune()
 		case e, ok := <-queue:
 			if !ok {

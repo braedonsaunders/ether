@@ -337,10 +337,11 @@ func (h *host) fetchCacheRangePart(
 		}
 		return 0, fmt.Errorf("plugins: fetchToCache HTTP %d", resp.StatusCode)
 	}
+	// A redirect may answer each range from another mirror. The validation
+	// accepts one only with the same strong ETag and total length.
 	span, ok := validateFetchCacheRange(resp, meta, start, true)
 	if !ok || span.end > end || span.total != meta.ContentLength ||
-		(opts.rangeSource == "" && span.end != end) ||
-		(opts.rangeSource != "" && span.source != opts.rangeSource) {
+		(opts.rangeSource == "" && span.end != end) {
 		return 0, errFetchCacheRangeFallback
 	}
 	n, err := copyFetchCacheRange(ctx, writer, resp.Body, span.end-start, buf)

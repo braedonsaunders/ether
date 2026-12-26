@@ -235,7 +235,7 @@ func cacheableBrowse(r *http.Request) bool {
 			return false
 		}
 	}
-	if playlistBrowse(r) {
+	if uncachedItemBrowse(r) {
 		return false
 	}
 	if strings.HasSuffix(p, "/NextUp") && (frontend.MixedNextUp(r) || firstQuery(r, "fromItemId") != "") {
@@ -258,29 +258,31 @@ func cacheableBrowse(r *http.Request) bool {
 	return strings.Contains(p, "/Items") || strings.HasSuffix(p, "/NextUp")
 }
 
-// Playlist reads must reflect edits made through any frontend.
-func playlistBrowse(r *http.Request) bool {
+// uncachedItemBrowse reports reads the cache key cannot follow. Playlists
+// must reflect edits made through any frontend, and upcoming events follow
+// their plugin's schedule and viewer grants.
+func uncachedItemBrowse(r *http.Request) bool {
 	if strings.HasPrefix(r.URL.Path, "/Playlists/") || requestedSpecialItems(r) == specialPlaylists {
 		return true
 	}
-	isPlaylist := func(id string) bool {
+	uncached := func(id string) bool {
 		key, err := ids.ParseRatingKeyGUID(strings.TrimSpace(id))
-		return err == nil && key.Kind() == frontend.KindPlaylist
+		return err == nil && (key.Kind() == frontend.KindPlaylist || key.IsEventKey())
 	}
 	if _, tail, ok := strings.Cut(r.URL.Path, "/Items/"); ok {
 		item, _, _ := strings.Cut(tail, "/")
-		if isPlaylist(item) {
+		if uncached(item) {
 			return true
 		}
 	}
 	for _, parent := range libraryParents(r) {
-		if isPlaylist(parent) {
+		if uncached(parent) {
 			return true
 		}
 	}
 	for _, value := range route.Query(r.URL.Query(), "Ids") {
 		for _, id := range strings.Split(value, ",") {
-			if isPlaylist(id) {
+			if uncached(id) {
 				return true
 			}
 		}

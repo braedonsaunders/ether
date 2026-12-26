@@ -1,5 +1,28 @@
 # Releasing Ether
 
+## Two lines
+
+Stable and beta are lines of their own, so that stable takes only proven fixes while
+new work goes on in the betas.
+
+| Line | Branch | Versions |
+| --- | --- | --- |
+| Stable | `stable/0.4.2`, one branch per stable version | `v0.4.2`, then hotfixes `v0.4.3`, `v0.4.4` |
+| Beta | `beta` | `v0.5.0-beta.1` and on, the next minor version |
+
+- **Every fix goes into `beta` first.** Take it over to the stable branch with
+  `git cherry-pick -x` once it is proven. Stable gets no new features and no
+  migrations: a server that goes back from a beta must be able to read its database.
+- **A beta never carries the number of the next hotfix.** A server on the beta
+  channel takes the higher version of both channels. `v0.4.3-beta.1` would be
+  replaced by the hotfix `v0.4.3` and take its server back to the older line.
+- **Docker:** `latest` follows stable releases. `beta` moves only to a version higher
+  than what both channels offer, so a hotfix leaves it alone.
+- A tag needs green push CI on its exact commit. Pushes to `main`, `beta` and
+  `stable/**` run it.
+- Each line has its own notes in `release-notes/<tag>.md`. The notes of a stable
+  release say what changed since the last stable release, not since the last beta.
+
 ## Rolling betas
 
 Merge finished changes into `beta`. In `release-notes/unreleased.md`, append one
@@ -31,7 +54,7 @@ push CI is still pending for all new commits, the train tries again on its
 next scheduled run. The release workflow also requires green push CI for the
 tagged SHA.
 
-`release-notes/beta-version` sets the target minor, starting at `v0.4.0`.
+`release-notes/beta-version` sets the target minor, `v0.5.0` now.
 Each series starts at `-beta.1`. Once that minor has a stable release, the train
 moves to the next minor. The annotated tag points to the verified commit and
 carries the same notes as the separate notes commit on `beta`. The train
@@ -44,9 +67,11 @@ to 03:00–06:00. Production stays on Stable.
 
 ## Final release
 
-With owner approval, bring the accepted `beta` changes into `main`. Write
-`release-notes/vX.Y.0.md` before tagging, run the certification gate for
-`vX.Y.0`, and wait for successful push CI on the exact release commit.
-Tag that commit `vX.Y.0`. Review the built release and approve
-`release-publish` in GitHub Actions with the owner's approval. Update
-`release-notes/beta-version` on `beta` for the next minor.
+With owner approval, cut `stable/X.Y.Z` from the accepted beta commit and take
+proven fixes over from `beta`. Write `release-notes/vX.Y.Z.md`, set `version` and
+`appVersion` in `packaging/helm/ether/Chart.yaml`, run the certification gate for
+the version, and wait for successful push CI on the exact release commit. Tag that
+commit `vX.Y.Z`. Review the built release and approve `release-publish` in GitHub
+Actions with the owner's approval. Afterwards bring `main`, which shows the public
+README and docs, to the released commit. Update `release-notes/beta-version` on
+`beta` for the next minor when the line is cut.

@@ -599,6 +599,37 @@ func TestTornPinsFileStartsEmpty(t *testing.T) {
 	}
 }
 
+func TestIndexedSegmentSize(t *testing.T) {
+	dir := t.TempDir()
+	c := openT(t, dir, 0)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 0, 28))
+	check := func(what string, c *Cache, id string, seg int, size int64, want bool) {
+		t.Helper()
+		if n, ok := c.IndexedSegmentSize(id, seg); n != size || ok != want || c.HasIndexedSegment(id, seg) != want {
+			t.Errorf("%s: %d bytes, %v; want %d, %v", what, n, ok, size, want)
+		}
+	}
+	check("stored", c, "rel", 3, 28, true)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 1, 100))
+	check("replaced", c, "rel", 3, 100, true)
+	check("another segment", c, "rel", 4, 0, false)
+	check("another release", c, "other", 3, 0, false)
+	if err := c.Remove("rel"); err != nil {
+		t.Fatal(err)
+	}
+	check("removed", c, "rel", 3, 0, false)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 0, 28))
+	_ = c.Close()
+
+	c = openT(t, dir, 0)
+	c.indexDisk(context.Background())
+	check("after a restart, not read yet", c, "rel", 3, 0, false)
+	if !c.Has("rel", 3) {
+		t.Fatal("lost in the restart")
+	}
+	check("after a restart, checked", c, "rel", 3, 28, true)
+}
+
 func TestIndexAccountedAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	c := openT(t, dir, 0)
@@ -763,6 +794,40 @@ func TestVanishedAndCorruptFiles(t *testing.T) {
 		t.Fatalf("used=%d want 0", used)
 	}
 	checkInvariants(t, c)
+}
+
+// A power cut can leave release.json empty or cut off. The film's pieces are
+// then fetched and stored again, never served as another film's.
+func TestTornReleaseFileStartsTheFilmAgain(t *testing.T) {
+	for name, torn := range map[string][]byte{"empty": nil, "cut off": []byte(`{"version":1,"rel`)} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := openT(t, dir, 0)
+			mustPut(t, c, "r", 0, payload("r", 0, 0, 100))
+			meta := filepath.Join(filepath.Dir(segPath(c, "r", 0)), metaFileName)
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(meta, torn, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			c = openT(t, dir, 0)
+			if _, ok := c.Get("r", 0); ok {
+				t.Fatal("served a piece of a folder that names no film")
+			}
+			want := payload("r", 0, 1, 100)
+			mustPut(t, c, "r", 0, want)
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c = openT(t, dir, 0)
+			if got, ok := c.Get("r", 0); !ok || !bytes.Equal(got, want) {
+				t.Fatal("the film's new piece is not kept")
+			}
+			checkInvariants(t, c)
+		})
+	}
 }
 
 func TestSetBudgetShrinkEvicts(t *testing.T) {

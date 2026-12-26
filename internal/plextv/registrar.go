@@ -53,10 +53,12 @@ type Status struct {
 	OwnerUsername     string `json:"ownerUsername,omitempty"`
 	MachineIdentifier string `json:"machineIdentifier"`
 
-	LANAddresses []string            `json:"lanAddresses"`
-	PublicIP     string              `json:"publicIp,omitempty"`
-	PublicIPErr  string              `json:"publicIpError,omitempty"`
-	Connections  []remote.Connection `json:"connections"`
+	LANAddresses []string `json:"lanAddresses"`
+	// ContainerOnly is true while Ether knows no address but its container's.
+	ContainerOnly bool                `json:"containerOnly,omitempty"`
+	PublicIP      string              `json:"publicIp,omitempty"`
+	PublicIPErr   string              `json:"publicIpError,omitempty"`
+	Connections   []remote.Connection `json:"connections"`
 
 	PublishedURIs    []string  `json:"publishedUris"`
 	LastPublish      time.Time `json:"lastPublish,omitempty"`

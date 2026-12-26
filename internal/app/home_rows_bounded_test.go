@@ -98,7 +98,10 @@ func TestHomeRowsBoundedAcrossRowGrowth(t *testing.T) {
 	}
 
 	var appLog bytes.Buffer
-	a, err := New(ctx, Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(&appLog, &slog.HandlerOptions{Level: slog.LevelWarn}))})
+	// The title cache and the choice of the recommendation model start over with
+	// each clock minute. A Home that crosses one reads more, which is not growth.
+	clock := func() time.Time { return now }
+	a, err := New(ctx, Options{DataDir: dir, CatalogNow: clock, fixtureNow: clock, Logger: slog.New(slog.NewTextHandler(&appLog, &slog.HandlerOptions{Level: slog.LevelWarn}))})
 	if err != nil {
 		t.Fatal(err)
 	}

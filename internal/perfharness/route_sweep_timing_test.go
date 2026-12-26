@@ -15,10 +15,10 @@ func TestRouteSweepWarmTimingMedian(t *testing.T) {
 	request := sweepSearchHintsRequest()
 	key := request.sampleKey("warm")
 	for _, test := range []struct {
-		name    string
-		times   []time.Duration
-		median  time.Duration
-		failure bool
+		name   string
+		times  []time.Duration
+		median time.Duration
+		slow   bool
 	}{
 		{"isolated slow response", []time.Duration{3 * time.Second, time.Second, 2 * time.Second}, 2 * time.Second, false},
 		{"persistent overrun", []time.Duration{3 * time.Second, time.Second, 2*time.Second + 1}, 2*time.Second + 1, true},
@@ -47,7 +47,7 @@ func TestRouteSweepWarmTimingMedian(t *testing.T) {
 			}
 			var report strings.Builder
 			failures, diagnostics := CompareRouteSweepForCI(&report, SweepResults{key: small}, SweepResults{key: saved})
-			if (len(failures) != 0) != test.failure || len(diagnostics) != 1 || saved.warmResponseTime() != test.median ||
+			if len(failures) != 0 || len(diagnostics) != 1 || slices.Contains(diagnostics[0].Verdicts, "large "+sweepTimeVerdict) != test.slow || saved.warmResponseTime() != test.median ||
 				!slices.Contains(diagnostics[0].Verdicts, sweepCountVerdict) || !slices.Contains(diagnostics[0].Verdicts, sweepStepsVerdict) {
 				t.Fatalf("incorrect gate result: failures=%+v diagnostics=%+v\n%s", failures, diagnostics, &report)
 			}
@@ -104,8 +104,8 @@ func TestRouteSweepWarmTimingRejectsFailedAnswers(t *testing.T) {
 				t.Fatalf("bad repeat continued or replaced the original: %+v, calls %d", large, calls)
 			}
 			failures, diagnostics := CompareRouteSweepForCI(io.Discard, SweepResults{key: before.sample}, SweepResults{key: large})
-			if len(failures) != 1 || len(failures[0].Verdicts) != 2 || len(diagnostics) != 1 ||
-				!slices.Contains(diagnostics[0].Verdicts, sweepCountVerdict) {
+			if len(failures) != 1 || len(failures[0].Verdicts) != 1 || len(diagnostics) != 1 ||
+				!slices.Contains(diagnostics[0].Verdicts, sweepCountVerdict) || !slices.Contains(diagnostics[0].Verdicts, "large "+sweepTimeVerdict) {
 				t.Fatalf("lost failure or original work evidence: failures=%+v diagnostics=%+v", failures, diagnostics)
 			}
 		})

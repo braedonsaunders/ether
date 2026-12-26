@@ -152,7 +152,9 @@ func (s *Service) speculativeBudgetPaused(ctx context.Context) bool {
 }
 
 func (s *Service) noteSpeculativeBudgetExhausted(ctx context.Context) {
-	if !core.SpeculativeIndexerWork(ctx) {
+	// An admitted search has an allowance of its own. Spending it says
+	// nothing about what other background work may still ask.
+	if !core.SpeculativeIndexerWork(ctx) || core.AdmittedBackgroundSearch(ctx) {
 		return
 	}
 	purpose := core.IndexerPurpose(ctx)

@@ -23,6 +23,114 @@ type titlePolicyBatch struct {
 	tags   *titlePolicyTags
 	movies labelDecisions
 	tv     labelDecisions
+	facts  *titlePolicyFacts
+}
+
+// titlePolicyFacts are the genres and keywords the catalogue holds now. A
+// title a caller brings can be older: recommendations keep theirs for hours.
+type titlePolicyFacts struct {
+	policy  Policy
+	known   map[core.RatingKey]bool
+	blocked map[core.RatingKey]bool
+	failed  bool
+}
+
+// blocks reports a title that carries a genre or keyword of the policy now,
+// itself or through its show. Without the stored facts it refuses.
+func (f *titlePolicyFacts) blocks(t *core.Title) bool {
+	return f != nil && f.known[t.Key] && (f.failed || f.blocked[t.Key] || f.blocked[t.ShowKey])
+}
+
+func (f *titlePolicyFacts) covers(titles []core.Title, p Policy) bool {
+	if f == nil || !slices.Equal(f.policy.BlockedGenres, p.BlockedGenres) || !slices.Equal(f.policy.BlockedKeywords, p.BlockedKeywords) {
+		return false
+	}
+	for i := range titles {
+		if !f.known[titles[i].Key] || titles[i].ShowKey != 0 && !f.known[titles[i].ShowKey] {
+			return false
+		}
+	}
+	return true
+}
+
+// requestPolicyFacts keeps one request's titles, so its rows read each once.
+type requestPolicyFacts struct {
+	mu      sync.Mutex
+	blocked map[core.RatingKey]bool // false: read, and carries none
+}
+
+func (s *Service) readPolicyFacts(ctx context.Context, p Policy, titles []core.Title) *titlePolicyFacts {
+	memo := &requestPolicyFacts{blocked: map[core.RatingKey]bool{}}
+	if reqmemo.Active(ctx) {
+		memo, _ = reqmemo.Do(ctx, fmt.Sprintf("safety:policy-facts:%p:%q:%q", s, p.BlockedGenres, p.BlockedKeywords), func() (*requestPolicyFacts, error) {
+			return memo, nil
+		})
+	}
+	memo.mu.Lock()
+	defer memo.mu.Unlock()
+	facts := &titlePolicyFacts{policy: p, known: make(map[core.RatingKey]bool, len(titles)), blocked: map[core.RatingKey]bool{}}
+	var keys []core.RatingKey
+	for i := range titles {
+		for _, key := range [...]core.RatingKey{titles[i].Key, titles[i].ShowKey} {
+			if key != 0 && !facts.known[key] {
+				facts.known[key] = true
+				if blocked, read := memo.blocked[key]; !read {
+					keys = append(keys, key)
+				} else if blocked {
+					facts.blocked[key] = true
+				}
+			}
+		}
+	}
+	for _, list := range [...]struct {
+		table, column string
+		bans          []string
+	}{{"catalog_genres", "genre", p.BlockedGenres}, {"catalog_keywords", "keyword", p.BlockedKeywords}} {
+		if len(list.bans) == 0 || len(keys) == 0 {
+			continue
+		}
+		wanted, arg := store.IntegerKeyRows(store.DialectOf(s.db), keys)
+		rows, err := s.db.QueryContext(ctx, `WITH wanted(key) AS (`+wanted+`) SELECT f.key,f.`+list.column+` FROM wanted JOIN `+list.table+` f ON f.key=wanted.key`, arg)
+		if err != nil {
+			facts.failed = true
+			return facts
+		}
+		for rows.Next() {
+			var key core.RatingKey
+			var value string
+			if err = rows.Scan(&key, &value); err != nil {
+				break
+			}
+			if !facts.blocked[key] && blockedValue([]string{value}, list.bans) {
+				facts.blocked[key] = true
+			}
+		}
+		if err == nil {
+			err = rows.Err()
+		}
+		rows.Close()
+		if err != nil {
+			facts.failed = true
+			return facts
+		}
+	}
+	if s.pluginAncestors != nil && len(p.BlockedGenres) > 0 {
+		plugin := slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool { return !key.IsPluginKey() })
+		if len(plugin) > 0 {
+			below, err := s.pluginAncestors(ctx, plugin, p.BlockedGenres)
+			if err != nil {
+				facts.failed = true
+				return facts
+			}
+			for key := range below {
+				facts.blocked[key] = true
+			}
+		}
+	}
+	for _, key := range keys {
+		memo.blocked[key] = facts.blocked[key]
+	}
+	return facts
 }
 
 // of reports whether the batch was read for u. A viewer is often loaded
@@ -99,21 +207,29 @@ func (p titlePolicyBatch) covers(titles []core.Title, tags bool, share compiledS
 	return true
 }
 
-// PrepareTitlePolicy batches owner tags and Plex share label predicates for
-// the candidate window. Ratings, blocked genres and all other checks still
-// use the original title facts and viewer policy.
+// PrepareTitlePolicy batches owner tags, Plex share label predicates and, for
+// a viewer with blocked genres or keywords, the stored ones for the candidate
+// window. Ratings and all other checks use the original title facts and
+// viewer policy.
 func (s *Service) PrepareTitlePolicy(ctx context.Context, u *core.User, titles []core.Title) context.Context {
-	if u == nil || s.ownerTags == nil || len(titles) == 0 {
+	if u == nil || len(titles) == 0 {
 		return ctx
 	}
 	policy := s.ForUser(u)
+	if s.ownerTags == nil && len(policy.BlockedGenres)+len(policy.BlockedKeywords) == 0 {
+		return ctx
+	}
 	share := s.compiledFor(u)
 	tags := len(policy.AllowedTags)+len(policy.ExcludedTags) != 0
-	if previous, ok := ctx.Value(titlePolicyBatchKey{s}).(titlePolicyBatch); ok && previous.of(u) && previous.covers(titles, tags, share) {
+	if previous, ok := ctx.Value(titlePolicyBatchKey{s}).(titlePolicyBatch); ok && previous.of(u) && previous.covers(titles, tags, share) &&
+		(len(policy.BlockedGenres)+len(policy.BlockedKeywords) == 0 || previous.facts.covers(titles, policy)) {
 		return ctx
 	}
 	batch := titlePolicyBatch{viewer: u}
-	if tags {
+	if len(policy.BlockedGenres)+len(policy.BlockedKeywords) != 0 {
+		batch.facts = s.readPolicyFacts(ctx, policy, titles)
+	}
+	if tags && s.ownerTags != nil {
 		if reader, ok := s.ownerTags.(interface {
 			OwnerTagsMany(context.Context, []core.RatingKey) (map[core.RatingKey][]string, error)
 		}); ok {
@@ -134,7 +250,7 @@ func (s *Service) PrepareTitlePolicy(ctx context.Context, u *core.User, titles [
 			batch.tags = &titlePolicyTags{s.ownerTags, tags, known}
 		}
 	}
-	if len(share.movies.allowLabels)+len(share.movies.denyLabels)+len(share.tv.allowLabels)+len(share.tv.denyLabels) != 0 {
+	if s.ownerTags != nil && len(share.movies.allowLabels)+len(share.movies.denyLabels)+len(share.tv.allowLabels)+len(share.tv.denyLabels) != 0 {
 		var movies, tv []labelFacts
 		for i := range titles {
 			t := &titles[i]

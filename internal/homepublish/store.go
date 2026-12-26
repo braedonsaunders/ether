@@ -2,6 +2,7 @@
 package homepublish
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -67,6 +68,9 @@ type envelope struct {
 	Version int             `json:"version"`
 	Payload json.RawMessage `json:"payload"`
 }
+
+// envelopeStart is how an envelope of this version begins.
+var envelopeStart = fmt.Appendf(nil, `{"version":%d,"payload":`, documentVersion)
 
 type Stamp struct {
 	Revision uint64
@@ -242,7 +246,14 @@ func decode[T any](document string, dst *T) bool {
 		return false
 	}
 	var doc envelope
-	if err := json.Unmarshal(raw, &doc); err != nil || doc.Version != documentVersion || len(doc.Payload) == 0 || string(doc.Payload) == "null" {
+	if payload, ok := bytes.CutPrefix(raw, envelopeStart); ok && bytes.HasSuffix(payload, []byte("}")) {
+		// As publish writes it. Reading the envelope apart would go over a
+		// document of many megabytes twice more.
+		doc = envelope{Version: documentVersion, Payload: payload[:len(payload)-1]}
+	} else if err := json.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	if doc.Version != documentVersion || len(doc.Payload) == 0 || string(doc.Payload) == "null" {
 		return false
 	}
 	// Decode into a temporary value so a corrupt payload cannot leave the
@@ -276,6 +287,12 @@ func ReplaceKind(ctx context.Context, db *sql.DB, kind string, at time.Time, art
 }
 
 func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, artifacts []Artifact) (uint64, error) {
+	pack := store.PackRepeatedJSONText
+	if store.DialectOf(db) == store.Postgres {
+		// A server of an older release can stand beside this one, during an update. It
+		// would drop each document that it cannot read and build it again.
+		pack = store.PackJSONText
+	}
 	documents := make([]string, len(artifacts))
 	for i, artifact := range artifacts {
 		payload, err := json.Marshal(artifact.Value)
@@ -286,7 +303,7 @@ func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, 
 		if err != nil {
 			return 0, err
 		}
-		documents[i] = store.PackJSONText(raw, storedLimit, decodedLimit)
+		documents[i] = pack(raw, storedLimit, decodedLimit)
 		if documents[i] == "" {
 			return 0, fmt.Errorf("Home output %s exceeds storage limit", artifact.Kind)
 		}

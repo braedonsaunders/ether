@@ -41,7 +41,10 @@ func (s *Service) localEpisodesMany(ctx context.Context, viewer *core.Viewer, ke
 	if err != nil {
 		return nil, err
 	}
-	vis := s.d.Visibility
+	// The type check alone knows only Movies and TV Shows. A series counts
+	// through any library the viewer may open, so it is judged per series.
+	vis := withoutSectionCheck(s.d.Visibility)
+	titles := make(map[core.RatingKey]core.Title, len(shows))
 	if s.d.CachedGetMany != nil {
 		// Episodes inherit their series' policy; read every series once.
 		parents, err := s.d.CachedGetMany(ctx, shows)
@@ -55,7 +58,21 @@ func (s *Service) localEpisodesMany(ctx context.Context, viewer *core.Viewer, ke
 			}
 			return &title, nil
 		}
+		for _, series := range parents {
+			titles[series.Key] = series
+		}
 	}
+	series := make([]core.Title, 0, len(shows))
+	for _, show := range shows {
+		title, ok := titles[show]
+		if !ok {
+			// Admission reads only the key and type.
+			title = core.Title{Key: show, Type: core.TypeShow}
+		}
+		series = append(series, title)
+	}
+	// One question for all of them, not one for each series and library.
+	inLibrary := s.sectionOrFilterAllowedBatch(ctx, v, series, s.d.Visibility.SectionFor)
 	// The checks s.visible makes per episode, with availability judged for
 	// all of them at once.
 	var candidates []core.Title
@@ -64,8 +81,7 @@ func (s *Service) localEpisodesMany(ctx context.Context, viewer *core.Viewer, ke
 			if title.Type != core.TypeEpisode {
 				continue
 			}
-			section, ok := vis.SectionFor(title.Type)
-			if ok && SectionAllowed(v, section) && vis.Playable(ctx, v, &title) {
+			if inLibrary[show] && vis.Playable(ctx, v, &title) {
 				candidates = append(candidates, title)
 			}
 		}

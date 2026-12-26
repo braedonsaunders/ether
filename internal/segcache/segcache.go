@@ -137,6 +137,7 @@ type Cache struct {
 	expMu      sync.Mutex
 	expCond    *sync.Cond
 	expPending map[string][]byte
+	expActive  map[string][]byte // the batch being written; never changed
 	expWriting bool
 	expClosed  bool // Close ran: later metadata writes are dropped
 
@@ -193,9 +194,12 @@ type release struct {
 	users            int         // callers holding the record across unlocked I/O
 	historyLoaded    bool
 	metaOK           bool // directory and release.json exist on disk
-	// metaMu serializes writing release.json: concurrent Puts for a new
+	// dirMu serializes writing release.json: concurrent Puts for a new
 	// release would otherwise race their atomic renames onto the same
 	// file, which Windows refuses ("Access is denied").
+	dirMu sync.Mutex
+	// metaMu serializes changes of experience. A Play takes it, so nobody
+	// writes to the disk under it.
 	metaMu     sync.Mutex
 	experience experience
 }
@@ -497,20 +501,44 @@ func (c *Cache) Has(releaseID string, segment int) bool {
 // HasIndexedSegment reports validated local cache coverage without disk
 // discovery or a query to the shared cache.
 func (c *Cache) HasIndexedSegment(releaseID string, segment int) bool {
+	_, ok := c.IndexedSegmentSize(releaseID, segment)
+	return ok
+}
+
+// IndexedSegmentSize is HasIndexedSegment with the size of what is stored.
+func (c *Cache) IndexedSegmentSize(releaseID string, segment int) (int64, bool) {
 	if c.shared != nil {
 		if fallback := c.shared.localFallback(); fallback != nil {
-			return fallback.HasIndexedSegment(releaseID, segment)
+			return fallback.IndexedSegmentSize(releaseID, segment)
 		}
-		return false
+		return 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if r := c.rels[releaseID]; !c.closed && !c.passThrough && r != nil {
-		if e := r.segs[segment]; e != nil {
-			return !e.unverified
+		if e := r.segs[segment]; e != nil && !e.unverified {
+			return e.size, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+// IndexTells reports whether IndexedSegmentSize can say what is stored. With a
+// cache shared between servers only its database can.
+func (c *Cache) IndexTells() bool { return c.shared == nil || c.shared.localFallback() != nil }
+
+// Listed reports whether the local index holds the segment. It reads neither
+// the disk nor the shared cache's database, so a file that was damaged or
+// removed behind Ether's back still counts until it is read.
+func (c *Cache) Listed(releaseID string, segment int) bool {
+	if c.shared != nil {
+		fallback := c.shared.localFallback()
+		return fallback != nil && fallback.Listed(releaseID, segment)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.rels[releaseID]
+	return !c.closed && !c.passThrough && r != nil && r.segs[segment] != nil
 }
 
 // Put stores (or replaces) a segment crash-safely (temp file + rename) and
@@ -1221,6 +1249,25 @@ func (c *Cache) releaseUseLocked(r *release) {
 	c.reapReleaseLocked(r)
 }
 
+// storedExperience is what was last recorded for dir. A record on its way to
+// the disk is taken from the queue: a disk can stand still for half a minute,
+// and a Play that asks for a film for the first time would wait for the
+// records of all the others.
+func (c *Cache) storedExperience(dir string) experience {
+	c.expMu.Lock()
+	body, queued := c.expPending[dir]
+	if !queued {
+		body, queued = c.expActive[dir]
+	}
+	c.expMu.Unlock()
+	if !queued {
+		return readExperience(dir)
+	}
+	var history experience
+	_ = json.Unmarshal(body, &history)
+	return history
+}
+
 func readExperience(dir string) experience {
 	var history experience
 	if b, err := os.ReadFile(filepath.Join(dir, "experience.json")); err == nil {
@@ -1238,8 +1285,7 @@ func (c *Cache) loadExperience(r *release) {
 	if loaded {
 		return
 	}
-	c.flushExperience()
-	history := readExperience(r.dir)
+	history := c.storedExperience(r.dir)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.setExperienceLocked(r, history)
@@ -1257,8 +1303,10 @@ func (c *Cache) setExperienceLocked(r *release, history experience) {
 
 func (c *Cache) ensureReleaseDir(r *release, force bool) error {
 	r.metaMu.Lock()
-	defer r.metaMu.Unlock()
 	c.loadExperience(r)
+	r.metaMu.Unlock()
+	r.dirMu.Lock()
+	defer r.dirMu.Unlock()
 	if !force {
 		c.mu.Lock()
 		done := r.metaOK
@@ -1939,7 +1987,7 @@ func (c *Cache) writePinsFile() error {
 	// Rename publishes the new pin set. Fsyncing this small manifest on every
 	// play and stop dominated time-to-first-byte; a crash may observe the
 	// previous set, and the next playback re-pins from the live session.
-	if err := writeFileAtomic(filepath.Join(c.dir, pinsFileName), b, false); err != nil {
+	if err := writeFileAtomic(filepath.Join(c.dir, pinsFileName), b); err != nil {
 		return fmt.Errorf("segcache: save pins: %w", err)
 	}
 	return nil
@@ -1995,8 +2043,7 @@ func (c *Cache) discoverLocked(ctx context.Context, id string, seg int) *release
 	info, corrupt := inspectSegment(ctx, id, dir, path)
 	var history experience
 	if info != nil && loadHistory && ctx.Err() == nil {
-		c.flushExperience()
-		history = readExperience(dir)
+		history = c.storedExperience(dir)
 	}
 	c.mu.Lock()
 	if c.closed || ctx.Err() != nil {
@@ -2069,13 +2116,23 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 	if info != nil && !info.IsDir() {
 		return nil
 	}
+	// Without the data folder itself the count is tried again later. A folder in
+	// it that can't be read is left out: the rest counts, or the count would
+	// never end.
 	var scanErr error
+	unread := func(dir string, depth int, err error) {
+		if depth == 0 {
+			scanErr = err
+			return
+		}
+		c.logger.Warn("cache folder left out of the count because it can't be read", "folder", dir, "err", err)
+	}
 	var walk func(string, int)
 	walk = func(dir string, depth int) {
 		f, err := os.Open(dir)
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				scanErr = err
+				unread(dir, depth, err)
 			}
 			return
 		}
@@ -2132,7 +2189,7 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 			}
 			if err != nil {
 				if err != io.EOF {
-					scanErr = err
+					unread(dir, depth, err)
 				}
 				return
 			}

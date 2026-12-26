@@ -262,7 +262,8 @@ func TestWindowedReadAheadCacheHitDoesNotBlockOnRefill(t *testing.T) {
 		if err != nil {
 			t.Fatalf("cache hit failed: %v", err)
 		}
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(time.Minute): // the refill ends only after the hit
+		close(src.release)
 		t.Fatal("cache hit blocked on in-flight refill of another window")
 	}
 	close(src.release)

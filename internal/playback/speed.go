@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -207,6 +208,14 @@ func (m *Manager) speedEvidence(s *session, g *generation, now time.Time) (e pla
 
 const downFailoverHeadroom = 0.7
 const deadSourceReadTime = 8 * time.Second
+
+// ownFile reports a file from the owner's folders.
+func (g *generation) ownFile() bool { return strings.HasPrefix(g.releaseID(), "local:") }
+
+// waitsSilently reports a source whose reads can hang without an error.
+func (g *generation) waitsSilently() bool {
+	return g.ownFile() || g.res != nil && g.res.Release.Protocol == core.ProtocolUsenet
+}
 
 func (e playbackSpeedEvidence) sourceRate() float64 {
 	if e.hasDelivery {
@@ -596,8 +605,10 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	m.observeTimelineStall(s, now, g, evidence)
 	// A blocked read with no recent progress needs source recovery even
 	// while the player is consuming previously buffered media.
-	usenet := g.res != nil && g.res.Release.Protocol == core.ProtocolUsenet
-	if usenet && blocked >= deadSourceReadTime &&
+	// An own file waits like that on a drive or mount that hangs. A copy of the
+	// same size elsewhere can take over once it has delivered. A slow line to
+	// the viewer leaves no read waiting, so it never gets here.
+	if g.waitsSilently() && blocked >= deadSourceReadTime &&
 		!evidence.netProgress.After(now.Add(-deadSourceReadTime)) &&
 		!evidence.read.last.After(now.Add(-deadSourceReadTime)) {
 		m.recoverStalledRead(s, g, hls, seekSource, recovery, evidence.pending, now, realPlay)
@@ -609,6 +620,8 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	firstStall := g.stallTimes[0]
 	lastStall := g.stallTimes[len(g.stallTimes)-1]
 	replacementAllowed := s.replaceableLocked(true)
+	beforePicture := s.exp.pictureAt.IsZero() && (!s.caps.NoPlaybackTelemetry || !s.startupReady)
+	slowReplacementAllowed := s.replaceableLocked(hasHLS && s.binding == core.SourceBindingRemembered)
 	repeated := s.cur == g && downs < m.opts.MaxDownFailovers &&
 		s.stallDownAttempts < m.opts.MaxDownFailovers &&
 		!firstStall.IsZero() && now.Sub(firstStall) <= 2*time.Minute &&
@@ -824,6 +837,11 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		)
 	}
 	m.log.Warn("source slower than playback", attrs...)
+	if !slowReplacementAllowed && !beforePicture {
+		// Nothing may take the place of this copy. What was measured still counts.
+		m.noteFailedDownFailover(s, nil)
+		return
+	}
 	stillNeeded := func() bool {
 		s.mu.Lock()
 		active := s.cur == g && !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"

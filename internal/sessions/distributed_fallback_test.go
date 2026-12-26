@@ -619,7 +619,7 @@ func TestRetireBackendsRetriesSourceAfterEncoderDrain(t *testing.T) {
 
 	select {
 	case <-srcOutcome.Done():
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("expected deferred RetireSource to run after EncoderDone and stop playback source")
 	}
 	pb.mu.Lock()

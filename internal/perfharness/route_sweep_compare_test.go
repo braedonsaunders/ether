@@ -75,10 +75,19 @@ func TestRouteSweepCIReportsWorkAndBlocksRequests(t *testing.T) {
 			t.Errorf("work report lost %q: %+v", want, diagnostics)
 		}
 	}
-	expensive.ResponseTime = 2*time.Second + time.Nanosecond
-	failures, diagnostics = CompareRouteSweepForCI(io.Discard, first, SweepResults{key: expensive})
-	if len(failures) != 1 || !slices.Equal(failures[0].Verdicts, []string{"large " + sweepTimeVerdict}) || len(diagnostics) != 1 {
-		t.Fatalf("latency must block alongside work evidence: failures=%+v diagnostics=%+v", failures, diagnostics)
+	slow := ok
+	slow.ResponseTime = 2*time.Second + time.Nanosecond
+	failures, diagnostics = CompareRouteSweepForCI(io.Discard, first, SweepResults{key: slow})
+	if len(failures) != 0 || len(diagnostics) != 1 || !slices.Equal(diagnostics[0].Verdicts, []string{"large " + sweepTimeVerdict}) {
+		t.Fatalf("a slow response must be reported without blocking: failures=%+v diagnostics=%+v", failures, diagnostics)
+	}
+	if failures := CompareRouteSweep(io.Discard, first, SweepResults{key: slow}); len(failures) != 1 {
+		t.Fatalf("a slow response must fail outside CI: %+v", failures)
+	}
+	stuck := ok
+	stuck.ResponseTime = sweepStuckLimit + time.Nanosecond
+	if failures, _ := CompareRouteSweepForCI(io.Discard, first, SweepResults{key: stuck}); len(failures) != 1 || !slices.Equal(failures[0].Verdicts, []string{"large " + sweepStuckVerdict}) {
+		t.Fatalf("a stuck response must block: %+v", failures)
 	}
 	for _, status := range []int{http.StatusForbidden, http.StatusServiceUnavailable} {
 		failed := expensive

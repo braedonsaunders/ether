@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -512,5 +514,35 @@ func TestCycleSeedsDiscoveryOnlyAfterUse(t *testing.T) {
 	}
 	if !x.s.cacheSeeded || x.s.discoveryDemand.Load() {
 		t.Fatal("viewer demand was not serviced and consumed")
+	}
+}
+
+func TestReleaseCheckWaitsForTheStartToSettle(t *testing.T) {
+	x := setup(t)
+	defer x.s.Close()
+	settled := make(chan struct{})
+	x.s.d.Settled = settled
+	checked := func(run func(context.Context) error) bool {
+		t.Helper()
+		ctx, stats := store.WithQueryStats(t.Context())
+		stats.TrackAllStatements()
+		if err := run(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(stats.Statements(), func(s store.StatementStat) bool { return strings.Contains(s.SQL, "WITH due AS") })
+	}
+	background := func(ctx context.Context) error { return x.s.cycle(ctx, false) }
+	if checked(background) {
+		t.Fatal("saved releases were checked beside the first pages")
+	}
+	if x.f.calls != 1 {
+		t.Fatalf("feed polls = %d, want 1: only the check waits", x.f.calls)
+	}
+	if !checked(x.s.Cycle) {
+		t.Fatal("an explicit check waited")
+	}
+	close(settled)
+	if !checked(background) {
+		t.Fatal("saved releases are not checked after the start")
 	}
 }

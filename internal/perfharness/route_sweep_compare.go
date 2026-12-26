@@ -15,6 +15,7 @@ const (
 	sweepStepsVerdict = "measured read steps grow beyond the scale budget"
 	sweepDBVerdict    = "warm database time grows beyond the scale budget"
 	sweepTimeVerdict  = "warm response takes more than 2 seconds"
+	sweepStuckVerdict = "warm response takes more than 10 seconds"
 )
 
 func sweepHasResponse(sample SweepSample) bool {

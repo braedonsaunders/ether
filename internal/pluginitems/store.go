@@ -2509,6 +2509,18 @@ func (s *Service) KindDelete(ctx context.Context, pluginID, kindKey string, exte
 	return s.DeleteItems(ctx, pluginID, kindKey, externalIDs)
 }
 
+// KindDeleteUntouched is KindDelete that leaves what a viewer has touched (touched.go),
+// and says which of externalIDs stay.
+func (s *Service) KindDeleteUntouched(ctx context.Context, pluginID, kindKey string, externalIDs []string) (kept []string, err error) {
+	ctx, unlock, err := s.lockKind(ctx, pluginID, kindKey)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	err = s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true, &kept)
+	return kept, err
+}
+
 // DeleteItems deletes the named externalIDs (and any descendant items) from
 // (pluginID, kindKey), maintaining tallies, FTS, matches and resolutions.
 func (s *Service) DeleteItems(ctx context.Context, pluginID, kindKey string, externalIDs []string) error {
@@ -2517,10 +2529,12 @@ func (s *Service) DeleteItems(ctx context.Context, pluginID, kindKey string, ext
 		return err
 	}
 	defer unlock()
-	return s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true)
+	return s.deleteItemsLocked(ctx, pluginID, kindKey, externalIDs, true, nil)
 }
 
-func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey string, externalIDs []string, bumpGen bool) error {
+// deleteItemsLocked leaves what a viewer has touched when kept is there, for which of
+// externalIDs stay.
+func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey string, externalIDs []string, bumpGen bool, kept *[]string) error {
 	kind, err := s.GetKind(ctx, pluginID, kindKey)
 	if err != nil {
 		return err
@@ -2551,6 +2565,20 @@ func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey strin
 		return err
 	}
 
+	if kept != nil {
+		if err := s.keepTouched(ctx, targets); err != nil {
+			return err
+		}
+		stay := refs[:0:0]
+		for _, ref := range refs {
+			if t, ok := targets[ref]; ok && t.kept {
+				*kept = append(*kept, ref.External())
+				stay = append(stay, ref)
+			}
+		}
+		refs = slices.DeleteFunc(refs, func(ref core.ItemRef) bool { return slices.Contains(stay, ref) })
+		maps.DeleteFunc(targets, func(_ core.ItemRef, t deleteTarget) bool { return t.kept })
+	}
 	ordered := orderDeleteTargets(targets, levelCount)
 
 	// Keep the state update in the last successful transaction, including
@@ -2637,6 +2665,7 @@ type deleteTarget struct {
 	level     string
 	parentRef core.ItemRef
 	recording string
+	kept      bool // for a viewer (keepTouched)
 }
 
 func refsFromDeleteTargets(targets []deleteTarget) []core.ItemRef {
@@ -3530,7 +3559,18 @@ func hasColumnTx(ctx context.Context, tx *sql.Tx, d store.Dialect, table, column
 const (
 	ResolutionCacheMaxTTL      = 15 * time.Minute
 	ResolutionNegativeCacheTTL = 60 * time.Second
+	// resolutionNegativePlayHold is how long the same answer holds back a
+	// Play somebody is waiting on: a double tap, not a second try.
+	resolutionNegativePlayHold = 10 * time.Second
 )
+
+// negativeHolds reports whether a negative row still answers ctx.
+func negativeHolds(ctx context.Context, expiresAt, now int64) bool {
+	if core.AttendedPlay(ctx) {
+		expiresAt -= int64((ResolutionNegativeCacheTTL - resolutionNegativePlayHold) / time.Second)
+	}
+	return now < expiresAt
+}
 
 func resolutionStorageKey(ref core.ItemRef, partIdx *int) string {
 	if partIdx == nil {
@@ -3598,6 +3638,7 @@ ON CONFLICT(item_ref) DO UPDATE SET
 const firstTrackMiss = 2
 
 // SaveTrackPartMiss grants one immediate retry per track part before backoff.
+// A Play that asked again during the backoff and found nothing starts it anew.
 func (s *Service) SaveTrackPartMiss(ctx context.Context, ref core.ItemRef, partIdx *int) error {
 	now := s.now()
 	_, err := s.db.ExecContext(ctx, `
@@ -3607,11 +3648,11 @@ ON CONFLICT(item_ref) DO UPDATE SET
 	pattern = '',
 	source = '{}',
 	candidates = '',
-	negative = CASE WHEN plugin_resolutions.negative = ? AND plugin_resolutions.expires_at > ? THEN 1 ELSE excluded.negative END,
+	negative = CASE WHEN plugin_resolutions.negative != 0 AND plugin_resolutions.expires_at > ? THEN 1 ELSE excluded.negative END,
 	expires_at = excluded.expires_at
 WHERE plugin_resolutions.negative != 1 OR plugin_resolutions.expires_at <= ?`,
 		resolutionStorageKey(ref, partIdx), firstTrackMiss, now.Add(ResolutionNegativeCacheTTL).Unix(),
-		firstTrackMiss, now.Unix(), now.Unix())
+		now.Unix(), now.Add(ResolutionNegativeCacheTTL-resolutionNegativePlayHold).Unix())
 	return err
 }
 
@@ -3843,7 +3884,8 @@ func (s *Service) partCandidates(ctx context.Context, ref core.ItemRef, partIdx 
 		}
 		return nil, false, err
 	}
-	if (expiresAt <= nowUnix && (!allowExpired || negative != 0)) || negative == firstTrackMiss {
+	if (expiresAt <= nowUnix && !allowExpired) || negative == firstTrackMiss ||
+		(negative != 0 && !negativeHolds(ctx, expiresAt, nowUnix)) {
 		return nil, false, nil
 	}
 	if negative != 0 {
@@ -3899,7 +3941,7 @@ func (s *Service) partResolution(ctx context.Context, ref core.ItemRef, partIdx 
 		return core.PlayableSource{}, false, false, err
 	}
 	expired := expiresAt <= nowUnix
-	if negative == firstTrackMiss || (expired && (!allowExpired || negative != 0)) {
+	if negative == firstTrackMiss || (expired && !allowExpired) || (negative != 0 && !negativeHolds(ctx, expiresAt, nowUnix)) {
 		return core.PlayableSource{}, false, false, nil
 	}
 	if negative != 0 {

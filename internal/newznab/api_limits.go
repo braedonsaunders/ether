@@ -419,7 +419,7 @@ func usagePurpose(ctx context.Context) string {
 	if p == core.IndexerPurposeDetail && core.IsUnattendedSearch(ctx) {
 		return core.IndexerPurposeWarmup
 	}
-	if p == core.IndexerPurposeWarmup && !core.WarmingUsesKnownSources(ctx) {
+	if p == core.IndexerPurposeWarmup && !core.WarmingUsesKnownSources(ctx) && !core.AdmittedBackgroundSearch(ctx) {
 		return core.IndexerPurposePlayback
 	}
 	if p == core.IndexerPurposePlayback && core.IsSpeculative(ctx) {

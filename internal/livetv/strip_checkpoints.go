@@ -223,7 +223,7 @@ func (s *Service) channelStripPlan(ctx context.Context, c Channel, from, until t
 }
 
 // The owner can ask for a window outside published guide ranges. Share cold
-// work with identical previews and use the normal prep concurrency limit. The
+// work with identical previews and use the normal places, or one for people. The
 // caller waits for the preview it asked for; the work itself is bounded by
 // virtualGuideRefreshLimit and the caller's context.
 func (s *Service) waitForStripPreview(ctx context.Context, c Channel, recipe string, anchor, target time.Time) error {
@@ -232,12 +232,15 @@ func (s *Service) waitForStripPreview(ctx context.Context, c Channel, recipe str
 	if lifetime == nil || lifetime.Err() != nil {
 		return errVirtualGuidePreparing
 	}
-	s.virtualGuide.prepOnce.Do(func() { s.virtualGuide.prepSem = make(chan struct{}, 2) })
+	s.initPrepPlaces()
 	s.virtualGuide.mu.Lock()
 	flight := s.virtualGuide.inflight[key]
 	if flight == nil {
+		place := s.virtualGuide.prepSem
 		select {
-		case s.virtualGuide.prepSem <- struct{}{}:
+		case place <- struct{}{}:
+		case s.virtualGuide.peopleSem <- struct{}{}:
+			place = s.virtualGuide.peopleSem
 		default:
 			s.virtualGuide.mu.Unlock()
 			return errVirtualGuidePreparing
@@ -252,7 +255,7 @@ func (s *Service) waitForStripPreview(ctx context.Context, c Channel, recipe str
 			defer cancel()
 			flight.err = s.advanceStripCheckpoints(work, c, recipe, anchor, target)
 			s.virtualGuide.mu.Lock()
-			<-s.virtualGuide.prepSem
+			<-place
 			delete(s.virtualGuide.inflight, key)
 			close(flight.done)
 			s.virtualGuide.mu.Unlock()

@@ -91,7 +91,9 @@ video** or **Ignore**. If Ether reports an unreadable file, check that the
 file and its location are readable from Ether, then rescan.
 
 Ether watches local folders where the system supports it. For network shares
-and when watching is unavailable, it checks the folder on a timer. To check
+and when watching is unavailable, it checks the folder on a timer. On a folder that
+Docker Desktop, WSL or a virtual machine shares from its host, it also checks
+once an hour. To check
 now, open the folder's **More actions** menu in **Sources** and choose
 **Rescan**.
 
@@ -119,6 +121,16 @@ file and reads a small sample to recognize it if it moves: up to 16 KiB each
 from the start, middle, and end, or the whole file if it is 48 KiB or smaller.
 A background pass with ffprobe also learns things like running time and
 available tracks.
+
+If an rclone, nzbdav or other network mount hangs, Ether waits about 15 seconds
+for the file and then plays another copy, if your sources have one. Other films
+and the rest of the server go on meanwhile. The wait is that long so that a
+sleeping disk has time to wake up.
+
+A container that is restarted while a mount hangs may stay off, because Docker
+allows only 10 seconds for stopping. Allow more with `docker stop -t 60`, or
+with `stop_grace_period: 60s` under the service in your compose file. If it
+stayed off, start it again once the mount answers.
 
 ## Put folders and catalogue sources in one library
 

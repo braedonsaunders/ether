@@ -295,6 +295,13 @@ func (e *Engine) rankerLoop(ctx context.Context) {
 		return
 	case <-rs.statsDemand:
 	}
+	if e.opts.Settled != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.opts.Settled:
+		}
+	}
 	if rs.opts.TrainEvery <= 0 {
 		e.refreshRankerStats(ctx)
 		return
@@ -670,7 +677,7 @@ func (e *Engine) RankerInsight(ctx context.Context) (core.RankerInsight, error) 
 	if e.rk == nil {
 		return out, nil
 	}
-	outcomes, err := readRankOutcomes(ctx, e.rk.db)
+	outcomes, err := readRankOutcomes(ctx, e.rk.db, e.rk.examplesSince(e.now()))
 	if err != nil {
 		return out, err
 	}

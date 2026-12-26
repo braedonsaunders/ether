@@ -259,6 +259,7 @@ type Filter struct {
 	Kids                   bool            `json:"kids,omitempty"`                   // positive canonical Kids genre
 	Tags                   []string        `json:"tags,omitempty"`                   // owner annotations, distinct from provider keywords
 	Keywords               []string        `json:"keywords,omitempty"`               // every keyword must match (case-insensitive)
+	TagNames               []string        `json:"tagNames,omitempty"`               // any name matches an owner tag or a provider keyword (MediaBrowser Tags)
 	YearFrom               int             `json:"yearFrom,omitempty"`
 	YearTo                 int             `json:"yearTo,omitempty"`
 	Years                  []int           `json:"years,omitempty"`
@@ -316,8 +317,9 @@ type Filter struct {
 	// filters). It does not replace MaxContentRating or ContentRatings.
 	MinContentRating string `json:"-"`
 	// IncludeCollectionNames / ExcludeCollectionNames match
-	// Title.CollectionName (plex.tv share label filters). An empty
-	// collection name is unmappable and is not excluded.
+	// Title.CollectionName (plex.tv share label filters). A title
+	// without a collection name passes an exclusion, but not an inclusion:
+	// nothing shows that it carries the label.
 	IncludeCollectionNames []string `json:"-"`
 	ExcludeCollectionNames []string `json:"-"`
 }
@@ -394,6 +396,10 @@ type BrowseQuery struct {
 	// VoteCountSample reads the ordered popularity window for a rating
 	// threshold. Its rows are for sampling vote counts, not for display.
 	VoteCountSample bool
+	// GenreWindow reads the most popular or newest titles of the filter's
+	// one genre, whatever its case, or of anime, for a row. A genre with few
+	// titles is read from its own index, not searched for in the library.
+	GenreWindow bool
 }
 
 // ListRows asks a key-ordered Browse page for a whole-library export's rows:
@@ -669,6 +675,14 @@ type WatchStatus struct {
 	Duration        time.Duration    `json:"duration,omitempty"`
 	Reading         *ReadingProgress `json:"reading,omitempty"`
 	UpdatedAt       time.Time        `json:"updatedAt"`
+}
+
+// ContinueCard is what a client saw on the Continue Watching or Next Up card
+// it asks to remove.
+type ContinueCard struct {
+	// ProgressAt is the time of the card's resume point; zero for a Next Up
+	// card, whose episode has not been started.
+	ProgressAt time.Time
 }
 
 type HistoryEntry struct {
@@ -1230,7 +1244,8 @@ type CompressedZipMemberSource interface {
 	CompressedZipMember() (name string, method uint16, uncompressedSize int64, expectedCRC32 uint32)
 }
 
-// NZBProbeOpener opens an NZB at background priority for bounded metadata reads.
+// NZBProbeOpener opens an NZB at background priority for bounded metadata
+// reads, or ahead of background work when a viewer waits (WithAwaitedProbe).
 type NZBProbeOpener interface {
 	OpenForProbe(ctx context.Context, releaseID string, nzbData []byte) (MediaSource, error)
 }

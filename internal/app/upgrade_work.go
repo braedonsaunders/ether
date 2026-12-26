@@ -11,28 +11,101 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// upgradeHeadStart is how long the first clients after a start have the disk
-// to themselves before an unfinished upgrade goes on. The upgrade reads whole
-// tables and indexes, and on a slow disk with nothing cached that took the
-// first Home past the 15 seconds Plex on Fire TV waits for it.
-const upgradeHeadStart = 45 * time.Second
+// The first clients after a start have the disk to themselves for
+// upgradeHeadStart, and then until no page has been built for settledAfter,
+// but not beyond settleLimit. An unfinished upgrade, rebuilds of stored
+// recommendations and their statistics wait for that. They read whole tables
+// and indexes, and on a slow disk with nothing cached that took the first
+// Home past the 15 seconds Plex on Fire TV waits for it.
+const (
+	upgradeHeadStart = 45 * time.Second
+	settledAfter     = 3 * time.Second
+	settleLimit      = 5 * time.Minute
+)
 
-// restUpgrade holds an unfinished upgrade back for upgradeHeadStart, except
-// for the small steps pages wait for.
-func (a *App) restUpgrade(ctx context.Context, background *backgroundGroup) {
+// awaitSettled returns when the start has settled, or with ctx's error.
+func awaitSettled(ctx context.Context, busy func() bool) error {
+	start := time.Now()
+	lastBusy := start.Add(-settledAfter)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case now := <-tick.C:
+			if busy() {
+				lastBusy = now
+			}
+			since := now.Sub(start)
+			if since >= settleLimit || since >= upgradeHeadStart && now.Sub(lastBusy) >= settledAfter {
+				return nil
+			}
+		}
+	}
+}
+
+// whenSettled makes a background job wait until the start has settled and the
+// copy from before an upgrade is written. It is
+// for jobs that read much and that no page, search or playback waits for.
+func (a *App) whenSettled(job func(context.Context)) func(context.Context) {
+	return func(ctx context.Context) {
+		if a.settled != nil {
+			select {
+			case <-a.settled:
+			case <-ctx.Done():
+				return
+			}
+		}
+		job(ctx)
+	}
+}
+
+// afterSnapshot makes a background job that reads or writes much, and that no
+// page, search or playback waits for, begin after the copy of the database
+// from before an upgrade. Without one it begins at once.
+func (a *App) afterSnapshot(job func(context.Context)) func(context.Context) {
+	return func(ctx context.Context) {
+		if a.awaitSnapshot(ctx) == nil {
+			job(ctx)
+		}
+	}
+}
+
+func (a *App) awaitSnapshot(ctx context.Context) error {
+	if a.db == nil {
+		return ctx.Err()
+	}
+	select {
+	case <-store.UpgradeSnapshotGone(ctx, a.db):
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// settleStart closes a.settled once the start has settled and the copy from
+// before an upgrade is written. Until the start has settled it holds an
+// unfinished upgrade back, except for the small steps pages wait for.
+func (a *App) settleStart(ctx context.Context, background *backgroundGroup) {
 	if a.db == nil || store.DialectOf(a.db) != store.SQLite || a.opts.fixtureFakeClock {
 		return
 	}
 	goOn := store.RestOnlineUpgrade(ctx, a.db)
-	background.run(ctx, "upgrade head start", func(ctx context.Context) {
-		timer := time.NewTimer(upgradeHeadStart)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-		case <-timer.C:
-			goOn()
+	background.run(ctx, "settle start", func(ctx context.Context) {
+		if awaitSettled(ctx, a.sqliteReadGate.ClientBusy) == nil {
+			a.startSettled(ctx, goOn)
 		}
 	})
+}
+
+// startSettled lets an unfinished upgrade go on, the copy from before it first,
+// and closes a.settled once that copy is over.
+func (a *App) startSettled(ctx context.Context, goOn func()) {
+	goOn()
+	if a.settled != nil && a.awaitSnapshot(ctx) == nil {
+		close(a.settled)
+	}
 }
 
 // Give serving upgrade work its own cancellation so it can yield before
@@ -46,7 +119,7 @@ func (a *App) startUpgradeWorkers(ctx context.Context, background *backgroundGro
 		a.watchStop.stopUpgrade = stop
 	}
 	a.watchStop.mu.Unlock()
-	a.restUpgrade(ctx, background)
+	a.settleStart(ctx, background)
 	background.run(ctx, "upgrade work", a.runUpgradeWork)
 	background.run(ctx, "online work", a.serveOnlineWork)
 	return stop
@@ -70,12 +143,15 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 	path := filepath.Join(a.opts.DataDir, "ether.db")
 	if store.UpgradeSnapshotPending(ctx, a.db) {
 		// It begins after upgradeHeadStart, and the rest of the upgrade
-		// cannot start before it is done.
+		// cannot start before it is done. It gives way to page requests
+		// and to Ether's own long reads, which are over sooner.
 		// A copy that cannot be written is given up and logged, and the
 		// upgrade goes on without it: so does the rest of this work, the
 		// start's missing-index pass included. Only a server that is
 		// stopping leaves it for the next start.
-		if err := store.FinishUpgradeSnapshot(ctx, a.db); err != nil && ctx.Err() != nil {
+		if err := store.FinishUpgradeSnapshotBeside(ctx, a.db, func() bool {
+			return a.sqliteReadGate.ClientBusy() || store.LongReadRunning(ctx, a.db)
+		}); err != nil && ctx.Err() != nil {
 			return
 		}
 	}
@@ -103,6 +179,7 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 		if upgrading && !store.OnlineUpgrade(ctx, a.db).Pending() {
 			upgrading = false
 			problem = a.reportUpgradeProblem(problem, "")
+			store.DropKeptIndexStats(path)
 			a.log.Info("database: the upgrade finished in the background", "steps", store.OnlineUpgrade(ctx, a.db).Steps)
 			// The console drops its progress line now rather than at its next poll.
 			a.publishDashboard()
@@ -156,22 +233,37 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 			idle = 0
 			continue
 		}
-		if idle++; idle < 30 || !a.integrityChecking.CompareAndSwap(false, true) {
+		if idle++; idle < 30 {
 			continue
 		}
-		result, err := a.checkUpgrade(ctx, path)
-		a.integrityChecking.Store(false)
 		idle = 0
+		// One try. A check that does not finish, or gave way to maintenance,
+		// is left to the nightly one: the marker stays until a check passes.
+		if !a.checkDue(ctx, time.Now()) || !store.MigrationScanPending(path) {
+			scan = false
+			continue
+		}
+		check := a.startCheckRun(ctx)
+		if check == nil {
+			continue
+		}
+		a.upgradeCheck.Store(true)
+		result, err := a.checkUpgrade(check.ctx)
+		gaveWay := check.ctx.Err() != nil
+		a.upgradeCheck.Store(false)
+		check.end()
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil {
-			a.log.Warn("database: will retry post-upgrade integrity check", "err", err)
+		if errors.Is(err, errIntegrityDeferred) {
 			continue
 		}
-		a.recordIntegrity(result)
-		scan = store.MigrationScanPending(path)
-		if !result.OK {
+		if err != nil && !gaveWay && !errors.Is(err, store.ErrCheckUnfinished) && !errors.Is(err, store.ErrCheckNotBegun) {
+			a.log.Warn("database: the check after the upgrade could not run; maintenance checks at night", "err", err)
+		}
+		a.publishDashboard()
+		scan = false
+		if err == nil && !result.OK {
 			return
 		}
 	}
@@ -183,6 +275,7 @@ func (a *App) serveOnlineWork(ctx context.Context) {
 	if a.db == nil {
 		return
 	}
+	store.SetViewers(ctx, a.db, func() bool { return a.activeSessionCount() > 0 })
 	store.ServeOnlineWork(ctx, a.db, func(work string, err error) {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrWriteGateBusy) {
 			a.log.Warn("database: will retry online work", "work", work, "err", err)
@@ -192,7 +285,9 @@ func (a *App) serveOnlineWork(ctx context.Context) {
 	})
 }
 
-func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, error) {
+// checkUpgrade is the check after an upgrade. It pauses while a client waits or
+// somebody watches, within the time every check has.
+func (a *App) checkUpgrade(ctx context.Context) (store.Integrity, error) {
 	if a.databaseIntegrityDeferred(ctx) {
 		return store.Integrity{}, errIntegrityDeferred
 	}
@@ -213,7 +308,7 @@ func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, e
 		}
 	}()
 	defer func() { cancel(); <-done }()
-	return store.CheckUpgrade(scan, a.db, path, func() bool { return playing.Load() || a.sqliteReadGate.ClientBusy() })
+	return a.runCheck(scan, func() bool { return playing.Load() || a.sqliteReadGate.ClientBusy() })
 }
 
 // upgradeProblem says why the online upgrade is not getting anywhere, "" when

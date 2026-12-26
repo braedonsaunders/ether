@@ -1015,11 +1015,23 @@ func (s *Server) mediaInfoWithResumed(ctx context.Context, pr *Request, t *front
 		if ps, ok := s.playback().SessionFor(pr.User.ID, pr.ClientID, t.Key); ok && ps != nil {
 			return ps.Info, ps, resumedVersionResult{}, !ps.Info.Estimated && len(ps.Info.Streams) > 0
 		}
-		if info, rel, sel, ok := s.resumedVersion(ctx, pr, t); ok {
-			return info, nil, resumedVersionResult{info: info, rel: rel, selector: sel, ok: true}, true
+		picking := false
+		if reader, ok := s.playback().(frontend.PlayPickReader); ok {
+			// Once Play is pressed, the last playback no longer tells which
+			// file opens.
+			info, pending, picked := reader.PlayPick(ctx, pr.User, s.clientCapsForKey(pr, t.Key), t.Key)
+			if picked {
+				return info, nil, resumedVersionResult{}, true
+			}
+			picking = pending
 		}
-		if info, warm := s.warmPageProbe(ctx, pr, t.Key); warm {
-			return info, nil, resumedVersionResult{}, true
+		if !picking {
+			if info, rel, sel, ok := s.resumedVersion(ctx, pr, t); ok {
+				return info, nil, resumedVersionResult{info: info, rel: rel, selector: sel, ok: true}, true
+			}
+			if info, warm := s.warmPageProbe(ctx, pr, t.Key); warm {
+				return info, nil, resumedVersionResult{}, true
+			}
 		}
 	}
 	if t.Key.IsPluginKey() && pr.User != nil {
@@ -1067,6 +1079,18 @@ func (s *Server) sessionDisplayInfo(ctx context.Context, pr *Request, t *fronten
 func (s *Server) mediaInfoWithSource(ctx context.Context, pr *Request, t *frontend.Title) (frontend.MediaInfo, *frontend.PlaySession, bool) {
 	info, ps, _, probed := s.mediaInfoWithResumed(ctx, pr, t)
 	return info, ps, probed && !info.StreamListIncomplete && !info.ExternalProbe && info.HasPlayableMedia()
+}
+
+// playTracksKnown reports whether the tracks shown for t are those of the file
+// Play opens, so that a player's first track menu need not wait.
+func (s *Server) playTracksKnown(ctx context.Context, pr *Request, t *frontend.Title) bool {
+	_, ps, exact := s.mediaInfoWithSource(ctx, pr, t)
+	reader, ok := s.playback().(frontend.PlayPickReader)
+	if !exact || ps != nil || !ok {
+		return exact
+	}
+	_, _, picked := reader.PlayPick(ctx, pr.User, s.clientCapsForKey(pr, t.Key), t.Key)
+	return picked || !reader.PlayReweighs(ctx, pr.User, t.Key)
 }
 
 func (s *Server) mediaInfoFor(ctx context.Context, pr *Request, t *frontend.Title) (frontend.MediaInfo, *frontend.PlaySession) {

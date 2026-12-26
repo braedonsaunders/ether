@@ -35,6 +35,9 @@ func (s surfaceViewerPolicy) ScheduledAllowedInContext(ctx context.Context, u *c
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
 	}
+	if t != nil && t.Key.IsEventKey() {
+		return s.app.eventTitleAllowed(ctx, u, t.Key)
+	}
 	if t != nil && s.app.isPersonalLocalKey(t.Key) {
 		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowedContext(ctx, u, t)
 	}
@@ -47,6 +50,9 @@ func (s surfaceViewerPolicy) AllowedInContext(ctx context.Context, u *core.User,
 	}
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
+	}
+	if t != nil && t.Key.IsEventKey() {
+		return s.app.eventTitleAllowed(ctx, u, t.Key)
 	}
 	if t != nil && s.app.isPersonalLocalKey(t.Key) {
 		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowedContext(ctx, u, t)
@@ -168,6 +174,9 @@ func (s surfaceViewerPolicy) DiscoveryAllowed(u *core.User, t *core.Title) bool 
 func (s surfaceViewerPolicy) DiscoveryAllowedContext(ctx context.Context, u *core.User, t *core.Title) bool {
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
+	}
+	if t != nil && t.Key.IsEventKey() {
+		return s.app.eventTitleAllowed(ctx, u, t.Key)
 	}
 	if t != nil && s.app.isPersonalLocalKey(t.Key) {
 		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowedContext(ctx, u, t)

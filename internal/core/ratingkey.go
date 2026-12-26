@@ -30,6 +30,7 @@ import (
 //	KindPlaylist    payload = local playlist id
 //	KindExtra       payload = compact extra id from the extras registry
 //	KindLocal       payload = local file id (spike / personal local_files.id),
+//	                an upcoming live event (EventKey),
 //	                PluginKeyBase + seq for plugin items (spec §2.2), or
 //	                LocalFolderKeyBase + id for personal folders
 type RatingKey int64
@@ -187,7 +188,7 @@ func (k RatingKey) LocalFileID() (int64, bool) {
 		return 0, false
 	}
 	p := k.payload()
-	if p < 1 || p >= PluginKeyBase || p >= pluginChapterBase && p < pluginChapterBase+PluginPartMaxSeq*PluginPartStride {
+	if p < 1 || p >= PluginKeyBase || k.IsEventKey() || p >= pluginChapterBase && p < pluginChapterBase+PluginPartMaxSeq*PluginPartStride {
 		return 0, false
 	}
 	return p, true
@@ -217,9 +218,10 @@ func (k RatingKey) IsLocalFolderKey() bool {
 	return ok
 }
 
-// IsLocalPersonalKey reports whether k is a personal local file or folder RatingKey.
+// IsLocalPersonalKey reports whether k is an item outside the catalogue and the
+// plugin libraries: a personal local file or folder, or an upcoming live event.
 func (k RatingKey) IsLocalPersonalKey() bool {
-	return k.IsLocalFileKey() || k.IsLocalFolderKey()
+	return k.IsLocalFileKey() || k.IsLocalFolderKey() || k.IsEventKey()
 }
 
 // PluginKey builds a plugin item RatingKey from a stored sequence number in

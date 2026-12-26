@@ -36,7 +36,8 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 	}
 	if a.availability != nil {
 		d.CurrentAvailable = func(ctx context.Context, items []core.Title) []core.Title {
-			return a.availability.FilterDiscoveryCurrent(frontend.WithPublishedAvailability(ctx), items)
+			filter := experience.Visibility{FilterAvailable: a.availability.FilterDiscoveryCurrent}
+			return filter.Available(frontend.WithPublishedAvailability(ctx), nil, items)
 		}
 	}
 	if a.episodeorder != nil {
@@ -86,7 +87,10 @@ func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) strin
 }
 
 func (a *App) homeRowsRevision(ctx context.Context, viewer *core.User, protocol core.Protocol) string {
-	rev := a.availabilityHomeRowsRevision(ctx, viewer)
+	if frontend.OmitHomeRowsRevision(ctx) {
+		return ""
+	}
+	rev := a.availabilityHomeRowsRevision(ctx, viewer) + a.upcomingEventsRevision(ctx, viewer, protocol)
 	if protocol == "vela" && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
 		liveCtx := core.WithLiveApp(ctx, "vela")
 		rev += "." + a.livetv.HomeOnNowRevision(liveCtx, viewer) + "." + a.livetv.LiveHomeRevision(liveCtx, viewer)

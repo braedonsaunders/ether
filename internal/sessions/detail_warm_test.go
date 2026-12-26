@@ -54,6 +54,11 @@ func TestDetailWarmUsesDeclaredPlayCaps(t *testing.T) {
 		t.Fatal("explicit media sources did not warm with inferred playback caps")
 	}
 	pb.warmed = nil
+	b.deps.StartAllowed = func(context.Context, *core.Viewer, *core.Title) error { return core.ErrNotFound }
+	if b.WarmDetail(ctx, tracks) || len(pb.warmed) != 0 {
+		t.Fatal("warmed a title that a rule hides")
+	}
+	b.deps.StartAllowed = nil
 	declared := core.ClientCaps{Product: "App", ClientID: "tv", VideoCodecs: []string{"hevc", "h264"}, MaxHeight: 2160, HDR10: true, MaxBitrateKbps: 80000}
 	if _, err := b.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: dev, Protocol: "jellyfin", Item: core.MovieKey(1), Caps: declared, Intent: frontend.PlayIntent{DeclaredCaps: true, Options: core.DecideOptions{DirectPlay: true}}}); err != nil {
 		t.Fatal(err)

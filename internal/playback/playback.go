@@ -55,6 +55,8 @@ type Deps struct {
 	CheckResolution        func(context.Context, *core.Resolution) error
 	AugmentMedia           func(context.Context, *core.Title, *core.User, *core.Resolution, core.MediaSource, *core.MediaInfo) // synchronous enrichment before publishing a generation
 	OnDetailTracks         func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
+	// OnPlayTracks reports the file of a Plex Play as soon as its tracks are known.
+	OnPlayTracks func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
 	// NativeProbe, when set, reads stream parameters straight from the
 	// source's container headers before falling back to Transcoder.Probe.
 	// It must return an error unless every decision-relevant field is
@@ -394,10 +396,12 @@ type Manager struct {
 	// by warm-ups (onDemandWarmAdmit); lazily created under mu.
 	onDemandWarmAt      map[int64]time.Time
 	onDemandWarmByAddon map[string][]time.Time
-	stalePrefers        map[stalePreferKey]stalePreference         // picked releases that fell back (stalePreferTTL)
-	audioFallbacks      map[audioFallbackKey]time.Time             // releases accepted as audio fallback after exhausting candidates (audioFallbackTTL)
-	namesake            *lru.Cache[core.RatingKey, namesakeAnswer] // cached namesake lookups (namesake.go)
-	probedRuntimes      map[core.RatingKey]probedRuntime           // probed runtimes overriding stale metadata (namesake.go)
+	stalePrefers        map[stalePreferKey]stalePreference                  // picked releases that fell back (stalePreferTTL)
+	audioFallbacks      map[audioFallbackKey]time.Time                      // releases accepted as audio fallback after exhausting candidates (audioFallbackTTL)
+	namesake            *lru.Cache[core.RatingKey, namesakeAnswer]          // cached namesake lookups (namesake.go)
+	namesakeEpisodes    *lru.Cache[core.RatingKey, namesakeEpisodeAnswer]   // cached same-name episode runtimes (namesake.go)
+	confirmedEpisodes   *lru.Cache[core.RatingKey, confirmedEpisodeRuntime] // episodes whose catalogue length another copy confirmed (namesake.go)
+	probedRuntimes      map[core.RatingKey]probedRuntime                    // probed runtimes overriding stale metadata (namesake.go)
 	episodeRuntimes     map[core.RatingKey]episodeRuntimeObservation
 
 	pinReconcileMu sync.Mutex // serializes reconciliation through resume and payload cleanup
@@ -1280,6 +1284,10 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	}
 	arrived, play := m.now(), !preroll && (!deferSupersession || playRequested)
 	recordRefusal := play || core.ExplicitPlay(ctx) || core.IsPlaybackDelivery(ctx)
+	if starts, ok := m.deps.Transcoder.(interface{ PlayStarts() func() }); ok && core.ExplicitPlay(ctx) &&
+		!core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) {
+		defer starts.PlayStarts()()
+	}
 	// A new Auto start must revisit local files after a passive preparation
 	// or a stopped session. A paused seek or resume can reuse its source.
 	recheckLocal := recordRefusal && !core.DiscNavigation(ctx) &&
@@ -1828,7 +1836,10 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 		delete(m.flights, fk)
 		var cooldown *core.PlaybackCooldownError
 		if errors.As(err, &cooldown) && m.now().Before(cooldown.Until) && fk.id.clientID != "" &&
-			!fk.detail && !f.preroll && (f.playRequest || !f.attemptAt.IsZero()) {
+			!fk.detail && !f.preroll && (f.playRequest || !f.attemptAt.IsZero()) &&
+			// A source that names no time lets a viewer ask again soon. The long
+			// wait is what background work was told, and must not hold a Play.
+			(!cooldown.Assumed || cooldown.Until.Sub(m.now()) <= time.Minute) {
 			if m.cooldownFailures == nil {
 				m.cooldownFailures = lru.New(lru.Options[flightKey, *core.PlaybackCooldownError]{MaxEntries: 512})
 			}
@@ -2545,13 +2556,18 @@ func (m *Manager) Session(id string) (*core.PlaySession, bool) {
 	return m.snapshotWithEncoder(s, m.now()), true
 }
 
-func (m *Manager) snapshotWithEncoder(s *session, now time.Time) *core.PlaySession {
+func (m *Manager) snapshotWithLiveness(s *session, now time.Time) *core.PlaySession {
 	ps := s.snapshot(now)
 	liveness := m.sessionLiveness(s, now)
 	ps.Liveness = liveness.State
 	if liveness.Expired {
 		ps.Liveness = core.SessionLivenessStopped
 	}
+	return ps
+}
+
+func (m *Manager) snapshotWithEncoder(s *session, now time.Time) *core.PlaySession {
+	ps := m.snapshotWithLiveness(s, now)
 	if m.deps.HLSLookup == nil {
 		return ps
 	}
@@ -2782,10 +2798,11 @@ func (m *Manager) setSurfacePrepared(id string, prepared bool) bool {
 
 // addBuffered reports how far media is ready ahead of the current playhead.
 // HLS sessions publish a decoded buffer; direct sources report downloaded
-// read-ahead bytes.
-func (m *Manager) addBuffered(ps *core.PlaySession) {
+// read-ahead bytes. measured is true when the source looked up what is kept
+// for this session's own playhead, a finished reserve included.
+func (m *Manager) addBuffered(ps *core.PlaySession) (measured bool) {
 	if ps == nil {
-		return
+		return false
 	}
 	if m.deps.HLSLookup != nil {
 		if hls, ok := m.deps.HLSLookup(ps.ID); ok && hls != nil {
@@ -2794,18 +2811,30 @@ func (m *Manager) addBuffered(ps *core.PlaySession) {
 				if b.ReadyUntil > b.Position {
 					ps.BufferedUntil = b.ReadyUntil
 					ps.BufferedBytes = bytesForDuration(ps.Info, b.ReadyUntil-b.Position)
-					return
+					return false
 				}
+			}
+		}
+	}
+	if src, ok := ps.Source.(core.PlayheadBufferSource); ok && ps.ViewOffset != nil {
+		pos := time.Duration(*ps.ViewOffset) * time.Millisecond
+		if from, ok := indexedOffset(ps.Info, pos); ok {
+			if n, ok := src.BufferedFrom(ps.ID, from); ok {
+				ps.BufferedBytes = n
+				if n > 0 {
+					ps.BufferedUntil = max(pos, indexedTime(ps.Info, from+n))
+				}
+				return true
 			}
 		}
 	}
 	src, ok := ps.Source.(core.BufferedSource)
 	if !ok {
-		return
+		return false
 	}
 	ps.BufferedBytes = src.BufferedAhead()
 	if ps.BufferedBytes <= 0 || ps.Info.Size <= 0 || ps.Info.Duration <= 0 {
-		return
+		return false
 	}
 	ahead := time.Duration(float64(ps.BufferedBytes) / float64(ps.Info.Size) * float64(ps.Info.Duration))
 	pos := time.Duration(0)
@@ -2813,6 +2842,7 @@ func (m *Manager) addBuffered(ps *core.PlaySession) {
 		pos = time.Duration(*ps.ViewOffset) * time.Millisecond
 	}
 	ps.BufferedUntil = pos + ahead
+	return false
 }
 
 // addReserved counts a completed source reserve (reserve.go) as read-ahead
@@ -2911,6 +2941,27 @@ func (m *Manager) AvailabilityVerifyContext(ctx context.Context) (context.Contex
 	}
 }
 
+// OpenSessions lists every live session, oldest first, without its encoder and
+// buffer. Pages use it to see who plays what: it asks no encoder and no source,
+// so one Play that is stuck cannot hold up a page.
+func (m *Manager) OpenSessions() []*core.PlaySession {
+	m.mu.Lock()
+	list := make([]*session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		if !s.ident.decisionHead {
+			list = append(list, s)
+		}
+	}
+	m.mu.Unlock()
+	now := m.now()
+	out := make([]*core.PlaySession, len(list))
+	for i, s := range list {
+		out[i] = m.snapshotWithLiveness(s, now)
+	}
+	sortSessions(out)
+	return out
+}
+
 // Sessions returns snapshots of every live session, oldest first.
 func (m *Manager) Sessions() []*core.PlaySession {
 	return m.snapshotSessions(false)
@@ -2987,17 +3038,22 @@ func (m *Manager) snapshotSessions(includeReservations bool) []*core.PlaySession
 		if claims[s] > 0 && !core.SessionVisible(ps) {
 			ps.Liveness = core.SessionLivenessStarting
 		}
-		m.addBuffered(ps)
-		m.addReserved(s, ps)
+		if !m.addBuffered(ps) {
+			m.addReserved(s, ps)
+		}
 		out = append(out, ps)
 	}
+	sortSessions(out)
+	return out
+}
+
+func sortSessions(out []*core.PlaySession) {
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].StartedAt.Equal(out[j].StartedAt) {
 			return out[i].StartedAt.Before(out[j].StartedAt)
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out
 }
 
 // KeepAlive checks an existing session and renews control activity only for
@@ -3256,6 +3312,9 @@ func (m *Manager) SetVelaOpeningDecisionContext(ctx context.Context, id string, 
 			// pass a zero-value Decision beyond the kind.
 			s.decisionVideoCopy, s.decisionAudioCopy = hasVideo, true
 			s.transcodeNodeID = ""
+			if d.AudioStream > 0 {
+				s.directAudio = &d.AudioStream // the newest word on it
+			}
 		}
 		if d.Kind == core.DecisionRemux || d.Kind == core.DecisionTranscode {
 			s.requiresRemux = false

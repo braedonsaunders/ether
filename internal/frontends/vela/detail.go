@@ -168,6 +168,12 @@ func (i *instance) detailChildren(r *http.Request, v *frontend.Viewer, token str
 		out["episodes"] = converted
 		return nil
 	}
+	for n, season := range items {
+		// Without the count, Vela reads every season's episodes to show it.
+		if n < len(converted) {
+			applyRowEpisodeCount(frontend.RowPresentation{}, converted[n], season)
+		}
+	}
 	out["seasons"] = converted
 	for _, season := range items {
 		if season.Key.Kind() != frontend.KindSeason && season.Type != frontend.TypeSeason {

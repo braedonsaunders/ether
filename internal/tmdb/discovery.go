@@ -69,7 +69,14 @@ func (c *Client) Localized(ctx context.Context, t *core.Title, language string) 
 	}
 	if data.Images != nil {
 		c.seedArtworkVariants(ctx, path, includeLang, data.Images)
-		candidate := func(img ImageFile) (string, string, int) { return img.FilePath, img.ISO639, 0 }
+		// Among images in one language, the viewer's own country goes first: a
+		// fr-CA logo can carry another title than the fr-FR one.
+		candidate := func(img ImageFile) (string, string, int) {
+			if img.ISO3166 != "" && pref.SameRegion(img.ISO3166) {
+				return img.FilePath, img.ISO639, 1
+			}
+			return img.FilePath, img.ISO639, 0
+		}
 		out.PosterPath, _ = selection.Pick(pref, data.Images.Posters, "", out.PosterPath, candidate)
 		out.BackdropPath, _ = selection.Pick(pref, data.Images.Backdrops, "", out.BackdropPath, candidate)
 		out.LogoPath, _ = selection.Pick(pref, data.Images.Logos, "", out.LogoPath, candidate)

@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -32,12 +33,32 @@ func mediaPauseKey(provider, raw string) string {
 }
 
 type mediaPauseError struct {
-	until time.Time
-	err   error
+	until  time.Time
+	err    error
+	status int
 }
 
 func (e *mediaPauseError) Error() string { return e.err.Error() }
 func (e *mediaPauseError) Unwrap() error { return e.err }
+func (e *mediaPauseError) RetryAt() time.Time {
+	if e.status == http.StatusTooManyRequests {
+		return e.until
+	}
+	return time.Time{}
+}
+
+// mediaRefusedUntil returns when a refused read may ask again.
+func mediaRefusedUntil(err error) (time.Time, bool) {
+	var pause *mediaPauseError
+	if errors.As(err, &pause) {
+		return pause.until, true
+	}
+	var host *torBoxHostThrottle
+	if errors.As(err, &host) {
+		return host.until, true
+	}
+	return time.Time{}, false
+}
 
 func mediaPausedError(p mediaPause, now time.Time) error {
 	retryIn := p.until.Sub(now).Round(time.Millisecond)
@@ -47,7 +68,7 @@ func mediaPausedError(p mediaPause, now time.Time) error {
 	} else {
 		err = fmt.Errorf("debrid: media HTTP %d; retry in %s: %w", p.status, retryIn, core.ErrSourceUnavailable)
 	}
-	return &mediaPauseError{until: p.until, err: err}
+	return &mediaPauseError{until: p.until, err: err, status: p.status}
 }
 
 func (e *Engine) accountCooldown(provider string) error {

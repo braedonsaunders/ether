@@ -221,6 +221,7 @@ func (c *Catalog) movieToTitle(ctx context.Context, m tmdb.Movie) core.Title {
 		Rating: m.VoteAverage, VoteCount: m.VoteCount, Popularity: m.Popularity,
 		PosterPath: m.PosterPath, BackdropPath: m.BackdropPath,
 		Genres: c.genreNames(ctx, "movie", m.GenreIDs, m.Genres), Adult: m.Adult,
+		VideoRelease: m.Video,
 	}
 	if m.Adult {
 		t.EnforcementRating = contentrating.UncertifiedAdult

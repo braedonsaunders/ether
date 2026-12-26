@@ -9,6 +9,7 @@ import {
 } from "@braedonsaunders/appkit-ui";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { NumberInput } from "../../../components/fields";
 import { SubtabNav } from "../../../components/layout";
 import { t } from "../../../i18n";
 import { apiFetch } from "../../../lib/api";
@@ -86,13 +87,7 @@ function EpisodeNumber({
   return (
     <label className="grid min-w-0 gap-1 text-sm">
       {label}
-      <Input
-        type="number"
-        min={min}
-        max={max}
-        value={value}
-        onChange={(event) => onChange(Number(event.target.value))}
-      />
+      <NumberInput min={min} max={max} value={value} onChange={onChange} />
     </label>
   );
 }

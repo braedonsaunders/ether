@@ -57,7 +57,7 @@ func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.Qu
 		}
 		cause := err
 		var picked *core.PickedVersionError
-		if errors.As(err, &picked) && picked.Cause != nil {
+		if s.offer.ExactChoice && errors.As(err, &picked) && picked.Cause != nil {
 			cause = picked.Cause
 		}
 		if errors.Is(cause, core.ErrNoCopyFound) {

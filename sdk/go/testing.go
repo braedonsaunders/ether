@@ -119,6 +119,7 @@ type MockHost struct {
 	Collections       []map[string]any
 	Kinds             map[string][]KindItem      // kindKey -> pushed items, in upsert order
 	KindHiddenIDs     map[string]map[string]bool // kindKey -> externalID -> hidden by mock library Rules (#615)
+	KindTouchedIDs    map[string]map[string]bool // kindKey -> externalID -> stays with KindDeleteKeeping
 	KindPolicyFilter  func(kindKey string, item KindItem) bool
 	Sources           []SourceCandidate     // returned by ResolveSources
 	SourceIndexers    []IndexerSearchStatus // returned alongside Sources by ResolveSourcesWithResult (#733)
@@ -572,21 +573,31 @@ func (m *MockHost) KindUpsert(_ context.Context, kindKey string, items []KindIte
 }
 
 // KindDelete drops recorded items by external id.
-func (m *MockHost) KindDelete(_ context.Context, kindKey string, externalIDs []string) error {
+func (m *MockHost) KindDelete(ctx context.Context, kindKey string, externalIDs []string) error {
+	_, err := m.KindDeleteKeeping(ctx, kindKey, externalIDs, false)
+	return err
+}
+
+// KindDeleteKeeping is KindDelete that leaves KindTouchedIDs when keepTouched is set.
+func (m *MockHost) KindDeleteKeeping(_ context.Context, kindKey string, externalIDs []string, keepTouched bool) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	drop := map[string]bool{}
+	kept, drop := []string{}, map[string]bool{}
 	for _, id := range externalIDs {
-		drop[id] = true
-	}
-	kept := m.Kinds[kindKey][:0]
-	for _, it := range m.Kinds[kindKey] {
-		if !drop[it.ID] {
-			kept = append(kept, it)
+		if keepTouched && m.KindTouchedIDs[kindKey][id] {
+			kept = append(kept, id)
+		} else {
+			drop[id] = true
 		}
 	}
-	m.Kinds[kindKey] = kept
-	return nil
+	left := m.Kinds[kindKey][:0]
+	for _, it := range m.Kinds[kindKey] {
+		if !drop[it.ID] {
+			left = append(left, it)
+		}
+	}
+	m.Kinds[kindKey] = left
+	return kept, nil
 }
 
 // KindItems pages recorded items; the cursor is the last item id seen.

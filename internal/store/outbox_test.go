@@ -183,7 +183,7 @@ func TestOutboxLogsOnlyHeldWrites(t *testing.T) {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -444,7 +444,7 @@ func TestOutboxFailedDirectWriteAfterNewerReplayIsDropped(t *testing.T) {
 		t.Fatalf("second write: queued=%v err=%v", queued, err)
 	}
 	avail.OK() // 2 is replayed while 1 is still in flight
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for ob.Depth() > 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("held write not replayed")

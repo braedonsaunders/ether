@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 )
@@ -81,6 +82,18 @@ type localStartupDeadline struct {
 	parent   context.Context
 	deadline time.Time
 	initial  time.Duration
+	busy     func() time.Time
+}
+
+// end is when the deadline passes, not counting disk waits after now.
+func (d localStartupDeadline) end(waited time.Duration) time.Time {
+	end := d.deadline.Add(waited - d.initial)
+	if d.busy != nil {
+		if busy := d.busy(); busy.After(end) {
+			return busy
+		}
+	}
+	return end
 }
 
 func (w *localStartup) snapshot() (time.Duration, bool) {
@@ -99,28 +112,22 @@ func (w *localStartup) elapsedLocked() time.Duration {
 
 func (d localStartupDeadline) Deadline() (time.Time, bool) {
 	waited, _ := d.wait.snapshot()
-	end := d.deadline.Add(waited - d.initial)
+	end := d.end(waited)
 	if parent, ok := d.parent.Deadline(); ok && parent.Before(end) {
 		end = parent
 	}
 	return end, true
 }
 
-func (d localStartupDeadline) Err() error {
-	if errors.As(context.Cause(d.Context), new(startupDeadlineCause)) {
-		return context.DeadlineExceeded
-	}
-	return d.Context.Err()
-}
-
-type startupDeadlineCause struct{ cause error }
-
-func (e startupDeadlineCause) Error() string { return e.cause.Error() }
-func (e startupDeadlineCause) Unwrap() error { return e.cause }
-
 // WithLocalStartupTimeout is a startup deadline that counts time outside
 // local disk I/O. Use ordinary deadlines for provider-specific operations.
 func WithLocalStartupTimeout(parent context.Context, budget time.Duration, cause error) (context.Context, context.CancelFunc) {
+	return WithLocalStartupTimeoutUnless(parent, budget, cause, nil)
+}
+
+// WithLocalStartupTimeoutUnless is WithLocalStartupTimeout that never passes
+// before the time busy returns, for work that still gets somewhere.
+func WithLocalStartupTimeoutUnless(parent context.Context, budget time.Duration, cause error, busy func() time.Time) (context.Context, context.CancelFunc) {
 	if cause == nil {
 		cause = context.DeadlineExceeded
 	}
@@ -128,9 +135,9 @@ func WithLocalStartupTimeout(parent context.Context, budget time.Duration, cause
 	if wait == nil {
 		return context.WithTimeoutCause(parent, budget, cause)
 	}
-	ctx, cancel := context.WithCancelCause(parent)
+	ctx, cancel := newLimitContext(parent)
 	initial, _ := wait.snapshot()
-	deadline := localStartupDeadline{Context: ctx, parent: parent, wait: wait, deadline: time.Now().Add(budget), initial: initial}
+	deadline := localStartupDeadline{Context: ctx, parent: parent, wait: wait, deadline: time.Now().Add(budget), initial: initial, busy: busy}
 	go func() {
 		timer := time.NewTimer(budget)
 		timer.Stop()
@@ -140,9 +147,9 @@ func WithLocalStartupTimeout(parent context.Context, budget time.Duration, cause
 			changed := wait.changed
 			var expiry <-chan time.Time
 			if wait.active == 0 {
-				remaining := time.Until(deadline.deadline.Add(wait.waited - initial))
+				remaining := time.Until(deadline.end(wait.waited))
 				if remaining <= 0 {
-					cancel(startupDeadlineCause{cause})
+					cancel(limitReached{cause})
 					wait.mu.Unlock()
 					return
 				}
@@ -185,6 +192,11 @@ func ReadLocalStartupByte(src MediaSource) error {
 // Reserve capacity until the physical call and any late cleanup finish.
 var localStartupWorkers = make(chan struct{}, 32)
 
+// LocalStartupLimit is how long a playback start waits for an own file to open
+// or to deliver its first byte. A sleeping disk takes 10 to 15 seconds, also
+// behind a FUSE mount like Unraid's. A mount that hangs may take for ever.
+const LocalStartupLimit = 15 * time.Second
+
 func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, cleanup func(T), call func() (T, error)) (value T, err error) {
 	if err := ctx.Err(); err != nil {
 		return value, err
@@ -220,6 +232,8 @@ func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, clean
 			}
 		}
 	}()
+	limit := time.NewTimer(LocalStartupLimit)
+	defer limit.Stop()
 	var ticks <-chan time.Time
 	if checkRoot != nil {
 		ticker := time.NewTicker(time.Second)
@@ -232,6 +246,8 @@ func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, clean
 			return r.value, r.err
 		case <-ctx.Done():
 			return value, ctx.Err()
+		case <-limit.C:
+			return value, fmt.Errorf("%w: the file did not answer within %s", ErrSourceUnavailable, LocalStartupLimit)
 		case <-ticks:
 			if err := checkRoot(); err != nil {
 				return value, err

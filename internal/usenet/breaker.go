@@ -28,8 +28,10 @@ const (
 // already authenticated stay usable. Explicit service failures and a streak of failed command sockets pause
 // the provider entirely, idle sockets included. A successful dial followed by any completed command — STAT, or
 // even a 430 — resets the connect ladder, so a health check can dial
-// concurrently again. Only a BODY success resets the command ladder, so a
-// provider whose STAT works and whose BODY does not stays tripped. The
+// concurrently again. A BODY success resets the command ladder. A provider that
+// others stand in for may get no BODY for days, so a keepalive that is answered
+// after the backoff resets it too, but not one after another: a provider whose
+// DATE works and whose BODY does not stays tripped (see answered). The
 // first open of either ladder stays at minBackoff (1s). A successful login
 // alone does not reset either ladder. After a simultaneous-IP refusal,
 // only a completed recovery probe resets the connect ladder. Commands on
@@ -41,6 +43,7 @@ const (
 	tripConnect
 	tripCommand
 	tripCommandSocket // recorded after failures on multiple command sockets
+	tripDial          // a connect failure of one dial, which had an ID if it began after the trip
 )
 
 const minCommandSocketFailures = 3
@@ -67,6 +70,9 @@ type breaker struct {
 	connectIPLocked     bool // only a fresh recovery probe can clear an IP refusal
 	commandFailures     int
 	commandUntil        time.Time
+	answeredAt          time.Time     // a DATE ended the command failures, and no BODY has succeeded since
+	answerWait          time.Duration // how long the next DATE waits after one that was wrong
+	answerFrom          time.Time     // from when a DATE may end the command failures again
 	rateUntil           time.Time
 	rateBackoff         time.Duration
 	rateDelayStated     bool
@@ -208,10 +214,14 @@ func (b *breaker) releaseProbeLocked(id uint64) {
 	}
 }
 
-// connFailureProbe records a failed probe and releases its reservation under
-// one lock hold, cooldown first, so no other dial is admitted between them.
+// connFailureProbe records a failed dial, TLS handshake, greeting, or
+// transport setup. Established sockets are not at fault. It releases the
+// dial's reservation, if it had one, under the same lock hold, cooldown first,
+// so no other dial is admitted between them. Simultaneous-IP capacity refusals
+// open the connect window immediately rather than spending a second login
+// handshake against an IP-locked account.
 func (b *breaker) connFailureProbe(id uint64, err error) time.Duration {
-	return b.open(&b.connectFailures, &b.connectUntil, tripConnect, err, isIPLimitErr(err), id, 0)
+	return b.open(&b.connectFailures, &b.connectUntil, tripDial, err, isIPLimitErr(err), id, 0)
 }
 
 // connectOK resets the connect ladder. A completed command (STAT, including
@@ -263,6 +273,59 @@ func (b *breaker) connectOK(probeID uint64) {
 	notify = b.onChange != nil && (curState != prevState || curErr != prevErr)
 }
 
+const (
+	answerWaitMin = 10 * time.Minute
+	answerWaitMax = 24 * time.Hour
+)
+
+// answered records a keepalive that the provider answered. After a backoff it
+// ends the command failures: the service that refused them is back. If commands
+// fail again before a BODY succeeds, the answer was wrong, and the next one has
+// to wait, twice as long each time.
+func (b *breaker) answered() {
+	var trans bool
+	var prevState, curState string
+	var outageDur time.Duration
+	var notify bool
+	defer func() {
+		if trans && b.onTransition != nil {
+			b.onTransition(prevState, curState, 0, outageDur, nil)
+		}
+		if notify {
+			b.onChange()
+		}
+	}()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	if b.commandFailures < b.failThreshold || now.Before(b.commandUntil) || now.Before(b.answerFrom) {
+		return
+	}
+	var prevErr string
+	prevState, prevErr = b.reportedLocked()
+	b.commandFailures = 0
+	b.commandUntil = time.Time{}
+	b.answeredAt = now
+	if b.cause == tripCommand {
+		b.cause = tripNone
+	}
+	b.signalLocked()
+	if b.connectFailures == 0 && b.authErr == nil {
+		b.lastErr = nil
+		b.lastAt = time.Time{}
+	}
+	var curErr string
+	curState, curErr = b.reportedLocked()
+	if prevState != StateOK && curState == StateOK {
+		trans = true
+		if !b.outageAt.IsZero() {
+			outageDur = max(time.Duration(0), now.Sub(b.outageAt))
+			b.outageAt = time.Time{}
+		}
+	}
+	notify = b.onChange != nil && (curState != prevState || curErr != prevErr)
+}
+
 // success resets the command ladder after a BODY that actually returned an
 // article. The exchange also proves the provider is reachable, so the
 // connect ladder clears with it.
@@ -299,6 +362,7 @@ func (b *breaker) bodyOK(probeID uint64) {
 	prevState, prevErr = b.reportedLocked()
 	b.commandFailures = 0
 	b.commandUntil = time.Time{}
+	b.answeredAt, b.answerWait, b.answerFrom = time.Time{}, 0, time.Time{}
 	b.socketFailures = 0
 	if (probeID == 0 && !b.connectIPLocked) || (probeID != 0 && b.networkProbe == probeID) {
 		b.connectFailures = 0
@@ -333,14 +397,6 @@ func cappedDouble(d, lo, hi time.Duration) time.Duration {
 		return hi
 	}
 	return min(max(d*2, lo), hi)
-}
-
-// connFailure records a failed dial, TLS handshake, greeting, or transport
-// setup. Established sockets are not at fault. Simultaneous-IP capacity
-// refusals open the connect window immediately rather than spending a second
-// login handshake against an IP-locked account.
-func (b *breaker) connFailure(err error) time.Duration {
-	return b.connFailureProbe(0, err)
 }
 
 // connLimitFailure records a connection-limit refusal after retries left zero
@@ -416,6 +472,19 @@ func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err err
 	} else {
 		b.socketFailures = 0
 	}
+	// Whatever was under way when the backoff began fails with it. That is one
+	// outage, however many dials and commands there were.
+	underWay := probeID == 0 && b.now().Before(*until)
+	if cause == tripDial {
+		// Since the trip, admit has given every dial an ID.
+		cause = tripConnect
+		underWay = probeID == 0 && *failures >= b.failThreshold
+	}
+	if underWay {
+		b.lastErr, b.lastAt = err, b.now()
+		b.connectIPLocked = b.connectIPLocked || cause == tripConnect && isIPLimitErr(err)
+		return 0
+	}
 	*failures++
 	if immediate && *failures < b.failThreshold {
 		*failures = b.failThreshold
@@ -423,6 +492,11 @@ func (b *breaker) open(failures *int, until *time.Time, cause tripCause, err err
 	b.lastErr, b.lastAt = err, b.now()
 	if *failures < b.failThreshold {
 		return 0
+	}
+	if cause == tripCommand && !b.answeredAt.IsZero() {
+		b.answeredAt = time.Time{}
+		b.answerWait = cappedDouble(b.answerWait, answerWaitMin, answerWaitMax)
+		b.answerFrom = b.now().Add(b.answerWait)
 	}
 	d := b.minBackoff
 	for i := b.failThreshold; i < *failures && d < b.maxBackoff; i++ {

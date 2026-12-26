@@ -386,6 +386,39 @@ func TestRefreshMirrorsFollowedShowsThenStopsWarming(t *testing.T) {
 	}
 }
 
+// The first start after an update serves while calendar_follow is still being
+// built. That is no error, and Run must look again soon: nothing wakes it
+// when the table is there or when the backfill has filled it.
+func TestScheduleWaitsWhileTheUpdateBuildsIt(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	f := follows{db}
+	now := time.Unix(1_800_000_000, 0)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(state string, want time.Time, wantOK bool) {
+		t.Helper()
+		if err := f.wakeWaiting(ctx); err != nil {
+			t.Errorf("%s: wake parked shows: %v", state, err)
+		}
+		if next, ok, err := f.nextCheck(ctx, now); err != nil || ok != wantOK || !next.Equal(want) {
+			t.Errorf("%s: next check = %v %v %v, want %v %v", state, next, ok, err, want, wantOK)
+		}
+	}
+	exec(`DELETE FROM schema_migrations WHERE component='calendar_follow'`)
+	exec(`ALTER TABLE calendar_follow RENAME TO calendar_follow_later`)
+	check("no table", now.Add(followBuildPause), true)
+	exec(`ALTER TABLE calendar_follow_later RENAME TO calendar_follow`)
+	exec(`INSERT INTO schema_migrations(component,version) VALUES('calendar_follow',1)`)
+	check("table without the older shows", now.Add(followBuildPause), true)
+	exec(`INSERT INTO schema_migrations(component,version) VALUES('calendar_follow',2)`)
+	check("complete, nobody follows a show", time.Time{}, false)
+}
+
 func TestHandler(t *testing.T) {
 	f := newFixture(t)
 	h := f.svc.Handler()

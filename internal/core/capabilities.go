@@ -202,6 +202,14 @@ type PlaybackPosition interface{ RequestedPosition() time.Duration }
 // BufferedSource reports contiguous bytes downloaded ahead of the reader.
 type BufferedSource interface{ BufferedAhead() int64 }
 
+// PlayheadBufferSource reports, for one playback session whose playhead is at
+// byte from, the contiguous bytes from there that are on disk and servable. It
+// answers from its last check and does not wait for the cache. ok is false
+// when the source cannot tell, or not yet.
+type PlayheadBufferSource interface {
+	BufferedFrom(playID string, from int64) (n int64, ok bool)
+}
+
 // SourceDelivery accounts decoded article-fetch completions owned by this source,
 // including demand, near read-ahead and disk play-ahead. Engine cache hits and
 // joined engine flights do not count. Fetcher-level coalescing can share wire work;

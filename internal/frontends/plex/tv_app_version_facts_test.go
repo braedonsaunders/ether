@@ -92,3 +92,67 @@ func TestTVAppsKeepColdVersionRowsAcrossDetailAndQueue(t *testing.T) {
 		}
 	}
 }
+
+// A viewer who can choose an exact release gets every listed release as a
+// Media. HTML TV apps need file facts on those rows as well: a factless one
+// stops Play after the queue, before any decision request.
+func TestTVAppsKeepFactsOnListedReleaseChoices(t *testing.T) {
+	const id = "listed-1080p"
+	named := core.MediaInfo{Estimated: true, Container: "mkv", Streams: []core.StreamInfo{
+		{Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+		{Type: "audio", Index: 1, Codec: "eac3", Channels: 6},
+	}}
+	for _, tc := range []struct {
+		product, platform string
+		info              core.MediaInfo
+		wantFacts         bool
+	}{
+		{"Plex for Samsung", "Tizen", named, true},
+		{"Plex for Samsung", "Tizen", core.MediaInfo{Estimated: true}, true},
+		{"Plex for LG", "webOS", named, true},
+		{"Plex for VIDAA", "VIDAA", named, true},
+		{"Plex Web", "Chrome", named, false},
+		{"Plex for Android (TV)", "Android", named, false},
+		{"Plex for Apple TV", "tvOS", named, false},
+	} {
+		name := tc.product
+		if len(tc.info.Streams) == 0 {
+			name += " without parsed streams"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, _ := newVariantPlaybackFixture(t)
+			f.srv.setVariants(testReleaseChoices{testEditions: testEditions{src: f.resolver}, choice: core.ReleaseVariant{
+				ID: id, Label: "1080p WEB-DL", Info: tc.info, Availability: core.VersionCached,
+				Release: core.Release{ID: id, Name: "Fight.Club.1999.1080p.WEB-DL", Size: 4 << 30,
+					Info: core.ReleaseInfo{Height: 1080, Source: core.SourceWEBDL}},
+			}})
+			f.srv.setTestPolicy(testReleaseChoicePolicy{})
+			path := "/library/metadata/" + fightClub.Key.String()
+			for _, stage := range []struct{ method, path string }{
+				{http.MethodGet, path},
+				{http.MethodPost, "/playQueues?type=video&uri=" + url.QueryEscape(path)},
+			} {
+				req := httptest.NewRequest(stage.method, stage.path, nil)
+				req.Header.Set("X-Plex-Token", ownerToken)
+				req.Header.Set("X-Plex-Client-Identifier", "tv-release-choice-facts")
+				req.Header.Set("X-Plex-Product", tc.product)
+				req.Header.Set("X-Plex-Platform", tc.platform)
+				req.Header.Set("Accept", "application/json")
+				rec := httptest.NewRecorder()
+				f.srv.ServeHTTP(rec, req)
+				media := configuredResponseMedia(t, rec, fightClub.Key)
+				if len(media) != 2 || !bool(media[0].Selected) || bool(media[1].Selected) || len(media[1].Part) != 1 {
+					t.Fatalf("%s: want Auto selected plus one listed release: %+v", stage.method, media)
+				}
+				choice := media[1]
+				video := false
+				for _, s := range choice.Part[0].Stream {
+					video = video || int64(s.StreamType) == 1
+				}
+				if got := choice.Height == 1080 && video; got != tc.wantFacts {
+					t.Errorf("%s: listed release: height=%d video stream=%t, want facts=%t", stage.method, choice.Height, video, tc.wantFacts)
+				}
+			}
+		})
+	}
+}

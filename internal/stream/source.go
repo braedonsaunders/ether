@@ -107,11 +107,15 @@ type source struct {
 	playPaused      atomic.Bool        // true while viewer playback is paused
 	playWaiting     atomic.Bool        // loop waits for new work, outside provider backoff
 	playPauseCancel context.CancelFunc // cancels in-flight play-ahead batch/run on pause; protected by mu
+	playPausedAt    time.Time          // when the present or last pause began; protected by mu
 	playWake        chan struct{}      // coalesced wakeups of the playback read-ahead loop
 	playRunning     bool               // protected by mu
 
-	playLog  *playLog                      // owned by the play-ahead loop
-	playLead atomic.Pointer[readAheadLead] // position and length from one playback report
+	playLog *playLog // owned by the play-ahead loop
+	// playAside holds the viewers whose last range failed, and until when they
+	// wait. Owned by the play-ahead loop.
+	playAside map[*sessionTally]time.Time
+	playLead  atomic.Pointer[readAheadLead] // position and length from one playback report
 
 	meter      deliveryMeter  // network delivery for this source (delivery.go)
 	sessions   sessionTallies // per playback session: bytes served and fetched (session_tally.go)
@@ -130,6 +134,10 @@ func (s *probeSource) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (s *probeSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if core.IsAwaitedProbe(s.ctx) {
+		// Behind bytes that are playing now, ahead of all background work.
+		return s.readAtPriority(ctx, p, off, core.PriorityReadahead)
+	}
 	return s.ReadAtPrefetchContext(ctx, p, off)
 }
 

@@ -56,8 +56,13 @@ type fencedSnapshot struct {
 	path    string
 	mark    string
 	copying atomic.Pointer[chan struct{}] // the serving copier's completion signal
+	gone    chan struct{}                 // closed when the fence comes down
 	mu      sync.Mutex                    // one copier
 	hold    *sql.DB
+}
+
+func newFencedSnapshot(path, mark string) *fencedSnapshot {
+	return &fencedSnapshot{path: path, mark: mark, gone: make(chan struct{})}
 }
 
 func (g *writeGate) snapshotFenced() bool {
@@ -93,7 +98,7 @@ func fenceInterruptedSnapshot(path string) *writeGate {
 		return nil
 	}
 	if gate.snapshot.Load() == nil {
-		gate.snapshot.Store(&fencedSnapshot{path: path, mark: string(state)})
+		gate.snapshot.Store(newFencedSnapshot(path, string(state)))
 	}
 	return gate
 }
@@ -123,7 +128,7 @@ func (f *fencedSnapshot) holdOpen(ctx context.Context) error {
 
 // copy writes the fenced main file to tmp and verifies, before and after,
 // that it is still the file the marker describes.
-func (f *fencedSnapshot) copy(ctx context.Context, tmp string) error {
+func (f *fencedSnapshot) copy(ctx context.Context, tmp string, yield *snapshotYield) error {
 	src, err := sql.Open("sqlite", sqliteFileURI(f.path)+"?mode=ro&immutable=1")
 	if err != nil {
 		return err
@@ -173,10 +178,12 @@ func (f *fencedSnapshot) copy(ctx context.Context, tmp string) error {
 		}
 		defer func() { err = errors.Join(err, backup.Finish()) }()
 		for {
-			if err := ctx.Err(); err != nil {
+			if err := yield.wait(ctx); err != nil {
 				return err
 			}
-			more, err := backup.Step(1024)
+			start := time.Now()
+			more, err := backup.Step(snapshotStepPages)
+			yield.last = time.Since(start)
 			if err != nil || !more {
 				return err
 			}
@@ -188,11 +195,80 @@ func (f *fencedSnapshot) copy(ctx context.Context, tmp string) error {
 	return unchanged()
 }
 
+// snapshotStepPages is how much the copy reads and writes before it looks for
+// waiting clients again: 1 MiB of 4 KiB pages.
+const snapshotStepPages = 256
+
+const (
+	// snapshotSlowStep tells a disk on which the copy is in a client's way. A
+	// solid-state drive copies a step in a few milliseconds.
+	snapshotSlowStep = 50 * time.Millisecond
+
+	snapshotYieldPoll  = 50 * time.Millisecond
+	snapshotYieldStep  = 2 * time.Second  // longest wait before one step
+	snapshotYieldTotal = 30 * time.Minute // longest wait of one copy
+)
+
+// snapshotYield lets the copy step aside for clients. The copy can take all
+// a slow disk has to give, and its idle I/O priority does nothing where the
+// limit is a container's. Both bounds make it finish beside a client that
+// never stops asking. Where the last step was quick it does not wait at all.
+type snapshotYield struct {
+	busy   func() bool   // nil: never
+	slow   time.Duration // a step this long is slow
+	last   time.Duration
+	waited time.Duration
+}
+
+func (y *snapshotYield) wait(ctx context.Context) error {
+	if err := ctx.Err(); err != nil || y.busy == nil || y.last < y.slow || y.waited >= snapshotYieldTotal || !y.busy() {
+		return err
+	}
+	start := time.Now()
+	defer func() { y.waited += time.Since(start) }()
+	limit := time.NewTimer(min(snapshotYieldStep, snapshotYieldTotal-y.waited))
+	defer limit.Stop()
+	poll := time.NewTicker(snapshotYieldPoll)
+	defer poll.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-limit.C:
+			return nil
+		case <-poll.C:
+			if !y.busy() {
+				return nil
+			}
+		}
+	}
+}
+
 // UpgradeSnapshotPending reports whether the copy of db's file from before
 // an online upgrade is still to be written.
 func UpgradeSnapshotPending(ctx context.Context, db *sql.DB) bool {
 	return gateOfDB(ctx, db).snapshotFenced()
 }
+
+// UpgradeSnapshotGone returns a channel that is closed once no copy of db's
+// file from before an online upgrade is left to write: it is written, was
+// given up, or none was needed. Work that starts by itself and writes or reads
+// much begins only then. Beside the copy both take several times as long on an
+// ordinary disk, and what clients want to store waits for both.
+func UpgradeSnapshotGone(ctx context.Context, db *sql.DB) <-chan struct{} {
+	if gate := gateOfDB(ctx, db); gate != nil {
+		if f := gate.snapshot.Load(); f != nil {
+			return f.gone
+		}
+	}
+	return noSnapshot
+}
+
+var noSnapshot = func() chan struct{} {
+	none := make(chan struct{})
+	close(none)
+	return none
+}()
 
 // FinishUpgradeSnapshot writes the pre-migrate snapshot an online upgrade
 // fenced, publishes it and lets the upgrade's backfills start. A server calls
@@ -201,14 +277,20 @@ func UpgradeSnapshotPending(ctx context.Context, db *sql.DB) bool {
 // fence for the next start. Any other failure gives the snapshot up, as a
 // snapshot that cannot be written never stopped an upgrade, and is logged.
 func FinishUpgradeSnapshot(ctx context.Context, db *sql.DB) error {
+	return FinishUpgradeSnapshotBeside(ctx, db, nil)
+}
+
+// FinishUpgradeSnapshotBeside is FinishUpgradeSnapshot for a server with
+// clients: the copy pauses, within bounds, while busy reports one waiting.
+func FinishUpgradeSnapshotBeside(ctx context.Context, db *sql.DB, busy func() bool) error {
 	gate := gateOfDB(ctx, db)
 	if !gate.snapshotFenced() {
 		return nil
 	}
-	return finishFencedSnapshot(ctx, gate, db, []byte(migrationScanPending))
+	return finishFencedSnapshot(ctx, gate, db, []byte(migrationScanPending), &snapshotYield{busy: busy, slow: snapshotSlowStep})
 }
 
-func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, marker []byte) error {
+func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, marker []byte, yield *snapshotYield) error {
 	f := gate.snapshot.Load()
 	if f == nil {
 		return nil
@@ -258,7 +340,7 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 		}
 	}
 	if err == nil {
-		RunUpgradeIO(func() { err = f.copy(ctx, tmp) })
+		RunUpgradeIO(func() { err = f.copy(ctx, tmp, yield) })
 	}
 	published := false
 	if err == nil {
@@ -275,9 +357,10 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 		storeLog().Warn("store: could not keep a copy of the database from before this upgrade; the upgrade continues without one",
 			"path", dst, "err", err)
 	} else {
-		storeLog().Info("store: wrote pre-migrate snapshot", "path", dst, "method", "background copy", "duration", time.Since(start))
+		storeLog().Info("store: wrote pre-migrate snapshot", "path", dst, "method", "background copy", "duration", time.Since(start), "waited_for_clients", yield.waited)
 	}
 	gate.snapshot.Store(nil)
+	close(f.gone)
 	// Checkpoints may run again. No hold begins under the fence, so the
 	// next chunk is what measures the WAL the copy left behind; this is for
 	// a hold that the fence found already there (wal_hold.go).

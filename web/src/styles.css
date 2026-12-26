@@ -388,6 +388,18 @@ nav[role="tablist"]::-webkit-scrollbar-thumb:horizontal {
 }
 
 @layer utilities {
+  /* A notice or error box straight inside a settings card (SettingsSection) sits
+     where the card's rows sit, instead of filling the card from edge to edge. */
+  section > .divide-y > :is([role="alert"], [role="status"]).rounded-lg.border {
+    width: auto;
+    margin: 1rem;
+  }
+  @media (width >= 40rem) {
+    section > .divide-y > :is([role="alert"], [role="status"]).rounded-lg.border {
+      margin-inline: 1.25rem;
+    }
+  }
+
   /* Horizontal poster rows: scroll-snap like a TV shelf, no visible scrollbar. */
   .shelf {
     scroll-snap-type: x proximity;

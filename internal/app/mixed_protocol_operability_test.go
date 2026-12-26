@@ -97,6 +97,14 @@ func (s *operabilitySource) ReadAt(p []byte, off int64) (int, error) {
 	}
 	return n, nil
 }
+
+// ReadAtContext lets another server of a cluster read the film from here.
+func (s *operabilitySource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return s.ReadAt(p, off)
+}
 func (s *operabilitySource) Size() int64       { return int64(len(s.body)) }
 func (s *operabilitySource) Name() string      { return "movie.mp4" }
 func (s *operabilitySource) ReleaseID() string { return s.id }

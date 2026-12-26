@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,7 +58,7 @@ func TestPrepareTextBurnReusesAuthoredSubtitleCache(t *testing.T) {
 	spec.Input = input
 	// The Manager has no runner. Burn-in must share the authored cache and
 	// read only attachment metadata from the input.
-	if err := m.prepareTextBurn(ctx, &spec, "", dir, release, time.Second); err != nil {
+	if err := m.prepareTextBurn(ctx, &spec, "", dir, release, time.Second, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(spec.TextBurnPath)
@@ -97,6 +100,71 @@ func TestColdHLSCancelStopsUnindexedTextBurnScan(t *testing.T) {
 	}
 	if _, err := m.StartHLS(ctx, req); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cold HLS start = %v, want scan cancellation", err)
+	}
+}
+
+type burnCooldownLease struct {
+	core.EncoderInputLease
+	read func() error
+}
+
+func (s burnCooldownLease) SubtitleInputCooldown(string) func() error { return s.read }
+
+func TestTextBurnPreservesProviderCooldownWithoutRestartingScan(t *testing.T) {
+	for _, indexedPause := range []bool{true, false} {
+		t.Run(map[bool]string{true: "indexed read", false: "ffmpeg scan"}[indexedPause], func(t *testing.T) {
+			pause := &core.SourceCooldownError{Account: "fixture", Until: time.Now().Add(4 * time.Minute), Cause: core.ErrSourceUnavailable}
+			var cooling atomic.Bool
+			var indexedReads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				indexedReads.Add(1)
+				if r.URL.Query().Get("subtitle") != "1" || r.URL.Query().Get("background") != "1" || r.Header.Get(core.EncoderInputScopeHeader) != "test-scope" {
+					t.Error("indexed read lost its subtitle lane or encoder scope")
+				}
+				if indexedPause {
+					cooling.Store(true)
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			}))
+			defer server.Close()
+
+			lease := burnCooldownLease{read: func() error {
+				if cooling.Load() {
+					return pause
+				}
+				return nil
+			}}
+			fr := newFakeRunner()
+			scans := 0
+			fr.runFunc = func(_ context.Context, cmd Command) error {
+				scans++
+				u, err := url.Parse(argValue(cmd.Args, "-i"))
+				if err != nil || u.Query().Get("subtitle") != "1" || u.Query().Has("background") ||
+					!strings.Contains(argValue(cmd.Args, "-headers"), core.EncoderInputScopeHeader+": test-scope") {
+					t.Error("FFmpeg scan lost its scoped subtitle input or foreground lane")
+				}
+				cooling.Store(true)
+				return errors.New("input/output error")
+			}
+			m := &Manager{runner: fr}
+			info := core.MediaInfo{Container: ContainerMatroska, Streams: []core.StreamInfo{{Index: 0, Type: "video"}, {Index: 2, Type: "subtitle", Codec: "subrip"}}}
+			spec := baseSpec(info, core.Decision{BurnSubtitles: true, SubtitleStream: 2})
+			spec.Input = server.URL + "/src/play/generation"
+			spec.InputScopeHeaders = map[string]string{core.EncoderInputScopeHeader: "test-scope"}
+			err := m.prepareTextBurn(t.Context(), &spec, "ffmpeg", t.TempDir(), "release", time.Second, lease)
+			if !errors.Is(err, pause) || !core.SourceRetryAt(err).Equal(pause.Until) {
+				t.Fatalf("subtitle staging error = %v, want %v", err, pause)
+			}
+			wantScans := 1
+			if indexedPause {
+				wantScans = 0
+			}
+			if indexedReads.Load() != 1 || scans != wantScans || spec.TextBurnPath != "" {
+				t.Fatalf("indexed reads=%d scans=%d staged=%t", indexedReads.Load(), scans, spec.TextBurnPath != "")
+			}
+		})
 	}
 }
 

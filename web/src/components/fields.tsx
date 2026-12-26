@@ -1,6 +1,14 @@
 import { Badge, Button, Input, Label, cn } from "@braedonsaunders/appkit-ui";
 import { CheckCircle2, Eye, EyeOff, PlugZap, Plus, Trash2, XCircle } from "lucide-react";
-import { forwardRef, useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  forwardRef,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { t } from "../i18n";
 import { REDACTED } from "../lib/types";
 
@@ -40,7 +48,12 @@ export function Field({
   );
 }
 
-/** Numeric input that never emits NaN, and can be cleared with backspace while editing. */
+/**
+ * Numeric input that never emits NaN and may stand empty while somebody types.
+ * A number counts as it is typed, so a form knows at once that it changed. An
+ * emptied field counts as the value from before the editing began: deleting
+ * "32" digit by digit must not leave the 3 behind.
+ */
 export function NumberInput({
   value,
   onChange,
@@ -62,19 +75,29 @@ export function NumberInput({
 >) {
   const committed = Number.isFinite(value) ? value : 0;
   const [text, setText] = useState(String(committed));
+  // The value from before the editing began; null while nobody edits.
+  const before = useRef<number | null>(null);
+  // The field holds no number right now, so it stays as typed.
+  const unfinished = useRef(false);
 
   useEffect(() => {
-    setText(String(committed));
-    // Only resync from the outside value - an in-progress edit (including an
-    // emptied field) is tracked by `text` alone until it commits or blurs.
+    // "0.0" is on the way to "0.05": write only what means another number.
+    if (!unfinished.current && Number(text) !== committed) setText(String(committed));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [committed]);
+
+  const finish = () => {
+    setText(String(committed));
+    unfinished.current = false;
+    before.current = null;
+  };
 
   return (
     <Input
       {...rest}
       type="number"
-      inputMode="decimal"
+      // The decimal keypad of a phone has no minus sign.
+      inputMode={min !== undefined && min >= 0 ? "decimal" : undefined}
       className={cn("tabular-nums", className)}
       value={text}
       min={min}
@@ -82,13 +105,19 @@ export function NumberInput({
       step={step}
       onChange={(e) => {
         setText(e.currentTarget.value);
+        before.current ??= committed;
         const n = e.currentTarget.valueAsNumber;
-        if (Number.isFinite(n)) onChange(n);
+        unfinished.current = !Number.isFinite(n);
+        if (!unfinished.current) onChange(n);
+        else if (committed !== before.current) onChange(before.current);
       }}
-      onBlur={(e) => {
-        const n = e.currentTarget.valueAsNumber;
-        if (!Number.isFinite(n)) setText(String(committed));
+      onKeyDown={(e) => {
+        // Enter and the save shortcut finish the editing like leaving the field.
+        if (e.key === "Enter" || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s")) {
+          finish();
+        }
       }}
+      onBlur={finish}
     />
   );
 }

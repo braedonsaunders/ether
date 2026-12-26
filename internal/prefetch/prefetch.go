@@ -67,6 +67,9 @@ type Deps struct {
 	// Markers supplies credits ranges through the markers service API
 	// (optional; without it the trigger is duration − 3 minutes).
 	Markers MarkerSource
+	// Allowed reports whether the viewer may see a title (nil = yes).
+	// Nothing is prepared for an episode their rules hide.
+	Allowed func(context.Context, *core.User, *core.Title) bool
 	// PostPlayEnabled reports the owner's switch (nil = on).
 	PostPlayEnabled func() bool
 	// Events receives non-blocking cache.prefetch.* events when set.
@@ -235,15 +238,17 @@ type Prefetcher struct {
 	cfgMu sync.RWMutex
 	cfg   config.Cache
 
-	mu      sync.Mutex
-	closed  bool
-	seen    map[string]*entry
-	running int
-	warming int
-	pending int // queued + running
-	stats   Stats
-	active  map[*jobOutcome]*WarmCurrent
-	idle    *sync.Cond
+	mu     sync.Mutex
+	closed bool
+	seen   map[string]*entry
+	// allowances holds each next episode's indexer allowance.
+	allowances map[core.RatingKey]nextAllowance
+	running    int
+	warming    int
+	pending    int // queued + running
+	stats      Stats
+	active     map[*jobOutcome]*WarmCurrent
+	idle       *sync.Cond
 
 	// Post-play sessions (postplay.go), keyed by user and title.
 	ppMu         sync.Mutex
@@ -279,6 +284,7 @@ func New(deps Deps, cfg config.Cache, opts Options) (*Prefetcher, error) {
 		now:        opts.Now,
 		cfg:        cfg,
 		seen:       map[string]*entry{},
+		allowances: map[core.RatingKey]nextAllowance{},
 		ppSessions: map[string]*ppSession{},
 		jobs:       make(chan job, opts.QueueSize),
 		warmC:      make(chan struct{}, 1),
@@ -666,6 +672,12 @@ func (p *Prefetcher) nextEpisode(ctx context.Context, user *core.User, key core.
 		}
 		return nil
 	}
+	if p.deps.Allowed != nil && !p.deps.Allowed(ctx, user, next) {
+		if out := outcomeFromContext(ctx); out != nil {
+			out.suppress = true
+		}
+		return nil
+	}
 	p.setCurrent(ctx, next.Key, episodeLabel(next), core.CacheCauseNextEpisode)
 	var caps core.ClientCaps
 	var hasDevice bool
@@ -679,7 +691,8 @@ func (p *Prefetcher) nextEpisode(ctx context.Context, user *core.User, key core.
 	// warming. Merely remembering an NZB still leaves container probing on
 	// the critical path when the player advances to this episode.
 	if p.deps.Prewarmer != nil {
-		p.scheduleWarm(core.WithNextEpisodePreparation(ctx, key, nil), user, next.Key, caps, core.PrewarmOptions{
+		ctx = core.WithNextEpisodeAllowance(core.WithNextEpisodePreparation(ctx, key, nil), p.allowance(next.Key))
+		p.scheduleWarm(ctx, user, next.Key, caps, core.PrewarmOptions{
 			Reason: core.PrewarmNextEpisode, PrefetchBytes: length, DuringPlayback: true,
 		})
 		return nil
@@ -731,6 +744,25 @@ func (p *Prefetcher) nextEpisode(ctx context.Context, user *core.User, key core.
 		}
 		return nil
 	})
+}
+
+type nextAllowance struct {
+	*core.NextEpisodeAllowance
+	at time.Time
+}
+
+// allowance is what preparing episode next may cost at the indexers. It is
+// kept for DoneTTL, however often the episode is attempted and from whichever
+// device.
+func (p *Prefetcher) allowance(next core.RatingKey) *core.NextEpisodeAllowance {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a, ok := p.allowances[next]
+	if !ok || p.now().Sub(a.at) >= p.opts.DoneTTL {
+		a = nextAllowance{&core.NextEpisodeAllowance{}, p.now()}
+		p.allowances[next] = a
+	}
+	return a.NextEpisodeAllowance
 }
 
 // clampLen keeps [off, off+length) inside a file of size bytes (when known).
@@ -924,6 +956,11 @@ func (p *Prefetcher) prune() {
 	for id, e := range p.seen {
 		if (e.state == stateDone || e.state == stateFailed) && now.Sub(e.at) > max(keep, e.ttl) {
 			delete(p.seen, id)
+		}
+	}
+	for key, a := range p.allowances {
+		if now.Sub(a.at) >= p.opts.DoneTTL {
+			delete(p.allowances, key)
 		}
 	}
 }

@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	previewPacketLimit = 2 << 20
+	previewPacketLimit = 4 << 20 // playback serves a range up to this with one source read
+	previewExactPacket = 2 << 20
 	previewLargePacket = 512 << 10
-	previewRangeSize   = 256 << 10
 )
 
 var previewPacketClient = &http.Client{
@@ -48,13 +48,20 @@ func indexedPreviewVideo(info core.MediaInfo) *core.StreamInfo {
 	return video
 }
 
-// Exact MP4 sync sample offsets and sizes already come from playback. Read
-// just those packets and wrap them in a private video-only Matroska stream
-// so one FFmpeg process can decode them without visiting the source headers.
-func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaInfo, targets []time.Duration, inputs []string, dir string) ([][]byte, error) {
+// previewPackets are sync samples whose offsets and sizes the index tells,
+// with what it takes to wrap them in a Matroska stream.
+type previewPackets struct {
+	video     *core.StreamInfo
+	nalWidth  int
+	track     []byte
+	packets   []previewPacket
+	groupSize int
+}
+
+func indexedPreviewPackets(info core.MediaInfo, targets []time.Duration, inputs []string) (previewPackets, bool) {
 	video := indexedPreviewVideo(info)
 	if video == nil {
-		return nil, nil
+		return previewPackets{}, false
 	}
 	config := []byte(video.PreviewDecoderConfig)
 	nalWidth := nalLengthSize(config, 4)
@@ -62,31 +69,31 @@ func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaI
 		nalWidth = nalLengthSize(config, 21)
 	}
 	if nalWidth == nil {
-		return nil, nil
+		return previewPackets{}, false
 	}
 	track := previewMatroskaTrack(video)
 	if track == nil {
-		return nil, nil
+		return previewPackets{}, false
 	}
 	var start time.Duration
 	if info.FormatStartTime != nil {
 		start = *info.FormatStartTime
 	}
 	if start < -core.TrickplayMaxDuration || start > core.TrickplayMaxDuration {
-		return nil, nil
+		return previewPackets{}, false
 	}
 	packets := make([]previewPacket, 0, len(targets))
 	groupSize := len(targets)
 	for i, at := range targets {
 		index := previewKeyframeIndex(info.Keyframes, at+start)
 		if index < 0 {
-			return nil, nil
+			return previewPackets{}, false
 		}
 		p := info.Keyframes[index]
 		if p.SampleSize == 0 || p.SampleSize > previewPacketLimit || p.Offset < 0 ||
 			p.Offset > math.MaxInt64-int64(p.SampleSize) ||
 			info.Size > 0 && p.Offset > info.Size-int64(p.SampleSize) || !isPreviewLoopback(inputs[i]) {
-			return nil, nil
+			return previewPackets{}, false
 		}
 		packets = append(packets, previewPacket{KeyframePoint: p, slot: i})
 		if largePreviewVideo(video) && p.SampleSize > previewLargePacket {
@@ -96,6 +103,33 @@ func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaI
 		}
 	}
 	slices.SortStableFunc(packets, func(a, b previewPacket) int { return cmp.Compare(a.Time, b.Time) })
+	return previewPackets{video: video, nalWidth: *nalWidth, track: track, packets: packets, groupSize: groupSize}, true
+}
+
+// write fetches packets and stores them as a file. It returns the slots that
+// each of its pictures fills.
+func (p previewPackets) write(ctx context.Context, path string, packets []previewPacket, inputs []string) ([][]int, error) {
+	file, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	slots, err := writePreviewPackets(ctx, file, p.video.Codec, p.nalWidth, p.track, packets, inputs)
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+	return slots, nil
+}
+
+// Exact MP4 sync sample offsets and sizes already come from playback. Read
+// just those packets and wrap them in a private video-only Matroska stream
+// so one FFmpeg process can decode them without visiting the source headers.
+func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaInfo, targets []time.Duration, inputs []string, dir string) ([][]byte, error) {
+	group, ok := indexedPreviewPackets(info, targets, inputs)
+	if !ok {
+		return nil, nil
+	}
+	video, packets := group.video, group.packets
 	filter, err := previewPictureFilter(t.width, video, filepath.Join(dir, "seek-preview-sdr.cube"))
 	if err != nil {
 		return nil, err
@@ -103,11 +137,11 @@ func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaI
 	hardware := t.previewDecoder(video)
 	frames := make([][]byte, len(targets))
 	for first := 0; first < len(packets); {
-		end := min(first+groupSize, len(packets))
+		end := min(first+group.groupSize, len(packets))
 		for end < len(packets) && packets[end].Offset == packets[end-1].Offset {
 			end++ // Keep identical sample offsets in the same group.
 		}
-		part, err := t.decodeIndexedPackets(ctx, dir, video.Codec, *nalWidth, track, packets[first:end], inputs, hardware, filter)
+		part, err := t.decodeIndexedPackets(ctx, dir, group, packets[first:end], inputs, hardware, filter)
 		if err != nil {
 			return nil, err
 		}
@@ -121,19 +155,19 @@ func (t *Thumbnails) extractPreviewPackets(ctx context.Context, info core.MediaI
 	return frames, nil
 }
 
-func (t *Thumbnails) decodeIndexedPackets(ctx context.Context, dir, codec string, nalWidth int, track []byte, packets []previewPacket, inputs []string, hardware previewDecoder, filter string) ([][]byte, error) {
+func (t *Thumbnails) decodeIndexedPackets(ctx context.Context, dir string, group previewPackets, packets []previewPacket, inputs []string, hardware previewDecoder, filter string) ([][]byte, error) {
 	path := filepath.Join(dir, "packets.mkv")
-	file, err := os.Create(path)
+	slotForPacket, err := group.write(ctx, path, packets, inputs)
 	if err != nil {
 		return nil, err
 	}
-	slotForPacket, err := writePreviewPackets(ctx, file, codec, nalWidth, track, packets, inputs)
-	closeErr := file.Close()
-	if err != nil || closeErr != nil {
-		return nil, errors.Join(err, closeErr)
+	// The largest pictures keep the exact decode of a container seek.
+	exact := slices.ContainsFunc(packets, func(p previewPacket) bool { return p.SampleSize > previewExactPacket })
+	if exact {
+		hardware.scale = ""
 	}
 	software := previewDecoder{}
-	if codec == "hevc" && t.width <= 320 {
+	if group.video.Codec == "hevc" && t.width <= 320 && !exact {
 		// These packets are independently decodable pictures. There are
 		// no inter-frame references to preserve, and at preview width the
 		// downsampling already smooths HEVC block boundaries.
@@ -206,34 +240,28 @@ func writePreviewPackets(ctx context.Context, w io.Writer, codec string, nalWidt
 	return slots, nil
 }
 
+// readPreviewPacket asks for the whole packet at once. Every range is a
+// request to the title's source, and a debrid service answers each of them
+// only after a second or more.
 func readPreviewPacket(ctx context.Context, input string, offset int64, packet []byte) error {
-	for pos := 0; pos < len(packet); {
-		n := min(previewRangeSize, len(packet)-pos)
-		start := offset + int64(pos)
-		end := start + int64(n) - 1
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, input, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-		resp, err := previewPacketClient.Do(req)
-		if err != nil {
-			return err
-		}
-		var first, last, total int64
-		scanned, _ := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-%d/%d", &first, &last, &total)
-		if resp.StatusCode != http.StatusPartialContent || scanned != 3 || first != start || last != end || total <= end {
-			resp.Body.Close()
-			return fmt.Errorf("invalid seek preview range response: %d", resp.StatusCode)
-		}
-		_, err = io.ReadFull(resp.Body, packet[pos:pos+n])
-		resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		pos += n
+	end := offset + int64(len(packet)) - 1
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, input, nil)
+	if err != nil {
+		return err
 	}
-	return nil
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
+	resp, err := previewPacketClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var first, last, total int64
+	scanned, _ := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-%d/%d", &first, &last, &total)
+	if resp.StatusCode != http.StatusPartialContent || scanned != 3 || first != offset || last != end || total <= end {
+		return fmt.Errorf("invalid seek preview range response: %d", resp.StatusCode)
+	}
+	_, err = io.ReadFull(resp.Body, packet)
+	return err
 }
 
 func writePreviewBlock(w io.Writer, pts uint32, sample []byte) error {

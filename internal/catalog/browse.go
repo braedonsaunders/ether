@@ -166,6 +166,9 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	if q.TalliedTotalOnly {
 		bkey += "|tallied-total"
 	}
+	if q.GenreWindow {
+		bkey += "|genre-window"
+	}
 	if q.ListPolicyFacts {
 		facts := c.policyFacts(c.visibilityFor(ctx)) | c.viewerPolicyFacts(ctx) | core.FactHomeRelease
 		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factSet(facts))
@@ -224,6 +227,24 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		hasCnt = false
 	}
 	c.cacheMu.Unlock()
+
+	if items, ok, err := c.genreWindowPage(ctx, q, cfg, nowTS, limit); ok || err != nil {
+		if err != nil {
+			return core.Page{}, err
+		}
+		page := core.Page{Items: items, Total: len(items)}
+		if pageCacheable && c.writeGen.Load() == gen {
+			kept := page
+			kept.Items = make([]core.Title, len(items))
+			for i := range items {
+				kept.Items[i] = cloneTitle(items[i])
+			}
+			c.cacheMu.Lock()
+			c.browseCache.Add(bkey, cachedBrowse{page: kept, gen: gen, minute: minBucket})
+			c.cacheMu.Unlock()
+		}
+		return page, nil
+	}
 
 	if q.Filter.LocalOnly && q.NoTotal {
 		empty, err := c.consoleDomainEmpty(ctx, q.Filter)
@@ -1672,6 +1693,25 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 			args = append(args, fArgs...)
 		}
 	}
+	if len(f.TagNames) > 0 {
+		var folded []string
+		for _, name := range f.TagNames {
+			if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
+				folded = append(folded, name)
+			}
+		}
+		if len(folded) == 0 {
+			conds = append(conds, "0=1")
+		} else {
+			pred, kwArgs := store.FoldShadowInSQL(d, "kw.keyword", "kw.keyword_fold", folded)
+			conds = append(conds, "(EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE ot.key=t.key AND ot.tag IN ("+placeholders(len(folded))+")"+probeLimit+
+				") OR EXISTS (SELECT 1 FROM catalog_keywords kw WHERE kw.key=t.key AND "+pred+probeLimit+"))")
+			for _, name := range folded {
+				args = append(args, name)
+			}
+			args = append(args, kwArgs...)
+		}
+	}
 	if len(f.ExcludeGenres) > 0 {
 		folded := make([]string, len(f.ExcludeGenres))
 		for i, g := range f.ExcludeGenres {
@@ -1958,7 +1998,10 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 		args = append(args, condArgs...)
 	}
 	if f.Query != "" {
-		match, matchArgs := c.titleMatch("t.", f.Query)
+		match, matchArgs, isID := c.titleIDMatch("t.", f.Query)
+		if !isID {
+			match, matchArgs = c.titleMatch("t.", f.Query)
+		}
 		conds = append(conds, match)
 		args = append(args, matchArgs...)
 	}

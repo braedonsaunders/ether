@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -514,6 +515,10 @@ func TestHostedRuntimeKindAndCacheBridges(t *testing.T) {
 			deleted = append(deleted, ids...)
 			return nil
 		},
+		KindDeleteUntouched: func(_ context.Context, _, _ string, ids []string) ([]string, error) {
+			deleted = append(deleted, ids[0])
+			return ids[1:], nil
+		},
 		KindItems: func(_ context.Context, _, _, _ string, _ int) (core.KindPage, error) {
 			return core.KindPage{Items: upserted}, nil
 		},
@@ -542,11 +547,12 @@ func TestHostedRuntimeKindAndCacheBridges(t *testing.T) {
 function handle(req) {
   const up = ether.kinds.upsert("recording", [{ id: "trk-1", level: "track", parentId: "alb-1", title: "Chorus", playable: true }]);
   const page = ether.kinds.items("recording", "", 10);
-  ether.kinds.delete("recording", ["trk-1"]);
+  const gone = ether.kinds.delete("recording", ["trk-1", "trk-2"], { keepTouched: true });
+  const all = ether.kinds.delete("recording", ["trk-2"]);
   const src = ether.sources.resolve({ kind: "indexer_search", query: "chorus" });
   const put = ether.cache.put("pk-community-example-library-recording", "note.txt", "hello-blob");
   const opened = ether.cache.open(put.blob);
-  return { status: 200, body: JSON.stringify({ accepted: up.accepted, count: page.items.length, cand: src.candidates[0].title, body: opened.body }) };
+  return { status: 200, body: JSON.stringify({ accepted: up.accepted, count: page.items.length, cand: src.candidates[0].title, body: opened.body, kept: gone.kept.concat(all.kept) }) };
 }
 `
 	p, err := env.m.PreviewInstall(ctx, Source{Kind: "studio", Manifest: raw, Files: map[string][]byte{"dist/plugin.js": []byte(js)}})
@@ -562,10 +568,11 @@ function handle(req) {
 		t.Fatalf("hosted call: %+v %v", resp, err)
 	}
 	var body struct {
-		Accepted int    `json:"accepted"`
-		Count    int    `json:"count"`
-		Cand     string `json:"cand"`
-		Body     string `json:"body"`
+		Accepted int      `json:"accepted"`
+		Count    int      `json:"count"`
+		Cand     string   `json:"cand"`
+		Body     string   `json:"body"`
+		Kept     []string `json:"kept"`
 	}
 	var rawStr string
 	if json.Unmarshal(resp.Body, &rawStr) == nil {
@@ -573,7 +580,7 @@ function handle(req) {
 	} else {
 		_ = json.Unmarshal(resp.Body, &body)
 	}
-	if body.Accepted != 1 || body.Count != 1 || body.Cand != "chorus" || body.Body != "hello-blob" || len(deleted) != 1 {
+	if body.Accepted != 1 || body.Count != 1 || body.Cand != "chorus" || body.Body != "hello-blob" || !slices.Equal(deleted, []string{"trk-1", "trk-2"}) || !slices.Equal(body.Kept, []string{"trk-2"}) {
 		t.Fatalf("unexpected hosted kind bridge output: %+v deleted=%v raw=%s", body, deleted, string(resp.Body))
 	}
 }

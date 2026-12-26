@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,7 +60,7 @@ func (c *Catalog) renderPostgresPostingRanks(arms []storedPostingArm, visible st
 // postgresPostingArms is the arms of one block as parameter arrays, and the
 // terms filters they name (by number, from 1) as rows of their own.
 type postgresPostingArms struct {
-	lo, hi, driver, words, notGram, infix             []string
+	lo, hi, driver, words, own, notGram, infix        []string
 	strict, ranged, name, base, tier, coverage, tiers []int64
 	yearOp, year, terms, probe                        []int64
 	termFilter, termIndex                             []int64
@@ -127,11 +128,11 @@ func newPostgresPostingArms(arms []storedPostingArm) *postgresPostingArms {
 		}
 		a.lo, a.hi, a.strict, a.ranged = append(a.lo, lo), append(a.hi, hi), append(a.strict, strict), append(a.ranged, ranged)
 		a.name = append(a.name, int64(arm.nameRank))
-		a.base = append(a.base, int64(storedPostingBase[min(arm.tier, len(storedPostingBase)-1)]))
+		a.base = append(a.base, int64(storedArmBase(arm)))
 		a.tier = append(a.tier, int64(arm.tier))
 		a.coverage = append(a.coverage, coverage)
 		a.driver, a.tiers = append(a.driver, driver), append(a.tiers, tiers)
-		a.words, a.notGram, a.infix = append(a.words, f.words), append(a.notGram, f.notGram), append(a.infix, f.infix)
+		a.words, a.own, a.notGram, a.infix = append(a.words, f.words), append(a.own, f.own), append(a.notGram, f.notGram), append(a.infix, f.infix)
 		a.yearOp, a.year = append(a.yearOp, int64(f.yearOp)), append(a.year, int64(f.year))
 		a.terms, a.probe = append(a.terms, terms), append(a.probe, probe)
 	}
@@ -141,10 +142,10 @@ func newPostgresPostingArms(arms []storedPostingArm) *postgresPostingArms {
 // from is the arm rows.
 func (a *postgresPostingArms) from() (string, []any) {
 	return `unnest(?::text[],?::text[],?::bigint[],?::bigint[],?::bigint[],?::bigint[],?::bigint[],?::bigint[],?::text[],?::bigint[],` +
-			`?::text[],?::bigint[],?::bigint[],?::text[],?::text[],?::bigint[],?::bigint[]) ` +
-			`AS a(lo,hi,strict,ranged,name_rank,base,tier,coverage,driver,tiers,words,year_op,year,not_gram,infix,terms,probe)`,
+			`?::text[],?::text[],?::bigint[],?::bigint[],?::text[],?::text[],?::bigint[],?::bigint[]) ` +
+			`AS a(lo,hi,strict,ranged,name_rank,base,tier,coverage,driver,tiers,words,own,year_op,year,not_gram,infix,terms,probe)`,
 		[]any{a.lo, a.hi, a.strict, a.ranged, a.name, a.base, a.tier, a.coverage, a.driver, a.tiers,
-			a.words, a.yearOp, a.year, a.notGram, a.infix, a.terms, a.probe}
+			a.words, a.own, a.yearOp, a.year, a.notGram, a.infix, a.terms, a.probe}
 }
 
 // filter is storedArmFilter.sql over the arm row a, for posting p. Omit
@@ -159,6 +160,9 @@ func (a *postgresPostingArms) filter() ([]string, []any) {
 	}
 	if slices.ContainsFunc(a.words, hasValue) {
 		conditions = append(conditions, `(a.words='' OR EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<4 AND n.words=a.words LIMIT 1 OFFSET 0))`)
+	}
+	if slices.ContainsFunc(a.own, hasValue) {
+		conditions = append(conditions, `(a.own='' OR EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<3 AND strpos(a.own,' '||replace(n.words,' ','')||' ')>0 LIMIT 1 OFFSET 0))`)
 	}
 	if slices.ContainsFunc(a.yearOp, nonzero) {
 		conditions = append(conditions, `(a.year_op=0 OR (a.year_op=`+strconv.Itoa(storedYearEqual)+` AND p.year=a.year) OR (a.year_op=`+strconv.Itoa(storedYearOther)+` AND p.year<>a.year))`)
@@ -223,6 +227,9 @@ func (c *Catalog) renderPostgresPostingBlock(arms []storedPostingArm, kinds stri
 		return strings.Join(where, " AND "), bind
 	}
 	name := "CASE WHEN a.coverage=1 THEN CASE p.tier WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END ELSE a.name_rank END"
+	if slices.ContainsFunc(arms, func(arm storedPostingArm) bool { return arm.rootNames }) {
+		name = fmt.Sprintf(storedRootName, name) // they share their kinds
+	}
 	base := "CASE WHEN a.coverage=1 THEN CASE p.tier WHEN 0 THEN 1000 WHEN 1 THEN 960 WHEN 2 THEN 840 WHEN 3 THEN 720 ELSE 570 END ELSE a.base END"
 	rank := "p.impact"
 	if franchise {

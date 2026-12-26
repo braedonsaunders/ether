@@ -77,19 +77,7 @@ https://stream.example.test/hidden
 		t.Fatal(err)
 	}
 	search := live.(frontend.LiveTVSearch)
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		results, err := search.SearchLiveTV(ctx, &friendUser, "Fixture", 24)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !results.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("Live TV search index did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLiveSearch(t, search, &friendUser, "Fixture")
 
 	for _, tc := range []struct {
 		method, query string

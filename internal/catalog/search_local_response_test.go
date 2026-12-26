@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -33,29 +34,29 @@ func (s waitingSearchSource) Search(ctx context.Context, _ core.MetadataSearch) 
 }
 
 func TestLocalSearchMissDoesNotWaitForMetadataSource(t *testing.T) {
-	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := waitingSearchSource{started: make(chan struct{}), release: make(chan struct{})}
-	defer close(src.release)
-	c.MetadataSources().Register(src)
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := waitingSearchSource{started: make(chan struct{}), release: make(chan struct{})}
+		defer close(src.release)
+		c.MetadataSources().Register(src)
 
-	// Keep the provider blocked past the request deadline. A normal explicit
-	// search can wait for it, but a local response must return its miss.
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	ctx, pending := core.WithSearchPending(core.WithExplicitSearch(core.WithLocalResponse(WithReadWaitBudget(ctx, 0))))
-	items, err := c.Search(ctx, "Missing from the mirror", []core.MediaType{core.TypeMovie}, 10)
-	if err != nil || len(items) != 0 {
-		t.Fatalf("local miss = %v, %v", items, err)
-	}
-	if !pending.Pending() {
-		t.Fatal("started metadata lookup should be pending")
-	}
-	select {
-	case <-src.started:
-	case <-ctx.Done():
-		t.Fatal("background metadata lookup did not start")
-	}
+		// The provider stays blocked. A normal explicit search can wait for it, but
+		// a local response must return its miss without waiting at all.
+		ctx, pending := core.WithSearchPending(core.WithExplicitSearch(core.WithLocalResponse(WithReadWaitBudget(t.Context(), 0))))
+		start := time.Now()
+		items, err := c.Search(ctx, "Missing from the mirror", []core.MediaType{core.TypeMovie}, 10)
+		if err != nil || len(items) != 0 {
+			t.Fatalf("local miss = %v, %v", items, err)
+		}
+		if waited := time.Since(start); waited != 0 {
+			t.Fatalf("local miss waited %v for the provider", waited)
+		}
+		if !pending.Pending() {
+			t.Fatal("started metadata lookup should be pending")
+		}
+		<-src.started // the lookup in the background
+	})
 }

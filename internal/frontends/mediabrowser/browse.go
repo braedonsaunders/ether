@@ -169,6 +169,10 @@ func (i *instance) itemDTO(r *http.Request, t frontend.Title, state frontend.Wat
 		}
 		responseexpiry.Note(ctx, boundary)
 	}
+	if t.Key.IsEventKey() && i.protocol == "jellyfin" {
+		// Jellyfin reads an overview as Markdown, which joins single lines.
+		summary = strings.ReplaceAll(summary, "\n", "\n\n")
+	}
 	kind := mbItemType(t)
 	if state.Duration <= 0 && state.ViewOffset > 0 && t.Runtime > 0 {
 		// A resume point saved without the media's duration (older watch
@@ -728,6 +732,9 @@ func (i *instance) browseRoutes() error {
 			if i.writePersonItem(w, r, v, wireID) {
 				return
 			}
+			if i.writeFacetIDItem(w, r, v, wireID) {
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
@@ -834,8 +841,13 @@ func (i *instance) browseRoutes() error {
 			if sources != nil {
 				i.completeDetailSources(r, dto, sourceDetail, sources)
 				dto["MediaSources"] = sources
-				if i.protocol == "jellyfin" {
-					dto["EnableMediaSourceDisplay"] = len(sources) > 1
+				if i.protocol == "jellyfin" && len(sources) > 0 {
+					// Jellyfin sends true for every library file, and its web and
+					// mobile apps hide the video, audio and subtitle lines without
+					// it. One version whose tracks are still a guess shows none.
+					first, _ := sources[0].(map[string]any)
+					dto["EnableMediaSourceDisplay"] = len(sources) > 1 || first["SupportsProbing"] == true ||
+						len(sourceDetail.Tracks) > 0 && !sourceDetail.TracksEstimated
 				}
 			}
 		}
@@ -911,6 +923,7 @@ func (i *instance) browseRoutes() error {
 		if i.protocol == "emby" {
 			i.setVideoCanDownload(v, dto, d.Title)
 			i.embyItemDetailDTO(dto, d)
+			i.attachUnplayedCount(r, v, dto, d.Title)
 			i.embyLyricStream(dto, d.Title)
 		}
 		i.stripPlaceholderMedia(dto, d.Title)
@@ -1046,6 +1059,10 @@ func parseIncludedItemTypes(r *http.Request, q *frontend.ItemQuery) {
 			name := strings.ToLower(strings.TrimSpace(typ))
 			switch name {
 			case "":
+			case "tag":
+				// Jellyfin Web's tag page (list.js, type=tag) sends its page
+				// type as IncludeItemTypes beside Tags. A tag is not a kind of
+				// item: the Tags filter alone picks the titles.
 			case "movie":
 				q.Types = append(q.Types, "movie")
 			case "series":
@@ -1063,6 +1080,52 @@ func parseIncludedItemTypes(r *http.Request, q *frontend.ItemQuery) {
 		}
 	}
 
+}
+
+// mediaTypeItems lists the item types of each media type a Jellyfin server
+// reports. Types without one (series, seasons, collections, people) never
+// match a MediaTypes filter.
+var mediaTypeItems = map[string][]string{
+	"video": {"movie", "episode", "video", "musicvideo", "trailer", "livetvchannel", "tvchannel", "livetvprogram", "program"},
+	"audio": {"audio", "audiobook"},
+	"photo": {"photo"},
+	"book":  {"book"},
+}
+
+// narrowToMediaTypes applies MediaTypes to a search. Included types it does
+// not cover become excluded, so a request for only those answers empty.
+func narrowToMediaTypes(r *http.Request, q *frontend.ItemQuery) {
+	var allowed []string
+	for _, value := range route.Query(r.URL.Query(), "MediaTypes") {
+		for _, typ := range splitCSV(value) {
+			allowed = append(allowed, mediaTypeItems[strings.ToLower(typ)]...)
+		}
+	}
+	if len(allowed) == 0 {
+		return
+	}
+	q.ExcludedTypes = append(q.ExcludedTypes, "boxset")
+	if len(q.Types) == 0 && len(q.UnservedTypes) == 0 {
+		for _, name := range allowed {
+			switch name {
+			case "movie", "episode":
+				q.Types = append(q.Types, frontend.MediaType(name))
+			default:
+				q.UnservedTypes = append(q.UnservedTypes, name)
+			}
+		}
+		return
+	}
+	for _, typ := range q.Types {
+		if !slices.Contains(allowed, string(typ)) {
+			q.ExcludedTypes = append(q.ExcludedTypes, typ)
+		}
+	}
+	for _, name := range q.UnservedTypes {
+		if !slices.Contains(allowed, name) {
+			q.ExcludedTypes = append(q.ExcludedTypes, frontend.MediaType(name))
+		}
+	}
 }
 
 func itemSort(r *http.Request, q *frontend.ItemQuery, collection bool) {
@@ -1131,7 +1194,9 @@ func itemQuery(r *http.Request) frontend.ItemQuery {
 	}
 
 	q.Filter.Genres = itemTextList(route.Query(r.URL.Query(), "Genres"))
-	q.Filter.Tags = itemTextList(route.Query(r.URL.Query(), "Tags"))
+	// A MediaBrowser tag is either a provider keyword (an item's Tags) or an
+	// owner tag (the Filters menu's Tags); any of the listed names matches.
+	q.Filter.TagNames = itemTextList(route.Query(r.URL.Query(), "Tags"))
 	queryYears(&q, route.Query(r.URL.Query(), "Years"))
 	for name, op := range map[string]string{"MinPremiereDate": ">=", "MaxPremiereDate": "<="} {
 		if values := route.Query(r.URL.Query(), name); len(values) == 1 {
@@ -1158,6 +1223,9 @@ func itemQuery(r *http.Request) frontend.ItemQuery {
 	}
 	if values := route.Query(r.URL.Query(), "SearchTerm"); len(values) == 1 {
 		q.Filter.Query = strings.TrimSpace(values[0])
+		if q.Filter.Query != "" {
+			narrowToMediaTypes(r, &q)
+		}
 	}
 	if values := route.Query(r.URL.Query(), "MinRuntimeTicks"); len(values) == 1 {
 		if n, e := strconv.ParseInt(values[0], 10, 64); e == nil && n > 0 {

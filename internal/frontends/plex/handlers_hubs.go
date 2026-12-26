@@ -1077,10 +1077,18 @@ func (s *Server) continueHub(ctx context.Context, pr *Request, v cwVariant, sec 
 		// A newer episode from another library must not fill this shelf's page.
 		fetch = s.saferFetchCount(pr.User, plexOnDeckLimit)
 	}
+	leavesOut := v == cwHome && leavesOutPlugins(ctx)
+	if leavesOut {
+		fetch = 0 // no limit: newer plugin titles must not fill the row
+	}
 	picked, _ := reqmemo.Do(ctx, fmt.Sprintf("plex:continue:%p:%d:%s:%d:%t:%d", s, uid, t, fetch, unfiltered, scope.ID), func() (selection, error) {
 		selector := s.continueExperienceForSection(pr, scope)
 		if unfiltered {
 			selector = selector.WithoutFilter()
+		}
+		if leavesOut {
+			items, state := selector.Row(frontend.WithMovieResumeCutoff(ctx, s.onDeckSince()), pr.User, t, fetch)
+			return selection{items: items, state: state}, ctx.Err()
 		}
 		items, state, more := selector.Shelf(frontend.WithMovieResumeCutoff(ctx, s.onDeckSince()), pr.User, t, fetch)
 		return selection{items, state, more}, ctx.Err()
@@ -1089,6 +1097,9 @@ func (s *Server) continueHub(ctx context.Context, pr *Request, v cwVariant, sec 
 	if scope.ID != 0 {
 		// If membership cannot be checked, suppress the shelf.
 		items, _ = s.scopedSectionMembers(frontend.WithCatalogViewer(ctx, pr.User), scope, items)
+	}
+	if leavesOut {
+		items = s.withoutUnpinnedPlugins(ctx, items)
 	}
 	if windowed := s.onDeckWindowed(items, state); len(windowed) < len(items) {
 		// Newest first: the window cut the tail, and the overflow
@@ -1122,7 +1133,7 @@ func (s *Server) continueHub(ctx context.Context, pr *Request, v cwVariant, sec 
 		vis = s.sectionVisibility(ctx, sec)
 	}
 	items = s.visibleTitlesWithCtx(ctx, vis, pr.User, items)
-	if scope.ID != 0 {
+	if scope.ID != 0 || leavesOut {
 		more = len(items) > count
 	}
 	if count > 0 && len(items) > count {
@@ -1281,6 +1292,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	}
 	ctx := withStoredPolicy(r.Context())
 	pr := FromContext(ctx)
+	ctx = s.withHomePins(ctx, pr, q)
 	count := countParam(r, 12)
 	composed := s.designerPageActive()
 	suggestionSlots := s.pageUsesSuggestionSlots(ctx, pr, "home")
@@ -1292,7 +1304,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	mc := hubContainer()
 	var hubs []frontend.Hub
 	outcome := homeComplete
-	if s.recommender() != nil {
+	if s.recommender() != nil && wholeHome(ctx) {
 		var err error
 		hubs, err = s.recommendHome(ctx, pr, hc, s.saferFetchCount(pr.User, candidateCount))
 		if err != nil {
@@ -1302,8 +1314,12 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	}
 	selection := selectHomeHubs(q)
 	selected := selection.identifiers
-	if source, ok := s.recommender().(collectionCardHubSource); ok {
-		hubs = append(hubs, source.CollectionCardHubs(ctx, pr.User, hc, count)...)
+	if source, ok := s.recommender().(collectionCardHubSource); ok && wholeHome(ctx) {
+		if part, done, ok := homePart(ctx); ok {
+			if cards := source.CollectionCardHubs(part, pr.User, hc, count); done() {
+				hubs = append(hubs, cards...)
+			}
+		}
 	}
 	excludeContinue := metadataOptionOn(q.Get("excludeContinueWatching"))
 	nativeContinue := promotedOnly && plexSplitContinueTV(pr)
@@ -1313,11 +1329,17 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		candidateSelection = nil
 	}
 	// A hidden progress row still claims its Designer slot, as on scoped Home.
-	includeContinue := (!excludeContinue || composed) && s.homeContinueEnabled(ctx, pr)
+	includeContinue := (!excludeContinue || composed) && homeWants(ctx, "home.continue") && s.homeContinueEnabled(ctx, pr)
 	progress := s.homeProgressSpecs(ctx, pr, candidateSelection, includeContinue, count)
 	var discovery []frontend.Hub
-	for _, spec := range s.discoveryHubs(ctx, pr, count) {
-		discovery = append(discovery, spec.Hub)
+	if wholeHome(ctx) {
+		if part, done, ok := homePart(ctx); ok {
+			if specs := s.discoveryHubs(part, pr, count); done() {
+				for _, spec := range specs {
+					discovery = append(discovery, spec.Hub)
+				}
+			}
+		}
 	}
 
 	var candidates []frontend.Title
@@ -1339,21 +1361,29 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		}
 	}
 	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
-	pages := make([]hubRender, 0, len(progress)+len(specs))
+	pages := make([]hubRender, len(progress)+len(specs))
+	places := make([]homePagePlace, 0, len(pages))
 	ids := make([]string, 0, len(specs))
 	vis := s.visibilityCtx(ctx)
-	for _, spec := range progress {
-		pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hubCtx{}, vis))
+	for range progress {
+		places = append(places, homePagePlace{"home.continue", -1, "home.continue"})
 	}
-	for _, spec := range specs {
+	for i, spec := range specs {
+		places = append(places, homePagePlace{strconv.Itoa(i), i, spec.ID})
+		ids = append(ids, spec.ID)
+	}
+	prepare := func(ctx context.Context, i int) hubRender {
+		if i < len(progress) {
+			return s.prepareHomeHub(ctx, pr, progress[i], hubCtx{}, vis)
+		}
+		spec := specs[i-len(progress)]
 		// Retain collection membership for continuation and render the
 		// candidate window that Home or the Designer needs.
 		window := hubCtx{}
 		if spec.Key != 0 {
 			window.visible = candidateCount
 		}
-		pages = append(pages, s.prepareHomeHub(ctx, pr, spec, window, vis))
-		ids = append(ids, spec.ID)
+		return s.prepareHomeHub(ctx, pr, spec, window, vis)
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
 	var playlist model.Hub
@@ -1442,12 +1472,15 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		})
 		return homeBuild{mc: &mc, served: served, outcome: outcome}
 	}
-	paintedRows := s.paintHomePages(ctx, pr, pages)
-	playlist, _, hasPlaylist = s.playlistsHubProjection(ctx, pr, count)
-	var err error
-	live, err = s.liveHomeRows(r.WithContext(ctx), count)
-	if err != nil {
-		return homeBuild{mc: mc, err: err}
+	paintedRows := s.paintHomeRows(ctx, pr, 0, pages, homeRowGroups(ctx, places), prepare)
+	if wholeHome(ctx) {
+		playlist, hasPlaylist = s.playlistsHomePart(ctx, pr, count)
+	}
+	if homeWants(ctx, liveRowsID) {
+		var err error
+		if live, err = s.liveHomePart(ctx, r, count); err != nil {
+			return homeBuild{mc: mc, err: err}
+		}
 	}
 	return assemble(paintedRows)
 }
@@ -1703,23 +1736,30 @@ func (s *Server) handleContinueWatching(w http.ResponseWriter, r *http.Request) 
 			sec = allowed[0]
 		}
 	}
-	if sec.ID != 0 {
-		ctx = withPreferredSections(s.withSectionVisibilityScope(ctx, sec, pr.User), sec.ID)
-	}
-	spec := s.continueHub(ctx, pr, cwGlobal, sec, countParam(r, 20))
-	hc, vis := s.hubVisibility(ctx, spec, hubCtx{})
-	page := s.prepareHub(ctx, pr, spec, hc, vis)
-	hub := s.paintHubPages(ctx, pr, []hubRender{page})[0]
-	mc.Hub = []model.Hub{hub}
-	mc.Size = 1
-	s.write(w, r, mc)
+	// It is the first row the app shows, and has a page of its own: kept, checked and
+	// built like the rest of Home.
+	s.serveHome(w, r, continueHomeRoute, func(ctx context.Context, r *http.Request) homeBuild {
+		ctx, pr := withStoredPolicy(ctx), FromContext(ctx)
+		ctx = s.withHomePins(ctx, pr, r.URL.Query())
+		if sec.ID != 0 {
+			ctx = withPreferredSections(s.withSectionVisibilityScope(ctx, sec, pr.User), sec.ID)
+		}
+		spec := s.continueHub(ctx, pr, cwGlobal, sec, countParam(r, 20))
+		hc, vis := s.hubVisibility(ctx, spec, hubCtx{})
+		page := s.prepareHub(ctx, pr, spec, hc, vis)
+		mc := hubContainer()
+		mc.Hub, mc.Size = s.paintHubPages(ctx, pr, []hubRender{page}), 1
+		return homeBuild{mc: mc}
+	})
 }
 
-// Home clients can request resume separately from promoted rows. An explicit
-// pin list identifies Home even when the request names a single library.
+const continueHomeRoute = "hubs/continueWatching"
+
+// Home clients can request resume separately from promoted rows. The row then
+// covers every library the viewer can open, so pins do not narrow it.
 func (s *Server) homeContinueDirectory(r *http.Request, pr *Request) string {
 	q := r.URL.Query()
-	if q.Has("pinnedContentDirectoryID") && designerHomeClient(pr) && s.designerPageActive() {
+	if designerHomeClient(pr) && s.designerPageActive() && homeContinueRequest(pr, q) {
 		return ""
 	}
 	return q.Get("contentDirectoryID")
@@ -1779,6 +1819,9 @@ func (s *Server) handleContinueWatchingItems(w http.ResponseWriter, r *http.Requ
 	}
 	if sec.ID != 0 {
 		ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
+	}
+	if v != cwSection {
+		ctx = s.withHomePins(ctx, pr, r.URL.Query())
 	}
 	var hs hubSpec
 	if v == cwGlobal {
@@ -1883,6 +1926,7 @@ func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
 		s.handleContinueWatchingItems(w, r.WithContext(ctx), cwHome)
 		return
 	}
+	ctx = s.withHomePins(ctx, pr, q)
 	count := countParam(r, 50)
 	if pr.HasPage {
 		// Assembly assigns candidates across rows based on the requested count.
@@ -2138,6 +2182,12 @@ func (s *Server) findHub(ctx context.Context, pr *Request, id string, sections [
 			variant = cwHome
 		}
 		return s.continueHub(ctx, pr, variant, Section{}, count), true, nil
+	case native == "home.ondeck":
+		if !s.homeContinueEnabled(ctx, pr) {
+			return hubSpec{}, false, nil
+		}
+		rows := s.homeProgressSpecs(ctx, pr, nil, true, count)
+		return rows[len(rows)-1], true, nil
 	case strings.HasPrefix(native, "movie.inprogress.") || strings.HasPrefix(native, "tv.inprogress."):
 		if sec, ok := s.sectionFromHubID(ctx, native); ok && s.canSeeSectionCtx(ctx, pr.User, sec.ID) {
 			ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
@@ -4369,7 +4419,7 @@ func (s *Server) handleLibrarySearch(w http.ResponseWriter, r *http.Request) {
 	type librarySearchEntry struct {
 		sr       model.SearchResult
 		raw      float64
-		nameRank frontend.TitleNameRank
+		leads    bool // by its name, as in the catalogue's order
 		titleKey frontend.RatingKey
 	}
 	var leading []librarySearchEntry
@@ -4424,7 +4474,7 @@ func (s *Server) handleLibrarySearch(w http.ResponseWriter, r *http.Request) {
 	kwByKey := make(map[frontend.RatingKey]frontend.Title, len(res))
 	totalRanked := len(res) + len(peopleDirs)
 	entries := make([]librarySearchEntry, 0, totalRanked)
-	matchName := s.getHost().TitleNames.Match(query)
+	leads := s.getHost().TitleNames.Leads(query)
 	for i := range res {
 		kwByKey[res[i].Key] = res[i]
 		score, ok := scores[res[i].Key.String()]
@@ -4434,8 +4484,8 @@ func (s *Server) handleLibrarySearch(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, librarySearchEntry{
 			sr:       model.SearchResult{Score: math.Round(reportedScore(score)*10000) / 10000},
 			raw:      score,
-			nameRank: matchName(res[i]),
 			titleKey: res[i].Key,
+			leads:    leads(res[i]),
 		})
 	}
 	for i := range peopleDirs {
@@ -4491,8 +4541,8 @@ func (s *Server) handleLibrarySearch(w http.ResponseWriter, r *http.Request) {
 	sort.SliceStable(matchedChannels, func(i, j int) bool { return matchedChannels[i].raw > matchedChannels[j].raw })
 	// PMS lists every result best match first.
 	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].nameRank != entries[j].nameRank {
-			return entries[i].nameRank > entries[j].nameRank
+		if entries[i].leads != entries[j].leads {
+			return entries[i].leads
 		}
 		return entries[i].raw > entries[j].raw
 	})

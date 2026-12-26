@@ -1542,11 +1542,11 @@ func (i *instance) playbackRoutes() error {
 	if err := i.router.Handle("POST", "/api/v2/playback/route-events", http.HandlerFunc(i.routeEvent)); err != nil {
 		return err
 	}
-	if err := i.router.Handle("POST", "/api/v2/playback/{session}/replan", http.HandlerFunc(i.playbackReplan)); err != nil {
+	if err := i.router.Handle("POST", "/api/v2/playback/{session}/replan", i.atOwner(i.playbackReplan)); err != nil {
 		return err
 	}
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		if err := i.router.Handle(method, "/api/v2/playback/transcode/{session}/{path...}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := i.router.Handle(method, "/api/v2/playback/transcode/{session}/{path...}", i.atOwner(func(w http.ResponseWriter, r *http.Request) {
 			session := r.PathValue("session")
 			serveSiloHLS(w, r, r.PathValue("path"), func(w http.ResponseWriter, r *http.Request, resource string) {
 				i.serveSessionMedia(w, r, session, resource)
@@ -1558,17 +1558,17 @@ func (i *instance) playbackRoutes() error {
 	if err := i.router.Handle("GET", "/api/v2/playback/sessions/control/capabilities", http.HandlerFunc(i.playbackControlCapabilities)); err != nil {
 		return err
 	}
-	if err := i.router.Handle("POST", "/api/v2/playback/sessions/{session}/control/ws-ticket", http.HandlerFunc(i.controlTicket)); err != nil {
+	if err := i.router.Handle("POST", "/api/v2/playback/sessions/{session}/control/ws-ticket", i.atOwner(i.controlTicket)); err != nil {
 		return err
 	}
-	if err := i.router.Handle("GET", "/api/v2/playback/sessions/{session}/control/ws", http.HandlerFunc(i.controlSocket)); err != nil {
+	if err := i.router.Handle("GET", "/api/v2/playback/sessions/{session}/control/ws", i.atOwner(i.controlSocket)); err != nil {
 		return err
 	}
 	if err := i.router.Handle("GET", "/api/v2/playback/capabilities", http.HandlerFunc(i.playbackCapabilities)); err != nil {
 		return err
 	}
 	for _, e := range []struct{ method, path string }{{"POST", "/api/v2/playback/{session}/progress"}, {"DELETE", "/api/v2/playback/{session}"}} {
-		if err := i.router.Handle(e.method, e.path, http.HandlerFunc(i.progress)); err != nil {
+		if err := i.router.Handle(e.method, e.path, i.atOwner(i.progress)); err != nil {
 			return err
 		}
 	}
@@ -1580,6 +1580,9 @@ func (i *instance) playbackRoutes() error {
 			sessionID, resource, ok := strings.Cut(r.PathValue("path"), "/")
 			if !ok {
 				sessionID, resource = r.PathValue("path"), "file"
+			}
+			if i.answeredByOwner(w, r, sessionID) {
+				return
 			}
 			i.serveSessionMedia(w, r, sessionID, resource)
 		})); err != nil {

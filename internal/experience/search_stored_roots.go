@@ -484,7 +484,7 @@ func storedSearchFilterSupported(f core.Filter) bool {
 		Collection: f.Collection, Collections: f.Collections, ExcludeCollections: f.ExcludeCollections,
 		Person: f.Person, Credits: f.Credits, Query: f.Query, TitleFilters: f.TitleFilters,
 		Group: f.Group, Facets: f.Facets, TabRules: f.TabRules, TabFallback: f.TabFallback,
-		Tags: f.Tags, SaferPlexRating: f.SaferPlexRating, FirstCharacter: f.FirstCharacter, NameStartsWith: f.NameStartsWith,
+		Tags: f.Tags, TagNames: f.TagNames, SaferPlexRating: f.SaferPlexRating, FirstCharacter: f.FirstCharacter, NameStartsWith: f.NameStartsWith,
 		NameStartsWithOrGreater: f.NameStartsWithOrGreater, NameLessThan: f.NameLessThan,
 	}
 	return reflect.DeepEqual(f, sql)

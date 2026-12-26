@@ -131,7 +131,10 @@ type Title struct {
 	SeasonSummaryEpisodeCount int  `json:"-"`
 
 	AttachedSource bool `json:"-"`
-	ManualArtwork  int  `json:"-"`
+	// VideoRelease marks a film TMDB files as a video (a premiere special, a
+	// recorded concert). Only a title fresh from TMDB carries it.
+	VideoRelease  bool `json:"-"`
+	ManualArtwork int  `json:"-"`
 
 	// Plugin kind projections (spec §6.3, additive). KindLevel is the
 	// declared MediaKindMeta level key a projected plugin item came from
@@ -154,6 +157,7 @@ type Title struct {
 	KindPresentation       *KindTitlePresentation `json:"-"`
 	LandscapeCard          bool                   `json:"-"`
 	DateDisplay            string                 `json:"-"`
+	Event                  *TitleEvent            `json:"-"` // set for an upcoming live event
 	// MBItemType is the MediaBrowser (Jellyfin/Emby) item type the owning
 	// kind's presentation declares for KindLevel (MusicAlbum, Audio, Book,
 	// AudioBook, …); empty for catalogue titles and for levels the kind
@@ -164,6 +168,9 @@ type Title struct {
 	ParentKey   RatingKey   `json:"-"`
 	ParentTitle string      `json:"-"`
 	Audio       *TitleAudio `json:"-"`
+	// HomeVideo marks a plugin's Video item whose kind is presented to
+	// Jellyfin and Emby as a homevideos library.
+	HomeVideo bool `json:"-"`
 	// SelfChild marks the synthetic playable-leaf incarnation of a
 	// single-level playable container item (a flat MusicAlbum kind whose
 	// album is one playable item): the title is the item itself, presented
@@ -281,6 +288,9 @@ type Title struct {
 	SearchScore float64 `json:"-"`
 	// SearchExactName is the folded name that matched the query exactly.
 	SearchExactName string `json:"-"`
+	// SearchOutside marks a search result the library does not hold: a
+	// long-tail title or a provider's hit. Never persisted.
+	SearchOutside bool `json:"-"`
 
 	PosterPath   string `json:"posterPath,omitempty"`
 	BackdropPath string `json:"backdropPath,omitempty"`
@@ -441,6 +451,14 @@ func (e *PinnedReleaseError) Unwrap() error {
 	return e.Cause
 }
 
+// ErrSessionOwnerGone is a playback session whose server does not answer, and
+// ErrNoSessionPeer means that the servers of a cluster have no private
+// connection to each other.
+var (
+	ErrSessionOwnerGone = errors.New("The server that plays this doesn't answer")
+	ErrNoSessionPeer    = errors.New("no private connection to the other servers")
+)
+
 var (
 	ErrNotFound              = errors.New("not found")
 	ErrNotAvailable          = errors.New("not available yet")      // no acceptable release exists
@@ -478,6 +496,16 @@ var (
 	ErrVideoTranscodingDisabled error = videoTranscodingDisabledError{}
 	ErrClientConversionRefused        = errors.New("client requested playback without conversion")
 )
+
+// ChannelSourceLimitError means that every copy of a title that is left is
+// above the bitrate limit of the channel's request. It comes with
+// ErrNotAvailable.
+type ChannelSourceLimitError struct {
+	// NeedsKbps is the limit that lets the smallest of them in, as a last resort.
+	NeedsKbps int
+}
+
+func (*ChannelSourceLimitError) Error() string { return "source exceeds channel delivery budget" }
 
 type videoTranscodingDisabledError struct{}
 
@@ -830,7 +858,10 @@ type ClientCaps struct {
 	OwnerPlayback         OwnerPlaybackCaps `json:"-"`
 	// Broadcast inputs are selected for the channel rendition, independently
 	// of viewer quality preferences. Exclusions last only for this airing.
-	BroadcastBitrateKbps  int      `json:"-"`
+	BroadcastBitrateKbps int `json:"-"`
+	// BroadcastLastResort also takes copies a channel otherwise never opens,
+	// a remux or one of unknown length: there is no other.
+	BroadcastLastResort   bool     `json:"-"`
 	BroadcastExclude      []string `json:"-"`
 	BroadcastReadyRelease string   `json:"-"`
 	// BroadcastPreloadSource prepares a larger channel source ahead of time,

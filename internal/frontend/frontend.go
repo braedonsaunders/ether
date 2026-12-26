@@ -524,8 +524,11 @@ type Host struct {
 	// Support is an owner-initiated, bounded capture; nil disables recording.
 	Support           *diagnostics.Recorder
 	ClientDiagnostics ClientDiagnostics
-	Experience        Experience
-	TitleNames        *TitleNameSearch
+	// KeepClientLog stores an uploaded client log and returns its file name.
+	// Nil keeps none; an error must not fail the upload.
+	KeepClientLog func(context.Context, ClientLog) (string, error)
+	Experience    Experience
+	TitleNames    *TitleNameSearch
 	// TitleDetails supplies optional plugin-owned detail sections on item pages.
 	TitleDetails       TitleDetailSource
 	ReleaseCalendar    ReleaseCalendar
@@ -544,9 +547,13 @@ type Host struct {
 	VirtualPaths       VirtualPaths
 	LibraryScanner     LibraryScanner
 	Sessions           Sessions
-	LastPlayedSource   LastPlayedSourceReader
-	SourceOffers       SourceOffers
-	VersionHandles     VersionHandles
+	// ForwardSession answers a request by the server of the cluster that holds
+	// the playback session with this ID. False without an error: nobody does, or
+	// it belongs to another frontend.
+	ForwardSession   func(http.ResponseWriter, *http.Request, string) (bool, error)
+	LastPlayedSource LastPlayedSourceReader
+	SourceOffers     SourceOffers
+	VersionHandles   VersionHandles
 	// Editions lists locally probed copies of one title. It is empty when the
 	// process has no local media manifest, and it must not search the network.
 	Editions Editions
@@ -671,11 +678,17 @@ type Host struct {
 	// PageFreshness invalidates cached browse bodies. Nil disables the cache.
 	// LineupPolicy returns the viewer's cached rules revision and whether
 	// catalogue changes can alter the policy's admission decisions.
-	LineupPolicy           func(viewerID int64) (revision int64, judged bool)
-	LineupBoundary         func(context.Context, time.Time) (time.Time, error)
-	BrowseBoundary         func(context.Context, time.Time) (time.Time, error)
-	ObserveLineupBuild     func(context.Context, func(context.Context) error) error
-	PageFreshness          func() PageFreshness
+	LineupPolicy       func(viewerID int64) (revision int64, judged bool)
+	LineupBoundary     func(context.Context, time.Time) (time.Time, error)
+	BrowseBoundary     func(context.Context, time.Time) (time.Time, error)
+	ObserveLineupBuild func(context.Context, func(context.Context) error) error
+	PageFreshness      func() PageFreshness
+	// StrictViewer reports a viewer with limits or rules of their own, for whom a
+	// change to a title can mean that they may no longer see it. Nil: unknown.
+	StrictViewer func(*Viewer) bool
+	// BeginPageBuild counts a page that is being built as a waiting client until
+	// done is called, also when its request has ended. Nil counts nothing.
+	BeginPageBuild         func() (done func())
 	RecommendationRevision func(viewerID int64) uint64
 	// CollectionRevision changes independently of the catalogue generation.
 	CollectionRevision func(context.Context) (string, error)
@@ -722,6 +735,10 @@ type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
 	LayoutSettings                                                                                                           uint64 // Saved layout changes, separate from generated row content.
 	Availability, EpisodeOrder, PlaybackPins                                                                                 uint64
+	// LibraryRights and AccountAccess are Libraries and Accounts without what
+	// says nothing about who may see what: other titles in a library, a new
+	// picture, another language.
+	LibraryRights, AccountAccess uint64
 }
 
 // VirtualPathGeneration selects the inputs shared by both virtual path indexes.

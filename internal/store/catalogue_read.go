@@ -41,7 +41,7 @@ type CatalogueReadGate struct {
 
 func NewCatalogueReadGate(primary, db *sql.DB) *CatalogueReadGate {
 	capacity := db.Stats().MaxOpenConnections
-	return &CatalogueReadGate{
+	g := &CatalogueReadGate{
 		db:                 db,
 		primary:            primary,
 		free:               capacity,
@@ -49,6 +49,10 @@ func NewCatalogueReadGate(primary, db *sql.DB) *CatalogueReadGate {
 		interactiveReserve: min(capacity-1, max(1, capacity/4)),
 		singleConnection:   capacity == 1,
 	}
+	if gate := gateOfDB(context.Background(), primary); gate != nil {
+		gate.clients.Store(g)
+	}
+	return g
 }
 
 func (g *CatalogueReadGate) Context(ctx context.Context) context.Context {

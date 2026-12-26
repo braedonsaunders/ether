@@ -71,6 +71,7 @@ type generation struct {
 	backgroundRequests   atomic.Int64
 	indexedMu            sync.Mutex
 	indexedHeader        []byte
+	preview              previewSpans
 	hevcCopyMu           sync.Mutex
 	hevcCopy             *hevcCopyView
 	zeroSeekCluster      int64
@@ -118,6 +119,7 @@ type generation struct {
 	admissionIndexExtended bool                       // guarded by mu; Android Matroska uses the shared longer window
 	admissionIndexDeadline time.Time                  // guarded by mu; shared by repeated admissions
 	readFailure            error                      // protected by mu; distinguishes transient failover from bad data
+	subtitleCooldown       atomic.Pointer[error]      // last provider cooldown seen while staging a scoped burn track
 	retryEpoch             uint64
 	retryPending           bool
 
@@ -462,6 +464,8 @@ type session struct {
 	stallContinues           int
 	requiresRemux            bool
 	directRestartAt          time.Duration
+	directRead               directRead
+	directAudio              *int // the track an app was given for the original file
 	directRestartBitrate     int
 	replacementRestartHeight int
 	directRestartReason      string

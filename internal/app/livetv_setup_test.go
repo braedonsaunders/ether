@@ -102,7 +102,7 @@ func TestOpenSetupLANTunesVirtualChannel(t *testing.T) {
 		if id != core.SetupOwnerID {
 			t.Fatalf("source principal %d", id)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("virtual source did not open")
 	}
 }

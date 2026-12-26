@@ -249,6 +249,19 @@ func (s *Service) plainPersistedMembers(row *specRow) bool {
 	return !row.lastBuilt.IsZero() && row.buildHash != "" && plainCollectionSpec(row.spec)
 }
 
+// persistedNativeMembers reports whether serving a collection reads only its
+// stored membership and native titles, so several collections can share those
+// reads. Limits, rotation, order and release mode are applied to each one
+// afterwards.
+func persistedNativeMembers(row *specRow) bool {
+	if row.lastBuilt.IsZero() || row.buildHash == "" || row.spec.Refresh == RefreshLive || rowNeedsPluginServing(row.spec) {
+		return false
+	}
+	_, dynamic := etherSource(row.spec)
+	_, facet := localFacetSpec(row.spec)
+	return !dynamic && !facet
+}
+
 func rowNeedsPluginServing(sp core.CollectionSpec) bool {
 	return isPluginMediaType(sp.MediaType) || specHasNonCatalogScopes(sp) || hasPluginHandPick(sp)
 }

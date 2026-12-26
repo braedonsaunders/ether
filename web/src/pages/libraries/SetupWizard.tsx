@@ -1,9 +1,9 @@
 import { Badge, Button, Select, toast } from "@braedonsaunders/appkit-ui";
 import { CheckCircle2, CircleAlert, CircleDashed, SkipForward } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown, { type Components } from "react-markdown";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, type To } from "react-router-dom";
 import { PairingCodeField, PairingRequests, useConnectApps } from "../../components/AdapterPairing";
 import { CopyButton } from "../../components/CopyButton";
 import { Drawer } from "../../components/Drawer";
@@ -21,49 +21,65 @@ import { SchemaField, type FieldDef } from "../settings/SchemaForm";
 import { SetupPairingPanel, useSetupPairing } from "./SetupPairing";
 import { librariesApi, type PluginSetup, type SetupStep } from "./api";
 
-const setupCopyComponents: Components = {
-  a: ({ href, title, children }) => {
-    let url: URL | undefined;
-    try {
-      if (href) url = new URL(href, window.location.href);
-    } catch {
-      // Leave malformed links to the browser.
+/** How a link in the setup copy goes to another console page. */
+const SetupLeave = createContext<((to: To) => void) | null>(null);
+
+const SetupLink: Components["a"] = ({ href, title, children }) => {
+  const leave = useContext(SetupLeave);
+  let url: URL | undefined;
+  try {
+    if (href) url = new URL(href, window.location.href);
+  } catch {
+    // Leave malformed links to the browser.
+  }
+  if (url?.origin === window.location.origin) {
+    const { pathname, search, hash } = url;
+    const route = pathname.slice("/ether".length) || "/";
+    if (
+      (pathname === "/ether" || pathname.startsWith("/ether/")) &&
+      !route.startsWith("//") &&
+      route !== "/api" &&
+      !route.startsWith("/api/")
+    ) {
+      const to = { pathname: route, search, hash };
+      return (
+        <Link
+          to={to}
+          title={title}
+          onClick={(event) => {
+            // A click for a new tab or window keeps this page open.
+            if (!leave || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            leave(to);
+          }}
+        >
+          {children}
+        </Link>
+      );
     }
-    if (url?.origin === window.location.origin) {
-      const { pathname, search, hash } = url;
-      const route = pathname.slice("/ether".length) || "/";
-      if (
-        (pathname === "/ether" || pathname.startsWith("/ether/")) &&
-        !route.startsWith("//") &&
-        route !== "/api" &&
-        !route.startsWith("/api/")
-      ) {
-        return (
-          <Link to={{ pathname: route, search, hash }} title={title}>
-            {children}
-          </Link>
-        );
-      }
-    }
-    return (
-      <a href={href} title={title}>
-        {children}
-      </a>
-    );
-  },
+  }
+  return (
+    <a href={href} title={title}>
+      {children}
+    </a>
+  );
 };
 
-function SetupCopy({ copy }: { copy: string }) {
+const setupCopyComponents: Components = { a: SetupLink };
+
+function SetupCopy({ copy, onLeave }: { copy: string; onLeave: (to: To) => void }) {
   return (
     <div className="space-y-2 break-words text-sm text-fg-muted [&_a]:underline">
-      <ReactMarkdown
-        skipHtml
-        allowedElements={["p", "a"]}
-        unwrapDisallowed
-        components={setupCopyComponents}
-      >
-        {copy}
-      </ReactMarkdown>
+      <SetupLeave.Provider value={onLeave}>
+        <ReactMarkdown
+          skipHtml
+          allowedElements={["p", "a"]}
+          unwrapDisallowed
+          components={setupCopyComponents}
+        >
+          {copy}
+        </ReactMarkdown>
+      </SetupLeave.Provider>
     </div>
   );
 }
@@ -251,6 +267,17 @@ function SetupSteps({
     return !Object.keys(saved.fieldErrors ?? {}).length;
   }
 
+  // Another page closes the wizard, so save the step's fields first.
+  function leave(to: To) {
+    if (!stepFields.some((key) => values[key] !== data.settings[key])) {
+      navigate(to);
+      return;
+    }
+    void run(async () => {
+      if (await saveFields()) navigate(to);
+    });
+  }
+
   async function check(signal?: AbortSignal) {
     if (!step) return;
     const result = await librariesApi.testSetupStep(data.pluginId, step.key, signal);
@@ -326,7 +353,7 @@ function SetupSteps({
 
   return (
     <div className="flex flex-col gap-4">
-      {data.intro ? <SetupCopy copy={data.intro} /> : null}
+      {data.intro ? <SetupCopy copy={data.intro} onLeave={leave} /> : null}
       <ol aria-label={t("Setup progress")} className="flex flex-col gap-1.5">
         {data.steps.map((s, i) => (
           <li key={s.key}>
@@ -361,7 +388,7 @@ function SetupSteps({
       {step ? (
         <section aria-labelledby={`${stepLabelId}-${active}`} className="flex flex-col gap-3">
           {step.body ? (
-            <SetupCopy copy={step.body} />
+            <SetupCopy copy={step.body} onLeave={leave} />
           ) : step.hint ? (
             <p className="text-sm text-fg-muted">{step.hint}</p>
           ) : null}
@@ -459,7 +486,7 @@ function SetupSteps({
               {stepDetail}
             </p>
           ) : null}
-          {finished && data.closing ? <SetupCopy copy={data.closing} /> : null}
+          {finished && data.closing ? <SetupCopy copy={data.closing} onLeave={leave} /> : null}
         </section>
       ) : null}
       {step?.pairing && footer

@@ -204,8 +204,9 @@ func (b *Broker) WarmDetail(ctx context.Context, req frontend.PlanRequest) bool 
 	if lookup == nil {
 		lookup = b.deps.Lookup
 	}
-	title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), v, req.Device, req.Item)
-	if err != nil || title == nil || title.Key != req.Item || (title.Type != core.TypeMovie && title.Type != core.TypeEpisode) || b.titleUnreleased(ctx, title) {
+	appCtx := core.WithLiveApp(ctx, string(req.Protocol))
+	title, err := lookup(appCtx, v, req.Device, req.Item)
+	if err != nil || title == nil || title.Key != req.Item || (title.Type != core.TypeMovie && title.Type != core.TypeEpisode) || b.titleUnreleased(ctx, title) || b.startAllowed(appCtx, v, title) != nil {
 		return false
 	}
 	if req.Intent.DeclaredCaps {

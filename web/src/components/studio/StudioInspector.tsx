@@ -1,7 +1,7 @@
 import { useRef, type ReactNode } from "react";
-import { Input } from "@braedonsaunders/appkit-ui";
 import { ChevronDown } from "lucide-react";
 import { t } from "../../i18n";
+import { NumberInput } from "../fields";
 
 export function InspectorSection(p: {
   title: string;
@@ -87,21 +87,17 @@ export function ScrubNumber(p: {
       >
         {p.label}
       </span>
-      <Input
+      <NumberInput
         className="h-6 w-full min-w-[3.2ch] flex-1 border-0 bg-transparent px-0.5 text-right text-xs tabular-nums shadow-none [appearance:textfield] focus:ring-0 max-sm:h-8 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-        type="number"
         min={p.min}
         max={p.max}
         step={step}
         disabled={p.disabled}
         aria-label={p.ariaLabel ?? p.label}
         value={Number.isFinite(p.value) ? Number(p.value.toFixed(2)) : 0}
-        onChange={(e) => {
-          const parsed = Number(e.target.value);
-          if (Number.isFinite(parsed)) {
-            const next = clamp(parsed);
-            if (next !== p.value) p.onChange(next);
-          }
+        onChange={(n) => {
+          const next = clamp(n);
+          if (next !== p.value) p.onChange(next);
         }}
       />
       {p.unit ? <span className="shrink-0 text-[10px] text-fg-muted">{p.unit}</span> : null}

@@ -519,6 +519,10 @@ under **Viewers › People** after signing in. A viewer's page has the tabs
 content and playback limits. To cap one viewer's quality, add a rule under
 **Releases › Rules**. Each viewer keeps their own history and recommendations.
 
+If you limit a share to a label in Plex, that person sees only titles that carry
+the label in Ether. When no title has it, the share is empty: give the titles the
+label, or take the limit off.
+
 Use **Viewers › Security** to review or clear active sign-in lockouts.
 
 ## Libraries, catalogue and Home
@@ -757,6 +761,26 @@ their own rows in Vela. Their row settings show what those rows contain.
 
 More ready-made rows for films and shows are under **Collections › Templates**.
 
+### Show upcoming sports and events on Home
+
+The **Upcoming events** row lists games, fights and other events that have not
+started, soonest first. It shows in Plex, Jellyfin, Emby, Vela and Silo apps.
+Live TV does not have to be on.
+
+1. In **Plugins**, install one that lists live events, such as **Sports**, and
+   turn on the leagues you follow in its settings.
+2. In **Home Screens**, add **Upcoming events** and choose **Days ahead** (up
+   to 14). To shorten the row, enter **Leagues** by name or short name (for
+   example `NFL, UFC`), or turn on **Favourite teams only**.
+3. Choose **Save** and reload your app.
+
+Each card opens a details page with the start time, venue and broadcasters. It
+cannot be played. In Plex the card's name starts with the time, and in
+Jellyfin, Emby and Silo the poster shows it, both in the server's time zone.
+Vela shows it in the time zone of your device. Ether reads the schedule in the background, so the row can take a
+minute to appear the first time. It is hidden when nothing is coming up, and
+from viewers with a content rating limit, because events carry no rating.
+
 ### Put your watchlist on Home
 
 1. Add wanted titles to your Plex Watchlist.
@@ -973,6 +997,12 @@ file under these names:
 Preview thumbnails appear while a title plays and fill in as playback
 progresses.
 
+If a Plex Media Server that uses the same local files has already made
+thumbnails, Ether can show those instead. Give Ether read-only access to the
+server's **Media** folder, then enter its path under **Playback › Streams &
+transcoding › More options › Plex thumbnail folder**. Files without a match and
+streamed titles keep using Ether's own thumbnails.
+
 ## Pre-rolls
 
 A pre-roll is a short video of your own, such as a cinema sting or a seasonal
@@ -1034,7 +1064,9 @@ Manual subtitle choices and subtitles-off settings take precedence.
   Choosing a result downloads it, adds it to the title for every viewer and
   selects it for you.
 - OpenSubtitles downloads count toward its daily quota. Ether limits automatic
-  downloads to one per viewer, title and language.
+  downloads to one per viewer, title and language. When a service refuses a
+  download, for example because its daily limit is used up, Ether tries again
+  the next time you play the title, at least six hours later.
 - Napisy24 and NapiProjekt supply Polish subtitles. Both are off by default
   and work without an account. Napisy24 searches by title and lists the
   available releases. NapiProjekt searches by file fingerprint. For a stream,
@@ -1387,6 +1419,43 @@ for On Air channels). To change many channels at once, select them and choose
 Disabling a channel still removes it everywhere, and viewer access restrictions
 apply in every app. M3U and Xtream exports retain the imported channel groups.
 
+### Channels from your own library
+
+A channel you make from your own library or collections uses the real length of
+each film or episode, so the next programme follows without a long gap. Channels
+with blocks or fixed times keep the listed lengths. Commercials you have added
+play between the programmes.
+
+When a film on the channel stops, its last picture stays for ten seconds, and
+then the screen says **Reconnecting…** until it goes on.
+
+**How good the picture is.** There is nothing to set. When Ether is installed or
+updated, it measures once, in the background, how fast the server can make
+channel video, and keeps the result. It measures again when the server gets more
+processor cores. A channel picks its picture when it starts.
+
+| Your server | What the channel is sent in |
+| --- | --- |
+| No graphics hardware | 720p, or 1080p when the processor is fast enough and there is still room to convert films |
+| Graphics hardware that can encode video | 1080p |
+| A server that also passes the 4K check | 4K for viewers whose app can play it, 1080p for everyone else |
+
+For 4K, the first person to tune in needs an app that plays it, at least four
+videos must be allowed to convert at once, and there must be enough free memory:
+about 16 GB in the server, or a container with at least 10 GB. If the server is
+busy, or 4K fails while the channel is on, the channel goes on at 1080p. After two
+failures in a short time, new channels start at 1080p for an hour, and
+**Problems** says so.
+
+**Playback › Streams & transcoding › Simultaneous transcodes** limits how many
+videos are converted at once. **Automatic** takes the number from the same
+measurement and uses 2 until there is a result.
+
+If Ether keeps its files on a slow hard disk and channels sometimes fail to
+start, put the **Temporary folder** in the same settings on a faster disk.
+
+IPTV channels keep the provider's picture. See **Stream stability** above.
+
 ### Your groups and matching rules
 
 In **Live TV › Channels**, choose **Import provider groups…** from **+ New**
@@ -1429,6 +1498,14 @@ The drawer previews the matching channel count and sample channels live as you
 type and flags invalid patterns before you save. Matched channels inherit the
 group's **Show in apps** and unrated content-rating settings automatically,
 including channels a provider adds on a later refresh.
+
+### Channel logos from your own network
+
+Ether loads a channel logo from the internet or from the channel's own source.
+If your logos are on another device in your network, such as a NAS or a Forgejo
+server, enter its address and port in the Live TV settings, in
+**Local addresses for channel logos**, for example `192.168.1.70:3000`. Only channel
+logos may load from there, and only from the addresses you enter.
 
 ### Channel logos on Apple TV
 
@@ -1496,9 +1573,10 @@ To report an issue, use **Problems › Logs › Download logs**. It saves this s
 files (oldest first) as one text file with its version and platform. Ether
 removes tokens, passwords, API keys, URL credentials, `Authorization` and cookie
 headers from every log line as it is written, and again in the download.
-Settings, the credential key and the database are never included. Skim the file
-before sharing it: the scrubbing recognises credentials by name and position,
-not every possible secret.
+Settings, the credential key and the database are never included. Crash reports
+sent by Jellyfin apps are separate `clientlog-*.log` files in the `logs` folder
+of Ether's data directory. Skim the file before sharing it: the scrubbing
+recognises credentials by name and position, not every possible secret.
 
 ## Owner sign-in and playback access
 
@@ -1648,6 +1726,10 @@ limit, Ether stays just below it. Otherwise Ether adds connections back one at a
 time while requests succeed. A refusal right after Ether closed a connection is
 not treated as a limit: the server is still releasing the old connection. There
 is nothing to configure.
+
+When a debrid service asks Ether to slow down and there is no other copy, the
+film waits for up to about 25 seconds and then goes on. If the service refuses
+for longer, the film stops.
 
 Ether tries other providers before changing a release. Copy-only HLS or DASH
 can restart on another release at the current media time. Direct-play MKV and MP4
@@ -1812,7 +1894,9 @@ only updates the draft until you review and save.
 - **Retention & warming:** Demand mode evicts the oldest unprotected segments;
   adaptive mode gives repeat watches extra retention credit. Detail-page opening
   windows, resume windows and next-episode warming are independently
-  configurable and always yield priority to active streams.
+  configurable and always yield priority to active streams. For the opening
+  window, **Automatic** fetches about 25 seconds of each title; a fixed size is
+  used as you set it, which can be less than that for a large film.
 - **Free-space floor:** Whatever the budget, the cache keeps at least 10 GiB or
   5% of its volume free (whichever is smaller), evicting the oldest unprotected
   segments when other files fill the disk. Segments of active streams and
@@ -1887,6 +1971,10 @@ language model when the host provides `ETHER_AI_BASE_URL` and `ETHER_AI_MODEL`
 instance. You remain in control: turning the language model off, choosing your
 own provider or clearing the settings overrides the default and persists across
 restarts and backup restores.
+
+Answers are as long as the model allows. To keep the answers of a paid model
+short, set **Token limit per answer** under **More options**. The model's
+thinking counts towards it.
 
 ## Add a title by hand
 
@@ -2225,9 +2313,11 @@ A library's **Rules** tab controls which titles Ether exposes to your apps.
 Add ordered rules that show or hide titles, choose movies, TV, or both, and
 combine conditions with **All** or **Any**. The first matching rule wins, and
 **Everything else** sets what no rule matches. A hidden title leaves browsing,
-search, recommendations and collections. To keep titles out of
-browsing without hiding them from search, set a hide rule to **Hide from
-browsing only**: matching titles leave library browsing, Home and hub rows,
+search, recommendations and collections, and no app can start it. What Vela is
+playing when you add the rule plays on, and so does a stream link that is open;
+an app that asks Ether again for each part of a file can stop there. To keep
+titles out of browsing without hiding them from search, set a hide rule to
+**Hide from browsing only**: matching titles leave library browsing, Home and hub rows,
 recommendations, New Releases, Trending and catalogue collections, but anyone
 can still search for them, open them and play them. For example, **Hide ·
 Country is not United States · Browsing only** keeps discovery to US titles

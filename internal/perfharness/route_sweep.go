@@ -819,8 +819,10 @@ func CompareRouteSweep(w io.Writer, small, large SweepResults) []SweepFailure {
 	return failures
 }
 
-// CompareRouteSweepForCI retains work-budget violations as diagnostic evidence.
-// Coverage, HTTP outcomes, response contracts and elapsed response time still gate CI.
+// CompareRouteSweepForCI retains work-budget violations and slow responses as
+// diagnostic evidence: a shared runner can take three times as long for the same
+// work. Coverage, HTTP outcomes, response contracts and a warm page that takes
+// more than sweepStuckLimit still gate CI.
 func CompareRouteSweepForCI(w io.Writer, small, large SweepResults) (failures, diagnostics []SweepFailure) {
 	return compareRouteSweep(w, small, large, true)
 }
@@ -882,8 +884,10 @@ func compareRouteSweep(w io.Writer, small, large SweepResults, reportWork bool) 
 				if scale.sample.Issue == "" && !sweepHasResponse(scale.sample) {
 					issues = append(issues, fmt.Sprintf("%s: request failed (HTTP %d)", scale.name, scale.sample.Status))
 				}
-				if key.Phase == "warm" && scale.sample.warmResponseTime() > sweepWarmLimit {
-					issues = append(issues, scale.name+" "+sweepTimeVerdict)
+				if took := scale.sample.warmResponseTime(); key.Phase == "warm" && took > sweepStuckLimit {
+					issues = append(issues, scale.name+" "+sweepStuckVerdict)
+				} else if key.Phase == "warm" && took > sweepWarmLimit {
+					*work = append(*work, scale.name+" "+sweepTimeVerdict)
 				}
 				if budget := sweepClientBudget(key, scale.sample); budget != "" {
 					*work = append(*work, scale.name+": "+budget)

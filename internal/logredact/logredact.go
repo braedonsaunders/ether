@@ -88,12 +88,23 @@ var (
 	// "name": "value" in JSON.
 	jsonImageTags = regexp.MustCompile(`(?i)("(?:ImageTags|BackdropImageTags)"\s*:\s*)(?:\{[^}]*\}|\[[^]]*\])`)
 	jsonField     = regexp.MustCompile(`("([^"\\]{1,64})"\s*:\s*)"((?:[^"\\]|\\.)*)"`)
+	// The same field where %q or JSON has escaped its quotes, and with its value
+	// in a list, as in a dump of request headers.
+	nestedField = regexp.MustCompile(`(\\*"([^"\\]{1,64})\\*"\s*:\s*(?:\[\]string\{|\[)?\s*\\*")([^"\\]+)(\\*")`)
 	// Header lines and Go's map[Name:[value]] dumps: cookies to the end of
 	// the line, token headers and Authorization (in its canonical spelling,
-	// so prose such as "authorization: failed" is left alone) one value.
+	// so prose such as "authorization: failed" is left alone) one value. An
+	// Authorization value can start with a quoted token: MediaBrowser Token="…".
+	// Quoted values exclude JSON punctuation, so that a message ending in
+	// Token= cannot take in the structure after its closing quote.
 	cookie      = regexp.MustCompile(`(?i)\b(cookie|set-cookie)(\s*:\s*\[?|:\[)([^\]\r\n]+)`)
-	tokenHeader = regexp.MustCompile(`(?i)\b(x-plex-token|x-ether-admin-token|x-ether-recovery-token|x-ether-stream-token|x-ether-read-token|x-ether-resolve-token|x-ether-viewer-token|x-ether-delivery-token|x-ether-plugin-credential|x-ether-backup-password|x-ether-pick|x-emby-token|x-mediabrowser-token|x-room-token|x-api-key|api-key|client-key)(\s*:\s*\[?|:\[)([^\s\],;"]+)`)
-	authHeader  = regexp.MustCompile(`\b(Authorization|Proxy-Authorization)(: ?\[?|:\[)((?:[A-Za-z]+ )?[^\s\],;"]+)`)
+	tokenHeader = regexp.MustCompile(`(?i)\b(x-plex-token|x-ether-admin-token|x-ether-recovery-token|x-ether-stream-token|x-ether-read-token|x-ether-resolve-token|x-ether-viewer-token|x-ether-delivery-token|x-ether-plugin-credential|x-ether-backup-password|x-ether-pick|x-emby-token|x-mediabrowser-token|x-room-token|x-api-key|api-key|client-key)(\s*:\s*\[?|:\[)(\\*"[^\s,;:"\[\]{}]+"|[^\s\],;"]+)`)
+	authHeader  = regexp.MustCompile(`\b(Authorization|Proxy-Authorization)(: ?\[?|:\[)((?:[A-Za-z]+ )?(?:(?i:token)=\\*"[^\s,;:"\[\]{}]+"?|[^\s\],;"]+))`)
+	// Token=\"…\" where %q or JSON has escaped the quotes of a header.
+	escapedToken = regexp.MustCompile(`(?i)\b(token)(=)(\\+"[^\s,;:"\[\]{}]+")`)
+	// accessToken: value in YAML-like text and %+v dumps. It runs last, so it
+	// never hides the start of a credential from the other patterns.
+	accessToken = regexp.MustCompile(`(?i)\b(access[-_]?token)((?:\\+")?\s*:\s*\[?)((?:(?:bearer|basic)\s+)?(?:\\*"[^\s,;"]+"|(?:\[redacted\]|[^\s\],;"\\}])+))`)
 	// scheme://user:password@host
 	userinfo = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*):([^@/\s]+)@`)
 	// Bearer/Basic credentials wherever they appear.
@@ -142,6 +153,7 @@ func stringDepth(s string, depth int) string {
 	s = maskValue(cookie, s)
 	s = maskValue(tokenHeader, s)
 	s = maskValue(authHeader, s)
+	s = maskValue(escapedToken, s)
 	s = replaceIf(scheme, s, "${1} "+Mask)
 	s = replaceIf(userinfo, s, "${1}:"+Mask+"@")
 	s = replaceIf(own, s, "ether-${1}-"+Mask)
@@ -174,7 +186,14 @@ func stringDepth(s string, depth int) string {
 		}
 		return sub[1] + `"` + Mask + `"`
 	})
-	return s
+	s = replaceFuncIf(nestedField, s, func(m string) string {
+		sub := nestedField.FindStringSubmatch(m)
+		if !Sensitive(sub[2]) {
+			return m
+		}
+		return sub[1] + Mask + sub[4]
+	})
+	return maskValue(accessToken, s)
 }
 
 // These short names also label ordinary log fields. Scrub them in queries.
@@ -253,7 +272,7 @@ func maskValue(re *regexp.Regexp, s string) string {
 
 // masked reports whether v is already (the start of) a Mask.
 func masked(v string) bool {
-	v = strings.Trim(v, `"'`)
+	v = strings.Trim(v, `"'\`)
 	return v == Mask || v == strings.TrimSuffix(Mask, "]") || v == strings.Trim(Mask, "[]")
 }
 

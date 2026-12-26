@@ -69,7 +69,12 @@ type recheckRun struct {
 
 func newRecheckRun(t *testing.T) *recheckRun {
 	t.Helper()
-	run := &recheckRun{t: t, db: store.OpenTest(t), v: &recheckVerifier{answers: map[string]error{}}, scope: "S2",
+	return newRecheckRunOn(t, store.OpenTest(t))
+}
+
+func newRecheckRunOn(t *testing.T, db *sql.DB) *recheckRun {
+	t.Helper()
+	run := &recheckRun{t: t, db: db, v: &recheckVerifier{answers: map[string]error{}}, scope: "S2",
 		now: time.Unix(1_800_000_000, 0), keys: map[string]Key{}}
 	lib, err := Open(t.Context(), Options{Dir: t.TempDir(), DB: run.db, Now: func() time.Time { return run.now }})
 	if err != nil {

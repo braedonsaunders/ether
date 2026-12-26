@@ -543,6 +543,15 @@ func drawTitleBlock(dst *image.RGBA, title, subtitle string, accent color.RGBA, 
 			sub := strings.ToUpper(subtitle)
 			track := subSize * 0.18
 			sw := measureTracked(sf, sub, track)
+			if sw > maxW {
+				// Small posters keep a minimum text size, which a long line
+				// such as an event's league and time does not fit.
+				if fitted := face(med, subSize*maxW/sw); fitted != nil {
+					defer fitted.Close()
+					sf, track = fitted, track*maxW/sw
+					sw = measureTracked(sf, sub, track)
+				}
+			}
 			sy := y - gapSub + subSize*0.2
 			light := shade(accent, 1.9)
 			drawTracked(dst, sf, sub, (w-sw)/2, sy, track, color.RGBA{light.R, light.G, light.B, 235})

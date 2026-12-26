@@ -95,6 +95,9 @@ type Service struct {
 	o Options
 
 	fetchFlight flight.Group[markerCacheKey, []Marker]
+	// unansweredUntil (Unix nanoseconds) ends the time in which no viewer
+	// waits for the marker service.
+	unansweredUntil atomic.Int64
 
 	warmMu     sync.Mutex
 	warming    map[markerWarmKey]chan struct{}
@@ -181,6 +184,16 @@ func (s *Service) logOnce(level slog.Level, key core.RatingKey, reason, msg stri
 // caller's request path. Concurrent requests for the same (key, duration) share
 // one fetch, and total in-flight background warms are bounded.
 func (s *Service) Warm(key core.RatingKey, info core.MediaInfo) <-chan struct{} {
+	return s.warmRemote(key, info, false)
+}
+
+// WarmForViewer is Warm for a start or an opened page. It never finds the
+// places taken by background warms.
+func (s *Service) WarmForViewer(key core.RatingKey, info core.MediaInfo) <-chan struct{} {
+	return s.warmRemote(key, info, true)
+}
+
+func (s *Service) warmRemote(key core.RatingKey, info core.MediaInfo, viewer bool) <-chan struct{} {
 	if s == nil || info.UnmappedEpisodeTimeline || info.Estimated || info.Duration <= 0 || (key.Kind() != core.KindEpisode && key.Kind() != core.KindMovie) {
 		return completedWarm()
 	}
@@ -188,8 +201,17 @@ func (s *Service) Warm(key core.RatingKey, info core.MediaInfo) <-chan struct{} 
 	if !enabled {
 		return completedWarm()
 	}
+	if viewer {
+		// A background warm of the same file is joined in fetchFlight.
+		return s.warm(key, info.Duration, viewerWarm, func(ctx context.Context) {
+			_, _ = s.introDBMarkers(ctx, key, info, introDBTargetForKey(key))
+		})
+	}
 	return s.warmIntroDB(key, info, introDBTargetForKey(key))
 }
+
+// viewerWarm is the source name of warms a viewer caused.
+const viewerWarm = "viewer"
 
 func (s *Service) warmIntroDB(key core.RatingKey, info core.MediaInfo, target introDBTarget) <-chan struct{} {
 	return s.warm(key, info.Duration, "theintrodb", func(ctx context.Context) {
@@ -223,7 +245,7 @@ func (s *Service) warm(key core.RatingKey, duration time.Duration, source string
 			active++
 		}
 	}
-	if active >= maxConcurrentWarms {
+	if active >= maxConcurrentWarms && source != viewerWarm {
 		s.warmMu.Unlock()
 		s.logOnce(slog.LevelDebug, key, "warm-busy", "marker warm skipped: concurrency limit reached", "key", key, "duration_ms", ck.runtimeMS, "source", source)
 		return completedWarm()
@@ -502,6 +524,42 @@ func (s *Service) Markers(ctx context.Context, key core.RatingKey, info core.Med
 	return s.reduceMarkers(ctx, key, info, remote, err)
 }
 
+// playbackMarkerWait is how long a start or a page may wait for markers that
+// are not stored yet. unansweredPause is how long nobody waits after that ran
+// out or a fetch failed.
+const (
+	playbackMarkerWait = 300 * time.Millisecond
+	unansweredPause    = 5 * time.Minute
+)
+
+// PlaybackMarkers is Markers for a viewer who waits for a start or a page: a
+// slow marker service never holds either up. The fetch goes on in the
+// background, and its answer is stored for the next request.
+func (s *Service) PlaybackMarkers(ctx context.Context, key core.RatingKey, info core.MediaInfo) ([]Marker, error) {
+	if s.o.DB == nil {
+		return s.Markers(ctx, key, info) // nothing keeps a background answer
+	}
+	if _, stored, err := s.cached(ctx, key, info.Duration); stored && err == nil {
+		return s.CachedMarkers(ctx, key, info)
+	}
+	fetched := s.WarmForViewer(key, info)
+	if s.o.Now().UnixNano() >= s.unansweredUntil.Load() {
+		timer := time.NewTimer(playbackMarkerWait)
+		defer timer.Stop()
+		select {
+		case <-fetched:
+		case <-ctx.Done():
+		case <-timer.C:
+			s.noteUnanswered()
+		}
+	}
+	return s.CachedMarkers(ctx, key, info)
+}
+
+func (s *Service) noteUnanswered() {
+	s.unansweredUntil.Store(s.o.Now().Add(unansweredPause).UnixNano())
+}
+
 // CachedMarkers uses chapters and locally cached ranges only. It never fetches
 // or aligns remote markers, making it safe for non-resolving detail pages.
 func (s *Service) CachedMarkers(ctx context.Context, key core.RatingKey, info core.MediaInfo) ([]Marker, error) {
@@ -564,6 +622,7 @@ func (s *Service) introDBMarkers(ctx context.Context, key core.RatingKey, info c
 		fetched, refDuration, ferr := s.fetch(fctx, target, info.Duration, apiKey)
 		fetched = s.shiftToPlayed(fctx, key, fetched, refDuration, info.Duration)
 		if ferr != nil {
+			s.noteUnanswered()
 			s.logOnce(slog.LevelInfo, key, "theintrodb-err", "theintrodb marker fetch failed", "key", key, "tmdb_id", key.TMDB(), "duration_ms", ck.runtimeMS, "err", ferr)
 			if len(fetched) == 0 {
 				return previous, ferr

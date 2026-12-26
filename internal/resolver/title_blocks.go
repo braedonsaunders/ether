@@ -1,13 +1,19 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 func init() {
@@ -15,32 +21,108 @@ func init() {
 		rating_key INTEGER NOT NULL, release_id TEXT NOT NULL, name TEXT NOT NULL,
 		PRIMARY KEY (rating_key, release_id)
 	);`)
+	store.Register("resolver", 29, `ALTER TABLE resolver_title_blocks ADD COLUMN content_key TEXT NOT NULL DEFAULT '';`)
 }
 
-func (s *Service) titleReleaseBlocked(key core.RatingKey, id string) bool {
+// titleBlock is an owner's block of one release for one title. torrent is the
+// release's torrent when it was blocked (torrentKeyOf), empty for a release
+// without a known hash and in blocks from before it was stored.
+type titleBlock struct {
+	name, torrent string
+}
+
+// torrentKeyOf names a release's torrent as the library does, "" when neither
+// its hash nor the library's own ID for it is known.
+func torrentKeyOf(r core.Release) string {
+	if hash := r.TorrentInfoHash(); hash != "" {
+		return string(vault.TorrentKey(hash))
+	}
+	id := r.ID
+	if r.Target != nil && r.Target.PackID != "" {
+		id = r.Target.PackID
+	}
+	if key, ok := strings.CutPrefix(id, "vault-"); ok && strings.HasPrefix(key, "bt:") {
+		return key
+	}
+	return ""
+}
+
+func (s *Service) titleReleaseBlocked(key core.RatingKey, rel core.Release) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.titleBlocks[key][id]
-	return ok
+	return s.titleReleaseBlockedLocked(key, rel)
+}
+
+func (s *Service) titleReleaseBlockedLocked(key core.RatingKey, rel core.Release) bool {
+	return len(titleBlocksOf(s.titleBlocks[key], rel)) > 0
+}
+
+// titleBlocksOf returns the release IDs of a title's blocks that rel falls
+// under: the one of its ID and those of its torrent.
+func titleBlocksOf(blocks map[string]titleBlock, rel core.Release) (ids []string) {
+	if len(blocks) == 0 {
+		return nil
+	}
+	torrent := torrentKeyOf(rel)
+	for id, b := range blocks {
+		if id == rel.ID || torrent != "" && b.torrent == torrent {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// titleReleaseTorrent finds the torrent of the release that has id among a
+// title's: in the title's stored search results, its pin, then recent
+// searches. The first that has a hash counts; "" when none does.
+func (s *Service) titleReleaseTorrent(ctx context.Context, key core.RatingKey, id string) (string, error) {
+	if torrent := torrentKeyOf(core.Release{ID: id}); torrent != "" {
+		return torrent, nil
+	}
+	if s.db != nil {
+		var data string
+		var stored core.Release
+		err := s.db.QueryRowContext(ctx, `SELECT release_json FROM resolver_release_set WHERE rating_key=? AND member=?`, int64(key), id).Scan(&data)
+		if err == nil {
+			err = json.Unmarshal([]byte(data), &stored)
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if torrent := torrentKeyOf(stored); torrent != "" {
+			return torrent, nil
+		}
+	}
+	if pin, ok := s.PinFor(key); ok && pin.Release.ID == id {
+		if torrent := torrentKeyOf(pin.Release); torrent != "" {
+			return torrent, nil
+		}
+	}
+	rel, _ := s.LookupRelease(id)
+	return torrentKeyOf(rel), nil
 }
 
 func (s *Service) loadTitleBlocks(ctx context.Context) {
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,release_id,name FROM resolver_title_blocks`)
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,release_id,name,content_key FROM resolver_title_blocks`)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
-	blocks := make(map[core.RatingKey]map[string]string)
+	blocks := make(map[core.RatingKey]map[string]titleBlock)
 	for rows.Next() {
 		var key core.RatingKey
-		var id, name string
-		if rows.Scan(&key, &id, &name) != nil {
+		var id string
+		var b titleBlock
+		if rows.Scan(&key, &id, &b.name, &b.torrent) != nil {
 			return
 		}
-		if blocks[key] == nil {
-			blocks[key] = make(map[string]string)
+		if b.torrent == "" {
+			b.torrent = torrentKeyOf(core.Release{ID: id})
 		}
-		blocks[key][id] = name
+		if blocks[key] == nil {
+			blocks[key] = make(map[string]titleBlock)
+		}
+		blocks[key][id] = b
 	}
 	if rows.Err() == nil {
 		s.mu.Lock()
@@ -49,52 +131,109 @@ func (s *Service) loadTitleBlocks(ctx context.Context) {
 	}
 }
 
+// setTitleBlock blocks a release for a title, or lifts the title's blocks of
+// it (liftTitleBlock).
 func (s *Service) setTitleBlock(ctx context.Context, title *core.Title, id, name string, blocked bool, switchNodes []string) error {
 	key := title.Key
-	if s.db != nil {
-		var err error
-		if blocked {
-			err = s.persistTitleBlock(ctx, key, id, name, switchNodes)
-		} else {
-			_, err = s.db.ExecContext(ctx, `DELETE FROM resolver_title_blocks WHERE rating_key=? AND release_id=?`, int64(key), id)
+	torrent, err := s.titleReleaseTorrent(ctx, key, id)
+	if err != nil {
+		return err
+	}
+	if !blocked {
+		if err := s.liftTitleBlock(ctx, key, id, torrent); err != nil {
+			return err
 		}
+	} else {
+		block := titleBlock{name: name, torrent: torrent}
+		if s.db != nil {
+			if err := s.persistTitleBlock(ctx, key, id, block, switchNodes); err != nil {
+				return err
+			}
+		}
+		s.mu.Lock()
+		if s.titleBlocks == nil {
+			s.titleBlocks = make(map[core.RatingKey]map[string]titleBlock)
+		}
+		if s.titleBlocks[key] == nil {
+			s.titleBlocks[key] = make(map[string]titleBlock)
+		}
+		if old, ok := s.titleBlocks[key][id]; ok {
+			block = titleBlock{name: old.name, torrent: cmp.Or(torrent, old.torrent)}
+		}
+		s.titleBlocks[key][id] = block
+		s.mu.Unlock()
+	}
+	s.notify("title-blocks")
+	return s.Forget(ctx, title)
+}
+
+// liftTitleBlock removes a title's block of id and its blocks of the same
+// torrent: the one stored with the block of id, or else the release's own.
+// ErrUnknownRelease when that finds nothing, no torrent is known to look for,
+// and the title has other blocks: one of them can be meant.
+func (s *Service) liftTitleBlock(ctx context.Context, key core.RatingKey, id, torrent string) error {
+	lifted := false
+	if s.db != nil {
+		var own string
+		err := s.db.QueryRowContext(ctx, `SELECT content_key FROM resolver_title_blocks WHERE rating_key=? AND release_id=?`, int64(key), id).Scan(&own)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		torrent = cmp.Or(own, torrent)
+		where, args := `release_id=?`, []any{int64(key), id}
+		if torrent != "" {
+			// The library's row blocked before the torrent was stored has only its ID.
+			where += ` OR content_key=? OR release_id=?`
+			args = append(args, torrent, "vault-"+torrent)
+		}
+		res, err := s.db.ExecContext(ctx, `DELETE FROM resolver_title_blocks WHERE rating_key=? AND (`+where+`)`, args...)
 		if err != nil {
 			return err
 		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		lifted = n > 0
 	}
 	s.mu.Lock()
-	if blocked {
-		if s.titleBlocks == nil {
-			s.titleBlocks = make(map[core.RatingKey]map[string]string)
-		}
-		if s.titleBlocks[key] == nil {
-			s.titleBlocks[key] = make(map[string]string)
-		}
-		s.titleBlocks[key][id] = name
-	} else {
-		delete(s.titleBlocks[key], id)
-		if len(s.titleBlocks[key]) == 0 {
-			delete(s.titleBlocks, key)
+	for blockID, b := range s.titleBlocks[key] {
+		if blockID == id || torrent != "" && b.torrent == torrent {
+			delete(s.titleBlocks[key], blockID)
+			lifted = true
 		}
 	}
+	if len(s.titleBlocks[key]) == 0 {
+		delete(s.titleBlocks, key)
+	}
 	s.mu.Unlock()
-	s.notify("title-blocks")
-	return s.Forget(ctx, title)
+	if lifted || torrent != "" || s.db == nil {
+		return nil
+	}
+	var others bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM resolver_title_blocks WHERE rating_key=?)`, int64(key)).Scan(&others); err != nil {
+		return err
+	}
+	if others {
+		return ErrUnknownRelease
+	}
+	return nil
 }
 
 func (s *Service) addTitleBlocks(key core.RatingKey, releases []ConsoleRelease) []ConsoleRelease {
 	s.mu.RLock()
 	blocks := maps.Clone(s.titleBlocks[key])
 	s.mu.RUnlock()
+	unlisted := maps.Clone(blocks)
 	for idx := range releases {
-		if _, ok := blocks[releases[idx].Release.ID]; ok {
+		for _, id := range titleBlocksOf(blocks, releases[idx].Release) {
 			releases[idx].TitleBlocked = true
-			delete(blocks, releases[idx].Release.ID)
+			delete(unlisted, id)
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(blocks)) {
+	for _, id := range slices.Sorted(maps.Keys(unlisted)) {
 		releases = append(releases, ConsoleRelease{
-			Release: core.Release{ID: id, Name: blocks[id]}, Rejected: true, TitleBlocked: true,
+			Release: core.Release{ID: id, Name: blocks[id].name}, Rejected: true, TitleBlocked: true,
 		})
 	}
 	return releases

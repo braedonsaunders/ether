@@ -690,6 +690,7 @@ export interface EtherConfig {
     hwAccel: string;
     vaapiDevice: string;
     tempDir: string;
+    plexMediaDir?: string;
     maxTranscodes: number;
     throttleSeconds?: number;
     remoteMaxBitrateKbps: number;
@@ -746,7 +747,7 @@ export interface EtherConfig {
     offerToApps?: boolean;
     latencyProfile?: "auto" | "low" | "stable";
     logoIndexUrl?: string;
-    healthSweepMinutes?: number;
+    logoHosts?: string[];
     stability?: "fastest" | "balanced" | "rocksolid" | "";
   };
   subtitles?: {
@@ -781,6 +782,8 @@ export interface EtherConfig {
     apiKey: string;
     model: string;
     builtIn?: boolean;
+    /** The most tokens one answer may take; 0 or missing is no limit. */
+    answerTokens?: number;
     speechBaseUrl?: string;
     speechApiKey?: string;
     speechModel?: string;

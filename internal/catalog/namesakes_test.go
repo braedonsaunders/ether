@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -115,5 +116,50 @@ func TestUpdateRuntimePersistsAndInvalidatesCache(t *testing.T) {
 	}
 	if got.Runtime != want {
 		t.Fatalf("updated runtime = %v, want %v", got.Runtime, want)
+	}
+}
+
+// TestEpisodeNamesakeRuntimes lists the same-numbered episode's runtime in
+// other shows of the same name, and nothing for a different name or an
+// episode number the other show doesn't have.
+func TestEpisodeNamesakeRuntimes(t *testing.T) {
+	ctx := context.Background()
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedNamesakeTitle(t, c, core.ShowKey(60862), core.TypeShow, "JoJo's Bizarre Adventure", 1993)
+	seedNamesakeTitle(t, c, core.ShowKey(45790), core.TypeShow, "JoJo's Bizarre Adventure", 2012)
+	seedNamesakeTitle(t, c, core.ShowKey(99), core.TypeShow, "JoJo's Bizarre Adventure: Golden Wind", 2018)
+	episode := func(show int64, s, e int, runtime time.Duration) core.RatingKey {
+		t.Helper()
+		key := core.EpisodeKey(show, s, e)
+		err := c.upsert(ctx, core.Title{Key: key, Type: core.TypeEpisode, ShowKey: core.ShowKey(show), Season: s, Episode: e,
+			Runtime: runtime, Released: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}, upsertOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	ova1 := episode(60862, 1, 1, 35*time.Minute)
+	ova5 := episode(60862, 1, 5, 30*time.Minute)
+	series1 := episode(45790, 1, 1, 24*time.Minute)
+	episode(99, 1, 1, 23*time.Minute)
+
+	for _, tc := range []struct {
+		key  core.RatingKey
+		want []time.Duration
+	}{
+		{ova1, []time.Duration{24 * time.Minute}},
+		{series1, []time.Duration{35 * time.Minute}},
+		{ova5, nil},
+	} {
+		got, err := c.EpisodeNamesakeRuntimes(ctx, tc.key)
+		if err != nil {
+			t.Fatalf("key %d: %v", tc.key, err)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("key %d: runtimes = %v, want %v", tc.key, got, tc.want)
+		}
 	}
 }

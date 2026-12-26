@@ -74,6 +74,11 @@ func TestEveryAgentToolSchemaIsAcceptedByGemini(t *testing.T) {
 		if err := json.Unmarshal(tl.InputSchema, &in); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+		// LM Studio refuses the whole request when one object schema has no
+		// "properties", also for a tool without arguments.
+		if in.Properties == nil {
+			t.Errorf("%s: the input schema has no properties object", name)
+		}
 		if len(in.Properties) > 0 && out == nil {
 			t.Errorf("%s: arguments were dropped for Gemini", name)
 		}

@@ -32,28 +32,27 @@ func ServeCatalogueViewer(w http.ResponseWriter, r *http.Request, viewerID int64
 		}
 		a := &viewerAdmission{release: release}
 		defer a.end()
-		requestCtx := r.Context()
-		ctx := context.WithValue(requestCtx, catalogueViewerReleaseKey{}, a.end)
-		ctx = core.WithPublicationWaitScope(ctx, func(wait func() error) error {
-			if !a.yield() {
-				return wait()
-			}
-			perftrace.CataloguePhase(requestCtx, "publication_wait")
-			err := wait()
-			if cerr := requestCtx.Err(); cerr != nil {
-				return cerr
-			}
-			again, aerr := acquire(requestCtx, viewerID)
-			if aerr != nil {
-				return aerr
-			}
-			a.resume(again)
-			perftrace.CataloguePhase(requestCtx, "handler")
-			return err
-		})
-		r = r.WithContext(ctx)
+		r = r.WithContext(a.context(r.Context(), viewerID, acquire))
 	}
 	next.ServeHTTP(w, r)
+}
+
+// AdmitCatalogueViewer gives work that can outlive its request an admission of
+// its own, under the same limits. ctx is the work's, with the request's values.
+// The request must have given its admission back (ReleaseCatalogueViewer), or
+// the two would wait for each other.
+func AdmitCatalogueViewer(ctx context.Context, viewerID int64) (context.Context, func(), error) {
+	ctx = core.WithoutPublicationWaitScope(ctx)
+	acquire, ok := ctx.Value(catalogueViewerAdmissionKey{}).(func(context.Context, int64) (func(), error))
+	if !ok {
+		return ctx, func() {}, nil
+	}
+	release, err := acquire(ctx, viewerID)
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	a := &viewerAdmission{release: release}
+	return a.context(ctx, viewerID, acquire), a.end, nil
 }
 
 // viewerAdmission is one request's hold on its viewer's admission.
@@ -61,6 +60,29 @@ type viewerAdmission struct {
 	mu      sync.Mutex
 	release func()
 	ended   bool
+}
+
+// context lets the holder give a back early, and gives it back by itself during
+// a publication wait.
+func (a *viewerAdmission) context(holder context.Context, viewerID int64, acquire func(context.Context, int64) (func(), error)) context.Context {
+	ctx := context.WithValue(holder, catalogueViewerReleaseKey{}, a.end)
+	return core.WithPublicationWaitScope(ctx, func(wait func() error) error {
+		if !a.yield() {
+			return wait()
+		}
+		perftrace.CataloguePhase(holder, "publication_wait")
+		err := wait()
+		if cerr := holder.Err(); cerr != nil {
+			return cerr
+		}
+		again, aerr := acquire(holder, viewerID)
+		if aerr != nil {
+			return aerr
+		}
+		a.resume(again)
+		perftrace.CataloguePhase(holder, "handler")
+		return err
+	})
 }
 
 // yield gives the admission back for a wait. It reports false when the

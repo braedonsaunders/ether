@@ -205,9 +205,7 @@ func (s *SQLiteSideFile) Close() error {
 		// A server that stops closes the file too, after its context ended.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		// The attachment's reads end with their statements and nobody is
-		// told: a WAL they held may be truncated now (wal_hold.go).
-		gateOfDB(ctx, s.live).kickReclaim()
+		s.readEnded()
 		errs = append(errs, forgetSideFile(ctx, s.live, s.path))
 		activeSideFiles.Delete(s.path)
 	}
@@ -219,13 +217,22 @@ func quoteText(text string) string { return `'` + strings.ReplaceAll(text, `'`, 
 // Exec runs one statement in the side file. Each read of the live database
 // ends with its statement, so a long computation is split into several.
 func (s *SQLiteSideFile) Exec(ctx context.Context, query string, args ...any) error {
+	defer s.readEnded()
 	if _, err := s.conn.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("side file: %.60s: %w", query, err)
 	}
 	return nil
 }
 
-// QueryRow reads one row in the side file.
+// readEnded tells the live database's reclaimer that the side file's reads are
+// over. No connection goes back to a pool of the store with them, so nobody
+// else does, and a WAL they held may be truncated now (wal_hold.go).
+func (s *SQLiteSideFile) readEnded() {
+	gateOfDB(context.Background(), s.live).kickReclaim()
+}
+
+// QueryRow reads one row in the side file. The read ends with the row's Scan,
+// which the next Turn reports.
 func (s *SQLiteSideFile) QueryRow(ctx context.Context, query string, args ...any) *sql.Row {
 	return s.conn.QueryRowContext(ctx, query, args...)
 }
@@ -244,6 +251,9 @@ func (s *SQLiteSideFile) Turn(ctx context.Context, step OnlineStep) (done bool, 
 			return false, err
 		}
 	}
+	// The turn may have to wait for the WAL, and a read through the attachment
+	// or by the new writer connection may be what kept it from being truncated.
+	s.readEnded()
 	err = runChunkTxOn(ctx, s.live, s.writer, func(tx *sql.Tx) error {
 		done, err = step(ctx, tx)
 		return err

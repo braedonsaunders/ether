@@ -345,7 +345,14 @@ func TestRecheckPaceCountsFromTheCheck(t *testing.T) {
 // A walk parked by a lockout or sleeping between steps holds no database
 // connection and no lock, and a kick wakes the production wait at once.
 func TestRecheckSleepsHoldingNothing(t *testing.T) {
-	run := newRecheckRun(t)
+	// Advisory locks belong to a database. In a shared one this would count those of
+	// other packages' tests.
+	db, err := store.OpenMemoryOwnDatabase(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	run := newRecheckRunOn(t, db)
 	run.lib.leaseNow = nil
 	run.add("a", "S1", 10)
 	run.v.answers["a@x"] = errMissing

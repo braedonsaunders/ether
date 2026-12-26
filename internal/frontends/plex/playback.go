@@ -67,6 +67,9 @@ func (s *Server) playbackMessageFor(pr *Request, err error) string {
 		if errors.Is(err, frontend.ErrStreamLimit) {
 			return frontend.PlaybackStreamLimitMessage(pr.Language)
 		}
+		if errors.Is(err, frontend.ErrNoSources) {
+			return frontend.NoCopyFoundMessage(pr.Language)
+		}
 	}
 	if pr != nil && pr.User != nil && errors.Is(err, frontend.ErrVideoTranscodingDisabled) {
 		return frontend.VideoTranscodingOffMessage(s.policy(), pr.User)
@@ -107,8 +110,9 @@ func playbackMessage(err error) string {
 		return frontend.PlaybackStreamLimitMessage()
 	case errors.Is(err, frontend.ErrVideoTranscodingDisabled):
 		return msgVideoTranscodingOff
-	case errors.Is(err, frontend.ErrDebridAuth), errors.Is(err, frontend.ErrNoTorrentSources),
-		errors.Is(err, frontend.ErrNoSources), errors.As(err, new(*frontend.UncachedError)),
+	case errors.Is(err, frontend.ErrNoSources):
+		return frontend.NoCopyFoundMessage()
+	case errors.Is(err, frontend.ErrDebridAuth), errors.As(err, new(*frontend.UncachedError)),
 		onlyNotCached(err), errors.Is(err, frontend.ErrSourceUnavailable):
 		return msgPlayFailed
 	case errors.Is(err, frontend.ErrNotAvailable):
@@ -1555,7 +1559,7 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 				release = ps.Resolution.Release.ID
 			}
 		}
-		s.playIDs.endAdmission(ik, p.mediaID, playID, release, admitted, s.now())
+		s.playIDs.endAdmission(ik, p.mediaID, playID, release, pr.SessionID, admitted, s.now())
 		if admitted {
 			s.trackRestarts.admitted(ik, p.variantRelease, release, s.now())
 		}
@@ -2205,9 +2209,11 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request, 
 	source, err := pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, caps, release, exact)
 	// The mid-stream reopen of the previous copy falls back on any error but
 	// the caller's own cancellation or deadline.
-	if exact && ctx.Err() == nil && err != nil && (mid || versionSourceUnavailable(err)) {
+	if exact && ctx.Err() == nil && err != nil && (mid || pinnedCopyFailed(err)) {
 		if mid {
 			s.log.Info("plex mid-stream cap: previous release failed, applying the declared height", "key", p.key, "release", release, "err", err)
+		} else {
+			s.log.Info("plex: the copy that played before the track change can't be opened, choosing again", "key", p.key, "release", release, "err", openCause(err))
 		}
 		source, err = pw.PrepareWithin(sourceCtx, decisionSourceWait, pr.User, p.key, fullCaps, "", false)
 	}
@@ -2403,6 +2409,13 @@ func (s *Server) decisionContainer(ctx context.Context, pr *Request, t *frontend
 	shown := dec
 	if mdeDirect {
 		shown = frontend.Decision{Kind: frontend.DecisionDirectPlay, VideoCopy: true, AudioCopy: true, Container: ps.Info.Container}
+	}
+	if shown.Kind == frontend.DecisionDirectPlay && !ps.Info.Estimated {
+		if audio := selectedAudioStream(ps.Info, dec); audio != nil {
+			if recorder, ok := s.playback().(frontend.DirectAudioRecorder); ok {
+				recorder.SetDirectAudio(ps.ID, audio.Index)
+			}
+		}
 	}
 	p.listAllTracks = androidFamilyClient(pr)
 	p.softText = browserClient(pr)
@@ -3562,6 +3575,9 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 			writeHTTPError(w, http.StatusServiceUnavailable)
 			return
 		}
+		if s.answeredByOwner(w, r, id) {
+			return
+		}
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -3731,6 +3747,9 @@ func (s *Server) handleTranscodePing(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if e, ok := s.transcodes.get(sanitizeSessionID(r.URL.Query().Get("session"))); !ok || e.userID != FromContext(r.Context()).User.ID {
+		if !ok && s.answeredByOwner(w, r, r.URL.Query().Get("session")) {
+			return
+		}
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -4999,6 +5018,35 @@ func (s *Server) writePartErr(w http.ResponseWriter, r *http.Request, pr *Reques
 	writePlaybackStatus(w, http.StatusBadGateway)
 }
 
+// noteDirectAudio tells playback that an app changed the track of the original
+// file it plays. It does so by itself and asks for no new decision. A replacement
+// goes on in the new language, or by the viewer's rules after "automatic" (nil).
+// A track picked for another version is none of the file that plays.
+func (s *Server) noteDirectAudio(pr *Request, key frontend.RatingKey, picked *frontend.StreamBinding) {
+	pb := s.playback()
+	if pb == nil {
+		return
+	}
+	recorder, ok := pb.(frontend.DirectAudioRecorder)
+	if !ok {
+		return
+	}
+	ps, ok := pb.SessionFor(pr.User.ID, pr.ClientID, key)
+	if !ok || ps == nil {
+		return
+	}
+	if picked == nil {
+		recorder.SetDirectAudio(ps.ID, -1)
+		return
+	}
+	want := picked.Info
+	if slices.ContainsFunc(ps.Info.Streams, func(st frontend.StreamInfo) bool {
+		return st.Type == "audio" && st.Index == want.Index && st.Language == want.Language && st.Codec == want.Codec && st.Channels == want.Channels
+	}) {
+		recorder.SetDirectAudio(ps.ID, want.Index)
+	}
+}
+
 // handlePartSelect is PUT or POST /library/parts/{part}?audioStreamID=&subtitleStreamID=.
 // The stored subtitle is the title's choice. The part id only finds that
 // title: Play Version part ids move between releases as the list reorders.
@@ -5120,6 +5168,9 @@ func (s *Server) handlePartSelect(w http.ResponseWriter, r *http.Request) {
 			sel.subtitle, sel.subtitleSet, sel.subtitleStream = sub.Index, true, &info
 		}
 	})
+	if audioDefault || (audio != nil && !audio.Estimated) {
+		s.noteDirectAudio(pr, key, audio)
+	}
 	if clearSub || sub != nil {
 		// This client now shows the track it picked (burnOnlyShownSubtitle).
 		var picked *frontend.StreamInfo

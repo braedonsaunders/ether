@@ -1171,7 +1171,7 @@ CREATE FUNCTION livetv_channel_epoch_bump() RETURNS trigger
 CREATE FUNCTION livetv_channel_search_text(name text, num text, guide_id text) RETURNS text
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
     AS $$
-  SELECT livetv_channel_search_tokens(livetv_strip_search_marks(name), livetv_strip_search_marks(num), livetv_strip_search_marks(guide_id))
+  SELECT @schema@.livetv_channel_search_tokens(@schema@.livetv_strip_search_marks(name), @schema@.livetv_strip_search_marks(num), @schema@.livetv_strip_search_marks(guide_id))
  $$;
 
 
@@ -1304,7 +1304,7 @@ $$;
 CREATE FUNCTION livetv_programme_search_text(value text) RETURNS text
     LANGUAGE sql IMMUTABLE PARALLEL SAFE
     AS $$
-  SELECT livetv_strip_search_marks(coalesce(value::jsonb->'item'->>'title','') || ' ' || coalesce(value::jsonb->'item'->>'episodeTitle','') || ' ' || coalesce(value::jsonb->'item'->>'summary',''))
+  SELECT @schema@.livetv_strip_search_marks(coalesce(value::jsonb->'item'->>'title','') || ' ' || coalesce(value::jsonb->'item'->>'episodeTitle','') || ' ' || coalesce(value::jsonb->'item'->>'summary',''))
  $$;
 
 
@@ -14352,7 +14352,7 @@ INSERT INTO catalog_meta VALUES
 --
 
 INSERT INTO catalog_show_added_cursor VALUES
-	(1, 1797740732, 9223372036854775807);
+	(1, 1797994879, 9223372036854775807);
 
 
 --

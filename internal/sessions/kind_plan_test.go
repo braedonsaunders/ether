@@ -192,7 +192,7 @@ func TestPlanKindResolveDoesNotBlockTimelineOrStop(t *testing.T) {
 
 	// The deadline only bounds a deadlock. The assertion is that both controls
 	// finish while the resolver is still blocked on release.
-	controlCtx, cancelControls := context.WithTimeout(ctx, 5*time.Second)
+	controlCtx, cancelControls := context.WithTimeout(ctx, mustCome)
 	defer cancelControls()
 	select {
 	case <-resolving:

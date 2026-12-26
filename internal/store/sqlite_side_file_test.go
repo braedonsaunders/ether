@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -115,4 +116,75 @@ func TestSideFileThatCannotBeDeletedFailsNothing(t *testing.T) {
 	if left, err := sqliteTableExists(ctx, db, sideFilesTable); err != nil || left {
 		t.Errorf("its name is still there: %v, %v", left, err)
 	}
+}
+
+// A side file reads the live database outside the store's pools. The end of
+// such a read must reach the WAL reclaimer, or the side file's next turn waits
+// for a truncate that nobody tries again. No runtime checkpointer runs here.
+func TestSideFileReadsLetTheWALGo(t *testing.T) {
+	ctx := context.Background()
+	open := func(t *testing.T) (*SQLiteSideFile, *writeGate, string) {
+		db, gate, path := openHoldDB(t)
+		side, err := OpenSQLiteSideFile(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { side.Close() })
+		return side, gate, path
+	}
+	// finish waits for a held chunk. It fails when the reclaimer has tried
+	// after everything that has happened and the chunk still waits.
+	finish := func(t *testing.T, gate *writeGate, chunk <-chan error) {
+		t.Helper()
+		for {
+			select {
+			case err := <-chunk:
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			default:
+			}
+			if held, waiting, settled := holdState(gate); held && waiting == 1 && settled {
+				t.Fatal("the chunk waits for the WAL and nothing will truncate it")
+			}
+			runtime.Gosched()
+		}
+	}
+
+	t.Run("a row before a turn", func(t *testing.T) {
+		side, gate, _ := open(t)
+		rows, err := side.conn.QueryContext(ctx, `SELECT id FROM live.hold_rows`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			t.Fatal("no row to hold a snapshot on")
+		}
+		holdBehind(t, side.live, gate)
+		awaitHold(t, gate, 0) // refused because of the read
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		turn := make(chan error, 1)
+		go func() {
+			_, err := side.Turn(ctx, func(ctx context.Context, tx *sql.Tx) (bool, error) { return true, nil })
+			turn <- err
+		}()
+		finish(t, gate, turn)
+	})
+	t.Run("a statement while another chunk waits", func(t *testing.T) {
+		side, gate, path := open(t)
+		end := pinOutside(t, path)
+		holdBehind(t, side.live, gate)
+		chunk := make(chan error, 1)
+		go func() { chunk <- holdChunk(ctx, side.live) }()
+		awaitHold(t, gate, 1)
+		end()
+		if err := side.Exec(ctx, `CREATE TABLE copied AS SELECT id FROM live.hold_rows`); err != nil {
+			t.Fatal(err)
+		}
+		finish(t, gate, chunk)
+	})
 }

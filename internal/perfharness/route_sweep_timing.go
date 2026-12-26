@@ -14,6 +14,7 @@ import (
 
 const (
 	sweepWarmLimit   = 2 * time.Second
+	sweepStuckLimit  = 10 * time.Second // no slow runner takes this long for a warm page
 	sweepWarmRepeats = 3
 )
 

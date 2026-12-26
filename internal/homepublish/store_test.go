@@ -1,6 +1,7 @@
 package homepublish
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -86,5 +87,44 @@ func TestViewerPurgeRemovesOnlyOwnedArtifactsAndInvalidatesHome(t *testing.T) {
 		if err != nil || stamp.Invalid || stamp.Revision != tc.want {
 			t.Fatalf("%s/%s: stamp=%+v, want revision=%d, err=%v", tc.kind, tc.scope, stamp, tc.want, err)
 		}
+	}
+}
+
+// The quick way past the envelope reads what the general one does.
+func TestEnvelopeForms(t *testing.T) {
+	for document, want := range map[string]string{
+		`{"version":1,"payload":{"Title":"as written"}}`:        "as written",
+		`{ "version": 1, "payload": {"Title":"spaced"} }`:       "spaced",
+		`{"payload":{"Title":"other order"},"version":1}`:       "other order",
+		`{"version":1,"payload":{"Title":"more"},"later":true}`: "",
+		`{"version":1,"payload":{"Title":"cut"}`:                "",
+		`{"version":1,"payload":null}`:                          "",
+		`{"version":1,"payload":}`:                              "",
+		`{"version":10,"payload":{"Title":"newer"}}`:            "",
+	} {
+		var got sampleDocument
+		if ok := decode(document, &got); ok != (want != "") || got.Title != want {
+			t.Errorf("%s: read %t, %q, want %q", document, ok, got.Title, want)
+		}
+	}
+}
+
+// On PostgreSQL a server of an older release can read what this one stores.
+func TestStoredFormIsReadableByTheOthers(t *testing.T) {
+	db := store.OpenTest(t)
+	value := sampleDocument{Title: strings.Repeat("the same title again, ", 5000)}
+	if _, err := Publish(t.Context(), db, "sample", "1", time.Unix(1234, 0), value); err != nil {
+		t.Fatal(err)
+	}
+	var document string
+	if err := db.QueryRowContext(t.Context(), `SELECT document FROM home_published`).Scan(&document); err != nil {
+		t.Fatal(err)
+	}
+	if older, postgres := strings.HasPrefix(document, store.CompressedJSONPrefix), store.DialectOf(db) == store.Postgres; older != postgres {
+		t.Fatalf("on PostgreSQL %v, stored as %.12q", postgres, document)
+	}
+	var got sampleDocument
+	if stamp, err := Read(t.Context(), db, "sample", "1", 0, &got); err != nil || stamp.Invalid || got != value {
+		t.Fatalf("%+v, %v", stamp, err)
 	}
 }

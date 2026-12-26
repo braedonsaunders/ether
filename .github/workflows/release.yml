@@ -1,7 +1,8 @@
 name: Release
 
-# Tag v1.2.3 on main, or v1.2.3-beta.1 on the beta branch for the beta
-# channel, to release. The tagged commit needs green push CI first.
+# Tag v1.2.3 on main or on a stable line (stable/1.2.3), or v1.3.0-beta.1 on
+# the beta branch for the beta channel, to release. The tagged commit needs
+# green push CI first.
 # Flow: goreleaser (binaries/tarballs/deb/rpm/docker, draft release) ->
 # macOS DMG (sign+notarise) -> Windows installer + standalone binaries
 # (Azure Artifact Signing via GitHub OIDC; signing failure fails the release)
@@ -58,8 +59,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-    # Main CI includes a 45-minute race suite; waiting less cancels the release.
-    timeout-minutes: 90
+    # A full CI run takes a little over two hours, and longer when GitHub is
+    # short of runners; waiting less cancels the release.
+    timeout-minutes: 300
     steps:
       - name: Wait for exact-commit CI
         env:
@@ -76,6 +78,20 @@ jobs:
             echo "::warning::CI requirement overridden by the owner for $SHA"
             exit 0
           fi
+          # Try again for ten minutes when GitHub does not answer. A failed call
+          # prints its error page, so pass on only what a successful one printed.
+          read_api() {
+            for _try in $(seq 1 20); do
+              if answer=$(gh api "$@"); then
+                printf '%s\n' "$answer"
+                return 0
+              fi
+              echo "GitHub did not answer (attempt $_try)" >&2
+              sleep 30
+            done
+            echo "::error::GitHub did not answer: gh api $*" >&2
+            return 1
+          }
           run=""
           # A rerun or another branch can be newer than an existing green push.
           run=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
@@ -86,12 +102,25 @@ jobs:
               sleep 5
             done
             if [ -z "$run" ]; then
-              echo "::error::No push CI run found for release commit $SHA; push it to main (stable) or beta (vX.Y.Z-beta.N) first"
+              echo "::error::No push CI run found for release commit $SHA; push it to main or stable/X.Y.Z or beta (vX.Y.Z-beta.N) first"
               exit 1
             fi
-            gh run watch "$run" --repo "$REPO" --interval 30 --exit-status
+            # gh run watch reads 100 jobs per page. GitHub answered that with
+            # 502 every time for a run of 239 jobs. The run's own status is
+            # enough here.
+            while :; do
+              state=$(read_api "repos/$REPO/actions/runs/$run" --jq '.status + " " + (.conclusion // "")')
+              case "$state" in
+                "completed success") break ;;
+                completed*)
+                  echo "::error::CI run $run ended as ${state#completed } for release commit $SHA"
+                  exit 1
+                  ;;
+              esac
+              sleep 30
+            done
           fi
-          result=$(gh api --paginate "repos/$REPO/actions/runs/$run/jobs" --jq '.jobs[] | select(.name == "CI result") | .conclusion')
+          result=$(read_api --paginate "repos/$REPO/actions/runs/$run/jobs?per_page=30" --jq '.jobs[] | select(.name == "CI result") | .conclusion')
           if [ "$result" != success ]; then
             echo "::error::CI run $run must have one successful CI result job for release commit $SHA"
             exit 1
@@ -118,7 +147,8 @@ jobs:
     name: GoReleaser (binaries, packages, docker)
     needs: certification
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Up to 39 minutes; the limit only ends one that hangs.
+    timeout-minutes: 120
     permissions:
       contents: write # draft release
       packages: write # candidate images on ghcr.io
@@ -1097,10 +1127,24 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Promote approved container images
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.goreleaser.outputs.version }}
           CHANNEL: ${{ needs.goreleaser.outputs.channel }}
         run: |
           set -euo pipefail
+          # What both channels offer before this release. A stable release or a
+          # hotfix can come after a beta that is further on: then the beta tag
+          # stays where it is, or its users would go back to an older version.
+          mkdir -p offered
+          gh release view channels --json assets --jq '.assets[].name' > offered/assets.txt
+          for channel in stable beta; do
+            if grep -qx "$channel.json" offered/assets.txt; then
+              gh release download channels --pattern "$channel.json" --dir offered
+            fi
+          done
+          shopt -s nullglob
+          newest=$(go run ./cmd/ether-release-sign newest -version "$VERSION" offered/*.json)
+          echo "newest of both channels: $newest"
           image=ghcr.io/braedonsaunders/ether
           commit=$(git rev-parse HEAD)
           meta=artifacts/goreleaser-dist/artifacts.json
@@ -1127,8 +1171,10 @@ jobs:
           echo "promoting multi-arch $multi"
           promote() { # source digest, tag suffix ("" for the multi-arch tags)
             docker buildx imagetools create --tag "$image:$VERSION$2" "$1"
-            # beta follows the newest release of any kind, so :beta users get stables too.
-            docker buildx imagetools create --tag "$image:beta$2" "$1"
+            # beta follows the highest version of any kind, so :beta users get stables too.
+            if [ "$newest" = true ]; then
+              docker buildx imagetools create --tag "$image:beta$2" "$1"
+            fi
             if [ "$CHANNEL" = stable ]; then
               docker buildx imagetools create --tag "$image:latest$2" "$1"
             fi

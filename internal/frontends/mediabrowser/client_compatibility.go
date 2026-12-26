@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -19,6 +20,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	kitsort "github.com/braedonsaunders/ether/internal/frontend/kit/sort"
 )
+
+const maxClientLogUploads = 4
 
 func (i *instance) clientCompatibilityRoutes() error {
 	for _, entry := range []struct {
@@ -136,9 +139,8 @@ func (i *instance) encodingOptions(w http.ResponseWriter, r *http.Request) {
 
 // clientLogDocument accepts a client log upload the way Jellyfin 10.10
 // does: authenticated, at most 1,000,000 bytes, answered with the stored
-// file name. Ether keeps no client logs, so the body is drained and
-// discarded; the name follows Jellyfin's client-log naming so clients
-// that surface it show something sensible.
+// file name. The host keeps the most recent uploads; one it cannot keep is
+// still accepted, so a full disk never makes a client retry.
 func (i *instance) clientLogDocument(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
@@ -150,15 +152,32 @@ func (i *instance) clientLogDocument(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Payload must be less than 1,000,000 bytes", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if _, err := io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, maxClientLogDocument)); err != nil {
+	// Only a few uploads are held in memory at once; the rest are drained.
+	keep := i.clientLogUploads.Add(1) <= maxClientLogUploads && i.host.KeepClientLog != nil
+	defer i.clientLogUploads.Add(-1)
+	var body bytes.Buffer
+	var dst io.Writer = &body
+	if !keep {
+		dst = io.Discard
+	}
+	if _, err := io.Copy(dst, http.MaxBytesReader(w, r.Body, maxClientLogDocument)); err != nil {
 		http.Error(w, "Payload must be less than 1,000,000 bytes", http.StatusRequestEntityTooLarge)
 		return
 	}
-	client := device(r).Client
+	dev := device(r)
+	client := dev.Client
 	if client == "" {
 		client = "unknown-client"
 	}
 	name := "clientlog-" + clientLogNamePart(client) + "-" + time.Now().UTC().Format("20060102150405") + ".log"
+	if keep {
+		stored, err := i.host.KeepClientLog(r.Context(), frontend.ClientLog{
+			Name: name, Client: client, Version: dev.Version, Viewer: v.Username, Body: body.Bytes(),
+		})
+		if err == nil {
+			name = stored
+		}
+	}
 	jsonReply(w, map[string]any{"FileName": name})
 }
 

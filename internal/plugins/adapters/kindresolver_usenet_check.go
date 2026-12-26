@@ -533,6 +533,13 @@ func (s *usenetObservedSource) BufferedAhead() int64 {
 	return 0
 }
 
+func (s *usenetObservedSource) BufferedFrom(playID string, from int64) (int64, bool) {
+	if bs, ok := s.MediaSource.(core.PlayheadBufferSource); ok {
+		return bs.BufferedFrom(playID, from)
+	}
+	return 0, false
+}
+
 func (s *usenetObservedSource) SetPlaybackRate(bytesPerSecond int64) {
 	if ps, ok := s.MediaSource.(core.PlaybackRateSetter); ok {
 		ps.SetPlaybackRate(bytesPerSecond)

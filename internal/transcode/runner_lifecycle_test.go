@@ -3,12 +3,16 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -23,7 +27,7 @@ func TestEncoderLifecycleHelper(t *testing.T) {
 		}
 		// Establish that the child is actually running before the parent exits.
 		ready := false
-		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); {
 			if b, err := os.ReadFile(os.Getenv("ETHER_TEST_ENCODER_HEARTBEAT")); err == nil && len(b) > 0 {
 				ready = true
 				break
@@ -44,7 +48,8 @@ func TestEncoderLifecycleHelper(t *testing.T) {
 		// open before writing, so the guardian's kill often lands mid-write
 		// and the death check exercises exactly that boundary.
 		path := os.Getenv("ETHER_TEST_ENCODER_HEARTBEAT")
-		for i := 0; i < 300; i++ {
+		// It ends by itself long after any test has given up on it.
+		for i := range 15_000 {
 			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 			if err != nil {
 				os.Exit(12)
@@ -59,7 +64,7 @@ func TestEncoderLifecycleHelper(t *testing.T) {
 		os.Stdout.Write([]byte("encoder output"))
 		os.Exit(0)
 	case "wait":
-		time.Sleep(30 * time.Second)
+		time.Sleep(5 * time.Minute)
 		os.Exit(0)
 	default:
 		t.Skip("subprocess helper")
@@ -83,6 +88,126 @@ func TestEncoderGuardianOutputAndCancellation(t *testing.T) {
 	}
 }
 
+// A guardian that stands still can't be asked to end its program. Whoever runs a program
+// with a limit goes on all the same, and both are gone.
+func TestStoppedProgramEndsWithoutItsGuardian(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a process can't be made to stand still here")
+	}
+	t.Setenv("ETHER_TEST_ENCODER_MODE", "wait")
+	p, err := startExec(t.Context(), Command{Path: os.Args[0], Args: []string{"-test.run=^TestEncoderLifecycleHelper$"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := suspend(p.cmd.Process); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	p.patience = 100 * time.Millisecond
+	for err := error(&leftBehind{}); err != context.Canceled; err = p.end(ctx, "helper") {
+		if t.Context().Err() != nil {
+			t.Fatal("still there")
+		}
+	}
+	if encoderLives(p.pid) {
+		t.Fatal("the program goes on without its guardian")
+	}
+}
+
+// The driver can hold a program whose guardian is gone. It is there until it is really gone,
+// also where nobody takes note of its end.
+func TestProgramThatOutlivesItsGuardian(t *testing.T) {
+	program := exec.Command(os.Args[0], "-test.run=^TestEncoderLifecycleHelper$")
+	program.Env = append(os.Environ(), "ETHER_TEST_ENCODER_MODE=wait")
+	if err := program.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reaped := false
+	defer func() {
+		if _ = program.Process.Kill(); !reaped {
+			_ = program.Wait()
+		}
+	}()
+	guardian := exec.Command(os.Args[0], "-test.run=^TestEncoderLifecycleHelper$")
+	guardian.Env = program.Env
+	if err := guardian.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p := &execProcess{cmd: guardian, output: &outputLock{}, pid: program.Process.Pid, patience: 500 * time.Millisecond, done: make(chan struct{})}
+	go func() { _ = guardian.Wait(); close(p.done) }()
+	if !encoderLives(p.pid) {
+		t.Fatal("a program that runs counts as gone")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, left := errors.AsType[*leftBehind](p.end(ctx, "helper")); !left {
+		t.Fatal("a program that outlives its guardian counts as ended")
+	}
+	<-p.done
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+		_ = program.Process.Kill()
+		for deadline := time.Now().Add(time.Minute); encoderLives(p.pid); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("one that was killed counts as there")
+			}
+		}
+	}
+	_ = program.Process.Kill()
+	_ = program.Wait()
+	reaped = true
+	if encoderLives(p.pid) || !p.force("helper") {
+		t.Error("one that is gone counts as there")
+	}
+}
+
+// hangingRunner runs checks that the driver never lets go of.
+type hangingRunner struct {
+	Runner
+	runs int
+	gone chan struct{}
+}
+
+func (r *hangingRunner) Run(ctx context.Context, _ Command) error {
+	r.runs++
+	<-ctx.Done()
+	return (&execProcess{cmd: &exec.Cmd{}, output: &outputLock{}, patience: stopPatience, done: r.gone}).end(ctx, "ffmpeg")
+}
+
+// A check whose program never ends gives its place back and says nothing about the card.
+// Nobody starts a second one while the first still lives.
+func TestCheckThatNeverEndsIsLeftBehind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hangs := &hangingRunner{gone: make(chan struct{})}
+		r := hardwareRunner{Runner: hangs, gate: &hardwareCapacity{}, log: slog.New(slog.DiscardHandler)}
+		d := hwDetector{runner: r, ffmpeg: "ffmpeg"}
+		check := func() (time.Duration, error) {
+			start := time.Now()
+			err := d.testRun(t.Context(), testEncodeArgs(AccelVideoToolbox, "h264_videotoolbox"))
+			return time.Since(start), err
+		}
+		if took, err := check(); !errors.Is(err, context.DeadlineExceeded) || took != 20*time.Second+2*stopPatience {
+			t.Fatalf("after %v: %v", took, err)
+		}
+		time.Sleep(time.Hour)
+		if took, err := check(); !endedWithoutAnswer(t.Context(), err) || took != 0 || hangs.runs != 1 {
+			t.Fatalf("beside the one that hangs, after %v, %d runs: %v", took, hangs.runs, err)
+		}
+		// A film may use the card.
+		film := Command{Args: []string{"-c:v", "h264_videotoolbox"}, hardwareTry: true}
+		if res, err := r.gate.acquire(t.Context(), film, r.log); err != nil {
+			t.Fatalf("a film: %v", err)
+		} else {
+			res.release()
+		}
+		close(hangs.gone)
+		synctest.Wait()
+		if _, err := check(); !errors.Is(err, context.DeadlineExceeded) || hangs.runs != 2 {
+			t.Fatalf("after it has ended, %d runs: %v", hangs.runs, err)
+		}
+	})
+}
+
 // A session/cleanup lock must not be required to stop an owned process. Use the
 // existing helper executable, keeping ordinary tests independent of FFmpeg.
 func TestEncoderLifetimeFencesProcessOutsideCleanupQueue(t *testing.T) {
@@ -100,7 +225,7 @@ func TestEncoderLifetimeFencesProcessOutsideCleanupQueue(t *testing.T) {
 		}
 		select {
 		case <-p.Done():
-		case <-time.After(5 * time.Second):
+		case <-time.After(time.Minute):
 			life.mu.Unlock()
 			p.Stop()
 			t.Fatal("lease cancellation did not terminate owned process")
@@ -139,10 +264,15 @@ func TestEncoderDiesAfterParentExit(t *testing.T) {
 		}
 		return b
 	}
-	time.Sleep(150 * time.Millisecond)
-	first := read()
-	time.Sleep(150 * time.Millisecond)
-	second := read()
+	// The guardian needs a moment. The encoder is gone once no beat comes for a
+	// second, fifty beats long.
+	first, second := read(), []byte(nil)
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); first = second {
+		time.Sleep(time.Second)
+		if second = read(); bytes.Equal(first, second) {
+			break
+		}
+	}
 	// The parent only exits once it has seen a beat, and beats are append-only,
 	// so an empty file means the protocol lost a completed beat.
 	if len(first) == 0 {
@@ -181,30 +311,19 @@ func TestPauseResumeNoOpAfterProcessDone(t *testing.T) {
 		_ = victim.Process.Kill()
 		_ = victim.Wait()
 	}()
-	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
-		if b, err := os.ReadFile(heartbeat); err == nil && len(b) > 0 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	beats := func() int {
+		b, _ := os.ReadFile(heartbeat)
+		return len(b)
 	}
+	waitFor(t, "the other process", func() bool { return beats() > 0 })
 	done := make(chan struct{})
 	close(done)
 	reused := &execProcess{pid: victim.Process.Pid, done: done}
 	if err := reused.Pause(); err != nil {
 		t.Fatalf("Pause on exited process with reused pid: %v", err)
 	}
-	before, err := os.ReadFile(heartbeat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(80 * time.Millisecond)
-	after, err := os.ReadFile(heartbeat)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(after) <= len(before) {
-		t.Fatalf("Pause signaled reused pid %d and froze live process (%d -> %d bytes)", victim.Process.Pid, len(before), len(after))
-	}
+	before := beats()
+	waitFor(t, "a beat of the process that has the number now: Pause froze it", func() bool { return beats() > before })
 	reused.paused = true
 	if err := reused.Resume(); err != nil {
 		t.Fatalf("Resume on exited process with reused pid: %v", err)

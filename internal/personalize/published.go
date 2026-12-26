@@ -3,6 +3,9 @@ package personalize
 import (
 	"context"
 	"fmt"
+	"maps"
+	"reflect"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"time"
@@ -66,8 +69,19 @@ func (e *Engine) loadPublishedModel(ctx context.Context, id int64) (*userModel, 
 	wantDetail := id > 0 && wantsTasteDetail(ctx)
 	var output outputModel
 	var detail outputTasteDetail
+	read := known
+	if previous == nil {
+		ahead, err := e.takeAhead(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if ahead != nil {
+			// The statement brings a newer document instead, if there is one.
+			output, read = ahead.output, ahead.stamp.Revision
+		}
+	}
 	stamp, detailStamp, detailRead, err := homepublish.ReadWithDetail(ctx, e.opts.DB, modelOutputKind, tasteDetailOutputKind,
-		modelOutputScope(id), known, detailKnown, wantDetail, &output, &detail)
+		modelOutputScope(id), read, detailKnown, wantDetail, &output, &detail)
 	if err != nil {
 		return previous, err
 	}
@@ -122,6 +136,184 @@ func (e *Engine) installPublishedModel(id int64, previous *userModel, known uint
 	return model
 }
 
+// coldLoad reads the stored model of a viewer who has none in memory.
+type coldLoad struct {
+	done  chan struct{}
+	model *userModel // read after done closes, as is err
+	err   error
+}
+
+// loadModelForRequest reads a viewer's published model. A model can be a
+// document of many megabytes, which a slow disk reads for longer than a
+// request may take. The first read of one therefore belongs to the engine: it
+// goes on when the request ends, and the next request finds the model.
+func (e *Engine) loadModelForRequest(ctx context.Context, id int64) (*userModel, error) {
+	e.mu.Lock()
+	if e.models[id] != nil || e.closed || e.opts.DB == nil {
+		e.mu.Unlock()
+		return e.loadPublishedModel(ctx, id)
+	}
+	load, joined := e.coldLoads[id]
+	if !joined {
+		load = &coldLoad{done: make(chan struct{})}
+		e.coldLoads[id] = load
+		// The request's context stays behind: its permissions and reader
+		// lease end with it. The read needs only the viewer's id.
+		loadCtx := e.ctx
+		if wantsTasteDetail(ctx) {
+			loadCtx = withTasteDetail(loadCtx)
+		}
+		e.wg.Go(func() { e.runColdLoad(loadCtx, id, load) })
+	}
+	e.mu.Unlock()
+	select {
+	case <-load.done:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if joined && load.err == nil {
+		// That read may have begun before a publication this request must
+		// see. A model at the current revision is not read again.
+		return e.loadPublishedModel(ctx, id)
+	}
+	return load.model, load.err
+}
+
+// aheadModel is a stored model read while the server starts. It is only the
+// document: what the running server adds to a model, and whether this is still
+// the current one, is found when a page asks for it.
+type aheadModel struct {
+	done chan struct{}
+	// Written before done closes. Revision 0: there is none to use.
+	stamp  homepublish.Stamp
+	output outputModel
+}
+
+// ReadAhead reads the stored model of a viewer who is likely to ask for a page
+// first, and the shared one, without waiting for them.
+func (e *Engine) ReadAhead(viewer int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.opts.DB == nil {
+		return
+	}
+	ids := []int64{viewer, genericID}
+	e.ahead = map[int64]*aheadModel{}
+	for _, id := range ids {
+		e.ahead[id] = &aheadModel{done: make(chan struct{})}
+	}
+	reads := maps.Clone(e.ahead)
+	e.wg.Go(func() {
+		for _, id := range ids {
+			e.readAhead(id, reads[id])
+		}
+	})
+}
+
+// BuildMissingShared starts the shared model if none was ever stored, and does
+// not wait for it. The first Home joins that build.
+func (e *Engine) BuildMissingShared(ctx context.Context) {
+	if m, err := e.loadModelForRequest(ctx, genericID); err == nil && m == nil {
+		e.ensureModel(genericID)
+	}
+}
+
+func (e *Engine) readAhead(id int64, a *aheadModel) {
+	defer close(a.done)
+	defer func() {
+		if v := recover(); v != nil {
+			a.stamp = homepublish.Stamp{}
+			e.log.Error("personalize: reading recommendations ahead panicked", "viewer", id, "panic", v, "stack", string(debug.Stack()))
+		}
+	}()
+	ctx, cancel := context.WithTimeout(e.ctx, e.opts.BuildTimeout)
+	defer cancel()
+	stamp, err := homepublish.Read(ctx, e.opts.DB, modelOutputKind, modelOutputScope(id), 0, &a.output)
+	if err != nil || stamp.Invalid {
+		return
+	}
+	a.stamp = stamp
+	if id == genericID && stamp.Revision == 0 {
+		// None was ever stored: a new server, or an update from a release
+		// before these models. Build it while the rest of the server starts;
+		// the queue would hold it until Ether listens.
+		e.scheduleModel(genericID, false, false, false, time.Time{}, true)
+	}
+}
+
+// takeAhead returns what ReadAhead read of a model, once.
+func (e *Engine) takeAhead(ctx context.Context, id int64) (*aheadModel, error) {
+	e.mu.Lock()
+	a := e.ahead[id]
+	delete(e.ahead, id)
+	e.mu.Unlock()
+	if a == nil {
+		return nil, nil
+	}
+	select {
+	case <-a.done:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if a.stamp.Revision == 0 {
+		return nil, nil
+	}
+	return a, nil
+}
+
+// LoadModels reads the stored models of viewers who are likely to ask for a page
+// soon, one after another, so that their first page finds them in memory. A page
+// that asks meanwhile joins the read. before runs before each one, and an error
+// from it ends the work.
+func (e *Engine) LoadModels(ctx context.Context, viewers []int64, before func(context.Context) (done func(), err error)) error {
+	for i, id := range viewers {
+		ids := []int64{id}
+		if i == 0 {
+			ids = append(ids, genericID) // every page needs the shared one too
+		}
+		for _, id := range ids {
+			done, err := before(ctx)
+			if err != nil {
+				return err
+			}
+			_, err = e.loadModelForRequest(ctx, id)
+			done()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				e.log.Debug("personalize: load recommendations ahead", "viewer", id, "err", err)
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Engine) runColdLoad(ctx context.Context, id int64, load *coldLoad) {
+	defer func() {
+		// A request's panic would end only that request.
+		if v := recover(); v != nil {
+			load.model, load.err = nil, fmt.Errorf("read published recommendations: panic: %v", v)
+			e.log.Error("personalize: reading published recommendations panicked", "viewer", id, "panic", v, "stack", string(debug.Stack()))
+		}
+		e.mu.Lock()
+		delete(e.coldLoads, id)
+		e.mu.Unlock()
+		close(load.done)
+	}()
+	// Each load holds a stored document and its decoded model in memory.
+	select {
+	case e.coldSlots <- struct{}{}:
+		defer func() { <-e.coldSlots }()
+	case <-ctx.Done():
+		load.err = ctx.Err()
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
+	defer cancel()
+	load.model, load.err = e.loadPublishedModel(ctx, id)
+}
+
 func (e *Engine) readPublishedModel(ctx context.Context, id int64) {
 	if id > 0 && e.opts.DB != nil {
 		e.mu.Lock()
@@ -129,7 +321,7 @@ func (e *Engine) readPublishedModel(ctx context.Context, id int64) {
 		e.mu.Unlock()
 	}
 	_, err := reqmemo.Do(ctx, fmt.Sprintf("personalize:published:%p:%d:%t", e, id, id > 0 && wantsTasteDetail(ctx)), func() (*userModel, error) {
-		return e.loadPublishedModel(ctx, id)
+		return e.loadModelForRequest(ctx, id)
 	})
 	if err != nil && ctx.Err() == nil {
 		e.log.Debug("personalize: read published recommendations", "viewer", id, "err", err)
@@ -143,6 +335,7 @@ func (e *Engine) loadPageModels(ctx context.Context, id int64) uint64 {
 		e.readPublishedModel(ctx, id)
 	}
 	e.readPublishedModel(ctx, genericID)
+	e.awaitFirstModel(ctx, id)
 	revision, err := e.libraryInput(ctx)
 	if err != nil {
 		return 0
@@ -258,6 +451,7 @@ func (e *Engine) readPublishedOwner(ctx context.Context, key string, known uint6
 // Caller holds e.mu. Sources are shared by every page placing them, so a
 // page's publication never replaces a source read after it was published.
 func (e *Engine) installPublishedOwner(ent *ownerEntry, output outputOwnerRows, stamp homepublish.Stamp, sources ownerSources, placed []string) {
+	before, wasPartial := ent.rows, ent.partial
 	ent.published, ent.at, ent.rows, ent.partial = stamp.Revision, stamp.At, mapOutput(output.Rows, decodeOutputCollectionRow), output.Partial
 	ent.nextRetry = output.NextRetry
 	install := func(key string, source ownerGoodEntry) {
@@ -276,7 +470,9 @@ func (e *Engine) installPublishedOwner(ent *ownerEntry, output outputOwnerRows, 
 			install(sources.key(id), ownerGoodEntry{gone: true, lastAttempt: stamp.At, day: output.Day, nextRetry: ent.nextRetry})
 		}
 	}
-	e.ownerChangedLocked()
+	if ent.partial != wasPartial || !reflect.DeepEqual(ent.rows, before) {
+		e.ownerChangedLocked()
+	}
 }
 
 func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSources, user *core.User, hc core.HubContext, ent *ownerEntry, placed []string) {
@@ -289,7 +485,10 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		close(ent.done)
 		e.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(store.WithBackgroundDB(e.ctx), e.opts.BuildTimeout)
+	e.mu.Lock()
+	first := ent.published == 0
+	e.mu.Unlock()
+	ctx, cancel := context.WithTimeout(homeBuildDB(e.ctx, first), e.opts.BuildTimeout)
 	defer cancel()
 	unlock, acquired, err := store.TrySessionLock(ctx, e.opts.DB, "home-owner:"+durableKey)
 	if err != nil || !acquired {
@@ -327,7 +526,21 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		return
 	}
 
+	served := func() (n int) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, id := range placed {
+			if _, _, ok := e.ownerGood[sources.key(id)].served(); ok {
+				n++
+			}
+		}
+		return n
+	}
+	before := served()
 	e.fetchOwnerRows(key, sources, user, hc, ent, placed)
+	if served() > before {
+		core.HomeWorkSettled() // for the pages that did not get all rows in time
+	}
 	e.mu.Lock()
 	at, retry, partial, usable := ent.at, ent.nextRetry, ent.partial, e.owner[key] == ent
 	var rows []core.CollectionRow

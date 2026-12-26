@@ -3222,7 +3222,7 @@ func (c *Client) fetchNZBReporting(ctx context.Context, r core.Release) ([]byte,
 		return nil, false, err
 	}
 	defer vault.Hold(c.vault, c.nzbHoldIDs(r)...)()
-	if core.WarmingUsesKnownSources(ctx) {
+	if core.WarmingUsesKnownSources(ctx) && !core.NextEpisodeDownload(ctx) {
 		body, err := c.keptNZB(ctx, r)
 		if body != nil {
 			c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true})
@@ -3444,10 +3444,33 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 // recordedFetchNZB is fetchNZB with its download record: a download that
 // reached the indexer is recorded after the bytes are in hand.
 func (c *Client) recordedFetchNZB(ctx context.Context, r core.Release) ([]byte, bool, error) {
+	settle, err := takeNextEpisodeDownload(ctx)
+	if err != nil {
+		return nil, false, err
+	}
 	rec := c.startFetchRecord(ctx, r)
 	body, reserved, err := c.fetchNZB(withFetchRecord(ctx, rec), r)
 	c.finishFetchRecord(rec, err)
+	settle(reserved, err)
 	return body, reserved, err
+}
+
+// takeNextEpisodeDownload claims the one download of a next-episode
+// preparation. settle gives it back when the indexer was never asked, so a
+// source at its limit does not use it up. Other work is not limited here.
+func takeNextEpisodeDownload(ctx context.Context) (settle func(reserved bool, err error), _ error) {
+	a := core.NextEpisodeAllowanceFrom(ctx)
+	if a == nil {
+		return func(bool, error) {}, nil
+	}
+	if !a.TakeDownload() {
+		return nil, core.ErrForegroundOnly
+	}
+	return func(reserved bool, err error) {
+		if err != nil && !reserved {
+			a.ReturnDownload()
+		}
+	}, nil
 }
 
 // fetchNZB downloads r's NZB from the indexer, spending one grab, and

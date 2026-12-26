@@ -19,10 +19,16 @@ type storedPostingArm struct {
 	gramStrict bool
 	kinds      string
 	tier       int
+	base       int // thousandths of the score, instead of the tier's own
 	nameRank   core.TitleNameRank
 	filter     storedArmFilter
 	franchise  bool
 	coverage   bool
+	// In a search for films or shows too, seasons and episodes have no name
+	// rank (rootNames, an arm for all) and a discounted score (child, an arm
+	// for them alone).
+	rootNames bool
+	child     bool
 }
 
 // storedArmFilter is what an arm asks of each posting beyond its gram. It
@@ -33,6 +39,7 @@ type storedArmFilter struct {
 	terms   *storedTermsFilter // the query's other mandatory terms
 	infix   string             // a name, spaces removed, contains this
 	words   string             // a name's words are exactly these
+	own     string             // the title, its original or English title is one of these, spaces removed
 	yearOp  int                // storedYearEqual or storedYearOther
 	year    int
 	notGram string // the title holds no posting of this gram
@@ -89,6 +96,11 @@ func (f storedArmFilter) sql(infix string) (string, []any) {
 	if f.words != "" {
 		where = append(where, "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<4 AND n.words=? LIMIT 1 OFFSET 0)")
 		args = append(args, f.words)
+	}
+	if f.own != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<3 AND "+
+			infix+"(?,' '||replace(n.words,' ','')||' ')>0 LIMIT 1 OFFSET 0)")
+		args = append(args, f.own)
 	}
 	switch f.yearOp {
 	case storedYearEqual:
@@ -570,10 +582,24 @@ func (c *Catalog) titlePostingArms(ctx context.Context, query searchQuery, types
 	if exactOnly {
 		return arms, nil
 	}
+	// A title counts by its own names. Another name it has somewhere in the
+	// world counts for less, so that a film nobody knows does not lead with one
+	// ("Shining") before the famous film of that title.
+	last := &arms[len(arms)-1]
+	last.filter.own = " " + query.join + " "
+	other := *last
+	other.filter.own, other.nameRank, other.base = "", NearTitleName, storedOtherNameBase
+	arms = append(arms, other)
 	if whole {
+		add("a:"+query.join, postingNear, NearTitleName, storedArmFilter{own: " the" + query.join + " a" + query.join + " an" + query.join + " "})
 		add("a:"+query.join, postingNear, NearTitleName, storedArmFilter{})
+		arms[len(arms)-1].base = storedOtherNameBase
 		if query.noArticle != "" {
-			add("n:"+query.noArticle, postingNear, NearTitleName, storedArmFilter{})
+			// The viewer typed an article that the title does not have. It
+			// leads no group: "the godfather" means the famous film and its
+			// sequels before any film called just "Godfather".
+			add("n:"+query.noArticle, postingNear, UnmatchedTitleName, storedArmFilter{})
+			arms[len(arms)-1].base = storedNoArticleBase
 		}
 	}
 	addPrefix(query.join, whole, whole, postingNameStart, UnmatchedTitleName, storedArmFilter{})
@@ -617,7 +643,12 @@ func (c *Catalog) titlePostingArms(ctx context.Context, query searchQuery, types
 	if slices.Contains(types, core.TypeMovie) && len([]rune(query.join)) >= 3 {
 		// Franchise names share the lexeme writer and impact ladder, but
 		// their indexed posting addresses a collection of related movies.
-		arms = append(arms, storedPostingArm{gram: "f:n:" + query.join, kinds: "'movie'", tier: postingNear, franchise: true})
+		// The series' own name counts as a name of its films: "avengers" means
+		// Infinity War before a film nobody knows that is called just that. It
+		// counts for a little less than the film's own title, so that The
+		// Terminator stays before a newer sequel.
+		arms = append(arms, storedPostingArm{gram: "f:n:" + query.join, kinds: "'movie'", tier: postingNear,
+			base: storedFranchiseBase, nameRank: NearTitleName, franchise: true})
 		if len([]rune(query.join)) <= storedShortPrefixRunes {
 			arms = append(arms, storedPostingArm{gram: "f:h:" + query.join, kinds: "'movie'", tier: postingNameStart, franchise: true})
 		} else {
@@ -630,6 +661,52 @@ func (c *Catalog) titlePostingArms(ctx context.Context, query searchQuery, types
 	return arms, nil
 }
 
+const storedRootKinds = "'movie','show'"
+
+// storedChildKinds splits the kinds of an arm that reads films or shows
+// together with seasons or episodes. mixed is false for any other arm.
+func storedChildKinds(arm storedPostingArm) (roots, children string, mixed bool) {
+	var root, child []string
+	for _, kind := range strings.Split(arm.kinds, ",") {
+		if strings.Contains(storedRootKinds, kind) {
+			root = append(root, kind)
+		} else {
+			child = append(child, kind)
+		}
+	}
+	return strings.Join(root, ","), strings.Join(child, ","), len(root) > 0 && len(child) > 0
+}
+
+// childArmsBelowRoots ranks the seasons and episodes of a mixed search below
+// the films and shows. A library holds dozens of episodes called "Home". They
+// get no name rank and searchChildDiscount, and arms of their own: the page
+// reads only the start of a list, which they would fill.
+func childArmsBelowRoots(arms []storedPostingArm) []storedPostingArm {
+	out := make([]storedPostingArm, 0, 2*len(arms))
+	for _, arm := range arms {
+		roots, children, mixed := storedChildKinds(arm)
+		if !mixed {
+			out = append(out, arm)
+			continue
+		}
+		child := arm
+		arm.kinds = roots
+		child.kinds, child.child, child.nameRank = children, true, core.UnmatchedTitleName
+		out = append(out, arm, child)
+	}
+	return out
+}
+
+// rootNameArms is the same for a count, which reads whole lists: one arm for
+// all kinds, in which only films and shows have a name rank.
+func rootNameArms(arms []storedPostingArm) []storedPostingArm {
+	out := slices.Clone(arms)
+	for i := range out {
+		_, _, out[i].rootNames = storedChildKinds(out[i])
+	}
+	return out
+}
+
 // Merge exact, article, title-prefix and word-prefix hits into their one
 // stored coverage range for counting. Optional sources contribute only where
 // that coverage does not already hold the title.
@@ -638,12 +715,13 @@ func consolidateSingleTermPostings(query searchQuery, arms []storedPostingArm) [
 		return arms
 	}
 	var kinds string
+	var rootNames bool
 	for _, arm := range arms {
 		if arm.coverage {
 			return arms
 		}
 		if kinds == "" {
-			kinds = arm.kinds
+			kinds, rootNames = arm.kinds, arm.rootNames
 		}
 	}
 	coverageGram := "v:" + query.join
@@ -656,8 +734,9 @@ func consolidateSingleTermPostings(query searchQuery, arms []storedPostingArm) [
 		switch {
 		case arm.franchise, strings.HasPrefix(arm.gram, "u:"), arm.tier == postingCorrection:
 			extra = append(extra, arm)
-		case !short && arm.tier == postingWordStart && arm.gram != coverageGram:
+		case !short && arm.tier == postingWordStart && (arm.gram != coverageGram || arm.gramEnd != ""):
 			// Strict vocabulary extensions (for example v:alphabet for "alpha").
+			// Several of them are one range that starts at the coverage gram.
 			extra = append(extra, arm)
 		case !short && arm.gramEnd != "" && (strings.HasPrefix(arm.gram, "n:") || strings.HasPrefix(arm.gram, "a:")):
 			// Multi-word joined prefixes not already covered by v:<word>.
@@ -665,15 +744,22 @@ func consolidateSingleTermPostings(query searchQuery, arms []storedPostingArm) [
 			extra = append(extra, arm)
 		}
 	}
-	return append(extra, storedPostingArm{gram: coverageGram, kinds: kinds, coverage: true})
+	return append(extra, storedPostingArm{gram: coverageGram, kinds: kinds, coverage: true, rootNames: rootNames})
 }
 
 const liveSearchImpactSQL = "ether_search_impact(CAST(t.popularity AS DOUBLE PRECISION),t.vote_count)"
 
 func storedPostingRank(arm storedPostingArm) (string, string) {
 	base := [...]string{"1.0", "0.96", "0.84", "0.72", "0.57", "0.50"}
-	tier := min(arm.tier, len(base)-1)
-	return fmt.Sprint(arm.nameRank), base[tier] + "+" + liveSearchImpactSQL
+	value := base[min(arm.tier, len(base)-1)]
+	if arm.base > 0 {
+		value = fmt.Sprint(float64(arm.base) / 1000)
+	}
+	score := value + "+" + liveSearchImpactSQL
+	if arm.child {
+		score = fmt.Sprintf("(%s)*%v", score, searchChildDiscount)
+	}
+	return fmt.Sprint(arm.nameRank), score
 }
 
 // storedPostingCompleteRead is the largest posting list (or gram range) a
@@ -723,6 +809,29 @@ func (c *Catalog) renderPostingRanks(ctx context.Context, arms []storedPostingAr
 // storedPostingRank.
 var storedPostingBase = [...]int{1000, 960, 840, 720, 570, 500}
 
+// The bases of an exact match on the name of a film's series, on a title's other
+// name, and of a title that lacks the article the viewer typed.
+const (
+	storedFranchiseBase = 1000 * searchFranchiseScore
+	storedOtherNameBase = 920
+	storedNoArticleBase = 890
+)
+
+// storedArmBase is arm's base. The discount of a season or episode is taken
+// off the base alone, so that a list stays in the order of its stored ranks.
+func storedArmBase(arm storedPostingArm) int {
+	base := storedPostingBase[min(arm.tier, len(storedPostingBase)-1)]
+	if arm.base > 0 {
+		base = arm.base
+	}
+	if arm.child {
+		return int(math.Round(float64(base) * searchChildDiscount))
+	}
+	return base
+}
+
+const storedRootName = "CASE WHEN p.kind IN (" + storedRootKinds + ") THEN %s ELSE 0 END"
+
 // storedPostingTiers lists the tiers a posting list of gram's namespace can
 // hold (makeStoredPostings).
 func storedPostingTiers(gram string) []int {
@@ -770,10 +879,13 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 		if arm.franchise {
 			rank = searchImpactRank("t")
 		}
-		base := strconv.Itoa(storedPostingBase[min(arm.tier, len(storedPostingBase)-1)])
+		base := strconv.Itoa(storedArmBase(arm))
 		if arm.coverage {
 			name = "CASE p.tier WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END"
 			base = "(CASE p.tier WHEN 0 THEN 1000 WHEN 1 THEN 960 WHEN 2 THEN 840 WHEN 3 THEN 720 ELSE 570 END)"
+		}
+		if arm.rootNames {
+			name = fmt.Sprintf(storedRootName, name)
 		}
 		// Integer thousandths divided once: equal sums are equal scores.
 		score := "(" + base + "+" + rank + ")/1000.0"
@@ -961,6 +1073,9 @@ func (c *Catalog) renderImpactPostingRanks(arms []storedPostingArm, visible stri
 		if arm.coverage {
 			name = "CASE p.tier WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END"
 			score = "(CASE p.tier WHEN 0 THEN 1.0 WHEN 1 THEN 0.96 WHEN 2 THEN 0.84 WHEN 3 THEN 0.72 ELSE 0.57 END)+" + liveSearchImpactSQL
+		}
+		if arm.rootNames {
+			name = fmt.Sprintf(storedRootName, name)
 		}
 		if count {
 			// Only these confidence classes are used by the count.

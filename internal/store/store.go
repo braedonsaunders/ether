@@ -626,7 +626,7 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			"busy_timeout(10000)",
 			fmt.Sprintf("cache_size(%d)", -cacheKiB),
 			"foreign_keys(1)",
-			fmt.Sprintf("journal_size_limit(%d)", journalSizeLimit),
+			fmt.Sprintf("journal_size_limit(%d)", retainedWAL),
 			fmt.Sprintf("mmap_size(%d)", mmapBytes),
 			"synchronous("+synchronous+")",
 			"temp_store(MEMORY)",
@@ -664,7 +664,7 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 		// A start that did not finish copying its snapshot left the main
 		// file fenced. Fence it again before any connection can write to it.
 		if gate := fenceInterruptedSnapshot(path); gate != nil && !backgroundSnapshot {
-			if err := finishFencedSnapshot(ctx, gate, nil, nil); err != nil {
+			if err := finishFencedSnapshot(ctx, gate, nil, nil, &snapshotYield{}); err != nil {
 				return nil, err
 			}
 		}

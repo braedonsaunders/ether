@@ -476,6 +476,24 @@ func appendSoftSubtitleOutput(args []string, s runSpec) []string {
 	return append(args, "-map", fmt.Sprintf("0:%d", s.SoftSubtitleIndex), "-c:s", "ass", "-f", "ass", "-ignore_readorder", "1", "-flush_packets", "1", s.SoftSubtitlePath)
 }
 
+// stripDolbyVisionFilter takes the Dolby Vision layer out of a copied picture and
+// leaves its HDR10 or SDR base as it is, byte for byte. HEVC carries the layer in
+// NAL units of two types of its own. dovi_rpu also reads all the others, and refuses
+// every keyframe of a film whose buffering period names a decoder model that its
+// SPS does not have (#1941): then no segment ever begins. Only Matroska needs it
+// all the same, whose muxer would go on writing the Dolby Vision record.
+func stripDolbyVisionFilter(container string, v *core.StreamInfo) string {
+	const units = "filter_units=remove_types=62|63"
+	switch {
+	case v.Codec == "hevc" && container != ContainerMatroska:
+		return units
+	case v.DolbyVisionProfile == 7:
+		// Older versions of dovi_rpu remove the trailing RPU only.
+		return "dovi_rpu=strip=1," + units
+	}
+	return "dovi_rpu=strip=1"
+}
+
 // Segmented Matroska carries parameter sets only in the header's
 // CodecPrivate, and Plex's native player keeps the header it opened with:
 // one EXT-X-MAP, never refetched. A failover to an encode with different
@@ -942,14 +960,7 @@ func buildCodecArgs(s runSpec) []string {
 				mp4Sets = ""
 			}
 			if d.StripDolbyVision {
-				filter := "dovi_rpu=strip=1"
-				if v.DolbyVisionProfile == 7 {
-					// Profile 7 can carry many enhancement-layer NALs in one
-					// access unit. Remove all of them, not just the trailing
-					// RPU handled by older dovi_rpu implementations. The
-					// HDR10 base NALs remain byte-for-byte unchanged.
-					filter += ",filter_units=remove_types=62|63"
-				}
+				filter := stripDolbyVisionFilter(d.Container, v)
 				if ps := matroskaCopyParameterSets(d, v); ps != "" {
 					filter += "," + ps
 				}

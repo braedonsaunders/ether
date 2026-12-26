@@ -1038,11 +1038,24 @@ func (c *RemoteHostClient) KindUpsert(ctx context.Context, kindKey string, items
 	return out.Accepted, err
 }
 
-// KindDelete removes items from a push-mode kind library.
+// KindDelete removes items from a push-mode kind library, with everything in them.
 func (c *RemoteHostClient) KindDelete(ctx context.Context, kindKey string, externalIDs []string) error {
-	_, err := c.callJSON(ctx, http.MethodPost, "/ether/plugin-host/kinds/"+url.PathEscape(kindKey)+"/delete",
-		map[string]any{"externalIds": externalIDs}, nil, false)
+	_, err := c.KindDeleteKeeping(ctx, kindKey, externalIDs, false)
 	return err
+}
+
+// KindDeleteKeeping is KindDelete that leaves, with keepTouched, an item that any viewer
+// has a favourite, a rating, a playlist entry or a resume position on, or on something in
+// it. Pass it when you remove titles that could still be played. kept has those of
+// externalIDs that stay, and is nil from an Ether that doesn't know the option and has
+// deleted them all.
+func (c *RemoteHostClient) KindDeleteKeeping(ctx context.Context, kindKey string, externalIDs []string, keepTouched bool) (kept []string, err error) {
+	var out struct {
+		Kept []string `json:"kept"`
+	}
+	_, err = c.callJSON(ctx, http.MethodPost, "/ether/plugin-host/kinds/"+url.PathEscape(kindKey)+"/delete",
+		map[string]any{"externalIds": externalIDs, "keepTouched": keepTouched}, &out, false)
+	return out.Kept, err
 }
 
 // KindItems reads the plugin's own kind library back, keyset-paged.

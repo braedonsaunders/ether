@@ -2,8 +2,11 @@ package collections
 
 import (
 	"context"
+	"fmt"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -127,11 +130,68 @@ func (s *Service) repairMemberTiers(ctx context.Context) {
 	}
 }
 
+// servedEntries are the native titles one read request has hydrated for
+// serving. A Home places many collections and proves its rows several times;
+// each title's stored facts are read once for all of them.
+type servedEntries struct {
+	mu sync.Mutex
+	m  map[core.RatingKey]*entry
+}
+
+func (s *Service) servedEntries(ctx context.Context, includeFuture bool) *servedEntries {
+	if !reqmemo.Active(ctx) {
+		return nil
+	}
+	shared, err := reqmemo.Do(ctx, fmt.Sprintf("collections:served-entries:%p:%t", s, includeFuture), func() (*servedEntries, error) {
+		return &servedEntries{m: make(map[core.RatingKey]*entry)}, nil
+	})
+	if err != nil {
+		return nil
+	}
+	return shared
+}
+
+// take adds the entries already read to snap and returns the keys left to
+// read. A plugin's title can depend on the viewer asking, and a title that
+// was missing may since have arrived, so both are always read.
+func (r *servedEntries) take(keys []core.RatingKey, snap *snapshot) []core.RatingKey {
+	if r == nil {
+		return keys
+	}
+	var missing []core.RatingKey
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, key := range keys {
+		if e := r.m[key]; e != nil {
+			snap.entries[key] = e
+		} else {
+			missing = append(missing, key)
+		}
+	}
+	return missing
+}
+
+func (r *servedEntries) add(entries map[core.RatingKey]*entry) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key, e := range entries {
+		if !key.IsPluginKey() {
+			r.m[key] = e
+		}
+	}
+}
+
 // snapshotForServe returns the entries serving a built collection reads:
 // its own keys, hydrated by primary key. It never reads the catalogue
-// beyond them.
+// beyond them. The entries are the same for every viewer; the caller applies
+// the viewer's rules to them.
 func (s *Service) snapshotForServe(ctx context.Context, keys []core.RatingKey, includeFuture bool) (*snapshot, error) {
 	snap := &snapshot{entries: make(map[core.RatingKey]*entry, len(keys))}
+	shared := s.servedEntries(ctx, includeFuture)
+	keys = shared.take(keys, snap)
 	if len(keys) == 0 {
 		return snap, nil
 	}
@@ -141,9 +201,12 @@ func (s *Service) snapshotForServe(ctx context.Context, keys []core.RatingKey, i
 	}
 	in := newInterner()
 	now := s.now()
+	read := make(map[core.RatingKey]*entry, len(titles))
 	for _, t := range titles {
-		snap.entries[t.Key] = entryFromTitle(t, in, now)
+		e := entryFromTitle(t, in, now)
+		snap.entries[t.Key], read[t.Key] = e, e
 	}
+	shared.add(read)
 	return snap, nil
 }
 

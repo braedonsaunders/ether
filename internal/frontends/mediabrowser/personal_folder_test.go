@@ -42,7 +42,7 @@ func homeFolderRow(id, title string) frontend.Row {
 	}}
 }
 
-func newHomeFolderServer(t *testing.T, surface frontend.Frontend, saved frontend.Host) *homeFolderServer {
+func newHomeFolderServer(t *testing.T, surface frontend.Frontend, saved frontend.Host, as ...func(*homeFolderServer) frontend.Experience) *homeFolderServer {
 	t.Helper()
 	s := &homeFolderServer{t: t, rows: []frontend.Row{homeFolderRow("home.films", "Trending Films"), homeFolderRow("home.series", "Trending Series")}}
 	s.ViewsFunc = func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
@@ -71,6 +71,9 @@ func newHomeFolderServer(t *testing.T, surface frontend.Frontend, saved frontend
 	}
 	host := saved
 	host.Experience = s
+	for _, wrap := range as {
+		host.Experience = wrap(s)
+	}
 	host.Sessions = frontendtest.Sessions{}
 	host.RecommendationRevision = func(int64) uint64 { return s.revision.Load() }
 	host.Identity = frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
@@ -168,6 +171,49 @@ func TestKnownHomeFolderAnswersDuringRebuild(t *testing.T) {
 			if w := s.get("ada", "/Items/"+films); w.Code != http.StatusNotFound {
 				t.Errorf("removed folder = %d %s, want 404", w.Code, w.Body)
 			}
+		})
+	}
+}
+
+// Infuse has its own Continue Watching, so it is not listed that folder.
+func TestUnlistedHomeFolderIsMissingDuringRebuild(t *testing.T) {
+	for _, surface := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
+		t.Run(string(surface.Describe().ID), func(t *testing.T) {
+			s := newHomeFolderServer(t, surface, frontend.Host{})
+			continuing := homeFolderRow("home.continue", "Continue Watching")
+			continuing.Purpose, continuing.Layout.Present.RowID = frontend.RowContinue, "row-continue"
+			s.setRows(false, continuing, homeFolderRow("home.films", "Trending Films"))
+			films := homeFolderID(t, 1, "home.films")
+			s.want("/Items?ParentId="+films, "In Trending Films")
+
+			unlisted := func(when string, viewer int64, token string) {
+				t.Helper()
+				id := homeFolderID(t, viewer, "home.continue")
+				if w := s.get(token, "/Items/"+id); w.Code != http.StatusNotFound {
+					t.Errorf("%s: %s's folder = %d %s, want 404", when, token, w.Code, w.Body)
+				}
+				for _, path := range []string{"/Items?ParentId=", "/Items/Latest?ParentId="} {
+					if w := s.get(token, path+id); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "In Continue Watching") {
+						t.Errorf("%s: %s%s for %s = %d %s, want it empty", when, path, id, token, w.Code, w.Body)
+					}
+				}
+			}
+			unlisted("current list", 1, "ada")
+			unlisted("current list", 2, "bob")
+
+			release := s.hold()
+			s.revision.Add(1)
+			started := time.Now()
+			unlisted("rebuild", 1, "ada")
+			if took := time.Since(started); took >= personalFolderWait {
+				t.Errorf("unlisted folders waited %s for the rebuild", took)
+			}
+			s.want("/Items/"+films, "Trending Films")
+			s.want("/Items?ParentId="+films, "In Trending Films")
+			s.want("/Items/Latest?ParentId="+films, "In Trending Films")
+			// Only the owner is answered from the last list. Others wait.
+			time.AfterFunc(2*personalConfigurationWait, release)
+			unlisted("rebuild", 2, "bob")
 		})
 	}
 }
@@ -271,5 +317,143 @@ func TestBoundedLatestLeavesRoomForShelfBuild(t *testing.T) {
 			}
 		})
 	}
+	wg.Wait()
+}
+
+// Devices that open Home together all wait for their own list of folders.
+// Their pages take every build slot, and must not keep the lists from one.
+func TestSeveralDevicesGetTheirHomeFoldersTogether(t *testing.T) {
+	const devices = 4
+	s := newHomeFolderServer(t, Jellyfin{MachineID: "test"}, frontend.Host{PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{} }})
+	views := s.ViewsFunc
+	var asked atomic.Int32
+	full := make(chan struct{})
+	s.ViewsFunc = func(ctx context.Context, v *frontend.Viewer) ([]frontend.View, error) {
+		// The first pages go on together, once they hold all three slots.
+		if asked.Add(1) == 3 {
+			close(full)
+		}
+		select {
+		case <-full:
+		case <-ctx.Done():
+		}
+		return views(ctx, v)
+	}
+	var wg sync.WaitGroup
+	for n := range devices {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(frontend.WithHomeResponseBudget(t.Context(), 20*time.Second), 21*time.Second)
+			defer cancel()
+			r := httptest.NewRequest(http.MethodGet, "/UserViews", nil).WithContext(ctx)
+			r.Header.Set("X-Emby-Token", "ada")
+			r.Header.Set("X-Emby-Device-Id", fmt.Sprint("tv-", n))
+			w := httptest.NewRecorder()
+			s.inst.Handler().ServeHTTP(w, r)
+			if body := w.Body.String(); w.Code != http.StatusOK || !strings.Contains(body, "Trending Films") || !strings.Contains(body, "Movies") {
+				t.Errorf("device %d: %d %.200s", n, w.Code, body)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Work that a page left out can finish while the page is on its way. The app
+// gets that page then, not an empty Home.
+func TestHomeViewsAreNotEmptyWhenPendingWorkSettles(t *testing.T) {
+	s := newHomeFolderServer(t, Jellyfin{MachineID: "test"}, frontend.Host{PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{} }})
+	s.setRows(true)
+	rows := s.RowsFunc
+	s.RowsFunc = func(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
+		defer frontend.HomeWorkSettled()
+		return rows(ctx, req)
+	}
+	w := s.getCtx(frontend.WithHomeResponseBudget(t.Context(), 20*time.Second), "ada", "/UserViews")
+	if body := w.Body.String(); w.Code != http.StatusOK || !strings.Contains(body, "Movies") {
+		t.Fatalf("views = %d %.200s, want the libraries", w.Code, body)
+	}
+}
+
+// judgedServer says which films the viewer may see now.
+type judgedServer struct {
+	*homeFolderServer
+	forbidden atomic.Bool // film 5
+}
+
+func (s *judgedServer) BatchTitles(_ context.Context, _ *frontend.Viewer, keys []frontend.RatingKey) ([]frontend.Title, error) {
+	var out []frontend.Title
+	for _, key := range keys {
+		if key != core.MovieKey(5) || !s.forbidden.Load() {
+			out = append(out, frontend.Title{Key: key, Type: core.TypeMovie})
+		}
+	}
+	return out, nil
+}
+
+// While titles are written somewhere all the time, the list and the folders are
+// there all the same. A title the viewer may not see any more is not, nor is a
+// folder that held nothing else.
+func TestHomeFoldersAreThereWhileTitlesChange(t *testing.T) {
+	for _, surface := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
+		for _, withdrawn := range []bool{false, true} {
+			var s *judgedServer
+			base := newHomeFolderServer(t, surface, frontend.Host{PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{} }}, func(b *homeFolderServer) frontend.Experience {
+				s = &judgedServer{homeFolderServer: b}
+				return s
+			})
+			films, only := homeFolderRow("home.films", "Trending Films"), homeFolderRow("home.only", "Only Five")
+			films.Items = append(films.Items, frontend.Title{Key: core.MovieKey(5), Type: core.TypeMovie, Title: "Film Five"})
+			only.Items = films.Items[1:]
+			s.setRows(false, films, only)
+			rows := base.RowsFunc
+			base.RowsFunc = func(ctx context.Context, req frontend.RowRequest) ([]frontend.Row, error) {
+				out, err := rows(ctx, req)
+				s.policy.Add(1) // a title changes after the rows were read
+				s.forbidden.Store(withdrawn)
+				return out, err
+			}
+			ask := func(path string) string {
+				w := s.getCtx(frontend.WithHomeResponseBudget(t.Context(), 10*time.Second), "bob", path)
+				if w.Code != http.StatusOK {
+					t.Errorf("%s = %d", path, w.Code)
+				}
+				return w.Body.String()
+			}
+			for range 2 {
+				if list := ask("/UserViews"); !strings.Contains(list, "Trending Films") || strings.Contains(list, "Only Five") == withdrawn {
+					t.Errorf("%T, withdrawn %t: list %.300s", surface, withdrawn, list)
+				}
+				if in := ask("/Items/Latest?ParentId=" + homeFolderID(t, 2, "home.films")); !strings.Contains(in, "In Trending Films") || strings.Contains(in, "Film Five") == withdrawn {
+					t.Errorf("%T, withdrawn %t: folder %.300s", surface, withdrawn, in)
+				}
+			}
+		}
+	}
+}
+
+// Two requests for the same list, with a change in between, both get it.
+func TestHomeViewsAskedTwiceAcrossAChange(t *testing.T) {
+	s := newHomeFolderServer(t, Jellyfin{MachineID: "test"}, frontend.Host{PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{} }})
+	views := s.ViewsFunc
+	reading, release := make(chan struct{}, 8), make(chan struct{})
+	s.ViewsFunc = func(ctx context.Context, v *frontend.Viewer) ([]frontend.View, error) {
+		reading <- struct{}{}
+		<-release
+		return views(ctx, v)
+	}
+	var wg sync.WaitGroup
+	ask := func(name string) {
+		wg.Go(func() {
+			w := s.getCtx(frontend.WithHomeResponseBudget(t.Context(), 20*time.Second), "ada", "/UserViews")
+			if body := w.Body.String(); w.Code != http.StatusOK || !strings.Contains(body, "Movies") || !strings.Contains(body, "Trending Films") {
+				t.Errorf("%s request: %d %.200s", name, w.Code, body)
+			}
+		})
+	}
+	ask("first")
+	<-reading // its build runs
+	s.revision.Add(1)
+	ask("second")
+	time.Sleep(50 * time.Millisecond) // it has seen the change
+	close(release)
 	wg.Wait()
 }

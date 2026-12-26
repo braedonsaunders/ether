@@ -101,7 +101,7 @@ func (c *Catalog) refreshTrend(ctx context.Context, name string, typ core.MediaT
 		ctx, release := withoutProviderBudget(ctx)
 		defer release()
 		if err == nil {
-			err = c.upsertSummaries(ctx, items, false)
+			err = c.upsertSummaries(context.WithValue(ctx, chartWriteKey{}, true), items, false)
 		}
 		if err != nil {
 			// Keep the entire last successful chart, not a partial page or an empty outage.

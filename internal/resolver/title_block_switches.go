@@ -20,15 +20,15 @@ CREATE INDEX resolver_title_block_switches_block ON resolver_title_block_switche
 `)
 }
 
-func (s *Service) persistTitleBlock(ctx context.Context, key core.RatingKey, id, name string, nodes []string) error {
+func (s *Service) persistTitleBlock(ctx context.Context, key core.RatingKey, id string, block titleBlock, nodes []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO resolver_title_blocks(rating_key,release_id,name) VALUES (?,?,?)
-		ON CONFLICT(rating_key,release_id) DO NOTHING`, int64(key), id, name); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO resolver_title_blocks(rating_key,release_id,name,content_key) VALUES (?,?,?,?)
+		ON CONFLICT(rating_key,release_id) DO UPDATE SET content_key=excluded.content_key WHERE excluded.content_key<>''`, int64(key), id, block.name, block.torrent); err != nil {
 		return err
 	}
 	for _, node := range nodes {
