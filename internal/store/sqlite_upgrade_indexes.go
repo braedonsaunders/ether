@@ -411,12 +411,18 @@ const (
 	unmeasuredHold = 2 * time.Microsecond
 )
 
-// A build that holds the writer for longer than savesHold waits, up to savesWait
-// for each index, until nobody has watched or saved anything for savesQuiet.
+// A build that holds the writer for longer than savesHold waits until nobody has watched or
+// saved anything for savesQuiet. On a server where people do something every second that
+// moment never comes, so all of them together wait savesWait at most: with ten minutes for
+// each of sixteen an update would hardly have moved for hours. From then on one goes when
+// nobody has waited behind the last for savesRest, or for savesShare times as long as that
+// held the writer.
 const (
 	savesHold  = 2 * time.Second
 	savesQuiet = 30 * time.Second
 	savesWait  = 10 * time.Minute
+	savesRest  = time.Minute
+	savesShare = 10
 	// savesFirst is how long any build waits for what somebody has saved and is
 	// still only in memory, so that no two builds follow each other over it.
 	savesFirst = 10 * time.Second
@@ -462,16 +468,15 @@ func (g *writeGate) putOffForSaves(table, index string, rows int64, now time.Tim
 	if g.swaps.holdOf(table, rows) <= savesHold {
 		return false
 	}
-	first, seen := g.swaps.savesPutOff[index]
-	if !seen {
-		if g.swaps.savesPutOff == nil {
-			g.swaps.savesPutOff = map[string]time.Time{}
-		}
-		first = now
-		g.swaps.savesPutOff[index] = now
-		storeLog().Info("store: an index build waits for a quiet moment", "index", index, "table", table, "rows", rows, "at_most", savesWait)
+	r := &g.swaps
+	if r.savesPutOff.IsZero() {
+		r.savesPutOff = now
+		storeLog().Info("store: an index build waits for a quiet moment", "index", index, "table", table, "rows", rows, "all_of_them_at_most", savesWait)
 	}
-	return now.Sub(first) < savesWait
+	if now.Sub(r.savesPutOff) < savesWait {
+		return true
+	}
+	return now.Sub(r.longBuilt) < max(savesRest, savesShare*r.longHeld)
 }
 
 // peopleBusy reports whether somebody watches, or saved something a moment ago.
@@ -576,6 +581,9 @@ func (g *writeGate) noteIndexHold(table string, rows int64, held time.Duration) 
 		g.swaps.holds = map[string]float64{}
 	}
 	g.swaps.holds[table] = float64(held) / float64(rows)
+	if held > savesHold {
+		g.swaps.longBuilt, g.swaps.longHeld = time.Now(), held
+	}
 }
 
 // swapsForIndex reports whether table's next index is built by a swap: when

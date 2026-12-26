@@ -1222,17 +1222,50 @@ func TestIndexBuildsWaitForAQuietMoment(t *testing.T) {
 	if !g.putOffForSaves("titles", "first", 4_000_000, now.Add(savesQuiet)) {
 		t.Error("doesn't wait for what is saved in memory only")
 	}
-	if g.putOffForSaves("titles", "first", 4_000_000, now.Add(savesWait)) {
-		t.Error("waits for ever")
-	}
-	if !g.putOffForSaves("titles", "second", 4_000_000, now.Add(savesWait)) {
-		t.Error("the next index doesn't wait for its own quiet moment")
-	}
-	last, waiting = time.Time{}, 0
+	waiting = 0
+	last = time.Time{}
 	watching := func() bool { return true }
 	g.watching.Store(&watching)
-	if !g.putOffForSaves("titles", "third", 4_000_000, now) {
+	if !g.putOffForSaves("titles", "first", 4_000_000, now) {
 		t.Error("doesn't wait although somebody watches")
+	}
+}
+
+// Where people do something all the time, sixteen long builds take minutes, not ten
+// minutes each: all of them share one wait, and then each leaves people a rest.
+func TestLongIndexBuildsShareTheirWait(t *testing.T) {
+	g := &writeGate{}
+	busy := func() bool { return true }
+	g.watching.Store(&busy)
+	const hold, builds = 15 * time.Second, 16
+	now := time.Now()
+	began := now
+	var rests []time.Duration
+	for i := range builds {
+		asked := now
+		for g.putOffForSaves("titles", fmt.Sprint("index ", i), 4_000_000, now) {
+			now = now.Add(time.Second)
+		}
+		rests = append(rests, now.Sub(asked))
+		now = now.Add(hold)
+		g.noteIndexHold("titles", 4_000_000, hold)
+		g.swaps.longBuilt = now
+	}
+	if rests[0] != savesWait {
+		t.Errorf("the first waits %s", rests[0])
+	}
+	for i, rest := range rests[1:] {
+		if rest != savesShare*hold {
+			t.Errorf("build %d begins %s after a build of %s", i+2, rest, hold)
+		}
+	}
+	if took := now.Sub(began); took > time.Hour {
+		t.Errorf("%d builds take %s", builds, took)
+	}
+	// A short one leaves a minute.
+	g.swaps.longHeld = 3 * time.Second
+	if !g.putOffForSaves("titles", "last", 4_000_000, now.Add(savesRest-time.Second)) || g.putOffForSaves("titles", "last", 4_000_000, now.Add(savesRest)) {
+		t.Error("the rest after a short build is not a minute")
 	}
 }
 

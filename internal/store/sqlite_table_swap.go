@@ -1627,9 +1627,10 @@ type swapRegistry struct {
 	// putOffIndex and putOffSeen which one did last, and when.
 	putOff, putOffSeen time.Time
 	putOffIndex        string
-	// savesPutOff is when each index first waited for a quiet moment
-	// (putOffForSaves).
-	savesPutOff map[string]time.Time
+	// savesPutOff is when an index first waited for a quiet moment (putOffForSaves),
+	// longBuilt when the last long build ended and longHeld how long it held the writer.
+	savesPutOff, longBuilt time.Time
+	longHeld               time.Duration
 	// built are the indexes this process built one by one.
 	built map[string]bool
 	// progress is when a swap last took a turn.
