@@ -3382,6 +3382,11 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		}
 		pages = append(pages, leafPage{i, eps, regularSeasons, countSeasons, shared})
 	}
+	var counted []frontend.Title
+	for _, page := range pages {
+		counted = append(counted, page.episodes...)
+	}
+	waiting := s.waitingEpisodes(ctx, pr, counted)
 	// Grouped shows and individually scoped seasons can miss the canonical
 	// prefetch. Read their episode state together after resolving membership.
 	fallback := s.stateFor(ctx, pr, missingState)
@@ -3391,10 +3396,13 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		if page.useSharedState {
 			st = states
 		}
-		viewed := 0
+		viewed, leaves := 0, 0
 		for _, e := range eps {
-			if st[e.Key].ViewCount > 0 {
-				viewed++
+			switch {
+			case st[e.Key].ViewCount > 0:
+				viewed, leaves = viewed+1, leaves+1
+			case !waiting[e.Key]:
+				leaves++
 			}
 		}
 		// The episodes just counted are the ones the viewer can list and
@@ -3403,7 +3411,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		// from the same list as viewedLeafCount and a fully watched show
 		// or season reads as watched.
 		items[i].ViewedLeafCount = model.Ptr(viewed)
-		items[i].LeafCount = model.Ptr(len(eps))
+		items[i].LeafCount = model.Ptr(leaves)
 		if page.countSeasons {
 			items[i].ChildCount = model.Ptr(page.regularSeasons)
 		}

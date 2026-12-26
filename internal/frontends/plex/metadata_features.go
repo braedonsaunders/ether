@@ -331,12 +331,16 @@ type seasonLeafCount struct{ aired, played int }
 func (s *Server) showSeasonLeafCounts(ctx context.Context, pr *Request, show frontend.RatingKey, episodes []frontend.Title) map[int]seasonLeafCount {
 	episodes = s.visibleTitles(ctx, pr.User, episodes)
 	states := s.stateFor(ctx, pr, episodes)
+	waiting := s.waitingEpisodes(ctx, pr, episodes)
 	counts := map[int]seasonLeafCount{}
 	for season, episodes := range s.presentedSeasons(ctx, pr, show, episodes) {
-		count := seasonLeafCount{aired: len(episodes)}
+		var count seasonLeafCount
 		for _, ep := range episodes {
-			if states[ep.Key].ViewCount > 0 {
-				count.played++
+			switch {
+			case states[ep.Key].ViewCount > 0:
+				count.played, count.aired = count.played+1, count.aired+1
+			case !waiting[ep.Key]:
+				count.aired++
 			}
 		}
 		counts[season] = count

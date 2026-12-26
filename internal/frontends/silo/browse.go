@@ -46,7 +46,7 @@ func titleDTO(t frontend.Title, state frontend.WatchStatus) map[string]any {
 	if t.Type == "show" && !t.LastAirDate.IsZero() {
 		out["last_air_date"] = t.LastAirDate.Format("2006-01-02")
 	}
-	if t.Type == "movie" || t.Type == "episode" {
+	if (t.Type == "movie" || t.Type == "episode") && !t.AwaitingEpisodeRelease {
 		out["play_content_id"] = id
 	}
 	// Progress is not part of a title: in-progress home cards add it

@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -15,7 +16,51 @@ import (
 // episodes released after settled, or named in judge, are not counted:
 // their keys are returned for the caller to judge one by one. A zero
 // settled counts every aired episode. One count statement covers all shows.
+// Episodes that wait for a copy are left out.
 func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows []core.RatingKey, settled time.Time, judge []core.RatingKey) (map[core.RatingKey]core.AiredEpisodeTally, error) {
+	until := c.now().Unix()
+	if !settled.IsZero() {
+		until = min(until, settled.Unix())
+	}
+	waiting, err := c.waitingEpisodes(ctx, uniqueRatingKeys(shows), userID, until)
+	if err != nil {
+		return nil, err
+	}
+	if len(waiting) == 0 {
+		return c.airedEpisodeTallies(ctx, userID, shows, settled, judge)
+	}
+	var others, held []core.RatingKey
+	named, waits := slices.Clone(judge), map[core.RatingKey]bool{}
+	for _, show := range shows {
+		if len(waiting[show]) == 0 {
+			others = append(others, show)
+			continue
+		}
+		held = append(held, show)
+		for _, episode := range waiting[show] {
+			if !slices.Contains(judge, episode.key) {
+				named, waits[episode.key] = append(named, episode.key), true
+			}
+		}
+	}
+	out, err := c.airedEpisodeTallies(ctx, userID, others, settled, judge)
+	if err != nil {
+		return nil, err
+	}
+	rest, err := c.airedEpisodeTallies(ctx, userID, held, settled, named)
+	if err != nil {
+		return nil, err
+	}
+	for show, tally := range rest {
+		before := len(tally.Judge)
+		tally.Judge = slices.DeleteFunc(tally.Judge, func(key core.RatingKey) bool { return waits[key] })
+		tally.Total -= before - len(tally.Judge)
+		out[show] = tally
+	}
+	return out, nil
+}
+
+func (c *Catalog) airedEpisodeTallies(ctx context.Context, userID int64, shows []core.RatingKey, settled time.Time, judge []core.RatingKey) (map[core.RatingKey]core.AiredEpisodeTally, error) {
 	out := make(map[core.RatingKey]core.AiredEpisodeTally, len(shows))
 	var keys []core.RatingKey
 	for _, show := range shows {

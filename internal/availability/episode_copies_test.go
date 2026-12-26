@@ -383,3 +383,57 @@ func TestANewEpisodeGoesBeforeTheChecksOfShownOnes(t *testing.T) {
 	}
 	x.want(1, 1, true, "a new episode of a series that few know")
 }
+
+// A waiting episode is counted nowhere. Whoever has begun it keeps it, and nobody else
+// sees it for that.
+func TestAWaitingEpisodeIsNotCountedAndABegunOneStays(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	x.series(1, "Copper Field", "2026-12-10", "2026-12-11")
+	x.post("Copper.Field.S02E01.1080p.WEB.H264-QUAY")
+	x.until("2026-12-11 12:10")
+	ctx, show, waiting := t.Context(), core.ShowKey(1), core.EpisodeKey(1, 2, 2)
+	count := func(viewer int64, want int) {
+		t.Helper()
+		tallies, err := x.cat.AiredEpisodeTallies(ctx, viewer, []core.RatingKey{show}, time.Time{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := tallies[show].Seasons[2].Aired; got != want || tallies[show].Total != want || len(tallies[show].Judge) != 0 {
+			t.Fatalf("viewer %d counts %+v, want %d", viewer, tallies[show], want)
+		}
+	}
+	count(7, 1)
+	title, err := x.cat.CachedTitle(ctx, show)
+	if err != nil || title.LeafCount != 1 {
+		t.Fatalf("the series has %d episodes, want 1: %v", title.LeafCount, err)
+	}
+	begin := func(viewer int64, at time.Time) {
+		t.Helper()
+		if _, err := x.svc.db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,view_offset_ns,last_viewed_at,updated_at) VALUES(?,?,1000,?,?)`, viewer, int64(waiting), at.UnixNano(), at.UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	begin(7, x.now)
+	begin(9, x.now.AddDate(0, 0, -100)) // too long ago to look for on every page
+	x.now = x.now.Add(time.Minute)
+	episode, err := x.cat.CachedTitle(ctx, waiting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for viewer, want := range map[int64]int{7: 1, 8: 0, 9: 0} {
+		seen := core.WithCatalogViewer(ctx, &core.User{ID: viewer})
+		if got := x.svc.FilterDiscovery(seen, []core.Title{*episode}); len(got) != want {
+			t.Errorf("viewer %d sees %d waiting episodes, want %d", viewer, len(got), want)
+		}
+		if f, err := x.svc.PagingFilter(seen, core.Filter{Type: core.TypeEpisode}); err != nil || len(f.AvailabilityKeepKeys) != want {
+			t.Errorf("viewer %d keeps %v in lists, want %d: %v", viewer, f.AvailabilityKeepKeys, want, err)
+		}
+		for _, other := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+			if f, err := x.svc.PagingFilter(seen, core.Filter{Type: other}); err != nil || len(f.AvailabilityKeepKeys) != 0 {
+				t.Errorf("viewer %d has another %s filter for it: %v, %v", viewer, other, f.AvailabilityKeepKeys, err)
+			}
+		}
+	}
+	count(7, 2)
+	count(8, 1)
+}

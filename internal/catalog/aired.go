@@ -97,6 +97,15 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		return c.loadAiredCounts(ctx, now, keys)
 	}
 
+	// Only a show whose newest episode is as new as that can have one that waits.
+	leaveOut := func(now time.Time, seasons map[airedSeasonID]seasonAired) error {
+		if c == nil {
+			return nil
+		}
+		fresh := c.showsAiredAfterGate(showKeys, seasons)
+		return c.leaveOutWaiting(ctx, items, fresh, now.Unix())
+	}
+
 	// The same show is hydrated through several rows on home, queue and postplay
 	// requests with overlapping subsets of shows. Share tallies per show for
 	// this short-lived request read so subsets never repeat the season/episode scans.
@@ -137,7 +146,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 			memo.shows[k] = sh
 		}
 		applyAiredResult(items, memo.seasons, memo.shows)
-		return nil
+		return leaveOut(memo.now, memo.seasons)
 	}
 
 	res, err := load(now, showKeys)
@@ -145,7 +154,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		return err
 	}
 	applyAiredResult(items, res.seasons, res.shows)
-	return nil
+	return leaveOut(now, res.seasons)
 }
 
 // loadAiredCounts shares the counts of a show among pages and viewers

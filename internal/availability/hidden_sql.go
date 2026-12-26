@@ -245,6 +245,9 @@ func (s *Service) pagingFilterFor(ctx context.Context, f core.Filter, input disc
 		}
 		if showGate && input.tvFeed {
 			f.EpisodeGateCutoff = input.episodeGateCutoff.Unix()
+			if begun := s.begunWaiting(ctx, input); len(begun) > 0 && (f.Type == "" || f.Type == core.TypeEpisode) {
+				f.AvailabilityKeepKeys = append(slices.Clone(f.AvailabilityKeepKeys), begun...)
+			}
 		}
 		return f, nil
 	}

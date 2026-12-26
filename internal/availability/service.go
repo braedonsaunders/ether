@@ -140,6 +140,9 @@ type Service struct {
 	filmsRejudged        bool            // guarded by runMu
 	episodesRejudged     bool
 	hasLocalFiles        bool
+	hasWatchState        bool
+	begunMu              sync.Mutex
+	begun                map[int64]begunEpisodes // by viewer; guarded by begunMu
 	ownFilesNew          atomic.Bool
 	ownFilesDue          time.Time                    // guarded by runMu
 	ownUndatedNew        bool                         // guarded by runMu
@@ -209,6 +212,10 @@ func New(d Deps) (*Service, error) {
 	if rows, err := d.DB.Query(`SELECT 1 FROM availability_gate LIMIT 0`); err == nil {
 		rows.Close()
 		s.hasGateTable = true
+	}
+	if rows, err := d.DB.Query(`SELECT 1 FROM state_watch LIMIT 0`); err == nil {
+		rows.Close()
+		s.hasWatchState = true
 	}
 	if rows, err := d.DB.Query(`SELECT 1 FROM local_file_episodes LIMIT 0`); err == nil {
 		rows.Close()

@@ -37,7 +37,7 @@ func (s *Service) FilterDiscoveryAtRevision(ctx context.Context, items []core.Ti
 	snap := s.snapshotFor(ctx)
 	for _, t := range items {
 		if snap.needsEvidence(t) {
-			return s.filterDiscoverySnapshotAtRevision(ctx, items, snap, revision)
+			return s.withBegun(ctx, items, s.filterDiscoverySnapshotAtRevision(ctx, items, snap, revision), snap)
 		}
 	}
 	out := make([]core.Title, len(items))

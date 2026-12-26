@@ -540,6 +540,8 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 			watched, unplayed, progressing := 0, 1, 0
 			if played {
 				watched, unplayed = 1, 0
+			} else if t.AwaitingEpisodeRelease {
+				unplayed = 0 // nobody can have played it yet
 			}
 			if inProgress {
 				progressing = 1
