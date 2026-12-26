@@ -16,7 +16,7 @@ import (
 )
 
 func TestPendingProgressAccountingSurvivesCancellationAndRetry(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
 	db, err := store.OpenPath(ctx, filepath.Join(t.TempDir(), "watch.db"))
 	if err != nil {

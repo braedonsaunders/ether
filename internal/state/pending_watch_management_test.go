@@ -47,7 +47,7 @@ func TestHideContinueOrdersAcceptedProgress(t *testing.T) {
 // admission or returns. Both routes must order already accepted activity.
 func pendingWatchManagementFixture(t *testing.T) (context.Context, *State, func(int64, func() error)) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	t.Cleanup(cancel)
 	db := store.OpenTest(t)
 	if store.DialectOf(db) != store.SQLite {

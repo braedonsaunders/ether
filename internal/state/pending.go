@@ -34,6 +34,11 @@ const (
 	pendingTurn = 30 * time.Second
 	// pendingTogether is how many entries that waited are written in one transaction.
 	pendingTogether = 50
+	// pendingHold is how long they may hold the writer before the rest gets in line
+	// again. On a slow disk each reads its pages while others wait, and fifty would
+	// not be done within pendingTurn: all would be undone, and the same fifty tried
+	// again without an end.
+	pendingHold = 500 * time.Millisecond
 	// pendingStands is how long the worker stands in the line before others hand it
 	// their marks at once: they would wait behind it.
 	pendingStands = 100 * time.Millisecond
@@ -70,6 +75,7 @@ type pendingWrites struct {
 	giveUp  context.CancelFunc
 	stands  atomic.Int64 // since when the worker waits for the writer, 0 if it doesn't
 	limit   time.Duration
+	hold    time.Duration
 	s       *State
 }
 
@@ -83,7 +89,7 @@ func idlePendingWrites(s *State) *pendingWrites {
 	// Pending revisions may be embedded in durable row views. Start each
 	// queue with a fresh sequence range so a crash cannot revive an old one.
 	p := &pendingWrites{s: s, seq: uint64(time.Now().UnixNano()), entries: make(map[progressKey]pendingWrite), wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
-	p.limit = pendingTurn
+	p.limit, p.hold = pendingTurn, pendingHold
 	p.attempt, p.giveUp = context.WithCancel(context.Background())
 	return p
 }
@@ -317,7 +323,8 @@ func (p *pendingWrites) turn(ctx context.Context) (context.Context, context.Canc
 }
 
 // applyTogether writes changes of what is watched in one transaction and takes them
-// off the queue. It returns how many are written, and the error of the one after them.
+// off the queue, as many as get done in pendingHold and at least one. It returns how
+// many are written, and the error of the one after them.
 func (p *pendingWrites) applyTogether(ctx context.Context, keys []progressKey, writes []pendingWrite) (written int, err error) {
 	s := p.s
 	if err := s.lockWrites(ctx); err != nil {
@@ -337,9 +344,13 @@ func (p *pendingWrites) applyTogether(ctx context.Context, keys []progressKey, w
 	}
 	defer tx.Rollback()
 	watchWriteBegan(ctx)
+	began := time.Now()
 	grouped := context.WithValue(ctx, watchGroupKey{}, &watchGroup{tx})
 	done := 0
 	for i, k := range keys {
+		if i > 0 && time.Since(began) >= p.hold {
+			break
+		}
 		var applied []Event
 		if applied, err = s.applyWatchChainLocked(grouped, k, writes[i].progress, true); err != nil {
 			break

@@ -77,6 +77,40 @@ func TestQueueKeepsItsPlaceBesideASync(t *testing.T) {
 	}
 }
 
+// Where each entry takes long, they don't hold the writer until all are done: what is
+// written stays written, and the rest gets in line again behind whoever waits.
+func TestSlowEntriesLeaveTheWriterInBetween(t *testing.T) {
+	ctx := t.Context()
+	s, db := pendingFixture(t)
+	defer s.Close(context.WithoutCancel(ctx))
+	s.pending.hold = time.Millisecond
+	turns := map[*sql.Tx]bool{}
+	s.SetJournalGate(func(attempt context.Context, tx *sql.Tx, _ int64) (int64, bool, error) {
+		turns[tx] = true
+		time.Sleep(2 * time.Millisecond)
+		return 0, false, attempt.Err()
+	})
+	sync, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sync.Rollback()
+	const films = 8
+	for film := range films {
+		if err := s.Progress(ctx, 1, core.MovieKey(int64(film+1)), 20*time.Minute, time.Hour, "stopped"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sync.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	<-s.WatchWritesIdle()
+	var stored int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM state_watch WHERE user_id=1 AND view_offset_ns>0`).Scan(&stored); err != nil || stored != films || len(turns) != films {
+		t.Fatalf("%d of %d positions stored in %d turns, %v", stored, films, len(turns), err)
+	}
+}
+
 // One entry that cannot be written doesn't take the others with it.
 func TestEntriesWrittenTogetherFailAlone(t *testing.T) {
 	ctx := t.Context()
