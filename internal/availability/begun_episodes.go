@@ -2,6 +2,7 @@ package availability
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -17,12 +18,14 @@ const (
 )
 
 type begunEpisodes struct {
-	keys  []core.RatingKey
-	until time.Time
+	keys   []core.RatingKey
+	others []core.RatingKey // begun a moment ago, and they don't wait
+	until  time.Time
 }
 
 // begunWaiting are the waiting episodes that this viewer has begun or watched. They
-// stay where they were for them, and are shown to nobody else for it.
+// stay where they were for them, and are shown to nobody else for it. A position counts
+// before it is stored: the other lists of the viewer know it by then, too.
 func (s *Service) begunWaiting(ctx context.Context, input discoverySnapshot) []core.RatingKey {
 	viewer := core.CatalogViewerID(ctx)
 	if viewer == 0 || !s.hasWatchState || !s.hasCatalogTitles || !s.hasGateTable || input.gatePolicy == "" ||
@@ -32,27 +35,33 @@ func (s *Service) begunWaiting(ctx context.Context, input discoverySnapshot) []c
 	s.begunMu.Lock()
 	known, ok := s.begun[viewer]
 	s.begunMu.Unlock()
-	if ok && input.now.Before(known.until) {
-		return known.keys
-	}
-	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT w.rating_key FROM state_watch w JOIN catalog_titles e ON e.key=w.rating_key
- WHERE w.user_id=? AND w.last_viewed_at>? AND (w.view_offset_ns>0 OR w.view_count>0)
- AND e.type='episode' AND e.released_ts>? AND e.released_ts<=? AND NOT `+store.AvailabilityGateVisibleSQL("e.key")+` ORDER BY w.last_viewed_at DESC LIMIT 200`,
-		viewer, input.now.Add(-begunAge).UnixNano(), input.episodeGateCutoff.Unix(), input.now.Unix(), input.gatePolicy)
-	if err != nil {
-		return known.keys
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if rows.Scan(&key) != nil {
+	fresh := ok && input.now.Before(known.until)
+	if !fresh {
+		keys, err := s.waitingOf(ctx, input, `state_watch w JOIN catalog_titles e ON e.key=w.rating_key WHERE w.user_id=? AND w.last_viewed_at>? AND (w.view_offset_ns>0 OR w.view_count>0)`, `w.last_viewed_at DESC`,
+			viewer, input.now.Add(-begunAge).UnixNano())
+		if err != nil {
 			return known.keys
 		}
-		keys = append(keys, key)
+		known = begunEpisodes{keys: keys, until: input.now.Add(begunTTL)}
 	}
-	if rows.Err() != nil {
+	var pending []core.RatingKey
+	if s.d.PendingWatch != nil {
+		pending = slices.DeleteFunc(s.d.PendingWatch(viewer), func(key core.RatingKey) bool {
+			return key.Kind() != core.KindEpisode || slices.Contains(known.keys, key) || slices.Contains(known.others, key)
+		})
+	}
+	if fresh && len(pending) == 0 {
 		return known.keys
+	}
+	if len(pending) > 0 {
+		source, encoded := s.discoveryKeys(pending)
+		waiting, err := s.waitingOf(ctx, input, `catalog_titles e WHERE e.key IN (`+source+`)`, `e.key`, encoded)
+		if err != nil {
+			return known.keys
+		}
+		// The remembered lists are in use elsewhere and never changed.
+		known.keys = slices.Concat(known.keys, waiting)
+		known.others = slices.Concat(known.others, slices.DeleteFunc(pending, func(key core.RatingKey) bool { return slices.Contains(waiting, key) }))
 	}
 	s.begunMu.Lock()
 	defer s.begunMu.Unlock()
@@ -62,8 +71,28 @@ func (s *Service) begunWaiting(ctx context.Context, input discoverySnapshot) []c
 	if s.begun == nil {
 		s.begun = map[int64]begunEpisodes{}
 	}
-	s.begun[viewer] = begunEpisodes{keys, input.now.Add(begunTTL)}
-	return keys
+	s.begun[viewer] = known
+	return known.keys
+}
+
+// waitingOf are the episodes of a list that wait for a copy.
+func (s *Service) waitingOf(ctx context.Context, input discoverySnapshot, from, order string, args ...any) ([]core.RatingKey, error) {
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT e.key FROM `+from+`
+ AND e.type='episode' AND e.released_ts>? AND e.released_ts<=? AND NOT `+store.AvailabilityGateVisibleSQL("e.key")+` ORDER BY `+order+` LIMIT 200`,
+		append(args, input.episodeGateCutoff.Unix(), input.now.Unix(), input.gatePolicy)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
 }
 
 // withBegun puts the viewer's begun episodes back into a list, each in its place.

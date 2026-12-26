@@ -89,7 +89,19 @@ func testBegunWaitingEpisode(t *testing.T, later bool) {
 			t.Fatal(err)
 		}
 	}
+	stored := func() {}
 	if !later {
+		// Somebody else writes for as long as the first pages are read, so the position
+		// isn't stored yet.
+		tx, err := a.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_meta(k,v) VALUES('writer-held','1')`); err != nil {
+			t.Fatal(err)
+		}
+		stored = func() { _ = tx.Rollback() }
+		defer stored()
 		begin()
 	}
 	a.publishLibrarySections()
@@ -221,6 +233,7 @@ func testBegunWaitingEpisode(t *testing.T, later bool) {
 		return
 	}
 	keeps("begun", 3)
+	stored()
 	keeps("once more", 3)
 	copyOf(3)
 	keeps("with its copy", 3)
