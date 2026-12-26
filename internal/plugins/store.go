@@ -149,14 +149,15 @@ const (
 // "viewers.write_watch_state", "collections", "folders", "livetv", "secrets",
 // "events").
 type Grants struct {
-	Viewers            []int64  `json:"viewers,omitempty"`
-	Folders            []string `json:"folders,omitempty"`
-	LiveTVSources      []string `json:"livetvSources,omitempty"`
-	LiveTVIncludeAdult *bool    `json:"livetvIncludeAdult,omitempty"`
-	LocalHosts         []string `json:"localHosts,omitempty"`
-	OperatorHosts      []string `json:"operatorHosts,omitempty"`
-	Revoked            []string `json:"revoked,omitempty"`
-	LAN                bool     `json:"lan,omitempty"`
+	Viewers               []int64  `json:"viewers,omitempty"`
+	Folders               []string `json:"folders,omitempty"`
+	LiveTVSources         []string `json:"livetvSources,omitempty"`
+	LiveTVExcludedSources []string `json:"livetvExcludedSources,omitempty"`
+	LiveTVIncludeAdult    *bool    `json:"livetvIncludeAdult,omitempty"`
+	LocalHosts            []string `json:"localHosts,omitempty"`
+	OperatorHosts         []string `json:"operatorHosts,omitempty"`
+	Revoked               []string `json:"revoked,omitempty"`
+	LAN                   bool     `json:"lan,omitempty"`
 }
 
 // keepOmitted preserves owner choices when a reinstall supplies only some grants.
@@ -169,6 +170,9 @@ func (g *Grants) keepOmitted(old Grants) {
 	}
 	if g.LiveTVSources == nil {
 		g.LiveTVSources = old.LiveTVSources
+	}
+	if g.LiveTVExcludedSources == nil {
+		g.LiveTVExcludedSources = old.LiveTVExcludedSources
 	}
 	if g.LiveTVIncludeAdult == nil {
 		g.LiveTVIncludeAdult = old.LiveTVIncludeAdult
@@ -209,6 +213,19 @@ func (g Grants) liveTVSourceGranted(id string) bool {
 		return false
 	}
 	for _, s := range g.LiveTVSources {
+		if strings.TrimSpace(s) == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (g Grants) liveTVExcludedGranted(id string) bool {
+	if !g.liveTVSourceGranted(id) {
+		return false
+	}
+	id = strings.TrimSpace(id)
+	for _, s := range g.LiveTVExcludedSources {
 		if strings.TrimSpace(s) == id {
 			return true
 		}

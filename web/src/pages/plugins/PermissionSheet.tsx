@@ -177,11 +177,15 @@ function isGrantableIPTVSource(s: GrantableLiveTVSource): boolean {
 export function LiveTVSourceGrantsPicker({
   value,
   onChange,
+  excludedSources = [],
+  onChangeExcludedSources,
   includeAdult = false,
   onChangeIncludeAdult,
 }: {
   value: string[];
   onChange: (next: string[]) => void;
+  excludedSources?: string[];
+  onChangeExcludedSources?: (next: string[]) => void;
   includeAdult?: boolean;
   onChangeIncludeAdult?: (next: boolean) => void;
 }) {
@@ -211,6 +215,9 @@ export function LiveTVSourceGrantsPicker({
     value: s.id,
     label: s.name || s.id,
   }));
+  const nameById = new Map(options.map((o) => [o.value, o.label]));
+  const excludedSet = new Set(excludedSources);
+  const grantedWithNames = value.map((id) => ({ id, name: nameById.get(id) ?? id }));
 
   return (
     <div className="space-y-2 rounded-lg border border-border bg-bg-subtle p-3.5">
@@ -243,6 +250,42 @@ export function LiveTVSourceGrantsPicker({
           </Link>
         </p>
       )}
+      {grantedWithNames.length > 0 && onChangeExcludedSources ? (
+        <div className="space-y-2 border-t border-border pt-2.5">
+          <div className="space-y-0.5">
+            <p className="text-xs font-medium text-fg">{t("Include excluded groups")}</p>
+            <p className="text-xs text-fg-muted">
+              {t(
+                "Allow this plugin to read groups excluded from Live TV on this source. Channels stay out of Live TV.",
+              )}
+            </p>
+          </div>
+          <ul className="space-y-2" aria-label={t("Include excluded groups per source")}>
+            {grantedWithNames.map(({ id, name }) => {
+              const checked = excludedSet.has(id);
+              const switchId = `plugin-livetv-excluded-${id}`;
+              return (
+                <li key={id} className="flex items-center justify-between gap-3">
+                  <label htmlFor={switchId} className="min-w-0 truncate text-xs text-fg">
+                    {name}
+                  </label>
+                  <Switch
+                    id={switchId}
+                    checked={checked}
+                    aria-label={t("Include excluded groups for {name}", { name })}
+                    onChange={(e) => {
+                      const next = e.currentTarget.checked
+                        ? [...excludedSources.filter((s) => s !== id), id]
+                        : excludedSources.filter((s) => s !== id);
+                      onChangeExcludedSources(next);
+                    }}
+                  />
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
       {onChangeIncludeAdult ? (
         <div className="flex items-start justify-between gap-3 border-t border-border pt-2.5">
           <div className="space-y-0.5">
@@ -520,6 +563,8 @@ export function PermissionSheet({
   onChangeFolders,
   liveTVSources,
   onChangeLiveTVSources,
+  liveTVExcludedSources,
+  onChangeLiveTVExcludedSources,
   liveTVIncludeAdult,
   onChangeLiveTVIncludeAdult,
   operatorHosts,
@@ -544,6 +589,8 @@ export function PermissionSheet({
   onChangeFolders: (next: string[]) => void;
   liveTVSources?: string[];
   onChangeLiveTVSources?: (next: string[]) => void;
+  liveTVExcludedSources?: string[];
+  onChangeLiveTVExcludedSources?: (next: string[]) => void;
   liveTVIncludeAdult?: boolean;
   onChangeLiveTVIncludeAdult?: (next: boolean) => void;
   operatorHosts?: string[];
@@ -635,6 +682,8 @@ export function PermissionSheet({
         <LiveTVSourceGrantsPicker
           value={liveTVSources ?? []}
           onChange={onChangeLiveTVSources}
+          excludedSources={liveTVExcludedSources}
+          onChangeExcludedSources={onChangeLiveTVExcludedSources}
           includeAdult={liveTVIncludeAdult}
           onChangeIncludeAdult={onChangeLiveTVIncludeAdult}
         />

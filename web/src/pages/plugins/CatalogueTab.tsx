@@ -96,6 +96,7 @@ export function CatalogueTab({
   const [viewers, setViewers] = useState<number[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [liveTVSources, setLiveTVSources] = useState<string[]>([]);
+  const [liveTVExcludedSources, setLiveTVExcludedSources] = useState<string[]>([]);
   const [liveTVIncludeAdult, setLiveTVIncludeAdult] = useState(false);
   const [operatorHosts, setOperatorHosts] = useState<string[]>([]);
   const [shadow, setShadow] = useState(false);
@@ -238,6 +239,7 @@ export function CatalogueTab({
     setViewers([]);
     setFolders([]);
     setLiveTVSources([]);
+    setLiveTVExcludedSources([]);
     setLiveTVIncludeAdult(false);
     setOperatorHosts([]);
     setShadow(false);
@@ -262,6 +264,7 @@ export function CatalogueTab({
             viewers: preview.needsViewers ? viewers : undefined,
             folders: preview.needsFolders ? folders : undefined,
             livetvSources: preview.needsLiveTVSources ? liveTVSources : undefined,
+            livetvExcludedSources: preview.needsLiveTVSources ? liveTVExcludedSources : undefined,
             livetvIncludeAdult: preview.needsLiveTVSources ? liveTVIncludeAdult : undefined,
             operatorHosts: preview.needsOperatorHosts ? operatorHosts : undefined,
           },
@@ -757,7 +760,13 @@ export function CatalogueTab({
                   folders={folders}
                   onChangeFolders={setFolders}
                   liveTVSources={liveTVSources}
-                  onChangeLiveTVSources={setLiveTVSources}
+                  onChangeLiveTVSources={(next) => {
+                    setLiveTVSources(next);
+                    const allowed = new Set(next);
+                    setLiveTVExcludedSources((prev) => prev.filter((id) => allowed.has(id)));
+                  }}
+                  liveTVExcludedSources={liveTVExcludedSources}
+                  onChangeLiveTVExcludedSources={setLiveTVExcludedSources}
                   liveTVIncludeAdult={liveTVIncludeAdult}
                   onChangeLiveTVIncludeAdult={setLiveTVIncludeAdult}
                   operatorHosts={operatorHosts}

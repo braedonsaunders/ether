@@ -26,6 +26,7 @@ type PluginSourceGroup struct {
 	Name     string `json:"name"`
 	Channels int    `json:"channels"`
 	Adult    bool   `json:"adult,omitempty"`
+	Excluded bool   `json:"excluded,omitempty"`
 }
 
 // PluginSourceInfo is a credential-free IPTV source summary for plugins.
@@ -44,6 +45,7 @@ type PluginSourceInfo struct {
 type PluginChannelsOptions struct {
 	Groups          []string `json:"groups,omitempty"`
 	IncludeDisabled bool     `json:"includeDisabled,omitempty"`
+	IncludeExcluded bool     `json:"includeExcluded,omitempty"`
 	Limit           int      `json:"limit,omitempty"`
 	Cursor          string   `json:"cursor,omitempty"`
 }
@@ -68,6 +70,7 @@ type PluginChannelInfo struct {
 	TvgName   string `json:"tvgName,omitempty"`
 	Adult     bool   `json:"adult,omitempty"`
 	Enabled   bool   `json:"enabled"`
+	Excluded  bool   `json:"excluded,omitempty"`
 	StreamRef string `json:"streamRef"`
 }
 
@@ -110,7 +113,23 @@ func ParseLiveTVRefURL(raw string) (sourceID, entryID string, ok bool) {
 }
 
 func validLiveTVRefEntryID(eid string) bool {
-	return strings.HasPrefix(eid, "ch:") && len(eid) > 3
+	if strings.HasPrefix(eid, "ch:") {
+		return len(eid) > 3
+	}
+	if strings.HasPrefix(eid, "xt:") {
+		rest := eid[3:]
+		return len(rest) > 0 && !strings.ContainsAny(rest, " \t\r\n/\\")
+	}
+	if strings.HasPrefix(eid, "m3u:") && len(eid) == 20 {
+		for i := 4; i < len(eid); i++ {
+			c := eid[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func isLiveTVRefStreamURL(raw string) bool {
@@ -199,10 +218,17 @@ func (s *Service) channelRestrictedForPlugin(ctx context.Context, ch Channel, sr
 
 // PluginSources returns sanitized summaries for the requested grantable IPTV
 // sources, preserving the caller's sourceIDs order. Excluded groups are
-// omitted; adult groups are included only when the owner enabled includeAdult.
-func (s *Service) PluginSources(ctx context.Context, sourceIDs []string, includeAdult bool) ([]PluginSourceInfo, error) {
+// included only for sources in excludedSourceIDs; adult groups are included
+// only when the owner enabled includeAdult.
+func (s *Service) PluginSources(ctx context.Context, sourceIDs []string, excludedSourceIDs []string, includeAdult bool) ([]PluginSourceInfo, error) {
 	if len(sourceIDs) == 0 {
 		return []PluginSourceInfo{}, nil
+	}
+	excludedAllowed := make(map[string]bool, len(excludedSourceIDs))
+	for _, raw := range excludedSourceIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			excludedAllowed[id] = true
+		}
 	}
 	all, err := s.Sources(ctx)
 	if err != nil {
@@ -228,15 +254,21 @@ func (s *Service) PluginSources(ctx context.Context, sourceIDs []string, include
 		if !grantable {
 			continue
 		}
+		allowExcl := excludedAllowed[src.ID]
 		groups := make([]PluginSourceGroup, 0, len(src.Groups))
 		for _, g := range src.Groups {
-			if g.Excluded || (g.Adult && !includeAdult) {
+			if g.Excluded && !allowExcl {
+				continue
+			}
+			isAdult := g.Adult || adultGroupName.MatchString(g.Name)
+			if isAdult && !includeAdult {
 				continue
 			}
 			groups = append(groups, PluginSourceGroup{
 				Name:     g.Name,
 				Channels: g.Channels,
-				Adult:    g.Adult,
+				Adult:    isAdult,
+				Excluded: g.Excluded,
 			})
 		}
 		updated := ""
@@ -257,11 +289,12 @@ func (s *Service) PluginSources(ctx context.Context, sourceIDs []string, include
 }
 
 // PluginSourceChannels returns a sorted, cursor-paginated page of sanitized
-// channels imported in Ether with opaque livetv-ref://<sourceId>/ch:<id>
-// references. Excluded provider groups, private channels, PIN-locked
-// channels, age-rated channels, and (unless the owner granted includeAdult)
-// adult channels are omitted.
-func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, includeAdult bool, opts PluginChannelsOptions) (PluginChannelsPage, error) {
+// channels with opaque livetv-ref:// references. Imported channels use ch:<id>;
+// excluded-group channels (included only when both includeExcluded and
+// opts.IncludeExcluded are true) use xt:<streamID> or m3u:<hex16>. Private,
+// PIN-locked, age-rated, and (unless includeAdult is true) adult channels are
+// omitted.
+func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, includeAdult bool, includeExcluded bool, opts PluginChannelsOptions) (PluginChannelsPage, error) {
 	sourceID = strings.TrimSpace(sourceID)
 	entry, err := s.sourceEntry(ctx, sourceID)
 	if err != nil {
@@ -307,11 +340,40 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 		limit = maxPluginChannelsLimit
 	}
 	capTop := limit + 1
-	top := make([]int, 0, capTop)
+
+	wantExcluded := includeExcluded && opts.IncludeExcluded
+	var exclEntries []excludedCatalogEntry
+	if wantExcluded {
+		doc, exists, err := s.loadExcludedCatalog(ctx, sourceID)
+		if err != nil {
+			s.o.Logger.Warn("load plugin excluded catalog", "sourceId", sourceID, "err", err)
+		} else if !exists {
+			doc, exists, err = s.refreshExcludedCatalogOnDemand(ctx, sourceID)
+			if err != nil {
+				s.o.Logger.Warn("refresh plugin excluded catalog", "sourceId", sourceID, "err", err)
+			}
+		}
+		if exists {
+			exclEntries = doc.Entries
+		}
+	}
+
+	type candidate struct {
+		idx      int
+		excluded bool
+	}
+	candID := func(c candidate) string {
+		if c.excluded {
+			return exclEntries[c.idx].RefID
+		}
+		return list[c.idx].ID
+	}
+
+	top := make([]candidate, 0, capTop)
 	siftUp := func(pos int) {
 		for pos > 0 {
 			parent := (pos - 1) / 2
-			if list[top[parent]].ID >= list[top[pos]].ID {
+			if candID(top[parent]) >= candID(top[pos]) {
 				break
 			}
 			top[parent], top[pos] = top[pos], top[parent]
@@ -326,14 +388,23 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 				break
 			}
 			largest := left
-			if right := left + 1; right < n && list[top[right]].ID > list[top[left]].ID {
+			if right := left + 1; right < n && candID(top[right]) > candID(top[left]) {
 				largest = right
 			}
-			if list[top[pos]].ID >= list[top[largest]].ID {
+			if candID(top[pos]) >= candID(top[largest]) {
 				break
 			}
 			top[pos], top[largest] = top[largest], top[pos]
 			pos = largest
+		}
+	}
+	pushCandidate := func(c candidate) {
+		if len(top) < capTop {
+			top = append(top, c)
+			siftUp(len(top) - 1)
+		} else {
+			top[0] = c
+			siftDown(0)
 		}
 	}
 
@@ -344,7 +415,7 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 		if opts.Cursor != "" && list[i].ID <= opts.Cursor {
 			continue
 		}
-		if len(top) >= capTop && list[i].ID >= list[top[0]].ID {
+		if len(top) >= capTop && list[i].ID >= candID(top[0]) {
 			continue
 		}
 		if !list[i].Enabled && !opts.IncludeDisabled {
@@ -356,24 +427,60 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 		if s.channelRestrictedForPluginEntry(ctx, list[i], entry, includeAdult) {
 			continue
 		}
-		if len(top) < capTop {
-			top = append(top, i)
-			siftUp(len(top) - 1)
-		} else {
-			top[0] = i
-			siftDown(0)
+		pushCandidate(candidate{idx: i})
+	}
+
+	for i := range exclEntries {
+		ex := exclEntries[i]
+		if opts.Cursor != "" && ex.RefID <= opts.Cursor {
+			continue
 		}
+		if len(top) >= capTop && ex.RefID >= candID(top[0]) {
+			continue
+		}
+		if !matchesGroup(ex.Group) {
+			continue
+		}
+		if excludedEntryIsAdult(ex, entry) && !includeAdult {
+			continue
+		}
+		if strings.TrimSpace(s.channelContentRating(ctx, Channel{SourceID: sourceID, Group: ex.Group, Name: ex.Name}, nil)) != "" {
+			continue
+		}
+		pushCandidate(candidate{idx: i, excluded: true})
 	}
 
 	truncated := len(top) > limit
-	sort.Slice(top, func(i, j int) bool { return list[top[i]].ID < list[top[j]].ID })
+	sort.Slice(top, func(i, j int) bool { return candID(top[i]) < candID(top[j]) })
 	if truncated {
 		top = top[:limit]
 	}
 
 	out := make([]PluginChannelInfo, 0, len(top))
-	for _, idx := range top {
-		ch := list[idx]
+	for _, c := range top {
+		if c.excluded {
+			ex := exclEntries[c.idx]
+			logo := ex.Logo
+			if liveTVLogoUsesHosts(entry.logoHosts, Channel{StreamURL: ex.StreamURL}, logo) {
+				logo = ""
+			}
+			out = append(out, PluginChannelInfo{
+				ID:        ex.RefID,
+				SourceID:  sourceID,
+				Name:      ex.Name,
+				Group:     ex.Group,
+				Number:    ex.Number,
+				Logo:      logo,
+				GuideID:   ex.GuideID,
+				TvgName:   ex.TvgName,
+				Adult:     excludedEntryIsAdult(ex, entry),
+				Enabled:   true,
+				Excluded:  true,
+				StreamRef: FormatLiveTVRefURL(sourceID, ex.RefID),
+			})
+			continue
+		}
+		ch := list[c.idx]
 		logo := ch.Logo
 		if liveTVLogoUsesHosts(entry.logoHosts, ch, logo) {
 			logo = ""
@@ -463,7 +570,7 @@ func liveTVURLHostname(raw string) string {
 // the channel in an ordinary group or omits an explicit adult flag.
 func (s *Service) LiveTVRefTargetsAdult(ctx context.Context, rawRef string) bool {
 	targetSourceID, entryID, ok := ParseLiveTVRefURL(rawRef)
-	if !ok || !strings.HasPrefix(entryID, "ch:") {
+	if !ok {
 		return false
 	}
 	targetSrc, err := s.storedSourceByID(ctx, targetSourceID)
@@ -473,14 +580,28 @@ func (s *Service) LiveTVRefTargetsAdult(ctx context.Context, rawRef string) bool
 	if _, ok := isGrantableIPTVSource(s, targetSrc); !ok {
 		return false
 	}
-	ch, err := s.Channel(ctx, entryID[3:])
-	if err != nil || ch.SourceID != targetSourceID {
-		return false
+	if strings.HasPrefix(entryID, "ch:") {
+		ch, err := s.Channel(ctx, entryID[3:])
+		if err != nil || ch.SourceID != targetSourceID {
+			return false
+		}
+		return s.channelIsAdultForPlugin(ch, targetSrc)
 	}
-	return s.channelIsAdultForPlugin(ch, targetSrc)
+	if strings.HasPrefix(entryID, "xt:") || strings.HasPrefix(entryID, "m3u:") {
+		doc, exists, err := s.loadExcludedCatalog(ctx, targetSourceID)
+		if err != nil || !exists {
+			return false
+		}
+		ex, found := findExcludedEntry(doc, entryID)
+		if !found {
+			return false
+		}
+		return excludedEntryIsAdultForSource(ex, targetSrc)
+	}
+	return false
 }
 
-// resolveLiveTVRef resolves an opaque livetv-ref://<targetSourceID>/ch:<id>
+// resolveLiveTVRef resolves an opaque livetv-ref://<targetSourceID>/<entryID>
 // back to its real upstream URL, headers, and owning auth source ID at tune
 // time. Strictly requires the playing channel to belong to an enabled plugin
 // source holding an active owner grant for targetSourceID, and enforces
@@ -508,7 +629,7 @@ func (s *Service) resolveLiveTVRef(ctx context.Context, c Channel, targetSourceI
 	if authz == nil {
 		return "", nil, "", nil, core.ErrNotAvailable
 	}
-	allowed, includeAdult := authz(ctx, pluginID, targetSourceID)
+	allowed, includeAdult, includeExcluded := authz(ctx, pluginID, targetSourceID)
 	if !allowed {
 		return "", nil, "", nil, core.ErrNotAvailable
 	}
@@ -519,6 +640,46 @@ func (s *Service) resolveLiveTVRef(ctx context.Context, c Channel, targetSourceI
 	}
 	if _, ok := isGrantableIPTVSource(s, targetSrc); !ok {
 		return "", nil, "", nil, core.ErrNotAvailable
+	}
+	if strings.HasPrefix(entryID, "xt:") || strings.HasPrefix(entryID, "m3u:") {
+		if !includeExcluded {
+			return "", nil, "", nil, core.ErrNotAvailable
+		}
+		doc, exists, err := s.loadExcludedCatalog(ctx, targetSourceID)
+		if err != nil {
+			return "", nil, "", nil, core.ErrNotAvailable
+		}
+		var ex excludedCatalogEntry
+		found := false
+		if exists {
+			ex, found = findExcludedEntry(doc, entryID)
+		}
+		if !exists || !found {
+			if refDoc, loaded, refErr := s.refreshExcludedCatalogOnDemand(ctx, targetSourceID); refErr == nil && loaded {
+				ex, found = findExcludedEntry(refDoc, entryID)
+			}
+		}
+		if !found {
+			return "", nil, "", nil, core.ErrNotAvailable
+		}
+		isAdult := excludedEntryIsAdultForSource(ex, targetSrc)
+		if isAdult && !includeAdult {
+			return "", nil, "", nil, core.ErrNotAvailable
+		}
+		if isAdult && !s.adultChannel(ctx, c) {
+			return "", nil, "", nil, core.ErrNotAvailable
+		}
+		if strings.TrimSpace(s.channelContentRating(ctx, Channel{SourceID: targetSourceID, Group: ex.Group, Name: ex.Name}, nil)) != "" {
+			return "", nil, "", nil, core.ErrNotAvailable
+		}
+		if !validHTTP(ex.StreamURL) {
+			return "", nil, "", nil, core.ErrNotAvailable
+		}
+		a, err := s.sourceAuth(ctx, targetSourceID)
+		if err != nil {
+			return "", nil, "", nil, err
+		}
+		return strings.TrimSpace(ex.StreamURL), a.header(), targetSourceID, nil, nil
 	}
 	if !strings.HasPrefix(entryID, "ch:") {
 		return "", nil, "", nil, core.ErrNotAvailable

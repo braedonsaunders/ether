@@ -50,16 +50,11 @@ func sourceGroups(cs []Channel) []SourceGroup {
 	return out
 }
 
-// applyGroupRules records the provider's groups on src and returns the
-// channels the owner's rules keep, renumbered when the owner orders groups.
-func (s *Service) applyGroupRules(ctx context.Context, src *Source, cs []Channel) []Channel {
+// computeExcludedGroups evaluates src's group rules against cs, sets
+// ProviderAdult on every channel in cs, and returns the updated groups slice
+// together with the normalized names of groups to drop.
+func computeExcludedGroups(src *Source, cs []Channel, known map[string]bool) ([]SourceGroup, map[string]bool) {
 	groups := sourceGroups(cs)
-	known := map[string]bool{}
-	if old, err := s.storedSourceByID(ctx, src.ID); err == nil {
-		for _, g := range old.Groups {
-			known[normGroup(g.Name)] = true
-		}
-	}
 	excluded := map[string]bool{}
 	for _, name := range src.ExcludeGroups {
 		excluded[normGroup(name)] = true
@@ -88,15 +83,53 @@ func (s *Service) applyGroupRules(ctx context.Context, src *Source, cs []Channel
 	for i := range cs {
 		cs[i].ProviderAdult = cs[i].adult || adult[normGroup(cs[i].Group)]
 	}
+	return groups, drop
+}
+
+// applyGroupRules records the provider's groups on src and returns the
+// channels the owner's rules keep, renumbered when the owner orders groups.
+func (s *Service) applyGroupRules(ctx context.Context, src *Source, cs []Channel) []Channel {
+	known := map[string]bool{}
+	if old, err := s.storedSourceByID(ctx, src.ID); err == nil {
+		for _, g := range old.Groups {
+			known[normGroup(g.Name)] = true
+		}
+	}
+	groups, drop := computeExcludedGroups(src, cs, known)
 	src.Groups = groups
+	needExcluded := false
+	kind := ""
+	if src.ID != "" {
+		var ok bool
+		if kind, ok = isGrantableIPTVSource(s, *src); ok {
+			needExcluded = s.pluginNeedsExcludedCatalog(ctx, src.ID)
+		}
+	}
+	var dropped []Channel
 	if len(drop) > 0 {
 		kept := cs[:0]
 		for _, c := range cs {
-			if !drop[normGroup(c.Group)] {
-				kept = append(kept, c)
+			if drop[normGroup(c.Group)] {
+				if needExcluded {
+					dropped = append(dropped, c)
+				}
+				continue
 			}
+			kept = append(kept, c)
 		}
 		cs = kept
+	}
+	if src.ID != "" {
+		if needExcluded {
+			doc := buildExcludedCatalogDoc(kind, dropped)
+			if err := s.saveExcludedCatalog(ctx, src.ID, doc); err != nil {
+				s.o.Logger.Warn("save plugin excluded catalog", "sourceId", src.ID, "err", err)
+			}
+		} else {
+			if err := s.deleteExcludedCatalog(ctx, src.ID); err != nil {
+				s.o.Logger.Warn("delete unused plugin excluded catalog", "sourceId", src.ID, "err", err)
+			}
+		}
 	}
 	return orderGroups(src.GroupOrder, cs)
 }

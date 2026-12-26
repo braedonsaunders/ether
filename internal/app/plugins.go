@@ -360,11 +360,11 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 				return out, err
 			},
-			LiveTVSources: func(ctx context.Context, sourceIDs []string, includeAdult bool) ([]plugins.GrantedLiveTVSource, error) {
+			LiveTVSources: func(ctx context.Context, sourceIDs []string, excludedSourceIDs []string, includeAdult bool) ([]plugins.GrantedLiveTVSource, error) {
 				if a.livetv == nil {
 					return nil, plugins.ErrUnavailable
 				}
-				sources, err := a.livetv.PluginSources(ctx, sourceIDs, includeAdult)
+				sources, err := a.livetv.PluginSources(ctx, sourceIDs, excludedSourceIDs, includeAdult)
 				if err != nil {
 					return nil, err
 				}
@@ -376,6 +376,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 							Name:     g.Name,
 							Channels: g.Channels,
 							Adult:    g.Adult,
+							Excluded: g.Excluded,
 						})
 					}
 					out = append(out, plugins.GrantedLiveTVSource{
@@ -390,13 +391,14 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 				return out, nil
 			},
-			LiveTVChannels: func(ctx context.Context, sourceID string, includeAdult bool, opts plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
+			LiveTVChannels: func(ctx context.Context, sourceID string, includeAdult bool, includeExcluded bool, opts plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
 				if a.livetv == nil {
 					return plugins.LiveTVChannelsPage{}, plugins.ErrUnavailable
 				}
-				page, err := a.livetv.PluginSourceChannels(ctx, sourceID, includeAdult, livetv.PluginChannelsOptions{
+				page, err := a.livetv.PluginSourceChannels(ctx, sourceID, includeAdult, includeExcluded, livetv.PluginChannelsOptions{
 					Groups:          opts.Groups,
 					IncludeDisabled: opts.IncludeDisabled,
+					IncludeExcluded: opts.IncludeExcluded,
 					Limit:           opts.Limit,
 					Cursor:          opts.Cursor,
 				})
@@ -416,6 +418,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 						TvgName:   ch.TvgName,
 						Adult:     ch.Adult,
 						Enabled:   ch.Enabled,
+						Excluded:  ch.Excluded,
 						StreamRef: ch.StreamRef,
 					})
 				}
@@ -424,6 +427,12 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 					NextCursor: page.NextCursor,
 					Truncated:  page.Truncated,
 				}, nil
+			},
+			LiveTVPruneExcludedCatalogs: func(ctx context.Context) error {
+				if a.livetv == nil {
+					return nil
+				}
+				return a.livetv.PrunePluginExcludedCatalogs(ctx)
 			},
 		},
 	})

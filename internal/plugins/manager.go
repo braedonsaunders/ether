@@ -106,8 +106,9 @@ type Backends struct {
 	MediaProbe func(ctx context.Context, pluginID string, src core.PlayableSource) (core.MediaProbeResult, error)
 	// LiveTVSources and LiveTVChannels expose sanitized metadata and opaque
 	// stream references for owner-granted IPTV sources.
-	LiveTVSources  func(ctx context.Context, sourceIDs []string, includeAdult bool) ([]GrantedLiveTVSource, error)
-	LiveTVChannels func(ctx context.Context, sourceID string, includeAdult bool, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error)
+	LiveTVSources               func(ctx context.Context, sourceIDs []string, excludedSourceIDs []string, includeAdult bool) ([]GrantedLiveTVSource, error)
+	LiveTVChannels              func(ctx context.Context, sourceID string, includeAdult bool, includeExcluded bool, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error)
+	LiveTVPruneExcludedCatalogs func(ctx context.Context) error
 }
 
 // Deps are the plugin host's explicit dependencies.
@@ -559,6 +560,22 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 	if g.LiveTVSources != nil {
 		g.LiveTVSources = normalizeGrantIDs(g.LiveTVSources)
 	}
+	if g.LiveTVExcludedSources != nil {
+		g.LiveTVExcludedSources = normalizeGrantIDs(g.LiveTVExcludedSources)
+		if g.LiveTVSources != nil {
+			allowed := make(map[string]bool, len(g.LiveTVSources))
+			for _, s := range g.LiveTVSources {
+				allowed[s] = true
+			}
+			filtered := g.LiveTVExcludedSources[:0]
+			for _, s := range g.LiveTVExcludedSources {
+				if allowed[s] {
+					filtered = append(filtered, s)
+				}
+			}
+			g.LiveTVExcludedSources = filtered
+		}
+	}
 	dropped, err := m.store.saveGrants(ctx, r, &g, r.Manifest, false, nil)
 	if err != nil {
 		return err
@@ -568,6 +585,7 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 	m.pruneBlockedOperatorHosts(id, g.OperatorHosts)
 	m.clearAISearchCache(id)
 	m.closeRuntime(id)
+	m.pruneLiveTVExcludedCatalogs(ctx)
 	m.broadcast(ctx, id)
 	return nil
 }
@@ -578,26 +596,61 @@ func (m *Manager) HostFor(pluginID string) Host { return &host{m: m, plugin: plu
 // LiveTVGrantFor reports whether pluginID is currently enabled, declares
 // permissions.livetv: "read", has not had "livetv" revoked, and holds an
 // active owner grant for sourceID, along with whether the owner allowed adult
-// channels for this plugin.
-func (m *Manager) LiveTVGrantFor(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool) {
+// channels for this plugin and excluded-group access for sourceID.
+func (m *Manager) LiveTVGrantFor(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool, includeExcluded bool) {
 	sourceID = strings.TrimSpace(sourceID)
 	if m == nil || pluginID == "" || sourceID == "" || m.settingsQuarantined(pluginID) {
-		return false, false
+		return false, false, false
 	}
 	r, g, err := m.store.hostAccess(ctx, pluginID)
 	if err != nil || !r.Enabled || !DeclaresLiveTVRead(r.Manifest) || g.revoked("livetv") {
-		return false, false
+		return false, false, false
 	}
 	if !g.liveTVSourceGranted(sourceID) {
-		return false, false
+		return false, false, false
 	}
-	return true, g.liveTVIncludeAdult()
+	return true, g.liveTVIncludeAdult(), g.liveTVExcludedGranted(sourceID)
+}
+
+// AnyPluginNeedsLiveTVExcluded reports whether any enabled plugin currently
+// holds an owner grant to read excluded groups for sourceID.
+func (m *Manager) AnyPluginNeedsLiveTVExcluded(ctx context.Context, sourceID string) bool {
+	sourceID = strings.TrimSpace(sourceID)
+	if m == nil || sourceID == "" {
+		return false
+	}
+	recs, err := m.store.list(ctx)
+	if err != nil {
+		return false
+	}
+	for _, r := range recs {
+		if !r.Enabled || m.settingsQuarantined(r.ID) || !DeclaresLiveTVRead(r.Manifest) {
+			continue
+		}
+		g, err := m.store.grants(ctx, r.ID)
+		if err != nil || g.revoked("livetv") {
+			continue
+		}
+		if g.liveTVExcludedGranted(sourceID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) pruneLiveTVExcludedCatalogs(ctx context.Context) {
+	if m == nil || m.deps.Backends.LiveTVPruneExcludedCatalogs == nil {
+		return
+	}
+	if err := m.deps.Backends.LiveTVPruneExcludedCatalogs(ctx); err != nil {
+		m.log.Warn("plugins: prune excluded livetv catalogs", "err", err)
+	}
 }
 
 // AllowsLiveTVSource reports whether pluginID holds an active owner grant for
 // sourceID.
 func (m *Manager) AllowsLiveTVSource(ctx context.Context, pluginID, sourceID string) bool {
-	allowed, _ := m.LiveTVGrantFor(ctx, pluginID, sourceID)
+	allowed, _, _ := m.LiveTVGrantFor(ctx, pluginID, sourceID)
 	return allowed
 }
 
@@ -1906,6 +1959,7 @@ func (m *Manager) SetEnabled(ctx context.Context, id string, enabled bool) error
 	}
 	if !enabled {
 		m.closeRuntime(id)
+		m.pruneLiveTVExcludedCatalogs(ctx)
 	}
 	m.broadcast(ctx)
 	if enabled {
@@ -2038,6 +2092,7 @@ func (m *Manager) Remove(ctx context.Context, id string, undoFirst bool) error {
 	for _, fn := range hooks {
 		fn(ctx, id)
 	}
+	m.pruneLiveTVExcludedCatalogs(ctx)
 	m.broadcast(ctx, id)
 	m.emitBusEvent(events.EventPluginPackageRemoved, id, events.PluginPackageRemovedPayload{
 		PluginID: id,

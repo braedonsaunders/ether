@@ -277,7 +277,20 @@ export function PluginSetup({
           {detail.permissions.needsLiveTVSources ? (
             <LiveTVSourceGrantsPicker
               value={grants.livetvSources ?? []}
-              onChange={(livetvSources) => void updateGrants({ ...grants, livetvSources })}
+              onChange={(livetvSources) => {
+                const allowed = new Set(livetvSources);
+                const prevExcluded = grants.livetvExcludedSources ?? [];
+                const livetvExcludedSources = prevExcluded.filter((id) => allowed.has(id));
+                const next =
+                  prevExcluded.length > 0
+                    ? { ...grants, livetvSources, livetvExcludedSources }
+                    : { ...grants, livetvSources };
+                void updateGrants(next);
+              }}
+              excludedSources={grants.livetvExcludedSources ?? []}
+              onChangeExcludedSources={(livetvExcludedSources) =>
+                void updateGrants({ ...grants, livetvExcludedSources })
+              }
               includeAdult={Boolean(grants.livetvIncludeAdult)}
               onChangeIncludeAdult={(livetvIncludeAdult) =>
                 void updateGrants({ ...grants, livetvIncludeAdult })

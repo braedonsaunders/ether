@@ -834,3 +834,134 @@ func TestLiveTVPluginChannelInheritsAdultFromRefAndBlocksAgeLimitedViewer(t *tes
 		t.Fatalf("ResolveStreamSource(target turned adult) err = %v, want ErrNotAvailable", err)
 	}
 }
+
+func TestLiveTVExcludedCatalogPrunedOnSetGrantsDisableAndRemove(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	tv, err := livetv.New(livetv.Options{DB: db, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tv.Close() })
+	rt := &listChannelFakeRuntime{routes: map[string]func(plugins.Request) (plugins.Response, error){}}
+	mgr, err := plugins.New(plugins.Deps{
+		DB:       db,
+		Registry: extend.New(),
+		Tools:    tools.NewCatalogue(),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		IsLeader: func() bool { return true },
+		Now:      func() time.Time { return now },
+		Backends: plugins.Backends{
+			LiveTVPruneExcludedCatalogs: tv.PrunePluginExcludedCatalogs,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.RegisterRuntime("hosted", func(_ plugins.Installed) (plugins.Runtime, error) { return rt, nil })
+	adapters.Attach(mgr, nil, nil, tv)
+
+	man, err := json.Marshal(map[string]any{
+		"id":      "community.live-events",
+		"version": "1.0.0",
+		"name":    "Live Events",
+		"ether": map[string]any{
+			"protocol":    1,
+			"kind":        "livetv_source",
+			"summary":     "Events",
+			"runtime":     map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions": map[string]any{"livetv": "read"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := mgr.PreviewInstall(ctx, plugins.Source{Kind: "studio", Manifest: man, Files: map[string][]byte{"plugin.js": []byte("// excl")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const srcID = "iptv-excl"
+	playlist := strings.Join([]string{
+		"#EXTM3U",
+		`#EXTINF:-1 tvg-id="s1" group-title="Sports",Sports 1`,
+		"http://provider.example/1.ts",
+		`#EXTINF:-1 tvg-id="p1" group-title="PPV",PPV 1`,
+		"http://provider.example/ppv.ts",
+	}, "\n")
+	countRows := func() int {
+		t.Helper()
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM livetv_excluded_catalog WHERE source_id=?`, srcID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Enable excluded grant -> refresh creates row.
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{srcID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tv.ImportSource(ctx, livetv.Source{ID: srcID, Name: "IPTV", ExcludeGroups: []string{"PPV"}, Playlist: playlist}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 1 {
+		t.Fatalf("expected 1 excluded catalog row, got %d", got)
+	}
+
+	// Taking back excluded switch deletes row immediately.
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 0 {
+		t.Fatalf("expected row deleted after revoking excluded switch, got %d", got)
+	}
+
+	// Re-grant & re-import, then disable plugin -> row deleted immediately.
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{srcID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tv.ImportSource(ctx, livetv.Source{ID: srcID, Name: "IPTV", ExcludeGroups: []string{"PPV"}, Playlist: playlist}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 1 {
+		t.Fatalf("expected 1 excluded catalog row after re-import, got %d", got)
+	}
+	if err := mgr.SetEnabled(ctx, rec.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 0 {
+		t.Fatalf("expected row deleted after disabling plugin, got %d", got)
+	}
+
+	// Re-enable & re-import, then remove plugin -> row deleted immediately.
+	if err := mgr.SetEnabled(ctx, rec.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tv.ImportSource(ctx, livetv.Source{ID: srcID, Name: "IPTV", ExcludeGroups: []string{"PPV"}, Playlist: playlist}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 1 {
+		t.Fatalf("expected 1 excluded catalog row before remove, got %d", got)
+	}
+	if err := mgr.Remove(ctx, rec.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 0 {
+		t.Fatalf("expected row deleted after removing plugin, got %d", got)
+	}
+}

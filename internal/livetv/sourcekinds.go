@@ -75,13 +75,14 @@ type OnDemandRefreshKind interface {
 
 // KindRegistry holds the Live TV source kinds. Safe for concurrent use.
 type KindRegistry struct {
-	mu                     sync.RWMutex
-	kinds                  map[string]SourceKind
-	order                  []string
-	streamAuthorize        streamURLAuthorizer
-	pluginLiveTVAuthorizer func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool)
-	streamOpener           func(ctx context.Context, c Channel, src StreamSource) (OpenedStream, error)
-	streamExpander         func(ctx context.Context, s *Service, c Channel, src StreamSource) ([]StreamSource, map[string]Programme, *Programme, bool, error)
+	mu                       sync.RWMutex
+	kinds                    map[string]SourceKind
+	order                    []string
+	streamAuthorize          streamURLAuthorizer
+	pluginLiveTVAuthorizer   func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool, includeExcluded bool)
+	pluginLiveTVExcludedNeed func(ctx context.Context, sourceID string) bool
+	streamOpener             func(ctx context.Context, c Channel, src StreamSource) (OpenedStream, error)
+	streamExpander           func(ctx context.Context, s *Service, c Channel, src StreamSource) ([]StreamSource, map[string]Programme, *Programme, bool, error)
 }
 
 // NewKindRegistry returns a registry holding the built-in kinds.
@@ -220,10 +221,20 @@ func (s *Service) SetPluginStreamURLAuthorizer(fn streamURLAuthorizer) {
 
 // SetPluginLiveTVAuthorizer installs the live grant check for livetv-ref://
 // stream inputs owned by a plugin source.
-func (s *Service) SetPluginLiveTVAuthorizer(fn func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool)) {
+func (s *Service) SetPluginLiveTVAuthorizer(fn func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool, includeExcluded bool)) {
 	r := s.kindRegistry()
 	r.mu.Lock()
 	r.pluginLiveTVAuthorizer = fn
+	r.mu.Unlock()
+}
+
+// SetPluginLiveTVExcludedNeed installs the callback that reports whether any
+// enabled plugin currently holds an owner grant to read excluded groups for a
+// given IPTV source.
+func (s *Service) SetPluginLiveTVExcludedNeed(fn func(ctx context.Context, sourceID string) bool) {
+	r := s.kindRegistry()
+	r.mu.Lock()
+	r.pluginLiveTVExcludedNeed = fn
 	r.mu.Unlock()
 }
 

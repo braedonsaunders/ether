@@ -56,11 +56,17 @@ func (h *host) LiveTVSources(ctx context.Context) ([]GrantedLiveTVSource, error)
 	if len(ids) == 0 {
 		return []GrantedLiveTVSource{}, nil
 	}
+	excludedIDs := make([]string, 0, len(g.LiveTVExcludedSources))
+	for _, id := range ids {
+		if g.liveTVExcludedGranted(id) {
+			excludedIDs = append(excludedIDs, id)
+		}
+	}
 	backend := h.m.deps.Backends.LiveTVSources
 	if backend == nil {
 		return nil, ErrUnavailable
 	}
-	sources, err := backend(ctx, ids, g.liveTVIncludeAdult())
+	sources, err := backend(ctx, ids, excludedIDs, g.liveTVIncludeAdult())
 	if err != nil {
 		return nil, err
 	}
@@ -98,11 +104,15 @@ func (h *host) LiveTVChannels(ctx context.Context, sourceID string, opts LiveTVC
 		h.noteDenied(ctx, "livetv")
 		return LiveTVChannelsPage{}, fmt.Errorf("%w: IPTV source was not granted to this plugin", ErrPermissionDenied)
 	}
+	includeExcluded := g.liveTVExcludedGranted(sourceID)
+	if !includeExcluded {
+		opts.IncludeExcluded = false
+	}
 	backend := h.m.deps.Backends.LiveTVChannels
 	if backend == nil {
 		return LiveTVChannelsPage{}, ErrUnavailable
 	}
-	page, err := backend(ctx, sourceID, g.liveTVIncludeAdult(), opts)
+	page, err := backend(ctx, sourceID, g.liveTVIncludeAdult(), includeExcluded, opts)
 	if err != nil {
 		return LiveTVChannelsPage{}, err
 	}

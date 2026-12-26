@@ -491,6 +491,7 @@ export interface GrantedLiveTVGroup {
   name: string;
   channels: number;
   adult?: boolean;
+  excluded?: boolean;
 }
 
 export interface GrantedLiveTVSource {
@@ -506,6 +507,8 @@ export interface GrantedLiveTVSource {
 export interface LiveTVChannelsOptions {
   groups?: string[];
   includeDisabled?: boolean;
+  /** Includes excluded provider groups only when the owner enabled them for this source. */
+  includeExcluded?: boolean;
   limit?: number;
   cursor?: string;
 }
@@ -534,6 +537,7 @@ export interface GrantedLiveTVChannel {
   tvgName?: string;
   adult?: boolean;
   enabled: boolean;
+  excluded?: boolean;
   streamRef: string;
 }
 

@@ -467,6 +467,7 @@ export function createMockHostClient(initial?: Partial<MockHostState>): MockHost
         const sorted = list
           .filter((ch) => {
             if (!ch.enabled && !options.includeDisabled) return false;
+            if (ch.excluded && !options.includeExcluded) return false;
             const groupKey = (ch.group ?? "").trim().toLowerCase();
             if (groupSet.size > 0 && !groupSet.has(groupKey)) return false;
             if (ch.adult) return false;

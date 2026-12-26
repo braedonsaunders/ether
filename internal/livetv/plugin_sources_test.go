@@ -23,14 +23,25 @@ func TestLiveTVRefParseAndFormat(t *testing.T) {
 		t.Fatalf("ParseLiveTVRefURL(%q) = (%q, %q, %v)", ref, sid, eid, ok)
 	}
 
+	for _, valid := range []string{
+		"livetv-ref://src-1/ch:4201",
+		"livetv-ref://src-1/xt:1234",
+		"livetv-ref://src-1/m3u:0123456789abcdef",
+	} {
+		if _, _, ok := ParseLiveTVRefURL(valid); !ok {
+			t.Errorf("ParseLiveTVRefURL(%q) unexpectedly failed", valid)
+		}
+	}
+
 	for _, bad := range []string{
 		"",
 		"http://src-1/ch:1",
 		"livetv-ref://user:pass@src-1/ch:1",
 		"livetv-ref://src-1/ch:1?foo=bar",
 		"livetv-ref://src-1/ch:1#frag",
-		"livetv-ref://src-1/xt:1234",
+		"livetv-ref://src-1/xt:",
 		"livetv-ref://src-1/m3u:abcdef",
+		"livetv-ref://src-1/m3u:0123456789ABCDEF",
 		"livetv-ref://src-1/bad:1",
 		"livetv-ref://src-1/ch:",
 		"livetv-ref://src-1/a/b",
@@ -115,7 +126,7 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 	pluginSrc := insertPluginOwnedSource(t, s, "plugin-src", false)
 
 	// PluginSources omits disabled/plugin sources, excluded groups, and adult groups (unless includeAdult=true).
-	gotSources, err := s.PluginSources(ctx, []string{m3uSrc.ID, disabledSrc.ID, pluginSrc.ID, "missing"}, false)
+	gotSources, err := s.PluginSources(ctx, []string{m3uSrc.ID, disabledSrc.ID, pluginSrc.ID, "missing"}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +146,7 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 		t.Fatalf("PluginSources leaked URL/credentials: %s", srcJSON)
 	}
 
-	withAdultSources, err := s.PluginSources(ctx, []string{m3uSrc.ID}, true)
+	withAdultSources, err := s.PluginSources(ctx, []string{m3uSrc.ID}, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +161,7 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 	}
 
 	// Paginate through the 3 Sports channels using limit=2 + cursor.
-	page1, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, PluginChannelsOptions{Limit: 2})
+	page1, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, false, PluginChannelsOptions{Limit: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +179,7 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 			t.Errorf("external logo should be retained, got %q", ch.Logo)
 		}
 	}
-	page2, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, PluginChannelsOptions{Limit: 2, Cursor: page1.NextCursor})
+	page2, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, false, PluginChannelsOptions{Limit: 2, Cursor: page1.NextCursor})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,14 +200,14 @@ func TestPluginSourcesAndPagination(t *testing.T) {
 	fullCh.Enabled = false
 	savePluginTestChannel(t, s, fullCh)
 
-	enabledOnly, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, PluginChannelsOptions{})
+	enabledOnly, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, false, PluginChannelsOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(enabledOnly.Channels) != 2 {
 		t.Fatalf("expected 2 enabled channels, got %d", len(enabledOnly.Channels))
 	}
-	withDisabled, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, PluginChannelsOptions{IncludeDisabled: true})
+	withDisabled, err := s.PluginSourceChannels(ctx, m3uSrc.ID, false, false, PluginChannelsOptions{IncludeDisabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +293,7 @@ func TestPluginSourcesMergedChannelRestricted(t *testing.T) {
 		t.Fatalf("expected Channel A MergedInto=%q, got %q", chB.ID, chA.MergedInto)
 	}
 
-	page, err := s.PluginSourceChannels(ctx, src.ID, false, PluginChannelsOptions{})
+	page, err := s.PluginSourceChannels(ctx, src.ID, false, false, PluginChannelsOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,8 +303,8 @@ func TestPluginSourcesMergedChannelRestricted(t *testing.T) {
 
 	pluginSrc := insertPluginOwnedSource(t, s, "plugin-merge", false)
 	pluginCh := Channel{ID: "p-merge", SourceID: pluginSrc.ID, Kind: "iptv"}
-	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool) {
-		return pluginID == "community.live-events" && sourceID == src.ID, false
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool, bool) {
+		return pluginID == "community.live-events" && sourceID == src.ID, false, false
 	})
 	if _, _, _, _, err := s.resolveLiveTVRef(ctx, pluginCh, src.ID, "ch:"+chA.ID); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("expected resolveLiveTVRef to refuse merged channel A, got %v", err)
@@ -329,7 +340,7 @@ func TestPluginSourceChannelsLargePaginationAndBoundedMemory(t *testing.T) {
 	var cursor, lastID, midCursor string
 	pages := 0
 	for {
-		page, err := largeSvc.PluginSourceChannels(ctx, largeSrc.ID, false, PluginChannelsOptions{Limit: 250, Cursor: cursor})
+		page, err := largeSvc.PluginSourceChannels(ctx, largeSrc.ID, false, false, PluginChannelsOptions{Limit: 250, Cursor: cursor})
 		if err != nil {
 			t.Fatalf("page %d: %v", pages, err)
 		}
@@ -363,12 +374,12 @@ func TestPluginSourceChannelsLargePaginationAndBoundedMemory(t *testing.T) {
 	}
 
 	// Warm caches and measure heap bytes allocated per page (small vs 20x larger source).
-	smallWarm, err := smallSvc.PluginSourceChannels(ctx, smallSrc.ID, false, PluginChannelsOptions{Limit: 50})
+	smallWarm, err := smallSvc.PluginSourceChannels(ctx, smallSrc.ID, false, false, PluginChannelsOptions{Limit: 50})
 	if err != nil || len(smallWarm.Channels) != 50 {
 		t.Fatalf("small warm: %d (%v)", len(smallWarm.Channels), err)
 	}
 	smallMidCursor := smallWarm.Channels[len(smallWarm.Channels)-1].ID
-	if _, err := largeSvc.PluginSourceChannels(ctx, largeSrc.ID, false, PluginChannelsOptions{Limit: 50, Cursor: midCursor}); err != nil {
+	if _, err := largeSvc.PluginSourceChannels(ctx, largeSrc.ID, false, false, PluginChannelsOptions{Limit: 50, Cursor: midCursor}); err != nil {
 		t.Fatalf("large warm: %v", err)
 	}
 
@@ -378,7 +389,7 @@ func TestPluginSourceChannelsLargePaginationAndBoundedMemory(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		for i := 0; i < runs; i++ {
-			page, err := s.PluginSourceChannels(ctx, srcID, false, PluginChannelsOptions{Limit: 50, Cursor: cur})
+			page, err := s.PluginSourceChannels(ctx, srcID, false, false, PluginChannelsOptions{Limit: 50, Cursor: cur})
 			if err != nil || len(page.Channels) != 50 {
 				t.Fatalf("measure page (%s): len=%d err=%v", srcID, len(page.Channels), err)
 			}
@@ -455,7 +466,7 @@ func TestPluginSourcesViewerLimits(t *testing.T) {
 
 	pubCh := byName["Public Channel"]
 
-	page, err := s.PluginSourceChannels(ctx, src.ID, false, PluginChannelsOptions{})
+	page, err := s.PluginSourceChannels(ctx, src.ID, false, false, PluginChannelsOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,7 +474,7 @@ func TestPluginSourcesViewerLimits(t *testing.T) {
 		t.Fatalf("expected only Public Channel without adult grant, got %+v", page.Channels)
 	}
 
-	pageAdult, err := s.PluginSourceChannels(ctx, src.ID, true, PluginChannelsOptions{})
+	pageAdult, err := s.PluginSourceChannels(ctx, src.ID, true, false, PluginChannelsOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,8 +485,8 @@ func TestPluginSourcesViewerLimits(t *testing.T) {
 	pluginSrc := insertPluginOwnedSource(t, s, "plugin-limits", false)
 	pluginCh := Channel{ID: "p-limits", SourceID: pluginSrc.ID, Kind: "iptv"}
 	var includeAdult atomic.Bool
-	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool) {
-		return pluginID == "community.live-events" && sourceID == src.ID, includeAdult.Load()
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool, bool) {
+		return pluginID == "community.live-events" && sourceID == src.ID, includeAdult.Load(), false
 	})
 
 	for _, restricted := range []Channel{priv, pinCh, pinTitleCh, ratedCh, adultCh} {
@@ -533,8 +544,8 @@ func TestPluginLiveTVDisabledPluginSource(t *testing.T) {
 		StreamURL:     ref,
 		StreamSources: []StreamSource{{ID: "in-1", URL: ref, Enabled: true, AuthSourceID: iptvSrc.ID}},
 	}
-	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool) {
-		return pluginID == "community.live-events" && sourceID == iptvSrc.ID, false
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool, bool) {
+		return pluginID == "community.live-events" && sourceID == iptvSrc.ID, false, false
 	})
 
 	if !s.sourcePaused(ctx, pluginCh) {
@@ -589,8 +600,8 @@ func TestPluginLiveTVBackupInputUsesOwnAuthAndLimit(t *testing.T) {
 		StreamURL:     ref,
 		StreamSources: []StreamSource{{ID: "in-1", URL: ref, Enabled: true, AuthSourceID: srcA.ID}},
 	}
-	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool) {
-		return pluginID == "community.live-events" && sourceID == srcA.ID, false
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool, bool) {
+		return pluginID == "community.live-events" && sourceID == srcA.ID, false, false
 	})
 
 	input := pluginCh.StreamSources[0]
@@ -624,8 +635,8 @@ func TestPluginLiveTVRefRestrictedToPluginAndBlockedFromBackups(t *testing.T) {
 	if err != nil || len(chs) != 1 {
 		t.Fatalf("SourceChannels: %v (%d)", err, len(chs))
 	}
-	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool) {
-		return pluginID == "community.live-events" && sourceID == iptvSrc.ID, false
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool, bool) {
+		return pluginID == "community.live-events" && sourceID == iptvSrc.ID, false, false
 	})
 
 	// Non-plugin channel and channel without SourceID are refused even when grant is active.
@@ -720,8 +731,8 @@ func TestPluginLiveTVSharesProviderConnectionLimit(t *testing.T) {
 	one, two := cs[0], cs[1]
 
 	pluginSrc := insertPluginOwnedSource(t, s, "plugin-live", false)
-	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool) {
-		return pluginID == "community.live-events" && sourceID == "provider", false
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool, bool) {
+		return pluginID == "community.live-events" && sourceID == "provider", false, false
 	})
 	refOne := FormatLiveTVRefURL("provider", "ch:"+one.ID)
 	refTwo := FormatLiveTVRefURL("provider", "ch:"+two.ID)

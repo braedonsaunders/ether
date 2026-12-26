@@ -57,7 +57,7 @@ func installLiveTVReaderPlugin(t *testing.T, env *testEnv, id string, withPerm b
 func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t)
-	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string, _ bool) ([]GrantedLiveTVSource, error) {
+	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string, _ []string, _ bool) ([]GrantedLiveTVSource, error) {
 		out := make([]GrantedLiveTVSource, 0, len(ids)+1)
 		for _, id := range ids {
 			out = append(out, GrantedLiveTVSource{ID: id, Name: "Source " + id, Kind: "xtream", ChannelCount: 2})
@@ -66,7 +66,10 @@ func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
 		out = append(out, GrantedLiveTVSource{ID: "ungranted-extra", Name: "Secret", Kind: "xtream", ChannelCount: 99})
 		return out, nil
 	}
-	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, includeAdult bool, _ LiveTVChannelsOptions) (LiveTVChannelsPage, error) {
+	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, includeAdult bool, includeExcluded bool, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error) {
+		if !includeExcluded && opts.IncludeExcluded {
+			t.Fatalf("host must clear opts.IncludeExcluded when source is not granted excluded access")
+		}
 		return LiveTVChannelsPage{
 			Channels: []GrantedLiveTVChannel{
 				{
@@ -77,6 +80,7 @@ func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
 					Logo:      "https://user:pass@cdn.example.com/logo.png?token=secret&w=200",
 					Enabled:   true,
 					Adult:     includeAdult,
+					Excluded:  includeExcluded && opts.IncludeExcluded,
 					StreamRef: "livetv-ref://" + sourceID + "/ch:101",
 				},
 				{
@@ -205,12 +209,30 @@ func TestHostLiveTVPermissionGrantsRevocationAndSanitization(t *testing.T) {
 	if err := env.m.SetGrants(ctx, rec.ID, Grants{LiveTVSources: []string{"src-a"}, LiveTVIncludeAdult: &adultTrue}); err != nil {
 		t.Fatal(err)
 	}
-	if allowed, incAdult := env.m.LiveTVGrantFor(ctx, rec.ID, "src-a"); !allowed || !incAdult {
-		t.Fatalf("expected LiveTVGrantFor = (true, true), got (%v, %v)", allowed, incAdult)
+	if allowed, incAdult, incExcl := env.m.LiveTVGrantFor(ctx, rec.ID, "src-a"); !allowed || !incAdult || incExcl {
+		t.Fatalf("expected LiveTVGrantFor = (true, true, false), got (%v, %v, %v)", allowed, incAdult, incExcl)
 	}
-	adultPage, err := h.LiveTVChannels(ctx, "src-a", LiveTVChannelsOptions{})
-	if err != nil || len(adultPage.Channels) != 1 || !adultPage.Channels[0].Adult {
-		t.Fatalf("expected includeAdult propagated, got %+v (%v)", adultPage, err)
+	adultPage, err := h.LiveTVChannels(ctx, "src-a", LiveTVChannelsOptions{IncludeExcluded: true})
+	if err != nil || len(adultPage.Channels) != 1 || !adultPage.Channels[0].Adult || adultPage.Channels[0].Excluded {
+		t.Fatalf("expected includeAdult=true and excluded forced off, got %+v (%v)", adultPage, err)
+	}
+	// Enabling per-source excluded switch grants excluded access only for that source.
+	if err := env.m.SetGrants(ctx, rec.ID, Grants{
+		LiveTVSources:         []string{"src-a"},
+		LiveTVExcludedSources: []string{"src-a", "src-ungranted"},
+		LiveTVIncludeAdult:    &adultTrue,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := env.m.GrantsOf(ctx, rec.ID); err != nil || len(saved.LiveTVExcludedSources) != 1 || saved.LiveTVExcludedSources[0] != "src-a" {
+		t.Fatalf("expected LiveTVExcludedSources intersected to [src-a], got %+v (%v)", saved.LiveTVExcludedSources, err)
+	}
+	if allowed, incAdult, incExcl := env.m.LiveTVGrantFor(ctx, rec.ID, "src-a"); !allowed || !incAdult || !incExcl {
+		t.Fatalf("expected LiveTVGrantFor = (true, true, true), got (%v, %v, %v)", allowed, incAdult, incExcl)
+	}
+	exclPage, err := h.LiveTVChannels(ctx, "src-a", LiveTVChannelsOptions{IncludeExcluded: true})
+	if err != nil || len(exclPage.Channels) != 1 || !exclPage.Channels[0].Excluded {
+		t.Fatalf("expected includeExcluded propagated when granted, got %+v (%v)", exclPage, err)
 	}
 
 	// Revoking "livetv" immediately denies both host calls and AllowsLiveTVSource.
@@ -268,10 +290,10 @@ func TestSanitizeLiveTVLogoURL(t *testing.T) {
 func TestHostedHostLiveTVDispatch(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t)
-	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string, _ bool) ([]GrantedLiveTVSource, error) {
+	env.m.deps.Backends.LiveTVSources = func(_ context.Context, ids []string, _ []string, _ bool) ([]GrantedLiveTVSource, error) {
 		return []GrantedLiveTVSource{{ID: ids[0], Name: "Granted Src", Kind: "xtream", ChannelCount: 1}}, nil
 	}
-	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, _ bool, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error) {
+	env.m.deps.Backends.LiveTVChannels = func(_ context.Context, sourceID string, _ bool, _ bool, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error) {
 		if opts.Limit != 50 || opts.Cursor != "c0" || len(opts.Groups) != 1 || opts.Groups[0] != "Sports" {
 			t.Fatalf("unexpected opts: %+v", opts)
 		}

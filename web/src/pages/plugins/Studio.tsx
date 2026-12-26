@@ -591,6 +591,7 @@ function LiveWorkspace({
   const [grantViewers, setGrantViewers] = useState<number[]>([]);
   const [grantFolders, setGrantFolders] = useState<string[]>([]);
   const [grantLiveTVSources, setGrantLiveTVSources] = useState<string[]>([]);
+  const [grantLiveTVExcludedSources, setGrantLiveTVExcludedSources] = useState<string[]>([]);
   const [grantLiveTVIncludeAdult, setGrantLiveTVIncludeAdult] = useState(false);
   const [grantOperatorHosts, setGrantOperatorHosts] = useState<string[]>([]);
   const [installBusy, setInstallBusy] = useState(false);
@@ -602,6 +603,7 @@ function LiveWorkspace({
     setGrantViewers([]);
     setGrantFolders([]);
     setGrantLiveTVSources([]);
+    setGrantLiveTVExcludedSources([]);
     setGrantLiveTVIncludeAdult(false);
     setGrantOperatorHosts([]);
     try {
@@ -630,6 +632,9 @@ function LiveWorkspace({
               viewers: grantViewers,
               folders: grantFolders,
               livetvSources: installing.needsLiveTVSources ? grantLiveTVSources : undefined,
+              livetvExcludedSources: installing.needsLiveTVSources
+                ? grantLiveTVExcludedSources
+                : undefined,
               livetvIncludeAdult: installing.needsLiveTVSources
                 ? grantLiveTVIncludeAdult
                 : undefined,
@@ -1074,7 +1079,13 @@ function LiveWorkspace({
               folders={grantFolders}
               onChangeFolders={setGrantFolders}
               liveTVSources={grantLiveTVSources}
-              onChangeLiveTVSources={setGrantLiveTVSources}
+              onChangeLiveTVSources={(next) => {
+                setGrantLiveTVSources(next);
+                const allowed = new Set(next);
+                setGrantLiveTVExcludedSources((prev) => prev.filter((id) => allowed.has(id)));
+              }}
+              liveTVExcludedSources={grantLiveTVExcludedSources}
+              onChangeLiveTVExcludedSources={setGrantLiveTVExcludedSources}
               liveTVIncludeAdult={grantLiveTVIncludeAdult}
               onChangeLiveTVIncludeAdult={setGrantLiveTVIncludeAdult}
               operatorHosts={grantOperatorHosts}

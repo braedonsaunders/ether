@@ -57,8 +57,11 @@ type Service struct {
 	searchBuilt bool
 	searchDone  chan struct{}
 
-	pluginStreamClient *http.Client
-	pluginStreamOpen   singleflight.Group
+	pluginStreamClient    *http.Client
+	pluginStreamOpen      singleflight.Group
+	excludedFetchMu       sync.Mutex
+	excludedFetchCooldown map[string]time.Time
+	excludedFetchGroup    singleflight.Group
 	// recorder runs scheduled recordings; nil when the app supplies no settings.
 	recorder *dvrRuntime
 
@@ -4041,6 +4044,7 @@ func (s *Service) ImportUpload(ctx context.Context, id, part string, body io.Rea
 
 func (s *Service) DeleteSource(ctx context.Context, id string) error {
 	defer s.forgetSourceAuth(id)
+	defer s.clearExcludedCatalogCooldown(id)
 	d := store.DialectOf(s.o.DB)
 	if d == store.SQLite {
 		release, err := s.acquireRefreshWait(ctx, id, ownerEditLeaseWait)
@@ -4104,7 +4108,7 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 	if err := deleteSourceFigures(ctx, tx, id); err != nil {
 		return err
 	}
-	for _, q := range []string{`DELETE FROM livetv_channels WHERE ` + store.JSONText(d, "data", "sourceId") + `=?`, `DELETE FROM livetv_sources WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id='` + unsignalledGuides + `'||?`, `DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`,
+	for _, q := range []string{`DELETE FROM livetv_channels WHERE ` + store.JSONText(d, "data", "sourceId") + `=?`, `DELETE FROM livetv_sources WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id='` + unsignalledGuides + `'||?`, `DELETE FROM livetv_excluded_catalog WHERE source_id=?`, `DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`,
 		`UPDATE livetv_channels SET data=` + store.JSONRemove(d, "data", "guideSourceId") + ` WHERE ` + store.JSONText(d, "data", "guideSourceId") + `=?`} {
 		if _, err = tx.ExecContext(ctx, q, id); err != nil {
 			return err
