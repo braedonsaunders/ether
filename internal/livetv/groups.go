@@ -98,11 +98,17 @@ func (s *Service) applyGroupRules(ctx context.Context, src *Source, cs []Channel
 	groups, drop := computeExcludedGroups(src, cs, known)
 	src.Groups = groups
 	needExcluded := false
+	needExcludedKnown := true
 	kind := ""
 	if src.ID != "" {
 		var ok bool
 		if kind, ok = isGrantableIPTVSource(s, *src); ok {
-			needExcluded = s.pluginNeedsExcludedCatalog(ctx, src.ID)
+			var err error
+			needExcluded, err = s.pluginNeedsExcludedCatalog(ctx, src.ID)
+			if err != nil {
+				needExcludedKnown = false
+				s.o.Logger.Warn("check plugin excluded catalog need", "sourceId", src.ID, "err", err)
+			}
 		}
 	}
 	var dropped []Channel
@@ -119,10 +125,10 @@ func (s *Service) applyGroupRules(ctx context.Context, src *Source, cs []Channel
 		}
 		cs = kept
 	}
-	if src.ID != "" {
+	if src.ID != "" && needExcludedKnown {
 		if needExcluded {
 			doc := buildExcludedCatalogDoc(kind, dropped)
-			if err := s.saveExcludedCatalog(ctx, src.ID, doc); err != nil {
+			if _, err := s.saveExcludedCatalog(ctx, src.ID, doc); err != nil {
 				s.o.Logger.Warn("save plugin excluded catalog", "sourceId", src.ID, "err", err)
 			}
 		} else {

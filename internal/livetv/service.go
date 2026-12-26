@@ -62,6 +62,9 @@ type Service struct {
 	excludedFetchMu       sync.Mutex
 	excludedFetchCooldown map[string]time.Time
 	excludedFetchGroup    singleflight.Group
+	excludedCatalogMu     sync.Mutex
+	excludedCatalogCache  map[string]*cachedExcludedCatalog
+	excludedCatalogTimer  *time.Timer
 	// recorder runs scheduled recordings; nil when the app supplies no settings.
 	recorder *dvrRuntime
 
@@ -571,6 +574,7 @@ func (s *Service) Close() error {
 			ss.close(s)
 		}
 		s.history.close()
+		s.clearExcludedCatalogCache()
 		s.pluginStreamClient.CloseIdleConnections()
 	})
 	return nil
@@ -4045,6 +4049,7 @@ func (s *Service) ImportUpload(ctx context.Context, id, part string, body io.Rea
 func (s *Service) DeleteSource(ctx context.Context, id string) error {
 	defer s.forgetSourceAuth(id)
 	defer s.clearExcludedCatalogCooldown(id)
+	defer s.invalidateExcludedCatalogCache(id)
 	d := store.DialectOf(s.o.DB)
 	if d == store.SQLite {
 		release, err := s.acquireRefreshWait(ctx, id, ownerEditLeaseWait)

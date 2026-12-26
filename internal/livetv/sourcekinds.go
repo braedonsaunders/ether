@@ -80,7 +80,7 @@ type KindRegistry struct {
 	order                    []string
 	streamAuthorize          streamURLAuthorizer
 	pluginLiveTVAuthorizer   func(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool, includeExcluded bool)
-	pluginLiveTVExcludedNeed func(ctx context.Context, sourceID string) bool
+	pluginLiveTVExcludedNeed func(ctx context.Context, sourceID string) (bool, error)
 	streamOpener             func(ctx context.Context, c Channel, src StreamSource) (OpenedStream, error)
 	streamExpander           func(ctx context.Context, s *Service, c Channel, src StreamSource) ([]StreamSource, map[string]Programme, *Programme, bool, error)
 }
@@ -231,7 +231,7 @@ func (s *Service) SetPluginLiveTVAuthorizer(fn func(ctx context.Context, pluginI
 // SetPluginLiveTVExcludedNeed installs the callback that reports whether any
 // enabled plugin currently holds an owner grant to read excluded groups for a
 // given IPTV source.
-func (s *Service) SetPluginLiveTVExcludedNeed(fn func(ctx context.Context, sourceID string) bool) {
+func (s *Service) SetPluginLiveTVExcludedNeed(fn func(ctx context.Context, sourceID string) (bool, error)) {
 	r := s.kindRegistry()
 	r.mu.Lock()
 	r.pluginLiveTVExcludedNeed = fn

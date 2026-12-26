@@ -353,7 +353,7 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 				s.o.Logger.Warn("refresh plugin excluded catalog", "sourceId", sourceID, "err", err)
 			}
 		}
-		if exists {
+		if exists && doc != nil {
 			exclEntries = doc.Entries
 		}
 	}
@@ -430,13 +430,16 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 		pushCandidate(candidate{idx: i})
 	}
 
-	for i := range exclEntries {
+	startIdx := 0
+	if opts.Cursor != "" {
+		startIdx = sort.Search(len(exclEntries), func(i int) bool {
+			return exclEntries[i].RefID > opts.Cursor
+		})
+	}
+	for i := startIdx; i < len(exclEntries); i++ {
 		ex := exclEntries[i]
-		if opts.Cursor != "" && ex.RefID <= opts.Cursor {
-			continue
-		}
 		if len(top) >= capTop && ex.RefID >= candID(top[0]) {
-			continue
+			break
 		}
 		if !matchesGroup(ex.Group) {
 			continue
@@ -564,41 +567,105 @@ func liveTVURLHostname(raw string) string {
 	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 }
 
+type adultTargetSource struct {
+	src       Source
+	grantable bool
+}
+
+type adultTargetExcluded struct {
+	doc    *excludedCatalogDoc
+	exists bool
+}
+
+// LiveTVRefAdultChecker checks whether livetv-ref:// URLs target adult
+// channels, opening each target source's metadata and excluded catalog at most
+// once per checker lifetime (for example, across a single plugin channel Fetch).
+type LiveTVRefAdultChecker struct {
+	s              *Service
+	sources        map[string]adultTargetSource
+	channelsLoaded bool
+	channelsByID   map[string]Channel
+	excluded       map[string]adultTargetExcluded
+}
+
+// NewLiveTVRefAdultChecker returns a batch checker bound to s.
+func (s *Service) NewLiveTVRefAdultChecker() *LiveTVRefAdultChecker {
+	return &LiveTVRefAdultChecker{s: s}
+}
+
+// TargetsAdult reports whether rawRef is a livetv-ref:// pointing at a channel
+// that counts as adult on its grantable IPTV source.
+func (c *LiveTVRefAdultChecker) TargetsAdult(ctx context.Context, rawRef string) bool {
+	if c == nil || c.s == nil {
+		return false
+	}
+	targetSourceID, entryID, ok := ParseLiveTVRefURL(rawRef)
+	if !ok {
+		return false
+	}
+	if c.sources == nil {
+		c.sources = map[string]adultTargetSource{}
+	}
+	ts, loaded := c.sources[targetSourceID]
+	if !loaded {
+		targetSrc, err := c.s.storedSourceByID(ctx, targetSourceID)
+		if err == nil {
+			if _, ok := isGrantableIPTVSource(c.s, targetSrc); ok {
+				ts = adultTargetSource{src: targetSrc, grantable: true}
+			}
+		}
+		c.sources[targetSourceID] = ts
+	}
+	if !ts.grantable {
+		return false
+	}
+	if strings.HasPrefix(entryID, "ch:") {
+		if !c.channelsLoaded {
+			c.channelsLoaded = true
+			list, _, err := c.s.channelSnapshot(ctx)
+			if err == nil {
+				c.channelsByID = make(map[string]Channel, len(list))
+				for _, ch := range list {
+					c.channelsByID[ch.ID] = ch
+				}
+			}
+		}
+		ch, found := c.channelsByID[entryID[3:]]
+		if !found || ch.SourceID != targetSourceID {
+			return false
+		}
+		return c.s.channelIsAdultForPlugin(ch, ts.src)
+	}
+	if strings.HasPrefix(entryID, "xt:") || strings.HasPrefix(entryID, "m3u:") {
+		if c.excluded == nil {
+			c.excluded = map[string]adultTargetExcluded{}
+		}
+		exDoc, seen := c.excluded[targetSourceID]
+		if !seen {
+			doc, exists, err := c.s.loadExcludedCatalog(ctx, targetSourceID)
+			if err == nil && exists && doc != nil {
+				exDoc = adultTargetExcluded{doc: doc, exists: true}
+			}
+			c.excluded[targetSourceID] = exDoc
+		}
+		if !exDoc.exists || exDoc.doc == nil {
+			return false
+		}
+		ex, found := findExcludedEntry(*exDoc.doc, entryID)
+		if !found {
+			return false
+		}
+		return excludedEntryIsAdultForSource(ex, ts.src)
+	}
+	return false
+}
+
 // LiveTVRefTargetsAdult reports whether rawRef is a livetv-ref:// pointing at
 // a channel that counts as adult on its grantable IPTV source. Used during
 // plugin channel import so ProviderAdult propagates even when the plugin emits
 // the channel in an ordinary group or omits an explicit adult flag.
 func (s *Service) LiveTVRefTargetsAdult(ctx context.Context, rawRef string) bool {
-	targetSourceID, entryID, ok := ParseLiveTVRefURL(rawRef)
-	if !ok {
-		return false
-	}
-	targetSrc, err := s.storedSourceByID(ctx, targetSourceID)
-	if err != nil {
-		return false
-	}
-	if _, ok := isGrantableIPTVSource(s, targetSrc); !ok {
-		return false
-	}
-	if strings.HasPrefix(entryID, "ch:") {
-		ch, err := s.Channel(ctx, entryID[3:])
-		if err != nil || ch.SourceID != targetSourceID {
-			return false
-		}
-		return s.channelIsAdultForPlugin(ch, targetSrc)
-	}
-	if strings.HasPrefix(entryID, "xt:") || strings.HasPrefix(entryID, "m3u:") {
-		doc, exists, err := s.loadExcludedCatalog(ctx, targetSourceID)
-		if err != nil || !exists {
-			return false
-		}
-		ex, found := findExcludedEntry(doc, entryID)
-		if !found {
-			return false
-		}
-		return excludedEntryIsAdultForSource(ex, targetSrc)
-	}
-	return false
+	return s.NewLiveTVRefAdultChecker().TargetsAdult(ctx, rawRef)
 }
 
 // resolveLiveTVRef resolves an opaque livetv-ref://<targetSourceID>/<entryID>
@@ -651,12 +718,12 @@ func (s *Service) resolveLiveTVRef(ctx context.Context, c Channel, targetSourceI
 		}
 		var ex excludedCatalogEntry
 		found := false
-		if exists {
-			ex, found = findExcludedEntry(doc, entryID)
+		if exists && doc != nil {
+			ex, found = findExcludedEntry(*doc, entryID)
 		}
 		if !exists || !found {
-			if refDoc, loaded, refErr := s.refreshExcludedCatalogOnDemand(ctx, targetSourceID); refErr == nil && loaded {
-				ex, found = findExcludedEntry(refDoc, entryID)
+			if refDoc, loaded, refErr := s.refreshExcludedCatalogOnDemand(ctx, targetSourceID); refErr == nil && loaded && refDoc != nil {
+				ex, found = findExcludedEntry(*refDoc, entryID)
 			}
 		}
 		if !found {

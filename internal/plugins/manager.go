@@ -613,29 +613,33 @@ func (m *Manager) LiveTVGrantFor(ctx context.Context, pluginID, sourceID string)
 }
 
 // AnyPluginNeedsLiveTVExcluded reports whether any enabled plugin currently
-// holds an owner grant to read excluded groups for sourceID.
-func (m *Manager) AnyPluginNeedsLiveTVExcluded(ctx context.Context, sourceID string) bool {
+// holds an owner grant to read excluded groups for sourceID. Read errors are
+// returned so callers never mistake a transient database error for "not needed".
+func (m *Manager) AnyPluginNeedsLiveTVExcluded(ctx context.Context, sourceID string) (bool, error) {
 	sourceID = strings.TrimSpace(sourceID)
 	if m == nil || sourceID == "" {
-		return false
+		return false, nil
 	}
 	recs, err := m.store.list(ctx)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, r := range recs {
 		if !r.Enabled || m.settingsQuarantined(r.ID) || !DeclaresLiveTVRead(r.Manifest) {
 			continue
 		}
 		g, err := m.store.grants(ctx, r.ID)
-		if err != nil || g.revoked("livetv") {
+		if err != nil {
+			return false, err
+		}
+		if g.revoked("livetv") {
 			continue
 		}
 		if g.liveTVExcludedGranted(sourceID) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (m *Manager) pruneLiveTVExcludedCatalogs(ctx context.Context) {

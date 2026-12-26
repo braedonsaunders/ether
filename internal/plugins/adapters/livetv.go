@@ -175,6 +175,11 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 	channels := make([]livetv.Channel, 0, len(rawChannels))
 	seen := map[string]bool{}
 
+	var adultCheck *livetv.LiveTVRefAdultChecker
+	if s != nil {
+		adultCheck = s.NewLiveTVRefAdultChecker()
+	}
+
 	for idx, raw := range rawChannels {
 		rawID := strings.TrimSpace(raw.ID)
 		if rawID == "" {
@@ -199,9 +204,9 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 		}
 
 		providerAdult := raw.Adult
-		if !providerAdult && s != nil {
+		if !providerAdult && adultCheck != nil {
 			for _, st := range streams {
-				if s.LiveTVRefTargetsAdult(ctx, st.URL) {
+				if adultCheck.TargetsAdult(ctx, st.URL) {
 					providerAdult = true
 					break
 				}

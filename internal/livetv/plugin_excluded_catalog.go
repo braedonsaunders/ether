@@ -25,7 +25,18 @@ func init() {
 	store.Register("livetv", 45, `CREATE TABLE livetv_excluded_catalog(source_id TEXT PRIMARY KEY, updated_ms BIGINT NOT NULL, data TEXT NOT NULL);`)
 }
 
-const excludedCatalogCooldown = 15 * time.Minute
+const (
+	excludedCatalogCooldown        = 15 * time.Minute
+	excludedCatalogCacheTTL        = 2 * time.Minute
+	maxExcludedCatalogCacheEntries = 16
+	excludedCatalogFetchTimeout    = 60 * time.Second
+)
+
+type cachedExcludedCatalog struct {
+	doc       *excludedCatalogDoc
+	updatedMS int64
+	lastUsed  time.Time
+}
 
 type excludedCatalogDoc struct {
 	Kind    string                 `json:"kind"` // "xtream" or "m3u"
@@ -44,67 +55,203 @@ type excludedCatalogEntry struct {
 	StreamURL string `json:"streamUrl"`
 }
 
-func (s *Service) pluginNeedsExcludedCatalog(ctx context.Context, sourceID string) bool {
+func (s *Service) pluginNeedsExcludedCatalog(ctx context.Context, sourceID string) (bool, error) {
 	sourceID = strings.TrimSpace(sourceID)
 	if sourceID == "" {
-		return false
+		return false, nil
 	}
 	r := s.kindRegistry()
 	r.mu.RLock()
 	fn := r.pluginLiveTVExcludedNeed
 	r.mu.RUnlock()
 	if fn == nil {
-		return false
+		return false, nil
 	}
 	return fn(ctx, sourceID)
 }
 
-func (s *Service) saveExcludedCatalog(ctx context.Context, sourceID string, doc excludedCatalogDoc) error {
+func (s *Service) armExcludedCatalogTimerLocked(now time.Time) {
+	if s.excludedCatalogTimer != nil {
+		s.excludedCatalogTimer.Stop()
+		s.excludedCatalogTimer = nil
+	}
+	if len(s.excludedCatalogCache) == 0 {
+		return
+	}
+	var soonest time.Duration
+	first := true
+	for _, entry := range s.excludedCatalogCache {
+		rem := excludedCatalogCacheTTL - now.Sub(entry.lastUsed)
+		if rem <= 0 {
+			rem = 0
+		}
+		if first || rem < soonest {
+			soonest = rem
+			first = false
+		}
+	}
+	if soonest <= 0 {
+		soonest = time.Millisecond
+	}
+	s.excludedCatalogTimer = time.AfterFunc(soonest, s.sweepExpiredExcludedCatalogs)
+}
+
+func (s *Service) sweepExpiredExcludedCatalogs() {
+	now := s.o.Now()
+	s.excludedCatalogMu.Lock()
+	defer s.excludedCatalogMu.Unlock()
+	s.excludedCatalogTimer = nil
+	for id, entry := range s.excludedCatalogCache {
+		if now.Sub(entry.lastUsed) >= excludedCatalogCacheTTL {
+			delete(s.excludedCatalogCache, id)
+		}
+	}
+	s.armExcludedCatalogTimerLocked(now)
+}
+
+func (s *Service) invalidateExcludedCatalogCache(sourceID string) {
 	sourceID = strings.TrimSpace(sourceID)
 	if sourceID == "" {
-		return nil
+		return
+	}
+	s.excludedCatalogMu.Lock()
+	delete(s.excludedCatalogCache, sourceID)
+	s.armExcludedCatalogTimerLocked(s.o.Now())
+	s.excludedCatalogMu.Unlock()
+}
+
+func (s *Service) clearExcludedCatalogCache() {
+	s.excludedCatalogMu.Lock()
+	if s.excludedCatalogTimer != nil {
+		s.excludedCatalogTimer.Stop()
+		s.excludedCatalogTimer = nil
+	}
+	s.excludedCatalogCache = nil
+	s.excludedCatalogMu.Unlock()
+}
+
+func (s *Service) cacheExcludedCatalog(sourceID string, doc *excludedCatalogDoc, updatedMS int64, now time.Time) {
+	if sourceID == "" || doc == nil {
+		return
+	}
+	s.excludedCatalogMu.Lock()
+	defer s.excludedCatalogMu.Unlock()
+	if s.excludedCatalogCache == nil {
+		s.excludedCatalogCache = map[string]*cachedExcludedCatalog{}
+	}
+	for id, entry := range s.excludedCatalogCache {
+		if now.Sub(entry.lastUsed) >= excludedCatalogCacheTTL {
+			delete(s.excludedCatalogCache, id)
+		}
+	}
+	if _, exists := s.excludedCatalogCache[sourceID]; !exists && len(s.excludedCatalogCache) >= maxExcludedCatalogCacheEntries {
+		var oldestID string
+		var oldestAt time.Time
+		for id, entry := range s.excludedCatalogCache {
+			if oldestID == "" || entry.lastUsed.Before(oldestAt) {
+				oldestID = id
+				oldestAt = entry.lastUsed
+			}
+		}
+		if oldestID != "" {
+			delete(s.excludedCatalogCache, oldestID)
+		}
+	}
+	s.excludedCatalogCache[sourceID] = &cachedExcludedCatalog{
+		doc:       doc,
+		updatedMS: updatedMS,
+		lastUsed:  now,
+	}
+	s.armExcludedCatalogTimerLocked(now)
+}
+
+func (s *Service) saveExcludedCatalog(ctx context.Context, sourceID string, doc excludedCatalogDoc) (int64, error) {
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" {
+		return 0, nil
 	}
 	slices.SortFunc(doc.Entries, func(a, b excludedCatalogEntry) int {
 		return strings.Compare(a.RefID, b.RefID)
 	})
 	raw, err := json.Marshal(doc)
 	if err != nil {
-		return fmt.Errorf("livetv: marshal excluded catalog %s: %w", sourceID, err)
+		return 0, fmt.Errorf("livetv: marshal excluded catalog %s: %w", sourceID, err)
 	}
 	sealed, err := config.SealWith(s.o.Sealer, string(raw), "livetv_excluded_catalog", "data", sourceID)
 	if err != nil {
-		return fmt.Errorf("livetv: seal excluded catalog %s: %w", sourceID, err)
+		return 0, fmt.Errorf("livetv: seal excluded catalog %s: %w", sourceID, err)
 	}
+	updatedMS := s.o.Now().UnixMilli()
 	_, err = s.o.DB.ExecContext(ctx,
 		`INSERT INTO livetv_excluded_catalog(source_id, updated_ms, data) VALUES(?,?,?)
 		 ON CONFLICT(source_id) DO UPDATE SET updated_ms=excluded.updated_ms, data=excluded.data`,
-		sourceID, s.o.Now().UnixMilli(), sealed,
+		sourceID, updatedMS, sealed,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	s.invalidateExcludedCatalogCache(sourceID)
+	return updatedMS, nil
 }
 
-func (s *Service) loadExcludedCatalog(ctx context.Context, sourceID string) (excludedCatalogDoc, bool, error) {
+func (s *Service) loadExcludedCatalog(ctx context.Context, sourceID string) (*excludedCatalogDoc, bool, error) {
 	sourceID = strings.TrimSpace(sourceID)
 	if sourceID == "" {
-		return excludedCatalogDoc{}, false, nil
+		return nil, false, nil
 	}
+	now := s.o.Now()
+	s.excludedCatalogMu.Lock()
+	for id, entry := range s.excludedCatalogCache {
+		if now.Sub(entry.lastUsed) >= excludedCatalogCacheTTL {
+			delete(s.excludedCatalogCache, id)
+		}
+	}
+	cached := s.excludedCatalogCache[sourceID]
+	s.armExcludedCatalogTimerLocked(now)
+	s.excludedCatalogMu.Unlock()
+
+	if cached != nil {
+		var dbUpdatedMS int64
+		err := s.o.DB.QueryRowContext(ctx, `SELECT updated_ms FROM livetv_excluded_catalog WHERE source_id=?`, sourceID).Scan(&dbUpdatedMS)
+		if errors.Is(err, sql.ErrNoRows) {
+			s.invalidateExcludedCatalogCache(sourceID)
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if dbUpdatedMS == cached.updatedMS {
+			touch := s.o.Now()
+			s.excludedCatalogMu.Lock()
+			if cur := s.excludedCatalogCache[sourceID]; cur == cached {
+				cur.lastUsed = touch
+				s.armExcludedCatalogTimerLocked(touch)
+			}
+			s.excludedCatalogMu.Unlock()
+			return cached.doc, true, nil
+		}
+	}
+
+	var updatedMS int64
 	var stored string
-	err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_excluded_catalog WHERE source_id=?`, sourceID).Scan(&stored)
+	err := s.o.DB.QueryRowContext(ctx, `SELECT updated_ms, data FROM livetv_excluded_catalog WHERE source_id=?`, sourceID).Scan(&updatedMS, &stored)
 	if errors.Is(err, sql.ErrNoRows) {
-		return excludedCatalogDoc{}, false, nil
+		s.invalidateExcludedCatalogCache(sourceID)
+		return nil, false, nil
 	}
 	if err != nil {
-		return excludedCatalogDoc{}, false, err
+		return nil, false, err
 	}
 	plain, _, err := config.OpenWith(s.o.Sealer, stored, "livetv_excluded_catalog", "data", sourceID)
 	if err != nil {
-		return excludedCatalogDoc{}, false, fmt.Errorf("livetv: open excluded catalog %s: %w", sourceID, err)
+		return nil, false, fmt.Errorf("livetv: open excluded catalog %s: %w", sourceID, err)
 	}
 	var doc excludedCatalogDoc
 	if err := json.Unmarshal([]byte(plain), &doc); err != nil {
-		return excludedCatalogDoc{}, false, fmt.Errorf("livetv: decode excluded catalog %s: %w", sourceID, err)
+		return nil, false, fmt.Errorf("livetv: decode excluded catalog %s: %w", sourceID, err)
 	}
-	return doc, true, nil
+	s.cacheExcludedCatalog(sourceID, &doc, updatedMS, s.o.Now())
+	return &doc, true, nil
 }
 
 func (s *Service) deleteExcludedCatalog(ctx context.Context, sourceID string) error {
@@ -113,6 +260,7 @@ func (s *Service) deleteExcludedCatalog(ctx context.Context, sourceID string) er
 		return nil
 	}
 	s.clearExcludedCatalogCooldown(sourceID)
+	s.invalidateExcludedCatalogCache(sourceID)
 	_, err := s.o.DB.ExecContext(ctx, `DELETE FROM livetv_excluded_catalog WHERE source_id=?`, sourceID)
 	return err
 }
@@ -125,6 +273,7 @@ func (s *Service) clearExcludedCatalogCooldown(sourceID string) {
 
 // PrunePluginExcludedCatalogs deletes sealed excluded-group catalogs for any
 // source that no enabled plugin currently has excluded-group access granted to.
+// Read errors are returned and never treated as "not needed".
 func (s *Service) PrunePluginExcludedCatalogs(ctx context.Context) error {
 	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id FROM livetv_excluded_catalog`)
 	if err != nil {
@@ -145,7 +294,14 @@ func (s *Service) PrunePluginExcludedCatalogs(ctx context.Context) error {
 	}
 	var firstErr error
 	for _, id := range ids {
-		if s.pluginNeedsExcludedCatalog(ctx, id) {
+		needed, err := s.pluginNeedsExcludedCatalog(ctx, id)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if needed {
 			continue
 		}
 		if err := s.deleteExcludedCatalog(ctx, id); err != nil && firstErr == nil {
@@ -298,20 +454,22 @@ func (s *Service) markExcludedFetchAttempt(sourceID string, now time.Time) {
 
 // refreshExcludedCatalogOnDemand performs at most one provider lineup fetch per
 // 15-minute cooldown window per source (including on errors and misses), never
-// touching livetv_channels or fetching the XMLTV guide.
-func (s *Service) refreshExcludedCatalogOnDemand(ctx context.Context, sourceID string) (excludedCatalogDoc, bool, error) {
+// touching livetv_channels or fetching the XMLTV guide. The shared fetch runs
+// under a detached bounded context so cancelling the first caller does not fail
+// waiting callers or prematurely consume the cooldown window.
+func (s *Service) refreshExcludedCatalogOnDemand(ctx context.Context, sourceID string) (*excludedCatalogDoc, bool, error) {
 	sourceID = strings.TrimSpace(sourceID)
 	if sourceID == "" {
-		return excludedCatalogDoc{}, false, nil
-	}
-	if s.excludedFetchCoolingDown(sourceID, s.o.Now()) {
-		return excludedCatalogDoc{}, false, nil
+		return nil, false, nil
 	}
 	type result struct {
-		doc    excludedCatalogDoc
+		doc    *excludedCatalogDoc
 		loaded bool
 	}
-	v, err, _ := s.excludedFetchGroup.Do(sourceID, func() (any, error) {
+	// Always go through DoChan before checking cooldown so callers arriving
+	// while an attempt is already in flight join it instead of exiting early
+	// once markExcludedFetchAttempt has run.
+	ch := s.excludedFetchGroup.DoChan(sourceID, func() (any, error) {
 		now := s.o.Now()
 		if s.excludedFetchCoolingDown(sourceID, now) {
 			return result{}, nil
@@ -320,7 +478,14 @@ func (s *Service) refreshExcludedCatalogOnDemand(ctx context.Context, sourceID s
 		// missing entries share the same 15-minute cooldown.
 		s.markExcludedFetchAttempt(sourceID, now)
 
-		src, err := s.storedSourceByID(ctx, sourceID)
+		baseCtx := s.serviceContext()
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		fetchCtx, cancel := context.WithTimeout(baseCtx, excludedCatalogFetchTimeout)
+		defer cancel()
+
+		src, err := s.storedSourceByID(fetchCtx, sourceID)
 		if err != nil {
 			return result{}, err
 		}
@@ -335,16 +500,16 @@ func (s *Service) refreshExcludedCatalogOnDemand(ctx context.Context, sourceID s
 				return result{}, nil
 			}
 			x := newXtreamAPI(s, src.Auth)
-			acct, _, err := x.account(ctx, now)
+			acct, _, err := x.account(fetchCtx, now)
 			if err != nil {
 				return result{}, err
 			}
 			var cats []xtreamCategory
-			if err := x.get(ctx, "get_live_categories", &cats); err != nil {
+			if err := x.get(fetchCtx, "get_live_categories", &cats); err != nil {
 				return result{}, err
 			}
 			var streams []xtreamStream
-			if err := x.get(ctx, "get_live_streams", &streams); err != nil {
+			if err := x.get(fetchCtx, "get_live_streams", &streams); err != nil {
 				return result{}, err
 			}
 			cs = xtreamChannels(src.ID, x.base, src.Auth, xtreamOutput(src.Auth.Output, acct.Formats), cats, streams, nil)
@@ -352,7 +517,7 @@ func (s *Service) refreshExcludedCatalogOnDemand(ctx context.Context, sourceID s
 			playlist := src.Playlist
 			var playlistBase *url.URL
 			if src.PlaylistURL != "" {
-				playlist, playlistBase, err = s.readURLWith(ctx, src.PlaylistURL, maxPlaylistBytes, src.Auth.header(), "playlist")
+				playlist, playlistBase, err = s.readURLWith(fetchCtx, src.PlaylistURL, maxPlaylistBytes, src.Auth.header(), "playlist")
 				if err != nil {
 					return result{}, err
 				}
@@ -384,17 +549,28 @@ func (s *Service) refreshExcludedCatalogOnDemand(ctx context.Context, sourceID s
 			}
 		}
 		doc := buildExcludedCatalogDoc(kind, dropped)
-		if !s.pluginNeedsExcludedCatalog(ctx, sourceID) {
-			return result{}, nil
-		}
-		if err := s.saveExcludedCatalog(ctx, sourceID, doc); err != nil {
+		needed, err := s.pluginNeedsExcludedCatalog(fetchCtx, sourceID)
+		if err != nil {
 			return result{}, err
 		}
-		return result{doc: doc, loaded: true}, nil
+		if !needed {
+			return result{}, nil
+		}
+		updatedMS, err := s.saveExcludedCatalog(fetchCtx, sourceID, doc)
+		if err != nil {
+			return result{}, err
+		}
+		s.cacheExcludedCatalog(sourceID, &doc, updatedMS, s.o.Now())
+		return result{doc: &doc, loaded: true}, nil
 	})
-	if err != nil {
-		return excludedCatalogDoc{}, false, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, false, res.Err
+		}
+		r := res.Val.(result)
+		return r.doc, r.loaded, nil
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
 	}
-	res := v.(result)
-	return res.doc, res.loaded, nil
 }
