@@ -98,6 +98,27 @@ Because opening is irreversible, movies and episodes share one strict rule:
   Profile-accepted candidates are queued in `availability_releases` for bounded
   background verification within the existing check allowances.
 
+A server whose sources can only be searched (add-ons, some indexers) has nobody to
+tell it about new episodes, so it looks for them itself (`SearchDueEpisodes`), beside
+the cycles and within the daily search allowance:
+
+- What somebody waits for (watched or opened lately, favourites, watchlists) is
+  searched from the beginning of the episode's day, every 6 hours. Everything else is
+  searched when that day is over where the series is made, and once more 6 hours later.
+  Seasons that nobody has asked for yet go before the repeats, at most 20 an hour.
+- A single due episode is asked for by its number, two or more by their season. An
+  answer that names a neighbour's copy gives it to the neighbour.
+- Half of the day's requests is kept for what somebody waits for.
+- Opening a series or season page searches at once and takes none of the 20.
+- A real copy shows the episode. When the day's requests are used up (for the
+  others: their half), an episode shows once its day is over, and without any copy 48
+  hours after 00:00 UTC of its date.
+- A source that asks for a pause, or doesn't answer, opens nothing: the season keeps its
+  turn until the pause is over, or for 20 minutes.
+
+The log has one line a day about it. What was visible when the server first worked this
+way stays.
+
 Matching scans local title identities and resolves episodes locally; it does not
 call TMDB for every feed item. Conflicting identifiers and ambiguous title matches
 are rejected. Once a regular season is in progress (at least one episode released

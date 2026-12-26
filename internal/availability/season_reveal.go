@@ -60,6 +60,10 @@ func (s *Service) RevealTitleSeason(key core.RatingKey) {
 	ctx := core.WithCachedIndexerSearch(core.WithUnattendedSearch(s.bgCtx))
 	switch key.Kind() {
 	case core.KindSeason:
+		if s.discoverySnapshot().searchesForEpisodes {
+			s.lookForOpenedSeason(key)
+			return
+		}
 		s.startSeasonReveal(ctx, key, true)
 	case core.KindEpisode, core.KindShow:
 		s.visibilityMu.Lock()
@@ -80,6 +84,10 @@ func (s *Service) RevealTitleSeason(key core.RatingKey) {
 				seasonKey = releaseSeasonKey(title)
 			}
 			if seasonKey != 0 {
+				if s.discoverySnapshot().searchesForEpisodes {
+					s.searchOpenedSeason(s.bgCtx, seasonKey)
+					return
+				}
 				s.startSeasonReveal(ctx, seasonKey, false)
 			}
 		}()
@@ -103,6 +111,10 @@ func (s *Service) RevealSeason(_ context.Context, seasonKey core.RatingKey) {
 		return
 	}
 	if seasonKey.Kind() != core.KindSeason {
+		return
+	}
+	if s.discoverySnapshot().searchesForEpisodes {
+		s.lookForOpenedSeason(seasonKey)
 		return
 	}
 	s.startSeasonReveal(core.WithCachedIndexerSearch(core.WithUnattendedSearch(s.bgCtx)), seasonKey, true)
@@ -238,62 +250,8 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey,
 		return
 	}
 
-	sample := unreleased[0]
-	showKey := sample.ShowKey
-	if showKey == 0 {
-		showKey = seasonKey.Parent()
-	}
-	var show *core.Title
-	if got, e := s.d.Catalog.CachedTitle(ctx, showKey); e == nil && got != nil {
-		show = got
-	}
-	for i := range unreleased {
-		ep := &unreleased[i]
-		if ep.ShowKey == 0 {
-			ep.ShowKey = showKey
-		}
-		if show != nil {
-			ep.ShowIDs = show.IDs
-			if ep.ShowTitle == "" {
-				ep.ShowTitle = show.Title
-			}
-			if ep.ShowOriginalTitle == "" {
-				ep.ShowOriginalTitle = show.OriginalTitle
-			}
-			if ep.ShowYear == 0 {
-				ep.ShowYear = show.Year
-			}
-			if ep.ShowEpisodeCount == 0 && show.LeafCount > 0 {
-				ep.ShowEpisodeCount = show.LeafCount
-			}
-			if ep.Language == "" {
-				ep.Language = show.Language
-			}
-			if len(ep.AlternativeTitles) == 0 {
-				ep.AlternativeTitles = show.AlternativeTitles
-			}
-		}
-	}
-
-	sample = unreleased[0]
-	req := core.SearchRequest{
-		Type:              core.TypeEpisode,
-		EpisodeSource:     sample.EpisodeOrder.Source,
-		IDs:               sample.ShowIDs,
-		Title:             cmp.Or(sample.ShowTitle, sample.Title),
-		OriginalTitle:     sample.ShowOriginalTitle,
-		Year:              cmp.Or(sample.ShowYear, sample.Year),
-		AlternativeTitles: sample.AlternativeTitles,
-		Season:            sample.Season,
-	}
-	if show != nil {
-		req.IDs = show.IDs
-		req.Title = show.Title
-		req.OriginalTitle = show.OriginalTitle
-		req.Year = show.Year
-		req.AlternativeTitles = show.AlternativeTitles
-	}
-	if req.Title == "" && len(req.IDs.IMDB) == 0 && req.IDs.TMDB == 0 && req.IDs.TVDB == 0 {
+	req, ok := s.seasonRequest(ctx, seasonKey, unreleased)
+	if !ok {
 		return
 	}
 
@@ -342,7 +300,7 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey,
 		candidatesByKey[unreleased[i].Key] = &unreleased[i]
 	}
 	observations := s.storedObservationStates(ctx, candidatesByKey)
-	season := core.Title{Key: seasonKey, ShowKey: showKey, Title: req.Title}
+	season := core.Title{Key: seasonKey, ShowKey: unreleased[0].ShowKey, Title: req.Title}
 	searchCtx := sctx
 	if mode == revealFollowUp {
 		searchCtx = seasonCtx(ctx)
@@ -591,6 +549,62 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey,
 	s.clearVisibility()
 }
 
+// seasonRequest is the search for a season by what is stored of its series. It adds the
+// same facts to the episodes.
+func (s *Service) seasonRequest(ctx context.Context, seasonKey core.RatingKey, episodes []core.Title) (core.SearchRequest, bool) {
+	showKey := cmp.Or(episodes[0].ShowKey, seasonKey.Parent())
+	var show *core.Title
+	if got, e := s.d.Catalog.CachedTitle(ctx, showKey); e == nil && got != nil {
+		show = got
+	}
+	for i := range episodes {
+		ep := &episodes[i]
+		if ep.ShowKey == 0 {
+			ep.ShowKey = showKey
+		}
+		if show != nil {
+			ep.ShowIDs = show.IDs
+			if ep.ShowTitle == "" {
+				ep.ShowTitle = show.Title
+			}
+			if ep.ShowOriginalTitle == "" {
+				ep.ShowOriginalTitle = show.OriginalTitle
+			}
+			if ep.ShowYear == 0 {
+				ep.ShowYear = show.Year
+			}
+			if ep.ShowEpisodeCount == 0 && show.LeafCount > 0 {
+				ep.ShowEpisodeCount = show.LeafCount
+			}
+			if ep.Language == "" {
+				ep.Language = show.Language
+			}
+			if len(ep.AlternativeTitles) == 0 {
+				ep.AlternativeTitles = show.AlternativeTitles
+			}
+		}
+	}
+	sample := episodes[0]
+	req := core.SearchRequest{
+		Type:              core.TypeEpisode,
+		EpisodeSource:     sample.EpisodeOrder.Source,
+		IDs:               sample.ShowIDs,
+		Title:             cmp.Or(sample.ShowTitle, sample.Title),
+		OriginalTitle:     sample.ShowOriginalTitle,
+		Year:              cmp.Or(sample.ShowYear, sample.Year),
+		AlternativeTitles: sample.AlternativeTitles,
+		Season:            sample.Season,
+	}
+	if show != nil {
+		req.IDs = show.IDs
+		req.Title = show.Title
+		req.OriginalTitle = show.OriginalTitle
+		req.Year = show.Year
+		req.AlternativeTitles = show.AlternativeTitles
+	}
+	return req, req.Title != "" || len(req.IDs.IMDB) != 0 || req.IDs.TMDB != 0 || req.IDs.TVDB != 0
+}
+
 func candidateMayMatchEpisode(r core.Release, ep core.Title) bool {
 	if r.Name == "" && r.Info.Title == "" && len(r.Info.Seasons) == 0 && len(r.Info.Episodes) == 0 {
 		return true
@@ -734,6 +748,11 @@ func (s *Service) cachedTorrentsForReveal(ctx context.Context, title core.Title,
 // this season may start: after this one when claimed, otherwise when the
 // cooldown or the hourly cap frees up.
 func (s *Service) claimSeasonRevealSlot(ctx context.Context, seasonKey core.RatingKey, now time.Time) (claimed bool, retry time.Time) {
+	s.revealMu.Lock()
+	if s.revealChecked == nil {
+		s.revealChecked = map[core.RatingKey]time.Time{}
+	}
+	s.revealMu.Unlock()
 	if s.hasSeasonRevealTable {
 		claimed, retry = s.claimStoredSeasonRevealSlot(ctx, seasonKey, now)
 		if claimed {

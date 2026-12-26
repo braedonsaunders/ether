@@ -2,6 +2,8 @@ package availability
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	_ "github.com/braedonsaunders/ether/internal/localmedia" // its tables
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -25,10 +28,14 @@ type episodeServer struct {
 	asked  int            // feed pages
 	answer map[string]error
 	checks int
+	// unfed servers have a source that can only be searched.
+	unfed    bool
+	limit    int // requests a day; Ether takes a tenth
+	searches []core.SearchRequest
 }
 
 func (x *episodeServer) FeedSources() []core.ReleaseFeed {
-	return []core.ReleaseFeed{{ID: "f", Name: "Feed", Generation: "one", Protocol: core.ProtocolUsenet, Supported: true, DailyLimit: 1000}}
+	return []core.ReleaseFeed{{ID: "f", Name: "Feed", Generation: "one", Protocol: core.ProtocolUsenet, Supported: !x.unfed, DailyLimit: max(x.limit, 1000)}}
 }
 
 func (x *episodeServer) Recent(_ context.Context, _ string, offset, limit int) ([]core.Release, error) {
@@ -125,7 +132,7 @@ func (x *episodeServer) shown(id int64, episode int) bool {
 	if err != nil {
 		x.t.Fatal(err)
 	}
-	page, err := x.cat.Browse(ctx, core.BrowseQuery{Filter: f, Limit: 100, Sort: core.SortReleased})
+	page, err := x.cat.Browse(ctx, core.BrowseQuery{Filter: f, Limit: 1000, Sort: core.SortReleased})
 	if err != nil {
 		x.t.Fatal(err)
 	}
@@ -459,6 +466,246 @@ func TestAWaitingEpisodeIsNotCountedAndABegunOneStays(t *testing.T) {
 	if a, b := len(x.svc.FilterDiscovery(seen, []core.Title{*episode})), len(x.svc.FilterDiscoveryCurrent(seen, []core.Title{*episode})); a != 0 || b != 0 {
 		t.Errorf("viewer 8 has nothing begun any more and still sees %d and %d", a, b)
 	}
+}
+
+// searchOnly turns the server into one that nobody tells about new episodes. answer is
+// what its only source says; nil lets it answer. Each search costs one request.
+func (x *episodeServer) searchOnly(answer func() error) {
+	x.unfed = true
+	x.svc.d.Search = func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+		if err := core.SpendBackground(ctx, "hit", "f", 1); err != nil {
+			return nil, err
+		}
+		if answer != nil {
+			if err := answer(); err != nil {
+				return nil, err
+			}
+		}
+		x.searches = append(x.searches, req)
+		var out []core.Release
+		for _, r := range x.posts {
+			info := releaseparse.Parse(r.Name)
+			if releaseparse.TitlesMatch(info.Title, req.Title) && (req.Episode == 0) == info.FullSeason {
+				out = append(out, r)
+			}
+		}
+		return out, nil
+	}
+}
+
+func (x *episodeServer) watches(id int64) {
+	x.t.Helper()
+	before := core.EpisodeKey(id, 1, 9)
+	if err := x.cat.UpsertTitle(x.t.Context(), core.Title{Key: before, Type: core.TypeEpisode, ShowKey: core.ShowKey(id), Season: 1, Episode: 9, Title: "Before", Released: x.at("2026-06-01")}, true); err != nil {
+		x.t.Fatal(err)
+	}
+	if _, err := x.svc.db.ExecContext(x.t.Context(), `INSERT INTO state_watch(user_id,rating_key,view_count,last_viewed_at,updated_at) VALUES(7,?,1,?,1)`, int64(before), x.now.UnixNano()); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+func seriesName(id int64) string {
+	return "Harbour " + string(rune('A'+id%26)) + string(rune('A'+id/26)) + "x"
+}
+
+func TestASearchOnlyServerLooksForDueEpisodes(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 4, 0, 0, 0, time.UTC))
+	x.searchOnly(nil)
+	x.series(1, "Copper Field", "2026-12-11")
+	x.series(2, "Empty Reef", "2026-12-11")
+	x.series(3, "Old Harbour", "2026-12-08")
+	x.series(4, "Known Field", "2026-12-11")
+	x.watches(1)
+	x.want(3, 1, true, "an episode of three days ago")
+	x.want(1, 1, false, "the date alone")
+	x.post("Copper.Field.S02E01.1080p.WEB.H264-QUAY")
+	x.post("Known.Field.S02E01.1080p.WEB.H264-QUAY")
+	x.until("2026-12-11 12:00")
+	x.want(1, 1, true, "a real copy of what somebody waits for")
+	x.want(4, 1, false, "nobody waits for it, and its evening is still to come")
+	for _, req := range x.searches {
+		if req.IDs.TMDB != 1 {
+			t.Fatalf("searched for %+v before its day is over", req)
+		}
+	}
+	x.until("2026-12-12 05:30")
+	x.want(4, 1, true, "the day is over in New York and a copy is there")
+	x.until("2026-12-12 23:50")
+	x.want(2, 1, false, "no copy, less than two days after the date")
+	x.until("2026-12-13 00:00")
+	x.want(2, 1, true, "two days after the date")
+}
+
+// Requests are what such a server is short of. This source answers for a season with
+// packs only.
+func TestASingleDueEpisodeCostsOneRequest(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 12, 5, 30, 0, 0, time.UTC))
+	x.searchOnly(nil)
+	x.series(1, "Copper Field", "2026-12-11", "2026-12-12", "2026-12-19")
+	x.series(2, "Empty Reef", "2026-12-11")
+	x.series(3, "Old Harbour", "2026-12-11", "2026-12-11")
+	x.post("Copper.Field.S02E01.1080p.WEB.H264-QUAY")
+	x.post("Copper.Field.S02E02.1080p.WEB.H264-QUAY")
+	x.post("Old.Harbour.S02E01.1080p.WEB.H264-QUAY")
+	x.post("Old.Harbour.S02E02.1080p.WEB.H264-QUAY")
+	x.until("2026-12-12 05:50")
+	asked := map[int64][]int{}
+	for _, req := range x.searches {
+		asked[req.IDs.TMDB] = append(asked[req.IDs.TMDB], req.Episode)
+	}
+	if want := map[int64][]int{1: {1}, 2: {1}, 3: {0, 1}}; !reflect.DeepEqual(asked, want) {
+		t.Fatalf("asked for episodes %v, want %v", asked, want)
+	}
+	x.want(1, 1, true, "its own copy")
+	x.want(1, 2, true, "the answer named the neighbour's copy, too")
+	x.want(1, 3, false, "next week's")
+	x.want(3, 2, true, "named in the answer for the first one")
+}
+
+func TestWhatSomebodyWaitsForIsSearchedFirst(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 12, 5, 0, 0, 0, time.UTC))
+	x.searchOnly(nil)
+	x.limit = 10000
+	for id := int64(1); id <= 40; id++ {
+		x.series(id, seriesName(id), "2026-12-11")
+	}
+	x.watches(33)
+	x.until("2026-12-12 05:50")
+	if len(x.searches) == 0 || x.searches[0].IDs.TMDB != 33 {
+		t.Fatalf("first searched for %+v, want the series somebody watches", x.searches[:min(1, len(x.searches))])
+	}
+	seasons := map[int64]bool{}
+	for _, req := range x.searches {
+		seasons[req.IDs.TMDB] = true
+	}
+	if len(seasons) != seasonRevealHourlyMax {
+		t.Fatalf("searched for %d seasons in an hour, want %d", len(seasons), seasonRevealHourlyMax)
+	}
+	// Whoever opens a season doesn't wait for its turn, and takes nobody's.
+	opened := int64(1)
+	for ; seasons[opened]; opened++ {
+	}
+	x.svc.RevealTitleSeason(core.SeasonKey(opened, 2))
+	x.svc.bg.Wait()
+	if last := x.searches[len(x.searches)-1]; last.IDs.TMDB != opened {
+		t.Fatalf("the opened season wasn't searched: %+v", last)
+	}
+	made, err := x.svc.dueSearchesMade(t.Context(), x.now)
+	if err != nil || len(made) != seasonRevealHourlyMax {
+		t.Fatalf("%d turns are taken, want %d: %v", len(made), seasonRevealHourlyMax, err)
+	}
+	// Nobody is asked for twice before everybody was asked for once.
+	x.until("2026-12-12 07:00")
+	made, err = x.svc.dueSearchesMade(t.Context(), x.now)
+	if err != nil || len(made) != 40 {
+		t.Fatalf("%d of 40 seasons were searched in two hours: %v", len(made), err)
+	}
+}
+
+// By default a source gets a hundred requests a day, fewer than there are new episodes.
+func TestAHundredSearchesADayDontLetTheDateDecideInTheMorning(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC))
+	x.searchOnly(nil)
+	for id := int64(1); id <= 150; id++ {
+		x.series(id, seriesName(id), "2026-12-10", "2026-12-11")
+	}
+	x.watches(150)
+	x.post("Harbour." + seriesName(150)[8:] + ".S02E02.1080p.WEB.H264-QUAY")
+	x.until("2026-12-11 05:40")
+	x.want(150, 2, true, "what somebody waits for, while others use up their half")
+	for x.now.Before(x.at("2026-12-12 04:30")) {
+		x.until(x.now.Add(4 * time.Hour).Format("2006-01-02 15:04"))
+		if x.now.Before(x.at("2026-12-12 05:00")) {
+			x.want(1, 2, false, "an evening episode before its day is over")
+		}
+	}
+	x.want(1, 1, true, "the day of the first one is over and no search is left")
+	x.until("2026-12-12 05:10")
+}
+
+func TestAPauseOrAnOutageOfASourceOpensNothing(t *testing.T) {
+	for name, down := range map[string]error{
+		"a pause":   fmt.Errorf("%w: %w", core.ErrBudgetExhausted, &core.SourceCooldownError{Account: "add-on", Until: time.Date(2026, 12, 12, 5, 10, 0, 0, time.UTC), Cause: core.ErrBudgetExhausted}),
+		"an outage": core.ErrSourceUnavailable,
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newEpisodeServer(t, time.Date(2026, 12, 12, 5, 0, 0, 0, time.UTC))
+			x.searchOnly(func() error {
+				if x.now.Before(x.at("2026-12-12 05:10")) {
+					return down
+				}
+				return nil
+			})
+			x.series(1, "Copper Field", "2026-12-11")
+			x.series(2, "Empty Reef", "2026-12-11")
+			x.post("Copper.Field.S02E01.1080p.WEB.H264-QUAY")
+			x.until("2026-12-12 05:00")
+			x.want(1, 1, false, "nobody has looked yet")
+			x.until("2026-12-12 05:50")
+			x.want(1, 1, true, "the turn wasn't lost")
+			x.want(2, 1, false, "no copy, and searches are left")
+		})
+	}
+	x := newEpisodeServer(t, time.Date(2026, 12, 12, 4, 0, 0, 0, time.UTC))
+	x.searchOnly(func() error { return core.ErrBudgetExhausted })
+	x.series(1, "Copper Field", "2026-12-11", "2026-12-12")
+	x.watches(1)
+	x.until("2026-12-12 04:50")
+	x.want(1, 1, false, "no search is left, and the day isn't over in New York")
+	x.until("2026-12-12 05:10")
+	x.want(1, 1, true, "no search is left, and the day is over")
+	x.want(1, 2, false, "the next day has only begun")
+}
+
+func TestWhatASearchOnlyServerShowsAtTheUpdateStays(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC))
+	x.searchOnly(nil)
+	// A database of an earlier version doesn't say since when episodes need a copy.
+	x.svc.dueEpisodesSince, x.svc.due.saved = loadDueEpisodesSince(x.svc.db, x.now, false)
+	x.series(1, "Copper Field", "2026-12-11", "2026-12-12")
+	x.want(1, 1, true, "shown before the update")
+	x.until("2026-12-12 12:00")
+	x.want(1, 1, true, "a day later")
+	x.want(1, 2, false, "an episode of after the update")
+	if since, saved := loadDueEpisodesSince(x.svc.db, x.now, false); !saved || !since.Equal(x.at("2026-12-11 12:00")) {
+		t.Fatalf("the next start reads %s, saved=%v", since, saved)
+	}
+}
+
+// Slow sources are asked beside the checks, so whoever opens a page doesn't wait for
+// the searches of others.
+func TestAnOpenedPageDoesntWaitForTheSearchesOfOthers(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 12, 6, 0, 0, 0, time.UTC))
+	x.series(1, "Slow Harbour", "2026-12-11")
+	x.series(2, "Copper Field", "2026-12-11")
+	r := x.post("Copper.Field.S02E01.1080p.WEB.H264-QUAY")
+	x.unfed = true
+	asked, release := make(chan struct{}), make(chan struct{})
+	x.svc.d.Search = func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+		if req.IDs.TMDB == 1 {
+			close(asked)
+			<-release
+			return nil, nil
+		}
+		return []core.Release{r}, nil
+	}
+	if _, err := x.svc.db.ExecContext(t.Context(), `UPDATE catalog_titles SET popularity=CASE key WHEN ? THEN 9 ELSE 1 END`, int64(core.ShowKey(1))); err != nil {
+		t.Fatal(err)
+	}
+	x.svc.startDueSearches(t.Context())
+	<-asked
+	x.svc.searchOpenedSeason(t.Context(), core.SeasonKey(2, 2))
+	select {
+	case <-x.svc.wake:
+	default:
+		t.Error("nobody is told that a copy was found")
+	}
+	if err := x.svc.cycle(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	x.want(2, 1, true, "found while others are still searched for")
+	close(release)
+	x.svc.bg.Wait()
 }
 
 // A new copy is often still on its way to the server's provider.

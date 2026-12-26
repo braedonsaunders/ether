@@ -43,7 +43,7 @@ func (s *Service) GatedEpisodes(ctx context.Context, items []core.Title) []core.
 // A first-day series is a navigation container, not release evidence itself.
 // Use the same episode gate as its children, without fetching their metadata.
 func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input discoverySnapshot) []core.Title {
-	noTVFeed := input.usesReleaseDate(core.TypeEpisode)
+	noTVFeed := input.withoutTVFeed()
 	var shows, releases []core.Title
 	allowed := map[core.RatingKey]bool{}
 	var keys []core.RatingKey

@@ -243,7 +243,10 @@ func (s *Service) pagingFilterFor(ctx context.Context, f core.Filter, input disc
 		if movieGate {
 			f.MovieGateCutoff = catalog.MovieEvidenceCutoff(input.now, input.availability.EffectiveMovieEvidenceDays())
 		}
-		if showGate && input.tvFeed {
+		if input.searchesForEpisodes {
+			f.ShowGateCutoff = min(f.ShowGateCutoff, input.episodeGateCutoff.Unix())
+		}
+		if showGate && (input.tvFeed || input.searchesForEpisodes) {
 			f.EpisodeGateCutoff = input.episodeGateCutoff.Unix()
 			if begun := s.begunWaiting(ctx, input); len(begun) > 0 && (f.Type == "" || f.Type == core.TypeEpisode) {
 				f.AvailabilityKeepKeys = append(slices.Clone(f.AvailabilityKeepKeys), begun...)

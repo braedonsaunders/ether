@@ -75,7 +75,7 @@ func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items [
 	}
 	allowed := map[core.RatingKey]bool{}
 	policy := fmt.Sprintf("%s:%s:%+v:%t:%t:%t:%t:%s", input.gatePolicy, input.policy, input.availability, core.PublishedAvailability(ctx), frontend.QuietIdentity(ctx), input.tvFeed, frontend.CalendarArtwork(ctx), gateRevision)
-	noTVFeed := input.usesReleaseDate(core.TypeEpisode)
+	noTVFeed := input.withoutTVFeed()
 	facts := make(map[core.RatingKey][sha256.Size]byte)
 	var candidates []int
 	for i := range items {

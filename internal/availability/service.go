@@ -140,6 +140,11 @@ type Service struct {
 	filmsRejudged        bool            // guarded by runMu
 	episodesRejudged     bool
 	hasLocalFiles        bool
+	dueEpisodesSince     time.Time
+	dueCopies            atomic.Uint64 // copies found by searches for due episodes
+	dueMu                sync.Mutex
+	due                  dueSearches                  // guarded by dueMu
+	openedSearches       map[core.RatingKey]time.Time // guarded by revealMu
 	hasWatchState        bool
 	begunMu              sync.Mutex
 	begun                map[int64]begunEpisodes // by viewer; guarded by begunMu
@@ -198,11 +203,14 @@ func New(d Deps) (*Service, error) {
 	// Grandfather the existing catalogue once. The boundary stays fixed so
 	// an episode covered by this policy never becomes visible by ageing out.
 	cutoff := initialEpisodeGateCutoff(s.now()).Unix()
+	fresh := false
 	if err := d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff); errors.Is(err, sql.ErrNoRows) {
+		fresh = true
 		_, _ = d.DB.Exec(`INSERT INTO availability_episode_gate(id,cutoff_ts) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, cutoff)
 		_ = d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff)
 	}
 	s.episodeGateCutoff = time.Unix(cutoff, 0)
+	s.dueEpisodesSince, s.due.saved = loadDueEpisodesSince(d.DB, s.now(), fresh)
 	s.bgCtx, s.bgStop = context.WithCancel(context.Background())
 	s.verdictCtx, s.verdictStop = context.WithCancel(context.Background())
 	if rows, err := d.DB.Query(`SELECT 1 FROM catalog_titles LIMIT 0`); err == nil {
@@ -618,12 +626,56 @@ func (s *Service) Run(ctx context.Context) {
 		if err := s.cycle(ctx, false); err != nil && !benign(err) {
 			s.log.Warn("availability cycle failed", "error", err)
 		}
+		s.startDueSearches(ctx)
 		timer.Reset(time.Minute)
 	}
 }
 
 // Cycle explicitly runs release maintenance, including discovery seeding.
-func (s *Service) Cycle(ctx context.Context) error { return s.cycle(ctx, true) }
+func (s *Service) Cycle(ctx context.Context) error {
+	if err := s.cycle(ctx, true); err != nil {
+		return err
+	}
+	if !s.discoverySnapshot().searchesForEpisodes {
+		return nil
+	}
+	if err := s.SearchDueEpisodes(ctx); err != nil && !benign(err) {
+		return err
+	}
+	return s.cycle(ctx, false)
+}
+
+// startDueSearches searches beside the cycles, so that a slow source holds up no check:
+// what somebody has opened is shown as soon as its copy is there.
+func (s *Service) startDueSearches(ctx context.Context) {
+	if !s.settled() || !s.discoverySnapshot().searchesForEpisodes {
+		return
+	}
+	s.visibilityMu.Lock()
+	defer s.visibilityMu.Unlock()
+	if s.closed {
+		return
+	}
+	s.bg.Go(func() {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(s.bgCtx, cancel)()
+		before := s.dueCopies.Load()
+		if err := s.SearchDueEpisodes(ctx); err != nil && !benign(err) {
+			s.log.Warn("due episodes not searched", "error", err)
+		}
+		if s.dueCopies.Load() != before {
+			s.wakeUp()
+		}
+	})
+}
+
+func (s *Service) wakeUp() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
 
 func (s *Service) settled() bool {
 	if s.d.Settled == nil {

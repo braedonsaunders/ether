@@ -23,6 +23,9 @@ type discoverySnapshot struct {
 	sources            sourceSnapshot
 	usenet, torrent    bool
 	movieFeed, tvFeed  bool
+	// searchesForEpisodes marks a server without a feed that looks for new episodes
+	// itself. Its episodeGateCutoff moves on with the time.
+	searchesForEpisodes bool
 }
 
 func (s *Service) discoverySnapshot() discoverySnapshot {
@@ -47,19 +50,25 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 	if mode != FeedUpgradeComplete {
 		policy = settings
 	}
+	now, cutoff := s.now(), s.episodeGateCutoff
+	searches := s.searchesForEpisodes(a, tvFeed)
+	if searches {
+		cutoff = s.dueEpisodesCutoff(now)
+	}
 	return discoverySnapshot{
-		showUpcomingMovies: c.Catalog.ShowUpcomingMovies,
-		now:                s.now(),
-		episodeGateCutoff:  s.episodeGateCutoff,
-		availability:       a,
-		policy:             policy,
-		checkScopes:        releaseCheckScopes(c),
-		gatePolicy:         gatePolicy,
-		sources:            snapshotSources(feeds),
-		usenet:             usenet,
-		torrent:            torrent,
-		movieFeed:          movieFeed,
-		tvFeed:             tvFeed,
+		searchesForEpisodes: searches,
+		showUpcomingMovies:  c.Catalog.ShowUpcomingMovies,
+		now:                 now,
+		episodeGateCutoff:   cutoff,
+		availability:        a,
+		policy:              policy,
+		checkScopes:         releaseCheckScopes(c),
+		gatePolicy:          gatePolicy,
+		sources:             snapshotSources(feeds),
+		usenet:              usenet,
+		torrent:             torrent,
+		movieFeed:           movieFeed,
+		tvFeed:              tvFeed,
 	}
 }
 
@@ -92,9 +101,15 @@ func (input discoverySnapshot) usesReleaseDate(kind core.MediaType) bool {
 		return input.availability.ModeFor(hiddenMovies) == config.ModePlayable &&
 			!input.availability.DisableMovieEvidenceGate && !input.movieFeed
 	case core.TypeEpisode:
-		return input.availability.ModeFor(hiddenShows) == config.ModePlayable && !input.tvFeed
+		return input.withoutTVFeed() && !input.searchesForEpisodes
 	}
 	return false
+}
+
+// withoutTVFeed reports a server that nobody tells about new episodes. A series needs
+// an aired episode there.
+func (input discoverySnapshot) withoutTVFeed() bool {
+	return input.availability.ModeFor(hiddenShows) == config.ModePlayable && !input.tvFeed
 }
 
 func (input discoverySnapshot) usable(protocol string) bool {
