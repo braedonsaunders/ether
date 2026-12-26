@@ -82,6 +82,7 @@ type homeBuild struct {
 	partial       bool
 	awaited       bool     // such an input was one of Ether's own, which will be ready soon
 	lacks         []string // what these are, for the log
+	continueLost  bool     // with something unread: it is Continue Watching
 	deferredShelf bool
 
 	posterRatings *posterRatingPage
@@ -104,6 +105,7 @@ type homeEntry struct {
 	usedAt      time.Time
 	outcome     homeOutcome
 	partial     bool
+	awaited     bool // it lacks a row that is on its way
 	generation  uint64
 	pluginItems bool
 	rows        []string // the names of its rows, for the log
@@ -137,6 +139,7 @@ type homeCache struct {
 	building       map[*homeWork]bool   // those that have a place
 	line           []*homeWork          // those that wait for one, in order
 	short          map[string]shortHome // the screens that lack rows, by key
+	renewing       map[string]bool      // renewHomeOnceReady is at work
 	refreshRunning bool
 	saved          map[string]time.Time     // when the screens were saved last, by key
 	unsaved        map[string]bool          // those that are newer than what is saved
@@ -150,26 +153,28 @@ func newHomeCache() *homeCache {
 		builds:   make(map[string]*homeWork),
 		building: make(map[*homeWork]bool),
 		short:    make(map[string]shortHome),
+		renewing: make(map[string]bool),
 		saved:    make(map[string]time.Time),
 		unsaved:  make(map[string]bool),
 		restored: make(map[string]chan struct{}),
 	}
 }
 
-// shortHome is since when, and when last, a screen came out with rows missing.
-type shortHome struct{ since, last time.Time }
+// shortHome is until when the rows are waited for that a screen lacks, and when last one
+// came out without them.
+type shortHome struct{ until, last time.Time }
 
 // homeShortKept is how long that is remembered.
 const homeShortKept = 10 * time.Minute
 
-// noteShort remembers whether a screen came out with rows missing, and reports
-// whether they may still come in time.
-func (c *homeCache) noteShort(key string, short bool) bool {
+// noteShort remembers whether a screen came out with rows missing, and returns until when
+// they are waited for: until then at first, and never longer for whoever asks later.
+func (c *homeCache) noteShort(key string, short bool, until time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !short {
 		delete(c.short, key)
-		return false
+		return time.Time{}
 	}
 	now := time.Now()
 	for key, seen := range c.short {
@@ -178,14 +183,14 @@ func (c *homeCache) noteShort(key string, short bool) bool {
 		}
 	}
 	seen, ok := c.short[key]
-	if !ok {
-		seen.since = now
+	if !ok || until.Before(seen.until) {
+		seen.until = until
 	}
 	seen.last = now
 	if ok || len(c.short) < homeCacheMaxEntries {
 		c.short[key] = seen
 	}
-	return now.Sub(seen.since) < homeCutAfter
+	return seen.until
 }
 
 // homeUse is how a request may use a stored screen. The apps never complete one that
@@ -198,8 +203,8 @@ func (s *Server) homeUse(ctx context.Context, e *homeEntry, now homeStamp) (home
 	c := s.homeCache()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if seen, ok := c.short[e.key]; ok && time.Since(seen.since) < homeCutAfter {
-		use.asIs, use.wait = false, max(use.wait, homeCutAfter)
+	if seen, ok := c.short[e.key]; ok && time.Now().Before(seen.until) {
+		use.asIs, use.wait = false, max(use.wait, time.Until(seen.until))
 	}
 	return use, no
 }
@@ -459,8 +464,13 @@ func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild
 		s.logHomePending(r.Context(), 0)
 	})
 	ctx, posterRatings := s.withPosterRatingPage(ctx)
+	pr := FromContext(ctx)
+	if pr != nil {
+		pr.continueLost = new(atomic.Bool)
+	}
 	b := build(ctx, r.WithContext(ctx))
 	b.lacks = work.Lacks()
+	b.continueLost = pr != nil && pr.continueLost.Load()
 	if b.awaited = work.Awaited(); work.Pending() {
 		// Stored like any screen, under a check that holds until pending
 		// work finishes (responseexpiry, core.HomeWorkSettled). Rebuilding

@@ -1055,6 +1055,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 				if len(progress) > 0 {
 					homeRows = append(homeRows, painted[progressStart])
 					secServed["home.continue"] = progress[0].Hub
+					noteContinueLost(pr, progress, painted[progressStart:])
 					_, ondeck := s.placeHomeOnDeck(ctx, pr, pc, nil, sel, progress, painted[progressStart:start])
 					if ondeck != nil {
 						homeRows = append(homeRows, *ondeck)

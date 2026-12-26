@@ -282,6 +282,13 @@ func (s *Server) homeProgressSpecs(ctx context.Context, pr *Request, selected ma
 	return []hubSpec{cw, spec}
 }
 
+// noteContinueLost notes that Continue Watching has titles, but no row was painted of them.
+func noteContinueLost(pr *Request, progress []hubSpec, painted []model.Hub) {
+	if pr.continueLost != nil && len(progress) > 0 && len(progress[0].Items) > 0 && len(painted) > 0 && painted[0].HubIdentifier == "" {
+		pr.continueLost.Store(true)
+	}
+}
+
 // placeHomeOnDeck replaces the producer's On Deck with the rendered progress
 // row at the same position, unless Continue Watching already shows all its
 // items, also among others such as a half watched film.

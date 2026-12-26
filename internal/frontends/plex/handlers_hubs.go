@@ -1418,6 +1418,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		for i, id := range ids {
 			painted[id] = append(painted[id], paintedRows[len(progress)+i])
 		}
+		noteContinueLost(pr, progress, paintedRows)
 		hubs, ondeckHub := s.placeHomeOnDeck(ctx, pr, hc, hubs, candidateSelection, progress, paintedRows[:len(progress)])
 
 		assembly := frontend.HomeAssembly[model.Hub]{
