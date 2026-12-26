@@ -195,15 +195,26 @@ func openPostgres(ctx context.Context, rawURL string, log *slog.Logger, gate Mig
 	}
 	commits := &postgresCatalogueCommitObserver{}
 	watchCommit := stdlib.OptionBeforeConnect(commits.configure)
-	connect := []stdlib.OptionOpenDB{watchCommit}
-	if schema, ok := ctx.Value(postgresTransferSchemaKey{}).(string); ok {
+	schema, transfer := ctx.Value(postgresTransferSchemaKey{}).(string)
+	_, compiles := cfg.RuntimeParams["jit"]
+	connect := []stdlib.OptionOpenDB{watchCommit, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
+		if !compiles {
+			// PostgreSQL compiles a statement whose estimate is high, anew each time it
+			// runs. Ether's have many conditions, a viewer's rules above all, and read
+			// few rows: the compiler takes seconds for what is read in milliseconds.
+			// The owner's connection string can say jit itself.
+			if _, err := conn.Exec(ctx, `SET jit = off`); err != nil {
+				return err
+			}
+		}
+		if !transfer {
+			return nil
+		}
 		// A migration can drop an obsolete unqualified name. Limit these
 		// sessions to the validated schema, with SQL after connecting.
-		connect = append(connect, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
-			_, err := conn.Exec(ctx, `SELECT set_config('search_path',$1,false)`, quoteIdent(schema))
-			return err
-		}))
-	}
+		_, err := conn.Exec(ctx, `SELECT set_config('search_path',$1,false)`, quoteIdent(schema))
+		return err
+	})}
 	reader := postgresAuxPool(cfg, "catalogue", PostgresCatalogueCapacity, connect...)
 	workers := postgresWorkPools{
 		background: postgresAuxPool(cfg, "background", 4, connect...),
