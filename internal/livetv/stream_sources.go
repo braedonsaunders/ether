@@ -113,7 +113,7 @@ type streamSourceHealth struct {
 }
 
 func validStreamURL(raw string) bool {
-	if validHTTP(raw) {
+	if validHTTP(raw) || isLiveTVRefStreamURL(raw) {
 		return true
 	}
 	u, e := url.Parse(raw)
@@ -741,6 +741,17 @@ func (s *Service) resolveStreamSource(ctx context.Context, c Channel, src *Strea
 	request := *src
 	if src.streamOpenURL != "" {
 		request.URL = src.streamOpenURL
+	}
+	if targetSourceID, entryID, ok := ParseLiveTVRefURL(request.URL); ok {
+		resolvedURL, refHeaders, authSourceID, rawHeaders, err := s.resolveLiveTVRef(ctx, c, targetSourceID, entryID)
+		if err != nil {
+			return "", nil, err
+		}
+		src.streamOpenURL = request.URL
+		src.AuthSourceID = authSourceID
+		src.Headers = rawHeaders
+		src.resolvedPolicy = &streamURLPolicy{}
+		return resolvedURL, refHeaders, nil
 	}
 	// Check availability and identify the owner from the same source row.
 	policy, err := s.loadStreamPolicy(ctx, c, request, true)

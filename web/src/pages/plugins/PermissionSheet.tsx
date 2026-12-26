@@ -5,6 +5,7 @@ import {
   Badge,
   Button,
   Input,
+  Switch,
 } from "@braedonsaunders/appkit-ui";
 import {
   AlertTriangle,
@@ -14,12 +15,15 @@ import {
   Plus,
   Shield,
   ShieldCheck,
+  Tv,
   Users,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { ChipGroup } from "../../components/fields";
 import { useViewers, viewerName } from "../../components/pickers";
+import { apiFetch } from "../../lib/api";
 import {
   durablePermissionLine,
   listItemsLine,
@@ -134,6 +138,172 @@ export function FolderGrantsPicker({
           <Plus size={14} /> {t("Add folder")}
         </Button>
       </div>
+    </div>
+  );
+}
+
+interface GrantableLiveTVSource {
+  id: string;
+  name: string;
+  kind?: string;
+  disabled?: boolean;
+  channelCount?: number;
+  auth?: { type?: string };
+  hasPlaylist?: boolean;
+  playlistUrl?: string;
+}
+
+function isGrantableIPTVSource(s: GrantableLiveTVSource): boolean {
+  if (s.disabled) return false;
+  const kind = (s.kind ?? "").trim().toLowerCase();
+  if (
+    kind.startsWith("plugin:") ||
+    kind === "plex" ||
+    kind === "stremio" ||
+    kind === "guideonly" ||
+    kind === "virtual"
+  ) {
+    return false;
+  }
+  return (
+    kind === "xtream" ||
+    kind === "m3u" ||
+    s.auth?.type === "xtream" ||
+    s.hasPlaylist === true ||
+    Boolean(s.playlistUrl)
+  );
+}
+
+export function LiveTVSourceGrantsPicker({
+  value,
+  onChange,
+  excludedSources = [],
+  onChangeExcludedSources,
+  includeAdult = false,
+  onChangeIncludeAdult,
+}: {
+  value: string[];
+  onChange: (next: string[]) => void;
+  excludedSources?: string[];
+  onChangeExcludedSources?: (next: string[]) => void;
+  includeAdult?: boolean;
+  onChangeIncludeAdult?: (next: boolean) => void;
+}) {
+  const [sources, setSources] = useState<GrantableLiveTVSource[] | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<GrantableLiveTVSource[]>("/livetv/sources")
+      .then((list) => {
+        if (!active) return;
+        const rows = Array.isArray(list) ? list : [];
+        setSources(rows.filter(isGrantableIPTVSource));
+        setFailed(false);
+      })
+      .catch(() => {
+        if (!active) return;
+        setSources([]);
+        setFailed(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const options = (sources ?? []).map((s) => ({
+    value: s.id,
+    label: s.name || s.id,
+  }));
+  const nameById = new Map(options.map((o) => [o.value, o.label]));
+  const excludedSet = new Set(excludedSources);
+  const grantedWithNames = value.map((id) => ({ id, name: nameById.get(id) ?? id }));
+
+  return (
+    <div className="space-y-2 rounded-lg border border-border bg-bg-subtle p-3.5">
+      <div className="flex items-center gap-2 text-xs font-medium text-fg">
+        <Tv size={14} className="text-fg-muted" aria-hidden />
+        <span>{t("IPTV sources this plugin can read")}</span>
+      </div>
+      <p className="text-xs text-fg-muted">
+        {t(
+          "Choose which IPTV sources this plugin may read. Credentials and raw stream URLs are never shared.",
+        )}
+      </p>
+      {failed ? (
+        <p className="text-xs text-fg-muted">{t("Could not load IPTV sources.")}</p>
+      ) : sources === null ? (
+        <p className="text-xs text-fg-muted">{t("Loading IPTV sources…")}</p>
+      ) : options.length > 0 ? (
+        <ChipGroup
+          ariaLabel={t("Granted IPTV sources")}
+          options={options}
+          value={value}
+          onChange={onChange}
+          size="sm"
+        />
+      ) : (
+        <p className="text-xs text-fg-muted">
+          {t("No IPTV sources configured yet.")}{" "}
+          <Link to="/sources/iptv" className="underline hover:text-fg">
+            {t("Add one in Sources → IPTV")}
+          </Link>
+        </p>
+      )}
+      {grantedWithNames.length > 0 && onChangeExcludedSources ? (
+        <div className="space-y-2 border-t border-border pt-2.5">
+          <div className="space-y-0.5">
+            <p className="text-xs font-medium text-fg">{t("Include excluded groups")}</p>
+            <p className="text-xs text-fg-muted">
+              {t(
+                "Allow this plugin to read groups excluded from Live TV on this source. Channels stay out of Live TV.",
+              )}
+            </p>
+          </div>
+          <ul className="space-y-2" aria-label={t("Include excluded groups per source")}>
+            {grantedWithNames.map(({ id, name }) => {
+              const checked = excludedSet.has(id);
+              const switchId = `plugin-livetv-excluded-${id}`;
+              return (
+                <li key={id} className="flex items-center justify-between gap-3">
+                  <label htmlFor={switchId} className="min-w-0 truncate text-xs text-fg">
+                    {name}
+                  </label>
+                  <Switch
+                    id={switchId}
+                    checked={checked}
+                    aria-label={t("Include excluded groups for {name}", { name })}
+                    onChange={(e) => {
+                      const next = e.currentTarget.checked
+                        ? [...excludedSources.filter((s) => s !== id), id]
+                        : excludedSources.filter((s) => s !== id);
+                      onChangeExcludedSources(next);
+                    }}
+                  />
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+      {onChangeIncludeAdult ? (
+        <div className="flex items-start justify-between gap-3 border-t border-border pt-2.5">
+          <div className="space-y-0.5">
+            <label htmlFor="plugin-livetv-adult" className="text-xs font-medium text-fg">
+              {t("Allow adult channels")}
+            </label>
+            <p className="text-xs text-fg-muted">
+              {t("Let this plugin read adult groups and channels from the chosen IPTV sources.")}
+            </p>
+          </div>
+          <Switch
+            id="plugin-livetv-adult"
+            checked={includeAdult}
+            aria-label={t("Allow adult channels")}
+            onChange={(e) => onChangeIncludeAdult(e.currentTarget.checked)}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -385,11 +555,18 @@ export function PermissionSheet({
   verified,
   needsViewers,
   needsFolders,
+  needsLiveTVSources,
   needsOperatorHosts,
   viewers,
   onChangeViewers,
   folders,
   onChangeFolders,
+  liveTVSources,
+  onChangeLiveTVSources,
+  liveTVExcludedSources,
+  onChangeLiveTVExcludedSources,
+  liveTVIncludeAdult,
+  onChangeLiveTVIncludeAdult,
   operatorHosts,
   pendingOperatorHosts,
   onChangeOperatorHosts,
@@ -404,11 +581,18 @@ export function PermissionSheet({
   ownDraft?: boolean;
   needsViewers?: boolean;
   needsFolders?: boolean;
+  needsLiveTVSources?: boolean;
   needsOperatorHosts?: boolean;
   viewers: number[];
   onChangeViewers: (next: number[]) => void;
   folders: string[];
   onChangeFolders: (next: string[]) => void;
+  liveTVSources?: string[];
+  onChangeLiveTVSources?: (next: string[]) => void;
+  liveTVExcludedSources?: string[];
+  onChangeLiveTVExcludedSources?: (next: string[]) => void;
+  liveTVIncludeAdult?: boolean;
+  onChangeLiveTVIncludeAdult?: (next: boolean) => void;
   operatorHosts?: string[];
   pendingOperatorHosts?: string[];
   onChangeOperatorHosts?: (next: string[]) => void;
@@ -493,6 +677,17 @@ export function PermissionSheet({
       {needsViewers ? <ViewerGrantsPicker value={viewers} onChange={onChangeViewers} /> : null}
 
       {needsFolders ? <FolderGrantsPicker value={folders} onChange={onChangeFolders} /> : null}
+
+      {needsLiveTVSources && onChangeLiveTVSources ? (
+        <LiveTVSourceGrantsPicker
+          value={liveTVSources ?? []}
+          onChange={onChangeLiveTVSources}
+          excludedSources={liveTVExcludedSources}
+          onChangeExcludedSources={onChangeLiveTVExcludedSources}
+          includeAdult={liveTVIncludeAdult}
+          onChangeIncludeAdult={onChangeLiveTVIncludeAdult}
+        />
+      ) : null}
 
       {needsOperatorHosts && onChangeOperatorHosts ? (
         <OperatorHostGrantsPicker

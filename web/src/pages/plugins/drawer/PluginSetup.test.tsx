@@ -209,3 +209,199 @@ it("draws multiSelect chips from static, runtime, and search options and saves s
     }),
   );
 });
+
+it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and saves grants", async () => {
+  let granted = false;
+  apiFetch.mockImplementation(async (url: string) => {
+    if (url === "/livetv/sources") {
+      return [
+        { id: "src-xt", name: "Infinity Xtream", kind: "", auth: { type: "xtream" }, disabled: false },
+        { id: "src-m3u", name: "Backup M3U", kind: "", hasPlaylist: true, disabled: false },
+        { id: "src-off", name: "Disabled IPTV", kind: "", auth: { type: "xtream" }, disabled: true },
+        { id: "src-plex", name: "Plex Guide", kind: "plex", disabled: false },
+        { id: "src-plug", name: "Plugin Feed", kind: "plugin:community.live-events/channels", disabled: false },
+        { id: "src-guide", name: "XMLTV Only", kind: "guideOnly", hasPlaylist: false, disabled: false },
+      ];
+    }
+    if (url === "/plugins/community.live-events/settings?locale=en") {
+      return {
+        settings: { selectedGroups: [] },
+        schema: {
+          groups: [
+            {
+              id: "groups",
+              title: "Channel groups",
+              fields: [
+                { key: "selectedGroups", kind: "multiSelect", label: "Included groups" },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (url.startsWith("/plugins/community.live-events/options/selectedGroups")) {
+      return {
+        options: granted ? [{ value: "USA | Sports", label: "USA | Sports" }] : [],
+      };
+    }
+    if (url === "/plugins/community.live-events/grants") {
+      granted = true;
+      return {};
+    }
+    return {};
+  });
+  const onChanged = vi.fn();
+  render(
+    <PluginSetup
+      detail={{
+        ...detail,
+        id: "community.live-events",
+        permissions: {
+          ...detail.permissions,
+          declared: { livetv: "read" },
+          lines: ["Reads IPTV channels from sources you choose"],
+          needsLiveTVSources: true,
+          grants: { livetvSources: [] },
+        },
+      }}
+      onDetail={async () => {}}
+      onChanged={onChanged}
+      onError={() => {}}
+    />,
+  );
+
+  expect(await screen.findByText("Infinity Xtream")).toBeInTheDocument();
+  expect(screen.getByText("Backup M3U")).toBeInTheDocument();
+  expect(screen.queryByText("Disabled IPTV")).toBeNull();
+  expect(screen.queryByText("Plex Guide")).toBeNull();
+  expect(screen.queryByText("Plugin Feed")).toBeNull();
+  expect(screen.queryByText("XMLTV Only")).toBeNull();
+
+  // Wait for initial settings load so schema is populated before toggling grants.
+  expect(await screen.findByText("Included groups")).toBeInTheDocument();
+  expect(screen.queryByRole("switch", { name: "Include excluded groups for Infinity Xtream" })).toBeNull();
+  apiFetch.mockClear();
+
+  fireEvent.click(screen.getByRole("button", { name: "Infinity Xtream" }));
+  await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+  expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
+    method: "PUT",
+    body: JSON.stringify({ livetvSources: ["src-xt"] }),
+  });
+  expect(apiFetch).toHaveBeenCalledWith(
+    "/plugins/community.live-events/options/selectedGroups?locale=en",
+    expect.objectContaining({ method: "POST" }),
+  );
+
+  apiFetch.mockClear();
+  fireEvent.click(screen.getByRole("switch", { name: "Allow adult channels" }));
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
+      method: "PUT",
+      body: JSON.stringify({ livetvSources: [], livetvIncludeAdult: true }),
+    }),
+  );
+  expect(apiFetch).toHaveBeenCalledWith(
+    "/plugins/community.live-events/options/selectedGroups?locale=en",
+    expect.objectContaining({ method: "POST" }),
+  );
+});
+
+it("toggles per-source excluded groups and clears them when source is removed", async () => {
+  apiFetch.mockImplementation(async (path: string) => {
+    if (path === "/livetv/sources") {
+      return [
+        { id: "src-xt", name: "Infinity Xtream", kind: "xtream" },
+        { id: "src-m3u", name: "Backup M3U", kind: "m3u" },
+      ];
+    }
+    if (path.startsWith("/plugins/community.live-events/settings")) {
+      return {
+        settings: { selectedGroups: [] },
+        schema: {
+          groups: [
+            {
+              id: "groups",
+              title: "Channel groups",
+              fields: [
+                { key: "selectedGroups", kind: "multiSelect", label: "Included groups" },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (path.startsWith("/plugins/community.live-events/options/selectedGroups")) {
+      return { options: [] };
+    }
+    return {};
+  });
+  const onChanged = vi.fn();
+  const { rerender } = render(
+    <PluginSetup
+      detail={{
+        ...detail,
+        id: "community.live-events",
+        permissions: {
+          ...detail.permissions,
+          declared: { livetv: "read" },
+          lines: ["Reads IPTV channels from sources you choose"],
+          needsLiveTVSources: true,
+          grants: { livetvSources: ["src-xt"] },
+        },
+      }}
+      onDetail={async () => {}}
+      onChanged={onChanged}
+      onError={() => {}}
+    />,
+  );
+
+  const exclSwitch = await screen.findByRole("switch", {
+    name: "Include excluded groups for Infinity Xtream",
+  });
+  expect(exclSwitch).not.toBeChecked();
+  expect(
+    screen.queryByRole("switch", { name: "Include excluded groups for Backup M3U" }),
+  ).toBeNull();
+  expect(await screen.findByText("Included groups")).toBeInTheDocument();
+  apiFetch.mockClear();
+
+  fireEvent.click(exclSwitch);
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
+      method: "PUT",
+      body: JSON.stringify({ livetvSources: ["src-xt"], livetvExcludedSources: ["src-xt"] }),
+    }),
+  );
+  expect(apiFetch).toHaveBeenCalledWith(
+    "/plugins/community.live-events/options/selectedGroups?locale=en",
+    expect.objectContaining({ method: "POST" }),
+  );
+
+  rerender(
+    <PluginSetup
+      detail={{
+        ...detail,
+        id: "community.live-events",
+        permissions: {
+          ...detail.permissions,
+          declared: { livetv: "read" },
+          lines: ["Reads IPTV channels from sources you choose"],
+          needsLiveTVSources: true,
+          grants: { livetvSources: ["src-xt"], livetvExcludedSources: ["src-xt"] },
+        },
+      }}
+      onDetail={async () => {}}
+      onChanged={onChanged}
+      onError={() => {}}
+    />,
+  );
+  apiFetch.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: "Infinity Xtream" }));
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
+      method: "PUT",
+      body: JSON.stringify({ livetvSources: [], livetvExcludedSources: [] }),
+    }),
+  );
+});

@@ -3,12 +3,15 @@ package adapters_test
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -162,6 +165,7 @@ func TestLiveTVChannelSourceImportGuideAndLazyStreamOpen(t *testing.T) {
 						"number": 42,
 						"group": "Movies",
 						"logo": "https://cdn.example/scifi.png",
+						"adult": true,
 						"streams": [
 							{"id": "scifi-primary", "name": "Primary CDN"},
 							{"openId": "scifi-backup", "name": "Backup Open"}
@@ -214,6 +218,9 @@ func TestLiveTVChannelSourceImportGuideAndLazyStreamOpen(t *testing.T) {
 	ch := channels[0]
 	if ch.Name != "Sci-Fi 24/7" || ch.Number != "42" || ch.Group != "Movies" {
 		t.Fatalf("unexpected channel metadata: %+v", ch)
+	}
+	if !ch.ProviderAdult {
+		t.Fatal("expected imported channel to retain the plugin's adult classification")
 	}
 	if len(ch.StreamSources) != 2 {
 		t.Fatalf("expected 2 stream sources, got %+v", ch.StreamSources)
@@ -561,4 +568,795 @@ globalThis.handle = function(req) {
 			t.Fatalf("%s: got X-Ether-Deadline=%q, want %q", tc.key, got.HeaderDeadline, tc.wantHdr.UTC().Format(time.RFC3339))
 		}
 	}
+}
+
+func TestLiveTVAdapterStreamRefGrantEnforcement(t *testing.T) {
+	ctx := context.Background()
+	h := newLiveTVTestHarness(t)
+	man := map[string]any{
+		"id":      "community.livetv.reader",
+		"version": "1.0.0",
+		"name":    "Live Events Reader",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "livetv_source",
+			"summary":      "Uses granted IPTV sources",
+			"capabilities": []string{"livetv_channels"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions":  map[string]any{"livetv": "read"},
+			"contributes":  map[string]any{"channels": map[string]any{"refresh": "30m", "test": true}},
+		},
+	}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := h.mgr.PreviewInstall(ctx, plugins.Source{
+		Kind:     "studio",
+		Manifest: raw,
+		Files:    map[string][]byte{"plugin.js": []byte("// reader plugin")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := h.mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mgr.SetGrants(ctx, rec.ID, plugins.Grants{LiveTVSources: []string{"iptv-a"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.rt.routes["/ether/channels.json"] = func(plugins.Request) (plugins.Response, error) {
+		return plugins.Response{
+			Status: 200,
+			Body: json.RawMessage(`{
+				"channels": [
+					{
+						"id": "evt1",
+						"name": "Match 1",
+						"streams": [
+							{"name": "Granted", "streamRef": "livetv-ref://iptv-a/ch:101", "priority": 0},
+							{"name": "Ungranted", "streamRef": "livetv-ref://iptv-b/ch:202", "priority": 1}
+						]
+					},
+					{
+						"id": "evt2",
+						"name": "Only Ungranted",
+						"streams": [
+							{"name": "Ungranted", "streamRef": "livetv-ref://iptv-b/ch:303", "priority": 0}
+						]
+					}
+				]
+			}`),
+		}, nil
+	}
+
+	kindID := "plugin:" + rec.ID + "/channels"
+	if _, err := h.tv.ImportSource(ctx, livetv.Source{Name: "Events", Kind: kindID, PlaylistURL: kindID}); err != nil {
+		t.Fatalf("ImportSource: %v", err)
+	}
+	channels, err := h.tv.Channels(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(channels) != 1 || channels[0].Name != "Match 1" {
+		t.Fatalf("expected only Match 1 (evt2 dropped), got %+v", channels)
+	}
+	if len(channels[0].StreamSources) != 1 {
+		t.Fatalf("expected only 1 granted streamSource, got %+v", channels[0].StreamSources)
+	}
+	ss := channels[0].StreamSources[0]
+	if ss.URL != "livetv-ref://iptv-a/ch:101" || ss.AuthSourceID != "iptv-a" {
+		t.Fatalf("unexpected stream source: %+v", ss)
+	}
+}
+
+func TestLiveTVPluginChannelInheritsAdultFromRefAndBlocksAgeLimitedViewer(t *testing.T) {
+	ctx := context.Background()
+	h := newLiveTVTestHarness(t)
+
+	iptvSrc, err := h.tv.ImportSource(ctx, livetv.Source{
+		ID:        "iptv-adult",
+		Name:      "Household IPTV",
+		HideAdult: false,
+		Playlist: strings.Join([]string{
+			"#EXTM3U",
+			`#EXTINF:-1 tvg-id="adult1" group-title="Adult",Adult Feed`,
+			"http://provider.example/adult.ts",
+			`#EXTINF:-1 tvg-id="reg1" group-title="General",Regular Feed`,
+			"http://provider.example/regular.ts",
+		}, "\n"),
+	})
+	if err != nil {
+		t.Fatalf("ImportSource upstream: %v", err)
+	}
+
+	upstream, err := h.tv.SourceChannels(ctx, iptvSrc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var adultCh, regularCh livetv.Channel
+	for _, ch := range upstream {
+		switch ch.Name {
+		case "Adult Feed":
+			adultCh = ch
+		case "Regular Feed":
+			regularCh = ch
+		}
+	}
+	if adultCh.ID == "" || !adultCh.ProviderAdult {
+		t.Fatalf("expected adult upstream channel with ProviderAdult=true, got %+v", adultCh)
+	}
+	if regularCh.ID == "" || regularCh.ProviderAdult {
+		t.Fatalf("expected regular upstream channel with ProviderAdult=false, got %+v", regularCh)
+	}
+
+	man := map[string]any{
+		"id":      "community.livetv.adultref",
+		"version": "1.0.0",
+		"name":    "Live Events Reader",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "livetv_source",
+			"summary":      "Uses granted IPTV sources",
+			"capabilities": []string{"livetv_channels"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions":  map[string]any{"livetv": "read"},
+			"contributes":  map[string]any{"channels": map[string]any{"refresh": "30m", "test": true}},
+		},
+	}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := h.mgr.PreviewInstall(ctx, plugins.Source{
+		Kind:     "studio",
+		Manifest: raw,
+		Files:    map[string][]byte{"plugin.js": []byte("// adult ref reader")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := h.mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	includeAdult := true
+	if err := h.mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:      []string{iptvSrc.ID},
+		LiveTVIncludeAdult: &includeAdult,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h.rt.routes["/ether/channels.json"] = func(plugins.Request) (plugins.Response, error) {
+		payload, err := json.Marshal(map[string]any{
+			"channels": []map[string]any{
+				{
+					"id":     "late-night",
+					"name":   "Late Night Relay",
+					"number": 500,
+					"group":  "Late Night",
+					"streams": []map[string]any{
+						{"name": "Relay", "streamRef": "livetv-ref://" + iptvSrc.ID + "/ch:" + adultCh.ID},
+					},
+				},
+				{
+					"id":     "switch-later",
+					"name":   "Switch Later Relay",
+					"number": 501,
+					"group":  "General",
+					"streams": []map[string]any{
+						{"name": "Relay", "streamRef": "livetv-ref://" + iptvSrc.ID + "/ch:" + regularCh.ID},
+					},
+				},
+			},
+		})
+		if err != nil {
+			return plugins.Response{}, err
+		}
+		return plugins.Response{Status: 200, Body: payload}, nil
+	}
+
+	kindID := "plugin:" + rec.ID + "/channels"
+	pluginSrc, err := h.tv.ImportSource(ctx, livetv.Source{Name: "Events", Kind: kindID, PlaylistURL: kindID})
+	if err != nil {
+		t.Fatalf("ImportSource plugin: %v", err)
+	}
+	pluginChannels, err := h.tv.SourceChannels(ctx, pluginSrc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pluginAdultCh, pluginLaterCh livetv.Channel
+	for _, ch := range pluginChannels {
+		switch ch.Name {
+		case "Late Night Relay":
+			pluginAdultCh = ch
+		case "Switch Later Relay":
+			pluginLaterCh = ch
+		}
+	}
+	if pluginAdultCh.ID == "" || !pluginAdultCh.ProviderAdult {
+		t.Fatalf("expected plugin channel referencing adult target to inherit ProviderAdult=true, got %+v", pluginAdultCh)
+	}
+	if pluginLaterCh.ID == "" || pluginLaterCh.ProviderAdult {
+		t.Fatalf("expected plugin channel referencing regular target to start non-adult, got %+v", pluginLaterCh)
+	}
+
+	limited := &core.User{ID: 2, MaxContentRating: "TV-PG"}
+	listed, err := h.tv.AllowedChannels(ctx, limited)
+	if err != nil {
+		t.Fatalf("AllowedChannels(limited): %v", err)
+	}
+	for _, ch := range listed {
+		if ch.ID == pluginAdultCh.ID {
+			t.Fatalf("age-limited viewer saw adult plugin channel in AllowedChannels: %+v", ch)
+		}
+	}
+	byID, err := h.tv.AllowedChannelsForIDs(ctx, limited, []string{pluginAdultCh.ID})
+	if err != nil || len(byID) != 0 {
+		t.Fatalf("AllowedChannelsForIDs(limited) = %+v (%v), want empty", byID, err)
+	}
+	if _, err := h.tv.AllowedChannel(ctx, limited, pluginAdultCh.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("AllowedChannel(limited) err = %v, want ErrNotFound", err)
+	}
+	if _, err := h.tv.Tune(ctx, limited, pluginAdultCh.ID, core.ClientCaps{ClientID: "limited-1"}); !errors.Is(err, core.ErrUnauthorized) {
+		t.Fatalf("Tune(limited) err = %v, want ErrUnauthorized", err)
+	}
+
+	unrestricted := &core.User{ID: 1}
+	allowedOwner, err := h.tv.AllowedChannelsForIDs(ctx, unrestricted, []string{pluginAdultCh.ID})
+	if err != nil || len(allowedOwner) != 1 || allowedOwner[0].ID != pluginAdultCh.ID {
+		t.Fatalf("AllowedChannelsForIDs(unrestricted) = %+v (%v), want [%s]", allowedOwner, err, pluginAdultCh.ID)
+	}
+	resolved, _, err := h.tv.ResolveStreamSource(ctx, pluginAdultCh, pluginAdultCh.StreamSources[0])
+	if err != nil || resolved != "http://provider.example/adult.ts" {
+		t.Fatalf("ResolveStreamSource(adult relay) = (%q, %v), want adult URL", resolved, err)
+	}
+
+	// Regular target starts open, then becomes adult on refresh without refreshing the plugin channel.
+	if u, _, err := h.tv.ResolveStreamSource(ctx, pluginLaterCh, pluginLaterCh.StreamSources[0]); err != nil || u != "http://provider.example/regular.ts" {
+		t.Fatalf("ResolveStreamSource(regular relay) = (%q, %v), want regular URL", u, err)
+	}
+	if _, err := h.tv.ImportSource(ctx, livetv.Source{
+		ID:        iptvSrc.ID,
+		Name:      "Household IPTV",
+		HideAdult: false,
+		Playlist: strings.Join([]string{
+			"#EXTM3U",
+			`#EXTINF:-1 tvg-id="adult1" group-title="Adult",Adult Feed`,
+			"http://provider.example/adult.ts",
+			`#EXTINF:-1 tvg-id="reg1" group-title="Adult",Regular Feed`,
+			"http://provider.example/regular.ts",
+		}, "\n"),
+	}); err != nil {
+		t.Fatalf("ImportSource upstream reclassify: %v", err)
+	}
+	if _, _, err := h.tv.ResolveStreamSource(ctx, pluginLaterCh, pluginLaterCh.StreamSources[0]); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("ResolveStreamSource(target turned adult) err = %v, want ErrNotAvailable", err)
+	}
+}
+
+func TestLiveTVExcludedCatalogPrunedOnSetGrantsDisableAndRemove(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	tv, err := livetv.New(livetv.Options{DB: db, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tv.Close() })
+	rt := &listChannelFakeRuntime{routes: map[string]func(plugins.Request) (plugins.Response, error){}}
+	mgr, err := plugins.New(plugins.Deps{
+		DB:       db,
+		Registry: extend.New(),
+		Tools:    tools.NewCatalogue(),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		IsLeader: func() bool { return true },
+		Now:      func() time.Time { return now },
+		Backends: plugins.Backends{
+			LiveTVPruneExcludedCatalogs: tv.PrunePluginExcludedCatalogs,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.RegisterRuntime("hosted", func(_ plugins.Installed) (plugins.Runtime, error) { return rt, nil })
+	adapters.Attach(mgr, nil, nil, tv)
+
+	man, err := json.Marshal(map[string]any{
+		"id":      "community.live-events",
+		"version": "1.0.0",
+		"name":    "Live Events",
+		"ether": map[string]any{
+			"protocol":    1,
+			"kind":        "livetv_source",
+			"summary":     "Events",
+			"runtime":     map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions": map[string]any{"livetv": "read"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := mgr.PreviewInstall(ctx, plugins.Source{Kind: "studio", Manifest: man, Files: map[string][]byte{"plugin.js": []byte("// excl")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const srcID = "iptv-excl"
+	playlist := strings.Join([]string{
+		"#EXTM3U",
+		`#EXTINF:-1 tvg-id="s1" group-title="Sports",Sports 1`,
+		"http://provider.example/1.ts",
+		`#EXTINF:-1 tvg-id="p1" group-title="PPV",PPV 1`,
+		"http://provider.example/ppv.ts",
+	}, "\n")
+	countRows := func() int {
+		t.Helper()
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM livetv_excluded_catalog WHERE source_id=?`, srcID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// Enable excluded grant -> refresh creates row.
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{srcID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tv.ImportSource(ctx, livetv.Source{ID: srcID, Name: "IPTV", ExcludeGroups: []string{"PPV"}, Playlist: playlist}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 1 {
+		t.Fatalf("expected 1 excluded catalog row, got %d", got)
+	}
+
+	// Taking back excluded switch deletes row immediately.
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 0 {
+		t.Fatalf("expected row deleted after revoking excluded switch, got %d", got)
+	}
+
+	// Re-grant & re-import, then disable plugin -> row deleted immediately.
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{srcID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tv.ImportSource(ctx, livetv.Source{ID: srcID, Name: "IPTV", ExcludeGroups: []string{"PPV"}, Playlist: playlist}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 1 {
+		t.Fatalf("expected 1 excluded catalog row after re-import, got %d", got)
+	}
+	if err := mgr.SetEnabled(ctx, rec.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 0 {
+		t.Fatalf("expected row deleted after disabling plugin, got %d", got)
+	}
+
+	// Re-enable & re-import, then remove plugin -> row deleted immediately.
+	if err := mgr.SetEnabled(ctx, rec.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tv.ImportSource(ctx, livetv.Source{ID: srcID, Name: "IPTV", ExcludeGroups: []string{"PPV"}, Playlist: playlist}); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 1 {
+		t.Fatalf("expected 1 excluded catalog row before remove, got %d", got)
+	}
+	if err := mgr.Remove(ctx, rec.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := countRows(); got != 0 {
+		t.Fatalf("expected row deleted after removing plugin, got %d", got)
+	}
+}
+
+type countingAdapterSealer struct {
+	opens        atomic.Int64
+	failNextOpen atomic.Bool
+}
+
+func (c *countingAdapterSealer) SealField(plain string, context ...string) (string, error) {
+	return "sealed:" + base64.StdEncoding.EncodeToString([]byte(strings.Join(context, "|")+"\n"+plain)), nil
+}
+
+func (c *countingAdapterSealer) OpenField(stored string, context ...string) (string, bool, error) {
+	if len(context) > 0 && context[0] == "livetv_excluded_catalog" {
+		c.opens.Add(1)
+		if c.failNextOpen.CompareAndSwap(true, false) {
+			return "", false, errors.New("transient excluded catalog read failure")
+		}
+	}
+	if !strings.HasPrefix(stored, "sealed:") {
+		return "", false, errors.New("not sealed")
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, "sealed:"))
+	if err != nil {
+		return "", false, err
+	}
+	prefix := strings.Join(context, "|") + "\n"
+	s := string(raw)
+	if !strings.HasPrefix(s, prefix) {
+		return "", false, errors.New("aad mismatch")
+	}
+	return strings.TrimPrefix(s, prefix), false, nil
+}
+
+func TestLiveTVPluginFetchOpensExcludedCatalogOnceForManyRefs(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	sealer := &countingAdapterSealer{}
+	tv, err := livetv.New(livetv.Options{DB: db, Sealer: sealer, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tv.Close() })
+	rt := &listChannelFakeRuntime{routes: map[string]func(plugins.Request) (plugins.Response, error){}}
+	mgr, err := plugins.New(plugins.Deps{
+		DB:       db,
+		Registry: extend.New(),
+		Tools:    tools.NewCatalogue(),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		IsLeader: func() bool { return true },
+		Now:      func() time.Time { return now },
+		Backends: plugins.Backends{
+			LiveTVPruneExcludedCatalogs: tv.PrunePluginExcludedCatalogs,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.RegisterRuntime("hosted", func(_ plugins.Installed) (plugins.Runtime, error) { return rt, nil })
+	adapters.Attach(mgr, nil, nil, tv)
+
+	man, err := json.Marshal(map[string]any{
+		"id":      "community.live-events",
+		"version": "1.0.0",
+		"name":    "Live Events",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "livetv_source",
+			"summary":      "Events",
+			"capabilities": []string{"livetv_channels"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions":  map[string]any{"livetv": "read"},
+			"contributes": map[string]any{
+				"channels": map[string]any{"refresh": "6h", "test": true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := mgr.PreviewInstall(ctx, plugins.Source{Kind: "studio", Manifest: man, Files: map[string][]byte{"plugin.js": []byte("// fetch")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const srcID = "iptv-many"
+	includeAdult := true
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{srcID},
+		LiveTVIncludeAdult:    &includeAdult,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify AnyPluginNeedsLiveTVExcluded returns an error on cancelled context
+	// rather than masking it as (false, nil).
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if needed, err := mgr.AnyPluginNeedsLiveTVExcluded(cancelledCtx, srcID); err == nil || needed {
+		t.Fatalf("expected (false, err) on cancelled context, got (%v, %v)", needed, err)
+	}
+
+	var sb strings.Builder
+	sb.WriteString("#EXTM3U\n")
+	sb.WriteString("#EXTINF:-1 tvg-id=\"s1\" group-title=\"Sports\",Sports 1\nhttp://provider.example/live/1.ts\n")
+	for i := 1; i <= 95; i++ {
+		fmt.Fprintf(&sb, "#EXTINF:-1 tvg-id=\"ppv%d\" group-title=\"PPV Events\",PPV Event %d\nhttp://provider.example/ppv/%d.ts\n", i, i, i)
+	}
+	for i := 1; i <= 5; i++ {
+		fmt.Fprintf(&sb, "#EXTINF:-1 tvg-id=\"ad%d\" group-title=\"Adult PPV\",Adult %d\nhttp://provider.example/adult/%d.ts\n", i, i, i)
+	}
+	if _, err := tv.ImportSource(ctx, livetv.Source{
+		ID:            srcID,
+		Name:          "IPTV Many",
+		ExcludeGroups: []string{"PPV Events", "Adult PPV"},
+		Playlist:      sb.String(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := tv.PluginSourceChannels(ctx, srcID, true, true, livetv.PluginChannelsOptions{IncludeExcluded: true, Limit: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var excl []livetv.PluginChannelInfo
+	for _, ch := range page.Channels {
+		if ch.Excluded {
+			excl = append(excl, ch)
+		}
+	}
+	if len(excl) < 60 {
+		t.Fatalf("expected at least 60 excluded channels, got %d", len(excl))
+	}
+	// Reset open counter after listing, then expire/drop the service instance cache
+	// via a second ImportSource? Simpler: create a fresh Service on the same DB.
+	sealer2 := &countingAdapterSealer{}
+	tv2, err := livetv.New(livetv.Options{DB: db, Sealer: sealer2, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tv2.Close() })
+	adapters.Attach(mgr, nil, nil, tv2)
+
+	// Build 60 plugin channels covering all 5 adult entries + 55 non-adult entries,
+	// with 2 streams on the first 10 channels (70 total livetv-ref:// checks).
+	wantAdult := map[string]bool{}
+	var chosen []livetv.PluginChannelInfo
+	for _, ch := range excl {
+		if ch.Adult && len(chosen) < 5 {
+			chosen = append(chosen, ch)
+		}
+	}
+	for _, ch := range excl {
+		if len(chosen) >= 60 {
+			break
+		}
+		if !ch.Adult {
+			chosen = append(chosen, ch)
+		}
+	}
+	rawChannels := make([]map[string]any, 0, len(chosen))
+	for i, ch := range chosen {
+		rawID := fmt.Sprintf("ev-%d", i+1)
+		wantAdult[ch.Name] = ch.Adult
+		streams := []map[string]any{{"id": rawID + "-a", "name": "Primary", "url": ch.StreamRef}}
+		if i < 10 {
+			streams = append(streams, map[string]any{"id": rawID + "-b", "name": "Backup", "url": ch.StreamRef})
+		}
+		rawChannels = append(rawChannels, map[string]any{
+			"id":         rawID,
+			"name":       ch.Name,
+			"group":      "Live Events",
+			"streams":    streams,
+			"programmes": []map[string]any{},
+		})
+	}
+	payload, err := json.Marshal(map[string]any{"channels": rawChannels})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.routes["/ether/channels.json"] = func(_ plugins.Request) (plugins.Response, error) {
+		return plugins.Response{Status: 200, Body: payload}, nil
+	}
+
+	pluginKind := extend.PluginID(rec.ID, "channels")
+	pluginSrc, err := tv2.ImportSource(ctx, livetv.Source{
+		ID:   "plugin-many-refs",
+		Name: "Plugin Many Refs",
+		Kind: pluginKind,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported, err := tv2.SourceChannels(ctx, pluginSrc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(imported) != 60 {
+		t.Fatalf("expected 60 imported plugin channels, got %d", len(imported))
+	}
+	adultCount := 0
+	for _, ch := range imported {
+		if ch.ProviderAdult != wantAdult[ch.Name] {
+			t.Fatalf("channel %q ProviderAdult=%v, want %v", ch.Name, ch.ProviderAdult, wantAdult[ch.Name])
+		}
+		if ch.ProviderAdult {
+			adultCount++
+		}
+	}
+	if adultCount != 5 {
+		t.Fatalf("expected 5 adult plugin channels propagated, got %d", adultCount)
+	}
+	if got := sealer2.opens.Load(); got != 1 {
+		t.Fatalf("expected excluded catalog opened exactly once across 60 channels / 70 refs, got %d", got)
+	}
+}
+
+func TestLiveTVPluginFetchReadErrorPreservesPreviousChannelsAndAdultMarks(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	sealer := &countingAdapterSealer{}
+	tv, err := livetv.New(livetv.Options{DB: db, Sealer: sealer, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tv.Close() })
+	rt := &listChannelFakeRuntime{routes: map[string]func(plugins.Request) (plugins.Response, error){}}
+	mgr, err := plugins.New(plugins.Deps{
+		DB:       db,
+		Registry: extend.New(),
+		Tools:    tools.NewCatalogue(),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		IsLeader: func() bool { return true },
+		Now:      func() time.Time { return now },
+		Backends: plugins.Backends{
+			LiveTVPruneExcludedCatalogs: tv.PrunePluginExcludedCatalogs,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.RegisterRuntime("hosted", func(_ plugins.Installed) (plugins.Runtime, error) { return rt, nil })
+	adapters.Attach(mgr, nil, nil, tv)
+
+	man, err := json.Marshal(map[string]any{
+		"id":      "community.live-events",
+		"version": "1.0.0",
+		"name":    "Live Events",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "livetv_source",
+			"summary":      "Events",
+			"capabilities": []string{"livetv_channels"},
+			"runtime":      map[string]any{"kind": "hosted", "entry": "plugin.js"},
+			"permissions":  map[string]any{"livetv": "read"},
+			"contributes": map[string]any{
+				"channels": map[string]any{"refresh": "6h", "test": true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := mgr.PreviewInstall(ctx, plugins.Source{Kind: "studio", Manifest: man, Files: map[string][]byte{"plugin.js": []byte("// err-preserve")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := mgr.Install(ctx, preview, plugins.InstallOptions{AcceptAddedPermissions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const srcID = "iptv-err-preserve"
+	includeAdult := true
+	if err := mgr.SetGrants(ctx, rec.ID, plugins.Grants{
+		LiveTVSources:         []string{srcID},
+		LiveTVExcludedSources: []string{srcID},
+		LiveTVIncludeAdult:    &includeAdult,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	playlist := strings.Join([]string{
+		"#EXTM3U",
+		`#EXTINF:-1 tvg-id="s1" group-title="Sports",Sports 1`,
+		"http://provider.example/live/1.ts",
+		`#EXTINF:-1 tvg-id="p1" group-title="PPV Events",PPV Main`,
+		"http://provider.example/ppv/1.ts",
+		`#EXTINF:-1 tvg-id="a1" group-title="Adult PPV",Late Channel`,
+		"http://provider.example/adult/1.ts",
+	}, "\n")
+	if _, err := tv.ImportSource(ctx, livetv.Source{
+		ID:            srcID,
+		Name:          "IPTV Preserve",
+		ExcludeGroups: []string{"PPV Events", "Adult PPV"},
+		Playlist:      playlist,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := tv.PluginSourceChannels(ctx, srcID, true, true, livetv.PluginChannelsOptions{IncludeExcluded: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ppvRef, adultRef string
+	for _, ch := range page.Channels {
+		if ch.Name == "PPV Main" {
+			ppvRef = ch.StreamRef
+		}
+		if ch.Name == "Late Channel" {
+			adultRef = ch.StreamRef
+		}
+	}
+	if ppvRef == "" || adultRef == "" {
+		t.Fatalf("expected both excluded refs, got %+v", page.Channels)
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"channels": []map[string]any{
+			{"id": "ev-ppv", "name": "PPV Main", "group": "Live Events", "streams": []map[string]any{{"id": "s-ppv", "url": ppvRef}}, "programmes": []map[string]any{}},
+			{"id": "ev-late", "name": "Late Channel", "group": "Live Events", "streams": []map[string]any{{"id": "s-late", "url": adultRef}}, "programmes": []map[string]any{}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.routes["/ether/channels.json"] = func(_ plugins.Request) (plugins.Response, error) {
+		return plugins.Response{Status: 200, Body: payload}, nil
+	}
+
+	pluginKind := extend.PluginID(rec.ID, "channels")
+	pluginSrc, err := tv.ImportSource(ctx, livetv.Source{
+		ID:   "plugin-err-preserve",
+		Name: "Plugin Preserve",
+		Kind: pluginKind,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMarks := func(svc *livetv.Service, label string) {
+		t.Helper()
+		chs, err := svc.SourceChannels(ctx, pluginSrc.ID)
+		if err != nil {
+			t.Fatalf("%s: SourceChannels: %v", label, err)
+		}
+		if len(chs) != 2 {
+			t.Fatalf("%s: expected 2 channels, got %d", label, len(chs))
+		}
+		got := map[string]bool{}
+		for _, ch := range chs {
+			got[ch.Name] = ch.ProviderAdult
+		}
+		if got["PPV Main"] || !got["Late Channel"] {
+			t.Fatalf("%s: unexpected ProviderAdult marks: %+v", label, got)
+		}
+	}
+	checkMarks(tv, "initial")
+
+	// Fresh Service on same DB whose first excluded catalog open fails:
+	// Fetch must fail and leave previously imported channels and marks intact.
+	sealer2 := &countingAdapterSealer{}
+	sealer2.failNextOpen.Store(true)
+	tv2, err := livetv.New(livetv.Options{DB: db, Sealer: sealer2, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tv2.Close() })
+	adapters.Attach(mgr, nil, nil, tv2)
+
+	if _, err := tv2.ImportSource(ctx, livetv.Source{
+		ID:   pluginSrc.ID,
+		Name: "Plugin Preserve",
+		Kind: pluginKind,
+	}); err == nil {
+		t.Fatal("expected ImportSource to fail when excluded catalog open fails during Fetch")
+	}
+	checkMarks(tv2, "after failed fetch")
+
+	// Subsequent fetch succeeds and keeps the exact same marks.
+	if _, err := tv2.ImportSource(ctx, livetv.Source{
+		ID:   pluginSrc.ID,
+		Name: "Plugin Preserve",
+		Kind: pluginKind,
+	}); err != nil {
+		t.Fatalf("expected retry ImportSource to succeed, got %v", err)
+	}
+	checkMarks(tv2, "after retry fetch")
 }

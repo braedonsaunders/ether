@@ -59,6 +59,9 @@ export interface PluginHealth {
 export interface PluginGrants {
   viewers?: number[];
   folders?: string[];
+  livetvSources?: string[];
+  livetvExcludedSources?: string[];
+  livetvIncludeAdult?: boolean;
   revoked?: string[];
   lan?: boolean;
   localHosts?: string[];
@@ -83,6 +86,7 @@ export interface DeclaredPermissions {
   };
   collections?: string;
   folders?: string;
+  livetv?: string;
   sources?: string;
   ai?: string;
   media?: string;
@@ -299,6 +303,7 @@ export interface PluginDetail extends PluginSummary {
     grants: PluginGrants;
     needsViewers: boolean;
     needsFolders: boolean;
+    needsLiveTVSources?: boolean;
     needsOperatorHosts?: boolean;
   };
   blockedLocalHosts?: string[];
@@ -339,6 +344,7 @@ export interface InstallPreview {
   permissions: string[];
   needsViewers: boolean;
   needsFolders: boolean;
+  needsLiveTVSources?: boolean;
   needsOperatorHosts?: boolean;
   localHosts?: string[];
   pendingOperatorHosts?: string[];
@@ -711,6 +717,13 @@ export function buildGrantItems(detail: PluginDetail): GrantItem[] {
     items.push({
       key: "folders",
       label: t("Reads folders you choose"),
+      revocable: true,
+    });
+  }
+  if (d.livetv === "read") {
+    items.push({
+      key: "livetv",
+      label: t("Reads IPTV channels from sources you choose"),
       revocable: true,
     });
   }

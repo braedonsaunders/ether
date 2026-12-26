@@ -95,6 +95,9 @@ export function CatalogueTab({
   const [preview, setPreview] = useState<InstallPreview | null>(null);
   const [viewers, setViewers] = useState<number[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
+  const [liveTVSources, setLiveTVSources] = useState<string[]>([]);
+  const [liveTVExcludedSources, setLiveTVExcludedSources] = useState<string[]>([]);
+  const [liveTVIncludeAdult, setLiveTVIncludeAdult] = useState(false);
   const [operatorHosts, setOperatorHosts] = useState<string[]>([]);
   const [shadow, setShadow] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -235,6 +238,9 @@ export function CatalogueTab({
     setSelected(entry);
     setViewers([]);
     setFolders([]);
+    setLiveTVSources([]);
+    setLiveTVExcludedSources([]);
+    setLiveTVIncludeAdult(false);
     setOperatorHosts([]);
     setShadow(false);
     setInstallErr(null);
@@ -257,6 +263,9 @@ export function CatalogueTab({
           grants: {
             viewers: preview.needsViewers ? viewers : undefined,
             folders: preview.needsFolders ? folders : undefined,
+            livetvSources: preview.needsLiveTVSources ? liveTVSources : undefined,
+            livetvExcludedSources: preview.needsLiveTVSources ? liveTVExcludedSources : undefined,
+            livetvIncludeAdult: preview.needsLiveTVSources ? liveTVIncludeAdult : undefined,
             operatorHosts: preview.needsOperatorHosts ? operatorHosts : undefined,
           },
           shadow,
@@ -744,11 +753,22 @@ export function CatalogueTab({
                   verified={preview.verified}
                   needsViewers={preview.needsViewers}
                   needsFolders={preview.needsFolders}
+                  needsLiveTVSources={preview.needsLiveTVSources}
                   needsOperatorHosts={preview.needsOperatorHosts}
                   viewers={viewers}
                   onChangeViewers={setViewers}
                   folders={folders}
                   onChangeFolders={setFolders}
+                  liveTVSources={liveTVSources}
+                  onChangeLiveTVSources={(next) => {
+                    setLiveTVSources(next);
+                    const allowed = new Set(next);
+                    setLiveTVExcludedSources((prev) => prev.filter((id) => allowed.has(id)));
+                  }}
+                  liveTVExcludedSources={liveTVExcludedSources}
+                  onChangeLiveTVExcludedSources={setLiveTVExcludedSources}
+                  liveTVIncludeAdult={liveTVIncludeAdult}
+                  onChangeLiveTVIncludeAdult={setLiveTVIncludeAdult}
                   operatorHosts={operatorHosts}
                   pendingOperatorHosts={preview.pendingOperatorHosts}
                   onChangeOperatorHosts={setOperatorHosts}

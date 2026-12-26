@@ -360,6 +360,9 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 		lines = append(lines, "Reads folders you choose")
 		needsFolders = true
 	}
+	if normLevel(p.LiveTV) == "read" {
+		lines = append(lines, "Reads IPTV channels from sources you choose")
+	}
 	if SourcesPermissionAllowsAcquire(p.Sources) {
 		lines = append(lines, "Searches your indexers and opens sources through your debrid accounts")
 	} else if SourcesPermissionAllowsSearch(p.Sources) {
@@ -504,6 +507,9 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	}
 	if raised(a.Folders, b.Folders) {
 		added = append(added, "Reads folders you choose")
+	}
+	if raised(a.LiveTV, b.LiveTV) {
+		added = append(added, "Reads IPTV channels from sources you choose")
 	}
 	if !allowsDurableStorage(normLevel(string(a.Storage))) && allowsDurableStorage(normLevel(string(b.Storage))) {
 		added = append(added, DurableStoragePermissionLine)

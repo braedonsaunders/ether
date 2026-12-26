@@ -1842,6 +1842,13 @@ func (h *devHost) CallHost(ctx context.Context, name string, raw json.RawMessage
 		out, _ := json.Marshal(plugins.FolderEntry{Name: path.Base(p), Path: p, Dir: false, Size: 1024})
 		return out, nil
 
+	case "livetv.sources":
+		h.s.mu.Unlock()
+		return json.RawMessage(`[]`), nil
+	case "livetv.channels":
+		h.s.mu.Unlock()
+		return json.RawMessage(`{"channels":[],"nextCursor":"","truncated":false}`), nil
+
 	default:
 		h.s.mu.Unlock()
 		return json.RawMessage("null"), nil

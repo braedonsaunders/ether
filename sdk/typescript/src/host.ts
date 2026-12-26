@@ -487,6 +487,60 @@ export interface FolderPage { entries: FolderEntry[]; nextCursor: string; trunca
 export interface FolderFrameOptions { atSec: number; width: number; libraryKey?: string }
 export interface FolderFrame { ref: string; libraryKey: string }
 
+export interface GrantedLiveTVGroup {
+  name: string;
+  channels: number;
+  adult?: boolean;
+  excluded?: boolean;
+}
+
+export interface GrantedLiveTVSource {
+  id: string;
+  name: string;
+  kind: string;
+  priority?: number;
+  channelCount: number;
+  groups?: GrantedLiveTVGroup[];
+  updatedAt?: string;
+}
+
+export interface LiveTVChannelsOptions {
+  groups?: string[];
+  includeDisabled?: boolean;
+  /** Includes excluded provider groups only when the owner enabled them for this source. */
+  includeExcluded?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
+/**
+ * ID-sorted page of sanitized IPTV channels. `nextCursor` is empty at the end.
+ *
+ * v1 limitations: a referenced channel's own backup inputs are not used yet
+ * (only its first enabled HTTP(S) input is opened), and revoking a grant takes
+ * effect on the next tune rather than terminating an active session.
+ */
+export interface LiveTVChannelsPage {
+  channels: GrantedLiveTVChannel[];
+  nextCursor: string;
+  truncated: boolean;
+}
+
+export interface GrantedLiveTVChannel {
+  id: string;
+  sourceId: string;
+  name: string;
+  group?: string;
+  number?: string;
+  logo?: string;
+  guideId?: string;
+  tvgName?: string;
+  adult?: boolean;
+  enabled: boolean;
+  excluded?: boolean;
+  streamRef: string;
+}
+
 export interface FolderEntry {
   name: string;
   path: string;
@@ -639,6 +693,21 @@ export interface EtherHost {
     hashStart(root: string, path: string, options?: FolderHashOptions): MaybePromise<FolderHashJob>;
     hashPoll(id: string): MaybePromise<FolderHashJob>;
     hashCancel(id: string): MaybePromise<FolderHashJob>;
+  };
+  livetv?: {
+    /** Sanitized IPTV sources granted by the owner (permissions.livetv: "read"). */
+    sources(): MaybePromise<GrantedLiveTVSource[]>;
+    /**
+     * Sanitized imported channels with opaque `livetv-ref://<sourceId>/ch:<id>`
+     * streamRefs from a granted IPTV source, sorted by ID with cursor paging.
+     *
+     * Adult channels require the owner's adult-channel grant toggle.
+     * Source- or group-level rating rules may also omit unrated channels when
+     * the owner configured those rules to apply to unrated content. v1
+     * limitations: referenced channel backup inputs are not used yet, and
+     * revoking a grant takes effect on the next tune.
+     */
+    channels(sourceId: string, options?: LiveTVChannelsOptions): MaybePromise<LiveTVChannelsPage>;
   };
   events: {
     publish(
@@ -800,6 +869,10 @@ interface GlobalEtherBindings {
       hashStart: (root: string, path: string, options?: FolderHashOptions) => FolderHashJob;
       hashPoll: (id: string) => FolderHashJob;
       hashCancel: (id: string) => FolderHashJob;
+    };
+    livetv?: {
+      sources: () => GrantedLiveTVSource[];
+      channels: (sourceId: string, options?: LiveTVChannelsOptions) => LiveTVChannelsPage;
     };
     events?: {
       publish: (
@@ -1110,6 +1183,16 @@ export function createHostedClient(): EtherHost {
       stat(root: string, path: string): FolderEntry {
         if (g.ether?.folders) return g.ether.folders.stat(root, path);
         return callHost<FolderEntry>("folders.stat", [root, path]);
+      },
+    },
+    livetv: {
+      sources(): GrantedLiveTVSource[] {
+        if (g.ether?.livetv) return g.ether.livetv.sources();
+        return callHost<GrantedLiveTVSource[]>("livetv.sources", []);
+      },
+      channels(sourceId: string, options: LiveTVChannelsOptions = {}): LiveTVChannelsPage {
+        if (g.ether?.livetv) return g.ether.livetv.channels(sourceId, options);
+        return callHost<LiveTVChannelsPage>("livetv.channels", [sourceId, options]);
       },
     },
     events: {
@@ -1531,6 +1614,26 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
             "folders.stat is for hosted plugins; sidecar plugins read their local fileRoot directly",
           ),
         );
+      },
+    },
+    livetv: {
+      async sources(): Promise<GrantedLiveTVSource[]> {
+        const res = await callJson<{ sources: GrantedLiveTVSource[] }>(
+          "GET",
+          "/ether/plugin-host/livetv/sources",
+        );
+        return res?.sources ?? [];
+      },
+      async channels(
+        sourceId: string,
+        options: LiveTVChannelsOptions = {},
+      ): Promise<LiveTVChannelsPage> {
+        const res = await callJson<LiveTVChannelsPage>(
+          "POST",
+          "/ether/plugin-host/livetv/channels",
+          { sourceId, ...options },
+        );
+        return res ?? { channels: [], nextCursor: "", truncated: false };
       },
     },
     events: {

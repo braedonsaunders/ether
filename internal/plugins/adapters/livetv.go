@@ -175,6 +175,11 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 	channels := make([]livetv.Channel, 0, len(rawChannels))
 	seen := map[string]bool{}
 
+	var adultCheck *livetv.LiveTVRefAdultChecker
+	if s != nil {
+		adultCheck = s.NewLiveTVRefAdultChecker()
+	}
+
 	for idx, raw := range rawChannels {
 		rawID := strings.TrimSpace(raw.ID)
 		if rawID == "" {
@@ -193,9 +198,23 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 		group := strings.TrimSpace(firstNonEmpty(raw.Group, raw.Category))
 		rating := strings.TrimSpace(firstNonEmpty(raw.Rating, raw.ContentRating))
 
-		streams := k.buildStreamSources(src.ID, chID, rawID, raw)
+		streams := k.buildStreamSources(ctx, src.ID, chID, rawID, raw)
 		if len(streams) == 0 {
 			continue
+		}
+
+		providerAdult := raw.Adult
+		if !providerAdult && adultCheck != nil {
+			for _, st := range streams {
+				adult, err := adultCheck.TargetsAdult(ctx, st.URL)
+				if err != nil {
+					return livetv.Fetched{}, fmt.Errorf("plugin %s: check adult status for %s: %w", k.pluginID, rawID, err)
+				}
+				if adult {
+					providerAdult = true
+					break
+				}
+			}
 		}
 
 		ch := livetv.Channel{
@@ -210,6 +229,7 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 			Group:          group,
 			GuideID:        guideID,
 			Rating:         rating,
+			ProviderAdult:  providerAdult,
 			StreamURL:      streams[0].URL,
 			StreamSources:  streams,
 		}
@@ -245,14 +265,14 @@ func (k *channelSourceKind) Fetch(ctx context.Context, s *livetv.Service, src *l
 	}, nil
 }
 
-func (k *channelSourceKind) buildStreamSources(authSourceID, chID, rawChID string, raw pluginChannel) []livetv.StreamSource {
+func (k *channelSourceKind) buildStreamSources(ctx context.Context, authSourceID, chID, rawChID string, raw pluginChannel) []livetv.StreamSource {
 	inputs := raw.Streams
 	if len(inputs) == 0 {
 		inputs = raw.StreamSources
 	}
 	var out []livetv.StreamSource
 	seenURL := map[string]bool{}
-	add := func(id, name, streamURL string, priority int) {
+	addWithAuth := func(id, name, streamURL, inputAuthSourceID string, priority int) {
 		streamURL = strings.TrimSpace(streamURL)
 		if streamURL == "" || seenURL[streamURL] {
 			return
@@ -278,12 +298,36 @@ func (k *channelSourceKind) buildStreamSources(authSourceID, chID, rawChID strin
 			URL:          streamURL,
 			Enabled:      true,
 			Priority:     priority,
-			AuthSourceID: authSourceID,
+			AuthSourceID: inputAuthSourceID,
 		})
+	}
+	add := func(id, name, streamURL string, priority int) {
+		addWithAuth(id, name, streamURL, authSourceID, priority)
+	}
+	addRef := func(name, rawRef string, priority int) {
+		targetSourceID, entryID, ok := livetv.ParseLiveTVRefURL(rawRef)
+		if !ok || k.mgr == nil || !k.mgr.AllowsLiveTVSource(ctx, k.pluginID, targetSourceID) {
+			return
+		}
+		norm := livetv.FormatLiveTVRefURL(targetSourceID, entryID)
+		addWithAuth(stableID(chID, "livetv-ref", targetSourceID, entryID), name, norm, targetSourceID, priority)
 	}
 
 	for i, in := range inputs {
+		prio := in.Priority
+		if prio <= 0 {
+			prio = i
+		}
+		name := firstNonEmpty(in.Name, in.Title)
+		if ref := strings.TrimSpace(in.StreamRef); ref != "" {
+			addRef(name, ref, prio)
+			continue
+		}
 		u := strings.TrimSpace(in.URL)
+		if strings.HasPrefix(u, livetv.LiveTVRefScheme+"://") {
+			addRef(name, u, prio)
+			continue
+		}
 		switch {
 		case strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "plugin://"):
 			// use directly
@@ -294,19 +338,23 @@ func (k *channelSourceKind) buildStreamSources(authSourceID, chID, rawChID strin
 		case u == "" && in.ID != "":
 			u = "plugin://" + k.pluginID + "/stream/tv/" + url.PathEscape(strings.TrimSpace(in.ID))
 		}
-		prio := in.Priority
-		if prio <= 0 {
-			prio = i
-		}
 		sourceID := ""
 		if len(out) == 0 {
 			sourceID = stableID(chID, "playlist")
 		}
-		add(sourceID, firstNonEmpty(in.Name, in.Title), u, prio)
+		add(sourceID, name, u, prio)
 	}
 
 	if len(out) == 0 {
+		if ref := strings.TrimSpace(raw.StreamRef); ref != "" {
+			addRef("Primary stream", ref, 0)
+			return out
+		}
 		u := strings.TrimSpace(firstNonEmpty(raw.StreamURL, raw.URL))
+		if strings.HasPrefix(u, livetv.LiveTVRefScheme+"://") {
+			addRef("Primary stream", u, 0)
+			return out
+		}
 		switch {
 		case strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "plugin://"):
 			add(stableID(chID, "playlist"), "Primary stream", u, 0)
@@ -315,7 +363,9 @@ func (k *channelSourceKind) buildStreamSources(authSourceID, chID, rawChID strin
 		case raw.OpenID != "":
 			add(stableID(chID, "playlist"), "Primary stream", "plugin://"+k.pluginID+"/open/"+url.PathEscape(strings.TrimSpace(raw.OpenID)), 0)
 		default:
-			add(stableID(chID, "playlist"), "Primary stream", "plugin://"+k.pluginID+"/stream/tv/"+url.PathEscape(rawChID), 0)
+			if len(inputs) == 0 {
+				add(stableID(chID, "playlist"), "Primary stream", "plugin://"+k.pluginID+"/stream/tv/"+url.PathEscape(rawChID), 0)
+			}
 		}
 	}
 	return out
@@ -486,7 +536,9 @@ type pluginChannel struct {
 	TvgID         string              `json:"tvgId"`
 	Rating        string              `json:"rating"`
 	ContentRating string              `json:"contentRating"`
+	Adult         bool                `json:"adult"`
 	StreamURL     string              `json:"streamUrl"`
+	StreamRef     string              `json:"streamRef"`
 	URL           string              `json:"url"`
 	OpenID        string              `json:"openId"`
 	Streams       []pluginStreamInput `json:"streams"`
@@ -495,12 +547,13 @@ type pluginChannel struct {
 }
 
 type pluginStreamInput struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Title    string `json:"title"`
-	URL      string `json:"url"`
-	OpenID   string `json:"openId"`
-	Priority int    `json:"priority"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Title     string `json:"title"`
+	URL       string `json:"url"`
+	StreamRef string `json:"streamRef"`
+	OpenID    string `json:"openId"`
+	Priority  int    `json:"priority"`
 }
 
 type pluginProgramme struct {
