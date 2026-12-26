@@ -2,7 +2,9 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -16,14 +18,40 @@ const (
 	watchRestoreDismissed watchActionKind = "restore-dismissed" // from Discovery's list
 )
 
-// writeOwn runs direct, or keeps w for later while the writer is held. A newer one
-// of the same key replaces one that waits, so it goes behind it.
-func (s *State) writeOwn(ctx context.Context, k progressKey, w pendingWrite, direct func(context.Context) error) error {
+// writeOwn writes w, or keeps it for later while the writer is held. A newer one of
+// the same key replaces one that waits, so it goes behind it.
+func (s *State) writeOwn(ctx context.Context, k progressKey, w pendingWrite) error {
 	w.kind = k.own
 	if w.progress.at.IsZero() {
 		w.progress.at = s.now().UTC()
 	}
 	w.progress.origin, w.progress.attribution = originFrom(ctx), store.CaptureQueryAttribution(ctx)
+	direct := func(ctx context.Context) error {
+		if err := s.lockWrites(ctx); err != nil {
+			return err
+		}
+		events, err := s.applyOwnLocked(ctx, k, w, false)
+		if err == nil && s.pending != nil {
+			if waits, seq, ok := s.pending.waitsSince(k); ok && !waits.After(w.progress.at) {
+				s.pending.remove(k, seq)
+			}
+		}
+		s.unlockWrites()
+		if err == nil {
+			s.publishWatchEvents(ctx, events, true)
+		}
+		return err
+	}
+	if s.pending == nil {
+		return direct(ctx)
+	}
+	// Two at once: the second waits for the first to be written or to wait here, so
+	// that the one given last is written last.
+	done, err := s.pending.takeTurn(ctx, k)
+	if err != nil {
+		return err
+	}
+	defer done()
 	queue := func() error {
 		_, err := s.pending.put(k, w)
 		if !errors.Is(err, core.ErrNotAvailable) {
@@ -40,10 +68,68 @@ func (s *State) writeOwn(ctx context.Context, k progressKey, w pendingWrite, dir
 		}
 		return direct(ctx)
 	}
-	if s.pending != nil && s.pending.has(k) && s.pending.room(1) {
+	if s.pending.has(k) && s.pending.room(1) {
 		return queue()
 	}
 	return s.writeOrQueue(ctx, 1, direct, queue)
+}
+
+// takeTurn waits until nobody else writes k and returns what ends the turn.
+func (p *pendingWrites) takeTurn(ctx context.Context, k progressKey) (func(), error) {
+	for {
+		p.mu.Lock()
+		busy := p.turns[k]
+		if busy == nil {
+			if p.turns == nil {
+				p.turns = make(map[progressKey]chan struct{})
+			}
+			mine := make(chan struct{})
+			p.turns[k] = mine
+			p.mu.Unlock()
+			return func() {
+				p.mu.Lock()
+				delete(p.turns, k)
+				p.mu.Unlock()
+				close(mine)
+			}, nil
+		}
+		p.mu.Unlock()
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// applyOwnLocked writes an entry of an own kind. late says that it waited.
+func (s *State) applyOwnLocked(ctx context.Context, k progressKey, w pendingWrite, late bool) ([]Event, error) {
+	ctx = WithOrigin(ctx, w.progress.origin)
+	if late {
+		ctx = w.progress.attribution.WithContext(ctx)
+	}
+	if k.own == watchRating {
+		return s.writeRowsLocked(ctx, k.user, []core.RatingKey{k.key}, w.progress.at, s.ratingChange(k, w, late))
+	}
+	tx, commit, rollback, err := s.beginWatchTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer rollback()
+	switch k.own {
+	case watchRestore:
+		err = restoreContinue(ctx, tx, k.user, k.key)
+	case watchRestoreDismissed:
+		if restore := s.restoreDismissed.Load(); restore != nil {
+			err = (*restore)(ctx, tx, k.user, k.key)
+		}
+	default:
+		err = fmt.Errorf("state: unknown kind of a pending write %q", k.own)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, commit()
 }
 
 func (p *pendingWrites) has(k progressKey) bool {
@@ -61,43 +147,32 @@ func (p *pendingWrites) waitsSince(k progressKey) (at time.Time, seq uint64, ok 
 	return w.progress.at, w.seq, ok
 }
 
-// rate writes a rating with the time it was given.
-func (s *State) rate(ctx context.Context, user int64, key core.RatingKey, value float64, cleared bool, change rowChange) error {
-	at := s.now().UTC()
-	k := progressKey{user, key, watchRating}
-	write := func(ctx context.Context, late bool) error {
-		if err := s.lockWrites(ctx); err != nil {
-			return err
+// waits reports whether the entry of k with this number still waits.
+func (p *pendingWrites) waits(k progressKey, seq uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	w, ok := p.entries[k]
+	return ok && w.seq == seq
+}
+
+// ratingChange writes a rating with the time it was given.
+func (s *State) ratingChange(k progressKey, w pendingWrite, late bool) rowChange {
+	return func(cur *row, at time.Time) (bool, bool, []Event) {
+		if late && ratedSince(cur.ratingAt, at, s.now()) {
+			cur.skipSave = true
+			return false, false, nil
 		}
-		if late {
-			if waits, _, ok := s.pending.waitsSince(k); !ok || !waits.Equal(at) {
-				s.unlockWrites()
-				return nil // a newer one has been written, or waits
-			}
+		if w.exact && cur.ws.UserRating == w.rating {
+			return false, false, nil
 		}
-		events, err := s.writeRowsLocked(ctx, user, []core.RatingKey{key}, at, func(cur *row, _ time.Time) (bool, bool, []Event) {
-			if late && ratedSince(cur.ratingAt, at, s.now()) {
-				cur.skipSave = true
-				return false, false, nil
-			}
-			return change(cur, at)
-		})
-		if err == nil && !late && s.pending != nil {
-			if waits, seq, ok := s.pending.waitsSince(k); ok && !waits.After(at) {
-				s.pending.remove(k, seq)
-			}
+		cur.ws.UserRating = w.rating
+		cur.ws.UpdatedAt = at
+		cur.ratingAt = at
+		if w.cleared {
+			cur.ratingAt = time.Time{}
 		}
-		s.unlockWrites()
-		if err == nil {
-			s.publishWatchEvents(ctx, events, true)
-		}
-		return err
+		return false, false, []Event{{Kind: EventRated, UserID: k.user, Key: cur.ws.Key, Rating: w.rating, At: at}}
 	}
-	return s.writeOwn(ctx, k, pendingWrite{rating: value, cleared: cleared, progress: progressWrite{at: at}, run: func(ctx context.Context) error {
-		return write(ctx, true)
-	}}, func(ctx context.Context) error {
-		return write(ctx, false)
-	})
 }
 
 // ratedSince reports whether a rating stored as given at stored is newer than one
@@ -145,11 +220,16 @@ func (s *State) restores(user int64, key core.RatingKey, list watchActionKind) b
 	return s != nil && s.pending != nil && s.pending.has(progressKey{user, key, list})
 }
 
-// RestoreDismissed runs the write that takes a title off Discovery's list of
-// dismissed ones. While the writer is held it waits here, and DismissedRestored
-// tells of it.
-func (s *State) RestoreDismissed(ctx context.Context, user int64, key core.RatingKey, run func(context.Context) error) error {
-	return s.writeOwn(ctx, progressKey{user, key, watchRestoreDismissed}, pendingWrite{run: run}, run)
+// RestoreDismissed takes a title off Discovery's list of dismissed ones
+// (SetDismissedRestorer). While the writer is held that waits here, and
+// DismissedRestored tells of it.
+func (s *State) RestoreDismissed(ctx context.Context, user int64, key core.RatingKey) error {
+	return s.writeOwn(ctx, progressKey{user, key, watchRestoreDismissed}, pendingWrite{})
+}
+
+// SetDismissedRestorer sets what RestoreDismissed writes. Discovery owns the list.
+func (s *State) SetDismissedRestorer(restore func(ctx context.Context, tx *sql.Tx, user int64, key core.RatingKey) error) {
+	s.restoreDismissed.Store(&restore)
 }
 
 func (s *State) DismissedRestored(user int64, key core.RatingKey) bool {

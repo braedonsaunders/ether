@@ -246,7 +246,7 @@ func TestNoOlderRatingFollowsANewerOne(t *testing.T) {
 			t.Errorf("%s: the older one still waits", name)
 		}
 		// The queue had already begun with the older one.
-		if err := older.run(ctx); err != nil {
+		if err := p.apply(ctx, k, older); err != nil {
 			t.Fatal(err)
 		}
 		if status, err := s.Get(ctx, 1, film); err != nil || status.UserRating != max(newer, 0) {

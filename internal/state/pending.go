@@ -3,7 +3,6 @@ package state
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"errors"
 	"math"
 	"slices"
@@ -49,9 +48,9 @@ type pendingWrite struct {
 	received time.Time
 	kind     watchActionKind
 	seq      uint64
-	run      func(context.Context) error // what an own key writes (progressKey.own)
-	rating   float64
+	rating   float64 // of watchRating
 	cleared  bool
+	exact    bool // the same rating again changes nothing
 }
 type pendingFence struct {
 	done      chan struct{}
@@ -64,6 +63,7 @@ type pendingWrites struct {
 	retired map[int64]struct{}
 	mu      sync.Mutex
 	entries map[progressKey]pendingWrite
+	turns   map[progressKey]chan struct{} // whose own kinds are being written directly
 	work    lifecycle.Activity
 	seq     uint64
 	closed  bool
@@ -284,8 +284,7 @@ func (p *pendingWrites) standsInLine() bool {
 	return since != 0 && time.Since(time.Unix(0, since)) >= pendingStands
 }
 
-// oldest returns the entries that waited longest and can be written together: the
-// first and, if it is a change of what is watched, those after it that are too.
+// oldest returns the entries that waited longest.
 func (p *pendingWrites) oldest(n int) (keys []progressKey, writes []pendingWrite) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -293,15 +292,9 @@ func (p *pendingWrites) oldest(n int) (keys []progressKey, writes []pendingWrite
 		keys = append(keys, k)
 	}
 	slices.SortFunc(keys, func(a, b progressKey) int { return cmp.Compare(p.entries[a].seq, p.entries[b].seq) })
-	for i, k := range keys {
-		w := p.entries[k]
-		if i == n || i > 0 && w.run != nil {
-			return keys[:i], writes
-		}
-		writes = append(writes, w)
-		if w.run != nil {
-			return keys[:1], writes
-		}
+	keys = keys[:min(n, len(keys))]
+	for _, k := range keys {
+		writes = append(writes, p.entries[k])
 	}
 	return keys, writes
 }
@@ -322,8 +315,7 @@ func (p *pendingWrites) turn(ctx context.Context) (context.Context, context.Canc
 		}
 }
 
-// applyTogether writes changes of what is watched in one transaction and takes them
-// off the queue, as many as get done in pendingHold and at least one. It returns how
+// applyTogether writes entries in one transaction and takes them off the queue, as many as get done in pendingHold and at least one. It returns how
 // many are written, and the error of the one after them.
 func (p *pendingWrites) applyTogether(ctx context.Context, keys []progressKey, writes []pendingWrite) (written int, err error) {
 	s := p.s
@@ -352,7 +344,13 @@ func (p *pendingWrites) applyTogether(ctx context.Context, keys []progressKey, w
 			break
 		}
 		var applied []Event
-		if applied, err = s.applyWatchChainLocked(grouped, k, writes[i].progress, true); err != nil {
+		if k.own == "" {
+			applied, err = s.applyWatchChainLocked(grouped, k, writes[i].progress, true)
+		} else if p.waits(k, writes[i].seq) {
+			// Otherwise a newer one has been written, or waits.
+			applied, err = s.applyOwnLocked(grouped, k, writes[i], true)
+		}
+		if err != nil {
 			break
 		}
 		events = append(events, applied...)
@@ -371,20 +369,25 @@ func (p *pendingWrites) applyTogether(ctx context.Context, keys []progressKey, w
 	return done, err
 }
 
+// apply writes one entry and leaves it here.
 func (p *pendingWrites) apply(ctx context.Context, k progressKey, w pendingWrite) error {
-	var err error
-	if w.run != nil {
-		err = w.run(w.progress.attribution.WithContext(WithOrigin(ctx, w.progress.origin)))
-	} else {
-		err = p.s.applyWatchChain(ctx, k, w.progress, true)
+	if k.own == "" {
+		return p.s.applyWatchChain(ctx, k, w.progress, true)
 	}
-	// database/sql can roll back on its own when the attempt expires. If
-	// that rollback wins the race with Commit, Commit returns ErrTxDone.
-	if errors.Is(err, sql.ErrTxDone) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return ctx.Err()
+	if err := p.s.lockWrites(ctx); err != nil {
+		return err
+	}
+	defer p.s.unlockWrites()
+	if !p.waits(k, w.seq) {
+		return nil
+	}
+	events, err := p.s.applyOwnLocked(ctx, k, w, true)
+	if err == nil {
+		p.s.publishWatchEvents(ctx, events, false)
 	}
 	return err
 }
+
 func (p *pendingWrites) remove(k progressKey, seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -436,13 +439,7 @@ func (p *pendingWrites) run() {
 			}
 		}
 		ctx, cancel := p.turn(p.attempt)
-		var err error
-		written := 0
-		if writes[0].run == nil {
-			written, err = p.applyTogether(ctx, keys, writes)
-		} else if err = p.apply(ctx, keys[0], writes[0]); err == nil {
-			p.acknowledge(keys[0], writes[0])
-		}
+		written, err := p.applyTogether(ctx, keys, writes)
 		if errors.Is(context.Cause(ctx), context.DeadlineExceeded) && err != nil {
 			err = context.DeadlineExceeded // it had the writer and did not end
 		}
@@ -517,17 +514,20 @@ func (p *pendingWrites) close(ctx context.Context) error {
 		}
 	}
 	for {
-		k, w, ok := p.next()
-		if !ok {
+		keys, writes := p.oldest(pendingTogether)
+		if len(keys) == 0 {
 			return nil
 		}
-		if err := p.apply(ctx, k, w); err != nil {
-			if store.IsWriteContention(err) || store.IsDiskFailure(err) {
-				p.s.log.Warn("state: pending watch writes could not be flushed", "err", err)
-				return err
-			}
-			p.s.log.Warn("state: dropping watch write that cannot be applied", "user", k.user, "key", k.key, "kind", w.kind, "err", err)
+		written, err := p.applyTogether(ctx, keys, writes)
+		if err == nil {
+			continue
 		}
+		if store.IsWriteContention(err) || store.IsDiskFailure(err) {
+			p.s.log.Warn("state: pending watch writes could not be flushed", "err", err)
+			return err
+		}
+		k, w := keys[written], writes[written]
+		p.s.log.Warn("state: dropping watch write that cannot be applied", "user", k.user, "key", k.key, "kind", w.kind, "err", err)
 		p.remove(k, w.seq)
 	}
 }

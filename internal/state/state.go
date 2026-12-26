@@ -277,6 +277,7 @@ type State struct {
 	// Options.Availability is nil).
 	progress            *store.Outbox[progressKey, progressWrite]
 	pending             *pendingWrites
+	restoreDismissed    atomic.Pointer[func(context.Context, *sql.Tx, int64, core.RatingKey) error]
 	requireViewer       bool
 	resolveTitleAlias   func(context.Context, *sql.Tx, core.RatingKey) (core.RatingKey, error)
 	resolveTitleAliases func(context.Context, *sql.Tx, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
@@ -1597,12 +1598,7 @@ func (s *State) Rate(ctx context.Context, userID int64, key core.RatingKey, rati
 	if rating < 0 || rating > 10 || rating != rating {
 		return fmt.Errorf("rating %v out of range 0-10", rating)
 	}
-	return s.rate(ctx, userID, key, rating, false, func(cur *row, now time.Time) (bool, bool, []Event) {
-		cur.ws.UserRating = rating
-		cur.ws.UpdatedAt = now
-		cur.ratingAt = now
-		return false, false, []Event{{Kind: EventRated, UserID: userID, Key: cur.ws.Key, Rating: rating, At: now}}
-	})
+	return s.writeOwn(ctx, progressKey{userID, key, watchRating}, pendingWrite{rating: rating})
 }
 
 // WatchSample counts, over at most limit of a viewer's watch-state rows, how

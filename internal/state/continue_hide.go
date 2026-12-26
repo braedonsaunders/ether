@@ -200,8 +200,7 @@ func (s *State) RestoreContinue(ctx context.Context, uid int64, key core.RatingK
 	if err != nil {
 		return err
 	}
-	restore := func(ctx context.Context) error { return restoreContinue(ctx, s.db, uid, identity) }
-	return s.writeOwn(ctx, progressKey{uid, identity, watchRestore}, pendingWrite{run: restore}, restore)
+	return s.writeOwn(ctx, progressKey{uid, identity, watchRestore}, pendingWrite{})
 }
 
 func restoreContinue(ctx context.Context, db interface {

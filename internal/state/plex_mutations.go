@@ -13,19 +13,8 @@ import (
 // RateExact preserves the distinction between clearing a rating and writing
 // another negative number. Equal values do not refresh the user's timestamps.
 func (s *State) RateExact(ctx context.Context, user int64, key core.RatingKey, rating float64) error {
-	value := math.Max(0, math.Min(10, rating))
-	return s.rate(ctx, user, key, value, rating == -1, func(cur *row, now time.Time) (bool, bool, []Event) {
-		if (rating >= 0 || rating == -1) && cur.ws.UserRating == value {
-			return false, false, nil
-		}
-		cur.ws.UserRating = value
-		cur.ws.UpdatedAt = now
-		cur.ratingAt = now
-		if rating == -1 {
-			cur.ratingAt = time.Time{}
-		}
-		cur.ws.LastRatedAt = cur.ratingAt
-		return false, false, []Event{{Kind: EventRated, UserID: user, Key: key, Rating: value, At: now}}
+	return s.writeOwn(ctx, progressKey{user, key, watchRating}, pendingWrite{
+		rating: math.Max(0, math.Min(10, rating)), cleared: rating == -1, exact: rating >= 0 || rating == -1,
 	})
 }
 

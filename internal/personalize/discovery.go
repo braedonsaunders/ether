@@ -41,7 +41,13 @@ type Discovery struct {
 }
 
 func NewDiscovery(db *sql.DB, cat core.Catalog, st core.State, allowed func(context.Context, *core.User, *core.Title) bool) *Discovery {
-	return &Discovery{db: db, catalog: cat, state: st, allowed: allowed, now: time.Now}
+	d := &Discovery{db: db, catalog: cat, state: st, allowed: allowed, now: time.Now}
+	if later, ok := st.(laterRestorer); ok {
+		later.SetDismissedRestorer(func(ctx context.Context, tx *sql.Tx, uid int64, identity core.RatingKey) error {
+			return restoreDismissed(ctx, tx, uid, identity)
+		})
+	}
+	return d
 }
 func discoveryIdentity(t *core.Title) core.RatingKey {
 	if t.ShowKey != 0 {
@@ -157,19 +163,23 @@ func (d *Discovery) RestoreContinue(ctx context.Context, uid int64, key core.Rat
 	if e = d.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM personalize_discovery_hidden WHERE user_id=? AND item_key=?)`, uid, identity).Scan(&dismissed); e != nil || !dismissed {
 		return e
 	}
-	restore := func(ctx context.Context) error {
-		_, err := d.db.ExecContext(ctx, `DELETE FROM personalize_discovery_hidden WHERE user_id=? AND item_key=?`, uid, identity)
-		return err
-	}
 	if later, ok := d.state.(laterRestorer); ok {
-		return later.RestoreDismissed(ctx, uid, identity, restore)
+		return later.RestoreDismissed(ctx, uid, identity)
 	}
-	return restore(ctx)
+	return restoreDismissed(ctx, d.db, uid, identity)
+}
+
+func restoreDismissed(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, uid int64, identity core.RatingKey) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM personalize_discovery_hidden WHERE user_id=? AND item_key=?`, uid, identity)
+	return err
 }
 
 // laterRestorer keeps a restore while something holds SQLite's only writer.
 type laterRestorer interface {
-	RestoreDismissed(ctx context.Context, user int64, key core.RatingKey, run func(context.Context) error) error
+	SetDismissedRestorer(func(ctx context.Context, tx *sql.Tx, user int64, key core.RatingKey) error)
+	RestoreDismissed(ctx context.Context, user int64, key core.RatingKey) error
 	DismissedRestored(user int64, key core.RatingKey) bool
 }
 
