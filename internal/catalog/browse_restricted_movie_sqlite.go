@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -32,11 +33,18 @@ func sqliteMovieLabelName(column string) string {
 	return "CASE WHEN " + trimmed + " GLOB '" + store.SQLiteNonASCIIGlob + "' THEN NULL ELSE LOWER(" + trimmed + ") END"
 }
 
+// labelledMovieFilter reports whether the films of f can be found from the labels
+// they need.
+func labelledMovieFilter(f core.Filter) bool {
+	return f.Type == core.TypeMovie && len(f.IncludeCollectionNames) > 0 &&
+		f.IncludeKeys == nil && f.CollectionMembers == 0 && !ownedLibrarySource(f) && !hasRestrictedCatalogueSources(f.CatalogueSources) &&
+		!f.LocalFileAdded && f.Topic == ""
+}
+
 func (c *Catalog) useSQLiteLabelledMoviePage(ctx context.Context, q core.BrowseQuery) bool {
 	f := q.Filter
-	return store.DialectOf(c.db) == store.SQLite && f.Type == core.TypeMovie && len(f.IncludeCollectionNames) > 0 &&
-		f.IncludeKeys == nil && f.CollectionMembers == 0 && !ownedLibrarySource(f) && !hasRestrictedCatalogueSources(f.CatalogueSources) &&
-		!f.LocalOnly && !f.LocalFileAdded && f.Topic == "" && q.AfterKey == 0 && !q.SortLastViewed &&
+	return store.DialectOf(c.db) == store.SQLite && labelledMovieFilter(f) &&
+		!f.LocalOnly && q.AfterKey == 0 && !q.SortLastViewed &&
 		q.Sort != core.SortUpdated && len(q.SortTerms) == 0 && q.ListRows == nil &&
 		!(q.NoTotal && q.CheapTotal)
 }
@@ -65,9 +73,38 @@ func (c *Catalog) hasFewLabelledMovies(ctx context.Context, f core.Filter) (bool
 	return marks <= fewLabelledMovies, err
 }
 
-// sqliteLabelledFacetScope starts a facet of a share limited to labels from the
+// postgresLabelledMovies counts the films of a share limited to labels from those
+// that carry one. PostgreSQL can't make a list of keys of a label that is a
+// collection's name, an owner's tag or an owner's collection, one or the other: it
+// asked every film there is for all three, ten seconds with a million of them.
+// ok is false when the filter has no such start.
+func (c *Catalog) postgresLabelledMovies(ctx context.Context, f core.Filter) (scope labelledMovies, ok bool, err error) {
+	if store.DialectOf(c.db) != store.Postgres || !labelledMovieFilter(f) {
+		return scope, false, nil
+	}
+	rest := f
+	rest.IncludeCollectionNames, rest.ExcludeCollectionNames = nil, nil
+	conds, args, err := c.browseConditions(ctx, rest, false, browseAllTiers, c.config(), c.now().Unix(), false, false, nil)
+	if err != nil {
+		return scope, false, err
+	}
+	return c.labelScope(store.Postgres, rest, conds, args, f.IncludeCollectionNames, f.ExcludeCollectionNames), true, nil
+}
+
+// few reports whether the labels mark at most fewLabelledMovies titles. A page with
+// a capped total stops at the first matches otherwise.
+func (s labelledMovies) few(ctx context.Context, db store.Querier) (bool, error) {
+	var marks int
+	err := store.ScanRead(ctx, db, s.marks, append(slices.Clone(s.markArgs), fewLabelledMovies+1), &marks)
+	return marks <= fewLabelledMovies, err
+}
+
+// labelledFacetScope starts a facet of a share limited to labels from the
 // films that carry one. ok is false when the filter has no such start.
-func (c *Catalog) sqliteLabelledFacetScope(ctx context.Context, f core.Filter) (scope sqliteLabelledMovies, ok bool, err error) {
+func (c *Catalog) labelledFacetScope(ctx context.Context, f core.Filter) (scope labelledMovies, ok bool, err error) {
+	if store.DialectOf(c.db) == store.Postgres {
+		return c.postgresLabelledMovies(ctx, f)
+	}
 	// Apps read their facets LocalOnly. That chooses how a page is read; a
 	// count has the same titles either way.
 	page := core.BrowseQuery{Filter: f}
@@ -84,14 +121,17 @@ func (c *Catalog) sqliteLabelledFacetScope(ctx context.Context, f core.Filter) (
 	return c.sqliteMovieLabelScope(f, strings.Join(conds, " AND "), args, now), true, nil
 }
 
-type sqliteLabelledMovies struct {
+type labelledMovies struct {
 	with, from, where string
 	args              []any
+	// marks counts what the labels mark, up to its last argument (few).
+	marks    string
+	markArgs []any
 }
 
 // Find candidate keys from the live grants before visiting rank or applying
 // the remaining browse predicates.
-func (c *Catalog) sqliteMovieLabelScope(f core.Filter, where string, args []any, nowTS int64) sqliteLabelledMovies {
+func (c *Catalog) sqliteMovieLabelScope(f core.Filter, where string, args []any, nowTS int64) labelledMovies {
 	ctes, labelArgs := c.sqliteMovieLabelPostings("movie_allow", f.IncludeCollectionNames)
 	byShow := "CROSS JOIN catalog_titles t" + c.indexedBy(sqliteMovieLabelShowIndex) + " ON t.show_key=g.key WHERE +t.type='movie'"
 	grants := `SELECT key FROM movie_allow_tags
@@ -140,7 +180,7 @@ func (c *Catalog) sqliteMovieLabelScope(f core.Filter, where string, args []any,
 	labelArgs = append(labelArgs, nameArgs...)
 	labelArgs = append(labelArgs, args...)
 	labelArgs = append(labelArgs, denyArgs...)
-	return sqliteLabelledMovies{
+	return labelledMovies{
 		with:  "WITH " + ctes,
 		from:  " FROM labelled_movies candidate CROSS JOIN catalog_titles t NOT INDEXED ON t.key=candidate.key",
 		where: " WHERE " + where,
@@ -205,7 +245,7 @@ func (c *Catalog) sqliteMovieLabelPostings(prefix string, labels []string) (stri
 	return ctes, args
 }
 
-func (s sqliteLabelledMovies) count(ctx context.Context, db store.Querier) (int, error) {
+func (s labelledMovies) count(ctx context.Context, db store.Querier) (int, error) {
 	return readSQLiteMovieLabels(s.with+" SELECT COUNT(*)"+s.from+s.where, func(query string) (int, error) {
 		var count int
 		err := store.ScanRead(ctx, db, query, s.args, &count)
@@ -235,18 +275,25 @@ func readSQLiteMovieLabels[T any](query string, read func(string) (T, error)) (T
 	}
 }
 
-func (c *Catalog) sqliteMovieLabelPageSQL(s sqliteLabelledMovies, q core.BrowseQuery, cfg config.Catalog) string {
+func (c *Catalog) movieLabelPageSQL(s labelledMovies, q core.BrowseQuery, cfg config.Catalog) string {
+	postgres := store.DialectOf(c.db) == store.Postgres
 	selectKeys := "SELECT t.key AS page_key"
 	order := browseOrder(q) + browseKeyOrder("t", q)
 	outerOrder := order
 	if c.canRankPage(q, core.TypeMovie) {
 		// Preserve the live copy's stored rank and guards. Keep the key
 		// lookup as the rank access path even when the type index is present.
-		s.from += " CROSS JOIN catalog_rank r ON r.key=t.key"
-		s.where += " AND +r.type='movie' AND +r.adult=0"
+		ranked := " AND +r.type='movie' AND +r.adult=0"
 		if !cfg.ShowUpcomingMovies || q.Filter.RuleVisibility != "" {
-			s.where += " AND +r.browsable=1"
+			ranked += " AND +r.browsable=1"
 		}
+		if postgres {
+			s.from += " CROSS JOIN LATERAL (SELECT * FROM catalog_rank WHERE key=t.key OFFSET 0) r"
+			ranked = strings.ReplaceAll(ranked, "+r.", "r.")
+		} else {
+			s.from += " CROSS JOIN catalog_rank r ON r.key=t.key"
+		}
+		s.where += ranked
 		dir := " ASC"
 		if q.Sort == core.SortPopularity && !q.Desc {
 			dir = " DESC"
@@ -255,6 +302,10 @@ func (c *Catalog) sqliteMovieLabelPageSQL(s sqliteLabelledMovies, q core.BrowseQ
 		order = "r.rk" + dir + ", t.key ASC"
 		outerOrder = "p.page_rank" + dir + ", p.page_key ASC"
 	}
+	join := " FROM page p CROSS JOIN catalog_titles t ON t.key=p.page_key ORDER BY "
+	if postgres {
+		join = " FROM page p JOIN catalog_titles t ON t.key=p.page_key ORDER BY "
+	}
 	return s.with + ", page AS (" + selectKeys + s.from + s.where + " ORDER BY " + order + " LIMIT ? OFFSET ?)" +
-		" SELECT " + prefixedCols("t") + " FROM page p CROSS JOIN catalog_titles t ON t.key=p.page_key ORDER BY " + outerOrder
+		" SELECT " + prefixedCols("t") + join + outerOrder
 }

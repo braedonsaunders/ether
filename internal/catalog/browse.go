@@ -273,11 +273,25 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		return core.Page{}, err
 	}
 	where := strings.Join(conditions, " AND ")
-	var labelledMovies sqliteLabelledMovies
+	var labelled labelledMovies
 	if sqliteLabelledMoviePage {
-		labelledMovies = c.sqliteMovieLabelScope(q.Filter, where, args, nowTS)
+		labelled = c.sqliteMovieLabelScope(q.Filter, where, args, nowTS)
 	}
 	studioSource, studioArgs := c.studioReleaseCandidates(ctx, q)
+	postgresLabelledPage := false
+	if studioSource == "" && !labelledMovieRankPage && !labelledLatestMoviePage && q.AfterKey == 0 && !q.SortLastViewed &&
+		q.Sort != core.SortUpdated && len(q.SortTerms) == 0 && q.ListRows == nil {
+		scope, ok, err := c.postgresLabelledMovies(ctx, q.Filter)
+		if err == nil && ok {
+			ok, err = scope.few(ctx, c.metadataReader(ctx))
+		}
+		if err != nil {
+			return core.Page{}, err
+		}
+		if ok {
+			postgresLabelledPage, labelled = true, scope
+		}
+	}
 	countFrom := " FROM catalog_titles t" + c.browseIndexHint(q.Filter) + " WHERE " + where
 	countArgs := args
 	if studioSource != "" {
@@ -326,6 +340,9 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 				) visible_genre_title`
 				countArgs = append([]any{genre}, filterArgs...)
 			}
+			if postgresLabelledPage {
+				countFrom, countArgs = " FROM ("+labelled.with+" SELECT 1"+labelled.from+labelled.where+") labelled_titles", labelled.args
+			}
 			total, err = countItemMatches(ctx, c.metadataReader(ctx),
 				countFrom, countArgs)
 			totalExact = total <= itemTotalCap
@@ -335,7 +352,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		}
 	case sqliteLabelledMoviePage:
 		// Live label membership is outside the dimensions kept by the tally.
-		if total, err = labelledMovies.count(ctx, c.sqliteCatalogueReader(ctx)); err != nil {
+		if total, err = labelled.count(ctx, c.sqliteCatalogueReader(ctx)); err != nil {
 			return core.Page{}, err
 		}
 	default:
@@ -344,7 +361,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			// listing's total still comes from the tally (tallyTotal).
 			var ok bool
 			if total, ok, err = c.tallyTotal(ctx, q.Filter, where, args); err == nil && !ok {
-				err = store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(q.Filter)+` WHERE `+where, args, &total)
+				total, err = c.countTitles(ctx, c.sqliteCatalogueReader(ctx), q.Filter, where, args)
 			}
 		} else {
 			total, err = c.countBrowse(ctx, q.Filter, ckey, where, args)
@@ -614,9 +631,9 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		latestSource = c.localLatestSource(ctx, q)
 	}
 	switch {
-	case sqliteLabelledMoviePage:
-		query := c.sqliteMovieLabelPageSQL(labelledMovies, q, cfg)
-		pageArgs := append(labelledMovies.args, limit, offset)
+	case sqliteLabelledMoviePage, postgresLabelledPage && !(q.Sort == core.SortReleased && q.Desc): // releasePage starts from the labels itself
+		query := c.movieLabelPageSQL(labelled, q, cfg)
+		pageArgs := append(labelled.args, limit, offset)
 		items, err = readSQLiteMovieLabels(query, func(query string) ([]core.Title, error) {
 			return c.queryPagedTitles(ctx, query, pageArgs...)
 		})
@@ -2248,13 +2265,24 @@ func (c *Catalog) countBrowse(ctx context.Context, f core.Filter, ckey, where st
 	return c.countReads.Do(ctx, read, count)
 }
 
+// countTitles counts the titles of f, whose conditions are where.
+func (c *Catalog) countTitles(ctx context.Context, db *sql.DB, f core.Filter, where string, args []any) (total int, err error) {
+	if scope, ok, err := c.postgresLabelledMovies(ctx, f); err != nil {
+		return 0, err
+	} else if ok {
+		return scope.count(ctx, db)
+	}
+	err = store.ScanRead(ctx, db, `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(f)+` WHERE `+where, args, &total)
+	return total, err
+}
+
 func (c *Catalog) readBrowseCount(ctx context.Context, f core.Filter, read browseCountRead, where string, args []any) (int, error) {
 	total, ok, err := c.tallyTotal(ctx, f, where, args)
 	if err != nil {
 		return 0, err
 	}
 	if !ok {
-		if err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(f)+` WHERE `+where, args, &total); err != nil {
+		if total, err = c.countTitles(ctx, c.metadataReader(ctx), f, where, args); err != nil {
 			return 0, err
 		}
 	}
@@ -2541,13 +2569,16 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 		} else if ok {
 			tallied = values
 		}
-		scope, labelled, err := c.sqliteLabelledFacetScope(ctx, f)
+		scope, labelled, err := c.labelledFacetScope(ctx, f)
 		if err != nil {
 			return nil, err
 		}
 		if labelled {
 			args = scope.args
 			q, err = c.facetCountFrom(facet, scope.from, strings.TrimPrefix(scope.where, " WHERE "), func(table, alias string) string {
+				if store.DialectOf(c.db) == store.Postgres {
+					return scope.from + " CROSS JOIN LATERAL (SELECT * FROM " + table + " WHERE key=t.key OFFSET 0) " + alias
+				}
 				return scope.from + " CROSS JOIN " + table + " " + alias + " ON " + alias + ".key=t.key"
 			})
 			q = scope.with + " " + q
