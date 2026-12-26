@@ -654,3 +654,21 @@ func TestChannelLeavesACopyToTheOtherFilm(t *testing.T) {
 		}
 	}
 }
+
+// A film whose title ends in "Tab" was shown and didn't play: the word was taken for the
+// 3D tag of the same name, and 3D doesn't play by itself.
+func TestTitleThatEndsInATagPlays(t *testing.T) {
+	film := recentFilm(40, -15)
+	film.Title, film.OriginalTitle, film.AlternativeTitles = "Harbor Lights 2 - Part 1: On Tab", "", []string{"Harbor Lights 2"}
+	flat := filmRel("Harbor.Lights.2.2026.Part.1.On.Tab.1080p.WEB-DL.H.264-AAA", 12)
+	for _, tc := range []struct {
+		release core.Release
+		plays   bool
+	}{{flat, true}, {filmRel("Harbor.Lights.2.2026.Part.1.On.Tab.1080p.3D.TAB.BluRay.H264-AAA", 12), false}} {
+		s := filmService(t, Options{}, tc.release)
+		_, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()})
+		if reason := s.DiscoveryCandidate(t.Context(), film, tc.release); (err == nil) != tc.plays || (reason == "") != tc.plays {
+			t.Errorf("%s: plays %v, refused for %q", tc.release.Name, err, reason)
+		}
+	}
+}
