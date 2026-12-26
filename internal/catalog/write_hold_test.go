@@ -2,8 +2,10 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -77,6 +79,81 @@ func TestExportPopularityBatchRetriesSerializationFailure(t *testing.T) {
 	}
 	if got != 123 || w.written != 1 || len(w.pending) != 0 {
 		t.Fatalf("export batch popularity=%v written=%d pending=%d", got, w.written, len(w.pending))
+	}
+}
+
+// A turn that writes popularities ends when its time is up and keeps what it has
+// stored. One that was rolled back for a save is followed by one half as large.
+func TestExportPopularityTurnsKeepWhatTheyStored(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("PostgreSQL's writers don't queue behind each other")
+	}
+	ctx := t.Context()
+	titles := counterMovies(1, 40, "Export")
+	if err := c.upsertMany(ctx, titles, upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() (n int) {
+		t.Helper()
+		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles WHERE popularity>1000`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	var clock time.Time
+	step := syncWriteHold / 5
+	w := &popWriter{c: c, limit: 40, now: func() time.Time { clock = clock.Add(step); return clock }}
+	fill := func(pop float64) {
+		w.pending = w.pending[:0]
+		for i, title := range titles {
+			w.pending = append(w.pending, popUpdate{key: title.Key, pop: pop + float64(i)})
+		}
+	}
+	// Each look at the clock is a fifth of a turn later: five titles fit in one.
+	fill(2000)
+	if err := w.write(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if stored() != 5 || len(w.pending) != 35 || w.pending[0].key != titles[5].Key || w.written != 5 {
+		t.Fatalf("a turn stored %d titles and left %d", stored(), len(w.pending))
+	}
+	if err := w.flush(ctx); err != nil || stored() != 40 || len(w.pending) != 0 || w.written != 40 {
+		t.Fatalf("all turns stored %d titles, left %d, %v", stored(), len(w.pending), err)
+	}
+
+	// Two runs are rolled back, as for a waiting save.
+	step, w.limit = 0, 40
+	fill(3000)
+	var sizes []int
+	w.run = func(ctx context.Context, write func(context.Context, *sql.Tx) error) error {
+		for run := range 3 {
+			tx, err := c.db.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			if err := write(ctx, tx); err != nil {
+				tx.Rollback()
+				return err
+			}
+			var n int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles WHERE popularity>=3000`).Scan(&n); err != nil {
+				tx.Rollback()
+				return err
+			}
+			sizes = append(sizes, n)
+			if run == 2 {
+				return tx.Commit()
+			}
+			tx.Rollback()
+		}
+		return nil
+	}
+	if err := w.write(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sizes, []int{40, 20, 10}) || len(w.pending) != 30 || w.pending[0].key != titles[10].Key {
+		t.Fatalf("the runs of a turn took %v titles, %d are left", sizes, len(w.pending))
 	}
 }
 

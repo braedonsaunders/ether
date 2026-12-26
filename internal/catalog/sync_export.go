@@ -298,6 +298,10 @@ type popWriter struct {
 	pending []popUpdate
 	limit   int
 	written int
+
+	// A test's clock, and its runs of a turn.
+	now func() time.Time
+	run func(context.Context, func(context.Context, *sql.Tx) error) error
 }
 
 type popUpdate struct {
@@ -341,26 +345,55 @@ func (w *popWriter) flush(ctx context.Context) error {
 		}
 		return 0
 	})
+	for len(w.pending) > 0 {
+		if err := w.write(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// write stores the first of the pending popularities in one turn at the writer.
+// The turn ends once it has held the writer long enough, and what it has stored
+// by then stays. Where the index pages come from a slow disk one title can take
+// a tenth of a second, half of it in the commit: a turn that had to store all of
+// them was rolled back for every waiting save, and the next began with the first
+// title again. So a turn that gave way is also followed by one half as large.
+func (w *popWriter) write(ctx context.Context) error {
 	began := time.Now()
-	titles := make([]savedTitle, len(w.pending))
-	for i, u := range w.pending {
+	batch := w.pending[:min(len(w.pending), max(w.limit, 1))]
+	titles := make([]savedTitle, len(batch))
+	for i, u := range batch {
 		titles[i] = savedTitle{key: u.key, popularity: u.pop, votes: -1}
 	}
 	w.c.readTitlesAhead(ctx, titles)
 	read := time.Since(began)
+	now, run := w.now, w.run
+	if now == nil {
+		now = time.Now
+	}
+	if run == nil {
+		run = w.c.runWriteChunk
+	}
 	var started time.Time
-	err := w.c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	stored, most := 0, 2*len(batch)
+	err := run(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		turn := now()
 		if started.IsZero() {
-			started = time.Now() // a run that gave way counts too
+			started = turn // a run that gave way counts too
 		}
+		stored, most = 0, max(most/2, 1)
 		stmt, err := tx.PrepareContext(ctx, `UPDATE catalog_titles SET popularity=? WHERE key=? AND popularity<>?`)
 		if err != nil {
 			return err
 		}
 		defer stmt.Close()
-		for _, u := range w.pending {
+		for _, u := range batch[:min(len(batch), most)] {
 			if _, err := stmt.ExecContext(ctx, u.pop, int64(u.key), u.pop); err != nil {
 				return fmt.Errorf("catalog: export popularity %d: %w", u.key, err)
+			}
+			if stored++; now().Sub(turn) >= syncWriteHold {
+				break
 			}
 		}
 		return nil
@@ -369,10 +402,10 @@ func (w *popWriter) flush(ctx context.Context) error {
 		return err
 	}
 	w.c.writeGen.Add(1)
-	w.written += len(w.pending)
-	held := time.Since(started)
-	w.limit = nextBatch(w.limit, len(w.pending), held, popWriteBatch)
-	w.pending = w.pending[:0]
+	w.written += stored
+	held := now().Sub(started)
+	w.limit = nextBatch(w.limit, stored, held, popWriteBatch)
+	w.pending = w.pending[:copy(w.pending, w.pending[stored:])]
 	return w.c.restAfter(w.c.resting(ctx), read+held)
 }
 
