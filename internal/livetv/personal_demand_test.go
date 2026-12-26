@@ -189,4 +189,18 @@ func TestAPersonalPlanTakesWhatThereIsInTheEnd(t *testing.T) {
 	if len(s.personalFailed) != 0 {
 		t.Fatalf("still counted: %v", s.personalFailed)
 	}
+	// Whoever has a plan keeps it, however often the next one fails.
+	clock.Set(clock.Now().Add(time.Hour))
+	before, err := s.readPersonal(t.Context(), personalKey{u.ID, c.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range personalTries + 2 {
+		<-s.planPersonal(c, u, true).done
+		clock.Set(clock.Now().Add(personalCheck))
+	}
+	after, err := s.readPersonal(t.Context(), personalKey{u.ID, c.ID})
+	if err != nil || !after.built.Equal(before.built) || s.personalFailed[personalKey{u.ID, c.ID}] != personalTries+2 {
+		t.Fatalf("a good plan was replaced: %v, %v, failed %v", after.built, err, s.personalFailed)
+	}
 }

@@ -225,8 +225,8 @@ func personalIndexed(ps []Programme, cursor time.Time) []Programme {
 const (
 	personalSeen  = virtualGuideIdleWindow
 	personalCheck = time.Minute
-	// personalTries is how often a plan fails before it takes what there is: some of a
-	// viewer's series may never be readable again.
+	// personalTries is how often a plan fails before it takes what there is, for a viewer
+	// who has nothing left to air: some of their series may never be readable again.
 	personalTries = 10
 	// personalPicks is enough for the 48 hours of a plan beside a week without repeats.
 	personalPicks = 300
@@ -271,7 +271,7 @@ func (s *Service) planPersonal(c Channel, u *core.User, look bool) *personalPlan
 	go func() {
 		ctx, cancel := context.WithTimeout(lifetime, virtualGuideRefreshLimit)
 		defer cancel()
-		if enough {
+		if enough && s.personalMissing(ctx, &viewer, []Channel{c})[c.ID] {
 			ctx = core.WithPartialPicks(ctx)
 		}
 		release, err := s.acquirePrepSlot(ctx, closedChan)
