@@ -160,8 +160,8 @@ type Service struct {
 	datesLate            int                          // answers of TMDB waited for in vain in this cycle; guarded by runMu
 	filmsReviewed        map[core.RatingKey]time.Time // when a film may be judged again; guarded by runMu
 	filmReviewFor        time.Duration
-	marks                markReview                   // guarded by runMu
-	titleChecks          map[core.RatingKey]int       // copies checked outside the allowance in this cycle; guarded by runMu
+	marks                markReview             // guarded by runMu
+	titleChecks          map[core.RatingKey]int // copies checked outside the allowance in this cycle; guarded by runMu
 	snapMu               sync.RWMutex
 	snap                 discoverySnap
 	paceMu               sync.Mutex

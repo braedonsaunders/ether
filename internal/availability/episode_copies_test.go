@@ -279,10 +279,47 @@ func TestEpisodesShownForAFakeAreJudgedOnce(t *testing.T) {
 	}
 	x.want(2, 1, true, "shown for a real copy")
 	x.want(3, 1, true, "somebody has played it")
-	x.svc.episodesRejudged = false // as after a start
+	x.svc.episodesRejudged, x.svc.feedAgain = false, feedRereading{} // as after a start
 	open(4, "Late Kiln S02E01 1080p WEB h264", early)
 	x.until("2026-12-13 12:40")
 	x.want(4, 1, true, "the pass is made once")
+}
+
+// The earlier version showed the episode for a fake copy and tied the real one, which
+// carries another title of the series, to nothing. It stays open all the time.
+func TestAnEpisodeOpenedForAFakeStaysForItsStoredRealCopy(t *testing.T) {
+	x := newEpisodeServer(t, time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC))
+	ctx, feed := t.Context(), x.FeedSources()[0]
+	x.series(1, "Nytt på Kaien", "2026-12-13")
+	if _, err := x.svc.db.ExecContext(ctx, `INSERT INTO catalog_alt_titles(key,title) VALUES(?,'Nytt Paa Kaien')`, int64(core.ShowKey(1))); err != nil {
+		t.Fatal(err)
+	}
+	title, err := x.cat.CachedTitle(ctx, core.EpisodeKey(1, 2, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake, real := x.post("Nytt pa Kaien S02E01 1080p WEB h264"), x.post("Nytt.Paa.Kaien.S02E01.1080p.WEB.H264-QUAY")
+	x.posts = nil
+	fake.PubDate, real.PubDate = x.now.AddDate(0, 0, -2), x.now.AddDate(0, 0, -1)
+	if err := x.svc.retainFeed(ctx, feed, []core.Release{fake, real}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.svc.remember(ctx, feed, *title, fake, x.svc.policy()); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.svc.openGate(ctx, x.svc.currentGatePolicy(), title.Key, feed.ID, x.now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	for range 6 {
+		if err := x.svc.Cycle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		x.want(1, 1, true, "its real copy has been here all along")
+		x.now = x.now.Add(time.Minute)
+	}
+	if !x.svc.episodesRejudged {
+		t.Fatal("it was never judged again")
+	}
 }
 
 func TestAnEpisodeInAnOwnFolderIsThereAtOnce(t *testing.T) {

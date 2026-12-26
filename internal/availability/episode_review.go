@@ -42,6 +42,13 @@ func (s *Service) readFeedAgain(ctx context.Context) error {
 	if input.now.Before(w.due) || input.availability.ModeFor(hiddenShows) != config.ModePlayable {
 		return nil
 	}
+	if w.due.IsZero() && !s.episodesRejudged && s.hasCatalogTitles {
+		pass, err := readRulePass(ctx, s.db, episodeRulePass, episodeRule)
+		if err != nil {
+			return err
+		}
+		s.episodesRejudged = pass.Done
+	}
 	if w.seen == 0 {
 		back := feedAgainLast
 		if w.due.IsZero() {
@@ -120,7 +127,11 @@ func (s *Service) readFeedPageAgain(ctx context.Context, input discoverySnapshot
 		}
 	}
 	for key := range s.visibleGateKeys(ctx, input.gatePolicy, keys) {
-		delete(waiting, key)
+		// A new episode that an earlier version opened is judged by all its copies, so
+		// the ones that version tied to nothing have to be with them.
+		if s.episodesRejudged || !copiesDecide(waiting[key], input.now) {
+			delete(waiting, key)
+		}
 	}
 	if len(waiting) == 0 {
 		return n, nil
@@ -172,9 +183,10 @@ const (
 
 // judgeOpenEpisodesAgain marks the new episodes that an earlier version opened, some
 // of them for a fake copy. Each stays visible until the review of carried openings has
-// judged its saved copies. After a week no copy of an episode is doubted any more.
+// judged its saved copies, which begins when the stored feed has been read again. After
+// a week no copy of an episode is doubted any more.
 func (s *Service) judgeOpenEpisodesAgain(ctx context.Context) error {
-	if s.episodesRejudged || !s.hasGateTable || !s.hasCatalogTitles {
+	if s.episodesRejudged || !s.hasGateTable || !s.hasCatalogTitles || s.feedAgain.due.IsZero() {
 		return nil
 	}
 	marked := false

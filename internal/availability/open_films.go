@@ -45,16 +45,9 @@ func (s *Service) stepRulePass(ctx context.Context, name string, rule int, step 
 		return false, err
 	}
 	defer finish()
-	var raw string
-	if err := tx.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, name).Scan(&raw); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	var pass rulePass
-	if raw != "" && json.Unmarshal([]byte(raw), &pass) != nil || pass.Rule != rule {
-		pass = rulePass{Rule: rule}
-	}
-	if pass.Done {
-		return true, nil
+	pass, err := readRulePass(ctx, tx, name, rule)
+	if err != nil || pass.Done {
+		return pass.Done, err
 	}
 	if pass.Cursor, pass.Done, err = step(ctx, tx, pass.Cursor); err != nil {
 		return false, err
@@ -71,15 +64,22 @@ func (s *Service) stepRulePass(ctx context.Context, name string, rule int, step 
 
 // rulePassDone reports that this server has made a pass for this number already.
 func (s *Service) rulePassDone(ctx context.Context, name string, rule int) (bool, error) {
+	pass, err := readRulePass(ctx, s.db, name, rule)
+	return pass.Done, err
+}
+
+func readRulePass(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, name string, rule int) (rulePass, error) {
 	var raw string
-	if err := s.db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, name).Scan(&raw); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			err = nil
-		}
-		return false, err
+	if err := db.QueryRowContext(ctx, `SELECT v FROM catalog_meta WHERE k=?`, name).Scan(&raw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return rulePass{}, err
 	}
 	var pass rulePass
-	return json.Unmarshal([]byte(raw), &pass) == nil && pass.Rule == rule && pass.Done, nil
+	if raw != "" && json.Unmarshal([]byte(raw), &pass) != nil || pass.Rule != rule {
+		pass = rulePass{Rule: rule}
+	}
+	return pass, nil
 }
 
 // judgeOpenFilmsAgain marks the films that an earlier version opened, a part per
