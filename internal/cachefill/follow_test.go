@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
 
@@ -120,135 +119,389 @@ func followHarness(t *testing.T) (*Manager, *config.Cache, *batchCatalog, *resol
 	return m, c, b, m.deps.Resolver.(*resolverFake)
 }
 
-func allocatedEpisode(b *batchCatalog, seq, show int64) core.RatingKey {
+// allocatedEpisode replaces an episode's packed key with an allocated one.
+func allocatedEpisode(t *testing.T, b *batchCatalog, seq, show int64, season, episode int) core.RatingKey {
+	t.Helper()
 	k, _ := core.AllocatedKey(core.KindEpisode, seq)
-	b.titles[k] = core.Title{Key: k, Type: core.TypeEpisode, ShowKey: core.ShowKey(show)}
-	return k
+	eps := b.children[core.SeasonKey(show, season)]
+	for i := range eps {
+		if eps[i].Episode == episode {
+			eps[i].Key = k
+			b.titles[k] = eps[i]
+			return k
+		}
+	}
+	t.Fatal("no such episode")
+	return 0
 }
 
-func TestPlayableEpisodesWakeOnlyForFollowedShows(t *testing.T) {
-	m, c, b, _ := followHarness(t)
+// opened lists the episodes on the shelf.
+func opened(m *Manager) map[core.RatingKey]bool {
+	out := map[core.RatingKey]bool{}
+	for k, it := range m.items {
+		if it.Complete {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func onShelf(t *testing.T, m *Manager, want ...core.RatingKey) {
+	t.Helper()
+	got := opened(m)
+	if len(got) != len(want) {
+		t.Fatalf("shelf %v, want %v", got, want)
+	}
+	for _, k := range want {
+		if !got[k] {
+			t.Fatalf("shelf %v, want %v", got, want)
+		}
+	}
+}
+
+// turn runs one timer or feed pass, as the manager's loop does.
+func turn(t *testing.T, m *Manager) error {
+	t.Helper()
+	return m.runPass(context.WithValue(t.Context(), scheduledPassKey{}, true))
+}
+
+func mustTurn(t *testing.T, m *Manager) {
+	t.Helper()
+	if err := turn(t, m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With preloading off and a title kept, the shelf counts what was watched in
+// the last week and nothing older, and new episodes and plays don't touch it.
+func TestKeptTitleAloneFollowsNobody(t *testing.T) {
+	m, c, cat, w, now := selectionHarness(t)
+	for _, show := range []int64{10, 20, 30} {
+		series(cat, show, 0.01, now)
+	}
+	c.PreloadEnabled = false
+	c.KeepWarmTitles = []core.RatingKey{core.ShowKey(30)}
+	c.PreloadEpisodesAhead = 1
+	old, recent := now.Add(-20*24*time.Hour), now.Add(-2*24*time.Hour)
+	completed(w, 1, core.EpisodeKey(10, 1, 1), old)
+	completed(w, 1, core.EpisodeKey(20, 1, 1), recent)
+	m.deps.State = deckWatch{watchFake: w, anchors: map[int64][]core.HistoryEntry{1: {
+		{Key: core.EpisodeKey(20, 1, 1), ViewedAt: recent, Completed: true},
+		{Key: core.EpisodeKey(10, 1, 1), ViewedAt: old, Completed: true},
+	}}}
+	plan, err := m.selectCandidates(t.Context(), *c, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.Shows[core.ShowKey(20)] || !plan.Shows[core.ShowKey(30)] || plan.Shows[core.ShowKey(10)] {
+		t.Fatalf("planned %v, want this week's show and the kept one", plan.Shows)
+	}
+	if err := m.pass(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.NotePlayable([]core.RatingKey{core.EpisodeKey(20, 1, 3), core.EpisodeKey(30, 1, 3)})
+	m.NoteWatched(1, core.EpisodeKey(10, 1, 1))
+	if m.checkNoted(t.Context()) || len(m.playable)+len(m.watched)+len(m.owed) != 0 {
+		t.Fatal("an event reached a shelf that only keeps pinned titles")
+	}
+	// Something owed from before preloading was turned off is dropped.
+	m.owed = map[core.RatingKey]time.Time{core.EpisodeKey(20, 1, 2): now}
+	mustTurn(t, m)
+	if len(m.owed) != 0 {
+		t.Fatal("an owed episode outlived preloading")
+	}
+	// Turned on, the older show counts too.
+	c.PreloadEnabled = true
+	if plan, err = m.selectCandidates(t.Context(), *c, 10); err != nil || !plan.Shows[core.ShowKey(10)] {
+		t.Fatalf("planned %v %v, want the older show as well", plan.Shows, err)
+	}
+}
+
+// One new episode costs one episode: no catalogue page, no other show, and no
+// other missing episode of its own show.
+func TestNewEpisodeFetchesOnlyThatEpisode(t *testing.T) {
+	m, c, b, res := followHarness(t)
+	c.SpeculativeWarming = ""
+	c.PreloadEpisodesAhead = 3
+	m.settings = "" // accept the change above without a full pass
+	next, later := core.EpisodeKey(10, 1, 2), core.EpisodeKey(10, 1, 3)
+	onShelf(t, m, next)
+	counted := &countingCatalog{batchCatalog: b, children: map[core.RatingKey]int{}}
+	m.deps.Catalog = counted
+	calls := res.calls.Load()
+	m.NotePlayable([]core.RatingKey{later})
+	if !m.checkNoted(t.Context()) {
+		t.Fatal("a new episode of a followed show was ignored")
+	}
+	mustTurn(t, m)
+	onShelf(t, m, next, later)
+	if n := res.calls.Load() - calls; n != 1 {
+		t.Fatalf("resolved %d titles for one new episode", n)
+	}
+	if counted.browsed != 0 || len(counted.children) != 2 || counted.children[core.ShowKey(20)] != 0 {
+		t.Fatalf("browsed %d pages and listed %v", counted.browsed, counted.children)
+	}
+	if len(m.owed) != 0 {
+		t.Fatal("a fetched episode is still owed")
+	}
+	// An episode further ahead than any viewer needs costs nothing.
+	m.NotePlayable([]core.RatingKey{core.EpisodeKey(10, 2, 4)})
+	m.checkNoted(t.Context())
+	mustTurn(t, m)
+	onShelf(t, m, next, later)
+	if len(m.owed) != 0 {
+		t.Fatal("an episode nobody needs yet is still owed")
+	}
+}
+
+type countingCatalog struct {
+	*batchCatalog
+	browsed  int
+	children map[core.RatingKey]int
+}
+
+func (c *countingCatalog) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+	c.browsed++
+	return c.batchCatalog.Browse(ctx, q)
+}
+
+func (c *countingCatalog) Children(ctx context.Context, k core.RatingKey) ([]core.Title, error) {
+	c.children[k]++
+	return c.batchCatalog.Children(ctx, k)
+}
+
+// The episode one node notices is served by whichever node gets the turn, and
+// the first node keeps nothing that would wake it again.
+func TestNewEpisodeIsServedOnceAcrossNodes(t *testing.T) {
+	first, c, _, res := followHarness(t)
+	c.PreloadEpisodesAhead = 2
 	ctx := t.Context()
-	m.NotePlayable([]core.RatingKey{core.EpisodeKey(20, 1, 3), core.ShowKey(10), core.MovieKey(5)})
-	if m.startOwedPass(ctx) {
-		t.Fatal("an episode of an unfollowed show woke the shelf")
+	db := store.OpenTest(t)
+	cache, err := segcache.OpenShared(t.TempDir(), 1<<30, db, "a", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Allocated episodes carry no show: one batch read resolves them all.
-	var keys []core.RatingKey
-	for i := int64(1); i <= 50; i++ {
-		keys = append(keys, allocatedEpisode(b, i, 20))
+	defer cache.Close()
+	first.deps.Cache, first.deps.Shared = cache, NewSharedStore(db, "a")
+	first.deps.Engine.(*engineFake).cache = cache
+	d := first.deps
+	d.Shared = NewSharedStore(db, "b")
+	second, err := New(t.TempDir(), d)
+	if err != nil {
+		t.Fatal(err)
 	}
-	m.NotePlayable(keys)
-	if m.startOwedPass(ctx) {
-		t.Fatal("allocated episodes of an unfollowed show woke the shelf")
+	// The second node ran the last full pass, so only it knows who is followed.
+	second.Wake()
+	if err := second.runPass(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if b.batchReads != 1 || b.singleReads != 0 {
-		t.Fatalf("resolved %d episodes with %d batch and %d single reads", len(keys), b.batchReads, b.singleReads)
+	next, later := core.EpisodeKey(10, 1, 2), core.EpisodeKey(10, 1, 3)
+	if err := second.deps.Shared.acquire(ctx); err == nil {
+		t.Fatal("the pass left the next one due at once")
 	}
-	for _, wake := range [][]core.RatingKey{{core.EpisodeKey(10, 1, 3)}, append(keys, allocatedEpisode(b, 99, 10))} {
-		m.NotePlayable(wake)
-		scheduled := true
-		if !m.waitForPass(ctx, nil, &scheduled) || scheduled {
-			t.Fatal("a new episode of a followed show did not start a household pass")
+	first.following = nil
+	calls := res.calls.Load()
+	second.mu.Lock()
+	delete(second.items, later)
+	second.mu.Unlock()
+	if _, err := db.ExecContext(ctx, `UPDATE cachefill_shared SET next_run=0`); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.deps.Shared.acquire(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.save(); err != nil { // the later episode isn't on the shelf yet
+		t.Fatal(err)
+	}
+	second.deps.Shared.delayNext()
+	second.deps.Shared.release()
+
+	first.NotePlayable([]core.RatingKey{later})
+	if !first.checkNoted(ctx) {
+		t.Fatal("a show followed by another node's pass was ignored")
+	}
+	mustTurn(t, second)
+	onShelf(t, second, next, later)
+	if n := res.calls.Load() - calls; n != 1 {
+		t.Fatalf("resolved %d titles for one new episode", n)
+	}
+	for range 3 {
+		if first.checkNoted(ctx) {
+			t.Fatal("the first node still has the episode noted")
 		}
-		if err := m.pass(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if m.startOwedPass(ctx) {
-			t.Fatal("a finished pass left the wake behind")
+		if err := turn(t, first); !errors.Is(err, errLease) {
+			t.Fatalf("the first node woke the shelf again: %v", err)
 		}
 	}
-	// A burst beyond the queue bound is treated as a plain wake.
-	m.NotePlayable([]core.RatingKey{core.EpisodeKey(20, 1, 3)})
-	m.playableOverflow = true
-	if !m.startOwedPass(ctx) {
-		t.Fatal("an overflowing queue did not wake the shelf")
+	if owed, err := second.deps.Shared.owed(ctx); err != nil || len(owed) != 0 {
+		t.Fatalf("still owed %v %v", owed, err)
 	}
-	// The followed shows survive a restart, when no household pass has run.
+}
+
+// While something holds the shelf back, an owed episode waits for the regular
+// check instead of a turn at every tick.
+func TestDeferredEpisodeWaitsForTheSharedSchedule(t *testing.T) {
+	m, _, _, _ := followHarness(t)
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	cache, err := segcache.OpenShared(t.TempDir(), 1<<30, db, "a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	m.deps.Cache, m.deps.Shared = cache, NewSharedStore(db, "a")
+	m.deps.Active = func() bool { return true }
+	episode := core.EpisodeKey(10, 1, 2)
+	if err := m.owe(ctx, map[core.RatingKey]time.Time{episode: m.deps.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := turn(t, m); !errors.Is(err, errPlaybackActive) {
+		t.Fatalf("not held back: %v", err)
+	}
+	if err := turn(t, m); !errors.Is(err, errLease) {
+		t.Fatalf("the next tick took another turn: %v", err)
+	}
+	if owed, err := m.deps.Shared.owed(ctx); err != nil || len(owed) != 1 {
+		t.Fatalf("the episode was dropped: %v %v", owed, err)
+	}
+}
+
+// A show somebody starts after the last full pass is followed from then on.
+func TestNewlyStartedShowIsFollowed(t *testing.T) {
+	m, c, b, res := followHarness(t)
+	ctx := t.Context()
+	c.PreloadHouseholdScope, c.PreloadHouseholdViewers = "viewers", []int64{1}
+	m.settings = ""
+	w := m.deps.State.(*watchFake)
+	first, second := core.EpisodeKey(10, 1, 2), core.EpisodeKey(20, 1, 2)
+	calls := res.calls.Load()
+	// A viewer the shelf doesn't learn from changes nothing.
+	m.NoteWatched(2, core.EpisodeKey(20, 1, 1))
+	if m.checkNoted(ctx) || len(m.watched) != 0 {
+		t.Fatal("a viewer outside the household started a show for the shelf")
+	}
+	completed(w, 1, core.EpisodeKey(20, 1, 1), m.deps.Now().Add(-time.Minute))
+	m.NoteWatched(1, core.EpisodeKey(20, 1, 1))
+	if !m.checkNoted(ctx) {
+		t.Fatal("a newly started show was ignored")
+	}
+	mustTurn(t, m)
+	onShelf(t, m, first, second)
+	if n := res.calls.Load() - calls; n != 1 {
+		t.Fatalf("resolved %d titles for one started show", n)
+	}
+	// Watching on is no news, for either kind of key.
+	m.NoteWatched(1, core.EpisodeKey(20, 1, 1))
+	m.NoteWatched(1, allocatedEpisode(t, b, 7, 20, 1, 4))
+	if m.checkNoted(ctx) {
+		t.Fatal("a followed show was planned again")
+	}
+	// Its new episodes are fetched too, also after a restart.
 	restarted, err := New(filepath.Dir(m.path), m.deps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restarted.NotePlayable([]core.RatingKey{core.EpisodeKey(10, 1, 4)})
-	if !restarted.startOwedPass(ctx) {
-		t.Fatal("followed shows were not restored from the manifest")
+	c.PreloadEpisodesAhead = 2
+	third := core.EpisodeKey(20, 1, 3)
+	restarted.NotePlayable([]core.RatingKey{third})
+	if !restarted.checkNoted(ctx) {
+		t.Fatal("the started show isn't followed")
 	}
-	c.PreloadEnabled = false
-	m.NotePlayable([]core.RatingKey{core.EpisodeKey(10, 1, 3)})
-	if m.startOwedPass(ctx) {
-		t.Fatal("disabled preload was woken")
+	mustTurn(t, restarted)
+	onShelf(t, restarted, first, second, third)
+}
+
+func TestOnlyFollowedShowsAreOwed(t *testing.T) {
+	m, _, b, _ := followHarness(t)
+	ctx := t.Context()
+	m.NotePlayable([]core.RatingKey{core.EpisodeKey(20, 1, 3), core.ShowKey(10), core.MovieKey(5)})
+	if m.checkNoted(ctx) {
+		t.Fatal("an episode of an unfollowed show is owed")
+	}
+	// Allocated episodes carry no show: one batch read resolves them all.
+	var keys []core.RatingKey
+	for i := int64(1); i <= 50; i++ {
+		k, _ := core.AllocatedKey(core.KindEpisode, i)
+		b.titles[k] = core.Title{Key: k, Type: core.TypeEpisode, ShowKey: core.ShowKey(20)}
+		keys = append(keys, k)
+	}
+	m.NotePlayable(keys)
+	if m.checkNoted(ctx) {
+		t.Fatal("allocated episodes of an unfollowed show are owed")
+	}
+	if b.batchReads != 1 || b.singleReads != 0 {
+		t.Fatalf("resolved %d episodes with %d batch and %d single reads", len(keys), b.batchReads, b.singleReads)
+	}
+	followed := allocatedEpisode(t, b, 99, 10, 1, 3)
+	m.NotePlayable(append(keys, followed))
+	scheduled := false
+	if !m.waitForPass(ctx, nil, &scheduled) || !scheduled || len(m.owed) != 1 || m.owed[followed].IsZero() {
+		t.Fatalf("owed %v, want only the followed show's episode", m.owed)
+	}
+	// Past the queue bound, each followed show is planned instead.
+	m.owed = nil
+	m.NotePlayable([]core.RatingKey{core.EpisodeKey(20, 1, 3)})
+	m.playableOverflow = true
+	if !m.checkNoted(ctx) || len(m.owed) != 1 || m.owed[core.ShowKey(10)].IsZero() || m.playableOverflow {
+		t.Fatalf("owed %v after a burst, want the followed show", m.owed)
 	}
 }
 
-// A failed catalogue read keeps the wake for the next timer tick.
-func TestPlayableWakeSurvivesFailedRead(t *testing.T) {
+// A failed catalogue read keeps the episode for the next timer tick.
+func TestPlayableEpisodeSurvivesFailedRead(t *testing.T) {
 	m, _, b, _ := followHarness(t)
 	ctx := t.Context()
-	tick := make(chan time.Time, 1)
-	m.NotePlayable([]core.RatingKey{allocatedEpisode(b, 1, 10)})
+	key := allocatedEpisode(t, b, 1, 10, 1, 3)
+	m.NotePlayable([]core.RatingKey{key})
 	b.fail = true
-	if m.startOwedPass(ctx) {
-		t.Fatal("an unresolved episode started a pass")
+	if m.checkNoted(ctx) {
+		t.Fatal("an unresolved episode is owed")
 	}
-	<-m.playableWake // the signal is spent; only the timer is left
+	<-m.noted // the signal is spent; only the timer is left
 	b.fail = false
+	tick := make(chan time.Time, 1)
 	tick <- time.Time{}
-	scheduled := true
-	if !m.waitForPass(ctx, tick, &scheduled) || scheduled {
-		t.Fatal("the wake was lost with the failed read")
+	scheduled := false
+	if !m.waitForPass(ctx, tick, &scheduled) || m.owed[key].IsZero() {
+		t.Fatal("the episode was lost with the failed read")
+	}
+	// So does a show whose seasons can't be listed.
+	b.failChildren = true
+	mustTurn(t, m)
+	if m.owed[key].IsZero() || !m.following[core.ShowKey(10)] {
+		t.Fatal("the episode was lost with its show's metadata")
 	}
 }
 
-// Playback defers the fill, not the wake: it stays owed whether playback was
-// already running or stops the fill midway, until a household pass finishes.
-func TestPlayableWakeSurvivesDeferredFill(t *testing.T) {
-	m, _, b, _ := followHarness(t)
-	ctx := t.Context()
+// Playback defers the fill, whether it was already running or stops the fill
+// midway: the episode stays owed until a pass has served it.
+func TestPlayableEpisodeSurvivesDeferredFill(t *testing.T) {
+	m, _, _, _ := followHarness(t)
 	next := core.EpisodeKey(10, 1, 2)
 	if err := m.forget(next); err != nil {
 		t.Fatal(err)
 	}
 	playing := true
 	m.deps.Active = func() bool { return playing }
-	tick := make(chan time.Time, 1)
-	wait := func() (household bool) {
-		t.Helper()
-		tick <- time.Time{}
-		scheduled := false
-		if !m.waitForPass(ctx, tick, &scheduled) {
-			t.Fatal("manager stopped")
-		}
-		return !scheduled
-	}
-	m.NotePlayable([]core.RatingKey{allocatedEpisode(b, 1, 10)})
-	if m.startOwedPass(ctx) {
-		t.Fatal("a pass started during playback")
-	}
-	<-m.playableWake
-	if wait() {
-		t.Fatal("a household pass started during playback")
+	m.NotePlayable([]core.RatingKey{next})
+	m.checkNoted(t.Context())
+	if err := turn(t, m); !errors.Is(err, errPlaybackActive) {
+		t.Fatalf("filled during playback: %v", err)
 	}
 	playing = false
-	if !wait() {
-		t.Fatal("the wake was lost while playback ran")
-	}
 	eng := m.deps.Engine.(*engineFake)
 	eng.opened = func(context.Context) { playing = true }
-	if err := m.pass(ctx); !errors.Is(err, errPlaybackActive) {
+	if err := turn(t, m); !errors.Is(err, errPlaybackActive) {
 		t.Fatalf("fill was not deferred: %v", err)
 	}
+	if m.owed[next].IsZero() {
+		t.Fatal("the episode was lost with the deferred fill")
+	}
 	playing, eng.opened = false, nil
-	if !wait() {
-		t.Fatal("the wake was lost with the deferred fill")
-	}
-	if err := m.pass(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if !m.items[next].Complete {
-		t.Fatal("the deferred episode was not filled")
-	}
-	if wait() {
-		t.Fatal("a finished pass left the wake behind")
+	mustTurn(t, m)
+	onShelf(t, m, next)
+	if len(m.owed) != 0 {
+		t.Fatal("a served episode is still owed")
 	}
 }
 
@@ -256,7 +509,6 @@ func TestPlayableWakeSurvivesDeferredFill(t *testing.T) {
 // one that failed for another reason, or since, keeps its backoff.
 func TestPlayableEpisodeIgnoresOlderUnavailableResult(t *testing.T) {
 	m, _, _, res := followHarness(t)
-	ctx := t.Context()
 	next, other := core.EpisodeKey(10, 1, 2), core.EpisodeKey(20, 1, 2)
 	if err := m.forget(next); err != nil {
 		t.Fatal(err)
@@ -265,60 +517,46 @@ func TestPlayableEpisodeIgnoresOlderUnavailableResult(t *testing.T) {
 	old := failure{count: 1, at: now.Add(-time.Hour), reason: "unavailable"}
 	m.failed = map[core.RatingKey]failure{next: old, other: old}
 	calls := res.calls.Load()
-	if err := m.pass(ctx); err != nil {
+	if err := m.pass(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if res.calls.Load() != calls {
 		t.Fatal("the fixture's failure did not hold the episode back")
 	}
 	m.NotePlayable([]core.RatingKey{next})
-	if !m.startOwedPass(ctx) {
-		t.Fatal("no pass")
-	}
-	if err := m.pass(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if !m.items[next].Complete {
-		t.Fatal("an old unavailable result suppressed a playable episode")
-	}
+	m.checkNoted(t.Context())
+	mustTurn(t, m)
+	onShelf(t, m, next)
 	if _, kept := m.failed[other]; !kept {
 		t.Fatal("another episode's backoff was dropped")
 	}
 	m.failed = map[core.RatingKey]failure{next: {count: 1, at: now.Add(time.Second), reason: "unavailable"}}
-	m.owed = map[core.RatingKey]time.Time{next: now}
-	if m.retryOwed() {
+	if m.retryOwed([]candidate{{Selection: Selection{Key: next}}}, map[core.RatingKey]time.Time{next: now}) {
 		t.Fatal("a failure since the episode became playable was dropped")
 	}
 }
 
-// On a shared shelf the last household pass may have run on another node.
-func TestSharedShelfWakesForShowsAnotherNodeFollows(t *testing.T) {
-	m, _, _, _ := followHarness(t)
-	ctx := t.Context()
-	db, err := store.OpenMemory(ctx)
+// A shelf from before followed shows were recorded learns them once, without
+// fetching anything.
+func TestOlderShelfLearnsFollowedShows(t *testing.T) {
+	m, _, _, res := followHarness(t)
+	m.following = nil
+	if err := m.save(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := New(filepath.Dir(m.path), m.deps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	cache, err := segcache.OpenShared(t.TempDir(), 1<<30, db, "b", nil)
-	if err != nil {
+	calls := res.calls.Load()
+	mustTurn(t, upgraded)
+	if res.calls.Load() != calls {
+		t.Fatal("learning the followed shows fetched something")
+	}
+	if upgraded, err = New(filepath.Dir(m.path), m.deps); err != nil {
 		t.Fatal(err)
 	}
-	defer cache.Close()
-	other := NewSharedStore(db, "a")
-	if err := other.acquire(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := other.save(ctx, []byte(`{"items":[],"following":[`+strconv.FormatInt(int64(core.ShowKey(20)), 10)+`]}`), Status{}); err != nil {
-		t.Fatal(err)
-	}
-	other.release()
-	m.deps.Shared, m.deps.Cache = NewSharedStore(db, "b"), cache
-	m.NotePlayable([]core.RatingKey{core.EpisodeKey(20, 1, 3)})
-	if !m.startOwedPass(ctx) {
-		t.Fatal("a show followed by another node's pass did not wake the shelf")
-	}
-	if err := m.deps.Shared.acquire(ctx); err != nil || !m.deps.Shared.explicitWake.Load() {
-		t.Fatalf("the shared shelf was not asked for a household pass: %v", err)
+	if !upgraded.follows(core.ShowKey(10)) || upgraded.follows(core.ShowKey(20)) {
+		t.Fatalf("follows %v, want show 10", upgraded.following)
 	}
 }

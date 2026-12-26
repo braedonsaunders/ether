@@ -76,8 +76,9 @@ type signals struct {
 	viewers   map[core.RatingKey]int
 	cursors   map[core.RatingKey]map[int64]cursor
 	resumes   map[core.RatingKey]bool
-	// onDeck holds the shows on some household viewer's Continue Watching,
-	// however long ago they were watched.
+	// onDeck holds the shows on some household viewer's Continue Watching:
+	// however long ago they were watched while the shelf follows the household,
+	// and for a week otherwise.
 	onDeck map[core.RatingKey]bool
 	genres map[string]float64
 	count  int
@@ -196,26 +197,33 @@ func householdScope(c config.Cache) string {
 	return c.PreloadHouseholdScope
 }
 
-func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) {
-	s := signals{started: map[core.RatingKey]bool{}, frequency: map[core.RatingKey]float64{}, viewers: map[core.RatingKey]int{}, cursors: map[core.RatingKey]map[int64]cursor{}, resumes: map[core.RatingKey]bool{}, onDeck: map[core.RatingKey]bool{}, genres: map[string]float64{}}
-	if m.deps.State == nil || m.deps.Household == nil {
-		return s, nil
-	}
+// household loads the viewers the shelf learns from.
+func (m *Manager) household(ctx context.Context, cfg config.Cache) ([]core.User, error) {
 	users, err := m.deps.Household(ctx, householdScope(cfg))
 	if err != nil {
-		return s, fmt.Errorf("load cache household: %w", err)
+		return nil, fmt.Errorf("load cache household: %w", err)
 	}
+	users = slices.Clone(users)
 	if cfg.PreloadHouseholdScope == "viewers" {
 		// Chosen viewers are picked from every active viewer; a removed or
 		// inactive one simply drops out.
-		users = slices.DeleteFunc(slices.Clone(users), func(u core.User) bool {
+		users = slices.DeleteFunc(users, func(u core.User) bool {
 			return !slices.Contains(cfg.PreloadHouseholdViewers, u.ID)
 		})
 	}
 	// Deterministic bounded work even on a heavily shared server.
 	sort.Slice(users, func(i, j int) bool { return users[i].ID < users[j].ID })
-	if len(users) > 64 {
-		users = users[:64]
+	return users[:min(len(users), 64)], nil
+}
+
+func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) {
+	s := signals{started: map[core.RatingKey]bool{}, frequency: map[core.RatingKey]float64{}, viewers: map[core.RatingKey]int{}, cursors: map[core.RatingKey]map[int64]cursor{}, resumes: map[core.RatingKey]bool{}, onDeck: map[core.RatingKey]bool{}, genres: map[string]float64{}}
+	if m.deps.State == nil || m.deps.Household == nil {
+		return s, nil
+	}
+	users, err := m.household(ctx, cfg)
+	if err != nil {
+		return s, err
 	}
 	now := m.deps.Now()
 	days := cfg.PreloadHistoryDays
@@ -225,7 +233,12 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 	since := now.Add(-time.Duration(days) * 24 * time.Hour)
 	halfLife := min(30.0, max(1.0, float64(days)/3))
 	seenUsers := map[int64]bool{}
-	anchors, _ := m.deps.State.(continueAnchors)
+	// Pinned titles alone keep the shelf small: without household preloading,
+	// only what was watched in the last week counts as continuing.
+	var anchors continueAnchors
+	if followsHousehold(cfg) {
+		anchors, _ = m.deps.State.(continueAnchors)
+	}
 	for _, u := range users {
 		if seenUsers[u.ID] {
 			continue
@@ -329,10 +342,6 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 			if k == 0 {
 				continue
 			}
-			// Without Continue Watching sources, recent episodes stand in.
-			if anchors == nil && h.Key.Kind() == core.KindEpisode {
-				s.onDeck[k] = true
-			}
 			if !h.Completed {
 				s.started[k] = true
 				setCursor(h.Key, p, h.ViewedAt, true)
@@ -361,9 +370,6 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 			}
 			setCursor(p.Key, ep, at, true)
 			s.resumes[p.Key] = true
-			if p.Key.Kind() == core.KindEpisode {
-				s.onDeck[ep.show] = true
-			}
 			own[ep.show] += .5 * math.Exp2(-now.Sub(at).Hours()/24/halfLife)
 		}
 		for k, n := range own {
@@ -373,6 +379,21 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 			s.viewers[k]++
 		}
 	}
+	if anchors == nil {
+		activeSince := now.Add(-7 * 24 * time.Hour)
+		for show, viewers := range s.cursors {
+			for _, c := range viewers {
+				if c.resume || !c.at.Before(activeSince) {
+					s.onDeck[show] = true
+				}
+			}
+		}
+	}
+	return s, nil
+}
+
+// learnGenres reads the household's titles to weigh catalogue candidates.
+func (m *Manager) learnGenres(ctx context.Context, s signals) {
 	for k, f := range s.frequency {
 		t, err := m.deps.Catalog.CachedTitle(ctx, k)
 		if err != nil || t == nil {
@@ -382,7 +403,6 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 			s.genres[g] += f / float64(max(1, len(t.Genres)))
 		}
 	}
-	return s, nil
 }
 
 func (s signals) setCursor(viewer int64, c cursor) {
@@ -470,12 +490,54 @@ func (s signals) affinity(t core.Title) float64 {
 	return affinity / float64(max(1, len(t.Genres)))
 }
 
+func (s signals) householdReason(key core.RatingKey) (string, []string, map[string]int) {
+	viewers := max(1, s.viewers[key])
+	return fmt.Sprintf("Recent viewing from %d household viewer(s)", viewers), []string{"household-viewing"}, map[string]int{"viewers": viewers}
+}
+
+// episodeCandidates turns a show's planned episodes into candidates, each
+// ranked a little below the one before it.
+func (s signals) episodeCandidates(c candidate, eps []core.Title) []candidate {
+	out := make([]candidate, 0, len(eps))
+	for i, t := range eps {
+		ec := c
+		ec.Title = t
+		ec.Selection.Key = t.Key
+		ec.Selection.Title = displayTitle(t)
+		ec.Selection.Type = core.TypeEpisode
+		ec.Score *= math.Pow(.92, float64(i))
+		ec.ReasonCodes = append([]string(nil), c.ReasonCodes...)
+		ec.ReasonArgs = maps.Clone(c.ReasonArgs)
+		if len(s.cursors[c.Title.Key]) > 0 {
+			ec.Reason += " · next in a household viewing sequence"
+			ec.ReasonCodes = append(ec.ReasonCodes, "next-in-sequence")
+		} else {
+			ec.Reason += " · series opening"
+			ec.ReasonCodes = append(ec.ReasonCodes, "series-opening")
+		}
+		if s.resumes[t.Key] {
+			ec.Reason = "Continue an in-progress episode · " + c.Reason
+			ec.ReasonCodes = append(ec.ReasonCodes, "continue-in-progress")
+		}
+		out = append(out, ec)
+	}
+	return out
+}
+
 type selectionPlan struct {
-	Candidates       []candidate
+	Candidates []candidate
+	// Window holds every episode a followed show should keep, of which an
+	// owed plan fetches only some.
+	Window           map[core.RatingKey]bool
 	Shows            map[core.RatingKey]bool
 	UnavailableShows map[core.RatingKey]bool
 	CompletionError  error
 	CatalogueAfter   map[core.MediaType]core.RatingKey
+	// Following holds the planned shows on a household viewer's Continue
+	// Watching, whose new episodes the shelf fetches as they become playable.
+	Following map[core.RatingKey]bool
+	// OwedLater holds owed keys whose show could not be read this time.
+	OwedLater map[core.RatingKey]bool
 }
 
 func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLimit int, intents ...WarmIntent) (selectionPlan, error) {
@@ -483,6 +545,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 	if err != nil {
 		return selectionPlan{}, err
 	}
+	m.learnGenres(ctx, s)
 	now := m.deps.Now()
 	order := core.SortPopularity
 	if cfg.PreloadSource == "recent" {
@@ -598,9 +661,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 		if householdKeys[t.Key] {
 			priority = priorityHousehold
 			score = household
-			reason = fmt.Sprintf("Recent viewing from %d household viewer(s)", max(1, s.viewers[t.Key]))
-			codes = []string{"household-viewing"}
-			args["viewers"] = max(1, s.viewers[t.Key])
+			reason, codes, args = s.householdReason(t.Key)
 		}
 		if pinned[t.Key] {
 			priority = priorityPin
@@ -615,7 +676,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 	sortCandidates(ranked)
 	var out []candidate
 	householdShows := 0
-	plannedShows := map[core.RatingKey]bool{}
+	plannedShows, following := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
 	for _, c := range ranked {
 		if c.Title.Type == core.TypeMovie || c.Title.Type == core.TypeEpisode {
 			out = append(out, c)
@@ -639,28 +700,10 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 			continue
 		}
 		plannedShows[c.Title.Key] = true
-		for i, t := range eps {
-			ec := c
-			ec.Title = t
-			ec.Selection.Key = t.Key
-			ec.Selection.Title = displayTitle(t)
-			ec.Selection.Type = core.TypeEpisode
-			ec.Score *= math.Pow(.92, float64(i))
-			ec.ReasonCodes = append([]string(nil), c.ReasonCodes...)
-			ec.ReasonArgs = maps.Clone(c.ReasonArgs)
-			if len(s.cursors[c.Title.Key]) > 0 {
-				ec.Reason += " · next in a household viewing sequence"
-				ec.ReasonCodes = append(ec.ReasonCodes, "next-in-sequence")
-			} else {
-				ec.Reason += " · series opening"
-				ec.ReasonCodes = append(ec.ReasonCodes, "series-opening")
-			}
-			if s.resumes[t.Key] {
-				ec.Reason = "Continue an in-progress episode · " + c.Reason
-				ec.ReasonCodes = append(ec.ReasonCodes, "continue-in-progress")
-			}
-			out = append(out, ec)
+		if s.onDeck[c.Title.Key] {
+			following[c.Title.Key] = true
 		}
+		out = append(out, s.episodeCandidates(c, eps)...)
 	}
 	var completionErr error
 	if len(intents) > 0 {
@@ -709,7 +752,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 	m.status.Selection = preview
 	m.status.Viewers = s.count
 	m.mu.Unlock()
-	return selectionPlan{Candidates: out, Shows: plannedShows, UnavailableShows: unavailableShows, CompletionError: completionErr, CatalogueAfter: catalogueAfter}, nil
+	return selectionPlan{Candidates: out, Shows: plannedShows, UnavailableShows: unavailableShows, CompletionError: completionErr, CatalogueAfter: catalogueAfter, Following: following}, nil
 }
 func sortCandidates(v []candidate) {
 	sort.SliceStable(v, func(i, j int) bool {

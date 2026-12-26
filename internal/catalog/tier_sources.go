@@ -303,7 +303,7 @@ var tierUntouchedTables = []string{
 	"plexmeta_titles", "plexguid_", "resolver_availability", "resolver_hardsub", "resolver_reputation",
 	"resolver_chapter_files", "resolver_release_titles", "resolver_release_set", "resolver_seadex", "resolver_source_wait", "resolver_slow_playback", "resolver_seadex_keys", "resolver_subtitle_checks", "resolver_verified", "collections_air_dates", "collections_external",
 	"collections_names", "collections_meta", "release_observations", "release_probes", "release_indexes", "vault_tracks", "availability_",
-	"cachefill_shared", "plex_ultrablur", "plex_shelf_generations", "onair_", "xtream_vod", "xtream_vod_refresh", "experience_row_",
+	"cachefill_owed", "cachefill_shared", "plex_ultrablur", "plex_shelf_generations", "onair_", "xtream_vod", "xtream_vod_refresh", "experience_row_",
 	"mediabrowser_personal_home", "segcache_", "debrid_", "newznab_", "cardigann_",
 	"home_publish_revision", // Global Home publication and library revision counters hold no title references.
 	"home_published",        // Rebuildable Home, recommendation and provider caches; underlying inputs already keep touched titles.

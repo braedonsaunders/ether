@@ -5,15 +5,21 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func init() {
 	store.Register("cachefill", 1, `CREATE TABLE cachefill_shared(id INTEGER PRIMARY KEY CHECK(id=1), doc TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT '{}', paused INTEGER NOT NULL DEFAULT 0, epoch INTEGER NOT NULL DEFAULT 0, owner TEXT NOT NULL DEFAULT '', expires INTEGER NOT NULL DEFAULT 0, next_run INTEGER NOT NULL DEFAULT 0);`)
 	store.Register("cachefill", 2, `ALTER TABLE cachefill_shared ADD COLUMN wake_revision INTEGER NOT NULL DEFAULT 0;`)
+	// Episodes and shows that some node noticed for the followed shelf. Any
+	// node's pass serves and removes them.
+	store.Register("cachefill", 3, `CREATE TABLE cachefill_owed(rating_key INTEGER PRIMARY KEY, at INTEGER NOT NULL);`)
 }
 
 // SharedStore keeps the shelf in the server database and fences every manifest/pin
@@ -290,5 +296,55 @@ func (s *SharedStore) delayNext() {
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE cachefill_shared SET next_run=? WHERE id=1 AND wake_revision=?`, now+900, s.wakeRevision.Load())
 		return err
+	})
+}
+
+// owe records keys for the next pass on any node. A key already waiting keeps
+// the later time.
+func (s *SharedStore) owe(ctx context.Context, keys map[core.RatingKey]time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// One order for every node, so two of them cannot deadlock.
+	for _, k := range slices.Sorted(maps.Keys(keys)) {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO cachefill_owed(rating_key,at) VALUES(?,?)
+			ON CONFLICT(rating_key) DO UPDATE SET at=excluded.at WHERE excluded.at>cachefill_owed.at`, int64(k), keys[k].UnixNano()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SharedStore) owed(ctx context.Context) (map[core.RatingKey]time.Time, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,at FROM cachefill_owed`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[core.RatingKey]time.Time{}
+	for rows.Next() {
+		var key, at int64
+		if err := rows.Scan(&key, &at); err != nil {
+			return nil, err
+		}
+		out[core.RatingKey(key)] = time.Unix(0, at)
+	}
+	return out, rows.Err()
+}
+
+// settle removes served keys, unless one was noticed again since.
+func (s *SharedStore) settle(ctx context.Context, keys map[core.RatingKey]time.Time) error {
+	return s.tx(ctx, func(tx *sql.Tx, now int64) error {
+		if err := s.guard(ctx, tx, now); err != nil {
+			return err
+		}
+		for _, k := range slices.Sorted(maps.Keys(keys)) {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM cachefill_owed WHERE rating_key=? AND at<=?`, int64(k), keys[k].UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }

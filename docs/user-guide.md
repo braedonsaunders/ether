@@ -1903,7 +1903,12 @@ only updates the draft until you review and save.
   pinned titles are never evicted for it.
 - **Managed preloading:** Opt-in movie and TV preloading ranks candidates using
   a configurable blend of household watch history and catalogue popularity, with
-  a rolling episode window around each active viewer's progress. Preloading
+  a rolling episode window around each active viewer's progress. The shelf
+  follows the shows on each household viewer's Continue Watching, however long
+  ago they were watched. A show somebody starts is added after they stop or
+  finish an episode, and a new episode is fetched once it can be played, if it
+  is among a viewer's next ones. With only pinned titles and preloading off,
+  just the shows watched in the last week count. Preloading
   pauses while anyone is streaming unless explicitly allowed, respects a
   bandwidth cap and free-space reserve, and never writes watch history.
 - **Explaining the cache:** **Cache › Explorer** shows a **Reason**

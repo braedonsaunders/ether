@@ -211,3 +211,25 @@ func TestShelfDropsShowRemovedMidway(t *testing.T) {
 		})
 	}
 }
+
+// Stopping a first episode midway puts its show on Continue Watching, so the
+// shelf takes it up with the next pass.
+func TestShelfTakesUpShowStartedMidway(t *testing.T) {
+	x := newHomeFixture(t, true)
+	x.c.PreloadEpisodesAhead = 2
+	x.paused(1, 1, 1, time.Minute)
+	x.m.NoteWatched(1, x.keys[[2]int{1, 1}])
+	if !x.m.checkNoted(t.Context()) {
+		t.Fatal("a started show was ignored")
+	}
+	mustTurn(t, x.m)
+	onShelf(t, x.m, x.keys[[2]int{1, 1}], x.keys[[2]int{1, 2}])
+	// Removed again, it is no longer followed.
+	x.remove(1)
+	x.m.NotePlayable([]core.RatingKey{x.keys[[2]int{1, 3}]})
+	x.m.checkNoted(t.Context())
+	mustTurn(t, x.m)
+	if x.m.follows(core.ShowKey(10)) {
+		t.Fatal("a removed show is still followed")
+	}
+}
