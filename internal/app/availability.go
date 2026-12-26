@@ -244,6 +244,10 @@ func (a *App) savedFilmCopies(ctx context.Context, t *core.Title) []core.Release
 	return a.availability.FilmCopies(ctx, t)
 }
 
+func (a *App) filmShown(ctx context.Context, key core.RatingKey) bool {
+	return a.availability != nil && a.availability.FilmShown(ctx, key)
+}
+
 func (a *App) beginReleaseObservation(ctx context.Context, t *core.Title, r core.Release) func(context.Context, core.Release) error {
 	if a.availability == nil {
 		return nil

@@ -12,6 +12,10 @@ import (
 // knownCopiesTTL is how long the saved copies of a film answer for the next look.
 const knownCopiesTTL = 15 * time.Second
 
+// filmEvidenceKey carries all copies a search found where only some of them are
+// ranked.
+type filmEvidenceKey struct{}
+
 type knownFilmCopies struct {
 	copies []core.Release
 	until  time.Time
@@ -23,7 +27,7 @@ type knownFilmCopies struct {
 // only one of them is asked about. Without fits the names are read here, and a
 // release that seems to be another film is left to other checks. nil means that the
 // question doesn't arise.
-func (s *Service) filmUses(ctx context.Context, t *core.Title, rels []core.Release, fits []bool, evidence []core.Release) []releasepolicy.CopyJudgement {
+func (s *Service) filmUses(ctx context.Context, t *core.Title, namesakes []core.Title, rels []core.Release, fits []bool, evidence []core.Release) []releasepolicy.CopyJudgement {
 	if t == nil || t.Type != core.TypeMovie || len(rels) == 0 {
 		return nil
 	}
@@ -43,7 +47,7 @@ func (s *Service) filmUses(ctx context.Context, t *core.Title, rels []core.Relea
 		add(r, false)
 	}
 	judge := func() ([]releasepolicy.CopyJudgement, bool) {
-		judged := releasepolicy.DefaultFilmRule.Judge(t, copies, now).Copies[:len(rels)]
+		judged := releasepolicy.DefaultFilmRule.JudgeAmong(t, namesakes, copies, now).Copies[:len(rels)]
 		for i, j := range judged {
 			if (fits == nil || fits[i]) && j.Use == releasepolicy.CopyDoubted {
 				return judged, true
@@ -87,16 +91,55 @@ func (s *Service) filmUses(ctx context.Context, t *core.Title, rels []core.Relea
 
 // filmCopyUse judges one copy of a film whose name has been checked.
 func (s *Service) filmCopyUse(ctx context.Context, t *core.Title, r core.Release, evidence []core.Release) releasepolicy.CopyJudgement {
-	if uses := s.filmUses(ctx, t, []core.Release{r}, []bool{true}, evidence); uses != nil {
+	if uses := s.filmUses(ctx, t, nil, []core.Release{r}, []bool{true}, evidence); uses != nil {
 		return uses[0]
 	}
 	return releasepolicy.CopyJudgement{Use: releasepolicy.CopyPlays}
+}
+
+// openFilmUses keeps a film playable that is shown. The copy that made it real can be
+// forgotten since, and then nothing known shows it any more. Copies from the first
+// days in cinemas stay out: they never made it real.
+func (s *Service) openFilmUses(ctx context.Context, t *core.Title, uses []releasepolicy.CopyJudgement) {
+	doubted := false
+	for _, use := range uses {
+		if use.Use.Shows() {
+			return
+		}
+		doubted = doubted || use.Use == releasepolicy.CopyDoubted
+	}
+	if !doubted || s.filmShown == nil || !s.filmShown(ctx, t.Key) {
+		return
+	}
+	for i := range uses {
+		if uses[i].Use == releasepolicy.CopyDoubted && uses[i].Reason != releasepolicy.TooSoon {
+			uses[i].Use = releasepolicy.CopyBehind
+		}
+	}
+}
+
+const sharedFilmName = "identity ambiguous: " + releasepolicy.SharedName
+
+// namesakesOf reads the other films of this name while copies decide whether the
+// film is shown.
+func (s *Service) namesakesOf(ctx context.Context, t *core.Title) []core.Title {
+	if s.filmNamesakes == nil || t == nil || t.Type != core.TypeMovie || releasepolicy.MoviePublicationFor(t, s.now()).DoubtOver {
+		return nil
+	}
+	others, err := s.filmNamesakes(ctx, t)
+	if err != nil {
+		s.log.Debug("films of the same name not read", "key", t.Key, "err", err)
+	}
+	return others
 }
 
 // doubtedCopy is why a copy isn't taken by itself.
 func doubtedCopy(j releasepolicy.CopyJudgement) string {
 	switch j.Use {
 	case releasepolicy.CopyDoubted:
+		if j.Reason == releasepolicy.SharedName {
+			return sharedFilmName
+		}
 		return releasepolicy.PostedBeforeHomeRelease
 	case releasepolicy.CopyRefused:
 		return j.Reason
@@ -136,15 +179,33 @@ func (s *Service) knownFilmCopies(ctx context.Context, t *core.Title) []core.Rel
 }
 
 // keepLateFilmCopiesLast puts copies that are real only by the time that has passed
-// behind those with better evidence.
+// behind those with better evidence, among copies with the same sound that play the
+// same way. They never give way to one in another language.
 func keepLateFilmCopiesLast(cands []candidate, pinID string) {
-	slices.SortStableFunc(cands, func(a, b candidate) int {
-		late := func(c candidate) int {
-			if c.behind && c.rel.ID != pinID {
-				return 1
+	late := func(c candidate) bool { return c.behind && c.rel.ID != pinID }
+	if !slices.ContainsFunc(cands, late) {
+		return
+	}
+	type alike struct {
+		langOK, wrong, unverified, encode bool
+		lang                              int
+	}
+	places := map[alike][]int{}
+	for i, c := range cands {
+		k := alike{c.langOK, c.audioKnownWrong, c.audioUnverified, c.videoPenalty > 0, c.langRank}
+		places[k] = append(places[k], i)
+	}
+	for _, at := range places {
+		group := make([]candidate, 0, len(at))
+		for _, last := range []bool{false, true} {
+			for _, i := range at {
+				if late(cands[i]) == last {
+					group = append(group, cands[i])
+				}
 			}
-			return 0
 		}
-		return late(a) - late(b)
-	})
+		for n, i := range at {
+			cands[i] = group[n]
+		}
+	}
 }

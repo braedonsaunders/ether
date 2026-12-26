@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 const channelReadyTTL = 5 * time.Minute
@@ -96,8 +97,11 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 	uhdOpening := req.Client.ChannelPreloadMaxHeight() == 2160
 
 	doubted := map[string]bool{}
-	for i, use := range s.filmUses(ctx, req.Title, results, nil, nil) {
-		doubted[results[i].ID] = doubted[results[i].ID] || doubtedCopy(use) != ""
+	for i, use := range s.filmUses(ctx, req.Title, nil, results, nil, nil) {
+		doubted[results[i].ID] = doubted[results[i].ID] || doubtedCopy(use) != "" || use.Use == releasepolicy.CopyCinema
+	}
+	if req.Title.Type == core.TypeMovie {
+		ctx = context.WithValue(ctx, filmEvidenceKey{}, results)
 	}
 	eligible := func(r core.Release, requireVerified bool) bool {
 		if explicitPrefer && r.ID != req.Prefer || exclude[r.ID] || excludedByRelease(req.ExcludeReleases, r) ||

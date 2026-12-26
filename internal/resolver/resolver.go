@@ -128,6 +128,10 @@ type Options struct {
 
 	// SavedVersionCandidates reads verified or provider-cached descriptors locally.
 	SavedVersionCandidates func(context.Context, *core.Title) []core.Release
+	// FilmShown reports a film that viewers see because a copy was found.
+	FilmShown func(context.Context, core.RatingKey) bool
+	// FilmNamesakes reads the other films with one of the film's names.
+	FilmNamesakes func(context.Context, *core.Title) ([]core.Title, error)
 	// FilmCopies reads the saved copies of a film, whatever was thought of them.
 	FilmCopies func(context.Context, *core.Title) []core.Release
 
@@ -467,6 +471,8 @@ type Service struct {
 	pinsChanged          func()
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
+	filmShown              func(context.Context, core.RatingKey) bool
+	filmNamesakes          func(context.Context, *core.Title) ([]core.Title, error)
 	filmCopies             func(context.Context, *core.Title) []core.Release
 	knownFilms             map[core.RatingKey]knownFilmCopies // guarded by bgMu
 
@@ -637,7 +643,7 @@ var _ core.Resolver = (*Service)(nil)
 // then skipped); db may be nil (state then lives in memory).
 func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config.Config, opts Options) *Service {
 	s := &Service{vault: opts.Vault, verifier: opts.Verifier, providerScope: opts.ProviderScope, deadHereKey: opts.DeadHereKey, forgetRejected: opts.ForgetRejected, releaseTitleIDs: opts.ReleaseTitleIDs, verifyTitleIDs: opts.VerifyTitleIDs, episodeNumbering: opts.EpisodeNumbering, episodeCrosswalk: opts.EpisodeCrosswalk, seasonSplits: opts.SeasonSplits, localSeasonSplit: opts.LocalSeasonSplit, episodeIdentity: opts.EpisodeIdentity, broadcastEpisodes: opts.BroadcastEpisodes, specialTitles: opts.SpecialTitles, seriesNamesake: opts.SeriesNamesake, seriesYearConflict: opts.SeriesYearConflict, animeCour: opts.AnimeCour, libProfiles: opts.LibraryProfiles, searchObserved: opts.SearchObserved, persistSearch: opts.PersistSearch, discovered: opts.Discovered, offlineLocalFile: opts.OfflineLocalFile, observed: opts.Observed, beginObservation: opts.BeginObservation, invalidated: opts.Invalidated, usenetServing: opts.UsenetServing,
-		movieTitleConflict: opts.MovieTitleConflict, beginNZBOpening: opts.BeginNZBOpening, savedVersionCandidates: opts.SavedVersionCandidates, filmCopies: opts.FilmCopies,
+		movieTitleConflict: opts.MovieTitleConflict, beginNZBOpening: opts.BeginNZBOpening, savedVersionCandidates: opts.SavedVersionCandidates, filmCopies: opts.FilmCopies, filmNamesakes: opts.FilmNamesakes, filmShown: opts.FilmShown,
 		indexer: indexer, health: health, db: db, releaseHealth: opts.ReleaseHealth,
 		bad: map[string]badMark{}, badContent: map[string]badMark{},
 		contentByRelease: map[string]contentLink{}, failedGrabs: map[string]failedGrabMark{},
@@ -2256,7 +2262,8 @@ type rankEnv struct {
 	exclusions             core.ReleaseExclusions
 	skipPreference         string // a preferred release this resolve already tried
 	feedRejections         map[core.RatingKey][]core.Release
-	filmEvidence           []core.Release       // other copies of the film that are known where this one is ranked alone
+	filmLater              bool                 // the caller judges all copies of the film at once
+	filmNamesakes          []core.Title         // asked where copies decide whether the film is shown
 	slowPlayback           *slowPlaybackHistory // read for all releases that are ranked one by one
 	rcfg                   config.Resolver
 	lang                   string
@@ -2564,18 +2571,24 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	pin, hasPin := s.PinFor(t.Key)
 	ownerVouches := hasPin && !pin.byArr()
 	var uses []releasepolicy.CopyJudgement
-	if sreq.Type == core.TypeMovie {
+	if sreq.Type == core.TypeMovie && !env.filmLater {
 		fits := make([]bool, len(inputs))
 		for i, in := range inputs {
 			fits[i] = in.identityReason == "" && in.metadata.reason == "" && !in.metadata.idOnly
 		}
-		uses = s.filmUses(ctx, t, targeted, fits, env.filmEvidence)
+		onChannel := req.Client.BroadcastBitrateKbps > 0
+		evidence, _ := ctx.Value(filmEvidenceKey{}).([]core.Release)
+		uses = s.filmUses(ctx, t, env.filmNamesakes, targeted, fits, evidence)
+		s.openFilmUses(ctx, t, uses)
 		for i, use := range uses {
 			reason := doubtedCopy(use)
 			// The dates can be wrong or missing, for example for a regional film.
 			// Somebody who picks exactly this copy gets it, and the owner's pin says
 			// that it is real; a grab of Radarr doesn't.
-			picked := req.Prefer == results[i].ID && !core.IsAutoVersionSelector(req.Prefer) && !core.AutomaticVersion(ctx)
+			picked := req.Prefer == results[i].ID && !core.IsAutoVersionSelector(req.Prefer) && !core.AutomaticVersion(ctx) && !onChannel
+			if onChannel && use.Use == releasepolicy.CopyCinema {
+				reason = camNotAllowed // Home doesn't show the film for it either
+			}
 			if reason != "" && !picked && !(ownerVouches && isPinned(results[i], pinID, env)) {
 				inputs[i].identityReason = reason
 			}

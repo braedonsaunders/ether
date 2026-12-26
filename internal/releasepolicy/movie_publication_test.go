@@ -95,6 +95,8 @@ func TestFilmsAreJudgedByTheirCopies(t *testing.T) {
 		{"on day 60 an early copy still waits", cinemaFilm("Harbor Lights", 61, 0), []FilmCopy{
 			filmCopy("Harbor.Lights.2026.1080p.WEB.H264-AAA", at(-59, 0)), filmCopy("Harbor.Lights.2026.720p.WEB.H264-BBB", at(-41, 0)),
 		}, true, []CopyUse{CopyDoubted, CopyBehind}},
+		{"on day 60 a copy without a time counts", cinemaFilm("Harbor Lights", 61, 0), []FilmCopy{filmCopy("Harbor Lights (2026)", time.Time{})}, true, []CopyUse{CopyBehind}},
+		{"before day 60 it doesn't", cinemaFilm("Harbor Lights", 59, 0), []FilmCopy{filmCopy("Harbor Lights (2026)", time.Time{})}, false, []CopyUse{CopyDoubted}},
 		{"a year later it counts, behind better ones", cinemaFilm("Harbor Lights", 366, 0),
 			[]FilmCopy{filmCopy("Harbor.Lights.2026.1080p.WEB.H264-AAA", at(-364, 0))}, true, []CopyUse{CopyBehind}},
 		{"another film of that name", cinemaFilm("Harbor Lights", 40, 0), []FilmCopy{
@@ -207,5 +209,110 @@ func TestOldFilmsAndOwnFiles(t *testing.T) {
 	own := FilmCopy{Release: core.Release{Name: "whatever.mkv", Protocol: "direct", GUID: "local-file:1", Size: 1, PubDate: filmDay(-1)}}
 	if got := DefaultFilmRule.Judge(cinemaFilm("Harbor Lights", 2, 0), []FilmCopy{own}, filmNow); !got.Show {
 		t.Errorf("the owner's file is judged: %+v", got.Copies[0])
+	}
+}
+
+// A film that TMDB lists only at home or on TV has no first days in cinemas, and its
+// groups all post within the hour. Without any date nobody knows that.
+func TestFilmThatNeverWasInCinemas(t *testing.T) {
+	copies := []FilmCopy{filmCopy("Harbor.Lights.2026.1080p.WEB.h264-AAA", filmDay(-2)), filmCopy("harbor.lights.2026.720p.web.h264-bbb", filmDay(-2).Add(time.Minute))}
+	for name, tc := range map[string]struct {
+		home, none, show bool
+		rule             FilmRule
+	}{
+		"a home date, no cinema":           {true, true, true, DefaultFilmRule},
+		"nothing listed":                   {false, true, false, DefaultFilmRule},
+		"nothing listed, taken for home":   {false, true, true, FilmRule{DefaultFilmRule.Early, DefaultFilmRule.Apart, true}},
+		"a home date, cinema never stored": {true, false, false, DefaultFilmRule},
+	} {
+		film := &core.Title{Type: core.TypeMovie, Title: "Harbor Lights", Year: 2026, Released: filmDay(-3), HomeReleaseChecked: true, NoCinemaRelease: tc.none}
+		if tc.home {
+			film.HomeVideoReleased = filmDay(20)
+		}
+		if got := tc.rule.Judge(film, copies, filmNow); got.Show != tc.show {
+			t.Errorf("%s: shown=%v: %+v", name, got.Show, got.Copies)
+		}
+	}
+}
+
+// Shops send discs out up to a week before their day. A web copy isn't that early.
+func TestDiscsComeAWeekEarly(t *testing.T) {
+	for name, want := range map[string]CopyUse{"Harbor.Lights.2026.1080p.BluRay.x264-AAA": CopyPlays, "Harbor.Lights.2026.1080p.WEB.h264-AAA": CopyDoubted} {
+		if got := DefaultFilmRule.Judge(cinemaFilm("Harbor Lights", 28, 6), []FilmCopy{filmCopy(name, filmDay(0))}, filmNow).Copies[0]; got.Use != want {
+			t.Errorf("%s: %s (%s), want %s", name, got.Use, got.Reason, want)
+		}
+	}
+}
+
+// Two films can share a name and a year. The first thing that tells them apart says
+// whose copy it is; when nothing does, it shows neither.
+func TestFilmsOfTheSameName(t *testing.T) {
+	film := func(key int64, title string, year int, length time.Duration, popularity float64, home int) core.Title {
+		f := *cinemaFilm(title, 60, home)
+		f.Key, f.Year, f.Runtime, f.Popularity = core.MovieKey(key), year, length, popularity
+		f.IDs = core.IDs{TMDB: key}
+		return f
+	}
+	feature := film(1, "Lighthouse", 2026, 98*time.Minute, 32, -20)
+	short := film(2, "LIGHTHOUSE", 2026, 9*time.Minute, 1, 0)
+	twin := film(3, "Lighthouse", 2026, 98*time.Minute, 30, -20)
+	in := film(4, "Lighthouse", 2026, 90*time.Minute, 30, 0)
+	older := film(5, "Lighthouse", 2025, 98*time.Minute, 30, -20)
+	article := film(6, "The Lighthouse", 2026, 98*time.Minute, 30, -20)
+	small := film(7, "Lighthouse", 2026, 98*time.Minute, 2, -20)
+	plain := filmCopy("Lighthouse.2026.1080p.WEB-DL.H.264-AAA", filmDay(-3))
+	named := filmCopy("The.Lighthouse.2026.1080p.WEB-DL.H.264-AAA", filmDay(-3))
+	withID := plain
+	withID.Release.TitleIDs = core.IDs{TMDB: 3}
+	echoed := withID
+	echoed.Release.TitleIDsEchoed = true
+	for _, tc := range []struct {
+		name  string
+		a, b  core.Title
+		copy  FilmCopy
+		first bool // shown by the copy
+		other bool
+	}{
+		{"a short film", feature, short, plain, true, false},
+		{"nothing tells them apart", feature, twin, plain, false, false},
+		{"only one is out at home", feature, in, plain, true, false},
+		{"the year", feature, older, plain, true, false},
+		{"an article", feature, article, named, false, true},
+		{"without the article", feature, article, plain, true, false},
+		{"far better known", feature, small, plain, true, false},
+		{"an ID", feature, twin, withID, false, true},
+		{"the ID of the question", feature, twin, echoed, false, false},
+	} {
+		for _, side := range []struct {
+			film, namesake core.Title
+			want           bool
+		}{{tc.a, tc.b, tc.first}, {tc.b, tc.a, tc.other}} {
+			got := DefaultFilmRule.JudgeAmong(&side.film, []core.Title{side.namesake}, []FilmCopy{tc.copy}, filmNow)
+			if got.Show != side.want {
+				t.Errorf("%s: %q (%d) shown=%v (%s), want %v", tc.name, side.film.Title, side.film.Key, got.Show, got.Copies[0].Reason, side.want)
+			}
+		}
+	}
+}
+
+// An add-on's copy carries the identifiers of the question. They don't make another
+// film's copy this film's.
+func TestAnotherFilmProvesNothing(t *testing.T) {
+	film := cinemaFilm("Harbor Lights", 44, 4)
+	film.IDs = core.IDs{TMDB: 1567605}
+	other := filmCopy("Cold.Lantern.2024.1080p.WEB-DL.H.264-AAA", filmDay(-3))
+	other.Release.TitleIDs, other.Release.TitleIDsEchoed = film.IDs, true
+	single := filmCopy("Harbor.Lights.2026.1080p.WEB.h264-BBB", filmDay(-5))
+	if got := DefaultFilmRule.Judge(film, []FilmCopy{other, single}, filmNow); got.Show || got.Copies[0].Use != CopyRefused {
+		t.Errorf("shown=%v: %+v", got.Show, got.Copies)
+	}
+}
+
+// Released can be a cinema release elsewhere, months after the first.
+func TestFirstCinemaReleaseCounts(t *testing.T) {
+	film := cinemaFilm("Harbor Lights", 150, 0)
+	film.Released = filmDay(-5)
+	if got := DefaultFilmRule.Judge(film, []FilmCopy{filmCopy("Harbor.Lights.2026.1080p.WEB-DL.H.264-AAA", filmDay(-90))}, filmNow); !got.Show {
+		t.Errorf("hidden: %+v", got.Copies)
 	}
 }

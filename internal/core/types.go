@@ -229,6 +229,9 @@ type Title struct {
 	HomeVideoReleased time.Time `json:"-"`
 	// TheatricalReleaseKnown records cinema evidence, including undated screenings.
 	TheatricalReleaseKnown bool `json:"-"`
+	// NoCinemaRelease tells that TMDB was asked and lists no cinema release or
+	// premiere. False also stands for an answer that didn't keep it.
+	NoCinemaRelease bool `json:"-"`
 	// CinemaReleased is the first ordinary cinema release, without premieres and
 	// limited runs.
 	CinemaReleased time.Time `json:"-"`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -456,5 +457,88 @@ func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	}
 	if got, err := c.CachedTitle(ctx, core.MovieKey(1)); err != nil || got.HomeVideoReleased.IsZero() {
 		t.Fatalf("new home date not stored: %+v, %v", got, err)
+	}
+}
+
+// The day on which a film was first seen at a watch provider stays, also when the
+// provider is gone. The same answer writes nothing.
+func TestWatchProviderDayIsKept(t *testing.T) {
+	ctx, db := t.Context(), store.OpenTest(t)
+	film := core.Title{Key: core.MovieKey(1)}
+	save := func(listed bool, now int64) {
+		t.Helper()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dates := &tmdb.ReleaseDates{Listed: listed}
+		if err := json.Unmarshal([]byte(`{"results":[{"iso_3166_1":"US","release_dates":[{"type":3,"release_date":"2026-11-11T00:00:00Z"}]}]}`), dates); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveHomeReleases(ctx, tx, film, dates, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() (rows int, listed int64) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(CASE WHEN kind=7 THEN released_ts END),0) FROM catalog_home_release_dates`).Scan(&rows, &listed); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	save(false, 1000)
+	if rows, listed := read(); rows != 1 || listed != 0 {
+		t.Fatalf("%d rows, listed %d before any provider", rows, listed)
+	}
+	save(true, 2000)
+	if rows, listed := read(); rows != 2 || listed != 2000 {
+		t.Fatalf("%d rows, listed %d, want 2 and 2000", rows, listed)
+	}
+	if store.DialectOf(db) == store.SQLite {
+		for _, event := range []string{"INSERT", "DELETE"} {
+			if _, err := db.ExecContext(ctx, `CREATE TRIGGER no_`+event+` BEFORE `+event+` ON catalog_home_release_dates BEGIN SELECT RAISE(ABORT,'written again'); END`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	save(true, 3000)
+	save(false, 4000)
+	if rows, listed := read(); rows != 2 || listed != 2000 {
+		t.Fatalf("%d rows, listed %d, want the same 2 and 2000", rows, listed)
+	}
+}
+
+// Films known by one name from the same year or one beside it are told to each other.
+func TestFilmNamesakes(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(id int64, title string, year int, popularity float64) core.Title {
+		t.Helper()
+		film := core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: title, Year: year, Popularity: popularity, Released: time.Date(year, 3, 1, 0, 0, 0, 0, time.UTC)}
+		if err := c.UpsertTitle(t.Context(), film, true); err != nil {
+			t.Fatal(err)
+		}
+		return film
+	}
+	runner := add(1, "Lighthouse", 2026, 30)
+	add(2, "LIGHTHOUSE", 2026, 1)
+	add(3, "The Lighthouse", 2025, 5)
+	add(4, "Lighthouse", 2019, 50)
+	add(5, "Lighthouse Up", 2026, 50)
+	got, err := c.FilmNamesakes(t.Context(), &runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []core.RatingKey
+	for _, film := range got {
+		keys = append(keys, film.Key)
+	}
+	if want := []core.RatingKey{core.MovieKey(3), core.MovieKey(2)}; !slices.Equal(keys, want) {
+		t.Errorf("films of the same name %v, want %v", keys, want)
 	}
 }

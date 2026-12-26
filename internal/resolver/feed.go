@@ -40,11 +40,15 @@ func (s *Service) SearchEvidenceCandidate(ctx context.Context, t *core.Title, re
 	}
 	defer e.Close()
 	req, _, env := e.request(t)
-	env.filmEvidence = releases
+	uses := s.filmUses(ctx, t, s.namesakesOf(ctx, t), releases, nil, nil)
+	env.filmLater = true
 	search := s.withAnimeNames(ctx, s.numberedRequest(ctx, s.cachedSearchRequest(t), true), t)
 	for i, release := range releases {
 		if ctx.Err() != nil {
 			break
+		}
+		if uses != nil && filmEvidenceReason(uses[i]) != "" {
+			continue
 		}
 		if _, reason, err := e.judgeWith(ctx, req, search, env, release); err == nil && reason == "" {
 			return i
@@ -187,7 +191,9 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 	out := make([]core.FeedVerdict, len(rs))
 	req, sreq, env := e.request(t)
 	env.feedRejections = rejections
-	env.filmEvidence = rs
+	env.filmLater = true
+	accepted := make([]core.Release, 0, len(rs))
+	var acceptedAt []int
 	if len(rs) > 1 {
 		// Each release is ranked on its own below. Read what those rankings
 		// look up once for all of them, not once for each.
@@ -203,13 +209,32 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		_, reason, err := e.judgeWith(ctx, req, sreq, env, r)
+		judged, reason, err := e.judgeWith(ctx, req, sreq, env, r)
 		if err != nil {
 			return nil, err
 		}
+		if reason == "" {
+			accepted, acceptedAt = append(accepted, judged), append(acceptedAt, i)
+		}
 		out[i] = core.FeedVerdict{Reason: reason, Volatile: env.hot != nil || volatileFeedReason(reason)}
 	}
+	// All copies of a film together show which of them are real.
+	for n, use := range e.s.filmUses(ctx, t, e.s.namesakesOf(ctx, t), accepted, slices.Repeat([]bool{true}, len(accepted)), rs) {
+		if reason := filmEvidenceReason(use); reason != "" {
+			out[acceptedAt[n]] = core.FeedVerdict{Reason: reason, Volatile: env.hot != nil || volatileFeedReason(reason)}
+		}
+	}
 	return out, nil
+}
+
+// filmEvidenceReason is why a copy that suits the owner's profile doesn't show its
+// film.
+func filmEvidenceReason(j releasepolicy.CopyJudgement) string {
+	if j.Use == releasepolicy.CopyCinema {
+		// It plays for an owner who allows it.
+		return camNotAllowed
+	}
+	return doubtedCopy(j)
 }
 
 // Transient replays the short-lived gates rejectReason applies, in its
@@ -237,7 +262,7 @@ func (e *feedEvaluation) Close() {
 
 func volatileFeedReason(reason string) bool {
 	switch reason {
-	case releasepolicy.PostedBeforeHomeRelease: // another copy can show that it is real
+	case releasepolicy.PostedBeforeHomeRelease, sharedFilmName: // another copy can show that it is real
 		return true
 	case "marked bad", "source recently failed health check; retrying later", errFormatTimeout.Error():
 		return true
@@ -254,6 +279,7 @@ func (e *feedEvaluation) request(t *core.Title) (core.ResolveRequest, core.Searc
 
 func (e *feedEvaluation) judge(ctx context.Context, t *core.Title, r core.Release) (core.Release, string, error) {
 	req, sreq, env := e.request(t)
+	env.filmNamesakes = e.s.namesakesOf(ctx, t)
 	return e.judgeWith(ctx, req, sreq, env, r)
 }
 
@@ -280,7 +306,7 @@ func (e *feedEvaluation) judgeWith(ctx context.Context, req core.ResolveRequest,
 		return r, reason, nil
 	}
 	if candidates[0].cinema {
-		// It plays for an owner who allows it. It doesn't show that the film is out.
+		// It plays for an owner who allows it.
 		return r, camNotAllowed, nil
 	}
 	return candidates[0].rel, "", nil
@@ -390,7 +416,7 @@ func gone(err error) error { return fmt.Errorf("%w: %w", core.ErrCopyGone, err) 
 
 // HomeCopyReal reports whether one of the releases shows that the film is out at home.
 func (s *Service) HomeCopyReal(ctx context.Context, t *core.Title, releases []core.Release) bool {
-	uses := s.filmUses(ctx, t, releases, nil, nil)
+	uses := s.filmUses(ctx, t, s.namesakesOf(ctx, t), releases, nil, nil)
 	for i, r := range releases {
 		if releasepolicy.NamesHomeSource(r) && (uses == nil || uses[i].Use.Shows()) && releasepolicy.FitsFilm(t, r) {
 			return true

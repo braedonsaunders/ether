@@ -47,9 +47,7 @@ func recheckTorrentFileEvidence(d store.Dialect, where string) []string {
 	pending := pendingMoviesSQL(d, where)
 	const awaitingHome = `SELECT key FROM pending_movies WHERE checked=1`
 	return []string{
-		pending + `UPDATE availability_gate SET policy='` + reviewedAgain + `'||policy
- WHERE closed=0 AND policy NOT LIKE '` + reviewedAgain + `%'
- AND rating_key IN (` + awaitingHome + `)
+		pending + judgeAgainSQL + `rating_key IN (` + awaitingHome + `)
  AND EXISTS (SELECT 1 FROM availability_releases
   WHERE rating_key=availability_gate.rating_key AND source_id=availability_gate.source_id AND ` + legacyHit + `)
  AND NOT EXISTS (SELECT 1 FROM availability_releases

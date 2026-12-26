@@ -14,7 +14,9 @@ const (
 	moviePublicationGrace = 24 * time.Hour
 	// homeReleaseGrace is how long before its first known home date a film's
 	// genuine copies appear. The earliest country is not always listed.
-	homeReleaseGrace   = 3 * 24 * time.Hour
+	homeReleaseGrace = 3 * 24 * time.Hour
+	// discGrace is the same for discs, which shops send out early.
+	discGrace          = 7 * 24 * time.Hour
 	recentCinemaWindow = 30 * 24 * time.Hour
 	// homeSettled is how long after its home date the film's copies are real
 	// whenever they were posted: TMDB often misses the first country.
@@ -38,8 +40,11 @@ type MoviePublication struct {
 	// DoubtOver tells that DoubtEnds has passed.
 	DoubtOver bool
 	// NeverInCinemas tells that TMDB was asked and knows neither a cinema release
-	// nor a premiere. Nobody films such a film from a screen in its first weeks.
+	// nor a premiere. That can also mean that nobody has entered one.
 	NeverInCinemas bool
+	// OnlyAtHome tells that it knows a home or TV date or a provider instead.
+	// Nobody films such a film from a screen.
+	OnlyAtHome bool
 	// LateSettled tells that the film started long ago and no home date is known.
 	LateSettled bool
 	// DatesUnknown marks a recent film whose release dates have not been
@@ -62,16 +67,16 @@ func MoviePublicationFor(t *core.Title, now time.Time) MoviePublication {
 	if !screening.IsZero() {
 		policy.ScreeningCutoff = screening.Add(-moviePublicationGrace)
 	}
-	// Released can be a limited run or a premiere weeks before the film comes to
-	// cinemas everywhere.
-	start := released
-	for _, date := range []time.Time{screening, firstDate(t, t.CinemaReleased)} {
-		if date.After(start) {
-			start = date
+	// A premiere or a limited run can be weeks before the film comes to cinemas
+	// everywhere, and Released months after it.
+	start := firstDate(t, t.CinemaReleased)
+	if start.IsZero() {
+		if start = released; screening.After(start) {
+			start = screening
 		}
 	}
 	policy.Start = start
-	policy.NeverInCinemas = t.HomeReleaseChecked && !t.TheatricalReleaseKnown && t.CinemaReleased.IsZero()
+	policy.NeverInCinemas = t.HomeReleaseChecked && t.NoCinemaRelease
 	// More than a year after it a home date is a new edition's, and says
 	// nothing about when the film first came home.
 	if !home.IsZero() && (start.IsZero() || !home.After(start.AddDate(1, 0, 0))) {
@@ -88,6 +93,7 @@ func MoviePublicationFor(t *core.Title, now time.Time) MoviePublication {
 			policy.HomeCutoff, home = listed, t.HomeListedAt
 		}
 	}
+	policy.OnlyAtHome = policy.NeverInCinemas && !policy.HomeCutoff.IsZero()
 	switch {
 	case !policy.HomeCutoff.IsZero():
 		policy.DoubtEnds = home.Add(homeSettled)

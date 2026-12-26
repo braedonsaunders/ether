@@ -971,7 +971,7 @@ func (c *Catalog) hydrateFactBatch(ctx context.Context, items []core.Title, idx 
 					items[i].PrimaryReleased = time.Unix(primary, 0).UTC()
 				}
 				items[i].HomeVideoReleased = time.Time{}
-				items[i].TheatricalReleaseKnown = theatrical == "1"
+				items[i].TheatricalReleaseKnown, items[i].NoCinemaRelease = theatrical == "1", theatrical == "0"
 				items[i].CinemaReleased, items[i].HomeListedAt = unixDate(ordinary), unixDate(listed)
 				if homeVideo != 0 {
 					items[i].HomeVideoReleased = time.Unix(homeVideo, 0).UTC()

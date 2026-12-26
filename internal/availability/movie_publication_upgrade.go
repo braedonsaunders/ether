@@ -77,14 +77,19 @@ func pendingMoviesSQL(d store.Dialect, where string) string {
 // been judged, and is closed only when none of them is real.
 const reviewedAgain = "again:"
 
+// judgeAgainSQL marks the openings of the films that follow. One that was judged
+// again already, by an earlier step, stays as it is.
+const judgeAgainSQL = `UPDATE availability_gate SET policy='` + reviewedAgain + `'||policy
+ WHERE closed=0 AND policy NOT LIKE '` + reviewedAgain + `%' AND NOT EXISTS (SELECT 1 FROM availability_gate marked
+ WHERE marked.policy='` + reviewedAgain + `'||availability_gate.policy AND marked.rating_key=availability_gate.rating_key) AND `
+
 // Openings and the home-source flag of 0.4.1 predate the judgement of a film's
 // copies. Have the movies still awaiting home release judged again, each from its
 // saved copies. Each statement takes the arguments of where once.
 func recheckMoviePublication(d store.Dialect, where string) []string {
 	pending := pendingMoviesSQL(d, where)
 	return []string{
-		pending + `UPDATE availability_gate SET policy='` + reviewedAgain + `'||policy
- WHERE closed=0 AND policy NOT LIKE '` + reviewedAgain + `%' AND rating_key IN (SELECT key FROM pending_movies WHERE checked=1)`,
+		pending + judgeAgainSQL + `rating_key IN (SELECT key FROM pending_movies WHERE checked=1)`,
 		pending + `UPDATE availability_releases SET next_check=0 WHERE rating_key IN (SELECT key FROM pending_movies)`,
 	}
 }
