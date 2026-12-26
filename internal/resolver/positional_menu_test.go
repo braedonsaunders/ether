@@ -564,7 +564,9 @@ func runPositionProperty(t *testing.T, mode string, seed uint64) {
 			warm = false
 			event = "removed from the search " + f.ID
 		case 7: // A restart: a new process with an empty search cache.
-			_ = svc.Close()
+			if err := svc.Close(); err != nil {
+				t.Fatalf("the restart lost what wasn't stored yet: %v\n%s", err, strings.Join(log, "\n"))
+			}
 			svc = newService()
 			t.Cleanup(func() { _ = svc.Close() })
 			warm = false
