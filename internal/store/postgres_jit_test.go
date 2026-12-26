@@ -43,3 +43,49 @@ func TestPostgresServerDoesNotCompileItsReads(t *testing.T) {
 		}
 	}
 }
+
+// The steps of an update have the server's own setting, for their transaction only.
+func TestPostgresUpgradeMayCompile(t *testing.T) {
+	db := OpenTest(t)
+	if DialectOf(db) != Postgres {
+		t.Skip("PostgreSQL only")
+	}
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	show := func(q interface {
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	}) (jit string) {
+		t.Helper()
+		if err := q.QueryRowContext(t.Context(), `SHOW jit`).Scan(&jit); err != nil {
+			t.Fatal(err)
+		}
+		return jit
+	}
+	var server string
+	if err := conn.QueryRowContext(t.Context(), `SELECT reset_val FROM pg_settings WHERE name='jit'`).Scan(&server); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(t.Context(), `SET jit = off`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := conn.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := tunePostgresUpgrade(t.Context(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if got := show(tx); got != server || server != "on" {
+		t.Fatalf("a step has %q, the server %q", got, server)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := show(conn); got != "off" {
+		t.Fatalf("after the step: %q", got)
+	}
+}
