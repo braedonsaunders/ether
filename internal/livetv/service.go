@@ -2805,7 +2805,8 @@ func (s *Service) OnNowSample(ctx context.Context, u *core.User, now time.Time, 
 	if limit <= 0 {
 		return nil, nil, nil
 	}
-	return s.onNow(ctx, u, now, now.Add(time.Millisecond), limit, 256, nil)
+	cs, ps, err := s.onNow(ctx, u, now, now.Add(time.Millisecond), limit, 256, nil)
+	return cs, ps, homeReadError(ctx, err)
 }
 
 // OnNowForIDs rehydrates only the channels in a persisted live shelf.

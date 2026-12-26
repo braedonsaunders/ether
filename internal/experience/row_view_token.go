@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/lru"
 )
 
@@ -49,8 +50,8 @@ func (s *RowViewService) rowTokenMAC(data []byte, req frontend.RowViewRequest) [
 }
 
 // newVelaVisit signs a visit. pending marks a visit built while deferred
-// work was unfinished; it is reused until that work settles (epoch).
-func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string, candidates []rowViewCandidate, pending bool, epoch uint64, inputs string) ([]frontend.RowView, error) {
+// work was unfinished; it is reused until that work settles (epoch), but not after retry.
+func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string, candidates []rowViewCandidate, pending bool, retry time.Time, epoch uint64, inputs string) ([]frontend.RowView, error) {
 	now := s.o.Now()
 	expires := now.Add(s.o.TTL).UnixMilli()
 	manifestExpiry := expires
@@ -97,7 +98,7 @@ func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string,
 		views = append(views, frontend.RowView{ExpiresAt: time.UnixMilli(row.expires), ID: row.ref.Snapshot, Key: snap.Row.ID, Title: snap.Row.Title, Kind: snap.Row.Kind, Purpose: snap.Row.Purpose, Layout: snap.Row.Layout, Rank: snap.Row.Rank})
 	}
 	if len(views) > 0 {
-		s.velaManifests.Add(scope, velaVisitManifest{views, manifestExpiry, pending, epoch, manifestRevision, inputs})
+		s.velaManifests.Add(scope, velaVisitManifest{views, manifestExpiry, pending, retry, epoch, manifestRevision, inputs})
 	} else {
 		s.velaManifests.Remove(scope)
 	}
@@ -108,6 +109,7 @@ type velaVisitManifest struct {
 	views    []frontend.RowView
 	expires  int64
 	pending  bool
+	retry    time.Time
 	epoch    uint64
 	revision string
 	inputs   string
@@ -119,7 +121,7 @@ func (s *RowViewService) cachedVelaVisit(scope string) (velaVisitManifest, bool)
 	defer s.visitMu.Unlock()
 	if s.velaManifests != nil {
 		if entry, ok := s.velaManifests.Get(scope); ok && entry.expires > s.o.Now().UnixMilli() &&
-			(!entry.pending || entry.epoch == frontend.HomeWorkEpoch()) {
+			(!entry.pending || entry.epoch == frontend.HomeWorkEpoch() && responseexpiry.Valid(entry.retry, s.o.Now())) {
 			for _, view := range entry.views {
 				if !s.velaRows.Contains(view.ID) {
 					return velaVisitManifest{}, false

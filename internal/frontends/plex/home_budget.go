@@ -176,8 +176,28 @@ func pluginPageError(ctx context.Context, err error, rows int) error {
 // homeRowLeftOut marks a screen that lacks a row. Nobody keeps it, or only the
 // server and for so long. A refresh behind a stored screen never takes its place.
 func homeRowLeftOut(ctx context.Context, keep time.Duration) {
-	frontend.ReportHomeWorkPending(ctx)
 	responseexpiry.From(ctx).MarkUnread()
+	homeLacksRow(ctx, keep, frontend.ReportHomeWorkPending)
+}
+
+// homeRowFailed is homeRowLeftOut for a row whose source has failed. Asking it again and
+// again would only keep the rows that are there from the person: the screen goes out
+// without it, and the next one asks once more.
+func homeRowFailed(ctx context.Context, keep time.Duration) {
+	homeLacksRow(ctx, keep, frontend.ReportHomeWorkLater)
+}
+
+// homeSourceFailed marks a screen that lacks the rows of a source for this error.
+func homeSourceFailed(ctx context.Context, err error) {
+	if frontend.SourceLate(err) {
+		homeRowLeftOut(ctx, homeFailedRowRetry)
+	} else {
+		homeRowFailed(ctx, homeFailedRowRetry)
+	}
+}
+
+func homeLacksRow(ctx context.Context, keep time.Duration, report func(context.Context)) {
+	report(ctx)
 	until := responseexpiry.Never
 	if keep > 0 && ctx.Value(homeRefreshKey{}) == nil {
 		until = time.Now().Add(keep)

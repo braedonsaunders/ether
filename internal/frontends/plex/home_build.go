@@ -284,6 +284,13 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 	}
 	var work, outdated *homeWork // the first rows of outdated are not for this request
 	var short *homeWork          // done, but some of its rows were not ready
+	var lateSince time.Time      // since when only late rows are waited for
+	var lacks []string           // what they are
+	defer func() {
+		if !lateSince.IsZero() {
+			s.log.Info("Plex Home waited for rows that were not ready", "route", shape.route, "waited", time.Since(lateSince).Round(time.Millisecond), "for", strings.Join(lacks, ", "), "came", short == nil)
+		}
+	}()
 	over, pause := due == nil, homeRowsPause
 	for {
 		work = s.homeWork(r, shape, rev, hard)
@@ -408,6 +415,10 @@ func (s *Server) serveHomeBuild(w http.ResponseWriter, r *http.Request, shape ho
 				// What is ready near the end must not wait until it is over.
 				pause = max(homeRowsPause, min(pause, time.Until(dueAt)/8))
 			}
+			if lateSince.IsZero() {
+				lateSince = time.Now()
+			}
+			lacks = work.b.lacks
 			if homeRowsReady(ctx, work, pause, due) {
 				pause *= 2
 				continue
@@ -933,6 +944,7 @@ func (s *Server) homePass(ctx context.Context, entry homeEntry, rev frontend.Hom
 	b.partial = b.partial || cut || expiry.Unread()
 	work.b, work.versionErr = b, pr.versionErr
 	work.unread = expiry.Unread() || b.outcome == homeFailed
+	work.b.lacks = append(work.b.lacks, expiry.UnreadBy()...)
 	if b.err != nil {
 		return
 	}

@@ -251,3 +251,58 @@ func TestPluginLibraryPageStopsOnlyForRights(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// A Live TV source that has failed is not waited for: the first Home goes out at once with
+// all the other rows, says that it isn't whole, and is whole once the source works again.
+// One that is slow or still at work is waited for as before.
+func TestFirstHomeDoesNotWaitForAFailedSource(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		waits bool
+	}{
+		{errors.New("cannot unmarshal number"), false},
+		{fmt.Errorf("guide: %w", frontend.ErrPreparing), true},
+		{fmt.Errorf("guide: %w", context.DeadlineExceeded), true},
+	} {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(func(d *testServerDeps) {
+					d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
+						return experience.HomeRevision{}, nil
+					}}
+				})
+				defer f.srv.Close()
+				f.srv.mutateHost(func(host *frontend.Host) { host.Now = time.Now }) // one clock, as in a server
+				live := &brokenLiveHome{err: tc.err}
+				f.srv.setLiveTV(live)
+				f.srv.setTestSubscription(true)
+				open := func() (rows, liveRows int, partial bool, took time.Duration) {
+					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+					defer cancel()
+					ctx = withRequest(ctx, &Request{User: &ownerUser, Format: model.JSON, Product: "Plex Web", Platform: "Chrome"})
+					w, start := httptest.NewRecorder(), time.Now()
+					f.srv.homeHubs(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted?count=12", nil), true)
+					page := decodeShelfContainer(t, w.Body.Bytes())
+					for _, row := range page.Hub {
+						if frontend.IsLiveHomeSource(row.HubIdentifier) {
+							liveRows++
+						}
+					}
+					return len(page.Hub), liveRows, w.Header().Get("X-Ether-Home-Partial") != "" && w.Header().Get("Cache-Control") == "no-store", time.Since(start)
+				}
+				rows, liveRows, partial, took := open()
+				if rows == 0 || liveRows != 0 || !partial || (took > 0) != tc.waits {
+					t.Errorf("first: %d rows, %d of Live TV, says that it isn't whole %t, after %s", rows, liveRows, partial, took)
+				}
+				if _, _, partial, took := open(); !partial || took > 0 {
+					t.Errorf("again at once: says that it isn't whole %t, after %s", partial, took)
+				}
+				live.err = nil
+				time.Sleep(homeFailedRowRetry + time.Second)
+				if again, liveRows, partial, _ := open(); again <= rows || liveRows == 0 || partial {
+					t.Errorf("once it works again: %d rows, %d of Live TV, says that it isn't whole %t", again, liveRows, partial)
+				}
+			})
+		})
+	}
+}

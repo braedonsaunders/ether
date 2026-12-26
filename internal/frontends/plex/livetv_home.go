@@ -34,7 +34,7 @@ func (s *Server) liveHomeRows(r *http.Request, limit int) ([]model.Hub, error) {
 		}
 		if err != nil {
 			s.log.Warn("Live TV Home rows", "err", err)
-			homeRowLeftOut(r.Context(), homeFailedRowRetry)
+			homeSourceFailed(r.Context(), err)
 		}
 		for _, kind := range kinds {
 			row := rows[kind]
