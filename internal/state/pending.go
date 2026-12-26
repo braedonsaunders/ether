@@ -1,11 +1,15 @@
 package state
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
+	"math"
+	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -20,6 +24,20 @@ const pendingCapacity = 4096
 
 // pendingDiskRetry is how often a write is tried again that the disk refused.
 const pendingDiskRetry = 5 * time.Second
+
+const (
+	// pendingTurn is how long a write may take once it has the writer. It is there
+	// for a disk that never answers. While it waits for the writer it keeps its
+	// place in the line, however long that is: it used to have a quarter of a second
+	// for both together, and beside a sync on a slow disk no attempt could end. What
+	// people had watched and rated stayed in memory for twelve minutes.
+	pendingTurn = 30 * time.Second
+	// pendingTogether is how many entries that waited are written in one transaction.
+	pendingTogether = 50
+	// pendingStands is how long the worker stands in the line before others hand it
+	// their marks at once: they would wait behind it.
+	pendingStands = 100 * time.Millisecond
+)
 
 type pendingWrite struct {
 	progress progressWrite
@@ -48,14 +66,25 @@ type pendingWrites struct {
 	wake    chan struct{}
 	stop    chan struct{}
 	done    chan struct{}
+	attempt context.Context // of all attempts; ends when close gives up
+	giveUp  context.CancelFunc
+	stands  atomic.Int64 // since when the worker waits for the writer, 0 if it doesn't
+	limit   time.Duration
 	s       *State
 }
 
 func newPendingWrites(s *State) *pendingWrites {
+	p := idlePendingWrites(s)
+	go p.run()
+	return p
+}
+
+func idlePendingWrites(s *State) *pendingWrites {
 	// Pending revisions may be embedded in durable row views. Start each
 	// queue with a fresh sequence range so a crash cannot revive an old one.
 	p := &pendingWrites{s: s, seq: uint64(time.Now().UnixNano()), entries: make(map[progressKey]pendingWrite), wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
-	go p.run()
+	p.limit = pendingTurn
+	p.attempt, p.giveUp = context.WithCancel(context.Background())
 	return p
 }
 func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
@@ -242,6 +271,95 @@ func (p *pendingWrites) next() (progressKey, pendingWrite, bool) {
 	}
 	return key, w, found
 }
+
+// standsInLine reports that the worker has been waiting for the writer for a while.
+func (p *pendingWrites) standsInLine() bool {
+	since := p.stands.Load()
+	return since != 0 && time.Since(time.Unix(0, since)) >= pendingStands
+}
+
+// oldest returns the entries that waited longest and can be written together: the
+// first and, if it is a change of what is watched, those after it that are too.
+func (p *pendingWrites) oldest(n int) (keys []progressKey, writes []pendingWrite) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k := range p.entries {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b progressKey) int { return cmp.Compare(p.entries[a].seq, p.entries[b].seq) })
+	for i, k := range keys {
+		w := p.entries[k]
+		if i == n || i > 0 && w.run != nil {
+			return keys[:i], writes
+		}
+		writes = append(writes, w)
+		if w.run != nil {
+			return keys[:1], writes
+		}
+	}
+	return keys, writes
+}
+
+// turn is the context of one attempt: it waits for the writer as long as that
+// takes and has pendingTurn from then on.
+func (p *pendingWrites) turn(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(store.WithSQLiteWriterTurn(ctx))
+	limit := time.AfterFunc(math.MaxInt64, func() { cancel(context.DeadlineExceeded) })
+	p.stands.Store(time.Now().UnixNano())
+	return context.WithValue(ctx, watchWriteBeganKey{}, func() bool {
+			p.stands.Store(0)
+			return limit.Reset(p.limit)
+		}), func() {
+			p.stands.Store(0)
+			limit.Stop()
+			cancel(nil)
+		}
+}
+
+// applyTogether writes changes of what is watched in one transaction and takes them
+// off the queue. It returns how many are written, and the error of the one after them.
+func (p *pendingWrites) applyTogether(ctx context.Context, keys []progressKey, writes []pendingWrite) (written int, err error) {
+	s := p.s
+	if err := s.lockWrites(ctx); err != nil {
+		return 0, err
+	}
+	var events []Event
+	defer func() {
+		s.unlockWrites()
+		if written > 0 {
+			s.publishWatchEvents(ctx, events, false)
+		}
+	}()
+	// The first of them stands for all in the accounts of who wrote.
+	tx, err := s.db.BeginTx(writes[0].progress.attribution.WithContext(ctx), nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	watchWriteBegan(ctx)
+	grouped := context.WithValue(ctx, watchGroupKey{}, &watchGroup{tx})
+	done := 0
+	for i, k := range keys {
+		var applied []Event
+		if applied, err = s.applyWatchChainLocked(grouped, k, writes[i].progress, true); err != nil {
+			break
+		}
+		events = append(events, applied...)
+		done++
+	}
+	if done == 0 {
+		return 0, err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return 0, commitErr
+	}
+	s.gen.Add(1) // somebody may have read between a part of it and the commit
+	for i := range done {
+		p.acknowledge(keys[i], writes[i])
+	}
+	return done, err
+}
+
 func (p *pendingWrites) apply(ctx context.Context, k progressKey, w pendingWrite) error {
 	var err error
 	if w.run != nil {
@@ -295,8 +413,8 @@ func (p *pendingWrites) acknowledge(k progressKey, applied pendingWrite) {
 func (p *pendingWrites) run() {
 	defer close(p.done)
 	for {
-		k, w, ok := p.next()
-		if !ok {
+		keys, writes := p.oldest(pendingTogether)
+		if len(keys) == 0 {
 			// Nothing waits any more: a mark written directly took the last one along.
 			p.setDiskRefuses(nil)
 			select {
@@ -306,14 +424,26 @@ func (p *pendingWrites) run() {
 				continue
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		err := p.apply(ctx, k, w)
+		ctx, cancel := p.turn(p.attempt)
+		var err error
+		written := 0
+		if writes[0].run == nil {
+			written, err = p.applyTogether(ctx, keys, writes)
+		} else if err = p.apply(ctx, keys[0], writes[0]); err == nil {
+			p.acknowledge(keys[0], writes[0])
+		}
+		if errors.Is(context.Cause(ctx), context.DeadlineExceeded) && err != nil {
+			err = context.DeadlineExceeded // it had the writer and did not end
+		}
 		cancel()
 		if err == nil {
 			p.setDiskRefuses(nil)
-			p.acknowledge(k, w)
 			continue
 		}
+		if p.attempt.Err() != nil {
+			return // close gave up
+		}
+		k, w := keys[written], writes[written]
 		retry := 100 * time.Millisecond
 		held := store.IsDiskFailure(err)
 		if held {
@@ -369,6 +499,8 @@ func (p *pendingWrites) close(ctx context.Context) error {
 		select {
 		case <-p.done:
 		case <-ctx.Done():
+			p.giveUp()
+			<-p.done // the database may be closed next
 			p.s.log.Warn("state: pending watch writes could not be flushed", "err", ctx.Err())
 			return ctx.Err()
 		}

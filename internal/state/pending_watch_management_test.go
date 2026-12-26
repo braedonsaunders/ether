@@ -54,8 +54,7 @@ func pendingWatchManagementFixture(t *testing.T) (context.Context, *State, func(
 		t.Skip("standalone SQLite pending watch writes")
 	}
 	s := New(db, Options{})
-	pending := &pendingWrites{s: s, entries: make(map[progressKey]pendingWrite),
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	pending := idlePendingWrites(s)
 	s.pending = pending
 	start := sync.OnceFunc(func() { go pending.run() })
 	t.Cleanup(func() {

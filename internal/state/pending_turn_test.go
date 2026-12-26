@@ -1,0 +1,134 @@
+package state
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+func pendingFixture(t *testing.T) (*State, *sql.DB) {
+	t.Helper()
+	db, err := store.OpenPath(t.Context(), filepath.Join(t.TempDir(), "watch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return New(db, Options{PendingSQLite: true}), db
+}
+
+// Beside a sync on a slow disk the writer is held again and again, and a save itself
+// takes its time. The queue keeps its place in the line and nothing of it is thrown
+// away; what waited is written together, and a mark that comes meanwhile is
+// answered at once.
+func TestQueueKeepsItsPlaceBesideASync(t *testing.T) {
+	ctx := t.Context()
+	s, db := pendingFixture(t)
+	defer s.Close(context.WithoutCancel(ctx))
+	attempts := map[*sql.Tx]int{}
+	s.SetJournalGate(func(attempt context.Context, tx *sql.Tx, _ int64) (int64, bool, error) {
+		attempts[tx]++
+		if len(attempts) == 1 {
+			time.Sleep(400 * time.Millisecond) // longer than an attempt used to have for all
+		}
+		return 0, false, attempt.Err()
+	})
+	sync, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sync.Rollback()
+	films := []core.RatingKey{core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)}
+	for _, film := range films {
+		if err := s.Progress(ctx, 1, film, 20*time.Minute, time.Hour, "stopped"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for !s.pending.standsInLine() {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if !s.pending.standsInLine() {
+		t.Error("the worker has left the line")
+	}
+	seen := core.MovieKey(4)
+	if err := s.ScrobbleTree(ctx, 1, seen, []core.RatingKey{seen}, true); err != nil {
+		t.Fatal(err)
+	}
+	if !s.pending.has(progressKey{user: 1, key: seen}) {
+		t.Error("a mark waited for the writer behind the worker")
+	}
+	if err := sync.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	<-s.WatchWritesIdle()
+	// The first turn was asked for with the entries there were then.
+	if len(attempts) > 2 {
+		t.Errorf("%d transactions for %d entries that waited together", len(attempts), len(films)+1)
+	}
+	var stored, watched int
+	if err := db.QueryRow(`SELECT COALESCE(SUM(view_offset_ns>0),0),COALESCE(SUM(view_count),0) FROM state_watch WHERE user_id=1`).Scan(&stored, &watched); err != nil || stored != 3 || watched != 1 {
+		t.Fatalf("%d positions and %d marks stored, %v", stored, watched, err)
+	}
+}
+
+// One entry that cannot be written doesn't take the others with it.
+func TestEntriesWrittenTogetherFailAlone(t *testing.T) {
+	ctx := t.Context()
+	s, db := pendingFixture(t)
+	defer s.Close(context.WithoutCancel(ctx))
+	refused := errors.New("not this viewer")
+	s.SetJournalGate(func(_ context.Context, _ *sql.Tx, user int64) (int64, bool, error) {
+		if user == 2 {
+			return 0, false, refused
+		}
+		return 0, false, nil
+	})
+	sync, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for user := int64(1); user <= 3; user++ {
+		if err := s.Progress(ctx, user, core.MovieKey(1), 20*time.Minute, time.Hour, "stopped"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := sync.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	<-s.WatchWritesIdle()
+	var users string
+	if err := db.QueryRow(`SELECT group_concat(user_id) FROM (SELECT user_id FROM state_watch ORDER BY user_id)`).Scan(&users); err != nil || users != "1,3" {
+		t.Fatalf("stored for viewers %q, %v", users, err)
+	}
+}
+
+// A server that stops does not wait for ever for a writer somebody holds, and the
+// worker is gone when it closes the database.
+func TestQueueGivesUpItsPlaceWhenTheServerStops(t *testing.T) {
+	ctx := t.Context()
+	s, db := pendingFixture(t)
+	sync, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sync.Rollback()
+	if err := s.Progress(ctx, 1, core.MovieKey(1), 20*time.Minute, time.Hour, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	stop, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := s.pending.close(stop); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("close: %v", err)
+	}
+	select {
+	case <-s.pending.done:
+	default:
+		t.Fatal("the worker still waits for the database")
+	}
+}

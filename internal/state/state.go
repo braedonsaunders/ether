@@ -1236,12 +1236,11 @@ func (s *State) lockWrites(ctx context.Context) error {
 func (s *State) unlockWrites() { <-s.wmu }
 
 func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKey, now time.Time, fn func(cur *row, now time.Time) (bool, bool, []Event)) ([]Event, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, commit, rollback, err := s.beginWatchTx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	watchWriteBegan(ctx)
+	defer rollback()
 	if s.requireViewer {
 		query := `SELECT id FROM auth_users WHERE id=?`
 		if store.DialectOf(s.db) == store.Postgres {
@@ -1314,7 +1313,44 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 	if err := s.journalEvents(ctx, tx, events, false); err != nil {
 		return nil, err
 	}
-	return events, tx.Commit()
+	return events, commit()
+}
+
+// watchGroup is the transaction in which the queue's worker writes several entries
+// that waited together.
+type watchGroup struct{ tx *sql.Tx }
+
+type watchGroupKey struct{}
+
+// beginWatchTx begins a transaction for one change, or a part of the group's that
+// can be undone by itself.
+func (s *State) beginWatchTx(ctx context.Context) (tx *sql.Tx, commit func() error, rollback func(), err error) {
+	group, _ := ctx.Value(watchGroupKey{}).(*watchGroup)
+	if group == nil {
+		if tx, err = s.db.BeginTx(ctx, nil); err != nil {
+			return nil, nil, nil, err
+		}
+		watchWriteBegan(ctx)
+		return tx, tx.Commit, func() { _ = tx.Rollback() }, nil
+	}
+	if _, err := group.tx.ExecContext(ctx, `SAVEPOINT watch_entry`); err != nil {
+		return nil, nil, nil, err
+	}
+	ended := false
+	release := func(ctx context.Context) error {
+		ended = true
+		_, err := group.tx.ExecContext(ctx, `RELEASE watch_entry`)
+		return err
+	}
+	return group.tx, func() error { return release(ctx) }, func() {
+		if ended {
+			return
+		}
+		undo := context.WithoutCancel(ctx)
+		if _, err := group.tx.ExecContext(undo, `ROLLBACK TO watch_entry`); err == nil {
+			_ = release(undo)
+		}
+	}, nil
 }
 
 func loadTx(ctx context.Context, tx *sql.Tx, userID int64, key core.RatingKey) (row, error) {

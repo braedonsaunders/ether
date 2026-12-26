@@ -229,6 +229,9 @@ func (s *State) writeOrQueue(ctx context.Context, n int, write func(context.Cont
 	if s.pending == nil || !s.pending.room(n) {
 		return write(ctx)
 	}
+	if s.pending.standsInLine() {
+		return queue() // the worker waits for the writer already
+	}
 	wait, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	timer := time.AfterFunc(watchWriterPatience, func() { cancel(errWatchWriterBusy) })

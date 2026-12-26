@@ -20,6 +20,7 @@ func TestPendingScrobbleRetriesExpiredTransaction(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	s.pending.limit = 250 * time.Millisecond
 	firstAttempt := true
 	s.SetJournalGate(func(ctx context.Context, tx *sql.Tx, _ int64) (int64, bool, error) {
 		if firstAttempt {

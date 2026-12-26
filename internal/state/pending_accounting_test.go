@@ -24,6 +24,7 @@ func TestPendingProgressAccountingSurvivesCancellationAndRetry(t *testing.T) {
 	}
 	defer db.Close()
 	s := New(db, Options{PendingSQLite: true})
+	s.pending.limit = 250 * time.Millisecond // of an attempt that has the writer
 	defer func() {
 		if err := s.Close(context.Background()); err != nil {
 			t.Error(err)
@@ -46,9 +47,7 @@ func TestPendingProgressAccountingSurvivesCancellationAndRetry(t *testing.T) {
 		if attempt.Value(requestValueKey{}) != nil || attempt.Err() != nil {
 			t.Error("worker inherited request values or cancellation")
 		}
-		if deadline, ok := attempt.Deadline(); !ok || time.Until(deadline) > 250*time.Millisecond {
-			t.Error("worker lost its attempt deadline")
-		} else if attempts == 1 {
+		if attempts == 1 {
 			// The watch transaction already holds the store's writer gate.
 			// A second writer with the same attempt context and accounting
 			// queues behind it until the attempt expires.
@@ -56,8 +55,8 @@ func TestPendingProgressAccountingSurvivesCancellationAndRetry(t *testing.T) {
 			if err == nil {
 				_ = contender.Rollback()
 			}
-			if !errors.Is(err, store.ErrWriteGateBusy) || !errors.Is(err, context.DeadlineExceeded) {
-				t.Errorf("competing writer did not reach its deadline at the store gate: %v", err)
+			if !errors.Is(err, context.Canceled) || !errors.Is(context.Cause(attempt), context.DeadlineExceeded) {
+				t.Errorf("the attempt did not end when its time was up: %v, %v", err, context.Cause(attempt))
 			}
 			if stats.WaitTimes().WriterGate <= 0 {
 				t.Error("competing writer did not wait in the store's writer queue")
