@@ -182,8 +182,9 @@ func (s *Service) splitUniformShows(ctx context.Context, v *core.User, keys []co
 			if title.ContentRating == "" {
 				title.ContentRating = parent.ContentRating
 			}
-			if told.OwnKeywords && contentrating.EffectiveEnforcement(parent.EnforcementRating, title.ContentRating, false, nil) == "" {
-				// Without any level the keywords say whether it is for adults.
+			if told.OwnKeywords && contentrating.EffectiveEnforcement("", title.ContentRating, false, nil) == "" {
+				// Its rating tells no level, so its keywords can say that it is
+				// for adults.
 				delete(varieties, show)
 				break
 			}

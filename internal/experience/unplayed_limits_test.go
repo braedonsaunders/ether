@@ -85,6 +85,8 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 		{"genre", core.Title{ContentRating: "TV-PG", Genres: []string{"Horror"}}, plain},
 		{"genre of an episode", core.Title{ContentRating: "TV-PG"}, []core.Title{{Genres: []string{"Horror"}}, {}}},
 		{"genres copied from the show", core.Title{ContentRating: "TV-PG", Genres: []string{"Drama", "War"}}, []core.Title{{Genres: []string{"Drama", "War"}}, {Genres: []string{"Drama"}}}},
+		{"blocked genre, copied", core.Title{ContentRating: "TV-PG", Genres: []string{"Horror"}}, []core.Title{{Genres: []string{"Horror"}}, {Genres: []string{"Horror"}}}},
+		{"unknown rating beside a level", core.Title{ContentRating: "TV-PG", EnforcementRating: "PG"}, []core.Title{{ContentRating: "??", EnforcementRating: "PG", Keywords: []string{"softcore"}}, {}}},
 		{"own genres, rated", core.Title{ContentRating: "TV-PG", Genres: []string{"Horror"}}, []core.Title{{Genres: []string{"Drama"}}, {Genres: []string{"Drama"}}}},
 		{"own keywords, rated", core.Title{ContentRating: "TV-PG"}, []core.Title{{Keywords: []string{"softcore"}}, {Keywords: []string{"zombie"}}}},
 		{"own clean keywords, unrated", core.Title{Keywords: []string{"softcore"}}, []core.Title{{Keywords: []string{"family"}}, {}}},
@@ -114,12 +116,12 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 			}
 		}
 	}
-	for name, key := range map[string]core.RatingKey{"tag of the show": numbers["tag of the show"], "tag of an episode": core.EpisodeKey(20, 1, 1)} {
+	for name, key := range map[string]core.RatingKey{"tag of the show": numbers["tag of the show"], "tag of an episode": core.EpisodeKey(22, 1, 1)} {
 		if _, err := db.ExecContext(ctx, `INSERT INTO catalog_owner_tags(key,tag) VALUES(?,'hidden')`, key); err != nil {
 			t.Fatal(name, err)
 		}
 	}
-	if numbers["tag of an episode"] != core.ShowKey(20) {
+	if numbers["tag of an episode"] != core.ShowKey(22) {
 		t.Fatal("the tagged episode belongs to another show")
 	}
 	c.MetadataSources().Register(dvdOrder{})
@@ -209,7 +211,7 @@ func TestUnplayedCountsOfAViewerWithLimitsMatchTheListedEpisodes(t *testing.T) {
 		if len(want) == 0 && tc.name != "tag wanted" && tc.name != "label wanted" {
 			t.Errorf("%s: no badge at all, the case says nothing", tc.name)
 		}
-		if read > 9 {
+		if read > 12 { // of 25
 			t.Errorf("%s: read the episodes of %d shows, want only those that can't be told", tc.name, read)
 		}
 	}
