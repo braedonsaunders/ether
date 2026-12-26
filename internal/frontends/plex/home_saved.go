@@ -18,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 // The finished Home of a viewer's app is saved, so that the first one after a start is
@@ -58,6 +59,13 @@ type savedHome struct {
 	Warm        frontend.RatingKey `json:"warm,omitempty"`
 	Section     int                `json:"section,omitempty"`
 	Shows       savedHomeShows     `json:"shows"`
+	// Titles is what the database counted of all titles when the page of a viewer with
+	// limits was begun, at Since.
+	Titles string    `json:"counted,omitempty"`
+	Since  time.Time `json:"since,omitzero"`
+	// Held are the titles on it with a rating from Plex above the limit that didn't count
+	// then. It can begin to at any time, and nothing tells of that.
+	Held []frontend.RatingKey `json:"held,omitempty"`
 }
 
 type savedImpression struct {
@@ -114,6 +122,43 @@ func (s *Server) savedHomeInputs(ctx context.Context, pr *Request) (rights, layo
 	return hex.EncodeToString(sum.Sum(nil)), layout
 }
 
+// savedHomeTitles is Host.SavedPageTitles, or empty when that can't be told.
+func (s *Server) savedHomeTitles(ctx context.Context) string {
+	source := s.getHost().SavedPageTitles
+	if source == nil {
+		return ""
+	}
+	name, err := source(ctx)
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
+// titlesAsSaved reports that no title on a saved page can have become one that its viewer
+// may not see: nothing about any title has changed that could do that, and Plex has rated
+// none of these since. It takes a few reads, and to ask for each title some hundred.
+func (s *Server) titlesAsSaved(ctx context.Context, pr *Request, saved *savedHome) bool {
+	if saved.Titles == "" || saved.Since.IsZero() || !responseexpiry.Valid(saved.Until, s.now()) || saved.Titles != s.savedHomeTitles(ctx) {
+		return false
+	}
+	if pr.User.MaxContentRating == "" {
+		return true
+	}
+	since := s.getHost().PlexRatedSince
+	if since == nil {
+		return false
+	}
+	if rated, err := since(ctx, saved.Since, saved.Shows.Titles); err != nil || rated {
+		return false
+	}
+	if len(saved.Held) == 0 {
+		return true
+	}
+	allowed, err := s.allowedHomeTitles(ctx, pr, saved.Held)
+	return err == nil && !slices.ContainsFunc(saved.Held, func(key frontend.RatingKey) bool { return !allowed[key] })
+}
+
 func savesHome(route string) bool { return route == "hubs" || route == "hubs/promoted" }
 
 func savedHomeConfig(key string) string { return key + "\n" }
@@ -147,9 +192,20 @@ func (s *Server) saveHome(e *homeEntry) {
 func (s *Server) writeSavedHome(e *homeEntry) {
 	c := s.homeCache()
 	c.mu.Lock()
-	viewer := e.pr.User.ID
+	user := *e.pr.User
 	c.mu.Unlock()
-	saved := savedHome{Version: savedHomeVersion, Hard: e.hard.authorization, Own: e.hard.own, Rights: e.savedRights, Layout: e.savedLayout, LayoutRows: e.layoutRows, KindItems: e.pluginItems,
+	viewer, titles := user.ID, e.savedTitles
+	var held []frontend.RatingKey
+	if titles != "" && user.MaxContentRating != "" {
+		var err error = frontend.ErrNotAvailable
+		if holds := s.getHost().PlexHolds; holds != nil {
+			held, err = holds(context.WithoutCancel(s.ctx), e.shows.titles, user.MaxContentRating)
+		}
+		if err != nil {
+			titles = ""
+		}
+	}
+	saved := savedHome{Version: savedHomeVersion, Hard: e.hard.authorization, Own: e.hard.own, Rights: e.savedRights, Layout: e.savedLayout, LayoutRows: e.layoutRows, KindItems: e.pluginItems, Titles: titles, Since: e.savedSince, Held: held,
 		Body: string(e.body), Offset: e.offset, Total: e.total, BuiltAt: e.builtAt, Until: e.until, Rows: e.rows, Warm: e.warm, Section: e.section,
 		Shows: savedHomeShows{Titles: e.shows.titles, Collections: e.shows.collections, Cards: e.shows.cards, Named: e.shows.named,
 			LiveRows: e.shows.liveRows, Stored: e.shows.stored, Playable: e.shows.playable, UpNext: e.shows.upNext, Unknown: e.shows.unknown}}
@@ -241,15 +297,19 @@ func (s *Server) savedHomeEntry(r *http.Request, pr *Request, shape homeShape, n
 	body := []byte(saved.Body)
 	hard := homeStamp{authorization: savedHomeStamp(saved.Hard, now.authorization, layout == saved.Layout), own: now.own, rights: now.rights, access: now.access,
 		recommendations: now.recommendations, sectionCatalogue: now.sectionCatalogue, kindSync: now.kindSync}
-	if now.titles != "" {
-		hard.titles = "saved" // every title is asked for again
+	if hard.titles = now.titles; now.titles != "" {
+		same := s.titlesAsSaved(ctx, pr, &saved)
+		if !same {
+			hard.titles = "saved" // every title is asked for again
+		}
+		s.log.InfoContext(ctx, "the Plex Home of before the start, for a viewer with limits", "titles", len(saved.Shows.Titles), "unchanged", same)
 	}
 	if slices.Contains(changedHomeInputs(hard, now, false), "setting limits") {
 		hard.access = "saved" // likewise
 	}
 	e := &homeEntry{key: shape.key, route: shape.route, build: shape.build, hard: hard, saved: true, opened: &homeOpened{layout: layout != saved.Layout}, layoutRows: saved.LayoutRows, body: body, gz: gzipBody(body), offset: saved.Offset, total: saved.Total,
 		builtAt: saved.BuiltAt, usedAt: time.Now(), until: saved.Until, outcome: homeComplete, pluginItems: saved.KindItems, rows: saved.Rows, warm: saved.Warm, section: saved.Section,
-		scope: frontend.SectionHubScopeFrom(ctx), smallHost: frontend.SmallHostHomeRead(ctx), savedRights: saved.Rights, savedLayout: saved.Layout,
+		scope: frontend.SectionHubScopeFrom(ctx), smallHost: frontend.SmallHostHomeRead(ctx), savedRights: saved.Rights, savedLayout: saved.Layout, savedTitles: saved.Titles, savedSince: saved.Since,
 		shows: homeShows{titles: saved.Shows.Titles, collections: saved.Shows.Collections, cards: saved.Shows.Cards, named: saved.Shows.Named,
 			liveRows: saved.Shows.LiveRows, stored: saved.Shows.Stored, playable: saved.Shows.Playable, upNext: saved.Shows.UpNext, unknown: saved.Shows.Unknown, collected: true}}
 	for _, row := range saved.Impressions {

@@ -322,7 +322,7 @@ const (
 // the last ones stay, checked like every other row: one episode behind is better than a
 // row that is missing.
 func (s *Server) shownNow(r *http.Request, pr *Request, e *homeEntry, now homeStamp) *homeEntry {
-	limited := now.titles != "" || e.hard.moved(now)
+	limited := now.titles != "" && !e.saved || e.hard.moved(now)
 	whole := homeCutAfter
 	if end, ok := r.Context().Deadline(); ok {
 		whole = homeWholeWithin(time.Until(end))

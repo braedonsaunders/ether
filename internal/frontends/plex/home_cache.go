@@ -124,6 +124,8 @@ type homeEntry struct {
 	saved       bool        // it is from before the start (home_saved.go)
 	opened      *homeOpened // of a saved one: how it was shown since the start
 	savedRights string      // the settings, libraries and limits it was built with
+	savedTitles string      // for a viewer with limits: what the database counted then (savedHomeTitles)
+	savedSince  time.Time   // since when that holds
 	savedLayout string
 	layoutRows  map[string]string // what the layout had for each row (frontend.Host.ShownRows)
 }

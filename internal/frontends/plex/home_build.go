@@ -126,7 +126,7 @@ func (e *homeEntry) use(ctx context.Context, now homeStamp, clock time.Time) (us
 		return homeUse{asIs: true, renew: age >= homeRefreshAfter}, ""
 	}
 	titles := e.hard.moved(now)
-	loss := now.titles == "" && (e.saved || changedAny(changed, lossHomeInputs))
+	loss := (now.titles == "" || e.saved && !titles) && (e.saved || changedAny(changed, lossHomeInputs))
 	switch {
 	case e.hard.rights != now.rights || changedAny(changed, strictHomeInputs):
 		return use, "rights"
@@ -1081,6 +1081,10 @@ func (s *Server) homePass(ctx context.Context, entry homeEntry, rev frontend.Hom
 	if savesHome(entry.route) {
 		// Read before the build: what changes from now on is not what it was built with.
 		entry.savedRights, entry.savedLayout = s.savedHomeInputs(reqmemo.With(reqmemo.Detach(ctx)), pr)
+		if entry.hard.titles != "" {
+			entry.savedSince = s.now()
+			entry.savedTitles = s.savedHomeTitles(ctx)
+		}
 	}
 	buildCtx, expiry, cacheable := s.getHost().TrackBrowseExpiry(withSectionHubGateRevision(ctx, rev))
 	r := entry.tmpl.WithContext(buildCtx)

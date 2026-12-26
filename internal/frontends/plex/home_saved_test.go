@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -59,6 +60,17 @@ func packHome(t *testing.T, saved savedHome) []byte {
 	return []byte(base64.StdEncoding.EncodeToString(packed.Bytes()))
 }
 
+// askedCatalog counts the titles that a viewer with limits is judged by.
+type askedCatalog struct {
+	batchCatalog
+	asked *atomic.Int64
+}
+
+func (c askedCatalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	c.asked.Add(int64(len(keys)))
+	return c.batchCatalog.CachedGetMany(ctx, keys)
+}
+
 // The first Home after a start is the finished one of before. Everything that can have
 // changed while the server was off is asked for first: nobody sees a title that they may
 // not see now, not even once.
@@ -78,6 +90,8 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 		rights, layout string
 		rows           map[string]string // what the layout has for each
 		age            time.Duration
+		plexRated      bool // Plex has rated a title since
+		unseen         bool // nothing counts what has changed
 	}
 	franchise := core.CollectionKey(8092)
 	for _, tc := range []struct {
@@ -89,8 +103,17 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 		only   string        // "kid" or "owner", if it is about one of them
 		update bool          // the app is another version
 		other  bool          // the page is from a release that wrote it in another way
+		same   bool          // nothing has changed that could take a title from the viewer
+		during bool          // it happens while the page is built, after its titles were read
+		held   bool          // Plex has a rating that doesn't count yet
 	}{
-		{name: "nothing changed", off: func(*server) {}, shown: true},
+		{name: "nothing changed", off: func(*server) {}, shown: true, same: true},
+		{name: "another order of the rows", off: func(s *server) { s.rev.Ranking = "b"; s.rev.Recommendations++ }, shown: true, same: true},
+		{name: "a title got a higher rating during the build", only: "kid", during: true, off: func(s *server) { s.titles[core.MovieKey(2)] = film(2, "R") }, shown: true, gone: "Film 2."},
+		{name: "Plex rated a title during the build", only: "kid", during: true, off: func(s *server) { s.titles[core.MovieKey(2)] = film(2, "R"); s.plexRated = true }, shown: true, gone: "Film 2."},
+		{name: "a rating from Plex is not proven yet", only: "kid", held: true, off: func(*server) {}, shown: true},
+		{name: "a rating from Plex is proven", only: "kid", held: true, off: func(s *server) { s.titles[core.MovieKey(2)] = film(2, "R"); s.unseen = true }, shown: true, gone: "Film 2."},
+		{name: "Plex rated a title", only: "kid", off: func(s *server) { s.titles[core.MovieKey(2)] = film(2, "R"); s.plexRated = true }, shown: true, gone: "Film 2."},
 		{name: "titles were written", off: func(s *server) { s.rev.Policy += 5; s.rev.MovieHubs.Visibility += 5 }, shown: true},
 		{name: "the counters stand elsewhere", off: func(s *server) {
 			s.fresh = frontend.PageFreshness{Config: 9, Libraries: 9, LibraryRights: 9, AccountAccess: 9, Safety: 9, Grants: 9, Layout: 9, LayoutSettings: 9, Availability: 9, KindSync: 9}
@@ -123,11 +146,12 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 		{name: "another version of the app", off: func(*server) {}, update: true},
 		{name: "a page of another release", off: func(*server) {}, other: true},
 	} {
-		for _, who := range []string{"kid", "owner"} {
+		for _, name := range []string{"kid", "owner", "kid counted", "owner counted"} {
+			who, counted := strings.CutSuffix(name, " counted")
 			if tc.only != "" && tc.only != who {
 				continue
 			}
-			t.Run(tc.name+"/"+who, func(t *testing.T) {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
 				state := &server{titles: map[core.RatingKey]core.Title{}, cols: map[core.RatingKey]core.Collection{
 					franchise: {Key: franchise, Title: "Fight Collection", Kind: "franchise", Type: core.TypeMovie, ChildCount: 1}},
 					rev:    experience.HomeRevision{ScopedSectionHubs: true, Viewer: "1.1.1.1.1.1.1.0", ViewerVisibility: "1", ViewerHidden: "1.1"},
@@ -141,11 +165,28 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 				kept := &keptPages{pages: map[string][]byte{}}
 				version, run := "1", 0
 				var builds, behind int
+				var asked atomic.Int64 // titles, whether they may be shown
+				// What the database counts moves with every change to a title.
+				count := func() string {
+					if state.plexRated || state.unseen {
+						return "as before"
+					}
+					ratings := map[core.RatingKey]string{}
+					for key, title := range state.titles {
+						ratings[key] = title.ContentRating
+					}
+					name := fmt.Sprint(ratings, state.cols, state.rev.Policy, state.rev.MovieHubs.Visibility)
+					if name == fmt.Sprint(map[core.RatingKey]string{core.MovieKey(1): "G", core.MovieKey(2): "G"}, map[core.RatingKey]core.Collection{
+						franchise: {Key: franchise, Title: "Fight Collection", Kind: "franchise", Type: core.TypeMovie, ChildCount: 1}}, 0, 0) {
+						return "as before"
+					}
+					return name
+				}
 				start := func() (get func() string, stop func()) {
 					run++
 					var mu sync.Mutex
 					f := newFixture(func(d *testServerDeps) {
-						catalog := batchCatalog{d.Catalog.(*fakeCatalog), nil, nil, nil}
+						catalog := askedCatalog{batchCatalog{d.Catalog.(*fakeCatalog), nil, nil, nil}, &asked}
 						catalog.titles, d.Collections.(*fakeCollections).cols = state.titles, state.cols
 						d.Catalog = catalog
 						d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) { return state.rev, nil }}
@@ -153,6 +194,16 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 					f.srv.mutateHost(func(host *frontend.Host) {
 						host.PageFreshness = func() frontend.PageFreshness { return state.fresh }
 						host.PersonalHomes = kept
+						if counted {
+							host.SavedPageTitles = func(context.Context) (string, error) { return count(), nil }
+							host.PlexHolds = func(context.Context, []core.RatingKey, string) ([]core.RatingKey, error) {
+								if tc.held {
+									return []core.RatingKey{core.MovieKey(2)}, nil
+								}
+								return nil, nil
+							}
+							host.PlexRatedSince = func(context.Context, time.Time, []core.RatingKey) (bool, error) { return state.plexRated, nil }
+						}
 						host.SavedPageInputs = func(context.Context, *frontend.Viewer) (string, string, error) {
 							return state.rights, state.layout, nil
 						}
@@ -174,6 +225,9 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 							} else {
 								builds++
 							}
+							if tc.during && run == 1 {
+								tc.off(state)
+							}
 							return homeBuild{mc: &model.MediaContainer{Hub: []model.Hub{
 								{HubIdentifier: "a", Title: fmt.Sprintf("run %d", run), Metadata: []model.Metadata{card(1), card(2)}},
 								{HubIdentifier: "c", Title: "Fight Collection", Metadata: []model.Metadata{card(1)}}}},
@@ -194,7 +248,9 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 						t.Fatalf("the first Home lacks %q: %s", on, first)
 					}
 				}
-				tc.off(state)
+				if !tc.during {
+					tc.off(state)
+				}
 				if state.age > 0 || tc.other {
 					for key, page := range kept.pages {
 						doc, err := unpackHome(page)
@@ -218,7 +274,11 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 				builds, behind = 0, 0
 				get, stop = start()
 				defer stop()
+				asked.Store(0)
 				again := get()
+				if n := asked.Load(); counted && tc.same && who == "kid" && n != 0 {
+					t.Errorf("%d titles were asked for again although nothing has changed", n)
+				}
 				if shown := strings.Contains(again, "run 1"); shown != tc.shown || !shown && builds == 0 {
 					t.Fatalf("the page of before is shown %t, with %d builds: %s", shown, builds, again)
 				}

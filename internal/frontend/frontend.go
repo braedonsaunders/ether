@@ -688,6 +688,14 @@ type Host struct {
 	// with each start, so a page that was saved before is compared with these. Nil keeps
 	// no page beyond the end of the server.
 	SavedPageInputs func(context.Context, *Viewer) (rights, layout string, err error)
+	// SavedPageTitles names, as the database counts them, all changes that can take a title
+	// from a viewer with limits. A saved page with the same name shows nothing they may not
+	// see now, except for ratings that Plex gave since (PlexRatedSince).
+	SavedPageTitles func(context.Context) (string, error)
+	PlexRatedSince  func(ctx context.Context, since time.Time, keys []RatingKey) (bool, error)
+	// PlexHolds returns those of keys that have a rating from Plex above maxRating, also one
+	// that doesn't count because the title isn't proven to be the one Plex means.
+	PlexHolds func(ctx context.Context, keys []RatingKey, maxRating string) ([]RatingKey, error)
 	// ShownRows names for each row of a Home that was made before what the owner's layout
 	// has for it now, without its place. One that is not on it any more has no name, and one
 	// that was changed has another. layout is that of SavedPageInputs.
