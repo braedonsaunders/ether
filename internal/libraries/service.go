@@ -704,13 +704,24 @@ func (s *Service) SetRuleSettings(ctx context.Context, id core.LibraryID, rules 
 		}
 		rulesJSON = string(b)
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE libraries SET rules = ?, visibility_default = ?, show_specials = COALESCE(?, show_specials), updated_at = ? WHERE id = ? AND deleted=0`,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE libraries SET rules = ?, visibility_default = ?, show_specials = COALESCE(?, show_specials), updated_at = ? WHERE id = ? AND deleted=0`,
 		rulesJSON, vis, showSpecials, s.now().Unix(), int64(id))
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return core.ErrNotFound
+	}
+	if err := s.rulesChanged(ctx, tx, id); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	s.changed()
 	if debuggate.Enabled(ctx, s.log) {
@@ -738,6 +749,9 @@ func (s *Service) Delete(ctx context.Context, id core.LibraryID) error {
 	}
 	if n == 0 {
 		return core.ErrNotFound
+	}
+	if err := s.rulesChanged(ctx, tx, id); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err

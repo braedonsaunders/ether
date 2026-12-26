@@ -116,6 +116,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/usenet"
 	"github.com/braedonsaunders/ether/internal/vault"
 	"github.com/braedonsaunders/ether/internal/veladist"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 	"log/slog"
 	"net"
@@ -570,7 +571,8 @@ type App struct {
 	auditlogOnce       sync.Once
 	auditlog           *auditlog.Store
 	problemsRT         problemsRuntime
-	libraryRulesPause  func() // a test's own, between two tries (publishLibraryRules)
+	libraryRulesMu     sync.Mutex // one note of a library's rules at a time
+	libraryRulesPause  func()     // a test's own, between two tries (publishLibraryRules)
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
 	liveEvents         *liveevents.Hub
@@ -870,7 +872,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	} else {
 		defer endHold()
 	}
-	a.cfg.SetPolicyEpoch(a.publishPolicyConfig)
+	a.cfg.SetPolicyEpoch(func() error { return a.publishPolicyConfig(context.Background()) })
 	a.cfg.SetPolicyTx(a.policyTx())
 	a.closers = append(a.closers, func() { a.cfg.SetPolicyEpoch(nil) }) // ends what is tried again
 	restoreChecked := a.startupStep("check restored database")
@@ -905,7 +907,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if libraryNow == nil {
 		libraryNow = opts.fixtureNow
 	}
-	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), Now: libraryNow, CompileCataloguePolicy: func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), Now: libraryNow, CatalogueRulesTx: viewerpolicy.OweConfig, CompileCataloguePolicy: func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.catalog == nil {
 			return nil, fmt.Errorf("catalogue unavailable")
 		}

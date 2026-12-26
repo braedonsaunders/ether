@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -43,18 +44,19 @@ func (a *App) refreshLibraryPolicies(ctx context.Context) error {
 	if a == nil || a.catalog == nil {
 		return nil
 	}
+	// Before the rules are read: a mark that comes later belongs to a later change.
+	var owed []string
+	if a.db != nil {
+		var err error
+		if owed, err = viewerpolicy.OwedConfig(ctx, a.db); err != nil {
+			a.log.Warn("libraries: read the notes owed", "err", err)
+		}
+	}
 	if err := a.catalog.SetLibraryPolicies(ctx, a.loadLibraryPolicies(ctx)); err != nil {
 		return err
 	}
 	if a.db != nil {
-		a.publishLibraryRules()
-	}
-	if a.pluginsRT != nil && a.users != nil {
-		if viewers, err := a.users.Users(ctx); err == nil {
-			for _, viewer := range viewers {
-				a.publishViewerPluginShelfAdmission(ctx, viewer.ID)
-			}
-		}
+		a.publishLibraryRules(owed)
 	}
 	a.publishDashboard()
 	return nil

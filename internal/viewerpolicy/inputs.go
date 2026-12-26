@@ -2,6 +2,7 @@ package viewerpolicy
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -150,9 +151,41 @@ func insertInputs(ctx context.Context, tx *sql.Tx, source string, in Inputs) err
 	return nil
 }
 
-// PublishConfig records the inputs of a newly published configuration and
-// advances the epoch in one transaction (the config store's policy bump).
-func PublishConfig(ctx context.Context, db *sql.DB, in Inputs) error {
+// owedField marks a saved change of the rules that the epoch does not know of yet. No
+// trigger asks for it, and it is never among what rules read: a start that finds one
+// (RebuildInputs) advances the epoch, whatever the rules read before and after.
+const owedField = "owed"
+
+// OweConfig leaves such a mark in the transaction that saves the rules, for rules that are
+// in use only after they are saved: an epoch advanced here would be taken for answers of
+// the old ones.
+func OweConfig(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO viewer_policy_inputs(field,value,source) VALUES(?,?,?)`, owedField, rand.Text(), SourceConfig)
+	return err
+}
+
+// OwedConfig returns the marks there are. PublishConfig takes them away for whoever read
+// them before the rules it publishes.
+func OwedConfig(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT value FROM viewer_policy_inputs WHERE field=? AND source=?`, owedField, SourceConfig)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var owed []string
+	for rows.Next() {
+		var mark string
+		if err := rows.Scan(&mark); err != nil {
+			return nil, err
+		}
+		owed = append(owed, mark)
+	}
+	return owed, rows.Err()
+}
+
+// PublishConfig records the inputs of a newly published configuration, advances the epoch
+// and takes the marks owed away in one transaction (the config store's policy bump).
+func PublishConfig(ctx context.Context, db *sql.DB, in Inputs, owed ...string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -160,6 +193,11 @@ func PublishConfig(ctx context.Context, db *sql.DB, in Inputs) error {
 	defer tx.Rollback()
 	if err := PublishConfigTx(ctx, db, tx, in); err != nil {
 		return err
+	}
+	for _, mark := range owed {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM viewer_policy_inputs WHERE field=? AND value=? AND source=?`, owedField, mark, SourceConfig); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

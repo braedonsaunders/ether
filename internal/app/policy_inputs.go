@@ -15,9 +15,10 @@ import (
 )
 
 // publishPolicyConfig is the config store's policy bump: it records what the
-// canonical library rules read and advances the epoch in one transaction.
-func (a *App) publishPolicyConfig() error {
-	return viewerpolicy.PublishConfig(store.WithPersonSave(context.Background()), a.db, a.policyConfigInputs())
+// canonical library rules read, advances the epoch and takes the marks owed
+// away in one transaction.
+func (a *App) publishPolicyConfig(ctx context.Context, owed ...string) error {
+	return viewerpolicy.PublishConfig(store.WithPersonSave(ctx), a.db, a.policyConfigInputs(), owed...)
 }
 
 // policyTx publishes a change of the settings with the settings themselves. Whoever
@@ -39,19 +40,26 @@ const (
 	libraryRulesPatience = time.Second
 )
 
-// publishLibraryRules notes that the rules of a library have changed: what was remembered
-// for viewers is used until then. The note waits for a busy database as a save does, up to
-// half a minute, and one that is refused is tried again until it is taken, both behind the
-// answer to whoever saved.
-func (a *App) publishLibraryRules() {
-	noted := make(chan struct{})
+// publishLibraryRules notes that the rules of a library have changed (what was remembered
+// for viewers is used until then), and gives every viewer's plugin shelves the new rules
+// (they are judged row by row until then). Both wait for a busy database as a save does, up
+// to half a minute each, and a note that is refused is tried again until it is taken: all
+// behind the answer to whoever saved. A note that a stop cuts off is made by the next start,
+// which finds the marks owed that were saved with the rules.
+func (a *App) publishLibraryRules(owed []string) {
+	done := make(chan struct{})
 	if !a.workers.Start(originated("library rules note", func(ctx context.Context) {
-		defer close(noted)
+		defer close(done)
+		a.libraryRulesMu.Lock()
+		defer a.libraryRulesMu.Unlock()
 		// The rules are read anew each time: the last note has the last rules.
-		for ctx.Err() == nil {
-			err := a.publishPolicyConfig()
-			if err == nil {
+		for {
+			err := a.publishPolicyConfig(ctx, owed...)
+			if ctx.Err() != nil {
 				return
+			}
+			if err == nil {
+				break
 			}
 			if a.log != nil {
 				a.log.Error("libraries: publish policy config", "err", err)
@@ -62,11 +70,12 @@ func (a *App) publishLibraryRules() {
 				schedule.Wait(ctx, time.Now, libraryRulesRetry)
 			}
 		}
+		a.republishPluginShelfPolicies(ctx)
 	})) {
-		return // the server stops, and its next start makes the note anew
+		return
 	}
 	select {
-	case <-noted:
+	case <-done:
 	case <-time.After(libraryRulesPatience):
 	}
 }
