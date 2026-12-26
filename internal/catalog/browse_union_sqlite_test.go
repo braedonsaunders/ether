@@ -1,0 +1,177 @@
+package catalog
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// unionOrderFixture holds films and series that share dates, years, lengths,
+// ratings and popularities with each other, and some that have none.
+func unionOrderFixture(t *testing.T, films int) *Catalog {
+	t.Helper()
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	var titles []core.Title
+	for i := range films + films/4 {
+		title := core.Title{Key: core.MovieKey(int64(100 + i)), Type: core.TypeMovie, Title: fmt.Sprintf("Title %d", i*7919%(films/3)), Genres: []string{[]string{"Drama", "War"}[i%2]}}
+		if i >= films {
+			title.Key, title.Type = core.ShowKey(int64(100+i)), core.TypeShow
+		}
+		title.ContentRating = []string{"PG", "R", "NC-17", "", "TV-MA", "G", "18+"}[i%7]
+		switch n := i % 11; {
+		case n == 0: // without a date
+		case n == 1:
+			title.Released = time.Unix(-86400*int64(i%40+1), 0)
+		default:
+			title.Released = c.now().Add(-time.Duration(i%60+1) * 24 * time.Hour)
+		}
+		if i%3 != 0 {
+			title.Year, title.Runtime, title.Rating, title.Popularity = 1980+i%9, time.Duration(80+i%6)*time.Minute, float64(i%5)+1, float64(i%4)*2.5
+		}
+		titles = append(titles, title)
+	}
+	if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	for i, title := range titles {
+		if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=? WHERE key=?`, 1000+i%8, title.Key); err != nil {
+			t.Fatal(err)
+		}
+		if i%9 == 0 {
+			if _, err := c.db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,view_count,last_viewed_at) VALUES(7,?,1,?)`, title.Key, 5000+i%5); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return c
+}
+
+var unionOrders = []core.BrowseQuery{
+	{Sort: core.SortReleased}, {Sort: core.SortYear}, {Sort: core.SortDuration}, {Sort: core.SortPopularity}, {Sort: core.SortContentRating},
+	{Sort: core.SortUpdated}, {Sort: core.SortRating}, {Sort: core.SortTitle}, {Sort: core.SortKey}, {Sort: core.SortLastViewed, SortLastViewed: true, SortViewerID: 7},
+}
+
+// Read apart and in the order of an index, films and series stand where the one
+// question for all of them puts them.
+func TestTitleUnionKeepsItsOrderReadByType(t *testing.T) {
+	c := unionOrderFixture(t, 160)
+	ctx := t.Context()
+	share := []string{"NC-17", "R", "TV-MA"}
+	local := core.LocalCatalogueSource(77)
+	for name, filters := range map[string][]core.Filter{
+		"no limits":            {{Type: core.TypeMovie}, {Type: core.TypeShow}},
+		"ratings kept away":    {{Type: core.TypeMovie, ExcludeContentRatings: share}, {Type: core.TypeShow, ExcludeContentRatings: share}},
+		"nothing":              {{Type: core.TypeMovie, ContentRatings: []string{"TV-Y"}}, {Type: core.TypeShow, ContentRatings: []string{"TV-Y"}}},
+		"few ratings":          {{Type: core.TypeMovie, ContentRatings: []string{"G"}}, {Type: core.TypeShow, ContentRatings: []string{"G"}}},
+		"age limit":            {{Type: core.TypeMovie, MaxContentRating: "PG"}, {Type: core.TypeShow, MaxContentRating: "PG"}},
+		"label kept away":      {{Type: core.TypeMovie, ExcludeCollectionNames: []string{"Named"}}, {Type: core.TypeShow}},
+		"dated only":           {{Type: core.TypeMovie, KnownAddedDate: true}, {Type: core.TypeShow, KnownAddedDate: true}},
+		"a genre and all":      {{Type: core.TypeMovie, Genres: []string{"War"}}, {Type: core.TypeMovie}, {Type: core.TypeShow}},
+		"genre away":           {{Type: core.TypeMovie, ExcludeGenres: []string{"War"}}, {Type: core.TypeShow, ExcludeGenres: []string{"War"}}},
+		"films":                {{Type: core.TypeMovie, ExcludeContentRatings: share}},
+		"series":               {{Type: core.TypeShow}},
+		"own files and all":    {{Type: core.TypeMovie, CatalogueSources: []string{local}}, {Type: core.TypeMovie}, {Type: core.TypeShow}},
+		"own files":            {{Type: core.TypeMovie, CatalogueSources: []string{local}}, {Type: core.TypeShow}},
+		"one library for both": {{ExcludeContentRatings: share}},
+	} {
+		var predicates []string
+		var args []any
+		for _, f := range filters {
+			where, values, err := c.browseWhere(ctx, f)
+			if err != nil {
+				t.Fatal(name, err)
+			}
+			predicates, args = append(predicates, "("+where+")"), append(args, values...)
+		}
+		for _, q := range unionOrders {
+			for _, desc := range []bool{false, true} {
+				q.Desc, q.DirectTitleUnion, q.Offset, q.Limit = desc, true, 0, 1000
+				old := newTitleUnionPlan(c.catalogueTitleRank(q, " FROM catalog_titles t WHERE ("+strings.Join(predicates, " OR ")+")", args), nil)
+				rows, err := c.rankTitleUnion(ctx, old, q, 1000, nil)
+				if err != nil {
+					t.Fatal(name, q.Sort, err)
+				}
+				var got []core.RatingKey
+				for q.Offset, q.Limit = 0, 7; q.Offset == len(got); q.Offset += q.Limit {
+					page, err := c.BrowseTitleUnion(ctx, q, filters)
+					if err != nil {
+						t.Fatal(name, q.Sort, err)
+					}
+					if page.Total != len(rows) {
+						t.Fatalf("%s, %s: %d titles, want %d", name, q.Sort, page.Total, len(rows))
+					}
+					for _, title := range page.Items {
+						got = append(got, title.Key)
+					}
+				}
+				var want []core.RatingKey
+				for _, row := range rows {
+					want = append(want, row.key)
+				}
+				q.Offset, q.Limit = 0, 7
+				capped, err := c.BrowseTitleUnion(core.WithBoundedItemTotals(ctx), q, filters)
+				if err != nil || capped.Total != len(want) || len(capped.Items) != min(7, len(want)) {
+					t.Fatalf("%s, %s, capped total: %d titles of %d, want %d: %v", name, q.Sort, len(capped.Items), capped.Total, len(want), err)
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("%s, %s, descending %t:\n got %v\nwant %v", name, q.Sort, desc, got, want)
+				}
+			}
+		}
+	}
+}
+
+// A page costs what it shows, not what the library holds.
+func TestTitleUnionOrdersEndWithTheirPage(t *testing.T) {
+	steps := func(films int) map[string]int64 {
+		c := unionOrderFixture(t, films)
+		if store.DialectOf(c.db) != store.SQLite {
+			t.Skip("SQLite's work")
+		}
+		ctx := t.Context()
+		if _, err := c.db.ExecContext(ctx, "ANALYZE"); err != nil {
+			t.Fatal(err)
+		}
+		store.CaptureStatementArgs(true)
+		defer store.CaptureStatementArgs(false)
+		out := map[string]int64{}
+		for _, q := range unionOrders {
+			if q.Sort == core.SortKey || q.Sort == core.SortTitle || q.SortLastViewed {
+				continue // The first two are read as before; a tenth of the fixture is watched.
+			}
+			for _, desc := range []bool{false, true} {
+				if desc && (q.Sort == core.SortRating || q.Sort == core.SortContentRating) {
+					continue // These read a whole step of the few there are: one rating, one forbidden level.
+				}
+				q.Desc, q.Limit = desc, 10
+				measured, stats := store.WithQueryStats(core.WithBoundedItemTotals(ctx))
+				if _, err := c.BrowseTitleUnion(measured, q, []core.Filter{{Type: core.TypeMovie, ExcludeContentRatings: []string{"NC-17", "R"}}, {Type: core.TypeShow, ExcludeContentRatings: []string{"TV-MA"}}}); err != nil {
+					t.Fatal(err)
+				}
+				for _, stmt := range stats.Statements() {
+					if strings.Contains(stmt.SQL, "sort_value") {
+						n, err := store.SQLiteStatementSteps(ctx, c.db, stmt.SQL, stmt.Args[0])
+						if err != nil {
+							t.Fatal(err)
+						}
+						out[fmt.Sprintf("%s, descending %t", q.Sort, desc)] += n
+					}
+				}
+			}
+		}
+		return out
+	}
+	small, large := steps(400), steps(2400)
+	for order, n := range small {
+		// Titles of one date or level stand together, so a little grows.
+		if n == 0 || large[order] > 2*n {
+			t.Errorf("%s: %d steps with 500 titles, %d with 3,000", order, n, large[order])
+		}
+	}
+}

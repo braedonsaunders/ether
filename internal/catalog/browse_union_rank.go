@@ -38,6 +38,7 @@ type titleUnionSource struct {
 	partsOnly bool
 	order     string
 	typ       core.MediaType // set when it holds the catalogue's titles of one type
+	reversed  bool           // its index gives equal values in descending key order
 }
 
 func newTitleUnionPlan(catalogue core.TitleBrowseRank, plugins []core.TitleBrowseRank) titleUnionPlan {
@@ -252,7 +253,7 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 				source = "SELECT * FROM (" + source + ") seek_source WHERE " + seek.where
 				values = append(values, seek.args...)
 			}
-			if reversed && rank.PluginLibrary != 0 && rank.CollectionID == 0 && prefix > 0 {
+			if (rank.reversed || reversed && rank.PluginLibrary != 0 && rank.CollectionID == 0) && prefix > 0 {
 				source, values = tiedRankPage(source, q.Desc, values, prefix)
 				parts, args = append(parts, source), append(args, values...)
 				continue

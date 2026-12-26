@@ -12,7 +12,15 @@ import (
 // typeScope is the condition of the libraries that can hold typ. Libraries of
 // the other type never match, and SQLite would still ask each title for all
 // their rules.
-func (u titleUnionScopes) typeScope(typ core.MediaType) (string, []any) {
+func (u titleUnionScopes) typeScope(typ core.MediaType) (string, []any) { return u.scopeOf(typ, false) }
+
+// closedTypeScope puts the rules to a title as one question whose parts SQLite
+// can't look into. Over them it loses the order of an index.
+func (u titleUnionScopes) closedTypeScope(typ core.MediaType) (string, []any) {
+	return u.scopeOf(typ, true)
+}
+
+func (u titleUnionScopes) scopeOf(typ core.MediaType, closed bool) (string, []any) {
 	var predicates []string
 	var args []any
 	for _, scope := range u.scopes {
@@ -25,6 +33,9 @@ func (u titleUnionScopes) typeScope(typ core.MediaType) (string, []any) {
 		return "", nil
 	}
 	where := "(" + strings.Join(predicates, " OR ") + ")"
+	if closed {
+		where = "CASE WHEN " + where + " THEN TRUE ELSE FALSE END"
+	}
 	if u.person != 0 {
 		where += " AND " + browsePersonSQL
 		args = append(args, u.person)
