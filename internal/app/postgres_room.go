@@ -9,7 +9,7 @@ import (
 // checkPostgresRoom says in the log when the servers that are running can't all have the
 // connections they may use. PostgreSQL then refuses some of them under load.
 func (a *App) checkPostgresRoom(ctx context.Context, servers int) {
-	if !a.clustered() {
+	if a.db == nil || !a.clustered() {
 		return
 	}
 	room, err := store.PostgresRoom(ctx, a.db)

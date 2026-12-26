@@ -253,6 +253,19 @@ func TestAConnectionsPlaceAlwaysComesBack(t *testing.T) {
 		}
 		placesTaken(t, c, 0)
 	})
+	t.Run("a call that nobody takes", func(t *testing.T) {
+		away := cfg.Copy()
+		away.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: ctx.Err()}
+		}
+		c := countedConnector(t, away, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := c.Connect(ctx); err == nil || len(c.places.slots) != 0 {
+			t.Fatalf("%d places taken after %v", len(c.places.slots), err)
+		}
+	})
 	t.Run("out of time while it starts", func(t *testing.T) {
 		silent, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

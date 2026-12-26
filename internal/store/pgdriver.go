@@ -49,6 +49,7 @@ type pgConnector struct {
 	onClose func() error
 	// domain names the database for request lineage (lineage.go).
 	domain string
+	name   string    // application_name
 	places *pgPlaces // nil: not counted
 	// watches: the watch of places is this connector's own and ends with it.
 	watches bool
@@ -56,14 +57,14 @@ type pgConnector struct {
 
 func newPGConnector(cfg *pgx.ConnConfig, onClose func() error, opts ...stdlib.OptionOpenDB) *pgConnector {
 	domain := fmt.Sprintf("postgres:%s:%d/%s", cfg.Host, cfg.Port, cfg.Database)
-	return &pgConnector{inner: stdlib.GetConnector(*cfg, opts...), onClose: onClose, domain: domain}
+	return &pgConnector{inner: stdlib.GetConnector(*cfg, opts...), onClose: onClose, domain: domain, name: cfg.RuntimeParams["application_name"]}
 }
 
 var _ io.Closer = (*pgConnector)(nil)
 
 // limit keeps the connections that live in PostgreSQL to n (pgPlaces).
 func (c *pgConnector) limit(n int, watch *pgWatch) *pgConnector {
-	c.places = newPGPlaces(n, watch)
+	c.places = newPGPlaces(n, watch, c.name)
 	return c
 }
 
@@ -87,7 +88,7 @@ func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := c.places.watch.connect(ctx, c.open)
+	conn, err := c.places.connect(ctx, c.open)
 	if err != nil {
 		place.failed(ctx, err)
 		return nil, err

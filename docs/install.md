@@ -807,13 +807,13 @@ and one-time join tokens. No terminal commands are required for setup.
 
 ### Budget PostgreSQL connections
 
-Each Ether server can use up to 29 PostgreSQL connections. That includes 12
+Each Ether server can use about 30 PostgreSQL connections. That includes 12
 general, 4 catalogue, 4 background, 4 session-lock and 1 worker-lock, and one
 each for its own bookkeeping of connections, the database monitor, the cluster's
 leadership and its messages. Size the budget
 for the largest number of nodes that can be running together, including any
-extra instances during a deployment. Four active nodes can use up to 116
-connections, or 145 with one replacement running before the old node exits.
+extra instances during a deployment. Four active nodes can use about 120
+connections, or 150 with one replacement running before the old node exits.
 These are limits. Idle nodes generally use fewer connections. Ether writes a
 warning to its log when the running servers may need more than PostgreSQL allows.
 
