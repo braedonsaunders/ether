@@ -709,3 +709,59 @@ func TestNotebookStaysEmptyBesideAFreeWriter(t *testing.T) {
 		t.Errorf("%d bytes, %v", len(bytes.Trim(data, "\x00")), err)
 	}
 }
+
+// Clearing the history waits for the writer, too. What the viewer watches meanwhile is
+// taken, stays, and outlives the server's end; what waited before it does not come back.
+func TestClearedHistoryKeepsWhatCameAfterIt(t *testing.T) {
+	ctx := t.Context()
+	n := startNotebookServer(t, t.TempDir())
+	before, both, after := core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)
+	if err := n.s.Scrobble(ctx, 1, before); err != nil {
+		t.Fatal(err)
+	}
+	n.idle()
+	release := n.hold()
+	for _, film := range []core.RatingKey{before, both} {
+		if err := n.s.Scrobble(ctx, 1, film); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := n.s.RateExact(ctx, 1, both, 7); err != nil {
+		t.Fatal(err)
+	}
+	cleared := make(chan error, 1)
+	go func() { cleared <- n.s.ClearWatchHistory(ctx, 1, nil) }()
+	p := n.s.pending
+	for held := false; !held; {
+		time.Sleep(time.Millisecond)
+		p.mu.Lock()
+		_, held = p.held[1]
+		p.mu.Unlock()
+	}
+	for _, film := range []core.RatingKey{both, after} {
+		if err := n.s.Scrobble(ctx, 1, film); err != nil {
+			t.Errorf("refused beside it: %v", err)
+		}
+		if err := n.s.Progress(ctx, 1, film, 20*time.Minute, time.Hour, "stopped"); err != nil {
+			t.Errorf("refused beside it: %v", err)
+		}
+	}
+	release()
+	if err := <-cleared; err != nil {
+		t.Fatal(err)
+	}
+	n.idle()
+	stored := n.rows()
+	status, err := n.s.GetMany(ctx, 1, []core.RatingKey{before, both, after})
+	if err != nil || status[before].ViewCount != 0 || status[both].ViewCount != 1 || status[both].UserRating != 7 || status[after].ViewCount != 1 {
+		t.Errorf("after it: %+v, %v", status, err)
+	}
+	dir := n.kill()
+	n.stop()
+	again := startNotebookServer(t, dir)
+	defer again.stop()
+	again.idle()
+	if got := again.rows(); got != stored {
+		t.Errorf("after the server's end\n%s\nbefore\n%s", got, stored)
+	}
+}

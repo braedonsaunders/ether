@@ -3,6 +3,7 @@ package state
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"slices"
@@ -66,6 +67,7 @@ type pendingWrites struct {
 	mu      sync.Mutex
 	entries map[progressKey]pendingWrite
 	turns   map[progressKey]chan struct{} // whose own kinds are being written directly
+	held    map[int64]time.Time           // viewers of whom nothing newer is written for now
 	mark    notebookMark                  // the last the database has
 	book    atomic.Pointer[notebook]
 	work    lifecycle.Activity
@@ -324,7 +326,10 @@ func (p *pendingWrites) standsInLine() bool {
 func (p *pendingWrites) oldest(n int) (keys []progressKey, writes []pendingWrite) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for k := range p.entries {
+	for k, w := range p.entries {
+		if held, ok := p.held[k.user]; ok && k.own == "" && w.progress.at.After(held) {
+			continue
+		}
 		if k.own != watchRestoreDismissed || p.s.restoreDismissed.Load() != nil {
 			keys = append(keys, k)
 		}
@@ -335,6 +340,70 @@ func (p *pendingWrites) oldest(n int) (keys []progressKey, writes []pendingWrite
 		writes = append(writes, p.entries[k])
 	}
 	return keys, writes
+}
+
+// holdBack keeps what a viewer watches after at from being written until it is released.
+func (p *pendingWrites) holdBack(user int64, at time.Time) (release func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.held == nil {
+		p.held = make(map[int64]time.Time)
+	}
+	p.held[user] = at
+	return func() {
+		p.mu.Lock()
+		delete(p.held, user)
+		p.mu.Unlock()
+		p.signal()
+	}
+}
+
+// forgetWatched commits tx, which has cleared what a viewer watched up to at, and
+// leaves of what waits only what is newer. The caller holds the lock of watch writes.
+func (p *pendingWrites) forgetWatched(ctx context.Context, tx *sql.Tx, user int64, at time.Time) error {
+	if p == nil {
+		return tx.Commit()
+	}
+	var keys []progressKey
+	var writes []pendingWrite
+	p.mu.Lock()
+	for k, w := range p.entries {
+		if k.user == user && k.own == "" {
+			keys, writes = append(keys, k), append(writes, w)
+		}
+	}
+	p.mu.Unlock()
+	settled, err := p.settle(ctx, tx, keys, writes)
+	if err != nil {
+		return err
+	}
+	err = tx.Commit()
+	settled(err == nil)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		p.acknowledge(k, pendingWrite{progress: progressWrite{at: at}})
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, k := range keys {
+		w, ok := p.entries[k]
+		switch {
+		case !ok:
+		case !w.progress.at.After(at):
+			delete(p.entries, k)
+			p.work.Done()
+			p.acknowledgeFenceLocked(k.user)
+		default:
+			// The notebook has it with what is gone.
+			p.seq++
+			w.seq, w.note = p.seq, noteNone
+			p.entries[k] = w
+			p.watchNotebook()
+		}
+	}
+	return nil
 }
 
 // turn is the context of one attempt: it waits for the writer as long as that

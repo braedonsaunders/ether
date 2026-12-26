@@ -200,3 +200,74 @@ func TestStopThatRunsOutOfTimeDropsNothing(t *testing.T) {
 		t.Errorf("%d of 3 entries still wait", n)
 	}
 }
+
+// Beside a removal from Continue Watching that waits for the writer, everything else
+// the viewer saves is taken. It was refused for as long as the removal waited.
+func TestRemovalFromContinueRefusesNoOtherSave(t *testing.T) {
+	ctx := t.Context()
+	s, db := pendingFixture(t)
+	defer s.Close(context.WithoutCancel(ctx))
+	removed, other, back := core.MovieKey(1), core.MovieKey(2), core.MovieKey(3)
+	if err := s.HideContinue(ctx, 1, back); err != nil {
+		t.Fatal(err)
+	}
+	sync, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sync.Rollback()
+	watch := func(film core.RatingKey, minutes int) {
+		t.Helper()
+		if err := s.Progress(ctx, 1, film, time.Duration(minutes)*time.Minute, time.Hour, "stopped"); err != nil {
+			t.Error(err)
+		}
+	}
+	watch(removed, 20) // before it
+	if err := s.RestoreContinue(ctx, 1, back); err != nil {
+		t.Fatal(err)
+	}
+	// Watched on while its removal waits: then it stays.
+	watchedOn := core.MovieKey(5)
+	done := make(chan error, 3)
+	for _, film := range []core.RatingKey{removed, back, watchedOn} {
+		go func() { done <- s.HideContinue(ctx, 1, film) }()
+	}
+	for asked := 0; asked < 3; {
+		time.Sleep(time.Millisecond)
+		s.pending.mu.Lock()
+		asked = len(s.pending.turns)
+		s.pending.mu.Unlock()
+	}
+	watch(watchedOn, 40)
+	for range 20 {
+		watch(other, 30)
+		if err := s.ScrobbleTree(ctx, 1, core.MovieKey(4), []core.RatingKey{core.MovieKey(4)}, true); err != nil {
+			t.Error(err)
+		}
+		if err := s.RateExact(ctx, 1, other, 8); err != nil {
+			t.Error(err)
+		}
+	}
+	if len(done) != 0 {
+		t.Error("a removal didn't wait for the writer")
+	}
+	if err := sync.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if idle := s.WatchWritesIdle(); idle != nil {
+		<-idle
+	}
+	hidden, err := s.ContinueHidden(ctx, 1, []core.RatingKey{removed, other, back, watchedOn})
+	if err != nil || !hidden[removed] || !hidden[back] || hidden[other] || hidden[watchedOn] {
+		t.Errorf("removed: %v, %v", hidden, err)
+	}
+	status, err := s.GetMany(ctx, 1, []core.RatingKey{removed, other, core.MovieKey(4)})
+	if err != nil || status[removed].ViewOffset != 20*time.Minute || status[other].ViewOffset != 30*time.Minute || status[other].UserRating != 8 || status[core.MovieKey(4)].ViewCount != 20 {
+		t.Errorf("stored: %+v, %v", status, err)
+	}
+}

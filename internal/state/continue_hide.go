@@ -53,29 +53,45 @@ func (s *State) HideContinueAccount(ctx context.Context, uid int64, key core.Rat
 }
 
 func (s *State) hideContinue(ctx context.Context, uid int64, key core.RatingKey, account bool, card *core.ContinueCard) (bool, error) {
-	reopen, err := s.FenceViewerWrites(ctx, uid, 0)
+	asked := s.now().UTC()
+	identity, err := continueIdentity(ctx, s.db, key)
 	if err != nil {
 		return false, err
 	}
-	defer reopen(false)
+	if s.pending != nil {
+		// A return that is given at the same time comes before it or after it.
+		done, err := s.pending.takeTurn(ctx, progressKey{uid, identity, watchRestore})
+		if err != nil {
+			return false, err
+		}
+		defer done()
+	}
+	// While this waits for the writer the viewer's other saves go on into the queue.
+	// Those of the title that came before it are written first.
+	var preceding []Event
+	defer func() { s.publishWatchEvents(ctx, preceding, false) }()
 	if err := s.lockWrites(ctx); err != nil {
 		return false, err
 	}
 	defer s.unlockWrites()
+	var returned *pendingWrite
+	if preceding, returned, err = s.foldContinueLocked(ctx, uid, identity); err != nil {
+		return false, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	identity, err := continueIdentity(ctx, tx, key)
-	if err != nil {
-		return false, err
-	}
 	if card != nil {
 		stale, err := continueCardStale(ctx, tx, uid, key, identity, *card)
 		if err != nil || stale {
 			return false, err
 		}
+	}
+	// Watched again while this waited: then it is not the one that was removed.
+	if again, err := continueCardStale(ctx, tx, uid, key, identity, core.ContinueCard{ProgressAt: asked}); err != nil || again {
+		return false, err
 	}
 	cur, err := loadTx(ctx, tx, uid, key)
 	if err != nil {
@@ -99,11 +115,51 @@ func (s *State) hideContinue(ctx context.Context, uid int64, key core.RatingKey,
 			return false, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if returned != nil {
+		k := progressKey{uid, identity, watchRestore}
+		settled, err := s.pending.settle(ctx, tx, []progressKey{k}, []pendingWrite{*returned})
+		if err != nil {
+			return false, err
+		}
+		err = tx.Commit()
+		settled(err == nil)
+		if err != nil {
+			return false, err
+		}
+		s.pending.acknowledge(k, *returned)
+	} else if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	s.gen.Add(1)
 	return true, nil
+}
+
+// foldContinueLocked writes what waits of the title that a removal is about, an
+// episode's under its show. A return into Continue Watching that waits is not written:
+// the removal comes after it and takes its place.
+func (s *State) foldContinueLocked(ctx context.Context, uid int64, identity core.RatingKey) (events []Event, returned *pendingWrite, err error) {
+	if s.pending == nil {
+		return nil, nil, nil
+	}
+	var keys []core.RatingKey
+	for _, key := range s.pending.userKeys(uid) {
+		of, err := continueIdentity(ctx, s.db, key)
+		if err != nil {
+			return nil, nil, err
+		}
+		if of == identity {
+			keys = append(keys, key)
+		}
+	}
+	if events, _, err = s.foldPendingWatchLocked(ctx, uid, keys); err != nil {
+		return events, nil, err
+	}
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	if w, ok := s.pending.entries[progressKey{uid, identity, watchRestore}]; ok {
+		returned = &w
+	}
+	return events, returned, nil
 }
 
 // continueCardStale reports whether the viewer watched the card's title, or
