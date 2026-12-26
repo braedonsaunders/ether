@@ -123,6 +123,12 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 				previousViews = upgradeHomeViewList(t, cold)
 			}
 			for range 8 {
+				if strings.HasPrefix(route.name, "plex") {
+					// A Home that lacks a row goes out, and a whole one is built behind it.
+					// That takes as long as the machine needs. Only then the next one is
+					// read: it has to come from memory.
+					awaitPlexHomes(t, f.a)
+				}
 				r := f.read(t, route)
 				reads = append(reads, r.stmts)
 				if legacyViews {
@@ -202,6 +208,31 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 }
 
 type upgradeHomeView struct{ ID, Name string }
+
+// awaitPlexHomes waits until Plex builds nothing behind its answers any more.
+func awaitPlexHomes(t *testing.T, a *App) {
+	t.Helper()
+	inst, ok := a.frontends.registry.Instance("plex")
+	if !ok {
+		t.Fatal("Plex isn't mounted")
+	}
+	worker := inst.(interface{ BackgroundSignals() []<-chan struct{} })
+	hangs := time.After(10 * time.Minute)
+	for busy := true; busy; {
+		busy = false
+		for _, signal := range worker.BackgroundSignals() {
+			if signal == nil {
+				continue
+			}
+			busy = true
+			select {
+			case <-signal:
+			case <-hangs:
+				t.Fatal("what Plex builds behind its answers never ends")
+			}
+		}
+	}
+}
 
 func upgradeHomeViewList(t *testing.T, response homeUpgradeRead) []upgradeHomeView {
 	t.Helper()
