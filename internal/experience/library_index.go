@@ -108,6 +108,32 @@ func (s *Service) indexedLibraryPage(ctx context.Context, v *core.User, library 
 	if err != nil {
 		return core.Page{}, false, err
 	}
+	// One read of the catalogue gives at most 500 titles. An app that asked for
+	// more takes a shorter page for the end of the list.
+	const batch = 500
+	for q.MediaBrowserTypes && bq.AfterKey == 0 && len(page.Items) >= batch && len(page.Items)%batch == 0 && len(page.Items) < q.Limit {
+		more := bq
+		more.Offset, more.Limit = bq.Offset+len(page.Items), q.Limit-len(page.Items)
+		more.NoTotal, more.CheapTotal = true, false
+		next, err := s.d.Browse(ctx, more)
+		if err != nil {
+			return core.Page{}, false, err
+		}
+		page.Items = append(page.Items, next.Items...)
+		if !page.TotalExact {
+			end := more.Offset + len(next.Items)
+			if full := len(next.Items) == min(more.Limit, batch); !full {
+				page.Total = end
+			} else if q.NoTotal {
+				page.Total = max(page.Total, end)
+			} else {
+				page.Total = max(page.Total, end+1) // the next page finds the end
+			}
+		}
+		if len(next.Items) == 0 {
+			break
+		}
+	}
 	if countWatched {
 		total, exact, werr := s.watchedTotal(ctx, v, filter, *q.Watched, q.NoTotal && q.CheapTotal)
 		if werr != nil {

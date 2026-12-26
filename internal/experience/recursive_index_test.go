@@ -383,3 +383,59 @@ func TestOneTitleDoesNotEmptyThePage(t *testing.T) {
 		}
 	}
 }
+
+// The catalogue gives at most 500 titles in one read. An app that asks for 1,000
+// takes a page of 500 for the end of the list.
+func TestAPageHoldsAsManyTitlesAsAsked(t *testing.T) {
+	v := &core.User{ID: 1, IsOwner: true}
+	stored := make([]core.Title, 1300)
+	for i := range stored {
+		stored[i] = core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: "Film"}
+	}
+	reads, counted := 0, true
+	s := &Service{d: ServiceDeps{
+		Active:     func(context.Context, int64) (*core.User, error) { return v, nil },
+		Libraries:  []Library{{ID: 1, Type: core.TypeMovie}},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 1, true }},
+		Browse: func(_ context.Context, q core.BrowseQuery) (core.Page, error) {
+			reads++
+			from := min(q.Offset, len(stored))
+			to := min(from+min(q.Limit, 500), len(stored))
+			if q.NoTotal || !counted {
+				return core.Page{Items: slices.Clone(stored[from:to]), Total: min(to+1, len(stored))}, nil
+			}
+			return core.Page{Items: slices.Clone(stored[from:to]), Total: len(stored), TotalExact: true}, nil
+		},
+		PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+			return LibraryPageExclusions{AvailabilityInSQL: true}
+		},
+	}}
+	for _, c := range []struct{ offset, limit, first, titles, reads int }{
+		{0, 50, 1, 50, 1}, {0, 500, 1, 500, 1}, {0, 1000, 1, 1000, 2}, {1000, 1000, 1001, 300, 1}, {300, 1000, 301, 1000, 2},
+	} {
+		reads = 0
+		q := frontend.ItemQuery{Recursive: true, MediaBrowserTypes: true, Types: []core.MediaType{core.TypeMovie}, Sort: core.SortTitle, Offset: c.offset, Limit: c.limit}
+		page, ok, err := s.indexedLibraryPage(core.WithBoundedItemTotals(t.Context()), v, &s.d.Libraries[0], q)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if len(page.Items) != c.titles || page.Total != len(stored) || !page.TotalExact || reads != c.reads {
+			t.Errorf("%d from %d: %d titles of %d in %d reads, want %d in %d", c.limit, c.offset, len(page.Items), page.Total, reads, c.titles, c.reads)
+			continue
+		}
+		for i, title := range page.Items {
+			if title.Key != core.MovieKey(int64(c.first+i)) {
+				t.Fatalf("%d from %d: title %d is %v", c.limit, c.offset, i, title.Key)
+			}
+		}
+	}
+	// Without a counted total, the page itself has to tell whether more follows.
+	counted = false
+	for _, c := range []struct{ offset, limit, total int }{{0, 1000, 1001}, {600, 1000, 1300}, {300, 1000, 1301}} {
+		q := frontend.ItemQuery{Recursive: true, MediaBrowserTypes: true, Types: []core.MediaType{core.TypeMovie}, Sort: core.SortTitle, Offset: c.offset, Limit: c.limit}
+		page, ok, err := s.indexedLibraryPage(core.WithBoundedItemTotals(t.Context()), v, &s.d.Libraries[0], q)
+		if err != nil || !ok || page.Total != c.total {
+			t.Errorf("%d from %d: total %d, want %d (%t, %v)", c.limit, c.offset, page.Total, c.total, ok, err)
+		}
+	}
+}
