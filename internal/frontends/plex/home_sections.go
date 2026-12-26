@@ -1017,9 +1017,12 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			candidates = append(candidates, spec.Items...)
 		}
 		preparePages[len(pages)] = func(ctx context.Context) hubRender {
-			spec, hc := spec, hc
 			if front && hc.visible > 0 {
-				spec.Hub, hc.visible, hc.spare = homeFrontHub(spec.Hub, count), count, homeFrontSpare
+				return homeFrontPage(ctx, spec.Hub, count, count+homeFrontSpare, func(ctx context.Context, h frontend.Hub, spare int) hubRender {
+					spec, hc := spec, hc
+					spec.Hub, hc.visible, hc.spare = h, count, spare
+					return s.prepareHomeHub(ctx, pr, spec, hc, vis)
+				})
 			}
 			return s.prepareHomeHub(ctx, pr, spec, hc, vis)
 		}

@@ -258,6 +258,10 @@ type hubRender struct {
 	sharedOrder      bool
 	hasState         bool
 	admitted         bool
+	// wider makes a row of homeFront ready with more of its cards, for when fewer than
+	// least are left of these. It is nil when there are no more.
+	wider func(context.Context) hubRender
+	least int
 }
 
 type hubAdmission struct {
@@ -541,7 +545,7 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 				opts.listRender = opts.listRender || len(page) > 1
 				opts.membershipChecked = true
 				if page = finish(available); hc.spare > 0 && len(page) > preview {
-					page = page[:preview]
+					page, h.More = page[:preview], true
 				}
 				return page
 			}}
@@ -1418,7 +1422,10 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 			window.visible = candidateCount
 		}
 		if front {
-			spec.Hub, window.visible, window.spare = homeFrontHub(spec.Hub, count), count, homeFrontSpare
+			return homeFrontPage(ctx, spec.Hub, count, count+homeFrontSpare, func(ctx context.Context, h frontend.Hub, spare int) hubRender {
+				spec.Hub = h
+				return s.prepareHomeHub(ctx, pr, spec, hubCtx{visible: count, spare: spare}, vis)
+			})
 		}
 		return s.prepareHomeHub(ctx, pr, spec, window, vis)
 	}

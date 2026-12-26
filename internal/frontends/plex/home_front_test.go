@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -147,6 +148,69 @@ func TestFirstHomeSeesASlowDiskByItsCards(t *testing.T) {
 			if _, front := f.srv.homeFront(ctx, pr, 12, places, hubs); front != tc.front || guids.asked != 12 {
 				t.Errorf("after %s for %d cards: the short form %t", tc.takes, guids.asked, front)
 			}
+		})
+	}
+}
+
+// A viewer with limits may see few of the first cards of a row, or none. The next ones are
+// asked for then, and only for that row.
+func TestFirstHomeOnASlowDiskLooksFurtherForAViewerWithLimits(t *testing.T) {
+	kid := frontend.User{ID: 3, Username: "kid", MaxContentRating: "PG"}
+	for _, tc := range []struct {
+		name      string
+		forbidden int // the first ones of the row
+		shown     int
+		asked     int // of the fifty
+	}{
+		{"none", 0, 12, 16},
+		{"some", 8, 8, 16},
+		{"14 of the first 16", 14, 12, 32},
+		{"all of the first 16", 16, 12, 32},
+		{"all but the last", 49, 1, 50},
+		{"all", 50, 0, 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var catalog batchCatalog
+				f := newFixture(func(d *testServerDeps) {
+					catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil, nil}
+					d.Catalog = catalog
+				})
+				defer f.srv.Close()
+				hub := frontend.Hub{ID: "row", Title: "Row", Type: core.TypeMovie}
+				for i := range 50 {
+					rating := "G"
+					if i < tc.forbidden {
+						rating = "R"
+					}
+					title := core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: "Film", ContentRating: rating, Released: time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)}
+					catalog.titles[title.Key] = title
+					hub.Items = append(hub.Items, title)
+				}
+				pr := &Request{User: &kid, Format: model.JSON}
+				steps := &homeSteps{c: newHomeCache(), work: &homeWork{waiting: 1, first: true}, started: time.Now(), end: time.Now().Add(homeCutAfter), shown: 1}
+				steps.front.Store(true)
+				ctx := context.WithValue(withRequest(t.Context(), pr), homePluginReadKey{}, &atomic.Bool{})
+				ctx = context.WithValue(ctx, homeStepsKey{}, steps)
+				places, asked := []homePagePlace{{"row", 0, "row"}}, 0
+				rows := f.srv.paintHomeRows(ctx, pr, 0, make([]hubRender, 1), homeRowGroups(ctx, places), func(ctx context.Context, _ int) hubRender {
+					return homeFrontPage(ctx, hub, 12, 12+homeFrontSpare, func(ctx context.Context, h frontend.Hub, spare int) hubRender {
+						asked = len(h.Items)
+						return f.srv.prepareHomeHub(ctx, pr, hubSpec{Hub: h}, hubCtx{visible: 12, spare: spare}, f.srv.visibilityCtx(ctx))
+					})
+				})
+				if len(rows[0].Metadata) != tc.shown || asked != tc.asked {
+					t.Errorf("%d cards after asking for %d, want %d after %d", len(rows[0].Metadata), asked, tc.shown, tc.asked)
+				}
+				if tc.shown == 12 && !rows[0].More {
+					t.Error("the app isn't told that there are more")
+				}
+				for _, card := range rows[0].Metadata {
+					if card.ContentRating != "G" {
+						t.Errorf("a card rated %s", card.ContentRating)
+					}
+				}
+			})
 		})
 	}
 }

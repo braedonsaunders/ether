@@ -218,6 +218,12 @@ const (
 // that are not done stay empty. above is how many rows were painted before these:
 // with one of them there is something to show, so all of these may be left out.
 func (s *Server) paintHomeRows(ctx context.Context, pr *Request, above int, pages []hubRender, groups [][]int, prepare func(context.Context, int) hubRender) []model.Hub {
+	rows := s.paintHomeRowsOnce(ctx, pr, above, pages, groups, prepare)
+	s.widenHomeRows(ctx, pr, rows, pages)
+	return rows
+}
+
+func (s *Server) paintHomeRowsOnce(ctx context.Context, pr *Request, above int, pages []hubRender, groups [][]int, prepare func(context.Context, int) hubRender) []model.Hub {
 	rows := make([]model.Hub, len(pages))
 	apart := homePaintsApart(ctx) // the first rows by themselves
 	shown := homeFrontRows(ctx)
@@ -314,13 +320,59 @@ func (s *Server) homeFront(ctx context.Context, pr *Request, count int, places [
 // those that may not. Each costs a viewer with limits several reads.
 const homeFrontSpare = 4
 
-// homeFrontHub is a row of homeFront with only the cards that it needs. Where it has more,
-// the app gets the whole row when it is opened.
-func homeFrontHub(h frontend.Hub, count int) frontend.Hub {
-	if n := count + homeFrontSpare; h.Key == 0 && len(hubCandidates(h)) > n {
+// homeFrontHub is a row of homeFront with only its first n cards. Where it has more, the
+// app gets the whole row when it is opened.
+func homeFrontHub(h frontend.Hub, n int) frontend.Hub {
+	if h.Key == 0 && len(hubCandidates(h)) > n {
 		h.Items, h.PublishedItems, h.More = slices.Clip(hubCandidates(h)[:n]), nil, true
 	}
 	return h
+}
+
+// homeFrontPage makes a row of homeFront ready with its first n cards. If a viewer with
+// limits may see less than half of what is shown, the next ones are asked for (wider).
+func homeFrontPage(ctx context.Context, h frontend.Hub, count, n int, prepare func(ctx context.Context, h frontend.Hub, spare int) hubRender) hubRender {
+	page := prepare(ctx, homeFrontHub(h, n), n-count)
+	if h.Key == 0 && len(hubCandidates(h)) > n {
+		page.least = (count + 1) / 2
+		page.wider = func(ctx context.Context) hubRender {
+			return homeFrontPage(ctx, h, count, n+count+homeFrontSpare, prepare)
+		}
+	}
+	return page
+}
+
+// widenHomeRows fills the rows of homeFront that have few cards left, all at once, while
+// there is time. rows and pages belong together.
+func (s *Server) widenHomeRows(ctx context.Context, pr *Request, rows []model.Hub, pages []hubRender) {
+	for homeFrontRows(ctx) > 0 {
+		var at []int
+		for i, page := range pages {
+			if page.wider != nil && len(rows[i].Metadata) < page.least {
+				at = append(at, i)
+			}
+		}
+		if len(at) == 0 {
+			return
+		}
+		part, done, ok := homePart(ctx)
+		if !ok {
+			return
+		}
+		chunk := make([]hubRender, len(at))
+		for n, i := range at {
+			chunk[n] = pages[i].wider(part)
+		}
+		painted := s.paintHomePages(part, pr, chunk, nil)
+		if !done() {
+			return
+		}
+		for n, i := range at {
+			if pages[i].wider = chunk[n].wider; len(painted[n].Metadata) > len(rows[i].Metadata) {
+				rows[i], pages[i] = painted[n], chunk[n]
+			}
+		}
+	}
 }
 
 // homeFrontCandidates are the cards that homeFront needs of the rows the page will show.
@@ -328,7 +380,7 @@ func homeFrontCandidates(ctx context.Context, count int, places []homePagePlace,
 	shown := homeFrontRows(ctx)
 	for i, place := range places {
 		if shown == 0 || place.rank < shown {
-			candidates = append(candidates, hubCandidates(homeFrontHub(specs[i], count))...)
+			candidates = append(candidates, hubCandidates(homeFrontHub(specs[i], count+homeFrontSpare))...)
 		}
 	}
 	return candidates
