@@ -1231,6 +1231,7 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 		h.lastLeaderEp = a.cluster.Epoch()
 		h.clusterSeeded = true
 		h.clusterMu.Unlock()
+		a.checkPostgresRoom(qctx, len(live))
 		return
 	}
 	var joined []cluster.Node
@@ -1249,6 +1250,9 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 	h.clusterMu.Unlock()
 
 	memberCount := len(liveMap)
+	if len(joined) > 0 {
+		a.checkPostgresRoom(qctx, memberCount)
+	}
 	for _, n := range joined {
 		a.publishEvent(events.EventClusterNodeJoined, events.ClusterNodeJoinedPayload{
 			NodeID:      n.ID,

@@ -807,12 +807,15 @@ and one-time join tokens. No terminal commands are required for setup.
 
 ### Budget PostgreSQL connections
 
-Each open Ether store can use up to 25 PostgreSQL connections. That includes 12
-general, 4 catalogue, 4 background, 4 session-lock and 1 worker-lock. Size the budget
+Each Ether server can use up to 29 PostgreSQL connections. That includes 12
+general, 4 catalogue, 4 background, 4 session-lock and 1 worker-lock, and one
+each for its own bookkeeping of connections, the database monitor, the cluster's
+leadership and its messages. Size the budget
 for the largest number of nodes that can be running together, including any
-extra instances during a deployment. Four active nodes can use up to 100
-connections, or 125 with one replacement running before the old node exits.
-These are pool limits. Idle nodes generally use fewer connections.
+extra instances during a deployment. Four active nodes can use up to 116
+connections, or 145 with one replacement running before the old node exits.
+These are limits. Idle nodes generally use fewer connections. Ether writes a
+warning to its log when the running servers may need more than PostgreSQL allows.
 
 Compare that demand with `max_connections` after subtracting
 `superuser_reserved_connections`, `reserved_connections` where configured,
