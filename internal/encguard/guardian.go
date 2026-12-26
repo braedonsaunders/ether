@@ -125,6 +125,9 @@ func run(path string, argv []string) int {
 		}
 		return 128
 	}
+	if exit, ok := errors.AsType[*exec.ExitError](exitErr); ok && uint32(exit.ExitCode()) == 0xC0000094 {
+		return 128 + int(syscall.SIGFPE) // Windows has a code for a division by zero, and no signals
+	}
 	if exitErr != nil {
 		return 1
 	}

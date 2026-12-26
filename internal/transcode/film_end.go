@@ -36,13 +36,14 @@ func (s *Session) nearEndLocked(n int) bool {
 
 // ranEmpty reports a run that found no picture where it began, and nothing else wrong.
 // With E-AC-3 or AC-3 copied into fMP4, ffmpeg ends such a run with an error: the header
-// waits for sound that never comes (#2041). A card or a source that fails says so too.
+// waits for sound that never comes (#2041). DASH crashes on some processors, whatever the
+// sound is. A card or a source that fails says so too.
 func (r *run) ranEmpty(stderr string) bool {
 	if r.stalled || r.produced > 0 || r.startSeg <= 0 || r.hardwareFailure != "" || r.decodeFallback != "" {
 		return false
 	}
 	said := strings.ToLower(stderr)
-	if !strings.Contains(said, "no filtered frames for output stream") || !strings.Contains(said, "output file is empty") && !strings.Contains(said, "cannot write moov atom") {
+	if !strings.Contains(said, "no filtered frames for output stream") || !strings.Contains(said, "output file is empty") && !strings.Contains(said, "cannot write moov atom") && !dividedByZero(r.err) {
 		return false
 	}
 	for line := range strings.Lines(said) {

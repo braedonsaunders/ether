@@ -17,16 +17,26 @@ const (
 // with what uses most. That says nothing about the film or the graphics card. A converter
 // that crashes ends by another signal.
 func killedFromOutside(err error) bool {
+	signal := endedBySignal(err)
+	return signal == syscall.SIGKILL || signal == syscall.SIGTERM
+}
+
+// dividedByZero reports a converter that crashed so. ffmpeg's DASH writer does on Intel and
+// AMD processors when a run has no picture at all: it divides by the picture's length.
+func dividedByZero(err error) bool { return endedBySignal(err) == syscall.SIGFPE }
+
+// endedBySignal returns the signal that ended a converter, or one that doesn't exist.
+func endedBySignal(err error) syscall.Signal {
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ProcessState == nil {
-		return false
+		return -1
 	}
 	// The guardian reports the converter's signal as shells do. It can be hit itself, too.
 	signal := syscall.Signal(exit.ExitCode() - 128)
 	if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 		signal = status.Signal()
 	}
-	return signal == syscall.SIGKILL || signal == syscall.SIGTERM
+	return signal
 }
 
 // restartKilledLocked starts a killed converter again on the same copy, at the first

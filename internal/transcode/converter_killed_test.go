@@ -16,12 +16,16 @@ import (
 )
 
 // diedOf is what is told of a converter that ended by a signal, straight or by its guardian.
+// Windows only knows the one for a division by zero, and only the guardian translates it.
 func diedOf(t *testing.T, signal string, guarded bool) error {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("signals")
-	}
 	args := []string{"/bin/sh", "-c", "kill -" + signal + " $$"}
+	if runtime.GOOS == "windows" {
+		if signal != "FPE" || !guarded {
+			t.Skip("signals")
+		}
+		args = []string{os.Getenv("ComSpec"), "/c", "exit", "-1073741676"}
+	}
 	cmd := exec.Command(args[0], args[1:]...)
 	if guarded {
 		self, err := os.Executable()
@@ -48,6 +52,27 @@ func TestOnlyAKillSaysNothingAboutTheFilm(t *testing.T) {
 				t.Errorf("%s, guarded %v: %v", signal, guarded, err)
 			}
 		}
+	}
+}
+
+// ffmpeg's DASH writer divides by zero on Intel and AMD processors when a run finds no
+// picture. That is the end of the picture and nothing worse, when nothing else was said.
+func TestACrashWithoutAPictureIsAnEmptyRun(t *testing.T) {
+	const said = "[fc#0 @ 0x1] [vo0->#0:0 @ 0x2] No filtered frames for output stream, trying to initialize anyway.\n" +
+		"[dash @ 0x3] No bit rate set for stream 0\n[mp4 @ 0x4] track 0: codec frame size is not set"
+	crash := diedOf(t, "FPE", true)
+	if r := (&run{startSeg: 11, err: crash}); !r.ranEmpty(said) || r.ranEmpty("[http @ 0x5] Stream ends prematurely at 512, should be 34183\n"+said) ||
+		killedFromOutside(crash) {
+		t.Errorf("%v is taken for something else", crash)
+	}
+	if r := (&run{startSeg: 11, produced: 1, err: crash}); r.ranEmpty(said) {
+		t.Error("a run with a picture is called empty")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if r := (&run{startSeg: 11, err: diedOf(t, "SEGV", true)}); r.ranEmpty(said) {
+		t.Error("every crash is called an empty run")
 	}
 }
 
