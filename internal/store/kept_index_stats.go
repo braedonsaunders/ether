@@ -15,7 +15,7 @@ import (
 
 // The statistics of indexes still to be built are kept beside the database: on a
 // large library they take minutes and gigabytes to make (indexStats), and the
-// builds may wait for hours until nobody is watching. A restart goes on with them.
+// builds wait for one another. A restart goes on with them.
 const (
 	keptIndexStatsSuffix = ".index-statistics"
 	// keptIndexStatsAge is how old they may be. The planner needs the order of
