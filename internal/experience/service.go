@@ -868,10 +868,10 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 			if strings.TrimSpace(q.Filter.Query) == "" && (q.Resumable || len(q.Filter.Tags)+len(q.Filter.TagNames) > 0) {
 				return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 			}
-			// A studio or genre page asks every library for its facet. A
+			// A studio or genre request, typed or not, asks every library for its facet. A
 			// plugin that cannot apply it answers empty, not its whole
 			// catalogue: every music artist was listed under Netflix.
-			if facetListing && pq.PluginTitleFilter == nil && facetFilterDropped(q.Filter, pq.Filter) {
+			if q.MediaBrowserTypes && pq.PluginTitleFilter == nil && facetFilterDropped(q.Filter, pq.Filter) {
 				return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 			}
 			return s.pluginLibraryItems(ctx, v, lib, pq)
@@ -5171,7 +5171,13 @@ func (s *Service) ResolveFacet(ctx context.Context, viewer *core.Viewer, device 
 			// read, where the list of every studio of the library was hashed
 			// to find it. Which titles the viewer may see under it is the
 			// filtered page's business.
-			return s.resolveStudio(ctx, viewer, viewID, id)
+			found, err := s.resolveStudio(ctx, viewer, viewID, id)
+			if viewID == "" && errors.Is(err, core.ErrNotFound) {
+				if plugin, ok, pluginErr := s.resolvePluginFacet(ctx, viewer, "", kind, id); pluginErr != nil || ok {
+					return plugin, pluginErr
+				}
+			}
+			return found, err
 		}
 		if name := sqlFacets[kind]; name != "" && s.d.FacetFilter != nil {
 			// A genre, studio or country id names a value; which titles the
@@ -5181,6 +5187,13 @@ func (s *Service) ResolveFacet(ctx context.Context, viewer *core.Viewer, device 
 			if found, ok, err := s.resolveGlobalFacet(ctx, viewer, viewID, kind, name, id); err != nil || ok {
 				return found, err
 			}
+		}
+	}
+	// A plugin library lists only its most common values; an id is looked up
+	// among all of them.
+	if !isBuiltinView || viewID == "" {
+		if found, ok, err := s.resolvePluginFacet(ctx, viewer, viewID, kind, id); err != nil || ok {
+			return found, err
 		}
 	}
 	facets, err := s.Facets(ctx, viewer, device, viewID, kind)

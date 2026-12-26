@@ -99,7 +99,16 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 	switch {
 	case q.Filter.Person == 0:
 		mapped := mapFilterToFacets(rec.Decl, q.Filter)
-		if len(mapped) != 1 {
+		if groups := studioGroups(rec.Decl, q.Filter); len(groups) == 1 && len(mapped) == 0 {
+			// The name may be in any of the kind's studio fields: ask for it
+			// under each one the plugin can expand.
+			mapped = make(map[string][]string)
+			for _, alt := range groups[0].Any {
+				if expandable[alt.Field] {
+					mapped[alt.Field] = alt.Values
+				}
+			}
+		} else if len(groups) > 0 || len(mapped) != 1 {
 			return false
 		}
 		for field, vals := range mapped {

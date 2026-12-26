@@ -107,7 +107,7 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 		},
 		Lists: map[string]string{
 			"genre":  genreList,
-			"studio": projectedTextValues(d, []string{"studio", "studios", "channel", "publisher", "author"}),
+			"studio": projectedTextValues(d, core.StudioFieldKeys),
 		},
 	}
 	fields.Numbers["year"] = projectedTitleYear(d)

@@ -2120,6 +2120,26 @@ func (s *Service) HasFacetValue(ctx context.Context, libraryID core.LibraryID, l
 	return exists, err
 }
 
+// FindFacetValue returns the first text value of field that match accepts.
+func (s *Service) FindFacetValue(ctx context.Context, libraryID core.LibraryID, level, field string, match func(string) bool) (string, bool, error) {
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, `SELECT v_text FROM plugin_item_field_tally
+		WHERE library_id=? AND level=? AND field=? AND cnt>0`, int64(libraryID), level, field)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return "", false, err
+		}
+		if match(value) {
+			return value, true, nil
+		}
+	}
+	return "", false, rows.Err()
+}
+
 // FacetBuckets returns discrete filter buckets for a declared or envelope facet
 // field on libraryID, respecting library visibility policy:
 //   - date (and envelope released): UTC years ("2024"), newest year first

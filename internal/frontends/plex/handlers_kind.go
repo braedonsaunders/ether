@@ -486,7 +486,7 @@ func sanitizePluginSectionQuery(sec Section, q url.Values, iq frontend.ItemQuery
 						out.Filter.Genres = append(out.Filter.Genres, part)
 					}
 				}
-			case key == "studio" && hasAny("studio", "studios", "publisher", "author", "channel"):
+			case key == "studio" && hasAny(frontend.StudioFieldKeys...):
 				if v := strings.TrimSpace(val); v != "" && out.Filter.Studio == "" {
 					out.Filter.Studio = v
 				}

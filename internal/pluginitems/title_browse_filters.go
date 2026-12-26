@@ -52,7 +52,7 @@ func pluginTitleRequestPredicate(d store.Dialect, q BrowseQuery, decl plugins.Me
 			names = []string{f.Studio}
 		}
 		match, bind := store.FoldInSQL(d, "st.value", foldProjectionValues(names))
-		studios := projectedTextValues(d, []string{"studio", "studios", "channel", "publisher", "author"})
+		studios := projectedTextValues(d, core.StudioFieldKeys)
 		add("EXISTS (SELECT 1 FROM ("+studios+") st WHERE "+match+")", bind...)
 	}
 	if len(f.Tags) > 0 {

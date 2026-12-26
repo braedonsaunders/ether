@@ -58,7 +58,7 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		NoTotal: true, Query: strings.TrimSpace(query), Policy: policy, LibraryID: rec.LibraryID,
 		ViewerID: core.CatalogViewerID(ctx), Levels: levels, Watched: q.Watched,
 		PersonID: q.Filter.Person, ExcludeKeys: q.Filter.ExcludeKeys,
-		Facets: mapFilterToFacets(rec.Decl, q.Filter), Limit: min(core.SearchProviderLimit, pluginitems.MaxBrowseLimit),
+		Facets: mapFilterToFacets(rec.Decl, q.Filter), AnyGroups: studioGroups(rec.Decl, q.Filter), Limit: min(core.SearchProviderLimit, pluginitems.MaxBrowseLimit),
 	}
 	global := q.SearchView == ""
 	if len(q.Filter.TabRules) > 0 || q.Filter.TabFallback != "" {

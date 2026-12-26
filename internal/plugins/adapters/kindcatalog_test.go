@@ -333,6 +333,8 @@ func recordingsKindDecl(withLibrary bool) map[string]any {
 		},
 		"fields": []map[string]any{
 			{"key": "genre", "type": "string", "label": "Genre", "indexed": true},
+			{"key": "studios", "label": "Studios", "type": "strings", "indexed": true},
+			{"key": "developer", "label": "Developer", "type": "string", "indexed": true},
 			{"key": "durationSec", "type": "duration", "label": "Duration"},
 			{"key": "contentRating", "type": "string", "label": "Content rating"},
 		},
@@ -668,7 +670,7 @@ func TestSetupGatingOfflineBrowseRolesAndRemovePurge(t *testing.T) {
 			if b.ParentID == "" {
 				return plugins.Response{
 					Status: 200,
-					Body:   json.RawMessage(`{"items":[{"id":"alb-1","level":"album","title":"Harbour","year":2024,"childCount":2,"leafCount":2,"fields":{"genre":"ambient","contentRating":"PG-13"},"art":[{"role":"poster","url":"https://media.example/poster.jpg"}]}]}`),
+					Body:   json.RawMessage(`{"items":[{"id":"alb-1","level":"album","title":"Harbour","year":2024,"childCount":2,"leafCount":2,"fields":{"genre":"ambient","studios":["North Quay","Harbour Media"],"developer":"Pier Nine","contentRating":"PG-13"},"art":[{"role":"poster","url":"https://media.example/poster.jpg"}]}]}`),
 				}, nil
 			}
 			return plugins.Response{
@@ -832,6 +834,39 @@ func TestSetupGatingOfflineBrowseRolesAndRemovePurge(t *testing.T) {
 	facets, err := exp.Facets(ctx, h.users[1], core.Device{}, pluginView.ID, "genre")
 	if err != nil || len(facets) != 1 || facets[0].Title != "ambient" {
 		t.Fatalf("offline Facets: %+v %v", facets, err)
+	}
+
+	// The album names studios in two fields; every one of them lists, opens and
+	// filters. A title's studio and genre links resolve back to the titles that carry
+	// them, from the library and from the page of every library.
+	for kind, names := range map[string][]string{"studio": {"North Quay", "Harbour Media", "Pier Nine"}, "genre": {"ambient"}} {
+		ids, err := exp.NamedFacetIDs(ctx, h.users[1], core.Device{}, albumKey, kind, names)
+		if err != nil || len(ids) != len(names) {
+			t.Fatalf("NamedFacetIDs %s: %v %v", kind, ids, err)
+		}
+		for _, name := range names {
+			for _, view := range []string{pluginView.ID, ""} {
+				facet, err := exp.ResolveFacet(ctx, h.users[1], core.Device{}, view, kind, ids[name])
+				if err != nil || facet.Key != name {
+					t.Fatalf("ResolveFacet %s %q in %q: %+v %v", kind, name, view, facet, err)
+				}
+			}
+		}
+	}
+	// Jellyfin Web's studio page names no item type; the album that carries the
+	// studio is below the library's top level. The library offers no studio
+	// filter of its own, which must not turn the page into the whole library.
+	for name, want := range map[string]int{"North Quay": 1, "Pier Nine": 1, "Unknown House": 0} {
+		page, err := exp.LibraryItems(ctx, h.users[1], core.Device{}, pluginView.ID, frontend.ItemQuery{
+			Recursive: true, MediaBrowserTypes: true, Limit: 10, Filter: core.Filter{Studio: name},
+		})
+		if err != nil || len(page.Items) != want {
+			t.Fatalf("studio page %q: %+v %v, want %d", name, page.Items, err, want)
+		}
+	}
+	studios, err := exp.Facets(ctx, h.users[1], core.Device{}, pluginView.ID, "studio")
+	if err != nil || len(studios) != 3 {
+		t.Fatalf("studio list: %+v %v", studios, err)
 	}
 
 	if err := exp.SetPlayed(ctx, h.users[1], track1Key); err != nil {

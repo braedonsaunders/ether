@@ -405,6 +405,13 @@ func TestFacetAndPersonTalliesInvariants(t *testing.T) {
 	if len(fc.Items) != 1 || fc.Items[0].ID != "Café Noir" || fc.Items[0].Count != 1 {
 		t.Fatalf("FacetCollections(cafe) = %+v, want Café Noir count=1", fc.Items)
 	}
+	value, found, err := s.FindFacetValue(ctx, libID, "entry", "tags", func(v string) bool { return v == "Café Noir" })
+	if err != nil || !found || value != "Café Noir" {
+		t.Fatalf("FindFacetValue = %q %v %v", value, found, err)
+	}
+	if _, found, err := s.FindFacetValue(ctx, libID, "entry", "tags", func(string) bool { return false }); err != nil || found {
+		t.Fatalf("FindFacetValue without a match = %v %v", found, err)
+	}
 
 	// FindPersonID must resolve via plugin_item_person_tally (level='').
 	foundID, ok, err := s.FindPersonID(ctx, libID, nil, func(_ int64, name string) bool {
