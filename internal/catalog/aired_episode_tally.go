@@ -26,28 +26,42 @@ func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows [
 	if err != nil {
 		return nil, err
 	}
-	if len(waiting) == 0 {
-		return c.airedEpisodeTallies(ctx, userID, shows, settled, judge)
+	out, listed, err := c.airedEpisodeTallies(ctx, userID, shows, settled, judge)
+	if err != nil || len(waiting) == 0 {
+		return out, err
 	}
-	var others, held []core.RatingKey
-	named, waits := slices.Clone(judge), map[core.RatingKey]bool{}
-	for _, show := range shows {
-		if len(waiting[show]) == 0 {
-			others = append(others, show)
+	// What all viewers share counts every aired episode of the catalogue's own order. The
+	// viewer hasn't seen the waiting ones, so they are simply taken off.
+	var held, named []core.RatingKey
+	waits := map[core.RatingKey]bool{}
+	for show, episodes := range waiting {
+		if !slices.Contains(listed, show) {
+			tally := out[show]
+			for _, episode := range episodes {
+				if season, ok := tally.Seasons[episode.season]; ok && episode.key < canonicalEpisodesEnd {
+					season.Aired--
+					tally.Total--
+					if tally.Seasons[episode.season] = season; season.Aired == 0 {
+						delete(tally.Seasons, episode.season)
+					}
+				}
+			}
+			out[show] = tally
 			continue
 		}
 		held = append(held, show)
-		for _, episode := range waiting[show] {
+		for _, episode := range episodes {
 			if !slices.Contains(judge, episode.key) {
 				named, waits[episode.key] = append(named, episode.key), true
 			}
 		}
 	}
-	out, err := c.airedEpisodeTallies(ctx, userID, others, settled, judge)
-	if err != nil {
-		return nil, err
+	if len(named) == 0 {
+		return out, nil
 	}
-	rest, err := c.airedEpisodeTallies(ctx, userID, held, settled, named)
+	// Another order has other seasons. There the episodes are read once more, with the
+	// waiting ones apart.
+	rest, _, err := c.airedEpisodeTallies(ctx, userID, held, settled, append(named, judge...))
 	if err != nil {
 		return nil, err
 	}
@@ -60,12 +74,17 @@ func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows [
 	return out, nil
 }
 
-func (c *Catalog) airedEpisodeTallies(ctx context.Context, userID int64, shows []core.RatingKey, settled time.Time, judge []core.RatingKey) (map[core.RatingKey]core.AiredEpisodeTally, error) {
+// canonicalEpisodesEnd is above every key of the catalogue's own order.
+const canonicalEpisodesEnd core.RatingKey = 5000000000000000
+
+// airedEpisodeTallies also returns the shows whose episodes it read one by one, because
+// the counts that all viewers share don't answer for them.
+func (c *Catalog) airedEpisodeTallies(ctx context.Context, userID int64, shows []core.RatingKey, settled time.Time, judge []core.RatingKey) (_ map[core.RatingKey]core.AiredEpisodeTally, listed []core.RatingKey, _ error) {
 	out := make(map[core.RatingKey]core.AiredEpisodeTally, len(shows))
 	var keys []core.RatingKey
 	for _, show := range shows {
 		if show == 0 || show.Kind() != core.KindShow {
-			return nil, errors.New("catalog: invalid aired episode query")
+			return nil, nil, errors.New("catalog: invalid aired episode query")
 		}
 		if _, ok := out[show]; !ok {
 			out[show] = core.AiredEpisodeTally{Seasons: map[int]core.EpisodeTally{}}
@@ -86,30 +105,30 @@ func (c *Catalog) airedEpisodeTallies(ctx context.Context, userID int64, shows [
 	if len(keys) > 0 {
 		chosen, err := c.readShowOrders(ctx, keys)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if settle >= asOf && len(named) == 0 {
 			if keys, err = c.sharedEpisodeTallies(ctx, userID, asOf, keys, chosen, out); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if len(keys) == 0 {
-				return out, nil
+				return out, keys, nil
 			}
 		}
 		query, args, err := c.airedEpisodeTallyQuery(ctx, keys, chosen, userID, asOf, settle, named)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, args...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for rows.Next() {
 			var show, key int64
 			var season, n, played int
 			if err := rows.Scan(&show, &season, &key, &n, &played); err != nil {
 				rows.Close()
-				return nil, err
+				return nil, nil, err
 			}
 			tally, ok := out[core.RatingKey(show)]
 			if !ok {
@@ -128,10 +147,10 @@ func (c *Catalog) airedEpisodeTallies(ctx context.Context, userID int64, shows [
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return out, nil
+	return out, keys, nil
 }
 
 // sharedEpisodeTallies fills out for the shows in the catalogue's own order from
