@@ -43,7 +43,7 @@ func TestHomeAfterAChangedSetting(t *testing.T) {
 					fresh := frontend.PageFreshness{Config: 1, HomeLook: 1, HomeLimits: 1, LibraryRights: 1, AccountAccess: 1, Safety: 1}
 					var catalog batchCatalog
 					f := newFixture(func(d *testServerDeps) {
-						catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil}
+						catalog = batchCatalog{fakeCatalog: d.Catalog.(*fakeCatalog)}
 						d.Catalog = catalog
 						d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
 							return experience.HomeRevision{ScopedSectionHubs: true, Viewer: "1.1.1.1.1.1.1.0"}, nil
@@ -145,7 +145,7 @@ func TestHomeUnderWayLacksWhatWasTakenAway(t *testing.T) {
 					var cols *fakeCollections
 					live := &onNowLineup{channels: []string{"one", "two"}, start: airing}
 					f := newFixture(func(d *testServerDeps) {
-						catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil}
+						catalog = batchCatalog{fakeCatalog: d.Catalog.(*fakeCatalog)}
 						d.Catalog = catalog
 						cols = d.Collections.(*fakeCollections)
 						d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
