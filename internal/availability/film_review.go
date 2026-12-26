@@ -3,8 +3,11 @@ package availability
 import (
 	"cmp"
 	"context"
+	"database/sql"
+	"slices"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
@@ -99,16 +102,44 @@ func (s *Service) askRefusalsAgain(ctx context.Context) error {
 	if s.startedAt.IsZero() {
 		s.startedAt = s.now()
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE availability_releases SET next_check=0 WHERE (id,rating_key,source_id) IN (
- SELECT id,rating_key,source_id FROM availability_releases WHERE state='policy' AND reason IN (?,?) AND next_check>0 AND next_check<?
- ORDER BY priority DESC,rating_key,id LIMIT ?)`,
+	// Reading and sorting them needs no writer; each part is changed by its keys.
+	rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id FROM availability_releases WHERE state='policy' AND reason IN (?,?) AND next_check>0 AND next_check<?
+ ORDER BY priority DESC,rating_key,id LIMIT ?`,
 		releasepolicy.PostedBeforeHomeRelease, releasepolicy.PostedBeforeScreening, s.startedAt.Add(24*time.Hour).Unix(), staleRefusals)
 	if err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	s.refusalsAsked = err == nil && n < staleRefusals
-	return err
+	defer rows.Close()
+	type refusal struct {
+		id, source string
+		key        int64
+	}
+	var refusals []refusal
+	for rows.Next() {
+		var r refusal
+		if err := rows.Scan(&r.id, &r.key, &r.source); err != nil {
+			return err
+		}
+		refusals = append(refusals, r)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for part := range slices.Chunk(refusals, 250) {
+		if err := store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
+			for _, r := range part {
+				if _, err := tx.ExecContext(ctx, `UPDATE availability_releases SET next_check=0 WHERE id=? AND rating_key=? AND source_id=? AND state='policy'`, r.id, r.key, r.source); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	s.refusalsAsked = len(refusals) < staleRefusals
+	return nil
 }
 
 // reviewFilms judges the due copies of films that aren't shown yet, each film from
@@ -129,8 +160,16 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 		return nil
 	}
 	now := input.now
-	query := `SELECT rating_key FROM availability_releases AS release WHERE next_check<=? AND rating_key>=? AND rating_key<?`
-	args := []any{now.Unix(), int64(core.MovieKey(0)), int64(core.ShowKey(0))}
+	// A change of the owner's settings judges also what isn't due, as the checks do.
+	query, args := `SELECT rating_key FROM availability_releases AS release WHERE next_check<=?`, []any{now.Unix()}
+	if s.reviewPolicy != input.policy {
+		s.reviewPolicy, s.filmsReviewed = input.policy, nil // judged by other settings
+	}
+	if s.lastReviewPolicy != input.policy {
+		query, args = `SELECT rating_key FROM availability_releases AS release WHERE (next_check<=? OR policy<>?)`, append(args, input.policy)
+	}
+	query += ` AND rating_key>=? AND rating_key<?`
+	args = append(args, int64(core.MovieKey(0)), int64(core.ShowKey(0)))
 	if mode == config.ModePlayable && s.hasGateTable && input.gatePolicy != "" {
 		query += ` AND NOT ` + store.AvailabilityGateVisibleSQL("release.rating_key")
 		args = append(args, input.gatePolicy)
@@ -157,8 +196,12 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 	}
 	err = rows.Err()
 	rows.Close()
-	if err != nil || len(keys) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(keys) == 0 {
+		s.lastReviewPolicy = input.policy
+		return nil
 	}
 	parent := ctx
 	s.filmsInReview = true
@@ -178,23 +221,48 @@ func (s *Service) reviewFilms(ctx context.Context) error {
 		if s.filmsReviewed == nil {
 			s.filmsReviewed = map[core.RatingKey]time.Time{}
 		}
-		s.filmsReviewed[key] = now.Add(filmReviewRest)
-		if err := s.reviewFilm(ctx, online, input, ev, key, mode == config.ModeDigital); err != nil {
+		judged, err := s.reviewFilm(ctx, online, input, ev, key, mode == config.ModeDigital)
+		if err != nil {
+			s.filmsReviewed[key] = now.Add(filmReviewRest) // it doesn't hold up the others
 			return err
+		}
+		if judged {
+			s.filmsReviewed[key] = now.Add(filmReviewRest)
 		}
 	}
 	return nil
 }
 
-func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapshot, ev core.FeedEvaluation, key core.RatingKey, digital bool) error {
+// reviewFilm reports whether it judged the film. One whose dates there was no time to
+// ask for isn't judged and stays due.
+func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapshot, ev core.FeedEvaluation, key core.RatingKey, digital bool) (bool, error) {
 	t, err := s.verifyTitle(ctx, key, input.now)
 	if err != nil || t == nil || t.Adult || !t.IsReleased(input.now) {
-		return nil // the checks set these aside
+		return true, nil // the checks set these aside
 	}
-	t = s.withReleaseDates(online, t, input.now)
+	next := input.now.Add(24 * time.Hour).Unix()
+	ask := func() (bool, error) {
+		if online.Err() != nil {
+			return false, ctx.Err()
+		}
+		dated, err := s.readReleaseDates(online, t)
+		if err != nil {
+			if online.Err() != nil {
+				return false, ctx.Err()
+			}
+			next = input.now.Add(catalog.ReleaseDatesRetry).Unix()
+		}
+		t = dated
+		return true, nil
+	}
+	if releasepolicy.MoviePublicationFor(t, input.now).DatesUnknown {
+		if asked, err := ask(); !asked {
+			return false, err
+		}
+	}
 	saved, err := s.savedFilmCopies(ctx, key)
 	if err != nil || len(saved) == 0 {
-		return err
+		return true, err
 	}
 	releases := make([]core.Release, len(saved))
 	for i, c := range saved {
@@ -202,31 +270,37 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 	}
 	verdicts, err := ev.Evaluate(ctx, t, releases)
 	if err != nil || len(verdicts) != len(saved) {
-		return err
+		return true, err
 	}
-	if allDoubted(verdicts) && online.Err() == nil {
-		// A home date or a watch provider may have come in since. The catalogue asks
-		// once a day.
-		dated := s.readReleaseDates(online, t)
-		if releasepolicy.MoviePublicationFor(dated, input.now) != releasepolicy.MoviePublicationFor(t, input.now) {
-			t = dated
+	if allDoubted(verdicts) {
+		// A home date or a watch provider may have come in since.
+		before := releasepolicy.MoviePublicationFor(t, input.now)
+		if asked, err := ask(); !asked {
+			return false, err
+		}
+		if releasepolicy.MoviePublicationFor(t, input.now) != before {
 			if verdicts, err = ev.Evaluate(ctx, t, releases); err != nil || len(verdicts) != len(saved) {
-				return err
+				return true, err
 			}
 		}
 	}
 	tx, finish, err := s.beginPolicyWrite(ctx, input.policy)
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer finish()
-	next := input.now.Add(24 * time.Hour).Unix()
 	real := false
 	for i, v := range verdicts {
 		c := saved[i]
 		if v.Reason == "" {
 			real = real || releasepolicy.NamesHomeSource(c.release)
 			if !digital {
+				// A copy that was refused before goes to the checks now.
+				if _, err := tx.ExecContext(ctx, `UPDATE availability_releases SET state='observed',reason='',next_check=0
+ WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=? AND state='policy' AND next_check>?`,
+					c.id, int64(key), c.source, c.generation, c.revision, input.now.Unix()); err != nil {
+					return true, err
+				}
 				continue
 			}
 		}
@@ -235,26 +309,26 @@ func (s *Service) reviewFilm(ctx, online context.Context, input discoverySnapsho
 			state = "observed"
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE availability_releases SET state=?,reason=?,verified_at=0,policy=?,next_check=?
- WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=? AND next_check<=?`,
-			state, v.Reason, input.policy, next, c.id, int64(key), c.source, c.generation, c.revision, input.now.Unix()); err != nil {
-			return err
+ WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=? AND (next_check<=? OR policy<>?)`,
+			state, v.Reason, input.policy, next, c.id, int64(key), c.source, c.generation, c.revision, input.now.Unix(), input.policy); err != nil {
+			return true, err
 		}
 	}
 	changed := false
 	if real && !releasepolicy.MoviePublicationFor(t, input.now).DatesUnknown {
 		added, err := insertHomeReleaseSources(ctx, tx, []core.RatingKey{key})
 		if err != nil {
-			return err
+			return true, err
 		}
 		changed = added > 0
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return true, err
 	}
 	if changed {
 		s.gateChanged()
 	}
-	return nil
+	return true, nil
 }
 
 // hideUnavailableFilm takes a film away that was shown before a check, when every

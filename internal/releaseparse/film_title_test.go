@@ -48,3 +48,21 @@ func TestFilmTitlesBeforeTheYear(t *testing.T) {
 		t.Errorf("a film called Uncut is read as %q", got)
 	}
 }
+
+func TestSameFilmWords(t *testing.T) {
+	for _, tc := range []struct {
+		got, want string
+		same      bool
+	}{
+		{"Anna Peter s Winter", "Anna & Peter's Winter", true},
+		{"Anna and Peters Winter", "Anna & Peter's Winter", true},
+		{"Harbor Lights", "Harbor & Lights", true},
+		{"The House of the Lost", "House of Lost", false},
+		{"Anna Peter s Winter 2", "Anna & Peter's Winter", false},
+		{"Winter Anna Peter s Winter", "Anna & Peter's Winter", false},
+	} {
+		if got := SameFilmWords(tc.got, tc.want); got != tc.same {
+			t.Errorf("%q for %q: %v, want %v", tc.got, tc.want, got, tc.same)
+		}
+	}
+}

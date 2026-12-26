@@ -43,7 +43,7 @@ func (s *Service) MovieReleaseTitleConflicts(ctx context.Context, t *core.Title,
 	keep := core.KeepWork(ctx)
 	rel = s.applyVerifiedTitleIDsFor(keep, rel, t, req)
 	if s.checkReleaseIdentity(keep, rel, t, req, false, nil).reason != "" {
-		return !s.looselyNamed(ctx, t, req, rel)
+		return s.nearlyNamed(ctx, t, req, rel) == releasepolicy.NameOther
 	}
 	check := s.movieTitleCheck(ctx, t, req)
 	return check != nil && check(rel)
@@ -107,13 +107,19 @@ func movieNameMatches(info core.ReleaseInfo, t *core.Title, req core.SearchReque
 	if releaseparse.TitleMatches(info, req.Title) || releaseparse.TitleMatches(info, t.Title) {
 		return true
 	}
-	return slices.ContainsFunc(append(expectedTitlesFor(t, req), t.Title), func(want string) bool {
-		return slices.ContainsFunc(releaseparse.FilmTitles(info.Title), func(title string) bool { return releaseparse.TitlesMatch(title, want) })
-	})
+	names := expectedTitlesFor(t, req)
+	stripped, hasLanguage := releaseparse.StripTrailingLanguage(info.Title)
+	return slices.ContainsFunc(names, func(want string) bool {
+		return releaseparse.TitleMatches(info, want) || (hasLanguage && releaseparse.TitlesMatch(stripped, want))
+	}) || (hasLanguage && releaseparse.TitlesMatch(stripped, t.Title))
 }
 
 // otherFilmsTTL is how long an answer about other films of a name is kept.
 const otherFilmsTTL = 10 * time.Minute
+
+// otherFilmsPause is how long nobody at a screen waits for such an answer again after
+// one didn't come in time.
+const otherFilmsPause = 5 * time.Second
 
 type otherFilmQuestion struct {
 	wanted core.RatingKey
@@ -126,37 +132,56 @@ type otherFilmAnswer struct {
 	until time.Time
 }
 
-// looselyNamed reports a copy of a new film whose name or year fits only loosely, when
-// the catalogue answers that no other film has them. Without an answer it isn't this
-// film: playing another one is worse than not finding this one. For older films names
-// and years are compared exactly.
-func (s *Service) looselyNamed(ctx context.Context, t *core.Title, req core.SearchRequest, rel core.Release) bool {
-	if s.otherFilmNamed == nil || t == nil || t.Type != core.TypeMovie || req.ManualQuery != "" || t.Key.Kind() != core.KindMovie ||
-		releasepolicy.MoviePublicationFor(t, s.now()).DoubtOver || !releasepolicy.LooselyFits(t, rel) {
-		return false
+// patientLookupBudget is how long background work waits for the same answer.
+const patientLookupBudget = 10 * time.Second
+
+// nearlyNamed says how a copy that isn't exactly the film's by its name is still its:
+// by the same words written in another way, or, for a new film, with a name or a year
+// that fits only loosely. The catalogue must answer that no other film has the copy's name and year.
+// Without an answer it isn't this film: playing another one is worse than not finding
+// this one.
+func (s *Service) nearlyNamed(ctx context.Context, t *core.Title, req core.SearchRequest, rel core.Release) releasepolicy.NameFit {
+	if s.otherFilmNamed == nil || t == nil || t.Type != core.TypeMovie || req.ManualQuery != "" || t.Key.Kind() != core.KindMovie {
+		return releasepolicy.NameOther
 	}
+	fit := releasepolicy.NearlyFits(t, rel)
+	if fit == releasepolicy.NameOther || fit == releasepolicy.NameLoose && releasepolicy.MoviePublicationFor(t, s.now()).DoubtOver ||
+		!s.noOtherFilm(ctx, t, rel) {
+		return releasepolicy.NameOther
+	}
+	return fit
+}
+
+func (s *Service) noOtherFilm(ctx context.Context, t *core.Title, rel core.Release) bool {
 	info := rel.Info
 	if info.Title == "" {
 		info = releaseparse.Parse(rel.Name)
 	}
 	q, now := otherFilmQuestion{t.Key, info.Title, info.Year}, s.now()
+	patient := core.KeepWork(ctx) || core.PatientAnswers(ctx)
 	s.bgMu.Lock()
 	a, ok := s.otherFilms[q]
+	silent := now.Before(s.otherFilmsSilent)
 	s.bgMu.Unlock()
 	if ok && now.Before(a.until) {
 		return !a.known
 	}
-	if !core.KeepWork(ctx) {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, movieTitleLookupBudget)
-		defer cancel()
+	budget := patientLookupBudget
+	if !patient {
+		if silent {
+			return false // the same Play has waited for an answer already
+		}
+		budget = movieTitleLookupBudget
 	}
-	other, err := s.otherFilmNamed(ctx, q.wanted, q.name, q.year)
-	if err != nil || ctx.Err() != nil {
-		return false
-	}
+	ask, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	other, err := s.otherFilmNamed(ask, q.wanted, q.name, q.year)
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
+	if err != nil || ask.Err() != nil {
+		s.otherFilmsSilent = now.Add(otherFilmsPause)
+		return false
+	}
 	for old, a := range s.otherFilms {
 		if !now.Before(a.until) {
 			delete(s.otherFilms, old)

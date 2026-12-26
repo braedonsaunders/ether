@@ -138,6 +138,8 @@ type Service struct {
 	filmsRejudged        bool                         // guarded by runMu
 	refusalsAsked        bool                         // guarded by runMu
 	filmsInReview        bool                         // guarded by runMu
+	reviewPolicy         string                       // of filmsReviewed; guarded by runMu
+	lastReviewPolicy     string                       // by which every film has been judged; guarded by runMu
 	filmsReviewed        map[core.RatingKey]time.Time // when a film may be judged again; guarded by runMu
 	filmChecks           map[core.RatingKey]int       // copies checked outside the allowance in this cycle; guarded by runMu
 	snapMu               sync.RWMutex
@@ -530,21 +532,24 @@ func (s *Service) withReleaseDates(ctx context.Context, t *core.Title, now time.
 	if !releasepolicy.MoviePublicationFor(t, now).DatesUnknown {
 		return t
 	}
-	return s.readReleaseDates(ctx, t)
+	dated, _ := s.readReleaseDates(ctx, t)
+	return dated
 }
 
-// readReleaseDates asks for a film's dates again, as often as the catalogue allows.
-func (s *Service) readReleaseDates(ctx context.Context, t *core.Title) *core.Title {
+// readReleaseDates asks for a film's dates again, as often as the catalogue allows. An
+// error tells that no answer came; the title is still the stored one.
+func (s *Service) readReleaseDates(ctx context.Context, t *core.Title) (*core.Title, error) {
 	c, ok := s.d.Catalog.(interface {
 		ReadReleaseDates(context.Context, core.RatingKey) (*core.Title, error)
 	})
 	if !ok {
-		return t
+		return t, nil
 	}
-	if dated, err := c.ReadReleaseDates(ctx, t.Key); err == nil && dated != nil {
-		return dated
+	dated, err := c.ReadReleaseDates(ctx, t.Key)
+	if err != nil || dated == nil {
+		return t, err
 	}
-	return t
+	return dated, nil
 }
 
 // RequestDiscoverySeed records demand for discovery seeding on the next
@@ -613,6 +618,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		return nil
 	}
 	defer s.runMu.Unlock()
+	ctx = core.WithPatientAnswers(ctx)
 	// The check of saved releases reads all that are due. Behind the server it
 	// waits for the first pages after a start; the next cycle does it.
 	verify := seedDiscovery || s.settled()
@@ -823,6 +829,18 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	if gateExclude != "" {
 		args = append(args, gp)
 	}
+	// All copies of a hidden film are judged together first, and TMDB is asked if
+	// nothing speaks for them. Until then the film takes no place here.
+	reviewed := ""
+	if s.filmsInReview && s.hasGateTable && gp != "" {
+		keys := make([]core.RatingKey, 0, len(s.filmsReviewed))
+		for key := range s.filmsReviewed {
+			keys = append(keys, key)
+		}
+		source, encoded := s.discoveryKeys(keys)
+		reviewed = " AND (NOT " + filmKeysSQL + " OR " + store.AvailabilityGateVisibleSQL("release.rating_key") + " OR release.rating_key IN (" + source + "))"
+		args = append(args, gp, encoded)
+	}
 	queuePriority := "priority"
 	if s.hasCatalogTitles {
 		// Use keyed lookups on the due queue so existing observations pick up
@@ -849,7 +867,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
  SELECT id,rating_key,source_id,generation,policy,attempts,revision,check_at,check_result,check_scope,invalidated,recovery,priority,first_seen,
  ROW_NUMBER() OVER (PARTITION BY recovery,rating_key ORDER BY
  CASE WHEN recovery THEN 0 WHEN check_result='verified' AND check_at>? THEN 1 WHEN verified_at=0 THEN 2 ELSE 3 END,attempts,last_seen DESC,id) AS position
- FROM classified AS release WHERE recovery OR (`+normal+gateExclude+`)
+ FROM classified AS release WHERE (recovery OR (`+normal+gateExclude+`))`+reviewed+`
  ), ranked AS (
  SELECT candidate.*, `+queuePriority+` AS queue_priority,
  COALESCE((SELECT MAX(CASE WHEN last_attempt_at>0 THEN last_attempt_at
@@ -926,11 +944,6 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			continue
 		}
 		film := q.key.Kind() == core.KindMovie
-		if _, reviewed := s.filmsReviewed[q.key]; film && s.filmsInReview && !reviewed && !s.isGateOpen(parent, gp, q.key) {
-			// All its copies are judged together first, and TMDB is asked if nothing
-			// speaks for them. One copy judged alone would wait for a day.
-			continue
-		}
 		gateOpen := s.isGateOpenFor(parent, gp, q.key, cfg.Verify || film)
 		titleChecked := gateOpen || (fresh[q.key] && !s.hasGateTable)
 		olderGeneration := f.Generation != q.generation

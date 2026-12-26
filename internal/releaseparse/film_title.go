@@ -15,6 +15,16 @@ var otherWorks = map[string]bool{
 	"parody": true, "soundtrack": true, "featurette": true, "documentary": true, "story": true, "vs": true, "versus": true, "return": true, "sequel": true,
 }
 
+// SameFilmWords compares two titles that differ at most in "and", "&" and a lost
+// apostrophe ("Anna Peter s Winter" for "Anna & Peter's Winter").
+func SameFilmWords(got, want string) bool {
+	words := func(title string) string {
+		return strings.Join(slices.DeleteFunc(strings.Fields(NormalizeTitle(title)), func(word string) bool { return word == "and" }), "")
+	}
+	g, w := words(got), words(want)
+	return len(w) >= 5 && g == w
+}
+
 // FilmTitleWithin compares a release's title with a film's more loosely than
 // TitlesMatch, for names long enough that nothing else is likely to be meant. It lets
 // pass: "and", "&", articles and a lost apostrophe; up to three words of a series or

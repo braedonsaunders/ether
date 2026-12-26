@@ -446,7 +446,7 @@ func (s *Service) HomeCopyReal(ctx context.Context, t *core.Title, releases []co
 	}
 	uses := s.filmUses(ctx, t, namesakes, releases, nil, nil)
 	for i, r := range releases {
-		if releasepolicy.NamesHomeSource(r) && (uses == nil || uses[i].Use.Shows()) && (releasepolicy.FitsFilm(t, r) || s.looselyNamed(ctx, t, core.SearchRequest{}, r)) {
+		if releasepolicy.NamesHomeSource(r) && (uses == nil || uses[i].Use.Shows()) && (releasepolicy.FitsFilm(t, r) || s.nearlyNamed(ctx, t, core.SearchRequest{}, r) != releasepolicy.NameOther) {
 			return true
 		}
 	}

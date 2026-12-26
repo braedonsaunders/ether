@@ -40,7 +40,7 @@ type FilmCopy struct {
 	Media   *core.MediaInfo // read from the file itself; nil = not read
 	Fits    bool            // the caller knows already that it is this film
 	// NoOtherFilm tells that the catalogue was asked and knows no other film of the
-	// copy's name and year, so that LooselyFits is enough while the film is new.
+	// copy's name and year, so that NearlyFits is enough.
 	NoOtherFilm bool
 }
 
@@ -150,7 +150,7 @@ func (p MoviePublication) copyFacts(t *core.Title, c FilmCopy) copyFacts {
 	}
 	switch {
 	case f.own:
-	case !c.Fits && !fitsFilm(t, r, info) && !(c.NoOtherFilm && !p.DoubtOver && LooselyFits(t, r)):
+	case !c.Fits && !fitsFilm(t, r, info) && !(c.NoOtherFilm && p.takesName(NearlyFits(t, r))):
 		f.refused = AnotherFilm
 	case !p.DoubtOver && !p.ScreeningCutoff.IsZero() && !c.Posted.IsZero() && c.Posted.Before(p.ScreeningCutoff):
 		f.refused = PostedBeforeScreening
@@ -168,6 +168,12 @@ func FitsFilm(t *core.Title, r core.Release) bool {
 	return fitsFilm(t, r, info)
 }
 
+// takesName reports whether a name that fits in this way is enough: a loose one only
+// while the film is new.
+func (p MoviePublication) takesName(fit NameFit) bool {
+	return fit == NameSpelled || fit == NameLoose && !p.DoubtOver
+}
+
 func fitsFilm(t *core.Title, r core.Release, info core.ReleaseInfo) bool {
 	if r.OwnerMatch {
 		return true
@@ -176,11 +182,7 @@ func fitsFilm(t *core.Title, r core.Release, info core.ReleaseInfo) bool {
 		return matched
 	}
 	names := filmNames(t)
-	return aFilm(r, info, names) && releaseparse.YearMatches(info.Year, t.Year) &&
-		slices.ContainsFunc(releaseparse.FilmTitles(info.Title), func(title string) bool {
-			info.Title = title
-			return releaseparse.TitleMatchesAny(info, t.Title, names)
-		})
+	return aFilm(r, info, names) && releaseparse.YearMatches(info.Year, t.Year) && nameFits(info.Title, names)
 }
 
 func aFilm(r core.Release, info core.ReleaseInfo, names []string) bool {
@@ -191,20 +193,48 @@ func filmNames(t *core.Title) []string {
 	return slices.DeleteFunc(append([]string{t.Title, t.OriginalTitle, t.EnglishTitle}, t.AlternativeTitles...), func(name string) bool { return name == "" })
 }
 
-// LooselyFits reports a release that is the film only when its name or year is taken
-// less exactly, as release groups and festivals write them for a new film. The caller
-// must know that no other film has the release's name and year.
-func LooselyFits(t *core.Title, r core.Release) bool {
+// nameFits compares a release's title, with or without the language behind it.
+func nameFits(title string, names []string) bool {
+	short, _ := releaseparse.StripTrailingLanguage(title)
+	return slices.ContainsFunc(names, func(name string) bool {
+		return releaseparse.TitlesMatch(title, name) || releaseparse.TitlesMatch(short, name)
+	})
+}
+
+// NameFit is how a release that isn't exactly the film's can still be its.
+type NameFit int
+
+const (
+	NameOther   NameFit = iota // another film's
+	NameSpelled                // the film's name with an edition behind it, or without "&" or an apostrophe
+	NameLoose                  // only when its name or its year is taken less exactly
+)
+
+// NearlyFits says how a release that FitsFilm refuses can be the film's: by the same
+// words, written without "&" or an apostrophe or with an edition before the year, or,
+// as release groups and festivals write a new film, with a name or a year that fits
+// only loosely, never both. The caller must know that no other film has the release's
+// name and year.
+func NearlyFits(t *core.Title, r core.Release) NameFit {
 	info := r.Info
 	if info.Title == "" {
 		info = releaseparse.Parse(r.Name)
 	}
-	if _, conflict := releaseparse.CompareTitleIDs(r.ReportedTitleIDs(), t.IDs); conflict || info.Year == 0 || fitsFilm(t, r, info) {
-		return false
-	}
 	names := filmNames(t)
-	return aFilm(r, info, names) && yearNearby(t, info) && (releaseparse.TitleMatchesAny(info, t.Title, names) ||
-		slices.ContainsFunc(names, func(name string) bool { return releaseparse.FilmTitleWithin(info.Title, name) }))
+	if _, conflict := releaseparse.CompareTitleIDs(r.ReportedTitleIDs(), t.IDs); conflict || info.Year == 0 || fitsFilm(t, r, info) || !aFilm(r, info, names) {
+		return NameOther
+	}
+	named := slices.ContainsFunc(releaseparse.FilmTitles(info.Title), func(title string) bool {
+		return nameFits(title, names) || slices.ContainsFunc(names, func(name string) bool { return releaseparse.SameFilmWords(title, name) })
+	})
+	switch year := releaseparse.YearMatches(info.Year, t.Year); {
+	case named && year:
+		return NameSpelled
+	case named && yearNearby(t, info),
+		year && slices.ContainsFunc(names, func(name string) bool { return releaseparse.FilmTitleWithin(info.Title, name) }):
+		return NameLoose
+	}
+	return NameOther
 }
 
 // yearNearby compares years. Festivals and other countries can be years apart, so for

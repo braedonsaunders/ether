@@ -293,7 +293,6 @@ func TestLooseNamesNeedAnAnswerAndANewFilm(t *testing.T) {
 		{"The Baker and the Thief", "The.Baker.and.the.Thief.2023.1080p.WEB-DL.H264-AAA"},
 		{"The Baker and the Thief", "Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA"},
 		{"Harbour of the Quiet Men", "Beneath.the.Harbour.of.the.Quiet.Men.2026.1080p.WEB-DL.H264-AAA"},
-		{"Anna & Peter's Winter", "Anna.Peter.s.Winter.2026.1080p.WEB-DL.H264-AAA"},
 		{"Le Marin: Tempete", "Le.Marin.Tempete.part.2.2026.1080p.WEB-DL.H264-AAA"},
 	} {
 		copyOf := filmRel(tc.copy, 3)
@@ -380,5 +379,67 @@ func TestShownFilmPlaysBesideANamesake(t *testing.T) {
 	}
 	if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err != nil {
 		t.Errorf("doesn't play: %v", err)
+	}
+}
+
+// A name and a year that both fit only loosely are another film, whatever the catalogue
+// says. An edition in the name is the film's, old or new, unless another one is called
+// so.
+func TestNamesThatCouldBeAnotherFilm(t *testing.T) {
+	known := map[string]bool{}
+	ask := Options{OtherFilmNamed: func(_ context.Context, _ core.RatingKey, name string, _ int) (bool, error) { return known[name], nil }}
+	film := recentFilm(60, -20)
+	film.Title, film.OriginalTitle = "The Baker and the Thief", ""
+	old := *film
+	old.Year = 2016
+	old.Released, old.CinemaReleased, old.FirstPublicScreening = film.Released.AddDate(-10, 0, 0), film.Released.AddDate(-10, 0, 0), film.Released.AddDate(-10, 0, 0)
+	old.HomeVideoReleased, old.HomeReleased = old.Released.AddDate(0, 3, 0), old.Released.AddDate(0, 3, 0)
+	anna, oldAnna := *film, old
+	anna.Title, oldAnna.Title = "Anna & Peter's Winter", "Anna & Peter's Winter"
+	winter, oldWinter := &anna, oldAnna
+	for _, tc := range []struct {
+		name  string
+		film  *core.Title
+		copy  string
+		other string
+		plays bool
+	}{
+		{"both loose", film, "Hikari.The.Baker.and.the.Thief.2023.1080p.WEB-DL.H264-AAA", "", false},
+		{"an edition", film, "The.Baker.and.the.Thief.Restored.2026.1080p.WEB-DL.H264-AAA", "", true},
+		{"an edition of an old film", &old, "The.Baker.and.the.Thief.German.REMASTERED.2016.1080p.BluRay.H264-AAA", "", true},
+		{"a film that is called so", &old, "The.Baker.and.the.Thief.Restored.2016.1080p.BluRay.H264-AAA", "The Baker and the Thief Restored", false},
+		{"no & and no apostrophe", winter, "Anna.Peter.s.Winter.2026.1080p.WEB-DL.H264-AAA", "", true},
+		{"the same, an old film", &oldWinter, "Anna.Peter.s.Winter.2016.1080p.BluRay.H264-AAA", "", true},
+		{"the same, another film", &oldWinter, "Anna.Peter.s.Winter.2016.1080p.BluRay.H264-AAA", "Anna Peter s Winter", false},
+		{"a language", &old, "The.Baker.and.the.Thief.German.2016.1080p.BluRay.H264-AAA", "", true},
+	} {
+		clear(known)
+		known[tc.other] = tc.other != ""
+		copyOf := filmRel(tc.copy, 3)
+		s := filmService(t, ask, copyOf)
+		if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: tc.film, Client: webCaps()}); (err == nil) != tc.plays {
+			t.Errorf("%s (%s): Play: %v, want it to play=%v", tc.name, copyOf.Info.Title, err, tc.plays)
+		}
+		if got := s.HomeCopyReal(t.Context(), tc.film, []core.Release{copyOf}); got != tc.plays {
+			t.Errorf("%s: out at home=%v, want %v", tc.name, got, tc.plays)
+		}
+	}
+}
+
+// Somebody at a screen waits once for a catalogue that doesn't answer.
+func TestSilentCatalogueIsAskedOnceInAPlay(t *testing.T) {
+	asked := 0
+	s := filmService(t, Options{OtherFilmNamed: func(ctx context.Context, _ core.RatingKey, _ string, _ int) (bool, error) {
+		asked++
+		<-ctx.Done()
+		return false, ctx.Err()
+	}}, filmRel("Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA", 3), filmRel("Umi.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-BBB", 3))
+	film := recentFilm(60, -20)
+	film.Title, film.OriginalTitle = "The Baker and the Thief", ""
+	if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); err == nil {
+		t.Error("plays a copy nobody could place")
+	}
+	if asked != 1 {
+		t.Errorf("asked %d times, want once", asked)
 	}
 }

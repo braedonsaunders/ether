@@ -48,3 +48,17 @@ func KeepWork(ctx context.Context) bool {
 func KeepPlay(ctx context.Context) bool {
 	return (KeepAdd(ctx) || KeptBackground(ctx)) && ExplicitPlay(ctx)
 }
+
+type patientAnswersKey struct{}
+
+// WithPatientAnswers marks background work that can wait seconds for the local
+// catalogue where somebody at a screen can't.
+func WithPatientAnswers(ctx context.Context) context.Context {
+	return context.WithValue(ctx, patientAnswersKey{}, true)
+}
+
+// PatientAnswers reports work marked by WithPatientAnswers.
+func PatientAnswers(ctx context.Context) bool {
+	patient, _ := ctx.Value(patientAnswersKey{}).(bool)
+	return patient
+}

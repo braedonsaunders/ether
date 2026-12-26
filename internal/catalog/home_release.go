@@ -554,15 +554,34 @@ func (c *Catalog) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*co
 		}
 		// Once after a start doesn't wait for the day to be over: an update can want
 		// more of the answer than the version before it kept.
-		if now := c.now().Unix(); attempted <= now-int64((24*time.Hour).Seconds()) || attempted < c.startedAt {
+		answered, asked := c.datesAsked.Load(key)
+		if now := c.now().Unix(); attempted <= now-int64((24*time.Hour).Seconds()) || attempted < c.startedAt && !asked {
 			ask, cancel := context.WithTimeout(tmdb.Background(ctx), releaseDatesWait)
 			defer cancel()
-			if _, err := c.readHomeRelease(ask, key, key.TMDB(), now, true); err != nil {
+			read, err := c.readHomeRelease(ask, key, key.TMDB(), now, true)
+			if err != nil {
 				return nil, err
 			}
+			c.datesAsked.Store(key, read)
+			if answered = read; !read {
+				// Not a day: only the answer is missing.
+				if _, err := c.db.ExecContext(context.WithoutCancel(ctx), `UPDATE catalog_home_release SET attempted_at=? WHERE key=?`, now-int64((24*time.Hour-ReleaseDatesRetry).Seconds()), int64(key)); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if answered == false {
+			t, err := c.CachedTitle(ctx, key)
+			return t, errors.Join(err, ErrReleaseDatesUnanswered)
 		}
 	}
 	return c.CachedTitle(ctx, key)
 }
+
+// ErrReleaseDatesUnanswered comes with the stored title when TMDB gave no answer.
+var ErrReleaseDatesUnanswered = errors.New("catalogue: release dates not answered")
+
+// ReleaseDatesRetry is when a question without an answer is asked again.
+const ReleaseDatesRetry = 45 * time.Minute
 
 const releaseDatesWait = 10 * time.Second

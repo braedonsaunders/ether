@@ -248,6 +248,7 @@ type tmdbRef struct{ client TMDB }
 // Catalog implements core.Catalog.
 type Catalog struct {
 	startedAt             int64            // unix time of New
+	datesAsked            sync.Map         // movie key -> whether TMDB has answered for its dates since then
 	dashboardTallies      dashboardTallies // guarded by cacheMu
 	tallySnapshot         tallySnapshot    // guarded by cacheMu
 	localMediaNodeID      string

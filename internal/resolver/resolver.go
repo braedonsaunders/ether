@@ -474,6 +474,7 @@ type Service struct {
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
 	otherFilmNamed         func(context.Context, core.RatingKey, string, int) (bool, error)
+	otherFilmsSilent       time.Time                             // guarded by bgMu
 	otherFilms             map[otherFilmQuestion]otherFilmAnswer // guarded by bgMu
 	filmShown              func(context.Context, core.RatingKey) bool
 	filmNamesakes          func(context.Context, *core.Title) ([]core.Title, error)
@@ -2566,8 +2567,10 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			in.identityEv = identity.evidenceAfterCheck(rel, t, candReq, in.identityReason)
 			if in.identityReason == "" {
 				in.metadata = s.checkReleaseIdentityEnv(env, rel, t, candReq, anime)
-				if in.metadata.reason != "" && !env.descriptorOnly && s.looselyNamed(ctx, t, candReq, rel) {
-					in.metadata, in.loose = releaseIdentityCheck{}, true
+				if in.metadata.reason != "" && !env.descriptorOnly {
+					if fit := s.nearlyNamed(ctx, t, candReq, rel); fit != releasepolicy.NameOther {
+						in.metadata, in.loose = releaseIdentityCheck{}, fit == releasepolicy.NameLoose
+					}
 				}
 				// A corroborated match keeps a known namesake ambiguous even
 				// when the matching copy fails a playback or profile gate.
@@ -3721,12 +3724,7 @@ func checkIdentityMetadata(rel core.Release, t *core.Title, sreq core.SearchRequ
 		matchesAlternativeTitle(rel.Info, sreq.AlternativeTitles) ||
 		(!isEpisode && matchesAlternativeTitle(rel.Info, t.AlternativeTitles)) ||
 		(isEpisode && matchesAlternativeTitle(rel.Info, t.ShowAlternativeTitles))))
-	if !mapped && !titleOK && !isEpisode {
-		for _, title := range releaseparse.FilmTitles(rel.Info.Title)[1:] {
-			titleOK = titleOK || slices.ContainsFunc(expectedTitlesFor(t, sreq), func(want string) bool { return releaseparse.TitlesMatch(title, want) })
-		}
-	}
-	if !mapped && !titleOK && isEpisode {
+	if !mapped && !titleOK {
 		if stripped, ok := releaseparse.StripTrailingLanguage(rel.Info.Title); ok {
 			for _, expected := range expectedTitlesFor(t, sreq) {
 				if releaseparse.TitlesMatch(stripped, expected) {

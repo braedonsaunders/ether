@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -315,6 +316,9 @@ func (filmEvaluation) Evaluate(_ context.Context, t *core.Title, rs []core.Relea
 		copies[i] = releasepolicy.FilmCopy{Release: r, Posted: releasepolicy.PostedAt(r)}
 	}
 	out := make([]core.FeedVerdict, len(rs))
+	if t.Type != core.TypeMovie {
+		return out, nil
+	}
 	for i, j := range releasepolicy.DefaultFilmRule.Judge(t, copies, time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)).Copies {
 		switch {
 		case j.Use == releasepolicy.CopyDoubted:
@@ -784,14 +788,123 @@ func TestHiddenFilmsAreAskedAboutFirst(t *testing.T) {
 
 type newDates struct {
 	*fakeCatalog
-	home  time.Time
-	asked []core.RatingKey
+	home   time.Time
+	asked  []core.RatingKey
+	silent int // how many answers don't come
 }
 
 func (c *newDates) ReadReleaseDates(_ context.Context, key core.RatingKey) (*core.Title, error) {
 	c.asked = append(c.asked, key)
+	if c.silent > 0 {
+		c.silent--
+		film := c.titles[key]
+		return &film, catalog.ErrReleaseDatesUnanswered
+	}
 	film := c.titles[key]
 	film.HomeVideoReleased, film.HomeReleased = c.home, c.home
 	c.titles[key] = film
 	return &film, nil
+}
+
+// hiddenFilms saves a copy for each of n films that nothing shows yet.
+func (x *fixture) hiddenFilms(t *testing.T, like core.RatingKey, n int, name string) {
+	t.Helper()
+	for i := range n {
+		film := x.cat.titles[like]
+		film.Key, film.Popularity = core.MovieKey(int64(i+1)), 1000+float64(i)
+		x.cat.titles[film.Key] = film
+		r := core.Release{ID: name + film.Key.String(), Name: name, Indexer: "Fake", NZBURL: "https://secret.invalid/" + film.Key.String(), PubDate: x.now.AddDate(0, 0, -1)}
+		if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Films that wait to be judged take no place from what is checked. An episode behind
+// three hundred of them is checked in the first cycle.
+func TestHiddenFilmsDoNotHoldUpEpisodes(t *testing.T) {
+	x, first := filmFixture(t)
+	x.hiddenFilms(t, first, 300, "Harbor.Lights.2026.1080p.WEB.H264-GRPA")
+	episode := core.Title{Key: core.EpisodeKey(7, 1, 2), Type: core.TypeEpisode, ShowKey: core.ShowKey(7), ShowTitle: "Harbor Watch", Title: "Two", Season: 1, Episode: 2, Released: x.now.Add(-time.Hour), Popularity: 1}
+	x.cat.titles[episode.Key] = episode
+	r := core.Release{ID: "episode", Name: "Harbor.Watch.S01E02.1080p.WEB.H264-GRPA", Indexer: "Fake", NZBURL: "https://secret.invalid/episode"}
+	if err := x.s.remember(t.Context(), x.f.sources[0], episode, r, x.s.policy()); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !x.s.isGateOpen(t.Context(), x.s.currentGatePolicy(), episode.Key) {
+		t.Fatal("the episode waits behind the films")
+	}
+}
+
+// Without an answer from TMDB a film is asked about again within the hour, not a day
+// later.
+func TestFilmsWithoutAnAnswerAreAskedAgainSoon(t *testing.T) {
+	x, first := filmFixture(t)
+	cat := &newDates{fakeCatalog: x.cat, home: x.now, silent: 50}
+	x.s.d.Catalog = cat
+	x.hiddenFilms(t, first, 60, "Harbor.Lights.2026.1080p.WEB.H264-GRPA")
+	for range 3 {
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		x.now = x.now.Add(time.Minute)
+	}
+	shown := func() (n int) {
+		for i := range 60 {
+			if x.filmShown(t, core.MovieKey(int64(i+1))) {
+				n++
+			}
+		}
+		return n
+	}
+	if got := shown(); got != 10 {
+		t.Fatalf("%d films shown after the first answers, want 10", got)
+	}
+	x.now = x.now.Add(catalog.ReleaseDatesRetry)
+	for range 3 {
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		x.now = x.now.Add(time.Minute)
+	}
+	if got := shown(); got != 60 {
+		t.Fatalf("%d films shown an hour later, want all 60", got)
+	}
+}
+
+// When the owner allows what the settings refused, hidden films are judged again at
+// once, also while others are being reviewed.
+func TestChangedSettingsJudgeHiddenFilmsAgain(t *testing.T) {
+	x, first := filmFixture(t)
+	x.hiddenFilms(t, first, 60, "Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPA")
+	refused := map[string]bool{}
+	for i := range 60 {
+		refused["Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPA"+core.MovieKey(int64(i+1)).String()] = true
+	}
+	x.s.d.Validator = &profileValidator{filmValidator{fakeValidator: x.v}, refused}
+	for range 3 {
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		x.now = x.now.Add(time.Minute)
+	}
+	if x.filmShown(t, first) {
+		t.Fatal("shown although the settings refuse it")
+	}
+	clear(refused)
+	x.c.Resolver.HardSubtitles = "allow-changed" // any change of the settings
+	for range 6 {
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		x.now = x.now.Add(time.Minute)
+	}
+	for i := range 60 {
+		if key := core.MovieKey(int64(i + 1)); !x.filmShown(t, key) {
+			t.Fatalf("film %d still hidden after the change", i+1)
+		}
+	}
 }

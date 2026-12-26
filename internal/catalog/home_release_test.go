@@ -421,7 +421,7 @@ func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	read := func(id int64) *core.Title {
 		t.Helper()
 		title, err := c.ReadReleaseDates(ctx, core.MovieKey(id))
-		if err != nil {
+		if err != nil && (id != 3 || title == nil || !errors.Is(err, ErrReleaseDatesUnanswered)) {
 			t.Fatal(err)
 		}
 		return title
@@ -440,6 +440,13 @@ func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	read(3)
 	if client.calls != asked {
 		t.Fatalf("asked %d times more on the same day", client.calls-asked)
+	}
+
+	now = now.Add(ReleaseDatesRetry)
+	read(1)
+	read(3)
+	if client.calls != asked+1 {
+		t.Fatalf("asked %d times after %s, want only the one without an answer again", client.calls-asked, ReleaseDatesRetry)
 	}
 
 	// What a Play reads. The film was never opened before.
@@ -468,6 +475,7 @@ func TestReleaseDatesAreReadOutsideDigitalMode(t *testing.T) {
 	}
 	now = now.Add(time.Hour)
 	c.startedAt = now.Unix()
+	c.datesAsked.Clear()
 	for range 3 {
 		read(1)
 	}
@@ -588,5 +596,19 @@ func TestOtherFilmNamed(t *testing.T) {
 	}
 	if _, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "", 2026); err == nil {
 		t.Error("an answer without a name")
+	}
+}
+
+// A film whose year the catalogue doesn't know can be any film of its name.
+func TestOtherFilmWithoutAYear(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.UpsertTitle(t.Context(), core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Harbor Restored"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := c.OtherFilmNamed(t.Context(), core.MovieKey(1), "Harbor Restored", 2026); err != nil || !other {
+		t.Errorf("another film=%v, %v", other, err)
 	}
 }

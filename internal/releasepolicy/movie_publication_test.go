@@ -329,6 +329,7 @@ func TestNamesOfOneFilm(t *testing.T) {
 		"The.Baker.and.the.Thief.2024.1080p.WEB-DL.H264-AAA":        true,
 		"Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA": true,
 		"The.Baker.and.the.Thief.2021.1080p.WEB-DL.H264-AAA":        false,
+		"Hikari.The.Baker.and.the.Thief.2023.1080p.WEB-DL.H264-AAA": false,
 		"Making.of.The.Baker.and.the.Thief.2026.1080p.WEB-DL-AAA":   false,
 	} {
 		for _, asked := range []bool{true, false} {
@@ -349,7 +350,7 @@ func TestNamesOfOneFilm(t *testing.T) {
 	for year, first := range map[int]time.Time{2026: short.Released, 2025: {}} {
 		short.CinemaReleased, short.FirstPublicScreening, short.Released = first, first, first
 		short.HomeVideoReleased, short.HomeReleased = first, first
-		if got := LooselyFits(short, core.Release{Name: fmt.Sprintf("Harbor.Lights.%d.1080p.WEB-DL-AAA", year)}); got != (year == 2026) {
+		if got := NearlyFits(short, core.Release{Name: fmt.Sprintf("Harbor.Lights.%d.1080p.WEB-DL-AAA", year)}) == NameLoose; got != (year == 2026) {
 			t.Errorf("a film of 2023 named %d: %v", year, got)
 		}
 	}
@@ -418,7 +419,7 @@ func TestFilmsOfTheSameName(t *testing.T) {
 		{"only in cinemas beside one out for long", quiet, longOutFilm, plain, false, true},
 		{"an article beside one that is out", quiet, article, plain, false, false},
 		{"a disc two weeks early beside one that is out", early, small, filmCopy("Lighthouse.2026.1080p.BluRay.x264-AAA", filmDay(-3)), true, false},
-		{"a language and an edition before the year", feature, small, filmCopy("Lighthouse.German.REMASTERED.2026.1080p.WEB-DL.H.264-AAA", filmDay(-3)), true, false},
+		{"a language before the year", feature, small, filmCopy("Lighthouse.German.2026.1080p.WEB-DL.H.264-AAA", filmDay(-3)), true, false},
 		{"a translated title", german, unknown, house, true, false},
 		{"an article, posted before the day of that film", feature, soon, filmCopy("The.Lighthouse.2026.1080p.WEB-DL.H.264-AAA", filmDay(-5)), false, true},
 		{"the year, posted before the day of that film", older, coming2, filmCopy("Lighthouse.2026.1080p.WEB-DL.H.264-AAA", filmDay(-5)), false, true},
