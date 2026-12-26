@@ -40,7 +40,9 @@ type hubCtx struct {
 	related frontend.RatingKey
 	// visible caps the rendered items of a hub whose candidate window is
 	// wider (section hubs assemble a stable window for later pages).
-	visible   int
+	visible int
+	// spare is how many more than visible are asked whether they may be shown (homeFront).
+	spare     int
 	pageItems bool
 	// renderSec stamps librarySection* for a scoped hub even when section == 0
 	// (e.g. Home per-directory rows that skip SQL shelfSnapshot pinning).
@@ -454,11 +456,11 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 			membershipSize = model.Ptr(len(page))
 		}
 	}
-	if !batchSnapshot && preview > 0 && len(page) > preview {
+	if !batchSnapshot && preview > 0 && len(page) > preview+hc.spare {
 		if canonicalTotal == nil && (generation != "" || (!h.More && !related && !hc.searchIdentity)) {
 			canonicalTotal = model.Ptr(len(page))
 		}
-		page = page[:preview]
+		page = page[:preview+hc.spare]
 		h.More = true
 	}
 	total := 0
@@ -538,7 +540,9 @@ func (s *Server) prepareHub(ctx context.Context, pr *Request, hs hubSpec, hc hub
 			return hubAdmission{ctx: ctx, vis: vis, titles: candidates, apply: func(available []frontend.Title) []frontend.Title {
 				opts.listRender = opts.listRender || len(page) > 1
 				opts.membershipChecked = true
-				page = finish(available)
+				if page = finish(available); hc.spare > 0 && len(page) > preview {
+					page = page[:preview]
+				}
 				return page
 			}}
 		}
@@ -1379,11 +1383,9 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 			candidates = append(candidates, spec.Items...)
 		}
 	}
-	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
 	pages := make([]hubRender, len(progress)+len(specs))
 	places := make([]homePagePlace, 0, len(pages))
 	ids := make([]string, 0, len(specs))
-	vis := s.visibilityCtx(ctx)
 	for range progress {
 		places = append(places, homePagePlace{"home.continue", -1, "home.continue"})
 	}
@@ -1391,7 +1393,16 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		places = append(places, homePagePlace{strconv.Itoa(i), i, spec.ID})
 		ids = append(ids, spec.ID)
 	}
-	front := false
+	rows := make([]frontend.Hub, 0, len(places))
+	for _, spec := range slices.Concat(progress, specs) {
+		rows = append(rows, spec.Hub)
+	}
+	places, front := s.homeFront(ctx, pr, count, places, rows)
+	if front {
+		candidates = homeFrontCandidates(ctx, count, places, rows)
+	}
+	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
+	vis := s.visibilityCtx(ctx)
 	prepare := func(ctx context.Context, i int) hubRender {
 		if i < len(progress) {
 			return s.prepareHomeHub(ctx, pr, progress[i], hubCtx{}, vis)
@@ -1404,7 +1415,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 			window.visible = candidateCount
 		}
 		if front {
-			window.visible = count
+			spec.Hub, window.visible, window.spare = homeFrontHub(spec.Hub, count), count, homeFrontSpare
 		}
 		return s.prepareHomeHub(ctx, pr, spec, window, vis)
 	}
@@ -1502,13 +1513,6 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		if live, liveRead, err = s.liveHomeFirst(ctx, r, count); err != nil {
 			return homeBuild{mc: mc, err: err}
 		}
-	}
-	if front = homeFront(ctx); front {
-		rows := make([]frontend.Hub, 0, len(places))
-		for _, spec := range slices.Concat(progress, specs) {
-			rows = append(rows, spec.Hub)
-		}
-		places = s.homeFrontOrder(ctx, pr, count, places, rows)
 	}
 	paintedRows := s.paintHomeRows(ctx, pr, 0, pages, homeRowGroups(ctx, places), prepare)
 	if wholeHome(ctx) {

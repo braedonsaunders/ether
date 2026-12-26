@@ -292,14 +292,81 @@ func homeFrontRows(ctx context.Context) int {
 	return 0
 }
 
+// homeFront decides whether a screen gets only the rows that the page will show, in their
+// order, and of each only the cards that are shown. That is so when somebody waits with
+// nothing to look at meanwhile and the disk is slow. The whole screen, which chooses among
+// all rows and up to fifty cards of each, is made behind it. specs are the rows of places.
+func (s *Server) homeFront(ctx context.Context, pr *Request, count int, places []homePagePlace, specs []frontend.Hub) ([]homePagePlace, bool) {
+	steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps)
+	if steps == nil || !steps.work.first || steps.end.IsZero() {
+		return places, false
+	}
+	ordered, shown := s.homeFrontOrder(ctx, pr, count, places, specs)
+	if !homePaintsApart(ctx) && !s.homeReadsSlowly(ctx, count, ordered, specs) {
+		return places, false
+	}
+	steps.shown = shown
+	steps.front.Store(true)
+	return ordered, true
+}
+
+// homeFrontSpare is how many more cards of a row are asked whether they may be shown, for
+// those that may not. Each costs a viewer with limits several reads.
+const homeFrontSpare = 4
+
+// homeFrontHub is a row of homeFront with only the cards that it needs. Where it has more,
+// the app gets the whole row when it is opened.
+func homeFrontHub(h frontend.Hub, count int) frontend.Hub {
+	if n := count + homeFrontSpare; h.Key == 0 && len(hubCandidates(h)) > n {
+		h.Items, h.PublishedItems, h.More = slices.Clip(hubCandidates(h)[:n]), nil, true
+	}
+	return h
+}
+
+// homeFrontCandidates are the cards that homeFront needs of the rows the page will show.
+func homeFrontCandidates(ctx context.Context, count int, places []homePagePlace, specs []frontend.Hub) (candidates []frontend.Title) {
+	shown := homeFrontRows(ctx)
+	for i, place := range places {
+		if shown == 0 || place.rank < shown {
+			candidates = append(candidates, hubCandidates(homeFrontHub(specs[i], count))...)
+		}
+	}
+	return candidates
+}
+
+// homeSlowRead is how long reading some of the cards of the first rows takes on a slow disk
+// at least. From memory it is a millisecond or two, and a quick disk needs some twenty.
+const homeSlowRead = 100 * time.Millisecond
+
+// homeReadsSlowly reads what is dearest of the cards of the first rows. How long the
+// candidates took says nothing of it: they can be in memory from a search just before.
+func (s *Server) homeReadsSlowly(ctx context.Context, count int, places []homePagePlace, specs []frontend.Hub) bool {
+	var keys []frontend.RatingKey
+	for i, place := range places {
+		if place.rank >= homeRowsAlways {
+			continue
+		}
+		for _, title := range specs[i].Items[:min(len(specs[i].Items), count)] {
+			keys = append(keys, title.Key)
+		}
+	}
+	source, begun := s.libraryGUIDs(), time.Now()
+	if source == nil {
+		return false
+	}
+	if guids := source.CachedMany(ctx, keys); s.plexMetaOn() {
+		s.libraryMetadata().CachedMany(ctx, provenKeys(keys, guids))
+	}
+	return time.Since(begun) > homeSlowRead
+}
+
 // homeFrontOrder ranks the rows as the page will show them, and those last that it leaves
 // out. Only the page knows, and it is asked with the candidates, before any card is
-// painted. specs are the rows of places.
-func (s *Server) homeFrontOrder(ctx context.Context, pr *Request, count int, places []homePagePlace, specs []frontend.Hub) []homePagePlace {
+// painted. shown is how many rows it takes, 0 when it can't tell.
+func (s *Server) homeFrontOrder(ctx context.Context, pr *Request, count int, places []homePagePlace, specs []frontend.Hub) (ordered []homePagePlace, shown int) {
 	source, ok := s.recommender().(frontend.NeutralHomeLayoutSource)
-	steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps)
-	if !ok || steps == nil {
-		return places
+	if !ok || !s.designerPageActive() {
+		return places, 0
 	}
 	hc := s.hubContext(pr, 0)
 	var rows []frontend.NeutralHomeRow
@@ -313,27 +380,27 @@ func (s *Server) homeFrontOrder(ctx context.Context, pr *Request, count int, pla
 	}
 	arranged, err := source.FinalizeNeutralHome(ctx, pr.User, homeSituation(hc), "home", rows)
 	if err != nil {
-		return places
+		return places, 0
 	}
 	rank := make(map[string]int, len(arranged))
 	for i, row := range arranged {
 		rank[row.ID] = i
 	}
-	ordered, shown := slices.Clone(places), map[string]bool{}
+	taken := map[string]bool{}
+	ordered = slices.Clone(places)
 	for i, place := range ordered {
-		at, there := rank[place.id]
-		if !there && place.rank >= 0 && place.id != "" {
-			at = len(arranged) + place.rank
-		}
 		if place.rank >= 0 {
+			at, there := rank[place.id]
+			if !there {
+				at = len(arranged) + place.rank
+			}
 			ordered[i].rank = at
 		}
 		if ordered[i].rank < len(arranged) && (place.rank >= 0 || len(specs[i].Items) > 0) {
-			shown[place.row] = true
+			taken[place.row] = true
 		}
 	}
-	steps.shown = len(shown)
-	return ordered
+	return ordered, len(taken)
 }
 
 // paintedGroups counts the rows that have something on them.

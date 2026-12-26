@@ -32,7 +32,7 @@ func TestFirstHomeOnASlowDiskPaintsTheRowsOfThePage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFixture(func(d *testServerDeps) {
-					d.Recommender = presentLayout{fakeRecommender: &fakeRecommender{}, order: picks}
+					d.Recommender = presentLayout{fakeRecommender: &fakeRecommender{}, order: picks, stamp: "page"}
 				})
 				defer f.srv.Close()
 				film := func(id int) []frontend.Title {
@@ -48,15 +48,13 @@ func TestFirstHomeOnASlowDiskPaintsTheRowsOfThePage(t *testing.T) {
 					places = append(places, homePagePlace{id, i, id})
 					hubs = append(hubs, frontend.Hub{ID: id, Items: film(i)})
 				}
-				if homeFront(ctx) {
+				if _, front := f.srv.homeFront(ctx, pr, 12, places, hubs); front {
 					t.Error("a quick build reads less than the whole page")
 				}
 				time.Sleep(time.Second)
-				if homeFront(ctx) != tc.first {
-					t.Errorf("the short form: %t", !tc.first)
-				}
-				if tc.first {
-					places = f.srv.homeFrontOrder(ctx, pr, 12, places, hubs)
+				places, front := f.srv.homeFront(ctx, pr, 12, places, hubs)
+				if front != tc.first {
+					t.Errorf("the short form: %t", front)
 				}
 				var order []string
 				f.srv.paintHomeRows(ctx, pr, 0, make([]hubRender, len(places)), homeRowGroups(ctx, places), func(_ context.Context, i int) hubRender {
@@ -90,7 +88,7 @@ func TestFirstHomeOnASlowDiskGoesOutAtOnce(t *testing.T) {
 			h.srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted?count=12", nil), "hubs/promoted", func(ctx context.Context, _ *http.Request) homeBuild {
 				title, takes := "Whole", 20*time.Second
 				time.Sleep(time.Second) // its candidates
-				if homeFront(ctx) {
+				if _, front := h.srv.homeFront(ctx, FromContext(ctx), 12, nil, nil); front {
 					title, takes = "Short", 6*time.Second
 				}
 				time.Sleep(takes)
@@ -112,4 +110,43 @@ func TestFirstHomeOnASlowDiskGoesOutAtOnce(t *testing.T) {
 			t.Fatalf("second: %q after %s, marked %t", got, took, marked)
 		}
 	})
+}
+
+// slowGUIDs reads proofs from a disk that needs this long for them.
+type slowGUIDs struct {
+	frontend.LibraryGUIDs
+	takes time.Duration
+	asked int
+}
+
+func (s *slowGUIDs) CachedMany(_ context.Context, keys []frontend.RatingKey) map[frontend.RatingKey]string {
+	s.asked += len(keys)
+	time.Sleep(s.takes)
+	return nil
+}
+
+// The candidates can be in memory from a search just before, while their cards are not.
+func TestFirstHomeSeesASlowDiskByItsCards(t *testing.T) {
+	for _, tc := range []struct {
+		takes time.Duration
+		front bool
+	}{{20 * time.Millisecond, false}, {time.Second, true}} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFixture()
+			defer f.srv.Close()
+			guids := &slowGUIDs{takes: tc.takes}
+			f.srv.setPlexGUID(guids)
+			pr := &Request{User: &ownerUser}
+			steps := &homeSteps{c: newHomeCache(), work: &homeWork{waiting: 1, first: true}, started: time.Now(), end: time.Now().Add(homeCutAfter)}
+			ctx := context.WithValue(withRequest(t.Context(), pr), homeStepsKey{}, steps)
+			places := []homePagePlace{{"row", 0, "row"}}
+			hubs := []frontend.Hub{{ID: "row"}}
+			for i := range int64(50) {
+				hubs[0].Items = append(hubs[0].Items, frontend.Title{Key: core.MovieKey(i), Type: core.TypeMovie})
+			}
+			if _, front := f.srv.homeFront(ctx, pr, 12, places, hubs); front != tc.front || guids.asked != 12 {
+				t.Errorf("after %s for %d cards: the short form %t", tc.takes, guids.asked, front)
+			}
+		})
+	}
 }

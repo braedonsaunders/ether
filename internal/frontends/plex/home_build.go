@@ -798,8 +798,8 @@ type homeSteps struct {
 	started, end time.Time   // no end: the whole screen
 	painted      atomic.Bool // the first rows
 	cut          atomic.Bool
-	front        atomic.Bool // homeFront
-	shown        int         // then: how many rows the page takes (homeFrontOrder)
+	front        atomic.Bool // only the rows and cards that are shown (homeFront)
+	shown        int         // then: how many rows the page takes, or 0
 }
 
 // partEnd is when the reads of a part that begins now end. A part begins before the
@@ -971,19 +971,6 @@ const homeFirstRowsApart = 500 * time.Millisecond
 func homePaintsApart(ctx context.Context) bool {
 	steps, ok := ctx.Value(homeStepsKey{}).(*homeSteps)
 	return ok && !steps.end.IsZero() && time.Since(steps.started) > homeFirstRowsApart
-}
-
-// homeFront reports a screen that somebody waits for with nothing to look at meanwhile, on
-// a disk that is slow. It gets the rows that the page will show, in their order, and of
-// each only the cards that are shown. The whole one, which chooses among all rows and up to
-// fifty cards of each, is made behind it.
-func homeFront(ctx context.Context) bool {
-	steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps)
-	if steps == nil || !steps.work.first || !homePaintsApart(ctx) {
-		return false
-	}
-	steps.front.Store(true)
-	return true
 }
 
 func (s *Server) runHomeWork(ctx context.Context, work *homeWork, entry homeEntry, rev frontend.HomeRevision) {

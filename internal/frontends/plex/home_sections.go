@@ -1017,8 +1017,9 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			candidates = append(candidates, spec.Items...)
 		}
 		preparePages[len(pages)] = func(ctx context.Context) hubRender {
-			if front && hc.visible > count {
-				hc.visible = count
+			spec, hc := spec, hc
+			if front && hc.visible > 0 {
+				spec.Hub, hc.visible, hc.spare = homeFrontHub(spec.Hub, count), count, homeFrontSpare
 			}
 			return s.prepareHomeHub(ctx, pr, spec, hc, vis)
 		}
@@ -1358,6 +1359,13 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			finish[sec.ID] = prepare(sec, includeContinue, candidateSelection)
 		}
 	}
+	rows := make([]frontend.Hub, len(places))
+	for i := range rows {
+		rows[i] = queued[i]
+	}
+	if places, front = s.homeFront(ctx, pr, count, places, rows); front {
+		candidates = homeFrontCandidates(ctx, count, places, rows)
+	}
 	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
 	perftrace.CataloguePhase(ctx, "home_render")
 	var playlistRows []model.Hub
@@ -1534,13 +1542,6 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			pluginErr = ctx.Err()
 		}
 		return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache}
-	}
-	if front = homeFront(ctx); front && composed {
-		rows := make([]frontend.Hub, len(places))
-		for i := range rows {
-			rows[i] = queued[i]
-		}
-		places = s.homeFrontOrder(ctx, pr, count, places, rows)
 	}
 	groups := homeRowGroups(ctx, places)
 	painted := s.paintHomeRows(ctx, pr, 0, pages, groups, func(ctx context.Context, i int) hubRender { return preparePages[i](ctx) })
