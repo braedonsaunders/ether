@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,7 +26,7 @@ func TestEnhancedPlayerHLSTargetSurvivesDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps.Resolution = &core.Resolution{Release: core.Release{ID: "on-demand"}}
-	p := playRequest{key: fightClub.Key, caps: caps, mde: true, sessionID: "enhanced", protocol: "hls", opts: core.DecideOptions{DirectPlay: true, DirectStream: true}}
+	p := playRequest{key: fightClub.Key, caps: caps, mde: true, sessionID: "enhanced", protocol: "hls", opts: core.DecideOptions{DirectStream: true}} // the original is off
 	title, session, d, err := f.srv.prepare(context.Background(), pr, &p)
 	if err != nil {
 		t.Fatal(err)
@@ -47,27 +46,31 @@ func TestEnhancedPlayerHLSTargetSurvivesDecision(t *testing.T) {
 	}
 }
 
-// Plex for Apple TV allows the original and names the container it takes when a film
-// has to be repackaged. A file on the owner's own disk goes out as it is (#2026). Of a
-// streamed film the app gets the repackaged stream, and the reason is Ether's, not the
-// app's, also when the start that follows no longer names the original.
-func TestAppleTVPlaysTheOwnersFileAsItIs(t *testing.T) {
+// Plex for Apple TV allows the original and names the container it takes when a film has to
+// be repackaged. A film it can play goes out as it is, from wherever it comes (#2026). One
+// whose sound it can't take is repackaged into that container with its own picture, 4K too,
+// also when the start that follows no longer names the original.
+func TestAppleTVPlaysTheOriginal(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		release  core.Release
+		audio    string
 		original bool
 	}{
-		{"own file", core.Release{ID: "local:film", Name: "Film.1999.1080p.mkv"}, true},
-		{"entry of an own folder that names a stream", core.Release{ID: "local:film", Name: "Film.1999.strm"}, false},
-		{"streamed film", core.Release{ID: "on-demand", Protocol: core.ProtocolUsenet}, false},
+		{"own file", core.Release{ID: "local:film", Name: "Film.1999.2160p.mkv"}, "eac3", true},
+		{"entry of an own folder that names a stream", core.Release{ID: "local:film", Name: "Film.1999.strm"}, "eac3", true},
+		{"film from Usenet", core.Release{ID: "on-demand", Protocol: core.ProtocolUsenet}, "eac3", true},
+		{"film from debrid", core.Release{ID: "on-demand", Protocol: core.ProtocolTorrent}, "eac3", true},
+		{"film from Usenet with DTS", core.Release{ID: "on-demand", Protocol: core.ProtocolUsenet}, "dts", false},
+		{"own file with DTS", core.Release{ID: "local:film", Name: "Film.1999.2160p.mkv"}, "dts", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture()
 			defer f.srv.Close()
 			f.srv.setTranscoder(realDecideTranscoder{fakeTranscoder: f.trans})
-			f.playback.info = core.MediaInfo{Container: "mkv", Duration: time.Hour, Size: 4_000_000_000, BitrateKbps: 9000, Streams: []core.StreamInfo{
-				{Index: 0, Type: "video", Codec: "h264", Profile: "High", Level: 41, Width: 1920, Height: 1080, FrameRate: 23.976, BitDepth: 8, BitrateKbps: 8300},
-				{Index: 1, Type: "audio", Codec: "eac3", Language: "en", Channels: 6, SampleRate: 48000, Default: true, BitrateKbps: 640},
+			f.playback.info = core.MediaInfo{Container: "mkv", Duration: time.Hour, Size: 9_000_000_000, BitrateKbps: 20000, Streams: []core.StreamInfo{
+				{Index: 0, Type: "video", Codec: "hevc", Profile: "Main 10", Level: 150, Width: 3840, Height: 2160, FrameRate: 23.976, BitDepth: 10, BitrateKbps: 19000},
+				{Index: 1, Type: "audio", Codec: tc.audio, Language: "en", Channels: 6, SampleRate: 48000, Default: true, BitrateKbps: 640},
 			}}
 			f.playback.resolution = &core.Resolution{Title: fightClub.Key, Release: tc.release, HealthVerified: true}
 			headers := map[string]string{
@@ -87,7 +90,7 @@ func TestAppleTVPlaysTheOwnersFileAsItIs(t *testing.T) {
 			answer := decodeJSON(t, ask("decision", "1"))
 			code, _ := answer["mdeDecisionCode"].(float64)
 			if original := int(code) == codeDirectPlayOK; original != tc.original {
-				t.Fatalf("original = %v, want %v: %v", original, tc.original, answer)
+				t.Fatalf("original = %v, want %v", original, tc.original)
 			}
 			if tc.original {
 				return
@@ -95,8 +98,8 @@ func TestAppleTVPlaysTheOwnersFileAsItIs(t *testing.T) {
 			for i := range 2 { // the app's loader asks again
 				ask("start.m3u8", "0")
 				entry, ok := f.srv.transcodes.get("atv")
-				if !ok || entry.decision.Kind != core.DecisionRemux || !strings.Contains(entry.decision.Reason, "Ether chose HLS delivery") {
-					t.Fatalf("start %d: %+v", i+1, entry)
+				if !ok || !entry.decision.VideoCopy || entry.decision.AudioCopy || entry.decision.Container != transcode.ContainerMatroska {
+					t.Fatalf("start %d: %+v", i+1, entry.decision)
 				}
 			}
 		})
