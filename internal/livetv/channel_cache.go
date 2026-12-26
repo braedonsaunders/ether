@@ -87,7 +87,7 @@ func (s *Service) channelSnapshot(ctx context.Context) ([]Channel, *channelSnaps
 		return nil, nil, err
 	}
 	c := &s.chanSnap
-	list, err := c.read(ctx, reader, gen, s.o.DB)
+	list, err := c.read(ctx, reader, gen, s.o.DB, &s.records)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -112,7 +112,7 @@ func (c *channelSnapshot) atGeneration(gen int64) []Channel {
 
 // primary answers whether the inputs' archives are stored yet
 // (derivedStreamArchives).
-func (c *channelSnapshot) read(ctx context.Context, db store.Querier, gen int64, primary *sql.DB) ([]Channel, error) {
+func (c *channelSnapshot) read(ctx context.Context, db store.Querier, gen int64, primary *sql.DB, shared *channelRecords) ([]Channel, error) {
 	if list := c.atGeneration(gen); list != nil {
 		return list, nil
 	}
@@ -125,7 +125,7 @@ func (c *channelSnapshot) read(ctx context.Context, db store.Querier, gen int64,
 	}
 	// Load outside the state lock so other readers and invalidation can
 	// proceed while the database is busy. The epoch precedes the row read.
-	loaded, err := channels(ctx, db)
+	loaded, err := channelsWith(ctx, db, shared)
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +148,9 @@ func (c *channelSnapshot) read(ctx context.Context, db store.Querier, gen int64,
 		}
 		byID[ch.ID] = i
 		bySource[ch.SourceID] = append(bySource[ch.SourceID], i)
+	}
+	if shared != nil {
+		shared.keep(byID)
 	}
 	c.mu.Lock()
 	c.generation, c.list = gen, loaded
@@ -214,16 +217,25 @@ func decodeChannelRows(rows interface {
 	Scan(...any) error
 	Err() error
 }) ([]Channel, error) {
+	return unpackChannelRows(rows, nil)
+}
+
+func unpackChannelRows(rows interface {
+	Close() error
+	Next() bool
+	Scan(...any) error
+	Err() error
+}, shared *channelRecords) ([]Channel, error) {
 	defer rows.Close()
 	out := []Channel{}
 	for rows.Next() {
 		var id string
 		var b []byte
-		var c Channel
 		if err := rows.Scan(&id, &b); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(b, &c); err != nil {
+		c, err := shared.unpack(id, b)
+		if err != nil {
 			return nil, err
 		}
 		c.ID = id

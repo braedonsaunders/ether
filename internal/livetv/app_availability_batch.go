@@ -144,7 +144,7 @@ WHERE e.id=1`, string(payload), oldGen)
 	if rows.Err() != nil || len(policies) == 0 {
 		return nil
 	}
-	channels, err := s.chanSnap.read(ctx, reader, epoch, s.o.DB)
+	channels, err := s.chanSnap.read(ctx, reader, epoch, s.o.DB, &s.records)
 	if err != nil {
 		return nil
 	}

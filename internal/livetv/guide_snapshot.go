@@ -235,7 +235,7 @@ func (s *Service) demandedChannels(ctx context.Context, now time.Time, timeline 
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	byID, err := s.readChannelsByIDs(ctx, ids, make(map[string]Channel, len(ids)))
+	byID, err := s.ownChannels(ctx, ids, make(map[string]Channel, len(ids)))
 	if err != nil {
 		return nil, err
 	}

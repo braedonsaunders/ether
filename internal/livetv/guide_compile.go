@@ -15,14 +15,40 @@ type guideCompileResult struct {
 // guideCompileCache belongs to a single refresh pass, shared by all workers.
 // It retains only the current pass's new/shared tables, never a second lineup.
 type guideCompileCache struct {
-	mu      sync.Mutex
-	entries map[string]*guideCompileResult
+	mu          sync.Mutex
+	entries     map[string]*guideCompileResult
+	programming map[programmingKey]string
+}
+
+type programmingKey struct {
+	channel  string
+	revision uint64
+}
+
+// programmingOf writes out a channel's programming once in a pass, which reads
+// each channel once; a build asks for it three times.
+func (c *guideCompileCache) programmingOf(channel Channel, revision uint64) string {
+	key := programmingKey{channel.ID, revision}
+	c.mu.Lock()
+	known, ok := c.programming[key]
+	c.mu.Unlock()
+	if ok {
+		return known
+	}
+	known = snapshotInputFingerprint(channel, revision)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.programming == nil {
+		c.programming = map[programmingKey]string{}
+	}
+	c.programming[key] = known
+	return known
 }
 
 // A channel's guide depends on its programming, graphics and reels; never on
 // availability, which only changes what airs inside a slot.
 func (c *guideCompileCache) fingerprint(s *Service, channel Channel, revision uint64, _ time.Time) string {
-	recipe := s.snapshotFingerprintAt(channel, revision)
+	recipe := s.snapshotFingerprintOf(channel, c.programmingOf(channel, revision))
 	if channel.lengths != nil {
 		recipe += ":" + channel.lengths.digest
 	}

@@ -503,13 +503,28 @@ func (s *Service) personalProgrammesLimit(ctx context.Context, c Channel, u *cor
 }
 
 func (s *Service) enabledPersonalChannels(ctx context.Context) ([]Channel, error) {
-	cs, err := s.virtualChannels(ctx)
+	// The lineup knows which channels are personal. Reading all own channels to
+	// find that none is took seconds on a server with many.
+	all, err := s.channelSummaries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, c := range all {
+		if c.Kind == "virtual" && c.personal && c.Enabled {
+			ids = append(ids, c.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	full, err := s.channelsWithGuides(ctx, ids, s.ownChannels)
 	if err != nil {
 		return nil, err
 	}
 	var out []Channel
-	for _, c := range cs {
-		if c.Personal != nil && c.Enabled {
+	for _, id := range ids {
+		if c, ok := full[id]; ok && c.Personal != nil && c.Enabled {
 			out = append(out, c)
 		}
 	}

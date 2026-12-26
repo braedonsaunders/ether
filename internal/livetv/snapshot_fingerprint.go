@@ -45,6 +45,11 @@ func snapshotInputFingerprint(c Channel, revision uint64) string {
 }
 
 func (s *Service) snapshotFingerprintAt(c Channel, revision uint64) string {
+	return s.snapshotFingerprintOf(c, snapshotInputFingerprint(c, revision))
+}
+
+// snapshotFingerprintOf adds the graphics and commercials to the programming.
+func (s *Service) snapshotFingerprintOf(c Channel, programming string) string {
 	type durationInput struct {
 		Look, Moment, Name, Rating string
 		Duration                   time.Duration
@@ -58,7 +63,7 @@ func (s *Service) snapshotFingerprintAt(c Channel, revision uint64) string {
 		Programming string
 		Durations   []durationInput
 		Reels       []reelInput
-	}{Programming: snapshotInputFingerprint(c, revision)}
+	}{Programming: programming}
 	looks := []*ChannelLook{c.Look}
 	for _, b := range c.Blocks {
 		looks = append(looks, b.Breaks)

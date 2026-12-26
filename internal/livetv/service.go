@@ -129,6 +129,7 @@ type Service struct {
 	libraryStarts         map[broadcastKey]*libraryStart
 	broadcastProviders    map[string]map[string]string
 	providerWait          providerWaitQueue
+	records               channelRecords  // unpacked own channels, shared by all readers
 	chanSnap              channelSnapshot // decoded lineup shared by request paths (channel_cache.go)
 	guideWindowSources    guideWindowSourceCache
 	guidePreviewMu        sync.Mutex
@@ -829,11 +830,16 @@ type queryer interface {
 // channels reads every channel in number order straight from db (a
 // transaction sees its own writes). Request paths use allChannels.
 func channels(ctx context.Context, db store.Querier) ([]Channel, error) {
+	return channelsWith(ctx, db, nil)
+}
+
+// channelsWith is channels for a reader: large records come from shared ones.
+func channelsWith(ctx context.Context, db store.Querier, shared *channelRecords) ([]Channel, error) {
 	rows, err := store.QueryRead(ctx, db, `SELECT id,data FROM livetv_channels ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	out, err := decodeChannelRows(rows)
+	out, err := unpackChannelRows(rows, shared)
 	if err != nil {
 		return nil, err
 	}

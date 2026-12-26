@@ -55,6 +55,7 @@ type ChannelSummary struct {
 	inputsKey     string
 	styleID       string
 	reelID        string
+	personal      bool
 }
 
 type ChannelCounts struct {
@@ -162,6 +163,7 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 			StreamURL     string          `json:"streamUrl"`
 			StreamSources []StreamSource  `json:"streamSources"`
 			Archive       *ChannelArchive `json:"archive"`
+			Personal      *struct{}       `json:"personal"`
 		}
 		if err = json.Unmarshal(b, &stream); err != nil {
 			rows.Close()
@@ -171,6 +173,7 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 			c.styleID = stream.Look.LookID
 			c.reelID = stream.Look.ReelID
 		}
+		c.personal = stream.Personal != nil
 		c.ArchiveDays = (Channel{ID: c.ID, StreamSources: stream.StreamSources, Archive: stream.Archive}).ArchiveDays()
 		c.inputsKey = inputsSignature(Channel{StreamURL: stream.StreamURL, StreamSources: stream.StreamSources})
 		c.numberKey = parseNumberKey(c.Number)
@@ -479,6 +482,10 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 // channelsByIDs reads the full records for a page, in chunks that SQLite's
 // bind-variable limit allows.
 func (s *Service) channelsByIDs(ctx context.Context, ids []string) (map[string]Channel, error) {
+	return s.channelsWithGuides(ctx, ids, s.readChannelsByIDs)
+}
+
+func (s *Service) channelsWithGuides(ctx context.Context, ids []string, read func(context.Context, []string, map[string]Channel) (map[string]Channel, error)) (map[string]Channel, error) {
 	out := make(map[string]Channel, len(ids))
 	pending := make([]string, 0, len(ids))
 	s.virtualGuide.mu.RLock()
@@ -490,7 +497,10 @@ func (s *Service) channelsByIDs(ctx context.Context, ids []string) (map[string]C
 		}
 	}
 	s.virtualGuide.mu.RUnlock()
-	return s.readChannelsByIDs(ctx, pending, out)
+	if len(pending) == 0 {
+		return out, nil
+	}
+	return read(ctx, pending, out)
 }
 
 func (s *Service) readChannelsByIDs(ctx context.Context, ids []string, out map[string]Channel) (map[string]Channel, error) {
@@ -545,7 +555,7 @@ func (s *Service) readChannelsByIDs(ctx context.Context, ids []string, out map[s
 				return nil, err
 			}
 			var c Channel
-			if err = json.Unmarshal(b, &c); err != nil {
+			if c, err = s.records.unpack(id, b); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -576,7 +586,7 @@ func (s *Service) virtualChannels(ctx context.Context) ([]Channel, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	full, err := s.channelsByIDs(ctx, ids)
+	full, err := s.channelsWithGuides(ctx, ids, s.ownChannels)
 	if err != nil {
 		return nil, err
 	}
