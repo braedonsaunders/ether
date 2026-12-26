@@ -156,28 +156,20 @@ func GiveWay(ctx context.Context, db *sql.DB, limit time.Duration) error {
 	return ctx.Err()
 }
 
-// awaitQuiet waits until nobody has asked for a page for as long as still, nor watches, but
-// not longer than limit. quiet is whether that came true.
-func awaitQuiet(ctx context.Context, db *sql.DB, still, limit time.Duration) (quiet bool, err error) {
-	gate := gateOfDB(ctx, db)
-	if gate == nil {
-		return true, ctx.Err()
+// peopleThere reports whether somebody watches, or has asked for a page or saved
+// something within the last d.
+func (g *writeGate) peopleThere(now time.Time, d time.Duration) bool {
+	return g != nil && (g.clients.Load().clientSince(d) || g.peopleBusy(now))
+}
+
+// writerWaits reports whether somebody's write waits for the writer now.
+func (g *writeGate) writerWaits() bool {
+	if g == nil {
+		return false
 	}
-	busy := func() bool {
-		watching := gate.watching.Load()
-		return gate.clients.Load().clientSince(still) || watching != nil && (*watching)()
-	}
-	for end := time.Now().Add(limit); busy(); {
-		if !time.Now().Before(end) {
-			return false, ctx.Err()
-		}
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(10 * giveWayPoll):
-		}
-	}
-	return true, ctx.Err()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.foreground.Len() != 0
 }
 
 // clientBusy reports whether a client waits for a page now.

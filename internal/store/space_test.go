@@ -343,7 +343,9 @@ func TestReleaseFreePagesWaitsForItsTurn(t *testing.T) {
 	// The pages in use at the end of the file, as dbstat knows them.
 	for _, step := range []int64{8, 900, pragma("page_count")} {
 		reader := vacuumReader{db: db}
-		reader.read(ctx, step)
+		if ready := reader.read(ctx, step, time.Hour); ready != step {
+			t.Fatalf("read ahead for %d of %d pages", ready, step)
+		}
 		var used []int64
 		rows, err := db.QueryContext(ctx, `SELECT DISTINCT pageno FROM dbstat WHERE pageno>? ORDER BY pageno DESC`, max(pragma("page_count")-step, 2))
 		if err != nil {
@@ -522,42 +524,96 @@ func TestReleaseFreePagesStepEndsEarly(t *testing.T) {
 }
 
 // Between two questions of an open app nobody asks, and yet somebody is there.
-func TestAwaitQuietCountsTheLastRequest(t *testing.T) {
-	ctx := t.Context()
-	db, err := OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
-	if err != nil {
-		t.Fatal(err)
+func TestPeopleAreThereAfterTheirLastRequest(t *testing.T) {
+	now := time.Now()
+	g, clients := &writeGate{}, &CatalogueReadGate{}
+	there := func() bool { return g.peopleThere(now, vacuumThere) }
+	if there() {
+		t.Error("somebody is there although nobody can tell")
 	}
-	defer db.Close()
-	gate, clients := gateOfDB(ctx, db), &CatalogueReadGate{}
-	gate.clients.Store(clients)
-	quiet := func() bool {
-		t.Helper()
-		quiet, err := awaitQuiet(ctx, db, time.Hour, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return quiet
-	}
-	if !quiet() {
-		t.Error("a server that nobody has asked anything is not quiet")
-	}
+	g.clients.Store(clients)
 	answered := clients.ClientRequest()
-	if quiet() || !gate.clientBusy() {
+	if !there() || !g.clientBusy() {
 		t.Error("a request is not seen while it runs")
 	}
 	answered()
-	if quiet() || gate.clientBusy() {
+	if !there() || g.clientBusy() {
 		t.Error("a request that was answered just now does not count")
 	}
-	clients.lastClient.Store(time.Now().Add(-2 * time.Hour).UnixNano())
-	if !quiet() {
+	clients.lastClient.Store(now.Add(-2 * time.Hour).UnixNano())
+	if there() {
 		t.Error("a request of two hours ago still counts")
 	}
-	watching := true
-	SetViewers(ctx, db, func() bool { return watching })
-	if quiet() {
+	watching := func() bool { return true }
+	g.watching.Store(&watching)
+	if !there() {
 		t.Error("somebody who watches does not count")
+	}
+	g.watching.Store(nil)
+	last := now.Add(-time.Second)
+	saves := func() (time.Time, int) { return last, 0 }
+	g.saves.Store(&saves)
+	if !there() {
+		t.Error("somebody who just saved something does not count")
+	}
+	last = time.Time{}
+	if there() {
+		t.Error("somebody who saved nothing for long still counts")
+	}
+}
+
+// The disk decides how much space goes back: the steps grow until one holds the writer
+// for its time, and take a tenth of the time while people are there. Whatever made
+// somebody wait is followed by a small one.
+func TestVacuumPaceFollowsTheDisk(t *testing.T) {
+	// hour runs an hour on a disk that needs read to read what a page needs, and
+	// write for the page while the writer is held, and returns the bytes given back.
+	hour := func(read, write time.Duration, people bool) (bytes int64, longest time.Duration) {
+		var pace vacuumPace
+		for clock := time.Duration(0); clock < time.Hour; {
+			step := min(pace.next(), max(vacuumLookPages, int64(vacuumReadAhead/read)))
+			done := min(step, max(vacuumLookPages, int64(vacuumHold/write)))
+			held := time.Duration(done) * write
+			all := time.Duration(done)*read + held
+			clock += all + pace.took(done, held, all, false, people)
+			bytes, longest = bytes+done*4096, max(longest, held)
+		}
+		return bytes, longest
+	}
+	for _, disk := range []struct {
+		name         string
+		read, write  time.Duration
+		beside, idle int64
+	}{
+		{"quick", 50 * time.Microsecond, 20 * time.Microsecond, 10 << 30, 50 << 30},
+		{"slow", 20 * time.Millisecond, 200 * time.Microsecond, 50 << 20, 250 << 20},
+	} {
+		for people, least := range map[bool]int64{true: disk.beside, false: disk.idle} {
+			bytes, longest := hour(disk.read, disk.write, people)
+			if bytes < least || longest > vacuumHoldMost {
+				t.Errorf("%s disk, people there %t: %d MB in an hour, a step held the writer for %s", disk.name, people, bytes>>20, longest)
+			}
+		}
+	}
+
+	grown := func() *vacuumPace {
+		p := &vacuumPace{}
+		for range 20 {
+			p.took(p.next(), time.Millisecond, time.Millisecond, false, false)
+		}
+		if p.next() != vacuumStepMost {
+			t.Fatalf("a quick disk ends at steps of %d pages", p.next())
+		}
+		return p
+	}
+	if p := grown(); p.took(1000, 10*time.Millisecond, 10*time.Millisecond, true, true) != 90*time.Millisecond || p.next() != vacuumStepLeast {
+		t.Errorf("after a step that somebody waited for comes one of %d pages", p.next())
+	}
+	if p := grown(); p.took(1000, vacuumHoldMost+1, vacuumHoldMost+1, false, false) >= vacuumRest || p.next() != vacuumStepLeast {
+		t.Errorf("after a long step comes one of %d pages", p.next())
+	}
+	if p := grown(); p.took(1000, vacuumSlow+1, vacuumSlow+1, false, false) != vacuumRest {
+		t.Error("no rest after a very long step")
 	}
 }
 

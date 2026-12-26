@@ -42,25 +42,31 @@ import (
 const (
 	SQLiteAutoVacuumNone  = 0
 	autoVacuumIncremental = 2
-	// vacuumStepPages is the most that one incremental_vacuum write
-	// transaction returns. It starts with less and stays near chunkTarget: on a
-	// disk with 150 accesses a second 512 pages took ten seconds.
-	vacuumStepPages = 512
+	// vacuumStepLeast and vacuumStepMost are the pages of one incremental_vacuum
+	// write transaction (vacuumPace). It begins with the least.
+	vacuumStepLeast = 32
+	vacuumStepMost  = 4096
 	// vacuumSlackPages free pages are kept for reuse instead of being
 	// returned and allocated again (8 MB at the default 4 KB page).
 	vacuumSlackPages = 2048
-	// vacuumStepPause lets queued writers run between steps. A step that
-	// took longer, with its reading ahead, is followed by a pause as long as
-	// itself: on a slow disk the steps are what everything else waits for.
+	// vacuumHold is how long a step may hold the writer. After one that held it for
+	// longer than vacuumHoldMost the next is one of the least.
+	vacuumHold     = 50 * time.Millisecond
+	vacuumHoldMost = 2 * vacuumHold
+	// vacuumThere is for how long after they asked for a page, or saved something,
+	// people count as there. A step is followed by a pause as long as itself, or
+	// vacuumBeside times as long while they are, so that it is a tenth of the time.
+	vacuumThere  = 30 * time.Second
+	vacuumBeside = 9
+	// vacuumStepPause lets queued writers run between steps.
 	vacuumStepPause = 5 * time.Millisecond
-	// vacuumQuiet is how long nobody has asked for anything, or watched, when the
-	// server counts as quiet. An app that is open asks every few seconds.
-	vacuumQuiet = 2 * time.Minute
-	// vacuumGiveWay is how long a step waits for that. After it one step goes on
-	// beside people, of vacuumWatchedPages at most.
-	vacuumGiveWay      = time.Minute
-	vacuumWatchedPages = 32
-	// vacuumLookPages is after how many pages a step looks whether it has to end.
+	// vacuumGiveWay is how long a step waits for a page that somebody waits for now.
+	vacuumGiveWay = 10 * time.Second
+	// vacuumReadAhead is how long a step reads what it needs before it takes the
+	// writer. What it has read by then is the step.
+	vacuumReadAhead = 250 * time.Millisecond
+	// vacuumLookPages is after how many pages at least a step looks whether it has to
+	// end.
 	vacuumLookPages = 4
 	// A step that held the writer for longer than vacuumSlow, for all its care, met a
 	// disk that something else keeps busy. The next one follows after vacuumRest.
@@ -96,7 +102,7 @@ func awaitFreePagesHold(ctx context.Context) error {
 }
 
 // ReleaseFreePages returns free pages beyond vacuumSlackPages to the
-// filesystem in vacuumStepPages steps and reports how many it returned. A
+// filesystem in short steps (vacuumPace) and reports how many it returned. A
 // database still in auto_vacuum NONE (not converted yet) returns none.
 // PostgreSQL does nothing.
 func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
@@ -107,7 +113,8 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 		return 0, err
 	}
 	var released int64
-	paced, held := PaceChunks(ctx)
+	var pace vacuumPace
+	gate := gateOfDB(ctx, db)
 	ahead := vacuumReader{db: db}
 	for {
 		if err := awaitFreePagesHold(ctx); err != nil {
@@ -120,39 +127,31 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 		if free <= vacuumSlackPages {
 			return released, nil
 		}
-		quiet, err := awaitQuiet(ctx, db, vacuumQuiet, vacuumGiveWay)
-		if err != nil {
+		if err := GiveWay(ctx, db, vacuumGiveWay); err != nil {
 			return released, err
 		}
-		most := vacuumStepPages
-		if !quiet {
-			most = vacuumWatchedPages
-		}
-		step := min(free-vacuumSlackPages, int64(ChunkRows(paced, most)))
 		began := time.Now()
-		ahead.read(ctx, step)
+		step := ahead.read(ctx, min(free-vacuumSlackPages, pace.next()), vacuumReadAhead)
+		took := time.Since(began)
 		var turn time.Time
 		var done int64
+		var waited bool
 		// In the queue of the writers, behind everybody else. By itself the PRAGMA
 		// takes SQLite's lock beside it, and whoever had the turn waited for that.
-		err = RunChunkTx(ctx, db, func(tx *sql.Tx) error {
+		err := RunChunkTx(ctx, db, func(tx *sql.Tx) (err error) {
 			turn = time.Now()
-			var err error
 			done, err = vacuumStep(ctx, tx, step, func() bool {
-				return time.Since(turn) >= chunkTarget || gateOfDB(ctx, db).clientBusy()
+				waited = gate.writerWaits()
+				return waited || time.Since(turn) >= vacuumHold || gate.clientBusy()
 			})
-			// What the whole step would have taken sets the size of the next.
-			held(time.Since(turn) * time.Duration(step) / time.Duration(max(done, 1)))
 			return err
 		})
 		if err != nil {
 			return released, fmt.Errorf("incremental vacuum: %w", err)
 		}
 		released += done
-		pause := max(vacuumStepPause, time.Since(began))
-		if time.Since(turn) > vacuumSlow {
-			pause = vacuumRest
-		}
+		held := time.Since(turn)
+		pause := pace.took(done, held, took+held, waited || gate.writerWaits(), gate.peopleThere(time.Now(), vacuumThere))
 		select {
 		case <-ctx.Done():
 			return released, ctx.Err()
@@ -161,12 +160,38 @@ func ReleaseFreePages(ctx context.Context, db *sql.DB) (int64, error) {
 	}
 }
 
+// vacuumPace lets the disk decide how much space goes back: how many pages a step
+// takes, and how long the pause after it is.
+type vacuumPace struct{ pages int64 }
+
+func (p *vacuumPace) next() int64 { return max(p.pages, vacuumStepLeast) }
+
+// took sets the next step after one that returned done pages, held the writer for
+// held and kept the disk busy for all, and returns the pause before it. waited says
+// that a writer had to wait for it.
+func (p *vacuumPace) took(done int64, held, all time.Duration, waited, people bool) (pause time.Duration) {
+	if waited || held > vacuumHoldMost || done == 0 {
+		p.pages = vacuumStepLeast
+	} else {
+		fits := done * int64(vacuumHold) / max(int64(held), 1)
+		p.pages = min(max(fits, vacuumStepLeast), 2*p.next(), vacuumStepMost)
+	}
+	switch {
+	case held > vacuumSlow:
+		return vacuumRest
+	case people:
+		return max(vacuumStepPause, vacuumBeside*all)
+	}
+	return max(vacuumStepPause, all)
+}
+
 // vacuumStep returns up to step free pages, and fewer when enough says so. It asks after
 // every few pages: a statement that has begun can't be stopped, and on a busy disk each
 // page can take long.
 func vacuumStep(ctx context.Context, tx *sql.Tx, step int64, enough func() bool) (done int64, err error) {
+	look := max(vacuumLookPages, step/32)
 	for done < step {
-		pages := min(vacuumLookPages, step-done)
+		pages := min(look, step-done)
 		// incremental_vacuum returns no rows but must be stepped to run;
 		// Exec steps it to completion.
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, pages)); err != nil {
@@ -182,14 +207,18 @@ func vacuumStep(ctx context.Context, tx *sql.Tx, step int64, enough func() bool)
 // vacuumReader reads what the next step needs, so that it finds the pages in memory. The
 // step takes the last pages of the file, moves those in use to free places nearer the
 // front and corrects the page that points to each. On a cold disk reading is all of the
-// time, and nobody has to wait for that. What it cannot find out the step reads itself.
+// time, and nobody has to wait for that. What it cannot find out the step reads itself,
+// and is one of the least then.
 type vacuumReader struct {
 	db     *sql.DB
 	listed bool    // the list of free pages has been read
 	moved  []int64 // the pages in use that the step moves, for the tests
 }
 
-func (v *vacuumReader) read(ctx context.Context, step int64) {
+// read reads ahead for step pages, or for as many as it can in limit, and returns how
+// many that is.
+func (v *vacuumReader) read(ctx context.Context, step int64, limit time.Duration) (ready int64) {
+	unread := min(step, vacuumStepLeast)
 	page := func(n int64) (data []byte, err error) {
 		err = v.db.QueryRowContext(ctx, `SELECT data FROM sqlite_dbpage WHERE pgno=?`, n).Scan(&data)
 		return data, err
@@ -197,11 +226,11 @@ func (v *vacuumReader) read(ctx context.Context, step int64) {
 	v.moved = v.moved[:0]
 	first, err := page(1)
 	if err != nil || len(first) < 100 {
-		return
+		return unread
 	}
 	var last int64
 	if err := v.db.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&last); err != nil {
-		return
+		return unread
 	}
 	number := func(b []byte) int64 { return int64(binary.BigEndian.Uint32(b)) }
 	if !v.listed {
@@ -210,7 +239,7 @@ func (v *vacuumReader) read(ctx context.Context, step int64) {
 		for n, pages := number(first[32:]), number(first[36:]); n > 0 && n <= last && pages > 0; pages-- {
 			trunk, err := page(n)
 			if err != nil || len(trunk) < 4 {
-				return
+				return unread
 			}
 			n = number(trunk)
 		}
@@ -218,12 +247,16 @@ func (v *vacuumReader) read(ctx context.Context, step int64) {
 	// A pointer map page has five bytes for each of the pages behind it: a kind, and
 	// the page that points there.
 	const kindFree = 2
+	began := time.Now()
 	size := int64(len(first))
 	each := (size - int64(first[20])) / 5
 	pending := int64(1<<30)/size + 1 // never used
 	var pointers []byte
 	var pointersOf int64
 	for n := last; n > max(last-step, 2); n-- {
+		if read := last - n; read >= vacuumLookPages && time.Since(began) > limit {
+			return read
+		}
 		at := (n-2)/(each+1)*(each+1) + 2
 		if at == pending {
 			at++
@@ -233,7 +266,7 @@ func (v *vacuumReader) read(ctx context.Context, step int64) {
 		}
 		if at != pointersOf {
 			if pointers, err = page(at); err != nil {
-				return
+				return unread
 			}
 			pointersOf = at
 		}
@@ -243,14 +276,15 @@ func (v *vacuumReader) read(ctx context.Context, step int64) {
 		}
 		v.moved = append(v.moved, n)
 		if _, err := page(n); err != nil {
-			return
+			return unread
 		}
 		if parent := number(pointers[entry+1:]); parent > 0 && parent <= last {
 			if _, err := page(parent); err != nil {
-				return
+				return unread
 			}
 		}
 	}
+	return step
 }
 
 // compactSecondsPerGB estimates a compaction on an idle machine: measured
