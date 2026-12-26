@@ -1825,4 +1825,37 @@ func TestWatchTargetBroadcastPriorityAndRegionRanking(t *testing.T) {
 	if calls := guide.queryCalls.Load(); calls != 2 {
 		t.Fatalf("expected cache hit on repeated GB ServerRegion (2 calls), got %d", calls)
 	}
+
+	// Trailing country codes (when no leading code is present): on a GB server
+	// with a US-only feed, "Sky Sports Main Event UK" beats "US: USA Network FHD".
+	trailingUKCands := []GuideCandidate{
+		{ChannelID: "ch-us-usa", ChannelName: "US: USA Network FHD", TvgName: "Leeds United vs Aston Villa", ChannelOnly: true},
+		{ChannelID: "ch-uk-sky-suffix", ChannelName: "Sky Sports Main Event UK", TvgName: "Leeds United vs Aston Villa", ChannelOnly: true},
+	}
+	gotTrailing := matchEventToCandidatesAtWithRegion(ukOnlyUSFeed, trailingUKCands, start.Add(-30*time.Minute), "GB")
+	if len(gotTrailing) != 2 || gotTrailing[0].ChannelID != "ch-uk-sky-suffix" || gotTrailing[1].ChannelID != "ch-us-usa" {
+		t.Fatalf("GB server trailing UK code order = %+v, want ch-uk-sky-suffix, ch-us-usa", gotTrailing)
+	}
+
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"Sky Sports Main Event UK", "gb"},
+		{"beIN SPORTS 1 USA", "us"},
+		{"Sky Sports Main Event UK FHD", "gb"},
+		{"Sky Sports Main Event (uk)", "gb"},
+		{"Sky Sports Main Event [uk]", "gb"},
+		{"Sky Sports Main Event | uk", "gb"},
+		{"Sky Sports IT", "it"},
+		{"Talk To Us", ""},
+		{"Watch It", ""},
+		{"All About It HD", ""},
+		{"USA HD", ""},
+		{"UK: Sky Sports US", "gb"},
+	} {
+		if got := channelRegionCode(tc.name, ""); got != tc.want {
+			t.Fatalf("channelRegionCode(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }

@@ -363,6 +363,78 @@ func channelRegionCode(name, tvgName string) string {
 			return reg
 		}
 	}
+	for _, s := range []string{name, tvgName} {
+		if reg := trailingChannelRegionCode(s); reg != "" {
+			return reg
+		}
+	}
+	return ""
+}
+
+// trailingChannelRegionCode inspects the end of a channel name for a country
+// code (skipping trailing quality/feed tags). To avoid matching ordinary words
+// like "Us" or "It", the code must be all-caps or immediately follow '(', '[',
+// or '|'.
+func trailingChannelRegionCode(s string) string {
+	type regionToken struct {
+		lower          string
+		allCaps        bool
+		afterDelimiter bool
+	}
+	folded := foldText(s)
+	var toks []regionToken
+	runes := []rune(folded)
+	for i := 0; i < len(runes); {
+		if !unicode.IsLetter(runes[i]) && !unicode.IsDigit(runes[i]) {
+			i++
+			continue
+		}
+		j := i - 1
+		for j >= 0 && unicode.IsSpace(runes[j]) {
+			j--
+		}
+		afterDelim := j >= 0 && (runes[j] == '(' || runes[j] == '[' || runes[j] == '|')
+		start := i
+		hasLetter := false
+		allUpper := true
+		for i < len(runes) && (unicode.IsLetter(runes[i]) || unicode.IsDigit(runes[i])) {
+			if unicode.IsLetter(runes[i]) {
+				hasLetter = true
+				if !unicode.IsUpper(runes[i]) {
+					allUpper = false
+				}
+			}
+			i++
+		}
+		toks = append(toks, regionToken{
+			lower:          strings.ToLower(string(runes[start:i])),
+			allCaps:        hasLetter && allUpper,
+			afterDelimiter: afterDelim,
+		})
+	}
+	idx := len(toks) - 1
+	for idx >= 1 {
+		low := toks[idx].lower
+		if low == "fps" {
+			idx--
+			if idx >= 1 && (toks[idx].lower == "50" || toks[idx].lower == "60") {
+				idx--
+			}
+			continue
+		}
+		if isAllDigits(low) && idx >= 2 && isBackupOrAltTag(toks[idx-1].lower) {
+			idx -= 2
+			continue
+		}
+		if isQualityOrFeedTag(low) {
+			idx--
+			continue
+		}
+		break
+	}
+	if idx >= 1 && (toks[idx].allCaps || toks[idx].afterDelimiter) {
+		return canonicalBroadcastRegion(toks[idx].lower)
+	}
 	return ""
 }
 
