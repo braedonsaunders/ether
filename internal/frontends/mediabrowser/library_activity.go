@@ -486,13 +486,16 @@ func (i *instance) countBegunWaiting(r *http.Request, viewer *frontend.Viewer, i
 			return
 		}
 	}
-	total := title.LeafCount
+	begun := 0
 	for _, key := range title.Waiting {
 		if state := counts.states[key]; state.ViewCount > 0 || state.ViewOffset > 0 {
-			total++
+			begun++
 		}
 	}
-	item["RecursiveItemCount"] = total
+	item["RecursiveItemCount"] = title.LeafCount + begun
+	if _, counted := item["ChildCount"]; counted && title.Type == "season" {
+		item["ChildCount"] = title.ChildCount + begun
+	}
 }
 
 func withUnplayedCounts(r *http.Request, counts map[frontend.RatingKey]int) *http.Request {
