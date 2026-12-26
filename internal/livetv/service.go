@@ -2609,9 +2609,8 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 	orderIndex := make(map[string]int, len(cs))
 	byKey := make(map[guideKey][]Channel)
 	out := []Programme{}
-	var preparing map[string]bool
 	if until.Sub(from) > time.Second && !export {
-		preparing = s.awaitPersonal(ctx, u, cs, personalGuideWait)
+		s.wantPersonal(ctx, u, cs)
 	}
 	if until.Sub(from) <= time.Second {
 		// What is airing now (Home's On Now row): one batched read.
@@ -2657,6 +2656,8 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 		sort.SliceStable(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
 		return out, nil
 	}
+	var preparing map[string]bool
+	waited := false
 	for _, c := range cs {
 		if !s.audienceAllowed(ctx, u, c) {
 			continue
@@ -2664,9 +2665,16 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 		orderIndex[c.ID] = len(orderIndex)
 		if c.Kind == "virtual" {
 			ps := s.viewerGuide(ctx, s.personalChannel(ctx, c, u), from, until)
-			if len(ps) == 0 && preparing[c.ID] {
-				if p := personalPreparing(s.personalChannel(ctx, c, u), s.o.Now()); p.Start.Before(until) && p.End.After(from) {
-					ps = append(ps, p)
+			// A plan that has nothing for now is missing or has run out: wait a moment for
+			// the next one, once for all these channels.
+			if now := s.o.Now(); c.Personal != nil && !export && until.After(now) && (len(ps) == 0 || !ps[len(ps)-1].End.After(now)) {
+				if !waited {
+					waited, preparing = true, s.awaitPersonal(ctx, u, cs, personalGuideWait)
+				}
+				if ps = s.viewerGuide(ctx, s.personalChannel(ctx, c, u), from, until); preparing[c.ID] {
+					if p := personalPreparing(s.personalChannel(ctx, c, u), now); p.Start.Before(until) && p.End.After(from) {
+						ps = append(ps, p)
+					}
 				}
 			}
 			for _, p := range ps {
