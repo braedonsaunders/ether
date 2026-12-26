@@ -788,6 +788,13 @@ func designerHomeClient(pr *Request) bool {
 	return plexWebClient(pr) || pinnedHomeClient(pr)
 }
 
+// savedHomeClient reports the official Plex apps, whose Home shows the saved
+// page whichever libraries the viewer pinned.
+func savedHomeClient(pr *Request) bool {
+	return designerHomeClient(pr) || plexSmartTVClient(pr) ||
+		pr != nil && strings.EqualFold(strings.TrimSpace(pr.Product), "Plex for Roku")
+}
+
 // singlePinHomeClient reports the apps known to ask the global Continue Watching
 // route only for Home, so that one directory there is their only pin and not a
 // library's own page. Plex Web's script does; another app joins once its
@@ -810,7 +817,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	// A library page names one directory. Only Home names several, and some
 	// apps send that list as their pins without pinnedContentDirectoryID.
 	directoryList := strings.Contains(rawDir, ",")
-	pinIndependentHome := composed && designerHomeClient(pr) &&
+	pinIndependentHome := composed && savedHomeClient(pr) &&
 		(splitHome || directoryList || q.Has("pinnedContentDirectoryID") || rawDir == "" && q.Has("contentDirectoryID"))
 	if len(allowedSecs) == 0 && !wantPlaylists && !(pinIndependentHome && rawDir == "") {
 		mc := hubContainer()
