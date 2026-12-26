@@ -249,7 +249,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			http.NotFound(w, r)
 			return
 		}
-		superseded = superseded || (waitingRun != 0 && waitingRun != s.runSeq)
+		superseded = superseded || s.overtakenLocked(waitingRun)
 		stale := superseded || seq < s.movedBy
 		drivesPlayhead := s.tracksPlayheadLocked(t)
 		if tracked && (stale || !drivesPlayhead) {
@@ -457,7 +457,16 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			// For fixed quality, even a distant slot on the same track waits.
 			restart = false
 		}
-		otherFetch := restart && ((s.followsHLSRequestsLocked() && seq < s.playheadSeq) ||
+		waitingAt, rest, linesWait := s.waitingStartLocked(seekSegment)
+		if restart && linesWait {
+			seekSegment = waitingAt
+			if rest > 0 {
+				restart = false
+				stopTimer(dwell)
+				dwell = time.NewTimer(rest)
+			}
+		}
+		otherFetch := restart && !linesWait && ((s.followsHLSRequestsLocked() && seq < s.playheadSeq) ||
 			!s.mayMoveEncoderLocked(t, n, tracked))
 		if otherFetch {
 			if s.fixedVelaQuality() {
@@ -503,6 +512,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				restarts++
 				s.noteFixedVelaMediaStartLocked()
 				s.seekRampSeg = seekSegment
+				movedBy := s.movedBy
 				s.movedBy = seq
 				if tracked && s.proto == core.ProtocolHLS && !s.liveInput && !s.archiveInput {
 					s.hasFetchHead = false
@@ -516,30 +526,28 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 						"producer_next", s.cur.next(), "request_ms", time.Since(waitStart).Milliseconds())
 				}
 				if err := s.tryStartRunWithDemandLocked(waitCtx, seekSegment, s.failures > 0, why); err != nil {
-					var linesWait *burnWaitError
-					if errors.As(err, &linesWait) {
-						// The run comes by itself in a few seconds, with or
-						// without its subtitle lines.
-						restarts--
-						changed := s.changed
+					var stepped *burnWaitError
+					if !errors.As(err, &stepped) {
 						s.mu.Unlock()
-						select {
-						case <-changed:
-						case <-waitCtx.Done():
+						switch {
+						case waitCtx.Err() != nil:
+							s.writeMediaWaitError(w, "segment", t, n, waitCtx.Err())
+						case err == errStartSuperseded:
+							superseded = true
+							continue
+						default:
+							writeStartError(err)
 						}
-						continue
+						return
+					}
+					// Nothing moved. The run comes in a few seconds, with or without its
+					// subtitle lines: this request asks again itself if nobody does.
+					restarts--
+					if s.movedBy == seq {
+						s.movedBy = movedBy
 					}
 					s.mu.Unlock()
-					switch {
-					case waitCtx.Err() != nil:
-						s.writeMediaWaitError(w, "segment", t, n, waitCtx.Err())
-					case err == errStartSuperseded:
-						superseded = true
-						continue
-					default:
-						writeStartError(err)
-					}
-					return
+					continue
 				}
 			}
 		} else {
@@ -1109,7 +1117,9 @@ func (s *Session) pendingRunCoversLocked(track, n int) bool {
 	}
 	// An HLS map can start a rendition at the last confirmed segment.
 	// A concurrent request just ahead can use that same launch.
-	return n == s.pendingSegment || (s.fixedVelaQuality() || len(s.rungs) > 1) &&
+	// At a join the start goes on for the encoder that already served what follows.
+	joins := s.burn != nil && s.burn.joinAt > 0 && s.burn.joinAt == s.pendingSegment && s.burn.joinTrack == track
+	return n == s.pendingSegment || (s.fixedVelaQuality() || len(s.rungs) > 1 || joins) &&
 		n > s.pendingSegment && n-s.pendingSegment <= s.restartLimit()
 }
 
@@ -1347,7 +1357,7 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 			http.NotFound(w, r)
 			return
 		}
-		superseded = superseded || (waitingRun != 0 && waitingRun != s.runSeq)
+		superseded = superseded || s.overtakenLocked(waitingRun)
 		warmSegment := s.deliveredSeg + 1
 		if warm := s.adjacentWarm; s.fixedVelaQuality() && warm != nil && warm.track == t {
 			warmSegment = max(warmSegment, warm.segment)
@@ -1484,7 +1494,20 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 			if selectTrack {
 				s.wantTrack = t
 			}
-			left := s.rungDwellLocked(false, s.lastReq)
+			start := s.lastReq
+			// The rounded final DASH slot may contain only trailing
+			// audio. An init-only rendition switch still needs video
+			// headers, so start one slot earlier and let the slotter
+			// publish the tail alias from that run.
+			if s.isDASH() && s.total > 1 && start >= s.total-1 {
+				start = s.total - 2
+			}
+			if start < 0 {
+				start = 0
+			}
+			// A start that waits for its subtitle lines goes on at its own place.
+			start, rest, _ := s.waitingStartLocked(start)
+			left := max(rest, s.rungDwellLocked(false, s.lastReq))
 			if s.isDASH() && selectTrack && !s.videoRequested && s.runSeq <= 1 {
 				// No video was requested yet: the initial quality choice
 				// has no active rendition to protect with a dwell.
@@ -1501,18 +1524,14 @@ func (s *Session) serveInit(w http.ResponseWriter, r *http.Request, t int) {
 				if selectTrack {
 					s.movedBy = seq
 				}
-				start := s.lastReq
-				// The rounded final DASH slot may contain only trailing
-				// audio. An init-only rendition switch still needs video
-				// headers, so start one slot earlier and let the slotter
-				// publish the tail alias from that run.
-				if s.isDASH() && s.total > 1 && start >= s.total-1 {
-					start = s.total - 2
+				err := s.tryStartRunWithDemandLocked(waitCtx, start, s.failures > 0, "rendition init")
+				var stepped *burnWaitError
+				if errors.As(err, &stepped) {
+					restarted = false
+					s.mu.Unlock()
+					continue
 				}
-				if start < 0 {
-					start = 0
-				}
-				if err := s.tryStartRunWithDemandLocked(waitCtx, start, s.failures > 0, "rendition init"); err != nil {
+				if err != nil {
 					recovering := s.inputRecoveryPending
 					s.mu.Unlock()
 					if recovering {

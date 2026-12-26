@@ -823,6 +823,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	// supersedes it; only the newest transition may start another encoder.
 	runID := max(s.runSeq, s.lastWarmRunID) + 1
 	if warm == nil {
+		s.burn.takeOverLocked(s.runSeq, runID, seg == s.pendingSegment && s.wantTrack == s.pendingTrack)
 		s.runSeq = runID
 		s.pendingStart, s.pendingSegment, s.pendingTrack = true, seg, s.wantTrack
 	} else {
@@ -1714,6 +1715,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		if errors.As(err, &linesWait) || joinsBurn && errors.Is(err, errSoftwareEncoderBusy) {
 			if warm == nil {
 				s.resumeAt = seg
+				s.burn.stepBackLocked(sequence)
 			}
 			return err
 		}

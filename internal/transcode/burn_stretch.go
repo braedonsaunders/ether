@@ -78,6 +78,11 @@ type burnTrack struct {
 	waitingSince      time.Time // since when a run waits for lines
 	startDue          int       // segment+1 of a start that is due when the source may be asked again
 	waits             int       // how often the source refused meanwhile
+
+	// Runs from first to last are one start: each stepped back for its lines and
+	// the next one at the same place took over what waited for it.
+	first, last int
+	steppedBack bool // the last of them did, too
 }
 
 // burnWaitError means that a run waits for its lines while the player still has
@@ -149,6 +154,52 @@ func (s *Session) planTextBurnLocked(spec *runSpec, rp *runPlan, seg int, warm b
 // had: the picture's quality, the encoder and its place.
 func (s *Session) joinsBurnLocked(seg int) bool {
 	return s.burn != nil && s.burn.joinAt > 0 && s.burn.joinAt == seg && s.burn.joinTrack == s.wantTrack
+}
+
+// stepBackLocked notes that a start gave way before it had an encoder.
+func (b *burnTrack) stepBackLocked(run int) {
+	if b == nil {
+		return
+	}
+	if b.last != run {
+		b.first, b.last = run, run
+	}
+	b.steppedBack = true
+}
+
+// takeOverLocked lets a start go on for the one before it that stepped back.
+func (b *burnTrack) takeOverLocked(before, run int, samePlace bool) {
+	if b == nil || !b.steppedBack {
+		return
+	}
+	b.steppedBack = false
+	if samePlace && b.last == before {
+		b.last = run
+	}
+}
+
+// overtakenLocked reports that another start replaced the one a request waits for.
+func (s *Session) overtakenLocked(waitingRun int) bool {
+	return waitingRun != 0 && waitingRun != s.runSeq &&
+		(s.burn == nil || waitingRun < s.burn.first || s.burn.last != s.runSeq)
+}
+
+// waitingStartLocked finds the start that stepped back for its lines if it will
+// produce this segment, and how long the source must rest. Several requests can wait
+// for it: they start it at its own place and not before that time.
+func (s *Session) waitingStartLocked(seg int) (at int, rest time.Duration, ok bool) {
+	b := s.burn
+	if b == nil || !b.steppedBack || s.wantTrack != s.pendingTrack || seg < s.pendingSegment || seg-s.pendingSegment > s.restartLimit() {
+		return seg, 0, false
+	}
+	now := s.m.now()
+	rest = b.retryAt.Sub(now)
+	if rest > burnPatience || b.waits >= burnAheadTries {
+		rest = 0 // it goes on without lines
+	} else if !b.waitingSince.IsZero() {
+		rest = min(rest, b.waitingSince.Add(burnPatience).Sub(now))
+	}
+	return s.pendingSegment, max(0, rest), true
 }
 
 // burnRefused decides about a run whose lines can't be read. A session that has

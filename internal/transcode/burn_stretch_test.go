@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,7 +92,29 @@ func burnRequest(id, url string, info core.MediaInfo) core.HLSRequest {
 			AudioStream: -1, SubtitleStream: 1, BurnSubtitles: true}}
 }
 
-var burnScriptPath = regexp.MustCompile(`subtitles=filename='?([^':,]+)`)
+var (
+	burnScriptValue = regexp.MustCompile(`subtitles=filename=((?:\\.|[^\\,;\[\]])+)`)
+	filterOption    = regexp.MustCompile(`^(?:\\.|[^\\:])+`)
+	filterEscape    = regexp.MustCompile(`\\(.)`)
+)
+
+// burnScriptPath reads the script's path out of a filter graph as FFmpeg does:
+// first the graph's escaping, then the option's. A Windows path has a colon.
+func burnScriptPath(graph string) string {
+	m := burnScriptValue.FindStringSubmatch(graph)
+	if m == nil {
+		return ""
+	}
+	return filterEscape.ReplaceAllString(filterOption.FindString(filterEscape.ReplaceAllString(m[1], "$1")), "$1")
+}
+
+func TestBurnScriptPathIsReadAsWritten(t *testing.T) {
+	for _, path := range []string{"/tmp/a film, [1]/burn.ass", `C:\Users\o'neil\burn.ass`, "C:/Users/a/burn.ass"} {
+		if got := burnScriptPath("[0:0]setpts=PTS,subtitles=filename=" + escapeFilterValue(path) + ":fontsdir=x,scale=1:2[v]"); got != path {
+			t.Errorf("%q is read as %q", path, got)
+		}
+	}
+}
 
 // burnScripts is the text each started run burned, by the segment it starts at.
 func burnScripts(t *testing.T, fr *fakeRunner) (scripts []string, starts []string) {
@@ -99,11 +122,11 @@ func burnScripts(t *testing.T, fr *fakeRunner) (scripts []string, starts []strin
 	fr.mu.Lock()
 	defer fr.mu.Unlock()
 	for _, args := range fr.starts {
-		m := burnScriptPath.FindStringSubmatch(filterGraph(args))
-		if m == nil {
+		path := burnScriptPath(filterGraph(args))
+		if path == "" {
 			t.Fatalf("run without a subtitle script: %s", filterGraph(args))
 		}
-		data, err := os.ReadFile(m[1])
+		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -362,6 +385,107 @@ func TestTextBurnPlaysOnWhenLinesStayRefused(t *testing.T) {
 	t.Logf("%d runs, %d refused requests and %d scans", runs, src.refused.Load(), scans.Load())
 	if most := runs * (burnAheadTries + burnAheadTries + 1) * (burnReaders + 1); runs > 32 || asked > most {
 		t.Errorf("%d runs asked a refusing source %d times, at most %d", runs, asked, most)
+	}
+}
+
+// Each start that steps back for its lines hands what waits for it to the next one
+// at the same place. A player that watched straight on was told "superseded by a
+// newer request" there. A start at another place still replaces it.
+func TestTextBurnStartsTakeOverFromEachOther(t *testing.T) {
+	s := &Session{runSeq: 4, burn: &burnTrack{}}
+	next := func(samePlace bool) {
+		s.burn.takeOverLocked(s.runSeq, s.runSeq+1, samePlace)
+		s.runSeq++
+	}
+	s.burn.stepBackLocked(4)
+	next(true)
+	s.burn.stepBackLocked(5)
+	next(true)
+	for run, want := range map[int]bool{0: false, 3: true, 4: false, 5: false, 6: false} {
+		if got := s.overtakenLocked(run); got != want {
+			t.Errorf("start 6 replaced start %d: %t, want %t", run, got, want)
+		}
+	}
+	next(true) // start 6 didn't step back
+	if !s.overtakenLocked(6) || !s.overtakenLocked(4) {
+		t.Error("a start that ran wasn't replaced by the next one")
+	}
+	s.burn.stepBackLocked(7)
+	next(false)
+	if !s.overtakenLocked(7) {
+		t.Error("a jump to another place didn't replace the start that waits for its lines")
+	}
+}
+
+// The timer for the next try can end while the last start is just stepping back,
+// and then starts nothing. The player that waits asks again itself.
+func TestTextBurnWaitingPlayerAsksAgainItself(t *testing.T) {
+	file, info := burnFilm(t, true)
+	src := serveBurnFilm(t, file)
+	fr := newFakeRunner()
+	fr.segDelay = 5 * time.Millisecond
+	fr.runFunc = func(_ context.Context, cmd Command) error {
+		if argValue(cmd.Args, "-c:s") == "" {
+			return errUnhandled
+		}
+		return errors.New("input/output error")
+	}
+	m := newTestManager(t, fr, config.Transcode{}, WithBuffering(2*time.Minute, 0, 0), withBurnRest(20*time.Millisecond))
+	s := startSession(t, m, burnRequest("burn-lost-timer", src.URL, info))
+	src.refuse.Store(true)
+	s.mu.Lock()
+	s.burn.startDue = 15 + 1 // as if the timer for the second stretch was still to come
+	s.mu.Unlock()
+	for n := range 17 {
+		if r := get(t, s, n); r.Code != http.StatusOK {
+			t.Fatalf("segment %d: %d %s", n, r.Code, r.Body)
+		}
+	}
+}
+
+// Two requests that wait for the same lines don't drive each other round: a start
+// that steps back wakes both, and neither tries again before the source may be asked.
+func TestTextBurnWaitingRequestsDontDriveEachOther(t *testing.T) {
+	for name, second := range map[string]int{"the same piece": 15, "the next piece": 16} {
+		t.Run(name, func(t *testing.T) {
+			file, info := burnFilm(t, true)
+			src := serveBurnFilm(t, file)
+			fr := newFakeRunner()
+			fr.runFunc = func(_ context.Context, cmd Command) error {
+				if argValue(cmd.Args, "-c:s") == "" {
+					return errUnhandled
+				}
+				return errors.New("input/output error")
+			}
+			m := newTestManager(t, fr, config.Transcode{}, WithBuffering(2*time.Minute, 0, 0), withBurnRest(time.Second))
+			req := burnRequest("burn-two-wait", src.URL, info)
+			req.Decision.Container = ContainerFMP4
+			s := startSession(t, m, req)
+			src.refuse.Store(true)
+			for n := range 15 {
+				if r := get(t, s, n); r.Code != http.StatusOK {
+					t.Fatalf("segment %d: %d %s", n, r.Code, r.Body)
+				}
+			}
+			var both sync.WaitGroup
+			for _, n := range []int{15, second} {
+				both.Go(func() {
+					w := httptest.NewRecorder()
+					s.ServeSegment(w, mediaRequest(s, httptest.NewRequest(http.MethodGet, "/", nil), n), n)
+					if w.Code != http.StatusOK {
+						t.Errorf("segment %d: %d %s", n, w.Code, w.Body)
+					}
+				})
+			}
+			both.Wait()
+			s.mu.Lock()
+			starts := s.runSeq
+			s.mu.Unlock()
+			t.Logf("%d starts", starts)
+			if starts > 16 {
+				t.Errorf("two waiting requests made %d starts", starts)
+			}
+		})
 	}
 }
 
