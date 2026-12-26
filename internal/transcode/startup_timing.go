@@ -82,6 +82,7 @@ func (s *Session) noteStartupRequestLocked(kind string, track, segment int, logg
 // noteFirstFragmentLocked records the published file's last write time and
 // the time publication made it available to clients. Aliases do not count.
 func (s *Session) noteFirstFragmentLocked(r *run, track, segment int, path string) {
+	s.blameSilentCardLocked(r)
 	if s.log == nil || !r.firstFragmentAt.IsZero() {
 		return
 	}

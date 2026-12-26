@@ -939,6 +939,9 @@ func (s *Session) finish(r *run) {
 	}
 	stderr := r.stderr.String()
 	if err != nil && !s.liveInput && s.total > 0 && r.startSeg < s.total && s.headerFallbackPending != s.input && r.ranEmpty(stderr) {
+		if s.askProcessorLocked(r) {
+			return
+		}
 		s.log.Info("the source has no more picture here", "run", r.seq, "segment", r.startSeg, "err", err)
 		err, r.err = nil, nil
 	}

@@ -203,6 +203,7 @@ type sessionInput struct {
 	decision             core.Decision
 	softwareDecode       bool // decoder failed; retain hardware encoder
 	forceCPU             bool
+	silentCard           silentCard
 	gpuFailover          hardwareFailover
 	managedContinuation  bool
 	continuation         *hardwareReservation

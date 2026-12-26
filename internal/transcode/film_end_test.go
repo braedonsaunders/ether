@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 )
 
 // What the bundled ffmpeg writes when it finds no picture and copies E-AC-3 into fMP4.
@@ -64,7 +65,8 @@ func TestFilmEndsWithItsCopyAndTheCardStays(t *testing.T) {
 			fr.mu.Lock()
 			fr.failStart = func(args []string) (string, bool) {
 				at, _ := strconv.ParseFloat(argValue(args, "-ss"), 64)
-				return tc.stderr, at >= s.segStart(empty).Seconds() && (!tc.blamed || argValue(args, "-c:v") != "libx264")
+				// The processor begins to read up to four seconds before the segment.
+				return tc.stderr, at > s.segStart(empty).Seconds()-4 && (!tc.blamed || argValue(args, "-c:v") != "libx264")
 			}
 			fr.mu.Unlock()
 			ask := func(n int) int {
@@ -93,7 +95,10 @@ func TestFilmEndsWithItsCopyAndTheCardStays(t *testing.T) {
 			if blamed != tc.blamed {
 				t.Errorf("the card is set aside: %v", blamed)
 			}
-			if enc := argValue(fr.lastStart(), "-c:v"); !tc.blamed && enc == "libx264" {
+			s.mu.Lock()
+			moved := s.forceCPU
+			s.mu.Unlock()
+			if moved && !tc.blamed {
 				t.Errorf("the processor took over")
 			}
 		})
@@ -124,5 +129,58 @@ func TestALongerCopyTakesTheEndBack(t *testing.T) {
 		if r := get(t, s, last); r.Code != tc.want {
 			t.Errorf("%s: segment %d of %d: %d, want %d", tc.input, last, s.total, r.Code, tc.want)
 		}
+	}
+}
+
+// A card that finds no picture in the middle of a film and says nothing: the processor
+// looks at the same place. It goes on when it finds one, and the card is set aside. When
+// it finds none either, the card keeps its place and nobody asks for ever.
+func TestTheProcessorLooksWhereACardFoundNothing(t *testing.T) {
+	for name, tc := range map[string]struct{ dash, both bool }{
+		"HLS": {}, "DASH": {dash: true}, "HLS, nothing for the processor": {both: true}, "DASH, nothing for the processor": {dash: true, both: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fr := newFakeRunner()
+			fr.failStart = func(args []string) (string, bool) {
+				at, _ := strconv.ParseFloat(argValue(args, "-ss"), 64)
+				return emptyEAC3Run, at > 60 && (tc.both || argValue(args, "-c:v") != "libx264")
+			}
+			bus, rec := events.NewTestBus(t)
+			m := newTestManager(t, fr, config.Transcode{HWAccel: "auto"}, WithBuffering(4*time.Second, 0, 0), WithEvents(bus))
+			req := transcodeRequest(t, "silent")
+			if tc.dash {
+				req.Protocol, req.Decision.Container = core.ProtocolDASH, ContainerFMP4
+			}
+			s := startSession(t, m, req)
+			ask := func(n int) int {
+				if tc.dash {
+					return media(t, s, 0, n).Code
+				}
+				return get(t, s, n).Code
+			}
+			if code := ask(0); code != http.StatusOK {
+				t.Fatalf("the first segment: %d", code)
+			}
+			before := fr.startCount()
+			code := ask(s.total / 2)
+			if plays := code == http.StatusOK; plays == tc.both {
+				t.Errorf("the middle of the film: %d", code)
+			}
+			if n := fr.startCount() - before; n > 5 {
+				t.Errorf("the converter started %d times", n)
+			}
+			m.mu.Lock()
+			aside := len(m.hwFailed) != 0
+			m.mu.Unlock()
+			if aside == tc.both {
+				t.Errorf("the card is set aside: %v", aside)
+			}
+			if code == http.StatusOK && !tc.both {
+				if enc := argValue(fr.lastStart(), "-c:v"); enc != "libx264" {
+					t.Errorf("goes on with %s", enc)
+				}
+				rec.WaitFor(t, events.EventPlaybackTranscodeFallback, time.Minute)
+			}
+		})
 	}
 }

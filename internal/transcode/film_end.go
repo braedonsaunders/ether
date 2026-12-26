@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // endSlack is how long before its measured length a film's picture may end. Sound and
@@ -55,4 +57,52 @@ func (r *run) ranEmpty(stderr string) bool {
 		}
 	}
 	return true
+}
+
+// silentCard is a graphics card that found no picture at a segment and gave no reason,
+// while the processor looks at the same place. A nil hw is none.
+type silentCard struct {
+	hw  *core.HWAccel
+	seg int
+}
+
+// askProcessorLocked looks once with the processor where a card found no picture and gave
+// no reason: the source can be over there, or the card can't read it. It returns false
+// when the processor has looked, can't, or has nothing to look for.
+func (s *Session) askProcessorLocked(r *run) bool {
+	if !r.hw {
+		if s.silentCard.hw != nil { // nothing for the processor either: the card was right
+			s.silentCard, s.forceCPU = silentCard{}, false
+		}
+		return false
+	}
+	if s.forceCPU || s.emptyRuns > 0 || s.pastEndLocked(r.startSeg) || s.m.opts.hardwareOnly {
+		return false
+	}
+	s.log.Info("the card found no picture here; looking with the processor", "run", r.seq, "segment", r.startSeg, "hwaccel", r.spec.Accel.Name)
+	hw := r.spec.Accel
+	s.silentCard, s.forceCPU = silentCard{&hw, r.startSeg}, true
+	if err := s.retryRunHardwareLocked(r.startSeg, r.spec.BigProbe, "no picture from the card"); err != nil {
+		s.failErr = err
+	}
+	return true
+}
+
+// blameSilentCardLocked sets the card aside once the processor has found the picture that
+// it missed. A run at another place says nothing about it.
+func (s *Session) blameSilentCardLocked(r *run) {
+	card := s.silentCard
+	if card.hw == nil || r.hw {
+		return
+	}
+	s.silentCard = silentCard{}
+	if r.startSeg != card.seg {
+		s.forceCPU = false
+		return
+	}
+	encoder, _ := r.spec.videoEncoder()
+	s.emitTranscodeFallback(card.hw.Name, encoder, "hardware video reader delivered no picture")
+	if s.m.recordHardwareFailure(*card.hw) {
+		go s.m.notifyChange()
+	}
 }
