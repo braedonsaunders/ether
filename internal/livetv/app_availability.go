@@ -75,6 +75,8 @@ type appAvailabilityCheck struct {
 	// hurried and taken are guarded by appAvailabilityCache.mu: somebody waits for
 	// it, and a worker has begun it.
 	hurried, taken bool
+	// person says that somebody with a page open has asked for what it works out.
+	person atomic.Bool
 }
 
 type appAvailability struct {
@@ -206,6 +208,7 @@ func (s *Service) homeAvailability(ctx context.Context, u *core.User) (appAvaila
 		}
 	}
 	if errors.Is(err, core.ErrPreparing) || err == nil && value.homePending() {
+		s.missGuides()
 		core.ReportHomeWorkPending(ctx)
 		return value, nil
 	}
@@ -298,6 +301,17 @@ const homePrepareRetry = time.Second
 // preparedAheadKey marks a question that nobody with a page open asks.
 type preparedAheadKey struct{}
 
+// aheadCheckKey carries the check that such a question has begun, to the guides it needs.
+type aheadCheckKey struct{}
+
+// nobodyThere reports whether a guide is asked for ahead, and nobody has come meanwhile.
+func nobodyThere(ctx context.Context) bool {
+	if check, ok := ctx.Value(aheadCheckKey{}).(*appAvailabilityCheck); ok {
+		return !check.person.Load()
+	}
+	return ctx.Value(preparedAheadKey{}) != nil
+}
+
 // PrepareHome works out which channels u gets on the Home of the app of ctx, so
 // that the first page after a start finds them: it does not wait for them, and
 // the app shows it without its live rows until Home is opened again.
@@ -358,6 +372,7 @@ func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key app
 		entry.keptRead = true
 	}
 	if ahead := ctx.Value(preparedAheadKey{}) != nil; check != nil && !ahead && value.homePending() {
+		check.person.Store(true)
 		s.hurryLocked(ctx, appAvailabilityWork{key, cache.entries[key], check, *u})
 	}
 	return value, check, err
@@ -525,6 +540,9 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 	defer cancel()
 	if batch != nil {
 		ctx = context.WithValue(ctx, appAvailabilityBatchKey{}, batch)
+	}
+	if requester.Value(preparedAheadKey{}) != nil {
+		ctx = context.WithValue(ctx, aheadCheckKey{}, check)
 	}
 	started := time.Now()
 	var stages []any

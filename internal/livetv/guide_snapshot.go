@@ -55,10 +55,43 @@ type virtualGuideFlight struct {
 	wanted     chan struct{}
 	wantedOnce sync.Once
 	prior      *virtualGuideFlight
+	// ahead says that the flight began for somebody who may come. It stands back for the
+	// people who wait for a page, until it is missing on one of them (miss).
+	ahead  bool
+	missed atomic.Bool
+}
+
+// guideStandsBack is how long a guide made ahead stands back at most.
+const guideStandsBack = 30 * time.Second
+
+// miss lets the flight, and the ones before it, begin: a page lacks this channel.
+func (f *virtualGuideFlight) miss() {
+	for ; f != nil; f = f.prior {
+		f.missed.Store(true)
+	}
+}
+
+// missGuides does so for all guides: a Home waits for the channels that a check made ahead
+// is working out.
+func (s *Service) missGuides() {
+	s.virtualGuide.mu.RLock()
+	defer s.virtualGuide.mu.RUnlock()
+	for _, f := range s.virtualGuide.inflight {
+		f.miss()
+	}
+}
+
+// standBack waits before a guide made ahead takes a place, while people wait for a page.
+func (s *Service) standBack(ctx context.Context, f *virtualGuideFlight) error {
+	if !f.ahead {
+		return ctx.Err()
+	}
+	return store.GiveWay(store.WithClientWaiting(ctx, f.missed.Load), s.o.DB, guideStandsBack)
 }
 
 // want lets the flight, and the ones before it, use the places kept for people.
 func (f *virtualGuideFlight) want() {
+	f.miss()
 	for ; f != nil && f.wanted != nil; f = f.prior {
 		f.wantedOnce.Do(func() { close(f.wanted) })
 	}
@@ -400,10 +433,15 @@ func (s *Service) publishVirtualGuideEntry(ctx context.Context, id string, epoch
 	}
 }
 
-func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache) *virtualGuideFlight {
+// startChannelPrep starts the flight for a channel's guide, or returns the one there is. One
+// that stands back begins once somebody asks who doesn't ask ahead.
+func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, ahead bool) *virtualGuideFlight {
 	lifetime := s.serviceContext()
 	s.virtualGuide.mu.Lock()
 	prior := s.virtualGuide.inflight[c.ID]
+	if !ahead {
+		prior.miss()
+	}
 	if prior != nil && (prior.epoch > epoch || prior.epoch == epoch && prior.revision >= revision) {
 		s.virtualGuide.mu.Unlock()
 		return prior
@@ -419,7 +457,7 @@ func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now 
 	if s.virtualGuide.inflight == nil {
 		s.virtualGuide.inflight = map[string]*virtualGuideFlight{}
 	}
-	f := &virtualGuideFlight{done: make(chan struct{}), epoch: epoch, revision: revision, wanted: make(chan struct{}), prior: prior}
+	f := &virtualGuideFlight{done: make(chan struct{}), epoch: epoch, revision: revision, wanted: make(chan struct{}), prior: prior, ahead: ahead}
 	s.virtualGuide.inflight[c.ID] = f
 	s.virtualGuide.mu.Unlock()
 
@@ -432,6 +470,12 @@ func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now 
 				f.err = lifetime.Err()
 				return
 			}
+		}
+		if f.err = s.standBack(lifetime, f); f.err != nil {
+			return
+		}
+		if ahead {
+			s.noteVirtualGuideDemand(c.ID, false) // not before: it wakes the worker, who doesn't stand back
 		}
 		ctx, cancel := context.WithTimeout(lifetime, virtualGuideRefreshLimit)
 		defer cancel()
@@ -643,7 +687,7 @@ func (s *Service) buildVirtualGuide(ctx context.Context, demandedOnly bool) erro
 				return err
 			}
 		} else {
-			flight := s.startChannelPrep(c, epoch, revision, now, compiled)
+			flight := s.startChannelPrep(c, epoch, revision, now, compiled, false)
 			select {
 			case <-flight.done:
 				if flight.err != nil {
@@ -779,7 +823,7 @@ func (s *Service) prepareVirtualChannels(ctx context.Context, missing []Channel,
 	compiled := &guideCompileCache{}
 	flights := make([]*virtualGuideFlight, 0, len(missing))
 	for _, c := range missing {
-		f := s.startChannelPrep(c, epoch, revision, now, compiled)
+		f := s.startChannelPrep(c, epoch, revision, now, compiled, false)
 		if !IsBackgroundGuide(ctx) {
 			f.want()
 		}
@@ -879,11 +923,12 @@ func (s *Service) withWarmVirtual(ctx context.Context, cs []Channel) (context.Co
 	}
 	if s.serviceContext() != nil {
 		compiled := &guideCompileCache{}
+		ahead := nobodyThere(ctx)
 		for _, c := range missing {
-			s.startChannelPrep(c, epoch, revision, now, compiled)
+			s.startChannelPrep(c, epoch, revision, now, compiled, ahead)
 		}
 		for _, c := range cs {
-			if c.Kind == "virtual" && c.Enabled {
+			if c.Kind == "virtual" && c.Enabled && (ready[c.ID] || !ahead) {
 				s.noteVirtualGuideDemand(c.ID, false)
 			}
 		}

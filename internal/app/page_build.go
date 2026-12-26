@@ -152,6 +152,11 @@ func (a *App) prepareLiveHomes(ctx context.Context) {
 	if !cfg.LiveTV.AppsOffered() || !a.livetv.Enabled() {
 		return
 	}
+	// It reads all channels and makes their guides. Somebody who opens Home meanwhile has
+	// theirs made at once.
+	if awaitQuiet(ctx, settledAfter, a.somebodyWaits) != nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, aheadLimit)
 	defer cancel()
 	start := time.Now()
