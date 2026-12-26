@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -287,6 +288,78 @@ func TestRefusalWithRetryChangesOver(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A server answers with errors and names no time. The response of a film that has begun
+// stays open and goes on at the same byte. It ends when the errors don't, or on another
+// copy where there is one.
+func TestDirectOutageIsWaitedOutInPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		copies       int
+		outage       time.Duration
+		goesOn       bool
+		asked, looks int
+	}{
+		{"40 seconds", 1, 40 * time.Second, true, 11, 1},
+		{"70 seconds", 1, 70 * time.Second, true, 17, 2},
+		{"for good", 1, time.Hour, false, 18, 3},
+		{"another copy", 2, time.Hour, false, 9, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				releases, ids := []*fakeRelease{mkv("A", 200_000, 100*time.Second)}, []string{"A"}
+				if tc.copies > 1 {
+					releases, ids = append(releases, mkv("B", 200_000, 100*time.Second)), append(ids, "B")
+				}
+				h := newBubbleHarness(t, releases, ids)
+				h.m.now = time.Now
+				ps := h.prepare(owner, movieKey, "outage")
+				s := h.m.lookup(ps.ID)
+				g := s.current()
+				<-g.indexReady
+				h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionDirectPlay})
+				src := &erringSource{MediaSource: g.src, from: 120_000, over: time.Now().Add(tc.outage)}
+				g.src = src
+				calls := h.resolver.callCount()
+				began := time.Now()
+				var body bytes.Buffer
+				err := h.m.streamClient(t.Context(), &body, s, 110_000, 90_000)
+				if whole := err == nil && bytes.Equal(body.Bytes(), expected("A", 110_000, 90_000)); whole != tc.goesOn {
+					t.Fatalf("%d bytes after %v, %v", body.Len(), time.Since(began), err)
+				}
+				_, alive := h.m.Session(ps.ID)
+				if alive != (tc.goesOn || tc.copies > 1) || tc.copies > 1 && s.current() == g || time.Since(began) > maxRefusalWait {
+					t.Fatalf("alive=%v, another copy=%v after %v", alive, s.current() != g, time.Since(began))
+				}
+				if looks := h.resolver.callCount() - calls; src.asked != tc.asked || looks != tc.looks {
+					t.Errorf("asked %d times, looked %d times for another copy", src.asked, looks)
+				}
+			})
+		})
+	}
+}
+
+// erringSource answers with errors behind a place until its outage is over.
+type erringSource struct {
+	core.MediaSource
+	from  int64
+	over  time.Time
+	asked int
+}
+
+func (*erringSource) RetryDirectPlay() bool { return true }
+
+func (s *erringSource) ReadAt(p []byte, off int64) (int, error) {
+	return s.ReadAtContext(context.Background(), p, off)
+}
+
+func (s *erringSource) ReadAtContext(_ context.Context, p []byte, off int64) (int, error) {
+	if off+int64(len(p)) > s.from && time.Now().Before(s.over) {
+		s.asked++
+		return 0, core.ErrSourceUnavailable
+	}
+	return s.MediaSource.ReadAt(p, off)
 }
 
 type overRefusal struct{ refusingSource }
