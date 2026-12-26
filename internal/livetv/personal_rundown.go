@@ -356,9 +356,13 @@ func (s *Service) personalMissing(ctx context.Context, u *core.User, cs []Channe
 	return missing
 }
 
-// personalPreparing stands in a guide for a plan that is still being made.
-func personalPreparing(c Channel, now time.Time) Programme {
+// personalPreparing stands in a guide for a plan that is still being made, after what is
+// left of the one before.
+func personalPreparing(c Channel, now time.Time, old []Programme) Programme {
 	start := now.Truncate(30 * time.Minute)
+	if len(old) > 0 {
+		start = maxTime(start, old[len(old)-1].End)
+	}
 	end := start.Add(time.Hour)
 	return Programme{ID: fmt.Sprintf("%s-%d", c.ID, start.UnixMilli()), ChannelID: c.ID, Start: start, End: end,
 		Item: Item{Slate: offAirSlate, Title: c.Name, DurationMS: end.Sub(start).Milliseconds()}}

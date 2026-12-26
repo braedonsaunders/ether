@@ -2668,7 +2668,7 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 					waited, preparing = true, s.awaitPersonal(ctx, u, cs, personalGuideWait)
 				}
 				if ps = s.viewerGuide(ctx, s.personalChannel(ctx, c, u), from, until); preparing[c.ID] {
-					if p := personalPreparing(s.personalChannel(ctx, c, u), now); p.Start.Before(until) && p.End.After(from) {
+					if p := personalPreparing(s.personalChannel(ctx, c, u), now, ps); p.Start.Before(until) && p.End.After(from) {
 						ps = append(ps, p)
 					}
 				}
