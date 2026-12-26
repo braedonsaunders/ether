@@ -169,9 +169,9 @@ func FitsFilm(t *core.Title, r core.Release) bool {
 }
 
 // takesName reports whether a name that fits in this way is enough: a loose one only
-// while the film is new.
+// in the film's first year.
 func (p MoviePublication) takesName(fit NameFit) bool {
-	return fit == NameSpelled || fit == NameLoose && !p.DoubtOver
+	return fit == NameSpelled || fit == NameLoose && p.FirstYear
 }
 
 func fitsFilm(t *core.Title, r core.Release, info core.ReleaseInfo) bool {

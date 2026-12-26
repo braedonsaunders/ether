@@ -103,7 +103,7 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 		doubted[results[i].ID] = doubted[results[i].ID] || doubtedCopy(use) != ""
 	}
 	if req.Title.Type == core.TypeMovie {
-		fresh := !releasepolicy.MoviePublicationFor(req.Title, s.now()).DoubtOver
+		fresh := releasepolicy.MoviePublicationFor(req.Title, s.now()).FirstYear
 		for _, r := range results {
 			doubted[r.ID] = doubted[r.ID] || releasepolicy.RecordedInCinema(r) || fresh && releasepolicy.NearlyFits(req.Title, r) == releasepolicy.NameLoose
 		}

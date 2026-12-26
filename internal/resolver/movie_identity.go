@@ -136,8 +136,8 @@ type otherFilmAnswer struct {
 const patientLookupBudget = 10 * time.Second
 
 // nearlyNamed says how a copy that isn't exactly the film's by its name is still its:
-// by the same words written in another way, or, for a new film, with a name or a year
-// that fits only loosely. The catalogue must answer that no other film has the copy's name and year.
+// by the same words written in another way, or, in the film's first year, with a name
+// or a year that fits only loosely. The catalogue must answer that no other film has the copy's name and year.
 // Without an answer it isn't this film: playing another one is worse than not finding
 // this one.
 func (s *Service) nearlyNamed(ctx context.Context, t *core.Title, req core.SearchRequest, rel core.Release) releasepolicy.NameFit {
@@ -145,7 +145,7 @@ func (s *Service) nearlyNamed(ctx context.Context, t *core.Title, req core.Searc
 		return releasepolicy.NameOther
 	}
 	fit := releasepolicy.NearlyFits(t, rel)
-	if fit == releasepolicy.NameOther || fit == releasepolicy.NameLoose && releasepolicy.MoviePublicationFor(t, s.now()).DoubtOver ||
+	if fit == releasepolicy.NameOther || fit == releasepolicy.NameLoose && !releasepolicy.MoviePublicationFor(t, s.now()).FirstYear ||
 		!s.noOtherFilm(ctx, t, rel) {
 		return releasepolicy.NameOther
 	}

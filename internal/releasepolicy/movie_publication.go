@@ -49,6 +49,9 @@ type MoviePublication struct {
 	OnlyAtHome bool
 	// LateSettled tells that the film started long ago.
 	LateSettled bool
+	// FirstYear tells that the film came home, or without a home date was first
+	// shown, within the last year.
+	FirstYear bool
 	// DatesUnknown marks a recent film whose release dates have not been
 	// read yet. They should be read before its copies are judged.
 	DatesUnknown bool
@@ -115,6 +118,11 @@ func MoviePublicationFor(t *core.Title, now time.Time) MoviePublication {
 		policy.DatesUnknown = !t.HomeReleaseChecked && now.Before(start.Add(recentCinemaWindow))
 	}
 	policy.LateSettled = !start.IsZero() && !now.Before(start.Add(lateSettled))
+	first := firstHomeDay(t)
+	if first.IsZero() {
+		first = firstDay(t)
+	}
+	policy.FirstYear = !first.IsZero() && now.Before(first.AddDate(1, 0, 0))
 	policy.DoubtOver = policy.DoubtEnds.IsZero() || !now.Before(policy.DoubtEnds)
 	return policy
 }
@@ -157,4 +165,15 @@ func NamesHomeSource(r core.Release) bool {
 // DoubtedReason reports a refusal that another copy, a date or a look can take back.
 func DoubtedReason(reason string) bool {
 	return reason == PostedBeforeHomeRelease || reason == SharedFilmName
+}
+
+// firstHomeDay is the first day on which TMDB lists the film at home. A date more than
+// three years after the film's year is a new edition's.
+func firstHomeDay(t *core.Title) (first time.Time) {
+	for _, day := range []time.Time{t.HomeVideoReleased, t.HomeReleased} {
+		if !day.IsZero() && (t.Year == 0 || day.Year() <= t.Year+3) && (first.IsZero() || day.Before(first)) {
+			first = day
+		}
+	}
+	return first
 }

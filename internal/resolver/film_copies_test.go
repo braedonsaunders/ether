@@ -443,3 +443,33 @@ func TestSilentCatalogueIsAskedOnceInAPlay(t *testing.T) {
 		t.Errorf("asked %d times, want once", asked)
 	}
 }
+
+// A film that viewers see through a loosely named copy plays it on the day after its
+// doubt has ended as well, also from where somebody stopped. After its first year only
+// exact names count.
+func TestLooselyNamedCopyPlaysOnTheNextDay(t *testing.T) {
+	now := filmNow
+	copyOf := filmRel("Hikari.The.Baker.and.the.Thief.2026.1080p.WEB-DL.H264-AAA", 3)
+	s := New(&fakeIndexer{releases: []core.Release{copyOf}}, fakeHealth{}, nil, testCfg(), Options{Now: func() time.Time { return now },
+		OtherFilmNamed: func(context.Context, core.RatingKey, string, int) (bool, error) { return false, nil }})
+	defer s.Close()
+	film := recentFilm(60, -20)
+	film.Title, film.OriginalTitle = "The Baker and the Thief", ""
+	ends := releasepolicy.MoviePublicationFor(film, now).DoubtEnds
+	for _, tc := range []struct {
+		name  string
+		at    time.Time
+		plays bool
+	}{{"new", now, true}, {"the day before", ends.AddDate(0, 0, -1), true}, {"the day after", ends.AddDate(0, 0, 1), true}, {"a year after it came home", film.HomeVideoReleased.AddDate(1, 0, 1), false}} {
+		now = tc.at
+		if _, err := s.Resolve(t.Context(), core.ResolveRequest{Title: film, Client: webCaps()}); (err == nil) != tc.plays {
+			t.Errorf("%s: Play: %v, want %v", tc.name, err, tc.plays)
+		}
+		if s.MovieReleaseTitleConflicts(t.Context(), film, copyOf) == tc.plays {
+			t.Errorf("%s: a remembered copy goes on=%v, want %v", tc.name, !tc.plays, tc.plays)
+		}
+		if _, reason, err := s.FeedCandidate(t.Context(), film, copyOf); (err == nil && reason == "") != tc.plays {
+			t.Errorf("%s: shows the film: %q, %v, want %v", tc.name, reason, err, tc.plays)
+		}
+	}
+}
