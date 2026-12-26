@@ -81,19 +81,27 @@ func (s *RowsService) seenNow(ctx context.Context, viewer *core.User, made []fro
 }
 
 // nameSeen reports whether the viewer may read the name of a row. A row made for a title
-// ("Because You Watched …") has its key in the identifier, and the name that an AI model has
-// written can tell of any title: only the owner is sure to see all of them.
+// ("Because You Watched …") has its key in the identifier or its Key. The name that an AI
+// model has written can tell of any title, and one for a title of a plugin or an own folder
+// of a library they have lost: those only an owner without limits is sure to see.
 func (s *RowsService) nameSeen(ctx context.Context, viewer *core.User, row frontend.Row) bool {
-	if strings.Contains(row.ID, "llm.") && (!viewer.IsOwner || viewer.Delegated || viewer.MaxContentRating != "" || frontend.LibraryRestricted(viewer)) {
+	all := viewer.IsOwner && !viewer.Delegated && viewer.MaxContentRating == "" && !frontend.LibraryRestricted(viewer)
+	of := row.ID + "/" + row.Key
+	if strings.Contains(of, "llm.") && !all {
 		return false
 	}
-	for _, part := range strings.FieldsFunc(row.ID, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+	for _, part := range strings.FieldsFunc(of, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
 		key, err := core.ParseRatingKey(part)
 		if err != nil {
 			continue
 		}
 		switch key.Kind() {
 		case core.KindMovie, core.KindShow, core.KindSeason, core.KindEpisode:
+		case core.KindLocal:
+			if !all {
+				return false
+			}
+			continue
 		default:
 			continue
 		}

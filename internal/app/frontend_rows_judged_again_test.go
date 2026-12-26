@@ -177,7 +177,8 @@ func TestFinishedRowsAreShownWhileTitlesAreWritten(t *testing.T) {
 		return frontend.Row{ID: id, Title: id, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &entry}}}
 	}
 	seen, err := exp.rowsSeenNow(ctx, frontend.RowRequest{Viewer: viewer, Placement: frontend.PlacementHome, Device: frontend.Device{ID: "tv"}}, []frontend.Row{
-		named("home.because." + core.MovieKey(9004).String()), named("home.because." + core.MovieKey(9001).String()), named("home.llm.1"), named("home.trending")})
+		named("home.because." + core.MovieKey(9004).String()), named("home.because." + core.MovieKey(9001).String()), named("home.llm.1"), named("home.trending"),
+		named("home.because." + core.LocalKey(77).String()), {ID: "visit", Key: "because." + core.MovieKey(9001).String(), Entries: named("").Entries}})
 	var ids []string
 	for _, row := range seen {
 		ids = append(ids, row.ID)
