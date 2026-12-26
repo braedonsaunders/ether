@@ -294,6 +294,7 @@ func (e *Engine) homeRecentlyAdded(ctx context.Context, r *rule, windows []homeR
 	title := e.sourceTitle(base.kind)
 	var rows []*candRow
 	var merged []candItem
+	shared := false // it isn't only the owner's own files
 	seen := map[core.RatingKey]bool{}
 	for _, window := range windows {
 		lib := window.library
@@ -309,9 +310,12 @@ func (e *Engine) homeRecentlyAdded(ctx context.Context, r *rule, windows []homeR
 		}
 		if r.row.Scope.PerLibrary {
 			id := r.RowID + "@" + strconv.FormatInt(int64(lib.ID), 10)
-			rows = append(rows, pageCandRow(r, base, items, lib.Name, id, title))
+			row := pageCandRow(r, base, items, lib.Name, id, title)
+			row.additions = !lib.Local
+			rows = append(rows, row)
 			continue
 		}
+		shared = shared || !lib.Local
 		for _, item := range items {
 			if !seen[item.t.Key] {
 				seen[item.t.Key] = true
@@ -321,9 +325,40 @@ func (e *Engine) homeRecentlyAdded(ctx context.Context, r *rule, windows []homeR
 	}
 	if len(merged) > 0 {
 		slices.SortStableFunc(merged, func(a, b candItem) int { return b.t.AddedAt.Compare(a.t.AddedAt) })
-		rows = append(rows, pageCandRow(r, base, merged, "", r.RowID, title))
+		row := pageCandRow(r, base, merged, "", r.RowID, title)
+		row.additions = shared
+		rows = append(rows, row)
 	}
 	return rows
+}
+
+// trimAdditions takes off the Recently Added rows what the page takes off them in the end
+// (curateRecentlyAddedRows), before they are cut to their length. Otherwise the newest
+// films that hardly anybody knows fill a row, and what other libraries got has no turn. It
+// returns the version of the taste that was asked, 0 without one.
+func (e *Engine) trimAdditions(ctx context.Context, user *core.User, hc core.HubContext, rows []*candRow) uint64 {
+	if !slices.ContainsFunc(rows, func(row *candRow) bool { return row.additions }) {
+		return 0
+	}
+	model, _ := e.pageTasteModel(ctx, user, hc)
+	if model == nil || model.taste == nil {
+		return 0
+	}
+	for _, row := range rows {
+		if !row.additions {
+			continue
+		}
+		wanted := make([]candItem, 0, len(row.items))
+		for _, item := range row.items {
+			if model.taste.wantsAddition(&item.t) {
+				wanted = append(wanted, item)
+			}
+		}
+		if len(wanted) > 0 { // a row that is always there shows them all the same
+			row.items = wanted
+		}
+	}
+	return model.version
 }
 
 // pageCandRow makes the candidate row for a page row (or one library of it).

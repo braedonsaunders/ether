@@ -984,8 +984,10 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		})
 	}
 	var derived []*candRow
+	var additions uint64
 	if !picks {
 		derived = e.pageRows(pageCtx, pl, m, owner, &u, section, scopedLibrary)
+		additions = e.trimAdditions(ctx, &u, hc, derived)
 	}
 	owner = append(owner, derived...)
 	useUnwatchedHomeCollections(pl, owner)
@@ -999,7 +1001,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	if inLibrary && !hc.HomeScoped && pl.skipHome() {
 		lead = e.homeLeadFor(ctx, &u, hc, libraryCardWindow, wait, allow)
 	}
-	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version, chart: chartVersion,
+	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version, chart: chartVersion, additions: additions,
 		libraryCandidates: libraryCandidates, layout: layoutVer, stats: int64(stats.revision), owner: ownerVer, cw: progressSig(inprog, wait), nextUp: nextUp.String(),
 		limits: u.MaxContentRating + "|" + fmt.Sprint(u.AllowedLibraries, u.IsOwner) + libraryViewer, intent: intentVer, tuning: tune.key(), exclusions: exclusionSig}
 	if m.first || shared != nil && shared.first {
@@ -1254,6 +1256,7 @@ type memoKey struct {
 	pluginCandidates  uint64 // ordered candidates from live plugin shelves on Home
 	model             uint64
 	chart             uint64
+	additions         uint64 // the taste that Recently Added was trimmed with (trimAdditions)
 	layout            uint64
 	stats             int64
 	owner             int64

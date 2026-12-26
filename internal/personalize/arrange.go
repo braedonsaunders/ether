@@ -1316,7 +1316,9 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 			mod, _, _ = e.libraryCandidates(ctx, &user, section, hc, mod)
 		}
 		mod = withLibraryTopRated(mod, rated, section)
-		placed := append(append([]*candRow{}, owner...), e.pageRows(ctx, pl, mod, owner, &user, section, scopedLibrary)...)
+		derived := e.pageRows(ctx, pl, mod, owner, &user, section, scopedLibrary)
+		e.trimAdditions(ctx, &user, hc, derived)
+		placed := append(append([]*candRow{}, owner...), derived...)
 		useUnwatchedHomeCollections(pl, placed)
 		a := &assembly{visit: int64(day), plan: pl, model: mod, user: user, hc: hc, section: section, limit: limit,
 			owner:   placed,
