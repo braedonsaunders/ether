@@ -9,8 +9,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
-// The dates of a film can be wrong or missing. They refuse a copy, but not the one
-// the owner has pinned. A viewer's pick stays refused, and so does what Radarr took.
+// A doubted copy of a film doesn't play by itself, and what Radarr took doesn't
+// either. Somebody who picks exactly this copy gets it, and so does the owner's pin.
 func TestOwnerPinPassesTheDateRules(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	for name, dates := range map[string]func(*core.Title){
@@ -41,8 +41,8 @@ func TestOwnerPinPassesTheDateRules(t *testing.T) {
 			}
 			pick := req
 			pick.Prefer = "BBB"
-			if res, err := s.Resolve(t.Context(), pick); err == nil {
-				t.Fatalf("%s: a viewer's pick of %s played", name, res.Release.ID)
+			if res, err := s.Resolve(t.Context(), pick); err != nil || res.Release.ID != "BBB" {
+				t.Fatalf("%s: a viewer's pick didn't play: %v", name, err)
 			}
 			if _, err := s.PinWithFallback(t.Context(), title.Key, "", copyOf("BBB"), ArrPinNote, true); err != nil {
 				t.Fatal(err)

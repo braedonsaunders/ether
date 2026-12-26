@@ -167,10 +167,13 @@ func TestStickyGateInvariants(t *testing.T) {
 	}
 	assertBoth("cached debrid opened preDebrid", preDebrid, true)
 
-	// 3c. Successful playback (Observe) opens a pre-date movie gate immediately.
-	x.s.Observe(ctx, &prePlay, core.Release{
-		ID: "rel-playback", Name: "Charlie.Harbor.2026.1080p.WEB-DL", Indexer: "Fake", Size: 6 << 30,
-	})
+	// 3c. Successful playback (Observe) opens a pre-date movie gate immediately,
+	// unless nothing tells the copy from a filmed screen.
+	played := core.Release{ID: "rel-playback", Name: "Charlie.Harbor.2026.1080p.WEB-DL", Indexer: "Fake", Size: 6 << 30}
+	x.s.Observe(ctx, &prePlay, played)
+	assertBoth("a doubted copy that somebody played", prePlay, false)
+	played.PubDate = prePlay.Released.AddDate(0, 0, 35)
+	x.s.Observe(ctx, &prePlay, played)
 	assertBoth("successful playback opened prePlay", prePlay, true)
 
 	// 4. Post-date unverified match also stays hidden until verified.

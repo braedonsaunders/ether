@@ -35,18 +35,17 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 	publication := releasepolicy.MoviePublicationFor(t, input.now)
 	// This mark stays, so it waits until the film's dates are known.
 	if t.Type == core.TypeMovie && t.Key.Kind() == core.KindMovie && !t.Adult && !publication.DatesUnknown {
-		for _, r := range rs {
-			info := r.Info
-			if info.Title == "" || info.Source == core.SourceUnknown {
-				info = releaseparse.Parse(r.Name)
-			}
-			r.Info = info
-			if !releasepolicy.IsHomeVideoSource(info.Source) || publication.Reject(r) != "" || len(info.Seasons) > 0 || len(info.Episodes) > 0 ||
-				!releaseparse.YearMatches(info.Year, t.Year) ||
-				!(releaseparse.TitleMatchesAny(info, t.Title, t.AlternativeTitles) ||
-					releaseparse.TitleMatches(info, t.OriginalTitle) || releaseparse.TitleMatches(info, t.EnglishTitle)) {
-				continue
-			}
+		real := false
+		if judge, ok := s.d.Validator.(interface {
+			HomeCopyReal(context.Context, *core.Title, []core.Release) bool
+		}); ok {
+			real = judge.HomeCopyReal(ctx, t, rs)
+		} else {
+			real = slices.ContainsFunc(rs, func(r core.Release) bool {
+				return releasepolicy.NamesHomeSource(r) && releasepolicy.FitsFilm(t, r)
+			})
+		}
+		if real {
 			added, err := insertHomeReleaseSources(ctx, s.db, []core.RatingKey{t.Key})
 			if err != nil {
 				return err
@@ -54,7 +53,6 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 			if added > 0 {
 				s.gateChanged()
 			}
-			break
 		}
 	}
 	kind := hiddenShows
@@ -95,7 +93,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 		}
 		observations = append(observations, observation{r, f})
 		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
-		if canOpen && publication.Reject(r) == "" && s.searchReleaseReachable(input, r, premiereWaiting) {
+		if canOpen && s.searchReleaseReachable(input, r, premiereWaiting) {
 			if r.Info.Title == "" && r.Name != "" {
 				r.Info = releaseparse.Parse(r.Name)
 			}

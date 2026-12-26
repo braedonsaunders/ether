@@ -401,12 +401,9 @@ func TestCheckBudgetCoversDistinctTitlesBeforeAlternateReleases(t *testing.T) {
 	if e := x.s.Cycle(ctx); e != nil {
 		t.Fatal(e)
 	}
-	if len(x.s.verifiedKeys(ctx)) != 1 {
-		t.Fatal("expected one title in the first paced check slot")
-	}
-	x.now = x.now.Add(12 * time.Hour)
-	if e := x.s.Cycle(ctx); e != nil {
-		t.Fatal(e)
+	// A film that isn't shown yet doesn't wait for a paced slot.
+	if x.v.calls != 2 {
+		t.Fatalf("%d checks, want one for each film", x.v.calls)
 	}
 	gp := x.s.currentGatePolicy()
 	if !x.s.isGateOpen(ctx, gp, core.MovieKey(1)) || !x.s.isGateOpen(ctx, gp, second.Key) {

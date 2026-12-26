@@ -274,6 +274,7 @@ func applyMovieYear(t *core.Title, primary time.Time, dates *tmdb.ReleaseDates) 
 	t.PrimaryReleased = primary
 	t.FirstPublicScreening = earliestDatedRelease(dates, 1, 2, 3, 4)
 	t.HomeVideoReleased = earliestDatedRelease(dates, 4, 5)
+	t.CinemaReleased = earliestDatedRelease(dates, 3)
 	date, source := primary, yearSourcePrimary
 	if date.IsZero() {
 		date, source = earliestDatedRelease(dates, 1), yearSourcePremiere

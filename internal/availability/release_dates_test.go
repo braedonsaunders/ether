@@ -29,7 +29,12 @@ type publicationValidator struct{ fakeValidator }
 
 func (v *publicationValidator) FeedCandidate(_ context.Context, t *core.Title, r core.Release) (core.Release, string, error) {
 	r.Info.Source = core.SourceWEBDL // the stored copy does not keep it
-	return r, releasepolicy.MoviePublicationFor(t, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)).Reject(r), nil
+	r.Name = "Film.2020.1080p.NF.WEB-DL.DDP5.1.H.264-GRP"
+	judged := releasepolicy.DefaultFilmRule.Judge(t, []releasepolicy.FilmCopy{{Release: r, Posted: releasepolicy.PostedAt(r), Fits: true}}, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC))
+	if judged.Copies[0].Use == releasepolicy.CopyDoubted {
+		return r, releasepolicy.PostedBeforeHomeRelease, nil
+	}
+	return r, "", nil
 }
 
 // A copy of a recent film is judged with the film's dates, which are read
@@ -43,7 +48,9 @@ func TestFoundCopiesReadTheFilmsDatesFirst(t *testing.T) {
 		}
 		cat := &datedCatalog{fakeCatalog: x.cat, theatrical: theatrical}
 		x.s.d.Catalog, x.s.d.Validator = cat, &publicationValidator{}
-		x.f.pages = [][]core.Release{{x.release("web")}}
+		web := x.release("web")
+		web.PubDate = x.now
+		x.f.pages = [][]core.Release{{web}}
 		if err := x.s.Cycle(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -61,9 +68,9 @@ func TestFoundCopiesReadTheFilmsDatesFirst(t *testing.T) {
 	}
 }
 
-// Updating from v0.4.1 closes only films known to be in cinemas, in both
-// rechecks. A film whose dates were never read, or that ran long ago, plays as
-// before and keeps an earlier mark that it is out at home.
+// Updating from v0.4.1 hides no film at once. Only those known to be in cinemas are
+// judged again from their saved copies, in both rechecks, and stay visible until
+// then.
 func TestUpgradeKeepsFilmsWithUnreadDates(t *testing.T) {
 	const day = 86400
 	now := time.Now().Unix()
@@ -125,20 +132,25 @@ func TestUpgradeKeepsFilmsWithUnreadDates(t *testing.T) {
 			}
 			for i, film := range films {
 				key := int64(core.MovieKey(int64(i + 1)))
-				var gates, marks, verified int
-				if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM availability_gate WHERE rating_key=?),(SELECT COUNT(*) FROM catalog_home_release_sources WHERE key=?),
- (SELECT COUNT(*) FROM availability_releases WHERE rating_key=? AND state='verified')`, key, key, key).Scan(&gates, &marks, &verified); err != nil {
+				var visible bool
+				var again, marks, due, verified int
+				if err := tx.QueryRowContext(ctx, `SELECT `+store.AvailabilityGateVisibleSQL("?")+`,(SELECT COUNT(*) FROM availability_gate WHERE rating_key=? AND policy LIKE 'again:%'),
+ (SELECT COUNT(*) FROM catalog_home_release_sources WHERE key=?),(SELECT COUNT(*) FROM availability_releases WHERE rating_key=? AND next_check=0),
+ (SELECT COUNT(*) FROM availability_releases WHERE rating_key=? AND state='verified')`, key, "p", key, key, key, key, key).Scan(&visible, &again, &marks, &due, &verified); err != nil {
 					t.Fatal(err)
 				}
 				kept, err := withoutPendingMovies(ctx, tx, d, []int64{key})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if (gates == 1) != film.open || (len(kept) == 1) != film.marked {
-					t.Errorf("%s: open=%v may be marked=%v, want %v and %v", film.name, gates == 1, len(kept) == 1, film.open, film.marked)
+				if !visible || marks != 1 {
+					t.Errorf("%s: hidden before it was judged: visible=%v, home copy mark kept=%v", film.name, visible, marks == 1)
 				}
-				if name == "publication" && (marks == 1) != film.open {
-					t.Errorf("%s: earlier home copy mark kept=%v, want %v", film.name, marks == 1, film.open)
+				if (again == 1) == film.open || again == 1 && due != 1 {
+					t.Errorf("%s: judged again=%v, its copy due=%v, want %v", film.name, again == 1, due == 1, !film.open)
+				}
+				if (len(kept) == 1) != film.marked {
+					t.Errorf("%s: may be marked=%v, want %v", film.name, len(kept) == 1, film.marked)
 				}
 				if name != "publication" && (verified == 1) != film.open {
 					t.Errorf("%s: saved cache answer kept=%v, want %v", film.name, verified == 1, film.open)
@@ -168,7 +180,7 @@ func TestCacheAnswerWithoutFilesIsRefusedOnlyInCinemas(t *testing.T) {
 	} {
 		title := core.Title{Type: core.TypeMovie, Released: film.released, HomeVideoReleased: film.home,
 			HomeReleaseChecked: !film.unread, TheatricalReleaseKnown: !film.unread}
-		if got := cachedTorrentRejection(title, nil, nil, now); (got != "") != film.refused {
+		if got := cachedTorrentRejection(title, core.Release{Name: "Film.2026.1080p"}, nil, nil, now); (got != "") != film.refused {
 			t.Errorf("%s: %q, want refused=%v", film.name, got, film.refused)
 		}
 	}
@@ -252,5 +264,168 @@ func TestUpdateJudgesARefusedOldFilmAgain(t *testing.T) {
 	status, err := x.s.Status(ctx)
 	if err != nil || status.Counts["verified"] != 1 || status.Counts["policy"] != 0 || v.judged == 0 || searches != 0 {
 		t.Fatalf("after the update: %v, judged %d times, %d searches, %v, want one playable copy without a search", status.Counts, v.judged, searches, err)
+	}
+}
+
+// filmFixture is a film in cinemas for six weeks with saved Usenet copies that are
+// judged by the film rule.
+func filmFixture(t *testing.T, names ...string) (*fixture, core.RatingKey) {
+	t.Helper()
+	x := setup(t)
+	x.now = time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	x.c.Availability.Verify = false
+	x.c.Availability.CatchUp = false
+	key := core.MovieKey(1)
+	film := core.Title{Key: key, Type: core.TypeMovie, Title: "Harbor Lights", Year: 2026, Released: x.now.AddDate(0, 0, -44), CinemaReleased: x.now.AddDate(0, 0, -44),
+		HomeVideoReleased: x.now.AddDate(0, 0, 4), HomeReleased: x.now.AddDate(0, 0, 4), HomeReleaseChecked: true, TheatricalReleaseKnown: true}
+	x.cat.titles = map[core.RatingKey]core.Title{key: film}
+	x.s.d.Validator = &filmValidator{fakeValidator: x.v}
+	for i, name := range names {
+		r := core.Release{ID: name, Name: name, Indexer: "Fake", NZBURL: "https://secret.invalid/" + name, PubDate: x.now.AddDate(0, 0, -8).Add(time.Duration(i) * time.Minute)}
+		if err := x.s.remember(t.Context(), x.f.sources[0], film, r, x.s.policy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return x, key
+}
+
+// filmValidator judges by the film rule, all copies of a call together.
+type filmValidator struct{ *fakeValidator }
+
+func (v *filmValidator) FeedCandidate(ctx context.Context, t *core.Title, r core.Release) (core.Release, string, error) {
+	out, err := filmEvaluation{}.Evaluate(ctx, t, []core.Release{r})
+	return r, out[0].Reason, err
+}
+
+func (v *filmValidator) FeedEvaluation(context.Context) (core.FeedEvaluation, error) {
+	return filmEvaluation{}, nil
+}
+
+type filmEvaluation struct{}
+
+func (filmEvaluation) Key() string             { return "films" }
+func (filmEvaluation) Transient(string) string { return "" }
+func (filmEvaluation) Close()                  {}
+func (filmEvaluation) Evaluate(_ context.Context, t *core.Title, rs []core.Release) ([]core.FeedVerdict, error) {
+	copies := make([]releasepolicy.FilmCopy, len(rs))
+	for i, r := range rs {
+		copies[i] = releasepolicy.FilmCopy{Release: r, Posted: releasepolicy.PostedAt(r)}
+	}
+	out := make([]core.FeedVerdict, len(rs))
+	for i, j := range releasepolicy.DefaultFilmRule.Judge(t, copies, time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)).Copies {
+		switch {
+		case j.Use == releasepolicy.CopyDoubted:
+			out[i] = core.FeedVerdict{Reason: releasepolicy.PostedBeforeHomeRelease, Volatile: true}
+		case !j.Use.Shows():
+			out[i] = core.FeedVerdict{Reason: j.Reason}
+		}
+	}
+	return out, nil
+}
+
+func (x *fixture) filmShown(t *testing.T, key core.RatingKey) bool {
+	t.Helper()
+	x.s.clearVisibility()
+	return len(x.s.FilterDiscoveryCurrent(t.Context(), []core.Title{x.cat.titles[key]})) == 1
+}
+
+// A film with a real copy shows in the cycle that finds it, although the day's
+// checks are spent. Its copies are checked at once, three at most in one go. Without
+// an answer it shows; only when every real copy is missing it doesn't.
+func TestFilmWithARealCopyDoesNotWaitForTheDailyChecks(t *testing.T) {
+	copies := []string{"Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPA", "Harbor.Lights.2026.HC.1080p.WEBRip-GRPB", "harbor.lights.2026.hc.720p.web.h264-grpc",
+		"harbor.lights.2026.hc.web.h264-grpd", "Harbor.Lights.2026.HC.1080p.WEBRip.HEVC-GRPE"}
+	for _, tc := range []struct {
+		name    string
+		copies  []string
+		failure error
+		checks  int // the owner's allowance
+		calls   int
+		shown   bool
+	}{
+		{"the first copy is there", copies, nil, 20, 1, true},
+		{"no answer", copies, context.DeadlineExceeded, 20, 1, true},
+		{"every copy is missing", copies, core.ErrCopyGone, 20, realFilmChecks, false},
+		{"the owner wants no checks", copies, core.ErrCopyGone, 0, 0, true},
+		{"only a doubted copy", []string{"harbor.lights.2026.web.h264-grpd"}, nil, 20, 0, false},
+		{"another film", []string{"Cold Lantern (2024) 720p WEBRip x264 -GRPG", "Harbor.Lights.The.Voyage.2024.1080p.WEBRip-GRPF"}, nil, 20, 0, false},
+		{"only a filmed screen", []string{"Harbor.Lights.2026.1080p.CAM.x264-GRPK"}, nil, 20, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, key := filmFixture(t, tc.copies...)
+			x.c.Availability.Checks = tc.checks
+			if tc.checks > 0 {
+				if _, err := x.s.db.ExecContext(t.Context(), `INSERT INTO availability_budget(day,resource,used) VALUES(?,'checks',?)`, x.now.Format(time.DateOnly), tc.checks); err != nil {
+					t.Fatal(err)
+				}
+			}
+			x.v.failure = tc.failure
+			if x.filmShown(t, key) {
+				t.Fatal("shown before anything was judged")
+			}
+			if err := x.s.Cycle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if got := x.filmShown(t, key); got != tc.shown || x.v.calls != tc.calls {
+				t.Fatalf("shown=%v after %d checks, want %v after %d", got, x.v.calls, tc.shown, tc.calls)
+			}
+		})
+	}
+}
+
+// A film that was shown before a check goes again when every real copy turns out to
+// be missing, and not before.
+func TestFilmGoesWhenEveryCopyIsMissing(t *testing.T) {
+	x, key := filmFixture(t, "Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPA", "Harbor.Lights.2026.HC.1080p.WEBRip-GRPB")
+	x.v.failure = context.DeadlineExceeded
+	if err := x.s.Cycle(t.Context()); err != nil || !x.filmShown(t, key) {
+		t.Fatalf("not shown without an answer: %v", err)
+	}
+	x.v.failure = core.ErrCopyGone
+	missing := func() (n int) {
+		if err := x.s.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM availability_releases WHERE state='unavailable'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for step := 0; step < 48 && missing() < 2; step++ {
+		if !x.filmShown(t, key) {
+			t.Fatalf("hidden with %d of 2 copies missing", missing())
+		}
+		x.now = x.now.Add(2 * time.Hour)
+		if err := x.s.Cycle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if x.filmShown(t, key) {
+		t.Fatal("still shown although every copy is missing")
+	}
+}
+
+// A server that has refused the copies for their date asks again after the update,
+// from what it has saved and each copy once.
+func TestOldRefusalsAreAskedAgainOnce(t *testing.T) {
+	x, key := filmFixture(t, "Harbor.Lights.2026.HC.1080p.WEB-DL.H.264-GRPA", "harbor.lights.2026.web.h264-grpd")
+	if _, err := x.s.db.ExecContext(t.Context(), `UPDATE availability_releases SET state='policy',reason=?,next_check=?`,
+		releasepolicy.PostedBeforeHomeRelease, x.now.Add(20*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	searches := 0
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) { searches++; return nil, nil }
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !x.filmShown(t, key) || searches != 0 {
+		t.Fatalf("shown=%v after %d searches, want it shown from what is saved", x.filmShown(t, key), searches)
+	}
+	var due int64
+	if err := x.s.db.QueryRowContext(t.Context(), `SELECT next_check FROM availability_releases WHERE id='harbor.lights.2026.web.h264-grpd'`).Scan(&due); err != nil {
+		t.Fatal(err)
+	}
+	if want := x.now.Add(24 * time.Hour).Unix(); due != want {
+		t.Fatalf("the doubted copy is due at %d, want a day later at %d", due, want)
+	}
+	if err := x.s.Cycle(t.Context()); err != nil || !x.s.refusalsAsked {
+		t.Fatalf("still asking for old refusals: %v", err)
 	}
 }

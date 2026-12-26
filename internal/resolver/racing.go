@@ -26,6 +26,8 @@ type candidate struct {
 	sourcePreferred    bool     // source routing deliberately selected this candidate as the leader
 	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid
 	seasonEvidence     bool     // release names the requested season or episode of a named season
+	behind             bool     // a film's copy that counts only since the film is out for long
+	cinema             bool     // recorded in a cinema: doesn't show the film
 	identityWeak       bool     // shared title without evidence identifying this show
 	localFirst         bool     // a granted local file the owner plays before any fetched release
 	audioUnverified    bool     // required audio language is unverified in the release name (probe required)

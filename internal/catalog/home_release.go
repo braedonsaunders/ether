@@ -177,6 +177,10 @@ func (c *Catalog) hydrateHomeRelease(ctx context.Context, items []core.Title) er
 	return rows.Err()
 }
 
+// homeListedKind marks, beside TMDB's kinds 1 to 6, the day on which Ether first
+// saw the film at a watch provider. 0.4.1 reads only TMDB's kinds.
+const homeListedKind = 7
+
 func saveHomeReleases(ctx context.Context, tx *sql.Tx, t core.Title, dates *tmdb.ReleaseDates, now int64) error {
 	type homeDate struct {
 		country string
@@ -203,6 +207,17 @@ func saveHomeReleases(ctx context.Context, tx *sql.Tx, t core.Title, dates *tmdb
 			}
 			want[homeDate{strings.ToUpper(country.ISO3166), release.Type, date.Unix()}] = true
 		}
+	}
+	// Once at a watch provider, always out at home. The day stays the first one.
+	var listed int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(released_ts),0) FROM catalog_home_release_dates WHERE key=? AND kind=?`, int64(t.Key), homeListedKind).Scan(&listed); err != nil {
+		return err
+	}
+	if listed == 0 && dates.Listed {
+		listed = now
+	}
+	if listed != 0 {
+		want[homeDate{"", homeListedKind, listed}] = true
 	}
 	// A refresh usually brings the same dates; rewriting them would fire the
 	// viewer-policy triggers for nothing.

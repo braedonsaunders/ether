@@ -393,7 +393,7 @@ func (pass *resolvePass) resolveOwnerPin() (*core.Resolution, error) {
 	var pinRelease core.Release
 	reason := ""
 	if pass.pin.byArr() {
-		reason = releasepolicy.MoviePublicationFor(pass.title, s.now()).Reject(pass.pin.Release)
+		reason = doubtedCopy(s.filmCopyUse(pass.ctx, pass.title, pass.pin.Release, nil))
 	}
 	if reason == "" {
 		sreq := s.numberedRequest(pass.ctx, s.searchRequest(pass.ctx, pass.title), true)

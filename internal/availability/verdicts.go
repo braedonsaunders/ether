@@ -158,7 +158,8 @@ func (s *Service) judgeWithRejections(ctx context.Context, pairs []feedPair, any
 				v := verdicts[j]
 				ok[i] = v.Reason == ""
 				if rejected != nil {
-					rejected[i] = !v.Volatile && v.Reason != ""
+					// A doubted copy is refused now, although another copy can clear it.
+					rejected[i] = v.Reason != "" && (!v.Volatile || v.Reason == releasepolicy.PostedBeforeHomeRelease)
 				}
 				accepted[k] = accepted[k] || ok[i]
 				vk := verdictKey(k, pairs[i].r.ID, digests[i])
