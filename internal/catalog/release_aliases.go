@@ -81,6 +81,10 @@ func (c *Catalog) showsByAlternativeTitle(ctx context.Context, name string) ([]c
 	if len(words) == 0 {
 		return nil, nil // the index knows no shorter word
 	}
+	known, ok, last, err := c.otherTitles.known(ctx, c, name)
+	if err != nil || ok {
+		return known, err
+	}
 	keep := func(_ core.Title, title string) bool { return releaseparse.TitlesMatch(name, title) }
 	if store.DialectOf(c.db) == store.Postgres {
 		like := "%" + strings.Join(words, "%") + "%"
@@ -98,9 +102,14 @@ func (c *Catalog) showsByAlternativeTitle(ctx context.Context, name string) ([]c
 			}
 		}
 	}
-	return c.releaseShows(ctx, keep, `SELECT `+releaseShowCols+`,a.title FROM catalog_alt_titles_fts f
+	shows, err := c.releaseShows(ctx, keep, `SELECT `+releaseShowCols+`,a.title FROM catalog_alt_titles_fts f
  CROSS JOIN catalog_alt_titles a ON a.rowid=f.rowid CROSS JOIN catalog_titles t ON t.key=a.key
  WHERE catalog_alt_titles_fts MATCH ? AND t.type='show' AND t.adult=0`, strings.Join(grams, " AND "))
+	if err == nil {
+		longest := slices.MaxFunc(words, func(a, b string) int { return len(a) - len(b) })
+		c.otherTitles.remember(c, name, string([]rune(longest)[:3]), shows, last)
+	}
+	return shows, err
 }
 
 func (c *Catalog) showsByCountryMark(ctx context.Context, name string) ([]core.Title, error) {

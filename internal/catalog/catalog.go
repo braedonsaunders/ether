@@ -270,6 +270,7 @@ type Catalog struct {
 	consoleGatePolicies   atomic.Pointer[func() (string, string)]
 	consoleGateFilter     atomic.Pointer[func() core.Filter]
 	seasonParts           atomic.Pointer[SeasonParts]
+	otherTitles           *otherTitles
 	seasonPartsMu         sync.Mutex
 	seasonPartsWanted     map[int64]time.Time // from when each TMDB ID is asked for; guarded by seasonPartsMu
 	// consoleGateGen counts hidden-set publications. Only release-gate
@@ -752,7 +753,7 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		staleAfter: stale, listTTL: 15 * time.Minute, yearGap: 100 * time.Millisecond, yearAhead: make(chan core.RatingKey, 256),
 		genres: map[string]map[int]string{}, listCache: map[string]listEntry{},
 		titleCache: map[core.RatingKey]cachedStoredTitle{}, countCache: map[string]cachedCount{},
-		browseCache: newBrowseCache(), showEpisodes: newShowEpisodesCache(), grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
+		browseCache: newBrowseCache(), showEpisodes: newShowEpisodesCache(), otherTitles: newOtherTitles(), grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
 		episodeWalks:   lru.New(lru.Options[episodeWalkKey, episodeWalkCursor]{MaxEntries: 512}),
 		titlePageWalks: lru.New(lru.Options[titlePageScope, []titlePageCursor]{MaxEntries: 64}),
 		personHydrated: map[int64]time.Time{}, listMirrored: map[string]time.Time{}}

@@ -1,6 +1,7 @@
 package catalog_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -154,4 +155,61 @@ func TestADailyShowAfterMidnightGoesByItsGuest(t *testing.T) {
 			t.Errorf("episode %d plays the copy of 41: %q", episode, reason)
 		}
 	}
+}
+
+// What the other titles of the library answer for a name is remembered: a feed brings the
+// same names with every poll. A new title is an answer at once all the same.
+func TestTheOtherTitlesAreAskedOnceForAName(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	db := store.OpenTest(t)
+	cat, err := catalog.New(db, nil, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(id int64, title string, others ...string) {
+		t.Helper()
+		show := core.Title{Key: core.ShowKey(id), Type: core.TypeShow, Title: title, Year: 2026, IDs: core.IDs{TMDB: id}, Released: now.AddDate(0, 0, -9), AlternativeTitles: others}
+		episode := core.Title{Key: core.EpisodeKey(id, 1, 1), Type: core.TypeEpisode, ShowKey: show.Key, Season: 1, Episode: 1, Title: "One", Released: show.Released}
+		for _, row := range []core.Title{show, episode} {
+			if err := cat.UpsertTitle(t.Context(), row, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	put(1, "Harbour Lights", "Hafenlichter")
+	name := "Kupferfeld.S01E01.1080p.WEB.h264-QUAY"
+	ask := func(why string, want core.RatingKey, searched int) {
+		t.Helper()
+		ctx, stats := store.WithQueryStats(t.Context())
+		stats.TrackAllStatements()
+		matches, err := cat.ReleaseMatches(ctx, []core.Release{{ID: name, Name: name, Info: releaseparse.Parse(name)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got core.RatingKey
+		if len(matches[0]) == 1 {
+			got = matches[0][0].Key
+		}
+		if got != want {
+			t.Errorf("%s: it belongs to %v, want %v", why, got, want)
+		}
+		n := 0
+		for _, statement := range stats.Statements() {
+			if strings.Contains(statement.SQL, "catalog_alt_titles_fts MATCH") || strings.Contains(statement.SQL, "a.title ILIKE") {
+				n += int(statement.Count)
+			}
+		}
+		if store.DialectOf(db) == store.SQLite && n != searched {
+			t.Errorf("%s: searched the other titles %d times, want %d", why, n, searched)
+		}
+	}
+	ask("the first time", 0, 1)
+	ask("the next poll", 0, 0)
+	put(2, "Night Kiln", "Nachtofen")
+	ask("after a title that has nothing to do with it", 0, 0)
+	put(3, "Copper Field", "Kupferfeld")
+	ask("after its own series came", core.EpisodeKey(3, 1, 1), 1)
+	ask("the poll after that", core.EpisodeKey(3, 1, 1), 0)
+	now = now.Add(2 * time.Hour)
+	ask("two hours later", core.EpisodeKey(3, 1, 1), 1)
 }
