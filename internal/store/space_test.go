@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -562,60 +563,130 @@ func TestPeopleAreThereAfterTheirLastRequest(t *testing.T) {
 	}
 }
 
-// The disk decides how much space goes back: the steps grow until one holds the writer
-// for its time, and take a tenth of the time while people are there. Whatever made
-// somebody wait is followed by a small one.
-func TestVacuumPaceFollowsTheDisk(t *testing.T) {
-	// hour runs an hour on a disk that needs read to read what a page needs, and
-	// write for the page while the writer is held, and returns the bytes given back.
-	hour := func(read, write time.Duration, people bool) (bytes int64, longest time.Duration) {
-		var pace vacuumPace
-		for clock := time.Duration(0); clock < time.Hour; {
-			step := min(pace.next(), max(vacuumLookPages, int64(vacuumReadAhead/read)))
-			done := min(step, max(vacuumLookPages, int64(vacuumHold/write)))
-			held := time.Duration(done) * write
-			all := time.Duration(done)*read + held
-			clock += all + pace.took(done, held, all, false, people)
-			bytes, longest = bytes+done*4096, max(longest, held)
-		}
-		return bytes, longest
+// reckonedDisk is a file with free pages on a disk of which is known how long each
+// thing takes, and an hour of its own.
+type reckonedDisk struct {
+	read, write time.Duration // of what one page needs, before and while the writer is held
+	listPages   int64
+	there       bool
+	refuses     int // every which try at the writer is refused, 0 none
+
+	clock, longest, longestRest time.Duration
+	begun                       []time.Duration // the steps
+	given, tries                int64
+}
+
+func (d *reckonedDisk) free(context.Context) (int64, error) {
+	if d.clock >= time.Hour {
+		return 0, nil
 	}
-	for _, disk := range []struct {
-		name         string
-		read, write  time.Duration
-		beside, idle int64
+	return 1 << 30, nil
+}
+
+func (d *reckonedDisk) list(context.Context) (bool, time.Duration) {
+	n := min(d.listPages, max(1, int64(vacuumReadAhead/d.read)))
+	d.listPages -= n
+	took := time.Duration(n) * d.read
+	d.clock += took
+	return d.listPages == 0, took
+}
+
+func (d *reckonedDisk) step(_ context.Context, pages int64) (vacuumTurn, error) {
+	d.begun = append(d.begun, d.clock)
+	read := min(pages, max(vacuumLookPages, int64(vacuumReadAhead/d.read)))
+	turn := vacuumTurn{pages: min(read, max(vacuumLookPages, int64(vacuumHold/d.write)))}
+	d.clock += time.Duration(read) * d.read
+	if d.tries++; d.refuses > 0 && d.tries%int64(d.refuses) == 0 {
+		return vacuumTurn{}, fmt.Errorf("incremental vacuum: %w", errWriteGateTimeout)
+	}
+	turn.held = time.Duration(turn.pages) * d.write
+	turn.all = time.Duration(read)*d.read + turn.held
+	d.clock += turn.held
+	d.longest = max(d.longest, turn.held)
+	d.given += turn.pages * 4096
+	return turn, nil
+}
+
+func (d *reckonedDisk) people() bool { return d.there }
+
+func (d *reckonedDisk) rest(_ context.Context, pause time.Duration) error {
+	d.clock += pause
+	d.longestRest = max(d.longestRest, pause)
+	return nil
+}
+
+// The disk decides how much space goes back: the steps grow until one holds the writer
+// for its time, and take a tenth of the time while people are there. Neither a long
+// list of free pages nor a busy writer brings it to a standstill.
+func TestVacuumPaceFollowsTheDisk(t *testing.T) {
+	const mb = 1 << 20
+	quick := reckonedDisk{read: 50 * time.Microsecond, write: 20 * time.Microsecond, listPages: 3500}
+	slow := reckonedDisk{read: 7 * time.Millisecond, write: 200 * time.Microsecond, listPages: 3500}
+	for name, tc := range map[string]struct {
+		disk    reckonedDisk
+		there   bool
+		refuses int
+		least   int64
 	}{
-		{"quick", 50 * time.Microsecond, 20 * time.Microsecond, 10 << 30, 50 << 30},
-		{"slow", 20 * time.Millisecond, 200 * time.Microsecond, 50 << 20, 250 << 20},
+		"quick, people there": {quick, true, 0, 10 << 10 * mb},
+		"quick, nobody":       {quick, false, 0, 50 << 10 * mb},
+		"slow, people there":  {slow, true, 0, 150 * mb},
+		"slow, nobody":        {slow, false, 0, 800 * mb},
+		"slow, people there, every second refused": {slow, true, 2, 75 * mb},
+		"slow, people there, every third refused":  {slow, true, 3, 75 * mb},
 	} {
-		for people, least := range map[bool]int64{true: disk.beside, false: disk.idle} {
-			bytes, longest := hour(disk.read, disk.write, people)
-			if bytes < least || longest > vacuumHoldMost {
-				t.Errorf("%s disk, people there %t: %d MB in an hour, a step held the writer for %s", disk.name, people, bytes>>20, longest)
+		t.Run(name, func(t *testing.T) {
+			d := tc.disk
+			d.there, d.refuses = tc.there, tc.refuses
+			released, err := releasePages(t.Context(), &d)
+			if err != nil || released*4096 != d.given {
+				t.Fatalf("released %d pages of %d bytes: %v", released, d.given, err)
 			}
-		}
+			if d.given < tc.least {
+				t.Errorf("%d MB in an hour, want %d", d.given/mb, tc.least/mb)
+			}
+			if d.longest > vacuumHoldMost || d.longestRest > 10*time.Second {
+				t.Errorf("a step held the writer for %s, a pause was %s", d.longest, d.longestRest)
+			}
+			if first, second := d.begun[0], d.begun[1]; first > 2*time.Minute || second-first > time.Minute {
+				t.Errorf("the first step after %s, the second %s later", first, second-first)
+			}
+			t.Logf("%d MB, first step after %s", d.given/mb, d.begun[0].Round(time.Second))
+		})
+	}
+	broken := errors.New("the disk is gone")
+	if _, err := releasePages(t.Context(), brokenDisk{broken}); !errors.Is(err, broken) {
+		t.Errorf("goes on after a real error: %v", err)
 	}
 
 	grown := func() *vacuumPace {
 		p := &vacuumPace{}
 		for range 20 {
-			p.took(p.next(), time.Millisecond, time.Millisecond, false, false)
+			p.took(vacuumTurn{pages: p.next(), held: time.Millisecond, all: time.Millisecond}, false)
 		}
 		if p.next() != vacuumStepMost {
 			t.Fatalf("a quick disk ends at steps of %d pages", p.next())
 		}
 		return p
 	}
-	if p := grown(); p.took(1000, 10*time.Millisecond, 10*time.Millisecond, true, true) != 90*time.Millisecond || p.next() != vacuumStepLeast {
+	if p := grown(); p.took(vacuumTurn{1000, 10 * time.Millisecond, 10 * time.Millisecond, true}, true) != 90*time.Millisecond || p.next() != vacuumStepLeast {
 		t.Errorf("after a step that somebody waited for comes one of %d pages", p.next())
 	}
-	if p := grown(); p.took(1000, vacuumHoldMost+1, vacuumHoldMost+1, false, false) >= vacuumRest || p.next() != vacuumStepLeast {
+	if p := grown(); p.took(vacuumTurn{1000, vacuumHoldMost + 1, vacuumHoldMost + 1, false}, false) >= vacuumRest || p.next() != vacuumStepLeast {
 		t.Errorf("after a long step comes one of %d pages", p.next())
 	}
-	if p := grown(); p.took(1000, vacuumSlow+1, vacuumSlow+1, false, false) != vacuumRest {
+	if p := grown(); p.took(vacuumTurn{1000, vacuumSlow + 1, vacuumSlow + 1, false}, false) != vacuumRest {
 		t.Error("no rest after a very long step")
 	}
 }
+
+type brokenDisk struct{ err error }
+
+func (d brokenDisk) free(context.Context) (int64, error)             { return 1000, nil }
+func (d brokenDisk) list(context.Context) (bool, time.Duration)      { return true, 0 }
+func (d brokenDisk) step(context.Context, int64) (vacuumTurn, error) { return vacuumTurn{}, d.err }
+func (d brokenDisk) people() bool                                    { return false }
+func (d brokenDisk) rest(context.Context, time.Duration) error       { return nil }
 
 func TestReleaseFreePagesStandsStillWhileHeld(t *testing.T) {
 	ctx := t.Context()
