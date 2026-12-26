@@ -1,12 +1,14 @@
 package catalog
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -15,8 +17,23 @@ import (
 // 0, 1, 20 and half of them a label.
 func labelShareFixture(t *testing.T, films int) *Catalog {
 	t.Helper()
-	c := newChunkTestCatalog(t)
+	db := store.OpenTest(t)
 	ctx := t.Context()
+	for _, table := range []string{
+		`CREATE TABLE collections_specs(id BIGINT PRIMARY KEY,spec_json TEXT NOT NULL,owner_user_id BIGINT NOT NULL DEFAULT 0,builtin INTEGER NOT NULL DEFAULT 0,last_built_at BIGINT NOT NULL DEFAULT 0)`,
+		`CREATE TABLE collections_members(spec_id BIGINT NOT NULL,pos INTEGER NOT NULL,key BIGINT NOT NULL,shared INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(spec_id,pos))`,
+		`INSERT INTO schema_migrations(component,version) VALUES('collections',3)`,
+		`INSERT INTO collections_specs(id,spec_json,owner_user_id) VALUES(1,'{"name":"Picked"}',0),(2,'{"name":"Not These"}',0),(3,'{"name":"Picked"}',42)`,
+	} {
+		if _, err := db.ExecContext(ctx, table); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
 	var titles []core.Title
 	for i := range films {
 		film := core.Title{Key: core.MovieKey(int64(100 + i)), Type: core.TypeMovie, Title: fmt.Sprintf("Film %04d", i*7919%films), Year: 1990 + i%30,
@@ -50,6 +67,15 @@ func labelShareFixture(t *testing.T, films int) *Catalog {
 				t.Fatal(err)
 			}
 		}
+		// The owner's collections, and a viewer's own of the same name.
+		for spec, member := range map[int]bool{1: i < 200 && i%8 == 2, 2: i%12 == 0, 3: i == 7} {
+			if !member {
+				continue
+			}
+			if _, err := c.db.ExecContext(ctx, `INSERT INTO collections_members(spec_id,pos,key) VALUES(?,?,?)`, spec, i, title.Key); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	return c
 }
@@ -69,6 +95,8 @@ func TestLabelShareShowsExactlyTheLabelledFilms(t *testing.T) {
 		{IncludeCollectionNames: []string{"half"}},
 		{IncludeCollectionNames: []string{"half"}, ExcludeCollectionNames: []string{"kept away"}},
 		{IncludeCollectionNames: []string{"half", "named"}, MaxContentRating: "PG", ExcludeGenres: []string{"War"}},
+		{IncludeCollectionNames: []string{"picked"}},
+		{IncludeCollectionNames: []string{"picked", "twenty", "named"}, ExcludeCollectionNames: []string{"not these", "kept away"}},
 	} {
 		f.Type = core.TypeMovie
 		name := fmt.Sprintf("%q without %q", f.IncludeCollectionNames, f.ExcludeCollectionNames)
@@ -76,8 +104,8 @@ func TestLabelShareShowsExactlyTheLabelledFilms(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, sort := range []core.SortOrder{core.SortTitle, core.SortAdded, core.SortRating, core.SortPopularity} {
-			q := core.BrowseQuery{Filter: f, Sort: sort, Limit: 15}
+		for _, sort := range []core.SortOrder{core.SortTitle, core.SortAdded, core.SortReleased, core.SortRating, core.SortPopularity, core.SortYear} {
+			q := core.BrowseQuery{Filter: f, Sort: sort, Limit: 45}
 			var want []core.RatingKey
 			rows, err := c.db.QueryContext(ctx, "SELECT t.key FROM catalog_titles t WHERE "+where+" ORDER BY "+browseOrder(q)+browseKeyOrder("t", q), args...)
 			if err != nil {
@@ -95,17 +123,24 @@ func TestLabelShareShowsExactlyTheLabelledFilms(t *testing.T) {
 			}
 			rows.Close()
 			sizes[name] = len(want)
-			for q.Offset = 0; q.Offset <= len(want); q.Offset += q.Limit {
-				page, err := c.Browse(core.WithBoundedItemTotals(ctx), q)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var got []core.RatingKey
-				for _, item := range page.Items {
-					got = append(got, item.Key)
-				}
-				if expect := want[q.Offset:min(len(want), q.Offset+q.Limit)]; !slices.Equal(got, expect) || page.Total != len(want) {
-					t.Fatalf("%s by %s from %d: %v of %d, want %v of %d", name, sort, q.Offset, got, page.Total, expect, len(want))
+			for _, read := range []struct {
+				name  string
+				ctx   context.Context
+				local bool
+			}{{"capped", core.WithBoundedItemTotals(ctx), false}, {"capped, stored only", core.WithBoundedItemTotals(ctx), true}, {"exact", ctx, false}, {"exact, stored only", ctx, true}} {
+				q.Filter.LocalOnly = read.local
+				for q.Offset = 0; q.Offset <= len(want); q.Offset += q.Limit {
+					page, err := c.Browse(read.ctx, q)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var got []core.RatingKey
+					for _, item := range page.Items {
+						got = append(got, item.Key)
+					}
+					if expect := want[q.Offset:min(len(want), q.Offset+q.Limit)]; !slices.Equal(got, expect) || page.Total != len(want) {
+						t.Fatalf("%s by %s from %d, %s: %v of %d, want %v of %d", name, sort, q.Offset, read.name, got, page.Total, expect, len(want))
+					}
 				}
 			}
 		}
@@ -139,7 +174,7 @@ func TestLabelShareShowsExactlyTheLabelledFilms(t *testing.T) {
 			}
 		}
 	}
-	if sizes[`["nobody"] without []`] != 0 || sizes[`[" ONE "] without []`] != 1 || sizes[`["twenty"] without []`] != 20 || sizes[`["half"] without []`] != 200 {
+	if sizes[`["nobody"] without []`] != 0 || sizes[`[" ONE "] without []`] != 1 || sizes[`["twenty"] without []`] != 20 || sizes[`["half"] without []`] != 200 || sizes[`["picked"] without []`] != 25 {
 		t.Fatalf("the labels are on %v films", sizes)
 	}
 }
