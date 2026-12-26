@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/identity"
 )
 
 // An update of a large library builds an index that holds SQLite's only writer
@@ -24,11 +26,14 @@ func TestPlayStartsWhileTheWriterIsHeld(t *testing.T) {
 		app core.Protocol
 		// picked plays a copy chosen in the version menu instead of Auto.
 		picked bool
-	}{{"plex", false}, {"plex", true}, {"jellyfin", false}} {
+	}{{"plex", false}, {"plex", true}, {"jellyfin", false}, {"vela", false}} {
 		app := tc.app
 		t.Run(fmt.Sprintf("%s picked=%v", app, tc.picked), func(t *testing.T) {
 			automaticSubtitleBrokerFlow(t, "plex", automaticSubtitleFixture{mounted: func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, _ func() (int32, int32)) {
-				c := newMountedClient(ctx, t, a, viewer, app, map[core.Protocol]string{"plex": "Plex for Android (TV)", "jellyfin": "Jellyfin Web"}[app])
+				c := newMountedClient(ctx, t, a, viewer, app, map[core.Protocol]string{"plex": "Plex for Android (TV)", "jellyfin": "Jellyfin Web", "vela": "Vela"}[app])
+				if app == "vela" {
+					c.headers = map[string]string{"Authorization": "Bearer " + velaToken(ctx, t, a, viewer), "X-Vela-Device-Id": "device", "Content-Type": "application/json"}
+				}
 				// While the writer is held, a request that needs it runs into its
 				// own limit.
 				do := func(method, path, body string) string {
@@ -94,6 +99,27 @@ func TestPlayStartsWhileTheWriterIsHeld(t *testing.T) {
 					do(http.MethodPut, "/:/rate?key="+key+"&identifier=com.plexapp.plugins.library&rating=8", "")
 					do(http.MethodGet, "/:/unscrobble?key="+key+"&identifier=com.plexapp.plugins.library", "")
 					do(http.MethodGet, "/:/scrobble?key="+key+"&identifier=com.plexapp.plugins.library", "")
+				} else if app == "vela" {
+					var play struct {
+						SessionID, SelectedPathID        string
+						SourceGeneration, SeekGeneration uint64
+						Paths                            []struct{ URL string }
+					}
+					start := func() {
+						t.Helper()
+						body := do(http.MethodPost, "/vela/v0/playback", fmt.Sprintf(`{"idempotencyKey":%q,"titleId":%q,"positionSeconds":0,"client":{"device":{"id":"device"},"videoCodecs":["h264"],"audioCodecs":["aac"]}}`, play.SessionID+"next", ids.RatingKeyGUID(item)))
+						if err := json.Unmarshal([]byte(body), &play); err != nil || play.SessionID == "" || len(play.Paths) == 0 {
+							t.Fatalf("no plan, %v: %.300s", err, body)
+						}
+						do(http.MethodGet, play.Paths[0].URL, "")
+					}
+					start()
+					for n, at := range []string{"0.1", "0.48"} {
+						do(http.MethodPost, "/vela/v0/sessions/"+play.SessionID+"/observations", fmt.Sprintf(`{"sequence":%d,"state":"playing","positionSeconds":%s,"selectedPathId":%q,"sourceGeneration":%d,"seekGeneration":%d}`, n+1, at, play.SelectedPathID, play.SourceGeneration, play.SeekGeneration))
+					}
+					// Back, and the next one, wait for the report before them.
+					do(http.MethodPost, "/vela/v0/sessions/"+play.SessionID+"/commands", fmt.Sprintf(`{"kind":"stop","idempotencyKey":"stop","sourceGeneration":%d,"seekGeneration":%d}`, play.SourceGeneration, play.SeekGeneration))
+					start()
 				} else {
 					id := ids.RatingKeyGUID(item)
 					info := do(http.MethodPost, "/Items/"+id+"/PlaybackInfo", `{"IsPlayback":true,"DeviceProfile":{"DirectPlayProfiles":[{"Container":"mp4,mkv","Type":"Video"}]}}`)
@@ -123,4 +149,21 @@ func TestPlayStartsWhileTheWriterIsHeld(t *testing.T) {
 			}})
 		})
 	}
+}
+
+func velaToken(ctx context.Context, t *testing.T, a *App, viewer *core.Viewer) string {
+	t.Helper()
+	device := core.Device{ID: "device"}
+	grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := grants.Issue(ctx, viewer.ID, nil, "vela", device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.IssueRefresh(ctx, "vela", token, device); err != nil {
+		t.Fatal(err)
+	}
+	return token
 }

@@ -200,9 +200,8 @@ func (s *State) RestoreContinue(ctx context.Context, uid int64, key core.RatingK
 	if err != nil {
 		return err
 	}
-	return s.writeOwn(ctx, progressKey{uid, identity, watchRestore}, pendingWrite{run: func(ctx context.Context) error {
-		return restoreContinue(ctx, s.db, uid, identity)
-	}})
+	restore := func(ctx context.Context) error { return restoreContinue(ctx, s.db, uid, identity) }
+	return s.writeOwn(ctx, progressKey{uid, identity, watchRestore}, pendingWrite{run: restore}, restore)
 }
 
 func restoreContinue(ctx context.Context, db interface {
@@ -269,6 +268,13 @@ func (s *State) ContinueHidden(ctx context.Context, uid int64, keys []core.Ratin
 			seen[key] = true
 		}
 	}
+	// Asked before the rows are read: one that is written in between is in neither.
+	restored := make(map[core.RatingKey]bool)
+	for _, key := range ids {
+		if s.restores(uid, key, watchRestore) {
+			restored[key] = true
+		}
+	}
 	dialect := store.DialectOf(s.db)
 	source, arg := store.IntegerKeyRows(dialect, ids)
 	query := `SELECT item_key FROM state_continue_hidden WHERE user_id=? AND item_key IN (` + source + `)`
@@ -291,7 +297,7 @@ func (s *State) ContinueHidden(ctx context.Context, uid int64, keys []core.Ratin
 		if err := rows.Scan(&key); err != nil {
 			return nil, err
 		}
-		if !s.restores(uid, key, watchRestore) {
+		if !restored[key] {
 			out[key] = true
 		}
 	}

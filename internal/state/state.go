@@ -919,7 +919,7 @@ func (s *State) GetMany(ctx context.Context, userID int64, keys []core.RatingKey
 	}
 	rated := s.pendingRatings(userID, keys)
 	out, err := s.getMany(ctx, userID, keys, pending)
-	overlayRatings(out, rated)
+	overlayRatings(out, rated, s.now())
 	return out, err
 }
 
@@ -1127,7 +1127,7 @@ func (s *State) PageUserData(ctx context.Context, userID int64, keys []core.Rati
 		cur.ws = out[k]
 		out[k] = overlayWatchActions(cur, w, s.ResumeAfter())
 	}
-	overlayRatings(out, rated)
+	overlayRatings(out, rated, s.now())
 	return out, nil
 }
 

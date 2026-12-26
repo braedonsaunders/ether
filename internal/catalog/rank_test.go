@@ -147,7 +147,9 @@ func TestRankTracksCatalogue(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	defer func() { rankBuildHook = nil }()
+	// They are applied one by one, as many are in parts.
+	defer func(rows int) { rankBuildHook, rankPendingRows = nil, rows }(rankPendingRows)
+	rankPendingRows = 1
 	for i := range 2 {
 		if _, err := c.RebuildRank(ctx); err != nil {
 			t.Fatal(err)

@@ -181,9 +181,12 @@ func (d *Discovery) ContinueAllowed(ctx context.Context, uid int64, t *core.Titl
 	if t == nil {
 		return false
 	}
+	if d.dismissedRestored(uid, discoveryIdentity(t)) {
+		return true
+	}
 	var n int
 	e := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM personalize_discovery_hidden WHERE user_id=? AND item_key=?`, uid, discoveryIdentity(t)).Scan(&n)
-	return e == nil && (n == 0 || d.dismissedRestored(uid, discoveryIdentity(t)))
+	return e == nil && n == 0
 }
 
 // FilterContinue deduplicates episodes by their parent show's TMDB identity and
@@ -215,6 +218,13 @@ func (d *Discovery) filterContinue(ctx context.Context, u *core.User, titles []c
 			seen[key] = true
 		}
 	}
+	// Asked before the rows are read: one that is written in between is in neither.
+	restored := map[core.RatingKey]bool{}
+	for _, key := range ids {
+		if d.dismissedRestored(u.ID, key) {
+			restored[key] = true
+		}
+	}
 	dialect := store.DialectOf(d.db)
 	for part := range store.Chunks(ids, 400) {
 		source, arg := store.IntegerKeyRows(dialect, part)
@@ -234,7 +244,7 @@ func (d *Discovery) filterContinue(ctx context.Context, u *core.User, titles []c
 		}
 		for rows.Next() {
 			var k int64
-			if rows.Scan(&k) == nil && !d.dismissedRestored(u.ID, core.RatingKey(k)) {
+			if rows.Scan(&k) == nil && !restored[core.RatingKey(k)] {
 				hidden[core.RatingKey(k)] = true
 			}
 		}

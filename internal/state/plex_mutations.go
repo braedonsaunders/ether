@@ -131,6 +131,12 @@ func (s *State) TouchParents(ctx context.Context, user int64, key core.RatingKey
 	if len(parents) == 0 {
 		return nil
 	}
+	if s.pending != nil && s.pending.has(progressKey{user: user, key: parents[0]}) && s.pending.room(len(parents)) {
+		// The writer is held, and the report before this one waits there.
+		if err := s.queueTouches(ctx, user, parents, at, completed); !errors.Is(err, core.ErrNotAvailable) {
+			return err
+		}
+	}
 	return s.writeOrQueue(ctx, len(parents), func(ctx context.Context) error {
 		return s.updateWatchAt(ctx, user, parents, at, func(cur *row, now time.Time) (bool, bool, []Event) {
 			cur.ws.LastViewedAt = now
