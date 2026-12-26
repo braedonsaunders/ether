@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -226,6 +227,27 @@ func (c *Catalog) tryWriteChunk(ctx context.Context, opts *sql.TxOptions, write 
 // long they held the writer, those that gave way included.
 type writeHeldKey struct{}
 
+// slowTitle is from when on a single title held the writer so long that the log
+// tells it.
+const slowTitle = time.Second
+
+// noteSlowTitle logs once how many entries the search has of a title that held
+// SQLite's writer that long by itself. A title is not split: it is seen whole.
+func (c *Catalog) noteSlowTitle(ctx context.Context, titles []core.Title) {
+	held, ok := ctx.Value(writeHeldKey{}).(*time.Duration)
+	if !ok || *held < slowTitle || len(titles) != 1 {
+		return
+	}
+	c.slowTitle.Do(func() {
+		var entries, credits int
+		if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM catalog_search_postings WHERE key=?),(SELECT COUNT(*) FROM catalog_credits WHERE key=?)`,
+			titles[0].Key, titles[0].Key).Scan(&entries, &credits); err != nil {
+			return
+		}
+		c.log.Warn("catalog: storing one title held the database for long", "held", *held, "type", titles[0].Type, "search_entries", entries, "credits", credits)
+	})
+}
+
 // summaryPace is how many titles a chunk takes on this disk at most: 0 until
 // one held SQLite's writer for longer than syncWriteHold. Then the next chunks,
 // whoever writes them, are halves of it, down to one title, so that their few
@@ -291,7 +313,9 @@ func (c *Catalog) restAfter(ctx context.Context, worked time.Duration) error {
 // next, if set. On SQLite it then has ahead, if set, read what the chunk needs,
 // which holds nobody up. The sync (resting) rests on a slow disk after each chunk
 // for as long as that worked: the disk is what everybody else waits for, also
-// when nobody waits for the writer.
+// when nobody waits for the writer. A chunk that gave way to a save goes on with
+// half of its titles, down to one: all of them would hold the writer for as long
+// again.
 func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() error, ahead func(ctx context.Context, start, end int), write func(ctx context.Context, start, end int) error) error {
 	sqlite := store.DialectOf(c.db) == store.SQLite
 	for start, end := 0, 0; start < count; start = end {
@@ -313,13 +337,27 @@ func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() e
 			ahead(ctx, start, end)
 		}
 		read := time.Since(began)
-		var held time.Duration
-		if err := write(context.WithValue(ctx, writeHeldKey{}, &held), start, end); err != nil {
-			return err
+		worked := read
+		for {
+			var held time.Duration
+			chunk := context.WithValue(ctx, writeHeldKey{}, &held)
+			if end-start > 1 {
+				chunk = store.Splittable(chunk)
+			}
+			err := write(chunk, start, end)
+			gaveWay := end-start > 1 && store.GaveWay(err)
+			if err != nil && !gaveWay {
+				return err
+			}
+			worked += held
+			c.summaryPace.note(end-start, held)
+			if !gaveWay {
+				break
+			}
+			end = start + c.summaryPace.limit((end-start)/2)
 		}
-		c.summaryPace.note(end-start, held)
 		if end < count {
-			if err := c.restAfter(ctx, read+held); err != nil {
+			if err := c.restAfter(ctx, worked); err != nil {
 				return err
 			}
 		}

@@ -64,6 +64,7 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 		})
 		if err == nil {
 			c.writeGen.Add(1)
+			c.noteSlowTitle(ctx, titles[start:end])
 			c.publishSourceAliases(ctx, aliases, titles[start:end])
 		}
 		return err

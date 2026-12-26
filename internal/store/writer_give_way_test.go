@@ -155,3 +155,22 @@ func TestCatalogueWriteEndsWhereSomebodyAlwaysSaves(t *testing.T) {
 		t.Fatalf("%d runs", runs)
 	}
 }
+
+// A write that can be made smaller is not run again as it was.
+func TestSplittableWriteIsNotRunAgain(t *testing.T) {
+	dir, _ := holdLibrary(t)
+	db, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	runs := 0
+	err = GiveWayToSaves(Splittable(t.Context()), db, func(ctx context.Context) error {
+		runs++
+		ctx.Value(givingTurnKey{}).(*givingTurn).cancel(errGaveWay)
+		return ctx.Err()
+	})
+	if runs != 1 || !GaveWay(err) || IsDatabaseWriteContention(err) {
+		t.Fatalf("%d runs, %v", runs, err)
+	}
+}

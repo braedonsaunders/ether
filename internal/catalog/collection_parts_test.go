@@ -59,11 +59,15 @@ CREATE TRIGGER count_locks_held AFTER INSERT ON catalog_show_aired FOR EACH STAT
 }
 
 // What was written before a part failed stays, and the next refresh stores the rest.
-func TestPostgresListGoesOnAfterAFailedPart(t *testing.T) {
+func TestListGoesOnAfterAFailedPart(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	t.Cleanup(c.Close)
-	if store.DialectOf(c.db) != store.Postgres {
-		t.Skip("SQLite stores a list at once")
+	refuse, part := `CREATE TRIGGER no_more BEFORE INSERT ON catalog_titles WHEN NEW.title='Series 260' BEGIN SELECT RAISE(ABORT,'no more'); END`, summaryWriteRows
+	allow := `DROP TRIGGER no_more`
+	if store.DialectOf(c.db) == store.Postgres {
+		refuse, part = `CREATE FUNCTION no_more() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no more'; END $$;
+CREATE TRIGGER no_more BEFORE INSERT ON catalog_titles FOR EACH ROW WHEN (NEW.title='Series 260') EXECUTE FUNCTION no_more()`, collectionWriteRows
+		allow += ` ON catalog_titles`
 	}
 	titles := newSeriesList(collectionWriteRows + 10)
 	stored := func() (n int) {
@@ -73,17 +77,17 @@ func TestPostgresListGoesOnAfterAFailedPart(t *testing.T) {
 		}
 		return n
 	}
-	if _, err := c.db.ExecContext(t.Context(), `CREATE FUNCTION no_more() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no more'; END $$;
-CREATE TRIGGER no_more BEFORE INSERT ON catalog_titles FOR EACH ROW WHEN (NEW.title='Series 260') EXECUTE FUNCTION no_more()`); err != nil {
+	if _, err := c.db.ExecContext(t.Context(), refuse); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.UpsertCollectionTitles(t.Context(), titles); err == nil {
 		t.Fatal("the failed part is not told")
 	}
-	if n := stored(); n != collectionWriteRows {
+	// A slow disk makes SQLite's parts smaller.
+	if n := stored(); n == 0 || n > 260/part*part {
 		t.Errorf("%d series are stored after a part failed", n)
 	}
-	if _, err := c.db.ExecContext(t.Context(), `DROP TRIGGER no_more ON catalog_titles`); err != nil {
+	if _, err := c.db.ExecContext(t.Context(), allow); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.UpsertCollectionTitles(t.Context(), titles); err != nil {

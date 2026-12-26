@@ -21,7 +21,7 @@ import (
 // writes that both give way do not interrupt each other.
 const (
 	writerPatience     = 250 * time.Millisecond
-	writerPatienceMost = 2 * time.Second
+	writerPatienceMost = time.Second
 	// writerGiveWays keeps a write from starting over for ever on a server
 	// where somebody always saves. The last run ends however long it takes.
 	writerGiveWays = 30
@@ -41,6 +41,19 @@ type givingTurn struct {
 	timer    *time.Timer
 }
 
+type splittableKey struct{}
+
+// Splittable marks a write whose caller can make it smaller: once it has given
+// way, GiveWayToSaves returns an error (GaveWay) instead of running it again. The
+// same rows would hold the writer for as long, and each run would be thrown away.
+func Splittable(ctx context.Context) context.Context {
+	return context.WithValue(ctx, splittableKey{}, true)
+}
+
+// GaveWay reports that a Splittable write was rolled back for a save. Nothing of
+// it is stored.
+func GaveWay(err error) bool { return errors.Is(err, errGaveWay) }
+
 func givesWay(ctx context.Context) bool { return ctx.Value(givingTurnKey{}) != nil }
 
 // GiveWayToSaves runs write, one transaction of the catalogue on db, so that
@@ -59,6 +72,9 @@ func GiveWayToSaves(ctx context.Context, db *sql.DB, write func(context.Context)
 		cancel(nil)
 		if err == nil || !gaveWay || ctx.Err() != nil {
 			return err
+		}
+		if ctx.Value(splittableKey{}) != nil {
+			return errGaveWay
 		}
 		patience = min(2*patience, writerPatienceMost)
 	}
