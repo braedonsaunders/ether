@@ -36,8 +36,9 @@ func TestHomeIsToldOnceOfSeveralGuides(t *testing.T) {
 					failed := at < 0
 					time.AfterFunc(max(at, -at)*time.Millisecond, func() {
 						if !failed {
-							s.noteGuideWarmed()
+							s.noteGuideWarmed(id)
 						}
+						time.Sleep(50 * time.Millisecond) // its search index
 						s.guideFlightDone(id, f)
 					})
 				}
@@ -57,22 +58,28 @@ func TestHomeIsToldOnceOfSeveralGuides(t *testing.T) {
 	}
 }
 
-// A Home begun between two guides lacks the second. It is told of it.
+// A Home begun between two guides lacks the second. It is told of it, and a guide that nobody
+// makes others beside, such as the plan of a personal channel, is told at once.
 func TestHomeBegunBetweenTwoGuidesIsTold(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Service{}
-		s.noteGuideWarmed()
+		s.virtualGuide.inflight = map[string]*virtualGuideFlight{"slow": {done: make(chan struct{}), wanted: make(chan struct{})}}
+		s.noteGuideWarmed("one")
 		time.Sleep(guideBellAfter / 2)
 		begun := core.HomeWorkEpoch()
-		s.noteGuideWarmed()
+		s.noteGuideWarmed("two")
 		time.Sleep(guideBellAfter)
 		synctest.Wait()
-		if core.HomeWorkEpoch() == begun {
-			t.Error("nothing tells it that the second guide is ready")
+		if core.HomeWorkEpoch() != begun+1 {
+			t.Errorf("it is told %d times that the second guide is ready", core.HomeWorkEpoch()-begun)
 		}
-		s.guideFlightDone("none", &virtualGuideFlight{done: make(chan struct{})})
+		s.guideFlightDone("slow", s.virtualGuide.inflight["slow"])
 		if core.HomeWorkEpoch() != begun+1 {
 			t.Error("it is told again although nothing is new")
+		}
+		s.noteGuideWarmed("")
+		if core.HomeWorkEpoch() != begun+2 {
+			t.Error("it isn't told at once of a guide that is the only one")
 		}
 	})
 }
