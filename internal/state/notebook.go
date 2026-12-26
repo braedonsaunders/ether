@@ -143,7 +143,7 @@ func (s *State) ReplayNotebook(ctx context.Context, dir string, trouble func(err
 	// Without a mark the database is a new one, unless it could not take one.
 	foreign := head.ID != mark.ID && (mark.ID != "" || head.Marked)
 	if errors.Is(err, errNotebookVersion) || len(lines) > 0 && foreign {
-		if err := setAside(dir); err != nil {
+		if err := setAside(dir, NotebookName); err != nil {
 			return report, fmt.Errorf("state: notebook: %w", err)
 		}
 		lines, head = nil, notebookHeader{}
@@ -229,15 +229,15 @@ func SetAsideNotebook(dir string) error {
 	if err != nil && !errors.Is(err, errNotebookVersion) {
 		return err
 	}
-	return setAside(dir)
+	return setAside(dir, NotebookName)
 }
 
-// setAside gives the file a name of its own among those set aside before.
-func setAside(dir string) error {
+// setAside gives a file of dir a name of its own among those set aside before.
+func setAside(dir, file string) error {
 	name := filepath.Join(dir, notebookAside)
 	for n := 2; ; n++ {
 		if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
-			return os.Rename(filepath.Join(dir, NotebookName), name)
+			return os.Rename(filepath.Join(dir, file), name)
 		} else if err != nil {
 			return err
 		}
@@ -248,7 +248,13 @@ func setAside(dir string) error {
 // asideNotebooks names the files set aside, now or before. One whose saves the
 // database has after all goes.
 func asideNotebooks(dir string, mark notebookMark) (names string, saves int) {
-	paths, _ := filepath.Glob(filepath.Join(dir, notebookAside+"*"))
+	var paths []string
+	files, _ := os.ReadDir(dir)
+	for _, file := range files {
+		if strings.HasPrefix(file.Name(), notebookAside) {
+			paths = append(paths, filepath.Join(dir, file.Name()))
+		}
+	}
 	paths = slices.DeleteFunc(paths, func(path string) bool {
 		lines, head, err := readNotebookFile(path)
 		open := slices.DeleteFunc(lines, func(l noteLine) bool { return head.ID == mark.ID && mark.settled(l.progressKey(), l.Number) })
@@ -269,6 +275,15 @@ func HoldNotebook(dir string) error {
 		return err
 	}
 	return nil
+}
+
+// SetAsideHeldNotebook is for a start that knows of no restore. What is still held can
+// be the original database's, put back by a start that ended before it was done.
+func SetAsideHeldNotebook(dir string) error {
+	if _, err := os.Lstat(filepath.Join(dir, notebookHeld)); err != nil {
+		return nil
+	}
+	return setAside(dir, notebookHeld)
 }
 
 // ReleaseNotebook ends HoldNotebook: the lines count again if the original database is
@@ -332,7 +347,9 @@ func (p *pendingWrites) writeDown(ctx context.Context, waited bool) {
 	}
 	timer := time.NewTimer(notebookPatience)
 	defer timer.Stop()
-	for {
+	// While others don't fit this one still may. The first turn can have begun before
+	// it came.
+	for turns := 0; turns < 2 || !b.failing.Load(); turns++ {
 		b.mu.Lock()
 		turn := b.turn
 		b.mu.Unlock()
@@ -340,9 +357,6 @@ func (p *pendingWrites) writeDown(ctx context.Context, waited bool) {
 			return
 		}
 		b.look()
-		if b.failing.Load() {
-			return
-		}
 		select {
 		case <-turn:
 		case <-timer.C:

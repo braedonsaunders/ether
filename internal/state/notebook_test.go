@@ -515,6 +515,20 @@ func TestLinesOfAnotherDatabaseOrVersion(t *testing.T) {
 	if err := ReleaseNotebook(dir, false); err != nil {
 		t.Fatal(err)
 	}
+
+	// It is back, but the server ended before its saves were. The folder's name is one
+	// that means something in a pattern.
+	dir = filepath.Join(t.TempDir(), "data [1]")
+	if err := os.Rename(waiting(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := HoldNotebook(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAsideHeldNotebook(dir); err != nil {
+		t.Fatal(err)
+	}
+	check("nobody knows of the restore", dir, NotebookReport{Aside: filepath.Join(dir, notebookAside), AsideSaves: 1})
 }
 
 // Nobody is answered while their save is only on its way into the file.

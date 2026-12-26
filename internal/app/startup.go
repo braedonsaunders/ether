@@ -209,7 +209,9 @@ func (a *App) applyPendingRestore(ctx context.Context) error {
 	a.restored = rep
 	switch {
 	case rep == nil:
-		a.settleNotebook(false) // the last restore has started
+		if err := state.SetAsideHeldNotebook(dir); err != nil {
+			a.log.Warn("saves of an earlier restore could not be set aside", "err", err)
+		}
 	case rep.Status == "applied":
 		if err := state.HoldNotebook(dir); err != nil {
 			a.log.Warn("saves of the database that was replaced could not be kept aside", "err", err)
