@@ -56,6 +56,7 @@ type storedSet struct {
 	ids       []uint32
 	pop       []float64
 	browsable []bool
+	recent    []bool // released within newReleaseWindow, or not yet
 	seen      []bool
 }
 
@@ -91,17 +92,18 @@ func (c *Catalog) loadStoredSet(ctx context.Context, tv bool) (*storedSet, error
 	lo, hi := kindRange(tv)
 	s := &storedSet{}
 	last := int64(lo)
+	since := c.now().Add(-newReleaseWindow - 24*time.Hour).Unix() // a day more, as a sync isn't on the minute
 	for {
-		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, popularity, browsable FROM catalog_titles WHERE key>? AND key<? ORDER BY key LIMIT ?`, last, int64(hi), storedSetChunk)
+		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, popularity, browsable, released_ts FROM catalog_titles WHERE key>? AND key<? ORDER BY key LIMIT ?`, last, int64(hi), storedSetChunk)
 		if err != nil {
 			return nil, err
 		}
 		n := 0
 		for rows.Next() {
-			var key int64
+			var key, released int64
 			var pop float64
 			var browsable int
-			if err := rows.Scan(&key, &pop, &browsable); err != nil {
+			if err := rows.Scan(&key, &pop, &browsable, &released); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -114,6 +116,7 @@ func (c *Catalog) loadStoredSet(ctx context.Context, tv bool) (*storedSet, error
 			s.ids = append(s.ids, uint32(id))
 			s.pop = append(s.pop, pop)
 			s.browsable = append(s.browsable, browsable != 0)
+			s.recent = append(s.recent, released > since)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -208,7 +211,7 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 				stored.seen[j] = true
 				key := titleKey(tv, row.ID)
 				old := stored.pop[j]
-				if !popularityMatters(cuts, old, row.Popularity, ratingExact(key, now)) {
+				if !popularityMatters(cuts, old, row.Popularity, stored.recent[j], ratingExact(key, now)) {
 					return nil
 				}
 				if !stored.browsable[j] && cfg.MinPopularity > 0 && old < cfg.MinPopularity && row.Popularity >= cfg.MinPopularity {

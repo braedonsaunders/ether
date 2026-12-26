@@ -39,6 +39,7 @@ const (
 // ratingCuts are the thresholds a stored rating, vote count or popularity
 // must never sit on the wrong side of.
 type ratingCuts struct {
+	// The first of popularity is the bar for new releases (qualifiesNewRelease).
 	popularity, votes, rating []float64
 }
 
@@ -46,10 +47,9 @@ type ratingCuts struct {
 func (c *Catalog) ratingCuts() ratingCuts {
 	cfg := c.config()
 	var cuts ratingCuts
+	cuts.popularity = append(cuts.popularity, max(2.5, cfg.MinPopularity*0.6))
 	if cfg.MinPopularity > 0 {
-		cuts.popularity = append(cuts.popularity, cfg.MinPopularity, max(2.5, cfg.MinPopularity*0.6))
-	} else {
-		cuts.popularity = append(cuts.popularity, 2.5)
+		cuts.popularity = append(cuts.popularity, cfg.MinPopularity)
 	}
 	if cfg.MinVotes > 0 {
 		cuts.votes = append(cuts.votes, float64(cfg.MinVotes), float64(max(10, cfg.MinVotes/5)))
@@ -140,8 +140,9 @@ func ratingDriftSQL(cuts ratingCuts, pop float64, votes int, rating float64) (st
 // popularityMatters is ratingDriftSQL's popularity rule in Go, for the
 // export pass: it holds every stored popularity in memory, so it decides
 // before issuing an UPDATE rather than in the UPDATE's WHERE clause.
-// exact is ratingExact for the title's key.
-func popularityMatters(cuts ratingCuts, old, cur float64, exact bool) bool {
+// recent says that the title is a new release: nobody asks the bar for those about
+// another one. exact is ratingExact for the title's key.
+func popularityMatters(cuts ratingCuts, old, cur float64, recent, exact bool) bool {
 	if old == cur {
 		return false
 	}
@@ -151,7 +152,10 @@ func popularityMatters(cuts ratingCuts, old, cur float64, exact bool) bool {
 	if d := math.Abs(old - cur); d >= popularityDrift*old && d >= popularityFloor {
 		return true
 	}
-	for _, cut := range cuts.popularity {
+	for i, cut := range cuts.popularity {
+		if i == 0 && !recent {
+			continue
+		}
 		if cut < 0 || (old < cut) != (cur < cut) {
 			return true
 		}
