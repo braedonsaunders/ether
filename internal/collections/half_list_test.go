@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -22,7 +23,7 @@ import (
 // stops between two parts leaves the members and their number as they were.
 func TestRefreshThatStopsHalfwayLeavesTheListAsItWas(t *testing.T) {
 	now := time.Date(2035, 4, 1, 12, 0, 0, 0, time.UTC)
-	const few, all, first = 5, 100, 90001
+	const few, all, first = 5, 400, 90001 // more than one part on PostgreSQL, too
 	var films atomic.Int64
 	films.Store(few)
 	film := func(id int) string {
@@ -50,15 +51,17 @@ func TestRefreshThatStopsHalfwayLeavesTheListAsItWas(t *testing.T) {
 	client := tmdb.New("fixture", slog.Default(), tmdb.WithBaseURL(srv.URL), tmdb.WithRateLimit(100000, 100000), tmdb.WithMaxRetries(0), tmdb.WithCacheTTL(time.Nanosecond))
 	defer client.Close()
 	e := newEnv(t, withCatalogClient(client), withOpts(collections.WithTMDB(client), collections.WithNow(func() time.Time { return now })))
+	db := e.db.(*sql.DB)
 	sp := spec("Many", "movie", []core.CollectionSource{{Kind: "tmdbDiscover", Params: map[string]string{"with_genres": "28"}}})
+	sp.Limit = all
 	saved, err := e.svc.CreateSpec(e.ctx, sp)
 	if err != nil {
 		t.Fatal(err)
 	}
 	list := func() (members, number, stored int) {
 		t.Helper()
-		if err := e.db.(*sql.DB).QueryRowContext(e.ctx, `SELECT (SELECT COUNT(*) FROM collections_members WHERE spec_id=s.id),s.item_count,
-			(SELECT COUNT(*) FROM catalog_titles WHERE title LIKE 'Film 9%') FROM collections_specs s WHERE s.id=?`, saved.ID).Scan(&members, &number, &stored); err != nil {
+		if err := db.QueryRowContext(e.ctx, `SELECT (SELECT COUNT(*) FROM collections_members WHERE spec_id=s.id),s.item_count,
+			(SELECT COUNT(*) FROM catalog_titles WHERE title LIKE 'Film 9____') FROM collections_specs s WHERE s.id=?`, saved.ID).Scan(&members, &number, &stored); err != nil {
 			t.Fatal(err)
 		}
 		return members, number, stored
@@ -69,11 +72,19 @@ func TestRefreshThatStopsHalfwayLeavesTheListAsItWas(t *testing.T) {
 	films.Store(all)
 	exec := func(query string) {
 		t.Helper()
-		if _, err := e.db.(*sql.DB).ExecContext(e.ctx, query); err != nil {
+		if _, err := db.ExecContext(e.ctx, query); err != nil {
 			t.Fatal(err)
 		}
 	}
-	exec(fmt.Sprintf(`CREATE TRIGGER no_more BEFORE INSERT ON catalog_titles WHEN NEW.title='Film %d' BEGIN SELECT RAISE(ABORT,'no more'); END`, first+all-1))
+	last := fmt.Sprintf("Film %d", first+all-1)
+	drop := `DROP TRIGGER no_more`
+	if store.DialectOf(db) == store.Postgres {
+		exec(`CREATE FUNCTION no_more() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no more'; END $$`)
+		exec(`CREATE TRIGGER no_more BEFORE INSERT ON catalog_titles FOR EACH ROW WHEN (NEW.title='` + last + `') EXECUTE FUNCTION no_more()`)
+		drop += ` ON catalog_titles`
+	} else {
+		exec(`CREATE TRIGGER no_more BEFORE INSERT ON catalog_titles WHEN NEW.title='` + last + `' BEGIN SELECT RAISE(ABORT,'no more'); END`)
+	}
 	if _, err := e.svc.Rebuild(e.ctx, saved.ID); err == nil {
 		t.Fatal("a refresh whose second part failed says it is done")
 	}
@@ -84,7 +95,7 @@ func TestRefreshThatStopsHalfwayLeavesTheListAsItWas(t *testing.T) {
 	if members != few || number != few {
 		t.Fatalf("after half a refresh the list has %d members and says %d, want %d", members, number, few)
 	}
-	exec(`DROP TRIGGER no_more`)
+	exec(drop)
 	if _, err := e.svc.Rebuild(e.ctx, saved.ID); err != nil {
 		t.Fatal(err)
 	}
