@@ -1705,11 +1705,8 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 				}
 				if spec.hardwareReservation != nil {
 					hardwareRecovery = true
-				} else if len(preferredHW.devices()) > 1 {
-					if busy == nil {
-						busy = make(map[hardwareRoute]bool)
-					}
-					busy[routeFor(spec.Accel)] = true
+				} else {
+					busy = rememberHardwareRouteBusy(busy, routeFor(spec.Accel))
 				}
 			case errors.Is(err, errHardwareCapacity), errors.Is(err, ErrVAAPIToneCapacity):
 				if spec.hardwareReservation != nil {
@@ -1717,11 +1714,8 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 						capacityBusy = make(map[continuationAttempt]bool)
 					}
 					capacityBusy[continuationAttempt{routeFor(spec.Accel), spec.hardwareLoad().height}] = true
-				} else if errors.Is(err, ErrVAAPIToneCapacity) || len(preferredHW.devices()) > 1 || spec.hardwareOvercommit {
-					if busy == nil {
-						busy = make(map[hardwareRoute]bool)
-					}
-					busy[routeFor(spec.Accel)] = true
+				} else {
+					busy = rememberHardwareRouteBusy(busy, routeFor(spec.Accel))
 				}
 			case launchAttempted:
 				if !s.deferVAAPIRungLocked(r, "VAAPI encoder could not start", err) {

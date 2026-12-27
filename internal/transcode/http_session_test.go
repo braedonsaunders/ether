@@ -138,6 +138,34 @@ func TestHTTPSessionRespectsMaxTranscodes(t *testing.T) {
 	}
 }
 
+func TestHTTPSessionSingleGPUBusyRefusalDoesNotRetrySameRoute(t *testing.T) {
+	base := newFakeRunner()
+	runner := &capacityRefuseOnceRunner{fakeRunner: base}
+	m := newTestManager(t, base, config.Transcode{HWAccel: "auto"}, WithRunner(runner))
+	if got := len(m.hardware().devices()); got != 1 {
+		t.Fatalf("hardware routes = %d, want a single GPU route", got)
+	}
+	hs, err := m.StartHLS(context.Background(), core.HLSRequest{
+		SessionID: "http-single-gpu-capacity-refusal", InputURL: "http://127.0.0.1/src", Info: httpInfo(),
+		Decision: core.Decision{Kind: core.DecisionTranscode, Container: "mkv", VideoCodec: "h264", AudioCodec: "aac"},
+		Protocol: core.ProtocolHTTP,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	hs.(*httpSession).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := runner.hardwareStartCount(); got != 1 {
+		t.Fatalf("hardware start attempts = %d, want the refused route attempted once", got)
+	}
+	if got := argValue(base.lastStart(), "-c:v"); got != "libx264" {
+		t.Fatalf("fallback encoder = %q, want software after the single refused GPU", got)
+	}
+}
+
 func TestHTTPSessionAudioOnlyDoesNotCount(t *testing.T) {
 	fr := newFakeRunner()
 	m := newTestManager(t, fr, config.Transcode{MaxTranscodes: 1})

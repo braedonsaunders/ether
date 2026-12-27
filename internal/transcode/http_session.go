@@ -813,9 +813,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			retry := !busySoftware && spec.usesHardwarePipeline() && r.Context().Err() == nil
 			if retry {
 				if errors.Is(err, errHardwareCapacity) {
-					if len(root.devices()) > 1 || spec.hardwareOvercommit {
-						busy[routeFor(spec.Accel)] = true
-					}
+					busy = rememberHardwareRouteBusy(busy, routeFor(spec.Accel))
 				} else {
 					s.gpuFailover.rejectFor(s.m, spec.Accel, "graphics processor could not start")
 				}

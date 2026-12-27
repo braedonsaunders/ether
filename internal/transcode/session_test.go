@@ -508,6 +508,25 @@ func TestSessionHardwareFallsBackToCPU(t *testing.T) {
 	}
 }
 
+func TestSessionSingleGPUBusyRefusalDoesNotRetrySameRoute(t *testing.T) {
+	base := newFakeRunner()
+	runner := &capacityRefuseOnceRunner{fakeRunner: base}
+	m := newTestManager(t, base, config.Transcode{HWAccel: "auto"}, WithRunner(runner))
+	if got := len(m.hardware().devices()); got != 1 {
+		t.Fatalf("hardware routes = %d, want a single GPU route", got)
+	}
+	s := startSession(t, m, transcodeRequest(t, "single-gpu-capacity-refusal"))
+	if r := get(t, s, 0); r.Code != http.StatusOK {
+		t.Fatalf("segment 0: %d %s", r.Code, r.Body.String())
+	}
+	if got := runner.hardwareStartCount(); got != 1 {
+		t.Fatalf("hardware start attempts = %d, want the refused route attempted once", got)
+	}
+	if got := argValue(base.lastStart(), "-c:v"); got != "libx264" {
+		t.Fatalf("fallback encoder = %q, want software after the single refused GPU", got)
+	}
+}
+
 func TestSessionMissingFilterTriesNextGraph(t *testing.T) {
 	fr := newFakeRunner()
 	fr.failStart = func(args []string) (string, bool) {

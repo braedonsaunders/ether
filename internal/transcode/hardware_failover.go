@@ -174,6 +174,16 @@ func (m *Manager) selectRunHardware(root *hardwareState, original runSpec, faile
 	return m.pickRunHardware(root, original, failed, session, prepare, nil, nil, nil)
 }
 
+// rememberHardwareRouteBusy prevents one playback start from retrying the same
+// refused route while it walks its remaining hardware and software choices.
+func rememberHardwareRouteBusy(busy map[hardwareRoute]bool, route hardwareRoute) map[hardwareRoute]bool {
+	if busy == nil {
+		busy = make(map[hardwareRoute]bool)
+	}
+	busy[route] = true
+	return busy
+}
+
 func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed map[hardwareRoute]bool, session string, prepare func(*runSpec, *hardwareState), contended *bool, allow func(runSpec, Command) bool, rejected func(string)) (*hardwareState, runSpec) {
 	if !original.Decision.EncodesVideo(original.Info) {
 		return root, original
@@ -265,6 +275,16 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 		capacityRefusedBeforeProbe := false
 		if guarded {
 			gateDenial = runner.gate.denial(cmd, runner.log)
+			if gateDenial != nil && errors.Is(gateDenial.cause, errHardwareCoolingDown) {
+				// A confirmed-fault cooldown cannot be changed by probing this
+				// source or planning output for this route.
+				if rejected != nil {
+					rejected(hardwareDisplayName(st.hw) + ": " + gateDenial.String())
+				}
+				skip(st, "device is busy or cooling down")
+				noteDenial(gateDenial)
+				continue
+			}
 			if gateDenial != nil && errors.Is(gateDenial.cause, errHardwareCapacity) && !cmd.hardwareLoad.speedSample {
 				// Avoid source-specific decoder probes when a measured overcommit
 				// cannot help, but still let continuation selection try a smaller

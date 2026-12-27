@@ -1,6 +1,8 @@
 package transcode
 
 import (
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,6 +71,70 @@ func TestSelectRunHardwareFailover(t *testing.T) {
 				t.Fatalf("selected %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+type capacityRefuseOnceRunner struct {
+	*fakeRunner
+	mu             sync.Mutex
+	hardwareStarts int
+	refused        bool
+}
+
+func (r *capacityRefuseOnceRunner) Start(cmd Command) (Process, error) {
+	if hardwareVideoBackend(argValue(cmd.Args, "-c:v")) != "" {
+		r.mu.Lock()
+		r.hardwareStarts++
+		refuse := !r.refused
+		r.refused = true
+		r.mu.Unlock()
+		if refuse {
+			return nil, errHardwareCapacity
+		}
+	}
+	return r.fakeRunner.Start(cmd)
+}
+
+func (r *capacityRefuseOnceRunner) hardwareStartCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hardwareStarts
+}
+
+func TestPickRunHardwareSkipsCoolingCandidateBeforeProbe(t *testing.T) {
+	cache := &decodeProbeCache{
+		nonblocking: true,
+		results:     make(map[decodeKey]bool),
+		observed:    make(map[decodeKey]decodeObservation),
+	}
+	qsv := &hardwareState{hw: core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}}
+	nvenc := &hardwareState{
+		hw:   core.HWAccel{Name: AccelNVENC, Encoders: []string{"h264_nvenc"}},
+		feat: features{decode: cache},
+	}
+	qsv.alternatives = []*hardwareState{nvenc}
+	gate := &hardwareCapacity{devices: map[string]*hardwareDeviceState{
+		"nvenc:0": {until: time.Now().Add(time.Minute)},
+	}}
+	m := &Manager{runner: hardwareRunner{gate: gate}}
+	spec := runSpec{
+		Info:     core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 1920, Height: 1080}}},
+		Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264"},
+	}
+	failed := map[hardwareRoute]bool{routeFor(qsv.hw): true}
+	var rejected string
+	contended := false
+	_, picked := m.pickRunHardware(qsv, spec, failed, "cooldown-probe", func(*runSpec, *hardwareState) {}, &contended, nil, func(detail string) {
+		rejected = detail
+	})
+	if len(cache.observed) != 0 {
+		t.Fatalf("cooling route reached decoder planning/probe: %#v", cache.observed)
+	}
+	if picked.Accel.Name != AccelNone || picked.softwareEncodeReason != core.SoftwareEncodeFailed {
+		t.Fatalf("cooldown fallback = %+v, want software with failed reason", picked)
+	}
+	if !strings.Contains(rejected, "recovering after a failure") || contended {
+		t.Fatalf("cooldown rejection detail = %q, contended = %v", rejected, contended)
 	}
 }
 
