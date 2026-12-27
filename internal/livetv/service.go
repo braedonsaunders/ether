@@ -405,6 +405,7 @@ func (s *Service) ReconcileEnabled() {
 		for _, ss := range all {
 			ss.close(s)
 		}
+		s.closeInputRelay()
 		s.virtualGuide.mu.Lock()
 		s.virtualGuide.entries = nil
 		s.virtualGuide.timeline = nil
@@ -567,6 +568,7 @@ func (s *Service) Close() error {
 		for _, ss := range all {
 			ss.close(s)
 		}
+		s.closeInputRelay()
 		s.history.close()
 		s.pluginStreamClient.CloseIdleConnections()
 	})

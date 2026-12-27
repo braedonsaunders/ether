@@ -61,6 +61,8 @@ type inputRelay struct {
 	taps       tapRegistry // shared provider connections (upstream_tap.go)
 	mu         sync.Mutex
 	host       string // 127.0.0.1:port; "" until first use
+	srv        *http.Server
+	closing    chan struct{} // closed once the current/last srv.Close() returns
 	grants     map[[sha256.Size]byte]*inputGrant
 	bySess     map[*session]*inputGrant
 	copyInputs map[copyInputKey]*sharedCopyInput
@@ -591,7 +593,8 @@ func (s *Service) relayInput(ss *session) (string, error) {
 
 func (s *Service) startRelayLocked() error {
 	r := &s.inputRelay
-	if s.serviceContext().Err() != nil {
+	ctx := s.serviceContext()
+	if ctx.Err() != nil {
 		return core.ErrNotAvailable
 	}
 	if r.host != "" {
@@ -610,13 +613,58 @@ func (s *Service) startRelayLocked() error {
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	r.host = ln.Addr().String()
-	r.grants, r.bySess = map[[sha256.Size]byte]*inputGrant{}, map[*session]*inputGrant{}
+	r.srv = srv
+	r.closing = make(chan struct{})
+	if r.grants == nil {
+		r.grants = map[[sha256.Size]byte]*inputGrant{}
+	}
+	if r.bySess == nil {
+		r.bySess = map[*session]*inputGrant{}
+	}
 	go srv.Serve(ln)
 	go func() {
-		<-s.serviceContext().Done()
-		srv.Close()
+		<-ctx.Done()
+		s.stopRelayServer(srv)
 	}()
 	return nil
+}
+
+func (s *Service) stopRelayServer(srv *http.Server) {
+	r := &s.inputRelay
+	r.mu.Lock()
+	var done chan struct{}
+	if r.srv == srv {
+		r.host = ""
+		r.srv = nil
+		done = r.closing
+	}
+	r.mu.Unlock()
+	if done != nil {
+		_ = srv.Close()
+		close(done)
+	}
+}
+
+func (s *Service) closeInputRelay() {
+	r := &s.inputRelay
+	r.mu.Lock()
+	srv := r.srv
+	done := r.closing
+	if srv != nil {
+		r.host = ""
+		r.srv = nil
+	}
+	r.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+		if done != nil {
+			close(done)
+		}
+		return
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (g *inputGrant) requestScope() (origin string, headers, mediaHeaders http.Header) {

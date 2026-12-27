@@ -838,3 +838,70 @@ func TestRelayResourcesStayBounded(t *testing.T) {
 		t.Fatal("evicted resource kept its capability")
 	}
 }
+
+func TestInputRelayRestartsAfterPlacementReconcile(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer up.Close()
+
+	var allowed atomic.Bool
+	allowed.Store(true)
+	s := testService(t, Options{WorkAllowed: allowed.Load, HTTPClient: up.Client()})
+	if _, err := s.SaveChannel(context.Background(), Channel{ID: "ch1", Name: "News", Number: "1", Kind: "virtual", Enabled: true, OffAir: true}); err != nil {
+		t.Fatal(err)
+	}
+	s.ReconcileEnabled()
+
+	grantAndFetch := func(id string) (string, *http.Response, error) {
+		ss := &session{info: SessionInfo{ID: id, Channel: Channel{ID: "ch1", Name: "News"}}}
+		ss.ctx, ss.cancel = context.WithCancel(s.serviceContext())
+		t.Cleanup(ss.cancel)
+		if err := s.grantInput(ss, StreamSource{ID: "src", URL: up.URL + "/live/stream.ts", Enabled: true}, http.Header{}); err != nil {
+			return "", nil, err
+		}
+		t.Cleanup(func() { s.revokeInput(ss) })
+		relayURL, err := s.relayInput(ss)
+		if err != nil {
+			return "", nil, err
+		}
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(relayURL)
+		return relayURL, resp, err
+	}
+
+	firstURL, resp, err := grantAndFetch("s1")
+	if err != nil {
+		t.Fatalf("initial relay GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial relay status = %d, want 200", resp.StatusCode)
+	}
+
+	// Hand Live TV placement away to another node.
+	allowed.Store(false)
+	s.ReconcileEnabled()
+	s.inputRelay.mu.Lock()
+	hostAfterStop := s.inputRelay.host
+	s.inputRelay.mu.Unlock()
+	if hostAfterStop != "" {
+		t.Fatalf("inputRelay.host = %q after handoff away, want empty", hostAfterStop)
+	}
+	if oldResp, err := (&http.Client{Timeout: 2 * time.Second}).Get(firstURL); err == nil {
+		_ = oldResp.Body.Close()
+		t.Fatalf("stopped relay still accepted GET %s with status %d", firstURL, oldResp.StatusCode)
+	}
+
+	// Hand Live TV placement back to this node.
+	allowed.Store(true)
+	s.ReconcileEnabled()
+	_, resp, err = grantAndFetch("s2")
+	if err != nil {
+		t.Fatalf("restarted relay GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("restarted relay status = %d, want 200", resp.StatusCode)
+	}
+}
