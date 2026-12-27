@@ -421,13 +421,18 @@ var theatreCopyTags = []string{
 	"PDVD", "PREDVD", "PRE-DVD", "PREDVDRIP", "HDPRE",
 }
 
+// joinedCinemaTag matches a cinema tag written straight onto the resolution
+// ("1080pCAM", "720pHDTS"), where neither half is a token of its own.
+var joinedCinemaTag = regexp.MustCompile(`(?i)\b((?:2160|1080|720|576|540|480|360)[pi])((?:HD|HQ|NEW)?CAM(?:RIP)?|(?:HD)?T[SC](?:RIP)?|TELESYNC|TELECINE)\b`)
+
 // overrideSource applies the CAM and screener overrides to source: an explicit
 // low-quality tag outranks a contradictory WEB/BD claim. Only release
 // metadata (spaced at or after floor) is inspected, never words in the
 // film's title.
 func overrideSource(source core.Source, spaced string, floor int, group string) core.Source {
 	metadata := " " + strings.ToUpper(spaced[max(floor, 0):]) + " "
-	if containsAny(metadata, " HDCAM", " HD CAM", " CAM ", " CAM-", "CAMRIP", " HQCAM", " HDTS", " HD-TS", " TSRIP", " HDTC", " HD-TC", " TELESYNC", " TELECINE", " HQ PRE ", " HQ-PRE ") {
+	if containsAny(metadata, " HDCAM", " HD CAM", " CAM ", " CAM-", "CAMRIP", " HQCAM", " HDTS", " HD-TS", " TSRIP", " HDTC", " HD-TC", " TELESYNC", " TELECINE", " HQ PRE ", " HQ-PRE ") ||
+		joinedCinemaTag.MatchString(metadata) {
 		return core.SourceCam
 	}
 	// MD ("mic dubbed") audio was recorded with a microphone in a cinema
@@ -465,6 +470,7 @@ var (
 )
 
 func parseNativeSource(metadata string, source core.Source) core.NativeSource {
+	metadata = joinedCinemaTag.ReplaceAllString(metadata, "$1 $2")
 	switch {
 	case telecineTag.MatchString(metadata):
 		return core.NativeSourceTelecine
