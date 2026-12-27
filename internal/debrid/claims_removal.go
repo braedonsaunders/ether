@@ -997,6 +997,54 @@ func (a *claimAttempt) isTaken() bool {
 	return t != nil && t.Load()
 }
 
+// A previous life of an AllDebrid item ends only with a confirmed delete
+// by this installation. Recovery finding the id gone cannot say who removed
+// it. Match the hash as well as the account and id in both checks.
+const adRemoved = `provider_kind='alldebrid' AND install_id=? AND info_hash=?
+ AND remove_state='removed' AND removed_at>0 AND removed_at<? AND remove_confirmed=1
+ AND ((state='acked' AND removed_by='uncached-trial')
+   OR (state='not-added' AND purpose IN ` + removalsAlone + ` AND removed_by=purpose))`
+
+// An add without an item id can have put the torrent back since the
+// delete, even outside the short window for concurrent adds. Only an
+// explicit rejection rules that out. At equal timestamps the order is unknown.
+const adUnanswered = `item_id='' AND (state IN ('sent','unclear') OR (state='refused' AND evidence<>?))`
+
+// Before the upload only the hash is known. Look up its last id, then
+// require every claim on that id to agree. A new id needs no such history.
+const adPriorQuery = `SELECT item_id, CASE WHEN EXISTS (SELECT 1 FROM debrid_claims
+ WHERE account_fp=prior.account_fp AND item_kind='torrent' AND item_id=prior.item_id AND NOT (` + adRemoved + `))
+ OR EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=prior.account_fp AND info_hash=prior.info_hash
+ AND sent_at>=prior.removed_at AND ` + adUnanswered + `)
+ THEN 0 ELSE 1 END FROM (SELECT account_fp, item_id, info_hash, removed_at FROM debrid_claims
+ WHERE account_fp=? AND info_hash=? AND item_kind='torrent' AND item_id<>'' ORDER BY sent_at DESC LIMIT 1) AS prior`
+
+type adPrior struct {
+	id      string
+	removed bool
+}
+
+func (s *claimScope) adPrior(ctx context.Context) (adPrior, error) {
+	if s == nil || s.w == nil || s.w.db == nil || s.installID == "" || s.accountFP == "" {
+		return adPrior{}, ErrKeepRecord
+	}
+	// Only a Keep trial waits for this read. Play taking over the
+	// hash cancels it even before the second is up.
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	hash := strings.ToLower(s.hash)
+	var id string
+	var removed int
+	err := s.w.db.QueryRowContext(ctx, adPriorQuery, s.installID, hash, s.svc.removalCutoff(), claimNoAdd, s.accountFP, hash).Scan(&id, &removed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return adPrior{}, nil
+	}
+	if err != nil {
+		return adPrior{}, fmt.Errorf("%w: %w", ErrKeepRecord, err)
+	}
+	return adPrior{id: id, removed: removed != 0}, nil
+}
+
 // othersCommitted reports a committed claim of another acquisition naming
 // the item (same kind and id), or adding its hash since the window before
 // this ack began; an unreadable answer counts as one.
@@ -1008,22 +1056,47 @@ func (a *claimAttempt) othersCommitted(ctx context.Context, id string) bool {
 	a.mu.Lock()
 	since := a.ackedAt.Add(-claimCleanupWindow).UnixMilli()
 	kind := a.itemKind
+	// Only Keep's armed AllDebrid trial may disregard an old removal.
+	// Use the time of the add even when finishing cleanup after a restart.
+	var cutoff int64
+	if s.kind == config.DebridAllDebrid && a.armed && a.proof == proofADFresh && kind == itemTorrent {
+		cutoff = a.ackedAt.Add(-removalMargin).UnixMilli()
+	}
 	a.mu.Unlock()
+	query, args := othersCommittedCheck(s.accountFP, a.id, kind, id, s.hash, since, s.installID, cutoff)
 	var n int
-	err := s.w.db.QueryRowContext(ctx, othersCommittedQuery, othersCommittedArgs(s.accountFP, a.id, kind, id, s.hash, since)...).Scan(&n)
+	err := s.w.db.QueryRowContext(ctx, query, args...).Scan(&n)
 	return err != nil || n > 0
 }
 
-// Removals by themselves record no add. They count for recovery only.
-// othersCommittedQuery is two lookups, each served by one index of
-// debrid_claims, that stop at their first match. The hash lookup takes
+// Other than for a repeat trial, removals by themselves record no add.
+// othersCommittedCheck looks up the item and the hash by their indexes.
+// A Keep trial on AllDebrid also checks for unanswered adds since the
+// last removal of this id, including on restart. The recent hash lookup takes
 // any kind: an add not answered yet names no item. Only a definite
 // rejection of the add clears the hash, never an exact item match.
-const othersCommittedQuery = `SELECT CASE WHEN EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id=? AND claim_id<>? AND purpose NOT IN ` + removalsAlone + `)
+const otherItemQuery = `SELECT CASE WHEN EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id=? AND claim_id<>? AND `
+const othersCommittedQuery = otherItemQuery + `purpose NOT IN ` + removalsAlone + otherHashQuery
+
+// Turn zero into NULL after finding the last removal. A removed_at>0
+// predicate can make PostgreSQL scan the pruning index for one item.
+const adOthersCommittedQuery = otherItemQuery + `NOT (` + adRemoved + `))
+ OR EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND info_hash=? AND ` + adUnanswered + `
+ AND sent_at>=(SELECT NULLIF(MAX(removed_at),0) FROM debrid_claims
+ WHERE account_fp=? AND item_kind='torrent' AND item_id=?)` + otherHashQuery
+const otherHashQuery = `)
  OR EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND info_hash=? AND sent_at>=? AND claim_id<>? AND purpose NOT IN ` + removalsAlone + ` AND NOT (state='refused' AND evidence=?)) THEN 1 ELSE 0 END`
 
-func othersCommittedArgs(account, claim, kind, item, hash string, since int64) []any {
-	return []any{account, kind, item, claim, account, strings.ToLower(hash), since, claim, claimNoAdd}
+func othersCommittedCheck(account, claim, kind, item, hash string, since int64, install string, cutoff int64) (string, []any) {
+	hash = strings.ToLower(hash)
+	query := othersCommittedQuery
+	args := make([]any, 0, 17)
+	args = append(args, account, kind, item, claim)
+	if cutoff > 0 && install != "" {
+		query = adOthersCommittedQuery
+		args = append(args, install, hash, cutoff, account, hash, claimNoAdd, account, item)
+	}
+	return query, append(args, account, hash, since, claim, claimNoAdd)
 }
 
 // claimCleanup is what one startup cleanup reads from the Service, taken

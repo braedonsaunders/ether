@@ -104,7 +104,7 @@ func keepAddRequests(kind string, polls int) int {
 	case config.DebridOffcloud:
 		return keepOffcloudAddRequests
 	case config.DebridAllDebrid:
-		return 2 + polls // two lists at most and the polls
+		return 4 + polls // two lists, each with a possible old id lookup, and the polls
 	}
 	return 0
 }

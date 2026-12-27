@@ -3,10 +3,12 @@ package match
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -446,6 +448,231 @@ func TestGoesPastAnAccountWithoutProof(t *testing.T) {
 			}
 			if want := map[bool]int{true: 1}[next]; uploads != 0 || adds != want || (r.Settle != nil) != next {
 				t.Errorf("%d uploads, %d adds: %+v", uploads, adds, r)
+			}
+		})
+	}
+}
+
+// AllDebrid gives the same torrent its old id back. On a long list a
+// returning id below the highest one can be matched, never claimed.
+func TestAllDebridReturningItem(t *testing.T) {
+	const kind = config.DebridAllDebrid
+	for _, tc := range []struct {
+		name                      string
+		age                       time.Duration
+		unsettled, restart, ready bool
+	}{
+		{"removed", time.Hour, false, false, true},
+		{"restart", time.Hour, false, true, true},
+		{"late list", time.Second, false, false, false},
+		{"within margin", 20 * time.Minute, false, false, false},
+		{"unsettled", time.Hour, true, false, false},
+	} {
+		for _, manual := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/manual %t", tc.name, manual), func(t *testing.T) {
+				s, j := execution(t)
+				ctx := leading(t, s)
+				db := dbOf(s.Store)
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
+				s.Download = func() bool { return true }
+				adds := 0
+				rest := scriptedProvider(t, s, j, kind, "ready", &adds)
+				item := &shelfItem{id: "77", hash: rankedHash(0), file: member, gone: true}
+				a := shelf{kind: kind, items: []*shelfItem{item}}
+				for i := range 1001 {
+					a.items = append(a.items, &shelfItem{id: fmt.Sprint(900000 + i), hash: rankedHash(100 + i)})
+				}
+				transport := providerTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/v4/magnet/upload" {
+						item.gone = false
+					}
+					if code, body, ok := a.answer(r); ok {
+						return &http.Response{Request: r, StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+					}
+					return rest(r)
+				})
+				var clock atomic.Int64
+				clock.Store(executionTime.UnixMilli())
+				now := func() time.Time { return time.UnixMilli(clock.Load()).UTC() }
+				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now(), nil })
+				start := func() *debrid.Service {
+					cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}}
+					svc := debrid.NewService(cfg, debrid.Options{DB: db, InstallID: s.InstallID, Now: now,
+						ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
+					t.Cleanup(svc.Close)
+					check(t, svc.SetKeepAdds(true, kind))
+					return svc
+				}
+				svc := start()
+				// Ether sent a delete. Recovery confirms the id is gone.
+				at := executionTime.Add(-tc.age)
+				must(db.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, purpose, state, sent_at, item_kind, item_id, remove_state, remove_started_at)
+VALUES ('old', 'one', ?, ?, ?, 'trial', 'acked', ?, 'torrent', ?, 'removing', ?)`, kind, svc.KeepCredentials()["one"], item.hash, at.Add(-time.Hour).UnixMilli(), item.id, at.Add(-time.Minute).UnixMilli()))
+				if !tc.unsettled {
+					page := must(svc.RecoverKeepRemovals(ctx, func(context.Context) (time.Time, error) { return at, nil }, "", 10, nil))
+					if page.Removed != 1 {
+						t.Fatal(page)
+					}
+				}
+				if tc.restart {
+					svc.Close()
+					svc = start()
+				}
+				item.gone = !manual
+				s.Inventories, s.Add, s.RemovalStarted = svc.KeepInventories, svc.AcquireForKeep, svc.KeepAdoptionRemovalStarted
+				s.Claim = svc.ReadKeepClaim
+				r := s.NewPass().Run(ctx, j)
+				got := finish(t, s, j, r)
+				b := must(s.Store.Bindings(ctx, j.KeepID))[0]
+				state := must(s.Store.Page(ctx, 0, 1, keep.Evidence{Configured: svc.KeepCredentials()})).Keeps[0].Rows[0].State
+				if (state.Kind == keep.Ready) != tc.ready || (got.Status == keep.JobDone) != tc.ready || (b.HoldID != 0) != tc.ready {
+					t.Fatalf("state %v, status %s, hold %d: %v", state, got.Status, b.HoldID, r.Err)
+				}
+				if !tc.ready && !tc.unsettled {
+					// The next reading still lists the item. Follow an open add
+					// through reconciliation before running its job again.
+					clock.Store(at.Add(31 * time.Minute).UnixMilli())
+					for _, d := range must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)) {
+						claimed(t, svc, d)
+						src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime}
+						in, err := src.Pass()(ctx, d)
+						check(t, err)
+						must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
+					}
+					j = leaseJob(t, s, must(s.Store.Job(ctx, j.ID)))
+					got = finish(t, s, j, s.NewPass().Run(ctx, j))
+					state = must(s.Store.Page(ctx, 0, 1, keep.Evidence{Configured: svc.KeepCredentials()})).Keeps[0].Rows[0].State
+					b = must(s.Store.Bindings(ctx, j.KeepID))[0]
+					if state.Kind != keep.Ready || got.Status != keep.JobDone || b.HoldID == 0 {
+						t.Fatalf("after the margin: state %v, job %+v", state, got)
+					}
+				}
+				if manual && adds != 0 || !manual && adds != 1 {
+					t.Fatalf("%d adds", adds)
+				}
+				if !tc.unsettled {
+					routes := must(s.Store.AllRoutes(ctx, b.HoldID))
+					if len(routes) != 1 || routes[0].ItemID != item.id || routes[0].Origin != keep.OriginMatched {
+						t.Fatal(routes)
+					}
+				}
+			})
+		}
+	}
+}
+
+// An inconclusive answer about one old id holds only its release. A
+// temporary failure to ask leaves that release first in line for a retry.
+func TestAllDebridOldIDJob(t *testing.T) {
+	const kind = config.DebridAllDebrid
+	a := shelf{kind: kind}
+	for i := range 1001 {
+		a.items = append(a.items, &shelfItem{id: fmt.Sprint(900000 + i), hash: rankedHash(100 + i)})
+	}
+	list, _ := a.list()
+	item := func(id, hash string, status int) string {
+		return fmt.Sprintf(`{"status":"success","data":{"magnets":[{"id":%q,"hash":%q,"statusCode":%d}]}}`, id, hash, status)
+	}
+	for _, tc := range []struct {
+		name, id string
+		status   int
+		body     string
+		later    error
+	}{
+		{"invalid id", "bad", 0, "", nil},
+		{"other hash", "77", 200, item("77", rankedHash(4), 1), nil},
+		{"other id", "77", 200, item("78", rankedHash(0), 1), nil},
+		{"unknown state", "77", 200, item("77", rankedHash(0), 99), nil},
+		{"not proven gone", "77", 200, `{"status":"error","error":{"code":"MAGNET_NOT_FOUND"}}`, nil},
+		{"request allowance", "77", 0, "", debrid.ErrKeepRequestsSpent},
+		{"budget", "77", 0, "", core.ErrBudgetExhausted},
+		{"slot", "77", 0, "", core.ErrWaitingForSlot},
+		{"throttle", "77", 0, "", core.ErrDebridThrottled},
+		{"rate limit", "77", 429, `{"status":"error","error":{"code":"RATE_LIMIT"}}`, debrid.ErrRateLimited},
+		{"unavailable", "77", 503, "", debrid.ErrTransport},
+		{"transport", "77", 0, "", debrid.ErrTransport},
+		{"deadline", "77", 0, "", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, j := execution(t)
+			ctx := leading(t, s)
+			db := dbOf(s.Store)
+			s.Download = func() bool { return false }
+			looked := false
+			rest := scriptedProvider(t, s, j, kind, "ready", new(int))
+			transport := providerTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v4/user" {
+					return rest(r)
+				}
+				if r.URL.Path != "/v4.1/magnet/status" {
+					t.Errorf("unexpected request to %s", r.URL.Path)
+					return nil, io.ErrUnexpectedEOF
+				}
+				code, body := 200, list
+				if r.URL.Query().Get("id") != "" {
+					looked = true
+					if tc.name == "transport" {
+						return nil, io.ErrUnexpectedEOF
+					}
+					code, body = tc.status, tc.body
+				}
+				return &http.Response{Request: r, StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			cfg := config.Debrid{RemoveUncached: true, Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}}
+			svc := debrid.NewService(cfg, debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return executionTime },
+				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}}})
+			t.Cleanup(svc.Close)
+			check(t, svc.SetKeepAdds(true, kind))
+			must(db.ExecContext(ctx, `INSERT INTO debrid_claims(claim_id,provider_id,provider_kind,account_fp,info_hash,install_id,purpose,state,sent_at,item_kind,item_id,remove_state,removed_at,removed_by,remove_confirmed)
+VALUES ('old','one','alldebrid',?,?,?,'trial','acked',1,'torrent',?,'removed',?,'uncached-trial',1)`, svc.KeepCredentials()["one"], rankedHash(0), s.InstallID, tc.id, executionTime.Add(-48*time.Hour).UnixMilli()))
+			s.Inventories, s.AddIn = svc.KeepInventories, svc.KeepAddIn
+			var tried []string
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				tried = append(tried, q.Release.ID)
+				if len(tried) > 1 {
+					return debrid.KeepReceipt{}, debrid.ErrKeepVetoed
+				}
+				if tc.later == debrid.ErrKeepRequestsSpent {
+					ctx = debrid.WithKeepRequests(ctx, 1)
+				} else if tc.status == 0 && tc.later != nil && tc.later != debrid.ErrTransport {
+					// Admit the list, then fail the read by id before it leaves.
+					var reads atomic.Int32
+					ctx = core.WithBackgroundBudget(ctx, func(_ context.Context, resource, _ string, _ int64) error {
+						if resource == "debrid" && reads.Add(1) > 1 {
+							return tc.later
+						}
+						return nil
+					})
+				}
+				receipt, err := svc.AcquireForKeep(ctx, id, q)
+				if tc.later != nil && !errors.Is(err, tc.later) {
+					t.Errorf("lost %v: %v", tc.later, err)
+				}
+				return receipt, err
+			}
+			r := s.NewPass().Run(ctx, j)
+			got := finish(t, s, j, r)
+			if looked != (tc.status != 0 || tc.name == "transport") || strings.Join(tried, ",") != "r000" {
+				t.Fatalf("lookup %t, tried %v: %v", looked, tried, r.Err)
+			}
+			until := keep.HeldUntil(got.Attempts, "r000", rankedHash(0), executionTime)
+			wait := svc.KeepAddIn(ctx, "one", debrid.KeepNeed{})
+			if tc.later != nil {
+				retry := goesAt(t, s, got).Sub(executionTime)
+				if !got.InLine() || got.Reason == keep.ReasonAccountUnreadable || !until.IsZero() || retry <= 0 || retry > time.Minute {
+					t.Errorf("reason %s, in line %t, retry %v, held until %v: %v", got.Reason, got.InLine(), retry, until, r.Err)
+				}
+				return
+			}
+			if wait != 0 || !until.Equal(executionTime.Add(keep.HeldFor)) || got.WaitUntil.After(executionTime) {
+				t.Fatalf("reason %s, account wait %v, held until %v: %v", got.Reason, wait, until, r.Err)
+			}
+			next := s.NewPass().Run(ctx, leaseJob(t, s, got))
+			if next.Release != nil {
+				next.Release()
+			}
+			if strings.Join(tried, ",") != "r000,r001" {
+				t.Errorf("tried %v: %v", tried, next.Err)
 			}
 		})
 	}

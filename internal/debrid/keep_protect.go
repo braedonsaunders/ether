@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -141,7 +142,9 @@ func (a *claimAttempt) keepProtects(ctx context.Context, id string) (bool, error
 //
 // The removal's side: it commits its removing record, then asks the
 // protection, then sends. Whichever of the two commits first is seen by
-// the other's later read, so the item is never both deleted and adopted.
+// the other's later read. A removing record always blocks adoption. Once
+// the delete has finished, allow for a late listing before treating a
+// sighting of the same id as another item (removalCutoff).
 // Both may back off (the protection saw the reference, and Keep saw the
 // record): the removal then settles the item kept, RemovalStarted reads
 // false again, and Keep's next pass may adopt it.
@@ -171,17 +174,35 @@ func (s *Service) TakeUpItem(credentialFP, itemID string) {
 // errRemovalQuery is a RemovalStarted call that cannot name one item.
 var errRemovalQuery = errors.New("debrid: removal record not readable for this item")
 
+// Allow for a late provider list, differences between server clocks and
+// the time an import can take between reading an item and binding it.
+const removalMargin = 30 * time.Minute
+
+// removalCutoff is the earliest completed delete that can still explain
+// a sighting. The callers have no common start time for the account read.
+// Zero removed_at means no delete.
+func (s *Service) removalCutoff() int64 {
+	if s == nil || s.now == nil {
+		return 1
+	}
+	return max(1, s.now().Add(-removalMargin).UnixMilli())
+}
+
 // RemovalStarted reports, from what is committed, that a delete of the
-// item on the account began or finished: a claim naming the item records
-// it (a TorBox queued entry is named by its queue id). An unreadable
+// item on the account is unsettled or finished recently (a TorBox queued
+// entry is named by its queue id). An unreadable
 // answer, an empty account or item, or no database is an error and
 // reports true: Keep then does not adopt.
 func (s *Service) RemovalStarted(ctx context.Context, credentialFP, itemID string) (bool, error) {
+	return s.removalStarted(ctx, credentialFP, itemID, s.removalCutoff())
+}
+
+func (s *Service) removalStarted(ctx context.Context, credentialFP, itemID string, since int64) (bool, error) {
 	if s == nil || s.db == nil || credentialFP == "" || itemID == "" {
 		return true, errRemovalQuery
 	}
 	var n int
-	if err := s.db.QueryRowContext(ctx, removalStartedQuery, removalStartedArgs(credentialFP, itemID)...).Scan(&n); err != nil {
+	if err := s.db.QueryRowContext(ctx, removalStartedQuery, removalStartedArgs(credentialFP, itemID, since)...).Scan(&n); err != nil {
 		return true, err
 	}
 	return n > 0, nil
@@ -199,6 +220,16 @@ func (s *Service) keepRemovalEntries() []*entry {
 // kind that could name the item. Keep's account reads lack a current
 // credential binding, so they cannot prove two configured keys independent.
 func (s *Service) KeepAdoptionRemovalStarted(ctx context.Context, credentialFP, itemID, hash string) (bool, error) {
+	return s.keepRemovalStarted(ctx, credentialFP, itemID, hash, s.removalCutoff())
+}
+
+// KeepFormerRemovalStarted checks a saved route when a version is turned
+// back on. Without a new sighting, even the oldest recorded delete counts.
+func (s *Service) KeepFormerRemovalStarted(ctx context.Context, credentialFP, itemID, hash string) (bool, error) {
+	return s.keepRemovalStarted(ctx, credentialFP, itemID, hash, 1)
+}
+
+func (s *Service) keepRemovalStarted(ctx context.Context, credentialFP, itemID, hash string, since int64) (bool, error) {
 	if s == nil || s.db == nil || credentialFP == "" || itemID == "" {
 		return true, errRemovalQuery
 	}
@@ -220,7 +251,7 @@ func (s *Service) KeepAdoptionRemovalStarted(ctx context.Context, credentialFP, 
 		return true, errRemovalQuery
 	}
 	seen := map[string]bool{credentialFP: true}
-	if started, err := s.RemovalStarted(ctx, credentialFP, itemID); started || err != nil {
+	if started, err := s.removalStarted(ctx, credentialFP, itemID, since); started || err != nil {
 		return started, err
 	}
 	for _, e := range entries {
@@ -229,7 +260,7 @@ func (s *Service) KeepAdoptionRemovalStarted(ctx context.Context, credentialFP, 
 			continue
 		}
 		seen[fp] = true
-		if started, err := s.RemovalStarted(ctx, fp, itemID); started || err != nil {
+		if started, err := s.removalStarted(ctx, fp, itemID, since); started || err != nil {
 			return started, err
 		}
 	}
@@ -256,15 +287,15 @@ const removalQueuedRows = `item_kind='queued' AND item_id=''`
 // TorBox queued entry by its queue id (alt_id). One lookup with the kinds
 // as a list is not always bounded: PostgreSQL, without planner statistics,
 // filters the list after reading every claim of the account.
-var removalStartedQuery = `SELECT CASE WHEN ` + strings.Repeat(`EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id=? AND (remove_state=? OR removed_at>0))
- OR `, len(removalItemKinds)) + `EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND ` + removalQueuedRows + ` AND alt_id=? AND (remove_state=? OR removed_at>0)) THEN 1 ELSE 0 END`
+var removalStartedQuery = `SELECT CASE WHEN ` + strings.Repeat(`EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id=? AND (remove_state=? OR removed_at>=?))
+ OR `, len(removalItemKinds)) + `EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND ` + removalQueuedRows + ` AND alt_id=? AND (remove_state=? OR removed_at>=?)) THEN 1 ELSE 0 END`
 
 var removalItemKinds = []any{"", itemTorrent, itemQueued, itemTransfer, itemStream, itemPlugin}
 
-func removalStartedArgs(credentialFP, itemID string) []any {
+func removalStartedArgs(credentialFP, itemID string, since int64) []any {
 	var args []any
 	for _, kind := range removalItemKinds {
-		args = append(args, credentialFP, kind, itemID, removeStarting)
+		args = append(args, credentialFP, kind, itemID, removeStarting, since)
 	}
-	return append(args, credentialFP, itemID, removeStarting)
+	return append(args, credentialFP, itemID, removeStarting, since)
 }

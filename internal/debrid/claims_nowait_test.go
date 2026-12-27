@@ -179,8 +179,7 @@ func TestClaimQueueFullDelaysNoAdd(t *testing.T) {
 
 // No claims code that an add or a removal runs can block on the writer or
 // the database: no channel wait (a select needs a default), no Wait, no
-// sleep and no database call outside the writer's own goroutine, its
-// shutdown drain, the shadow's logging loop and the startup id file.
+// sleep and no database call outside the exceptions listed below.
 func TestClaimHooksNeverWait(t *testing.T) {
 	exempt := map[string]bool{
 		"(*claimWriter).run":           true, // the writer's goroutine
@@ -193,6 +192,9 @@ func TestClaimHooksNeverWait(t *testing.T) {
 		// Keep work only, never Play, bounded by keepClaimWait
 		// (TestRemovalRuleNeverWaitsOnPlay).
 		"(*claimAttempt).waitKnown": true,
+		// Only a Keep trial, at most one second and cancelled on Play
+		// takeover (TestAllDebridTrialClaimWait).
+		"(*claimScope).adPrior": true,
 		// A deferred removal's own goroutine and the startup cleanup.
 		"(*claimAttempt).markRemoving":  true,
 		"(*Service).finishClaimCleanup": true,

@@ -36,7 +36,8 @@ func recoveryService(t *testing.T, db *sql.DB, answers map[string]lookupAnswer) 
 		return http.StatusInternalServerError, `{}`
 	})
 	cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: testKey, Enabled: true}}}
-	s := NewService(cfg, Options{DB: db, InstallID: claimTestInstall, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	now := func() time.Time { return time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC) }
+	s := NewService(cfg, Options{DB: db, InstallID: claimTestInstall, Now: now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		NewProvider: func(_ config.DebridProvider, o ProviderOptions) (Provider, error) {
 			o.BaseURL, o.HTTPClient = opts.BaseURL, opts.HTTPClient
 			return newRealDebrid(testKey, o), nil
@@ -96,7 +97,7 @@ func TestKeepRemovalRecovery(t *testing.T) {
 		"/torrents/info/5": {503, `{}`},
 	})
 	acct := s.entryByID("rd").accountFP()
-	now := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	now := s.now()
 	var clockMu sync.Mutex
 	clock := func(context.Context) (time.Time, error) {
 		clockMu.Lock()
@@ -780,5 +781,88 @@ func TestKeepClaimRead(t *testing.T) {
 	db.Close()
 	if c, ok, err := s.ReadKeepClaim(t.Context(), "c1", claimTestInstall, "rd", acct, testHash); err == nil || ok || c != (KeepClaim{}) {
 		t.Fatalf("failed read: %+v %v %v", c, ok, err)
+	}
+}
+
+// A completed delete can still be visible in a late listing. Once the account
+// shows the id again after that margin, it can name another life of the item.
+func TestKeepAdoptionAfterRemoval(t *testing.T) {
+	keepWaitForClaims(t)
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	f := newLifecycle(t, config.DebridAllDebrid, "cleanup")
+	s := keepAll(f.service(db, nil))
+	fp := s.KeepCredentials()["account"]
+	r, err := s.AcquireForKeep(ctx, "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
+	flushClaims(t, s.claims)
+	s.cleanups.Wait()
+	flushClaims(t, s.claims)
+	if !errors.Is(err, core.ErrNotCached) || f.removes.Load() != 1 || r.ItemID != "77" {
+		t.Fatalf("trial: %+v, %v, %d deletes", r, err, f.removes.Load())
+	}
+	if state, at, _ := claimRemoveState(t, db, r.ClaimID); state != "removed" || at != f.clock.now().UnixMilli() {
+		t.Fatalf("removal %q at %d", state, at)
+	}
+	for _, tc := range []struct {
+		after   time.Duration
+		blocked bool
+	}{
+		{0, true},
+		{30 * time.Minute, true},
+		{time.Millisecond, false},
+	} {
+		f.clock.add(tc.after)
+		if got, err := s.RemovalStarted(ctx, fp, r.ItemID); err != nil || got != tc.blocked {
+			t.Errorf("single credential after another %v: blocked %t, %v, want %t", tc.after, got, err, tc.blocked)
+		}
+		if got, err := s.KeepAdoptionRemovalStarted(ctx, fp, r.ItemID, testHash); err != nil || got != tc.blocked {
+			t.Errorf("after another %v: blocked %t, %v, want %t", tc.after, got, err, tc.blocked)
+		}
+	}
+}
+
+// The check follows the id (including a queue id), across credentials of
+// the same kind. An intent that has not settled also follows the hash.
+func TestKeepAdoptionRemovalIDs(t *testing.T) {
+	for _, tc := range []struct {
+		kind, itemKind, item, queue string
+	}{
+		{config.DebridAllDebrid, itemTorrent, "77", ""},
+		{config.DebridRealDebrid, itemTorrent, "77", ""},
+		{config.DebridTorBox, itemTorrent, "77", ""},
+		{config.DebridTorBox, itemQueued, "", "77"},
+	} {
+		t.Run(tc.kind+"/"+tc.itemKind, func(t *testing.T) {
+			ctx := t.Context()
+			db := store.OpenTest(t)
+			f := newLifecycle(t, tc.kind, "ready")
+			s := f.serviceAs(db, nil, "account", "elsewhere")
+			credentials := s.KeepCredentials()
+			fp, alias := credentials["account"], credentials["elsewhere"]
+			at := f.clock.now().UnixMilli()
+			checkBlocked := func(id string, want bool) {
+				t.Helper()
+				if got, err := s.KeepAdoptionRemovalStarted(ctx, fp, id, testHash); err != nil || got != want {
+					t.Errorf("id %s: blocked %t, %v, want %t", id, got, err, want)
+				}
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, purpose, state, sent_at, item_kind, item_id, alt_id, remove_state, removed_at)
+VALUES ('old', 'elsewhere', ?, ?, ?, 'trial', 'acked', ?, ?, ?, ?, 'removed', ?)`, tc.kind, alias, testHash, at, tc.itemKind, tc.item, tc.queue, at); err != nil {
+				t.Fatal(err)
+			}
+			checkBlocked("77", true)
+			checkBlocked("78", false)
+			f.clock.add(time.Hour)
+			checkBlocked("78", false)
+			checkBlocked("77", false)
+			if blocked, err := s.KeepFormerRemovalStarted(ctx, fp, "77", testHash); err != nil || !blocked {
+				t.Errorf("former copy: blocked %t, %v", blocked, err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE debrid_claims SET remove_state='removing', removed_at=0 WHERE claim_id='old'`); err != nil {
+				t.Fatal(err)
+			}
+			checkBlocked("77", true)
+			checkBlocked("78", true)
+		})
 	}
 }

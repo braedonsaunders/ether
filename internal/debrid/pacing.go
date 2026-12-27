@@ -85,7 +85,6 @@ type accountPacer struct {
 	adds, other                                     []time.Time
 	keepReads                                       []time.Time         // Real-Debrid, AllDebrid: Keep's other requests (readAt)
 	trialRoom                                       map[*keepTicket]int // places of keepReads held for an add (holdTrialRoom)
-	adIDsFell                                       atomic.Bool         // AllDebrid: see adHeld.made
 	waiting, spacingWaiters, foreground, background int
 	until, lastLimited                              time.Time
 	reportedRecovery                                time.Time

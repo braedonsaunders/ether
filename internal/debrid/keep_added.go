@@ -134,8 +134,13 @@ func (p *allDebrid) addedStatus(ctx context.Context, id, hash string) (st *adMag
 	if !keepSent(ctx) {
 		return p.status(ctx, id)
 	}
+	return p.keepStatus(ctx, id, hash, p.do)
+}
+
+// keepStatus also serves a look on the upload's own admission.
+func (p *allDebrid) keepStatus(ctx context.Context, id, hash string, read func(context.Context, apiRequest) (json.RawMessage, error)) (st *adMagnet, err error) {
 	err = keepAdded(ctx, p, func(ctx context.Context, reply *apiReply) error {
-		r, err := p.keepMagnet(ctx, id, reply)
+		r, err := readKeepMagnet(ctx, id, reply, read)
 		if err != nil {
 			return err
 		}

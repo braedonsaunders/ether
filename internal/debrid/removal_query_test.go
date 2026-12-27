@@ -36,7 +36,6 @@ VALUES (?, 'rd', 'realdebrid', ?, ?, 'i', 'trial', 'acked', ?, ?, 'torrent')`, f
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	query, args := othersCommittedQuery, othersCommittedArgs("fp-x", "c1", itemTorrent, "i5", testHash, 1500)
 	// Without planner statistics (a database nobody analyzed) and with.
 	for _, analyzed := range []bool{false, true} {
 		if analyzed {
@@ -44,18 +43,33 @@ VALUES (?, 'rd', 'realdebrid', ?, ?, 'i', 'trial', 'acked', ?, ?, 'torrent')`, f
 				t.Fatal(err)
 			}
 		}
-		searches := indexSearches(t, db, query, args, "debrid_claims")["debrid_claims"]
-		// The item's search must name its kind as well: an index search
-		// bounded by the account alone reads every claim of the account.
-		var item, hash bool
-		for _, s := range searches {
-			s = strings.ReplaceAll(s, " ", "")
-			item = item || strings.Contains(s, "item_kind=") && strings.Contains(s, "item_id=")
-			hash = hash || strings.Contains(s, "info_hash=")
+		check := func(name, query string, args []any) {
+			t.Helper()
+			searches := indexSearches(t, db, query, args, "debrid_claims")["debrid_claims"]
+			// The item's search must name its kind as well: an index search
+			// bounded by the account alone reads every claim of the account.
+			var item, hash, timed int
+			for _, s := range searches {
+				s = strings.ReplaceAll(s, " ", "")
+				if strings.Contains(s, "item_kind=") && strings.Contains(s, "item_id=") {
+					item++
+				}
+				if strings.Contains(s, "info_hash=") {
+					hash++
+					if strings.Contains(s, "sent_at>") {
+						timed++
+					}
+				}
+			}
+			if item == 0 || hash == 0 || item+hash != len(searches) || timed == 0 {
+				t.Fatalf("%s, analyzed %v: index searches %q, want item and hash lookups, including the time bound", name, analyzed, searches)
+			}
 		}
-		if !item || !hash {
-			t.Fatalf("analyzed %v: index searches %q, want one on the item's kind and id and one on the hash", analyzed, searches)
+		for _, cutoff := range []int64{0, 1000} {
+			query, args := othersCommittedCheck("fp-x", "c1", itemTorrent, "i5", testHash, 1500, "i", cutoff)
+			check(fmt.Sprint("cutoff ", cutoff), query, args)
 		}
+		check("before upload", adPriorQuery, []any{"i", testHash, 1000, claimNoAdd, "fp-x", testHash})
 	}
 }
 
@@ -91,7 +105,7 @@ VALUES (?, 'tb', 'torbox', 'fp-x', ?, 'i', 'trial', 'acked', ?, '', 'queued', ?)
 				t.Fatal(err)
 			}
 		}
-		searches := indexSearches(t, db, removalStartedQuery, removalStartedArgs("fp-x", "i5"), "debrid_claims")["debrid_claims"]
+		searches := indexSearches(t, db, removalStartedQuery, removalStartedArgs("fp-x", "i5", 1000), "debrid_claims")["debrid_claims"]
 		// Every item lookup searches the account, the kind and the id; the
 		// queued entry's lookup searches the account and the queue id on
 		// its partial index, so a long queued history costs nothing.

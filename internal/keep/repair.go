@@ -55,7 +55,7 @@ type RepairEnv struct {
 	// such a pin chooses nothing (resolver.PinBlocked).
 	PinBlocked func(core.RatingKey) bool
 	// RemovalStarted reports whether an item is being removed from its account, or was
-	// (debrid.KeepAdoptionRemovalStarted). It reads the database, so it is not asked in a
+	// (debrid.KeepFormerRemovalStarted). It reads the database, so it is not asked in a
 	// transaction.
 	RemovalStarted func(ctx context.Context, credential, item, hash string) (bool, error)
 }

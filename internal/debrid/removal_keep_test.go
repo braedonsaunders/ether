@@ -1344,7 +1344,7 @@ func TestKeepSeesEveryEligibleDelete(t *testing.T) {
 			hook := func(ctx context.Context, r KeepRemoval) (bool, error) {
 				asked.Add(1)
 				var n int
-				if err := db.QueryRowContext(ctx, removalStartedQuery, removalStartedArgs(r.CredentialFP, r.ItemID)...).Scan(&n); err != nil || n == 0 {
+				if err := db.QueryRowContext(ctx, removalStartedQuery, removalStartedArgs(r.CredentialFP, r.ItemID, 1)...).Scan(&n); err != nil || n == 0 {
 					invisible.Add(1)
 				}
 				return false, nil

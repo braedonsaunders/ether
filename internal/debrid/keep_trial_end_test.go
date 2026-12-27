@@ -463,7 +463,7 @@ func TestKeepTrialOfAnOlderItemStays(t *testing.T) {
 // A trial leaves only while Keep's window has room to see it through, and that
 // stays its own: other readings of the account take none of it.
 func TestKeepTrialNeedsRoom(t *testing.T) {
-	const needs = 2 + 1 // two lists and the one poll of the fixture
+	const needs = 4 + 1 // two lists, two old id lookups and the one poll of the fixture
 	for _, free := range []int{needs + 3, needs, needs - 1} {
 		t.Run(fmt.Sprint(free), func(t *testing.T) {
 			keepWaitForClaims(t)
@@ -605,5 +605,84 @@ func TestKeepTrialIsReadBeforeItGoes(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Keep's second trial got the first one's id. Its cleanup was still due
+// when Ether stopped. The new process has only the claims and the item.
+func TestAllDebridReturnedTrialAtStart(t *testing.T) {
+	for _, tc := range []struct {
+		name, change string
+	}{
+		{"clean", ""},
+		{"kept", "remove_state='kept',removed_at=0"},
+		{"unconfirmed", "remove_confirmed=0"},
+		{"recovered", "removed_by='recovered'"},
+		{"other torrent", "info_hash='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'"},
+		{"another date", ""},
+		{"unanswered add", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keepWaitForClaims(t)
+			trialWaits(t, nil)
+			ctx, db := t.Context(), store.OpenTest(t)
+			f := newLifecycle(t, config.DebridAllDebrid, "cleanup")
+			s := keepAll(f.service(db, nil))
+			s.SetKeepProtected(unprotected)
+			trial := func() KeepReceipt {
+				t.Helper()
+				r, err := s.AcquireForKeep(ctx, "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
+				s.cleanups.Wait()
+				flushClaims(t, s.claims)
+				if !r.Sent || r.ItemID != "77" || r.Proof != proofADFresh {
+					t.Fatalf("%+v: %v", r, err)
+				}
+				return r
+			}
+			old := trial()
+			if f.removes.Load() != 1 {
+				t.Fatal("first trial stayed")
+			}
+			f.clock.add(48 * time.Hour)
+			// A Play takes the account during the second trial's poll.
+			f.onItem.Store(func(context.Context) {
+				p := s.active()[0].api
+				p.mu.Lock()
+				p.foreground++
+				p.mu.Unlock()
+			})
+			second := trial()
+			s.Close()
+			if state, _, _ := claimRemoveState(t, db, second.ClaimID); state != removeDue || f.removes.Load() != 1 {
+				t.Fatalf("second trial before restart: %s, %d deletes", state, f.removes.Load())
+			}
+			f.onItem.Store(func(context.Context) {})
+			if tc.change != "" {
+				if _, err := db.ExecContext(ctx, `UPDATE debrid_claims SET `+tc.change+` WHERE claim_id=?`, old.ClaimID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch tc.name {
+			case "another date":
+				f.magnets.Store("item", lookupAnswer{200, `{"status":"success","data":{"magnets":[{"id":77,"hash":"` + testHash + `","statusCode":1,"uploadDate":1700000100}]}}`})
+			case "unanswered add":
+				if _, err := db.ExecContext(ctx, `INSERT INTO debrid_claims(claim_id,provider_id,provider_kind,account_fp,info_hash,purpose,state,sent_at)
+VALUES ('other','account','alldebrid',?,?,'trial','unclear',?)`, old.CredentialFP, testHash, f.clock.now().Add(-time.Hour).UnixMilli()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.clock.add(time.Second)
+			next := f.service(db, nil)
+			next.SetKeepProtected(unprotected)
+			next.cleanups.Wait()
+			flushClaims(t, next.claims)
+			want, deletes := removeKept, int32(1)
+			if tc.name == "clean" {
+				want, deletes = "removed", 2
+			}
+			if state, _, _ := claimRemoveState(t, db, second.ClaimID); state != want || f.removes.Load() != deletes {
+				t.Errorf("second trial after restart: %s, %d deletes", state, f.removes.Load())
+			}
+		})
 	}
 }

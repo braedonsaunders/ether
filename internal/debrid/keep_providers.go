@@ -194,7 +194,11 @@ func keepADUpload(data json.RawMessage) ([]adMagnet, error) {
 // keepMagnet reads magnet id for Keep: exactly one row, and that magnet's.
 // Play's status takes the first row of any answer.
 func (p *allDebrid) keepMagnet(ctx context.Context, id string, reply *apiReply) (*keepListed[adListed], error) {
-	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: reply, strict: true})
+	return readKeepMagnet(ctx, id, reply, p.do)
+}
+
+func readKeepMagnet(ctx context.Context, id string, reply *apiReply, read func(context.Context, apiRequest) (json.RawMessage, error)) (*keepListed[adListed], error) {
+	data, err := read(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: reply, strict: true})
 	if err != nil {
 		return nil, err
 	}

@@ -62,7 +62,7 @@ func (a *App) initKeep(installID string) {
 		},
 		PinBlocked: func(key core.RatingKey) bool { return a.resolver.PinBlocked(key) },
 		RemovalStarted: func(ctx context.Context, credential, item, hash string) (bool, error) {
-			return a.debrid.KeepAdoptionRemovalStarted(ctx, credential, item, hash)
+			return a.debrid.KeepFormerRemovalStarted(ctx, credential, item, hash)
 		},
 	})
 	if a.keepMirror != nil {

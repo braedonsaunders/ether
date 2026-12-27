@@ -337,6 +337,7 @@ type adHeld struct {
 	hashPresent bool
 	complete    bool   // every row was read, and the list alone says what is absent
 	long        bool   // every row was read, of a list too long for that (Keep only, see made)
+	priorGone   bool   // the provider confirmed the old id missing on this reading
 	top         string // the highest id
 	active      int    // the account's magnets still moving, of any hash
 }
@@ -345,12 +346,10 @@ type adHeld struct {
 // that was there before.
 func (h adHeld) tells() bool { return (h.complete || h.long) && !h.hashPresent }
 
-// made reports whether the upload that followed this reading made item id: no
+// made is the evidence from this reading alone, before checking claims. No
 // row has it, and where the list may have left one out it is above every id
-// there is. AllDebrid counts its ids up. An account where an answer was not above
-// them once goes by that no more (adIDsFell). The date of an item never says that
-// it is new: an upload of a torrent that is there gives the old id and moves its
-// date to now.
+// there is. AllDebrid counts new ids up, but a torrent added again can get
+// its old id back. Its date moves to now either way and proves nothing.
 func (h adHeld) made(id string) bool {
 	return !h.ids[id] && (h.complete || h.long && adIDAbove(id, h.top))
 }
@@ -433,7 +432,7 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 		}
 	}
 	if len(ms) > adListAlone {
-		held.complete, held.long = false, held.complete && keepSent(ctx) && !p.pace.adIDsFell.Load()
+		held.complete, held.long = false, held.complete && keepSent(ctx)
 	}
 	if held.live == "" && (reply.status != http.StatusOK || keepSent(ctx) && (!listed || unread)) {
 		// Keep adds nothing on a miss it cannot be sure of; Play may.
@@ -448,7 +447,7 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 // upload observes the account only after admitting the upload. Its read
 // uses the normal read allowance without competing for a second concurrent
 // slot. An older observation gets one refresh on the same upload slot.
-func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, canRemove bool) (data json.RawMessage, held adHeld, baseline time.Time, fresh bool, err error) {
+func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, canRemove bool, prior adPrior) (data json.RawMessage, held adHeld, baseline time.Time, fresh bool, err error) {
 	defer scrubProviderError(ctx, &err, p.key)
 	var sent bool
 	add.dispatched = &sent
@@ -467,6 +466,9 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 		read := func(ctx context.Context, r apiRequest) (json.RawMessage, error) {
 			return p.readOnAdmission(ctx, add, r)
 		}
+		heldError := func(now time.Time) error {
+			return &core.SourceCooldownError{Account: config.DebridAllDebrid, Until: now.Add(answerHoldTTL), Cause: errKeepHeld}
+		}
 		for range 2 {
 			baseline = p.opts.Now()
 			var readErr error
@@ -483,6 +485,35 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 				// Keep adds nothing that could take one of the rest.
 				return nil, keepDownloadUntil("alldebrid", p.opts.Now().Add(time.Minute))
 			}
+			// A long list can omit a magnet put back by hand. Look for the
+			// old id on this same slot. The look spends the list's remaining
+			// freshness and a refresh repeats both reads.
+			if prior.removed && held.long && !held.hashPresent {
+				if !keepAddressable(p, prior.id) || !reKeepNumericID.MatchString(prior.id) {
+					return nil, heldError(p.opts.Now())
+				}
+				item, err := p.keepStatus(ctx, prior.id, hash, read)
+				switch {
+				case errors.Is(err, errKeepItemGone):
+					held.priorGone = true
+				case err != nil:
+					// A failed request can be retried. An inconclusive
+					// answer about this id holds only this release.
+					switch KeepPreSendOf(err) {
+					case KeepPreSendLater, KeepPreSendWait:
+						return nil, err
+					}
+					return nil, heldError(p.opts.Now())
+				case item.StatusCode > adStatusReady:
+					held.hashPresent = true
+				default:
+					held.live, held.ready = prior.id, item.StatusCode == adStatusReady
+					return nil, nil
+				}
+			}
+			if prior.removed && held.hashPresent {
+				return nil, heldError(p.opts.Now())
+			}
 			if !canRemove || !held.tells() || adBaselineFresh(baseline, p.opts.Now()) {
 				break
 			}
@@ -490,7 +521,7 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 		keepUnprovenBy(ctx, func() error {
 			switch now := p.opts.Now(); {
 			case held.hashPresent: // by a failed item, which the answer may name
-				return &core.SourceCooldownError{Account: config.DebridAllDebrid, Until: now.Add(answerHoldTTL), Cause: errKeepHeld}
+				return heldError(now)
 			case !held.tells() || !adBaselineFresh(baseline, now):
 				return errKeepUnproven
 			}
@@ -653,7 +684,16 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		if t := keepTicketOf(ctx); t != nil {
 			defer p.pace.dropTrialRoom(t)
 		}
-		data, held, baselineAt, fresh, err := p.upload(att.bind(ctx), add, req.InfoHash, req.CachedOnly && req.RemoveUncached)
+		// Read the claims before the fresh list and upload, never between
+		// the answer and recording the claim.
+		var prior adPrior
+		if keepSent(ctx) && req.CachedOnly && req.RemoveUncached {
+			prior, err = req.claims.adPrior(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		data, held, baselineAt, fresh, err := p.upload(att.bind(ctx), add, req.InfoHash, req.CachedOnly && req.RemoveUncached, prior)
 		id, ready = held.live, held.ready
 		keepAddRejected(ctx, err)
 		if errors.Is(err, errDuplicateTorrent) {
@@ -692,12 +732,17 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			receipt := ms[0]
 			id, ready = receipt.ID.String(), receipt.Ready != nil && *receipt.Ready
 			added = !slices.Contains(held.failed, id)
-			made := held.made(id) && !(keepSent(ctx) && p.pace.keepKnown().met(id))
+			made := held.made(id)
+			if keepSent(ctx) {
+				switch {
+				case prior.id == id:
+					made = prior.removed && (held.complete || held.priorGone) && !held.hashPresent && !held.ids[id]
+				case p.pace.keepKnown().met(id):
+					made = false
+				}
+			}
 			if !made && (keepSent(ctx) || !held.complete) { // it was there, or may have been
 				baselineAt = time.Time{}
-			}
-			if held.long && !held.ids[id] && !adIDAbove(id, held.top) {
-				p.pace.adIDsFell.Store(true)
 			}
 			answer := adClaimAnswer(id, added, baselineAt, held.failed)
 			freshProof = added && req.CachedOnly && fresh && made && len(ms) == 1 && reKeepNumericID.MatchString(id) &&

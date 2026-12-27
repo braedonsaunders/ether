@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // Kept shows wait while a live server does not know them: one of an older
@@ -364,5 +365,56 @@ func TestKeepEpisodeNumbers(t *testing.T) {
 	}
 	if got, err := a.episodeNumbers(ctx, show); err != nil || got[first] != (core.EpisodeNumber{Season: 1, Episode: 1}) || got[second] != (core.EpisodeNumber{Season: 2, Episode: 1}) || title.Season != 2 {
 		t.Fatalf("in the show's order %v, the title says %d, %v", got, title.Season, err)
+	}
+}
+
+// A version that was off has only a saved route. A completed removal still
+// counts for that route after it stops counting against a new sighting.
+func TestKeepFormerVersionAfterRemoval(t *testing.T) {
+	a := newKeptApp(t)
+	ctx, st := t.Context(), a.keepRunner.Store
+	a.debrid.UpdateConfig(config.Debrid{Providers: []config.DebridProvider{{ID: "p", Kind: config.DebridAllDebrid, Enabled: true, APIKey: "test-key-123"}}})
+	fp := a.debrid.KeepCredentials()["p"]
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(st.RememberAccount(ctx, "p", fp, "a", func() bool { return true }))
+	k := a.keep(a.film(41, ""), "Film")
+	b, err := st.Bindings(ctx, k.ID)
+	check(err)
+	h, err := st.Hold(ctx, b[0].HoldID)
+	check(err)
+	check(st.PutRoute(ctx, keep.Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: h.ContentKey, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: keep.Selection{All: true}}))
+	if !b[0].Verify(ctx, a.vault, vault.Key(h.VaultKey)) {
+		t.Fatal("missing file proof")
+	}
+	check(st.Bind(ctx, b[0]))
+	both := []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "other", Profile: "HD"}}
+	set := func(want []keep.Version) {
+		t.Helper()
+		check(keep.Service{Store: st}.SetVersions(ctx, keep.Principal{Owner: true, ID: 1}, k.TitleKey, want, nil))
+	}
+	set(both)
+	for _, removed := range []bool{false, true} {
+		set(both[1:])
+		if removed {
+			_, err := a.db.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, purpose, state, sent_at, item_kind, item_id, remove_state, removed_at)
+VALUES ('old', 'p', 'alldebrid', ?, ?, 'trial', 'acked', 1, 'torrent', ?, 'removed', 2)`, fp, h.ContentKey, h.ContentKey)
+			check(err)
+			blocked, err := a.debrid.KeepAdoptionRemovalStarted(ctx, fp, h.ContentKey, h.ContentKey)
+			check(err)
+			if blocked {
+				t.Fatal("removal still within the margin")
+			}
+		}
+		set(both)
+		b, err := st.Bindings(ctx, k.ID)
+		check(err)
+		if len(b) != 1 || (b[0].HoldID != 0) == removed {
+			t.Fatalf("removed %t: bindings %+v", removed, b)
+		}
 	}
 }
