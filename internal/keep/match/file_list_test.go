@@ -580,3 +580,44 @@ func TestUnlistedItemFromBefore(t *testing.T) {
 		}
 	})
 }
+
+// A Real-Debrid archive spends the release as soon as the item finishes,
+// whether the add sees it or the next reading does.
+func TestRealDebridArchiveEndsAdd(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("late %v, picked %v", late, picked), func(t *testing.T) {
+				account := &ownAccount{answer: "normal"}
+				if late {
+					account.after = "downloading"
+				}
+				o := newOwnRunOn(t, account, providerTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/torrents/info/77" && account.statuses[0] == "downloaded" {
+						body := fmt.Sprintf(`{"id":"77","hash":"%s","status":"downloaded","files":[{"id":1,"path":"/%s","bytes":1000000000,"selected":1},{"id":2,"path":"/Signal.S01E03.mkv","bytes":1000000000,"selected":1}],"links":["https://rd.example/archive"]}`, rankedHash(0), member)
+						return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+					}
+					return account.RoundTrip(r)
+				}), 2)
+				account.files[rankedHash(0)] = []string{member, "Signal.S01E03.mkv"}
+				if picked {
+					o.j.Reason, o.j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
+				}
+				o.step(t, false)
+				if late {
+					if len(o.open(t)) != 1 {
+						t.Fatal("no pending add")
+					}
+					account.statuses[0], account.after = "downloaded", ""
+				}
+				o.drive(t, time.Hour)
+				want, status := []string{rankedHash(0), rankedHash(1)}, keep.JobDone
+				if picked {
+					want, status = want[:1], keep.JobFailed
+				}
+				if o.j.Status != status || !slices.Equal(account.sends, want) || len(account.removed) != 0 || len(o.open(t)) != 0 || !keep.Spent(o.j.Attempts, "r000", rankedHash(0)) {
+					t.Fatalf("sent %v, removed %v, status %s, open %v", account.sends, account.removed, o.j.Status, o.open(t))
+				}
+			})
+		}
+	}
+}

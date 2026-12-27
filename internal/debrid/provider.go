@@ -87,9 +87,8 @@ var (
 	// torrent cached.
 	errItemEnded error = itemEndedError{}
 	// errProviderZipped is a torrent that the provider only holds collapsed
-	// into a single server-side zip archive instead of its individual files.
-	// Another provider may still hold the unzipped files.
-	errProviderZipped = fmt.Errorf("debrid: provider holds torrent only as a single zip archive: %w", core.ErrNotCached)
+	// into a single archive. Another provider may serve individual files.
+	errProviderZipped = fmt.Errorf("debrid: provider holds torrent only as a single archive: %w", core.ErrNotCached)
 	// ErrNoProvider means no debrid provider is enabled.
 	ErrNoProvider = errors.New("debrid: no debrid provider is enabled")
 	// ErrUnsupported is an operation a provider does not offer.

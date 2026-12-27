@@ -939,6 +939,8 @@ func TestKeepCopyFacts(t *testing.T) {
 		// Play takes no file of such a list, yet one odd id says nothing about
 		// the bound file: it is not lost by it.
 		{"an extra's id spelled otherwise", tb, []file{one, two, extra("3.0", "Extra.mkv", false)}, nil, "unknown unknown"},
+		{"no links", rd, []file{one}, replace("/torrents/info/7", `"https://rd.example/0"`, ""), none},
+		{"two links for three", rd, []file{one, two, extra("3", "Extra.mkv", false)}, replace("/torrents/info/7", `"https://rd.example/0",`, ""), none},
 		{"one archive", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0",`, ""), "lacks lacks"},
 		{"one link for both", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0"`, `"https://rd.example/1"`), "lacks lacks"},
 		{"a link it cannot read", rd, []file{one, two}, replace("/torrents/info/7", `"https://rd.example/0"`, "null"), none},

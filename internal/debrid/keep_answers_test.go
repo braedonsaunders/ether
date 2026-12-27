@@ -126,6 +126,8 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		each("files", video, func(files string) string { return done(files, `["a"]`) }, KeepPending, KeepPending)
 		each("links", `"x"`, func(links string) string { return done("["+video+","+second+"]", links) }, KeepPending) // two files never share one link
 		add("one file without an id", done(`[`+video+`,{"path":"/Other.mkv","bytes":9,"selected":1}]`, `["a","b"]`), KeepPending)
+		add("archive", done("["+video+","+second+"]", `["a"]`), KeepFailed)
+		with(206, "partial archive still uncertain", done("["+video+","+second+"]", `["a"]`), KeepUncertain)
 		add("one link for two files", done("["+video+","+second+"]", `["a","a"]`), KeepPending)
 		add("no file selected", done(`[{"id":1,"path":"/Film.mkv","bytes":9}]`, "[]"), KeepPending)
 		add("no video", done(`[{"id":1,"path":"/Film.txt","bytes":9,"selected":1}]`, `["a"]`), KeepFailed)
@@ -383,7 +385,7 @@ func TestKeepAnswers(t *testing.T) {
 					if r.ItemFailed != failed {
 						t.Errorf("the item failed there: %v, want %v: %v", r.ItemFailed, failed, err)
 					}
-					if tc.want != KeepFailed && f.removes.Load() != 0 {
+					if (tc.want != KeepFailed || tc.name == "archive") && f.removes.Load() != 0 {
 						t.Errorf("%d deletes", f.removes.Load())
 					}
 				})

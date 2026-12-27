@@ -658,8 +658,11 @@ func keepWholeFiles(ctx context.Context, p Provider, hash, id string) ([]File, e
 	if IsKeepUnnamed(err) {
 		err = ErrFilesIncomplete
 	}
-	if (err == nil || errors.Is(err, ErrFilesIncomplete)) && !whole.complete() {
+	if (err == nil || errors.Is(err, ErrFilesIncomplete) || errors.Is(err, errProviderZipped)) && !whole.complete() {
 		return nil, ErrListIncomplete
+	}
+	if errors.Is(err, errProviderZipped) {
+		return nil, errKeepNoFile
 	}
 	if err != nil {
 		return nil, err
@@ -685,7 +688,7 @@ const (
 func keepCopyFacts(ctx context.Context, p Provider, hash, id string, bound []KeepFile) ([]KeepCopyFact, error) {
 	ctx, whole := withKeepWhole(ctx)
 	files, err := keepFileList(ctx, p, hash, id)
-	unusable := errors.Is(err, errKeepUnusable)
+	unusable := errors.Is(err, errKeepUnusable) || errors.Is(err, errProviderZipped)
 	if err != nil && !unusable {
 		return nil, err
 	}
@@ -852,7 +855,7 @@ func keepFinished(hash, want string, state ObservedState) error {
 
 // ErrFilesIncomplete: whole answers about an item that has finished name no
 // usable file list: they do not name the item, or name no file, one without a
-// name, fewer links than files selected, one archive, or what cannot be read as
+// name, an incomplete set of links, or what cannot be read as
 // a list (null). It says nothing of the files, so they are asked for again.
 // Everything else, an answer in part (withKeepWhole), a refusal or an error, is a
 // read that failed: ErrListIncomplete, or its own error.

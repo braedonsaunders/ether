@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strings"
 )
 
 // keepRows is the one decoder of the arrays Keep reads: items, files, folder
@@ -117,8 +118,7 @@ func keepRDFiles(files, links json.RawMessage) ([]File, error) {
 	return out, nil
 }
 
-// errKeepUnusable: the answer was read whole, and its selected files have no
-// link each: the item was made as one archive. No file of it can be opened.
+// Extra or repeated links leave no one-to-one mapping for a kept copy.
 var errKeepUnusable = fmt.Errorf("debrid: the item has no link for each of its files: %w", ErrFilesIncomplete)
 
 func keepRDFileRows(raw json.RawMessage) ([]rdFile, error) {
@@ -138,22 +138,35 @@ func keepRDLinked(files, links json.RawMessage) ([]rdFile, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	n, seen := 0, map[string]bool{}
-	for _, l := range linked {
-		seen[l] = true
+	n, archive := rdLinkStatus(rows, linked)
+	if archive {
+		return rows, linked, errProviderZipped
 	}
-	for _, f := range rows {
-		if f.Selected == 1 {
-			n++
-		}
-	}
-	if n == 0 {
+	if n == 0 || n > len(linked) {
 		return nil, nil, ErrFilesIncomplete
 	}
-	if n != len(linked) || n != len(seen) {
+	if n < len(linked) {
 		return nil, nil, errKeepUnusable
 	}
+	seen := make(map[string]bool, len(linked))
+	for _, l := range linked {
+		if seen[l] {
+			return nil, nil, errKeepUnusable
+		}
+		seen[l] = true
+	}
 	return rows, linked, nil
+}
+
+// rdLinkStatus counts a downloaded item's selected files. A single link
+// for several files serves an archive, whatever their extensions.
+func rdLinkStatus(rows []rdFile, links []string) (selected int, archive bool) {
+	for _, f := range rows {
+		if f.Selected == 1 {
+			selected++
+		}
+	}
+	return selected, selected > 1 && len(links) == 1 && strings.TrimSpace(links[0]) != ""
 }
 
 // keepFileRows is keepRows for the files of an item. A whole list with no

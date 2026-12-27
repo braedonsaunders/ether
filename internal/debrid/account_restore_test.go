@@ -1617,6 +1617,8 @@ var restoredTorrents = []struct {
 	{"books", "Books", []string{"a.epub", "b.pdf", "read me.txt"}, "1,2"},
 	{"pictures", "Pictures", []string{"a.jpg", "b.png", "c.jpeg", "about.txt"}, "1,2,3"},
 	{"program", "Program", []string{"data.bin", "setup.exe", "run.bat", "readme.txt"}, "1"},
+	{"mpeg sample first", "Film", []string{"Sample/film-sample.mpeg", "data.bin"}, "1"},
+	{"mpeg sample beside content", "Film", []string{"data.bin", "Sample/film-sample.mpeg", "other.bin"}, "1,3"},
 	{"no main video but samples", "Film.2011.1080p", []string{"Sample/film-sample.mkv", "Sample/film-sample-2.mkv", "Film.nfo"}, "1,2"},
 	{"disc folder", "Film.2011.COMPLETE.BLURAY", []string{"BDMV/STREAM/00000.m2ts", "BDMV/index.bdmv", "BDMV/MovieObject.bdmv", "BDMV/PLAYLIST/00000.mpls", "BDMV/CLIPINF/00000.clpi",
 		"BDMV/BDJO/00000.bdjo", "BDMV/JAR/00000.jar", "BDMV/META/DL/cover.jpg", "CERTIFICATE/id.bdmv", "Film.nfo", "player.exe", "BDMV/JAR/setup.exe", "JAR/Film/BDMV/tools/player.exe"}, "1,2,3,4,5,6,7,8,9"},

@@ -23,9 +23,9 @@ import (
 // stored before the request leaves, so a run after a crash knows of it.
 //
 // With a main video an item is selected as Keep selects it. Without one,
-// Real-Debrid is asked for every file that is content (restoredFiles), and may
-// then deliver some of them as one archive; AllDebrid and TorBox always hold
-// the whole torrent.
+// Real-Debrid is asked for the content files it can take together
+// (restoredFiles). It may deliver them as one archive. AllDebrid and
+// TorBox always hold the whole torrent.
 
 // RestoreOutcome is what one row of a restore came to.
 type RestoreOutcome string
@@ -1064,8 +1064,8 @@ func restoresAccount(ctx context.Context, a *claimAttempt) bool {
 }
 
 // restoredFiles is what a restore asks Real-Debrid for: with a main video what
-// Keep selects, and otherwise every file but those that are no content. chosen
-// is the main video, or the first of them. errRestoreNoFiles: there is none.
+// Keep selects, and otherwise the first content file and all the content
+// that can accompany it. errRestoreNoFiles: there is none.
 // Of a list that is not complete nobody can say.
 func restoredFiles(files []File, choose func([]File) (File, error)) (chosen File, ids string, err error) {
 	if chosen, err = choose(files); err == nil {
@@ -1081,6 +1081,8 @@ func restoredFiles(files []File, choose func([]File) (File, error)) (chosen File
 		}
 		if len(content) == 0 {
 			chosen = f
+		} else if !rdTogether(chosen, f) {
+			continue
 		}
 		content = append(content, f.ID)
 	}

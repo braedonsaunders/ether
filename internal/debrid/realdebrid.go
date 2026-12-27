@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -780,8 +781,14 @@ func rdMediaClass(p string) string {
 	}
 }
 
-// rdSelection lists the files to select: the chosen one and every other
-// sibling file of the same media class in the torrent. Real-Debrid serves a
+// Real-Debrid can pack a selection containing an .mpeg into one RAR.
+// Keep the wanted file, but never pair an .mpeg with another file.
+func rdTogether(chosen, sibling File) bool {
+	return !strings.EqualFold(path.Ext(chosen.Path), ".mpeg") && !strings.EqualFold(path.Ext(sibling.Path), ".mpeg")
+}
+
+// rdSelection lists the files to select: the chosen one and its
+// compatible siblings of the same media class. Real-Debrid serves a
 // torrent instantly only for a file set it already holds, and Torrentio, DMM
 // and other debrid apps select every file of a pack, so a cached season pack
 // (#262), album, ebook pack, or comic pack is held as the whole pack and
@@ -793,7 +800,7 @@ func rdSelection(files []File, chosen File) string {
 		return chosen.ID
 	}
 	for _, f := range files {
-		if f.ID == chosen.ID || f.Size <= 0 {
+		if f.ID == chosen.ID || f.Size <= 0 || !rdTogether(chosen, f) {
 			continue
 		}
 		if class == "video" {
@@ -956,8 +963,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	if providerCredentialEcho(p.key, id) {
 		return nil, errProviderCredentialEcho
 	}
+	ready, archive := false, false
 	defer func() {
-		if err == nil {
+		// Even an archive we just added makes a cached list miss stale.
+		if err == nil || added && archive {
 			p.list.remember(req.InfoHash, id)
 		}
 	}()
@@ -970,8 +979,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		removed = req.cleanupAdded(ctx, reason, added, id, p.Remove)
 		return removed
 	}
-	ready := false
 	defer func() {
+		if archive {
+			return // a finished item, with no answer to store
+		}
 		if added && !ready && acquireCancelled(ctx, err) {
 			err = req.finishCancelledTrial(ctx, err, id, true, cleanup)
 			return
@@ -1102,19 +1113,20 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		// The item is wanted, not a file of it: its links do not matter.
 		return &Acquired{TorrentID: id, File: chosen, Added: added}, nil
 	}
-	files := rdFiles(info)
-	selectedCount := 0
-	for _, f := range files {
-		if f.selected {
-			selectedCount++
+	selected, archive := rdLinkStatus(info.Files, info.Links)
+	if archive {
+		if keepSent(ctx) {
+			return nil, errNoVideo
 		}
+		return nil, errProviderZipped
 	}
-	if selectedCount == 0 || selectedCount != len(info.Links) {
+	if selected == 0 || selected != len(info.Links) {
 		if !added {
 			p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: id}, p.opts.Now())
 		}
 		return nil, fmt.Errorf("real-debrid: invalid selected-file links: %w", ErrTransport)
 	}
+	files := rdFiles(info)
 	current := answerFiles(files)
 	if len(req.rememberedFiles) != 0 && !slices.Equal(req.rememberedFiles, current) {
 		p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerCached, torrentID: id, files: current}, p.opts.Now())
@@ -1159,6 +1171,9 @@ func (p *realDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 		}
 		if info.Status != "downloaded" {
 			return DirectLink{}, fmt.Errorf("real-debrid: torrent is %s: %w", info.Status, ErrGone)
+		}
+		if _, archive := rdLinkStatus(info.Files, info.Links); archive {
+			return DirectLink{}, errProviderZipped
 		}
 		if link = rdLinkFor(info, h.FileID); link == "" {
 			return DirectLink{}, ErrGone

@@ -16,6 +16,7 @@ func TestResumeKeepSelection(t *testing.T) {
 		name string
 		want []string
 	}{
+		{"mpeg sibling", []string{"77:2"}}, {"mpeg wanted", []string{"77:2"}},
 		{"own", []string{"77:2,1"}}, {"denied pack", []string{"77:2,1", "77:2"}}, {"one left", []string{"77:2"}}, {"put back", []string{"77:2,1"}}, {"put back, not said", nil},
 		{"play", nil}, {"finished", nil}, {"downloading", nil}, {"missing", nil}, {"off", nil}, {"closed", nil}, {"foreign", nil}, {"other account", nil}, {"other hash", nil},
 		{"other item", nil}, {"other lane", nil}, {"partial", nil}, {"reconciled", nil},
@@ -35,6 +36,10 @@ func TestResumeKeepSelection(t *testing.T) {
 			lane, proof, origin := "keep-add", "strong", "created"
 			n := 0
 			switch tc.name {
+			case "mpeg sibling":
+				a.files[0].Path = "/Show.S01E01.mpeg"
+			case "mpeg wanted":
+				a.files[1].Path = "/Show.S01E02.mpeg"
 			case "finished", "downloading":
 				if tc.name == "downloading" {
 					a.after = "downloading"

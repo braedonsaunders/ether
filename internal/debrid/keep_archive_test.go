@@ -131,7 +131,7 @@ func TestFilesIncomplete(t *testing.T) {
 		{newRealDebrid(testKey, opts), `"files":[{"id":1,"path":"/Film.mkv","bytes":99,"selected":1}],"links":["l"]`, map[string]string{
 			"no file":             `"files":[],"links":[]`,
 			"no file selected":    `"files":[{"id":1,"path":"/Film.mkv","bytes":99,"selected":0}],"links":[]`,
-			"a link short":        `"files":[{"id":1,"path":"/Film.mkv","bytes":99,"selected":1},{"id":2,"path":"/a.srt","bytes":9,"selected":1}],"links":["l"]`,
+			"a link short":        `"files":[{"id":1,"path":"/Film.mkv","bytes":99,"selected":1},{"id":2,"path":"/a.srt","bytes":9,"selected":1},{"id":3,"path":"/b.srt","bytes":9,"selected":1}],"links":["l","m"]`,
 			"a file with no name": `"files":[{"id":1,"path":"","bytes":99,"selected":1}],"links":["l"]`,
 		}},
 		{newAllDebrid(testKey, opts), `{"id":7,"files":[{"n":"Film.mkv","s":99,"l":"x"}]}`, map[string]string{

@@ -116,6 +116,11 @@ func (p *realDebrid) addedInfo(ctx context.Context, id, hash string) (info *rdIn
 				break
 			}
 			info.Files, info.Links, err = keepRDLinked(r.Row.Files, r.Row.Links)
+			if errors.Is(err, errProviderZipped) {
+				// Let Acquire see that the item finished before refusing
+				// the archive, so it never tries to remove it as a trial.
+				return nil
+			}
 			err = keepNotListed(err)
 		}
 		return err

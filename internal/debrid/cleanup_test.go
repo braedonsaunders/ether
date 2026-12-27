@@ -1446,6 +1446,7 @@ func TestCleanupFilesUnusable(t *testing.T) {
 			want  CleanupResult
 		}{
 			{"two files", list(kind, 2, "a.mkv"), CleanupResult{Outcome: CleanupRemoved}},
+			{"archive still skipped", map[string]string{config.DebridRealDebrid: strings.Replace(list(kind, 2, "a.mkv"), `,"https://p.invalid/2"`, "", 1)}[kind], CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
 			{"more than are read", list(kind, keepListMax+1, "a.mkv"), CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
 			{"a file without a link", map[string]string{config.DebridAllDebrid: `[{"n":"a.mkv","s":5,"l":"https://p.invalid/1"},{"n":"b.mkv","s":5}]`}[kind], CleanupResult{Outcome: CleanupSkipped, Reasons: []CleanupReason{CleanupFiles}}},
 			{"two files with one id", map[string]string{
