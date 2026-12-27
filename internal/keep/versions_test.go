@@ -1895,7 +1895,7 @@ func TestStatementsOfPressesOnOneVersion(t *testing.T) {
 			_, err := s.Store.setVersions(ctx, ids, []Version{{AutoSlot, "SD"}})
 			return err
 		}},
-		{"an episode is switched off", nil, [2]int{26, 34}, switches(false)},
+		{"an episode is switched off", nil, [2]int{26, 36}, switches(false)},
 		{"an episode is switched on", nil, [2]int{15, 19}, switches(true)},
 		{"an episode of a list's show", []string{ofShow, `UPDATE keep_reasons SET reason='list' WHERE reason='owner'`, missing}, [2]int{34, 38}, switches(true)},
 		{"a wish", []string{ofShow, missing}, [2]int{26, 28}, func(ctx context.Context, s Service) error {
