@@ -295,3 +295,71 @@ func TestMeasuredHardwareOvercommitProjectsSpeedForEveryActiveRoute(t *testing.T
 		t.Fatalf("fourth route at 1.4x existing speed admitted, error = %v", err)
 	}
 }
+
+func TestMeasuredHardwareOvercommitPausedRouteRequiresFullProjectedSpeed(t *testing.T) {
+	gate := &hardwareCapacity{}
+	log := slog.New(slog.DiscardHandler)
+	device := "/dev/dri/renderD128"
+	key := encodeSpeedKey{device: device, encoder: "h264_vaapi", inputCodec: "hevc", inputWidth: 3840, inputHeight: 2160, width: 1920, height: 1080}
+	var active []*hardwareReservation
+	for i := range 2 {
+		res, err := gate.acquire(t.Context(), Command{
+			Args:          []string{"-c:v", "h264_vaapi", "-vaapi_device", device},
+			hardwareLoad:  hardwareLoad{width: 1920, height: 1080, speedKey: key, speedKnown: true},
+			hardwareOwner: hardwareOwner{manager: &Manager{}, session: string(rune('a' + i))},
+		}, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		active = append(active, res)
+		gate.mu.Lock()
+		res.speedMeasured, res.speed, res.speedAt = true, 3.0, time.Now()
+		if i == 0 {
+			res.paused = true
+		}
+		gate.mu.Unlock()
+	}
+	defer func() {
+		for _, res := range active {
+			res.release()
+		}
+	}()
+	candidate := Command{
+		Args: []string{"-c:v", "h264_vaapi", "-vaapi_device", device},
+		hardwareLoad: hardwareLoad{width: 3840, height: 2160, tenBit: true, speedKey: key, speedKnown: true,
+			speedSample: true, speed: 4.0, speedAt: time.Now()},
+		hardwareTry: true, hardwareOvercommit: true,
+	}
+	if _, err := gate.acquire(t.Context(), candidate, log); !errors.Is(err, errHardwareCapacity) {
+		t.Fatalf("paused route at 3x admitted despite 3.9x projected floor, error = %v", err)
+	}
+}
+
+func TestMeasuredHardwareOvercommitExcludesHeldOwnSlot(t *testing.T) {
+	gate := &hardwareCapacity{}
+	log := slog.New(slog.DiscardHandler)
+	device := "/dev/dri/renderD128"
+	owner := hardwareOwner{manager: &Manager{}, session: "same-session"}
+	active, err := gate.acquire(t.Context(), Command{
+		Args:         []string{"-c:v", "h264_vaapi", "-vaapi_device", device},
+		hardwareLoad: hardwareLoad{width: 3840, height: 2160, tenBit: true}, hardwareOwner: owner,
+	}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.release()
+	gate.mu.Lock()
+	usage := active.state.usage(active.key)
+	gate.mu.Unlock()
+	if usage.activeSlots != 0 {
+		t.Fatalf("held own slot counted as %d existing active routes", usage.activeSlots)
+	}
+	replacement, err := gate.acquire(t.Context(), Command{
+		Args:         []string{"-c:v", "h264_vaapi", "-vaapi_device", device},
+		hardwareLoad: hardwareLoad{width: 1920, height: 1080}, hardwareOwner: owner,
+	}, log)
+	if err != nil {
+		t.Fatalf("same-session replacement was double-counted against its held slot: %v", err)
+	}
+	replacement.release()
+}

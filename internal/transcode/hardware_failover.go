@@ -183,6 +183,11 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 	}
 	var hybrid *runSpec
 	var hybridDevice *hardwareState
+	type measuredCandidate struct {
+		state *hardwareState
+		spec  runSpec
+	}
+	var measured *measuredCandidate
 	var skipped []string
 	var softwareReason core.SoftwareEncodeReason
 	noteReason := func(reason core.SoftwareEncodeReason) {
@@ -252,6 +257,7 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 		cmd := Command{Args: []string{"-c:v", encoder}, hardwareDevice: spec.Accel.Device, hardwareLoad: load, hardwareOwner: spec.hardwareOwner, hardwareReservation: spec.hardwareReservation}
 		cmd.hardwareLoad = m.measuredHardwareLoad(spec, cmd)
 		cmd.hardwareOvercommit = cmd.hardwareLoad.speedSample
+		spec.hardwareOvercommit = cmd.hardwareOvercommit
 		// Check encode capacity once so multi-GPU hosts still prefer an
 		// uncontended device before falling back to overcommitting a busy one.
 		runner, guarded := m.runner.(hardwareRunner)
@@ -285,6 +291,7 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 		cmd.Args = append(plan.inputArgs, "-filter_complex", plan.graph, "-c:v", encoder)
 		cmd.hardwareLoad = m.measuredHardwareLoad(spec, cmd)
 		cmd.hardwareOvercommit = cmd.hardwareLoad.speedSample
+		spec.hardwareOvercommit = cmd.hardwareOvercommit
 		if guarded {
 			gateDenial = runner.gate.denial(cmd, runner.log)
 		}
@@ -341,6 +348,17 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 			if gateDenial == nil {
 				gateDenial = runner.gate.denial(cmd, runner.log)
 			}
+			if gateDenial == nil && cmd.hardwareOvercommit {
+				static := cmd
+				static.hardwareOvercommit = false
+				if denial := runner.gate.denial(static, nil); denial != nil && errors.Is(denial.cause, errHardwareCapacity) {
+					if measured == nil && (allow == nil || allow(spec, cmd)) {
+						measured = &measuredCandidate{state: st, spec: spec}
+					}
+					skip(st, "using measured capacity only after checking normal-capacity devices")
+					continue
+				}
+			}
 			if gateDenial != nil {
 				if contended != nil {
 					*contended = *contended || gateDenial.cause != errHardwareCoolingDown
@@ -370,6 +388,9 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 	}
 	if hybrid != nil {
 		return hybridDevice, *hybrid
+	}
+	if measured != nil {
+		return measured.state, measured.spec
 	}
 	spec := original
 	spec.Accel = core.HWAccel{Name: AccelNone}

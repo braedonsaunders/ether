@@ -146,9 +146,11 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	if r.paused {
 		// Keep the last exact-workload measurement while paused. It remains
 		// subject to the normal three-minute freshness limit.
+		r.speedReservation.setPaused(true)
 		*sample = encodeSpeedSampler{}
 		return
 	}
+	r.speedReservation.setPaused(false)
 	if r.inputWait != nil && r.inputWait.EncoderInputWaitingForData() {
 		// A boolean observation cannot establish how much of the window was
 		// spent waiting. Drop it even if FFmpeg has sent no new progress.

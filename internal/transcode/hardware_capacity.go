@@ -197,6 +197,7 @@ type hardwareUsage struct {
 	otherUHDDecode         bool
 	measuredFast           bool
 	activeSlots            int
+	paused                 bool
 }
 
 func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
@@ -206,6 +207,9 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 	}
 	active := make(map[hardwareSlotKey][]*hardwareReservation)
 	for slot, claims := range s.slots {
+		if slot == key {
+			continue
+		}
 		for claim := range claims {
 			if !claim.brief {
 				active[slot] = append(active[slot], claim)
@@ -215,6 +219,17 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 	usage.activeSlots = len(active)
 	projectedMinimum := ladderAdmissionSpeed * float64(usage.activeSlots+1) / max(1, float64(usage.activeSlots))
 	for slot, claims := range s.slots {
+		if slot == key {
+			continue
+		}
+		for claim := range claims {
+			usage.paused = usage.paused || !claim.brief && claim.paused
+		}
+	}
+	if usage.paused {
+		projectedMinimum = ladderAdmissionSpeed * float64(usage.activeSlots+1)
+	}
+	for slot, claims := range s.slots {
 		var weight int
 		var decode bool
 		brief := true
@@ -222,7 +237,7 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 			brief = brief && claim.brief
 			weight = max(weight, claim.weight)
 			decode = decode || claim.uhdDecode
-			if !claim.brief && (!claim.speedKeyKnown || !claim.speedMeasured || claim.speed < projectedMinimum || math.IsNaN(claim.speed) || math.IsInf(claim.speed, 0) || time.Since(claim.speedAt) > hardwareSpeedFreshness) {
+			if slot != key && !claim.brief && (!claim.speedKeyKnown || !claim.speedMeasured || claim.speed < projectedMinimum || math.IsNaN(claim.speed) || math.IsInf(claim.speed, 0) || time.Since(claim.speedAt) > hardwareSpeedFreshness) {
 				usage.measuredFast = false
 			}
 		}
@@ -302,6 +317,7 @@ type hardwareReservation struct {
 	speedMeasured bool
 	speed         float64
 	speedAt       time.Time
+	paused        bool
 }
 
 func (c Command) hardwareSlot(device string) hardwareSlotKey {
@@ -345,7 +361,7 @@ func (g *hardwareCapacity) denial(c Command, log *slog.Logger) *hardwareDenial {
 	st := g.devices[device]
 	key := c.hardwareSlot(device)
 	usage := st.usage(key)
-	err := usage.refusal(budget, weight, c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args))
+	err := usage.refusalFor(budget, weight, c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args), c.hardwareOvercommit, c.hardwareLoad)
 	if st != nil && time.Now().Before(st.until) {
 		err = errHardwareCoolingDown
 	}
@@ -490,6 +506,15 @@ func (r *hardwareReservation) clearSpeed() {
 	r.speedMeasured = false
 	r.speed = 0
 	r.speedAt = time.Time{}
+	r.gate.mu.Unlock()
+}
+
+func (r *hardwareReservation) setPaused(paused bool) {
+	if r == nil {
+		return
+	}
+	r.gate.mu.Lock()
+	r.paused = paused
 	r.gate.mu.Unlock()
 }
 

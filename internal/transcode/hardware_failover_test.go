@@ -2,8 +2,10 @@ package transcode
 
 import (
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lru"
 )
 
 func TestSelectRunHardwareFailover(t *testing.T) {
@@ -67,5 +69,49 @@ func TestSelectRunHardwareFailover(t *testing.T) {
 				t.Fatalf("selected %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPickRunHardwareRequiresMeasuredOvercommitAndPrefersNormalCapacity(t *testing.T) {
+	decode := fakeDecodeCapabilities{allow: func(core.HWAccel, *core.StreamInfo) bool { return true }}
+	qsv := &hardwareState{hw: core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}, feat: features{decode: decode}}
+	nvenc := &hardwareState{hw: core.HWAccel{Name: AccelNVENC, Encoders: []string{"h264_nvenc"}}, feat: features{decode: decode}}
+	qsv.alternatives = []*hardwareState{nvenc}
+	gate := &hardwareCapacity{}
+	blocker, err := gate.acquire(t.Context(), Command{Args: []string{"-c:v", "h264_qsv"}, hardwareLoad: hardwareLoad{width: 3840, height: 2160, tenBit: true}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.release()
+	blocker.speedKeyKnown, blocker.speedMeasured = true, true
+	blocker.speed = 3
+	blocker.speedAt = time.Now()
+	m := &Manager{runner: hardwareRunner{gate: gate}}
+	spec := runSpec{Info: core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 3840, Height: 2160}}}, Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", MaxHeight: 1080}}
+	selectDevice := func() runSpec {
+		_, picked := m.selectRunHardware(qsv, spec, nil, "pick", func(*runSpec, *hardwareState) {})
+		return picked
+	}
+	if got := selectDevice(); got.Accel.Name != AccelNVENC {
+		t.Fatalf("full route without sample selected %q, want normal-capacity NVENC", got.Accel.Name)
+	}
+	m.hardwareSpeeds = lru.New(lru.Options[encodeSpeedKey, encodeSpeedSample]{MaxEntries: 16})
+	for _, hw := range []*hardwareState{qsv} {
+		candidate := spec
+		candidate.Accel, candidate.Features = hw.hw, hw.feat
+		candidate.waitDecode = candidate.Decision.ToneMap || candidate.waitsForStartupAVCDecode()
+		plan := planVideo(candidate, candidate.Info.Video())
+		cmd := Command{Args: append(plan.inputArgs, "-filter_complex", plan.graph, "-c:v", "h264_qsv"), hardwareDevice: hw.hw.Device, hardwareLoad: candidate.hardwareLoad()}
+		key := m.encodeSpeedKey(candidate, cmd, nil)
+		key.otherGPU = 0
+		m.hardwareSpeeds.Add(key, encodeSpeedSample{at: time.Now(), speed: 3})
+	}
+	qsv.alternatives = []*hardwareState{nvenc}
+	if got := selectDevice(); got.Accel.Name != AccelNVENC {
+		t.Fatalf("normal-capacity device lost to measured overcommit: selected %q, want NVENC", got.Accel.Name)
+	}
+	qsv.alternatives = nil
+	if got := selectDevice(); got.Accel.Name != AccelQSV || !got.hardwareOvercommit {
+		t.Fatalf("full route with valid samples selected %q (overcommit=%v), want QSV measured fallback", got.Accel.Name, got.hardwareOvercommit)
 	}
 }
