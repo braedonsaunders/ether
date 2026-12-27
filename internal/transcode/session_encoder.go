@@ -1604,14 +1604,18 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		start := func() (Process, error) {
 			curSpec := spec
 			initCheck := hardwareInitCheckFor(args)
-			return startHardwareCommand(launchCtx, s.m.runner, Command{Path: runHW.ffmpeg, Args: args, Dir: runDir, Stdout: stdout,
+			command := Command{Path: runHW.ffmpeg, Args: args, Dir: runDir, Stdout: stdout,
 				hardwareOwner: curSpec.hardwareOwner, hardwareReservation: curSpec.hardwareReservation, hardwareLoad: curSpec.hardwareLoad(), hardwareDevice: curSpec.Accel.Device, hardwareTry: true, hardwareOvercommit: curSpec.hardwareOvercommit, hardwareWait: &hardwareWait,
 				hardwareRejectedParameters: func() bool {
 					stderr.Flush()
 					diagnostics := r.stderr.String()
 					return initCheck.vaapiMapFailed(diagnostics) || skipHardwareCooldown(curSpec, diagnostics)
 				},
-				Stderr: curSpec.Features.vaapiVulkan.watch(args, stderr), Background: !s.liveInput && !curSpec.Decision.EncodesVideo(s.info)})
+				Stderr: curSpec.Features.vaapiVulkan.watch(args, stderr), Background: !s.liveInput && !curSpec.Decision.EncodesVideo(s.info)}
+			if !curSpec.LiveInput && !curSpec.ArchiveInput && !curSpec.FastStart && !r.rtx {
+				command.hardwareLoad = s.m.measuredHardwareLoad(curSpec, command)
+			}
+			return startHardwareCommand(launchCtx, s.m.runner, command)
 		}
 		launchAttempted = true
 		proc, err = start()

@@ -358,6 +358,7 @@ type Manager struct {
 	openingSpeeds           openingSpeeds
 	encodeSpeedsMu          sync.Mutex
 	encodeSpeeds            *lru.Cache[encodeSpeedKey, encodeSpeedSample]
+	hardwareSpeeds          *lru.Cache[encodeSpeedKey, encodeSpeedSample]
 	state                   atomic.Pointer[hardwareState]
 	detecting               atomic.Bool
 	hwDetect                *hwDetectWorker

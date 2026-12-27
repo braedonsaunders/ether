@@ -103,6 +103,32 @@ func (m *Manager) measuredEncodeSpeed(spec runSpec, cmd Command) float64 {
 	return sample.speed
 }
 
+func (m *Manager) measuredHardwareLoad(spec runSpec, cmd Command) hardwareLoad {
+	load := cmd.hardwareLoad
+	key := m.encodeSpeedKey(spec, cmd, cmd.hardwareReservation)
+	if key == (encodeSpeedKey{}) {
+		return load
+	}
+	// Admission uses a same-workload sample independent of the GPU load at
+	// measurement time. Active reservations report their current speed below.
+	key.otherGPU = 0
+	load.speedKey = key
+	load.speedKnown = true
+	m.encodeSpeedsMu.Lock()
+	var sample encodeSpeedSample
+	var ok bool
+	if m.hardwareSpeeds != nil {
+		sample, ok = m.hardwareSpeeds.Get(key)
+	}
+	m.encodeSpeedsMu.Unlock()
+	if ok && time.Since(sample.at) <= hardwareSpeedFreshness {
+		load.speed = sample.speed
+		load.speedAt = sample.at
+		load.speedSample = true
+	}
+	return load
+}
+
 type encodeSpeedSample struct {
 	at    time.Time
 	speed float64
@@ -113,6 +139,7 @@ type encodeSpeedSample struct {
 func (s *Session) observeEncodeSpeedLocked(r *run) {
 	sample := &r.speedSampler
 	if r.speedCommand.Args == nil || r.paused || r.stopped || r.finished || s.cur != r {
+		r.speedReservation.clearSpeed()
 		*sample = encodeSpeedSampler{}
 		return
 	}
@@ -120,6 +147,7 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 		// A boolean observation cannot establish how much of the window was
 		// spent waiting. Drop it even if FFmpeg has sent no new progress.
 		r.speedInputWaiting = true
+		r.speedReservation.clearSpeed()
 		*sample = encodeSpeedSampler{}
 		return
 	}
@@ -134,6 +162,9 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	p := r.progress
 	r.progressMu.Unlock()
 	if p.Ended || p.Updated.Sub(r.started) < speedSampleWindow || now.Sub(p.Updated) > 2*speedSampleWindow {
+		if p.Ended || now.Sub(p.Updated) > 2*speedSampleWindow {
+			r.speedReservation.clearSpeed()
+		}
 		*sample = encodeSpeedSampler{}
 		return
 	}
@@ -160,9 +191,15 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	}
 	sample.baseline = p
 	if speed < 0 || math.IsNaN(speed) || math.IsInf(speed, 0) || elapsed > 3*speedSampleWindow {
+		r.speedReservation.clearSpeed()
 		sample.slow = 0
 		sample.ladderSlow = 0
 		return
+	}
+	if r.speedReservation != nil {
+		hardwareKey := key
+		hardwareKey.otherGPU = 0
+		r.speedReservation.observeSpeed(hardwareKey, speed, p.Updated)
 	}
 
 	if speed < ladderWithdrawalSpeed {
@@ -212,6 +249,12 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	if speed >= 1 || sample.slow >= 2 {
 		m.encodeSpeeds.Add(key, encodeSpeedSample{at: p.Updated, speed: speed})
 	}
+	hardwareKey := key
+	hardwareKey.otherGPU = 0
+	if m.hardwareSpeeds == nil {
+		m.hardwareSpeeds = lru.New(lru.Options[encodeSpeedKey, encodeSpeedSample]{MaxEntries: 512})
+	}
+	m.hardwareSpeeds.Add(hardwareKey, encodeSpeedSample{at: p.Updated, speed: speed})
 	m.encodeSpeedsMu.Unlock()
 
 	next, height := r.next(), nextEncodeHeight(key.height)

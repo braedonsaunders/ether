@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	hardwareQueueWait = 2 * time.Second
-	hardwareCooldown  = 15 * time.Second
+	hardwareQueueWait      = 2 * time.Second
+	hardwareCooldown       = 15 * time.Second
+	hardwareSpeedFreshness = 3 * speedSampleWindow
 	// Units are half a 1080p 8-bit encode. A UHD 8-bit encode occupies
 	// the integrated budget and Main10 uses twice the units per pixel.
 	integratedEncodeBudget = 8
@@ -39,7 +40,11 @@ type hardwareLoad struct {
 	amdUHDDecode  bool
 	// Speed is an isolated, measured real-time multiple for this route. It
 	// can tighten the ceiling but cannot prove higher concurrent throughput.
-	speed float64
+	speed       float64
+	speedKey    encodeSpeedKey
+	speedKnown  bool
+	speedSample bool
+	speedAt     time.Time
 }
 
 func (s runSpec) hardwareLoad() hardwareLoad {
@@ -190,10 +195,11 @@ type hardwareUsage struct {
 	ownWeight, otherWeight int
 	briefWeight            int // the part of otherWeight that is free in a moment
 	otherUHDDecode         bool
+	measuredFast           bool
 }
 
 func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
-	var usage hardwareUsage
+	usage := hardwareUsage{measuredFast: true}
 	if s == nil {
 		return usage
 	}
@@ -205,6 +211,9 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 			brief = brief && claim.brief
 			weight = max(weight, claim.weight)
 			decode = decode || claim.uhdDecode
+			if !claim.brief && (!claim.speedMeasured || claim.speed < ladderAdmissionSpeed || math.IsNaN(claim.speed) || math.IsInf(claim.speed, 0) || time.Since(claim.speedAt) > hardwareSpeedFreshness) {
+				usage.measuredFast = false
+			}
 		}
 		if slot == key {
 			usage.ownSlots++
@@ -222,15 +231,18 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 }
 
 func (u hardwareUsage) refusal(budget, weight int, uhdDecode bool) error {
-	return u.refusalFor(budget, weight, uhdDecode, false)
+	return u.refusalFor(budget, weight, uhdDecode, false, hardwareLoad{})
 }
 
-func (u hardwareUsage) refusalFor(budget, weight int, uhdDecode, overcommit bool) error {
+func (u hardwareUsage) refusalFor(budget, weight int, uhdDecode, overcommit bool, load hardwareLoad) error {
 	if uhdDecode && u.otherUHDDecode {
 		return errVAAPIUHDDecodeBusy
 	}
-	if !overcommit && u.otherWeight+max(u.ownWeight, weight) > budget {
-		return errHardwareCapacity
+	if u.otherWeight+max(u.ownWeight, weight) > budget {
+		candidateFast := load.speedSample && load.speed >= ladderAdmissionSpeed && time.Since(load.speedAt) <= hardwareSpeedFreshness
+		if !overcommit || !candidateFast || !u.measuredFast || weight > budget {
+			return errHardwareCapacity
+		}
 	}
 	return nil
 }
@@ -259,17 +271,22 @@ type hardwareCapacity struct {
 var hostHardwareCapacity hardwareCapacity
 
 type hardwareReservation struct {
-	gate      *hardwareCapacity
-	state     *hardwareDeviceState
-	device    string
-	key       hardwareSlotKey
-	weight    int
-	uhdDecode bool
-	brief     bool // a check or a title card, over in a moment
-	log       *slog.Logger
-	borrowed  int  // processes using this claim
-	released  bool // the session gave up its claim
-	route     hardwareRoute
+	gate          *hardwareCapacity
+	state         *hardwareDeviceState
+	device        string
+	key           hardwareSlotKey
+	weight        int
+	uhdDecode     bool
+	brief         bool // a check or a title card, over in a moment
+	log           *slog.Logger
+	borrowed      int  // processes using this claim
+	released      bool // the session gave up its claim
+	route         hardwareRoute
+	speedKey      encodeSpeedKey
+	speedKeyKnown bool
+	speedMeasured bool
+	speed         float64
+	speedAt       time.Time
 }
 
 func (c Command) hardwareSlot(device string) hardwareSlotKey {
@@ -372,12 +389,13 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 		usage := state.usage(key)
 		// Concurrent UHD VA-API inputs from different viewers can hang VCN
 		// even when their downscaled outputs fit the encode budget.
-		refusal := usage.refusalFor(budget, weight, uhdDecode, c.hardwareOvercommit)
-		if cooling > 0 && c.hardwareTry && !c.hardwareOvercommit {
+		refusal := usage.refusalFor(budget, weight, uhdDecode, c.hardwareOvercommit, c.hardwareLoad)
+		if cooling > 0 && c.hardwareTry {
 			refusal = errHardwareCoolingDown
 		}
-		if (cooling <= 0 || c.hardwareOvercommit) && refusal == nil {
-			res := &hardwareReservation{gate: g, state: state, device: device, key: key, weight: weight, uhdDecode: uhdDecode, brief: c.hardwareBrief || c.hardwareProbe, log: log}
+		if cooling <= 0 && refusal == nil {
+			res := &hardwareReservation{gate: g, state: state, device: device, key: key, weight: weight, uhdDecode: uhdDecode, brief: c.hardwareBrief || c.hardwareProbe, log: log,
+				speedKey: c.hardwareLoad.speedKey, speedKeyKnown: c.hardwareLoad.speedKnown}
 			if key.owner.session == "" {
 				res.key = hardwareSlotKey{standalone: res}
 			}
@@ -436,6 +454,30 @@ func (r *hardwareReservation) coolDown() {
 	r.log.Warn("Graphics processor paused after a conversion failed", "device", r.device, "retryAfter", hardwareCooldown)
 }
 
+func (r *hardwareReservation) observeSpeed(key encodeSpeedKey, speed float64, at time.Time) {
+	if r == nil {
+		return
+	}
+	r.gate.mu.Lock()
+	if !r.released && r.speedKeyKnown && r.speedKey == key {
+		r.speedMeasured = true
+		r.speed = speed
+		r.speedAt = at
+	}
+	r.gate.mu.Unlock()
+}
+
+func (r *hardwareReservation) clearSpeed() {
+	if r == nil {
+		return
+	}
+	r.gate.mu.Lock()
+	r.speedMeasured = false
+	r.speed = 0
+	r.speedAt = time.Time{}
+	r.gate.mu.Unlock()
+}
+
 func (r *hardwareReservation) leaveBehind(gone <-chan struct{}) {
 	r.gate.mu.Lock()
 	r.state.left = gone
@@ -460,13 +502,13 @@ func (r *hardwareReservation) release() {
 }
 
 func (r *hardwareReservation) refusalLocked(c Command, device string, budget, weight int, usage hardwareUsage) error {
-	if !c.hardwareOvercommit && time.Now().Before(r.state.until) {
+	if time.Now().Before(r.state.until) {
 		return errHardwareCoolingDown
 	}
 	if r.device != device || r.released || (r.borrowed != 0 && r.key.owner.session == "") {
 		return errHardwareCapacity
 	}
-	return usage.refusalFor(budget, weight, c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args), c.hardwareOvercommit)
+	return usage.refusalFor(budget, weight, c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args), c.hardwareOvercommit, c.hardwareLoad)
 }
 
 func (r *hardwareReservation) borrow(c Command) error {
