@@ -20,7 +20,10 @@ func init() {
 
 const (
 	slowLiveDecodeReason = "Live video decoding could not keep up"
-	slowLiveDecodeTTL    = 7 * 24 * time.Hour
+	// Keep the cooldown short so a transient host or GC stall cannot lock a
+	// capable GPU onto the CPU for a week when software decode keeps up and
+	// never triggers a hardware re-trial.
+	slowLiveDecodeTTL = 15 * time.Minute
 )
 
 type liveDecodeSpeedKey struct {

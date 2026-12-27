@@ -686,33 +686,52 @@ func TestSteadyBroadcastHoldsAfterSustainedStarvation(t *testing.T) {
 
 func TestSteadySlowVideoRequiresSustainedDecodeDeficit(t *testing.T) {
 	start := time.Unix(1000, 0)
+	step := 500 * time.Millisecond
+	total := slowDecodeWindow * slowDecodeConsecutiveWindows
 	for _, tc := range []struct {
-		name     string
-		decode   int
-		upstream int
-		reserve  time.Duration
-		refill   bool
-		slow     bool
+		name      string
+		decode    int
+		upstream  int
+		reserve   time.Duration
+		refill    bool
+		transient bool
+		slow      bool
 	}{
 		{name: "ordinary reserve pacing", decode: 96, upstream: 100, reserve: time.Second},
 		{name: "provider is slow", decode: 90, upstream: 90},
 		{name: "decoder queue refills", decode: 90, upstream: 100, refill: true},
+		{name: "transient single slow window", decode: 90, upstream: 100, reserve: time.Second, transient: true},
 		{name: "decoder falls behind live edge", decode: 90, upstream: 100, slow: true},
 		{name: "decoder falls behind with reserve", decode: 90, upstream: 90, reserve: time.Second, slow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := UpstreamHealth{Kind: "ts", LiveSocket: true, ReserveDepth: tc.reserve, PaceAhead: 2 * time.Second}
 			d := &providerBroadcastDecoder{frame: time.Second / 100, inputHealth: func() UpstreamHealth { return h }}
-			for elapsed := time.Duration(0); elapsed <= slowDecodeWindow; elapsed += 500 * time.Millisecond {
-				d.decodedPairs.Store(int64(elapsed) * int64(tc.decode) / int64(time.Second))
-				h.EdgePTS = int64(elapsed) * int64(tc.upstream) * tsClockHz / (100 * int64(time.Second))
+			end := total
+			if tc.transient {
+				end = slowDecodeWindow * (slowDecodeConsecutiveWindows + 1)
+			}
+			var decodedAccum, upstreamAccum int64
+			for elapsed := time.Duration(0); elapsed <= end; elapsed += step {
+				if elapsed > 0 {
+					rate := tc.decode
+					// Window 2 recovers to 100%, resetting the slow-window streak
+					// even though windows 1, 3, and 4 are all slow.
+					if tc.transient && elapsed > slowDecodeWindow && elapsed <= 2*slowDecodeWindow {
+						rate = 100
+					}
+					decodedAccum += int64(step) * int64(rate) / int64(time.Second)
+					upstreamAccum += int64(step) * int64(tc.upstream) / int64(time.Second)
+				}
+				d.decodedPairs.Store(decodedAccum)
+				h.EdgePTS = upstreamAccum * tsClockHz / 100
 				var decodedAhead time.Duration
-				if tc.refill && elapsed == slowDecodeWindow/2 {
+				if tc.refill && elapsed > 0 && elapsed%slowDecodeWindow == slowDecodeWindow/2 {
 					decodedAhead = 250 * time.Millisecond
 				}
 				d.observeDecodeRate(start.Add(elapsed), decodedAhead)
-				if elapsed < slowDecodeWindow && d.slowVideo.Load() != 0 {
-					t.Fatal("requested CPU recovery before the measurement window elapsed")
+				if elapsed < total && d.slowVideo.Load() != 0 {
+					t.Fatalf("requested CPU recovery early at %v before %d consecutive slow windows", elapsed, slowDecodeConsecutiveWindows)
 				}
 			}
 			if got := d.slowVideo.Load() != 0; got != tc.slow {

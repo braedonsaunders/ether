@@ -1010,6 +1010,7 @@ type providerBroadcastDecoder struct {
 	decodeWindowPairs  int64
 	decodeWindowHealth UpstreamHealth
 	decodeSlowReported bool
+	decodeSlowStreak   int
 	decodeSampleEpoch  uint64
 	decodeWindowThick  bool
 }

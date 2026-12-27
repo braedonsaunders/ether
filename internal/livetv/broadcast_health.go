@@ -143,7 +143,10 @@ func (p *providerBroadcastPlanner) refillInput() {
 	}
 }
 
-const slowDecodeWindow = 3 * time.Second
+const (
+	slowDecodeWindow             = 3 * time.Second
+	slowDecodeConsecutiveWindows = 3
+)
 
 // observeDecodeRate measures complete A/V pairs on the output clock. A slow
 // window only counts if the decoded queue stayed thin and upstream had media
@@ -157,6 +160,7 @@ func (d *providerBroadcastDecoder) observeDecodeRate(now time.Time, decodedAhead
 		d.decodeSampleEpoch = epoch
 		d.decodeWindowAt = time.Time{}
 		d.decodeSlowReported = false
+		d.decodeSlowStreak = 0
 		d.decodeWindowThick = false
 	}
 	if d.decodeSlowReported {
@@ -169,11 +173,13 @@ func (d *providerBroadcastDecoder) observeDecodeRate(now time.Time, decodedAhead
 	}
 	if now.Sub(d.decodeSampleAt) > time.Second {
 		d.decodeWindowAt = time.Time{}
+		d.decodeSlowStreak = 0
 	}
 	d.decodeSampleAt = now
 	h := d.inputHealth()
 	if h.Stalled || h.Failed || !(h.Kind == "ts" && h.LiveSocket || h.Kind == "hls" && h.Connected) {
 		d.decodeWindowAt = time.Time{}
+		d.decodeSlowStreak = 0
 		return
 	}
 	pairs := d.decodedPairs.Load()
@@ -186,16 +192,25 @@ func (d *providerBroadcastDecoder) observeDecodeRate(now time.Time, decodedAhead
 		}
 		decoded := time.Duration(pairs-d.decodeWindowPairs) * d.frame
 		// Allow ordinary scheduling jitter and the reserve pacer's 0.965x
-		// rate. A decoder sustaining 0.9x falls below this threshold.
+		// rate. Require consecutive slow windows so a transient host or GC
+		// stall never pushes a healthy GPU decoder onto the CPU.
 		switch {
 		case decoded >= elapsed*94/100:
+			d.decodeSlowStreak = 0
 			if trial, ok := d.currentDecoder().(interface{ ConfirmLiveVideoRate() }); ok && d.decodeEpoch.Load() == epoch {
 				trial.ConfirmLiveVideoRate()
 			}
 		case decoded > 0 && !d.decodeWindowThick && enoughDecodeInput(d.decodeWindowHealth, h, elapsed):
-			d.decodeSlowReported = true
-			d.slowVideo.Store(epoch + 1)
+			d.decodeSlowStreak++
+			if d.decodeSlowStreak >= slowDecodeConsecutiveWindows {
+				d.decodeSlowReported = true
+				d.slowVideo.Store(epoch + 1)
+			}
+		default:
+			d.decodeSlowStreak = 0
 		}
+	} else if !d.decodeWindowAt.IsZero() {
+		d.decodeSlowStreak = 0
 	}
 	d.decodeWindowAt, d.decodeWindowPairs, d.decodeWindowHealth = now, pairs, h
 	d.decodeWindowThick = thick
