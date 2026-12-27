@@ -138,8 +138,14 @@ type encodeSpeedSample struct {
 // The cumulative speed includes startup and any time spent paused for the player.
 func (s *Session) observeEncodeSpeedLocked(r *run) {
 	sample := &r.speedSampler
-	if r.speedCommand.Args == nil || r.paused || r.stopped || r.finished || s.cur != r {
+	if r.speedCommand.Args == nil || r.stopped || r.finished || s.cur != r {
 		r.speedReservation.clearSpeed()
+		*sample = encodeSpeedSampler{}
+		return
+	}
+	if r.paused {
+		// Keep the last exact-workload measurement while paused. It remains
+		// subject to the normal three-minute freshness limit.
 		*sample = encodeSpeedSampler{}
 		return
 	}

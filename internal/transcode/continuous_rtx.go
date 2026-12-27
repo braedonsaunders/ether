@@ -585,32 +585,9 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 		err = errors.New("transcode: no graphics card can encode this picture")
 	}
 	var afterBrief time.Time
-	type overcommitCandidate struct {
-		state *hardwareState
-		accel core.HWAccel
-		enc   string
-	}
-	var overcommit *overcommitCandidate
 	for i, candidate := range candidates {
 		if i == wait {
 			afterBrief = time.Now().Add(hardwareQueueWait)
-		}
-		if candidate == emptyHardwareState && overcommit != nil {
-			accel = overcommit.accel
-			enc = overcommit.enc
-			hardware = true
-			args := e.m.continuousEncodeArgsAtFor(overcommit.state, e.req, sockets, e.store.url(), startSeq, tsOffsetTick, accel)
-			cmd := Command{Path: hw.ffmpeg, Args: args, Dir: e.workDir(), Stdout: e.stream,
-				hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: accel.Device, hardwareTry: true, hardwareOvercommit: true}
-			p, err = e.m.startContinuousCommand(e.ctx, cmd, false, sockets, nil, e.speedObserver)
-			if err == nil || e.ctx.Err() != nil {
-				break
-			}
-			if !errors.Is(err, errHardwareCapacity) {
-				e.m.log.Warn("continuous hardware encoder could not start", "session", e.req.SessionID, "hwaccel", accel.Name, "encoder", enc, "err", err)
-				e.gpuFailover.rejectFor(e.m, accel, "live graphics processor could not start")
-			}
-			overcommit = nil
 		}
 		accel = candidate.hw
 		enc, hardware = videoEncoder(e.req.Decision.VideoCodec, accel, hw.feat)
@@ -632,11 +609,7 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 		if err == nil || !hardware || e.ctx.Err() != nil {
 			break
 		}
-		if errors.Is(err, errHardwareCapacity) && !errors.Is(err, errVAAPIUHDDecodeBusy) {
-			if overcommit == nil {
-				overcommit = &overcommitCandidate{state: runHW, accel: accel, enc: enc}
-			}
-		} else if !errors.Is(err, errHardwareCapacity) {
+		if !errors.Is(err, errHardwareCapacity) {
 			e.m.log.Warn("continuous hardware encoder could not start", "session", e.req.SessionID, "hwaccel", accel.Name, "encoder", enc, "err", err)
 			e.gpuFailover.rejectFor(e.m, accel, "live graphics processor could not start")
 		}

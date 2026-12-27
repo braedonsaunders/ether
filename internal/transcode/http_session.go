@@ -772,7 +772,8 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cmd := Command{Path: hw.ffmpeg, Args: args, Stdout: pw, Stderr: spec.Features.vaapiVulkan.watch(args, stderrLines)}
 			// Progressive encodes use normal priority. The output pipe
 			// backpressures them when the client has enough media.
-			cmd.hardwareLoad, cmd.hardwareDevice, cmd.hardwareTry, cmd.hardwareOvercommit = spec.hardwareLoad(), spec.Accel.Device, true, spec.hardwareOvercommit
+			cmd.hardwareLoad, cmd.hardwareDevice, cmd.hardwareTry = s.m.measuredHardwareLoad(spec, cmd), spec.Accel.Device, true
+			cmd.hardwareOvercommit = cmd.hardwareLoad.speedSample
 			cmd.hardwareOwner = hardwareOwner{s.m, s.id}
 			cmd.hardwareRejectedParameters = func() bool {
 				stderrLines.Flush()
@@ -796,14 +797,6 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		proc, err := start(spec)
 		for range 2 {
-			if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
-				!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
-				!spec.hardwareOvercommit && len(root.devices()) == 1 &&
-				spec.usesHardwarePipeline() && r.Context().Err() == nil {
-				spec.hardwareOvercommit = true
-				proc, err = start(spec)
-				continue
-			}
 			if errors.Is(err, errVAAPIUHDDecodeBusy) && !spec.SoftwareDecode {
 				s.log.Info("Using software decode while the UHD decoder is busy")
 				spec.SoftwareDecode = true

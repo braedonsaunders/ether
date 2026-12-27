@@ -183,8 +183,6 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 	}
 	var hybrid *runSpec
 	var hybridDevice *hardwareState
-	var overcommit *runSpec
-	var overcommitDevice *hardwareState
 	var skipped []string
 	var softwareReason core.SoftwareEncodeReason
 	noteReason := func(reason core.SoftwareEncodeReason) {
@@ -252,15 +250,24 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 		}
 		load := spec.hardwareLoad()
 		cmd := Command{Args: []string{"-c:v", encoder}, hardwareDevice: spec.Accel.Device, hardwareLoad: load, hardwareOwner: spec.hardwareOwner, hardwareReservation: spec.hardwareReservation}
+		cmd.hardwareLoad = m.measuredHardwareLoad(spec, cmd)
+		cmd.hardwareOvercommit = cmd.hardwareLoad.speedSample
 		// Check encode capacity once so multi-GPU hosts still prefer an
 		// uncontended device before falling back to overcommitting a busy one.
 		runner, guarded := m.runner.(hardwareRunner)
 		var gateDenial *hardwareDenial
+		capacityRefusedBeforeProbe := false
 		if guarded {
 			gateDenial = runner.gate.denial(cmd, runner.log)
+			if gateDenial != nil && errors.Is(gateDenial.cause, errHardwareCapacity) && !cmd.hardwareLoad.speedSample {
+				// Avoid source-specific decoder probes when a measured overcommit
+				// cannot help, but still let continuation selection try a smaller
+				// output that fits the static capacity budget.
+				capacityRefusedBeforeProbe = true
+			}
 		}
 		alternate := st != root || len(failed) != 0
-		if alternate && !spec.SoftwareDecode && !spec.startupAVCHybrid() {
+		if alternate && !capacityRefusedBeforeProbe && !spec.SoftwareDecode && !spec.startupAVCHybrid() {
 			if cache, ok := spec.Features.decode.(*decodeProbeCache); ok {
 				cache.supportsWithin(spec.Accel, spec.Info.Video(), 300*time.Millisecond)
 			}
@@ -276,6 +283,11 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 		spec.waitDecode = spec.Decision.ToneMap || spec.waitsForStartupAVCDecode()
 		plan := planVideo(spec, spec.Info.Video())
 		cmd.Args = append(plan.inputArgs, "-filter_complex", plan.graph, "-c:v", encoder)
+		cmd.hardwareLoad = m.measuredHardwareLoad(spec, cmd)
+		cmd.hardwareOvercommit = cmd.hardwareLoad.speedSample
+		if guarded {
+			gateDenial = runner.gate.denial(cmd, runner.log)
+		}
 		decodeBusy := false
 		if guarded && load.amdUHDDecode && hasHardwareDecode(plan.inputArgs) {
 			if denial := runner.gate.denial(cmd, nil); denial != nil && errors.Is(denial.cause, errVAAPIUHDDecodeBusy) {
@@ -336,11 +348,6 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 				if rejected != nil {
 					rejected(continuationPlan(spec, gateDenial.String()))
 				}
-				if !errors.Is(gateDenial.cause, errVAAPIUHDDecodeBusy) && overcommit == nil && (allow == nil || allow(spec, cmd)) {
-					candidate := spec
-					candidate.hardwareOvercommit = true
-					overcommitDevice, overcommit = st, &candidate
-				}
 				skip(st, "device is busy or cooling down")
 				noteDenial(gateDenial)
 				continue
@@ -363,9 +370,6 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 	}
 	if hybrid != nil {
 		return hybridDevice, *hybrid
-	}
-	if overcommit != nil {
-		return overcommitDevice, *overcommit
 	}
 	spec := original
 	spec.Accel = core.HWAccel{Name: AccelNone}

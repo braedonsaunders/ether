@@ -72,6 +72,29 @@ func (f *encodeSpeedFixture) checkSpeeds(t *testing.T, route, ladder float64) {
 	}
 }
 
+func TestEncodeSpeedPauseKeepsReservationSample(t *testing.T) {
+	f := newEncodeSpeedFixture(core.ProtocolHLS)
+	gate := &hardwareCapacity{}
+	device := "/dev/dri/renderD128"
+	key := encodeSpeedKey{device: device, encoder: "h264_vaapi", inputCodec: "hevc", inputWidth: 3840, inputHeight: 2160, width: 1920, height: 1080}
+	res, err := gate.acquire(t.Context(), Command{
+		Args:          []string{"-c:v", "h264_vaapi", "-vaapi_device", device},
+		hardwareLoad:  hardwareLoad{width: 1920, height: 1080, speedKey: key, speedKnown: true},
+		hardwareOwner: hardwareOwner{manager: &Manager{}, session: "paused"},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.release()
+	res.speedMeasured, res.speed, res.speedAt = true, 2.8, time.Now()
+	f.r.speedReservation = res
+	f.r.paused = true
+	f.observe(5 * time.Second)
+	if !res.speedMeasured || res.speed != 2.8 {
+		t.Fatalf("pause cleared the last measured speed: measured=%v speed=%g", res.speedMeasured, res.speed)
+	}
+}
+
 func TestEncodeSpeedDropsSourceWaitWindow(t *testing.T) {
 	const second = time.Second
 	for _, proto := range []string{core.ProtocolHLS, core.ProtocolDASH} {

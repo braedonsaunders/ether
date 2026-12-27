@@ -1614,21 +1614,13 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 				Stderr: curSpec.Features.vaapiVulkan.watch(args, stderr), Background: !s.liveInput && !curSpec.Decision.EncodesVideo(s.info)}
 			if !curSpec.LiveInput && !curSpec.ArchiveInput && !curSpec.FastStart && !r.rtx {
 				command.hardwareLoad = s.m.measuredHardwareLoad(curSpec, command)
+				command.hardwareOvercommit = command.hardwareLoad.speedSample
 			}
 			return startHardwareCommand(launchCtx, s.m.runner, command)
 		}
 		launchAttempted = true
 		proc, err = start()
 		for range 2 {
-			if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
-				!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
-				!spec.hardwareOvercommit && spec.hardwareReservation == nil && len(preferredHW.devices()) == 1 &&
-				spec.usesHardwarePipeline() && launchCtx.Err() == nil {
-				spec.hardwareOvercommit = true
-				r.spec = spec
-				proc, err = start()
-				continue
-			}
 			if errors.Is(err, errVAAPIUHDDecodeBusy) && !spec.SoftwareDecode {
 				if r.previewTap != nil {
 					r.previewTap.finish(nil)

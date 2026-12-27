@@ -200,12 +200,12 @@ func TestMeasuredHardwareOvercommitRequiresFreshFastSamplesAndKeepsCooldown(t *t
 		cooldown       bool
 		want           error
 	}{
-		{name: "measured fast route", activeSpeed: 1.8, activeFresh: true, candidateSpeed: 1.6, candidateFresh: true},
-		{name: "slow active route", activeSpeed: 1.2, activeFresh: true, candidateSpeed: 1.6, candidateFresh: true, want: errHardwareCapacity},
-		{name: "stale active route", activeSpeed: 1.8, activeFresh: false, candidateSpeed: 1.6, candidateFresh: true, want: errHardwareCapacity},
-		{name: "slow candidate route", activeSpeed: 1.8, activeFresh: true, candidateSpeed: 1.2, candidateFresh: true, want: errHardwareCapacity},
-		{name: "stale candidate route", activeSpeed: 1.8, activeFresh: true, candidateSpeed: 1.6, candidateFresh: false, want: errHardwareCapacity},
-		{name: "cooldown remains enforced", activeSpeed: 1.8, activeFresh: true, candidateSpeed: 1.6, candidateFresh: true, cooldown: true, want: errHardwareCoolingDown},
+		{name: "measured fast route", activeSpeed: 3.0, activeFresh: true, candidateSpeed: 3.0, candidateFresh: true},
+		{name: "slow active route", activeSpeed: 2.5, activeFresh: true, candidateSpeed: 3.0, candidateFresh: true, want: errHardwareCapacity},
+		{name: "stale active route", activeSpeed: 3.0, activeFresh: false, candidateSpeed: 3.0, candidateFresh: true, want: errHardwareCapacity},
+		{name: "slow candidate route", activeSpeed: 3.0, activeFresh: true, candidateSpeed: 2.5, candidateFresh: true, want: errHardwareCapacity},
+		{name: "stale candidate route", activeSpeed: 3.0, activeFresh: true, candidateSpeed: 3.0, candidateFresh: false, want: errHardwareCapacity},
+		{name: "cooldown remains enforced", activeSpeed: 3.0, activeFresh: true, candidateSpeed: 3.0, candidateFresh: true, cooldown: true, want: errHardwareCoolingDown},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -247,11 +247,51 @@ func TestMeasuredHardwareOvercommitRequiresFreshFastSamplesAndKeepsCooldown(t *t
 				}
 			} else {
 				if err != nil {
-					t.Fatalf("measured fast route refused: %v", err)
+					gate.mu.Lock()
+					device, budget, weight := hardwareCommand(candidate)
+					usage := gate.devices[device].usage(candidate.hardwareSlot(device))
+					gate.mu.Unlock()
+					t.Fatalf("measured fast route refused: %v device=%q budget=%d weight=%d usage=%+v candidate=%+v", err, device, budget, weight, usage, candidate.hardwareLoad)
 				}
 				res.release()
 			}
 			active.release()
 		})
+	}
+}
+
+func TestMeasuredHardwareOvercommitProjectsSpeedForEveryActiveRoute(t *testing.T) {
+	gate := &hardwareCapacity{}
+	log := slog.New(slog.DiscardHandler)
+	device := "/dev/dri/renderD128"
+	key := encodeSpeedKey{device: device, encoder: "h264_vaapi", inputCodec: "hevc", inputWidth: 3840, inputHeight: 2160, width: 1920, height: 1080}
+	var active []*hardwareReservation
+	for i := range 3 {
+		res, err := gate.acquire(t.Context(), Command{
+			Args:          []string{"-c:v", "h264_vaapi", "-vaapi_device", device},
+			hardwareLoad:  hardwareLoad{width: 1920, height: 1080, speedKey: key, speedKnown: true},
+			hardwareOwner: hardwareOwner{manager: &Manager{}, session: string(rune('a' + i))},
+		}, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		active = append(active, res)
+		gate.mu.Lock()
+		res.speedMeasured, res.speed, res.speedAt = true, 1.4, time.Now()
+		gate.mu.Unlock()
+	}
+	defer func() {
+		for _, res := range active {
+			res.release()
+		}
+	}()
+	candidate := Command{
+		Args: []string{"-c:v", "h264_vaapi", "-vaapi_device", device},
+		hardwareLoad: hardwareLoad{width: 3840, height: 1080, speedKey: key, speedKnown: true,
+			speedSample: true, speed: 7, speedAt: time.Now()},
+		hardwareTry: true, hardwareOvercommit: true,
+	}
+	if _, err := gate.acquire(t.Context(), candidate, log); !errors.Is(err, errHardwareCapacity) {
+		t.Fatalf("fourth route at 1.4x existing speed admitted, error = %v", err)
 	}
 }

@@ -33,7 +33,7 @@ type Command struct {
 	hardwareLoad        hardwareLoad
 	hardwareDevice      string
 	hardwareTry         bool      // refused at once when there is no room
-	hardwareOvercommit  bool      // bypass synthetic capacity/cooldown checks when a GPU must still be used
+	hardwareOvercommit  bool      // allow capacity override only with fresh measured speed proof; cooldown remains mandatory
 	hardwareAfterBrief  time.Time // with hardwareTry: may wait until then when only brief jobs take the room
 	hardwareBrief       bool
 	hardwareOwner       hardwareOwner

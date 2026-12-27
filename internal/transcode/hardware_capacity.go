@@ -21,7 +21,7 @@ import (
 const (
 	hardwareQueueWait      = 2 * time.Second
 	hardwareCooldown       = 15 * time.Second
-	hardwareSpeedFreshness = 3 * speedSampleWindow
+	hardwareSpeedFreshness = speedSampleTTL
 	// Units are half a 1080p 8-bit encode. A UHD 8-bit encode occupies
 	// the integrated budget and Main10 uses twice the units per pixel.
 	integratedEncodeBudget = 8
@@ -196,6 +196,7 @@ type hardwareUsage struct {
 	briefWeight            int // the part of otherWeight that is free in a moment
 	otherUHDDecode         bool
 	measuredFast           bool
+	activeSlots            int
 }
 
 func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
@@ -203,6 +204,16 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 	if s == nil {
 		return usage
 	}
+	active := make(map[hardwareSlotKey][]*hardwareReservation)
+	for slot, claims := range s.slots {
+		for claim := range claims {
+			if !claim.brief {
+				active[slot] = append(active[slot], claim)
+			}
+		}
+	}
+	usage.activeSlots = len(active)
+	projectedMinimum := ladderAdmissionSpeed * float64(usage.activeSlots+1) / max(1, float64(usage.activeSlots))
 	for slot, claims := range s.slots {
 		var weight int
 		var decode bool
@@ -211,7 +222,7 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 			brief = brief && claim.brief
 			weight = max(weight, claim.weight)
 			decode = decode || claim.uhdDecode
-			if !claim.brief && (!claim.speedMeasured || claim.speed < ladderAdmissionSpeed || math.IsNaN(claim.speed) || math.IsInf(claim.speed, 0) || time.Since(claim.speedAt) > hardwareSpeedFreshness) {
+			if !claim.brief && (!claim.speedKeyKnown || !claim.speedMeasured || claim.speed < projectedMinimum || math.IsNaN(claim.speed) || math.IsInf(claim.speed, 0) || time.Since(claim.speedAt) > hardwareSpeedFreshness) {
 				usage.measuredFast = false
 			}
 		}
@@ -239,7 +250,11 @@ func (u hardwareUsage) refusalFor(budget, weight int, uhdDecode, overcommit bool
 		return errVAAPIUHDDecodeBusy
 	}
 	if u.otherWeight+max(u.ownWeight, weight) > budget {
-		candidateFast := load.speedSample && load.speed >= ladderAdmissionSpeed && time.Since(load.speedAt) <= hardwareSpeedFreshness
+		// Project the new stream's share against each currently active route.
+		// At one active stream, both routes need >2 * 1.3x isolated speed to
+		// preserve 1.3x realtime after sharing the device.
+		candidateMinimum := ladderAdmissionSpeed * float64(u.activeSlots+1)
+		candidateFast := load.speedSample && load.speed > candidateMinimum && time.Since(load.speedAt) <= hardwareSpeedFreshness
 		if !overcommit || !candidateFast || !u.measuredFast || weight > budget {
 			return errHardwareCapacity
 		}
