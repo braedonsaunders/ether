@@ -150,6 +150,7 @@
   "liveTV.serverNodes",
   "liveTV.stability",
   "liveTV.timeshiftMinutes",
+  "liveTV.viewerSources",
   "llm",
   "llm.answerTokens",
   "llm.apiKey",

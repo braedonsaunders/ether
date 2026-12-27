@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/contentrating"
@@ -50,7 +51,7 @@ func (a *App) buildLiveTV() error {
 	if a.opts.liveTVGuide != nil {
 		workAllowed, placedGuide = func() bool { return false }, a.opts.liveTVGuide
 	}
-	svc, err := livetv.New(livetv.Options{Offers: liveOffers{a.personalHomeDisk()}, Settled: a.settled, CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: workAllowed, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: placedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
+	svc, err := livetv.New(livetv.Options{Offers: liveOffers{a.personalHomeDisk()}, Settled: a.settled, ViewerSources: func() bool { return a.cfg.Get().LiveTV.ViewerSources }, KidViewer: a.kidViewer, ViewerExists: a.viewerExists, CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: workAllowed, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: placedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
 		return identity.CheckLivePIN(ctx, a.db, viewer, pin)
 	}, OperatorPolicy: a.cfg.OperatorPolicy(), ActivityChanged: a.onair.SetEnabled, SessionsChanged: a.notifySessionsChanged, UHDPaused: a.reportUHDPaused, UHDWorks: a.resolveUHDPaused, SessionExpired: a.liveTVSessionExpired, VelaPlaybackEvent: a.publishVelaDirectLiveEvent, ObserveSession: func(p *core.PlaySession, ended bool, problem string) {
 		if a.stats == nil || p == nil {
@@ -117,6 +118,12 @@ func (a *App) buildLiveTV() error {
 		return err
 	}
 	a.livetv = svc
+	if a.users != nil {
+		a.users.AddViewerParticipant(auth.ViewerParticipant{
+			Fence:     svc.FenceViewerSources,
+			Committed: func(ctx context.Context, change auth.ViewerChange) { svc.ViewerSourcesChanged(ctx, change.FromID) },
+		})
+	}
 	svc.SetOnChange(func() {
 		a.publishLiveTVNotice("lineup", "")
 		a.frontends.notifyLiveLineup(0)

@@ -17,7 +17,7 @@ func TestNumberReservationsSurviveDisappearance(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		if err = assignImportedNumbers(ctx, tx, "s", cs, nil, nil, at, false); err != nil {
+		if err = assignImportedNumbers(ctx, tx, "s", 0, cs, nil, nil, at, false); err != nil {
 			t.Fatal(err)
 		}
 		if err = tx.Commit(); err != nil {
@@ -53,7 +53,7 @@ func TestPluginSourceNumbersAvoidOtherSources(t *testing.T) {
 	defer tx.Rollback()
 	others := []Channel{{ID: "bbc1", SourceID: "m3u", Number: "101"}, {ID: "bbc2", SourceID: "m3u", Number: "102"}, {ID: "itv", SourceID: "m3u", Number: "104"}}
 	cs := []Channel{{ID: "cpac", Number: "101", ProviderNumber: "101"}, {ID: "gnn", Number: "103", ProviderNumber: "103"}, {ID: "gnt", Number: "104", ProviderNumber: "104"}}
-	if err := assignImportedNumbers(ctx, tx, "plugin", cs, nil, others, time.Now(), true); err != nil {
+	if err := assignImportedNumbers(ctx, tx, "plugin", 0, cs, nil, others, time.Now(), true); err != nil {
 		t.Fatal(err)
 	}
 	// 103 is free and kept; 101 is taken -> 105 (102, 103, 104 taken); 104 taken -> 106.

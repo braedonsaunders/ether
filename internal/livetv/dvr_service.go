@@ -380,7 +380,9 @@ func (g dvrGuide) DVRGuideForChannels(ctx context.Context, userID int64, from, u
 	}
 	names := make(map[string]string, len(channels))
 	for _, c := range channels {
-		names[c.ID] = c.Name
+		if c.Viewer == 0 { // a viewer's own channels are not recorded
+			names[c.ID] = c.Name
+		}
 	}
 	ps, err := g.s.GuideForChannels(ctx, u, from, until, ids)
 	if err != nil {

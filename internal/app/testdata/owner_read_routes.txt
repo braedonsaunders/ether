@@ -42,6 +42,7 @@ admin/admin.go routes GET /api/me/favorites-mirror | read
 admin/admin.go routes GET /api/me/identities | read
 admin/admin.go routes GET /api/me/kids | read
 admin/admin.go routes GET /api/me/kids/{id}/policy | read
+admin/admin.go routes GET /api/me/livetv/source | read
 admin/admin.go routes GET /api/me/owner-contact | read
 admin/admin.go routes GET /api/me/reports | read
 admin/admin.go routes GET /api/me/season | derived

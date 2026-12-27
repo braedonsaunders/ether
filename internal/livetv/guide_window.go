@@ -113,6 +113,7 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 		perHour:         max(src.TunesPerHour, 0),
 		unratedRating:   src.UnratedRating,
 		adultGroups:     map[string]bool{},
+		viewer:          src.Viewer,
 	}
 	for _, g := range src.Groups {
 		if g.Adult {

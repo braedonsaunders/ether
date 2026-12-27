@@ -749,6 +749,7 @@ export interface EtherConfig {
     logoIndexUrl?: string;
     logoHosts?: string[];
     stability?: "fastest" | "balanced" | "rocksolid" | "";
+    viewerSources?: boolean;
   };
   subtitles?: {
     translateMissing?: boolean;

@@ -180,6 +180,7 @@ type Deps struct {
 	ParentGroupKids     func(context.Context) (map[string][]int64, error)
 	ClearProfileHistory func(context.Context, int64) error
 	MyKids              MyKids
+	MyLiveTVSource      MyLiveTVSource
 	WatchTogether       WatchTogetherRooms
 	CreateDLNAGuest     func(context.Context) (*core.Viewer, error)
 	LocalIdentity       *identity.Local
@@ -702,6 +703,10 @@ func (h *Handler) routes() *route.Mux {
 	api("DELETE /api/users/{id}/history", h.handleClearProfileHistory)
 	mux.HandleFunc("GET /api/me/content-guide", h.handleMyContentGuide)
 	mux.HandleFunc("PUT /api/me/content-guide", h.handleMyContentGuide)
+	mux.HandleFunc("GET /api/me/livetv/source", h.handleMyLiveTVSource)
+	mux.HandleFunc("PUT /api/me/livetv/source", h.handleMyLiveTVSource)
+	mux.HandleFunc("DELETE /api/me/livetv/source", h.handleMyLiveTVSource)
+	mux.HandleFunc("POST /api/me/livetv/source/refresh", h.handleMyLiveTVSourceRefresh)
 	mux.HandleFunc("GET /api/me/kids/{id}/policy", h.handleMyKidPolicy)
 	mux.HandleFunc("PUT /api/me/kids/{id}/policy", h.handleMyKidPolicy)
 	mux.HandleFunc("POST /api/me/kids/{id}/bonus", h.handleMyKidBonus)

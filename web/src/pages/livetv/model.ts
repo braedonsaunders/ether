@@ -445,6 +445,10 @@ export type Source = {
   account?: SourceAccount;
   groups?: SourceGroup[];
   autoAddGuideTabs?: boolean;
+  /** The viewer who added this source on their viewer page; their channels alone. */
+  viewer?: number;
+  /** Channels a viewer's playlist had past the channel cap. */
+  cappedChannels?: number;
 } & GroupRules &
   SourceLimitRules;
 export type SourceDraft = {

@@ -94,10 +94,10 @@ func (s *Service) readBroadcastPolicy(ctx context.Context, ss *session, u *core.
 	s.virtualGuide.mu.RLock()
 	revision := s.virtualGuide.revision
 	s.virtualGuide.mu.RUnlock()
-	var genres Policy
-	s.loadViewerGenres(u, &genres)
+	var limits Policy
+	s.loadViewerLimits(u, &limits)
 	stale := func(cache broadcastViewerPolicy) bool {
-		return cache.decisions == nil || !slices.Equal(cache.policy.blockedGenres, genres.blockedGenres) || cache.epoch != epoch || cache.revision != revision || cache.raw != raw || !reflect.DeepEqual(cache.user, *u)
+		return cache.decisions == nil || !slices.Equal(cache.policy.blockedGenres, limits.blockedGenres) || cache.policy.kid != limits.kid || cache.epoch != epoch || cache.revision != revision || cache.raw != raw || !reflect.DeepEqual(cache.user, *u)
 	}
 	ss.mu.Lock()
 	missing := stale(ss.broadcastPolicy) && s.chanSnap.atGeneration(epoch) == nil
@@ -137,7 +137,7 @@ func (s *Service) readBroadcastPolicy(ctx context.Context, ss *session, u *core.
 			return ctx, err
 		}
 		pol.indexChannels()
-		pol.blockedGenres = genres.blockedGenres
+		pol.blockedGenres, pol.kid = limits.blockedGenres, limits.kid
 		cache = broadcastViewerPolicy{epoch: epoch, revision: revision, raw: raw, user: *u, channel: c, policy: pol, decisions: map[*broadcastPolicyTag]bool{}}
 	}
 	// An earlier lookup that finishes late can serve its own snapshot but
@@ -166,7 +166,7 @@ func (s *Service) broadcastTagsAllowed(ctx context.Context, ss *session, tags []
 	if !channelPINAllows(ctx, c, nil) || s.sourcePaused(ctx, c) {
 		return false
 	}
-	if !c.Enabled || c.MergedInto != "" || (!user.IsOwner && !cache.policy.Permits(c.ID, c.Private)) || (c.Personal != nil && (s.o.Picker == nil || (cache.policy.Personal != nil && cache.policy.Personal.Enabled != nil && !*cache.policy.Personal.Enabled))) {
+	if !c.Enabled || c.MergedInto != "" || !channelPermitted(&user, cache.policy, c) || (c.Personal != nil && (s.o.Picker == nil || (cache.policy.Personal != nil && cache.policy.Personal.Enabled != nil && !*cache.policy.Personal.Enabled))) {
 		return false
 	}
 	for _, identity := range tags {
@@ -223,5 +223,5 @@ func (s *Service) audienceAllowed(ctx context.Context, u *core.User, c Channel) 
 	if c.Personal != nil && (s.o.Picker == nil || (pol.Personal != nil && pol.Personal.Enabled != nil && !*pol.Personal.Enabled)) {
 		return false
 	}
-	return u.IsOwner || pol.Permits(c.ID, c.Private)
+	return channelPermitted(u, pol, c)
 }

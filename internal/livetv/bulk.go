@@ -369,6 +369,9 @@ func channelAppOverrides(ctx context.Context, d store.Dialect, tx *sql.Tx, ids [
 
 const channelWriterLockKey = "livetv-channel-writer"
 
+// sourceEditLockKey begins the lock key of one source; its id follows.
+const sourceEditLockKey = "livetv-source-edit:"
+
 // lockChannelWriter serialises transactions that mutate channels, sources,
 // or owner groups on PostgreSQL, so concurrent writes do not race on the
 // shared livetv_channel_epoch row and deadlock (SQLSTATE 40P01).
@@ -386,7 +389,7 @@ func (s *Service) lockSourceEdits(ctx context.Context, tx *sql.Tx, ids []string)
 		if id == "" {
 			continue
 		}
-		if err := store.LockKey(ctx, store.DialectOf(s.o.DB), tx, "livetv-source-edit:"+id); err != nil {
+		if err := store.LockKey(ctx, store.DialectOf(s.o.DB), tx, sourceEditLockKey+id); err != nil {
 			return err
 		}
 	}

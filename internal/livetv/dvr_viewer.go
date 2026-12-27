@@ -29,6 +29,11 @@ var (
 	ErrDVRInvalid = dvr.ErrInvalid
 )
 
+// errDVRViewerSource refuses a channel from a viewer's own source: what it
+// plays is that viewer's subscription, and a recording would land in the
+// library everyone shares.
+var errDVRViewerSource = dvrInvalidError("channels from a viewer's own source can't be recorded")
+
 type dvrInvalidError string
 
 func (e dvrInvalidError) Error() string        { return string(e) }
@@ -223,6 +228,15 @@ func (s *Service) DVRCreateSeriesForAiring(ctx context.Context, u *core.User, pr
 	return rule, dvr.Job{}, "not_selected", nil
 }
 
+// dvrChannel is a channel u may both watch and record.
+func (s *Service) dvrChannel(ctx context.Context, u *core.User, id string) (Channel, error) {
+	c, err := s.AllowedChannel(ctx, u, id)
+	if err == nil && c.Viewer != 0 {
+		return Channel{}, errDVRViewerSource
+	}
+	return c, err
+}
+
 func recordingPadding(pre, post time.Duration, opt frontend.LiveRecordingOptions) (time.Duration, time.Duration) {
 	if opt.PrePad != nil {
 		pre = *opt.PrePad
@@ -237,7 +251,7 @@ func (s *Service) applyRecordingOptions(ctx context.Context, u *core.User, r *dv
 	r.PrePad, r.PostPad = recordingPadding(r.PrePad, r.PostPad, opt)
 	if opt.ChannelID != nil {
 		if *opt.ChannelID != "" {
-			if _, err := s.AllowedChannel(ctx, u, *opt.ChannelID); err != nil {
+			if _, err := s.dvrChannel(ctx, u, *opt.ChannelID); err != nil {
 				return err
 			}
 		}

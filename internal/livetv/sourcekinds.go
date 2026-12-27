@@ -376,6 +376,11 @@ func fetchPlaylistGuide(ctx context.Context, s *Service, src *Source, withChanne
 			cs[i].Logo = resolveFeedArtwork(playlistBase, cs[i].Logo)
 		}
 		cs = s.applyGroupRules(ctx, src, cs)
+		if src.Viewer != 0 {
+			// Cap before the guide read so it keeps programmes for the kept
+			// channels only.
+			cs, src.CappedChannels = capViewerChannels(cs)
+		}
 		if progress != nil {
 			progress.setChannels(len(cs))
 		}

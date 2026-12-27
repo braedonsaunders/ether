@@ -35,6 +35,7 @@ type ChannelSummary struct {
 	Name            string   `json:"name"`
 	Kind            string   `json:"kind"`
 	Private         bool     `json:"private,omitempty"`
+	Viewer          int64    `json:"viewer,omitempty"`
 	Enabled         bool     `json:"enabled"`
 	HiddenApps      []string `json:"hiddenApps,omitempty"`
 	ShownApps       []string `json:"shownApps,omitempty"`

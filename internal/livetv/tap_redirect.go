@@ -93,7 +93,7 @@ func (s *Service) fetchTap(ctx context.Context, cancel context.CancelFunc, g *in
 			g.log.Debug("live upstream connection reuse", "connections", connections.Load(), "reused", reused.Load(), "redirect_cache_hit", hit)
 		}
 	}()
-	if redirectCache == nil || g.copyInput != nil && g.copyInput.hasManifest() || g.direct != nil || g.finite || g.policy.pluginID != "" || s.o.HTTPClient.Jar != nil {
+	if redirectCache == nil || g.copyInput != nil && g.copyInput.hasManifest() || g.direct != nil || g.finite || g.policy.guarded() || s.o.HTTPClient.Jar != nil {
 		return s.relayFetch(ctx, cancel, g, raw, in)
 	}
 	_, headers, media := g.requestScope()

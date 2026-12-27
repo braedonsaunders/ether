@@ -90,7 +90,7 @@ func sameTuneStreams(cached, fresh *core.MediaInfo) bool {
 func (s *Service) startFromTuneFacts(ctx, probeCtx context.Context, ss *session, facts *tuneFacts, deferSilent bool) (bool, error) {
 	g := s.sessionGrant(ss)
 	dec, _, steady := s.relayPlan(ss, facts.Info)
-	if g == nil || g.login != nil || g.policy.pluginID != "" || steady {
+	if g == nil || g.login != nil || g.policy.guarded() || steady {
 		return false, nil
 	}
 	check := &session{

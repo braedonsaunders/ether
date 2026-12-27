@@ -399,6 +399,41 @@ it("shows My kids and Parents Guide limits on the Account tab", async () => {
   expect(screen.queryByRole("heading", { name: "My kids" })).not.toBeInTheDocument();
 });
 
+it("lets a viewer add their own Live TV source on the Account tab", async () => {
+  sessionStorage.setItem("ether.viewerPortal", "viewer-grant");
+  const saved = {
+    id: "s1",
+    name: "My channels",
+    playlistUrl: "https://provider.example/list.m3u",
+    channelCount: 12,
+    maxChannels: 500,
+  };
+  const fetchMock = portalFetch((url, init) => {
+    if (!url.endsWith("/me/livetv/source")) return undefined;
+    const source = init?.method === "PUT" ? saved : null;
+    return new Response(JSON.stringify({ available: true, maxChannels: 500, source }));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  renderPortal("/me/account");
+  expect(await screen.findByRole("heading", { name: "My Live TV source" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Add source" }));
+  const form = screen.getByLabelText("Playlist web address").closest("form")!;
+  fireEvent.change(within(form).getByLabelText("Name"), { target: { value: "My channels" } });
+  fireEvent.change(within(form).getByLabelText("Playlist web address"), {
+    target: { value: "https://provider.example/list.m3u" },
+  });
+  fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+  expect(await screen.findByText("My channels · 12 channels")).toBeInTheDocument();
+  const put = fetchMock.mock.calls.find(
+    ([url, init]) => url.endsWith("/me/livetv/source") && init?.method === "PUT",
+  );
+  expect(put?.[1]?.headers).toMatchObject({ "X-Ether-Request": "1" });
+  expect(JSON.parse(String(put?.[1]?.body))).toMatchObject({
+    name: "My channels",
+    playlistUrl: "https://provider.example/list.m3u",
+  });
+});
+
 it("supports URL-backed subtab selection and keyboard focus movement", async () => {
   sessionStorage.setItem("ether.viewerPortal", "viewer-grant");
   vi.stubGlobal("fetch", portalFetch());

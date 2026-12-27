@@ -249,7 +249,7 @@ func (s *Service) dvrScheduleOnce(ctx context.Context, owner *core.User, req dvr
 		if req.Minutes > dvrMaxInstantMinutes {
 			return dvr.Job{}, fmt.Errorf("record at most %d minutes at once", dvrMaxInstantMinutes)
 		}
-		c, err := s.AllowedChannel(ctx, owner, req.ChannelID)
+		c, err := s.dvrChannel(ctx, owner, req.ChannelID)
 		if err != nil {
 			return dvr.Job{}, err
 		}
@@ -291,7 +291,7 @@ func (s *Service) dvrFindProgramme(ctx context.Context, u *core.User, id string)
 	if start.Before(now.Add(-12*time.Hour)) || !start.Before(now.Add(dvr.Horizon)) {
 		return dvr.Programme{}, core.ErrNotFound
 	}
-	channel, err := s.AllowedChannel(ctx, u, id[:cut])
+	channel, err := s.dvrChannel(ctx, u, id[:cut])
 	if err != nil {
 		return dvr.Programme{}, err
 	}

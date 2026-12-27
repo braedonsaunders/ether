@@ -59,6 +59,8 @@ type Service struct {
 
 	pluginStreamClient *http.Client
 	pluginStreamOpen   singleflight.Group
+	// viewerSourceLocks holds one *sync.Mutex per viewer for their own source.
+	viewerSourceLocks sync.Map
 	// recorder runs scheduled recordings; nil when the app supplies no settings.
 	recorder *dvrRuntime
 
@@ -509,6 +511,10 @@ func sourceOrigin(src Source) string {
 
 // ChannelLogoContext scopes a logo fetch to the source that supplied it.
 func (s *Service) ChannelLogoContext(ctx context.Context, c Channel, rawURL string, guide bool) context.Context {
+	if c.Viewer != 0 {
+		// A viewer's own playlist names public logos only.
+		return publicOnlyContext(ctx)
+	}
 	sourceID := c.SourceID
 	if guide {
 		sourceID = guideSource(c)
@@ -533,7 +539,7 @@ func (s *Service) providerArtworkContext(ctx context.Context, sourceID, rawURL s
 		name := providerForInput(entry, StreamSource{ID: sourceID}, nil).provider.SourceName
 		ctx = artwork.WithRemoteSource(ctx, orText(name, sourceID))
 	}
-	if err != nil {
+	if err != nil || entry.viewer != 0 {
 		return safefetch.WithTrustedOriginFor(ctx, "", rawURL)
 	}
 	origin := entry.origin
@@ -1357,10 +1363,15 @@ func (s *Service) saveChannel(ctx context.Context, c Channel, revision *string) 
 			old = prev
 			hasOld = true
 			c.ProviderAdult = old.ProviderAdult
+			// A viewer's own channel stays theirs whatever the edit says.
+			c.Viewer = old.Viewer
 		}
 		if !hasOld || !old.LogoMatched || old.Logo != c.Logo {
 			c.LogoMatched = false
 		}
+	}
+	if c.Viewer != 0 {
+		c.Private = true
 	}
 	// A metadata save must not re-query collections or personal providers.
 	s.virtualGuide.mu.RLock()
@@ -1610,11 +1621,13 @@ func (s *Service) withPolicy(ctx context.Context, u *core.User) (context.Context
 	return s.withLoadedPolicy(ctx, u, pol, groupIdx)
 }
 
-// loadViewerGenres completes a stored policy with the viewer's blocked genres.
-func (s *Service) loadViewerGenres(u *core.User, pol *Policy) {
+// loadViewerLimits completes a stored policy with what the viewer's own limits
+// say: their blocked genres, and whether this is a Kids account.
+func (s *Service) loadViewerLimits(u *core.User, pol *Policy) {
 	if s.o.BlockedGenres != nil {
 		pol.blockedGenres = s.o.BlockedGenres(u)
 	}
+	pol.kid = s.kidViewer(u.ID)
 }
 
 // needsProgramme reports that a channel can't be decided for this viewer
@@ -1651,7 +1664,7 @@ func (pol Policy) blocksGenre(p *Programme) bool {
 
 func (s *Service) withLoadedPolicy(ctx context.Context, u *core.User, pol Policy, groupIdx *ownerGroupIndex) (context.Context, Policy, error) {
 	pol.indexChannels()
-	s.loadViewerGenres(u, &pol)
+	s.loadViewerLimits(u, &pol)
 	ctx = contextWithOwnerGroupIndex(ctx, groupIdx)
 	return context.WithValue(ctx, loadedPolicyKey{}, loadedPolicy{id: u.ID, user: u, pol: pol}), pol, nil
 }
@@ -1673,7 +1686,7 @@ func (s *Service) channelPolicy(ctx context.Context, u *core.User, c Channel) (c
 	if c.Personal != nil && (s.o.Picker == nil || (pol.Personal != nil && pol.Personal.Enabled != nil && !*pol.Personal.Enabled)) {
 		return ctx, Policy{}, false
 	}
-	if !u.IsOwner && !pol.Permits(c.ID, c.Private) {
+	if !channelPermitted(u, pol, c) {
 		return ctx, Policy{}, false
 	}
 	return ctx, pol, true
@@ -2441,7 +2454,7 @@ func channelFromSummary(c ChannelSummary) Channel {
 	return Channel{
 		ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, inputsKey: c.inputsKey,
 		PINLocked: c.PINLocked, PINLockedTitles: c.PINLockedTitles,
-		Private: c.Private, Enabled: c.Enabled, Favorite: c.Favorite, HiddenApps: hidden, ShownApps: c.ShownApps,
+		Private: c.Private, Viewer: c.Viewer, Enabled: c.Enabled, Favorite: c.Favorite, HiddenApps: hidden, ShownApps: c.ShownApps,
 		Rating: c.Rating, Logo: c.Logo, SourceID: c.SourceID,
 		GuideID: c.GuideID, GuideSourceID: c.GuideSourceID, Group: c.Group,
 	}
@@ -3087,6 +3100,7 @@ func (s *Service) Sources(ctx context.Context) ([]Source, error) {
 		v.Playlist = ""
 		v.Guide = ""
 		redactSourceAuth(&v)
+		redactViewerSource(&v)
 		out = append(out, v)
 	}
 	if err = rows.Err(); err != nil {
@@ -3164,6 +3178,12 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if !src.PlaybackMode.valid() {
 		return src, fmt.Errorf("invalid playback mode")
 	}
+	// Who owns a source never changes after it is first saved.
+	if old, err := s.storedSourceByID(ctx, src.ID); err == nil {
+		src.Viewer = old.Viewer
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return src, err
+	}
 	if old, err := s.storedSourceByID(ctx, src.ID); err == nil && (src.Disabled || old.Disabled != src.Disabled) {
 		tx, err := s.o.DB.BeginTx(ctx, nil)
 		if err != nil {
@@ -3225,8 +3245,20 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	if src.Disabled {
 		return src, core.ErrNotAvailable
 	}
+	if src.Viewer != 0 {
+		if err := limitViewerSource(&src); err != nil {
+			return src, err
+		}
+		ctx = withViewerFetch(ctx)
+	} else {
+		src.CappedChannels = 0
+	}
 
-	ctx, cancel := context.WithTimeout(ctx, refreshBudget)
+	budget := refreshBudget
+	if src.Viewer != 0 {
+		budget = viewerRefreshBudget
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	if src.ID == "" {
 		src.ID = randomID()
@@ -3259,6 +3291,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	progress := importProgress(ctx)
 	src.SkippedVOD = 0
 	src.KeptChannels, src.KeptChannelCount = nil, 0
+	src.CappedChannels = 0
 	src.PlaylistGuide = false
 	// Account and groups are what this fetch reports; a source body from the
 	// owner API carries stale read-only copies.
@@ -3266,6 +3299,13 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	fetched, err := kind.Fetch(ctx, s, &src)
 	if err != nil {
 		return src, err
+	}
+	if src.Viewer != 0 {
+		// fetchPlaylistGuide already capped them; this keeps the cap whatever
+		// kind fetched the lineup.
+		var more int
+		fetched.Channels, more = capViewerChannels(fetched.Channels)
+		src.CappedChannels += more
 	}
 	cs, g := fetched.Channels, fetched.Guide
 	if err := s.refreshLogins(ctx, &src, cs); err != nil {
@@ -3327,7 +3367,7 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		old = pre.list
 		oldByID = importChannelsByID(src.ID, old)
 		if !fetched.cachedLineup {
-			reservations, err = planImportedNumbers(ctx, s.o.DB, src.ID, cs, oldByID, old, src.UpdatedAt, strings.HasPrefix(src.Kind, "plugin:"))
+			reservations, err = planImportedNumbers(ctx, s.o.DB, src.ID, src.Viewer, cs, oldByID, old, src.UpdatedAt, strings.HasPrefix(src.Kind, "plugin:"))
 			if err != nil {
 				return src, err
 			}
@@ -3393,7 +3433,7 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		old = pre.list
 		oldByID = importChannelsByID(src.ID, old)
 		if !fetched.cachedLineup {
-			if err := assignImportedNumbers(ctx, tx, src.ID, cs, oldByID, old, src.UpdatedAt, strings.HasPrefix(src.Kind, "plugin:")); err != nil {
+			if err := assignImportedNumbers(ctx, tx, src.ID, src.Viewer, cs, oldByID, old, src.UpdatedAt, strings.HasPrefix(src.Kind, "plugin:")); err != nil {
 				return src, err
 			}
 		}
@@ -3699,6 +3739,12 @@ func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Chan
 			c.Logo = previous.Logo
 			c.CustomLogo = true
 			c.LogoMatched = false
+		}
+		if src.Viewer != 0 {
+			// A viewer's own channel stays theirs whatever an edit says.
+			c.Private, c.Viewer = true, src.Viewer
+		} else {
+			c.Viewer = 0
 		}
 		stored = append(stored, c)
 	}
@@ -4061,6 +4107,50 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 	if err = s.lockSourceEdits(ctx, tx, []string{id}); err != nil {
 		return err
 	}
+	if err := removeSourceRows(ctx, tx, d, id); err != nil {
+		return err
+	}
+	_, delInv, err := s.reconcileInputMergesTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	_, autoInv, err := s.reconcileAutoBackupsTx(ctx, tx, 0, nil)
+	if err != nil {
+		return err
+	}
+	delInv = append(delInv, autoInv...)
+	if _, err = tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
+		return err
+	}
+	err = tx.Commit()
+	if err == nil {
+		for _, cid := range delInv {
+			s.invalidate(cid, "")
+		}
+	}
+	s.forgetSourceAuth(id)
+	if err == nil {
+		s.invalidate("", id)
+		s.notifySourcesChanged()
+		s.wakeSourceRefresh()
+		s.wakeVODLoop()
+		if s.o.VODChanged != nil {
+			s.o.VODChanged()
+		}
+		if s.o.VODSourceChanged != nil {
+			s.o.VODSourceChanged(id, false)
+		}
+		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
+			return err
+		}
+		s.bumpLineup()
+	}
+	return err
+}
+
+// removeSourceRows deletes a source with its channels, guide and figures. The
+// caller holds the channel writer and source edit locks.
+func removeSourceRows(ctx context.Context, tx *sql.Tx, d store.Dialect, id string) error {
 	if d == store.SQLite {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_guide_generations(storage_id,source_id)
 			VALUES(?,?) ON CONFLICT(storage_id) DO NOTHING`, id, id); err != nil {
@@ -4104,9 +4194,11 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 	if err := deleteSourceFigures(ctx, tx, id); err != nil {
 		return err
 	}
-	for _, q := range []string{`DELETE FROM livetv_channels WHERE ` + store.JSONText(d, "data", "sourceId") + `=?`, `DELETE FROM livetv_sources WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id='` + unsignalledGuides + `'||?`, `DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`,
+	// The owner's channels get their numbers back when a source returns; a
+	// viewer who adds theirs again gets a new source.
+	for _, q := range []string{`DELETE FROM livetv_numbers WHERE source_id=? AND source_id IN (SELECT id FROM livetv_sources WHERE ` + store.JSONInt(d, "data", "viewer") + `>0)`, `DELETE FROM livetv_channels WHERE ` + store.JSONText(d, "data", "sourceId") + `=?`, `DELETE FROM livetv_sources WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id='` + unsignalledGuides + `'||?`, `DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`,
 		`UPDATE livetv_channels SET data=` + store.JSONRemove(d, "data", "guideSourceId") + ` WHERE ` + store.JSONText(d, "data", "guideSourceId") + `=?`} {
-		if _, err = tx.ExecContext(ctx, q, id); err != nil {
+		if _, err := tx.ExecContext(ctx, q, id); err != nil {
 			return err
 		}
 	}
@@ -4115,42 +4207,7 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 			return err
 		}
 	}
-	_, delInv, err := s.reconcileInputMergesTx(ctx, tx)
-	if err != nil {
-		return err
-	}
-	_, autoInv, err := s.reconcileAutoBackupsTx(ctx, tx, 0, nil)
-	if err != nil {
-		return err
-	}
-	delInv = append(delInv, autoInv...)
-	if _, err = tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
-		return err
-	}
-	err = tx.Commit()
-	if err == nil {
-		for _, cid := range delInv {
-			s.invalidate(cid, "")
-		}
-	}
-	s.forgetSourceAuth(id)
-	if err == nil {
-		s.invalidate("", id)
-		s.notifySourcesChanged()
-		s.wakeSourceRefresh()
-		s.wakeVODLoop()
-		if s.o.VODChanged != nil {
-			s.o.VODChanged()
-		}
-		if s.o.VODSourceChanged != nil {
-			s.o.VODSourceChanged(id, false)
-		}
-		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
-		s.bumpLineup()
-	}
-	return err
+	return nil
 }
 
 func (s *Service) newTimer(d time.Duration) *time.Timer {

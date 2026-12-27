@@ -27,7 +27,7 @@ func (h liveTVHost) GuideTabLimits(ctx context.Context, u *core.User) (string, b
 // limitsDigest changes with anything that limits what u may watch.
 func limitsDigest(u *core.User, pol Policy) (string, error) {
 	pol.Favorites = nil
-	raw, err := json.Marshal([]any{u.IsOwner, u.PlexRestricted, u.MaxContentRating, u.AllowedLibraries, pol, pol.blockedGenres})
+	raw, err := json.Marshal([]any{u.IsOwner, u.PlexRestricted, u.MaxContentRating, u.AllowedLibraries, pol, pol.blockedGenres, pol.kid})
 	if err != nil {
 		return "", err
 	}

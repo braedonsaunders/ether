@@ -1520,7 +1520,7 @@ func (s *Service) relayFetchAs(ctx context.Context, cancel context.CancelFunc, g
 			return res, nil
 		})
 		if !errors.Is(err, errCopyObjectTooLarge) {
-			if err == nil && g.policy.pluginID != "" {
+			if err == nil && g.policy.guarded() {
 				if err = g.policy.checkRaw(ctx, res.Request.URL.String()); err != nil {
 					res.Body.Close()
 					return nil, err
