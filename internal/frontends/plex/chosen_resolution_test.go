@@ -78,28 +78,38 @@ func TestPlexPlaysThePickedResolutionFromAnotherCopy(t *testing.T) {
 	multi2 := mobileSlotRelease("multi2", "Fjord.Harbor.1999.MULTi.1080p.BluRay.H.264.DDP5.1-III", 10)
 	multiSD := mobileSlotRelease("multisd", "Fjord.Harbor.1999.MULTi.720p.BluRay.H.264.DDP5.1-JJJ", 5)
 	untagged := mobileSlotRelease("untagged", "Fjord.Harbor.1999.1080p.WEB-DL.H.264.DDP5.1-KKK", 7)
-	audio := map[string][]string{"hindi": {"hin"}, "hindi2": {"hin"}, "tamil": {"tam"}, "multi": {"hin", "tam"},
+	english := mobileSlotRelease("english", "Fjord.Harbor.1999.ENGLISH.1080p.WEB-DL.H.264.DDP5.1-LLL", 5)
+	jpn := mobileSlotRelease("jpn", "Fjord.Harbor.1999.1080p.WEB-DL.H.264.DDP5.1-MMM", 6)
+	jpnSD := mobileSlotRelease("jpnsd", "Fjord.Harbor.1999.720p.WEB-DL.H.264.DDP5.1-NNN", 3)
+	audio := map[string][]string{"jpn": {"jpn"}, "jpnsd": {"jpn"}, "hindi": {"hin"}, "hindi2": {"hin"}, "tamil": {"tam"}, "multi": {"hin", "tam"},
 		"multi2": {"tel", "kan"}, "multisd": {"hin", "tam"}, "untagged": {""}}
 	for _, tc := range []struct {
 		name, pick, plays string
 		releases          []core.Release
 		dead              map[string]error
 		hangs             map[string]bool
+		original          string // the language the film was made in
 	}{
-		{"another copy of 1080p", "gone", "hd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone}, nil},
-		{"720p when no 1080p opens", "gone", "sd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone, "hd": errCopyGone}, nil},
-		{"720p when there is no other 1080p", "gone", "sd", []core.Release{uhd, gone, sd}, map[string]error{"gone": errCopyGone}, nil},
-		{"Auto when nothing lower is there", "gone", "uhd", []core.Release{uhd, gone}, map[string]error{"gone": errCopyGone}, nil},
-		{"Auto when the others are refused", "gone", "uhd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone, "hd": core.ErrDownloadLimit, "sd": core.ErrDownloadLimit}, nil},
-		{"Auto when the others hang", "gone", "uhd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone}, map[string]bool{"hd": true, "sd": true}},
-		{"the picked copy when it opens", "gone", "gone", []core.Release{uhd, gone, hd, sd}, nil, nil},
-		{"Auto stays Auto", "", "uhd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone}, nil},
-		{"another copy past dubs named as such", "gone", "hd", []core.Release{uhd, gone, hindi, tamil, hd, sd}, map[string]error{"gone": errCopyGone}, nil},
-		{"another copy past dubs only the file shows", "gone", "hd", []core.Release{uhd, gone, multi, multi2, hd, sd}, map[string]error{"gone": errCopyGone}, nil},
-		{"720p past a dub only the file shows", "gone", "sd", []core.Release{uhd, gone, multiSD, sd}, map[string]error{"gone": errCopyGone}, nil},
-		{"Auto when the others are dubs", "gone", "uhd", []core.Release{uhd, gone, hindi, multi, multiSD}, map[string]error{"gone": errCopyGone}, nil},
-		{"another dub for a dub", "hindi", "hindi2", []core.Release{hindi, hindi2}, map[string]error{"hindi": errCopyGone}, nil},
-		{"a copy whose audio has no language", "gone", "untagged", []core.Release{uhd, gone, untagged, sd}, map[string]error{"gone": errCopyGone}, nil},
+		{"another copy of 1080p", "gone", "hd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"720p when no 1080p opens", "gone", "sd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone, "hd": errCopyGone}, nil, ""},
+		{"720p when there is no other 1080p", "gone", "sd", []core.Release{uhd, gone, sd}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"Auto when nothing lower is there", "gone", "uhd", []core.Release{uhd, gone}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"Auto when the others are refused", "gone", "uhd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone, "hd": core.ErrDownloadLimit, "sd": core.ErrDownloadLimit}, nil, ""},
+		{"Auto when the others hang", "gone", "uhd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone}, map[string]bool{"hd": true, "sd": true}, ""},
+		{"the picked copy when it opens", "gone", "gone", []core.Release{uhd, gone, hd, sd}, nil, nil, ""},
+		{"Auto stays Auto", "", "uhd", []core.Release{uhd, gone, hd, sd}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"another copy past dubs named as such", "gone", "hd", []core.Release{uhd, gone, hindi, tamil, hd, sd}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"another copy past dubs only the file shows", "gone", "hd", []core.Release{uhd, gone, multi, multi2, hd, sd}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"720p past a dub only the file shows", "gone", "sd", []core.Release{uhd, gone, multiSD, sd}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"Auto when the others are dubs", "gone", "uhd", []core.Release{uhd, gone, hindi, multi, multiSD}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"another dub for a dub", "hindi", "hindi2", []core.Release{hindi, hindi2}, map[string]error{"hindi": errCopyGone}, nil, ""},
+		{"a copy whose audio has no language", "gone", "untagged", []core.Release{uhd, gone, untagged, sd}, map[string]error{"gone": errCopyGone}, nil, ""},
+		{"another copy of a film in its own language", "gone", "jpn", []core.Release{uhd, gone, hindi, jpn, jpnSD}, map[string]error{"gone": errCopyGone}, nil, "ja"},
+		{"720p of a film in its own language", "gone", "jpnsd", []core.Release{uhd, gone, hindi, jpnSD}, map[string]error{"gone": errCopyGone}, nil, "ja"},
+		{"its own language when the pick named none", "multi", "jpn", []core.Release{uhd, multi, hindi, jpn, jpnSD}, map[string]error{"multi": errCopyGone}, nil, "ja"},
+		{"720p in its own language when the pick named none", "multi", "jpnsd", []core.Release{uhd, multi, hindi, jpnSD}, map[string]error{"multi": errCopyGone}, nil, "ja"},
+		{"its own language when the only copy in the viewer's is gone", "english", "jpn", []core.Release{uhd, english, hindi, jpn, jpnSD}, map[string]error{"english": errCopyGone}, nil, "ja"},
+		{"the viewer's language before the film's own", "multi", "english", []core.Release{uhd, multi, jpn, english, jpnSD}, map[string]error{"multi": errCopyGone}, nil, "ja"},
 	} {
 		playPicked := func(t *testing.T, direct bool) {
 			cfg := config.Defaults(t.TempDir())
@@ -117,6 +127,11 @@ func TestPlexPlaysThePickedResolutionFromAnotherCopy(t *testing.T) {
 				d.DisableEnrichment = true
 			})
 			defer f.srv.Close()
+			if tc.original != "" {
+				film := f.catalog.titles[fightClub.Key]
+				film.Language = tc.original
+				f.catalog.titles[fightClub.Key] = film
+			}
 			tr := &issue94Transcoder{newFakeTranscoder(core.Decision{})}
 			mgr, err := playback.New(playback.Deps{DB: db, State: f.state, Catalog: f.catalog, Resolver: rs, Engine: issue94Engine{}, Transcoder: tr,
 				SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return rs.ProfileFor(c, u) },
@@ -209,5 +224,34 @@ func TestPlexPlaysThePickedResolutionFromAnotherCopy(t *testing.T) {
 		}
 		t.Run(tc.name, func(t *testing.T) { playPicked(t, false) })
 		t.Run("file: "+tc.name, func(t *testing.T) { playPicked(t, true) })
+	}
+}
+
+// storedShows serves its titles from the local mirror too.
+type storedShows struct{ *fakeCatalog }
+
+func (c storedShows) CachedGet(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	return c.Get(ctx, key)
+}
+
+// An episode is stored without a language: its show has it.
+func TestOriginalLanguageOfAnEpisodeIsItsShows(t *testing.T) {
+	f := newFixture(func(d *testServerDeps) { d.Catalog = storedShows{d.Catalog.(*fakeCatalog)} })
+	show := f.catalog.titles[breakingBad.Key]
+	show.Language = "ja"
+	f.catalog.titles[breakingBad.Key] = show
+	defer f.srv.Close()
+	for _, tc := range []struct {
+		title core.Title
+		want  string
+	}{
+		{core.Title{Key: core.EpisodeKey(1396, 1, 1), Type: core.TypeEpisode, ShowKey: breakingBad.Key}, "ja"},
+		{core.Title{Key: core.EpisodeKey(1396, 1, 1), Type: core.TypeEpisode, ShowKey: breakingBad.Key, Language: "ko"}, "ko"},
+		{core.Title{Key: core.EpisodeKey(9, 1, 1), Type: core.TypeEpisode, ShowKey: core.ShowKey(9)}, ""},
+		{core.Title{Key: fightClub.Key, Type: core.TypeMovie}, ""},
+	} {
+		if got := f.srv.originalLanguage(t.Context(), &tc.title); got != tc.want {
+			t.Errorf("%s with %q: %q, want %q", tc.title.Key, tc.title.Language, got, tc.want)
+		}
 	}
 }

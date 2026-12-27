@@ -728,6 +728,15 @@ func (s *Server) copiesInsteadOf(ctx context.Context, pr *Request, t *frontend.T
 			}
 		}
 	}
+	if !slices.ContainsFunc(choices, func(v frontend.ReleaseVariant) bool {
+		return v.Release.ID != id && playableReleaseChoice(v) && hasAudioIn(v.Info, out.languages)
+	}) {
+		// No other copy is known to have it: the title's own language is
+		// better than Auto, which may take a file the player cannot play.
+		if original := s.originalLanguage(ctx, t); original != "" {
+			out.languages = append(out.languages, original)
+		}
+	}
 	lower := 0
 	for _, choice := range choices {
 		height := choice.Release.Info.ResolutionTier()
@@ -763,9 +772,28 @@ func speaksOneOf(info frontend.MediaInfo, languages []string) bool {
 		}
 		audio = true
 	}
-	return !audio || len(languages) == 0 || slices.ContainsFunc(languages, func(lang string) bool {
+	return !audio || len(languages) == 0 || hasAudioIn(info, languages)
+}
+
+// hasAudioIn reports whether info names audio in one of languages.
+func hasAudioIn(info frontend.MediaInfo, languages []string) bool {
+	return slices.ContainsFunc(languages, func(lang string) bool {
 		return frontend.AudioPositionForLanguage(info, lang) >= 0
 	})
+}
+
+// originalLanguage is the language t was made in, from its show when an episode
+// does not say, or "".
+func (s *Server) originalLanguage(ctx context.Context, t *frontend.Title) string {
+	if t.Language != "" || t.ShowKey == 0 {
+		return t.Language
+	}
+	if cached, ok := s.catalog().(frontend.CachedTitleReader); ok {
+		if show, err := cached.CachedGet(ctx, t.ShowKey); err == nil && show != nil {
+			return show.Language
+		}
+	}
+	return ""
 }
 
 // openReleaseChoice opens the listed release behind selector. With languages it
