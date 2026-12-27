@@ -910,7 +910,7 @@ func TestStoriesAreWrittenUnderLock(t *testing.T) {
 		"SettleDispatch": "lockChoices",
 		"Unbind":         "lockChoices",
 		"bindPage":       "lockStories",
-		"setVersions":    "lockStories",
+		"changeVersions": "lockStories",
 		"actIn":          "lockVersionRows", // of a title in several
 		"Pick":           "pickTx",
 		"pickTx":         "lockVersionRows",

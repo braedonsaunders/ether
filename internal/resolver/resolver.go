@@ -564,6 +564,7 @@ type Service struct {
 	quality              config.Quality // without what matters for kept titles only (withoutUpgrades)
 	keepUpgrades         map[string]*core.ProfileUpgrade
 	keepFallbacks        map[string]*releasepolicy.Policy // fallbackRules
+	keepVersions         map[string]string                // the names of the further versions
 	keepByName           *FormatScorer                    // scorer for a kept copy whose size does not count (keepScale)
 	keepBySize           *FormatScorer                    // and for one whose size does
 	catalogLang          string                           // catalogue metadata language ("en-US"): the server's language
@@ -879,7 +880,7 @@ func (s *Service) UpdateConfig(cfg config.Config) {
 	s.cfgMu.Lock()
 	s.rcfg = cfg.Resolver
 	s.quality, s.keepUpgrades = withoutUpgrades(cfg.Quality)
-	s.keepFallbacks = fallbackRules(cfg.Quality)
+	s.keepFallbacks, s.keepVersions = fallbackRules(cfg.Quality), cfg.Keep.VersionNames()
 	s.catalogLang = cfg.Catalog.Language
 	s.debridCachedOnly = cfg.Debrid.CachedOnly
 	s.debridOrder = make(map[string]int, len(cfg.Debrid.Providers))

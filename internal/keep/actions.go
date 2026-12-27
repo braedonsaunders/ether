@@ -117,6 +117,9 @@ type searchAsk struct {
 	// profile's target stays (ErrReached), and a title that waits because nothing was
 	// found goes on with the count of that.
 	list bool
+	// missing: it is only for the copies that the title misses. One that misses none is
+	// passed over (errCopied).
+	missing bool
 	// since is when that list began: a job that it made is not made again if nothing was
 	// tried with it, for then no source had answered.
 	since time.Time
@@ -131,6 +134,9 @@ func (s Service) askSearch(ctx context.Context, key core.RatingKey) (searchAsk, 
 	at, _, err := s.episodeAt(ctx, key)
 	return searchAsk{now: at.Story, better: better}, err
 }
+
+// errCopied passes over a title in a list that is only for what misses a copy.
+var errCopied = errors.New("keep: the title misses no copy")
 
 // listBatch begins the batches of the jobs that a list of titles made (Job.OfList). No
 // other batch has a small letter.
@@ -197,7 +203,14 @@ func (s Service) actIn(ctx context.Context, tx *sql.Tx, key core.RatingKey, a Ac
 		}
 	} else if _, err = ofVersion([]Keep{k}, s.version); err != nil {
 		return Job{}, err
-	} else if err = st.eligible(ctx, k.ID); err == nil {
+	} else if err = st.eligible(ctx, k.ID); err == nil && ask.missing {
+		if err = st.replaceable(ctx, k.ID, k.TitleKey); err == nil || errors.Is(err, ErrAccountFrozen) {
+			return Job{}, errCopied
+		} else if !errors.Is(err, errNoCopy) {
+			return Job{}, err
+		}
+		next, err = st.act(ctx, tx, k, a, ask, false, ask.batch())
+	} else if err == nil {
 		next, err = st.act(ctx, tx, k, a, ask, true, ask.batch())
 	}
 	if err == nil && a == ActionSearch && next.Kind != JobUpgrade { // it has the copy of its episode
@@ -320,6 +333,8 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 		}
 		if len(missing) > 0 {
 			rows, better = missing, false
+		} else if ask.missing {
+			return Job{}, errCopied
 		} else {
 			rows = rows[:min(1, len(rows))]
 		}

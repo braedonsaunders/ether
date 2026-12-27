@@ -45,7 +45,7 @@ func (s Service) KeepShow(ctx context.Context, p Principal, key core.RatingKey, 
 	if want != nil {
 		policy.Policy = *want
 	}
-	return s.Store.keepShow(ctx, k, policy, p.reason(), lacking)
+	return s.Store.keepShow(ctx, s.inVersions(ctx, k), policy, p.reason(), lacking)
 }
 
 // EditShow changes a kept show. id and revision are the keep's as it was shown:

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // What a person is told of a season that misses episodes (SeasonProgress.State),
@@ -62,6 +63,8 @@ type showProgress struct {
 	// itself (lossTurnSQL); one is on its way; a job is at work.
 	lost, downloading, looking bool
 	here                       bool // there is a copy of one, in any version (TitleRow.Plays)
+	// versions are its episodes in each version, by its id; nil for a show in one.
+	versions map[string]SeasonProgress
 }
 
 // showProgress reads it. A copy counts that is on one of the accounts, which are the
@@ -77,6 +80,9 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	}
 	all, out := &showProgress{show: sh}, map[int]SeasonProgress{}
 	all.seasons = out
+	if sh.several {
+		all.versions = map[string]SeasonProgress{}
+	}
 	there, args := copySQL(accounts)
 	loss, another, refused := `0`, `1=0`, `1=0`
 	if known, err := s.lossesKnown(ctx); err != nil {
@@ -95,18 +101,18 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 		season, held, copied, aired, loss, warns int
 		refused                                  int
 		marked                                   bool // its copy is another episode's
-		protocol, file                           string
+		protocol, file, version                  string
 		at                                       JobOutcome
 	}
 	var episodes []episode
 	var nzbs []int64
 	if err := s.each(ctx, `SELECT m.season,vu.id,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,CASE WHEN `+refused+` THEN 1 ELSE 0 END,m.airs_at,m.out,
  `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+titleListedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),COALESCE(j.status,''),COALESCE(j.batch,''),
- COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),''),CASE WHEN `+currentRenumbered+` THEN 1 ELSE 0 END`+ofRowsSQL+`
+ COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),''),vu.slot,CASE WHEN `+currentRenumbered+` THEN 1 ELSE 0 END`+ofRowsSQL+`
  LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inRowsWhere, func(rows *sql.Rows) error {
 		var e episode
 		var j Job // without a status if none is active
-		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.refused, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &j.Status, &j.Batch, &e.hold, &e.file, &e.protocol, &e.marked)
+		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.refused, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &j.Status, &j.Batch, &e.hold, &e.file, &e.protocol, &e.version, &e.marked)
 		if e.marked {
 			e.held, e.copied, e.protocol = 0, 0, ""
 		}
@@ -149,6 +155,11 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 		all.lost = all.lost || gone && e.loss < lossTurn
 		if e.held != 0 || (Member{AirsAt: fromMS(e.airs), Out: e.aired != 0}).Aired(now) {
 			of.out = 1
+			if all.versions != nil {
+				p := all.versions[e.version]
+				p.Wanted, p.Held = p.Wanted+1, p.Held+store.BoolInt(e.copied == 2)
+				all.versions[e.version] = p
+			}
 		}
 		if e.copied != 2 {
 			of.lacks = 1

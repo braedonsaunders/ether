@@ -99,8 +99,8 @@ const (
 // by how many such turns it had. After one more it is passed over.
 var walkSilences = []time.Duration{30 * time.Minute, 6 * time.Hour}
 
-// errWalkStopped: somebody took the title out of the list meanwhile.
-var errWalkStopped = errors.New("keep: the title is in no list any more")
+// errWalkChanged: somebody took the title out of the list meanwhile, or added it again.
+var errWalkChanged = errors.New("keep: the title is not in the list as it was read")
 
 // More reports whether the list goes on at once, and else when, zero for a change or
 // without a list.
@@ -210,7 +210,7 @@ func (w *Walks) Next(ctx context.Context) (j Job, ok bool, err error) {
 		case err == nil:
 			w.next, w.turn, w.held = walkNext{now: true}, walkTurn{id: t.id}, walkHeld{}
 			return j, true, nil
-		case errors.Is(err, errWalkStopped):
+		case errors.Is(err, errWalkChanged):
 			continue
 		case !passes:
 			written, err := s.failedTurn(ctx, &w.failed, t, err)
@@ -317,15 +317,17 @@ type walkTitle struct {
 	id     int64
 	source string // of its list
 	WalkTitle
-	due    time.Time // when it can have its turn, zero for at once
-	silent int       // turns without an answer
+	due     time.Time // when it can have its turn, zero for at once
+	silent  int       // turns without an answer
+	missing bool      // only in the versions that miss a copy
+	asked   int       // what its turn began with, or would (addToWalk)
 }
 
 // walkNextSQL is written with an order that the index alone has: by the id the databases
 // would go through the titles of all lists.
 const (
-	walkBegunSQL = `SELECT id,title_key,season,due_at,silent FROM keep_walk_titles WHERE source=? AND begun_at>0 LIMIT 1`
-	walkNextSQL  = `SELECT id,title_key,season,due_at,silent FROM keep_walk_titles WHERE source=? AND begun_at<1 ORDER BY begun_at,due_at,id LIMIT 1`
+	walkBegunSQL = `SELECT id,title_key,season,due_at,silent,missing,seen FROM keep_walk_titles WHERE source=? AND begun_at>0 LIMIT 1`
+	walkNextSQL  = `SELECT id,title_key,season,due_at,silent,missing,asked FROM keep_walk_titles WHERE source=? AND begun_at<1 ORDER BY begun_at,due_at,id LIMIT 1`
 )
 
 // walkTitle is the title of the list whose turn has begun, or the one that is due first;
@@ -336,7 +338,7 @@ func (s *Store) walkTitle(ctx context.Context, source string, begun bool) (t wal
 		q = walkNextSQL
 	}
 	var due int64
-	err = s.db.QueryRowContext(ctx, q, source).Scan(&t.id, &t.Key, &t.Season, &due, &t.silent)
+	err = s.db.QueryRowContext(ctx, q, source).Scan(&t.id, &t.Key, &t.Season, &due, &t.silent, &t.missing, &t.asked)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -390,15 +392,15 @@ func (w *Walks) begin(ctx context.Context, t walkTitle, list Walk, now time.Time
 		if ask, err = service.askSearch(ctx, t.Key); err != nil {
 			return Job{}, err
 		}
-		ask.list, ask.since = true, list.At
+		ask.list, ask.missing, ask.since = true, t.missing, list.At
 	}
 	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		if err := s.lockWalk(ctx, tx, t.source); err != nil {
 			return err
 		}
-		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_walk_titles SET begun_at=? WHERE id=? AND begun_at=0`, ms(now), t.id))
+		n, err := changedRows(tx.ExecContext(ctx, `UPDATE keep_walk_titles SET begun_at=?,seen=asked WHERE id=? AND begun_at=0 AND asked=?`, ms(now), t.id, t.asked))
 		if err != nil || n == 0 {
-			return errors.Join(err, errWalkStopped)
+			return errors.Join(err, errWalkChanged)
 		}
 		if t.Season != 0 {
 			return nil
@@ -450,13 +452,17 @@ type walkEnd struct {
 	instead bool
 }
 
-// endTurn takes t off the list.
+// endTurn takes t off the list, or leaves it there for another turn (addToWalk).
 func (s *Store) endTurn(ctx context.Context, t walkTitle, end walkEnd) error {
 	return s.changeTurn(ctx, t.source, func(st *Store, list *Walk) error { return st.takeOff(ctx, list, t, end) })
 }
 
 func (s *Store) takeOff(ctx context.Context, list *Walk, t walkTitle, end walkEnd) error {
-	n, err := changedRows(s.db.ExecContext(ctx, `DELETE FROM keep_walk_titles WHERE id=?`, t.id))
+	n, err := changedRows(s.db.ExecContext(ctx, `DELETE FROM keep_walk_titles WHERE id=? AND asked=?`, t.id, t.asked))
+	if err == nil && n == 0 {
+		n, err = changedRows(s.db.ExecContext(ctx, `UPDATE keep_walk_titles SET begun_at=0,due_at=1,silent=0 WHERE id=?`, t.id))
+		list.Total += int(n)
+	}
 	if err != nil || n == 0 {
 		return err
 	}
@@ -464,7 +470,7 @@ func (s *Store) takeOff(ctx context.Context, list *Walk, t walkTitle, end walkEn
 	for i, key := range end.each {
 		titles[i].Key = key
 	}
-	added, err := s.addToWalk(ctx, t.source, titles)
+	added, err := s.addToWalk(ctx, t.source, titles, false)
 	list.Total += added
 	switch {
 	case err != nil:
@@ -507,7 +513,8 @@ func (w *Walks) end(ctx context.Context) error {
 	return err
 }
 
-// backTurn puts t back, as it is, to have its turn at until, or a moment after now.
+// backTurn puts t back, as it is, to have its turn at until, or a moment after now. One that
+// was added again meanwhile waits for nothing.
 func (s *Store) backTurn(ctx context.Context, t walkTitle, now, until time.Time) error {
 	return s.changeTurn(ctx, t.source, func(st *Store, _ *Walk) error { return st.putBack(ctx, t, now, until) })
 }
@@ -518,7 +525,7 @@ func (s *Store) putBack(ctx context.Context, t walkTitle, now, until time.Time) 
 	} else if last := now.Add(walkLongest); until.After(last) {
 		until = last
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_walk_titles SET begun_at=0,due_at=?,silent=? WHERE id=?`, ms(until), t.silent, t.id)
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_walk_titles SET begun_at=0,due_at=CASE WHEN asked=? THEN CAST(? AS BIGINT) ELSE 1 END,silent=CASE WHEN asked=? THEN ? ELSE 0 END WHERE id=?`, t.asked, ms(until), t.asked, t.silent, t.id)
 	return err
 }
 

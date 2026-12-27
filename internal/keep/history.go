@@ -186,7 +186,6 @@ var (
 	historyAttempt = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	historyField   = regexp.MustCompile(`^[a-z][A-Za-z0-9]{0,30}$`)
 	historyEpisode = regexp.MustCompile(`^[a-z]{1,16}:[0-9]{1,19}$`)
-	historyVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	historyAccount = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
 )
 
@@ -224,7 +223,7 @@ func (e HistoryEvent) clean() HistoryEvent {
 	if !historyAccount.MatchString(e.Account) || SafeName(e.Account) != e.Account {
 		e.Account = ""
 	}
-	if !historyVersion.MatchString(e.Version) {
+	if !VersionID(e.Version) {
 		e.Version = ""
 	}
 	if e.Detail.Coverage != "" {

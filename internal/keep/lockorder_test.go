@@ -395,7 +395,7 @@ func TestWritersOfVersionsLockInOrder(t *testing.T) {
 		// The first stands again, and is searched for, as the other one ends.
 		{"another version for the first", []string{`UPDATE keep_bindings SET bound_by='' WHERE keep_id NOT IN ` + further, `UPDATE keep_titles SET has_version=0 WHERE scope='title' AND version_of IS NULL`,
 			`INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(` + fmt.Sprint(one.ID) + `,'owner','',0)`}, func(ctx context.Context, tx *sql.Tx) error {
-			return in(tx).SetVersions(ctx, keeper, ep(1), first)
+			return in(tx).SetVersions(ctx, keeper, ep(1), first, nil)
 		}, []string{"keep_losses", "keep_season_candidates", "keep_seasons"}},
 		// With the copy it had, which another title has too and has lost.
 		{"the first one again", []string{`UPDATE keep_bindings SET bound_by='match' WHERE keep_id NOT IN ` + further,

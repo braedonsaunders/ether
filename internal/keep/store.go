@@ -52,7 +52,7 @@ func scopeOf(key core.RatingKey) Scope {
 
 // AutoSlot is the slot of a title's first row, which a Keep press makes, and the name of
 // the version it stands for (versions.go).
-const AutoSlot = "auto"
+const AutoSlot = core.KeepFirstVersion
 
 // Keep is one kept title in one slot, which it has for as long as it is kept.
 type Keep struct {
@@ -71,6 +71,7 @@ type Keep struct {
 	// the first one alone, with Profile. One that is kept stays in its own, whoever
 	// keeps it as well. It is not read.
 	Versions []Version
+	unready  error // why it cannot be kept in them now
 	// Several says that the title has rows of further versions. Get and Find read it.
 	Several bool
 
@@ -720,6 +721,9 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 				}
 			}
 			if n > 0 && len(k.Versions) > 0 {
+				if k.unready != nil {
+					return k.unready
+				}
 				st := s.WithTx(tx)
 				if _, err := st.setVersions(ctx, []int64{got.ID}, k.Versions); err != nil {
 					return err
@@ -953,7 +957,7 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 				return err
 			}
 			if err == nil && is.show && was.listed && !is.listed { // it goes by the show's versions from now on
-				err = st.versionsSet(ctx, id, false)
+				err = st.versionsSet(ctx, false, id)
 			}
 			if left = err == nil && was.own && !is.own; !left {
 				return err

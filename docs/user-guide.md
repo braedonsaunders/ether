@@ -1194,6 +1194,27 @@ them, and plays these titles like any other.
 allows. With one 4K profile you can keep debrid copies alone and still play from Usenet
 on demand.
 
+**Add another version** keeps titles in one more quality beside that of home, for example a
+smaller copy for phones. Give it a name and a quality profile, and choose whether new movies,
+new shows or both get it. Then Ether asks whether the titles you keep already get it too, and
+says how many these are and how long looking for them takes. With **Not now** they stay as
+they are; **Give it to present titles** asks again later. Each title gets one more copy, so
+this needs space on your accounts. The page works through them while it is open, and says how
+many are left if you stop it. **Remove** takes a version from new titles only, or from present
+ones too, and it leaves the settings when no title has it any more. The copies stay on your
+accounts. **Keep takes copies from** goes for every version.
+
+With several versions the page of a kept movie, episode or show has **Kept versions**: where
+each one is, and a switch to keep this title in it or not. What you switch there is chosen
+for this title, and changes for the household leave it alone until you press **As the
+household has it**. Movies and episodes can be searched for in one version alone. An episode
+that only its show keeps goes with the versions of the show. One that is also kept by itself
+gets the versions that its show has, and a version you switch off at the show stays with such
+an episode until you switch it off there.
+
+A version leaves the settings when no title has it any more. Titles that are kept in it alone
+stay: give them another version or let them go first.
+
 ### Let Ether handle Radarr and Sonarr downloads
 
 Open **Integrations › Radarr** or **Sonarr** and manage the connection. Existing
@@ -1323,7 +1344,8 @@ For an imported profile a sync sets all of this again, except that off stays off
 The page of a kept film or episode shows its copy under **Kept copy**, and what
 the profile still wants. **Look for a better copy** searches once. The title
 keeps its copy until a better one is there, and says afterwards whether there was
-one. If Ether may not replace the copy, it says why: you picked it yourself, for
+one. The copy that it had before stays on your account: Ether does not remove it
+by itself. If Ether may not replace the copy, it says why: you picked it yourself, for
 example. This needs permission to manage Sources.
 
 ## How releases are ranked

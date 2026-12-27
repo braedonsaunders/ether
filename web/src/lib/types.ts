@@ -480,7 +480,13 @@ export interface ReleaseSources {
 
 /** One version the household keeps; "household" is the one every kept title has. */
 export interface KeepVersion {
+  /** Empty for a new one: the server gives it one. */
   id: string;
+  name?: string;
+  /** The quality profile of a further version; the first one has that of each title. */
+  profile?: string;
+  /** Which new titles get a further version, by default movies and shows. */
+  for?: "" | "movie" | "show" | "none";
   /** Where its copies come from, within what the title's profile allows. */
   sources?: ReleaseSources | null;
 }
@@ -1081,6 +1087,8 @@ export interface Bootstrap {
   plexEnabled?: boolean;
   /** True when at least one enabled plugin contributes seasonal themes. */
   hasSeasons?: boolean;
+  /** True when titles are kept in further versions; only a title is asked for them then. */
+  keepVersions?: boolean;
 }
 export interface ProviderSpeedResult {
   status: string;

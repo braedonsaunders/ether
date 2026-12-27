@@ -43,6 +43,9 @@ type Runner struct {
 	// Profiles are the profiles that others have taken the place of. What is kept with
 	// one of them gets the other at the start of a turn, before any job. Nil: none.
 	Profiles func() []keep.ProfileMove
+	// Versions are the household's further versions. What is kept in one gets its profile, at
+	// the start of a term and when they have changed. Nil: none.
+	Versions func() []keep.Version
 	// AddsOn reports whether a Keep add can reach any account here now
 	// (the provider kinds switched on, debrid.KeepAddsAvailable). While it
 	// does, jobs parked because adds were off are made due when a term
@@ -257,7 +260,7 @@ type verdict struct {
 func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
 	shows.members.Store(true) // another leader's term may have left something
 	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, repairs: r.Repairs, repairState: &repairState{}, alerts: r.Alerts, alertState: &alertState{},
-		off: r.off, profiles: r.Profiles}
+		off: r.off, profiles: r.Profiles, versions: r.Versions}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
 		if w.epoch == 0 {
@@ -433,6 +436,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	}
 	if w.profiles != nil {
 		if err := w.store.MoveProfiles(ctx, w.profiles()); err != nil {
+			return verdict{err: err}
+		}
+	}
+	if w.versions != nil {
+		if err := w.store.FollowVersions(ctx, w.versions(), w.off != nil && w.off()); err != nil {
 			return verdict{err: err}
 		}
 	}
@@ -896,6 +904,7 @@ type worker struct {
 	off   func() bool // Keep is switched off; nil: never
 
 	profiles func() []keep.ProfileMove
+	versions func() []keep.Version
 	// noJobs is set for a turn that starts no job: it leaves alone the open
 	// adds that only their job can finish.
 	noJobs bool

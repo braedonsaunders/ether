@@ -250,6 +250,109 @@ HTTP 409 with code `nothing_to_search`, beside an older server HTTP 409 with cod
 serves its own library, gives HTTP 404 with `source_gone`. Stopping where there never was a list gives HTTP 404. A filter and `source` give
 HTTP 503 with code `keep_upgrading` until the index of the kept list is built. While Keep is off the preview, reading and stopping work.
 
+### Several versions of kept titles
+
+Titles can be kept in further versions beside the first, each with a quality profile and a
+copy of its own. They are in the settings, `keep.versions`, beside `household`:
+
+```json
+{ "versions": [
+  { "id": "household" },
+  { "id": "", "name": "Phones", "profile": "720p", "for": "movie" }
+] }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Empty for a new one; the server gives it one that stays |
+| `name` | What the household calls it, up to 64 characters, each name once |
+| `profile` | A quality profile. The version follows it when it is renamed or removed |
+| `for` | Which new titles get it: `movie`, `show`, `none`, or empty for movies and shows. An episode that is kept without its show counts as a show |
+
+`household` has the profile of each title and only a `name` and `sources`; a further version
+has no `sources`, and those of `household` go for it too. Only the server gives an `id`: one
+that it does not know is refused. While a server of the cluster is too old for further
+versions none can be added. A save without a version that titles are kept in answers HTTP 409
+with code `version_in_use` and the numbers in `versions`, and saves nothing: take it from them
+first. A server that does not run Keep changes no further version.
+
+A title that somebody begins to keep, by a press, a yes to a request or a list, gets the
+versions for its kind. Beside a server that is too old a press and a yes get HTTP 409 with
+code `older_server`, and lists wait with a title that nobody keeps yet. What is kept already stays as it is, except that the
+titles of a version have its profile when that changes in the settings.
+
+`GET /ether/api/kept/versions` returns `versions`, the further ones: `id`, `name`,
+`profile` and `for`, how many `films`, `episodes` (kept without their show) and `shows` are
+kept in it, `chosen`, for how many of these somebody chose the versions, and `without`, how
+many present titles it is for and do not have it. One that something is kept in and that the
+settings do not have any more has `gone`, and its profile for a name. The two requests that
+follow are the owner's alone, except for titles that somebody names.
+
+`POST /ether/api/kept/versions/{id}/preview` with `{"do":"add"}` says what it means to give
+a version to the titles that are kept now and that it is for:
+
+- `films`, `episodes` and `shows` that would get it, and `left`, all of them together.
+- `seasons`: how many seasons are looked for, at Keep's own pace, `showEpisodes`, how many
+  episodes they have that are out, and `notAuto`, how many of the shows look for nothing by
+  themselves.
+- `chosen`: how many more stay as they are, because somebody chose their versions.
+- `sources`: as in the preview of a [search for many titles](#searching-for-many-kept-titles).
+  Films and episodes go on that list, there only for the copies that are missing.
+
+With `{"do":"remove"}` it says what it means to take the version from them: `films`,
+`episodes` and `shows` that are kept in it, how many of these are `chosen` and keep it, how
+many others keep it because they are in no other version (`only`), and `left`, how many would
+lose it. The copies stay on the accounts.
+
+`POST /ether/api/kept/versions/{id}/apply` with the same body does that. It works for some
+seconds, a part of the titles at a time, and answers as the preview, with what is `left`, and
+`more`: send it again while that is true. What was done stays done if it is not sent again.
+Take a version from new titles first (`"for": "none"`), or it is refused with code
+`for_new_titles`, and out of the settings when nothing is kept in it any more. While Keep is
+off a version can be taken away and not given.
+
+With `titles`, up to 1,000 keys of films, episodes and shows, `apply` does it for these that
+are kept, also for those whose versions somebody chose. From then on their versions count as
+chosen. This needs `sources.manage` and has no preview. The answer has `left` and `more`, and
+after `remove` `only`. An episode that only its show keeps is left out: its show has the
+versions. `household` cannot be given or taken so.
+
+#### The versions of one title
+
+If the household has further versions, or the title has one, `GET /ether/api/kept/{key}` has
+`versions` beside `keeps`:
+
+- `all`: each version that the title has or could have, the first one first: `id` as in the
+  settings (`household` for the first), `name`, empty for a first one without, `profile` and
+  `kept`. `final` is true for one that the title has and could not be given again. A show in
+  several versions has `held` and `wanted` too: how many of its episodes have a copy in this
+  one, of how many.
+- `chosen`: somebody chose the versions of this title. What the household changes leaves
+  them alone.
+- `byShow`: only its show keeps this episode, so it is in the versions of the show.
+- `goes`: the IDs of those the title would lose as the household has it.
+
+`PUT /ether/api/kept/{key}/versions` with `{"versions": ["household", "v_..."]}` has the title
+kept in just these. `DELETE` on the same path gives it those of the household for its kind
+again; one that no new title gets stays with a title that has it. Both need `sources.manage`
+and answer with `versions`. The body of both can have `was`, the IDs of the versions that the
+title had when you read it: if it has others now nothing changes, and the answer is HTTP 409
+with code `changed`. The copies in a version that goes stay on the accounts. Codes:
+`no_version` (400) for an empty list, `version_gone` (409) to add a version that the household
+does not have or gives no new title, `not_found` (404) for a title nobody keeps,
+`kept_by_show` (409) for an episode of `byShow`,
+`older_server` (409) beside a server that is too old, and `keep_off` (409) if one would be
+added while Keep is off.
+
+A kept show gives its versions to its episodes. An episode that somebody also keeps by itself
+gets those that it lacks and loses none with the show. They are searched for as the show's
+other episodes are: by themselves if the show gets its episodes by itself, else with Search.
+
+The requests that search for one title, review its candidates, pick a release or drop a pick
+take `?version=` with an ID from `all`, and go for that version alone. The first sign-in
+answer, `GET /ether/api/bootstrap`, has `"keepVersions": true` for somebody signed in if the
+household has further versions.
+
 ### Where releases may come from
 
 A quality profile (`quality`) and the household's kept copies (`keep.versions`)
@@ -268,7 +371,8 @@ kept copies hold for Keep alone and only narrow what the profile allows:
 ```
 
 `PUT /ether/api/config/keep` takes `versions` beside `enabled`, and a key that is not
-sent stays as it is. Only the ID `household` is known. An indexer with
+sent stays as it is. `household` is the version that every title has; for others see
+[Several versions](#several-versions-of-kept-titles). An indexer with
 `onlyWhereChosen` (`indexers`) serves only where such a list names it.
 
 Whoever may not serve is not asked: not searched, no feed read, nothing fetched, no
@@ -311,9 +415,15 @@ until that ends.
 | `POST /ether/api/kept/searches` | Searches for many titles, one after the other |
 | `POST /ether/api/kept/searches/preview` | Tells what that would come to |
 | `DELETE /ether/api/kept/searches` | Stops it |
+| `GET /ether/api/kept/versions` | Lists the further versions of the household |
+| `POST /ether/api/kept/versions/{id}/preview` | Tells what a change of one means for present titles |
+| `POST /ether/api/kept/versions/{id}/apply` | Makes that change, a part at a time, or for the titles it names |
+| `PUT /ether/api/kept/{key}/versions` | Keeps the title in just the versions it names |
+| `DELETE /ether/api/kept/{key}/versions` | Keeps it in the versions of the household again |
 
-A keep names its quality profile. `GET /ether/api/kept/profiles` returns `profiles`,
-each with its `name`, how many `titles` (films and episodes) and `shows` are kept with
+A keep names its quality profile. `GET /ether/api/kept/profiles` returns the ids of the
+further `versions` that something is kept in, left out if there are none, and `profiles`, each
+with its `name`, how many `titles` (films and episodes) and `shows` are kept with
 it, how many titles of an import from Sonarr or Radarr are still to be (`imports`), and
 `gone`, true when there is no such profile and none has taken its place. Nothing is
 searched for the titles of such a one, and they keep their copies; a Search answers
@@ -440,9 +550,10 @@ nothing is done for it), and its `titles`. An episode that
 only its show keeps is on no list; its own GET answers it. When the
 catalogue knows the title it has `title` and `year`, and an episode
 `showTitle`, `season` and `episode`. A title can be kept in several versions, each with
-a quality profile and a copy of its own; no route makes further ones yet. `titles` then
-has one for each version with the same `key`, the first version first. A further one has
-`version`, the household's name for it, and its own `profile`; the first one has neither.
+a quality profile and a copy of its own ([Several versions](#several-versions-of-kept-titles)).
+`titles` then has one for each version with the same `key`, the first version first. A
+further one has `version`, its ID, `versionName`, what the household calls it, and its own
+`profile`; the first one has none of these.
 The keep then has `versions`: how many are `ready`, `of` how many, and `status`, that
 of the version that is the furthest from ready, by which the lists count, filter and
 sort the title, once. A further version there never was a copy of has the status
@@ -1338,8 +1449,9 @@ A preview has `titles` (on the list), `counts` (of them that the choice counts),
 are not kept yet it adds up `seasons` and `episodes` to search for, `upcoming` and
 `episodesUnknown`; `unknown` shows have nothing stored, and `uncounted` are beyond the
 first 300. `days` is how long the searches for the seasons take at the least; what the feeds
-bring of one is taken without waiting for its search. Nothing is searched for here,
-so nothing tells what will be found.
+bring of one is taken without waiting for its search. `versions` has the
+[further versions](#several-versions-of-kept-titles) that these titles are kept in, each with
+its `name` and the new titles it is `for`, left out if there are none. Nothing is searched for here, so nothing tells what will be found.
 
 `GET /ether/api/kept-lists` answers
 
@@ -1500,6 +1612,10 @@ and answer
   none.
 - `kept`: where a kept title stands now, as on the kept list: `ready`, `looking`,
   `downloading`, `waiting` or `problem`. Left out for one that is not kept.
+- `versions`: the [further versions](#several-versions-of-kept-titles) that a yes keeps the
+  title in, each with its `name` and the new titles it is `for`, on open requests, left out if
+  there are none. A title that is kept
+  already stays in those that it has.
 - `profiles`: the library profiles that a yes can choose from, for whoever may answer.
 - `people`: everybody who asked, the first one first. `state` is `open`, `approved` or
   `declined`; `via` is how they asked, and there may be new words for it. `shows` is how much

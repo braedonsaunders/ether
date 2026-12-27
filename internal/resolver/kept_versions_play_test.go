@@ -36,8 +36,9 @@ type versionsWorld struct {
 	told   []core.RatingKey // that are kept for another episode
 	other  core.Release     // what a search finds
 	user   *core.User
-	asked  []*core.Title // what each open was asked for
-	silent bool          // the app does not say how it plays
+	asked  []*core.Title     // what each open was asked for
+	silent bool              // the app does not say how it plays
+	names  map[string]string // of the versions, by the slot
 }
 
 func newVersionsWorld(t *testing.T, title *core.Title, other core.Release) *versionsWorld {
@@ -156,6 +157,14 @@ func (w *versionsWorld) keptIn(copies ...string) {
 // play is a play on a node that searches for something else, and says "slot, n searches".
 func (w *versionsWorld) play(ctx context.Context, cfg config.Config, caps core.ClientCaps, prepare func(*Service)) (s *Service, got string) {
 	w.Helper()
+	cfg.Keep.Versions = []config.KeepVersion{{ID: config.KeepVersionHousehold}}
+	w.names = map[string]string{}
+	for i, c := range w.copies {
+		if c.Slot != keep.AutoSlot && i%2 == 1 { // the settings do not have the others any more
+			w.names[c.Slot] = "named " + c.Slot
+			cfg.Keep.Versions = append(cfg.Keep.Versions, config.KeepVersion{ID: c.Slot, Name: "named " + c.Slot, Profile: c.Profile})
+		}
+	}
 	s = w.service(cfg)
 	if prepare != nil {
 		prepare(s)
@@ -172,6 +181,19 @@ func (w *versionsWorld) play(ctx context.Context, cfg config.Config, caps core.C
 			got = p.TorrentID
 		} else {
 			got = w.copies[slices.IndexFunc(w.copies, func(h keep.Held) bool { return h.VaultKey == string(vault.KeyOf(res.Release)) })].Slot
+		}
+	}
+	if version := s.Traces()[0].KeptVersion; res.KeptCopy {
+		want := keptSelectionDetail
+		if version != "" && version != keep.AutoSlot {
+			name, known := w.names[version]
+			if !known {
+				name = w.copies[slices.IndexFunc(w.copies, func(h keep.Held) bool { return h.Slot == version })].Profile
+			}
+			want += ", version " + name
+		}
+		if res.SelectionDetail != want {
+			w.Errorf("says %q, want %q", res.SelectionDetail, want)
 		}
 	}
 	if n := w.inner.searches.Load(); n > 0 != (got == "search") {

@@ -1645,7 +1645,7 @@ func TestSeasonsNothingKept(t *testing.T) {
 // versions has a show be kept in these, as a person says, and its next pass follow.
 func (h *household) versions(k Keep, of ...Version) {
 	h.t.Helper()
-	check(h.t, wishes(h.s).SetVersions(h.t.Context(), keeper, k.TitleKey, of))
+	check(h.t, wishes(h.s).SetVersions(h.t.Context(), keeper, k.TitleKey, of, nil))
 	h.pass(k)
 }
 
@@ -1716,6 +1716,34 @@ func TestSeasonVersionThatComesLater(t *testing.T) {
 	h.days(60, k)
 	if n, got := len(h.searches)-2, h.has(); n != 3 || got != "auto nothing 2, auto w 6, uhd nothing 2, uhd w 6" {
 		t.Errorf("%d searches for two that nobody has, %s", n, got)
+	}
+}
+
+// A version that an episode kept by itself gets from its show is looked for as the show's other
+// episodes are: by itself, unless the show gets nothing by itself.
+func TestSeasonOfAnEpisodeThatGetsAVersion(t *testing.T) {
+	for _, auto := range []bool{true, false} {
+		h := newHousehold(t)
+		h.lists = map[string]string{"tv": "w:1*", "4K": "w:1*"}
+		k, ctx := h.keep(1, 6), t.Context()
+		own := core.EpisodeKey(1, 1, 1)
+		must(h.s.Add(ctx, Keep{TitleKey: own, Profile: k.Profile}, keeper.reason()))
+		keptIn(t, h.s, own, []Version{{ID: AutoSlot}})
+		h.versions(k, Version{AutoSlot, k.Profile}, Version{"uhd", "4K"})
+		h.work()
+		if got := h.has(); got != "auto w 6, uhd w 5" {
+			t.Fatalf("before: %s", got)
+		}
+		if !auto {
+			must(h.db.ExecContext(ctx, `UPDATE keep_titles SET monitor=REPLACE(monitor,'"auto":true','"auto":false') WHERE id=?`, k.ID))
+		}
+		check(t, Service{Store: h.s}.AsHousehold(ctx, keeper, own, func(func(string) bool) []Version { return nil }, nil))
+		h.pass(k)
+		h.clock.db = h.clock.db.Add(time.Hour)
+		h.work()
+		if got, want := h.has(), map[bool]string{true: "auto w 6, uhd w 6", false: "auto w 6, uhd nothing 1, uhd w 5"}[auto]; got != want || !slices.Equal(h.sent, []string{"w"}) {
+			t.Errorf("by itself %t: %s, want %s, sent %v", auto, got, want, h.sent)
+		}
 	}
 }
 

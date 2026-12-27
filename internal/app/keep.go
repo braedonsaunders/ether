@@ -86,6 +86,7 @@ func (a *App) initKeep(installID string) {
 		NewPass:  func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
 		AddsOn:   addsOn,
 		Profiles: a.formerProfiles,
+		Versions: a.keptVersions,
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
 			return a.catalog.PlainEpisodeList(ctx, show)
 		}},
@@ -172,16 +173,17 @@ func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
 // begins to watch feeds: a loop without a season to look at sleeps until then.
 func (a *App) watchKeep() {
 	var was, watched atomic.Bool
-	names := profileNames(a.cfg.Read())
+	names, versions := profileNames(a.cfg.Read()), a.keptVersions()
 	was.Store(a.keepOn())
 	watched.Store(a.watchesFeeds())
 	var mu sync.Mutex
 	a.cfg.Subscribe(func(c config.Config) {
-		// A profile came or went: titles may have one to follow, or none any more.
+		// A profile came or went: titles may have one to follow, or none any more. So
+		// may those of a version that got another one.
 		mu.Lock()
-		now := profileNames(c)
-		moved := !slices.Equal(now, names)
-		names = now
+		now, with := profileNames(c), furtherVersions(c.Keep.Further())
+		moved := !slices.Equal(now, names) || !slices.Equal(with, versions)
+		names, versions = now, with
 		mu.Unlock()
 		if moved {
 			a.keepRunner.Store.Changed(context.Background())
@@ -198,7 +200,27 @@ func (a *App) watchKeep() {
 
 // keptLists is the work for lists, and for watchlists that ask.
 func (a *App) keptLists(leader *keep.Store, addsOn func() bool) *keep.Lists {
-	return &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
+	l := &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
+	if s := a.keptService(); s != nil {
+		l.InVersions = s.InVersions
+	}
+	return l
+}
+
+// furtherVersions are these versions of the household as Keep has them.
+func furtherVersions(of []config.KeepVersion) (out []keep.Version) {
+	for _, v := range of {
+		out = append(out, keep.Version{ID: v.ID, Profile: v.Profile})
+	}
+	return out
+}
+
+// keptVersions are all further versions of the household, and newInVersions those that a new
+// title gets.
+func (a *App) keptVersions() []keep.Version { return furtherVersions(a.cfg.Read().Keep.Further()) }
+
+func (a *App) newInVersions(key core.RatingKey) []keep.Version {
+	return furtherVersions(a.cfg.Read().Keep.FurtherFor(key.Kind() != core.KindMovie))
 }
 
 // profileNames are the names of c's profiles and what the former ones lead to.
@@ -714,7 +736,7 @@ func (a *App) keptService() *keep.Service {
 		s.Tracks = ts.TracksMany
 	}
 	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
-	s.RequestsKnown, s.VersionsKnown = a.keptRequestsKnown, a.keptVersionsKnown
+	s.RequestsKnown, s.VersionsKnown, s.Further = a.keptRequestsKnown, a.keptVersionsKnown, a.newInVersions
 	s.WalksKnown, s.ListShares, s.Source = a.keptWalksKnown, a.keptListShares, a.aloneSource
 	s.AddsOn = func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() || a.keepSet() != "" }
 	s.MaySee = a.maySeeStored

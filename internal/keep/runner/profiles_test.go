@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,5 +62,34 @@ func TestUnknownProfileWaits(t *testing.T) {
 		}
 		h.elapse(s)
 		s = h.settle()
+	}
+}
+
+// The titles of a version that has another profile get it before a job runs, also with Keep
+// off, and also one that is written later with the former profile.
+func TestVersionsAreFollowed(t *testing.T) {
+	h := newHarness(t)
+	h.off.Store(true)
+	film := must(h.s.Add(t.Context(), keep.Keep{TitleKey: core.MovieKey(1), Profile: "HD", Versions: []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}}, reason))
+	var now atomic.Pointer[string]
+	now.Store(new("8K"))
+	h.versions = func() []keep.Version { return []keep.Version{{ID: "uhd", Profile: *now.Load()}} }
+	profile := func() string { return must(h.view.Find(t.Context(), film.TitleKey, keep.ScopeTitle, "uhd")).Profile }
+	h.start()
+	h.idle()
+	if got := profile(); got != "8K" {
+		t.Errorf("after the start %q", got)
+	}
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='4K' WHERE slot='uhd'`))
+	h.s.Changed(t.Context())
+	h.settle()
+	if got := profile(); got != "8K" {
+		t.Errorf("written with what was read before the change: %q", got)
+	}
+	now.Store(new("SD"))
+	h.s.Changed(t.Context())
+	h.settle()
+	if got := profile(); got != "SD" {
+		t.Errorf("after a change %q", got)
 	}
 }

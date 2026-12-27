@@ -26,6 +26,8 @@ type Lists struct {
 	Read func(ctx context.Context, source string) (ListReading, error)
 	// Profile is Service.ProfileFor.
 	Profile ProfileFor
+	// InVersions is Service.InVersions; optional.
+	InVersions func(context.Context, Keep) Keep
 	// AddsOn reports whether some account takes an add. While none does, nothing
 	// new is kept: it would only be searched for.
 	AddsOn func() bool
@@ -139,13 +141,18 @@ func (l *Lists) next(ctx context.Context, all bool) (did bool, wait time.Duratio
 	case piece.state == ListLeaving:
 		err = s.listLeaves(ctx, *piece)
 	default:
-		var profile string
-		if profile, err = (Service{ProfileFor: l.Profile}).profile(ctx, Principal{ID: piece.list.By}, piece.title); err == nil {
+		k := Keep{TitleKey: piece.title, Scope: scopeOf(piece.title), Slot: AutoSlot}
+		if k.Profile, err = (Service{ProfileFor: l.Profile}).profile(ctx, Principal{ID: piece.list.By}, piece.title); err == nil {
+			if l.InVersions != nil {
+				k = l.InVersions(ctx, k)
+			}
 			var viewer int64
 			if l.ViewerOf != nil {
 				viewer = l.ViewerOf(piece.list.Source)
 			}
-			err = s.keepListed(ctx, *piece, profile, viewer)
+			if err = s.keepListed(ctx, *piece, k, viewer); errors.Is(err, ErrOlderServer) {
+				return false, listErrorRetry, nil // the list waits with it
+			}
 		}
 	}
 	switch {
@@ -376,12 +383,12 @@ func (s *Store) listTitle(ctx context.Context, p listPiece, do func(st *Store, l
 	})
 }
 
-// keepListed keeps a title that waits. One that somebody wants already gets the list
+// keepListed keeps the title k, which waits. One that somebody wants already gets the list
 // as another reason and keeps its profile. Of a show that a person wants no more is
 // kept for it, and one that only lists want has what any of them does (together). One
 // that rested goes on as if it were new. viewer is whose own list it is, 0 for none: what
 // they asked for has its yes with it.
-func (s *Store) keepListed(ctx context.Context, p listPiece, profile string, viewer int64) error {
+func (s *Store) keepListed(ctx context.Context, p listPiece, k Keep, viewer int64) error {
 	return s.listTitle(ctx, p, func(st *Store, l List, _ titleOnList) (ListState, error) {
 		if l.Trouble == ListNoProfile {
 			if _, err := st.db.ExecContext(ctx, `UPDATE keep_lists SET trouble='' WHERE id=?`, l.ID); err != nil {
@@ -393,7 +400,6 @@ func (s *Store) keepListed(ctx context.Context, p listPiece, profile string, vie
 				return "", err
 			}
 		}
-		k := Keep{TitleKey: p.title, Scope: scopeOf(p.title), Slot: AutoSlot, Profile: profile}
 		if k.Scope == ScopeShow {
 			_, err := st.keepShow(ctx, k, ShowPolicy{Policy: l.Shows, Feeds: true, Auto: true}, l.reason(), nil)
 			return ListKept, err

@@ -368,7 +368,7 @@ func TestSearchBeforeTheHomeRelease(t *testing.T) {
 // one look for a source that is missing, and its own searches in the history.
 func TestVersionsHaveTheirOwnRounds(t *testing.T) {
 	w := newGapWorld(t, gapJobs()[0], "nothing", gapKinds[1].err) // an hour
-	check(t, keep.Service{Store: w.Store}.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, w.j.TitleKey, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "second", Profile: "4K"}}))
+	check(t, keep.Service{Store: w.Store}.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, w.j.TitleKey, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "second", Profile: "4K"}}, nil))
 	second := must(w.Store.Find(t.Context(), w.j.TitleKey, keep.ScopeTitle, "second"))
 	jobs := []keep.Job{must(w.Store.AddJob(t.Context(), keep.Job{KeepID: w.j.KeepID, Kind: keep.JobAdd})), must(w.Store.AddJob(t.Context(), keep.Job{KeepID: second.ID, Kind: keep.JobAdd}))}
 	start, began := w.now, []time.Duration{0, 30 * time.Minute}

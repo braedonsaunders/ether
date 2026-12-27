@@ -506,7 +506,7 @@ func TestUpgradeOfOneVersion(t *testing.T) {
 		t.Run(tc.version+"/"+tc.row.Name, func(t *testing.T) {
 			w := newUpWorld(t, tc.row)
 			ctx, first := t.Context(), w.keep
-			check(t, w.service().SetVersions(ctx, keep.Principal{ID: 1, Owner: true}, w.title.Key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}))
+			check(t, w.service().SetVersions(ctx, keep.Principal{ID: 1, Owner: true}, w.title.Key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}, nil))
 			second := must(w.Store.Find(ctx, w.title.Key, keep.ScopeTitle, "uhd"))
 			mine := upTorrent(2, 1080)
 			mine.InfoHash, mine.Name = own, "Signal.S01E02.1080p.WEB-DL.H264-OWN"

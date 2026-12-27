@@ -137,7 +137,7 @@ func TestMirrorVersionsEveryWriterOnTwoNodes(t *testing.T) {
 		write func()
 		want  string // the versions that play
 	}{
-		{"a version comes", func() { check(t, service.SetVersions(ctx, keeper, key, all)) }, "auto"},
+		{"a version comes", func() { check(t, service.SetVersions(ctx, keeper, key, all, nil)) }, "auto"},
 		{"it gets a copy", func() { n.bind(uhd(), hold, true) }, "auto uhd"},
 		{"its copy is another one, unproven", func() { n.bind(uhd(), n.torrent(21), false) }, "auto"},
 		{"and the first again", func() { n.bind(uhd(), n.torrent(20), true) }, "auto uhd"},
@@ -184,12 +184,12 @@ func TestMirrorVersionsEveryWriterOnTwoNodes(t *testing.T) {
 			check(t, n.sa.Unbind(ctx, Binding{KeepID: b.KeepID, KeepRevision: must(n.sa.Get(ctx, b.KeepID)).Revision, TitleKey: key, Revision: b.Revision}))
 		}, "uhd"},
 		{"and has one", func() { n.bind(film, n.torrent(22), true) }, "auto uhd"},
-		{"the first is switched off", func() { check(t, service.SetVersions(ctx, keeper, key, []Version{{"uhd", "Best"}})) }, "uhd"},
+		{"the first is switched off", func() { check(t, service.SetVersions(ctx, keeper, key, []Version{{"uhd", "Best"}}, nil)) }, "uhd"},
 		{"and on", func() {
-			check(t, Service{Store: n.sa}.SetVersions(ctx, keeper, key, []Version{{AutoSlot, "4K"}, {"uhd", "Best"}}))
+			check(t, Service{Store: n.sa}.SetVersions(ctx, keeper, key, []Version{{AutoSlot, "4K"}, {"uhd", "Best"}}, nil))
 		}, "auto uhd"},
-		{"the further one goes", func() { check(t, service.SetVersions(ctx, keeper, key, []Version{{AutoSlot, "4K"}})) }, "auto"},
-		{"and comes again", func() { check(t, service.SetVersions(ctx, keeper, key, all)); n.bind(uhd(), n.torrent(20), true) }, "auto uhd"},
+		{"the further one goes", func() { check(t, service.SetVersions(ctx, keeper, key, []Version{{AutoSlot, "4K"}}, nil)) }, "auto"},
+		{"and comes again", func() { check(t, service.SetVersions(ctx, keeper, key, all, nil)); n.bind(uhd(), n.torrent(20), true) }, "auto uhd"},
 		{"nobody keeps it", func() { must(n.sa.RemoveReason(ctx, film.ID, owner)) }, ""},
 	} {
 		tc.write()

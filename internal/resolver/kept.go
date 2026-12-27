@@ -441,6 +441,17 @@ func (p *keptStage) open(try keptTry) *core.Resolution {
 		res.Release.FileName = held.FilePath
 	}
 	res.SelectionDetail, res.KeptCopy = keptSelectionDetail, true
+	if held.Several {
+		s.cfgMu.RLock()
+		name, known := s.keepVersions[held.Slot]
+		if !known && held.Slot != keep.AutoSlot { // not in the settings any more
+			name = held.Profile
+		}
+		if name != "" {
+			res.SelectionDetail += ", version " + name
+		}
+		s.cfgMu.RUnlock()
+	}
 	return res
 }
 

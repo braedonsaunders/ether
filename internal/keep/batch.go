@@ -63,7 +63,10 @@ type Entry struct {
 	Warnings int
 	Sum      *ShowSum // of a show on the searched list
 	seasons  map[int]SeasonProgress
-	here     bool // of a show of which Sum has no episode: there is a copy of one all the same
+	// InVersions is of a show how many of its episodes there are in each version, by its
+	// id; nil for a show in one.
+	InVersions map[string]SeasonProgress
+	here       bool // of a show of which Sum has no episode: there is a copy of one all the same
 	// Left: only lists keep it, or its show, that want it no more. What is held of
 	// it stays, nothing more is done for it, and it warns of nothing.
 	Left bool

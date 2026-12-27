@@ -37,7 +37,10 @@ const WalkStep = walkStep
 // season is that of a show whose season is searched for, 0 for a film or an episode,
 // and begun_at when the turn of the title began, 0 before. due_at is when it can have
 // that, 0 for a title that had none yet: these come first. silent is how many turns
-// brought no answer from any source.
+// brought no answer from any source. With missing a film or an episode is searched for
+// only in the versions that miss a copy, and never for a better one. asked counts how
+// often the title was added while it was here, and seen is what that was when its turn began:
+// a turn takes it off only if they are the same (addToWalk).
 //
 // The index of keep_jobs has those that walkWaitingSQL counts.
 const walkTables = `
@@ -117,6 +120,7 @@ var passes = []struct {
 	{ErrUnknownCopy, PassedUnknown},
 	{ErrRenumbered, PassedUnknown},
 	{ErrAccountFrozen, PassedFrozen},
+	{errCopied, PassedCopied},
 }
 
 func passedFor(err error) (Passed, bool) {
@@ -285,18 +289,25 @@ func (s Service) SearchTitles(ctx context.Context, p Principal, source string, t
 		if err != nil {
 			return err
 		}
-		if w, err = st.walk(ctx, source); err != nil && !errors.Is(err, ErrNotFound) {
-			return err
-		} else if err != nil || !w.Ended.IsZero() {
-			w = Walk{Source: source, By: p.ID, At: now, Turned: now}
-		}
-		if added, err = st.addToWalk(ctx, source, titles); err != nil || added == 0 {
-			return err
-		}
-		w.Total += added
-		return st.putWalk(ctx, w)
+		w, added, err = st.growWalk(ctx, source, p.ID, now, titles, false)
+		return err
 	})
 	return w, added, err
+}
+
+// growWalk adds the titles to the list of source, which is locked, and begins it for by if
+// there is none that goes on.
+func (s *Store) growWalk(ctx context.Context, source string, by int64, now time.Time, titles []WalkTitle, missing bool) (w Walk, added int, err error) {
+	if w, err = s.walk(ctx, source); err != nil && !errors.Is(err, ErrNotFound) {
+		return w, 0, err
+	} else if err != nil || !w.Ended.IsZero() {
+		w = Walk{Source: source, By: by, At: now, Turned: now}
+	}
+	if added, err = s.addToWalk(ctx, source, titles, missing); err != nil || added == 0 {
+		return w, 0, err
+	}
+	w.Total += added
+	return w, added, s.putWalk(ctx, w)
 }
 
 // walkWaitsOver makes the titles of the list of source due that wait for an answer, after
@@ -351,18 +362,35 @@ func (s *Store) SourcesEdited(ctx context.Context) error {
 }
 
 // addToWalk adds those of the titles that the list of source does not have, and says how
-// many these are. The caller has the list locked.
-func (s *Store) addToWalk(ctx context.Context, source string, titles []WalkTitle) (added int, err error) {
+// many these are. With missing they are searched for only where they miss a copy. The caller
+// has the list locked.
+//
+// One that the list has waits no longer, and is searched for whole if either asks for that. Its
+// turn can have begun, or be about to, and has not seen then what it is added for: a version it
+// got just now, or a better copy. So it is counted (asked), and a turn that did not begin with
+// this number leaves the title another one, however it ends (takeOff).
+func (s *Store) addToWalk(ctx context.Context, source string, titles []WalkTitle, missing bool) (added int, err error) {
+	there := map[WalkTitle]bool{} // one statement changes no row twice
+	titles = slices.DeleteFunc(slices.Clone(titles), func(t WalkTitle) bool {
+		twice := there[t]
+		there[t] = true
+		return twice
+	})
 	for part := range slices.Chunk(titles, 100) {
-		args := make([]any, 0, 3*len(part))
+		args := make([]any, 0, 4*len(part))
 		for _, t := range part {
-			args = append(args, source, int64(t.Key), t.Season)
+			args = append(args, source, int64(t.Key), t.Season, store.BoolInt(missing))
 		}
-		n, err := changedRows(s.db.ExecContext(ctx, `INSERT INTO keep_walk_titles(source,title_key,season) VALUES `+values(len(part), 3)+` ON CONFLICT DO NOTHING`, args...))
-		if err != nil {
+		if err := s.each(ctx, `INSERT INTO keep_walk_titles(source,title_key,season,missing) VALUES `+values(len(part), 4)+`
+ ON CONFLICT(source,title_key,season) DO UPDATE SET asked=keep_walk_titles.asked+1,missing=keep_walk_titles.missing*excluded.missing,silent=0,
+ due_at=CASE WHEN keep_walk_titles.due_at>1 THEN 1 ELSE keep_walk_titles.due_at END RETURNING asked`, func(rows *sql.Rows) error {
+			var asked int
+			err := rows.Scan(&asked)
+			added += store.BoolInt(asked == 0)
+			return err
+		}, args...); err != nil {
 			return 0, err
 		}
-		added += int(n)
 	}
 	return added, nil
 }

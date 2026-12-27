@@ -10,6 +10,7 @@ import { ErrorPanel, MutationError } from "../feedback";
 import { settingHref } from "../SettingFocus";
 import { SettingsRow } from "../SettingsRow";
 import { KeepSources } from "./KeepSources";
+import { KeepVersions } from "./KeepVersions";
 
 /** Where Keep is switched on. */
 export const KEEP_HREF = settingHref("/releases/profiles", "keep-enabled");
@@ -39,9 +40,12 @@ export function KeepSwitchLink() {
 /** The switch for Keep as a whole, with what Keep still needs. */
 export function KeepCard({
   config,
+  inUse,
   onSaved,
 }: {
   config: EtherConfig;
+  /** The further versions that something is kept in. */
+  inUse?: string[];
   /** Reads the settings again. */
   onSaved: () => Promise<void>;
 }) {
@@ -100,6 +104,7 @@ export function KeepCard({
       ) : null}
       {on ? <KeepNeeds config={config} /> : null}
       <KeepSources config={config} onSaved={onSaved} />
+      <KeepVersions config={config} inUse={inUse} onSaved={onSaved} />
     </SettingsSection>
   );
 }

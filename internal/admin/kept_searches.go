@@ -36,20 +36,25 @@ func (h *Handler) keptSearches(r *http.Request, p keep.Principal, path string) (
 	}
 	if preview {
 		is, err := s.PreviewSearch(ctx, p, of)
-		sources := []map[string]any{}
-		for _, l := range is.Sources {
-			// Without a share nothing is asked there, on any day.
-			row := map[string]any{"id": l.ID, "name": l.Name, "perDay": l.Day}
-			if l.Day > 0 {
-				row["days"] = is.Days(l)
-			}
-			sources = append(sources, row)
-		}
 		return map[string]any{"films": is.Films, "episodes": is.Episodes, "seasons": is.Seasons, "searches": is.Searches(), "listed": is.Listed,
-			"notKept": is.Gone, "notAuto": is.NotAuto, "passed": is.Passed, "unread": is.Unread, "sources": sources}, err
+			"notKept": is.Gone, "notAuto": is.NotAuto, "passed": is.Passed, "unread": is.Unread, "sources": keptShares(is)}, err
 	}
 	w, added, err := s.BeginSearch(ctx, p, of)
 	return map[string]any{"added": added, "total": w.Total, "left": w.Left()}, err
+}
+
+// keptShares says how long the list takes at each source with a daily limit.
+func keptShares(is keep.SearchPreview) []map[string]any {
+	sources := []map[string]any{}
+	for _, l := range is.Sources {
+		// Without a share nothing is asked there, on any day.
+		row := map[string]any{"id": l.ID, "name": l.Name, "perDay": l.Day}
+		if l.Day > 0 {
+			row["days"] = is.Days(l)
+		}
+		sources = append(sources, row)
+	}
+	return sources
 }
 
 func onlySource(q url.Values) bool {

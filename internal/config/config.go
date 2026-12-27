@@ -118,23 +118,30 @@ type MediUX struct {
 // kept stays, and stays protected.
 type Keep struct {
 	Enabled bool `json:"enabled"`
-	// Versions are the versions the household keeps of a title. Today there is
-	// one, KeepVersionHousehold, and without an entry it has the defaults.
+	// Versions are the versions the household keeps of a title. The first one,
+	// KeepVersionHousehold, is always there, and without an entry it has the defaults.
 	Versions []KeepVersion `json:"versions,omitempty"`
 }
 
-// KeepVersionHousehold is the id of the version every kept title has.
+// KeepVersionHousehold is the id of the first version. Each title has the profile there
+// that it would be played with at home, and it is for all titles.
 const KeepVersionHousehold = "household"
 
 // KeepVersion is one version the household keeps.
 type KeepVersion struct {
-	ID string `json:"id"`
+	ID string `json:"id"` // given by the server (AssignKeepVersionIDs)
+	// Name is what people call it.
+	Name string `json:"name,omitempty"`
+	// Profile is the quality profile of a further version, and For are the titles that
+	// get it when they are kept (KeepForAll). The first version has neither.
+	Profile string `json:"profile,omitempty"`
+	For     string `json:"for,omitempty"`
 	// Sources is where its copies may come from, within what the title's quality
-	// profile allows; nil is as the profile.
+	// profile allows; nil is as the profile. What the first version has goes for all.
 	Sources *core.ReleaseSources `json:"sources,omitempty"`
 }
 
-// Sources is where the copies of the household's version may come from.
+// Sources is where copies may come from, by the first version.
 func (k Keep) Sources() *core.ReleaseSources {
 	for _, v := range k.Versions {
 		if v.ID == KeepVersionHousehold {
@@ -1629,6 +1636,10 @@ func openStore(dataDir string, restored bool) (*Store, error) {
 		if notes := normalizeQuality(&cfg.Quality); len(notes) > 0 {
 			upgraded = true
 			slog.Info("config: settled quality profiles", "changes", notes)
+		}
+		if notes := settleKeepVersions(&cfg.Keep); len(notes) > 0 {
+			upgraded = true
+			slog.Warn("config: settled the versions that titles are kept in", "changes", notes)
 		}
 		if restored {
 			if !cfg.LLM.OwnerConfigured && !cfg.LLM.DefaultApplied && !cfg.LLM.HasOwnerChatSettings() {

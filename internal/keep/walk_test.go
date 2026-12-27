@@ -393,7 +393,8 @@ func TestListIsAddedToAndStopped(t *testing.T) {
 	if n := w.count(`SELECT COUNT(*) FROM keep_walk_titles`); n != 0 || w.next() != 0 {
 		t.Errorf("%d are left", n)
 	}
-	if l := w.list(); l.Searched != 1 || l.Total != 250 || l.Left() != 0 || l.Ended.IsZero() {
+	// The first one was asked for again in its turn, so it had another one to come.
+	if l := w.list(); l.Searched != 1 || l.Total != 251 || l.Left() != 0 || l.Ended.IsZero() {
 		t.Errorf("stopped: %+v", l)
 	}
 	if jobs := activeJobs(t, w.s, must(w.s.Find(ctx, titles[1].Key, ScopeTitle, AutoSlot))); len(jobs) != 1 || !jobs[0].OfList() {
@@ -409,7 +410,7 @@ func TestListIsAddedToAndStopped(t *testing.T) {
 	// Stopped while its turn is just beginning: nothing begins.
 	next := must(w.s.walkTitle(ctx, SearchMany, false))
 	check(t, w.svc.StopWalk(ctx, w.one, SearchMany))
-	if _, err := w.walks.begin(ctx, next, Walk{By: 1}, w.clock.db); !errors.Is(err, errWalkStopped) || len(must(w.s.Jobs(ctx, must(w.s.Find(ctx, titles[6].Key, ScopeTitle, AutoSlot)).ID))) != 1 {
+	if _, err := w.walks.begin(ctx, next, Walk{By: 1}, w.clock.db); !errors.Is(err, errWalkChanged) || len(must(w.s.Jobs(ctx, must(w.s.Find(ctx, titles[6].Key, ScopeTitle, AutoSlot)).ID))) != 1 {
 		t.Errorf("begun after Stop: %v", err)
 	}
 	if err := w.svc.StopWalk(ctx, w.one, "other"); !errors.Is(err, ErrNotFound) {
@@ -1111,7 +1112,7 @@ func TestVersionsWaitTogether(t *testing.T) {
 			w := newWalkWorld(t)
 			ctx := t.Context()
 			title := w.films(1, 1)[0].Key
-			check(t, w.svc.SetVersions(ctx, w.one, title, []Version{{ID: AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}))
+			check(t, w.svc.SetVersions(ctx, w.one, title, []Version{{ID: AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}, nil))
 			for _, id := range must(w.s.readIDs(ctx, `SELECT id FROM keep_titles WHERE title_key=?`, int64(title))) {
 				w.waits(id, JobNoRelease, 6*time.Hour)
 			}
@@ -1213,7 +1214,7 @@ func TestNoTitleHoldsUpTheOthers(t *testing.T) {
 				w.anew()
 				title := w.films(n, 1)[0]
 				if versions == 2 {
-					check(t, w.svc.SetVersions(ctx, w.one, title.Key, []Version{{ID: AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}))
+					check(t, w.svc.SetVersions(ctx, w.one, title.Key, []Version{{ID: AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}, nil))
 					for _, id := range must(w.s.readIDs(ctx, `SELECT id FROM keep_titles WHERE title_key=?`, int64(title.Key))) {
 						w.waits(id, JobNoRelease, 6*time.Hour)
 					}

@@ -244,7 +244,7 @@ func TestWhoAsksForBlocks(t *testing.T) {
 		"bringShow":           "bindPage",
 		"standUp":             "formerAllowed",
 		"formerAllowed":       asks,
-		"setVersions":         "lockVersions",
+		"changeVersions":      "formerCopies",
 		"upgradeTo":           "offerCopies",
 		"offerCopies":         asks,
 		"upgradeEach":         asks,

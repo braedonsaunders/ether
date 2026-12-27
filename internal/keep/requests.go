@@ -480,14 +480,15 @@ func (s Service) AnswerRequest(ctx context.Context, p Principal, id int64, a Req
 	if err != nil {
 		return err
 	}
-	var profile string
+	yes := Keep{TitleKey: shown.Title, Scope: scopeOf(shown.Title), Slot: AutoSlot}
 	var lacking error
 	if waits := shown.waiting(); a.Yes && len(waits) > 0 {
-		profile, lacking = s.profile(ctx, Principal{ID: waits[0].Viewer}, shown.Title)
+		yes.Profile, lacking = s.profile(ctx, Principal{ID: waits[0].Viewer}, shown.Title)
 		// A chosen one takes its place, but says nothing of the title in the catalogue.
 		if a.Profile != "" && (lacking == nil || errors.Is(lacking, errNoHomeProfile)) {
-			profile, lacking = a.Profile, nil
+			yes.Profile, lacking = a.Profile, nil
 		}
+		yes = s.inVersions(ctx, yes)
 	}
 	return s.changeRequests(ctx, func(st *Store) error {
 		now, err := st.lockAsks(ctx)
@@ -517,7 +518,7 @@ func (s Service) AnswerRequest(ctx context.Context, p Principal, id int64, a Req
 						return err
 					}
 				}
-				if err := st.keepAsked(ctx, q.Title, who, profile, lacking); err != nil {
+				if err := st.keepAsked(ctx, yes, who, lacking); err != nil {
 					return err
 				}
 			}
@@ -530,10 +531,9 @@ func (s Service) AnswerRequest(ctx context.Context, p Principal, id int64, a Req
 	})
 }
 
-// keepAsked keeps a title for one who asked for it, as a press of theirs would. lacking
+// keepAsked keeps the title k for one who asked for it, as a press of theirs would. lacking
 // is why there is no profile, if there is none: the error of a title that needs one.
-func (s *Store) keepAsked(ctx context.Context, key core.RatingKey, who Asker, profile string, lacking error) error {
-	k := Keep{TitleKey: key, Scope: scopeOf(key), Slot: AutoSlot, Profile: profile}
+func (s *Store) keepAsked(ctx context.Context, k Keep, who Asker, lacking error) error {
 	if k.Scope == ScopeShow {
 		_, err := s.keepShow(ctx, k, ShowPolicy{Policy: who.Wish, Feeds: true, Auto: true}, who.reason(), lacking)
 		return err

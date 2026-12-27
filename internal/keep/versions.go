@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -214,13 +215,23 @@ func ofVersion(rows []Keep, version string) ([]Keep, error) {
 	return rows, nil
 }
 
-// versionChange is what setVersions did.
+// VersionID reports whether a version can have this id.
+func VersionID(id string) bool { return core.KeepVersionID(id) }
+
+// versionChange is what changeVersions did.
 type versionChange struct {
-	came, went []string // the versions that some title has now, or has no more
+	of []titleChange // by the titles for which one came or went
 	// missing are the rows that have no copy: the first rows that stand for a version again
 	// and found theirs gone, and the new ones.
 	missing []int64
 	did     bool
+	more    bool // not only that some went: one came, or has another profile
+}
+
+// titleChange are the versions that a title has now, or has no more.
+type titleChange struct {
+	key        core.RatingKey
+	came, went []string
 }
 
 // othersHaveSQL are n torrents with the slots of the titles that have a copy of one or an
@@ -254,27 +265,50 @@ func (s *Store) OthersHave(ctx context.Context, slot string, torrents []string) 
 	return out, nil
 }
 
-// setVersions has titles, or a show, by their first rows, be kept in just these
-// versions: the one way a further row comes, changes or goes, and the only one in which
-// a first row begins or ceases to stand for a version. Two may have the same profile;
-// they are told apart by their names alone. What a version had stays on its account and
-// in the vault. The first rows are locked, and nothing after them.
-//
-// It begins no work and tells nobody: that is its caller's.
-func (s *Store) setVersions(ctx context.Context, titles []int64, want []Version) (out versionChange, err error) {
-	first, further := (*Version)(nil), map[string]string{}
+// ErrNoVersion is a title that would be kept in no version: whoever wants that ends its keep.
+var ErrNoVersion = errors.New("keep: a title is kept in one version at least")
+
+// wantedVersions are the versions a title is to have.
+type wantedVersions struct {
+	first   *Version
+	further map[string]string // the profiles by the id
+}
+
+func wanted(want []Version) (out wantedVersions, err error) {
+	out.further = map[string]string{}
 	for _, v := range want {
-		if _, twice := further[v.ID]; twice || !historyVersion.MatchString(v.ID) || v.ID == AutoSlot && first != nil {
+		if _, twice := out.further[v.ID]; twice || !VersionID(v.ID) || v.ID == AutoSlot && out.first != nil {
 			return out, fmt.Errorf("keep: invalid version %q", v.ID)
 		}
 		if v.ID == AutoSlot {
-			first = &v
+			out.first = &v
 		} else {
-			further[v.ID] = v.Profile
+			out.further[v.ID] = v.Profile
 		}
 	}
-	if len(want) == 0 || len(titles) == 0 {
-		return out, errors.New("keep: a title is kept in one version at least")
+	if len(want) == 0 {
+		return out, ErrNoVersion
+	}
+	return out, nil
+}
+
+// setVersions has titles, or a show, by their first rows, be kept in just these versions
+// (changeVersions).
+func (s *Store) setVersions(ctx context.Context, titles []int64, want []Version) (versionChange, error) {
+	return s.changeVersions(ctx, titles, func([]Version) []Version { return want })
+}
+
+// changeVersions has titles, or a show, by their first rows, be kept in the versions that
+// change makes of those they are kept in, where one without a profile keeps that of its row:
+// the one way a further row comes, changes or
+// goes, and the only one in which a first row begins or ceases to stand for a version. Two
+// may have the same profile; they are told apart by their names alone. What a version had
+// stays on its account and in the vault. The first rows are locked, and nothing after them.
+//
+// It begins no work and tells nobody: that is its caller's.
+func (s *Store) changeVersions(ctx context.Context, titles []int64, change func([]Version) []Version) (out versionChange, err error) {
+	if len(titles) == 0 {
+		return out, errors.New("keep: there is no title to change the versions of")
 	}
 	if ok, err := s.applied(ctx, "keep", versionIndexStep); err != nil || !ok {
 		return out, cmp.Or(err, ErrPending)
@@ -296,31 +330,44 @@ func (s *Store) setVersions(ctx context.Context, titles []int64, want []Version)
 	}, append(anys(titles), anys(titles)...)...); err != nil {
 		return out, err
 	}
-	came, went := map[string]bool{}, map[string]bool{}
-	var off, on, over []int64
-	edited := map[string][]int64{} // by profile
-	there := map[int64]map[string]bool{}
+	has, there := map[int64][]Version{}, map[int64]map[string]bool{}
 	for _, k := range rows {
 		if k.id == k.title {
 			there[k.id] = map[string]bool{}
+		} else {
+			there[k.title][k.version.ID] = true
+		}
+		if k.stands {
+			has[k.title] = append(has[k.title], k.version)
 		}
 	}
+	want, changes := map[int64]wantedVersions{}, map[int64]*titleChange{}
+	for id := range there {
+		if want[id], err = wanted(change(has[id])); err != nil {
+			return out, err
+		}
+		changes[id] = &titleChange{}
+	}
+	var off, on, over []int64
+	edited := map[string][]int64{} // by profile
 	for _, k := range rows {
-		profile, wanted := further[k.version.ID]
+		of, did := want[k.title], changes[k.title]
+		profile, wanted := of.further[k.version.ID]
 		if k.id == k.title {
-			if wanted = first != nil; wanted {
-				profile = first.Profile
+			did.key = k.key
+			if wanted = of.first != nil; wanted {
+				profile = of.first.Profile
 			}
 			switch {
 			case wanted && !k.stands:
-				on, came[AutoSlot] = append(on, k.id), true
+				on, did.came = append(on, k.id), append(did.came, AutoSlot)
 			case !wanted && k.stands:
-				off, went[AutoSlot] = append(off, k.id), true
+				off, did.went = append(off, k.id), append(did.went, AutoSlot)
 			}
-		} else if there[k.title][k.version.ID] = true; !wanted {
-			over, went[k.version.ID] = append(over, k.id), true
+		} else if !wanted {
+			over, did.went = append(over, k.id), append(did.went, k.version.ID)
 		}
-		if wanted && k.version.Profile != profile {
+		if wanted && profile != "" && k.version.Profile != profile {
 			edited[profile] = append(edited[profile], k.id)
 		}
 	}
@@ -331,14 +378,20 @@ func (s *Store) setVersions(ctx context.Context, titles []int64, want []Version)
 		if k.id != k.title {
 			continue
 		}
+		did, further := changes[k.id], want[k.id].further
 		for _, id := range slices.Sorted(maps.Keys(further)) {
 			if !there[k.id][id] {
 				args = append(args, k.key, k.scope, id, further[id], k.id, now, now)
-				came[id], made = true, made+1
+				did.came, made = append(did.came, id), made+1
 			}
 		}
+		if len(did.came)+len(did.went) > 0 {
+			slices.Sort(did.came)
+			slices.Sort(did.went)
+			out.of = append(out.of, *did)
+		}
 	}
-	out.came, out.went = slices.Sorted(maps.Keys(came)), slices.Sorted(maps.Keys(went))
+	out.more = made+len(on)+len(edited) > 0
 	if out.did = made+len(off)+len(on)+len(over)+len(edited) > 0; !out.did {
 		return out, nil
 	}
@@ -778,29 +831,108 @@ func (s Service) versionsKnown(ctx context.Context, want []Version) error {
 
 // SetVersions has a film, an episode or a show that somebody keeps be kept in just these
 // versions, as a person says. It is the only word on whether its first row stands for one:
-// no list, import or feed that brings the title again changes that. A show's episodes
-// follow with its pass, those that somebody keeps by themselves do not. So an episode that
+// no list, import or feed that brings the title again changes that. A version that it has
+// needs no profile here, and then keeps its own. A show's episodes
+// follow with its pass. One that somebody keeps by itself gets what it lacks of them, unless
+// its versions were chosen, and loses none (showKeep.lacks). An episode that
 // only its show keeps has none of its own (ErrNotEligible). While a server of an older
 // version runs none gets a further one (ErrOlderServer).
-func (s Service) SetVersions(ctx context.Context, p Principal, key core.RatingKey, want []Version) error {
+func (s Service) SetVersions(ctx context.Context, p Principal, key core.RatingKey, want []Version, may VersionsMay) error {
+	return s.putVersions(ctx, p, key, versionPress{chosen: true, want: func([]Version) []Version { return want }, may: may})
+}
+
+// VersionsMay is why a title must not come from the versions that it has now to those that a
+// press wants; nil allows all. It is asked beforehand, and once more when nobody else can change
+// the title: only that counts.
+type VersionsMay func(now, want []Version) error
+
+// versionPress is a person's change of the versions of one title.
+type versionPress struct {
+	chosen bool // a person says which they are, and not that they are the household's
+	want   func(now []Version) []Version
+	may    VersionsMay
+	// What was looked up for it before its transaction.
+	known    []Version // that every server knows
+	removals map[accountItem]removal
+}
+
+// allows is why the press cannot be made for a title that has the versions now.
+func (of versionPress) allows(now []Version) error {
+	if of.may == nil {
+		return nil
+	}
+	return of.may(now, of.want(now))
+}
+
+// comes are the versions of want that a title does not have now.
+func comes(now, want []Version) []Version {
+	return slices.DeleteFunc(slices.Clone(want), func(v Version) bool { return hasVersion(now, v.ID) })
+}
+
+// AsHousehold has a title that somebody keeps be kept in the versions of the household again,
+// also if a person had chosen them. household says which these are for a title that has the
+// further versions has. An episode that a show keeps too also stays in those of the show, whose
+// next pass gives it what it lacks of them.
+func (s Service) AsHousehold(ctx context.Context, p Principal, key core.RatingKey, household func(has func(id string) bool) []Version, may VersionsMay) error {
+	is, err := s.VersionsOf(ctx, p, key)
+	if err != nil {
+		return err
+	}
+	if err := s.putVersions(ctx, p, key, versionPress{may: may, want: func(now []Version) []Version {
+		of := append([]Version{{ID: AutoSlot}}, household(func(id string) bool { return hasVersion(now, id) })...)
+		for _, v := range is.Show {
+			if !hasVersion(of, v.ID) && hasVersion(now, v.ID) {
+				of = append(of, Version{ID: v.ID})
+			}
+		}
+		return of
+	}}); err != nil || len(is.Show) == 0 {
+		return err
+	}
+	return s.Store.LookAt(ctx, is.show)
+}
+
+func hasVersion(of []Version, id string) bool {
+	return slices.ContainsFunc(of, func(v Version) bool { return v.ID == id })
+}
+
+// justFirst reports whether these are the versions of a title that has none of its own, but is
+// kept in that of its profile alone. A further one alone is as good as several.
+func justFirst(of []Version) bool { return len(of) == 1 && of[0].ID == AutoSlot }
+
+// putVersions makes a press.
+func (s Service) putVersions(ctx context.Context, p Principal, key core.RatingKey, press versionPress) error {
 	if !p.allows("sources.manage") {
 		return ErrForbidden
 	}
-	if err := s.versionsKnown(ctx, want); err != nil {
-		return err
-	}
+	var went []Version // of a show, with its id
+	var show int64
 	set := func() error {
-		var removals map[accountItem]removal
-		if slices.ContainsFunc(want, func(v Version) bool { return v.ID == AutoSlot }) {
-			k, err := s.Store.Find(ctx, key, scopeOf(key), AutoSlot)
-			if err != nil {
-				return err
-			}
-			if removals, err = s.Store.lookForRemovals(ctx, []int64{k.ID}); err != nil {
+		k, err := s.Store.Find(ctx, key, scopeOf(key), AutoSlot)
+		if err != nil {
+			return err
+		}
+		now, err := s.Store.versions(ctx, k.ID)
+		if err != nil {
+			return err
+		}
+		if err := press.allows(now); err != nil {
+			return err
+		}
+		of := press.want(now)
+		press.known = comes(now, of)
+		if err := s.versionsKnown(ctx, press.known); err != nil {
+			return err
+		}
+		if k.Scope == ScopeShow {
+			show, went = k.ID, slices.DeleteFunc(slices.Clone(now), func(v Version) bool { return v.ID == AutoSlot || hasVersion(of, v.ID) })
+		}
+		if hasVersion(of, AutoSlot) {
+			if press.removals, err = s.Store.lookForRemovals(ctx, []int64{k.ID}); err != nil {
 				return err
 			}
 		}
-		return s.setVersions(ctx, p, key, want, removals)
+		return s.setVersions(ctx, p, key, press)
 	}
 	err := set()
 	if errors.Is(err, errNotLookedAt) {
@@ -810,25 +942,45 @@ func (s Service) SetVersions(ctx context.Context, p Principal, key core.RatingKe
 		return err
 	}
 	s.Store.wake(ctx)
+	for _, v := range went {
+		of := s.leaves(p, v.ID)
+		of.until = time.Time{} // it is one show, and no press goes on with it
+		if _, err := s.leaveEpisodes(ctx, of, show); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// setVersions is SetVersions in its transaction.
-func (s Service) setVersions(ctx context.Context, p Principal, key core.RatingKey, want []Version, removals map[accountItem]removal) error {
+// setVersions is putVersions in its transaction.
+func (s Service) setVersions(ctx context.Context, p Principal, key core.RatingKey, press versionPress) error {
 	// Only what the person changes is judged: a version whose profile is gone meanwhile
 	// keeps nobody from switching off another.
-	profiles := func(st *Store, title int64) error {
+	judge := func(st *Store, title int64) error {
 		now, err := st.versions(ctx, title)
-		for _, v := range want {
-			if err == nil && !slices.Contains(now, v) && (v.Profile == "" || s.KnownProfile != nil && !s.KnownProfile(v.Profile)) {
-				err = ErrNoProfile
+		if err != nil {
+			return err
+		}
+		if err := press.allows(now); err != nil {
+			return err
+		}
+		of := press.want(now)
+		if slices.ContainsFunc(comes(now, of), func(v Version) bool { return v.ID != AutoSlot && !hasVersion(press.known, v.ID) }) {
+			return errNotLookedAt // it had that a moment ago
+		}
+		for _, v := range of {
+			if v.Profile == "" && (v.ID == AutoSlot || hasVersion(now, v.ID)) || slices.Contains(now, v) {
+				continue
+			}
+			if v.Profile == "" || s.KnownProfile != nil && !s.KnownProfile(v.Profile) {
+				return ErrNoProfile
 			}
 		}
-		return err
+		return nil
 	}
 	return s.Store.personTx(ctx, func(tx *sql.Tx) error {
 		st := s.Store.WithTx(tx)
-		st.removals = removals
+		st.removals = press.removals
 		k, err := st.Find(ctx, key, scopeOf(key), AutoSlot)
 		if err != nil {
 			return err
@@ -836,10 +988,13 @@ func (s Service) setVersions(ctx context.Context, p Principal, key core.RatingKe
 		if k.Scope == ScopeShow {
 			sh, err := st.lockShow(ctx, `id=?`, k.ID)
 			if err == nil {
-				err = profiles(st, sh.id)
+				err = judge(st, sh.id)
 			}
 			if err == nil {
-				err = st.setShowVersions(ctx, p, sh, want)
+				err = st.versionsSet(ctx, press.chosen, sh.id)
+			}
+			if err == nil {
+				err = st.changeShowVersions(ctx, sh, p.ID, press.want)
 			}
 			return err
 		}
@@ -853,17 +1008,17 @@ func (s Service) setVersions(ctx context.Context, p Principal, key core.RatingKe
 		if !is.listed {
 			return ErrNotEligible
 		}
-		if err := profiles(st, k.ID); err != nil {
+		if err := judge(st, k.ID); err != nil {
 			return err
 		}
-		did, err := st.setVersions(ctx, []int64{k.ID}, want)
+		did, err := st.changeVersions(ctx, []int64{k.ID}, press.want)
 		if err == nil {
-			err = st.versionsSet(ctx, k.ID, true)
+			err = st.versionsSet(ctx, press.chosen, k.ID)
 		}
 		if err != nil || !did.did {
 			return err
 		}
-		if err := st.recordVersions(ctx, k, did, p.ID); err != nil {
+		if err := st.recordVersions(ctx, did, p.ID); err != nil {
 			return err
 		}
 		if len(did.missing) > 0 && is.own {
@@ -880,23 +1035,72 @@ func (s Service) setVersions(ctx context.Context, p Principal, key core.RatingKe
 	})
 }
 
-// versionsSet writes down for a first row whether a person chose its title's versions.
-func (s *Store) versionsSet(ctx context.Context, title int64, yes bool) error {
+// TitleVersions are the versions that a title is kept in.
+type TitleVersions struct {
+	Now    []Version // the first one first
+	Chosen bool      // a person chose them
+	// ByShow: only its show keeps the episode, which has no versions of its own.
+	ByShow bool
+	// Show are those of the show that keeps an episode too, if it has versions of its own.
+	Show []Version
+	show core.RatingKey
+}
+
+// VersionsOf reads the versions of a film, an episode or a show that somebody keeps.
+func (s Service) VersionsOf(ctx context.Context, p Principal, key core.RatingKey) (out TitleVersions, err error) {
+	if !p.allows("sources.view") {
+		return out, ErrForbidden
+	}
+	return out, s.Store.snapshot(ctx, func(st *Store) error {
+		k, err := st.Find(ctx, key, scopeOf(key), AutoSlot)
+		if err != nil {
+			return err
+		}
+		if err := st.db.QueryRowContext(ctx, `SELECT q.versions_set,CASE WHEN `+ownVersionsSQL+` THEN 0 ELSE 1 END FROM keep_titles q WHERE q.id=?`, k.ID).Scan(&out.Chosen, &out.ByShow); err != nil {
+			return err
+		}
+		out.ByShow = out.ByShow && k.Scope != ScopeShow
+		if out.Now, err = st.versions(ctx, k.ID); err != nil || k.Scope == ScopeShow || key.Kind() != core.KindEpisode {
+			return err
+		}
+		shows, err := st.showsOf(ctx, k.ID)
+		for _, id := range shows {
+			of, err := st.versions(ctx, id.(int64))
+			if err != nil {
+				return err
+			}
+			if !justFirst(of) {
+				sh, err := st.Get(ctx, id.(int64))
+				if err != nil {
+					return err
+				}
+				out.Show, out.show = of, sh.TitleKey
+			}
+		}
+		return err
+	})
+}
+
+// versionsSet writes down for first rows whether a person chose the versions of their titles.
+func (s *Store) versionsSet(ctx context.Context, yes bool, titles ...int64) error {
 	n := store.BoolInt(yes)
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET versions_set=? WHERE id=? AND versions_set<>?`, n, title, n)
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET versions_set=? WHERE versions_set<>? AND id IN (`+marks(len(titles))+`)`, append([]any{n, n}, anys(titles)...)...)
 	return err
 }
 
 // beginVersions gives a show that nobody kept the versions it is to be kept in: whatever
 // it was kept in before ended with it, and so did a person's choice of that.
 func (s *Store) beginVersions(ctx context.Context, sh showRow, k Keep) error {
-	if err := s.versionsSet(ctx, sh.id, false); err != nil {
+	if err := s.versionsSet(ctx, false, sh.id); err != nil {
 		return err
+	}
+	if k.unready != nil {
+		return k.unready
 	}
 	want := k.Versions
 	if len(want) == 0 {
 		of, err := s.versions(ctx, sh.id)
-		if err != nil || len(of) == 1 && of[0].ID == AutoSlot {
+		if err != nil || justFirst(of) {
 			return err
 		}
 		want = []Version{{AutoSlot, k.Profile}}
@@ -905,45 +1109,46 @@ func (s *Store) beginVersions(ctx context.Context, sh showRow, k Keep) error {
 	return err
 }
 
-// setShowVersions is setVersions for a show, which is locked and whose next pass its
-// episodes follow.
-func (s *Store) setShowVersions(ctx context.Context, p Principal, sh showRow, want []Version) error {
-	did, err := s.setVersions(ctx, []int64{sh.id}, want)
-	if err == nil {
-		err = s.versionsSet(ctx, sh.id, true)
-	}
+// changeShowVersions is changeVersions for a show, which is locked and whose next pass its
+// episodes follow. by did it, 0 for nobody.
+func (s *Store) changeShowVersions(ctx context.Context, sh showRow, by int64, change func([]Version) []Version) error {
+	did, err := s.changeVersions(ctx, []int64{sh.id}, change)
 	if err != nil || !did.did {
 		return err
 	}
-	if err := s.recordVersions(ctx, Keep{ID: sh.id, TitleKey: sh.key}, did, p.ID); err != nil {
+	if err := s.recordVersions(ctx, did, by); err != nil {
 		return err
 	}
 	if err := s.askShowLosses(ctx, sh.id); err != nil {
 		return err
 	}
-	at, err := s.DatabaseTime(ctx)
-	if err != nil {
-		return err
-	}
-	if err := s.startOver(ctx, sh.key, at, true, nil); err != nil {
-		return err
+	if did.more {
+		at, err := s.DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		if err := s.startOver(ctx, sh.key, at, true, nil); err != nil {
+			return err
+		}
 	}
 	return s.showChanged(ctx, sh.id)
 }
 
-// recordVersions tells of the versions a person gave a title or took from it.
-func (s *Store) recordVersions(ctx context.Context, k Keep, did versionChange, actor int64) error {
+// recordVersions tells of the versions a person gave titles or took from them.
+func (s *Store) recordVersions(ctx context.Context, did versionChange, actor int64) error {
 	var events []HistoryEvent
-	for _, of := range []struct {
-		ids   []string
-		event string
-	}{{did.went, EventVersionOff}, {did.came, EventVersionOn}} {
-		for _, id := range of.ids {
-			e := HistoryEvent{Title: k.TitleKey, Event: of.event, Actor: actor}
-			if id != AutoSlot {
-				e.Version = id
+	for _, k := range did.of {
+		for _, of := range []struct {
+			ids   []string
+			event string
+		}{{k.went, EventVersionOff}, {k.came, EventVersionOn}} {
+			for _, id := range of.ids {
+				e := HistoryEvent{Title: k.key, Event: of.event, Actor: actor}
+				if id != AutoSlot {
+					e.Version = id
+				}
+				events = append(events, e)
 			}
-			events = append(events, e)
 		}
 	}
 	return s.recordNow(ctx, events...)
@@ -969,6 +1174,15 @@ func (s *Store) readVersions(ctx context.Context, sh *showRow, keeps []showKeep)
 	}
 	for i := range keeps {
 		keeps[i].further = kept[keeps[i].id]
+	}
+	if slices.ContainsFunc(keeps, func(k showKeep) bool { return k.listed && k.lacks(*sh) }) {
+		chosen, err := s.readIDs(ctx, `SELECT vr.keep_id FROM keep_reasons vr CROSS JOIN keep_titles vu WHERE vr.reason='monitor' AND vr.source=? AND vu.id=vr.keep_id AND vu.versions_set=1`, showReason(sh.id).Source)
+		if err != nil {
+			return err
+		}
+		for i := range keeps {
+			keeps[i].chosen = slices.Contains(chosen, keeps[i].id)
+		}
 	}
 	return nil
 }

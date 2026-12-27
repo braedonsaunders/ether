@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -30,7 +31,7 @@ var (
 // keptIn has a title be kept in versions, as a person says.
 func keptIn(t *testing.T, s *Store, key core.RatingKey, versions []Version) {
 	t.Helper()
-	check(t, Service{Store: s}.SetVersions(t.Context(), keeper, key, versions))
+	check(t, Service{Store: s}.SetVersions(t.Context(), keeper, key, versions, nil))
 }
 
 // fails ends the search that a version began with, without a copy.
@@ -133,12 +134,12 @@ func TestVersionsAreWrittenInOnePlace(t *testing.T) {
 	first := versionRow(t, w.s, film, AutoSlot)
 	must(w.s.Add(ctx, Keep{TitleKey: film, Profile: "HD", Versions: onlyFirst}, Reason{ReasonRequest, "2"}))
 	is("kept by another as well", film, all)
-	for _, bad := range [][]Version{nil, {{"uhd", ""}}, {{"uhd", "gone"}}, {{"uhd", "4K"}, {"uhd", "HD"}}, {{AutoSlot, "HD"}, {AutoSlot, "HD"}}, {{"a b", "HD"}}} {
-		if err := svc.SetVersions(ctx, keeper, film, bad); err == nil {
+	for _, bad := range [][]Version{nil, {{"new", ""}}, {{"uhd", "gone"}}, {{"uhd", "4K"}, {"uhd", "HD"}}, {{AutoSlot, "HD"}, {AutoSlot, "HD"}}, {{"a b", "HD"}}} {
+		if err := svc.SetVersions(ctx, keeper, film, bad, nil); err == nil {
 			t.Errorf("%v is taken", bad)
 		}
 	}
-	if err := svc.SetVersions(ctx, actor(3, "keep.use"), film, onlyFirst); !errors.Is(err, ErrForbidden) {
+	if err := svc.SetVersions(ctx, actor(3, "keep.use"), film, onlyFirst, nil); !errors.Is(err, ErrForbidden) {
 		t.Error("anyone may:", err)
 	}
 	keptIn(t, w.s, film, onlyFirst)
@@ -166,7 +167,7 @@ func TestVersionsAreWrittenInOnePlace(t *testing.T) {
 	}
 	must(svc.ChooseEpisode(ctx, keeper, w.show.TitleKey, sxe(1, 3), "", true)) // one of a person's own
 	must(w.s.Add(ctx, Keep{TitleKey: sxe(1, 3), Profile: "HD"}, owner))
-	if err := svc.SetVersions(ctx, keeper, sxe(1, 1), notFirst); !errors.Is(err, ErrNotEligible) {
+	if err := svc.SetVersions(ctx, keeper, sxe(1, 1), notFirst, nil); !errors.Is(err, ErrNotEligible) {
 		t.Error("one that only its show keeps:", err)
 	}
 	keptIn(t, w.s, w.show.TitleKey, notFirst)
@@ -230,7 +231,7 @@ func TestVersionProfiles(t *testing.T) {
 			{"it for another one", []Version{{AutoSlot, "4K"}, {"uhd", "4K"}}, ErrNoProfile, "auto SD, uhd 4K"},
 			{"one that is there instead", []Version{{AutoSlot, "SD"}, {"uhd", "HD"}}, nil, "auto SD, uhd HD"},
 		} {
-			if err := svc.SetVersions(ctx, keeper, key, step.set); !errors.Is(err, step.err) {
+			if err := svc.SetVersions(ctx, keeper, key, step.set, nil); !errors.Is(err, step.err) {
 				t.Errorf("%s of %d: %v, want %v", step.name, key, err, step.err)
 			}
 			if got := versionsOf(t, w.s, key); got != step.want {
@@ -250,7 +251,7 @@ func TestVersionProfiles(t *testing.T) {
 			t.Errorf("told %+v", got)
 		}
 		gone = "HD"
-		check(t, svc.SetVersions(ctx, keeper, key, []Version{{AutoSlot, "SD"}}))
+		check(t, svc.SetVersions(ctx, keeper, key, []Version{{AutoSlot, "SD"}}, nil))
 		if got := versionsOf(t, w.s, key); got != "auto SD" {
 			t.Errorf("itself off: %s", got)
 		}
@@ -277,16 +278,16 @@ func TestVersionsWaitForOlderServers(t *testing.T) {
 	ctx, film := t.Context(), core.MovieKey(1)
 	must(s.Add(ctx, Keep{TitleKey: film, Profile: "HD"}, owner))
 	svc := Service{Store: s, VersionsKnown: func(context.Context) (bool, error) { return false, nil }}
-	if err := svc.SetVersions(ctx, keeper, film, threeOf); !errors.Is(err, ErrOlderServer) {
+	if err := svc.SetVersions(ctx, keeper, film, threeOf, nil); !errors.Is(err, ErrOlderServer) {
 		t.Error("with an older server:", err)
 	}
 	svc.VersionsKnown = nil
 	one := svc
 	one.VersionsKnown = func(context.Context) (bool, error) { t.Error("asked for one version"); return false, nil }
-	if err := one.SetVersions(ctx, keeper, film, []Version{{AutoSlot, "HD"}}); !errors.Is(err, ErrPending) {
+	if err := one.SetVersions(ctx, keeper, film, []Version{{AutoSlot, "HD"}}, nil); !errors.Is(err, ErrPending) {
 		t.Error("one version, without the index:", err)
 	}
-	if err := svc.SetVersions(ctx, keeper, film, threeOf); !errors.Is(err, ErrPending) {
+	if err := svc.SetVersions(ctx, keeper, film, threeOf, nil); !errors.Is(err, ErrPending) {
 		t.Error("without the index:", err)
 	}
 	if _, err := s.Add(ctx, Keep{TitleKey: core.MovieKey(2), Profile: "HD", Versions: threeOf}, owner); !errors.Is(err, ErrPending) {
@@ -318,7 +319,7 @@ func TestVersionsWaitForOlderServers(t *testing.T) {
 		t.Error("an episode of a show with another profile, before the index:", got)
 	}
 	check(t, migrateKeep(t, db, 0))
-	check(t, svc.SetVersions(ctx, keeper, film, threeOf))
+	check(t, svc.SetVersions(ctx, keeper, film, threeOf, nil))
 	// Before a server listens the columns are written, and nothing that grows.
 	for _, m := range store.MigrationScripts(nil) {
 		if m.Component != "keep" || m.Version < versionStep || m.Version > versionIndexStep {
@@ -669,7 +670,7 @@ func TestFirstVersionOnAskedOfItsLogins(t *testing.T) {
 					w.creds[provider] = "new"
 				}
 			}
-			err := Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both)
+			err := Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both, nil)
 			got := "back"
 			if errors.Is(err, bad) && versionsOf(t, w.s, film.TitleKey) == "auto none, uhd 4K" {
 				got, err = "error", nil
@@ -710,7 +711,7 @@ func TestFirstVersionOnAskedInBetween(t *testing.T) {
 				}
 				return tc.begun && was == "after1", nil
 			}})
-			err := Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both)
+			err := Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both, nil)
 			got := "off"
 			if b, jobs := must(w.s.Bindings(ctx, film.ID))[0], activeJobs(t, w.s, film); b.HoldID == h.ID {
 				got = "bound"
@@ -740,7 +741,7 @@ func TestFirstVersionOnAskedInBetween(t *testing.T) {
 		if !known {
 			w.s.changes.accounts = nil
 		}
-		check(t, Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both))
+		check(t, Service{Store: w.s}.SetVersions(ctx, keeper, film.TitleKey, both, nil))
 		if b := must(w.s.Bindings(ctx, film.ID))[0]; b.HoldID != 0 || slices.Contains(asked, "cred") != known {
 			t.Errorf("accounts known %t: asked %v, bound %+v", known, asked, b)
 		}
@@ -1525,15 +1526,26 @@ func TestSeasonProgressOfVersions(t *testing.T) {
 			t.Errorf("%s: %d of %d, want %d of 3", name, p.Held, p.Wanted, held)
 		}
 	}
+	each := func(want map[string]SeasonProgress) {
+		t.Helper()
+		if got := must(w.s.showProgress(t.Context(), w.show.ID, map[string]string{"p": "a"})).versions; !maps.Equal(got, want) {
+			t.Errorf("by version %+v, want %+v", got, want)
+		}
+	}
 	is("nothing", 0, false)
 	at(1, AutoSlot)
 	is("one of two versions", 0, true)
 	at(1, "uhd")
 	is("both", 1, true)
 	at(2, "uhd")
+	each(map[string]SeasonProgress{AutoSlot: {Held: 1, Wanted: 3}, "uhd": {Held: 2, Wanted: 3}})
 	keptIn(t, w.s, w.show.TitleKey, notFirst)
 	w.pass(20)
 	is("only the second", 2, true)
+	each(map[string]SeasonProgress{"uhd": {Held: 2, Wanted: 3}})
+	keptIn(t, w.s, w.show.TitleKey, onlyFirst)
+	w.pass(20)
+	each(nil)
 }
 
 // What gained the rows of a title finds them by its keys, also with statistics from a
@@ -1982,4 +1994,77 @@ func TestSeasonStatementsOfOneVersion(t *testing.T) {
 			check(t, err)
 		}
 	}, [2]int{271, 275})
+}
+
+// A person can say of a title that it is kept as the household has it again: that brings
+// what is missing and searches for it, takes what the household does not have for such a
+// title, and is no choice of theirs any more. A version that the household gives no new
+// title stays where it is.
+func TestAsTheHousehold(t *testing.T) {
+	film, show, own := core.MovieKey(1), core.ShowKey(showNumber), sxe(1, 1)
+	household := func(has func(string) bool) []Version {
+		out := []Version{{"uhd", "4K"}}
+		if has("none") {
+			out = append(out, Version{"none", "SD"})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		set  []Version
+		want string
+	}{
+		{"fewer", onlyFirst, "auto HD, uhd 4K"},
+		{"others", []Version{{"small", "SD"}}, "auto HD, uhd 4K"},
+		{"one that no new title gets", []Version{{AutoSlot, "HD"}, {"none", "SD"}, {"small", "SD"}}, "auto HD, none SD, uhd 4K"},
+		{"the same", []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}, "auto HD, uhd 4K"},
+	} {
+		for _, key := range []core.RatingKey{film, show, own} {
+			s := fixedStore(store.OpenTest(t))
+			ctx, svc := t.Context(), Service{Store: s}
+			must(s.Add(ctx, Keep{TitleKey: key, Scope: scopeOf(key), Profile: "HD"}, owner))
+			keptIn(t, s, key, tc.set)
+			if is := must(svc.VersionsOf(ctx, keeper, key)); !is.Chosen || is.ByShow || !sameVersions(is.Now, tc.set) {
+				t.Errorf("%s, %d: chosen %+v", tc.name, key, is)
+			}
+			svc.VersionsKnown = func(context.Context) (bool, error) { return false, nil }
+			if err, want := svc.AsHousehold(ctx, keeper, key, household, nil), hasVersion(tc.set, "uhd"); errors.Is(err, ErrOlderServer) == want || (err == nil) != want {
+				t.Errorf("%s, %d, with an older server: %v", tc.name, key, err)
+			}
+			svc.VersionsKnown = nil
+			check(t, svc.AsHousehold(ctx, keeper, key, household, nil))
+			if got := versionsOf(t, s, key); got != tc.want || chosen(t, s, key) {
+				t.Errorf("%s, %d: %s, chosen %t", tc.name, key, got, chosen(t, s, key))
+			}
+			for _, v := range must(svc.VersionsOf(ctx, keeper, key)).Now {
+				if n := len(activeJobs(t, s, versionRow(t, s, key, v.ID))); key != show && n != 1 && !(v.ID == AutoSlot && hasVersion(tc.set, AutoSlot)) {
+					t.Errorf("%s, %d: %d searches for %s", tc.name, key, n, v.ID)
+				}
+			}
+		}
+	}
+	s := fixedStore(store.OpenTest(t))
+	svc := Service{Store: s}
+	must(s.Add(t.Context(), Keep{TitleKey: film, Profile: "HD"}, owner))
+	if err := svc.AsHousehold(t.Context(), actor(3, "keep.use"), film, household, nil); !errors.Is(err, ErrForbidden) {
+		t.Error("anybody can:", err)
+	}
+	if err := svc.AsHousehold(t.Context(), keeper, core.MovieKey(2), household, nil); !errors.Is(err, ErrNotFound) {
+		t.Error("not kept:", err)
+	}
+	// A version that it has keeps its profile without being asked for it, and only what comes
+	// is asked of older servers and profiles.
+	keptIn(t, s, film, threeOf)
+	svc.VersionsKnown, svc.KnownProfile = func(context.Context) (bool, error) { return false, nil }, func(string) bool { return false }
+	check(t, svc.SetVersions(t.Context(), keeper, film, []Version{{ID: AutoSlot}, {ID: "small"}}, nil))
+	if got := versionsOf(t, s, film); got != "auto HD, small SD" {
+		t.Error("without profiles:", got)
+	}
+	svc.VersionsKnown = nil
+	if err := svc.SetVersions(t.Context(), keeper, film, []Version{{ID: AutoSlot}, {ID: "uhd"}}, nil); !errors.Is(err, ErrNoProfile) {
+		t.Error("a new one without a profile:", err)
+	}
+	if err := svc.SetVersions(t.Context(), keeper, film, nil, nil); !errors.Is(err, ErrNoVersion) {
+		t.Error("in none:", err)
+	}
 }

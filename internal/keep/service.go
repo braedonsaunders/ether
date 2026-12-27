@@ -93,6 +93,9 @@ type Service struct {
 	// VersionsKnown reports that for further versions (VersionStep); nil for yes. Until
 	// then no title gets one.
 	VersionsKnown func(context.Context) (bool, error)
+	// Further are the versions beside the first one that the household keeps a new title
+	// with this key in; optional.
+	Further func(core.RatingKey) []Version
 	// WalksKnown reports that for lists of titles that are searched for (WalkStep); nil for
 	// yes. Until then none begins.
 	WalksKnown func(context.Context) (bool, error)
@@ -204,7 +207,7 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 	if k.Profile, err = s.profile(ctx, p, key); err != nil {
 		return Keep{}, err
 	}
-	k, err = s.Store.add(ctx, k, p.reason(), rand.Text())
+	k, err = s.Store.add(ctx, s.inVersions(ctx, k), p.reason(), rand.Text())
 	return k, s.refused(key, err)
 }
 

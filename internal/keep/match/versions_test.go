@@ -82,7 +82,7 @@ func newVersions(t *testing.T, names ...string) *manyVersions {
 	for i, name := range names {
 		want[i] = keep.Version{ID: name, Profile: profileOf(name)}
 	}
-	check(t, w.service().SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, episode.Key, want))
+	check(t, w.service().SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, episode.Key, want, nil))
 	w.search()
 	return w
 }
@@ -261,7 +261,7 @@ func TestVersionsStayTogether(t *testing.T) {
 	w.is("waiting no-release, 2, waiting no-release", 6, 1)
 	w.now = w.now.Add(20 * time.Minute)
 	check(t, w.service().SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, episode.Key, []keep.Version{
-		{ID: keep.AutoSlot, Profile: profileOf(keep.AutoSlot)}, {ID: "small", Profile: profileOf("small")}, {ID: "uhd", Profile: profileOf("uhd")}, {ID: "xl", Profile: profileOf("xl")}}))
+		{ID: keep.AutoSlot, Profile: profileOf(keep.AutoSlot)}, {ID: "small", Profile: profileOf("small")}, {ID: "uhd", Profile: profileOf("uhd")}, {ID: "xl", Profile: profileOf("xl")}}, nil))
 	w.names = append(w.names, "xl")
 	for round := 7; round <= 10; round++ {
 		w.work()
@@ -308,7 +308,7 @@ func TestVersionGoesByItsOwnTurn(t *testing.T) {
 		{"blocked", func(w *manyVersions) { w.lists[profileOf("uhd")] = []ranked{{3, 1}} }, "1, 3", 1},
 		{"another profile", func(w *manyVersions) {
 			w.lists["other"] = []ranked{{5, 1}}
-			check(t, w.service().SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, episode.Key, []keep.Version{{ID: keep.AutoSlot, Profile: profileOf(keep.AutoSlot)}, {ID: "uhd", Profile: "other"}}))
+			check(t, w.service().SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, episode.Key, []keep.Version{{ID: keep.AutoSlot, Profile: profileOf(keep.AutoSlot)}, {ID: "uhd", Profile: "other"}}, nil))
 		}, "1, 5", 2},
 		{"searched again", func(w *manyVersions) {
 			w.now = w.now.Add(time.Minute)
@@ -717,7 +717,7 @@ func TestPackOfAnotherVersionComesLast(t *testing.T) {
 				}
 				return core.KeepReview{}, nil, nil
 			}
-			check(t, keep.Service{Store: w.Store}.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}))
+			check(t, keep.Service{Store: w.Store}.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}, nil))
 			row := must(w.Store.Find(t.Context(), key, keep.ScopeTitle, "uhd"))
 			j, r := turn(t, w.Sources, must(w.Store.Jobs(t.Context(), row.ID))[0])
 			if tc.takes && r.Err != nil {
@@ -791,7 +791,7 @@ func TestWhoIsSearchedForBesides(t *testing.T) {
 func TestSearchOfFilmInVersions(t *testing.T) {
 	w := newFilmRun(t)
 	ctx, person := t.Context(), keep.Principal{ID: 1, Owner: true}
-	check(t, keep.Service{Store: w.Store}.SetVersions(ctx, person, w.key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}))
+	check(t, keep.Service{Store: w.Store}.SetVersions(ctx, person, w.key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}, nil))
 	var missing error
 	rows := []core.Release{}
 	at := time.Time{}
@@ -865,7 +865,7 @@ func TestWaitingFilmTakesTheCopyThatIsThere(t *testing.T) {
 	a.Refresh = func(context.Context) debrid.KeepInventory { return a }
 	w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 	service := keep.Service{Store: w.Store}
-	check(t, service.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, w.key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}))
+	check(t, service.SetVersions(t.Context(), keep.Principal{ID: 1, Owner: true}, w.key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}, nil))
 	job := func(version string) keep.Job {
 		k := must(w.Store.Find(t.Context(), w.key, keep.ScopeTitle, version))
 		jobs := must(w.Store.Jobs(t.Context(), k.ID))
