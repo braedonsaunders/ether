@@ -222,10 +222,14 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 }
 
 func (u hardwareUsage) refusal(budget, weight int, uhdDecode bool) error {
+	return u.refusalFor(budget, weight, uhdDecode, false)
+}
+
+func (u hardwareUsage) refusalFor(budget, weight int, uhdDecode, overcommit bool) error {
 	if uhdDecode && u.otherUHDDecode {
 		return errVAAPIUHDDecodeBusy
 	}
-	if u.otherWeight+max(u.ownWeight, weight) > budget {
+	if !overcommit && u.otherWeight+max(u.ownWeight, weight) > budget {
 		return errHardwareCapacity
 	}
 	return nil
@@ -368,11 +372,11 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 		usage := state.usage(key)
 		// Concurrent UHD VA-API inputs from different viewers can hang VCN
 		// even when their downscaled outputs fit the encode budget.
-		refusal := usage.refusal(budget, weight, uhdDecode)
-		if cooling > 0 && c.hardwareTry {
+		refusal := usage.refusalFor(budget, weight, uhdDecode, c.hardwareOvercommit)
+		if cooling > 0 && c.hardwareTry && !c.hardwareOvercommit {
 			refusal = errHardwareCoolingDown
 		}
-		if cooling <= 0 && refusal == nil {
+		if (cooling <= 0 || c.hardwareOvercommit) && refusal == nil {
 			res := &hardwareReservation{gate: g, state: state, device: device, key: key, weight: weight, uhdDecode: uhdDecode, brief: c.hardwareBrief || c.hardwareProbe, log: log}
 			if key.owner.session == "" {
 				res.key = hardwareSlotKey{standalone: res}
@@ -456,13 +460,13 @@ func (r *hardwareReservation) release() {
 }
 
 func (r *hardwareReservation) refusalLocked(c Command, device string, budget, weight int, usage hardwareUsage) error {
-	if time.Now().Before(r.state.until) {
+	if !c.hardwareOvercommit && time.Now().Before(r.state.until) {
 		return errHardwareCoolingDown
 	}
 	if r.device != device || r.released || (r.borrowed != 0 && r.key.owner.session == "") {
 		return errHardwareCapacity
 	}
-	return usage.refusal(budget, weight, c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args))
+	return usage.refusalFor(budget, weight, c.hardwareLoad.amdUHDDecode && hasHardwareDecode(c.Args), c.hardwareOvercommit)
 }
 
 func (r *hardwareReservation) borrow(c Command) error {

@@ -60,11 +60,11 @@ func TestUHDOpeningReservesContinuationAlongsideBroadcast(t *testing.T) {
 				defer gate.mu.Unlock()
 				return gate.devices["qsv:default"].used
 			}
-			if got := used(); got != 6 {
-				t.Fatalf("before any media request, reserved %d units including the broadcast, want 6", got)
+			if got := used(); got != 10 {
+				t.Fatalf("before any media request, reserved %d units including the broadcast, want 10 (2 + 8 overcommit)", got)
 			}
-			if d := s.Decision(); d.MaxHeight != 1080 || d.VideoCodec != "hevc" || d.ToneMap {
-				t.Fatalf("expected a 1080p HDR continuation, got %+v", d)
+			if d := s.Decision(); d.MaxHeight != 2160 || d.VideoCodec != "hevc" || d.ToneMap {
+				t.Fatalf("expected a 2160p HDR continuation without artificial downscaling, got %+v", d)
 			}
 			for _, seg := range []int{0, 5} {
 				s.mu.Lock()
@@ -74,7 +74,7 @@ func TestUHDOpeningReservesContinuationAlongsideBroadcast(t *testing.T) {
 					accel = s.cur.spec.Accel.Name
 				}
 				s.mu.Unlock()
-				if err != nil || accel != AccelQSV || used() != 6 {
+				if err != nil || accel != AccelQSV || used() != 10 {
 					t.Fatalf("segment %d: encoder %q, used %d, error %v", seg, accel, used(), err)
 				}
 			}
@@ -88,13 +88,31 @@ func TestUHDOpeningReservesContinuationAlongsideBroadcast(t *testing.T) {
 	}
 }
 
-func TestUHDOpeningRefusesWithoutViableContinuation(t *testing.T) {
-	m, _, req := uhdCapacityFixture(t, integratedEncodeBudget)
-	if session, err := m.StartHLS(t.Context(), req); err == nil || session != nil {
-		t.Fatalf("admission should refuse before exposing a session, got %v, %v", session, err)
+func TestUHDOpeningOvercommitsGPUInsteadOfRefusing(t *testing.T) {
+	m, gate, req := uhdCapacityFixture(t, integratedEncodeBudget)
+	session, err := m.StartHLS(t.Context(), req)
+	if err != nil || session == nil {
+		t.Fatalf("single GPU should overcommit instead of refusing: session=%v err=%v", session, err)
 	}
-	if got := m.runner.(hardwareRunner).Runner.(*fakeRunner).startCount(); got != 0 {
-		t.Fatalf("started %d encoders without capacity", got)
+	s := session.(*Session)
+	defer s.Close()
+	if got := s.Decision().MaxHeight; got != 2160 {
+		t.Fatalf("expected 2160p HDR on GPU, got %dp", got)
+	}
+	gate.mu.Lock()
+	usedBefore := gate.devices["qsv:default"].used
+	gate.mu.Unlock()
+	if usedBefore != 16 {
+		t.Fatalf("expected 16 units reserved (8 broadcast + 8 UHD overcommit), got %d", usedBefore)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gate.mu.Lock()
+	usedAfter := gate.devices["qsv:default"].used
+	gate.mu.Unlock()
+	if usedAfter != 8 {
+		t.Fatalf("after close, expected broadcast's 8 units, got %d", usedAfter)
 	}
 }
 

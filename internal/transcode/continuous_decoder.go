@@ -28,22 +28,24 @@ type continuousDecoder struct {
 	libraryRoute string // decoder used by the library conversion path
 	took         func() // notes that playout took a picture
 	*continuousProcess
-	frames            chan RawFrame
-	readErr           error
-	workers           sync.WaitGroup
-	reads             [2]atomic.Int64
-	closeOnce         sync.Once
-	releaseLookahead  func()
-	videoPool         *rawVideoPool
-	videoRoute        core.HWAccel
-	liveSpeedKey      liveDecodeSpeedKey
-	liveTrialExpiry   int64
-	hardwareFault     chan struct{}
-	faultOnce         sync.Once
-	faultReason       string // published by closing hardwareFault
-	decodeUnsupported atomic.Bool
-	decodeDeviceFault atomic.Bool
-	videoStarved      atomic.Bool
+	frames              chan RawFrame
+	readErr             error
+	workers             sync.WaitGroup
+	reads               [2]atomic.Int64
+	closeOnce           sync.Once
+	releaseLookahead    func()
+	videoPool           *rawVideoPool
+	videoRoute          core.HWAccel
+	liveSpeedKey        liveDecodeSpeedKey
+	liveTrialExpiry     int64
+	hardwareFault       chan struct{}
+	faultOnce           sync.Once
+	faultReason         string // published by closing hardwareFault
+	decodeUnsupported   atomic.Bool
+	decodeDeviceFault   atomic.Bool
+	decodeHardwareFault atomic.Bool
+	decodeCorruption    atomic.Bool
+	videoStarved        atomic.Bool
 	// waitingSince is when the assembler began waiting for one stream (unix
 	// ns, 0 while not waiting); other is the queue of the stream it is not
 	// waiting for. Together they tell a starving stream from a quiet input.
@@ -186,9 +188,14 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	cmd := Command{Path: st.ffmpeg, Args: args, hardwareDevice: st.hw.Device}
 	if len(hardware.input) != 0 {
 		cmd.hardwareBackend = st.hw.Name
-		cmd.hardwareDecodeOnly, cmd.hardwareTry = true, true
+		cmd.hardwareDecodeOnly, cmd.hardwareTry, cmd.hardwareOvercommit = true, true, hardware.hardwareOvercommit
 		cmd.hardwareLoad.amdUHDDecode = st.feat.amdVAAPIUHDHEVC(st.hw, r.InputVideo)
-		cmd.hardwareRejectedParameters = d.unsupportedHardwareDecode
+		cmd.hardwareRejectedParameters = func() bool {
+			// Upstream HTTP errors, disconnects, and format-unsupported exits say
+			// nothing about the graphics card; only a confirmed hardware fault
+			// should cool down the GPU.
+			return d.unsupportedHardwareDecode() || !d.hasHardwareFault()
+		}
 	}
 	if library != nil && len(library.graph.input) > 0 && r.DecodeOwner != "" && st.feat.amdVAAPIUHDHEVC(st.hw, r.InputVideo) {
 		cmd.hardwareBackend = st.hw.Name
@@ -207,9 +214,15 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			if (hardwareInitCheck{device: true}).failed(line) {
 				d.decodeDeviceFault.Store(true)
 			}
-			if unsupportedHardwareDecode(line) {
+			if strings.Contains(strings.ToLower(line), "hardware accelerator failed to decode") {
+				d.decodeCorruption.Store(true)
+			}
+			unsupported := unsupportedHardwareDecode(line)
+			if unsupported {
 				d.decodeUnsupported.Store(true)
 				reason = unsupportedDecodeReason
+			} else if reason != "" {
+				d.decodeHardwareFault.Store(true)
 			}
 			if reason != "" {
 				d.faultOnce.Do(func() {
@@ -391,6 +404,10 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 
 func (d *continuousDecoder) unsupportedHardwareDecode() bool {
 	return d.decodeUnsupported.Load() && !d.decodeDeviceFault.Load()
+}
+
+func (d *continuousDecoder) hasHardwareFault() bool {
+	return d.decodeDeviceFault.Load() || d.decodeHardwareFault.Load()
 }
 
 func (m *Manager) continuousDecoderArgs(r DecoderRequest, u *url.URL, hardware liveDecodeGraph, videoURL, audioURL string) []string {

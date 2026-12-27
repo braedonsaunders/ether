@@ -99,7 +99,7 @@ func continuationCommand(spec runSpec) Command {
 	plan := planVideo(spec, spec.Info.Video())
 	return Command{
 		Args:           append(plan.inputArgs, "-filter_complex", plan.graph, "-c:v", encoder),
-		hardwareDevice: spec.Accel.Device, hardwareLoad: spec.hardwareLoad(), hardwareTry: true,
+		hardwareDevice: spec.Accel.Device, hardwareLoad: spec.hardwareLoad(), hardwareTry: true, hardwareOvercommit: spec.hardwareOvercommit,
 		hardwareOwner: spec.hardwareOwner, hardwareReservation: spec.hardwareReservation,
 	}
 }

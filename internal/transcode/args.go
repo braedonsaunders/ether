@@ -23,6 +23,7 @@ type runSpec struct {
 	hardwareSkipReason  string
 	hardwareOwner       hardwareOwner
 	hardwareReservation *hardwareReservation
+	hardwareOvercommit  bool
 	vaapiToneDecision   *VAAPIToneDecision
 	ArchiveInput        bool
 	ArchiveTrim         time.Duration

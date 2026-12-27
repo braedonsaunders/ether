@@ -1605,7 +1605,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			curSpec := spec
 			initCheck := hardwareInitCheckFor(args)
 			return startHardwareCommand(launchCtx, s.m.runner, Command{Path: runHW.ffmpeg, Args: args, Dir: runDir, Stdout: stdout,
-				hardwareOwner: curSpec.hardwareOwner, hardwareReservation: curSpec.hardwareReservation, hardwareLoad: curSpec.hardwareLoad(), hardwareDevice: curSpec.Accel.Device, hardwareTry: true, hardwareWait: &hardwareWait,
+				hardwareOwner: curSpec.hardwareOwner, hardwareReservation: curSpec.hardwareReservation, hardwareLoad: curSpec.hardwareLoad(), hardwareDevice: curSpec.Accel.Device, hardwareTry: true, hardwareOvercommit: curSpec.hardwareOvercommit, hardwareWait: &hardwareWait,
 				hardwareRejectedParameters: func() bool {
 					stderr.Flush()
 					diagnostics := r.stderr.String()
@@ -1615,18 +1615,31 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		}
 		launchAttempted = true
 		proc, err = start()
-		if errors.Is(err, errVAAPIUHDDecodeBusy) {
-			if r.previewTap != nil {
-				r.previewTap.finish(nil)
+		for range 2 {
+			if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
+				!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
+				!spec.hardwareOvercommit && spec.hardwareReservation == nil && len(preferredHW.devices()) == 1 &&
+				spec.usesHardwarePipeline() && launchCtx.Err() == nil {
+				spec.hardwareOvercommit = true
+				r.spec = spec
+				proc, err = start()
+				continue
 			}
-			runLog.Info("Using software decode while the UHD decoder is busy")
-			spec.SoftwareDecode = true
-			if s.ownedRelay && boundLiveSoftwareDecode(&spec, nil) {
-				runLog.Info("Lowering live video resolution for software decoding", "height", spec.Decision.MaxHeight)
+			if errors.Is(err, errVAAPIUHDDecodeBusy) && !spec.SoftwareDecode {
+				if r.previewTap != nil {
+					r.previewTap.finish(nil)
+				}
+				runLog.Info("Using software decode while the UHD decoder is busy")
+				spec.SoftwareDecode = true
+				if s.ownedRelay && boundLiveSoftwareDecode(&spec, nil) {
+					runLog.Info("Lowering live video resolution for software decoding", "height", spec.Decision.MaxHeight)
+				}
+				r.spec = spec
+				args, r.previewTap = s.m.appendPreviewTap(spec, buildArgs(spec), runID)
+				proc, err = start()
+				continue
 			}
-			r.spec = spec
-			args, r.previewTap = s.m.appendPreviewTap(spec, buildArgs(spec), runID)
-			proc, err = start()
+			break
 		}
 	}
 	// Run age excludes source preparation, admission and the process start call.
@@ -1696,7 +1709,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 				}
 				if spec.hardwareReservation != nil {
 					hardwareRecovery = true
-				} else {
+				} else if len(preferredHW.devices()) > 1 {
 					if busy == nil {
 						busy = make(map[hardwareRoute]bool)
 					}
@@ -1708,7 +1721,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 						capacityBusy = make(map[continuationAttempt]bool)
 					}
 					capacityBusy[continuationAttempt{routeFor(spec.Accel), spec.hardwareLoad().height}] = true
-				} else {
+				} else if errors.Is(err, ErrVAAPIToneCapacity) || len(preferredHW.devices()) > 1 || spec.hardwareOvercommit {
 					if busy == nil {
 						busy = make(map[hardwareRoute]bool)
 					}

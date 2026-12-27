@@ -7,6 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestHardwareCapacityHoldsUntilProcessExit(t *testing.T) {
@@ -186,5 +189,188 @@ func TestHardwareCapacitySharesRetiringPlaybackSlot(t *testing.T) {
 	next.release()
 	if used := gate.otherLoad(device, other); used != 1 {
 		t.Fatalf("retiring opening should retain its own weight after replacement release: %d", used)
+	}
+}
+
+func TestLiveDecoderUpstreamFailureDoesNotCoolDownGPU(t *testing.T) {
+	gate := &hardwareCapacity{}
+	log := slog.New(slog.DiscardHandler)
+	runner := hardwareRunner{gate: gate, log: log}
+	d := &continuousDecoder{hardwareFault: make(chan struct{})}
+	cmd := Command{
+		Args:               []string{"-hwaccel", "vaapi", "-vaapi_device", "/dev/dri/renderD128"},
+		hardwareDevice:     "/dev/dri/renderD128",
+		hardwareBackend:    AccelVAAPI,
+		hardwareDecodeOnly: true,
+		hardwareTry:        true,
+		hardwareOvercommit: true,
+		hardwareRejectedParameters: func() bool {
+			return d.unsupportedHardwareDecode() || !d.hasHardwareFault()
+		},
+	}
+	child := &fakeProc{done: make(chan struct{}), err: errors.New("exit status 1")}
+	p, err := runner.startUsing(t.Context(), cmd, func(Command) (Process, error) { return child, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate upstream HTTP 403 / disconnect with no GPU fault on stderr.
+	close(child.done)
+	<-p.Done()
+
+	check := Command{Args: []string{"-c:v", "h264_vaapi", "-vaapi_device", "/dev/dri/renderD128"}, hardwareLoad: hardwareLoad{width: 1920, height: 1080}}
+	if avail, _ := gate.availability(check, log); !avail {
+		t.Fatal("upstream decoder failure poisoned GPU cooldown")
+	}
+
+	// Verify liveHardwareDecoder.Next does not reject the GPU route on upstream exit.
+	closedDone := make(chan struct{})
+	close(closedDone)
+	d.continuousProcess = &continuousProcess{ctx: t.Context(), proc: p, done: closedDone, err: child.err, cancel: func() {}}
+	d.frames = make(chan RawFrame)
+	close(d.frames)
+	d.readErr = child.err
+	state := &LiveDecodeState{}
+	lhd := &liveHardwareDecoder{
+		hw:      &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128"}},
+		accel:   core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128"},
+		life:    t.Context(),
+		request: DecoderRequest{LiveDecode: state},
+	}
+	lhd.current.Store(d)
+	if _, err := lhd.Next(t.Context()); !errors.Is(err, child.err) {
+		t.Fatalf("Next() err = %v, want %v", err, child.err)
+	}
+	if state.failover.failed[routeFor(lhd.accel)] {
+		t.Fatal("upstream decoder failure wrongly rejected GPU route")
+	}
+}
+
+func TestLiveDecoderHardwareFaultCoolsDownOnce(t *testing.T) {
+	gate := &hardwareCapacity{}
+	var buf syncBuffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	runner := hardwareRunner{gate: gate, log: log}
+	d := &continuousDecoder{hardwareFault: make(chan struct{})}
+	d.decodeHardwareFault.Store(true)
+	d.faultReason = "The graphics hardware could not decode this video"
+	close(d.hardwareFault)
+	cmd := Command{
+		Args:               []string{"-hwaccel", "vaapi", "-vaapi_device", "/dev/dri/renderD128"},
+		hardwareDevice:     "/dev/dri/renderD128",
+		hardwareBackend:    AccelVAAPI,
+		hardwareDecodeOnly: true,
+		hardwareTry:        true,
+		hardwareOvercommit: true,
+		hardwareRejectedParameters: func() bool {
+			return d.unsupportedHardwareDecode() || !d.hasHardwareFault()
+		},
+	}
+	child := &fakeProc{done: make(chan struct{}), err: errors.New("exit status 1")}
+	p, err := runner.startUsing(t.Context(), cmd, func(Command) (Process, error) { return child, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(child.done)
+	<-p.Done()
+
+	closedDone := make(chan struct{})
+	close(closedDone)
+	d.continuousProcess = &continuousProcess{ctx: t.Context(), proc: p, done: closedDone, err: child.err, cancel: func() {}}
+	d.frames = make(chan RawFrame)
+	close(d.frames)
+	d.readErr = child.err
+	lhd := &liveHardwareDecoder{
+		manager:   &Manager{log: log, runner: runner},
+		hw:        &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128"}},
+		accel:     core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128"},
+		life:      t.Context(),
+		request:   DecoderRequest{LiveDecode: &LiveDecodeState{}},
+		delivered: true,
+	}
+	lhd.current.Store(d)
+	_, _ = lhd.Next(t.Context())
+	if got := strings.Count(buf.String(), "Graphics processor paused after a conversion failed"); got != 1 {
+		t.Fatalf("expected cooldown log once, got %d:\n%s", got, buf.String())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestSingleGPUNeverFallsBackToCPUOnCapacityOrCooldown(t *testing.T) {
+	decode := fakeDecodeCapabilities{allow: func(core.HWAccel, *core.StreamInfo) bool { return true }}
+	vaapi := &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128", Encoders: []string{"h264_vaapi"}}, feat: features{decode: decode}}
+	gate := &hardwareCapacity{}
+	log := slog.New(slog.DiscardHandler)
+	runner := hardwareRunner{gate: gate, log: log}
+	// Fill the entire 8-unit integrated budget and put the device in cooldown.
+	blocker, err := gate.acquire(t.Context(), Command{
+		Args:         []string{"-c:v", "h264_vaapi", "-vaapi_device", "/dev/dri/renderD128"},
+		hardwareLoad: hardwareLoad{width: 3840, height: 2160, tenBit: true},
+	}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.release()
+	gate.mu.Lock()
+	blocker.state.until = time.Now().Add(time.Minute)
+	gate.mu.Unlock()
+
+	m := &Manager{runner: runner, log: log}
+	spec := runSpec{
+		Info:     core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080}}},
+		Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264"},
+	}
+	_, picked := m.selectRunHardware(vaapi, spec, nil, "live", func(*runSpec, *hardwareState) {})
+	if picked.Accel.Name != AccelVAAPI || !picked.hardwareOvercommit {
+		t.Fatalf("expected VAAPI with hardwareOvercommit=true, got accel=%q overcommit=%v", picked.Accel.Name, picked.hardwareOvercommit)
+	}
+	res, err := gate.acquire(t.Context(), Command{
+		Args:               []string{"-c:v", "h264_vaapi", "-vaapi_device", "/dev/dri/renderD128"},
+		hardwareDevice:     picked.Accel.Device,
+		hardwareLoad:       picked.hardwareLoad(),
+		hardwareTry:        true,
+		hardwareOvercommit: picked.hardwareOvercommit,
+	}, log)
+	if err != nil {
+		t.Fatalf("overcommit acquire failed: %v", err)
+	}
+	res.release()
+
+	// Multi-GPU still spills over to an uncontended second GPU.
+	nvenc := &hardwareState{hw: core.HWAccel{Name: AccelNVENC, Encoders: []string{"h264_nvenc"}}, feat: features{decode: decode}}
+	vaapiWithAlt := *vaapi
+	vaapiWithAlt.alternatives = []*hardwareState{nvenc}
+	_, spilled := m.selectRunHardware(&vaapiWithAlt, spec, nil, "live2", func(*runSpec, *hardwareState) {})
+	if spilled.Accel.Name != AccelNVENC || spilled.hardwareOvercommit {
+		t.Fatalf("expected multi-GPU spillover to NVENC, got accel=%q overcommit=%v", spilled.Accel.Name, spilled.hardwareOvercommit)
+	}
+
+	// AMD VCN UHD decode exclusivity must still be enforced even when overcommitting.
+	uhdGate := &hardwareCapacity{}
+	uhdArgs := []string{"-hwaccel", "vaapi", "-c:v", "hevc_vaapi", "-vaapi_device", "/dev/dri/renderD128"}
+	uhdCmd := Command{Args: uhdArgs, hardwareDevice: "/dev/dri/renderD128", hardwareLoad: hardwareLoad{width: 1920, height: 1080, amdUHDDecode: true}}
+	uhdActive, err := uhdGate.acquire(t.Context(), uhdCmd, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uhdActive.release()
+	uhdCmd.hardwareOvercommit = true
+	if _, err := uhdGate.acquire(t.Context(), uhdCmd, log); !errors.Is(err, errVAAPIUHDDecodeBusy) {
+		t.Fatalf("AMD UHD decode guard bypassed by overcommit: %v", err)
 	}
 }

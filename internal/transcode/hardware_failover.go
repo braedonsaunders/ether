@@ -183,6 +183,8 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 	}
 	var hybrid *runSpec
 	var hybridDevice *hardwareState
+	var overcommit *runSpec
+	var overcommitDevice *hardwareState
 	var skipped []string
 	var softwareReason core.SoftwareEncodeReason
 	noteReason := func(reason core.SoftwareEncodeReason) {
@@ -250,14 +252,12 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 		}
 		load := spec.hardwareLoad()
 		cmd := Command{Args: []string{"-c:v", encoder}, hardwareDevice: spec.Accel.Device, hardwareLoad: load, hardwareOwner: spec.hardwareOwner, hardwareReservation: spec.hardwareReservation}
-		// Check encode capacity before queuing source-specific decode probes.
+		// Check encode capacity once so multi-GPU hosts still prefer an
+		// uncontended device before falling back to overcommitting a busy one.
 		runner, guarded := m.runner.(hardwareRunner)
-		if contended == nil && guarded {
-			if denial := runner.gate.denial(cmd, runner.log); denial != nil {
-				skip(st, "device is busy or cooling down")
-				noteDenial(denial)
-				continue
-			}
+		var gateDenial *hardwareDenial
+		if guarded {
+			gateDenial = runner.gate.denial(cmd, runner.log)
 		}
 		alternate := st != root || len(failed) != 0
 		if alternate && !spec.SoftwareDecode && !spec.startupAVCHybrid() {
@@ -326,15 +326,23 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 			continue
 		}
 		if guarded {
-			if denial := runner.gate.denial(cmd, runner.log); denial != nil {
+			if gateDenial == nil {
+				gateDenial = runner.gate.denial(cmd, runner.log)
+			}
+			if gateDenial != nil {
 				if contended != nil {
-					*contended = *contended || denial.cause != errHardwareCoolingDown
+					*contended = *contended || gateDenial.cause != errHardwareCoolingDown
 				}
 				if rejected != nil {
-					rejected(continuationPlan(spec, denial.String()))
+					rejected(continuationPlan(spec, gateDenial.String()))
+				}
+				if !errors.Is(gateDenial.cause, errVAAPIUHDDecodeBusy) && overcommit == nil && (allow == nil || allow(spec, cmd)) {
+					candidate := spec
+					candidate.hardwareOvercommit = true
+					overcommitDevice, overcommit = st, &candidate
 				}
 				skip(st, "device is busy or cooling down")
-				noteDenial(denial)
+				noteDenial(gateDenial)
 				continue
 			}
 		}
@@ -355,6 +363,9 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 	}
 	if hybrid != nil {
 		return hybridDevice, *hybrid
+	}
+	if overcommit != nil {
+		return overcommitDevice, *overcommit
 	}
 	spec := original
 	spec.Accel = core.HWAccel{Name: AccelNone}
