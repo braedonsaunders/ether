@@ -99,7 +99,7 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 	d, release, end := p.getNZB(ctx, j, t, rel, accept || picked)
 	if len(d.routes) > 0 {
 		if picked {
-			d.binding.BoundBy = keep.BoundByPick
+			d.binding.BoundBy, d.binding.ChosenAt = keep.BoundByPick, p.chosen()
 		}
 		note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: "matched"})
 		r.Verdict, r.Err, r.Found, r.FoundContent = runner.Matched, nil, "", ""
@@ -198,12 +198,19 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	if u.Playing() {
 		return wait(nil)
 	}
+	if p.refuses(t, r) {
+		return ended("refused") // since the search; a download would be for nothing
+	}
 	key, end := p.findNZB(ctx, j, r)
 	if key == "" {
 		return decision{}, nil, end
 	}
 	if p.up != nil && p.up.knows(string(key)) {
 		return ended(keep.AttemptUnfit) // only now is it known what it is
+	}
+	known := r
+	if known.ContentID = string(key); p.refuses(t, known) {
+		return ended("refused") // what a person blocked, under another name
 	}
 	if u.Playing() {
 		return wait(nil) // the download is kept, and that is all for now

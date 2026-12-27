@@ -40,6 +40,14 @@ func (a *App) keepLater(r core.Release) (core.Release, bool) {
 	return a.indexers.KeepLater(r)
 }
 
+// keptLater is keepLater while NZBs are kept, else nil.
+func (a *App) keptLater() func(core.Release) (core.Release, bool) {
+	if a.keepSet() == "" {
+		return nil
+	}
+	return a.keepLater
+}
+
 // keepCheck asks for every article of m. No provider that answers has to be
 // asked for what another on its backbone lacks: this only decides whether the
 // release is taken.

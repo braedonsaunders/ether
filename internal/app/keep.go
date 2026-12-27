@@ -6,8 +6,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,6 +25,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -47,6 +52,13 @@ func (a *App) initKeep(installID string) {
 		},
 		Proves: func(provider string) bool { return a.debrid != nil && a.debrid.KeepProvesAbsence(provider) },
 		Bars:   func(key core.RatingKey, r core.Release) bool { return a.resolver.KeepBars(key, r) }, // made later
+		Refused: func(key core.RatingKey, r core.Release, chosen time.Time) bool {
+			return a.resolver.KeptRefused(key, r, chosen)
+		},
+		PinBlocked: func(key core.RatingKey) bool { return a.resolver.PinBlocked(key) },
+		RemovalStarted: func(ctx context.Context, credential, item, hash string) (bool, error) {
+			return a.debrid.KeepAdoptionRemovalStarted(ctx, credential, item, hash)
+		},
 	})
 	if a.keepMirror != nil {
 		// Before any writer can commit: no change goes unheard.
@@ -77,7 +89,7 @@ func (a *App) initKeep(installID string) {
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
 			return a.catalog.PlainEpisodeList(ctx, show)
 		}},
-		Repairs: &runner.Repairs{Known: a.keptLossesKnown},
+		Repairs: &runner.Repairs{Known: a.keptLossesKnown, RefusedKnown: a.keptRefusalsKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
 		Lists:   func(leader *keep.Store) *keep.Lists { return a.keptLists(leader, addsOn) },
 		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Known: a.keptNZBsKnown, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
@@ -89,9 +101,15 @@ func (a *App) initKeep(installID string) {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
 			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown, Feeds: a.keptFeeds,
-				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, OtherNumbers: a.otherNumbers}
+				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, OtherNumbers: a.otherNumbers,
+				One: &keep.AtOne{Service: service, When: a.fedNow, Later: a.keptLater}}
 		}, Updates: a.showUpdates},
 		Imports: a.keptImports(sources),
+		Walks: func(leader *keep.Store) *keep.Walks {
+			service := *a.keptService()
+			service.Store = leader
+			return &keep.Walks{Service: service, Better: a.betterForKeep, Later: a.keptLater}
+		},
 	}
 }
 
@@ -216,9 +234,118 @@ func (a *App) seasonSearchable(ctx context.Context, episode core.RatingKey) (boo
 	return ok, nil
 }
 
-// keptSources tells Keep which sources can have torrents for it.
+// keptSources tells Keep which sources can have torrents for it, and when anything of the
+// indexers was changed. The first call that has the add-ons too only says what there is.
 func (a *App) keptSources(c config.Config) {
 	a.keepRunner.SourcesChanged(context.Background(), torrentsForKeep(c, a.indexers))
+	if a.extendRT == nil {
+		return // the server starts, and c is without the add-ons
+	}
+	now := []any{c.EffectiveIndexers(), c.Keep.Sources(), a.keepSet()}
+	for _, p := range c.Quality.Profiles {
+		now = append(now, p.Name, p.Sources)
+	}
+	if before := a.keptIndexers.Swap(&now); before != nil && !reflect.DeepEqual(*before, now) && a.keepRunner.Store != nil {
+		if err := a.keepRunner.Store.SourcesEdited(context.Background()); err != nil {
+			slog.Warn("keep: titles that wait for a source were not told of a change", "error", err)
+		}
+	}
+}
+
+// keptListShares is what a list of kept titles may ask in a day of each source that Keep
+// can ask with some profile.
+func (a *App) keptListShares(ctx context.Context) ([]keep.SourceShare, error) {
+	c := a.cfg.Read()
+	var may []*core.SourcePolicy
+	for _, p := range c.Quality.Profiles {
+		may = append(may, releasepolicy.Sources(p, c.Keep.Sources()))
+	}
+	shares, err := a.indexers.ListShares(ctx)
+	out := []keep.SourceShare{}
+	for _, s := range shares {
+		if slices.ContainsFunc(may, func(p *core.SourcePolicy) bool { return p.MayAsk(s.Source) }) {
+			out = append(out, keep.SourceShare{ID: s.Source.ID, Name: s.Source.Name, Day: s.Day})
+		}
+	}
+	return out, err
+}
+
+// aloneSource is an indexer that kept titles are looked for at (keep.Service.Source), an
+// owner's or a plugin's. It goes by what is stored: keep.ErrSourceGone is only for one that
+// neither the settings nor the plugins have any more.
+func (a *App) aloneSource(ctx context.Context, id string) (keep.OneSource, error) {
+	cfg, rec, err := a.storedSource(ctx, id)
+	if err != nil {
+		return keep.OneSource{}, err
+	}
+	s, err := a.indexers.AloneSource(ctx, id)
+	unheard := errors.Is(err, core.ErrNotFound) || err == nil && !s.On
+	if errors.Is(err, core.ErrNotFound) {
+		s, err = newznab.UnsavedSource(ctx, cfg), nil
+	}
+	if err != nil {
+		return keep.OneSource{}, err
+	}
+	s.On = cfg.Enabled
+	if rec != nil {
+		torrents, day, limited := adapters.KeepSource(ctx, a.pluginManager(), *rec)
+		s.Torrents = s.Torrents && torrents
+		if limited && (!s.Limit || day < s.Day) {
+			s.Day, s.Limit = day, true
+		}
+	}
+	out := a.forKeep(s)
+	out.Unheard = s.On && unheard
+	return out, nil
+}
+
+// storedSource is the row of an indexer that searches for titles, with the plugin whose
+// source it is, or keep.ErrSourceGone. In a household of several servers another one may have
+// saved an indexer that this one does not have: it hears of that by itself, and until then
+// nobody can tell here.
+func (a *App) storedSource(ctx context.Context, id string) (config.Indexer, *plugins.Record, error) {
+	is := func(ix config.Indexer) bool { return ix.ID == id && !ix.OwnLibrary }
+	if strings.HasPrefix(id, config.PluginIndexerPrefix) {
+		mgr := a.pluginManager()
+		if mgr == nil {
+			return config.Indexer{}, nil, core.ErrSourceUnavailable // the add-ons did not start
+		}
+		recs, err := mgr.List(ctx)
+		if err != nil {
+			return config.Indexer{}, nil, err
+		}
+		for i := range recs {
+			if rows := adapters.PluginSourceRows(recs[i:i+1], nil, true); slices.ContainsFunc(rows, is) {
+				return rows[0], &recs[i], nil
+			}
+		}
+		return config.Indexer{}, nil, keep.ErrSourceGone
+	}
+	rows := a.cfg.Read().EffectiveIndexers()
+	if i := slices.IndexFunc(rows, is); i >= 0 && !rows[i].IsAddon() {
+		return rows[i], nil, nil
+	}
+	if a.cfg.Clustered() {
+		return config.Indexer{}, nil, fmt.Errorf("%w: this server has no such indexer", keep.ErrSearchFailed)
+	}
+	return config.Indexer{}, nil, keep.ErrSourceGone
+}
+
+// unsavedSource is that for an indexer that is not saved yet.
+func (a *App) unsavedSource(ctx context.Context, cfg config.Indexer) keep.OneSource {
+	return a.forKeep(newznab.UnsavedSource(ctx, cfg))
+}
+
+// forKeep is s with what is taken of it now, and for whom.
+func (a *App) forKeep(s newznab.AloneSource) keep.OneSource {
+	c := a.cfg.Read()
+	may := map[string]bool{}
+	for _, p := range c.Quality.Profiles {
+		may[p.Name] = releasepolicy.Sources(p, c.Keep.Sources()).MayAsk(s.Source)
+	}
+	return keep.OneSource{ID: s.Source.ID, Name: s.Source.Name, On: s.On, Day: s.Day, Limited: s.Limit,
+		Torrents: s.Torrents && a.debrid != nil && a.debrid.KeepAddsAvailable(), NZBs: s.NZBs && a.keepSet() != "", Anime: s.Anime,
+		MayAsk: func(profile string) bool { return may[profile] }}
 }
 
 // torrentsForKeep names for each profile the sources that can have torrents for its kept
@@ -242,6 +369,11 @@ func (a *App) keptLossesKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.RepairStep)
 }
 
+// keptRefusalsKnown is that for the copies that a person refuses.
+func (a *App) keptRefusalsKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.RefusedStep)
+}
+
 // keptNZBsKnown is that for kept NZBs.
 func (a *App) keptNZBsKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.NZBCheckStep)
@@ -255,6 +387,11 @@ func (a *App) keptUpgradesKnown(ctx context.Context) (bool, error) {
 // keptVersionsKnown is that for titles kept in several versions.
 func (a *App) keptVersionsKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.VersionStep)
+}
+
+// keptWalksKnown is that for lists of titles that are searched for.
+func (a *App) keptWalksKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.WalkStep)
 }
 
 // betterForKeep compares a release with the copy a title is kept with. While Keep is
@@ -352,21 +489,21 @@ func (a *App) keepBus() (bus clusterbus.Bus, tp keep.TxPublisher, connected func
 	return node, tp, connected
 }
 
-// keptCopy is the kept copy Play tries first. With Keep off there is none, and
-// Play goes its ordinary way.
-func (a *App) keptCopy(k core.RatingKey) (keep.Held, bool) {
+// keptCopies are the kept copies Play tries first, one for each version. With Keep off
+// there are none, and Play goes its ordinary way.
+func (a *App) keptCopies(k core.RatingKey, into []keep.Held) []keep.Held {
 	if !a.keepOn() {
-		return keep.Held{}, false
+		return into
 	}
-	return a.keepMirror.Lookup(k, keep.AutoSlot)
+	return a.keepMirror.LookupAll(k, into)
 }
 
-// keptContent is the torrent of the copy keptCopy has, for as long as that has one.
-func (a *App) keptContent(k core.RatingKey) string {
+// keptContents are the torrents and NZBs that a title is kept with in its versions.
+func (a *App) keptContents(k core.RatingKey) []string {
 	if !a.keepOn() {
-		return ""
+		return nil
 	}
-	return a.keepMirror.Content(k, keep.AutoSlot)
+	return a.keepMirror.Contents(k)
 }
 
 // keptRecord returns the Ready record's loop, which listens to the cluster
@@ -578,9 +715,11 @@ func (a *App) keptService() *keep.Service {
 	}
 	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
 	s.RequestsKnown, s.VersionsKnown = a.keptRequestsKnown, a.keptVersionsKnown
+	s.WalksKnown, s.ListShares, s.Source = a.keptWalksKnown, a.keptListShares, a.aloneSource
+	s.AddsOn = func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() || a.keepSet() != "" }
 	s.MaySee = a.maySeeStored
 	if a.debrid != nil {
-		s.Configured = a.keepConfigured
+		s.Configured, s.Takers = a.keepConfigured, a.debrid.KeepTakers
 		store := a.keepRunner.Store
 		if m, ok := a.vault.(vault.Membership); ok {
 			s.SavedNZBs = m.Kept
@@ -598,6 +737,86 @@ func (a *App) keptService() *keep.Service {
 		}
 	}
 	return s
+}
+
+// debridAccounts serves the backup, the restore and the clean-up of debrid
+// accounts. Work under way ends with the server's own work, before the database.
+func (a *App) debridAccounts() *admin.DebridAccounts {
+	if a.debrid == nil || a.auditLog() == nil {
+		return nil // no change to an account goes unrecorded
+	}
+	start := func(run func(context.Context)) bool {
+		return a.workers.Start(originated("debrid account work", run))
+	}
+	care := admin.NewDebridAccounts(a.opts.DataDir, a.debrid, start, a.auditLog(), a.log)
+	if a.keepRunner.Store != nil && a.resolver != nil {
+		care.Cleanup = admin.CleanupHost{
+			Sources: a.cleanupSources(),
+			KeptFor: a.keptFor, LastUsed: a.torrentsLastUsed,
+		}
+	}
+	return care
+}
+
+// keptFor names the titles Keep holds torrents for. A title the catalogue does
+// not have keeps its key.
+func (a *App) keptFor(ctx context.Context, hashes []string) (map[string][]core.Title, error) {
+	held, err := a.keepRunner.Store.HeldFor(ctx, hashes)
+	if err != nil {
+		return nil, err
+	}
+	names := map[core.RatingKey]core.Title{}
+	for _, keys := range held {
+		for _, key := range keys {
+			names[key] = core.Title{Key: key}
+		}
+	}
+	if a.catalog != nil {
+		titles, err := a.catalog.TitleNames(ctx, slices.Collect(maps.Keys(names)))
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range titles {
+			names[t.Key] = t
+		}
+	}
+	out := make(map[string][]core.Title, len(held))
+	for hash, keys := range held {
+		for _, key := range keys {
+			out[hash] = append(out[hash], names[key])
+		}
+	}
+	return out, nil
+}
+
+// torrentsLastUsed is when each torrent was last used, as the vault recorded
+// it. An import is no use.
+func (a *App) torrentsLastUsed(ctx context.Context, hashes []string) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	for chunk := range store.Chunks(hashes, 200) {
+		var keys []any
+		for _, hash := range chunk {
+			keys = append(keys, string(vault.TorrentKey(hash)))
+		}
+		rows, err := a.db.QueryContext(ctx, `SELECT key,last_used FROM vault_releases WHERE key IN (`+store.Placeholders(len(keys))+`) AND last_used>0 AND (uses>1 OR source NOT LIKE 'import:%')`, keys...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var key string
+			var at int64
+			if err = rows.Scan(&key, &at); err != nil {
+				break
+			}
+			out[strings.TrimPrefix(key, "bt:")] = time.Unix(at, 0)
+		}
+		err = cmp.Or(err, rows.Err())
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // keepProfile is the library profile user id (zero: the home profile) would
@@ -782,7 +1001,7 @@ func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, reading uin
 	if err != nil {
 		return out, err
 	}
-	out.Looking, out.Unread = found.Looking, found.Unread
+	out.Looking, out.Unread, out.Unnamed = found.Looking, found.Unread, debrid.CleanupUnnamed{Nameless: found.Nameless, PartlyNamed: found.PartlyNamed}
 	if out.Wanted, out.Seen, err = s.WantedTorrents(ctx, hashes); err != nil {
 		return out, err
 	}
@@ -802,6 +1021,7 @@ func (a *App) keepReconcile() *runner.Reconcile {
 			return s.KeepResumeStop(claim, item, hash, known, !a.cfg.Read().Debrid.CachedOnly)
 		},
 		Download:   func() bool { return !a.cfg.Read().Debrid.CachedOnly },
+		Takers:     s.KeepTakers,
 		Content:    match.Content(a.vault, a.storedPrivate),
 		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccount, Last: s.LastKeepReading,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,

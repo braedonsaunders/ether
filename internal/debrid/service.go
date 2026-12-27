@@ -104,7 +104,10 @@ type Options struct {
 // Service holds the configured debrid providers and applies priority,
 // backoff, bounded concurrency and caching to every provider call.
 type Service struct {
-	cleaning       atomic.Bool
+	cleaning atomic.Bool
+	// cleanupTurn counts how often the account clean-up was switched on or off;
+	// it is on while this is odd. A preview goes with the number it was made at.
+	cleanupTurn    atomic.Uint64
 	cleanupReads   atomic.Uint64 // cleanupReading.number
 	vault          vault.Store
 	analysisTotals analysisCounters
@@ -518,6 +521,9 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 		}
 	}
 	s.cfg = cfg
+	if on := s.cleanupTurn.Load()%2 == 1; on != cfg.AccountCleanup {
+		s.cleanupTurn.Add(1)
+	}
 	s.entries = next
 }
 
@@ -3087,7 +3093,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		if !errors.As(err, &slate) && !keepTellsPlayNothing(ctx, err) {
 			// A pending item the provider named is taken up before a
 			// private miss hides its id.
-			s.takeUp(e.accountFP(), pendingTorrent(err))
+			s.takeUp(e.accountFP(), followTorrent(err))
 			err = wrapPrivateNotCached(req.Private && !core.HasTorrentTrackers(req.Magnet), err)
 		}
 		switch {
@@ -3155,7 +3161,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	// A pending item the provider named (found, reconciled or answered for
 	// an add of a hash it already held) is taken up as well; a trial whose
 	// own item's delete is pending names none.
-	s.takeUp(e.accountFP(), pendingTorrent(err))
+	s.takeUp(e.accountFP(), followTorrent(err))
 	if errors.Is(err, errAddsPaused) {
 		// Skipped without a provider call: says nothing about the torrent.
 		return Payload{}, err
@@ -3188,7 +3194,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			e.count(func(st *ProviderStats) { st.NotCached++ })
 			var slate *debridgeSlateError
 			if !errors.As(err, &slate) {
-				s.setKnown(ctx, e.config().ID, hash, pendingTorrent(err), false)
+				s.setKnown(ctx, e.config().ID, hash, followTorrent(err), false)
 			}
 		}
 		if errors.Is(err, ErrBlocked) && !errors.Is(err, ErrBlockedFile) {

@@ -292,14 +292,16 @@ func TestExecuteInvalidReleaseRefused(t *testing.T) {
 // class, every class named.
 func TestPreSendProgressOrBackoff(t *testing.T) {
 	examples := map[debrid.KeepPreSend]error{
-		debrid.KeepPreSendAbort:   fmt.Errorf("one: %w", debrid.ErrTransport),
+		debrid.KeepPreSendUnnamed: errors.New("one: something new"),
+		debrid.KeepPreSendLater:   fmt.Errorf("one: %w", debrid.ErrTransport),
+		debrid.KeepPreSendAbort:   fmt.Errorf("one: %w", debrid.ErrKeepDenied),
 		debrid.KeepPreSendWait:    fmt.Errorf("one: %w", core.ErrDownloadLimit),
 		debrid.KeepPreSendOff:     fmt.Errorf("one: %w", debrid.ErrKeepAddsOff),
 		debrid.KeepPreSendRefused: fmt.Errorf("one: %w", core.ErrNotCached),
 		debrid.KeepPreSendSpent:   fmt.Errorf("one: %w", debrid.ErrKeepSendCap),
 		debrid.KeepPreSendUnread:  fmt.Errorf("one: %w", debrid.ErrAuth),
 	}
-	for c := debrid.KeepPreSendAbort; c <= debrid.KeepPreSendUnread; c++ {
+	for c := debrid.KeepPreSendUnnamed; c <= debrid.KeepPreSendUnread; c++ {
 		if c == debrid.KeepPreSendHeld {
 			continue // TestGoesPastUnnotedHeldRelease
 		}

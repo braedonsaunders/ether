@@ -12,11 +12,13 @@ import (
 )
 
 // keepPace is Keep's add allowance on one account of a provider kind, on
-// top of the provider's own pacing that Play's adds use too. Its windows
+// top of the provider's own pacing that Play's adds use too, or in its place
+// (own). Its windows
 // live in Keep's state row, so every node shares them and a restart keeps
 // them. Play never reads them.
 type keepPace struct {
 	perMinute int  // Keep's adds a minute; 0: only the provider's pacing applies
+	own       bool // they take no place in the window that paces Play's adds
 	spaced    bool // Real-Debrid: the cached-add spacing between Keep's adds
 	// TorBox: Keep's uncached adds an hour, and the account's uncached adds
 	// an hour (Play's and Keep's) past which Keep sends none.
@@ -39,13 +41,18 @@ type keepPace struct {
 //	reach 60.
 //	Offcloud: 125 adds a minute (half the reference clients' 250).
 //	Shared minute windows (Real-Debrid without a hint, and the 12 adds
-//	a minute of AllDebrid, Debrid-Link and Torrin) model the provider's
-//	rate, so Keep's adds count in them; Keep takes at most its background
-//	share, a third (4 of 12), under the half rule, and none while a Play
-//	waits, which leaves Play at least the other 8.
-//	AllDebrid: Play's add pacing; Keep adds only while fewer than 15 of
-//	the 30 active magnets the provider allows are downloading
-//	(keepADActiveShare).
+//	a minute of Debrid-Link and Torrin) model the provider's rate, so
+//	Keep's adds count in them; Keep takes at most its background share, a
+//	third (4 of 12), under the half rule, and none while a Play waits,
+//	which leaves Play at least the other 8.
+//	AllDebrid: 30 adds and 200 other requests a minute in windows of
+//	Keep's own (its list, item and files for each add, and its readings of
+//	the account), together under half of the 500 a minute that reference
+//	clients pace at; the provider allows 600. Play keeps its 12 and 120. An
+//	add leaves only while fewer than 15 of the 30 active magnets the
+//	provider allows are downloading (keepADActiveShare). One request of
+//	Keep's runs at a time, none while a Play waits, and a pause for too many
+//	requests holds both.
 //	What nobody waits for leaves one of TorBox's downloads an hour, and of
 //	whatever an account downloads at a time one place (keep_place.go).
 const (
@@ -54,13 +61,15 @@ const (
 	keepTorBoxUncachedPerHour = 60
 	keepOffcloudAddsPerMinute = 125
 	keepADActiveShare         = 15
+	keepADAddsPerMinute       = 30
+	keepADReadsPerMinute      = 200
 )
 
 func keepPaceFor(kind string, hinted bool) (keepPace, bool) {
 	switch kind {
 	case config.DebridRealDebrid:
 		if hinted {
-			return keepPace{perMinute: rdHintedAddsPerMinute, spaced: true}, true
+			return keepPace{perMinute: rdHintedAddsPerMinute, own: true, spaced: true}, true
 		}
 		return keepPace{}, true
 	case config.DebridTorBox:
@@ -68,7 +77,7 @@ func keepPaceFor(kind string, hinted bool) (keepPace, bool) {
 	case config.DebridOffcloud:
 		return keepPace{perMinute: keepOffcloudAddsPerMinute}, true
 	case config.DebridAllDebrid:
-		return keepPace{}, true
+		return keepPace{perMinute: keepADAddsPerMinute, own: true}, true
 	}
 	return keepPace{}, false // unmeasured: Debrid-Link, Premiumize, Debridge, Torrin, plugins
 }
@@ -91,8 +100,8 @@ func keepPacedUntil(kind string, until time.Time) error {
 	return &core.SourceCooldownError{Account: kind, Until: until, Cause: errKeepPaced}
 }
 
-// keepOwnPaceKey marks a Keep add paced by Keep's own window, which Play's
-// add ledger does not count (Real-Debrid with a cached hint).
+// keepOwnPaceKey marks a Keep add paced by Keep's own window (keepPace.own).
+// Play's, in memory or in Real-Debrid's add ledger, does not count it.
 type keepOwnPaceKey struct{}
 
 func keepOwnPaced(ctx context.Context) bool {

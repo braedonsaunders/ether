@@ -86,7 +86,7 @@ func obsServiceH(t *testing.T, kinds []string, listing func(kind string, r *http
 		requests[name] = n
 		opts := ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			n.Add(1)
-			if r.Method != http.MethodGet || lane.Of(r.Context()).Lane != lane.BackgroundKept || core.IndexerPurpose(r.Context()) != core.IndexerPurposeKeep {
+			if r.Method != http.MethodGet && r.URL.Path != "/cloud/status" || lane.Of(r.Context()).Lane != lane.BackgroundKept || core.IndexerPurpose(r.Context()) != core.IndexerPurposeKeep {
 				t.Errorf("%s: request off the kept background lane: %s %s", kind, r.Method, r.URL.Path)
 			}
 			status, body, h := 200, obsAccounts[r.URL.Path], http.Header(nil)
@@ -166,13 +166,17 @@ func TestKeepObservationEveryKind(t *testing.T) {
 		kind := kinds[i]
 		lists, absence := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind)
 		want := keepPolicy{lists: lists, absence: absence, gone: lists && kind != config.DebridDebridLink,
-			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, saysCached: kind == config.DebridTorBox, unnamed: kind == config.DebridOffcloud,
+			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, saysCached: kind == config.DebridTorBox,
+			starts: kind == config.DebridRealDebrid || kind == config.DebridAllDebrid, opens: lists,
 			partial: kind == config.DebridOffcloud || kind == config.DebridTorrin, history: kind == config.DebridOffcloud}
+		switch {
+		case kind == config.DebridOffcloud:
+			want.places = placesUntold
+		case want.adds:
+			want.places = placesCounted
+		}
 		if policy := keepPolicies[kind]; policy != want {
 			t.Errorf("%s: policy %+v, want %+v", kind, policy, want)
-		}
-		if got := KeepConfirmsByID(kind); got != (lists && kind != config.DebridOffcloud) {
-			t.Errorf("%s: confirms by ID %v", kind, got)
 		}
 		// (The plugin fixture is a Real-Debrid adapter under a kind with no
 		// policy: the kind, not the adapter, refuses it.)

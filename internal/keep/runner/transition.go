@@ -101,12 +101,8 @@ type Result struct {
 	PickPrivate bool
 	// NoRoom: every account that takes adds is full, and until when. With a
 	// Settle of an add that was refused for that, the account it went to counts.
-	// Of an add that another account did not take also, and of a season's job: a
-	// full one was not asked, and until when.
+	// Of a season's job also: a full one was not asked, and until when.
 	NoRoom time.Time
-	// Anew: the job begins to wait for room, and its adds are counted anew
-	// (keep.Job.CountAnew).
-	Anew bool
 	// Settle settles the step's open dispatch, in place of Publish: the
 	// runner applies it and the job's continuation (Continuation) in one
 	// transaction, keep.SettleDispatch, under the job's latest lease.
@@ -239,16 +235,9 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 				switch {
 				case s.Full && (r.Goes || r.NoRoom.IsZero()):
 					until = now // another account may take it now, or an NZB
-				case !s.Full && !r.Goes && j.Adds >= keep.MaxAdds:
+				case !s.Full && !r.Goes && j.Adds >= keep.MaxAdds && !j.Open():
 					r.Verdict = Exhausted // it was charged, before keep/46
 				}
-				break
-			}
-			if a == keep.DispatchClose && r.Settle != nil && !r.NoRoom.IsZero() && j.Kind != keep.JobSeason && !r.Goes && j.CountsAnew() {
-				// The last of its adds, and a full account was not asked. The title
-				// waits for that from here on: there may be room before the next step.
-				until, r.Anew = r.NoRoom, true
-				r.Verdict, r.Err = Retry, &core.SourceCooldownError{Until: until, Cause: core.ErrDownloadLimit}
 				break
 			}
 			r.Verdict, r.Err = Retry, nil
@@ -260,7 +249,7 @@ func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, e
 			}
 		}
 		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r, endedBy: s.EndedBy, listOnly: s.ListOnly,
-			unsent: s.Decision.Action == keep.DispatchRelease, full: full || r.Anew, adding: s.Decision.Action != keep.DispatchBind && s.Decision.Action != keep.DispatchClose && s.Decision.Action != keep.DispatchRelease})
+			unsent: s.Decision.Action == keep.DispatchRelease, full: full, adding: s.Decision.Action != keep.DispatchBind && s.Decision.Action != keep.DispatchClose && s.Decision.Action != keep.DispatchRelease})
 		if !ok {
 			return keep.Job{}, keep.ErrStale
 		}
@@ -287,10 +276,8 @@ func resolve(j keep.Job, e event) keep.Job {
 		if e.action == finish && (r.Verdict == NoRelease || r.Verdict == Exhausted && j.Adds < keep.MaxAdds) {
 			j.RefuseFed(e.now) // the step went through all of the offer
 		}
-		if j.Adds < keep.MaxAdds || r.Goes || e.full {
-			if j.WaitOn(); r.Anew {
-				j.CountAnew()
-			}
+		if j.Adds < keep.MaxAdds || j.Open() || r.Goes || e.full {
+			j.WaitOn()
 			return j
 		}
 		r.Verdict, r.Err, r.SelectionStop = Exhausted, nil, "" // its adds are spent, as any job's
@@ -465,9 +452,6 @@ func resolve(j keep.Job, e event) keep.Job {
 	case e.adding || picked || j.Status != keep.JobParked:
 	case r.Verdict == Retry && !j.RetryAt.IsZero(), r.Verdict == AddsOff, r.Verdict == NoRelease, r.Verdict == Unreleased, r.Verdict == Unverified, r.Verdict == Exhausted, r.Verdict == AwaitingAdd, j.Park != "":
 		lookAgain(&j, e, later(j.RetryAt, j.WaitUntil))
-	}
-	if r.Anew && j.Status == keep.JobParked {
-		j.CountAnew()
 	}
 	if j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate); j.Outcome == keep.JobWaitedTooLong {
 		j.Reason = "" // the outcome says it, as for any account

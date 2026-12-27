@@ -1089,20 +1089,22 @@ func (s *StreamSources) spendSearch(ctx context.Context, rec plugins.Record, res
 	u.searchTimes = pruneTimes(u.searchTimes, now.Add(-24*time.Hour))
 	u.keepSearchTimes = pruneTimes(u.keepSearchTimes, now.Add(-24*time.Hour))
 	if full(u.searchTimes, u.pendingSearches, 1, lim.DailySearches) {
+		until := shareFreeAt(u.searchTimes, lim, 1, lim.DailySearches, now)
 		s.mu.Unlock()
+		if core.ListSearch(ctx) { // as if Keep's share of it was spent, whoever spent it
+			return &core.KeepShareError{Kind: core.KeepCoverageSourceShare, Until: until, Err: core.ErrBudgetExhausted}
+		}
 		return core.ErrBudgetExhausted
 	}
-	day := lim.DailySearches / 2
-	if core.FewRequests(ctx) {
-		if day = lim.DailySearches / 4; day == 0 && lim.DailySearches > 0 {
-			// Its share is nothing on any day.
-			s.mu.Unlock()
-			return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: core.ErrBudgetExhausted}
-		}
+	day := core.KeepShare(ctx, lim.DailySearches/2)
+	if (core.FewRequests(ctx) || core.ListSearch(ctx)) && day == 0 && lim.DailySearches > 0 {
+		// Its share is nothing on any day.
+		s.mu.Unlock()
+		return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: core.ErrBudgetExhausted}
 	}
 	if keep && full(u.keepSearchTimes, u.pendingKeep, 2, day) {
 		// Only Keep's share is spent; playback is still answered.
-		until := keepShareFreeAt(u.keepSearchTimes, lim, day, now)
+		until := shareFreeAt(u.keepSearchTimes, lim, 2, day, now)
 		s.mu.Unlock()
 		return &core.KeepShareError{Kind: core.KeepCoverageSourceShare, Until: until, Err: core.ErrBudgetExhausted}
 	}
@@ -1195,10 +1197,10 @@ func parseLimits(man plugins.Manifest) sourceLimits {
 	return lim
 }
 
-// keepShareFreeAt is when enough of Keep's searches leave their windows for
-// Keep's half of every hourly limit, and for day, its share of the daily one,
-// to have room again; zero when that cannot be told (searches still pending).
-func keepShareFreeAt(times []time.Time, lim sourceLimits, day int, now time.Time) time.Time {
+// shareFreeAt is when enough of the searches at times leave their windows for one
+// part in share of every hourly limit, and for day of the daily one, to have room
+// again; zero when that cannot be told (searches still pending). Keep has half.
+func shareFreeAt(times []time.Time, lim sourceLimits, share, day int, now time.Time) time.Time {
 	var at time.Time
 	room := func(window time.Duration, share int) {
 		if share <= 0 {
@@ -1219,8 +1221,8 @@ func keepShareFreeAt(times []time.Time, lim sourceLimits, day int, now time.Time
 			at = free
 		}
 	}
-	room(time.Hour, lim.SearchPerHour/2)
-	room(time.Hour, lim.Searches/2)
+	room(time.Hour, lim.SearchPerHour/share)
+	room(time.Hour, lim.Searches/share)
 	room(24*time.Hour, day)
 	return at
 }

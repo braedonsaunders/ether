@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // household has several accounts, each of which answers an add as it is said to.
@@ -89,15 +90,25 @@ func (h *household) took(j keep.Job, id string) {
 	}
 }
 
-// anew makes j as it was before its first step.
 func (h *household) anew(j keep.Job) keep.Job {
 	h.Helper()
-	db := dbOf(h.s.Store)
+	return anew(h.T, h.s.Store, j)
+}
+
+// fewer reports that a large table of rows goes through some of them only: on PostgreSQL
+// and with the race detector each takes many times as long. All of them run on SQLite.
+func fewer(s *keep.Store) bool { return raceEnabled || store.DialectOf(dbOf(s)) == store.Postgres }
+
+// anew makes j as it was before its first step, so that the rows of a table share a
+// database: a new one for each is most of their time.
+func anew(t *testing.T, s *keep.Store, j keep.Job) keep.Job {
+	t.Helper()
+	db := dbOf(s)
 	for _, table := range []string{"keep_account_full", "keep_dispatches", "keep_exclusions"} {
-		must(db.ExecContext(h.Context(), `DELETE FROM `+table))
+		must(db.ExecContext(t.Context(), `DELETE FROM `+table))
 	}
-	must(db.ExecContext(h.Context(), `UPDATE keep_jobs SET status='queued',outcome='',reason=?,adds=0,attempts='[]',resume_release=?,wait_provider_id='',wait_account_fp='',flag_at=NULL,selection_stop='',retry_at=0,wait_until=0,waiting_since=0,due_at=0,park='' WHERE id=?`, j.Reason, j.ResumeRelease, j.ID))
-	return must(h.s.Store.Job(h.Context(), j.ID))
+	must(db.ExecContext(t.Context(), `UPDATE keep_jobs SET status='queued',outcome='',reason=?,adds=0,attempts='[]',resume_release=?,wait_provider_id='',wait_account_fp='',flag_at=NULL,selection_stop='',retry_at=0,wait_until=0,waiting_since=0,due_at=0,park='' WHERE id=?`, j.Reason, j.ResumeRelease, j.ID))
+	return must(s.Job(t.Context(), j.ID))
 }
 
 // Which account is next. Every row of three accounts, each in one of these states:
@@ -106,10 +117,11 @@ func (h *household) anew(j keep.Job) keep.Job {
 // that was sent, one that takes no adds, and one with room. The rule, in the
 // owner's order: one that takes no adds or is full is passed over; one that has
 // room soon, or is paused, is waited for; one that refuses is passed over for this
-// release; one that is sent to has the last word in this step. A full one that was
-// not asked keeps the release from being spent, whoever said no: a sent no leaves
-// the torrent out on that account alone, any other is not written down. A title
-// that waits for room names the first full account and has one time.
+// release; one that is sent to has the last word in this step. One that was not
+// asked, as it is full or comes later, keeps the release from being spent, whoever
+// said no: a sent no leaves the torrent out on that account alone, any other is not
+// written down. A title that waits for room names the first full account and has one
+// time.
 func TestWhichAccountNext(t *testing.T) {
 	names := []string{"one", "two", "three"}
 	const (
@@ -191,7 +203,7 @@ func TestWhichAccountNext(t *testing.T) {
 						asked, no = append(asked, id), true
 					case sentNo:
 						asked, sent = append(asked, id), append(sent, id)
-						if end = "no"; ended {
+						if end = "no"; takers == 1 { // else the next step sees what the others can do
 							end = "spent"
 						}
 					case room:
@@ -221,7 +233,7 @@ func TestWhichAccountNext(t *testing.T) {
 				if debrid.KeepNoOf(no) == debrid.KeepNoBlocked {
 					kept = keep.ExcludedFor
 				}
-				ok = ok && now && j.Status == keep.JobParked && there && len(out) == 1 && x.Until.Equal(h.now.Add(kept)) && j.WaitAccountFP == named+" user"
+				ok = ok && now && j.Status == keep.JobParked && there && len(out) == 1 && x.Until.Equal(h.now.Add(kept)) && (named == "" && j.WaitAccountFP == "" || j.WaitAccountFP == named+" user")
 			case "spent":
 				ok = ok && len(out) == 0 && (pick && j.Status == keep.JobFailed || !pick && now)
 			case "off":
@@ -373,7 +385,7 @@ func TestManyTitlesOneRefusal(t *testing.T) {
 // Twelve releases that the second account says no to while the first is full.
 // Before a send that is not written down, and the title has one time for all: when
 // the first has room. A no to an add that was sent counts, and the tenth ends
-// nothing: the title waits for the first account too, and its count begins anew.
+// nothing: the title waits for the first account too, which may have each of the ten.
 // The warning's time stays, and then the first gets the best release.
 func TestAllRefusedBesideFullAccount(t *testing.T) {
 	for _, sent := range []bool{false, true} {
@@ -388,13 +400,13 @@ func TestAllRefusedBesideFullAccount(t *testing.T) {
 				if sent {
 					adds = keep.MaxAdds
 				}
-				if len(h.sent) != 1+adds || j.Status != keep.JobParked || j.Outcome != keep.JobWaiting || j.WaitAccountFP != "one user" || !j.WaitUntil.Equal(executionTime.Add(named)) || !j.Found || j.Adds != 0 || !j.FlagAt.Equal(executionTime.Add(24*time.Hour)) {
+				if len(h.sent) != 1+adds || j.Status != keep.JobParked || j.Outcome != keep.JobWaiting || j.WaitAccountFP != "one user" || !j.WaitUntil.Equal(executionTime.Add(named)) || !j.Found || j.Adds != adds || !j.FlagAt.Equal(executionTime.Add(24*time.Hour)) {
 					t.Fatalf("sent %v, %+v", h.sent, j)
 				}
 				h.now = j.WaitUntil
 				h.answer["one"], h.sent = nil, nil
 				j = follow(t, s, j)
-				if h.took(j, "one"); j.Adds != 1 || must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))[0].ReleaseID != "r000" {
+				if h.took(j, "one"); j.Adds != max(adds, 1) || must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))[0].ReleaseID != "r000" {
 					t.Errorf("sent %v, %+v", h.sent, j)
 				}
 			})
@@ -402,8 +414,8 @@ func TestAllRefusedBesideFullAccount(t *testing.T) {
 	}
 }
 
-// Beside a full account an add counts for good if the release was of no use, and not
-// if the account said no to it: ten of the first end the job, in one round or several.
+// Ten releases are the most, beside a full account too: those of no use are over, and
+// the job waits for as long as one is left that another account said no to.
 func TestTenOfNoUseBesideFullAccount(t *testing.T) {
 	for _, ofUse := range []int{0, 1, 6} { // of the first ten
 		t.Run(fmt.Sprint(ofUse), func(t *testing.T) {
@@ -419,11 +431,10 @@ func TestTenOfNoUseBesideFullAccount(t *testing.T) {
 			}
 			if ofUse > 0 {
 				j = follow(t, s, j)
-				if j.Status != keep.JobParked || j.Outcome != keep.JobWaiting || len(h.sent) != keep.MaxAdds || j.Adds != keep.MaxAdds-ofUse {
+				if j.Status != keep.JobParked || j.Outcome != keep.JobWaiting || len(h.sent) != keep.MaxAdds || j.Adds != keep.MaxAdds {
 					t.Fatalf("sent %v, %+v", h.sent, j)
 				}
-				must(dbOf(s.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET wait_until=0,retry_at=0,due_at=0 WHERE id=?`, j.ID))
-				j = must(s.Store.Job(t.Context(), j.ID))
+				h.now, h.answer["one"] = j.WaitUntil, says(true, core.ErrNotCached)
 			}
 			j = follow(t, s, j)
 			if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || j.Adds != keep.MaxAdds || len(h.sent) != keep.MaxAdds+ofUse {
@@ -465,18 +476,16 @@ func TestThirdAccountAdded(t *testing.T) {
 	}
 }
 
-// The tenth no beside a full account has the title wait from there on, so room that
-// comes at once finds it with adds left.
+// The tenth no beside a full account has the title wait, and room that comes at once
+// gets the best release.
 func TestRoomRightAfterTheTenthNo(t *testing.T) {
 	s, j := execution(t)
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(12), nil }
 	h := newHousehold(t, &s, "one", "two")
 	h.known("one", h.now.Add(fullFor))
 	h.answer["two"] = says(true, debrid.ErrAddRefused)
-	for len(h.sent) < keep.MaxAdds {
-		j, _ = turn(t, s, j)
-	}
-	if j.Status != keep.JobParked || j.Adds != 0 || j.WaitAccountFP != "one user" || !j.WaitUntil.Equal(h.now.Add(fullFor)) {
+	j = follow(t, s, j)
+	if len(h.sent) != keep.MaxAdds || j.Status != keep.JobParked || j.Adds != keep.MaxAdds || j.WaitAccountFP != "one user" || !j.WaitUntil.Equal(h.now.Add(fullFor)) {
 		t.Fatalf("%+v", j)
 	}
 	must(s.Store.AccountsEdited(t.Context()))
@@ -626,8 +635,8 @@ func TestPickBesideFullAccount(t *testing.T) {
 }
 
 // The end of a season's search beside a full account: the second one takes none of
-// twelve packs. None of that is a try of the season's, so nothing rests for a week,
-// and once the first has room it gets the best of them.
+// twelve packs. None of that is a try of the season's, so nothing rests for a week, but
+// after ten of them it waits for the first, and once that has room it gets the best.
 func TestSeasonBesideFullAccount(t *testing.T) {
 	for _, sent := range []bool{false, true} {
 		w := newTurning(t, 6, 6)
@@ -643,7 +652,7 @@ func TestSeasonBesideFullAccount(t *testing.T) {
 		}
 		h.answer["one"], h.answer["two"] = says(true, core.ErrDownloadLimit), says(sent, core.ErrNotCached)
 		wait := w.turns()
-		if n := len(h.sent); wait != fullFor || !sent && n != 1 || sent && n != 13 {
+		if n := len(h.sent); wait != fullFor || !sent && n != 1 || sent && n != 1+keep.MaxAdds {
 			t.Fatalf("sent %t: waits %s, sent %v", sent, wait, h.sent)
 		}
 		h.now, h.answer["one"], h.sent = h.now.Add(fullFor), nil, nil

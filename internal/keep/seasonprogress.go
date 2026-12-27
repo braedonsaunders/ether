@@ -78,11 +78,11 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	all, out := &showProgress{show: sh}, map[int]SeasonProgress{}
 	all.seasons = out
 	there, args := copySQL(accounts)
-	loss, another := `0`, `1=0`
+	loss, another, refused := `0`, `1=0`, `1=0`
 	if known, err := s.lossesKnown(ctx); err != nil {
 		return nil, err
 	} else if known {
-		loss, another = lossTurnSQL, anotherSQL
+		loss, another, refused = lossTurnSQL, anotherSQL, refusedSQL
 	}
 	// What nothing wants is simply not there once its copy went.
 	loss = fmt.Sprintf(`CASE WHEN %s THEN %d ELSE %s END`, titleRestsSQL("k.id"), lossRests, loss)
@@ -93,27 +93,24 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 	type episode struct {
 		id, title, airs, hold                    int64
 		season, held, copied, aired, loss, warns int
+		refused                                  int
 		marked                                   bool // its copy is another episode's
 		protocol, file                           string
 		at                                       JobOutcome
 	}
 	var episodes []episode
 	var nzbs []int64
-	if err := s.each(ctx, `SELECT m.season,vu.id,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,m.airs_at,m.out,
- `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+titleListedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),CASE WHEN j.id IS NULL THEN 0 ELSE 1 END,
+	if err := s.each(ctx, `SELECT m.season,vu.id,k.id,CASE WHEN b.hold_id IS NULL OR `+another+` THEN 0 ELSE 1 END,CASE WHEN b.hold_id IS NULL THEN 0 ELSE `+there+` END,CASE WHEN `+refused+` THEN 1 ELSE 0 END,m.airs_at,m.out,
+ `+loss+`,CASE WHEN b.job_need<>'' AND NOT `+titleListedSQL("k.id")+` THEN 1 ELSE 0 END,COALESCE(j.kind,''),COALESCE(j.outcome,''),COALESCE(j.status,''),COALESCE(j.batch,''),
  COALESCE(b.hold_id,0),b.file_path,COALESCE((SELECT h.protocol FROM keep_holds h WHERE h.id=b.hold_id),''),CASE WHEN `+currentRenumbered+` THEN 1 ELSE 0 END`+ofRowsSQL+`
  LEFT JOIN keep_jobs j ON j.keep_id=b.keep_id AND j.title_key=b.title_key AND j.status IN ('queued','running','waiting') AND j.binding_revision=b.revision`+inRowsWhere, func(rows *sql.Rows) error {
 		var e episode
-		var active int
-		var j Job
-		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &active, &e.hold, &e.file, &e.protocol, &e.marked)
+		var j Job // without a status if none is active
+		err := rows.Scan(&e.season, &e.id, &e.title, &e.held, &e.copied, &e.refused, &e.airs, &e.aired, &e.loss, &e.warns, &j.Kind, &j.Outcome, &j.Status, &j.Batch, &e.hold, &e.file, &e.protocol, &e.marked)
 		if e.marked {
 			e.held, e.copied, e.protocol = 0, 0, ""
 		}
-		e.at = JobNone
-		if j.Status = JobQueued; active != 0 {
-			_, e.at = jobOutcome(&j, 0)
-		}
+		_, e.at = jobOutcome(&j, 0)
 		if e.protocol == UsenetProtocol {
 			nzbs = append(nzbs, e.hold)
 		}
@@ -134,7 +131,9 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 		of := titles[e.title]
 		of.season, of.warns = e.season, max(of.warns, e.warns)
 		unsure := false
-		if e.protocol == UsenetProtocol { // each of its files is there or not
+		if e.refused != 0 {
+			e.copied = 0
+		} else if e.protocol == UsenetProtocol { // each of its files is there or not
 			e.copied = 0
 			if c, ok := copies[e.hold][NZBItem(e.file)]; ok && c.unconfirmed {
 				unsure = true // it is looked at again, and waits for that

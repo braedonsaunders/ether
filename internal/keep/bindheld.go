@@ -10,7 +10,6 @@ import (
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Vacancy is a kept film or episode a copy may be bound to that nobody added for
@@ -147,12 +146,15 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 	if err := s.lockKeeps(ctx, ids); err != nil {
 		return nil, err
 	}
-	if store.DialectOf(s.pool) == store.Postgres {
-		if _, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_bindings WHERE keep_id IN (`+marks(len(ids))+`) ORDER BY keep_id,title_key FOR UPDATE`, anys(ids)...); err != nil {
-			return nil, err
-		}
+	// What those had that lost their copy, or get a better one, with the rest of their
+	// titles (lockChoices).
+	rows, err := s.lockStories(ctx, ids...)
+	if err != nil {
+		return nil, err
 	}
+	former := choicesOf(rows)
 	h, err := w, error(nil)
+	called := w.Name // what blocks may name it by
 	if len(routes) == 0 {
 		if h, err = s.torrentHold(ctx, w.ContentKey); errors.Is(err, ErrNotFound) {
 			return nil, ErrStale
@@ -178,23 +180,21 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 		}
 		if there, err := s.torrentHold(ctx, w.ContentKey); err == nil {
 			if h.ID = there.ID; there.Name != "" {
+				called = there.Name
 				w.Name = "" // it keeps the one it has, by which it was chosen
 			}
 		} else if !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
 	}
-	// What those had that lost their copy, or get a better one.
-	former := map[int64]int64{}
-	if err := s.each(ctx, `SELECT keep_id,hold_id FROM keep_bindings WHERE hold_id IS NOT NULL AND keep_id IN (`+marks(len(ids))+`)`, func(rows *sql.Rows) error {
-		var keep, hold int64
-		err := rows.Scan(&keep, &hold)
-		former[keep] = hold
-		return err
-	}, anys(ids)...); err != nil {
-		return nil, err
+	var holds []int64
+	for _, id := range ids {
+		if had := former[id].hold; had != 0 {
+			holds = append(holds, had)
+		}
 	}
-	holds := slices.Compact(slices.Sorted(maps.Values(former)))
+	slices.Sort(holds)
+	holds = slices.Compact(holds)
 	if err := s.lockHolds(ctx, append(holds, h.ID)...); err != nil {
 		return nil, err
 	}
@@ -228,8 +228,23 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 	if err != nil {
 		return nil, err
 	}
+	var titles []core.RatingKey
+	for _, f := range page {
+		titles = append(titles, f.TitleKey)
+	}
+	refusals, err := s.Refusals(ctx, titles...)
+	if err != nil {
+		return nil, err
+	}
+	refused := func(f Fill) bool {
+		b, is := f.Binding, h
+		if b.KeepID, b.TitleKey, b.HoldID = f.KeepID, f.TitleKey, h.ID; len(routes) > 0 {
+			is.Name = called
+		}
+		return refusals.Covers(f.KeepID, f.TitleKey, b.release(is), b.ChosenAt) || refusals.stays(b)
+	}
 	page = slices.DeleteFunc(page, func(f Fill) bool {
-		return f.Over == nil && vacant[f.KeepID] != f.Vacancy || f.Over != nil && !over[f.KeepID] || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || f.Allowed != nil && !f.Allowed()
+		return f.Over == nil && vacant[f.KeepID] != f.Vacancy || f.Over != nil && !over[f.KeepID] || !slices.Contains(its, f.KeepID) || slices.Contains(not, f.KeepID) || f.Allowed != nil && !f.Allowed() || refused(f)
 	})
 	if len(page) == 0 {
 		return nil, nil
@@ -294,6 +309,9 @@ func (s *Store) bindPage(ctx context.Context, show int64, seen SeasonSeen, w Hol
 		return nil, err
 	}
 	if len(holds) > 0 { // as rebound
+		if err := s.allowAgain(ctx, h.ID, at, ids...); err != nil {
+			return nil, err
+		}
 		if err := s.changeLosses(ctx, lossChange{at: at, holds: []int64{h.ID}, where: `keep_id IN (` + marks(len(ids)) + `)`, args: anys(ids)}); err != nil {
 			return nil, err
 		}

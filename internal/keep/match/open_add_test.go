@@ -107,7 +107,7 @@ func (a *openAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		b, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(strings.NewReader(string(b)))
 	}
-	if p := r.URL.Path; r.Method == http.MethodDelete || p == "/v4/magnet/delete" || p == "/cloud/remove" || strings.HasPrefix(p, "/torrents/control") || strings.HasPrefix(p, "/queued/control") {
+	if p := r.URL.Path; r.Method == http.MethodDelete || p == "/v4/magnet/delete" || strings.HasPrefix(p, "/cloud/remove") || strings.HasPrefix(p, "/torrents/control") || strings.HasPrefix(p, "/queued/control") {
 		a.removed = append(a.removed, r.Method+" "+p)
 	}
 	code, h := 200, http.Header{}
@@ -286,7 +286,10 @@ func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string,
 			return `[{"cached":true}]`, nil
 		case path == "/cloud":
 			id, _, err := add()
-			return fmt.Sprintf(`{"requestId":"%d"}`, id), err
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf(`{"requestId":"%d","originalLink":"magnet:?xt=urn:btih:%s"}`, id, a.asked[len(a.asked)-1]), nil
 		case path == "/cloud/history":
 			body, _ := a.list(false)
 			a.cut(code)

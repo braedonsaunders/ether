@@ -139,7 +139,19 @@ func TestRankHeldForKeep(t *testing.T) {
 			block(t, s, title, pack.ID, "an old name")
 		}, want: []string{"bb"}},
 		{name: "blocked by name", held: []core.Release{pack, better}, setup: func(t *testing.T, s *Service, title *core.Title) {
+			block(t, s, title, "the source's own", pack.Name) // of which nobody knows more
+		}, want: []string{"bb", "aa"}},
+		{name: "an unread post of the name blocked for all", held: []core.Release{pack, better}, setup: func(t *testing.T, s *Service, title *core.Title) {
+			if _, err := s.Block(t.Context(), BlockRequest{ReleaseID: "a post", Name: pack.Name, TitleKey: title.Key}, "no"); err != nil {
+				t.Fatal(err)
+			}
+		}, want: []string{"bb", "aa"}},
+		{name: "blocked by name before the update", held: []core.Release{pack, better}, setup: func(t *testing.T, s *Service, title *core.Title) {
 			block(t, s, title, "the source's own", pack.Name)
+			if _, err := s.db.ExecContext(t.Context(), `UPDATE resolver_title_blocks SET blocked_at=0`); err != nil {
+				t.Fatal(err)
+			}
+			s.loadTitleBlocks(t.Context())
 		}, want: []string{"bb"}},
 		{name: "blocked for another episode", held: []core.Release{pack}, setup: func(t *testing.T, s *Service, title *core.Title) {
 			block(t, s, heldEpisode(9), pack.ID, pack.Name)
@@ -176,7 +188,8 @@ func TestRankHeldForKeep(t *testing.T) {
 
 // Two episodes judge the same row and each gets its own target.
 // What somebody else says is an episode's or a film's is taken at any quality and under any
-// name, with the title's own target. Only a block or a strict pin of the title keeps it out.
+// name, with the title's own target. Only a strict pin of the title keeps it out here: what a
+// person blocks Keep asks itself (match.Finder.known).
 func TestKnownForKeep(t *testing.T) {
 	low := heldPack("low", "Something.Else.S01.480p.DVDRip-GRP", "ab")
 	other := heldPack("other", "Boundary.Bay.S01.1080p.BluRay.x264-GRP", "cd")
@@ -191,7 +204,7 @@ func TestKnownForKeep(t *testing.T) {
 		out   bool
 	}{
 		{name: "below every profile"},
-		{name: "blocked by name", out: true, setup: func(t *testing.T, s *Service, title *core.Title) { block(t, s, title, "another", low.Name) }},
+		{name: "blocked by name", setup: func(t *testing.T, s *Service, title *core.Title) { block(t, s, title, "another", low.Name) }},
 		{name: "blocked for another episode", setup: func(t *testing.T, s *Service, _ *core.Title) { block(t, s, heldEpisode(9), low.ID, low.Name) }},
 		{name: "a strict pin on another torrent", out: true, setup: func(t *testing.T, s *Service, title *core.Title) { pin(t, s, title, other, false) }},
 		{name: "a pin that prefers another torrent", setup: func(t *testing.T, s *Service, title *core.Title) { pin(t, s, title, other, true) }},

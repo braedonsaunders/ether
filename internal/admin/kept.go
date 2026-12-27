@@ -80,6 +80,11 @@ var keptErrors = []struct {
 	{[]error{keep.ErrUnknownCopy}, http.StatusConflict, "unknown_copy", "The name of this title's copy does not say its quality, so nothing can be told to be better."},
 	{[]error{keep.ErrAccountFrozen}, http.StatusConflict, "account_frozen", "The account with this title's copy reported too much missing at once. Check it first, then search again."},
 	{[]error{keep.ErrChosen}, http.StatusConflict, "picked", "This title's release was picked by hand or is pinned, so Ether does not replace it."},
+	{[]error{keep.ErrWalkEmpty}, http.StatusConflict, "nothing_to_search", "There is no kept title to search for here."},
+	{[]error{keep.ErrSourceGone}, http.StatusNotFound, "source_gone", "This indexer is not there any more, or it only serves its own library."},
+	{[]error{keep.ErrSourceOff}, http.StatusConflict, "source_off", "This indexer is switched off."},
+	{[]error{keep.ErrSourceDay}, http.StatusConflict, "source_day", "The daily limit of this indexer leaves nothing for this."},
+	{[]error{keep.ErrWalkMany}, http.StatusBadRequest, "invalid_request", "These are too many titles for one search."},
 	{[]error{keep.ErrPicked}, http.StatusConflict, "picked", "A release was picked for this title. Let Ether choose again first."},
 }
 
@@ -101,6 +106,10 @@ func keptWhileOff(method, path string) bool {
 		return true
 	case "/api/kept-requests/{id}/answer":
 		return true // for a no; keptAnswer refuses a yes
+	case "/api/kept/searches":
+		return method != http.MethodPost // Stop works
+	case "/api/kept/searches/preview":
+		return true
 	case "/api/kept-lists/asks":
 		return true // to end it; keptAsks refuses to begin
 	}
@@ -128,6 +137,8 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 		out, err = h.keptLists(r, p, path)
 	case strings.HasPrefix(path, "/api/kept-requests"):
 		out, err = h.keptRequests(r, p, path)
+	case strings.HasPrefix(path, "/api/kept/searches"):
+		out, err = h.keptSearches(r, p, path)
 	case path == "/api/kept/{key}/preview":
 		out, err = h.keptPreview(r, p)
 	case path == "/api/kept/{key}/episodes/{episode}":
@@ -358,6 +369,7 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 			page, err = s.Title(ctx, p, key, e)
 		}
 		out := h.keptPage(r, p, page, details, true)
+		out["enabled"] = s.On()
 		if err == nil && details {
 			err = h.keptHistory(ctx, p, key, out)
 		}

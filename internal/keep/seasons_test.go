@@ -1282,7 +1282,7 @@ func TestSeasonPick(t *testing.T) {
 	f.waits(2)
 	must(f.svc.Act(t.Context(), f.manager, seasonEp(2), ActionRetry))
 	after := must(f.s.Jobs(t.Context(), f.kept[2].ID))
-	if q, _ := ParsePick(after[len(after)-1].ResumeRelease); len(after) != len(jobs)+1 || q != p {
+	if q, _ := ParsePick(after[len(after)-1].ResumeRelease); len(after) != len(jobs)+1 || !reflect.DeepEqual(q, p) {
 		t.Fatalf("retried pick %+v, want %+v", q, p)
 	}
 	f.waits(2)

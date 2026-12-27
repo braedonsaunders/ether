@@ -21,8 +21,8 @@ func (s *Service) OfferedForKeep(ctx context.Context, t *core.Title, profile str
 	if t == nil || core.ExplicitPlay(ctx) {
 		return nil, core.ErrNotFound
 	}
-	pin, pinned := s.PinFor(t.Key)
-	if pinned = pinned && !pin.Fallback; pinned && !sameOffer(pin.Release, rel) {
+	pin, pinned := s.strictPinFor(t.Key)
+	if pinned && !sameOffer(pin.Release, rel) {
 		return nil, nil // the pin chooses another
 	}
 	ctx, stop := context.WithTimeout(keepLane(ctx), keepSearchTime)
@@ -83,14 +83,15 @@ func (s *Service) StoredForKeep(ctx context.Context, t *core.Title, profile stri
 	})
 }
 
-// KeepBars reports whether a rule somebody set for title key keeps rel from it
-// now: a block, or a strict pin of another torrent. It reads memory only.
+// KeepBars reports whether title key cannot have rel now, whoever asks: a strict pin
+// chooses another torrent, or Ether found rel to be of no use. It says nothing of what
+// persons block: only KeptRefused does, and Keep asks it with what it knows of the copy
+// (keep.Refusals). It reads memory only.
 func (s *Service) KeepBars(key core.RatingKey, rel core.Release) bool {
-	if pin, ok := s.PinFor(key); ok && !pin.Fallback && pin.Release.TorrentInfoHash() != rel.TorrentInfoHash() {
+	if pin, ok := s.strictPinFor(key); ok && pin.Release.TorrentInfoHash() != rel.TorrentInfoHash() {
 		return true
 	}
-	return s.isBadRelease(rel) || s.titleNameBlocked(key, rel.Name) || s.titleReleaseBlocked(key, rel.ID) ||
-		rel.Target != nil && rel.Target.PackID != "" && s.titleReleaseBlocked(key, rel.Target.PackID)
+	return s.markedByEther(rel)
 }
 
 // RankFedForKeep ranks rows, all that feeds brought and that can be of these
@@ -139,8 +140,7 @@ func (s *Service) rankFed(ctx context.Context, e core.KeepSeasonEpisode, rows []
 	if ok && usesPluginRanking(p) {
 		return nil, errPluginRanking
 	}
-	pin, pinned := s.PinFor(t.Key)
-	pinned = pinned && !pin.Fallback
+	pin, pinned := s.strictPinFor(t.Key)
 	// Two feeds can list one torrent, and one of them may be left out. The pinned
 	// release may come from any.
 	rule := s.sourceRule(p, true)
@@ -236,8 +236,8 @@ func (s *Service) AnimeNamesHeld(t *core.Title) (names []string, known bool) {
 
 // KnownForKeep is rel, a torrent that somebody else says is t's, as a row for t: with
 // t's own target, by which its file is chosen, unless its name is another season's. The profile has no say in it: nobody
-// chooses it, it is there. ok is false if a block or a strict pin keeps it from the
-// title now (KeepBars). An error says that it cannot tell the title's numbers yet; what
+// chooses it, it is there. ok is false if the title cannot
+// have it now (KeepBars). An error says that it cannot tell the title's numbers yet; what
 // of an anime is not loaded is loaded in the background then. It asks nobody.
 func (s *Service) KnownForKeep(ctx context.Context, t *core.Title, rel core.Release) (_ core.Release, ok bool, _ error) {
 	if t == nil || core.ExplicitPlay(ctx) || rel.TorrentInfoHash() == "" {

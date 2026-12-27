@@ -11,9 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // manyVersions is a title in several versions, whose sources have a list for each of
@@ -35,6 +39,7 @@ type manyVersions struct {
 	add      func(core.Release) error
 	state    debrid.ObservedState // of what is added
 	items    map[string][]debrid.KeepItem
+	extra    []core.Release // after every list
 }
 
 // ranked is a release in a profile's list, with its quality step.
@@ -106,6 +111,9 @@ func (w *manyVersions) version(_ context.Context, _ *core.Title, q core.KeepRoun
 	}
 	for _, l := range w.lists[q.Profile] {
 		r.Eligible, r.Steps = append(r.Eligible, w.release(l.n)), append(r.Steps, l.step)
+	}
+	for _, e := range w.extra {
+		r.Eligible, r.Steps = append(r.Eligible, e), append(r.Steps, 0)
 	}
 	return r, asked, err
 }
@@ -471,6 +479,81 @@ func TestVersionsWaitForOneDownload(t *testing.T) {
 	}
 }
 
+// A version waits for no download of another one that a person blocks meanwhile. The other,
+// whose add that is, follows it to its end.
+func TestVersionWaitsForNothingBlocked(t *testing.T) {
+	target := core.ReleaseTarget{Season: 1, Episode: 2}
+	one := core.TargetReleaseID("pack", target)
+	for _, tc := range []struct {
+		name  string
+		block func(*resolver.Service, string) error // of the torrent
+		stays bool
+	}{
+		{"nothing", func(*resolver.Service, string) error { return nil }, true},
+		{"the torrent", blockAll("vault-bt:%s"), false},
+		{"its episode", blockAll(""), false},
+		{"another episode", blockAll("vault-bt:%s", core.ReleaseTarget{Season: 1, Episode: 3}), true},
+		{"the pack, by its ID", blockAll("pack"), false},
+		{"the episode, by its ID", blockAll(one), false},
+	} {
+		for _, no := range []bool{false, true} { // what it noted last of the torrent is an account's no
+			t.Run(fmt.Sprintf("%s/no %t", tc.name, no), func(t *testing.T) {
+				w := newVersions(t, keep.AutoSlot, "uhd")
+				w.lists = map[string][]ranked{profileOf(keep.AutoSlot): {{1, 1}}, profileOf("uhd"): {{1, 2}, {3, 1}}}
+				version := w.Version
+				w.Version = func(ctx context.Context, title *core.Title, q core.KeepRound) (core.KeepReview, []string, error) {
+					r, asked, err := version(ctx, title, q)
+					for i := range r.Eligible {
+						if r.Eligible[i].InfoHash == w.release(1).InfoHash {
+							r.Eligible[i].ID, r.Eligible[i].Target = one, &core.ReleaseTarget{PackID: "pack", Season: 1, Episode: 2}
+						}
+					}
+					return r, asked, err
+				}
+				w.state = debrid.ObservedTransfer
+				turn(t, w.Sources, w.job(keep.AutoSlot))
+				turn(t, w.Sources, w.job("uhd"))
+				w.is("waiting downloading, waiting downloading", 1, 1)
+				s := resolver.New(nil, nil, store.OpenTest(t), config.Defaults(t.TempDir()), resolver.Options{})
+				defer s.Close()
+				check(t, tc.block(s, w.release(1).InfoHash))
+				w.Store.SetRepairs(keep.RepairEnv{Refused: func(key core.RatingKey, r core.Release, chosen time.Time) bool {
+					// The key of an episode need not say its number.
+					if r.Target == nil || r.Target.Season != 1 || r.Target.Episode != 2 {
+						t.Errorf("asked about %q without its episode", r.ID)
+					}
+					return s.KeptRefused(key, r, chosen)
+				}})
+				if no {
+					noted := []keep.Attempt{{ReleaseID: one, Outcome: "failed", Content: w.release(1).InfoHash, Account: "another user", No: keep.NoUncached, Counted: true}}
+					must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET adds=1,attempts=? WHERE id=?`, string(must(json.Marshal(noted))), w.job("uhd").ID))
+				}
+				w.now = w.now.Add(time.Hour)
+				turn(t, w.Sources, w.job("uhd"))
+				if stays := len(w.added) == 1; stays != tc.stays || !stays && w.added[1] != w.release(3).ID {
+					t.Errorf("the adds of %v, %s", w.added, w.has())
+				}
+			})
+		}
+	}
+}
+
+// blockAll blocks a release for all titles by an ID with the torrent's hash in it, "" for the
+// library's own of the episode; of is another episode.
+func blockAll(id string, of ...core.ReleaseTarget) func(*resolver.Service, string) error {
+	return func(s *resolver.Service, hash string) error {
+		id := strings.Replace(id, "%s", hash, 1)
+		if id == "" {
+			id = core.TargetReleaseID("vault-bt:"+hash, core.ReleaseTarget{Season: 1, Episode: 2})
+		}
+		for _, t := range of {
+			id = core.TargetReleaseID(id, t)
+		}
+		_, err := s.Block(context.Background(), resolver.BlockRequest{ReleaseID: id}, "no")
+		return err
+	}
+}
+
 // What another version has is an offer: each table row is what the first and the second
 // version list, by quality step, and what they end with.
 func TestCopyOfAnotherVersion(t *testing.T) {
@@ -510,6 +593,51 @@ func TestCopyOfAnotherVersion(t *testing.T) {
 			})
 		}
 	}
+}
+
+// What another version has and a person blocks since is no offer: the next of its own list
+// is got.
+func TestBlockedCopyOfAnotherVersion(t *testing.T) {
+	for _, blocked := range []bool{false, true} {
+		w := newVersions(t, keep.AutoSlot, "uhd")
+		w.lists = map[string][]ranked{profileOf(keep.AutoSlot): {{2, 1}}, profileOf("uhd"): {{2, 2}, {1, 1}}}
+		turn(t, w.Sources, w.job(keep.AutoSlot))
+		w.Store.SetRepairs(keep.RepairEnv{Refused: func(title core.RatingKey, r core.Release, _ time.Time) bool {
+			return blocked && title == episode.Key && r.TorrentInfoHash() == w.release(2).TorrentInfoHash()
+		}})
+		w.work()
+		if blocked {
+			w.is("2, 1", 1, 2)
+		} else {
+			w.is("2, 2", 1, 1)
+		}
+	}
+}
+
+// A block is about the release, and a loss about the version that had it: two versions with
+// one copy lose it both, are searched for once, and get another with one add. One that has a
+// copy of its own keeps that.
+func TestBlockedCopyOfTwoVersions(t *testing.T) {
+	w := newVersions(t, keep.AutoSlot, "uhd", "sd")
+	w.lists = map[string][]ranked{profileOf(keep.AutoSlot): {{2, 1}, {1, 1}}, profileOf("uhd"): {{2, 2}, {1, 1}}, profileOf("sd"): {{3, 1}}}
+	w.work()
+	w.is("2, 2, 3", 1, 2)
+	w.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool {
+		return r.TorrentInfoHash() == w.release(2).TorrentInfoHash()
+	}})
+	if _, more, err := w.Store.CompareRefused(t.Context(), 0); err != nil || more {
+		t.Fatal(more, err)
+	}
+	for _, name := range w.names {
+		row := w.row(name)
+		if none := must(w.Store.HasNoCopy(t.Context(), row.ID, row.TitleKey)); none != (name != "sd") {
+			t.Errorf("%q has no copy: %v", name, none)
+		}
+	}
+	w.now = w.now.Add(2 * time.Hour) // what was found is asked for anew
+	w.search()
+	w.work()
+	w.is("1, 1, 3", 2, 3)
 }
 
 // A better release of its own that has to wait for something keeps nobody from the copy
@@ -566,6 +694,7 @@ func TestPackOfAnotherVersionComesLast(t *testing.T) {
 		takes bool
 	}{
 		{"nothing is found", nil, true},
+		{"nothing is found, and it is blocked", nil, false},
 		{"nobody answered", &core.KeepGapError{Until: executionTime.Add(30 * time.Minute), Nobody: true, Err: core.ErrSourceUnavailable}, false},
 		{"one can be asked again soon", &core.KeepGapError{Until: executionTime.Add(2 * time.Hour), Err: core.ErrSourceUnavailable}, false},
 		{"one is gone for long", &core.KeepGapError{Until: executionTime.Add(20 * 24 * time.Hour), Err: core.ErrSourceUnavailable}, true},
@@ -581,6 +710,7 @@ func TestPackOfAnotherVersionComesLast(t *testing.T) {
 				return debrid.KeepReceipt{}, errors.New("no")
 			}
 			key := core.EpisodeKey(2, 1, w.lead)
+			w.Store.SetRepairs(keep.RepairEnv{Refused: func(core.RatingKey, core.Release, time.Time) bool { return strings.HasSuffix(tc.name, "blocked") }})
 			w.Version = func(context.Context, *core.Title, core.KeepRound) (core.KeepReview, []string, error) {
 				if tc.gap != nil {
 					return core.KeepReview{}, nil, tc.gap
@@ -764,5 +894,359 @@ func TestWaitingFilmTakesTheCopyThatIsThere(t *testing.T) {
 	w.now = w.now.Add(7 * time.Hour)
 	if j := follow(t, w.Sources, job("uhd")); j.Status != keep.JobDone || bound(t, w.Sources, j) != "r001" || len(w.sent) != 4 {
 		t.Errorf("%+v is bound to %q, sent %v", j, bound(t, w.Sources, j), w.sent)
+	}
+}
+
+// With two accounts, whatever they say to a version's better release: what another version
+// has is taken over once none of them can take that now. It asks no account, and it is
+// there also for a search that has used its ten adds.
+func TestTakesOverBesideTwoAccounts(t *testing.T) {
+	no, free := says(true, core.ErrNotCached), says(true, nil)
+	for _, tc := range []struct {
+		name     string
+		one, two func() (bool, error)
+		full     map[string]time.Duration // known to have no room for so long
+		spent    bool
+		sent     string
+	}{
+		{name: "both say no", one: no, two: no, sent: "one two"},
+		{name: "one says no, the other is paused", one: no, two: says(false, until(executionTime.Add(48*time.Hour), core.ErrDownloadPaused)), sent: "one"},
+		{name: "one says no, the other has used its allowance", one: no, two: says(false, until(executionTime.Add(48*time.Hour), core.ErrWaitingForSlot)), sent: "one"},
+		{name: "one says no, the other cannot be read", one: no, two: says(false, core.ErrDebridAuth), sent: "one"},
+		{name: "one says no, the other is full", one: no, two: free, full: map[string]time.Duration{"two": 48 * time.Hour}, sent: "one"},
+		{name: "the first is paused", one: says(false, until(executionTime.Add(48*time.Hour), core.ErrDownloadPaused)), two: free},
+		{name: "the first gives no answer", one: says(false, debrid.ErrTransport), two: free},
+		{name: "both refuse it before an add", one: says(false, core.ErrNotCached), two: says(false, core.ErrNotCached)},
+		{name: "the first has room soon", one: free, two: free, full: map[string]time.Duration{"one": 10 * time.Minute}},
+		{name: "both are full", one: free, two: free, full: map[string]time.Duration{"one": 48 * time.Hour, "two": 48 * time.Hour}},
+		{name: "ten adds are used", one: free, two: free, spent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newVersions(t, keep.AutoSlot, "uhd")
+			w.lists[profileOf(keep.AutoSlot)] = []ranked{{1, 1}}
+			w.work()
+			w.is("1, waiting no-release", 1, 1)
+			h := newHousehold(t, &w.Sources, "one", "two")
+			h.items = map[string]map[string][]debrid.KeepItem{"one": w.items}
+			w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
+			h.answer["one"], h.answer["two"] = tc.one, tc.two
+			w.lists[profileOf("uhd")] = []ranked{{3, 2}, {1, 1}}
+			w.next()
+			for id, d := range tc.full {
+				h.known(id, w.now.Add(d))
+			}
+			if tc.spent {
+				usedTen(w, "uhd", "one user")
+			}
+			w.work()
+			if got := w.has(); got != "1, 1" || strings.Join(h.sent, " ") != tc.sent {
+				t.Errorf("they have %s, sent to %v: %+v", got, h.sent, w.job("uhd"))
+			}
+		})
+	}
+}
+
+// usedTen has the version's search have used its ten adds, all of them stalled at account.
+func usedTen(w *manyVersions, name, account string) {
+	w.Helper()
+	var tried []keep.Attempt
+	for i := range keep.MaxAdds {
+		tried = append(tried, keep.Attempt{ReleaseID: fmt.Sprintf("r%03d", 20+i), Outcome: "stalled", Content: rankedHash(20 + i), Account: account, Counted: true, Until: w.now.Add(time.Hour).UnixMilli()})
+	}
+	must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_jobs SET adds=?,attempts=? WHERE id=?`, keep.MaxAdds, string(must(json.Marshal(tried))), w.job(name).ID))
+}
+
+// What an account said to a release is about the release: the other version of the title
+// does not ask it again while that counts. It asks the account that was not asked, and only
+// one of the two versions adds the torrent there. The other takes that over.
+func TestANoIsForEveryVersion(t *testing.T) {
+	w := newVersions(t, keep.AutoSlot, "uhd")
+	h := newHousehold(t, &w.Sources, "one", "two")
+	h.items = map[string]map[string][]debrid.KeepItem{"one": {}, "two": {}}
+	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
+	h.answer["one"] = says(true, core.ErrNotCached)
+	h.known("two", w.now.Add(2*time.Hour))
+	w.lists[profileOf(keep.AutoSlot)], w.lists[profileOf("uhd")] = []ranked{{1, 1}}, []ranked{{1, 1}}
+	start := w.now
+	for w.now.Sub(start) < 4*time.Hour {
+		w.work()
+		if len(h.sent) == 2 {
+			break
+		}
+		w.next()
+	}
+	if at := w.now.Sub(start); !slices.Equal(h.sent, []string{"one", "two"}) || at < 2*time.Hour || at > 2*time.Hour+time.Minute {
+		t.Fatalf("after %s sent to %v", w.now.Sub(start), h.sent)
+	}
+	for _, name := range w.names {
+		if j := w.job(name); j.Outcome != keep.JobDownloading || j.Adds > 1 {
+			t.Errorf("%s: %+v", name, j)
+		}
+	}
+}
+
+// Another version's add of the torrent runs on an account that cannot be read. A search
+// that has used its ten adds waits for that no longer than for anything else that cannot be
+// asked.
+func TestTenUsedBesideAnotherVersionsAdd(t *testing.T) {
+	w := newVersions(t, keep.AutoSlot, "uhd")
+	w.lists[profileOf(keep.AutoSlot)] = []ranked{{1, 1}}
+	w.state = debrid.ObservedTransfer
+	w.work()
+	h := newHousehold(t, &w.Sources, "one", "two")
+	must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_dispatches SET account_fp='one user',credential_fp='one cred'`))
+	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
+	h.stands("one", lapsedOne)
+	w.lists[profileOf("uhd")] = []ranked{{1, 1}}
+	var tried []keep.Attempt
+	for i := range keep.MaxAdds {
+		tried = append(tried, keep.Attempt{ReleaseID: fmt.Sprintf("r%03d", 20+i), Outcome: "stalled", Content: rankedHash(20 + i), Account: "two user", Counted: true, Until: w.now.Add(keep.HeldFor).UnixMilli()})
+	}
+	must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET adds=?,attempts=?,wait_until=0,retry_at=0,due_at=0 WHERE id=?`, keep.MaxAdds, string(must(json.Marshal(tried))), w.job("uhd").ID))
+	start, j := w.now, w.job("uhd")
+	for j.Status == keep.JobParked && w.now.Sub(start) < 48*time.Hour {
+		w.runs(j)
+		if j = w.job("uhd"); j.WaitUntil.After(w.now) {
+			w.now = j.WaitUntil
+		}
+	}
+	if at := w.now.Sub(start); j.Status != keep.JobFailed || at < keep.HeldFor || at > keep.HeldFor+time.Minute || len(h.sent) != 0 {
+		t.Errorf("after %s sent to %v: %+v", w.now.Sub(start), h.sent, j)
+	}
+}
+
+// No word of an account ends the walk of a version while another one has a finished copy
+// that it may take: it has that at once, whoever says what, whether it was known before or
+// is learned in this step. Without such a copy it waits as ever. An NZB is not asked for
+// while an account that cannot be read may have the title.
+func TestNoWordKeepsAVersionFromACopy(t *testing.T) {
+	var stays error
+	for _, err := range debrid.KeepPreSendErrors() {
+		if debrid.KeepTrialStays(err) {
+			stays = err
+		}
+	}
+	later := func(why error) error { return until(executionTime.Add(48*time.Hour), why) }
+	for _, tc := range []struct {
+		name string
+		says func() (bool, error)
+		is   func(h *household, w *manyVersions, id string) // is known before
+		read bool                                           // it cannot be
+		nzb  bool                                           // that has its turn
+	}{
+		{name: "no", says: says(true, core.ErrNotCached), nzb: true},
+		{name: "full", says: says(true, core.ErrDownloadLimit), is: func(h *household, w *manyVersions, id string) { h.known(id, w.now.Add(48*time.Hour)) }, nzb: true},
+		{name: "room soon", is: func(h *household, w *manyVersions, id string) { h.known(id, w.now.Add(10*time.Minute)) }, nzb: true},
+		{name: "paused", says: says(false, later(core.ErrDownloadPaused)), nzb: true},
+		{name: "allowance used", says: says(false, later(core.ErrWaitingForSlot)), nzb: true},
+		{name: "no answer", says: says(false, debrid.ErrTransport), nzb: true},
+		{name: "unread", says: says(false, core.ErrDebridAuth), is: func(h *household, _ *manyVersions, id string) { h.stands(id, lapsedOne) }, read: true},
+		{name: "takes none", says: says(false, debrid.ErrKeepAddsOff), is: func(h *household, _ *manyVersions, id string) { h.noAdds[id] = true }, nzb: true},
+		{name: "a trial would stay", says: says(false, stays)},
+		{name: "refused before an add", says: says(false, core.ErrNotCached), nzb: true},
+		{name: "the ten are used", says: says(false, keep.ErrSendsSpent), is: func(_ *household, w *manyVersions, _ string) { usedTen(w, "uhd", "one user") }},
+	} {
+		for _, accounts := range [][]string{{"one"}, {"one", "two"}} {
+			for _, before := range []bool{false, true} {
+				for _, copied := range []bool{false, true} {
+					for _, other := range []bool{false, true} {
+						if before && tc.is == nil || !before && tc.says == nil { // it can only be the other
+							continue
+						}
+						t.Run(fmt.Sprintf("%s/%d accounts/before %t/copy %t/nzb %t", tc.name, len(accounts), before, copied, other), func(t *testing.T) {
+							w := newVersions(t, keep.AutoSlot, "uhd")
+							w.lists[profileOf(keep.AutoSlot)] = []ranked{{1, 1}}
+							w.work()
+							w.is("1, waiting no-release", 1, 1)
+							h := newHousehold(t, &w.Sources, accounts...)
+							h.items = map[string]map[string][]debrid.KeepItem{"one": w.items}
+							w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
+							add := w.Add
+							var n *news
+							if other {
+								n = usenet(t, &w.Sources, map[string]upload{"a": {verdict: core.CopyMissing}})
+								w.Add = add
+								w.extra = []core.Release{nzbRow("a", 720)}
+							}
+							w.lists[profileOf("uhd")] = []ranked{{3, 2}, {4, 2}}
+							if copied {
+								w.lists[profileOf("uhd")] = append(w.lists[profileOf("uhd")], ranked{1, 1})
+							}
+							w.next()
+							for _, id := range accounts {
+								if h.answer[id] = tc.says; before {
+									tc.is(h, w, id)
+								}
+							}
+							at := w.now
+							w.work()
+							if copied {
+								if got := w.has(); got != "1, 1" || !w.now.Equal(at) {
+									t.Errorf("they have %s, sent to %v: %+v", got, h.sent, w.job("uhd"))
+								}
+							} else if got := w.job("uhd"); got.Status == keep.JobDone || got.Status == keep.JobParked && !got.WaitUntil.After(w.now) && !got.RetryAt.After(w.now) {
+								t.Errorf("without a copy: %+v", got)
+							}
+							if other && tc.read && len(n.fetched) != 0 {
+								t.Errorf("%v was asked for beside an account that cannot be read", n.fetched)
+							}
+							if other && tc.nzb && !copied && len(n.fetched) == 0 {
+								t.Errorf("the NZB had no turn: %+v", w.job("uhd"))
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+// While another version downloads a torrent, one that has had to do with it asks its
+// sources nothing, whatever it noted of that torrent last. It takes the copy once that is
+// there.
+func TestFollowsWhateverItNoted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		had  *keep.Attempt
+	}{
+		{"nothing before", nil},
+		{"an account said no", &keep.Attempt{Outcome: "failed", Account: "one user", No: keep.NoUncached, Counted: true}},
+		{"it stalled on an account", &keep.Attempt{Outcome: "stalled", Account: "one user", Counted: true}},
+		{"refused", &keep.Attempt{Outcome: "refused"}},
+		{"held", &keep.Attempt{Outcome: "held", Until: executionTime.Add(48 * time.Hour).UnixMilli()}},
+	} {
+		for _, listed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/listed %t", tc.name, listed), func(t *testing.T) {
+				w := newVersions(t, keep.AutoSlot, "uhd")
+				h := newHousehold(t, &w.Sources, "one", "two")
+				h.items = map[string]map[string][]debrid.KeepItem{"two": {}}
+				w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
+				h.answer["one"] = says(false, core.ErrNotCached)
+				w.lists[profileOf(keep.AutoSlot)], w.lists[profileOf("uhd")] = []ranked{{1, 1}, {5, 1}}, []ranked{{1, 1}}
+				hash := w.release(1).TorrentInfoHash()
+				if tc.had != nil {
+					a := *tc.had
+					a.ReleaseID, a.Content = w.release(1).ID, hash
+					adds := 0
+					if a.Counted {
+						adds = 1
+					}
+					must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET adds=?,attempts=? WHERE id=?`, adds, string(must(json.Marshal([]keep.Attempt{a}))), w.job(keep.AutoSlot).ID))
+				}
+				turn(t, w.Sources, w.job("uhd"))
+				h.took(w.job("uhd"), "two")
+				if listed {
+					h.items["two"][hash] = []debrid.KeepItem{{ID: "item claim 2", State: debrid.ObservedTransfer}}
+				}
+				turn(t, w.Sources, w.job(keep.AutoSlot))
+				searches := w.searches
+				for hour := range 8 {
+					w.now = w.now.Add(time.Hour)
+					if j, _ := turn(t, w.Sources, w.job(keep.AutoSlot)); w.searches != searches || j.Outcome != keep.JobDownloading {
+						t.Fatalf("after %d hours %d searches more: %+v", hour+1, w.searches-searches, j)
+					}
+				}
+				if len(h.sent) != 1 {
+					t.Errorf("sent to %v", h.sent)
+				}
+			})
+		}
+	}
+}
+
+// An account that cannot be read keeps a version from being added, and not from following
+// what another version gets on one that can. That is no better copy though if the files of a
+// higher one could not be read. With nothing to take or to follow it waits for the account,
+// also after its ten adds.
+func TestFollowsBesideAnUnreadAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		is    func(h *household, w *manyVersions)
+		waits bool // for the account
+	}{
+		{"it is on its way", func(*household, *manyVersions) {}, false},
+		{"and on the list", func(h *household, w *manyVersions) {
+			h.items["two"][w.release(1).TorrentInfoHash()] = []debrid.KeepItem{{ID: "item claim 1", State: debrid.ObservedTransfer}}
+		}, false},
+		{"the ten are used", func(_ *household, w *manyVersions) { usedTen(w, keep.AutoSlot, "two user") }, false},
+		{"a higher one has no files to read", func(h *household, w *manyVersions) {
+			h.items["two"][w.release(5).TorrentInfoHash()] = []debrid.KeepItem{{ID: "no files", State: debrid.ObservedFinished}}
+		}, true},
+		{"it is gone", func(h *household, w *manyVersions) { w.lists[profileOf("uhd")] = nil }, true},
+		{"it is gone, and the ten are used", func(h *household, w *manyVersions) {
+			w.lists[profileOf("uhd")] = nil
+			usedTen(w, keep.AutoSlot, "two user")
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newVersions(t, keep.AutoSlot, "uhd")
+			h := newHousehold(t, &w.Sources, "one", "two")
+			h.items = map[string]map[string][]debrid.KeepItem{"two": {}}
+			w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
+			w.lists[profileOf(keep.AutoSlot)], w.lists[profileOf("uhd")] = []ranked{{5, 2}, {1, 1}}, []ranked{{1, 1}}
+			h.answer["one"] = says(false, core.ErrNotCached)
+			turn(t, w.Sources, w.job("uhd"))
+			h.took(w.job("uhd"), "two")
+			tc.is(h, w)
+			if w.lists[profileOf("uhd")] == nil { // the other has the torrent, and it is on no account now
+				h.items["two"] = w.items
+				w.items[w.release(1).TorrentInfoHash()] = []debrid.KeepItem{{ID: "item claim 1", State: debrid.ObservedFinished}}
+				w.now = w.now.Add(time.Hour)
+				turn(t, w.Sources, w.job("uhd"))
+				if got := w.job("uhd"); got.Status != keep.JobDone {
+					t.Fatalf("the other version: %+v", got)
+				}
+				h.items["two"] = nil
+			}
+			accounts := w.Inventories
+			w.Inventories = func(ctx context.Context) []debrid.KeepInventory {
+				out := accounts(ctx)
+				out[0].Err = debrid.ErrListIncomplete
+				for i := range out {
+					a := out[i]
+					files := a.Files
+					a.Files = func(ctx context.Context, hash, id string) ([]debrid.KeepFile, error) {
+						if id == "no files" {
+							return nil, debrid.ErrTransport
+						}
+						return files(ctx, hash, id)
+					}
+					a.Refresh = func(context.Context) debrid.KeepInventory { return a }
+					out[i] = a
+				}
+				return out
+			}
+			sent := len(h.sent)
+			j, _ := turn(t, w.Sources, w.job(keep.AutoSlot))
+			if waits := j.Reason == keep.ReasonAccountUnreadable && j.Outcome == keep.JobWaiting; j.Status != keep.JobParked || waits != tc.waits || !waits && j.Outcome != keep.JobDownloading || len(h.sent) != sent {
+				t.Fatalf("sent to %v: %+v", h.sent, j)
+			}
+			if searches := w.searches; !tc.waits {
+				w.now = w.now.Add(time.Hour)
+				if j, _ = turn(t, w.Sources, j); w.searches != searches || j.Outcome != keep.JobDownloading {
+					t.Errorf("an hour later %d searches more: %+v", w.searches-searches, j)
+				}
+			}
+		})
+	}
+}
+
+// A step that has no time left for an add asked no account. So nobody has said anything
+// about the better torrent, and the copy of another version is not taken in its place.
+func TestNoTimeLeftIsNoWord(t *testing.T) {
+	w := newVersions(t, keep.AutoSlot, "uhd")
+	w.lists[profileOf(keep.AutoSlot)] = []ranked{{1, 1}}
+	w.work()
+	w.is("1, waiting no-release", 1, 1)
+	h := newHousehold(t, &w.Sources, "one")
+	h.items = map[string]map[string][]debrid.KeepItem{"one": w.items}
+	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.now, nil })
+	w.lists[profileOf("uhd")] = []ranked{{3, 2}, {1, 1}}
+	w.next()
+	ctx, stop := context.WithTimeout(t.Context(), core.DebridProviderTimeout-5*time.Second)
+	defer stop()
+	r := w.NewPass().Run(ctx, leaseJob(t, w.Sources, w.job("uhd")))
+	if r.Verdict != runner.Retry || !errors.Is(r.Err, context.DeadlineExceeded) || r.Publish != nil || r.Found != w.release(3).ID || len(h.asked) != 0 {
+		t.Errorf("asked %v: %+v", h.asked, r)
 	}
 }

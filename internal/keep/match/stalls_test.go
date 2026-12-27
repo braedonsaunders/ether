@@ -487,7 +487,7 @@ func TestReceiptFailsThere(t *testing.T) {
 		ends   bool
 		told   string
 	}{
-		{"fails", false, "a r000, b r000, a r001, b r001", false, ""},
+		{"fails", false, "a r000, b r000, a r001, b r001", true, ""},
 		{"is of no use", false, "a r000, a r001", true, ""},
 		{"fails", true, "a r000, b r000", true, "failed failed"},
 		{"is of no use", true, "a r000", true, "failed failed"},

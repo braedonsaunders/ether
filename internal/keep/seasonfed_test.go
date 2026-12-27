@@ -671,8 +671,8 @@ func TestFedHintStays(t *testing.T) {
 		}
 		// An add that was refused for room is no send: the release goes again, and
 		// the season has not missed one more.
-		if st := must(w.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), 1})); st.misses != 0 {
-			t.Errorf("%s: %d misses", how, st.misses)
+		if st := must(w.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), 1})); countOf(st.counts, "").Misses != 0 {
+			t.Errorf("%s: %d misses", how, countOf(st.counts, "").Misses)
 		}
 		switch full = false; how {
 		case "in time":

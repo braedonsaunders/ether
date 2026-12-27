@@ -618,7 +618,7 @@ func TestUpgradesNobodyPressedForComeLast(t *testing.T) {
 	list := must(w.s.add(ctx, Keep{TitleKey: core.MovieKey(10), Profile: "4K"}, byList, "b"))
 	must(svc.Keep(ctx, actor(1, "sources.manage"), core.MovieKey(11)))
 	pass := func(claims bool) (got []int64) {
-		must(w.s.WalkDueJobs(ctx, 8, func(j Job) (bool, error) {
+		must(w.s.WalkDueJobs(ctx, 8, Between{}, func(j Job) (bool, error) {
 			if got = append(got, j.ID); claims {
 				w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID)
 			}

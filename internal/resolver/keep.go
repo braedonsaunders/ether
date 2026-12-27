@@ -182,8 +182,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	search.Sources = s.keepSources(p)
 	if review != nil {
 		// A review says a strict pin even when it returns early below.
-		pin, ok := s.PinFor(t.Key)
-		review.Strict = ok && !pin.Fallback
+		_, review.Strict = s.strictPinFor(t.Key)
 	}
 	// Unknown numbering withholds the ranking whatever the sources answer,
 	// so it spends none of their allowance.
@@ -192,7 +191,7 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 	}
 	// A strict pin is the only candidate, so the sources are not asked.
 	pin, hasPin := s.PinFor(t.Key)
-	strict := hasPin && !pin.Fallback
+	_, strict := s.strictPinFor(t.Key)
 	if review != nil {
 		review.Strict = strict
 	}
@@ -391,7 +390,7 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 	if !ok {
 		return nil, ErrUnknownProfile
 	}
-	if !slices.ContainsFunc(held, func(r core.Release) bool { return !s.titleNameBlocked(t.Key, r.Name) }) {
+	if !slices.ContainsFunc(held, func(r core.Release) bool { return !s.KeptRefused(t.Key, r, time.Time{}) }) {
 		return nil, nil // whatever else is unknown
 	}
 	if usesPluginRanking(p) {
@@ -410,7 +409,7 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 		held[i].Info = core.ReleaseInfo{} // it can say the one episode's file; the name is read again
 	}
 	var rows []core.Release
-	if pin, ok := s.PinFor(t.Key); ok && !pin.Fallback {
+	if pin, ok := s.strictPinFor(t.Key); ok {
 		core.NotePrivate(ctx, []core.Release{pin.Release})
 		hash := pin.Release.TorrentInfoHash()
 		if hash != "" && slices.ContainsFunc(held, func(r core.Release) bool { return r.TorrentInfoHash() == hash }) {
@@ -421,7 +420,7 @@ func (s *Service) RankHeldForKeep(ctx context.Context, t *core.Title, profile st
 	}
 	sources := s.keepSources(p)
 	rows = slices.DeleteFunc(rows, func(r core.Release) bool {
-		return r.Protocol != core.ProtocolTorrent || !sources.Takes(r.Protocol) || s.titleNameBlocked(t.Key, r.Name)
+		return r.Protocol != core.ProtocolTorrent || !sources.Takes(r.Protocol) || s.KeptRefused(t.Key, r, time.Time{})
 	})
 	ranked, _, err := s.rankCandidatesWith(ctx, req, search, p, rows, nil, "", rankEnv{anySource: true})
 	if err != nil {
@@ -473,9 +472,7 @@ func (s *Service) keepGate(key core.RatingKey, c *candidate) core.KeepReason {
 		return core.KeepNotEligible
 	case s.isBadRelease(r):
 		return core.KeepMarkedBad
-	case s.titleReleaseBlocked(key, r.ID):
-		return core.KeepTitleBlocked
-	case r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(key, r.Target.PackID):
+	case s.KeptRefused(key, r, time.Time{}):
 		return core.KeepTitleBlocked
 	case r.Protocol == core.ProtocolTorrent && r.TorrentInfoHash() == "":
 		// Keep never fetches a .torrent from a tracker, so a hashless row

@@ -122,8 +122,9 @@ func TestOfferedForKeep(t *testing.T) {
 	if err := s.setTitleBlock(t.Context(), episodes[0], pack.ID, pack.Name, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !s.KeepBars(episodes[0].Key, offer) {
-		t.Error("a block is not seen")
+	refused("itself pinned, and blocked")
+	if s.KeepBars(episodes[0].Key, offer) {
+		t.Error("barred by a block, which is asked for otherwise")
 	}
 	// The pin does not make it fit: that is an answer, not a missing one.
 	large := *found[pack.Name][0]

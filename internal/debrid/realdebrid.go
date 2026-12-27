@@ -3,6 +3,7 @@ package debrid
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -900,7 +901,8 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				// A Real-Debrid add answered 201 made a new item: the id is
 				// this add's own. Another success status proves nothing.
 				ans := claimAnswer{itemID: id, itemKind: itemTorrent, origin: originCreated, proof: proofStrong}
-				if status := att.answerStatus(); status != http.StatusCreated {
+				// Neither does an id that Keep has met on the account before.
+				if status := att.answerStatus(); status != http.StatusCreated || keepSent(ctx) && p.pace.keepKnown().met(id) {
 					ans.origin, ans.proof = originUnknown, proofNone
 					ans.evidence = map[string]string{"status": strconv.Itoa(status)}
 				}
@@ -949,7 +951,11 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		}
 	}()
 	removed := false
+	trial, told := false, false // told: a poll says that it is not cached, and a moment passed
 	cleanup := func(reason claimReason) bool {
+		if trial && !told && reason == reasonUncachedTrial {
+			trialMoment(ctx, p.opts.PollInterval)
+		}
 		removed = req.cleanupAdded(ctx, reason, added, id, p.Remove)
 		return removed
 	}
@@ -963,6 +969,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: id}, p.opts.Now())
 		}
 	}()
+	acked := p.opts.Now()
 	info, err := p.addedInfo(ctx, id, req.InfoHash)
 	for polls := 0; err == nil && info.Status == "magnet_conversion" && polls < p.opts.ReadyPolls*2; polls++ {
 		if err = sleep(ctx, p.opts.PollInterval); err == nil {
@@ -982,6 +989,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		return nil, core.ErrPrivateUncached
 	}
 	var chosen File
+	var unread error
 	switch info.Status {
 	case "waiting_files_selection":
 		// Whose item it is comes before what is in it.
@@ -1016,6 +1024,12 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			}
 			return err
 		}
+		// From the selection on a Keep add that may not download has only its end:
+		// ready, or removed again.
+		trial = added && req.CachedOnly && req.RemoveUncached && keepSent(ctx)
+		if trial {
+			req.claims.attemptFor(id).arm()
+		}
 		err = selectFiles(selection)
 		if errors.Is(err, ErrBlockedFile) && selection != chosen.ID && !restoresAccount(ctx, nil) {
 			// A denied pack selection cannot identify which sibling was
@@ -1035,8 +1049,20 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			}
 			return nil, err
 		}
+		read := func(ctx context.Context) (*rdInfo, error) { return p.addedInfo(ctx, id, req.InfoHash) }
+		poll := func() (*rdInfo, error) { return read(ctx) }
+		if trial {
+			polling, stop := trialPolling(ctx, acked, p.opts.Now())
+			defer stop()
+			poll = func() (*rdInfo, error) { return pollTrial(ctx, polling, p.opts.PollInterval, read) }
+		}
 		for polls := 0; polls < p.opts.ReadyPolls; polls++ {
-			if info, err = p.addedInfo(ctx, id, req.InfoHash); err != nil {
+			info, err = poll()
+			if errors.Is(err, errTrialUnread) {
+				unread, info = err, &rdInfo{Status: "not ready"}
+				break
+			}
+			if err != nil {
 				if !acquireCancelled(ctx, err) && !keepUndecided(ctx, err) {
 					cleanup(reasonFailedTrial)
 				}
@@ -1048,6 +1074,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			if err = sleep(ctx, p.opts.PollInterval); err != nil {
 				return nil, err
 			}
+			told = true
 		}
 	}
 	switch info.Status {
@@ -1058,11 +1085,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		cleanup(reasonFailedTrial)
 		return nil, keepEnded(ctx, fmt.Errorf("real-debrid: torrent %s: %w", info.Status, errItemEnded))
 	default: // queued, downloading, compressing, uploading: not cached
-		err := fmt.Errorf("real-debrid: torrent is %s: %w", info.Status, core.ErrNotCached)
-		if req.CachedOnly && cleanup(reasonUncachedTrial) {
-			return nil, err
-		}
-		return nil, pending(id, err)
+		return nil, req.notReady(id, fmt.Errorf("real-debrid: torrent is %s: %w", info.Status, core.ErrNotCached), unread, cleanup)
 	}
 	if info.Hash != "" && req.InfoHash != "" && !strings.EqualFold(info.Hash, req.InfoHash) {
 		return nil, fmt.Errorf("%w after selection: %w", errRDHashChanged, ErrGone)
@@ -1146,13 +1169,22 @@ func (p *realDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 	return DirectLink{URL: out.Download, Size: out.Filesize, Expires: p.opts.Now().Add(realDebridLinkTTL)}, nil
 }
 
-func (p *realDebrid) Remove(ctx context.Context, torrentID string) error {
+func (p *realDebrid) Remove(ctx context.Context, torrentID string) (err error) {
 	k := p.pace.keepKnown() // before the request: this account's
 	if torrentID == "" {
 		return nil
 	}
+	defer scrubProviderError(ctx, &err, p.key)
 	var reply apiReply
-	err := p.do(ctx, apiRequest{method: http.MethodDelete, path: "/torrents/delete/" + url.PathEscape(torrentID), reply: &reply}, nil)
+	remove := apiRequest{method: http.MethodDelete, path: "/torrents/delete/" + url.PathEscape(torrentID), reply: &reply}
+	_, err = pacedCall(ctx, p.pace, remove, false, func(ctx context.Context, remove apiRequest) (struct{}, error) {
+		if look, ok := removalLookOf(ctx); ok {
+			if err := p.lookBefore(ctx, remove, torrentID, look); err != nil {
+				return struct{}{}, err
+			}
+		}
+		return struct{}{}, p.request(ctx, remove, nil)
+	})
 	if err == nil && reply.status != http.StatusNoContent {
 		return fmt.Errorf("real-debrid: removal not confirmed (HTTP %d): %w", reply.status, ErrTransport)
 	}
@@ -1161,6 +1193,25 @@ func (p *realDebrid) Remove(ctx context.Context, torrentID string) error {
 		k.forget(ObservedTorrent, torrentID, p.opts.Now())
 	}
 	return err
+}
+
+// lookBefore reads the exact item after removal pacing. It compares no date: each
+// add makes an item with an id of its own here, so this one is given to nobody
+// else.
+func (p *realDebrid) lookBefore(ctx context.Context, remove apiRequest, id string, look removalLook) error {
+	var body json.RawMessage
+	read, err := p.pace.onAdmission(ctx, remove, rdInfoRequest(id, nil))
+	if err == nil {
+		err = p.request(ctx, read, &body)
+	}
+	if err != nil {
+		return look.unread(err)
+	}
+	r, err := rdInfoRow(body, id)
+	if err != nil {
+		return errRemovalKept
+	}
+	return look.stops(r.Row.Hash, "", r.State != ObservedFinished && r.State != ObservedUnknown)
 }
 
 func (p *realDebrid) Account(ctx context.Context) (Account, error) {

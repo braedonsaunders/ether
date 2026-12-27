@@ -46,15 +46,18 @@ func (h *harness) sources(releases int) *seasonSource {
  pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`))
 	h.waits = make(chan time.Duration, 256)
 	h.seasons = &Seasons{Term: func(leader *keep.Store) *keep.Seasons {
-		svc := keep.Service{Store: leader, Season: func(t *core.Title) (int, bool) { return t.Season, true }, ReviewSeason: src.review,
-			CatalogTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
-				return &core.Title{Key: key, Type: core.TypeEpisode, Season: key.Season(), Episode: key.Episode(), Released: longAgo}, nil
-			}}
-		return &keep.Seasons{Store: leader, Search: svc.SearchSeasonAuto, AddsOn: func() bool { return true },
+		return &keep.Seasons{Store: leader, Search: src.service(leader).SearchSeasonAuto, AddsOn: func() bool { return true },
 			Known:      func(context.Context) (bool, error) { return src.known.Load(), nil },
 			Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
 	}}
 	return src
+}
+
+func (s *seasonSource) service(leader *keep.Store) keep.Service {
+	return keep.Service{Store: leader, Season: func(t *core.Title) (int, bool) { return t.Season, true }, ReviewSeason: s.review,
+		CatalogTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: key, Type: core.TypeEpisode, Season: key.Season(), Episode: key.Episode(), Released: longAgo}, nil
+		}}
 }
 
 func (s *seasonSource) review(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {

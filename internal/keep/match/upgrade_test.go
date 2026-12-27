@@ -25,6 +25,8 @@ type upWorld struct {
 	*news
 	title    core.Title
 	keep     int64
+	version  string       // that is pressed, "" for the title
+	profile  string       // of the row keep
 	was      keep.Binding // its copy
 	name     string
 	account  debrid.KeepInventory
@@ -63,7 +65,7 @@ func newUpWorld(t *testing.T, rows ...core.Release) *upWorld {
 // newHeldWorld has the title kept with old, whatever its name.
 func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld {
 	s, j := execution(t)
-	w := &upWorld{T: t, Sources: s, keep: j.KeepID, title: episode, name: "Signal.S01E02.720p.WEB-DL.H264-OLD", size: 1 << 30, clock: executionTime}
+	w := &upWorld{T: t, Sources: s, keep: j.KeepID, profile: "HD", title: episode, name: "Signal.S01E02.720p.WEB-DL.H264-OLD", size: 1 << 30, clock: executionTime}
 	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return w.clock, nil })
 	w.account = w.Inventories(t.Context())[0]
 	w.account.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
@@ -122,7 +124,7 @@ func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld
 		if w.no {
 			return core.KeepComparison{Why: core.KeepWhyOff}, nil
 		}
-		if profile != "HD" || held.Name != w.name || held.File != w.was.FilePath || held.Size != w.was.FileSize && (w.grown == 0 || held.Size != w.grown) {
+		if profile != w.profile || held.Name != w.name || held.File != w.was.FilePath || held.Size != w.was.FileSize && (w.grown == 0 || held.Size != w.grown) {
 			t.Errorf("compared with %+v for %s", held, profile)
 		}
 		if h := releaseparse.Parse(held.Name).Height; releaseparse.Parse(c.Name).Height <= h {
@@ -172,7 +174,7 @@ func (w *upWorld) service() keep.Service {
 
 func (w *upWorld) press() keep.Job {
 	w.Helper()
-	must(w.service().Act(w.Context(), keep.Principal{ID: 1, Owner: true}, w.title.Key, keep.ActionSearch))
+	must(w.service().OfVersion(w.version).Act(w.Context(), keep.Principal{ID: 1, Owner: true}, w.title.Key, keep.ActionSearch))
 	jobs := must(w.Store.Jobs(w.Context(), w.keep))
 	j := slices.MaxFunc(jobs, func(a, b keep.Job) int { return int(a.ID - b.ID) })
 	if j.Kind != keep.JobUpgrade {
@@ -485,6 +487,51 @@ func TestUpgradeOfACopyThatIsLarger(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A Search for one version compares with the copy that this version has, by its profile, and
+// leaves the other version's copy alone.
+func TestUpgradeOfOneVersion(t *testing.T) {
+	const own = "00000000000000000000000000000000000000ee"
+	for _, tc := range []struct {
+		version string
+		row     core.Release
+		better  bool
+	}{
+		{"uhd", upTorrent(1, 1080), false}, // better than the first version's alone
+		{"uhd", upTorrent(1, 2160), true},
+		{keep.AutoSlot, upTorrent(1, 1080), true},
+	} {
+		t.Run(tc.version+"/"+tc.row.Name, func(t *testing.T) {
+			w := newUpWorld(t, tc.row)
+			ctx, first := t.Context(), w.keep
+			check(t, w.service().SetVersions(ctx, keep.Principal{ID: 1, Owner: true}, w.title.Key, []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}))
+			second := must(w.Store.Find(ctx, w.title.Key, keep.ScopeTitle, "uhd"))
+			mine := upTorrent(2, 1080)
+			mine.InfoHash, mine.Name = own, "Signal.S01E02.1080p.WEB-DL.H264-OWN"
+			w.account.Items[own] = []debrid.KeepItem{{ID: "own", State: debrid.ObservedFinished}}
+			w.Version = func(_ context.Context, _ *core.Title, q core.KeepRound) (core.KeepReview, []string, error) {
+				return core.KeepReview{Eligible: []core.Release{mine}, Steps: []int{0}}, q.Due, nil
+			}
+			if j := follow(t, w.Sources, must(w.Store.Jobs(ctx, second.ID))[0]); j.Status != keep.JobDone {
+				t.Fatalf("no copy: %+v", j)
+			}
+			other := second.ID
+			if w.version = tc.version; tc.version == "uhd" {
+				w.keep, w.profile, w.name, other = second.ID, "4K", mine.Name, first
+				w.was = w.binding()
+			}
+			before := must(w.Store.Bindings(ctx, other))[0]
+			w.account.Items[tc.row.InfoHash] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+			j := w.run(w.press())
+			if got := w.binding(); (got.HoldID != w.was.HoldID) != tc.better || (j.Status == keep.JobDone) != tc.better {
+				t.Errorf("bound to %+v: %+v", got, j)
+			}
+			if after := must(w.Store.Bindings(ctx, other))[0]; after.HoldID != before.HoldID || after.Revision != before.Revision {
+				t.Errorf("the other version has %+v, before %+v", after, before)
+			}
+		})
 	}
 }
 

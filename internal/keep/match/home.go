@@ -239,10 +239,6 @@ func (p *pass) look(ctx context.Context, j keep.Job, t *core.Title, exact, sendi
 	return l, err
 }
 
-// askedNZBs is how many NZBs are written down of a search, beside keep.MaxAdds
-// torrents. Trying one costs a download from the indexer's daily share.
-const askedNZBs = 10
-
 // asked is the search a person asked for. What it finds is written down before
 // anything is done with it. An upgrade writes down what is better than its copy, and
 // goes on with that. With a look more to come (gaps.go) nothing is written down.
@@ -259,29 +255,12 @@ func (p *pass) asked(j keep.Job) searcher {
 		if v != core.KeepReviewComplete && v != core.KeepReviewPartial {
 			return out.Eligible, err
 		}
-		var found []keep.Pick
-		torrents, nzbs := 0, 0
-		for _, r := range out.Eligible {
-			if r.Target != nil { // what its source said; the rest is the title's
-				r.Target = &core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs}
-			}
-			f := keep.FoundPick(r)
-			switch {
-			case r.Protocol == core.ProtocolTorrent && torrentHash(f.Content) && torrents < keep.MaxAdds:
-				torrents++
-			case r.Protocol == core.ProtocolUsenet && nzbs < askedNZBs && p.nzbs():
-				later, ok := p.Usenet.Later(r)
-				if !ok {
-					continue // it could not be asked for later
-				}
-				nzbs++
-				f.Protocol, f.Content, f.GUID, f.Link = keep.UsenetProtocol, "", later.GUID, later.NZBURL
-			default:
-				continue
-			}
-			found = append(found, f)
+		var later func(core.Release) (core.Release, bool)
+		if p.nzbs() {
+			later = p.Usenet.Later
 		}
-		if len(found) == 0 && looksMore(j, err, p.now) || holdsOff(j, err, p.now) {
+		found := keep.FoundPicks(out.Eligible, later)
+		if len(found) == 0 && looksMore(j, err, p.now) && !gapFor(p.list, gapOf(err)).Until.IsZero() || holdsOff(j, err, p.now) {
 			return out.Eligible, err
 		}
 		if missed(err) {
@@ -358,5 +337,5 @@ func (p *pass) wait(ctx, step, long context.Context, j keep.Job, t *core.Title, 
 	if try(l.search, prior) {
 		return d, r, found
 	}
-	return d, runner.Result{Verdict: runner.Unreleased, ReleaseDate: l.film.From, ResumeRelease: onlyWaits(d.result.ResumeRelease)}, false
+	return d, runner.Result{Verdict: runner.Unreleased, ReleaseDate: l.film.From, ResumeRelease: keep.OnlyWaits(d.result.ResumeRelease)}, false
 }

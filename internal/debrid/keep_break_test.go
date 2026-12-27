@@ -1194,7 +1194,7 @@ func TestKeepAnswerOfAnotherEntry(t *testing.T) {
 				return nil
 			},
 			"a look at one": func(ctx context.Context, s *Service, e *entry) error {
-				if got := s.lookupKeepItem(ctx, e, ObservedTorrent, "88"); got.Answer != KeepPresent && e.config().Kind != config.DebridOffcloud { // which names it by its history
+				if got := s.lookupKeepItem(ctx, e, ObservedTorrent, "88"); got.Answer != KeepPresent {
 					return fmt.Errorf("%+v", got)
 				}
 				return nil

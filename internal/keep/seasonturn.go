@@ -67,6 +67,14 @@ CREATE INDEX keep_seasons_search_line ON keep_seasons(newest_at,show_key,season)
 `)
 }
 
+// seasonCountsStep counts by version the leads that brought no copy. Its column is there
+// before a server listens. version_counts are the leadCounts of further versions, empty for none.
+// Those of the first are in known, misses and rests_until.
+const seasonCountsStep = searchesStep
+
+const seasonCountsColumn = `
+ALTER TABLE keep_seasons ADD COLUMN version_counts TEXT NOT NULL DEFAULT '';`
+
 // seasonAfter is how long a season's row stays once nobody keeps the show.
 const seasonAfter = 30 * 24 * time.Hour
 
@@ -96,11 +104,29 @@ type seasonSend struct {
 	Episodes   []core.RatingKey   `json:"episodes,omitempty"`
 	Unfit      map[string][]int64 `json:"unfit,omitempty"`
 	KeepsUntil int64              `json:"keepsUntil,omitempty"`
+	// No is which accounts said no to an add of it, for a week after the last no, or that
+	// they have it already, for as long as that counts: a job of the season does not ask
+	// them again before. Missed: all of that is counted as one of
+	// the leads that brought nothing. Full: until then it waits for a full account
+	// after such a no, and is one of roomWaits.
+	No     []AccountNo `json:"no,omitempty"`
+	Missed bool        `json:"missed,omitempty"`
+	Full   int64       `json:"full,omitempty"`
 }
 
 // says reports whether t still rules something out.
 func (t seasonSend) says(now time.Time) bool {
-	return t.Refused || t.Until > ms(now) || t.KeepsUntil > ms(now)
+	return t.Refused || t.Until > ms(now) || t.KeepsUntil > ms(now) || len(t.noes(now)) > 0
+}
+
+// noes are the accounts whose answer still counts.
+func (t seasonSend) noes(now time.Time) (out []AccountNo) {
+	for _, n := range t.No {
+		if n.Until > ms(now) {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // seasonRead is what the readings of a torrent that is held said.
@@ -121,6 +147,17 @@ type seasonRead struct {
 	Until int64 `json:"until"`
 }
 
+// leadCount is how the leads of one version went. Another has other rules, so they rest one
+// version and not the season.
+type leadCount struct {
+	Version    string  `json:"version,omitempty"`    // keepVersion
+	Misses     int     `json:"misses,omitempty"`     // leads in a row that brought no copy
+	RestsUntil int64   `json:"restsUntil,omitempty"` // no lead before, for those were too many
+	Known      []int64 `json:"known,omitempty"`      // the titles that a look found missing and that had no copy since
+}
+
+func (c leadCount) empty() bool { return c.Misses == 0 && c.RestsUntil == 0 && len(c.Known) == 0 }
+
 // seasonState is a season's row.
 type seasonState struct {
 	seasonKey
@@ -130,27 +167,27 @@ type seasonState struct {
 	leads    []seasonLead
 	sends    []seasonSend
 	reads    []seasonRead
-	known    []int64
-	misses   int
-	rests    time.Time
+	counts   []leadCount // by version
 	searched time.Time
 	newest   time.Time
 
 	over bool // a lead is over just now
 }
 
-const seasonColumns = `show_key,season,COALESCE(look_at,0),marks,waits,leads,sends,reads,known,misses,rests_until,searched_at,newest_at`
+const seasonColumns = `show_key,season,COALESCE(look_at,0),marks,waits,leads,sends,reads,known,misses,rests_until,version_counts,searched_at,newest_at`
 
 func scanSeason(row interface{ Scan(...any) error }) (seasonState, error) {
 	var st seasonState
-	var look, rests, searched, newest int64
-	var leads, sends, reads, known string
-	err := row.Scan(&st.show, &st.season, &look, &st.marks, &st.waits, &leads, &sends, &reads, &known, &st.misses, &rests, &searched, &newest)
+	var look, searched, newest int64
+	var leads, sends, reads, known, further string
+	var first leadCount
+	err := row.Scan(&st.show, &st.season, &look, &st.marks, &st.waits, &leads, &sends, &reads, &known, &first.Misses, &first.RestsUntil, &further, &searched, &newest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, ErrNotFound
 	}
-	st.lookAt, st.rests, st.searched, st.newest = fromMS(look), fromMS(rests), fromMS(searched), fromMS(newest)
-	st.leads, st.sends, st.reads, st.known = listOf[seasonLead](leads), listOf[seasonSend](sends), listOf[seasonRead](reads), listOf[int64](known)
+	st.lookAt, st.searched, st.newest = fromMS(look), fromMS(searched), fromMS(newest)
+	st.leads, st.sends, st.reads, first.Known = listOf[seasonLead](leads), listOf[seasonSend](sends), listOf[seasonRead](reads), listOf[int64](known)
+	st.counts = append([]leadCount{first}, listOf[leadCount](further)...)
 	return st, err
 }
 
@@ -178,12 +215,14 @@ func (s *Store) writeSeason(ctx context.Context, st seasonState) (same bool, err
 		raw, err = json.Marshal(of)
 		return string(raw)
 	}
-	args := []any{ms(st.lookAt), list(len(st.leads), st.leads), list(len(st.sends), st.sends), list(len(st.reads), st.reads), list(len(st.known), st.known),
-		st.misses, ms(st.rests), ms(st.searched), ms(st.newest), st.show, st.season, st.marks}
+	first := countOf(st.counts, "")
+	further := slices.DeleteFunc(slices.Clone(st.counts), func(c leadCount) bool { return c.Version == "" || c.empty() })
+	args := []any{ms(st.lookAt), list(len(st.leads), st.leads), list(len(st.sends), st.sends), list(len(st.reads), st.reads), list(len(first.Known), first.Known),
+		first.Misses, first.RestsUntil, list(len(further), further), ms(st.searched), ms(st.newest), st.show, st.season, st.marks}
 	if err != nil {
 		return false, err
 	}
-	n, err := s.setSeasons(ctx, st.waits, `look_at=NULLIF(CAST(? AS BIGINT),0),leads=?,sends=?,reads=?,known=?,misses=?,rests_until=?,searched_at=?,newest_at=?`, `show_key=? AND season=? AND marks=?`, args...)
+	n, err := s.setSeasons(ctx, st.waits, `look_at=NULLIF(CAST(? AS BIGINT),0),leads=?,sends=?,reads=?,known=?,misses=?,rests_until=?,version_counts=?,searched_at=?,newest_at=?`, `show_key=? AND season=? AND marks=?`, args...)
 	return n > 0, err
 }
 
@@ -284,6 +323,16 @@ func (s *Store) seasonTaken(ctx context.Context, keep int64, title core.RatingKe
 	return err
 }
 
+// sizeOfFile reports that the size of the add's release is that of the one file its
+// source named in a pack, so the size of the torrent is not known.
+func (d Dispatch) sizeOfFile() bool {
+	var t core.ReleaseTarget
+	if d.Target == "" || json.Unmarshal([]byte(d.Target), &t) != nil {
+		return false
+	}
+	return (t.FileName != "" || t.ExactFile != "" || t.FileIndex != nil) && SeveralEpisodes(d.ReleaseName)
+}
+
 // SeveralEpisodes reports whether a torrent of this name can have more than one
 // episode.
 func SeveralEpisodes(name string) bool {
@@ -332,7 +381,7 @@ const waitsOnAccounts = `(waits IN (?,?) OR sends LIKE '%"account"%')`
 func openToAccounts(st *seasonState) {
 	for i := range st.sends {
 		if t := &st.sends[i]; t.Account {
-			t.Until, t.Account = 0, false
+			t.Until, t.Account, t.Full = 0, false, 0
 		}
 	}
 }
@@ -458,7 +507,10 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 		}
 	}
 	return s.changeSeasons(ctx, at, func(st *seasonState) {
-		st.reads, st.misses, st.rests = nil, 0, time.Time{}
+		st.reads = nil
+		for i := range st.counts {
+			st.counts[i].Misses, st.counts[i].RestsUntil = 0, 0
+		}
 		for i := range st.sends {
 			st.sends[i].Keeps, st.sends[i].Episodes, st.sends[i].Unfit, st.sends[i].KeepsUntil = nil, nil, nil, 0
 		}

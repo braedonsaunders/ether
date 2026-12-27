@@ -2321,7 +2321,7 @@ func TestManyLeave(t *testing.T) {
 	check(t, w.svc.SwitchOffList(ctx, keeper, w.list.ID))
 	marked := time.Since(begun)
 	visit := func() (got []int64) {
-		must(w.s.WalkDueJobs(ctx, 64, func(j Job) (bool, error) {
+		must(w.s.WalkDueJobs(ctx, 64, Between{}, func(j Job) (bool, error) {
 			got = append(got, j.KeepID)
 			_, err := w.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL WHERE id=?`, j.ID)
 			return true, err

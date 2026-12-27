@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -48,18 +49,32 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 		return runner.Result{Err: err}
 	}
 	w := walk{stopped: stopped, open: open, offers: d.offers, rooms: rooms, released: t.Released, profile: profile, put: d.put, learned: map[int]time.Time{}, left: d.unread, unread: d.unread != nil}
+	w.there = w.unread && !p.readLong()
 	for {
 		r, on := p.try(ctx, long, j, t, d, &w, now)
-		if !on && r.Verdict == runner.AddsOff && w.off == nil && p.withoutAdd(p.nzbs()) { // no account takes a torrent
+		if !on && p.goesPast(&w, r) {
 			w.off, on = &r, true
 		}
 		if !on {
+			if len(w.met) > 0 && j.Reason != keep.ReasonPicked && j.Kind != keep.JobSeason && !p.repairs { // else its record names the one release
+				var record Resume
+				_ = json.Unmarshal([]byte(r.ResumeRelease), &record)
+				for _, hash := range w.met {
+					record = record.waitsFor(hash)
+				}
+				r.ResumeRelease = record.encode()
+			}
 			r.Unread = w.left != nil && p.nzbs()
 			if w.off != nil && r.WaitAccountFP == "" { // the torrents still wait for it
 				r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate, r.NoPlace = w.off.WaitProviderID, w.off.WaitAccountFP, w.off.ReleaseDate, w.off.NoPlace
 			}
 			if !w.rooms.none.IsZero() && r.WaitAccountFP == "" { // or for a full one
 				p.nameFull(&r, &w)
+			}
+			if w.paused != nil && r.WaitAccountFP == "" && r.Verdict == runner.Retry && r.Settle == nil {
+				if p.nameFull(&r, &w); r.WaitAccountFP == "" {
+					r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate, r.NoPlace = w.paused.ProviderID, w.paused.Fingerprint, w.released, w.noPlace
+				}
 			}
 			return r
 		}
@@ -76,9 +91,21 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 	}
 }
 
-// withoutAdd reports whether there can be something for the title that needs no account to
-// take an add now: an NZB, or what another version of it has.
-func (p *pass) withoutAdd(nzbs bool) bool { return nzbs || len(p.others) > 0 }
+// goesPast is the one place that says whether a walk goes on that would end with r, for what
+// the accounts said of a torrent or because none takes one: as long as there can be something
+// that needs no account to take an add. That is what another version has or gets, whatever
+// was said. An NZB has its turn too if accounts only take no add now. While one that cannot
+// be read may have the title, or a setting keeps torrents from being tried, it waits as they
+// do.
+func (p *pass) goesPast(w *walk, r runner.Result) bool {
+	off := r.Verdict == runner.AddsOff
+	if w.off != nil || !off && !w.said || r.Verdict == runner.Refused { // that is noted, and the next step is due now
+		return false
+	}
+	nzbs := w.paces || off && p.nzbs()
+	w.there = !nzbs
+	return nzbs || len(p.others) > 0
+}
 
 // unreadHolds is how long an account that cannot be read keeps a title from an
 // NZB: a finished copy may be there.
@@ -103,11 +130,30 @@ type walk struct {
 	why      error             // what keeps it from being taken now
 	again    time.Time         // when one of them may be tried again
 	left     error             // an account that might take one cannot be read
-	off      *runner.Result    // no account takes an add now, and why: only NZBs are left
-	unread   bool              // an account the title waits for cannot be read: only NZBs are left
-	nzbs     time.Time         // until when no NZB at all is tried
-	released time.Time         // the title
-	put      string            // decision.put: it can go to an account, but nothing was found with it
+	off      *runner.Result    // the torrents wait for accounts, and why: only what needs no add is left (goesPast)
+	there    bool              // and of that only what another version has
+	said     bool              // the last try ended with what the accounts said, and nothing was sent
+	paces    bool              // and they only take no add now, with an NZB in the list
+	noPlace  bool
+	paused   *debrid.KeepInventory // the first paused account that releases wait for which another one refused
+	waits    bool                  // left: a release that was tried waits for it
+	room     bool                  // a release waits for a full account
+	unasked  bool                  // there is a torrent that no account said no to
+	unread   bool                  // an account the title waits for cannot be read: only NZBs are left
+	nzbs     time.Time             // until when no NZB at all is tried
+	released time.Time             // the title
+	put      string                // decision.put: it can go to an account, but nothing was found with it
+	met      []string              // the torrents that an account said it has or gets, though no list showed it (Resume.Waits)
+}
+
+// waitsUnread reports that the job waits for an account that keeps every torrent from
+// being tried, as it cannot be read. After a no it does so for as long as for any that
+// cannot be asked, unless there is a torrent that somebody else may still take.
+func (w *walk) waitsUnread(j keep.Job, now time.Time) bool {
+	if until := j.WaitsForOthers(); !until.IsZero() && !until.After(now) {
+		return w.unasked && !j.AddsSpent()
+	}
+	return !j.AddsSpent() || j.Open()
 }
 
 // try takes the first candidate the job may still send to the accounts.
@@ -120,6 +166,7 @@ type walk struct {
 func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decision, w *walk, now time.Time) (r runner.Result, on bool) {
 	r = d.result
 	r.Attempts = slices.Clone(r.Attempts)
+	w.said, w.paces = false, false
 	var held time.Time // the earliest a release passed over may be tried again
 	stopHeld := func() runner.Result {
 		r.Verdict, r.Err, r.Found, r.SelectionStop, r.StopUntil = runner.Unverified, nil, "", keep.StopHeld, held
@@ -173,27 +220,27 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 	if i < 0 && w.off != nil {
 		return *w.off, false
 	}
-	if i < 0 && w.left != nil && !j.AddsSpent() {
+	if i < 0 && w.left != nil && (w.there || w.waits || w.waitsUnread(j, now)) {
 		return unread(w.left), false
 	}
-	if i < 0 && waiting != nil && !w.rooms.soon.IsZero() && (!j.AddsSpent() || j.CountsAnew()) {
+	if i < 0 && waiting != nil && !w.rooms.soon.IsZero() && (!j.AddsSpent() || w.room || !w.rooms.none.IsZero()) {
 		return p.waitForRoom(j, r, w, waiting, again), false
 	}
-	if i < 0 && w.passed != nil && !j.AddsSpent() {
+	if i < 0 && w.passed != nil {
 		// The other title may stay stopped for long: try again as rarely as
 		// for a release passed over.
 		r.Verdict, r.Found, r.FoundContent = runner.Retry, w.passed.ID, w.passed.TorrentInfoHash()
 		r.Err = &core.SourceCooldownError{Until: again, Cause: w.why}
 		return r, false
 	}
-	if i < 0 && !held.IsZero() && !j.AddsSpent() {
+	if i < 0 && !held.IsZero() {
 		return stopHeld(), false
 	}
 	if behind != nil {
 		return p.waitFor(r, behind, again), false
 	}
 	if i < 0 {
-		r.Verdict, r.ResumeRelease = runner.NoRelease, onlyWaits(r.ResumeRelease)
+		r.Verdict, r.ResumeRelease = runner.NoRelease, keep.OnlyWaits(r.ResumeRelease)
 		if eligible || j.AddsSpent() {
 			r.Verdict = runner.Exhausted
 		}
@@ -228,44 +275,31 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		return p.tryNZB(long, j, t, rel, r, w, all[i].state == unproven)
 	}
 	r.Verdict, r.FoundContent = runner.AddsOff, rel.InfoHash
-	// A disabled, missing or full provider, or a refusal of this release on
-	// that account before anything was sent, lets the next account try. A
-	// release every account refused or had off is excluded for the job.
-	refused, accounts := false, p.accounts
-	trial := false     // an account waits for a setting (debrid.KeepStopTrial)
-	var here time.Time // the earliest an account that has the torrent may be asked again
-	elsewhere := false // an account has its add open for another title, stopped
-	barred := false    // an account did not get this torrent done (keep.Exclusion)
-	off := false       // an account that takes adds takes none now
-	full := false      // an account is full and passed over
-	var free time.Time // when that ends
-	bar := func(until time.Time) {
-		barred, free = true, sooner(free, until)
-	}
-	if !keep.ValidRelease(rel.InfoHash, rel.Size) {
-		// Its own fields cannot be recorded on a dispatch (a negative
-		// size): refused on every account before any is asked.
-		refused, accounts = true, nil
-	} else if _, c, err := p.known(ctx, rel.InfoHash, rel.ID); err != nil {
-		return runner.Result{Err: err}, false
-	} else if c.Dead {
-		refused, accounts = true, nil // it could never be bound
-	}
-	// met: a still has the unfinished item that it does not get done, and
-	// nothing was sent. A pick has met that there now, any other title looks
-	// again as rarely as for a release passed over.
-	met := func(a debrid.KeepInventory, x keep.Exclusion) {
-		bar(now.Add(keep.HeldFor))
-		if x.Passed {
-			note(&r, keep.Attempt{ReleaseID: rel.ID, Outcome: x.Reason, Content: rel.InfoHash, Account: a.Fingerprint})
-		}
-		r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
-	}
 	pass := func(until time.Time, why error) {
 		if w.passed == nil {
 			w.passed, w.why = &rel, why
 		}
 		w.learned[i], w.again = until, sooner(w.again, until)
+	}
+	var of []accountStand // what each account is for the release (stand.go)
+	valid := keep.ValidRelease(rel.InfoHash, rel.Size)
+	if valid {
+		_, c, err := p.known(ctx, rel.InfoHash, rel.ID)
+		if err != nil {
+			return runner.Result{Err: err}, false
+		}
+		valid = !c.Dead // else it could never be bound
+	}
+	if !valid {
+		// Its own fields cannot be recorded on a dispatch (a negative
+		// size), or it is dead: refused on every account before any is asked.
+		of = []accountStand{{is: refusesIt}}
+	} else {
+		for _, a := range p.accounts {
+			if !p.repairs || a.Fingerprint == p.repair.Account {
+				of = append(of, p.stand(j, a, rel.ID, rel.InfoHash, rel.Size, w, now))
+			}
+		}
 	}
 	if on := w.open[rel.InfoHash]; len(on) > 0 {
 		// Another title's add of it is on its way, or nobody knows yet whether it
@@ -275,7 +309,13 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		if j.Reason != keep.ReasonPicked && j.Kind != keep.JobSeason && !p.repairs && !slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool {
 			return !a.Left && slices.Contains(on, a.Fingerprint)
 		}) {
-			pass(now.Add(time.Hour), keep.ErrDispatchOpen)
+			at := now.Add(time.Hour)
+			if j.AddsSpent() { // for as long as for all that cannot be asked
+				at = sooner(j.WaitsForOthers(), at)
+			}
+			if at.After(now) {
+				pass(at, keep.ErrDispatchOpen)
+			}
 			return r, true
 		}
 		if p.several && p.up == nil && j.Reason != keep.ReasonPicked && j.Kind != keep.JobSeason && !p.repairs {
@@ -288,44 +328,20 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		r.Verdict, r.Err, r.Found = runner.Retry, keep.ErrDispatchOpen, rel.ID
 		return r, false
 	}
-	var left error // accounts nobody waits for, which did not get to say
-	for _, a := range accounts {
-		if p.repairs && a.Fingerprint != p.repair.Account {
-			continue
+	w.said = true
+	for {
+		i := whoseTurn(of, !j.WaitsForOthers().IsZero())
+		if i < 0 {
+			break
 		}
-		x, out := p.excluded[keep.OpenContent{ContentKey: rel.InfoHash, AccountFP: a.Fingerprint}]
-		if x.SendOnly() && (x.Passed || p.stands(a, rel.InfoHash)) {
-			out = false // what is there is followed, and nothing is sent (keep.BeginDispatch)
-		}
-		if out && !x.Passed && !x.Over && !a.NoAdds {
-			bar(x.Until)
-			continue
-		}
-		if a.Left && !a.NoAdds {
-			left = errors.Join(left, fmt.Errorf("keep: the account %s cannot be read: %w", a.ProviderID, a.Err))
-			continue
-		}
-		if w.stopped[keep.OpenContent{ContentKey: rel.InfoHash, AccountFP: a.Fingerprint}] {
-			elsewhere = true
-			continue // before the add: it costs nothing and clears no shared note
-		}
-		if out && !a.NoAdds && p.stands(a, rel.InfoHash) {
-			met(a, x)
-			continue
-		}
-		if until := w.rooms.full[a.CredentialFP]; takes(a) && !until.IsZero() {
-			if until.After(now.Add(waitedFor)) || p.up != nil { // nor does it wait for a moment
-				full = true
-				continue
-			}
-			r.Verdict, r.Err, r.Found = runner.Retry, &core.SourceCooldownError{Until: until, Cause: core.ErrDownloadLimit}, rel.ID
-			if p.nameFull(&r, w); p.withoutAdd(nzbs) {
-				w.off = &r
-				return r, true
-			}
-			return r, false
+		at := &of[i]
+		a := at.a
+		if at.is != isFree {
+			w.paces = nzbs
+			return p.waitsFor(r, w, rel, of, i), false
 		}
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
+			w.said = false // no account was asked
 			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
 			return r, false
 		}
@@ -340,14 +356,17 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		if err != nil && (!receipt.Sent || receipt.Outcome == debrid.KeepRejected || receipt.Outcome == debrid.KeepFailed) {
 			r.Found = rel.ID
 		}
-		waits := !receipt.Sent && receipt.Outcome != debrid.KeepPending && debrid.KeepAccountWait(err)
-		if waits {
-			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, t.Released
-			r.NoPlace = errors.Is(err, debrid.ErrKeepNoPlace)
-		}
+		paused := !receipt.Sent && receipt.Outcome != debrid.KeepPending && debrid.KeepAccountWait(err)
 		if row.ID != "" {
+			w.said = false
+			r.Goes = nzbs || len(p.others) > 0 // whatever becomes of it, the next step has that
+			if paused {
+				r.NoPlace = errors.Is(err, debrid.ErrKeepNoPlace)
+				r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, t.Released
+			}
 			r.Search = nil // recorded with the add's start
 			r.Attempts = slices.DeleteFunc(r.Attempts, refusal.Same)
+			p.noteMet(&r, rel, of)
 			p.answer(ctx, j, t, a, rel, row, receipt, now, &r)
 			if receipt.Sent && receipt.Outcome == debrid.KeepRejected && errors.Is(err, core.ErrDownloadLimit) {
 				// Every job knows it once this is settled, and then goes on to
@@ -360,166 +379,287 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 				w.rooms = w.rooms.with(p.takers(), a.CredentialFP, until)
 				r.NoRoom = w.rooms.none
 				p.nameFull(&r, w)
-			} else if receipt.Sent && (receipt.Outcome == debrid.KeepRejected || receipt.Outcome == debrid.KeepFailed) && w.rooms.besides(a.CredentialFP) {
-				p.nameFull(&r, w)
-				if r.Settle.No = saidNo(err); p.up == nil && (r.Settle.No != "" || j.Kind != keep.JobSeason) {
-					r.NoRoom = w.rooms.soon // it was no try of the season's then: the release is as good for the full one
+			} else if receipt.Sent && (receipt.Outcome == debrid.KeepRejected || receipt.Outcome == debrid.KeepFailed) {
+				if w.rooms.besides(a.CredentialFP) {
+					p.nameFull(&r, w)
 				}
-			}
-			if r.Settle.No == "" && receipt.Sent && receipt.Outcome == debrid.KeepRejected && debrid.KeepHeld(err) {
-				r.Settle.Held = true
+				p.saidNo(r.Settle, a, err, receipt.Outcome == debrid.KeepRejected && debrid.KeepHeld(err))
 			}
 			if r.Settle != nil && r.Settle.Receipt.Outcome == keep.ReceiptUnsent && errors.Is(err, core.ErrDebridAuth) {
 				r.Verdict = runner.AccountUnreadable
 			}
 			return r, false
 		}
-		// No row: nothing was sent (Authorize precedes a send). An item
-		// already on the account and downloading is followed, never read
-		// as a refusal, whatever its error wraps.
-		var excluded *keep.ExcludedError
-		if errors.As(err, &excluded) {
-			// It failed there since this step read what did.
-			bar(excluded.Until)
-			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
-			continue
+		// No row: nothing was sent (Authorize precedes a send), and what the account
+		// said is what it is for the release now.
+		is, over := p.unsent(ctx, j, *at, rel, receipt, err, now)
+		if receipt.Outcome == debrid.KeepPending || is.is == holdsIt {
+			w.met = append(w.met, rel.InfoHash)
 		}
-		if out && receipt.Outcome == debrid.KeepPending {
-			met(a, x) // the lists did not show it
-			continue
-		}
-		class := debrid.KeepPreSendAbort
-		if receipt.Outcome != debrid.KeepPending {
-			class = debrid.KeepPreSendOf(err)
-		}
-		if errors.Is(err, keep.ErrSendsSpent) {
-			class = debrid.KeepPreSendSpent
-		}
-		switch {
-		case class == debrid.KeepPreSendHeld:
-			until := core.SourceRetryAt(err)
-			if !until.After(now) {
-				until = now.Add(keep.HeldFor)
+		if over {
+			// An item already on the account and downloading is followed, never read
+			// as a refusal, whatever its error wraps.
+			switch {
+			case errors.Is(err, keep.ErrSendsSpent) || receipt.Outcome != debrid.KeepPending && debrid.KeepPreSendOf(err) == debrid.KeepPreSendSpent:
+				r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
+			case receipt.Outcome == debrid.KeepPending:
+				r.Verdict, r.Found = runner.Downloading, ""
+				w.said = false
+			default:
+				w.said = false
 			}
-			here = sooner(here, until)
-			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
-			continue
-		case class == debrid.KeepPreSendRefused:
-			refused = true
-			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
-			continue
-		case class == debrid.KeepPreSendSpent:
-			r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
-		case receipt.Outcome == debrid.KeepPending:
-			r.Verdict, r.Found = runner.Downloading, ""
-		case class == debrid.KeepPreSendUnread:
-			left = errors.Join(left, err)
-			continue
-		case class == debrid.KeepPreSendOff:
-			off = off || !a.NoAdds
-			trial = trial || debrid.KeepTrialStays(err)
-			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
-			continue
+			p.noteMet(&r, rel, of)
+			return r, false
 		}
-		if waits {
-			for _, o := range p.accounts { // one before it that is full is named, as ever
-				if o.CredentialFP == a.CredentialFP {
-					break
-				} else if takes(o) && !w.rooms.full[o.CredentialFP].IsZero() {
-					p.nameFull(&r, w)
-					break
-				}
+		*at = is
+	}
+	p.noteMet(&r, rel, of)
+	r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
+	picked := j.Reason == keep.ReasonPicked
+	q := asker{picked: picked, season: j.Kind == keep.JobSeason, spent: j.AddsSpent(), others: j.WaitsForOthers(), unread: nzbs && p.readLong(), room: w.rooms.soon, now: now}
+	v := decide(tallied(of), q)
+	unreadAccounts := func() (err error) {
+		for _, s := range of {
+			if s.is == isUnread {
+				err = errors.Join(err, s.why)
 			}
-			if p.withoutAdd(nzbs) {
-				// The account is paused, and nothing was sent. The torrents wait
-				// for it as they do.
-				w.off = &r
-				return r, true
-			}
+		}
+		return err
+	}
+	if k := slices.IndexFunc(of, func(s accountStand) bool { return s.is == isPaused && debrid.KeepAccountWait(s.why) }); k >= 0 && w.paused == nil {
+		w.paused, w.noPlace = &of[k].a, errors.Is(of[k].why, debrid.ErrKeepNoPlace)
+	}
+	switch v.fate {
+	case goesOn:
+		if v.room {
+			w.room = true
+		}
+		if v.unread {
+			w.left, w.waits = unreadAccounts(), true
+		}
+		if v.until.IsZero() {
+			return r, true
+		}
+		until := v.until
+		if v.by == keptOut && !tallied(of).answered() && !v.room {
+			until = until.Add(rand.N(5 * time.Minute))
+		}
+		if w.put != "" && rel.InfoHash == w.put && v.by == keptOut {
+			w.learned[i] = until // the title does not wait for the one that it has lost there
+			return r, true
+		}
+		pass(until, whyLater(v, of))
+		return r, true
+	case nothing:
+		return r, true
+	case waitsRoom:
+		return p.waitForRoom(j, r, w, &rel, v.until), false // a pick never moves to another release
+	case waitsPause:
+		// The first that is paused is named, and the time is the earliest at which any
+		// release may go on, whoever it comes from.
+		k := slices.IndexFunc(of, func(s accountStand) bool { return s.is == isPaused })
+		w.paces = nzbs
+		r := p.waitsFor(r, w, rel, of, k)
+		if r.Err = (&core.SourceCooldownError{Until: v.until, Cause: whyLater(v, of)}); !w.again.IsZero() && w.again.Before(v.until) {
+			r.Err = &core.SourceCooldownError{Until: w.again, Cause: core.ErrDownloadPaused}
 		}
 		return r, false
-	}
-	if barred && j.Reason != keep.ReasonPicked {
-		if latest := now.Add(keep.HeldFor); free.After(latest) && j.Kind != keep.JobSeason {
-			free = latest
-		}
-		if refused || !here.IsZero() {
-			// Another account said no. A refusal is noted as one that ends:
-			// it must not be asked for again before, on any way back to this
-			// release, nor spend it for the account it is barred from now.
-			here = sooner(here, free)
-		}
-	}
-	if full && left == nil {
-		// A full account was not asked, so whatever the others said the release is
-		// neither spent nor held. It is not noted either: to ask them again sends
-		// nothing, and there may be another account by then.
-		var again time.Time // when one of the others may take it
-		if barred {
-			again = sooner(again, free)
-		}
-		if !here.IsZero() {
-			again = sooner(again, here)
-		}
-		if elsewhere {
-			again = sooner(again, now.Add(keep.HeldFor))
-		}
-		if j.Reason == keep.ReasonPicked {
-			return p.waitForRoom(j, r, w, &rel, again), false // a pick never moves to another release
-		}
-		if again.IsZero() {
-			again = w.rooms.soon
-		}
-		pass(sooner(again, w.rooms.soon), core.ErrDownloadLimit)
-		return r, true
-	}
-	if elsewhere && !(barred && refused) {
-		pass(now.Add(keep.HeldFor), keep.ErrDispatchOpen)
-		return r, true
-	}
-	if !here.IsZero() {
-		note(&r, keep.HeldNote(rel.ID, rel.InfoHash, here))
-		if j.Reason == keep.ReasonPicked {
-			held = here
+	case waitsRead:
+		w.left = unreadAccounts()
+		return unread(w.left), false
+	case rests:
+		// The season goes on with its next release.
+		note(&r, keep.HeldNote(rel.ID, rel.InfoHash, v.until))
+		r.Verdict = runner.Exhausted
+	case passedOver:
+		note(&r, keep.HeldNote(rel.ID, rel.InfoHash, v.until))
+		if picked {
+			held = v.until
 			return stopHeld(), false // a pick never moves to another release
 		}
-		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
+		r.Verdict, r.Found = runner.Refused, rel.ID
 		if !noted(j, r, now) {
 			// The history has no room for it, and what it does not say would
 			// be asked for again on the way back: the job itself waits.
-			r.Verdict, r.Err = runner.Retry, &core.SourceCooldownError{Until: here, Cause: errPassedOver}
+			r.Verdict, r.Err = runner.Retry, &core.SourceCooldownError{Until: v.until, Cause: errPassedOver}
 		}
-		return r, false
-	}
-	if left != nil {
-		// Another release may go to an account that can be read. This one is
-		// not refused: not every account was asked.
-		if full && j.Kind == keep.JobSeason {
-			return p.waitForRoom(j, r, w, &rel, time.Time{}), false // it ends, and not for its release
-		}
-		if w.left = left; (refused || barred || nzbs && p.readLong()) && j.Reason != keep.ReasonPicked {
-			return r, true
-		}
-		return unread(left), false
-	}
-	if barred && j.Reason != keep.ReasonPicked {
-		if until := free.Add(rand.N(5 * time.Minute)); w.put != "" && rel.TorrentInfoHash() == w.put {
-			w.learned[i] = until // the title does not wait for the one that it has lost there
-		} else {
-			pass(until, &keep.ExcludedError{Until: free})
-		}
-		return r, true
-	}
-	if refused {
+	case isSpent:
 		note(&r, refusal)
-		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
-		return r, j.Reason != keep.ReasonPicked && !noted(j, r, now)
-	} else if trial {
+		r.Verdict, r.Found = runner.Refused, rel.ID
+		return r, !picked && !noted(j, r, now)
+	case waitsTrial:
 		r.Verdict, r.SelectionStop, r.StopUntil = runner.Unverified, keep.StopTrial, now.Add(6*time.Hour)
-	} else if barred && !off {
-		r.Verdict, r.Err, r.Found = runner.Exhausted, nil, "" // the pick failed wherever it could go
+	case pickFails:
+		r.Verdict = runner.Exhausted
 	}
 	return r, false
+}
+
+// unsent is what the account at is for the release after it was asked and nothing was
+// sent. Whatever an account says, or does not say, is about itself, and the others have
+// their turn. over ends the step: this server stops or its database fails, it refused
+// the add itself, the job may send no more, or something is there or on its way
+// (debrid.KeepPreSendAbort, KeepPreSendSpent).
+func (p *pass) unsent(ctx context.Context, j keep.Job, at accountStand, rel core.Release, receipt debrid.KeepReceipt, err error, now time.Time) (is accountStand, over bool) {
+	a, picked := at.a, j.Reason == keep.ReasonPicked
+	as := func(is stand, until time.Time) (accountStand, bool) {
+		return accountStand{a: a, is: is, until: until, why: err}, false
+	}
+	named := func() time.Time { // when the account says that it may be asked again
+		if until := core.SourceRetryAt(err); until.After(now) {
+			return until
+		}
+		return now.Add(keep.HeldFor)
+	}
+	if ctx.Err() != nil || err == nil {
+		return at, true
+	}
+	var excluded *keep.ExcludedError
+	if errors.As(err, &excluded) { // it failed there since this step read what did
+		switch {
+		case excluded.Until.IsZero() && (!picked || j.SaidNo(rel.ID, rel.InfoHash, rel.Size, a.Fingerprint)):
+			return as(saidNoToIt, now.Add(keep.ExcludedFor))
+		case j.There(rel.ID, rel.InfoHash, a.Fingerprint).Equal(excluded.Until):
+			return as(hasIt, excluded.Until)
+		}
+		return as(keptOut, excluded.Until)
+	}
+	if receipt.Outcome == debrid.KeepPending {
+		if x, out := p.excluded[keep.OpenContent{ContentKey: rel.InfoHash, AccountFP: a.Fingerprint}]; out && !x.SendOnly() {
+			return p.unfinished(a, x, picked, now), false // the lists did not show it
+		}
+		return at, true
+	}
+	if errors.Is(err, keep.ErrSendsSpent) {
+		return at, true
+	}
+	class := debrid.KeepPreSendOf(err)
+	switch class {
+	case debrid.KeepPreSendAbort, debrid.KeepPreSendSpent:
+		if debrid.KeepAccountWait(err) { // beside another cause
+			return as(isPaused, named())
+		}
+		return at, true
+	case debrid.KeepPreSendWait:
+		return as(isPaused, named())
+	case debrid.KeepPreSendHeld:
+		return as(holdsIt, named())
+	case debrid.KeepPreSendRefused:
+		return as(refusesIt, time.Time{})
+	case debrid.KeepPreSendUnread:
+		return as(isUnread, time.Time{})
+	case debrid.KeepPreSendOff:
+		if a.NoAdds {
+			return as(neverTakes, time.Time{})
+		} else if debrid.KeepTrialStays(err) {
+			return as(trialStays, time.Time{})
+		}
+		return as(takesNone, time.Time{})
+	}
+	if class == debrid.KeepPreSendUnnamed {
+		noteUnnamed(a.Kind, err)
+	}
+	var waited time.Duration
+	if !j.WaitingSince.IsZero() {
+		waited = now.Sub(j.WaitingSince)
+	}
+	later := keep.Backoff(waited, rand.Float64())
+	until := core.SourceRetryAt(err)
+	if !until.After(now) {
+		return as(isPaused, now.Add(later))
+	}
+	// An allowance can be used up for hours and name one minute at a time.
+	if at := now.Add(min(max(later, time.Minute), 10*time.Minute)); at.After(until) {
+		until = at
+	}
+	return as(isPaused, until)
+}
+
+// unnamedErrors are the errors that noteUnnamed has logged, up to unnamedMost.
+var unnamedErrors struct {
+	sync.Mutex
+	seen map[string]bool
+}
+
+const unnamedMost = 64
+
+// noteUnnamed logs once an answer to an add before its send that nothing knows
+// (debrid.KeepPreSendUnnamed), for it belongs into the table there.
+func noteUnnamed(kind string, err error) {
+	unnamedErrors.Lock()
+	defer unnamedErrors.Unlock()
+	key := kind + " " + err.Error()
+	if unnamedErrors.seen[key] || len(unnamedErrors.seen) >= unnamedMost {
+		return
+	}
+	if unnamedErrors.seen == nil {
+		unnamedErrors.seen = map[string]bool{}
+	}
+	unnamedErrors.seen[key] = true
+	slog.Warn("keep: an account gave an unknown answer before an add, and is asked again later", "provider", kind, "error", err)
+}
+
+// waitsFor has the whole job wait for the account of whose turn it is (whoseTurn).
+func (p *pass) waitsFor(r runner.Result, w *walk, rel core.Release, of []accountStand, i int) runner.Result {
+	r.Verdict, r.Found = runner.Retry, rel.ID
+	p.noteMet(&r, rel, of)
+	if at := of[i]; at.is == roomSoon {
+		r.Err = &core.SourceCooldownError{Until: at.until, Cause: core.ErrDownloadLimit}
+		p.nameFull(&r, w)
+	} else if r.Err = at.why; debrid.KeepAccountWait(at.why) {
+		r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = at.a.ProviderID, at.a.Fingerprint, w.released
+		if slices.ContainsFunc(of[:i], func(s accountStand) bool { return takes(s.a) && !w.rooms.full[s.a.CredentialFP].IsZero() }) {
+			p.nameFull(&r, w) // one before it that is full is named, as ever
+		} else {
+			r.NoPlace = errors.Is(at.why, debrid.ErrKeepNoPlace)
+		}
+	}
+	return r
+}
+
+// noteMet notes what a pick has met on its accounts now (unfinished).
+func (p *pass) noteMet(r *runner.Result, rel core.Release, of []accountStand) {
+	for _, s := range of {
+		if s.met != "" {
+			note(r, keep.Attempt{ReleaseID: rel.ID, Outcome: s.met, Content: rel.InfoHash, Account: s.a.Fingerprint})
+		}
+	}
+}
+
+// whyLater is the reason for the time of v.
+func whyLater(v ruling, of []accountStand) error {
+	switch v.by {
+	case isFull, roomSoon:
+		return core.ErrDownloadLimit
+	case stoppedIt:
+		return keep.ErrDispatchOpen
+	case isPaused:
+		for _, s := range of {
+			if s.is == isPaused && s.until.Equal(v.until) {
+				return s.why
+			}
+		}
+		return core.ErrDownloadPaused
+	}
+	return &keep.ExcludedError{Until: v.until}
+}
+
+// saidNo has the settlement of an add write down what its account said no to it, where
+// that is about the account alone. What becomes of the release then the next step
+// decides, by what each account is for it (try). With no other that takes adds it is
+// spent, as it is by what is about its content.
+func (p *pass) saidNo(s *keep.Settlement, a debrid.KeepInventory, err error, there bool) {
+	others := !p.repairs && slices.ContainsFunc(p.accounts, func(o debrid.KeepInventory) bool { return o.Fingerprint != a.Fingerprint && !o.NoAdds })
+	switch no := saidNo(err); {
+	case others && there:
+		s.No = keep.NoThere
+	case others:
+		s.No = no
+	case there:
+		s.Held = true
+	case no == keep.NoTooLarge && p.job.Reason != keep.ReasonPicked && p.job.Kind != keep.JobSeason:
+		s.No = no // a smaller one may do
+	}
 }
 
 // waitsOf are the torrents a record waits for (Resume.Waits).
@@ -529,17 +669,9 @@ func waitsOf(record string) string {
 	return r.Waits
 }
 
-// onlyWaits is record without what the search found: "" if it waits for nothing.
-func onlyWaits(record string) string {
-	if w := waitsOf(record); w != "" {
-		return Resume{Version: 1, Waits: w}.encode()
-	}
-	return ""
-}
-
 // waitFor ends a step in which the job waits for the NZB rel until then.
 func (p *pass) waitFor(r runner.Result, rel *core.Release, until time.Time) runner.Result {
-	r.Verdict, r.Found, r.FoundContent, r.ResumeRelease = runner.Retry, rel.ID, "", onlyWaits(r.ResumeRelease)
+	r.Verdict, r.Found, r.FoundContent, r.ResumeRelease = runner.Retry, rel.ID, "", keep.OnlyWaits(r.ResumeRelease)
 	r.Err = &core.SourceCooldownError{Until: until, Cause: core.ErrSourceUnavailable}
 	return r
 }
@@ -607,7 +739,8 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	}
 	season := j.Kind == keep.JobSeason || p.repairs
 	barred := season && p.barred(j.TitleKey, j.ResumeRelease) || p.barsUpgrade(j.TitleKey, rel)
-	if why == "" && !barred && d.addItem(t, rel, a, o.ItemID, files, now, p.marked, p.picked) {
+	refused := p.refuses(t, rel) // since it was sent
+	if why == "" && !barred && !refused && d.addItem(t, rel, a, o.ItemID, files, now, p.marked, p.picked) {
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 		err := p.describe(ctx, &d, rel, files, now)
 		if dead = errors.Is(err, vault.ErrDead); err != nil && !dead {
@@ -623,13 +756,15 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
 	}
-	if !dead && why == "" && !barred && !unusable(t, rel, files, p.marked, p.picked) {
+	if !dead && why == "" && !barred && !refused && !unusable(t, rel, files, p.marked, p.picked) {
 		return decision{}, false
 	}
 	d.result = p.failOwn(ctx, j, o)
 	if in := d.result.Settle; in != nil && !dead {
-		if barred || why == keep.AttemptUnfit || p.up != nil && why != "" {
+		if barred || why == keep.AttemptUnfit || p.up != nil && why != "" || refused && (season || p.up != nil) { // of this title, not of the release
 			in.Unusable = keep.AttemptUnfit
+		} else if refused {
+			in.Unusable = "refused"
 		} else if season {
 			in.Unusable = keep.AttemptNoFile
 		}
@@ -765,13 +900,20 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 			return debrid.KeepContent{}, debrid.ErrFilesIncomplete
 		}
 		_, c, err := p.known(ctx, rel.InfoHash, rel.ID)
+		if err != nil {
+			err = fmt.Errorf("%w: %w", debrid.ErrKeepRecord, err)
+		}
 		return c, err
 	}
 	purpose := debrid.KeepPurposeNew
 	if p.repairs {
 		purpose = debrid.KeepPurposeRestore
 	}
-	q := debrid.KeepAdd{Purpose: purpose, Release: rel, Title: t, Download: !private && p.downloads(), AllowDownload: p.downloads, Content: content, Sends: j.Adds}
+	sends := j.Adds
+	if j.Counted(rel.ID, rel.InfoHash, a.Fingerprint) {
+		sends-- // this release's is among them
+	}
+	q := debrid.KeepAdd{Purpose: purpose, Release: rel, Title: t, Download: !private && p.downloads(), AllowDownload: p.downloads, Content: content, Sends: sends}
 	var err error
 	if q.Unattended, err = p.unattended(ctx, j); err != nil {
 		return debrid.KeepReceipt{}, row, err
@@ -785,6 +927,9 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 		}
 		if ok, err := p.better(t, rel, debrid.File{}); err != nil || !ok {
 			return cmp.Or(err, keep.ErrStale)
+		}
+		if p.refuses(t, rel) {
+			return keep.ErrStale // blocked since it was found
 		}
 		var target string
 		if rel.Target != nil {
@@ -806,19 +951,19 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 	}
 	q.Picked = p.picked
 	q.AuthorizeSelect = func(ctx context.Context, sel debrid.KeepSelection) error {
-		return p.bindSelection(ctx, j, row.ID, sel)
+		return p.bindSelection(ctx, j, t, rel, row.ID, sel)
 	}
 	receipt, err := p.Add(ctx, a.ProviderID, q)
 	return receipt, row, err
 }
 
-func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel debrid.KeepSelection) error {
+func (p *pass) bindSelection(ctx context.Context, j keep.Job, t *core.Title, rel core.Release, id string, sel debrid.KeepSelection) error {
 	// A renewal may have advanced the revision since the step started.
 	live, err := p.Store.Job(ctx, j.ID)
 	if err != nil {
 		return err
 	}
-	if live.OwnerNode != j.OwnerNode || !current(p.accounts) || (j.Kind == keep.JobSeason || p.repairs) && p.barred(j.TitleKey, j.ResumeRelease) {
+	if live.OwnerNode != j.OwnerNode || !current(p.accounts) || (j.Kind == keep.JobSeason || p.repairs) && p.barred(j.TitleKey, j.ResumeRelease) || p.refuses(t, rel) {
 		return keep.ErrStale
 	}
 	if err = p.Store.CheckLease(ctx, live); err != nil {
@@ -899,6 +1044,12 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	if t == nil {
 		return untitled
 	}
+	if p.refuses(t, rel) { // since it was sent
+		if r = unfit(); r.Settle != nil {
+			r.Settle.Unusable = cmp.Or(r.Settle.Unusable, "refused")
+		}
+		return r
+	}
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
 		_, c, err := p.known(ctx, d.ContentKey, d.ReleaseID)
 		return c, err
@@ -929,7 +1080,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel, Title: t, Picked: p.picked,
 		AllowDownload: p.Download, Content: content,
 		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
-			err := p.bindSelection(ctx, j, d.ID, sel)
+			err := p.bindSelection(ctx, j, t, rel, d.ID, sel)
 			if err == nil {
 				d.SelectCount++
 			}

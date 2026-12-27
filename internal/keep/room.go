@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -62,6 +64,26 @@ func NoRoom(takers []string, full map[string]time.Time) (until time.Time) {
 	return until
 }
 
+// inTheWay counts the jobs j that wait for their turn or for an account, most at most: with
+// so many a list has nothing more begun. What waits for an account that is known to be full
+// need not hold up what another one has room for, so it counts only while none of the takers
+// has any. jobs is what follows FROM, and the caller has checked the step.
+func (s *Store) inTheWay(ctx context.Context, takers []string, now time.Time, most int, jobs string, args ...any) (n int, err error) {
+	full, err := s.FullAccounts(ctx, takers, now)
+	if err != nil {
+		return 0, err
+	}
+	if len(takers) > 0 && NoRoom(takers, full).IsZero() {
+		jobs, args = jobs+notForFullSQL, append(slices.Clone(args), ms(now))
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM `+jobs+` LIMIT `+strconv.Itoa(most)+`) w`, args...).Scan(&n)
+	return n, err
+}
+
+// notForFullSQL leaves out the jobs j that wait for an account that is known to be full.
+const notForFullSQL = ` AND NOT EXISTS(SELECT 1 FROM keep_identities i JOIN keep_account_full f ON f.credential_fp=i.credential_fp
+ WHERE i.provider_id=j.wait_provider_id AND i.account_fp=j.wait_account_fp AND f.until>?)`
+
 // noteFull keeps that the account is full until then, and removes what is over.
 // The caller holds the leadership and has checked the step (locks.go).
 func (s *Store) noteFull(ctx context.Context, credential string, until, at time.Time) error {
@@ -104,7 +126,12 @@ const (
 	waitForAccountSQL = `SELECT id FROM keep_jobs WHERE ` + waitsForAccount
 	// The warning's own time (flag_at) stays: nobody knows yet that there is room.
 	wakeForAccount = `UPDATE keep_jobs SET wait_until=0,retry_at=0,due_at=0,revision=revision+1,updated_at=? WHERE ` + waitsForAccount + ` AND id`
-	firstForRoom   = waitForAccountSQL + ` AND due_at>? ORDER BY rank,CASE WHEN kind='season' THEN 1 ELSE 0 END,waiting_since,id LIMIT 1`
+	// Who has something of an edit of the accounts. With its adds spent a job waits for
+	// nothing but accounts, also for one that another job's no keeps a torrent off for days
+	// (match.decide).
+	waitForAccountsSQL = `SELECT id FROM keep_jobs WHERE status='waiting' AND park='' AND selection_stop='' AND (wait_account_fp<>'' OR outcome='waiting' AND adds>=10)`
+	wakeForAccounts    = `UPDATE keep_jobs SET wait_until=0,retry_at=0,due_at=0,revision=revision+1,updated_at=? WHERE status='waiting' AND park='' AND selection_stop='' AND id`
+	firstForRoom       = waitForAccountSQL + ` AND due_at>? ORDER BY rank,CASE WHEN kind='season' THEN 1 ELSE 0 END,waiting_since,id LIMIT 1`
 )
 
 // wakeForRoom has the first title in line look again now that an account has
@@ -162,11 +189,11 @@ func (s *Store) askForAccounts(ctx context.Context) error {
 // for another account may be there. All in one transaction, of the jobs' loop alone.
 func (s *Store) AccountsEdited(ctx context.Context) (int, error) {
 	return s.fenced(ctx, func(st *Store) (int64, error) {
-		ids, err := st.lockIDs(ctx, waitForAccountSQL)
+		ids, err := st.lockIDs(ctx, waitForAccountsSQL) // all at once, in the order of their ids (locks.go)
 		if err != nil {
 			return 0, err
 		}
-		n, err := st.byIDs(ctx, wakeForAccount, ids)
+		n, err := st.byIDs(ctx, wakeForAccounts, ids)
 		if err != nil {
 			return 0, err
 		}

@@ -83,6 +83,9 @@ type accountPacer struct {
 	reads                                           keepReadWindow
 	mu                                              sync.Mutex
 	adds, other                                     []time.Time
+	keepReads                                       []time.Time         // AllDebrid: Keep's other requests (readAt)
+	trialRoom                                       map[*keepTicket]int // places of keepReads held for a trial (holdTrialRoom)
+	adIDsFell                                       atomic.Bool         // AllDebrid: see adHeld.made
 	waiting, spacingWaiters, foreground, background int
 	until, lastLimited                              time.Time
 	reportedRecovery                                time.Time
@@ -345,7 +348,7 @@ func (p *accountPacer) addReady(ctx context.Context) error {
 			*times = slices.Clone(*times)
 		}
 		next = state.reserveWithin(p.clock(), p.rdAddPace(ctx, true))
-	} else {
+	} else if !keepOwnPaced(ctx) {
 		taken := slices.Clone(p.adds)
 		next = p.windowAt(p.clock(), true, true, nil)
 		p.adds = taken
@@ -375,6 +378,85 @@ func (p *accountPacer) windowAt(now time.Time, add, background bool, slot *admis
 		slot.windowAt, slot.windowAdd = now, add
 	}
 	return next
+}
+
+// readAt is windowAt for a request that is no add. Keep's have a window of
+// their own on AllDebrid (keepPaceFor), and take none of Play's.
+func (p *accountPacer) readAt(ctx context.Context, now time.Time, background bool, slot *admission) time.Time {
+	if look, _ := removalLookOf(ctx); look.trial {
+		// A trial's delete and the look before it are few, and may not wait: what
+		// they end is downloading. The providers' own limits have the room.
+		return time.Time{}
+	}
+	if p.kind != config.DebridAllDebrid || !core.KeepWork(ctx) {
+		return p.windowAt(now, false, background, slot)
+	}
+	t, limit := keepTicketOf(ctx), p.keepReadLimit()
+	for other, n := range p.trialRoom {
+		if other != t {
+			limit -= n
+		}
+	}
+	if limit <= 0 {
+		return now.Add(time.Second)
+	}
+	next := reserveMinuteWindow(&p.keepReads, now, limit, false)
+	if next.IsZero() && p.trialRoom[t] > 0 {
+		p.trialRoom[t]--
+	}
+	return next
+}
+
+func (p *accountPacer) keepReadLimit() int {
+	if p.share != nil {
+		return p.share(keepADReadsPerMinute)
+	}
+	return keepADReadsPerMinute
+}
+
+// holdTrialRoom keeps places in Keep's window for the n requests that see the
+// trial of t through, so that no other reading of the account takes them, until
+// dropTrialRoom. It refuses while there are not as many.
+func (p *accountPacer) holdTrialRoom(t *keepTicket, n int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now, limit := p.clock(), p.keepReadLimit()
+	taken := slices.DeleteFunc(slices.Clone(p.keepReads), func(at time.Time) bool { return !now.Before(at.Add(time.Minute)) })
+	held := 0
+	for _, other := range p.trialRoom {
+		held += other
+	}
+	switch over := len(taken) + held + n - limit; {
+	case over > len(taken): // another trial is under way
+		return keepPacedUntil(p.kind, now.Add(removalTimeout))
+	case over > 0:
+		return keepPacedUntil(p.kind, taken[over-1].Add(time.Minute))
+	}
+	if p.trialRoom == nil {
+		p.trialRoom = map[*keepTicket]int{}
+	}
+	p.trialRoom[t] = n
+	return nil
+}
+
+func (p *accountPacer) dropTrialRoom(t *keepTicket) {
+	p.mu.Lock()
+	delete(p.trialRoom, t)
+	p.mu.Unlock()
+}
+
+// onAdmission is read as part of an admitted mutation, which already holds a
+// concurrent slot. It is charged to the read window without waiting on a second
+// slot or for the window to open.
+func (p *accountPacer) onAdmission(ctx context.Context, mutation, read apiRequest) (apiRequest, error) {
+	p.mu.Lock()
+	next := p.readAt(ctx, p.clock(), yieldsToPlay(ctx), nil)
+	p.mu.Unlock()
+	if !next.IsZero() {
+		return read, p.throttleErrorAt(next)
+	}
+	read.pace, read.paced, read.retryDelay = p, true, mutation.retryDelay
+	return read, nil
 }
 
 // unwindow gives back the window place slot took.

@@ -67,6 +67,9 @@ func (p *pass) fromHeld(ctx context.Context, j keep.Job, t *core.Title, profile 
 		return decision{}, false
 	}
 	for _, r := range rows {
+		if p.refuses(t, r) {
+			continue
+		}
 		if d, ok, err := p.heldCopy(ctx, t, r, now); ok || err != nil {
 			return d, ok
 		}
@@ -195,11 +198,10 @@ type heldItem struct {
 }
 
 // heldItems reads the items of the torrent r that Keep's records name, by their
-// ids, one after the other and each once, until enough is taken; an account that
-// names an item's torrent only in its list is not asked. try says what it would
-// take from an item, nil for nothing. That is taken if no removal of the item
-// has begun, and says whether it is enough. partly: an item is there whose files
-// nobody can tell yet. The error says that an item could not be read.
+// ids, one after the other and each once, until enough is taken. try says what it
+// would take from an item, nil for nothing. That is taken if no removal of the
+// item has begun, and says whether it is enough. partly: an item is there whose
+// files nobody can tell yet. The error says that an item could not be read.
 func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem) (take func() (enough bool))) (partly bool, _ error) {
 	hash := r.TorrentInfoHash()
 	ids, err := p.Store.HeldItems(ctx, []string{hash})
@@ -217,10 +219,6 @@ func (p *pass) heldItems(ctx context.Context, r core.Release, try func(heldItem)
 		partly = partly || unknown && len(held[hash]) > 0 && !slices.ContainsFunc(p.accounts, on)
 	}
 	for _, a := range p.accounts {
-		if !debrid.KeepConfirmsByID(a.Kind) {
-			partly = partly || len(ids[a.Fingerprint][hash]) > 0
-			continue
-		}
 		for _, id := range ids[a.Fingerprint][hash] {
 			files, err := p.files(ctx, a, hash, id, &look)
 			if look.exhausted {

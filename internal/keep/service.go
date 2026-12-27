@@ -93,6 +93,20 @@ type Service struct {
 	// VersionsKnown reports that for further versions (VersionStep); nil for yes. Until
 	// then no title gets one.
 	VersionsKnown func(context.Context) (bool, error)
+	// WalksKnown reports that for lists of titles that are searched for (WalkStep); nil for
+	// yes. Until then none begins.
+	WalksKnown func(context.Context) (bool, error)
+	// AddsOn reports whether anything can be added anywhere; nil for yes. While nothing
+	// can, such a list rests: what was found would only wait.
+	AddsOn func() bool
+	// ListShares is what such a list may ask of each source in a day, of those that have a
+	// limit that is known; optional.
+	ListShares func(context.Context) ([]SourceShare, error)
+	// Source is an indexer that titles can be looked for at, by its ID; ErrNotFound for none.
+	// Without it no list for one source begins.
+	Source func(ctx context.Context, id string) (OneSource, error)
+	// Takers are the accounts that take adds, as in Seasons; optional.
+	Takers func() []string
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)
@@ -133,6 +147,17 @@ type Service struct {
 	// ListNeeds is what is missing before a list can be switched on. Without it
 	// none can.
 	ListNeeds func(context.Context) ([]ListNeed, error)
+
+	version string // OfVersion
+}
+
+// OfVersion is s with its presses on a title for the version id alone (Version.ID): search,
+// retry, the lists to pick from, a pick and the end of one. A title that is not kept in
+// that is ErrNotFound. For "" they are for the title, as they are without it: a search and
+// a retry for each version that wants it, a list and a pick for the first one.
+func (s Service) OfVersion(id string) Service {
+	s.version = id
+	return s
 }
 
 // On reports whether Keep is switched on. The API asks before every change.

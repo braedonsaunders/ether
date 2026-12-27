@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -107,12 +108,15 @@ func (t *Seasons) feeds() *Feeds {
 	return t.Feeds()
 }
 
-// withFed joins what feeds brought to the lists of the episodes that a lead could
-// be for, and decides anew. asked says that the feeds were asked. An error is told
+// withFed joins what feeds brought, and what was found at one source (AtOne), to the lists of
+// the episodes that a lead could be for, and decides anew. asked says that there were such. An error is told
 // of; the season goes on without them, until its next look.
 func (t *Seasons) withFed(ctx context.Context, st seasonState, show showRow, f *seasonFacts, step seasonMove) (_ seasonMove, asked bool, err error) {
-	feeds, h := t.feeds(), &t.hints
-	if len(step.open) == 0 || !show.policy.Feeds || feeds == nil {
+	feeds, h, found := t.feeds(), &t.hints, t.One.has(st.seasonKey)
+	if !show.policy.Feeds {
+		feeds = nil
+	}
+	if len(step.open) == 0 || feeds == nil && !found {
 		return step, false, nil
 	}
 	var at []int
@@ -122,6 +126,12 @@ func (t *Seasons) withFed(ctx context.Context, st seasonState, show showRow, f *
 		}
 	}
 	h.looks(st.seasonKey, f.now)
+	if t.One.joinTo(f, st.seasonKey, at) {
+		step = nextStep(*f)
+	}
+	if feeds == nil {
+		return step, true, nil
+	}
 	loading, err := feeds.joinTo(ctx, f, st.show, at)
 	if loading {
 		h.loads(st.seasonKey, f.now)
@@ -331,6 +341,44 @@ func FoundPick(rel core.Release) Pick {
 		p.Target = string(b)
 	}
 	return p
+}
+
+// AskedNZBs is how many NZBs are written down of a search, beside MaxAdds torrents.
+// Trying one costs a download from the indexer's daily share.
+const AskedNZBs = 10
+
+// FoundPicks are the releases that are written down of what a search found for a title,
+// best first. later gives an NZB with its GUID and link as they are written down, false for
+// one that could not be asked for later; nil: NZBs are not kept.
+func FoundPicks(rows []core.Release, later func(core.Release) (core.Release, bool)) (found []Pick) {
+	torrents, nzbs := 0, 0
+	for _, r := range rows {
+		if r.Target != nil { // what its source said; the rest is the title's
+			r.Target = &core.ReleaseTarget{PackID: r.Target.PackID, FileName: r.Target.FileName, ReportedIDs: r.Target.ReportedIDs}
+		}
+		f := FoundPick(r)
+		switch {
+		case r.Protocol == core.ProtocolTorrent && TorrentHash(f.Content) && torrents < MaxAdds:
+			torrents++
+		case r.Protocol == core.ProtocolUsenet && nzbs < AskedNZBs && later != nil:
+			nzb, ok := later(r)
+			if !ok {
+				continue
+			}
+			nzbs++
+			f.Protocol, f.Content, f.GUID, f.Link = UsenetProtocol, "", nzb.GUID, nzb.NZBURL
+		default:
+			continue
+		}
+		found = append(found, f)
+	}
+	return found
+}
+
+// TorrentHash reports whether hash is one that a torrent can be added by.
+func TorrentHash(hash string) bool {
+	_, err := hex.DecodeString(hash)
+	return len(hash) == 40 && err == nil
 }
 
 // hint has a season looked at out of its turn, from at on.

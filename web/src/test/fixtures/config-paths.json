@@ -93,6 +93,7 @@
   "database.resetSchema",
   "database.url",
   "debrid",
+  "debrid.accountCleanup",
   "debrid.cachedOnly",
   "debrid.chunkBytes",
   "debrid.maxConnections",

@@ -293,6 +293,8 @@ func EndOf(a Attempt, by string, now time.Time) (SeasonEnd, time.Time) {
 		}
 	case attemptFailed:
 		switch rule, known := stopRules[by]; {
+		case a.No != "":
+			return EndAccount, now // the next account may take it: the exclusion keeps it off this one
 		case a.Account != "":
 			return EndAccount, now.Add(ExcludedFor)
 		case known && rule != StopRepeats && rule != StopEnds:
@@ -309,6 +311,12 @@ func EndOf(a Attempt, by string, now time.Time) (SeasonEnd, time.Time) {
 	// A full account on a server without keep/46, none at all, a login that was
 	// refused, a request that perhaps never left, or nothing that says more.
 	return EndAccount, now.Add(HeldFor)
+}
+
+// needless reports that the season's job j was ended because its episode has its copy
+// again, whose block was lifted (judge). That says nothing of the release, nor of the season.
+func (j Job) needless() bool {
+	return j.Kind == JobSeason && j.Status == JobCancelled && j.Reason == lossAllowed
 }
 
 // EndSeason ends the season's job j with an outcome that warns nobody, on an

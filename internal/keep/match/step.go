@@ -48,8 +48,8 @@ type Sources struct {
 	// Offered ranks the one release a season's job carries, without a search:
 	// resolver.OfferedForKeep.
 	Offered func(ctx context.Context, t *core.Title, profile string, rel core.Release) ([]core.Release, error)
-	// Bars reports whether a block or a pin of the title keeps a torrent from it
-	// now: resolver.KeepBars. It must not wait: it is asked under Keep's locks.
+	// Bars reports whether the title cannot have a torrent now for its pin or for what
+	// Ether found of it: resolver.KeepBars. It must not wait: it is asked under Keep's locks.
 	Bars         func(title core.RatingKey, rel core.Release) bool
 	WithinLimits func(t *core.Title, profile string, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
 	Inventories  func(context.Context) []debrid.KeepInventory
@@ -119,6 +119,7 @@ type pass struct {
 	Sources
 	invalid                  bool
 	older                    bool // a live server does not know kept NZBs (Usenet.Known)
+	list                     bool // the step is for a title of a list (core.WithListSearch)
 	reload                   map[string]bool
 	loaded                   bool
 	readAt                   time.Time
@@ -135,8 +136,10 @@ type pass struct {
 	// marked is what the current job's title was marked with; zero for a title
 	// that is not marked, or whose own episode is back.
 	marked keep.Marked
-	titled *core.Title    // the current job's title, once it is read (title)
-	own    *keep.Dispatch // this job's open add; per run
+	// refusals is what persons refuse the current job's title.
+	refusals keep.Refusals
+	titled   *core.Title    // the current job's title, once it is read (title)
+	own      *keep.Dispatch // this job's open add; per run
 	// unlisted is what an account holds only as a finished item whose files
 	// are not known: an add there could only name that item; per run.
 	unlisted map[keep.OpenContent]bool
@@ -306,6 +309,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	// it runs after the step-timeout replacement below.
 	var sawPrivate bool
 	p.next = nil
+	p.list = core.ListSearch(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep))
 	defer func() {
 		out = orUnbound(out)
 		out.Versions = p.next
@@ -415,6 +419,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			key.marked = keep.Marked{}
 		}
 	}
+	if p.refusals, err = p.Store.Refusals(ctx, j.TitleKey); err != nil {
+		return runner.Result{Err: err}
+	}
 	if exact {
 		if _, ok := keep.ParsePick(j.ResumeRelease); !ok {
 			// Only a new pick or Clear can replace an unusable identity: a
@@ -508,7 +515,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return runner.Result{Verdict: runner.NoRelease} // its loss comes first
 		}
 		if t.IsFutureRelease(now) {
-			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released, ResumeRelease: onlyWaits(prior.encode())}
+			return runner.Result{Verdict: runner.Unreleased, ReleaseDate: t.Released, ResumeRelease: keep.OnlyWaits(prior.encode())}
 		}
 		l, err := p.look(ctx, j, t, exact, sending, now)
 		if l.waits && sending {
@@ -518,7 +525,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return runner.Result{Err: err}
 		}
 		if _, takes := l.film.Fed(t); l.fed && takes == nil {
-			return runner.Result{Verdict: runner.Unreleased, ResumeRelease: onlyWaits(prior.encode())} // its date is another now
+			return runner.Result{Verdict: runner.Unreleased, ResumeRelease: keep.OnlyWaits(prior.encode())} // its date is another now
 		}
 		found := false
 		if l.waits {
@@ -527,7 +534,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 				return waits
 			}
 		} else if !exact && !sending && p.up == nil { // a season's job takes its own torrent alone
-			if follows, err := p.followsOther(ctx, j); err != nil {
+			if follows, err := p.followsOther(ctx, j, t); err != nil {
 				return runner.Result{Err: err}
 			} else if follows {
 				return runner.Result{Verdict: runner.Downloading, Coverage: j.Coverage}
@@ -686,9 +693,9 @@ func (p *pass) verified(ctx context.Context, d *decision) bool {
 	return d.binding.Verify(ctx, p.Vault, vault.Key(d.hold.VaultKey)) && p.privacyHolds(ctx, *d)
 }
 
-// publicationCheck is the decision's, and for a season's job and a repair also
-// that nothing was blocked or pinned for the title since. An upgrade has more to ask
-// (upgradeCheck).
+// publicationCheck is the decision's, and for a season's job and a repair also that nothing
+// was pinned for the title since; what was blocked is asked with the binding. An upgrade has
+// more to ask (upgradeCheck).
 func (p *pass) publicationCheck(d decision) func() error {
 	check := d.publicationCheck(p.accounts)
 	if p.up != nil {
@@ -781,6 +788,8 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		}
 		rows = first
 	}
+	// Whatever the job tries comes through here: a search, a list, what was lost.
+	rows = slices.DeleteFunc(slices.Clone(rows), func(r core.Release) bool { return p.refuses(t, r) })
 	if one {
 		if season {
 			rows = prior.itself(rows)
@@ -798,7 +807,7 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 	lacks, holds := missed(searchErr) && (!one || len(rows) != 0), false
 	if lacks {
 		if !one {
-			gap := gapOf(searchErr)
+			gap := gapFor(p.list, gapOf(searchErr))
 			holds = found != 0 && holdsOff(p.job, searchErr, now)
 			defer func() {
 				d.result.Source, d.result.Nobody, d.result.Holds, d.uncached = gap.Until, gap.Nobody, holds && errors.Is(d.result.Err, searchErr), true
@@ -825,8 +834,12 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 	}
 	if one {
 		if d, decided := prior.afterSearch(len(rows) != 0, searchErr, now); decided {
-			if !picked && d.gone {
+			switch {
+			case !d.gone:
+			case !picked:
 				d.result.Attempts[0].Outcome = keep.AttemptUnfit
+			case p.refuses(t, prior.release()):
+				d.result.Attempts[0].Outcome = "refused" // blocked since it was picked
 			}
 			return d
 		}
@@ -1017,8 +1030,8 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		result.Err = errors.Join(issue, searchErr)
 		if issue != nil && !errors.Is(result.Err, core.ErrWaitingForSlot) {
 			result.Verdict = runner.AccountUnreadable
-			if searchErr == nil && !pending && p.Add != nil && len(all) > len(rows) && p.readLong() {
-				return decision{candidates: all, put: put, unread: issue, result: runner.Result{Verdict: runner.AwaitingAdd, Attempts: attempts, ResumeRelease: best.encode()}}
+			if searchErr == nil && !pending && p.Add != nil && (len(offers) > 0 || len(p.others) > 0 && !budget.detailFailed || len(all) > len(rows) && p.readLong()) {
+				return decision{candidates: all, put: put, offers: offers, unread: issue, result: runner.Result{Verdict: runner.AwaitingAdd, Attempts: attempts, ResumeRelease: best.encode()}}
 			}
 		}
 		return decision{result: result}
@@ -1315,13 +1328,7 @@ func (p *pass) files(ctx context.Context, a debrid.KeepInventory, hash, id strin
 	return p.asBound(ctx, hash, f)
 }
 
-func torrentHash(hash string) bool {
-	if len(hash) != 40 {
-		return false
-	}
-	_, err := hex.DecodeString(hash)
-	return err == nil
-}
+func torrentHash(hash string) bool { return keep.TorrentHash(hash) }
 
 func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *probes, now time.Time) (decision, string, error) {
 	hash := r.TorrentInfoHash()

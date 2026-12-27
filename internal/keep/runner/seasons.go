@@ -92,7 +92,10 @@ func (s *Seasons) anySource() bool {
 // work it wakes the turn of the jobs once if there can be lists: how many of their
 // titles are kept goes by the seasons in line. A turn that then does nothing wakes
 // nobody here.
-func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *signal) {
+//
+// A season of a list of titles that has its turn (walks) comes before each piece of that
+// work, so both take turns.
+func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *signal, walks *keep.Walks) {
 	term := r.Seasons.Term(store)
 	term.Sources = r.Seasons.anySource
 	r.Seasons.source.Store(false) // of a time when another server led, which saw to it
@@ -122,8 +125,23 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 		if r.Seasons.source.Swap(false) {
 			term.SourceAdded()
 		}
+		var unwritten error
+		if walks != nil {
+			searched, err := walks.Season(ctx)
+			if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
+				report(ctx, err)
+				return
+			}
+			if searched {
+				report(ctx, err)
+				wake.poke()
+			} else {
+				unwritten = err // it is tried again
+			}
+		}
 		r.seams.note("seasons")
 		did, wait, err := term.Next(ctx)
+		err = errors.Join(err, unwritten)
 		if !did && updates != nil && ctx.Err() == nil && !errors.Is(err, keep.ErrNotLeader) {
 			updated, next, failed := updates.Next(ctx)
 			did, err = updated, errors.Join(err, failed)
@@ -177,13 +195,13 @@ func (r Runner) armSeasons(wait time.Duration) (<-chan time.Time, func() bool) {
 
 // leadSeasons starts the loop for a term, if there is one, and returns how to end
 // it: it is over then.
-func (r Runner) leadSeasons(ctx context.Context, store *keep.Store, wake, ended *signal) (stop func()) {
+func (r Runner) leadSeasons(ctx context.Context, store *keep.Store, wake, ended *signal, walks *keep.Walks) (stop func()) {
 	if r.Seasons == nil {
 		return func() {}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var loop sync.WaitGroup
-	loop.Go(func() { r.seasonLoop(ctx, store, wake, ended) })
+	loop.Go(func() { r.seasonLoop(ctx, store, wake, ended, walks) })
 	return func() {
 		cancel()
 		loop.Wait()

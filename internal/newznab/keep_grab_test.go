@@ -238,6 +238,29 @@ func TestKeepGrabHalf(t *testing.T) {
 	}
 }
 
+// A list of titles leaves a fifth of Keep's downloads of a day to the rest of Keep.
+func TestKeepGrabShareOfAList(t *testing.T) {
+	eachGrabStore(t, grabStores, func(t *testing.T, h *grabHouse) {
+		h.cfg.DailyGrabs = 20
+		c := h.client(Options{})
+		list := func(name string) error {
+			_, err := c.FetchNZB(core.WithListSearch(core.WithKeepGrab(keptContext(t.Context()), h.receipts.NewGrab())), h.release(name))
+			return err
+		}
+		h.seed(c, 7, 7)
+		if err := list("a"); err != nil {
+			t.Fatalf("the last of a list's share: %v", err)
+		}
+		var share *core.KeepShareError
+		if err := list("b"); !errors.As(err, &share) || !share.Until.After(h.now()) {
+			t.Fatalf("beyond a list's share: %v", err)
+		}
+		if err := h.keepFetch(c, h.release("b")); err != nil {
+			t.Fatalf("the rest of Keep has its own: %v", err)
+		}
+	})
+}
+
 // When playback took the last download of the day, Keep waits for the next
 // day even with its half unspent.
 func TestKeepGrabWaitsWhenPlaybackSpentTheDay(t *testing.T) {

@@ -144,6 +144,7 @@ type harness struct {
 	due      chan time.Time     // ends that sleep; nil: only a wake does
 	lists    func(*keep.Store) *keep.Lists
 	imports  *Imports
+	walks    func(*keep.Store) *keep.Walks
 	visits   map[int64]int
 	onIdle   func()
 	onRead   func(n int)   // called with the count after each named call
@@ -367,7 +368,7 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Begin: h.begin, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, Profiles: h.profiles, NewPass: func(*keep.Store) Step {
+	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Begin: h.begin, Catalogue: h.titles, Shows: h.shows, Seasons: h.seasons, Alerts: h.alerts, Lists: h.lists, Imports: h.imports, Walks: h.walks, Profiles: h.profiles, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++

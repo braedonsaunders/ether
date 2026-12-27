@@ -50,6 +50,7 @@ type fedOffer struct {
 	Outcome  JobOutcome `json:"outcome,omitempty"`
 	Coverage string     `json:"coverage,omitempty"`
 	Found    bool       `json:"found,omitempty"`
+	List     bool       `json:"list,omitempty"` // they were found for a list of titles
 }
 
 func (o fedOffer) encode() (string, error) {
@@ -74,6 +75,13 @@ func (j Job) Fed() (picks []Pick, ok bool) {
 		return o.Picks, true
 	}
 	return nil, false
+}
+
+// ForList reports whether what the job does counts in the share that lists of titles have of
+// a source's day: it was made for one, or tries what was found for one.
+func (j Job) ForList() bool {
+	o := j.fedOffer()
+	return j.OfList() || o != nil && o.List
 }
 
 // openTo reports whether the job may still be offered p, and from when: nothing was
@@ -140,6 +148,9 @@ var (
 
 // titleRankSQL is the rank of titles that are kept by themselves (rankSQL).
 var titleRankSQL = `SELECT title_key,` + rankSQL("keep_titles.id") + ` FROM keep_titles WHERE scope='title' AND slot='` + AutoSlot + `' AND title_key`
+
+// showRankSQL is that of shows.
+var showRankSQL = `SELECT title_key,` + rankSQL("keep_titles.id") + ` FROM keep_titles WHERE scope='show' AND slot='` + AutoSlot + `' AND title_key`
 
 // mayWait are the titles by their keeps that such a job may wait for.
 func (s *Store) mayWait(ctx context.Context, now time.Time) (map[int64]core.RatingKey, error) {
@@ -226,10 +237,10 @@ func (s *Store) waitingJobs(ctx context.Context, key core.RatingKey, now time.Ti
 	return out, nil
 }
 
-// offerFed has a job that waits run now, to try these releases (Job.Fed). false:
-// it is not as it was read any more.
-func (s *Store) offerFed(ctx context.Context, j Job, picks []Pick) (bool, error) {
-	record, err := fedOffer{Picks: picks, Was: j.ResumeRelease, Wait: ms(j.WaitUntil), Retry: ms(j.RetryAt), Since: ms(j.WaitingSince), Outcome: j.Outcome, Coverage: j.Coverage, Found: j.Found}.encode()
+// offerFed has a job that waits run now, to try these releases (Job.Fed), which were found
+// for a list of titles if list is set. false: it is not as it was read any more.
+func (s *Store) offerFed(ctx context.Context, j Job, picks []Pick, list bool) (bool, error) {
+	record, err := fedOffer{List: list, Picks: picks, Was: j.ResumeRelease, Wait: ms(j.WaitUntil), Retry: ms(j.RetryAt), Since: ms(j.WaitingSince), Outcome: j.Outcome, Coverage: j.Coverage, Found: j.Found}.encode()
 	if err != nil {
 		return false, err
 	}
@@ -327,6 +338,10 @@ func (t *Seasons) offerTitle(ctx context.Context, feeds *Feeds, title *core.Titl
 	for _, j := range jobs {
 		asks = append(asks, core.KeepSeasonEpisode{Title: title, Profile: j.profile, HomeSince: since})
 	}
+	refusals, err := t.Store.Refusals(ctx, title.Key)
+	if err != nil {
+		return false, err
+	}
 	found := feeds.rank(ctx, asks, rows, giveWay)
 	gaps := feeds.gaps(ctx, asks, found)
 	for i, r := range found {
@@ -338,7 +353,7 @@ func (t *Seasons) offerTitle(ctx context.Context, feeds *Feeds, title *core.Titl
 		for _, rel := range r.Eligible {
 			p := fedPick(rel, StoryOf(title))
 			p.Private = p.Private || rows.private[p.Content]
-			if from, ok := jobs[i].openTo(p, now); !ok || !from.IsZero() || !p.usable() || slices.Contains(gaps[i], p.Content) ||
+			if from, ok := jobs[i].openTo(p, now); !ok || !from.IsZero() || !p.usable() || slices.Contains(gaps[i], p.Content) || refusals.Covers(jobs[i].KeepID, title.Key, rel, time.Time{}) ||
 				slices.ContainsFunc(picks, func(o Pick) bool { return o.Content == p.Content }) {
 				continue
 			}
@@ -349,7 +364,7 @@ func (t *Seasons) offerTitle(ctx context.Context, feeds *Feeds, title *core.Titl
 		if len(picks) == 0 {
 			continue
 		}
-		switch ok, err := t.Store.offerFed(ctx, jobs[i].Job, picks); {
+		switch ok, err := t.Store.offerFed(ctx, jobs[i].Job, picks, false); {
 		case err != nil:
 			return loading, err
 		case ok:

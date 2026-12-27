@@ -196,7 +196,7 @@ func TestDueAtBackfill(t *testing.T) {
 		episodeJob(t, s, 7, i+1, j)
 	}
 	for _, q := range []string{
-		`DROP INDEX keep_jobs_due_at`, `DROP INDEX keep_jobs_rank`, `DROP INDEX keep_jobs_lease`, `DROP INDEX keep_jobs_owner`, `DROP INDEX keep_jobs_parked`,
+		`DROP INDEX keep_jobs_due_at`, `DROP INDEX keep_jobs_rank`, `DROP INDEX keep_jobs_lease`, `DROP INDEX keep_jobs_owner`, `DROP INDEX keep_jobs_parked`, `DROP INDEX keep_jobs_walk`, `DROP INDEX keep_jobs_line`,
 		`ALTER TABLE keep_jobs DROP COLUMN due_at`, `ALTER TABLE keep_jobs DROP COLUMN park`,
 		`CREATE INDEX keep_jobs_due ON keep_jobs(status,retry_at,wait_until,id) WHERE status IN ('queued','waiting')`,
 		`DELETE FROM schema_migrations WHERE component='keep' AND version=3`,
@@ -635,10 +635,15 @@ func testDuePlans(t *testing.T, backlog bool) {
 	if pg && !backlog {
 		byRank, timed = byRank+"|"+timed, timed+"|"+byRank
 	}
+	pressedBy := byRank // the few that are due at once have the same place in both
+	if pg {
+		pressedBy = "keep_jobs_rank|keep_jobs_due_at"
+	}
 	plans := []planRow{
 		{"due page, first", "keep_jobs_due_at", dueFirstSQL("") + limit(64), []any{1 << 40}},
 		{"due jobs", "keep_jobs_due_at", dueJobsSQL + limit(64), nil},
 		{"due for people", byRank, duePeopleSQL + limit(65), nil},
+		{"what was pressed for", pressedBy, pressedSQL(store.DialectOf(db)), []any{5}},
 		{"due page of a rank, first", byRank, dueFirstSQL(rankPeople) + limit(64), []any{1 << 40}},
 		{"wait providers", "keep_jobs_wait_account", nextWaitingProvider, []any{""}},
 		{"reset account", "keep_jobs_wait_account", resetWaitsSQL, []any{nowMS, "p", "user"}},

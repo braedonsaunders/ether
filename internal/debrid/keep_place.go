@@ -18,13 +18,17 @@ import (
 // them free, so that a title somebody presses for begins at once. On TorBox it leaves one of
 // Keep's downloads of the hour as well (reserveKeepAdd), without which the place is no use.
 //
-// What cannot be known gives no place to what nobody waits for:
+// Where the service has a count, one that cannot be had gives no place to what nobody waits for:
 //
 //	             how many there are          how many are taken         says what it has cached
 //	Real-Debrid  its count (activeCount)    its count                  no
 //	TorBox       an add's answer, the plan  its list, read to the end  yes (checkcached)
 //	AllDebrid    Keep's share of 30         its list, in one answer    no
-//	any other    nobody knows               nobody knows: no place     no
+//	Offcloud     it does not say            it does not say            no
+//	any other    nobody has said (keepPolicy.places): Keep adds nothing there
+//
+// Nobody could ever see that a place is free on a service that says neither, so there nothing
+// waits for one until an add is refused for want of it.
 //
 // A count is whole or none (keepCounted). A torrent in a state nobody here knows takes a
 // place. How many places there are may be unknown on TorBox: then it is taken for
@@ -174,7 +178,7 @@ func (s *Service) KeepPlaceAt(ctx context.Context, providerID string) time.Time 
 // e, zero if it need not. The account is counted, unless the last count is still believed.
 func (s *Service) keepWaitsForPlace(ctx context.Context, e *entry, k *keepKnown) time.Time {
 	now := s.now()
-	if until, counted := k.placeAt(now); counted {
+	if until, counted := k.placeAt(now); counted || keepPolicies[e.config().Kind].places == placesUntold {
 		return until
 	}
 	c, err := s.keepCounted(ctx, e, k)

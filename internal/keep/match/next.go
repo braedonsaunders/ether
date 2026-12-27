@@ -109,6 +109,9 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 			continue
 		}
 		eligible, nzbs = eligible || w.put == "" || rel.TorrentInfoHash() != w.put, nzbs || usenet
+		if usenet && w.there {
+			continue
+		}
 		hash := ""
 		if !usenet {
 			if hash = rel.TorrentInfoHash(); !p.marked.Allows(hash, "") || p.wrong[hash] {
@@ -126,6 +129,10 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 			c.state = there // not if it was tried and its account cannot be read
 			continue
 		}
+		if !usenet && !known && j.AddsSpent() && !j.Counted(rel.ID, hash, "") {
+			continue // the job has sent its ten, and this is none of them
+		}
+		w.unasked = w.unasked || !usenet && !j.Refused(rel.ID, hash) && !keep.Spent(j.Attempts, rel.ID, hash)
 		behind := usenet && keep.Unproven(j.Attempts, rel.ID) && j.Reason != keep.ReasonPicked
 		switch {
 		case !held.IsZero() && usenet && !behind:
@@ -137,10 +144,6 @@ func (p *pass) choices(j keep.Job, candidates []core.Release, w *walk, now time.
 		case keep.Spent(j.Attempts, rel.ID, hash):
 			c.state = spent
 		case !usenet && (w.off != nil || w.unread):
-		case !usenet && j.AddsSpent():
-			if j.CountsAnew() {
-				c.until = w.rooms.soon // zero: never
-			}
 		case !usenet && !w.rooms.none.IsZero():
 			c.until = w.rooms.none
 		case behind && !w.nzbs.IsZero():

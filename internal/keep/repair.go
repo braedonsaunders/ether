@@ -48,9 +48,20 @@ type RepairEnv struct {
 	// Proves reports whether the list of a provider proves that it does not have
 	// an item (debrid.KeepProvesAbsence).
 	Proves func(provider string) bool
-	// Bars reports whether a block or a strict pin keeps the release from the
-	// title.
+	// Bars reports whether the title cannot have the release for its strict pin or for
+	// what Ether found of it (resolver.KeepBars). It says nothing of what persons block.
 	Bars func(core.RatingKey, core.Release) bool
+	// Refused is the one rule for whether a person refuses a title its copy, which a
+	// person chose at a time or, zero, nobody (resolver.KeptRefused). It must not wait: it
+	// is asked under Keep's locks.
+	Refused func(core.RatingKey, core.Release, time.Time) bool
+	// PinBlocked reports whether a person refuses the title the release of its strict pin:
+	// such a pin chooses nothing (resolver.PinBlocked).
+	PinBlocked func(core.RatingKey) bool
+	// RemovalStarted reports whether an item is being removed from its account, or was
+	// (debrid.KeepAdoptionRemovalStarted). It reads the database, so it is not asked in a
+	// transaction.
+	RemovalStarted func(ctx context.Context, credential, item, hash string) (bool, error)
 }
 
 // SetRepairs is called once, before the store is used.
@@ -275,6 +286,7 @@ func (j Job) yields() bool {
 // anything else is a day.
 func restAfter(last Attempt, now time.Time) (until time.Time, why string) {
 	day := now.Add(lossRest)
+	last.No = "" // there is no next account for it
 	switch what, at := EndOf(last, "", now); what {
 	case EndEpisode:
 		return day, lossDaily
@@ -512,9 +524,11 @@ type lostTitle struct {
 	tried              time.Time // when a job of its own since the loss used up its adds
 }
 
-// exact reports that the title takes no other release: a person picked its copy, or
-// a strict pin chooses what it lost.
-func (t lostTitle) exact() bool { return t.pinned && !t.repinned || t.BoundBy == BoundByPick }
+// exact reports that the title takes no other release: a person picked its copy and
+// does not refuse it, or a strict pin chooses what it lost.
+func (t lostTitle) exact() bool {
+	return t.pinned && !t.repinned || t.BoundBy == BoundByPick && t.loss.cause != lossRefused
+}
 
 // patience is until when the account that lost the copy has time to take it back, a day
 // from the loss, or from when that was found if nobody knows its date.
@@ -549,7 +563,9 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 	}
 	for _, b := range bindings {
 		if t := out[b.KeepID]; t != nil {
-			t.Binding = b
+			if t.Binding = b; !t.loss.endsByRoute() && t.loss.why == lossBack && t.loss.hold == b.HoldID {
+				t.loss.why = "" // an older server's word
+			}
 		}
 	}
 	marked, picked := map[int64]bool{}, map[int64]bool{}
@@ -557,7 +573,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 		query string
 		on    func(*lostTitle)
 	}{
-		{`SELECT b.keep_id FROM keep_bindings b JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0 WHERE b.keep_id` + in, func(t *lostTitle) { t.pinned = true }},
+		{`SELECT b.keep_id FROM keep_bindings b JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0 WHERE b.keep_id` + in, func(t *lostTitle) { t.pinned = !s.pinBlocked(t.TitleKey) }},
 		{`SELECT id FROM keep_titles WHERE ` + listedSQL("keep_titles.id") + ` AND id` + in, func(t *lostTitle) { t.listed = true }},
 		{`SELECT b.keep_id FROM keep_bindings b WHERE ` + unsettledSQL + ` AND b.keep_id` + in, func(t *lostTitle) { marked[t.loss.keep] = true }},
 	} {
@@ -599,6 +615,14 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 	if err != nil {
 		return nil, err
 	}
+	var titles []core.RatingKey
+	for _, t := range out {
+		titles = append(titles, t.TitleKey)
+	}
+	refusals, err := s.Refusals(ctx, titles...) // with the time its copy was chosen, and its episode
+	if err != nil {
+		return nil, err
+	}
 	env := s.changes.repairs
 	configured, _ := s.configuredNow()
 	for id, t := range out {
@@ -614,6 +638,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			t.partly = t.partly || r.status == RoutePresent && len(r.selection.Paths) > 0
 		}
 		has, _, _ := lossOf(t.FilePath, routes[t.loss.hold])
+		has = has && t.loss.endsByRoute()
 		switch {
 		case t.HoldID != t.loss.hold && t.loss.why != lossBack:
 			t.bar = lossReplaced
@@ -625,6 +650,8 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			t.bar = lossPick
 		case barred[id] != "":
 			t.bar = barred[id]
+		case t.loss.cause == lossRefused:
+			t.never = lossRefused
 		case t.loss.cause == lossArticles:
 			t.never = lossNoArticles
 		case t.loss.cause != lossGone:
@@ -633,7 +660,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 			t.never = lossNoAccount
 		case t.repinned:
 			t.never = lossBlocked
-		case env.Bars != nil:
+		default:
 			h, ok := holds[t.HoldID]
 			if !ok {
 				if h, err = s.Hold(ctx, t.HoldID); err != nil {
@@ -641,7 +668,7 @@ func (s *Store) lostTitles(ctx context.Context, keeps []int64) (map[int64]*lostT
 				}
 				holds[t.HoldID] = h
 			}
-			if env.Bars(t.TitleKey, t.release(h)) {
+			if rel := t.release(h); env.Bars != nil && env.Bars(t.TitleKey, rel) || refusals.Covers(t.KeepID, t.TitleKey, rel, time.Time{}) {
 				t.never = lossBlocked
 			}
 		}
@@ -754,12 +781,12 @@ func (s *Store) RepairClaimed(ctx context.Context, j Job, adding bool) (bool, er
 }
 
 // LostRelease is the release a title has lost and that its own search tries before
-// any other (match), "" as its content if there is none: its copy is there, or the
-// torrent has nothing for the title.
+// any other (match), "" as its content if there is none: its copy is there, the
+// torrent has nothing for the title, or a person refuses it.
 func (s *Store) LostRelease(ctx context.Context, keep int64) (p Pick, err error) {
 	titles, err := s.lostTitles(ctx, []int64{keep})
 	t := titles[keep]
-	if err != nil || t == nil || t.bar == lossBack || t.bar == lossReplaced || t.partly || t.loss.why == lossUnfit {
+	if err != nil || t == nil || t.bar == lossBack || t.bar == lossReplaced || t.partly || t.loss.why == lossUnfit || t.loss.cause == lossRefused {
 		return p, err
 	}
 	h, err := s.Hold(ctx, t.HoldID)
@@ -1139,16 +1166,18 @@ func (s *Store) repairTorrent(ctx context.Context, lost LostTorrent) (bool, erro
 			return false, err
 		}
 		for _, j := range active {
-			if t := titles[j.KeepID]; j.Kind == JobUpgrade && t != nil && t.bar != lossBack && t.bar != lossReplaced && !open[j.KeepID] {
-				// It comes before a better copy. What an open add brings is seen through.
+			t := titles[j.KeepID]
+			_, repairs := j.Repairs()
+			if t != nil && (j.Kind == JobUpgrade || repairs && t.loss.cause == lossRefused) && t.bar != lossBack && t.bar != lossReplaced && !open[j.KeepID] {
+				// It comes before a better copy, and nothing puts back what is refused. What
+				// an open add brings is seen through.
 				if err := s.giveWay(ctx, j); err != nil && !errors.Is(err, ErrNotFound) {
 					return false, err
 				}
 				continue
 			}
 			working[j.KeepID] = true
-			_, repairs := j.Repairs()
-			puttingBack = puttingBack || repairs && titles[j.KeepID] != nil
+			puttingBack = puttingBack || repairs && t != nil
 		}
 	}
 	// An add of the torrent there that outlived its title counts for all: what

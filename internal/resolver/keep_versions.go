@@ -184,7 +184,9 @@ func (s *Service) ReviewVersionForKeep(ctx context.Context, t *core.Title, q cor
 		}
 		core.NotePrivateHashes(ctx, r.private)
 		if r.answers != nil {
-			core.NoteSourceRefusals(ctx, r.answers.For(search.Sources))
+			own := r.answers.For(search.Sources)
+			core.NoteSourceRefusals(ctx, own)
+			core.NoteSourceAnswers(ctx, own)
 		}
 		rule := s.sourceRule(p, true)
 		rows := slices.DeleteFunc(slices.Clone(r.rows), func(rel core.Release) bool { return !rule.takes(rel) })
@@ -201,6 +203,7 @@ func (s *Service) askRound(ctx context.Context, title core.RatingKey, now time.T
 	ctx, coverage := core.WithSearchCoverage(core.WithoutSearchCoverage(ctx))
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, private := core.WithPrivateHashes(ctx)
+	ctx, _ = core.WithSourceAnswers(ctx)
 	r := &keepRound{title: title, at: now, search: search, coverage: coverage, gather: gather, usenet: s.keepsNZBs()}
 	r.rows, r.answers, r.incomplete = s.askForTitle(ctx, search, coverage, gather)
 	r.private = private.Hashes()

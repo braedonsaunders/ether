@@ -108,6 +108,21 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 		t.Errorf("%+v, %v", f, err)
 	}
 
+	// A strict pin is a person's word for a release that is there, unless it is blocked.
+	pinned := core.Release{ID: "pinned", Name: "A", Protocol: core.ProtocolTorrent, InfoHash: strings.Repeat("ef", 20)}
+	if _, err := a.resolver.Pin(ctx, undated, title.Title, pinned, ""); err != nil {
+		t.Fatal(err)
+	}
+	if rules, err := a.homeRules(ctx, title); err != nil || !rules.Pinned {
+		t.Errorf("pinned: %+v, %v", rules, err)
+	}
+	if _, err := a.resolver.Block(ctx, resolver.BlockRequest{ReleaseID: pinned.ID, TitleKey: dated}, "no"); err != nil {
+		t.Fatal(err)
+	}
+	if rules, err := a.homeRules(ctx, title); err != nil || rules.Pinned {
+		t.Errorf("pinned and blocked: %+v, %v", rules, err)
+	}
+
 	for key, want := range map[core.RatingKey]match.Film{dated: {Out: true, From: day(30), Date: day(30)}, shown: {Out: true, Home: true, Search: true}, dateless: {}, onTV: {Out: true, From: day(25), Date: day(25)}, homeOnly: {From: day(30), Date: day(30)}} {
 		title, err := a.keptTitle(ctx, key)
 		if err != nil {

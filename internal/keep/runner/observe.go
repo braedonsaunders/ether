@@ -142,7 +142,7 @@ func exactStatus(answer debrid.KeepLookup, hash string) keep.RouteStatus {
 		return ""
 	case answer.Answer == debrid.KeepGone:
 		return keep.RouteGone
-	case answer.Answer == debrid.KeepPresent && answer.Hash == hash:
+	case answer.Answer == debrid.KeepPresent && answer.Names(hash):
 		switch answer.State {
 		case debrid.ObservedFinished:
 			return keep.RoutePresent

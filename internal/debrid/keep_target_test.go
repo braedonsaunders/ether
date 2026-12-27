@@ -26,7 +26,7 @@ func TestKeepTargetAccount(t *testing.T) {
 					t.Errorf("unexpected target %s (%d calls)", name, n.Load())
 				}
 			}
-			if (o.MissingLookup() != nil) != (kind == config.DebridTorBox) {
+			if (o.MissingLookup() != nil) != (kind == config.DebridTorBox || kind == config.DebridOffcloud) {
 				t.Error("wrong exact lookup authority")
 			}
 			if o.CanShowPresence() != slices.Contains(obsListingKinds, kind) || o.CanProveAbsence() != slices.Contains(obsAbsenceKinds, kind) {

@@ -180,7 +180,7 @@ func TestPeopleBeforeLists(t *testing.T) {
 	}
 	pass := func(during func(n int)) (got []int64) {
 		t.Helper()
-		must(s.WalkDueJobs(ctx, 8, func(j Job) (bool, error) {
+		must(s.WalkDueJobs(ctx, 8, Between{}, func(j Job) (bool, error) {
 			got = append(got, j.KeepID)
 			if j.KeepID != stuck.ID {
 				done(j)
@@ -202,10 +202,12 @@ func TestPeopleBeforeLists(t *testing.T) {
 	if want := []int64{stuck.ID, lists[0], lists[1]}; !slices.Equal(got, want) {
 		t.Errorf("the first pass %v, want %v", got, want)
 	}
-	// People go on pressing: each pass does one job of a list all the same.
+	// People go on pressing: each pass does one job of a list all the same. What was pressed
+	// for up to the last job of people goes before that, and then once more.
 	n := int64(10)
-	got = pass(func(int) { n++; must(svc.Keep(ctx, one, core.MovieKey(n))) })
-	if want := []int64{lists[4], lists[69], stuck.ID, pressed.ID, later.ID, lists[2]}; !slices.Equal(got, want) {
+	var more []int64
+	got = pass(func(int) { n++; more = append(more, must(svc.Keep(ctx, one, core.MovieKey(n))).ID) })
+	if want := append([]int64{lists[4], lists[69], stuck.ID, pressed.ID}, slices.Concat(more[:4], []int64{later.ID}, more[4:9], lists[2:3])...); !slices.Equal(got, want) {
 		t.Errorf("the second pass %v, want %v", got, want)
 	}
 	pass(func(int) {})
@@ -228,7 +230,7 @@ func TestWalkVisitsWhatChanged(t *testing.T) {
 		lists = append(lists, must(s.add(ctx, Keep{TitleKey: core.MovieKey(100 + n), Profile: "HD"}, byList, "b")).ID)
 	}
 	var got []int64
-	must(s.WalkDueJobs(ctx, 8, func(j Job) (bool, error) {
+	must(s.WalkDueJobs(ctx, 8, Between{}, func(j Job) (bool, error) {
 		got = append(got, j.KeepID)
 		switch j.KeepID {
 		case shared.ID:

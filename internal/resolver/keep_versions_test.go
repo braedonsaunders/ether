@@ -404,6 +404,61 @@ func TestVersionAnswersAsAlone(t *testing.T) {
 	}
 }
 
+// Whoever has a title searched for hears what became of the sources, for a title in one
+// version and in several: a list of titles goes by it.
+func TestAnswersReachWhoAsks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		set      func(*sourceHouse)
+		answered bool
+		again    time.Duration
+	}{
+		{"it answers", func(*sourceHouse) {}, true, 0},
+		{"it fails", func(h *sourceHouse) { h.down = "tor" }, false, 0},
+		{"it says when", func(h *sourceHouse) { h.later = "tor" }, false, time.Hour},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			for _, several := range []bool{false, true} {
+				h := newVersionHouse(t)
+				tc.set(h)
+				ctx, a := core.WithSourceAnswers(core.WithListSearch(t.Context()))
+				if several {
+					_, _, _ = h.ReviewVersionForKeep(ctx, matrixTitle(), core.KeepRound{Profile: "tracker", Now: time.Now()})
+				} else {
+					_, _ = h.ReviewForKeep(ctx, matrixTitle(), "tracker")
+				}
+				if at, _ := a.Again(); !a.Noted() || a.Answered() != tc.answered || at.IsZero() != (tc.again == 0) || tc.again != 0 && time.Until(at) != tc.again {
+					t.Errorf("%s, several %v: noted %v, answered %v, again at %v", tc.name, several, a.Noted(), a.Answered(), at)
+				}
+			}
+		})
+	}
+}
+
+// Each version hears of its own sources, whether it is the one that asked or takes what was
+// asked for all of them. So one whose source is away does not hear that the other's answered.
+func TestAnswersReachEachVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, away := range []string{"tor", "vip"} {
+			for _, order := range [][]string{{"tracker", "special"}, {"special", "tracker"}} {
+				h := newVersionHouse(t)
+				h.later = away
+				for n, profile := range order {
+					ctx, a := core.WithSourceAnswers(core.WithListSearch(t.Context()))
+					_, _, _ = h.ReviewVersionForKeep(ctx, matrixTitle(), core.KeepRound{Profile: profile, Now: time.Now(), Due: order[1:]})
+					answers := (away == "tor") == (profile == "special")
+					if at, _ := a.Again(); !a.Noted() || a.Answered() != answers || at.IsZero() != answers {
+						t.Errorf("%s is away, turn %d of %s: noted %v, answered %v, again at %v", away, n+1, profile, a.Noted(), a.Answered(), at)
+					}
+				}
+				if h.requests != 2 {
+					t.Errorf("%s is away: %d requests", away, h.requests)
+				}
+			}
+		}
+	})
+}
+
 // Who is asked for is who is to be searched for. One that only waits beside them costs
 // nobody a request, and is served if all that it may ask was asked.
 func TestWhoIsAskedForVersions(t *testing.T) {

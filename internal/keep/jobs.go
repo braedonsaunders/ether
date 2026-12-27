@@ -29,16 +29,22 @@ type Attempt struct {
 	// search and two indexers can list it under different ids.
 	Content string `json:"content,omitempty"`
 	// Until, on a "held" note, is when the release may be tried again (Unix
-	// milliseconds).
+	// milliseconds). After an account's no it is how long the job waits for accounts that
+	// cannot be asked (Job.WaitsForOthers), and with NoThere it is both.
 	Until int64 `json:"until,omitempty"`
 	// Account, on a "failed" or "stalled" attempt, is the account that did not
-	// get the torrent done: the release stays open on every other one. A
+	// get the torrent done (there): the release stays open on every other one. A
 	// "failed" attempt without it says that the release is of no use anywhere.
-	// The word is the same because an older server knows it.
+	// The word is the same because an older server knows it. On any other end after
+	// which the release may be sent again it is the account that had the add.
 	Account string `json:"account,omitempty"`
-	// Spends says that an add was used up for good: its end leaves the release open
-	// for no other account (CountAnew).
-	Spends bool `json:"spends,omitempty"`
+	// Counted says that the add took one of the job's MaxAdds, or was one of them
+	// already (Job.Counted).
+	Counted bool `json:"counted,omitempty"`
+	// No, with an Account, is that account's no to the add (Settlement.No), and Size
+	// what was too large for it.
+	No   string `json:"no,omitempty"`
+	Size int64  `json:"size,omitempty"`
 }
 
 // about reports whether a is an attempt on the release id of content hash:
@@ -56,6 +62,11 @@ func (a Attempt) Same(b Attempt) bool {
 	return a.about(b.ReleaseID, b.Content) && a.Account == b.Account
 }
 
+// there reports an attempt on which its account did not get the torrent done.
+func (a Attempt) there() bool {
+	return a.Account != "" && (a.Outcome == attemptFailed || a.Outcome == attemptStalled)
+}
+
 // attemptGone is the note of a pick that a complete search no longer lists.
 const attemptGone = "gone"
 
@@ -69,12 +80,27 @@ func (a Attempt) seen() bool {
 	return false
 }
 
+// HadToDoWith are the torrents that j sent, was refused, passed over or saw on their way to
+// an account: not those that a search only looked for, nor any that has nothing for the title.
+func (j Job) HadToDoWith() (out []string) {
+	for _, a := range j.Attempts {
+		switch {
+		case a.Content == "":
+		case a.Outcome == AttemptUnfit || a.Outcome == WrongFile || a.Outcome == AttemptNoFile:
+			out = slices.DeleteFunc(out, func(hash string) bool { return hash == a.Content })
+		case (!a.seen() || a.Outcome == "pending") && !slices.Contains(out, a.Content):
+			out = append(out, a.Content)
+		}
+	}
+	return out
+}
+
 // Holds reports a hold (HeldNote) that has not ended at now.
 func (a Attempt) Holds(now time.Time) bool { return a.Outcome == attemptHeld && a.Until > ms(now) }
 
 // attemptNotes bounds a job's search notes, and by itself its refusals and
 // the NZBs it tried.
-// Sends are bounded by MaxAdds.
+// Sends are bounded by MaxAdds and the accounts.
 const attemptNotes = 256
 
 // NoteAttempts is how a step's notes get into j's history. A note equal to the
@@ -108,7 +134,7 @@ func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 			}
 			refusals++
 		case a.seen():
-			if full || last.Holds(now) || slices.ContainsFunc(j.Attempts, func(o Attempt) bool { return o.Account != "" && o.about(a.ReleaseID, a.Content) }) {
+			if full || last.Holds(now) || slices.ContainsFunc(j.Attempts, func(o Attempt) bool { return o.there() && o.about(a.ReleaseID, a.Content) }) {
 				continue
 			}
 		case a.Outcome == attemptHeld || a.Account != "":
@@ -132,9 +158,9 @@ func NoteAttempts(j Job, notes []Attempt, now time.Time) Job {
 	return j
 }
 
-// droppable reports a note that a full history may lose.
+// droppable reports a note that a full history may lose. An add that counts is none.
 func (a Attempt) droppable(now time.Time) bool {
-	return a.seen() || a.Outcome == attemptHeld && !a.Holds(now)
+	return a.seen() || a.Outcome == attemptHeld && !a.Counted && !a.Holds(now)
 }
 
 // attemptsAfter is what next has beyond the history old. ok is false when old
@@ -151,7 +177,8 @@ func attemptsAfter(old, next []Attempt, now time.Time) (added []Attempt, ok bool
 	return next, true
 }
 
-// MaxAdds applies to one job for one title, including after a restart.
+// MaxAdds is how many releases one job sends for one title, including after a
+// restart. Each account can get each of them, until one takes it (Job.Counted).
 const MaxAdds = 10
 
 const (
@@ -204,34 +231,89 @@ func (j *Job) SetAccountWait(provider, fp string, now, released time.Time) {
 	}
 }
 
-// CountsAnew reports whether the count of the job's adds may begin anew. That is only
-// for one that has used them all when it begins to wait for a full account to have
-// room: that one was not asked for what the others said no to. The other ends count on
-// (Attempt.Spends), and there can be MaxAdds of those. The history keeps each no of an
-// account, so there is an end to it too: attemptNotes of them.
-func (j Job) CountsAnew() bool {
-	_, ok := j.countAnew()
-	return ok
-}
-
-func (j Job) countAnew() (adds int, ok bool) {
-	noes := 0
+// Counted reports that an add of the release id of content hash to account is one of the
+// job's MaxAdds already: another account had it, whatever became of that, and this
+// one has not, and it is not spent. A release is one of them for all accounts together, and takes its
+// place before it is first sent (BeginDispatch). To send it to the same account once
+// more, after anything but a no, takes a place of its own, so there is an end to that
+// too. For "" it is any account.
+func (j Job) Counted(id, hash, account string) bool {
+	had := false
 	for _, a := range j.Attempts {
-		if a.Account != "" {
-			noes++
+		if !a.Counted || a.Account == "" || !a.about(id, hash) {
+			continue
 		}
-		if a.Spends {
-			adds++
+		if a.Account == account {
+			return false
 		}
+		had = true
 	}
-	return adds, j.Adds >= MaxAdds && adds < MaxAdds && noes < attemptNotes
+	return had && !Spent(j.Attempts, id, hash)
 }
 
-// CountAnew does so. Every other update refuses a smaller number.
-func (j *Job) CountAnew() {
-	if adds, ok := j.countAnew(); ok {
-		j.Adds, j.anew = adds, true
+// SaidNo reports that account said no to an add of the release id of content hash and
+// size in this job, or to one that was too large for it and no larger. It is not asked
+// again (excluded).
+func (j Job) SaidNo(id, hash string, size int64, account string) bool {
+	return slices.ContainsFunc(j.Attempts, func(a Attempt) bool {
+		return a.saidNo() && a.Account == account && (a.about(id, hash) || a.Size > 0 && size >= a.Size)
+	})
+}
+
+// saidNo reports an account's no to an add of the job itself.
+func (a Attempt) saidNo() bool {
+	return a.Counted && a.Outcome == attemptFailed && a.there() && a.No != NoThere
+}
+
+// Refused reports that any account said no in this job to an add of the release id of
+// content hash.
+func (j Job) Refused(id, hash string) bool {
+	return slices.ContainsFunc(j.Attempts, func(a Attempt) bool { return a.saidNo() && a.about(id, hash) })
+}
+
+// There is until when account is not asked for the release id of content hash, for it
+// said in this job that it has the torrent under an item that is not Keep's.
+func (j Job) There(id, hash, account string) time.Time {
+	var until int64
+	for _, a := range j.Attempts {
+		if a.No == NoThere && a.Account == account && a.about(id, hash) {
+			until = max(until, a.Until)
+		}
 	}
+	return fromMS(until)
+}
+
+// Open reports that a release which an account had is not spent, so that another one
+// may take it.
+func (j Job) Open() bool {
+	return slices.ContainsFunc(j.Attempts, func(a Attempt) bool {
+		return j.Counted(a.ReleaseID, a.Content, "")
+	})
+}
+
+// WaitsForOthers is until when the job waits for accounts that cannot be asked for what
+// others answered an add of: HeldFor from the first no, whatever comes after it. While
+// none said no and one has the torrent already, it is HeldFor from that. A job whose
+// adds are spent without such an answer waits HeldFor from the last of them, and no
+// longer if that has no time, as from an older server. Zero: no account answered so.
+func (j Job) WaitsForOthers() time.Time {
+	var no, has, last int64
+	if j.AddsSpent() {
+		last = 1
+	}
+	for _, a := range j.Attempts {
+		if last > 0 && a.Counted && a.Account != "" {
+			last = max(last, a.Until)
+		}
+		switch {
+		case a.Until <= 0:
+		case a.saidNo() && (no == 0 || a.Until < no):
+			no = a.Until
+		case a.No == NoThere && (has == 0 || a.Until < has):
+			has = a.Until
+		}
+	}
+	return fromMS(cmp.Or(no, has, last))
 }
 
 // SetSelectionStop records a safe selection verdict from the original
@@ -491,7 +573,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 	if passive != (j.Park == ParkEvidence || j.Park == ParkPermanent) || !passive && j.Park != "" {
 		return fmt.Errorf("%w park", ErrInvalidJob)
 	}
-	known := j.Reason == ReasonUnverified || j.Reason == ReasonAwaitingAdd || j.Reason == ReasonAccountUnreadable || j.Reason == ReasonPicked || j.Reason == ReasonInvalidJob
+	known := j.Reason == ReasonUnverified || j.Reason == ReasonAwaitingAdd || j.Reason == ReasonAccountUnreadable || j.Reason == ReasonPicked || j.Reason == ReasonInvalidJob || j.needless()
 	slotWait := j.Reason == ReasonWaitingForSlot && j.Outcome == JobWaiting
 	if !slices.Contains([]JobKind{JobAdd, JobRetry, JobPutBack, JobSeason, JobUpgrade}, j.Kind) || j.active() && !j.carries() || !slices.Contains(jobOutcomes, j.Outcome) || j.Reason != "" && !known && !slotWait && !slices.Contains(needNames[1:], j.Reason) {
 		return fmt.Errorf("%w kind, outcome or reason", ErrInvalidJob)
@@ -523,10 +605,6 @@ func (s *Store) UpdateJob(ctx context.Context, j Job) (Job, error) {
 }
 
 func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
-	adds := `adds<=?` // it only grows
-	if j.anew {
-		adds = `adds>=?` // but in CountAnew
-	}
 	// The revision predicate below fences this prefix check against both
 	// other workers and a spent add published after a lease change.
 	current, err := s.Job(ctx, j.ID)
@@ -571,7 +649,7 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 	}
 	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET adopting_hash=CASE WHEN status='running' THEN adopting_hash ELSE '' END,
  status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,wait_provider_id=?,wait_account_fp=?,flag_at=NULLIF(CAST(? AS BIGINT),0),selection_stop=?,found=?,due_at=?,revision=revision+1,updated_at=?
-WHERE id=? AND revision=? AND `+adds+` AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
+WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
 		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop, store.BoolInt(j.Found), dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrStale
@@ -705,7 +783,10 @@ func (s *Store) DueJobs(ctx context.Context, n int) ([]Job, error) {
 // failing job nor work that becomes due during the pass can monopolize it.
 // Each page closes its rows before visit runs.
 //
-// visit reports whether the job was claimed.
+// visit reports whether the job was claimed. Before each job of a person that is due,
+// what somebody has just pressed for has its turn, and then one title of a list that is
+// searched for (Between). While that list goes on a pass does one job of the others' lists.
+// What is pressed for goes before each of these too.
 //
 // The jobs of titles people want come first, all that are due, and then those of
 // titles only lists want. Before each of these the pass asks whether titles are to
@@ -715,7 +796,7 @@ func (s *Store) DueJobs(ctx context.Context, n int) ([]Job, error) {
 // most, and every pass does one of these if it may. Upgrades that nobody pressed for
 // come last: a pass that claimed anything else leaves them to the next one. Until the
 // index for that is built all jobs are of one rank.
-func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (claimed bool, err error)) (time.Time, error) {
+func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, first Between, visit func(Job) (claimed bool, err error)) (time.Time, error) {
 	if pageSize <= 0 {
 		return time.Time{}, nil
 	}
@@ -732,21 +813,49 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (
 	} else if !ok {
 		return now, s.walkDue(ctx, "", now, last, pageSize, func(j Job) error { _, err := visit(j); return err })
 	}
-	busy := false                // a job was claimed
+	busy := false // a job was claimed
+	var b turns
 	visited := map[int64]int64{} // people's jobs, by their revision; soon only those that are due still
-	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, func(j Job) error {
+	people := func(j Job) (bool, error) {
 		visited[j.ID] = j.Revision
 		claimed, err := visit(j)
-		busy = busy || claimed
+		busy, b.ran = busy || claimed, b.ran || claimed
+		return claimed, err
+	}
+	b = turns{Between: first, s: s, visit: people, went: map[int64]bool{}}
+	if err := s.walkDue(ctx, rankPeople, now, last, pageSize, func(j Job) error {
+		if b.went[j.ID] {
+			return nil
+		}
+		over, err := b.next(ctx, j)
+		if err == nil && !over {
+			_, err = people(j)
+		}
 		return err
 	}); err != nil {
 		return now, err
 	}
+	if !b.listed {
+		if err := b.title(ctx); err != nil {
+			return now, err
+		}
+	}
+	if len(b.went) > 0 || len(visited) > 0 { // during the last step
+		if err := b.presses(ctx); err != nil {
+			return now, err
+		}
+	}
 	errOver := errors.New("something comes before the jobs of lists")
-	done := false
+	met, done := false, false // one was visited, and one was claimed
 	if err := s.walkDue(ctx, rankLists, now, last, pageSize, func(j Job) error {
+		if b.went[j.ID] {
+			return nil
+		}
 		if leaving, err := s.Departures(ctx); err != nil || leaving {
 			return cmp.Or(err, errOver)
+		}
+		if done && first.More != nil && first.More() {
+			return errOver
 		}
 		if done {
 			due, err := s.peopleDue(ctx)
@@ -763,6 +872,12 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (
 			}
 			visited = due
 		}
+		if met || !b.begun { // else it was looked for right before
+			if err := b.presses(ctx); err != nil || b.went[j.ID] {
+				return err
+			}
+		}
+		met = true
 		claimed, err := visit(j)
 		done = done || claimed
 		return err
@@ -771,11 +886,12 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (
 	} else if err != nil || busy || done {
 		return now, err
 	}
-	return now, s.walkUpgrades(ctx, now, last, visit)
+	return now, s.walkUpgrades(ctx, now, last, visit, b.presses)
 }
 
-// walkUpgrades visits the upgrades nobody pressed for that were due at now.
-func (s *Store) walkUpgrades(ctx context.Context, now time.Time, last int64, visit func(Job) (bool, error)) error {
+// walkUpgrades visits the upgrades nobody pressed for that were due at now, and after each
+// one what was pressed for.
+func (s *Store) walkUpgrades(ctx context.Context, now time.Time, last int64, visit func(Job) (bool, error), presses func(context.Context) error) error {
 	var due []Job
 	if err := s.each(ctx, dueUpgradesSQL, func(rows *sql.Rows) error {
 		var j Job
@@ -792,6 +908,9 @@ func (s *Store) walkUpgrades(ctx context.Context, now time.Time, last int64, vis
 	}
 	for _, j := range due {
 		if _, err := visit(j); err != nil {
+			return err
+		}
+		if err := presses(ctx); err != nil {
 			return err
 		}
 	}

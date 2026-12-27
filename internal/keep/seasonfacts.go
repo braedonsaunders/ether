@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -23,7 +24,7 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, t
 		if st, err = in.readSeason(ctx, season); err != nil {
 			return err
 		}
-		f = seasonFacts{adds: adds}
+		f = seasonFacts{adds: adds, season: season.season}
 		if f.now, err = in.DatabaseTime(ctx); err != nil {
 			return err
 		}
@@ -49,7 +50,7 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, t
 		if err := in.readMissing(ctx, &st, show, &f); err != nil {
 			return err
 		}
-		f.rests, f.misses = st.rests, st.misses
+		f.counts = st.counts
 		if len(f.missing) == 0 {
 			return nil
 		}
@@ -67,8 +68,14 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, t
 		}
 		// What was read of one that is not held any more says nothing.
 		st.reads = slices.DeleteFunc(st.reads, func(t seasonRead) bool { return !slices.Contains(f.held, t.Content) })
-		if f.reads = st.reads; !adds {
-			return nil
+		f.reads = st.reads
+		// Also without adds: a pack that is held is offered to whoever misses it.
+		var titles []core.RatingKey
+		for _, e := range f.missing {
+			titles = append(titles, e.TitleKey)
+		}
+		if f.refusals, err = in.Refusals(ctx, titles...); err != nil || !adds {
+			return err
 		}
 		return in.readOffers(ctx, season, &f)
 	})
@@ -109,13 +116,15 @@ func (s *Store) settleLeads(ctx context.Context, st *seasonState, now time.Time)
 
 // readMissing reads the episodes of the season that the show misses and gets by
 // itself: in its list and out, wanted, and free to be bound. It counts the leads
-// by them (count).
+// by them, for each version (leadCount.after).
 func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, f *seasonFacts) error {
-	var held, all, missing []int64
-	lacks := map[core.RatingKey]bool{} // some version of it has no copy
+	held, missing, all := map[string][]int64{}, map[string][]int64{}, map[string][]int64{"": nil} // by version
 	defer func() {
-		held = slices.DeleteFunc(held, func(key int64) bool { return lacks[core.RatingKey(key)] })
-		st.count(slices.Compact(missing), slices.Compact(held), slices.Compact(all), f.now) // the versions of one follow each other
+		// A further version that nothing is kept in any more leaves nothing.
+		st.counts = slices.DeleteFunc(st.counts, func(c leadCount) bool { _, kept := all[c.Version]; return !kept })
+		for _, v := range slices.Sorted(maps.Keys(all)) {
+			st.setCount(countOf(st.counts, v).after(missing[v], held[v], all[v], f.now))
+		}
 	}()
 	by := showReason(show.id)
 	var since int64 // the show is kept
@@ -137,9 +146,10 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 		var slot string
 		err := rows.Scan(&id, &slot, &m.taken, &bound, &m.key, &m.id, &m.episode, &m.airsAt, &dated, &out, &marked)
 		m.dated, m.out, m.version = dated != 0, out != 0, keepVersion(slot)
-		lacks[m.key] = lacks[m.key] || bound == 0 || marked != 0
-		if all = append(all, int64(m.key)); bound != 0 {
-			held = append(held, int64(m.key))
+		if all[m.version] = append(all[m.version], int64(m.key)); bound != 0 {
+			if marked == 0 { // else its copy is another episode's
+				held[m.version] = append(held[m.version], int64(m.key))
+			}
 		} else if (Member{AirsAt: fromMS(m.airsAt), Out: m.out}).Aired(f.now) {
 			of[id], ids = m, append(ids, id)
 		}
@@ -189,7 +199,7 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 		}
 		has, known := s.seasonSources(vacant[id].Profile)
 		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], version: m.version, number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key), unserved: known && !has, off: off[id]})
-		missing = append(missing, int64(m.key))
+		missing[m.version] = append(missing[m.version], int64(m.key))
 	}
 	return nil
 }
@@ -204,7 +214,7 @@ func (s *Store) putOff(ctx context.Context, keeps []int64, now time.Time) (map[i
 			var at int64
 			err := rows.Scan(&j.KeepID, &j.Kind, &j.Status, &j.Reason, &j.ResumeRelease, &at)
 			delete(off, j.KeepID)
-			if what, _ := j.SeasonEnd(); what == EndNothing && (j.Status == JobFailed || j.Status == JobCancelled) && at <= ms(now) {
+			if what, _ := j.SeasonEnd(); what == EndNothing && !j.needless() && (j.Status == JobFailed || j.Status == JobCancelled) && at <= ms(now) {
 				off[j.KeepID] = fromMS(at).Add(HeldFor)
 			}
 			return err
@@ -217,7 +227,9 @@ func (s *Store) strictPins(ctx context.Context, show core.RatingKey) (keys []cor
 	err = s.each(ctx, `SELECT p.rating_key FROM resolver_pins p JOIN keep_members m ON m.title_key=p.rating_key JOIN keep_titles k ON k.id=m.show_id AND k.title_key=? WHERE p.fallback=0`, func(rows *sql.Rows) error {
 		var key core.RatingKey
 		err := rows.Scan(&key)
-		keys = append(keys, key)
+		if !s.pinBlocked(key) {
+			keys = append(keys, key)
+		}
 		return err
 	}, show)
 	return keys, err
@@ -295,6 +307,13 @@ func (p *Pack) lacks(n int) bool {
 	return p != nil && p.Contents == PackKnown && len(p.KeptEpisodes) > 0 && !slices.Contains(p.KeptEpisodes, n)
 }
 
+// offersStill reports whether what a list of a season named that was made at listed can
+// still be got at now (listFor).
+func offersStill(listed int64, now time.Time) bool {
+	age := now.Sub(fromMS(listed))
+	return age >= 0 && age < listFor
+}
+
 // readOffers gives each missing episode the releases of its list from the
 // season's last search that can still be got (listFor). A list made for another
 // state of its keep, or for another episode, is none.
@@ -310,8 +329,7 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 	case err != nil:
 		return err
 	}
-	age := f.now.Sub(fromMS(listed))
-	fresh := age >= 0 && age < listFor
+	fresh := func(own int64) bool { return offersStill(cmp.Or(own, listed), f.now) } // own: of a list that stayed since a search before
 	if raw == "" {
 		return nil
 	}
@@ -326,7 +344,7 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 			continue
 		}
 		f.private[r.Content] = f.private[r.Content] || r.Private
-		f.onAccount[r.Content] = f.onAccount[r.Content] || fresh && r.Held == HeldYes
+		f.onAccount[r.Content] = f.onAccount[r.Content] || fresh(r.Listed) && r.Held == HeldYes
 	}
 	at, ids := map[int64]*missingEpisode{}, []int64{}
 	for i := range f.missing {
@@ -363,7 +381,7 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 				e.lack(r.Content)
 				continue
 			}
-			if !fresh {
+			if !fresh(list.Listed) {
 				continue
 			}
 			// No step is 0 any more: lists from before have it for what the profile does not order.

@@ -126,6 +126,8 @@ func TestSeasonJob(t *testing.T) {
 		{name: "refused", outcome: debrid.KeepRejected, want: "failed no-release", sent: 1, note: "refused", end: keep.EndRelease},
 		{name: "the login refused", outcome: debrid.KeepRejected, err: core.ErrDebridAuth, want: "failed no-release", sent: 1, end: keep.EndAccount, until: executionTime.Add(keep.HeldFor)},
 		{name: "no file for it, as the provider's add found", outcome: debrid.KeepFailed, err: core.ErrWrongContent, want: "failed no-release", sent: 1, note: keep.AttemptNoFile, end: keep.EndEpisode},
+		{name: "too large for the account", outcome: debrid.KeepRejected, err: debrid.ErrTooLarge, want: "failed no-release", sent: 1, note: "refused", end: keep.EndRelease},
+		{name: "too large for the account, as its item says", outcome: debrid.KeepFailed, err: debrid.ErrTooLarge, want: "failed no-release", sent: 1, note: "failed", end: keep.EndRelease},
 		{name: "failed", outcome: debrid.KeepFailed, want: "failed no-release", sent: 1, note: "failed", end: keep.EndRelease},
 		{name: "refused before it was sent", err: core.ErrReleaseRejected, want: "failed no-release", note: "refused", end: keep.EndRelease},
 		{name: "failed on the only account not long ago", setup: func(w *seasonShow) { w.exclude(hash, week) }, outcome: debrid.KeepReady, want: "failed no-release", note: "held", end: keep.EndAccount, until: week},
@@ -266,9 +268,13 @@ func (w *seasonShow) sendTo(ep int, hash string) keep.Job {
 // arrives has what j has sent finished, by the leader's reading.
 func (w *seasonShow) arrives(j keep.Job, hash string) keep.Job {
 	w.Helper()
+	return w.arrivesAt(j, hash, executionTime.Add(time.Hour))
+}
+
+func (w *seasonShow) arrivesAt(j keep.Job, hash string, at time.Time) keep.Job {
+	w.Helper()
 	ctx := w.Context()
 	w.account.Items = map[string][]debrid.KeepItem{hash: {{ID: "item", State: debrid.ObservedFinished}}}
-	at := executionTime.Add(time.Hour)
 	w.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return at, nil })
 	open := must(w.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
 	if len(open) != 1 {

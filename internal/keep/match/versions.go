@@ -74,28 +74,25 @@ func (p *pass) reviewVersion(ctx context.Context, t *core.Title, profile string)
 }
 
 // followsOther reports whether j waits for the add of another version that is still open:
-// its sources are asked nothing until that has ended, as they are not for its own. Of an
-// account that cannot be read nobody learns it, and then it goes on.
-func (p *pass) followsOther(ctx context.Context, j keep.Job) (bool, error) {
+// its sources are asked nothing until that has ended, as they are not for its own. The add
+// says so, and not the job's last note of the torrent: that can be an account's no. Of an
+// account that cannot be read nobody learns it, and then it goes on. So it does past what a
+// person refuses its title t since, by any ID that it was noted with.
+func (p *pass) followsOther(ctx context.Context, j keep.Job, t *core.Title) (bool, error) {
 	if !p.several || j.Outcome != keep.JobDownloading {
 		return false, nil
 	}
-	last := map[string]string{} // what was noted last of each torrent
-	for _, a := range j.Attempts {
-		last[a.Content] = a.Outcome
-	}
-	var pending []string
-	for hash, outcome := range last {
-		if hash != "" && outcome == "pending" {
-			pending = append(pending, hash)
-		}
-	}
-	open, err := p.Store.OpenAdds(ctx, pending)
+	known := slices.DeleteFunc(j.HadToDoWith(), func(hash string) bool {
+		return slices.ContainsFunc(j.Attempts, func(a keep.Attempt) bool {
+			return a.Content == hash && p.refuses(t, core.Release{ID: a.ReleaseID, Protocol: core.ProtocolTorrent, InfoHash: hash})
+		})
+	})
+	open, err := p.Store.OpenAdds(ctx, known)
 	if err != nil || len(open) == 0 || p.load(ctx, p.now) != nil {
 		return false, err
 	}
 	return slices.ContainsFunc(p.accounts, func(a debrid.KeepInventory) bool {
-		return !a.Left && slices.ContainsFunc(pending, func(hash string) bool { return slices.Contains(open[hash], a.Fingerprint) })
+		return !a.Left && slices.ContainsFunc(known, func(hash string) bool { return slices.Contains(open[hash], a.Fingerprint) })
 	}), nil
 }
 

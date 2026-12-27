@@ -113,10 +113,8 @@ func TestFinishedAddDecidesItself(t *testing.T) {
 					continue
 				}
 				for _, tc := range cases {
-					if tc.hidden && (kind == config.DebridTorBox || kind == config.DebridOffcloud) {
-						// TorBox learns the item of a queue entry from the listing,
-						// and Offcloud names an item's content only there.
-						continue
+					if tc.hidden && kind == config.DebridTorBox {
+						continue // it learns the item of a queue entry from the listing
 					}
 					t.Run(fmt.Sprintf("%s/picked %v/%s/%s", kind, picked, content, tc.name), func(t *testing.T) {
 						finishedAdd(t, kind, picked, content, tc.rows, tc.rival, tc.hidden)

@@ -587,6 +587,102 @@ func TestNZBUnderAnotherName(t *testing.T) {
 	}
 }
 
+// What a person refuses is not taken under another name either: once it is known what the
+// NZB holds, the job goes on with the next.
+func TestRefusedNZBUnderAnotherName(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, nil)
+	key, stored := n.put(nzbRow("a", 1080)), s.Usenet.Stored
+	s.Usenet.Stored = func(ctx context.Context, r core.Release) (vault.Key, error) {
+		if r.ID == "renamed" {
+			return key, nil
+		}
+		return stored(ctx, r)
+	}
+	s.Store.SetRepairs(keep.RepairEnv{Refused: func(title core.RatingKey, r core.Release, chosen time.Time) bool {
+		return title == j.TitleKey && r.ContentID == string(key) && chosen.IsZero()
+	}})
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		return []core.Release{nzbRow("renamed", 1080), nzbRow("b", 1080)}, nil
+	}
+	if j = follow(t, s, j); bound(t, s, j) != "b" || tried(j) != "renamed refused, b matched" {
+		t.Fatalf("bound to %q after %s", bound(t, s, j), tried(j))
+	}
+}
+
+// One that a person blocks after the search is not downloaded any more.
+func TestRefusedNZBIsNotFetched(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, nil)
+	offered, blocked := false, false
+	s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool {
+		offered = offered || r.ID == "a"
+		return r.ID == "a" && blocked
+	}})
+	s.Usenet.Playing = func() bool { // asked right before
+		blocked = offered
+		return false
+	}
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		return []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}, nil
+	}
+	if j = follow(t, s, j); bound(t, s, j) != "b" || tried(j) != "a refused, b matched" || !slices.Equal(n.fetched, []string{"b"}) {
+		t.Fatalf("bound to %q after %s, downloaded %v", bound(t, s, j), tried(j), n.fetched)
+	}
+}
+
+// The content of the copy that is refused is not taken again, though the block knows only
+// what that was called.
+func TestRefusedNZBThatNoBlockKnows(t *testing.T) {
+	s, j := execution(t)
+	n := usenet(t, &s, nil)
+	key, stored := n.put(nzbRow("a", 1080)), s.Usenet.Stored
+	s.Usenet.Stored = func(ctx context.Context, r core.Release) (vault.Key, error) {
+		if r.ID == "renamed" {
+			return key, nil
+		}
+		return stored(ctx, r)
+	}
+	h := must(s.Store.PutHold(t.Context(), keep.Hold{ReleaseID: "a", Protocol: core.ProtocolUsenet, ContentKey: string(key), Name: oldName}))
+	must(dbOf(s.Store).ExecContext(t.Context(), `UPDATE keep_bindings SET hold_id=?,release_id='a' WHERE keep_id=?`, h.ID, j.KeepID))
+	s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool { return r.Name == oldName }})
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		return []core.Release{nzbRow("renamed", 1080), nzbRow("b", 1080)}, nil
+	}
+	if j = follow(t, s, j); bound(t, s, j) != "b" || tried(j) != "renamed refused, b matched" {
+		t.Fatalf("bound to %q after %s", bound(t, s, j), tried(j))
+	}
+}
+
+// One that a person picked goes by the later word: when they picked it, not when it was
+// got.
+func TestRefusedNZBThatWasPicked(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		s, j := execution(t)
+		n := usenet(t, &s, nil)
+		n.put(nzbRow("a", 1080))
+		j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(nzbRow("a", 1080)).encode()
+		j = must(s.Store.UpdateJob(t.Context(), j))
+		blocked := j.CreatedAt.Add(-time.Minute)
+		if after {
+			blocked = j.CreatedAt.Add(time.Millisecond)
+		}
+		s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, _ core.Release, chosen time.Time) bool {
+			return chosen.IsZero() || blocked.After(chosen)
+		}})
+		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+			return []core.Release{nzbRow("a", 1080)}, nil
+		}
+		want := "a"
+		if after {
+			want = ""
+		}
+		if j = follow(t, s, j); bound(t, s, j) != want {
+			t.Errorf("blocked after the pick %v: bound to %q after %s", after, bound(t, s, j), tried(j))
+		}
+	}
+}
+
 // A job that nobody wants any more, or whose settings changed since its claim,
 // sends nothing.
 func TestNZBOfAnObsoleteJob(t *testing.T) {
@@ -1204,9 +1300,9 @@ func TestUnlistedPartIsNeverAccepted(t *testing.T) {
 	}
 }
 
-// Only what the account cannot do now lets a lesser NZB go: any other error of
-// an add is met again. An account that refuses the login is one that cannot be
-// read, and holds NZBs for an hour like the others.
+// An account that takes no add now lets a lesser NZB go, whether it is full or gives an
+// answer that says nothing. One that refuses the login is one that cannot be read, and
+// holds NZBs for an hour like the others.
 func TestAddErrorAndNZB(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1214,7 +1310,7 @@ func TestAddErrorAndNZB(t *testing.T) {
 		long bool // the title has waited for the account for an hour
 		goes bool
 	}{
-		{"any error", errors.New("connection reset"), false, false},
+		{"no answer", errors.New("connection reset"), false, true},
 		{"full", core.ErrDownloadLimit, false, true},
 		{"the login is refused", core.ErrDebridAuth, false, false},
 		{"the login is refused for long", core.ErrDebridAuth, true, true},

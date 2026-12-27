@@ -432,7 +432,7 @@ func (s *Store) endShowImport(ctx context.Context, r importRow) error {
 		if err := s.lockKeeps(ctx, off); err != nil {
 			return err
 		}
-		if _, err := s.lockAllOf(ctx, off); err != nil {
+		if _, err := s.lockTitles(ctx, off, titleLocks{}); err != nil {
 			return err
 		}
 	}

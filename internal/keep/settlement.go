@@ -62,8 +62,9 @@ type Settlement struct {
 	// counted, and says nothing of the release.
 	FullUntil time.Time
 	// No, with a rejected or failed add, is what its account said (NoDeclined,
-	// NoUncached, NoBlocked) while a full one was not asked. The torrent is left
-	// out on that account alone, and the release is not spent.
+	// NoUncached, NoBlocked, NoThere, NoTooLarge), at the add or in a later reading. It
+	// is about that account alone, and the release is not spent: the next step sees
+	// what the others can do for it.
 	No string
 	// Held: the account answered that it has the torrent already, under an
 	// item that is not the add's. Nothing was added; the release is passed
@@ -123,12 +124,13 @@ type Settled struct {
 	// Full: it is kept that the account has no room (Settlement.FullUntil). Room:
 	// one that had none has one download less.
 	Full, Room bool
-	// Charged: this settlement counted the send in the job's adds.
+	// Charged: this settlement counted the send, in the job's adds too unless the
+	// release is one of them already (Job.Counted).
 	Charged bool
 	// Bound: the item became the job's choice.
 	Bound bool
 	// EndedBy is what ended the add, where its attempt does not say it: the
-	// selection stop, or endUnproven.
+	// selection stop, endUnproven, or what its account said (Settlement.No).
 	EndedBy string
 	// Current: the job's settings and binding revisions are current.
 	Current bool
@@ -168,7 +170,6 @@ var errTwoItems = fmt.Errorf("keep: settlement evidence names two items: %w", Er
 // release deletes only a row that shows no sign of a send.
 const (
 	settleRowSQL     = `SELECT ` + dispatchColumns + ` FROM keep_dispatches WHERE dispatch_id=?`
-	settleBindingSQL = `SELECT COALESCE(hold_id,0),revision FROM keep_bindings WHERE keep_id=? AND title_key=?`
 	settleChargeSQL  = `UPDATE keep_dispatches SET charged=1 WHERE dispatch_id=? AND charged=0`
 	settleDeleteSQL  = `DELETE FROM keep_dispatches WHERE dispatch_id=?`
 	settleReleaseSQL = settleDeleteSQL + ` AND state=? AND item_id='' AND queue_id='' AND select_count=0 AND charged=0`
@@ -180,7 +181,7 @@ const (
 
 // SettleDispatch is the one way an open dispatch is settled and the only
 // place a dispatch is charged. In one transaction, with no provider call,
-// it locks the rows (titles, job, binding, then the publication's hold and
+// it locks the rows (titles, job, bindings, then the publication's hold and
 // route, the dispatch, the leadership; the database time after the last
 // wait, which every write then uses), refuses evidence naming two items,
 // decides from the locked row
@@ -233,10 +234,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if err != nil && !errors.Is(err, ErrNotFound) && !invalid {
 			return err
 		}
-		former, binding := int64(0), int64(-1)
+		former, binding := choice{}, int64(-1)
 		if j.ID != 0 && j.KeepID == k.ID {
-			err = tx.QueryRowContext(ctx, settleBindingSQL+lock, j.KeepID, j.TitleKey).Scan(&former, &binding)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if former, err = st.lockChoices(ctx, j.KeepID, j.TitleKey); err == nil {
+				binding = former.revision
+			} else if !errors.Is(err, ErrStale) { // there is none
 				return err
 			}
 		}
@@ -255,7 +257,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 					return err
 				}
 			}
-			held, err := s.lockContent(ctx, tx, former, core.ProtocolTorrent, d.ContentKey)
+			held, err := s.lockContent(ctx, tx, former.hold, core.ProtocolTorrent, d.ContentKey)
 			if err != nil {
 				return err
 			}
@@ -366,7 +368,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		// there: the account did not get the torrent done, by its own word or
 		// as it stood still. Any other end says nothing about the account.
-		no := closed && ended == "" && in.No != "" && (in.Receipt.Outcome == ReceiptRejected || in.Receipt.Outcome == ReceiptFailed)
+		no := closed && ended == "" && in.No != "" && (in.Receipt.Outcome == ReceiptRejected || outcome == attemptFailed && in.No != NoThere || outcome == attemptHeld && in.No == NoThere)
 		there := no || closed && (ended == attemptStalled || ended == "" && outcome == attemptFailed && failedThere(in))
 		if there {
 			// Without the step nothing keeps the torrent off that account, so
@@ -420,6 +422,10 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			out.EndedBy = why
 		} else if closed && outcome == "not-arrived" && in.Reading.Item == ItemAbsent && !in.Reading.Proven {
 			out.EndedBy = endUnproven
+		} else if no && there {
+			if out.EndedBy = in.No; in.No == NoThere {
+				out.EndedBy = NoDeclined
+			}
 		}
 		live := j.Status == JobRunning && ms(j.LeaseUntil) > ms(at)
 		if inline && (j.ID != by.Owner.ID || j.Revision != by.Owner.Revision || !live || j.OwnerNode != by.Node || !fresh) || !inline && j.Status == JobRunning {
@@ -446,21 +452,27 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		// A charge records the send; a close on a row charged before
 		// records only new information.
 		a := Attempt{ReleaseID: id, Outcome: outcome, Content: d.ContentKey}
-		if there {
-			a.Account = d.AccountFP
+		if there || outcome == unconfirmedMiss || outcome == unselectedMiss {
+			// Another one may have it after that (Job.Counted), and is waited for
+			// until then (Job.WaitsForOthers).
+			a.Account, a.Until = d.AccountFP, ms(at.Add(HeldFor))
 		}
 		if no = no && there; no {
 			// The word is one that an older server does not take for the end of
 			// the release either (Attempt.Account).
-			a.Outcome = attemptFailed
+			a.Outcome, a.No = attemptFailed, in.No
 		}
 		if a.Outcome == attemptHeld {
 			a.Until = ms(at.Add(HeldFor))
 		}
-		a.Spends = closed && a.Account == "" && (d.Charged || out.Charged)
+		counted := j.Counted(id, d.ContentKey, d.AccountFP)
+		a.Counted = d.Charged || out.Charged
+		if a.No == NoTooLarge && !d.sizeOfFile() {
+			a.Size = d.ReleaseSize
+		}
 		known, _ := lastAttempt(j.Attempts, id, d.ContentKey)
 		appended := j.ID != 0 && !invalid && !noRoom && (out.Charged || closes && (a.Outcome != known.Outcome || a.Account != known.Account))
-		if out.Charged {
+		if out.Charged && !counted {
 			j.Adds++
 		}
 		if appended {
@@ -489,7 +501,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			} else if in.Publication.Hold.VaultKey != "" && !described {
 				return ErrStale // a match needs its live descriptor
 			}
-			h, err := st.publishLocked(ctx, former, in.Publication.Hold, r, claimID, func(Hold) error { return nil })
+			h, err := st.publishLocked(ctx, former.hold, in.Publication.Hold, r, claimID, func(Hold) error { return nil })
 			if err != nil {
 				return err
 			}
@@ -512,6 +524,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			}
 			if err = changed(tx.ExecContext(ctx, settleDeleteSQL, d.ID)); err == nil {
 				switch {
+				case no && in.No == NoThere: // no other job heard it
 				case no:
 					err = st.exclude(ctx, d.AccountFP, d.ContentKey, in.No, at)
 				case there:

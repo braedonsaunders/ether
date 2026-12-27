@@ -100,7 +100,6 @@ func (p *pass) waitForRoom(j keep.Job, r runner.Result, w *walk, rel *core.Relea
 		until, why = again, &keep.ExcludedError{Until: again}
 	} else {
 		p.nameFull(&r, w)
-		r.Anew = j.CountsAnew()
 	}
 	r.Err = &core.SourceCooldownError{Until: until, Cause: why}
 	if j.Kind == keep.JobSeason || p.repairs || p.up != nil {
@@ -109,14 +108,16 @@ func (p *pass) waitForRoom(j keep.Job, r runner.Result, w *walk, rel *core.Relea
 	return r
 }
 
-// saidNo is what an account said no to an add that was sent, while a full one was
-// not asked (keep.Settlement.No); "" if that is about the content.
+// saidNo is what an account said no to an add that was sent, where that is about
+// the account alone (keep.Settlement.No); "" if it is about the content.
 func saidNo(err error) string {
 	switch debrid.KeepNoOf(err) {
 	case debrid.KeepNoBlocked:
 		return keep.NoBlocked
 	case debrid.KeepNoDeclined:
 		return keep.NoDeclined
+	case debrid.KeepNoTooLarge:
+		return keep.NoTooLarge
 	case debrid.KeepNoUncached:
 		return keep.NoUncached
 	}

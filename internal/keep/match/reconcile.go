@@ -48,6 +48,9 @@ var unnamed = debrid.IsKeepUnnamed
 type ReconcileSources struct {
 	ResumeStop func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) string
 	Download   func() bool
+	// Takers are the credentials of the accounts that Keep's adds can go to
+	// (debrid.Service.KeepTakers). Without it there is one.
+	Takers     func() []string
 	Content    func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) // the vault's (Content)
 	Configured func(providerID, kind, credentialFP string) bool
 	Observe    func(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) debrid.Observation
@@ -195,6 +198,10 @@ func (s ReconcileSources) Pass() func(context.Context, keep.Dispatch) (keep.Sett
 		ev := a.Evidence(ctx, d)
 		in := Reduce(d, ev)
 		in.CachedOnly = s.Download != nil && !s.Download()
+		if in.Claim.Held && in.No == "" && d.Purpose != debrid.KeepPurposeRestore && s.Takers != nil &&
+			slices.ContainsFunc(s.Takers(), func(fp string) bool { return fp != d.CredentialFP }) {
+			in.No = keep.NoThere // as at the add's own answer (saidNo): another account may take it
+		}
 		if in.Reading.Item == keep.ItemSelect && d.ProviderKind == config.DebridRealDebrid && ev.ClaimFound && s.ResumeStop != nil {
 			known := ev.Content
 			known.Private = known.Private || d.Private
@@ -316,6 +323,9 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	case f.at.IsZero():
 	case f.verdict == present:
 		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: f.item, ItemID: f.id, QueueID: f.queue, Motion: f.motion}
+		if f.tooLarge && f.item == keep.ItemFailed {
+			in.No = keep.NoTooLarge // as at the add's own answer (saidNo)
+		}
 	case f.verdict == missing:
 		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: keep.ItemAbsent, Proven: f.proven}
 	case f.verdict == unseen:
@@ -343,6 +353,7 @@ type found struct {
 	motion    keep.Motion // of an item in transfer, asked for by its id
 	stranger  bool        // another add's item (keep.Dispatch.Owns)
 	blocked   bool        // a row of a state Ether does not know carries the hash
+	tooLarge  bool        // it failed because the account takes none so large
 	// skip: a readNeeded whose recorded id now names other content; the
 	// reading decides without that id's row.
 	skip bool
@@ -412,16 +423,16 @@ func byID(d keep.Dispatch, ev Evidence) found {
 	kind, id := recorded(d)
 	l := ev.Lookup
 	switch {
-	case l.Answer == debrid.KeepPresent && l.Hash != "" && !sameHash(l.Hash, d):
+	case l.Answer == debrid.KeepPresent && !l.Names(d.ContentKey):
 		return found{verdict: readNeeded, skip: true}
 	case l.Answer == debrid.KeepUnsupported, l.Answer == debrid.KeepUnknown && unnamed(l.Err):
 		return found{verdict: readNeeded}
 	case l.Answer == debrid.KeepGone && kind == debrid.ObservedTorrent:
 		return found{verdict: missing, at: ev.LookupAt}
-	case l.Answer != debrid.KeepPresent || !sameHash(l.Hash, d):
+	case l.Answer != debrid.KeepPresent:
 		return found{}
 	}
-	f := row(debrid.ObservedItem{Kind: kind, ID: id, Hash: l.Hash, State: l.State})
+	f := row(debrid.ObservedItem{Kind: kind, ID: id, Hash: d.ContentKey, State: l.State})
 	if f.verdict == present {
 		f.at = ev.LookupAt
 	}
@@ -454,7 +465,7 @@ func row(r debrid.ObservedItem) found {
 	case debrid.ObservedFailed:
 		f.item = keep.ItemFailed
 	case debrid.ObservedTooLarge:
-		f.item = keep.ItemUnusable // that refuses the torrent
+		f.item, f.tooLarge = keep.ItemFailed, true
 	case debrid.ObservedTransfer:
 		f.item = keep.ItemTransfer
 	case debrid.ObservedAwaitSelection:

@@ -25,11 +25,11 @@ func TestKeepPaceTable(t *testing.T) {
 		want     keepPace
 		measured bool
 	}{
-		{config.DebridRealDebrid, true, keepPace{perMinute: 24, spaced: true}, true},
+		{config.DebridRealDebrid, true, keepPace{perMinute: 24, own: true, spaced: true}, true},
 		{config.DebridRealDebrid, false, keepPace{}, true}, // Play's add ledger: 20 s apart
 		{config.DebridTorBox, false, keepPace{perMinute: 80, uncachedShare: 30, uncachedTotal: 60}, true},
 		{config.DebridOffcloud, false, keepPace{perMinute: 125}, true},
-		{config.DebridAllDebrid, false, keepPace{}, true}, // Play's pacing; 15 of 30 active
+		{config.DebridAllDebrid, false, keepPace{perMinute: 30, own: true}, true}, // and 15 of 30 active
 		{config.DebridDebridLink, false, keepPace{}, false},
 		{config.DebridPremiumize, false, keepPace{}, false},
 		{config.DebridDebridge, false, keepPace{}, false},
@@ -65,6 +65,7 @@ func TestKeepAllowanceWindows(t *testing.T) {
 	}{
 		{config.DebridTorBox, false, 80, 0},
 		{config.DebridOffcloud, false, 125, 0},
+		{config.DebridAllDebrid, false, 30, 0},
 		// The owner's spacing of 1 s: the 24 a minute binds before it.
 		{config.DebridRealDebrid, true, 24, time.Second},
 	} {
@@ -252,6 +253,64 @@ func TestKeepAllDebridActiveShare(t *testing.T) {
 				t.Fatalf("Play with %d downloading: %v, sent %d", downloading, err, f.adds.Load()-adds)
 			}
 		})
+	}
+}
+
+// AllDebrid: Keep's adds and its readings have windows of their own, 30 and 200
+// a minute. Thirty whole adds go out in one minute, the next waits until the
+// first is a minute old, and Play has all of its own afterwards.
+func TestKeepAllDebridOwnWindows(t *testing.T) {
+	f := newLifecycle(t, config.DebridAllDebrid, "ready")
+	s := keepAll(f.service(store.OpenTest(t), nil))
+	p := s.active()[0].api
+	start := f.clock.now()
+	add := func(n int) (KeepReceipt, error) {
+		hash := keepHash(n)
+		f.hash.Store(hash)
+		return s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: "Film"}, Download: true}))
+	}
+	for i := range 30 {
+		if r, err := add(i); err != nil || !r.Sent {
+			t.Fatalf("add %d: %+v, %v", i+1, r, err)
+		}
+		f.clock.add(time.Second)
+	}
+	if r, err := add(30); r.Sent || !errors.Is(err, errKeepPaced) || !core.SourceRetryAt(err).Equal(start.Add(time.Minute)) {
+		t.Fatalf("the 31st: %+v, %v", r, err)
+	}
+	if len(p.adds) != 0 || len(p.other) != 0 {
+		t.Errorf("in Play's windows: %d adds, %d reads", len(p.adds), len(p.other))
+	}
+	played := core.WithDebridPlaybackDeadline(core.WithExplicitPlay(t.Context()), f.clock.now())
+	for range 12 {
+		_, release, err := p.reserve(played, true)
+		if err != nil {
+			t.Fatalf("Play: %v", err)
+		}
+		release()
+	}
+	reads := len(p.keepReads)
+	for ; ; reads++ {
+		_, release, err := p.reserve(core.WithKeptBackground(t.Context()), false)
+		if err != nil {
+			if until := core.SourceRetryAt(err); !until.Equal(p.keepReads[0].Add(time.Minute)) {
+				t.Errorf("a reading: %v", err)
+			}
+			break
+		}
+		release()
+	}
+	if reads != 200 {
+		t.Errorf("%d readings of Keep's in a minute", reads)
+	}
+	if _, release, err := p.reserve(played, false); err != nil {
+		t.Errorf("Play's reading: %v", err)
+	} else {
+		release()
+	}
+	f.clock.add(time.Minute)
+	if r, err := add(30); err != nil || !r.Sent {
+		t.Errorf("a minute later: %+v, %v", r, err)
 	}
 }
 
@@ -444,12 +503,12 @@ func TestKeepRealDebridLedgers(t *testing.T) {
 }
 
 // Shared per-minute add windows (Real-Debrid without a hint; the generic
-// window of AllDebrid, Debrid-Link and Torrin) model the provider's own
+// window of Debrid-Link and Torrin) model the provider's own
 // rate, so Keep's adds count in them. Keep may fill at most half of one
 // (its background share is a third: 4 of 12); Play then sends its burst
 // of the other half at once, as it would without Keep.
 func TestKeepShareOfSharedWindows(t *testing.T) {
-	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridDebridLink, config.DebridTorrin} {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridDebridLink, config.DebridTorrin} {
 		t.Run(kind, func(t *testing.T) {
 			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			p := &accountPacer{kind: kind, now: func() time.Time { return now }}

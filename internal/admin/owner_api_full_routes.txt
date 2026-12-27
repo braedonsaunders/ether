@@ -339,6 +339,10 @@ POST /api/kept/{key}/pick
 DELETE /api/kept/{key}/pick
 POST /api/kept/confirm-loss
 GET /api/kept/profiles
+GET /api/kept/searches
+POST /api/kept/searches
+DELETE /api/kept/searches
+POST /api/kept/searches/preview
 GET /api/kept-lists
 PUT /api/kept-lists
 PUT /api/kept-lists/asks

@@ -218,7 +218,7 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 	}
 	auto := &automaticStart{missing: missing, seen: seen}
 	id := rand.Text()
-	_, reserved, err := s.Store.startSeason(ctx, season, id, nil, numbers, auto)
+	_, reserved, err := s.Store.startSeason(ctx, season, id, nil, numbers, auto, nil)
 	if err != nil || !reserved {
 		out := SeasonSearch{NotBefore: auto.notBefore}
 		for _, m := range missing {
@@ -227,12 +227,12 @@ func (s Service) SearchSeasonAuto(ctx context.Context, show core.RatingKey, numb
 		return out, err
 	}
 	out := SeasonSearch{Started: true}
-	episodes, _ := s.rankedEpisodes(ctx, season, nil, slices.Concat(auto.chosen, auto.beside))
+	episodes, late := s.rankedEpisodes(ctx, season, nil, slices.Concat(auto.chosen, auto.beside))
 	if !slices.ContainsFunc(episodes, auto.due) { // none that it would be counted for
 		err = s.Store.finishSeason(ctx, season, id, seasonEnd{auto: auto})
 	} else {
 		var end seasonEnd
-		end, _, err = s.runSeason(ctx, season, id, episodes, nil, auto)
+		end, _, err = s.runSeason(ctx, season, id, seasonEnd{auto: auto, episodes: episodes, late: late})
 		if out.Why = end.answers.Refusals(); end.noSource() {
 			out.Why = []string{UnaskedNoSource}
 		}
@@ -258,6 +258,8 @@ type automaticStart struct {
 	missing   []MissingEpisode
 	chosen    []seasonEpisode // those due, which it is counted for
 	beside    []seasonEpisode // the season's others without a copy: ranked too
+	several   bool            // some of the season's episodes are kept in several versions
+	others    []int64         // then those without a copy that nobody is asked for: their lists stay
 	notBefore time.Time       // of a start that was refused, or a search that could ask nobody
 	seen      int64
 	outcome   string // of the search, once its end is stored
@@ -278,6 +280,7 @@ type seasonStarts struct {
 	state              string
 	automatic          bool // the last search was one in the background
 	started, forPerson int64
+	choices            bool // its list has a release to choose
 }
 
 // runs reports whether the last search still does. One of a server that
@@ -307,14 +310,38 @@ func (q seasonStarts) free(now time.Time) (until time.Time) {
 	return until
 }
 
+// listStart is what keeps a search of the season for a list of titles from starting: a
+// person's one, until notBefore, or answered if that has just told what there is.
+type listStart struct {
+	notBefore time.Time
+	answered  bool
+}
+
+// forList is what the season's searches are to one for a list. Such a one, or one in the
+// background, that has begun and not ended was cut off: both are the leader's. A person's
+// one that found nothing, as when no source answered, leaves nothing to choose from.
+func (q seasonStarts) forList(now time.Time) (l listStart) {
+	if q.automatic {
+		q.state = ""
+	}
+	if !q.choices {
+		q.forPerson = 0
+	}
+	l.notBefore = q.free(now)
+	age := now.Sub(fromMS(q.started))
+	l.answered = !q.automatic && q.choices && q.state == SeasonDone && age >= 0 && age < seasonRest
+	return l
+}
+
 // seasonStarts reads the season's row; empty before its first search or before
 // the step.
 func (s *Store) seasonStarts(ctx context.Context, season seasonKey) (q seasonStarts, err error) {
 	if ok, err := s.applied(ctx, "keep", seasonAutoStep); err != nil || !ok {
 		return q, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT state,automatic,started_at,person_listed_at FROM keep_season_searches WHERE show_key=? AND season=?`,
-		season.show, season.season).Scan(&q.state, &q.automatic, &q.started, &q.forPerson)
+	err = s.db.QueryRowContext(ctx, `SELECT state,automatic,started_at,person_listed_at,
+ EXISTS(SELECT 1 FROM keep_season_candidates c WHERE c.show_key=s.show_key AND c.season=s.season AND c.choices NOT IN ('','null','[]')) FROM keep_season_searches s WHERE show_key=? AND season=?`,
+		season.show, season.season).Scan(&q.state, &q.automatic, &q.started, &q.forPerson, &q.choices)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -409,8 +436,20 @@ func (s *Store) chooseDue(ctx context.Context, season seasonKey, auto *automatic
 	}
 	auto.notBefore = time.Time{}
 	slices.SortStableFunc(auto.chosen, func(a, b seasonEpisode) int { return due[a.keep.ID].Compare(due[b.keep.ID]) })
+	auto.several = slices.ContainsFunc(kept, func(e seasonEpisode) bool { return e.keep.Slot != AutoSlot })
+	rest, err := s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool {
+		asks := auto.asks(e.keep.Profile)
+		return auto.due(e) || asks && !e.served || !asks && !auto.several
+	}))
 	// No source is asked for one beside them that is not asked for these too.
-	auto.beside, err = s.withoutCopy(ctx, slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return auto.due(e) || !e.served || !auto.asks(e.keep.Profile) }))
+	auto.beside, auto.others = nil, nil
+	for _, e := range rest {
+		if auto.asks(e.keep.Profile) {
+			auto.beside = append(auto.beside, e)
+		} else {
+			auto.others = append(auto.others, e.keep.ID)
+		}
+	}
 	return true, err
 }
 

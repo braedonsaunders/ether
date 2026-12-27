@@ -50,6 +50,10 @@ type Seasons struct {
 	// otherwise than their keys do. The numbers in a pack's name leave none out then.
 	OtherNumbers func(ctx context.Context, show core.RatingKey) (bool, error)
 
+	// One, when set, has the titles that miss their copy looked for at one source
+	// (walkone.go).
+	One *AtOne
+
 	source bool // SourceAdded
 	hints  seasonHints
 
@@ -96,11 +100,15 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		return false, 0, err
 	}
 	var some bool
+	lists, err := t.One.any(ctx)
+	if err != nil {
+		return false, 0, err
+	}
 	q := `SELECT EXISTS(SELECT 1 FROM keep_seasons)`
 	if t.BindBetter != nil {
 		q += ` OR EXISTS(` + copyShowsSQL + `)`
 	}
-	if err := s.db.QueryRowContext(ctx, q, copyShowsArgs[:3*store.BoolInt(t.BindBetter != nil)]...).Scan(&some); err != nil || !some && t.feeds() == nil {
+	if err := s.db.QueryRowContext(ctx, q, copyShowsArgs[:3*store.BoolInt(t.BindBetter != nil)]...).Scan(&some); err != nil || !some && !lists && t.feeds() == nil {
 		return false, 0, err
 	}
 	now, err := s.DatabaseTime(ctx)
@@ -160,6 +168,13 @@ func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err e
 		did, at, err := t.betterByPacks(ctx, now)
 		if did || err != nil {
 			return did, 0, errors.Join(err, unheard)
+		}
+		next = earliest(next, at)
+	}
+	if lists && !t.leaving && (season == nil || season.season == aCopy) {
+		did, at, err := t.atOne(ctx, now)
+		if did || err != nil {
+			return did, max(0, at.Sub(now)), errors.Join(err, unheard)
 		}
 		next = earliest(next, at)
 	}
@@ -267,7 +282,7 @@ func (t *Seasons) choose(ctx context.Context, now time.Time) (season *seasonKey,
 	}
 	var room time.Time // when an account has some again, zero for now
 	var tries bool     // an add for a title that misses its copy is being tried
-	if t.feeds() != nil && (len(t.hints.due) > 0 || len(t.hints.tries) > 0) {
+	if (t.feeds() != nil || t.One.found()) && (len(t.hints.due) > 0 || len(t.hints.tries) > 0) {
 		// A hint can only put a season in line for a lead, or have a job try an add.
 		// While there is no room it stays, and is taken once there is, whatever
 		// makes it.
@@ -600,11 +615,12 @@ func (s *Store) stillMissing(ctx context.Context, f seasonFacts, keeps []int64) 
 func (s *Store) startLead(ctx context.Context, show int64, st seasonState, step seasonMove) error {
 	err := s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
 		in := s.WithTx(tx)
-		j, err := in.startSeasonJob(ctx, tx, show, step.episode, step.pick)
+		at, err := in.DatabaseTime(ctx)
 		if err != nil {
 			return err
 		}
-		at, err := in.DatabaseTime(ctx)
+		step.pick.No = st.noes(step.content, at)
+		j, err := in.startSeasonJob(ctx, tx, show, step.episode, step.pick)
 		if err != nil {
 			return err
 		}

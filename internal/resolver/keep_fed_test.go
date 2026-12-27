@@ -132,6 +132,28 @@ func TestRankFedForKeep(t *testing.T) {
 	}
 }
 
+// A strict pin that a person blocks chooses nothing: what the feeds have besides is taken.
+func TestRankFedPastABlockedPin(t *testing.T) {
+	first := lanternEpisode(2, 1)
+	pinned, other := lanternRow("pinned", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-PIN", 2000), lanternRow("other", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000)
+	s := New(&fakeIndexer{}, nil, store.OpenTest(t), testCfg(), Options{})
+	defer s.Close()
+	if _, err := s.Pin(t.Context(), first.Key, "", pinned, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, blocked := range []bool{false, true} {
+		if blocked {
+			if err := s.setTitleBlock(t.Context(), first, pinned.ID, pinned.Name, true, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := s.RankFedForKeep(t.Context(), asked("1080p", first), []core.Release{other}, never)
+		if len(got) != 1 || got[0].Err != nil || got[0].Strict == blocked || (len(got[0].Eligible) == 1) != blocked {
+			t.Errorf("the pin is blocked %v: %+v", blocked, got)
+		}
+	}
+}
+
 // What cannot be ranked without a request is not known. It is not nothing.
 func TestRankFedForKeepNotKnown(t *testing.T) {
 	row := lanternRow("one", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000)
@@ -289,6 +311,7 @@ func TestFedRowsAreJudgedAsSearched(t *testing.T) {
 			if err != nil || len(want) != 1 || want[0].Err != nil {
 				t.Fatalf("%+v, %v", want, err)
 			}
+			want[0].Answers = nil // only a search says that
 			s, idx := with()
 			got := s.RankFedForKeep(t.Context(), asked("1080p", title), c.rows, never)
 			if !reflect.DeepEqual(got, want) {

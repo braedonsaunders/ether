@@ -209,10 +209,10 @@ func TestKeepUsenet(t *testing.T) {
 				}
 				a.keepMirror.MarkAll()
 				for limit := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-					if h, ok := a.keptCopy(title.Key); ok && h.FilePath == next+".mkv" && len(h.Routes) == 1 && h.Routes[0].CredentialFP == a.fetcher.ProviderSet() {
+					if of := a.keptCopies(title.Key, nil); len(of) == 1 && of[0].FilePath == next+".mkv" && len(of[0].Routes) == 1 && of[0].Routes[0].CredentialFP == a.fetcher.ProviderSet() {
 						break
 					} else if time.Now().After(limit) {
-						t.Fatalf("play %d: not in the record: %+v, %+v", i+1, h, row())
+						t.Fatalf("play %d: not in the record: %+v, %+v", i+1, of, row())
 					}
 				}
 				res, err := a.resolver.Resolve(core.WithExplicitPlay(ctx), core.ResolveRequest{Title: &title, Client: core.ClientCaps{Product: "Plex Web", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac", "eac3", "ac3"}, Containers: []string{"mkv", "mp4"}, MaxHeight: 2160}})
@@ -457,7 +457,7 @@ func waitKept(t *testing.T, a *App, key core.RatingKey) {
 	t.Helper()
 	reloads, since := uint64(0), time.Now()
 	for limit := since.Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		_, ok := a.keptCopy(key)
+		ok := len(a.keptCopies(key, nil)) > 0
 		switch now := a.keepMirror.Status(); {
 		case time.Now().After(limit):
 			t.Fatal("not in the record")

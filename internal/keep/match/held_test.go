@@ -195,7 +195,6 @@ func TestDueEpisodeTakesTheHeldPack(t *testing.T) {
 		{name: "being removed", setup: func(w *packShow) {
 			w.RemovalStarted = func(context.Context, string, string, string) (bool, error) { return true, nil }
 		}, asked: 1},
-		{name: "named only in the account's list", setup: func(w *packShow) { w.account.Kind = config.DebridOffcloud }},
 		{name: "a hand pick", job: func(j *keep.Job) {
 			r := pack
 			r.ID, r.InfoHash = "picked", rankedHash(4)

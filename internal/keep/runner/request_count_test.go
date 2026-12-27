@@ -151,6 +151,14 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 	if n, err := strconv.Atoi(strings.TrimPrefix(path, "/torrents/info/")); err == nil {
 		id = n
 	}
+	if n, err := strconv.Atoi(strings.TrimPrefix(path, "/cloud/explore/")); err == nil {
+		id = n
+	}
+	if path == "/cloud/status" {
+		var of struct{ RequestID string }
+		_ = json.Unmarshal([]byte(sent), &of)
+		id, _ = strconv.Atoi(of.RequestID)
+	}
 	lists := path == "/torrents" || path == "/cloud/history" || path == "/v4.1/magnet/status" && id == 0 || path == "/torrents/mylist" && id == 0
 	switch {
 	case body != "":
@@ -164,7 +172,8 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 	case id >= 1000 && id-1000 < len(a.rows) && a.rows[id-1000] == "": // removed
 		code, class, body = 404, "item", map[string]string{config.DebridRealDebrid: `{"error":"unknown_ressource","error_code":7}`,
 			config.DebridAllDebrid: `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"Magnet ID is invalid"}}`,
-			config.DebridTorBox:    `{"success":false,"error":"ITEM_NOT_FOUND","data":null}`}[a.kind]
+			config.DebridTorBox:    `{"success":false,"error":"ITEM_NOT_FOUND","data":null}`,
+			config.DebridOffcloud:  `{"error":"Transfer not found"}`}[a.kind]
 		if a.kind == config.DebridAllDebrid {
 			code = 200
 		}
@@ -180,7 +189,7 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 	case path == "/torrents/createtorrent":
 		class, body = "add", fmt.Sprintf(`{"success":true,"data":{"torrent_id":%d}}`, a.add(hash))
 	case path == "/cloud":
-		class, body = "add", fmt.Sprintf(`{"requestId":"%d"}`, a.add(hash))
+		class, body = "add", fmt.Sprintf(`{"requestId":"%d","originalLink":"magnet:?xt=urn:btih:%s"}`, a.add(hash), hash)
 	case path == "/torrents":
 		there := 0
 		for _, hash := range a.rows {

@@ -394,9 +394,19 @@ func (c *Client) keepShareRefusal(ctx context.Context, kind string, snap budgetS
 		total = 0
 	}
 	if _, whole := requestCeilings(kind, limit, total, 0).exhausted(snap.local); whole {
-		return err
+		return c.dayRefusal(ctx, err)
 	}
 	if used, cap := snap.serviceBudget(kind); !cfg.UnlimitedDailyLimit && cap > 0 && used >= cap {
+		return c.dayRefusal(ctx, err)
+	}
+	return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: nextBudgetDay(c.now()), Err: err}
+}
+
+// dayRefusal is err, the refusal of a request because the day of the indexer is used up,
+// whoever used it. For a list of titles that is as if Keep's share of it was: it waits for
+// the next day, as often as it takes.
+func (c *Client) dayRefusal(ctx context.Context, err error) error {
+	if !core.ListSearch(ctx) {
 		return err
 	}
 	return &core.KeepShareError{Kind: core.KeepCoverageIndexerShare, Until: nextBudgetDay(c.now()), Err: err}
@@ -559,15 +569,15 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 	var refusedBound budgetCeiling
 	var refusedUsed int
 	check := func(snap budgetSnapshot) error {
-		if daily := lowerLimit(cfg.DailyLimit, snap.apiMax); core.FewRequests(ctx) && kind == "hit" && !cfg.UnlimitedDailyLimit && daily > 0 && daily/4 == 0 {
+		if daily := lowerLimit(cfg.DailyLimit, snap.apiMax); (core.FewRequests(ctx) || core.ListSearch(ctx)) && kind == "hit" && !cfg.UnlimitedDailyLimit && daily > 0 && core.KeepShare(ctx, daily/2) == 0 {
 			// Its share is nothing on any day.
 			return &core.KeepPolicyError{Kind: core.KeepCoverageSourceLimit, Err: budgetError()}
 		}
 		refused := func(b budgetSnapshot) (budgetCeiling, int, bool) {
 			if keepGrab != nil || kind == "hit" && keepFlight(ctx) {
 				if used, share, limited := keepHalf(cfg, b, kind); limited {
-					if kind == "hit" && core.FewRequests(ctx) {
-						share /= 2 // a quarter, of all Keep has used
+					if kind == "hit" || !core.FewRequests(ctx) { // few requests are searches
+						share = core.KeepShare(ctx, share)
 					}
 					if used >= share {
 						return budgetCeiling{metric: ceilings[0].metric, limit: share}, used, true

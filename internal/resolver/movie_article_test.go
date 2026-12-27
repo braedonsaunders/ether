@@ -262,11 +262,11 @@ func TestKeptCopyIsNotJudgedByItsNameAgain(t *testing.T) {
 	the, beast := beastFilm(1, "The Beast", 2023), beastFilm(2, "Beast", 2022)
 	r := lanternRow("r", "Beast.2022.1080p.BluRay.x264-GRP", 8000)
 	kept := ""
-	s := beasts(t, Options{KeptContent: func(k core.RatingKey) string {
+	s := beasts(t, Options{KeptContents: func(k core.RatingKey) []string {
 		if k != the.Key {
-			return ""
+			return nil
 		}
-		return kept
+		return []string{kept}
 	}}, the, beast)
 	take := func(want int, what string) {
 		t.Helper()
@@ -295,7 +295,7 @@ func TestKeptCopyIsNotJudgedByItsNameAgain(t *testing.T) {
 func TestFeedVerdictIgnoresOwnCopies(t *testing.T) {
 	the, beast := beastFilm(1, "The Beast", 2023), beastFilm(2, "Beast", 2022)
 	r := lanternRow("r", "Beast.2022.1080p.BluRay.x264-GRP", 8000)
-	s := beasts(t, Options{KeptContent: func(core.RatingKey) string { return r.InfoHash }}, the, beast)
+	s := beasts(t, Options{KeptContents: func(core.RatingKey) []string { return []string{r.InfoHash} }}, the, beast)
 	if _, err := s.PinWithFallback(t.Context(), the.Key, "", r, "", true); err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ func TestKeptNZBIsNotJudgedByItsNameAgain(t *testing.T) {
 	r := lanternRow("r", "Beast.2022.1080p.BluRay.x264-GRP", 8000)
 	r.Protocol, r.InfoHash, r.MagnetURL, r.ContentID = core.ProtocolUsenet, "", "", "nzb:beast"
 	kept := ""
-	s := beasts(t, Options{KeptContent: func(core.RatingKey) string { return kept }}, the, beast)
+	s := beasts(t, Options{KeptContents: func(core.RatingKey) []string { return []string{kept} }}, the, beast)
 	allowed := func(want bool, what string) {
 		t.Helper()
 		if got := s.RememberedReleaseAllowed(t.Context(), the, r); got != want {

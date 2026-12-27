@@ -607,3 +607,28 @@ func TestKeepSaysCached(t *testing.T) {
 		}
 	}
 }
+
+// A service that names neither its places nor what is taken is not waited for: nobody could
+// see that one is free. Once it refuses an add for want of a place it is, like any other.
+func TestKeepWhereNobodyNamesPlaces(t *testing.T) {
+	f := newLifecycle(t, config.DebridOffcloud, "ready")
+	s := keepAll(f.service(store.OpenTest(t), nil))
+	for n := range 3 {
+		if at := s.KeepPlaceAt(t.Context(), "account"); !at.IsZero() {
+			t.Errorf("before add %d: not before %s", n+1, at)
+		}
+		f.hash.Store(keepHash(n + 1))
+		if _, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(n + 1), Name: "Film"}, Download: true, Unattended: true})); err != nil {
+			t.Errorf("add %d: %v", n+1, err)
+		}
+	}
+	k := s.active()[0].keepKnown()
+	k.mu.Lock()
+	k.noneFor(f.clock.now())
+	k.mu.Unlock()
+	f.hash.Store(keepHash(9))
+	_, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: keepHash(9), Name: "Film"}, Download: true, Unattended: true}))
+	if !errors.Is(err, ErrKeepNoPlace) || !s.KeepPlaceAt(t.Context(), "account").Equal(core.SourceRetryAt(err)) {
+		t.Errorf("after one it had no place for: %v", err)
+	}
+}

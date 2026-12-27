@@ -163,7 +163,7 @@ func calendarWord(state State, idle bool) (word CalendarWord, known bool) {
 			return CalendarComing, true
 		case LookingAnother, Downloading, Waiting, Unconfirmed:
 			return CalendarComing, true
-		case NoRelease, AddsOff:
+		case NoRelease, AddsOff, Refused:
 			return CalendarMissing, true
 		case NotReleased:
 			return CalendarUnreleased, true
@@ -281,6 +281,10 @@ func (s *Store) calendarWords(ctx context.Context, out map[core.RatingKey]Calend
 		k := calendarKeep(c, sh, parts, byKey[c.Key], byID[c.who(sh).id()])
 		switch own := k != nil && Listed(k.Reasons) && !k.Left; {
 		case k != nil && (own || wanted):
+			if slices.ContainsFunc(k.Rows, TitleRow.Plays) { // one is enough
+				out[c.Key] = CalendarHere
+				continue
+			}
 			row := k.Lead()
 			if word, _ := calendarWord(row.State, sh.idle(own, row, r.season)); word != "" {
 				out[c.Key] = word

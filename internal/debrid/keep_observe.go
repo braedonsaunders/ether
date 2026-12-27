@@ -57,7 +57,7 @@ const (
 	ObservedFinished
 	ObservedFailed
 	// ObservedTooLarge: it failed because the torrent is larger than the account
-	// takes. That is a refusal of the torrent.
+	// takes. That is this account's no, not one of the torrent.
 	ObservedTooLarge
 )
 
@@ -103,8 +103,9 @@ type Observation struct {
 	// identified and admitted. Only then may a queue entry's absence suggest
 	// a promotion. Always false when Coverage is Failed.
 	QueueRead bool
-	// byID: the listing was read whole and is too long to prove an absence
-	// alone, so a missing item is asked for by its id (AllDebrid).
+	// byID: the listing was read whole and does not prove an absence alone, so
+	// a missing item is asked for by its id: a long one of AllDebrid's, and
+	// Offcloud's history.
 	byID          bool
 	lookupMissing func(context.Context, string) KeepLookup
 	copyFacts     func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error)
@@ -199,7 +200,8 @@ func (o Observation) Over() bool { return !o.deadline.IsZero() && !time.Now().Be
 
 // MissingLookup returns an exact torrent check only for a scheduled
 // reading with a complete walk that cannot prove loss alone: TorBox's queue
-// and torrents, and an AllDebrid list above adListAlone rows.
+// and torrents, an AllDebrid list above adListAlone rows, and Offcloud's
+// history.
 func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
 	if !o.QueueRead && !o.byID || !o.Whole() {
 		return nil
@@ -229,7 +231,9 @@ func (o Observation) CompleteForBackup(copied int) bool {
 // download, a torrent with only a v2 hash) is not in Rows and hides none; a
 // row whose kind or hash cannot be read does. The listing need not be
 // stable enough to prove a loss, but a rolling history never says what is
-// missing.
+// missing. Of AllDebrid's list above adListAlone rows it is not certain: it can
+// leave rows out without saying so. At worst a restore adds a torrent that the
+// account has already.
 func (o Observation) CompleteForRestore() bool {
 	policy := keepPolicies[o.Kind]
 	return policy.lists && !policy.history && o.CanShowPresence() && o.Coverage == CoverageComplete && o.Err == nil
@@ -254,9 +258,14 @@ type keepPolicy struct {
 	settles bool
 	// saysCached: the service answers whether it holds a torrent cached, without an add.
 	saysCached bool
-	// unnamed: the answer to an item's id does not name its hash. Only the
-	// list does.
-	unnamed bool
+	// places: whether anybody can know that a download place is free there.
+	places keepPlaces
+	// starts: an add of what is not cached there downloads it, by itself
+	// (AllDebrid) or by the file selection it needs (Real-Debrid). TorBox can
+	// be told to add only what is cached, and Offcloud is asked before the add.
+	starts bool
+	// opens: Play opens the recorded file of a recorded item (OpenHeld).
+	opens bool
 	// partial: its listing never shows all of what it has, or not by the names that
 	// torrents have there.
 	partial bool
@@ -264,23 +273,35 @@ type keepPolicy struct {
 	history bool
 }
 
+// keepPlaces is what a service says of its download places (keep_place.go). A kind that takes
+// Keep's adds has to have one of these (keepGap).
+type keepPlaces int
+
+const (
+	placesCounted keepPlaces = iota + 1 // keepCounted counts its downloads
+	placesUntold                        // it names neither how many there are nor how many are taken
+)
+
 var keepPolicies = map[string]keepPolicy{
-	config.DebridRealDebrid: {lists: true, absence: true, gone: true, adds: true},
-	config.DebridAllDebrid:  {lists: true, absence: true, gone: true, adds: true, settles: true},
+	config.DebridRealDebrid: {lists: true, absence: true, gone: true, adds: true, places: placesCounted, starts: true, opens: true},
+	config.DebridAllDebrid:  {lists: true, absence: true, gone: true, adds: true, settles: true, places: placesCounted, starts: true, opens: true},
 	// Presence only until their walks are shown stable.
-	config.DebridTorrin: {lists: true, gone: true, partial: true},
-	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true, saysCached: true},
+	config.DebridTorrin: {lists: true, gone: true, opens: true, partial: true},
+	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true, saysCached: true, places: placesCounted, opens: true},
 	// Its answer to an unknown id is not measured: the ids= list can answer
 	// with the whole account, so an empty answer proves nothing.
-	config.DebridDebridLink: {lists: true},
-	// A rolling history: never proof that an item is gone.
-	config.DebridOffcloud: {lists: true, gone: true, adds: true, unnamed: true, partial: true, history: true},
+	config.DebridDebridLink: {lists: true, opens: true},
+	// A rolling history: no proof that an item is gone, so it is asked for.
+	config.DebridOffcloud: {lists: true, gone: true, adds: true, places: placesUntold, opens: true, partial: true, history: true},
 	// No listing by hash.
 	config.DebridPremiumize: {},
 	config.DebridDebridge:   {},
 	config.DebridEasyDebrid: {},
 	config.DebridDebrider:   {},
 }
+
+// KeepAnswersCached reports whether a service says itself, when it is asked, what it holds cached.
+func KeepAnswersCached(kind string) bool { return keepPolicies[kind].saysCached }
 
 // keepPolicyOf is the row of an adapter whose account's kind was asked for
 // before.
@@ -313,12 +334,6 @@ func (s *Service) KeepProvesAbsence(providerID string) bool {
 }
 
 func keepFinds(p Provider) bool { return keepPolicyOf(p).adds }
-
-// KeepConfirmsByID reports whether KeepInventory.Files confirms an item, its
-// torrent included, by its id alone, without a list of the account.
-func KeepConfirmsByID(kind string) bool {
-	return keepPolicies[kind].lists && !keepPolicies[kind].unnamed
-}
 
 func keepListsAtAdd(p Provider) bool { return keepPolicyOf(p).settles }
 
@@ -463,15 +478,6 @@ func (s *Service) keepView(e *entry, cfg config.DebridProvider, k *keepKnown) Ob
 			var err error
 			if files, err = keepFiles(ctx, e.p, hash, id); errors.Is(err, errKeepNoFile) {
 				files, err = keepNoFile(), nil
-			}
-			if _, oc := e.p.(*offcloud); oc && err == nil { // whose files say no hash
-				named, nerr := s.keepNamed(ctx, e, known.Load(), id)
-				switch err = nerr; {
-				case IsKeepUnnamed(err):
-					err = ErrFilesIncomplete
-				case err == nil && named != hash:
-					err = ErrGone
-				}
 			}
 			scrubProviderError(ctx, &err, cfg.APIKey)
 			if slices.ContainsFunc(files, func(f KeepFile) bool {
@@ -723,7 +729,10 @@ func (s *Service) LastKeepReading(providerID, add string) (o Observation, ok boo
 // ObserveKeepAccount reads just the scheduled listing, under the same
 // policy and background limits as the full account walk.
 func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
-	e := s.entryByID(providerID)
+	return s.observeOneAccount(ctx, s.entryByID(providerID), providerID, clock)
+}
+
+func (s *Service) observeOneAccount(ctx context.Context, e *entry, providerID string, clock func(context.Context) (time.Time, error)) Observation {
 	if e == nil || !keepPolicies[e.config().Kind].lists {
 		return Observation{ProviderID: providerID, Err: ErrUnsupported}
 	}

@@ -112,6 +112,8 @@ var (
 	// and ErrUnknownCopy where the name of the copy does not say what it is.
 	ErrUnknownTarget = errors.New("keep: what the title's profile upgrades to is not known")
 	ErrUnknownCopy   = errors.New("keep: the quality of the title's copy is not known")
+	// ErrReached passes over it in a list of titles: the copy is what its profile wants.
+	ErrReached = errors.New("keep: the title's copy is at its profile's target")
 	// ErrAccountFrozen refuses it while the account that has the copy cannot be
 	// believed.
 	ErrAccountFrozen = errors.New("keep: the account that has the copy is not believed now")
@@ -241,28 +243,30 @@ func (s *Store) giveWay(ctx context.Context, j Job) error {
 // copy it is to replace: which binding it was and with which profile, and what keeps
 // the profile from replacing it.
 type upgradeAsk struct {
+	keep     int64
 	revision int64
 	profile  string
 	no       error
+	reached  bool // the copy is at the profile's target
 }
 
 // askUpgrade reads that for the title at key, of several versions for the first that
-// stands. It asks no provider.
+// is pressed (pressedRows). It asks no provider.
 func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (a upgradeAsk) {
-	k, err := s.Store.Find(ctx, key, ScopeTitle, AutoSlot)
-	if err == nil && k.Several {
-		k, err = s.Store.leadRow(ctx, k.ID)
-	}
+	rows, err := s.Store.pressedRows(ctx, key, s.version)
 	if err != nil {
 		return upgradeAsk{no: err}
 	}
+	k := rows[0]
 	c, err := s.Store.BoundCopy(ctx, k.ID, key)
 	if err != nil {
 		return upgradeAsk{no: err}
 	}
-	a = upgradeAsk{revision: c.Revision, profile: k.Profile}
 	target, ok := s.UpgradeTarget(ctx, k, TitleRow{Binding: Binding{KeepID: k.ID, TitleKey: key, HoldID: c.Hold.ID}})
+	a = upgradeAsk{keep: k.ID, revision: c.Revision, profile: k.Profile, reached: ok && target.State == core.KeepTargetReached}
 	switch {
+	case c.BoundBy == BoundByPick:
+		a.no = ErrChosen
 	case !ok:
 		a.no = ErrUnknownTarget
 	case target.State == core.KeepTargetOff:
@@ -282,9 +286,11 @@ func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (a upgradeA
 // startUpgrade makes the upgrade next, that a Search asks for or the leader, in place of the title's job
 // cur if it has one, in the transaction that has the title locked. made is false for a
 // title without a copy to replace, for which Search is what it always was. One at its
-// target is looked for as well: its group may have repaired the release.
-func (s *Store) startUpgrade(ctx context.Context, k Keep, key core.RatingKey, now Story, cur *Job, a upgradeAsk, next Job) (j Job, made bool, err error) {
-	if _, givenUp, err := s.asks(ctx, k.ID, key, now); err != nil || givenUp {
+// target is looked for as well if a person pressed for it: its group may have repaired
+// the release.
+func (s *Store) startUpgrade(ctx context.Context, k Keep, key core.RatingKey, ask searchAsk, cur *Job, next Job) (j Job, made bool, err error) {
+	a := ask.better
+	if _, givenUp, err := s.asks(ctx, k.ID, ask.now); err != nil || givenUp {
 		return Job{}, false, err
 	}
 	switch err := s.upgradable(ctx, Job{KeepID: k.ID, TitleKey: key}); {
@@ -301,6 +307,8 @@ func (s *Store) startUpgrade(ctx context.Context, k Keep, key core.RatingKey, no
 		return Job{}, true, ErrChanged
 	case a.no != nil:
 		return Job{}, true, a.no
+	case ask.list && a.reached:
+		return Job{}, true, ErrReached
 	}
 	if cur != nil {
 		j, err = s.supersede(ctx, *cur, next)
@@ -341,8 +349,8 @@ func (j Job) nzbsTried() map[string]bool {
 	return nzbs
 }
 
-// addsSpent reports whether the job may begin no add beside those of it that are
-// reserved.
+// addsSpent reports whether the job may begin no add of another release beside those of
+// it that are reserved.
 func (j Job) addsSpent(reserved int) bool {
 	if j.Kind == JobUpgrade {
 		return j.UpgradeTries()+reserved >= upgradeTries
@@ -350,14 +358,15 @@ func (j Job) addsSpent(reserved int) bool {
 	return j.Adds+reserved >= MaxAdds
 }
 
-// AddsSpent reports whether the job may begin no add any more.
+// AddsSpent reports whether the job may begin no add of another release any more
+// (Counted).
 func (j Job) AddsSpent() bool { return j.addsSpent(0) }
 
 // MayTry reports whether the upgrade j may still try the release id of the torrent
 // content, "" for an NZB: it has a try left, or began with that one, and said nothing
 // of it yet but when to look again.
 func (j Job) MayTry(id, content string) bool {
-	return (!j.addsSpent(0) || content == "" && j.nzbsTried()[id]) && !Spent(j.Attempts, id, content) && !slices.ContainsFunc(j.Attempts, func(a Attempt) bool {
+	return (!j.addsSpent(0) || j.Counted(id, content, "") || content == "" && j.nzbsTried()[id]) && !Spent(j.Attempts, id, content) && !slices.ContainsFunc(j.Attempts, func(a Attempt) bool {
 		return a.about(id, content) && (a.Outcome == AttemptUnfit || a.Outcome == AttemptNoFile || a.Outcome == NZBUnproven)
 	})
 }

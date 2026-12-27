@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -15,15 +16,16 @@ import (
 // the accounts have to the add, with the one release its record names, and
 // searches for nothing.
 
-// lostRelease is that release, in place of a search: none if a block, a pin or a
-// limit of the title's profile keeps it from the title now. Dead content is
+// lostRelease is that release, in place of a search: none if a pin or a
+// limit of the title's profile keeps it from the title now, or Ether found it to be of no
+// use. What persons block is left out behind it, as of a search (match). Dead content is
 // refused before an add (try).
 func (p *pass) lostRelease(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
 	return p.stillFits(ctx, t, profile, p.repair)
 }
 
-// stillFits is what the title has lost, as a release: none if a rule of the title's
-// keeps it from the title now.
+// stillFits is what the title has lost, as a release: none if the title cannot have
+// it now (Bars).
 func (p *pass) stillFits(ctx context.Context, t *core.Title, profile string, lost Resume) ([]core.Release, error) {
 	rel := lost.release()
 	if p.Bars != nil && p.Bars(t.Key, rel) {
@@ -118,8 +120,30 @@ func (p *pass) boundAs(d *decision, rel core.Release, picked bool) {
 		d.binding.BoundBy = p.repair.By
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 	case picked:
-		d.binding.BoundBy = keep.BoundByPick
+		d.binding.BoundBy, d.binding.ChosenAt = keep.BoundByPick, p.chosen()
 	}
+}
+
+// chosen is when a person picked the release that the job is for, zero if nobody did.
+func (p *pass) chosen() time.Time {
+	if p.job.Reason == keep.ReasonPicked {
+		return p.job.CreatedAt
+	}
+	return time.Time{}
+}
+
+// refuses reports whether a person refuses title t of the job what r holds: now, also
+// after a search or an add that took its time.
+func (p *pass) refuses(t *core.Title, r core.Release) bool {
+	if t.Type == core.TypeEpisode && t.Episode > 0 && (r.Target == nil || r.Target.Episode == 0) {
+		var target core.ReleaseTarget
+		if r.Target != nil {
+			target = *r.Target
+		}
+		target.Season, target.Episode = t.Season, t.Episode
+		r.Target = &target
+	}
+	return p.refusals.Covers(p.job.KeepID, t.Key, r, p.chosen())
 }
 
 // asBound is an item's files for the title of the job, without those that others

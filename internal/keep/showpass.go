@@ -469,7 +469,7 @@ func (s *Store) ReconcileShow(ctx context.Context, id int64, episodes ShowEpisod
 }
 
 // comparison compares what is kept of a show with the catalogue (Follower.follow).
-type comparison func(ctx context.Context, show core.RatingKey) (compared, error)
+type comparison func(ctx context.Context, show core.RatingKey) (followed, error)
 
 func (s *Store) reconcile(ctx context.Context, id int64, episodes ShowEpisodes, compare comparison, pages int) (used int, done bool, err error) {
 	sh := showRow{looks: math.MaxInt64} // whatever they are, if it cannot be read
@@ -520,7 +520,7 @@ func (sh showRow) toCompare(list *core.EpisodeList, stored map[core.RatingKey]me
 // than was compared, or has an episode that something was said of where the comparison did
 // not find it: what was said would not be heard then. The catalogue was written in between.
 // It does not last: both are read from the same rows, and the list leaves some of them out.
-func (c compared) differs(list *core.EpisodeList, choices map[string]saying) bool {
+func (c followed) differs(list *core.EpisodeList, choices map[string]saying) bool {
 	if by := list.Order.Normalized().Source; c.layout.By != by {
 		return c.layout.By != ""
 	}
@@ -543,7 +543,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 	var rows []keptRow
 	var now time.Time
 	var list *core.EpisodeList
-	var last compared
+	var last followed
 	differs := false
 	for asked := 0; ; asked++ {
 		stored, choices, list = map[core.RatingKey]memberRow{}, map[string]saying{}, nil
@@ -609,19 +609,6 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 	}
 	p := planShow(sh, list, stored, choices, keeps, now)
 	// A page reports whether it changed anything: only then it is progress.
-	var work []func(*Store) (bool, error)
-	for part := range slices.Chunk(p.end, showPage) {
-		work = append(work, func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, false) })
-	}
-	for part := range slices.Chunk(p.endUnheld, showPage) {
-		work = append(work, func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, true) })
-	}
-	for part := range slices.Chunk(p.profile, showPage) {
-		work = append(work, func(st *Store) (bool, error) { return true, st.takeProfile(ctx, sh, part) })
-	}
-	for part := range slices.Chunk(p.attach, showPage) {
-		work = append(work, func(st *Store) (bool, error) { return st.keepForShow(ctx, sh, part) })
-	}
 	run := func(change func(*Store) (bool, error)) error {
 		did := false
 		err := s.showTx(ctx, sh, func(st *Store) (err error) {
@@ -632,6 +619,34 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			used++
 		}
 		return err
+	}
+	var work []func() error
+	page := func(change func(*Store) (bool, error)) {
+		work = append(work, func() error { return run(change) })
+	}
+	for part := range slices.Chunk(p.end, showPage) {
+		page(func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, false) })
+	}
+	for part := range slices.Chunk(p.endUnheld, showPage) {
+		page(func(st *Store) (bool, error) { return true, st.letGo(ctx, sh, part, true) })
+	}
+	again := !sh.none && slices.ContainsFunc(keeps, func(k showKeep) bool { return k.none }) // some first versions stand again
+	for part := range slices.Chunk(p.profile, showPage) {
+		work = append(work, func() (err error) {
+			var removals map[accountItem]removal
+			if again {
+				if removals, err = s.lookForRemovals(ctx, part); err != nil {
+					return err
+				}
+			}
+			return run(func(st *Store) (bool, error) {
+				st.removals = removals
+				return true, st.takeProfile(ctx, sh, part)
+			})
+		})
+	}
+	for part := range slices.Chunk(p.attach, showPage) {
+		page(func(st *Store) (bool, error) { return st.keepForShow(ctx, sh, part) })
 	}
 	if p.lists(sh) {
 		if err := run(func(st *Store) (bool, error) {
@@ -649,7 +664,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 		if used == pages {
 			return used, false, nil
 		}
-		if err := run(change); err != nil {
+		if err := change(); err != nil {
 			return used, false, err
 		}
 	}

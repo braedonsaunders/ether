@@ -121,6 +121,21 @@ func (j Job) LooksAgain() bool {
 	return j.Status == JobParked && !at.IsZero() && at.UnixMilli() == j.WaitUntil.UnixMilli()
 }
 
+// OnlyWaits is record without what a search found, "" if it waits for nothing: it names the
+// torrents that an account has and the job may still bind (match.Resume.Waits).
+func OnlyWaits(record string) string {
+	var r struct {
+		Version int    `json:"v"`
+		Waits   string `json:"waits"`
+	}
+	if record == "" || json.Unmarshal([]byte(record), &r) != nil || r.Waits == "" {
+		return ""
+	}
+	r.Version = 1
+	b, _ := json.Marshal(r)
+	return string(b)
+}
+
 // A title that waits for a download place is searched for once a day. When a source last
 // answered a search of its job is in the job's resume record under "searched": each version
 // of a title has a job of its own, and what the history shows decides nothing.

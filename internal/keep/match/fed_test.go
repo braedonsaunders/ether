@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -104,6 +105,63 @@ func TestFedPackWithAnothersFile(t *testing.T) {
 	}
 }
 
+// An offer of NZBs alone, as an indexer for them has it, is tried one after the other.
+// Whatever ends that, without a copy the title waits as before: no source is asked for it,
+// and only of what was tried something is said.
+func TestFedNZBsAlone(t *testing.T) {
+	bad := func(end core.KeepFetchEnd) upload { return upload{refuse: fetchError{sent: true, end: end}} }
+	spent := upload{refuse: fetchError{end: core.KeepFetchDay, until: executionTime.Add(100 * day)}}
+	locked := upload{why: errors.New("locked")}
+	uploads := func(of map[string]upload) map[string]upload {
+		out := map[string]upload{}
+		for _, id := range []string{"a", "b"} {
+			up := of[id]
+			up.files = "Paper.Harbour.2025.mkv"
+			out[id] = up
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		uploads       map[string]upload
+		set           func(*news)
+		fetched, said string
+		bound         string
+	}{
+		"the best one":         {fetched: "a", bound: "a", said: "a matched"},
+		"the second":           {uploads: map[string]upload{"a": {verdict: core.CopyMissing}}, fetched: "a b", bound: "b", said: "a articles-missing, b matched"},
+		"none":                 {uploads: map[string]upload{"a": {verdict: core.CopyMissing}, "b": bad(core.KeepFetchRefused)}, fetched: "a b", said: "a articles-missing, b no-nzb"},
+		"the day is used up":   {uploads: map[string]upload{"a": spent, "b": spent}, fetched: "a b", said: "a held, b held"},
+		"a provider is locked": {uploads: map[string]upload{"a": locked, "b": locked}, fetched: "a b", said: "a held, b held"},
+		"somebody plays":       {set: func(n *news) { n.playing = true }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newFilmRun(t)
+			w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { *w.searches++; return nil, nil }
+			before := w.look(40 * day)
+			n := usenet(t, &w.Sources, uploads(tc.uploads))
+			if tc.set != nil {
+				tc.set(n)
+			}
+			rows := []core.Release{nzbRow("a", 1080), nzbRow("b", 1080)}
+			for i := range rows {
+				rows[i].Name, rows[i].Target, rows[i].Info.Episodes = "Paper.Harbour.2025.1080p.WEB.H264-"+rows[i].ID, nil, nil
+			}
+			w.offers(rows...)
+			j := w.look(time.Minute)
+			if got := strings.Join(n.fetched, " "); got != tc.fetched || tried(j) != tc.said || *w.searches != 1 {
+				t.Errorf("fetched %q, said %q, %d searches", got, tried(j), *w.searches)
+			}
+			if tc.bound != "" {
+				if j.Status != keep.JobDone || bound(t, w.Sources, j) != tc.bound {
+					t.Errorf("%+v", j)
+				}
+			} else if _, fed := j.Fed(); fed || j.Status != keep.JobParked || j.Outcome != before.Outcome || !j.WaitUntil.Equal(before.WaitUntil) || j.ResumeRelease != before.ResumeRelease {
+				t.Errorf("%+v, before %+v", j, before)
+			}
+		})
+	}
+}
+
 // With no room anywhere the title waits as before, and its own search gets it an
 // NZB at its time. So it does when the tenth add was one of these.
 func TestFedLeavesTheSearch(t *testing.T) {
@@ -146,16 +204,15 @@ func TestFedTenthAdd(t *testing.T) {
 	}
 }
 
-// So does a refusal of the tenth beside an account that is full: its adds are counted
-// anew from there, as in any wait for room.
+// So does a refusal of the tenth beside an account that is full, which may take it.
 func TestFedTenthNoBesideAFullAccount(t *testing.T) {
 	s, j := tryFed(t, rankedRows(1)...)
 	h := newHousehold(t, &s, "one", "two")
 	h.known("one", h.now.Add(fullFor))
 	h.answer["two"] = says(true, debrid.ErrAddRefused)
 	j.Adds = keep.MaxAdds - 1
-	j, _ = turn(t, s, must(s.Store.UpdateJob(t.Context(), j)))
-	if _, fed := j.Fed(); fed || j.Adds != 0 || j.Outcome != keep.JobNoRelease || !j.WaitUntil.Equal(executionTime.Add(6*time.Hour)) || len(h.sent) != 1 {
+	j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j)))
+	if _, fed := j.Fed(); fed || j.Adds != keep.MaxAdds || j.Outcome != keep.JobNoRelease || !j.WaitUntil.Equal(executionTime.Add(6*time.Hour)) || len(h.sent) != 1 {
 		t.Errorf("%+v, sent %v", j, h.sent)
 	}
 }

@@ -293,7 +293,7 @@ func (s *Store) goOn(ctx context.Context, h Hold, account string, on goingOn, no
 			}
 			before := slices.Clone(last.Attempts)
 			for i := range before {
-				before[i].Spends = false // it has adds of its own
+				before[i].Counted = false // it has adds of its own, and may ask each account again
 			}
 			if _, goesOn := attemptsAfter(j.Attempts, before, now); goesOn {
 				j.Attempts = before

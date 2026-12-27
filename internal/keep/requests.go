@@ -356,6 +356,15 @@ func (s Service) Ask(ctx context.Context, viewer int64, key core.RatingKey, how 
 	return s.changeRequests(ctx, func(st *Store) error { return st.ask(ctx, viewer, key, how) })
 }
 
+// storedWish is a wish as keep_request_people has it.
+func storedWish(wish Policy) ([]byte, error) {
+	out, err := wish.stored()
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(out)
+}
+
 // ask is Ask for a title that the viewer may see, in a transaction.
 func (s *Store) ask(ctx context.Context, viewer int64, key core.RatingKey, how Asked) error {
 	if kind := key.Kind(); viewer <= 0 || !historyWord.MatchString(how.Via) || kind != core.KindMovie && kind != core.KindShow {
@@ -373,11 +382,7 @@ func (s *Store) ask(ctx context.Context, viewer int64, key core.RatingKey, how A
 		}
 		// What is new counts from here on, however long the answer takes.
 		wish = wish.since(Policy{}, now)
-		out, err := wish.stored()
-		if err == nil {
-			stored, err = json.Marshal(out)
-		}
-		if err != nil {
+		if stored, err = storedWish(wish); err != nil {
 			return err
 		}
 	}
@@ -501,8 +506,16 @@ func (s Service) AnswerRequest(ctx context.Context, p Principal, id int64, a Req
 		if a.Yes {
 			state, st.approves = RequestApproved, p.ID
 			for _, who := range waits {
-				if a.Shows != nil {
+				if a.Shows != nil && q.Title.Kind() == core.KindShow {
+					// What they wait for from now on is what they got (wishHere).
 					who.Wish = a.Shows.since(Policy{}, who.AskedAt)
+					wish, err := storedWish(who.Wish)
+					if err != nil {
+						return err
+					}
+					if _, err := st.db.ExecContext(ctx, `UPDATE keep_request_people SET wish=? WHERE request_id=? AND viewer_id=?`, string(wish), id, who.Viewer); err != nil {
+						return err
+					}
 				}
 				if err := st.keepAsked(ctx, q.Title, who, profile, lacking); err != nil {
 					return err

@@ -319,7 +319,7 @@ func (s *Store) upgradeTo(ctx context.Context, c HeldCopy, picks []Pick) (j Job,
 			return err
 		}
 		var made bool
-		if j, made, err = in.startUpgrade(ctx, k, c.TitleKey, c.About, nil, upgradeAsk{revision: c.revision, profile: c.Profile}, next); err == nil && made {
+		if j, made, err = in.startUpgrade(ctx, k, c.TitleKey, searchAsk{now: c.About, better: upgradeAsk{revision: c.revision, profile: c.Profile}}, nil, next); err == nil && made {
 			no = ""
 		}
 		return err
@@ -559,10 +559,14 @@ func (t *Seasons) offerCopies(ctx context.Context, feeds *Feeds, root core.Ratin
 			if err != nil {
 				return again, loading, err
 			}
+			refusals, err := t.Store.Refusals(ctx, c.TitleKey)
+			if err != nil {
+				return again, loading, err
+			}
 			mine := map[feedName]bool{}
 			var open []core.Release
 			for _, r := range good {
-				if hash := r.TorrentInfoHash(); hash == c.Content || left[hash] {
+				if hash := r.TorrentInfoHash(); hash == c.Content || left[hash] || refusals.Covers(c.KeepID, c.TitleKey, r, time.Time{}) {
 					continue
 				}
 				from, ok := mayOffer(jobs, Pick{Release: r.ID, Content: r.TorrentInfoHash()}, now)

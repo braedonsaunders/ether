@@ -156,6 +156,17 @@ func (it ObservedItem) known() keepRowKey { return keepRowKey{it.Kind, cmp.Or(it
 func (k *keepKnown) learn(it ObservedItem, at time.Time) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if it.Hash == "" && it.State != ObservedFailed { // the answer left it out (KeepLookup.Names)
+		rows := []ObservedItem{k.changes[it.known()].ObservedItem}
+		if rows = append(rows, k.page.rows...); k.last != nil {
+			rows = append(rows, k.last.known...)
+		}
+		i := slices.IndexFunc(rows, func(r ObservedItem) bool { return r.known() == it.known() && r.Hash != "" })
+		if i < 0 {
+			return
+		}
+		it.Hash = rows[i].Hash
+	}
 	k.note(it, at)
 }
 
@@ -387,6 +398,17 @@ func (k *keepKnown) items(hash string, seen ...ObservedItem) (out []ObservedItem
 		return cmp.Or(cmp.Compare(a.Hash, b.Hash), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID), cmp.Compare(a.State, b.State))
 	})
 	return slices.CompactFunc(out, func(a, b ObservedItem) bool { return a.ID != "" && a.Hash == b.Hash && a.known() == b.known() })
+}
+
+// met reports that torrent id is or was on the account as far as Ether knows. An
+// add that is answered with it did not make it.
+func (k *keepKnown) met(id string) bool {
+	key := keepRowKey{ObservedTorrent, id}
+	is := func(r ObservedItem) bool { return r.known() == key }
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	_, changed := k.changes[key]
+	return changed || k.last != nil && slices.ContainsFunc(k.last.known, is) || slices.ContainsFunc(k.page.rows, is)
 }
 
 // user is the account's, as far as Ether has met it.
@@ -621,6 +643,9 @@ func (s *Service) keepState(ctx context.Context, e *entry, current func() bool, 
 	}
 	k := e.keepKnown()
 	l := s.lookupKeepItem(ctx, e, kind, id)
+	if l.Answer == KeepPresent && l.Hash == "" && current() {
+		k.learn(ObservedItem{kind, id, hash, l.State}, l.At)
+	}
 	if IsKeepNotQueued(l.Err) {
 		// It became a torrent or is gone: only the list tells.
 		k.missed(hash)

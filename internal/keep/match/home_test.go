@@ -523,6 +523,9 @@ func fedRecord(j keep.Job, rows ...core.Release) string {
 		if r.Target != nil {
 			p.Target = string(must(json.Marshal(r.Target)))
 		}
+		if r.Protocol == core.ProtocolUsenet || r.InfoHash == "" {
+			p.Protocol, p.GUID, p.Link = keep.UsenetProtocol, r.ID, "https://news.example/"+r.ID
+		}
 		picks = append(picks, p)
 	}
 	return string(must(json.Marshal(map[string]any{"fed": map[string]any{"picks": picks, "was": j.ResumeRelease, "wait": j.WaitUntil.UnixMilli(), "outcome": j.Outcome}})))
@@ -825,7 +828,7 @@ func TestSearchOfFilmKeepsItsNZBs(t *testing.T) {
 		many = append(many, core.Release{ID: name, IndexerID: "news", GUID: "guid-" + name, NZBURL: "https://news.example/" + name + "&key",
 			Name: fmt.Sprintf("Paper.Harbour.2025.1080p.WEB-DL.H264-G%d", i), PubDate: posted, Private: true})
 	}
-	for i := range 2 * askedNZBs {
+	for i := range 2 * keep.AskedNZBs {
 		r := many[1]
 		r.ID, r.GUID = fmt.Sprintf("more%d", i), fmt.Sprintf("guid-%d", i)
 		many = append(many, r)
@@ -842,7 +845,7 @@ func TestSearchOfFilmKeepsItsNZBs(t *testing.T) {
 	w.search()
 	j := w.look(time.Minute)
 	found, ok := j.Answer()
-	if !ok || len(found) != askedNZBs || found[0].Release != "r001" || found[0].GUID != "guid-r001" || found[0].Link != "https://news.example/r001" || !found[0].Private || len(n.fetched) != 0 {
+	if !ok || len(found) != keep.AskedNZBs || found[0].Release != "r001" || found[0].GUID != "guid-r001" || found[0].Link != "https://news.example/r001" || !found[0].Private || len(n.fetched) != 0 {
 		t.Fatalf("%+v, %d found, downloaded %v", j, len(found), n.fetched)
 	}
 	n.playing = false

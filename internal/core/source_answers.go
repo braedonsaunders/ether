@@ -23,6 +23,52 @@ func FewRequests(ctx context.Context) bool {
 	return few && KeepWork(ctx)
 }
 
+type (
+	listSearchKey struct{}
+	listKind      uint8
+)
+
+const (
+	manyTitles listKind = iota + 1
+	slowList
+)
+
+// WithListSearch marks the search for a title that has its turn in a list of titles that
+// a person had searched for at once. It asks everything that a search for the one title
+// asks, and stops where a fifth of Keep's share of a source's day is left (KeepShare), so
+// that a long list leaves something for what Keep searches for by itself.
+func WithListSearch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, listSearchKey{}, manyTitles)
+}
+
+// WithSlowList is WithListSearch for the titles that miss their copy and are looked for at
+// one indexer: that stops at half of Keep's share, a quarter of the day.
+func WithSlowList(ctx context.Context) context.Context {
+	return context.WithValue(ctx, listSearchKey{}, slowList)
+}
+
+// ListSearch reports whether ctx is WithListSearch's or WithSlowList's, and Keep's.
+func ListSearch(ctx context.Context) bool {
+	return ctx.Value(listSearchKey{}) != nil && KeepWork(ctx)
+}
+
+// SlowList reports whether ctx is WithSlowList's and Keep's.
+func SlowList(ctx context.Context) bool {
+	return ctx.Value(listSearchKey{}) == slowList && KeepWork(ctx)
+}
+
+// KeepShare is how much of share, which is Keep's part of a source's day, the work of ctx
+// may use up. All that Keep asked that day counts in it, whoever it was for.
+func KeepShare(ctx context.Context, share int) int {
+	switch {
+	case FewRequests(ctx), SlowList(ctx):
+		return share / 2
+	case ListSearch(ctx):
+		return share - share/5
+	}
+	return share
+}
+
 // SourceAnswer is how a source took part in a search.
 type SourceAnswer uint8
 
@@ -41,6 +87,7 @@ type SourceAnswers struct {
 	answered, failed int
 	held             bool
 	until            time.Time // the first known time one that is missing can be asked
+	waits            time.Time // and one that is only waited for (Waits)
 	near             bool      // one that is missing only waits for its turn, and that is near
 	missing          []IndexerSource
 	kinds            []string
@@ -66,6 +113,16 @@ func WithSourceAnswers(ctx context.Context) (context.Context, *SourceAnswers) {
 // (KeepCoverage). until is when it can be asked for what is missing of its answer, zero
 // when nothing is or when that is not known.
 func NoteSourceAnswer(ctx context.Context, how SourceAnswer, until time.Time, kinds ...string) {
+	noteSourceAnswer(ctx, how, until, false, kinds)
+}
+
+// NoteSourceNamed is NoteSourceAnswer for a source that said itself that it can be asked
+// again, at that time (SourceCooldownError.Named).
+func NoteSourceNamed(ctx context.Context, how SourceAnswer, until time.Time, kinds ...string) {
+	noteSourceAnswer(ctx, how, until, true, kinds)
+}
+
+func noteSourceAnswer(ctx context.Context, how SourceAnswer, until time.Time, named bool, kinds []string) {
 	a, _ := ctx.Value(sourceAnswersKey{}).(*SourceAnswers)
 	if a == nil {
 		return
@@ -82,6 +139,9 @@ func NoteSourceAnswer(ctx context.Context, how SourceAnswer, until time.Time, ki
 		a.held = true
 	}
 	a.until = earlier(a.until, until)
+	if share := slices.ContainsFunc(kinds, isShare); (named || how != SourceAnswered && share) && !until.IsZero() {
+		a.waits = earlier(a.waits, until)
+	}
 	a.kinds = append(a.kinds, kinds...)
 }
 
@@ -159,13 +219,13 @@ func NoteSourceAnswers(ctx context.Context, from *SourceAnswers) {
 		return
 	}
 	from.mu.Lock()
-	noted, answered, failed, held, until, near, kinds, missing, parts := from.noted, from.answered, from.failed, from.held, from.until, from.near, slices.Clone(from.kinds), slices.Clone(from.missing), slices.Clone(from.parts)
+	noted, answered, failed, held, until, waits, near, kinds, missing, parts := from.noted, from.answered, from.failed, from.held, from.until, from.waits, from.near, slices.Clone(from.kinds), slices.Clone(from.missing), slices.Clone(from.parts)
 	from.mu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.noted, a.held, a.near = a.noted || noted, a.held || held, a.near || near
 	a.answered, a.failed = a.answered+answered, a.failed+failed
-	a.until = earlier(a.until, until)
+	a.until, a.waits = earlier(a.until, until), earlier(a.waits, waits)
 	a.kinds, a.missing, a.parts = append(a.kinds, kinds...), append(a.missing, missing...), append(a.parts, parts...)
 }
 
@@ -190,6 +250,23 @@ func (a *SourceAnswers) Again() (at time.Time, near bool) {
 	defer a.mu.Unlock()
 	return a.until, a.near
 }
+
+// Waits is when the first source can be asked again that is only waited for, zero for none:
+// Keep's share of its day is spent, or it named the time itself (NoteSourceNamed).
+func (a *SourceAnswers) Waits() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.waits
+}
+
+// ShareSpent reports whether Keep's share of a source's day is spent.
+func (a *SourceAnswers) ShareSpent() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.ContainsFunc(a.kinds, isShare)
+}
+
+func isShare(kind string) bool { return keepCoverageBit(kind, true) != 0 }
 
 // Refusals are the kinds of the refusals (KeepCoverage), sorted.
 func (a *SourceAnswers) Refusals() []string {

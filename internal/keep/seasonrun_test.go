@@ -26,6 +26,7 @@ type household struct {
 	db      *sql.DB
 	clock   *testClock
 	seasons *Seasons
+	svc     Service // the seasons search with
 	episode map[core.RatingKey]core.ListedEpisode
 
 	// offers is what a search finds, "pack:2* web:1" as in TestNextStep, for an
@@ -41,10 +42,12 @@ type household struct {
 	// has the episode's.
 	ends  func(release string) string
 	files func(release string, e core.ListedEpisode) bool
-	adds  bool
-	known bool
-	lacks bool          // a source is missing from every search
-	feeds func() *Feeds // of every term
+	// refuses is what the binding of a title says of a blocked torrent, nil for none.
+	refuses func(key core.RatingKey, content string) bool
+	adds    bool
+	known   bool
+	lacks   bool          // a source is missing from every search
+	feeds   func() *Feeds // of every term
 
 	searches []string // the seasons, as "1/2"
 	at       []time.Time
@@ -139,6 +142,7 @@ func (h *household) term() {
 		return out, nil
 	})
 	h.s.SetSeasonSources(func(profile string) (bool, bool) { return !h.without[profile], true })
+	h.svc = svc
 	h.seasons = &Seasons{Store: h.s, Search: svc.SearchSeasonAuto, Bind: h.bind, AddsOn: func() bool { return h.adds }, Takers: func() []string { return []string{"cred"} }, Feeds: h.feeds,
 		Known:      func(context.Context) (bool, error) { return h.known, nil },
 		Searchable: func(context.Context, core.RatingKey) (bool, error) { return true, nil }}
@@ -257,7 +261,7 @@ func (h *household) bind(ctx context.Context, _ int64, _ SeasonSeen, content str
 		for _, id := range keeps {
 			v, ok := vacant[id]
 			switch {
-			case !ok:
+			case !ok || h.refuses != nil && h.refuses(v.TitleKey, content):
 				out[id] = FilledSkipped
 			case !h.files(h.names[content], h.episode[v.TitleKey]):
 				out[id] = FilledAbsent
@@ -682,6 +686,40 @@ func TestSeasonsRefusedAndHeld(t *testing.T) {
 	check(t, h.s.AskShow(t.Context(), h.of(1, 1, 3).ID))
 	h.work()
 	h.want("held", 1, []string{"p"}, 1, 0)
+}
+
+// A pack that is held is not for the one episode that a person blocks in it, whether
+// anything can be added now or not. It is not noted as one that has nothing for it: once
+// the block goes the episode gets it.
+func TestSeasonsHeldAndRefused(t *testing.T) {
+	for _, adds := range []bool{true, false} {
+		h := newHousehold(t)
+		h.offers = func(core.ListedEpisode) string { return "" }
+		h.keep(1, 3)
+		h.adds = adds
+		pack, bad := hashOf(77), h.of(1, 1, 2)
+		h.names[pack] = "p"
+		b := blocks{blockOf(bad.TitleKey, pack): h.clock.db}
+		h.s.SetRepairs(b.env())
+		h.refuses = func(key core.RatingKey, content string) bool {
+			_, ok := b[blockOf(key, content)]
+			return ok
+		}
+		h.tie(h.of(1, 1, 1).ID, pack)
+		h.work()
+		if h.missing() != 1 || must(h.s.Bindings(t.Context(), bad.ID))[0].HoldID != 0 {
+			t.Errorf("adds %v: %d missing", adds, h.missing())
+		}
+		if st := must(h.s.readSeason(t.Context(), seasonKey{core.ShowKey(1), 1})); slices.ContainsFunc(st.reads, func(r seasonRead) bool { return len(r.Unfit) > 0 }) {
+			t.Errorf("adds %v: noted %+v", adds, st.reads)
+		}
+		clear(b)
+		check(t, h.s.AskShow(t.Context(), h.of(1, 1, 1).ID))
+		h.work()
+		if h.missing() != 0 {
+			t.Errorf("adds %v: the block is gone, and %d are missing", adds, h.missing())
+		}
+	}
 }
 
 // A season that cannot be read is put off, also with a lead that is over, and
@@ -1678,6 +1716,34 @@ func TestSeasonVersionThatComesLater(t *testing.T) {
 	h.days(60, k)
 	if n, got := len(h.searches)-2, h.has(); n != 3 || got != "auto nothing 2, auto w 6, uhd nothing 2, uhd w 6" {
 		t.Errorf("%d searches for two that nobody has, %s", n, got)
+	}
+}
+
+// Ten leads that brought nothing rest the version that they were for. The other gets what
+// is found for it meanwhile.
+func TestSeasonsRestByVersion(t *testing.T) {
+	h := newHousehold(t)
+	h.lists = map[string]string{"HD": "a:1* b:1* c:1* d:1* e:1* f:1* g:1* h:1* i:1* j:1* k:1* l:1*", "4K": ""}
+	h.ends = func(release string) string {
+		if release == "good" {
+			return ""
+		}
+		return "refused"
+	}
+	k := h.keep(1, 6)
+	h.versions(k, Version{AutoSlot, "HD"}, Version{"uhd", "4K"})
+	h.work()
+	if len(h.sent) != seasonMisses || h.waits(1, 1) != SeasonWaitsDue {
+		t.Fatalf("sent %v, waits for %q", h.sent, h.waits(1, 1))
+	}
+	h.lists["4K"] = "good:1*"
+	h.days(4, k)
+	if got := h.has(); got != "auto nothing 6, uhd good 6" || len(h.sent) != seasonMisses+1 {
+		t.Errorf("%s, sent %v", got, h.sent)
+	}
+	h.days(4, k)
+	if len(h.sent) != seasonMisses+3 {
+		t.Errorf("after the week sent %v", h.sent)
 	}
 }
 

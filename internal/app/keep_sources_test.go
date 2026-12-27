@@ -1,15 +1,228 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/usenet"
 )
+
+// The titles of a list that wait for a source are due once anything of the indexers, or of
+// who may use them, was changed; not because the server starts or something else was saved.
+func TestSourcesEditedForKeep(t *testing.T) {
+	limited := func(n int) config.Config {
+		return config.Config{Indexers: []config.Indexer{{ID: "a", Protocol: "torrent", Enabled: true, DailyLimit: n}}}
+	}
+	narrowed := limited(5)
+	narrowed.Keep.Versions = []config.KeepVersion{{ID: config.KeepVersionHousehold, Sources: &core.ReleaseSources{From: core.SourcesDebrid}}}
+	other := limited(5)
+	other.Keep.Enabled = true
+	for name, tc := range map[string]struct {
+		start, before []config.Config // start: before there are add-ons
+		providers     bool            // and then others for Usenet
+		due           bool
+	}{
+		"a start": {}, "something else": {before: []config.Config{other}},
+		"a start with an add-on": {start: []config.Config{{}}},
+		"a limit":                {before: []config.Config{limited(9)}, due: true}, "what Keep may use": {before: []config.Config{narrowed}, due: true},
+		"a limit, since the start": {start: []config.Config{{}}, before: []config.Config{limited(9)}, due: true},
+		"the providers":            {before: []config.Config{limited(5)}, providers: true, due: true},
+	} {
+		db := store.OpenTest(t)
+		a := &App{db: db, keepRunner: runner.Runner{Store: keep.NewStore(db, nil)}, indexers: newznab.NewManager(nil, nil, newznab.Options{})}
+		later := time.Now().Add(time.Hour).UnixMilli()
+		for _, q := range []string{`INSERT INTO keep_walks(source,by_id,created_at,total) VALUES('',1,1,?)`, `INSERT INTO keep_walk_titles(source,title_key,due_at) VALUES('',5,?)`} {
+			if _, err := a.db.ExecContext(t.Context(), q, later); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, c := range tc.start {
+			a.keptSources(c)
+		}
+		a.extendRT = &extendRuntime{}
+		for _, c := range tc.before {
+			a.keptSources(c)
+		}
+		if tc.providers {
+			a.fetcher = usenet.New([]config.UsenetProvider{{Name: "p", Host: "news.invalid", Enabled: true}}, usenet.Options{MinIdle: -1})
+			defer a.fetcher.Close()
+		}
+		a.keptSources(limited(5))
+		var at int64
+		if err := a.db.QueryRowContext(t.Context(), `SELECT due_at FROM keep_walk_titles`).Scan(&at); err != nil || (at != later) != tc.due {
+			t.Errorf("%s: due at %d, want it now: %v: %v", name, at, tc.due, err)
+		}
+		a.indexers.Close()
+	}
+}
+
+// What kept titles can be looked for at is an indexer that is there, on or off, with what
+// it has that something here takes, and for the profiles that may use it.
+func TestAloneSourceForKeep(t *testing.T) {
+	a := newKeptApp(t)
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.Quality.Profiles = []core.QualityProfile{{Name: "HD"}, {Name: "4K", Sources: &core.ReleaseSources{Indexers: []string{"chosen"}}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows := []config.Indexer{{ID: "torrents", Protocol: "torrent", Enabled: true, DailyLimit: 20}, {ID: "news", Name: "News", UnlimitedDailyLimit: true, Enabled: true},
+		{ID: "off", Protocol: "torrent", DailyLimit: 20}, {ID: "chosen", Enabled: true, OnlyWhereChosen: true, DailyLimit: 20}, {ID: "own", Kind: config.IndexerKindAddon, Plugin: "own", OwnLibrary: true, Enabled: true}}
+	if err := a.cfg.Update(func(c *config.Config) error { c.Indexers = slices.Clone(rows); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	a.indexers.Reload(rows)
+	for _, providers := range []bool{false, true} {
+		if providers {
+			a.fetcher = usenet.New([]config.UsenetProvider{{Name: "p", Host: "news.invalid", Enabled: true}}, usenet.Options{MinIdle: -1})
+			defer a.fetcher.Close()
+		}
+		for _, tc := range []struct {
+			row              int
+			want             keep.OneSource
+			hd, fourK, saved bool
+		}{
+			{0, keep.OneSource{ID: "torrents", Name: "torrents", On: true, Day: 5, Limited: true}, true, false, true},
+			{1, keep.OneSource{ID: "news", Name: "News", On: true, NZBs: providers}, true, false, true},
+			{2, keep.OneSource{ID: "off", Name: "off", Day: 5, Limited: true}, true, false, true},
+			{3, keep.OneSource{ID: "chosen", Name: "chosen", On: true, Day: 5, Limited: true, NZBs: providers}, false, true, true},
+			{4, keep.OneSource{}, false, false, false},
+		} {
+			got, err := a.aloneSource(t.Context(), rows[tc.row].ID)
+			if !tc.saved {
+				if !errors.Is(err, keep.ErrSourceGone) {
+					t.Errorf("%s: %+v, %v", rows[tc.row].ID, got, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			unsaved := a.unsavedSource(t.Context(), rows[tc.row])
+			for _, is := range []keep.OneSource{got, unsaved} {
+				hd, fourK, none := is.MayAsk("HD"), is.MayAsk("4K"), is.MayAsk("not there")
+				if is.MayAsk = nil; is.Name == "" {
+					is.Name = is.ID
+				}
+				if !reflect.DeepEqual(is, tc.want) || hd != tc.hd || fourK != tc.fourK || none {
+					t.Errorf("%s, providers %v: %+v for HD %v, 4K %v", rows[tc.row].ID, providers, is, hd, fourK)
+				}
+			}
+		}
+	}
+}
+
+// A source is gone only once neither the settings nor the plugins have it. One that is
+// switched off is off, one that the search has not heard of yet says so, and one that cannot
+// be read is an error, as is one that a server of several does not have: a list there waits.
+func TestAloneSourceIsThereOffOrGone(t *testing.T) {
+	a := newKeptApp(t)
+	ctx, mgr := t.Context(), a.pluginsRT.mgr
+	fail := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	install := func(id, limits string) {
+		t.Helper()
+		raw := fmt.Sprintf(`{"id":%q,"version":"1.0.0","name":"Source","description":"Lists titles","ether":{"protocol":1,"kind":"source","summary":"Lists titles","capabilities":["stream_source"],"runtime":{"kind":"hosted","entry":"plugin.js"},"contributes":{"source":{"class":"indexer","limits":%s}}}}`, id, limits)
+		p, err := mgr.PreviewInstall(ctx, plugins.Source{Kind: "studio", Manifest: []byte(raw), Files: map[string][]byte{"plugin.js": []byte(`function handle() { return {status:200,body:{status:"ok",ok:true,streams:[]}} }`)}})
+		fail(err)
+		_, err = mgr.Install(ctx, p, plugins.InstallOptions{AcceptAddedPermissions: true})
+		fail(err)
+	}
+	install("community.example.few", `{"dailySearches":20}`)
+	install("community.example.one", `{"searchPerHour":1}`)
+	few, one := config.PluginIndexerID("community.example.few"), config.PluginIndexerID("community.example.one")
+	own := func(rows ...config.Indexer) {
+		t.Helper()
+		fail(a.cfg.Update(func(c *config.Config) error { c.Indexers = rows; return nil }))
+	}
+	type said struct {
+		on, unheard, limited bool
+		day                  int
+		gone                 bool
+	}
+	is := func(step, id string, want said) {
+		t.Helper()
+		s, err := a.aloneSource(ctx, id)
+		if got := (said{s.On, s.Unheard, s.Limited, s.Day, errors.Is(err, keep.ErrSourceGone)}); got != want || err != nil && !want.gone {
+			t.Errorf("%s: %s is %+v, %v, want %+v", step, id, got, err, want)
+		}
+	}
+	heard := func() { a.indexers.Reload(a.addonIndexers(ctx, a.cfg.Read())) }
+
+	own(config.Indexer{ID: "ix", Enabled: true, DailyLimit: 20})
+	heard()
+	is("there", "ix", said{on: true, limited: true, day: 5})
+	is("there", few, said{on: true, limited: true, day: 5})
+	is("there", one, said{on: true, limited: true})
+	is("never there", "another", said{gone: true})
+
+	own(config.Indexer{ID: "ix", DailyLimit: 20}, config.Indexer{ID: "new", Enabled: true, DailyLimit: 40})
+	fail(mgr.SetEnabled(ctx, "community.example.few", false))
+	a.indexers.Reload([]config.Indexer{{ID: "ix", DailyLimit: 20}})
+	is("off", "ix", said{limited: true, day: 5})
+	is("off", few, said{limited: true, day: 5})
+	is("not heard of yet", "new", said{on: true, unheard: true, limited: true, day: 10})
+
+	// The page starts a search right after it saved, however far this server is with that.
+	own(config.Indexer{ID: "quick", Enabled: true, DailyLimit: 20})
+	if s, err := a.aloneSource(ctx, "quick"); err != nil || !s.On {
+		t.Errorf("saved a moment ago: %+v, %v", s, err)
+	}
+
+	own()
+	fail(mgr.Remove(ctx, "community.example.few", false))
+	is("removed", "ix", said{gone: true})
+	is("removed", few, said{gone: true})
+
+	// Another server saved it a moment ago.
+	backend, dir := &frontendSharedConfig{}, t.TempDir()
+	fail(a.cfg.AttachShared(ctx, backend, config.SharedOptions{PollInterval: -1}))
+	fail(config.InstallCredentialKey(dir, a.cfg.CredentialKey()))
+	peer, err := config.Open(dir)
+	fail(err)
+	defer peer.Close()
+	fail(peer.AttachShared(ctx, backend, config.SharedOptions{PollInterval: -1, NoSeed: true}))
+	fail(peer.Update(func(c *config.Config) error {
+		c.Indexers = []config.Indexer{{ID: "late", DailyLimit: 20}}
+		return nil
+	}))
+	unknown := func(step string) {
+		t.Helper()
+		before := a.cfg.SharedVersion()
+		_, err := a.aloneSource(ctx, "late")
+		if err == nil || errors.Is(err, keep.ErrSourceGone) || a.cfg.SharedVersion() != before {
+			t.Errorf("%s: %v, and the settings are of %d, before %d", step, err, a.cfg.SharedVersion(), before)
+		}
+	}
+	unknown("saved by another server")
+	fail(a.cfg.RefreshShared(ctx)) // as it does by itself
+	is("heard of", "late", said{limited: true, day: 5})
+	own()
+	unknown("removed, or not heard of yet")
+
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := a.aloneSource(stopped, one); err == nil || errors.Is(err, keep.ErrSourceGone) {
+		t.Errorf("it cannot be read: %v", err)
+	}
+}
 
 // Keep is told of a source once a profile may use it, so that a setting which lets one in
 // wakes the seasons that had nobody to ask, as a new indexer does.

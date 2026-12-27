@@ -104,6 +104,8 @@ export interface PluginIndexerRow {
   /** Roles the owner switched off, sent back whole when one is switched. */
   rolesOff: string[];
   version?: string;
+  /** It is asked only for its own library. */
+  ownLibrary?: boolean;
 }
 
 /** GET/PUT /indexer-order: the one search order over both kinds of row. */

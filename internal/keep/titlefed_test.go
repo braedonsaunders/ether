@@ -406,14 +406,14 @@ func TestFedTitleAndSearch(t *testing.T) {
 	film := w.waiting(core.MovieKey(1), nil)
 	picks := []Pick{{Version: 1, Source: "s", Release: "r", Content: fedHash("p")}}
 	must(w.s.SupersedeJob(t.Context(), film, JobRetry))
-	if ok, err := w.s.offerFed(t.Context(), film, picks); ok || err != nil {
+	if ok, err := w.s.offerFed(t.Context(), film, picks, false); ok || err != nil {
 		t.Errorf("offered to a job that is over: %v", err)
 	}
 	film = w.waiting(core.MovieKey(2), nil)
-	if ok, err := w.s.offerFed(t.Context(), film, picks); !ok || err != nil {
+	if ok, err := w.s.offerFed(t.Context(), film, picks, false); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
-	if ok, _ := w.s.offerFed(t.Context(), must(w.s.Job(t.Context(), film.ID)), picks); ok {
+	if ok, _ := w.s.offerFed(t.Context(), must(w.s.Job(t.Context(), film.ID)), picks, false); ok {
 		t.Error("offered twice: how it waited is lost")
 	}
 	next := must(w.s.SupersedeJob(t.Context(), must(w.s.Job(t.Context(), film.ID)), JobRetry))

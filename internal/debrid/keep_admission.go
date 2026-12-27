@@ -167,10 +167,34 @@ func (k *keepSwitch) set(on bool, classes ...string) {
 // provider kinds whose Keep adds are switched on, on a standalone server.
 // A clustered server switches every kind off until every node that can
 // delete is known to protect Keep's items. Enabling another kind is one
-// row here; every kind here needs measured numbers (keepPaceFor).
+// row here. A kind that lacks something an add needs behind it (keepGap)
+// stays off whatever its row says.
 var keepActivation = map[string]bool{
 	config.DebridRealDebrid: true,
+	config.DebridAllDebrid:  true,
 	config.DebridTorBox:     true,
+	config.DebridOffcloud:   true,
+}
+
+// keepGap is what a provider kind lacks of all that has to be behind a Keep
+// add: a pace of its own, a rule for what an add of it may start and one for
+// its download places, the provider's word on an item that is gone, and a Play
+// that opens the recorded item. nil if nothing.
+func keepGap(kind string) error {
+	_, paced := keepPaceFor(kind, false)
+	switch policy := keepPolicies[kind]; {
+	case !paced:
+		return ErrKeepUnmeasured
+	case !policy.adds:
+		return errors.New("debrid: no rule for Keep's adds on this provider")
+	case policy.places == 0:
+		return errors.New("debrid: nobody has said whether this provider's downloads can be counted")
+	case !policy.gone:
+		return errors.New("debrid: this provider never says that an item is gone")
+	case !policy.opens:
+		return errors.New("debrid: Play cannot open a recorded item of this provider")
+	}
+	return nil
 }
 
 // ActivateKeep switches Keep adds per provider kind as keepActivation says
@@ -181,9 +205,8 @@ var keepActivation = map[string]bool{
 // switch is per kind, not per account).
 func (s *Service) ActivateKeep(clustered bool) {
 	for _, kind := range config.DebridKinds {
-		// Only measured kinds have rows (TestKeepActivation), so this
-		// never fails; switching an unmeasured kind off is a no-op.
-		_ = s.SetKeepAdds(keepActivation[kind] && !clustered, kind)
+		// Only kinds without a gap are switched on, so this never fails.
+		_ = s.SetKeepAdds(keepActivation[kind] && keepGap(kind) == nil && !clustered, kind)
 	}
 }
 
@@ -285,12 +308,13 @@ type keepTicket struct {
 	// lastLook asks again, once the add's claim (its id) is stored; an
 	// account restore only.
 	lastLook   func(ctx context.Context, claim string) error
-	everyFile  bool        // the restored item has no main video: every file is wanted
-	slot       int         // the one add: free, held or spent (keepSlot*)
-	selects    int         // selection requests on the created item
-	resumeItem string      // exact item proved by ResumeKeepSelection, with the add slot spent
-	known      KeepContent // what content said last
-	denied     error       // why the boundary refused a mutation (the first cause)
+	everyFile  bool         // the restored item has no main video: every file is wanted
+	slot       int          // the one add: free, held or spent (keepSlot*)
+	selects    int          // selection requests on the created item
+	resumeItem string       // exact item proved by ResumeKeepSelection, with the add slot spent
+	known      KeepContent  // what content said last
+	unproven   func() error // why the add's item could not be told from one already there, now
+	denied     error        // why the boundary refused a mutation (the first cause)
 
 	// The receipt (keep_receipt.go), under mu.
 	sent                       bool            // an add request left, in whatever lane
@@ -525,7 +549,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	// A pause the provider asked for, or a login it refused, stops the look
 	// at a known item too.
 	if err := e.blocked(now); err != nil {
-		return rcpt, err
+		return rcpt, e.keepPaused(err)
 	}
 	if err := s.keepRefusalWait(ctx, e, hash, now); err != nil {
 		return rcpt, err
@@ -556,6 +580,9 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		pace = pace.unattended()
 	}
 	reserved, err := s.reserveKeepAdd(ctx, e, pace, download, now)
+	if err != nil && !errors.Is(err, errKeepPaced) {
+		err = fmt.Errorf("%w: %w", ErrKeepRecord, err)
+	}
 	if err != nil {
 		return rcpt, err
 	}
@@ -579,7 +606,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	// latch an explicit Play fires). A caller that wants Play cancels and
 	// plays; Play takes the hash over as before.
 	ctx = context.WithValue(core.WithKeepAdd(keepOwnLane(ctx)), keepTicketKey{}, t)
-	if pace.spaced {
+	if pace.own {
 		ctx = context.WithValue(ctx, keepOwnPaceKey{}, true)
 	}
 	choose := func(files []File) (File, error) { return keepChooser(req.Picked)(files, rel, req.Title) }
@@ -606,7 +633,9 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	var rerr error
 	if !granted {
 		// No add request went out: the allowance is given back.
-		rerr = s.refundKeepAdd(wctx, e, reserved)
+		if rerr = s.refundKeepAdd(wctx, e, reserved); rerr != nil {
+			rerr = fmt.Errorf("%w: %w", ErrKeepRecord, rerr)
+		}
 	}
 	if vetoed != nil {
 		return rcpt, errors.Join(fmt.Errorf("%w: %w", ErrKeepVetoed, vetoed), rerr)
@@ -638,6 +667,17 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		}
 	}
 	return rcpt, err
+}
+
+// keepPaused is err of blocked for a Keep add, with the time at which the account
+// is asked again. One that names its own cause is as it is.
+func (e *entry) keepPaused(err error) error {
+	if errors.Is(err, ErrAuth) || !core.SourceRetryAt(err).IsZero() {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return &core.SourceCooldownError{Account: e.config().Kind, Until: e.until, Cause: fmt.Errorf("%w: %w", errKeepAccountPaused, err)}
 }
 
 // keepEntryClosing is a Keep mutation's closing check on the account entry
@@ -759,7 +799,7 @@ func (e *entry) playWaiting() bool {
 	}
 	e.api.mu.Lock()
 	defer e.api.mu.Unlock()
-	return e.api.waiting > 0 || e.api.foreground > 0
+	return e.api.waiting > 0 || e.api.foreground > 0 || e.api.reads.ordinary > 0
 }
 
 // keepWaitError is Keep's own wait on an account: retryable at until.

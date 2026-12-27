@@ -148,8 +148,7 @@ func (p *pass) lookBetter(j keep.Job, l look) look {
 	return l
 }
 
-// barsUpgrade reports whether a block or a pin keeps what an upgrade brings from its
-// title now.
+// barsUpgrade reports whether the title cannot have what an upgrade brings now (Bars).
 func (p *pass) barsUpgrade(key core.RatingKey, r core.Release) bool {
 	return p.up != nil && p.Bars != nil && p.Bars(key, r)
 }

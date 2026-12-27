@@ -83,7 +83,7 @@ func TestBindingFrame(t *testing.T) {
 			}
 			stop()
 			<-done
-			if got, ok := m.Lookup(j.TitleKey, keep.AutoSlot); !ok || got.ReleaseID != rel.ID {
+			if got := m.LookupAll(j.TitleKey, nil); len(got) != 1 || got[0].ReleaseID != rel.ID {
 				t.Error("Ready record used another release", got)
 			}
 		})
