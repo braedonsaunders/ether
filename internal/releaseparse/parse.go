@@ -422,8 +422,14 @@ var theatreCopyTags = []string{
 }
 
 // joinedCinemaTag matches a cinema tag written straight onto the resolution
-// ("1080pCAM", "720pHDTS"), where neither half is a token of its own.
-var joinedCinemaTag = regexp.MustCompile(`(?i)\b((?:2160|1080|720|576|540|480|360)[pi])((?:HD|HQ|NEW)?CAM(?:RIP)?|(?:HD)?T[SC](?:RIP)?|TELESYNC|TELECINE)\b`)
+// ("1080pCAM", "720pHDTS"), where neither half is a token of its own. An
+// interlaced picture ("1080i") comes from television, not from a cinema.
+// joinedShortTag is a bare TS or TC there: TV captures carry TS for "transport
+// stream", so like the separate tag it gives way to any other source.
+var (
+	joinedCinemaTag = regexp.MustCompile(`(?i)\b((?:2160|1080|720|576|540|480|360)p)((?:HD|HQ|NEW)?CAM(?:RIP)?|HDT[SC]|(?:HD)?T[SC]RIP|TELESYNC|TELECINE)\b`)
+	joinedShortTag  = regexp.MustCompile(`(?i)\b((?:2160|1080|720|576|540|480|360)p)(T[SC])\b`)
+)
 
 // overrideSource applies the CAM and screener overrides to source: an explicit
 // low-quality tag outranks a contradictory WEB/BD claim. Only release
@@ -471,6 +477,7 @@ var (
 
 func parseNativeSource(metadata string, source core.Source) core.NativeSource {
 	metadata = joinedCinemaTag.ReplaceAllString(metadata, "$1 $2")
+	metadata = joinedShortTag.ReplaceAllString(metadata, "$1 $2")
 	switch {
 	case telecineTag.MatchString(metadata):
 		return core.NativeSourceTelecine
@@ -1610,7 +1617,7 @@ func parseSource(upper string, metadataWeb bool) core.Source {
 		return core.SourceWEBDL
 	case containsAny(upper, "HDCAM", " HD CAM", " CAM ", " CAM-", "CAMRIP", "HQCAM", "HDTS", "HD-TS", "TSRIP", "HDTC", "HD-TC", " TELESYNC", " TELECINE", " TS ", " TC ", "-TS ", "-TC "):
 		return core.SourceCam
-	case strings.HasSuffix(strings.TrimSpace(upper), "CAM"):
+	case strings.HasSuffix(strings.TrimSpace(upper), "CAM"), joinedShortTag.MatchString(upper):
 		return core.SourceCam
 	}
 	return core.SourceUnknown
