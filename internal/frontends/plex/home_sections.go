@@ -347,6 +347,13 @@ func pluginRowContext(id string) string {
 	return strings.ToLower(parts[2])
 }
 
+// pluginContinueShelf reports a plugin library's own Continue row
+// ("plugin:<view>:continue"), not a shelf the plugin declares.
+func pluginContinueShelf(id string) bool {
+	parts := strings.Split(rowHubID(id), ":")
+	return len(parts) == 3 && parts[0] == "plugin" && parts[2] == "continue"
+}
+
 // Keep the phase that was active when the request stopped, even when the
 // builder continues assembling fallback rows on the canceled context.
 func traceSectionHubPhase(ctx context.Context, phase string) {
@@ -1434,7 +1441,12 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			allRows = s.arrangeScopedHomeRows(ctx, pr, allRows, layoutIDs, layoutTitles, rowSections, onlySection, excludeContinue, promoteContinue)
 			if pinnedLibraries != nil {
 				allRows = slices.DeleteFunc(allRows, func(row model.Hub) bool {
-					return row.Library != 0 && !row.ExplicitLibrary && !pinnedLibraries[row.Library]
+					library := row.Library
+					if sec := rowSections[row.HubIdentifier]; library == 0 && isPluginKindSection(sec) && pluginContinueShelf(row.HubIdentifier) {
+						// It takes Home's Continue Watching row, which names no library.
+						library = int64(sectionLibraryID(sec))
+					}
+					return library != 0 && !row.ExplicitLibrary && !pinnedLibraries[library]
 				})
 			}
 			if onlySection == 0 && !shelves {
