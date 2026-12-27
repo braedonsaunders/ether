@@ -130,7 +130,13 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	if entry != nil && entry.key == p.key && entry.userID == pr.User.ID {
 		p.inheritAudioProcessing(expected.audioProcessing)
 	}
-	if !ok || ps == nil || !p.sameSettings(expected) {
+	settings := p
+	if ok && ps != nil && entry.started && !entry.requested.restartEncoder && entry.offset == p.offset && s.progressiveStreamLive(p.sessionID) {
+		// The admitted source fields are stored by prepare, not supplied
+		// by the loader. The source binding was checked above.
+		settings.sourceRevision, settings.sourceRelease = expected.sourceRevision, expected.sourceRelease
+	}
+	if !ok || ps == nil || !settings.sameSettings(expected) {
 		_, ps, _, err = s.prepare(ctx, startPR, &p)
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
@@ -232,4 +238,18 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), ps.ID)
 	defer finish()
 	stream.ServeHTTP(w, r)
+}
+
+// progressiveStreamLive reports whether a repeated start can join the running
+// progressive output. A stopped or failed one has to be prepared again.
+func (s *Server) progressiveStreamLive(sessionID string) bool {
+	existing, ok := s.plexHLSSession(sessionID)
+	if !ok || existing == nil || frontend.OutputStopped(existing) {
+		return false
+	}
+	if _, progressive := existing.(frontend.HTTPSession); !progressive {
+		return false
+	}
+	failed, ok := existing.(frontend.ProgressiveFailureSession)
+	return !ok || !failed.ProgressiveFailed()
 }
