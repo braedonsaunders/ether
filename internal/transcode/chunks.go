@@ -1644,6 +1644,7 @@ func (s *Session) collectChunks(r *run, exited bool) {
 		}
 		done[n] = true
 		r.produced++
+		r.markDecodeHealthy()
 		if n > r.maxDone {
 			r.maxDone = n
 		}

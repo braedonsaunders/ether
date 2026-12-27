@@ -29,3 +29,28 @@ func TestHTTPMatroskaPublishesOnlyCompleteElements(t *testing.T) {
 		t.Fatalf("complete stream: %v", err)
 	}
 }
+
+func TestHTTPMatroskaNotifyWaitsForCompleteCluster(t *testing.T) {
+	header := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff}
+	tracks := []byte{0x16, 0x54, 0xae, 0x6b, 0x82, 0xaa, 0xbb}
+	cluster := []byte{0x1f, 0x43, 0xb6, 0x75, 0x83, 1, 2, 3}
+
+	headersOnly := append(bytes.Clone(header), tracks...)
+	var out bytes.Buffer
+	clusters := 0
+	if err := copyHTTPMatroskaNotify(&out, bytes.NewReader(headersOnly), func() { clusters++ }); err != nil {
+		t.Fatalf("headers only: %v", err)
+	}
+	if clusters != 0 {
+		t.Fatalf("onCluster called %d times for headers only, want 0", clusters)
+	}
+
+	out.Reset()
+	withCluster := append(bytes.Clone(headersOnly), cluster...)
+	if err := copyHTTPMatroskaNotify(&out, bytes.NewReader(withCluster), func() { clusters++ }); err != nil {
+		t.Fatalf("headers with cluster: %v", err)
+	}
+	if clusters != 1 {
+		t.Fatalf("onCluster called %d times for single cluster, want 1", clusters)
+	}
+}

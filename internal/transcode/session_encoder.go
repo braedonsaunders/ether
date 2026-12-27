@@ -1377,7 +1377,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			runLog.Debug("ffmpeg progress", "frame", p.Frame, "outTime", p.OutTime, "speed", p.Speed, "fps", p.FPS)
 		}
 	}}
-	corruption := newDecodeCorruption()
+	corruption := newDecodeCorruption(decodeGuardVideoStream(spec))
 	stderr := &lineWriter{fn: func(l string) {
 		if manifest, _, ok := pceSeekInput(spec); ok {
 			l = strings.ReplaceAll(l, manifest, "[source]")

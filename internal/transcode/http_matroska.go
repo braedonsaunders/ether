@@ -65,6 +65,10 @@ func readHTTPMatroskaElement(r io.Reader) (id uint64, size int64, header []byte,
 }
 
 func copyHTTPMatroska(w io.Writer, r io.Reader) error {
+	return copyHTTPMatroskaNotify(w, r, nil)
+}
+
+func copyHTTPMatroskaNotify(w io.Writer, r io.Reader, onCluster func()) error {
 	// The first element is the EBML header, followed by the Segment master.
 	id, n, header, err := readHTTPMatroskaElement(r)
 	if err != nil || id != mkvEBML || n < 0 || n > httpMatroskaElementLimit {
@@ -103,6 +107,9 @@ func copyHTTPMatroska(w io.Writer, r io.Reader) error {
 		}
 		if _, err = element.WriteTo(w); err != nil {
 			return err
+		}
+		if id == mkvCluster && onCluster != nil {
+			onCluster()
 		}
 	}
 }

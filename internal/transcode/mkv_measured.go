@@ -415,6 +415,7 @@ func (s *Session) publishMeasuredMatroska(r *run, path string, cut matroskaCut) 
 	s.done[0][n] = true
 	s.preparationLocked("first-segment", 0)
 	r.produced++
+	r.markDecodeHealthy()
 	r.maxDone = n
 	// The assembled segment has committed and no chunks are pending.
 	// Adopt here even if manifest reloads arrive during assembly.

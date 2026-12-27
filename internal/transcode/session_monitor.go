@@ -506,6 +506,7 @@ func (s *Session) poll(r *run, playlist string, exited bool) {
 		}
 		s.preparationLocked("first-segment", t)
 		r.produced++
+		r.markDecodeHealthy()
 		r.maxDone = n
 		r.pollNext = n + 1
 		s.done[t][n] = true
