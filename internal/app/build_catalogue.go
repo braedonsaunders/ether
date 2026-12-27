@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
+	"github.com/braedonsaunders/ether/internal/viewerlang"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -132,6 +133,14 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("catalog: %w", err)
 	}
 	a.catalog.OnLibraryMembershipRefreshed(a.libraries.ContentsChanged)
+	a.viewerLanguages = viewerlang.New(a.db, func() string { return a.cfg.Read().Catalog.Language })
+	a.viewerLanguages.OnChange(a.catalog.WakeTitleTexts)
+	a.catalog.SetViewerLanguages(a.viewerLanguages.Languages)
+	a.catalog.SetViewerLanguagesRead(a.viewerLanguages.ReadLanguages)
+	a.catalog.SetViewerLanguage(func(ctx context.Context) string {
+		return a.viewerLanguages.Language(ctx, core.CatalogViewerID(ctx))
+	})
+	a.catalog.SetTitleTextYield(a.somebodyWatches)
 	a.catalog.SetTallyPendingHealth(func(problem string) {
 		if problem == "" {
 			a.observeSystemHealth("library_totals", "ok", "library totals are up to date with releases")

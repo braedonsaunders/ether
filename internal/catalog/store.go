@@ -1520,6 +1520,8 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 	var aliases []sourceAliasWrite
 	var aliasLocks sourceAliasLocks
 	packedKeys := packedWriteKeys(titles)
+	texts := titleTextRows(titles)
+	var textWrote titleTextWrite
 	const networkBatchMin = 4
 	tryNetworkBatch := anyShows && len(items) >= networkBatchMin
 	// A tracked chunk classifies each write from the rows it read first.
@@ -1721,6 +1723,15 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 				return err
 			}
 		}
+		if len(texts) > 0 {
+			kept, err := syncedTitleTexts(ctx, tx, texts)
+			if err != nil {
+				return err
+			}
+			if textWrote, err = writeTitleTexts(ctx, tx, kept, now); err != nil {
+				return err
+			}
+		}
 		for _, f := range after {
 			if err := f(ctx, tx); err != nil {
 				return err
@@ -1756,6 +1767,9 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 		}
 	}
 	c.writeGen.Add(1)
+	if textWrote.text {
+		c.titleTextChanged(textWrote.names)
+	}
 	c.publishSourceAliases(ctx, aliases, titles)
 	if len(fresh) > 0 {
 		const plannerGrowthBatch = 4096
