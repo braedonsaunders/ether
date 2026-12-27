@@ -11,8 +11,8 @@ open it, and follow the wizard in the browser. No terminal is needed.
 Linux packages and Docker are further down. Packaged installers bundle
 FFmpeg and FFprobe.
 
-Signed macOS releases open normally. An unsigned build needs one right-click -> Open the first time.
-The Windows installer is unsigned and may trigger SmartScreen.
+The macOS app is signed and notarized since 0.4.2. macOS asks once before it opens it.
+The Windows installer is signed. SmartScreen can still ask while a version is new.
 The automatic-update manifest is signed separately with Ether's release key.
 
 If you already have an Ether executable, run it and open
@@ -74,8 +74,7 @@ from an elevated prompt, or from the tray menu.
    running the previous release, it restarts the server once onto the
    new one.
 
-Requires macOS 13+. Signing and notarisation depend on the published package;
-check its release notes before installing.
+Requires macOS 13+.
 
 ## Linux (.deb / .rpm)
 
