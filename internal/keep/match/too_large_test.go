@@ -48,7 +48,7 @@ func TestTooLargeIsOneAccountsNo(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, picked %t", tc.name, picked), func(t *testing.T) {
 				ctx := t.Context()
 				s, j := execution(t)
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 				s.Download = func() bool { return true }
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
@@ -112,7 +112,7 @@ func TestTooLargePackBesideAnEpisode(t *testing.T) {
 		rows[0].Name, rows[0].Size = "Signal.S01.1080p", 4*gb
 		rows[0].Target = &core.ReleaseTarget{Season: 1, Episode: 2, FileName: file}
 		rows[1].Size = 8 * gb
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 		h := newHousehold(t, &s, "one")
 		h.answer["one"] = func() (bool, error) {
 			if len(h.sent) == 0 {
@@ -139,7 +139,7 @@ func TestTooLargeForAll(t *testing.T) {
 				for i := range rows {
 					rows[i].Size = int64(60+i) * gb
 				}
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
 					j = must(s.Store.UpdateJob(t.Context(), j))
@@ -149,7 +149,7 @@ func TestTooLargeForAll(t *testing.T) {
 					h.answer[id] = says(true, debrid.ErrTooLarge)
 				}
 				j = h.followFor(j, 28*24*time.Hour)
-				if !slices.Equal(h.sent, accounts) || (j.Status == keep.JobFailed) != picked || j.Adds != 1 {
+				if !slices.Equal(h.sent, accounts) || (j.Status == keep.JobFailed) != picked || j.Adds != len(accounts) {
 					t.Fatalf("sent %v: %+v", h.sent, j)
 				}
 				if picked {
@@ -166,7 +166,7 @@ func TestTooLargeForAll(t *testing.T) {
 				}
 				h.now = h.now.Add(24 * time.Hour)
 				j = follow(t, s, j)
-				if h.took(j, "one"); j.Adds != 3 || len(h.sent) != len(accounts)+1 {
+				if h.took(j, "one"); j.Adds != 2*len(accounts)+1 || len(h.sent) != len(accounts)+1 {
 					t.Errorf("then sent %v: %+v", h.sent, j)
 				}
 			})

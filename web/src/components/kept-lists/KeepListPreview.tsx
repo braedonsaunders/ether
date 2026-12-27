@@ -88,7 +88,7 @@ export function KeepListPreview({
 function Begins({ of, neverRead }: { of: PreviewedChoice; neverRead: boolean }) {
   const {
     choice,
-    preview: { titles, counts, stopped, films, shows, days, versions },
+    preview: { titles, counts, stopped, films, shows, versions },
   } = of;
   const kept = films.kept + shows.kept;
   const kinds = [
@@ -108,7 +108,6 @@ function Begins({ of, neverRead }: { of: PreviewedChoice; neverRead: boolean }) 
     shows.seasons
       ? tn(shows.seasons, "{count} season to look for", "{count} seasons to look for")
       : "",
-    days ? tn(days, "At least about {count} day", "At least about {count} days") : "",
   ].filter(Boolean);
   const details = [
     films.waiting

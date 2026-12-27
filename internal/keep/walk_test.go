@@ -444,7 +444,7 @@ func TestListRests(t *testing.T) {
 	rests("beside an older server", knownRetry)
 	older = false
 	limited := true
-	w.svc.ListShares = func(context.Context) ([]SourceShare, error) {
+	w.svc.ListShares = func(context.Context, ...core.KeepAsker) ([]SourceShare, error) {
 		if !limited {
 			return nil, nil
 		}
@@ -478,43 +478,83 @@ func TestListRests(t *testing.T) {
 	}
 }
 
-// What waits for a full account rests the list only while no other account has room. What waits
-// for its turn does in any case. With one account all wait for that.
+// While no account takes a new title the list has none begun, for that would only stand in
+// line, unless Usenet may have it. While one takes them, what waits for a download, or for an
+// account past those that said no, holds up nothing; what is in line for the same add, or for
+// its turn, does.
 func TestListRestsForRoom(t *testing.T) {
 	one, both := []string{"a"}, []string{"a", "b"}
+	hour, soon := time.Hour, 2*time.Minute
 	for _, tc := range []struct {
-		name   string
-		takers []string
-		full   []string
-		queued bool
-		rests  bool
+		name string
+		// Who takes adds and who is full, or what the leader knows: until when none takes one.
+		takers, full []string
+		until        *time.Duration
+		usenet       bool
+		free         bool // no source has a limit
+		need, skip   string
+		waiting      int
+		rests        time.Duration // 0 for not
+		two          bool          // each of them in two versions, that both wait
 	}{ // they wait for a
-		{"one is full", one, one, false, true},
-		{"one is paused", one, nil, false, true},
-		{"both are paused", both, nil, false, true},
-		{"it is paused, the other is full", both, []string{"b"}, false, true},
-		{"it is full, the other has room or is paused", both, one, false, false},
-		{"it is full and cannot be read, the other has room", []string{"b"}, one, false, false},
-		{"both are full", both, both, false, true},
-		{"none takes adds that can be read", nil, one, false, true},
-		{"their turn is to come", both, one, true, true},
+		{name: "one is full", takers: one, full: one, need: NeedAdd, waiting: walkWaiting, rests: walkRest},
+		{name: "both are full", takers: both, full: both, need: NeedAdd, waiting: walkWaiting, rests: walkRest},
+		{name: "none takes adds that can be read", full: one, need: NeedAdd, waiting: walkWaiting, rests: walkRest},
+		{name: "it is full, the other has room, and they are in line for an add", takers: both, full: one, need: NeedAdd, waiting: walkWaiting, rests: walkRest},
+		{name: "and no source has a limit", takers: both, full: one, free: true, need: NeedAdd, waiting: walkWaiting, rests: walkRest},
+		{name: "one less", takers: both, full: one, need: NeedAdd, waiting: walkWaiting - 1},
+		{name: "in line for a download", takers: both, full: one, need: NeedDownload, waiting: walkWaiting},
+		{name: "in line past one that said no", takers: both, full: one, need: NeedAdd, skip: "account b", waiting: walkWaiting},
+		{name: "one less, in two versions", takers: both, full: one, need: NeedAdd, waiting: walkWaiting - 1, two: true},
+		{name: "in two versions", takers: both, full: one, need: NeedAdd, waiting: walkWaiting, two: true, rests: walkRest},
+		{name: "their turn is to come", takers: both, waiting: walkWaiting, rests: walkRest},
+		{name: "the leader knows of one", until: new(time.Duration), need: NeedDownload, waiting: walkWaiting},
+		{name: "but they are in line for it", until: new(time.Duration), need: NeedAdd, waiting: walkWaiting, rests: walkRest},
+		{name: "none for two minutes", until: &soon, rests: soon},
+		{name: "none for an hour", until: &hour, rests: walkRest},
+		{name: "and no source has a limit then", until: &hour, free: true, rests: walkRest},
+		{name: "Usenet may have it", until: &hour, usenet: true},
+		{name: "and they wait", until: &hour, usenet: true, need: NeedDownload, waiting: walkWaiting, rests: walkRest},
+		{name: "and wait where no source has a limit", until: &hour, usenet: true, free: true, need: NeedDownload, waiting: walkWaiting},
 	} {
 		w := newWalkWorld(t)
 		titles := w.films(1, walkWaiting+1)
-		w.svc.ListShares = func(context.Context) ([]SourceShare, error) { return []SourceShare{{ID: "one", Day: 40}}, nil }
+		w.svc.ListShares = func(context.Context, ...core.KeepAsker) (shares []SourceShare, err error) {
+			if !tc.free {
+				shares = []SourceShare{{ID: "one", Day: 40}}
+			}
+			return shares, nil
+		}
 		w.svc.Takers = func() []string { return tc.takers }
+		for _, title := range titles[:tc.waiting] {
+			if tc.two {
+				keptIn(t, w.s, title.Key, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
+			}
+		}
+		if tc.until != nil {
+			w.svc.Takes = func(_ context.Context, now time.Time) (until time.Time, usenet bool, err error) {
+				if *tc.until > 0 {
+					until = now.Add(*tc.until)
+				}
+				return until, tc.usenet, nil
+			}
+		}
 		w.term()
 		w.search(titles[walkWaiting:])
-		w.exec(`INSERT INTO keep_identities(provider_id,credential_fp,account_fp) VALUES('room a','a','account a'),('room b','b','account b')`)
-		w.exec(`UPDATE keep_jobs SET batch='list-X',outcome='waiting',wait_account_fp='account a',wait_provider_id='room a' WHERE title_key<?`, int64(titles[walkWaiting].Key))
-		if tc.queued {
-			w.exec(`UPDATE keep_jobs SET status='queued',wait_account_fp='',wait_provider_id='' WHERE title_key<?`, int64(titles[walkWaiting].Key))
+		waiting := int64(titles[tc.waiting].Key)
+		w.exec(`UPDATE keep_jobs SET batch='list-X',outcome='waiting',wait_account_fp='account a',wait_provider_id='room a',wait_need=?,wait_skip=? WHERE title_key<?`, tc.need, tc.skip, waiting)
+		if tc.need == "" {
+			w.exec(`UPDATE keep_jobs SET status='queued',wait_account_fp='',wait_provider_id='' WHERE title_key<?`, waiting)
 		}
 		for _, a := range tc.full {
 			w.exec(`INSERT INTO keep_account_full(credential_fp,until) VALUES(?,?)`, a, ms(w.clock.db.Add(time.Hour)))
 		}
-		if got := w.next(); (got == 0) != tc.rests {
+		got := w.next()
+		if (got == 0) != (tc.rests > 0) {
 			t.Errorf("%s: film %d", tc.name, got)
+		}
+		if _, at := w.walks.More(); tc.rests > 0 && at.Sub(w.clock.db) != tc.rests {
+			t.Errorf("%s: until %v", tc.name, at.Sub(w.clock.db))
 		}
 	}
 }
@@ -1018,7 +1058,7 @@ func TestLongList(t *testing.T) {
 			}
 			w := newWalkWorld(t)
 			ctx := t.Context()
-			w.svc.ListShares = func(context.Context) ([]SourceShare, error) {
+			w.svc.ListShares = func(context.Context, ...core.KeepAsker) ([]SourceShare, error) {
 				if tc.share == 0 {
 					return nil, nil
 				}
@@ -1154,15 +1194,16 @@ func TestTurnWithoutASource(t *testing.T) {
 	}{
 		{"an error", func(w *walkWorld) { step(w, false, PassedFailed) }, PassedFailed, 0},
 		{"it is not out yet", func(w *walkWorld) { step(w, false, PassedUnwanted) }, PassedUnwanted, 0},
+		{"it stands in line for an account", func(w *walkWorld) { step(w, false, PassedLine) }, PassedLine, 0},
 		{"it is another episode now", func(w *walkWorld) { step(w, false, PassedUnknown) }, PassedUnknown, 0},
 		{"nobody keeps it any more, before its step", func(w *walkWorld) { must(w.svc.UnkeepTitle(t.Context(), w.one, film)) }, PassedUnwanted, 0},
 		{"a person's job took the place of its own, before its step", func(w *walkWorld) { w.exec(`UPDATE keep_jobs SET batch='X' WHERE status='queued'`) }, PassedBusy, 0},
 		{"nobody may be asked", func(w *walkWorld) {
-			w.walks.Service.NoSources = func(string) bool { return true }
+			w.walks.Service.NoSources = func(core.KeepAsker) bool { return true }
 			step(w, false, PassedUnwanted)
 		}, PassedNoSource, 0},
 		{"a copy without a search", func(w *walkWorld) {
-			w.walks.Service.NoSources = func(string) bool { return true }
+			w.walks.Service.NoSources = func(core.KeepAsker) bool { return true }
 			step(w, true, "")
 		}, "", 0},
 		{"the server stopped", func(w *walkWorld) { w.term() }, "", 1},
@@ -1184,6 +1225,37 @@ func TestTurnWithoutASource(t *testing.T) {
 		}
 		if _, at := w.walks.More(); tc.left == 1 && at.Sub(w.clock.db) != walkRetry {
 			t.Errorf("%s: at %v", tc.name, at)
+		}
+	}
+}
+
+// What an earlier list got for one version of a title is not what this one began: that another
+// version stands in line now is no search.
+func TestTurnGoesByItsOwnList(t *testing.T) {
+	for _, earlier := range []bool{true, false} {
+		w := newWalkWorld(t)
+		ctx, title := t.Context(), w.films(1, 1)[0]
+		check(t, w.svc.SetVersions(ctx, w.one, title.Key, []Version{{ID: AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}}, nil))
+		at := w.clock.db
+		if earlier {
+			at = at.Add(-time.Hour)
+		}
+		for _, id := range must(w.s.readIDs(ctx, `SELECT id FROM keep_titles WHERE title_key=? ORDER BY id`, int64(title.Key))) {
+			w.waits(id, JobNoRelease, 6*time.Hour)
+		}
+		w.search([]WalkTitle{title})
+		j, ok, err := w.walks.Next(ctx)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		_, a := core.WithSourceAnswers(ctx)
+		w.walks.Stepped(j, a, false, PassedLine)
+		first := must(w.s.Find(ctx, title.Key, ScopeTitle, AutoSlot)).ID
+		w.exec(`UPDATE keep_jobs SET status='waiting',outcome='no-release',due_at=?,wait_until=due_at WHERE status='queued'`, ms(w.clock.db.Add(time.Hour)))
+		w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL,batch='list-X',created_at=? WHERE id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=?)`, ms(at), first)
+		w.next()
+		if l := w.list(); (l.Passed[PassedLine] == 1) != earlier || (l.Searched == 1) == earlier || (l.Began == 1) == earlier {
+			t.Errorf("made by an earlier list %v: %+v", earlier, l)
 		}
 	}
 }
@@ -1337,9 +1409,9 @@ func TestWalkPlans(t *testing.T) {
 			{"at work", "keep_walk_titles", walkBegunSQL, []any{""}},
 			{"next", "keep_walk_titles_next", walkNextSQL, []any{""}},
 			{"its jobs", "keep_jobs", walkJobsSQL, []any{1000005}},
-			{"what came of it", "keep_jobs", walkBeganSQL, []any{1000005}},
-			{"how many wait", "keep_jobs_walk", `SELECT 1 FROM ` + walkWaitingSQL + ` LIMIT 20`, nil},
-			{"but not for a full account", "keep_jobs_walk", `SELECT 1 FROM ` + walkWaitingSQL + notForFullSQL + ` LIMIT 20`, []any{1}},
+			{"what came of it", "keep_jobs", walkBeganSQL, []any{1000005, SearchMany}},
+			{"how many wait", "keep_jobs_walk", `SELECT j.title_key FROM ` + walkWaitingSQL + ` LIMIT 80`, nil},
+			{"how many while an account takes one", "keep_jobs_walk", `SELECT j.title_key FROM ` + walkWaitingSQL + behindSQL + ` LIMIT 80`, []any{1}},
 			{"what is put off", "keep_walk_titles", putsOffSQL, []any{SearchMany, 1, SearchMany, 1}},
 			{"or for its season", "keep_season_searches", putsOffSeasonSQL, []any{SearchMany, 2, 3, 2, 3, 4}},
 			{"an upgrade in vain", "keep_jobs_", vainUpgradeSQL, []any{1, 1}},
@@ -1353,7 +1425,7 @@ func TestWalkPlans(t *testing.T) {
 				if (q.query == putsOffSQL || q.query == putsOffSeasonSQL) && (strings.Contains(plan, "keep_walk_titles_next") || !strings.Contains(plan, "title_key")) {
 					t.Errorf("%s, old statistics %v, reads the list for each:\n%s", q.name, old, plan)
 				}
-				if !strings.Contains(plan, q.index) || strings.Contains(plan, "SCAN keep_walk_titles") || strings.Contains(plan, "SCAN k\n") || strings.Contains(plan, "SCAN j\n") || strings.Contains(small.Replace(plan), "Seq Scan on") {
+				if !strings.Contains(plan, q.index) || strings.Contains(plan, "SCAN keep_walk_titles") || strings.Contains(plan, "SCAN k\n") || strings.Contains(plan, "SCAN j\n") || strings.Contains(small.Replace(plan), "Seq Scan on") || strings.HasPrefix(q.name, "how many") && (strings.Contains(plan, "Aggregate") || strings.Contains(plan, "Sort") || strings.Contains(plan, "TEMP B-TREE")) {
 					t.Errorf("%s, old statistics %v, reads all:\n%s", q.name, old, plan)
 				}
 			}

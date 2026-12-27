@@ -229,7 +229,11 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 	case path == "/cache/info":
 		class, body = "cache", `[{"cached":true}]`
 	case path == "/torrents/checkcached":
-		class, body = "cache", fmt.Sprintf(`{"success":true,"data":{"%s":{"name":"Film","size":2000000000,"hash":"%s"}}}`, q.Get("hash"), q.Get("hash"))
+		var held []string
+		for _, hash := range strings.Split(strings.Join(q["hash"], ","), ",") {
+			held = append(held, fmt.Sprintf(`"%[1]s":{"name":"Film","size":2000000000,"hash":"%[1]s"}`, hash))
+		}
+		class, body = "cache", `{"success":true,"data":{`+strings.Join(held, ",")+`}}`
 	}
 	if body == "" {
 		code, body = 404, "{}"
@@ -317,14 +321,14 @@ func TestRequestsForManyAdds(t *testing.T) {
 								}
 								return &core.Title{Key: k, Type: core.TypeMovie, Title: file, Year: 1999}, nil
 							},
-							Search: func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+							Search: func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 								i := 0
 								for title.Key != key(i) {
 									i++
 								}
 								return []core.Release{{ID: fmt.Sprintf("r%d", i), IndexerID: "idx", Name: name, Size: 2_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: fmt.Sprintf("%040x", i/tc.share+1)}}, nil
 							},
-							Inventories: svc.KeepInventories, Add: svc.AcquireForKeep, ResumeSelection: svc.ResumeKeepSelection,
+							Inventories: svc.KeepInventories, Add: svc.AcquireForKeep, AddIn: svc.KeepAddIn, ResumeSelection: svc.ResumeKeepSelection,
 							Claim: svc.ReadKeepClaim, RemovalStarted: svc.KeepAdoptionRemovalStarted,
 						}.LeaderPass,
 						Reconcile: &runner.Reconcile{Credentials: svc.KeepCredentials, Observe: svc.ObserveKeepAccount, RemovalStarted: svc.KeepAdoptionRemovalStarted,
@@ -337,7 +341,7 @@ func TestRequestsForManyAdds(t *testing.T) {
 				for ; open > 0 && turns < 2000; turns++ {
 					life, die := context.WithCancel(ctx)
 					a.die = die
-					err := runner.TurnOnce(life, r, "node")
+					next, err := runner.TermNext(r, "node")(life)
 					died := life.Err() != nil
 					if die(); !died {
 						check(t, err)
@@ -347,7 +351,14 @@ func TestRequestsForManyAdds(t *testing.T) {
 					if died || restart && a.lose == 0 && open <= titles/2 {
 						r, restart = start(), false
 					}
-					if at := time.UnixMilli(due); at.After(a.now()) {
+					if died {
+						continue // the next leader begins at once
+					}
+					at := time.UnixMilli(due)
+					if !next.IsZero() && next.Before(at) {
+						at = next
+					}
+					if at.After(a.now()) {
 						a.advance(at.Sub(a.now()))
 					}
 				}

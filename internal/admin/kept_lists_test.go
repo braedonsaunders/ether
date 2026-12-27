@@ -60,7 +60,7 @@ func TestKeptListsAPI(t *testing.T) {
 		t.Errorf("films are kept in %v as well", got["versions"])
 	}
 	films := got["films"].(map[string]any)
-	if got["titles"] != 3.0 || got["counts"] != 2.0 || films["counts"] != 2.0 || films["kept"] != 1.0 || films["held"] != 1.0 || got["days"] != 0.0 {
+	if got["titles"] != 3.0 || got["counts"] != 2.0 || films["counts"] != 2.0 || films["kept"] != 1.0 || films["held"] != 1.0 {
 		t.Fatalf("preview %v", got)
 	}
 	if got := f.lists("owner", "GET", "", "", 200); got["ready"] != false || len(got["missing"].([]any)) != 1 || len(got["lists"].([]any)) != 0 {

@@ -1,7 +1,7 @@
 import { t, tn } from "../i18n";
 import { ApiError, apiFetch } from "./api";
 import { copyRefusal } from "./keptUpgrade";
-import type { EtherConfig, KeepVersion } from "./types";
+import type { EtherConfig, KeepVersion, ReleaseSources } from "./types";
 
 /** The version every kept title has (config.KeepVersionHousehold). */
 export const HOUSEHOLD = "household";
@@ -108,13 +108,31 @@ export const keptVersionsApi = {
 export const furtherVersions = (config: EtherConfig): KeepVersion[] =>
   (config.keep?.versions ?? []).filter((v) => v.id !== HOUSEHOLD);
 
-/** The versions that have a profile already, but for that with this id. "" is the first one. */
-export const withProfile = (config: EtherConfig, profile: string, id: string): string[] => [
-  ...(profile === config.quality.default ? [""] : []),
+/** Where the copies of a version come from: its own choice, or that of the first one. */
+export const sourcesOf = (config: EtherConfig, v?: KeepVersion): ReleaseSources =>
+  v?.sources ?? config.keep?.versions?.find(({ id }) => id === HOUSEHOLD)?.sources ?? {};
+
+/**
+ * The versions that have a profile already, but for that with this id. "" is the first one. With
+ * sources only those that take copies from there too.
+ */
+export const withProfile = (
+  config: EtherConfig,
+  profile: string,
+  id: string,
+  sources?: ReleaseSources,
+): string[] => [
+  ...(profile === config.quality.default && alike(config, undefined, sources) ? [""] : []),
   ...furtherVersions(config)
-    .filter((v) => v.id !== id && v.profile === profile)
+    .filter((v) => v.id !== id && v.profile === profile && alike(config, v, sources))
     .map((v) => v.name ?? ""),
 ];
+
+function alike(config: EtherConfig, v: KeepVersion | undefined, sources?: ReleaseSources) {
+  const other = sourcesOf(config, v);
+  const ids = (s: ReleaseSources) => [...(s.indexers ?? [])].sort().join("\n");
+  return !sources || ((other.from || "") === (sources.from || "") && ids(other) === ids(sources));
+}
 
 /**
  * The profile that a new version begins with: that for people outside, else the first one, that

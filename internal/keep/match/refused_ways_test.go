@@ -47,7 +47,7 @@ func TestRefusedInASearch(t *testing.T) {
 			s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool {
 				return blocked && m.of(rows[0].ID, rows[0].InfoHash, r)
 			}})
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			inventories := s.Inventories
 			s.Inventories = func(ctx context.Context) []debrid.KeepInventory {
 				out := inventories(ctx)
@@ -91,7 +91,7 @@ func TestRefusedInAHeldPack(t *testing.T) {
 				t.Errorf("together: %v, %v", got, err)
 			}
 			var searched []int
-			w.Search = func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
+			w.Search = func(_ context.Context, title *core.Title, _ core.KeepAsker) ([]core.Release, error) {
 				searched = append(searched, title.Episode)
 				return nil, nil
 			}
@@ -155,7 +155,7 @@ func TestRefusedOnItsWay(t *testing.T) {
 			s.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool {
 				return blocked && r.TorrentInfoHash() == rows[0].InfoHash
 			}})
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 			var said, selected error
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				blocked = when == "before it is sent"
@@ -222,7 +222,7 @@ func TestRefusedWhereItWasLost(t *testing.T) {
 			must(dbOf(w.Store).ExecContext(w.Context(), `UPDATE keep_bindings SET release_name=?,named_hold=hold_id WHERE hold_id IS NOT NULL`, oldName))
 		})
 		w.Store.SetRepairs(keep.RepairEnv{Refused: func(_ core.RatingKey, r core.Release, _ time.Time) bool { return blocked && r.Name == oldName }})
-		w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+		w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return nil, nil }
 		sent := w.answers(debrid.KeepReady, nil)
 		w.run(w.NewPass(), must(w.Store.AddJob(t.Context(), keep.Job{KeepID: two.KeepID, Kind: keep.JobAdd})))
 		if (len(*sent) == 0) != blocked {

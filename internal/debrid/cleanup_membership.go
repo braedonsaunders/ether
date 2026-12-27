@@ -357,7 +357,7 @@ func (s *Service) cleanupRows(ctx context.Context, o Observation, beside []Obser
 	}
 	if err != nil || o.Err != nil || o.Coverage != CoverageComplete || !o.CanShowPresence() || o.whole == nil || !o.whole.complete() ||
 		e.accountFP() != o.CredentialFP || e.config().Kind != o.Kind || claim == "" ||
-		src.DatabaseTime == nil || src.Choices == nil || src.Kept == nil || src.Held == nil || len(o.Rows) > rdListMaxRows {
+		src.DatabaseTime == nil || src.Choices == nil || src.Kept == nil || src.Held == nil || len(o.Rows) > keepListMaxRows {
 		return nil, unnamed, ErrCleanupUnavailable
 	}
 	at, err := src.DatabaseTime(ctx)
@@ -612,7 +612,7 @@ func (s *Service) cleanupPacers(x cleanupIndex, at time.Time) error {
 		if !p.mu.TryLock() {
 			return errCleanupBusy
 		}
-		if len(p.accounts) > rdListMaxRows {
+		if len(p.accounts) > keepListMaxRows {
 			p.mu.Unlock()
 			return ErrCleanupUnavailable
 		}

@@ -29,8 +29,10 @@ import (
 const (
 	requestStep      = 55
 	requestIndexStep = 56
-	// AsksOpen is how many titles a person can ask for at a time.
-	AsksOpen = 10
+	// AsksOpen is how many titles a person can ask for at a time: enough for what somebody
+	// picks in one evening, and still a list that can be read through by who answers. One
+	// that waits costs no request.
+	AsksOpen = 50
 	// MaxRequestWord bounds what is said with a no.
 	MaxRequestWord = 280
 )

@@ -59,7 +59,7 @@ func noes() []saysNo {
 
 // That a service does not take a torrent is about that account. The next one that
 // takes adds has its turn at once, for a pick too, and the first is not asked for it
-// again for a while. All of that is one of the title's ten adds. Once nobody is left
+// again for a while. Each of them is one of the title's tries. Once nobody is left
 // the release is spent, as with the only account, and a pick has failed.
 //
 // Every fifth row is enough for fewer: each answer comes up, and each of the six ways
@@ -79,7 +79,7 @@ func TestANoIsOneAccounts(t *testing.T) {
 					if others == "another takes it" {
 						s, j = execution(t) // its title has a copy then
 					}
-					s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+					s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 					s.Download = func() bool { return false }
 					if picked {
 						j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
@@ -128,7 +128,7 @@ func TestANoIsOneAccounts(t *testing.T) {
 					}
 					want := func(first, other int, spent bool, status keep.JobStatus) {
 						t.Helper()
-						if adds[no.kind] != first || adds[second.kind] != other || j.Adds != 1 || keep.Spent(j.Attempts, "r000", rankedHash(0)) != spent || j.Status != status {
+						if adds[no.kind] != first || adds[second.kind] != other || j.Adds != first+other || keep.Spent(j.Attempts, "r000", rankedHash(0)) != spent || j.Status != status {
 							t.Fatalf("%v adds, want %d and %d; spent %t: %+v", adds, first, other, !spent, j)
 						}
 						if status == keep.JobParked && (j.WaitUntil.After(now) || j.RetryAt.After(now)) {
@@ -159,7 +159,7 @@ func TestANoIsOneAccounts(t *testing.T) {
 					if want(1, 1, false, keep.JobParked); others == "another says no too" { // the next step sees that nobody is left
 						step()
 					}
-					if adds[no.kind] != 1 || adds[second.kind] != 1 || j.Adds != 1 || picked != (j.Status == keep.JobFailed) || !picked && j.Outcome != keep.JobExhausted {
+					if adds[no.kind] != 1 || adds[second.kind] != 1 || j.Adds != 2 || picked != (j.Status == keep.JobFailed) || !picked && j.Outcome != keep.JobExhausted {
 						t.Errorf("%v adds: %+v", adds, j)
 					}
 				})
@@ -176,7 +176,7 @@ func TestNotCachedOnOffcloudToo(t *testing.T) {
 	for _, kinds := range [][]string{{config.DebridRealDebrid, config.DebridOffcloud}, {config.DebridOffcloud, config.DebridRealDebrid}} {
 		t.Run(kinds[0]+" first", func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			s.Download = func() bool { return false }
 			now, adds := executionTime, map[string]int{}
 			svc := accounts(t, s, &now, scriptedProvider(t, s, j, config.DebridRealDebrid, "", new(int)), func(r *http.Request) (int, string, bool) {
@@ -224,10 +224,7 @@ func (h *household) followFor(j keep.Job, long time.Duration) keep.Job {
 	h.Helper()
 	last := h.now.Add(long)
 	for j, _ = turn(h.T, *h.s, j); j.Status == keep.JobParked; j, _ = turn(h.T, *h.s, j) {
-		next := j.WaitUntil
-		if j.RetryAt.After(next) {
-			next = j.RetryAt
-		}
+		next := goesAt(h.T, *h.s, j)
 		if next.After(last) {
 			break
 		}
@@ -239,8 +236,8 @@ func (h *household) followFor(j keep.Job, long time.Duration) keep.Job {
 }
 
 // Whether the others are asked before a send or need an add to find out, whether
-// they come first or last: each is asked once in a job, however long that goes on, and
-// a release is one add. The same with an account that cannot be asked.
+// they come first or last: each is asked once in a job, however long that goes on. The same
+// with an account that cannot be asked.
 func TestAllSaidNo(t *testing.T) {
 	sent, unsent := says(true, core.ErrNotCached), says(false, core.ErrNotCached)
 	base, job := execution(t)
@@ -258,7 +255,7 @@ func TestAllSaidNo(t *testing.T) {
 			for _, first := range []bool{true, false} {
 				t.Run(fmt.Sprintf("%v, the other %s, asked first %t", debrid.KeepNoOf(no), tc.name, !first), func(t *testing.T) {
 					s := base
-					s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(2), nil }
+					s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(2), nil }
 					names := []string{"one", "two"}
 					if !first {
 						slices.Reverse(names)
@@ -280,7 +277,7 @@ func TestAllSaidNo(t *testing.T) {
 							t.Errorf("%s sent at %v", id, at)
 						}
 					}
-					if j.Adds != 2 || j.Status != keep.JobParked {
+					if j.Adds != len(*out) || j.Status != keep.JobParked {
 						t.Errorf("%+v", j)
 					}
 				})
@@ -297,22 +294,23 @@ func TestNotCachedAndThenDownloads(t *testing.T) {
 			s, j := execution(t)
 			downloads := false
 			s.Download = func() bool { return downloads }
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			h := newHousehold(t, &s, "one", "two")
 			h.answer["one"] = says(true, no)
 			j, _ = turn(t, s, j)
 			downloads, h.answer["one"] = true, nil
 			j, _ = turn(t, s, j)
 			h.took(j, "two")
-			if j.Adds != 1 {
+			if j.Adds != 2 {
 				t.Errorf("%+v", j)
 			}
 		})
 	}
 }
 
-// The most that one title sends in a day: ten releases and more, four accounts, none
-// of which has any of them cached. Each account gets each of ten releases once.
+// The most that one title sends in a day: ten adds in all, with ten releases and more and
+// four accounts, none of which has any of them cached. The next release has its turn after
+// each account said no to the one before.
 func TestAddsOfOneTitleInADay(t *testing.T) {
 	names := []string{"one", "two", "three", "four"}
 	for _, tc := range []struct {
@@ -320,14 +318,14 @@ func TestAddsOfOneTitleInADay(t *testing.T) {
 		setup func(*household)
 		want  map[string]int
 	}{
-		{"all need an add to find out", func(*household) {}, map[string]int{"one": 10, "two": 10, "three": 10, "four": 10}},
-		{"the last is asked before", func(h *household) { h.answer["four"] = says(false, core.ErrNotCached) }, map[string]int{"one": 10, "two": 10, "three": 10}},
-		{"the first is asked before", func(h *household) { h.answer["one"] = says(false, core.ErrNotCached) }, map[string]int{"two": 10, "three": 10, "four": 10}},
-		{"the last cannot be read", func(h *household) { h.left = map[string]bool{"four": true} }, map[string]int{"one": 10, "two": 10, "three": 10}},
+		{"all need an add to find out", func(*household) {}, map[string]int{"one": 3, "two": 3, "three": 2, "four": 2}},
+		{"the last is asked before", func(h *household) { h.answer["four"] = says(false, core.ErrNotCached) }, map[string]int{"one": 4, "two": 3, "three": 3}},
+		{"the first is asked before", func(h *household) { h.answer["one"] = says(false, core.ErrNotCached) }, map[string]int{"two": 4, "three": 3, "four": 3}},
+		{"the last cannot be read", func(h *household) { h.left = map[string]bool{"four": true} }, map[string]int{"one": 4, "two": 3, "three": 3}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(14), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(14), nil }
 			h := newHousehold(t, &s, names...)
 			out := h.goesOut()
 			for _, id := range names {
@@ -344,7 +342,7 @@ func TestAddsOfOneTitleInADay(t *testing.T) {
 				}
 				last[a.account+a.release] = a.at
 			}
-			if !maps.Equal(got, tc.want) || j.Adds != keep.MaxAdds || j.Status != keep.JobFailed {
+			if !maps.Equal(got, tc.want) || j.Adds != keep.FirstTries || j.Status != keep.JobFailed {
 				t.Errorf("%v: %+v", got, j)
 			}
 		})
@@ -388,7 +386,7 @@ func TestSeasonGoesOnAfterANo(t *testing.T) {
 }
 
 // After the first account's no the second has the torrent on its way, and finds it too
-// large in a later reading. The release was counted when it was sent, and is once.
+// large in a later reading. That add was counted when it was sent, and is once.
 func TestTooLargeAfterANo(t *testing.T) {
 	for _, no := range []bool{true, false} {
 		s, j := execution(t)
@@ -397,14 +395,18 @@ func TestTooLargeAfterANo(t *testing.T) {
 			h.answer["one"] = says(false, core.ErrNotCached)
 		}
 		j = follow(t, s, j)
-		if h.took(j, "two"); j.Adds != 1 {
+		tries := 1
+		if no {
+			tries = 2 // the first was sent it as well
+		}
+		if h.took(j, "two"); j.Adds != tries {
 			t.Fatalf("%+v", j)
 		}
 		d := must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))[0]
 		h.now = h.now.Add(keep.DispatchReadAfter + time.Hour)
 		in := keep.Settlement{DispatchID: d.ID, No: keep.NoTooLarge, Reading: keep.Reading{State: keep.ReadLookup, At: h.now, Item: keep.ItemFailed, ItemID: d.ItemID}}
 		must(s.Store.SettleDispatch(t.Context(), keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
-		if j = must(s.Store.Job(t.Context(), j.ID)); j.Adds != 1 || len(must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))) != 0 {
+		if j = must(s.Store.Job(t.Context(), j.ID)); j.Adds != tries || len(must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))) != 0 {
 			t.Errorf("a no before %t: %+v", no, j)
 		}
 	}

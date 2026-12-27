@@ -268,30 +268,34 @@ var errRDRowUnread = fmt.Errorf("real-debrid: a row between two pages cannot be 
 // rdListPage is the largest page Real-Debrid documents for GET /torrents.
 const rdListPage = 5000
 
-// A full read can spend four data pages plus one head verification. Bound
+// A full read of Play's can spend four data pages plus one head verification. Bound
 // decoded row count and decompressed response bytes independently.
 const (
-	rdListMaxPages  = 4
-	rdListMaxRows   = 16000
 	rdListPageBytes = 4 << 20
 	rdListMaxBytes  = 8 << 20
 )
 
+// keepListMaxRows is how many of an account's rows Keep reads, on every provider: more
+// than twice what 20,000 kept titles are, and a bound for the memory they take.
+const keepListMaxRows = 50_000
+
 // rdListBounds is what one read of the list may take from the account, and what
-// follows a page over rdListPageBytes: the first is asked for again with fewer
+// follows a page over its bytes: the first is asked for again with fewer
 // rows, and the read ends there unless it goes on in that size, as it then does
 // from any page.
 type rdListBounds struct {
-	bytes int64 // of all answers, the one that was too large included
-	again int
-	on    bool
+	rows, pages int
+	page        int64 // bytes of one answer
+	bytes       int64 // of all answers, the one that was too large included
+	again       int
+	on          bool
 }
 
 // Play needs an answer soon and the newest rows most. Keep needs the whole list,
-// at up to 1,600 bytes a row.
+// at up to 1,600 bytes a row: its pages are enough for all rows in the smaller size too.
 var (
-	rdPlayBounds = rdListBounds{bytes: rdListMaxBytes, again: 100}
-	rdKeepBounds = rdListBounds{bytes: 16 << 20, again: rdListPage / 2, on: true}
+	rdPlayBounds = rdListBounds{rows: 16_000, pages: 4, page: rdListPageBytes, bytes: rdListMaxBytes, again: 100}
+	rdKeepBounds = rdListBounds{rows: keepListMaxRows, pages: keepListMaxRows/(rdListPage/2-1) + 1, page: 16 << 20, bytes: 128 << 20, again: rdListPage / 2, on: true}
 )
 
 var errRDListBudget = errors.New("real-debrid: torrent list exceeded its read budget")
@@ -338,12 +342,12 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, bounds r
 	remaining := bounds.bytes
 	limit := rdListPage
 	next := func(offset int) ([]rdListItem, int, error) {
-		page, total, err := p.listPage(ctx, offset, limit, &remaining, read)
+		page, total, err := p.listPage(ctx, offset, limit, bounds.page, &remaining, read)
 		if boundedLookup && errors.Is(err, errRDListBudget) && limit > bounds.again && (offset == 0 || bounds.on) {
 			// A page with unusually large rows can exceed the byte limit on
 			// its own. Spend the remaining budget on a smaller one.
 			limit = bounds.again
-			page, total, err = p.listPage(ctx, offset, limit, &remaining, read)
+			page, total, err = p.listPage(ctx, offset, limit, bounds.page, &remaining, read)
 		}
 		return page, total, err
 	}
@@ -358,27 +362,27 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, bounds r
 		// A response can supply clean rows without a count. Confirm an
 		// oversized account with the small request before treating it as
 		// a budget stop. Match the head so both reads refer to the same list.
-		head, n, probeErr := p.listPage(ctx, 0, 1, &remaining, read)
+		head, n, probeErr := p.listPage(ctx, 0, 1, bounds.page, &remaining, read)
 		if probeErr != nil {
 			return nil, total, probeErr
 		}
-		if n > rdListMaxRows && len(head) == 1 && sameListRow(head[0], page[0]) && validRDListIDs(page, make(map[string]bool, len(page))) {
+		if n > bounds.rows && len(head) == 1 && sameListRow(head[0], page[0]) && validRDListIDs(page, make(map[string]bool, len(page))) {
 			return page, n, errRDListBudget
 		}
 	}
 	if err != nil {
 		return nil, total, err
 	}
-	if total > rdListMaxRows && !boundedLookup {
+	if total > bounds.rows && !boundedLookup {
 		return nil, total, errRDListBudget
 	}
-	seen := make(map[string]bool, min(total, rdListMaxRows))
+	seen := make(map[string]bool, min(total, bounds.rows))
 	if !validRDListIDs(page, seen) {
 		return nil, total, errListUnsettled
 	}
 	out, pages := page, 1
 	for len(page) == limit && len(out) < total {
-		if pages == rdListMaxPages || (total > rdListMaxRows && len(out)+limit-1 > rdListMaxRows) {
+		if pages == bounds.pages || (total > bounds.rows && len(out)+limit-1 > bounds.rows) {
 			return out, total, errRDListBudget
 		}
 		var n int
@@ -398,7 +402,7 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, bounds r
 		return nil, total, errListUnsettled
 	}
 	if pages > 1 {
-		head, n, err := p.listPage(ctx, 0, 1, &remaining, read)
+		head, n, err := p.listPage(ctx, 0, 1, bounds.page, &remaining, read)
 		if bounds.on && errors.Is(err, errRDListBudget) {
 			err = errRDHeadUnread // Keep takes an end of its own for the list's
 		}
@@ -453,7 +457,7 @@ func sameListRow(a, b rdListItem) bool {
 
 // listPage reads rows and their reported account total. A 204 can only
 // establish an empty account when the provider also reports a zero count.
-func (p *realDebrid) listPage(ctx context.Context, offset, limit int, remaining *int64, read rdListRead) ([]rdListItem, int, error) {
+func (p *realDebrid) listPage(ctx context.Context, offset, limit int, most int64, remaining *int64, read rdListRead) ([]rdListItem, int, error) {
 	if *remaining <= 0 {
 		return nil, 0, errRDListBudget
 	}
@@ -462,7 +466,7 @@ func (p *realDebrid) listPage(ctx context.Context, offset, limit int, remaining 
 	if offset != 0 {
 		query.Set("offset", strconv.Itoa(offset))
 	}
-	budget := min(*remaining, rdListPageBytes)
+	budget := min(*remaining, most)
 	page, err := read(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: query, reply: &reply, maxResponseBytes: budget, statesEmpty: rdStatesEmpty})
 	total, counted := rdTotalCount(reply.header)
 	if err != nil {
@@ -886,6 +890,12 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				add = apiRequest{method: http.MethodPut, path: "/torrents/addTorrent", body: bytes.NewReader(req.torrentData), ctype: "application/x-bittorrent"}
 			}
 			add.hash = req.InfoHash
+			if t := keepTicketOf(ctx); t != nil {
+				if err := p.pace.holdTrialRoom(t, keepRDAddReads); err != nil {
+					return nil, err
+				}
+				defer p.pace.dropTrialRoom(t)
+			}
 			att := req.claims.begin()
 			err := p.do(att.bind(ctx), add, &out)
 			switch {

@@ -159,14 +159,42 @@ func TestKeepVersionsInTheSettings(t *testing.T) {
 	if len(got) != 1 || got[0].Profile != one || !strings.HasPrefix(got[0].ID, "v_") || len(a.newInVersions(core.ShowKey(1)))+len(a.newInVersions(core.EpisodeKey(1, 1, 1))) != 0 {
 		t.Fatalf("a film is kept in %+v as well", got)
 	}
-	if s := a.cfg.Read().Keep.Sources(); s == nil || s.From != core.SourcesDebrid {
+	if s := a.cfg.Read().Keep.SourcesFor(""); s == nil || s.From != core.SourcesDebrid {
 		t.Errorf("the first version has %+v", s)
+	}
+	// Beside a server that does not know a version's own sources, none are saved, and what is
+	// there already stays.
+	sources := func(of string) string {
+		return strings.Replace(versions(one, got[0].ID), `"for":"movie"`, `"for":"movie","sources":`+of, 1)
+	}
+	servers.nodes[0].Migrations["keep"] = keep.VersionSourcesStep - 1
+	if e := fmt.Sprint(request(http.MethodPut, "/config/keep", sources(`{"from":"usenet"}`), 400)["error"]); !strings.Contains(e, "keep.versions[1].sources") {
+		t.Errorf("sources of its own with an older server: %s", e)
+	}
+	servers.nodes[0].Migrations["keep"] = keep.VersionSourcesStep
+	request(http.MethodPut, "/config/keep", sources(`{"indexers":["one","two"]}`), 200)
+	servers.nodes[0].Migrations["keep"] = keep.VersionSourcesStep - 1
+	request(http.MethodPut, "/config/keep", sources(`{"indexers":["two","one"]}`), 200) // the same choice
+	request(http.MethodPut, "/config/keep", sources(`{"indexers":["two"]}`), 400)
+	servers.nodes[0].Migrations["keep"] = keep.VersionSourcesStep
+	for _, of := range []string{`{"from":"usenet"}`, `{}`} {
+		request(http.MethodPut, "/config/keep", sources(of), 200)
+		if s := a.cfg.Read().Keep.Further()[0].Sources; s == nil || (s.From == core.SourcesUsenet) != (of != `{}`) {
+			t.Errorf("saved %s, and it has %+v", of, s)
+		}
+	}
+	servers.nodes[0].Migrations["keep"] = keep.VersionSourcesStep - 1
+	request(http.MethodPut, "/config/keep", sources(`{}`), 200)
+	request(http.MethodPut, "/config/keep", sources(`{"from":"debrid"}`), 400)
+	request(http.MethodPut, "/config/keep", versions(one, got[0].ID), 200)
+	if s := a.cfg.Read().Keep.Further()[0].Sources; s != nil {
+		t.Errorf("as at home again it has %+v", s)
 	}
 	was := woken
 	servers.nodes[0].Migrations["keep"] = keep.VersionStep - 1
 	request(http.MethodPut, "/config/keep", `{"enabled":true}`, 200)
 	request(http.MethodPut, "/config/keep", versions(other, got[0].ID), 200)
-	if now := a.keepRunner.Versions(); len(now) != 1 || now[0] != (keep.Version{ID: got[0].ID, Profile: other}) || woken != was+2 {
+	if now := a.keepRunner.Versions(); len(now) != 1 || now[0] != (keep.Version{ID: got[0].ID, Profile: other}) || woken != was+3 { // Keep is on, titles follow another profile, and searches go by it
 		t.Errorf("with another profile %+v, %d wakes", now, woken-was)
 	}
 	// A profile takes the version along when it gets another name.

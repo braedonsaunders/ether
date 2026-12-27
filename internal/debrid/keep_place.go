@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -51,42 +49,12 @@ const (
 const keepPlacesLeast = 2
 
 // ErrKeepNoPlace: the account has no download place for what nobody waits for.
-var ErrKeepNoPlace = fmt.Errorf("debrid: the last download place is for people: %w", errKeepPaced)
+var ErrKeepNoPlace = fmt.Errorf("debrid: the last download place is for people: %w", errKeepDownload)
 
 // keepPlaceFor reports whether an add that nobody waits for leaves the free place that it has
 // to. places are the account's, active how many are taken. On an account with a single place
 // there is none to leave.
 func keepPlaceFor(places, active int) bool { return places <= 1 || active < places-1 }
-
-// keepSaysCached reports that the service itself says that it holds rel cached: by what it
-// answered before, as long as such an answer is believed, or, of a release that is hinted as
-// cached, now. It is asked with Keep's own requests, and what it answers is remembered like
-// every answer of its check.
-func (s *Service) keepSaysCached(ctx context.Context, e *entry, k *keepKnown, rel core.Release, hinted bool) bool {
-	cfg := e.config()
-	if !keepPolicies[cfg.Kind].saysCached {
-		return false
-	}
-	hash := strings.ToLower(rel.InfoHash)
-	if cached, known, _, _ := s.knownForDetail(ctx, cfg.ID, hash); known {
-		return cached
-	}
-	if !hinted && !slices.Contains(rel.DebridCached, cfg.Kind) {
-		return false
-	}
-	var says map[string]bool
-	if err := s.keepRead(ctx, e, k, func(ctx context.Context) (err error) {
-		says, err = e.p.CheckCached(ctx, []string{hash})
-		return err
-	}); err != nil {
-		return false
-	}
-	cached, answered := says[hash]
-	if answered {
-		s.persistTorrentVerdicts(ctx, []torrentVerdict{s.rememberVerdict(cfg.ID, hash, cached, !cached && zipOnlyCheckThreshold(e.p) > 0, -1)})
-	}
-	return cached
-}
 
 // keepRead runs read, an exact question about e's account, by whole answers only. Its answer
 // is nobody's if another user was named behind the key meanwhile.
@@ -164,21 +132,20 @@ func (s *Service) keepCounted(ctx context.Context, e *entry, k *keepKnown) (keep
 	return c, err
 }
 
-// KeepPlaceAt is until when a download that nobody waits for has no place on the account
-// providerID, zero if it has one.
-func (s *Service) KeepPlaceAt(ctx context.Context, providerID string) time.Time {
-	e := s.entryByID(providerID)
-	if e == nil {
-		return time.Time{}
-	}
-	return s.keepWaitsForPlace(ctx, e, e.keepKnown())
-}
-
 // keepWaitsForPlace is until when an unattended add that may download waits for a place on
-// e, zero if it need not. The account is counted, unless the last count is still believed.
+// e, zero if it need not. The account is counted, unless the last count is still believed: one
+// serves all that ask meanwhile.
 func (s *Service) keepWaitsForPlace(ctx context.Context, e *entry, k *keepKnown) time.Time {
+	if until, counted := k.placeAt(s.now()); counted || keepPolicies[e.config().Kind].places == placesUntold {
+		return until
+	}
+	release, err := k.counting.take(ctx)
+	if err != nil {
+		return s.now().Add(keepPlaceWait) // who asked has gone
+	}
+	defer release()
 	now := s.now()
-	if until, counted := k.placeAt(now); counted || keepPolicies[e.config().Kind].places == placesUntold {
+	if until, counted := k.placeAt(now); counted {
 		return until
 	}
 	c, err := s.keepCounted(ctx, e, k)
@@ -239,11 +206,12 @@ func (k *keepKnown) adds() {
 	k.sent++
 }
 
-// addEnds notes that such an add is over. One that did not leave never was.
-func (k *keepKnown) addEnds(left bool) {
+// addEnds notes that such an add is over. One that did not leave never was, and one that came
+// back ready downloads nothing.
+func (k *keepKnown) addEnds(left, ready bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if left {
+	if left && !ready {
 		k.ended++
 	} else {
 		k.sent--

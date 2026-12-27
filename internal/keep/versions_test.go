@@ -274,6 +274,7 @@ func TestListBeforeVersions(t *testing.T) {
 func TestVersionsWaitForOlderServers(t *testing.T) {
 	db := must(store.OpenMemory(store.WithMigrationCeiling(t.Context(), map[string]int{"keep": versionIndexStep - 1})))
 	t.Cleanup(func() { db.Close() })
+	check(t, addNeed(t.Context(), db))
 	s := fixedStore(db)
 	ctx, film := t.Context(), core.MovieKey(1)
 	must(s.Add(ctx, Keep{TitleKey: film, Profile: "HD"}, owner))
@@ -1897,7 +1898,7 @@ func TestStatementsOfPressesOnOneVersion(t *testing.T) {
 		{"an episode is switched off", nil, [2]int{26, 36}, switches(false)},
 		{"an episode is switched on", nil, [2]int{15, 19}, switches(true)},
 		{"an episode of a list's show", []string{ofShow, `UPDATE keep_reasons SET reason='list' WHERE reason='owner'`, missing}, [2]int{34, 38}, switches(true)},
-		{"a wish", []string{ofShow, missing}, [2]int{25, 27}, func(ctx context.Context, s Service) error {
+		{"a wish", []string{ofShow, missing}, [2]int{26, 28}, func(ctx context.Context, s Service) error {
 			_, err := s.Store.addExisting(ctx, Keep{TitleKey: ep(1), Scope: ScopeTitle, Slot: AutoSlot, Profile: "4K"}, owner)
 			return err
 		}},
@@ -1914,6 +1915,14 @@ func TestStatementsOfPressesOnOneVersion(t *testing.T) {
 			if err == nil {
 				err = s.Store.letGo(ctx, sh, ids, false)
 			}
+			return err
+		}},
+		{"a search for a better copy", []string{`DELETE FROM keep_losses`, `UPDATE keep_jobs SET status='done',due_at=NULL`}, [2]int{41, 41}, func(ctx context.Context, s Service) error {
+			s.StoredTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return &core.Title{Key: key}, nil }
+			s.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+				return core.KeepTarget{State: core.KeepTargetBelow}, nil
+			}
+			_, err := s.Act(ctx, keeper, ep(1), ActionSearch)
 			return err
 		}},
 		{"a search", []string{missing}, [2]int{22, 24}, func(ctx context.Context, s Service) error {
@@ -1964,14 +1973,14 @@ func TestSeasonStatementsOfOneVersion(t *testing.T) {
 		must(f.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searches=0`))
 	}
 	rest()
-	seen := seenNow(t.Context(), f.s, 1)
+	seen, missing := seenNow(t.Context(), f.s, 1), rowsOf(t.Context(), f.s, missingEps(1, 2))
 	costs("a season's search in the background", func(ctx context.Context) {
-		must(f.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, seen, missingEps(1, 2)))
+		must(f.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, seen, missing))
 	}, [2]int{46, 47})
 	rest()
 	seen = seenNow(t.Context(), f.s, 1)
 	costs("another", func(ctx context.Context) {
-		must(f.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, seen, missingEps(1, 2)))
+		must(f.svc.SearchSeasonAuto(ctx, core.ShowKey(5), 1, seen, missing))
 	}, [2]int{44, 45})
 	costs("a person's", func(ctx context.Context) {
 		check(t, f.svc.searchSeason(ctx, seasonKey{core.ShowKey(5), 1}, f.titles[seasonEp(1)]))

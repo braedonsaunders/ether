@@ -13,8 +13,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// DownloadRecheck is the minimum time a download or followed add waits
-// before it is looked at again.
+// DownloadRecheck is the minimum time a download waits before it is looked at again
+// where that may read the whole list of its account, which can be a hundred pages.
 const DownloadRecheck = 5 * time.Minute
 
 // Backoff is the wait after elapsed time in a streak of waits: 30 s,
@@ -32,9 +32,24 @@ func Backoff(elapsed time.Duration, jitter float64) time.Duration {
 	return low + time.Duration(float64(high-low)*jitter)
 }
 
-// FollowDelay backs off observations from the start of a download.
-func FollowDelay(elapsed time.Duration, jitter float64) time.Duration {
-	return max(DownloadRecheck, Backoff(elapsed, jitter))
+// SlotWait is the wait after elapsed time in a streak of waits for a free slot of an
+// account: from 3 s, growing to 15 s. The slot is taken by another request, which has
+// 20 s, and not by an allowance, which names its own time.
+func SlotWait(elapsed time.Duration, jitter float64) time.Duration {
+	most := min(max(elapsed, 4*time.Second), 15*time.Second)
+	return most*3/4 + time.Duration(float64(most/4)*jitter)
+}
+
+// FollowDelay is the wait after elapsed time of a download: 30 s, 1, 2 and 4 minutes, then
+// 8 for as long as it lasts, for most of what a service has already is done within a
+// minute. byID: the look asks for this one item. Any other waits a DownloadRecheck at least.
+// No look is before the time from which what it shows counts (settleRules).
+func FollowDelay(elapsed time.Duration, jitter float64, byID bool) time.Duration {
+	wait := Backoff(min(elapsed, 8*time.Minute), jitter)
+	if !byID {
+		wait = max(wait, DownloadRecheck)
+	}
+	return wait
 }
 
 // Publication is the verified reading of a usable item (its hold, route
@@ -81,6 +96,8 @@ type Settlement struct {
 	Receipt    Receipt
 	Claim      Claim
 	Reading    Reading
+	// ByID: the next look at the add asks for its item alone, and for no list.
+	ByID bool
 	// Publication binds a usable item, for the job's owner inline only:
 	// reconciliation never publishes, and a settlement by the leader that
 	// carries one is refused. Without one, the owner's Bind waits one
@@ -124,8 +141,7 @@ type Settled struct {
 	// Full: it is kept that the account has no room (Settlement.FullUntil). Room:
 	// one that had none has one download less.
 	Full, Room bool
-	// Charged: this settlement counted the send, in the job's adds too unless the
-	// release is one of them already (Job.Counted).
+	// Charged: this settlement counted the send, in the job's adds too.
 	Charged bool
 	// Bound: the item became the job's choice.
 	Bound bool
@@ -229,7 +245,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		j, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, d.JobID))
+		j, err := s.scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE id=?`+lock, d.JobID))
 		invalid := errors.Is(err, ErrInvalidJob) && !j.active()
 		if err != nil && !errors.Is(err, ErrNotFound) && !invalid {
 			return err
@@ -453,7 +469,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		// records only new information.
 		a := Attempt{ReleaseID: id, Outcome: outcome, Content: d.ContentKey}
 		if there || outcome == unconfirmedMiss || outcome == unselectedMiss {
-			// Another one may have it after that (Job.Counted), and is waited for
+			// Another one may have it after that, and is waited for
 			// until then (Job.WaitsForOthers).
 			a.Account, a.Until = d.AccountFP, ms(at.Add(HeldFor))
 		}
@@ -465,14 +481,13 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		if a.Outcome == attemptHeld {
 			a.Until = ms(at.Add(HeldFor))
 		}
-		counted := j.Counted(id, d.ContentKey, d.AccountFP)
 		a.Counted = d.Charged || out.Charged
 		if a.No == NoTooLarge && !d.sizeOfFile() {
 			a.Size = d.ReleaseSize
 		}
 		known, _ := lastAttempt(j.Attempts, id, d.ContentKey)
 		appended := j.ID != 0 && !invalid && !noRoom && (out.Charged || closes && (a.Outcome != known.Outcome || a.Account != known.Account))
-		if out.Charged && !counted {
+		if out.Charged {
 			j.Adds++
 		}
 		if appended {
@@ -644,6 +659,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if _, err := st.updateJob(ctx, n); err != nil {
 				return err
 			}
+			if !current && n.Status == JobCancelled {
+				if err := st.beginAnew(ctx, j, binding); err != nil {
+					return err
+				}
+			}
 		case invalid && out.Charged:
 			if err := changed(tx.ExecContext(ctx, settleChargeOnly, ms(at), j.ID)); err != nil {
 				return err
@@ -725,8 +745,7 @@ func (s *Store) releaseRow(ctx context.Context, id string) error {
 //     Close from it waits until then); a definite receipt, a bind and a
 //     follow are not delayed;
 //   - a dispatch whose selections are spent is never resumed: it is
-//     followed read-only, read again no sooner than DownloadRecheck and the
-//     backoff from authorization;
+//     followed read-only (FollowDelay);
 //   - a wait keeps a deadline still ahead of at; a passed deadline is kept
 //     only for a complete reading with a time (merely early: it waits
 //     exactly until a fresh reading can decide); a wait with any other
@@ -735,7 +754,7 @@ func (s *Store) releaseRow(ctx context.Context, id string) error {
 //     authorization + DispatchReadAfter; without an authorization time,
 //     from the row's updated_at, which such a wait leaves as it is, and
 //     with neither the longest step: never a retry 1 ms after at;
-//   - Follow and Resume back off from authorization with a DownloadRecheck floor;
+//   - Follow and Resume back off from authorization (FollowDelay);
 //   - every transition that leaves the row open (Wait, Follow, Resume) is
 //     due no earlier than the row's read_at, the provider's retry time and
 //     SentBy + DispatchReadAfter, and always after at.
@@ -776,7 +795,7 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 		dec.Action = DispatchFollow
 	}
 	if dec.Action == DispatchFollow || dec.Action == DispatchResume {
-		dec.ReadAt = at.Add(FollowDelay(at.Sub(d.AuthorizedAt), in.Jitter))
+		dec.ReadAt = at.Add(FollowDelay(at.Sub(d.AuthorizedAt), in.Jitter, in.ByID))
 	}
 	none := in.Receipt.Outcome == ReceiptNone && in.Claim.State == ClaimNone && in.Reading.State == ReadNone
 	timed := in.Reading.State == ReadComplete && ms(in.Reading.At) != 0

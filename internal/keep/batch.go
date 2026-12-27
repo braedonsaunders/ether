@@ -100,9 +100,12 @@ type TitleRow struct {
 	// (Service.Act). AddSentAt is when Active's own was sent.
 	AddOpen   bool
 	AddSentAt time.Time
-	State     State
-	Pin       Pin  // the title's pin, read with Evidence.Configured
-	PinMet    bool // a strict pin names this binding's release
+	// ForVersion: its job, also an upgrade, waits for the add of another version of the
+	// title (Job.WaitsForVersion).
+	ForVersion bool
+	State      State
+	Pin        Pin  // the title's pin, read with Evidence.Configured
+	PinMet     bool // a strict pin names this binding's release
 	// ReviewedAt is the title's last candidate review, read with
 	// Evidence.Reviewed.
 	ReviewedAt time.Time
@@ -164,7 +167,7 @@ func (l *TitleLoss) repair() Repair {
 		return RepairAddsOff
 	case l.Waits == "" && l.Cause != lossGone: // nothing is decided for it yet
 		return RepairNone
-	case slices.Contains([]string{"", lossAllowance, lossDaily, lossWait, lossWithPack, lossSearch}, l.Waits):
+	case slices.Contains([]string{"", lossDaily, lossWait, lossWithPack, lossSearch}, l.Waits):
 		return RepairQueued
 	}
 	return RepairNone
@@ -173,7 +176,7 @@ func (l *TitleLoss) repair() Repair {
 // titleLosses reads the open losses of the bindings where (on keep_bindings b)
 // selects, by keep.
 func (s *Store) titleLosses(ctx context.Context, where string, now time.Time, args ...any) (map[int64]*TitleLoss, error) {
-	out, turns, working := map[int64]*TitleLoss{}, map[*TitleLoss]string{}, map[int64]LostTorrent{}
+	out, working := map[int64]*TitleLoss{}, map[int64]LostTorrent{}
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return out, err
 	}
@@ -182,8 +185,11 @@ func (s *Store) titleLosses(ctx context.Context, where string, now time.Time, ar
 		var account string
 		l := &TitleLoss{}
 		err := rows.Scan(&keep, &l.Cause, &at, &l.Times, &due, &l.Waits, &account, &hold, &bound, &l.need)
-		if l.At = fromMS(at); l.Waits == lossWaitLong {
+		switch l.At = fromMS(at); l.Waits {
+		case lossWaitLong:
 			l.Waits = lossWait
+		case lossItsTurn:
+			l.Waits = ""
 		}
 		if l.Cause == lossRefused {
 			if hold != bound {
@@ -200,24 +206,13 @@ func (s *Store) titleLosses(ctx context.Context, where string, now time.Time, ar
 			}
 		case due > ms(now):
 			l.Next = fromMS(due)
-		case l.Waits == "" || l.Waits == lossAllowance:
-			turns[l] = account
 		}
 		out[keep] = l
 		return err
 	}, args...); err != nil {
 		return out, err
 	}
-	if err := s.waitingLosses(ctx, out, working, now); err != nil || len(turns) == 0 {
-		return out, err
-	}
-	places, err := s.places(ctx, now)
-	for l, account := range turns {
-		if free, full := places[account]; full {
-			l.Waits, l.Next = lossAllowance, free
-		}
-	}
-	return out, err
+	return out, s.waitingLosses(ctx, out, working, now)
 }
 
 // lossJobsSQL selects the jobs at work for titles whose loss waits for one.
@@ -774,6 +769,9 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		adds := sent[key{b.KeepID, b.TitleKey}]
 		if row.AddOpen = len(adds) > 0; row.Active != nil {
 			row.AddSentAt = adds[row.Active.ID]
+		}
+		if j := latest[key{b.KeepID, b.TitleKey}]; j != nil && !row.AddOpen {
+			row.ForVersion = j.WaitsForVersion(now)
 		}
 		out = append(out, row)
 	}

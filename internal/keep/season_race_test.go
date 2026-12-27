@@ -334,7 +334,9 @@ var seasonTables = map[string]struct{ untouched, first, last string }{
 }
 
 func seasonWriters() []seasonWriter {
-	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
+	source := func(w *showWorld, ctx context.Context) error {
+		return w.s.askSources(ctx, testEpoch, showAskers(w.t, w.s), kinds{torrents: true})
+	}
 	edit := func(w *showWorld, ctx context.Context) error {
 		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true, nil) })
 	}
@@ -464,7 +466,9 @@ func TestSeasonRowsAreLockedInOrder(t *testing.T) {
 // it is, and does not wait for. The seasons that the daily walk deletes are of no show
 // that is kept, so it has none of them looked at.
 func TestNewSourceBesideSeasonWriters(t *testing.T) {
-	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
+	source := func(w *showWorld, ctx context.Context) error {
+		return w.s.askSources(ctx, testEpoch, showAskers(w.t, w.s), kinds{torrents: true})
+	}
 	for _, by := range seasonWriters() {
 		if by.name == "a new source" || by.name == "the daily walk" && by.table == "keep_seasons" {
 			continue

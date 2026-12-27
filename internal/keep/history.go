@@ -545,7 +545,7 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 	var events []HistoryEvent
 	pick, picked := ParsePick(j.ResumeRelease)
 	_, repairs := j.Repairs()
-	named := picked && (j.Reason == ReasonPicked || j.Kind == JobSeason || repairs) // the job has one release
+	named := picked && (j.Reason == ReasonPicked || j.Kind == JobSeason && len(j.NZBs()) == 0 || repairs) // the job has one release
 	picked = picked && j.Reason == ReasonPicked
 	if search != nil {
 		result := string(next.Outcome)
@@ -576,7 +576,7 @@ func (s *Store) RecordStep(ctx context.Context, j, next Job, search *HistorySear
 		case search != nil:
 			e.Name, e.Size = search.Name, search.Size
 		default:
-			from, _ := j.Fed()
+			from, _ := j.Tries()
 			if len(from) == 0 {
 				from, _ = j.Answer()
 			}

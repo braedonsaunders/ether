@@ -78,13 +78,15 @@ var standings = []standing{
 // account, and both before and after one that says no. That is checked, for a new way
 // to stand can need another number.
 func TestAddsOverTime(t *testing.T) {
-	const releases = keep.MaxAdds + 1
+	const releases = keep.FirstTries + 1
 	base, first := execution(t)
 	base.Usenet = nil
-	base.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(releases), nil }
+	base.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return rankedRows(releases), nil
+	}
 	beside := base // an NZB that comes to nothing
 	usenet(t, &beside, map[string]upload{"a": {verdict: core.CopyMissing}})
-	beside.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	beside.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		return append(rankedRows(releases), nzbRow("a", 720)), nil
 	}
 	has := heldError(t)
@@ -150,8 +152,11 @@ func TestAddsOverTime(t *testing.T) {
 				}
 				return r, err
 			}
+			// A full account is asked every half an hour. That takes a step for the no of each,
+			// two here at most, and one that waits.
+			most := 3*int(long/activeFullFor) + 100
 			for steps := 0; h.now.Sub(start) < long; steps++ {
-				if steps == 400 {
+				if steps == most {
 					t.Fatalf("no end after %s: %+v", h.now.Sub(start), j)
 				}
 				for i, a := range as {
@@ -177,7 +182,7 @@ func TestAddsOverTime(t *testing.T) {
 				if err != nil {
 					t.Fatalf("after %s: %v", h.now.Sub(start), err)
 				}
-				if j.Adds > keep.MaxAdds {
+				if j.Adds > keep.FirstTries {
 					t.Fatalf("%d adds", j.Adds)
 				}
 				if j.Status != keep.JobParked || j.Outcome == keep.JobDownloading {
@@ -194,9 +199,6 @@ func TestAddsOverTime(t *testing.T) {
 			free := slices.ContainsFunc(as, func(a standing) bool { return a.name == "free" })
 			comes := slices.ContainsFunc(as, func(a standing) bool { return a.until != 0 })
 			full := slices.ContainsFunc(as, func(a standing) bool { return a.name == "full" })
-			// While nobody has said no a title waits for the first that is paused, as ever.
-			answers := slices.IndexFunc(as, func(a standing) bool { return a.name == "free" || a.name == "says no" || a.name == "has it" })
-			paused := slices.IndexFunc(as[:answers], func(a standing) bool { return strings.HasPrefix(a.name, "paused") })
 			ago, open := h.now.Sub(start), must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))
 			for key := range told {
 				if pick && !strings.HasSuffix(key, " r000") {
@@ -204,14 +206,14 @@ func TestAddsOverTime(t *testing.T) {
 				}
 			}
 			switch {
-			case paused >= 0 && as[paused].until == 0 && !slices.ContainsFunc(as[:paused], func(a standing) bool { return a.until != 0 }):
-				if len(told) != 0 || takes != 0 || j.Status != keep.JobParked {
-					t.Errorf("%v said no, %d took it: %+v", told, takes, j)
+			case takes == 0 && !free && j.Adds == keep.FirstTries: // whoever could take it later
+				if len(open) != 0 || j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted {
+					t.Errorf("no try is left after %s: %+v", ago, j)
 				}
 			case free || comes:
 				if takes != 1 || len(open) != 1 || j.Outcome != keep.JobDownloading {
 					t.Errorf("no account has it after %s: %+v", ago, j)
-				} else if free && paused < 0 && ago != 0 {
+				} else if free && ago != 0 {
 					t.Errorf("the free account had to wait %s", ago)
 				}
 			case len(open) != 0 || takes != 0:
@@ -235,7 +237,7 @@ func TestAddsOverTime(t *testing.T) {
 // fewer: each way to stand comes up in those.
 func TestAfterANo(t *testing.T) {
 	base, first := execution(t)
-	base.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(2), nil }
+	base.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(2), nil }
 	for n := range otherOnes * otherOnes {
 		others := []int{n % otherOnes, n / otherOnes}
 		for i, no := range []error{core.ErrNotCached, debrid.ErrAddRefused, debrid.ErrBlockedHash, debrid.ErrTooLarge} {
@@ -263,7 +265,7 @@ func TestAfterANo(t *testing.T) {
 					}
 					out := h.goesOut()
 					for range 12 { // all that can be done now
-						if j, _ = turn(t, s, j); j.Status != keep.JobParked || j.WaitUntil.After(h.now) || j.RetryAt.After(h.now) {
+						if j, _ = turn(t, s, j); j.Status != keep.JobParked || goesAt(t, s, j).After(h.now) {
 							break
 						}
 					}
@@ -297,12 +299,8 @@ func TestAfterANo(t *testing.T) {
 					case len(got) != len(want) || (j.Status == keep.JobParked) != open:
 						t.Errorf("sent %v, open %t: %+v", got, open, j)
 					}
-					adds := 1 // however many said no
-					if kind == "search" && !free {
-						adds = 2
-					}
-					if j.Adds != adds {
-						t.Errorf("%d adds, want %d: %+v", j.Adds, adds, j)
+					if j.Adds != len(got) { // each add, whichever account it was for
+						t.Errorf("%d adds, want %d: %+v", j.Adds, len(got), j)
 					}
 				})
 			}
@@ -383,15 +381,11 @@ func seasonAfterANo(t *testing.T, no error, others []int) {
 		t.Error("nobody was asked again after a week")
 	}
 	// The next has its turn at once, and ten of them there are at a time.
-	if second := first[rankedHash(2)]; !second.Equal(start) || day["one"] != keep.MaxAdds {
+	if second := first[rankedHash(2)]; !second.Equal(start) || day["one"] != keep.FirstTries {
 		t.Errorf("the second at %s, %v in the first hour", second.Sub(start), day)
 	}
-	want := keep.MaxAdds // the season rests for a week then
-	if slices.Contains(others, fullOne) {
-		want = releases // or until there may be room
-	}
-	if len(first) != want {
-		t.Errorf("%d releases in a week, want %d", len(first), want)
+	if len(first) != releases { // the season rests for a day after ten, or until there may be room
+		t.Errorf("%d releases in a week, want %d", len(first), releases)
 	}
 	t.Logf("%d adds in a week, %d releases; %v in the first hour", len(out), len(first), day)
 }
@@ -442,46 +436,27 @@ func TestSeasonAfterAllSaidNo(t *testing.T) {
 	}
 }
 
-// Ten adds are used, and the other account is left alone for days, as it said no for
-// another title. The job waits for that and looks once, or when the accounts are edited.
-// With adds left it looks every six hours, for there may be something else.
+// The other account is left alone for days, as it said no for another title. With tries left
+// the job looks every six hours, for there may be something else. With none it ends.
 func TestKeptOutAfterTheTenth(t *testing.T) {
-	for _, releases := range []int{keep.MaxAdds, 2} {
+	for _, releases := range []int{keep.FirstTries, 2} {
 		s, j := execution(t)
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(releases), nil }
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+			return rankedRows(releases), nil
+		}
 		s.Usenet = nil
 		h := newHousehold(t, &s, "one", "two")
 		h.answer["one"] = says(true, core.ErrNotCached)
 		start := h.now
-		for i, end := range []time.Duration{100 * time.Hour, 50 * time.Hour} {
-			must(dbOf(s.Store).ExecContext(t.Context(), `INSERT INTO keep_exclusions(account_fp,content_key,reason,until) VALUES('two user',?,'blocked',?)`, rankedHash(i), start.Add(end).UnixMilli()))
+		for i := range releases {
+			must(dbOf(s.Store).ExecContext(t.Context(), `INSERT INTO keep_exclusions(account_fp,content_key,reason,until) VALUES('two user',?,'blocked',?)`, rankedHash(i), start.Add(50*time.Hour).UnixMilli()))
 		}
-		for i := 2; i < releases; i++ {
-			must(dbOf(s.Store).ExecContext(t.Context(), `INSERT INTO keep_exclusions(account_fp,content_key,reason,until) VALUES('two user',?,'blocked',?)`, rankedHash(i), start.Add(100*time.Hour).UnixMilli()))
+		j = follow(t, s, j)
+		if j.Adds != releases || len(h.sent) != releases || slices.Contains(h.sent, "two") {
+			t.Fatalf("sent %v: %+v", h.sent, j)
 		}
-		if j = follow(t, s, j); j.Status != keep.JobParked || j.Adds != releases {
-			t.Fatalf("%+v", j)
-		}
-		if releases < keep.MaxAdds {
-			if !j.WaitUntil.Equal(start.Add(keep.HeldFor)) {
-				t.Errorf("with adds left it waits until %s", j.WaitUntil.Sub(start))
-			}
-			continue
-		}
-		if !j.WaitUntil.Equal(start.Add(50 * time.Hour)) {
-			t.Errorf("waits until %s", j.WaitUntil.Sub(start))
-		}
-		if n := must(s.Store.AccountsEdited(t.Context())); n != 1 || !must(s.Store.Job(t.Context(), j.ID)).WaitUntil.IsZero() {
-			t.Errorf("an edit told %d", n)
-		}
-		h.now = start.Add(50*time.Hour + time.Second)
-		h.answer["two"] = says(true, core.ErrNotCached)
-		if j = follow(t, s, must(s.Store.Job(t.Context(), j.ID))); j.Status != keep.JobParked || h.sent[len(h.sent)-1] != "two" || !j.WaitUntil.Equal(start.Add(100*time.Hour)) {
-			t.Errorf("then until %s: %+v", j.WaitUntil.Sub(start), j)
-		}
-		h.now = start.Add(100*time.Hour + time.Second)
-		if j = follow(t, s, j); j.Status != keep.JobFailed || j.Adds != keep.MaxAdds || len(h.sent) != 2*keep.MaxAdds {
-			t.Errorf("at the end sent %d: %+v", len(h.sent), j)
+		if ends := releases == keep.FirstTries; ends && (j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted) || !ends && (j.Status != keep.JobParked || !j.WaitUntil.Equal(start.Add(keep.HeldFor))) {
+			t.Errorf("after %d adds it waits until %s: %+v", releases, j.WaitUntil.Sub(start), j)
 		}
 	}
 }
@@ -490,10 +465,10 @@ func TestKeptOutAfterTheTenth(t *testing.T) {
 // still wait for that one. The torrents that the other said no to wait for it for six
 // hours from the first no, as for any that cannot be asked, and not without end.
 func TestUnreadBesideAnNZB(t *testing.T) {
-	for _, releases := range []int{keep.MaxAdds, 2} {
+	for _, releases := range []int{keep.FirstTries, 2} {
 		s, j := execution(t)
 		usenet(t, &s, map[string]upload{"a": {verdict: core.CopyMissing}})
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return append(rankedRows(releases), nzbRow("a", 720)), nil
 		}
 		h := newHousehold(t, &s, "one", "two")
@@ -516,10 +491,7 @@ func TestUnreadBesideAnNZB(t *testing.T) {
 			if j, _ = turn(t, s, j); j.Status != keep.JobParked {
 				break
 			}
-			at := j.WaitUntil
-			if j.RetryAt.After(at) {
-				at = j.RetryAt
-			}
+			at := goesAt(t, s, j)
 			if at.After(h.now) {
 				if h.now.Sub(start) > 7*time.Hour && j.Reason == keep.ReasonAccountUnreadable {
 					t.Fatalf("%d releases: it still waits for the account after %s", releases, h.now.Sub(start))
@@ -527,37 +499,44 @@ func TestUnreadBesideAnNZB(t *testing.T) {
 				h.now = at.Add(time.Second)
 			}
 		}
-		if len(h.sent) != releases || j.Adds != releases {
-			t.Errorf("sent %v: %+v", h.sent, j)
+		if tries := min(releases+1, keep.FirstTries); len(h.sent) != releases || j.Adds != tries { // the NZB is one
+			t.Errorf("sent %v, want %d tries: %+v", h.sent, tries, j)
 		}
 	}
 }
 
-// The tenth add of a title: a free account has the release at once, also beside a full
-// one, for the count holds releases and not accounts.
+// The tenth add of a title is the fifth release at a second account, beside a full one that
+// is not asked: that one may still get the copy, and nobody gets an eleventh.
 func TestTenthAddBesideAFullAccount(t *testing.T) {
-	s, j := execution(t)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
-		return rankedRows(keep.MaxAdds), nil
-	}
-	s.Usenet = nil
-	h := newHousehold(t, &s, "one", "two", "three")
-	h.answer["one"] = says(true, core.ErrNotCached)
-	h.stands("two", fullOne)
-	third := 0
-	h.answer["three"] = func() (bool, error) {
-		if third++; third < keep.MaxAdds {
-			return true, core.ErrNotCached
+	for _, had := range []bool{true, false} {
+		s, j := execution(t)
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+			return rankedRows(keep.FirstTries), nil
 		}
-		return true, nil
-	}
-	for range 3 * keep.MaxAdds {
-		if j, _ = turn(t, s, j); j.Status != keep.JobParked || j.WaitUntil.After(h.now) || j.RetryAt.After(h.now) {
-			break
+		s.Usenet = nil
+		h := newHousehold(t, &s, "one", "two", "three")
+		h.answer["one"] = says(true, core.ErrNotCached)
+		h.stands("two", fullOne)
+		third := 0
+		h.answer["three"] = func() (bool, error) {
+			if third++; third < keep.FirstTries/2 || !had {
+				return true, core.ErrNotCached
+			}
+			return true, nil
 		}
-	}
-	if h.took(j, "three"); third != keep.MaxAdds || j.Adds != keep.MaxAdds {
-		t.Errorf("%d at the third, %+v", third, j)
+		for range 3 * keep.FirstTries {
+			if j, _ = turn(t, s, j); j.Status != keep.JobParked || goesAt(t, s, j).After(h.now) {
+				break
+			}
+		}
+		if had {
+			h.took(j, "three")
+		} else if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted {
+			t.Errorf("no try is left: %+v", j)
+		}
+		if third != keep.FirstTries/2 || j.Adds != keep.FirstTries {
+			t.Errorf("%d at the third, %+v", third, j)
+		}
 	}
 }
 
@@ -618,7 +597,7 @@ func TestRecordNamesWhatAnAccountHas(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(2), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(2), nil }
 			s.Usenet = nil
 			h := newHousehold(t, &s, "one", "two")
 			h.answer["one"], h.answer["two"] = tc.answer, says(false, core.ErrNotCached)

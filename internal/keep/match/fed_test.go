@@ -19,11 +19,11 @@ import (
 func tryFed(t *testing.T, rows ...core.Release) (Sources, keep.Job) {
 	t.Helper()
 	s, j := execution(t)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		t.Error("searched")
 		return nil, nil
 	}
-	s.Offered = func(_ context.Context, of *core.Title, _ string, r core.Release) ([]core.Release, error) {
+	s.Offered = func(_ context.Context, of *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
 		if of.Key != episode.Key || r.Target == nil || r.Target.Episode != 2 {
 			t.Errorf("%v is offered %+v", of.Key, r)
 		}
@@ -132,11 +132,14 @@ func TestFedNZBsAlone(t *testing.T) {
 		"none":                 {uploads: map[string]upload{"a": {verdict: core.CopyMissing}, "b": bad(core.KeepFetchRefused)}, fetched: "a b", said: "a articles-missing, b no-nzb"},
 		"the day is used up":   {uploads: map[string]upload{"a": spent, "b": spent}, fetched: "a b", said: "a held, b held"},
 		"a provider is locked": {uploads: map[string]upload{"a": locked, "b": locked}, fetched: "a b", said: "a held, b held"},
-		"somebody plays":       {set: func(n *news) { n.playing = true }},
+		"somebody plays":       {set: func(n *news) { n.playing = true }, fetched: "a"}, // its check waits
 	} {
 		t.Run(name, func(t *testing.T) {
 			w := newFilmRun(t)
-			w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { *w.searches++; return nil, nil }
+			w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				*w.searches++
+				return nil, nil
+			}
 			before := w.look(40 * day)
 			n := usenet(t, &w.Sources, uploads(tc.uploads))
 			if tc.set != nil {
@@ -163,9 +166,9 @@ func TestFedNZBsAlone(t *testing.T) {
 }
 
 // With no room anywhere the title waits as before, and its own search gets it an
-// NZB at its time. So it does when the tenth add was one of these.
+// NZB at its time. The tenth add ends the job, and no NZB is had after it.
 func TestFedLeavesTheSearch(t *testing.T) {
-	for _, adds := range []int{0, keep.MaxAdds - 1} {
+	for _, adds := range []int{0, keep.FirstTries - 1} {
 		s, j := tryFed(t, torrentRow(0, 1080))
 		n := usenet(t, &s, nil)
 		sent := 0
@@ -178,11 +181,17 @@ func TestFedLeavesTheSearch(t *testing.T) {
 		}
 		j.Adds = adds
 		j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j)))
+		if adds > 0 {
+			if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || sent != 1 || len(n.fetched) != 0 {
+				t.Errorf("after the tenth: %+v, %d sent, fetched %v", j, sent, n.fetched)
+			}
+			continue
+		}
 		if _, fed := j.Fed(); fed || j.Outcome != keep.JobNoRelease || !j.WaitUntil.Equal(executionTime.Add(6*time.Hour)) || sent != 1 || len(n.fetched) != 0 {
 			t.Fatalf("after %d adds: %+v, %d sent", adds, j, sent)
 		}
 		s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return executionTime.Add(6 * time.Hour), nil })
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return []core.Release{torrentRow(0, 1080), nzbRow("a", 1080)}, nil
 		}
 		if j = follow(t, s, j); j.Status != keep.JobDone || bound(t, s, j) != "a" || !slices.Equal(n.fetched, []string{"a"}) {
@@ -198,21 +207,21 @@ func TestFedTenthAdd(t *testing.T) {
 		check(t, authorize(ctx, id, q))
 		return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, nil
 	}
-	j.Adds = keep.MaxAdds - 1
-	if j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j))); j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || j.Adds != keep.MaxAdds {
+	j.Adds = keep.FirstTries - 1
+	if j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j))); j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || j.Adds != keep.FirstTries {
 		t.Errorf("%+v", j)
 	}
 }
 
-// So does a refusal of the tenth beside an account that is full, which may take it.
+// So does a refusal of the tenth beside an account that is full, though that may take it.
 func TestFedTenthNoBesideAFullAccount(t *testing.T) {
 	s, j := tryFed(t, rankedRows(1)...)
 	h := newHousehold(t, &s, "one", "two")
 	h.known("one", h.now.Add(fullFor))
 	h.answer["two"] = says(true, debrid.ErrAddRefused)
-	j.Adds = keep.MaxAdds - 1
+	j.Adds = keep.FirstTries - 1
 	j = follow(t, s, must(s.Store.UpdateJob(t.Context(), j)))
-	if _, fed := j.Fed(); fed || j.Adds != keep.MaxAdds || j.Outcome != keep.JobNoRelease || !j.WaitUntil.Equal(executionTime.Add(6*time.Hour)) || len(h.sent) != 1 {
+	if j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || j.Adds != keep.FirstTries || len(h.sent) != 1 {
 		t.Errorf("%+v, sent %v", j, h.sent)
 	}
 }
@@ -256,7 +265,7 @@ func TestFedFilmWithACinemasFile(t *testing.T) {
 		w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &film, nil }
 		row := filmRows()[1]
 		row.PubDate = executionTime
-		w.Offered = func(_ context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+		w.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
 			return []core.Release{r}, nil
 		}
 		w.answer = func(debrid.KeepAdd) (debrid.KeepReceipt, error) {

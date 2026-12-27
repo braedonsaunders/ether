@@ -142,7 +142,7 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 		Torrent: &vault.Torrent{InfoHash: hash, Files: []vault.TorrentFile{{Path: "Glass.Orchard.mkv", Size: 5 << 30}}}}); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := a.resolver.StoredForKeep(ctx, title, "1080p")
+	rows, err := a.resolver.StoredForKeep(ctx, title, core.KeepAsker{Profile: "1080p"})
 	if err != nil || !slices.ContainsFunc(rows, func(r core.Release) bool { return r.TorrentInfoHash() == hash }) {
 		t.Errorf("own library: %+v, %v", rows, err)
 	}

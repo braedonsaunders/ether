@@ -62,7 +62,7 @@ func (p *pass) stand(j keep.Job, a debrid.KeepInventory, id, hash string, size i
 			if !picked && j.SaidNo(id, hash, size, a.Fingerprint) {
 				return as(saidNoToIt, now.Add(keep.ExcludedFor))
 			}
-			if j.AddsSpent() && !j.Counted(id, hash, a.Fingerprint) {
+			if !j.TriesLeft(0) {
 				return as(noAddLeft, time.Time{}) // whatever ends there, it is not asked again
 			}
 			if at := j.There(id, hash, a.Fingerprint); at.After(now) {
@@ -90,7 +90,7 @@ func (p *pass) stand(j keep.Job, a debrid.KeepInventory, id, hash string, size i
 		return p.unfinished(a, x, picked, now)
 	}
 	if until := w.rooms.full[a.CredentialFP]; !until.IsZero() {
-		if until.After(now.Add(waitedFor)) || p.up != nil { // that does not wait for a moment either
+		if !soon(until, p.waitsSince()) {
 			return as(isFull, until)
 		}
 		return as(roomSoon, until)
@@ -155,20 +155,34 @@ func (t tally) answered() bool { return t.is[saidNoToIt] || t.is[hasIt] || t.is[
 // The exception: while no account has answered an add of the job, for this release or
 // another one, the first one that is paused or has room soon has its turn as a free one
 // has, and the whole job waits for it, though one after it may be free. The owner's
-// first account is worth that wait. Once one has answered, the free ones are all asked
-// first, and what is left of the others is a question for decide.
-func whoseTurn(of []accountStand, answered bool) int {
+// first account is worth a wait of a few minutes (waitedFor), whatever it cannot take the
+// add for, and all its waits together, for the title waits since then. For longer the next
+// one that is free is asked, and if none is, the job waits for the one that takes an add
+// first. Once one has answered, the free ones are all asked first, and what is left of the
+// others is a question for decide.
+func whoseTurn(of []accountStand, answered bool, since time.Time) int {
 	answered = answered || tallied(of).answered()
-	return slices.IndexFunc(of, func(s accountStand) bool {
-		return s.is == isFree || !answered && (s.is == isPaused || s.is == roomSoon)
+	next := slices.IndexFunc(of, func(s accountStand) bool {
+		return s.is == isFree || !answered && (s.is == roomSoon || s.is == isPaused && soon(s.until, since))
 	})
+	if next < 0 && !answered && tallied(of).is[isPaused] { // with none but full ones other releases have their turn
+		for i, s := range of {
+			if (s.is == isPaused || s.is == isFull) && (next < 0 || s.until.Before(of[next].until)) {
+				next = i
+			}
+		}
+	}
+	return next
 }
+
+// soon reports that a title that has waited since then still waits until then for an account,
+// and asks no other one meanwhile.
+func soon(until, since time.Time) bool { return !until.After(since.Add(waitedFor)) }
 
 // asker is what decide knows beside the accounts: whose release it is, and the rules of
 // the job itself.
 type asker struct {
 	picked, season bool
-	spent          bool      // its ten adds are used: only what it has counted goes on to other accounts
 	others         time.Time // until when it waits for what cannot be asked, once one has answered (keep.Job.WaitsForOthers)
 	unread         bool      // an NZB need not wait any more for an account that cannot be read
 	room           time.Time // the first full account has room, for any release
@@ -209,20 +223,21 @@ type ruling struct {
 //	room soon                        | the same                  | the job waits for it (whoseTurn)
 //	kept out by another job          | goes on; at its end       | goes on; looks after 6 hours
 //	has it, by its answer            | goes on; at its end       |
-//	paused                           | goes on; for 6 hours      | the job waits for it (whoseTurn)
+//	paused for up to 15 minutes      | goes on; for 6 hours      | the job waits for it (whoseTurn)
+//	paused for longer                | the same                  | the next free one is asked, and
+//	                                 |                           | without one the job waits for it
 //	unread, stopped, unfinished, or  | goes on; for 6 hours      | the job waits for it, or for
 //	has it before a send             |                           | 6 hours it is passed over
 //	nobody                           | nothing, or spent         | spent
 //
 // This is of the release. The six hours after an answer run from the first no in the
-// job, for all that cannot be asked and for all its releases together. A job with adds
-// left looks after six hours at the latest at what another job keeps out, and one
-// without only at its end, a week at most: it could send nothing before. A pick goes on
-// to nothing: it waits. A season's job ends, and its season goes on.
+// job, for all that cannot be asked and for all its releases together. A job looks after
+// six hours at the latest at what another job keeps out. A pick goes on to nothing: it
+// waits. A season's job ends, and its season goes on.
 func decide(t tally, q asker) ruling {
 	later := q.now.Add(keep.HeldFor)
 	kept, at := t.at[keptOut], time.Time{}
-	if kept.After(later) && !q.season && !q.spent {
+	if kept.After(later) && !q.season {
 		kept = later
 	}
 	by := isFree

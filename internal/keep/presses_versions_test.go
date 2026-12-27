@@ -51,8 +51,8 @@ func TestPressesOnVersions(t *testing.T) {
 				}
 				return answer(episodes)
 			}
-			f.svc.Review = func(_ context.Context, _ *core.Title, profile string) (core.KeepReview, error) {
-				*reviewed = append(*reviewed, profile)
+			f.svc.Review = func(_ context.Context, _ *core.Title, as core.KeepAsker) (core.KeepReview, error) {
+				*reviewed = append(*reviewed, as.Profile)
 				return core.KeepReview{Eligible: []core.Release{singleRow(1, n)}}, nil
 			}
 			// The profile that a first row without a version still names is gone.
@@ -212,8 +212,8 @@ func TestPressesOnOneVersion(t *testing.T) {
 	ctx := t.Context()
 	keptIn(t, f.s, key, []Version{{AutoSlot, "tv"}, {"uhd", "4K"}})
 	var reviewed []string
-	f.svc.Review = func(_ context.Context, _ *core.Title, profile string) (core.KeepReview, error) {
-		reviewed = append(reviewed, profile)
+	f.svc.Review = func(_ context.Context, _ *core.Title, as core.KeepAsker) (core.KeepReview, error) {
+		reviewed = append(reviewed, as.Profile)
 		return core.KeepReview{Eligible: []core.Release{singleRow(1, 1)}}, nil
 	}
 	rest := func() {
@@ -640,7 +640,7 @@ func TestPressAsksTheTitle(t *testing.T) {
 			})
 		}
 	}
-	// The second version has its copy of the new one: a Search is for the first alone.
+	// The second version has its copy of the new one: a Search is for a better one of it.
 	w, service := world(t, "s2e1")
 	w.twice()
 	check(t, presses["Search"](t, w, service))
@@ -655,8 +655,8 @@ func TestPressAsksTheTitle(t *testing.T) {
 	w.s.IndexList(func() ListAccounts { return ListAccounts{Configured: w.configured()} })
 	check(t, presses["Search"](t, w, service))
 	var ofFirst, ofSecond int
-	check(t, w.db.QueryRow(`SELECT COUNT(CASE WHEN keep_id<>? THEN 1 END),COUNT(CASE WHEN keep_id=? THEN 1 END) FROM keep_jobs WHERE status='queued'`, second.ID, second.ID).Scan(&ofFirst, &ofSecond))
-	if ofFirst != 1 || ofSecond != 0 {
+	check(t, w.db.QueryRow(`SELECT COUNT(CASE WHEN keep_id<>? AND kind='retry' THEN 1 END),COUNT(CASE WHEN keep_id=? AND kind='upgrade' THEN 1 END) FROM keep_jobs WHERE status='queued'`, second.ID, second.ID).Scan(&ofFirst, &ofSecond))
+	if ofFirst != 1 || ofSecond != 1 {
 		t.Errorf("%d searches for the first version, %d for the second", ofFirst, ofSecond)
 	}
 }

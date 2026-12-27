@@ -80,7 +80,9 @@ func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld
 	w.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{w.account} }
 	w.Title = func(context.Context, core.RatingKey) (*core.Title, error) { return &w.title, nil }
 	old.Name = w.name
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return []core.Release{old}, nil }
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return []core.Release{old}, nil
+	}
 	w.news = usenet(t, &w.Sources, map[string]upload{})
 	w.Download = func() bool { return true }
 	if j = follow(t, w.Sources, j); j.Status != keep.JobDone {
@@ -92,15 +94,15 @@ func newHeldWorld(t *testing.T, old core.Release, rows ...core.Release) *upWorld
 	})
 	check(t, w.Store.RememberAccount(t.Context(), "one", "cred", "account", func() bool { return true }))
 
-	w.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+	w.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 		t.Error("another search")
 		return nil, nil
 	}
-	w.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
+	w.Review = func(context.Context, *core.Title, core.KeepAsker) (core.KeepReview, error) {
 		w.searches++
 		return core.KeepReview{Eligible: slices.Clone(rows)}, w.partial
 	}
-	w.Offered = func(_ context.Context, _ *core.Title, _ string, r core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, _ *core.Title, _ core.KeepAsker, r core.Release) ([]core.Release, error) {
 		i := slices.IndexFunc(rows, func(o core.Release) bool { return o.ID == r.ID })
 		if i < 0 {
 			t.Errorf("offered %+v", r)
@@ -511,8 +513,8 @@ func TestUpgradeOfOneVersion(t *testing.T) {
 			mine := upTorrent(2, 1080)
 			mine.InfoHash, mine.Name = own, "Signal.S01E02.1080p.WEB-DL.H264-OWN"
 			w.account.Items[own] = []debrid.KeepItem{{ID: "own", State: debrid.ObservedFinished}}
-			w.Version = func(_ context.Context, _ *core.Title, q core.KeepRound) (core.KeepReview, []string, error) {
-				return core.KeepReview{Eligible: []core.Release{mine}, Steps: []int{0}}, q.Due, nil
+			w.Version = func(_ context.Context, _ *core.Title, q core.KeepRound) (core.KeepAnswer, error) {
+				return core.KeepAnswer{KeepReview: core.KeepReview{Eligible: []core.Release{mine}, Steps: []int{0}}}, nil
 			}
 			if j := follow(t, w.Sources, must(w.Store.Jobs(ctx, second.ID))[0]); j.Status != keep.JobDone {
 				t.Fatalf("no copy: %+v", j)
@@ -523,6 +525,9 @@ func TestUpgradeOfOneVersion(t *testing.T) {
 				w.was = w.binding()
 			}
 			before := must(w.Store.Bindings(ctx, other))[0]
+			w.Version = func(_ context.Context, _ *core.Title, q core.KeepRound) (core.KeepAnswer, error) {
+				return core.KeepAnswer{KeepReview: core.KeepReview{Eligible: []core.Release{tc.row}, Steps: []int{0}}}, nil
+			}
 			w.account.Items[tc.row.InfoHash] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
 			j := w.run(w.press())
 			if got := w.binding(); (got.HoldID != w.was.HoldID) != tc.better || (j.Status == keep.JobDone) != tc.better {
@@ -750,9 +755,9 @@ func TestUpgradeOfAnUnansweredSearch(t *testing.T) {
 					w.account.Items[rankedHash(1)] = []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
 				}
 				review, began := w.Review, w.clock
-				w.Review = func(ctx context.Context, t *core.Title, profile string) (core.KeepReview, error) {
+				w.Review = func(ctx context.Context, t *core.Title, as core.KeepAsker) (core.KeepReview, error) {
 					w.partial = tc.gap(w.clock)
-					out, err := review(ctx, t, profile)
+					out, err := review(ctx, t, as)
 					if out.IndexerRows = 0; rows {
 						out.IndexerRows = len(out.Eligible)
 					}
@@ -855,7 +860,7 @@ func TestUpgradeOfTheFeedsIsCareful(t *testing.T) {
 		j := tc.begin()
 		l, err := p.look(t.Context(), j, &early, false, false, executionTime)
 		check(t, err)
-		rows, err := l.search(t.Context(), &early, "HD")
+		rows, err := l.search(t.Context(), &early, core.KeepAsker{Profile: "HD"})
 		if err != nil || len(rows) != tc.want {
 			t.Errorf("a film that is not out, batch %q: %+v, %v", j.Batch, rows, err)
 		}

@@ -31,8 +31,8 @@ const reconcileReadings = 16
 
 var errLookupBudget = errors.New("keep: the account's lookups for this pass are spent")
 
-// reconcileFresh is how long after its send an add is looked for in a new
-// reading of the whole account at every check that needs one. Later
+// reconcileFresh is how long after its send an add without a known item is looked for in
+// a new reading of the whole account at every check that needs one. Later
 // ReconcileSources.Last says when it has another.
 const reconcileFresh = time.Hour
 
@@ -42,8 +42,8 @@ var unnamed = debrid.IsKeepUnnamed
 // ObserveKeepAccount (one account's scheduled reading, which tracks
 // incomplete HTTP successes), LookupKeepItem, ReadKeepClaim,
 // KeepAccountConfigured, KeepResumeStop and the database clock
-// (keep.Store.DatabaseTime). Last is LastKeepReading; without it every reading
-// is a new one. Download says whether the server starts
+// (keep.Store.DatabaseTime). Last is LastKeepReading, with no add for whatever was
+// read last; without it every reading is a new one. Download says whether the server starts
 // downloads; without it, it does.
 type ReconcileSources struct {
 	ResumeStop func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) string
@@ -82,12 +82,17 @@ func accountOf(d keep.Dispatch) account { return account{d.ProviderID, d.Credent
 
 // reading is the pass's reading of d's provider account, read on first
 // need; the zero Observation (no authority) past the pass's bound. Whether
-// it is d's account (credential, Keep account) is own's test.
-func (a *Accounts) reading(ctx context.Context, d keep.Dispatch) debrid.Observation {
+// it is d's account (credential, Keep account) is own's test. there: its item was asked
+// for by its id and is there, so that no list is read for it if there was one before.
+func (a *Accounts) reading(ctx context.Context, d keep.Dispatch, there bool) debrid.Observation {
 	if o, ok := a.readings[d.ProviderID]; ok {
 		return o
 	}
-	if a.src.Last != nil {
+	if a.src.Last != nil && there {
+		if o, ok := a.src.Last(d.ProviderID, ""); ok {
+			return o
+		}
+	} else if a.src.Last != nil {
 		if now, err := a.src.Clock(ctx); err == nil && !now.Before(d.AuthorizedAt.Add(reconcileFresh)) {
 			// One begun before this check was due shows its item, whose files
 			// can be asked for, and decides nothing else (keep.SettleDispatch).
@@ -163,7 +168,7 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 	// A by-id answer that would close (gone, failed) also looks at the
 	// reading when the pass already holds one (no request is made for it).
 	if f.verdict == readNeeded || f.verdict == present && f.finished || closes(f) && a.read(d) {
-		ev.Reading = a.reading(ctx, d)
+		ev.Reading = a.reading(ctx, d, f.verdict == present && f.finished)
 		// Whether the account is still the one read, as of now: Reduce reads
 		// no live state.
 		current := ev.Reading.Current != nil && ev.Reading.Current()
@@ -300,6 +305,7 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	if ev.ClaimFound {
 		in.Claim = claimEvidence(ev.Claim)
 	}
+	in.ByID = ev.Asked && ev.Reading.ProviderID == ""
 	f := find(d, ev)
 	if f.verdict == present && !f.stranger && ev.Content.Dead {
 		// Whatever its state, the add's item can never be bound.

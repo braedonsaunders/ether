@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
 
@@ -25,11 +26,12 @@ type Seasons struct {
 	// has nothing else to do.
 	Updates func(*keep.Store) *keep.ShowUpdates
 
-	source atomic.Bool // there is a new one, and no loop has been told yet
+	edited atomic.Bool // what a search asks and goes by is another (SearchesChanged), and no loop has been told yet
 
 	mu      sync.Mutex
-	sources map[string][]string // that Keep can ask, by profile; nil until they are known
-	feeds   *signal             // poked when feeds brought rows (news)
+	sources map[core.KeepAsker][]string // that Keep can ask; nil until they are known
+	gained  []core.KeepAsker            // who can ask one more, and no loop has been told yet
+	feeds   *signal                     // poked when feeds brought rows (news)
 }
 
 func (s *Seasons) news() *signal {
@@ -41,11 +43,11 @@ func (s *Seasons) news() *signal {
 	return s.feeds
 }
 
-// SourcesChanged says which sources Keep can ask for each profile. When one of them can
-// use a source that it could not, the leader has the seasons searched again for which
-// there was none to ask. A profile that was not there before, as after a rename, can use
+// SourcesChanged says which sources Keep can ask for each version and profile. When one of
+// them can use a source that it could not, the leader has the seasons searched again for
+// which it had none to ask. One that was not there before, as after a rename, can use
 // nothing new that another one could. The first call only says what there is.
-func (r Runner) SourcesChanged(ctx context.Context, sources map[string][]string) {
+func (r Runner) SourcesChanged(ctx context.Context, sources map[core.KeepAsker][]string) {
 	s := r.Seasons
 	if s == nil {
 		return
@@ -53,25 +55,38 @@ func (r Runner) SourcesChanged(ctx context.Context, sources map[string][]string)
 	s.mu.Lock()
 	before := s.sources
 	s.sources = sources
-	s.mu.Unlock()
-	if before == nil {
-		return
-	}
+	var gained []core.KeepAsker
 	anyone := slices.Concat(slices.Collect(maps.Values(before))...)
-	for profile, now := range sources {
-		could, there := before[profile]
+	for as, now := range sources {
+		could, there := before[as]
 		if !there {
 			could = anyone
 		}
-		if slices.ContainsFunc(now, func(id string) bool { return !slices.Contains(could, id) }) {
-			s.source.Store(true)
-			r.Store.Changed(ctx)
-			return
+		if before != nil && slices.ContainsFunc(now, func(id string) bool { return !slices.Contains(could, id) }) {
+			gained = append(gained, as)
 		}
+	}
+	for _, as := range gained { // each once, however often it is told before somebody takes them
+		if !slices.Contains(s.gained, as) {
+			s.gained = append(s.gained, as)
+		}
+	}
+	s.mu.Unlock()
+	if len(gained) > 0 {
+		r.Store.Changed(ctx)
 	}
 }
 
-// anySource reports whether some profile has a source to ask, as far as it is known.
+// takeGained are those that a loop is to be told of now.
+func (s *Seasons) takeGained() []core.KeepAsker {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	of := s.gained
+	s.gained = nil
+	return of
+}
+
+// anySource reports whether some version has a source to ask, as far as it is known.
 func (s *Seasons) anySource() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -98,7 +113,7 @@ func (s *Seasons) anySource() bool {
 func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *signal, walks *keep.Walks) {
 	term := r.Seasons.Term(store)
 	term.Sources = r.Seasons.anySource
-	r.Seasons.source.Store(false) // of a time when another server led, which saw to it
+	r.Seasons.takeGained() // of a time when another server led, which saw to it
 	var updates *keep.ShowUpdates
 	if r.Seasons.Updates != nil {
 		updates = r.Seasons.Updates(store)
@@ -122,8 +137,11 @@ func (r Runner) seasonLoop(ctx context.Context, store *keep.Store, wake, ended *
 			heard = gen
 			term.FeedsRead()
 		}
-		if r.Seasons.source.Swap(false) {
-			term.SourceAdded()
+		if of := r.Seasons.takeGained(); len(of) > 0 {
+			term.SourceAdded(of)
+		}
+		if r.Seasons.edited.Swap(false) {
+			term.SearchesEdited()
 		}
 		var unwritten error
 		if walks != nil {

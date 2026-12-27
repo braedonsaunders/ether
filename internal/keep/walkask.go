@@ -79,10 +79,10 @@ type askedTitle struct {
 }
 
 type askedRow struct {
-	keep    int64
-	profile string
-	copied  bool
-	picked  bool // a person chose its copy
+	keep   int64
+	as     core.KeepAsker
+	copied bool
+	picked bool // a person chose its copy
 }
 
 func (t askedTitle) missing() bool {
@@ -171,7 +171,7 @@ func (s Service) oneSource(ctx context.Context, of SearchFor) (OneSource, error)
 // misses a copy: it can have what is taken for that, and may be asked. A special that only
 // its show keeps has neither a job nor a turn that would take it.
 func (o OneSource) serves(t askedTitle) bool {
-	return o.takes(t.Season) && !t.other && !(t.show && t.Season == 0) && slices.ContainsFunc(t.rows, func(r askedRow) bool { return !r.copied && o.MayAsk(r.profile) })
+	return o.takes() && !t.other && !(t.show && t.Season == 0) && slices.ContainsFunc(t.rows, func(r askedRow) bool { return !r.copied && o.MayAsk(r.as) })
 }
 
 // missing are the titles that miss a copy and are looked for at the source one: seasons, then
@@ -220,7 +220,7 @@ func (s Service) missing(ctx context.Context, one OneSource, until time.Time) (t
 	for _, of := range []struct {
 		query  string
 		season bool
-	}{{showRankSQL, true}, {titleRankSQL, false}} {
+	}{{keptShowRankSQL, true}, {titleRankSQL, false}} {
 		keys := map[core.RatingKey]bool{}
 		for _, t := range titles {
 			if (t.Season != 0) == of.season {
@@ -496,7 +496,7 @@ func (s Service) askedSeasons(ctx context.Context, id int64, show core.RatingKey
 	for i, t := range out {
 		out[i].auto, out[i].misses = takes, episodes[t.WalkTitle]
 		if t.Season != 0 && t.missing() && !(takes && slices.ContainsFunc(t.rows, func(r askedRow) bool {
-			has, known := s.Store.seasonSources(r.profile)
+			has, known := s.Store.seasonServed(r.as)
 			return !r.copied && has && known
 		})) {
 			out[i].each = len(episodes[t.WalkTitle])
@@ -521,7 +521,9 @@ func (s *Store) askedRows(ctx context.Context, query string, args ...any) (map[c
 		if err := s.each(ctx, askedRowsSQL+`(`+marks(len(part))+`)`, func(rows *sql.Rows) error {
 			var key core.RatingKey
 			var r askedRow
-			err := rows.Scan(&r.keep, &key, &r.profile, &r.copied, &r.picked)
+			var slot, profile string
+			err := rows.Scan(&r.keep, &key, &slot, &profile, &r.copied, &r.picked)
+			r.as = core.KeepAskerFor(slot, profile)
 			if !slices.Contains(not, r.keep) {
 				out[key] = append(out[key], r)
 			}
@@ -533,7 +535,7 @@ func (s *Store) askedRows(ctx context.Context, query string, args ...any) (map[c
 	return out, nil
 }
 
-const askedRowsSQL = `SELECT k.id,k.title_key,k.profile,CASE WHEN ` + hasCopySQL + ` THEN 1 ELSE 0 END,CASE WHEN b.bound_by='` + string(BoundByPick) + `' THEN 1 ELSE 0 END
+const askedRowsSQL = `SELECT k.id,k.title_key,k.slot,k.profile,CASE WHEN ` + hasCopySQL + ` THEN 1 ELSE 0 END,CASE WHEN b.bound_by='` + string(BoundByPick) + `' THEN 1 ELSE 0 END
  FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key WHERE k.has_version=1 AND k.id IN `
 
 // WalkNow is a list and what it does now. Until is when that is looked at again, zero if

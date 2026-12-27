@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -23,7 +22,7 @@ import (
 func TestAnyAnswerBeforeASend(t *testing.T) {
 	base, first := execution(t)
 	base.Usenet = nil
-	base.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+	base.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 	answers := append(debrid.KeepPreSendErrors(), errors.New("nobody has named this"))
 	for i, err := range answers {
 		for _, timed := range []bool{false, true} {
@@ -84,7 +83,7 @@ func TestPacedAccount(t *testing.T) {
 	for _, order := range [][]string{{"one", "two"}, {"two", "one"}} {
 		s, j := execution(t)
 		s.Usenet = nil
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(2), nil }
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(2), nil }
 		h := newHousehold(t, &s, order...)
 		h.answer["one"], h.answer["two"] = says(true, core.ErrNotCached), paced(h)
 		h.stands("two", lapsedOne)
@@ -93,8 +92,8 @@ func TestPacedAccount(t *testing.T) {
 		h.left = nil
 		looks := 0
 		for ; looks < 1000 && j.Status == keep.JobParked && j.Outcome != keep.JobExhausted; looks++ {
-			if j.WaitUntil.After(h.now) {
-				h.now = j.WaitUntil.Add(time.Second)
+			if at := goesAt(t, s, j); at.After(h.now) {
+				h.now = at.Add(time.Second)
 			}
 			j, _ = turn(t, s, j)
 		}
@@ -105,99 +104,47 @@ func TestPacedAccount(t *testing.T) {
 	t.Run("an NZB", func(t *testing.T) {
 		s, j := execution(t)
 		usenet(t, &s, map[string]upload{"a": {verdict: core.CopyMissing}})
-		s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
 			return append(rankedRows(1), nzbRow("a", 720)), nil
 		}
 		h := newHousehold(t, &s, "two")
 		h.answer["two"] = paced(h)
 		j = follow(t, s, j)
-		if keep.NZBsTried(j.Attempts) != 1 || len(h.sent) != 0 || !j.WaitUntil.Equal(h.now.Add(time.Minute)) || j.Reason != keep.ReasonWaitingForSlot {
+		if keep.NZBsTried(j.Attempts) != 1 || len(h.sent) != 0 || !goesAt(t, s, j).Equal(h.now.Add(2*time.Minute)) || j.WaitAccountFP != "two user" {
 			t.Errorf("sent %v: %+v", h.sent, j)
 		}
 	})
 }
 
-// Ten adds that came to nothing, and no account said no: each stood still, never showed
-// up, or did not get its files chosen. Another account may still have the release. One
-// with a known end is waited for until then, a week at most. For any other the job ends
-// six hours after the last of the ten, and with no other account it ends at once. So it
-// does with adds that an older server wrote down, which have no time.
+// A job from before that has used its ten adds, and waits for another account that may still
+// have one of the releases: it ends at its next look, whatever that account can do, and asks
+// nobody for anything.
 func TestTenAddsInVain(t *testing.T) {
 	base, first := execution(t)
 	base.Usenet = nil
 	first.Reason, first.ResumeRelease = "", ""
-	base.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
-	others := append(kinds(t), standing{name: "none"})
+	searches := 0
+	base.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		searches++
+		return rankedRows(1), nil
+	}
 	for _, outcome := range []string{"stalled", "unconfirmed-miss", "unselected"} {
-		for _, timed := range []bool{true, false} {
-			for _, other := range others {
-				t.Run(fmt.Sprintf("%s, time %t, %s", outcome, timed, other.name), func(t *testing.T) {
-					s, j := base, first
-					ids := []string{"one", "two"}
-					if other.name == "none" {
-						ids = ids[:1]
-					}
-					h := newHousehold(t, &s, ids...)
-					j = h.anew(j)
-					start := h.now
-					var tried []keep.Attempt
-					for i := range keep.MaxAdds {
-						a := keep.Attempt{ReleaseID: fmt.Sprintf("r%03d", i), Outcome: outcome, Content: rankedHash(i), Account: "one user", Counted: true}
-						if timed {
-							a.Until = start.Add(keep.HeldFor - time.Duration(i)*time.Minute).UnixMilli()
-						}
-						tried = append(tried, a)
-					}
-					must(dbOf(s.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET adds=?,attempts=? WHERE id=?`, keep.MaxAdds, string(must(json.Marshal(tried))), j.ID))
-					j = must(s.Store.Job(t.Context(), j.ID))
-					if other.set != nil {
-						other.set(h, "two", start.Add(other.until))
-					}
-					last := time.Duration(0)
-					for steps := 0; ; steps++ {
-						if steps == 300 {
-							t.Fatalf("no end: %+v", j)
-						}
-						if strings.HasPrefix(other.name, "paused") && h.now.Sub(start) >= other.until {
-							h.answer["two"] = nil
-						}
-						if j, _ = turn(t, s, j); j.Status != keep.JobParked || j.Outcome == keep.JobDownloading {
-							break
-						}
-						if !j.WaitUntil.After(h.now) {
-							continue
-						}
-						if last = j.WaitUntil.Sub(start); j.WaitUntil.Sub(h.now) > keep.ExcludedFor {
-							t.Fatalf("it waits %s: %+v", last, j)
-						}
-						h.now = j.WaitUntil.Add(time.Second)
-					}
-					switch other.name {
-					case "free", "full", "room soon", "kept out", "kept out for days":
-						h.took(j, "two")
-						if last > other.until+5*time.Minute {
-							t.Errorf("it went out after %s", last)
-						}
-					case "paused": // for four of the six hours
-						if timed {
-							h.took(j, "two")
-							break
-						}
-						fallthrough
-					default:
-						most := time.Duration(0)
-						if timed && other.name != "none" {
-							most = keep.HeldFor
-						}
-						if other.name == "has it" { // by its answer, which has a time of its own
-							most = 2 * keep.HeldFor
-						}
-						if j.Status != keep.JobFailed || last > most+30*time.Minute {
-							t.Errorf("after %s: %+v", last, j)
-						}
-					}
-				})
-			}
+		for _, other := range kinds(t) {
+			t.Run(outcome+", "+other.name, func(t *testing.T) {
+				s, j := base, first
+				h := newHousehold(t, &s, "one", "two")
+				j = h.anew(j)
+				var tried []keep.Attempt
+				for i := range keep.FirstTries {
+					tried = append(tried, keep.Attempt{ReleaseID: fmt.Sprintf("r%03d", i), Outcome: outcome, Content: rankedHash(i), Account: "one user", Counted: true, Until: h.now.Add(keep.HeldFor).UnixMilli()})
+				}
+				must(dbOf(s.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET status='waiting',outcome='waiting',wait_account_fp='two user',wait_need='add',adds=?,attempts=? WHERE id=?`, keep.FirstTries, string(must(json.Marshal(tried))), j.ID))
+				other.set(h, "two", h.now.Add(other.until))
+				searches = 0
+				if j, _ = turn(t, s, must(s.Store.Job(t.Context(), j.ID))); j.Status != keep.JobFailed || j.Outcome != keep.JobExhausted || len(h.asked) != 0 || searches != 0 {
+					t.Errorf("%d searches, asked %v: %+v", searches, h.asked, j)
+				}
+			})
 		}
 	}
 }
@@ -214,7 +161,7 @@ func TestWaitsForWhatEndsFirst(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, pick %t", third, pick), func(t *testing.T) {
 				s, j := execution(t)
 				s.Usenet = nil
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 				if pick {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
 				}
@@ -233,8 +180,8 @@ func TestWaitsForWhatEndsFirst(t *testing.T) {
 						}
 					}
 				}
-				if j, _ = turn(t, s, j); !j.WaitUntil.Equal(want) {
-					t.Errorf("it waits %s, want %s: %+v", j.WaitUntil.Sub(h.now), want.Sub(h.now), j)
+				if j, _ = turn(t, s, j); !goesAt(t, s, j).Equal(want) {
+					t.Errorf("it waits %s, want %s: %+v", goesAt(t, s, j).Sub(h.now), want.Sub(h.now), j)
 				}
 			})
 		}

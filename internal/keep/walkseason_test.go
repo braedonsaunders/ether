@@ -209,7 +209,8 @@ func TestSeasonOfAListIsNotAnswered(t *testing.T) {
 		for tc.passed == "" && h.clock.db.Sub(began) < walkSilent {
 			turn("1/1")
 			l.season()
-			_, h.clock.db = l.walks.More()
+			_, at := l.walks.More()
+			h.clock.db = latest(at, h.clock.db.Add(6*time.Hour)) // it need not look each minute
 		}
 		turn("1/1")
 		if w := l.walk(); !maps.Equal(w.Passed, map[Passed]int{cmp.Or(tc.passed, PassedSilent): 1}) {
@@ -289,6 +290,149 @@ func TestSeasonOfAStoppedList(t *testing.T) {
 	}
 }
 
+// If all that miss a copy are left out of a list's search, it asks nobody.
+func TestSeasonOfAListWithoutAnyToAskFor(t *testing.T) {
+	h := newHousehold(t)
+	h.lists = map[string]string{"HD": "", "4K": ""}
+	h.files = func(string, core.ListedEpisode) bool { return false }
+	h.versions(h.keep(1, 2), Version{AutoSlot, "HD"}, Version{"uhd", "4K"})
+	h.work()
+	for n := 1; n <= 2; n++ {
+		h.tie(h.of(1, 1, n).ID, fmt.Sprintf("own%d", n))
+	}
+	h.plays()
+	for n := 1; n <= 2; n++ {
+		must(h.s.AddJob(t.Context(), Job{KeepID: versionRow(t, h.s, core.EpisodeKey(1, 1, n), "uhd").ID, Kind: JobRetry, Status: JobFailed, Reason: ReasonPicked, ResumeRelease: offered.Encode()}))
+	}
+	h.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+		return core.KeepTarget{State: core.KeepTargetReached}, nil
+	}
+	l, searches := newSeasonList(h), len(h.searches)
+	l.search(WalkTitle{core.ShowKey(1), 1})
+	if _, did := l.season(); !did || len(h.searches) != searches {
+		t.Errorf("a turn %v, %d searches", did, len(h.searches)-searches)
+	}
+	if w := l.walk(); w.Searched != 0 || !maps.Equal(w.Passed, map[Passed]int{PassedBusy: 1}) {
+		t.Errorf("%+v", w)
+	}
+}
+
+// plays has the copies that the household has be there to play.
+func (h *household) plays() {
+	t := h.t
+	t.Helper()
+	nameTables(t, h.db)
+	must(vault.Open(t.Context(), vault.Options{Dir: t.TempDir(), DB: h.db}))
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_holds SET vault_key='bt:'||content_key`))
+	must(h.db.ExecContext(t.Context(), `INSERT INTO vault_releases(key,kind,name,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info)
+ SELECT vault_key,'torrent','n','t',0,0,0,0,0,0,'',0,0,1,'','',0,0,0,'','{}' FROM keep_holds`))
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_bindings SET payload_crc=1 WHERE hold_id IS NOT NULL`))
+	must(h.db.ExecContext(t.Context(), `UPDATE keep_routes SET selection=?`, string(must(json.Marshal(Selection{All: true})))))
+	check(t, h.s.RememberAccount(t.Context(), "rd", "a", "a", func() bool { return true }))
+	h.s.IndexList(func() ListAccounts { return ListAccounts{Configured: h.inUse()} })
+}
+
+// A season is searched for with the sources of the versions that are to be searched for now, and
+// with nobody else's: not with those of one that rests after adds in vain, or has what it wants,
+// or has a copy that a person picked. One whose sources are all asked by that is ranked along,
+// and another one's list stays as it is.
+func TestOnlyWhoIsSearchedForIsAsked(t *testing.T) {
+	first, uhd := core.KeepAsker{Profile: "HD"}, core.KeepAsker{Version: "uhd", Profile: "4K"}
+	copies := func(h *household) { // that hold nothing else of the season
+		h.files = func(string, core.ListedEpisode) bool { return false }
+		for n := 1; n <= 2; n++ {
+			h.tie(versionRow(t, h.s, core.EpisodeKey(1, 1, n), "uhd").ID, fmt.Sprintf("own%d", n))
+		}
+	}
+	job := func(j Job) func(*household) { // of the further version
+		return func(h *household) {
+			for n := 1; n <= 2; n++ {
+				j.KeepID = versionRow(t, h.s, core.EpisodeKey(1, 1, n), "uhd").ID
+				must(h.s.AddJob(t.Context(), j))
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		lists map[string]string // before
+		list  bool              // it is a list of titles that is searched for, and not the season's own time
+		set   func(h *household)
+	}{
+		{"one rests", map[string]string{"HD": "", "4K": ""}, false, func(h *household) {
+			rests := leadCount{Version: "uhd", Misses: 10, RestsUntil: ms(h.clock.db.Add(30 * 24 * time.Hour))}
+			for n := 1; n <= 2; n++ { // none of them is new, or it would begin anew
+				rests.Known = append(rests.Known, int64(core.EpisodeKey(1, 1, n)))
+			}
+			must(h.db.ExecContext(t.Context(), `UPDATE keep_seasons SET version_counts=?`, string(must(json.Marshal([]leadCount{rests})))))
+		}},
+		{"one is not due yet", map[string]string{"HD": "", "4K": ""}, false, func(h *household) {
+			must(h.db.ExecContext(t.Context(), `UPDATE keep_season_candidates SET searched_at=? WHERE profile='4K'`, ms(h.clock.db.Add(2*24*time.Hour))))
+		}},
+		{"one has a copy", map[string]string{"HD": "", "4K": ""}, false, func(h *household) { copies(h) }},
+		{"one has a copy, in a list", map[string]string{"HD": "", "4K": ""}, true, func(h *household) { copies(h) }},
+		{"one waits for what a person picked, in a list", map[string]string{"HD": "", "4K": ""}, true, job(Job{Kind: JobRetry, Reason: ReasonPicked, ResumeRelease: offered.Encode()})},
+		{"what a person picked for one failed, in a list", map[string]string{"HD": "", "4K": ""}, true, job(Job{Kind: JobRetry, Status: JobFailed, Reason: ReasonPicked, ResumeRelease: offered.Encode()})},
+		{"one has a job at work, in a list", map[string]string{"HD": "", "4K": ""}, true, job(Job{Kind: JobAdd})},
+		{"one has a copy that a person picked, in a list for better ones", map[string]string{"HD": "low:1*", "4K": "pack:2*"}, true, func(h *household) {
+			h.plays()
+			must(h.db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE keep_id IN (SELECT id FROM keep_titles WHERE slot='uhd')`))
+			h.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+				return core.KeepTarget{State: core.KeepTargetBelow}, nil
+			}
+		}},
+	} {
+		for _, covers := range []bool{false, true} {
+			h := newHousehold(t)
+			h.svc.Covers = func(asked []core.KeepAsker, as core.KeepAsker) bool {
+				return covers && slices.Equal(asked, []core.KeepAsker{first})
+			}
+			h.seasons.Search = h.svc.SearchSeasonAuto
+			h.lists = tc.lists
+			h.versions(h.keep(1, 2), Version{AutoSlot, "HD"}, Version{"uhd", "4K"})
+			if h.work(); tc.set != nil {
+				tc.set(h)
+			}
+			lists := func() (out []string) {
+				for n := 1; n <= 2; n++ {
+					var ranked string
+					check(t, h.db.QueryRowContext(t.Context(), `SELECT ranked FROM keep_season_candidates WHERE keep_id=?`, versionRow(t, h.s, core.EpisodeKey(1, 1, n), "uhd").ID).Scan(&ranked))
+					out = append(out, ranked)
+				}
+				return out
+			}
+			before, searches := lists(), len(h.searches)
+			h.ranked = nil
+			if tc.list {
+				l := newSeasonList(h)
+				l.walks.Better = func(*core.Title, string, core.KeepCopy, core.KeepCopy) (core.KeepComparison, error) {
+					return core.KeepComparison{}, nil
+				}
+				l.search(WalkTitle{core.ShowKey(1), 1})
+				if _, did := l.season(); !did {
+					t.Fatalf("%s: no turn", tc.name)
+				}
+			} else {
+				h.clock.db = h.clock.db.AddDate(0, 0, 4)
+				h.clock.t = h.clock.db
+				must(h.s.askSeason(t.Context(), seasonKey{core.ShowKey(1), 1}, h.clock.db))
+				h.work()
+			}
+			// A version with a copy is ranked for by a list alone, and one that misses it always.
+			want := []string{first.Profile}
+			if covers && (tc.list || tc.name != "one has a copy") {
+				want = append(want, uhd.Profile)
+			}
+			if len(h.searches) != searches+1 || !slices.Equal(h.ranked, want) {
+				t.Errorf("%s, covered %v: %d searches with the sources of %v, want %v", tc.name, covers, len(h.searches)-searches, h.ranked, want)
+			}
+			// One with a copy has none that a search in the background would leave.
+			if after := lists(); len(want) == 1 && tc.name != "one has a copy" && (before[0] == "" || !strings.Contains(after[0], `"eligible"`)) {
+				t.Errorf("%s: its list was %s and is %s", tc.name, before[0], after[0])
+			}
+		}
+	}
+}
+
 // The one search of a season is for better copies too, of the episodes for which a Search
 // would look for one: each gets an upgrade that has its answer already. A copy that is what
 // its profile wants, one that a person chose and one that nothing better was found for stay
@@ -324,16 +468,7 @@ func TestSeasonOfAListForBetterCopies(t *testing.T) {
 			}
 		}
 		h.work()
-		nameTables(t, h.db)
-		// Its copies are there to play.
-		must(vault.Open(t.Context(), vault.Options{Dir: t.TempDir(), DB: h.db}))
-		must(h.db.ExecContext(t.Context(), `UPDATE keep_holds SET vault_key='bt:'||content_key`))
-		must(h.db.ExecContext(t.Context(), `INSERT INTO vault_releases(key,kind,name,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info)
- SELECT vault_key,'torrent','n','t',0,0,0,0,0,0,'',0,0,1,'','',0,0,0,'','{}' FROM keep_holds`))
-		must(h.db.ExecContext(t.Context(), `UPDATE keep_bindings SET payload_crc=1 WHERE hold_id IS NOT NULL`))
-		must(h.db.ExecContext(t.Context(), `UPDATE keep_routes SET selection=?`, string(must(json.Marshal(Selection{All: true})))))
-		check(t, h.s.RememberAccount(t.Context(), "rd", "a", "a", func() bool { return true }))
-		h.s.IndexList(func() ListAccounts { return ListAccounts{Configured: h.inUse()} })
+		h.plays()
 		for _, n := range tc.picked {
 			must(h.db.ExecContext(t.Context(), `UPDATE keep_bindings SET bound_by='pick' WHERE keep_id=?`, h.of(1, 1, n).ID))
 		}
@@ -390,6 +525,55 @@ func TestSeasonOfAListForBetterCopies(t *testing.T) {
 	}
 }
 
+// It betters each version of an episode by the copy and the profile of that, with one search.
+func TestSeasonOfAListBettersVersions(t *testing.T) {
+	h := newHousehold(t)
+	show := h.keep(1, 3)
+	keptIn(t, h.s, show.TitleKey, twoOf)
+	h.pass(show)
+	h.work()
+	h.plays()
+	h.svc.Target = func(title *core.Title, profile, _ string) (core.KeepTarget, error) {
+		if title.Episode == 2 && profile == "HD" {
+			return core.KeepTarget{State: core.KeepTargetReached}, nil
+		}
+		return core.KeepTarget{State: core.KeepTargetBelow}, nil
+	}
+	h.offers = func(e core.ListedEpisode) string { return fmt.Sprintf("other%d:2 good%d:1", e.Episode, e.Episode) }
+	l := newSeasonList(h)
+	review := handed(h.svc.ReviewSeason)
+	l.walks.Service.ReviewSeason = handedOn(func(ctx context.Context, of []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+		found, err := review(ctx, of)
+		for i, r := range found {
+			r.Eligible[1].Name = fmt.Sprintf("Harbour.S01E%02d.2160p.WEB.H265-GRP", of[i].Title.Episode)
+		}
+		return found, err
+	})
+	// Nothing is better than what the first version of the third episode has.
+	l.walks.Better = func(title *core.Title, profile string, _, candidate core.KeepCopy) (core.KeepComparison, error) {
+		return core.KeepComparison{Better: strings.Contains(candidate.Name, "2160p") && (title.Episode != 3 || profile == "4K")}, nil
+	}
+	searches := len(h.searches)
+	l.search(WalkTitle{core.ShowKey(1), 1})
+	if _, did := l.season(); !did {
+		t.Fatal("no turn")
+	}
+	var got []string
+	for n := 1; n <= 3; n++ {
+		for _, v := range twoOf {
+			for _, j := range activeJobs(t, h.s, versionRow(t, h.s, core.EpisodeKey(1, 1, n), v.ID)) {
+				if picks, ok := j.Answer(); j.Kind != JobUpgrade || !ok || !j.OfList() || len(picks) != 1 || h.names[picks[0].Content] != fmt.Sprintf("good%d", n) {
+					t.Errorf("%d/%s has %+v", n, v.ID, j)
+				}
+				got = append(got, fmt.Sprintf("%d/%s", n, v.ID))
+			}
+		}
+	}
+	if want := []string{"1/auto", "1/uhd", "2/uhd", "3/uhd"}; !slices.Equal(got, want) || len(h.searches) != searches+1 {
+		t.Errorf("upgrades of %v, want %v; searched %v", got, want, h.searches[searches:])
+	}
+}
+
 // What a season's search brings for its episodes is what the Search of each would: also in
 // a further version alone, where only NZBs were found, where the season's adds rest after
 // many in vain, and for a season so long that it is ranked in parts.
@@ -400,14 +584,15 @@ func TestSeasonOfAListIsForEveryEpisode(t *testing.T) {
 		episodes int
 		offers   string
 		set      func(h *household, k Keep)
-		nzbs     bool
+		nzbs     bool // seasons get them
 		began    int
 		alone    int    // go on one by one
 		has      string // after the season's own turn
 	}{
 		{name: "a pack", episodes: 2, offers: "pack:2*", began: 1, has: "auto pack 2"},
 		{name: "only a further version", episodes: 2, offers: "pack:2*", set: func(h *household, k Keep) { h.versions(k, Version{"uhd", "4K"}) }, began: 1, has: "auto nothing 2, uhd pack 2"},
-		{name: "only NZBs", episodes: 2, offers: "nzb:2", nzbs: true, alone: 2, has: "auto nothing 2"},
+		{name: "only NZBs", episodes: 2, offers: "nzb:2*", nzbs: true, began: 1, has: "auto nzb 2"},
+		{name: "only NZBs, which a server knows nothing of", episodes: 2, offers: "nzb:2*", alone: 2, has: "auto nothing 2"},
 		{name: "after ten in vain", episodes: 2, offers: "pack:2*", set: func(h *household, _ Keep) {
 			must(h.db.ExecContext(t.Context(), `UPDATE keep_seasons SET misses=10,rests_until=?`, ms(h.clock.db.Add(6*24*time.Hour))))
 		}, began: 1, has: "auto pack 2"},
@@ -426,18 +611,10 @@ func TestSeasonOfAListIsForEveryEpisode(t *testing.T) {
 		}
 		h.offers = func(core.ListedEpisode) string { return tc.offers }
 		l := newSeasonList(h)
-		review := handed(l.walks.Service.ReviewSeason)
-		l.walks.Service.ReviewSeason = handedOn(func(ctx context.Context, of []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
-			found, err := review(ctx, of)
-			for i := range found {
-				for n := range found[i].Eligible {
-					if r := &found[i].Eligible[n]; tc.nzbs {
-						r.Protocol, r.InfoHash, r.GUID, r.NZBURL = core.ProtocolUsenet, "", "g", "http://x.invalid/g"
-					}
-				}
-			}
-			return found, err
-		})
+		later := func(r core.Release) (core.Release, bool) { return r, true }
+		l.walks.Service.Later, l.walks.Later = later, func() func(core.Release) (core.Release, bool) { return later }
+		known := func(context.Context) (bool, error) { return tc.nzbs, nil }
+		l.walks.NZBsKnown, h.seasons.NZBsKnown, h.seasons.NZBs = known, known, func() string { return "set" }
 		l.search(WalkTitle{show, 1})
 		if _, did := l.season(); !did {
 			t.Fatalf("%s: no turn", tc.name)

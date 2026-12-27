@@ -43,7 +43,7 @@ func TestListIsWorkedOff(t *testing.T) {
 		defer mu.Unlock()
 		n := j.TitleKey.TMDB()
 		order = append(order, n)
-		if core.ListSearch(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)) {
+		if j.OfList() {
 			listed++
 			if n == 2 && !silent {
 				silent = true
@@ -119,7 +119,7 @@ func TestListIsTheClockOfItsTitles(t *testing.T) {
 		if d := now.Truncate(24 * time.Hour); !d.Equal(day) {
 			day, used = d, 0
 		}
-		list := core.ListSearch(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep))
+		list := j.OfList()
 		if list {
 			most = share
 		}
@@ -181,12 +181,82 @@ func TestListIsTheClockOfItsTitles(t *testing.T) {
 func TestWhyNobodyWasAsked(t *testing.T) {
 	want := map[Verdict]keep.Passed{Retry: keep.PassedFailed, AccountUnreadable: keep.PassedFailed, Unreleased: keep.PassedUnwanted, NoRelease: keep.PassedUnwanted, Renumbered: keep.PassedUnknown}
 	for v := range verdicts {
-		if got := unasked(Result{Verdict: v}); got != cmp.Or(want[v], keep.PassedBusy) {
+		if got := unasked(keep.Job{Kind: keep.JobRetry}, Result{Verdict: v}); got != cmp.Or(want[v], keep.PassedBusy) {
 			t.Errorf("verdict %d: %q", v, got)
 		}
 	}
-	if got := unasked(Result{Verdict: Retry, WaitAccountFP: "a"}); got != keep.PassedBusy {
-		t.Errorf("one that waits for its account: %q", got)
+	for _, tc := range []struct {
+		name  string
+		kind  keep.JobKind
+		need  string
+		rests bool
+		want  keep.Passed
+	}{
+		{"it stands in line", keep.JobRetry, keep.NeedAdd, true, keep.PassedLine},
+		{"it has a release already", keep.JobRetry, keep.NeedAdd, false, keep.PassedBusy},
+		{"an upgrade", keep.JobUpgrade, keep.NeedAdd, true, keep.PassedBusy},
+		{"it was searched for in vain, and stands in none", keep.JobRetry, "", true, keep.PassedBusy},
+	} {
+		if got := unasked(keep.Job{Kind: tc.kind}, Result{Verdict: Retry, WaitAccountFP: "a", WaitNeed: tc.need, Rests: tc.rests}); got != tc.want {
+			t.Errorf("%s: %q", tc.name, got)
+		}
+	}
+}
+
+// A title that was searched for in vain twice within the hour is left alone for the rest of it,
+// also when a list has its turn: nobody presses for that one title (Vain).
+func TestListLeavesWhatWasInVain(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	profile := func(context.Context, int64, core.RatingKey) (string, error) { return "HD", nil }
+	svc, person := keep.Service{Store: h.s, ProfileFor: profile, Enabled: func() bool { return true }}, keep.Principal{ID: 1, Owner: true}
+	h.walks = func(leader *keep.Store) *keep.Walks {
+		s := svc
+		s.Store = leader
+		return &keep.Walks{Service: s}
+	}
+	var mu sync.Mutex
+	searches := map[int64]int{}
+	h.step = func(ctx context.Context, j keep.Job) Result {
+		mu.Lock()
+		defer mu.Unlock()
+		searches[j.ID]++
+		core.NoteSourceAnswer(ctx, core.SourceAnswered, time.Time{})
+		return Result{Round: &Round{}, WaitProviderID: "p", WaitAccountFP: "a", Err: &core.SourceCooldownError{Until: h.clock.now().Add(time.Minute), Cause: core.ErrDownloadLimit}}
+	}
+	job := func(key core.RatingKey) keep.Job {
+		k := must(h.view.Find(ctx, key, keep.ScopeTitle, keep.AutoSlot))
+		jobs := must(h.view.Jobs(ctx, k.ID))
+		return slices.MaxFunc(jobs, func(a, b keep.Job) int { return cmp.Compare(a.ID, b.ID) })
+	}
+	n := func(j keep.Job) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return searches[j.ID]
+	}
+	key := must(svc.Keep(ctx, person, core.MovieKey(1))).TitleKey
+	h.start()
+	s := h.settle()
+	// goes has all their turns that are due in the next 50 minutes.
+	goes := func() {
+		for end := h.clock.now().Add(50 * time.Minute); s.armed && h.clock.now().Add(s.wait).Before(end); s = h.settle() {
+			h.elapse(s)
+		}
+	}
+	first := job(key)
+	if goes(); n(first) != 2 {
+		t.Errorf("in most of an hour: %d searches", n(first))
+	}
+	search(t, svc, person, []keep.WalkTitle{{Key: key}})
+	s = h.settle()
+	listed := job(key)
+	if listed.ID == first.ID || !listed.OfList() || n(listed) != 0 {
+		t.Errorf("the turn of the list: job %d after %d, of a list %t, %d searches", listed.ID, first.ID, listed.OfList(), n(listed))
+	}
+	h.elapse(s) // the hour is over
+	s = h.settle()
+	if goes(); n(listed) != 2 || n(first) != 2 {
+		t.Errorf("in the hour after it: %d searches, and %d of the job before", n(listed), n(first))
 	}
 }
 

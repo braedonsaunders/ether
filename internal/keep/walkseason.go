@@ -5,8 +5,8 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -19,7 +19,7 @@ import (
 //
 // What it finds for episodes that miss their copy is taken by the season's own turn, as
 // what Keep finds by itself is. So it is made only for a show that has that done (Auto), of
-// whose sources one has torrents. Else its answers would be for nobody, and its episodes
+// whose sources one has something that is taken. Else its answers would be for nobody, and its episodes
 // go into the list one by one, as those do that cannot be searched by their season.
 //
 // It is the search for a better copy too, of each episode that a Search would look for one
@@ -95,13 +95,13 @@ func (w *Walks) searchSeason(ctx context.Context, season seasonKey) (end listedS
 		return end, ErrClosing
 	}
 	defer done()
-	ctx, stop := context.WithTimeout(ctx, seasonDeadline)
+	ctx, stop := context.WithTimeout(ctx, seasonAutoDeadline)
 	defer stop()
 	numbers, err := s.numbers(ctx, season.show)
 	if err != nil {
 		return end, err
 	}
-	var members, missing, held []seasonEpisode
+	var members, missing, held, left []seasonEpisode
 	var takes bool
 	if err := s.Store.snapshot(ctx, func(st *Store) (err error) {
 		if members, err = st.seasonKeeps(ctx, season, nil, numbers); err != nil {
@@ -110,13 +110,17 @@ func (w *Walks) searchSeason(ctx context.Context, season seasonKey) (end listedS
 		if missing, err = st.withoutCopy(ctx, slices.Clone(members)); err != nil {
 			return err
 		}
-		takes, err = st.showTakes(ctx, season.show)
+		if takes, err = st.showTakes(ctx, season.show); err != nil || !takes || !inVersions(members) {
+			return err
+		}
+		// The sources of one version are not asked for what nothing is searched for by itself.
+		missing, left, err = st.vacant(ctx, missing)
 		return err
 	}); err != nil {
 		return end, err
 	}
 	served := func(e seasonEpisode) bool {
-		has, known := s.Store.seasonSources(e.keep.Profile)
+		has, known := s.Store.seasonServed(e.keep.Asker())
 		return has && known
 	}
 	misses := map[int64]bool{}
@@ -124,28 +128,30 @@ func (w *Walks) searchSeason(ctx context.Context, season seasonKey) (end listedS
 		misses[e.keep.ID] = true
 	}
 	for _, e := range members {
-		if !misses[e.keep.ID] {
+		if !misses[e.keep.ID] && !slices.ContainsFunc(left, func(l seasonEpisode) bool { return l.keep.ID == e.keep.ID }) {
 			held = append(held, e)
 		}
 	}
 	missing, _ = s.rankedEpisodes(ctx, season, nil, missing)
 	held, _ = s.rankedEpisodes(ctx, season, nil, held)
 	var pressed *core.Title
-	var better map[core.RatingKey]searchAsk
+	var better map[int64]searchAsk // by the rows of the episodes
 	if at := slices.IndexFunc(missing, served); at >= 0 && takes {
 		pressed = missing[at].title
 	}
-	if pressed != nil || len(missing) == 0 && len(held) > 0 {
+	if pressed != nil || len(missing) == 0 && len(held)+len(left) > 0 {
 		var none Passed
 		if better, none, err = w.wantBetter(ctx, held); err != nil {
 			return end, err
 		}
 		if pressed == nil && len(better) == 0 {
-			end.passed = none
+			if end.passed = none; len(left) > 0 {
+				end.passed = PassedBusy
+			}
 			return end, nil
 		}
 		if pressed == nil {
-			pressed = held[slices.IndexFunc(held, func(e seasonEpisode) bool { _, ok := better[e.keep.TitleKey]; return ok })].title
+			pressed = held[slices.IndexFunc(held, func(e seasonEpisode) bool { _, ok := better[e.keep.ID]; return ok })].title
 		}
 	}
 	if pressed == nil {
@@ -173,18 +179,46 @@ func (w *Walks) searchSeason(ctx context.Context, season seasonKey) (end listedS
 	// Those that miss a copy come first, for the time can be over before all are ranked.
 	first := func(e seasonEpisode) bool { return misses[e.keep.ID] }
 	kept = slices.Concat(slices.DeleteFunc(slices.Clone(kept), func(e seasonEpisode) bool { return !first(e) }), slices.DeleteFunc(kept, first))
-	search := seasonEnd{list: true}
+	search := seasonEnd{list: true, several: inVersions(kept)}
 	search.episodes, search.late = s.rankedEpisodes(ctx, season, nil, kept)
-	// The season's own turn takes torrents. An episode for which only NZBs were found
-	// goes on by itself, as do those that the search had no time for.
-	taken := func(r core.Release) bool { return r.TorrentInfoHash() != "" }
+	if search.several {
+		// It asks for the rows that miss a copy (vacant) or want a better one. The others are ranked
+		// with that where it asked all of their sources, and are left as they are else.
+		asked := askersOf(slices.DeleteFunc(slices.Clone(search.episodes), func(e seasonEpisode) bool {
+			_, wants := better[e.keep.ID]
+			return !first(e) && !wants
+		}))
+		search.episodes = slices.DeleteFunc(search.episodes, func(e seasonEpisode) bool {
+			as := e.keep.Asker()
+			if slices.Contains(asked, as) || s.Covers != nil && s.Covers(asked, as) {
+				return false
+			}
+			search.others = append(search.others, e.keep.ID)
+			return true
+		})
+	}
+	// The season's own turn takes torrents, and NZBs unless a server is there that does not know
+	// them. An episode for which there are only such goes on by itself then, as do those that
+	// the search had no time for.
+	nzbs := s.Later != nil && w.Later != nil && w.Later() != nil
+	if nzbs {
+		if nzbs, err = s.Store.applied(ctx, "keep", SeasonNZBStep); err == nil && nzbs && w.NZBsKnown != nil {
+			nzbs, err = w.NZBsKnown(ctx)
+		}
+		if err != nil {
+			return end, err
+		}
+	}
+	taken := func(r core.Release) bool {
+		if r.Protocol != core.ProtocolUsenet || !nzbs {
+			return r.TorrentInfoHash() != ""
+		}
+		_, ok := s.Later(r)
+		return ok
+	}
 	copies := map[int64]HeldCopy{}
 	if len(better) > 0 {
-		var ids []int64
-		for _, ask := range better {
-			ids = append(ids, ask.better.keep)
-		}
-		of, err := s.Store.HeldCopies(ctx, ids)
+		of, err := s.Store.HeldCopies(ctx, slices.Collect(maps.Keys(better)))
 		if err != nil {
 			return end, err
 		}
@@ -245,27 +279,29 @@ func (w *Walks) searchSeason(ctx context.Context, season seasonKey) (end listedS
 }
 
 // wantBetter are the asks for a better copy of the episodes for which a Search would look
-// for one, by their titles. Without any none says why that is so.
-func (w *Walks) wantBetter(ctx context.Context, held []seasonEpisode) (asks map[core.RatingKey]searchAsk, none Passed, err error) {
-	asks = map[core.RatingKey]searchAsk{}
+// for one, by their rows: each version has its own copy. Without any none says why that is so.
+func (w *Walks) wantBetter(ctx context.Context, held []seasonEpisode) (asks map[int64]searchAsk, none Passed, err error) {
+	asks = map[int64]searchAsk{}
+	titles := map[core.RatingKey]searchAsk{}
 	for _, e := range held {
-		if _, asked := asks[e.keep.TitleKey]; asked {
-			continue // in another version: the Search is for the first
+		ask, asked := titles[e.keep.TitleKey]
+		if !asked {
+			if ask, err = w.Service.askSearch(ctx, e.keep.TitleKey); err != nil {
+				return nil, "", err
+			}
+			ask.list = true
+			titles[e.keep.TitleKey] = ask
 		}
-		ask, err := w.Service.askSearch(ctx, e.keep.TitleKey)
-		if err != nil {
-			return nil, "", err
-		}
+		its, there := ask.better[e.keep.ID]
 		why, passes := PassedTarget, true
-		if !ask.better.reached {
-			why, passes = passedFor(ask.better.no)
+		if !its.reached {
+			why, passes = passedFor(its.no)
 		}
 		switch {
-		case ask.better.no == nil && !ask.better.reached && w.Better != nil:
-			ask.list = true
-			asks[e.keep.TitleKey] = ask
-		case ask.better.no != nil && !passes:
-			return nil, "", ask.better.no
+		case there && its.no == nil && !its.reached && w.Better != nil:
+			asks[e.keep.ID] = ask
+		case its.no != nil && !passes:
+			return nil, "", its.no
 		default:
 			none = cmp.Or(none, why, PassedUnknown)
 		}
@@ -274,12 +310,13 @@ func (w *Walks) wantBetter(ctx context.Context, held []seasonEpisode) (asks map[
 }
 
 // upgradeEach begins the upgrade of each episode that asks for a better copy, for which the
-// search found one by its name. said is why one could not be compared.
-func (w *Walks) upgradeEach(ctx context.Context, asks map[core.RatingKey]searchAsk, episodes []seasonEpisode, found map[int64][]core.Release, said *error) (begun int, err error) {
+// search found one by its name: found are those that were better than its copy at the
+// beginning, by the rows of the episodes. said is why one could not be compared.
+func (w *Walks) upgradeEach(ctx context.Context, asks map[int64]searchAsk, episodes []seasonEpisode, found map[int64][]core.Release, said *error) (begun int, err error) {
 	s := w.Service.Store
 	for _, e := range episodes {
-		ask, ok := asks[e.keep.TitleKey]
-		if !ok || ask.better.keep != e.keep.ID {
+		ask, ok := asks[e.keep.ID]
+		if !ok {
 			continue
 		}
 		held, err := s.HeldCopies(ctx, []int64{e.keep.ID})
@@ -319,11 +356,9 @@ func (w *Walks) upgradeEach(ctx context.Context, asks map[core.RatingKey]searchA
 		if len(picks) == 0 {
 			continue
 		}
-		if ask.answer, err = json.Marshal(picks); err != nil {
-			return begun, err
-		}
+		ask.answer = picks
 		err = s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
-			if _, err := w.Service.actIn(ctx, tx, e.keep.TitleKey, ActionSearch, ask, 0); err != nil {
+			if _, err := w.Service.OfVersion(e.keep.Slot).actIn(ctx, tx, e.keep.TitleKey, ActionSearch, ask, 0); err != nil {
 				return err
 			}
 			return s.notify(ctx, tx)

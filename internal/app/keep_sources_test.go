@@ -28,6 +28,10 @@ func TestSourcesEditedForKeep(t *testing.T) {
 	}
 	narrowed := limited(5)
 	narrowed.Keep.Versions = []config.KeepVersion{{ID: config.KeepVersionHousehold, Sources: &core.ReleaseSources{From: core.SourcesDebrid}}}
+	further := limited(5)
+	further.Keep.Versions = []config.KeepVersion{{ID: "v_1", Name: "Far", Profile: "HD", Sources: &core.ReleaseSources{From: core.SourcesUsenet}}}
+	following := limited(5)
+	following.Keep.Versions = []config.KeepVersion{{ID: "v_1", Name: "Far", Profile: "HD"}}
 	other := limited(5)
 	other.Keep.Enabled = true
 	for name, tc := range map[string]struct {
@@ -38,8 +42,10 @@ func TestSourcesEditedForKeep(t *testing.T) {
 		"a start": {}, "something else": {before: []config.Config{other}},
 		"a start with an add-on": {start: []config.Config{{}}},
 		"a limit":                {before: []config.Config{limited(9)}, due: true}, "what Keep may use": {before: []config.Config{narrowed}, due: true},
-		"a limit, since the start": {start: []config.Config{{}}, before: []config.Config{limited(9)}, due: true},
-		"the providers":            {before: []config.Config{limited(5)}, providers: true, due: true},
+		"what a further version may use": {before: []config.Config{further}, due: true},
+		"a further version as at home":   {before: []config.Config{following}},
+		"a limit, since the start":       {start: []config.Config{{}}, before: []config.Config{limited(9)}, due: true},
+		"the providers":                  {before: []config.Config{limited(5)}, providers: true, due: true},
 	} {
 		db := store.OpenTest(t)
 		a := &App{db: db, keepRunner: runner.Runner{Store: keep.NewStore(db, nil)}, indexers: newznab.NewManager(nil, nil, newznab.Options{})}
@@ -113,7 +119,7 @@ func TestAloneSourceForKeep(t *testing.T) {
 			}
 			unsaved := a.unsavedSource(t.Context(), rows[tc.row])
 			for _, is := range []keep.OneSource{got, unsaved} {
-				hd, fourK, none := is.MayAsk("HD"), is.MayAsk("4K"), is.MayAsk("not there")
+				hd, fourK, none := is.MayAsk(core.KeepAsker{Profile: "HD"}), is.MayAsk(core.KeepAsker{Profile: "4K"}), is.MayAsk(core.KeepAsker{Profile: "not there"})
 				if is.MayAsk = nil; is.Name == "" {
 					is.Name = is.ID
 				}
@@ -226,11 +232,18 @@ func TestAloneSourceIsThereOffOrGone(t *testing.T) {
 
 // Keep is told of a source once a profile may use it, so that a setting which lets one in
 // wakes the seasons that had nobody to ask, as a new indexer does.
-func TestTorrentsForKeep(t *testing.T) {
+func TestSourcesForKeep(t *testing.T) {
 	c := config.Config{Indexers: []config.Indexer{{ID: "a", Protocol: "torrent", Enabled: true}, {ID: "chosen", Protocol: "torrent", Enabled: true, OnlyWhereChosen: true},
 		{ID: "off", Protocol: "torrent"}, {ID: "news", Enabled: true}, {ID: "links", Kind: config.IndexerKindAddon, Plugin: "links", Enabled: true},
 		{ID: "prowlarr-7", Protocol: "torrent", Enabled: true}, {ID: "own", Kind: config.IndexerKindAddon, Plugin: "own", OwnLibrary: true, Enabled: true}}}
 	c.Quality.Profiles = []core.QualityProfile{{Name: "HD"}, {Name: "4K", Sources: &core.ReleaseSources{Indexers: []string{"chosen"}}}}
+	of := func(m *newznab.Manager, adds, nzbs bool) string {
+		by := map[string][]string{}
+		for as, ids := range sourcesForKeep(c, m, adds, nzbs) {
+			by[strings.TrimSpace(as.Version+" "+as.Profile)] = ids
+		}
+		return fmt.Sprint(by)
+	}
 	limit := func(s *core.ReleaseSources) {
 		c.Keep.Versions = []config.KeepVersion{{ID: config.KeepVersionHousehold, Sources: s}}
 	}
@@ -238,22 +251,79 @@ func TestTorrentsForKeep(t *testing.T) {
 		keep        *core.ReleaseSources
 		prowlarrOff bool
 		want        string
+		nzbs        string // while Keep saves NZBs
 	}{
-		{nil, false, "map[4K:[chosen] HD:[a links prowlarr-7]]"},
-		{nil, true, "map[4K:[chosen] HD:[a links]]"},
-		{&core.ReleaseSources{Indexers: []string{"chosen"}}, false, "map[4K:[chosen] HD:[chosen]]"},
-		{&core.ReleaseSources{From: core.SourcesDebrid}, false, "map[4K:[chosen] HD:[a links prowlarr-7]]"},
-		{&core.ReleaseSources{From: core.SourcesUsenet}, false, "map[4K:[] HD:[]]"}, // of an add-on only NZBs
-		{&core.ReleaseSources{From: core.SourcesUsenet, Indexers: []string{"links"}}, false, "map[4K:[] HD:[]]"},
-		{&core.ReleaseSources{Indexers: []string{"off"}}, false, "map[4K:[] HD:[]]"},
+		{nil, false, "map[4K:[chosen] HD:[a links prowlarr-7]]", "map[4K:[chosen] HD:[a links prowlarr-7 news]]"},
+		{nil, true, "map[4K:[chosen] HD:[a links]]", "map[4K:[chosen] HD:[a links news]]"},
+		{&core.ReleaseSources{Indexers: []string{"chosen"}}, false, "map[4K:[chosen] HD:[chosen]]", "map[4K:[chosen] HD:[chosen]]"},
+		{&core.ReleaseSources{From: core.SourcesDebrid}, false, "map[4K:[chosen] HD:[a links prowlarr-7]]", "map[4K:[chosen] HD:[a links prowlarr-7]]"},
+		{&core.ReleaseSources{From: core.SourcesUsenet}, false, "map[4K:[] HD:[]]", "map[4K:[] HD:[news]]"}, // of an add-on only NZBs
+		{&core.ReleaseSources{From: core.SourcesUsenet, Indexers: []string{"links"}}, false, "map[4K:[] HD:[]]", "map[4K:[] HD:[]]"},
+		{&core.ReleaseSources{Indexers: []string{"off"}}, false, "map[4K:[] HD:[]]", "map[4K:[] HD:[]]"},
 	} {
 		limit(tc.keep)
 		c.Prowlarr.Disabled = tc.prowlarrOff
 		m := newznab.NewManager(nil, c.EffectiveIndexers(), newznab.Options{})
-		if got := fmt.Sprint(torrentsForKeep(c, m)); got != tc.want {
-			t.Errorf("with %+v: %s, want %s", tc.keep, got, tc.want)
+		for nzbs, want := range map[bool]string{false: tc.want, true: tc.nzbs} {
+			if got := of(m, true, nzbs); got != want {
+				t.Errorf("with %+v, NZBs %t: %s, want %s", tc.keep, nzbs, got, want)
+			}
 		}
 		m.Close()
+	}
+	// Without an account a source of torrents is none, unless nothing is saved either: then it
+	// is not what is missing.
+	limit(nil)
+	m := newznab.NewManager(nil, c.EffectiveIndexers(), newznab.Options{})
+	defer m.Close()
+	if usenet, neither := of(m, false, true), of(m, false, false); usenet != "map[4K:[] HD:[news]]" || neither != "map[4K:[chosen] HD:[a links prowlarr-7]]" {
+		t.Errorf("Usenet alone: %s, neither: %s", usenet, neither)
+	}
+	// A further version has its own, also with a profile that the first one has too.
+	c.Keep.Versions = []config.KeepVersion{{ID: config.KeepVersionHousehold, Sources: &core.ReleaseSources{From: core.SourcesDebrid}},
+		{ID: "v_as", Profile: "HD"}, {ID: "v_news", Profile: "HD", Sources: &core.ReleaseSources{From: core.SourcesUsenet}}, {ID: "v_all", Profile: "HD", Sources: &core.ReleaseSources{}}, {ID: "v_one", Profile: "4K", Sources: &core.ReleaseSources{Indexers: []string{"chosen"}}}}
+	if got, want := of(m, true, true), "map[4K:[chosen] HD:[a links prowlarr-7] v_all HD:[a links prowlarr-7 news] v_as HD:[a links prowlarr-7] v_news HD:[news] v_one 4K:[chosen]]"; got != want {
+		t.Errorf("with further versions %s, want %s", got, want)
+	}
+}
+
+// What a list may ask in a day is told for the versions that it is for, and an indexer that
+// is looked at by itself may be asked for those that may use it.
+func TestSharesOfVersions(t *testing.T) {
+	a := newKeptApp(t)
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.Quality.Profiles = []core.QualityProfile{{Name: "HD"}}
+		c.Indexers = []config.Indexer{{ID: "open", Protocol: "torrent", Enabled: true, DailyLimit: 20}, {ID: "chosen", Protocol: "torrent", Enabled: true, OnlyWhereChosen: true, DailyLimit: 20}}
+		c.Keep.Versions = []config.KeepVersion{{ID: "v_1", Name: "Far", Profile: "HD", Sources: &core.ReleaseSources{Indexers: []string{"chosen"}}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.indexers.Reload(a.cfg.Read().Indexers)
+	first, far, gone := core.KeepAsker{Profile: "HD"}, core.KeepAsker{Version: "v_1", Profile: "HD"}, core.KeepAsker{Version: "v_gone", Profile: "HD"}
+	for _, tc := range []struct {
+		of   []core.KeepAsker
+		want string
+	}{{nil, "chosen open"}, {[]core.KeepAsker{first}, "open"}, {[]core.KeepAsker{far}, "chosen"}, {[]core.KeepAsker{first, far}, "chosen open"}} {
+		shares, err := a.keptListShares(t.Context(), tc.of...)
+		var got []string
+		for _, s := range shares {
+			got = append(got, s.ID)
+		}
+		if slices.Sort(got); err != nil || strings.Join(got, " ") != tc.want {
+			t.Errorf("for %v: %v, want %s, %v", tc.of, got, tc.want, err)
+		}
+	}
+	for id, may := range map[string][]core.KeepAsker{"open": {first, gone}, "chosen": {far}} {
+		s, err := a.aloneSource(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, as := range []core.KeepAsker{first, far, gone} {
+			if s.MayAsk(as) != slices.Contains(may, as) {
+				t.Errorf("%s for %+v: %v", id, as, s.MayAsk(as))
+			}
+		}
 	}
 }
 
@@ -341,5 +411,54 @@ func TestLostEpisodeOfAnAppWithoutNZBs(t *testing.T) {
 	must(a.db.QueryRowContext(ctx, `SELECT why,(SELECT COUNT(*) FROM keep_jobs) FROM keep_losses`).Scan(&why, &jobs))
 	if why != "another" || jobs != 0 {
 		t.Errorf("%d jobs, the loss says %q", jobs, why)
+	}
+}
+
+// What a search for a kept title asks and goes by has a name of its own: another source,
+// key, provider or profile changes it, and any other setting does not.
+func TestKeptSearches(t *testing.T) {
+	is := func(change func(*config.Config), providers string) string {
+		c := config.Config{Indexers: []config.Indexer{{ID: "a", Enabled: true, APIKey: "key"}}, Quality: config.Quality{Profiles: []core.QualityProfile{{Name: "HD"}}},
+			Keep: config.Keep{Versions: []config.KeepVersion{{ID: config.KeepVersionHousehold}, {ID: "v_1", Name: "Phones", Profile: "HD"}}}}
+		change(&c)
+		return keptSearches(c, providers)
+	}
+	same := is(func(*config.Config) {}, "set")
+	for _, tc := range []struct {
+		name      string
+		change    func(*config.Config)
+		providers string
+		other     bool
+	}{
+		{"nothing", func(*config.Config) {}, "set", false},
+		{"another setting", func(c *config.Config) { c.Catalog.ShowUpcomingMovies = true }, "set", false},
+		{"a source", func(c *config.Config) { c.Indexers = append(c.Indexers, config.Indexer{ID: "b", Enabled: true}) }, "set", true},
+		{"its key", func(c *config.Config) { c.Indexers[0].APIKey = "other" }, "set", true},
+		{"a profile", func(c *config.Config) { c.Quality.Profiles[0].AllowedQualities = []string{"WEBDL-720p"} }, "set", true},
+		{"the Usenet providers", func(*config.Config) {}, "others", true},
+		{"what a version is called", func(c *config.Config) { c.Keep.Versions[0].Name, c.Keep.Versions[1].Name = "Home", "Tablets" }, "set", false},
+		{"where its copies come from", func(c *config.Config) { c.Keep.Versions[1].Sources = &core.ReleaseSources{From: core.SourcesUsenet} }, "set", true},
+	} {
+		if got := is(tc.change, tc.providers); (got != same) != tc.other {
+			t.Errorf("%s: another one %t, want %t", tc.name, got != same, tc.other)
+		}
+	}
+}
+
+// The first edit after the server started has the leader wake whom it can help.
+func TestFirstEditAfterAStart(t *testing.T) {
+	a := setupTestAppConfigured(t, true, Options{}, func(c *config.Config) {
+		c.Keep.Enabled, c.Availability.Monitor = true, false // to begin to watch feeds is another wake
+		c.Indexers = []config.Indexer{{ID: "news", Name: "News", URL: "https://news.invalid", APIKey: "test-key-123", Enabled: true, DailyGrabs: 10}}
+	})
+	woken := 0
+	defer a.keepRunner.Store.OnChange(func(context.Context) { woken++ })()
+	for i, limit := range []int{20, 20, 10} {
+		if err := a.cfg.Update(func(c *config.Config) error { c.Indexers[0].DailyGrabs = limit; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if want := 1 + i/2; woken != want {
+			t.Errorf("edit %d: the leader was woken %d times, want %d", i, woken, want)
+		}
 	}
 }

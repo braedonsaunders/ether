@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -243,27 +244,42 @@ func (s *Store) giveWay(ctx context.Context, j Job) error {
 // copy it is to replace: which binding it was and with which profile, and what keeps
 // the profile from replacing it.
 type upgradeAsk struct {
-	keep     int64
 	revision int64
 	profile  string
 	no       error
 	reached  bool // the copy is at the profile's target
 }
 
-// askUpgrade reads that for the title at key, of several versions for the first that
-// is pressed (pressedRows). It asks no provider.
-func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (a upgradeAsk) {
+// askUpgrade reads that for the title at key, for each row that is pressed (pressedRows) by
+// its ID. It asks no provider.
+func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (map[int64]upgradeAsk, error) {
 	rows, err := s.Store.pressedRows(ctx, key, s.version)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil // the press itself says so
+	} else if err != nil {
+		return nil, err
+	}
+	known := sync.OnceValues(func() (bool, error) {
+		if s.UpgradesKnown == nil {
+			return true, nil
+		}
+		return s.UpgradesKnown(ctx)
+	})
+	out := make(map[int64]upgradeAsk, len(rows))
+	for _, k := range rows {
+		out[k.ID] = s.askUpgradeOf(ctx, k, known)
+	}
+	return out, nil
+}
+
+// askUpgradeOf is askUpgrade for the row k. known is UpgradesKnown.
+func (s Service) askUpgradeOf(ctx context.Context, k Keep, known func() (bool, error)) (a upgradeAsk) {
+	c, err := s.Store.BoundCopy(ctx, k.ID, k.TitleKey)
 	if err != nil {
 		return upgradeAsk{no: err}
 	}
-	k := rows[0]
-	c, err := s.Store.BoundCopy(ctx, k.ID, key)
-	if err != nil {
-		return upgradeAsk{no: err}
-	}
-	target, ok := s.UpgradeTarget(ctx, k, TitleRow{Binding: Binding{KeepID: k.ID, TitleKey: key, HoldID: c.Hold.ID}})
-	a = upgradeAsk{keep: k.ID, revision: c.Revision, profile: k.Profile, reached: ok && target.State == core.KeepTargetReached}
+	target, ok := s.UpgradeTarget(ctx, k, TitleRow{Binding: Binding{KeepID: k.ID, TitleKey: k.TitleKey, HoldID: c.Hold.ID}})
+	a = upgradeAsk{revision: c.Revision, profile: k.Profile, reached: ok && target.State == core.KeepTargetReached}
 	switch {
 	case c.BoundBy == BoundByPick:
 		a.no = ErrChosen
@@ -275,8 +291,8 @@ func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (a upgradeA
 		a.no = ErrUnknownCopy
 	case target.State == core.KeepTargetUnknown:
 		a.no = ErrUnknownTarget
-	case s.UpgradesKnown != nil:
-		if known, err := s.UpgradesKnown(ctx); err != nil || !known {
+	default:
+		if known, err := known(); err != nil || !known {
 			a.no = cmp.Or(err, ErrOlderServer)
 		}
 	}
@@ -289,7 +305,7 @@ func (s Service) askUpgrade(ctx context.Context, key core.RatingKey) (a upgradeA
 // target is looked for as well if a person pressed for it: its group may have repaired
 // the release.
 func (s *Store) startUpgrade(ctx context.Context, k Keep, key core.RatingKey, ask searchAsk, cur *Job, next Job) (j Job, made bool, err error) {
-	a := ask.better
+	a := ask.better[k.ID]
 	if _, givenUp, err := s.asks(ctx, k.ID, ask.now); err != nil || givenUp {
 		return Job{}, false, err
 	}
@@ -333,11 +349,6 @@ func (s Service) LooksForBetter(ctx context.Context, row TitleRow) (bool, error)
 	return err == nil && (batch != "" || row.AddOpen), err
 }
 
-// UpgradeTries is how many releases the upgrade j has tried.
-func (j Job) UpgradeTries() int {
-	return j.Adds + len(j.nzbsTried())
-}
-
 // nzbsTried are the releases of the NZBs that the job has looked into.
 func (j Job) nzbsTried() map[string]bool {
 	nzbs := map[string]bool{}
@@ -349,24 +360,11 @@ func (j Job) nzbsTried() map[string]bool {
 	return nzbs
 }
 
-// addsSpent reports whether the job may begin no add of another release beside those of
-// it that are reserved.
-func (j Job) addsSpent(reserved int) bool {
-	if j.Kind == JobUpgrade {
-		return j.UpgradeTries()+reserved >= upgradeTries
-	}
-	return j.Adds+reserved >= MaxAdds
-}
-
-// AddsSpent reports whether the job may begin no add of another release any more
-// (Counted).
-func (j Job) AddsSpent() bool { return j.addsSpent(0) }
-
 // MayTry reports whether the upgrade j may still try the release id of the torrent
-// content, "" for an NZB: it has a try left, or began with that one, and said nothing
+// content, "" for an NZB: it has a try left, or began with that NZB, and said nothing
 // of it yet but when to look again.
 func (j Job) MayTry(id, content string) bool {
-	return (!j.addsSpent(0) || j.Counted(id, content, "") || content == "" && j.nzbsTried()[id]) && !Spent(j.Attempts, id, content) && !slices.ContainsFunc(j.Attempts, func(a Attempt) bool {
+	return (j.TriesLeft(0) || content == "" && j.nzbsTried()[id]) && !Spent(j.Attempts, id, content) && !slices.ContainsFunc(j.Attempts, func(a Attempt) bool {
 		return a.about(id, content) && (a.Outcome == AttemptUnfit || a.Outcome == AttemptNoFile || a.Outcome == NZBUnproven)
 	})
 }

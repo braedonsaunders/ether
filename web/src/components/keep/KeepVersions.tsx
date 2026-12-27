@@ -15,14 +15,17 @@ import {
   proposedProfile,
   keepIt,
   removeLines,
+  sourcesOf,
   withProfile,
   type KeptVersion,
   type VersionDo,
 } from "../../lib/keptVersions";
+import { keepLeavesNobody, sourcesIncomplete, sourcesLine } from "../../lib/releaseSources";
 import type { EtherConfig, KeepVersion } from "../../lib/types";
 import { Drawer } from "../Drawer";
 import { ErrorPanel, MutationError } from "../feedback";
 import { SettingsRow } from "../SettingsRow";
+import { Note, SourceChoice, useSourceRows } from "./SourceChoice";
 import { VersionLine, VersionList } from "./VersionList";
 
 const BUTTON = { size: "sm", className: "max-md:min-h-10" } as const;
@@ -314,6 +317,7 @@ function versionLines(v: KeepVersion & { gone?: boolean }, kept?: KeptVersion): 
   const kinds = kept ? kindsLine(kept) : "";
   return [
     [v.profile, forLine(v.for)].filter(Boolean).join(" · "),
+    v.sources ? sourcesLine(v.sources) : "",
     v.gone ? t("The settings do not have this version any more.") : "",
     kept
       ? kinds
@@ -391,7 +395,7 @@ function Working({ work, onStop }: { work: Work; onStop: () => void }) {
   );
 }
 
-/** A new version, or the name, the profile and the new titles of one. */
+/** A new version, or the name, the profile, the new titles and the sources of one. */
 function VersionDrawer({
   config,
   version,
@@ -424,8 +428,18 @@ function VersionDrawer({
       setSaving(false);
     }
   }
-  const same = withProfile(config, draft.profile ?? "", draft.id);
+  const same = withProfile(config, draft.profile ?? "", draft.id, sourcesOf(config, draft));
   const home = config.keep?.versions?.find((v) => v.id === HOUSEHOLD)?.name;
+  const rows = useSourceRows();
+  const own = draft.sources ?? undefined;
+  const nobody =
+    !!rows.data &&
+    keepLeavesNobody(
+      rows.data,
+      quality.profiles?.find((p) => p.name === draft.profile)?.sources,
+      sourcesOf(config, draft),
+      { chosenHere: !!own, further: true },
+    );
   const label = "block font-medium text-fg";
   return (
     <Drawer
@@ -442,7 +456,7 @@ function VersionDrawer({
             type="submit"
             form={`${id}-form`}
             className="max-md:min-h-10"
-            disabled={saving || !draft.name?.trim() || !draft.profile}
+            disabled={saving || !draft.name?.trim() || !draft.profile || sourcesIncomplete(own)}
           >
             {saving ? <Spinner size={14} label={t("Saving")} /> : null}
             {t("Save")}
@@ -527,6 +541,48 @@ function VersionDrawer({
           <p className="text-fg-muted">
             {t("Titles that are kept already stay as they are until you say otherwise.")}
           </p>
+        </div>
+        <div className="space-y-1">
+          <label htmlFor={`${id}-sources`} className={label}>
+            {t("Where its copies come from")}
+          </label>
+          <Select
+            id={`${id}-sources`}
+            className="max-md:min-h-10"
+            value={own ? "own" : ""}
+            onChange={(e) =>
+              setDraft({ ...draft, sources: e.currentTarget.value ? {} : undefined })
+            }
+          >
+            <option value="">{home ? t("As {name}", { name: home }) : t("As at home")}</option>
+            <option value="own">{t("A choice of its own")}</option>
+          </Select>
+          {own ? (
+            <div className="!mt-3 divide-y divide-border rounded-lg border border-border">
+              <SourceChoice
+                id="keep-version-sources"
+                title={t("This version takes copies from")}
+                description={t(
+                  "Only within what its quality profile allows. Copies that are there already stay.",
+                )}
+                everything={{ kinds: t("As the profile"), indexers: t("As the profile") }}
+                value={own}
+                rows={rows.data}
+                error={rows.error}
+                onRetry={() => void rows.reload()}
+                disabled={saving}
+                onChange={(next) => setDraft({ ...draft, sources: next ?? {} })}
+              />
+            </div>
+          ) : (
+            <div className="break-words text-fg-muted">
+              <p>{sourcesLine(sourcesOf(config, draft))}</p>
+              <p>{t("Later changes there go for this version too.")}</p>
+            </div>
+          )}
+          {nobody ? (
+            <Note>{t("With this profile nobody is left to ask for this version.")}</Note>
+          ) : null}
         </div>
       </form>
     </Drawer>

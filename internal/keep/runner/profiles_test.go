@@ -3,6 +3,9 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,5 +94,52 @@ func TestVersionsAreFollowed(t *testing.T) {
 	h.settle()
 	if got := profile(); got != "SD" {
 		t.Errorf("after a change %q", got)
+	}
+}
+
+// The other versions that a search was for have their turn right after it, whatever they wait
+// for, and it is one in that round.
+func TestTurnsWithinARound(t *testing.T) {
+	h := newHarness(t)
+	ctx := t.Context()
+	film := must(h.s.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1), Profile: "HD", Versions: []keep.Version{{ID: keep.AutoSlot, Profile: "HD"}, {ID: "uhd", Profile: "4K"}, {ID: "small", Profile: "SD"}}}, reason))
+	jobs := map[string]int64{}
+	for _, version := range []string{keep.AutoSlot, "uhd", "small"} {
+		k := must(h.s.Find(ctx, film.TitleKey, keep.ScopeTitle, version))
+		if of := must(h.s.Jobs(ctx, k.ID)); len(of) > 0 {
+			jobs[version] = of[0].ID
+		} else {
+			jobs[version] = must(h.s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd, Batch: "b"})).ID
+		}
+	}
+	later := h.now().Add(20 * time.Hour).UnixMilli()
+	must(h.db.ExecContext(ctx, `UPDATE keep_jobs SET status='waiting',outcome='no-release',wait_until=?,due_at=? WHERE id=?`, later, later, jobs["small"]))
+	must(h.db.ExecContext(ctx, `UPDATE keep_jobs SET status='waiting',outcome='waiting',wait_provider_id='p',wait_account_fp='a',wait_need='add',waiting_since=1,wait_until=?,due_at=? WHERE id=?`, later, later, jobs["uhd"]))
+	var mu sync.Mutex
+	var turns []string
+	var made *Round
+	h.step = func(ctx context.Context, j keep.Job) Result {
+		mu.Lock()
+		defer mu.Unlock()
+		turns = append(turns, fmt.Sprint(j.ID, " ", false))
+		r := Result{Verdict: NoRelease}
+		if j.ID == jobs[keep.AutoSlot] {
+			made = &Round{Versions: []keep.Job{must(h.view.Job(ctx, jobs["uhd"])), must(h.view.Job(ctx, jobs["small"]))}}
+			r.Round = made
+		}
+		return r
+	}
+	h.join = func(j keep.Job, of *Round) Result {
+		mu.Lock()
+		defer mu.Unlock()
+		turns = append(turns, fmt.Sprint(j.ID, " ", of == made))
+		return Result{Verdict: NoRelease}
+	}
+	h.start()
+	h.settle()
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{fmt.Sprint(jobs[keep.AutoSlot], " false"), fmt.Sprint(jobs["uhd"], " true"), fmt.Sprint(jobs["small"], " true")}; !slices.Equal(turns, want) {
+		t.Errorf("%v, want %v", turns, want)
 	}
 }

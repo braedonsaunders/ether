@@ -102,10 +102,11 @@ export function keptSearchLine({ state, total, left, searched, began }: KeptSear
 export function keptSearchWhy({ state, until, passed }: KeptSearch): string[] {
   if (state === "running") return [];
   if (state === "finished") {
-    const { no_answer: silent = 0, ...others } = passed;
+    const { no_answer: silent = 0, waits = 0, ...others } = passed;
     const count = Object.values(others).reduce((sum, n) => sum + n, 0);
     return [
       silent ? t("The indexer did not answer for: {count}", { count: silent }) : "",
+      waits ? t("Still waiting for an account: {count}", { count: waits }) : "",
       count ? t("Passed over: {count}", { count }) : "",
     ].filter(Boolean);
   }

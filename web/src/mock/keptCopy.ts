@@ -112,7 +112,7 @@ export function createKeptCopyMock(
             if (v.id === HOUSEHOLD) return title;
             const at = { key: title.key, version: v.id };
             return i === 1
-              ? { ...at, state: "not-held/no-release", status: "waiting" }
+              ? { ...at, state: "not-held/no-release", status: "waiting", working: left > 0 }
               : { ...title, ...at, release: { name: "Example.2026.720p.WEB-DL.H.264-GROUP" } };
           });
     const body: KeptCopyAnswer = {

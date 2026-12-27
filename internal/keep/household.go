@@ -431,7 +431,7 @@ func (s Service) PreviewVersion(ctx context.Context, p Principal, v Version, get
 		return out, err
 	}
 	if s.ListShares != nil {
-		out.Search.Sources, err = s.ListShares(ctx)
+		out.Search.Sources, err = s.ListShares(ctx, core.KeepAskerFor(v.ID, v.Profile))
 	}
 	return out, err
 }

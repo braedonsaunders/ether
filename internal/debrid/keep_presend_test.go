@@ -142,6 +142,7 @@ var keepPreSendSentinels = []struct {
 	{"errKeepNotQueued", errKeepNotQueued, KeepPreSendUnnamed},
 	{"errKeepOtherOp", errKeepOtherOp, KeepPreSendUnnamed},
 	{"errKeepPaced", errKeepPaced, KeepPreSendLater},
+	{"errKeepDownload", errKeepDownload, KeepPreSendLater},
 	{"errKeepPlayWaiting", errKeepPlayWaiting, KeepPreSendLater},
 	{"errKeepReadSlow", errKeepReadSlow, KeepPreSendUnnamed},
 	{"errKeepSecondAdd", errKeepSecondAdd, KeepPreSendUnnamed},

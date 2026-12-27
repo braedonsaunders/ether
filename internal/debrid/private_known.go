@@ -73,7 +73,7 @@ func (s *Service) readStored(ctx context.Context, scan func(*sql.Rows) error, qu
 	}
 	defer rows.Close()
 	for n := 1; rows.Next(); n++ {
-		if n > rdListMaxRows {
+		if n > keepListMaxRows {
 			return errStoredRows
 		}
 		if err := scan(rows); err != nil {

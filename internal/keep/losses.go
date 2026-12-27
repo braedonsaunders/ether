@@ -99,7 +99,7 @@ const (
 	lossWait       = "account-wait"      // the account can take nothing for now, or named a time
 	lossWaitLong   = "account-wait-long" // so for more than a day after the loss; shown as the other
 	lossDaily      = "once-a-day"        // it has had its try for the day
-	lossAllowance  = "its-turn"          // the account had its repairs for now
+	lossItsTurn    = "its-turn"          // an older server's: it is put back now
 	lossAnother    = "another"           // it goes on with another release (anotherSQL)
 	lossBack       = "back"              // the title has a copy
 	lossReplaced   = "replaced"          // it is bound to another torrent
@@ -538,8 +538,8 @@ func (s *Store) pruneLosses(ctx context.Context, now time.Time) (int64, error) {
 }
 
 // pruneRepairs deletes the records of torrents that nothing counts any more, all at
-// once: an account begins ten in six hours at most (repairPlaces). It takes the
-// leadership first (locks.go).
+// once: there are no more than losses in the window. It takes the leadership first
+// (locks.go).
 func (s *Store) pruneRepairs(ctx context.Context, now time.Time) error {
 	if ok, err := s.lossesKnown(ctx); err != nil || !ok {
 		return err

@@ -327,9 +327,9 @@ func TestKeepMatcherWithAListTooLong(t *testing.T) {
 		total, pad int
 		serves     bool
 	}{
-		"too many rows":         {20000, 0, true},
-		"a page too large":      {5000, 1000, true},
-		"a half page too large": {5000, 2000, false},
+		"too many rows":         {keepListMaxRows + 4000, 0, true},
+		"a page too large":      {5000, 3500, true},
+		"a half page too large": {5000, 7000, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newBigAccount(t, tc.total, 50, tc.pad)
@@ -351,12 +351,12 @@ func TestKeepMatcherWithAListTooLong(t *testing.T) {
 	}
 }
 
-// A list of 6,000 torrents at 1,000 bytes each is read whole, so none of them is
+// A list of 6,000 torrents at 3,600 bytes each is read whole, so none of them is
 // added again, not even after an add whose answer was lost. Play asks for no
 // more of it than it did.
 func TestKeepReadsLargeRows(t *testing.T) {
 	const at = 5900 // far down the list
-	a := newBigAccount(t, 6000, at, 920)
+	a := newBigAccount(t, 6000, at, 3520)
 	s := keepAll(a.service(store.OpenTest(t), nil))
 	p := s.active()[0].p.(*realDebrid)
 	whole := []string{"5000@0", "2500@0", "2500@2499", "2500@4998", "1@0"}
@@ -427,7 +427,7 @@ func TestKeepReadsALargeLaterPage(t *testing.T) {
 			if q.Get("offset") == "" {
 				return body
 			}
-			return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 1000)+`","status"`)
+			return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 4000)+`","status"`)
 		})
 	})
 	on.Store(true)

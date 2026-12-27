@@ -132,7 +132,7 @@ func TestCalendarWordsOfAShow(t *testing.T) {
 func TestCalendarWordOfEverySeason(t *testing.T) {
 	want := map[string]CalendarWord{
 		"": "coming", "lead": "coming", "search": "coming", "add": "coming", "due": "coming", "person": "coming", "held": "coming",
-		"account": "coming", "source": "coming", "sends": "coming", "retry": "coming",
+		"account": "coming", "indexer": "coming", "source": "coming", "sends": "coming", "retry": "coming",
 		"release": "missing", "no-search": "missing", "adds-off": "missing", "pin": "missing",
 	}
 	source := must(os.ReadFile("seasonnext.go"))

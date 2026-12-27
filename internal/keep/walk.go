@@ -92,6 +92,7 @@ const (
 	PassedOff      Passed = "upgrades_off" // its profile replaces no copy
 	PassedChosen   Passed = "picked"       // a person or a strict pin chose its release
 	PassedBusy     Passed = "busy"         // it is at work already
+	PassedLine     Passed = "waits"        // no source answered: it stands in line for an account, and is searched for then
 	PassedUnwanted Passed = "not_wanted"   // it is not kept, or nothing is wanted of it, any more
 	PassedUnknown  Passed = "unknown"      // nobody can tell what would be better, or what it is
 	PassedFrozen   Passed = "account_frozen"
@@ -368,7 +369,8 @@ func (s *Store) SourcesEdited(ctx context.Context) error {
 // One that the list has waits no longer, and is searched for whole if either asks for that. Its
 // turn can have begun, or be about to, and has not seen then what it is added for: a version it
 // got just now, or a better copy. So it is counted (asked), and a turn that did not begin with
-// this number leaves the title another one, however it ends (takeOff).
+// this number leaves the title another one, however it ends (takeOff). That one is only for what
+// was added since: the turn that began has seen to the rest, for its jobs are written with that.
 func (s *Store) addToWalk(ctx context.Context, source string, titles []WalkTitle, missing bool) (added int, err error) {
 	there := map[WalkTitle]bool{} // one statement changes no row twice
 	titles = slices.DeleteFunc(slices.Clone(titles), func(t WalkTitle) bool {
@@ -382,7 +384,8 @@ func (s *Store) addToWalk(ctx context.Context, source string, titles []WalkTitle
 			args = append(args, source, int64(t.Key), t.Season, store.BoolInt(missing))
 		}
 		if err := s.each(ctx, `INSERT INTO keep_walk_titles(source,title_key,season,missing) VALUES `+values(len(part), 4)+`
- ON CONFLICT(source,title_key,season) DO UPDATE SET asked=keep_walk_titles.asked+1,missing=keep_walk_titles.missing*excluded.missing,silent=0,
+ ON CONFLICT(source,title_key,season) DO UPDATE SET asked=keep_walk_titles.asked+1,silent=0,
+ missing=CASE WHEN keep_walk_titles.begun_at>0 AND keep_walk_titles.asked=keep_walk_titles.seen THEN excluded.missing ELSE keep_walk_titles.missing*excluded.missing END,
  due_at=CASE WHEN keep_walk_titles.due_at>1 THEN 1 ELSE keep_walk_titles.due_at END RETURNING asked`, func(rows *sql.Rows) error {
 			var asked int
 			err := rows.Scan(&asked)

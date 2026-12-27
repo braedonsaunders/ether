@@ -262,7 +262,7 @@ func TestBlockOfAPackByItsID(t *testing.T) {
 									t.Errorf("%s, episode %d, %s: refused %v, want %v", when, of.Episode, as, got, want)
 								}
 							}
-							if rows, err := s.SearchForKeep(ctx, of, "1080p"); err != nil || (len(rows) == 0) != want {
+							if rows, err := s.SearchForKeep(ctx, of, core.KeepAsker{Profile: "1080p"}); err != nil || (len(rows) == 0) != want {
 								t.Errorf("%s, episode %d: a search has %d, %v; refused %v", when, of.Episode, len(rows), err, want)
 							}
 						}
@@ -275,7 +275,7 @@ func TestBlockOfAPackByItsID(t *testing.T) {
 					} else {
 						err = s.setTitleBlock(ctx, title, blocked, name, false, nil)
 					}
-					if rows, rerr := s.SearchForKeep(ctx, title, "1080p"); err != nil || rerr != nil || len(rows) != 1 || s.KeptRefused(title.Key, core.Release{ID: id(3), Protocol: protocol}, time.Time{}) {
+					if rows, rerr := s.SearchForKeep(ctx, title, core.KeepAsker{Profile: "1080p"}); err != nil || rerr != nil || len(rows) != 1 || s.KeptRefused(title.Key, core.Release{ID: id(3), Protocol: protocol}, time.Time{}) {
 						t.Errorf("let in again: a search has %d, %v, %v", len(rows), err, rerr)
 					}
 				})

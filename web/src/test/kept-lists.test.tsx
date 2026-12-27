@@ -91,7 +91,6 @@ describe("a collection whose titles can be kept", () => {
     expect(panel).toHaveTextContent("3 already kept");
     expect(panel).toHaveTextContent("6 stopped by hand stay so");
     expect(panel).toHaveTextContent("412 seasons to look for");
-    expect(panel).toHaveTextContent("At least about 1 day");
     expect(panel).toHaveTextContent("Titles added to the list later are kept too.");
     expect(panel).not.toHaveTextContent("only in cinemas");
     press(panel, "Details");

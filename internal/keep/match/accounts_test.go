@@ -181,7 +181,7 @@ func TestUnreadableAccountStopsNoOther(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, picked %t", tc.name, picked), func(t *testing.T) {
 				s, j := execution(t)
 				rows := rankedRows(1)
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				s.Download = func() bool { return true }
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
@@ -214,7 +214,7 @@ func TestUnreadableAccountStopsNoOther(t *testing.T) {
 func TestReleaseWaitsForTheUnreadableAccount(t *testing.T) {
 	s, j := execution(t)
 	rows := rankedRows(1)
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 	s.Download = func() bool { return false }
 	now, adds := executionTime, 0
 	svc := accounts(t, s, &now, scriptedProvider(t, s, j, config.DebridOffcloud, "", &adds), func(r *http.Request) (int, string, bool) {
@@ -238,7 +238,7 @@ func TestCopyIsFoundWhileTheListFails(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, picked %t", kind, picked), func(t *testing.T) {
 				s, j := execution(t)
 				rows := rankedRows(1)
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rows, nil }
 				if picked {
 					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
 					j = must(s.Store.UpdateJob(t.Context(), j))
@@ -282,7 +282,7 @@ func TestThrottledAccountIsUnreadable(t *testing.T) {
 	for _, kind := range measuredKinds {
 		t.Run(kind, func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			s.Download = func() bool { return true }
 			now, adds := executionTime, 0
 			svc := accounts(t, s, &now, scriptedProvider(t, s, j, kind, "", &adds), func(*http.Request) (int, string, bool) {
@@ -316,7 +316,7 @@ func TestBoundCopyNeedsNoReading(t *testing.T) {
 				s, j := execution(t)
 				rows := rankedRows(2)
 				search := rows[:1]
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return search, nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return search, nil }
 				a := &shelf{kind: kind, items: []*shelfItem{{id: "77", hash: rankedHash(0), file: member}, {id: "78", hash: rankedHash(1), file: member}}}
 				now := executionTime
 				start := func() {
@@ -353,7 +353,7 @@ func TestItemIsConfirmedForEachTitle(t *testing.T) {
 		for _, tc := range []struct{ gone, picked bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
 			t.Run(fmt.Sprintf("%s/gone since %t, picked then %t", kind, tc.gone, tc.picked), func(t *testing.T) {
 				s, j := execution(t)
-				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+				s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 				a := &shelf{kind: kind, items: []*shelfItem{{id: "77", hash: rankedHash(0), file: member}}}
 				now := executionTime
 				s.Inventories = accounts(t, s, &now, scriptedProvider(t, s, j, kind, "", new(int)), a.answer, kind).KeepInventories
@@ -385,7 +385,9 @@ func TestRequestsOfOneRun(t *testing.T) {
 	for _, kind := range measuredKinds {
 		t.Run(kind, func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(items), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+				return rankedRows(items), nil
+			}
 			a := &shelf{kind: kind}
 			for i := range items {
 				a.items = append(a.items, &shelfItem{id: fmt.Sprint(100 + i), hash: rankedHash(i), file: "Signal.S01E09.mkv"})
@@ -421,7 +423,7 @@ func TestGoesPastAnAccountWithoutProof(t *testing.T) {
 	for _, next := range []bool{true, false} {
 		t.Run(fmt.Sprintf("another account %t", next), func(t *testing.T) {
 			s, j := execution(t)
-			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) { return rankedRows(1), nil }
 			s.Download = func() bool { return false }
 			now, adds, uploads := executionTime, 0, 0
 			kinds := []string{config.DebridAllDebrid, config.DebridTorBox}

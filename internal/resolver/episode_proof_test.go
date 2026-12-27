@@ -206,7 +206,7 @@ func TestEpisodePostedBeforeItWasOut(t *testing.T) {
 	old := oldLanterns()[1]
 	take := func(want int, what string) {
 		t.Helper()
-		if rows, err := s.OfferedForKeep(t.Context(), first, "1080p", old); err != nil || len(rows) != want {
+		if rows, err := s.OfferedForKeep(t.Context(), first, core.KeepAsker{Profile: "1080p"}, old); err != nil || len(rows) != want {
 			t.Errorf("%s: Keep has %v, %v", what, names(rows), err)
 		}
 		if got := s.RememberedReleaseAllowed(t.Context(), first, s.normalizeSearchResults(searchRequestFor(first), []core.Release{old})[0]); got != (want == 1) {
@@ -243,7 +243,7 @@ func TestEpisodePostedBeforeItWasOut(t *testing.T) {
 	}
 	// It is that episode's copy, and no other's.
 	other := newLanterns(2)
-	if rows, err := s.OfferedForKeep(t.Context(), other, "1080p", oldLanterns()[2]); err != nil || len(rows) != 0 {
+	if rows, err := s.OfferedForKeep(t.Context(), other, core.KeepAsker{Profile: "1080p"}, oldLanterns()[2]); err != nil || len(rows) != 0 {
 		t.Errorf("another episode takes %v, %v", names(rows), err)
 	}
 	// What feeds show about a title does not depend on who keeps it.

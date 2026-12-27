@@ -226,7 +226,7 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
-		job, err := scanJob(tx.QueryRowContext(ctx, `UPDATE keep_jobs SET revision=revision WHERE id=? AND keep_id=? RETURNING `+jobColumns, j.ID, j.KeepID))
+		job, err := s.scanJob(tx.QueryRowContext(ctx, `UPDATE keep_jobs SET revision=revision WHERE id=? AND keep_id=? RETURNING `+jobColumns, j.ID, j.KeepID))
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}

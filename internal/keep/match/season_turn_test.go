@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +65,10 @@ func newTurning(t *testing.T, episodes, files int) *turning {
 		}
 		return nil
 	}}
+	service.Later = func(r core.Release) (core.Release, bool) {
+		r.NZBURL, _, _ = strings.Cut(r.NZBURL, "?") // the key
+		return r, strings.HasPrefix(r.NZBURL, "https://news.invalid/")
+	}
 	w.seasons = &keep.Seasons{Store: w.Store, Search: service.SearchSeasonAuto, AddsOn: func() bool { return true },
 		Bind: func(ctx context.Context, show int64, seen keep.SeasonSeen, content string, keeps []int64) (map[int64]keep.Filled, error) {
 			return w.BindEpisodes(ctx, show, seen, content, keeps)
@@ -138,7 +143,7 @@ func TestSeasonTurnPackLacksOne(t *testing.T) {
 		}
 		return []core.Release{r}, []int{1}
 	}
-	w.Offered = func(_ context.Context, title *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, title *core.Title, _ core.KeepAsker, rel core.Release) ([]core.Release, error) {
 		rel.Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode}
 		if rel.TorrentInfoHash() == packed {
 			rel.Target.PackID = "parent"
@@ -184,7 +189,7 @@ func TestSeasonTurnAfterALiftedBlock(t *testing.T) {
 		one.Info = core.ReleaseInfo{Seasons: []int{1}, Episodes: []int{1}}
 		return []core.Release{one}, []int{1}
 	}
-	w.Offered = func(_ context.Context, title *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, title *core.Title, _ core.KeepAsker, rel core.Release) ([]core.Release, error) {
 		if rel.Target = (&core.ReleaseTarget{Season: 1, Episode: title.Episode}); rel.TorrentInfoHash() == packed {
 			rel.Target.PackID = "parent"
 		}
@@ -302,7 +307,7 @@ func TestSeasonTurnWithoutAPlace(t *testing.T) {
 		r.Info = core.ReleaseInfo{Seasons: []int{1}, Episodes: []int{ep}}
 		return []core.Release{r}, []int{1}
 	}
-	w.Offered = func(_ context.Context, title *core.Title, _ string, rel core.Release) ([]core.Release, error) {
+	w.Offered = func(_ context.Context, title *core.Title, _ core.KeepAsker, rel core.Release) ([]core.Release, error) {
 		rel.Target = &core.ReleaseTarget{Season: 1, Episode: title.Episode}
 		return []core.Release{rel}, nil
 	}

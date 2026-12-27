@@ -10,8 +10,8 @@ import (
 type fewRequestsKey struct{}
 
 // WithFewRequests holds a Keep search to at most two charged requests at each
-// source, one at an add-on or a source plugin, and to what is left of a quarter of
-// a source's day after all that Keep asked it. What it leaves out is not missing: its answer counts as complete, but it
+// source, one at an add-on or a source plugin, and to a part of Keep's share of a source's
+// day (KeepShare). What it leaves out is not missing: its answer counts as complete, but it
 // is never stored as what a full search of that source would find.
 func WithFewRequests(ctx context.Context) context.Context {
 	return context.WithValue(ctx, fewRequestsKey{}, true)
@@ -24,8 +24,10 @@ func FewRequests(ctx context.Context) bool {
 }
 
 type (
-	listSearchKey struct{}
-	listKind      uint8
+	listSearchKey  struct{}
+	peopleOfKey    struct{}
+	listKind       uint8
+	peopleOfSearch struct{ may *SourcePolicy }
 )
 
 const (
@@ -33,12 +35,17 @@ const (
 	slowList
 )
 
-// WithListSearch marks the search for a title that has its turn in a list of titles that
-// a person had searched for at once. It asks everything that a search for the one title
-// asks, and stops where a fifth of Keep's share of a source's day is left (KeepShare), so
-// that a long list leaves something for what Keep searches for by itself.
+// WithListSearch marks a search that nobody waits for: for a title that only lists want, say, or
+// that has its turn in a list of titles that a person had searched for at once. Of a job
+// keep.Job.Unattended says so. It asks everything that a search for the one title asks, but leaves a part of Keep's share of a source's day (KeepShare).
 func WithListSearch(ctx context.Context) context.Context {
 	return context.WithValue(ctx, listSearchKey{}, manyTitles)
+}
+
+// PaidByPerson is ctx for a search that somebody waits for after all: who pays is said when it
+// leaves, whatever was said before.
+func PaidByPerson(ctx context.Context) context.Context {
+	return context.WithValue(ctx, listSearchKey{}, listKind(0))
 }
 
 // WithSlowList is WithListSearch for the titles that miss their copy and are looked for at
@@ -47,9 +54,26 @@ func WithSlowList(ctx context.Context) context.Context {
 	return context.WithValue(ctx, listSearchKey{}, slowList)
 }
 
+// WithSearchFor marks the one search for several versions of a title, some of which somebody
+// waits for: those may ask the sources of people. Each source is paid for by who may use it
+// (PaidFor), and until then it is a list's.
+func WithSearchFor(ctx context.Context, people *SourcePolicy) context.Context {
+	return context.WithValue(WithListSearch(ctx), peopleOfKey{}, peopleOfSearch{people})
+}
+
+// PaidFor is ctx, a search's, for the part of the source of. In one for several versions it is
+// a list's search there only if nobody waits for a version that may ask that source.
+func PaidFor(ctx context.Context, of IndexerSource) context.Context {
+	if people, ok := ctx.Value(peopleOfKey{}).(peopleOfSearch); ok && people.may.MayAsk(of) {
+		return PaidByPerson(ctx)
+	}
+	return ctx
+}
+
 // ListSearch reports whether ctx is WithListSearch's or WithSlowList's, and Keep's.
 func ListSearch(ctx context.Context) bool {
-	return ctx.Value(listSearchKey{}) != nil && KeepWork(ctx)
+	kind, _ := ctx.Value(listSearchKey{}).(listKind)
+	return kind != 0 && KeepWork(ctx)
 }
 
 // SlowList reports whether ctx is WithSlowList's and Keep's.
@@ -57,17 +81,21 @@ func SlowList(ctx context.Context) bool {
 	return ctx.Value(listSearchKey{}) == slowList && KeepWork(ctx)
 }
 
-// KeepShare is how much of share, which is Keep's part of a source's day, the work of ctx
-// may use up. All that Keep asked that day counts in it, whoever it was for.
+// KeepShare is how much of share, which is Keep's part of a source's day, the work
+// of ctx may use up, all that Keep asked counted. What nobody waits for leaves a fifth, one
+// request at the least, so that what a person asks Keep for still finds room.
 func KeepShare(ctx context.Context, share int) int {
 	switch {
-	case FewRequests(ctx), SlowList(ctx):
+	case SlowList(ctx):
 		return share / 2
-	case ListSearch(ctx):
-		return share - share/5
+	case FewRequests(ctx), ListSearch(ctx):
+		return UnattendedShare(share)
 	}
 	return share
 }
+
+// UnattendedShare is what of share is for what nobody waits for: all but a fifth.
+func UnattendedShare(share int) int { return share - (share+4)/5 }
 
 // SourceAnswer is how a source took part in a search.
 type SourceAnswer uint8
@@ -79,6 +107,18 @@ const (
 	SourceRefused                      // Keep cannot ask it
 	SourceUnused                       // it has nothing it could be asked for the title
 )
+
+// SourceTurn is when a source can be asked by Keep's next search with few requests
+// (WithFewRequests): After from now, zero for now. Broken marks one that is not asked for a
+// time because it failed; any other only keeps its pace, its share of a day or a pause that
+// the site asked for.
+type SourceTurn struct {
+	ID     string
+	After  time.Duration
+	Broken bool
+	// Keep has the source keep that turn for this search. Whoever waits for it calls it.
+	Keep func()
+}
 
 // SourceAnswers records what became of a Keep search at each of its sources.
 type SourceAnswers struct {
@@ -98,6 +138,7 @@ type SourceAnswers struct {
 type sourcePart struct {
 	of   IndexerSource
 	part *SourceAnswers
+	list bool // it was a list's search there
 }
 
 type sourceAnswersKey struct{}
@@ -178,8 +219,23 @@ func NoteSourcePart(ctx context.Context, of IndexerSource, part *SourceAnswers) 
 	if a, _ := ctx.Value(sourceAnswersKey{}).(*SourceAnswers); a != nil {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.parts = append(a.parts, sourcePart{of, part})
+		a.parts = append(a.parts, sourcePart{of, part, ListSearch(PaidFor(ctx, of))})
 	}
+}
+
+// SparedFor reports whether a source that may be asked under p was left out, or a part of its
+// answer, only for the share that lists have of its day: whoever a person waits for asks it anew.
+func (a *SourceAnswers) SparedFor(p *SourcePolicy) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.ContainsFunc(a.parts, func(s sourcePart) bool {
+		return s.list && p.MayAsk(s.of) && slices.ContainsFunc(s.part.Refusals(), func(kind string) bool {
+			return isShare(kind) || kind == KeepCoverageSourceLimit
+		})
+	})
 }
 
 // For is the record of the sources that may be asked under p, as a search for p alone
@@ -198,6 +254,7 @@ func (a *SourceAnswers) For(p *SourcePolicy) *SourceAnswers {
 	for _, s := range parts {
 		if p.MayAsk(s.of) {
 			NoteSourceAnswers(ctx, s.part)
+			own.parts = append(own.parts, s) // and on whose share it was asked
 		}
 	}
 	return own
@@ -267,6 +324,21 @@ func (a *SourceAnswers) ShareSpent() bool {
 }
 
 func isShare(kind string) bool { return keepCoverageBit(kind, true) != 0 }
+
+// HeldBack are the sources that were asked nothing only because each is held back, and until
+// when the first is; none if none says when it can be asked. A source that failed, or that
+// is not asked because it did, is not among them.
+func (a *SourceAnswers) HeldBack() (ids []string, until time.Time) {
+	a.mu.Lock()
+	parts := slices.Clone(a.parts)
+	a.mu.Unlock()
+	for _, s := range parts {
+		if unasked, held, at := s.part.Unasked(); unasked && held && !at.IsZero() {
+			ids, until = append(ids, s.of.ID), earlier(until, at)
+		}
+	}
+	return ids, until
+}
 
 // Refusals are the kinds of the refusals (KeepCoverage), sorted.
 func (a *SourceAnswers) Refusals() []string {

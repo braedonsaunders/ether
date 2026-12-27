@@ -33,6 +33,11 @@ const saved = (fake: Fake) =>
   calls(fake, "PUT", "/config/keep").map(
     ({ body }) => (body as { versions: KeepVersion[] }).versions,
   );
+const WHERE = "Where its copies come from";
+const from = async (drawer: ReturnType<typeof within>, name: string) => {
+  fireEvent.click(drawer.getByLabelText(WHERE));
+  fireEvent.click(await screen.findByRole("option", { name }, WAIT));
+};
 const applied = (fake: Fake) => calls(fake, "POST", "/kept/versions/v_1/apply");
 
 const CHANGE: VersionChange = {
@@ -103,7 +108,7 @@ describe("the versions that titles are kept in", () => {
   it("are given to present titles until none is left", async () => {
     const fake = open([PHONES]);
     expect(
-      await screen.findByText(/ This goes for every version that titles are kept in\.$/),
+      await screen.findByText(/ This also goes for every version without a choice of its own\.$/),
     ).toBeVisible();
     const phones = await row();
     fireEvent.click(await button("Give it to present titles", phones));
@@ -230,6 +235,94 @@ describe("the versions that titles are kept in", () => {
     expect(applied(fake)).toHaveLength(0);
   });
 
+  it("take copies from where the first one does, or from a choice of their own", async () => {
+    const fake = open([HOME, PHONES]);
+    const phones = await row();
+    expect(phones.queryByText(/^Copies from/)).toBeNull();
+    const edit = async () => {
+      fireEvent.click(await button("Edit Phones", phones));
+      return within(await screen.findByRole("dialog", {}, WAIT));
+    };
+    let drawer = await edit();
+    expect(drawer.getByLabelText(WHERE)).toHaveTextContent("As Living room");
+    expect(drawer.queryByRole("radiogroup")).toBeNull();
+    // What that is now, and that it goes on with that.
+    drawer.getByText("Copies from: Only debrid");
+    drawer.getByText("Later changes there go for this version too.");
+    await from(drawer, "A choice of its own");
+    expect(drawer.queryByText("Later changes there go for this version too.")).toBeNull();
+    fireEvent.click(await button("Save", drawer));
+    // As its profile is a choice too, whatever the first one has.
+    await phones.findByText("Copies from: As the profile", {}, WAIT);
+    drawer = await edit();
+    const kinds = drawer.getByRole("radiogroup", { name: "This version takes copies from" });
+    fireEvent.click(within(kinds).getByRole("radio", { name: "Only Usenet" }));
+    const only = drawer.getByRole("radiogroup", { name: /: Indexers$/ });
+    await waitFor(
+      () => expect(within(only).getByRole("radio", { name: "Only these" })).toBeEnabled(),
+      WAIT,
+    );
+    fireEvent.click(within(only).getByRole("radio", { name: "Only these" }));
+    expect(await button("Save", drawer)).toBeDisabled();
+    fireEvent.click(drawer.getByRole("checkbox", { name: /^Indexer One/ }));
+    fireEvent.click(await button("Save", drawer));
+    await phones.findByText("Copies from: Only Usenet · 1 indexer", {}, WAIT);
+    drawer = await edit();
+    await from(drawer, "As Living room");
+    fireEvent.click(await button("Save", drawer));
+    await waitFor(() => expect(phones.queryByText(/^Copies from/)).toBeNull(), WAIT);
+    const id = fake.state.config.indexers?.find((ix) => ix.name === "Indexer One")?.id;
+    expect(saved(fake).map((all) => all[1]?.sources)).toEqual([
+      {},
+      { from: "usenet", indexers: [id] },
+      undefined,
+    ]);
+    expect(saved(fake).every((all) => all[0]?.sources?.from === "debrid")).toBe(true);
+  });
+
+  it("say at once that nobody is left to ask with their profile", async () => {
+    open([HOME, PHONES], undefined, ({ quality }) => {
+      quality.profiles = (quality.profiles ?? []).map((p) =>
+        p.name === "1080p" ? { ...p, sources: { from: "usenet" as const } } : p,
+      );
+    });
+    const phones = await row();
+    fireEvent.click(await button("Edit Phones", phones));
+    const drawer = within(await screen.findByRole("dialog", {}, WAIT));
+    const nobody = "With this profile nobody is left to ask for this version.";
+    await drawer.findByText(nobody, {}, WAIT); // as at home: only debrid
+    await from(drawer, "A choice of its own");
+    expect(drawer.queryByText(nobody)).toBeNull();
+    fireEvent.click(drawer.getByRole("radio", { name: "Only debrid" }));
+    await drawer.findByText(nobody, {}, WAIT);
+  });
+
+  it("say it too if the first one, by which they go, has lost its indexers", async () => {
+    open([{ ...HOME, sources: { indexers: ["gone"] } }, PHONES]);
+    const phones = await row();
+    fireEvent.click(await button("Edit Phones", phones));
+    const drawer = within(await screen.findByRole("dialog", {}, WAIT));
+    const nobody = "With this profile nobody is left to ask for this version.";
+    await drawer.findByText(nobody, {}, WAIT);
+    await from(drawer, "A choice of its own");
+    expect(drawer.queryByText(nobody)).toBeNull();
+  });
+
+  it("say it too if their profile itself names an indexer that is gone", async () => {
+    open([HOME, PHONES], undefined, ({ quality }) => {
+      quality.profiles = (quality.profiles ?? []).map((p) =>
+        p.name === "1080p" ? { ...p, sources: { indexers: ["gone"] } } : p,
+      );
+    });
+    const phones = await row();
+    fireEvent.click(await button("Edit Phones", phones));
+    const drawer = within(await screen.findByRole("dialog", {}, WAIT));
+    const nobody = "With this profile nobody is left to ask for this version.";
+    await drawer.findByText(nobody, {}, WAIT);
+    await from(drawer, "A choice of its own");
+    await drawer.findByText(nobody, {}, WAIT);
+  });
+
   it("are saved on top of what others have saved since", async () => {
     const fake = open([PHONES]);
     const phones = await row();
@@ -305,6 +398,8 @@ describe("the versions that titles are kept in", () => {
     drawer.getByText("Phones has the same profile, so both will mostly find the same copy.");
     await pick("4K");
     drawer.getByText("Living room has the same profile, so both will mostly find the same copy.");
+    await from(drawer, "A choice of its own"); // and not only debrid
+    expect(drawer.queryByText(/same profile/)).toBeNull();
     fireEvent.click(await button("Cancel", drawer));
     fireEvent.click(await button("Edit Phones", await row()));
     const edit = within(await screen.findByRole("dialog", {}, WAIT));

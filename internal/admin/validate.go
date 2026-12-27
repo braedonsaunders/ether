@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -140,33 +141,58 @@ func (h *Handler) validateVersionsHere(prev, next config.Config) []FieldError {
 	return []FieldError{{Field: "keep.versions", Message: "can only be changed on a server that runs Keep"}}
 }
 
-// validateNewVersions checks the further versions that prev does not have. The server alone
-// gives ids, for kept titles have them. And while a server is there that would not know the
-// version in the settings, and would take what is kept in it for titles of their own, none can
-// be added.
+// validateNewVersions checks the further versions that prev does not have, and the sources of
+// their own that prev does not have like this. The server alone gives ids, for kept titles have
+// them. While a server is there that would not know a further version in the settings, and would
+// take what is kept in it for titles of their own, none can be added. One that knows them but
+// not their sources would take no settings with such.
 func (h *Handler) validateNewVersions(prev, next config.Config) (errs []FieldError) {
-	known := true
-	asked := h.deps.Kept == nil || h.deps.Kept.VersionsKnown == nil
+	var versions, sources func(context.Context) (bool, error)
+	if h.deps.Kept != nil {
+		versions, sources = h.deps.Kept.VersionsKnown, h.deps.Kept.VersionSourcesKnown
+	}
+	versionsKnown, sourcesKnown := onceKnown(versions), onceKnown(sources)
 	for i, v := range next.Keep.Versions {
-		if v.ID == config.KeepVersionHousehold || slices.ContainsFunc(prev.Keep.Versions, func(p config.KeepVersion) bool { return p.ID == v.ID }) {
+		if v.ID == config.KeepVersionHousehold {
 			continue
 		}
 		field := fmt.Sprintf("keep.versions[%d]", i)
-		if strings.TrimSpace(v.ID) != "" {
+		at := slices.IndexFunc(prev.Keep.Versions, func(p config.KeepVersion) bool { return p.ID == v.ID })
+		switch {
+		case at < 0 && strings.TrimSpace(v.ID) != "":
 			errs = append(errs, FieldError{Field: field + ".id", Message: "must be empty for a new version"})
 			continue
-		}
-		if !asked {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			is, err := h.deps.Kept.VersionsKnown(ctx)
-			cancel()
-			known, asked = err == nil && is, true
-		}
-		if !known {
+		case at < 0 && !versionsKnown():
 			errs = append(errs, FieldError{Field: field, Message: "can be added once every server of the household has been updated"})
+			continue
+		}
+		if v.Sources != nil && (at < 0 || !sameSources(prev.Keep.Versions[at].Sources, v.Sources)) && !sourcesKnown() {
+			errs = append(errs, FieldError{Field: field + ".sources", Message: "can be chosen once every server of the household has been updated"})
 		}
 	}
 	return errs
+}
+
+// sameSources reports whether two choices say the same, in whatever order they name the indexers.
+func sameSources(a, b *core.ReleaseSources) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return core.NewSourcePolicy(nil, "", a).Key() == core.NewSourcePolicy(nil, "", b).Key()
+}
+
+// onceKnown asks whether every live server knows something at the first call alone. Not to be
+// told is a no, and nobody to ask a yes.
+func onceKnown(ask func(context.Context) (bool, error)) func() bool {
+	return sync.OnceValue(func() bool {
+		if ask == nil {
+			return true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		known, err := ask(ctx)
+		return err == nil && known
+	})
 }
 
 func checkNewSourceIDs[T any](v *validator, path string, prev, next []T, id func(T) string) {
@@ -733,6 +759,9 @@ func (v *validator) releaseSources(field string, s *core.ReleaseSources) {
 
 // checkKeep checks the versions the household keeps.
 func (v *validator) checkKeep(cfg config.Config) {
+	if n := cfg.Keep.Tries; n < 0 || n > config.MaxKeepTries {
+		v.add("keep.tries", "must be 1 to %d", config.MaxKeepTries)
+	}
 	ids, names := map[string]bool{}, map[string]bool{}
 	for i, k := range cfg.Keep.Versions {
 		f := fmt.Sprintf("keep.versions[%d]", i)
@@ -772,9 +801,7 @@ func (v *validator) checkKeep(cfg config.Config) {
 		if k.For != config.KeepForAll {
 			v.oneOf(f+".for", k.For, config.KeepForMovies, config.KeepForShows, config.KeepForNone)
 		}
-		if k.Sources != nil {
-			v.add(f+".sources", "must be empty: what the first version has goes for all versions")
-		}
+		v.releaseSources(f+".sources", k.Sources) // none: as the first version
 	}
 }
 

@@ -24,11 +24,13 @@ func TestTitleOfAListAndAMissingSource(t *testing.T) {
 				t.Run(kind.name+"/"+g.name+"/"+found, func(t *testing.T) {
 					w := newGapWorld(t, kind, found, g.err)
 					search := w.Search
-					w.Search = func(ctx context.Context, title *core.Title, profile string) ([]core.Release, error) {
+					w.Search = func(ctx context.Context, title *core.Title, as core.KeepAsker) ([]core.Release, error) {
 						core.NoteSourceAnswer(ctx, core.SourceHeld, w.now.Add(g.until), core.KeepCoverageIndexerShare)
-						return search(ctx, title, profile)
+						return search(ctx, title, as)
 					}
-					ctx, heard := core.WithSourceAnswers(core.WithListSearch(t.Context()))
+					must(dbOf(w.Store).ExecContext(t.Context(), `UPDATE keep_jobs SET batch='list-b' WHERE id=?`, w.j.ID))
+					w.j.Batch = "list-b"
+					ctx, heard := core.WithSourceAnswers(t.Context())
 					r := w.NewPass().Run(ctx, leaseJob(t, w.Sources, w.j))
 					if r.Release != nil {
 						r.Release()

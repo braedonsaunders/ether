@@ -1,6 +1,6 @@
 import { Button, Spinner, Switch } from "@braedonsaunders/appkit-ui";
 import { Search } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useAppOptional } from "../../app-context";
 import { t, tn } from "../../i18n";
 import { useAsync, useInterval } from "../../lib/hooks";
@@ -21,6 +21,9 @@ import {
   type TitleVersion,
 } from "../../lib/keptVersions";
 import { VersionLine, VersionList } from "../keep/VersionList";
+
+/** In place of a version: the press for all of them. No version can have this id. */
+const ALL = "*";
 
 const BUTTON =
   "h-auto max-w-full whitespace-normal py-1.5 aria-disabled:opacity-50 max-md:min-h-10";
@@ -66,6 +69,8 @@ function Versions({
   const [asking, setAsking] = useState<string | null>(null);
   /** By the version, the newest end in the history from before a search that was begun here. */
   const [since, setSince] = useState<Record<string, string>>({});
+  /** The same from a search for all of them, until it shows which it was begun for. */
+  const [pressed, setPressed] = useState<Record<string, string> | null>(null);
   const [polls, setPolls] = useState(0);
   const keep = read.data?.keeps[0];
   const is = read.data?.versions;
@@ -77,6 +82,18 @@ function Versions({
     },
     working && !show ? (polls >= 12 || read.error ? 60_000 : 5000) : null,
   );
+  useEffect(() => {
+    if (!pressed || busy) return; // not read since
+    const began = Object.entries(pressed).filter(
+      ([id, mark]) =>
+        outcomeMark(historyOf(read.data, id)) !== mark ||
+        read.data?.keeps[0]?.titles.some(
+          (row) => (row.version ?? HOUSEHOLD) === id && (row.working || row.upgrade?.searching),
+        ),
+    );
+    setPressed(null);
+    setSince((was) => ({ ...was, ...Object.fromEntries(began) }));
+  }, [pressed, busy, read.data]);
   if (!keep || read.data === undefined) return null;
   if (!is) return <>{otherwise}</>;
 
@@ -108,6 +125,37 @@ function Versions({
         kept,
       ),
     );
+  const rows = is.all.map((v) => {
+    const row = keep.titles.find((r) => (r.version ?? HOUSEHOLD) === v.id);
+    return {
+      v,
+      row,
+      about: row && v.kept ? copyLines(row, v, keep, read.data, since[v.id]) : null,
+    };
+  });
+  /** One search is for all of them, where more than one could be looked for. */
+  const together =
+    access.manage &&
+    !show &&
+    kept.length > 1 &&
+    rows.some(({ about }) => about?.search || about?.looking);
+  const allLooking = !rows.some(({ about }) => about?.search && !about.busy);
+  const searchAll = () => {
+    if (busy || allLooking) return;
+    const marks = Object.fromEntries(
+      rows
+        // For a better copy, and not one that was looked for already.
+        .filter(({ about, row }) => row?.state === "ready" && about && !about.busy)
+        .map(({ v }) => [v.id, outcomeMark(historyOf(read.data, v.id))]),
+    );
+    void send(ALL, async () => {
+      await keptCopyApi.search(titleKey);
+      setPressed(marks);
+    });
+  };
+  /** That of a version whose profile replaces no copy, for a refusal that is about that. */
+  const offProfile =
+    rows.find(({ v, row }) => v.kept && row?.upgrade?.state === "off")?.v.profile || keep.profile;
   const goes = is.all.filter((v) => is.goes.includes(v.id)).map(nameOf);
   const answers = (yes: () => void) => (
     <div className="flex flex-wrap gap-2">
@@ -132,14 +180,34 @@ function Versions({
       className="w-full rounded-lg border border-border bg-elevated/50"
     >
       <h3 className="m-0 px-4 pt-3 sm:px-5">{t("Kept versions")}</h3>
+      {together ? (
+        <div className="space-y-2 px-4 pt-3 sm:px-5">
+          <Button
+            size="sm"
+            className={BUTTON}
+            // Not disabled: the focus would go.
+            aria-disabled={!!busy || allLooking}
+            onClick={searchAll}
+          >
+            <Search size={14} aria-hidden />
+            {t("Search for all versions")}
+          </Button>
+          <p className="break-words text-sm text-fg-muted">
+            {t("Looks for the copies that are missing and for better ones, with one search.")}
+          </p>
+          {refused?.id === ALL ? (
+            <p role="alert" className="break-words text-sm text-fg">
+              {titleVersionRefusal(refused.error, offProfile)}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       <VersionList label={t("Kept versions")}>
-        {is.all.map((v) => {
-          const row = keep.titles.find((r) => (r.version ?? HOUSEHOLD) === v.id);
+        {rows.map(({ v, row, about }) => {
           const refusal =
             refused?.id === v.id
               ? titleVersionRefusal(refused.error, v.profile || keep.profile)
               : null;
-          const about = row && v.kept ? copyLines(row, v, keep, read.data, since[v.id]) : null;
           return (
             <VersionLine
               key={v.id}
@@ -190,17 +258,17 @@ function Versions({
                       size="sm"
                       className={BUTTON}
                       // Not disabled: the focus would go.
-                      aria-disabled={!!busy || about.looking}
+                      aria-disabled={!!busy || about.busy}
                       onClick={() => {
-                        if (about.looking) return;
+                        if (about.busy) return;
                         const mark = outcomeMark(historyOf(read.data, v.id));
                         void send(v.id, async () => {
                           await keptCopyApi.search(titleKey, v.id);
-                          setSince((was) => ({ ...was, [v.id]: mark }));
+                          if (row?.state === "ready") setSince((was) => ({ ...was, [v.id]: mark }));
                         });
                       }}
                     >
-                      {about.looking ? (
+                      {about.busy ? (
                         <span aria-hidden>
                           <Spinner size={14} />
                         </span>
@@ -209,7 +277,7 @@ function Versions({
                       )}
                       {row?.state !== "ready"
                         ? t("Search")
-                        : about.looking
+                        : about.busy
                           ? t("Looking for a better copy…")
                           : t("Look for a better copy")}
                     </Button>
@@ -233,7 +301,9 @@ function Versions({
       </VersionList>
       <div className="space-y-3 border-t border-border px-4 py-3 text-sm text-fg-muted sm:px-5">
         {state ? <p>{state}</p> : null}
-        {refused && !is.all.some(({ id }) => id === refused.id) ? ( // also of one that is gone
+        {refused &&
+        !(together && refused.id === ALL) &&
+        !is.all.some(({ id }) => id === refused.id) ? ( // also of one that is gone
           <p role="alert" className="break-words text-fg">
             {titleVersionRefusal(refused.error, keep.profile)}
           </p>
@@ -295,12 +365,17 @@ function copyLines(
   since: string | undefined,
 ) {
   const looking = !!row.working || !!row.upgrade?.searching;
+  const busy = looking && !row.follows; // else a search takes the place of what waits
   const block = copyBlock(keep, row);
   if (row.state !== "ready" || !row.upgrade)
     return {
-      lines: block?.clearPick ? [block.text] : [],
+      lines: [
+        block?.clearPick ? block.text : "",
+        row.noSources ? t("With this profile nobody is left to ask for this version.") : "",
+      ].filter(Boolean),
       looking,
-      search: !block && row.status !== "ready" && row.status !== "downloading",
+      busy,
+      search: !block && row.status !== "ready" && (row.status !== "downloading" || !!row.follows),
       clearPick: block?.clearPick,
     };
   const words = block
@@ -314,6 +389,7 @@ function copyLines(
       outcome ?? "",
     ].filter(Boolean),
     looking,
+    busy,
     search: words.search,
     clearPick: block?.clearPick,
   };

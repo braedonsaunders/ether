@@ -18,7 +18,7 @@ import (
 // kept in, and a person gives one to what is kept already, or takes it away.
 func TestKeptVersions(t *testing.T) {
 	f := newKeptFixture(t)
-	f.svc.ListShares = func(context.Context) ([]keep.SourceShare, error) {
+	f.svc.ListShares = func(context.Context, ...core.KeepAsker) ([]keep.SourceShare, error) {
 		return []keep.SourceShare{{ID: "one", Name: "One", Day: 1}}, nil
 	}
 	set := func(of ...config.KeepVersion) {
@@ -177,7 +177,9 @@ func TestKeptInTwoVersions(t *testing.T) {
 		if _, err := f.db.ExecContext(t.Context(), `INSERT INTO keep_history(title_key,event,result,at,first_at,detail,times,version) VALUES(?,?,'no-release',?,1000,'{}',1,?)`, int64(f.waiting), keep.EventSearched, time.Now().Add(time.Hour).UnixMilli()+int64(len(version)), version); err != nil {
 			t.Fatal(err)
 		}
-		f.svc.NoSources = func(profile string) bool { return (profile == "4K") == (version == "uhd") }
+		f.svc.NoSources = func(as core.KeepAsker) bool {
+			return as.Version == version && (as.Profile == "4K") == (version == "uhd")
+		}
 		got := f.call("owner", "GET", path, 200)
 		for i, row := range first(got)["titles"].([]any) {
 			if row := row.(map[string]any); row["state"] != "not-held/no-release" || (row["noSources"] == true) != ((i == 1) == (version == "uhd")) {
@@ -220,5 +222,31 @@ func TestVersionsOnAServerWithoutKeep(t *testing.T) {
 	}
 	if got := cfg.Read().Keep.Further(); len(got) != 1 || got[0].Name != "Phones" {
 		t.Errorf("the settings have %+v", got)
+	}
+}
+
+// How many releases are tried for a title is saved by itself, and stays when the switch or a
+// version is.
+func TestKeepTriesSetting(t *testing.T) {
+	cfg := newStore(t, func(c *config.Config) { seededConfig(c); c.SetupComplete = true })
+	h := admin.NewHandler(admin.Deps{Config: cfg, IsOwnerToken: storedOwner(cfg)})
+	for _, tc := range []struct {
+		body       string
+		want, then int
+	}{
+		{`{"tries":25}`, 200, 25},
+		{`{"enabled":true}`, 200, 25},
+		{`{"versions":[{"id":"household","sources":{"from":"debrid"}}]}`, 200, 25},
+		{`{"tries":51}`, 400, 25},
+		{`{"tries":-1}`, 400, 25},
+		{`{"tries":0}`, 200, 0},
+	} {
+		rec := putJSON(t, h, "PUT", "/ether/api/config/keep", tc.body, ownerToken, tc.want)
+		if got := cfg.Read().Keep; got.Tries != tc.then || tc.want == 400 && !strings.Contains(rec.Body.String(), "keep.tries") {
+			t.Errorf("%s: %+v, %s", tc.body, got, rec.Body)
+		}
+	}
+	if got := cfg.Read().Keep; !got.Enabled || len(got.Versions) != 1 {
+		t.Errorf("the others are gone: %+v", got)
 	}
 }

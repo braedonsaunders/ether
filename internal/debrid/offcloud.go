@@ -323,6 +323,12 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 				return nil, fmt.Errorf("offcloud: %w", core.ErrNotCached)
 			}
 		}
+		if t := keepTicketOf(ctx); t != nil {
+			if err := p.api.holdTrialRoom(t, keepOffcloudAddRequests); err != nil {
+				return nil, err
+			}
+			defer p.api.dropTrialRoom(t)
+		}
 		att := req.claims.begin()
 		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/cloud"}, map[string]string{"url": req.Magnet})
 		if err != nil {

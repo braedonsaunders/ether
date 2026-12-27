@@ -389,7 +389,9 @@ func finishedAdd(t *testing.T, kind string, picked bool, content string, rows []
 	if content == "dead" {
 		markDead(t, s, rankedHash(0))
 	}
-	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return slices.Clone(rows), nil }
+	s.Search = func(context.Context, *core.Title, core.KeepAsker) ([]core.Release, error) {
+		return slices.Clone(rows), nil
+	}
 	now := open[0].ReadAt
 	for range 4 {
 		now = now.Add(time.Hour)

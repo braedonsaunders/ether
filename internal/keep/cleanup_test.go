@@ -78,7 +78,7 @@ func TestWantedAndLeftTorrents(t *testing.T) {
 		check(t, s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: fmt.Sprint(i), Origin: OriginMatched, Status: RoutePresent}))
 		return h.ID
 	}
-	answer := func(record string, picks ...Pick) string { return withAnswer(record, must(json.Marshal(picks))) }
+	answer := func(record string, picks ...Pick) string { return WithAnswer(record, picks, false) }
 	repair, season := pick(4), pick(5)
 	repair.By, repair.Account = BoundByMatch, "a"
 	season.Season, season.Sent = true, true

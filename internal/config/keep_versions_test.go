@@ -1,11 +1,14 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestKeepVersionsFor(t *testing.T) {
@@ -79,5 +82,28 @@ func TestFurtherVersionsAreValid(t *testing.T) {
 		{ID: "a b", Name: "No word", Profile: "SD"}, {ID: "v_1", Name: "No profile"}, {ID: "v_2", Name: "Fine", Profile: "SD"}}}
 	if got := k.Further(); len(got) != 1 || got[0].ID != "v_2" || len(k.VersionNames()) != 1 || len(k.FurtherFor(true)) != 1 {
 		t.Errorf("further ones are %+v", got)
+	}
+}
+
+// A further version has what it says itself, and else what the first one has, also once it is
+// gone. An empty choice is one, and stays one when it is saved.
+func TestKeepSourcesFor(t *testing.T) {
+	home, own := &core.ReleaseSources{From: core.SourcesDebrid}, &core.ReleaseSources{From: core.SourcesUsenet}
+	k := Keep{Versions: []KeepVersion{{ID: KeepVersionHousehold, Sources: home}, {ID: "v_as"}, {ID: "v_own", Sources: own}, {ID: "v_empty", Sources: &core.ReleaseSources{}}}}
+	raw, err := json.Marshal(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Keep
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]*core.ReleaseSources{"": home, "v_as": home, "v_own": own, "v_empty": {}, "v_gone": home} {
+		if got := saved.SourcesFor(id); got == nil || got.From != want.From {
+			t.Errorf("%q has %+v, want %+v", id, got, want)
+		}
+	}
+	if got := (Keep{Versions: []KeepVersion{{ID: "v_own", Sources: own}, {Name: "new", Sources: own}}}).SourcesFor(""); got != nil {
+		t.Errorf("the first one has %+v", got)
 	}
 }

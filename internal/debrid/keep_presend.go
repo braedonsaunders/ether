@@ -113,6 +113,7 @@ var keepPreSend = []struct {
 	{ErrKeepInvalid, KeepPreSendAbort},
 	// The account cannot be asked now. Last, for others wrap these.
 	{errKeepPaced, KeepPreSendLater},
+	{errKeepDownload, KeepPreSendLater},
 	{errKeepAccountPaused, KeepPreSendLater},
 	{errKeepPlayWaiting, KeepPreSendLater},
 	{errKeepLeftover, KeepPreSendLater},

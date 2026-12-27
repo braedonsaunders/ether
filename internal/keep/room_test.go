@@ -126,7 +126,6 @@ func TestWhoIsToldOfRoom(t *testing.T) {
 			tc.kind, tc.fp, ms(clock.db.Add(-tc.waited)), ms(clock.db.Add(HeldFor)), ms(clock.db.Add(HeldFor)), tc.rank, j.ID))
 		jobs = append(jobs, j)
 	}
-	must(db.ExecContext(ctx, `UPDATE keep_jobs SET adds=? WHERE id=?`, MaxAdds, jobs[5].ID)) // it waits for accounts alone
 	for keep, account := range map[int]string{101: "a", 102: "b"} {
 		must(db.ExecContext(ctx, `INSERT INTO keep_losses(keep_id,hold_id,account_fp,cause,at,due,why) VALUES(?,1,?,'gone',1,?,'account-wait')`, keep, account, ms(clock.db.Add(HeldFor))))
 	}
@@ -148,7 +147,7 @@ func TestWhoIsToldOfRoom(t *testing.T) {
 			t.Errorf("told the lost copies of %v", lost)
 		}
 	}
-	if n := must(s.AccountsEdited(ctx)); n != 5 || !slices.Equal(due(), []int64{jobs[0].ID, jobs[1].ID, jobs[2].ID, jobs[4].ID, jobs[5].ID}) {
+	if n := must(s.AccountsEdited(ctx)); n != 4 || !slices.Equal(due(), []int64{jobs[0].ID, jobs[1].ID, jobs[2].ID, jobs[4].ID}) {
 		t.Errorf("an edit told %d: %v", n, due())
 	}
 }
@@ -157,15 +156,15 @@ func TestWhoIsToldOfRoom(t *testing.T) {
 func TestAddsOnlyGrow(t *testing.T) {
 	s, _, clock := newTestStore(t)
 	j := runningJob(t, s, clock, 1)
-	j.Adds = MaxAdds
+	j.Adds = FirstTries
 	j = must(s.UpdateJob(t.Context(), j))
 	if j.Adds--; !errors.Is(dropped(s.UpdateJob(t.Context(), j)), ErrStale) {
 		t.Error("a smaller number")
 	}
 }
 
-// What a job's history says of a release: that it is one of the ten, who is not asked
-// for it again, and whether another account may take it.
+// What a job's history says of a release: who is not asked for it again, and until when
+// others are waited for.
 func TestWhatWasSaidOfARelease(t *testing.T) {
 	no := func(id, account, why string, until time.Time) Attempt {
 		return Attempt{ReleaseID: id, Outcome: attemptFailed, Account: account, No: why, Counted: true, Until: ms(until)}
@@ -178,43 +177,42 @@ func TestWhatWasSaidOfARelease(t *testing.T) {
 		id      string
 		size    int64
 		account string
-		counted bool
 		no      bool
 	}{
-		{"1", 10, "a", false, true},
-		{"1", 10, "b", false, false}, // it has the torrent: asked again once that is over
-		{"1", 10, "c", true, false},
-		{"2", 50, "a", false, true},
-		{"2", 50, "b", true, false},
-		{"3", 10, "a", false, false}, // it stood still there
-		{"3", 10, "b", true, false},
-		{"4", 10, "a", false, false}, // it is spent
-		{"5", 10, "a", false, false}, // in an earlier job
-		{"6", 49, "a", false, false},
-		{"6", 50, "a", false, true},
-		{"6", 60, "a", false, true},
-		{"6", 60, "b", false, false},
-		{"6", 0, "a", false, false},  // not known
-		{"7", 10, "a", false, false}, // it never showed up: another send there is another add
-		{"7", 10, "b", true, false},  // and one to another account is not
+		{"1", 10, "a", true},
+		{"1", 10, "b", false}, // it has the torrent: asked again once that is over
+		{"1", 10, "c", false},
+		{"2", 50, "a", true},
+		{"2", 50, "b", false},
+		{"3", 10, "a", false}, // it stood still there
+		{"3", 10, "b", false},
+		{"4", 10, "a", false}, // it is spent
+		{"5", 10, "a", false}, // in an earlier job
+		{"6", 49, "a", false},
+		{"6", 50, "a", true},
+		{"6", 60, "a", true},
+		{"6", 60, "b", false},
+		{"6", 0, "a", false},  // not known
+		{"7", 10, "a", false}, // it never showed up
+		{"7", 10, "b", false},
 	} {
-		if counted, no := j.Counted(tc.id, "", tc.account), j.SaidNo(tc.id, "", tc.size, tc.account); counted != tc.counted || no != tc.no {
-			t.Errorf("%+v: counted %t, no %t", tc, counted, no)
+		if no := j.SaidNo(tc.id, "", tc.size, tc.account); no != tc.no {
+			t.Errorf("%+v: no %t", tc, no)
 		}
 	}
-	if at := j.There("1", "", "b"); !at.Equal(first) || !j.There("1", "", "a").IsZero() || !j.WaitsForOthers().Equal(later) || !j.Open() {
-		t.Errorf("there until %s, waits until %s, open %t", at, j.WaitsForOthers(), j.Open())
+	if at := j.There("1", "", "b"); !at.Equal(first) || !j.There("1", "", "a").IsZero() || !j.WaitsForOthers().Equal(later) {
+		t.Errorf("there until %s, waits until %s", at, j.WaitsForOthers())
 	}
 	if j.Attempts = j.Attempts[1:2]; !j.WaitsForOthers().Equal(first) {
 		t.Errorf("none said no, and one has it: %s", j.WaitsForOthers())
 	}
-	if j.Attempts = []Attempt{{ReleaseID: "4", Outcome: "refused", Counted: true}, before}; j.Open() || !j.WaitsForOthers().IsZero() {
+	if j.Attempts = []Attempt{{ReleaseID: "4", Outcome: "refused", Counted: true}, before}; !j.WaitsForOthers().IsZero() {
 		t.Errorf("one that is spent waits for nobody: %+v", j)
 	}
 }
 
-// Whatever became of an add, its account is known, and another one may have the release
-// without a further place of the ten. Only one that did not get the torrent done is left
+// Whatever became of an add, its account is known, and another one may have the release.
+// Only one that did not get the torrent done is left
 // out for a pick, and only of such a release a search's note is not taken any more.
 func TestWhoHadARelease(t *testing.T) {
 	for _, tc := range []struct {
@@ -224,8 +222,8 @@ func TestWhoHadARelease(t *testing.T) {
 		s, _, _ := newTestStore(t)
 		a := Attempt{ReleaseID: "r", Content: hashA, Outcome: tc.outcome, Account: "a", Counted: true}
 		j := Job{Reason: ReasonPicked, Attempts: []Attempt{a}}
-		if j.Counted("r", hashA, "a") || !j.Counted("r", hashA, "b") || !j.Open() || Spent(j.Attempts, "r", hashA) {
-			t.Errorf("%s: counted for a %t, for b %t, open %t", tc.outcome, j.Counted("r", hashA, "a"), j.Counted("r", hashA, "b"), j.Open())
+		if Spent(j.Attempts, "r", hashA) {
+			t.Errorf("%s: it is spent", tc.outcome)
 		}
 		_, out := must(s.Exclusions(t.Context(), j, []string{"a", "b"}, []string{hashA}, testEpoch))[OpenContent{ContentKey: hashA, AccountFP: "a"}]
 		if failed := failedOn(j.Attempts, "r", hashA, "a"); out != tc.there || failed != tc.there {
@@ -235,27 +233,12 @@ func TestWhoHadARelease(t *testing.T) {
 			t.Errorf("%s: then %+v", tc.outcome, said)
 		}
 	}
-	// Ten of them in vain, and no account said no: the last says until when others are
-	// waited for. An older server wrote no time down.
-	ten := Job{Adds: MaxAdds}
-	for i := range MaxAdds {
-		ten.Attempts = append(ten.Attempts, Attempt{ReleaseID: fmt.Sprint(i), Outcome: unselectedMiss, Account: "a", Counted: true, Until: ms(testEpoch.Add(time.Duration(i) * time.Hour))})
-	}
-	if at := ten.WaitsForOthers(); !at.Equal(testEpoch.Add((MaxAdds - 1) * time.Hour)) {
-		t.Errorf("ten in vain wait until %s", at)
-	}
-	if ten.Adds--; !ten.WaitsForOthers().IsZero() {
-		t.Error("nobody has answered, and there are adds left")
-	}
-	for i := range ten.Attempts {
-		ten.Attempts[i].Until = 0
-	}
-	if ten.Adds++; ten.WaitsForOthers().IsZero() || ten.WaitsForOthers().After(testEpoch) {
-		t.Errorf("without a time they wait until %s", ten.WaitsForOthers())
-	}
-	j := Job{Attempts: slices.Repeat([]Attempt{{ReleaseID: "r", Outcome: unconfirmedMiss, Account: "a", Counted: true}}, UnconfirmedMisses)}
-	if j.Open() || j.Counted("r", "", "b") {
-		t.Error("it is spent")
+	// While no account has answered, nobody is waited for, whether tries are left or not.
+	for _, adds := range []int{1, FirstTries} {
+		j := Job{Adds: adds, Attempts: []Attempt{{ReleaseID: "r", Outcome: unselectedMiss, Account: "a", Counted: true, Until: ms(testEpoch.Add(time.Hour))}}}
+		if at := j.WaitsForOthers(); !at.IsZero() {
+			t.Errorf("after %d adds it waits until %s", adds, at)
+		}
 	}
 }
 
@@ -284,8 +267,8 @@ func TestSizeOfAFile(t *testing.T) {
 	}
 }
 
-// No add leaves to an account that said no in the same job, whoever asks for it, and one
-// of a counted release leaves after the tenth.
+// No add leaves to an account that said no in the same job, whoever asks for it, and none
+// after the tenth, whichever account it is for.
 func TestNoSecondQuestion(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -295,7 +278,7 @@ func TestNoSecondQuestion(t *testing.T) {
 		want   error
 	}{
 		{"a new release", "", nil, 100, ErrSendsSpent},
-		{"another account said no", "", []Attempt{{Account: "b", No: NoDeclined}}, 100, nil},
+		{"another account said no", "", []Attempt{{Account: "b", No: NoDeclined}}, 100, ErrSendsSpent},
 		{"this one did", "", []Attempt{{Account: "acct", No: NoUncached}}, 100, &ExcludedError{}},
 		{"to a pick", ReasonPicked, []Attempt{{Account: "acct", No: NoUncached}}, 100, &ExcludedError{}},
 		{"it has the torrent", "", []Attempt{{Account: "acct", No: NoThere, Until: ms(testEpoch.Add(HeldFor))}}, 100, &ExcludedError{}},
@@ -303,14 +286,14 @@ func TestNoSecondQuestion(t *testing.T) {
 		{"it stood still there, and no add is left", "", []Attempt{{Account: "b", No: NoDeclined}, {Outcome: attemptStalled, Account: "acct"}}, 100, ErrSendsSpent},
 		{"it failed there", "", []Attempt{{Account: "acct"}}, 100, &ExcludedError{}},
 		{"too large for it", "", []Attempt{{Account: "b", No: NoDeclined}, {ReleaseID: "other", Content: hashB, Account: "acct", No: NoTooLarge, Size: 100}}, 100, &ExcludedError{}},
-		{"smaller than what was", "", []Attempt{{Account: "b", No: NoDeclined}, {ReleaseID: "other", Content: hashB, Account: "acct", No: NoTooLarge, Size: 101}}, 100, nil},
+		{"smaller than what was", "", []Attempt{{Account: "b", No: NoDeclined}, {ReleaseID: "other", Content: hashB, Account: "acct", No: NoTooLarge, Size: 101}}, 100, ErrSendsSpent},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, clock := newTestStore(t)
 			j := runningJob(t, s, clock, 1)
 			d := dispatchFor(j, "acct", hashA)
 			d.ReleaseSize = tc.size
-			j.Adds, j.Reason = MaxAdds, tc.reason
+			j.Adds, j.Reason = FirstTries, tc.reason
 			if _, no := tc.want.(*ExcludedError); no {
 				j.Adds = 1 // that is not for want of an add
 			}

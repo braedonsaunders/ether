@@ -156,7 +156,7 @@ func (w *blockedWorld) pick(r core.Release) {
 	w.Helper()
 	k, err := w.st.Find(w.Context(), core.MovieKey(1), keep.ScopeTitle, keep.AutoSlot)
 	check(w.T, err)
-	rows, err := w.rules.SearchForKeep(w.Context(), filmAt(core.MovieKey(1)), "HD")
+	rows, err := w.rules.SearchForKeep(w.Context(), filmAt(core.MovieKey(1)), core.KeepAsker{Profile: "HD"})
 	check(w.T, err)
 	i := slices.IndexFunc(rows, func(row core.Release) bool { return row.InfoHash == r.InfoHash })
 	if i < 0 {

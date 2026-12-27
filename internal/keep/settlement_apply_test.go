@@ -420,6 +420,22 @@ func TestSettleByReconciliation(t *testing.T) {
 			t.Fatal("published for a superseded job", b)
 		}
 	})
+	t.Run("another profile", func(t *testing.T) {
+		clock.db = testEpoch
+		j, d := openAdd(t, s, clock, 305)
+		must(s.SettleDispatch(ctx, inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptPending, ItemID: "T1"}}, park))
+		must(db.ExecContext(ctx, `UPDATE keep_titles SET profile='4K',revision=revision+1 WHERE id=?`, j.KeepID))
+		clock.db = testEpoch.Add(6 * time.Minute)
+		in := usable(d)
+		in.Reading.At = clock.db
+		if out := must(s.SettleDispatch(ctx, leader, in, park)); out.Bound || must(s.Job(ctx, j.ID)).Status != JobCancelled {
+			t.Errorf("%+v", out)
+		}
+		now := must(s.Get(ctx, j.KeepID))
+		if open := activeJobs(t, s, now); len(open) != 1 || open[0].Status != JobQueued || open[0].KeepRevision != now.Revision {
+			t.Errorf("nobody looks for it by what is wanted now: %+v", open)
+		}
+	})
 	t.Run("waiting job", func(t *testing.T) {
 		clock.db = testEpoch
 		j, d := openAdd(t, s, clock, 303)

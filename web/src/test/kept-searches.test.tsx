@@ -116,6 +116,7 @@ describe("one line for a list of searches", () => {
     ["Waiting", { state: "off" }],
     ["", { state: "finished", passed: {} }],
     ["Passed over: 3", { state: "finished", passed: { has_copy: 1, no_source: 2 } }],
+    ["Still waiting for an account: 4", { state: "finished", passed: { waits: 4 } }],
     [
       "The indexer did not answer for: 12 · Passed over: 1",
       { state: "finished", passed: { no_answer: 12, busy: 1 } },

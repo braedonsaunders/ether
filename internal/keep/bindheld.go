@@ -15,12 +15,12 @@ import (
 // Vacancy is a kept film or episode a copy may be bound to that nobody added for
 // it, as it was read.
 type Vacancy struct {
-	KeepID       int64
-	TitleKey     core.RatingKey
-	Profile      string
-	About        Story
-	KeepRevision int64
-	revision     int64 // the binding's
+	KeepID         int64
+	TitleKey       core.RatingKey
+	core.KeepAsker // the version
+	About          Story
+	KeepRevision   int64
+	revision       int64 // the binding's
 }
 
 // vacantSQL is the one rule for that, on keep_bindings b: it misses a copy, no job is at work on it and none of its adds is open, no pick waits or has
@@ -44,12 +44,12 @@ func (s *Store) Vacancies(ctx context.Context, keeps []int64) (map[int64]Vacancy
 		return out, err
 	}
 	return out, inChunks(keeps, func(in string, args []any) error {
-		return s.each(ctx, `SELECT k.id,k.title_key,k.profile,b.story,k.revision,b.revision FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key
+		return s.each(ctx, `SELECT k.id,k.title_key,k.slot,k.profile,b.story,k.revision,b.revision FROM keep_titles k JOIN keep_bindings b ON b.keep_id=k.id AND b.title_key=k.title_key
  WHERE k.scope='title' AND k.has_version=1 AND k.id`+in+` AND `+vacantSQL, func(rows *sql.Rows) error {
 			var v Vacancy
-			var story string
-			err := rows.Scan(&v.KeepID, &v.TitleKey, &v.Profile, &story, &v.KeepRevision, &v.revision)
-			v.About = parseStory(story, "")
+			var slot, profile, story string
+			err := rows.Scan(&v.KeepID, &v.TitleKey, &slot, &profile, &story, &v.KeepRevision, &v.revision)
+			v.KeepAsker, v.About = core.KeepAskerFor(slot, profile), parseStory(story, "")
 			out[v.KeepID] = v
 			return err
 		}, args...)

@@ -118,13 +118,14 @@ func TestKeepFewRequests(t *testing.T) {
 	}
 }
 
-// Of an indexer's day a search with few requests leaves all that Keep has not
-// used beyond a quarter to the rest of Keep. Where a quarter is nothing, it never
-// asks, nor does a list of titles where its share is nothing.
+// Of Keep's half of an indexer's day a search with few requests leaves a fifth, and one
+// request at the least, to what people ask Keep for, whatever the rest was used for. Where
+// that leaves it nothing, it never asks.
 func TestKeepFewRequestsShare(t *testing.T) {
-	for _, tc := range []struct{ daily, few, keep int }{{20, 5, 5}, {4, 1, 1}, {3, 0, 1}, {1, 0, 0}} {
-		for _, mode := range []string{"memory", "database"} {
-			t.Run(fmt.Sprint(tc.daily, mode), func(t *testing.T) {
+	for _, tc := range []struct{ daily, few, keep int }{{100, 40, 10}, {20, 8, 2}, {8, 3, 1}, {4, 1, 1}, {3, 0, 1}, {2, 0, 0}, {1, 0, 0}} {
+		for _, run := range [][2]string{{"memory", "few"}, {"database", "few"}, {"memory", "list"}, {"database", "list"}} {
+			mode, mark := run[0], run[1]
+			t.Run(fmt.Sprint(tc.daily, mode, mark), func(t *testing.T) {
 				cfg := testConfig("https://index.invalid")
 				cfg.DailyLimit = tc.daily
 				clock := &fakeClock{t: time.Unix(1800000000, 0)}
@@ -143,7 +144,7 @@ func TestKeepFewRequestsShare(t *testing.T) {
 					}
 					var share *core.KeepShareError
 					var never *core.KeepPolicyError
-					if want == 0 && (core.FewRequests(ctx) || core.ListSearch(ctx)) {
+					if tc.few == 0 && (core.FewRequests(ctx) || core.ListSearch(ctx)) {
 						if n != 0 || !errors.As(err, &never) || never.Kind != core.KeepCoverageSourceLimit {
 							t.Errorf("%d requests, %v", n, err)
 						}
@@ -153,12 +154,14 @@ func TestKeepFewRequestsShare(t *testing.T) {
 						t.Errorf("%d requests, want %d: %v", n, want, err)
 					}
 				}
-				spend(core.WithFewRequests(keepCtx(t.Context())), tc.few)
-				if tc.keep == 0 {
-					spend(core.WithListSearch(keepCtx(t.Context())), 0)
-					return
+				if mark == "few" {
+					spend(core.WithFewRequests(keepCtx(t.Context())), tc.few)
+				} else {
+					spend(core.WithListSearch(keepCtx(t.Context())), tc.few)
 				}
-				spend(keepCtx(t.Context()), tc.keep)
+				if tc.daily > 2 { // else nothing is left for anybody but a play
+					spend(keepCtx(t.Context()), tc.keep)
+				}
 			})
 		}
 	}
@@ -168,7 +171,7 @@ func TestKeepFewRequestsShare(t *testing.T) {
 // the rest. The others have all of theirs, and what a list is refused is no answer for
 // somebody who asks the same at that moment.
 func TestKeepListShare(t *testing.T) {
-	for _, tc := range []struct{ daily, slow, list, keep int }{{100, 25, 40, 50}, {20, 5, 8, 10}, {10, 2, 4, 5}, {8, 2, 4, 4}, {11, 2, 4, 5}, {3, 0, 1, 1}} {
+	for _, tc := range []struct{ daily, slow, list, keep int }{{100, 25, 40, 50}, {20, 5, 8, 10}, {10, 2, 4, 5}, {8, 2, 3, 4}, {11, 2, 4, 5}, {3, 0, 0, 1}} {
 		for _, mode := range []string{"memory", "database"} {
 			cfg := testConfig("https://index.invalid")
 			cfg.DailyLimit = tc.daily
@@ -205,7 +208,9 @@ func TestKeepListShare(t *testing.T) {
 				t.Errorf("%d a day, %s: one at one indexer is told %+v, %v, want %d", tc.daily, mode, s, err, tc.slow)
 			}
 			spend("Keep", keepCtx(t.Context()), tc.keep)
-			spend("a list after it", core.WithListSearch(keepCtx(t.Context())), tc.keep)
+			if tc.list > 0 { // else it never asks
+				spend("a list after it", core.WithListSearch(keepCtx(t.Context())), tc.keep)
+			}
 			if err := c.reserve(core.WithListSearch(t.Context()), "hit"); err != nil {
 				t.Errorf("%d a day, %s: Play is refused: %v", tc.daily, mode, err)
 			}

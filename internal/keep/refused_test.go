@@ -95,8 +95,8 @@ func TestRefusedCopy(t *testing.T) {
 	if l := w.shown(1); l.State.String() != "not-held/looking" && l.State.String() != "not-held/looking-another" {
 		t.Errorf("shows %s", l.State)
 	}
-	if n, places := w.said(EventRepairAnother), started(t, w.s, lossRefused); n != 1 || places != 1 || started(t, w.s, "a") != 0 {
-		t.Errorf("told %d times, %d places", n, places)
+	if n := w.said(EventRepairAnother); n != 1 {
+		t.Errorf("told %d times", n)
 	}
 	if row := w.shown(2); row.State.Kind != Ready {
 		t.Errorf("another film shows %s", row.State)
@@ -427,7 +427,7 @@ func TestLiftedWhileASeasonIsAtWork(t *testing.T) {
 	}
 }
 
-// Two rows of a title that have one copy lose it in one turn, for one place.
+// Two rows of a title that have one copy lose it in one turn.
 func TestRefusedVersions(t *testing.T) {
 	w, _ := newListWorld(t)
 	ctx, key := t.Context(), core.MovieKey(1)
@@ -444,13 +444,10 @@ func TestRefusedVersions(t *testing.T) {
 	}
 	w.repairs(b.env())
 	wantLosses(t, w.s, "blocked", fmt.Sprintf("%d refused work, %d refused work", first.ID, others[0]))
-	if n := started(t, w.s, lossRefused); n != 1 {
-		t.Errorf("%d places", n)
-	}
 }
 
-// 200 copies that blocks from before cover: ten in six hours whoever leads, in the same
-// order, and the others say what they are.
+// 200 copies that blocks from before cover: each gets one search for another release, in
+// their order and whoever leads. What the accounts and the sources take paces those.
 func TestManyRefused(t *testing.T) {
 	const films = 200
 	w, hashes := lossWorld(t, films)
@@ -461,10 +458,7 @@ func TestManyRefused(t *testing.T) {
 	}
 	compared(t, w.s, b.env())
 	var begun []int64
-	for round, want := range []int{10, 0, 10} {
-		if round == 2 {
-			w.clock.db = w.clock.db.Add(repairsWithin)
-		}
+	for round, want := range []int{films, 0} {
 		w.restart()
 		compared(t, w.s, b.env())
 		before := len(begun)
@@ -480,11 +474,8 @@ func TestManyRefused(t *testing.T) {
 		}
 	}
 	page := must(w.s.Page(ctx, 0, films, w.evidence()))
-	if n := page.Counts[State{Kind: NotHeld, Detail: Waiting}]; n != films-20 || page.Counts[State{Kind: Ready}] != 0 {
+	if n := page.Counts[State{Kind: NotHeld, Detail: LookingAnother}] + page.Counts[State{Kind: NotHeld, Detail: Looking}]; n != films || page.Counts[State{Kind: Ready}] != 0 {
 		t.Errorf("%v", page.Counts)
-	}
-	if l := w.shown(films).Loss; l.Cause != lossRefused || l.Waits != lossAllowance || l.Next.IsZero() {
-		t.Errorf("the last one: %+v", l)
 	}
 	if n := w.said(EventRefused); n != films {
 		t.Errorf("told %d times", n)

@@ -417,7 +417,7 @@ func (s *Store) takeInAsks(ctx context.Context, l AskList, in ListReading, lookA
 		if !on {
 			news := in.absent(news, 0, false)
 			next.missing = t.missing.after(news, at)
-			f.gone = news == listAnew && next.long(at)
+			f.gone = in.gone(key, t.missing, next.missing, news, at)
 		}
 		if next.state, _ = nextListed(f); next.state == ListWaiting {
 			next.place = place

@@ -215,7 +215,7 @@ func (s *Store) showProgress(ctx context.Context, id int64, accounts map[string]
 		}
 		adding := false
 		for _, l := range st.leads {
-			on, err := s.leadAtWork(ctx, l)
+			on, _, err := s.leadAtWork(ctx, l)
 			if err != nil {
 				return nil, err
 			}

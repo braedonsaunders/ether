@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
@@ -64,7 +66,7 @@ func TestKeepSearchAllowance(t *testing.T) {
 // A list of titles leaves a fifth of what Keep may use of a plugin's day. Where that is
 // nothing, it never asks.
 func TestKeepListSearchesShare(t *testing.T) {
-	for _, tc := range []struct{ daily, slow, list, keep int }{{20, 5, 8, 10}, {3, 0, 1, 1}, {1, 0, 0, 0}} {
+	for _, tc := range []struct{ daily, slow, list, keep int }{{20, 5, 8, 10}, {3, 0, 0, 1}, {1, 0, 0, 0}} {
 		s := NewStreamSources(nil)
 		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
 		s.now = clock.now
@@ -87,7 +89,7 @@ func TestKeepListSearchesShare(t *testing.T) {
 			}
 			var share *core.KeepShareError
 			var never *core.KeepPolicyError
-			if core.ListSearch(turn.ctx) && turn.want == 0 {
+			if turn.want == 0 {
 				if n != 0 || !errors.As(err, &never) || never.Kind != core.KeepCoverageSourceLimit {
 					t.Errorf("%d a day: %d searches, %v", tc.daily, n, err)
 				}
@@ -103,7 +105,7 @@ func TestKeepListSearchesShare(t *testing.T) {
 // When a plugin's hour or day is used up, whoever did it, a list of titles hears when there is
 // room again, as if it was Keep's share. The rest of Keep hears what it did before.
 func TestKeepListWaitsForRoom(t *testing.T) {
-	for limits, wait := range map[string]time.Duration{`"dailySearches":3`: 24 * time.Hour, `"searchPerHour":3`: time.Hour} {
+	for limits, wait := range map[string]time.Duration{`"dailySearches":4`: 24 * time.Hour, `"searchPerHour":4`: time.Hour} {
 		s := NewStreamSources(nil)
 		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
 		s.now = clock.now
@@ -112,7 +114,7 @@ func TestKeepListWaitsForRoom(t *testing.T) {
 			t.Fatal(err)
 		}
 		sent := func(context.Context, string) error { return nil }
-		for range 3 {
+		for range 4 {
 			if err := s.spendSearch(t.Context(), r, sent); err != nil {
 				t.Fatal(err)
 			}
@@ -128,11 +130,11 @@ func TestKeepListWaitsForRoom(t *testing.T) {
 	}
 }
 
-// A search with few requests has a quarter of a plugin's day, as far as the rest
-// of Keep has not used it, and is told when there is room again. Where a quarter
+// A search with few requests has four fifths of Keep's half of a plugin's day, as far as
+// the rest of Keep has not used it, and is told when there is room again. Where that half
 // is nothing, it never asks.
 func TestKeepFewSearchesShare(t *testing.T) {
-	for _, tc := range []struct{ daily, few, keep int }{{12, 3, 3}, {3, 0, 1}} {
+	for _, tc := range []struct{ daily, few, keep int }{{100, 40, 10}, {12, 4, 2}, {4, 1, 1}, {3, 0, 1}, {1, 0, 0}} {
 		s := NewStreamSources(nil)
 		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
 		s.now = clock.now
@@ -145,7 +147,7 @@ func TestKeepFewSearchesShare(t *testing.T) {
 		for _, turn := range []struct {
 			ctx  context.Context
 			want int
-		}{{core.WithFewRequests(keep), tc.few}, {keep, tc.keep}} {
+		}{{core.WithFewRequests(keep), tc.few}, {core.WithListSearch(keep), 0}, {keep, tc.keep}} {
 			n := 0
 			var err error
 			for ; n <= tc.daily; n++ {
@@ -156,8 +158,8 @@ func TestKeepFewSearchesShare(t *testing.T) {
 			}
 			var share *core.KeepShareError
 			var never *core.KeepPolicyError
-			if turn.want == 0 {
-				if n != 0 || !errors.As(err, &never) || never.Kind != core.KeepCoverageSourceLimit {
+			if tc.few == 0 {
+				if (core.FewRequests(turn.ctx) || core.ListSearch(turn.ctx)) && (n != 0 || !errors.As(err, &never) || never.Kind != core.KeepCoverageSourceLimit) {
 					t.Errorf("%d a day: %d searches, %v", tc.daily, n, err)
 				}
 				continue
@@ -165,6 +167,71 @@ func TestKeepFewSearchesShare(t *testing.T) {
 			if n != turn.want || !errors.As(err, &share) || !share.Until.Equal(first.Add(24*time.Hour+time.Second)) {
 				t.Errorf("%d a day: %d searches, want %d: %v", tc.daily, n, turn.want, err)
 			}
+		}
+	}
+}
+
+// When a plugin can be searched again is one answer, whoever used up which of its limits:
+// the refusal says the time that the next automatic search waits for.
+func TestKeepSearchFreeAgain(t *testing.T) {
+	keep := core.WithFewRequests(core.WithKeptBackground(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeKeep)))
+	play := core.WithExplicitPlay(t.Context())
+	reserve := func(context.Context, string) error { return nil }
+	person := core.WithKeptBackground(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeKeep))
+	for _, limits := range []string{`"searchPerHour":1`, `"searches":1`, `"dailySearches":1`} {
+		s := NewStreamSources(nil)
+		r := plugins.Record{ID: "plugin"}
+		if err := json.Unmarshal([]byte(`{"ether":{"contributes":{"source":{"limits":{`+limits+`}}}}}`), &r.Manifest); err != nil {
+			t.Fatal(err)
+		}
+		for _, used := range []bool{false, true} { // by a play
+			var never *core.KeepPolicyError
+			if err := s.spendSearch(person, r, reserve); !errors.As(err, &never) {
+				t.Errorf("%s, used up %v: a person's title: %v", limits, used, err)
+			}
+			_ = s.spendSearch(play, r, reserve)
+		}
+	}
+	for _, tc := range []struct {
+		limits string
+		by     context.Context
+		after  time.Duration // from the first search, or never
+	}{
+		{`"dailySearches":4`, play, 24 * time.Hour},
+		{`"dailySearches":4`, keep, 24 * time.Hour},
+		{`"searchPerHour":4`, play, time.Hour},
+		{`"searchPerHour":4`, keep, time.Hour},
+		{`"searches":2`, play, time.Hour},
+		{`"dailySearches":4,"searchPerHour":4`, play, 24 * time.Hour},
+		{`"searchPerHour":1`, keep, 0},
+		{`"searches":1`, keep, 0},
+		{`"dailySearches":3`, keep, 0},
+	} {
+		s := NewStreamSources(nil)
+		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+		s.now = clock.now
+		r := plugins.Record{ID: "plugin"}
+		if err := json.Unmarshal([]byte(`{"ether":{"contributes":{"source":{"limits":{`+tc.limits+`}}}}}`), &r.Manifest); err != nil {
+			t.Fatal(err)
+		}
+		first := clock.now()
+		for s.spendSearch(tc.by, r, reserve) == nil {
+		}
+		err := s.spendSearch(keep, r, reserve)
+		var never *core.KeepPolicyError
+		if tc.after == 0 {
+			if !errors.As(err, &never) {
+				t.Errorf("%s: %v", tc.limits, err)
+			}
+			continue
+		}
+		at := first.Add(tc.after + time.Second)
+		want := newznab.SpentUntil(at, core.ErrBudgetExhausted)
+		if core.KeepWork(tc.by) {
+			want = &core.KeepShareError{Kind: core.KeepCoverageSourceShare, Until: at, Err: core.ErrBudgetExhausted}
+		}
+		if next := s.usageForLocked(r.ID).keepFreeAt(keep, parseLimits(r.Manifest), clock.now()); !reflect.DeepEqual(err, want) || !next.Equal(at) {
+			t.Errorf("%s: %#v, and the next search waits for %s, want %s", tc.limits, err, next, at)
 		}
 	}
 }

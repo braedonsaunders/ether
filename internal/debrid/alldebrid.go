@@ -459,9 +459,8 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 			}
 		}()
 		if canRemove && keepSent(ctx) {
-			// Two lists at most and the polls. The delete and the look before it
-			// need no place (readAt).
-			if err := p.pace.holdTrialRoom(keepTicketOf(ctx), 2+p.opts.ReadyPolls); err != nil {
+			// The delete and the look before it need no place (readAt).
+			if err := p.pace.holdTrialRoom(keepTicketOf(ctx), keepAddRequests(config.DebridAllDebrid, p.opts.ReadyPolls)); err != nil {
 				return nil, err
 			}
 		}
@@ -480,11 +479,9 @@ func (p *allDebrid) upload(ctx context.Context, add apiRequest, hash string, can
 			if readErr != nil || held.live != "" {
 				return nil, readErr
 			}
-			if keepSent(ctx) {
-				if held.active >= keepADActiveShare {
-					// Keep adds nothing that could take one of the rest.
-					return nil, keepPacedUntil("alldebrid", p.opts.Now().Add(time.Minute))
-				}
+			if keepSent(ctx) && held.active >= keepADActiveShare {
+				// Keep adds nothing that could take one of the rest.
+				return nil, keepDownloadUntil("alldebrid", p.opts.Now().Add(time.Minute))
 			}
 			if !canRemove || !held.tells() || adBaselineFresh(baseline, p.opts.Now()) {
 				break

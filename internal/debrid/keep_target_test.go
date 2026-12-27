@@ -196,7 +196,7 @@ func TestKeepOrdinaryResponseParity(t *testing.T) {
 // lookup go ahead.
 func TestKeepTargetEmptyAnswers(t *testing.T) {
 	prefix := func(status int, total string) func(r *http.Request) (int, string, http.Header) {
-		big := "[" + strings.Repeat(" ", rdListPageBytes+16)
+		big := "[" + strings.Repeat(" ", int(rdKeepBounds.page)+16)
 		var rows []string
 		for i := range rdKeepBounds.again {
 			if fmt.Sprint(i) == total {

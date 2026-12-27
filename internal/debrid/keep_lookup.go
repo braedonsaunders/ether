@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 // KeepAnswer is what a by-id lookup learned about one item. The zero value
@@ -113,6 +115,12 @@ func (s *Service) KeepAccountConfigured(providerID, kind, credentialFP string) b
 		}
 	}
 	return false
+}
+
+// KeepAsksOne reports whether LookupKeepItem can ask an account of kind for the item of an
+// add, or for its queue entry.
+func KeepAsksOne(kind, item, queue string) bool {
+	return keepPolicies[kind].gone && (item != "" || queue != "" && kind == config.DebridTorBox)
 }
 
 // LookupKeepItem asks providerID, configured with credentialFP, about item

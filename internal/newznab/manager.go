@@ -378,6 +378,23 @@ func aloneSource(ctx context.Context, cfg config.Indexer, id string, b budgetSna
 	return out
 }
 
+// NZBSources are the ids of the enabled indexers whose NZBs Keep can save and may take
+// under p.
+func (m *Manager) NZBSources(p *core.SourcePolicy) (ids []string) {
+	for _, cl := range m.Clients() {
+		cfg := cl.Config()
+		if s := sourceOf(cfg, cl.indexerID()); cfg.Enabled && listsNZBs(cfg) && p.MayServe(s) {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
+}
+
+// listsNZBs reports whether Keep can download what the indexer lists (keepGrabSource).
+func listsNZBs(cfg config.Indexer) bool {
+	return !cfg.OwnLibrary && !cfg.IsTorrent() && !cfg.UsesBackend()
+}
+
 // Remaining returns budget state for every indexer.
 func (m *Manager) Remaining(ctx context.Context) ([]Remaining, error) {
 	var out []Remaining
@@ -674,7 +691,7 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		wg.Add(1)
 		go func(i int, cl *Client, id, name string) {
 			defer wg.Done()
-			ctx, part := ctx, func(error) {}
+			ctx, part := core.PaidFor(ctx, sourceOf(cfg, id)), func(error) {}
 			if keepFlight(ctx) {
 				ctx, part = withSourcePart(ctx, sourceOf(cfg, id))
 			}

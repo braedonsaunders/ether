@@ -2019,6 +2019,7 @@ func TestRestoreUnsent(t *testing.T) {
 		"errBackgroundUndecided":    {errBackgroundUndecided, waits},
 		"errKeepPaced":              {errKeepPaced, waits},
 		"ErrKeepNoPlace":            {ErrKeepNoPlace, waits},
+		"errKeepDownload":           {errKeepDownload, waits},
 		"errKeepPlayWaiting":        {errKeepPlayWaiting, waits},
 		"errKeepRefusalWait":        {errKeepRefusalWait, waits},
 		"errRestoreTaken":           {errRestoreTaken, waits},
@@ -2072,7 +2073,7 @@ func TestRestoreUnsent(t *testing.T) {
 		"ErrKeepRecord":           {ErrKeepRecord, stops},
 		"an error without a name": {errors.New("x"), stops},
 	}
-	ofAccount := strings.Fields(`ErrRateLimited ErrDownloadLimit errRDAddPaused errKeepPaced ErrKeepNoPlace errKeepPlayWaiting errBackgroundUndecided entryPausedError errKeepAccountPaused core.ErrDownloadLimit
+	ofAccount := strings.Fields(`ErrRateLimited ErrDownloadLimit errRDAddPaused errKeepPaced ErrKeepNoPlace errKeepDownload errKeepPlayWaiting errBackgroundUndecided entryPausedError errKeepAccountPaused core.ErrDownloadLimit
 		core.ErrDebridAddPaced core.ErrDebridThrottled core.ErrWaitingForSlot core.ErrBudgetExhausted
 		ErrAuth ErrStoredLimit errAddsPaused ErrKeepAddsOff
 		errCleanupBusy errRestoreTaken errKeepClosed errKeepLogin errKeepRefusalWait errKeepTrialStays errKeepDownloadOff errRestoreRecord ErrRestoreAccount ErrRestoreDownloads`)

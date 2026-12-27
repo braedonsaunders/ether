@@ -20,7 +20,7 @@ func TestKeptSearches(t *testing.T) {
 	f.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
 		return core.KeepTarget{State: core.KeepTargetReached}, nil
 	}
-	f.svc.ListShares = func(context.Context) ([]keep.SourceShare, error) {
+	f.svc.ListShares = func(context.Context, ...core.KeepAsker) ([]keep.SourceShare, error) {
 		return []keep.SourceShare{{ID: "one", Name: "One", Day: 1}, {ID: "two", Name: "Two"}}, nil
 	}
 	f.indexed()
@@ -115,7 +115,7 @@ func TestKeptSearches(t *testing.T) {
 func TestKeptSearchesAtOneIndexer(t *testing.T) {
 	f := newKeptFixture(t)
 	f.svc.StoredTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) { return &core.Title{Key: key}, nil }
-	may := func(string) bool { return true }
+	may := func(core.KeepAsker) bool { return true }
 	f.svc.Source = func(_ context.Context, id string) (keep.OneSource, error) {
 		switch id {
 		case "one":

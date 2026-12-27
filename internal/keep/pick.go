@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -86,6 +87,12 @@ type Pick struct {
 	// No is which accounts said no to the torrent in earlier jobs of the season, and
 	// until when they are not asked again.
 	No []AccountNo `json:"no,omitempty"`
+	// More are the other NZBs that a season's job has for its episode, best first
+	// (Job.NZBs). They have no More of their own.
+	More []Pick `json:"more,omitempty"`
+	// Unproven: the season knows that no check can prove this NZB whole for the episode,
+	// and has nothing else for it.
+	Unproven bool `json:"unproven,omitempty"`
 	// End and EndUntil (milliseconds) are how a season's job ended
 	// (Job.SeasonEnd).
 	End      SeasonEnd `json:"end,omitempty"`
@@ -125,14 +132,37 @@ func (p Pick) key() (string, bool) {
 	return k, ok && p.Version == 1 && p.Source != "" && p.Release != "" && content
 }
 
-// release is the torrent of a season's list or of a feed, as its blocks may name it.
+// release is what a season's list or a feed names, as its blocks may name it.
 func (p Pick) release() core.Release {
 	r := core.Release{ID: p.Release, Name: p.Name, InfoHash: p.Content, Protocol: core.ProtocolTorrent, Size: p.Size}
+	if p.Protocol == UsenetProtocol {
+		r.Protocol, r.IndexerID, r.GUID, r.NZBURL = core.ProtocolUsenet, p.Source, p.GUID, p.Link
+	}
 	if p.Target != "" && json.Unmarshal([]byte(p.Target), &r.Target) != nil {
 		r.Target = nil
 	}
 	return r
 }
+
+// offerKey names what a season's lead gets, for every episode that it can be for: a torrent
+// by its hash, an NZB by what its indexer calls it.
+func (p Pick) offerKey() string {
+	if p.Protocol != UsenetProtocol {
+		return p.Content
+	}
+	id := p.GUID
+	if id == "" {
+		var t core.ReleaseTarget
+		_ = json.Unmarshal([]byte(p.Target), &t)
+		id = cmp.Or(t.PackID, p.Release)
+	}
+	return nzbKey + p.Source + ":" + id
+}
+
+const nzbKey = "nzb:"
+
+// isNZB reports whether an offerKey is that of an NZB.
+func isNZB(key string) bool { return strings.HasPrefix(key, nzbKey) }
 
 // Same reports whether two picks name the same release: both usable, the
 // same protocol, source, release ID and content, and the same file target key.
@@ -151,7 +181,8 @@ func SamePick(old, next string) bool {
 // NextPick is the one rule for the record a picked job keeps after a pass:
 // next when it names the same pick (SamePick), else old; private when old
 // was, next is, or the pass saw the release private (seen), from a season's
-// list when either is, and sent when old was. These flags are sticky, and so is No.
+// list when either is, and sent when old was. These flags are sticky, and so are No,
+// More, and how an NZB is asked for.
 func NextPick(old, next string, seen bool) string {
 	rec := old
 	if next != "" && SamePick(old, next) {
@@ -163,8 +194,8 @@ func NextPick(old, next string, seen bool) string {
 	}
 	_ = json.Unmarshal([]byte(old), &o)
 	private, season, sent := !n.Private && (seen || o.Private), !n.Season && o.Season, !n.Sent && o.Sent
-	no := len(n.No) == 0 && len(o.No) > 0
-	if !private && !season && !sent && !no {
+	no, more, how := len(n.No) == 0 && len(o.No) > 0, len(n.More) == 0 && len(o.More) > 0, n.GUID+n.Link == "" && o.GUID+o.Link != ""
+	if !private && !season && !sent && !no && !more && !how {
 		return rec
 	}
 	var m map[string]json.RawMessage
@@ -182,6 +213,13 @@ func NextPick(old, next string, seen bool) string {
 	}
 	if no {
 		m["no"], _ = json.Marshal(o.No)
+	}
+	if more {
+		m["more"], _ = json.Marshal(o.More)
+	}
+	if how {
+		m["guid"], _ = json.Marshal(o.GUID)
+		m["link"], _ = json.Marshal(o.Link)
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -330,7 +368,7 @@ var pickFailures = map[string]string{
 // the very last one.
 func pickFailure(j *Job, p Pick) string {
 	spent := Spent(j.Attempts, p.Release, p.Content)
-	if j.Adds >= MaxAdds && !spent {
+	if !j.TriesLeft(0) && !spent {
 		return "sends-spent"
 	}
 	last := true
@@ -598,7 +636,7 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 			return cmp.Or(err, ErrBusy)
 		}
 		var cur *Job
-		switch j, err := activeJob(ctx, tx, k.ID, key); {
+		switch j, err := st.activeJob(ctx, tx, k.ID, key); {
 		case err == nil && j.Status != JobParked && (clearing || !j.yields()):
 			return ErrBusy
 		case err == nil:

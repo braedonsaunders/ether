@@ -80,7 +80,6 @@ export interface KeptListPreview {
     upcoming: number;
     episodesUnknown: number;
   };
-  days: number;
   /** The further versions that its titles are kept in. */
   versions?: NamedVersion[];
 }

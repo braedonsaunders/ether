@@ -12,7 +12,8 @@ import (
 
 // A season's facts are written short in these tests. Episodes are their keeps, 1
 // and on. A list is "pack:2* web:1", best first: the release, its quality step,
-// and a star for a pack, an exclamation mark for one that is on an account.
+// and a star for a pack, an exclamation mark for one that is on an account. One whose name
+// begins with nzb is an NZB.
 type seasonCase struct {
 	facts seasonFacts
 }
@@ -26,6 +27,9 @@ func (c *seasonCase) missing(from, to int, list string) *seasonCase {
 			r.pack, r.onAccount = strings.Contains(step, "*"), strings.Contains(step, "!")
 			fmt.Sscan(strings.Trim(step, "*!"), &r.step)
 			r.pick = Pick{Content: name, Release: fmt.Sprint(name, "/", n)}
+			if strings.HasPrefix(name, "nzb") {
+				r.pick = Pick{Protocol: UsenetProtocol, Source: "news", GUID: name, Release: fmt.Sprint(nzbKey, "news:", name, "/", n)}
+			}
 			e.offers = append(e.offers, r)
 		}
 		c.facts.missing = append(c.facts.missing, e)
@@ -40,9 +44,9 @@ func (c *seasonCase) version(v, from, to int, list string) *seasonCase {
 	c.missing(from, to, list)
 	for i := had; i < len(c.facts.missing); i++ {
 		e := &c.facts.missing[i]
-		e.KeepID, e.version = e.KeepID+int64(100*(v-1)), fmt.Sprint("v", v)
+		e.KeepID, e.Version = e.KeepID+int64(100*(v-1)), fmt.Sprint("v", v)
 		for k := range e.offers {
-			e.offers[k].pick.Release = fmt.Sprint(e.offers[k].pick.Content, "/", e.KeepID)
+			e.offers[k].pick.Release = fmt.Sprint(e.offers[k].key(), "/", e.KeepID)
 		}
 	}
 	// As they are read: the versions of an episode follow each other.
@@ -84,12 +88,12 @@ func misses(version string, n int) func(*seasonFacts) {
 
 func rested(version string, d time.Duration) func(*seasonFacts) {
 	return func(f *seasonFacts) {
-		f.counts = append(f.counts, leadCount{Version: version, Misses: seasonMisses, RestsUntil: ms(f.now.Add(d))})
+		f.counts = append(f.counts, leadCount{Version: version, Misses: FirstTries, RestsUntil: ms(f.now.Add(d))})
 	}
 }
 
 func newSeasonCase() *seasonCase {
-	return &seasonCase{seasonFacts{now: testEpoch, adds: true}}
+	return &seasonCase{seasonFacts{now: testEpoch, adds: true, tries: FirstTries}}
 }
 
 func (m seasonMove) String() string {
@@ -106,10 +110,21 @@ func (m seasonMove) String() string {
 	case stepBind:
 		return fmt.Sprintf("bind %s to %s", span(m.keeps), m.content)
 	case stepLead:
-		if m.pick.Content != m.content || m.pick.Release != fmt.Sprint(m.content, "/", m.episode.KeepID) {
+		if m.pick.offerKey() != m.content || m.pick.Release != fmt.Sprint(m.content, "/", m.episode.KeepID) {
 			return "a lead with another's release"
 		}
-		return fmt.Sprintf("get %s by %d for %s", m.content, m.episode.KeepID, span(m.keeps))
+		more := ""
+		for _, p := range m.pick.More {
+			more += " or " + p.GUID
+		}
+		if m.line.any() {
+			at := ""
+			if !m.at.IsZero() {
+				at = fmt.Sprint(" ", m.at.Sub(testEpoch))
+			}
+			return fmt.Sprintf("in line %v%s", m.line, at)
+		}
+		return fmt.Sprintf("get %s%s by %d for %s", strings.TrimPrefix(m.content, nzbKey+"news:"), more, m.episode.KeepID, span(m.keeps))
 	case stepSearch:
 		return "search"
 	}
@@ -429,7 +444,7 @@ func TestNextStepMovesOn(t *testing.T) {
 			for packs := range pow(2, releases) {
 				for state := range pow(states, releases) {
 					for off := range offs {
-						f := seasonFacts{now: testEpoch, adds: true}
+						f := seasonFacts{now: testEpoch, adds: true, tries: FirstTries}
 						for r := range releases {
 							content := string(rune('a' + r))
 							switch state / pow(states, r) % states {
@@ -482,6 +497,10 @@ func TestSettleLeads(t *testing.T) {
 		j.EndSeason(what, until)
 		return &j
 	}
+	waited := func(j *Job) *Job {
+		j.CreatedAt, j.UpdatedAt = now.Add(-SeasonJobWait), now
+		return j
+	}
 	for _, tc := range []struct {
 		name  string
 		job   *Job
@@ -494,10 +513,13 @@ func TestSettleLeads(t *testing.T) {
 		{"a person's, and over", &Job{Kind: JobAdd, Status: JobFailed, Adds: 1}, []seasonSend{{Until: week}}, 1},
 		{"refused", ended(EndRelease, time.Time{}, 1, "refused"), []seasonSend{{Refused: true}}, 1},
 		{"stalled", ended(EndAccount, later, 1, attemptStalled), []seasonSend{{Until: ms(later), Account: true}}, 1},
-		{"the accounts are full", ended(EndNoRoom, later, 1, "account-full"), []seasonSend{{Until: ms(later), Account: true}}, 0},
-		{"they were full before the send", ended(EndNoRoom, later, 0, ""), []seasonSend{{Until: ms(later), Account: true}}, 0},
+		{"the accounts are full", ended(EndNoRoom, later, 1, "account-full"), []seasonSend{{Until: ms(later), Account: true, Waits: true}}, 0},
+		{"they were full before the send", ended(EndNoRoom, later, 0, ""), []seasonSend{{Until: ms(later), Account: true, Waits: true}}, 0},
 		{"no account there any more", ended(EndAccount, later, 1, "no-account"), []seasonSend{{Until: ms(later), Account: true}}, 1},
-		{"it waited for a day", ended(EndAccount, later, 0, ""), []seasonSend{{Until: ms(later), Account: true}}, 1},
+		{"nothing is known", ended(EndAccount, later, 0, ""), []seasonSend{{Until: ms(later), Account: true}}, 1},
+		{"an account said no without a send", ended(EndAccount, later, 0, attemptHeld), []seasonSend{{Until: ms(later), Account: true}}, 1},
+		{"no account took it for as long as it may wait", waited(ended(EndAccount, later, 0, "")), []seasonSend{{Until: ms(later), Account: true}}, 0},
+		{"the same after it was sent", waited(ended(EndAccount, later, 1, "")), []seasonSend{{Until: ms(later), Account: true}}, 1},
 		{"unfit", ended(EndEpisode, time.Time{}, 0, AttemptUnfit), []seasonSend{{Unfit: map[string][]int64{"": {1}}, KeepsUntil: week}}, 1},
 		{"not in it", ended(EndEpisode, time.Time{}, 1, AttemptNoFile), []seasonSend{{Keeps: []int64{1}, Episodes: []core.RatingKey{9}, KeepsUntil: week}}, 1},
 		{"cancelled", &Job{KeepID: 1, Kind: JobSeason, Status: JobCancelled}, nil, 1},
@@ -514,9 +536,14 @@ func TestSettleLeads(t *testing.T) {
 		}
 	}
 
-	// Another end of the same release adds to it, and what is over goes.
+	// Another end of the same release adds to it, and what is over goes, unless the stored
+	// list has it: it was tried.
 	st := seasonState{leads: []seasonLead{{Job: 7, Content: hashA}}, sends: []seasonSend{{Content: hashA, Until: ms(later), Account: true, Keeps: []int64{4, 5}, KeepsUntil: ms(later)}, {Content: hashB, Until: ms(now)}}}
 	st.settle(map[int64]*Job{7: ended(EndEpisode, time.Time{}, 0, AttemptUnfit)}, now)
+	if st.forget(map[string]bool{hashB: true}, now); len(st.sends) != 2 {
+		t.Errorf("of the list: %+v", st.sends)
+	}
+	st.forget(nil, now)
 	if want := []seasonSend{{Content: hashA, Until: ms(later), Account: true, Keeps: []int64{4, 5}, Unfit: map[string][]int64{"": {1}}, KeepsUntil: week}}; fmt.Sprint(st.sends) != fmt.Sprint(want) {
 		t.Errorf("%+v", st.sends)
 	}
@@ -548,7 +575,7 @@ func TestNoesOfARelease(t *testing.T) {
 			if i > 0 && leads[i-1].until > 0 {
 				now = now.Add(HeldFor)
 			}
-			j := Job{KeepID: 1, Kind: JobSeason, ResumeRelease: offered.Encode(), UpdatedAt: now}
+			j := Job{KeepID: 1, Kind: JobSeason, ResumeRelease: offered.Encode(), CreatedAt: now.Add(-time.Hour), UpdatedAt: now}
 			if l.by != "" {
 				j.Adds, j.Attempts = 1, []Attempt{{ReleaseID: "pack", Content: hashA, Outcome: attemptFailed, Account: l.by, No: NoUncached}}
 			}
@@ -612,11 +639,11 @@ func TestWhatOneVersionLearns(t *testing.T) {
 	f.missing[0].offers, f.missing[1].offers = []seasonOffered{{pick: Pick{Content: hashA}}}, []seasonOffered{{pick: Pick{Content: hashB}}}
 	count := func() {
 		for _, v := range []string{"", "v2"} {
-			st.setCount(countOf(st.counts, v).after([]int64{1}, nil, []int64{1}, testEpoch))
+			st.setCount(countOf(st.counts, v).after([]int64{1}, nil, []int64{1}, FirstTries, testEpoch))
 		}
 	}
 	count()
-	for n, version := range slices.Concat(slices.Repeat([]string{"v2"}, seasonMisses), []string{""}) {
+	for n, version := range slices.Concat(slices.Repeat([]string{"v2"}, FirstTries), []string{""}) {
 		st.leads = []seasonLead{{Job: 7, Content: fmt.Sprint(n), Version: version}}
 		st.settle(map[int64]*Job{7: {Kind: JobSeason, Status: JobCancelled}}, testEpoch)
 	}
@@ -629,7 +656,7 @@ func TestWhatOneVersionLearns(t *testing.T) {
 	}
 	st.leads = []seasonLead{{Job: 7, Content: hashA}}
 	st.settle(map[int64]*Job{7: {Kind: JobSeason, Status: JobDone}}, testEpoch)
-	if own, other := countOf(st.counts, "v2"), countOf(st.counts, ""); own.Misses != seasonMisses || other.Misses != 0 {
+	if own, other := countOf(st.counts, "v2"), countOf(st.counts, ""); own.Misses != FirstTries || other.Misses != 0 {
 		t.Errorf("a copy for one: the other %+v, itself %+v", own, other)
 	}
 }
@@ -654,7 +681,7 @@ func TestCountLeads(t *testing.T) {
 		{"it rests", 10, testEpoch.Add(time.Hour), []int64{1, 2, 3}, nil, []int64{1, 2, 3}, 10, true, []int64{1, 2, 3}},
 		{"it has rested", 10, testEpoch, []int64{1, 2, 3}, nil, []int64{1, 2, 3}, 0, false, []int64{1, 2, 3}},
 	} {
-		c := leadCount{Misses: tc.misses, RestsUntil: ms(tc.rests), Known: []int64{1, 2, 3}}.after(tc.missing, tc.held, tc.all, testEpoch)
+		c := leadCount{Misses: tc.misses, RestsUntil: ms(tc.rests), Known: []int64{1, 2, 3}}.after(tc.missing, tc.held, tc.all, FirstTries, testEpoch)
 		if c.Misses != tc.want || c.RestsUntil != 0 != tc.rest || !slices.Equal(c.Known, tc.known) {
 			t.Errorf("%s: %+v", tc.name, c)
 		}
@@ -710,5 +737,32 @@ func TestSettleRefused(t *testing.T) {
 	}
 	if n := len(st.sends); n != maxRefused || st.sends[0].Content != "2" || st.sends[n-1].Content != "0" {
 		t.Errorf("%d, from %+v to %+v", n, st.sends[0], st.sends[n-1])
+	}
+}
+
+// A lead that waited its whole time for an account is no try of the season's, but one that
+// an account had said no to before is, once.
+func TestLeadsThatWaitedOut(t *testing.T) {
+	now := testEpoch
+	for name, tc := range map[string]struct {
+		noes   []AccountNo
+		misses int
+	}{
+		"nobody was asked": {nil, 0},
+		"one said no":      {[]AccountNo{{Account: "one", No: "refused", Until: ms(now.Add(time.Hour))}}, 1},
+		"long ago":         {[]AccountNo{{Account: "one", No: "refused", Until: ms(now.Add(-time.Hour))}}, 0},
+	} {
+		var st seasonState
+		if st.leads = []seasonLead{{Job: 1, Content: hashA}}; tc.noes != nil {
+			st.send(hashA).No = tc.noes
+		}
+		j := Job{ID: 1, Kind: JobSeason, Status: JobFailed, CreatedAt: now.Add(-SeasonJobWait), UpdatedAt: now,
+			ResumeRelease: Pick{Version: 1, Source: "ix", Release: "r", Content: hashA, End: EndAccount, EndUntil: ms(now.Add(time.Hour))}.Encode()}
+		if !j.waitedOut() {
+			t.Fatal(name, "is not one")
+		}
+		if st.settle(map[int64]*Job{1: &j}, now); countOf(st.counts, "").Misses != tc.misses || len(st.leads) != 0 {
+			t.Errorf("%s: %+v, want %d misses", name, st.counts, tc.misses)
+		}
 	}
 }

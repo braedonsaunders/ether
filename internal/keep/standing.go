@@ -192,7 +192,7 @@ func (s *Store) takeUpRow(ctx context.Context, tx *sql.Tx, id int64, key core.Ra
 	if _, picked, err := s.latestPick(ctx, id, key); err != nil || picked {
 		return err
 	}
-	j, err := activeJob(ctx, tx, id, key)
+	j, err := s.activeJob(ctx, tx, id, key)
 	switch {
 	case err == nil && j.Kind == JobSeason:
 		err = s.takeOver(ctx, tx, j, batch)

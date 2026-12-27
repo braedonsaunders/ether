@@ -451,7 +451,7 @@ func TestEveryOpenAddEnds(t *testing.T) {
 					if o.runFirst(t, tc.over) {
 						t.Fatalf("still open after %v, busy: %v; %d whole readings: %+v", o.now().Sub(executionTime), errors.Is(o.retry(t), keep.ErrBusy), a.readings, o.open(t))
 					}
-					if a.readings > 16 {
+					if a.readings > 20 { // a list serves for an hour and a half
 						t.Errorf("%d whole readings of the account", a.readings)
 					}
 					if keep.Spent(o.j.Attempts, "r000", rankedHash(0)) == tc.binds {
@@ -589,7 +589,7 @@ func TestDuplicateBindsTheItem(t *testing.T) {
 					}
 					if state == "never shown" {
 						o.drive(t, 10*24*time.Hour)
-						if len(a.asked) > keep.MaxAdds || len(o.j.Attempts) > 2*keep.MaxAdds { // each add, and that it is passed over
+						if len(a.asked) > keep.FirstTries || len(o.j.Attempts) > 2*keep.FirstTries { // each add, and that it is passed over
 							t.Fatalf("sent %d times, %d attempts", len(a.asked), len(o.j.Attempts))
 						}
 						return

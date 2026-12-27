@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Walks goes through the list of titles that people had searched for (Next). It is of one
@@ -23,6 +24,8 @@ type Walks struct {
 	// none is kept. Without Better a season's search is for what misses alone.
 	Better func(t *core.Title, profile string, held, candidate core.KeepCopy) (core.KeepComparison, error)
 	Later  func() func(core.Release) (core.Release, bool)
+	// NZBsKnown is Seasons.NZBsKnown.
+	NZBsKnown func(context.Context) (bool, error)
 	// Told tells the loop of the seasons that one of them has its turn (Season).
 	Told func()
 
@@ -32,7 +35,6 @@ type Walks struct {
 	turn   walkTurn
 	held   walkHeld
 	failed map[int64]int // how often the turn of a title could not be begun
-	clock  time.Time     // when the list began that says when its titles are searched for (PutsOff), zero for none
 	pause  time.Time     // until when none begins (walkVain)
 
 	vain         atomic.Int32              // turns in a row in which no source answered
@@ -45,6 +47,7 @@ type Walks struct {
 type walkTurn struct {
 	id     int64
 	asked  bool                // a source answered one, or it did something without
+	line   bool                // one stands in line for an account, and has asked nobody
 	silent *core.SourceAnswers // of those that no source answered
 	passed Passed
 
@@ -102,6 +105,10 @@ var walkSilences = []time.Duration{30 * time.Minute, 6 * time.Hour}
 // errWalkChanged: somebody took the title out of the list meanwhile, or added it again.
 var errWalkChanged = errors.New("keep: the title is not in the list as it was read")
 
+// says notes when the list began that says when its titles are searched for (putsOff), zero for
+// none.
+func (w *Walks) says(began time.Time) { w.Service.Store.changes.walks.Store(ms(began)) }
+
 // More reports whether the list goes on at once, and else when, zero for a change or
 // without a list.
 func (w *Walks) More() (now bool, at time.Time) { return w.next.now, w.next.at }
@@ -114,7 +121,8 @@ func (w *Walks) Next(ctx context.Context) (j Job, ok bool, err error) {
 	if changed := w.Changed == nil || w.Changed(); changed {
 		w.read = false
 	}
-	if w.next, w.clock = (walkNext{}), (time.Time{}); w.read && !w.some {
+	w.next = walkNext{}
+	if w.says(time.Time{}); w.read && !w.some {
 		return Job{}, false, nil
 	}
 	s := w.Service.Store
@@ -149,7 +157,7 @@ func (w *Walks) Next(ctx context.Context) (j Job, ok bool, err error) {
 		return Job{}, false, err
 	}
 	if why == "" {
-		w.clock = list.At
+		w.says(list.At)
 	}
 	begun, err := s.walkTitle(ctx, SearchMany, true)
 	if err == nil && begun.Season != 0 {
@@ -180,7 +188,8 @@ func (w *Walks) Next(ctx context.Context) (j Job, ok bool, err error) {
 		return Job{}, false, err
 	}
 	if why != "" {
-		w.clock, w.next = time.Time{}, walkNext{at: until}
+		w.says(time.Time{})
+		w.next = walkNext{at: until}
 		return Job{}, false, nil
 	}
 	if w.vain.Load() >= walkVain {
@@ -238,33 +247,40 @@ const (
 )
 
 // PutsOff reports whether the job j, which is due, is to wait another day, and puts that
-// down in it. While a list goes on it alone says when its titles are searched for: one that
+// down in it. The caller has the title locked, and st is its transaction.
+func (w *Walks) PutsOff(ctx context.Context, st *Store, j *Job, now time.Time) (bool, error) {
+	off, err := st.putsOff(ctx, *j)
+	if off {
+		j.RetryAt, j.WaitUntil, j.ResumeRelease = time.Time{}, now.Add(maxNoRelease), WithAgainAt(j.ResumeRelease, time.Time{})
+	}
+	return off, err
+}
+
+// putsOff is the one rule for whether a list of titles that are searched for has its own turn for j.
+// While a list goes on it alone says when its titles are searched for: one that
 // looked again by itself would use up the day of the sources for another that had no turn yet.
 // So it is for a job that only waits for a release, of a title that is in line or that this
 // list had searched for. What follows a download or has another release to try goes on. While
 // the list rests for another reason than its sources, and after its end, all look by
-// themselves. The caller has the title locked, and st is its transaction.
-func (w *Walks) PutsOff(ctx context.Context, st *Store, j *Job, now time.Time) (bool, error) {
-	if w.clock.IsZero() || j.Status != JobParked || j.Outcome != JobNoRelease || j.WaitUntil.IsZero() {
+// themselves.
+func (s *Store) putsOff(ctx context.Context, j Job) (bool, error) {
+	clock := fromMS(s.changes.walks.Load())
+	if clock.IsZero() || j.Status != JobParked || j.Outcome != JobNoRelease || j.WaitUntil.IsZero() {
 		return false, nil
 	}
 	var goesOn bool
 	var begun sql.NullInt64
-	if err := st.db.QueryRowContext(ctx, putsOffSQL, SearchMany, ms(w.clock), SearchMany, int64(j.TitleKey)).Scan(&goesOn, &begun); err != nil || !goesOn || begun.Int64 > 0 {
+	if err := s.db.QueryRowContext(ctx, putsOffSQL, SearchMany, ms(clock), SearchMany, int64(j.TitleKey)).Scan(&goesOn, &begun); err != nil || !goesOn || begun.Int64 > 0 {
 		return false, err // it was stopped, or it is its turn
 	}
-	its := begun.Valid || j.ofListSince(w.clock)
+	its := begun.Valid || j.ofListSince(clock)
 	if !its && j.TitleKey.Kind() == core.KindEpisode && !j.TitleKey.Allocated() {
 		show, season := int64(j.TitleKey.Parent().Parent()), j.TitleKey.Season()
-		if err := st.db.QueryRowContext(ctx, putsOffSeasonSQL, SearchMany, show, season, show, season, ms(w.clock)).Scan(&its); err != nil {
+		if err := s.db.QueryRowContext(ctx, putsOffSeasonSQL, SearchMany, show, season, show, season, ms(clock)).Scan(&its); err != nil {
 			return false, err
 		}
 	}
-	if !its {
-		return false, nil
-	}
-	j.RetryAt, j.WaitUntil, j.ResumeRelease = time.Time{}, now.Add(maxNoRelease), WithAgainAt(j.ResumeRelease, time.Time{})
-	return true, nil
+	return its, nil
 }
 
 // WalkState is what a list does now.
@@ -294,14 +310,29 @@ func (s Service) walkRests(ctx context.Context, now time.Time) (why WalkState, u
 	if s.AddsOn != nil && !s.AddsOn() {
 		return WalkAddsOff, now.Add(walkRest), nil
 	}
-	var takers []string
-	if s.Takers != nil {
-		takers = s.Takers()
+	takes := false // some account takes a new title
+	if s.Takes != nil {
+		// A title that no account takes now is not searched for, but stands in line
+		// (match.ready). With each one that is left the list would be over at once.
+		until, usenet, err := s.Takes(ctx, now)
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		if takes = until.IsZero(); !takes && !usenet {
+			return WalkRoom, earliest(until, now.Add(walkRest)), nil
+		}
+	} else if s.Takers != nil {
+		takers := s.Takers()
+		full, err := s.Store.FullAccounts(ctx, takers, now)
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		takes = len(takers) > 0 && NoRoom(takers, full).IsZero()
 	}
-	if waiting, err := s.Store.inTheWay(ctx, takers, now, walkWaiting, walkWaitingSQL); err != nil || waiting < walkWaiting {
+	if waiting, err := s.Store.inTheWay(ctx, takes, now, walkWaiting, walkWaitingSQL); err != nil || waiting < walkWaiting {
 		return "", time.Time{}, err
 	}
-	if s.ListShares != nil { // it saves requests, where a day has only so many
+	if s.ListShares != nil && !takes { // it saves requests, where a day has only so many
 		if shares, err := s.ListShares(ctx); err != nil || len(shares) == 0 {
 			return "", time.Time{}, err
 		}
@@ -320,6 +351,7 @@ type walkTitle struct {
 	due     time.Time // when it can have its turn, zero for at once
 	silent  int       // turns without an answer
 	missing bool      // only in the versions that miss a copy
+	whole   bool      // its turn was for a better copy too, and no source answered (silentTurn)
 	asked   int       // what its turn began with, or would (addToWalk)
 }
 
@@ -488,10 +520,11 @@ func (s *Store) takeOff(ctx context.Context, list *Walk, t walkTitle, end walkEn
 	return err
 }
 
-// walkBeganSQL reports whether the last job of a title that a list made got it a copy, or
-// has a download under way.
+// walkBeganSQL reports whether the last job of a title that this list made got it a copy, or
+// has a download under way. What a list before it began is not this one's.
 const walkBeganSQL = `SELECT EXISTS(SELECT 1 FROM keep_titles k JOIN keep_jobs j ON j.id=(SELECT MAX(id) FROM keep_jobs WHERE keep_id=k.id AND title_key=k.title_key)
- WHERE k.title_key=? AND k.scope='title' AND (j.status='done' OR j.status IN ('queued','running','waiting') AND j.outcome='downloading') AND ` + ofListSQL + `)`
+ WHERE k.title_key=? AND k.scope='title' AND (j.status='done' OR j.status IN ('queued','running','waiting') AND j.outcome='downloading') AND ` + ofListSQL + `
+ AND j.created_at>=(SELECT w.created_at FROM keep_walks w WHERE w.source=?))`
 
 // endWalk ends the list of source, which has no title left.
 func (s *Store) endWalk(ctx context.Context, source string) error {
@@ -508,7 +541,8 @@ func (s *Store) endWalk(ctx context.Context, source string) error {
 func (w *Walks) end(ctx context.Context) error {
 	err := w.Service.Store.endWalk(ctx, SearchMany)
 	if err == nil {
-		w.read, w.next, w.clock = false, walkNext{now: true}, time.Time{} // or one came
+		w.read, w.next = false, walkNext{now: true} // or one came
+		w.says(time.Time{})
 	}
 	return err
 }
@@ -519,13 +553,15 @@ func (s *Store) backTurn(ctx context.Context, t walkTitle, now, until time.Time)
 	return s.changeTurn(ctx, t.source, func(st *Store, _ *Walk) error { return st.putBack(ctx, t, now, until) })
 }
 
+// putBack is backTurn in a change of the list. What nobody answered is still asked for (whole),
+// also if something was added meanwhile, whose turn would be for that alone (addToWalk).
 func (s *Store) putBack(ctx context.Context, t walkTitle, now, until time.Time) error {
 	if least := now.Add(walkRetry); until.Before(least) {
 		until = least
 	} else if last := now.Add(walkLongest); until.After(last) {
 		until = last
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_walk_titles SET begun_at=0,due_at=CASE WHEN asked=? THEN CAST(? AS BIGINT) ELSE 1 END,silent=CASE WHEN asked=? THEN ? ELSE 0 END WHERE id=?`, t.asked, ms(until), t.asked, t.silent, t.id)
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_walk_titles SET begun_at=0,due_at=CASE WHEN asked=? THEN CAST(? AS BIGINT) ELSE 1 END,silent=CASE WHEN asked=? THEN ? ELSE 0 END,missing=missing*? WHERE id=?`, t.asked, ms(until), t.asked, t.silent, store.BoolInt(!t.whole), t.id)
 	return err
 }
 
@@ -554,7 +590,7 @@ func (s *Store) silentTurn(ctx context.Context, t walkTitle, a *core.SourceAnswe
 		if err := st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_walk_titles WHERE id=?)`, t.id).Scan(&there); err != nil || !there {
 			return err
 		}
-		if upgrade {
+		if t.whole = upgrade; upgrade {
 			if _, err := st.db.ExecContext(ctx, vainUpgradeSQL, int64(t.Key), t.id); err != nil {
 				return err
 			}
@@ -684,12 +720,15 @@ func (s *Store) failedTurn(ctx context.Context, tries *map[int64]int, t walkTitl
 func (w *Walks) Vain() bool { return w.turn.silent != nil && !w.turn.asked }
 
 // Stepped hears what a step of the title at work came to, one of the job j: what a records of
-// the sources, whether it did something for the title, and else why it asked nobody.
+// the sources, whether it did something for the title, and else why it asked nobody: for one
+// that stands in line for an account that is PassedLine.
 func (w *Walks) Stepped(j Job, a *core.SourceAnswers, did bool, unasked Passed) {
 	w.turn.upgrade = w.turn.upgrade || j.Kind == JobUpgrade
 	switch {
 	case did || a.Answered():
 		w.turn.asked = true
+	case !a.Noted() && unasked == PassedLine:
+		w.turn.line = true
 	case !a.Noted():
 		w.turn.passed = unasked
 	case w.turn.silent == nil:
@@ -703,13 +742,14 @@ func (w *Walks) Stepped(j Job, a *core.SourceAnswers, did bool, unasked Passed) 
 }
 
 // overTurn ends the turn of the film or episode t, whose jobs have had their steps. In
-// several versions it was searched for if one was. If no step of it was in this term, a
+// several versions it was searched for if one was, and else waits for an account if one does: it
+// is searched for once it is its turn there, whatever becomes of the list. If no step of it was in this term, a
 // server stopped meanwhile: unless something came of it, it has its turn again. One that
 // nobody was asked for is passed over, and not counted as searched for.
 func (w *Walks) overTurn(ctx context.Context, t walkTitle, now time.Time) error {
 	s := w.Service.Store
 	end := walkEnd{}
-	if err := s.db.QueryRowContext(ctx, walkBeganSQL, int64(t.Key)).Scan(&end.began); err != nil {
+	if err := s.db.QueryRowContext(ctx, walkBeganSQL, int64(t.Key), t.source).Scan(&end.began); err != nil {
 		return err
 	}
 	switch turn := w.turn; {
@@ -719,6 +759,9 @@ func (w *Walks) overTurn(ctx context.Context, t walkTitle, now time.Time) error 
 		return s.backTurn(ctx, t, now, time.Time{})
 	case turn.silent != nil:
 		return w.silentTurn(ctx, t, turn.silent, turn.upgrade, now)
+	case turn.line:
+		w.vain.Store(0)
+		end.passed = PassedLine
 	default:
 		why, err := w.Service.unaskedFor(ctx, t.Key)
 		if err != nil {
@@ -734,10 +777,10 @@ func (w *Walks) overTurn(ctx context.Context, t walkTitle, now time.Time) error 
 // not kept any more, or the settings leave nobody. It is empty if somebody can.
 func (s Service) unaskedFor(ctx context.Context, key core.RatingKey) (Passed, error) {
 	why := PassedUnwanted // unless one is found
-	err := s.Store.each(ctx, `SELECT profile FROM keep_titles WHERE title_key=? AND scope='title' AND has_version=1`, func(rows *sql.Rows) error {
-		var profile string
-		err := rows.Scan(&profile)
-		if s.NoSources == nil || !s.NoSources(profile) {
+	err := s.Store.each(ctx, `SELECT slot,profile FROM keep_titles WHERE title_key=? AND scope='title' AND has_version=1`, func(rows *sql.Rows) error {
+		var slot, profile string
+		err := rows.Scan(&slot, &profile)
+		if s.NoSources == nil || !s.NoSources(core.KeepAskerFor(slot, profile)) {
 			why = ""
 		} else if why != "" {
 			why = PassedNoSource

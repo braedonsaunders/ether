@@ -64,18 +64,21 @@ type keepKnown struct {
 
 	reads map[string]time.Time // an open add (LastKeepReading): asked for its own reading
 
+	hinted bool          // the last add of Keep went as one that is cached (keepHinted)
+	turned [2]keepTurned // it takes no add, or no download (noteTurned)
+
 	places    int           // how many torrents it downloads at a time, 0 before an answer to an add named that
 	planned   int           // and by its plan (torBoxPlaces), 0 before the account was read
 	noPlace   time.Time     // until when nothing unattended is added that may download (keepWaitsForPlace)
-	placeWait time.Duration // the last wait for that (noteNoPlace)
+	placeWait time.Duration // the last wait for that (noneFor)
 	count     keepCount     // the last count of its downloads
 	sent      int           // Keep's adds that may download: those that left or are about to
 	ended     int           // and those of them that are over (keepCount.ended)
 }
 
-// keepTurns admits one reader at a time for the whole list and one for the newest page,
-// whoever is behind the key.
-type keepTurns struct{ reading, paging keepPermit }
+// keepTurns admits one reader at a time for the whole list, one for the newest page and one
+// for the count of its downloads, whoever is behind the key.
+type keepTurns struct{ reading, paging, counting keepPermit }
 
 func newKeepKnown() *keepKnown { return &keepKnown{keepTurns: &keepTurns{}} }
 
@@ -267,7 +270,7 @@ func (k *keepKnown) beyond(limit map[ItemKind]bool, read map[keepRowKey]bool) (r
 	}
 	for i, r := range k.last.known {
 		if limit[r.Kind] && i >= end[r.Kind] {
-			if rows = append(rows, r); len(rows) == rdListMaxRows {
+			if rows = append(rows, r); len(rows) == keepListMaxRows {
 				break
 			}
 		}
@@ -343,18 +346,31 @@ func (k *keepKnown) left(p Provider, err error, now time.Time) bool {
 
 // leftNow is left for what the last read said.
 func (k *keepKnown) leftNow(p Provider, now time.Time) bool {
+	failed, left := k.failing(p, now)
+	return failed && left
+}
+
+// failing reports whether the last read failed that keeps the account from being used, and
+// if so whether nobody waits for it any more.
+func (k *keepKnown) failing(p Provider, now time.Time) (failed, left bool) {
 	k.mu.Lock()
 	err := k.unread(p, now).err
 	k.mu.Unlock()
-	return err != nil && k.left(p, err, now)
+	return err != nil, err != nil && k.left(p, err, now)
 }
 
 // lastFor is the last reading, for an open add that may use one it did not ask
 // for. It is nil once in keepReadingLife: the add then has the account read,
-// again until a reading succeeds.
+// again until a reading succeeds. Without an add it is the last one that counts.
 func (k *keepKnown) lastFor(add string, now time.Time) *keepSnapshot {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if add == "" {
+		if k.serves(now) {
+			return k.last
+		}
+		return nil
+	}
 	at, ok := k.reads[add]
 	if ok && k.last != nil && now.Before(at.Add(keepReadingLife)) && !k.last.began.Before(at) {
 		return k.last

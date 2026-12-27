@@ -22,15 +22,17 @@ import (
 // now is the household's question, not the season's: the turn asks it.
 
 const (
-	// seasonMisses is how many leads in a row may bring no copy before there is
-	// none for missesRest.
-	seasonMisses = 10
-	missesRest   = 7 * 24 * time.Hour
+	// seasonRests is how long there is no lead after as many in a row that brought no copy as a
+	// title has tries (seasonFacts.tries). A film without a release waits as long (maxNoRelease).
+	seasonRests = 24 * time.Hour
+	// missesRest is how long a lost title rests whose own job used up its adds (repair.go).
+	missesRest = 7 * 24 * time.Hour
 	// releaseLeads is how many leads may find that a release is nothing for
 	// their episode before it is nothing for the season.
 	releaseLeads = 3
 	// listFor is how long the turn goes by a stored list. The job ranks the
-	// release again by the rules of then.
+	// release again by the rules of then. After that it goes only by what it has not tried
+	// yet: that waited for its turn, and to search again would find the same.
 	listFor = 7 * 24 * time.Hour
 	// listForPerson is how long a person's list is left to the person.
 	listForPerson = 10 * time.Minute
@@ -52,8 +54,9 @@ const (
 	SeasonWaitsPerson   = "person"    // a person searched it just now, and may pick
 	SeasonWaitsHeld     = "held"      // a torrent that is held could not be read
 	SeasonWaitsAccount  = "account"   // no account takes what there is
+	SeasonWaitsIndexer  = "indexer"   // an indexer gives out what there is only then
 	SeasonWaitsNoSource = "source"    // no source can be asked
-	SeasonWaitsAddsOff  = "adds-off"  // nothing may be added
+	SeasonWaitsAddsOff  = "adds-off"  // nothing may be added, and no NZB saved
 	SeasonWaitsSends    = "sends"     // too many leads in a row brought no copy
 	SeasonWaitsRelease  = "release"   // it was searched often enough and nothing was found
 	SeasonWaitsPin      = "pin"       // a pin chooses what is missing
@@ -64,12 +67,11 @@ const (
 // missingEpisode is an episode that the show keeps and wants, that is out, and
 // that may be bound (Vacancy).
 type missingEpisode struct {
-	Vacancy
-	version string // it misses its copy in this one, "" for the first (keepVersion)
-	number  int    // in the season
+	Vacancy     // it misses its copy in this version
+	number  int // in the season
 	wait    SeasonWait
 	pinned  bool
-	// unserved: its profile has no source of torrents, so no search is for it (seasonSources).
+	// unserved: its version has no source, so no search is for it (servedBy).
 	unserved bool
 	// off is until when it gets no other lead: its last one ended for a reason of
 	// its own.
@@ -77,6 +79,8 @@ type missingEpisode struct {
 	offers []seasonOffered // of the stored list, best first
 	// lacking are the packs that are known not to have it.
 	lacking map[string]bool
+	// refused are the NZBs of its list that a person refuses it, by key.
+	refused []string
 	find    findable
 }
 
@@ -103,13 +107,43 @@ type seasonOffered struct {
 	step      int  // of its quality, higher is better
 	pack      bool // it has more than the one episode
 	onAccount bool // finished on an account when the list was made
+	old       bool // the list is (listFor)
 }
+
+func (o seasonOffered) key() string { return o.pick.offerKey() }
+func (o seasonOffered) nzb() bool   { return o.pick.Protocol == UsenetProtocol }
+
+// seasonMeans is what the household can get for its seasons.
+type seasonMeans struct {
+	adds, nzbs bool     // some account takes an add; NZBs are saved
+	takers     []string // Seasons.Takers
+	nobody     bool     // none of those accounts can be read
+	// pauses are those accounts that take no add for another reason than that they are full,
+	// and until when (Seasons.Pauses). Store.noRoom goes by both.
+	pauses map[string]time.Time
+	// unread is until when an account that cannot be read keeps the seasons from NZBs,
+	// zero for now (UnreadHolds).
+	unread   time.Time
+	indexers map[string]core.KeepIndexer // Seasons.Indexers
+	heard    map[string]time.Time        // Seasons.heard
+	// since is when somebody last edited what the indexers go by. What a job from before heard
+	// of one counts no more.
+	since time.Time
+}
+
+// kinds says something of torrents and of NZBs.
+type kinds struct{ torrents, nzbs bool }
+
+func (k kinds) of(nzb bool) bool { return nzb && k.nzbs || !nzb && k.torrents }
+func (k kinds) any() bool        { return k.torrents || k.nzbs }
 
 // seasonFacts is what a look at a season found.
 type seasonFacts struct {
 	season  int
+	tries   int // how many leads in a row may bring no copy (Store.tries)
 	now     time.Time
 	adds    bool // some account takes an add
+	nzbs    bool // NZBs are saved
 	missing []missingEpisode
 	held    []string // the show's torrents that can have several episodes, by their hash
 	// holders are the versions whose episodes hold each of them; none for a torrent of
@@ -122,9 +156,15 @@ type seasonFacts struct {
 	sends              []seasonSend
 	reads              []seasonRead
 	counts             []leadCount
-	// Until when there is no lead: paused because every account that takes adds is
-	// full (NoRoom), and person because the season is left to a person who searched it.
-	paused, person time.Time
+	// Until when there is no lead, because the season is left to a person who searched it.
+	person time.Time
+	// Until when there is none with a torrent, because no account that takes adds has room
+	// (Store.noRoom), and with an NZB (seasonMeans.unread).
+	paused, unread time.Time
+	indexers       map[string]core.KeepIndexer // Seasons.Indexers, nil if it is not known
+	heard          map[string]time.Time        // seasonMeans.heard, and what the leads that are over heard
+	busy           kinds                       // those without a place for a lead now
+	listed         map[string]bool             // what the stored list names, by key
 	// free is until when its searches so far keep one in the background from
 	// starting (seasonStarts.free).
 	free time.Time
@@ -148,8 +188,78 @@ type seasonMove struct {
 	pick    Pick
 	waits   string
 	at      time.Time
+	// line are the kinds that the season is in line for: nothing it can get now has a place.
+	line kinds
 	// open are the episodes that a lead could be for now, if there was a release.
 	open []int64
+}
+
+// can reports whether the household gets anything of o's kind, and from its source.
+func (f seasonFacts) can(o seasonOffered) bool {
+	if !o.nzb() {
+		return f.adds
+	}
+	_, ever := f.gives(o)
+	return f.nzbs && ever
+}
+
+// gives is until when the indexer of the NZB o does not hand it out, zero for now, and
+// whether it ever does. One that is saved needs no download, but its indexer has to be there:
+// Ether finds it by that.
+func (f seasonFacts) gives(o seasonOffered) (until time.Time, ever bool) {
+	of, there := f.indexers[o.pick.Source]
+	switch saved := f.sent(o.key()).Saved; {
+	case f.indexers != nil && !there:
+		return time.Time{}, false
+	case saved:
+		return time.Time{}, true
+	case of.Never:
+		return time.Time{}, false
+	}
+	return later(of.Until, f.heard[o.pick.Source]), true
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// out reports whether o is none for e, now or later.
+func (f seasonFacts) out(o seasonOffered, e missingEpisode) bool {
+	t := f.sent(o.key())
+	return !f.can(o) || f.bars(t, e) || f.lacks(e, o.key()) || o.old && t.tried()
+}
+
+// unproven reports whether o is an NZB whose file for e no check can prove whole.
+func (f seasonFacts) unproven(o seasonOffered, e missingEpisode) bool {
+	return slices.Contains(f.sent(o.key()).Unproven, e.TitleKey)
+}
+
+// holds is the one rule for what a release waits for, until when, and whether it can be had
+// then, so that nothing else is searched for meanwhile; zero if it can be had now. Nothing of
+// an old list holds up a search, and no NZB of which nobody can say anything: another search
+// may find a better one. full is until when no account has room.
+func (f seasonFacts) holds(o seasonOffered, full time.Time) (until time.Time, why string, waits bool) {
+	wait := func(at time.Time, for_ string, had bool) {
+		if at.After(f.now) && at.After(until) {
+			until, why = at, for_
+		}
+		waits = waits || had && at.After(f.now)
+	}
+	t := f.sent(o.key())
+	if wait(fromMS(t.Until), SeasonWaitsDue, t.Waits); t.Account {
+		why = SeasonWaitsAccount
+	}
+	if o.nzb() {
+		closed, _ := f.gives(o)
+		wait(closed, SeasonWaitsIndexer, true)
+		wait(f.unread, SeasonWaitsAccount, true)
+	} else {
+		wait(full, SeasonWaitsAccount, true)
+	}
+	return until, why, waits && !o.old && !t.silent()
 }
 
 // sent and read are what is known of a release; the zero value for nothing.
@@ -181,7 +291,7 @@ func (f seasonFacts) bars(t seasonSend, e missingEpisode) bool {
 	if t.Refused || t.KeepsUntil <= ms(f.now) {
 		return t.Refused
 	}
-	own := t.Unfit[e.version]
+	own := t.Unfit[e.Version]
 	absent, more := f.absent(t.Keeps, t.Episodes)
 	return len(absent)+more+len(own) >= releaseLeads || absent[e.TitleKey] || slices.Contains(own, e.KeepID)
 }
@@ -221,9 +331,10 @@ func (f seasonFacts) lacks(e missingEpisode, content string) bool {
 	return t.Useless || slices.Contains(t.Unfit, e.KeepID) || absent[e.TitleKey]
 }
 
-// refuses reports whether a person refuses e the torrent.
+// refuses reports whether a person refuses e what content is the key of. Of an NZB only the
+// list says what a block goes by.
 func (f seasonFacts) refuses(e missingEpisode, content string) bool {
-	return f.refusesRelease(e, core.Release{Protocol: core.ProtocolTorrent, InfoHash: content})
+	return slices.Contains(e.refused, content) || !isNZB(content) && f.refusesRelease(e, core.Release{Protocol: core.ProtocolTorrent, InfoHash: content})
 }
 
 // refusesRelease is refuses for a release. A block of one episode of a pack goes by its
@@ -251,7 +362,7 @@ func (f seasonFacts) takes(e missingEpisode, content string) bool {
 		return false
 	}
 	of := f.holders[content]
-	if len(of) == 0 || slices.Contains(of, e.version) || e.pinned || !f.adds {
+	if len(of) == 0 || slices.Contains(of, e.Version) || e.pinned || !f.adds && !f.nzbs {
 		return true
 	}
 	if slices.ContainsFunc(f.leads, func(l seasonLead) bool { return l.Content != content && f.waits(e, l) }) {
@@ -259,7 +370,7 @@ func (f seasonFacts) takes(e missingEpisode, content string) bool {
 	}
 	step, listed := 0, false
 	for _, o := range e.offers {
-		if o.pick.Content == content && (!listed || o.step > step) {
+		if o.key() == content && (!listed || o.step > step) {
 			step, listed = o.step, true
 		}
 	}
@@ -268,15 +379,36 @@ func (f seasonFacts) takes(e missingEpisode, content string) bool {
 		return false
 	}
 	return !slices.ContainsFunc(e.offers, func(o seasonOffered) bool {
-		t := f.sent(o.pick.Content)
-		return (!listed || o.step > step) && t.Until <= ms(f.now) && !f.bars(t, e) && !f.lacks(e, o.pick.Content)
+		if listed && o.step <= step || f.out(o, e) || f.unproven(o, e) {
+			return false
+		}
+		if o.nzb() {
+			if closed, _ := f.gives(o); closed.After(f.now) {
+				return false
+			}
+		}
+		return f.sent(o.key()).Until <= ms(f.now)
 	})
 }
 
 // isFor reports whether the lead is at work for e: it was chosen for it, or for others of
 // its version and its list has the same.
 func (l seasonLead) isFor(e missingEpisode) bool {
-	return slices.Contains(l.Keeps, e.KeepID) || l.Version == e.version && slices.ContainsFunc(e.offers, func(o seasonOffered) bool { return o.pick.Content == l.Content })
+	return slices.Contains(l.Keeps, e.KeepID) || l.Version == e.Version && slices.ContainsFunc(e.offers, func(o seasonOffered) bool { return o.key() == l.Content })
+}
+
+// preferTorrents leaves out the NZBs that are no better than a torrent that can be had now:
+// that costs no download from an indexer's daily share.
+func (e *missingEpisode) preferTorrents() {
+	best, some := math.MinInt, false
+	for _, o := range e.offers {
+		if !o.nzb() {
+			best, some = max(best, o.step), true
+		}
+	}
+	if some {
+		e.offers = slices.DeleteFunc(e.offers, func(o seasonOffered) bool { return o.nzb() && o.step <= best })
+	}
 }
 
 func nextStep(f seasonFacts) seasonMove {
@@ -287,7 +419,11 @@ func nextStep(f seasonFacts) seasonMove {
 	f.missing = slices.Clone(f.missing)
 	for i, e := range f.missing {
 		f.missing[i].offers = slices.DeleteFunc(slices.Clone(e.offers), func(o seasonOffered) bool {
-			return f.refusesRelease(e, o.pick.release())
+			no := f.refusesRelease(e, o.pick.release())
+			if no && o.nzb() {
+				f.missing[i].refused = append(f.missing[i].refused, o.key())
+			}
+			return no
 		})
 	}
 	wait := seasonMove{}
@@ -358,7 +494,7 @@ func nextStep(f seasonFacts) seasonMove {
 		return rest(SeasonWaitsPin)
 	case len(open) == 0:
 		return rest(SeasonWaitsDue)
-	case !f.adds:
+	case !f.adds && !f.nzbs:
 		if wait = rest(SeasonWaitsAddsOff); len(f.leads) == 0 {
 			wait.waits = SeasonWaitsAddsOff
 		}
@@ -370,54 +506,63 @@ func nextStep(f seasonFacts) seasonMove {
 	}
 	// A version whose leads were too many rests alone.
 	if open = slices.DeleteFunc(open, func(e missingEpisode) bool {
-		rests := fromMS(countOf(f.counts, e.version).RestsUntil)
+		rests := fromMS(countOf(f.counts, e.Version).RestsUntil)
 		until(rests, SeasonWaitsSends)
 		return rests.After(f.now)
 	}); len(open) == 0 {
 		return rest(SeasonWaitsSends)
 	}
-	if f.paused.After(f.now) {
-		until(f.paused, SeasonWaitsAccount)
+
+	// Torrents wait for room, and NZBs go on. Each no that a full account was not asked
+	// after is an add of this season's too: with so many of them it waits until that one
+	// may have room.
+	full := f.paused
+	if waits := roomWaits(f.sends, f.now); !full.After(f.now) && len(waits) > 0 && len(waits)+len(f.leads) >= f.tries {
+		full = slices.MinFunc(waits, time.Time.Compare)
+	}
+	if full.After(f.now) && !f.nzbs {
+		until(full, SeasonWaitsAccount)
 		return rest(SeasonWaitsAccount)
 	}
 
 	var without []missingEpisode
 	for i := range open {
 		e := &open[i]
+		waits := false // with something that is not searched for again meanwhile
 		e.offers = slices.DeleteFunc(slices.Clone(e.offers), func(o seasonOffered) bool {
-			t := f.sent(o.pick.Content)
-			if f.bars(t, *e) || f.lacks(*e, o.pick.Content) {
+			if f.out(o, *e) {
 				return true
 			}
-			if at := fromMS(t.Until); at.After(f.now) {
-				why := SeasonWaitsDue
-				if t.Account {
-					why = SeasonWaitsAccount
-				}
+			if at, why, had := f.holds(o, full); !at.IsZero() {
+				waits = waits || had
 				until(at, why)
 				return true
 			}
 			// What may be in a torrent that is held is not got from another.
 			in := waitsFor[e.KeepID]
-			return len(in) > 0 && !slices.Contains(in, o.pick.Content)
+			return len(in) > 0 && !slices.Contains(in, o.key())
 		})
-		if len(e.offers) == 0 && len(waitsFor[e.KeepID]) == 0 {
+		// One that nobody can prove is taken if there is nothing else, and nothing to wait for.
+		unproven := func(o seasonOffered) bool { return f.unproven(o, *e) }
+		if !waits && !slices.ContainsFunc(e.offers, func(o seasonOffered) bool { return !unproven(o) }) {
+			for i := range e.offers {
+				e.offers[i].pick.Unproven = true
+			}
+		} else {
+			e.offers = slices.DeleteFunc(e.offers, unproven)
+		}
+		e.preferTorrents()
+		if len(e.offers) == 0 && !waits && len(waitsFor[e.KeepID]) == 0 {
 			without = append(without, *e)
 		}
 	}
-	// Each no that a full account was not asked after is an add of this season's too.
-	// So many of them, and it waits until that one may have room.
-	if waits := roomWaits(f.sends, f.now); len(waits) > 0 && len(waits)+len(f.leads) >= seasonMisses {
-		until(slices.MinFunc(waits, time.Time.Compare), SeasonWaitsAccount)
-		return rest(SeasonWaitsAccount)
-	}
 	// Those at work for a version can all bring nothing.
 	enough := func(e missingEpisode) bool {
-		n := countOf(f.counts, e.version).Misses
+		n := countOf(f.counts, e.Version).Misses
 		for _, l := range f.leads {
-			n += store.BoolInt(l.Version == e.version)
+			n += store.BoolInt(l.Version == e.Version)
 		}
-		return n >= seasonMisses
+		return n >= f.tries
 	}
 	if open = slices.DeleteFunc(open, enough); len(open) == 0 {
 		return rest(SeasonWaitsAdd)
@@ -426,8 +571,26 @@ func nextStep(f seasonFacts) seasonMove {
 	for _, e := range open {
 		wait.open = append(wait.open, e.KeepID)
 	}
-	if step, ok := chooseLead(open); ok {
+	// An episode wants a torrent or an NZB, whichever its best is. The first that wants a kind
+	// with a place gets it, and only without one the season is in line for the others.
+	var line kinds
+	ready := slices.DeleteFunc(slices.Clone(open), func(e missingEpisode) bool {
+		if len(e.offers) == 0 {
+			return true
+		}
+		nzb := slices.ContainsFunc(e.offers, seasonOffered.nzb) // preferTorrents left it because it is better
+		line.nzbs, line.torrents = line.nzbs || nzb && f.busy.nzbs, line.torrents || !nzb && f.busy.torrents
+		return f.busy.of(nzb)
+	})
+	if step, ok := chooseLead(ready); ok {
 		step.open = wait.open
+		return step
+	}
+	if step, ok := chooseLead(open); ok {
+		step.open, step.line = wait.open, line
+		if f.adds && f.nzbs {
+			step.at = wait.at // what waits for a time may be of the kind that has a place
+		}
 		return step
 	}
 	if len(f.leads) > 0 {
@@ -506,7 +669,7 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 	type lists struct{ content, version string }
 	groups := map[lists]*group{}
 	var order []lists
-	// The offer of each torrent for each episode. Two sources can list it; the
+	// The offer of each release for each episode. Two sources can list it; the
 	// higher step counts.
 	offers := make([]map[string]seasonOffered, len(open))
 	for i, e := range open {
@@ -514,7 +677,7 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 		offers[i] = map[string]seasonOffered{}
 		var listed []string
 		for _, o := range e.offers {
-			content := o.pick.Content
+			content := o.key()
 			had, again := offers[i][content]
 			if !again {
 				listed = append(listed, content)
@@ -522,7 +685,7 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 			if !again || o.step > had.step {
 				offers[i][content] = o
 			}
-			at := lists{content, e.version}
+			at := lists{content, e.Version}
 			if groups[at] == nil {
 				groups[at] = &group{step: math.MinInt}
 				order = append(order, at)
@@ -532,7 +695,7 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 			best = max(best, o.step)
 		}
 		for n, content := range listed {
-			g := groups[lists{content, e.version}]
+			g := groups[lists{content, e.Version}]
 			if g.all = append(g.all, i); offers[i][content].step == best {
 				g.best, g.rank = append(g.best, i), g.rank+n
 			}
@@ -550,6 +713,9 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 		step := seasonMove{do: stepLead, waits: SeasonWaitsLead, content: at.content, version: at.version, episode: open[own].Vacancy, pick: offers[own][at.content].pick}
 		for _, i := range slices.Concat(groups[at].all, groups[at].with) {
 			step.keeps = append(step.keeps, open[i].KeepID)
+		}
+		if isNZB(at.content) {
+			step.pick.More = otherNZBs(open[own].offers, at.content)
 		}
 		return step, true
 	}
@@ -590,7 +756,7 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 			var most *group
 			var at lists
 			for _, o := range e.offers {
-				of := lists{o.pick.Content, e.version}
+				of := lists{o.key(), e.Version}
 				if g := groups[of]; g.pack == packs && slices.Contains(g.best, i) && (most == nil || len(g.with) > len(most.with)) {
 					most, at = g, of
 				}
@@ -601,6 +767,19 @@ func chooseLead(open []missingEpisode) (seasonMove, bool) {
 		}
 	}
 	return seasonMove{}, false // nobody has an offer
+}
+
+// otherNZBs are those of an episode's offers but for the one called key: its job tries them
+// next.
+func otherNZBs(offers []seasonOffered, key string) (more []Pick) {
+	seen := map[string]bool{key: true}
+	for _, o := range offers {
+		if k := o.key(); o.nzb() && !seen[k] && len(more) < SeasonNZBs-1 {
+			seen[k] = true
+			more = append(more, o.pick)
+		}
+	}
+	return more
 }
 
 // unclearWaits is how long a held torrent is not read again after a reading that
@@ -646,6 +825,9 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 		}
 		st.over = true
 		own := j.Kind == JobSeason // else it went with its keep, or is a person's now
+		if isNZB(l.Content) {
+			st.settleNZBs(l, j, now)
+		}
 		if own && j.Status == JobDone {
 			c := countOf(st.counts, l.Version)
 			c.Misses, c.RestsUntil = 0, 0
@@ -656,7 +838,25 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 			return true
 		}
 		what, until := j.SeasonEnd()
-		if !st.noted(l.Content, j, what, until, now) && what != EndNoRoom {
+		if isNZB(l.Content) {
+			// One that only waited for its time is no try.
+			c := countOf(st.counts, l.Version)
+			c.Misses += store.BoolInt(what != EndAccount || NZBsTried(j.Attempts) > 0)
+			st.setCount(c)
+			if what == EndAccount && until.After(now) && len(j.holds(now)) == 0 {
+				// It waited for all of them, as for a play to end. That is no round of any.
+				for _, p := range j.NZBs() {
+					if a, said := j.LastOf(p); !said || a.Outcome == attemptHeld {
+						t := st.send(p.offerKey())
+						t.Until, t.Waits = max(t.Until, ms(until)), true
+					}
+				}
+			}
+			return true
+		}
+		// A release that no account took in time is no try, unless one said no to it before.
+		tried := what != EndNoRoom && !(j.waitedOut() && len(st.noes(l.Content, now)) == 0)
+		if !st.noted(l.Content, j, what, until, now) && tried {
 			c := countOf(st.counts, l.Version)
 			c.Misses++
 			st.setCount(c)
@@ -666,7 +866,7 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 			st.send(l.Content).Refused = true
 		case what == EndAccount, what == EndNoRoom:
 			t := st.send(l.Content)
-			t.Until, t.Account = ms(until), true
+			t.Until, t.Account, t.Waits = ms(until), true, what == EndNoRoom
 		case what == EndEpisode:
 			t := st.send(l.Content)
 			if t.KeepsUntil <= ms(now) {
@@ -685,7 +885,7 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 			// Nobody can tell what became of a send. One that is there without
 			// any sent nothing.
 			t := st.send(l.Content)
-			t.Until, t.Account = ms(now.Add(lostFor)), false
+			t.Until, t.Account, t.Waits = ms(now.Add(lostFor)), false, false
 		}
 		return true
 	})
@@ -696,8 +896,89 @@ func (st *seasonState) settle(over map[int64]*Job, now time.Time) {
 	st.sends = slices.DeleteFunc(st.sends, func(t seasonSend) bool {
 		old := t.Refused && refused > maxRefused
 		refused -= store.BoolInt(old)
-		return old || !t.says(now)
+		return old || !t.says(now) && !t.tried() && !t.Saved
 	})
+}
+
+// forget removes what says nothing any more: of a release that the stored list names, that
+// it was tried still does (seasonOffered.old), and that its NZB is saved.
+func (st *seasonState) forget(listed map[string]bool, now time.Time) {
+	st.sends = slices.DeleteFunc(st.sends, func(t seasonSend) bool { return !t.says(now) && !((t.tried() || t.Saved) && listed[t.Content]) })
+}
+
+// round notes that a round said nothing of the NZB, which may be tried again at until. Each
+// lead begins its count of them anew, so the season has its own.
+func (t *seasonSend) round(until, now time.Time) {
+	wait := min(NZBAgain<<min(t.Rounds, 6), 24*time.Hour)
+	if at := now.Add(wait); at.After(until) {
+		until = at
+	}
+	t.Rounds, t.Until, t.Waits = t.Rounds+1, ms(until), true
+}
+
+// settleNZBs notes what the lead's job j says of each NZB that it had. That is of every one
+// it came to, also when it found a good one after them. What an indexer said of itself is
+// for all of its NZBs, and written down for none (heard). A round counts for those alone of
+// which the providers were asked. That an NZB is saved is known by a copy of it, until a job
+// has to ask its indexer for it or cannot use it: then it is gone from the store.
+func (st *seasonState) settleNZBs(l seasonLead, j Job, now time.Time) {
+	what, _ := j.SeasonEnd()
+	for _, p := range j.NZBs() {
+		a, said := j.LastOf(p)
+		if !said && what != EndEpisode { // it did not come to it
+			continue
+		}
+		note := func() *seasonSend {
+			t := st.send(p.offerKey())
+			if t.KeepsUntil <= ms(now) {
+				t.Keeps, t.Episodes, t.Unfit = nil, nil, nil
+			}
+			t.KeepsUntil = ms(now.Add(nothingFor))
+			return t
+		}
+		if a.Indexer != "" || a.Outcome == "refused" || a.nzb() && a.Outcome != NZBWrongFile && a.Outcome != NZBIncomplete {
+			for i := range st.sends {
+				st.sends[i].Saved = st.sends[i].Saved && st.sends[i].Content != p.offerKey()
+			}
+		}
+		switch {
+		case !said, a.Outcome == AttemptUnfit: // the episode's rules leave it out
+			t := note()
+			if t.Unfit == nil {
+				t.Unfit = map[string][]int64{}
+			}
+			t.Unfit[l.Version] = append(t.Unfit[l.Version], j.KeepID)
+		case a.Outcome == NZBWrongFile, a.Outcome == NZBIncomplete: // of this episode's file
+			t := note()
+			noteAbsent(&t.Keeps, &t.Episodes, j.KeepID, j.TitleKey)
+		case a.Outcome == "matched":
+			t := st.send(p.offerKey())
+			t.Saved, t.Rounds, t.Until, t.Waits = true, 0, 0, false
+		case a.Outcome == NZBUnproven:
+			t := st.send(p.offerKey())
+			if t.Saved, t.Rounds, t.Until, t.Waits = true, 0, 0, false; !slices.Contains(t.Unproven, j.TitleKey) {
+				t.Unproven = append(t.Unproven, j.TitleKey)
+			}
+		case a.nzb():
+			st.send(p.offerKey()).Refused = true
+		case a.Outcome == "refused": // the indexer's limits leave Keep nothing on any day
+			t := st.send(p.offerKey())
+			t.Until, t.Waits = ms(now.Add(nothingFor)), false
+		case a.Outcome == attemptHeld && a.Account == UsenetProvider:
+			st.send(p.offerKey()).round(fromMS(a.Until), now)
+		case a.Holds(now) && a.Indexer != "":
+			if j.CreatedAt.Before(st.since) {
+				continue
+			}
+			if st.heard == nil {
+				st.heard = map[string]time.Time{}
+			}
+			st.heard[p.Source] = fromMS(max(a.Until, ms(st.heard[p.Source])))
+		case a.Holds(now):
+			t := st.send(p.offerKey())
+			t.Until, t.Waits = a.Until, true
+		}
+	}
 }
 
 // noes are the accounts that said no to an add of the release not long ago.
@@ -753,14 +1034,17 @@ func (st *seasonState) noted(content string, j Job, what SeasonEnd, until, now t
 // one that missed has a copy, or another misses, the leads before that count no
 // more. Too many of them in a row end the leads for a time. all are the season's titles kept in
 // the version. By their keys: a show that is kept again has other keeps.
-func (c leadCount) after(missing, held, all []int64, now time.Time) leadCount {
+func (c leadCount) after(missing, held, all []int64, tries int, now time.Time) leadCount {
 	in := func(of []int64) func(int64) bool { return func(key int64) bool { return slices.Contains(of, key) } }
 	known := in(c.Known)
 	if slices.ContainsFunc(held, known) || slices.ContainsFunc(missing, func(key int64) bool { return !known(key) }) || c.RestsUntil != 0 && c.RestsUntil <= ms(now) {
 		c.Misses, c.RestsUntil = 0, 0
 	}
-	if c.Misses >= seasonMisses && c.RestsUntil == 0 {
-		c.RestsUntil = ms(now.Add(missesRest))
+	switch enough := c.Misses >= tries; {
+	case !enough:
+		c.RestsUntil = 0 // also when the owner allows more by now
+	case c.RestsUntil == 0:
+		c.RestsUntil = ms(now.Add(seasonRests))
 	}
 	// One that is not missing for the moment, as while its job is at work, stays.
 	c.Known = slices.DeleteFunc(slices.Clone(c.Known), func(key int64) bool { return in(held)(key) || !in(all)(key) || in(missing)(key) })

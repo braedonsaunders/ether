@@ -247,6 +247,7 @@ func TestWhoAsksForBlocks(t *testing.T) {
 		"changeVersions":      "formerCopies",
 		"upgradeTo":           "offerCopies",
 		"offerCopies":         asks,
+		"onTheWay":            "offerCopies",
 		"upgradeEach":         asks,
 		"act":                 "a person presses, and the job searches",
 		"offerFed":            "offerTitle",
@@ -269,9 +270,10 @@ func TestWhoAsksForBlocks(t *testing.T) {
 		"match.publish":       "setChoice",
 		"match.Finder.known":  asks,
 		// These have a title wait for a release.
-		"waits":              asks,
-		"match.followsOther": asks,
-		"match.execute":      "match",
+		"waits":             asks,
+		"match.waitsOrAnew": "match",
+		"match.addsClosed":  "match", // which goes by what it was lent
+		"match.execute":     "match",
 	}
 	does := map[string]bool{"setChoice": true, "bindPage": true, "bindLocked": true, "replaceChoice": true, "bindFound": true, "BindHeld": true, "startSeasonJob": true, "upgradeTo": true,
 		"startUpgrade": true, "offerFed": true, "BeginDispatch": true, "BindSelection": true, "BindJobSelection": true, "ResumeSelection": true, "standUp": true, "Fetch": true, "isFor": true, "OpenAdds": true}

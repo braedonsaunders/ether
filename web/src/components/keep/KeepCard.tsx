@@ -10,6 +10,7 @@ import { ErrorPanel, MutationError } from "../feedback";
 import { settingHref } from "../SettingFocus";
 import { SettingsRow } from "../SettingsRow";
 import { KeepSources } from "./KeepSources";
+import { KeepTries } from "./KeepTries";
 import { KeepVersions } from "./KeepVersions";
 
 /** Where Keep is switched on. */
@@ -104,6 +105,7 @@ export function KeepCard({
       ) : null}
       {on ? <KeepNeeds config={config} /> : null}
       <KeepSources config={config} onSaved={onSaved} />
+      <KeepTries config={config} onSaved={onSaved} />
       <KeepVersions config={config} inUse={inUse} onSaved={onSaved} />
     </SettingsSection>
   );

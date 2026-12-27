@@ -53,8 +53,23 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		}
 	}
 	ctx, missed := core.WithSearchCoverage(context.WithValue(ctx, sourceRequestsKey{}, asked))
+	list := core.ListSearch(ctx) && asked.limit == 0 && c.hosts != nil
+	if list {
+		started := time.Now()
+		err := c.hosts.pacer(c.fewPace()).waitList(ctx)
+		if noteLocalWait(ctx, time.Since(started)); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := c.search(ctx, req)
 	asked.refused(ctx, err, c.now())
+	if asked.charged.Load() > 0 && c.hosts != nil {
+		if p := c.hosts.pacer(c.fewPace()); asked.limit > 0 {
+			p.noteFew()
+		} else if list {
+			p.noteList()
+		}
+	}
 	how, until, kinds := asked.part(rows, err, missed)
 	near := false
 	if err != nil || missed.Incomplete() {
@@ -204,9 +219,10 @@ func countRequest(ctx context.Context, kind string, finish func(bool) error) fun
 // one finds. It reads that first, and never leaves its own in its place.
 const fewKey = "|few"
 
-// listKey sets a request for a list of titles (core.WithListSearch) apart from the same
-// one that is under way for somebody else, empty for none: its share is smaller, so another
-// must not get its refusal. What it found is anybody's.
+// listKey sets a request for a list of titles, or for one that only lists want
+// (core.WithListSearch), apart from the same one that is under way for somebody else, empty
+// for none: its share is smaller, so another must not get its refusal. What it found is
+// anybody's.
 func listKey(ctx context.Context) string {
 	switch {
 	case core.SlowList(ctx):

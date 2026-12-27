@@ -18,25 +18,28 @@ import (
 // lookAtSeason reads all that decides about a season, in one state of the
 // database and without a request. The row comes as it is once the leads that are
 // over are settled; writeSeason keeps that. A show that is not kept, that has left
-// its lists, or that gets nothing by itself, misses nothing.
-func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, takers []string) (st seasonState, f seasonFacts, show showRow, err error) {
+// its lists, or that gets nothing by itself, misses nothing. can is what the household
+// can get.
+func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, can seasonMeans) (st seasonState, f seasonFacts, show showRow, err error) {
 	err = s.snapshot(ctx, func(in *Store) error {
 		if st, err = in.readSeason(ctx, season); err != nil {
 			return err
 		}
-		f = seasonFacts{adds: adds, season: season.season}
+		st.since = can.since
+		f = seasonFacts{adds: can.adds, nzbs: can.nzbs, unread: can.unread, indexers: can.indexers, season: season.season, tries: s.tries()}
 		if f.now, err = in.DatabaseTime(ctx); err != nil {
 			return err
 		}
-		full, err := in.FullAccounts(ctx, takers, f.now)
-		if err != nil {
+		if f.paused, err = in.noRoom(ctx, can, f.now); err != nil {
 			return err
 		}
-		f.paused = NoRoom(takers, full)
+		if can.nobody && f.nzbs {
+			f.paused = f.now.Add(seasonRetry) // a torrent waits for an account to come back, an NZB does not
+		}
 		if err := in.settleLeads(ctx, &st, f.now); err != nil {
 			return err
 		}
-		f.leads, f.sends = st.leads, st.sends
+		f.leads, f.sends, f.heard = st.leads, st.sends, laterOf(can.heard, st.heard)
 		var id int64
 		switch err := in.db.QueryRowContext(ctx, `SELECT id FROM keep_titles WHERE scope='show' AND slot=? AND title_key=?`, AutoSlot, season.show).Scan(&id); {
 		case errors.Is(err, sql.ErrNoRows):
@@ -52,6 +55,7 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, t
 		}
 		f.counts = st.counts
 		if len(f.missing) == 0 {
+			st.forget(nil, f.now)
 			return nil
 		}
 		st.newest = time.Time{}
@@ -74,30 +78,51 @@ func (s *Store) lookAtSeason(ctx context.Context, season seasonKey, adds bool, t
 		for _, e := range f.missing {
 			titles = append(titles, e.TitleKey)
 		}
-		if f.refusals, err = in.Refusals(ctx, titles...); err != nil || !adds {
+		if f.refusals, err = in.Refusals(ctx, titles...); err != nil || !f.adds && !f.nzbs {
 			return err
 		}
-		return in.readOffers(ctx, season, &f)
+		if err := in.readOffers(ctx, season, &f); err != nil {
+			return err
+		}
+		st.forget(f.listed, f.now)
+		f.sends = st.sends
+		return nil
 	})
 	return st, f, show, err
 }
 
-// leadSQL is whether the season's job ? is still at work, or an add of it is
-// open. A job that a person took over is the person's.
-const leadSQL = `SELECT EXISTS(SELECT 1 FROM keep_jobs WHERE id=? AND kind='season' AND status IN ('queued','running','waiting')),EXISTS(SELECT 1 FROM keep_dispatches WHERE job_id=?)`
+// laterOf joins times by name, of each the later one.
+func laterOf(a, b map[string]time.Time) map[string]time.Time {
+	if len(b) == 0 {
+		return a
+	}
+	out := maps.Clone(b)
+	for name, at := range a {
+		out[name] = later(at, out[name])
+	}
+	return out
+}
 
-// leadAtWork reports whether a lead is not over yet.
-func (s *Store) leadAtWork(ctx context.Context, l seasonLead) (bool, error) {
+// leadSQL is whether the season's job ? is still at work, whether it does anything but
+// follow a download, and whether an add of it is open. A job that a person took over is
+// the person's.
+const leadSQL = `SELECT EXISTS(SELECT 1 FROM keep_jobs WHERE id=? AND ` + leadWorksSQL + `),EXISTS(SELECT 1 FROM keep_jobs WHERE id=? AND ` + leadWorksSQL + ` AND outcome<>'downloading'),EXISTS(SELECT 1 FROM keep_dispatches WHERE job_id=?)`
+
+const leadWorksSQL = `kind='season' AND status IN ('queued','running','waiting')`
+
+// leadAtWork reports whether a lead is not over yet, and whether it still waits for an
+// account to take its release.
+func (s *Store) leadAtWork(ctx context.Context, l seasonLead) (on, waits bool, err error) {
 	var active, adding bool
-	err := s.db.QueryRowContext(ctx, leadSQL, l.Job, l.Job).Scan(&active, &adding)
-	return active || adding, err
+	err = s.db.QueryRowContext(ctx, leadSQL, l.Job, l.Job, l.Job).Scan(&active, &waits, &adding)
+	return active || adding, waits, err
 }
 
 // settleLeads is settle with the leads' jobs as they are now.
 func (s *Store) settleLeads(ctx context.Context, st *seasonState, now time.Time) error {
 	over := map[int64]*Job{}
 	for _, l := range st.leads {
-		if on, err := s.leadAtWork(ctx, l); err != nil {
+		if on, _, err := s.leadAtWork(ctx, l); err != nil {
 			return err
 		} else if on {
 			continue
@@ -123,7 +148,7 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 		// A further version that nothing is kept in any more leaves nothing.
 		st.counts = slices.DeleteFunc(st.counts, func(c leadCount) bool { _, kept := all[c.Version]; return !kept })
 		for _, v := range slices.Sorted(maps.Keys(all)) {
-			st.setCount(countOf(st.counts, v).after(missing[v], held[v], all[v], f.now))
+			st.setCount(countOf(st.counts, v).after(missing[v], held[v], all[v], f.tries, f.now))
 		}
 	}()
 	by := showReason(show.id)
@@ -197,8 +222,8 @@ func (s *Store) readMissing(ctx context.Context, st *seasonState, show showRow, 
 		} else if out.Before(kept.Add(showLookEvery)) {
 			out = kept
 		}
-		has, known := s.seasonSources(vacant[id].Profile)
-		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], version: m.version, number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key), unserved: known && !has, off: off[id]})
+		has, known := s.servedBy(vacant[id].KeepAsker, f.adds, f.nzbs)
+		f.missing = append(f.missing, missingEpisode{Vacancy: vacant[id], number: m.episode, wait: SeasonWait{Out: out, Kept: kept}, pinned: slices.Contains(pins, m.key), unserved: known && !has, off: off[id]})
 		missing[m.version] = append(missing[m.version], int64(m.key))
 	}
 	return nil
@@ -314,9 +339,15 @@ func offersStill(listed int64, now time.Time) bool {
 	return age >= 0 && age < listFor
 }
 
+// nzb is the NZB r as an episode's list has it, for a season's job.
+func (r seasonRelease) nzb(row seasonRow, c seasonChoice, episode string) Pick {
+	return Pick{Version: 1, Protocol: UsenetProtocol, Source: r.Indexer, Release: row.Release, Target: c.Target, Name: cmp.Or(r.Raw, r.Name), Size: r.Size, Private: r.Private,
+		Episode: episode, Language: r.Language, Audio: r.Audio, GUID: r.GUID, Link: r.Link}
+}
+
 // readOffers gives each missing episode the releases of its list from the
-// season's last search that can still be got (listFor). A list made for another
-// state of its keep, or for another episode, is none.
+// season's last search. A list made for another state of its keep, or for another
+// episode, is none.
 func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts) error {
 	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
 		return err
@@ -338,11 +369,13 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 		return nil // as good as none: the next search makes another
 	}
 	// What it says of a torrent counts for the same one of the feeds as well.
-	f.private, f.onAccount = map[string]bool{}, map[string]bool{}
+	f.private, f.onAccount, f.listed = map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, r := range found.Releases {
 		if r.Protocol == UsenetProtocol {
+			f.listed[Pick{Protocol: UsenetProtocol, Source: r.Indexer, GUID: r.GUID}.offerKey()] = true
 			continue
 		}
+		f.listed[r.Content] = true
 		f.private[r.Content] = f.private[r.Content] || r.Private
 		f.onAccount[r.Content] = f.onAccount[r.Content] || fresh(r.Listed) && r.Held == HeldYes
 	}
@@ -375,17 +408,17 @@ func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts
 			row := list.Eligible[c.Row]
 			r := found.Releases[row.Row]
 			if r.Protocol == UsenetProtocol {
-				continue // the season's turn adds torrents; an episode's own job takes NZBs
+				if p := r.nzb(row, c, list.Episode); f.nzbs && p.GUID != "" && p.Link != "" {
+					e.offers = append(e.offers, seasonOffered{step: cmp.Or(row.Step, math.MinInt), pack: SeveralEpisodes(p.Name), onAccount: fresh(list.Listed) && r.Held == HeldYes, old: !fresh(list.Listed), pick: p})
+				}
+				continue
 			}
 			if r.Pack.lacks(e.number) {
 				e.lack(r.Content)
 				continue
 			}
-			if !fresh(list.Listed) {
-				continue
-			}
 			// No step is 0 any more: lists from before have it for what the profile does not order.
-			o := seasonOffered{step: cmp.Or(row.Step, math.MinInt), pack: r.Pack != nil, onAccount: r.Held == HeldYes, pick: Pick{Version: 1, Source: r.Indexer, Release: row.Release,
+			o := seasonOffered{step: cmp.Or(row.Step, math.MinInt), pack: r.Pack != nil, onAccount: fresh(list.Listed) && r.Held == HeldYes, old: !fresh(list.Listed), pick: Pick{Version: 1, Source: r.Indexer, Release: row.Release,
 				Content: r.Content, Target: c.Target, Name: r.Name, Size: r.Size, Private: r.Private, Episode: list.Episode, Language: r.Language}}
 			if r.Raw != "" {
 				o.pick.Name = r.Raw

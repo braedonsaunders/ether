@@ -43,8 +43,8 @@ func TestDecide(t *testing.T) {
 				q.others = time.Time{}
 			}
 			over := others < 0
-			for kind := range 4 {
-				q.picked, q.season, q.spent = kind == 1, kind == 2, kind == 3
+			for kind := range 3 {
+				q.picked, q.season = kind == 1, kind == 2
 				if q.picked && has(keptOut, unfinished) {
 					continue // it passes what other jobs met, or does not ask there again
 				}
@@ -74,34 +74,38 @@ func TestDecide(t *testing.T) {
 				if q.season && answered && !full && v.fate != rests {
 					t.Errorf("%s: the season holds its place", name)
 				}
-				if q.spent && answered && has(cannot...) && !over && others > 0 && timed && v.until.After(q.others) {
-					t.Errorf("%s: more than six hours", name)
-				}
 			}
 		}
 	}
 
 	// Whose turn it is, by the order: a free one first, and before any answer the first
-	// that is paused or has room soon.
+	// that is paused for a moment or has room soon.
+	const moment, hour = 10 * time.Minute, time.Hour
+	at := func(is stand, in time.Duration) accountStand { return accountStand{is: is, until: now.Add(in)} }
+	free, no := accountStand{is: isFree}, accountStand{is: saidNoToIt}
 	for _, tc := range []struct {
-		of       []stand
+		of       []accountStand
 		answered bool // another release of the job
 		want     int
 	}{
-		{[]stand{isPaused, isFree, isFree}, false, 0},
-		{[]stand{isPaused, isFree, isFree}, true, 1},
-		{[]stand{refusesIt, roomSoon, isFree}, false, 1},
-		{[]stand{isFree, isPaused, isFree}, false, 0},
-		{[]stand{isPaused, saidNoToIt, isFree}, false, 2},
-		{[]stand{roomSoon, hasIt, isFree}, false, 2},
-		{[]stand{isPaused, isFull, isFull}, true, -1},
-		{[]stand{isFull, isUnread, keptOut}, false, -1},
+		{[]accountStand{at(isPaused, moment), free, free}, false, 0},
+		{[]accountStand{at(isPaused, waitedFor), free}, false, 0},
+		{[]accountStand{at(isPaused, waitedFor+time.Second), free}, false, 1},
+		{[]accountStand{at(isPaused, hour), free, free}, false, 1},
+		{[]accountStand{at(isPaused, hour), at(isPaused, moment), free}, false, 1},
+		{[]accountStand{at(isPaused, hour), at(roomSoon, moment), free}, false, 1},
+		{[]accountStand{at(isPaused, hour)}, false, 0},
+		{[]accountStand{at(isFull, hour), at(isPaused, 2*hour), at(isPaused, hour)}, false, 0},
+		{[]accountStand{at(isFull, 2*hour), at(isPaused, 2*hour), at(isPaused, hour)}, false, 2},
+		{[]accountStand{at(isPaused, moment), free, free}, true, 1},
+		{[]accountStand{{is: refusesIt}, at(roomSoon, moment), free}, false, 1},
+		{[]accountStand{free, at(isPaused, moment), free}, false, 0},
+		{[]accountStand{at(isPaused, moment), no, free}, false, 2},
+		{[]accountStand{at(roomSoon, moment), {is: hasIt}, free}, false, 2},
+		{[]accountStand{at(isPaused, moment), at(isFull, hour), at(isFull, hour)}, true, -1},
+		{[]accountStand{at(isFull, hour), {is: isUnread}, {is: keptOut}}, false, -1},
 	} {
-		var of []accountStand
-		for _, is := range tc.of {
-			of = append(of, accountStand{is: is})
-		}
-		if got := whoseTurn(of, tc.answered); got != tc.want {
+		if got := whoseTurn(tc.of, tc.answered, now); got != tc.want {
 			t.Errorf("%v, answered %t: %d, want %d", tc.of, tc.answered, got, tc.want)
 		}
 	}

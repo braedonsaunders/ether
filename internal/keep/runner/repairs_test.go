@@ -116,10 +116,10 @@ func (w *repairWorld) begin(shows int) {
 					}
 					return &core.Title{Key: k, Type: core.TypeEpisode, Title: "Show", Season: 1, Episode: k.Episode()}, nil
 				},
-				Search: func(ctx context.Context, title *core.Title, profile string) ([]core.Release, error) {
+				Search: func(ctx context.Context, title *core.Title, as core.KeepAsker) ([]core.Release, error) {
 					w.searches++
 					if w.rules != nil {
-						return w.rules.SearchForKeep(ctx, title, profile)
+						return w.rules.SearchForKeep(ctx, title, as)
 					}
 					found := []core.Release{{ID: "r", IndexerID: "idx", Name: "Show.S01.1080p", Size: 4_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: showHash(title.Key)}}
 					for i, hash := range w.others {
@@ -127,7 +127,7 @@ func (w *repairWorld) begin(shows int) {
 					}
 					return slices.DeleteFunc(found, func(r core.Release) bool { return r.InfoHash == w.refused }), nil
 				},
-				Inventories: svc.KeepInventories, Add: svc.AcquireForKeep, ResumeSelection: svc.ResumeKeepSelection,
+				Inventories: svc.KeepInventories, Add: svc.AcquireForKeep, AddIn: svc.KeepAddIn, ResumeSelection: svc.ResumeKeepSelection,
 				Claim: svc.ReadKeepClaim, RemovalStarted: svc.KeepAdoptionRemovalStarted,
 			}.LeaderPass,
 			Reconcile: &runner.Reconcile{Credentials: svc.KeepCredentials, Observe: svc.ObserveKeepAccount, RemovalStarted: svc.KeepAdoptionRemovalStarted,
@@ -135,12 +135,15 @@ func (w *repairWorld) begin(shows int) {
 		w.turn = runner.Term(w.r, "node")
 	}
 	w.start()
-	w.turns(time.Hour)
+	kept := `SELECT COUNT(*) FROM keep_jobs WHERE status='done'`
+	for i := 0; i < 12 && (i == 0 || w.count(kept) < 2*shows); i++ {
+		w.turns(time.Hour) // one add in a turn, at the account's pace
+	}
 	adds := shows
 	if w.films {
 		adds = 2 * shows
 	}
-	if w.count(`SELECT COUNT(*) FROM keep_jobs WHERE status='done'`) != 2*shows || w.a.seen["add"] != adds {
+	if w.count(kept) != 2*shows || w.a.seen["add"] != adds {
 		t.Fatalf("not kept: %v; %s", w.a.seen, w.left())
 	}
 	w.searches = 0

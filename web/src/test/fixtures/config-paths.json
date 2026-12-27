@@ -134,6 +134,7 @@
   "indexers",
   "keep",
   "keep.enabled",
+  "keep.tries",
   "keep.versions",
   "liveTV",
   "liveTV.breakScanAllowLarge",

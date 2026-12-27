@@ -117,6 +117,7 @@ type Service struct {
 	log            *slog.Logger
 	db             *sql.DB
 	now            func() time.Time
+	clocked        bool // a test gave now; else what servers share goes by the database's clock
 
 	mu      sync.RWMutex
 	cfg     config.Debrid
@@ -407,7 +408,8 @@ func NewService(cfg config.Debrid, opts Options) *Service {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	if opts.Now == nil {
+	clocked := opts.Now != nil
+	if !clocked {
 		opts.Now = time.Now
 	}
 	if opts.NewProvider == nil {
@@ -425,7 +427,7 @@ func NewService(cfg config.Debrid, opts Options) *Service {
 	if opts.ProviderOptions.Now == nil {
 		opts.ProviderOptions.Now = opts.Now
 	}
-	s := &Service{opts: opts, log: opts.Logger, db: opts.DB, now: opts.Now, known: map[string]knownState{}, payloadMeta: map[string]CachedFileMeta{}}
+	s := &Service{opts: opts, log: opts.Logger, db: opts.DB, now: opts.Now, clocked: clocked, known: map[string]knownState{}, payloadMeta: map[string]CachedFileMeta{}}
 	s.opts.ProviderOptions.paces = &accountPaces{onPause: s.publishAccountPause, onRecovered: s.publishAccountRecovered, onThrottleImpact: s.publishAccountThrottleImpact, onAddPause: s.notifyChange, share: s.slotsFor, answers: &answerStore{
 		db:         opts.DB,
 		queueFiles: func(fill answerFileWrite) { s.verdictWriter.enqueueAnswerFiles(s, fill) },
@@ -476,6 +478,7 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 			if e.config() != pc {
 				e.keepLogin = time.Time{}
 			}
+			e.keepKnown().asksAgain()
 			e.cfg.Store(&pc)
 			e.mu.Unlock()
 			if e.api != nil {
@@ -1226,30 +1229,32 @@ func (s *Service) markedFirst(ctx context.Context, entries []*entry, rel core.Re
 	return ordered, torrents, marked
 }
 
+// hintsCached reports whether somebody says that e holds rel cached: the source that
+// listed it, or a hint that still counts (ApplyHints).
+func (s *Service) hintsCached(e *entry, rel core.Release) bool {
+	e.mu.Lock() // UpdateConfig replaces cfg under it
+	id, kind := e.config().ID, e.config().Kind
+	e.mu.Unlock()
+	if slices.Contains(rel.DebridCached, kind) {
+		return true
+	}
+	hash := strings.ToLower(rel.InfoHash)
+	if hash == "" {
+		return false
+	}
+	s.knownMu.Lock()
+	k, ok := s.known[knownKey(id, hash)]
+	s.knownMu.Unlock()
+	return ok && k.hint && k.cached && s.now().Before(k.until)
+}
+
 func (s *Service) orderMarkedAccounts(ctx context.Context, entries []*entry, rel core.Release, torrents map[*entry]string) ([]*entry, map[*entry]bool) {
 	var marked map[*entry]bool
-	hash := strings.ToLower(rel.InfoHash)
-	now := s.now()
-	hinted := func(e *entry) bool {
-		e.mu.Lock() // UpdateConfig replaces cfg under it
-		id, kind := e.config().ID, e.config().Kind
-		e.mu.Unlock()
-		if slices.Contains(rel.DebridCached, kind) {
-			return true
-		}
-		if hash == "" {
-			return false
-		}
-		s.knownMu.Lock()
-		k, ok := s.known[knownKey(id, hash)]
-		s.knownMu.Unlock()
-		return ok && k.hint && k.cached && now.Before(k.until)
-	}
 	var holding, hintedFirst, rest []*entry
 	for _, e := range entries {
 		if torrents[e] != "" {
 			holding = append(holding, e)
-		} else if hinted(e) && !s.knownUncachedForRelease(ctx, e, rel) {
+		} else if s.hintsCached(e, rel) && !s.knownUncachedForRelease(ctx, e, rel) {
 			hintedFirst = append(hintedFirst, e)
 			if marked == nil {
 				marked = map[*entry]bool{}
@@ -2870,6 +2875,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	req := AcquireRequest{mediaEngine: mediaEngine, mediaAccount: e.config().ID, provider: e.p, InfoHash: hash, Magnet: base.Magnet, torrentData: base.torrentData, TorrentID: torrentID, Choose: timedChoose, CachedOnly: cachedOnly,
 		RemoveUncached: cfg.RemoveUncached, Private: base.Private, AllowCompressedZip: base.Target != nil && base.Target.AllowNonVideo, MayRemove: s.mayRemove(e.config().ID)}
 	if t := keepTicketOf(ctx); t != nil {
+		req.RemoveUncached = req.RemoveUncached && !t.stays
 		// One answer for the check before a send and the clean-up after it.
 		t.removes = func() bool { return req.enabledNow(s) }
 	}

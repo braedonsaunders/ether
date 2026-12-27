@@ -41,9 +41,8 @@ func TestKeepGatesAskForTheirSteps(t *testing.T) {
 	}{
 		{"searches of many titles", (*App).keptWalksKnown, []string{"keep_walks", "keep_walk_titles"}},
 		{"refused copies", (*App).keptRefusalsKnown, []string{"keep_bindings.chosen_hold", "keep_bindings.chosen_at"}},
-		// No job writes these reserved columns yet.
-		{"", nil, []string{"keep_jobs.wait_need", "keep_jobs.wait_skip", "keep_jobs.others_until"}},
-		{"versions", (*App).keptVersionsKnown, []string{"keep_seasons.version_counts"}},
+		{"tries", (*App).keptTriesKnown, []string{"keep_jobs.wait_need", "keep_jobs.wait_skip"}},
+		{"versions", (*App).keptVersionsKnown, []string{"keep_seasons.version_counts", "keep_jobs.others_until"}},
 		// An older server leaves the time alone, and that counts only where two choices become one.
 		{"", nil, []string{"keep_show_choices.said_at"}},
 	} {
@@ -71,6 +70,16 @@ func TestKeepGatesAskForTheirSteps(t *testing.T) {
 	for column, step := range added {
 		if !seen[column] {
 			t.Errorf("nothing is said of %s of step %d", column, step)
+		}
+	}
+	// What changes no table asks for the step it came with.
+	for name, step := range map[string]int{"NZBs of seasons": keep.SeasonNZBStep, "sources of a version": keep.VersionSourcesStep} {
+		known := map[string]func(*App, context.Context) (bool, error){"NZBs of seasons": (*App).seasonNZBsKnown, "sources of a version": (*App).versionSourcesKnown}[name]
+		for _, at := range []int{step - 1, step} {
+			a := &App{cluster: someNodes{nodes: []cluster.Node{{Live: true, Migrations: map[string]int{"keep": at}}}}}
+			if ok, err := known(a, t.Context()); err != nil || ok != (at == step) || step <= keep.CleanupStep || step > last {
+				t.Errorf("%s beside step %d: %v, %v", name, at, ok, err)
+			}
 		}
 	}
 }

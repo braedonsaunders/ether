@@ -311,7 +311,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		hash = it.Hash
 		usableState := func(s ObservedState) bool { return !s.Failed() && s != ObservedUnknown }
 		i := seen[key]
-		if i == 0 && len(seen) >= rdListMaxRows {
+		if i == 0 && len(seen) >= keepListMaxRows {
 			// The row bound counts distinct ids: an id already read never
 			// meets it.
 			partial = worseListErr(partial, errListOpen)

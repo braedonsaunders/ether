@@ -139,8 +139,9 @@ server works off by itself, one at a time, and it goes on after a restart. Each 
 the Search that `POST /ether/api/kept/{key}/search` begins, except that a copy that is
 what its profile upgrades to is passed over. A show is searched by its seasons, one search for all
 episodes of one, also for better copies of them. That needs a show that has releases
-added by itself and a source of torrents; otherwise, and for specials and shows that go
-by date, the episodes that are out go one by one.
+added by itself and a source that can have something for a season: torrents, or NZBs where a
+Usenet provider is set up and every server knows them for seasons. Otherwise, and for specials and
+shows that go by date, the episodes that are out go one by one.
 
 The films and episodes come first, then the seasons. A title for which no source can be
 asked waits, and the others go on. Where only Keep's share of a source's day is spent, or
@@ -201,7 +202,8 @@ their turn ended), `waiting` (how many of `left` wait for a source or for a mome
 
 The reasons in `passed` are `target` (the copy is what the profile upgrades to),
 `upgrades_off` (the profile replaces no copy), `picked` (a person or a pin chose the
-release), `busy` (it is being worked on), `not_wanted` (it is not kept any more, not out
+release), `busy` (it is being worked on), `waits` (it was not searched for: it waits for an
+account, and is searched for once it is its turn there), `not_wanted` (it is not kept any more, not out
 yet, or lost the copy that a better one was for), `unknown` (it cannot be said what would be
 better, or what it is), `account_frozen` (its account
 reported too much missing at once), `searched` (a person searched its season
@@ -226,7 +228,7 @@ those that only followed lists want.
 No other source is asked, and it is no search of the title: when Keep looks for it next stays
 as it is. What the indexer has is offered to the title's job, up to ten torrents and ten NZBs,
 or to the turn of a season as what a feed brings. An episode that only its show keeps gets
-torrents alone, and only if its show has releases added by itself. The others are left out.
+something only if its show has releases added by itself. The others are left out.
 
 The list rests while the indexer is switched off, and ends when it is removed, which holds for
 the source of a plugin too. While its day is used up the list waits for the next, however
@@ -235,8 +237,7 @@ hours later, and ends after a week without an answer. Pressing again adds what m
 by then.
 
 Only titles that something can come for from there are searched for: with an indexer that has
-only NZBs no season, with one that has only anime no other title, and none if nothing on this
-server takes what it has. The preview counts the others under `no_source`.
+only anime no other title, and none if nothing on this server takes what it has. The preview counts the others under `no_source`.
 
 The preview takes `source` too, or `indexer` with the settings of one that is not saved yet, as
 `PUT /ether/api/config/indexers` has them. Its key is not needed. `sources` has that indexer alone, if
@@ -268,11 +269,12 @@ copy of its own. They are in the settings, `keep.versions`, beside `household`:
 | `name` | What the household calls it, up to 64 characters, each name once |
 | `profile` | A quality profile. The version follows it when it is renamed or removed |
 | `for` | Which new titles get it: `movie`, `show`, `none`, or empty for movies and shows. An episode that is kept without its show counts as a show |
+| `sources` | Where its copies [may come from](#where-releases-may-come-from), within what its profile allows. Absent: as those of `household`. Empty (`{}`): as its profile, whatever `household` has |
 
-`household` has the profile of each title and only a `name` and `sources`; a further version
-has no `sources`, and those of `household` go for it too. Only the server gives an `id`: one
-that it does not know is refused. While a server of the cluster is too old for further
-versions none can be added. A save without a version that titles are kept in answers HTTP 409
+`household` has the profile of each title and only a `name` and `sources`. Only the server
+gives an `id`: one that it does not know is refused. While a server of the cluster is too old
+for further versions none can be added, and while one is too old for their `sources` none can
+be chosen; what is saved already stays, and everything else can be saved. A save without a version that titles are kept in answers HTTP 409
 with code `version_in_use` and the numbers in `versions`, and saves nothing: take it from them
 first. A server that does not run Keep changes no further version.
 
@@ -364,7 +366,8 @@ can each have `sources`:
 | `indexers` | the IDs of the indexers that may serve, a plugin source as `plugin:<id>`; absent or empty for all |
 
 A profile's `sources` hold for everything that uses it, playing included. Those of
-kept copies hold for Keep alone and only narrow what the profile allows:
+kept copies hold for Keep alone and only narrow what the profile allows. A further version
+without `sources` goes by those of `household`:
 
 ```json
 { "versions": [{ "id": "household", "sources": { "from": "debrid", "indexers": ["my-indexer"] } }] }
@@ -382,6 +385,13 @@ add-on is asked only if it declares a Usenet source or `indexers` names it, and
 torrents that it lists are dropped. The ID of an indexer that was deleted allows
 nobody. Copies that are there already stay and play.
 
+A title in several versions is still one search: it asks once whoever may serve one of the
+versions that are to be searched for, and each version takes only what its own sources list.
+A version that only waits then widens no search. What another version of the title has already
+can serve too, whichever indexer it came from, if its kind (debrid or Usenet) fits. Other
+`sources` start no search by themselves: only a version that had nobody to ask is looked at
+again, at Keep's own pace.
+
 Keep adds torrents to Real-Debrid, TorBox, AllDebrid and Offcloud accounts, on a server
 that is no cluster. Where downloads of uncached torrents are off it brings only what an
 account has cached already. Real-Debrid and AllDebrid tell that only once a torrent is
@@ -389,9 +399,18 @@ added, so Keep adds there only while uncached torrents are removed again
 (**Remove uncached torrents**). Offcloud is asked before each add; a torrent that leaves
 its cache in between is downloaded, shown as one, and stays. A torrent that is too large
 for one account goes to the next. The first is not asked for it again for a week, nor in
-the same search for one that is as large or larger. A title that has used its ten adds
-waits for an account that is left out so only for what it has sent already, and only
-until that ends.
+the same search for one that is as large or larger.
+
+`keep.tries` (1 to 50, 10 while it is 0 or missing) is how many releases a title's job
+tries before it stops, over all accounts together. Each add that was sent is a try,
+whatever the account said of the release, and so is each NZB that was downloaded and is
+no good. An answer about the account itself, that it has no room or too many downloads,
+is none: that account is asked again half an hour later, with whichever title is next,
+or once a download of Keep's there is over. A title that has used its tries ends as
+`failed` with the outcome `exhausted`, and somebody searches for it or picks a release.
+With a higher number each title that stopped so goes on by itself, behind what people
+wait for, without what it has tried; one that was changed since begins anew. A lower
+number takes nothing back. The search for a better copy has a number of its own.
 
 | Request | Result |
 | --- | --- |
@@ -632,7 +651,9 @@ while a better copy is looked for: after a Search until that is over, also while
 waits, or while an add that the feeds led to is open. While Keep is off it is not there. It is left out when the title is not stored. The lists do not have
 it. `pinned` is
 true when the title has a strict pin; a fallback pin does not count.
-`working` is true while its job is queued or running. `found` is true while
+`working` is true while its job is queued or running. `follows` is true while it waits
+for a release that is on its way for another version of the title: a Search is taken then,
+and does not wait for that. `found` is true while
 the job waits after its add of a found release did not reach an account,
 for example because the account was full or adds were paced; that is not
 the same as `not-held/no-release` (a search found nothing). `noSources` is true
@@ -677,12 +698,11 @@ title or for all, chooses nothing until the block is lifted. Such a loss counts 
 `times`. The title is then
 `not-held/looking-another`, or says what its own job waits for, and `waits` is
 `another`, with `nextAt` when that job goes on or the loss is looked at again. A job
-that made its ten adds in vain is followed by the next a week later; until then the
+that used its tries in vain is followed by the next a week later; until then the
 title warns `nothing-added`. For the episodes of a show the season gets the release. Where
 there are Usenet providers too, an episode that the season's search did not bring has a
-job of its own then, and at once where no account takes adds. `waits` says why nothing begins now. It has its time: `its-turn` (ten
-releases in six hours for one account, for all Usenet providers together, or for all refused copies together), `once-a-day` (it had its try for the day)
-or `account-wait` (the account has no room, cannot be read or named a time). `frozen`
+job of its own then, and at once where no account takes adds. `waits` says why nothing begins now. It has
+its time: `once-a-day` (it had its try for the day) or `account-wait` (the account has no room, cannot be read or named a time). `frozen`
 (the account, see `frozen` above) and `adds-off` (it takes no adds) have the time of
 the next look. For these three the title waits for its own account for a day after the
 loss. Then it gets another release if another account can take one, except a picked or
@@ -753,9 +773,9 @@ configured provider ID), `name` when the owner named the account, `service`,
 `origin` (`matched`, `added` or `served`), `status` (`present`, `cached`,
 `pending` or `failed`) and `seenAt`. A Usenet copy is on no account and has no `account`. A title
 whose job is active also gets `job` with `status`, `outcome`, `reason`,
-`tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
-`updatedAt`, where known, and `sourceMissing: true` while it waits to look once
-more, at `nextAt`, for a source that its last search went without, or because the
+`tried`, `adds` (the tries used: adds sent, and NZBs downloaded that are no good),
+`coverage`, `selectionStop`, `waitingSince` and `updatedAt`, where known, and
+`sourceMissing: true` while it waits to look once more, at `nextAt`, for a source that its last search went without, or because the
 catalogue could not say which film the releases are of. A job whose title's number is another episode's now,
 or in the catalogue no more, has the outcome `waiting` and no reason; it looks
 again some hours later, and at once when the title has moved to its episode.
@@ -932,8 +952,7 @@ is, and gives way to any real release. It never goes back to a release it let go
 way. Of the search the title shows only `searching` in its `upgrade`: it stays
 `ready`, without a `job`, a warning or an alert, whatever comes of it, the `batch` that
 Search returned is not among the `batches`, and Retry answers `not_eligible`. Its `history`
-says how it went. It waits for no account to have room, and ends after a day at the
-latest. If the copy is lost meanwhile, that comes first. The copy that was replaced stays
+says how it went. It ends after a day, or later if it waits for another version (below). If the copy is lost meanwhile, that comes first. The copy that was replaced stays
 on its account. Search answers HTTP 409 and changes nothing with these codes:
 
 | Code | The title |
@@ -945,21 +964,36 @@ on its account. Search answers HTTP 409 and changes nothing with these codes:
 | `account_frozen` | has its copy on an account that is frozen |
 | `older_server` | cannot be upgraded while a server of the cluster runs an older version |
 
+Search for a title in several versions is for all of them, with one round of questions: a
+version that misses its copy is searched for, and each other one looks for a better copy, by
+its own profile and copy. What keeps one version from it (the codes above, `picked`,
+`busy`) keeps no other from it, and is the answer only if nothing began for any: that of
+the first version that misses its copy, or else of the first. A release that is the best for
+two versions is added once: the other one waits for that, for three days at most, looks at
+the file by its own profile, and goes on to its next choice if it is not there by then.
+An add of the same torrent for another title, such as a pack, counts toward those three days.
+
+While the best release for a better copy cannot be had, because an account is full or paused
+or cannot be read, nothing lesser is taken for the first 20 hours. After that the best one
+that can be had is taken, and after a day the search is over, or once it has waited those
+three days for another version. A title that gets another profile, also because the one it had
+was removed, is searched for anew if it misses its copy; a search for a better one is over.
+
 What the feeds bring does the same without anybody's Search, and without a search of the
 indexers: of the rows of a feed those are taken that are better than the copy by their
 name, best first. That is for a title that somebody keeps by itself, and for an episode of
-a show whose policy has `auto` and `feeds`. One such upgrade is at work at a time and at
-most 20 begin in 24 hours. These are upgrades, not adds: each makes at most three adds or
-checks. They come after everything else that Keep has to do, and none begins while a title
-waits for an account to have room. A release that such an upgrade tried in vain is not
+a show whose policy has `auto` and `feeds`. They follow each other: the next one begins once
+an account has taken the release of the one before, or that waits for something or is over. These are upgrades, not
+adds: each makes at most three adds or checks. They come after everything else that Keep has
+to do, and none begins while every account is full. A release that such an upgrade tried in vain is not
 tried again by itself for that title; Search is not bound by that. While an add of one is
 open, Search and a pick for the title answer HTTP 409 with code `busy`, and no other such
-upgrade begins. A row whose name has no season, and any row of an anime, is tried for the
-newest 50 episodes alone.
+upgrade of the title begins. A row whose name has no season, and any row of an anime, is tried
+for the newest 50 episodes, and for an older one if it has that one's number or none.
 
 When an episode gets a season pack, the other episodes of the show that have a copy get
 their own files of it where these are better, if the policy has `auto`. Nothing is added
-for that, and it is not one of the 20.
+for that.
 
 ### Keep a show
 
@@ -1128,20 +1162,21 @@ count) and:
 
 | `state` of a season | Meaning |
 | --- | --- |
-| `adding` | A release is being added |
+| `adding` | A release is being added, or an NZB is saved and checked |
 | `queued` | It is its turn soon |
 | `due` | It is searched again at `until` |
 | `person` | Somebody searched the season just now and may pick a release first |
 | `held` | A torrent that is held may have the episodes and could not be read |
-| `account` | No account takes what was found, or ten releases that another account said no to wait for a full one to have room |
-| `source` | No source can be asked. Without `until` its quality profile has none that can have torrents, or none knows the show. One that is added, or that the profile may use from then on, starts it again |
+| `account` | No account takes what was found, or as many releases as a title has tries, which another account said no to, wait for a full one to have room. NZBs do not wait for that. An account that cannot be read holds them back for an hour, for it can have the episodes |
+| `indexer` | An indexer hands out what was found only at `until`: its share of the day for Keep is used up, or it said when to come back |
+| `source` | No source can be asked, or nothing was found and one of them could not be asked yet, because its pace, its share of the day or a pause held it back; `until` is when the first can be. Such a search does not count. Without `until` its quality profile has none that can have torrents, or none knows the show. One that is added, or that the profile may use from then on, starts it again |
 | `release` | It was searched often enough and nothing was found. A search that went without a source and found nothing is repeated once. A new episode or an edit of the show starts it again, and a release that the feeds bring is taken; a source that is added does not |
 | `sends` | Ten jobs in a row ended without a copy, also those that added nothing. What several accounts say no to one after the other counts once. It goes on at `until`, or once there is a new episode, a copy or an edit of the show |
 | `pin` | Pins choose the releases of the episodes that are missing |
 | `no-search` | It cannot be searched as a season: specials, or a show that goes by date |
 | `retry` | It could not be read just now |
 | `elsewhere` | The episodes without a copy are not looked for as a season: somebody searches or picked for them, their copy was lost, or they got another number |
-| `adds-off` | Nothing may be added to an account |
+| `adds-off` | Nothing may be added to an account, and no Usenet provider is set up |
 | `off` | The show adds nothing by itself, or it is on none of its lists any more and only what it holds stays |
 
 A copy on an account that belongs to no kept title is not told: only reading
@@ -1356,7 +1391,7 @@ A pick replaces a waiting job or follows a finished one, in a batch of its
 own, and revokes every token of both lists: another manager's older list can
 no longer pick. The rows stay readable. The job then looks only for that
 release. If the release is already on an account it is bound without an
-add. Otherwise it is added (one job, at most ten sends) where adds are on;
+add. Otherwise it is added (one job, `keep.tries` sends at most) where adds are on;
 where they are off the pick waits, kept, with outcome `adds-off`. Temporary
 errors wait on the same release. One that an account refuses or has not cached
 is offered to the next account that takes adds. The pick fails, and never moves
@@ -1433,10 +1468,11 @@ Instead of being kept a watchlist can ask: what is added to it becomes a
 [request](#requests) of that viewer, which waits for a yes. A watchlist does one of the two:
 `{"source":"watchlist:7","asks":true}` switches a kept one off, and keeping it ends the
 asking. What was on the watchlist when that began is not asked for, nor is a title that is
-kept already or that the viewer may not see. At most ten of a viewer's requests are open; the
+kept already or that the viewer may not see. At most 50 of a viewer's requests are open; the
 rest waits, the oldest first. A title that is taken off the watchlist before its answer is
-asked for no more once it was missing from three new readings of the watchlist over 72 hours;
-until then its request stays. While a viewer is switched off, their watchlist is not read and
+asked for no more: at the next reading if the watchlist is only in Ether, and once it was missing
+from three new readings over 72 hours if it also comes from an account elsewhere; until then its
+request stays. While a viewer is switched off, their watchlist is not read and
 asks for nothing; it goes on where it was once they are back. `"asks":false` ends the asking,
 also while Keep is off. What was asked by then stays to be answered, however the asking ends.
 When the watchlist keeps instead, a title that it begins to keep is approved for that viewer,
@@ -1448,10 +1484,10 @@ A preview has `titles` (on the list), `counts` (of them that the choice counts),
 `waiting` (not out yet, without a date or only in cinemas), and `shows` with `counts` and `kept`. For the shows that
 are not kept yet it adds up `seasons` and `episodes` to search for, `upcoming` and
 `episodesUnknown`; `unknown` shows have nothing stored, and `uncounted` are beyond the
-first 300. `days` is how long the searches for the seasons take at the least; what the feeds
-bring of one is taken without waiting for its search. `versions` has the
-[further versions](#several-versions-of-kept-titles) that these titles are kept in, each with
-its `name` and the new titles it is `for`, left out if there are none. Nothing is searched for here, so nothing tells what will be found.
+first 300. `versions` has the [further versions](#several-versions-of-kept-titles) that these
+titles are kept in, each with its `name` and the new titles it is `for`, left out if there are
+none. Nothing is searched for here, so nothing tells what will be found, nor how long
+it takes: that goes by what the sources and the accounts take in a day.
 
 `GET /ether/api/kept-lists` answers
 
@@ -1474,7 +1510,7 @@ its `name` and the new titles it is `for`, left out if there are none. Nothing i
 
 `missing` has `keep` (Keep is off: a list that is on keeps nothing more either), `servers`,
 `monitor` (feeds are not watched), `feed` (no source gives one) and `accounts` (none takes
-an add); `ready` is true without any. Of a list:
+an add, and there is no Usenet provider); `ready` is true without any. Of a list:
 
 - `name` is that of the collection or the viewer when the list was last read, also once
   that is gone. It is left out if it is not known.
@@ -1573,7 +1609,7 @@ is deleted from an account.
 
 People of the household can ask for a film or a show. That is a question and nothing
 else: nothing is searched for or kept until somebody says yes. A title is one request,
-however many ask for it, and one person has at most ten open ones. It takes Sources view
+however many ask for it, and one person has at most 50 open ones. It takes Sources view
 to see them and Sources manage to answer. They come from [watchlists that ask](#kept-lists).
 
 | Request | Result |
@@ -1704,8 +1740,8 @@ ended then, and ends when the connection is deleted.
 `state` is `none`, `reading`, `ready` or `running`; `off` is there, and true, while Keep is
 off. `titles` is how many are still to do, `read` how many of them are read and `waits` how
 many were put off because something did not answer; `waitsFor` names the accounts that
-cannot be read among that. `noAdds` is there, and true, while no account takes adds: titles
-that are not on the accounts wait then. What was read and not confirmed is forgotten after a
+cannot be read among that. `noAdds` is there, and true, while no account takes adds and there
+is no Usenet provider: titles that are not on the accounts wait then. What was read and not confirmed is forgotten after a
 week.
 
 A `ready` one has each title in one of six numbers: `films` and `shows` that are monitored

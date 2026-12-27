@@ -45,6 +45,10 @@ const (
 // further version: an older one that leads would take each of its rows for a title.
 const VersionStep = seasonCountsStep
 
+// VersionSourcesStep changes no table. It is the version by which a server says that it knows
+// sources of its own at a further version: an older one refuses settings that have some.
+const VersionSourcesStep = searchesStep
+
 func init() {
 	store.Register("keep", versionStep, `
 ALTER TABLE keep_titles ADD COLUMN version_of INTEGER REFERENCES keep_titles(id) ON DELETE CASCADE;
@@ -61,12 +65,10 @@ type Version struct {
 
 // keepVersion is the version of a row by its slot, as what is told apart by versions has
 // it: "" for the first, which is what was written down before there were others.
-func keepVersion(slot string) string {
-	if slot == AutoSlot {
-		return ""
-	}
-	return slot
-}
+func keepVersion(slot string) string { return core.KeepAskerFor(slot, "").Version }
+
+// Asker is for whom the sources are asked for the title in this row.
+func (k Keep) Asker() core.KeepAsker { return core.KeepAskerFor(k.Slot, k.Profile) }
 
 // inRowOrder is rowOrder for the rows of films and episodes.
 func inRowOrder(a, b Keep) int {
@@ -263,6 +265,25 @@ func (s *Store) OthersHave(ctx context.Context, slot string, torrents []string) 
 	}
 	maps.DeleteFunc(out, func(_ string, others bool) bool { return !others })
 	return out, nil
+}
+
+// HeldFile is a hold with the file in it that a title is bound to.
+type HeldFile struct {
+	Hold
+	File     string
+	FileSize int64
+}
+
+// HeldBeside are the torrents that the versions of a title but that in slot are bound to, and
+// that a present account item holds: their names and vault keys and the file, and nothing else.
+func (s *Store) HeldBeside(ctx context.Context, title core.RatingKey, slot string) (out []HeldFile, err error) {
+	return out, s.each(ctx, `SELECT h.name,h.vault_key,b.file_path,b.file_size FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id JOIN keep_holds h ON h.id=b.hold_id WHERE b.title_key=? AND k.slot<>?
+ AND h.protocol='torrent' AND h.vault_key<>'' AND EXISTS(SELECT 1 FROM keep_routes WHERE hold_id=h.id AND status='present') ORDER BY h.id,b.keep_id`, func(rows *sql.Rows) error {
+		var h HeldFile
+		err := rows.Scan(&h.Name, &h.VaultKey, &h.File, &h.FileSize)
+		out = append(out, h)
+		return err
+	}, title, slot)
 }
 
 // ErrNoVersion is a title that would be kept in no version: whoever wants that ends its keep.
@@ -684,15 +705,33 @@ func (s *Store) giveProfile(ctx context.Context, ids []int64, profile string) er
 	if _, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET profile=?,revision=revision+1,updated_at=? WHERE id`+in, append([]any{profile, ms(s.now())}, args...)...); err != nil {
 		return err
 	}
-	parked, err := s.lockParked(ctx, `keep_id`+in, args...)
+	waiting, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE status='waiting' AND keep_id`+in, args...)
 	if err != nil {
 		return err
 	}
-	if _, err := s.byIDs(ctx, releaseSQL, parked); err != nil {
+	if _, err := s.lookAfterEdit(ctx, waiting); err != nil {
 		return err
 	}
 	return s.lookAgain(ctx, ids...)
 }
+
+// lookAfterEdit has these waiting jobs, which are locked, of titles with another profile looked
+// at now, and returns how many.
+func (s *Store) lookAfterEdit(ctx context.Context, waiting []int64) (all int64, _ error) {
+	for _, q := range []string{releaseSQL, dueAfterEdit} {
+		n, err := s.byIDs(ctx, q, waiting)
+		if all += n; err != nil {
+			return all, err
+		}
+	}
+	return all, nil
+}
+
+// dueAfterEdit has a job that waits for its next search or its next try, or for the add of
+// another version, looked at now: it was made for the profile from before, and begins anew
+// (beginAnew). One with an add open sees that end first.
+const dueAfterEdit = `UPDATE keep_jobs SET wait_until=0,retry_at=0,due_at=0,revision=revision+1,updated_at=?
+ WHERE status='waiting' AND park='' AND selection_stop='' AND kind IN ('add','retry') AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.job_id=keep_jobs.id) AND id`
 
 // standDown has first rows stand for no version, which their work, their losses and
 // their copies end with. The choice of the copy stays written down: whoever switches the
@@ -1024,7 +1063,7 @@ func (s Service) setVersions(ctx context.Context, p Principal, key core.RatingKe
 		if len(did.missing) > 0 && is.own {
 			quiet := *st
 			quiet.quiet = true // the press is one change
-			if err := quiet.searchRows(ctx, did.missing, rand.Text()); err != nil {
+			if err := quiet.searchRows(ctx, did.missing, pressBatch+rand.Text()); err != nil {
 				return err
 			}
 		}
@@ -1196,63 +1235,75 @@ func sameVersions(a, b []Version) bool {
 // VersionJob is a job of another version of a title.
 type VersionJob struct {
 	Job
-	Profile string // of its version
+	As     core.KeepAsker // its version
+	Behind bool           // it is of rank 1: nobody waits for it (Unattended)
 }
 
-// searchesSQL are the jobs of the other rows of a title that look for a copy: none that has
-// a release of its own to try, that follows a download, or that waits for an account.
-var searchesSQL = `SELECT ` + jobColumns + `,(SELECT vu.profile FROM keep_titles vu WHERE vu.id=j.keep_id) FROM keep_jobs j
+// Searches reports whether j looks for a copy of its title, or for a better one because a person
+// asked and no source has answered that yet: it has no release of its own to try, waits for no
+// download, its own or another version's, and for nothing that a search cannot help with. Such
+// jobs of a title share their searches.
+func (j Job) Searches() bool {
+	_, repairs := j.Repairs()
+	if repairs || j.fedOffer() != nil || j.Outcome == JobDownloading || j.Park != "" || j.SelectionStop != "" {
+		return false
+	}
+	switch j.Kind {
+	case JobAdd, JobRetry, JobPutBack:
+		return j.Reason == ""
+	case JobUpgrade:
+		_, answered := j.Answer()
+		return !j.Automatic() && !answered && (j.Reason == "" || j.Reason == ReasonWaitingForSlot)
+	}
+	return false
+}
+
+// searchesSQL are the jobs of the other rows of a title that can be such (Job.Searches), as long as
+// they are for what the title is kept for now.
+var searchesSQL = `SELECT ` + jobColumns + `,(SELECT vu.slot FROM keep_titles vu WHERE vu.id=j.keep_id),(SELECT vu.profile FROM keep_titles vu WHERE vu.id=j.keep_id),j.rank FROM keep_jobs j
  WHERE j.keep_id IN (SELECT vu.id FROM keep_titles vu WHERE vu.title_key=? AND vu.scope='title' AND vu.id<>?) AND j.status IN ('queued','waiting')
- AND j.kind IN ('add','retry','put-back') AND j.reason='' AND j.outcome<>'downloading' AND j.park='' AND j.selection_stop='' AND j.wait_account_fp=''
+ AND j.keep_revision=(SELECT vu.revision FROM keep_titles vu WHERE vu.id=j.keep_id) AND j.binding_revision=(SELECT b.revision FROM keep_bindings b WHERE b.keep_id=j.keep_id AND b.title_key=j.title_key)
  AND NOT EXISTS(SELECT 1 FROM keep_dispatches d WHERE d.keep_id=j.keep_id) ORDER BY j.id`
 
-// Searching are those jobs for the title of j. One that waits for something else than its
-// next search is there once that wait is over.
+// Searching are those that a search for the title of j is for as well, whether they are due,
+// wait for their next search or wait for an account. One that waits for something else is
+// there once that wait is over. Each of these has its turn with the answer, whatever it waits
+// for, so none is among them that would be put off: its version is not wanted any more, or is
+// another by now, or a list of titles has its own turn for it (putsOff).
 func (s *Store) Searching(ctx context.Context, j Job) (out []VersionJob, _ error) {
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return out, s.each(ctx, searchesSQL, func(rows *sql.Rows) error {
+	var all []VersionJob
+	if err := s.each(ctx, searchesSQL, func(rows *sql.Rows) error {
 		var o VersionJob
+		var slot, profile string
+		var rank int
 		var err error
-		if o.Job, err = scanJob(andScan{rows, []any{&o.Profile}}); err != nil {
+		if o.Job, err = s.scanJob(andScan{rows, []any{&slot, &profile, &rank}}); err != nil {
 			return err
 		}
-		searches := o.Outcome == JobNoRelease || o.Outcome == JobExhausted || o.Outcome == JobWaiting
-		if _, repairs := o.Repairs(); !repairs && o.fedOffer() == nil && (searches || o.Due(now)) {
-			out = append(out, o)
+		o.As, o.Behind = core.KeepAskerFor(slot, profile), rank > 0
+		waits := o.WaitsForAccount() || o.Outcome == JobNoRelease || o.Outcome == JobExhausted || o.Outcome == JobWaiting
+		if o.Searches() && o.TriesLeft(0) && (waits || o.Due(now)) {
+			all = append(all, o)
 		}
 		return nil
-	}, j.TitleKey, j.KeepID)
-}
-
-// wakeVersionSQL ends the wait of a job for its next search.
-var wakeVersionSQL = `UPDATE keep_jobs AS j SET wait_until=0,retry_at=0,due_at=0,revision=revision+1,updated_at=? WHERE j.id=? AND j.revision=? AND ` + jobWaitsSQL
-
-// WakeVersions has these jobs look for a copy now, and returns those that can, as they are
-// then. One that changed since it was read, or that waits for something else, stays as it is.
-func (s *Store) WakeVersions(ctx context.Context, jobs []VersionJob) (out []Job, _ error) {
-	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
-		now, err := st.DatabaseTime(ctx)
-		if err != nil {
-			return 0, err
+	}, j.TitleKey, j.KeepID); err != nil {
+		return nil, err
+	}
+	for _, o := range all {
+		if wanted, err := s.permitted(ctx, o.Job); err != nil {
+			return nil, err
+		} else if !wanted {
+			continue
 		}
-		out = nil
-		for _, o := range jobs { // in the order of their ids, as jobs are locked
-			if !o.Due(now) {
-				n, err := changedRows(st.db.ExecContext(ctx, wakeVersionSQL, ms(now), o.ID, o.Revision, ms(now)))
-				if err != nil {
-					return 0, err
-				}
-				if n == 0 {
-					continue
-				}
-				o.Revision++
-			}
-			out = append(out, o.Job)
+		if off, err := s.putsOff(ctx, o.Job); err != nil {
+			return nil, err
+		} else if !off {
+			out = append(out, o)
 		}
-		return int64(len(out)), nil
-	})
-	return out, err
+	}
+	return out, nil
 }

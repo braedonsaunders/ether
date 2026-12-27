@@ -278,6 +278,13 @@ func (s *Service) strictPinFor(key core.RatingKey) (Pin, bool) {
 	return pin, ok && !pin.Fallback && !s.KeptRefused(key, pin.Release, time.Time{})
 }
 
+// KeepPinned reports whether a strict pin chooses title key's release for Keep: no source is
+// asked for it.
+func (s *Service) KeepPinned(key core.RatingKey) bool {
+	_, ok := s.strictPinFor(key)
+	return ok
+}
+
 // PinBlocked reports whether title key has a strict pin that a block keeps from counting
 // for Keep.
 func (s *Service) PinBlocked(key core.RatingKey) bool {

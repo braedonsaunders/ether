@@ -156,7 +156,11 @@ func TestPressAfterEveryStep(t *testing.T) {
 			w.waits(j.KeepID, JobWaiting, wait)
 			return true, nil
 		}
-		must(w.s.WalkDueJobs(ctx, 64, Between{Title: w.walks.Next, More: func() bool { now, _ := w.walks.More(); return now }, Search: step}, step))
+		for range 2 { // a press ends a pass that has only jobs of lists, and the next one begins with it
+			if !slices.Contains(order, want) {
+				must(w.s.WalkDueJobs(ctx, 64, Between{Title: w.walks.Next, More: func() bool { now, _ := w.walks.More(); return now }, Search: step}, step))
+			}
+		}
 		if at := slices.Index(order, want); at != tc.steps {
 			t.Errorf("%s: the press is step %d of %v", tc.name, at, order)
 		}

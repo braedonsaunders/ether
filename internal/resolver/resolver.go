@@ -2377,6 +2377,7 @@ func (s *Service) rankCandidatesWith(ctx context.Context, req core.ResolveReques
 type rankEnv struct {
 	cacheFit               bool
 	keep                   bool
+	version                string        // that Keep ranks for (core.KeepAsker)
 	sources                sourceRule    // who may serve this ranking
 	savedChoice            func() string // the release the viewer saved for the title
 	anySource              bool          // the rows are held already, wherever they came from
@@ -2420,7 +2421,11 @@ func (s *Service) rankWith(ctx context.Context, env rankEnv, req core.ResolveReq
 		return nil, false, core.ErrNotFound
 	}
 	env.keep = core.KeepWork(ctx)
-	env.sources = s.sourceRule(profile, env.keep)
+	if env.keep {
+		env.sources = s.keepRule(profile, env.version)
+	} else {
+		env.sources = s.playRule(profile)
+	}
 	if env.sources.limits() && !env.keep {
 		env.savedChoice = sync.OnceValue(func() string {
 			if saved := s.viewerTitleChoiceForResolve(ctx, req, nil); saved != nil {

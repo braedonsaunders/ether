@@ -3,7 +3,7 @@ import { useState } from "react";
 import { t } from "../../i18n";
 import { api } from "../../lib/api";
 import { HOUSEHOLD, furtherVersions } from "../../lib/keptVersions";
-import { maySearch, nobodyLeft, sourcesIncomplete } from "../../lib/releaseSources";
+import { keepLeavesNobody, sourcesIncomplete } from "../../lib/releaseSources";
 import type { EtherConfig, ReleaseSources } from "../../lib/types";
 import { SaveBar, useDraft } from "../SaveBar";
 import { Note, SourceChoice, useSourceRows } from "./SourceChoice";
@@ -26,14 +26,9 @@ export function KeepSources({
   const sources = draft?.sources;
   // Profiles that leave somebody to ask, but nobody whom Keep may use too.
   const among = rows.data;
-  const empty =
-    !among || sourcesIncomplete(sources) || nobodyLeft(among, sources)
-      ? []
-      : (config.quality.profiles ?? []).filter((p) => {
-          const asks = (...own: (ReleaseSources | undefined)[]) =>
-            among.some((row) => row.enabled && maySearch(row, p.sources, ...own));
-          return asks() && !asks(sources);
-        });
+  const empty = among
+    ? (config.quality.profiles ?? []).filter((p) => keepLeavesNobody(among, p.sources, sources))
+    : [];
 
   async function save() {
     if (sourcesIncomplete(sources)) return;
@@ -70,7 +65,7 @@ export function KeepSources({
             "For kept titles only, and only within what their quality profile allows. Copies that are there already stay.",
           ),
           ...(furtherVersions(config).length
-            ? [t("This goes for every version that titles are kept in.")]
+            ? [t("This also goes for every version without a choice of its own.")]
             : []),
         ].join(" ")}
         everything={{ kinds: t("As the profile"), indexers: t("As the profile") }}

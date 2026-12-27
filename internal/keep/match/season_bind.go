@@ -152,7 +152,7 @@ func (s Sources) bindEpisodes(ctx context.Context, show int64, seen keep.SeasonS
 				continue
 			}
 		}
-		rows, err := p.RankHeld(ctx, t, v.Profile, []core.Release{held})
+		rows, err := p.RankHeld(ctx, t, v.KeepAsker, []core.Release{held})
 		if err != nil {
 			out[id] = keep.FilledUnclear
 		} else if len(rows) > 0 && !refusals.Covers(id, t.Key, rows[0], time.Time{}) {

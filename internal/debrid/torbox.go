@@ -602,6 +602,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 			_ = mw.WriteField("add_only_if_cached", "true")
 		}
 		_ = mw.Close()
+		if t := keepTicketOf(ctx); t != nil {
+			if err := p.api.holdTrialRoom(t, keepTorBoxAddRequests); err != nil {
+				return nil, err
+			}
+			defer p.api.dropTrialRoom(t)
+		}
 		att = req.claims.begin()
 		var reply apiReply
 		data, err := p.do(att.bind(ctx), apiRequest{method: http.MethodPost, path: "/torrents/createtorrent", body: &body, ctype: mw.FormDataContentType(), reply: &reply})

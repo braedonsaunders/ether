@@ -408,6 +408,9 @@ type Provider interface {
 	Account(ctx context.Context) (Account, error)
 }
 
+// readyPolls is ProviderOptions.ReadyPolls where nothing else is said.
+const readyPolls = 6
+
 // ProviderOptions are shared by provider constructors (tests point BaseURL
 // at an httptest server and shorten the polls).
 type ProviderOptions struct {
@@ -443,7 +446,7 @@ func (o ProviderOptions) withDefaults(base string) ProviderOptions {
 		o.PollInterval = 500 * time.Millisecond
 	}
 	if o.ReadyPolls <= 0 {
-		o.ReadyPolls = 6
+		o.ReadyPolls = readyPolls
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -949,6 +952,9 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	once := r.paced || getsDelete || mutation && keepSent(ctx)
 	if once && mutation {
 		req.GetBody = nil
+	}
+	if keepGivesWay(ctx) {
+		return 0, nil, core.ErrWaitingForSlot
 	}
 	pace := r.pace
 	if pace != nil {

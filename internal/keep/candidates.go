@@ -343,7 +343,7 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 	}
 	var found core.KeepReview
 	held, coverage, err := s.searchAndRead(ctx, func(ctx context.Context) (err error) {
-		found, err = s.Review(ctx, t, k.Profile)
+		found, err = s.Review(ctx, t, k.Asker())
 		return err
 	})
 	partial, err := reviewOutcome(found, err)

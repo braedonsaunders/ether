@@ -74,7 +74,6 @@ export function keptListsServer(...lists: KeptList[]) {
         upcoming: 0,
         episodesUnknown: 0,
       },
-      days: some(1),
       versions: at.versions,
     };
   };

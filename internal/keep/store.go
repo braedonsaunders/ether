@@ -234,6 +234,10 @@ type Job struct {
 	WaitingSince    time.Time
 	WaitProviderID  string
 	WaitAccountFP   string    // the account blocking this add, independent of the pick
+	WaitSkip        string    // the accounts that are not asked for that, comma-joined (Stand)
+	WaitNeed        string    // what that has to take (NeedAdd), if the title waits for nothing else
+	tries           int       // how many it may use (TriesLeft), 0 for FirstTries
+	OthersUntil     time.Time // when it waits no more for the adds of other versions (OthersWait); zero before the first
 	Found           bool      // settlement recorded an eligible release its add did not put on an account
 	FlagAt          time.Time // deadline for showing the wait, never a dispatch time
 	SelectionStop   string    // safe reason why the provider needs a file selection
@@ -295,10 +299,13 @@ type Store struct {
 
 // changeHook is shared by a store and its transaction views.
 type changeHook struct {
-	repairs RepairEnv                      // SetRepairs
-	profile func(string) bool              // SetProfiles
-	sources func(string) (has, known bool) // SetSeasonSources
-	usenet  func(string) bool              // SetUsenetSources
+	repairs RepairEnv                              // SetRepairs
+	profile func(string) bool                      // SetProfiles
+	sources func(core.KeepAsker) (has, known bool) // SetSeasonSources
+	usenet  func(core.KeepAsker) bool              // SetUsenetSources
+	means   func() (adds, nzbs bool)               // SetSeasonMeans
+	tries   triesSetting                           // SetTries
+	walks   atomic.Int64                           // Walks.says
 	mu      sync.Mutex
 	local   []*func(context.Context)
 	inTx    []*func(context.Context, *sql.Tx) error
@@ -773,12 +780,31 @@ func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error)
 		if err := s.WithTx(tx).keptAs(ctx, existing, k.story); err != nil {
 			return err
 		}
+		var behind, fed []int64
+		if r.Reason != ReasonList {
+			if behind, fed, err = s.WithTx(tx).openWithin(ctx, existing.ID); err != nil {
+				return err
+			}
+			if r.Reason == ReasonMonitor {
+				behind = nil // its show goes by its own reasons
+			}
+		}
 		if taken, err = s.insertReason(ctx, tx, existing, r, ms(s.now()), rand.Text()); err != nil {
 			return err
 		}
+		pressed, err := s.WithTx(tx).press(ctx, behind)
+		if err != nil {
+			return err
+		}
+		taken = taken || pressed
 		rows, err := s.WithTx(tx).pressedRows(ctx, k.TitleKey, "")
 		if err != nil {
 			return err
+		}
+		if len(fed) > 0 {
+			if err := s.WithTx(tx).hurryOffers(ctx, `id IN (`+marks(len(fed))+`)`, anys(fed)...); err != nil {
+				return err
+			}
 		}
 		if existing.Profile = rows[0].Profile; !taken {
 			return nil
@@ -863,7 +889,7 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 	// person, but what the season does for it, for whichever version, is not the
 	// season's any more.
 	for _, id := range all {
-		j, err := activeJob(ctx, tx, id, k.TitleKey)
+		j, err := s.activeJob(ctx, tx, id, k.TitleKey)
 		if err == nil && j.Kind == JobSeason {
 			return true, s.takeUp(ctx, tx, k, batch, was)
 		}

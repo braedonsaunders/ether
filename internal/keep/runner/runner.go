@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
-	"math/rand/v2"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -24,6 +23,12 @@ type Publication func(context.Context, *keep.Store, keep.Job) error
 // the runner can commit them with the decision using the latest lease.
 type Step interface {
 	Run(context.Context, keep.Job) Result
+}
+
+// Liner is a step that knows which of the titles that wait for an account has its turn
+// (keep.LineFunc). Without it none has one but at its own time.
+type Liner interface {
+	Line(ctx context.Context, rank int, had map[int64]bool) (j keep.Job, ok bool, in time.Duration, err error)
 }
 
 type Runner struct {
@@ -46,8 +51,8 @@ type Runner struct {
 	// Versions are the household's further versions. What is kept in one gets its profile, at
 	// the start of a term and when they have changed. Nil: none.
 	Versions func() []keep.Version
-	// AddsOn reports whether a Keep add can reach any account here now
-	// (the provider kinds switched on, debrid.KeepAddsAvailable). While it
+	// AddsOn reports whether anything new can be kept here now, from an
+	// account that Keep adds to (debrid.KeepAddsAvailable) or from Usenet. While it
 	// does, jobs parked because adds were off are made due when a term
 	// starts and when the accounts changed (AccountsChanged, which needs
 	// Reconcile). Nil: never.
@@ -92,8 +97,9 @@ const FeedTopic = "keep:feeds"
 
 const (
 	pageSize = 64
-	// Refresh before starting a job once a download recheck interval has elapsed.
-	readLifetime = keep.DownloadRecheck
+	// readLifetime is how long a turn uses what it has read of the accounts: somebody
+	// else can change them too.
+	readLifetime = 5 * time.Minute
 	// A failed turn is retried after 30 s, doubling to 30 min, seven times
 	// in all; then only a wake or the last deadline read runs it again.
 	retryFirst = 30 * time.Second
@@ -259,7 +265,7 @@ type verdict struct {
 // once the scheduled row retries or store retries are used up.
 func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
 	shows.members.Store(true) // another leader's term may have left something
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, repairs: r.Repairs, repairState: &repairState{}, alerts: r.Alerts, alertState: &alertState{},
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, vain: &Vain{}, addsOn: r.AddsOn, owed: &owedWake{}, tries: new(int), catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows, repairs: r.Repairs, repairState: &repairState{}, alerts: r.Alerts, alertState: &alertState{},
 		off: r.off, profiles: r.Profiles, versions: r.Versions}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
@@ -423,7 +429,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		*started, changed, recovered = true, n+m, at
 		if observing {
 			w.rec.changed.Store(true) // owed until it succeeds, whatever fails first
-			w.rec.edited.Store(false) // of a time when another server led
+			for _, edit := range []*atomic.Int64{&w.rec.edited, &w.rec.anew} {
+				if seen := edit.Load(); seen != 0 && time.Since(time.Unix(0, seen)) > editedFor {
+					edit.Store(0) // the server that led has seen to it
+				}
+			}
 		}
 	} else {
 		// A lease ran out: its worker stopped renewing it.
@@ -461,15 +471,33 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		}
 		w.wakeLater()
 	}
-	if observing && w.rec.edited.Swap(false) {
+	if observing && w.rec.edited.Swap(0) != 0 {
 		n, err := w.store.AccountsEdited(ctx)
 		if err != nil {
-			w.rec.edited.Store(true)
+			w.rec.edited.Store(time.Now().UnixNano())
 			return verdict{err: err}
 		}
+		w.vain.Clear()
 		if changed += n; w.ended != nil {
 			w.ended.poke() // the seasons were asked too
 		}
+	}
+	if observing && w.rec.anew.Swap(0) != 0 {
+		n, err := w.store.SearchesEdited(ctx)
+		if err != nil {
+			w.rec.anew.Store(time.Now().UnixNano())
+			return verdict{err: err}
+		}
+		w.vain.Clear()
+		changed += n
+	}
+	if w.tries != nil {
+		n, went, err := w.store.FollowTries(ctx, *w.tries)
+		if err != nil {
+			return verdict{err: err}
+		}
+		*w.tries = n
+		changed += went
 	}
 	// A failed wake stays owed with its own retry (wakeAddsOff). A lost
 	// leadership or an ended context ends the turn here as at every step.
@@ -510,6 +538,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		changed, more, reconErr = changed+r.progress, r.more, err
 	}
 	w.seams.note("walk")
+	w.line = &keep.LineLeft{}
 	walked, handled, failed, err := w.pass(ctx, time.Now, newPass)
 	if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: err}
@@ -625,6 +654,10 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		at, readErr = w.nextRepair(ctx, d.Now)
 		dueRecon = due(&d, at) || dueRecon
 	}
+	if readErr == nil && w.line.In > 0 {
+		due(&d, d.Now.Add(w.line.In))
+	}
+	dueRecon = dueRecon || w.line.Again
 	if readErr == nil && w.needs != nil && w.needs.pending {
 		due(&d, d.Now.Add(needsRetry))
 	}
@@ -913,6 +946,7 @@ type worker struct {
 	// jobs it owes (wakeAddsOff).
 	addsOn func() bool
 	owed   *owedWake
+	tries  *int // the number that this term went by last (keep.FollowTries)
 
 	catalogue *keep.Catalogue // nil: kept episodes are not followed
 	looks     *looks          // nil: none are asked for
@@ -932,7 +966,15 @@ type worker struct {
 	ended *signal     // told when a turn did something; nil: nobody listens
 	lists *keep.Lists // the term's; nil: none
 	walks *keep.Walks // the term's; nil: none
+
+	vain *Vain          // the term's; nil: nobody counts
+	line *keep.LineLeft // what the last walk left of the line; nil: nobody is served in it
 }
+
+// editedFor is how long a server that begins to lead still sees to an edit of the accounts or
+// the searches that
+// it saw before: the one that led may have ended first.
+const editedFor = 10 * time.Minute
 
 // needsCheck is how far a term's one check of the stored warnings
 // (keep.CheckNeeds) has come.
@@ -997,9 +1039,18 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 	var refresh time.Time
 	var storeErr error
 	handled, failed := 0, 0
-	ran := map[int64]bool{} // those that ran because they were next
-	// next are the jobs of other versions that the step of j was for as well.
-	visit := func(j keep.Job, list bool) (next []keep.Job, claimed bool, err error) {
+	joined := map[int64]int64{} // those that had a turn in the round of another version, by the revision before it
+	// This monotonic clock measures local cache age only. All job and
+	// lease deadlines use database time.
+	fresh := func() Step {
+		if at := now(); step == nil || !at.Before(refresh) {
+			step = newPass()
+			refresh = at.Add(readLifetime)
+		}
+		return step
+	}
+	// begun is the round that the step of j made, and of the one that j has its turn in, if any.
+	visit := func(j keep.Job, a action, list bool, of *Round) (begun *Round, claimed bool, err error) {
 		if w.off != nil && w.off() {
 			return nil, false, errOff
 		}
@@ -1010,9 +1061,12 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 			invalid = w.wake.next()
 		}
 		w.seams.note("claim")
-		leased, err := w.advance(ctx, j, claim, Result{})
+		leased, err := w.advance(ctx, j, a, Result{})
 		if errors.Is(err, keep.ErrNotLeader) || ctx.Err() != nil {
 			return nil, false, errors.Join(err, ctx.Err())
+		}
+		if of != nil && (errors.Is(err, keep.ErrStale) || errors.Is(err, keep.ErrInvalidJob)) {
+			return nil, false, nil // it is out of the round
 		}
 		if err != nil {
 			// The claim refused the job or failed: take it out of what is
@@ -1044,15 +1098,9 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 		if leased.Status != keep.JobRunning {
 			return nil, leased.Status != keep.JobParked, nil // one that was put off had no turn
 		}
-		// This monotonic clock measures local cache age only. All job and
-		// lease deadlines use database time.
-		if at := now(); step == nil || !at.Before(refresh) {
-			step = newPass()
-			refresh = at.Add(readLifetime)
-		}
 		heartbeat := time.NewTicker(renewEvery)
 		defer heartbeat.Stop()
-		noting := notingStep{Step: step, next: &next, list: leased.ForList()}
+		noting := notingStep{Step: fresh(), store: w.store, begun: &begun, vain: w.vain, of: of}
 		if list {
 			noting.walks = w.walks
 		}
@@ -1061,26 +1109,38 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 			return nil, true, err
 		}
 		report(ctx, err)
-		return next, true, ctx.Err()
+		return begun, true, ctx.Err()
 	}
-	turn := func(list bool) func(keep.Job) (bool, error) {
-		return func(j keep.Job) (bool, error) {
-			if ran[j.ID] {
-				return false, nil // it was due as well, and had its turn; if it is due again the next turn has it
+	turn := func(list bool) func(keep.Job, bool) (bool, error) {
+		return func(j keep.Job, inLine bool) (bool, error) {
+			if at, had := joined[j.ID]; had && j.Revision <= at {
+				return false, nil // it was due as well, and has had that turn since it was read
 			}
-			next, claimed, err := visit(j, list)
-			for _, o := range next {
-				if err == nil {
-					ran[o.ID] = true
-					_, _, err = visit(o, list)
+			a := claim
+			if inLine {
+				a = take
+			}
+			round, claimed, err := visit(j, a, list, nil)
+			if round == nil {
+				return claimed, err
+			}
+			for _, o := range round.Versions {
+				if err != nil {
+					break
+				}
+				var had bool
+				if _, had, err = visit(o, join, list, round); had {
+					joined[o.ID] = o.Revision
 				}
 			}
+			w.vain.Over(round)
 			return claimed, err
 		}
 	}
 	first := keep.Between{Changed: w.changed()}
 	if w.walks != nil {
-		first.Search = turn(true)
+		search := turn(true)
+		first.Search = func(j keep.Job) (bool, error) { return search(j, false) }
 		first.More = func() bool { now, _ := w.walks.More(); return now }
 		first.Vain = w.walks.Vain
 		first.Title = func(ctx context.Context) (keep.Job, bool, error) {
@@ -1092,7 +1152,22 @@ func (w worker) pass(ctx context.Context, now func() time.Time, newPass func() S
 			return j, ok, err
 		}
 	}
-	walked, err := w.store.WalkDueJobs(ctx, pageSize, first, turn(false))
+	var line keep.LineFunc
+	if w.line != nil {
+		line = func(ctx context.Context, rank int, had map[int64]bool) (keep.Job, bool, time.Duration, error) {
+			if of, ok := fresh().(Liner); ok {
+				for id := range joined { // whoever is behind them goes on
+					had[id] = true
+				}
+				return of.Line(ctx, rank, had)
+			}
+			return keep.Job{}, false, 0, nil
+		}
+	}
+	walked, left, err := w.store.WalkJobs(ctx, pageSize, first, turn(false), line)
+	if w.line != nil {
+		*w.line = left
+	}
 	return walked, handled, failed, errors.Join(err, storeErr)
 }
 
@@ -1112,48 +1187,59 @@ func (w worker) changed() func() bool {
 	}
 }
 
-// notingStep notes which jobs go next (Result.Versions). The step of a job that a list of
-// titles made (list) is marked as one, whoever runs it. walks hears of those of the title
+// notingStep is the step of a turn: one of its own, or in the round of another version (of). It
+// notes the round that it makes. walks hears of those of the title
 // that has its turn. If no source answered one, the job does not look again for the source:
 // its title waits in the list, and while that goes on the list has it searched for
 // (keep.Walks.PutsOff).
 type notingStep struct {
 	Step
-	next  *[]keep.Job
-	list  bool
+	store *keep.Store
+	begun **Round
+	vain  *Vain // nil: nobody counts
 	walks *keep.Walks
+	of    *Round
 }
 
 func (s notingStep) Run(ctx context.Context, j keep.Job) Result {
-	if s.list {
-		ctx = core.WithListSearch(ctx)
-	}
 	if s.walks == nil {
-		r := s.Step.Run(ctx, j)
-		*s.next = r.Versions
-		return r
+		return s.step(ctx, j)
 	}
 	ctx, answers := core.WithSourceAnswers(ctx)
-	r := s.Step.Run(ctx, j)
-	*s.next = r.Versions
+	r := s.step(ctx, j)
 	did := r.Settle != nil || r.Verdict == Matched || r.Verdict == Downloading
-	if s.walks.Stepped(j, answers, did, unasked(r)); !did && answers.Noted() && !answers.Answered() {
+	if s.walks.Stepped(j, answers, did, unasked(j, r)); !did && answers.Noted() && !answers.Answered() {
 		r.Source, r.Holds = time.Time{}, false
 	}
 	return r
 }
 
+func (s notingStep) step(ctx context.Context, j keep.Job) Result {
+	if s.of != nil {
+		return s.of.Join(ctx, s.Step, j)
+	}
+	nobody, err := s.store.Unattended(ctx, j)
+	if err != nil {
+		return Result{Err: err}
+	}
+	r := s.vain.Run(ctx, s.Step, j, j.PressedAt(nobody), j.LeaseUntil.Add(-lease)) // it was claimed then
+	*s.begun = r.Round
+	return r
+}
+
 // unasked is why a step that ended with r asked no source, for a list of titles.
-func unasked(r Result) keep.Passed {
+func unasked(j keep.Job, r Result) keep.Passed {
 	switch {
 	case r.Verdict == Unreleased || r.Verdict == NoRelease: // or its loss comes first
 		return keep.PassedUnwanted
 	case r.Verdict == Renumbered:
 		return keep.PassedUnknown
-	case r.Verdict == AccountUnreadable || r.Verdict == Retry && r.WaitAccountFP == "":
+	case r.Rests && r.WaitNeed != "" && (j.Kind == keep.JobAdd || j.Kind == keep.JobRetry):
+		return keep.PassedLine
+	case r.Verdict == AccountUnreadable || r.Verdict == Retry && r.WaitAccountFP == "" && !r.Rests:
 		return keep.PassedFailed
-	}
-	return keep.PassedBusy // it has a release, and waits for something else
+	} // else it waits with a release that it has already
+	return keep.PassedBusy
 }
 
 // signal is a coalescing broadcast: next returns a channel closed by the
@@ -1193,14 +1279,14 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 	return w.store.Advance(ctx, j, w.node, w.epoch, func(tx *keep.Store, current keep.Job, now time.Time, valid bool) (keep.Job, error) {
 		adding := false
 		_, fed := current.Fed()
-		if (current.Kind == keep.JobSeason || current.Kind == keep.JobPutBack || current.Kind == keep.JobUpgrade) && (a == claim || a == finish) || fed && a == finish {
+		if (current.Kind == keep.JobSeason || current.Kind == keep.JobPutBack || current.Kind == keep.JobUpgrade) && (a == claim || a == join || a == finish) || fed && a == finish {
 			open, err := tx.TitleDispatches(ctx, current.KeepID, current.TitleKey)
 			if err != nil {
 				return keep.Job{}, err
 			}
 			adding = slices.ContainsFunc(open, func(d keep.Dispatch) bool { return d.JobID == current.ID })
 		}
-		if valid && a == claim {
+		if valid && (a == claim || a == join) {
 			// A job for a lost copy ends here if the loss is over, or the account
 			// is not believed any more: nothing of it is sent.
 			var err error
@@ -1208,7 +1294,7 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 				return keep.Job{}, err
 			}
 		}
-		if valid && a == claim && w.walks != nil {
+		if valid && a == claim && w.walks != nil { // and not the turn in a round, which it was asked for
 			if off, err := w.walks.PutsOff(ctx, tx, &current, now); err != nil || off {
 				return current, err
 			}
@@ -1220,7 +1306,7 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 				return keep.Job{}, err
 			}
 		}
-		next, ok := transition(current, event{action: a, node: w.node, now: now, current: valid, result: r, jitter: rand.Float64(), adding: adding, listOnly: lists})
+		next, ok := transition(current, event{action: a, node: w.node, now: now, current: valid, result: r, jitter: jitter(), adding: adding, listOnly: lists})
 		if !ok {
 			return keep.Job{}, keep.ErrStale
 		}
@@ -1289,7 +1375,7 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 			bound := r.Publish != nil
 			if r.Settle != nil {
 				in := *r.Settle
-				in.Jitter, in.Search = rand.Float64(), r.Search
+				in.Jitter, in.Search = jitter(), r.Search
 				var s keep.Settled
 				s, err = w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r))
 				bound = s.Bound
@@ -1319,7 +1405,7 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 		// wants the title any more. Of a job that is out of date in another way
 		// it is ErrStale, and the open add is read later.
 		in := *r.Settle
-		in.Jitter, in.Search = rand.Float64(), r.Search
+		in.Jitter, in.Search = jitter(), r.Search
 		if _, settleErr := w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r)); settleErr != nil && !errors.Is(settleErr, keep.ErrStale) && !errors.Is(settleErr, keep.ErrNotFound) {
 			return settleErr
 		}

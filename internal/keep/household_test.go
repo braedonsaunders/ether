@@ -450,7 +450,9 @@ func TestGiveVersion(t *testing.T) {
 	keptIn(t, w.s, core.MovieKey(100), []Version{{AutoSlot, "HD"}, {"small", "SD"}})
 	must(w.s.Add(ctx, Keep{TitleKey: core.MovieKey(500), Profile: "HD", Versions: []Version{{AutoSlot, "HD"}, {"uhd", "4K"}}}, owner))
 	w.search([]WalkTitle{{Key: had}, {Key: core.MovieKey(500)}})
-	w.svc.ListShares = func(context.Context) ([]SourceShare, error) { return []SourceShare{{ID: "a", Name: "A", Day: 10}}, nil }
+	w.svc.ListShares = func(context.Context, ...core.KeepAsker) ([]SourceShare, error) {
+		return []SourceShare{{ID: "a", Name: "A", Day: 10}}, nil
+	}
 	uhd := Version{"uhd", "4K"}
 	all := func(core.RatingKey) bool { return true }
 	films := func(key core.RatingKey) bool { return key.Kind() == core.KindMovie }
@@ -619,10 +621,13 @@ func TestAddedToATurnThatBegan(t *testing.T) {
 		later          bool // another server leads from then on
 	}{
 		{"a version, while a person's search is at it", person, give, false, "auto upgrade, uhd retry", false},
-		{"a version, and no source answers", person, give, true, "auto upgrade, uhd retry", false},
+		{"a version, and no source answers", person, give, true, "auto upgrade, uhd retry, auto upgrade", false},
+		{"a version again, and no source answers", give, give, true, "uhd retry, uhd retry", false},
 		{"a version, and another server leads then", person, give, false, "auto upgrade, uhd retry", true},
-		{"a person, while it is searched for in a version", give, person, false, "uhd retry, uhd retry", false},
-		{"a person, and no source answers", give, person, true, "uhd retry, uhd retry", false},
+		{"a person, for every version, while it is searched for in one", give, person, false, "uhd retry, uhd retry, auto upgrade", false},
+		{"a person, for every version, and no source answers", give, person, true, "uhd retry, uhd retry, auto upgrade", false},
+		{"a version and then a person, while a person's search is at it", person, func(w *walkWorld) { give(w); person(w) }, false, "auto upgrade, uhd retry, auto upgrade", false},
+		{"a person and then a version, while a person's search is at it", person, func(w *walkWorld) { person(w); give(w) }, false, "auto upgrade, uhd retry, auto upgrade", false},
 		{"a person twice", person, person, false, "auto upgrade, auto upgrade", false},
 		{"a version again", give, give, false, "uhd retry", false},
 	} {
@@ -657,7 +662,7 @@ func TestAddedToATurnThatBegan(t *testing.T) {
 			if tc.silent {
 				ctx, a := core.WithSourceAnswers(ctx)
 				core.NoteSourceAnswer(ctx, core.SourceFailed, time.Time{})
-				w.walks.Stepped(Job{}, a, false, "")
+				w.walks.Stepped(at, a, false, "")
 				tc.silent = false
 			} else {
 				w.asked()
@@ -673,6 +678,36 @@ func TestAddedToATurnThatBegan(t *testing.T) {
 		}
 		if l := w.list(); strings.Join(got, ", ") != tc.want || l.Ended.IsZero() || l.Left() != 0 {
 			t.Errorf("%s: %q, want %s, %+v", tc.name, got, tc.want, l)
+		}
+	}
+	// With sources that stay silent the title is passed over after as many turns, whatever was
+	// added: a version, for which it is searched for whole again, or another search for that.
+	for _, during := range []func(*walkWorld){give, person} {
+		w := newWalkWorld(t)
+		w.readyFilm(12, "p", "a")
+		w.exec(`UPDATE keep_jobs SET status='done',due_at=NULL`)
+		w.svc.Target = func(*core.Title, string, string) (core.KeepTarget, error) {
+			return core.KeepTarget{State: core.KeepTargetBelow}, nil
+		}
+		person(w)
+		w.term()
+		turns := 0
+		for range 20 {
+			j, ok, err := w.walks.Next(t.Context())
+			if check(t, err); !ok {
+				w.clock.db = w.clock.db.Add(7 * time.Hour)
+				continue
+			}
+			if turns++; turns == 1 {
+				during(w)
+			}
+			ctx, a := core.WithSourceAnswers(t.Context())
+			core.NoteSourceAnswer(ctx, core.SourceFailed, time.Time{})
+			w.walks.Stepped(j, a, false, "")
+			w.exec(`UPDATE keep_jobs SET status='failed',outcome='no-release',due_at=NULL,revision=revision+1 WHERE status IN ('queued','running','waiting')`)
+		}
+		if l := w.list(); turns != 2+len(walkSilences) || l.Passed[PassedSilent] != 1 || l.Ended.IsZero() {
+			t.Errorf("passed over after %d turns: %+v", turns, l)
 		}
 	}
 	// Added after the title was read for its turn, and before that began.

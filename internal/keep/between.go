@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -71,6 +72,22 @@ func (b *turns) next(ctx context.Context, j Job) (over bool, err error) {
 		}
 	}
 	return b.went[j.ID], nil
+}
+
+// before is line with turns before each job that it finds. If something had one, it is asked
+// again: that may have taken what the job waited for.
+func (b *turns) before(line LineFunc, turns func(context.Context) error) LineFunc {
+	return func(ctx context.Context, rank int, had map[int64]bool) (Job, bool, time.Duration, error) {
+		j, ok, in, err := line(ctx, rank, had)
+		if err != nil || !ok {
+			return j, ok, in, err
+		}
+		went := len(b.went)
+		if err := turns(ctx); err != nil || len(b.went) == went {
+			return j, err == nil, in, err
+		}
+		return line(ctx, rank, had)
+	}
 }
 
 // title gives a turn to the list: to one title, and to the next ones as long as they have

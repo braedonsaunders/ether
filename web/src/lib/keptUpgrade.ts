@@ -13,6 +13,10 @@ export interface KeptCopyTitle {
   /** The word of the kept list for the state, and whether something is done for it now. */
   status?: string;
   working?: boolean;
+  /** It waits for what another version downloads. A search need not wait for that. */
+  follows?: boolean;
+  /** The settings leave nobody to ask for it. */
+  noSources?: boolean;
   /** Where the copy is with what the profile upgrades to; there with a copy only. */
   upgrade?: { state: string; why?: string; searching?: boolean };
   /** A release that a person picked and that is not there yet, or could not be had. */

@@ -19,7 +19,7 @@ import (
 // own cause then, whatever its accounts say: they still have the copy. So no reading ends
 // that loss. It ends when the title is bound to another copy or the block is gone, and
 // what follows is what follows for every loss (repair.go): its season or a job of its own
-// gets it another release, ten in six hours, for the household.
+// gets it another release, at the pace that its sources and the accounts take.
 //
 // The leader's turn alone opens and ends these losses, in one pass over what is kept
 // (CompareRefused): when a term starts, and after every change of what persons block. A
@@ -42,7 +42,7 @@ ALTER TABLE keep_bindings ADD COLUMN chosen_at BIGINT NOT NULL DEFAULT 0;`
 const (
 	// lossRefused is the cause of the loss of a refused copy, why its release is not put
 	// back, and how a loss of another cause ended that it took the place of. It stands
-	// for the account too: these losses are of none, and have their places together.
+	// for the account too: these losses are of none.
 	lossRefused = "refused"
 	lossAllowed = "refusal-lifted" // how it ended with the block
 )

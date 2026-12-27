@@ -5,9 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -76,7 +76,7 @@ func ShownName(name string) (string, bool) {
 // through SupersedeJob. Only a Retry of a job stopped at the file
 // selection of its own open add goes on with that job (retryStop). Search needs no job to replace.
 // Of a title that has its copy it looks for a better one, or says why not (startUpgrade).
-// Of one in several versions it is for each that wants it (actOnVersions).
+// Of one in several versions it does so for each (actOnVersions).
 func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Action) (string, error) {
 	if !p.allows("sources.manage") {
 		return "", ErrForbidden
@@ -108,10 +108,10 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 }
 
 // searchAsk is what a Search of a title reads before its transaction (askSearch): the
-// episode that the catalogue has at its key, and what an upgrade of its copy asks.
+// episode that the catalogue has at its key, and what an upgrade of its copies asks.
 type searchAsk struct {
 	now    Story
-	better upgradeAsk
+	better map[int64]upgradeAsk // by the rows of the title that are pressed
 	// list: the title has its turn in a list of titles that are searched for, and nobody
 	// pressed for it alone. It is the same Search, with two differences. A copy at its
 	// profile's target stays (ErrReached), and a title that waits because nothing was
@@ -125,12 +125,15 @@ type searchAsk struct {
 	since time.Time
 	// answer is what a search has found already that is better than the copy: the upgrade
 	// goes by that and asks nobody. Without a copy to replace there is none (ErrChanged).
-	answer json.RawMessage
+	answer []Pick
 }
 
 // askSearch reads that for the title at key. It asks no provider.
 func (s Service) askSearch(ctx context.Context, key core.RatingKey) (searchAsk, error) {
-	better := s.askUpgrade(ctx, key)
+	better, err := s.askUpgrade(ctx, key)
+	if err != nil {
+		return searchAsk{}, err
+	}
 	at, _, err := s.episodeAt(ctx, key)
 	return searchAsk{now: at.Story, better: better}, err
 }
@@ -138,9 +141,14 @@ func (s Service) askSearch(ctx context.Context, key core.RatingKey) (searchAsk, 
 // errCopied passes over a title in a list that is only for what misses a copy.
 var errCopied = errors.New("keep: the title misses no copy")
 
-// listBatch begins the batches of the jobs that a list of titles made (Job.OfList). No
-// other batch has a small letter.
-const listBatch = "list-"
+const (
+	// listBatch begins the batches of the jobs that a list of titles made (Job.OfList).
+	listBatch = "list-"
+	// pressBatch begins those of the jobs that a person made by keeping a title in one more
+	// version: somebody waits for it, whoever wants the title itself (Job.Unattended). No
+	// other batch has a small letter.
+	pressBatch = "press-"
+)
 
 // ofListSQL is Job.OfList for the job j.
 const ofListSQL = `substr(j.batch,1,5)='` + listBatch + `'`
@@ -226,7 +234,7 @@ func (st *Store) act(ctx context.Context, tx *sql.Tx, k Keep, a Action, ask sear
 	if err != nil {
 		return Job{}, err
 	}
-	cur, err := activeJob(ctx, tx, k.ID, k.TitleKey)
+	cur, err := st.activeJob(ctx, tx, k.ID, k.TitleKey)
 	if err == nil && a == ActionRetry && cur.Kind == JobUpgrade {
 		return Job{}, ErrNotEligible // the title waits for nothing
 	}
@@ -240,7 +248,7 @@ func (st *Store) act(ctx context.Context, tx *sql.Tx, k Keep, a Action, ask sear
 		return Job{}, ErrBusy
 	}
 	repairs := cur.Kind == JobPutBack // nobody pressed for it
-	if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || !cur.givesWay()) {
+	if err == nil && cur.Status != JobParked && !repairs && (a != ActionSearch || !cur.givesWay() && (ask.list || !cur.triesListed())) {
 		return Job{}, ErrBusy
 	}
 	if a == ActionSearch && (err == nil || errors.Is(err, ErrNotFound)) {
@@ -249,11 +257,15 @@ func (st *Store) act(ctx context.Context, tx *sql.Tx, k Keep, a Action, ask sear
 			return Job{}, cmp.Or(perr, ErrPicked)
 		}
 		if better {
+			found := ""
+			if ask.answer != nil {
+				found = WithAnswer("", ask.answer, false)
+			}
 			replaces := &cur
 			if err != nil {
 				replaces = nil
 			}
-			job, made, uerr := st.startUpgrade(ctx, k, k.TitleKey, ask, replaces, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobUpgrade, Batch: batch, ResumeRelease: withAnswer("", ask.answer)})
+			job, made, uerr := st.startUpgrade(ctx, k, k.TitleKey, ask, replaces, Job{KeepID: k.ID, TitleKey: k.TitleKey, Kind: JobUpgrade, Batch: batch, ResumeRelease: found})
 			if uerr != nil || made {
 				return job, uerr
 			}
@@ -302,14 +314,14 @@ func (st *Store) act(ctx context.Context, tx *sql.Tx, k Keep, a Action, ask sear
 }
 
 // actOnVersions is Act for a title in several versions, by the rows that stand (all), for
-// those of them that are pressed (ofVersion). A Search is for all of these that miss a copy,
-// in one batch; if none does it looks for a better copy of the first, as in a title with one
-// version. What one version refuses, for it is at work, its profile is gone or a pick has
-// the say, is the answer only if no other goes on. But a title whose key is another
-// episode's now is given up in all versions at once, whichever is pressed: that waits until
-// none is at work.
+// those of them that are pressed (ofVersion). A Search is for all of these, in one batch and
+// with one round of questions: for the copy of each that misses one, and for a better copy of
+// each other, by its own copy and profile. What one version refuses (refusesOne) is the answer
+// only if no other goes on, first that of one that misses its copy. But a title whose key is
+// another episode's now is given up in all versions at once, whichever is pressed: that waits
+// until none is at work.
 func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, rows []Keep, a Action, ask searchAsk) (next Job, err error) {
-	better := true
+	var held []Keep // those that have their copy
 	if a == ActionSearch {
 		givenUp, err := st.givenUp(ctx, tx, all, ask.now)
 		if err != nil {
@@ -329,14 +341,12 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 				missing = append(missing, r)
 			case err != nil && !errors.Is(err, ErrAccountFrozen):
 				return Job{}, err
+			case !ask.missing:
+				held = append(held, r)
 			}
 		}
-		if len(missing) > 0 {
-			rows, better = missing, false
-		} else if ask.missing {
+		if rows = slices.Concat(missing, held); len(rows) == 0 {
 			return Job{}, errCopied
-		} else {
-			rows = rows[:min(1, len(rows))]
 		}
 	}
 	batch, refused := ask.batch(), ErrNotEligible
@@ -344,7 +354,7 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 		err := cmp.Or(s.profileGone(r), st.eligible(ctx, r.ID))
 		var j Job
 		if err == nil {
-			j, err = st.act(ctx, tx, r, a, ask, better, batch)
+			j, err = st.act(ctx, tx, r, a, ask, i >= len(rows)-len(held), batch)
 		}
 		switch {
 		case err == nil && next.ID == 0:
@@ -366,7 +376,9 @@ func (s Service) actOnVersions(ctx context.Context, tx *sql.Tx, st *Store, all, 
 
 // refusesOne reports that a Search is refused for a version, which keeps no other from it.
 func refusesOne(err error) bool {
-	return errors.Is(err, ErrBusy) || errors.Is(err, ErrNotEligible) || errors.Is(err, ErrPicked) || errors.Is(err, ErrProfileGone)
+	return slices.ContainsFunc([]error{ErrBusy, ErrNotEligible, ErrPicked, ErrProfileGone, // of any
+		ErrUpgradesOff, ErrUnknownTarget, ErrUnknownCopy, ErrAccountFrozen, ErrReached, ErrOlderServer, // of one that has its copy
+	}, func(no error) bool { return errors.Is(err, no) })
 }
 
 // givenUp reports whether the title whose versions have these rows is given up to the
@@ -397,7 +409,7 @@ func (s *Store) busy(ctx context.Context, tx *sql.Tx, k Keep) (bool, error) {
 	if err != nil || len(open) > 0 {
 		return true, err
 	}
-	j, err := activeJob(ctx, tx, k.ID, k.TitleKey)
+	j, err := s.activeJob(ctx, tx, k.ID, k.TitleKey)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}

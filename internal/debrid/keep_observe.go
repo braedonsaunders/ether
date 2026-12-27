@@ -395,7 +395,7 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 	o = s.keepView(e, cfg, k)
 	current, caller := o.Current, ctx
 	read := func(ctx context.Context, fn func(context.Context) error) error {
-		return s.readForKeep(ctx, e, current, fn)
+		return s.readWithin(ctx, e, keepWalkTimeout, current, fn)
 	}
 	hook, _ := ctx.Value(keepReadKey{}).(keepReadHook)
 	if clock == nil {
@@ -456,11 +456,11 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 }
 
 // keepHeldBack reports a read Ether itself kept from being made, or from being
-// finished: its last request never left, the caller left, or Play goes first.
-// An account that takes longer than keepReadTimeout is not that, nor is one that
+// finished: its last request never left, the caller left, or Play goes first, also between
+// two pages. An account that takes longer than its time is not that, nor is one that
 // answers Ether to slow down.
 func keepHeldBack(caller context.Context, whole *keepWhole, err error) bool {
-	return !whole.asked.Load() || caller.Err() != nil && !errors.Is(context.Cause(caller), errKeepReadSlow) || errors.Is(err, core.ErrForegroundOnly)
+	return !whole.asked.Load() || caller.Err() != nil && !errors.Is(context.Cause(caller), errKeepReadSlow) || errors.Is(err, core.ErrForegroundOnly) || errors.Is(err, core.ErrWaitingForSlot)
 }
 
 // keepView is an account with its by-id reads and no listing, k what is known of it.
@@ -504,16 +504,34 @@ func (s *Service) keepView(e *entry, cfg config.DebridProvider, k *keepKnown) Ob
 
 const keepReadTimeout = 20 * time.Second
 
+// keepWalkTimeout is the time of a reading of a whole account, which can take many
+// requests. Each of them has 20 s (newProviderAPIClient), and between two of them it gives
+// way to a Play that waits for the account's slot.
+const keepWalkTimeout = 3 * time.Minute
+
+// keepGivesWayKey holds whether a Play waits for what a Keep reading has.
+type keepGivesWayKey struct{}
+
+func keepGivesWay(ctx context.Context) bool {
+	waits, _ := ctx.Value(keepGivesWayKey{}).(func() bool)
+	return waits != nil && waits()
+}
+
 var errKeepReadSlow = errors.New("debrid: the account did not answer in time")
 
 // readForKeep runs fn on e under a Keep reading's refusals (e no longer
 // current, explicit Play, the breaker's pause, a busy account), on the kept
 // background lane, within 20 s.
 func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool, fn func(context.Context) error) error {
+	return s.readWithin(ctx, e, keepReadTimeout, current, fn)
+}
+
+// readWithin is readForKeep with another time.
+func (s *Service) readWithin(ctx context.Context, e *entry, most time.Duration, current func() bool, fn func(context.Context) error) error {
 	if !current() || core.ExplicitPlay(ctx) {
 		return keepUnsent{ErrListIncomplete}
 	}
-	ctx, cancel := context.WithTimeoutCause(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), keepReadTimeout, errKeepReadSlow)
+	ctx, cancel := context.WithTimeoutCause(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), most, errKeepReadSlow)
 	defer cancel()
 	if err := e.blocked(s.now()); err != nil {
 		return keepUnsent{err}
@@ -522,7 +540,7 @@ func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool
 		return keepUnsent{err}
 	}
 	defer e.release()
-	return e.withCooldown(fn(ctx))
+	return e.withCooldown(fn(context.WithValue(ctx, keepGivesWayKey{}, e.sem.wanted)))
 }
 
 // keepUnsent is why a Keep reading sent nothing.
@@ -710,7 +728,8 @@ func (w *keepWhole) complete() bool { return w == nil || !w.part.Load() }
 // LastKeepReading is the last whole reading of an account, with the account's
 // by-id reads and no request, for an open add (its id) that has been looked for
 // a while. ok is false when that add is to have the account read again: once in
-// keepReadingLife, whatever is read for others in between.
+// keepReadingLife, whatever is read for others in between. Without an add it is any that
+// still counts.
 func (s *Service) LastKeepReading(providerID, add string) (o Observation, ok bool) {
 	e := s.entryByID(providerID)
 	if e == nil {
@@ -736,7 +755,7 @@ func (s *Service) observeOneAccount(ctx context.Context, e *entry, providerID st
 	if e == nil || !keepPolicies[e.config().Kind].lists {
 		return Observation{ProviderID: providerID, Err: ErrUnsupported}
 	}
-	deadline := time.Now().Add(keepReadTimeout)
+	deadline := time.Now().Add(keepWalkTimeout)
 	o := s.observeKeepAccount(ctx, e, e.config(), clock)
 	o.deadline = deadline
 	if facts := o.copyFacts; facts != nil {

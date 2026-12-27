@@ -32,7 +32,7 @@ const theOne, theOther = "ix", "ix2"
 func newOneWorld(t *testing.T, feeds bool) *oneWorld {
 	t.Helper()
 	w := &oneWorld{fedHousehold: newFedHousehold(t), has: map[core.RatingKey]string{}}
-	w.of = &OneSource{ID: theOne, Name: "One", On: true, Torrents: true, NZBs: true, MayAsk: func(profile string) bool { return profile != "Elsewhere" }}
+	w.of = &OneSource{ID: theOne, Name: "One", On: true, Torrents: true, NZBs: true, MayAsk: func(as core.KeepAsker) bool { return as.Profile != "Elsewhere" }}
 	if !feeds {
 		w.feeds = nil
 	}
@@ -63,7 +63,7 @@ func (w *oneWorld) again() {
 		}
 		return title(ctx, key)
 	}
-	svc.Review = func(ctx context.Context, t *core.Title, _ string) (r core.KeepReview, err error) {
+	svc.Review = func(ctx context.Context, t *core.Title, _ core.KeepAsker) (r core.KeepReview, err error) {
 		if !w.hears(ctx, t.Key, fmt.Sprint("film ", t.Key.TMDB())) {
 			return r, core.ErrSourceUnavailable
 		}
@@ -76,6 +76,10 @@ func (w *oneWorld) again() {
 			r.Eligible, r.Steps = append(r.Eligible, rel), append(r.Steps, 1)
 		}
 		return r, nil
+	}
+	svc.ReviewVersions = func(ctx context.Context, t *core.Title, of []core.KeepAsker) ([]core.KeepSeasonReview, error) {
+		r, err := svc.Review(ctx, t, of[0])
+		return slices.Repeat([]core.KeepSeasonReview{{KeepReview: r, Err: err}}, len(of)), nil
 	}
 	seasons := svc.ReviewSeason
 	svc.ReviewSeason = func(ctx context.Context, of []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
@@ -198,12 +202,12 @@ func TestLookForAtOneSource(t *testing.T) {
 		for _, p := range picks {
 			got = append(got, fmt.Sprint(p.Release, " ", p.Protocol, " ", p.GUID))
 		}
-		if !slices.Equal(w.asks, []string{"film 1"}) || !slices.Equal(got, []string{"t1  ", "n1 usenet guid-n1", "n2 usenet guid-n2"}) || !j.ForList() || j.OfList() {
+		if !slices.Equal(w.asks, []string{"film 1"}) || !slices.Equal(got, []string{"t1  ", "n1 usenet guid-n1", "n2 usenet guid-n2"}) || !j.Unattended(false) || j.OfList() {
 			t.Errorf("feeds %v: asked %v, offered %v, %+v", feeds, w.asks, got, j)
 		}
 		w.comesToNothing(j)
 		l := w.ends(nil)
-		if j = must(w.s.Job(t.Context(), film.ID)); !j.WaitUntil.Equal(film.WaitUntil) || j.Outcome != film.Outcome || j.ForList() || len(w.asks) != 1 {
+		if j = must(w.s.Job(t.Context(), film.ID)); !j.WaitUntil.Equal(film.WaitUntil) || j.Outcome != film.Outcome || j.Unattended(false) || len(w.asks) != 1 {
 			t.Errorf("feeds %v: it does not wait as before: %+v, %v", feeds, j, w.asks)
 		}
 		if l.Searched != 1 || l.Began != 1 || len(l.Passed) != 0 {
@@ -240,6 +244,93 @@ func TestNotLookedForAtOneSource(t *testing.T) {
 		w.search(j.TitleKey)
 		if l := w.ends(nil); len(w.asks) != 0 || l.Passed[tc.want] != 1 || l.Searched != 0 {
 			t.Errorf("%s: asked %v, %+v", name, w.asks, l)
+		}
+	}
+}
+
+// A title in several versions is one search there, ranked for each version that may use the
+// indexer, also beside one with the same profile. One that does not answer is not asked again
+// for the next version.
+func TestVersionsAtOneSource(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		first, far bool // who may use it
+		silent     bool
+	}{
+		{"both may", true, true, false}, {"the further one alone", false, true, false}, {"the first alone", true, false, false}, {"nobody", false, false, false}, {"it does not answer", true, true, true},
+	} {
+		w := newOneWorld(t, false)
+		film := w.waiting(core.MovieKey(1), nil)
+		const profile = "HD"
+		must(w.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile=? WHERE id=?`, profile, film.KeepID))
+		keptIn(t, w.s, film.TitleKey, []Version{{AutoSlot, profile}, {"far", profile}})
+		second := versionRow(t, w.s, film.TitleKey, "far")
+		for _, id := range []int64{film.KeepID, second.ID} { // both wait, whatever that began
+			jobs := must(w.s.Jobs(t.Context(), id))
+			if len(jobs) == 0 {
+				jobs = []Job{must(w.s.AddJob(t.Context(), Job{KeepID: id, TitleKey: film.TitleKey, Kind: JobAdd}))}
+			}
+			j := jobs[len(jobs)-1]
+			j.Status, j.Outcome, j.WaitUntil = JobParked, JobNoRelease, w.clock.db.Add(6*time.Hour)
+			must(w.s.UpdateJob(t.Context(), j))
+		}
+		w.has[film.TitleKey] = "t1"
+		w.of.MayAsk = func(as core.KeepAsker) bool {
+			return as.Profile == profile && (as.Version == "" && tc.first || as.Version == "far" && tc.far)
+		}
+		if tc.silent {
+			w.how = func(core.RatingKey) (core.SourceAnswer, time.Time) { return core.SourceFailed, time.Time{} }
+		}
+		w.search(film.TitleKey)
+		turned(w.seasons.Next(t.Context()))
+		if once := tc.first || tc.far; len(w.asks) != map[bool]int{true: 1}[once] || (len(w.seasons.One.titles) > 0) != (once && !tc.silent) {
+			t.Errorf("%s: asked %v, found for %d titles", tc.name, w.asks, len(w.seasons.One.titles))
+		}
+		for _, found := range w.seasons.One.titles {
+			_, one := found.picks[film.KeepID]
+			if _, two := found.picks[second.ID]; one != tc.first || two != tc.far {
+				t.Errorf("%s: offered to the first: %v, to the further one: %v", tc.name, one, two)
+			}
+		}
+	}
+}
+
+// What one version got is offered if the ranking for another one failed: the source is not asked
+// again for it.
+func TestOneVersionFailsAtOneSource(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		w := newOneWorld(t, false)
+		film := w.waiting(core.MovieKey(1), nil)
+		must(w.db.ExecContext(t.Context(), `UPDATE keep_titles SET profile='HD' WHERE id=?`, film.KeepID))
+		keptIn(t, w.s, film.TitleKey, []Version{{AutoSlot, "HD"}, {"far", "4K"}})
+		second := versionRow(t, w.s, film.TitleKey, "far")
+		jobs := must(w.s.Jobs(t.Context(), second.ID))
+		if len(jobs) == 0 {
+			jobs = []Job{must(w.s.AddJob(t.Context(), Job{KeepID: second.ID, TitleKey: film.TitleKey, Kind: JobAdd}))}
+		}
+		j := jobs[len(jobs)-1]
+		j.Status, j.Outcome, j.WaitUntil = JobParked, JobNoRelease, w.clock.db.Add(6*time.Hour)
+		must(w.s.UpdateJob(t.Context(), j))
+		w.has[film.TitleKey] = "t1"
+		one := w.seasons.One
+		review := one.Service.ReviewVersions
+		one.Service.ReviewVersions = func(ctx context.Context, title *core.Title, of []core.KeepAsker) ([]core.KeepSeasonReview, error) {
+			out, err := review(ctx, title, of)
+			for i, as := range of {
+				if all || as.Version == "far" {
+					out[i] = core.KeepSeasonReview{Err: errors.New("it cannot be ranked")}
+				}
+			}
+			return out, err
+		}
+		w.search(film.TitleKey)
+		_, _, err := w.seasons.Next(t.Context())
+		got := false
+		for _, found := range one.titles {
+			got = len(found.picks[film.KeepID]) > 0 && len(found.picks) == 1
+		}
+		if len(w.asks) != 1 || err == nil || got == all {
+			t.Errorf("all fail %v: asked %v, the first was offered something: %v, %v", all, w.asks, got, err)
 		}
 	}
 }
@@ -323,6 +414,27 @@ func TestFoundAtOneSourceIsOfferedAgain(t *testing.T) {
 	w.later(seasonRetry)
 	if w.work(); isFed(job()) || len(w.asks) != 1 || w.seasons.One.titles[titleFound{film.TitleKey, theOne}] != nil {
 		t.Errorf("offered once more, or asked %v", w.asks)
+	}
+}
+
+// A title whose job waits for another version holds up no other one of the list.
+func TestWaitForAVersionHoldsNoList(t *testing.T) {
+	w := newOneWorld(t, false)
+	first, second := w.waiting(core.MovieKey(1), nil), w.waiting(core.MovieKey(2), nil)
+	w.has[first.TitleKey], w.has[second.TitleKey] = "a", "b"
+	w.search(first.TitleKey, second.TitleKey)
+	w.work()
+	j := must(w.s.Job(t.Context(), first.ID))
+	if !isFed(j) || isFed(must(w.s.Job(t.Context(), second.ID))) {
+		t.Fatalf("offered %+v", j)
+	}
+	j.Outcome, j.WaitUntil, j.OthersUntil = JobDownloading, w.clock.db.Add(time.Hour), w.clock.db.Add(OthersWait)
+	must(w.s.UpdateJob(t.Context(), j))
+	for n := 0; n < 5 && !isFed(must(w.s.Job(t.Context(), second.ID))); n++ {
+		w.later(w.work())
+	}
+	if at := w.clock.db.Sub(testEpoch); !isFed(must(w.s.Job(t.Context(), second.ID))) || at >= seasonRetry {
+		t.Errorf("the other one waits for it, after %s", at)
 	}
 }
 
@@ -447,6 +559,9 @@ func TestOneSourceEdited(t *testing.T) {
 // is so without feeds, and for a show that takes none.
 func TestSeasonAtOneSource(t *testing.T) {
 	season := func(n int64) core.RatingKey { return core.SeasonKey(n, 1) }
+	saves := func(w *oneWorld) {
+		w.of.Torrents, w.seasons.NZBs = false, func() string { return "set" }
+	}
 	for name, tc := range map[string]struct {
 		feeds bool
 		set   func(w *oneWorld, show Keep)
@@ -458,8 +573,12 @@ func TestSeasonAtOneSource(t *testing.T) {
 		"without feeds":               {ask: 1, sent: true},
 		"a show that takes none":      {feeds: true, set: func(w *oneWorld, k Keep) { w.edit(k, ShowEdit{Feeds: new(bool)}) }, ask: 1, sent: true},
 		"a show without automatic":    {feeds: true, set: func(w *oneWorld, k Keep) { w.edit(k, ShowEdit{Auto: new(bool)}) }, want: PassedUnwanted},
-		"a source that has NZBs only": {set: func(w *oneWorld, _ Keep) { w.of.Torrents = false }, want: PassedNoSource},
-		"no profile may use it":       {set: func(w *oneWorld, k Keep) { w.set(k.TitleKey.TMDB(), 0, "Elsewhere") }, want: PassedNoSource},
+		"a source that has NZBs only": {set: func(w *oneWorld, _ Keep) { saves(w) }, ask: 1, sent: true},
+		"and somewhere a server that knows none of a season": {set: func(w *oneWorld, _ Keep) {
+			saves(w)
+			w.seasons.NZBsKnown = func(context.Context) (bool, error) { return false, nil }
+		}, want: PassedNoSource},
+		"no profile may use it": {set: func(w *oneWorld, k Keep) { w.set(k.TitleKey.TMDB(), 0, "Elsewhere") }, want: PassedNoSource},
 		"all is there": {set: func(w *oneWorld, k Keep) {
 			w.names[fedHash("pack")] = "pack"
 			for e := 1; e <= 3; e++ {
@@ -475,13 +594,15 @@ func TestSeasonAtOneSource(t *testing.T) {
 			w.settles()
 		}
 		for e := 1; e <= 3; e++ {
-			w.has[core.EpisodeKey(1, 1, e)] = "pack:2*"
+			if w.has[core.EpisodeKey(1, 1, e)] = "pack:2*"; !w.of.Torrents {
+				w.has[core.EpisodeKey(1, 1, e)] = "nzb:2*"
+			}
 		}
 		before := w.searched(1, 1)
 		w.search(season(1))
 		l := w.ends(nil)
 		w.work()
-		if len(w.asks) != tc.ask || slices.Contains(w.sent, "pack") != tc.sent || tc.sent && (l.Searched != 1 || l.Began != 1) || !tc.sent && l.Passed[tc.want] != 1 {
+		if len(w.asks) != tc.ask || (slices.Contains(w.sent, "pack") || slices.Contains(w.sent, "nzb")) != tc.sent || tc.sent && (l.Searched != 1 || l.Began != 1) || !tc.sent && l.Passed[tc.want] != 1 {
 			t.Errorf("%s: asked %v, sent %v, %+v", name, w.asks, w.sent, l)
 		}
 		if after := w.searched(1, 1); tc.sent && after != before {
@@ -492,6 +613,22 @@ func TestSeasonAtOneSource(t *testing.T) {
 
 func (w *oneWorld) episode3(show Keep, e int) int64 {
 	return w.household.of(show.TitleKey.TMDB(), 1, e).ID
+}
+
+// What was found for a season is joined to its episodes for seven days, whether or not a list
+// goes on meanwhile.
+func TestSeasonsFindsAreOldAfterAWeek(t *testing.T) {
+	for _, tc := range []struct {
+		after time.Duration
+		joins bool
+	}{{0, true}, {fedFor - time.Second, true}, {fedFor, false}} {
+		season, now := seasonKey{show: core.ShowKey(1), season: 1}, time.UnixMilli(1_900_000_000_000)
+		o := &AtOne{seasons: map[seasonKey][]foundSeason{season: {{source: "one", at: now, episodes: []foundEpisode{{keep: 7, as: core.KeepAsker{Profile: "HD"}}}}}}}
+		f := &seasonFacts{now: now.Add(tc.after), missing: []missingEpisode{{KeepID: 7, KeepAsker: core.KeepAsker{Profile: "HD"}}}}
+		if some := o.joinTo(f, season, []int{0}); some != tc.joins || o.found() != tc.joins {
+			t.Errorf("after %s: joined %v, still there %v", tc.after, some, o.found())
+		}
+	}
 }
 
 // The list that a person begins has what misses its copy, seasons first, then what people
@@ -885,10 +1022,10 @@ func TestWhatOneSourceServes(t *testing.T) {
 	}{
 		"torrents and NZBs":     {func(*OneSource) {}, []WalkTitle{season, {Key: film}, {Key: anime}}, nil},
 		"torrents":              {func(o *OneSource) { o.NZBs = false }, []WalkTitle{season, {Key: film}, {Key: anime}}, nil},
-		"NZBs":                  {func(o *OneSource) { o.Torrents = false }, []WalkTitle{{Key: film}, {Key: anime}}, nil},
+		"NZBs":                  {func(o *OneSource) { o.Torrents = false }, []WalkTitle{season, {Key: film}, {Key: anime}}, nil},
 		"nothing that is taken": {func(o *OneSource) { o.Torrents, o.NZBs = false, false }, nil, ErrWalkEmpty},
 		"only anime":            {func(o *OneSource) { o.Anime = true }, []WalkTitle{{Key: anime}}, nil},
-		"for no profile":        {func(o *OneSource) { o.MayAsk = func(string) bool { return false } }, nil, ErrWalkEmpty},
+		"for no profile":        {func(o *OneSource) { o.MayAsk = func(core.KeepAsker) bool { return false } }, nil, ErrWalkEmpty},
 		"no day":                {func(o *OneSource) { o.Limited = true }, []WalkTitle{season, {Key: film}, {Key: anime}}, ErrSourceDay},
 		"not heard of yet":      {func(o *OneSource) { o.Unheard = true }, []WalkTitle{season, {Key: film}, {Key: anime}}, nil},
 		"off":                   {func(o *OneSource) { o.On = false }, []WalkTitle{season, {Key: film}, {Key: anime}}, ErrSourceOff},

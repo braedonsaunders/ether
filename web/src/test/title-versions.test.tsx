@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -89,6 +91,13 @@ describe("the versions of a title", () => {
     expect(screen.queryByRole("button", { name: "As the household has it" })).toBeNull();
   });
 
+  it("say of which one nobody is left to ask", async () => {
+    open(answer({}, [ready, { ...missing, noSources: true }]));
+    const nobody = "With this profile nobody is left to ask for this version.";
+    (await line("Phones")).getByText(nobody);
+    expect((await line("At home")).queryByText(nobody)).toBeNull();
+  });
+
   it("are switched one by one, by the ids of the settings", async () => {
     const server = open(answer());
     fireEvent.click((await line("TV")).getByRole("switch"));
@@ -156,6 +165,167 @@ describe("the versions of a title", () => {
     await act(() => vi.advanceTimersByTimeAsync(5000));
     (await line("At home")).getByText(/^Nothing better found/);
     expect((await line("Phones")).queryByText(/^Replaced by/)).toBeNull();
+  });
+
+  it("are searched for with one press, and each says what came of it", async () => {
+    const server = open(answer());
+    const all = await screen.findByRole("button", { name: "Search for all versions" });
+    fireEvent.click(all);
+    server.read = answer({}, [
+      { ...ready, upgrade: { state: "below", searching: true } },
+      { ...missing, working: true },
+    ]);
+    await settle();
+    expect(server.sent).toEqual([READ, `POST /kept/${FILM}/search`, READ]);
+    expect(all).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(all);
+    await settle();
+    expect(server.sent).toHaveLength(3);
+    const at = new Date().toISOString();
+    server.read = answer({}, undefined, [{ event: "searched", at, result: "none-better" }]);
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    (await line("At home")).getByText(/^Nothing better found/);
+    expect(all).toHaveAttribute("aria-disabled", "false");
+  });
+
+  it("can be searched for together while one is looked for already", async () => {
+    open(answer({}, [ready, { ...missing, working: true }]));
+    const all = await screen.findByRole("button", { name: "Search for all versions" });
+    expect(all).toHaveAttribute("aria-disabled", "false");
+  });
+
+  it("say why nothing is searched for", async () => {
+    open(answer(), () => refuse(409, "a_later_code"));
+    fireEvent.click(await screen.findByRole("button", { name: "Search for all versions" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/^server says a_later_code$/);
+  });
+
+  it("tell of a common search only where it was begun", async () => {
+    const off: KeptCopyTitle = { ...ready, version: "v_2", upgrade: { state: "off" } };
+    const all = [HOME, PHONES, { ...TV, kept: true }];
+    const server = open(answer({ all }, [ready, missing, off]));
+    fireEvent.click(await screen.findByRole("button", { name: "Search for all versions" }));
+    server.read = answer({ all }, [
+      { ...ready, upgrade: { state: "below", searching: true } },
+      { ...missing, working: true },
+      off,
+    ]);
+    await settle();
+    const over = /^The search ended without a better copy/;
+    expect(screen.queryByText(over)).toBeNull();
+    // The one that missed its copy has its first, and the other has found nothing.
+    server.read = answer({ all }, [ready, { ...ready, version: "v_1" }, off]);
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    (await line("At home")).getByText(over);
+    expect((await line("Phones")).queryByText(over)).toBeNull();
+    expect((await line("TV")).queryByText(over)).toBeNull();
+  });
+
+  // The server's own words for it (internal/admin, TestKeptFollowsForThePage).
+  it("can be searched for while one waits for another's download", async () => {
+    const told = JSON.parse(
+      readFileSync(
+        path.resolve(__dirname, "../../../internal/admin/testdata/kept-follows.json"),
+        "utf8",
+      ),
+    ) as Record<"better" | "missing", KeptCopyTitle[]>;
+    const server = open(answer({}, told.better));
+    const all = await screen.findByRole("button", { name: "Search for all versions" });
+    expect(all).toHaveAttribute("aria-disabled", "false");
+    const home = (await line("At home")).getByRole("button", { name: /Looking for a better copy/ });
+    expect(home).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click((await line("Phones")).getByRole("button", { name: "Look for a better copy" }));
+    await settle();
+    expect(server.sent[1]).toBe(`POST /kept/${FILM}/search?version=v_1`);
+    // One that misses its copy as well, but not one that has its own add.
+    cleanup();
+    open(answer({}, told.missing));
+    (await line("Phones")).getByRole("button", { name: "Search" });
+    expect((await line("At home")).queryByRole("button")).toBeNull();
+  });
+
+  it("claim no search for one that was looked for already", async () => {
+    const searching = { state: "below", why: "quality", searching: true };
+    const server = open(
+      answer({}, [
+        { ...ready, upgrade: searching },
+        { ...ready, version: "v_1" },
+      ]),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Search for all versions" }));
+    server.read = answer({}, [
+      { ...ready, upgrade: searching },
+      { ...ready, version: "v_1", upgrade: searching },
+    ]);
+    await settle();
+    server.read = answer({}, [ready, { ...ready, version: "v_1" }]);
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    await settle();
+    (await line("Phones")).getByText("The search ended without a better copy.");
+    expect(
+      (await line("At home")).queryByText("The search ended without a better copy."),
+    ).toBeNull();
+  });
+
+  it("do not take a first copy for a search in vain", async () => {
+    const server = open(answer());
+    fireEvent.click((await line("Phones")).getByRole("button", { name: "Search" }));
+    server.read = answer({}, [ready, { ...missing, working: true }]);
+    await settle();
+    server.read = answer({}, [ready, { ...ready, version: "v_1" }]);
+    await act(() => vi.advanceTimersByTimeAsync(5000));
+    const phones = await line("Phones");
+    phones.getByText("SD · Ready");
+    expect(phones.queryByText(/^The search ended/)).toBeNull();
+  });
+
+  it("name the profile that replaces nothing, and tell it once", async () => {
+    const all = [
+      { ...HOME, kept: false },
+      { ...PHONES, id: "all" },
+      { ...TV, kept: true },
+    ];
+    const titles: KeptCopyTitle[] = [
+      { ...ready, version: "all" },
+      { ...ready, version: "v_2", upgrade: { state: "off" } },
+    ];
+    open(answer({ all }, titles), () => refuse(409, "upgrades_off"));
+    fireEvent.click(await screen.findByRole("button", { name: "Search for all versions" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/HD/);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+  });
+
+  it("name the first one here whose profile replaces nothing", async () => {
+    const off = { ...ready, upgrade: { state: "off" } };
+    // The server has them the other way round. The first one cannot be bettered any more.
+    const titles = [ready, { ...off, version: "v_2" }, { ...off, version: "v_1" }];
+    const all = [HOME, PHONES, { ...TV, kept: true }];
+    open(answer({ all }, titles), () => refuse(409, "upgrades_off"));
+    fireEvent.click(await screen.findByRole("button", { name: "Search for all versions" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/SD/);
+  });
+
+  it("are searched for together also if only their show keeps them", async () => {
+    const server = open(answer({ byShow: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Search for all versions" }));
+    await settle();
+    expect(server.sent[1]).toBe(`POST /kept/${FILM}/search`);
+  });
+
+  it.each<[string, Partial<VersionsOfTitle>, KeptCopyTitle[]]>([
+    ["with one alone", { all: [HOME, { ...PHONES, kept: false }, TV] }, [ready]],
+    [
+      "with nothing to look for",
+      {},
+      [
+        { ...ready, upgrade: { state: "off" } },
+        { ...missing, pick: { status: "failed" } },
+      ],
+    ],
+  ])("have no common search %s", async (_, is, titles) => {
+    open(answer(is, titles));
+    await line("At home");
+    expect(screen.queryByRole("button", { name: "Search for all versions" })).toBeNull();
   });
 
   it("take back a pick for one of them", async () => {

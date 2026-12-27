@@ -37,7 +37,7 @@ CREATE TABLE newznab_account_cooldowns (
 type rateLimitState struct {
 	mu        sync.Mutex
 	account   cooldownAccount
-	keepUntil time.Time
+	keepUntil time.Time // for Keep alone (holdKeep)
 	until     time.Time // confirmed quota refusal
 	hintUntil time.Time // advisory header on a successful HTTP response
 	named     time.Time // the last of these that the service named itself (recordRateLimit)
@@ -180,20 +180,10 @@ func (c *Client) recordRateLimit(ctx context.Context, retryAfter string, cause e
 		named = until.After(now.Add(defaultRateLimitPause)) || ae != nil && (quotaDescription(ae.Description) || ae.DocumentCode == 500 || ae.DocumentCode == 501)
 	}
 	if named {
-		c.rate.mu.Lock()
-		if c.selectCooldownAccount() == c.requestCooldownAccount(ctx) {
-			c.rate.named = later(c.rate.named, until)
-		}
-		c.rate.mu.Unlock()
+		c.noteNamed(ctx, until)
 	}
-	if keepFlight(ctx) && c.Config().IsAddon() {
-		account := c.requestCooldownAccount(ctx)
-		c.rate.mu.Lock()
-		if c.selectCooldownAccount() == account {
-			until = later(until, c.rate.keepUntil)
-			c.rate.keepUntil = until
-		}
-		c.rate.mu.Unlock()
+	if keepFlight(ctx) {
+		until = c.holdKeep(ctx, until)
 		refused := &core.SourceCooldownError{Account: c.Name(), Until: until, Cause: errors.Join(core.ErrBudgetExhausted, cause), Named: c.namedPause(until)}
 		c.noteRefused(ctx, refused)
 		return refused
@@ -241,6 +231,32 @@ func (c *Client) namedPause(until time.Time) bool {
 	c.rate.mu.Lock()
 	defer c.rate.mu.Unlock()
 	return !until.After(later(c.rate.named, c.rate.hintUntil))
+}
+
+// noteNamed notes that the service named a pause until then itself (namedPause).
+func (c *Client) noteNamed(ctx context.Context, until time.Time) {
+	c.rate.mu.Lock()
+	defer c.rate.mu.Unlock()
+	if c.selectCooldownAccount() == c.requestCooldownAccount(ctx) {
+		c.rate.named = later(c.rate.named, until)
+	}
+}
+
+// holdKeep has Keep alone hold still until then, for what the site said to one of its own
+// requests, a refusal or that nothing is left: nobody waits for Keep. If the site refuses a
+// Play as well, that one's own answer pauses all.
+func (c *Client) holdKeep(ctx context.Context, until time.Time) time.Time {
+	account := c.requestCooldownAccount(ctx)
+	c.rate.mu.Lock()
+	defer c.rate.mu.Unlock()
+	if c.selectCooldownAccount() != account {
+		return until
+	}
+	if !c.now().Before(c.rate.keepUntil) {
+		c.log.Warn("indexer asked Keep to slow down", "indexer", c.Config().Name, "indexer_id", c.indexerID(), "retry_at", until)
+	}
+	c.rate.keepUntil = later(until, c.rate.keepUntil)
+	return c.rate.keepUntil
 }
 
 func (c *Client) accountCooldown(ctx context.Context) error {
@@ -339,6 +355,11 @@ func (c *Client) responseRateHeaders(ctx context.Context, resp *http.Response) (
 	pause, valid := retryafter.Parse(retry, now, maxRateLimitPause)
 	return retry, func() {
 		if !valid || throttled || resp.StatusCode >= 400 {
+			return
+		}
+		if keepFlight(ctx) {
+			c.noteNamed(ctx, now.Add(pause))
+			c.holdKeep(ctx, now.Add(pause))
 			return
 		}
 		if window <= maxShortWindow {

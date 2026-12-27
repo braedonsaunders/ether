@@ -493,7 +493,8 @@ export interface KeepVersion {
 
 export interface EtherConfig {
   mediux?: { disabled: boolean };
-  keep?: { enabled: boolean; versions?: KeepVersion[] | null };
+  /** tries: how many releases Keep tries for a title, 0 or missing for 10. */
+  keep?: { enabled: boolean; versions?: KeepVersion[] | null; tries?: number };
   prowlarr?: { disabled?: boolean };
   frontends?: Record<
     string,

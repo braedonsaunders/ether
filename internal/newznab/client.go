@@ -150,6 +150,13 @@ type SeasonBackend interface {
 	ReadsSeason(ctx context.Context, req core.SearchRequest) bool
 }
 
+// KeepTurnBackend is a Backend with limits of its own. KeepTurn is how long it is until a
+// search with few requests of Keep's (core.WithFewRequests) can ask it, zero for now; never
+// says that Keep cannot ask it at any time.
+type KeepTurnBackend interface {
+	KeepTurn(ctx context.Context) (after time.Duration, never bool)
+}
+
 type seasonGuardKey struct{}
 
 // GuardSeasonRequest runs a season lookup's one real request (do) behind the

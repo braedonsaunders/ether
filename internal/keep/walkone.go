@@ -40,16 +40,15 @@ type OneSource struct {
 	Torrents, NZBs bool
 	// Anime says that it is asked for nothing else.
 	Anime bool
-	// MayAsk reports whether it may be asked for titles with the profile.
-	MayAsk func(profile string) bool
+	// MayAsk reports whether it may be asked for titles in the version.
+	MayAsk func(core.KeepAsker) bool
 }
 
 // never reports whether its daily limit leaves nothing for such a list on any day.
 func (o OneSource) never() bool { return o.Limited && o.Day == 0 }
 
-// takes reports whether it can have something that is taken for a title of the season, 0 for
-// a film or an episode with a job of its own. For the others of a season only torrents are.
-func (o OneSource) takes(season int) bool { return o.Torrents || season == 0 && o.NZBs }
+// takes reports whether it can have anything that is taken.
+func (o OneSource) takes() bool { return o.Torrents || o.NZBs }
 
 // AtOne is what the loop of the seasons knows of these lists, in one term of the leader.
 type AtOne struct {
@@ -98,7 +97,7 @@ type foundSeason struct {
 
 type foundEpisode struct {
 	keep    int64
-	profile string
+	as      core.KeepAsker
 	about   Story
 	review  core.KeepSeasonReview
 	lacking []string // the packs that are known not to have it
@@ -107,16 +106,13 @@ type foundEpisode struct {
 // joinTo joins what was found for a season to the lists of its episodes at these places, as
 // what the feeds brought is joined.
 func (o *AtOne) joinTo(f *seasonFacts, season seasonKey, at []int) (some bool) {
-	if o == nil {
-		return false
-	}
-	for _, one := range o.seasons[season] {
+	for _, one := range o.foundFor(season, f.now) {
 		var part []int
 		var found []core.KeepSeasonReview
 		for _, i := range at {
 			e := &f.missing[i]
 			k := slices.IndexFunc(one.episodes, func(o foundEpisode) bool {
-				return o.keep == e.KeepID && o.profile == e.Profile && !o.about.Other(e.About)
+				return o.keep == e.KeepID && o.as == e.KeepAsker && !o.about.Other(e.About)
 			})
 			if k < 0 {
 				continue
@@ -134,9 +130,18 @@ func (o *AtOne) joinTo(f *seasonFacts, season seasonKey, at []int) (some bool) {
 	return some
 }
 
-// has reports whether something was found for a season that is still offered.
-func (o *AtOne) has(season seasonKey) bool {
-	return o != nil && len(o.seasons[season]) > 0
+// foundFor is what was found for a season and is still offered.
+func (o *AtOne) foundFor(season seasonKey, now time.Time) []foundSeason {
+	if o == nil {
+		return nil
+	}
+	offered := slices.DeleteFunc(o.seasons[season], func(f foundSeason) bool { return now.Sub(f.at) >= fedFor })
+	if len(offered) == 0 {
+		delete(o.seasons, season)
+	} else {
+		o.seasons[season] = offered
+	}
+	return offered
 }
 
 // found reports whether something was found for some season that is still offered.
@@ -175,16 +180,13 @@ func (t *Seasons) atOne(ctx context.Context, now time.Time) (did bool, next time
 	if err != nil || len(lists) == 0 && len(o.titles) == 0 && len(o.seasons) == 0 {
 		return false, next, err
 	}
-	for season, f := range o.seasons {
-		if o.seasons[season] = slices.DeleteFunc(f, func(f foundSeason) bool { return now.Sub(f.at) >= fedFor }); len(o.seasons[season]) == 0 {
-			delete(o.seasons, season)
-		}
+	for season := range o.seasons {
+		o.foundFor(season, now)
 	}
-	full, err := t.Store.FullAccounts(ctx, t.takers(), now)
+	room, err := t.Store.noRoom(ctx, seasonMeans{takers: t.takers(), pauses: t.pauses(ctx)}, now)
 	if err != nil {
 		return false, next, err
 	}
-	room := NoRoom(t.takers(), full)
 	if did, next, err = o.offerAgain(ctx, room, now); did || err != nil || o.try != nil {
 		return did, next, err // the first one shows whether there is room at all
 	}
@@ -293,7 +295,7 @@ func (s Service) sourceRests(ctx context.Context, source string, room, now time.
 		why, until = WalkSourceOff, now.Add(walkRest)
 	case of.Unheard:
 		why, until = WalkResting, now.Add(walkRetry)
-	case !of.takes(0):
+	case !of.takes():
 		why, until = WalkAddsOff, now.Add(walkRest)
 	case !of.NZBs && !room.IsZero():
 		why, until = WalkRoom, room
@@ -301,14 +303,14 @@ func (s Service) sourceRests(ctx context.Context, source string, room, now time.
 	return of, why, until, err
 }
 
-// searching is the context of a search at one source, what records its answers, and what
-// has to be called after it.
-func (o *AtOne) searching(ctx context.Context, source string) (context.Context, *core.SourceAnswers, func(), error) {
+// searching is the context of a search at one source that has the time most, what records its
+// answers, and what has to be called after it.
+func (o *AtOne) searching(ctx context.Context, source string, most time.Duration) (context.Context, *core.SourceAnswers, func(), error) {
 	ctx, done, ok := o.Service.enter(ctx)
 	if !ok {
 		return nil, nil, nil, ErrClosing
 	}
-	ctx, stop := context.WithTimeout(ctx, seasonDeadline)
+	ctx, stop := context.WithTimeout(ctx, most)
 	ctx, answers := core.WithSourceAnswers(core.WithSlowList(core.WithOnlyIndexer(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), source)))
 	return ctx, answers, func() { stop(); done() }, nil
 }
@@ -320,7 +322,7 @@ func (o *AtOne) titleAtOne(ctx context.Context, key core.RatingKey, of OneSource
 	pass := func(why Passed) (listedSeason, bool, error) {
 		return listedSeason{walkEnd: walkEnd{passed: why}}, false, nil
 	}
-	if s.StoredTitle == nil || s.Review == nil {
+	if s.StoredTitle == nil || s.Review == nil || s.ReviewVersions == nil {
 		return end, false, ErrSearchFailed
 	}
 	jobs, title, err := o.waiting(ctx, key, now)
@@ -341,10 +343,10 @@ func (o *AtOne) titleAtOne(ctx context.Context, key core.RatingKey, of OneSource
 	if takes == nil || title.IsFutureRelease(now) {
 		return pass(PassedNotOut)
 	}
-	if jobs = slices.DeleteFunc(jobs, func(j waitingJob) bool { return !of.MayAsk(j.profile) }); len(jobs) == 0 {
+	if jobs = slices.DeleteFunc(jobs, func(j waitingJob) bool { return !of.MayAsk(j.as) }); len(jobs) == 0 {
 		return pass(PassedNoSource)
 	}
-	search, answers, done, err := o.searching(ctx, of.ID)
+	search, answers, done, err := o.searching(ctx, of.ID, seasonDeadline)
 	if err != nil {
 		return end, false, err
 	}
@@ -357,22 +359,18 @@ func (o *AtOne) titleAtOne(ctx context.Context, key core.RatingKey, of OneSource
 		later = o.Later()
 	}
 	found := &foundTitle{at: now, next: now, picks: map[int64][]Pick{}}
-	reviews := map[string]core.KeepReview{}
-	var failed error
+	var askers []core.KeepAsker
 	for _, j := range jobs {
-		review, had := reviews[j.profile]
-		if !had {
-			if err := guarded(func() (err error) {
-				review, err = s.Review(search, title, j.profile)
-				return err
-			}); err != nil && !errors.Is(err, core.ErrSourceUnavailable) && !errors.Is(err, core.ErrKeepUnranked) {
-				failed = errors.Join(failed, err)
-			}
-			reviews[j.profile] = review
+		if !slices.Contains(askers, j.as) {
+			askers = append(askers, j.as)
 		}
-		if ctx.Err() != nil {
-			return end, true, ctx.Err()
-		}
+	}
+	reviews, failed := s.reviewsOf(search, title, askers)
+	if ctx.Err() != nil {
+		return end, true, ctx.Err()
+	}
+	for _, j := range jobs {
+		review := reviews[j.as]
 		if review.Strict {
 			end.passed = PassedChosen
 			continue
@@ -388,13 +386,13 @@ func (o *AtOne) titleAtOne(ctx context.Context, key core.RatingKey, of OneSource
 	switch {
 	case answers.Noted() && !answers.Answered():
 		return listedSeason{silent: answers}, wasAsked(answers), nil
-	case failed != nil:
+	case failed != nil && len(found.picks) == 0:
 		return end, true, failed
 	case !answers.Noted():
 		end.passed = cmp.Or(end.passed, PassedNoSource)
 		return end, false, nil
 	}
-	end.passed = ""
+	end.passed, end.said = "", failed // of one version: what the others got is offered
 	if len(found.picks) > 0 {
 		if o.titles == nil {
 			o.titles = map[titleFound]*foundTitle{}
@@ -406,9 +404,30 @@ func (o *AtOne) titleAtOne(ctx context.Context, key core.RatingKey, of OneSource
 			next = now.Add(seasonRetry) // it was found, and is offered later
 		}
 		o.offeredNext(at, next)
-		end.began, end.said = !next.IsZero(), err
+		end.began, end.said = !next.IsZero(), errors.Join(failed, err)
 	}
 	return end, true, nil
+}
+
+// reviewsOf is what the sources of ctx have for a title, for each of these versions. They are
+// asked once.
+func (s Service) reviewsOf(ctx context.Context, title *core.Title, of []core.KeepAsker) (map[core.KeepAsker]core.KeepReview, error) {
+	out := make([]core.KeepSeasonReview, len(of))
+	err := guarded(func() (err error) {
+		if len(of) > 1 {
+			out, err = s.ReviewVersions(ctx, title, of)
+			return err
+		}
+		out[0].KeepReview, out[0].Err = s.Review(ctx, title, of[0])
+		return nil
+	})
+	reviews := map[core.KeepAsker]core.KeepReview{}
+	for i, r := range out {
+		if reviews[of[i]] = r.KeepReview; r.Err != nil && !errors.Is(r.Err, core.ErrSourceUnavailable) && !errors.Is(r.Err, core.ErrKeepUnranked) {
+			err = errors.Join(err, r.Err)
+		}
+	}
+	return reviews, err
 }
 
 // wasAsked reports whether a source that did not answer was asked, or can be another time. One
@@ -502,7 +521,7 @@ func (o *AtOne) offerAgain(ctx context.Context, room, now time.Time) (did bool, 
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return false, next, err
 		}
-		if _, fed := j.Fed(); err == nil && fed && j.active() && now.Before(o.try.since.Add(seasonRetry)) {
+		if _, fed := j.Fed(); err == nil && fed && j.AtWork() && now.Before(o.try.since.Add(seasonRetry)) {
 			open, err := s.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 			if err != nil {
 				return false, next, err
@@ -551,7 +570,7 @@ func (o *AtOne) offeredNext(found titleFound, at time.Time) {
 
 // seasonAtOne looks for the missing episodes of a season with one search. What there is goes
 // to the turn of the season, which takes only what it would take by itself: of a show that
-// gets its episodes by itself, and torrents alone.
+// gets its episodes by itself, and NZBs while seasons get them.
 func (t *Seasons) seasonAtOne(ctx context.Context, season seasonKey, of OneSource, now time.Time) (end listedSeason, asked bool, err error) {
 	o, s := t.One, t.One.Service
 	pass := func(why Passed) (listedSeason, bool, error) {
@@ -584,40 +603,36 @@ func (t *Seasons) seasonAtOne(ctx context.Context, season seasonKey, of OneSourc
 	case len(missing) == 0:
 		return pass(PassedCopied)
 	}
-	missing = slices.DeleteFunc(missing, func(e seasonEpisode) bool { return !of.MayAsk(e.keep.Profile) })
-	if len(missing) == 0 || !of.takes(season.season) {
+	missing = slices.DeleteFunc(missing, func(e seasonEpisode) bool { return !of.MayAsk(e.keep.Asker()) })
+	if len(missing) == 0 || !of.Torrents && !(of.NZBs && t.nzbs) {
 		return pass(PassedNoSource)
 	}
-	var ids []int64
-	for _, e := range missing {
-		ids = append(ids, e.keep.ID)
-	}
-	vacant, err := s.Store.Vacancies(ctx, ids)
-	if err != nil {
+	if missing, _, err = s.Store.vacant(ctx, missing); err != nil {
 		return end, false, err
 	}
-	missing = slices.DeleteFunc(missing, func(e seasonEpisode) bool { _, ok := vacant[e.keep.ID]; return !ok })
 	if len(missing) == 0 {
 		return pass(PassedBusy)
 	}
 	if missing, _ = s.rankedEpisodes(ctx, season, nil, missing); len(missing) == 0 {
 		return pass(PassedNotOut)
 	}
-	search, answers, done, err := o.searching(ctx, of.ID)
+	search, answers, done, err := o.searching(ctx, of.ID, seasonAutoDeadline)
 	if err != nil {
 		return end, false, err
 	}
 	defer done()
 	asks := make([]core.KeepSeasonEpisode, len(missing))
 	for i, e := range missing {
-		asks[i] = core.KeepSeasonEpisode{Title: e.title, Profile: e.keep.Profile}
+		asks[i] = core.KeepSeasonEpisode{Title: e.title, KeepAsker: e.keep.Asker()}
 	}
-	var found []core.KeepSeasonReview
+	var later func(core.Release) (core.Release, bool)
+	if o.Later != nil && t.nzbs {
+		later = o.Later()
+	}
+	var found []core.KeepSeasonReview // with what is offered of each, and no more
 	err = guarded(func() error {
 		return s.ReviewSeason(search, asks, func(r core.KeepSeasonReview) error {
-			n := min(len(r.Eligible), len(r.Steps), MaxAdds)
-			r.KeepReview = core.KeepReview{Eligible: slices.Clone(r.Eligible[:n]), Steps: slices.Clone(r.Steps[:n])}
-			found = append(found, r)
+			found = append(found, core.KeepSeasonReview{KeepReview: offeredOf(r.KeepReview, later)})
 			return nil
 		})
 	})
@@ -639,8 +654,7 @@ func (t *Seasons) seasonAtOne(ctx context.Context, season seasonKey, of OneSourc
 		if len(r.Eligible) == 0 {
 			continue
 		}
-		r.Err = nil
-		f.episodes = append(f.episodes, foundEpisode{keep: missing[i].keep.ID, profile: asks[i].Profile, about: StoryOf(asks[i].Title), review: r, lacking: gaps[i]})
+		f.episodes = append(f.episodes, foundEpisode{keep: missing[i].keep.ID, as: asks[i].KeepAsker, about: StoryOf(asks[i].Title), review: r, lacking: gaps[i]})
 	}
 	if len(f.episodes) > 0 {
 		if o.seasons == nil {

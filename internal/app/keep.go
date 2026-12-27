@@ -3,7 +3,9 @@ package app
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -40,8 +42,10 @@ func (a *App) initKeep(installID string) {
 	store := keep.NewStore(a.db, nil)
 	store.IndexList(a.keptAccounts)
 	store.SetProfiles(a.profileLeads)
-	store.SetSeasonSources(func(profile string) (bool, bool) { return a.resolver.KeepSeasonSources(profile) }) // made later
-	store.SetUsenetSources(func(profile string) bool { return a.resolver.KeepTakesNZBs(profile) })
+	store.SetTries(func() int { return a.cfg.Read().Keep.Tries }, a.keptTriesKnown)
+	store.SetSeasonSources(func(as core.KeepAsker) (bool, bool) { return a.resolver.KeepSeasonSources(as) }) // made later
+	store.SetSeasonMeans(func() (adds, nzbs bool) { return a.debridAddsOn(), a.keepSet() != "" })
+	store.SetUsenetSources(func(as core.KeepAsker) bool { return a.resolver.KeepTakesNZBs(as) })
 	store.SetRepairs(keep.RepairEnv{
 		TakesAdds: func(provider string) bool { return a.debrid != nil && a.debrid.KeepTakesAdds(provider) },
 		Takers: func() []string {
@@ -70,21 +74,20 @@ func (a *App) initKeep(installID string) {
 	sources := func() match.Sources {
 		return match.Sources{
 			Usenet: a.keepUsenet(),
-			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
-			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep, Place: a.debrid.KeepPlaceAt,
+			Title:  a.keptTitle, Search: a.resolver.SearchForKeep, Home: a.homeRules, Stored: a.resolver.StoredForKeep, Review: a.resolver.ReviewForKeep, NoSources: a.resolver.KeepNobodyServes, WithinLimits: a.resolver.KeepWithinLimits, MayCome: a.resolver.KeepMayCome, Vault: a.vault,
+			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 			InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
-			RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Version: a.resolver.ReviewVersionForKeep, Bars: a.resolver.KeepBars, Better: a.betterForKeep,
+			RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Version: a.resolver.ReviewVersionForKeep, Pinned: a.resolver.KeepPinned, Bars: a.resolver.KeepBars, Better: a.betterForKeep, AddIn: a.debrid.KeepAddIn,
 		}
 	}
-	addsOn := func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
 	a.keepRunner = runner.Runner{Store: store, Catalogue: &kept, Cluster: a.cluster, Enabled: a.keepOn,
 		// It reads the accounts and rewrites what it knows of them, and what it did not
 		// finish waits as while the server was off. A kept copy plays without it.
 		Begin:    a.awaitSnapshot,
 		NewPass:  func(leader *keep.Store) runner.Step { return sources().LeaderPass(leader) },
-		AddsOn:   addsOn,
+		AddsOn:   a.canKeep,
 		Profiles: a.formerProfiles,
 		Versions: a.keptVersions,
 		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
@@ -92,8 +95,8 @@ func (a *App) initKeep(installID string) {
 		}},
 		Repairs: &runner.Repairs{Known: a.keptLossesKnown, RefusedKnown: a.keptRefusalsKnown},
 		Alerts:  &runner.Alerts{Configured: func() map[string]string { return a.keptAccounts().Configured }, Announce: a.announceKept},
-		Lists:   func(leader *keep.Store) *keep.Lists { return a.keptLists(leader, addsOn) },
-		Checks: &runner.Checks{Set: a.keepSet, Playing: a.somebodyPlays, Known: a.keptNZBsKnown, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
+		Lists:   func(leader *keep.Store) *keep.Lists { return a.keptLists(leader, sources()) },
+		Checks: &runner.Checks{Set: a.keepSet, Playing: a.usenetPlays, Known: a.keptNZBsKnown, Look: func(ctx context.Context, leader *keep.Store, c keep.NZBCheck, set string) (keep.NZBResult, bool, error) {
 			with := sources()
 			with.Store = leader
 			return with.CheckNZB(ctx, c, set)
@@ -101,15 +104,17 @@ func (a *App) initKeep(installID string) {
 		Seasons: &runner.Seasons{Term: func(leader *keep.Store) *keep.Seasons {
 			service, held := *a.keptService(), sources()
 			service.Store, held.Store = leader, leader
-			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: addsOn, Takers: a.debrid.KeepTakers, Known: a.keptShowsKnown, Feeds: a.keptFeeds,
+			return &keep.Seasons{Store: leader, Search: service.SearchSeasonAuto, Bind: held.BindEpisodes, Searchable: a.seasonSearchable, AddsOn: a.debridAddsOn, Takers: a.debrid.KeepTakers, Unread: a.debrid.KeepUnread, Pauses: a.debrid.KeepPauses, Indexers: a.indexers.KeepIndexers, Known: a.keptShowsKnown, Feeds: a.keptFeeds, Turns: a.resolver.KeepSeasonTurns,
+				NZBs: a.keepSet, NZBsKnown: a.seasonNZBsKnown,
 				Better: a.betterForKeep, UpgradesKnown: a.keptUpgradesKnown, BindBetter: held.BetterEpisodes, OtherNumbers: a.otherNumbers,
 				One: &keep.AtOne{Service: service, When: a.fedNow, Later: a.keptLater}}
 		}, Updates: a.showUpdates},
 		Imports: a.keptImports(sources),
 		Walks: func(leader *keep.Store) *keep.Walks {
-			service := *a.keptService()
-			service.Store = leader
-			return &keep.Walks{Service: service, Better: a.betterForKeep, Later: a.keptLater}
+			service, with := *a.keptService(), sources()
+			service.Store, with.Store = leader, leader
+			service.Takes = with.Takes(true) // nobody waits for one of them (keep.Job.Unattended)
+			return &keep.Walks{Service: service, Better: a.betterForKeep, Later: a.keptLater, NZBsKnown: a.seasonNZBsKnown}
 		},
 	}
 }
@@ -169,12 +174,22 @@ func (a *App) showUpdates(leader *keep.Store) *keep.ShowUpdates {
 // protects a held item from removal does not.
 func (a *App) keepOn() bool { return a.cfg.Read().Keep.Enabled }
 
-// watchKeep tells the leader when Keep is switched on or off, and when the household
-// begins to watch feeds: a loop without a season to look at sleeps until then.
+// debridAddsOn reports whether some debrid account takes Keep's adds.
+func (a *App) debridAddsOn() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
+
+// canKeep reports whether anything new can be kept here, from a debrid account or from
+// Usenet.
+func (a *App) canKeep() bool { return a.debridAddsOn() || a.keepSet() != "" }
+
+// watchKeep tells the leader when Keep is switched on or off or gets another number of tries,
+// and when the household begins to watch feeds: a loop without a season to look at sleeps
+// until then.
 func (a *App) watchKeep() {
 	var was, watched atomic.Bool
+	var tries atomic.Int64
 	names, versions := profileNames(a.cfg.Read()), a.keptVersions()
 	was.Store(a.keepOn())
+	tries.Store(int64(a.cfg.Read().Keep.Tries))
 	watched.Store(a.watchesFeeds())
 	var mu sync.Mutex
 	a.cfg.Subscribe(func(c config.Config) {
@@ -188,6 +203,9 @@ func (a *App) watchKeep() {
 		if moved {
 			a.keepRunner.Store.Changed(context.Background())
 		}
+		if n := int64(c.Keep.Tries); tries.Swap(n) != n {
+			a.keepRunner.Store.Changed(context.Background()) // titles that have stopped may go on
+		}
 		if on := a.watchesFeeds(); watched.Swap(on) != on && on {
 			a.keepRunner.Store.Changed(context.Background())
 		}
@@ -199,8 +217,9 @@ func (a *App) watchKeep() {
 }
 
 // keptLists is the work for lists, and for watchlists that ask.
-func (a *App) keptLists(leader *keep.Store, addsOn func() bool) *keep.Lists {
-	l := &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: addsOn, Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
+func (a *App) keptLists(leader *keep.Store, with match.Sources) *keep.Lists {
+	with.Store = leader
+	l := &keep.Lists{Store: leader, Read: a.readStoredList, Profile: a.keepProfile, AddsOn: a.canKeep, Takes: with.Takes(true), Known: a.keptShowsKnown, MaySee: a.maySeeStored, Active: a.viewerActive, ViewerOf: keptListViewer}
 	if s := a.keptService(); s != nil {
 		l.InVersions = s.InVersions
 	}
@@ -256,14 +275,20 @@ func (a *App) seasonSearchable(ctx context.Context, episode core.RatingKey) (boo
 	return ok, nil
 }
 
-// keptSources tells Keep which sources can have torrents for it, and when anything of the
+// keptSources tells Keep which sources a season can be searched at, and when anything of the
 // indexers was changed. The first call that has the add-ons too only says what there is.
 func (a *App) keptSources(c config.Config) {
-	a.keepRunner.SourcesChanged(context.Background(), torrentsForKeep(c, a.indexers))
+	a.keepRunner.SourcesChanged(context.Background(), sourcesForKeep(c, a.indexers, a.debridAddsOn(), a.keepSet() != ""))
 	if a.extendRT == nil {
 		return // the server starts, and c is without the add-ons
 	}
-	now := []any{c.EffectiveIndexers(), c.Keep.Sources(), a.keepSet()}
+	a.keepRunner.SearchesChanged(context.Background(), keptSearches(c, a.keepSet()))
+	now := []any{c.EffectiveIndexers(), c.Keep.SourcesFor(""), a.keepSet()}
+	for _, v := range c.Keep.Further() {
+		if v.Sources != nil { // else it goes by the first one
+			now = append(now, v.ID, v.Sources)
+		}
+	}
 	for _, p := range c.Quality.Profiles {
 		now = append(now, p.Name, p.Sources)
 	}
@@ -274,13 +299,29 @@ func (a *App) keptSources(c config.Config) {
 	}
 }
 
-// keptListShares is what a list of kept titles may ask in a day of each source that Keep
-// can ask with some profile.
-func (a *App) keptListShares(ctx context.Context) ([]keep.SourceShare, error) {
-	c := a.cfg.Read()
-	var may []*core.SourcePolicy
+// keepAskers are all for whom Keep can ask the sources, with who may serve them: the first
+// version with every profile, and each further one with its own.
+func keepAskers(c config.Config) map[core.KeepAsker]*core.SourcePolicy {
+	of := map[core.KeepAsker]*core.SourcePolicy{}
 	for _, p := range c.Quality.Profiles {
-		may = append(may, releasepolicy.Sources(p, c.Keep.Sources()))
+		of[core.KeepAsker{Profile: p.Name}] = releasepolicy.Sources(p, c.Keep.SourcesFor(""))
+	}
+	for _, v := range c.Keep.Further() {
+		if p, ok := core.FindProfile(c.Quality.Profiles, v.Profile); ok {
+			of[core.KeepAsker{Version: v.ID, Profile: p.Name}] = releasepolicy.Sources(p, c.Keep.SourcesFor(v.ID))
+		}
+	}
+	return of
+}
+
+// keptListShares is what a list of kept titles may ask in a day of each source that Keep
+// can ask, for these versions if some are named.
+func (a *App) keptListShares(ctx context.Context, only ...core.KeepAsker) ([]keep.SourceShare, error) {
+	var may []*core.SourcePolicy
+	for as, policy := range keepAskers(a.cfg.Read()) {
+		if len(only) == 0 || slices.Contains(only, as) {
+			may = append(may, policy)
+		}
 	}
 	shares, err := a.indexers.ListShares(ctx)
 	out := []keep.SourceShare{}
@@ -361,21 +402,45 @@ func (a *App) unsavedSource(ctx context.Context, cfg config.Indexer) keep.OneSou
 // forKeep is s with what is taken of it now, and for whom.
 func (a *App) forKeep(s newznab.AloneSource) keep.OneSource {
 	c := a.cfg.Read()
-	may := map[string]bool{}
-	for _, p := range c.Quality.Profiles {
-		may[p.Name] = releasepolicy.Sources(p, c.Keep.Sources()).MayAsk(s.Source)
-	}
+	may := keepAskers(c)
 	return keep.OneSource{ID: s.Source.ID, Name: s.Source.Name, On: s.On, Day: s.Day, Limited: s.Limit,
 		Torrents: s.Torrents && a.debrid != nil && a.debrid.KeepAddsAvailable(), NZBs: s.NZBs && a.keepSet() != "", Anime: s.Anime,
-		MayAsk: func(profile string) bool { return may[profile] }}
+		MayAsk: func(as core.KeepAsker) bool {
+			policy, there := may[as]
+			if !there { // titles are still kept in a version that is gone, or with its former profile
+				var p core.QualityProfile
+				if p, there = core.FindProfile(c.Quality.Profiles, as.Profile); there {
+					policy = releasepolicy.Sources(p, c.Keep.SourcesFor(as.Version))
+				}
+			}
+			return there && policy.MayAsk(s.Source)
+		}}
 }
 
-// torrentsForKeep names for each profile the sources that can have torrents for its kept
-// titles, by the same rule that decides whether a season has one to ask (Serves).
-func torrentsForKeep(c config.Config, m *newznab.Manager) map[string][]string {
-	of := map[string][]string{}
-	for _, p := range c.Quality.Profiles {
-		of[p.Name] = m.TorrentSources(releasepolicy.Sources(p, c.Keep.Sources()))
+// keptSearches names all that a search for a kept title asks and goes by. The sources can
+// hold keys, so it is a hash.
+func keptSearches(c config.Config, providers string) string {
+	c.Keep.Enabled = false // whether it searches at all is another question
+	c.Keep.Versions = slices.Clone(c.Keep.Versions)
+	for i := range c.Keep.Versions {
+		c.Keep.Versions[i].Name = "" // nor does a search go by what people call a version
+	}
+	b, _ := json.Marshal([]any{c.EffectiveIndexers(), c.Quality, c.Resolver, c.Keep, providers})
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+// sourcesForKeep names for each of keepAskers the sources that can have torrents for it if
+// some account takes adds, and with nzbs those whose NZBs Keep saves, by the same rule that
+// decides whether a season has one to ask (Serves). Without either it is the first.
+func sourcesForKeep(c config.Config, m *newznab.Manager, adds, nzbs bool) map[core.KeepAsker][]string {
+	of := map[core.KeepAsker][]string{}
+	for as, sources := range keepAskers(c) {
+		if adds || !nzbs {
+			of[as] = m.TorrentSources(sources)
+		}
+		if nzbs {
+			of[as] = append(of[as], m.NZBSources(sources)...)
+		}
 	}
 	return of
 }
@@ -401,6 +466,11 @@ func (a *App) keptNZBsKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.NZBCheckStep)
 }
 
+// seasonNZBsKnown is that for a season's jobs with NZBs.
+func (a *App) seasonNZBsKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.SeasonNZBStep)
+}
+
 // keptUpgradesKnown is that for upgrades.
 func (a *App) keptUpgradesKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.UpgradeStep)
@@ -409,6 +479,16 @@ func (a *App) keptUpgradesKnown(ctx context.Context) (bool, error) {
 // keptVersionsKnown is that for titles kept in several versions.
 func (a *App) keptVersionsKnown(ctx context.Context) (bool, error) {
 	return a.keepKnown(ctx, keep.VersionStep)
+}
+
+// keptTriesKnown is that for more than ten tries for a title.
+func (a *App) keptTriesKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.TriesStep)
+}
+
+// versionSourcesKnown is that for sources of its own at a further version.
+func (a *App) versionSourcesKnown(ctx context.Context) (bool, error) {
+	return a.keepKnown(ctx, keep.VersionSourcesStep)
 }
 
 // keptWalksKnown is that for lists of titles that are searched for.
@@ -444,7 +524,7 @@ func (a *App) keptFeeds() *keep.Feeds {
 	}
 	feeds := &keep.Feeds{
 		Rows: a.availability.FedRows, Since: a.availability.FedSince, Title: a.catalog.CachedTitle, Titles: a.catalog.FeedTitles,
-		Anime: a.resolver.KeepAnimeNames, Load: a.resolver.LoadAnimeNames, Rank: a.resolver.RankFedForKeep, When: a.fedNow,
+		Anime: a.resolver.KeepAnimeNames, Load: a.resolver.LoadAnimeNames, Rank: a.resolver.RankFedForKeep, When: a.fedNow, Later: a.keepLater,
 	}
 	if a.vault != nil {
 		feeds.PackEpisodes = match.PackEpisodes(a.vault)
@@ -714,9 +794,9 @@ func (a *App) keptService() *keep.Service {
 		return nil
 	}
 	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, HomeWaits: a.homeWaits, ProfileFor: a.keepProfile,
-		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter,
+		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, ReviewVersions: a.resolver.ReviewVersionsForKeep, Work: a.workers.Enter,
 		NoSources: a.resolver.KeepNobodyServes,
-		Season:    a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep, Target: a.resolver.KeepTargetFor}
+		Season:    a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep, Covers: a.resolver.KeepCovers, Target: a.resolver.KeepTargetFor}
 	s.Episodes, s.ListNeeds, s.ReadSource, s.ViewerOf = a.catalog.StoredEpisodeList, a.keptListNeeds, a.readStoredList, keptListViewer
 	roles := a.administrators()
 	s.MayTarget = func(ctx context.Context, viewer int64, change bool) bool {
@@ -737,8 +817,9 @@ func (a *App) keptService() *keep.Service {
 	}
 	s.UpgradesKnown, s.ImportKnown = a.keptUpgradesKnown, a.keptImportsKnown
 	s.RequestsKnown, s.VersionsKnown, s.Further = a.keptRequestsKnown, a.keptVersionsKnown, a.newInVersions
+	s.VersionSourcesKnown = a.versionSourcesKnown
 	s.WalksKnown, s.ListShares, s.Source = a.keptWalksKnown, a.keptListShares, a.aloneSource
-	s.AddsOn = func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() || a.keepSet() != "" }
+	s.AddsOn = a.canKeep
 	s.MaySee = a.maySeeStored
 	if a.debrid != nil {
 		s.Configured, s.Takers = a.keepConfigured, a.debrid.KeepTakers
@@ -746,7 +827,7 @@ func (a *App) keptService() *keep.Service {
 		if m, ok := a.vault.(vault.Membership); ok {
 			s.SavedNZBs = m.Kept
 		}
-		s.NZBsKnown = a.keptNZBsKnown
+		s.NZBsKnown, s.Later = a.keptNZBsKnown, a.keepLater
 		s.HeldOn = func(ctx context.Context) (map[string][]keep.Place, bool) {
 			on, proven := a.debrid.KeepHeldOn(ctx, store.DatabaseTime)
 			out := make(map[string][]keep.Place, len(on))

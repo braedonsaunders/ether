@@ -20,18 +20,18 @@ import (
 // limit of the title's profile keeps it from the title now, or Ether found it to be of no
 // use. What persons block is left out behind it, as of a search (match). Dead content is
 // refused before an add (try).
-func (p *pass) lostRelease(ctx context.Context, t *core.Title, profile string) ([]core.Release, error) {
-	return p.stillFits(ctx, t, profile, p.repair)
+func (p *pass) lostRelease(ctx context.Context, t *core.Title, as core.KeepAsker) ([]core.Release, error) {
+	return p.stillFits(ctx, t, as, p.repair)
 }
 
 // stillFits is what the title has lost, as a release: none if the title cannot have
 // it now (Bars).
-func (p *pass) stillFits(ctx context.Context, t *core.Title, profile string, lost Resume) ([]core.Release, error) {
+func (p *pass) stillFits(ctx context.Context, t *core.Title, as core.KeepAsker, lost Resume) ([]core.Release, error) {
 	rel := lost.release()
 	if p.Bars != nil && p.Bars(t.Key, rel) {
 		return nil, nil
 	}
-	if ok, err := p.withinLimits(t, profile, rel, lost.FileSize); err != nil || !ok {
+	if ok, err := p.withinLimits(t, as, rel, lost.FileSize); err != nil || !ok {
 		return nil, err
 	}
 	_, c, err := p.known(ctx, rel.InfoHash, rel.ID)
@@ -45,14 +45,14 @@ func (p *pass) stillFits(ctx context.Context, t *core.Title, profile string, los
 // withinLimits asks whether the title's profile still takes rel. The record of a
 // repair does not say that a torrent is a pack, so an episode goes by the size of
 // its own file, if that is known.
-func (p *pass) withinLimits(t *core.Title, profile string, rel core.Release, file int64) (bool, error) {
+func (p *pass) withinLimits(t *core.Title, as core.KeepAsker, rel core.Release, file int64) (bool, error) {
 	if p.WithinLimits == nil {
 		return true, nil
 	}
 	if file > 0 && t.Type == core.TypeEpisode {
 		rel.Size = file
 	}
-	return p.WithinLimits(t, profile, rel)
+	return p.WithinLimits(t, as, rel)
 }
 
 // somethingLost asks once in a run whether any title has a loss.
@@ -82,12 +82,12 @@ func (p *pass) readLost(ctx context.Context, j keep.Job) error {
 // lostFirst puts the torrent that the title has lost before what its search found.
 // Where it died it is not sent again (exclude); another account may have it or take
 // it. As its source lists it now, if one does.
-func (p *pass) lostFirst(ctx context.Context, t *core.Title, profile string, rows []core.Release) ([]core.Release, error) {
+func (p *pass) lostFirst(ctx context.Context, t *core.Title, as core.KeepAsker, rows []core.Release) ([]core.Release, error) {
 	lost := func(r core.Release) bool { return r.TorrentInfoHash() == p.lost.Content }
 	if i := slices.IndexFunc(rows, lost); i >= 0 {
 		return slices.Concat(rows[i:i+1], rows[:i], rows[i+1:]), nil
 	}
-	first, err := p.stillFits(ctx, t, profile, p.lost)
+	first, err := p.stillFits(ctx, t, as, p.lost)
 	return append(first, rows...), err
 }
 
@@ -144,6 +144,17 @@ func (p *pass) refuses(t *core.Title, r core.Release) bool {
 		r.Target = &target
 	}
 	return p.refusals.Covers(p.job.KeepID, t.Key, r, p.chosen())
+}
+
+// mayCome reports whether r may still be got for the job's version by the settings of now,
+// which can be others than those it was searched for with. It is the last question before a
+// torrent is added or an NZB is got. What the title has lost was there already: only its kind
+// counts then, wherever it was listed.
+func (p *pass) mayCome(t *core.Title, r core.Release) bool {
+	if hash := r.TorrentInfoHash(); p.repairs || hash != "" && hash == p.lost.Content {
+		r.IndexerID = ""
+	}
+	return p.MayCome == nil || p.MayCome(t.Key, p.as, r)
 }
 
 // asBound is an item's files for the title of the job, without those that others

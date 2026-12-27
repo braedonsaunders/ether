@@ -218,7 +218,7 @@ var seasonStands = map[string]bool{
 	SeasonWaitsRelease: true, SeasonWaitsNothing: true, SeasonWaitsAddsOff: true, SeasonWaitsPin: true,
 
 	"": false, SeasonWaitsLead: false, SeasonWaitsSearch: false, SeasonWaitsAdd: false, SeasonWaitsDue: false, SeasonWaitsPerson: false,
-	SeasonWaitsHeld: false, SeasonWaitsAccount: false, SeasonWaitsNoSource: false, SeasonWaitsSends: false, SeasonWaitsRetry: false,
+	SeasonWaitsHeld: false, SeasonWaitsAccount: false, SeasonWaitsIndexer: false, SeasonWaitsNoSource: false, SeasonWaitsSends: false, SeasonWaitsRetry: false,
 }
 
 // unsearched: nothing is ever searched for the season by itself.

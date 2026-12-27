@@ -725,7 +725,7 @@ func (h *Handler) keptPage(r *http.Request, p keep.Principal, page keep.Page, de
 					title["upgrade"] = upgrade
 				}
 			}
-			if nobody := h.deps.Kept.NoSources; nobody != nil && (row.State == keep.State{Kind: keep.NotHeld, Detail: keep.NoRelease}) && nobody(cmp.Or(row.Profile, k.Profile)) {
+			if nobody := h.deps.Kept.NoSources; nobody != nil && (row.State == keep.State{Kind: keep.NotHeld, Detail: keep.NoRelease}) && nobody(core.KeepAsker{Version: row.Version, Profile: cmp.Or(row.Profile, k.Profile)}) {
 				title["noSources"] = true
 			}
 			titles = append(titles, title)
@@ -806,12 +806,15 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 	if j != nil && j.Batch != "" {
 		out["batch"] = j.Batch
 	}
+	if row.ForVersion { // a Search takes its place
+		out["follows"] = true
+	}
 	// A timed wait has a next run. A title stopped at the file selection of
 	// its add goes on when the add ends at the latest. Any other passive
 	// wait and "no release found" have no time, unless a source was missing and the
-	// title is looked at once more for that.
+	// title is looked at once more for that. Nor has one in line for an account: nobody knows.
 	again := j != nil && j.LooksAgain()
-	if j != nil && j.Status == keep.JobParked && j.Park == "" && (again || j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff) {
+	if j != nil && j.Status == keep.JobParked && j.Park == "" && !j.InLine() && (again || j.Outcome != keep.JobNoRelease && j.Outcome != keep.JobAddsOff) {
 		due := j.WaitUntil
 		if j.RetryAt.After(due) {
 			due = j.RetryAt
