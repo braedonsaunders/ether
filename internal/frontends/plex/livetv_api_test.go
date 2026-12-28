@@ -535,6 +535,7 @@ func TestNativeTuneReturnsRollingSubscription(t *testing.T) {
 		{"Plex for Apple TV", "tvOS", "2026.20.0"},
 		{"Plex for iOS", "iOS", "2026.20.0"},
 		{"Plex for Android", "Android", "2026.20.0"},
+		{"Plex for LG", "webOS", "2027.1.0"},
 		{"Plex for Apple TV", "tvOS", ""},
 	} {
 		for _, format := range []string{"application/json", "application/xml"} {

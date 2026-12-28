@@ -121,6 +121,10 @@ func TestLiveTVStopViaUniversalStopAndTimelineRatingKey(t *testing.T) {
 	if len(plezyAndroidCaps.HLSContainers) != 0 {
 		t.Fatalf("Plezy Android liveTuneCaps should not force mpegts: %v", plezyAndroidCaps.HLSContainers)
 	}
+	lgCaps := liveTuneCaps(frontend.ClientCaps{Product: "Plex for LG", Platform: "webOS"})
+	if len(lgCaps.HLSContainers) != 1 || lgCaps.HLSContainers[0] != "mpegts" {
+		t.Fatalf("Plex for LG liveTuneCaps HLSContainers = %v, want [mpegts]", lgCaps.HLSContainers)
+	}
 
 	f := newFixture()
 	t.Cleanup(func() { f.srv.Close() })
