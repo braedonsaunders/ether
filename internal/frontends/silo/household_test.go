@@ -3,7 +3,10 @@ package silo
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,44 +21,43 @@ type householdTestIdentity struct {
 	viewers map[int64]*frontend.Viewer
 	group   []int64
 	pins    map[int64]string
+	openErr error
 }
 
-func (h householdTestIdentity) HouseholdMembers(_ context.Context, viewer int64) ([]frontend.Profile, error) {
-	in := false
+func (h householdTestIdentity) HouseholdMembers(_ context.Context, viewer int64) ([]frontend.HouseholdMember, error) {
+	out := []frontend.HouseholdMember{{Viewer: h.viewers[viewer], PINRequired: h.pins[viewer] != ""}}
 	for _, id := range h.group {
-		in = in || id == viewer
-	}
-	if !in {
-		return []frontend.Profile{{ID: viewer}}, nil
-	}
-	out := []frontend.Profile{}
-	for _, id := range h.group {
-		_, pin := h.pins[id]
-		out = append(out, frontend.Profile{ID: id, Name: h.viewers[id].Username, PINRequired: pin})
+		if id != viewer && slices.Contains(h.group, viewer) {
+			out = append(out, frontend.HouseholdMember{Viewer: h.viewers[id], PINRequired: h.pins[id] != ""})
+		}
 	}
 	return out, nil
 }
 
-func (h householdTestIdentity) HouseholdViewer(_ context.Context, anchor, target int64) (*frontend.Viewer, string, error) {
-	a, b := false, false
-	for _, id := range h.group {
-		a, b = a || id == anchor, b || id == target
+func (h householdTestIdentity) HouseholdViewer(_ context.Context, anchor, target int64, approval string) (*frontend.Viewer, error) {
+	if anchor != target && !(slices.Contains(h.group, anchor) && slices.Contains(h.group, target)) {
+		return nil, core.ErrNotFound
 	}
-	if anchor != target && !(a && b) {
-		return nil, "", core.ErrNotFound
+	if pin := h.pins[target]; pin != "" && approval != fmt.Sprint(anchor, target, pin) {
+		return nil, frontend.ErrProfilePINRequired
 	}
-	return h.viewers[target], h.pins[target], nil
+	return h.viewers[target], nil
 }
 
-func (h householdTestIdentity) CheckHouseholdPIN(_ context.Context, target int64, pin, _ string) (string, error) {
-	want, ok := h.pins[target]
-	switch {
-	case !ok:
-		return "", core.ErrLivePINSetup
-	case pin != want:
-		return "", core.ErrLivePINIncorrect
+func (h householdTestIdentity) OpenHouseholdProfile(ctx context.Context, anchor, target int64, pin, _ string) (string, time.Time, error) {
+	if h.openErr != nil {
+		return "", time.Time{}, h.openErr
 	}
-	return want, nil
+	if _, err := h.HouseholdViewer(ctx, anchor, target, ""); errors.Is(err, core.ErrNotFound) {
+		return "", time.Time{}, err
+	}
+	switch want := h.pins[target]; {
+	case want == "":
+		return "", time.Time{}, core.ErrLivePINSetup
+	case pin != want:
+		return "", time.Time{}, core.ErrLivePINIncorrect
+	}
+	return fmt.Sprint(anchor, target, pin), time.Now().Add(24 * time.Hour), nil
 }
 
 func TestHouseholdProfilesSwitchWithinViewerGroup(t *testing.T) {
@@ -165,7 +167,11 @@ func TestHouseholdApprovalEndsWithThePIN(t *testing.T) {
 		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewers[11], nil }},
 		viewers:  viewers, group: []int64{1, 11}, pins: map[int64]string{1: "4321"},
 	}
-	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident})
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Preferences: profileTestSettings(map[string]json.RawMessage{}),
+		TrackPreferences: &testTracks{value: frontend.TrackPreferences{SubtitleMode: "off"}},
+		Experience: frontendtest.Experience{UserDataFunc: func(context.Context, *frontend.Viewer, []frontend.RatingKey) (map[frontend.RatingKey]frontend.WatchStatus, error) {
+			return map[frontend.RatingKey]frontend.WatchStatus{}, nil
+		}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,6 +209,15 @@ func TestHouseholdApprovalEndsWithThePIN(t *testing.T) {
 	if code := use(first); code != 401 {
 		t.Fatalf("approval outlived a changed PIN: %d", code)
 	}
+	// The picker and its PIN prompt still work with the ended approval.
+	for _, w := range []*httptest.ResponseRecorder{
+		call("GET", "/api/v2/profiles", "", first),
+		call("POST", "/api/v2/profiles/1/verify-pin", `{"pin":"8765"}`, first),
+	} {
+		if w.Code != 200 {
+			t.Fatalf("picker after the PIN changed: %d %s", w.Code, w.Body.String())
+		}
+	}
 	second := approve("8765")
 	if code := use(second); code != 200 {
 		t.Fatalf("approval with the new PIN %d", code)
@@ -217,6 +232,17 @@ func TestHouseholdApprovalEndsWithThePIN(t *testing.T) {
 	if code := use(second); code != 401 {
 		t.Fatalf("approval outlived a removed PIN: %d", code)
 	}
+	for want, err := range map[int]error{
+		429: &frontend.IdentityRateLimitError{RetryAfter: time.Second},
+		503: frontend.ErrIdentityUnavailable,
+		401: frontend.ErrUnauthorized,
+	} {
+		ident.openErr = err
+		if w := call("POST", "/api/v2/profiles/1/verify-pin", `{"pin":"1357"}`, ""); w.Code != want {
+			t.Fatalf("%v answered %d, want %d", err, w.Code, want)
+		}
+	}
+	ident.openErr = nil
 	third := approve("1357")
 	ident.group = []int64{11}
 	if code := use(third); code != 401 {

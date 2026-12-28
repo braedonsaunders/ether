@@ -140,41 +140,31 @@ func (i *instance) profileData(r *http.Request, v *frontend.Viewer) (map[string]
 	return p, nil
 }
 func (i *instance) profiles(w http.ResponseWriter, r *http.Request) {
-	v, _, err := i.viewer(r)
-	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
-		return
-	}
 	anchor, err := i.anchorViewer(r)
 	if err != nil {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	items := []any{}
-	members := []frontend.Profile{{ID: v.ID}}
-	h, household := i.householdIdentity()
-	if household {
-		if list, err := h.HouseholdMembers(r.Context(), anchor.ID); err == nil && len(list) > 0 {
-			members = list
+	members := []frontend.HouseholdMember{{Viewer: anchor}}
+	if h, ok := i.householdIdentity(); ok {
+		household, err := h.HouseholdMembers(r.Context(), anchor.ID)
+		if err != nil {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+		if len(household) > 0 {
+			members = household
 		}
 	}
+	items := make([]any, 0, len(members))
 	for _, m := range members {
-		member := v
-		if m.ID != v.ID {
-			if !household {
-				continue
-			}
-			if member, _, err = h.HouseholdViewer(r.Context(), anchor.ID, m.ID); err != nil || member == nil {
-				continue
-			}
-		}
-		p, err := i.profileData(r, member)
+		p, err := i.profileData(r, m.Viewer)
 		if err != nil {
 			http.Error(w, "Unavailable", 503)
 			return
 		}
 		p["has_pin"] = m.PINRequired
-		p["is_primary"] = m.ID == anchor.ID
+		p["is_primary"] = m.Viewer.ID == anchor.ID
 		items = append(items, p)
 	}
 	reply(w, 200, map[string]any{"items": items, "max_profiles": len(items), "requests_allowed_supported": false, "avatar_upload_enabled": false, "max_advisory_age_supported": false, "require_advisory_age_supported": false})
@@ -369,11 +359,6 @@ func (i *instance) createProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
-	v, _, err := i.viewer(r)
-	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
-	}
 	anchor, err := i.anchorViewer(r)
 	if err != nil {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -381,20 +366,15 @@ func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
 	}
 	h, ok := i.householdIdentity()
 	if !ok {
-		if r.PathValue("id") != i.viewerWireID(r.Context(), v.ID) {
+		if r.PathValue("id") != i.viewerWireID(r.Context(), anchor.ID) {
 			notFound(w)
 			return
 		}
 		unsupported(w, "Ether profile PINs are unavailable. Sign in with the profile’s Ether account.")
 		return
 	}
-	native, err := i.nativeID(r.Context(), "viewer", r.PathValue("id"))
-	target, perr := strconv.ParseInt(native, 10, 64)
-	if err != nil || perr != nil {
-		notFound(w)
-		return
-	}
-	if _, _, err := h.HouseholdViewer(r.Context(), anchor.ID, target); err != nil {
+	target, ok := i.householdTarget(r, r.PathValue("id"))
+	if !ok {
 		notFound(w)
 		return
 	}
@@ -405,15 +385,21 @@ func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
-	switch checked, err := h.CheckHouseholdPIN(r.Context(), target, body.PIN, device(r).ID); {
+	approval, expires, err := h.OpenHouseholdProfile(i.identityContext(r), anchor.ID, target, body.PIN, device(r).ID)
+	switch {
 	case err == nil:
-		token, expires := i.issueHouseholdProof(anchor.ID, target, checked)
-		reply(w, http.StatusOK, map[string]any{"valid": true, "profile_token": token, "expires_at": expires.UTC().Format("2006-01-02T15:04:05.000Z")})
+		reply(w, http.StatusOK, map[string]any{"valid": true, "profile_token": approval, "expires_at": expires.UTC().Format("2006-01-02T15:04:05.000Z")})
 	case errors.Is(err, frontend.ErrLivePINIncorrect), errors.Is(err, frontend.ErrLivePINRequired):
 		reply(w, http.StatusOK, map[string]any{"valid": false})
+	case errors.Is(err, frontend.ErrNotFound):
+		notFound(w)
 	case errors.Is(err, frontend.ErrLivePINSetup):
 		unsupported(w, "This profile has no PIN. Set one in the Ether console under Viewers.")
-	default:
+	case errors.Is(err, frontend.ErrRateLimited):
 		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+	case errors.Is(err, frontend.ErrUnauthorized):
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	default:
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 	}
 }

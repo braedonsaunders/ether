@@ -28,6 +28,10 @@ type ProfileGroup struct {
 
 const profileRequiresPIN = `(u.is_owner=1 OR (u.is_home=1 AND u.plex_id IS NOT NULL AND COALESCE(u.plex_home_pin,1)=1))`
 
+// profileSwitchable is false for a profile that must have a PIN and has none.
+// It needs p, the profile's row in vela_profile_pins, if any.
+const profileSwitchable = `(p.viewer_id IS NOT NULL OR NOT ` + profileRequiresPIN + ` )`
+
 func (g *Grants) ProfileGroups(ctx context.Context) ([]ProfileGroup, error) {
 	rows, err := g.db.QueryContext(ctx, `SELECT g.id,g.name,g.revision,g.updated_at,m.viewer_id FROM vela_profile_groups g LEFT JOIN vela_profile_group_members m ON m.group_id=g.id ORDER BY LOWER(g.name),g.id`)
 	if err != nil {

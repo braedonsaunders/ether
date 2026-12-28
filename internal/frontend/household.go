@@ -1,21 +1,30 @@
 package frontend
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+// HouseholdMember is one profile of a signed-in viewer's household.
+type HouseholdMember struct {
+	Viewer      *Viewer
+	PINRequired bool
+}
 
 // HouseholdIdentity lets one signed-in viewer use the other profiles of its
-// viewer groups, as the Vela profile switcher does. Members are the viewers
-// that share a group with the signed-in viewer, the viewer included.
+// viewer groups under the rules of the Vela profile switcher. A profile that
+// must have a PIN and has none is not offered to the group.
 type HouseholdIdentity interface {
-	// HouseholdMembers lists the viewer's household, or only the viewer when
-	// it belongs to no group. PINRequired is true when a profile PIN is set.
-	HouseholdMembers(ctx context.Context, viewer int64) ([]Profile, error)
-	// HouseholdViewer returns target when it is active and shares a group
-	// with anchor; otherwise ErrNotFound. pin identifies target's current PIN
-	// without revealing it, and is empty when none is set. It is never the
-	// same again once the PIN is changed or removed, even for the same digits.
-	HouseholdViewer(ctx context.Context, anchor, target int64) (v *Viewer, pin string, err error)
-	// CheckHouseholdPIN checks target's profile PIN with the switcher's
-	// attempt budget, and identifies the PIN it accepted as HouseholdViewer
-	// does.
-	CheckHouseholdPIN(ctx context.Context, target int64, pin, device string) (string, error)
+	// HouseholdMembers lists the viewer first, then the profiles it may open.
+	// It is empty when this server does not switch profiles.
+	HouseholdMembers(ctx context.Context, viewer int64) ([]HouseholdMember, error)
+	// HouseholdViewer returns target when anchor may open it now, otherwise
+	// ErrNotFound. A target with a PIN needs the approval OpenHouseholdProfile
+	// gave for that PIN, otherwise ErrProfilePINRequired. Both viewers must
+	// still have access at their sign-in provider.
+	HouseholdViewer(ctx context.Context, anchor, target int64, approval string) (*Viewer, error)
+	// OpenHouseholdProfile checks target's PIN with the switcher's attempt
+	// budget and returns an approval that every server of a cluster accepts
+	// until expires, the PIN changes or anchor may no longer open target.
+	OpenHouseholdProfile(ctx context.Context, anchor, target int64, pin, device string) (approval string, expires time.Time, err error)
 }
