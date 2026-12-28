@@ -156,6 +156,13 @@ func isNetworkError(err error) bool {
 	return errors.As(err, &ne)
 }
 
+// isPeerClosed reports that the other side has closed the connection. A read then ends at
+// once after what had arrived; on a network that is down it would wait for its deadline.
+func isPeerClosed(err error) bool {
+	return sockerr.IsConnReset(err) || sockerr.IsConnAborted(err) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)
+}
+
 // isTimeoutError reports a deadline or inactivity timeout: the connection
 // it happened on is unusable, but it says nothing about its idle siblings.
 func isTimeoutError(err error) bool {

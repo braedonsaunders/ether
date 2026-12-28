@@ -113,13 +113,13 @@ type interruptedReserveSource struct {
 
 func (s *interruptedReserveSource) SourceDelivery() core.SourceDelivery { return core.SourceDelivery{} }
 
-func (s *interruptedReserveSource) PrefetchPlaybackRange(_ context.Context, _ *core.WarmReadWindow, off, n int64) (int64, error) {
+func (s *interruptedReserveSource) PrefetchPlaybackRange(_ context.Context, _ *core.WarmReadWindow, off, n int64) (int64, int64, error) {
 	s.calls <- prefetchCall{Offset: off, Length: n}
 	if !s.tried {
 		s.tried = true
-		return off + n/2, io.ErrUnexpectedEOF
+		return off, off + n/2, io.ErrUnexpectedEOF
 	}
-	return off + n, nil
+	return off, off + n, nil
 }
 
 func TestPlaybackReserveImmediatelyResumesFromRetainedBytes(t *testing.T) {

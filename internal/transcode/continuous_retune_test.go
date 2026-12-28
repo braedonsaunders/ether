@@ -91,15 +91,18 @@ func TestRetuneRequestsAreAlwaysAnswered(t *testing.T) {
 // A real encoder lowers its bitrate, and raises it again, without losing a
 // segment, a picture or its slot, or changing size. Each run decodes alone with its own init section.
 func TestContinuousRetuneRealFFmpeg(t *testing.T) {
-	t.Run("finishes in time", func(t *testing.T) { retuneRealFFmpeg(t) })
+	t.Run("finishes in time", func(t *testing.T) { retuneRealFFmpeg(t, false) })
 	t.Run("too busy to finish", func(t *testing.T) {
 		defer func(d time.Duration) { continuousDrain = d }(continuousDrain)
 		continuousDrain = time.Nanosecond
-		retuneRealFFmpeg(t)
+		retuneRealFFmpeg(t, true)
 	})
 }
 
-func retuneRealFFmpeg(t *testing.T) {
+// An encoder cut off early goes on from its first missing segment. When the lower
+// step has not finished one yet, the next change takes its place: both name the
+// same segment, and viewers never see the lower step.
+func retuneRealFFmpeg(t *testing.T, cutOff bool) {
 	e := newRealEnv(t, WithoutHWDetection())
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
@@ -144,7 +147,7 @@ func retuneRealFFmpeg(t *testing.T) {
 	feed(60)
 	second := <-up
 	feed(70)
-	if first.Err != nil || second.Err != nil || second.Seq <= first.Seq {
+	if first.Err != nil || second.Err != nil || second.Seq < first.Seq || second.Seq == first.Seq && !cutOff {
 		t.Fatalf("down=%+v up=%+v", first, second)
 	}
 	for last := int64(-1); last < second.Seq+1; {
@@ -166,12 +169,16 @@ func retuneRealFFmpeg(t *testing.T) {
 		}
 		runs[segment.Generation] = append(runs[segment.Generation], segment)
 	}
-	if len(order) != 3 || runs[order[1]][0].Seq != first.Seq || runs[order[2]][0].Seq != second.Seq {
+	starts, bandwidths := []int64{first.Seq, second.Seq}, []int{1_200_000, 500_000, 1_200_000}
+	if second.Seq == first.Seq {
+		starts, bandwidths = []int64{second.Seq}, []int{1_200_000, 1_200_000}
+	}
+	if len(order) != 1+len(starts) || runs[order[1]][0].Seq != starts[0] || runs[order[len(starts)]][0].Seq != second.Seq {
 		t.Fatalf("runs: %+v, changes at %d and %d", segments, first.Seq, second.Seq)
 	}
 	for n, id := range order {
 		f, ok := enc.index.Generation(id)
-		if !ok || f.Height != 360 || f.Bandwidth != []int{1_200_000, 500_000, 1_200_000}[n] || !f.Start.Equal(runs[id][0].Start) {
+		if !ok || f.Height != 360 || f.Bandwidth != bandwidths[n] || !f.Start.Equal(runs[id][0].Start) {
 			t.Fatalf("run %d: %+v", n, f)
 		}
 		w := httptest.NewRecorder()

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -13,6 +14,28 @@ type storage struct {
 	id       string
 	network  bool
 	volatile bool
+	// hostShared marks a folder that another operating system shares into
+	// this one, as Docker Desktop, WSL and virtual machines do.
+	hostShared bool
+}
+
+// HostShared reports a folder on such a mount. Files that the host writes there
+// raise no events here, although the folder can be watched.
+func HostShared(path string) (bool, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	return storageOf(dir).hostShared, nil
+}
+
+func hostSharedFilesystem(name string) bool {
+	switch strings.TrimPrefix(name, "fuse.") {
+	case "9p", "virtiofs", "fakeowner", "grpcfuse", "osxfs", "vboxsf", "vmhgfs", "vmhgfs-fuse":
+		return true
+	}
+	return false
 }
 
 // DeferMediaProbe reports whether the mounted root should probe media on use.
@@ -22,7 +45,21 @@ func DeferMediaProbe(path string) (bool, error) {
 		return false, err
 	}
 	defer dir.Close()
-	return storageFor(dir).volatile, nil
+	return storageOf(dir).volatile, nil
+}
+
+// assumedDisk is the folder AssumeDisk named, set before any test runs.
+var assumedDisk string
+
+// AssumeDisk is for the tests of a package. Files below folder count as files on
+// an ordinary disk, also where that is a tmpfs or a container's overlay.
+func AssumeDisk(folder string) { assumedDisk = filepath.Clean(folder) + string(filepath.Separator) }
+
+func storageOf(dir *os.File) storage {
+	if assumedDisk != "" && strings.HasPrefix(dir.Name(), assumedDisk) {
+		return storage{}
+	}
+	return storageFor(dir)
 }
 
 // Only persist the digest. SMB mount sources can include account names.

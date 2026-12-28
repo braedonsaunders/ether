@@ -312,7 +312,7 @@ func TestServeAttribution(t *testing.T) {
 		t.Fatal("play outside the window relabelled a serve")
 	}
 	// The completed play is a full-reward positive in the training set.
-	xs, _, err := loadExamples(ctx, h.db, 1000)
+	xs, _, err := loadExamples(ctx, h.db, testNow.AddDate(0, 0, -60), 1000)
 	if err != nil {
 		t.Fatal(err)
 	}

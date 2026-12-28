@@ -67,7 +67,11 @@ func (a *App) buildClusterPlaybackOptionsWithGuard(p *deploymentRuntime, ledger 
 			o.FullServerOffload = true
 			o.LocalAccepting = a.localAcceptingRemoteTranscodes
 			o.LocalBusy = a.localVideoEncoderBusy
-			o.LocalRecovery = a.newLocalRecovery()
+		}
+		// A film goes on here when the server that converts it is lost and no
+		// other one is there, however the cluster was set up.
+		if recovery := a.newLocalRecovery(); recovery != nil {
+			o.LocalRecovery = recovery
 		}
 		o.Roles = roles
 		if local := a.activeTranscoder(); local != nil {

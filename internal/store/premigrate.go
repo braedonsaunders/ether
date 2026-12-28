@@ -309,7 +309,7 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 			cleanup()
 			return false, err
 		}
-		background.snapshot.Store(&fencedSnapshot{path: path, mark: mark})
+		background.snapshot.Store(newFencedSnapshot(path, mark))
 		storeLog().Info("store: the pre-migrate snapshot will be copied in the background", "path", dst)
 		return false, nil
 	}
@@ -545,6 +545,20 @@ func verifyPreMigrate(ctx context.Context, db *sql.DB, path string) error {
 // finishPreMigrate clears the marker after a successful check.
 func finishPreMigrate(path string) {
 	_ = os.Remove(path + PreMigrateSuffix + preMigrateIncomplete)
+}
+
+// RetireUncheckedPreMigrate removes the copy from before a completed upgrade
+// once it is older than PreMigrateMaxAge, although no full check of the database
+// has finished since. The caller knows that none found damage.
+func RetireUncheckedPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time) {
+	st, err := os.Stat(path + PreMigrateSuffix)
+	if err != nil || now.Sub(st.ModTime()) <= PreMigrateMaxAge || !MigrationScanPending(path) {
+		return
+	}
+	storeLog().Warn("store: the copy from before the upgrade goes although no full check of the database has finished since; none found damage",
+		"path", path+PreMigrateSuffix, "age", now.Sub(st.ModTime()).Round(time.Hour), "bytes", st.Size())
+	finishPreMigrate(path)
+	sweepPreMigrate(ctx, db, path, now)
 }
 
 // SchemaAhead lists the components this binary registers whose applied

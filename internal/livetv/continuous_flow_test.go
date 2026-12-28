@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -367,240 +368,242 @@ func TestConfigurableRundownAndFirstClassLineupAroundBreaks(t *testing.T) {
 }
 
 func TestBreakReturnWarmingNextPodClipResolutionAndTimeoutSubstitution(t *testing.T) {
-	ctx := context.Background()
-	db, err := store.Open(ctx, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		db, err := store.Open(ctx, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
 
-	epoch := time.Date(2026, 11, 10, 21, 0, 0, 0, time.UTC)
-	clock := newFlowClock(epoch)
+		epoch := time.Date(2026, 11, 10, 21, 0, 0, 0, time.UTC)
+		clock := newFlowClock(epoch)
 
-	var warmMu sync.Mutex
-	var warms []warmCall
+		var warmMu sync.Mutex
+		var warms []warmCall
 
-	oa, err := onair.New(onair.Options{
-		DB:       db,
-		Dir:      t.TempDir(),
-		Showcase: true,
-		Now:      clock.Now,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer oa.Close()
+		oa, err := onair.New(onair.Options{
+			DB:       db,
+			Dir:      t.TempDir(),
+			Showcase: true,
+			Now:      clock.Now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer oa.Close()
 
-	reels, err := oa.Reels(ctx)
-	if err != nil || len(reels) == 0 {
-		t.Fatalf("expected showcase reels, got %v", err)
-	}
-	reelID := reels[0].ID
+		reels, err := oa.Reels(ctx)
+		if err != nil || len(reels) == 0 {
+			t.Fatalf("expected showcase reels, got %v", err)
+		}
+		reelID := reels[0].ID
 
-	ltv, err := New(Options{
-		DB:       db,
-		Graphics: oa,
-		Now:      clock.Now,
-		Warm: func(_ context.Context, key core.RatingKey, offset time.Duration) error {
+		ltv, err := New(Options{
+			DB:       db,
+			Graphics: oa,
+			Now:      clock.Now,
+			Warm: func(_ context.Context, key core.RatingKey, offset time.Duration) error {
+				warmMu.Lock()
+				warms = append(warms, warmCall{key: key, offset: offset})
+				warmMu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ltv.Close()
+
+		bp, _ := EraBreakPattern("1980s")
+		bp.ClockAlignment = "none"
+		bp.Spots = 2
+		bp.MinSpots = 1
+		bp.MinSeconds = 40
+		bp.Seconds = 80
+		bp.MaxSeconds = 120
+
+		ch := Channel{
+			ID:       "chroma-80",
+			Name:     "CHROMA 80",
+			Number:   "80",
+			Kind:     "virtual",
+			Enabled:  true,
+			Mode:     "order",
+			Timezone: "UTC",
+			Epoch:    epoch,
+			Seed:     19,
+			Items: []Item{
+				{
+					Key:           501,
+					Title:         "Interrupted Feature",
+					DurationMS:    22 * 60 * 1000,
+					BreakPointsMS: []int64{7 * 60 * 1000}, // mid-show break at +7m00s!
+				},
+				{
+					Key:        502,
+					Title:      "Next Hour Show",
+					DurationMS: 25 * 60 * 1000,
+				},
+			},
+			Look: &ChannelLook{
+				LookID:       "nocturne",
+				BreakContent: "reel",
+				ReelID:       reelID,
+				Placement:    "insert",
+				BreakPattern: &bp,
+			},
+		}
+		if _, err := ltv.SaveChannel(ctx, ch); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reel snapshot with 3 spots: spot-timeout has NO local path (simulating timed-out archive.org link),
+		// while spot-cached-a and spot-cached-b are already durably cached on disk!
+		cachedSpotA := filepath.Join(t.TempDir(), "spot-a.mp4")
+		cachedSpotB := filepath.Join(t.TempDir(), "spot-b.mp4")
+		_ = os.WriteFile(cachedSpotA, []byte("mp4-a"), 0600)
+		_ = os.WriteFile(cachedSpotB, []byte("mp4-b"), 0600)
+		reel := &ReelSnapshot{
+			ID:     reelID,
+			Anchor: epoch,
+			Clips: []ReelClip{
+				{ID: "spot-timeout", Name: "Timed Out Spot", Duration: 30 * time.Second, Path: ""},
+				{ID: "spot-cached-a", Name: "Cached Spot A", Duration: 30 * time.Second, Path: cachedSpotA},
+				{ID: "spot-cached-b", Name: "Cached Spot B", Duration: 30 * time.Second, Path: cachedSpotB},
+			},
+		}
+		// Let any SaveChannel refresh settle, then install our deterministic reel snapshot.
+		time.Sleep(50 * time.Millisecond)
+		ltv.mu.Lock()
+		ltv.reelSnapshots = map[string]*ReelSnapshot{reelID: reel}
+		ltv.mu.Unlock()
+
+		fullSched := Schedule(ltv.graphicsChannel(ch), epoch, epoch.Add(45*time.Minute))
+		var part1Prog, midBreakItem, returnProg *Programme
+		for i := range fullSched {
+			p := fullSched[i]
+			if part1Prog == nil && p.Item.Key == 501 && p.sourceOffset == 0 {
+				cp := fullSched[i]
+				part1Prog = &cp
+				continue
+			}
+			if part1Prog != nil && midBreakItem == nil && p.Item.Key == 0 && p.Start.After(part1Prog.Start) {
+				cp := fullSched[i]
+				midBreakItem = &cp
+			}
+			if p.Item.Key == 501 && p.sourceOffset > 0 {
+				cp := fullSched[i]
+				returnProg = &cp
+				break
+			}
+		}
+		if part1Prog == nil || midBreakItem == nil || returnProg == nil {
+			t.Fatalf("expected part1, mid-show break pod, and resumed programme in schedule: %+v", fullSched)
+		}
+
+		// Attach an active viewer on chroma-80 during Part 1 of Show 501 (5 minutes before the mid-show break).
+		clock.Set(part1Prog.Start.Add(2 * time.Minute))
+		ltv.mu.Lock()
+		ltv.sessions["viewer-1"] = &session{info: SessionInfo{ID: "viewer-1", Channel: Channel{ID: ch.ID}}, last: clock.Now(), mediaStarted: true}
+		ltv.activeWatched = map[string]time.Time{ch.ID: clock.Now()}
+		ltv.watched = map[string]time.Time{ch.ID: clock.Now()}
+		ltv.reelSnapshots = map[string]*ReelSnapshot{reelID: reel}
+		ltv.mu.Unlock()
+
+		// 1. Verify next commercial pod's clips are included in GraphicsRequests during the current show segment!
+		segReqs := ltv.GraphicsRequests(ctx, "")
+		foundNextPodClip := false
+		for _, r := range segReqs {
+			if r.ReelClipID != "" {
+				foundNextPodClip = true
+				break
+			}
+		}
+		if !foundNextPodClip {
+			t.Fatalf("expected next commercial pod's reel clips to resolve during current segment on watched channel")
+		}
+
+		// 2. Step clock to the exact moment the mid-programme break starts and verify immediate warm of returnProg.sourceOffset!
+		breakNow := midBreakItem.Start.Add(time.Second)
+		clock.Set(breakNow)
+		ltv.mu.Lock()
+		ltv.sessions["viewer-1"].last = breakNow
+		ltv.mu.Unlock()
+		ltv.triggerBreakWarm(ch.ID, fullSched, breakNow)
+
+		deadline := time.Now().Add(2 * time.Second)
+		var matchedReturnWarm bool
+		for time.Now().Before(deadline) {
 			warmMu.Lock()
-			warms = append(warms, warmCall{key: key, offset: offset})
+			for _, w := range warms {
+				if w.key == 501 && w.offset == returnProg.sourceOffset {
+					matchedReturnWarm = true
+				}
+			}
 			warmMu.Unlock()
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ltv.Close()
-
-	bp, _ := EraBreakPattern("1980s")
-	bp.ClockAlignment = "none"
-	bp.Spots = 2
-	bp.MinSpots = 1
-	bp.MinSeconds = 40
-	bp.Seconds = 80
-	bp.MaxSeconds = 120
-
-	ch := Channel{
-		ID:       "chroma-80",
-		Name:     "CHROMA 80",
-		Number:   "80",
-		Kind:     "virtual",
-		Enabled:  true,
-		Mode:     "order",
-		Timezone: "UTC",
-		Epoch:    epoch,
-		Seed:     19,
-		Items: []Item{
-			{
-				Key:           501,
-				Title:         "Interrupted Feature",
-				DurationMS:    22 * 60 * 1000,
-				BreakPointsMS: []int64{7 * 60 * 1000}, // mid-show break at +7m00s!
-			},
-			{
-				Key:        502,
-				Title:      "Next Hour Show",
-				DurationMS: 25 * 60 * 1000,
-			},
-		},
-		Look: &ChannelLook{
-			LookID:       "nocturne",
-			BreakContent: "reel",
-			ReelID:       reelID,
-			Placement:    "insert",
-			BreakPattern: &bp,
-		},
-	}
-	if _, err := ltv.SaveChannel(ctx, ch); err != nil {
-		t.Fatal(err)
-	}
-
-	// Reel snapshot with 3 spots: spot-timeout has NO local path (simulating timed-out archive.org link),
-	// while spot-cached-a and spot-cached-b are already durably cached on disk!
-	cachedSpotA := filepath.Join(t.TempDir(), "spot-a.mp4")
-	cachedSpotB := filepath.Join(t.TempDir(), "spot-b.mp4")
-	_ = os.WriteFile(cachedSpotA, []byte("mp4-a"), 0600)
-	_ = os.WriteFile(cachedSpotB, []byte("mp4-b"), 0600)
-	reel := &ReelSnapshot{
-		ID:     reelID,
-		Anchor: epoch,
-		Clips: []ReelClip{
-			{ID: "spot-timeout", Name: "Timed Out Spot", Duration: 30 * time.Second, Path: ""},
-			{ID: "spot-cached-a", Name: "Cached Spot A", Duration: 30 * time.Second, Path: cachedSpotA},
-			{ID: "spot-cached-b", Name: "Cached Spot B", Duration: 30 * time.Second, Path: cachedSpotB},
-		},
-	}
-	// Let any SaveChannel refresh settle, then install our deterministic reel snapshot.
-	time.Sleep(50 * time.Millisecond)
-	ltv.mu.Lock()
-	ltv.reelSnapshots = map[string]*ReelSnapshot{reelID: reel}
-	ltv.mu.Unlock()
-
-	fullSched := Schedule(ltv.graphicsChannel(ch), epoch, epoch.Add(45*time.Minute))
-	var part1Prog, midBreakItem, returnProg *Programme
-	for i := range fullSched {
-		p := fullSched[i]
-		if part1Prog == nil && p.Item.Key == 501 && p.sourceOffset == 0 {
-			cp := fullSched[i]
-			part1Prog = &cp
-			continue
+			if matchedReturnWarm {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
 		}
-		if part1Prog != nil && midBreakItem == nil && p.Item.Key == 0 && p.Start.After(part1Prog.Start) {
-			cp := fullSched[i]
-			midBreakItem = &cp
+		if !matchedReturnWarm {
+			warmMu.Lock()
+			got := append([]warmCall(nil), warms...)
+			warmMu.Unlock()
+			t.Fatalf("expected immediate break-start warm of interrupted show 501 at offset %v, got %+v", returnProg.sourceOffset, got)
 		}
-		if p.Item.Key == 501 && p.sourceOffset > 0 {
-			cp := fullSched[i]
-			returnProg = &cp
-			break
+
+		// 3. Verify a timed-out reel clip in the active pod is skipped for an already-cached alternative clip, NEVER a still!
+		sub := ltv.substituteReelSlot(ctx, ltv.graphicsChannel(ch), Programme{
+			ID:    "pod-timeout-slot",
+			Start: midBreakItem.Start,
+			End:   midBreakItem.Start.Add(30 * time.Second),
+			Item:  Item{Slate: "reel", ReelID: reel.ID, ReelClipID: "spot-timeout", DurationMS: 30000},
+		}, reel.ID, fullSched, map[string]bool{})
+		if len(sub) == 0 {
+			t.Fatalf("expected cached alternative substitution for timed-out reel clip")
 		}
-	}
-	if part1Prog == nil || midBreakItem == nil || returnProg == nil {
-		t.Fatalf("expected part1, mid-show break pod, and resumed programme in schedule: %+v", fullSched)
-	}
-
-	// Attach an active viewer on chroma-80 during Part 1 of Show 501 (5 minutes before the mid-show break).
-	clock.Set(part1Prog.Start.Add(2 * time.Minute))
-	ltv.mu.Lock()
-	ltv.sessions["viewer-1"] = &session{info: SessionInfo{ID: "viewer-1", Channel: Channel{ID: ch.ID}}, last: clock.Now(), mediaStarted: true}
-	ltv.activeWatched = map[string]time.Time{ch.ID: clock.Now()}
-	ltv.watched = map[string]time.Time{ch.ID: clock.Now()}
-	ltv.reelSnapshots = map[string]*ReelSnapshot{reelID: reel}
-	ltv.mu.Unlock()
-
-	// 1. Verify next commercial pod's clips are included in GraphicsRequests during the current show segment!
-	segReqs := ltv.GraphicsRequests(ctx, "")
-	foundNextPodClip := false
-	for _, r := range segReqs {
-		if r.ReelClipID != "" {
-			foundNextPodClip = true
-			break
+		for _, sp := range sub {
+			if sp.graphicsFallback {
+				t.Fatalf("timed-out reel clip fell back to still instead of cached alternative: %+v", sp)
+			}
+			if sp.Item.ReelClipID != "spot-cached-a" && sp.Item.ReelClipID != "spot-cached-b" {
+				t.Fatalf("expected cached alternative spot-cached-a/b, got %q", sp.Item.ReelClipID)
+			}
 		}
-	}
-	if !foundNextPodClip {
-		t.Fatalf("expected next commercial pod's reel clips to resolve during current segment on watched channel")
-	}
 
-	// 2. Step clock to the exact moment the mid-programme break starts and verify immediate warm of returnProg.sourceOffset!
-	breakNow := midBreakItem.Start.Add(time.Second)
-	clock.Set(breakNow)
-	ltv.mu.Lock()
-	ltv.sessions["viewer-1"].last = breakNow
-	ltv.mu.Unlock()
-	ltv.triggerBreakWarm(ch.ID, fullSched, breakNow)
+		// 4. Advance to T-minus 3 minutes before Next Hour Show (502) and verify 1 lookahead warm at offset 0.
+		var nextShowStart time.Time
+		for _, p := range fullSched {
+			if p.Item.Key == 502 {
+				nextShowStart = p.Start
+				break
+			}
+		}
+		if nextShowStart.IsZero() {
+			t.Fatalf("expected show 502 in schedule")
+		}
+		tMinus := nextShowStart.Add(-3 * time.Minute)
+		clock.Set(tMinus)
+		ltv.mu.Lock()
+		ltv.sessions["viewer-1"].last = tMinus
+		ltv.reelSnapshots = map[string]*ReelSnapshot{reelID: reel}
+		ltv.mu.Unlock()
+		ltv.warmProgrammes()
 
-	deadline := time.Now().Add(2 * time.Second)
-	var matchedReturnWarm bool
-	for time.Now().Before(deadline) {
 		warmMu.Lock()
+		foundNextWarm := false
 		for _, w := range warms {
-			if w.key == 501 && w.offset == returnProg.sourceOffset {
-				matchedReturnWarm = true
+			if w.key == 502 && w.offset == 0 {
+				foundNextWarm = true
 			}
 		}
 		warmMu.Unlock()
-		if matchedReturnWarm {
-			break
+		if !foundNextWarm {
+			t.Fatalf("expected T-minus warm of next show 502 at offset 0")
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !matchedReturnWarm {
-		warmMu.Lock()
-		got := append([]warmCall(nil), warms...)
-		warmMu.Unlock()
-		t.Fatalf("expected immediate break-start warm of interrupted show 501 at offset %v, got %+v", returnProg.sourceOffset, got)
-	}
-
-	// 3. Verify a timed-out reel clip in the active pod is skipped for an already-cached alternative clip, NEVER a still!
-	sub := ltv.substituteReelSlot(ctx, ltv.graphicsChannel(ch), Programme{
-		ID:    "pod-timeout-slot",
-		Start: midBreakItem.Start,
-		End:   midBreakItem.Start.Add(30 * time.Second),
-		Item:  Item{Slate: "reel", ReelID: reel.ID, ReelClipID: "spot-timeout", DurationMS: 30000},
-	}, reel.ID, fullSched, map[string]bool{})
-	if len(sub) == 0 {
-		t.Fatalf("expected cached alternative substitution for timed-out reel clip")
-	}
-	for _, sp := range sub {
-		if sp.graphicsFallback {
-			t.Fatalf("timed-out reel clip fell back to still instead of cached alternative: %+v", sp)
-		}
-		if sp.Item.ReelClipID != "spot-cached-a" && sp.Item.ReelClipID != "spot-cached-b" {
-			t.Fatalf("expected cached alternative spot-cached-a/b, got %q", sp.Item.ReelClipID)
-		}
-	}
-
-	// 4. Advance to T-minus 3 minutes before Next Hour Show (502) and verify 1 lookahead warm at offset 0.
-	var nextShowStart time.Time
-	for _, p := range fullSched {
-		if p.Item.Key == 502 {
-			nextShowStart = p.Start
-			break
-		}
-	}
-	if nextShowStart.IsZero() {
-		t.Fatalf("expected show 502 in schedule")
-	}
-	tMinus := nextShowStart.Add(-3 * time.Minute)
-	clock.Set(tMinus)
-	ltv.mu.Lock()
-	ltv.sessions["viewer-1"].last = tMinus
-	ltv.reelSnapshots = map[string]*ReelSnapshot{reelID: reel}
-	ltv.mu.Unlock()
-	ltv.warmProgrammes()
-
-	warmMu.Lock()
-	foundNextWarm := false
-	for _, w := range warms {
-		if w.key == 502 && w.offset == 0 {
-			foundNextWarm = true
-		}
-	}
-	warmMu.Unlock()
-	if !foundNextWarm {
-		t.Fatalf("expected T-minus warm of next show 502 at offset 0")
-	}
+	})
 }
 
 func TestNeverHoldOnStillOnceStandbyMasterExistsAndVisibilityLogs(t *testing.T) {

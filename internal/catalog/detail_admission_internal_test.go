@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/auth"
@@ -100,9 +102,7 @@ func TestPausedSQLiteTierStagingRefusesMove(t *testing.T) {
 	if err := c.SetTierMigrationPaused(ctx, true); err != nil {
 		t.Fatal(err)
 	}
-	start, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	if _, err := store.OpenOnlineMove(start, store.OnlineMoveOptions{Source: c.db, TargetURL: "invalid"}); !errors.Is(err, store.ErrMoveTierStaged) || !errors.Is(err, store.ErrMoveUpgradePending) {
+	if _, err := store.OpenOnlineMove(ctx, store.OnlineMoveOptions{Source: c.db, TargetURL: "invalid"}); !errors.Is(err, store.ErrMoveTierStaged) || !errors.Is(err, store.ErrMoveUpgradePending) {
 		t.Fatalf("staged, paused tier migration should stop the move before opening the destination: %v", err)
 	}
 	if made, err := store.MoveCaptureInstalled(ctx, c.db); err != nil || made || c.getMeta(ctx, tierMetaPhase) != "copy" || !c.TierMigrationStatus(ctx).Paused {
@@ -164,8 +164,9 @@ func TestSQLiteTierYieldsToAnActiveMove(t *testing.T) {
 	}
 }
 
-// Without a transaction execution budget, a real detail transaction blocks a
-// queued viewer even though the viewer only needs a single short write.
+// A long transaction that does not give way (the catalogue's own writes do,
+// store.GiveWayToSaves) blocks a queued viewer even though the viewer only needs a
+// single short write.
 func TestDetailUnbudgetedTransactionRejectsViewer(t *testing.T) {
 	c := admissionCatalog(t)
 	viewer, err := c.db.Conn(context.Background())
@@ -178,7 +179,7 @@ func TestDetailUnbudgetedTransactionRejectsViewer(t *testing.T) {
 	}
 	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		finished <- c.upsertItems(context.Background(), nil, func(ctx context.Context, tx *sql.Tx) error {
+		finished <- store.RunBackgroundTx(context.Background(), c.db, func(*sql.Tx) error {
 			close(started)
 			<-release
 			return errors.New("rollback controlled hold")
@@ -203,97 +204,98 @@ func TestDetailUnbudgetedTransactionRejectsViewer(t *testing.T) {
 // Exercise the real SQLite gate and the admission policy fence. Delay the
 // last statement of a fixed chunk. The foreground waits for its commit.
 func TestSummaryUpsertYieldsToPlaybackWrites(t *testing.T) {
-	c := admissionCatalog(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	users, err := auth.New(ctx, c.db, auth.Options{Now: time.Now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(users.Close)
-	if err := users.BootstrapOwner(ctx, config.Plex{OwnerPlexID: 7, OwnerUsername: "owner", Token: "server-token"}); err != nil {
-		t.Fatal(err)
-	}
-	owner, err := users.Authenticate(ctx, "server-token")
-	if err != nil {
-		t.Fatal(err)
-	}
-	policy, err := safety.New(ctx, c.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	watch := state.New(c.db, state.Options{})
-	t.Cleanup(func() { _ = watch.Close(context.Background()) })
-	if _, err := c.db.ExecContext(ctx, "CREATE TABLE admission_probe (id INTEGER PRIMARY KEY)"); err != nil {
-		t.Fatal(err)
-	}
-
-	const batchSize = summaryWriteRows
-	items := make([]upsertItem, batchSize)
-	for i := range items {
-		items[i] = upsertItem{t: core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: "catalogue title"}}
-	}
-	started, finished := make(chan struct{}), make(chan struct{})
-	release := make(chan struct{})
-	var upsertErr error
-	go func() {
-		defer close(finished)
-		upsertErr = c.upsertSummaryChunks(ctx, items, func(work context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(work, "INSERT INTO admission_probe VALUES (1)"); err != nil {
-				return err
-			}
-			close(started)
-			select {
-			case <-release:
-				return nil
-			case <-work.Done():
-				return work.Err()
-			}
-		})
-	}()
-	defer func() { cancel(); <-finished }()
-	select {
-	case <-started:
-	case <-finished:
-		t.Fatalf("upsert exited before the slow write: %v", upsertErr)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-
-	viewerCtx, cancelViewer := context.WithTimeout(ctx, 750*time.Millisecond)
-	defer cancelViewer()
-	results := make(chan error, 2)
-	go func() {
-		_, err := policy.ConfirmAdmission(viewerCtx, owner, false, time.Now())
-		results <- err
-	}()
-	go func() {
-		results <- watch.ApplyWatchMutation(viewerCtx, owner.ID, items[0].t.Key, frontend.WatchMutation{
-			Kind: "resume", Offset: 2 * time.Minute, Duration: time.Hour, ReportedState: "playing",
-		})
-	}()
-	close(release)
-	for range 2 {
-		if err := <-results; err != nil {
-			t.Errorf("playback write missed its budget: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		c := admissionCatalog(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		users, err := auth.New(ctx, c.db, auth.Options{Now: time.Now})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if t.Failed() {
-		return
-	}
-	<-finished
-	if upsertErr != nil {
-		t.Fatal(upsertErr)
-	}
-	var titles, writes int
-	if err := c.db.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM catalog_titles), (SELECT COUNT(*) FROM admission_probe)").Scan(&titles, &writes); err != nil {
-		t.Fatal(err)
-	}
-	if titles != batchSize || writes != 1 {
-		t.Fatalf("committed titles=%d, final writes=%d", titles, writes)
-	}
-	got, err := watch.Get(ctx, owner.ID, items[0].t.Key)
-	if err != nil || got.ViewOffset != 2*time.Minute {
-		t.Fatalf("resume offset=%s, err=%v", got.ViewOffset, err)
-	}
+		t.Cleanup(users.Close)
+		if err := users.BootstrapOwner(ctx, config.Plex{OwnerPlexID: 7, OwnerUsername: "owner", Token: "server-token"}); err != nil {
+			t.Fatal(err)
+		}
+		owner, err := users.Authenticate(ctx, "server-token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := safety.New(ctx, c.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		watch := state.New(c.db, state.Options{})
+		t.Cleanup(func() { _ = watch.Close(context.Background()) })
+		if _, err := c.db.ExecContext(ctx, "CREATE TABLE admission_probe (id INTEGER PRIMARY KEY)"); err != nil {
+			t.Fatal(err)
+		}
+
+		const batchSize = summaryWriteRows
+		items := make([]upsertItem, batchSize)
+		for i := range items {
+			items[i] = upsertItem{t: core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: "catalogue title"}}
+		}
+		started, finished := make(chan struct{}), make(chan struct{})
+		release := make(chan struct{})
+		begun := sync.OnceFunc(func() { close(started) }) // the write runs again when it gave way
+		var upsertErr error
+		go func() {
+			defer close(finished)
+			upsertErr = c.upsertSummaryChunks(ctx, items, func(work context.Context, tx *sql.Tx) error {
+				if _, err := tx.ExecContext(work, "INSERT INTO admission_probe VALUES (1)"); err != nil {
+					return err
+				}
+				begun()
+				select {
+				case <-release:
+					return nil
+				case <-work.Done():
+					return work.Err()
+				}
+			})
+		}()
+		defer func() { cancel(); <-finished }()
+		select {
+		case <-started:
+		case <-finished:
+			t.Fatalf("upsert exited before the slow write: %v", upsertErr)
+		}
+
+		viewerCtx, cancelViewer := context.WithTimeout(ctx, 750*time.Millisecond)
+		defer cancelViewer()
+		results := make(chan error, 2)
+		go func() {
+			_, err := policy.ConfirmAdmission(viewerCtx, owner, false, time.Now())
+			results <- err
+		}()
+		go func() {
+			results <- watch.ApplyWatchMutation(viewerCtx, owner.ID, items[0].t.Key, frontend.WatchMutation{
+				Kind: "resume", Offset: 2 * time.Minute, Duration: time.Hour, ReportedState: "playing",
+			})
+		}()
+		close(release)
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Errorf("playback write missed its budget: %v", err)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+		<-finished
+		if upsertErr != nil {
+			t.Fatal(upsertErr)
+		}
+		var titles, writes int
+		if err := c.db.QueryRowContext(ctx, "SELECT (SELECT COUNT(*) FROM catalog_titles), (SELECT COUNT(*) FROM admission_probe)").Scan(&titles, &writes); err != nil {
+			t.Fatal(err)
+		}
+		if titles != batchSize || writes != 1 {
+			t.Fatalf("committed titles=%d, final writes=%d", titles, writes)
+		}
+		got, err := watch.Get(ctx, owner.ID, items[0].t.Key)
+		if err != nil || got.ViewOffset != 2*time.Minute {
+			t.Fatalf("resume offset=%s, err=%v", got.ViewOffset, err)
+		}
+	})
 }

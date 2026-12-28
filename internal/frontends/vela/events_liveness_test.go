@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -86,6 +87,9 @@ func (w *deadPeerWriter) FlushError() error {
 }
 
 func TestVelaEventsDisconnectEndsSessionUnlessReconnectedOrActive(t *testing.T) {
+	inHeldTime := func(f func(*testing.T)) func(*testing.T) {
+		return func(t *testing.T) { synctest.Test(t, f) }
+	}
 	newReq := func(ctx context.Context, path string) *http.Request {
 		r := httptest.NewRequest("GET", path, nil).WithContext(ctx)
 		r.SetPathValue("id", "session")
@@ -94,8 +98,8 @@ func TestVelaEventsDisconnectEndsSessionUnlessReconnectedOrActive(t *testing.T) 
 		return r
 	}
 
-	t.Run("reconnect inside grace keeps session", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
+	t.Run("reconnect inside grace keeps session", inHeldTime(func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
 		var stops atomic.Int32
@@ -152,18 +156,18 @@ func TestVelaEventsDisconnectEndsSessionUnlessReconnectedOrActive(t *testing.T) 
 		// Now close the second stream and stay silent: session must end shortly after grace.
 		s2Cancel()
 		<-s2Done
-		select {
-		case <-stopped:
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("disconnected session did not stop after grace")
+		silent := time.Now()
+		<-stopped
+		if took := time.Since(silent); took != i.disconnectGrace {
+			t.Fatalf("disconnected session stopped after %v, want the grace of %v", took, i.disconnectGrace)
 		}
 		if got := stops.Load(); got != 1 {
 			t.Fatalf("stops = %d, want 1", got)
 		}
-	})
+	}))
 
-	t.Run("media read and session request extend window; dead peer surfaces via write deadline", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
+	t.Run("media read and session request extend window; dead peer surfaces via write deadline", inHeldTime(func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
 		var stops atomic.Int32
@@ -200,10 +204,10 @@ func TestVelaEventsDisconnectEndsSessionUnlessReconnectedOrActive(t *testing.T) 
 			defer close(streamDone)
 			i.events(dw, newReq(ctx, "/vela/v0/sessions/session/events"))
 		}()
-		select {
-		case <-streamDone:
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("dead peer heartbeat flush failure did not terminate events stream promptly")
+		opened := time.Now()
+		<-streamDone
+		if took := time.Since(opened); took != i.eventsHeartbeat {
+			t.Fatalf("stream to a dead peer ended after %v, want its first heartbeat after %v", took, i.eventsHeartbeat)
 		}
 
 		// Keep session alive across >2x disconnectGrace via media reads and snapshot requests.
@@ -220,21 +224,16 @@ func TestVelaEventsDisconnectEndsSessionUnlessReconnectedOrActive(t *testing.T) 
 		}
 
 		// Once media reads and session requests cease, session ends after grace.
-		select {
-		case <-stopped:
-		case <-time.After(500 * time.Millisecond):
-			t.Fatal("session did not stop after activity ceased")
+		silent := time.Now()
+		<-stopped
+		if took := time.Since(silent); took != i.disconnectGrace {
+			t.Fatalf("session stopped %v after its last activity, want the grace of %v", took, i.disconnectGrace)
 		}
-		// The stop callback fires before the session records its end.
-		for range 200 {
-			s.mu.Lock()
-			ended := !s.ended.IsZero() && s.plan["state"] == "ended"
-			s.mu.Unlock()
-			if ended {
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
+		synctest.Wait() // the stop callback fires before the session records its end
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.ended.IsZero() || s.plan["state"] != "ended" {
+			t.Fatal("playSession was not marked ended")
 		}
-		t.Fatal("playSession was not marked ended")
-	})
+	}))
 }

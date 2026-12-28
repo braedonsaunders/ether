@@ -177,7 +177,11 @@ func (a *App) resolveCatalogueSource(ctx context.Context, id string) (catalogueS
 	}
 	return ref, nil
 }
-func (a *App) validateCatalogueSources(ctx context.Context, lib core.Library, ids []string) error {
+
+// validateCatalogueSources checks the sources a library is to have. Those it has already
+// (had) stay, whatever became of them: one whose plugin or connection is gone must not keep
+// the owner from adding another, or from removing it.
+func (a *App) validateCatalogueSources(ctx context.Context, lib core.Library, ids, had []string) error {
 	if (len(ids) == 0 && lib.Source != core.LibraryCatalog) || len(ids) > 32 {
 		return fmt.Errorf("choose between one and 32 catalogue sources")
 	}
@@ -206,16 +210,20 @@ func (a *App) validateCatalogueSources(ctx context.Context, lib core.Library, id
 			}
 			continue
 		}
-		ref, err := a.resolveCatalogueSource(ctx, id)
-		if err != nil {
-			return err
-		}
 		if lib.Source == core.LibraryPlugin {
 			_, named := core.PluginCatalogueSourceKey(id, lib.PluginID, lib.KindKey)
 			if !named && (len(ids) != 1 || id != "plugin:"+lib.PluginID+":"+lib.KindKey) {
 				return fmt.Errorf("choose catalogue sources from this library's content kind")
 			}
-		} else if !ref.supportsMediaType(typ) {
+		}
+		if slices.Contains(had, id) {
+			continue
+		}
+		ref, err := a.resolveCatalogueSource(ctx, id)
+		if err != nil {
+			return err
+		}
+		if lib.Source != core.LibraryPlugin && !ref.supportsMediaType(typ) {
 			return fmt.Errorf("choose sources with the same media type")
 		}
 	}

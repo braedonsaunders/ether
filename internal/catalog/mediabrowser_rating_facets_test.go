@@ -2,6 +2,7 @@ package catalog_test
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,12 @@ func TestMediaBrowserRatingFacetsMatchLiveLabelGrants(t *testing.T) {
 		t.Helper()
 		request, stats := store.WithQueryStats(ctx)
 		got, err := c.MediaBrowserFacetFilter(request, filter, "contentRating")
-		if err != nil || !reflect.DeepEqual(got, want) {
+		ordered := slices.Clone(got)
+		if store.DialectOf(db) == store.Postgres {
+			// Ratings of one age come in the order of the database's own collation.
+			slices.SortFunc(ordered, func(a, b core.FacetValue) int { return strings.Compare(a.Key, b.Key) })
+		}
+		if err != nil || !reflect.DeepEqual(ordered, want) {
 			t.Fatalf("rating facets = %v, %v, want %v", got, err, want)
 		}
 		generic, err := c.FacetFilter(ctx, filter, "contentRating")
@@ -86,7 +92,7 @@ func TestMediaBrowserRatingFacetsMatchLiveLabelGrants(t *testing.T) {
 			}
 		}
 	}
-	check(value("G", 1), value("PG", 1), value("de/6", 1))
+	check(value("PG", 1), value("de/6", 1))
 	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES(?,'featured clips')`, core.PluginKeyOffset+1)
 	check(value("PG", 1), value("de/6", 1))
 	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES
@@ -97,5 +103,5 @@ func TestMediaBrowserRatingFacetsMatchLiveLabelGrants(t *testing.T) {
 	check(value("G", 1), value("PG", 2), value("de/6", 2))
 	exec(`DELETE FROM catalog_owner_tags WHERE tag='featured clips'`)
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id=71 AND key=3`)
-	check(value("G", 2), value("PG", 1))
+	check(value("G", 1), value("PG", 1))
 }

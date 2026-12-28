@@ -147,7 +147,7 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 	if isRokuClient(pr.Platform, pr.Product) {
 		return true
 	}
-	_, _, exact := s.mediaInfoWithSource(ctx, pr, t)
+	exact := s.playTracksKnown(ctx, pr, t)
 	sharedTracks := s.usesSharedSubtitleProbe(pr)
 	if !exact && !sharedTracks && googleTVStreamer(pr) && (play == nil || pr.ProfileExtra == "") {
 		return s.joinActivePrepare(ctx, pr, t)
@@ -332,7 +332,7 @@ func (s *Server) playIntentFirstPlay(ctx, reqCtx context.Context, pr *Request, t
 		if _, ok := s.playback().(plexPlayHeaderProber); ok {
 			return true
 		}
-		if _, _, exact := s.mediaInfoWithSource(ctx, pr, t); exact {
+		if s.playTracksKnown(ctx, pr, t) {
 			return true
 		}
 		reqCtx = frontend.WithExplicitPlay(reqCtx)

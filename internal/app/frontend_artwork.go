@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"maps"
@@ -96,7 +97,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		if a.playback == nil {
 			return nil
 		}
-		return a.playback.Sessions()
+		return a.playback.OpenSessions()
 	}, []experience.Library{{ID: 1, Type: core.TypeMovie}, {ID: 2, Type: core.TypeShow}})
 	source := &artworkservice.Source{Keep: a.keepArtwork, ManualArtworkDB: a.db, ManualArtworkChanged: a.catalog.CatalogueSourcesChanged, OrderedPosters: func() bool { return len(a.cfg.Read().Posters.Order) > 0 }, OwnerEnabled: func() bool { enabled := a.cfg.Read().Posters.OwnerEnabled; return enabled == nil || *enabled }, PosterGen: func() uint64 { return a.cfg.Read().Posters.Generation }, Assets: &artwork.LocalAssets{}, AssetFolder: func() string { return a.cfg.Read().Posters.AssetFolder }, OwnerDir: filepath.Join(a.opts.DataDir, "artwork", "owner"), Catalog: pluginArtworkTitles{catalog: a.catalog, app: a}, Collections: collections, Playlists: a.playlists, Visibility: visibility, Discovery: a.discoveryFeatures.Frontend(), Images: images, ImageURL: imageURL, Palettes: palettes, Now: now, Raster: artwork.NewSVGRasterizer()}
 	source.PrepareTitlePolicy = surfaceViewerPolicy{app: a}.PrepareVisibilityEvidence
@@ -398,7 +399,9 @@ func (p pluginArtworkTitles) StoredShowArtworkParents(ctx context.Context, keys 
 }
 
 // pluginArtworkTitlePageKey carries the plugin titles a page already read in
-// one batch. A key the batch read but may not show maps to nil.
+// one batch for playlist covers (core.PluginDiscovery): not those a plugin has hidden,
+// which have their own picture only where they are open. A key the batch read but may not
+// show maps to nil.
 type pluginArtworkTitlePageKey struct{}
 
 func withPluginArtworkTitlePage(ctx context.Context, titles map[core.RatingKey]*core.Title) context.Context {
@@ -416,7 +419,8 @@ func withPluginArtworkTitlePage(ctx context.Context, titles map[core.RatingKey]*
 
 func (p pluginArtworkTitles) StoredTitle(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 	if key.IsPluginKey() {
-		if page, ok := ctx.Value(pluginArtworkTitlePageKey{}).(map[core.RatingKey]*core.Title); ok {
+		listed := core.PluginDiscovery(ctx)
+		if page, ok := ctx.Value(pluginArtworkTitlePageKey{}).(map[core.RatingKey]*core.Title); ok && listed {
 			if t, read := page[key]; read {
 				if t == nil {
 					return nil, core.ErrNotFound
@@ -427,6 +431,14 @@ func (p pluginArtworkTitles) StoredTitle(ctx context.Context, key core.RatingKey
 		}
 		if p.app == nil || p.app.pluginsRT == nil || p.app.pluginsRT.kindCatalog == nil {
 			return nil, core.ErrNotFound
+		}
+		if listed {
+			pivs, err := p.app.pluginsRT.kindCatalog.ItemsMany(ctx, []core.RatingKey{key})
+			piv, ok := pivs[key]
+			if err != nil || !ok {
+				return nil, cmp.Or(err, core.ErrNotFound)
+			}
+			return &piv.Title, nil
 		}
 		piv, err := p.app.pluginsRT.kindCatalog.Item(ctx, key)
 		if err != nil {

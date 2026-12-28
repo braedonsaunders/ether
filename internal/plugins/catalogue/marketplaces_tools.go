@@ -34,7 +34,7 @@ func (m *Marketplaces) RegisterTools(cat *tools.Catalogue) error {
 			Name: "marketplaces_list", Title: extend.T("Marketplaces").Source,
 			Description: "List the signed plugin marketplaces and the current visibility setting.",
 			ReadOnly:    true, OpenWorld: true,
-			InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 			Execute:     func(context.Context, tools.Principal, map[string]any) (tools.Result, error) { return settings(), nil },
 		}),
 		ownerTool(tools.Tool{

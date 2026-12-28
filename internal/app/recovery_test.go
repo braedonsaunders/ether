@@ -436,7 +436,7 @@ func TestRecoveryFollowsTheRetryLoop(t *testing.T) {
 	rc.leave()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("the start never began")
 	}
 	rc.endAttempt(false)

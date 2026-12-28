@@ -279,6 +279,7 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 		if i.protocol == "emby" {
 			i.applyListedVersionCount(r, viewer, item, title)
 			i.embyInfuseListFile(r, item, title)
+			i.attachUnplayedCount(r, viewer, item, title)
 		}
 		return
 	}
@@ -391,10 +392,10 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 }
 
 // attachUnplayedCount sets UserData.UnplayedItemCount from the viewer's watch
-// state of the real child episodes. A failed or non-episode child listing
-// leaves the field absent.
+// state of the real child episodes. A failed, empty or non-episode child
+// listing leaves the field absent.
 func (i *instance) attachUnplayedCount(r *http.Request, viewer *frontend.Viewer, item map[string]any, title frontend.Title) {
-	if i == nil || i.protocol != "jellyfin" || r == nil || viewer == nil || i.host.Experience == nil {
+	if i == nil || i.protocol != "jellyfin" && i.protocol != "emby" || r == nil || viewer == nil || i.host.Experience == nil {
 		return
 	}
 	if title.Type != "show" && title.Type != "season" {
@@ -409,7 +410,7 @@ func (i *instance) attachUnplayedCount(r *http.Request, viewer *frontend.Viewer,
 			if !ok {
 				return
 			}
-			data["UnplayedItemCount"] = n
+			setUnplayedCount(data, n)
 			return
 		}
 	}
@@ -427,7 +428,7 @@ func (i *instance) attachUnplayedCount(r *http.Request, viewer *frontend.Viewer,
 				episodes = append(episodes, child.Key)
 			}
 		}
-		if len(listed) > 0 && len(episodes) == 0 {
+		if len(episodes) == 0 {
 			return
 		}
 	} else {
@@ -445,7 +446,7 @@ func (i *instance) attachUnplayedCount(r *http.Request, viewer *frontend.Viewer,
 				episodes = append(episodes, child.Key)
 			}
 		}
-		if len(page.Items) > 0 && len(episodes) == 0 {
+		if len(episodes) == 0 {
 			return
 		}
 	}
@@ -463,7 +464,17 @@ func (i *instance) attachUnplayedCount(r *http.Request, viewer *frontend.Viewer,
 	if !ok {
 		return
 	}
+	setUnplayedCount(data, unplayed)
+}
+
+// setUnplayedCount writes a series' or season's badge. Jellyfin and Emby also
+// report a container with nothing left to watch as played; it has no watch row
+// of its own to say so.
+func setUnplayedCount(data map[string]any, unplayed int) {
 	data["UnplayedItemCount"] = unplayed
+	if unplayed == 0 {
+		data["Played"] = true
+	}
 }
 
 // attachCumulativeRuntime sums the runtimes of a complete episode list.

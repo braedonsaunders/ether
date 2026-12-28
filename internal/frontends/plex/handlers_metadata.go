@@ -194,6 +194,10 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		s.catchUpDetail(w, r, id)
 		return
 	}
+	if id, ok := frontend.UpcomingEventID(chi.URLParam(r, "key")); ok {
+		s.upcomingEventDetail(w, r, id)
+		return
+	}
 	// Serve stored catalogue details while bounded enrichment fills the mirror.
 	reqCtx := r.Context()
 	ctx := s.exp().NoProviderWait(reqCtx)

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -53,6 +54,7 @@ const (
 	RowLive             RowPurpose = "live"
 	RowWatchlist        RowPurpose = "watchlist"
 	RowRecentContexts   RowPurpose = core.PurposeRecentContexts
+	RowEvents           RowPurpose = core.PurposeEvents
 	RowLiked            RowPurpose = core.PurposeLiked
 )
 
@@ -372,6 +374,7 @@ type RowLiveChannel struct {
 type RowProgramme struct {
 	ID, Title, EpisodeTitle string
 	Rating                  string
+	Summary                 string // guide synopsis
 	Start, End              time.Time
 	Season, Episode         int
 	Item                    core.RatingKey
@@ -1104,7 +1107,10 @@ type ItemDetail struct {
 	// example embedded audiobook chapters or part-derived chapters).
 	Chapters []core.Chapter
 	Markers  []Marker
-	Extras   []Extra
+	// MarkerMedia is the source whose timeline Markers was read for. An
+	// estimate means that no source is known yet.
+	MarkerMedia core.MediaInfo
+	Extras      []Extra
 }
 
 // ResolvedEventSubject is viewer-authorized current data for an event entity.
@@ -1444,6 +1450,17 @@ type Experience interface {
 	SetRating(context.Context, *core.Viewer, core.RatingKey, float64) error
 	SetLikes(context.Context, *core.Viewer, core.RatingKey, *bool) error
 	RemoveFromContinue(context.Context, *core.Viewer, core.RatingKey) error
+}
+
+// ContinueCard is what a client saw on the card it asks to remove.
+type ContinueCard = core.ContinueCard
+
+// ContinueDismisser is an optional interface implemented by Experience hosts
+// that check a Continue Watching or Next Up card before removing it. It
+// reports false, and removes nothing, when the viewer has watched the title or
+// another episode of its show since the card was drawn.
+type ContinueDismisser interface {
+	DismissContinue(context.Context, *core.Viewer, core.RatingKey, ContinueCard) (bool, error)
 }
 
 // ReadingProgressWriter is an optional interface implemented by Experience
@@ -2295,6 +2312,13 @@ func FindroidSheetOffer(offer TrickplayOffer) TrickplayOffer {
 // SourceTrickplay uses a part's already authorized playback source.
 type SourceTrickplay interface {
 	SourceTrickplay(context.Context, *PlaySession, bool, *time.Duration) bool
+}
+
+// SourceStoredTrickplay opens the complete preview index already stored for a
+// part's authorized local source. Without a file or an error, the part has none
+// and keeps Ether's own index until playback ends.
+type SourceStoredTrickplay interface {
+	SourceStoredTrickplay(*PlaySession) (*os.File, error)
 }
 
 // ItemTrickplayBIF serves the provider’s coarse index for the authorized playing

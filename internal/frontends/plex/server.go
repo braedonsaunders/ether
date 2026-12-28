@@ -571,6 +571,9 @@ func (s *Server) bindHost(h frontend.Host) {
 		curHost.LiveTV = h.LiveTV
 		curSvc.liveTV = h.LiveTV
 	}
+	if h.LiveEvents != nil {
+		curHost.LiveEvents = h.LiveEvents
+	}
 	if h.VelaPlayback != nil {
 		curHost.VelaPlayback = h.VelaPlayback
 	}

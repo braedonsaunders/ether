@@ -162,7 +162,7 @@ func liveChannelEntries(channels []livetv.Channel, programmes []livetv.Programme
 		}
 		pair := byChannel[c.ID]
 		if p := pair.current; p != nil {
-			item := &frontend.RowProgramme{ID: p.ID, Title: p.Item.Title, Rating: p.Item.Rating, Start: p.Start, End: p.End, Item: p.Item.Key}
+			item := &frontend.RowProgramme{ID: p.ID, Title: p.Item.Title, Rating: p.Item.Rating, Summary: p.Item.Summary, Start: p.Start, End: p.End, Item: p.Item.Key}
 			if art != nil {
 				item.Images = art.ProgrammeImages(viewer, *p)
 				if len(item.Images) == 0 && c.Logo == "" && c.GuideID == "" && p.Item.Title != "" {

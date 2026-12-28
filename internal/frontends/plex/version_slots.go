@@ -399,7 +399,10 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		if id == 0 && buildingHomeScreen(ctx) {
 			continue
 		}
-		listedChoice := isReleaseChoice(v.ID) && (ps == nil || id != selected) && !autoFileRow(v)
+		// A listed release is a picker row without file facts, so an app's
+		// own Play stays on Auto. HTML TV apps can't take that shape: a
+		// factless row keeps them from building MediaVersion.
+		listedChoice := isReleaseChoice(v.ID) && !htmlTV && (ps == nil || id != selected) && !autoFileRow(v)
 		offered := v.Release
 		claimed := v.Info
 		appliedSlotProbe := false
@@ -532,6 +535,13 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 			label = quality.MoreVersionsLabel(pr.RowLocale)
 		}
 		m := buildMediaVariant(t, v, stamp, id, file, label)
+		var previewSession *frontend.PlaySession
+		if ps != nil && ps.Resolution != nil && (id == infoTarget || probedAuto) {
+			previewSession = ps
+		}
+		if v.ID != frontend.MoreVersionsSelector && v.Availability != frontend.VersionUnavailable && s.canAdvertiseVariantPreview(ctx, pr, v.Info, previewSession) {
+			m.Part[0].Indexes = "sd"
+		}
 		if externalFacts.ExternalProbe {
 			m.Part[0].Size = externalFacts.FileSize
 		}

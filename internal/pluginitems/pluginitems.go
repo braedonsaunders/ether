@@ -596,6 +596,7 @@ const maxPinCacheEntries = 16384
 // Service manages plugin kinds, items, browse, search, sync, projections,
 // matches and resolutions.
 type Service struct {
+	genresUnknown     func(ctx context.Context, kind string) UnknownGenres // SetGenresUnknown
 	db                *sql.DB
 	log               *slog.Logger
 	now               func() time.Time
@@ -991,13 +992,14 @@ func (s *Service) MaxItemsFor(pluginID string) int {
 // KindDelete, KindItems, KindItemsByID and KindItemCount wired to this store (spec §3.6, §12 slice C).
 func (s *Service) KindBackends() plugins.KindBackends {
 	return plugins.KindBackends{
-		KindUpsert:      s.KindUpsert,
-		KindUpsertStats: s.KindUpsertWithStats,
-		KindUpsertUndo:  s.KindUpsertWithUndo,
-		KindDelete:      s.KindDelete,
-		KindItems:       s.KindItems,
-		KindItemsByID:   s.KindItemsByID,
-		KindItemCount:   s.PluginItemCount,
+		KindUpsert:          s.KindUpsert,
+		KindUpsertStats:     s.KindUpsertWithStats,
+		KindUpsertUndo:      s.KindUpsertWithUndo,
+		KindDelete:          s.KindDelete,
+		KindDeleteUntouched: s.KindDeleteUntouched,
+		KindItems:           s.KindItems,
+		KindItemsByID:       s.KindItemsByID,
+		KindItemCount:       s.PluginItemCount,
 	}
 }
 

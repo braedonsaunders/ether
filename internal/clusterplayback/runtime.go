@@ -40,6 +40,9 @@ type Options struct {
 	EncoderSegmentWait  time.Duration
 	EncoderRPCDeadline  time.Duration
 	EncoderFailureGrace time.Duration
+	// EncoderRecoveryLimit is how long a conversion whose server is lost may look
+	// for another one, this server included, before it is ended.
+	EncoderRecoveryLimit time.Duration
 	// OutputBuffer supplies surviving-controller segment retention. Nil allocates
 	// a bounded lazy store used only by eligible reencoded-video HLS sessions.
 	OutputBuffer                           *playbackbuffer.Store
@@ -85,6 +88,7 @@ type Runtime struct {
 	displacedRetirementCursor maintenanceKey // guarded by control
 
 	mediaSessions        map[string]*mediaReplica
+	ended                map[string]time.Time // conversions given up here, guarded by mu
 	neutralControl       func(context.Context, frontend.SessionAccess, string, string, frontend.Timeline, frontend.StreamRequest) (string, error)
 	mediaBrowserDelivery http.Handler
 
@@ -136,6 +140,9 @@ func NewRuntime(o Options) (*Runtime, error) {
 	}
 	if o.EncoderFailureGrace == 0 {
 		o.EncoderFailureGrace = 4 * time.Second
+	}
+	if o.EncoderRecoveryLimit <= 0 {
+		o.EncoderRecoveryLimit = time.Minute
 	}
 	if o.EncoderRPCDeadline < time.Millisecond || o.EncoderRPCDeadline > 5*time.Second || o.EncoderFailureGrace < time.Millisecond || o.EncoderFailureGrace > time.Minute {
 		return nil, ErrDenied

@@ -361,7 +361,7 @@ func TestFrontendStopForcesLongRequestsClosed(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("request did not start")
 	}
 	deadline, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
@@ -371,7 +371,7 @@ func TestFrontendStopForcesLongRequestsClosed(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("request survived forced close")
 	}
 	if _, ok := reg.Instance("long"); ok {

@@ -259,7 +259,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		if a.playback == nil {
 			return nil
 		}
-		return a.playback.Sessions()
+		return a.playback.OpenSessions()
 	}
 	// Home, library rows, and card user-data read the mirror. Refreshing a
 	// show from a provider stays on the single-title detail and playback path.
@@ -443,7 +443,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}
 	deps := experience.ServiceDeps{StoredRootSearchPage: a.catalog.StoredRootSearchPage, StoredSearchReady: a.catalog.StoredSearchReady, ResolveTitleAlias: a.catalog.ResolveTitleAlias, ResolveTitleAliases: a.catalog.ResolveTitleAliases, BuiltinNative: libraryDeps.BuiltinNative, LibraryPresentation: libraryDeps.LibraryPresentation, PluginLibraries: libraryDeps.PluginLibraries, BeginPeopleRead: a.beginPeopleRead, FavoriteKeysPage: func(ctx context.Context, u *core.User, offset, limit int) ([]core.RatingKey, bool, error) {
 		return a.favorites.TitleKeysPage(titleContext(ctx), u, offset, limit)
-	}, WatchlistPage: a.watchlistPage(vis), NotInterestedKeysPage: func(ctx context.Context, u *core.User, offset, limit int) ([]core.RatingKey, bool, error) {
+	}, WatchlistPage: a.watchlistPage(vis), WatchlistCount: a.watchlistCount(vis), NotInterestedKeysPage: func(ctx context.Context, u *core.User, offset, limit int) ([]core.RatingKey, bool, error) {
 		return a.notInterestedKeysPage(titleContext(ctx), u, offset, limit)
 	}, NotInterestedEntry: func(ctx context.Context, u *core.User, key core.RatingKey) (frontend.NotInterestedEntry, error) {
 		return a.notInterestedEntry(titleContext(ctx), u, key)
@@ -617,6 +617,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				}
 				markerInfo := experience.MarkerMedia(u, device, title.Key, info, markerSession)
 				markerEstimated = markerInfo.Estimated
+				result.MarkerMedia = markerInfo
 				if a.markers != nil {
 					result.Markers = experience.ItemMarkers(ctx, a.markers, title.Key, markerInfo)
 				} else {
@@ -704,6 +705,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 			if markerEstimated && len(result.Markers) == 0 && len(result.Versions) > 0 && !result.Versions[0].Media.Estimated {
 				result.Markers = result.Versions[0].Markers
+				result.MarkerMedia = result.Versions[0].Media
 			}
 		}
 		if !req.MarkersOnly && !req.VersionsOnly {
@@ -782,17 +784,13 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		if err := a.state.HideContinue(ctx, u.ID, k); err != nil {
 			return err
 		}
-		if a.discoveryPersonal != nil && !k.IsPluginKey() && !a.isPersonalLocalKey(k) {
-			if err := a.discoveryPersonal.RemoveContinue(ctx, u.ID, k); err != nil && !errors.Is(err, core.ErrNotFound) {
-				return err
-			}
+		return a.continueRemoved(ctx, u, k, protocol)
+	}, DismissContinue: func(ctx context.Context, u *core.User, k core.RatingKey, card core.ContinueCard) (bool, error) {
+		removed, err := a.state.DismissContinue(ctx, u.ID, k, card)
+		if err != nil || !removed {
+			return false, err
 		}
-		if a.sessionEvents != nil {
-			if e := a.sessionEvents.Publish(ctx, frontend.Event{Type: "UserDataChanged", ViewerID: u.ID, Item: k, OriginProtocol: protocol}); e != nil && a.log != nil {
-				a.log.Warn("remove continue event publication failed", "err", e)
-			}
-		}
-		return nil
+		return true, a.continueRemoved(ctx, u, k, protocol)
 	}, CanFavoriteEntity: func(ctx context.Context, u *core.User, r frontend.FavoriteRef) bool {
 		return a.favoriteAllowed(titleContext(ctx), u, favorites.Subject{Kind: favorites.Kind(r.Kind), ID: r.ID}, vis)
 	}, SetEntityFavoriteSource: func(ctx context.Context, u *core.User, r frontend.FavoriteRef, on bool) error {
@@ -1088,7 +1086,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 		return a.personalize.LayoutVersion()
 	}, recommendationGen: a.recommendationRevision, now: a.fixtureClock(), rowConfigGen: a.cfg.Generation, liveHomeRevision: func(ctx context.Context, viewer *core.User) string {
-		rev := a.availabilityHomeRowsRevision(ctx, viewer)
+		rev := a.availabilityHomeRowsRevision(ctx, viewer) + a.upcomingEventsRevision(ctx, viewer, protocol)
 		if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
 			liveCtx := core.WithLiveApp(ctx, string(protocol))
 			rev += "." + a.livetv.HomeOnNowRevision(liveCtx, viewer) + "." + a.livetv.LiveHomeRevision(liveCtx, viewer)
@@ -1524,7 +1522,7 @@ func (s *surfaceExperience) ItemArtworkPage(ctx context.Context, viewer *core.Vi
 				}
 			}
 			if len(pluginMembers) > 0 && s.pluginLibs != nil {
-				pivs, err := s.pluginLibs.ItemsMany(core.WithNoContainerExpand(ctx), pluginMembers)
+				pivs, err := s.pluginLibs.ItemsMany(core.WithPluginDiscovery(core.WithNoContainerExpand(ctx)), pluginMembers)
 				if err == nil {
 					titles := make(map[core.RatingKey]*core.Title, len(pluginMembers))
 					for _, key := range pluginMembers {
@@ -2060,6 +2058,9 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		return nil, err
 	}
 	if err := s.checkRowPolicyRevision(ctx, gen); err != nil {
+		if errors.Is(err, errRowTitlesChanged) && core.RowsJudgedAgain(ctx) {
+			return rows, nil // and not kept
+		}
 		return nil, err
 	}
 	// A model can finish while a cold snapshot uses the previous model.
@@ -2101,10 +2102,14 @@ func (s *surfaceExperience) checkRowPolicyRevision(ctx context.Context, gen rowC
 		return err
 	}
 	if current != gen.policy {
-		return viewerpolicy.ErrChanged
+		return errRowTitlesChanged
 	}
 	return nil
 }
+
+// errRowTitlesChanged is the change that every write to a title anywhere makes,
+// and a change of the viewer's own limits. The settings and the page are the same.
+var errRowTitlesChanged = fmt.Errorf("%w: titles or limits", viewerpolicy.ErrChanged)
 
 func (s *surfaceExperience) refreshRows(parent context.Context, key string, gen rowCacheRevision, req frontend.RowRequest, issue bool) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
@@ -2427,4 +2432,20 @@ func (a *App) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filters 
 		return a.catalog.BrowseTitleUnion(ctx, q, filters, ranks...)
 	}
 	return a.catalog.BrowseCachedTitleUnion(ctx, q, filters, ranks...)
+}
+
+// continueRemoved follows a Continue Watching removal already stored in the
+// watch state: discovery forgets the title and the viewer's apps are told.
+func (a *App) continueRemoved(ctx context.Context, u *core.User, k core.RatingKey, protocol core.Protocol) error {
+	if a.discoveryPersonal != nil && !k.IsPluginKey() && !a.isPersonalLocalKey(k) {
+		if err := a.discoveryPersonal.RemoveContinue(ctx, u.ID, k); err != nil && !errors.Is(err, core.ErrNotFound) {
+			return err
+		}
+	}
+	if a.sessionEvents != nil {
+		if e := a.sessionEvents.Publish(ctx, frontend.Event{Type: "UserDataChanged", ViewerID: u.ID, Item: k, OriginProtocol: protocol}); e != nil && a.log != nil {
+			a.log.Warn("remove continue event publication failed", "err", e)
+		}
+	}
+	return nil
 }

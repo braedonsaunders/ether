@@ -41,7 +41,7 @@ func (a *App) velaPreparedDownloads(playback core.Playback) *velaPreparedDownloa
 		},
 		Forward: a.forwardVelaDownload,
 		ReachNode: func(ctx context.Context, node string) bool {
-			_, _, ok := a.velaDownloadPeer(ctx, node)
+			_, _, ok := a.fullServerPeer(ctx, node)
 			return ok
 		},
 		Failure: func(key core.RatingKey, viewer int64, id, code, name string) {
@@ -61,7 +61,7 @@ func (a *App) velaPreparedDownloads(playback core.Playback) *velaPreparedDownloa
 	}
 }
 
-func (a *App) velaDownloadPeer(ctx context.Context, node string) (nodewire.Identity, string, bool) {
+func (a *App) fullServerPeer(ctx context.Context, node string) (nodewire.Identity, string, bool) {
 	if a.deployment == nil || a.deployment.getGuard() == nil || a.cluster == nil {
 		return nodewire.Identity{}, "", false
 	}
@@ -82,7 +82,7 @@ func (a *App) velaDownloadPeer(ctx context.Context, node string) (nodewire.Ident
 }
 
 func (a *App) forwardVelaDownload(w http.ResponseWriter, r *http.Request, node string) bool {
-	peer, endpoint, ok := a.velaDownloadPeer(r.Context(), node)
+	peer, endpoint, ok := a.fullServerPeer(r.Context(), node)
 	if !ok {
 		return false
 	}

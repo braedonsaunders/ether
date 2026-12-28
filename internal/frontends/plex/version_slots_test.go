@@ -204,7 +204,7 @@ func TestCompactPlexPickerSourceFactsAndMobileManualOffers(t *testing.T) {
 			}
 			if client.appendsRes {
 				if first.Title != "Auto · Ready" || pick.Title != "5.8 GB" ||
-					noRate.Title != "" || rate.Title != "2" || empty.Title != "" {
+					noRate.Title != "" || rate.Title != "Version 2" || empty.Title != "" {
 					t.Fatalf("suffix-appending client got redundant or non-differential titles: %+v", body.Media)
 				}
 			} else {
@@ -373,9 +373,10 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 			releases: []core.Release{rel1080Web, rel720Web},
 			warm:     false,
 			// Before the search completes Auto (the Ready vault copy) is
-			// listed alone: an empty row is never listed (#1730), and every
-			// later list starts with this one.
-			wantCount: 1,
+			// followed by the resolutions of the profile, each empty or
+			// filled by a copy already saved. Every later list starts with
+			// the same rows.
+			wantCount: 4,
 			hasBluRay: false,
 		},
 	} {
@@ -486,10 +487,10 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 						}
 					}
 					if !scenario.warm {
-						// Auto alone is the item's one Media, as PMS lists a
-						// single file: no picker, and no rows to compare.
-						if m := detail.Media[0]; len(m.Part) != 1 || m.Part[0].Key == "" || m.Bitrate == "" || m.Bitrate == "0" {
-							t.Fatalf("cold Auto has no playable Part or rate: %+v", m)
+						for i, m := range detail.Media {
+							if len(m.Part) != 1 || m.Part[0].Key == "" || m.Bitrate == "0" || i == 0 && m.Bitrate == "" {
+								t.Fatalf("cold Media[%d] has no playable Part or rate: %+v", i, m)
+							}
 						}
 						return
 					}

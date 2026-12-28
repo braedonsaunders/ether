@@ -299,6 +299,9 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 								return
 							}
 						}
+						if s.answeredByOwner(w, r, id) {
+							return
+						}
 						writeHTTPError(w, http.StatusNotFound)
 						return
 					}

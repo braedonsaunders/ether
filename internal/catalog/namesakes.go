@@ -138,6 +138,82 @@ LIMIT %d`, pred, namesakeMaxRows), args...)
 	return false, nil
 }
 
+// EpisodeNamesakeRuntimes lists the runtimes of the same-numbered episode in
+// other shows that share this episode's show name, such as a 1993 OVA and the
+// 2012 series of the same name. Shows match by case-insensitive title or
+// original title, with the normalized name as the final word, like the
+// episode identity check. Episodes without a runtime are left out.
+func (c *Catalog) EpisodeNamesakeRuntimes(ctx context.Context, key core.RatingKey) ([]time.Duration, error) {
+	self, err := c.loadByKey(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	ep := self.t
+	if ep.Type != core.TypeEpisode || ep.ShowKey == 0 || ep.Episode <= 0 {
+		return nil, nil
+	}
+	show, err := c.loadByKey(ctx, ep.ShowKey)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	dialect := store.DialectOf(c.db)
+	seen := make(map[int64]bool)
+	var out []time.Duration
+	names := []string{show.t.Title}
+	if !strings.EqualFold(show.t.OriginalTitle, show.t.Title) {
+		names = append(names, show.t.OriginalTitle)
+	}
+	for _, name := range names {
+		want := releaseparse.NormalizeTitle(name)
+		variants := namesakeTitleVariants(name)
+		if want == "" || len(variants) == 0 {
+			continue
+		}
+		folded := make([]string, len(variants))
+		for i, v := range variants {
+			folded[i] = strings.ToLower(v)
+		}
+		for _, column := range []string{"title", "original_title"} {
+			pred, fArgs := store.FoldShadowInSQL(dialect, "s."+column, "s."+column+"_fold", folded)
+			args := make([]any, 0, len(fArgs)+4)
+			args = append(args, ep.Season, ep.Episode, string(core.TypeShow))
+			args = append(args, fArgs...)
+			args = append(args, ep.ShowKey)
+			rows, err := c.db.QueryContext(ctx, `
+SELECT s.key, s.`+column+`, COALESCE((SELECT e.runtime_sec FROM catalog_titles e`+c.indexedBy("catalog_titles_show")+`
+                   WHERE e.show_key=s.key AND e.season=? AND e.episode=? AND e.type='episode' LIMIT 1), 0)
+FROM catalog_titles s
+WHERE s.type=? AND `+pred+` AND s.key<>?
+LIMIT `+fmt.Sprint(namesakeMaxRows), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var other int64
+				var title string
+				var runtime int64
+				if err := rows.Scan(&other, &title, &runtime); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				if runtime > 0 && !seen[other] && releaseparse.NormalizeTitle(title) == want {
+					seen[other] = true
+					out = append(out, time.Duration(runtime)*time.Second)
+				}
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
 // The additive index the Namesakes lookup relies on; SQLite and PostgreSQL
 // both support a functional index over LOWER(title).
 func init() {

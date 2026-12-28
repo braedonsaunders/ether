@@ -324,8 +324,10 @@ func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, where string, args []a
 			exceptionValue = c.airAddedProjection()
 			exceptionArgs = airAddedArgs(now)
 			showAdded := c.indexedBy("catalog_titles_union_show_added")
-			keys = "SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.show_added_ts=0" +
-				" UNION ALL SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.show_added_ts>?" +
+			// Every listing excludes adult titles, and the index has that
+			// column before the date: without it the read walks the index.
+			keys = "SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.adult=0 AND x.show_added_ts=0" +
+				" UNION ALL SELECT x.key FROM catalog_titles x" + showAdded + " WHERE x.type='show' AND x.adult=0 AND x.show_added_ts>?" +
 				" UNION ALL " + pending
 			keyArgs = append(keyArgs, now.Unix())
 		}

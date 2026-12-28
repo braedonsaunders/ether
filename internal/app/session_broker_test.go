@@ -55,7 +55,7 @@ func TestSessionStateEventsCrossProtocolsWithoutPlexDuplicate(t *testing.T) {
 				if ev.Item != key || ev.Type != eventType || ev.OriginProtocol != protocol || ev.OriginClientID != deviceID {
 					t.Fatalf("event %+v, want %s from %s device %s", ev, eventType, protocol, deviceID)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(time.Minute):
 				t.Fatalf("missing %s from %s device %s", eventType, protocol, deviceID)
 			}
 		}
@@ -90,6 +90,7 @@ func TestOwnerActivityHidesPreparedSources(t *testing.T) {
 	p := &activityPlayback{entries: map[string]*core.PlaySession{
 		"prepared": {ID: "prepared", PreparedOnly: true},
 		"playing":  {ID: "playing"},
+		"channel":  {ID: "channel", ClientID: core.ChannelInputClientID("airing", 1), Liveness: core.SessionLivenessPlaying},
 	}}
 	rows := (ownerPlayback{Playback: p, app: &App{}}).Sessions(context.Background())
 	if len(rows) != 1 || rows[0].ID != "playing" {

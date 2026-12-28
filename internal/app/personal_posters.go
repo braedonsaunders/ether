@@ -21,6 +21,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
@@ -118,6 +119,9 @@ func (a *App) personalStoredTitle(ctx context.Context, key core.RatingKey) (*cor
 	if !a.isPersonalLocalKey(key) {
 		return nil, core.ErrNotFound
 	}
+	if key.IsEventKey() {
+		return a.storedEventTitle(ctx, key)
+	}
 	svc := a.localMediaService()
 	if svc == nil {
 		return nil, core.ErrNotFound
@@ -211,6 +215,9 @@ func (a *App) authorizePersonalLibrary(ctx context.Context, viewer *core.User, l
 func (a *App) sharedPersonalArtworkItem(ctx context.Context, viewer *core.User, _ core.Device, key core.RatingKey) (*core.Title, error) {
 	if a == nil || viewer == nil || !a.isPersonalLocalKey(key) {
 		return nil, core.ErrUnauthorized
+	}
+	if key.IsEventKey() {
+		return a.eventTitle(ctx, viewer, key)
 	}
 	svc := a.localMediaService()
 	if svc == nil {
@@ -433,7 +440,7 @@ func runPersonalPosterFFmpeg(ctx context.Context, ffmpegPath, inputPath, outputP
 	runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	seekSec := strconv.FormatFloat(seek.Seconds(), 'f', 3, 64)
-	cmd := exec.CommandContext(
+	cmd := encguard.Guard(exec.CommandContext(
 		runCtx,
 		ffmpegPath,
 		"-nostdin",
@@ -447,7 +454,7 @@ func runPersonalPosterFFmpeg(ctx context.Context, ffmpegPath, inputPath, outputP
 		"-q:v", "4",
 		"-f", "image2",
 		outputPath,
-	)
+	))
 	if err := cmd.Run(); err != nil {
 		return false
 	}

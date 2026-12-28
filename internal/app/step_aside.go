@@ -25,7 +25,7 @@ func (a *App) newStepAsideFor(protocol core.Protocol) *experience.StepAside {
 			if a.playback == nil {
 				return nil
 			}
-			return a.playback.Sessions()
+			return a.playback.OpenSessions()
 		},
 		EpisodeParents: func(ctx context.Context, key core.RatingKey) (core.RatingKey, core.RatingKey) {
 			if a.catalog != nil {

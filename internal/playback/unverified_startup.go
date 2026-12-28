@@ -12,6 +12,13 @@ import (
 
 const unverifiedLeadOpenBudget = 8 * time.Second
 
+// playDownloadsUsedUp reports that this press fetched so many NZBs that the
+// next copies have to wait for each other.
+func playDownloadsUsedUp(ctx context.Context) bool {
+	n := core.PlayDownloads(ctx)
+	return n != nil && n.Load() >= core.SharedPlayDownloads
+}
+
 func orderInitialAlternates(s *session, alternates []core.Release, videoCopy map[string]bool, verified map[string][]byte, auto bool) []core.Release {
 	order := func(a, b core.Release) int { return initialAlternateOrder(s, videoCopy, a, b) }
 	if videoCopy == nil {

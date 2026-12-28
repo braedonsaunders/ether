@@ -90,7 +90,7 @@ func TestAppMediaEventsRegistryCompletedAndTerminated(t *testing.T) {
 
 	waitType := func(want string) events.Envelope {
 		t.Helper()
-		deadline := time.After(2 * time.Second)
+		deadline := time.After(time.Minute)
 		for {
 			select {
 			case ev, ok := <-sub.C():

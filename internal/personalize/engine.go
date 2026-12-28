@@ -53,6 +53,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/homefilter"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/recommend"
@@ -144,7 +145,7 @@ type Options struct {
 	Users UserSource
 	// Collections supplies owner-designed collection rows.
 	Collections core.CollectionLayoutSource
-	// CollectionTitlesWatched selects the viewer's unwatched window in curated Home rows.
+	// CollectionTitlesWatched selects the viewer's unwatched window in collection Home rows.
 	CollectionTitlesWatched core.TitleWatchLookup
 	LLM                     recommend.LLMSource
 	Trakt                   recommend.TraktSource
@@ -182,6 +183,11 @@ type Options struct {
 	// ClockFormat reports the micro-reason finish-time style (#31):
 	// "12h", "24h", a locale like "en-GB", or "" for 12h.
 	ClockFormat func() string
+	// Language is the server's language, for clients that name none.
+	Language func() string
+	// ViewerZone is where a viewer is, or nil when nobody said. The decision
+	// header then names the finish time in the server's zone.
+	ViewerZone func(*core.User) *time.Location
 
 	ModelTTL        time.Duration // rebuild an active viewer's model after this (default 3h)
 	RefreshEvery    time.Duration // background scheduler period (default 15m; <0 disables)
@@ -193,11 +199,15 @@ type Options struct {
 	Ready <-chan struct{}
 	// Settled, when set, holds back what can wait after a start until it is
 	// closed: rebuilding a model that is there, and the ranker's statistics.
-	Settled       <-chan struct{}
-	ColdWait      time.Duration // how long a request may wait for the first-ever model (default 1.5s)
-	SourceTimeout time.Duration // Trakt and owner collection calls (default 16s)
-	LLMTimeout    time.Duration // LLM themed rows during a build (default 60s)
-	BuildTimeout  time.Duration // per model build stage (default 3m)
+	Settled  <-chan struct{}
+	ColdWait time.Duration // how long a request may wait for the first-ever model (default 1.5s)
+	// FirstModelWait is how long pages may wait, all together, for the quick
+	// rows of a shared model when there is none at all: the first Home after
+	// an update from a release that stored none. 0 does not wait.
+	FirstModelWait time.Duration
+	SourceTimeout  time.Duration // Trakt and owner collection calls (default 16s)
+	LLMTimeout     time.Duration // LLM themed rows during a build (default 60s)
+	BuildTimeout   time.Duration // per model build stage (default 3m)
 	// MinRowItems is the fewest titles an engine row may show (default 12;
 	// negative disables the floor). Continue Watching, Up Next and owner
 	// collections are exempt; Top 10 and smaller requested pages use their cap.
@@ -285,9 +295,23 @@ type Engine struct {
 	rec     *recorder
 	loc     *time.Location
 
-	mu            sync.Mutex
-	closed        bool
-	coldDeadline  time.Time // non-zero after the first cold-model wait starts
+	mu           sync.Mutex
+	closed       bool
+	coldDeadline time.Time          // non-zero after the first cold-model wait starts
+	ownRows      map[int64]*ownRows // by viewer, until their model is there
+	ownRowsLine  []ownRowsWaiter    // in line for ownRowsAtOnce
+	ownRowsMade  int                // how many are being made
+	// firstModelBy ends the wait for a first model, zero before it begins.
+	// firstModel closes when there is one; firstRows is what a build has of it.
+	firstModelBy    time.Time
+	firstModel      chan struct{}
+	firstRows       *userModel
+	firstModelReady sync.Once
+	// firstViewer asked for Home while there was no whole shared model.
+	firstViewer int64
+	// thinModels counts a viewer's first models that had fewer rows than the
+	// shared Home (fillFirstModel).
+	thinModels    map[int64]int
 	models        map[int64]*userModel
 	modelUsed     map[int64]time.Time // last request that read a viewer's model
 	coldLoads     map[int64]*coldLoad
@@ -405,7 +429,7 @@ func New(opts Options) (*Engine, error) {
 		coldLoads: map[int64]*coldLoad{}, coldSlots: make(chan struct{}, max(2, runtime.GOMAXPROCS(0)/4)), users: map[int64]core.User{}, lastCtx: map[int64]core.HubContext{},
 		flights: map[int64]*flight{}, debounce: map[int64]*time.Timer{}, debounceForce: map[int64]bool{}, owner: map[string]*ownerEntry{}, ownerGood: map[string]ownerGoodEntry{},
 		hubKinds: map[string]string{}, active: map[playKey]*activePlay{}, closedPlays: map[playKey]closedPlay{}, memo: map[memoKey]*memoEntry{},
-		queue: make(chan int64, 1024), events: make(chan state.Event, 4096), deliveries: make(chan deliveredPlay, 256), evSync: make(chan chan struct{}),
+		firstModel: make(chan struct{}), queue: make(chan int64, 1024), events: make(chan state.Event, 4096), deliveries: make(chan deliveredPlay, 256), evSync: make(chan chan struct{}),
 	}
 	if opts.RefreshEvery > 0 {
 		e.viewerStatsWake = make(chan struct{}, 1)
@@ -788,6 +812,9 @@ func withSharedChart(model, shared *userModel) (*userModel, uint64) {
 	if model == shared {
 		return model, shared.version
 	}
+	if shared.first && slices.ContainsFunc(model.rows, func(row *candRow) bool { return row.kind == KindTop10Today && !candRowEmpty(row) }) {
+		return model, 0 // their own was built with the charts the first rows lack
+	}
 	chart := slices.IndexFunc(shared.rows, func(row *candRow) bool { return row.kind == KindTop10Today })
 	out := *model
 	out.rows = slices.DeleteFunc(slices.Clone(model.rows), func(row *candRow) bool { return row.kind == KindTop10Today })
@@ -824,6 +851,8 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	excluded, exclusionSig, exclusionErr := e.exclusions(ctx, &u)
 	if exclusionErr != nil {
 		e.log.Warn("personalize: recommendation exclusions unavailable", "user", u.ID, "err", exclusionErr)
+		responseexpiry.Note(ctx, responseexpiry.Never)
+		reportRecommendationPending(ctx) // the last page with rows is better
 		return p
 	}
 	pl := e.planFor(ctx, u.ID, e.sectionFor(section, hc))
@@ -839,8 +868,14 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			shared = e.models[genericID]
 			e.mu.Unlock()
 		}
-		if m == nil {
+		switch {
+		case m == nil || m.partial:
 			reportRecommendationPending(ctx)
+		case (m.first || shared != nil && shared.first || e.ownRowsPending(u.ID)) && !core.KeptHome(ctx):
+			// The stored titles alone fill the page. The charts from the provider
+			// come half a minute later.
+			core.ReportHomeWorkLater(ctx)
+			responseexpiry.From(ctx).MarkPartial()
 		}
 	}
 	m, chartVersion := withSharedChart(m, shared)
@@ -915,7 +950,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		observe = nil
 	}
 	owner, ownerVer := e.ownerRows(ctx, &u, hc, section, pl, wait, m)
-	if e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner) {
+	if e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner, wait) {
 		// Watch changes can move the window independently of the saved collection.
 		ownerVer = -1
 	}
@@ -950,6 +985,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version, chart: chartVersion,
 		libraryCandidates: libraryCandidates, layout: layoutVer, stats: int64(stats.revision), owner: ownerVer, cw: progressSig(inprog, wait), nextUp: nextUp.String(),
 		limits: u.MaxContentRating + "|" + fmt.Sprint(u.AllowedLibraries, u.IsOwner) + libraryViewer, intent: intentVer, tuning: tune.key(), exclusions: exclusionSig}
+	if m.first || shared != nil && shared.first {
+		key.limits += "|first" + strconv.Itoa(m.step) + "." + strconv.Itoa(len(m.rows)) // it has no version of its own
+	}
 	if pl.listed[SourceShelf] || pl.listed[KindPluginFacet] {
 		key.pluginCandidates = pluginCandidateMembership(derived)
 	}
@@ -975,6 +1013,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	}
 	draftPage, hasDraft := ctx.Value(draftPagesKey{}).(core.RowPage)
 	draft := hasDraft && draftPage.Key == pl.key
+	if _, counted := ctx.Value(countedPageKey{}).(countedPage); counted {
+		draft = true // nobody sees it: it leaves no trace, as a preview doesn't
+	}
 	var policyContinue []candItem
 	if allow != nil && !inLibrary {
 		policyContinue = e.continueFrom(ctx, inprog)
@@ -1045,6 +1086,8 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			members, revision, scoped, err := e.opts.LibraryMembers(ctx, key.library, poolKeys)
 			if err != nil {
 				e.log.Warn("personalize: library membership unavailable", "library", key.library, "err", err)
+				responseexpiry.Note(ctx, responseexpiry.Never)
+				reportRecommendationPending(ctx)
 				return p
 			}
 			if scoped {
@@ -1246,6 +1289,11 @@ func (e *Engine) dropIdleModelsLocked(now time.Time) {
 func (e *Engine) pruneMemos(now time.Time) {
 	e.mu.Lock()
 	e.dropIdleModelsLocked(now)
+	for id, own := range e.ownRows {
+		if !own.waiting && time.Since(own.used) >= modelIdle {
+			delete(e.ownRows, id)
+		}
+	}
 	for viewer, selected := range e.pageModels {
 		if selected.minute < now.Unix()/60-1 {
 			delete(e.pageModels, viewer)

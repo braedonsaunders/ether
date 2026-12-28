@@ -156,6 +156,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		ContentKind:       contentKind,
 		KindLabel:         kindLabel,
 		MBItemType:        mbItemType,
+		HomeVideo:         mbItemType == "Video" && present.MediaBrowser.CollectionType == "homevideos",
 		LyricsDeclared:    decl.Lyrics && declared && level.Playable && item.Playable && item.Unavailable == nil,
 		RecordingID:       item.Recording,
 		ReleaseGroupMBID:  releaseGroupMBID,
@@ -1036,6 +1037,9 @@ func extractGenresAndFacets(item core.KindItem, decl plugins.MediaKindMeta) []st
 	}
 	return out
 }
+
+// TitleGenreFields names the fields that make up a title's genres.
+func TitleGenreFields(decl plugins.MediaKindMeta) []string { return projectedGenreFields(decl) }
 
 func projectedGenreFields(decl plugins.MediaKindMeta) []string {
 	keys := []string{"genre", "genres", "tags", "tag"}

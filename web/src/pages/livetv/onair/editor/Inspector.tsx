@@ -3,6 +3,7 @@ import { sceneDisplayName } from "./scene-names";
 import { useEffect, useState } from "react";
 import { Button, Input, Select, Textarea, Popover } from "@braedonsaunders/appkit-ui";
 import { Link2, Plus, SlidersHorizontal, Type, Layers, Volume2, Minus } from "lucide-react";
+import { NumberInput } from "../../../../components/fields";
 import { InspectorSection, ScrubNumber } from "../../../../components/studio";
 import { NativeColorPicker } from "../../../../components/ColorPicker";
 import { t } from "../../../../i18n";
@@ -413,21 +414,18 @@ export function Inspector(p: {
             {g ? (
               g.stops.map((stop, index) => (
                 <div key={index} className="flex gap-2">
-                  <Input
+                  <NumberInput
                     className="h-8 w-16 text-xs"
-                    type="number"
-                    step=".01"
-                    min="0"
-                    max="1"
+                    step={0.01}
+                    min={0}
+                    max={1}
                     aria-label={t("Stop position")}
                     value={stop[0]}
-                    onChange={(e) =>
+                    onChange={(n) =>
                       patch({
                         [key]: {
                           ...g,
-                          stops: g.stops.map((s, i) =>
-                            i === index ? [Number(e.target.value), s[1]] : s,
-                          ),
+                          stops: g.stops.map((s, i) => (i === index ? [n, s[1]] : s)),
                         },
                       })
                     }
@@ -694,15 +692,12 @@ export function Inspector(p: {
             {(["from", "to"] as const).map((key) => (
               <label key={key} className="space-y-1 text-[10px] text-fg-muted">
                 {key === "from" ? t("Start") : t("End")}
-                <Input
-                  type="number"
-                  step=".1"
+                <NumberInput
+                  step={0.1}
                   className="h-8 text-xs"
                   value={layer.reveal![key]}
                   aria-label={key === "from" ? t("Reveal start") : t("Reveal end")}
-                  onChange={(e) =>
-                    patch({ reveal: { ...layer.reveal!, [key]: Number(e.target.value) } })
-                  }
+                  onChange={(n) => patch({ reveal: { ...layer.reveal!, [key]: n } })}
                 />
               </label>
             ))}

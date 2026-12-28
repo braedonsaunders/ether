@@ -1516,7 +1516,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		if readTimeout <= 0 && spec.Protocol == core.ProtocolDASH {
 			readTimeout = min(s.m.opts.manifestWait, s.m.opts.segmentTimeout) / 2
 		}
-		err = s.m.prepareTextBurn(preloadCtx, &spec, runHW.ffmpeg, spec.SubtitleDir, source, readTimeout)
+		err = s.m.prepareTextBurn(preloadCtx, &spec, runHW.ffmpeg, spec.SubtitleDir, source, readTimeout, inputLease)
 		cancel()
 	}
 	if err == nil {
@@ -1635,6 +1635,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if len(spec.InputScopeHeaders) != 0 {
 		r.inputWait, _ = inputLease.(interface{ EncoderInputWaitingForData() bool })
 	}
+	r.copyInput = trackCopyInput(inputLease)
 	r.hardwareInit = hardwareInitCheckFor(args)
 	r.hardwareInit.device = r.hardwareInit.device || spec.usesHardwarePipeline() && !r.rtx
 	if hasHardwareDecode(args) {

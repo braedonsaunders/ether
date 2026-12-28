@@ -163,6 +163,16 @@ func (c *Catalog) coldShowSeasons(ctx context.Context, show *core.Title) ([]core
 
 	if !core.CompleteEpisodeList(ctx, show.Key) {
 		running, loadErr := c.loadSeasonsLater(ctx, show.Key.TMDB(), nil)
+		if len(items) == 0 {
+			if running || errors.Is(loadErr, core.ErrNotAvailable) {
+				// Nothing to list yet: the seasons have no date, or other
+				// series load first. An app must ask again, not take the
+				// empty list for the answer.
+				core.ReportDetailPending(ctx, show.Key, "seasons", "episodes")
+				return items, ctx.Err()
+			}
+			return read()
+		}
 		for _, item := range items {
 			if !item.SeasonSummaryOnly {
 				continue

@@ -259,7 +259,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// The original file is what the client now plays, whatever the
 		// plan said; say so even if an encoder ran for this session before.
 		ps, _ := b.deps.Playback.Session(s.playID)
-		b.recordPlaybackDecision(ctx, s.playID, core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: ps == nil || !ps.Info.AudioOnly(), AudioCopy: true}, req.VelaFileOpening)
+		b.recordPlaybackDecision(ctx, s.playID, core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: ps == nil || !ps.Info.AudioOnly(), AudioCopy: true, AudioStream: s.decision.AudioStream}, req.VelaFileOpening)
 		// The file URL is an in-memory grant. ServeMedia rechecks the viewer
 		// and the current policy on every byte. The durable delivery row is
 		// published beside that, not in front of the first byte.
@@ -1775,6 +1775,13 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 			http.Error(w, "Session replaced", http.StatusConflict)
 			return
 		}
+		if handled, err := b.ForwardSession(w, r, parts[0], protocol); handled {
+			return
+		} else if err != nil {
+			frontend.SetSessionServerGone(w)
+			http.Error(w, core.ErrSessionOwnerGone.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		b.logMasterFailure(r, parts[0], "session unavailable")
 		http.NotFound(w, r)
 		return
@@ -1853,6 +1860,10 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		return
 	}
 	if !b.neutralMediaCurrent(r.Context(), s) {
+		if remote, ok := b.deps.DistributedHLS.(interface{ DistributedEnded(string) bool }); ok && remote.DistributedEnded(s.public.ID) {
+			http.Error(w, "stream ended", http.StatusGone)
+			return
+		}
 		http.Error(w, "session coordinator unavailable", 503)
 		return
 	}

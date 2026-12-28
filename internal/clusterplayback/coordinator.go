@@ -45,6 +45,7 @@ type execution struct {
 	localFallbackFrom             int
 	localFallbackClosed           bool
 	abandonedForLocal             bool
+	givenUp                       bool // nobody can go on with it: no new try, and it ends after a running one
 	localRecoverDone              chan struct{}
 	encoderRecoverDone            chan struct{}
 }
@@ -175,6 +176,7 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	}
 	x := &execution{activitySourceID: q.ActivitySourceID, busy: true, done: make(chan struct{})}
 	r.executions[q.SessionID] = x
+	delete(r.ended, q.SessionID)
 	r.mu.Unlock()
 	if prior != nil {
 		// Tick can reattach displaced retirement from the placement ledger.
@@ -430,7 +432,7 @@ func (r *Runtime) selectTargetCandidates(ctx context.Context, q core.HLSRequest,
 		caps, hardwareEncoder, e := r.workerCapabilities(ctx, nodewire.Identity{Cluster: r.o.Self.Cluster, NodeID: target.NodeID, Boot: target.Boot}, q)
 		if e != nil {
 			if errors.Is(e, remotetranscode.ErrUnsupported) {
-				failure.Unsupported++
+				failure.unsupported(e)
 			} else {
 				failure.Unavailable++
 			}
@@ -439,11 +441,11 @@ func (r *Runtime) selectTargetCandidates(ctx context.Context, q core.HLSRequest,
 		// Reencoded AAC recovery is proven only on the software encoder. This
 		// also applies to capacity retries, which pass through this selector.
 		if q.Resume != nil && !q.Decision.AudioCopy && (!encoderRecoverySupported(q, "cpu") || hardwareEncoder != "") {
-			failure.Unsupported++
+			failure.unsupported(unsupported("converted sound goes on only on a software converter"))
 			continue
 		}
-		if !supportedRequest(q, caps) {
-			failure.Unsupported++
+		if reason := unsupportedRequestReason(q, caps); reason != "" {
+			failure.unsupported(unsupported(reason))
 			continue
 		}
 		score := transcodeTargetScore{hardware: hardwareEncoder != "" && !q.Decision.VideoCopy && q.Info.Video() != nil, spare: spare, local: target.NodeID == source.NodeID && target.Boot == source.Boot, target: target}
@@ -669,7 +671,7 @@ func (r *Runtime) recordBufferedProbe(probed *execution, detector string, probeE
 			result.firstFailure = true
 		}
 	} else if !result.continuingReplacement {
-		current.failedSince = time.Time{}
+		current.failedSince, current.givenUp = time.Time{}, false
 		current.failedProbes = 0
 	}
 	result.failedSince, result.failedProbes = current.failedSince, current.failedProbes
@@ -812,6 +814,7 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			if current != nil {
 				if e := r.finishSupersession(ctx, current); e != nil {
 					result = e
+					r.endUnrecoverable(x.route.Fence.Session, e)
 				}
 			}
 			continue
@@ -825,7 +828,7 @@ func (r *Runtime) Tick(ctx context.Context) error {
 		// Remux (and a session that gave up buffering) has no recovery probe.
 		// Without status reconciliation an encoder closed by its idle reaper
 		// leaves a durable claim charged forever.
-		if !x.stopping && x.session != nil && (x.output == nil || x.output.isUnbuffered()) && (r.o.LocalRecovery == nil || x.initial == nil) {
+		if !x.stopping && x.session != nil && (x.output == nil || x.output.isUnbuffered()) && (!r.o.FullServerOffload || r.o.LocalRecovery == nil || x.initial == nil) {
 			c, cancel := context.WithTimeout(ctx, r.o.EncoderRPCDeadline)
 			err := x.session.Reconcile(c)
 			cancel()
@@ -899,8 +902,9 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			}
 			if probe.recoverNow {
 				slog.Warn("encoder recovery decision", "session", x.route.Fence.Session, "generation", x.route.Fence.Generation, "worker", x.route.Fence.Target.NodeID, "worker_boot", x.route.Fence.Target.Boot, "detector", detector, "probe_elapsed", probeElapsed, "probe_deadline", r.o.EncoderRPCDeadline, "failure_grace", r.o.EncoderFailureGrace, "failure_since", probe.failedSince, "failure_elapsed", time.Since(probe.failedSince), "consecutive_failures", probe.failedProbes, "continuing_replacement", probe.continuingReplacement)
-				if e := r.recoverEncoder(ctx, x); e != nil {
+				if e := r.recoverEncoder(withoutEncoderWait(ctx), x); e != nil {
 					result = e
+					r.endUnrecoverable(x.route.Fence.Session, e)
 				}
 				continue
 			}
@@ -909,9 +913,10 @@ func (r *Runtime) Tick(ctx context.Context) error {
 				continue
 			}
 		} else if r.o.LocalRecovery != nil && x.localFallback == nil && x.initial != nil {
-			handled, probeErr := r.probeUnbufferedForLocalRecovery(ctx, x)
+			handled, probeErr := r.probeUnbufferedForLocalRecovery(withoutEncoderWait(ctx), x)
 			if probeErr != nil {
 				result = probeErr
+				r.endUnrecoverable(x.route.Fence.Session, probeErr)
 			}
 			if handled {
 				continue

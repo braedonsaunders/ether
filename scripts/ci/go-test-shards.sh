@@ -21,30 +21,67 @@ run_go_test_shard() {
         if (( ${#fields[@]} == 0 )) || [[ ${fields[0]} == \#* ]]; then
             continue
         fi
-        if [[ ${fields[0]} != "$os" || ${fields[1]} != "$shard" || ${fields[2]} == custom ]]; then
+        if [[ ${fields[0]} != "$os" || ${fields[1]} != "$shard" || ${fields[5]:-} == custom ]]; then
             continue
         fi
-        if (( ${#fields[@]} != 6 )) && ! { (( ${#fields[@]} == 7 )) && [[ $os == linux && ${fields[6]} == no-race ]]; }; then
-            printf '::error::%s: expected six fields and an optional Linux no-race flag: %s\n' "$go_test_shards_table" "$line" >&2
+        if (( ${#fields[@]} != 5 )) && ! { (( ${#fields[@]} == 6 )) && [[ $os == linux && ${fields[5]} == no-race ]]; }; then
+            printf '::error::%s: expected five fields and an optional Linux no-race flag: %s\n' "$go_test_shards_table" "$line" >&2
             return 1
         fi
         found=1
         command=(go test)
-        if [[ $os == linux && ${fields[6]:-} != no-race ]]; then
+        if [[ $os == linux && ${fields[5]:-} != no-race ]]; then
             command+=(-race)
         fi
-        command+=(-timeout "${fields[2]}")
+        command+=(-timeout "${GO_TEST_LIMIT:?the one limit against hanging, set in ci.yml}")
+        if [[ ${fields[3]} != - ]]; then
+            command+=(-run "${fields[3]}")
+        fi
         if [[ ${fields[4]} != - ]]; then
-            command+=(-run "${fields[4]}")
+            command+=(-skip "${fields[4]}")
         fi
-        if [[ ${fields[5]} != - ]]; then
-            command+=(-skip "${fields[5]}")
-        fi
-        IFS=, read -ra packages <<< "${fields[3]}"
+        IFS=, read -ra packages <<< "${fields[2]}"
         run_ci_check "${command[@]}" "${packages[@]}"
     done
     if (( ! found )); then
         printf '::error::%s has no %s shard %s\n' "$go_test_shards_table" "$os" "$shard" >&2
         return 1
     fi
+}
+
+# go_test_rest_packages SHARD prints the packages of one of the rest shards that run
+# without the race detector: on Windows and in the small run of a fork's pull request.
+# Together they are every package the table's windows shards don't run.
+go_test_rest_packages() {
+    local pattern exclude='^$' packages
+    case "$1" in
+        rest)           pattern='.'; exclude='/ether/internal/([f-z]|catalog($|/))' ;;
+        rest-catalog)   pattern='/ether/internal/catalog($|/)' ;;
+        rest-frontends) pattern='/ether/internal/[f-o]'; exclude='/ether/internal/livetv($|/)' ;;
+        rest-livetv)    pattern='/ether/internal/livetv($|/)' ;;
+        rest-p-r)       pattern='/ether/internal/[p-r]' ;;
+        rest-s-z)       pattern='/ether/internal/[s-z]' ;;
+        *)
+            printf '::error::unknown rest shard: %s\n' "$1" >&2
+            return 1
+            ;;
+    esac
+    packages=$(go list ./...) || return 1
+    grep -vE '/ether/internal/(app|transcode|playback)($|/)' <<< "$packages" | grep -E "$pattern" | grep -vE "$exclude"
+}
+
+# go_test_postgres_packages PART prints the packages of one part of the nightly
+# PostgreSQL run: together every package with a test database that the PostgreSQL job
+# of ci.yml leaves out. "rest" takes what no other part names.
+go_test_postgres_packages() {
+    local named='^\./internal/(personalize|resolver|plugins|keep|frontends)(/|$)' packages
+    packages=$(go run ./scripts/ci/changedtests postgres-rest) || return 1
+    case "$1" in
+        personalize|resolver|plugins|keep|frontends) grep -E "^\./internal/$1(/|\$)" <<< "$packages" ;;
+        rest) grep -vE "$named" <<< "$packages" ;;
+        *)
+            printf '::error::unknown part of the PostgreSQL run: %s\n' "$1" >&2
+            return 1
+            ;;
+    esac
 }

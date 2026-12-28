@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/text/unicode/norm"
@@ -60,6 +61,7 @@ type Options struct {
 // Service is the local-files store. db must already be migrated.
 type Service struct {
 	onlineRoots            *clusterbus.Snapshot[bool]
+	folderAdded            atomic.Bool // see hasOnlineReleaseRoots
 	nodeID                 string
 	onAvailabilityChanged  func(core.LibraryID)
 	db                     *sql.DB
@@ -332,6 +334,8 @@ func (s *Service) AddFolderSources(ctx context.Context, tx *sql.Tx, libraryID co
 	if err != nil {
 		return nil, nil, err
 	}
+	s.folderAdded.Store(true)
+	s.onlineRoots.Invalidate()
 	ids := make([]int64, 0, len(paths))
 	if len(sources)+len(paths) > 32 {
 		return nil, nil, ErrInvalid
@@ -451,10 +455,17 @@ func (s *Service) ListRoots(ctx context.Context, libraryID core.LibraryID) ([]Ro
 	return out, rows.Err()
 }
 
-func (s *Service) rootLock(id int64) *sync.Mutex {
-	lock, _ := s.rootLocks.LoadOrStore(id, &sync.Mutex{})
-	return lock.(*sync.Mutex)
+type rootScanLock struct {
+	sync.Mutex
+	urgent atomic.Int32 // people, and imports, that wait for a scan to make room
 }
+
+func (s *Service) rootScanLock(id int64) *rootScanLock {
+	lock, _ := s.rootLocks.LoadOrStore(id, &rootScanLock{})
+	return lock.(*rootScanLock)
+}
+
+func (s *Service) rootLock(id int64) *sync.Mutex { return &s.rootScanLock(id).Mutex }
 
 // UpdateRootPath leaves the existing file rows for reconciliation, but hides
 // them until the scanner actually observes them under the new folder.
@@ -509,8 +520,10 @@ func (s *Service) SetLinkMount(ctx context.Context, id int64, path string) error
 			return ErrUnsafeLinkMount
 		}
 	}
-	lock := s.rootLock(id)
+	lock := s.rootScanLock(id)
+	lock.urgent.Add(1)
 	lock.Lock()
+	lock.urgent.Add(-1)
 	defer lock.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -638,6 +651,14 @@ func (s *Service) ApplyRootStatus(ctx context.Context, st RootStatus) error {
 	}
 	_, err = s.applyRootStatus(ctx, root, st, false, 0)
 	return err
+}
+
+// HasFolders reports whether any library has a folder on this server, reachable
+// or not.
+func (s *Service) HasFolders(ctx context.Context) bool {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM local_roots r WHERE `+activeRootSQL+`)`).Scan(&found)
+	return err == nil && found
 }
 
 func (s *Service) Close() { s.onlineRoots.Close() }

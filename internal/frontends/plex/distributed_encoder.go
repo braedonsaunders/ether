@@ -167,6 +167,23 @@ func (s *Server) forwardPlexMedia(w http.ResponseWriter, r *http.Request, id str
 	return false
 }
 
+// answeredByOwner answers a request about a playback that another server of the
+// cluster holds. That server gets the app's request as it came in, and decides
+// itself whether this viewer may have it.
+func (s *Server) answeredByOwner(w http.ResponseWriter, r *http.Request, id string) bool {
+	forward := s.getHost().ForwardSession
+	if forward == nil || id == "" || sanitizeSessionID(id) != id {
+		return false
+	}
+	handled, err := forward(w, r, id)
+	if err == nil {
+		return handled
+	}
+	frontend.SetSessionServerGone(w)
+	writeHTTPError(w, http.StatusServiceUnavailable)
+	return true
+}
+
 // missingPlexMediaID is deliberately narrower than general Plex routing. It is
 // eligible only for terminal owner transfer, never local authentication success.
 func missingPlexMediaID(r *http.Request) (string, bool) {

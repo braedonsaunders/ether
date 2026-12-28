@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -43,19 +44,17 @@ func torrentFileEvidenceChunk(d store.Dialect) store.BackfillChunk {
 func recheckTorrentFileEvidence(d store.Dialect, where string) []string {
 	const legacyHit = `protocol='torrent' AND (reason='Cached by a configured debrid provider'
  OR (check_result='verified' AND reason='Source passed a saved check'))`
-	homeDate := `COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind IN (4,5)),
- CASE WHEN h.theatrical=-1 AND NOT EXISTS (SELECT 1 FROM catalog_home_release_dates WHERE key=h.key) THEN h.earliest_ts ELSE 0 END)`
-	awaitingHome := `SELECT h.key FROM catalog_home_release h JOIN catalog_titles t ON t.key=h.key
- WHERE ` + where + ` AND t.type='movie' AND ((h.theatrical=1 AND ` + homeDate + `=0)
- OR ` + homeDate + `>(` + store.ClockMillisSQL(d) + `)/1000)`
-	return []string{`DELETE FROM availability_gate
+	pending := pendingMoviesSQL(d, where)
+	const awaitingHome = `SELECT key FROM pending_movies WHERE checked=1`
+	return []string{
+		pending + `DELETE FROM availability_gate
  WHERE closed=0
  AND rating_key IN (` + awaitingHome + `)
  AND EXISTS (SELECT 1 FROM availability_releases
   WHERE rating_key=availability_gate.rating_key AND source_id=availability_gate.source_id AND ` + legacyHit + `)
  AND NOT EXISTS (SELECT 1 FROM availability_releases
   WHERE rating_key=availability_gate.rating_key AND state='verified' AND NOT (` + legacyHit + `))`,
-		`UPDATE availability_releases SET state='observed',reason='',verified_at=0,first_verified=0,
+		pending + `UPDATE availability_releases SET state='observed',reason='',verified_at=0,first_verified=0,
  checked_id='',check_at=0,check_result='',check_scope='',next_check=0
  WHERE ` + legacyHit + ` AND rating_key IN (` + awaitingHome + `)`}
 }
@@ -74,8 +73,9 @@ func (s *Service) checkTorrentCache(ctx context.Context, hashes []string) (map[s
 
 func cachedTorrentRejection(title core.Title, target *core.ReleaseTarget, lists [][]debrid.File, now time.Time) string {
 	if len(lists) == 0 {
-		home := title.HomeVideoReleased
-		if title.Type == core.TypeMovie && (home.After(now) || (home.IsZero() && title.TheatricalReleaseKnown)) {
+		// The cached files may be a cinema recording while the film is not
+		// out at home. An older film has nothing to wait for.
+		if policy := releasepolicy.MoviePublicationFor(&title, now); policy.AwaitingHomeDate || policy.HomeReleasePending {
 			return "Could not check which files are in this copy"
 		}
 		return ""

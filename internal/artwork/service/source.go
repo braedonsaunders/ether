@@ -36,6 +36,7 @@ type Source struct {
 	AssetFolder          func() string
 	Assets               *artwork.LocalAssets
 	LandscapeThumb       bool
+	UntimedEventPosters  bool // see core.FrontendHostPolicy
 	Catalog              core.StoredTitleLookup
 	GuideArtwork         func(context.Context, string, int, core.MediaType) (string, string, error)
 	CollectionDevice     string
@@ -1335,6 +1336,12 @@ func (a Source) generatedPoster(ctx context.Context, t, virtualSeason *core.Titl
 		title.PosterPath = ""
 		t = &title
 	}
+	if a.UntimedEventPosters && t != nil && t.Event != nil {
+		title, event := *t, *t.Event
+		event.Label = event.Short
+		title.Event = &event
+		t = &title
+	}
 	return artwork.ForTitle(t)
 }
 
@@ -1385,9 +1392,9 @@ func (a Source) fallbackParents(ctx context.Context, titles []core.Title) []core
 	return out
 }
 
-// WithLandscapeThumb returns a scoped copy with the adapter-selected thumb shape.
-func (a Source) WithLandscapeThumb(landscape bool) frontend.Artwork {
-	a.LandscapeThumb = landscape
+// WithHostPolicy returns a scoped copy with what the adapter chose for pictures.
+func (a Source) WithHostPolicy(policy core.FrontendHostPolicy) frontend.Artwork {
+	a.LandscapeThumb, a.UntimedEventPosters = policy.LandscapeThumb, policy.UntimedEventPosters
 	return &a
 }
 

@@ -295,7 +295,7 @@ globalThis.ether = (() => {
     screens: { invalidate: () => call("screens.invalidate", []),
                putRecords: (records) => call("screens.putRecords", [records == null ? [] : records]) },
     kinds: { upsert: (kind, items) => call("kinds.upsert", [kind, items == null ? [] : items]),
-             delete: (kind, ids) => call("kinds.delete", [kind, ids == null ? [] : ids]),
+             delete: (kind, ids, opts) => call("kinds.delete", [kind, ids == null ? [] : ids, opts == null ? {} : opts]),
              items: (kind, cursor, limit) => call("kinds.items", [kind, cursor == null ? "" : cursor, limit == null ? 0 : limit]),
              visible: (kind, ids) => call("kinds.visible", [kind, ids == null ? [] : ids]),
              browse: (kind, query) => call("kinds.browse", [kind, query == null ? {} : query]),

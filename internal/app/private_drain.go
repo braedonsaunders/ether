@@ -287,6 +287,11 @@ func (d *autoDistributedHLS) NeutralSessionCurrent(ctx context.Context, id strin
 	return ok && rt.NeutralSessionCurrent(ctx, id)
 }
 
+func (d *autoDistributedHLS) DistributedEnded(id string) bool {
+	rt, ok := d.active().(interface{ DistributedEnded(string) bool })
+	return ok && rt.DistributedEnded(id)
+}
+
 func (d *autoDistributedHLS) NeutralMediaCurrent(ctx context.Context, id string) bool {
 	rt, ok := d.active().(interface {
 		NeutralMediaCurrent(context.Context, string) bool

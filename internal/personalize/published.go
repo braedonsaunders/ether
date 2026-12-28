@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -209,6 +210,14 @@ func (e *Engine) ReadAhead(viewer int64) {
 	})
 }
 
+// BuildMissingShared starts the shared model if none was ever stored, and does
+// not wait for it. The first Home joins that build.
+func (e *Engine) BuildMissingShared(ctx context.Context) {
+	if m, err := e.loadModelForRequest(ctx, genericID); err == nil && m == nil {
+		e.ensureModel(genericID)
+	}
+}
+
 func (e *Engine) readAhead(id int64, a *aheadModel) {
 	defer close(a.done)
 	defer func() {
@@ -224,6 +233,12 @@ func (e *Engine) readAhead(id int64, a *aheadModel) {
 		return
 	}
 	a.stamp = stamp
+	if id == genericID && stamp.Revision == 0 {
+		// None was ever stored: a new server, or an update from a release
+		// before these models. Build it while the rest of the server starts;
+		// the queue would hold it until Ether listens.
+		e.scheduleModel(genericID, false, false, false, time.Time{}, true)
+	}
 }
 
 // takeAhead returns what ReadAhead read of a model, once.
@@ -320,6 +335,7 @@ func (e *Engine) loadPageModels(ctx context.Context, id int64) uint64 {
 		e.readPublishedModel(ctx, id)
 	}
 	e.readPublishedModel(ctx, genericID)
+	e.awaitFirstModel(ctx, id)
 	revision, err := e.libraryInput(ctx)
 	if err != nil {
 		return 0
@@ -435,6 +451,7 @@ func (e *Engine) readPublishedOwner(ctx context.Context, key string, known uint6
 // Caller holds e.mu. Sources are shared by every page placing them, so a
 // page's publication never replaces a source read after it was published.
 func (e *Engine) installPublishedOwner(ent *ownerEntry, output outputOwnerRows, stamp homepublish.Stamp, sources ownerSources, placed []string) {
+	before, wasPartial := ent.rows, ent.partial
 	ent.published, ent.at, ent.rows, ent.partial = stamp.Revision, stamp.At, mapOutput(output.Rows, decodeOutputCollectionRow), output.Partial
 	ent.nextRetry = output.NextRetry
 	install := func(key string, source ownerGoodEntry) {
@@ -453,7 +470,9 @@ func (e *Engine) installPublishedOwner(ent *ownerEntry, output outputOwnerRows, 
 			install(sources.key(id), ownerGoodEntry{gone: true, lastAttempt: stamp.At, day: output.Day, nextRetry: ent.nextRetry})
 		}
 	}
-	e.ownerChangedLocked()
+	if ent.partial != wasPartial || !reflect.DeepEqual(ent.rows, before) {
+		e.ownerChangedLocked()
+	}
 }
 
 func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSources, user *core.User, hc core.HubContext, ent *ownerEntry, placed []string) {
@@ -466,7 +485,10 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		close(ent.done)
 		e.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(store.WithBackgroundDB(e.ctx), e.opts.BuildTimeout)
+	e.mu.Lock()
+	first := ent.published == 0
+	e.mu.Unlock()
+	ctx, cancel := context.WithTimeout(homeBuildDB(e.ctx, first), e.opts.BuildTimeout)
 	defer cancel()
 	unlock, acquired, err := store.TrySessionLock(ctx, e.opts.DB, "home-owner:"+durableKey)
 	if err != nil || !acquired {
@@ -504,7 +526,21 @@ func (e *Engine) refreshOwnerPublication(key, durableKey string, sources ownerSo
 		return
 	}
 
+	served := func() (n int) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, id := range placed {
+			if _, _, ok := e.ownerGood[sources.key(id)].served(); ok {
+				n++
+			}
+		}
+		return n
+	}
+	before := served()
 	e.fetchOwnerRows(key, sources, user, hc, ent, placed)
+	if served() > before {
+		core.HomeWorkSettled() // for the pages that did not get all rows in time
+	}
 	e.mu.Lock()
 	at, retry, partial, usable := ent.at, ent.nextRetry, ent.partial, e.owner[key] == ent
 	var rows []core.CollectionRow

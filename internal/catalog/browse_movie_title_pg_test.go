@@ -207,5 +207,5 @@ func TestPostgresMovieTitleOffsetPageLiveGrants(t *testing.T) {
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id=71`)
 	check(jellyfin, 0, 2, movie(1), movie(2))
 	exec(`DELETE FROM catalog_owner_tags WHERE tag='allowed'`)
-	check(plex, 0, 2, movie(1), movie(5))
+	check(plex, 0, 1, movie(1)) // a film without a collection name does not carry the label
 }

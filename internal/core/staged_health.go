@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 )
 
@@ -36,6 +37,8 @@ type StagedHealth struct {
 
 	started  atomic.Bool
 	finished chan struct{}
+	wanted   chan struct{} // closed when a viewer waits for the verdict
+	want     sync.Once
 	cancel   context.CancelFunc
 	err      error
 }
@@ -54,6 +57,7 @@ func (s *StagedHealth) MarkStartedWithCancel(cancel context.CancelFunc) {
 	if s != nil {
 		s.cancel = cancel
 		s.finished = make(chan struct{})
+		s.wanted = make(chan struct{})
 		s.started.Store(true)
 	}
 }
@@ -137,6 +141,18 @@ func (s *StagedHealth) Await(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
+
+// AwaitForViewer is Await for a playback that cannot start before the
+// verdict. The rest of the check then stops being background work.
+func (s *StagedHealth) AwaitForViewer(ctx context.Context) error {
+	if s.Started() {
+		s.want.Do(func() { close(s.wanted) })
+	}
+	return s.Await(ctx)
+}
+
+// Wanted is closed once a viewer waits for the verdict of a started check.
+func (s *StagedHealth) Wanted() <-chan struct{} { return s.wanted }
 
 // Verdict returns a completed verdict without waiting.
 func (s *StagedHealth) Verdict() (error, bool) {

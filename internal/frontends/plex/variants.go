@@ -970,14 +970,15 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 				// Plugin sources can publish a cold menu at play intent.
 				// Catalogue positions need a list the client already saw.
 				// Keep any issued menu so a later lookup cannot remap its indices.
-				if !issued && (s.isExpKindKey(p.key) || p.requestedPart != 0 || p.mediaIndex == 0) {
+				menu := orderPlexVersionMenu(plan)
+				if !issued && (s.isExpKindKey(p.key) || p.requestedPart != 0 || p.mediaIndex == 0 || fixedMenuPosition(menu, p.mediaIndex)) {
 					// The plan is the detail snapshot (or the menu's certain
 					// rows): the same layout and positions the detail list
 					// opens with. Exact-release rows follow those rows and
 					// are not needed to read this request (Auto, or a Part
 					// that names its own file), so the play path ranks
 					// nothing: its work does not grow with the release count.
-					s.playIDs.issueConfiguredSlots(ik, orderPlexVersionMenu(plan), s.now())
+					s.playIDs.issueConfiguredSlots(ik, menu, s.now())
 				}
 			}
 		}
@@ -1019,6 +1020,10 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 		return nil, err
 	}
 	p.mediaID = mediaID
+	if s.asksAboutEmptyRow(pr, p) {
+		s.log.Info("plex version not looked up while another version starts", "key", p.key, "client", pr.ClientID, "mediaIndex", p.mediaIndex)
+		return nil, frontend.ErrVersionUnavailable
+	}
 	// A restart after a track change keeps the release being watched.
 	caps := p.sourceSelectionCaps()
 	if p.variantRelease == "" {
@@ -1166,7 +1171,7 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 	}
 	fellBack := func(issued string, err error) {
 		download, _ := ctx.Value(partDownloadCtxKey{}).(bool)
-		s.log.Info("plex part: issued release unavailable, falling back", "key", key, "release", issued, "err", err, "download", download)
+		s.log.Info("plex part: issued release unavailable, falling back", "key", key, "release", issued, "err", openCause(err), "download", download)
 	}
 	// A plugin music track's source is one copy of a track, not a version the
 	// viewer picked: on a byte-0 read when its issued release is gone it falls
@@ -1188,7 +1193,7 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 			if !frontend.IsAutoVersionSelector(selector) {
 				return nil, err
 			}
-			if !allowSlotDiscovery || !versionSourceUnavailable(err) || ctx.Err() != nil {
+			if !allowSlotDiscovery || !pinnedCopyFailed(err) || ctx.Err() != nil {
 				return nil, err
 			}
 		}
@@ -1408,6 +1413,18 @@ func (s *Server) watchVariantMenu(pr *Request, req frontend.ResolveRequest, plac
 			}
 		}
 	}()
+}
+
+// fixedMenuPosition reports a position that means the same row in every list of
+// this title: Auto and the profile's resolutions lead them all. An app can
+// still pick one from a page that it read long ago or before a restart.
+func fixedMenuPosition(menu []frontend.ReleaseVariant, index int) bool {
+	if index < 1 || index >= len(menu) || !menu[0].Auto {
+		return false
+	}
+	return !slices.ContainsFunc(menu[1:index+1], func(v frontend.ReleaseVariant) bool {
+		return !frontend.NamesResolutionRow(v.ID)
+	})
 }
 
 var errDecisionMediaIndex = errors.New("mediaIndex outside issued media list")

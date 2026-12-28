@@ -173,6 +173,10 @@ func (v Visibility) titleScope(ctx context.Context, viewer *core.User, title *co
 	if title == nil {
 		return ctx, false
 	}
+	if title.Key.IsEventKey() {
+		// Events belong to no library. The policy checks the plugin's grant.
+		return ctx, true
+	}
 	if v.TitleScope != nil && (v.PrepareTitleScope == nil || LibraryRestricted(viewer)) {
 		return v.TitleScope(ctx, viewer, title)
 	}
@@ -307,6 +311,9 @@ func (v Visibility) Listed(ctx context.Context, titles []core.Title) []core.Titl
 // Available filters discovery evidence, retaining a viewer's open sources.
 // Callers must separately enforce title policy.
 func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
+	if slices.ContainsFunc(titles, func(title core.Title) bool { return title.Key.IsEventKey() }) {
+		return v.availableWithEvents(ctx, viewer, titles)
+	}
 	if v.LocalMovies == nil {
 		return v.available(ctx, viewer, titles)
 	}
@@ -331,6 +338,32 @@ func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []c
 	out := make([]core.Title, 0, len(titles))
 	for _, title := range titles {
 		if _, admitted := local[title.Key]; admitted || kept[title.Key] {
+			out = append(out, title)
+		}
+	}
+	return out
+}
+
+// availableWithEvents keeps upcoming events, which are listed because they are
+// not out yet, and filters the other titles as usual.
+func (v Visibility) availableWithEvents(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
+	others := make([]core.Title, 0, len(titles))
+	for _, title := range titles {
+		if !title.Key.IsEventKey() {
+			others = append(others, title)
+		}
+	}
+	kept := make(map[core.RatingKey]core.Title, len(others))
+	if len(others) > 0 {
+		for _, title := range v.Available(ctx, viewer, others) {
+			kept[title.Key] = title
+		}
+	}
+	out := make([]core.Title, 0, len(titles))
+	for _, title := range titles {
+		if title.Key.IsEventKey() {
+			out = append(out, title)
+		} else if title, ok := kept[title.Key]; ok {
 			out = append(out, title)
 		}
 	}

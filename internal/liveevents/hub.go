@@ -237,6 +237,7 @@ type Hub struct {
 	clock    Clock
 	log      *slog.Logger
 	spoilers *SpoilerStore
+	schedule scheduleCache
 
 	maxEventsPerFeed int
 	maxTotalEvents   int

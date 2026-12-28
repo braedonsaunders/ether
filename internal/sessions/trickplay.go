@@ -7,6 +7,9 @@ import (
 	"image"
 	"image/draw"
 	"image/jpeg"
+	"maps"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,6 +79,63 @@ func (b *Broker) waitForLocalPreview(ctx context.Context, src core.TrickplaySour
 		case <-ctx.Done():
 			return
 		case <-timeout.C:
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// streamedPreviewWait bounds how long one frame request waits for a streamed
+// title. The Plex apps ask once per hover and do not retry a 503.
+const streamedPreviewWait = 8 * time.Second
+
+// streamedPreviewWaits is how many frame requests one playback may hold. The film's
+// own segments use the same few connections, and not every app gives up old hovers.
+const streamedPreviewWaits = 2
+
+func (b *Broker) holdPreviewWait(playID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.previewWaits[playID] >= streamedPreviewWaits {
+		return false
+	}
+	if b.previewWaits == nil {
+		b.previewWaits = make(map[string]int)
+	}
+	b.previewWaits[playID]++
+	return true
+}
+
+func (b *Broker) releasePreviewWait(playID string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.previewWaits[playID]--; b.previewWaits[playID] <= 0 {
+		delete(b.previewWaits, playID)
+	}
+}
+
+// waitForStreamedPreview waits for the frame of slot itself: the coarse frame
+// that arrives first can be most of a minute away, and apps keep what they get.
+func (b *Broker) waitForStreamedPreview(ctx context.Context, playID string, src core.TrickplaySource, slot int) {
+	frames, ok := b.deps.Trickplay.(core.TrickplayInspector)
+	work, knows := b.deps.Trickplay.(core.TrickplayPending)
+	if !ok || !knows || !b.holdPreviewWait(playID) {
+		return
+	}
+	defer b.releasePreviewWait(playID)
+	ctx, cancel := context.WithTimeout(ctx, streamedPreviewWait)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		// Asked before the look, so that a frame made in between is seen.
+		pending := work.TrickplayPending(src.ReleaseID, slot)
+		if snap, ok := frames.TrickplaySheetSnapshot(src.ReleaseID, src.Info.Duration, slot, 1); ok && !snap.Fallback || !pending ||
+			b.trickplayFailed(src.ReleaseID, src.Request) || !src.Current() {
+			return
+		}
+		select {
+		case <-ctx.Done():
 			return
 		case <-tick.C:
 		}
@@ -667,9 +727,90 @@ func (b *Broker) SourceTrickplay(ctx context.Context, ps *core.PlaySession, requ
 			return ok && core.TrickplayCacheKey(current) == key && b.deps.Playback.InputURL(ps.ID) == input
 		},
 	}
+	streamed := frame != nil && life == nil
+	if streamed {
+		src.Viewer = ctx
+	}
 	demand.RequestTrickplay(ctx, src)
 	b.waitForLocalPreview(ctx, src)
+	if streamed {
+		b.waitForStreamedPreview(ctx, ps.ID, src, int(*frame/interval))
+	}
 	return !b.trickplayFailed(key, &req)
+}
+
+// storedIndex is the preview index one playback's client reads. The zero value
+// is Ether's own.
+type storedIndex struct {
+	path     string
+	size     int64
+	modified time.Time
+}
+
+// SourceStoredTrickplay opens the preview index another program made for an
+// already authorized local source. Clients read an index in pieces, and the
+// stored one is laid out differently from Ether's own, so the first read
+// decides for the whole playback. A file that has changed since is an error.
+func (b *Broker) SourceStoredTrickplay(ps *core.PlaySession) (*os.File, error) {
+	if b == nil || b.deps.Playback == nil || ps == nil || !previewDemandEnabled(b.deps.Trickplay) {
+		return nil, nil
+	}
+	provider, ok := b.deps.Trickplay.(core.StoredTrickplay)
+	if !ok {
+		return nil, nil
+	}
+	b.mu.Lock()
+	index, decided := b.storedIndexes[ps.ID]
+	b.mu.Unlock()
+	if !decided {
+		input := b.deps.Playback.InputURL(ps.ID)
+		if input == "" {
+			return nil, nil
+		}
+		if path := provider.StoredTrickplayIndex(core.TrickplaySource{InputURL: input, LocalLifetime: b.localPreviewLifetime(input)}); path != "" {
+			if info, err := os.Stat(path); err == nil {
+				index = storedIndex{path: path, size: info.Size(), modified: info.ModTime()}
+			}
+		}
+		index = b.decideStoredIndex(ps.ID, index)
+	}
+	if index.path == "" {
+		return nil, nil
+	}
+	file, err := os.Open(index.path)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := file.Stat(); err != nil || info.Size() != index.size || !info.ModTime().Equal(index.modified) {
+		_ = file.Close()
+		return nil, core.ErrNotFound
+	}
+	return file, nil
+}
+
+// decideStoredIndex keeps the first choice made for a playback and drops those
+// of playbacks that have ended.
+func (b *Broker) decideStoredIndex(id string, index storedIndex) storedIndex {
+	b.mu.Lock()
+	others := slices.Collect(maps.Keys(b.storedIndexes))
+	b.mu.Unlock()
+	ended := slices.DeleteFunc(others, func(other string) bool {
+		_, playing := b.deps.Playback.Session(other)
+		return playing
+	})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, other := range ended {
+		delete(b.storedIndexes, other)
+	}
+	if first, ok := b.storedIndexes[id]; ok {
+		return first
+	}
+	if b.storedIndexes == nil {
+		b.storedIndexes = make(map[string]storedIndex)
+	}
+	b.storedIndexes[id] = index
+	return index
 }
 
 func (b *Broker) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {

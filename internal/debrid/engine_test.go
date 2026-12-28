@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -166,6 +167,33 @@ func TestEngineReadsWholeFileWithRanges(t *testing.T) {
 	}
 	if st.BytesFetched == 0 || len(st.ProviderBytes) != 1 || attributed != st.BytesFetched {
 		t.Fatalf("per-account bytes %v of %d", st.ProviderBytes, st.BytesFetched)
+	}
+}
+
+// Seek previews read a whole frame at once: a background read is one request
+// for its blocks, and one that goes on from there asks for no block again.
+func TestEngineBackgroundReadIsOneRequest(t *testing.T) {
+	r := newEngineRig(t, 2<<20, -1)
+	src, err := r.eng.Open(context.Background(), r.rel.ID, r.pl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	r.media.mu.Lock()
+	first := len(r.media.ranges)
+	r.media.mu.Unlock()
+	const off, middle, end = 3*testBlock - 100, 6 * testBlock, 8 * testBlock
+	for _, part := range [][2]int64{{off, middle}, {middle, end}} {
+		buf := make([]byte, part[1]-part[0])
+		if n, err := src.(*httpSource).ReadAtPrefetchContext(context.Background(), buf, part[0]); err != nil || n != len(buf) || !bytes.Equal(buf, r.media.data[part[0]:part[1]]) {
+			t.Fatalf("read at %d: %d bytes, %v", part[0], n, err)
+		}
+	}
+	r.media.mu.Lock()
+	defer r.media.mu.Unlock()
+	want := []string{fmt.Sprintf("bytes=%d-%d", 2*testBlock, middle-1), fmt.Sprintf("bytes=%d-%d", middle, end-1)}
+	if got := r.media.ranges[first:]; !slices.Equal(got, want) {
+		t.Fatalf("media ranges = %v, want %v", got, want)
 	}
 }
 

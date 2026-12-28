@@ -32,8 +32,11 @@ type retiredToken struct{}
 func (retiredToken) EncoderDone() <-chan struct{} { return alreadyDone }
 func (retiredToken) EncoderErr() error            { return nil }
 
-func (r *Runtime) hasLocalFallbackConfig() bool {
-	return r != nil && r.o.LocalRecovery != nil
+// localSessionsUnlisted: in a cluster that has set itself up, a session this
+// server knows nothing of is one of its own converter. Otherwise the ledger says
+// whose it is, so that another server can serve a film it doesn't lead.
+func (r *Runtime) localSessionsUnlisted() bool {
+	return r != nil && r.o.LocalRecovery != nil && r.o.FullServerOffload
 }
 
 // hasActiveLocalFallback reports whether this node currently owns id via an
@@ -115,9 +118,9 @@ func (r *Runtime) OwnsPublicSession(id string) bool {
 		r.mu.Unlock()
 		return owned
 	}
-	hasLocal := r.hasLocalFallbackConfig()
+	unlisted := r.localSessionsUnlisted()
 	r.mu.Unlock()
-	if hasLocal {
+	if unlisted {
 		return false
 	}
 	return r.Allocated(id)
@@ -188,6 +191,17 @@ func (r *Runtime) finishLocalFallbackRetirement(sessionID string, local core.HLS
 	}
 }
 
+type noEncoderWaitKey struct{}
+
+// withoutEncoderWait takes over only what can start at once. The maintenance loop
+// looks after every film: one that waits for a free converter must not hold up
+// the healthy ones. The requests for that film wait themselves.
+func withoutEncoderWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noEncoderWaitKey{}, true)
+}
+
+func waitsForEncoder(ctx context.Context) bool { return ctx.Value(noEncoderWaitKey{}) == nil }
+
 // acquireEncoderRecoveryLock serializes remote/local encoder recovery for one
 // execution so concurrent Tick probes, preemption notifications, and on-demand
 // segment requests never race inside recoverEncoder.
@@ -203,9 +217,16 @@ func (r *Runtime) acquireEncoderRecoveryLock(ctx context.Context, sessionID stri
 			r.mu.Unlock()
 			return nil, true, nil
 		}
+		if x.givenUp {
+			r.mu.Unlock()
+			return nil, false, ErrNoEligibleTarget
+		}
 		if x.encoderRecoverDone != nil {
 			wait := x.encoderRecoverDone
 			r.mu.Unlock()
+			if !waitsForEncoder(ctx) {
+				return nil, false, errTryRunning
+			}
 			select {
 			case <-wait:
 				continue
@@ -242,9 +263,16 @@ func (r *Runtime) acquireLocalRecoveryLock(ctx context.Context, sessionID string
 			r.mu.Unlock()
 			return nil, true, nil
 		}
+		if x.givenUp {
+			r.mu.Unlock()
+			return nil, false, ErrNoEligibleTarget
+		}
 		if x.localRecoverDone != nil {
 			wait := x.localRecoverDone
 			r.mu.Unlock()
+			if !waitsForEncoder(ctx) {
+				return nil, false, errTryRunning
+			}
 			select {
 			case <-wait:
 				continue
@@ -507,11 +535,13 @@ func (r *Runtime) recoverEncoderLocally(ctx context.Context, x *execution, next 
 
 	q := cloneAdmissionRequest(baseReq)
 	q.Resume = &core.HLSResume{FirstSegment: next, Generation: uint64(oldRoute.Fence.Generation + 1)}
+	q.WaitForEncoder = waitsForEncoder(ctx)
 	localSession, err := r.o.LocalRecovery.StartLocalRecovery(ctx, oldRoute.PlayID, q)
 	if err != nil || localSession == nil {
 		slog.Warn("local fixed-grid recovery failed; retrying seek-on-demand local takeover", "session", sessionID, "next", next, "err", err)
 		qFallback := cloneAdmissionRequest(baseReq)
 		qFallback.Resume = nil
+		qFallback.WaitForEncoder = q.WaitForEncoder
 		localSession, err = r.o.LocalRecovery.StartLocalRecovery(ctx, oldRoute.PlayID, qFallback)
 		if err != nil || localSession == nil {
 			if err == nil {
@@ -561,7 +591,7 @@ func (r *Runtime) recoverEncoderLocally(ctx context.Context, x *execution, next 
 	current.session = nil
 	current.adapter = nil
 	current.replacement = nil
-	current.failedSince = time.Time{}
+	current.failedSince, current.givenUp = time.Time{}, false
 	current.failedProbes = 0
 	current.route.Fence.Target = placement.Target{NodeID: r.o.Self.NodeID, Boot: r.o.Self.Boot}
 	r.mu.Unlock()
@@ -606,6 +636,7 @@ func (r *Runtime) recoverUnbufferedLocally(ctx context.Context, x *execution) er
 	r.mu.Unlock()
 
 	localReq.Resume = nil
+	localReq.WaitForEncoder = waitsForEncoder(ctx)
 	localSession, err := r.o.LocalRecovery.StartLocalRecovery(ctx, oldRoute.PlayID, localReq)
 	if err != nil || localSession == nil {
 		if err == nil {
@@ -641,7 +672,7 @@ func (r *Runtime) recoverUnbufferedLocally(ctx context.Context, x *execution) er
 	current.session = nil
 	current.adapter = nil
 	current.replacement = nil
-	current.failedSince = time.Time{}
+	current.failedSince, current.givenUp = time.Time{}, false
 	current.failedProbes = 0
 	current.route.Fence.Target = placement.Target{NodeID: r.o.Self.NodeID, Boot: r.o.Self.Boot}
 	r.mu.Unlock()
@@ -798,7 +829,7 @@ func (r *Runtime) probeUnbufferedForLocalRecovery(ctx context.Context, x *execut
 	r.mu.Lock()
 	current := r.executions[x.route.Fence.Session]
 	if probeErr == nil && current != nil {
-		current.failedSince = time.Time{}
+		current.failedSince, current.givenUp = time.Time{}, false
 		current.failedProbes = 0
 	}
 	if probeErr != nil && current != nil {
@@ -1197,6 +1228,10 @@ func (s *controlledSession) serveWithLocalFallback(
 		http.Error(w, "execution stopped", http.StatusGone)
 		return
 	}
+	if s.r != nil && s.r.DistributedEnded(s.ID()) {
+		s.r.recoveryAnswer(w, s.ID())
+		return
+	}
 	if !s.canRecoverUnbufferedOnDemand() {
 		remoteServe(w, q)
 		return
@@ -1213,7 +1248,9 @@ func (s *controlledSession) serveWithLocalFallback(
 		}
 	}
 	status := fw.status
-	if status == 0 || (status == http.StatusGone && s.r.isExecutionActive(s.ID())) {
+	// The server is lost, and the film may still go on: the app is to come back.
+	lost := status == http.StatusGone || status == http.StatusBadGateway || status == http.StatusGatewayTimeout
+	if status == 0 || lost && s.r.isExecutionActive(s.ID()) {
 		status = http.StatusServiceUnavailable
 	}
 	for k, v := range fw.headers {

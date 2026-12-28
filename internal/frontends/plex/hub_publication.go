@@ -111,6 +111,9 @@ func (s *Server) readPublishedHub(ctx context.Context, pr *Request, id, revision
 	if !valid {
 		return hubSpec{}, false, frontend.ErrNotFound
 	}
+	if revision == "" && s.followsPins(ctx, pr, id) {
+		return hubSpec{}, false, nil
+	}
 	generation := hubRevisionGeneration(revision)
 	parent, _ := frontend.ParseRatingKey(metadataID)
 	var g shelfGeneration
@@ -163,7 +166,7 @@ func (s *Server) readPublishedHub(ctx context.Context, pr *Request, id, revision
 		if err != nil {
 			return hubSpec{}, false, err
 		}
-		if total < 0 { // Written before plex_shelf_generations/2 counted members.
+		if total < 0 {
 			recovered, ok := s.recoverShelf(ctx, generation)
 			if !ok {
 				return hubSpec{}, false, nil

@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -73,6 +75,26 @@ const (
 	qualityTierSD      = 4
 )
 
+// heightQualityTier is the tier of a measured picture.
+func heightQualityTier(height int) (int, string) {
+	switch heightToStep(height) {
+	case 6:
+		return qualityTier4K, "4K"
+	case 4:
+		return qualityTierFHD, "FHD"
+	case 3:
+		return qualityTierHD, "HD"
+	}
+	return qualityTierSD, "SD"
+}
+
+// namesQuality reports whether an input name states its resolution. The owner
+// may correct a playlist that labels a 1080p feed "4K" by renaming the input.
+func namesQuality(name string) bool {
+	tier, _ := streamQualityTier(name)
+	return tier != qualityTierUnknown
+}
+
 func streamQualityTier(names ...string) (int, string) {
 	best := qualityTierUnknown
 	sawSD := false
@@ -130,6 +152,29 @@ func streamQualityTier(names ...string) (int, string) {
 		}
 		return qualityTierUnknown, ""
 	}
+}
+
+// statedFrameRate is the frame rate an input name states ("1080p50", "50fps"),
+// or 0. Between equal resolutions, sport is worth its 50 frames.
+func statedFrameRate(names ...string) int {
+	best := 0
+	for _, name := range names {
+		for _, tok := range strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+			return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+		}) {
+			if _, marker, _ := classifyQualityToken(tok); !marker {
+				continue
+			}
+			rate, ok := strings.CutSuffix(tok, "fps")
+			if i := strings.LastIndexByte(rate, 'p'); i >= 0 {
+				rate, ok = rate[i+1:], true
+			}
+			if n, err := strconv.Atoi(rate); ok && err == nil && n <= 120 {
+				best = max(best, n)
+			}
+		}
+	}
+	return best
 }
 
 func sourcePriorityKey(s Source) int {
@@ -289,6 +334,7 @@ type mergeInputCandidate struct {
 	sourceID     string
 	sourceRank   int
 	qualityRank  int
+	frameRate    int
 	quality      string
 	ownPrimary   bool
 	saved        bool
@@ -311,11 +357,43 @@ func orderedMergeChannels(cs []Channel) []Channel {
 	return donors
 }
 
-func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGroup, ranks map[string]int) channelMergePlan {
+// keepInputPlaces returns the order now, with the inputs that only before knows
+// put back behind the one they followed. The number kept is bounded: a provider
+// can invent new inputs at every refresh.
+func keepInputPlaces(now, before []string) []string {
+	out := slices.Clone(now)
+	if len(out) == 0 {
+		return slices.Clone(before)
+	}
+	for i, id := range before {
+		if len(out) >= 4*MaxChannelInputs {
+			break
+		}
+		if slices.Contains(out, id) {
+			continue
+		}
+		at := 0
+		if i > 0 {
+			at = slices.Index(out, before[i-1]) + 1
+		}
+		out = slices.Insert(out, at, id)
+	}
+	return out
+}
+
+// measuredHeight is the picture height Ether has seen on a channel's input, 0
+// when it never opened it.
+type measuredHeight func(channelID string, src StreamSource) int
+
+func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGroup, ranks map[string]int, height measuredHeight) channelMergePlan {
 	var plan channelMergePlan
 	usedIDs := map[string]bool{}
 	nativeURLs := map[string]bool{}
 	previous := make(map[string]StreamSource, len(target.StreamSources))
+	place := make(map[string]int, len(target.OwnerInputOrder))
+	for i, id := range target.OwnerInputOrder {
+		place[id] = i
+	}
 	for _, src := range target.StreamSources {
 		if src.MergedFrom != "" {
 			previous[src.ID] = src
@@ -330,10 +408,18 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 				sourceRank = r
 			}
 		}
+		// What the stream really is counts before what its name says.
+		h := height(target.ID, input)
+		if h == 0 && channel.ID != target.ID {
+			h = height(channel.ID, StreamSource{ID: donorInputID, URL: input.URL})
+		}
 		qualityRank, quality := streamQualityTier(qualityNames...)
+		if h > 0 {
+			qualityRank, quality = heightQualityTier(h)
+		}
 		return mergeInputCandidate{
 			input: input, channel: channel, donorInputID: donorInputID, sourceID: sourceID,
-			sourceRank: sourceRank, qualityRank: qualityRank, quality: quality,
+			sourceRank: sourceRank, qualityRank: qualityRank, frameRate: statedFrameRate(qualityNames...), quality: quality,
 			ownPrimary: ownPrimary, saved: saved,
 		}
 	}
@@ -349,8 +435,8 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 		usedIDs[src.ID], nativeURLs[src.URL] = true, true
 		primary := src.ID == stableID(target.ID, "playlist") || src.ID == stableID(target.ID, "primary")
 		names := []string{src.Name}
-		if primary {
-			names = append(names, target.TvgName, target.Name)
+		if primary && !namesQuality(src.Name) {
+			names = append(names, target.TvgName, target.sourceName())
 		}
 		plan.candidates = append(plan.candidates, rank(src, target, "", primary, true, names...))
 	}
@@ -382,7 +468,11 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 			}
 			usedIDs[id] = true
 			input, saved := syncMergedDonorInput(*donor, src, id, previous)
-			plan.candidates = append(plan.candidates, rank(input, donor, src.ID, false, saved, src.Name, donor.Name, donor.TvgName))
+			names := []string{src.Name, donor.sourceName(), donor.TvgName}
+			if namesQuality(input.MergedName) {
+				names = []string{input.MergedName}
+			}
+			plan.candidates = append(plan.candidates, rank(input, donor, src.ID, false, saved, names...))
 		}
 		if matched {
 			plan.matchCount++
@@ -391,11 +481,22 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 
 	sort.SliceStable(plan.candidates, func(i, j int) bool {
 		a, b := plan.candidates[i], plan.candidates[j]
+		x, xOK := place[a.input.ID]
+		y, yOK := place[b.input.ID]
+		if xOK && yOK {
+			return x < y
+		}
+		if xOK != yOK {
+			return xOK // new feeds follow the owner's order
+		}
 		if a.sourceRank != b.sourceRank {
 			return a.sourceRank < b.sourceRank
 		}
 		if a.qualityRank != b.qualityRank {
 			return a.qualityRank < b.qualityRank
+		}
+		if a.frameRate != b.frameRate {
+			return a.frameRate > b.frameRate
 		}
 		return a.ownPrimary && !b.ownPrimary
 	})
@@ -506,7 +607,7 @@ func needsMergeReconcile(cs []Channel) bool {
 // reconcileChannelInputMerges evaluates all target channels' InputMerge rules
 // against the IPTV channel universe, mutates cs in place, and returns the
 // indices of channels whose persisted JSON changed.
-func reconcileChannelInputMerges(cs []Channel, srcs []Source) []int {
+func reconcileChannelInputMerges(cs []Channel, srcs []Source, height measuredHeight) []int {
 	if !needsMergeReconcile(cs) {
 		return nil
 	}
@@ -534,7 +635,7 @@ func reconcileChannelInputMerges(cs []Channel, srcs []Source) []int {
 			Rules: target.InputMerge.Rules,
 			Match: target.InputMerge.Match,
 		}, names)
-		plan := planChannelMerge(target, donors, rule, ranks)
+		plan := planChannelMerge(target, donors, rule, ranks, height)
 		inputs := make([]StreamSource, 0, min(len(plan.candidates), MaxChannelInputs))
 		for _, c := range plan.candidates {
 			if !c.included {
@@ -549,13 +650,21 @@ func reconcileChannelInputMerges(cs []Channel, srcs []Source) []int {
 			}
 		}
 		setMergedPlayback(target, inputs)
+		if len(target.OwnerInputOrder) > 0 {
+			now := make([]string, len(inputs))
+			for i, input := range inputs {
+				now[i] = input.ID
+			}
+			target.OwnerInputOrder = keepInputPlaces(now, target.OwnerInputOrder)
+		}
 	}
 
 	var changed []int
 	for i := range cs {
 		old, updated := before[i], cs[i]
 		if old.MergedInto != updated.MergedInto || old.StreamURL != updated.StreamURL ||
-			old.Enabled != updated.Enabled || !reflect.DeepEqual(old.StreamSources, updated.StreamSources) {
+			old.Enabled != updated.Enabled || !slices.Equal(old.OwnerInputOrder, updated.OwnerInputOrder) ||
+			!reflect.DeepEqual(old.StreamSources, updated.StreamSources) {
 			changed = append(changed, i)
 		}
 	}
@@ -621,7 +730,7 @@ func (s *Service) reconcileImportedMerges(ctx context.Context, tx *sql.Tx, src S
 		universe = append(universe, c)
 	}
 
-	changedIdx := reconcileChannelInputMerges(universe, srcs)
+	changedIdx := reconcileChannelInputMerges(universe, srcs, s.measuredHeight)
 	copy(stored, universe[:otherBase])
 
 	crossChanged := false
@@ -677,7 +786,7 @@ func (s *Service) reconcileInputMergesTx(ctx context.Context, tx *sql.Tx) (chang
 		return false, nil, err
 	}
 	before := slices.Clone(all)
-	changedIdx := reconcileChannelInputMerges(all, srcs)
+	changedIdx := reconcileChannelInputMerges(all, srcs, s.measuredHeight)
 	for _, idx := range changedIdx {
 		updated := all[idx]
 		if err := writeMergeChannel(ctx, tx, updated); err != nil {
@@ -706,12 +815,17 @@ func mergeInputsChanged(before, after Channel) bool {
 	return before.Kind != after.Kind || before.Enabled != after.Enabled ||
 		targetFromChannel(before) != targetFromChannel(after) || before.TvgName != after.TvgName ||
 		before.MergedInto != after.MergedInto || before.OwnerStreamSources != after.OwnerStreamSources ||
+		!slices.Equal(before.OwnerInputOrder, after.OwnerInputOrder) ||
 		before.StreamURL != after.StreamURL || !reflect.DeepEqual(before.StreamSources, after.StreamSources) ||
 		!reflect.DeepEqual(before.InputMerge, after.InputMerge)
 }
 
 // saveChannelWithMerges persists c and any derived merge changes atomically.
 func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revision *string) ([]string, error) {
+	groups, err := s.cachedOwnerGroupIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -743,6 +857,8 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 
 	c.Archive = nil
 	c.ImportedInputs = nil
+	shown := strings.TrimSpace(c.ProviderName)
+	c.ProviderName = ""
 	numberEdited := false
 	if old.ID != "" && c.Kind == "iptv" && (c.SourceID == "" || c.SourceID == old.SourceID) {
 		if old.ProviderNumber != "" && old.Number == old.ProviderNumber && c.Number == c.ProviderNumber {
@@ -755,6 +871,15 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 		c.Archive = old.Archive
 		c.ProviderAdult = old.ProviderAdult
 		if old.SourceID != "" {
+			switch source := old.sourceName(); {
+			case c.Name == strings.TrimSpace(old.Name):
+				c.ProviderName = old.ProviderName
+			case c.Name == shown && old.ProviderName == "":
+				// The source renamed the channel after this copy was read.
+				c.Name = old.Name
+			case c.Name != shown && c.Name != strings.TrimSpace(source):
+				c.ProviderName = source
+			}
 			rememberPlaylistHeaderEdits(c.StreamSources, old.StreamSources, stableID(c.ID, "playlist"))
 			if !old.CustomLogo && old.Logo == old.ProviderLogo && !c.CustomLogo && c.ProviderLogo != "" && c.Logo == c.ProviderLogo {
 				c.Logo = old.Logo
@@ -829,10 +954,30 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 			*c = saved
 		}
 	}
+	if sameButForLabels(old, *c) && groups.sameMembership(old, *c) {
+		invalidated = invalidated[1:] // its viewers go on watching
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return invalidated, nil
+}
+
+// sameButForLabels reports that a save left everything of a channel as it was
+// except perhaps its name, number, logo and star.
+func sameButForLabels(old, saved Channel) bool {
+	var data [2][]byte
+	for i, c := range []Channel{old, saved} {
+		c.Name, c.ProviderName = "", ""
+		c.Number, c.NumberOrigin, c.OwnerNumber = "", "", false
+		c.Logo, c.LogoMatched, c.CustomLogo = "", false, false
+		c.Favorite = false
+		var err error
+		if data[i], err = marshalStoredChannel(c); err != nil {
+			return false
+		}
+	}
+	return bytes.Equal(data[0], data[1])
 }
 
 type SourceOrderRequest struct {
@@ -1017,7 +1162,7 @@ func (s *Service) PreviewChannelMerge(ctx context.Context, req ChannelMergePrevi
 		target.StreamURL = url
 	}
 
-	plan := planChannelMerge(&target, idx.channels, cg, idx.sourceRanks)
+	plan := planChannelMerge(&target, idx.channels, cg, idx.sourceRanks, s.measuredHeight)
 	for _, c := range plan.candidates {
 		src := c.input
 		healthChannelID, healthInput := target.ID, src

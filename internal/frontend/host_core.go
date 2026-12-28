@@ -51,6 +51,7 @@ type PlaybackFailureReporter interface {
 }
 
 type PlaybackAttemptRecorder = core.PlaybackAttemptRecorder
+type DirectAudioRecorder = core.DirectAudioRecorder
 type Playback = core.Playback
 type PlaybackPrepareWithin = core.PlaybackPrepareWithin
 type SurfaceScopedPlayback = core.SurfaceScopedPlayback
@@ -153,7 +154,9 @@ var (
 	ErrNotCached              = core.ErrNotCached
 	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
 	ErrPrepareSlow            = core.ErrPrepareSlow
+	ErrPlaybackSourceTimeout  = core.ErrPlaybackSourceTimeout
 	ErrPreparing              = core.ErrPreparing
+	ErrSessionOwnerGone       = core.ErrSessionOwnerGone
 	ErrImageGrantSigning      = errors.New("could not sign artwork")
 	ErrVersionUnavailable     = core.ErrVersionUnavailable
 	ErrJobsBusy               = core.ErrJobsBusy
@@ -169,6 +172,9 @@ var (
 
 // DownloadQueuedError wraps ErrDownloadQueued with optional provider queue context.
 type DownloadQueuedError = core.DownloadQueuedError
+
+// PickedVersionError names a picked version that failed and keeps the cause.
+type PickedVersionError = core.PickedVersionError
 
 // PreparingError carries a suggested retry delay for ErrPreparing.
 type PreparingError = core.PreparingError
@@ -392,6 +398,13 @@ func IsExplicitVersionSlotSelector(selector string) bool {
 	return core.IsExplicitVersionSlotSelector(selector)
 }
 
+// NamesResolutionRow reports whether selector is a configured row for a
+// resolution of the profile (core.VersionSlotSelector.NamesResolution).
+func NamesResolutionRow(selector string) bool {
+	slot, ok := core.ParseVersionSlotSelector(selector)
+	return ok && slot.NamesResolution()
+}
+
 // IsSameQualityAlternative reports whether selector denotes a configured
 // fallback copy without a named resolution tier.
 func IsSameQualityAlternative(selector string) bool {
@@ -521,6 +534,7 @@ func ReportDetailPending(ctx context.Context, key RatingKey, fields ...string) {
 
 var IsWatchlistHub = core.IsWatchlistHub
 var WatchlistHubAvailable = core.WatchlistHubAvailable
+var WatchlistHubComing = core.WatchlistHubComing
 
 // HLSMasterRungs selects the HLS variants a player can switch between.
 var HLSMasterRungs = core.HLSMasterRungs
@@ -557,6 +571,14 @@ func EstimateDownloadBytes(info MediaInfo, mode DownloadSizeMode, outputKbps int
 func WithHomeWorkPending(ctx context.Context, pending func()) context.Context {
 	return core.WithHomeWorkPending(ctx, pending)
 }
+
+// WithRowsJudgedAgain marks a read of rows whose caller judges them again
+// (core.WithRowsJudgedAgain).
+func WithRowsJudgedAgain(ctx context.Context) context.Context { return core.WithRowsJudgedAgain(ctx) }
+
+// WithKeptHome marks a Home read for an app that keeps the list of rows it is
+// given (core.WithKeptHome).
+func WithKeptHome(ctx context.Context) context.Context { return core.WithKeptHome(ctx) }
 
 // HomeWorkEpoch identifies the deferred work finished so far (see
 // core.HomeWorkEpoch). A page built while an input was pending stays valid

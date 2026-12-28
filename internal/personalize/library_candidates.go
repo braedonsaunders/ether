@@ -184,7 +184,7 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 	e.work.Add()
 	e.wg.Go(func() {
 		defer e.work.Done()
-		work := frontend.WithSectionHubScope(store.WithBackgroundDB(e.ctx), scope)
+		work := frontend.WithSectionHubScope(homeBuildDB(e.ctx, pool == nil), scope)
 		e.runLibraryPool(work, key, rev, retry, refreshBuiltin, pool)
 	})
 	// The caller always has the last good publication while this runs.
@@ -368,7 +368,9 @@ func (e *Engine) readLibraryTopRated(ctx context.Context, user *core.User, secti
 	identity := core.HomeRow{HubID: sectionPrefix(section) + ".toprated", Kind: KindTopRated}
 	matchedRule := pl.match(identity)
 	if (matchedRule == nil || !matchedRule.active(user.ID, hc)) && !pl.canFillSuggestion(identity, user.ID, hc) &&
-		!slices.ContainsFunc(pl.derived, func(r *rule) bool { return r.Source == KindTopRated && r.active(user.ID, hc) }) {
+		!slices.ContainsFunc(pl.derived, func(r *rule) bool {
+			return r.Source == KindTopRated && r.row.Source.Param("genre", "") == "" && r.active(user.ID, hc)
+		}) {
 		return nil, ""
 	}
 	ctx = core.WithSearchLocalOnly(core.WithLocalResponse(ctx))

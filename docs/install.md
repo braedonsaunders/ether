@@ -12,7 +12,7 @@ Linux packages and Docker are further down. Packaged installers bundle
 FFmpeg and FFprobe.
 
 Signed macOS releases open normally. An unsigned build needs one right-click -> Open the first time.
-The Windows installer is unsigned and may trigger SmartScreen.
+The Windows installer is signed; SmartScreen can still warn about a new release.
 The automatic-update manifest is signed separately with Ether's release key.
 
 If you already have an Ether executable, run it and open
@@ -337,7 +337,7 @@ from support bundles.
 | `ETHER_SETUP_TOKEN` | Optional pinned first-run setup code. Generate one with `openssl rand -hex 16`. Ether generates a random code when this is unset. |
 | `ETHER_PUBLIC_URL` | The one public address of this instance, for example `https://alice.example.com:443`. Ether publishes only this URL to plex.tv and uses it for its own public links. See below. |
 | `ETHER_PLEX_CLAIM` | A short-lived code from plex.tv/claim. Ether exchanges it at startup if there is no owner and saves the resulting Plex connection. The code itself is never saved. |
-| `ETHER_PUBLISHED_ADDRESSES` | Comma-separated app addresses such as `jellyfin=https://jf.example.com,vela=https://vela.example.com`. Each entry replaces and locks that app’s published-address list. |
+| `ETHER_PUBLISHED_ADDRESSES` | Comma-separated app addresses such as `jellyfin=https://jf.example.com,vela=https://vela.example.com`. Each entry replaces and locks that app’s published-address list. `plex=http://192.168.1.10:32400` gives Plex apps one more address, for example of the computer a container runs on. |
 | `ETHER_JELLYFIN_WEB_THEME` | Locks the Jellyfin Web theme. Use `cinematic-doc`, `mochi`, `marquee`, `jellytwin`, `index`, `lounge`, `latenight`, `kids`, `broadcast` or an empty value for the Jellyfin default. |
 | `ETHER_JELLYFIN_CUSTOM_CSS` | Locks the public Jellyfin Web stylesheet. Accepts up to 64 KiB of CSS. An empty value clears the effective custom CSS. |
 | `ETHER_VIEWER_TAGS` | Optional JSON object keyed by existing viewer ID, for example `{"4":{"allowedTags":["family"],"excludedTags":["scary"]}}`. Ether saves the supplied lists on startup. An empty list clears that restriction and an omitted list keeps its saved value. |
@@ -346,6 +346,7 @@ from support bundles.
 | `ETHER_OPENSUBTITLES_API_KEY`, `ETHER_OPENSUBTITLES_USERNAME`, `ETHER_OPENSUBTITLES_PASSWORD` | OpenSubtitles API key and account credentials. |
 | `ETHER_SUBDL_API_KEY`, `ETHER_SUBSOURCE_API_KEY` | API keys for the matching subtitle providers. |
 | `ETHER_LLM_API_KEY`, `ETHER_LLM_SPEECH_API_KEY` | API keys for the configured language model and speech-to-text endpoint. |
+| `ETHER_AI_ANSWER_TOKENS` | Most tokens the language model may write for one answer, thinking included: `0` for no limit, or at least `256`. Overrides and locks the console field. |
 | `ETHER_INTRODB_API_KEY`, `ETHER_SKIPDB_API_KEY` | Optional API keys for the matching skip-time providers. |
 | `ETHER_PROWLARR_URL`, `ETHER_PROWLARR_API_KEY` | Prowlarr HTTP(S) base URL and API key for discovery and sync. |
 | `ETHER_PORT`, `ETHER_CONSOLE_PORT` | Main server port and dedicated owner-console port. Each takes a port from 1 to 65535. |
@@ -964,8 +965,7 @@ connection details as for a cluster (host, port, database, user, password and
 encryption) and choose **Test connection**. The test checks the version
 (PostgreSQL 14 or later), that the schema is empty, and that the user can
 create tables and use `pg_trgm`. **Move to PostgreSQL** then runs the same
-move as below, minus the backup: setup has not written anything a backup would
-protect yet, and the SQLite file stays in the data folder. Ether copies the
+move as below, and the SQLite file stays in the data folder. Ether copies the
 owner account and the choices made so far, restarts on PostgreSQL within
 seconds, and the wizard continues where it was. If the switch fails, Ether
 stays on SQLite and the step says what to fix. A server started with
@@ -974,12 +974,22 @@ nothing to choose. After setup, use **Maintenance › Database** instead.
 
 **Moving later.** In **Maintenance › Database**, check the current database
 and choose **Move to PostgreSQL** to move a SQLite installation. Provide an empty database on
-PostgreSQL 14 or later and test the connection. Once playback is idle, Ether
-makes a backup, stops background work, copies and checks the data, and
-restarts on PostgreSQL. It keeps the original SQLite file and the backup. If
+PostgreSQL 14 or later and test the connection. Ether copies and checks the
+data while it keeps working, and switches to PostgreSQL at the end; apps wait
+a few seconds for that. After an update of Ether, the move is available once
+the update has finished. If
 the move fails before Ether is ready, Ether resumes on SQLite and shows where
 the move stopped. Use a fresh empty destination if the failed attempt already
 prepared its schema.
+
+**The way back.** The move leaves your SQLite database in the data folder
+(`ether.db`), complete up to the switch, and Ether doesn't touch it again. To
+return to it, stop Ether, set `"database": {"driver": "sqlite"}` in
+`config.json` and start Ether. If you have set `ETHER_DATABASE_URL` meanwhile,
+remove it, because it wins over the file. What was saved on PostgreSQL since
+the switch is not in the old database. Once you are sure that you stay on PostgreSQL, you can delete
+`ether.db` and, if they are there, `ether.db-wal` and `ether.db-shm`, to free
+the space.
 
 Deployments can use `ETHER_DATABASE_URL` to open PostgreSQL directly and
 `ETHER_DATABASE_MODE=standalone` to run without cluster membership. Set
@@ -1103,12 +1113,21 @@ file permissions; they contain both credentials and the credential key. Protect
 the backup directory and any network share accordingly. Encrypting a download
 does not encrypt existing snapshots or older downloads.
 
+### Behind a load balancer
+
+A playback runs on the node that opened it. When a load balancer sends an app to
+another node in between, that node passes the request on to the right one over
+the private connection between the nodes. If you set `ETHER_TRUSTED_PROXIES`, use
+the same value on every node: the node that plays decides with its own list which
+address the app comes from.
+
 ### When a node fails
 
 Plex apps know every node's address. When a node stops or loses its network,
 apps reconnect through another node and playback resumes from the last
 reported position, usually after a brief pause. A stream that was cut off
-mid-response restarts rather than continuing seamlessly. If the node that
+mid-response restarts rather than continuing seamlessly. Jellyfin and Emby apps
+may need a new Play. If the node that
 failed was the leader, another node takes over plex.tv publishing and
 scheduled work within seconds.
 
@@ -1182,11 +1201,20 @@ notes contain the line `<!-- ether-update: critical -->`.
 When an upgrade brings database migrations, Ether first writes a consistent
 copy of a SQLite database (`ether.db.pre-migrate.bak` in the data directory).
 It stores the matching `config.json` and credential key, as they were before
-the upgrade touched them, in `ether.db.pre-migrate.bak.files/`. The three newest
-sets are kept: older ones become `.pre-migrate.bak.1` and `.2`. Everything is
-readable only by the server account. To roll back by hand, stop Ether, install
-the previous version, and replace `ether.db`, `config.json` and
-`.credentials-key` with a set's copies.
+the upgrade touched them, in `ether.db.pre-migrate.bak.files/`. Only the newest
+set is kept: the next upgrade replaces it, and Ether deletes it once the new
+version has run cleanly for seven days. Copy it somewhere else if you want to
+keep a way back for longer. Everything is readable only by the server account.
+To roll back by hand, stop Ether, install the previous version, and replace
+`ether.db`, `config.json` and `.credentials-key` with the set's copies.
+
+Plan for free space of about twice the size of the database, because the copy
+is as large as the database itself. Without room for it, Ether upgrades without
+a copy, and there is no way back. You can use Ether while the copy is written
+and the rest of the upgrade runs behind it. The copy steps aside for people, for
+up to half an hour in all. The longest index builds wait until nobody is
+watching, but for six hours at most. **Maintenance › Database** says what the
+upgrade is waiting for. If Ether restarts in between, it goes on where it was.
 
 Do not start binaries from before the multi-app upgrade against a migrated database. Older
 binaries may merely log newer migration versions and continue running; that

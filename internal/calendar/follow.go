@@ -154,9 +154,35 @@ func backfillFollows(ctx context.Context, tx *sql.Tx, cursor string) (string, bo
 // follows reads and keeps calendar_follow.
 type follows struct{ db *sql.DB }
 
+// built reports how far an update has brought calendar_follow while the
+// server already runs: whether the table exists, and whether it also holds
+// the shows followed before it did.
+func (f follows) built(ctx context.Context) (table, filled bool, err error) {
+	if filled, err = store.Applied(ctx, f.db, followComponent, 2); err != nil || filled {
+		return filled, filled, err
+	}
+	table, err = store.Applied(ctx, f.db, followComponent, 1)
+	return table, false, err
+}
+
 // nextCheck is the earliest scheduled check; ok is false when no clock
-// makes any followed show due.
-func (f follows) nextCheck(ctx context.Context) (next time.Time, ok bool, err error) {
+// makes any followed show due. While an update still builds the schedule it
+// is at most followBuildPause after now.
+func (f follows) nextCheck(ctx context.Context, now time.Time) (next time.Time, ok bool, err error) {
+	table, filled, err := f.built(ctx)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if table {
+		next, ok, err = f.earliest(ctx)
+	}
+	if again := now.Add(followBuildPause); err == nil && !filled && (!ok || next.After(again)) {
+		return again, true, nil
+	}
+	return next, ok, err
+}
+
+func (f follows) earliest(ctx context.Context) (next time.Time, ok bool, err error) {
 	var at sql.NullInt64
 	if err := f.db.QueryRowContext(ctx, `SELECT MIN(next_check) FROM calendar_follow WHERE next_check<?`, waitingCheck).Scan(&at); err != nil || !at.Valid {
 		return time.Time{}, false, err
@@ -225,6 +251,9 @@ func (f follows) schedule(ctx context.Context, show core.RatingKey, next int64) 
 
 // wakeWaiting makes every parked show due, after a metadata source change.
 func (f follows) wakeWaiting(ctx context.Context) error {
+	if table, _, err := f.built(ctx); err != nil || !table {
+		return err // No table yet, so no show is parked in it.
+	}
 	_, err := store.ExecIfAny(ctx, f.db, `SELECT 1 FROM calendar_follow WHERE next_check=?`, []any{waitingCheck},
 		`UPDATE calendar_follow SET next_check=0 WHERE next_check=?`, waitingCheck)
 	return err

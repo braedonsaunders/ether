@@ -244,6 +244,17 @@ func TestCalendarQueryPlansUseRangeIndexes(t *testing.T) {
 			}
 		}
 	}
+	// Most films lie outside the asked month, as in a library. With 400 films alone PostgreSQL
+	// priced reading them all within 2% of seeking the dates, and took either.
+	for from := 0; from < 2000; from += 500 {
+		var rows []string
+		for n := from; n < from+500; n++ {
+			rows = append(rows, fmt.Sprintf("(%d,'movie','Old %d',%d,1,%d)", 1_000_000+n, n, day(1).AddDate(-2, 0, -n%7000).Unix(), n%900+1))
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,released_ts,browsable,popularity) VALUES `+strings.Join(rows, ",")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := db.ExecContext(ctx, "ANALYZE"); err != nil {
 		t.Fatal(err)
 	}

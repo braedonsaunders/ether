@@ -181,6 +181,7 @@ func (l *SubtitleSource) ReadSearchAt(ctx context.Context, p []byte, off int64) 
 		return 0, core.ErrSourceChanged
 	}
 	src := sharedInner(l.generation.src)
+	ctx = core.WithReadOrigin(ctx, "playback.subtitle_search", "file hash")
 	if r, ok := src.(core.PrefetchReaderAt); ok {
 		return r.ReadAtPrefetchContext(ctx, p, off)
 	}

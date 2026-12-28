@@ -642,6 +642,53 @@ describe("Server › Plugins (WS10a)", () => {
     expect(await screen.findByRole("heading", { name: "Apps route" })).toBeVisible();
   });
 
+  it("saves what was entered before an inline setup link leaves the wizard", async () => {
+    const saved = vi.fn();
+    let fieldErrors: Record<string, string> | null = { region: "Not a region" };
+    customIntercept = (url, init) => {
+      if (url.pathname === "/ether/api/plugins-setup/example.setup/settings") {
+        saved(url.searchParams.get("step"), JSON.parse(String(init?.body)));
+        return Response.json({ fieldErrors });
+      }
+      return url.pathname === "/ether/api/plugins-setup/example.setup"
+        ? Response.json({
+            pluginId: "example.setup",
+            settings: { region: "US" },
+            schema: { fields: [{ key: "region", kind: "text", label: "Region" }] },
+            blockers: [],
+            steps: [
+              {
+                key: "region",
+                label: "Region",
+                fields: ["region"],
+                body: "[Open Apps](/ether/apps)",
+              },
+            ],
+          })
+        : null;
+    };
+    render(
+      <MemoryRouter basename="/ether" initialEntries={["/ether/setup"]}>
+        <Routes>
+          <Route
+            path="/setup"
+            element={<SetupWizard pluginId="example.setup" onClose={() => {}} />}
+          />
+          <Route path="/apps" element={<h1>Apps route</h1>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    fireEvent.change(await screen.findByDisplayValue("US"), { target: { value: "CA" } });
+    // Refused values stay on screen, where they can be corrected.
+    fireEvent.click(screen.getByRole("link", { name: "Open Apps" }));
+    expect(await screen.findByText("Not a region")).toBeVisible();
+    expect(screen.getByDisplayValue("CA")).toBeVisible();
+    fieldErrors = null;
+    fireEvent.click(screen.getByRole("link", { name: "Open Apps" }));
+    expect(await screen.findByRole("heading", { name: "Apps route" })).toBeVisible();
+    expect(saved).toHaveBeenLastCalledWith("region", { region: "CA" });
+  });
+
   it("uses integration presence in Settings without including it in saved values", async () => {
     const saved = vi.fn();
     customIntercept = (url, init) => {
@@ -687,6 +734,38 @@ describe("Server › Plugins (WS10a)", () => {
     fireEvent.change(region, { target: { value: "CA" } });
     fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
     expect(saved).toHaveBeenCalledWith({ settings: { region: "CA" } });
+  });
+
+  it.each([
+    { kinds: [{ key: "old", label: "Old" }, "book"], banner: "Adds libraries: Books" },
+    { kinds: [{ key: "old", label: "Old" }], banner: null },
+  ])("opens a plugin that declares a kind without a library ($banner)", async (c) => {
+    const id = "community.plutotv.ether";
+    customIntercept = async (url, init) => {
+      if (url.pathname !== `/ether/api/plugins/${id}` || (init?.method ?? "GET") !== "GET")
+        return null;
+      const detail = await (await fakeServer.fetch(url.toString(), init)).json();
+      detail.manifest.ether.contributes = {
+        ...detail.manifest.ether.contributes,
+        mediaKinds: c.kinds.map((kind) =>
+          kind === "book" ? { key: "book", label: "Book", library: { name: "Books" } } : kind,
+        ),
+      };
+      return Response.json(detail);
+    };
+    render(
+      <MemoryRouter>
+        <InstalledPluginDrawer
+          pluginId={id}
+          onClose={() => {}}
+          onChanged={() => {}}
+          onRemoved={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("tab", { name: "Overview" })).toBeTruthy();
+    if (c.banner) expect(screen.getByText(c.banner)).toBeTruthy();
+    else expect(screen.queryByText(/Adds libraries/)).toBeNull();
   });
 
   it("preserves passing setup step details per step in SetupWizard", async () => {

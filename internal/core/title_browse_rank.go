@@ -53,7 +53,7 @@ func TitleIndexOrderSQL(postgres bool, parentTitle, parentKey, disc, index, titl
 // collection entries apply these to the same projected title fields.
 func SplitPluginTitleFilter(f Filter) (*Filter, Filter) {
 	projection := &Filter{
-		Genres: f.Genres, Studio: f.Studio, Studios: f.Studios, Tags: f.Tags,
+		Genres: f.Genres, Studio: f.Studio, Studios: f.Studios, Tags: f.Tags, TagNames: f.TagNames,
 		FirstCharacter: f.FirstCharacter, NameStartsWith: f.NameStartsWith,
 		NameStartsWithOrGreater: f.NameStartsWithOrGreater, NameLessThan: f.NameLessThan,
 		YearFrom: f.YearFrom, YearTo: f.YearTo, Years: f.Years,
@@ -61,11 +61,11 @@ func SplitPluginTitleFilter(f Filter) (*Filter, Filter) {
 		MinRating: f.MinRating, MinRuntime: f.MinRuntime, MaxRuntime: f.MaxRuntime,
 	}
 	_, _, nameBound, _ := SortNameBounds(*projection)
-	if !nameBound && len(f.Genres)+len(f.Studios)+len(f.Tags)+len(f.Years)+len(f.ContentRatings)+len(f.ReleasedFilters) == 0 &&
+	if !nameBound && len(f.Genres)+len(f.Studios)+len(f.Tags)+len(f.TagNames)+len(f.Years)+len(f.ContentRatings)+len(f.ReleasedFilters) == 0 &&
 		f.Studio == "" && f.YearFrom == 0 && f.YearTo == 0 && f.MinRating == 0 && f.MinRuntime == 0 && f.MaxRuntime == 0 {
 		return nil, f
 	}
-	f.Genres, f.Studio, f.Studios, f.Tags = nil, "", nil, nil
+	f.Genres, f.Studio, f.Studios, f.Tags, f.TagNames = nil, "", nil, nil, nil
 	f.FirstCharacter, f.NameStartsWith, f.NameStartsWithOrGreater, f.NameLessThan = "", "", "", ""
 	f.YearFrom, f.YearTo, f.Years = 0, 0, nil
 	f.ContentRatings, f.ReleasedFilters = nil, nil

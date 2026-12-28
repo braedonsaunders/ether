@@ -47,6 +47,12 @@ type StoredTitlePreloader interface {
 	PreloadStored(context.Context, []RatingKey)
 }
 
+// StoredTitleKeys tells which titles are stored, under their own key or that of
+// the title they were merged into. It reads nothing else of them.
+type StoredTitleKeys interface {
+	StoredTitleKeys(context.Context, []RatingKey) (map[RatingKey]bool, error)
+}
+
 // CachedTitleReader reads one mirrored title without triggering a provider refresh.
 type CachedTitleReader interface {
 	CachedGet(context.Context, RatingKey) (*Title, error)
@@ -226,6 +232,12 @@ type SupportVisibilityCatalog interface {
 // HomeRowLayoutGate reports whether a home row is enabled for a viewer's layout.
 type HomeRowLayoutGate interface {
 	HomeRowEnabled(context.Context, *User, HubContext, string) bool
+}
+
+// HomeRowOptionsReader reads the options saved on a home row that is active
+// for a viewer. ok is false when Home does not show the row.
+type HomeRowOptionsReader interface {
+	HomeRowOptions(ctx context.Context, viewer *User, hc HubContext, id string) (options map[string]string, ok bool)
 }
 
 // LiveDiscoveryGate reports whether the Live TV provider can show On Now.

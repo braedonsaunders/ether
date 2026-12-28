@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -28,6 +30,7 @@ const (
 // Keep the existing playback capacity classification across protocol adapters.
 var errHardwareCapacity = fmt.Errorf("graphics processor busy: %w", ErrTooManyTranscodes)
 var errVAAPIUHDDecodeBusy = fmt.Errorf("UHD VA-API decoder busy: %w", errHardwareCapacity)
+var errHardwareHangs = fmt.Errorf("an earlier check of the graphics processor has not ended: %w", errHardwareCapacity)
 var errHardwareCoolingDown = fmt.Errorf("graphics processor recovering after a failure: %w", errHardwareCapacity)
 
 type hardwareLoad struct {
@@ -164,11 +167,28 @@ type hardwareDeviceState struct {
 	used  int
 	until time.Time
 	slots map[hardwareSlotKey]map[*hardwareReservation]struct{}
+	// left is a check that the driver doesn't let go of. While it lives no other check of
+	// the device begins, or they would pile up. Films may still use it.
+	left <-chan struct{}
+}
+
+func (s *hardwareDeviceState) hangs() bool {
+	if s == nil || s.left == nil {
+		return false
+	}
+	select {
+	case <-s.left:
+		s.left = nil
+		return false
+	default:
+		return true
+	}
 }
 
 type hardwareUsage struct {
 	ownSlots, otherSlots   int
 	ownWeight, otherWeight int
+	briefWeight            int // the part of otherWeight that is free in a moment
 	otherUHDDecode         bool
 }
 
@@ -180,7 +200,9 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 	for slot, claims := range s.slots {
 		var weight int
 		var decode bool
+		brief := true
 		for claim := range claims {
+			brief = brief && claim.brief
 			weight = max(weight, claim.weight)
 			decode = decode || claim.uhdDecode
 		}
@@ -190,6 +212,9 @@ func (s *hardwareDeviceState) usage(key hardwareSlotKey) hardwareUsage {
 		} else {
 			usage.otherSlots++
 			usage.otherWeight += weight
+			if brief {
+				usage.briefWeight += weight
+			}
 			usage.otherUHDDecode = usage.otherUHDDecode || decode
 		}
 	}
@@ -204,6 +229,12 @@ func (u hardwareUsage) refusal(budget, weight int, uhdDecode bool) error {
 		return errHardwareCapacity
 	}
 	return nil
+}
+
+// onlyBrief reports that nothing but short jobs stands in the way of weight.
+func (u hardwareUsage) onlyBrief(budget, weight int, uhdDecode bool) bool {
+	u.otherWeight -= u.briefWeight
+	return u.refusal(budget, weight, uhdDecode) == nil
 }
 
 func (u hardwareUsage) logDecision(log *slog.Logger, owner hardwareOwner, device string, budget, weight int, err error) {
@@ -230,6 +261,7 @@ type hardwareReservation struct {
 	key       hardwareSlotKey
 	weight    int
 	uhdDecode bool
+	brief     bool // a check or a title card, over in a moment
 	log       *slog.Logger
 	borrowed  int  // processes using this claim
 	released  bool // the session gave up its claim
@@ -299,7 +331,11 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 	if c.hardwareProbe {
 		// A busy device must not be mistaken for a missing encoder when
 		// another Manager initializes or checks a supported profile.
-		queueLimit = 20 * time.Second
+		queueLimit = hardwareTestLimit(ctx, 20*time.Second)
+	}
+	afterBrief := time.Until(c.hardwareAfterBrief)
+	if afterBrief > 0 {
+		queueLimit = min(queueLimit, afterBrief)
 	}
 	wait, cancel := context.WithTimeout(ctx, queueLimit)
 	defer cancel()
@@ -322,6 +358,10 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 			state = &hardwareDeviceState{}
 			g.devices[device] = state
 		}
+		if c.hardwareProbe && state.hangs() {
+			g.mu.Unlock()
+			return nil, errHardwareHangs
+		}
 		cooling := time.Until(state.until)
 		used := state.used
 		key := hardwareSlotKey{owner: c.hardwareOwner}
@@ -333,7 +373,7 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 			refusal = errHardwareCoolingDown
 		}
 		if cooling <= 0 && refusal == nil {
-			res := &hardwareReservation{gate: g, state: state, device: device, key: key, weight: weight, uhdDecode: uhdDecode, log: log}
+			res := &hardwareReservation{gate: g, state: state, device: device, key: key, weight: weight, uhdDecode: uhdDecode, brief: c.hardwareBrief || c.hardwareProbe, log: log}
 			if key.owner.session == "" {
 				res.key = hardwareSlotKey{standalone: res}
 			}
@@ -349,7 +389,8 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 			usage.logDecision(log, key.owner, device, budget, weight, nil)
 			return res, nil
 		}
-		if c.hardwareTry || refusal == errVAAPIUHDDecodeBusy {
+		waits := !c.hardwareTry || afterBrief > 0 && refusal == errHardwareCapacity && usage.onlyBrief(budget, weight, uhdDecode)
+		if !waits || refusal == errVAAPIUHDDecodeBusy {
 			g.mu.Unlock()
 			usage.logDecision(log, key.owner, device, budget, weight, refusal)
 			return nil, refusal
@@ -389,6 +430,13 @@ func (r *hardwareReservation) coolDown() {
 	r.state.until = time.Now().Add(hardwareCooldown)
 	r.gate.mu.Unlock()
 	r.log.Warn("Graphics processor paused after a conversion failed", "device", r.device, "retryAfter", hardwareCooldown)
+}
+
+func (r *hardwareReservation) leaveBehind(gone <-chan struct{}) {
+	r.gate.mu.Lock()
+	r.state.left = gone
+	r.gate.mu.Unlock()
+	r.log.Warn("Graphics processor is not checked again until its driver has ended the last check", "device", r.device)
 }
 
 func (r *hardwareReservation) release() {
@@ -467,6 +515,24 @@ type hardwareRunner struct {
 	log  *slog.Logger
 	// channels is charged for software encodes that Live TV must leave room for.
 	channels *channelLedger
+	// cutShort, when set, notes a command that ended without an answer.
+	cutShort *atomic.Bool
+}
+
+// endedWithoutAnswer tells a failure that says nothing about the hardware from
+// one that FFmpeg reported: the time limit, a signal, or no start at all.
+func endedWithoutAnswer(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return err != nil && ctx.Err() == context.DeadlineExceeded
+	}
+	if errors.Is(err, errHardwareCapacity) {
+		return true
+	}
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exit.ExitCode() < 0 || exit.ExitCode() >= 127
+	}
+	_, refused := errors.AsType[syscall.Errno](err)
+	return refused
 }
 
 func (r hardwareRunner) Start(c Command) (Process, error) {
@@ -549,7 +615,25 @@ func (r hardwareRunner) startUsing(ctx context.Context, c Command, start func(Co
 	return wrapped, err
 }
 
-func (r hardwareRunner) Run(ctx context.Context, c Command) error {
+func (r hardwareRunner) Run(ctx context.Context, c Command) (err error) {
+	if r.cutShort != nil {
+		defer func() {
+			// A card that films use can refuse a test, and FFmpeg reports that
+			// like an ordinary no.
+			refused := err != nil && c.hardwareProbe && besideViewers(ctx) && ctx.Err() == nil
+			if refused || endedWithoutAnswer(ctx, err) {
+				r.cutShort.Store(true)
+			}
+		}()
+	}
+	if besideViewers(ctx) {
+		c.Background = true
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(besideViewersPause):
+		}
+	}
 	res, err := r.gate.acquire(ctx, c, r.log)
 	if err != nil {
 		return err
@@ -560,6 +644,9 @@ func (r hardwareRunner) Run(ctx context.Context, c Command) error {
 
 func (r hardwareRunner) runReserved(ctx context.Context, c Command, res *hardwareReservation) error {
 	err := r.Runner.Run(ctx, c)
+	if left, ok := errors.AsType[*leftBehind](err); ok && res != nil {
+		res.leaveBehind(left.gone)
+	}
 	if res != nil && err != nil && (errors.Is(context.Cause(ctx), errDownloadStalled) || ctx.Err() == context.DeadlineExceeded || (!c.hardwareProbe && ctx.Err() == nil)) {
 		res.coolDown()
 	}

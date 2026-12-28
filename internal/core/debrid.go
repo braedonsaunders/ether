@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -101,6 +102,10 @@ type ReleaseTarget struct {
 	EpisodeTitle  string   `json:"episodeTitle,omitempty"`
 	ShowTitles    []string `json:"showTitles,omitempty"`
 	SpecialTitles []string `json:"specialTitles,omitempty"`
+	// PackTitles are the show's known titles. They only order the files of a
+	// pack that fit the episode, and are never evidence that a file or release
+	// belongs to the show, so they stay out of stored targets and digests.
+	PackTitles []string `json:"-"`
 	// AddonSpecialEpisode is the verified IMDb number before catalogue renumbering.
 	AddonSpecialEpisode int `json:"addonSpecialEpisode,omitempty"`
 	// PackID is the untargeted release ID of a FullSeason pack before
@@ -113,6 +118,17 @@ type ReleaseTarget struct {
 	// Anime marks an anime request: its "Part N" files are read as counted
 	// within the cour unless its cour mapping says otherwise (additive).
 	Anime bool `json:"anime,omitempty"`
+}
+
+// SameFile reports whether t and o ask for the same file. PackTitles are left
+// out: they can become known between a title's preparation and its Play.
+func (t *ReleaseTarget) SameFile(o *ReleaseTarget) bool {
+	if t == nil || o == nil {
+		return t == o
+	}
+	a, b := *t, *o
+	a.PackTitles, b.PackTitles = nil, nil
+	return reflect.DeepEqual(a, b)
 }
 
 // ErrWrongContent is a request-specific release mismatch, never an account
@@ -361,6 +377,9 @@ var ErrDebridThrottled = errors.New("debrid rate limit")
 
 // DebridThrottleError identifies the provider whose cooldown blocked playback.
 type DebridThrottleError struct {
+	// Assumed says that the provider refused without a time. Until is only when
+	// Ether asks again then.
+	Assumed  bool
 	Provider string
 	Until    time.Time
 }
@@ -371,6 +390,7 @@ func (e *DebridThrottleError) Error() string {
 	}
 	return e.Provider + " asked Ether to slow down until " + e.Until.Local().Format("15:04")
 }
+func (e *DebridThrottleError) RetryAssumed() bool { return e.Assumed }
 func (e *DebridThrottleError) RetryAt() time.Time { return e.Until }
 func (e *DebridThrottleError) Unwrap() error      { return ErrDebridThrottled }
 

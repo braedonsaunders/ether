@@ -11,7 +11,7 @@ var frontendHostPolicies = map[core.Protocol]core.FrontendHostPolicy{
 	"plex":     plex.HostPolicy(),
 	"jellyfin": mediabrowser.HostPolicy(),
 	"emby":     mediabrowser.HostPolicy(),
-	"vela":     {PublicURL: true, PlaybackTelemetry: true, NativePlaybackCapabilities: true},
+	"vela":     {PublicURL: true, PlaybackTelemetry: true, NativePlaybackCapabilities: true, UntimedEventPosters: true},
 	"silo":     {PublicURL: true, InferBuffering: true, PlaybackTelemetry: true, BestEffortLiveStart: true},
 }
 

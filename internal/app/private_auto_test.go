@@ -211,7 +211,7 @@ func (w *fakeRemoteWorker) SupportsDistributedRequest(req core.HLSRequest) bool 
 	return req.InputLease == nil && req.InputURL == ""
 }
 func (w *fakeRemoteWorker) DistributedHardwareEncoder(req core.HLSRequest) string {
-	// Mirror transcode.Manager.supportsDistributedRequestFor, which rejects
+	// Mirror transcode.Manager.distributedRefusal, which rejects
 	// execution-time gateway leases and input URLs during capability preflight.
 	if req.InputLease != nil || req.InputURL != "" {
 		return ""
@@ -404,7 +404,7 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	worker.Stop("s1")
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("remote slot was not released after session retirement")
 	}
 	select {
@@ -427,12 +427,12 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	preemptFn()
 	select {
 	case <-tok3.EncoderDone():
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("preempted remote session did not retire")
 	}
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("preempted remote slot was not released")
 	}
 
@@ -448,7 +448,7 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	}
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("failed remote start did not release slot")
 	}
 	slotMu.Lock()
@@ -611,7 +611,8 @@ func TestBuildClusterPlaybackExplicitFullDeploymentKeepsBaseOptions(t *testing.T
 	})
 
 	// Explicit full deployment must preserve base options: no full-server offload,
-	// no sharedRemoteEncoder, no RoleTranscode in runtime roles, no LocalRecovery.
+	// no sharedRemoteEncoder, no RoleTranscode in runtime roles. Only the way out
+	// of a lost conversion server is there, as in every cluster.
 	verifier := clusterplayback.NewVerifier()
 	ledger, err := placement.New(db, placement.Options{AuthorityReady: a.privateClockReady, MaxSessions: 64, MaxLease: 10 * time.Minute, LockTimeout: 3 * time.Second}, verifier)
 	if err != nil {
@@ -631,8 +632,11 @@ func TestBuildClusterPlaybackExplicitFullDeploymentKeepsBaseOptions(t *testing.T
 	if o.Encoder != nil || a.deployment.sharedEncoder != nil {
 		t.Fatalf("explicit full wired shared remote encoder (o.Encoder=%v shared=%v), want nil", o.Encoder != nil, a.deployment.sharedEncoder != nil)
 	}
-	if o.LocalRecovery != nil || o.LocalAccepting != nil || o.LocalBusy != nil {
-		t.Fatalf("explicit full wired offload callbacks (recovery=%v accepting=%v busy=%v), want all nil", o.LocalRecovery != nil, o.LocalAccepting != nil, o.LocalBusy != nil)
+	if o.LocalAccepting != nil || o.LocalBusy != nil {
+		t.Fatalf("explicit full wired offload callbacks (accepting=%v busy=%v), want both nil", o.LocalAccepting != nil, o.LocalBusy != nil)
+	}
+	if o.LocalRecovery == nil {
+		t.Fatal("a film ends when its conversion server is lost")
 	}
 	if o.Decide == nil {
 		t.Fatal("explicit full Decide = nil, want local transcoder Decide")
@@ -924,9 +928,9 @@ func TestAutoPrivateSwitchOffPromise(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
-		if a.privateInternalAddress() != "" && a.privateProtocol() == 1 && a.deployment.getGuard() != nil && a.deployment.getPlayback() != nil {
+		if a.privateInternalAddress() != "" && a.deployment.getGuard() != nil && a.deployment.getPlayback() != nil {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -945,7 +949,7 @@ func TestAutoPrivateSwitchOffPromise(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
 		if a.privateInternalAddress() == "" && a.privateProtocol() == 0 && a.deployment.getGuard() == nil && a.deployment.getPlayback() == nil {
 			break

@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/notinterested"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/recommend"
+	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/simkl"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -86,7 +87,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		if a.playback == nil {
 			return nil
 		}
-		return a.playback.Sessions()
+		return a.playback.OpenSessions()
 	}, libs)
 	var allowedTitles func(context.Context, *core.User, []core.RatingKey) map[core.RatingKey]bool
 	if visibility.TitleScope == nil {
@@ -217,8 +218,15 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		// Run closes it. An App without Serve may never run.
 		a.settled = make(chan struct{})
 	}
+	var firstModelWait time.Duration
+	if a.opts.front != nil && !a.opts.fixtureFakeClock {
+		// Apps give up on Home after 14 to 15 seconds. The first rows come from
+		// stored titles alone; a page that waited this long takes those there are.
+		firstModelWait = 5 * time.Second
+	}
 	personalizeOptions := personalize.Options{
 		Settled:                       a.settled,
+		FirstModelWait:                firstModelWait,
 		CollectionTitlesWatched:       experience.NewTitleWatchLookup(a.state, a.catalog.CachedGetMany, a.catalog.WatchedTitles, a.catalog.AiredEpisodeTallies),
 		CatalogRegion:                 func() string { return a.cfg.Read().Catalog.Region },
 		ScheduleMaintenanceExternally: true,
@@ -266,17 +274,18 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		LibraryGeneration: a.libraries.Generation,
 		LibraryCandidateGeneration: func() (uint64, uint64) {
 			var availability uint64
-			if a.availability != nil {
-				availability = a.availability.PublishedVisibilityGeneration()
+			if service := a.availabilityLive.Load(); service != nil {
+				availability = service.PublishedVisibilityGeneration()
 			}
 			return a.catalog.ContentGeneration(), availability
 		},
 		SharedSectionGateRevisions: func(ctx context.Context) ([2]string, error) {
-			if a.availability == nil || a.db == nil || !frontend.PostgresDatabase(a.db) {
+			service := a.availabilityLive.Load()
+			if service == nil || a.db == nil || !frontend.PostgresDatabase(a.db) {
 				return [2]string{}, nil
 			}
-			policy := a.availability.SectionHubGatePolicy()
-			fallback := a.availability.SectionHubGateFallback()
+			policy := service.SectionHubGatePolicy()
+			fallback := service.SectionHubGateFallback()
 			var movieAdm, movieRev, showAdm, showRev int64
 			err := store.ScanRead(ctx, store.CatalogueReader(ctx, a.db), `SELECT
 				COALESCE((SELECT SUM(generation) FROM availability_section_hub_revision WHERE media='movie' AND policy IN ('',?)),0),
@@ -361,7 +370,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		OnBuilt:    a.refreshPersonalHomes,
 		// Background training waits while anyone is streaming.
 		Busy: func() bool {
-			if a.playback != nil && len(a.playback.Sessions()) > 0 {
+			if a.somebodyWatches() {
 				return true
 			}
 			return len(a.placedViewingSessions()) > 0
@@ -374,6 +383,13 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 				return c.Personalize.ClockFormat
 			}
 			return c.Catalog.Language
+		},
+		Language: func() string { return a.cfg.Read().Catalog.Language },
+		ViewerZone: func(viewer *core.User) *time.Location {
+			if a.safety == nil {
+				return nil
+			}
+			return safety.PolicyZone(a.safety.ForUser(viewer))
 		},
 	}
 	if a.opts.fixtureNow != nil {

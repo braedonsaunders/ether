@@ -25,6 +25,7 @@ type encoderInputRequestScope struct {
 
 type encoderInputScope struct {
 	lastWrite                atomic.Int64
+	written                  atomic.Int64
 	pendingWrites            atomic.Int32
 	waitingForData           atomic.Int32
 	manager                  *Manager
@@ -130,6 +131,10 @@ func (s *encoderInputScope) EncoderInputWroteSince(since time.Time) bool {
 	return s.lastWrite.Load() > since.UnixNano()
 }
 
+// EncoderInputWritten is the number of source bytes delivered to the encoder
+// over the life of this input, across its runs.
+func (s *encoderInputScope) EncoderInputWritten() int64 { return s.written.Load() }
+
 // EncoderInputWaitingForData reports a scoped response waiting for its
 // producer. A concurrent response blocked on writing still has bytes ready.
 func (s *encoderInputScope) EncoderInputWaitingForData() bool {
@@ -160,6 +165,22 @@ func (s *encoderInputScope) HeadersForInput(input string) (map[string]string, er
 		return nil, err
 	}
 	return map[string]string{core.EncoderInputScopeHeader: s.id}, nil
+}
+
+// SubtitleInputCooldown preserves the provider error when FFmpeg can only
+// report a failed or truncated HTTP read. The lease must match the exact input.
+func (s *encoderInputScope) SubtitleInputCooldown(input string) func() error {
+	g, err := s.inputGeneration(input)
+	if err != nil {
+		return nil
+	}
+	previous := g.subtitleCooldown.Load()
+	return func() error {
+		if failure := g.subtitleCooldown.Load(); failure != nil && failure != previous && core.SourceRetryAt(*failure).After(s.manager.now()) {
+			return *failure
+		}
+		return nil
+	}
 }
 
 func (s *encoderInputScope) ZeroSeekInput(ctx context.Context, input string) (string, bool) {

@@ -112,6 +112,9 @@ type RowScope struct {
 }
 
 type Options struct {
+	// LibraryAllowed admits a restricted viewer's titles through any library
+	// granted to them; without it only Movies and TV Shows do.
+	LibraryAllowed func(context.Context, *core.User, []core.Title) map[core.RatingKey]bool
 	HomeMembership func(context.Context, core.LibraryID) (string, []any, error)
 	HomeScopes     func(context.Context, *core.User, core.Row) []RowScope
 	Rows           func(context.Context, *core.User) []core.Row
@@ -517,7 +520,7 @@ func (s *Service) allowed(ctx context.Context, u *core.User, t *core.Title) bool
 		section = core.LibraryShows
 	}
 	if len(u.AllowedLibraries) > 0 {
-		ok := false
+		ok := s.o.LibraryAllowed != nil && s.o.LibraryAllowed(ctx, u, []core.Title{*t})[t.Key]
 		for _, id := range u.AllowedLibraries {
 			ok = ok || id == section
 		}
@@ -1050,6 +1053,12 @@ func (s *Service) checkTitle(ctx context.Context, cfg Settings, userID int64, po
 	wasAvailable := !it.AvailableAt.IsZero()
 	res, e := s.resolve(ctx, cfg, resolveUser, resolveTitle)
 	now := s.o.Now().Unix()
+	if errors.Is(e, core.ErrForegroundOnly) {
+		if _, err := s.db.ExecContext(ctx, `UPDATE watchlist_items SET checked=? WHERE user_id=? AND item_key=?`, now, userID, t.Key); err != nil {
+			return err
+		}
+		return nil
+	}
 	// Transient resolver failures do not establish that a stream is absent.
 	if e != nil && !errors.Is(e, core.ErrNotAvailable) {
 		if cfg.CheckHours == 0 {

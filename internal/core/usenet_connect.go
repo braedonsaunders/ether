@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 )
@@ -102,11 +101,6 @@ type usenetHealthDeadline struct {
 	initial  time.Duration
 }
 
-type usenetHealthDeadlineCause struct{ cause error }
-
-func (e usenetHealthDeadlineCause) Error() string { return e.cause.Error() }
-func (e usenetHealthDeadlineCause) Unwrap() error { return e.cause }
-
 func (d usenetHealthDeadline) Deadline() (time.Time, bool) {
 	waited, active := d.wait.snapshot()
 	if active {
@@ -119,38 +113,33 @@ func (d usenetHealthDeadline) Deadline() (time.Time, bool) {
 	return end, true
 }
 
-func (d usenetHealthDeadline) Err() error {
-	if errors.As(context.Cause(d.Context), new(usenetHealthDeadlineCause)) {
-		return context.DeadlineExceeded
-	}
-	return d.Context.Err()
-}
-
 // WithUsenetHealthTimeout bounds Usenet release health inspection to budget
 // while excluding NNTP connection-setup time marked by BeginUsenetConnect.
 func WithUsenetHealthTimeout(parent context.Context, budget time.Duration, cause error) (context.Context, context.CancelFunc) {
-	return withUsenetHealthDeadline(parent, time.Now().Add(budget), cause)
+	ctx, cancel := withUsenetHealthDeadline(parent, time.Now().Add(budget), cause)
+	return ctx, func() { cancel(nil) }
 }
 
 // WithUsenetHealthDeadline bounds Usenet release health inspection to cutoff
 // while excluding NNTP connection-setup time marked by BeginUsenetConnect.
 func WithUsenetHealthDeadline(parent context.Context, cutoff time.Time) (context.Context, context.CancelFunc) {
-	return withUsenetHealthDeadline(parent, cutoff, nil)
+	ctx, cancel := withUsenetHealthDeadline(parent, cutoff, nil)
+	return ctx, func() { cancel(nil) }
 }
 
-func withUsenetHealthDeadline(parent context.Context, cutoff time.Time, cause error) (context.Context, context.CancelFunc) {
+func withUsenetHealthDeadline(parent context.Context, cutoff time.Time, cause error) (context.Context, context.CancelCauseFunc) {
 	if cause == nil {
 		cause = context.DeadlineExceeded
 	}
 	parentWithWait := WithUsenetConnectWait(parent)
 	wait := parentWithWait.Value(usenetConnectKey{}).(*usenetConnect)
-	ctx, cancel := context.WithCancelCause(parentWithWait)
+	ctx, cancel := newLimitContext(parentWithWait)
 	wait.mu.Lock()
 	initial := wait.elapsedLocked()
 	if wait.active == 0 && !time.Now().Before(cutoff) {
 		wait.mu.Unlock()
-		cancel(usenetHealthDeadlineCause{cause})
-		return usenetHealthDeadline{Context: ctx, parent: parent, wait: wait, deadline: cutoff, initial: initial}, func() { cancel(nil) }
+		cancel(limitReached{cause})
+		return usenetHealthDeadline{Context: ctx, parent: parent, wait: wait, deadline: cutoff, initial: initial}, cancel
 	}
 	wait.mu.Unlock()
 	deadline := usenetHealthDeadline{Context: ctx, parent: parent, wait: wait, deadline: cutoff, initial: initial}
@@ -165,7 +154,7 @@ func withUsenetHealthDeadline(parent context.Context, cutoff time.Time, cause er
 			if wait.active == 0 {
 				remaining := time.Until(deadline.deadline.Add(wait.waited - initial))
 				if remaining <= 0 {
-					cancel(usenetHealthDeadlineCause{cause})
+					cancel(limitReached{cause})
 					wait.mu.Unlock()
 					return
 				}
@@ -182,5 +171,5 @@ func withUsenetHealthDeadline(parent context.Context, cutoff time.Time, cause er
 			}
 		}
 	}()
-	return deadline, func() { cancel(nil) }
+	return deadline, cancel
 }

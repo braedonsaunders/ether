@@ -25,7 +25,7 @@ func libraryPageExclusions(ctx context.Context, a *App, stepAside *experience.St
 	if a != nil && a.availability != nil {
 		out.Availability, out.Err = a.availability.PagingFilter(ctx, core.Filter{Type: typ})
 		if viewer != nil && a.playback != nil {
-			for _, session := range a.playback.Sessions() {
+			for _, session := range a.playback.OpenSessions() {
 				if session != nil && session.UserID == viewer.ID {
 					out.Availability.AvailabilityKeepKeys = append(out.Availability.AvailabilityKeepKeys, session.Key)
 				}

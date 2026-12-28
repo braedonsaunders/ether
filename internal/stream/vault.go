@@ -163,7 +163,10 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 	if p.disc != nil || p.shiftedOffsets || p.encrypted != nil || p.rawNonVideo || p.kind == kindArchiveRaw || len(p.clips)+len(p.spans)+len(p.sub) > 0 {
 		return nil
 	}
-	l := &vault.Layout{Container: string(p.kind), FirstArticles: map[int][]byte{}}
+	if p.kind == kindRAR && p.rel.unreadOrder.Load() {
+		return nil // a later opening may find what is lost now
+	}
+	l := &vault.Layout{Container: string(p.kind), OrderRead: p.kind == kindRAR, FirstArticles: map[int][]byte{}}
 	if p.kind == kindPlain {
 		l.Container = "raw"
 	}
@@ -233,6 +236,42 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 	return l
 }
 
+// orderIsNamed reports whether the names in the posting, its file counters or
+// the volumes' own first headers give the volumes of m the order it has.
+func (b *builder) orderIsNamed(l *vault.Layout, m *vault.Member) bool {
+	if len(m.Extents) < 2 || archive.Detect(l.FirstArticles[m.Extents[0].File]) == archive.FormatRAR5 {
+		return true
+	}
+	b.rel.infoMu.RLock()
+	defer b.rel.infoMu.RUnlock()
+	counted, last := true, 0
+	files := make([]*postedFile, len(m.Extents))
+	for i, x := range m.Extents {
+		if x.File < 0 || x.File >= len(b.rel.files) {
+			return false
+		}
+		files[i] = b.rel.files[x.File]
+		counted = counted && files[i].file.SubjectIndex > last
+		last = files[i].file.SubjectIndex
+	}
+	if counted {
+		return true
+	}
+	set := b.rel.playbackArchivePlanLocked().byFile[files[0]]
+	if set == nil {
+		return false
+	}
+	at := -1
+	for _, pf := range files {
+		next := slices.Index(set.files, pf)
+		if next <= at {
+			return false
+		}
+		at = next
+	}
+	return true
+}
+
 // restore checks the selected member against real bytes before installing cached
 // heads. A truncated header can confirm a prefix but cannot fill an article slot.
 func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
@@ -281,6 +320,9 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 		kind = kindPlain
 	case kindRAR, kind7z, kindZIP, kindSplit:
 	default:
+		return nil, nil
+	}
+	if kind == kindRAR && !l.OrderRead && !b.orderIsNamed(l, m) {
 		return nil, nil
 	}
 	var vols []*postedFile

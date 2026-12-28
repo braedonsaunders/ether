@@ -1,6 +1,7 @@
 package vela
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -177,6 +178,9 @@ func TestVelaDetailFillContract(t *testing.T) {
 			}
 			if len(seasons) != 30 || p.showCalls.Load() != 1 || p.lastSeasonCalls.Load() != 0 {
 				t.Fatalf("seasons=%d show provider calls=%d last season calls=%d", len(seasons), p.showCalls.Load(), p.lastSeasonCalls.Load())
+			}
+			if suffix == "" && bytes.Count(out[field], []byte(`"episodeCount":1`)) != len(seasons) {
+				t.Fatalf("seasons without their episode count: %s", out[field])
 			}
 			if w.Header().Get("Cache-Control") != "private, no-store" || len(out["pending"]) == 0 {
 				t.Fatalf("missing partial signal: %s %s", w.Header(), w.Body)

@@ -18,6 +18,7 @@ import {
   Download,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { NumberInput } from "../../components/fields";
 import { DragHandle, type DragHandleProps } from "../../components/Sortable";
 import { t, getLocale } from "../../i18n";
 import { useLocale } from "../../i18n/react";
@@ -401,28 +402,22 @@ function ConditionEditor({
         <p className="text-xs text-fg-muted sm:flex-1">{textOf(desc?.hint)}</p>
       ) : numeric ? (
         <div className="flex flex-wrap items-center gap-2">
-          <Input
+          <NumberInput
             className="w-24"
-            type="number"
-            min="0"
+            min={0}
             step="any"
             aria-label={t("Minimum")}
             value={c.min ?? 0}
-            onChange={(e) =>
-              onChange({ ...c, min: e.target.value === "" ? 0 : Number(e.target.value) })
-            }
+            onChange={(min) => onChange({ ...c, min })}
           />
           <span className="text-xs text-fg-muted">{t("to")}</span>
-          <Input
+          <NumberInput
             className="w-24"
-            type="number"
-            min="0"
+            min={0}
             step="any"
             aria-label={t("Maximum (0 means unlimited)")}
             value={c.max ?? 0}
-            onChange={(e) =>
-              onChange({ ...c, max: e.target.value === "" ? 0 : Number(e.target.value) })
-            }
+            onChange={(max) => onChange({ ...c, max })}
           />
           {meta?.unit ? <span className="text-xs text-fg-muted">{meta.unit}</span> : null}
         </div>
