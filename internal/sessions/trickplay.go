@@ -142,6 +142,80 @@ func (b *Broker) waitForStreamedPreview(ctx context.Context, playID string, src 
 	}
 }
 
+// sheetHover is one request waiting for a sheet of previews.
+type sheetHover struct{ end context.CancelFunc }
+
+// previewSheetKey carries the context that ends when nobody waits for a sheet.
+type previewSheetKey struct{}
+
+// hoverSheet makes ctx wait for a sheet. Jellyfin Web asks once per spot and
+// keeps its grey box after a 503, and it does not close the requests of the
+// spots the pointer has left. So the newest spots wait and older ones end.
+func (b *Broker) hoverSheet(ctx context.Context, player string) (context.Context, func()) {
+	ctx, end := context.WithCancel(ctx)
+	hover := &sheetHover{end}
+	b.mu.Lock()
+	if b.sheetHovers == nil {
+		b.sheetHovers = make(map[string][]*sheetHover)
+	}
+	hovers := append(b.sheetHovers[player], hover)
+	for len(hovers) > streamedPreviewWaits {
+		hovers[0].end()
+		hovers = hovers[1:]
+	}
+	b.sheetHovers[player] = hovers
+	b.mu.Unlock()
+	return ctx, func() {
+		end()
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		left := slices.DeleteFunc(slices.Clone(b.sheetHovers[player]), func(other *sheetHover) bool { return other == hover })
+		if len(left) == 0 {
+			delete(b.sheetHovers, player)
+		} else {
+			b.sheetHovers[player] = left
+		}
+	}
+}
+
+// sheetSettle is how long a sheet with some pictures waits for the others.
+const sheetSettle = 1500 * time.Millisecond
+
+// waitForSheet waits while the pictures of one sheet are being made.
+func (b *Broker) waitForSheet(ctx context.Context, release string, duration time.Duration, start, slots int) {
+	frames, ok := b.deps.Trickplay.(core.TrickplayInspector)
+	work, knows := b.deps.Trickplay.(core.TrickplayPending)
+	if !ok || !knows {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, streamedPreviewWait)
+	defer cancel()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	var drawn time.Time
+	for {
+		// Asked before the look, so that a frame made in between is seen.
+		pending := work.TrickplayPending(release, start)
+		snap, ok := frames.TrickplaySheetSnapshot(release, duration, start, slots)
+		if ok && snap.Drawn {
+			if drawn.IsZero() {
+				drawn = time.Now()
+			}
+			if !snap.Fallback || time.Since(drawn) >= sheetSettle {
+				return
+			}
+		}
+		if !pending {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
 // ensureTrickplay asks the borrowed provider to continue generation for the
 // session's current release while holding its shared job lease.
 func (b *Broker) ensureTrickplay(ctx context.Context, s *brokerSession, until time.Duration, requests ...core.TrickplayRequest) {
@@ -171,6 +245,7 @@ func (b *Broker) ensureTrickplay(ctx context.Context, s *brokerSession, until ti
 		return
 	}
 	src := core.TrickplaySource{Current: currentSource, ReleaseID: cacheKey, InputURL: input, Info: ps.Info, AvailableUntil: until, LocalLifetime: b.localPreviewLifetime(input)}
+	src.Sheet, _ = ctx.Value(previewSheetKey{}).(context.Context)
 	if len(requests) > 0 {
 		interval, _ := trickplayShape(b.deps.Trickplay)
 		request, ok := core.BoundTrickplayRequest(ps.Info.Duration, interval, requests[0])
@@ -559,6 +634,28 @@ func (b *Broker) TrickplayOffer(ctx context.Context, a frontend.SessionAccess, i
 func (b *Broker) TrickplaySheet(ctx context.Context, a frontend.SessionAccess, item core.RatingKey, index int) ([]byte, error) {
 	findroid := a.Protocol == "jellyfin" && strings.EqualFold(a.Device.Client, "Findroid")
 	request := b.sheetTrickplayRequest(0, index, findroid)
+	if !findroid && request != nil && a.Viewer != nil {
+		hover, leave := b.hoverSheet(ctx, fmt.Sprintf("%d/%s/%s", a.Viewer.ID, a.Device.ID, item))
+		defer leave()
+		ctx = context.WithValue(ctx, previewSheetKey{}, hover)
+		release, info, interval, width, err := b.trickplayReady(ctx, a, item, request)
+		if err != nil {
+			return nil, err
+		}
+		start, slots := core.NewTrickplayGrid(core.TrickplayCellCount(info.Duration, interval), trickplayColumns, trickplayRows).Window(index)
+		if slots > 0 {
+			b.waitForSheet(hover, release, info.Duration, start, slots)
+		}
+		// The film can have moved to another copy while this waited.
+		if current, _, _, _, err := b.trickplayReady(ctx, a, item, nil); err != nil || current != release {
+			return nil, core.ErrNotFound
+		}
+		res, err := b.composeTrickplaySheet(release, info, interval, width, 0, index, nil)
+		if err != nil {
+			return nil, err
+		}
+		return res.Body, nil
+	}
 	release, info, interval, width, err := b.trickplayReady(ctx, a, item, request)
 	if err != nil {
 		return nil, err

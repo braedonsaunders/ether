@@ -225,3 +225,18 @@ func TestGenerationChangesDuringAcquireDoNotPublishStaleLease(t *testing.T) {
 		t.Fatal("stale acquisition published")
 	}
 }
+
+type pendingBackend struct{ backend }
+
+func (*pendingBackend) TrickplayPending(id string, slot int) bool { return id == "film" && slot == 3 }
+
+// The app only sees the borrowed provider. If it hides this, nothing waits for
+// a picture that is being made.
+func TestBorrowedProviderKnowsPendingFrames(t *testing.T) {
+	owner := New(&pendingBackend{})
+	defer owner.Close()
+	work, ok := owner.Borrow().(core.TrickplayPending)
+	if !ok || !work.TrickplayPending("film", 3) || work.TrickplayPending("film", 4) {
+		t.Fatal("the borrowed provider hides which frames are being made")
+	}
+}

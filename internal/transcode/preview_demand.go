@@ -72,7 +72,7 @@ func (t *Thumbnails) TrickplayPending(releaseID string, slot int) bool {
 
 // previewAbandoned reports a frame request whose app has stopped waiting.
 func previewAbandoned(src core.TrickplaySource) bool {
-	return src.Viewer != nil && src.Viewer.Err() != nil
+	return src.Viewer != nil && src.Viewer.Err() != nil || src.Sheet != nil && src.Sheet.Err() != nil
 }
 
 // pointedAt reports the one picture somebody waits for along the seek bar.
@@ -188,6 +188,18 @@ func (job *thumbJob) enqueuePreview(src core.TrickplaySource, interval time.Dura
 		job.pending = slices.DeleteFunc(job.pending, previewAbandoned)
 		if len(job.pending) < maxPendingWindows {
 			job.pending = slices.Insert(job.pending, 0, src)
+		}
+		return
+	}
+	if src.Sheet != nil {
+		// A sheet goes behind the single pictures and before everything else.
+		job.pending = slices.DeleteFunc(job.pending, previewAbandoned)
+		if len(job.pending) < maxPendingWindows {
+			at := slices.IndexFunc(job.pending, func(other core.TrickplaySource) bool { return other.Viewer == nil })
+			if at < 0 {
+				at = len(job.pending)
+			}
+			job.pending = slices.Insert(job.pending, at, src)
 		}
 		return
 	}

@@ -845,3 +845,33 @@ func TestPreviewQueueServesTheSpotUnderThePointer(t *testing.T) {
 		t.Fatalf("queued windows = %v, want the revisited spot", got)
 	}
 }
+
+func TestPreviewQueuePutsASheetBehindTheSpot(t *testing.T) {
+	const interval = 10 * time.Second
+	window := func(slot, slots int) core.TrickplaySource {
+		return core.TrickplaySource{InputURL: "fixture",
+			Request: &core.TrickplayRequest{Start: time.Duration(slot) * interval, Slots: slots}}
+	}
+	job := &thumbJob{source: window(0, 1)}
+	job.enqueuePreview(window(500, 10), interval)
+	sheet := func(slot int, waiting context.Context) {
+		src := window(slot, 10)
+		src.Sheet = waiting
+		job.enqueuePreview(src, interval)
+	}
+	left, leave := context.WithCancel(t.Context())
+	sheet(100, left)
+	leave()
+	sheet(200, t.Context())
+	spot := window(77, 1)
+	spot.Viewer = t.Context()
+	job.enqueuePreview(spot, interval)
+	sheet(300, t.Context())
+	var got []int
+	for _, src := range job.pending {
+		got = append(got, int(src.Request.Start/interval))
+	}
+	if want := []int{77, 300, 200, 500}; !slices.Equal(got, want) {
+		t.Fatalf("queued windows = %v, want %v", got, want)
+	}
+}

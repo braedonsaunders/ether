@@ -409,3 +409,75 @@ func TestStreamedFrameRequestsHeld(t *testing.T) {
 		}
 	})
 }
+
+// slowSheetTrickplay finishes every sheet after a set time.
+type slowSheetTrickplay struct {
+	pendingSheetTrickplay
+	ready time.Time
+}
+
+func (p *slowSheetTrickplay) TrickplayPending(string, int) bool { return true }
+
+func (p *slowSheetTrickplay) TrickplaySheetSnapshot(_ string, _ time.Duration, _, count int) (core.TrickplaySheetSnapshot, bool) {
+	if time.Now().Before(p.ready) {
+		return core.TrickplaySheetSnapshot{}, false
+	}
+	cells := make([][]byte, count)
+	for i := range cells {
+		cells[i] = p.jpeg
+	}
+	return core.TrickplaySheetSnapshot{State: core.TrickplayState{SampleJPEG: p.jpeg}, Cells: cells, Drawn: true}, true
+}
+
+// Jellyfin Web never asks again for a picture that was not ready, so the sheet
+// under the pointer waits for it. The spots the pointer has left stop waiting.
+func TestHoveredSheetWaitsForItsPictures(t *testing.T) {
+	picture := tinyJPEG(t)
+	synctest.Test(t, func(t *testing.T) {
+		key, viewer := core.RatingKey(5), &core.Viewer{ID: 7}
+		device := core.Device{ID: "browser", Client: "Jellyfin Web"}
+		provider := &slowSheetTrickplay{ready: time.Now().Add(5 * time.Second)}
+		provider.jpeg = picture
+		b, play := streamedPreviewBroker(provider)
+		b.deps.ActiveViewer = func(context.Context, int64) (*core.Viewer, error) { return viewer, nil }
+		b.deps.Lookup = func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: key}, nil
+		}
+		b.sessions = map[string]*brokerSession{"s": {
+			public: frontend.Session{ID: "s", ViewerID: viewer.ID, Item: key, Protocol: "jellyfin", Device: device}, playID: play.ID,
+		}}
+		access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "jellyfin"}
+		type answer struct {
+			body []byte
+			err  error
+			took time.Duration
+		}
+		began := time.Now()
+		hover := func(index int) <-chan answer {
+			done := make(chan answer, 1)
+			go func() {
+				body, err := b.TrickplaySheet(t.Context(), access, key, index)
+				done <- answer{body, err, time.Since(began)}
+			}()
+			synctest.Wait()
+			return done
+		}
+		left, second, newest := hover(3), hover(9), hover(20)
+		if got := <-left; got.err == nil || got.took != 0 {
+			t.Errorf("the spot left behind was held for %s: %v", got.took, got.err)
+		}
+		for _, done := range []<-chan answer{second, newest} {
+			if got := <-done; got.err != nil || len(got.body) == 0 || got.took != 5*time.Second {
+				t.Errorf("hovered sheet: bytes=%d after %s, err=%v", len(got.body), got.took, got.err)
+			}
+		}
+		if len(b.sheetHovers) != 0 {
+			t.Errorf("waiting requests left behind: %d", len(b.sheetHovers))
+		}
+		for _, src := range provider.ensured {
+			if src.Sheet == nil || src.Viewer != nil {
+				t.Error("a hovered sheet was queued behind older ones")
+			}
+		}
+	})
+}

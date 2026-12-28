@@ -160,6 +160,41 @@ func TestJellyfinTrickplayRouteUsesBorrowedTiles(t *testing.T) {
 	}
 }
 
+// slowTiles draws every sheet for longer than the route's own checks may take.
+type slowTiles struct{ tileSessions }
+
+func (s slowTiles) TrickplaySheet(ctx context.Context, a frontend.SessionAccess, key core.RatingKey, index int) ([]byte, error) {
+	select {
+	case <-ctx.Done():
+		return nil, frontend.ErrNotAvailable
+	case <-time.After(400 * time.Millisecond):
+		return s.tileSessions.TrickplaySheet(ctx, a, key, index)
+	}
+}
+
+// Jellyfin Web asks for a hovered spot once, so the route must not give up on
+// its picture before the broker does.
+func TestHoveredTileOutlivesTheRouteChecks(t *testing.T) {
+	key := core.RatingKey(5)
+	inst, err := mount(t.Context(), frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return &frontend.Viewer{ID: 1}, nil }},
+		Experience: frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
+			return frontend.ItemDetail{Title: frontend.Title{Key: key, Type: "movie", Title: "Buck Bunny"}}, nil
+		}},
+		Sessions: slowTiles{tileSessions{offer: true}},
+	}, "test", "jellyfin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/Videos/"+ids.RatingKeyGUID(key)+"/Trickplay/320/0.jpg", nil)
+	r.Header.Set("X-Emby-Token", "grant")
+	w := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || w.Body.Len() == 0 {
+		t.Fatalf("hovered tile = %d with %d bytes", w.Code, w.Body.Len())
+	}
+}
+
 type trickplayArtwork struct {
 	frontendtest.Artwork
 	jpeg []byte

@@ -112,6 +112,13 @@ func (p *borrowed) StoredTrickplayIndex(src core.TrickplaySource) string {
 	return stored.StoredTrickplayIndex(src)
 }
 
+// TrickplayPending implements core.TrickplayPending. Without it nothing waits
+// for a frame that is being made.
+func (p *borrowed) TrickplayPending(id string, slot int) bool {
+	work, ok := p.TrickplayProvider.(core.TrickplayPending)
+	return ok && work.TrickplayPending(id, slot)
+}
+
 func (p *borrowed) RequestTrickplay(ctx context.Context, src core.TrickplaySource) {
 	o := p.owner
 	o.mu.Lock()

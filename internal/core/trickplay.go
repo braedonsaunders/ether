@@ -17,7 +17,10 @@ type TrickplaySource struct {
 	LocalLifetime context.Context `json:"-"`
 	// Viewer ends when the app gives up on this one frame, as the Plex apps do
 	// on every move along the seek bar. Nil means nobody is waiting for it.
-	Viewer    context.Context `json:"-"`
+	Viewer context.Context `json:"-"`
+	// Sheet is the same for a whole sheet of pictures. It goes ahead of what
+	// nobody waits for, but it isn't the one picture somebody points at.
+	Sheet     context.Context `json:"-"`
 	ReleaseID string
 	InputURL  string
 	Info      MediaInfo
